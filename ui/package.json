@@ -13,6 +13,7 @@
     "lint": "eslint --max-warnings 0 .",
     "test": "vitest run",
     "test:layout": "node --test scripts/layout.test.mjs",
+    "test:live-core": "node --test scripts/live-core.test.mjs",
     "test:watch": "vitest",
     "gen:api": "node scripts/generate-api.mjs",
     "preview": "vite preview",

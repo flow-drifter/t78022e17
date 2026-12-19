@@ -477,7 +477,19 @@ fn passwd_sets_a_new_password_offline() {
         &hash
     ));
     assert!(!picket_core::web::auth::verify_password(&out.password, &hash));
-    // A short password changes nothing.
+    // An empty or control-character password changes nothing.
+    for invalid in [b"\n".as_slice(), b"bad\tpass\n".as_slice()] {
+        let mut child = std::process::Command::new(bin())
+            .args(["passwd", "--data-dir"])
+            .arg(d.path())
+            .stdin(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(invalid).unwrap();
+        assert_ne!(child.wait_with_output().unwrap().status.code(), Some(0));
+    }
+    // A short non-empty password is accepted (no 12-character minimum).
     let mut child = std::process::Command::new(bin())
         .args(["passwd", "--data-dir"])
         .arg(d.path())
@@ -486,7 +498,12 @@ fn passwd_sets_a_new_password_offline() {
         .spawn()
         .unwrap();
     child.stdin.take().unwrap().write_all(b"short\n").unwrap();
-    assert_ne!(child.wait_with_output().unwrap().status.code(), Some(0));
+    let o = child.wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let hash: String = c
+        .query_row("SELECT password_argon2id FROM ui_account", [], |r| r.get(0))
+        .unwrap();
+    assert!(picket_core::web::auth::verify_password("short", &hash));
     // --generate prints one.
     let o = run_bin(&[
         "passwd",

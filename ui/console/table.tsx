@@ -1,7 +1,7 @@
 import { Children, useState, type ReactNode } from "react";
 import { ArrowLeft, ArrowRight } from "lucide-react";
-import { ListSearch, MultiCheck } from "./shared";
-import { fmt } from "./model";
+import { ListSearch, MultiCheck } from "./primitives";
+import { fmt } from "./routes";
 
 export const filterKinds = [
   "status", "access", "preset", "guard", "lookup", "trial", "device", "profile", "category", "type", "area", "severity", "component", "feed", "bundle",

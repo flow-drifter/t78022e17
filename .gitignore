@@ -6,6 +6,7 @@
 /packaging/image.pub
 **/node_modules/
 /ui/dist/
+/ui/dist-demo/
 /browser-extension/dist/
 /ui/coverage/
 /browser-extension/coverage/

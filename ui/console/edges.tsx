@@ -5,7 +5,7 @@ import { escapeControl } from "../src/lib/text";
 import { relativeTime } from "./time";
 import { KEY_RE } from "../src/features/edges/facts";
 import { icons } from "./icons";
-import { useState, type ReactNode, type ComponentProps } from "react";
+import { useState, type ReactNode } from "react";
 import {
   ArrowUpRight,
   Eraser,
@@ -245,7 +245,7 @@ export function EdgeSettings({
   device,
   children,
 }: Props & {
-  device?: Pick<ComponentProps<typeof InlineEdit>, "dirty" | "apply" | "cancel">;
+  device?: { dirty: boolean; apply: () => void; cancel: () => void };
   children?: ReactNode;
 }) {
   const { data, demo, changed, overridesOnly } = ctx;

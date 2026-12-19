@@ -1,4 +1,5 @@
 import { timestamp, relativeTime } from "./time";
+import { parseActivationDetails } from "../src/lib/activation-details";
 import { escapeControl } from "../src/lib/text";
 import { CheckResults } from "./checks";
 import { useState } from "react";
@@ -369,6 +370,59 @@ function AlertResolutionButton({
   );
 }
 
+function activationFactRows(details: unknown): { reason?: string; rows: FactRow[] } {
+  const activation = parseActivationDetails(details);
+  const rows: FactRow[] = [];
+  if (activation.stage) rows.push({ label: "Stage", value: escapeControl(activation.stage) });
+  if (activation.part) rows.push({ label: "Part", value: escapeControl(activation.part) });
+  if (activation.target?.bundle) rows.push({ label: "Bundle", value: escapeControl(activation.target.bundle) });
+  if (activation.target?.verdict_set) {
+    rows.push({ label: "Lookup provider", value: escapeControl(activation.target.verdict_set) });
+  }
+  if (activation.target?.config) {
+    rows.push({ label: "Config", value: escapeControl(activation.target.config.slice(0, 16)) });
+  }
+  if (activation.target?.head) {
+    rows.push({ label: "Version", value: escapeControl(activation.target.head.slice(0, 16)) });
+  }
+  return { reason: activation.reason, rows };
+}
+
+function edgeLogAction(edge: Data["edges"][number] | undefined, go: DetailProps["go"]) {
+  if (!edge) return undefined;
+  const source = edge.online ? edge.id : "core";
+  const search = edge.online ? "" : edge.id;
+  return (
+    <a className="text-link" {...go.link("diagnostics", source, search)}>
+      View logs <ArrowUpRight size={14} />
+    </a>
+  );
+}
+
+function EdgeActivationFailedSection({
+  details,
+  open,
+  edge,
+  go,
+}: {
+  details: unknown;
+  open: boolean;
+  edge?: Data["edges"][number];
+  go: DetailProps["go"];
+}) {
+  const { reason, rows } = activationFactRows(details);
+  const summary = open
+    ? "Check the gateway logs for the failed change."
+    : "The gateway later confirmed the settings were active.";
+  return (
+    <Section title="Application failure" action={edgeLogAction(edge, go)}>
+      {reason && <p>{escapeControl(reason)}</p>}
+      {rows.length > 0 && <FactList rows={rows} />}
+      <p>{summary}</p>
+    </Section>
+  );
+}
+
 function AlertSpecificSections({
   a,
   d,
@@ -430,12 +484,7 @@ function AlertSpecificSections({
         </Section>
       );
     case "edge_activation_failed":
-      return (
-        <Section title="Application failure">
-          <p>{escapeControl(d.reason ?? "")}</p>
-          <p>{open ? "Check the gateway logs for the failed change." : "The gateway later confirmed the settings were active."}</p>
-        </Section>
-      );
+      return <EdgeActivationFailedSection details={a.details} open={open} edge={edge} go={go} />;
     case "dns_redirect_repaired":
       return (
         <Section title="Action taken">

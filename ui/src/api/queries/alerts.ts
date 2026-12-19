@@ -88,9 +88,10 @@ export function useAlertKinds() {
 }
 
 /** Open alerts (all pages, bounded), for counts and dashboard lists. */
-export function useOpenAlerts(refetchInterval?: number) {
+export function useOpenAlerts(refetchInterval?: number, enabled = true) {
   return useQuery({
     refetchInterval,
+    enabled,
     queryKey: qk.alerts({ state: "open", all: true }),
     queryFn: ({ signal }) =>
       fetchAllPages<Alert>((cursor) =>

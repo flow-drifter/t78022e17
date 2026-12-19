@@ -117,6 +117,61 @@
         ],
         "type": "object"
       },
+      "AccountPreferences": {
+        "additionalProperties": false,
+        "description": "Request body for `PUT account/preferences`.",
+        "properties": {
+          "theme": {
+            "$ref": "#/components/schemas/ThemeChoice",
+            "description": "Theme override (`light` or `dark`), or `null` to follow the browser."
+          }
+        },
+        "required": [
+          "theme"
+        ],
+        "type": "object"
+      },
+      "AccountView": {
+        "description": "The signed-in account's details and saved UI preferences.",
+        "properties": {
+          "initial_password": {
+            "description": "True while the account still uses the generated initial password from `picket-core init`.",
+            "type": "boolean"
+          },
+          "password_changed_at": {
+            "description": "When the local password was last set (RFC 3339), if stored by core.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider": {
+            "description": "What verified its credentials (`local`).",
+            "type": "string"
+          },
+          "theme": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UiTheme"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Saved UI theme override (`light` or `dark`), or `null` to follow the browser."
+          },
+          "user": {
+            "description": "The account name (`admin`).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "user",
+          "provider",
+          "initial_password"
+        ],
+        "type": "object"
+      },
       "ActivationFailure": {
         "description": "A failed activation attempt.",
         "properties": {
@@ -13445,7 +13500,7 @@
             "type": "string"
           },
           "new": {
-            "description": "At least 12 characters, at most 1024 bytes, no control characters.",
+            "description": "Non-empty, at most 1024 bytes, no control characters.",
             "type": "string"
           }
         },
@@ -20897,6 +20952,17 @@
         },
         "type": "object"
       },
+      "ThemeChoice": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/UiTheme"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Required nullable theme field for `PUT account/preferences` (`light`, `dark`, or `null`)."
+      },
       "Tier": {
         "enum": [
           "hot",
@@ -21739,6 +21805,14 @@
             "type": "object"
           }
         ]
+      },
+      "UiTheme": {
+        "description": "Saved per-account UI theme override (`None` follows the browser).",
+        "enum": [
+          "light",
+          "dark"
+        ],
+        "type": "string"
       },
       "UnavailableView": {
         "properties": {
@@ -23172,6 +23246,40 @@
   },
   "openapi": "3.1.0",
   "paths": {
+    "/api/ui/v1/account": {
+      "get": {
+        "operationId": "getAccount",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountView"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "The signed-in account's details, first-run initial-password status, and saved UI theme preference",
+        "tags": [
+          "account"
+        ]
+      }
+    },
     "/api/ui/v1/account/password": {
       "post": {
         "operationId": "changePassword",
@@ -23238,7 +23346,7 @@
                 }
               }
             },
-            "description": "`invalid`: the new password breaks the rules (at least 12 characters, at most 1024 bytes, no control characters). Nothing changed."
+            "description": "`invalid`: the new password breaks the rules (non-empty, at most 1024 bytes, no control characters). Nothing changed."
           },
           "429": {
             "content": {
@@ -23283,7 +23391,75 @@
         ],
         "summary": "Change the admin password; the current password is checked like a sign-in. Every session ends, and this browser gets a new one in the response's Set-Cookie",
         "tags": [
-          "settings"
+          "account"
+        ]
+      }
+    },
+    "/api/ui/v1/account/preferences": {
+      "put": {
+        "operationId": "putAccountPreferences",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AccountPreferences"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AccountView"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "$ref": "#/components/responses/DatasetReplaced"
+          },
+          "503": {
+            "$ref": "#/components/responses/Starting"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "Save or clear the signed-in account's UI theme preference (null follows the browser)",
+        "tags": [
+          "account"
         ]
       }
     },

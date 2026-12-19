@@ -1176,3 +1176,160 @@ async fn sign_out_and_sign_in_handle_cookie_overflow_with_bounded_revocation() {
         StatusCode::NO_CONTENT
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn account_preferences_first_login_and_password_bounds() {
+    let c = start_core(plain()).await;
+    let base = c.base("http");
+
+    // Unauthenticated reads and writes are refused.
+    assert_eq!(
+        client()
+            .get(format!("{base}/api/ui/v1/account"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client()
+            .put(format!("{base}/api/ui/v1/account/preferences"))
+            .header("X-Picket-UI", "1")
+            .json(&json!({"theme": "dark"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let r = sign_in(&base, &c.init.password).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let cookie = cookie_for(&set_session(&r).unwrap());
+
+    // Fresh instance reports initial_password=true and theme=null (follow browser).
+    let acct: Value = client()
+        .get(format!("{base}/api/ui/v1/account"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(acct["user"], "admin");
+    assert_eq!(acct["provider"], "local");
+    assert_eq!(acct["initial_password"], true);
+    assert_eq!(acct["theme"], Value::Null);
+    assert!(acct["password_changed_at"].as_str().is_some());
+
+    // Saving theme requires X-Picket-UI and validates values.
+    assert_eq!(
+        client()
+            .put(format!("{base}/api/ui/v1/account/preferences"))
+            .header("cookie", &cookie)
+            .json(&json!({"theme": "dark"}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    for (bad, want) in [
+        (json!({}), StatusCode::UNPROCESSABLE_ENTITY),
+        (json!({"theme": "auto"}), StatusCode::UNPROCESSABLE_ENTITY),
+        (json!({"theme": "blue"}), StatusCode::UNPROCESSABLE_ENTITY),
+        (json!({"theme": 123}), StatusCode::UNPROCESSABLE_ENTITY),
+        (
+            json!({"theme": "dark", "extra": 1}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        assert_eq!(
+            client()
+                .put(format!("{base}/api/ui/v1/account/preferences"))
+                .header("cookie", &cookie)
+                .header("X-Picket-UI", "1")
+                .json(&bad)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            want,
+            "{bad}"
+        );
+    }
+
+    // Light, dark, and null round-trip cleanly.
+    for want in [json!("dark"), json!("light"), Value::Null, json!("dark")] {
+        let r = client()
+            .put(format!("{base}/api/ui/v1/account/preferences"))
+            .header("cookie", &cookie)
+            .header("X-Picket-UI", "1")
+            .json(&json!({"theme": want}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let body: Value = r.json().await.unwrap();
+        assert_eq!(body["theme"], want);
+    }
+
+    // Empty, control characters, and >1,024 UTF-8 bytes are rejected; 1,024 bytes and short passwords work.
+    let over_utf8 = "é".repeat(513);
+    for bad in ["", "a\nb", "a\tb", "a\0b", over_utf8.as_str()] {
+        let r = client()
+            .post(format!("{base}/api/ui/v1/account/password"))
+            .header("cookie", &cookie)
+            .header("X-Picket-UI", "1")
+            .json(&json!({"current": c.init.password, "new": bad}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY, "{bad:?}");
+    }
+
+    // Exact 1,024 bytes succeeds, clears initial_password, preserves theme, and signs in.
+    let exact_1024 = "p".repeat(picket_core::web::auth::MAX_PASSWORD);
+    let r = client()
+        .post(format!("{base}/api/ui/v1/account/password"))
+        .header("cookie", &cookie)
+        .header("X-Picket-UI", "1")
+        .json(&json!({"current": c.init.password, "new": exact_1024}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    let cookie2 = cookie_for(&set_session(&r).unwrap());
+    let acct: Value = client()
+        .get(format!("{base}/api/ui/v1/account"))
+        .header("cookie", &cookie2)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(acct["initial_password"], false);
+    assert_eq!(acct["theme"], "dark");
+
+    // Short 1-character password also succeeds and works for sign-in.
+    let r = client()
+        .post(format!("{base}/api/ui/v1/account/password"))
+        .header("cookie", &cookie2)
+        .header("X-Picket-UI", "1")
+        .json(&json!({"current": exact_1024, "new": "x"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    assert_eq!(sign_in(&base, "x").await.status(), StatusCode::OK);
+    // Sign-in verification still refuses over-limit passwords without erroring.
+    assert_eq!(
+        sign_in(&base, &"x".repeat(picket_core::web::auth::MAX_PASSWORD + 1))
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+}

@@ -1,5 +1,6 @@
 import { timestamp } from "./time";
 import { escapeControl } from "../src/lib/text";
+import { hasControlCharacter, PASSWORD_CONTROL_HINT, validateNewPassword } from "../src/lib/password";
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Server, Clock, Download, Funnel, FingerprintPattern, KeyRound, Search } from "lucide-react";
 import { corePortDefaults, isDnsLabel } from "./model";
@@ -13,8 +14,6 @@ import { capitalise, DataTable, FilterPanel, limit, toggle, type FilterGroup, ty
 
 type Context = Pick<DetailProps, "demo" | "data" | "changed" | "go">;
 const blank = { current: "", password: "", repeat: "" };
-const controlCharacter = /\p{Cc}/u;
-const passwordHint = "Remove tabs, line breaks and other control characters from the new password.";
 
 export const corePorts = [
   ["web", "Administration port", corePortDefaults.web, "The HTTPS port for the console and its API."],
@@ -163,8 +162,8 @@ export function Administration({ ctx }: { ctx: Context }) {
     if (!fields.current) throw Error("Enter the current password.");
     if (fields.password !== fields.repeat) throw Error("The new passwords don’t match.");
     if (fields.password === fields.current) throw Error("Choose a different password.");
-    if (controlCharacter.test(fields.password)) throw Error(passwordHint);
-    if (new TextEncoder().encode(fields.password).length > 1024) throw Error("Use at most 1,024 bytes.");
+    const problem = validateNewPassword(fields.password);
+    if (problem) throw Error(problem);
     setFields(blank);
     demo.access.changedAt = Date.now();
     changed("Password change simulated");
@@ -201,7 +200,7 @@ export function Administration({ ctx }: { ctx: Context }) {
                 value={fields[key]}
                 onPaste={(e) => {
                   // Password inputs can silently remove line breaks before onChange.
-                  if (key === "current" || !controlCharacter.test(e.clipboardData.getData("text/plain"))) return;
+                  if (key === "current" || !hasControlCharacter(e.clipboardData.getData("text/plain"))) return;
                   e.preventDefault();
                   setPasteError(key);
                 }}
@@ -212,7 +211,7 @@ export function Administration({ ctx }: { ctx: Context }) {
               />
             </label>
           ))}
-          {pasteError && <Note severity="warning" title="Password not pasted">{passwordHint}</Note>}
+          {pasteError && <Note severity="warning" title="Password not pasted">{PASSWORD_CONTROL_HINT}</Note>}
         </InlineEdit>
       </section>
       <section>

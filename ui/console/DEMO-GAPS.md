@@ -64,7 +64,7 @@ Review against main at `bef3b0f5`. The following gaps affect what an administrat
 | Firewall delays | Connect the demo’s single operational alert to Core’s `edge_fw_ack_late` updates and recovery after five minutes of healthy reports. Use incident-specific recovery steps when available. |
 | Evidence | The demo distinguishes retained copies from total occurrences. Have Core export a point-in-time snapshot of all retained copies, including full captured packets and a UTC export timestamp. Later arrivals belong to the next export. Only report an error when the snapshot cannot be downloaded. |
 | Browser integration | The demo warns once above available extension downloads on HTTP. Verify the same placement with Core’s live packages. |
-| Account | Remove Core’s 12-character minimum during integration. Require a non-empty new password and keep the 1,024-byte limit and rejection of Unicode control characters. Update the API documentation and tests. Test first login, expiry, throttling and failed sign-out during integration. |
+| Account | Core’s 12-character minimum has been removed: non-empty new passwords up to 1,024 UTF-8 bytes without Unicode control characters are accepted across Core, OpenAPI, the live console, and the demo, with first login, expiry, throttling, per-account theme, and failed sign-out wired to Core. |
 
 ### Placement and integration by area
 

@@ -34,6 +34,23 @@ describe("the demo Secrets endpoint", () => {
     expect(request("GET", "/instance/recovery")).toMatchObject({ status: 200, body: { current: null, recent: [] } });
     expect(request("GET", "/instance/backup").status).toBe(403);
   });
+
+  it("persists account theme preferences and enforces password policy without a 12-character minimum", () => {
+    const request = demo();
+    expect(request("GET", "/account")).toMatchObject({ status: 200, body: { user: "admin", provider: "local", theme: null, initial_password: false } });
+    expect(request("PUT", "/account/preferences", { theme: "dark" })).toMatchObject({ status: 200, body: { theme: "dark" } });
+    expect(request("GET", "/account")).toMatchObject({ status: 200, body: { theme: "dark" } });
+    expect(request("PUT", "/account/preferences", { theme: null })).toMatchObject({ status: 200, body: { theme: null } });
+    expect(request("PUT", "/account/preferences", {}).status).toBe(422);
+    expect(request("PUT", "/account/preferences", { theme: "sepia" }).status).toBe(422);
+
+    expect(request("POST", "/account/password", { current: "wrong", new: "a" }).status).toBe(403);
+    expect(request("POST", "/account/password", { current: "old", new: "" }).status).toBe(422);
+    expect(request("POST", "/account/password", { current: "old", new: "bad\tpass" }).status).toBe(422);
+    expect(request("POST", "/account/password", { current: "old", new: "é".repeat(513) }).status).toBe(422);
+    expect(request("POST", "/account/password", { current: "old", new: "a" }).status).toBe(204);
+    expect(request("POST", "/account/password", { current: "old", new: "é".repeat(512) }).status).toBe(204);
+  });
 });
 
 describe("the demo Queues endpoints", () => {

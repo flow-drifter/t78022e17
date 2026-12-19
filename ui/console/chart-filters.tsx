@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { fmt } from "./model";
+import { fmt } from "./routes";
 
 export const decisionColours: Record<string, string> = { Allowed: "blue", Blocked: "red", Refused: "amber", Failed: "violet", Rewritten: "teal" };
 

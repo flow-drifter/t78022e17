@@ -1,0 +1,856 @@
+import { createContext, useCallback, useId, useRef, useState, type ComponentProps, type ReactNode } from "react";
+import { Select } from "@base-ui/react/select";
+import { Popover } from "@base-ui/react/popover";
+import { Tabs } from "@base-ui/react/tabs";
+import { Switch } from "@base-ui/react/switch";
+import { Dialog } from "@base-ui/react/dialog";
+import {
+  type LucideIcon,
+  Check,
+  CircleQuestionMark,
+  RotateCcw,
+  X,
+  ChevronDown,
+  ChevronRight,
+  Info,
+  TriangleExclamationPoint,
+  Bell,
+  Binoculars,
+  ChartColumn,
+  Gauge,
+  File,
+  Files,
+  List,
+  ChartGantt,
+  FileSearch,
+  Search,
+  RotateCcwClock,
+  Settings,
+  Network,
+} from "lucide-react";
+import { ActionHint } from "./hint";
+import { hasDraft } from "./drafts";
+import { alertTone, newKind, type Go, type Page, type SelectTab } from "./routes";
+
+export { ActionHint, alertTone };
+
+export const ClearErrorContext = createContext<(() => void) | undefined>(undefined);
+
+export function editMark(edited?: boolean) {
+  return edited ? { "data-edited": true, "aria-description": "Unsaved change" } : {};
+}
+
+// Keep the full name for assistive technology, setting search and deep links.
+// Only fixed numeric units move beside the value. Qualifiers like (UTC) stay put.
+export function settingCaption(label: string) {
+  const match = / \((days|minutes|seconds|ms|MiB|%)\)$/.exec(label);
+  return match ? { text: label.slice(0, match.index), unit: match[1] } : { text: label };
+}
+
+export function SettingInput(props: ComponentProps<"input"> & { "aria-label": string }) {
+  const { unit } = settingCaption(props["aria-label"]);
+  if (!unit) return <input {...props} />;
+  return (
+    <span className="unit-input" data-unit={unit}>
+      <input {...props} />
+      <span aria-hidden="true">{unit}</span>
+    </span>
+  );
+}
+
+export function SettingLabel({ label, help, htmlFor }: { label: string; help?: string; htmlFor?: string }) {
+  const { text } = settingCaption(label);
+  const caption = htmlFor ? <label htmlFor={htmlFor}>{text}</label> : text;
+  if (!help) return caption;
+  return (
+    <span className="setting-label">
+      {caption}
+      <Popover.Root modal={false}>
+        <Popover.Trigger type="button" className="setting-help" aria-label={"Help for " + label} openOnHover closeDelay={100}>
+          <CircleQuestionMark size={14} aria-hidden />
+        </Popover.Trigger>
+        <Popover.Portal>
+          <Popover.Positioner className="floating" side="top" sideOffset={5} collisionPadding={10}>
+            <Popover.Popup className="popup setting-explanation">
+              <Popover.Title>{text}</Popover.Title>
+              <Popover.Description>{help}</Popover.Description>
+            </Popover.Popup>
+          </Popover.Positioner>
+        </Popover.Portal>
+      </Popover.Root>
+    </span>
+  );
+}
+
+function formatResetTitle(source: string, baseline: string | undefined, unit: string | undefined): string {
+  if (!baseline) return "Reset to " + source;
+  const suffix = unit && baseline !== "No cap" ? " " + unit : "";
+  return "Reset to " + source + " · " + baseline + suffix;
+}
+
+export function InheritedField({
+  label,
+  headingIcon: Icon,
+  resetLabel,
+  help,
+  description,
+  source = "Picket default",
+  baseline,
+  reset,
+  children,
+  inline = false,
+}: {
+  label: string;
+  headingIcon?: LucideIcon;
+  resetLabel?: string;
+  source?: string;
+  description?: string;
+  help?: string;
+  baseline?: string;
+  reset?: () => void;
+  children: ReactNode;
+  inline?: boolean;
+}) {
+  const status = reset ? "Overridden" : source;
+  const caption = <SettingLabel label={label} help={help} />;
+  const { unit } = settingCaption(label);
+  const resetTitle = formatResetTitle(source, baseline, unit);
+  return (
+    <fieldset className={"inherited-field" + (inline ? " edge-field" : "")} aria-label={label + " · " + status}>
+      <div className={Icon ? "field-source section-title" : "field-source"}>
+        {Icon ? (
+          <h3>
+            <Icon size={16} aria-hidden />
+            {caption}
+          </h3>
+        ) : (
+          caption
+        )}
+        {description && <small className="field-description">{description}</small>}
+        <small className={reset ? "blue" : "muted"} title={status}>
+          {status}
+        </small>
+      </div>
+      {children}
+      {reset && (
+        <button
+          type="button"
+          className="icon reset-field"
+          title={resetTitle}
+          aria-label={resetLabel ?? "Reset " + label + " to default"}
+          onClick={reset}
+        >
+          <RotateCcw size={14} />
+        </button>
+      )}
+    </fieldset>
+  );
+}
+
+// The option or button owns the selected state and keyboard interaction.
+export function MultiCheck() {
+  return (
+    <span className="multi-check" aria-hidden>
+      <Check size={12} strokeWidth={3} />
+    </span>
+  );
+}
+
+export type Dependency = {
+  page: "groups" | "proxies" | "secrets" | "stores" | "queues";
+  select: (id: string) => void;
+  trigger: React.RefObject<HTMLButtonElement | null>;
+  unifi?: boolean;
+  coreRequired?: boolean;
+  encrypted?: boolean;
+  lookup?: boolean;
+  independent?: boolean;
+};
+
+export type ChoiceOption = { value: string; label: ReactNode };
+
+export function Choice({
+  value,
+  options,
+  label,
+  onChange,
+  small = false,
+  create,
+  unavailable,
+  inherited,
+  edited,
+}: {
+  value: string;
+  options: readonly ChoiceOption[];
+  label: string;
+  onChange: (id: string) => void;
+  small?: boolean;
+  unavailable?: (id: string) => string | undefined;
+  create?: Omit<Dependency, "select" | "trigger"> & { open: (request: Dependency) => void };
+  inherited?: ReactNode;
+  edited?: boolean;
+}) {
+  const trigger = useRef<HTMLButtonElement>(null);
+  const selected = options.find((opt) => opt.value === value)?.label;
+  const items: ChoiceOption[] = create
+    ? [...options, { value: "$create", label: <span className="blue">+ Create {newKind(create.page)}</span> }]
+    : [...options];
+  return (
+    <Select.Root
+      modal={false}
+      value={inherited !== undefined && selected === undefined ? null : value}
+      onValueChange={(v) => {
+        if (create && v === "$create") {
+          const { open, ...request } = create;
+          open({ ...request, select: onChange, trigger });
+        } else if (v !== null) onChange(v);
+      }}
+      items={items}
+    >
+      <Select.Trigger ref={trigger} {...editMark(edited)} className={"choice" + (small ? " small" : "")} aria-label={label}>
+        <Select.Value className="choice-value" title={typeof selected === "string" ? selected : undefined} placeholder={inherited}>
+          {value === "" ? inherited : undefined}
+        </Select.Value>
+        <Select.Icon>
+          <ChevronDown size={14} />
+        </Select.Icon>
+      </Select.Trigger>
+      <Select.Portal>
+        <Select.Positioner className="floating" sideOffset={6} align="start" alignItemWithTrigger={false}>
+          <Select.Popup className="popup choices">
+            <Select.List>
+              {items.map((opt) => {
+                const reason = unavailable?.(opt.value);
+                return (
+                  <Select.Item className="option" key={opt.value} value={opt.value} disabled={!!reason}>
+                    <Select.ItemText>{opt.label}</Select.ItemText>
+                    {reason ? <small>{reason}</small> : <Check className="single-check" aria-hidden size={14} />}
+                  </Select.Item>
+                );
+              })}
+            </Select.List>
+          </Select.Popup>
+        </Select.Positioner>
+      </Select.Portal>
+    </Select.Root>
+  );
+}
+
+export function Pop({
+  trigger,
+  label,
+  children,
+  active = false,
+  buttonClass = "icon",
+}: {
+  trigger: ReactNode;
+  label: string;
+  children: ReactNode;
+  active?: boolean;
+  buttonClass?: string;
+}) {
+  return (
+    <Popover.Root modal={false}>
+      <Popover.Trigger className={buttonClass + (active ? " selected" : "")} aria-label={label} title={label}>
+        {trigger}
+      </Popover.Trigger>
+      <Popover.Portal>
+        <Popover.Positioner className="floating" sideOffset={8} align="end" collisionPadding={10}>
+          <Popover.Popup className="popup pop">
+            <Popover.Title className="pop-title">{label}</Popover.Title>
+            {children}
+          </Popover.Popup>
+        </Popover.Positioner>
+      </Popover.Portal>
+    </Popover.Root>
+  );
+}
+
+export function Toggle({
+  value,
+  onChange,
+  label,
+  help,
+  inline,
+  edited,
+}: {
+  value: boolean;
+  onChange: (v: boolean) => void;
+  label: string;
+  help?: string;
+  inline?: boolean;
+  edited?: boolean;
+}) {
+  const id = useId();
+  const control = (
+    <Switch.Root id={help ? id : undefined} aria-label={label} className="switch" {...editMark(edited)} checked={value} onCheckedChange={onChange}>
+      <Switch.Thumb />
+    </Switch.Root>
+  );
+  if (inline) return control;
+  if (help)
+    return (
+      <div className="setting">
+        <SettingLabel label={label} help={help} htmlFor={id} />
+        {control}
+      </div>
+    );
+  return (
+    <label className="setting">
+      <span>{label}</span>
+      {control}
+    </label>
+  );
+}
+
+const panelIcons = {
+  Overview: Binoculars,
+  Timeline: ChartGantt,
+  "Recorded evidence": FileSearch,
+  History: RotateCcwClock,
+  Activity: ChartColumn,
+  Performance: Gauge,
+  Records: List,
+  File,
+  Files,
+  Settings,
+  Assignments: Network,
+};
+
+export type PanelItem = { label: keyof typeof panelIcons; content: ReactNode };
+
+export function Panels({
+  items,
+  tab,
+  setTab,
+}: {
+  items: readonly PanelItem[];
+  tab: string;
+  setTab: SelectTab;
+}) {
+  return (
+    <Tabs.Root
+      className="detail-tabs"
+      value={items.some((item) => item.label === tab) ? tab : (items[0]?.label ?? "")}
+      onValueChange={(v) => setTab(String(v))}
+    >
+      <Tabs.List className="tabs" aria-label="Details">
+        {items.map(({ label: n }) => {
+          const Icon = panelIcons[n];
+          return (
+            <Tabs.Tab
+              key={n}
+              value={n}
+              aria-label={n}
+              nativeButton={false}
+              render={<a href={setTab.link(n).href} />}
+              onClick={(event) => {
+                if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) event.preventBaseUIHandler();
+                else event.preventDefault();
+              }}
+            >
+              <Icon size={19} aria-hidden />
+              <span className="tab-label" aria-hidden>
+                {n}
+              </span>
+            </Tabs.Tab>
+          );
+        })}
+      </Tabs.List>
+      {items.map(({ label: n, content }) => (
+        <Tabs.Panel data-panel={n} keepMounted={n === "Settings" || n === "Records"} className="tab-body" value={n} key={n}>
+          {content}
+        </Tabs.Panel>
+      ))}
+    </Tabs.Root>
+  );
+}
+
+export function State({ tone = "gray", attention, children }: { tone?: string; attention?: boolean; children: ReactNode }) {
+  return (
+    <span className={"state " + tone}>
+      {attention && <AlertIcon severity={tone === "red" ? "critical" : "warning"} size={16} />}
+      {children}
+    </span>
+  );
+}
+
+export function ListSearch({ label, ...props }: ComponentProps<"input"> & { label: string }) {
+  return (
+    <label className="source-search">
+      <Search />
+      <input type="search" aria-label={label} placeholder={label} {...props} />
+    </label>
+  );
+}
+
+export type FactRow = { label: string; value: ReactNode };
+
+export function FactList({ rows }: { rows: readonly FactRow[] }) {
+  return (
+    <dl className="facts">
+      {rows.map(({ label: name, value }) => (
+        <div key={name}>
+          <dt>{name}</dt>
+          <dd>{value ?? "—"}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
+
+export function SettingsGroup({
+  title,
+  summary,
+  icon: Icon,
+  open,
+  children,
+}: {
+  title: string;
+  icon: LucideIcon;
+  summary?: ReactNode;
+  open?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <details className="section edge-group settings-group" open={open}>
+      <summary>
+        <Icon size={16} />
+        <span className="group-heading">{title}</span>
+        <ChevronDown size={15} />
+        {summary && <small>{summary}</small>}
+      </summary>
+      {children}
+    </details>
+  );
+}
+
+export function Section({
+  title,
+  icon: Icon,
+  action,
+  children,
+}: {
+  title: ReactNode;
+  icon?: LucideIcon;
+  action?: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <section className="section">
+      <div className="section-title">
+        <h3>
+          {Icon && <Icon size={16} aria-hidden />}
+          {title}
+        </h3>
+        {action}
+      </div>
+      {children}
+    </section>
+  );
+}
+
+export function Identity({ icon, title, children }: { icon: ReactNode; title?: ReactNode; children: ReactNode }) {
+  return (
+    <div className="identity">
+      {icon}
+      <div>
+        {title && <h2>{title}</h2>}
+        <div className="under">{children}</div>
+      </div>
+    </div>
+  );
+}
+
+export type AlertSeverity = "critical" | "warning" | "info";
+type AlertAppearance = { severity: AlertSeverity; state?: string };
+
+export function alertColour({ severity, state }: AlertAppearance) {
+  return state === "resolved" ? "gray" : alertTone[severity];
+}
+
+export function AlertIcon({ severity, state, size }: AlertAppearance & { size?: number }) {
+  const Icon = severity === "info" ? Bell : TriangleExclamationPoint;
+  return <Icon aria-hidden className={alertColour({ severity, state })} size={size} />;
+}
+
+export function Note({
+  children,
+  severity,
+  title,
+  action,
+}: {
+  children: ReactNode;
+  severity?: "warning" | "critical";
+  title?: ReactNode;
+  action?: ReactNode;
+}) {
+  return (
+    <div className={severity ? "note " + alertTone[severity] : "note"}>
+      {severity ? <AlertIcon severity={severity} size={16} /> : <Info aria-hidden size={16} />}
+      <div>
+        {title && (
+          <div className="note-heading">
+            <strong>{title}</strong>
+            {action}
+          </div>
+        )}
+        {children}
+      </div>
+    </div>
+  );
+}
+
+function linkType(page: Page) {
+  if (page === "unifi") return "Gateway";
+  if (page === "clients") return "Client";
+  if (page === "queries") return "Query";
+  const name = newKind(page);
+  return name && name.charAt(0).toUpperCase() + name.slice(1);
+}
+
+export function LinkRow({
+  go,
+  page,
+  id,
+  search,
+  label,
+  showType,
+  meta = showType ? linkType(page) : undefined,
+  icon,
+}: {
+  go: Go;
+  page: Page;
+  id?: string;
+  search?: string;
+  label: ReactNode;
+  showType?: boolean;
+  meta?: ReactNode;
+  icon?: ReactNode;
+}) {
+  return (
+    <a className="linkrow" {...go.link(page, id, search)}>
+      {icon}
+      <span>{label}</span>
+      {meta && <small>{meta}</small>}
+      <ChevronRight size={14} />
+    </a>
+  );
+}
+
+export function QuickActions({ children }: { children: ReactNode }) {
+  return (
+    <section className="quick-actions">
+      <h3>Quick actions</h3>
+      <div>{children}</div>
+    </section>
+  );
+}
+
+export function UnavailableAction({ reason, children }: { reason: ReactNode; children: ReactNode }) {
+  return (
+    <ActionHint hint={reason} disabled>
+      <button type="button" className="action secondary" aria-disabled="true">
+        {children}
+      </button>
+    </ActionHint>
+  );
+}
+
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return value !== null && (typeof value === "object" || typeof value === "function") && "then" in value && typeof value.then === "function";
+}
+
+export type ActionProps = {
+  label: string;
+  hint?: string;
+  title: string;
+  submit: string;
+  children: ReactNode;
+  apply: () => void | Promise<void>;
+  icon?: ReactNode;
+};
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function runActionSubmit(
+  apply: () => void | Promise<void>,
+  callbacks: {
+    onStartAsync: () => void;
+    onDone: () => void;
+    onError: (msg: string) => void;
+  },
+) {
+  try {
+    const res = apply();
+    if (!isPromiseLike(res)) {
+      callbacks.onDone();
+      return;
+    }
+    callbacks.onStartAsync();
+    void Promise.resolve(res).then(
+      () => callbacks.onDone(),
+      (err: unknown) => callbacks.onError(errorText(err)),
+    );
+  } catch (err) {
+    callbacks.onError(errorText(err));
+  }
+}
+
+function ActionDialogBody({
+  blocked,
+  busy,
+  danger,
+  submit,
+  error,
+  onSubmit,
+  children,
+}: {
+  blocked: boolean;
+  busy: boolean;
+  danger: boolean;
+  submit: string;
+  error: string;
+  onSubmit: () => void;
+  children: ReactNode;
+}) {
+  if (blocked) {
+    return <Dialog.Description>Apply or cancel your changes before deleting this record.</Dialog.Description>;
+  }
+  const submitClass = danger ? "primary action destructive" : "primary action";
+  return (
+    <form
+      onSubmit={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!busy) onSubmit();
+      }}
+    >
+      {children}
+      {error && (
+        <div role="alert">
+          <Note severity="warning" title="Action failed">
+            {error}
+          </Note>
+        </div>
+      )}
+      <div className="editor-footer">
+        <Dialog.Close className="secondary action" disabled={busy}>
+          Cancel
+        </Dialog.Close>
+        <button type="submit" className={submitClass} disabled={busy}>
+          {submit}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+// A centred dialog is for a fixed action with nothing to configure.
+export function Action({
+  label,
+  hint,
+  title,
+  submit,
+  children,
+  apply,
+  danger = false,
+  deletesRecord = false,
+  icon,
+}: ActionProps & { danger?: boolean; deletesRecord?: boolean }) {
+  const [open, setOpen] = useState(false);
+  const [blocked, setBlocked] = useState(false);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const triggerClass = danger ? "action secondary danger" : "action secondary";
+
+  const handleSubmit = () => {
+    runActionSubmit(apply, {
+      onStartAsync: () => {
+        setBusy(true);
+        setError("");
+      },
+      onDone: () => {
+        setBusy(false);
+        setOpen(false);
+      },
+      onError: (msg) => {
+        setBusy(false);
+        setError(msg);
+      },
+    });
+  };
+
+  return (
+    <Dialog.Root
+      open={open}
+      onOpenChange={(next) => {
+        if (busy && !next) return;
+        if (next) setBlocked(deletesRecord && hasDraft());
+        setOpen(next);
+        setError("");
+      }}
+    >
+      <ActionHint hint={hint}>
+        <Dialog.Trigger className={triggerClass}>
+          {icon}
+          {label}
+        </Dialog.Trigger>
+      </ActionHint>
+      <Dialog.Portal>
+        <Dialog.Backdrop className="scrim" />
+        <Dialog.Popup className="popup editor">
+          <div className="editor-head">
+            <Dialog.Title>{blocked ? "Unsaved changes" : title}</Dialog.Title>
+            <Dialog.Close className="icon" aria-label="Close dialog" disabled={busy}>
+              <X />
+            </Dialog.Close>
+          </div>
+          <ActionDialogBody
+            blocked={blocked}
+            busy={busy}
+            danger={danger}
+            submit={submit}
+            error={error}
+            onSubmit={handleSubmit}
+          >
+            {children}
+          </ActionDialogBody>
+        </Dialog.Popup>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}
+
+function finishInlineEdit(
+  form: HTMLFormElement,
+  action: () => void | Promise<void>,
+  setBusy: (busy: boolean) => void,
+  setError: (error: string) => void,
+) {
+  form.dataset.finishing = "";
+  let asyncPending = false;
+  try {
+    const res = action();
+    if (isPromiseLike(res)) {
+      asyncPending = true;
+      setBusy(true);
+      setError("");
+      void Promise.resolve(res).then(
+        () => {
+          delete form.dataset.finishing;
+          setBusy(false);
+          setError("");
+        },
+        (e: unknown) => {
+          delete form.dataset.finishing;
+          setBusy(false);
+          setError(errorText(e));
+        },
+      );
+    } else {
+      setError("");
+    }
+  } catch (e) {
+    setError(errorText(e));
+  } finally {
+    if (!asyncPending) delete form.dataset.finishing;
+  }
+}
+
+function InlineEditFooter({
+  footerNote,
+  shownError,
+  busy,
+  submitDisabled,
+  submit,
+}: {
+  footerNote?: ReactNode;
+  shownError: string;
+  busy: boolean;
+  submitDisabled: boolean;
+  submit: string;
+}) {
+  return (
+    <div className="inline-footer">
+      {footerNote}
+      {shownError && (
+        <div role="alert">
+          <Note severity="warning" title="Changes not saved">
+            {shownError}
+          </Note>
+        </div>
+      )}
+      <button type="reset" className="action" disabled={busy}>
+        Cancel
+      </button>
+      <button className="primary action" type="submit" disabled={submitDisabled || busy}>
+        {submit}
+      </button>
+    </div>
+  );
+}
+
+export function InlineEdit({
+  submit = "Apply Changes",
+  submitDisabled = false,
+  unsaved,
+  dirty,
+  cancel,
+  apply,
+  error: externalError,
+  footerNote,
+  children,
+}: {
+  submit?: string;
+  submitDisabled?: boolean;
+  unsaved?: boolean;
+  dirty: boolean;
+  cancel: () => void;
+  apply: () => void | Promise<void>;
+  error?: string;
+  footerNote?: ReactNode;
+  children: ReactNode;
+}) {
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const clearError = useCallback(() => setError(""), []);
+
+  const shownError = externalError || error;
+
+  return (
+    <form
+      className="inline-edit"
+      data-unsaved={(unsaved ?? dirty) || undefined}
+      onReset={(e) => {
+        e.preventDefault();
+        if (!busy) finishInlineEdit(e.currentTarget, cancel, setBusy, setError);
+      }}
+      onInvalidCapture={(e) => {
+        const group = (e.target as HTMLElement).closest("details");
+        if (group) group.open = true;
+      }}
+      onChange={() => setError("")}
+      onSubmit={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (dirty && !submitDisabled && !busy) {
+          finishInlineEdit(e.currentTarget, apply, setBusy, setError);
+        }
+      }}
+    >
+      <ClearErrorContext.Provider value={clearError}>{children}</ClearErrorContext.Provider>
+      {dirty && (
+        <InlineEditFooter
+          footerNote={footerNote}
+          shownError={shownError}
+          busy={busy}
+          submitDisabled={submitDisabled}
+          submit={submit}
+        />
+      )}
+    </form>
+  );
+}

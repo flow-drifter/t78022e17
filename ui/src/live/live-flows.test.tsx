@@ -1,0 +1,673 @@
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import { makeQueryClient } from "@/lib/query-client";
+import { qk } from "@/api/queries/keys";
+import { alertFrame } from "@/test/events";
+import { mockApi, reply, type Call } from "@/test/mock-api";
+import { openSocket, reconnect, socket } from "@/test/sockets";
+import { LiveApp } from "./app";
+
+function renderLive(path: string) {
+  window.history.replaceState(null, "", path);
+  const qc = makeQueryClient({ retry: false });
+  return { qc, ...render(<LiveApp queryClient={qc} />) };
+}
+
+describe("live Core writes, conflicts, dataset replacement, activation alerts, and routes", () => {
+  it("relies on Core 422 validation for session limits, uses view.stored for reset, handles 409 conflict & overwrite errors, and confirms once", async () => {
+    let settingsVersion = "v1";
+    let idle = "1h";
+    let lifetime = "12h";
+    let stored: string[] = [];
+    let failOverwrite = false;
+
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/settings",
+        pure: true,
+        body: () => ({
+          version: settingsVersion,
+          stored,
+          release_keys: ["RWSamplePublicKey0001"],
+          settings: {
+            web: { port: 8443, session_idle: idle, session_lifetime: lifetime, names: ["picket.home.arpa"] },
+            downloads: { port: 8444 },
+            edge_api: { port: 8445 },
+            edge_dns: { name: "dns.home.arpa" },
+          },
+          lanca: { zones: ["home.arpa"], fingerprint: "SHA256:test", clock_synced: true, listeners: [] },
+        }),
+      },
+      {
+        method: "PUT",
+        path: "/settings",
+        refuses: true,
+        body: (c: Call) => {
+          const web = (c.body as { web?: { session_idle?: string | null; session_lifetime?: string | null } }).web;
+          if (web?.session_idle === "800m") {
+            return reply(422, {
+              error: {
+                code: "invalid",
+                message: "invalid settings",
+                issues: [
+                  {
+                    severity: "error",
+                    entity: "settings",
+                    id: "web.session_lifetime",
+                    code: "bad_setting",
+                    message: "must be at least web.session_idle and at most 30d",
+                  },
+                ],
+              },
+            });
+          }
+          const base = c.query.get("base_version");
+          if (base !== null && base !== settingsVersion) {
+            return reply(409, {
+              error: { code: "settings_changed", message: "settings changed elsewhere" },
+            });
+          }
+          if (base === null && failOverwrite) {
+            return reply(503, {
+              error: { code: "unavailable", message: "core database busy" },
+            });
+          }
+          if (web && "session_idle" in web) {
+            if (web.session_idle === null) {
+              idle = "1h";
+              stored = stored.filter((k) => k !== "web.session_idle");
+            } else if (typeof web.session_idle === "string") {
+              idle = web.session_idle;
+              if (!stored.includes("web.session_idle")) stored = [...stored, "web.session_idle"];
+            }
+          }
+          if (web && "session_lifetime" in web) {
+            if (web.session_lifetime === null) {
+              lifetime = "12h";
+              stored = stored.filter((k) => k !== "web.session_lifetime");
+            } else if (typeof web.session_lifetime === "string") {
+              lifetime = web.session_lifetime;
+              if (!stored.includes("web.session_lifetime")) stored = [...stored, "web.session_lifetime"];
+            }
+          }
+          settingsVersion = "v3";
+          return {
+            version: settingsVersion,
+            stored,
+            release_keys: ["RWSamplePublicKey0001"],
+            settings: {
+              web: { port: 8443, session_idle: idle, session_lifetime: lifetime, names: ["picket.home.arpa"] },
+              downloads: { port: 8444 },
+              edge_api: { port: 8445 },
+              edge_dns: { name: "dns.home.arpa" },
+            },
+            lanca: { zones: ["home.arpa"], fingerprint: "SHA256:test", clock_synced: true, listeners: [] },
+          };
+        },
+      },
+    ]);
+
+    renderLive("/admin");
+    await screen.findByRole("heading", { name: "Administration" });
+    const idleInput = await screen.findByLabelText("Idle timeout (minutes)");
+    expect((idleInput as HTMLInputElement).value).toBe("60");
+
+    // Validation is delegated to Core's 422 response and mapped to the inline .field-error.
+    fireEvent.change(idleInput, { target: { value: "800" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => {
+      const inlineError = document.querySelector(".field-error");
+      expect(inlineError?.textContent).toMatch(/must be at least web\.session_idle/i);
+    });
+
+    // Simulate another admin changing settings on Core -> 409 settings_changed conflict.
+    settingsVersion = "v2";
+    fireEvent.change(idleInput, { target: { value: "90" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText("Settings changed elsewhere")).toBeInTheDocument();
+
+    // Failed overwrite surfaces the error instead of swallowing it.
+    failOverwrite = true;
+    fireEvent.click(screen.getByRole("button", { name: "Save mine over it" }));
+    expect(await screen.findByText(/core database busy/i)).toBeInTheDocument();
+
+    // Trigger another conflict, then succeed with overwrite -> single confirmation toast.
+    settingsVersion = "v2b";
+    failOverwrite = false;
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText("Settings changed elsewhere")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Save mine over it" }));
+    expect(await screen.findByText("Changes saved")).toBeInTheDocument();
+    expect(idle).toBe("90m");
+
+    // Resetting a stored override sends null explicitly (driven by view.stored, not a hardcoded default).
+    fireEvent.click(await screen.findByRole("button", { name: "Reset Idle timeout (minutes) to default" }));
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText("Changes saved")).toBeInTheDocument();
+    expect(idle).toBe("1h");
+    const lastPut = api.calls.filter((c) => c.method === "PUT" && c.path === "/settings").at(-1);
+    expect(lastPut?.body).toEqual({ web: { session_idle: null } });
+  });
+
+  it("shows delayed activation failure details (cause, gateway, resource, logs) and auto-resolves on WS alert event", async () => {
+    let alertState: "open" | "resolved" = "open";
+    let alertHistory = [{ at: "2026-11-24T01:00:00Z", change: "raised", detail: null }];
+
+    const makeAlert = () => ({
+      id: 42,
+      kind: "edge_activation_failed",
+      dedupe_key: "edge_activation_failed:e-home:bundle:block-common",
+      title: "Home gateway failed to activate block-common",
+      type: "operational",
+      area: "health",
+      severity: "warning",
+      edge: "e-home",
+      bundle: "block-common",
+      feed: null,
+      feed_provider: null,
+      first_seen: "2026-11-24T01:00:00Z",
+      last_seen: "2026-11-24T01:02:00Z",
+      count: 2,
+      state: alertState,
+      resolved_by_hand: false,
+      details: {
+        edge: "e-home",
+        target: { bundle: "block-common", head: "abcdef1234567890abcdef1234567890" },
+        part: "shards/0",
+        stage: "verify",
+        reason: "bundle shard checksum mismatch",
+      },
+    });
+
+    mockApi([
+      {
+        method: "GET",
+        path: "/alerts",
+        body: (c: Call) => {
+          const a = makeAlert();
+          const wantState = c.query.get("state");
+          const items = !wantState || wantState === a.state ? [a] : [];
+          return { items, next_cursor: null };
+        },
+      },
+      {
+        method: "GET",
+        path: "/alerts/42",
+        body: () => ({
+          alert: makeAlert(),
+          history: alertHistory,
+          history_dropped: 0,
+        }),
+      },
+      {
+        method: "GET",
+        path: "/edges",
+        body: {
+          items: [
+            {
+              id: "e-home",
+              name: "Home gateway",
+              status: { edge: "e-home", online: true, last_seen: "2026-11-24T01:05:00Z", conditions: [] },
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/edges/e-home/status",
+        body: {
+          edge: "e-home",
+          name: "Home gateway",
+          online: true,
+          last_seen: "2026-11-24T01:05:00Z",
+          alert_after_s: 120,
+          conditions: [],
+          requests: [],
+          named: [],
+          release_state: { next: "none", running: "0.2.0", offered: "0.2.0" },
+          activation: {
+            state: "retrying",
+            target: "cfg-1234567890abcdef",
+            failure: {
+              component: "bundle",
+              id: "block-common",
+              stage: "verify",
+              part: "shards/0",
+              reason: "bundle shard checksum mismatch",
+              head: "abcdef1234567890",
+              attempts: 2,
+            },
+          },
+        },
+      },
+      {
+        method: "GET",
+        path: "/diagnostics/edges/e-home",
+        body: {
+          items: [
+            { id: "d1", at: "2026-11-24T01:02:00Z", severity: "error", text: "bundle shard checksum mismatch" },
+          ],
+          next_cursor: null,
+          gap: null,
+        },
+      },
+    ]);
+
+    renderLive("/alerts/42");
+    await screen.findByRole("heading", { name: "Alerts" });
+    openSocket();
+
+    // Cause (stage, part, reason), gateway, resource, and logs are all visible and linked.
+    expect(await screen.findByText("bundle shard checksum mismatch")).toBeInTheDocument();
+    expect(screen.getByText("verify")).toBeInTheDocument();
+    expect(screen.getByText("shards/0")).toBeInTheDocument();
+    expect(screen.getByText(/Bundle · block-common/)).toBeInTheDocument();
+
+    // Gateway confirmed activation -> Core resolves alert and emits WS alert frame.
+    alertState = "resolved";
+    alertHistory = [
+      { at: "2026-11-24T01:00:00Z", change: "raised", detail: null },
+      { at: "2026-11-24T01:04:00Z", change: "resolved", detail: null },
+    ];
+    act(() => {
+      socket().emit(alertFrame([{ id: 42, kind: "edge_activation_failed", state: "resolved", count: 2 }]));
+    });
+
+    expect(await screen.findByText("Cleared automatically")).toBeInTheDocument();
+    expect(
+      screen.getByText(/confirmed activation and Core resolved this alert automatically/i),
+    ).toBeInTheDocument();
+
+    // Navigating to the linked gateway shows live activation failure details, and diagnostics shows edge logs.
+    fireEvent.click(screen.getByRole("link", { name: /Home gateway.*Gateway · Online/i }));
+    expect(await screen.findByRole("heading", { name: "UniFi Devices" })).toBeInTheDocument();
+    expect(await screen.findByText("retrying")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("link", { name: /Open gateway logs/i }));
+    expect(await screen.findByRole("heading", { name: "Diagnostics" })).toBeInTheDocument();
+    expect(await screen.findByText("bundle shard checksum mismatch")).toBeInTheDocument();
+  });
+
+  it("surfaces dataset replacement and Core updates across WebSocket reconnects", async () => {
+    let dataset = "d-0001";
+    let version = "0.2.0";
+
+    mockApi([
+      {
+        method: "GET",
+        path: "/identity",
+        body: () => ({
+          instance_id: "inst-1",
+          fingerprint: "SHA256:core",
+          dataset,
+          version,
+          lanca_zones: ["home.arpa"],
+          services: { downloads: "", root: "", downloads_http: null, metrics: null },
+        }),
+      },
+      { method: "GET", path: "/alerts", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
+    ]);
+
+    renderLive("/overview");
+    await screen.findByText("0.2.0");
+    openSocket();
+
+    await reconnect(() => {
+      dataset = "d-0002";
+      version = "0.3.0";
+    });
+
+    expect(await screen.findByText("Core data replaced")).toBeInTheDocument();
+    expect(await screen.findByText(/Picket Core updated to v0\.3\.0/)).toBeInTheDocument();
+  });
+
+  it("renders failed reads with Retry, keeps unconnected pages honest, and shows Not Found for unknown routes", async () => {
+    let failAlerts = true;
+    mockApi([
+      {
+        method: "GET",
+        path: "/alerts",
+        refuses: true,
+        body: () =>
+          failAlerts
+            ? reply(500, { error: { code: "internal", message: "database locked" } })
+            : { items: [], next_cursor: null },
+      },
+      { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
+    ]);
+
+    renderLive("/alerts");
+    expect(await screen.findByText("Could not load alerts")).toBeInTheDocument();
+    expect(screen.getByText(/database locked/i)).toBeInTheDocument();
+    // Never substitutes demo alerts on error.
+    expect(screen.queryByText(/Family tablet/i)).not.toBeInTheDocument();
+
+    failAlerts = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("No alerts.")).toBeInTheDocument();
+
+    // Unconnected route shows honest unavailable state.
+    fireEvent.click(screen.getByRole("link", { name: "Profiles" }));
+    expect(await screen.findByText("Profiles is not connected yet")).toBeInTheDocument();
+
+    // Unknown route shows Page not found.
+    window.history.pushState(null, "", "/does-not-exist");
+    act(() => {
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    expect(await screen.findByRole("heading", { name: "Page not found", level: 1 })).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByText(/\/does-not-exist/)).toBeInTheDocument());
+  });
+
+  it("paginates alerts via Load more and resolves, reopens, and deletes alerts against real endpoints", async () => {
+    let resolved = false;
+    let deleted = false;
+    const makeRow = (id: number, title: string, state: "open" | "resolved", byHand: boolean) => ({
+      id,
+      kind: "edge_offline",
+      dedupe_key: `edge_offline:e-${id}`,
+      title,
+      type: "operational",
+      area: "health",
+      severity: "critical",
+      edge: `e-${id}`,
+      bundle: null,
+      feed: null,
+      feed_provider: null,
+      first_seen: "2026-11-24T01:00:00Z",
+      last_seen: "2026-11-24T01:05:00Z",
+      count: 1,
+      state,
+      resolved_by_hand: byHand,
+      details: {},
+    });
+
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/alerts",
+        body: (c: Call) => {
+          if (c.query.get("cursor") === "page2") {
+            return { items: [makeRow(2, "Older gateway offline", "open", false)], next_cursor: null };
+          }
+          const first = deleted ? [] : [makeRow(1, "Primary gateway offline", resolved ? "resolved" : "open", resolved)];
+          return { items: first, next_cursor: "page2" };
+        },
+      },
+      {
+        method: "GET",
+        path: "/alerts/1",
+        body: () => ({
+          alert: makeRow(1, "Primary gateway offline", resolved ? "resolved" : "open", resolved),
+          history: [{ at: "2026-11-24T01:00:00Z", change: "raised", detail: null }],
+          history_dropped: 0,
+        }),
+      },
+      {
+        method: "POST",
+        path: "/alerts/1/resolve",
+        status: 204,
+        body: () => {
+          resolved = true;
+          return undefined;
+        },
+      },
+      {
+        method: "POST",
+        path: "/alerts/1/reopen",
+        status: 204,
+        body: () => {
+          resolved = false;
+          return undefined;
+        },
+      },
+      {
+        method: "DELETE",
+        path: "/alerts/1",
+        status: 204,
+        body: () => {
+          deleted = true;
+          return undefined;
+        },
+      },
+      { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
+    ]);
+
+    renderLive("/alerts");
+    expect(await screen.findByText("Primary gateway offline")).toBeInTheDocument();
+    expect(screen.queryByText("Older gateway offline")).not.toBeInTheDocument();
+
+    // Load next cursor page.
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+    expect(await screen.findByText("Older gateway offline")).toBeInTheDocument();
+
+    // Open alert #1, Resolve -> Reopen -> Delete.
+    fireEvent.click(screen.getByRole("link", { name: /Primary gateway offline/i }));
+    fireEvent.click(await screen.findByRole("button", { name: "Resolve" }));
+    expect(await screen.findByText("Alert resolved")).toBeInTheDocument();
+
+    fireEvent.click(await screen.findByRole("button", { name: "Reopen" }));
+    expect(await screen.findByText("Alert reopened")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Delete alert" }));
+    expect(await screen.findByText("Alert deleted")).toBeInTheDocument();
+    expect(api.calls.some((c) => c.method === "DELETE" && c.path === "/alerts/1")).toBe(true);
+  });
+
+  it("shows honest load errors in bundle/lookup inspectors instead of not-found, and exports edge diagnostics from Core", async () => {
+    let failBundles = true;
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/bundles",
+        refuses: true,
+        body: () =>
+          failBundles
+            ? reply(503, { error: { code: "unavailable", message: "bundle store busy" } })
+            : { items: [], next_cursor: null },
+      },
+      { method: "GET", path: "/bundle-status", body: [] },
+      {
+        method: "GET",
+        path: "/edges",
+        body: {
+          items: [
+            {
+              id: "e-home",
+              name: "Home gateway",
+              status: { edge: "e-home", online: true, last_seen: "2026-11-24T01:05:00Z", conditions: [] },
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/diagnostics/edges/e-home",
+        body: { items: [], next_cursor: null, gap: null },
+      },
+      {
+        method: "GET",
+        path: "/diagnostics/edges/e-home/export",
+        refuses: true,
+        body: () => reply(503, { error: { code: "busy", message: "edge export in progress" } }),
+      },
+    ]);
+
+    renderLive("/bundles/block-common");
+    expect(await screen.findByText("Could not load bundle")).toBeInTheDocument();
+    expect(screen.queryByText("Bundle not found")).not.toBeInTheDocument();
+
+    failBundles = false;
+    fireEvent.click(screen.getAllByRole("button", { name: "Retry" })[0]!);
+    expect(await screen.findByText("Bundle not found")).toBeInTheDocument();
+
+    // Gateway diagnostics export hits Core's /diagnostics/edges/{id}/export endpoint.
+    window.history.pushState(null, "", "/diagnostics/e-home");
+    act(() => {
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    });
+    await screen.findByRole("heading", { name: "Diagnostics" });
+    fireEvent.click(await screen.findByRole("button", { name: "Download logs" }));
+    expect(await screen.findByText("Could not export logs")).toBeInTheDocument();
+    expect(screen.getByText(/edge export in progress/i)).toBeInTheDocument();
+    expect(api.calls.some((c) => c.method === "GET" && c.path === "/diagnostics/edges/e-home/export")).toBe(true);
+  });
+
+  it("pins settings base_version across background refreshes and prompts before browser Back discards drafts", async () => {
+    let settingsVersion = "v1";
+    let lifetime = "12h";
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/settings",
+        pure: true,
+        body: () => ({
+          version: settingsVersion,
+          stored: [],
+          release_keys: [],
+          settings: {
+            web: { port: 8443, session_idle: "1h", session_lifetime: lifetime, names: [] },
+            downloads: { port: 8444 },
+            edge_api: { port: 8445 },
+          },
+          lanca: { zones: [], fingerprint: "SHA256:test", clock_synced: true, listeners: [] },
+        }),
+      },
+      {
+        method: "PUT",
+        path: "/settings",
+        refuses: true,
+        body: (c: Call) => {
+          if (c.query.get("base_version") !== settingsVersion) {
+            return reply(409, { error: { code: "settings_changed", message: "changed while editing" } });
+          }
+          return reply(200, {
+            version: "v3",
+            stored: ["web.session_idle"],
+            release_keys: [],
+            settings: {
+              web: { port: 8443, session_idle: "90m", session_lifetime: lifetime, names: [] },
+              downloads: { port: 8444 },
+              edge_api: { port: 8445 },
+            },
+            lanca: { zones: [], fingerprint: "SHA256:test", clock_synced: true, listeners: [] },
+          });
+        },
+      },
+    ]);
+
+    const { qc } = renderLive("/admin");
+    const idleInput = await screen.findByLabelText("Idle timeout (minutes)");
+    fireEvent.change(idleInput, { target: { value: "90" } });
+
+    // Background refresh brings v2 while user is editing v1.
+    settingsVersion = "v2";
+    lifetime = "6h";
+    await act(async () => {
+      await qc.refetchQueries({ queryKey: qk.settings, exact: true });
+    });
+    await waitFor(() =>
+      expect(screen.getByLabelText<HTMLInputElement>("Maximum session (minutes)").value).toBe("360"),
+    );
+
+    // Apply must still send base_version=v1 so Core refuses instead of silently overwriting v2.
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText("Settings changed elsewhere")).toBeInTheDocument();
+    const putCall = api.calls.find((c) => c.method === "PUT" && c.path === "/settings");
+    expect(putCall?.query.get("base_version")).toBe("v1");
+
+    // Browser Back while draft is unsaved prompts confirm and stays when cancelled.
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
+    const goSpy = vi.spyOn(window.history, "go").mockImplementation(() => {});
+    window.history.replaceState({ picketIndex: 0 }, "", "/overview");
+    act(() => {
+      window.dispatchEvent(new PopStateEvent("popstate", { state: { picketIndex: -1 } }));
+    });
+    expect(confirmSpy).toHaveBeenCalledWith("Discard unsaved changes?");
+    expect(goSpy).toHaveBeenCalledWith(1);
+    expect(screen.getByRole("heading", { name: "Administration" })).toBeInTheDocument();
+
+    confirmSpy.mockReturnValue(true);
+    act(() => {
+      window.dispatchEvent(new PopStateEvent("popstate", { state: { picketIndex: -1 } }));
+    });
+    expect(await screen.findByRole("heading", { name: "Overview" })).toBeInTheDocument();
+  });
+
+  it("distinguishes manual and automatic resolutions and manual reopens in alert history", async () => {
+    mockApi([
+      { method: "GET", path: "/alerts", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/alerts/7",
+        body: {
+          alert: {
+            id: 7,
+            kind: "edge_offline",
+            dedupe_key: "edge_offline:e-1",
+            title: "Gateway offline",
+            type: "operational",
+            area: "health",
+            severity: "warning",
+            edge: null,
+            bundle: null,
+            feed: null,
+            feed_provider: null,
+            first_seen: "2026-11-24T01:00:00Z",
+            last_seen: "2026-11-24T01:10:00Z",
+            count: 2,
+            state: "open",
+            resolved_by_hand: false,
+            details: {},
+          },
+          history: [
+            { at: "2026-11-24T01:00:00Z", change: "raised", detail: null },
+            { at: "2026-11-24T01:02:00Z", change: "resolved", detail: { by: "hand" } },
+            { at: "2026-11-24T01:03:00Z", change: "reopened_by_hand", detail: null },
+            { at: "2026-11-24T01:05:00Z", change: "resolved", detail: null },
+            { at: "2026-11-24T01:08:00Z", change: "reopened", detail: null },
+            { at: "2026-11-24T01:10:00Z", change: "repeated", detail: null },
+          ],
+          history_dropped: 0,
+        },
+      },
+    ]);
+
+    renderLive("/alerts/7/history");
+    expect(await screen.findByText("Resolved by hand")).toBeInTheDocument();
+    expect(screen.getByText("Reopened by hand")).toBeInTheDocument();
+    expect(screen.getByText("Cleared automatically")).toBeInTheDocument();
+    expect(screen.getByText("Reopened")).toBeInTheDocument();
+    expect(screen.getByText("Alert opened")).toBeInTheDocument();
+    expect(screen.getByText("Detected again")).toBeInTheDocument();
+  });
+
+  it("does not fetch diagnostics for an offline gateway", async () => {
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/edges",
+        body: {
+          items: [
+            {
+              id: "e-offline",
+              name: "Cabin gateway",
+              status: { edge: "e-offline", online: false, last_seen: "2026-11-24T01:00:00Z", conditions: [] },
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+    ]);
+
+    renderLive("/diagnostics/e-offline");
+    expect(await screen.findByText(/Gateway logs are unavailable while disconnected/i)).toBeInTheDocument();
+    expect(api.calls.some((c) => c.path === "/diagnostics/edges/e-offline")).toBe(false);
+  });
+});

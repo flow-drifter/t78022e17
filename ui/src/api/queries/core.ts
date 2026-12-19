@@ -2,11 +2,12 @@
 import * as React from "react";
 import { CancelledError, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { client, request, unwrap } from "../http";
+import { notePageDataset } from "../dataset";
 import { ApiError } from "../errors";
 import { noteSessionView, session } from "../session";
 import { DEFAULT_DOWNLOAD_MIB, type DownloadCap } from "@/lib/import-file";
 import { fetchAllPages } from "../entities";
-import type { Issue, Page, SecretView, SettingsView } from "../types";
+import type { AccountPreferences, AccountView, Issue, Page, SecretView, SettingsView } from "../types";
 import { qk, READ_ON_OPEN } from "./keys";
 import { serialised } from "./entities";
 import {
@@ -17,13 +18,40 @@ import {
   subscribeJobsConfirmation,
 } from "../jobs-order";
 
-/** Core's identity; read again whenever the event socket opens, for its version (READ_ON_OPEN, app-shell.tsx). */
-export function useIdentity() {
+/** Core's identity; read again whenever the event socket opens, for its version (READ_ON_OPEN). */
+export function useIdentity(opts: { enabled?: boolean } = {}) {
   return useQuery({
     queryKey: qk.identity,
-    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/identity", { signal })),
+    queryFn: async ({ signal }) => {
+      const info = await unwrap(client.GET("/api/ui/v1/identity", { signal }));
+      notePageDataset(info.dataset);
+      return info;
+    },
     staleTime: 5 * 60_000,
     meta: READ_ON_OPEN,
+    enabled: opts.enabled ?? true,
+  });
+}
+
+/** The signed-in account's details and saved UI preferences (`GET account`). */
+export function useAccount(opts: { enabled?: boolean } = {}) {
+  return useQuery({
+    queryKey: qk.account,
+    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/account", { signal })),
+    staleTime: 5 * 60_000,
+    enabled: opts.enabled ?? true,
+  });
+}
+
+/** Saves the signed-in account's UI preferences (`PUT account/preferences`), serialised in order. */
+export function useSaveAccountPreferences() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: AccountPreferences) =>
+      serialised("account-preferences", () => unwrap(client.PUT("/api/ui/v1/account/preferences", { body }))),
+    onSuccess: (view: AccountView) => {
+      qc.setQueryData(qk.account, view);
+    },
   });
 }
 
@@ -33,7 +61,8 @@ export function useIdentity() {
  * once (the 401 opens the sign-in: api/session.ts), and again after a sign-in or a password
  * change.
  */
-export function useSession() {
+export function useSession(opts: { enabled?: boolean } = {}) {
+  const enabled = opts.enabled ?? true;
   return useQuery({
     queryKey: qk.session,
     queryFn: async ({ signal }) => {
@@ -49,13 +78,14 @@ export function useSession() {
     },
     staleTime: Infinity,
     retry: false,
+    enabled: () => enabled && session.get() === "ok",
   });
 }
 
 /** Session dates belong to the current cookie. A confirmed rotation retires the previous
  * view even when the next GET fails and the query still holds its last successful response. */
-export function useSessionDetails() {
-  const query = useSession();
+export function useSessionDetails(opts: { enabled?: boolean } = {}) {
+  const query = useSession(opts);
   React.useSyncExternalStore((listener) => session.subscribe(listener), session.generation);
   const view = query.data && session.view();
   return { query, view };
@@ -66,11 +96,12 @@ export function useSessionDetails() {
  * view read last (e.g. the LAN CA tab while core's clock isn't synchronised: no event says when
  * it is).
  */
-export function useSettings(opts: { refetchInterval?: (view: SettingsView | undefined) => number | false } = {}) {
+export function useSettings(opts: { enabled?: boolean; refetchInterval?: (view: SettingsView | undefined) => number | false } = {}) {
   const poll = opts.refetchInterval;
   return useQuery({
     queryKey: qk.settings,
     queryFn: ({ signal }) => fetchSettings(signal),
+    enabled: opts.enabled ?? true,
     refetchInterval: poll ? (q) => poll(q.state.data) : undefined,
   });
 }

@@ -5,7 +5,7 @@ import { act, waitFor } from "@testing-library/react";
 export interface FakeSocket {
   open(): void;
   emit(data: unknown): void;
-  onclose: (() => void) | null;
+  onclose: ((e?: { code: number }) => void) | null;
 }
 
 /** Every socket the page opened, oldest first. */
