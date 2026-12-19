@@ -2623,9 +2623,19 @@ async fn editing_the_provider_clears_last_and_checks_configs() {
         .iter()
         .map(|m| m["id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids, vec!["alphamountain_threat_1000", "github", "http", "misp"]);
+    assert_eq!(
+        ids,
+        vec![
+            "alphamountain_threat_1000",
+            "emerging_threats",
+            "github",
+            "http",
+            "misp"
+        ]
+    );
     assert_eq!(mods[1]["lists_files"], true);
-    assert_eq!(mods[3]["lists_files"], true);
+    assert_eq!(mods[2]["lists_files"], true);
+    assert_eq!(mods[4]["lists_files"], true);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2723,7 +2733,7 @@ async fn in_block_common(c: &Core, feed: &str) -> bool {
 async fn presets_install_and_restore() {
     let c = core_with(None, None).await;
     let list = get_json(&c, "/feed-presets").await;
-    assert_eq!(list.as_array().unwrap().len(), 9);
+    assert_eq!(list.as_array().unwrap().len(), 10);
     let r = ui(&c, Method::POST, "/feed-presets/private-ipv4")
         .json(&json!({}))
         .send()
@@ -4446,4 +4456,335 @@ async fn daily_summaries_active_counts_and_defanged_search() {
         rt_st["original_signatures"], 2,
         "round-tripped Suricata export must retain both signatures: {rt_st}"
     );
+}
+
+fn et_open_test_archive() -> (Vec<u8>, String) {
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut sid = 2_000_000u32;
+    for preset_id in ["emerging-threats-open", "emerging-threats-open-alerts"] {
+        let p = picket_core::feeds::presets::get(preset_id).unwrap();
+        let files = p.provider.as_ref().unwrap()["files"].as_array().unwrap();
+        for f in files {
+            let path = f["match"].as_str().unwrap();
+            if !seen.insert(path.to_string()) {
+                continue;
+            }
+            sid += 1;
+            let body = if path == "rules/compromised-ips.txt" {
+                "198.51.100.10\n198.51.100.11\n".as_bytes().to_vec()
+            } else if path == "rules/compromised.rules" {
+                format!(
+                    "alert ip [198.51.100.10] any -> $HOME_NET any (msg:\"ET COMPROMISED\"; sid:{sid}; rev:1;)\n"
+                )
+                .into_bytes()
+            } else if path == "rules/botcc.rules"
+                || path == "rules/drop.rules"
+                || path == "rules/dshield.rules"
+                || path == "rules/threatview_CS_c2.rules"
+                || path == "rules/ciarmy.rules"
+                || path == "rules/tor.rules"
+            {
+                let octet = (sid % 200) + 20;
+                format!(
+                    "alert ip [203.0.113.{octet}] any -> $HOME_NET any (msg:\"ET IP {sid}\"; sid:{sid}; rev:1;)\n"
+                )
+                .into_bytes()
+            } else {
+                format!(
+                    "alert dns $HOME_NET any -> any any (msg:\"ET DNS {sid}\"; dns.query; content:\"bad-{sid}.example\"; endswith; sid:{sid}; rev:1;)\n"
+                )
+                .into_bytes()
+            };
+            entries.push((path.to_string(), body));
+        }
+    }
+    entries.push((
+        "rules/emerging-p2p.rules".into(),
+        b"alert dns $HOME_NET any -> any any (msg:\"ET P2P\"; dns.query; content:\"p2p.example\"; sid:2999999; rev:1;)\n"
+            .to_vec(),
+    ));
+    let tar_entries: Vec<(&[u8], u8, &[u8])> = entries
+        .iter()
+        .map(|(n, b)| (n.as_bytes(), b'0', b.as_slice()))
+        .collect();
+    let gz = picket_provider_sdk::testkit::gzip(&picket_provider_sdk::testkit::tar(&tar_entries));
+    let md5 = picket_core::modules::download::emerging_threats::md5::hex_digest(&gz);
+    (gz, md5)
+}
+
+async fn bundle_feed_ids(c: &Core, bundle: &str) -> Vec<String> {
+    get_json(c, &format!("/bundles/{bundle}")).await["feeds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["feed"].as_str().unwrap().to_string())
+        .collect()
+}
+
+async fn preset_installed(c: &Core, preset_id: &str) -> bool {
+    get_json(c, "/feed-presets")
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == preset_id)
+        .unwrap()["installed"]
+        .as_bool()
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn emerging_threats_shared_provider_block_and_alerts_presets() {
+    let (archive, md5) = et_open_test_archive();
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let version = Arc::new(Mutex::new("11360".to_string()));
+    let srv = TestServer::start(&["rules.emergingthreats.net"], {
+        let down = down.clone();
+        let version = version.clone();
+        move |req| {
+            if down.load(std::sync::atomic::Ordering::SeqCst) {
+                return Reply::status(503);
+            }
+            let ver = version.lock().unwrap().clone();
+            let etag = format!("\"v-{ver}\"");
+            match req.path.as_str() {
+                "/open/suricata-8.0.7/version.txt" => {
+                    if req.header("if-none-match") == Some(etag.as_str()) {
+                        return Reply::status(304);
+                    }
+                    Reply::ok(format!("{ver}\n")).header("etag", &etag)
+                }
+                "/open/suricata-8.0.7/emerging.rules.tar.gz" => Reply::ok(archive.clone()),
+                "/open/suricata-8.0.7/emerging.rules.tar.gz.md5" => Reply::ok(format!("{md5}\n")),
+                _ => Reply::status(404),
+            }
+        }
+    })
+    .await;
+
+    let c = core_with(Some(&srv), None).await;
+
+    // Install both presets while ET is unreachable so both wait in preset_pending on one provider.
+    let (st, v1) = install_preset(&c, "emerging-threats-open").await;
+    assert_eq!(st, StatusCode::OK, "{v1}");
+    assert_eq!(v1["created"], true);
+    assert_eq!(v1["provider"], "emerging-threats");
+
+    let (st, v2) = install_preset(&c, "emerging-threats-open-alerts").await;
+    assert_eq!(st, StatusCode::OK, "{v2}");
+    assert_eq!(v2["created"], false);
+    assert_eq!(v2["provider"], "emerging-threats");
+
+    assert_eq!(sql_i64(&c, "SELECT count(*) FROM preset_pending").await, 2);
+    assert_eq!(
+        preset_pending(&c, "emerging-threats-open").await["bundle"],
+        "block-common"
+    );
+    assert_eq!(
+        preset_pending(&c, "emerging-threats-open-alerts").await["bundle"],
+        "ids-common"
+    );
+    assert!(preset_installed(&c, "emerging-threats-open").await);
+    assert!(preset_installed(&c, "emerging-threats-open-alerts").await);
+    assert!(!preset_installed(&c, "emerging-threats-open-ids").await);
+
+    // Conflicting IDS-only install is refused without modifying config.
+    let (st, conflict) = install_preset(&c, "emerging-threats-open-ids").await;
+    assert_eq!(st, StatusCode::CONFLICT, "{conflict}");
+
+    wait_until("initial failed check finished", || async {
+        !c.state.feeds.is_checking("emerging-threats")
+    })
+    .await;
+
+    // Bring ET online: discovery creates all 30 feeds across both bundles and populates them.
+    srv.clear();
+    down.store(false, std::sync::atomic::Ordering::SeqCst);
+    common::feeds::check_provider(&c, "emerging-threats").await;
+    wait_until("all 30 ET Open feeds created and bundled", || async {
+        provider_feed_ids(&c, "emerging-threats").len() == 30
+            && sql_i64(&c, "SELECT count(*) FROM preset_pending").await == 0
+    })
+    .await;
+
+    let all_feeds = provider_feed_ids(&c, "emerging-threats");
+    let block_feeds = bundle_feed_ids(&c, "block-common").await;
+    let ids_feeds = bundle_feed_ids(&c, "ids-common").await;
+    let et_in_block: Vec<_> = all_feeds
+        .iter()
+        .filter(|id| block_feeds.contains(id))
+        .cloned()
+        .collect();
+    let et_in_ids: Vec<_> = all_feeds
+        .iter()
+        .filter(|id| ids_feeds.contains(id))
+        .cloned()
+        .collect();
+    assert_eq!(et_in_block.len(), 12);
+    assert_eq!(et_in_ids.len(), 18);
+
+    // Wait for every ET feed to finish its ingest run and provider check to settle.
+    wait_until("all 30 ET Open feeds have a run", || async {
+        let mut ready = 0usize;
+        for id in &all_feeds {
+            if runs(&c, id).await >= 1 && !c.state.feeds.is_busy(id) {
+                ready += 1;
+            }
+        }
+        ready == 30 && !c.state.feeds.is_checking("emerging-threats")
+    })
+    .await;
+
+    // Blocking feeds produce entries (including plain compromised-ips.txt); alert feeds produce 0.
+    for id in &et_in_block {
+        assert!(
+            !open_keys(&c, id).is_empty(),
+            "block feed {id} should have entries"
+        );
+    }
+    for id in &et_in_ids {
+        assert!(
+            open_keys(&c, id).is_empty(),
+            "alert-only feed {id} should not block"
+        );
+    }
+
+    // Raw Suricata rules are served for both bundles on the downloads port.
+    let block_rules = client()
+        .get(format!("{}/lists/block-common.rules", c.downloads("http")))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let ids_rules = client()
+        .get(format!("{}/lists/ids-common.rules", c.downloads("http")))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(block_rules.contains("ET COMPROMISED"), "{block_rules}");
+    assert!(ids_rules.contains("ET DNS"), "{ids_rules}");
+
+    // Follow-up check polls only version.txt (304) without re-downloading the archive.
+    srv.clear();
+    common::feeds::check_provider(&c, "emerging-threats").await;
+    wait_until("conditional follow-up check finished", || async {
+        !srv.seen().is_empty() && !c.state.feeds.is_checking("emerging-threats")
+    })
+    .await;
+    let paths: Vec<String> = srv.seen().into_iter().map(|r| r.path).collect();
+    assert_eq!(paths, vec!["/open/suricata-8.0.7/version.txt"]);
+
+    // When version.txt advances, one single archive download covers all 30 feeds across both bundles.
+    *version.lock().unwrap() = "11361".into();
+    srv.clear();
+    common::feeds::check_provider(&c, "emerging-threats").await;
+    wait_until("version bump check finished", || async {
+        srv.seen()
+            .iter()
+            .any(|r| r.path == "/open/suricata-8.0.7/emerging.rules.tar.gz.md5")
+            && !c.state.feeds.is_checking("emerging-threats")
+    })
+    .await;
+    let archive_gets = srv
+        .seen()
+        .into_iter()
+        .filter(|r| r.path == "/open/suricata-8.0.7/emerging.rules.tar.gz")
+        .count();
+    assert_eq!(
+        archive_gets, 1,
+        "one archive download updates all 30 shared feeds"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn emerging_threats_ids_only_preset() {
+    let (archive, md5) = et_open_test_archive();
+    let srv = TestServer::start(&["rules.emergingthreats.net"], move |req| {
+        match req.path.as_str() {
+            "/open/suricata-8.0.7/version.txt" => Reply::ok("11360\n").header("etag", "\"v-11360\""),
+            "/open/suricata-8.0.7/emerging.rules.tar.gz" => Reply::ok(archive.clone()),
+            "/open/suricata-8.0.7/emerging.rules.tar.gz.md5" => Reply::ok(format!("{md5}\n")),
+            _ => Reply::status(404),
+        }
+    })
+    .await;
+
+    let c = core_with(Some(&srv), None).await;
+    let (st, v) = install_preset(&c, "emerging-threats-open-ids").await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["created"], true);
+
+    wait_until("all 29 IDS-only feeds created and bundled", || async {
+        provider_feed_ids(&c, "emerging-threats").len() == 29
+            && !c.state.feeds.is_checking("emerging-threats")
+            && sql_i64(&c, "SELECT count(*) FROM preset_pending").await == 0
+    })
+    .await;
+
+    let all_feeds = provider_feed_ids(&c, "emerging-threats");
+    let block_feeds = bundle_feed_ids(&c, "block-common").await;
+    let ids_feeds = bundle_feed_ids(&c, "ids-common").await;
+    assert!(all_feeds.iter().all(|id| !block_feeds.contains(id)));
+    assert_eq!(all_feeds.iter().filter(|id| ids_feeds.contains(id)).count(), 29);
+
+    wait_until("all 29 IDS-only feeds ingested", || async {
+        let mut ready = 0usize;
+        for id in &all_feeds {
+            if runs(&c, id).await >= 1 && !c.state.feeds.is_busy(id) {
+                ready += 1;
+            }
+        }
+        ready == 29 && !c.state.feeds.is_checking("emerging-threats")
+    })
+    .await;
+    for id in &all_feeds {
+        assert!(open_keys(&c, id).is_empty(), "IDS-only feed {id} must not block");
+    }
+
+    assert!(preset_installed(&c, "emerging-threats-open-ids").await);
+    assert!(preset_installed(&c, "emerging-threats-open-alerts").await);
+    assert!(!preset_installed(&c, "emerging-threats-open").await);
+    let (st, conflict) = install_preset(&c, "emerging-threats-open").await;
+    assert_eq!(st, StatusCode::CONFLICT, "{conflict}");
+
+    // Installing alerts on top of IDS-only is a clean no-op (all 18 alert files are already present).
+    let (st, v_alerts) = install_preset(&c, "emerging-threats-open-alerts").await;
+    assert_eq!(st, StatusCode::OK, "{v_alerts}");
+    assert_eq!(v_alerts["created"], false);
+    assert_eq!(v_alerts["bundle_added"], false);
+
+    // Deleting one IDS-only feed excludes it and marks the preset uninstalled; reinstalling restores it.
+    let drop_feed = all_feeds[0].clone();
+    let del = ui(&c, Method::DELETE, &format!("/feeds/{drop_feed}"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status(), StatusCode::OK, "{}", del.text().await.unwrap());
+    assert!(!preset_installed(&c, "emerging-threats-open-ids").await);
+    let (st, restored) = install_preset(&c, "emerging-threats-open-ids").await;
+    assert_eq!(st, StatusCode::OK, "{restored}");
+    assert_eq!(restored["feeds"].as_array().unwrap().len(), 29, "{restored}");
+    assert!(preset_installed(&c, "emerging-threats-open-ids").await);
+    wait_until("restored IDS-only feed visible in runtime", || async {
+        provider_feed_ids(&c, "emerging-threats").len() == 29
+    })
+    .await;
+
+    let ids_rules = client()
+        .get(format!("{}/lists/ids-common.rules", c.downloads("http")))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(ids_rules.contains("ET COMPROMISED"), "{ids_rules}");
+    assert!(ids_rules.contains("ET DNS"), "{ids_rules}");
 }

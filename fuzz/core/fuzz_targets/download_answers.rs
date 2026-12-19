@@ -1,11 +1,11 @@
-//! What download modules read from sources (providers.md §3): git pkt-line `ls-refs` answers,
-//! the GitHub trees, commits and contents APIs, alphaMountain's CSV, HTTP header values
-//! (`Content-Range`, `Last-Modified`, `Retry-After`) and list date lines. Never panic; a tree's
-//! entries are repository paths.
+//! What download modules read from sources: git pkt-line `ls-refs` answers, the GitHub trees,
+//! commits and contents APIs, alphaMountain's CSV, Emerging Threats Open version/MD5 sidecars,
+//! HTTP header values (`Content-Range`, `Last-Modified`, `Retry-After`) and list date lines. Never
+//! panic; a tree's entries are repository paths.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use picket_core::modules::download::{alphamountain_threat_1000::csv, dates, github, http};
+use picket_core::modules::download::{alphamountain_threat_1000::csv, dates, emerging_threats, github, http};
 
 fuzz_target!(|data: &[u8]| {
     let _ = github::pktline::parse(data);
@@ -32,11 +32,18 @@ fuzz_target!(|data: &[u8]| {
     }) {
         assert_eq!(stats.kept, kept);
     }
+    let _ = emerging_threats::md5::hex_digest(data);
     let _ = dates::find_date_line(data, None);
     if let Ok(s) = std::str::from_utf8(data) {
+        let now = jiff::Timestamp::now();
         let _ = http::content_range_total(s);
+        let _ = emerging_threats::check_suricata_version(s);
+        let _ = emerging_threats::check_base_url(s);
+        let _ = emerging_threats::parse_version(s);
+        let _ = emerging_threats::parse_md5(s);
+        let _ = emerging_threats::cooldown_from(429, Some(s), now);
         let _ = dates::parse_http_date(s);
         let _ = dates::parse_loose_date(s);
-        let _ = dates::retry_after(s, jiff::Timestamp::now());
+        let _ = dates::retry_after(s, now);
     }
 });

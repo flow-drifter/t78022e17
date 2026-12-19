@@ -2108,6 +2108,7 @@ dependencies = [
  "picket-core",
  "picket-download",
  "picket-download-alphamountain",
+ "picket-download-emerging-threats",
  "picket-download-github",
  "picket-download-http",
  "picket-download-misp",
@@ -2196,6 +2197,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "picket-download-emerging-threats"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "http",
+ "jiff",
+ "picket-provider-sdk",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "picket-download-github"
 version = "0.1.0"
 dependencies = [
@@ -2225,7 +2242,6 @@ dependencies = [
  "async-trait",
  "blake3",
  "bytes",
- "flate2",
  "hex",
  "http",
  "jiff",

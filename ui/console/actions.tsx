@@ -3,7 +3,7 @@ import { Action, ActionHint, InlineEdit, QuickActions, UnavailableAction, type A
 export { Action, ActionHint, InlineEdit, QuickActions, UnavailableAction };
 import { useFeedPolicy } from "./feed-policy";
 import { hasDraft } from "./drafts";
-import { creation, demoId, isArea, type Area } from "./catalog";
+import { creation, demoId, isArea, providerAllowedFormats, providerFixedFile, providerListsFiles, type Area } from "./catalog";
 import type { Duplicable } from "./layers";
 import { DnsAddresses, ProfilePolicy, useProfilePolicy } from "./profile-policy";
 import { icons } from "./icons";
@@ -460,21 +460,25 @@ function validateFeedSaveInput(params: {
   repository: boolean;
   path: string;
   resolved?: FeedFormat;
+  allowedFormats?: readonly string[];
   pendingImport: boolean;
   importing: boolean;
   rules: string | null;
   openImport: () => void;
 }) {
-  const { feed, repository, path, resolved, pendingImport, importing, rules, openImport } = params;
-  if (!feed && repository && !path) throw Error("Enter a repository file.");
-  if (!resolved) throw Error("Choose the file format.");
+  const { feed, repository, path, resolved, allowedFormats, pendingImport, importing, rules, openImport } = params;
+  if (!feed && repository && !path) throw new Error("Enter a repository file.");
+  if (!resolved) throw new Error("Choose the file format.");
+  if (!feed && allowedFormats && !allowedFormats.includes(resolved)) {
+    throw new Error("Choose a format supported by this provider.");
+  }
   if (feed && pendingImport && !importing) {
     openImport();
-    throw Error("Review the pending import before applying changes.");
+    throw new Error("Review the pending import before applying changes.");
   }
-  if (pendingImport && hasDraft()) throw Error("Apply or cancel your changes in Records before importing.");
-  if (rules === null) throw Error("Wait for a valid file or remove it.");
-  if (pendingImport && !rules.trim()) throw Error("The selected input is empty. Switch back to review your draft.");
+  if (pendingImport && hasDraft()) throw new Error("Apply or cancel your changes in Records before importing.");
+  if (rules === null) throw new Error("Wait for a valid file or remove it.");
+  if (pendingImport && !rules.trim()) throw new Error("The selected input is empty. Switch back to review your draft.");
 }
 
 function NewFeedImportSection({
@@ -485,6 +489,7 @@ function NewFeedImportSection({
   path,
   detected,
   resolved,
+  allowedFormats,
   formatFields,
   onSelectProvider,
   onChangeFile,
@@ -497,11 +502,13 @@ function NewFeedImportSection({
   path: string;
   detected?: FeedFormat;
   resolved?: FeedFormat;
+  allowedFormats?: readonly string[];
   formatFields: ReactNode;
   onSelectProvider: (v: string) => void;
   onChangeFile: (v: string) => void;
   onSelectFormat: (v: FeedFormat) => void;
 }) {
+  const choices = allowedFormats ? formatOptions.filter((o) => allowedFormats.includes(o.value)) : formatOptions;
   return (
     <Section title="Import settings" icon={Download}>
       <div className="field">
@@ -520,7 +527,7 @@ function NewFeedImportSection({
         <div className="field">
           Format
           <Choice label="Format" value={resolved ?? ""} inherited="Choose format…"
-            onChange={(v) => onSelectFormat(v as FeedFormat)} options={formatOptions} />
+            onChange={(v) => onSelectFormat(v as FeedFormat)} options={choices} />
           {provider && <small>Couldn’t determine the format from this file.</small>}
         </div>
       )}
@@ -603,8 +610,10 @@ export function FeedSettings({ feed, ctx, cancelNew }: { feed?: Feed; ctx: Detai
   const [provider, setProvider] = useState(feed?.provider ?? "");
   const [file, setFile] = useState(feed?.file ?? "");
   const source = ctx.data.providers.find((p) => p.id === provider);
-  const repository = source?.values.source === "GitHub";
-  const path = repository ? file.trim() : "response";
+  const repository = !!source && providerListsFiles(source.values);
+  const fixedFile = source ? providerFixedFile(source.values) : "response";
+  const allowedFormats = source ? providerAllowedFormats(source.values) : undefined;
+  const path = repository ? file.trim() : fixedFile;
   const detected = source && ctx.demo.detectedFormat(source, path);
   const resolved = feed?.format ?? detected ?? choice ?? (!provider ? "adblock" : undefined);
   const format = resolved ?? "adblock";
@@ -625,7 +634,7 @@ export function FeedSettings({ feed, ctx, cancelNew }: { feed?: Feed; ctx: Detai
     setReplace(false);
   }
   function save() {
-    validateFeedSaveInput({ feed, repository, path, resolved, pendingImport, importing, rules, openImport: () => show("Import") });
+    validateFeedSaveInput({ feed, repository, path, resolved, allowedFormats, pendingImport, importing, rules, openImport: () => show("Import") });
     const ruleText = rules ?? "";
     const lines = ruleText.trim() ? parseList(ruleText, format, feed, replace) : [];
     const changes = { name: name.trim(), enabled, category, ...handling.changes() };
@@ -636,7 +645,7 @@ export function FeedSettings({ feed, ctx, cancelNew }: { feed?: Feed; ctx: Detai
         ...changes,
         id,
         provider: provider || null,
-        file: provider ? file.trim() || "response" : null,
+        file: provider ? file.trim() || fixedFile : null,
         format,
       });
     }
@@ -688,6 +697,7 @@ export function FeedSettings({ feed, ctx, cancelNew }: { feed?: Feed; ctx: Detai
           path={path}
           detected={detected}
           resolved={resolved}
+          allowedFormats={allowedFormats}
           formatFields={handling.formatFields}
           onSelectProvider={(v) => {
             if (v === provider || !discardInput()) return;

@@ -1293,6 +1293,118 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     });
   });
 
+  it("creates Emerging Threats Open providers with Suricata version and restricts manual file formats", async () => {
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/download-modules",
+        body: [
+          { id: "http", lists_files: false, formats: ["adblock", "hosts", "plain", "suricata", "misp-warninglist"] },
+          { id: "emerging_threats", lists_files: true, formats: ["suricata", "plain"], default_feed: { format: "suricata" } },
+        ],
+      },
+      { method: "GET", path: "/secrets", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/sqs-queues", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/feed-providers",
+        body: {
+          items: [
+            {
+              id: "emerging-threats",
+              name: "Emerging Threats Open",
+              module: "emerging_threats",
+              enabled: true,
+              config: { suricata_version: "8.0.7" },
+              trigger: { kind: "dynamic", min_interval: "1h" },
+              files: [],
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/feed-provider-status", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/feed-providers/emerging-threats/status",
+        body: {
+          provider: "emerging-threats",
+          name: "Emerging Threats Open",
+          module: "emerging_threats",
+          enabled: true,
+          checking: false,
+          checks_24h: 1,
+          failures_24h: 0,
+          feeds: [],
+          listing_incomplete: false,
+          skipped: { provider_cap: 0, install_limit: 0, pending: 0 },
+          trigger: "dynamic",
+        },
+      },
+      {
+        method: "GET",
+        path: "/feed-providers/emerging-threats/listing",
+        body: {
+          items: [
+            {
+              file: "rules/compromised-ips.txt",
+              selected: false,
+              feed: null,
+              no_feed: null,
+              confirmed_format: null,
+              detected_format: null,
+              detect_outcome: "unrecognized",
+              detect_candidates: [],
+            },
+          ],
+          prefixes: [],
+          next_cursor: null,
+          listing: { files: 1, complete: true, listed_at: "2026-12-19T05:00:00Z" },
+        },
+      },
+      {
+        method: "POST",
+        path: "/feed-providers",
+        body: { id: "et-mirror", name: "ET Mirror", module: "emerging_threats", enabled: true },
+      },
+      { method: "GET", path: "/feeds", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
+    ]);
+
+    // 1. Creating an emerging_threats provider sends suricata_version and optional base_url (no credentials).
+    const first = renderLive("/providers");
+    fireEvent.click(await screen.findByRole("button", { name: "New provider" }));
+    fireEvent.change(screen.getByPlaceholderText("My feed source"), { target: { value: "ET Mirror" } });
+    fireEvent.click(screen.getByRole("combobox", { name: "Module" }));
+    const etOpt = await screen.findByRole("option", { name: "emerging_threats" });
+    fireEvent.pointerDown(etOpt);
+    fireEvent.mouseUp(etOpt);
+    fireEvent.click(etOpt);
+    expect(screen.queryByRole("combobox", { name: "Credential secret" })).toBeNull();
+    fireEvent.change(await screen.findByPlaceholderText("8.0.7"), { target: { value: "8.0.7" } });
+    fireEvent.change(screen.getByPlaceholderText("https://rules.emergingthreats.net"), {
+      target: { value: "https://mirror.example/et" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Create provider" }));
+    await waitFor(() => {
+      const post = api.calls.find((c) => c.method === "POST" && c.path === "/feed-providers");
+      expect(post?.body).toMatchObject({
+        id: "et-mirror",
+        module: "emerging_threats",
+        config: { suricata_version: "8.0.7", base_url: "https://mirror.example/et" },
+      });
+    });
+    first.unmount();
+
+    // 2. Files tab restricts manual format choices to Suricata and Plain list.
+    renderLive("/providers/emerging-threats/files");
+    fireEvent.click(await screen.findByLabelText("Select rules/compromised-ips.txt"));
+    fireEvent.click(screen.getByRole("button", { name: /1 selected/i }));
+    fireEvent.click(screen.getByRole("combobox", { name: "Format for rules/compromised-ips.txt" }));
+    const optionLabels = (await screen.findAllByRole("option")).map((el) => el.textContent);
+    expect(optionLabels).toEqual(["Plain domains", "Suricata rules"]);
+  });
+
   it("renders Explain exception outcomes accurately and surfaces 409 trial revision conflicts (#1002)", async () => {
     mockApi([
       {

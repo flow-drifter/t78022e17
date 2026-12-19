@@ -2278,6 +2278,14 @@ async fn a_file_added_without_settings_takes_its_modules_defaults() {
         json!({"format": "plain"})
     );
     assert_eq!(
+        module("emerging_threats")["formats"],
+        json!(["suricata", "plain"])
+    );
+    assert_eq!(
+        module("emerging_threats")["default_feed"],
+        json!({"format": "suricata"})
+    );
+    assert_eq!(
         module("http")["formats"],
         json!(["adblock", "hosts", "plain", "suricata", "misp-warninglist"])
     );

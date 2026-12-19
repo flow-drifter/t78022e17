@@ -20,7 +20,7 @@ the pinned helper and updater. From the checkout root on the package build host,
 
 ```sh
 export PICKET_CONSUMER_MANIFEST="$PWD/fixtures/provider-workspace/Cargo.toml"
-export PICKET_DOWNLOAD_IDS='alphamountain_threat_1000 example_list github http misp'
+export PICKET_DOWNLOAD_IDS='alphamountain_threat_1000 emerging_threats example_list github http misp'
 export PICKET_LOOKUP_IDS='dns example_lookup http_json'
 scripts/check-packages.sh assemble
 scripts/check-packages.sh contents

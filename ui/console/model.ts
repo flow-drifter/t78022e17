@@ -652,7 +652,13 @@ function buildProviderListings(api: ApiCall) {
   for (const path of providerPaths) {
     if (path.endsWith(".txt")) hagezi.set(path, hageziFormatForPath(path));
   }
-  return { samples, hagezi };
+  const etPaths = (api("/feed-providers/emerging-threats/listing", "GET", undefined, new URLSearchParams({ q: "/" })) as { items: { file: string }[] }).items.map((r) => r.file);
+  const emergingThreats = new Map<string, FeedFormat | undefined>(
+    etPaths.map((path) => [path, path.endsWith(".txt") ? "plain" : "suricata"]),
+  );
+  const mispPaths = (api("/feed-providers/misp-events/listing", "GET") as { items: { file: string }[] }).items.map((r) => r.file);
+  const misp = new Map<string, FeedFormat | undefined>(mispPaths.map((path) => [path, "plain"]));
+  return { samples, hagezi, emergingThreats, misp };
 }
 
 function resolveOverlapAlert(
@@ -1133,12 +1139,17 @@ export function session() {
   checkHistory.set(community.provider, (api("/feeds/" + community.id + "/checks") as { items: CheckView[] }).items.map(
     ({ id, t, ok, duration_ms }) => ({ id, t, ok, duration_ms, cause: "trigger" }),
   ));
-  const { samples, hagezi } = buildProviderListings(api);
+  const { samples, hagezi, emergingThreats, misp } = buildProviderListings(api);
   function listing(provider: Entry) {
+    if (provider.values.source === "Emerging Threats Open") return emergingThreats;
+    if (provider.values.source === "MISP") return misp;
     return provider.id === "hagezi" || provider.values.preset === "hagezi" ? hagezi : samples;
   }
   function detectedFormat(provider: Entry, file: string) {
-    if (provider.values.source === "GitHub") return listing(provider).get(file);
+    if (provider.values.source === "GitHub" || provider.values.source === "Emerging Threats Open") {
+      return listing(provider).get(file);
+    }
+    if (provider.values.source === "alphaMountain" || provider.values.source === "MISP") return "plain";
     return state.feeds.find((f) => f.provider === provider.id && f.file === file)?.format;
   }
   const feedFiles = (id: string) => state.feeds.filter((f) => f.provider === id);
