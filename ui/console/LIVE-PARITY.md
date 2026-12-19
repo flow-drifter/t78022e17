@@ -37,7 +37,7 @@ Live routes use paths, while the separate offline file uses hashes.
 | `/proxies`, `/sqs-queues`, `/secrets`, `/trust-stores`, `/trust-stores/$storeId`, `/new/trust-store` | Proxies, Queues, Secrets and Stores. Editors and nested creation share saved resources. | Check cancellation, dependency rejection and parent draft preservation against Core for every picker. |
 
 The product decisions in [DEMO-GAPS](DEMO-GAPS.md) and [DEMO-REVIEW](DEMO-REVIEW.md)
-describe the intended scope. Their localhost links require the historical tree (#1023).
+describe the intended scope. Their localhost links require the [historical tree and separate install](DEMO-REVIEW.md#how-to-read-this-review) (#1023).
 The [test inventory](TEST-INVENTORY.md) maps 133 baseline files. A mapped or
 partially retired test is not evidence of a completed live interaction.
 
@@ -62,8 +62,8 @@ partially retired test is not evidence of a completed live interaction.
   listing matched the UI links, filenames, versions and SHA-256 values. The
   ZIP and XPI bytes matched the packaged files and the sizes reported by Core.
   The HTTP warning is covered by the stubbed browser integration test.
-- All six modules from #1034 were present in Cobertura. The missing-source guard
-  remains open. Other review work includes navigation #1013, overrides #1014,
+- All six modules from #1034 were present in Cobertura. The coverage workflow now checks
+  every eligible console source before uploading the report. Other review work includes navigation #1013, overrides #1014,
   accessibility #1015, deterministic checks #1022, IME #1024, contrast #1025 and
   #1039, and remaining minor analysis findings #1036.
 

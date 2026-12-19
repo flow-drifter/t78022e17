@@ -20,6 +20,8 @@ npm run build         # Type-check and build live ui/dist for Core
 npm run build:console # Self-contained offline target/console/Picket.html in the repository root
 npm run lint
 npm test -- --maxWorkers=8
+# To check coverage as in CI, run this instead of the preceding command.
+npm test -- --coverage --maxWorkers=8 && node scripts/check-coverage.mjs
 ./node_modules/.bin/playwright-core install --only-shell chromium
 npm run test:layout   # Check the built live ui/dist under Core's content security policy
 node console/verify-consistency.mjs
