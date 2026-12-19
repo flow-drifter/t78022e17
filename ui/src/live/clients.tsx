@@ -364,9 +364,6 @@ export function LiveClientsPage({
   const activeCount = firstPage?.total ?? rows.filter((r) => (r.seen?.queries ?? 0) > 0).length;
   const activeComplete = firstPage?.complete ?? true;
   const emptyText = rows.length === 0 ? "No client devices seen yet." : "No matching client devices.";
-  const canLoadMore = searchOffPage ? seenSearchQuery.hasNextPage || seenQuery.hasNextPage : seenQuery.hasNextPage;
-  const loadingMore = searchOffPage ? seenSearchQuery.isFetchingNextPage || seenQuery.isFetchingNextPage : seenQuery.isFetchingNextPage;
-  const fetchingMore = searchOffPage ? seenSearchQuery.isFetching || seenQuery.isFetching : seenQuery.isFetching;
 
   return (
     <>
@@ -461,18 +458,26 @@ export function LiveClientsPage({
       </div>
       <footer className="live-pager">
         <output>{formatClientsFooter(visible.length, rows.length, activeCount, activeComplete, range)}</output>
-        {canLoadMore && (
+        {searchOffPage && seenSearchQuery.hasNextPage ? (
           <button
             type="button"
             className="action secondary"
-            disabled={fetchingMore}
-            onClick={() => {
-              if (searchOffPage && seenSearchQuery.hasNextPage) void seenSearchQuery.fetchNextPage();
-              else void seenQuery.fetchNextPage();
-            }}
+            disabled={seenSearchQuery.isFetching}
+            onClick={() => void seenSearchQuery.fetchNextPage()}
           >
-            {loadingMore ? "Loading more…" : "Load more devices"}
+            {seenSearchQuery.isFetchingNextPage ? "Loading more…" : "Load more devices"}
           </button>
+        ) : (
+          seenQuery.hasNextPage && (
+            <button
+              type="button"
+              className="action secondary"
+              disabled={seenQuery.isFetching}
+              onClick={() => void seenQuery.fetchNextPage()}
+            >
+              {seenQuery.isFetchingNextPage ? "Loading more…" : "Load more devices"}
+            </button>
+          )
         )}
       </footer>
     </>
