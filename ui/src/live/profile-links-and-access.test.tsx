@@ -30,58 +30,68 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-function makeClient(overrides: Partial<UnifiClientView> = {}): UnifiClientView {
+function makeStationCommon(edge: string, id: string, mac: string, name: string, ip: string, selected: string) {
   return {
-    edge: "e1",
+    edge,
     generation: "g1",
-    id: "cli-e1",
-    mac: "aa:bb:cc:dd:ee:10",
-    name: "Office Tablet",
+    id,
+    mac,
+    name,
+    ips: [ip],
+    profiles: ["kids"],
+    allowed: [] as string[],
+    effective: [
+      {
+        edge,
+        assignment: "lease-1",
+        ordinary: { profile: "kids", selected, refusal: null },
+        named: { profiles: ["kids"], refusal: null },
+      },
+    ],
+  };
+}
+
+function makeClient(overrides: Partial<UnifiClientView> = {}): UnifiClientView {
+  const edge = overrides.edge ?? "e1";
+  return {
+    ...makeStationCommon(edge, "cli-e1", "aa:bb:cc:dd:ee:10", "Office Tablet", "192.168.10.20", "group_profile"),
     hostname: "office-tablet",
-    ips: ["192.168.10.20"],
     network_id: "lan",
     active: true,
     wired: false,
     groups: [],
-    profiles: ["kids"],
-    allowed: [],
-    effective: [
-      {
-        edge: "e1",
-        assignment: "lease-1",
-        ordinary: { profile: "kids", selected: "group_profile", refusal: null },
-        named: { profiles: ["kids"], refusal: null },
-      },
-    ],
     ...overrides,
   };
 }
 
 function makeDevice(overrides: Partial<UnifiDeviceView> = {}): UnifiDeviceView {
+  const edge = overrides.edge ?? "e1";
   return {
-    edge: "e1",
-    generation: "g1",
-    id: "ap-shared",
-    mac: "bb:00:00:00:00:01",
-    name: "Office AP",
+    ...makeStationCommon(edge, "ap-shared", "bb:00:00:00:00:01", "Office AP", "192.168.10.2", "device_tag"),
     model: "U6-Pro",
     type: "uap",
     is_gateway: false,
     connected: true,
     adoption: "adopted",
-    ips: ["192.168.10.2"],
-    profiles: ["kids"],
-    allowed: [],
-    effective: [
-      {
-        edge: "e1",
-        assignment: "lease-1",
-        ordinary: { profile: "kids", selected: "device_tag", refusal: null },
-        named: { profiles: ["kids"], refusal: null },
-      },
-    ],
     ...overrides,
   };
+}
+
+function baseProfileRoutes() {
+  return [
+    {
+      method: "GET" as const,
+      path: "/profiles",
+      body: { items: [{ id: "kids", name: "Kids", upstream_group: "cf" }], next_cursor: null },
+    },
+    {
+      method: "GET" as const,
+      path: "/upstream-groups",
+      body: { items: [{ id: "cf", name: "Cloudflare" }], next_cursor: null },
+    },
+    { method: "GET" as const, path: "/bundles", body: { items: [], next_cursor: null } },
+    { method: "GET" as const, path: "/forward-zones", body: { items: [], next_cursor: null } },
+  ];
 }
 
 describe("shared UniFi destination identity helpers (#1063)", () => {
@@ -183,14 +193,7 @@ describe("profile member links and unknown-vs-empty access states (#1063)", () =
     ];
 
     mockApi([
-      {
-        method: "GET",
-        path: "/profiles",
-        body: { items: [{ id: "kids", name: "Kids", upstream_group: "cf" }], next_cursor: null },
-      },
-      { method: "GET", path: "/upstream-groups", body: { items: [{ id: "cf", name: "Cloudflare" }], next_cursor: null } },
-      { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/forward-zones", body: { items: [], next_cursor: null } },
+      ...baseProfileRoutes(),
       { method: "GET", path: "/unifi/profile-usage", body: usage },
       {
         method: "GET",
@@ -381,14 +384,7 @@ describe("profile member links and unknown-vs-empty access states (#1063)", () =
     ];
 
     mockApi([
-      {
-        method: "GET",
-        path: "/profiles",
-        body: { items: [{ id: "kids", name: "Kids", upstream_group: "cf" }], next_cursor: null },
-      },
-      { method: "GET", path: "/upstream-groups", body: { items: [{ id: "cf", name: "Cloudflare" }], next_cursor: null } },
-      { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/forward-zones", body: { items: [], next_cursor: null } },
+      ...baseProfileRoutes(),
       {
         method: "GET",
         path: "/unifi/profile-usage",

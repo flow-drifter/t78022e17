@@ -477,7 +477,7 @@ function readInventory(s: DemoState, resource: string, id: string | undefined, q
       const rows = bindings.filter(b => b.profile === p.id);
       const id = p.id ?? "";
       const members = u.stations.filter(inScope).flatMap((d): ProfileMember[] => {
-        const member = { edge: d.edge, kind: isDevice(d) ? "device_tag" as const : "client_group" as const, mac: d.mac, name: d.name };
+        const member = { edge: d.edge, kind: isDevice(d) ? "device_tag" as const : "client_group" as const, id: d.id, mac: d.mac, name: d.name };
         return [...d.profiles.includes(id) ? [{ ...member, role: "profile" as const }] : [], ...d.allowed.includes(id) ? [{ ...member, role: "allow" as const }] : []];
       });
       const objects = selected.flatMap(e => (["client_group", "device_tag"] as const).flatMap(kind =>

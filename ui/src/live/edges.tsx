@@ -1487,9 +1487,10 @@ function EdgeRefusedAllowsSection({ edgeId, go }: Readonly<{ edgeId: string; go:
 
   if (!stale && refused.length === 0) return null;
 
+  const countSuffix = partial ? "+" : "";
   const sectionTitle =
     refused.length > 0
-      ? `Refused temporary allows (${fmt(refused.length)}${partial ? "+" : ""})`
+      ? `Refused temporary allows (${fmt(refused.length)}${countSuffix})`
       : "Refused temporary allows";
 
   return (

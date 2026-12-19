@@ -819,8 +819,18 @@ function ClientNotFoundPanel({
   dismiss: () => void;
 }>) {
   let heading = "Client not found";
-  if (loading) heading = "Client details";
-  else if (error) heading = "Client unavailable";
+  let body: ReactNode = (
+    <Note severity="warning" title="Client not found">
+      <p>This client is not present in the current UniFi inventory or recent query logs.</p>
+    </Note>
+  );
+  if (loading) {
+    heading = "Client details";
+    body = <p>Loading client…</p>;
+  } else if (error) {
+    heading = "Client unavailable";
+    body = <ReadErrorNote title="Could not load client" error={error} retrying={retrying} onRetry={onRetry} />;
+  }
   return (
     <>
       <div className="panel-head">
@@ -830,17 +840,7 @@ function ClientNotFoundPanel({
         </button>
       </div>
       <div className="panel-body">
-        <div className="tab-body">
-          {loading ? (
-            <p>Loading client…</p>
-          ) : error ? (
-            <ReadErrorNote title="Could not load client" error={error} retrying={retrying} onRetry={onRetry} />
-          ) : (
-            <Note severity="warning" title="Client not found">
-              <p>This client is not present in the current UniFi inventory or recent query logs.</p>
-            </Note>
-          )}
-        </div>
+        <div className="tab-body">{body}</div>
       </div>
     </>
   );
