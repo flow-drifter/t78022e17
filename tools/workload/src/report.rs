@@ -206,7 +206,7 @@ fn median(v: &mut [f64]) -> f64 {
 pub type RunMetrics = BTreeMap<String, (f64, Better, String)>;
 
 pub fn summarize(runs: &[RunMetrics]) -> BTreeMap<String, MetricSummary> {
-    let mut names: Vec<&String> = runs.iter().flat_map(|r| r.keys()).collect();
+    let mut names: Vec<&String> = runs.iter().flat_map(BTreeMap::keys).collect();
     names.sort();
     names.dedup();
     let mut out = BTreeMap::new();

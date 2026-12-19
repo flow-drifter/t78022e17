@@ -11,6 +11,7 @@ use rusqlite::{OptionalExtension, Transaction, params};
 
 use super::{Labels, labels};
 use crate::db::Db;
+use std::sync::PoisonError;
 
 /// Core's own event counts are binned to this step at their event time (core.md §10: core
 /// samples its gauges every 30 s), and core writes a presence sample this often.
@@ -66,7 +67,7 @@ pub struct Pending {
 
 impl SeriesCache {
     fn inner(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.shared.inner.lock().unwrap_or_else(|p| p.into_inner())
+        self.shared.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The id of `(name, labels)` in `tx`, creating the series. With `capped`, `None` when the

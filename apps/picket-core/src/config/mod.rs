@@ -36,6 +36,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::settings::Snapshot;
 pub use model::{EntityKind, Model};
 pub use secrets::SecretsKey;
+use std::sync::PoisonError;
 pub use store::{Actor, Op, Outcome, SaveOpts};
 pub use validate::Issue;
 
@@ -91,7 +92,7 @@ pub struct EdgeKeyLocks {
 impl EdgeKeyLocks {
     /// Returns the shared lock for `edge`.
     pub fn get(&self, edge: &str) -> Arc<Mutex<()>> {
-        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(lock) = map.get(edge).and_then(Weak::upgrade) {
             return lock;
         }
@@ -514,7 +515,7 @@ impl ConfigStore {
                 };
                 let edge_key_guard = edge_key_lock
                     .as_ref()
-                    .map(|l| l.lock().unwrap_or_else(|e| e.into_inner()));
+                    .map(|l| l.lock().unwrap_or_else(PoisonError::into_inner));
                 let mut out = store::apply_selected(&tx, clock.now(), kind, op, &actor, opts, &modules)?;
                 let after = store::load_selected(&tx, None, &modules).map_err(CoreError::Other)?;
                 let read = read(&tx, &out)?;

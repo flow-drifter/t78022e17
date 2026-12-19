@@ -659,6 +659,7 @@ pub mod resolver {
     use schemars::JsonSchema;
     use serde::{Deserialize, Serialize};
     use std::net::IpAddr;
+    use std::sync::PoisonError;
 
     /// How long a member that failed is skipped while another works.
     pub const SKIP_FAILED: Duration = Duration::from_secs(30);
@@ -957,7 +958,7 @@ pub mod resolver {
         /// Member indexes in the order to ask them (module docs).
         fn order(&self, now: Instant) -> Vec<usize> {
             order(
-                &self.health.lock().unwrap_or_else(|p| p.into_inner()),
+                &self.health.lock().unwrap_or_else(PoisonError::into_inner),
                 self.order,
                 now,
             )
@@ -981,7 +982,7 @@ pub mod resolver {
     }
 
     fn record(health: &Mutex<Vec<Health>>, i: usize, outcome: Result<Duration, ()>, now: Instant) {
-        let mut g = health.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = health.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(h) = g.get_mut(i) else { return };
         match outcome {
             Ok(rtt) => {

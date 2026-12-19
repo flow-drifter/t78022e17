@@ -31,6 +31,7 @@ use tokio::net::TcpStream;
 use super::route::{Opened, Route};
 use super::stream::{CONNECT_TIMEOUT, SUSPECT_IDLE, SUSPECT_MAX};
 use super::transport::{MAX_ANSWER, TxError};
+use std::sync::PoisonError;
 
 const BACKOFF_MIN: Duration = Duration::from_millis(100);
 const BACKOFF_MAX: Duration = Duration::from_secs(10);
@@ -136,7 +137,7 @@ impl DohTransport {
 
     async fn connect(&self) -> Result<(SendRequest<Full<Bytes>>, Option<Opened>), TxError> {
         {
-            let b = self.backoff.lock().unwrap_or_else(|p| p.into_inner());
+            let b = self.backoff.lock().unwrap_or_else(PoisonError::into_inner);
             if b.next_allowed.is_some_and(|t| Instant::now() < t) {
                 return Err(TxError::Connect("reconnect backing off".into()));
             }
@@ -186,7 +187,7 @@ impl DohTransport {
             Ok(r) => r,
             Err(_) => Err(TxError::Connect("connect timed out".into())),
         };
-        let mut b = self.backoff.lock().unwrap_or_else(|p| p.into_inner());
+        let mut b = self.backoff.lock().unwrap_or_else(PoisonError::into_inner);
         match &r {
             Ok(_) => {
                 b.next_allowed = None;
@@ -214,7 +215,7 @@ impl DohTransport {
             return Ok(c);
         }
         let (s, opened) = self.connect().await?;
-        let mut g = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         g.0 += 1;
         let generation = g.0;
         g.1 = Some(Cached {
@@ -226,10 +227,7 @@ impl DohTransport {
     }
 
     fn current(&self, failed: Option<u64>) -> Option<(u64, SendRequest<Full<Bytes>>)> {
-        let mut g = self
-            .conn
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut g = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         // A tunnel opened with proxy credentials since rotated isn't reused (dropping the last
         // sender closes it once its open streams finish).
         if let (Some(c), Some(r)) = (g.1.as_ref(), &self.route)
@@ -244,7 +242,7 @@ impl DohTransport {
 
     /// Drops the connection of `generation` if it is still the open one: a query on it timed out.
     fn drop_conn(&self, generation: u64) {
-        let mut g = self.conn.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         if g.1.as_ref().is_some_and(|c| c.generation == generation) {
             g.1 = None;
         }

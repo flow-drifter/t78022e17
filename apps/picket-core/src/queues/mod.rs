@@ -37,6 +37,7 @@ use tokio::time::Instant;
 
 use crate::scheduler::{LightLane, LightSlot};
 use crate::state::SharedState;
+use std::sync::PoisonError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -253,7 +254,7 @@ pub enum Refused {
 
 impl<K: Eq + Hash + Clone> Claims<K> {
     pub fn claim(self: &Arc<Self>, key: K, limit: usize) -> Result<Claim<K>, Refused> {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.keys.contains_key(&key) {
             return Err(Refused::Busy);
         }
@@ -278,7 +279,7 @@ impl<K: Eq + Hash + Clone> Claims<K> {
             if !self
                 .state
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .keys
                 .contains_key(key)
             {
@@ -289,7 +290,7 @@ impl<K: Eq + Hash + Clone> Claims<K> {
     }
 
     pub fn running_keys(&self) -> (Activity, Vec<K>) {
-        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let keys = state
             .keys
             .iter()
@@ -300,7 +301,7 @@ impl<K: Eq + Hash + Clone> Claims<K> {
     }
 
     pub fn activity(&self) -> Activity {
-        self.state.lock().unwrap_or_else(|p| p.into_inner()).activity
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).activity
     }
 }
 
@@ -316,7 +317,7 @@ impl<K: Eq + Hash + Send + Sync + 'static> Claim<K> {
     pub(crate) fn start(&mut self) {
         let started = Instant::now();
         {
-            let mut state = self.owner.state.lock().unwrap_or_else(|p| p.into_inner());
+            let mut state = self.owner.state.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(running) = state.keys.get_mut(&self.key) {
                 *running = true;
             }
@@ -343,7 +344,7 @@ impl<K: Eq + Hash + Send + Sync + 'static> Claim<K> {
 
 impl<K: Eq + Hash> Drop for Claim<K> {
     fn drop(&mut self) {
-        let mut state = self.owner.state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self.owner.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.keys.remove(&self.key);
         if let Some(started) = self.started {
             state.activity.running -= 1;

@@ -63,6 +63,7 @@ use super::openapi::{Components, SchemaFn, schema};
 use super::protect::{origin_allowed, request_authority};
 use super::session::{self, Authenticated};
 use crate::state::SharedState;
+use std::sync::PoisonError;
 
 /// Concurrent UI WebSockets (bounded).
 const MAX_SOCKETS: usize = 64;
@@ -1075,7 +1076,7 @@ fn send_slot<T: serde::Serialize>(
     events: &crate::state::UiEvents,
     kind: &str,
 ) -> bool {
-    let taken = slot.lock().unwrap_or_else(|p| p.into_inner()).take();
+    let taken = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
     let Some(ev) = taken else { return false };
     if let Ok(data) = serde_json::to_value(ev) {
         events.send(kind, data);
@@ -1090,7 +1091,7 @@ impl Coalesced {
     /// are never reused).
     pub fn alert(&self, item: AlertEventItem) {
         {
-            let mut g = self.alert.lock().unwrap_or_else(|p| p.into_inner());
+            let mut g = self.alert.lock().unwrap_or_else(PoisonError::into_inner);
             let e = g.get_or_insert_with(AlertEvent::default);
             e.changes = e.changes.saturating_add(1);
             if let Some(listed) = e.alerts.iter_mut().find(|a| a.id == item.id) {
@@ -1111,7 +1112,7 @@ impl Coalesced {
             return;
         }
         {
-            let mut g = self.alert.lock().unwrap_or_else(|p| p.into_inner());
+            let mut g = self.alert.lock().unwrap_or_else(PoisonError::into_inner);
             let e = g.get_or_insert_with(AlertEvent::default);
             e.changes = e.changes.saturating_add(n);
             e.alerts_truncated = true;
@@ -1123,7 +1124,7 @@ impl Coalesced {
     /// [`MAX_EVENT_RUNS`] are.
     pub fn feed_run(&self, run: FeedRunItem) {
         {
-            let mut g = self.feed_run.lock().unwrap_or_else(|p| p.into_inner());
+            let mut g = self.feed_run.lock().unwrap_or_else(PoisonError::into_inner);
             let e = g.get_or_insert_with(FeedRunEvent::default);
             e.stored = e.stored.saturating_add(1);
             if e.runs.len() < MAX_EVENT_RUNS {
@@ -1138,7 +1139,7 @@ impl Coalesced {
     /// Notes a temporary-allow change on `edge` (sent with the next `temp_allow` event).
     pub fn temp_allow(&self, edge: &str, change: AllowChange) {
         {
-            let mut g = self.temp.lock().unwrap_or_else(|p| p.into_inner());
+            let mut g = self.temp.lock().unwrap_or_else(PoisonError::into_inner);
             let e = g.get_or_insert_with(TempAllowEvent::default);
             note_edge(&mut e.edges, &mut e.edges_truncated, edge);
             match change {
@@ -1162,7 +1163,7 @@ impl Coalesced {
             return;
         }
         {
-            let mut g = self.dnssec.lock().unwrap_or_else(|p| p.into_inner());
+            let mut g = self.dnssec.lock().unwrap_or_else(PoisonError::into_inner);
             let e = g.get_or_insert_with(DnssecEvent::default);
             e.results = e.results.saturating_add(n);
             for (k, v) in outcomes {
@@ -1181,7 +1182,7 @@ impl Coalesced {
         }
         self.dnssec_queued
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .get_or_insert_with(DnssecQueuedEvent::default)
             .add(changes);
         self.wake.notify_one();
@@ -1191,7 +1192,7 @@ impl Coalesced {
     /// roots changed (sent with the next `lanca_served` event).
     pub fn lanca_served(&self, edge: &str) {
         {
-            let mut g = self.lanca_served.lock().unwrap_or_else(|p| p.into_inner());
+            let mut g = self.lanca_served.lock().unwrap_or_else(PoisonError::into_inner);
             let e = g.get_or_insert_with(LancaServedEvent::default);
             note_edge(&mut e.edges, &mut e.edges_truncated, edge);
             e.reports = e.reports.saturating_add(1);
@@ -1203,7 +1204,7 @@ impl Coalesced {
     /// is held only to take its event, [`send_slot`]). True when one was sent. The forwarder calls
     /// it once per gap.
     pub(crate) fn send_waiting(&self, events: &crate::state::UiEvents) -> bool {
-        let _order = self.send_order.lock().unwrap_or_else(|p| p.into_inner());
+        let _order = self.send_order.lock().unwrap_or_else(PoisonError::into_inner);
         // Each in turn, never two slot locks at once.
         let sent = [
             send_slot(&self.alert, events, "alert"),
@@ -1220,16 +1221,24 @@ impl Coalesced {
     #[cfg(test)]
     pub(crate) fn take(&self) -> Taken {
         Taken {
-            alert: self.alert.lock().unwrap_or_else(|p| p.into_inner()).take(),
-            feed_run: self.feed_run.lock().unwrap_or_else(|p| p.into_inner()).take(),
-            temp: self.temp.lock().unwrap_or_else(|p| p.into_inner()).take(),
-            dnssec: self.dnssec.lock().unwrap_or_else(|p| p.into_inner()).take(),
+            alert: self.alert.lock().unwrap_or_else(PoisonError::into_inner).take(),
+            feed_run: self
+                .feed_run
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+            temp: self.temp.lock().unwrap_or_else(PoisonError::into_inner).take(),
+            dnssec: self.dnssec.lock().unwrap_or_else(PoisonError::into_inner).take(),
             dnssec_queued: self
                 .dnssec_queued
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .take(),
-            lanca_served: self.lanca_served.lock().unwrap_or_else(|p| p.into_inner()).take(),
+            lanca_served: self
+                .lanca_served
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
         }
     }
 }

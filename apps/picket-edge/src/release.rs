@@ -23,6 +23,7 @@ use picket_api::update::{Pending, compare_versions, is_release_version};
 use crate::edge::Edge;
 use crate::fsutil::{self, WriteOpts};
 use crate::hooks::{HandOff, UpdateHandoff};
+use std::sync::PoisonError;
 
 const AUTO_FIRST: Duration = Duration::from_secs(600);
 const AUTO_MAX: Duration = Duration::from_secs(6 * 3600);
@@ -86,7 +87,7 @@ impl HandoffState {
 }
 
 fn lock_state(st: &Mutex<HandoffState>) -> std::sync::MutexGuard<'_, HandoffState> {
-    st.lock().unwrap_or_else(|p| p.into_inner())
+    st.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The one download slot (edge.md §14: one download at a time), taken in the same lock

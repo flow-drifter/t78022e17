@@ -18,6 +18,7 @@ use crate::secrets;
 use crate::{LookupModule, Preset};
 
 use picket_provider_sdk::check_module_id;
+use std::sync::PoisonError;
 
 /// Why a stored config doesn't fit its module. The message names the field or rule at fault;
 /// secret values are replaced by placeholders before checking, so none can appear in it.
@@ -56,7 +57,7 @@ impl Slot {
             #[cfg(any(test, feature = "testkit"))]
             Source::Fixed(m) => Arc::clone(m),
             Source::Make(make) => {
-                let mut live = self.live.lock().unwrap_or_else(|p| p.into_inner());
+                let mut live = self.live.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Some(m) = live.as_ref().and_then(Weak::upgrade) {
                     return m;
                 }
@@ -74,7 +75,7 @@ impl Slot {
             Source::Make(_) => self
                 .live
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .as_ref()
                 .is_some_and(|w| w.strong_count() > 0),
         }

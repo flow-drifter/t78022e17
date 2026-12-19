@@ -49,6 +49,7 @@ use crate::fast::{FastHandle, Job, MAX_ENTRIES};
 use crate::ipset::IpsetError;
 use crate::rules::Desired;
 use crate::shared::{Mailbox, Shared};
+use std::sync::PoisonError;
 
 /// Frames larger than this take a decode permit.
 const BIG_FRAME: usize = 64 * 1024;
@@ -270,7 +271,7 @@ impl<B: Backend> Server<B> {
     }
 
     fn is_edge(&self, uid: u32) -> bool {
-        let mut g = self.edge_uid.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.edge_uid.lock().unwrap_or_else(PoisonError::into_inner);
         if g.0 == Some(uid) {
             return true;
         }
@@ -523,7 +524,7 @@ impl<B: Backend> Server<B> {
                     .shared
                     .counters
                     .lock()
-                    .unwrap_or_else(|p| p.into_inner())
+                    .unwrap_or_else(PoisonError::into_inner)
                     .take_growth(uid);
                 let b = self.b.clone();
                 let ifaces = protected(&s.interfaces);

@@ -72,6 +72,7 @@ use super::store::{self, ProviderView};
 use crate::config::Model;
 use crate::config::model::LookupProviderDef;
 use crate::state::{AppState, SharedState};
+use std::sync::PoisonError;
 
 /// Rows one provider may hold (README §2 Bounded, capped shares). Re-check deadlines keep a row
 /// per distinct answered name for up to the longest `after` delay (two days by default), so this
@@ -595,7 +596,7 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<Duration> {
             .queue
             .last_refresh
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
         let due = last.is_none_or(|t| now.duration_since(t) >= Duration::from_secs(30));
         if due {
             *last = Some(now);

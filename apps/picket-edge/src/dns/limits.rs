@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::profiles::DeviceKey;
+use std::sync::PoisonError;
 
 const SHARDS: usize = 16;
 pub const MAX_DEVICES_PER_SHARD: usize = 1024;
@@ -98,13 +99,19 @@ impl Drop for Slot {
     fn drop(&mut self) {
         match self.key.take() {
             Some(SlotKey::Device(k)) => {
-                let mut g = self.limiter.shard(&k).lock().unwrap_or_else(|p| p.into_inner());
+                let mut g = self
+                    .limiter
+                    .shard(&k)
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 if let Some(b) = g.devices.get_mut(&k) {
                     b.inflight = b.inflight.saturating_sub(1);
                 }
             }
             Some(SlotKey::Overflow(i)) => {
-                let mut g = self.limiter.shards[i].lock().unwrap_or_else(|p| p.into_inner());
+                let mut g = self.limiter.shards[i]
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
                 g.overflow.inflight = g.overflow.inflight.saturating_sub(1);
             }
             None => {}
@@ -154,7 +161,7 @@ impl DeviceLimiter {
     ) -> Result<Slot, Over> {
         let burst = f64::from(qps.saturating_mul(BURST_SECONDS).max(MIN_BURST));
         let i = self.index(&key);
-        let mut g = self.shards[i].lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.shards[i].lock().unwrap_or_else(PoisonError::into_inner);
         if !g.devices.contains_key(&key) && g.devices.len() >= MAX_DEVICES_PER_SHARD {
             if g.next_sweep.is_none_or(|t| now >= t) {
                 g.next_sweep = Some(now + SWEEP_EVERY);
@@ -187,14 +194,14 @@ impl DeviceLimiter {
     pub fn sweeps(&self) -> u64 {
         self.shards
             .iter()
-            .map(|s| s.lock().unwrap_or_else(|p| p.into_inner()).sweeps)
+            .map(|s| s.lock().unwrap_or_else(PoisonError::into_inner).sweeps)
             .sum()
     }
 
     pub fn devices(&self) -> usize {
         self.shards
             .iter()
-            .map(|s| s.lock().unwrap_or_else(|p| p.into_inner()).devices.len())
+            .map(|s| s.lock().unwrap_or_else(PoisonError::into_inner).devices.len())
             .sum()
     }
 }

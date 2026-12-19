@@ -343,7 +343,7 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
         tuning
             .update_result
             .as_deref()
-            .and_then(|path| path.parent())
+            .and_then(std::path::Path::parent)
             .map(PathBuf::from),
     )));
     hooks.set_helper_probe(Box::new(crate::firewall::FwHelperHooks(Arc::clone(&fw))));

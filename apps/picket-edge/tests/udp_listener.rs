@@ -49,6 +49,7 @@ use picket_edge::edge::Edge;
 use picket_edge::hooks::{Activation, ActivationTarget, Activator};
 use picket_rules::matcher::BundlePurpose;
 use picket_wire::{AnswerLimits, CacheValue, SentQuery};
+use std::sync::PoisonError;
 
 #[global_allocator]
 static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
@@ -59,7 +60,7 @@ static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
 static ALLOC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn serial() -> std::sync::MutexGuard<'static, ()> {
-    ALLOC_LOCK.lock().unwrap_or_else(|p| p.into_inner())
+    ALLOC_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Batches counted per fixture; the least is taken.

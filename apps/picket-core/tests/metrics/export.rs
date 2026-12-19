@@ -546,7 +546,7 @@ async fn ids(c: &common::Core) -> Ids {
         .await
         .unwrap();
     let m = c.state.config.model().await.unwrap();
-    let first = |k: Vec<&String>| k.first().map(|s| s.to_string()).expect("an entity");
+    let first = |k: Vec<&String>| k.first().map(ToString::to_string).expect("an entity");
     Ids {
         provider: "q9".into(),
         feed: first(m.feeds.keys().collect()),

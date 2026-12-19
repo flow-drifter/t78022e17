@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use picket_api::Histogram;
 use picket_api::session::LookupMetrics;
+use std::sync::PoisonError;
 
 #[derive(Debug, Default)]
 pub(crate) struct Metrics {
@@ -45,7 +46,7 @@ impl Metrics {
         let ms = u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
         self.call_ms
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .record(us, ms);
     }
 
@@ -54,7 +55,11 @@ impl Metrics {
         let (evictions, entries, bytes) = ram.unwrap_or_default();
         LookupMetrics {
             calls: get(&self.calls),
-            call_ms: self.call_ms.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+            call_ms: self
+                .call_ms
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
             timeouts: get(&self.timeouts),
             late: get(&self.late),
             errors: get(&self.errors),

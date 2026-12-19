@@ -1771,7 +1771,7 @@ async fn waiting_imports_are_bounded_in_bytes() {
     async fn let_go(c: &Core) {
         wait_until("the refused upload to let go", || async {
             !c.state.feeds.is_busy("agg5")
-                && std::fs::read_dir(c.state.data_dir.join("staging")).map_or(0, |d| d.count()) == 0
+                && std::fs::read_dir(c.state.data_dir.join("staging")).map_or(0, Iterator::count) == 0
         })
         .await;
     }
@@ -1871,7 +1871,7 @@ async fn a_merge_accepted_before_the_feeds_first_run_still_takes_its_list() {
     .send();
     let first_run = async {
         wait_until("the merge accepted, its body arriving", || async {
-            std::fs::read_dir(c.state.data_dir.join("staging")).map_or(0, |d| d.count()) > 0
+            std::fs::read_dir(c.state.data_dir.join("staging")).map_or(0, Iterator::count) > 0
         })
         .await;
         gate.notify_one();
@@ -2406,7 +2406,7 @@ async fn an_untyped_replacement_is_refused_once_the_feeds_first_run_types_it() {
     .send();
     let first_run = async {
         wait_until("the replacement accepted, its body arriving", || async {
-            std::fs::read_dir(c.state.data_dir.join("staging")).map_or(0, |d| d.count()) > 0
+            std::fs::read_dir(c.state.data_dir.join("staging")).map_or(0, Iterator::count) > 0
         })
         .await;
         gate.notify_one();

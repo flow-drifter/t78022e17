@@ -120,6 +120,7 @@ use load::{HeadInfo, Loader};
 use pages::{FilePages, Owner};
 use plan::object::Mode;
 use record::{ConfigMaps, Record};
+use std::sync::PoisonError;
 use store::StepError;
 
 const MIB: usize = 1 << 20;
@@ -1123,7 +1124,10 @@ impl BundleManager {
 
     fn record_attempt_summary(&self, summary: AttemptSummary) {
         const MAX_RECENT_ATTEMPTS: usize = 8;
-        let mut recent = self.recent_attempts.lock().unwrap_or_else(|p| p.into_inner());
+        let mut recent = self
+            .recent_attempts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         recent.retain(|w| w.id != summary.id);
         recent.push_back(summary);
         while recent.len() > MAX_RECENT_ATTEMPTS {
@@ -1136,7 +1140,7 @@ impl BundleManager {
     pub fn attempt_window(&self, attempt_id: &str) -> Option<AttemptSummary> {
         self.recent_attempts
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .rev()
             .find(|w| w.id == attempt_id)
@@ -1152,17 +1156,17 @@ impl BundleManager {
     fn attempt_published(&self) -> bool {
         self.attempt
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .is_some_and(|c| c.published)
     }
 
     fn set_failed_at(&self, c: Option<Component>) {
-        *self.failed_at.lock().unwrap_or_else(|p| p.into_inner()) = c;
+        *self.failed_at.lock().unwrap_or_else(PoisonError::into_inner) = c;
     }
 
     fn follow_result(&self, kind: &'static str, id: &str, failure: Option<String>) {
-        let mut g = self.follow_failed.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.follow_failed.lock().unwrap_or_else(PoisonError::into_inner);
         match failure {
             Some(f) => {
                 g.insert((kind, id.to_owned()), f);
@@ -1177,7 +1181,7 @@ impl BundleManager {
     /// running object names that isn't loaded, with why (#119: "applied" isn't "all loaded").
     fn publish_not_loaded(&self, edge: &Edge, v: &Versions) {
         let storage = store::cold_root(edge).is_some();
-        let failed = self.follow_failed.lock().unwrap_or_else(|p| p.into_inner());
+        let failed = self.follow_failed.lock().unwrap_or_else(PoisonError::into_inner);
         let part = |kind: &'static str, id: &String| NotLoadedPart {
             component: kind.to_owned(),
             id: id.clone(),
@@ -1205,7 +1209,7 @@ impl BundleManager {
     }
 
     fn lock_record(&self) -> std::sync::MutexGuard<'_, Record> {
-        self.record.lock().unwrap_or_else(|p| p.into_inner())
+        self.record.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// A snapshot of `active.json` as held.
@@ -1228,7 +1232,7 @@ impl BundleManager {
             || !self
                 .detached_sets
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .is_empty()
             || self
                 .not_loaded
@@ -1242,7 +1246,7 @@ impl BundleManager {
     pub(crate) fn has_pending_revert(&self) -> bool {
         self.revert_pending
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .is_some()
     }
 
@@ -1290,13 +1294,13 @@ impl BundleManager {
     pub(crate) fn cached_rich(&self, id: &str) -> Option<Arc<RichSegment>> {
         self.rich
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .get(id)
             .and_then(Weak::upgrade)
     }
 
     pub(crate) fn cache_rich(&self, id: &str, r: &Arc<RichSegment>) {
-        let mut g = self.rich.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.rich.lock().unwrap_or_else(PoisonError::into_inner);
         g.retain(|_, w| w.strong_count() > 0);
         g.insert(id.to_owned(), Arc::downgrade(r));
     }
@@ -1308,12 +1312,12 @@ impl BundleManager {
     pub(crate) fn page_verified(&self, id: &str) -> bool {
         self.verified
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .contains(id)
     }
 
     pub(crate) fn mark_page_verified(&self, id: &str) {
-        let mut g = self.verified.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.verified.lock().unwrap_or_else(PoisonError::into_inner);
         if g.len() > pages::MAX_FILES {
             g.clear();
         }
@@ -1394,7 +1398,7 @@ impl BundleManager {
             SwapAttempt::Clear => None,
             SwapAttempt::Preserve => prev.attempt_id.clone(),
             SwapAttempt::Tag => {
-                let mut g = self.attempt.lock().unwrap_or_else(|p| p.into_inner());
+                let mut g = self.attempt.lock().unwrap_or_else(PoisonError::into_inner);
                 if let Some(ctx) = g.as_mut() {
                     ctx.published = true;
                     transferred = true;
@@ -1410,7 +1414,7 @@ impl BundleManager {
             let superseded = self
                 .detached_revert
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .take()
                 .is_some();
             if superseded {
@@ -1424,7 +1428,7 @@ impl BundleManager {
     }
 
     fn lock_journal(&self) -> std::sync::MutexGuard<'_, journal::Journal> {
-        self.journal.lock().unwrap_or_else(|p| p.into_inner())
+        self.journal.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// A journal is pending (#153 §3.7, "Other writers"): an attempt failed and its publications
@@ -1432,7 +1436,7 @@ impl BundleManager {
     fn journal_pending(&self) -> bool {
         self.revert_pending
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .is_some()
             || !self.lock_journal().entries.is_empty()
     }
@@ -1493,7 +1497,7 @@ impl BundleManager {
                     .bundles
                     .iter()
                     .map(|(k, b)| {
-                        let heads = serving_heads(b).iter().map(|h| h.to_string()).collect();
+                        let heads = serving_heads(b).iter().map(ToString::to_string).collect();
                         (k.to_string(), heads)
                     })
                     .collect(),
@@ -1557,10 +1561,7 @@ impl BundleManager {
                     start.elapsed().as_secs(),
                     bytes.div_ceil(MIB)
                 );
-                let mut g = self
-                    .lingering
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut g = self.lingering.lock().unwrap_or_else(PoisonError::into_inner);
                 for h in still_held {
                     let weak = h.weak;
                     g.push(Lingering {
@@ -1613,10 +1614,7 @@ impl BundleManager {
 
     /// Collects all live allocations still held by lingering readers, keyed by address.
     fn lingering_allocations(&self) -> HashMap<*const (), usize> {
-        let mut g = self
-            .lingering
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut g = self.lingering.lock().unwrap_or_else(PoisonError::into_inner);
         g.retain(|l| (l.held)());
         let mut seen = HashMap::new();
         for l in g.iter() {
@@ -1663,14 +1661,8 @@ impl BundleManager {
     /// Adds the allocations of the staged and pending versions built so far (`except` omitted) to
     /// `seen` so shared allocations count once beside the active bundles (#153 §3.5).
     fn collect_staged_allocations(&self, except: Option<&str>, seen: &mut HashMap<*const (), usize>) {
-        let g = self
-            .staged
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let q = self
-            .pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let g = self.staged.lock().unwrap_or_else(PoisonError::into_inner);
+        let q = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         for (k, b) in g.iter().chain(q.iter()) {
             if Some(k.as_str()) != except {
                 b.allocations(seen);
@@ -1680,21 +1672,21 @@ impl BundleManager {
 
     /// Keeps `b` as `bundle`'s staged version (#153 §3.5), built while the old one serves.
     fn stage(&self, bundle: &str, b: &Bundle) {
-        let mut g = self.staged.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.staged.lock().unwrap_or_else(PoisonError::into_inner);
         g.retain(|(k, _)| k != bundle);
         g.push((bundle.to_owned(), Arc::new(b.clone())));
     }
 
     /// Holds `b` as `bundle`'s version for the batch under way to publish (#153 §3.5).
     fn pend(&self, bundle: &str, b: &Bundle) {
-        let mut g = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         g.retain(|(k, _)| k != bundle);
         g.push((bundle.to_owned(), Arc::new(b.clone())));
     }
 
     /// `bundle`'s version the batch under way has built, if any.
     fn pending_of(&self, bundle: &str) -> Option<Arc<Bundle>> {
-        let g = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        let g = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         g.iter().find(|(k, _)| k == bundle).map(|(_, b)| Arc::clone(b))
     }
 
@@ -1702,7 +1694,7 @@ impl BundleManager {
     fn unpend(&self, bundle: &str) {
         self.pending
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .retain(|(k, _)| k != bundle);
     }
 
@@ -1713,11 +1705,15 @@ impl BundleManager {
             return None;
         }
         Some(StepMark {
-            pending: self.pending.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+            pending: self
+                .pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
             dns: self
                 .pending_dns
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .is_some(),
         })
     }
@@ -1730,7 +1726,11 @@ impl BundleManager {
             return;
         };
         let serving = edge.active();
-        let now = self.pending.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let now = self
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let mut bundles: Vec<(Arc<str>, journal::BundleWas)> = now
             .iter()
             .filter_map(|(k, b)| {
@@ -1748,7 +1748,7 @@ impl BundleManager {
             && self
                 .pending_dns
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .is_some();
         self.lock_journal().next_steps.push(journal::Entry {
             names: vec![name.to_owned()],
@@ -1761,19 +1761,27 @@ impl BundleManager {
 
     /// The batch under way has something to publish: a bundle step, or the transitional runtime.
     fn has_pending(&self) -> bool {
-        !self.pending.lock().unwrap_or_else(|p| p.into_inner()).is_empty()
+        !self
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
             || self
                 .pending_dns
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .is_some()
     }
 
     /// Publishes the batch under way in one swap (#153 §3.5), each bundle's parts recorded, with
     /// the transitional runtime when the batch holds its step (§3.9).
     fn publish_pending(&self, edge: &Edge) {
-        let pend = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|p| p.into_inner()));
-        let dns = self.pending_dns.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let pend = std::mem::take(&mut *self.pending.lock().unwrap_or_else(PoisonError::into_inner));
+        let dns = self
+            .pending_dns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         if pend.is_empty() && dns.is_none() {
             return;
         }
@@ -1798,7 +1806,7 @@ impl BundleManager {
         tracing::info!("activation: {why}");
         self.executed
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .divergences
             .push(why);
     }
@@ -1807,7 +1815,10 @@ impl BundleManager {
     #[cfg(feature = "testkit")]
     #[doc(hidden)]
     pub fn executed(&self) -> executed::Executed {
-        self.executed.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        self.executed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// The memory the bundle budget holds now, and of it the replaced parts held past their
@@ -1975,7 +1986,7 @@ impl BundleManager {
         err: &StepError,
     ) {
         let ctx = {
-            let mut g = self.attempt.lock().unwrap_or_else(|p| p.into_inner());
+            let mut g = self.attempt.lock().unwrap_or_else(PoisonError::into_inner);
             match g.as_mut() {
                 Some(c) => c.failed_event_emitted = true,
                 None => self.failed_early.store(true, Relaxed),
@@ -2008,11 +2019,17 @@ impl BundleManager {
 
     /// The parsed head `id` of `bundle` (cached while it is referenced).
     async fn head_info(&self, edge: &Edge, bundle: &str, id: &str) -> Result<Arc<HeadInfo>, StepError> {
-        if let Some(h) = self.heads.lock().unwrap_or_else(|p| p.into_inner()).map.get(id) {
+        if let Some(h) = self
+            .heads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .map
+            .get(id)
+        {
             return Ok(Arc::clone(h));
         }
         let h = Arc::new(load::fetch_head(edge, bundle, id).await?);
-        let mut g = self.heads.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.heads.lock().unwrap_or_else(PoisonError::into_inner);
         if g.map.len() > 4 * record::MAX_ENTRIES
             || g.bytes.saturating_add(h.bytes) > self.tuning.head_cache_bytes
         {
@@ -2028,7 +2045,7 @@ impl BundleManager {
     fn cached_head(&self, id: &str) -> Option<Arc<HeadInfo>> {
         self.heads
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .map
             .get(id)
             .cloned()
@@ -2043,15 +2060,20 @@ impl BundleManager {
         let r = self.lock_record().clone();
         let mut keep: HashSet<String> = HashSet::new();
         for b in ab.bundles.values() {
-            keep.extend(serving_heads(b).iter().map(|h| h.to_string()));
+            keep.extend(serving_heads(b).iter().map(ToString::to_string));
         }
-        for (h, _) in self.cold_base.lock().unwrap_or_else(|p| p.into_inner()).values() {
+        for (h, _) in self
+            .cold_base
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+        {
             keep.insert(h.to_string());
         }
         for h in r.heads.values() {
             keep.extend(h.heads().into_iter().cloned());
         }
-        let mut g = self.heads.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.heads.lock().unwrap_or_else(PoisonError::into_inner);
         g.map.retain(|k, _| keep.contains(k));
         g.bytes = g.map.values().map(|h| h.bytes).sum();
     }
@@ -2333,7 +2355,7 @@ impl BundleManager {
             let targets = self
                 .target_dirs
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .unwrap_or_else(PoisonError::into_inner)
                 .clone();
             for (p, s) in running.iter() {
                 if cfg.verdict_sets.contains_key(p) {
@@ -2484,7 +2506,7 @@ impl BundleManager {
             self.diverge(format!("{} ahead of a step", names.join(", ")));
             self.executed
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .unwrap_or_else(PoisonError::into_inner)
                 .ran
                 .push(names);
         }
@@ -2494,10 +2516,7 @@ impl BundleManager {
             }
         });
         {
-            let mut cold = self
-                .cold_base
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut cold = self.cold_base.lock().unwrap_or_else(PoisonError::into_inner);
             for k in keys {
                 cold.remove(&**k);
             }
@@ -2619,7 +2638,7 @@ impl BundleManager {
         if stage == "budget" {
             return None;
         }
-        let mut g = self.failed_at.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.failed_at.lock().unwrap_or_else(PoisonError::into_inner);
         let c = g.as_ref()?;
         let (b, h) = (c.id.clone()?, c.head.clone()?);
         if c.kind != "bundle" || cfg.bundles.get(&b) != Some(&h) {
@@ -2708,7 +2727,7 @@ impl BundleManager {
             self.has_pending_revert() && (t.cautious || self.revert_cautious.load(Relaxed)),
             Relaxed,
         );
-        let finished_attempt = self.attempt.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let finished_attempt = self.attempt.lock().unwrap_or_else(PoisonError::into_inner).take();
         {
             let mut j = self.lock_journal();
             j.recording = false;
@@ -2720,14 +2739,24 @@ impl BundleManager {
         if !self.journal_pending() && self.follow_deferred.swap(false, Relaxed) {
             self.follow_now.notify_one();
         }
-        self.target_dirs.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        self.target_dirs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         // A staged group an attempt that failed had built: phase 3 took it otherwise.
-        self.staged.lock().unwrap_or_else(|p| p.into_inner()).clear();
-        self.pending.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        self.staged.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         // The part it failed on goes out with the outcome, still under the lock: read later, it
         // could be the next attempt's.
         if let Activation::Retry { at, .. } | Activation::Failed { at, .. } = &mut a
-            && let Some(c) = self.failed_at.lock().unwrap_or_else(|p| p.into_inner()).take()
+            && let Some(c) = self
+                .failed_at
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
         {
             **at = c;
         }
@@ -2783,11 +2812,14 @@ impl BundleManager {
         // fit). Keep `detached_sets` populated until `follow_locations` actually restores them so
         // `ActiveState.attempt_id` stays set across the gap.
         let wake_follow = {
-            let mut ds = self.detached_sets.lock().unwrap_or_else(|p| p.into_inner());
+            let mut ds = self.detached_sets.lock().unwrap_or_else(PoisonError::into_inner);
             let had = !ds.is_empty();
             if matches!(a, Activation::Active) || !self.tuning.revert {
                 ds.clear();
-                *self.detached_revert.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                *self
+                    .detached_revert
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = None;
             }
             had && !matches!(a, Activation::Active)
         };
@@ -2879,7 +2911,7 @@ impl BundleManager {
                 && self
                     .detached_revert
                     .lock()
-                    .unwrap_or_else(|p| p.into_inner())
+                    .unwrap_or_else(PoisonError::into_inner)
                     .is_none()
             {
                 return Activation::Active;
@@ -2965,10 +2997,7 @@ impl BundleManager {
             } else {
                 Some(t.attempt_id.clone().unwrap_or_else(picket_api::ids::new_id64))
             };
-            *self
-                .executed
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            *self.executed.lock().unwrap_or_else(PoisonError::into_inner) =
                 executed::Executed::of(&t.object_id, &object);
             self.degraded.store(
                 matches!(object.outcome, plan::object::Outcome::Degraded(_)),
@@ -2986,7 +3015,7 @@ impl BundleManager {
             self.evict_for(edge, t, &object).await;
             // The steady state the per-step checks hold the target to: its directories, not the
             // running ones they replace.
-            *self.target_dirs.lock().unwrap_or_else(|p| p.into_inner()) = cfg
+            *self.target_dirs.lock().unwrap_or_else(PoisonError::into_inner) = cfg
                 .verdict_sets
                 .keys()
                 .filter_map(|p| {
@@ -2999,7 +3028,7 @@ impl BundleManager {
                 let pending = self
                     .revert_pending
                     .lock()
-                    .unwrap_or_else(|p| p.into_inner())
+                    .unwrap_or_else(PoisonError::into_inner)
                     .is_some();
                 let mut j = self.lock_journal();
                 if !pending {
@@ -3113,11 +3142,14 @@ impl BundleManager {
         // Phase 3 (#153 §3.5): the staged group goes live with the config; the versions it
         // replaces are freed once the queries holding them end.
         let mut staged: Vec<(String, Arc<Bundle>)> =
-            std::mem::take(&mut *self.pending.lock().unwrap_or_else(|p| p.into_inner()));
+            std::mem::take(&mut *self.pending.lock().unwrap_or_else(PoisonError::into_inner));
         // The config's runtime replaces the transitional one (§3.9), even one the last batch built.
-        self.pending_dns.lock().unwrap_or_else(|p| p.into_inner()).take();
+        self.pending_dns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         staged.extend(std::mem::take(
-            &mut *self.staged.lock().unwrap_or_else(|p| p.into_inner()),
+            &mut *self.staged.lock().unwrap_or_else(PoisonError::into_inner),
         ));
         let mut replaced: Vec<Held> = Vec::new();
         let mut restaged: Vec<(Arc<str>, picket_api::logs::BundleVersion)> = Vec::new();
@@ -3155,12 +3187,15 @@ impl BundleManager {
         self.wanted_sets.store(Arc::new(cfg.verdict_sets.clone()));
         let v = self.versions(&t.config_version, &ab);
         self.publish_not_loaded(edge, &v);
-        let completed_attempt = self.attempt.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let completed_attempt = self.attempt.lock().unwrap_or_else(PoisonError::into_inner).take();
         self.detached_sets
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .clear();
-        *self.detached_revert.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        *self
+            .detached_revert
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
         // The commit point: nothing after it reverts, and the journal is dropped.
         {
             let mut j = self.lock_journal();
@@ -3181,7 +3216,7 @@ impl BundleManager {
         let (later, ran) = last_batch;
         self.executed
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .ran
             .push(ran);
         let assignment = crate::assignment::commit_for_activation(edge, t, &prev).await;
@@ -3208,10 +3243,7 @@ impl BundleManager {
             p.emit(edge);
         }
         {
-            let mut g = self
-                .lingering
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut g = self.lingering.lock().unwrap_or_else(PoisonError::into_inner);
             for (ws, previous) in dropped_layers {
                 let still_held = ws.iter().any(|w| w.strong_count() > 0)
                     || previous.as_ref().is_some_and(|p| p.strong_count() > 0);
@@ -3250,7 +3282,10 @@ impl BundleManager {
             .map(|(_, s)| (s.set.weak_directory(), s.set.index_bytes()))
             .collect();
         self.drop_unnamed_sets(edge, &cfg);
-        self.target_dirs.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        self.target_dirs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         {
             let mut r = self.lock_record();
             r.object = Some(t.object_id.clone());
@@ -3275,11 +3310,16 @@ impl BundleManager {
         self.complete_heads(edge, &cfg, cold_ok, &heads);
         // The target is complete: no leftover to go back from, but the one a start from disk
         // serving other heads leaves (#153 §3.7).
-        *self.revert_pending.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        *self.revert_pending.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.leftover.store(false, Relaxed);
         self.disk_leftover.store(!fallen.is_empty(), Relaxed);
         self.persist(edge);
-        let publications = self.executed.lock().unwrap_or_else(|p| p.into_inner()).ran.len();
+        let publications = self
+            .executed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ran
+            .len();
         self.lock_counts().completed(publications);
         // The swap ends a leftover's `reverting`.
         self.settle_reverting();
@@ -3341,9 +3381,15 @@ impl BundleManager {
     /// Drops what the attempt under way built and hasn't published: its batch's versions, its
     /// transitional runtime and its staged group.
     fn drop_unpublished(&self) {
-        self.pending.lock().unwrap_or_else(|p| p.into_inner()).clear();
-        self.pending_dns.lock().unwrap_or_else(|p| p.into_inner()).take();
-        self.staged.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        self.pending_dns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        self.staged.lock().unwrap_or_else(PoisonError::into_inner).clear();
     }
 
     /// What the attempt under way starts from ([`Before`]).
@@ -3362,7 +3408,7 @@ impl BundleManager {
             .unwrap_or_else(picket_api::ids::new_id64);
         let previous_object = edge.active().object_id.clone();
         let (mode, leftovers): (Option<&'static str>, Vec<String>) = {
-            let g = self.revert_pending.lock().unwrap_or_else(|p| p.into_inner());
+            let g = self.revert_pending.lock().unwrap_or_else(PoisonError::into_inner);
             match g.as_ref() {
                 Some(p) if p.alerted => {
                     let other_leftovers: Vec<String> = p
@@ -3420,7 +3466,7 @@ impl BundleManager {
         if let Some(p) = self
             .revert_pending
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .as_mut()
             .filter(|p| p.alerted)
         {
@@ -3430,7 +3476,7 @@ impl BundleManager {
         }
         // Keep any prior attempt's `detached_revert` until a publication actually transfers
         // `ActiveState.attempt_id` to this attempt (or `follow_locations` restores the sets).
-        *self.attempt.lock().unwrap_or_else(|p| p.into_inner()) = Some(ctx);
+        *self.attempt.lock().unwrap_or_else(PoisonError::into_inner) = Some(ctx);
     }
 
     /// Emits `activation_reverted` carrying both `{object, target}` and the step-6b window fields
@@ -3484,7 +3530,7 @@ impl BundleManager {
         // failures like `check_set_budget`, `fw.prepare`, or `replan` emit here).
         if let Activation::Retry { stage, reason, .. } | Activation::Failed { stage, reason, .. } = &a {
             let emit_ctx = {
-                let mut g = self.attempt.lock().unwrap_or_else(|p| p.into_inner());
+                let mut g = self.attempt.lock().unwrap_or_else(PoisonError::into_inner);
                 g.as_mut().and_then(|c| {
                     if c.failed_event_emitted {
                         None
@@ -3523,7 +3569,7 @@ impl BundleManager {
         let has_detached = !self
             .detached_sets
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .is_empty();
         if self.lock_journal().entries.is_empty() {
             if has_detached {
@@ -3532,10 +3578,17 @@ impl BundleManager {
                 // `activation_failed` event. Only overwrite `detached_revert` if this attempt
                 // actually published (e.g. detached a verdict set); an unpublished attempt must
                 // leave an earlier attempt's deferred revert context intact.
-                let cur = self.attempt.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                let cur = self
+                    .attempt
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
                 if cur.as_ref().is_some_and(|c| c.published) {
                     self.mark_reverting();
-                    *self.detached_revert.lock().unwrap_or_else(|p| p.into_inner()) = cur;
+                    *self
+                        .detached_revert
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = cur;
                 }
             }
             return a;
@@ -3545,7 +3598,7 @@ impl BundleManager {
         let before = self
             .revert_pending
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .map_or_else(|| before.clone(), |p| p.before.clone());
         let before = &before;
@@ -3560,7 +3613,7 @@ impl BundleManager {
                 let pending = self
                     .revert_pending
                     .lock()
-                    .unwrap_or_else(|p| p.into_inner())
+                    .unwrap_or_else(PoisonError::into_inner)
                     .take();
                 self.leftover.store(false, Relaxed);
                 // Clone `self.attempt` so `activate()` still consumes it, records its attempt
@@ -3569,13 +3622,16 @@ impl BundleManager {
                 let reverted_attempt = self
                     .attempt
                     .lock()
-                    .unwrap_or_else(|p| p.into_inner())
+                    .unwrap_or_else(PoisonError::into_inner)
                     .clone()
                     .or_else(|| pending.and_then(|p| p.attempt));
                 if has_detached {
                     // Detached verdict sets are still absent until `follow_locations` reloads
                     // them; keep `ActiveState.attempt_id` set and defer `activation_reverted`.
-                    *self.detached_revert.lock().unwrap_or_else(|p| p.into_inner()) = reverted_attempt;
+                    *self
+                        .detached_revert
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = reverted_attempt;
                     tracing::info!(
                         "config {}: bundles reverted; waiting for detached verdict sets before completing revert",
                         short(&t.config_version)
@@ -3590,7 +3646,11 @@ impl BundleManager {
                 }
             }
             Err(e) => {
-                let attempt = self.attempt.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                let attempt = self
+                    .attempt
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
                 self.revert_failed(edge, &t.object_id, before, &e, attempt);
             }
         }
@@ -3611,7 +3671,7 @@ impl BundleManager {
         tracing::warn!("object {}: the revert stopped: {}", short(target), e.reason);
         self.diverge(format!("the revert stopped: {}", e.reason));
         self.lock_counts().revert_failed();
-        let mut g = self.revert_pending.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.revert_pending.lock().unwrap_or_else(PoisonError::into_inner);
         let p = g.get_or_insert_with(|| RevertPending {
             before: before.clone(),
             target: target.to_owned(),
@@ -3667,7 +3727,7 @@ impl BundleManager {
         let disk = self.disk_leftover.load(Relaxed);
         self.leftover.store(disk, Relaxed);
         let (before, target) = {
-            let g = self.revert_pending.lock().unwrap_or_else(|p| p.into_inner());
+            let g = self.revert_pending.lock().unwrap_or_else(PoisonError::into_inner);
             let p = g.as_ref()?;
             (p.before.clone(), p.target.clone())
         };
@@ -3675,7 +3735,7 @@ impl BundleManager {
         let has_detached = !self
             .detached_sets
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .is_empty();
         self.revert_running_for(true);
         let reverted = self.revert(edge, &running, &before, cold_ok, !has_detached).await;
@@ -3685,11 +3745,13 @@ impl BundleManager {
                 let pending = self
                     .revert_pending
                     .lock()
-                    .unwrap_or_else(|p| p.into_inner())
+                    .unwrap_or_else(PoisonError::into_inner)
                     .take();
                 if has_detached {
-                    *self.detached_revert.lock().unwrap_or_else(|p| p.into_inner()) =
-                        pending.and_then(|p| p.attempt);
+                    *self
+                        .detached_revert
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = pending.and_then(|p| p.attempt);
                 } else {
                     let object = edge.active().object_id.clone().unwrap_or_default();
                     self.emit_reverted(edge, &object, &target, pending.and_then(|p| p.attempt));
@@ -3703,7 +3765,7 @@ impl BundleManager {
                     && let Some(p) = self
                         .revert_pending
                         .lock()
-                        .unwrap_or_else(|p| p.into_inner())
+                        .unwrap_or_else(PoisonError::into_inner)
                         .as_ref()
                     && p.alerted
                 {
@@ -3734,26 +3796,29 @@ impl BundleManager {
             || self
                 .revert_pending
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .is_some()
             || self
                 .detached_revert
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .is_some();
         if !on {
             return None;
         }
         self.reverting_since
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .map(|(t, _)| t)
     }
 
     /// A revert begins now, unless one is already under way or pending ([`Self::reverting`]).
     fn mark_reverting(&self) {
         if self.reverting().is_none() {
-            *self.reverting_since.lock().unwrap_or_else(|p| p.into_inner()) =
+            *self
+                .reverting_since
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) =
                 Some((picket_api::time::Timestamp::now(), Instant::now()));
         }
     }
@@ -3766,7 +3831,7 @@ impl BundleManager {
         let began = self
             .reverting_since
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .take();
         if let Some((_, at)) = began {
             self.lock_counts().reverted_for(at.elapsed());
@@ -3774,7 +3839,7 @@ impl BundleManager {
     }
 
     fn lock_counts(&self) -> std::sync::MutexGuard<'_, counts::Counts> {
-        self.counts.lock().unwrap_or_else(|p| p.into_inner())
+        self.counts.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Emits an `activation_unstaged` event, counted by its reason ([`counts::Counts::unstaged`]).
@@ -3934,7 +3999,10 @@ impl BundleManager {
             }
         }
         self.lock_record().heads.clone_from(&before.record);
-        self.cold_base.lock().unwrap_or_else(|p| p.into_inner()).clear();
+        self.cold_base
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         self.persist(edge);
         Ok(())
     }
@@ -3973,7 +4041,7 @@ impl BundleManager {
         clear_attempt: bool,
     ) -> Result<(), StepError> {
         let built = self.rebuild_run(edge, cfg, run, cold_ok).await;
-        let pend = std::mem::take(&mut *self.pending.lock().unwrap_or_else(|p| p.into_inner()));
+        let pend = std::mem::take(&mut *self.pending.lock().unwrap_or_else(PoisonError::into_inner));
         let removed = built?;
         let mut replaced: Vec<Held> = Vec::new();
         // Clear `attempt_id` only on the final journal undo restoring steady `O`; keep it set on
@@ -3989,7 +4057,7 @@ impl BundleManager {
         // The record has the publication before anything can observe it.
         self.executed
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .ran
             .push(
                 run.iter()
@@ -4637,7 +4705,7 @@ impl BundleManager {
             let end = match &short {
                 Some((i, e)) => {
                     let step = plan.steps.get(*i).map_or_else(String::new, |st| st.name());
-                    let mut g = self.executed.lock().unwrap_or_else(|p| p.into_inner());
+                    let mut g = self.executed.lock().unwrap_or_else(PoisonError::into_inner);
                     g.divergences.push(format!(
                         "re-planned batch {} as single steps from {step}: it didn't fit beside \
                          the batch's earlier steps ({}), which go out without it",
@@ -4660,7 +4728,7 @@ impl BundleManager {
                 // The record has the publication before anything can observe it.
                 self.executed
                     .lock()
-                    .unwrap_or_else(|p| p.into_inner())
+                    .unwrap_or_else(PoisonError::into_inner)
                     .ran
                     .push(ran);
                 self.publish_pending(edge);
@@ -4688,7 +4756,7 @@ impl BundleManager {
                     match plan::batch::replan(plan, end, start, lingering) {
                         Ok(rest) => {
                             let names = executed::names(plan, &rest);
-                            let mut g = self.executed.lock().unwrap_or_else(|p| p.into_inner());
+                            let mut g = self.executed.lock().unwrap_or_else(PoisonError::into_inner);
                             g.divergences.push(format!(
                                 "re-planned after batch {}: {} MiB of the versions it replaced are \
                                  still held past the wait_freed deadline (a held reader)",
@@ -4716,7 +4784,7 @@ impl BundleManager {
                         .take(batch.steps.end.saturating_sub(end))
                         .collect();
                 let names = executed::names(plan, &singles);
-                let mut g = self.executed.lock().unwrap_or_else(|p| p.into_inner());
+                let mut g = self.executed.lock().unwrap_or_else(PoisonError::into_inner);
                 let at = (bi + 1).min(g.planned.len());
                 g.planned.splice(at..at, names);
                 drop(g);
@@ -4756,7 +4824,7 @@ impl BundleManager {
             let of = self
                 .revert_pending
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .as_ref()
                 .map(|p| p.target.clone());
             tracing::warn!(
@@ -4789,7 +4857,7 @@ impl BundleManager {
         let built = tokio::task::spawn_blocking(move || DnsRuntime::transitional(&policy, &allows)).await;
         let why = match built {
             Ok(Ok(rt)) => {
-                *self.pending_dns.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(rt));
+                *self.pending_dns.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(rt));
                 return;
             }
             Ok(Err(e)) => e,
@@ -4805,7 +4873,7 @@ impl BundleManager {
     fn divergences(&self) -> usize {
         self.executed
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .divergences
             .len()
     }
@@ -5201,7 +5269,7 @@ impl BundleManager {
         };
         self.cold_base
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .remove(&w.bundle);
         match w.publish {
             Publish::Staged => {
@@ -5686,7 +5754,7 @@ impl BundleManager {
                     }
                     self.cold_base
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .unwrap_or_else(PoisonError::into_inner)
                         .remove(bundle);
                     if let Some(x) = old {
                         Self::after_swap(&mut waits, waiting, x);
@@ -5704,7 +5772,7 @@ impl BundleManager {
     /// recorded for this head, or [`phase_base`] of `cp` (a retried step doesn't nest another
     /// one).
     fn cold_base_of(&self, bundle: &str, id: &Arc<str>, cp: &Arc<ColdPart>) -> Arc<ColdPart> {
-        let mut g = self.cold_base.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.cold_base.lock().unwrap_or_else(PoisonError::into_inner);
         match g.get(bundle) {
             Some((h, p)) if **h == **id => Arc::clone(p),
             _ => {
@@ -5842,7 +5910,7 @@ impl BundleManager {
                 self.pend(bundle, &b);
                 self.cold_base
                     .lock()
-                    .unwrap_or_else(|p| p.into_inner())
+                    .unwrap_or_else(PoisonError::into_inner)
                     .remove(bundle);
             }
         }
@@ -6063,7 +6131,7 @@ impl BundleManager {
         drop(cur);
         self.detached_sets
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .insert(provider.to_owned());
         self.drop_sets(edge, &[provider.to_owned()]);
         self.wait_directories_freed(
@@ -6210,7 +6278,7 @@ impl BundleManager {
     fn retired_directory_bytes(&self, running_bytes: usize) -> usize {
         self.directories
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .retired_bytes(running_bytes)
     }
 
@@ -6220,11 +6288,11 @@ impl BundleManager {
     async fn commit_set(&self, edge: &Edge, x: PreparedSet) -> Option<(String, verdicts::SetChange)> {
         self.directories
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .track(x.active.set.weak_directory());
         self.published_sets
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .track(&x.active.set);
         let mut change = Some(x.change);
         if let Some(client) = edge.dns.lookups.get(&x.provider)
@@ -6233,7 +6301,7 @@ impl BundleManager {
             verdicts::attach(client, &x.active, c, Arc::clone(&self.pages)).await;
             self.attached
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .insert(x.provider.clone(), Arc::clone(&x.active.head));
         }
         self.sets.rcu(|m| {
@@ -6273,7 +6341,7 @@ impl BundleManager {
             let attached = self
                 .attached
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .get(&id)
                 .cloned();
             if attached.as_deref() == Some(&*active.head) {
@@ -6286,7 +6354,7 @@ impl BundleManager {
             verdicts::attach(client, active, change, Arc::clone(&self.pages)).await;
             self.attached
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .insert(id.clone(), Arc::clone(&active.head));
         }
     }
@@ -6319,7 +6387,7 @@ impl BundleManager {
             }
             m
         });
-        let mut att = self.attached.lock().unwrap_or_else(|p| p.into_inner());
+        let mut att = self.attached.lock().unwrap_or_else(PoisonError::into_inner);
         for p in gone {
             att.remove(p);
             if let Some(c) = edge.dns.lookups.get(p) {
@@ -6341,7 +6409,7 @@ impl BundleManager {
     fn held_set_files(&self) -> Vec<(Arc<str>, Arc<str>)> {
         self.published_sets
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .held_files()
     }
 
@@ -6349,7 +6417,7 @@ impl BundleManager {
     fn unload_sets(&self, edge: &Edge) {
         let had = !self.sets.load().is_empty();
         self.sets.store(Arc::new(HashMap::new()));
-        let mut att = self.attached.lock().unwrap_or_else(|p| p.into_inner());
+        let mut att = self.attached.lock().unwrap_or_else(PoisonError::into_inner);
         for p in att.keys() {
             if let Some(c) = edge.dns.lookups.get(p) {
                 c.set_verdict_set(None);
@@ -6471,7 +6539,7 @@ impl BundleManager {
                     // The cold phase's older half goes with the cold part (it leaked here).
                     self.cold_base
                         .lock()
-                        .unwrap_or_else(|p| p.into_inner())
+                        .unwrap_or_else(PoisonError::into_inner)
                         .remove(&**k);
                     self.publish(edge, k, &nb);
                 }
@@ -6501,11 +6569,11 @@ impl BundleManager {
             let no_pending_revert = self
                 .revert_pending
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .is_none();
             let detached_now_empty = {
                 let sets = self.sets.load();
-                let mut ds = self.detached_sets.lock().unwrap_or_else(|p| p.into_inner());
+                let mut ds = self.detached_sets.lock().unwrap_or_else(PoisonError::into_inner);
                 ds.retain(|p| {
                     wanted
                         .get(p)
@@ -6516,7 +6584,7 @@ impl BundleManager {
             let restored_attempt = if detached_now_empty && no_pending_revert && journal_empty {
                 self.detached_revert
                     .lock()
-                    .unwrap_or_else(|p| p.into_inner())
+                    .unwrap_or_else(PoisonError::into_inner)
                     .take()
             } else {
                 None
@@ -6539,7 +6607,7 @@ impl BundleManager {
             let wanted = self.wanted_sets.load();
             self.follow_failed
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .retain(|(kind, id), _| match *kind {
                     "bundle" => active.bundles.get(id).is_some(),
                     _ => wanted.contains_key(id),
@@ -6669,7 +6737,7 @@ impl BundleManager {
     }
 
     fn placed_lock(&self) -> std::sync::MutexGuard<'_, Placed> {
-        self.placed.lock().unwrap_or_else(|p| p.into_inner())
+        self.placed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Whether a move to `dir` completed this run.
@@ -7111,7 +7179,12 @@ impl BundleManager {
     /// Refetches page files that failed their checks or are gone from the disk, one at a time,
     /// logging each `page_file_refetched` (bundles.md §4; #120).
     pub async fn run_refetch(self: Arc<Self>, edge: Arc<Edge>) -> anyhow::Result<()> {
-        let Some(mut rx) = self.refetch_rx.lock().unwrap_or_else(|p| p.into_inner()).take() else {
+        let Some(mut rx) = self
+            .refetch_rx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        else {
             // Restarted by the supervisor after a panic: requests now go nowhere until restart;
             // reads keep failing open meanwhile.
             std::future::pending::<()>().await;
@@ -7146,7 +7219,10 @@ impl BundleManager {
     /// storage it has checked, fetching what is missing.
     async fn unload_for_placement(&self, edge: &Edge, owner: &Owner, id: &str) {
         let _g = self.lock.lock().await;
-        self.verified.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
+        self.verified
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(id);
         match owner {
             // Left alone while a journal is pending (#153 §3.7): its reads fail open meanwhile.
             Owner::Bundle(_) if self.defer_to_journal() => {}
@@ -7159,7 +7235,7 @@ impl BundleManager {
                     drop(b);
                     self.cold_base
                         .lock()
-                        .unwrap_or_else(|p| p.into_inner())
+                        .unwrap_or_else(PoisonError::into_inner)
                         .remove(&**k);
                     self.publish(edge, k, &nb);
                 }
@@ -7333,7 +7409,10 @@ impl BundleManager {
         if matches!(local, PageFileState::Short | PageFileState::Corrupt) {
             store::remove(edge, &f.path);
         }
-        self.verified.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
+        self.verified
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(id);
         let out =
             store::refetch_page_file_locked(edge, &f.path, id, (f.size > 0).then_some(f.size), &install)
                 .await;
@@ -7526,6 +7605,7 @@ fn cold_files_of(head: &Head, out: &mut Vec<String>, manifest: impl Fn(&str) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::PoisonError;
 
     fn maps(h: &str) -> ConfigMaps {
         ConfigMaps {
@@ -7656,7 +7736,7 @@ mod tests {
         let weak = h.weak;
         mgr.lingering
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .push(Lingering {
                 held: Box::new(move || weak.strong_count() > 0),
                 collect: h.collect,
@@ -7744,7 +7824,7 @@ mod tests {
         let weak = h.weak;
         mgr.lingering
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .push(Lingering {
                 held: Box::new(move || weak.strong_count() > 0),
                 collect: h.collect,
@@ -7811,7 +7891,7 @@ mod tests {
         let weak = h.weak;
         mgr.lingering
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .push(Lingering {
                 held: Box::new(move || weak.strong_count() > 0),
                 collect: h.collect,

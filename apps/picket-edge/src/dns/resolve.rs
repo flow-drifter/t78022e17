@@ -21,6 +21,7 @@ use picket_wire::{CacheValue, WireName};
 use super::cache::{CacheKey, DnsCache, Entry, KeyRef, RefreshGuard};
 use super::trace::Trace;
 use super::upstream::{Cause, Failure, Group, ResolveRequest, UpstreamPool};
+use std::sync::PoisonError;
 
 /// Most distinct coalesced resolutions at once; past it, queries resolve on their own.
 pub const MAX_INFLIGHT: usize = 8192;
@@ -119,7 +120,7 @@ impl Resolver {
             Alone,
         }
         let join = {
-            let mut map = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
+            let mut map = self.inflight.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(rx) = map.get(&owned) {
                 span.attr(|s| s.role = Some("shared_wait".into()));
                 Join::Wait(rx.clone())
@@ -142,7 +143,7 @@ impl Resolver {
                             self.0
                                 .inflight
                                 .lock()
-                                .unwrap_or_else(|p| p.into_inner())
+                                .unwrap_or_else(PoisonError::into_inner)
                                 .remove(&self.1);
                         }
                     }

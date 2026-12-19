@@ -213,7 +213,7 @@ fn name_queries(names: &[Vec<Vec<u8>>], all_ctx: bool) -> Vec<Query> {
                 qtype: *qtype,
                 client_ip: ip.map(|s| s.parse().unwrap()),
                 client_name: name.map(str::to_string),
-                tags: tags.iter().map(|s| s.to_string()).collect(),
+                tags: tags.iter().map(ToString::to_string).collect(),
             });
         }
     }
@@ -644,7 +644,7 @@ pub fn build() -> Vec<Case> {
         cases.push(Case {
             id: format!("b{i}"),
             group: Group::MultiBadfilter,
-            rules: rules.iter().map(|r| r.to_string()).collect(),
+            rules: rules.iter().map(ToString::to_string).collect(),
             queries: name_queries(&dev_names, false),
         });
     }
@@ -652,7 +652,7 @@ pub fn build() -> Vec<Case> {
         cases.push(Case {
             id: format!("o{i}"),
             group: Group::Main,
-            rules: rules.iter().map(|r| r.to_string()).collect(),
+            rules: rules.iter().map(ToString::to_string).collect(),
             queries: name_queries(&dev_names, true),
         });
     }

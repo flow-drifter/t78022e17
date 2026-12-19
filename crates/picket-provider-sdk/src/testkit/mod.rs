@@ -27,9 +27,10 @@ use crate::time::Timestamp;
 pub use client::TestClient;
 pub use lookup::{MockDns, MockHttp, connections};
 pub use server::{Reply, ReplyBody, Seen, TestServer, tar, tls_server};
+use std::sync::PoisonError;
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|p| p.into_inner())
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// A staging directory for a test's checks, removed with what is left in it when dropped.

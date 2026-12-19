@@ -74,6 +74,7 @@ pub use ram::{MAX_RAM_MIB, RamResult, TTL_CAP, ttl_for};
 use admission::{Admission, Finish, Ticket};
 use metrics::Metrics;
 use ram::{RamEntry, RamLookup, RamTier};
+use std::sync::PoisonError;
 
 /// The longest Block reason kept (bytes); a longer one is cut at a character boundary.
 pub const MAX_REASON: usize = 256;
@@ -420,7 +421,7 @@ impl ClientSnapshot {
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|p| p.into_inner())
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// A generation as a number for cheap per-entry checks: the 16-hex-character id itself, or a

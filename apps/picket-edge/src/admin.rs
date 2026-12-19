@@ -256,7 +256,10 @@ pub fn bind(path: &Path, service: bool) -> Result<UnixListener> {
             rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
             rustix::fs::Mode::empty(),
         )?;
-        let tmp_name = tmp.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let tmp_name = tmp
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .unwrap_or_default();
         let mode = if service { 0o660 } else { 0o600 };
         rustix::fs::chmodat(
             &dirfd,

@@ -20,6 +20,7 @@ use picket_api::session::{Applied, UpdateOutcome};
 use picket_api::time::Timestamp;
 
 use crate::fsutil::{self, WriteOpts};
+use std::sync::PoisonError;
 
 /// Largest `state.json` we read.
 const MAX_STATE: u64 = 1 << 20;
@@ -343,16 +344,16 @@ impl StateStore {
     pub fn is_trial(&self) -> bool {
         self.trial
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .is_some()
     }
 
     pub(crate) fn begin_trial(&mut self, result_id: String) {
-        *self.trial.get_mut().unwrap_or_else(|p| p.into_inner()) = Some(result_id);
+        *self.trial.get_mut().unwrap_or_else(PoisonError::into_inner) = Some(result_id);
     }
 
     pub(crate) fn confirm_trial(&self) -> Result<()> {
-        let mut trial = self.trial.lock().unwrap_or_else(|p| p.into_inner());
+        let mut trial = self.trial.lock().unwrap_or_else(PoisonError::into_inner);
         self.save(&self.current.load())?;
         *trial = None;
         Ok(())
@@ -368,7 +369,7 @@ impl StateStore {
     /// Serialize all state changes with trial confirmation. Failed writes
     /// leave the previous value visible to readers.
     pub fn update<R>(&self, f: impl FnOnce(&mut State) -> R) -> Result<R> {
-        let trial = self.trial.lock().unwrap_or_else(|p| p.into_inner());
+        let trial = self.trial.lock().unwrap_or_else(PoisonError::into_inner);
         let mut next = State::clone(&self.current.load());
         let r = f(&mut next);
         if *self.current.load_full() != next {

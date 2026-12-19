@@ -36,6 +36,7 @@ use crate::fsutil;
 use crate::logs::Class;
 use crate::logs::spool::{Loc, SpoolDirs, SpoolEnv, SsdSpace};
 use crate::paths::{DataLayout, SsdLayout};
+use std::sync::PoisonError;
 
 /// How long after start the SSD may take to pass before hot bundle files go to an eMMC copy.
 pub const START_WINDOW: Duration = Duration::from_secs(600);
@@ -617,8 +618,8 @@ impl Storage {
 
     /// Applies test knobs.
     pub fn tune(&self, t: &StorageTuning) {
-        *self.start_window.lock().unwrap_or_else(|p| p.into_inner()) = t.start_window;
-        *self.check_override.lock().unwrap_or_else(|p| p.into_inner()) = t.ssd_check.clone();
+        *self.start_window.lock().unwrap_or_else(PoisonError::into_inner) = t.start_window;
+        *self.check_override.lock().unwrap_or_else(PoisonError::into_inner) = t.ssd_check.clone();
         self.cold_in_data_dir.store(t.cold_in_data_dir, Relaxed);
     }
 
@@ -649,7 +650,7 @@ impl Storage {
     /// has, a later failure is a failure, window or not (edge-unifi.md §1: "or fails them
     /// later").
     pub fn in_start_window(&self) -> bool {
-        let window = *self.start_window.lock().unwrap_or_else(|p| p.into_inner());
+        let window = *self.start_window.lock().unwrap_or_else(PoisonError::into_inner);
         self.started.elapsed() < window && !self.ever_passed.load(Relaxed)
     }
 
@@ -701,7 +702,7 @@ impl Storage {
         let stand_in = self
             .check_override
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .clone();
         let mut result = match &stand_in {
             Some(f) => f(),
@@ -732,7 +733,7 @@ impl Storage {
         // interval passes without any.
         self.diag_backlog
             .store(crate::diag_log::take_overflowed(), Relaxed);
-        let failure = self.diag_failure.lock().unwrap_or_else(|p| p.into_inner());
+        let failure = self.diag_failure.lock().unwrap_or_else(PoisonError::into_inner);
         self.publish_diag(*failure);
         st
     }
@@ -769,10 +770,7 @@ impl Storage {
             SsdState::Unknown => Some("not_checked"),
             SsdState::Failing(f) => Some(f.as_str()),
             SsdState::Passing => {
-                let failure = *self
-                    .diag_failure
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let failure = *self.diag_failure.lock().unwrap_or_else(PoisonError::into_inner);
                 failure.or_else(|| {
                     self.diag_backlog
                         .load(Relaxed)
@@ -954,7 +952,7 @@ impl crate::diag_log::Target for Storage {
     }
 
     fn off_ssd(&self, reason: Option<&'static str>) {
-        let mut failure = self.diag_failure.lock().unwrap_or_else(|p| p.into_inner());
+        let mut failure = self.diag_failure.lock().unwrap_or_else(PoisonError::into_inner);
         *failure = reason;
         self.publish_diag(*failure);
     }

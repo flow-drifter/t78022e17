@@ -27,6 +27,7 @@ use picket_helper_api::helper::{
 
 use crate::backend::{Backend, SetOp, kernel_set};
 use crate::ipset::Elem;
+use std::sync::PoisonError;
 
 pub const MAX_SNAPSHOTS: usize = 2;
 pub const CURSOR_TTL: Duration = Duration::from_secs(120);
@@ -193,7 +194,7 @@ fn invalid(m: impl Into<String>) -> HelperError {
 }
 
 fn lock(m: &Mutex<DumpStore>) -> std::sync::MutexGuard<'_, DumpStore> {
-    m.lock().unwrap_or_else(|p| p.into_inner())
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Most members Picket never adds that one dump deletes; any more go at the next dump.

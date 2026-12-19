@@ -224,7 +224,7 @@ pub fn main_with(tuning: Tuning) -> ExitCode {
     match cli.cmd {
         Cmd::Run { common } => {
             let workers = std::thread::available_parallelism()
-                .map(|n| n.get())
+                .map(std::num::NonZeroUsize::get)
                 .unwrap_or(1)
                 .min(4);
             let rt = match tokio::runtime::Builder::new_multi_thread()

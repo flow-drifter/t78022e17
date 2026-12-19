@@ -27,6 +27,7 @@ use serde::Serialize;
 use crate::dns::{self, Outcome};
 use crate::feedgen::{self, Inputs, Rng};
 use crate::procstat;
+use std::sync::PoisonError;
 
 /// A query older than this without a reply counts as a timeout.
 pub const TIMEOUT: Duration = Duration::from_secs(2);
@@ -312,11 +313,14 @@ struct Book {
 
 impl Book {
     fn pending(&self) -> std::sync::MutexGuard<'_, HashMap<u16, Pending>> {
-        self.pending.lock().unwrap_or_else(|p| p.into_inner())
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn push(&self, s: Sample) {
-        self.samples.lock().unwrap_or_else(|p| p.into_inner()).push(s);
+        self.samples
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(s);
     }
 
     /// Moves queries older than [`TIMEOUT`] to the samples as timeouts.
@@ -453,7 +457,7 @@ pub fn open_loop_abortable(
     });
     let mut samples = Vec::with_capacity(usize::try_from(sent).unwrap_or(0));
     for b in &books {
-        samples.append(&mut b.samples.lock().unwrap_or_else(|p| p.into_inner()));
+        samples.append(&mut b.samples.lock().unwrap_or_else(PoisonError::into_inner));
         for (_, p) in b.pending().drain() {
             samples.push(p.timed_out());
         }

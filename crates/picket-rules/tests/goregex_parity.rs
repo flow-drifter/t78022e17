@@ -315,7 +315,7 @@ fn subjects() -> Vec<String> {
         "#",
     ]
     .iter()
-    .map(|s| s.to_string())
+    .map(ToString::to_string)
     .collect();
     v.push("a".repeat(2000) + "b" + &"a".repeat(1100));
     v.push(format!("{}N", "w".repeat(900)));

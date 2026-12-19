@@ -103,14 +103,14 @@ fn net(id: &str, subnet: &str, profile: Option<&str>, additional: &[&str]) -> Ne
         ipv6_pd: false,
         routed: false,
         profile: profile.map(Into::into),
-        additional: additional.iter().map(|s| s.to_string()).collect(),
+        additional: additional.iter().map(ToString::to_string).collect(),
     }
 }
 
 fn client(n: u8, profiles: &[&str]) -> ClientAssignment {
     ClientAssignment {
         mac: mac_text(n),
-        profiles: profiles.iter().map(|s| s.to_string()).collect(),
+        profiles: profiles.iter().map(ToString::to_string).collect(),
         allowed: vec![],
     }
 }
@@ -120,7 +120,7 @@ fn device(n: u8, adoption: Adoption, profiles: &[&str]) -> DeviceAssignment {
         mac: mac_text(n),
         adoption,
         is_gateway: false,
-        profiles: profiles.iter().map(|s| s.to_string()).collect(),
+        profiles: profiles.iter().map(ToString::to_string).collect(),
         allowed: vec![],
     }
 }

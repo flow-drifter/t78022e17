@@ -77,6 +77,7 @@ use crate::db::Db;
 use crate::error::{CoreError, CoreResult};
 use crate::settings::{Settings, Snapshot};
 use crate::state::{AppState, SharedState};
+use std::sync::PoisonError;
 
 /// A rotation stages its new root in `lanca/` under this prefix and the hex of the root's
 /// fingerprint ([`staging_dir`]).
@@ -151,7 +152,7 @@ impl Runtime {
 
     /// The managed web certificate's lock (above). Blocking: taken on blocking threads only.
     pub fn web_cert_lock(&self) -> MutexGuard<'_, ()> {
-        self.web_cert.lock().unwrap_or_else(|p| p.into_inner())
+        self.web_cert.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -310,7 +311,7 @@ pub async fn other_root_tick(
             .lanca_rt
             .other_root_since
             .lock()
-            .unwrap_or_else(|p| p.into_inner()),
+            .unwrap_or_else(PoisonError::into_inner),
         edge,
         waiting,
         mono,
@@ -382,7 +383,7 @@ pub fn forget_deleted_edges(state: &AppState, model: &Model) {
         .lanca_rt
         .other_root_since
         .lock()
-        .unwrap_or_else(|p| p.into_inner())
+        .unwrap_or_else(PoisonError::into_inner)
         .retain(|(edge, _)| model.edges.contains_key(edge));
 }
 

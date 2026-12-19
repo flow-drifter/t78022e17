@@ -38,6 +38,7 @@ use super::runtime::ListenerSpec;
 use crate::core_client::CoreClient;
 use crate::edge::Edge;
 use crate::fsutil::{self, WriteOpts};
+use std::sync::PoisonError;
 
 /// Renew this long after issue (edge.md §5: 397-day leaves renewed after 265 days).
 pub const RENEW_AFTER: Duration = Duration::from_secs(265 * 86_400);
@@ -252,7 +253,7 @@ impl Certs {
         listeners: &[Arc<ListenerSpec>],
         lanca_root: Option<&str>,
     ) -> HashMap<Arc<str>, Arc<CertSlot>> {
-        let mut g = self.slots.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
         let mut next = HashMap::new();
         let mut changed = false;
         for l in listeners {
@@ -265,7 +266,7 @@ impl Certs {
                 Some(s) => {
                     if **s.wanted.load() != wanted {
                         s.wanted.store(Arc::new(wanted));
-                        s.retry.lock().unwrap_or_else(|p| p.into_inner()).next = None;
+                        s.retry.lock().unwrap_or_else(PoisonError::into_inner).next = None;
                         changed = true;
                     }
                     Arc::clone(s)
@@ -288,7 +289,7 @@ impl Certs {
     pub fn slot(&self, listener: &str) -> Option<Arc<CertSlot>> {
         self.slots
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .get(listener)
             .cloned()
     }
@@ -308,7 +309,7 @@ impl Certs {
     fn all(&self) -> Vec<Arc<CertSlot>> {
         self.slots
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .values()
             .cloned()
             .collect()
@@ -411,7 +412,7 @@ pub fn needs_renewal(
 async fn check(edge: &Edge, core: Option<&Arc<CoreClient>>, s: &Arc<CertSlot>) {
     let dir = edge.layout.tls_dir();
     {
-        let mut loaded = s.loaded_from_disk.lock().unwrap_or_else(|p| p.into_inner());
+        let mut loaded = s.loaded_from_disk.lock().unwrap_or_else(PoisonError::into_inner);
         if !*loaded {
             *loaded = true;
             if let Some((ck, chain, from_prev)) = load_stored(&dir, &s.listener) {
@@ -428,8 +429,12 @@ async fn check(edge: &Edge, core: Option<&Arc<CoreClient>>, s: &Arc<CertSlot>) {
     let info = s.info();
     let now = Timestamp::now().as_second();
     let current = Wanted::clone(&s.wanted.load());
-    let issued_for_current =
-        s.issued_for.lock().unwrap_or_else(|p| p.into_inner()).as_ref() == Some(&current);
+    let issued_for_current = s
+        .issued_for
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        == Some(&current);
     if !needs_renewal(
         &info,
         s.has_cert(),
@@ -447,13 +452,13 @@ async fn check(edge: &Edge, core: Option<&Arc<CoreClient>>, s: &Arc<CertSlot>) {
         return;
     };
     {
-        let r = s.retry.lock().unwrap_or_else(|p| p.into_inner());
+        let r = s.retry.lock().unwrap_or_else(PoisonError::into_inner);
         if r.next.is_some_and(|t| Instant::now() < t) {
             return;
         }
     }
     let outcome = request(core, s, &dir).await.and_then(|()| {
-        *s.issued_for.lock().unwrap_or_else(|p| p.into_inner()) = Some(current);
+        *s.issued_for.lock().unwrap_or_else(PoisonError::into_inner) = Some(current);
         // Core shows what each listener serves (`cert_roots`, core.md §11): tell it now, not at
         // the next heartbeat.
         edge.heartbeat_now.notify_one();
@@ -469,7 +474,7 @@ async fn check(edge: &Edge, core: Option<&Arc<CoreClient>>, s: &Arc<CertSlot>) {
     });
     match outcome {
         Ok(()) => {
-            let mut r = s.retry.lock().unwrap_or_else(|p| p.into_inner());
+            let mut r = s.retry.lock().unwrap_or_else(PoisonError::into_inner);
             r.next = None;
             r.delay = Duration::ZERO;
         }
@@ -481,7 +486,7 @@ async fn check(edge: &Edge, core: Option<&Arc<CoreClient>>, s: &Arc<CertSlot>) {
             );
             s.set_error(crate::diag::cap_chain(&e));
             let (min, max) = edge.dns.tuning.csr_backoff;
-            let mut r = s.retry.lock().unwrap_or_else(|p| p.into_inner());
+            let mut r = s.retry.lock().unwrap_or_else(PoisonError::into_inner);
             r.delay = if r.delay.is_zero() {
                 min
             } else {
@@ -534,7 +539,7 @@ pub async fn run(edge: Arc<Edge>, core: Option<Arc<CoreClient>>) -> anyhow::Resu
             .certs
             .all()
             .iter()
-            .filter_map(|s| s.retry.lock().unwrap_or_else(|p| p.into_inner()).next)
+            .filter_map(|s| s.retry.lock().unwrap_or_else(PoisonError::into_inner).next)
             .min()
             .map(|t| t.saturating_duration_since(Instant::now()))
             .unwrap_or(every)

@@ -57,6 +57,7 @@ use crate::alerts::{self as alerts_mod, Changes, RaiseSpec, Severity};
 use crate::config::model::Model;
 use crate::metrics::outbox::{self, Item};
 use crate::state::{AppState, SharedState};
+use std::sync::PoisonError;
 
 /// Records one batch reads.
 pub const BATCH: usize = 256;
@@ -216,7 +217,7 @@ fn lock_of(
     m: &Mutex<HashMap<Timestamp, Arc<tokio::sync::Mutex<()>>>>,
     hour: Timestamp,
 ) -> Arc<tokio::sync::Mutex<()>> {
-    let mut m = m.lock().unwrap_or_else(|p| p.into_inner());
+    let mut m = m.lock().unwrap_or_else(PoisonError::into_inner);
     if m.len() > 512 {
         m.retain(|_, l| Arc::strong_count(l) > 1);
     }
@@ -278,7 +279,7 @@ impl Analysis {
 
     pub(crate) fn scan_counts(&self, retro: bool) -> crate::queues::report::Counts {
         let mut counts =
-            self.scan_counts.lock().unwrap_or_else(|e| e.into_inner())[usize::from(retro)].clone();
+            self.scan_counts.lock().unwrap_or_else(PoisonError::into_inner)[usize::from(retro)].clone();
         counts.awaiting_sample = counts.sampled_at.is_none();
         counts.with_timings(if retro {
             self.retro_claims.activity()
@@ -841,7 +842,7 @@ async fn sample_backlog(state: &AppState) {
         .analysis
         .scan_counts
         .lock()
-        .unwrap_or_else(|e| e.into_inner());
+        .unwrap_or_else(PoisonError::into_inner);
     match result {
         Ok(counts) => {
             state.analysis.backlog.store(
@@ -884,7 +885,7 @@ async fn read_scan_counts(state: &AppState) -> anyhow::Result<[crate::queues::re
         .analysis
         .active_batches
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(PoisonError::into_inner)
         .clone();
     let (analysis, retro, newest) = state
         .db
@@ -1068,7 +1069,7 @@ impl Drop for ActiveBatch<'_> {
         self.analysis
             .active_batches
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .remove(&self.key);
     }
 }
@@ -1094,7 +1095,7 @@ pub async fn run_batch(state: &SharedState, hour: Timestamp) -> anyhow::Result<(
     };
     an.active_batches
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(PoisonError::into_inner)
         .insert(hour, (after, last.rowid));
     let _active = ActiveBatch {
         analysis: &an,

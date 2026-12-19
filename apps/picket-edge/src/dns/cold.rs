@@ -25,6 +25,7 @@ use picket_api::session::condition_kind;
 
 use crate::bundles::pages::{Gated, ReadGate};
 use crate::conditions::Conditions;
+use std::sync::PoisonError;
 
 /// Most cold page reads in flight (each occupies a blocking thread).
 pub const COLD_SLOTS: usize = 16;
@@ -190,7 +191,7 @@ pub struct ColdHealth {
 
 impl ColdHealth {
     fn lock(&self) -> std::sync::MutexGuard<'_, Tracked> {
-        self.map.lock().unwrap_or_else(|p| p.into_inner())
+        self.map.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn publish(&self, bundle: &str, reason: Miss) {
@@ -313,6 +314,7 @@ impl ColdHealth {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::PoisonError;
 
     fn cold(budget_ms: u64, hold_ms: u64) -> (Arc<Cold>, Arc<Conditions>) {
         let (producer, rx) = crate::logs::LogProducer::new("b".into(), Arc::default());
@@ -457,7 +459,7 @@ mod tests {
                             clippy::let_underscore_must_use,
                             reason = "test synchronization channel where peer may already have exited"
                         )]
-                        let _ = rx.lock().unwrap_or_else(|p| p.into_inner()).recv();
+                        let _ = rx.lock().unwrap_or_else(PoisonError::into_inner).recv();
                     })
                     .await
             }));

@@ -121,7 +121,7 @@ impl TestRelay {
 
 fn self_signed(names: &[&str]) -> (rcgen::Certificate, rcgen::KeyPair) {
     let kp = rcgen::KeyPair::generate().expect("key");
-    let cert = rcgen::CertificateParams::new(names.iter().map(|h| h.to_string()).collect::<Vec<_>>())
+    let cert = rcgen::CertificateParams::new(names.iter().map(ToString::to_string).collect::<Vec<_>>())
         .expect("params")
         .self_signed(&kp)
         .expect("cert");

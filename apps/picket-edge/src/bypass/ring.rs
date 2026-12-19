@@ -21,6 +21,7 @@ use smallvec::SmallVec;
 
 use crate::dns::profiles::DeviceKey;
 use crate::dns::{BlockNote, BlockSource};
+use std::sync::PoisonError;
 
 /// Entries kept per device.
 pub const PER_DEVICE: usize = 64;
@@ -115,7 +116,7 @@ pub struct Ring {
 
 impl Ring {
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Records a block for `device`.

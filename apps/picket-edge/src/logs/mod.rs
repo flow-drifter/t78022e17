@@ -36,6 +36,7 @@ use picket_api::logs::{
     MAX_RESPONSE_WIRE, QueryRecord, RecordHeader,
 };
 use picket_api::time::Timestamp;
+use std::sync::PoisonError;
 
 /// Records the memory buffer holds at most (edge.md §11).
 pub const BUFFER_MAX: usize = 10_000;
@@ -688,7 +689,7 @@ impl LogProducer {
                 .filter(|l| want.retry && l.retry)
                 .map(|l| l.provider.as_str())
         };
-        let lock = || self.inner.checks.lock().unwrap_or_else(|p| p.into_inner());
+        let lock = || self.inner.checks.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
         let bits = want.bits();
         let asks_more = {

@@ -23,7 +23,7 @@ use picket_rules::compile::Part;
 use picket_rules::matcher::BundlePurpose;
 
 fn compiled(rules: &[&str]) -> Compiled {
-    let rules: Vec<String> = rules.iter().map(|s| s.to_string()).collect();
+    let rules: Vec<String> = rules.iter().map(ToString::to_string).collect();
     compile_rules(
         &parse_rules(&rules),
         &CompileOptions::new(BundlePurpose::Block, Some(psl())),

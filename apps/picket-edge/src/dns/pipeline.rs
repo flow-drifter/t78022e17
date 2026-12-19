@@ -51,6 +51,7 @@ use super::upstream::{Cause, Failure, upstream_do};
 use super::{BlockNote, FwAddr, FwRefusal, FwRequest};
 use crate::edge::{ActiveState, Edge};
 use crate::logs::{AnswerSlot, CheckWant, QueryChecks};
+use std::sync::PoisonError;
 
 /// TTL of the answers the edge makes for names it serves itself (its own names, local
 /// zones), before the profile's clamp.
@@ -157,7 +158,7 @@ impl ReplyBuf {
 
     /// Takes the buffer (an empty one, no allocation, once taken).
     fn take(&self) -> Vec<u8> {
-        std::mem::take(&mut *self.0.lock().unwrap_or_else(|p| p.into_inner()))
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     fn rcode(&self, to: &ReplyTo<'_>, rc: u16, ede: &[EdeOption<'_>]) -> Outbound {

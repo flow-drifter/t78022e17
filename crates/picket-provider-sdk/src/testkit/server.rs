@@ -162,7 +162,7 @@ impl TestServer {
         Self {
             addr,
             root_der,
-            hosts: hosts.iter().map(|h| h.to_string()).collect(),
+            hosts: hosts.iter().map(ToString::to_string).collect(),
             seen,
             stop,
         }
@@ -303,8 +303,9 @@ fn issue(
     let ca_cert = ca_params.self_signed(&ca_key).expect("ca cert");
     let issuer = rcgen::Issuer::new(ca_params, ca_key);
     let leaf_key = rcgen::KeyPair::generate().expect("leaf key");
-    let leaf_params = rcgen::CertificateParams::new(hosts.iter().map(|h| h.to_string()).collect::<Vec<_>>())
-        .expect("leaf params");
+    let leaf_params =
+        rcgen::CertificateParams::new(hosts.iter().map(ToString::to_string).collect::<Vec<_>>())
+            .expect("leaf params");
     let leaf = leaf_params.signed_by(&leaf_key, &issuer).expect("leaf cert");
     let key = rustls_pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into());
     (

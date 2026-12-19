@@ -495,7 +495,7 @@ fn ip_in(pid: Option<u32>, args: &[&str]) {
         None => run("ip", args),
         Some(p) => {
             let mut v = vec!["-t".to_string(), p.to_string(), "-n".into(), "ip".into()];
-            v.extend(args.iter().map(|a| a.to_string()));
+            v.extend(args.iter().map(ToString::to_string));
             let v: Vec<&str> = v.iter().map(String::as_str).collect();
             run("nsenter", &v);
         }

@@ -29,6 +29,7 @@ use crate::ipset::{CreateSpec, Elem, IpsetError, Member, SetFamily, SetHeader, S
 use crate::iptables::model::{Table, join_toks, norm_text, tokenize};
 use crate::iptables::nat::IfAddr;
 use crate::iptables::{ExecError, Family, TableName};
+use std::sync::PoisonError;
 
 #[derive(Clone, Debug)]
 pub struct FakeSet {
@@ -366,7 +367,7 @@ impl FakeBackend {
     }
 
     pub fn st(&self) -> MutexGuard<'_, FakeState> {
-        self.state.lock().unwrap_or_else(|p| p.into_inner())
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Replaces a table with `iptables -S` / `iptables-save` text (UniFi rewriting it).

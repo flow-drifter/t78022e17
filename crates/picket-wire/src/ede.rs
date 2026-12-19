@@ -209,7 +209,7 @@ impl<'a> EdeOption<'a> {
         match &self.text {
             Text::Tokens(t) => {
                 let mut len = 0usize;
-                for (i, tok) in t.iter().map_while(|t| t.as_ref()).enumerate().skip(from) {
+                for (i, tok) in t.iter().map_while(Option::as_ref).enumerate().skip(from) {
                     if i > from {
                         len = len.saturating_add(1);
                     }
@@ -234,7 +234,7 @@ impl<'a> EdeOption<'a> {
         o.u16(self.code)?;
         match &self.text {
             Text::Tokens(t) => {
-                for (i, tok) in t.iter().map_while(|t| t.as_ref()).enumerate().skip(from) {
+                for (i, tok) in t.iter().map_while(Option::as_ref).enumerate().skip(from) {
                     if i > from {
                         o.u8(b' ')?;
                     }

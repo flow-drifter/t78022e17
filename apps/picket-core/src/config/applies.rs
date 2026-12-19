@@ -57,7 +57,7 @@ pub fn format_info(format: FeedFormat) -> FormatInfo {
     FormatInfo {
         format,
         produces,
-        policy_options: policy.iter().map(|s| s.to_string()).collect(),
+        policy_options: policy.iter().map(ToString::to_string).collect(),
         options: options
             .iter()
             .copied()

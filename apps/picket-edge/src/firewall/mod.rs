@@ -135,6 +135,7 @@ use crate::neighbours::{Mac, NeighbourEvent, Neighbours};
 use conn::{Conn, ConnError};
 use local_dst::LocalNets;
 use shadow::{FwKey, SetId, Shadow, owner_of, owner_of_mac};
+use std::sync::PoisonError;
 
 /// Most ops coalesced into one `ensure` or `delete` (edge-firewall.md §3 "Batching").
 pub const BATCH: usize = 64;
@@ -1423,11 +1424,11 @@ impl FwClient {
     }
 
     fn shadow(&self) -> std::sync::MutexGuard<'_, Shadow> {
-        self.shadow.lock().unwrap_or_else(|p| p.into_inner())
+        self.shadow.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn inflight(&self) -> std::sync::MutexGuard<'_, Flights> {
-        self.inflight.lock().unwrap_or_else(|p| p.into_inner())
+        self.inflight.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Whether the running config needs the helper.
@@ -1607,7 +1608,7 @@ impl FwClient {
         let rx = self
             .fast_rx
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .take()?;
         Some(ManualFastBackend {
             rx,
@@ -1622,7 +1623,7 @@ impl FwClient {
         *self
             .before_replay_lock
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(hook));
+            .unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
     }
 
     /// Whether the helper's fast connection is currently up to accept allow grants.
@@ -1661,9 +1662,7 @@ impl FwClient {
     }
 
     fn set_capacity(&self) -> std::sync::MutexGuard<'_, [SetCapacityState; 4]> {
-        self.set_capacity
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.set_capacity.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn note_set_capacity_blocked(&self, set: SetId, low_used: Option<u64>) {
@@ -1690,10 +1689,7 @@ impl FwClient {
     }
 
     fn note_share_capacity_blocked(&self, owner: u64, set: SetId, share_used: u32) {
-        let mut g = self
-            .share_blocked
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut g = self.share_blocked.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(prev) = g.get_mut(&(owner, set)) {
             *prev = (*prev).min(share_used);
         } else if g.len() < MAX_SHARE_BLOCKED {
@@ -1708,10 +1704,7 @@ impl FwClient {
             return;
         }
         let tracked: Vec<(u64, SetId, u32)> = {
-            let g = self
-                .share_blocked
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let g = self.share_blocked.lock().unwrap_or_else(PoisonError::into_inner);
             if g.is_empty() {
                 self.has_share_blocked
                     .store(false, std::sync::atomic::Ordering::Release);
@@ -1735,10 +1728,7 @@ impl FwClient {
             return;
         }
         let recovered = {
-            let mut g = self
-                .share_blocked
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut g = self.share_blocked.lock().unwrap_or_else(PoisonError::into_inner);
             let mut any = false;
             for key in opened {
                 any |= g.remove(&key).is_some();
@@ -1843,10 +1833,7 @@ impl FwClient {
                 self.conditions.clear(condition_kind::FW_DRIFT, None);
                 *self.set_capacity() = [SetCapacityState::default(); 4];
                 {
-                    let mut g = self
-                        .share_blocked
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut g = self.share_blocked.lock().unwrap_or_else(PoisonError::into_inner);
                     g.clear();
                     self.has_share_blocked
                         .store(false, std::sync::atomic::Ordering::Release);
@@ -1959,9 +1946,7 @@ impl FwClient {
 
     /// Serializes deriving and storing `view` ([`Self::publish`]).
     fn publishing(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.publish
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.publish.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Waits up to `seed_wait` for the seed; an incompatible helper ends the wait at once.
@@ -1998,7 +1983,7 @@ impl FwClient {
         let r = self
             .mismatch_reason
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .clone();
         Some(r.unwrap_or_else(|| "picket-edge-helper speaks another protocol".into()))
     }
@@ -2008,7 +1993,10 @@ impl FwClient {
     /// Returns the recorded reason.
     fn note_mismatch(&self, hello: &HelloResponse, connection: &'static str) -> String {
         let reason = {
-            let mut g = self.mismatch_reason.lock().unwrap_or_else(|p| p.into_inner());
+            let mut g = self
+                .mismatch_reason
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             if g.is_none() {
                 let helper_version = crate::diag::truncate(&hello.helper_version, 64);
                 let msg = format!(
@@ -2150,7 +2138,7 @@ impl FwClient {
                 };
                 if let (Some(ip), Some(mac)) = (op.key.src, current_mac) {
                     let owner = owner_of_mac(&mac);
-                    let mut known = self.addr_owner.lock().unwrap_or_else(|p| p.into_inner());
+                    let mut known = self.addr_owner.lock().unwrap_or_else(PoisonError::into_inner);
                     let prev_known = if per_link && let Some(l) = link {
                         known.get_on(l, &ip)
                     } else {
@@ -3250,10 +3238,7 @@ impl FwClient {
             return;
         };
         let nb = self.neighbours.snapshot();
-        let mut owners = self
-            .addr_owner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut owners = self.addr_owner.lock().unwrap_or_else(PoisonError::into_inner);
         for k in keys {
             let Some(ip) = k.src else { continue };
             if !nb.links_of(&ip).is_empty() {
@@ -3579,13 +3564,13 @@ impl FwClient {
             let last_on = self
                 .last_seen_on
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .get(&(l, ip))
                 .copied();
             let watch_on = self
                 .addr_owner
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .get_on(l, &ip)
                 .copied();
             if seen_link.is_some() || last_on.is_some() || watch_on.is_some() {
@@ -3614,7 +3599,7 @@ impl FwClient {
         let last = self
             .last_seen
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .get(&ip)
             .copied();
         // Past the bound of departures: the newer of the flights' owner and the last sighting,
@@ -3656,7 +3641,7 @@ impl FwClient {
         let seen = self
             .last_seen
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .get(ip)
             .map(|&(mac, _)| mac);
         self.settle_with_watch(ip, seen)
@@ -3673,13 +3658,13 @@ impl FwClient {
             let seen_on = self
                 .last_seen_on
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .get(&(l, *ip))
                 .map(|&(mac, _)| mac);
             let watch_on = self
                 .addr_owner
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .get_on(l, ip)
                 .copied();
             if seen_on.is_some() || watch_on.is_some() {
@@ -3704,10 +3689,7 @@ impl FwClient {
         if !sh.get(k).is_some_and(|e| e.dns_owner.is_none()) {
             return false;
         }
-        let known = self
-            .addr_owner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let known = self.addr_owner.lock().unwrap_or_else(PoisonError::into_inner);
         let prev = if per_link && let Some(l) = link {
             known.get_on(l, &src)
         } else {
@@ -3761,7 +3743,7 @@ impl FwClient {
         let watch = self
             .addr_owner
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .get(ip)
             .copied();
         match (candidate, watch) {
@@ -3784,7 +3766,7 @@ impl FwClient {
     /// Records that `ip` was seen with `mac` now (tests).
     #[cfg(test)]
     fn saw(&self, ip: IpAddr, mac: Mac) {
-        let mut g = self.last_seen.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.last_seen.lock().unwrap_or_else(PoisonError::into_inner);
         let at = self.next_sighting();
         self.put_sighting(&mut g, ip, mac, at);
     }
@@ -3794,7 +3776,7 @@ impl FwClient {
     /// with that observation's order (an ack can come after a later observation by another
     /// flight, which must still come out the newer), and not over a sighting recorded after it.
     fn saw_since(&self, ip: IpAddr, mac: Mac, since: u64) {
-        let mut g = self.last_seen.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = self.last_seen.lock().unwrap_or_else(PoisonError::into_inner);
         if g.get(&ip).is_none_or(|&(_, at)| at <= since) {
             self.put_sighting(&mut g, ip, mac, since);
         }
@@ -3802,10 +3784,7 @@ impl FwClient {
 
     /// Per-link counterpart of [`Self::saw_since`].
     fn saw_since_on(&self, link: u32, ip: IpAddr, mac: Mac, since: u64) {
-        let mut g = self
-            .last_seen_on
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut g = self.last_seen_on.lock().unwrap_or_else(PoisonError::into_inner);
         if g.get(&(link, ip)).is_none_or(|&(_, at)| at <= since) {
             self.put_sighting_on(&mut g, link, ip, mac, since);
         }
@@ -3842,10 +3821,7 @@ impl FwClient {
         off_path: bool,
     ) -> (LinkOwner, u64, bool) {
         let (state, at) = {
-            let mut g = self
-                .last_seen_on
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut g = self.last_seen_on.lock().unwrap_or_else(PoisonError::into_inner);
             let at = self.next_sighting();
             self.between_order_and_read();
             let nb = self.neighbours.snapshot();
@@ -3879,10 +3855,7 @@ impl FwClient {
         off_path: bool,
     ) -> (LinkOwner, u64, bool) {
         let (mac, at, links_present) = {
-            let mut g = self
-                .last_seen
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut g = self.last_seen.lock().unwrap_or_else(PoisonError::into_inner);
             let at = self.next_sighting();
             self.between_order_and_read();
             let nb = self.neighbours.snapshot();
@@ -3908,10 +3881,7 @@ impl FwClient {
             let Some(mac) = mac else {
                 return (LinkOwner::Elsewhere, at, true);
             };
-            let mut g = self
-                .last_seen_on
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut g = self.last_seen_on.lock().unwrap_or_else(PoisonError::into_inner);
             self.put_sighting_on(&mut g, l, ip, mac, at);
             drop(g);
             if let Some(ing) = ingress {
@@ -4429,7 +4399,7 @@ impl FwClient {
         let hook = self
             .before_replay_lock
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .take();
         if let Some(f) = hook {
             f();
@@ -4610,10 +4580,7 @@ impl FwClient {
         may_adopt: bool,
         nb: &crate::neighbours::NeighbourMap,
     ) -> bool {
-        let mut g = self
-            .addr_owner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut g = self.addr_owner.lock().unwrap_or_else(PoisonError::into_inner);
         for &(l, lm) in nb.links_of(&ip) {
             g.insert_on(l, ip, lm);
         }
@@ -4690,7 +4657,11 @@ impl FwClient {
         if !self.needed() {
             return;
         }
-        let known = self.addr_owner.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let known = self
+            .addr_owner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let mut changed: HashMap<IpAddr, Mac> = map
             .by_ip
             .iter()
@@ -4857,7 +4828,11 @@ impl FwClient {
                 (SetId::G6, sh.fill(SetId::G6)),
             ]
         };
-        let recent = self.full_event.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let recent = self
+            .full_event
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
         let mut recovered = false;
         {
             let mut caps = self.set_capacity();
@@ -4925,7 +4900,7 @@ impl FwClient {
                 {
                     self.full_event
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .unwrap_or_else(PoisonError::into_inner)
                         .insert(id, Instant::now());
                     self.note_set_capacity_blocked(id, None);
                     self.conditions
@@ -5189,7 +5164,7 @@ impl FwClient {
         let inflight: std::collections::HashSet<FwKey> = self
             .inflight
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .keys()
             .copied()
             .collect();
@@ -5265,7 +5240,7 @@ impl FwClient {
 
     /// The control connection: hello, seeding, apply, events, status and the reconcile.
     pub async fn run_control(self: Arc<Self>) -> anyhow::Result<()> {
-        let Some(mut rx) = self.ctl_rx.lock().unwrap_or_else(|p| p.into_inner()).take() else {
+        let Some(mut rx) = self.ctl_rx.lock().unwrap_or_else(PoisonError::into_inner).take() else {
             std::future::pending::<()>().await;
             return Ok(());
         };
@@ -5552,7 +5527,7 @@ impl FwClient {
     /// [`Self::complete`]. It says `hello` first (without events) and is used only once the
     /// protocol version matches (edge-firewall.md §4).
     pub async fn run_fast(self: Arc<Self>) -> anyhow::Result<()> {
-        let Some(mut rx) = self.fast_rx.lock().unwrap_or_else(|p| p.into_inner()).take() else {
+        let Some(mut rx) = self.fast_rx.lock().unwrap_or_else(PoisonError::into_inner).take() else {
             std::future::pending::<()>().await;
             return Ok(());
         };
@@ -6049,6 +6024,7 @@ mod tests {
     use crate::dns::FwAddr;
     use crate::dns::profiles::DeviceKey;
     use picket_api::edge_config::ProfileFirewall;
+    use std::sync::PoisonError;
 
     mod acks;
     mod confirm;
@@ -12075,7 +12051,7 @@ mod tests {
         let non_empty = !c
             .share_blocked
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .is_empty();
         assert!(
             !non_empty || c.has_share_blocked.load(std::sync::atomic::Ordering::Acquire),
@@ -12134,10 +12110,7 @@ mod tests {
         let holder = tokio::task::spawn_blocking({
             let c = Arc::clone(&c);
             move || {
-                let _sb_guard = c
-                    .share_blocked
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _sb_guard = c.share_blocked.lock().unwrap_or_else(PoisonError::into_inner);
                 locked_tx.send(()).unwrap();
                 unlock_rx.recv().unwrap();
             }

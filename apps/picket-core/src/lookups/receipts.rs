@@ -9,6 +9,7 @@ use tokio::sync::oneshot;
 
 use super::queue::{Admitted, NeedCoverage, NeedKind};
 use crate::queues::{Completion, DropReason};
+use std::sync::PoisonError;
 
 type Key = (String, String);
 type Observers = HashMap<Key, BTreeMap<u64, Observer>>;
@@ -51,7 +52,7 @@ impl Receipt {
 impl Drop for Receipt {
     fn drop(&mut self) {
         if let Some(observers) = self.observers.upgrade() {
-            let mut all = observers.lock().unwrap_or_else(|e| e.into_inner());
+            let mut all = observers.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(row) = all.get_mut(&self.key) {
                 row.remove(&self.admission_id);
                 if row.is_empty() {
@@ -97,7 +98,7 @@ impl Receipts {
         } else {
             self.observers
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
+                .unwrap_or_else(PoisonError::into_inner)
                 .entry(key)
                 .or_default()
                 .insert(
@@ -123,7 +124,7 @@ impl Receipts {
         cleared: &[String],
         outcome: Completion,
     ) {
-        let mut all = self.observers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = self.observers.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(mut row) = all.remove(key) {
             let finished = row.extract_if(.., |_, waiter| {
                 if waiter.generation != generation {
@@ -170,7 +171,7 @@ impl Receipts {
         c: &rusqlite::Connection,
         key: Option<&Key>,
     ) -> rusqlite::Result<Vec<(Key, u64)>> {
-        let all = self.observers.lock().unwrap_or_else(|e| e.into_inner());
+        let all = self.observers.lock().unwrap_or_else(PoisonError::into_inner);
         let mut obsolete = Vec::new();
         let mut check = |key: &Key, row: &BTreeMap<u64, Observer>| -> rusqlite::Result<()> {
             let generation = super::store::current_generation(c, &key.0)?;
@@ -194,7 +195,7 @@ impl Receipts {
     }
 
     pub(super) fn supersede(&self, obsolete: Vec<(Key, u64)>) {
-        let mut all = self.observers.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = self.observers.lock().unwrap_or_else(PoisonError::into_inner);
         for (key, id) in obsolete {
             if let Some(row) = all.get_mut(&key) {
                 if let Some(w) = row.remove(&id) {

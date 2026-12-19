@@ -24,7 +24,7 @@ use picket_rules::psl::PublicSuffixList;
 /// Rules from adblock lines, and from plain-list lines (IP ranges, as a plain feed gives them).
 fn rules_of(lines: &[&str]) -> Vec<picket_rules::Rule> {
     let (plain, adblock): (Vec<&str>, Vec<&str>) = lines.iter().partition(|l| l.starts_with("plain:"));
-    let mut out = parse_rules(&adblock.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    let mut out = parse_rules(&adblock.iter().map(ToString::to_string).collect::<Vec<_>>());
     let cfg = picket_rules::formats::ParseConfig::new(
         picket_rules::formats::Format::Plain,
         picket_rules::formats::DomainsAs::Exact,
