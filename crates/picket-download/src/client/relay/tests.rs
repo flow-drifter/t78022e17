@@ -49,7 +49,17 @@ async fn a_download_goes_through_the_relay_with_its_redirects_and_route_guard() 
             Some("identity"),
             "bodies come as sent"
         );
-        assert!(s.header("user-agent").is_some_and(|a| a.starts_with("picket/")));
+        assert_eq!(s.all("user-agent"), [picket_provider_sdk::USER_AGENT]);
+    }
+    // A request's own `User-Agent` replaces the default, after the redirect too.
+    let own = Req::get("https://feed.example/list".parse().unwrap())
+        .header("user-agent", "feed-agent/1")
+        .unwrap();
+    assert_eq!(http.send(own).await.unwrap().status.as_u16(), 200);
+    let seen = server.seen();
+    assert_eq!(seen.len(), 4);
+    for s in &seen[2..] {
+        assert_eq!(s.all("user-agent"), ["feed-agent/1"]);
     }
     // Each hop and the connection were admitted by the route guard.
     assert!(admitted.load(Ordering::SeqCst) >= 3);

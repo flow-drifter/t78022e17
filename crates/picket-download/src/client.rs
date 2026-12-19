@@ -1,7 +1,8 @@
-//! The download providers' HTTP client (providers.md §2 `Ctx`): `reqwest` over rustls with the
-//! Mozilla roots, `Accept-Encoding: gzip, br` (bodies are decoded as they stream), a generic
-//! `User-Agent: picket/<ver>`, and core's resolver (`resolver`, core.md §11: the host's, or the
-//! members of an encrypted upstream group by IP over DoT or DoH through `hickory-resolver`).
+//! The download providers' HTTP client (their `Ctx::http`): `reqwest` over rustls with the
+//! Mozilla roots, `Accept-Encoding: gzip, br` (bodies are decoded as they stream), Chrome's
+//! `User-Agent` ([`picket_provider_sdk::USER_AGENT`]) unless a request sets its own, and core's
+//! resolver (`resolver`: the host's, or the members of an encrypted upstream group by IP over
+//! DoT or DoH through `hickory-resolver`).
 //!
 //! **HTTPS only**, and redirects are followed here, not by `reqwest`: at most
 //! [`HttpOptions::max_redirects`] (5), each to an `https://` URL. Headers marked as credentials
@@ -417,11 +418,6 @@ impl ServerCertVerifier for SplitVerifier {
     }
 }
 
-/// The generic `User-Agent` (providers.md §2).
-pub fn user_agent() -> String {
-    format!("picket/{}", picket_api::release_version())
-}
-
 /// The TLS configuration of a client of `opts` (no ALPN set): the destinations' roots, and with
 /// an HTTPS proxy a verifier that checks the proxy's own name against the proxy's trust store
 /// and every other name against the destinations' roots (decision record 0220). Core's lookup
@@ -507,7 +503,7 @@ impl Http {
             .tls_backend_preconfigured(tls)
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
-            .user_agent(user_agent())
+            .user_agent(picket_provider_sdk::USER_AGENT)
             .gzip(true)
             .no_proxy()
             .referer(false)
@@ -661,10 +657,6 @@ impl Http {
 impl HttpClient for Http {
     async fn send(&self, req: Req) -> Result<Resp, HttpError> {
         Http::send(self, req).await
-    }
-
-    fn user_agent(&self) -> String {
-        user_agent()
     }
 }
 
@@ -1635,6 +1627,8 @@ mod tests {
             .credential("x-api-key", "k-123456789")
             .unwrap()
             .header("accept", "text/plain")
+            .unwrap()
+            .header("user-agent", "feed-agent/1")
             .unwrap();
         let resp = http.send(req).await.unwrap();
         assert_eq!((resp.redirects, resp.url.host_str()), (1, Some("mirror.example")));
@@ -1647,6 +1641,10 @@ mod tests {
         assert_eq!(seen[1].host, "mirror.example");
         assert_eq!(seen[1].header("x-api-key"), None, "never across a redirect");
         assert_eq!(seen[1].header("accept"), Some("text/plain"), "plain headers stay");
+        assert!(
+            seen.iter().all(|s| s.all("user-agent") == ["feed-agent/1"]),
+            "a request's own User-Agent replaces the default"
+        );
 
         let e = http.send(get("/loop")).await.unwrap_err();
         assert!(e.to_string().contains("redirects"), "{e}");
@@ -1701,7 +1699,10 @@ mod tests {
             seen[0].header("accept-encoding").unwrap().replace(' ', ""),
             "gzip"
         );
-        assert_eq!(seen[0].header("user-agent"), Some(user_agent().as_str()));
+        assert_eq!(
+            seen[0].header("user-agent"),
+            Some(picket_provider_sdk::USER_AGENT)
+        );
 
         let resp = http
             .send(Req::get("https://lists.example/slow".parse().unwrap()))

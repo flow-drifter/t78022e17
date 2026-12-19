@@ -477,6 +477,9 @@ impl HttpClient for EdgeHttpClient {
                 }
                 b = b.header(k, v);
             }
+            if !req.headers.contains_key(header::USER_AGENT) {
+                b = b.header(header::USER_AGENT, picket_lookup::USER_AGENT);
+            }
             b.body(Full::new(body.clone()))
                 .map_err(|e| HttpError::Refused(crate::diag::cap(e)))
         };
@@ -591,7 +594,8 @@ mod tests {
     }
 
     /// An HTTPS API at an IP literal, IPv6 included: the certificate is checked against the IP
-    /// (the bracketed host text isn't a server name).
+    /// (the bracketed host text isn't a server name). Requests carry Chrome's `User-Agent`
+    /// unless the provider sets its own.
     #[tokio::test]
     async fn https_to_ip_literals_checks_the_ip_name() {
         for (bind, host) in [("127.0.0.1:0", "127.0.0.1"), ("[::1]:0", "[::1]")] {
@@ -623,11 +627,18 @@ mod tests {
                     let Ok(tls) = acceptor.accept(c).await else {
                         continue;
                     };
+                    // Answers with the request's `User-Agent` fields, one per line.
                     let svc =
-                        hyper::service::service_fn(|_req: hyper::Request<hyper::body::Incoming>| async {
-                            Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(
-                                Bytes::from_static(b"ok"),
-                            )))
+                        hyper::service::service_fn(|req: hyper::Request<hyper::body::Incoming>| async move {
+                            let agents: Vec<&[u8]> = req
+                                .headers()
+                                .get_all(header::USER_AGENT)
+                                .iter()
+                                .map(|v| v.as_bytes())
+                                .collect();
+                            Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(Bytes::from(
+                                agents.join(&b'\n'),
+                            ))))
                         });
                     tokio::spawn(async move {
                         #[expect(
@@ -647,9 +658,18 @@ mod tests {
             let first = futures_util::future::join_all((0..8).map(|_| c.send(request(&url)))).await;
             for r in first.into_iter().chain([c.send(request(&url)).await]) {
                 let r = r.unwrap_or_else(|e| panic!("{host}: {e:?}"));
-                assert_eq!((r.status, r.body.as_slice()), (200, &b"ok"[..]), "{host}");
+                let agent = picket_lookup::USER_AGENT.as_bytes();
+                assert_eq!((r.status, r.body.as_slice()), (200, agent), "{host}");
             }
             assert_eq!(c.tls_builds(), 1, "{host}");
+            // A provider's own `User-Agent` replaces the default.
+            let mut own = request(&url);
+            own.headers.insert(
+                header::USER_AGENT,
+                http::HeaderValue::from_static("lookup-agent/1"),
+            );
+            let r = c.send(own).await.unwrap_or_else(|e| panic!("{host}: {e:?}"));
+            assert_eq!(r.body.as_slice(), b"lookup-agent/1", "{host}");
             server.abort();
         }
     }

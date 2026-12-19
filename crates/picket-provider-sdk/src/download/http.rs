@@ -46,10 +46,6 @@ pub trait HttpClient: Send + Sync {
     /// Sends `req`, following redirects as the module docs say, and returns once the final
     /// response's head arrived.
     async fn send(&self, req: Req) -> Result<Resp, HttpError>;
-
-    /// The `User-Agent` the client sends (`picket/<version>`), for a protocol that names its
-    /// agent in the body too (`github`'s `ls-refs`).
-    fn user_agent(&self) -> String;
 }
 
 /// One request header. Its `Debug` leaves the value out (it may hold a secret).

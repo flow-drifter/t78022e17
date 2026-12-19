@@ -13,9 +13,6 @@ use futures_util::StreamExt;
 use super::TestServer;
 use crate::download::http::{HttpClient, HttpError, Req, Resp, redirect, refuse_user_info};
 
-/// The `User-Agent` the test client sends.
-const USER_AGENT: &str = "picket/testkit";
-
 /// A client for one [`TestServer`].
 #[derive(Clone, Debug)]
 pub struct TestClient {
@@ -48,7 +45,7 @@ impl TestClient {
             .tls_backend_preconfigured(tls)
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
-            .user_agent(USER_AGENT)
+            .user_agent(crate::USER_AGENT)
             .gzip(true)
             .no_proxy()
             .referer(false);
@@ -131,9 +128,5 @@ impl HttpClient for TestClient {
                 body: Box::pin(stream),
             });
         }
-    }
-
-    fn user_agent(&self) -> String {
-        USER_AGENT.into()
     }
 }
