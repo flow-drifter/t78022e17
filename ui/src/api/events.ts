@@ -61,8 +61,13 @@ export function feedRunsOf(data: unknown): { runs: FeedRunItem[]; truncated: boo
 /** A heavy job's id as `heavy_running` and `JobEvent.job` name it (`kind:target`). */
 export const jobId = (kind: string, target: string) => `${kind}:${target}`;
 
-/** The heavy-job kinds the UI follows (scheduler kinds in core: compiler JOB_KIND, feeds/ingest.rs). */
-export const JOB_KIND = { build: "bundle_build", feedRun: "feed_ingest" } as const;
+/** The heavy-job kinds the UI follows (scheduler kinds in core: compiler, feeds/ingest, lists). */
+export const JOB_KIND = {
+  build: "bundle_build",
+  feedRun: "feed_ingest",
+  browserList: "browser_list",
+  suricataList: "suricata_list",
+} as const;
 
 /** The event socket URL for the page's own origin. */
 export function eventsUrl(loc: Pick<Location, "protocol" | "host"> = window.location): string {
@@ -201,7 +206,7 @@ export function dnssecResultsChanged(key: readonly unknown[], ev: Partial<Dnssec
  * A feed's views that only a stored run of it changes (qk.feed parts): its runs, a run, its entries
  * and its export size (counted from its entries: a full scan in core).
  */
-const isRunPart = (part: unknown) => typeof part === "string" && (part === "runs" || part === "export-size" || part.startsWith("run:") || part.startsWith("entries:"));
+const isRunPart = (part: unknown) => typeof part === "string" && (part === "runs" || part === "entries" || part === "summaries" || part === "export-size" || part.startsWith("run:") || part.startsWith("entries:") || part.startsWith("summaries:"));
 
 /**
  * Whether a `feed_run` event (coalesced: the runs stored since the previous one) concerns a feed
@@ -256,6 +261,7 @@ const EVENT_KEPT: readonly (readonly unknown[])[] = [
   qk.dnssecQueue,
   ["bundles"],
   ["bundlePublicSuffixes"],
+  qk.trialResults,
   qk.browserLists,
   qk.safety_findings_by_reference,
   ["queues"],
@@ -375,6 +381,13 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       if (j.kind === JOB_KIND.build) {
         inv(qk.bundleStatus);
         inv(qk.bundle(j.target, "status"));
+      } else if (j.kind === JOB_KIND.suricataList) {
+        inv(qk.bundleStatus);
+        inv(qk.bundle(j.target, "status"));
+        inv(["bundles", j.target, "suricata-coverage"]);
+      } else if (j.kind === JOB_KIND.browserList) {
+        inv(qk.browserLists);
+        inv(qk.bundleStatus);
       }
       inv(["queues"]);
       // Core dropped job reports before this one (its waiting reports were bounded, README §2):
@@ -417,6 +430,7 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       inv(["bundlePublicSuffixes"]);
       inv(qk.browserLists);
       inv(qk.safety_findings_by_reference);
+      inv(qk.trialResults);
       break;
     case "lagged":
       // Core dropped events for us: refetch everything; the socket reconnects.
@@ -430,9 +444,10 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
 
 /** The statuses and runs a missed `job` report may have changed: bundles' (a build), feeds' and providers' (a run). */
 function missedByJobs(key: readonly unknown[]): boolean {
+  if (key[0] === "browser-lists") return true;
   if (key[0] !== "bundles" && key[0] !== "feeds" && key[0] !== "feed-providers") return false;
-  // ["bundles", "status"] and its kin (every one's), or ["bundles", id, "status"] (one's).
-  return key[1] === "status" || key[2] === "status" || key[2] === "runs";
+  // ["bundles", "status"] and its kin (every one's), or ["bundles", id, "status"|"suricata-coverage"].
+  return key[1] === "status" || key[2] === "status" || key[2] === "runs" || key[2] === "suricata-coverage";
 }
 
 /** The lanes' state a `job` event carries (the fields of `GET jobs`). */

@@ -1,7 +1,7 @@
 //! What names what in the configuration (UI need A-6): every reference one object makes to
 //! another, with the field that makes it and how it is used (`role`), worked out from the whole
-//! model. It covers each reference the validator checks (`unknown_*`), the warn bundles a
-//! provider's file template gives new feeds, and the secrets a provider's module config and trigger reference (#136); a test checks
+//! model. It covers each reference the validator checks (`unknown_*`) and the secrets a provider's
+//! module config and trigger reference; a test checks
 //! that deleting any object makes `unknown_*` errors only where `used_by` says it is named.
 //!
 //! Roles: `core_resolver`, `crosscheck`, `dnssec` (settings: the upstream
@@ -9,8 +9,8 @@
 //! lookup provider's shared upstream group);
 //! `profile` (a client's); `allow`, `block`, `trial`, `forward_zone`, `lookup`, `lookup_scope`,
 //! `upstream_group`, `alert_lookup` (a profile's); `member` (a group's upstreams, a
-//! bundle's feeds); `provider` (a feed's); `safety_check` (a feed's or a provider template's
-//! warn bundles); `credential` (a provider's secrets); `trust` (the trust store an upstream or a
+//! bundle's feeds); `provider` (a feed's); `safety_check` (global category safety-check
+//! reference bundles); `credential` (a provider's secrets); `trust` (the trust store an upstream or a
 //! provider checks certificates against).
 
 use schemars::JsonSchema;
@@ -97,6 +97,15 @@ pub fn edges(m: &Model) -> Vec<Edge> {
         K::UpstreamGroup,
         &s.dnssec.group,
     );
+    for (field, bundles) in [
+        ("safety_checks.security", &s.safety_checks.security),
+        ("safety_checks.privacy", &s.safety_checks.privacy),
+        ("safety_checks.mixed", &s.safety_checks.mixed),
+    ] {
+        for b in bundles {
+            push(K::Settings, "settings", field, "safety_check", K::Bundle, b);
+        }
+    }
     for (id, p) in &m.profiles {
         let ep = &p.edge;
         for b in &ep.allow {
@@ -216,27 +225,6 @@ pub fn edges(m: &Model) -> Vec<Edge> {
         if let Some(q) = p.sqs_queue() {
             push(K::FeedProvider, id, "trigger.queue", "queue", K::SqsQueue, q);
         }
-        for (i, f) in p.files.iter().enumerate() {
-            let safety_check_against = f
-                .feed
-                .as_ref()
-                .and_then(|t| t.get("safety_check_against"))
-                .and_then(|w| w.as_array());
-            for w in safety_check_against
-                .into_iter()
-                .flatten()
-                .filter_map(|w| w.as_str())
-            {
-                push(
-                    K::FeedProvider,
-                    id,
-                    &format!("files[{i}].feed.safety_check_against"),
-                    "safety_check",
-                    K::Bundle,
-                    w,
-                );
-            }
-        }
         for name in p.secret_refs() {
             push(K::FeedProvider, id, "config", "credential", K::Secret, &name);
         }
@@ -244,9 +232,6 @@ pub fn edges(m: &Model) -> Vec<Edge> {
     for (id, f) in &m.feeds {
         if let Some(p) = &f.provider {
             push(K::Feed, id, "provider", "provider", K::FeedProvider, p);
-        }
-        for w in f.effective_safety_check_against() {
-            push(K::Feed, id, "safety_check_against", "safety_check", K::Bundle, &w);
         }
     }
     for (id, b) in &m.bundles {

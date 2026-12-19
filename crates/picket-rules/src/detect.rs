@@ -1,0 +1,635 @@
+//! Content-based feed format detection, confirmed-format compatibility checks, and defanged-query
+//! normalization shared by feed discovery, ingestion, and entry search.
+
+use std::io::{self, BufRead, Cursor, Read};
+
+use serde::{Deserialize, Serialize};
+
+use crate::classify::{self, Item, Line};
+use crate::formats::{DEFAULT_MAX_LINE_LEN, Format};
+use crate::ip::IpRange;
+use crate::name::RuleName;
+use crate::suricata::parse_original_signature;
+
+/// Maximum sample bytes inspected during format detection or compatibility verification.
+pub const MAX_DETECT_BYTES: usize = 256 * 1024;
+/// Maximum non-empty, non-comment lines examined in a line-based sample.
+const MAX_SAMPLE_LINES: usize = 500;
+
+/// Result of inspecting feed content to determine its format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DetectOutcome {
+    /// Unambiguously identified as one supported format.
+    Detected(Format),
+    /// No non-empty, non-comment rule lines were found.
+    Empty,
+    /// Multiple supported formats match cleanly; requires explicit operator selection.
+    Ambiguous,
+    /// Input does not match any supported feed format (e.g. HTML error page or binary data).
+    Unrecognized,
+}
+
+/// Content-based detection result with candidate formats.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Detection {
+    pub outcome: DetectOutcome,
+    pub candidates: Vec<Format>,
+}
+
+impl Detection {
+    pub fn detected_format(&self) -> Option<Format> {
+        match self.outcome {
+            DetectOutcome::Detected(f) => Some(f),
+            _ => None,
+        }
+    }
+
+    pub fn is_ambiguous(&self) -> bool {
+        matches!(self.outcome, DetectOutcome::Ambiguous)
+    }
+}
+
+fn looks_binary(sample: &[u8]) -> bool {
+    let check = sample.get(..sample.len().min(8192)).unwrap_or(sample);
+    check.contains(&0)
+}
+
+fn looks_html_or_xml(text: &str) -> bool {
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    let prefix: String = trimmed.chars().take(64).collect();
+    let lower = prefix.to_ascii_lowercase();
+    lower.starts_with("<!doctype html")
+        || lower.starts_with("<html")
+        || lower.starts_with("<?xml")
+        || lower.starts_with("<head")
+        || lower.starts_with("<body")
+}
+
+fn is_valid_misp_json(bytes: &[u8]) -> bool {
+    crate::misp::is_valid_warninglist(Cursor::new(bytes), DEFAULT_MAX_LINE_LEN).unwrap_or(false)
+}
+
+fn is_hosts_mapping_line(line: &str) -> bool {
+    let body = line.split('#').next().unwrap_or("").trim();
+    let mut parts = body.split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if first.parse::<std::net::IpAddr>().is_err() {
+        return false;
+    }
+    let Some(second) = parts.next() else {
+        return false;
+    };
+    RuleName::parse(second).is_ok()
+}
+
+fn is_plain_entry_line(line: &str) -> bool {
+    let body = line.split(['#', '!', ';']).next().unwrap_or("").trim();
+    if body.is_empty() || body.contains(char::is_whitespace) {
+        return false;
+    }
+    if IpRange::parse(body).is_some() {
+        return true;
+    }
+    let name = body
+        .strip_prefix("*.")
+        .or_else(|| body.strip_prefix('.'))
+        .unwrap_or(body);
+    RuleName::parse(name).is_ok()
+}
+
+fn is_plain_cidr_or_range(line: &str) -> bool {
+    let body = line.split(['#', '!', ';']).next().unwrap_or("").trim();
+    if body.is_empty() || body.contains(char::is_whitespace) {
+        return false;
+    }
+    (body.contains('/') || body.contains('-')) && IpRange::parse(body).is_some()
+}
+
+fn has_adblock_only_syntax(line: &str) -> bool {
+    line.starts_with("||")
+        || line.starts_with("@@")
+        || line.starts_with('|')
+        || (line.starts_with('/') && line.ends_with('/'))
+        || line.contains('^')
+        || line.contains("##")
+        || line.contains("#@#")
+        || line.contains("#?#")
+        || line.contains('$')
+        || (line.contains('*') && !is_plain_entry_line(line))
+}
+
+fn has_adblock_header(line: &str) -> bool {
+    let trimmed = line.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("[adblock") || lower.starts_with("! syntax: adblock")
+}
+
+fn is_comment_or_blank(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() {
+        return true;
+    }
+    if t.starts_with("##") || t.starts_with("#@#") || t.starts_with("#?#") || t.starts_with("#$#") {
+        return false;
+    }
+    t.starts_with('#')
+        || t.starts_with('!')
+        || t.starts_with(';')
+        || t.starts_with("[Adblock")
+        || t.starts_with("[adblock")
+}
+
+#[derive(Default)]
+struct LineStats {
+    adblock_header: bool,
+    rule_lines: usize,
+    suricata_ok: usize,
+    hosts_ok: usize,
+    plain_ok: usize,
+    plain_cidr: usize,
+    adblock_ok: usize,
+    adblock_distinct: usize,
+    had_picket_export_format: Option<Format>,
+}
+
+impl LineStats {
+    fn pct(&self, n: usize) -> usize {
+        n.saturating_mul(100).checked_div(self.rule_lines).unwrap_or(0)
+    }
+}
+
+fn decode_sample_text(trimmed_bytes: &[u8]) -> Option<&str> {
+    let sample_len = trimmed_bytes.len().min(MAX_DETECT_BYTES);
+    let sample_slice = trimmed_bytes.get(..sample_len).unwrap_or(trimmed_bytes);
+    match std::str::from_utf8(sample_slice) {
+        Ok(s) => Some(s),
+        // Only trim an incomplete multi-byte UTF-8 sequence split at the sample cut; any actual
+        // invalid UTF-8 byte sequence (`error_len().is_some()`) or empty valid prefix is
+        // unrecognized (never `Empty`).
+        Err(e) if e.error_len().is_none() && e.valid_up_to() > 0 => sample_slice
+            .get(..e.valid_up_to())
+            .and_then(|s| std::str::from_utf8(s).ok()),
+        Err(_) => None,
+    }
+}
+
+fn parse_export_format_header(trimmed: &str) -> Option<Format> {
+    let rest = trimmed
+        .strip_prefix("! format:")
+        .or_else(|| trimmed.strip_prefix("# format:"))?;
+    match rest.trim() {
+        "adblock" => Some(Format::Adblock),
+        "hosts" => Some(Format::Hosts),
+        "plain" => Some(Format::Plain),
+        "suricata" => Some(Format::Suricata),
+        "misp-warninglist" => Some(Format::MispWarninglist),
+        _ => None,
+    }
+}
+
+fn scan_line_stats(text: &str) -> LineStats {
+    let mut s = LineStats::default();
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if let Some(fmt) = parse_export_format_header(trimmed) {
+            s.had_picket_export_format = Some(fmt);
+        }
+        if has_adblock_header(trimmed) {
+            s.adblock_header = true;
+        }
+        if is_comment_or_blank(trimmed) {
+            continue;
+        }
+        s.rule_lines = s.rule_lines.saturating_add(1);
+        if parse_original_signature(trimmed).is_some() {
+            s.suricata_ok = s.suricata_ok.saturating_add(1);
+        }
+        if is_hosts_mapping_line(trimmed) {
+            s.hosts_ok = s.hosts_ok.saturating_add(1);
+        }
+        if is_plain_entry_line(trimmed) {
+            s.plain_ok = s.plain_ok.saturating_add(1);
+            if is_plain_cidr_or_range(trimmed) {
+                s.plain_cidr = s.plain_cidr.saturating_add(1);
+            }
+        }
+        if has_adblock_only_syntax(trimmed) {
+            s.adblock_distinct = s.adblock_distinct.saturating_add(1);
+        }
+        if let Line::Items(items) = classify::classify_adblock_line(trimmed, false)
+            && !items.is_empty()
+            && items.iter().all(|i| !matches!(i, Item::Error(_)))
+        {
+            s.adblock_ok = s.adblock_ok.saturating_add(1);
+        }
+        if s.rule_lines >= MAX_SAMPLE_LINES {
+            break;
+        }
+    }
+    s
+}
+
+fn detected(fmt: Format) -> Detection {
+    Detection {
+        outcome: DetectOutcome::Detected(fmt),
+        candidates: vec![fmt],
+    }
+}
+
+fn unrecognized() -> Detection {
+    Detection {
+        outcome: DetectOutcome::Unrecognized,
+        candidates: Vec::new(),
+    }
+}
+
+fn classify_line_stats(s: &LineStats) -> Detection {
+    if s.rule_lines == 0 {
+        return Detection {
+            outcome: DetectOutcome::Empty,
+            candidates: Vec::new(),
+        };
+    }
+    // 1. Suricata rules: distinct 7-field header + (...) options + sid.
+    if s.suricata_ok > 0 && s.pct(s.suricata_ok) >= 80 {
+        return detected(Format::Suricata);
+    }
+    // 2. Explicit Adblock syntax or Adblock header with valid Adblock lines.
+    if (s.adblock_distinct > 0 || s.adblock_header) && s.pct(s.adblock_ok) >= 80 && s.suricata_ok == 0 {
+        return detected(Format::Adblock);
+    }
+    // 3. Hosts file: `IP hostname` pairs without Adblock syntax.
+    if s.hosts_ok > 0 && s.pct(s.hosts_ok) >= 80 && s.adblock_distinct == 0 && s.suricata_ok == 0 {
+        return detected(Format::Hosts);
+    }
+    // 4. Explicit Picket export format header (e.g. exported plain list).
+    if let Some(fmt) = s.had_picket_export_format {
+        let count = match fmt {
+            Format::Plain => s.plain_ok,
+            Format::Hosts => s.hosts_ok,
+            Format::Adblock => s.adblock_ok,
+            Format::Suricata => s.suricata_ok,
+            Format::MispWarninglist => 0,
+        };
+        if s.pct(count) >= 80 {
+            return detected(fmt);
+        }
+    }
+    // 4a. Plain IP/CIDR lists (CIDRs/ranges are unambiguous Plain, not Adblock).
+    if s.plain_cidr > 0 && s.pct(s.plain_ok) >= 80 && s.adblock_distinct == 0 && s.suricata_ok == 0 {
+        return detected(Format::Plain);
+    }
+    // 5. Bare domains / IP lines with no Adblock markers: valid as Plain AND as Adblock -> Ambiguous.
+    if s.plain_ok > 0 && s.pct(s.plain_ok) >= 80 {
+        return Detection {
+            outcome: DetectOutcome::Ambiguous,
+            candidates: vec![Format::Plain, Format::Adblock],
+        };
+    }
+    // 6. Mixed lines matching multiple formats partially -> Ambiguous if any two formats partially match.
+    let cands: Vec<Format> = [
+        (Format::Adblock, s.adblock_ok),
+        (Format::Hosts, s.hosts_ok),
+        (Format::Plain, s.plain_ok),
+        (Format::Suricata, s.suricata_ok),
+    ]
+    .into_iter()
+    .filter(|(_, count)| s.pct(*count) >= 50)
+    .map(|(fmt, _)| fmt)
+    .collect();
+    match cands.as_slice() {
+        [only] => detected(*only),
+        [] => unrecognized(),
+        _ => Detection {
+            outcome: DetectOutcome::Ambiguous,
+            candidates: cands,
+        },
+    }
+}
+
+/// Detects the feed format from raw file bytes (or a prefix sample up to [`MAX_DETECT_BYTES`]).
+///
+/// Covers Adblock, Hosts, Plain, Suricata, MISP warninglist, empty, ambiguous, and unrecognized
+/// inputs. Bare domain/IP lists without Adblock headers or syntax are reported as `Ambiguous`
+/// (candidates: `[Plain, Adblock]`) so the operator explicitly confirms whether the file should
+/// be read as Plain or Adblock.
+pub fn detect_format(bytes: &[u8]) -> Detection {
+    if bytes.is_empty() {
+        return Detection {
+            outcome: DetectOutcome::Empty,
+            candidates: Vec::new(),
+        };
+    }
+    if looks_binary(bytes) {
+        return unrecognized();
+    }
+    // Check MISP JSON using the streaming warninglist validator.
+    let trimmed_bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    if let Some(b'{') = trimmed_bytes.iter().copied().find(|b| !b.is_ascii_whitespace()) {
+        return if is_valid_misp_json(trimmed_bytes) {
+            detected(Format::MispWarninglist)
+        } else {
+            unrecognized()
+        };
+    }
+    let Some(text) = decode_sample_text(trimmed_bytes) else {
+        return unrecognized();
+    };
+    if looks_html_or_xml(text) {
+        return unrecognized();
+    }
+    classify_line_stats(&scan_line_stats(text))
+}
+
+/// Detects the feed format from a reopenable stream without truncating large MISP JSON files.
+///
+/// Line-based formats are inspected on a prefix of up to [`MAX_DETECT_BYTES`]; JSON objects larger
+/// than [`MAX_DETECT_BYTES`] are validated in one streaming pass over the complete file with
+/// [`crate::misp::is_valid_warninglist`].
+pub fn detect_format_reader<R, O>(mut open: O) -> io::Result<Detection>
+where
+    R: BufRead,
+    O: FnMut() -> io::Result<R>,
+{
+    let mut sample = Vec::new();
+    {
+        let reader = open()?;
+        reader
+            .take((MAX_DETECT_BYTES + 1) as u64)
+            .read_to_end(&mut sample)?;
+    }
+    if sample.len() <= MAX_DETECT_BYTES {
+        return Ok(detect_format(&sample));
+    }
+    if looks_binary(&sample) {
+        return Ok(Detection {
+            outcome: DetectOutcome::Unrecognized,
+            candidates: Vec::new(),
+        });
+    }
+    let trimmed = sample.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&sample);
+    if trimmed.iter().copied().find(|b| !b.is_ascii_whitespace()) == Some(b'{') {
+        let reader = open()?;
+        return Ok(
+            if crate::misp::is_valid_warninglist(reader, DEFAULT_MAX_LINE_LEN)? {
+                Detection {
+                    outcome: DetectOutcome::Detected(Format::MispWarninglist),
+                    candidates: vec![Format::MispWarninglist],
+                }
+            } else {
+                Detection {
+                    outcome: DetectOutcome::Unrecognized,
+                    candidates: Vec::new(),
+                }
+            },
+        );
+    }
+    Ok(detect_format(sample.get(..MAX_DETECT_BYTES).unwrap_or(&sample)))
+}
+
+fn compatibility_of(expected: Format, det: Detection) -> Result<(), String> {
+    match det.outcome {
+        DetectOutcome::Empty => Ok(()),
+        DetectOutcome::Detected(got) if got == expected => Ok(()),
+        // Adblock natively parses hosts lines and bare domains too.
+        DetectOutcome::Detected(Format::Hosts) if expected == Format::Adblock => Ok(()),
+        DetectOutcome::Ambiguous if det.candidates.contains(&expected) => Ok(()),
+        DetectOutcome::Detected(got) => Err(format!(
+            "downloaded content looks like {} instead of confirmed format {}",
+            format_name(got),
+            format_name(expected)
+        )),
+        DetectOutcome::Ambiguous => Err(format!(
+            "downloaded content is ambiguous and does not match confirmed format {}",
+            format_name(expected)
+        )),
+        DetectOutcome::Unrecognized => Err(format!(
+            "downloaded content is not a valid {} list",
+            format_name(expected)
+        )),
+    }
+}
+
+/// Checks whether a downloaded file sample is compatible with a feed's confirmed `expected` format.
+///
+/// Empty downloads return `Ok(())` so the normal `min_entries` gate decides them. Downloads that
+/// clearly belong to another format (or are HTML/binary/unrecognized) return `Err(reason)` so
+/// ingestion rejects them without replacing active data.
+pub fn check_compatible(expected: Format, bytes: &[u8]) -> Result<(), String> {
+    compatibility_of(expected, detect_format(bytes))
+}
+
+/// Streaming variant of [`check_compatible`] that validates full JSON files larger than
+/// [`MAX_DETECT_BYTES`].
+pub fn check_compatible_reader<R, O>(expected: Format, open: O) -> io::Result<Result<(), String>>
+where
+    R: BufRead,
+    O: FnMut() -> io::Result<R>,
+{
+    Ok(compatibility_of(expected, detect_format_reader(open)?))
+}
+
+fn format_name(f: Format) -> &'static str {
+    match f {
+        Format::Adblock => "adblock",
+        Format::Hosts => "hosts",
+        Format::Plain => "plain",
+        Format::Suricata => "suricata",
+        Format::MispWarninglist => "misp-warninglist",
+    }
+}
+
+/// Normalizes a defanged indicator or query string (`[.]`, `(.)`, `{.}`, `[:]`, `hxxp://`,
+/// `hxxps://`, `[at]`) into its canonical literal form for search matching.
+pub fn refang(input: &str) -> String {
+    let mut s = input.to_ascii_lowercase();
+    for (from, to) in [
+        ("hxxps://", "https://"),
+        ("hxxp://", "http://"),
+        ("hxxps[:]", "https:"),
+        ("hxxp[:]", "http:"),
+        ("[.]", "."),
+        ("(.)", "."),
+        ("{.}", "."),
+        ("[:]", ":"),
+        ("(:)", ":"),
+        ("[at]", "@"),
+        ("(@)", "@"),
+    ] {
+        if s.contains(from) {
+            s = s.replace(from, to);
+        }
+    }
+    s
+}
+
+/// True when `haystack` contains `query` either literally (ASCII case-insensitive) or after
+/// refanging defanged notation (`evil[.]example`, `1[.]2[.]3[.]4`, `hxxp://...`).
+pub fn matches_literal_or_defanged(haystack: &str, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let hay = haystack.to_ascii_lowercase();
+    let literal = query.to_ascii_lowercase();
+    if hay.contains(&literal) {
+        return true;
+    }
+    let refanged = refang(query);
+    refanged != literal && hay.contains(&refanged)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_all_supported_formats_empty_ambiguous_and_unrecognized() {
+        assert_eq!(detect_format(b"").outcome, DetectOutcome::Empty);
+        assert_eq!(
+            detect_format(b"# just comments\n! another\n\n").outcome,
+            DetectOutcome::Empty
+        );
+
+        assert_eq!(
+            detect_format(b"! Title: Test\n||ads.example.com^\n@@||good.example.com^\n").outcome,
+            DetectOutcome::Detected(Format::Adblock)
+        );
+        assert_eq!(
+            detect_format(b"# hosts\n0.0.0.0 bad.example.com\n127.0.0.1 evil.example.com\n").outcome,
+            DetectOutcome::Detected(Format::Hosts)
+        );
+        assert_eq!(
+            detect_format(
+                b"alert dns $HOME_NET any -> any any (msg:\"test\"; dns.query; content:\"bad.example\"; sid:1001; rev:1;)\n"
+            )
+            .outcome,
+            DetectOutcome::Detected(Format::Suricata)
+        );
+        assert_eq!(
+            detect_format(br#"{"name":"Test","type":"hostname","list":["example.com"]}"#).outcome,
+            DetectOutcome::Detected(Format::MispWarninglist)
+        );
+        // Bare domains are ambiguous between Plain and Adblock.
+        let amb = detect_format(b"bad.example.com\nevil.example.org\n");
+        assert_eq!(amb.outcome, DetectOutcome::Ambiguous);
+        assert_eq!(amb.candidates, vec![Format::Plain, Format::Adblock]);
+
+        // HTML error page and binary are unrecognized.
+        assert_eq!(
+            detect_format(b"<!DOCTYPE html><html><body>502 Bad Gateway</body></html>").outcome,
+            DetectOutcome::Unrecognized
+        );
+        assert_eq!(
+            detect_format(b"\x00\x01\x02\x03").outcome,
+            DetectOutcome::Unrecognized
+        );
+    }
+
+    #[test]
+    fn compatibility_guards_confirmed_formats() {
+        assert!(check_compatible(Format::Hosts, b"0.0.0.0 a.example\n").is_ok());
+        assert!(check_compatible(Format::Hosts, b"||a.example^\n").is_err());
+        assert!(check_compatible(Format::Hosts, b"<!DOCTYPE html><html></html>").is_err());
+        assert!(check_compatible(Format::Plain, b"a.example\nb.example\n").is_ok());
+        assert!(check_compatible(Format::Plain, b"*.a.example\n.b.example\nc.example\n").is_ok());
+        assert!(check_compatible(Format::Plain, b"0.0.0.0 a.example\n").is_err());
+        assert!(check_compatible(Format::Suricata, b"||a.example^\n").is_err());
+        assert!(check_compatible(Format::MispWarninglist, b"a.example\n").is_err());
+        assert!(check_compatible(Format::Adblock, b"").is_ok());
+    }
+
+    #[test]
+    fn large_misp_warninglist_over_256kib_streams_for_detection_and_compatibility() {
+        // Real MISP warninglists sort keys alphabetically so `"type"` appears AFTER `"list"`.
+        let mut big = String::from("{\"description\":\"Big\",\"list\":[");
+        let mut i = 0usize;
+        while big.len() < MAX_DETECT_BYTES + 32 * 1024 {
+            if i > 0 {
+                big.push(',');
+            }
+            big.push_str(&format!("\"host-{i:06}.example.com\""));
+            i += 1;
+        }
+        big.push_str("],\"name\":\"Big\",\"type\":\"hostname\",\"version\":1}");
+        let bytes = big.into_bytes();
+        assert!(bytes.len() > MAX_DETECT_BYTES);
+
+        let det = detect_format_reader(|| Ok(Cursor::new(bytes.as_slice()))).unwrap();
+        assert_eq!(det.outcome, DetectOutcome::Detected(Format::MispWarninglist));
+        assert!(
+            check_compatible_reader(Format::MispWarninglist, || Ok(Cursor::new(bytes.as_slice())))
+                .unwrap()
+                .is_ok()
+        );
+        assert!(
+            check_compatible_reader(Format::Hosts, || Ok(Cursor::new(bytes.as_slice())))
+                .unwrap()
+                .is_err()
+        );
+
+        // A truncated/malformed >256 KiB JSON file is still unrecognized.
+        let truncated = &bytes[..bytes.len() - 20];
+        let bad = detect_format_reader(|| Ok(Cursor::new(truncated))).unwrap();
+        assert_eq!(bad.outcome, DetectOutcome::Unrecognized);
+
+        // UTF-8 BOM-prefixed MISP warninglist both detects AND parses cleanly with `parse_misp`.
+        let mut with_bom = vec![0xEF, 0xBB, 0xBF];
+        with_bom.extend_from_slice(&bytes);
+        let bom_det = detect_format_reader(|| Ok(Cursor::new(with_bom.as_slice()))).unwrap();
+        assert_eq!(bom_det.outcome, DetectOutcome::Detected(Format::MispWarninglist));
+        let cfg = crate::formats::ParseConfig::new(
+            Format::MispWarninglist,
+            crate::formats::DomainsAs::Exact,
+            picket_api::time::Timestamp::UNIX_EPOCH,
+        );
+        let stats = crate::misp::parse_misp(|| Ok(Cursor::new(with_bom.as_slice())), &cfg, |_| {}).unwrap();
+        assert_eq!(stats.errors, 0);
+        assert!(stats.entries.dns > 0);
+    }
+
+    #[test]
+    fn invalid_utf8_is_unrecognized_and_plain_lists_with_bang_headers_stay_compatible() {
+        // Invalid UTF-8 at byte 0 (without NUL) must be Unrecognized, never Empty.
+        assert_eq!(
+            detect_format(b"\xff\xfe\xfd").outcome,
+            DetectOutcome::Unrecognized
+        );
+        assert!(check_compatible(Format::Hosts, b"\xff\xfe\xfd").is_err());
+
+        // Large payload with invalid UTF-8 in the middle returns Unrecognized in linear time.
+        let mut mid_bad = vec![b'a'; 128 * 1024];
+        mid_bad.push(0xFF);
+        mid_bad.extend(std::iter::repeat_n(b'b', 128 * 1024));
+        assert_eq!(detect_format(&mid_bad).outcome, DetectOutcome::Unrecognized);
+
+        // Plain domain list with `! Title:` / `! Expires:` headers stays Ambiguous([Plain, Adblock])
+        // and passes `check_compatible(Format::Plain, ...)`.
+        let plain_with_header = b"! Title: Domain Blocklist\n! Expires: 1 day\nbad1.example\nbad2.example\n";
+        let det = detect_format(plain_with_header);
+        assert_eq!(det.outcome, DetectOutcome::Ambiguous);
+        assert_eq!(det.candidates, vec![Format::Plain, Format::Adblock]);
+        assert!(check_compatible(Format::Plain, plain_with_header).is_ok());
+        assert!(check_compatible(Format::Adblock, plain_with_header).is_ok());
+    }
+
+    #[test]
+    fn literal_and_defanged_matching() {
+        assert!(matches_literal_or_defanged("||evil.example.com^", "evil.example"));
+        assert!(matches_literal_or_defanged(
+            "||evil.example.com^",
+            "evil[.]example[.]com"
+        ));
+        assert!(matches_literal_or_defanged("192.0.2.7", "192(.)0(.)2(.)7"));
+        assert!(matches_literal_or_defanged(
+            "http://bad.example/path",
+            "hxxp://bad[.]example"
+        ));
+        assert!(!matches_literal_or_defanged(
+            "||good.example.com^",
+            "evil[.]example"
+        ));
+    }
+}

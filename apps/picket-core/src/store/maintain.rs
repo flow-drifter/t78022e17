@@ -99,6 +99,7 @@ pub struct Salvaged {
     /// The segment written: the open entries that could still be read.
     pub meta: SegMeta,
     pub open: PerType<u64>,
+    pub by_kind: super::feed::MatchKindCounts,
     pub dropped_min: PerType<Option<i64>>,
     /// Records read from intact blocks, every state of every entry counted.
     pub read: u64,
@@ -219,6 +220,7 @@ impl Salvager {
                     blake3: [0; 32],
                 },
                 open: [0; 3],
+                by_kind: super::feed::MatchKindCounts::default(),
                 dropped_min: [None; 3],
                 read: 0,
                 undecodable: 0,
@@ -230,6 +232,7 @@ impl Salvager {
     fn write(writer: &mut SegWriter, done: &mut Salvaged, r: &Rec) -> Result<()> {
         let t = type_index(r.rule_type);
         done.open[t] += 1;
+        done.by_kind.add_rec(r);
         if let Some(d) = r.dropped {
             done.dropped_min[t] = Some(done.dropped_min[t].map_or(d.at, |m| m.min(d.at)));
         }

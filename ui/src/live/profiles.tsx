@@ -36,6 +36,7 @@ import { encodeNetworkKey } from "./networks";
 import { useLiveSession } from "./provider";
 import { shouldSelectLiveRow } from "./helpers";
 import { ClippedRangeNote, RangeErrorNote } from "./time-range";
+import { LiveBundleTrialCard } from "./trials";
 import { mapWriteError } from "./write-feedback";
 
 const MAX_ALLOW_S = 72 * 3600;
@@ -941,6 +942,37 @@ function ProfileSettingsTabContent({
   );
 }
 
+function ProfileActiveTrials({
+  profile,
+  bundles,
+  profiles,
+}: Readonly<{
+  profile: ProfileDef;
+  bundles: readonly BundleDef[];
+  profiles: readonly ProfileDef[];
+}>) {
+  const trialIds = profile.trial_bundles ?? [];
+  if (!profile.id || trialIds.length === 0) return null;
+  const activeBundles = bundles.filter(
+    (b): b is BundleDef & { id: string } => typeof b.id === "string" && trialIds.includes(b.id),
+  );
+  if (activeBundles.length === 0) return null;
+  const ownedProfile = profile as ProfileDef & { id: string };
+  return (
+    <>
+      {activeBundles.map((bundle) => (
+        <LiveBundleTrialCard
+          key={`${bundle.id}:${ownedProfile.id}`}
+          profile={ownedProfile}
+          bundle={bundle}
+          bundles={bundles}
+          profiles={profiles}
+        />
+      ))}
+    </>
+  );
+}
+
 export function LiveProfileInspector({
   profileId,
   tab,
@@ -1060,6 +1092,7 @@ export function LiveProfileInspector({
         />
       </Section>
       <ProfileActivitySection profileId={profileId} range={range} onRangeChange={onRangeChange} />
+      <ProfileActiveTrials profile={profile} bundles={bundles} profiles={profilesQuery.data ?? []} />
     </>
   );
 

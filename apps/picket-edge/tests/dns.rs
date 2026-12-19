@@ -6270,3 +6270,212 @@ async fn retained_listener_survives_restart_enforces_limits_and_recovers_failed_
     assert_port_closed(target(port_a)).await;
     r3.shutdown().await;
 }
+
+/// Active trials record matching queries across all logging modes (`all`, `blocked_and_problems`,
+/// `none`), overlapping trials, CNAME aliases, answer IPs and HTTPS/SVCB targets/hints without
+/// changing ordinary blocking or logging unrelated unlogged requests, and stop extra collection as
+/// soon as the trial ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn active_trials_record_matches_across_logging_modes_targets_and_stop() {
+    let up = FakeUpstream::plain(|m: &Msg, _q: &[u8]| match (m.qname.as_str(), m.qtype) {
+        ("unrelated.example", 1) | ("qhit.example", 1) | ("qhit-after-stop.example", 1) => {
+            Act::Answer(Ans::records(vec![a(&m.qname, "93.184.216.34", 60)]))
+        }
+        ("alias.example", 1) => Act::Answer(Ans::records(vec![
+            cname("alias.example", "bad-cname.example", 60),
+            a("bad-cname.example", "93.184.216.34", 60),
+        ])),
+        ("ip-hit.example", 1) => Act::Answer(Ans::records(vec![a("ip-hit.example", "198.51.100.7", 60)])),
+        ("svc-hit.example", 65) => Act::Answer(Ans::records(vec![https(
+            "svc-hit.example",
+            1,
+            "bad-svcb.example",
+            &["203.0.113.9"],
+            60,
+        )])),
+        ("upstream-broken.example", 1) => Act::Raw(vec![0, 1]),
+        _ => Act::Answer(Ans::records(vec![a(&m.qname, "93.184.216.34", 60)])),
+    })
+    .await;
+
+    let make_bundles = || {
+        vec![
+            ("b", bundle("b", BundlePurpose::Block, &["||blocked.example^"])),
+            (
+                "t1",
+                bundle(
+                    "t1",
+                    BundlePurpose::Block,
+                    &[
+                        "||qhit.example^",
+                        "||qhit-after-stop.example^",
+                        "||bad-cname.example^",
+                        "||203.0.113.9^",
+                    ],
+                ),
+            ),
+            (
+                "t2",
+                bundle(
+                    "t2",
+                    BundlePurpose::Block,
+                    &["||qhit.example^", "||198.51.100.7^", "||bad-svcb.example^"],
+                ),
+            ),
+        ]
+    };
+
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["profiles"]["default"]["block"] = json!(["b"]);
+    cfg["profiles"]["default"]["query_log"] = "none".into();
+    cfg["trials"] = json!({"default": ["t1", "t2"]});
+    let env = start(cfg.clone(), |_| {}).await;
+    set_bundles(env.edge(), make_bundles());
+    let addr = env.dns();
+
+    // 1. query_log = none:
+    //    - unrelated allowed query: answered, NOT logged.
+    //    - ordinary blocked query: still blocked as usual, NOT logged.
+    //    - overlapping trial match on qname: allowed, logged ONCE with trial_only=true and both trials.
+    //    - CNAME alias match: allowed, logged with t1 stage=cname.
+    //    - Answer IP match: allowed, logged with t2 stage=answer_ip.
+    //    - HTTPS/SVCB target + IP hint match: allowed, logged ONCE with both t1 & t2 stage=svcb.
+    let ans = udp_q(addr, &Q::new("unrelated.example", 1)).await;
+    assert_eq!(ans.rcode, 0);
+    let blk = udp_q(addr, &Q::new("blocked.example", 1)).await;
+    assert_eq!(blk.answers.len(), 1);
+    assert_eq!(blk.answers[0].3, [0, 0, 0, 0]);
+
+    let qhit = udp_q(addr, &Q::new("qhit.example", 1)).await;
+    assert_eq!(qhit.answers[0].3, [93, 184, 216, 34], "trial must never block");
+    let alias = udp_q(addr, &Q::new("alias.example", 1)).await;
+    assert_eq!(alias.rcode, 0);
+    let ip_hit = udp_q(addr, &Q::new("ip-hit.example", 1)).await;
+    assert_eq!(ip_hit.answers[0].3, [198, 51, 100, 7]);
+    let svc_hit = udp_q(addr, &Q::new("svc-hit.example", 65)).await;
+    assert_eq!(svc_hit.rcode, 0);
+
+    // Wait for the last trial record to arrive so all earlier ones have shipped in order.
+    let svc_rec = env.q_record("svc-hit.example").await;
+    assert_eq!(svc_rec["decision"], "allow");
+    assert_eq!(svc_rec["trial_only"], true);
+    let svc_trials = svc_rec["trials"].as_array().unwrap();
+    assert_eq!(svc_trials.len(), 2, "{svc_rec}");
+    assert!(
+        svc_trials
+            .iter()
+            .any(|t| t["bundle"] == "t1" && t["stage"] == "svcb")
+    );
+    assert!(
+        svc_trials
+            .iter()
+            .any(|t| t["bundle"] == "t2" && t["stage"] == "svcb")
+    );
+
+    let recs = env.q_records();
+    assert!(
+        !recs.iter().any(|r| r["qname"] == "unrelated.example"),
+        "unrelated query must remain private under query_log=none: {recs:?}"
+    );
+    assert!(
+        !recs.iter().any(|r| r["qname"] == "blocked.example"),
+        "ordinary blocked query must remain unlogged under query_log=none: {recs:?}"
+    );
+    let qhit_recs: Vec<_> = recs.iter().filter(|r| r["qname"] == "qhit.example").collect();
+    assert_eq!(
+        qhit_recs.len(),
+        1,
+        "overlapping trials emit one record: {qhit_recs:?}"
+    );
+    assert_eq!(qhit_recs[0]["trial_only"], true);
+    let qhit_bundles: Vec<&str> = qhit_recs[0]["trials"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["bundle"].as_str())
+        .collect();
+    assert_eq!(qhit_bundles, vec!["t1", "t2"]);
+
+    let alias_rec = env.q_record("alias.example").await;
+    assert_eq!(alias_rec["trial_only"], true);
+    assert_eq!(alias_rec["trials"][0]["bundle"], "t1");
+    assert_eq!(alias_rec["trials"][0]["stage"], "cname");
+
+    let ip_rec = env.q_record("ip-hit.example").await;
+    assert_eq!(ip_rec["trial_only"], true);
+    assert_eq!(ip_rec["trials"][0]["bundle"], "t2");
+    assert_eq!(ip_rec["trials"][0]["stage"], "answer_ip");
+
+    // 2. query_log = blocked_and_problems:
+    //    - ordinary blocked query IS logged with trial_only=false (omitted).
+    //    - trial-matching allowed query IS logged with trial_only=true.
+    //    - unrelated allowed query is NOT logged.
+    cfg["profiles"]["default"]["query_log"] = "blocked_and_problems".into();
+    env.set_config(&cfg).await;
+    set_bundles(env.edge(), make_bundles());
+
+    udp_q(addr, &Q::new("unrelated-bp.example", 1)).await;
+    udp_q(addr, &Q::new("blocked.example", 1)).await;
+    udp_q(addr, &Q::new("qhit.example", 1)).await;
+
+    let blk_rec = env.q_record("blocked.example").await;
+    assert_eq!(blk_rec["decision"], "block");
+    assert!(blk_rec.get("trial_only").is_none_or(|v| v == false), "{blk_rec}");
+    assert!(
+        !env.q_records()
+            .iter()
+            .any(|r| r["qname"] == "unrelated-bp.example"),
+        "unrelated allowed query stays unlogged under blocked_and_problems"
+    );
+
+    // 3. Stop trials under query_log = none: extra collection ends immediately, then verify via
+    //    an ordinary logged sentinel query under query_log = all.
+    cfg["profiles"]["default"]["query_log"] = "none".into();
+    cfg["trials"] = json!({});
+    env.set_config(&cfg).await;
+    set_bundles(env.edge(), make_bundles());
+
+    udp_q(addr, &Q::new("qhit-after-stop.example", 1)).await;
+
+    cfg["profiles"]["default"]["query_log"] = "all".into();
+    env.set_config(&cfg).await;
+    set_bundles(env.edge(), make_bundles());
+    udp_q(addr, &Q::new("sentinel.example", 1)).await;
+    let sentinel = env.q_record("sentinel.example").await;
+    assert_eq!(sentinel["decision"], "allow");
+    assert!(
+        !env.q_records()
+            .iter()
+            .any(|r| r["qname"] == "qhit-after-stop.example"),
+        "stopping a trial must stop extra collection immediately"
+    );
+
+    // 4. A `$dnsrewrite` CNAME whose target fails upstream must preserve the deciding bundle
+    //    reason on the SERVFAIL query record.
+    cfg["profiles"]["default"]["query_log"] = "all".into();
+    cfg["profiles"]["default"]["block"] = json!(["rw-b"]);
+    cfg["trials"] = json!({});
+    env.set_config(&cfg).await;
+    set_bundles(
+        env.edge(),
+        vec![(
+            "rw-b",
+            bundle(
+                "rw-b",
+                BundlePurpose::Block,
+                &["||cname-fail.example^$dnsrewrite=NOERROR;CNAME;upstream-broken.example"],
+            ),
+        )],
+    );
+
+    let reply = udp_q(addr, &Q::new("cname-fail.example", 1)).await;
+    assert_eq!(reply.rcode, 2);
+    let rw_rec = env.q_record("cname-fail.example").await;
+    assert_eq!(rw_rec["decision"], "servfail", "{rw_rec}");
+    assert_eq!(
+        rw_rec["reason"]["bundle"], "rw-b",
+        "failed CNAME rewrite target must preserve the deciding bundle reason: {rw_rec}"
+    );
+
+    env.shutdown().await;
+}

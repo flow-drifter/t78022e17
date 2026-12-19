@@ -44,6 +44,7 @@ import {
 } from "../../console/primitives";
 import { fmt, names, type Go, type LiveFilters, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
+import { LivePermanentRule } from "./permanent-rule";
 
 const OPERATIONS: Record<string, string> = {
   admission: "Admission and profile",
@@ -1091,6 +1092,26 @@ function sameNameFiltersFor(
   return filters;
 }
 
+function queryPermanentAction(decision: string): "allow" | "block" | null {
+  if (decision === "block") return "allow";
+  if (decision === "allow" || decision === "rewrite") return "block";
+  return null;
+}
+
+function QueryPermanentRuleActions({ detail }: Readonly<{ detail: LogDetail }>) {
+  const action = queryPermanentAction(detail.decision);
+  if (!action || !detail.qname) return null;
+  return (
+    <QuickActions>
+      <LivePermanentRule
+        action={action}
+        name={detail.qname}
+        log={{ profile: detail.profile, reason: detail.reason }}
+      />
+    </QuickActions>
+  );
+}
+
 function QueryOverviewContent({
   detail,
   routeFilters,
@@ -1185,6 +1206,8 @@ function QueryOverviewContent({
       <DnssecQuerySection answerId={detail.answer_id} flagged={flagged} />
 
       <CorrelatedGrantsSection detail={detail} go={go} />
+
+      <QueryPermanentRuleActions detail={detail} />
     </>
   );
 }

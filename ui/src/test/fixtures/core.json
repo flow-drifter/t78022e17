@@ -735,7 +735,7 @@
         "properties": {
           "min_risk_score": {
             "default": 7.0,
-            "description": "Rows with a `risk_score` at or above this are kept (0–10).",
+            "description": "Rows with a `risk_score` at or above this are kept (0\u201310).",
             "format": "double",
             "type": "number"
           },
@@ -817,7 +817,7 @@
         "description": "An `http` feed provider's settings.",
         "properties": {
           "date_line_regex": {
-            "description": "A regular expression for the list's date line; its first capture group (or the whole\nmatch) is the time of the last change. Without it, a comment line such as\n`! Last modified: …` or `# Updated : …` is used.",
+            "description": "A regular expression for the list's date line; its first capture group (or the whole\nmatch) is the time of the last change. Without it, a comment line such as\n`! Last modified: \u2026` or `# Updated : \u2026` is used.",
             "type": [
               "string",
               "null"
@@ -1983,6 +1983,9 @@
           },
           "ip": {
             "mode": "replace"
+          },
+          "suricata": {
+            "mode": "replace"
           }
         },
         "name": "Canaries",
@@ -2000,8 +2003,7 @@
           "min_change_allowance": 100,
           "min_entries": null
         },
-        "system": true,
-        "safety_check_against": null
+        "system": true
       },
       {
         "category": "mixed",
@@ -2018,6 +2020,9 @@
             "mode": "replace"
           },
           "ip": {
+            "mode": "replace"
+          },
+          "suricata": {
             "mode": "replace"
           }
         },
@@ -2036,8 +2041,7 @@
           "min_change_allowance": 100,
           "min_entries": null
         },
-        "system": true,
-        "safety_check_against": null
+        "system": true
       },
       {
         "category": "mixed",
@@ -2054,6 +2058,9 @@
             "mode": "replace"
           },
           "ip": {
+            "mode": "replace"
+          },
+          "suricata": {
             "mode": "replace"
           }
         },
@@ -2072,8 +2079,7 @@
           "min_change_allowance": 100,
           "min_entries": null
         },
-        "system": true,
-        "safety_check_against": null
+        "system": true
       },
       {
         "category": "mixed",
@@ -2090,6 +2096,9 @@
             "mode": "replace"
           },
           "ip": {
+            "mode": "replace"
+          },
+          "suricata": {
             "mode": "replace"
           }
         },
@@ -2108,8 +2117,7 @@
           "min_change_allowance": 100,
           "min_entries": null
         },
-        "system": true,
-        "safety_check_against": null
+        "system": true
       },
       {
         "category": "mixed",
@@ -2126,6 +2134,9 @@
             "mode": "replace"
           },
           "ip": {
+            "mode": "replace"
+          },
+          "suricata": {
             "mode": "replace"
           }
         },
@@ -2144,8 +2155,7 @@
           "min_change_allowance": 100,
           "min_entries": null
         },
-        "system": true,
-        "safety_check_against": null
+        "system": true
       }
     ],
     "next_cursor": null
@@ -2166,6 +2176,9 @@
       },
       "ip": {
         "mode": "replace"
+      },
+      "suricata": {
+        "mode": "replace"
       }
     },
     "name": "Manual block",
@@ -2183,8 +2196,7 @@
       "min_change_allowance": 100,
       "min_entries": null
     },
-    "system": true,
-    "safety_check_against": null
+    "system": true
   },
   "/feeds/manual-block/checks": {
     "items": [],
@@ -2490,9 +2502,6 @@
           "ttl": 10,
           "type": "null_ip"
         },
-        "browser_list": {
-          "enabled": false
-        },
         "temporary_allows": {
           "ips": false,
           "max_active": 50,
@@ -2542,9 +2551,6 @@
     "block_response": {
       "ttl": 10,
       "type": "null_ip"
-    },
-    "browser_list": {
-      "enabled": false
     },
     "temporary_allows": {
       "ips": false,
@@ -2686,6 +2692,13 @@
         "names": [],
         "port": 18443,
         "tls": "managed"
+      },
+      "safety_checks": {
+        "mixed": [],
+        "privacy": [],
+        "security": [
+          "warn-common"
+        ]
       }
     },
     "stored": [

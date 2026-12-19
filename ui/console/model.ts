@@ -378,7 +378,6 @@ function seedSampleRulesAndCoverage(
     source.rules.forEach((rule, i) => investigation.rules.push({ ...rule, feed: source.id, line: i + 1 }));
   }
   recordManualRun(state, ids.id, now - 86400000, sourceTotals(ids.rules));
-  for (const feed of state.feeds) delete feed.safety_check_against;
   for (const [feed, names] of Object.entries(SEED_EXTRA_RULES)) {
     let line = investigation.rules.filter((r) => r.feed === feed).length;
     for (const name of names) investigation.rules.push({ feed, text: "||" + name + "^", line: ++line, name, does: "block" });

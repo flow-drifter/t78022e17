@@ -402,7 +402,7 @@ impl Ingest {
             state,
             edge,
             key,
-            lookup_q.into_values().flatten().chain(checks).collect(),
+            lookup_q.into_values().flatten().flatten().chain(checks).collect(),
             lookup_records,
         )
         .await
@@ -906,12 +906,12 @@ struct Sorted {
     /// Allows, conditions and events (step 5).
     others: Vec<Record>,
     lookups: Vec<(String, LookupRecord)>,
-    /// Async lookups' view of each q record, per hour in row order (core.md §7).
-    lookup_q: BTreeMap<Timestamp, Vec<crate::lookups::ingest::QueryInfo>>,
+    /// Async lookups' view of each q record, per hour in row order (`None` for `trial_only`).
+    lookup_q: BTreeMap<Timestamp, Vec<Option<crate::lookups::ingest::QueryInfo>>>,
     /// And of each `check` record (stored nowhere else, so not in the hours' row order).
     checks: Vec<crate::lookups::ingest::QueryInfo>,
-    /// Each q record's transport and time, per hour in row order.
-    q_meta: BTreeMap<Timestamp, Vec<(String, i64)>>,
+    /// Each q record's transport and time, per hour in row order (`None` for `trial_only`).
+    q_meta: BTreeMap<Timestamp, Vec<Option<(String, i64)>>>,
     /// Each q record's attempt and time, per hour in row order.
     q_attempts: BTreeMap<Timestamp, Vec<Option<(String, String)>>>,
     /// Records only the transition replay takes (decision record 0043), per hour, with their
@@ -979,18 +979,24 @@ impl Sorted {
             picket_api::logs::Proto::Dot => "dot",
             picket_api::logs::Proto::Doh => "doh",
         };
-        self.q_meta
-            .entry(hour)
-            .or_default()
-            .push((transport.to_string(), q.q.h.ts.as_millisecond()));
-        let q_ts = crate::util::ts(&q.q.h.ts);
-        self.q_attempts
-            .entry(hour)
-            .or_default()
-            .push(q.q.attempt_id.clone().map(|aid| (aid, q_ts)));
-        let mut info = crate::lookups::ingest::QueryInfo::of(&q.q, q.response.is_some());
-        info.stored = false;
-        self.lookup_q.entry(hour).or_default().push(info);
+        if q.q.trial_only {
+            self.q_meta.entry(hour).or_default().push(None);
+            self.q_attempts.entry(hour).or_default().push(None);
+            self.lookup_q.entry(hour).or_default().push(None);
+        } else {
+            self.q_meta
+                .entry(hour)
+                .or_default()
+                .push(Some((transport.to_string(), q.q.h.ts.as_millisecond())));
+            let q_ts = crate::util::ts(&q.q.h.ts);
+            self.q_attempts
+                .entry(hour)
+                .or_default()
+                .push(q.q.attempt_id.clone().map(|aid| (aid, q_ts)));
+            let mut info = crate::lookups::ingest::QueryInfo::of(&q.q, q.response.is_some());
+            info.stored = false;
+            self.lookup_q.entry(hour).or_default().push(Some(info));
+        }
         self.by_hour.entry(hour).or_default().push(event_row(edge, q));
     }
 }
@@ -998,8 +1004,8 @@ impl Sorted {
 /// What the stored query records change beside their partitions ([`Sorted`]'s per-hour lists).
 struct QueryMeta<'a> {
     attempts: &'a BTreeMap<Timestamp, Vec<Option<(String, String)>>>,
-    meta: &'a BTreeMap<Timestamp, Vec<(String, i64)>>,
-    lookup_q: &'a mut BTreeMap<Timestamp, Vec<crate::lookups::ingest::QueryInfo>>,
+    meta: &'a BTreeMap<Timestamp, Vec<Option<(String, i64)>>>,
+    lookup_q: &'a mut BTreeMap<Timestamp, Vec<Option<crate::lookups::ingest::QueryInfo>>>,
 }
 
 /// What storing a batch's query records found (`Ingest::store_queries`).
@@ -1031,17 +1037,19 @@ impl QueriesStored {
         }
         if let Some(qs) = q.lookup_q.get_mut(&hour) {
             for &i in &out.retained_traces {
-                qs[i].waterfall = true;
+                if let Some(Some(q)) = qs.get_mut(i) {
+                    q.waterfall = true;
+                }
             }
             for i in out.stored.iter().chain(&out.duplicate_indices) {
-                if let Some(q) = qs.get_mut(*i) {
+                if let Some(Some(q)) = qs.get_mut(*i) {
                     q.stored = true;
                 }
             }
         }
         if let Some(meta) = q.meta.get(&hour) {
             for i in out.stored.iter().filter(|i| **i < n) {
-                if let Some((t, ms)) = meta.get(*i) {
+                if let Some(Some((t, ms))) = meta.get(*i) {
                     *self.transports.entry((t.clone(), *ms)).or_insert(0) += 1;
                 }
             }
@@ -1226,6 +1234,8 @@ pub fn event_row(edge: &str, q: decode::Query) -> EventRow {
         refusal: who.refusal,
         device_key: who.device_key,
         link: q.link.filter(|&l| l != 0 && !transition_only).map(i64::from),
+        trial_only: q.trial_only && !transition_only,
+        trials_json: (!transition_only && !q.trials.is_empty()).then(|| json_str(&q.trials)),
         transition_only,
     }
 }

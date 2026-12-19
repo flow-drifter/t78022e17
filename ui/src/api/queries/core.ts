@@ -206,6 +206,9 @@ export function useSaveSettings() {
       void qc.invalidateQueries({ queryKey: qk.identity });
       // The delays in effect are part of the alert kinds' catalogue (`alerts.delays`).
       void qc.invalidateQueries({ queryKey: qk.alertKinds });
+      // Global safety_checks settings change reference bundle findings and bundle safety checks.
+      void qc.invalidateQueries({ queryKey: qk.safety_findings_by_reference });
+      void qc.invalidateQueries({ queryKey: ["bundles"] });
     },
   });
 }

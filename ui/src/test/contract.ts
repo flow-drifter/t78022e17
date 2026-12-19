@@ -184,7 +184,7 @@ function readExportHeader(text: string): Record<string, unknown> | null {
     else if (k === "picket-first-seen") break;
     else if (k === "feed") m.id = v;
     else if (["name", "provider", "format", "category", "exported_at"].includes(k)) m[k] = v;
-    else if (["format_options", "rule_policy", "safety_check_against"].includes(k)) {
+    else if (["format_options", "rule_policy"].includes(k)) {
       try {
         m[k] = JSON.parse(v);
       } catch {
@@ -218,13 +218,6 @@ function importBodyKind(body: unknown, expected: string | null): { declared: Rec
   return { declared: readExportHeader(text), mispList: false };
 }
 
-const warnList = (q: string) => q.split(",").map((x) => x.trim()).filter(Boolean);
-/** feeds/transfer.rs `same_bundles`: two `safety_check_against` lists name the same warn bundles (a set: order and repeats aside). */
-const sameBundles = (a: string[], b: string[]) => {
-  const x = new Set(a);
-  const y = new Set(b);
-  return x.size === y.size && [...x].every((v) => y.has(v));
-};
 /** config/model.rs `RulePolicy::resolved`: a left-out switch is `keep` on a manual feed, `drop` on a provider feed (`browser_changes`: `keep`). */
 const resolvedPolicy = (rp: Record<string, string | null | undefined>, k: string, manual: boolean) => rp[k] ?? (manual || k === "browser_changes" ? "keep" : "drop");
 
@@ -254,12 +247,6 @@ function newFeedConflicts(query: URLSearchParams, body: unknown): string[] {
   const fo = (d.format_options ?? {}) as { domains_as?: string | null };
   if (q("domains_as") !== null && has("format_options") && q("domains_as") !== (fo.domains_as ?? "exact")) refuse("format_options", `the export declares domains_as ${fo.domains_as ?? "exact"}`);
   if (q("category") !== null && has("category") && q("category") !== d.category) refuse("category", `the export declares ${String(d.category)}`);
-  if (q("safety_check_against") !== null && has("safety_check_against")) {
-    const category = q("category") ?? (typeof d.category === "string" ? d.category : "mixed");
-    const fallback = category === "security" ? ["warn-common"] : [];
-    const applied = (Array.isArray(d.safety_check_against) ? d.safety_check_against : fallback) as string[];
-    if (!sameBundles(applied, warnList(q("safety_check_against") ?? ""))) refuse("safety_check_against", `the export's applies as ${JSON.stringify(applied)}`);
-  }
   if (has("rule_policy")) {
     // As it applies to the new (manual) feed.
     const rp = (d.rule_policy ?? {}) as Record<string, string | null | undefined>;
@@ -285,7 +272,6 @@ function intoFeedConflicts(path: string, query: URLSearchParams, body: unknown, 
         format_options?: { domains_as?: string | null };
         provider?: string | null;
         category?: string;
-        safety_check_against?: string[] | null;
         rule_policy?: Record<string, string | null | undefined>;
       }
     | undefined;
@@ -307,14 +293,9 @@ function intoFeedConflicts(path: string, query: URLSearchParams, body: unknown, 
   if (d && declaredFormat === def.format && def.format_options !== undefined && theirs !== ours) {
     refuse(`the import's names match ${theirs} and the feed's ${ours} (format_options.domains_as): replacing and merging need the same`);
   }
-  // The other settings the query may name (core 768d30b): each must be the feed's own; safety_check_against
-  // compares as a set, as it applies (null follows the category), the rule policy as it applies.
+  // The other settings the query may name: each must be the feed's own, the rule policy as it applies.
   const category = def.category;
   if (category !== undefined && query.has("category") && query.get("category") !== category) refuse(`(field category): the feed's is ${category}`);
-  if (category !== undefined && def.safety_check_against !== undefined && query.has("safety_check_against")) {
-    const applied = def.safety_check_against ?? (category === "security" ? ["warn-common"] : []);
-    if (!sameBundles(warnList(query.get("safety_check_against") ?? ""), applied)) refuse(`(field safety_check_against): the feed's is ${JSON.stringify(applied)}`);
-  }
   if (def.rule_policy !== undefined) {
     for (const k of ["redirects", "client_rules", "browser_changes"]) {
       const own = resolvedPolicy(def.rule_policy, k, !def.provider);
@@ -322,17 +303,6 @@ function intoFeedConflicts(path: string, query: URLSearchParams, body: unknown, 
     }
   }
   return out;
-}
-
-/** F2: `safety_check_against` names warn bundles (core validates the new feed as an entity: 422, field safety_check_against). */
-function warnOnRefused(query: URLSearchParams, lookup?: Lookup): string[] {
-  const w = query.get("safety_check_against");
-  if (w === null || !lookup) return [];
-  const page = lookup("/bundles") as { items?: { id?: string; purpose?: string }[] } | undefined;
-  const warn = new Set((page?.items ?? []).filter((b) => b.purpose === "reference").map((b) => b.id));
-  return warnList(w)
-    .filter((b) => !warn.has(b))
-    .map((b) => `POST /feeds/import: 422 (field safety_check_against): ${JSON.stringify(b)} isn't a warn bundle`);
 }
 
 
@@ -749,7 +719,7 @@ export function contractViolations(method: string, path: string, query: URLSearc
   }
   for (const p of params) if (p.required === true && !query.has(p.name as string)) out.push(`${method} ${found.template}: 400 ${String(p.name)} is required`);
   if (found.template === "/feeds/import" && query.has("id") && !isSlug(query.get("id") ?? "")) out.push(`POST /feeds/import: id ${JSON.stringify(query.get("id"))} isn't a valid id`);
-  if (found.template === "/feeds/import" && method === "POST") out.push(...newFeedConflicts(query, body), ...warnOnRefused(query, lookup));
+  if (found.template === "/feeds/import" && method === "POST") out.push(...newFeedConflicts(query, body));
   if (found.template === "/feeds/{id}/import" && method === "POST") out.push(...intoFeedConflicts(path, query, body, lookup));
   out.push(...waveFiveRefusals(method, found.template, query, body, lookup));
   const reqBody = found.op.requestBody as Schema | undefined;

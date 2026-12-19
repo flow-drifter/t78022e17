@@ -127,7 +127,7 @@ pub fn load_feed(conn: &Connection, id: &str) -> Result<Option<FeedDef>> {
 
 /// The `feeds` columns [`feed_row`] reads.
 const FEED_COLUMNS: &str = "id, name, category, enabled, provider_id, file, format, format_options_json,
-    modes_json, rule_policy_json, update_gates_json, safety_check_against_json, intent_json";
+    modes_json, rule_policy_json, update_gates_json, intent_json";
 
 /// A feed as its `feeds` row stores it ([`FEED_COLUMNS`]), before its live defaults.
 fn feed_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<FeedDef> {
@@ -145,10 +145,7 @@ fn feed_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<FeedDef> {
         modes: json("feed modes", r.get(8)?),
         rule_policy: json("feed rule_policy", r.get(9)?),
         update_gates: json("feed update_gates", r.get(10)?),
-        safety_check_against: r
-            .get::<_, Option<String>>(11)?
-            .and_then(|s| serde_json::from_str(&s).ok()),
-        stored: intent_json(r.get(12)?),
+        stored: intent_json(r.get(11)?),
     })
 }
 
@@ -862,12 +859,12 @@ pub fn write_zone(tx: &Transaction<'_>, z: &ForwardZoneDef) -> Result<()> {
 pub fn write_feed(tx: &Transaction<'_>, f: &FeedDef) -> Result<()> {
     tx.execute(
         "INSERT INTO feeds(id, name, category, enabled, provider_id, file, format, format_options_json,
-                           modes_json, rule_policy_json, update_gates_json, safety_check_against_json, intent_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                           modes_json, rule_policy_json, update_gates_json, intent_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
          ON CONFLICT(id) DO UPDATE SET name = excluded.name, category = excluded.category, enabled = excluded.enabled,
             format = excluded.format, format_options_json = excluded.format_options_json,
             modes_json = excluded.modes_json, rule_policy_json = excluded.rule_policy_json,
-            update_gates_json = excluded.update_gates_json, safety_check_against_json = excluded.safety_check_against_json,
+            update_gates_json = excluded.update_gates_json,
             intent_json = excluded.intent_json",
         params![
             f.id,
@@ -881,7 +878,6 @@ pub fn write_feed(tx: &Transaction<'_>, f: &FeedDef) -> Result<()> {
             to_json(&f.modes)?,
             to_json(&f.rule_policy.resolved(f.is_manual()))?,
             to_json(&f.update_gates)?,
-            f.safety_check_against.as_ref().map(to_json).transpose()?,
             to_json(&super::feed_live::stored_of_feed(f))?
         ],
     )?;

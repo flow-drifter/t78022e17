@@ -80,7 +80,6 @@ pub struct ExportSettings {
     pub format_options: FormatOptions,
     pub rule_policy: RulePolicy,
     pub category: Category,
-    pub safety_check_against: Option<Vec<String>>,
     /// A `misp-warninglist` feed's list `type`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub misp_type: Option<String>,
@@ -128,7 +127,6 @@ impl ExportSettings {
             format_options,
             rule_policy: def.rule_policy.resolved(def.is_manual()),
             category: def.category,
-            safety_check_against: def.safety_check_against.clone(),
             misp_type,
             mixed_format_settings,
         }
@@ -244,8 +242,37 @@ pub async fn export(
                 Ok(())
             };
             let ts_us = crate::entries::seg::ts_us;
+            let each_extra_suricata = |seen: &std::collections::HashSet<(u32, u32, u32)>,
+                                       f: &mut dyn FnMut(&str, &str, &str) -> Result<(), ()>|
+             -> Result<(), ()> {
+                if format != FeedFormat::Suricata {
+                    return Ok(());
+                }
+                let mut st = conn
+                    .prepare(
+                        "SELECT gid, sid, rev, raw, first_seen_at, last_seen_at
+                             FROM feed_suricata_signatures
+                             WHERE feed_id = ?1
+                             ORDER BY first_seen_at ASC, gid ASC, sid ASC",
+                    )
+                    .map_err(|_| ())?;
+                let mut rows = st.query([&feed]).map_err(|_| ())?;
+                while let Some(r) = rows.next().map_err(|_| ())? {
+                    let gid = u32::try_from(r.get::<_, i64>(0).map_err(|_| ())?).unwrap_or(1);
+                    let sid = u32::try_from(r.get::<_, i64>(1).map_err(|_| ())?).unwrap_or(0);
+                    let rev = u32::try_from(r.get::<_, i64>(2).map_err(|_| ())?).unwrap_or(0);
+                    if seen.contains(&(gid, sid, rev)) {
+                        continue;
+                    }
+                    let raw: String = r.get(3).map_err(|_| ())?;
+                    let first_seen_at: String = r.get(4).map_err(|_| ())?;
+                    let last_seen_at: String = r.get(5).map_err(|_| ())?;
+                    f(&raw, &first_seen_at, &last_seen_at)?;
+                }
+                Ok(())
+            };
             if !as_file {
-                // `picket_feed_export` first and `entries` last (api.md §7), in this order.
+                // `picket_feed_export` first and `entries` last, in this order.
                 let h = format!(
                     "{{\"picket_feed_export\":1,\"exported_at\":{},\"feed\":{},\"entries\":[",
                     super::misp::quote(&now),
@@ -253,13 +280,33 @@ pub async fn export(
                 );
                 out.put(h.as_bytes())?;
                 let mut first = true;
+                let mut seen_sigs = std::collections::HashSet::new();
                 each(&mut |l| {
+                    if format == FeedFormat::Suricata
+                        && let Some(sig) = picket_rules::suricata::parse_original_signature(&l.raw)
+                    {
+                        seen_sigs.insert((sig.gid, sig.sid, sig.rev));
+                    }
                     let e = json!({
                         "raw": l.raw,
                         "rule_type": l.rule_type.as_str(),
                         "kind": l.kind.as_str(),
                         "first_seen_at": ts_us(l.first_seen),
                         "last_seen_at": ts_us(l.last_seen),
+                    });
+                    if !first {
+                        out.put(b",")?;
+                    }
+                    first = false;
+                    out.put(e.to_string().as_bytes())
+                })?;
+                each_extra_suricata(&seen_sigs, &mut |raw, first_seen_at, last_seen_at| {
+                    let e = json!({
+                        "raw": raw,
+                        "rule_type": "suricata",
+                        "kind": "suricata",
+                        "first_seen_at": first_seen_at,
+                        "last_seen_at": last_seen_at,
                     });
                     if !first {
                         out.put(b",")?;
@@ -299,13 +346,28 @@ pub async fn export(
                 let c = comment(format);
                 let header = header_lines(c, &settings, &now);
                 out.put(header.as_bytes())?;
-                let mut current: Option<i64> = None;
+                let mut current: Option<String> = None;
+                let mut seen_sigs = std::collections::HashSet::new();
                 each(&mut |l| {
-                    if current != Some(l.first_seen) {
-                        out.put(format!("{c} picket-first-seen: {}\n", ts_us(l.first_seen)).as_bytes())?;
-                        current = Some(l.first_seen);
+                    if format == FeedFormat::Suricata
+                        && let Some(sig) = picket_rules::suricata::parse_original_signature(&l.raw)
+                    {
+                        seen_sigs.insert((sig.gid, sig.sid, sig.rev));
+                    }
+                    let fs = ts_us(l.first_seen);
+                    if current.as_deref() != Some(fs.as_str()) {
+                        out.put(format!("{c} picket-first-seen: {fs}\n").as_bytes())?;
+                        current = Some(fs);
                     }
                     out.put(l.raw.as_bytes())?;
+                    out.put(b"\n")
+                })?;
+                each_extra_suricata(&seen_sigs, &mut |raw, first_seen_at, _last_seen_at| {
+                    if current.as_deref() != Some(first_seen_at) {
+                        out.put(format!("{c} picket-first-seen: {first_seen_at}\n").as_bytes())?;
+                        current = Some(first_seen_at.to_string());
+                    }
+                    out.put(raw.as_bytes())?;
                     out.put(b"\n")
                 })?;
                 out.put(format!("{c} picket-first-seen: none\n").as_bytes())?;
@@ -353,10 +415,6 @@ fn header_lines(c: &str, s: &ExportSettings, now: &str) -> String {
     }
     h.push_str(&format!("{c} rule_policy: {}\n", j(&s.rule_policy)));
     h.push_str(&format!("{c} category: {}\n", s.category.as_str()));
-    h.push_str(&format!(
-        "{c} safety_check_against: {}\n",
-        j(&s.safety_check_against)
-    ));
     h
 }
 
@@ -396,7 +454,7 @@ pub fn read_header<R: BufRead>(r: R) -> Option<Value> {
             "name" | "provider" | "format" | "category" | "exported_at" => {
                 m.insert(k.into(), Value::String(v.into()));
             }
-            "format_options" | "rule_policy" | "safety_check_against" | "mixed_format_settings" => {
+            "format_options" | "rule_policy" | "mixed_format_settings" => {
                 if let Ok(x) = serde_json::from_str::<Value>(v) {
                     m.insert(k.into(), x);
                 }
@@ -420,7 +478,6 @@ pub struct QuerySettings {
     pub domains_as: Option<DomainsAs>,
     pub strict_hostnames: Option<bool>,
     pub category: Option<Category>,
-    pub safety_check_against: Option<Vec<String>>,
     pub redirects: Option<PolicyOption>,
     pub client_rules: Option<PolicyOption>,
     pub browser_changes: Option<PolicyOption>,
@@ -992,16 +1049,7 @@ fn misp_type_refusal(import: Option<&str>, target: &str, of: &str) -> SaveError 
     }
 }
 
-/// Two `safety_check_against` lists name the same warn bundles (feeds.md §1: the bundles a feed is checked
-/// against, a set): order and repeats don't make another setting.
-fn same_bundles(a: &[String], b: &[String]) -> bool {
-    fn set(v: &[String]) -> std::collections::BTreeSet<&str> {
-        v.iter().map(String::as_str).collect()
-    }
-    set(a) == set(b)
-}
-
-/// A query setting the import refuses: a `422` naming the field (feeds.md §4, api.md §7).
+/// A query setting the import refuses: a `422` naming the field.
 fn conflict(feed: &str, field: &str, message: String) -> SaveError {
     SaveError::Issues(vec![crate::config::validate::Issue {
         severity: crate::config::validate::Severity::Error,
@@ -1049,17 +1097,6 @@ pub(super) fn existing_query(def: &FeedDef, q: &QuerySettings) -> Result<(), Sav
     }
     if let Some(c) = q.category.filter(|c| *c != def.category) {
         return Err(refuse("category", enum_str(&def.category), enum_str(&c)));
-    }
-    if let Some(w) = q
-        .safety_check_against
-        .as_ref()
-        .filter(|w| !same_bundles(w, &def.effective_safety_check_against()))
-    {
-        return Err(refuse(
-            "safety_check_against",
-            format!("{:?}", def.effective_safety_check_against()),
-            format!("{w:?}"),
-        ));
     }
     let policy = def.rule_policy.resolved(def.is_manual());
     for (field, query, current) in [
@@ -1148,25 +1185,7 @@ fn new_manual_def(
         Some(c) => c,
         None => s.category,
     };
-    // safety_check_against: compared as it applies (null follows the category, feeds.md §1), as a set.
-    let effective = |w: &Option<Vec<String>>| match w {
-        Some(w) => w.clone(),
-        None if category == Category::Security => vec!["warn-common".to_string()],
-        None => vec![],
-    };
-    let safety_check_against = match &q.safety_check_against {
-        Some(w) if has("safety_check_against") && !same_bundles(&effective(&s.safety_check_against), w) => {
-            return Err(refuse(
-                "safety_check_against",
-                format!("{:?}", effective(&s.safety_check_against)),
-                format!("{w:?}"),
-            ));
-        }
-        Some(_) if has("safety_check_against") => s.safety_check_against.clone(),
-        Some(w) => Some(w.clone()),
-        None => s.safety_check_against.clone(),
-    };
-    // rule_policy: each switch as it applies to a manual feed (left out: keep, feeds.md §8).
+    // rule_policy: each switch as it applies to a manual feed (left out: keep).
     let base = if has("rule_policy") {
         s.rule_policy.resolved(true)
     } else {
@@ -1210,7 +1229,8 @@ fn new_manual_def(
     let modes = Modes {
         dns: replace.clone(),
         ip: replace.clone(),
-        browser: replace,
+        browser: replace.clone(),
+        suricata: replace,
     };
     // The import chose how the file is read (#70, `feed_live`): those settings are the new
     // feed's own; its update gates follow the release's defaults.
@@ -1233,7 +1253,6 @@ fn new_manual_def(
             .or_else(|| (!s.name.is_empty()).then(|| s.name.clone()))
             .unwrap_or_else(|| id.to_string()),
         category,
-        safety_check_against,
         enabled: true,
         provider: None,
         file: None,
@@ -1764,11 +1783,20 @@ pub async fn export_size(state: &SharedState, feed: &str) -> anyhow::Result<Expo
     let (n, raw): (u64, u64) = state
         .db
         .read(move |c| {
-            // The accepted version, as an export lists it (#185).
-            match super::browse::accepted(&reg, c, &f)? {
-                Some(v) => super::browse::size(&v).map_err(|e| super::browse::failed(&reg, &v, e)),
-                None => Ok((0, 0)),
-            }
+            // The accepted version, as an export lists it.
+            let (entries_n, entries_raw) = match super::browse::accepted(&reg, c, &f)? {
+                Some(v) => super::browse::size(&v).map_err(|e| super::browse::failed(&reg, &v, e))?,
+                None => (0, 0),
+            };
+            let (sig_n, sig_raw): (i64, i64) = c.query_row(
+                "SELECT count(*), coalesce(sum(length(raw)), 0) FROM feed_suricata_signatures WHERE feed_id = ?1",
+                [&f],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            Ok::<_, anyhow::Error>((
+                entries_n.max(u64::try_from(sig_n).unwrap_or(0)),
+                entries_raw.max(u64::try_from(sig_raw).unwrap_or(0)),
+            ))
         })
         .await?;
     let (max, _) = manual::caps(state);
@@ -1920,7 +1948,6 @@ mod tests {
                 strict_hostnames: true,
             },
             category: Category::Security,
-            safety_check_against: Some(vec!["warn-common".into()]),
             mixed_format_settings: true,
             ..Default::default()
         };
@@ -1932,7 +1959,6 @@ mod tests {
         assert_eq!(b.format, FeedFormat::Plain);
         assert_eq!(b.format_options.domains_as, Some(DomainsAs::Subdomains));
         assert_eq!(b.category, Category::Security);
-        assert_eq!(b.safety_check_against, Some(vec!["warn-common".to_string()]));
         assert!(b.mixed_format_settings);
         assert!(
             read_header("a.example\n".as_bytes()).is_none(),

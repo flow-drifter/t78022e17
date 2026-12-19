@@ -57,13 +57,17 @@ const LIVE_CONNECTED_PAGES = new Set([
   "unifi",
   "networks",
   "profiles",
+  "feeds",
   "bundles",
   "upstreams",
   "groups",
   "proxies",
+  "providers",
   "lookups",
   "stores",
   "ca",
+  "browser",
+  "ids",
   "diagnostics",
   "settings",
   "admin",
@@ -545,19 +549,75 @@ async function installLiveCoreStub(page, { startSignedIn = false } = {}) {
     }
     if (apiPath === "/bundles" && req.method() === "GET") {
       return json(200, {
-        items: [{ id: "core-block", name: "Core Blocklist", purpose: "block", feeds: [] }],
+        items: [{ id: "core-block", name: "Core Blocklist", purpose: "block", suricata_rules: false, feeds: [] }],
+        next_cursor: null,
       });
     }
     if (apiPath === "/bundle-status" && req.method() === "GET") {
       return json(200, [
         {
           bundle: "core-block",
-          status: "ready",
-          version: "sha256:abcdef0123456789",
+          purpose: "block",
+          status: "ok",
+          building: false,
+          attempt: 1,
+          head: "abcdef0123456789abcdef0123456789",
           built_at: "2026-11-24T02:00:00Z",
-          rules: 1200,
+          behind_feeds: [],
+          open_alerts: 0,
+          previous: "version",
+          compiled_totals: {
+            dns_keys: 1200,
+            hot_keys: 1200,
+            cold_keys: 0,
+            wildcard_patterns: 0,
+            regex_patterns: 0,
+            rich_rules: 0,
+            ip_runs: 0,
+            browser_rules: 0,
+            suricata_signatures: 0,
+          },
         },
       ]);
+    }
+    if (apiPath === "/bundles/core-block/status" && req.method() === "GET") {
+      return json(200, {
+        bundle: "core-block",
+        purpose: "block",
+        status: "ok",
+        building: false,
+        attempt: 1,
+        head: "abcdef0123456789abcdef0123456789",
+        built_at: "2026-11-24T02:00:00Z",
+        behind_feeds: [],
+        open_alerts: 0,
+        previous: "version",
+        feed_runs: {},
+        shards: [],
+        ip_shards: [],
+        edges: {},
+        safety_checks: [],
+        compiled_totals: {
+          dns_keys: 1200,
+          hot_keys: 1200,
+          cold_keys: 0,
+          wildcard_patterns: 0,
+          regex_patterns: 0,
+          rich_rules: 0,
+          ip_runs: 0,
+          browser_rules: 0,
+          suricata_signatures: 0,
+        },
+      });
+    }
+    if (apiPath === "/feeds" || apiPath === "/feed-status" || apiPath === "/feed-providers" || apiPath === "/feed-provider-status" || apiPath === "/sqs-queues" || apiPath === "/secrets") {
+      return json(200, { items: [], next_cursor: null });
+    }
+    if (apiPath === "/feed-presets" || apiPath === "/download-modules" || apiPath === "/browser-lists" || apiPath === "/safety-findings") {
+      return json(200, []);
+    }
+    if (apiPath === "/browser-extension") {
+      return json(200, { items: [] });
     }
     if (apiPath === "/lookup-providers" && req.method() === "GET") {
       return json(200, {
@@ -823,12 +883,17 @@ test("live ui/dist verifies route parity across all 26 routes, prototype safety,
       ["/unifi", "UniFi Devices"],
       ["/networks", "Networks"],
       ["/profiles", "Profiles"],
+      ["/feeds", "Feeds"],
+      ["/bundles", "Bundles"],
+      ["/providers", "Feed providers"],
       ["/upstreams", "Upstreams"],
       ["/groups", "Upstream groups"],
       ["/proxies", "Proxies"],
       ["/lookups", "Lookup providers"],
-      ["/settings", "Settings"],
+      ["/browser", "Browser integration"],
+      ["/ids", "IDS integration"],
       ["/diagnostics/core", "Diagnostics"],
+      ["/settings", "Settings"],
       ["/admin", "Administration"],
     ]) {
       await page.goto(liveURL + routePath);
@@ -908,7 +973,7 @@ test("live ui/dist handles real Core writes, 422 inline errors, theme saves, WS 
   await page.keyboard.press("Control+k");
   const finderInput = page.getByLabel("Search everywhere");
   await finderInput.fill("Live WS pushed");
-  await page.locator(".matches a", { hasText: "Live WS pushed alert" }).waitFor();
+  await page.locator(".finder .matches a", { hasText: "Live WS pushed alert" }).waitFor();
   await page.keyboard.press("Enter");
   await page.locator("aside.inspector").waitFor();
   await page.keyboard.press("Escape");

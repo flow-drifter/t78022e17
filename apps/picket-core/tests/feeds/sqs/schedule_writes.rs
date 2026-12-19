@@ -466,10 +466,10 @@ async fn an_unchecked_feed_added_before_restart_still_schedules_its_first_check(
         conn.execute(
             "INSERT INTO feeds(id, name, category, enabled, provider_id, file, format,
                                format_options_json, modes_json, rule_policy_json,
-                               update_gates_json, safety_check_against_json)
+                               update_gates_json)
              SELECT 'q-new', 'Q new', category, 1, provider_id, 'b.txt', format,
                     format_options_json, modes_json, rule_policy_json,
-                    update_gates_json, safety_check_against_json
+                    update_gates_json
              FROM feeds WHERE id = 'q'",
             [],
         )

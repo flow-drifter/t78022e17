@@ -724,6 +724,15 @@ pub struct LookupItem {
     pub detail: Option<serde_json::Value>,
 }
 
+/// One trial bundle that matched an answered query on the edge (observation only).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrialMatch {
+    pub bundle: String,
+    pub head: String,
+    pub stage: Stage,
+    pub key: String,
+}
+
 /// A query record.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct QueryRecord {
@@ -844,6 +853,14 @@ pub struct QueryRecord {
     /// outside the published manifest.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub temp_allowed: bool,
+    /// Active trial bundles on the profile that would have blocked (or rewritten on query name)
+    /// this answered query. Each matching trial bundle appears at most once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trials: Vec<TrialMatch>,
+    /// True when this record was emitted solely because `trials` was non-empty while the
+    /// profile's `query_log` did not keep ordinary allowed queries.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trial_only: bool,
 }
 
 impl QueryRecord {

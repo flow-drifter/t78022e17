@@ -1023,6 +1023,15 @@ fn analyse_one(
     } else {
         trial::check(env, r, stored)?
     };
+    if r.trial_only {
+        return Ok(RecResult {
+            attribution: None,
+            trial,
+            cold: None,
+            wire: None,
+            skipped: false,
+        });
+    }
     let access = super::cold::Access {
         data_dir,
         cache: cold,
@@ -1186,7 +1195,7 @@ pub async fn run_batch(state: &SharedState, hour: Timestamp) -> anyhow::Result<(
     // 2. DNSSEC and cross-check candidates (core.md §8), once per record.
     let plain: Vec<Rec> = rows
         .iter()
-        .filter(|(_, x)| !x.skipped)
+        .filter(|(r, x)| !x.skipped && !r.trial_only)
         .map(|(r, _)| r.clone())
         .collect();
     let admission = crate::dnssec::admit(state, &plain).await?;
@@ -1259,7 +1268,9 @@ pub async fn run_batch(state: &SharedState, hour: Timestamp) -> anyhow::Result<(
                                     &mut one_new,
                                 )?;
                             }
-                            lookup_blocked_in(&alerts, &tx, &model, r, &mut one_ch, &mut one_new)?;
+                            if !r.trial_only {
+                                lookup_blocked_in(&alerts, &tx, &model, r, &mut one_ch, &mut one_new)?;
+                            }
                             if let Some(co) = &res.cold {
                                 for (bundle, key) in &co.missed {
                                     key_hit_in(&tx, bundle, key, &r.ts)?;
@@ -1321,7 +1332,7 @@ pub async fn run_batch(state: &SharedState, hour: Timestamp) -> anyhow::Result<(
                 // The alerts whose evidence the batch changed (their `alert` UI event once it
                 // commits; a skipped record's savepoint changed nothing).
                 let mut touched = evidence::Touched::default();
-                for (r, _) in rows.iter() {
+                for (r, _) in rows.iter().filter(|(r, _)| !r.trial_only) {
                     let captured = isolated(
                         &tx,
                         || an.failed_attempt(hour, r.rowid, Work::Evidence),

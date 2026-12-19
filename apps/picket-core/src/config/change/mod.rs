@@ -87,12 +87,8 @@ pub enum Op {
 /// What a save may do beyond the change itself.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SaveOpts {
-    /// Lookup providers: **Clear cached verdicts on save** (providers.md §4); only `Some(true)`
-    /// clears them (#189).
+    /// Lookup providers: **Clear cached verdicts on save**; only `Some(true)` clears them.
     pub clear_cached_verdicts: Option<bool>,
-    /// Feed providers: the admin confirmed deleting the feeds an edit to `files` or `exclude`
-    /// stops selecting (feeds.md §1 "asks first, then deletes them").
-    pub delete_unselected: bool,
     /// Profiles, edges and bundles: the revision a read-modify-write was composed from
     /// (`View.revision` for profiles and edges, `BundleDef.revision` for bundles). The save is
     /// refused (`409 intent_changed`) unless the entity still has it, so nothing written between
@@ -102,6 +98,10 @@ pub struct SaveOpts {
     /// value, so trial start and end persist and journal ownership changes together. Public bundle
     /// routes leave this `false`.
     pub set_trial_profile: bool,
+    /// Multi-step atomic batch edits (`feeds::api::apply_provider_files`): skip running
+    /// `retry_capacity_in` on intermediate feed deletions so another provider cannot take a freed
+    /// global slot before the batch's own additions run; the caller runs it once at the end.
+    pub defer_capacity_retry: bool,
 }
 
 /// What a change produced.
@@ -115,11 +115,7 @@ pub struct Outcome {
     /// Feed provider saves: the feeds core created for files its `files` now selects.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub feeds_added: Vec<String>,
-    /// Feed provider saves: the feeds deleted because `files` or `exclude` stopped selecting
-    /// them.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub feeds_deleted: Vec<String>,
-    /// What must now happen for the change to take effect (UI need A-3): null where core did
+    /// What must now happen for the change to take effect: null where core did
     /// not work it out (a change that never reached the configuration).
     pub effects: Option<Effects>,
     /// The configuration revision the change was saved at ([`bump_revision`]), for its effects.
@@ -220,8 +216,6 @@ impl Decode {
 pub(crate) struct Cascade {
     /// Entities the change edited in the model, in order: written and journaled with it.
     pub rewritten: Vec<(EntityKind, String)>,
-    /// Feeds deleted because their provider's `files` or `exclude` no longer select them.
-    pub unselected: Vec<String>,
 }
 
 /// The feeds a feed provider's save selected ([`Handler::after_journal`]).
@@ -280,11 +274,6 @@ pub(crate) trait Handler {
 
     /// Removes the entity from the model, with what goes with it.
     fn remove(m: &mut Model, id: &str, cascade: &mut Cascade);
-
-    /// Runs after a create or replace is in the model, before validation.
-    fn after_save(_m: &mut Model, _id: &str, _opts: SaveOpts, _cascade: &mut Cascade) -> CoreResult<()> {
-        Ok(())
-    }
 
     /// Writes the entity's rows.
     fn write(tx: &Transaction<'_>, m: &Model, id: &str) -> Result<()>;
@@ -675,9 +664,6 @@ fn apply_kind<H: Handler>(
             save::<H>(&mut after, body, &mut cx)?
         }
     };
-    if saves {
-        H::after_save(&mut after, &id, opts, &mut cascade)?;
-    }
 
     validate_change::<H>(tx, now, &before, &after, &id, saves)?;
 
@@ -695,17 +681,6 @@ fn apply_kind<H: Handler>(
         write(tx, *k, &after, other)?;
         journal_diff(tx, now, actor, &before, &after, *k, other)?;
     }
-    for f in &cascade.unselected {
-        delete_rows(tx, now, EntityKind::Feed, f)?;
-        journal(
-            tx,
-            now,
-            actor,
-            EntityKind::Feed,
-            f,
-            &serde_json::json!({"op": "delete", "by": "provider files no longer select it", "provider": id}),
-        )?;
-    }
     journal_diff(tx, now, actor, &before, &after, kind, &id)?;
     let entity = after.entity_value(kind, &id);
     let selected = if saves {
@@ -713,10 +688,14 @@ fn apply_kind<H: Handler>(
     } else {
         Selected::default()
     };
-    // A change that left fewer feeds makes room for files skipped for lack of it (feeds.md §1).
-    let retried =
+    // A change that left fewer feeds makes room for files skipped for lack of it, unless an
+    // atomic multi-step batch deferred the retry until after its own additions complete.
+    let retried = if opts.defer_capacity_retry {
+        Vec::new()
+    } else {
         crate::feeds::select::retry_capacity_in(tx, now, &mut after, before.count(EntityKind::Feed))
-            .map_err(CoreError::Other)?;
+            .map_err(CoreError::Other)?
+    };
     for feed in selected.added.iter().chain(&retried) {
         set_off.push(SetOff::FeedSource(feed.clone()));
         set_off.push(SetOff::FeedEpoch(feed.clone()));
@@ -764,7 +743,6 @@ fn apply_kind<H: Handler>(
         entity: entity.map(|v| for_ui(kind, v)),
         id,
         feeds_added: selected.added,
-        feeds_deleted: cascade.unselected,
         effects: None,
         revision: Some(bump_revision(tx)?),
         models: None,

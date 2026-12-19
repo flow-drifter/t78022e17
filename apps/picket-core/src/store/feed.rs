@@ -16,7 +16,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
-use picket_rules::RuleType;
+use picket_rules::{Flags, Kind, RuleType};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 
 use super::Result;
 use super::fs::FsRef;
@@ -37,6 +39,62 @@ pub type PerType<T> = [T; 3];
 /// The index of a rule type in a [`PerType`].
 pub fn type_index(t: RuleType) -> usize {
     usize::from(type_code(t))
+}
+
+/// Active open entry counts by match kind, maintained directly on `feed_store` columns so feed
+/// counts are always derived from the active version independent of `feed_runs` retention.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct MatchKindCounts {
+    pub dns_exact: u64,
+    pub dns_subdomains: u64,
+    pub dns_pattern: u64,
+    pub dns_regex: u64,
+    pub dns_rewrite: u64,
+    pub dns_exception: u64,
+    pub ip_literal: u64,
+    pub ip_range: u64,
+    pub browser_network: u64,
+    pub browser_cosmetic: u64,
+    pub browser_other: u64,
+}
+
+impl MatchKindCounts {
+    pub fn add_rec(&mut self, rec: &Rec) {
+        self.add(rec.rule_type, rec.kind, rec.flags, &rec.value_json);
+    }
+
+    pub fn add(&mut self, rule_type: RuleType, kind: Kind, flags: u16, value_json: &str) {
+        match rule_type {
+            RuleType::Browser => match kind {
+                Kind::Network => self.browser_network = self.browser_network.saturating_add(1),
+                Kind::Cosmetic | Kind::Procedural => {
+                    self.browser_cosmetic = self.browser_cosmetic.saturating_add(1);
+                }
+                _ => self.browser_other = self.browser_other.saturating_add(1),
+            },
+            RuleType::Ip => match kind {
+                Kind::IpLiteral => self.ip_literal = self.ip_literal.saturating_add(1),
+                _ => self.ip_range = self.ip_range.saturating_add(1),
+            },
+            RuleType::Dns => {
+                let f = Flags(flags);
+                if kind == Kind::Badfilter || f.intersects(Flags::ALL_ALLOW) {
+                    self.dns_exception = self.dns_exception.saturating_add(1);
+                } else if super::record::is_rewrite(kind, value_json) {
+                    self.dns_rewrite = self.dns_rewrite.saturating_add(1);
+                } else if kind == Kind::Regex {
+                    self.dns_regex = self.dns_regex.saturating_add(1);
+                } else if kind == Kind::Pattern {
+                    self.dns_pattern = self.dns_pattern.saturating_add(1);
+                } else if f.intersects(Flags::B_SUBS | Flags::IMP_B_SUBS | Flags::A_SUBS | Flags::IMP_A_SUBS)
+                {
+                    self.dns_subdomains = self.dns_subdomains.saturating_add(1);
+                } else {
+                    self.dns_exact = self.dns_exact.saturating_add(1);
+                }
+            }
+        }
+    }
 }
 
 /// One store at one publication.
@@ -63,6 +121,8 @@ pub struct FeedView {
     pub closed_run: Option<u64>,
     /// Open entries per rule type.
     pub open: PerType<u64>,
+    /// Open entries per match kind.
+    pub by_kind: MatchKindCounts,
     /// The newest full listing of each rule type while it was in aggregate mode: what a
     /// record last seen by "every listing" was last seen by (0060 §4).
     pub listed: PerType<Option<RunRef>>,
@@ -85,6 +145,7 @@ impl FeedView {
             floor_run: 0,
             closed_run: None,
             open: [0; 3],
+            by_kind: MatchKindCounts::default(),
             listed: [None; 3],
             dropped_min: [None; 3],
         }

@@ -41,7 +41,6 @@ export interface ProfileValues {
   private_reverse: string;
   response_checks: string;
   ttl: { min: number | null; max: number | null };
-  browser_list: { enabled: boolean };
   /**
    * The behaviour the profile sets here (#71, core's `config::profile_live`), by intent path
    * (`query_log`, `firewall.grace_s`, a whole `block_response` or `ttl`), sorted. Everything else
@@ -177,7 +176,6 @@ export function valuesOf(p: Partial<ProfileDef> | undefined, overrides: readonly
     private_reverse: p?.private_reverse ?? d.private_reverse,
     response_checks: p?.response_checks ?? d.response_checks,
     ttl: { min: ttl.min ?? 0, max: ttl.max ?? 300 },
-    browser_list: { enabled: p?.browser_list?.enabled ?? false },
     $overrides: [...overrides].sort((a, b) => a.localeCompare(b)),
   };
 }
@@ -270,7 +268,6 @@ export const FIELDS = {
   response_checks: { label: "Answer checks", section: "answers" },
   private_reverse: { label: "Reverse lookups of private addresses", section: "answers" },
   forward_zones: { label: "Forward zones", section: "answers" },
-  "browser_list.enabled": { label: "Publish browser lists", section: "browser" },
 } satisfies Record<string, { label: string; section: string }>;
 
 export type ProfileField = keyof typeof FIELDS;
@@ -278,7 +275,7 @@ export type ProfileField = keyof typeof FIELDS;
 const isField = (k: string): k is ProfileField => Object.hasOwn(FIELDS, k);
 
 /** The first field of each object the profile holds: a problem core puts on the object shows there. */
-const GROUP_FIRST: Record<string, ProfileField> = { block_response: "block_response.type", temporary_allows: "temporary_allows.self_service", ttl: "ttl.min", browser_list: "browser_list.enabled" };
+const GROUP_FIRST: Record<string, ProfileField> = { block_response: "block_response.type", temporary_allows: "temporary_allows.self_service", ttl: "ttl.min" };
 
 /**
  * The rendered field a problem path belongs to: core names a list's entry (`block.2`,
@@ -334,7 +331,6 @@ const SAY: Record<string, (def: never) => string> = {
   "ttl.max": (d: number) => seconds(d),
   response_checks: (d: string) => label(RESPONSE_CHECKS, d),
   private_reverse: (d: string) => label(PRIVATE_REVERSE, d),
-  "browser_list.enabled": (d: boolean) => onOff(d),
 };
 
 /** A duration as core writes it (`1d`, `90m`), in words. */

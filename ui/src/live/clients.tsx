@@ -55,6 +55,7 @@ import {
   LiveTopDomainsSection,
 } from "./edge-telemetry";
 import { encodeNetworkKey } from "./networks";
+import { LivePermanentRule } from "./permanent-rule";
 import { useLiveSession } from "./provider";
 import { shouldSelectLiveRow } from "./helpers";
 import { ClippedRangeNote, RangeErrorNote } from "./time-range";
@@ -376,6 +377,33 @@ export function LiveClientsPage({
   );
 }
 
+function ActiveTempAllowActions({
+  allow,
+  revokePending,
+  onRevoke,
+}: Readonly<{
+  allow: TempAllowView;
+  revokePending: boolean;
+  onRevoke: () => void;
+}>) {
+  if (allow.revoke_pending || allow.state !== "active") return null;
+  return (
+    <div className="live-banner-actions">
+      {allow.target && allow.profile && (
+        <LivePermanentRule
+          action="allow"
+          name={allow.target}
+          log={{ profile: allow.profile }}
+          expiresAt={allow.expires_at}
+        />
+      )}
+      <button type="button" className="action secondary" disabled={revokePending} onClick={onRevoke}>
+        Revoke
+      </button>
+    </div>
+  );
+}
+
 function ClientAllowsSection({
   allows,
   grants,
@@ -418,22 +446,17 @@ function ClientAllowsSection({
               ...(a.expires_at ? [{ label: "Expires", value: timestamp(a.expires_at) }] : []),
             ]}
           />
-          {!a.revoke_pending && a.state === "active" && (
-            <button
-              type="button"
-              className="action secondary"
-              disabled={revokeMutation.isPending}
-              onClick={() => {
-                setRevokeError("");
-                void revokeMutation
-                  .mutateAsync({ edge: a.edge, allowId: a.allow_id })
-                  .then(() => notify("Temporary allow revoke requested"))
-                  .catch((e: unknown) => setRevokeError(mapWriteError(e).message));
-              }}
-            >
-              Revoke
-            </button>
-          )}
+          <ActiveTempAllowActions
+            allow={a}
+            revokePending={revokeMutation.isPending}
+            onRevoke={() => {
+              setRevokeError("");
+              void revokeMutation
+                .mutateAsync({ edge: a.edge, allowId: a.allow_id })
+                .then(() => notify("Temporary allow revoke requested"))
+                .catch((e: unknown) => setRevokeError(mapWriteError(e).message));
+            }}
+          />
         </div>
       ))}
 

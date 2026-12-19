@@ -83,7 +83,7 @@ pub struct Next {
 
 /// A feed's held or rejected update (`FeedStatus.pending_update`, and the `feed_held` alert's
 /// `details.pending_update`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 pub struct PendingUpdate {
     pub run: i64,
     /// `held` or `rejected`.
@@ -111,6 +111,8 @@ pub struct PendingUpdate {
     /// How the last attempt to judge it again ended (a rejected update an accept, a re-gate or
     /// a check judged): its row's resolution.
     pub last_judged: Option<Resolution>,
+    /// Parse summary (error/warning counts and samples) of the waiting run.
+    pub parse: Option<super::types::ParseSummary>,
 }
 
 fn waiting_gate(status: Option<RunStatus>, gate: Option<&str>) -> bool {
@@ -136,13 +138,15 @@ struct WaitingDownload {
     removed: TypeCounts,
     resolution: Option<Resolution>,
     held_since: Option<String>,
+    parse: Option<super::types::ParseSummary>,
 }
 
 fn waiting_download(c: &Connection, feed: &str) -> rusqlite::Result<Option<WaitingDownload>> {
     c.query_row(
         &format!(
             "SELECT id, status, gate, error, downloaded_at, blob, added_json, removed_json, resolution_json,
-                         CASE WHEN status = 'held' THEN (SELECT held_since FROM feed_state WHERE feed_id = ?1) END
+                         CASE WHEN status = 'held' THEN (SELECT held_since FROM feed_state WHERE feed_id = ?1) END,
+                         parse_json
                   FROM feed_runs WHERE feed_id = ?1 AND {} ORDER BY id DESC LIMIT 1",
             store::DOWNLOAD_KINDS_SQL
         ),
@@ -160,6 +164,7 @@ fn waiting_download(c: &Connection, feed: &str) -> rusqlite::Result<Option<Waiti
             if rejection_resolved(status, resolution.as_ref()) {
                 return Ok(None);
             }
+            let parse: Option<super::types::ParseSummary> = store::json_or_default(r.get(10)?);
             Ok(Some(WaitingDownload {
                 id: r.get(0)?,
                 held: status == Some(RunStatus::Held),
@@ -171,6 +176,7 @@ fn waiting_download(c: &Connection, feed: &str) -> rusqlite::Result<Option<Waiti
                 removed: store::json_or_default(r.get(7)?),
                 resolution,
                 held_since: r.get(9)?,
+                parse,
             }))
         },
     )
@@ -179,22 +185,34 @@ fn waiting_download(c: &Connection, feed: &str) -> rusqlite::Result<Option<Waiti
 }
 
 fn in_use(c: &Connection, feed: &str) -> rusqlite::Result<Option<InUse>> {
-    c.query_row(
-        &format!(
-            "SELECT id, coalesce(confirmed_at, downloaded_at), total_json FROM feed_runs
+    // Derive active counts from `feed_store` when available so counts stay independent of
+    // `feed_runs` retention.
+    let active_totals = crate::store::control::live_store(c, feed)
+        .ok()
+        .flatten()
+        .map(|s| TypeCounts {
+            dns: s.open[crate::store::feed::type_index(picket_rules::RuleType::Dns)],
+            ip: s.open[crate::store::feed::type_index(picket_rules::RuleType::Ip)],
+            browser: s.open[crate::store::feed::type_index(picket_rules::RuleType::Browser)],
+        });
+    let row = c
+        .query_row(
+            &format!(
+                "SELECT id, coalesce(confirmed_at, downloaded_at, updated_at), total_json FROM feed_runs
                   WHERE feed_id = ?1 AND status = 'accepted' AND {} ORDER BY id DESC LIMIT 1",
-            store::SOURCE_KINDS_SQL
-        ),
-        [feed],
-        |r| {
-            Ok(InUse {
-                run: r.get(0)?,
-                at: r.get(1)?,
-                total: store::json_or_default(r.get(2)?),
-            })
-        },
-    )
-    .optional()
+                store::SOURCE_KINDS_SQL
+            ),
+            [feed],
+            |r| {
+                Ok(InUse {
+                    run: r.get(0)?,
+                    at: r.get(1)?,
+                    total: active_totals.unwrap_or_else(|| store::json_or_default(r.get(2).ok().flatten())),
+                })
+            },
+        )
+        .optional()?;
+    Ok(row)
 }
 
 /// The feed's waiting update, read on `c` (a transaction too, so the `feed_held` alert can carry
@@ -282,6 +300,7 @@ pub fn read(
         accept: None,
         regate_queued: false,
         last_judged: run.resolution,
+        parse: run.parse,
     }))
 }
 

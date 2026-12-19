@@ -1028,7 +1028,84 @@ async fn finish_feeds(
     let retain_listing = pstate_new
         .as_ref()
         .is_none_or(|new_state| module.as_ref().is_none_or(|m| m.retain_listing(new_state)));
-    let singleton = module.and_then(|m| m.fixed_file_for(&pdef.config));
+    let singleton = module.as_ref().and_then(|m| m.fixed_file_for(&pdef.config));
+    // Auto-probe newly matched files (or retry-due error/empty/unrecognized files) for glob
+    // patterns that omit `format`, using either the fresh listing or the cached stored listing so
+    // unchanged repositories and >50-file batches never stall discovery.
+    let mut probed_detected = false;
+    if has_globs && let Some(m) = &module {
+        let effective_listing = match &listing {
+            Some(l) => Some(l.clone()),
+            None if m.lists_files() => {
+                let pid_l = provider.clone();
+                state
+                    .db
+                    .read(move |c| Ok::<_, anyhow::Error>(store::load_provider_state(c, &pid_l)?.listing))
+                    .await
+                    .ok()
+                    .flatten()
+            }
+            None => None,
+        };
+        if let Some(l) = effective_listing.as_ref()
+            && let Some(sel) = super::select::selected(pdef, m.as_ref(), Some(l))
+        {
+            let existing_files: BTreeSet<String> = state
+                .feeds
+                .provider_feeds(&provider)
+                .into_iter()
+                .filter_map(|f| f.file)
+                .collect();
+            let pid_probe = provider.clone();
+            let known_formats = state
+                .db
+                .read(move |c| Ok::<_, anyhow::Error>(store::load_provider_file_formats(c, &pid_probe)?))
+                .await
+                .unwrap_or_default();
+            let cap = (state.settings().feeds.max_per_provider as usize).min(50);
+            let retry_before = picket_api::time::saturating_sub(now_done, PROBE_RETRY_COOLDOWN);
+            let mut fresh_probe = Vec::new();
+            let mut retry_probe = Vec::new();
+            for s in sel {
+                if existing_files.contains(&s.file)
+                    || s.template
+                        .as_ref()
+                        .and_then(|t| t.get("format"))
+                        .and_then(Value::as_str)
+                        .is_some()
+                {
+                    continue;
+                }
+                match known_formats.get(&s.file) {
+                    None => fresh_probe.push(s.file),
+                    Some(prev)
+                        if matches!(prev.outcome.as_str(), "error" | "empty" | "unrecognized")
+                            && prev
+                                .probed_at
+                                .as_deref()
+                                .and_then(crate::util::parse_ts)
+                                .is_none_or(|t| t <= retry_before) =>
+                    {
+                        retry_probe.push(s.file);
+                    }
+                    Some(_) => {}
+                }
+            }
+            // Probe never-probed files before retrying older failures so repeated failures in the
+            // first batch can never starve later files in the listing.
+            let to_probe: Vec<String> = fresh_probe.into_iter().chain(retry_probe).take(cap).collect();
+            if !to_probe.is_empty() {
+                match probe_files(state, pdef, &to_probe, provider_gen).await {
+                    Ok(probes) => {
+                        probed_detected = probes.iter().any(|p| p.outcome == "detected");
+                    }
+                    Err(e) => {
+                        tracing::warn!(provider = %provider, error = %format!("{e:#}"), "auto-probing discovered files failed");
+                    }
+                }
+            }
+        }
+    }
     let pstate_json = pstate_new.as_ref().map(Value::to_string);
     let alerts = state.alerts.clone();
     let p = provider.clone();
@@ -1066,7 +1143,7 @@ async fn finish_feeds(
             }
             let applied = if selection_ok {
                 // Not `now`, the check's start: configuration changes are dated when they are made.
-                super::select::record_listing(
+                match super::select::record_listing(
                     tx,
                     clock.now(),
                     &modules,
@@ -1074,7 +1151,18 @@ async fn finish_feeds(
                     listing,
                     retain_listing,
                     singleton,
-                )?
+                )? {
+                    Some(a) => Some(a),
+                    None if probed_detected => {
+                        let mut model = crate::config::store::load_selected(
+                            tx,
+                            Some(crate::config::EntityKind::Feed),
+                            &modules,
+                        )?;
+                        Some(super::select::apply_in(tx, clock.now(), &mut model, &p, None)?)
+                    }
+                    None => None,
+                }
             } else {
                 None
             };
@@ -1378,6 +1466,331 @@ async fn finish_feeds(
         );
     }
     Ok(())
+}
+
+/// Result of probing one file of a feed provider to detect its format from content.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
+pub struct FileFormatProbe {
+    pub file: String,
+    /// `detected`, `empty`, `ambiguous`, `unrecognized`, or `error`.
+    pub outcome: String,
+    pub detected_format: Option<String>,
+    pub candidates: Vec<String>,
+    pub error: Option<String>,
+}
+
+/// Cooldown before auto-probing retries a file whose previous probe returned `error`, `empty`, or
+/// `unrecognized`, preventing full-file redownload loops while still recovering from transient
+/// failures or placeholder files.
+const PROBE_RETRY_COOLDOWN: jiff::SignedDuration = jiff::SignedDuration::from_secs(3600);
+
+/// Probes up to `files` on `pdef` by downloading a sample through its download module inside the
+/// scheduler's light lane, respecting rate-limit pauses and provider source generations, detecting
+/// each file's format from content, and persisting the results in `feed_provider_file_formats`.
+///
+/// `expected_source_gen` pins the provider configuration generation that `pdef` was read from so
+/// concurrent provider edits cannot persist old-source detection results under a newer generation.
+pub async fn probe_files(
+    state: &SharedState,
+    pdef: &FeedProviderDef,
+    files: &[String],
+    expected_source_gen: Option<i64>,
+) -> Result<Vec<FileFormatProbe>> {
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let module = state
+        .feeds
+        .registry()
+        .get(&pdef.module)
+        .ok_or_else(|| anyhow!("{:?} is not a download module", pdef.module))?;
+    let scope = state.feeds.registry().pause_scope(&pdef.module, &pdef.config);
+    if let Some(until) = state.feeds.paused_until(&scope) {
+        anyhow::bail!("provider is rate-limited until {}", crate::util::ts(&until));
+    }
+    let pid = pdef.id.clone();
+    let pstate = state
+        .db
+        .read(move |c| Ok::<_, anyhow::Error>(store::load_provider_state(c, &pid)?))
+        .await?;
+    if expected_source_gen.is_some() && pstate.source_gen != expected_source_gen {
+        anyhow::bail!("provider configuration changed while preparing probe");
+    }
+    let source_gen = expected_source_gen.or(pstate.source_gen);
+    let route_gen = state
+        .feeds
+        .with(|i| i.providers.get(&pdef.id).map(|p| p.generations.route))
+        .flatten()
+        .unwrap_or_default();
+    let provider_store = super::provider_store::DbStore::bound(
+        state,
+        super::provider_store::Bound {
+            provider: pdef.id.clone(),
+            creation_gen: route_gen.creation_gen,
+            source_gen,
+        },
+    );
+    let (ctx, cfg, redactor) = prepare(
+        state,
+        pdef,
+        pstate.last_ok_at,
+        route_gen,
+        provider_store.clone(),
+        true,
+    )
+    .await?;
+    let checks: Vec<FileCheck> = files
+        .iter()
+        .map(|f| FileCheck {
+            file: f.clone(),
+            last: None,
+        })
+        .collect();
+    let deadline = check_deadline(checks.len());
+    let state_in = pstate.state.clone();
+    let key = format!("feed:{}", pdef.module);
+    let keys = [key.as_str(), crate::modules::download::FEED_SHARE_KEY];
+    let (s2, scope2) = (state.clone(), scope.clone());
+    let (out_tx, out_rx) = tokio::sync::oneshot::channel();
+    let job = move |slot: crate::scheduler::LightSlot| async move {
+        let out = if let Some(until) = s2.feeds.paused_until(&scope2) {
+            (Err(CheckError::RateLimited { until }), None)
+        } else {
+            let ctx = ctx.with_slot(slot);
+            let r = tokio::time::timeout(
+                deadline,
+                module.check(&ctx, &cfg, state_in.as_ref(), &checks, &[]),
+            )
+            .await;
+            let cooldown = ctx.take_cooldown();
+            drop(ctx);
+            let outcome = match r {
+                Ok(r) => r,
+                Err(_) => Err(CheckError::Failed(anyhow!("probing provider files timed out"))),
+            };
+            (outcome, cooldown)
+        };
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort channel send; receiver may have dropped"
+        )]
+        let _ = out_tx.send(out);
+    };
+    let claim = state
+        .feeds
+        .claims
+        .claim(format!("probe:{}", pdef.id), crate::scheduler::LightLane::CAP);
+    let Some(handle) = claim
+        .ok()
+        .and_then(|claim| claim.spawn(&state.scheduler.light, &keys, job))
+    else {
+        anyhow::bail!("provider probe queue is busy; try again shortly");
+    };
+    handle
+        .await
+        .map_err(|e| anyhow!("probing provider files failed: {e}"))?;
+    let (outcome, cooldown) = out_rx
+        .await
+        .map_err(|_| anyhow!("probing provider files ended without an outcome"))?;
+
+    let own_redactor = provider_store.redactor();
+    let redact_text = |t: &str| own_redactor.redact(&redactor.redact(t));
+    let mut pause_until = cooldown;
+    let pc = match outcome {
+        Ok(pc) => pc,
+        Err(CheckError::RateLimited { until }) => {
+            pause_until = Some(pause_until.map_or(until, |c| c.max(until)));
+            if let Some(u) = pause_until {
+                persist_probe_pause(state, &scope, u).await;
+            }
+            anyhow::bail!("provider is rate-limited until {}", crate::util::ts(&until));
+        }
+        Err(e) => {
+            if let Some(u) = pause_until {
+                persist_probe_pause(state, &scope, u).await;
+            }
+            let msg = redact_text(&e.to_string());
+            anyhow::bail!("probing provider files failed: {msg}");
+        }
+    };
+
+    let mut outcomes: HashMap<String, Result<CheckOutcome, CheckError>> = pc.files.into_iter().collect();
+    for res in outcomes.values() {
+        if let Err(CheckError::RateLimited { until }) = res {
+            pause_until = Some(pause_until.map_or(*until, |c| c.max(*until)));
+        }
+    }
+    if let Some(u) = pause_until {
+        state.feeds.set_pause(&scope, u);
+    }
+    let now_ts = state.clock.now_ts();
+    let mut results = Vec::with_capacity(files.len());
+    let mut to_save = Vec::with_capacity(files.len());
+    for file in files {
+        let (probe, persist) = classify_probed_file(file, outcomes.remove(file), redact_text).await?;
+        if persist {
+            to_save.push(probe.clone());
+        }
+        results.push(probe);
+    }
+    persist_probe_results(
+        state,
+        ProbePersist {
+            pid: pdef.id.clone(),
+            scope,
+            source_gen,
+            pause_until,
+            to_save,
+            now_ts,
+        },
+    )
+    .await?;
+    Ok(results)
+}
+
+async fn persist_probe_pause(state: &SharedState, scope: &str, until: Timestamp) {
+    state.feeds.set_pause(scope, until);
+    let scope = scope.to_string();
+    if let Err(e) = state
+        .db
+        .write(move |c| {
+            store::set_pause(c, &scope, until)?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+    {
+        tracing::warn!(error = %e, "persisting probe rate-limit pause failed");
+    }
+}
+
+struct ProbePersist {
+    pid: String,
+    scope: String,
+    source_gen: Option<i64>,
+    pause_until: Option<Timestamp>,
+    to_save: Vec<FileFormatProbe>,
+    now_ts: String,
+}
+
+async fn persist_probe_results(state: &SharedState, batch: ProbePersist) -> Result<()> {
+    state
+        .db
+        .write(move |c| {
+            let tx = c.transaction()?;
+            if let Some(u) = batch.pause_until {
+                store::set_pause(&tx, &batch.scope, u)?;
+            }
+            if store::provider_source_current(&tx, &batch.pid, batch.source_gen)? {
+                for p in &batch.to_save {
+                    store::upsert_provider_file_probe(
+                        &tx,
+                        &batch.pid,
+                        &p.file,
+                        p.detected_format.as_deref(),
+                        &p.outcome,
+                        &p.candidates,
+                        &batch.now_ts,
+                    )?;
+                }
+            }
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?;
+    Ok(())
+}
+
+async fn classify_probed_file(
+    file: &str,
+    outcome: Option<Result<CheckOutcome, CheckError>>,
+    redact_text: impl Fn(&str) -> String,
+) -> Result<(FileFormatProbe, bool)> {
+    match outcome {
+        Some(Ok(CheckOutcome::Changed { file: staged, .. })) => {
+            let det = tokio::task::spawn_blocking(move || -> Result<picket_rules::detect::Detection> {
+                let path = staged.path().to_path_buf();
+                let det = picket_rules::detect::detect_format_reader(|| {
+                    std::fs::File::open(&path).map(std::io::BufReader::new)
+                })?;
+                drop(staged);
+                Ok(det)
+            })
+            .await??;
+            let (outcome, detected_format) = match det.outcome {
+                picket_rules::detect::DetectOutcome::Detected(fmt) => {
+                    ("detected".to_string(), Some(format_str(fmt).to_string()))
+                }
+                picket_rules::detect::DetectOutcome::Empty => ("empty".to_string(), None),
+                picket_rules::detect::DetectOutcome::Ambiguous => ("ambiguous".to_string(), None),
+                picket_rules::detect::DetectOutcome::Unrecognized => ("unrecognized".to_string(), None),
+            };
+            let candidates: Vec<String> = det
+                .candidates
+                .into_iter()
+                .map(|f| format_str(f).to_string())
+                .collect();
+            Ok((
+                FileFormatProbe {
+                    file: file.to_owned(),
+                    outcome,
+                    detected_format,
+                    candidates,
+                    error: None,
+                },
+                true,
+            ))
+        }
+        Some(Ok(CheckOutcome::Unchanged { .. })) => Ok((
+            FileFormatProbe {
+                file: file.to_owned(),
+                outcome: "error".into(),
+                detected_format: None,
+                candidates: Vec::new(),
+                error: Some("provider returned unchanged without file content".into()),
+            },
+            true,
+        )),
+        Some(Err(CheckError::RouteUnavailable(why))) => Ok((
+            FileFormatProbe {
+                file: file.to_owned(),
+                outcome: "error".into(),
+                detected_format: None,
+                candidates: Vec::new(),
+                error: Some(redact_text(&why)),
+            },
+            false,
+        )),
+        Some(Err(e)) => Ok((
+            FileFormatProbe {
+                file: file.to_owned(),
+                outcome: "error".into(),
+                detected_format: None,
+                candidates: Vec::new(),
+                error: Some(redact_text(&e.to_string())),
+            },
+            true,
+        )),
+        None => Ok((
+            FileFormatProbe {
+                file: file.to_owned(),
+                outcome: "error".into(),
+                detected_format: None,
+                candidates: Vec::new(),
+                error: Some("file not returned by provider".into()),
+            },
+            true,
+        )),
+    }
+}
+
+fn format_str(f: picket_rules::formats::Format) -> &'static str {
+    match f {
+        picket_rules::formats::Format::Adblock => "adblock",
+        picket_rules::formats::Format::Hosts => "hosts",
+        picket_rules::formats::Format::Plain => "plain",
+        picket_rules::formats::Format::Suricata => "suricata",
+        picket_rules::formats::Format::MispWarninglist => "misp-warninglist",
+    }
 }
 
 /// The module's context (with the provider's own store), its config with secrets resolved, and

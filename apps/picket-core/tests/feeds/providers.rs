@@ -1429,10 +1429,7 @@ async fn a_files_edit_during_a_check_lists_for_the_new_selection() {
     .await;
     // The selection broadens while it runs.
     let mut p = get_json(&c, "/feed-providers/w").await;
-    p["files"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"match": "other/*.txt", "feed": {"format": "plain"}}));
+    p["files"] = json!([{"match": "**/*.txt", "feed": {"format": "plain"}}]);
     let (st, v) = put(&c, "/feed-providers/w", p).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     repo.lock().unwrap().slow_trees = None;
@@ -1550,7 +1547,7 @@ async fn a_selection_edit_retries_a_failed_walk_despite_an_older_whole_listing()
     .await;
     let mut p = get_json(&c, "/feed-providers/w").await;
     p["files"] = json!([{"match": "dir59/*.txt", "feed": {"format": "plain"}}]);
-    let (st, v) = put(&c, "/feed-providers/w?delete_unselected=true", p).await;
+    let (st, v) = put(&c, "/feed-providers/w", p).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     wait_until("the edit", || async {
         c.state
@@ -1664,14 +1661,29 @@ async fn a_providers_listing_lists_like_s3_and_pages_through_listing_changes() {
         (vec!["hosts.txt".into()], vec!["big/".into()])
     );
     assert_eq!(r2["next_cursor"], Value::Null);
+    let item_summary = |page: &Value| -> Vec<Value> {
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                json!({
+                    "file": f["file"],
+                    "selected": f["selected"],
+                    "feed": f["feed"],
+                    "no_feed": f["no_feed"],
+                })
+            })
+            .collect()
+    };
     // A folder, a nested one, a trailing-slash-less prefix, no delimiter, an unknown folder.
     let (_, ad) = get("?prefix=adblock/&delimiter=/".into()).await;
     assert_eq!(
-        ad["items"],
-        json!([
-            {"file": "adblock/pro.txt", "selected": true, "feed": "pg-adblock-pro", "no_feed": null},
-            {"file": "adblock/tif.txt", "selected": true, "feed": "pg-adblock-tif", "no_feed": null},
-        ])
+        item_summary(&ad),
+        vec![
+            json!({"file": "adblock/pro.txt", "selected": true, "feed": "pg-adblock-pro", "no_feed": null}),
+            json!({"file": "adblock/tif.txt", "selected": true, "feed": "pg-adblock-tif", "no_feed": null}),
+        ]
     );
     assert_eq!(
         ad["prefixes"],
@@ -1679,8 +1691,8 @@ async fn a_providers_listing_lists_like_s3_and_pages_through_listing_changes() {
     );
     let (_, sub) = get("?prefix=adblock/sub/&delimiter=/".into()).await;
     assert_eq!(
-        sub["items"],
-        json!([{"file": "adblock/sub/deep.txt", "selected": false, "feed": null, "no_feed": null}])
+        item_summary(&sub),
+        vec![json!({"file": "adblock/sub/deep.txt", "selected": false, "feed": null, "no_feed": null})]
     );
     assert_eq!(sub["prefixes"], json!([]));
     let (_, flat) = get("?prefix=adblock/".into()).await;
@@ -2627,10 +2639,12 @@ async fn adding_an_archive_file_keeps_the_implicit_response_feed() {
     assert_eq!(model.feeds["lists-a"].file.as_deref(), Some("a.txt"));
     assert_eq!(model.feed_providers["lists"].files.len(), 2);
 
-    // Changing to a configuration that cannot list invalidates the catalogue immediately,
-    // even for a disabled provider that may never run another check.
+    // Changing to a configuration that cannot list requires removing extra archive feeds first,
+    // then invalidates the catalogue immediately, even for a disabled provider.
+    let del = ui(&c, Method::DELETE, "/feeds/lists-a").send().await.unwrap();
+    assert!(del.status().is_success(), "{}", del.text().await.unwrap());
     provider["config"]["archive"] = json!("none");
-    let r = ui(&c, Method::PUT, "/feed-providers/lists?delete_unselected=true")
+    let r = ui(&c, Method::PUT, "/feed-providers/lists")
         .json(&provider)
         .send()
         .await
@@ -2881,4 +2895,348 @@ async fn discovered_feeds_have_a_first_check_queued_when_an_existing_file_fails(
     let (status, value) = put(&c, "/feed-providers/parts", provider).await;
     assert!(status.is_success(), "{value}");
     assert_eq!(attempted.recv().await, Some((true, Some(Cause::First))));
+}
+
+/// Content-based format detection, atomic `files/apply` validation (ambiguous requires manual
+/// choice, bundle compatibility enforced, single glob pattern limit), prospective pattern edits,
+/// and confirmed-format guard rejecting incompatible later downloads without replacing active data.
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_files_probe_and_atomic_apply_and_format_mismatch() {
+    let (srv, repo) = github::fake().await;
+    {
+        let mut r = repo.lock().unwrap();
+        r.set(
+            1,
+            &[
+                ("lists/ab.txt", "||ad.example^\n||track.example^\n"),
+                ("lists/hosts.txt", "0.0.0.0 bad1.example\n0.0.0.0 bad2.example\n"),
+                ("lists/plain.txt", "198.51.100.0/24\n203.0.113.0/24\n"),
+                (
+                    "lists/ids.rules",
+                    "alert dns any any -> any any (msg:\"ET test\"; dns.query; content:\"c2.example\"; bsize:10; sid:1001; rev:1;)\n",
+                ),
+                (
+                    "lists/misp.json",
+                    r#"{"name":"Common","type":"hostname","list":["good.example"]}"#,
+                ),
+                ("lists/empty.txt", "# just comments\n\n"),
+                ("lists/ambig.txt", "plain1.example\nplain2.example\n"),
+            ],
+        );
+    }
+    let c = core_with(Some(&srv), None).await;
+    let (st, v) = post(
+        &c,
+        "/feed-providers",
+        json!({
+            "id": "gh",
+            "name": "GH",
+            "module": "github",
+            "config": {"owner": "o", "repo": "r"}
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    check_provider(&c, "gh").await;
+    settle(&c, "gh").await;
+
+    // 1. Probe files for content-based detection across all formats + empty + ambiguous.
+    let (st, probes) = post(
+        &c,
+        "/feed-providers/gh/files/probe",
+        json!({
+            "files": [
+                "lists/ab.txt",
+                "lists/hosts.txt",
+                "lists/plain.txt",
+                "lists/ids.rules",
+                "lists/misp.json",
+                "lists/empty.txt",
+                "lists/ambig.txt"
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{probes}");
+    let by_file = |name: &str| {
+        probes
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["file"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing probe for {name}: {probes}"))
+    };
+    assert_eq!(by_file("lists/ab.txt")["detected_format"], "adblock");
+    assert_eq!(by_file("lists/hosts.txt")["detected_format"], "hosts");
+    assert_eq!(by_file("lists/plain.txt")["detected_format"], "plain");
+    assert_eq!(by_file("lists/ids.rules")["detected_format"], "suricata");
+    assert_eq!(by_file("lists/misp.json")["detected_format"], "misp-warninglist");
+    assert_eq!(by_file("lists/empty.txt")["outcome"], "empty");
+    assert!(by_file("lists/empty.txt")["detected_format"].is_null());
+    assert_eq!(by_file("lists/ambig.txt")["outcome"], "ambiguous");
+
+    // 2. Atomic validation refuses ambiguous file without explicit format (creates nothing).
+    let (st, v) = post(
+        &c,
+        "/feed-providers/gh/files/apply",
+        json!({
+            "add": [
+                {"file": "lists/hosts.txt", "bundles": ["block-common"]},
+                {"file": "lists/ambig.txt", "bundles": ["block-common"]}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert!(
+        c.state.feeds.def("gh-lists-hosts").is_none(),
+        "atomic apply must create nothing on failure"
+    );
+
+    // 3. Bundle compatibility: IDS bundle refuses non-Suricata; MISP refuses non-reference.
+    let (st, v) = post(
+        &c,
+        "/bundles",
+        json!({"id": "ids-only", "name": "IDS", "purpose": "ids", "feeds": []}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    let (st, v) = post(
+        &c,
+        "/feed-providers/gh/files/apply",
+        json!({"add": [{"file": "lists/ab.txt", "bundles": ["ids-only"]}]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    let (st, v) = post(
+        &c,
+        "/feed-providers/gh/files/apply",
+        json!({"add": [{"file": "lists/misp.json", "bundles": ["block-common"]}]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+
+    // 4. More than one inclusion glob pattern is refused (`too_many_globs`).
+    let mut bad_p = get_json(&c, "/feed-providers/gh").await;
+    bad_p["files"] = json!([
+        {"match": "lists/*.txt", "feed": {"format": "plain"}},
+        {"match": "lists/*.rules", "feed": {"format": "suricata"}}
+    ]);
+    let (st, v) = put(&c, "/feed-providers/gh", bad_p).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert!(
+        v["error"]["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["code"] == "too_many_globs"),
+        "{v}"
+    );
+
+    // 5. Valid atomic apply: auto-detected hosts + Suricata into IDS + MISP into warn-common +
+    //    explicit format for ambiguous file.
+    let (st, v) = post(
+        &c,
+        "/feed-providers/gh/files/apply",
+        json!({
+            "add": [
+                {"file": "lists/hosts.txt", "bundles": ["block-common"]},
+                {"file": "lists/ids.rules", "bundles": ["ids-only"]},
+                {"file": "lists/misp.json", "bundles": ["warn-common"]},
+                {"file": "lists/ambig.txt", "format": "adblock", "bundles": ["block-common"]}
+            ],
+            "inclusion_pattern": "lists/*.txt"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let mut added: Vec<&str> = v["added"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    added.sort();
+    assert_eq!(
+        added,
+        vec![
+            "gh-lists-ab",
+            "gh-lists-ambig",
+            "gh-lists-hosts",
+            "gh-lists-ids",
+            "gh-lists-misp",
+            "gh-lists-plain",
+        ],
+        "explicit adds + auto-detected glob matches (empty file skipped): {v}"
+    );
+
+    // 6. Prospective pattern change keeps existing feeds and bundle references intact.
+    let mut p = get_json(&c, "/feed-providers/gh").await;
+    p["files"] = json!([{"match": "other/*.txt"}]);
+    let (st, v) = put(&c, "/feed-providers/gh", p).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(c.state.feeds.def("gh-lists-hosts").is_some());
+    let bc = get_json(&c, "/bundles/block-common").await;
+    assert!(
+        bc["feeds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["feed"] == "gh-lists-hosts"),
+        "bundle reference must stay intact on prospective pattern edit: {bc}"
+    );
+
+    // 7. Confirm hosts feed on first download, then change remote file to Suricata rules:
+    //    subsequent download is rejected with gate="format_mismatch" without replacing active data.
+    common::feeds::check_now(&c, "gh-lists-hosts").await;
+    wait_until("hosts feed first run applied", || async {
+        let st = get_json(&c, "/feeds/gh-lists-hosts/status").await;
+        st["totals"]["dns"].as_u64() == Some(2) && !c.state.feeds.is_busy("gh-lists-hosts")
+    })
+    .await;
+    {
+        let mut r = repo.lock().unwrap();
+        r.set(
+            2,
+            &[(
+                "lists/hosts.txt",
+                "alert dns any any -> any any (msg:\"wrong\"; dns.query; content:\"wrong.example\"; bsize:13; sid:99; rev:1;)\n",
+            )],
+        );
+    }
+    common::feeds::check_now(&c, "gh-lists-hosts").await;
+    wait_until("format_mismatch run recorded", || async {
+        let runs = get_json(&c, "/feeds/gh-lists-hosts/runs?limit=1").await;
+        runs["items"][0]["gate"] == "format_mismatch" && !c.state.feeds.is_busy("gh-lists-hosts")
+    })
+    .await;
+    let st = get_json(&c, "/feeds/gh-lists-hosts/status").await;
+    assert_eq!(
+        st["totals"]["dns"], 2,
+        "incompatible download must not replace active data: {st}"
+    );
+
+    // 7b. A permissive gate edit must NEVER re-evaluate and apply a rejected format_mismatch blob.
+    let mut hosts_def = get_json(&c, "/feeds/gh-lists-hosts").await;
+    hosts_def["update_gates"]["max_parse_error_ratio"] = json!(1.0);
+    hosts_def["update_gates"]["min_entries"] = json!(0);
+    let (st, v) = put(&c, "/feeds/gh-lists-hosts", hosts_def).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    wait_until("hosts feed idle after gate edit", || async {
+        !c.state.feeds.is_busy("gh-lists-hosts")
+    })
+    .await;
+    let st = get_json(&c, "/feeds/gh-lists-hosts/status").await;
+    assert_eq!(
+        st["totals"]["dns"], 2,
+        "gate edit must not let a format_mismatch blob replace active data: {st}"
+    );
+
+    // 8. A valid MISP warninglist larger than 256 KiB detects cleanly and downloads without
+    //    false format_mismatch rejections.
+    let mut big_misp = String::from("{\"description\":\"Large MISP\",\"list\":[");
+    let mut idx = 0usize;
+    while big_misp.len() < picket_rules::detect::MAX_DETECT_BYTES + 24 * 1024 {
+        if idx > 0 {
+            big_misp.push(',');
+        }
+        big_misp.push_str(&format!("\"entry-{idx:06}.good.example\""));
+        idx += 1;
+    }
+    big_misp.push_str("],\"name\":\"Large MISP\",\"type\":\"hostname\",\"version\":1}");
+    {
+        let mut r = repo.lock().unwrap();
+        r.set(
+            3,
+            &[
+                ("lists/big-misp.json", &big_misp),
+                ("cap/a.txt", "||cap-a.example^\n"),
+                ("cap/b.txt", "||cap-b.example^\n"),
+                ("cap/c.txt", "||cap-c.example^\n"),
+            ],
+        );
+    }
+    check_provider(&c, "gh").await;
+    settle(&c, "gh").await;
+    let (st, probes) = post(
+        &c,
+        "/feed-providers/gh/files/probe",
+        json!({"files": ["lists/big-misp.json", "cap/a.txt", "cap/b.txt", "cap/c.txt"]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{probes}");
+    let big_probe = probes
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["file"] == "lists/big-misp.json")
+        .unwrap();
+    assert_eq!(
+        big_probe["detected_format"], "misp-warninglist",
+        "MISP warninglist >256 KiB must stream-detect cleanly: {big_probe}"
+    );
+
+    // 9. Batch apply capacity check accounts for glob-selected files + explicit additions together
+    //    and rolls back atomically so a requested addition is never silently skipped.
+    let (st, v) = put(&c, "/settings", json!({"feeds": {"max_per_provider": 7}})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (st, v) = post(
+        &c,
+        "/feed-providers/gh/files/apply",
+        json!({
+            "add": [{"file": "cap/c.txt", "bundles": ["block-common"]}],
+            "inclusion_pattern": "cap/*.txt"
+        }),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "glob + explicit add exceeding max_per_provider must fail atomically: {v}"
+    );
+    for fid in ["gh-cap-a", "gh-cap-b", "gh-cap-c"] {
+        assert_eq!(
+            ui(&c, Method::GET, &format!("/feeds/{fid}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND,
+            "no feed ({fid}) may be created when batch apply exceeds provider cap"
+        );
+    }
+
+    // 10. Atomic swap at cap (`remove` + `add` at `max_per_provider`): must neither fail capacity
+    //     nor resurrect the removed feed.
+    let (st, v) = put(&c, "/settings", json!({"feeds": {"max_per_provider": 6}})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (st, v) = post(
+        &c,
+        "/feed-providers/gh/files/apply",
+        json!({
+            "remove": ["gh-lists-ab"],
+            "add": [{"file": "cap/c.txt", "bundles": ["block-common"]}]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "swap at cap should succeed: {v}");
+    assert_eq!(
+        ui(&c, Method::GET, "/feeds/gh-lists-ab")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND,
+        "removed feed must stay deleted and not be resurrected: {v}"
+    );
+    assert_eq!(
+        ui(&c, Method::GET, "/feeds/gh-cap-c")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK,
+        "replacement feed must be created: {v}"
+    );
 }

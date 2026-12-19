@@ -40,7 +40,7 @@ where
     F: FnMut(Entry),
 {
     let mut stats = ParseStats::default();
-    let list_type = match walk(open()?, cfg, None, &mut stats, &mut sink) {
+    let (list_type, _) = match walk(open()?, cfg, None, &mut stats, &mut sink) {
         Ok(t) => t,
         Err(e) if e.kind() == io::ErrorKind::InvalidData => {
             let mut bad_file = ParseStats {
@@ -56,9 +56,9 @@ where
     let list_type = match list_type {
         Some(t) if KNOWN_TYPES.contains(&t.as_str()) => t,
         other => {
-            // Valid JSON whose `type` is missing or unknown can't be read (feeds.md §4, §7):
+            // Valid JSON whose `type` is missing or unknown can't be read:
             // every value is an error, and at least one, so the error ratio is 1 and the run
-            // fails the parse gate (feeds.md §5) instead of emitting nothing that a replace-mode
+            // fails the parse gate instead of emitting nothing that a replace-mode
             // apply would take for an empty list.
             let what = match &other {
                 None => "list.json without a type".to_string(),
@@ -74,21 +74,41 @@ where
     Ok(stats2)
 }
 
+/// Validates in one streaming pass that `r` is a valid MISP warninglist JSON object containing a
+/// known `type` and a `list` array, with per-string memory bounded by `max_line_len`.
+pub fn is_valid_warninglist<R: BufRead>(r: R, max_line_len: usize) -> io::Result<bool> {
+    let mut cfg = ParseConfig::new(
+        crate::formats::Format::MispWarninglist,
+        crate::formats::DomainsAs::Exact,
+        picket_api::time::Timestamp::UNIX_EPOCH,
+    );
+    cfg.max_line_len = max_line_len;
+    let mut stats = ParseStats::default();
+    match walk(r, &cfg, None, &mut stats, &mut |_| {}) {
+        Ok((Some(t), true)) => Ok(KNOWN_TYPES.contains(&t.as_str())),
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// One pass over the document. With `emit_as: None` it only validates and counts the list's values
-/// (into `stats.lines`/`rule_lines`, so a typeless list's ratio is right) and returns the `type`;
-/// with `Some(type)` it maps and emits every value.
+/// (into `stats.lines`/`rule_lines`, so a typeless list's ratio is right) and returns `(type,
+/// saw_list_array)`; with `Some(type)` it maps and emits every value.
 fn walk<R: BufRead, F: FnMut(Entry)>(
     r: R,
     cfg: &ParseConfig,
     emit_as: Option<String>,
     stats: &mut ParseStats,
     sink: &mut F,
-) -> io::Result<Option<String>> {
+) -> io::Result<(Option<String>, bool)> {
     let mut j = JsonReader {
         r,
         max: cfg.max_line_len,
     };
+    j.skip_utf8_bom()?;
     let mut list_type: Option<String> = None;
+    let mut saw_list = false;
     j.ws()?;
     if j.next()? != Some(b'{') {
         return Err(bad("not a JSON object"));
@@ -118,6 +138,7 @@ fn walk<R: BufRead, F: FnMut(Entry)>(
                 }
             }
             Some("list") if j.peek()? == Some(b'[') => {
+                saw_list = true;
                 j.next()?;
                 j.ws()?;
                 let mut index: u64 = 0;
@@ -164,7 +185,7 @@ fn walk<R: BufRead, F: FnMut(Entry)>(
     if j.peek()?.is_some() {
         return Err(bad("data after the top-level object"));
     }
-    Ok(emit_as.or(list_type))
+    Ok((emit_as.or(list_type), saw_list))
 }
 
 fn map_value<F: FnMut(Entry)>(
@@ -316,6 +337,17 @@ struct JsonReader<R> {
 }
 
 impl<R: BufRead> JsonReader<R> {
+    /// Consumes a leading UTF-8 BOM (`EF BB BF`) when present.
+    fn skip_utf8_bom(&mut self) -> io::Result<()> {
+        if self.peek()? == Some(0xEF) {
+            self.next()?;
+            if self.next()? != Some(0xBB) || self.next()? != Some(0xBF) {
+                return Err(bad("invalid UTF-8 BOM"));
+            }
+        }
+        Ok(())
+    }
+
     fn peek(&mut self) -> io::Result<Option<u8>> {
         loop {
             match self.r.fill_buf() {

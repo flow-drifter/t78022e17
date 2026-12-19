@@ -22,6 +22,8 @@ import type {
   Alert,
   BundleDef,
   EdgeView,
+  FeedDef,
+  FeedProviderDef,
   LookupProviderDef,
   NetworkView,
   ProfileDef,
@@ -53,21 +55,26 @@ import {
 import { ConsoleShell, SignedOutFrame } from "../../console/shell";
 import { ADMIN_ACCESS_FIELDS, ADMIN_CORE_PORTS, LiveAdministration } from "./administration";
 import { LiveAlertInspector, LiveAlertsPage } from "./alerts";
+import { LiveBrowserPage } from "./browser";
+import { LiveBundleInspector, LiveBundlesPage } from "./bundles";
 import { LiveClientInspector, LiveClientsPage } from "./clients";
 import { LiveDiagnosticsPage } from "./diagnostics";
 import { LiveUnifiInspector, LiveUnifiPage } from "./edges";
+import { LiveFeedInspector, LiveFeedsPage } from "./feeds";
+import { LiveIdsPage, LiveSuricataCoverage } from "./ids";
 import { LiveLookupInspector, LiveLookupsPage } from "./lookups";
 import { encodeNetworkKey, LiveNetworkInspector, LiveNetworksPage } from "./networks";
 import { LiveOverview } from "./overview";
 import { LiveProfileInspector, LiveProfilesPage } from "./profiles";
 import { LiveProvider, useLiveSession } from "./provider";
+import { LiveProviderInspector, LiveProvidersPage } from "./providers";
 import { LiveProxiesPage, LiveProxyInspector } from "./proxies";
 import { LiveQueriesPage } from "./queries";
 import { LiveQueryInspector } from "./query-inspector";
 import { LiveQueueInspector, LiveQueuesPage } from "./queues";
 import { LiveBackupPage, LiveLanCaPage } from "./recovery";
 import { secretDisplayName } from "./references";
-import { LiveBundleInspector, LiveBundlesPage, NotFoundPage, UnavailablePage } from "./resources";
+import { NotFoundPage, UnavailablePage } from "./resources";
 import { LiveSecretInspector, LiveSecretsPage } from "./secrets";
 import { LIVE_SETTINGS_FIELDS, LiveSettingsPage } from "./settings";
 import {
@@ -231,6 +238,9 @@ function collectSettingFinderResults(needle: string): FinderResult[] {
   if ("permitted zones lan ca root certificate rotate".includes(needle)) {
     out.push({ page: "ca", name: "Permitted zones & root rotation", detail: "LAN CA" });
   }
+  if ("safety checks warninglist reference bundles".includes(needle)) {
+    out.push({ page: "settings", id: "safety", name: "Safety check reference bundles", detail: "Settings · Safety checks" });
+  }
   return out.slice(0, 8);
 }
 
@@ -265,6 +275,8 @@ interface FinderData {
   profiles?: ProfileDef[];
   networks?: NetworkView[];
   bundles?: BundleDef[];
+  feeds?: FeedDef[];
+  providers?: FeedProviderDef[];
   upstreams?: { id?: string; name?: string }[];
   groups?: { id?: string; name?: string }[];
   lookups?: LookupProviderDef[];
@@ -293,6 +305,8 @@ function buildFinderResults(term: string, data: FinderData): FinderResult[] {
     collectNamedFinderResults(data.profiles, "profiles", "Profile", needle, trimmed),
     collectNetworkFinderResults(data.networks, needle, trimmed),
     collectBundleFinderResults(data.bundles, needle, trimmed),
+    collectNamedFinderResults(data.feeds, "feeds", "Feeds", needle, trimmed),
+    collectNamedFinderResults(data.providers, "providers", "Feed providers", needle, trimmed),
     collectNamedFinderResults(data.upstreams, "upstreams", "Upstream", needle, trimmed),
     collectNamedFinderResults(data.groups, "groups", "Upstream group", needle, trimmed),
     collectLookupFinderResults(data.lookups, needle, trimmed),
@@ -369,6 +383,8 @@ function LiveFinder({
   const groupsQuery = useEntities("upstream-groups");
   const proxiesQuery = useEntities("proxies");
   const lookupsQuery = useEntities("lookup-providers");
+  const feedsQuery = useEntities("feeds");
+  const providersQuery = useEntities("feed-providers");
   const secretsQuery = useSecrets();
   const storesQuery = useEntities("trust-stores");
   const queuesQuery = useEntities("sqs-queues");
@@ -380,6 +396,8 @@ function LiveFinder({
         profiles: profilesQuery.data,
         networks: networksQuery.data,
         bundles: bundlesQuery.data,
+        feeds: feedsQuery.data,
+        providers: providersQuery.data,
         upstreams: upstreamsQuery.data,
         groups: groupsQuery.data,
         lookups: lookupsQuery.data,
@@ -395,6 +413,8 @@ function LiveFinder({
       profilesQuery.data,
       networksQuery.data,
       bundlesQuery.data,
+      feedsQuery.data,
+      providersQuery.data,
       upstreamsQuery.data,
       groupsQuery.data,
       lookupsQuery.data,
@@ -417,7 +437,7 @@ function LiveFinder({
             <input
               ref={input}
               aria-label="Search everywhere"
-              placeholder="Search pages, settings, alerts, gateways, upstreams, secrets and resources"
+              placeholder="Search pages, settings, alerts, gateways, feeds, bundles, upstreams, secrets and resources"
               value={term}
               onChange={(e) => setTerm(e.target.value)}
               onKeyDown={handleFinderInputKey}
@@ -644,7 +664,27 @@ function LiveInspectorContent({
         />
       );
     case "bundles":
-      return <LiveBundleInspector key={id} bundleId={id} dismiss={dismiss} />;
+      return <LiveBundleInspector key={id} bundleId={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
+    case "feeds":
+      return <LiveFeedInspector key={id} feedId={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
+    case "providers":
+      return <LiveProviderInspector key={id} providerId={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
+    case "ids":
+      return (
+        <>
+          <div className="panel-head">
+            <strong>Suricata coverage</strong>
+            <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
+              <X />
+            </button>
+          </div>
+          <div className="panel-body">
+            <div className="tab-body">
+              <LiveSuricataCoverage key={id} bundleId={id} go={go} />
+            </div>
+          </div>
+        </>
+      );
     case "upstreams":
       return <LiveUpstreamInspector key={id} upstreamId={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
     case "groups":
@@ -706,6 +746,10 @@ function LivePageContent({
           selectRow={selectRow("queries")}
         />
       );
+    case "browser":
+      return <LiveBrowserPage go={go} />;
+    case "ids":
+      return <LiveIdsPage key={id ?? ""} selectedId={id} go={go} />;
     case "alerts":
       return (
         <LiveAlertsPage
@@ -781,6 +825,29 @@ function LivePageContent({
           selectRow={selectRow("bundles")}
           search={search}
           onSearchChange={onSearchChange}
+          go={go}
+        />
+      );
+    case "feeds":
+      return (
+        <LiveFeedsPage
+          selectedId={id}
+          rowLink={rowLink("feeds")}
+          selectRow={selectRow("feeds")}
+          search={search}
+          onSearchChange={onSearchChange}
+          go={go}
+        />
+      );
+    case "providers":
+      return (
+        <LiveProvidersPage
+          selectedId={id}
+          rowLink={rowLink("providers")}
+          selectRow={selectRow("providers")}
+          search={search}
+          onSearchChange={onSearchChange}
+          go={go}
         />
       );
     case "upstreams":
@@ -912,7 +979,7 @@ function useLiveShortcuts(
     const onKey = (e: KeyboardEvent) => handleLiveShortcutKey(e, inspecting, onOpenFinder, onDismissInspector);
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  });
+  }, [active, inspecting, onOpenFinder, onDismissInspector]);
 }
 
 function navigationIndex(state: unknown): number | undefined {
@@ -1156,13 +1223,16 @@ function LiveAuthenticatedShell({
       page === "clients" ||
       page === "profiles" ||
       page === "bundles" ||
+      page === "feeds" ||
+      page === "providers" ||
       page === "upstreams" ||
       page === "groups" ||
       page === "proxies" ||
       page === "lookups" ||
       page === "secrets" ||
       page === "stores" ||
-      page === "queues");
+      page === "queues" ||
+      (page === "ids" && tab === "Coverage"));
 
   useEffect(() => {
     if (!active) return;

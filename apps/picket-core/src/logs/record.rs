@@ -71,6 +71,10 @@ pub struct Rec {
     pub refusal: Option<String>,
     pub device_key: Option<String>,
     pub link: Option<u32>,
+    /// True when the edge captured this record solely for an active trial under restricted logging.
+    pub trial_only: bool,
+    /// Trial bundles the edge matched on this query.
+    pub trials: Vec<picket_api::logs::TrialMatch>,
     /// The referenced answer's wire, when the partition holds it.
     pub answer_wire: Option<Vec<u8>>,
 }
@@ -127,6 +131,8 @@ const COLUMNS: &[(&str, &str)] = &[
     ("refusal", "NULL"),
     ("device_key", "NULL"),
     ("link", "NULL"),
+    ("trial_only", "0"),
+    ("trials_json", "NULL"),
 ];
 
 /// The SELECT that reads records from `events e` (with its version set and answer); append a
@@ -250,9 +256,14 @@ pub fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Rec> {
             .get::<_, Option<i64>>(50)?
             .and_then(|v| u32::try_from(v).ok())
             .filter(|&l| l != 0),
-        versions_json: r.get::<_, Option<String>>(51)?.unwrap_or_default(),
-        versions_blake3: r.get::<_, Option<String>>(52)?.unwrap_or_default(),
-        answer_wire: r.get(53)?,
+        trial_only: r.get::<_, Option<i64>>(51)?.unwrap_or(0) != 0,
+        trials: r
+            .get::<_, Option<String>>(52)?
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default(),
+        versions_json: r.get::<_, Option<String>>(53)?.unwrap_or_default(),
+        versions_blake3: r.get::<_, Option<String>>(54)?.unwrap_or_default(),
+        answer_wire: r.get(55)?,
     })
 }
 

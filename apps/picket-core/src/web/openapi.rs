@@ -1924,7 +1924,6 @@ mod tooltip_tests {
                 "domains_as",
                 "strict_hostnames",
                 "category",
-                "safety_check_against",
                 "redirects",
                 "client_rules",
                 "browser_changes",

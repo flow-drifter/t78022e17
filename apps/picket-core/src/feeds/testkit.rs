@@ -160,6 +160,7 @@ pub fn seed(
     let tmp = Temp::new(reg, "testkit");
     let mut w = SegWriter::create(reg.fs(), tmp.path(), &reg.staging())?;
     let mut open = [0u64; 3];
+    let mut by_kind = crate::store::feed::MatchKindCounts::default();
     let mut dropped_min: [Option<i64>; 3] = [None; 3];
     let mut first_run = row.first_run;
     for r in &recs {
@@ -170,6 +171,7 @@ pub fn seed(
         if r.is_open() {
             let t = type_index(r.rule_type);
             open[t] += 1;
+            by_kind.add_rec(r);
             if let Some(d) = r.dropped {
                 dropped_min[t] = Some(dropped_min[t].map_or(d.at, |m: i64| m.min(d.at)));
             }
@@ -190,6 +192,7 @@ pub fn seed(
         run,
         changed: true,
         open,
+        by_kind,
         listed: row.listed,
         dropped_min,
     };

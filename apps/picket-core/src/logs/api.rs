@@ -496,6 +496,127 @@ pub struct TrialQuery {
     pub range: RangeQuery,
 }
 
+struct EdgeTrialAdmission {
+    omitted_edges: Vec<String>,
+    pending_edges: Vec<String>,
+    admitted_edges: usize,
+    relevant_edges: usize,
+}
+
+fn collect_edge_trial_admission(
+    s: &SharedState,
+    model: &crate::config::Model,
+    profile: &str,
+    bundle: &str,
+    edge_filter: Option<&str>,
+    is_active_trial: bool,
+) -> EdgeTrialAdmission {
+    let mut adm = EdgeTrialAdmission {
+        omitted_edges: Vec::new(),
+        pending_edges: Vec::new(),
+        admitted_edges: 0,
+        relevant_edges: 0,
+    };
+    if !is_active_trial {
+        return adm;
+    }
+    for (eid, edef) in &model.edges {
+        if edge_filter.is_some_and(|f| eid != f) {
+            continue;
+        }
+        adm.relevant_edges += 1;
+        match s.edges.publisher.current(eid) {
+            Some(p) if p.omitted_trials.iter().any(|b| b == bundle) => {
+                adm.omitted_edges.push(edef.name.clone());
+            }
+            Some(p)
+                if p.config
+                    .trials
+                    .get(profile)
+                    .is_some_and(|v| v.iter().any(|b| b == bundle)) =>
+            {
+                adm.admitted_edges += 1;
+            }
+            _ => adm.pending_edges.push(edef.name.clone()),
+        }
+    }
+    adm
+}
+
+fn apply_trial_coverage_and_limits(
+    out: &mut query::TrialResults,
+    log: Option<picket_api::edge_config::QueryLog>,
+    is_active_trial: bool,
+    has_build: bool,
+    has_cold_keys: bool,
+    adm: &EdgeTrialAdmission,
+) {
+    if !has_build && is_active_trial {
+        out.limits.push(
+            "This trial bundle has not finished its first build yet; results will appear once the first build completes."
+                .into(),
+        );
+    }
+    let restricted = log != Some(picket_api::edge_config::QueryLog::All);
+    if restricted && has_cold_keys {
+        out.limits.push(
+            "Cold-tier entries in this trial bundle are not evaluated inline during DNS resolution; enable full query logging to match cold-only entries."
+                .into(),
+        );
+    }
+    if !adm.omitted_edges.is_empty() {
+        let plural = if adm.omitted_edges.len() == 1 { "" } else { "s" };
+        out.limits.push(format!(
+            "Edge{plural} {} omitted this trial bundle because it exceeded the bundle memory or overlay budget; queries there are not collected for this trial.",
+            adm.omitted_edges.join(", ")
+        ));
+    }
+    if has_build && !adm.pending_edges.is_empty() {
+        let plural = if adm.pending_edges.len() == 1 { "" } else { "s" };
+        out.limits.push(format!(
+            "Edge{plural} {} have not yet published this trial configuration.",
+            adm.pending_edges.join(", ")
+        ));
+    }
+    out.coverage.state = trial_coverage_state(
+        log,
+        is_active_trial,
+        has_build,
+        has_cold_keys,
+        out.coverage.records_pending,
+        adm,
+    )
+    .into();
+}
+
+fn trial_coverage_state(
+    log: Option<picket_api::edge_config::QueryLog>,
+    is_active_trial: bool,
+    has_build: bool,
+    has_cold_keys: bool,
+    records_pending: i64,
+    adm: &EdgeTrialAdmission,
+) -> &'static str {
+    if !has_build {
+        return if is_active_trial { "pending" } else { "unavailable" };
+    }
+    let restricted = log != Some(picket_api::edge_config::QueryLog::All);
+    if log == Some(picket_api::edge_config::QueryLog::None)
+        && adm.relevant_edges > 0
+        && adm.admitted_edges == 0
+        && !adm.omitted_edges.is_empty()
+    {
+        return "unavailable";
+    }
+    if records_pending > 0 || (restricted && !adm.pending_edges.is_empty()) {
+        return "pending";
+    }
+    if !adm.omitted_edges.is_empty() || (restricted && has_cold_keys) {
+        return "partial";
+    }
+    "complete"
+}
+
 async fn trial_results(
     State(s): State<SharedState>,
     ApiQuery(q): ApiQuery<TrialQuery>,
@@ -505,13 +626,18 @@ async fn trial_results(
     }
     let device = device_filter(&s, q.edge.as_deref(), q.device.clone()).await?;
     let (sc, used) = scope(&s, q.window.as_deref(), &q.range, q.edge.as_deref())?;
-    let log = s
-        .config
-        .model_of(crate::config::EntityKind::Profile)
-        .await?
-        .profiles
-        .get(&q.profile)
-        .map(|p| p.edge.query_log);
+    let model = s.config.model().await?;
+    let profile_def = model.profiles.get(&q.profile);
+    let log = profile_def.map(|p| p.edge.query_log);
+    let is_active_trial = profile_def.is_some_and(|p| p.trial_bundles.contains(&q.bundle));
+    let adm = collect_edge_trial_admission(
+        &s,
+        &model,
+        &q.profile,
+        &q.bundle,
+        sc.edge.as_deref(),
+        is_active_trial,
+    );
     // A-19: what core.db says of the coverage, read and released before the partitions.
     let rows = {
         let (p, b, from, to) = (q.profile.clone(), q.bundle.clone(), sc.from, sc.to);
@@ -522,17 +648,47 @@ async fn trial_results(
     let store = s.logs.writer().store().clone();
     let edge = q.edge.clone();
     let mut out = tokio::task::spawn_blocking(move || {
-        let mut out = query::trial_results(&store, &q.profile, &q.bundle, &sc, device.as_deref(), log)?;
-        let behind = super::trial::unanalysed(&store, &q.profile, &rows.progress, sc.from, sc.to)?;
-        out.coverage.records_pending = behind + rows.waiting_for_build;
-        out.coverage.state = if !rows.has_build {
-            "unavailable"
-        } else if out.coverage.records_pending > 0 {
-            "pending"
+        // Constrain results to the active (or most recent ended) observation period so stopping
+        // and restarting a trial never leaks pre-restart matches into the new trial window.
+        let obs_from = rows
+            .observing_since
+            .as_deref()
+            .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+            .map_or(sc.from, |s| sc.from.max(s));
+        let obs_to = rows
+            .observing_until
+            .as_deref()
+            .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+            .map_or(sc.to, |u| sc.to.min(u));
+        let mut out = if obs_from >= obs_to {
+            query::empty_trial_results(log)
         } else {
-            "complete"
-        }
-        .into();
+            let obs_scope = query::Scope {
+                from: obs_from,
+                to: obs_to,
+                ..sc
+            };
+            let mut res =
+                query::trial_results(&store, &q.profile, &q.bundle, &obs_scope, device.as_deref(), log)?;
+            let behind = super::trial::unanalysed(&store, &q.profile, &rows.progress, obs_from, obs_to)?;
+            let waiting = super::trial::waiting_for_build_in_window(
+                &store,
+                &q.profile,
+                &rows.pending_rows,
+                obs_from,
+                obs_to,
+            )?;
+            res.coverage.records_pending = behind + waiting;
+            res
+        };
+        apply_trial_coverage_and_limits(
+            &mut out,
+            log,
+            is_active_trial,
+            rows.has_build,
+            rows.has_cold_keys,
+            &adm,
+        );
         out.observing_since = rows.observing_since;
         Ok::<_, anyhow::Error>(out)
     })

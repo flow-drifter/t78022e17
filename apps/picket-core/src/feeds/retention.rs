@@ -176,6 +176,11 @@ impl RetentionHook for FeedRetention {
             let cut = |d: std::time::Duration| crate::util::ts(&crate::util::window_start(now, d));
             let short = s.retention.short_term.as_duration();
             let runs_cut = cut(short);
+            let summaries_cut_ts = cut(s.retention.long_term.as_duration());
+            let summaries_cut_day = summaries_cut_ts
+                .get(..10)
+                .unwrap_or(&summaries_cut_ts)
+                .to_string();
             let blobs_cut = cut(short);
             let blobs_previous = s.retention.raw_downloads_previous;
             let drops_cut = cut(short);
@@ -233,6 +238,12 @@ impl RetentionHook for FeedRetention {
                            WHERE status = 'resolved' AND coalesce(resolved_at, '') < ?1 LIMIT ?2)",
                         params![drops_cut, CHUNK],
                     )?;
+                    // Long-retention daily summaries, pruned independently of short feed_runs retention.
+                    let summaries_deleted = tx.execute(
+                        "DELETE FROM feed_daily_summaries WHERE rowid IN (
+                           SELECT rowid FROM feed_daily_summaries WHERE day < ?1 LIMIT ?2)",
+                        params![summaries_cut_day, CHUNK],
+                    )?;
                     // Deleted feeds' data, once their purge has run.
                     let gone: Vec<String> = {
                         // Only feeds with something left to delete: pinned ones must not hide the rest.
@@ -281,6 +292,7 @@ impl RetentionHook for FeedRetention {
                         || crate::util::sat_i64(released) >= CHUNK
                         || crate::util::sat_i64(blobs.len()) >= CHUNK
                         || crate::util::sat_i64(drops_deleted) >= CHUNK
+                        || crate::util::sat_i64(summaries_deleted) >= CHUNK
                         || gone_rows >= CHUNK;
                     Ok::<_, anyhow::Error>(more)
                 })

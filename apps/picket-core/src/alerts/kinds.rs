@@ -1159,6 +1159,18 @@ pub const KINDS: &[KindDef] = &[
         NotRaised,
     ),
     k(
+        "safety_check_incomplete",
+        O,
+        L,
+        "Safety check could not run",
+        "A reference or allow bundle passed the safety checker's in-memory limit, so checks against it were skipped.",
+        Now("Raised when a safety check skips a bundle that exceeds the matcher limit."),
+        Event(
+            "Resolved when a later check loads the bundle, or when the bundle is no longer used by safety checks.",
+        ),
+        NotRaised,
+    ),
+    k(
         "lookup_provider_down",
         O,
         H,

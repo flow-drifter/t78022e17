@@ -58,10 +58,14 @@ fn base(path: &str, params: &[Value]) -> (String, String) {
 }
 
 /// Whether a GET of `rel` answered as one that read its object: `alerts/{id}/evidence` has no alert
-/// to read, and `diagnostics/edges/1` no edge.
+/// to read, `diagnostics/edges/1` no edge, and `bundles/block-common/suricata-coverage` no
+/// published generated Suricata archive yet.
 fn read(rel: &str, st: StatusCode) -> bool {
     st == StatusCode::OK
-        || (matches!(rel, "/alerts/{id}/evidence" | "/diagnostics/edges/{id}") && st == StatusCode::NOT_FOUND)
+        || (matches!(
+            rel,
+            "/alerts/{id}/evidence" | "/diagnostics/edges/{id}" | "/bundles/{id}/suricata-coverage"
+        ) && st == StatusCode::NOT_FOUND)
 }
 
 /// F7 (api.md §7: the UI's client is generated from the OpenAPI document; README §2 Untrusted

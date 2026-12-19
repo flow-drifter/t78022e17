@@ -396,7 +396,6 @@ fn version_spec(bundle: &str, def_json: Option<&str>, def_hash: &str, runs: &Run
                     types: m.types.iter().filter_map(|t| RuleType::parse(t)).collect(),
                     tier: tier_of(&m.tier),
                     downloaded: false,
-                    safety_check_against: Vec::new(),
                 })
                 .collect();
             return Spec {
@@ -422,7 +421,6 @@ fn version_spec(bundle: &str, def_json: Option<&str>, def_hash: &str, runs: &Run
                         types: RuleType::ALL.to_vec(),
                         tier: Tier::Hot,
                         downloaded: false,
-                        safety_check_against: Vec::new(),
                     })
                     .collect()
             }
@@ -435,7 +433,6 @@ fn version_spec(bundle: &str, def_json: Option<&str>, def_hash: &str, runs: &Run
                     types: RuleType::ALL.to_vec(),
                     tier: Tier::Hot,
                     downloaded: false,
-                    safety_check_against: Vec::new(),
                 })
                 .collect(),
         },
@@ -2073,7 +2070,6 @@ mod tests {
                 types: vec![RuleType::Dns],
                 tier: Tier::Cold,
                 downloaded: true,
-                safety_check_against: vec![],
             }],
             max_shard_keys: 0,
             hot_max_mib: None,
@@ -2128,7 +2124,6 @@ mod tests {
                     types: RuleType::ALL.to_vec(),
                     tier: Tier::Hot,
                     downloaded: false,
-                    safety_check_against: Vec::new(),
                 }],
                 max_shard_keys: 0,
                 hot_max_mib: None,

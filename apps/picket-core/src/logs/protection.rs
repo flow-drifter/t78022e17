@@ -80,6 +80,14 @@ fn selected_col(p: &super::partition::Partition) -> &'static str {
     }
 }
 
+fn not_trial_only(p: &super::partition::Partition) -> &'static str {
+    if p.has_column("events", "trial_only") {
+        "AND trial_only = 0"
+    } else {
+        ""
+    }
+}
+
 fn bounds(scope: &Scope) -> (String, String) {
     (crate::util::ts(&scope.from), crate::util::ts(&scope.to))
 }
@@ -94,16 +102,18 @@ pub fn last_address(store: &LogStore, key: &str, scope: &Scope) -> Result<Option
         let Some(p) = store.open(&hour, false)? else {
             continue;
         };
+        let sql = format!(
+            "SELECT ts, client_ip FROM events
+             WHERE (device = ?1 OR (device IS NULL AND client_ip = ?1))
+               AND ts >= ?2 AND ts < ?3 AND (?4 IS NULL OR edge_id = ?4) AND client_ip IS NOT NULL {}
+             ORDER BY ts DESC, edge_id DESC, boot DESC, seq DESC LIMIT 1",
+            not_trial_only(&p)
+        );
         let hit = p
             .conn
-            .query_row(
-                "SELECT ts, client_ip FROM events
-             WHERE (device = ?1 OR (device IS NULL AND client_ip = ?1))
-               AND ts >= ?2 AND ts < ?3 AND (?4 IS NULL OR edge_id = ?4) AND client_ip IS NOT NULL
-             ORDER BY ts DESC, edge_id DESC, boot DESC, seq DESC LIMIT 1",
-                rusqlite::params![key, from, to, scope.edge],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
+            .query_row(&sql, rusqlite::params![key, from, to, scope.edge], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .optional()?;
         if hit.is_some() {
             return Ok(hit);
@@ -132,9 +142,10 @@ pub fn observed(store: &LogStore, mac: &str, scope: &Scope) -> Result<Seen> {
         let sql = format!(
             "SELECT profile, {}, edge_id, listener, count(*), max(ts) FROM events
              WHERE device = ?1
-               AND ts >= ?2 AND ts < ?3 AND (?4 IS NULL OR edge_id = ?4)
+               AND ts >= ?2 AND ts < ?3 AND (?4 IS NULL OR edge_id = ?4) {}
              GROUP BY 1, 2, 3, 4",
-            selected_col(&p)
+            selected_col(&p),
+            not_trial_only(&p)
         );
         let mut st = p.conn.prepare(&sql)?;
         let mut rows = st.query(rusqlite::params![mac, from, to, scope.edge])?;
@@ -189,9 +200,10 @@ pub fn reach(store: &LogStore, profile: &str, scope: &Scope) -> Result<(Vec<Reac
         };
         let sql = format!(
             "SELECT coalesce(device, client_ip), {}, count(*), max(ts) FROM events
-             WHERE profile = ?1 AND ts >= ?2 AND ts < ?3 AND (?4 IS NULL OR edge_id = ?4)
+             WHERE profile = ?1 AND ts >= ?2 AND ts < ?3 AND (?4 IS NULL OR edge_id = ?4) {}
              GROUP BY 1, 2",
-            selected_col(&p)
+            selected_col(&p),
+            not_trial_only(&p)
         );
         let mut st = p.conn.prepare(&sql)?;
         let mut rows = st.query(rusqlite::params![profile, from, to, scope.edge])?;

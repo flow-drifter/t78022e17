@@ -1,9 +1,12 @@
-//! Trial bundles (core.md §6 "Trial bundles", §2, §12): each logged query its profile allowed,
-//! or rewrote with records, at ladder step 3 or later (not forwarded, not let through by a
-//! temporary allow or an allow bundle, per the record's `reason`) is checked once against the
-//! profile's `trial_bundles` as they stand when core first checks it (edge configs don't carry
-//! them), so a record still waiting for its first check when a bundle joins is checked against
-//! it, and isn't checked again when the list changes (`trial_check`).
+//! Trial bundles: each logged query its profile allowed, or rewrote with records, at ladder step
+//! 3 or later (not forwarded, not let through by a temporary allow or an allow bundle, per the
+//! record's `reason`) is checked against:
+//! - every trial bundle the edge recorded on the query (`r.trials`, query-time membership), and
+//! - for ordinary (`!r.trial_only`) records, any active bundle in the profile's `trial_bundles`
+//!   whose current trial started at or before the query's timestamp (`profile_trials.started_at`).
+//!
+//! Queries from before a trial started are never matched retroactively. Once checked, a record's
+//! `trial_check` is set and stored would-blocks stand across restarts.
 //!
 //! - **Values:** the query name, and the CNAME targets, addresses and HTTPS/SVCB targets of the
 //!   complete logged answer (the answer `answer_id` names, else `response`, else the preview).
@@ -58,22 +61,74 @@ pub const MAX_PENDING: i64 = 100_000;
 /// Waiting records one [`retry_pending`] round reads.
 const RETRY_ROWS: i64 = 512;
 
-/// What core.db says of a trial's coverage over a range (A-19): the analysis progress of each
-/// hour, the records waiting for the bundle's first build, whether the bundle has a build, and
-/// when it last joined the profile's trial bundles.
+/// What core.db says of a trial's coverage over a range: the analysis progress of each hour, the
+/// records waiting for the bundle's first build, whether the bundle has a build, and the relevant
+/// observation period (`observing_since` .. `observing_until`, with `None` upper bound while active).
 #[derive(Clone, Debug, Default)]
 pub struct CoverageRows {
     /// `(hour key, highest analysed rowid)` of each hour in the range.
     pub progress: Vec<(String, i64)>,
-    pub waiting_for_build: i64,
+    /// Pending `(hour key, rowid_)` rows for this bundle in the covered hours, filtered against
+    /// partition events by profile and observation window before counting.
+    pub pending_rows: BTreeMap<String, Vec<i64>>,
     pub has_build: bool,
+    pub has_cold_keys: bool,
     pub observing_since: Option<String>,
+    pub observing_until: Option<String>,
 }
 
-/// Journal rows read at most to find when a bundle joined a profile's trial bundles.
+/// Journal rows read at most to find when a bundle joined or left a profile's trial bundles.
 const JOURNAL_ROWS: i64 = 1_000;
 
-/// Reads [`CoverageRows`] for `profile` and `bundle` over the hours `[from, to)` cover.
+/// Loads active trial start timestamps (`bundle_id -> started_at`) for `profile` from
+/// `profile_trials`.
+fn active_trial_starts(
+    c: &rusqlite::Connection,
+    profile: &str,
+) -> rusqlite::Result<BTreeMap<String, jiff::Timestamp>> {
+    let mut st =
+        c.prepare_cached("SELECT bundle_id, started_at FROM profile_trials WHERE profile_id = ?1")?;
+    let mut rows = st.query([profile])?;
+    let mut out = BTreeMap::new();
+    while let Some(r) = rows.next()? {
+        let bundle: String = r.get(0)?;
+        let started: String = r.get(1)?;
+        if let Ok(ts) = started.parse::<jiff::Timestamp>() {
+            out.insert(bundle, ts);
+        }
+    }
+    Ok(out)
+}
+
+/// Finds the most recent ended observation window `(joined_at, left_at)` for `(profile, bundle)`
+/// from `config_changes`.
+fn ended_trial_window(
+    c: &rusqlite::Connection,
+    profile: &str,
+    bundle: &str,
+) -> rusqlite::Result<(Option<String>, Option<String>)> {
+    let mut observing_since: Option<String> = None;
+    let mut observing_until: Option<String> = None;
+    let mut st = c.prepare_cached(
+        "SELECT at, diff_json FROM config_changes WHERE entity = 'profile' AND entity_id = ?1 ORDER BY id DESC LIMIT ?2",
+    )?;
+    let mut rows = st.query(params![profile, JOURNAL_ROWS])?;
+    while let Some(r) = rows.next()? {
+        let at: String = r.get(0)?;
+        let diff: serde_json::Value = serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or_default();
+        if observing_until.is_none() && left_trial(&diff, bundle) {
+            observing_until = Some(at.clone());
+        }
+        if joined_trial(&diff, bundle) {
+            observing_since = Some(at);
+            break;
+        }
+    }
+    Ok((observing_since, observing_until))
+}
+
+/// Reads [`CoverageRows`] for `profile` and `bundle` over the hours `[from, to)` cover, clamping
+/// progress and pending counts to the active (or most recent ended) observation period.
 pub fn coverage_rows(
     c: &rusqlite::Connection,
     profile: &str,
@@ -81,7 +136,57 @@ pub fn coverage_rows(
     from: jiff::Timestamp,
     to: jiff::Timestamp,
 ) -> rusqlite::Result<CoverageRows> {
-    let (lo, hi) = (super::partition::hour_key(&from), super::partition::hour_key(&to));
+    // Prefer durable `profile_trials` (never ages out with config_changes retention); fall back to
+    // the config journal for ended trials, capturing both start and stop of the latest period.
+    let mut observing_since: Option<String> = c
+        .query_row(
+            "SELECT started_at FROM profile_trials WHERE profile_id = ?1 AND bundle_id = ?2",
+            params![profile, bundle],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let mut observing_until: Option<String> = None;
+    if observing_since.is_none() {
+        let (since, until) = ended_trial_window(c, profile, bundle)?;
+        observing_since = since;
+        observing_until = until;
+    }
+    let latest_stats: Option<Option<String>> = c
+        .query_row(
+            "SELECT stats_json FROM bundle_versions WHERE bundle_id = ?1 ORDER BY published_at DESC LIMIT 1",
+            [bundle],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let has_build = latest_stats.is_some();
+    let has_cold_keys = latest_stats
+        .flatten()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.get("cold_keys").and_then(serde_json::Value::as_u64))
+        .unwrap_or(0)
+        > 0;
+    let obs_from = observing_since
+        .as_deref()
+        .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+        .map_or(from, |s| from.max(s));
+    let obs_to = observing_until
+        .as_deref()
+        .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+        .map_or(to, |u| to.min(u));
+    if obs_from >= obs_to {
+        return Ok(CoverageRows {
+            progress: Vec::new(),
+            pending_rows: BTreeMap::new(),
+            has_build,
+            has_cold_keys,
+            observing_since,
+            observing_until,
+        });
+    }
+    let (lo, hi) = (
+        super::partition::hour_key(&obs_from),
+        super::partition::hour_key(&obs_to),
+    );
     let mut st =
         c.prepare("SELECT hour, value FROM log_progress WHERE kind = ?1 AND hour >= ?2 AND hour <= ?3")?;
     let progress = st
@@ -89,34 +194,90 @@ pub fn coverage_rows(
             Ok((r.get(0)?, r.get(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let waiting_for_build: i64 = c.query_row(
-        "SELECT count(*) FROM trial_pending WHERE bundle = ?1 AND hour >= ?2 AND hour <= ?3",
-        params![bundle, lo, hi],
-        |r| r.get(0),
-    )?;
-    let has_build = c
-        .prepare("SELECT 1 FROM bundle_versions WHERE bundle_id = ?1 LIMIT 1")?
-        .exists([bundle])?;
-    // The newest change of the profile that put the bundle on its trial list.
-    let mut st = c.prepare(
-        "SELECT at, diff_json FROM config_changes WHERE entity = 'profile' AND entity_id = ?1 ORDER BY id DESC LIMIT ?2",
-    )?;
-    let mut observing_since = None;
-    let mut rows = st.query(params![profile, JOURNAL_ROWS])?;
-    while let Some(r) = rows.next()? {
-        let at: String = r.get(0)?;
-        let diff: serde_json::Value = serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or_default();
-        if joined_trial(&diff, bundle) {
-            observing_since = Some(at);
-            break;
+    let mut pending_rows: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    {
+        let mut st = c.prepare(
+            "SELECT hour, rowid_ FROM trial_pending WHERE bundle = ?1 AND hour >= ?2 AND hour <= ?3",
+        )?;
+        let mut rows = st.query(params![bundle, lo, hi])?;
+        while let Some(r) = rows.next()? {
+            pending_rows
+                .entry(r.get::<_, String>(0)?)
+                .or_default()
+                .push(r.get::<_, i64>(1)?);
         }
     }
     Ok(CoverageRows {
         progress,
-        waiting_for_build,
+        pending_rows,
         has_build,
+        has_cold_keys,
         observing_since,
+        observing_until,
     })
+}
+
+/// Counts pending `trial_pending` rows belonging to `profile` inside `[from, to)` by checking
+/// their partition `events` rows, avoiding cross-profile or cross-restart inflation in the same
+/// hour.
+pub fn waiting_for_build_in_window(
+    store: &super::LogStore,
+    profile: &str,
+    pending_rows: &BTreeMap<String, Vec<i64>>,
+    from: jiff::Timestamp,
+    to: jiff::Timestamp,
+) -> anyhow::Result<i64> {
+    if pending_rows.is_empty() || from >= to {
+        return Ok(0);
+    }
+    let (f, t) = (crate::util::ts(&from), crate::util::ts(&to));
+    let mut n = 0i64;
+    for (hour, _) in store.list()? {
+        if hour < super::partition::hour_start(&from) || hour >= to {
+            continue;
+        }
+        let key = super::partition::hour_key(&hour);
+        let Some(rowids) = pending_rows.get(&key) else {
+            continue;
+        };
+        let Some(p) = store.open(&hour, false)? else {
+            continue;
+        };
+        for chunk in rowids.chunks(500) {
+            let ids_json = serde_json::to_string(chunk)?;
+            n += p.conn.query_row(
+                "SELECT count(*) FROM events
+                 WHERE rowid IN (SELECT value FROM json_each(?1))
+                   AND profile = ?2 AND ts >= ?3 AND ts < ?4",
+                params![ids_json, profile, f, t],
+                |r| r.get::<_, i64>(0),
+            )?;
+        }
+    }
+    Ok(n)
+}
+
+/// True when a journal diff of a profile removes `bundle` from its trial list (or deletes a
+/// profile that carried it).
+fn left_trial(diff: &serde_json::Value, bundle: &str) -> bool {
+    let has = |v: Option<&serde_json::Value>| {
+        v.and_then(serde_json::Value::as_array)
+            .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(bundle)))
+    };
+    [
+        diff.get("trial_bundles"),
+        diff.get("edge").and_then(|e| e.get("trial_bundles")),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|d| has(d.get("before")) && !has(d.get("after")))
+        || diff
+            .get("before")
+            .and_then(|b| {
+                b.get("trial_bundles")
+                    .or_else(|| b.get("edge")?.get("trial_bundles"))
+            })
+            .is_some_and(|t| has(Some(t)) && diff.get("after").is_none_or(serde_json::Value::is_null))
 }
 
 /// True when a journal diff of a profile puts `bundle` on its trial list: `trial_bundles` (at
@@ -287,26 +448,74 @@ fn shown_key(row: &crate::compiler::source::Row) -> String {
     }
 }
 
-/// Checks one record against its profile's trial bundles (current model); `stored` are the
-/// would-blocks an earlier pass stored for it (see the module docs), taken as they are.
+fn edge_trial_in_window(
+    c: &rusqlite::Connection,
+    profile_id: &str,
+    profile: Option<&crate::config::model::ProfileDef>,
+    bundle: &str,
+    rec_ts: jiff::Timestamp,
+    started: &BTreeMap<String, jiff::Timestamp>,
+) -> anyhow::Result<bool> {
+    if let Some(start) = started.get(bundle) {
+        return Ok(profile.is_some_and(|p| p.trial_bundles.iter().any(|b| b == bundle)) && rec_ts >= *start);
+    }
+    let (since, until) = ended_trial_window(c, profile_id, bundle)?;
+    let after_start = since
+        .as_deref()
+        .and_then(|s| s.parse::<jiff::Timestamp>().ok())
+        .is_some_and(|s| rec_ts >= s);
+    let before_stop = until
+        .as_deref()
+        .and_then(|u| u.parse::<jiff::Timestamp>().ok())
+        .is_some_and(|u| rec_ts < u);
+    Ok(after_start && before_stop)
+}
+
+fn collect_trial_bundles_for_record(env: &Env<'_>, r: &Rec) -> anyhow::Result<Vec<String>> {
+    let mut bundles: Vec<String> = Vec::new();
+    let (Some(profile_id), Ok(rec_ts)) = (r.profile.as_deref(), r.ts.parse::<jiff::Timestamp>()) else {
+        return Ok(bundles);
+    };
+    let profile = env.model.profiles.get(profile_id);
+    let needs_active =
+        !r.trials.is_empty() || (!r.trial_only && profile.is_some_and(|p| !p.trial_bundles.is_empty()));
+    let started = if needs_active {
+        active_trial_starts(env.c, profile_id)?
+    } else {
+        BTreeMap::new()
+    };
+    for tm in r.trials.iter().take(MAX_TRIAL_BUNDLES) {
+        if !bundles.contains(&tm.bundle)
+            && edge_trial_in_window(env.c, profile_id, profile, &tm.bundle, rec_ts, &started)?
+        {
+            bundles.push(tm.bundle.clone());
+        }
+    }
+    if !r.trial_only
+        && let Some(profile) = profile
+    {
+        for b in profile.trial_bundles.iter().take(MAX_TRIAL_BUNDLES) {
+            if bundles.len() >= MAX_TRIAL_BUNDLES {
+                break;
+            }
+            if !bundles.contains(b) && started.get(b.as_str()).is_some_and(|start| rec_ts >= *start) {
+                bundles.push(b.clone());
+            }
+        }
+    }
+    Ok(bundles)
+}
+
+/// Checks one record against the trial bundles active for its query: edge-recorded query-time
+/// trial matches (`r.trials`), plus for ordinary records any currently active trial bundle whose
+/// observation period started at or before the query's timestamp (`profile_trials.started_at`).
+/// `stored` are the would-blocks an earlier pass stored for it, taken as they are.
 pub fn check(env: &Env<'_>, r: &Rec, stored: &[WouldBlock]) -> anyhow::Result<TrialOutcome> {
     let mut out = TrialOutcome::default();
     if !eligible(r) {
         return Ok(out);
     }
-    let mut bundles: Vec<String> = r
-        .profile
-        .as_deref()
-        .and_then(|p| env.model.profiles.get(p))
-        .map(|profile| {
-            profile
-                .trial_bundles
-                .iter()
-                .take(MAX_TRIAL_BUNDLES)
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut bundles = collect_trial_bundles_for_record(env, r)?;
     // A stored result stands even when its bundle left the list since (checked once).
     for wb in stored {
         if !bundles.contains(&wb.bundle) {
@@ -352,20 +561,53 @@ pub fn check_bundles(
             out.would_blocks.push(wb.clone());
             continue;
         }
-        let Some(head) = current_head(env.c, bundle)? else {
-            out.pending.push(bundle.clone());
-            continue;
+        let edge_match = r.trials.iter().find(|t| t.bundle == *bundle);
+        let fallback_edge = |em: &picket_api::logs::TrialMatch| WouldBlock {
+            bundle: bundle.clone(),
+            head: em.head.clone(),
+            key: em.key.clone(),
+            stage: stage_str(em.stage).to_string(),
+            matches: Vec::new(),
+            status: Status::Incomplete,
+            stored: false,
         };
-        let at = BundleAt::resolve(
-            env.caches,
-            env.c,
-            env.model,
-            bundle,
-            &picket_api::logs::BundleVersion::Plain(head.clone()),
-        )?;
-        if at.unavailable().is_some() {
-            continue;
-        }
+        let (head, at) = if let Some(em) = edge_match {
+            // Replay strictly against the head the edge actually matched; if that head is no
+            // longer available, preserve the edge-recorded match with incomplete attribution
+            // rather than substituting a newer head's rules.
+            let at = BundleAt::resolve(
+                env.caches,
+                env.c,
+                env.model,
+                bundle,
+                &picket_api::logs::BundleVersion::Plain(em.head.clone()),
+            )?;
+            if at.unavailable().is_some() {
+                out.would_blocks.push(fallback_edge(em));
+                continue;
+            }
+            (em.head.clone(), at)
+        } else {
+            match current_head(env.c, bundle)? {
+                Some(head) => {
+                    let at = BundleAt::resolve(
+                        env.caches,
+                        env.c,
+                        env.model,
+                        bundle,
+                        &picket_api::logs::BundleVersion::Plain(head.clone()),
+                    )?;
+                    if at.unavailable().is_some() {
+                        continue;
+                    }
+                    (head, at)
+                }
+                None => {
+                    out.pending.push(bundle.clone());
+                    continue;
+                }
+            }
+        };
         let mut first: Option<(usize, String, Stage)> = None;
         let mut matches = Vec::new();
         let mut partial = false;
@@ -439,6 +681,17 @@ pub fn check_bundles(
                 } else {
                     Status::Complete
                 },
+                stored: false,
+            });
+        } else if let Some(em) = edge_match {
+            matches.dedup_by(|a, b| a.entry == b.entry && a.value == b.value);
+            out.would_blocks.push(WouldBlock {
+                bundle: bundle.clone(),
+                head: em.head.clone(),
+                key: em.key.clone(),
+                stage: stage_str(em.stage).to_string(),
+                matches,
+                status: Status::Incomplete,
                 stored: false,
             });
         }

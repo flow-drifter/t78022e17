@@ -7,7 +7,7 @@
 //!   `lookup_providers`, `trial_bundles`).
 //! - **Code defaults**: `ProfileDef`'s defaults for every other field: `ttl`, `block_response`,
 //!   `response_checks`, `query_log`, `temporary_allows`, `before_answer_budget_ms`,
-//!   `private_reverse`, `traffic_alerts`, `browser_list`.
+//!   `private_reverse`, `traffic_alerts`.
 //! - **Leaves**: `block_response` (its `type` decides whether `ipv4` and `ipv6` apply) and `ttl`
 //!   (`min` and `max` are one range), each set or inherited whole. One set with some of its
 //!   fields is stored whole, the others as `ProfileDef` reads them, so a read of the profile and

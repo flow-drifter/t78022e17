@@ -113,7 +113,10 @@ impl Filter {
     fn takes(&self, r: &Rec) -> bool {
         r.is_open()
             && self.rule_type.is_none_or(|t| r.rule_type == t)
-            && self.text.as_ref().is_none_or(|t| contains_nocase(&r.raw, t))
+            && self
+                .text
+                .as_ref()
+                .is_none_or(|t| picket_rules::detect::matches_literal_or_defanged(&r.raw, t))
     }
 
     /// The sections that can hold an entry the filter takes.
@@ -124,13 +127,6 @@ impl Filter {
             None => &Sect::ALL,
         }
     }
-}
-
-/// True when `hay` contains `needle`, ASCII letters compared without case (as the `LIKE` the
-/// entry list was filtered with compared them).
-fn contains_nocase(hay: &str, needle: &str) -> bool {
-    let (h, n) = (hay.as_bytes(), needle.as_bytes());
-    n.is_empty() || h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
 /// Where a filtered list stopped: the section and the place of its last entry.

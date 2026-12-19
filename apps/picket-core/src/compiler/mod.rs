@@ -233,7 +233,7 @@ pub struct Compiler {
     step_rows: Mutex<Option<usize>>,
     /// Cap on `Phase::Keys`'s ancestor cache, when not the default (tests of cache clear parity).
     ancestor_cache_cap: Mutex<Option<usize>>,
-    /// The last `safety_check_against` / profile pairing digest seen ([`warn::pairing_digest`]).
+    /// The last global safety-check / profile pairing digest seen ([`warn::pairing_digest`]).
     pairing: Mutex<Option<String>>,
     /// Per bundle: the digest of its pattern rules and the reference's admission of them, so a
     /// build whose patterns didn't change skips building every regex to cost it.
@@ -947,7 +947,8 @@ fn spawn_config_watch(
             if let Err(e) = derive_pending(&cx, "definition change").await {
                 tracing::warn!(error = %format!("{e:#}"), "cannot check bundles after a configuration change");
             }
-            // A changed safety_check_against or allow/block pairing re-checks every warning (bundles.md §3).
+            // A changed safety-check setting, feed category/unassigned state, or allow/block pairing
+            // re-checks affected warnings.
             if let Ok(model) = cx.config.model().await {
                 let d = warn::pairing_digest(&model);
                 let changed = cx
@@ -1056,6 +1057,21 @@ fn spawn_daily(
     });
 }
 
+/// Deduplicated compiled totals for a bundle across DNS keys, patterns, IP runs, browser rules,
+/// and original Suricata signatures.
+#[derive(Clone, Debug, Default, serde::Serialize, schemars::JsonSchema)]
+pub struct CompiledTotals {
+    pub dns_keys: u64,
+    pub hot_keys: u64,
+    pub cold_keys: u64,
+    pub wildcard_patterns: u64,
+    pub regex_patterns: u64,
+    pub rich_rules: u64,
+    pub ip_runs: u64,
+    pub browser_rules: u64,
+    pub suricata_signatures: u64,
+}
+
 /// What the UI shows for one bundle.
 #[derive(Clone, Debug, serde::Serialize, schemars::JsonSchema)]
 pub struct BundleStatus {
@@ -1084,6 +1100,9 @@ pub struct BundleStatus {
     pub behind_feeds: Vec<String>,
     /// The last build's counts and sizes.
     pub stats: Option<serde_json::Value>,
+    /// Deduplicated compiled totals for this bundle across DNS keys, patterns, IP runs, browser
+    /// rules, and original Suricata signatures.
+    pub compiled_totals: CompiledTotals,
     /// What a failed build leaves (with `status` `failed`: what the last one left): `version`, a
     /// built head is retained; `build`, an earlier build without an edge version; `none`, no
     /// build has succeeded yet. Core keeps no publication history, so `version` does not say
@@ -1100,6 +1119,10 @@ pub struct BundleStatus {
     pub suricata_rules_file: Option<String>,
     /// Counts and SID block metadata of the last generated Suricata ruleset archive, when built.
     pub suricata_rules_stats: Option<crate::lists::suricata::SuricataStats>,
+    /// Build state (`pending`, `building`, `ready`, `failed`) and revision of the generated
+    /// Suricata ruleset archive, when `suricata_rules` is enabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suricata_rules_state: Option<crate::lists::suricata_coverage::SuricataBuildState>,
     /// Open guardrail and build alerts of the bundle.
     pub open_alerts: i64,
 }
@@ -1110,14 +1133,61 @@ pub async fn statuses(cx: &BuildCx) -> anyhow::Result<Vec<BundleStatus>> {
     // Which builds run or wait is taken before the rows are read: a build that is not busy here
     // has its outcome in them.
     let busy = cx.compiler.busy_bundles();
-    let (rows, suricata_stats) = cx
+    let suricata_q = cx.heavy.queue_view(Some("suricata_list"));
+    let mut suricata_building: std::collections::HashSet<String> =
+        suricata_q.waiting.into_iter().map(|j| j.target).collect();
+    if let Some(active) = suricata_q.running {
+        suricata_building.insert(active.target);
+    }
+    let model_for_states = model.clone();
+    let (rows, suricata_stats, suricata_states, sig_counts, bundle_sig_counts, browser_counts) = cx
         .db
-        .read(|c| {
+        .read(move |c| {
             let live = store::incarnations(c)?;
             let mut rows = store::build_rows(c)?;
             rows.retain(|b, r| live.get(b) == Some(&r.incarnation));
             let suricata_stats = crate::lists::suricata::stats_by_bundle(c)?;
-            Ok::<_, anyhow::Error>((rows, suricata_stats))
+            let suricata_states =
+                crate::lists::suricata_coverage::states_by_bundle(c, &model_for_states, &suricata_building)?;
+            let sig_counts = crate::feeds::suricata_sigs::active_counts_by_feed(c)?;
+            let mut bundle_sig_counts: HashMap<String, u64> = HashMap::new();
+            for d in model_for_states.bundles.values() {
+                let sig_feeds = crate::lists::rules::rules_feeds(d, &model_for_states);
+                let populated: Vec<&str> = sig_feeds
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|f| sig_counts.get(*f).copied().unwrap_or(0) > 0)
+                    .collect();
+                let count = match populated.as_slice() {
+                    [] => 0,
+                    [single] => sig_counts.get(*single).copied().unwrap_or(0),
+                    many => crate::feeds::suricata_sigs::distinct_count_for_feeds(c, many)?,
+                };
+                if count > 0 {
+                    bundle_sig_counts.insert(d.id.clone(), count);
+                }
+            }
+            let mut st_bl =
+                c.prepare("SELECT target, stats_json FROM browser_lists WHERE kind = 'bundle'")?;
+            let browser_counts: HashMap<String, u64> = st_bl
+                .query_map([], |r| {
+                    let target: String = r.get(0)?;
+                    let sj: Option<String> = r.get(1)?;
+                    let rules = sj
+                        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                        .and_then(|v| v.get("rules").and_then(serde_json::Value::as_u64))
+                        .unwrap_or(0);
+                    Ok((target, rules))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok::<_, anyhow::Error>((
+                rows,
+                suricata_stats,
+                suricata_states,
+                sig_counts,
+                bundle_sig_counts,
+                browser_counts,
+            ))
         })
         .await?;
     let open: BTreeMap<String, i64> = cx
@@ -1141,6 +1211,29 @@ pub async fn statuses(cx: &BuildCx) -> anyhow::Result<Vec<BundleStatus>> {
             let changed = spec::snapshot(&cx.entries, &s).changed_runs;
             let feed_runs = r.map(|r| r.feed_runs.clone()).unwrap_or_default();
             let behind_feeds = spec::behind_feeds(&feed_runs, &changed);
+            let stats = r.and_then(|r| r.stats.clone());
+            let stat_u64 = |k: &str| {
+                stats
+                    .as_ref()
+                    .and_then(|v| v.get(k))
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0)
+            };
+            let hot_keys = stat_u64("hot_keys");
+            let cold_keys = stat_u64("cold_keys");
+            let regex_patterns = stat_u64("regex_patterns");
+            let wildcard_patterns = stat_u64("wildcard_patterns");
+            let compiled_totals = CompiledTotals {
+                dns_keys: hot_keys.saturating_add(cold_keys),
+                hot_keys,
+                cold_keys,
+                wildcard_patterns,
+                regex_patterns,
+                rich_rules: stat_u64("rich_rules"),
+                ip_runs: stat_u64("ip_runs"),
+                browser_rules: browser_counts.get(&d.id).copied().unwrap_or(0),
+                suricata_signatures: bundle_sig_counts.get(&d.id).copied().unwrap_or(0),
+            };
             BundleStatus {
                 bundle: d.id.clone(),
                 purpose: d.purpose.as_str().into(),
@@ -1153,13 +1246,17 @@ pub async fn statuses(cx: &BuildCx) -> anyhow::Result<Vec<BundleStatus>> {
                 built_at: r.and_then(|r| r.built_at.clone()),
                 feed_runs,
                 behind_feeds,
-                stats: r.and_then(|r| r.stats.clone()),
+                stats,
+                compiled_totals,
                 previous: r.map_or(store::Previous::None, store::BuildRow::previous),
                 browser_list: s.has_browser_list().then(|| format!("/lists/{}.txt", d.id)),
-                rules_file: crate::lists::rules::url_path(d, &model),
+                rules_file: crate::lists::rules::url_path(d, &model, &sig_counts),
                 suricata_rules_file: crate::lists::suricata::url_path(d),
                 suricata_rules_stats: crate::lists::suricata::enabled(d)
                     .then(|| suricata_stats.get(&d.id).cloned())
+                    .flatten(),
+                suricata_rules_state: crate::lists::suricata::enabled(d)
+                    .then(|| suricata_states.get(&d.id).cloned())
                     .flatten(),
                 open_alerts: open.get(&d.id).copied().unwrap_or(0),
             }

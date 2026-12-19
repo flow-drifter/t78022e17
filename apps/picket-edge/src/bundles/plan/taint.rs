@@ -176,6 +176,9 @@ pub fn roles(c: &EdgeConfig, bundle: &str) -> BTreeSet<Role> {
             }
         }
     }
+    if c.trials.values().any(|v| has(v)) {
+        out.insert(Role::Block);
+    }
     for p in c.lookup_providers.values() {
         if has(&p.settings.scope.include_bundles) {
             out.insert(Role::Include);
@@ -230,10 +233,11 @@ fn differing(a: &Map<String, Value>, b: &Map<String, Value>) -> Vec<String> {
 /// `upstream_groups` and `forward_zones` (rule 3). `listeners` count without their `limits`, and
 /// `limits` without `client_qps` and `client_inflight`. A field this list doesn't name taints.
 pub fn global_changes(old: &EdgeConfig, new: &EdgeConfig) -> Vec<String> {
-    const SKIP: [&str; 12] = [
+    const SKIP: [&str; 13] = [
         "edge",
         "logging",
         "checks",
+        "trials",
         "memory",
         "firewall",
         "unifi",

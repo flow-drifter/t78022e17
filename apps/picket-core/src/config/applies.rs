@@ -33,6 +33,8 @@ pub struct FormatInfo {
     pub line_format: bool,
     /// Its entries are reference data only (a reference bundle's), never a block.
     pub reference_only: bool,
+    /// Whether this format carries original Suricata signatures for `/lists/<bundle>.rules`.
+    pub original_signatures: bool,
 }
 
 /// Every format (module docs).
@@ -66,6 +68,7 @@ pub fn format_info(format: FeedFormat) -> FormatInfo {
             .collect(),
         line_format: format != FeedFormat::MispWarninglist,
         reference_only: format == FeedFormat::MispWarninglist,
+        original_signatures: format == FeedFormat::Suricata,
     }
 }
 
@@ -126,6 +129,14 @@ pub fn feed(f: &FeedDef) -> BTreeMap<String, Applies> {
             },
         );
     }
+    out.insert(
+        "modes.suricata".into(),
+        if info.original_signatures {
+            yes()
+        } else {
+            no(format!("A {name} list holds no Suricata signatures"))
+        },
+    );
     let policy = |option: &str, governs: RuleType, what: &str| {
         if !info.policy_options.iter().any(|o| o == option) {
             no(format!("A {name} list holds no {what}"))

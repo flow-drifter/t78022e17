@@ -10,11 +10,13 @@
 //!   ([`crate::edges::effects`]). Adding a provider's first `before_answer` attachment makes
 //!   the publisher build its verdict set. Removing its last such attachment retires the set.
 
+use std::collections::BTreeSet;
+
 use anyhow::Result;
-use rusqlite::Transaction;
+use rusqlite::{Transaction, params};
 use serde_json::Value;
 
-use super::{Cascade, Decode, Handler, object, unresolved};
+use super::{Cascade, Decode, Handler, SetOff, object, unresolved};
 use crate::config::model::{EntityKind, Model, ProfileDef};
 use crate::config::profile_live;
 use crate::config::store::write_profile;
@@ -81,14 +83,40 @@ impl Handler for Profile {
         _before: &Model,
         after: &Model,
         id: &str,
-        _set_off: &mut Vec<super::SetOff>,
+        _set_off: &mut Vec<SetOff>,
     ) -> Result<()> {
         Self::write(tx, after, id)?;
         crate::edges::grants::recheck_pending_in(tx, after, now)?;
+        let active: BTreeSet<&str> = after.profiles[id]
+            .trial_bundles
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let existing: Vec<String> = {
+            let mut st = tx.prepare("SELECT bundle_id FROM profile_trials WHERE profile_id = ?1")?;
+            st.query_map([id], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        for b in existing {
+            if !active.contains(b.as_str()) {
+                tx.execute(
+                    "DELETE FROM profile_trials WHERE profile_id = ?1 AND bundle_id = ?2",
+                    params![id, b],
+                )?;
+            }
+        }
+        let started_at = crate::util::ts(&now);
+        for b in active {
+            tx.execute(
+                "INSERT OR IGNORE INTO profile_trials(profile_id, bundle_id, started_at) VALUES (?1, ?2, ?3)",
+                params![id, b, started_at],
+            )?;
+        }
         Ok(())
     }
 
     fn delete_rows(tx: &Transaction<'_>, _now: jiff::Timestamp, id: &str) -> Result<()> {
+        tx.execute("DELETE FROM profile_trials WHERE profile_id = ?1", [id])?;
         tx.execute("DELETE FROM profiles WHERE id = ?1", [id])?;
         crate::unifi::store::expire_unwanted_writes(tx)?;
         Ok(())

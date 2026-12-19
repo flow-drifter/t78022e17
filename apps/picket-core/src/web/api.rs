@@ -274,14 +274,6 @@ impl BundleSaveQuery {
     }
 }
 
-/// `PUT feed-providers/{id}`'s query string (feeds.md §1: asked first, then deleted).
-#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
-pub struct FeedProviderSaveQuery {
-    /// Confirms deleting the feeds this edit stops selecting (a change to files or exclude);
-    /// without it such a save is refused with 409 naming them.
-    pub delete_unselected: Option<bool>,
-}
-
 fn affects_crosscheck_independence(kind: EntityKind) -> bool {
     matches!(
         kind,
@@ -296,7 +288,6 @@ async fn reconcile_crosscheck_if_needed(state: &SharedState, kind: EntityKind) {
         tracing::warn!(error = %format!("{e:#}"), "reconciling crosscheck_paused alert failed");
     }
 }
-
 async fn create_entity(
     state: SharedState,
     kind: EntityKind,
@@ -486,23 +477,6 @@ fn entity_routes(r: EntityRoute) -> Routes {
                   ApiJson(body): ApiJson<Value>| async move {
                 let opts = q.opts()?;
                 update_entity(s, kind, actor(peer), id, opts, body).await
-            },
-        ),
-        EntityKind::FeedProvider => routes.route(
-            put.query::<FeedProviderSaveQuery>().err(
-                "409",
-                "`conflict`: the edit stops selecting feeds (the message names them) and delete_unselected wasn't true. Nothing changed.",
-            ),
-            move |State(s): State<SharedState>,
-                  peer: Option<axum::Extension<PeerAddr>>,
-                  ApiPath(id): ApiPath<String>,
-                  ApiQuery(q): ApiQuery<FeedProviderSaveQuery>,
-                  ApiJson(body): ApiJson<Value>| {
-                let opts = crate::config::SaveOpts {
-                    delete_unselected: q.delete_unselected.unwrap_or(false),
-                    ..Default::default()
-                };
-                update_entity(s, kind, actor(peer), id, opts, body)
             },
         ),
         _ => routes.route(

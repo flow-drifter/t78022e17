@@ -4,7 +4,7 @@
 //!
 //! Shapes follow the edge's types where the edge consumes them (`picket_api::edge_config`), plus
 //! the core-only fields: a profile's `trial_bundles`, `traffic_alerts.feed_categories`, `traffic_alerts.lookup_providers`,
-//! `browser_list`; an upstream's `operator`; a lookup provider's `category`, `cache_generation`,
+//! A profile's `trial_bundles`, `traffic_alerts`; an upstream's `operator`; a lookup provider's `category`, `cache_generation`,
 //! `preset`; an edge's budgets.
 
 use std::collections::BTreeMap;
@@ -151,13 +151,6 @@ pub struct PendingEdge {
 // ---------------------------------------------------------------------------------------------
 // Profiles
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(default)]
-pub struct BrowserList {
-    /// Publish this profile's pruned and full browser lists.
-    pub enabled: bool,
-}
-
 /// The colour a profile is shown in wherever it is named. None is a colour a state is shown in
 /// (green, amber, red, blue, purple), so a profile never reads as working or failed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -194,7 +187,6 @@ pub struct ProfileDef {
     pub trial_bundles: Vec<String>,
     /// Traffic alert rules include blocked queries and answered requests found bad later.
     pub traffic_alerts: TrafficAlerts,
-    pub browser_list: BrowserList,
     /// What it stores (#71, `config::profile_live`): the behaviour the admin set, without what it
     /// inherits. Not part of the entity's JSON (`GET profiles/{id}/resolved` serves it).
     #[serde(skip)]
@@ -1011,6 +1003,10 @@ pub struct Modes {
     pub dns: ModeSpec,
     pub ip: ModeSpec,
     pub browser: ModeSpec,
+    /// Original Suricata signatures kept for `/lists/<bundle>.rules` (`suricata` feeds only).
+    /// Defaults to `replace`; `drop` (ignore) omits original signatures while still keeping
+    /// extracted DNS and IP entries according to `dns` and `ip`.
+    pub suricata: ModeSpec,
 }
 
 impl Default for Modes {
@@ -1022,6 +1018,7 @@ impl Default for Modes {
                 mode: Mode::Drop,
                 expire_after: None,
             },
+            suricata: ModeSpec::default(),
         }
     }
 }
@@ -1064,7 +1061,7 @@ impl Default for UpdateGates {
 /// feeds module's.
 ///
 /// Read, it is the effective definition. Saved (`POST`, `PUT`), the body is its intent (#70,
-/// `config::feed_live`): its own fields (`id`, `name`, `category`, `safety_check_against`,
+/// `config::feed_live`): its own fields (`id`, `name`, `category`,
 /// `enabled`, `format`; `provider` and `file` are read-only) and only the parsing settings and
 /// update gates set on it (`format_options`, `rule_policy`, `modes`, `update_gates`, key by
 /// key; each rule type's `modes` entry is replaced whole). What it leaves out inherits the
@@ -1076,9 +1073,6 @@ pub struct FeedDef {
     pub id: String,
     pub name: String,
     pub category: Category,
-    /// Warn bundles to check this feed's entries against where it blocks; null = `["warn-common"]`
-    /// for a `security` feed and `[]` otherwise.
-    pub safety_check_against: Option<Vec<String>>,
     pub enabled: bool,
     /// Its feed provider, set when the provider adds the feed and never
     /// changed (read-only); null for a manual feed.
@@ -1106,7 +1100,6 @@ impl Default for FeedDef {
             id: String::new(),
             name: String::new(),
             category: Category::Mixed,
-            safety_check_against: None,
             enabled: true,
             provider: None,
             file: None,
@@ -1122,18 +1115,9 @@ impl Default for FeedDef {
 }
 
 impl FeedDef {
-    /// A manual feed: no provider, its file stored on core (feeds.md §1 "Manual feeds").
+    /// A manual feed: no provider, its file stored on core.
     pub fn is_manual(&self) -> bool {
         self.provider.is_none()
-    }
-
-    /// `safety_check_against` with its category default applied.
-    pub fn effective_safety_check_against(&self) -> Vec<String> {
-        match &self.safety_check_against {
-            Some(w) => w.clone(),
-            None if self.category == Category::Security => vec!["warn-common".into()],
-            None => vec![],
-        }
     }
 }
 
@@ -1599,7 +1583,7 @@ mod tests {
             r#"{"id": "x-a", "name": "X", "provider": "x", "file": "a.txt", "category": "security"}"#,
         )
         .unwrap();
-        assert_eq!(f.effective_safety_check_against(), vec!["warn-common"]);
+        assert_eq!(f.category, Category::Security);
         assert_eq!(f.modes.browser.mode, Mode::Drop);
         assert!(!f.is_manual());
         let m: FeedDef = serde_json::from_str(r#"{"id": "m", "name": "M"}"#).unwrap();

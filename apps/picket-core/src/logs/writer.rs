@@ -93,6 +93,8 @@ pub struct EventRow {
     pub refusal: Option<String>,
     pub device_key: Option<String>,
     pub link: Option<i64>,
+    pub trial_only: bool,
+    pub trials_json: Option<String>,
     /// Only the transition replay takes it (decision record 0043): it goes to
     /// [`super::partition::TRANSITION_ONLY`], not `events`.
     pub transition_only: bool,
@@ -670,6 +672,7 @@ fn insert_row(
     let do_ = row.client_do as i64;
     let missing = answer_missing as i64;
     let temp_allowed = row.temp_allowed as i64;
+    let trial_only = row.trial_only as i64;
     let values: Vec<(&str, &dyn ToSql)> = vec![
         ("edge_id", &row.edge_id),
         ("boot", &row.boot),
@@ -720,6 +723,8 @@ fn insert_row(
         ("refusal", &row.refusal),
         ("device_key", &row.device_key),
         ("link", &row.link),
+        ("trial_only", &trial_only),
+        ("trials_json", &row.trials_json),
     ];
     p.insert("events", &values, false)?;
     Ok(RowOutcome::Inserted {

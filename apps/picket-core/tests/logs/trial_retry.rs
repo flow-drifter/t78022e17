@@ -8,10 +8,10 @@ use serde_json::Value;
 
 /// A setup whose profile p1 trials `trial-new` (feed f-new), which has no head yet
 /// ([`Setup::without_head`]).
-async fn trial_new_setup() -> Setup {
+async fn trial_new_setup(time: &picket_core::clock::ManualTime) -> Setup {
     use common::bundles::{manual_feed, put_entity};
     use serde_json::json;
-    let s = Setup::new(None).await;
+    let s = Setup::new_at(None, time).await;
     manual_feed(&s.c, "f-new", json!({"category": "security"})).await;
     put_entity(
         &s.c,
@@ -45,9 +45,15 @@ async fn give_trial_new_a_head(s: &Setup) {
 /// waiting rows for a later round.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_trial_retry_isolates_an_hour_that_cannot_be_opened() {
-    let s = trial_new_setup().await;
-    let early = Timestamp::now() - jiff::SignedDuration::from_hours(3);
-    let late = Timestamp::now() - jiff::SignedDuration::from_hours(2);
+    // Anchor 10 minutes before the current hour boundary so `early` and `late` sit in two
+    // distinct hour partitions while keeping wall-clock advance well within the UI session TTL.
+    let hour = picket_core::logs::partition::hour_start(&Timestamp::now());
+    let base = hour - jiff::SignedDuration::from_mins(10);
+    let time = picket_core::clock::ManualTime::starting_at(base);
+    let s = trial_new_setup(&time).await;
+    let early = base + jiff::SignedDuration::from_mins(2);
+    let late = hour + jiff::SignedDuration::from_mins(2);
+    time.advance(std::time::Duration::from_secs(15 * 60));
     s.post(vec![
         s.q("b-v4h", 1, early, "new.example", "allow", Value::Null),
         s.q("b-v4h", 2, late, "new.example", "allow", Value::Null),
@@ -102,8 +108,11 @@ async fn a_trial_retry_isolates_an_hour_that_cannot_be_opened() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_trial_retry_isolates_a_record_whose_check_keeps_failing() {
     use picket_core::logs::analysis::MAX_ATTEMPTS;
-    let s = trial_new_setup().await;
-    let at = Timestamp::now() - jiff::SignedDuration::from_mins(30);
+    let base = Timestamp::now() - jiff::SignedDuration::from_hours(1);
+    let time = picket_core::clock::ManualTime::starting_at(base);
+    let s = trial_new_setup(&time).await;
+    let at = base + jiff::SignedDuration::from_mins(30);
+    time.advance(std::time::Duration::from_secs(3600));
     s.post(vec![
         s.q("b-v4r", 1, at, "bad.new.example", "allow", Value::Null),
         s.q("b-v4r", 2, at, "new.example", "allow", Value::Null),

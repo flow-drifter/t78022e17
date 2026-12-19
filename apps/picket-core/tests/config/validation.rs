@@ -409,31 +409,47 @@ fn the_edges_name_and_ports() {
 }
 
 #[test]
-fn safety_check_against_names_only_warn_bundles_in_either_order() {
+fn safety_checks_settings_name_only_reference_bundles_and_protect_them() {
     let mut c = Cfg::new();
+    // Default global category safety checks: security -> warn-common, privacy/mixed -> [].
+    let m = store::load_model(&c.conn).unwrap();
+    assert_eq!(m.settings.safety_checks.security, vec!["warn-common"]);
+    assert!(m.settings.safety_checks.privacy.is_empty());
+    assert!(m.settings.safety_checks.mixed.is_empty());
+
+    // Selecting a non-reference bundle is refused.
     refused(
-        c.create(
-            EntityKind::Feed,
-            json!({"id": "f", "name": "f", "safety_check_against": ["block-common"]}),
-        ),
-        "safety_check_against_not_warn",
+        c.settings(json!({"safety_checks": {"privacy": ["block-common"]}})),
+        "safety_check_not_reference",
     );
-    // The default for a security feed is warn-common.
-    c.ok(
-        EntityKind::Feed,
-        json!({"id": "tif", "name": "t", "category": "security"}),
+    // Selecting an unknown bundle is refused.
+    refused(
+        c.settings(json!({"safety_checks": {"mixed": ["no-such-bundle"]}})),
+        "unknown_bundle",
     );
     c.ok(EntityKind::Feed, feed("w2"));
     c.ok(EntityKind::Bundle, bundle("my-warn", "reference", "w2"));
-    c.ok(
-        EntityKind::Feed,
-        json!({"id": "f", "name": "f", "safety_check_against": ["my-warn"]}),
-    );
-    // The bundle stops being a warn bundle: refused.
+    c.settings(json!({"safety_checks": {"privacy": ["my-warn"]}}))
+        .unwrap();
+    // A selected reference bundle cannot stop being a reference bundle or be deleted.
     refused(
         c.update(EntityKind::Bundle, "my-warn", bundle("my-warn", "block", "w2")),
-        "safety_check_against_not_warn",
+        "safety_check_not_reference",
     );
+    refused(
+        c.apply(EntityKind::Bundle, Op::Delete("my-warn".into())),
+        "unknown_bundle",
+    );
+    assert!(
+        picket_core::config::refs::of(&c.model(), EntityKind::Bundle, "my-warn")
+            .used_by
+            .iter()
+            .any(|r| r.kind == EntityKind::Settings && r.role == "safety_check"),
+        "settings reference must be tracked"
+    );
+    // Clearing it from settings lets it be deleted.
+    c.settings(json!({"safety_checks": {"privacy": []}})).unwrap();
+    c.apply(EntityKind::Bundle, Op::Delete("my-warn".into())).unwrap();
 }
 
 #[test]
@@ -534,11 +550,18 @@ fn ids_bundles_never_block_or_allow() {
     lp["scope"] = json!({"include_bundles": ["ids-common"], "exclude_bundles": []});
     refused(c.create(EntityKind::LookupProvider, lp), "scope_ids");
     c.ok(EntityKind::Feed, feed("f"));
+    let mut fs = feed("fs");
+    fs["format"] = json!("suricata");
+    c.ok(EntityKind::Feed, fs);
+    refused(
+        c.update(EntityKind::Bundle, "ids-common", bundle("ids-common", "ids", "f")),
+        "incompatible_format",
+    );
     refused(
         c.update(
             EntityKind::Bundle,
             "ids-common",
-            json!({"id": "ids-common", "name": "i", "purpose": "ids", "feeds": [{"feed": "f", "tier": "cold"}]}),
+            json!({"id": "ids-common", "name": "i", "purpose": "ids", "feeds": [{"feed": "fs", "tier": "cold"}]}),
         ),
         "tier_not_block",
     );
@@ -546,12 +569,16 @@ fn ids_bundles_never_block_or_allow() {
         c.update(
             EntityKind::Bundle,
             "ids-common",
-            bundle("ids-common", "block", "f"),
+            bundle("ids-common", "block", "fs"),
         ),
         "system_action",
     );
-    c.update(EntityKind::Bundle, "ids-common", bundle("ids-common", "ids", "f"))
-        .unwrap();
+    c.update(
+        EntityKind::Bundle,
+        "ids-common",
+        bundle("ids-common", "ids", "fs"),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -1702,30 +1729,16 @@ fn feed_provider_rules() {
     let m = store::load_model(&c.conn).unwrap();
     assert_eq!(m.feed_providers["lists"].exclude, vec!["y.txt"]);
     assert!(!m.feeds.contains_key("lists-y"));
-    // An edit that stops selecting feeds asks first (409), then deletes them.
+    // Pattern edits are prospective: existing feeds stay intact until removed explicitly.
     let mut h2 = serde_json::to_value(&m.feed_providers["lists"]).unwrap();
     h2["files"] = json!([{"match": "y.txt", "feed": {"format": "hosts"}}]);
-    let r = c.update(EntityKind::FeedProvider, "lists", h2.clone());
-    assert!(
-        matches!(r, Err(CoreError::Conflict(ref m)) if m.contains("lists-x")),
-        "{r:?}"
-    );
-    let out = store::with_tx(&mut c.conn, |tx| {
-        store::apply_with(
-            tx,
-            jiff::Timestamp::now(),
-            EntityKind::FeedProvider,
-            Op::Update("lists".into(), h2.clone()),
-            &Actor::cli(),
-            store::SaveOpts {
-                delete_unselected: true,
-                ..Default::default()
-            },
-        )
-    })
-    .unwrap();
-    assert_eq!(out.feeds_deleted, vec!["lists-x"]);
+    let out = c.update(EntityKind::FeedProvider, "lists", h2.clone()).unwrap();
     assert!(out.feeds_added.is_empty(), "y.txt is still excluded");
+    let m2 = store::load_model(&c.conn).unwrap();
+    assert!(
+        m2.feeds.contains_key("lists-x"),
+        "existing feed is preserved when patterns change"
+    );
     // Overlapping providers save with a warning naming the other: http providers of one URL (as
     // matched: scheme and host lowercase); a URL is no folder, so another under it is none.
     let out = c

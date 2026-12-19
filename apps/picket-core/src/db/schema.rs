@@ -190,9 +190,16 @@ pub struct Schema {
 /// Version 72: `alerts.resolved_at` timestamps alert resolution for long-term retention (#996);
 /// `secrets.display_name` stores an optional human-readable label for local secrets separate
 /// from the `${secret:name}` reference key (#996).
+/// Version 73: original Suricata signatures (`feed_suricata_signatures`, `feed_runs` signature
+/// counts), atomic generated Suricata coverage details and build state (`suricata_coverage`,
+/// `suricata_build_state`), active match-kind counts on `feed_store`, provider file format
+/// detection/confirmation (`feed_provider_file_formats`, `feed_state.confirmed_format`),
+/// long-retention feed daily summaries (`feed_daily_summaries`), global category safety checks
+/// (removing `feeds.safety_check_against_json`), and durable trial start timestamps
+/// (`profile_trials`) (#1001–#1003).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 72,
+    version: 73,
     sql: CORE_SQL,
 };
 
@@ -631,6 +638,16 @@ CREATE TABLE profiles (
     intent_json TEXT
 ) STRICT;
 
+-- Durable trial observation start timestamps per (profile, bundle), independent of
+-- `config_changes` retention, so observation start never ages out and pre-trial queries
+-- are never matched retroactively.
+CREATE TABLE profile_trials (
+    profile_id TEXT NOT NULL,
+    bundle_id TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    PRIMARY KEY (profile_id, bundle_id)
+) STRICT;
+
 CREATE TABLE upstreams (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -745,7 +762,6 @@ CREATE TABLE feeds (
     modes_json TEXT NOT NULL,
     rule_policy_json TEXT NOT NULL,
     update_gates_json TEXT NOT NULL,
-    safety_check_against_json TEXT,
     -- What the feed sets of its parsing settings and update gates (#70, config::feed_live);
     -- the typed columns hold the effective definition.
     intent_json TEXT
@@ -884,7 +900,11 @@ CREATE TABLE feed_runs (
     id_count INTEGER,
     -- How a held or rejected run was resolved, or how a run moved here from one was applied
     -- (#126): `{how, by, run, gate, at}` (feeds::store::Resolution).
-    resolution_json TEXT
+    resolution_json TEXT,
+    -- Original Suricata signature counts for this run, kept distinct from extracted DNS/IP totals.
+    sig_added INTEGER NOT NULL DEFAULT 0,
+    sig_removed INTEGER NOT NULL DEFAULT 0,
+    sig_total INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 CREATE INDEX feed_runs_feed ON feed_runs(feed_id, id);
 
@@ -915,6 +935,17 @@ CREATE TABLE feed_store (
     closed_run INTEGER,
     open_entries INTEGER NOT NULL DEFAULT 0,
     open_by_type TEXT NOT NULL DEFAULT '{}',
+    dns_exact INTEGER NOT NULL DEFAULT 0,
+    dns_subdomains INTEGER NOT NULL DEFAULT 0,
+    dns_pattern INTEGER NOT NULL DEFAULT 0,
+    dns_regex INTEGER NOT NULL DEFAULT 0,
+    dns_rewrite INTEGER NOT NULL DEFAULT 0,
+    dns_exception INTEGER NOT NULL DEFAULT 0,
+    ip_literal INTEGER NOT NULL DEFAULT 0,
+    ip_range INTEGER NOT NULL DEFAULT 0,
+    browser_network INTEGER NOT NULL DEFAULT 0,
+    browser_cosmetic INTEGER NOT NULL DEFAULT 0,
+    browser_other INTEGER NOT NULL DEFAULT 0,
     listed_json TEXT NOT NULL DEFAULT '{}',
     dropped_min_json TEXT NOT NULL DEFAULT '{}',
     damaged TEXT
@@ -987,8 +1018,43 @@ CREATE TABLE feed_state (
     -- selected file, and the last review (`keep`, `disable`, `add_to_bundle`) and when.
     discovered_at TEXT,
     reviewed_at TEXT,
-    review_action TEXT
+    review_action TEXT,
+    -- Persisted format confirmed for this feed; later downloads incompatible with it are rejected.
+    confirmed_format TEXT,
+    -- Cached active count and deterministic BLAKE3 digest of original Suricata signatures.
+    sig_count INTEGER NOT NULL DEFAULT 0,
+    sig_digest TEXT
 ) STRICT;
+
+-- Content-based format detection and persisted operator confirmation per provider file.
+CREATE TABLE feed_provider_file_formats (
+    provider_id TEXT NOT NULL,
+    file TEXT NOT NULL,
+    detected_format TEXT,
+    outcome TEXT NOT NULL DEFAULT 'unknown',
+    candidates_json TEXT NOT NULL DEFAULT '[]',
+    confirmed_format TEXT,
+    probed_at TEXT,
+    PRIMARY KEY (provider_id, file)
+) STRICT;
+
+-- Daily feed update summaries retained on the long window (retention.long_term),
+-- independent of detailed feed_runs retention.
+CREATE TABLE feed_daily_summaries (
+    feed_id TEXT NOT NULL,
+    day TEXT NOT NULL,
+    added INTEGER NOT NULL DEFAULT 0,
+    removed INTEGER NOT NULL DEFAULT 0,
+    active_total INTEGER NOT NULL DEFAULT 0,
+    active_signatures INTEGER NOT NULL DEFAULT 0,
+    applied_runs INTEGER NOT NULL DEFAULT 0,
+    held_runs INTEGER NOT NULL DEFAULT 0,
+    rejected_runs INTEGER NOT NULL DEFAULT 0,
+    parse_errors INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (feed_id, day)
+) STRICT;
+CREATE INDEX feed_daily_summaries_day ON feed_daily_summaries(day);
 
 -- One row per check of a feed provider (feed-scheduling.md §6), with what started it.
 CREATE TABLE feed_provider_checks (
@@ -2108,6 +2174,26 @@ CREATE TABLE suricata_sid_blocks (
     base_sid INTEGER NOT NULL UNIQUE
 ) STRICT;
 
+-- Active original Suricata signatures per feed, keyed by `(feed_id, gid, sid)` for Replace,
+-- Aggregate (with revision comparison and expiry) and Ignore modes, kept distinct from extracted
+-- DNS and IP entries.
+CREATE TABLE feed_suricata_signatures (
+    feed_id TEXT NOT NULL,
+    gid INTEGER NOT NULL,
+    sid INTEGER NOT NULL,
+    rev INTEGER NOT NULL,
+    raw TEXT NOT NULL,
+    action TEXT NOT NULL,
+    msg TEXT,
+    first_run INTEGER NOT NULL,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    dropped_at TEXT,
+    PRIMARY KEY (feed_id, gid, sid)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX feed_suricata_signatures_dropped ON feed_suricata_signatures(feed_id, dropped_at)
+    WHERE dropped_at IS NOT NULL;
+
 -- Generated Suricata 8.0.7+ dataset ruleset archives served at `/lists/<bundle>.suricata.tar.gz`.
 CREATE TABLE suricata_lists (
     bundle_id TEXT PRIMARY KEY,
@@ -2116,9 +2202,43 @@ CREATE TABLE suricata_lists (
     purpose TEXT NOT NULL,
     head_id TEXT,
     blake3 TEXT NOT NULL,
+    coverage_revision TEXT NOT NULL,
+    coverage_totals_json TEXT NOT NULL,
     written_at TEXT NOT NULL,
     stats_json TEXT NOT NULL
 ) STRICT;
+
+-- Build state of generated Suricata ruleset archives, separate from `suricata_lists` so a failed
+-- rebuild preserves the last published archive and its coverage details intact.
+CREATE TABLE suricata_build_state (
+    bundle_id TEXT PRIMARY KEY,
+    incarnation INTEGER NOT NULL,
+    purpose TEXT NOT NULL,
+    status TEXT NOT NULL,
+    error TEXT,
+    updated_at TEXT NOT NULL
+) STRICT;
+
+-- Omitted and narrowed rules published atomically with each generated Suricata archive revision.
+CREATE TABLE suricata_coverage (
+    bundle_id TEXT NOT NULL,
+    incarnation INTEGER NOT NULL,
+    coverage_revision TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('omitted', 'narrowed')),
+    reason TEXT NOT NULL,
+    feed_id TEXT NOT NULL,
+    feed_name TEXT NOT NULL,
+    rule TEXT NOT NULL,
+    remaining_scope TEXT,
+    narrowing_exception TEXT,
+    narrowing_feed_id TEXT,
+    narrowing_feed_name TEXT,
+    affected_subdomains TEXT,
+    PRIMARY KEY (bundle_id, incarnation, coverage_revision, ordinal)
+) STRICT;
+CREATE INDEX suricata_coverage_filter
+    ON suricata_coverage(bundle_id, incarnation, coverage_revision, kind, reason, feed_id, ordinal);
 
 -- Async lookups (core.md §7) ------------------------------------------------------------------
 CREATE INDEX lookup_verdicts_changed ON lookup_verdicts(provider_id, changed_seq);
@@ -2788,8 +2908,10 @@ mod tests {
         "entry_ids",
         "feed_changes",
         "feed_checks",
+        "feed_daily_summaries",
         "feed_imports",
         "feed_provider_checks",
+        "feed_provider_file_formats",
         "feed_provider_state",
         "feed_providers",
         "feed_purges",
@@ -2799,6 +2921,7 @@ mod tests {
         "feed_segments",
         "feed_state",
         "feed_store",
+        "feed_suricata_signatures",
         "feeds",
         "forward_zones",
         "lanca_roots",
@@ -2820,6 +2943,7 @@ mod tests {
         "metric_outbox",
         "policy_drops",
         "preset_pending",
+        "profile_trials",
         "profiles",
         "provider_secrets",
         "provider_tasks",
@@ -2834,6 +2958,8 @@ mod tests {
         "sqs_queue_state",
         "sqs_queues",
         "store_seq",
+        "suricata_build_state",
+        "suricata_coverage",
         "suricata_lists",
         "suricata_sid_blocks",
         "temp_allows",

@@ -3316,10 +3316,20 @@ async fn status_schedule_and_backtest_endpoints() {
     let pc = get_json(&c, "/feed-providers/st/checks").await;
     assert_eq!(pc["items"][0]["cause"], "first", "{pc}");
     let files = get_json(&c, "/feed-providers/st/listing").await;
+    assert_eq!(files["prefixes"], json!([]));
+    assert_eq!(files["next_cursor"], Value::Null);
+    assert_eq!(files["listing"], Value::Null);
+    let items = files["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{files}");
     assert_eq!(
-        files,
-        json!({"prefixes": [], "items": [{"file": "response", "selected": true, "feed": "st", "no_feed": null}],
-               "next_cursor": null, "listing": null})
+        (
+            items[0]["file"].as_str(),
+            items[0]["selected"].as_bool(),
+            items[0]["feed"].as_str(),
+            &items[0]["no_feed"],
+        ),
+        (Some("response"), Some(true), Some("st"), &Value::Null),
+        "{files}"
     );
     let entries = get_json(&c, "/feeds/st/entries?rule_type=dns&q=a3").await;
     assert_eq!(entries["items"].as_array().unwrap().len(), 1);
@@ -4221,4 +4231,218 @@ async fn streaming_ingest_entry_gates_preserve_params_and_leave_staging_clean() 
         .flatten()
         .collect();
     assert!(leftover.is_empty(), "leftover staging files: {leftover:?}");
+}
+
+/// Active counts by match kind and original signatures come from active storage, literal and
+/// defanged search works across ordinary entries and Suricata originals, and long-retention daily
+/// summaries outlive short `feed_runs` pruning.
+#[tokio::test(flavor = "multi_thread")]
+async fn daily_summaries_active_counts_and_defanged_search() {
+    let c = core_with(None, None).await;
+    create_feed(
+        &c,
+        json!({
+            "id": "mix",
+            "name": "Mix",
+            "format": "adblock",
+            "modes": {
+                "dns": {"mode": "replace"},
+                "ip": {"mode": "replace"},
+                "browser": {"mode": "replace"}
+            }
+        }),
+    )
+    .await;
+    let content = "||sub.bad.example^\n|exact.bad.example^\n||*wild*.example^\n/rx[0-9]+\\.example/\n||rw.bad.example^$dnsrewrite=192.0.2.99\n@@||allow.bad.example^\n||198.51.100.7^\nexample.com##.ad\n";
+    let r = ui(&c, Method::PUT, "/feeds/mix/file")
+        .header("content-type", "text/plain")
+        .body(content)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
+    wait_until("mix feed ingested", || async {
+        runs(&c, "mix").await >= 1 && !c.state.feeds.is_busy("mix")
+    })
+    .await;
+
+    let st = get_json(&c, "/feeds/mix/status").await;
+    assert_eq!(st["active_by_kind"]["dns_subdomains"], 1, "{st}");
+    assert_eq!(st["active_by_kind"]["dns_exact"], 1, "{st}");
+    assert_eq!(st["active_by_kind"]["dns_pattern"], 1, "{st}");
+    assert_eq!(st["active_by_kind"]["dns_regex"], 1, "{st}");
+    assert_eq!(st["active_by_kind"]["dns_rewrite"], 1, "{st}");
+    assert_eq!(st["active_by_kind"]["dns_exception"], 1, "{st}");
+    assert_eq!(st["active_by_kind"]["ip_literal"], 1, "{st}");
+    assert_eq!(st["active_by_kind"]["browser_cosmetic"], 1, "{st}");
+    assert_eq!(st["totals"]["browser"], 1, "{st}");
+
+    // Defanged search matches literal stored entries and returns effect/source/permanent_allow_eligible.
+    let res = get_json(&c, "/feeds/mix/entries?q=sub[.]bad[.]example").await;
+    let items = res["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{res}");
+    assert_eq!(items[0]["raw"], "||sub.bad.example^");
+    assert_eq!(items[0]["effect"], "block");
+    assert_eq!(items[0]["source"], "manual");
+    assert_eq!(items[0]["permanent_allow_eligible"], true);
+    assert_eq!(items[0]["permanent_allow_name"], "sub.bad.example");
+
+    let rw = get_json(&c, "/feeds/mix/entries?q=rw[.]bad[.]example").await;
+    assert_eq!(rw["items"][0]["effect"], "rewrite", "{rw}");
+    assert_eq!(rw["items"][0]["permanent_allow_eligible"], false, "{rw}");
+    assert!(rw["items"][0].get("permanent_allow_name").is_none(), "{rw}");
+
+    // Server-side precondition check on POST /feeds/{id}/file/lines rejects stale bundle reach
+    // with 409 and rejects mismatched rule actions with 422.
+    let stale_reach = ui(
+        &c,
+        Method::POST,
+        "/feeds/mix/file/lines?expect_action=allow&expect_rule_type=dns&expect_bundles=nonexistent-bundle",
+    )
+    .header("content-type", "application/json")
+    .body(r#"{"lines":["@@||sub.bad.example^"]}"#)
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(
+        stale_reach.status(),
+        StatusCode::CONFLICT,
+        "stale expect_bundles must return 409: {}",
+        stale_reach.text().await.unwrap()
+    );
+    let wrong_action = ui(
+        &c,
+        Method::POST,
+        "/feeds/mix/file/lines?expect_action=allow&expect_rule_type=dns&expect_bundles=&expect_profiles=",
+    )
+    .header("content-type", "application/json")
+    .body(r#"{"lines":["||not-an-allow.example^"]}"#)
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(
+        wrong_action.status(),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "non-allow rule for expect_action=allow must return 422: {}",
+        wrong_action.text().await.unwrap()
+    );
+
+    let exc = get_json(&c, "/feeds/mix/entries?q=allow[.]bad[.]example").await;
+    assert_eq!(exc["items"][0]["effect"], "allow", "{exc}");
+
+    // Daily summaries are populated and survive pruning of short-retention `feed_runs`.
+    let sum = get_json(&c, "/feeds/mix/summaries").await;
+    let sum_items = sum.as_array().unwrap();
+    assert_eq!(sum_items.len(), 1, "{sum}");
+    assert!(sum_items[0]["applied_runs"].as_u64().unwrap() >= 1);
+    let all_sum = get_json(&c, "/feed-summaries?feed_id=mix").await;
+    assert_eq!(all_sum.as_array().unwrap().len(), 1, "{all_sum}");
+
+    c.state
+        .db
+        .write(|db| {
+            db.execute("DELETE FROM feed_runs WHERE feed_id = 'mix'", [])?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let sum_after = get_json(&c, "/feeds/mix/summaries").await;
+    assert_eq!(
+        sum_after.as_array().unwrap().len(),
+        1,
+        "daily summaries remain independent of pruned feed_runs"
+    );
+    let st_after = get_json(&c, "/feeds/mix/status").await;
+    assert_eq!(
+        st_after["active_by_kind"]["dns_regex"], 1,
+        "active counts come from feed_store even after feed_runs pruning"
+    );
+
+    // Suricata feed: original signatures are counted separately from extracted records and browsable
+    // with `rule_type=suricata` including defanged query search.
+    create_feed(
+        &c,
+        json!({
+            "id": "et",
+            "name": "ET",
+            "format": "suricata",
+            "category": "security"
+        }),
+    )
+    .await;
+    let sig = "alert dns any any -> any any (msg:\"ET C2\"; dns.query; content:\"c2.evil.example\"; bsize:15; sid:2001; rev:1;)\n\
+               alert http any any -> any any (msg:\"ET HTTP\"; http.uri; content:\"/gate\"; sid:2002; rev:1;)\n";
+    let r = ui(&c, Method::PUT, "/feeds/et/file")
+        .header("content-type", "text/plain")
+        .body(sig)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
+    wait_until("et feed ingested", || async {
+        runs(&c, "et").await >= 1 && !c.state.feeds.is_busy("et")
+    })
+    .await;
+
+    let et_st = get_json(&c, "/feeds/et/status").await;
+    assert_eq!(et_st["totals"]["dns"], 1, "only 1 DNS rule extracted: {et_st}");
+    assert_eq!(
+        et_st["original_signatures"], 2,
+        "both original Suricata signatures tracked separately: {et_st}"
+    );
+    let sig_entries = get_json(&c, "/feeds/et/entries?rule_type=suricata&q=c2[.]evil[.]example").await;
+    let sig_items = sig_entries["items"].as_array().unwrap();
+    assert_eq!(sig_items.len(), 1, "{sig_entries}");
+    assert_eq!(sig_items[0]["rule_type"], "suricata");
+    assert_eq!(sig_items[0]["effect"], "alert");
+    assert_eq!(sig_items[0]["permanent_allow_eligible"], false);
+
+    // Both JSON export and `?as=file` export include payload-only Suricata signatures (sid:2002)
+    // so exporting and re-importing a Suricata feed preserves original-only signatures.
+    let json_export_resp = ui(&c, Method::GET, "/feeds/et/export").send().await.unwrap();
+    assert_eq!(json_export_resp.status(), StatusCode::OK);
+    let json_export_raw = json_export_resp.text().await.unwrap();
+    let json_export: Value = serde_json::from_str(&json_export_raw).unwrap();
+    let exported_entries = json_export["entries"].as_array().unwrap();
+    assert!(
+        exported_entries
+            .iter()
+            .any(|e| e["raw"].as_str().is_some_and(|r| r.contains("sid:2002"))),
+        "JSON export must include payload-only signature sid:2002: {json_export}"
+    );
+    let file_export_resp = ui(&c, Method::GET, "/feeds/et/export?as=file")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(file_export_resp.status(), StatusCode::OK);
+    let file_export = file_export_resp.text().await.unwrap();
+    assert!(
+        file_export.contains("sid:2001") && file_export.contains("sid:2002"),
+        "file export must include both extracted and payload-only Suricata signatures:\n{file_export}"
+    );
+    let reimport = ui(
+        &c,
+        Method::POST,
+        "/feeds/import?id=et-roundtrip&name=ET+Roundtrip",
+    )
+    .header("content-type", "application/json")
+    .body(json_export_raw)
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(
+        reimport.status(),
+        StatusCode::CREATED,
+        "re-importing Suricata JSON export must succeed: {}",
+        reimport.text().await.unwrap()
+    );
+    wait_until("et-roundtrip ingested", || async {
+        runs(&c, "et-roundtrip").await >= 1 && !c.state.feeds.is_busy("et-roundtrip")
+    })
+    .await;
+    let rt_st = get_json(&c, "/feeds/et-roundtrip/status").await;
+    assert_eq!(
+        rt_st["original_signatures"], 2,
+        "round-tripped Suricata export must retain both signatures: {rt_st}"
+    );
 }

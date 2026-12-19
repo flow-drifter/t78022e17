@@ -49,6 +49,7 @@ use picket_rules::{Flags, RuleName};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+use super::suricata_coverage::{self, CoverageCandidates, NarrowCause, ip_range_from_run};
 use crate::config::model::{BundleDef, BundlePurpose};
 use crate::scheduler::{BoxFuture, HeavyJob, Step};
 use crate::state::SharedState;
@@ -389,6 +390,7 @@ struct PendingKey {
     flags: Flags,
     rich_affected: bool,
     descendant_interfered: bool,
+    interfering_descendants: Vec<String>,
     emit_exact: bool,
     emit_subs: bool,
 }
@@ -404,6 +406,7 @@ struct DomainEmitter {
     has_override_patterns: bool,
     patterns: Option<Arc<PatternSegment>>,
     stats: SuricataStats,
+    coverage: CoverageCandidates,
 }
 
 impl DomainEmitter {
@@ -423,6 +426,7 @@ impl DomainEmitter {
             has_override_patterns,
             patterns,
             stats,
+            coverage: CoverageCandidates::default(),
         }
     }
 
@@ -446,13 +450,25 @@ impl DomainEmitter {
                 ancestor_rich |= entry.rich_affected;
                 if interferes {
                     entry.descendant_interfered = true;
+                    if entry.interfering_descendants.len() < 16 {
+                        entry.interfering_descendants.push(rev_key.clone());
+                    }
                 }
             }
         }
         let rich_affected = ancestor_rich || flags.contains(Flags::HAS_RICH);
         let (emit_exact, emit_subs) = if rich_affected {
-            if flags.contains(Flags::HAS_RICH) {
+            let own_plain_emits = match self.purpose {
+                BundlePurpose::Block => {
+                    decide_keys(flags, Flags::NONE).is_some_and(|d| !d.level.is_allow())
+                        || decide_keys(Flags::NONE, flags).is_some_and(|d| !d.level.is_allow())
+                }
+                BundlePurpose::Allow => !flags.exact().is_empty() || !flags.subs().is_empty(),
+                _ => false,
+            };
+            if flags.contains(Flags::HAS_RICH) || own_plain_emits {
                 self.stats.omitted_rich = self.stats.omitted_rich.saturating_add(1);
+                self.coverage.push_rich_key(rev_key.clone());
             }
             (false, false)
         } else {
@@ -477,6 +493,7 @@ impl DomainEmitter {
             flags,
             rich_affected,
             descendant_interfered: false,
+            interfering_descendants: Vec::new(),
             emit_exact,
             emit_subs,
         });
@@ -505,20 +522,43 @@ impl DomainEmitter {
         let mut emit_subs = item.emit_subs;
         if self.purpose == BundlePurpose::Block {
             if self.has_override_patterns {
+                let mut narrowed = false;
                 if emit_subs {
                     emit_subs = false;
+                    narrowed = true;
                     self.stats.narrowed_subtrees = self.stats.narrowed_subtrees.saturating_add(1);
                 }
+                let mut matched_override: Option<String> = None;
                 if emit_exact
                     && let Some(pats) = &self.patterns
-                    && pattern_overrides_name(pats, name)
+                    && let Some(src) = pattern_overrides_name(pats, name)
                 {
                     emit_exact = false;
+                    matched_override = Some(src.clone());
                     self.stats.omitted_by_pattern = self.stats.omitted_by_pattern.saturating_add(1);
+                    self.coverage
+                        .push_omitted_by_pattern(item.rev_key.clone(), Some(src));
+                }
+                if narrowed {
+                    let cause_pat = matched_override.or_else(|| {
+                        self.patterns
+                            .as_ref()
+                            .and_then(|pats| pattern_overrides_name(pats, &format!("_.{name}")))
+                    });
+                    self.coverage.push_narrowed(
+                        item.rev_key.clone(),
+                        emit_exact,
+                        NarrowCause::OverridingPattern(cause_pat),
+                    );
                 }
             } else if emit_subs && item.descendant_interfered {
                 emit_subs = false;
                 self.stats.narrowed_subtrees = self.stats.narrowed_subtrees.saturating_add(1);
+                self.coverage.push_narrowed(
+                    item.rev_key.clone(),
+                    emit_exact,
+                    NarrowCause::Descendants(item.interfering_descendants),
+                );
             }
         }
         match (emit_exact, emit_subs) {
@@ -550,12 +590,12 @@ fn has_overriding_pattern(pats: &PatternSegment) -> bool {
         .any(pattern_can_override_block)
 }
 
-fn pattern_overrides_name(pats: &PatternSegment, name: &str) -> bool {
+fn pattern_overrides_name(pats: &PatternSegment, name: &str) -> Option<String> {
     let url = format!("http://{name}");
-    let mut hit = false;
+    let mut hit: Option<String> = None;
     pats.for_each_match(name.as_bytes(), url.as_bytes(), |_, p| {
-        if pattern_can_override_block(p) {
-            hit = true;
+        if hit.is_none() && pattern_can_override_block(p) {
+            hit = Some(p.source().to_string());
         }
     });
     hit
@@ -583,6 +623,7 @@ struct BoundedIpCollector {
     emitted_v4: u64,
     emitted_v6: u64,
     omitted_cidrs: u64,
+    omitted_cidr_samples: Vec<String>,
 }
 
 struct FinishedIps {
@@ -591,6 +632,7 @@ struct FinishedIps {
     emitted_v4: u64,
     emitted_v6: u64,
     omitted_cidrs: u64,
+    omitted_cidr_samples: Vec<String>,
 }
 
 impl BoundedIpCollector {
@@ -612,6 +654,7 @@ impl BoundedIpCollector {
             emitted_v4: 0,
             emitted_v6: 0,
             omitted_cidrs: 0,
+            omitted_cidr_samples: Vec::new(),
         }
     }
 
@@ -632,20 +675,27 @@ impl BoundedIpCollector {
         self.cur_bytes = self.overhead_bytes;
     }
 
+    fn record_omitted_cidr(&mut self, cidr: String) {
+        self.omitted_cidrs = self.omitted_cidrs.saturating_add(1);
+        if self.omitted_cidr_samples.len() < suricata_coverage::MAX_COVERAGE_ROWS {
+            self.omitted_cidr_samples.push(cidr);
+        }
+    }
+
     fn push_cidr(&mut self, family: IpFamily, make_cidr: impl FnOnce() -> String) {
         if self.cur_family != Some(family) {
             self.flush_current_chunk();
             self.cur_family = Some(family);
         }
         if self.cur_chunk.is_empty() && self.committed_chunks() >= self.max_rules {
-            self.omitted_cidrs = self.omitted_cidrs.saturating_add(1);
+            self.record_omitted_cidr(make_cidr());
             return;
         }
         if !self.cur_chunk.is_empty()
             && self.cur_chunk.len() >= MAX_CIDRS_PER_RULE
             && self.committed_chunks() + 1 >= self.max_rules
         {
-            self.omitted_cidrs = self.omitted_cidrs.saturating_add(1);
+            self.record_omitted_cidr(make_cidr());
             return;
         }
         let cidr = make_cidr();
@@ -654,7 +704,7 @@ impl BoundedIpCollector {
             && (self.cur_chunk.len() >= MAX_CIDRS_PER_RULE || self.cur_bytes + add > MAX_IP_RULE_LINE_BYTES)
         {
             if self.committed_chunks() + 1 >= self.max_rules {
-                self.omitted_cidrs = self.omitted_cidrs.saturating_add(1);
+                self.record_omitted_cidr(cidr);
                 return;
             }
             self.flush_current_chunk();
@@ -730,6 +780,7 @@ impl BoundedIpCollector {
             emitted_v4: self.emitted_v4,
             emitted_v6: self.emitted_v6,
             omitted_cidrs: self.omitted_cidrs,
+            omitted_cidr_samples: self.omitted_cidr_samples,
         }
     }
 }
@@ -1119,6 +1170,7 @@ pub async fn remove_archive(state: &SharedState, bundle: &str, delete_sid: bool)
                 )
                 .optional()?;
             tx.execute("DELETE FROM suricata_lists WHERE bundle_id = ?1", [&b])?;
+            suricata_coverage::clear_bundle_in(&tx, &b)?;
             if delete_sid {
                 tx.execute("DELETE FROM suricata_sid_blocks WHERE bundle_id = ?1", [&b])?;
             }
@@ -1229,16 +1281,16 @@ enum SPhase {
     Setup,
     WalkKeys {
         walk: KeyWalk,
-        emitter: DomainEmitter,
+        emitter: Box<DomainEmitter>,
         datasets: TempDatasets,
     },
     WalkRuns {
         /// Next IP shard index to open (`0..=255` = `IpShardId::V4(i)`, `256` = `IpShardId::V6`).
         next_shard: u16,
         active: Option<(IpShardId, ShardRunWalk)>,
-        emitter: DomainEmitter,
+        emitter: Box<DomainEmitter>,
         datasets: TempDatasets,
-        ips: BoundedIpCollector,
+        ips: Box<BoundedIpCollector>,
     },
     Done,
 }
@@ -1249,8 +1301,6 @@ struct PrevArchiveRow {
     path: String,
     blake3: String,
     written_at: String,
-    stats_json: String,
-    head_id: Option<String>,
 }
 
 pub struct SuricataJob {
@@ -1264,6 +1314,9 @@ pub struct SuricataJob {
     view: Option<Arc<KeySetView>>,
     has_ip_shards: bool,
     skip_ips: bool,
+    feed_names: std::collections::HashMap<String, String>,
+    version_info: Option<Arc<crate::logs::replay::VersionInfo>>,
+    _entry_pin: Option<crate::entries::Pin>,
 }
 
 impl SuricataJob {
@@ -1279,6 +1332,9 @@ impl SuricataJob {
             view: None,
             has_ip_shards: false,
             skip_ips: false,
+            feed_names: std::collections::HashMap::new(),
+            version_info: None,
+            _entry_pin: None,
         }
     }
 
@@ -1288,29 +1344,81 @@ impl SuricataJob {
         Ok(())
     }
 
+    async fn record_build_state(&self, status: &str, error: Option<String>) {
+        if self.incarnation == 0 {
+            return;
+        }
+        let b = self.bundle.clone();
+        let inc = self.incarnation;
+        let purpose = self.purpose.as_str().to_string();
+        let status = status.to_string();
+        let now = crate::util::ts(&self.state.clock.now());
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort build-state persistence"
+        )]
+        let _ = self
+            .state
+            .db
+            .write(move |c| {
+                let tx = c.transaction()?;
+                let cur: Option<(i64, String)> = tx
+                    .query_row(
+                        "SELECT incarnation, purpose FROM bundles WHERE id = ?1",
+                        [&b],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                if cur.as_ref().is_some_and(|(ci, cp)| *ci == inc && cp == &purpose) {
+                    suricata_coverage::set_build_state_in(
+                        &tx,
+                        &b,
+                        inc,
+                        &purpose,
+                        &status,
+                        error.as_deref(),
+                        &now,
+                    )?;
+                    tx.commit()?;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await;
+    }
+
     async fn run_step(&mut self) -> Result<Step> {
         let phase = std::mem::replace(&mut self.phase, SPhase::Done);
-        self.phase = match phase {
-            SPhase::Setup => self.setup().await?,
+        let res = match phase {
+            SPhase::Setup => self.setup().await,
             SPhase::WalkKeys {
                 walk,
                 emitter,
                 datasets,
-            } => self.step_keys(walk, emitter, datasets).await?,
+            } => self.step_keys(walk, *emitter, datasets).await,
             SPhase::WalkRuns {
                 next_shard,
                 active,
                 emitter,
                 datasets,
                 ips,
-            } => self.step_runs(next_shard, active, emitter, datasets, ips).await?,
-            SPhase::Done => SPhase::Done,
+            } => self.step_runs(next_shard, active, *emitter, datasets, *ips).await,
+            SPhase::Done => Ok(SPhase::Done),
         };
-        Ok(if matches!(self.phase, SPhase::Done) {
-            Step::Done
-        } else {
-            Step::More
-        })
+        match res {
+            Ok(next) => {
+                self.phase = next;
+                Ok(if matches!(self.phase, SPhase::Done) {
+                    Step::Done
+                } else {
+                    Step::More
+                })
+            }
+            Err(e) => {
+                self.phase = SPhase::Done;
+                self.record_build_state("failed", Some(format!("{e:#}"))).await;
+                Err(e)
+            }
+        }
     }
 
     async fn setup(&mut self) -> Result<SPhase> {
@@ -1324,10 +1432,26 @@ impl SuricataJob {
             return Ok(SPhase::Done);
         }
         self.purpose = def.purpose;
+        self.feed_names = model
+            .feeds
+            .values()
+            .map(|f| (f.id.clone(), f.name.clone()))
+            .collect();
 
-        // If the bundle's keyset is damaged, preserve any previous published archive rather than
-        // publishing a partial or empty replacement.
+        // If the bundle's keyset is damaged, preserve any previous published archive and coverage
+        // rather than publishing a partial or empty replacement, and record build failure state.
         if let Some(why) = self.state.keys.damage(&self.bundle) {
+            let b_inc = self.bundle.clone();
+            if let Ok(Some(inc)) = self
+                .state
+                .db
+                .read(move |c| crate::compiler::store::incarnation(c, &b_inc).map_err(anyhow::Error::from))
+                .await
+            {
+                self.incarnation = inc;
+            }
+            self.record_build_state("failed", Some(format!("bundle key set damaged: {why}")))
+                .await;
             tracing::warn!(
                 bundle = %self.bundle,
                 why = %why,
@@ -1345,15 +1469,16 @@ impl SuricataJob {
                 let Some(incarnation) = crate::compiler::store::incarnation(&tx, &b)? else {
                     return Ok::<_, anyhow::Error>(None);
                 };
-                let head: Option<(Option<String>, Option<String>)> = tx
+                type HeadRow = (Option<String>, Option<String>, String, Option<String>);
+                let head: Option<HeadRow> = tx
                     .query_row(
-                        "SELECT b.head_id, v.heads_json
+                        "SELECT b.head_id, v.heads_json, b.status, b.error
                          FROM bundle_builds b
                          LEFT JOIN bundle_versions v
                            ON v.bundle_id = b.bundle_id AND v.head_id = b.head_id
                          WHERE b.bundle_id = ?1 AND b.incarnation = ?2",
                         params![&b, incarnation],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                     )
                     .optional()?;
                 let base_sid = ensure_sid_block(&tx, &b)?;
@@ -1368,22 +1493,56 @@ impl SuricataJob {
         };
         self.incarnation = incarnation;
         self.base_sid = base_sid;
-        let (head_id, heads_json) = head_row.unwrap_or((None, None));
+        let (head_id, heads_json, build_status, build_error) = match head_row {
+            Some((hid, hj, st, err)) => (hid, hj, Some(st), err),
+            None => (None, None, None, None),
+        };
         self.head_id = head_id.clone();
 
-        // A bundle with no committed edge head (freshly created before its first build, or all
-        // compiled feeds removed) publishes a clean empty archive without reading stale keyset
-        // files or retained IP runs.
+        // If the bundle has source feeds whose first compile has not succeeded yet, stay in
+        // `pending` while waiting — or record `failed` if the first compile failed — rather than
+        // publishing a misleading empty archive; `bundle_built` triggers us once a compile commits.
         let Some(hid) = head_id else {
+            let has_compiled_feeds =
+                crate::compiler::spec::Spec::of(&def, &model).has_edge_bundle() && !def.feeds.is_empty();
+            if has_compiled_feeds && build_status.as_deref() != Some("ok") {
+                if build_status.as_deref() == Some("failed") {
+                    let msg = build_error
+                        .as_deref()
+                        .unwrap_or("bundle build failed before a Suricata ruleset could be generated");
+                    self.record_build_state("failed", Some(msg.to_string())).await;
+                } else {
+                    self.record_build_state("pending", None).await;
+                }
+                return Ok(SPhase::Done);
+            }
             let datasets = TempDatasets::new(super::dir(&self.state.data_dir), &self.bundle);
             self.publish(
                 SuricataStats::default(),
+                CoverageCandidates::default(),
                 datasets,
                 BoundedIpCollector::new(&self.bundle),
             )
             .await?;
             return Ok(SPhase::Done);
         };
+
+        // Load pinned version info so omitted/narrowed rules can be attributed to their exact
+        // source feeds and literal lines without racing feed retention.
+        {
+            let b_ver = self.bundle.clone();
+            let hid_ver = hid.clone();
+            let model_ver = model.clone();
+            if let Ok(Ok(vi)) = self
+                .state
+                .db
+                .read(move |c| crate::logs::replay::load_version(c, &b_ver, &hid_ver, &model_ver))
+                .await
+            {
+                self._entry_pin = Some(crate::compiler::spec::snapshot(&self.state.entries, &vi.spec).pin);
+                self.version_info = Some(Arc::new(vi));
+            }
+        }
 
         let Some(raw_head) = heads_json else {
             bail!(
@@ -1409,6 +1568,7 @@ impl SuricataJob {
                 bundle_purpose = self.purpose.as_str(),
                 "deferring Suricata ruleset build until bundle compiles for its current purpose"
             );
+            self.record_build_state("pending", None).await;
             return Ok(SPhase::Done);
         }
 
@@ -1448,7 +1608,7 @@ impl SuricataJob {
             self.view = Some(view);
             Ok(SPhase::WalkKeys {
                 walk,
-                emitter,
+                emitter: Box::new(emitter),
                 datasets,
             })
         } else if self.has_ip_shards {
@@ -1456,13 +1616,18 @@ impl SuricataJob {
             Ok(SPhase::WalkRuns {
                 next_shard: 0,
                 active: None,
-                emitter,
+                emitter: Box::new(emitter),
                 datasets,
-                ips: BoundedIpCollector::new(&self.bundle),
+                ips: Box::new(BoundedIpCollector::new(&self.bundle)),
             })
         } else {
-            self.publish(emitter.stats, datasets, BoundedIpCollector::new(&self.bundle))
-                .await?;
+            self.publish(
+                emitter.stats,
+                emitter.coverage,
+                datasets,
+                BoundedIpCollector::new(&self.bundle),
+            )
+            .await?;
             Ok(SPhase::Done)
         }
     }
@@ -1501,21 +1666,26 @@ impl SuricataJob {
         if !done {
             return Ok(SPhase::WalkKeys {
                 walk,
-                emitter,
+                emitter: Box::new(emitter),
                 datasets,
             });
         }
         if !self.has_ip_shards {
-            self.publish(emitter.stats, datasets, BoundedIpCollector::new(&self.bundle))
-                .await?;
+            self.publish(
+                emitter.stats,
+                emitter.coverage,
+                datasets,
+                BoundedIpCollector::new(&self.bundle),
+            )
+            .await?;
             return Ok(SPhase::Done);
         }
         Ok(SPhase::WalkRuns {
             next_shard: 0,
             active: None,
-            emitter,
+            emitter: Box::new(emitter),
             datasets,
-            ips: BoundedIpCollector::new(&self.bundle),
+            ips: Box::new(BoundedIpCollector::new(&self.bundle)),
         })
     }
 
@@ -1554,7 +1724,15 @@ impl SuricataJob {
                 if let Some((shard, ref mut walk)) = active {
                     match map_store_res(&reg, &view, walk.pull())? {
                         Some(run) => {
-                            classify_run(shard, run, purpose, skip_ips, &mut ips, &mut emitter.stats);
+                            classify_run(
+                                shard,
+                                run,
+                                purpose,
+                                skip_ips,
+                                &mut ips,
+                                &mut emitter.stats,
+                                &mut emitter.coverage,
+                            );
                             processed += 1;
                         }
                         None => {
@@ -1571,19 +1749,21 @@ impl SuricataJob {
             return Ok(SPhase::WalkRuns {
                 next_shard,
                 active,
-                emitter,
+                emitter: Box::new(emitter),
                 datasets,
-                ips,
+                ips: Box::new(ips),
             });
         }
 
-        self.publish(emitter.stats, datasets, ips).await?;
+        self.publish(emitter.stats, emitter.coverage, datasets, ips)
+            .await?;
         Ok(SPhase::Done)
     }
 
     async fn publish(
         &self,
         mut stats: SuricataStats,
+        mut candidates: CoverageCandidates,
         datasets: TempDatasets,
         ips: BoundedIpCollector,
     ) -> Result<()> {
@@ -1600,7 +1780,7 @@ impl SuricataJob {
                 .db
                 .read(move |c| {
                     c.query_row(
-                        "SELECT incarnation, purpose, path, blake3, written_at, stats_json, head_id
+                        "SELECT incarnation, purpose, path, blake3, written_at
                          FROM suricata_lists WHERE bundle_id = ?1",
                         [&b],
                         |r| {
@@ -1610,8 +1790,6 @@ impl SuricataJob {
                                 path: r.get(2)?,
                                 blake3: r.get(3)?,
                                 written_at: r.get(4)?,
-                                stats_json: r.get(5)?,
-                                head_id: r.get(6)?,
                             })
                         },
                     )
@@ -1642,8 +1820,8 @@ impl SuricataJob {
 
         // Render rules, assemble deterministic `.tar.gz`, and publish to its immutable
         // content-addressed path off the async runtime.
-        let (stats, rel_path, blake3, wrote_new_file) =
-            tokio::task::spawn_blocking(move || -> Result<(SuricataStats, String, String, bool)> {
+        let (stats, rel_path, blake3, wrote_new_file, omitted_cidr_samples) = tokio::task::spawn_blocking(
+            move || -> Result<(SuricataStats, String, String, bool, Vec<String>)> {
                 let finished = ips.finish();
                 stats.ipv4_cidrs = finished.emitted_v4;
                 stats.ipv6_cidrs = finished.emitted_v6;
@@ -1680,7 +1858,7 @@ impl SuricataJob {
                     .as_deref()
                     == Some(digest.as_str());
                 if already_present {
-                    return Ok((stats, rel, digest, false));
+                    return Ok((stats, rel, digest, false, finished.omitted_cidr_samples));
                 }
                 fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o640))?;
                 fs::rename(&temp_path, &final_path).with_context(|| {
@@ -1688,9 +1866,50 @@ impl SuricataJob {
                 })?;
                 crate::util::fsync_dir(&dir)?;
                 guard.disarm();
-                Ok((stats, rel, digest, true))
-            })
-            .await??;
+                Ok((stats, rel, digest, true, finished.omitted_cidr_samples))
+            },
+        )
+        .await??;
+
+        let sampled_sid_cap = omitted_cidr_samples.len() as u64;
+        for cidr in omitted_cidr_samples {
+            candidates.push_sid_cap_cidr(cidr);
+        }
+        candidates.omitted_sid_cap_dropped = candidates
+            .omitted_sid_cap_dropped
+            .saturating_add(stats.omitted_ip_cidrs.saturating_sub(sampled_sid_cap));
+
+        let omitted_patterns = stats.omitted_patterns;
+        let has_any_coverage = omitted_patterns > 0 || candidates.has_any();
+
+        let resolved = if has_any_coverage {
+            let entries = self.state.entries.clone();
+            let vi = self.version_info.clone();
+            let feed_names = self.feed_names.clone();
+            let archive_b3 = blake3.clone();
+            self.state
+                .db
+                .read(move |c| {
+                    let view = vi
+                        .as_ref()
+                        .map(|v| crate::compiler::source::View::new(&entries, &v.spec, &v.runs));
+                    Ok::<_, anyhow::Error>(suricata_coverage::resolve_coverage(
+                        c,
+                        view.as_ref(),
+                        &feed_names,
+                        purpose,
+                        &candidates,
+                        omitted_patterns,
+                        &archive_b3,
+                    ))
+                })
+                .await?
+        } else {
+            suricata_coverage::empty_resolved_coverage(&blake3)
+        };
+        let coverage_rows = resolved.rows;
+        let coverage_revision = resolved.revision;
+        let coverage_totals_json = serde_json::to_string(&resolved.totals)?;
 
         let stats_json = serde_json::to_string(&stats)?;
         let now = crate::util::ts(&self.state.clock.now());
@@ -1707,17 +1926,8 @@ impl SuricataJob {
                 .map(|r| r.written_at.clone())
                 .unwrap_or_else(|| now.clone())
         } else {
-            now
+            now.clone()
         };
-
-        // Skip DB write if everything (incarnation, purpose, path, bytes, stats, head_id) already matches.
-        if same_published_archive
-            && prev_row
-                .as_ref()
-                .is_some_and(|r| r.stats_json == stats_json && r.head_id == self.head_id)
-        {
-            return Ok(());
-        }
 
         let b = self.bundle.clone();
         let head_id = self.head_id.clone();
@@ -1741,20 +1951,43 @@ impl SuricataJob {
                 if !active {
                     return Ok::<_, anyhow::Error>((false, None));
                 }
-                let prev_path: Option<String> = tx
+                let prev_tx: Option<(i64, String, String, String)> = tx
                     .query_row(
-                        "SELECT path FROM suricata_lists WHERE bundle_id = ?1",
+                        "SELECT incarnation, purpose, path, coverage_revision
+                         FROM suricata_lists WHERE bundle_id = ?1",
                         [&b],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                     )
                     .optional()?;
+                let same_coverage = prev_tx.as_ref().is_some_and(|(p_inc, p_purp, _, p_rev)| {
+                    *p_inc == inc && *p_purp == purpose_str && *p_rev == coverage_revision
+                });
+                let prev_path = prev_tx.map(|(_, _, p, _)| p);
                 tx.execute(
-                    "INSERT INTO suricata_lists(bundle_id, incarnation, path, purpose, head_id, blake3, written_at, stats_json)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                    "INSERT INTO suricata_lists(
+                        bundle_id, incarnation, path, purpose, head_id, blake3,
+                        coverage_revision, coverage_totals_json, written_at, stats_json
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
                      ON CONFLICT(bundle_id) DO UPDATE SET incarnation = ?2, path = ?3, purpose = ?4,
-                       head_id = ?5, blake3 = ?6, written_at = ?7, stats_json = ?8",
-                    params![b, inc, rel_db, purpose_str, head_id, blake3_db, written_at, stats_json],
+                       head_id = ?5, blake3 = ?6, coverage_revision = ?7,
+                       coverage_totals_json = ?8, written_at = ?9, stats_json = ?10",
+                    params![
+                        b,
+                        inc,
+                        rel_db,
+                        purpose_str,
+                        head_id,
+                        blake3_db,
+                        coverage_revision,
+                        coverage_totals_json,
+                        written_at,
+                        stats_json,
+                    ],
                 )?;
+                if !same_coverage {
+                    suricata_coverage::write_coverage_in(&tx, &b, inc, &coverage_revision, &coverage_rows)?;
+                }
+                suricata_coverage::set_build_state_in(&tx, &b, inc, &purpose_str, "ready", None, &now)?;
                 tx.commit()?;
                 let old = prev_path.filter(|p| p != &rel_db);
                 Ok((true, old))
@@ -1817,10 +2050,15 @@ fn classify_run(
     skip_ips: bool,
     ips: &mut BoundedIpCollector,
     stats: &mut SuricataStats,
+    coverage: &mut CoverageCandidates,
 ) {
     let flags = run.value.flags();
+    let is_v4 = matches!(shard, IpShardId::V4(_));
     if flags.contains(Flags::HAS_RICH) {
         stats.omitted_rich_ips = stats.omitted_rich_ips.saturating_add(1);
+        if let Some(range) = ip_range_from_run(is_v4, run.first, run.last) {
+            coverage.push_rich_ip(range);
+        }
         return;
     }
     let emit = match purpose {
@@ -1833,6 +2071,9 @@ fn classify_run(
     }
     if skip_ips {
         stats.omitted_ip_runs = stats.omitted_ip_runs.saturating_add(1);
+        if let Some(range) = ip_range_from_run(is_v4, run.first, run.last) {
+            coverage.push_pattern_ip(range);
+        }
         return;
     }
     match shard {

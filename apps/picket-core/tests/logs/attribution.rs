@@ -1394,7 +1394,7 @@ async fn replay_candidate_cache_separates_same_text_name_and_address() {
     publish(&s, "p-trial-cidr").await;
     let config = publish(&s, "p-split").await;
 
-    let now = time.now() - jiff::SignedDuration::from_secs(30);
+    let now = time.now();
     let cidr_versions = json!({"config": short(&config), "bundles": {"b-cidr": short(&b_cidr)}});
     let split_versions = json!({
         "config": short(&config),

@@ -61,7 +61,7 @@ async fn trial_replays_each_record_with_its_own_client_and_profile() {
     .await;
     build(&s.c, "trial-b").await.expect("trial head");
     let versions = json!({"config": short(&s.config), "bundles": {"b1": short(&s.b1)}});
-    let now = Timestamp::now() - jiff::SignedDuration::from_secs(30);
+    let now = Timestamp::now();
     let rec = |seq: u64, profile: &str, qname: &str, mac: &str| {
         let mut r = s.q("b-i", seq, now, qname, "allow", Value::Null);
         r["profile"] = json!(profile);

@@ -136,6 +136,22 @@ impl IngestParams {
             .flatten()
     }
 
+    /// Mode for original Suricata signatures (`suricata` feeds only).
+    pub fn suricata_mode(&self) -> Mode {
+        if self.format == FeedFormat::Suricata {
+            self.modes.suricata.mode
+        } else {
+            Mode::Drop
+        }
+    }
+
+    /// Aggregate expiry duration for original Suricata signatures (`suricata` feeds only).
+    pub fn suricata_expire_after(&self) -> Option<std::time::Duration> {
+        (self.format == FeedFormat::Suricata && self.modes.suricata.mode == Mode::Aggregate)
+            .then(|| self.modes.suricata.expire_after.map(|d| d.as_duration()))
+            .flatten()
+    }
+
     /// The picket-rules form of the feed's `rule_policy`.
     pub fn policy(&self) -> picket_rules::policy::RulePolicy {
         let c = |o: Option<PolicyOption>| match o {

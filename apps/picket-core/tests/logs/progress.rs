@@ -414,7 +414,7 @@ async fn trial_host_mappings_and_bundles_waiting_for_a_head() {
     )
     .await;
     s.without_head("trial-new").await;
-    let now = Timestamp::now() - jiff::SignedDuration::from_secs(30);
+    let now = Timestamp::now();
     s.post(vec![
         s.q("b-t", 1, now, "mapped.example", "allow", Value::Null),
         s.q("b-t", 2, now, "new.example", "allow", Value::Null),

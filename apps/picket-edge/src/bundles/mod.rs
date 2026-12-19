@@ -1048,7 +1048,8 @@ fn referenced_bundles(c: &EdgeConfig) -> bool {
             || p.lookup_providers
                 .iter()
                 .any(|l| !l.include_bundles.is_empty() || !l.exclude_bundles.is_empty())
-    }) || !c.lookup_providers.is_empty()
+    }) || c.trials.values().any(|v| !v.is_empty())
+        || !c.lookup_providers.is_empty()
 }
 
 /// The `cold_unchecked` conditions follow what is active (`ab`): a bundle whose cold part isn't

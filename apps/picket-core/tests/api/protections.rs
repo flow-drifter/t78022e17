@@ -174,9 +174,11 @@ async fn every_port_serves_its_own_paths_only() {
         "metrics": {"enabled": true}
     })))
     .await;
-    let (_, mut profile) = common::bundles::get(&c, "/profiles/default").await;
-    profile["browser_list"] = json!({"enabled":true});
-    common::bundles::put_entity(&c, "profiles", "default", profile).await;
+    let (_, mut feed) = common::bundles::get(&c, "/feeds/manual-block").await;
+    feed["modes"]["browser"] = json!({"mode": "replace"});
+    common::bundles::put_entity(&c, "feeds", "manual-block", feed).await;
+    common::bundles::save(&c, "manual-block", "||example.invalid/ad.js\n").await;
+    common::bundles::build(&c, "block-common").await;
     picket_core::lists::build_profile_lists(&c.state, "default")
         .await
         .unwrap();

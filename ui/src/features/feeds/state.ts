@@ -10,23 +10,25 @@ export const sum = (c: Counts) => (c?.dns ?? 0) + (c?.ip ?? 0) + (c?.browser ?? 
 // ---------------------------------------------------------------------------------------------
 // State in words
 
-export type FeedState = "off" | "failing" | "held" | "retry" | "busy" | "empty" | "ok";
+export type FeedState = "off" | "failing" | "rejected" | "held" | "retry" | "busy" | "empty" | "ok";
 
 /** One word for where a feed stands, worst first. A provider feed is checked; a manual list is not. */
 export function feedState(feed: Pick<FeedDef, "enabled">, st: FeedStatus | undefined): FeedState | null {
-  if (!feed.enabled) return "off";
+  if (feed.enabled === false) return "off";
   if (!st) return null;
   if (st.failures > 0) return "failing";
+  if (st.pending_update?.status === "rejected") return "rejected";
   if (st.pending_update?.status === "held") return "held";
   if (st.manual_retry_at) return "retry";
   if (st.busy) return "busy";
-  if (sum(st.totals) === 0) return "empty";
+  if (sum(st.totals) + st.original_signatures === 0) return "empty";
   return "ok";
 }
 
 export const FEED_STATE = {
   off: { label: "Off", tone: "neutral" },
   failing: { label: "Checks failing", tone: "critical" },
+  rejected: { label: "Update rejected", tone: "critical" },
   held: { label: "Update held", tone: "attention" },
   retry: { label: "Update waiting to run", tone: "attention" },
   busy: { label: "Updating now", tone: "info" },

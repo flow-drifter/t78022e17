@@ -32,7 +32,6 @@ fn returning_all_feeds_to_hot_still_waits_for_its_tier_change_dry_run() {
             types: vec![picket_rules::RuleType::Dns],
             tier: Tier::Hot,
             downloaded: false,
-            safety_check_against: vec![],
         }],
         max_shard_keys: 100_000,
         hot_max_mib: None,

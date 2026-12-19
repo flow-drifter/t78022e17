@@ -515,6 +515,7 @@ struct Run {
     salvaged: Option<Salvaged>,
     pieces: Vec<Piece>,
     open: PerType<u64>,
+    by_kind: crate::store::feed::MatchKindCounts,
     listed: PerType<Option<RunRef>>,
     /// The last listing run of each type as the store's row had it: when the feed's listing was
     /// last read from its source, which reading its file again does not change.
@@ -535,6 +536,7 @@ impl Run {
         Arc::new(FeedView {
             segs: self.pieces.iter().map(|p| p.seg.clone()).collect(),
             open: self.open,
+            by_kind: self.by_kind,
             listed: self.listed,
             dropped_min: self.dropped_min,
             ..FeedView::empty(self.dir, feed)
@@ -674,6 +676,7 @@ impl RebuildJob {
             salvaged: None,
             pieces: Vec::new(),
             open: [0; 3],
+            by_kind: crate::store::feed::MatchKindCounts::default(),
             listed: row.listed,
             listed_before: row.listed,
             dropped_min: [None; 3],
@@ -786,6 +789,7 @@ impl RebuildJob {
             run.removed[t] = run.removed[t].saturating_add(ch.removed[t]);
         }
         run.open = ch.open;
+        run.by_kind = ch.by_kind;
         run.listed = ch.listed;
         // The listing was read again, not listed again by its source: an entry last seen by
         // "every listing" was last seen at the run the store's row names, as before the damage.
@@ -873,6 +877,7 @@ impl RebuildJob {
             run: run.run.id,
             changed: true,
             open: run.open,
+            by_kind: run.by_kind,
             listed: run.listed,
             dropped_min: run.dropped_min,
         };
@@ -1029,6 +1034,7 @@ impl RebuildJob {
                     Some(salvaged) => {
                         let run = self.run.as_mut().context("no rebuild")?;
                         run.open = salvaged.open;
+                        run.by_kind = salvaged.by_kind;
                         run.dropped_min = salvaged.dropped_min;
                         let meta = salvaged.meta.clone();
                         run.salvaged = Some(salvaged);

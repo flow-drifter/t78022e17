@@ -1027,7 +1027,7 @@ pub fn scan_answers(
                         selected, mac, network, assignment, refusal, device_key
                  FROM events
                  WHERE qname = ?1 AND ts >= ?2 AND profile IN (SELECT value FROM json_each(?3))
-                   AND rcode = 'NOERROR'
+                   AND rcode = 'NOERROR' AND trial_only = 0
                    AND (coalesce(step, -1) <> 0 OR coalesce(match_kind, '') <> 'local')
                    AND (decision = 'allow' OR (decision = 'rewrite' AND (coalesce(answers_json, '[]') <> '[]'
                         OR coalesce(targets_json, '[]') <> '[]' OR coalesce(cname_json, '[]') <> '[]'

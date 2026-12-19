@@ -110,7 +110,7 @@ export interface RequestOptions {
   notesSession?: boolean;
 }
 
-/** A request URL: `undefined` and `null` leave a parameter out; `""` sends it empty (e.g. `safety_check_against=`: none). */
+/** A request URL: `undefined` and `null` leave a parameter out; `""` sends it empty. */
 export function buildUrl(path: string, query?: RequestOptions["query"]): string {
   const qs = new URLSearchParams();
   for (const [k, v] of Object.entries(query ?? {})) {

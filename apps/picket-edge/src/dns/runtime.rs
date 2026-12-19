@@ -193,6 +193,8 @@ pub struct ProfileRt {
     /// What core checks after the answer when `query_log` keeps no record (`EdgeConfig.checks`): the
     /// queries the edge sends `check` records for (edge.md §11; decision record 0042).
     pub checks: crate::logs::CheckRules,
+    /// Ready trial bundles observed for this profile (`EdgeConfig.trials`), at most 64.
+    pub trials: Vec<Arc<str>>,
 }
 
 /// One listener from the config.
@@ -468,6 +470,17 @@ impl DnsRuntime {
                         .get(id)
                         .map(crate::logs::CheckRules::new)
                         .unwrap_or_default(),
+                    trials: {
+                        let mut seen = BTreeSet::new();
+                        cfg.trials
+                            .get(id)
+                            .into_iter()
+                            .flatten()
+                            .filter(|b| seen.insert(b.as_str()))
+                            .take(64)
+                            .map(|b| Arc::<str>::from(b.as_str()))
+                            .collect()
+                    },
                 }),
             );
         }
