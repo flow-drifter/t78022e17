@@ -41,7 +41,7 @@ import {
 import { catalogPages, fieldName, newKind, ruleId, specs, yes, type Area, type Field, type Entry, type Values } from "./catalog";
 import type { DetailProps } from "./inventory";
 
-const providerName = /^[A-Za-z0-9._-]{1,64}$/;
+const providerName = /^[a-z0-9._-]{1,64}$/;
 
 const fieldSections = {
   "Connection details": icons.upstreams,
@@ -384,22 +384,22 @@ export function CatalogEditor({
     const edited = !!item && different(f.key);
     if (f.key === "operator") {
       // Provider names belong to the upstreams using them. Only presets survive their last use.
-      const names = new Map(presetOperators.map((name) => [name.toLowerCase(), name]));
+      const names = new Set(presetOperators);
       for (const { values } of data.upstreams) {
         const provider = String(values.operator ?? "").trim();
-        if (provider && !names.has(provider.toLowerCase())) names.set(provider.toLowerCase(), provider);
+        if (provider) names.add(provider);
       }
-      const options = [...names.values()].sort();
+      const options = [...names].sort();
       const typed = value.trim();
-      const newName = providerName.test(typed) && !names.has(typed.toLowerCase()) ? typed : undefined;
+      const newName = providerName.test(typed) && !names.has(typed) ? typed : undefined;
       if (newName) options.push(newName);
       return (
         <div key={f.key} className="field">
           <SettingLabel label={f.label} help={f.help} htmlFor={fieldId + f.key} />
-          <Autocomplete.Root items={options} value={value} onValueChange={change} openOnInputClick>
+          <Autocomplete.Root items={options} value={value} onValueChange={(name) => change(name.toLowerCase())} openOnInputClick>
             <Autocomplete.InputGroup className="provider-input">
               <Autocomplete.Input id={fieldId + f.key} aria-required="true" aria-label={f.label} aria-description={f.hint}
-                placeholder={f.placeholder} autoComplete="off" spellCheck={false} {...editMark(edited)} />
+                placeholder={f.placeholder} autoCapitalize="none" autoComplete="off" spellCheck={false} {...editMark(edited)} />
               <Autocomplete.Trigger className="icon" aria-label="Show DNS providers"><ChevronDown size={14} /></Autocomplete.Trigger>
             </Autocomplete.InputGroup>
             <Autocomplete.Portal>

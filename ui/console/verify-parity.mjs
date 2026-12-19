@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
 import { chromium, firefox } from "playwright-core";
 
 const engine = process.argv.includes("--firefox") ? firefox : chromium;
@@ -27,6 +28,8 @@ try {
   await at(".access-fields .inline-footer").waitFor({ state: "hidden" });
   assert.equal(await field("Core hostnames").inputValue(), "console.home.arpa");
   await open("browser");
+  const downloadWarning = at(".browser-integration .note.amber");
+  assert.equal(await downloadWarning.count(), 0);
   assert.equal(await at(".extension-address code").innerText(), "https://resolver.home.arpa:9853/dns-query");
   assert.match(await at(".subscription:not(.extension-address) code").innerText(), /^https:\/\/console.home.arpa:8444\//);
   await open("new/unifi");
@@ -154,6 +157,22 @@ try {
   assert.match(await field("Preset").innerText(), /Cloudflare Security/);
   assert.deepEqual(errors, []);
   console.log(engine.name(), "Cloudflare Security presets passed");
+
+  const path = fileURLToPath(new URL("../../target/console/Picket.html", import.meta.url));
+  await page.route(/^https?:\/\/console\.example\//, (route) => route.fulfill({ path, contentType: "text/html" }));
+  for (const protocol of ["http", "https"]) {
+    await page.goto(protocol + "://console.example/#browser");
+    const downloads = at(".extension-build a[download]");
+    await at(".extension-build").first().waitFor();
+    const warn = protocol === "http" && (await downloads.count()) > 0;
+    assert.equal(await downloadWarning.count(), warn ? 1 : 0);
+    if (warn) {
+      assert.match(await downloadWarning.innerText(), /checksum.*HTTPS before downloading/s);
+      assert.equal(await at(".browser-integration .note.amber ~ .extension-build a[download]").count(), await downloads.count());
+    }
+  }
+  assert.deepEqual(errors, []);
+  console.log(engine.name(), "extension download warnings passed");
 } finally {
   await browser.close();
 }

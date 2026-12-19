@@ -63,7 +63,7 @@ Review against main at `bef3b0f5`. The following gaps affect what an administrat
 | UniFi assignments | Replace the simulator’s single-edge preview and `read_id` with the current preview token. Confirm every affected network and gateway, then refresh the preview if inventory changes before save. |
 | Firewall delays | Handle `edge_fw_ack_late` in Alerts. Explain that DNS answered before access was confirmed, link to the affected gateway and its logs, and show recovery. Use incident-specific recovery steps when available. |
 | Evidence | Distinguish retained copies from total occurrences. Inform the user when copies were dropped or the evidence changed during export. Keep exported packets intact. |
-| Browser integration and query detail | Show one warning for extension downloads over plain HTTP. Give remaining technical JSON a shared copy action. |
+| Browser integration | The demo warns once above available extension downloads on HTTP. Verify the same placement with Core’s live packages. |
 | Account | Apply Core’s new-password rules. Test first login, expiry, throttling and failed sign-out during integration. |
 
 ### Placement and integration by area

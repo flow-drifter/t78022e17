@@ -3924,6 +3924,9 @@ input[type="number"]::-webkit-outer-spin-button {
 .browser-controls .segments button {
   flex: 1;
 }
+.browser-integration p + .note {
+  margin-top: 14px;
+}
 .extension-build {
   margin-top: 14px;
   padding-top: 14px;

@@ -13,7 +13,7 @@ import type { AsyncWaterfall, Explanation, Chart, IdentityInfo, JobsView } from 
 import schema from "../src/api/openapi.json";
 import fixtures from "virtual:review-data";
 import { uniFi, mac, gatewayOf, ids as networkIds } from "../demo/unifi";
-import { creation, ruleId, catalogPages, specs, initialCatalog, entry, trustStore, type Entry, type Area } from "./catalog";
+import { creation, demoId, ruleId, catalogPages, specs, initialCatalog, entry, trustStore, type Entry, type Area } from "./catalog";
 import { includesDns, recordManualRun, seed, LISTED, hex, startBuild, type DemoBundle } from "../demo/seed";
 import { wouldBlocks } from "../demo/protect";
 import { initInvestigate } from "../demo/investigate";
@@ -927,7 +927,7 @@ export function session() {
           throw Error("Choose a compatible bundle.");
         const ids = selected.map((f) => required(f.id, "feed ID"));
         for (const { file, format } of additions) {
-          const key = crypto.randomUUID();
+          const key = demoId();
           const name = escapeControl(provider.name + " · " + file);
           state.feeds.push({
             id: key,
@@ -1449,7 +1449,7 @@ export function session() {
     addEdge(name: string, key: string) {
       if (state.edges.some((e) => e.def.key?.replace(/=$/, "") === key)) throw Error("This key is already registered.");
       checkName("unifi", name);
-      const id = crypto.randomUUID();
+      const id = demoId();
       const intent = { id, name, key };
       const { effective } = api("/edge-drafts/resolve", "POST", intent) as ResolvedView;
       intents(state, "edges").set(id, intent);

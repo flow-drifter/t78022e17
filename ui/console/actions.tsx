@@ -1,7 +1,7 @@
 import { required } from "../demo/required";
 import { useFeedPolicy } from "./feed-policy";
 import { hasDraft } from "./drafts";
-import { creation, isArea, type Area } from "./catalog";
+import { creation, demoId, isArea, type Area } from "./catalog";
 import type { Duplicable } from "./layers";
 import { DnsAddresses, ProfilePolicy, useProfilePolicy } from "./profile-policy";
 import { icons } from "./icons";
@@ -178,7 +178,7 @@ export function Action({
   );
 }
 export function useDraftId(saved?: string) {
-  const [id] = useState(() => saved ?? crypto.randomUUID());
+  const [id] = useState(() => saved ?? demoId());
   return id;
 }
 type NameProps = {

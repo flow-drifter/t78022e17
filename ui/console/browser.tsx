@@ -4,7 +4,7 @@ import { ChevronDown, Download, ListFilter, Puzzle } from "lucide-react";
 import { extensions } from "virtual:review-data";
 import { CopyValue } from "./copy";
 import { BROWSER_LIST_VARIANTS } from "../src/lib/terms";
-import { Choice, profileOptions } from "./shared";
+import { Choice, Note, profileOptions } from "./shared";
 import type { Data } from "./model";
 
 function BrowserLists({ data }: { data: Data }) {
@@ -48,6 +48,11 @@ export function BrowserIntegration({ data }: { data: Data }) {
           <Puzzle /> Picket extension
         </h2>
         <p>Shows why a page was blocked and lets you request temporary access. Browser lists work without it.</p>
+        {location.protocol === "http:" && extensions.some((build) => build.href) && (
+          <Note severity="warning" title="Use HTTPS for downloads">
+            Someone could change both the extension and its checksum over HTTP. Reopen Picket over HTTPS before downloading.
+          </Note>
+        )}
         {extensions.map(({ browser, file, version, sha256, href }) => {
           const brave = browser === "brave";
           const name = brave ? "Brave" : "Firefox";

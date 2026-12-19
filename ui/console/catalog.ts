@@ -43,8 +43,18 @@ export function newKind(page: string) {
   return Object.hasOwn(creation, page) ? creation[page as keyof typeof creation] : undefined;
 }
 export type Values = Record<string, string | string[]> & { pattern?: string[]; omit?: string[] };
+// The offline demo can be served over HTTP, where randomUUID is unavailable.
+export function demoId() {
+  if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (required(bytes[6], "UUID version byte") & 0x0f) | 0x40;
+  bytes[8] = (required(bytes[8], "UUID variant byte") & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (n) => n.toString(16).padStart(2, "0")).join("");
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
+}
+
 // DNS rule IDs accept up to 32 lowercase letters, digits or underscores.
-export const ruleId = () => crypto.randomUUID().replaceAll("-", "");
+export const ruleId = () => demoId().replaceAll("-", "");
 export type DnsRule = {
   id: string;
   verdict: "block" | "clean" | "unknown";
