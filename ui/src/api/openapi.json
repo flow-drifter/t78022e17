@@ -5652,6 +5652,11 @@
             "const": "removed",
             "description": "Retention deleted the log file the cursor was in, or older rotated files before the oldest\nfile still kept in the requested range.",
             "type": "string"
+          },
+          {
+            "const": "unreadable",
+            "description": "The edge could not read a log file or its retention metadata.",
+            "type": "string"
           }
         ]
       },

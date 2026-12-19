@@ -1153,7 +1153,7 @@ describe("live diagnostics retention expiry, gaps on empty searches, and unavail
         body: {
           items: [],
           next_cursor: null,
-          gaps: ["removed", "dropped", "restarted"],
+          gaps: ["removed", "dropped", "restarted", "unreadable"],
         },
       },
     ]);
@@ -1161,6 +1161,7 @@ describe("live diagnostics retention expiry, gaps on empty searches, and unavail
     renderLive("/diagnostics/e-home?q=never-matches");
     expect(await screen.findByText("No matching log entries.")).toBeInTheDocument();
     expect(screen.getByText("Retention expiry")).toBeInTheDocument();
+    expect(screen.getByText("Unreadable diagnostic file")).toBeInTheDocument();
     expect(screen.getByText("Dropped log entries")).toBeInTheDocument();
     expect(screen.getByText("Process restarted")).toBeInTheDocument();
     expect(screen.getByText("Gateway diagnostic storage notice")).toBeInTheDocument();

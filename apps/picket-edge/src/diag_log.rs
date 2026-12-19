@@ -53,6 +53,7 @@ use crate::fsutil;
 pub const FILE: &str = "edge.log";
 /// The flag file: some file in the directory may have been written without a trusted clock.
 pub const UNDATED: &str = "edge.log.undated";
+const REMOVED: &str = "edge.log.removed";
 /// The allocation unit [`FileLog::keep_floor`] reserves in (the usual filesystem block).
 const BLOCK: u64 = 4096;
 /// Lines the writer thread's queue holds before they go to stderr instead.
@@ -518,13 +519,23 @@ impl FileLog {
 
     /// Deletes a rotated file, counting what it frees.
     fn remove(&mut self, p: &Path, m: &fs::Metadata) -> bool {
-        let gone = fs::remove_file(p).is_ok();
-        if gone {
-            self.delta = self
-                .delta
-                .saturating_add(fsutil::byte_delta(0, fsutil::allocated_bytes(m)));
+        let Some(dir) = p.parent() else { return false };
+        let range = deleted_range(p, m);
+        if fs::remove_file(p).is_err() {
+            return false;
         }
-        gone
+        self.delta = self
+            .delta
+            .saturating_add(fsutil::byte_delta(0, fsutil::allocated_bytes(m)));
+        // Never block reclaiming space on an optional history write, or count a failed unlink.
+        let marker = dir.join(REMOVED);
+        let allocated = || fs::symlink_metadata(&marker).map_or(0, |m| fsutil::allocated_bytes(&m));
+        let before = allocated();
+        if record_removal(dir, range).is_err() {
+            to_stderr(b"could not record diagnostic log retention\n");
+        }
+        self.delta = self.delta.saturating_add(fsutil::byte_delta(allocated(), before));
+        true
     }
 
     /// Leaves the SSD's free-space floor free (the spool's rule, so diagnostics never push it
@@ -559,7 +570,7 @@ impl FileLog {
         };
         let flag = dir.join(UNDATED);
         // A flag that can't be looked at counts as there.
-        let flagged = !matches!(fs::symlink_metadata(&flag), Err(e) if e.kind() == io::ErrorKind::NotFound);
+        let flagged = crate::diag_read::is_undated(dir);
         if synced && flagged {
             // Some files may carry a wrong clock's time: date them all from now, `edge.log`
             // included, then drop the flag. Nothing goes by age this time, nor while any of them
@@ -650,7 +661,7 @@ pub(crate) fn own_bytes(dir: &Path) -> u64 {
         return 0;
     }
     let euid = rustix::process::geteuid().as_raw();
-    let current = [FILE, UNDATED].into_iter().filter_map(|n| {
+    let current = [FILE, UNDATED, REMOVED].into_iter().filter_map(|n| {
         fs::symlink_metadata(dir.join(n)).ok().filter(|m| {
             // An `edge.log` the writer refuses (open to others) is never rotated, so never freed.
             m.is_file() && m.uid() == euid && (n != FILE || check_owner_mode(m, FILE).is_ok())
@@ -705,10 +716,80 @@ fn ends_mid_line(f: &File) -> io::Result<bool> {
 pub(crate) fn first_stamp(f: &File) -> Option<Timestamp> {
     let mut b = [0u8; 40];
     let n = f.read_at(&mut b, 0).ok()?;
-    let head = b.get(..n)?;
-    let end = head.iter().position(|&c| c == b' ')?;
-    let s = std::str::from_utf8(head.get(..end)?).ok()?;
-    picket_api::time::parse(s).ok()
+    crate::diag_read::stamp(b.get(..n)?)
+}
+
+/// Inclusive first and last stamps in microseconds. Keep separate ranges across idle
+/// periods. Bound the marker to a single small file, combining the oldest history first.
+type RemovedRange = (i64, i64);
+const MAX_RANGES: usize = 64;
+
+pub(crate) fn removals(dir: &Path) -> io::Result<Option<Vec<RemovedRange>>> {
+    let fd = fsutil::open_dir_nofollow(dir)?;
+    match fsutil::read_at_bounded(&fd, REMOVED, BLOCK) {
+        Ok((bytes, meta)) => {
+            check_owner_mode(&meta, REMOVED)?;
+            let ranges: Vec<RemovedRange> = serde_json::from_slice(&bytes)?;
+            if ranges.len() > MAX_RANGES || ranges.iter().any(|(lo, hi)| lo > hi) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(Some(ranges))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn record_removal(dir: &Path, range: Option<RemovedRange>) -> io::Result<()> {
+    let mut ranges = removals(dir)?.unwrap_or_default();
+    // Even an undated or unreadable deletion confirms a gap for an unbounded request.
+    if let Some(range) = range {
+        if ranges.len() >= MAX_RANGES {
+            let (lo, hi) = ranges.remove(0);
+            if let Some(first) = ranges.first_mut() {
+                *first = (lo.min(first.0), hi.max(first.1));
+            }
+        }
+        ranges.push(range);
+    }
+    let fd = fsutil::open_dir_nofollow(dir)?;
+    fsutil::atomic_write_at(
+        &fd,
+        REMOVED,
+        &serde_json::to_vec(&ranges)?,
+        fsutil::WriteOpts::mode(0o640),
+    )
+}
+
+/// Read the same stamps as the viewer, not mtime (which can be reset on clock sync).
+/// A clock step can put either extreme in the middle. Keep only the line prefix
+/// even for arbitrarily long or multi-line records.
+fn deleted_range(path: &Path, meta: &fs::Metadata) -> Option<RemovedRange> {
+    use std::io::{BufRead as _, BufReader, Read as _};
+    if crate::diag_read::is_undated(path.parent()?) {
+        return None;
+    }
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(fsutil::o_nofollow())
+        .open(path)
+        .ok()?;
+    let mut reader = BufReader::new(f.take(meta.len()));
+    let mut range: Option<RemovedRange> = None;
+    let mut head = Vec::with_capacity(40);
+    loop {
+        head.clear();
+        if (&mut reader).take(40).read_until(b'\n', &mut head).ok()? == 0 {
+            return range;
+        }
+        if !head.ends_with(b"\n") {
+            reader.skip_until(b'\n').ok()?;
+        }
+        if let Some(at) = crate::diag_read::stamp(&head) {
+            let t = at.as_microsecond();
+            range = Some(range.map_or((t, t), |(lo, hi)| (lo.min(t), hi.max(t))));
+        }
+    }
 }
 
 /// Renames `edge.log` to `edge.log.<n>`, `n` one past the highest there. A listing that fails
@@ -903,7 +984,7 @@ mod tests {
         assert_eq!(names(dir), ["edge.log", "edge.log.1"]);
         // A full keep_age from the sync, it goes.
         log.prune(dir, real + SignedDuration::from_hours(73), true);
-        assert_eq!(names(dir), ["edge.log"]);
+        assert_eq!(names(dir), ["edge.log", REMOVED]);
     }
 
     #[test]
@@ -991,13 +1072,16 @@ mod tests {
         let mut log = log_with(small());
         let now = Timestamp::now();
         log.write(dir, b"a", now, true).unwrap();
-        assert_eq!(names(dir), ["edge.log", "edge.log.2", "edge.log.3", "edge.log.4"]);
+        assert_eq!(
+            names(dir),
+            ["edge.log", "edge.log.2", "edge.log.3", "edge.log.4", REMOVED]
+        );
         // Age: three days on, every rotated file is past the window, but not while unsynced.
         let later = now + SignedDuration::from_hours(73);
         log_with(small()).prune(dir, later, false);
-        assert_eq!(names(dir).len(), 4);
+        assert_eq!(names(dir).len(), 5);
         log_with(small()).prune(dir, later, true);
-        assert_eq!(names(dir), ["edge.log"]);
+        assert_eq!(names(dir), ["edge.log", REMOVED]);
     }
 
     #[test]
@@ -1016,7 +1100,7 @@ mod tests {
         assert_eq!(log.delta, own(dir));
         // Pruning by age frees what it deletes.
         log.prune(dir, now + SignedDuration::from_hours(73), true);
-        assert_eq!(names(dir), ["edge.log"]);
+        assert_eq!(names(dir), ["edge.log", REMOVED]);
         assert_eq!(log.delta, own(dir));
     }
 
@@ -1041,7 +1125,7 @@ mod tests {
         }
         let e = log.write(dir, b"a", now, true).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::StorageFull);
-        assert_eq!(names(dir), ["edge.log"]);
+        assert_eq!(names(dir), ["edge.log", REMOVED]);
         assert_eq!(fs::metadata(dir.join(FILE)).unwrap().len(), 0);
     }
 
@@ -1067,7 +1151,7 @@ mod tests {
         let before = i64::try_from(own_bytes(dir)).unwrap();
         let mut log = FileLog::with_space(roomy_total, freed);
         log.write(dir, b"a", now, true).unwrap();
-        assert_eq!(names(dir), ["edge.log", "edge.log.4"]);
+        assert_eq!(names(dir), ["edge.log", "edge.log.4", REMOVED]);
         // The deleted files count as freed.
         assert_eq!(before + log.delta, i64::try_from(own_bytes(dir)).unwrap());
     }

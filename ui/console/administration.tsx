@@ -304,6 +304,7 @@ const gapReasons = {
   dropped: "Older entries are no longer available.",
   restarted: "Entries from before the restart are no longer available.",
   removed: "Older entries have expired under the retention policy.",
+  unreadable: "The gateway could not read a diagnostic file.",
 };
 
 export function Diagnostics({ ctx, source = "core", search }: { ctx: Context; source?: string; search: string }) {
