@@ -1059,9 +1059,18 @@ function QueryQuickActions({
       {showTemporary && <LiveTemporaryAllow detail={detail} edges={edges} flagged={flagged} />}
       {showPermanent && action && (
         <LivePermanentRule
+          key={detail.id}
           action={action}
           name={detail.qname}
-          log={{ profile: detail.profile, reason: detail.reason }}
+          log={{
+            profile: detail.profile,
+            reason: detail.reason,
+            decision: detail.decision,
+            qtype: detail.qtype,
+            source_addr: detail.source_addr,
+            device: detail.device,
+            ctag: detail.ctag,
+          }}
         />
       )}
     </QuickActions>

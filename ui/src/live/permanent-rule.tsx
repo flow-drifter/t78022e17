@@ -1,9 +1,15 @@
 import { useState } from "react";
+import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { ShieldBan, ShieldCheck } from "lucide-react";
+import { listEntities } from "@/api/entities";
+import { ApiError, errorMessage } from "@/api/errors";
+import { client, unwrap } from "@/api/http";
 import { useEntities } from "@/api/queries/entities";
+import { qk } from "@/api/queries/keys";
 import { useAppendFeedLines } from "@/api/queries/lists";
-import type { BundleDef, BundleFeed, FeedDef, LogRecord, ProfileDef } from "@/api/types";
+import type { BundleDef, BundleFeed, Explanation, FeedDef, LogRecord, ProfileDef } from "@/api/types";
 import { ruleFor, ruleReach, ruleSafe, type Action, type RuleReach } from "@/features/bundles/rule";
+import { outcomeName } from "@/features/check/preview";
 import { escapeControl } from "@/lib/text";
 import { Choice, FactList, Note, PanelAction, UnavailableAction } from "../../console/primitives";
 import { timestamp } from "../../console/time";
@@ -12,6 +18,10 @@ import { mapWriteError } from "./write-feedback";
 
 export type PermanentRuleType = "dns" | "ip";
 
+export type PermanentRuleLogContext = Partial<
+  Pick<LogRecord, "profile" | "reason" | "decision" | "qtype" | "source_addr" | "device" | "ctag">
+>;
+
 export interface ManualRuleDestination {
   feed: FeedDef & { id: string };
   reach: RuleReach;
@@ -19,6 +29,21 @@ export interface ManualRuleDestination {
   preferred: number;
   effectiveBundles: string[];
   effectiveProfiles: string[];
+}
+
+export interface ActiveLiveRewrite {
+  bundleId: string;
+  bundleName: string;
+  index: number;
+  kind: "rewrite" | "host_mapping";
+  bypassed: ReadonlySet<string>;
+  feedName?: string;
+}
+
+export interface LivePermanentRuleResolution {
+  choices: ManualRuleDestination[];
+  overridden: ManualRuleDestination[];
+  rewrite: ActiveLiveRewrite | null;
 }
 
 const IPV4_LITERAL = /^(?:\d{1,3}\.){3}\d{1,3}$/;
@@ -102,7 +127,7 @@ function destinationMatchesContext(
   action: Action,
   reach: RuleReach,
   profiles: readonly ProfileDef[],
-  log?: Pick<LogRecord, "profile" | "reason">,
+  log?: PermanentRuleLogContext,
   blockingReach?: RuleReach,
 ): { matches: boolean; uncovered: RuleReach["profiles"] } {
   const direct = new Set(reach.profiles.map(({ profile }) => profile.id));
@@ -133,6 +158,83 @@ function destinationMatchesContext(
   return { matches: true, uncovered: [] };
 }
 
+function hostMappingRewrites(
+  blockResponseType: string,
+  qtype: string | null | undefined,
+  outcome: unknown,
+): boolean {
+  if (blockResponseType !== "null_ip" || !outcome || typeof outcome !== "object") return false;
+  const ips = (outcome as { host_mapping?: unknown }).host_mapping;
+  if (!Array.isArray(ips)) return false;
+  const qt = (qtype || "A").toUpperCase();
+  if (qt === "A") return ips.some((ip) => typeof ip === "string" && !ip.includes(":"));
+  if (qt === "AAAA") return ips.some((ip) => typeof ip === "string" && ip.includes(":"));
+  return false;
+}
+
+function activeRewriteKind(
+  blockResponseType: string,
+  qtype: string | null | undefined,
+  outcome: unknown,
+): "rewrite" | "host_mapping" | null {
+  const kind = outcomeName(outcome);
+  if (kind === "rewrite") return "rewrite";
+  if (kind === "host_mapping" && hostMappingRewrites(blockResponseType, qtype, outcome)) {
+    return "host_mapping";
+  }
+  return null;
+}
+
+function findActiveLiveRewrite(
+  profile: ProfileDef | undefined,
+  bundles: readonly BundleDef[],
+  feeds: readonly FeedDef[],
+  explanations: Readonly<Record<string, Explanation | undefined>>,
+  qtype?: string | null,
+): ActiveLiveRewrite | null {
+  const blockOrder = profile?.block ?? [];
+  const blockResponseType = profile?.block_response?.type ?? "null_ip";
+  const bypassed = new Set<string>();
+  for (const [index, bundleId] of blockOrder.entries()) {
+    const res = Object.hasOwn(explanations, bundleId) ? explanations[bundleId] : undefined;
+    if (!res) continue;
+    if (outcomeName(res.outcome) === "exception") {
+      bypassed.add(bundleId);
+      continue;
+    }
+    // Keep scanning past `block` outcomes so destinations in a later rewriting bundle stay
+    // excluded (matching `ui/console/query.tsx`).
+    const rewriteKind = activeRewriteKind(blockResponseType, qtype, res.outcome);
+    if (!rewriteKind) continue;
+    const decisive = res.matches.find((m) => m.role === "decisive");
+    const feedId = decisive?.feed;
+    return {
+      bundleId,
+      bundleName: bundles.find((b) => b.id === bundleId)?.name || bundleId,
+      index,
+      kind: rewriteKind,
+      bypassed,
+      feedName: feedId ? (feeds.find((f) => f.id === feedId)?.name || feedId) : undefined,
+    };
+  }
+  return null;
+}
+
+function beatsActiveRewrite(
+  choice: ManualRuleDestination,
+  blockOrder: readonly string[],
+  rewrite: ActiveLiveRewrite,
+): boolean {
+  return choice.reach.bundles.some((b) => {
+    if (!b.id) return false;
+    const idx = blockOrder.indexOf(b.id);
+    if (idx < 0 || rewrite.bypassed.has(b.id)) return false;
+    // Inside a single bundle, `$dnsrewrite` runs before network block rules, whereas network
+    // block rules run before host-IP mappings (crates/picket-rules/src/matcher.rs).
+    return rewrite.kind === "host_mapping" ? idx <= rewrite.index : idx < rewrite.index;
+  });
+}
+
 /**
  * Computes eligible manual Adblock feed destinations for a permanent allow/block rule, respecting
  * both feed storage modes and per-bundle `rule_types` restrictions.
@@ -142,7 +244,7 @@ export function eligibleLiveManualFeeds(
   bundles: readonly BundleDef[],
   profiles: readonly ProfileDef[],
   action: Action,
-  log?: Pick<LogRecord, "profile" | "reason">,
+  log?: PermanentRuleLogContext,
   blockingReach?: RuleReach,
   ruleType: PermanentRuleType = "dns",
 ): ManualRuleDestination[] {
@@ -171,6 +273,166 @@ export function eligibleLiveManualFeeds(
   }
 
   return out.toSorted((a, b) => a.uncovered.length - b.uncovered.length || a.preferred - b.preferred);
+}
+
+/**
+ * Resolves manual Adblock feed destinations for a permanent rule, partitioning destinations that
+ * beat an active rewrite in block-bundle order from those the rewrite still overrides.
+ */
+export function resolveLivePermanentRuleDestinations(
+  feeds: readonly FeedDef[],
+  bundles: readonly BundleDef[],
+  profiles: readonly ProfileDef[],
+  action: Action,
+  log?: PermanentRuleLogContext,
+  blockingReach?: RuleReach,
+  ruleType: PermanentRuleType = "dns",
+  explanations?: Readonly<Record<string, Explanation | undefined>>,
+): LivePermanentRuleResolution {
+  const all = eligibleLiveManualFeeds(feeds, bundles, profiles, action, log, blockingReach, ruleType);
+  if (action !== "block" || ruleType !== "dns" || !log?.profile || !explanations) {
+    return { choices: all, overridden: [], rewrite: null };
+  }
+  const profile = profiles.find((p) => p.id === log.profile);
+  const rewrite = findActiveLiveRewrite(profile, bundles, feeds, explanations, log.qtype);
+  if (!rewrite) return { choices: all, overridden: [], rewrite: null };
+  const blockOrder = profile?.block ?? [];
+  const choices: ManualRuleDestination[] = [];
+  const overridden: ManualRuleDestination[] = [];
+  for (const choice of all) {
+    if (beatsActiveRewrite(choice, blockOrder, rewrite)) choices.push(choice);
+    else overridden.push(choice);
+  }
+  return { choices, overridden, rewrite };
+}
+
+function rewriteSourceLabel(rewrite: ActiveLiveRewrite): string {
+  const bundle = escapeControl(rewrite.bundleName);
+  return rewrite.feedName ? `${escapeControl(rewrite.feedName)} (${bundle})` : bundle;
+}
+
+function rewriteRuleNoun(rewrite: ActiveLiveRewrite): string {
+  return rewrite.kind === "host_mapping" ? "host mapping" : "rewrite rule";
+}
+
+function rewriteBlockedReason(rewrite: ActiveLiveRewrite): string {
+  const noun = rewriteRuleNoun(rewrite);
+  const editTarget = rewrite.feedName ? ` in ${escapeControl(rewrite.feedName)}` : "";
+  const scope = rewrite.kind === "host_mapping" ? "later bundles" : "available destinations";
+  return `The ${noun} in ${rewriteSourceLabel(rewrite)} takes precedence over block rules in ${scope}. Edit or remove that ${noun}${editTarget} instead.`;
+}
+
+function rewriteOverriddenChoiceReason(rewrite: ActiveLiveRewrite, feedName: string): string {
+  const noun = rewriteRuleNoun(rewrite);
+  return `The ${noun} in ${rewriteSourceLabel(rewrite)} now takes precedence over ${escapeControl(feedName)}. Edit that ${noun} instead.`;
+}
+
+function rewriteHintText(rewrite: ActiveLiveRewrite): string {
+  const noun = rewriteRuleNoun(rewrite);
+  const position = rewrite.kind === "host_mapping" ? "in or checked before" : "checked before";
+  return `Only feeds ${position} ${escapeControl(rewrite.bundleName)} can override its ${noun} in ${rewriteSourceLabel(rewrite)}. Edit that ${noun} if you want to change it there instead.`;
+}
+
+function orderedBlockBundles(profile: ProfileDef | undefined): string[] {
+  return [...new Set((profile?.block ?? []).filter(Boolean))];
+}
+
+class RewriteExplainError extends Error {
+  constructor(
+    readonly bundleId: string,
+    readonly detail: string,
+    cause: unknown,
+  ) {
+    super(detail, { cause });
+  }
+}
+
+function formatRewriteExplainError(err: unknown, bundles: readonly BundleDef[]): string {
+  if (err instanceof RewriteExplainError) {
+    const bundleName = bundles.find((b) => b.id === err.bundleId)?.name || err.bundleId;
+    return `Could not check active rewrite rules for ${escapeControl(bundleName)}: ${escapeControl(err.detail)}`;
+  }
+  return `Could not check active rewrite rules: ${escapeControl(errorMessage(err))}`;
+}
+
+interface RewriteExplainKey {
+  name: string;
+  profile: string;
+  bundles: string;
+  blockResponse: string;
+  qtype: string;
+  sourceAddr: string;
+  device: string;
+  ctag: string;
+}
+
+function makeRewriteExplainKey(
+  name: string,
+  profile: ProfileDef | undefined,
+  log: PermanentRuleLogContext | undefined,
+): RewriteExplainKey {
+  return {
+    name: name.toLowerCase(),
+    profile: log?.profile ?? "",
+    bundles: orderedBlockBundles(profile).join(","),
+    blockResponse: profile?.block_response?.type ?? "null_ip",
+    qtype: log?.qtype ?? "",
+    sourceAddr: log?.source_addr ?? "",
+    device: log?.device ?? "",
+    ctag: log?.ctag ?? "",
+  };
+}
+
+async function explainBlockBundlesForRewrite(
+  key: RewriteExplainKey,
+  signal?: AbortSignal,
+): Promise<Record<string, Explanation | undefined>> {
+  const explanations = Object.create(null) as Record<string, Explanation | undefined>;
+  const bundleIds = key.bundles ? key.bundles.split(",") : [];
+  const query = {
+    name: key.name,
+    ...(key.qtype ? { qtype: key.qtype } : {}),
+    ...(key.device ? { client: key.device } : {}),
+    ...(key.sourceAddr ? { source_addr: key.sourceAddr } : {}),
+    ...(key.ctag ? { tags: key.ctag } : {}),
+  };
+  for (const bundleId of bundleIds) {
+    if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    try {
+      const explanation = await unwrap(
+        client.GET("/api/ui/v1/bundles/{id}/explain", {
+          params: { path: { id: bundleId }, query },
+          signal,
+        }),
+      );
+      explanations[bundleId] = explanation;
+      if (activeRewriteKind(key.blockResponse, key.qtype, explanation.outcome) !== null) break;
+    } catch (err) {
+      if (signal?.aborted) throw err;
+      if (err instanceof ApiError && err.status === 404) continue;
+      throw new RewriteExplainError(bundleId, errorMessage(err), err);
+    }
+  }
+  return explanations;
+}
+
+function useRewritePrecedence(
+  key: RewriteExplainKey,
+  bundles: readonly BundleDef[],
+  enabled: boolean,
+) {
+  const explainQuery = useQuery({
+    queryKey: qk.bundleRewritePrecedence(key),
+    queryFn: ({ signal }) => explainBlockBundlesForRewrite(key, signal),
+    enabled,
+    retry: false,
+    refetchOnWindowFocus: false,
+  });
+  return {
+    checkingRewrite: enabled && explainQuery.isPending,
+    explainError: enabled && explainQuery.error ? formatRewriteExplainError(explainQuery.error, bundles) : null,
+    explanations: enabled ? explainQuery.data : undefined,
+  };
 }
 
 function profileListText(profiles: readonly ProfileDef[]): string {
@@ -239,6 +501,7 @@ function RuleReachSummary({
 
 interface ReviewedSnapshot {
   feedId: string;
+  feedName: string;
   bundleIds: string[];
   profileIds: string[];
   openedAtMs: number;
@@ -247,6 +510,7 @@ interface ReviewedSnapshot {
 function makeReviewedSnapshot(choice: ManualRuleDestination): ReviewedSnapshot {
   return {
     feedId: choice.feed.id,
+    feedName: choice.feed.name || choice.feed.id,
     bundleIds: choice.effectiveBundles,
     profileIds: choice.effectiveProfiles,
     openedAtMs: Date.now(),
@@ -268,9 +532,20 @@ function permanentRuleLabel(block: boolean, hasLog: boolean): string {
   return block ? "Block" : "Allow permanently";
 }
 
-function unavailableRuleReason(safe: boolean, loading: boolean): string {
-  if (!safe) return "This name cannot be added as a rule.";
-  if (loading) return "Loading manual feeds…";
+function unavailableRuleReason(opts: {
+  safe: boolean;
+  loading: boolean;
+  checkingRewrite: boolean;
+  explainError: string | null;
+  block: boolean;
+  rewrite: ActiveLiveRewrite | null;
+  overriddenCount: number;
+}): string {
+  if (!opts.safe) return "This name cannot be added as a rule.";
+  if (opts.loading) return "Loading manual feeds…";
+  if (opts.checkingRewrite) return "Checking active rewrite rules…";
+  if (opts.explainError) return opts.explainError;
+  if (opts.block && opts.rewrite && opts.overriddenCount > 0) return rewriteBlockedReason(opts.rewrite);
   return "No compatible enabled manual Adblock feed covers this profile.";
 }
 
@@ -283,10 +558,12 @@ function aggregateExpireAfter(choice: ManualRuleDestination | undefined, ruleTyp
 function ReachChangedNotice({
   activeChoice,
   fallbackChoice,
+  overriddenReason,
   onPin,
 }: {
   activeChoice: ManualRuleDestination | undefined;
   fallbackChoice: ManualRuleDestination | undefined;
+  overriddenReason: string | null;
   onPin: (choice: ManualRuleDestination) => void;
 }) {
   let actionControl = undefined;
@@ -303,13 +580,15 @@ function ReachChangedNotice({
       </button>
     );
   }
+  let message = "The selected manual feed is no longer eligible for this rule.";
+  if (activeChoice) {
+    message = "The bundles or profiles reached by this feed changed since you opened this dialog.";
+  } else if (overriddenReason) {
+    message = overriddenReason;
+  }
   return (
     <Note severity="warning" title="Destination reach changed" action={actionControl}>
-      <p>
-        {activeChoice
-          ? "The bundles or profiles reached by this feed changed since you opened this dialog."
-          : "The selected manual feed is no longer eligible for this rule."}
-      </p>
+      <p>{message}</p>
     </Note>
   );
 }
@@ -366,14 +645,66 @@ function hasReachChanged(reviewed: ReviewedSnapshot | null, activeChoice: Manual
   );
 }
 
+async function recheckBlockRewriteBeforeSubmit(opts: {
+  qc: QueryClient;
+  action: Action;
+  ruleType: PermanentRuleType;
+  cleanName: string;
+  log: PermanentRuleLogContext | undefined;
+  feeds: readonly FeedDef[];
+  bundles: readonly BundleDef[];
+  reviewed: ReviewedSnapshot;
+  activeChoice: ManualRuleDestination;
+}): Promise<void> {
+  if (
+    opts.action !== "block" ||
+    opts.ruleType !== "dns" ||
+    opts.log?.decision !== "rewrite" ||
+    !opts.log.profile
+  ) {
+    return;
+  }
+  let freshProfiles: ProfileDef[];
+  try {
+    freshProfiles = await opts.qc.query({
+      queryKey: qk.config("profiles"),
+      queryFn: ({ signal }) => listEntities("profiles", signal),
+      staleTime: 0,
+      retry: false,
+    });
+  } catch (e) {
+    throw new Error(escapeControl(errorMessage(e)), { cause: e });
+  }
+  const freshProfile = freshProfiles.find((p) => p.id === opts.log?.profile);
+  const key = makeRewriteExplainKey(opts.cleanName, freshProfile, opts.log);
+  let explanations: Record<string, Explanation | undefined>;
+  try {
+    explanations = await explainBlockBundlesForRewrite(key);
+  } catch (e) {
+    throw new Error(formatRewriteExplainError(e, opts.bundles), { cause: e });
+  }
+  opts.qc.setQueryData(qk.bundleRewritePrecedence(key), explanations);
+  const rewrite = findActiveLiveRewrite(freshProfile, opts.bundles, opts.feeds, explanations, opts.log.qtype);
+  if (rewrite && !beatsActiveRewrite(opts.activeChoice, freshProfile?.block ?? [], rewrite)) {
+    throw new Error(rewriteOverriddenChoiceReason(rewrite, opts.reviewed.feedName));
+  }
+}
+
 async function submitPermanentRule(opts: {
+  qc: QueryClient;
   safe: boolean;
   expiresAt: string | null | undefined;
   reviewed: ReviewedSnapshot | null;
   activeChoice: ManualRuleDestination | undefined;
   reachChanged: boolean;
+  checkingRewrite: boolean;
+  explainError: string | null;
   action: Action;
   ruleType: PermanentRuleType;
+  cleanName: string;
+  log: PermanentRuleLogContext | undefined;
+  feeds: readonly FeedDef[];
+  bundles: readonly BundleDef[];
   line: string;
   appendLines: ReturnType<typeof useAppendFeedLines>;
   notify: (msg: string) => void;
@@ -384,11 +715,28 @@ async function submitPermanentRule(opts: {
   if (isIsoExpiredNow(opts.expiresAt)) {
     throw new Error("The temporary allow already expired. Review the current query before adding a permanent rule.");
   }
+  if (opts.checkingRewrite) {
+    throw new Error("Still checking active rewrite rules for this profile.");
+  }
+  if (opts.explainError) {
+    throw new Error(opts.explainError);
+  }
   if (!opts.reviewed || !opts.activeChoice || opts.reachChanged) {
     throw new Error(
       "Destination eligibility or bundle reach changed while this panel was open. Review the updated reach before saving.",
     );
   }
+  await recheckBlockRewriteBeforeSubmit({
+    qc: opts.qc,
+    action: opts.action,
+    ruleType: opts.ruleType,
+    cleanName: opts.cleanName,
+    log: opts.log,
+    feeds: opts.feeds,
+    bundles: opts.bundles,
+    reviewed: opts.reviewed,
+    activeChoice: opts.activeChoice,
+  });
   try {
     await opts.appendLines.mutateAsync({
       id: opts.activeChoice.feed.id,
@@ -406,6 +754,14 @@ async function submitPermanentRule(opts: {
   }
 }
 
+interface DialogRewriteState {
+  checking: boolean;
+  error: string | null;
+  active: ActiveLiveRewrite | null;
+  overriddenCount: number;
+  overriddenReason: string | null;
+}
+
 function PermanentRuleDialogBody({
   cleanName,
   ruleType,
@@ -415,6 +771,7 @@ function PermanentRuleDialogBody({
   sourceExpired,
   feedExpire,
   reachChanged,
+  rewriteState,
   activeChoice,
   choices,
   choosing,
@@ -429,12 +786,14 @@ function PermanentRuleDialogBody({
   sourceExpired: boolean;
   feedExpire: string | undefined;
   reachChanged: boolean;
+  rewriteState: DialogRewriteState;
   activeChoice: ManualRuleDestination | undefined;
   choices: readonly ManualRuleDestination[];
   choosing: boolean;
   onStartChoosing: () => void;
   onPin: (choice: ManualRuleDestination) => void;
 }) {
+  const ready = !rewriteState.checking && !rewriteState.error;
   return (
     <>
       <div className="rule-summary">
@@ -455,10 +814,25 @@ function PermanentRuleDialogBody({
           appended line stays active until removed from the file.
         </p>
       )}
-      {reachChanged && (
-        <ReachChangedNotice activeChoice={activeChoice} fallbackChoice={choices[0]} onPin={onPin} />
+      {rewriteState.checking && (
+        <p role="status" aria-live="polite">
+          Checking active rewrite rules…
+        </p>
       )}
-      {activeChoice && (
+      {!rewriteState.checking && rewriteState.error && (
+        <Note severity="warning" title="Could not verify rewrite precedence">
+          <p>{rewriteState.error}</p>
+        </Note>
+      )}
+      {ready && reachChanged && (
+        <ReachChangedNotice
+          activeChoice={activeChoice}
+          fallbackChoice={choices[0]}
+          overriddenReason={rewriteState.overriddenReason}
+          onPin={onPin}
+        />
+      )}
+      {ready && activeChoice && (
         <>
           <DestinationPicker
             activeChoice={activeChoice}
@@ -468,6 +842,7 @@ function PermanentRuleDialogBody({
             onSelect={onPin}
           />
           <RuleReachSummary action={action} reach={activeChoice.reach} uncovered={activeChoice.uncovered} />
+          {rewriteState.active && rewriteState.overriddenCount > 0 && <p>{rewriteHintText(rewriteState.active)}</p>}
         </>
       )}
     </>
@@ -485,12 +860,13 @@ export function LivePermanentRule({
   action: Action;
   name: string;
   literalRule?: string;
-  log?: Pick<LogRecord, "profile" | "reason">;
+  log?: PermanentRuleLogContext;
   blockingReach?: RuleReach;
   /** Optional expiry timestamp of a temporary allow being promoted, revalidated before write. */
   expiresAt?: string | null;
 }) {
   const { notify } = useLiveSession();
+  const qc = useQueryClient();
   const feedsQuery = useEntities("feeds");
   const bundlesQuery = useEntities("bundles");
   const profilesQuery = useEntities("profiles");
@@ -509,26 +885,51 @@ export function LivePermanentRule({
     : { icon: <ShieldCheck />, title: "New allow rule", submit: "Add allow rule" };
   const label = permanentRuleLabel(block, Boolean(log));
 
-  const choices = eligibleLiveManualFeeds(
-    feedsQuery.data ?? [],
-    bundlesQuery.data ?? [],
-    profilesQuery.data ?? [],
-    action,
-    log,
-    blockingReach,
-    ruleType,
-  );
+  const feeds = feedsQuery.data ?? [];
+  const bundles = bundlesQuery.data ?? [];
+  const profiles = profilesQuery.data ?? [];
+  const rawChoices = eligibleLiveManualFeeds(feeds, bundles, profiles, action, log, blockingReach, ruleType);
+  const targetProfile = log?.profile ? profiles.find((p) => p.id === log.profile) : undefined;
+  const explainKey = makeRewriteExplainKey(cleanName, targetProfile, log);
+  const needsRewriteCheck =
+    safe &&
+    block &&
+    ruleType === "dns" &&
+    log?.decision === "rewrite" &&
+    Boolean(log.profile) &&
+    rawChoices.length > 0 &&
+    Boolean(explainKey.bundles);
+  const { checkingRewrite, explainError, explanations } = useRewritePrecedence(explainKey, bundles, needsRewriteCheck);
+
+  const { choices, overridden, rewrite } =
+    checkingRewrite || explainError !== null
+      ? { choices: [] as ManualRuleDestination[], overridden: [] as ManualRuleDestination[], rewrite: null }
+      : resolveLivePermanentRuleDestinations(feeds, bundles, profiles, action, log, blockingReach, ruleType, explanations);
 
   // When a confirmation panel is open, pin the reviewed destination rather than silently switching
   // to another feed if background refreshes invalidate the chosen one.
   const activeChoice = reviewed ? choices.find((c) => c.feed.id === reviewed.feedId) : choices[0];
   const reachChanged = hasReachChanged(reviewed, activeChoice);
   const loading = feedsQuery.isPending || bundlesQuery.isPending || profilesQuery.isPending;
+  const overriddenReason =
+    reviewed && !activeChoice && rewrite && overridden.some((c) => c.feed.id === reviewed.feedId)
+      ? rewriteOverriddenChoiceReason(rewrite, reviewed.feedName)
+      : null;
 
-  if (!safe || (!reviewed && !activeChoice)) {
+  if (!safe || (!reviewed && (checkingRewrite || explainError !== null || !activeChoice))) {
     if (!log) return null;
     return (
-      <UnavailableAction reason={unavailableRuleReason(safe, loading)}>
+      <UnavailableAction
+        reason={unavailableRuleReason({
+          safe,
+          loading,
+          checkingRewrite,
+          explainError,
+          block,
+          rewrite,
+          overriddenCount: overridden.length,
+        })}
+      >
         {actionCopy.icon}
         {label}
       </UnavailableAction>
@@ -540,7 +941,8 @@ export function LivePermanentRule({
   const sourceExpired = reviewed !== null && isIsoExpired(expiresAt, reviewed.openedAtMs);
   const feedExpire = aggregateExpireAfter(activeChoice, ruleType);
   const targetDesc = ruleType === "ip" ? "IP address" : "name and its subdomains";
-  const submitDisabled = !activeChoice || reachChanged || sourceExpired || appendLines.isPending;
+  const submitDisabled =
+    checkingRewrite || explainError !== null || !activeChoice || reachChanged || sourceExpired || appendLines.isPending;
 
   return (
     <PanelAction
@@ -555,15 +957,28 @@ export function LivePermanentRule({
         setChoosing(false);
         pinChoice(choices[0]);
       }}
+      onOpenChange={(open) => {
+        if (!open) {
+          setChoosing(false);
+          setReviewed(null);
+        }
+      }}
       apply={() =>
         submitPermanentRule({
+          qc,
           safe,
           expiresAt,
           reviewed,
           activeChoice,
           reachChanged,
+          checkingRewrite,
+          explainError,
           action,
           ruleType,
+          cleanName,
+          log,
+          feeds,
+          bundles,
           line,
           appendLines,
           notify,
@@ -579,6 +994,13 @@ export function LivePermanentRule({
         sourceExpired={sourceExpired}
         feedExpire={feedExpire}
         reachChanged={reachChanged}
+        rewriteState={{
+          checking: checkingRewrite,
+          error: explainError,
+          active: rewrite,
+          overriddenCount: overridden.length,
+          overriddenReason,
+        }}
         activeChoice={activeChoice}
         choices={choices}
         choosing={choosing}
