@@ -1,6 +1,8 @@
 //! `hello` and `heartbeat` contents (api.md §3).
 
-use picket_api::session::{CgroupMem, CpuMs, Have, Heartbeat, Hello, InProgress, LogsInfo, SpoolInfo};
+use picket_api::session::{
+    CgroupMem, CpuMs, DnsEndpoint, Have, Heartbeat, Hello, InProgress, LogsInfo, SpoolInfo,
+};
 use picket_api::time::Timestamp;
 
 use crate::convergence::have_configs;
@@ -172,6 +174,24 @@ pub async fn heartbeat(edge: &Edge, helper_cpu: &mut HelperCpu) -> Heartbeat {
         host: Some(picket_api::host::this_host()),
         diag_log: Some(edge.storage.diag_log()),
         unifi_networks: crate::network_dns::report_in(edge, &active),
+        guard: edge.guard.load_full().map(|g| (*g).clone()),
+        dns_endpoints: edge
+            .dns
+            .listeners
+            .status()
+            .iter()
+            .map(|l| DnsEndpoint {
+                id: l.id.clone(),
+                proto: l.proto,
+                bind: l.bind.clone(),
+                addresses: l
+                    .local
+                    .as_ref()
+                    .map(|addrs| addrs.iter().map(ToString::to_string).collect())
+                    .unwrap_or_default(),
+                bound: l.state == crate::dns::listeners::ListenerState::Bound,
+            })
+            .collect(),
     }
 }
 

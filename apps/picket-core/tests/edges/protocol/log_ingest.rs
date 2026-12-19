@@ -413,6 +413,88 @@ async fn temporary_allows_stay_within_the_edges_share() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn ended_temporary_allows_do_not_block_active_replacements() {
+    let c = common::start_core(plain()).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let cap = picket_core::logs::ingest::MAX_TEMP_ALLOWS_PER_EDGE;
+    let edge = a.id.clone();
+    c.state
+        .db
+        .write(move |conn| {
+            let tx = conn.transaction()?;
+            let t = picket_core::clock::host_now_ts();
+            for i in 0..cap {
+                tx.execute(
+                    "INSERT INTO temp_allows(edge_id, allow_id, created_at, ended_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?3, ?3)",
+                    rusqlite::params![edge, format!("ended-{i}"), t],
+                )?;
+            }
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let now = Timestamp::now();
+    let created = json!({
+        "t": "allow", "ts": ts(now), "boot": "b1", "seq": 1, "action": "created",
+        "allow_id": "active-1", "source_addr": "192.168.1.140",
+        "kind": "ip", "target": "100.100.100.100", "via": "extension"
+    });
+    let revoked = json!({
+        "t": "allow", "ts": ts(now + jiff::SignedDuration::from_secs(1)), "boot": "b1", "seq": 2,
+        "action": "revoked", "allow_id": "active-1", "source_addr": "192.168.1.140",
+        "kind": "ip", "target": "100.100.100.100", "via": "extension"
+    });
+    let replacement = json!({
+        "t": "allow", "ts": ts(now + jiff::SignedDuration::from_secs(2)), "boot": "b1", "seq": 3,
+        "action": "created", "allow_id": "active-2", "source_addr": "192.168.1.140",
+        "kind": "ip", "target": "100.100.100.101", "via": "extension"
+    });
+    let r = a.post_logs(&[created, revoked, replacement]).await;
+    assert_eq!(r.status(), 200);
+    let active1_ended: Option<i64> = q1(
+        &c,
+        "SELECT 1 FROM temp_allows WHERE edge_id = ?1 AND allow_id = 'active-1' AND ended_at IS NOT NULL",
+        vec![a.id.clone()],
+    )
+    .await;
+    assert_eq!(
+        active1_ended,
+        Some(1),
+        "revoked allow must be marked ended without failing on WITHOUT ROWID pruning"
+    );
+    let evicted: Option<i64> = q1(
+        &c,
+        "SELECT 1 FROM temp_allows WHERE edge_id = ?1 AND allow_id = 'ended-0'",
+        vec![a.id.clone()],
+    )
+    .await;
+    assert_eq!(
+        evicted, None,
+        "oldest ended row must be evicted once cap is exceeded"
+    );
+    let active2: Option<i64> = q1(
+        &c,
+        "SELECT 1 FROM temp_allows WHERE edge_id = ?1 AND allow_id = 'active-2' AND ended_at IS NULL",
+        vec![a.id.clone()],
+    )
+    .await;
+    assert_eq!(
+        active2,
+        Some(1),
+        "replacement allow stored despite 50k ended rows"
+    );
+    let ended_count: Option<i64> = q1(
+        &c,
+        "SELECT count(*) FROM temp_allows WHERE edge_id = ?1 AND ended_at IS NOT NULL",
+        vec![a.id.clone()],
+    )
+    .await;
+    assert_eq!(ended_count, Some(cap), "ended history stays bounded at cap");
+}
+
 /// A batch of `q` records from `boot`, seqs `seqs`, all at `at` by the edge's clock, decoded
 /// at core time `now`.
 fn clamped_batch(
@@ -1457,7 +1539,7 @@ async fn key_change_before_unifi_inventory_and_topology_storage_commits_nothing(
                 "networks": [{"id": "lan", "name": "LAN", "purpose": "corporate", "subnets": ["192.0.2.0/24"], "enabled": true}],
                 "clients": [{"id": "c-1", "mac": mac, "name": "Initial", "network_id": "lan", "groups": ["g-kids"], "active": true}],
                 "devices": [],
-                "groups": [{"id": "g-kids", "name": "Picket:Profile:kids", "members": [mac]}],
+                "groups": [{"id": "g-kids", "name": "Picket:Default:kids", "members": [mac]}],
                 "tags": []
             }
         });

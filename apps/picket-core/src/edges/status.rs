@@ -440,6 +440,10 @@ fn condition_steps(c: &Condition, dns: &crate::settings::EdgeDnsSettings) -> Opt
              ap_guard.ssh_key_path in edge.json) and that the access point is reachable from the gateway."
                 .into(),
         ),
+        "unifi_nat" => Some(format!(
+            "Check the gateway's UniFi controller write permissions and Policy Table NAT rules for port 53 \
+             (target port {dns_port}). Remove any conflicting administrator rule or dismiss released entries once checked."
+        )),
         _ => None,
     }
 }
@@ -559,26 +563,33 @@ fn condition_alert_in(
     Ok(())
 }
 
+/// Context shared across condition and NAT alert application inside one status transaction.
+struct AlertApply<'a> {
+    alerts: &'a Alerts,
+    edge_id: &'a str,
+    edge_name: &'a str,
+    now: Timestamp,
+}
+
 /// Applies a condition snapshot (a hello or a stored heartbeat) in `tx`: each held condition
 /// raises once past its threshold, and each open condition alert of the edge that `list`
-/// doesn't carry resolves (core.md §9). Resolving against the open alerts, not against the
-/// previous report, also clears an alert raised late by the watcher.
+/// doesn't carry resolves. Resolving against the open alerts, not against the previous report,
+/// also clears an alert raised late by the watcher.
 fn apply_snapshot_in(
-    alerts: &Alerts,
+    ctx: &AlertApply<'_>,
     tx: &Transaction<'_>,
-    edge: &str,
     specs: &[ConditionAlert],
     list: &[Condition],
-    now: Timestamp,
+    retain_keys: &std::collections::HashSet<String>,
     ch: &mut Changes,
 ) -> rusqlite::Result<()> {
     for a in specs {
-        condition_alert_in(alerts, tx, a, a.since, now, ch)?;
+        condition_alert_in(ctx.alerts, tx, a, a.since, ctx.now, ch)?;
     }
     let carried: std::collections::HashSet<String> = list
         .iter()
         .filter_map(|c| {
-            condition_alert(&c.kind).map(|(k, _)| condition_key(k.kind(), edge, c.key.as_deref()))
+            condition_alert(&c.kind).map(|(k, _)| condition_key(k.kind(), ctx.edge_id, c.key.as_deref()))
         })
         .collect();
     let kinds = serde_json::to_string(CONDITION_ALERT_KINDS).unwrap_or_else(|_| "[]".into());
@@ -587,12 +598,385 @@ fn apply_snapshot_in(
             "SELECT dedupe_key FROM alerts WHERE edge_id = ?1 AND state = 'open'
                AND kind IN (SELECT value FROM json_each(?2))",
         )?;
-        st.query_map(params![edge, kinds], |r| r.get(0))?
+        st.query_map(params![ctx.edge_id, kinds], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?
     };
-    let cleared = json!({"cleared": crate::util::ts(&now)});
-    for key in open.iter().filter(|k| !carried.contains(*k)) {
-        alerts.resolve_in(tx, key, Some(&cleared), ch)?;
+    let cleared = json!({"cleared": crate::util::ts(&ctx.now)});
+    for key in open
+        .iter()
+        .filter(|k| !carried.contains(*k) && !retain_keys.contains(*k))
+    {
+        ctx.alerts.resolve_in(tx, key, Some(&cleared), ch)?;
+    }
+    Ok(())
+}
+
+/// True when `applied.controller_nat` affirmatively reports at least one intent for `fam` and
+/// every intent for `fam` is verified with no unverified repair gap outstanding.
+fn family_affirmatively_verified(applied: &picket_api::session::Applied, fam: &str) -> bool {
+    let mut saw = false;
+    for res in applied.controller_nat.values() {
+        if res.family.as_str() != fam {
+            continue;
+        }
+        saw = true;
+        if res.state != picket_api::unifi_nat::NatState::Verified
+            || res.repaired.as_ref().is_some_and(|r| !r.fully_verified)
+        {
+            return false;
+        }
+    }
+    saw
+}
+
+/// Which address families (`[ipv4, ipv6]`) still have a desired UniFi NAT redirect on `edge_id`
+/// (under its active controller generation and own bindings). When a family is no longer wanted
+/// (controller removed, last network unmanaged, or IPv6 switched to `reject`), an unverified
+/// repair-gap flag for that family can clear cleanly.
+fn edge_wants_nat_families_in(tx: &Transaction<'_>, edge_id: &str) -> rusqlite::Result<[bool; 2]> {
+    let Some(gen_id): Option<String> = tx
+        .query_row(
+            "SELECT generation FROM unifi_controllers WHERE edge_id = ?1",
+            [edge_id],
+            |r| r.get(0),
+        )
+        .optional()?
+    else {
+        return Ok([false, false]);
+    };
+    let mut st = tx.prepare_cached(
+        "SELECT object_id FROM unifi_bindings
+           WHERE edge_id = ?1 AND generation = ?2 AND additional = 0",
+    )?;
+    let bound_nets: std::collections::HashSet<String> = st
+        .query_map(params![edge_id, gen_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if bound_nets.is_empty() {
+        return Ok([false, false]);
+    }
+    let settings_json: Option<String> = tx
+        .query_row("SELECT settings_json FROM edges WHERE id = ?1", [edge_id], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    let ipv6 = settings_json
+        .and_then(|s| serde_json::from_str::<crate::config::model::EdgeSettings>(&s).ok())
+        .is_some_and(|s| {
+            s.unifi.networks.iter().any(|p| {
+                bound_nets.contains(&p.network) && p.ipv6 == picket_api::unifi_nat::Ipv6Dns::Redirect
+            })
+        });
+    Ok([true, ipv6])
+}
+
+/// Updates the typed `edge_status.nat_repair_unverified_{ipv4,ipv6}` columns and returns the
+/// `edge_redirect_missing` dedupe keys that must stay open because the report still carries an
+/// unverified repair gap or lacks affirmative verification while a UniFi redirect is still wanted.
+fn nat_retain_keys_in(
+    tx: &Transaction<'_>,
+    edge_id: &str,
+    applied: &picket_api::session::Applied,
+    is_hello: bool,
+) -> rusqlite::Result<std::collections::HashSet<String>> {
+    let mut unverified_now = [false, false];
+    for res in applied.controller_nat.values() {
+        if res.repaired.as_ref().is_some_and(|r| !r.fully_verified) {
+            match res.family {
+                picket_api::unifi_nat::Family::Ipv4 => unverified_now[0] = true,
+                picket_api::unifi_nat::Family::Ipv6 => unverified_now[1] = true,
+            }
+        }
+    }
+    let prev: (i64, i64) = tx
+        .query_row(
+            "SELECT nat_repair_unverified_ipv4, nat_repair_unverified_ipv6 FROM edge_status WHERE edge_id = ?1",
+            [edge_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .unwrap_or((0, 0));
+    let wants = edge_wants_nat_families_in(tx, edge_id)?;
+    let mut next_flags = [false, false];
+    let mut retain = std::collections::HashSet::new();
+    for (idx, fam) in [(0usize, "ipv4"), (1usize, "ipv6")] {
+        let verified = family_affirmatively_verified(applied, fam);
+        let was_unverified = if idx == 0 { prev.0 != 0 } else { prev.1 != 0 };
+        let keep_flag = unverified_now[idx] || (was_unverified && wants[idx] && !verified);
+        next_flags[idx] = keep_flag;
+        if keep_flag || (is_hello && wants[idx] && !verified) {
+            retain.insert(format!("edge_redirect_missing:{edge_id}:{fam}"));
+        }
+    }
+    let f4 = i64::from(next_flags[0]);
+    let f6 = i64::from(next_flags[1]);
+    if (f4, f6) != prev {
+        upsert_status(
+            tx,
+            edge_id,
+            &[
+                ("nat_repair_unverified_ipv4", &f4),
+                ("nat_repair_unverified_ipv6", &f6),
+            ],
+        )?;
+    }
+    Ok(retain)
+}
+
+#[derive(Default)]
+struct CleanupGroup<'a> {
+    failed: Option<&'a picket_api::unifi_nat::NatRule>,
+    removed_marker: Option<&'a str>,
+}
+
+/// Processes UniFi NAT cleanup failures and repair verification outcomes reported in a hello or
+/// stored heartbeat:
+/// - Routine successful cleanup stays silent; failed cleanup raises/updates `network_cleanup_failed`
+///   and clears only once no marker for that network and family still reports a cleanup error.
+/// - Verified repairs with uninterrupted gateway firewall coverage log an auto-resolved
+///   `dns_redirect_repaired` operational notice.
+/// - Unexpected gaps with confirmed or possible exposure raise a `dns_redirect_exposure` security
+///   warning requiring manual review, keeping `detected_at`, `verified_at`, `unprotected_from`,
+///   `protected_at` and incident-specific `steps`.
+fn apply_nat_cleanup_alerts_in(
+    ctx: &AlertApply<'_>,
+    tx: &Transaction<'_>,
+    applied: &picket_api::session::Applied,
+    ch: &mut Changes,
+) -> rusqlite::Result<()> {
+    let mut cleanup_groups: BTreeMap<(&str, picket_api::unifi_nat::Family), CleanupGroup<'_>> =
+        BTreeMap::new();
+    for r in applied.controller_nat_rules.values() {
+        let entry = cleanup_groups.entry((r.network.as_str(), r.family)).or_default();
+        if r.remove && r.error.is_some() && r.state != picket_api::unifi_nat::RuleState::Removed {
+            if entry.failed.is_none_or(|prev| r.marker < prev.marker) {
+                entry.failed = Some(r);
+            }
+        } else if r.state == picket_api::unifi_nat::RuleState::Removed && entry.removed_marker.is_none() {
+            entry.removed_marker = Some(r.marker.as_str());
+        }
+    }
+
+    for ((network, family), group) in cleanup_groups {
+        let key = format!(
+            "network_cleanup_failed:{}:{network}:{}",
+            ctx.edge_id,
+            family.as_str()
+        );
+        if let Some(r) = group.failed
+            && let Some(err) = &r.error
+        {
+            let reason = crate::util::sanitize_for_message(&err.detail, 256);
+            let steps = vec![
+                format!("Verify UniFi controller write permissions for {}.", ctx.edge_name),
+                format!(
+                    "Check {} redirect cleanup on network {} in UniFi Policy Table.",
+                    r.family.as_str().to_uppercase(),
+                    crate::util::sanitize_for_message(&r.network, 64),
+                ),
+            ];
+            let spec = RaiseSpec::new(
+                "network_cleanup_failed",
+                Severity::Warning,
+                key,
+                format!(
+                    "{} couldn't remove an obsolete {} DNS redirect",
+                    ctx.edge_name,
+                    r.family.as_str().to_uppercase()
+                ),
+                json!({
+                    "edge": ctx.edge_id,
+                    "network": r.network,
+                    "family": r.family.as_str(),
+                    "marker": r.marker,
+                    "rule_id": r.rule_id,
+                    "code": err.code,
+                    "reason": reason,
+                    "steps": steps,
+                }),
+            )
+            .edge(ctx.edge_id);
+            if ctx
+                .alerts
+                .condition_in(tx, &spec, Some(ctx.now), Duration::ZERO, ctx.now, ch)?
+            {
+                ctx.alerts.refresh_open_in(tx, &spec, ch)?;
+            }
+        } else if let Some(marker) = group.removed_marker {
+            ctx.alerts.resolve_in(
+                tx,
+                &key,
+                Some(&json!({"cleared": crate::util::ts(&ctx.now), "marker": marker})),
+                ch,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn apply_nat_alerts_in(
+    ctx: &AlertApply<'_>,
+    tx: &Transaction<'_>,
+    applied: &picket_api::session::Applied,
+    ch: &mut Changes,
+) -> rusqlite::Result<()> {
+    apply_nat_cleanup_alerts_in(ctx, tx, applied, ch)?;
+
+    for res in applied.controller_nat.values() {
+        let Some(rep) = &res.repaired else {
+            continue;
+        };
+        let net = res.network.as_deref().unwrap_or(&res.key);
+        let rule_raw = res.rule_description.as_deref().unwrap_or("PicketEdge:DNS");
+        let rule = crate::util::sanitize_for_message(rule_raw, 64);
+        let fam = res.family.as_str();
+        if !rep.fully_verified {
+            // Retain a critical condition while protection is still missing or unverified.
+            let crit_key = format!("edge_redirect_missing:{}:{fam}", ctx.edge_id);
+            let steps = vec![
+                format!(
+                    "Verify that {rule} on {} ({}) is active in UniFi Policy Table for TCP and UDP port 53.",
+                    ctx.edge_name,
+                    crate::util::sanitize_for_message(net, 64),
+                ),
+                format!("Confirm the gateway helper reports active {fam} DNS coverage for this network."),
+                "Confirm UniFi gateway DNS firewall policies are ordered above catch-all rules.".to_string(),
+            ];
+            let spec = RaiseSpec::new(
+                "edge_redirect_missing",
+                Severity::Critical,
+                crit_key,
+                format!(
+                    "{}: {fam} DNS protection unverified after redirect gap",
+                    ctx.edge_name
+                ),
+                json!({
+                    "edge": ctx.edge_id,
+                    "network": net,
+                    "family": fam,
+                    "rule": rule,
+                    "detected_at": rep.detected_at,
+                    "unprotected_from": rep.unprotected_from,
+                    "steps": steps,
+                }),
+            )
+            .edge(ctx.edge_id);
+            if ctx
+                .alerts
+                .condition_in(tx, &spec, Some(ctx.now), Duration::ZERO, ctx.now, ch)?
+            {
+                ctx.alerts.refresh_open_in(tx, &spec, ch)?;
+            }
+            continue;
+        }
+        if rep.uninterrupted_protection {
+            let key = format!(
+                "dns_redirect_repaired:{}:{net}:{fam}:{}",
+                ctx.edge_id, rep.detected_at
+            );
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM alerts WHERE dedupe_key = ?1)",
+                params![&key],
+                |r| r.get(0),
+            )?;
+            if exists {
+                continue;
+            }
+            let steps = vec![
+                format!("Detected missing {rule} redirect while gateway DNS firewall blocked direct DNS."),
+                format!(
+                    "Recreated {} DNAT redirect rule and verified controller read-back and helper TCP/UDP coverage.",
+                    fam.to_uppercase()
+                ),
+            ];
+            let spec = RaiseSpec::new(
+                "dns_redirect_repaired",
+                Severity::Info,
+                key.clone(),
+                format!("{} · {} DNS redirect restored", ctx.edge_name, fam.to_uppercase()),
+                json!({
+                    "edge": ctx.edge_id,
+                    "network": net,
+                    "family": fam,
+                    "rule": rule,
+                    "detected_at": rep.detected_at,
+                    "verified_at": rep.verified_at,
+                    "uninterrupted_protection": true,
+                    "steps": steps,
+                }),
+            )
+            .edge(ctx.edge_id);
+            ctx.alerts.raise_in(tx, &spec, ch)?;
+            ctx.alerts.resolve_in(
+                tx,
+                &key,
+                Some(&json!({
+                    "verified_at": rep.verified_at,
+                    "uninterrupted_protection": true,
+                })),
+                ch,
+            )?;
+        } else {
+            let key = format!(
+                "dns_redirect_exposure:{}:{net}:{fam}:{}",
+                ctx.edge_id, rep.detected_at
+            );
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM alerts WHERE dedupe_key = ?1)",
+                params![&key],
+                |r| r.get(0),
+            )?;
+            if exists {
+                continue;
+            }
+            let steps = vec![
+                format!(
+                    "Detected missing {rule} redirect without verified uninterrupted gateway DNS firewall coverage on {}.",
+                    ctx.edge_name
+                ),
+                format!(
+                    "Recreated {} DNAT redirect rule and verified controller read-back and helper TCP/UDP coverage.",
+                    fam.to_uppercase()
+                ),
+                format!(
+                    "Review UniFi traffic logs between {} and {} before resolving this alert.",
+                    crate::util::sanitize_for_message(
+                        rep.unprotected_from.as_deref().unwrap_or(&rep.detected_at),
+                        64
+                    ),
+                    crate::util::sanitize_for_message(
+                        rep.protected_at
+                            .as_deref()
+                            .or(rep.verified_at.as_deref())
+                            .unwrap_or(&rep.detected_at),
+                        64
+                    ),
+                ),
+            ];
+            let spec = RaiseSpec::new(
+                "dns_redirect_exposure",
+                Severity::Warning,
+                key,
+                format!(
+                    "{} · DNS protection interrupted ({})",
+                    ctx.edge_name,
+                    fam.to_uppercase()
+                ),
+                json!({
+                    "edge": ctx.edge_id,
+                    "network": net,
+                    "family": fam,
+                    "rule": rule,
+                    "detected_at": rep.detected_at,
+                    "verified_at": rep.verified_at,
+                    "unprotected_from": rep.unprotected_from,
+                    "protected_at": rep.protected_at,
+                    "uninterrupted_protection": false,
+                    "steps": steps,
+                }),
+            )
+            .edge(ctx.edge_id);
+            ctx.alerts.raise_in(tx, &spec, ch)?;
+        }
     }
     Ok(())
 }
@@ -923,6 +1307,7 @@ pub async fn on_hello(
                 &[
                     ("last_seen", &now_s),
                     ("hello_json", &hello_json),
+                    ("edge_version", &h.edge_version),
                     ("conditions_json", &conditions),
                     ("applied_json", &applied_json),
                     ("session_addr", &addr),
@@ -933,10 +1318,20 @@ pub async fn on_hello(
             if let Some(u) = &h.update {
                 fx.update = reconcile_update(&tx, &edge_id, update_record(u, now))?;
             }
+            // Apply alert updates atomically in this transaction.
+            let mut ch = Changes::default();
             // Not `now`: what is acknowledged may have been committed while this write waited.
             let acked_at = clock.now_ts();
             fx.acked = crate::edges::requests::ack_revoke_list(&tx, &edge_id, h.applied.revoked_allows.as_deref(), &acked_at)?;
-            fx.grants = crate::edges::grants::ack(&tx, &edge_id, &h.applied.grants, &acked_at)?;
+            fx.grants = crate::edges::grants::ack(
+                &tx,
+                &alerts,
+                &edge_id,
+                &edge_name,
+                &h.applied.grants,
+                &acked_at,
+                &mut ch,
+            )?;
             fx.rerender = fx.acked.changed || fx.grants;
             fx.rerender |= crate::unifi::store::ack_writes(&tx, &edge_id, &h.applied.controller_writes, &acked_at)?;
             // A rule Picket created changed (#729): the edge's NAT requests follow.
@@ -948,12 +1343,18 @@ pub async fn on_hello(
             fx.rerender |= enroll_key(&tx, &edge_id, h.have.secrets_key.as_ref(), &now_s)?;
             crate::edges::publish::end_pins(&tx, &edge_id, &h.have, &now_s)?;
             fx.lags = converge(&tx, &edge_id, None, &h.have, now)?;
-            // Alert effects, in this transaction (core.md §9).
-            let mut ch = Changes::default();
             if let Some(u) = &fx.update {
                 update_alert_in(&alerts, &tx, &edge_id, u, &mut ch)?;
             }
-            apply_snapshot_in(&alerts, &tx, &edge_id, &specs, &h.conditions, now, &mut ch)?;
+            let alert_ctx = AlertApply {
+                alerts: &alerts,
+                edge_id: &edge_id,
+                edge_name: &edge_name,
+                now,
+            };
+            let retain_keys = nat_retain_keys_in(&tx, &edge_id, &h.applied, true)?;
+            apply_snapshot_in(&alert_ctx, &tx, &specs, &h.conditions, &retain_keys, &mut ch)?;
+            apply_nat_alerts_in(&alert_ctx, &tx, &h.applied, &mut ch)?;
             alerts.resolve_in(
                 &tx,
                 &format!("edge_offline:{edge_id}"),
@@ -1008,7 +1409,9 @@ pub async fn on_hello(
             Ok(Some((fx, ch)))
         })
         .await?;
-    let Some((fx, ch)) = out else { return Ok(false) };
+    let Some((fx, ch)) = out else {
+        return Ok(false);
+    };
     state.alerts.announce(ch);
     if fx.windows_closed {
         state.analysis.wake([]);
@@ -1125,20 +1528,39 @@ fn assignment_changed(last: Option<&Heartbeat>, hb: &Heartbeat) -> bool {
     }
 }
 
-/// Processes a heartbeat from session `sid`, whose hello reported `boot`. Returns false when
-/// the session is no longer the edge's (replaced, or its key no longer registered).
+/// Whether `hb` reports a different Guard status than `last`.
+fn guard_changed(last: Option<&Heartbeat>, hb: &Heartbeat) -> bool {
+    match last {
+        Some(prev) => prev.guard != hb.guard,
+        None => hb.guard.is_some(),
+    }
+}
+
+/// Outcome of processing a heartbeat from an edge session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeartbeatOutcome {
+    /// False when the session is no longer the edge's (replaced, or its key no longer registered).
+    pub accepted: bool,
+    /// True when this heartbeat committed to SQLite (alerts and applied state persisted).
+    pub stored: bool,
+}
+
+/// Processes a heartbeat from session `sid`, whose hello reported `boot`.
 pub async fn on_heartbeat(
     state: &SharedState,
     edge: &Registered,
     sid: u64,
     boot: &str,
     mut hb: Heartbeat,
-) -> CoreResult<bool> {
-    // The storage interval runs from arrival (api.md §3), however long the writer takes.
+) -> CoreResult<HeartbeatOutcome> {
+    // The storage interval runs from arrival, however long the writer takes.
     let arrived = tokio::time::Instant::now();
     if hb.boot != boot {
         tracing::warn!(edge = %edge.id, "a heartbeat with another boot than its session's hello; ignored");
-        return Ok(true);
+        return Ok(HeartbeatOutcome {
+            accepted: true,
+            stored: false,
+        });
     }
     let now = state.clock.now();
     let now_s = crate::util::ts(&now);
@@ -1161,13 +1583,17 @@ pub async fn on_heartbeat(
         new_target: names_new_target(prev_hb, &hb),
         controller_changed: nat_state_changed(&prev, &hb) || controller_writes_changed(prev_hb, &hb),
         assignment_changed: assignment_changed(prev_hb, &hb),
+        guard_changed: guard_changed(prev_hb, &hb),
     };
     if !hub.heartbeat_due(&edge.id, arrived, early) {
         // README §2, Bounded: sooner than the interval after the last stored one, a heartbeat
         // only updates the live copy; the next one after the interval is stored (its running
         // totals cover this one's time, api.md §3).
         if !hub.is_current(&edge.id, sid) || !hub.pins(&edge.id, &edge.fingerprint) {
-            return Ok(false);
+            return Ok(HeartbeatOutcome {
+                accepted: false,
+                stored: false,
+            });
         }
         hub.update_live(&edge.id, |l| {
             l.heartbeat = Some(hb.clone());
@@ -1196,7 +1622,10 @@ pub async fn on_heartbeat(
             )
             .await;
         }
-        return Ok(true);
+        return Ok(HeartbeatOutcome {
+            accepted: true,
+            stored: false,
+        });
     }
     // What to save with this heartbeat: its own report, else one an unstored heartbeat brought.
     let save = interfaces
@@ -1234,6 +1663,29 @@ pub async fn on_heartbeat(
             let heartbeat = serde_json::to_string(&*hb2).unwrap_or_default();
             let applied_json = serde_json::to_string(&hb2.applied).unwrap_or_default();
             let interfaces_json = save.as_deref().and_then(|r| serde_json::to_string(r).ok());
+            let dns_endpoints_json = serde_json::to_string(&hb2.dns_endpoints).ok();
+            let guard_state = hb2.guard.as_ref().map(|g| g.state.as_str().to_owned());
+            let guard_installed = hb2.guard.as_ref().and_then(|g| g.installed).map(i64::from);
+            let guard_mode = hb2.guard.as_ref().and_then(|g| g.mode.clone());
+            let guard_version = hb2.guard.as_ref().and_then(|g| g.version.clone());
+            let guard_checked_at = hb2.guard.as_ref().and_then(|g| g.checked_at.clone());
+            let guard_repair_count = hb2
+                .guard
+                .as_ref()
+                .and_then(|g| g.repair_count)
+                .and_then(|n| i64::try_from(n).ok());
+            let guard_last_repair_at = hb2.guard.as_ref().and_then(|g| g.last_repair_at.clone());
+            let guard_summary = hb2.guard.as_ref().and_then(|g| g.summary.clone());
+            let guard_repaired_issues_json = hb2
+                .guard
+                .as_ref()
+                .filter(|g| !g.repaired_issues.is_empty())
+                .and_then(|g| serde_json::to_string(&g.repaired_issues).ok());
+            let guard_failures_json = hb2
+                .guard
+                .as_ref()
+                .filter(|g| !g.failures.is_empty())
+                .and_then(|g| serde_json::to_string(&g.failures).ok());
             let mut cols: Vec<(&str, &dyn rusqlite::ToSql)> = vec![
                 ("last_seen", &now_s),
                 ("versions_json", &versions),
@@ -1241,7 +1693,20 @@ pub async fn on_heartbeat(
                 ("heartbeat_json", &heartbeat),
                 ("heartbeat_at", &now_s),
                 ("applied_json", &applied_json),
+                ("dns_endpoints_json", &dns_endpoints_json),
             ];
+            if hb2.guard.is_some() {
+                cols.push(("guard_state", &guard_state));
+                cols.push(("guard_installed", &guard_installed));
+                cols.push(("guard_mode", &guard_mode));
+                cols.push(("guard_version", &guard_version));
+                cols.push(("guard_checked_at", &guard_checked_at));
+                cols.push(("guard_repair_count", &guard_repair_count));
+                cols.push(("guard_last_repair_at", &guard_last_repair_at));
+                cols.push(("guard_summary", &guard_summary));
+                cols.push(("guard_repaired_issues_json", &guard_repaired_issues_json));
+                cols.push(("guard_failures_json", &guard_failures_json));
+            }
             if interfaces_json.is_some() {
                 cols.push(("interfaces_json", &interfaces_json));
             }
@@ -1258,6 +1723,8 @@ pub async fn on_heartbeat(
             if let Some(u) = &hb2.update {
                 fx.update = reconcile_update(&tx, &edge_id, update_record(u, now))?;
             }
+            // Apply alert updates atomically in this transaction.
+            let mut ch = Changes::default();
             // Not `now`: what is acknowledged may have been committed while this write waited.
             let acked_at = clock.now_ts();
             fx.acked = crate::edges::requests::ack_revoke_list(
@@ -1266,7 +1733,15 @@ pub async fn on_heartbeat(
                 hb2.applied.revoked_allows.as_deref(),
                 &acked_at,
             )?;
-            fx.grants = crate::edges::grants::ack(&tx, &edge_id, &hb2.applied.grants, &acked_at)?;
+            fx.grants = crate::edges::grants::ack(
+                &tx,
+                &alerts,
+                &edge_id,
+                &edge_name,
+                &hb2.applied.grants,
+                &acked_at,
+                &mut ch,
+            )?;
             fx.rerender = fx.acked.changed || fx.grants;
             fx.rerender |=
                 crate::unifi::store::ack_writes(&tx, &edge_id, &hb2.applied.controller_writes, &acked_at)?;
@@ -1280,12 +1755,39 @@ pub async fn on_heartbeat(
             fx.rerender |= enroll_key(&tx, &edge_id, hb2.have.secrets_key.as_ref(), &now_s)?;
             crate::edges::publish::end_pins(&tx, &edge_id, &hb2.have, &now_s)?;
             fx.lags = converge(&tx, &edge_id, hb2.versions.as_ref(), &hb2.have, now)?;
-            // Alert effects, in this transaction (core.md §9).
-            let mut ch = Changes::default();
             if let Some(u) = &fx.update {
                 update_alert_in(&alerts, &tx, &edge_id, u, &mut ch)?;
             }
-            apply_snapshot_in(&alerts, &tx, &edge_id, &specs, &hb2.conditions, now, &mut ch)?;
+            let alert_ctx = AlertApply {
+                alerts: &alerts,
+                edge_id: &edge_id,
+                edge_name: &edge_name,
+                now,
+            };
+            let retain_keys = nat_retain_keys_in(&tx, &edge_id, &hb2.applied, false)?;
+            apply_snapshot_in(&alert_ctx, &tx, &specs, &hb2.conditions, &retain_keys, &mut ch)?;
+            apply_nat_alerts_in(&alert_ctx, &tx, &hb2.applied, &mut ch)?;
+            if let Some(guard) = &hb2.guard {
+                let guard_key = format!("guard_missing:{edge_id}");
+                if guard.state == picket_api::session::GuardState::NotInstalled {
+                    let spec = RaiseSpec::new(
+                        "guard_missing",
+                        Severity::Warning,
+                        guard_key,
+                        format!("Picket Guard is not installed on {edge_name}"),
+                        json!({ "edge": edge_id, "state": guard.state.as_str() }),
+                    )
+                    .edge(&edge_id);
+                    alerts.condition_in(&tx, &spec, Some(now), Duration::ZERO, now, &mut ch)?;
+                } else if guard.installed == Some(true) {
+                    alerts.resolve_in(
+                        &tx,
+                        &guard_key,
+                        Some(&json!({ "state": guard.state.as_str(), "installed": true })),
+                        &mut ch,
+                    )?;
+                }
+            }
             alerts.resolve_in(
                 &tx,
                 &format!("edge_offline:{edge_id}"),
@@ -1379,7 +1881,12 @@ pub async fn on_heartbeat(
             return Err(e);
         }
     };
-    let Some((fx, ch)) = out else { return Ok(false) };
+    let Some((fx, ch)) = out else {
+        return Ok(HeartbeatOutcome {
+            accepted: false,
+            stored: false,
+        });
+    };
     state.alerts.announce(ch);
     if fx.windows_closed {
         state.analysis.wake([]);
@@ -1413,7 +1920,10 @@ pub async fn on_heartbeat(
         .await;
     }
     edge_status_event(state, &edge.id, "heartbeat");
-    Ok(true)
+    Ok(HeartbeatOutcome {
+        accepted: true,
+        stored: true,
+    })
 }
 
 /// Stores the secrets key an edge reports (`have.secrets_key`) when it is new: the public half
@@ -1750,6 +2260,10 @@ pub fn fw_ack_late_key(edge: &str) -> String {
 
 fn fw_ack_late_spec(edge: &str, name: &str, observed: u64, reports: usize, window_s: u64) -> RaiseSpec {
     let mins = window_s / 60;
+    let steps = format!(
+        "Check gateway CPU load and picket-edge-helper logs on {name}. \
+         If sustained delays continue under normal traffic, review the gateway's firewall acknowledgement wait (ack_wait_ms) or per-network confirm_before_answer setting."
+    );
     RaiseSpec::new(
         "edge_fw_ack_late",
         Severity::Warning,
@@ -1760,6 +2274,7 @@ fn fw_ack_late_spec(edge: &str, name: &str, observed: u64, reports: usize, windo
             "observed": observed,
             "reports": reports,
             "window_s": window_s,
+            "steps": steps,
         }),
     )
     .edge(edge)
@@ -2354,6 +2869,10 @@ pub struct EdgeStatusView {
     /// Where the edge's diagnostic lines go, why not its SSD, and how many were lost, as its
     /// last heartbeat says (#248); null before one that says.
     pub diag_log: Option<picket_api::session::DiagLog>,
+    /// Typed Picket Guard installation and health status as last reported in heartbeat.
+    pub guard: Option<picket_api::session::GuardStatus>,
+    /// Active DNS, DoT and DoH endpoints as last reported in heartbeat.
+    pub dns_endpoints: Vec<picket_api::session::DnsEndpoint>,
     pub conditions: Vec<Value>,
     /// Positive external health status and versions reported by gateway and AP guards.
     pub external_health: Vec<ExternalHealthEntry>,
@@ -2538,6 +3057,12 @@ pub async fn view(state: &SharedState, edge: &str) -> CoreResult<EdgeStatusView>
             .as_ref()
             .and_then(|h| serde_json::to_value(&**h).ok()),
         diag_log: live.heartbeat.as_ref().and_then(|h| h.diag_log.clone()),
+        guard: live.heartbeat.as_ref().and_then(|h| h.guard.clone()),
+        dns_endpoints: live
+            .heartbeat
+            .as_ref()
+            .map(|h| h.dns_endpoints.clone())
+            .unwrap_or_default(),
         conditions: live
             .conditions
             .iter()
@@ -3020,5 +3545,174 @@ mod tests {
         assert_eq!(step("e4", "b1", 2, 1), FwAckLateEffect::None);
         assert_eq!(step("e4", "b1", 4, 2), FwAckLateEffect::None);
         assert_eq!(step("e4", "b1", 6, 3), FwAckLateEffect::None);
+    }
+
+    #[tokio::test]
+    async fn nat_alerts_aggregate_cleanup_emit_array_steps_and_retain_on_hello() {
+        use picket_api::unifi::ControllerError;
+        use picket_api::unifi_nat::{Family, NatRepair, NatResult, NatRule, NatState, RuleState};
+
+        let dir = tempfile::tempdir().unwrap();
+        let opts = crate::db::DbOptions::core(dir.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let db = crate::db::Db::open(opts).unwrap();
+        let alerts = Alerts::new(db.clone(), crate::state::UiEvents::new(), Arc::default());
+        let now = Timestamp::from_second(1_800_000_000).unwrap();
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::schema::create(&mut conn, &crate::db::schema::CORE).unwrap();
+
+        let mut applied = picket_api::session::Applied::default();
+        // Marker A failed removal; marker B for the same (network, family) succeeded.
+        // Cleanup warning must stay open (B must not clear A's failure) and emit `steps` as array.
+        applied.controller_nat_rules.insert(
+            "aaaa000000000001".into(),
+            NatRule {
+                marker: "aaaa000000000001".into(),
+                key: "e1:lan:ipv4".into(),
+                generation: "g1".into(),
+                edge: "e1".into(),
+                network: "lan".into(),
+                family: Family::Ipv4,
+                rule_id: Some("r1".into()),
+                target: None,
+                remove: true,
+                state: RuleState::Owned,
+                error: Some(ControllerError::new("forbidden", "no write permission")),
+                at: 1_800_000_000,
+            },
+        );
+        applied.controller_nat_rules.insert(
+            "bbbb000000000002".into(),
+            NatRule {
+                marker: "bbbb000000000002".into(),
+                key: "e1:lan:ipv4".into(),
+                generation: "g1".into(),
+                edge: "e1".into(),
+                network: "lan".into(),
+                family: Family::Ipv4,
+                rule_id: Some("r2".into()),
+                target: None,
+                remove: true,
+                state: RuleState::Removed,
+                error: None,
+                at: 1_800_000_000,
+            },
+        );
+        applied.controller_nat.insert(
+            "e1:lan:ipv4".into(),
+            NatResult {
+                key: "e1:lan:ipv4".into(),
+                generation: "g1".into(),
+                family: Family::Ipv4,
+                network: Some("lan".into()),
+                rule_description: Some("PicketEdge:DNS:LAN:IPv4".into()),
+                state: NatState::Failed,
+                repaired: Some(NatRepair {
+                    detected_at: "2026-12-19T00:00:00Z".into(),
+                    unprotected_from: Some("2026-12-19T00:00:00Z".into()),
+                    fully_verified: false,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+
+        let tx = conn.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO edges(id, name, key_sha256, settings_json, created_at) VALUES ('e1', 'Home', 'SHA256:test', '{}', '2026-12-19T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO unifi_controllers(edge_id, generation, url, api_key_secret, refresh_s, max_age_s, updated_at)
+             VALUES ('e1', 'g1', 'https://192.168.1.1', 'u1', 60, 600, '2026-12-19T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO unifi_bindings(id, edge_id, generation, object_id, profile_id, additional, name_at_bind, created_at, updated_at)
+             VALUES ('b1', 'e1', 'g1', 'lan', 'default', 0, 'LAN', '2026-12-19T00:00:00Z', '2026-12-19T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let ctx = AlertApply {
+            alerts: &alerts,
+            edge_id: "e1",
+            edge_name: "Home",
+            now,
+        };
+        let mut ch = Changes::default();
+        let initial_retained = nat_retain_keys_in(&tx, "e1", &applied, false).unwrap();
+        assert!(initial_retained.contains("edge_redirect_missing:e1:ipv4"));
+        apply_nat_alerts_in(&ctx, &tx, &applied, &mut ch).unwrap();
+        let (cleanup_state, cleanup_details): (String, String) = tx
+            .query_row(
+                "SELECT state, details_json FROM alerts WHERE dedupe_key = 'network_cleanup_failed:e1:lan:ipv4'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(cleanup_state, "open");
+        let parsed: serde_json::Value = serde_json::from_str(&cleanup_details).unwrap();
+        assert!(parsed["steps"].is_array(), "steps must be an array: {parsed}");
+
+        // On reconnect (`is_hello = true`) or a later heartbeat with empty `applied.controller_nat`,
+        // the typed `nat_repair_unverified_ipv4` flag retains `edge_redirect_missing:e1:ipv4`.
+        let empty = picket_api::session::Applied::default();
+        let retained_hello = nat_retain_keys_in(&tx, "e1", &empty, true).unwrap();
+        assert!(retained_hello.contains("edge_redirect_missing:e1:ipv4"));
+        let retained_hb = nat_retain_keys_in(&tx, "e1", &empty, false).unwrap();
+        assert!(retained_hb.contains("edge_redirect_missing:e1:ipv4"));
+
+        // If the network is unmanaged (no longer wanted), the unverified flag clears instead of
+        // stranding `edge_redirect_missing` open forever.
+        tx.execute("DELETE FROM unifi_bindings WHERE id = 'b1'", [])
+            .unwrap();
+        let retained_unmanaged = nat_retain_keys_in(&tx, "e1", &empty, false).unwrap();
+        assert!(!retained_unmanaged.contains("edge_redirect_missing:e1:ipv4"));
+        tx.execute(
+            "INSERT INTO unifi_bindings(id, edge_id, generation, object_id, profile_id, additional, name_at_bind, created_at, updated_at)
+             VALUES ('b1', 'e1', 'g1', 'lan', 'default', 0, 'LAN', '2026-12-19T00:00:00Z', '2026-12-19T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        assert!(
+            nat_retain_keys_in(&tx, "e1", &applied, false)
+                .unwrap()
+                .contains("edge_redirect_missing:e1:ipv4")
+        );
+
+        // Once affirmatively verified, it is no longer retained.
+        let mut verified = picket_api::session::Applied::default();
+        verified.controller_nat.insert(
+            "e1:lan:ipv4".into(),
+            NatResult {
+                key: "e1:lan:ipv4".into(),
+                generation: "g1".into(),
+                family: Family::Ipv4,
+                network: Some("lan".into()),
+                state: NatState::Verified,
+                repaired: Some(NatRepair {
+                    detected_at: "2026-12-19T00:00:00Z".into(),
+                    verified_at: Some("2026-12-19T00:01:00Z".into()),
+                    fully_verified: true,
+                    uninterrupted_protection: false,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        );
+        let retained_after = nat_retain_keys_in(&tx, "e1", &verified, true).unwrap();
+        assert!(!retained_after.contains("edge_redirect_missing:e1:ipv4"));
+        apply_nat_alerts_in(&ctx, &tx, &verified, &mut ch).unwrap();
+        let exposure_details: String = tx
+            .query_row(
+                "SELECT details_json FROM alerts WHERE kind = 'dns_redirect_exposure'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let exp: serde_json::Value = serde_json::from_str(&exposure_details).unwrap();
+        assert!(exp["steps"].is_array(), "exposure steps must be an array: {exp}");
     }
 }

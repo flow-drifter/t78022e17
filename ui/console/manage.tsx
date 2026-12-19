@@ -15,10 +15,8 @@ import { Autocomplete } from "@base-ui/react/autocomplete";
 import { ChevronDown, Database, Plus, X, Settings, FlaskConical, ListFilter, KeyRound, ListOrdered } from "lucide-react";
 import { icons } from "./icons";
 import { MAX_TTL_S, scopeRefusal } from "../src/features/lookup-providers/policy";
-import { derFingerprint, rootCertificate } from "../src/lib/pem";
 import { escapeControl } from "../src/lib/text";
 import { required } from "../demo/required";
-import { pemProblem } from "../src/lib/pem";
 import { isIpAddress } from "../src/lib/ip";
 import { useDraftId, Duplicate, DeleteResource, InlineEdit, MembershipChoices, NameCard } from "./actions";
 import {
@@ -286,18 +284,6 @@ function applyCatalogFieldUpdate(
   return next;
 }
 
-function resolvePinFingerprint(
-  value: string | string[] | undefined,
-  set: (updater: (current: Values) => Values) => void,
-) {
-  if (typeof value !== "string" || !value.includes("-----BEGIN") || pemProblem(value, false)) return;
-  const certificate = rootCertificate(value);
-  if (!("der" in certificate) || certificate.der[0] !== 0x30) return;
-  void derFingerprint(certificate.der).then((hash) => {
-    if (hash) set((current) => (current.pin === value ? { ...current, pin: hash.slice("SHA256:".length) } : current));
-  });
-}
-
 function validateHttpJsonLookup(draft: Values) {
   const template = String(draft.url).trim();
   const url = URL.parse(template);
@@ -386,22 +372,6 @@ function validateProviderSave(values: Values, draft: Values) {
   }
 }
 
-function validateConsoleSecretSave(values: Values) {
-  const url = URL.parse(String(values.url));
-  if (!url || url.protocol !== "https:" || url.href !== url.origin + "/") {
-    throw Error("Use https://host with an optional port and no path or credentials.");
-  }
-  values.url = url.origin;
-  if (!values.pin) return;
-  values.pin = String(values.pin)
-    .replace(/^sha-?256[:=]\s*/i, "")
-    .replaceAll(":", "")
-    .toLowerCase();
-  if (!/^[a-f0-9]{64}$/.test(values.pin)) {
-    throw Error("Paste one PEM certificate or a SHA-256 fingerprint with 64 hexadecimal digits.");
-  }
-}
-
 function validateDnsRoutingSave(params: {
   page: Area;
   id: string;
@@ -432,11 +402,9 @@ function buildCatalogFields(params: {
   own: Values;
   membersCount: number;
   hasItem: boolean;
-  isConsole: boolean;
 }) {
-  const { page, draft, own, membersCount, hasItem, isConsole } = params;
+  const { page, draft, own, membersCount, hasItem } = params;
   const definitions = specs[page].fields
-    .map((f) => (isConsole && f.type === "secret" ? { ...f, label: "API key" } : f))
     .map((f) => (hasItem && f.type === "secret" ? { ...f, optional: true, hint: "Leave blank to keep the current version." } : f));
   const fields = definitions
     .filter((f) => !f.when || f.when(draft))
@@ -532,7 +500,6 @@ function referenceFieldRows(params: {
     (r) =>
       !r.owner &&
       !(f.ref === "proxies" && coreProxy && r.values.core !== "Yes") &&
-      !(f.ref === "secrets" && r.values.kind === "UniFi") &&
       (f.key !== "group" || !lookupGroups || lookupGroups.lookup.includes(r)),
   );
 }
@@ -689,30 +656,26 @@ function TextFieldControl({
 
 function SourceToggleField({
   f,
-  isConsole,
   draft,
   initial,
   update,
   children,
 }: {
   f: Field;
-  isConsole: boolean;
   draft: Values;
   initial: Values;
   update: (key: string, value?: string | string[]) => void;
   children: ReactNode;
 }) {
   const clearError = useContext(ClearErrorContext);
-  const key = isConsole ? "trust" : "accessSecret";
+  const key = "accessSecret";
   const stored = f.key === key;
-  const title = isConsole ? "Console certificate" : f.label;
+  const title = f.label;
   return (
     <div className="field">
       <div className="source-heading">
-        <SettingLabel label={title} help={isConsole
-          ? "PEM pins this specific console certificate. CA uses a trust store to verify the certificate and the name or IP address in the console URL."
-          : "Text saves the identifier here. Secret uses the value of a saved credential."} />
-        <fieldset className="segments" aria-label={isConsole ? "Certificate verification" : title + " source"}>
+        <SettingLabel label={title} help="Text saves the identifier here. Secret uses the value of a saved credential." />
+        <fieldset className="segments" aria-label={title + " source"}>
           <button
             type="button"
             aria-pressed={!stored}
@@ -723,7 +686,7 @@ function SourceToggleField({
               update(key);
             }}
           >
-            {isConsole ? "PEM" : "Text"}
+            Text
           </button>
           <button
             type="button"
@@ -735,7 +698,7 @@ function SourceToggleField({
               update(key, draft[key] ?? initial[key] ?? "");
             }}
           >
-            {isConsole ? "CA" : "Secret"}
+            Secret
           </button>
         </fieldset>
       </div>
@@ -881,13 +844,12 @@ function validateCatalogPageSave(params: {
   baseline: Values;
   definitions: Field[];
   includedCount: number;
-  isConsole: boolean;
   customRules: Entry["rules"];
   presetRules: NonNullable<Entry["rules"]>;
   data: DetailProps["data"];
   dependency?: Dependency;
 }) {
-  const { page, id, name, problem, draft, own, baseline, definitions, includedCount, isConsole, customRules, presetRules, data, dependency } = params;
+  const { page, id, name, problem, draft, own, baseline, definitions, includedCount, customRules, presetRules, data, dependency } = params;
   if (problem) throw Error(problem);
   if (page === "upstreams" && !isIpAddress(String(draft.ip))) throw Error("Enter an IPv4 or IPv6 address.");
   if (page === "zones" && data.zones.some((z) => z.id !== id && z.values.zone === draft.zone)) {
@@ -903,7 +865,6 @@ function validateCatalogPageSave(params: {
   }
   if (page === "providers") validateProviderSave(values, draft);
   if (page === "lookups") validateLookup(data, { ...baseline, ...values }, customRules ?? presetRules);
-  if (isConsole) validateConsoleSecretSave(values);
   if (dependency?.coreRequired && draft.core !== "Yes") throw Error("This proxy must be reachable from Core.");
   validateDnsRoutingSave({ page, id, name, draft, data, dependency });
   validateConnection(page, id, values, data);
@@ -916,7 +877,6 @@ function CatalogConfigurationSection({
   own,
   draft,
   item,
-  dependency,
   problem,
   layeredPage,
   filtered,
@@ -927,7 +887,6 @@ function CatalogConfigurationSection({
   excludedServers,
   showServers,
   linked,
-  isConsole,
   different,
   update,
   renderControl,
@@ -937,7 +896,6 @@ function CatalogConfigurationSection({
   own: Values;
   draft: Values;
   item?: Entry;
-  dependency?: Dependency;
   problem?: string;
   layeredPage: boolean;
   filtered: boolean;
@@ -948,14 +906,13 @@ function CatalogConfigurationSection({
   excludedServers: boolean;
   showServers: boolean;
   linked?: DetailProps["data"]["edges"][number];
-  isConsole: boolean;
   different: (key: string) => boolean;
   update: (key: string, value?: string | string[]) => void;
   renderControl: (f: Field) => ReactNode;
   renderField: (f: Field) => ReactNode;
 }) {
   if (filtered && !configuration.length && !showServers) return null;
-  const consoleChanged = Boolean(String(draft.value ?? "").trim() || ["url", "pin", "trust"].some(different));
+  const secretRotated = Boolean(String(draft.value ?? "").trim());
   return (
     <Section title="Configuration" icon={Settings}>
       {!filtered && !layeredPage && <p>{specs[page].description}</p>}
@@ -993,13 +950,12 @@ function CatalogConfigurationSection({
         </InheritedField>
       )}
       {configuration.map(renderField)}
-      {linked && consoleChanged && (
+      {linked && secretRotated && (
         <Note severity="warning">
-          Changing the console, key or certificate trust pauses assignments and network policies on {linked.name}. Confirm
+          Rotating this API key pauses assignments and network policies on {linked.name}. Confirm
           them in Networks after the next read.
         </Note>
       )}
-      {isConsole && !linked && !dependency && <p>Select this secret in the gateway’s settings under UniFi Devices.</p>}
     </Section>
   );
 }
@@ -1007,16 +963,14 @@ function CatalogConfigurationSection({
 function computeCatalogDirty(params: {
   item?: Entry;
   name: string;
-  isConsole: boolean;
   isDns: boolean;
   customRules: Entry["rules"];
   fields: Field[];
   different: (key: string) => boolean;
 }) {
-  const { item, name, isConsole, isDns, customRules, fields, different } = params;
+  const { item, name, isDns, customRules, fields, different } = params;
   if (!item) return true;
   if (name !== item.name) return true;
-  if (isConsole && different("trust")) return true;
   if (isDns && JSON.stringify(customRules) !== JSON.stringify(item.rules)) return true;
   return [...fields.map((f) => f.key), "preset", "configuration", "serviceProtocol", "addressSlot", "exclude"].some(different);
 }
@@ -1076,10 +1030,9 @@ function computeCatalogViewState(params: {
 }) {
   const { page, id, name, item, copy, dependency, own, initial, draft, sources, members, customRules, initialRules, overridesOnly, data } = params;
   const isDns = page === "lookups" && draft.module === "dns";
-  const isConsole = page === "secrets" && draft.kind === "UniFi";
-  const { definitions, fields } = buildCatalogFields({ page, draft, own, membersCount: members.length, hasItem: !!item, isConsole });
+  const { definitions, fields } = buildCatalogFields({ page, draft, own, membersCount: members.length, hasItem: !!item });
   const different = (key: string) => JSON.stringify(initial[key]) !== JSON.stringify(own[key]);
-  const dirty = computeCatalogDirty({ item, name, isConsole, isDns, customRules, fields, different });
+  const dirty = computeCatalogDirty({ item, name, isDns, customRules, fields, different });
   const overrides = fields.filter((f) => sources[f.key] && Object.hasOwn(own, f.key));
   const excludedServers = !!members.length && !!own.exclude?.length;
   const overrideCount = overrides.length + Number(excludedServers) + Number(isDns && !!customRules);
@@ -1099,7 +1052,6 @@ function computeCatalogViewState(params: {
     : name !== initialNewName || JSON.stringify(own) !== JSON.stringify(initial) || JSON.stringify(customRules) !== JSON.stringify(initialRules);
   return {
     isDns,
-    isConsole,
     definitions,
     fields,
     different,
@@ -1115,7 +1067,7 @@ function computeCatalogViewState(params: {
     visible,
     configuration: visible.filter((f) => !f.section),
     included: members.filter((m) => !m.left_out).map((m) => m.slot),
-    linked: isConsole && item ? data.edges.find((e) => e.connection?.controller.api_key_secret === id) : undefined,
+    linked: page === "secrets" && item ? data.edges.find((e) => e.connection?.controller.api_key_secret === id) : undefined,
     unsaved,
     canDelete: Boolean(item && newKind(page) && !filtered && !(page === "groups" && ["cloudflare", "cloudflare-security"].includes(item.id))),
   };
@@ -1137,7 +1089,7 @@ export function CatalogEditor({
   const id = useDraftId(item?.id);
   // Only copy explicit settings. Resolved fields must still follow the preset.
   const copy = ctx.copyFrom && "intent" in ctx.copyFrom ? ctx.copyFrom : undefined;
-  const initial = item?.intent ?? item?.values ?? copy?.intent ?? (dependency?.unifi ? { kind: "UniFi" } : specs[page].defaults);
+  const initial = item?.intent ?? item?.values ?? copy?.intent ?? specs[page].defaults;
   const [own, set] = useState<Values>(initial);
   const [initialRules] = useState(() => item?.rules ?? copy?.rules?.map((rule) => ({ ...rule, id: ruleId() })));
   const [customRules, setRules] = useState(initialRules);
@@ -1148,7 +1100,7 @@ export function CatalogEditor({
     overridesOnly: ctx.overridesOnly, data,
   });
   const {
-    isDns, isConsole, definitions, fields, different, dirty, excludedServers, overrideCount,
+    isDns, definitions, fields, different, dirty, excludedServers, overrideCount,
     filteredFields, showServers, showRules, layeredPage, showOverrides, filtered, visible,
     configuration, included, linked, unsaved, canDelete,
   } = view;
@@ -1158,13 +1110,12 @@ export function CatalogEditor({
   useEffect(() => onDirty?.(dirty), [dirty, onDirty]);
   const scopedBundles = computeScopedBundles(page, id, data);
   function update(key: string, value?: string | string[]) {
-    if (key === "pin") resolvePinFingerprint(value, set);
     set(applyCatalogFieldUpdate(page, own, baseline, key, value));
   }
   function save() {
     const values = validateCatalogPageSave({
       page, id, name, problem, draft, own, baseline, definitions,
-      includedCount: included.length, isConsole, customRules, presetRules, data, dependency,
+      includedCount: included.length, customRules, presetRules, data, dependency,
     });
     const title = name.trim();
     demo.saveEntry(
@@ -1258,9 +1209,9 @@ export function CatalogEditor({
     return <TextFieldControl key={field.key} f={field} fieldId={fieldId} showLabel={showLabel} value={value} edited={edited} change={change} />;
   }
   function renderField(f: Field) {
-    if (f.key === "access" || f.key === "accessSecret" || (isConsole && (f.key === "trust" || f.key === "pin"))) {
+    if (f.key === "access" || f.key === "accessSecret") {
       return (
-        <SourceToggleField key={isConsole ? "trust" : "accessSecret"} f={f} isConsole={isConsole} draft={draft} initial={initial} update={update}>
+        <SourceToggleField key="accessSecret" f={f} draft={draft} initial={initial} update={update}>
           {control(f, false)}
         </SourceToggleField>
       );
@@ -1304,7 +1255,6 @@ export function CatalogEditor({
           own={own}
           draft={draft}
           item={item}
-          dependency={dependency}
           problem={problem}
           layeredPage={layeredPage}
           filtered={filtered}
@@ -1315,7 +1265,6 @@ export function CatalogEditor({
           excludedServers={excludedServers}
           showServers={showServers}
           linked={linked}
-          isConsole={isConsole}
           different={different}
           update={update}
           renderControl={(f) => control(f)}

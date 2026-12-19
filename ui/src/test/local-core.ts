@@ -42,11 +42,10 @@ function profileDefaults(): Rec {
     before_answer_budget_ms: 150,
     block_response: { ttl: 10, type: "null_ip" },
     browser_list: { enabled: false },
-    firewall: { add_entries: true, confirm_before_answer: false, grace_s: 120, granularity: "per_device", on_full: "reply_anyway" },
     private_reverse: "nxdomain",
     query_log: "all",
     response_checks: "skip_after_allow",
-    temporary_allows: { ips: false, max_active: 50, max_duration: "1d", rate_per_hour: 20, self_service: false },
+    temporary_allows: { ips: false, max_duration: "1d", self_service: false },
     traffic_alerts: { feed_categories: ["security"], lookup_providers: null },
     ttl: { max: 300, min: 0 },
   };

@@ -120,7 +120,7 @@ describe('errors', () => {
   };
   const body = (code: string, message: string, index?: number) => ({ error: { code, message, ...(index === undefined ? {} : { index }) } });
 
-  it('maps 403 (bypass off, limits) with the edge code', async () => {
+  it('maps 403 (bypass off, too short) and 503 limit with the edge code', async () => {
     expect(await failWith(json(body('forbidden', 'bypass is off in a governing profile', 0), 403))).toEqual({
       kind: 'forbidden',
       status: 403,
@@ -128,8 +128,14 @@ describe('errors', () => {
       message: 'bypass is off in a governing profile',
       index: 0,
     });
-    expect(await failWith(json(body('rate_limited', 'rate_per_hour reached'), 403))).toMatchObject({ kind: 'forbidden', code: 'rate_limited' });
-    expect(await failWith(json(body('max_active', 'max_active reached', 0), 403))).toMatchObject({ kind: 'forbidden', code: 'max_active' });
+    expect(await failWith(json(body('too_short', 'temporary allows must be at least 60 s', 0), 403))).toMatchObject({
+      kind: 'forbidden',
+      code: 'too_short',
+    });
+    expect(await failWith(json(body('limit', 'the edge reached its temporary-allow capacity'), 503))).toMatchObject({
+      kind: 'unavailable',
+      code: 'limit',
+    });
     expect(await failWith(json(body('forbidden', 'origin refused'), 403))).toMatchObject({ kind: 'forbidden', message: 'origin refused' });
   });
 
@@ -373,5 +379,39 @@ describe("the edge's time for an expires_at", () => {
     const { c } = client(() => json([], 200, { date: new Date(Date.now() - edgeBehind).toUTCString() }));
     const r = await c.edgeNowS();
     expect(r.ok && Math.abs(r.value - Math.floor((Date.now() - edgeBehind) / 1000))).toBeLessThanOrEqual(2);
+  });
+
+  it('follows x-picket-next-cursor across multiple pages for busy devices', async () => {
+    const page1 = Array.from({ length: 500 }, (_, i) => ({
+      allow_id: `a-${String(i).padStart(4, '0')}`,
+      kind: 'dns',
+      target: `h${String(i)}.example`,
+      expires_at: 2_000_000_000,
+    }));
+    const page2 = Array.from({ length: 200 }, (_, i) => ({
+      allow_id: `a-${String(500 + i).padStart(4, '0')}`,
+      kind: 'dns',
+      target: `h${String(500 + i)}.example`,
+      expires_at: 2_000_000_000,
+    }));
+    const urls: string[] = [];
+    const { c } = client((url) => {
+      urls.push(url);
+      if (url.includes('cursor=a-0499')) {
+        return json(page2);
+      }
+      return json(page1, 200, { 'x-picket-next-cursor': 'a-0499', 'x-picket-truncated': 'true' });
+    });
+    const r = await c.listAllows();
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.value).toHaveLength(700);
+      expect(r.value[0]?.allow_id).toBe('a-0000');
+      expect(r.value[699]?.allow_id).toBe('a-0699');
+    }
+    expect(urls).toEqual([
+      `${ORIGIN}/v1/temporary-allows`,
+      `${ORIGIN}/v1/temporary-allows?limit=500&cursor=a-0499`,
+    ]);
   });
 });

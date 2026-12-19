@@ -511,7 +511,7 @@ fn profiles_and_edges_keep_their_intent_as_core_reads_it() {
     ok(
         &mut c,
         EntityKind::Profile,
-        Op::Create(json!({"id": "kids", "name": "Kids", "ttl": {"max": 60}, "firewall": {}})),
+        Op::Create(json!({"id": "kids", "name": "Kids", "ttl": {"max": 60}, "temporary_allows": {}})),
     );
     let m = crate::config::store::load_model(&c).unwrap();
     let kids = &m.profiles["kids"];
@@ -530,16 +530,16 @@ fn profiles_and_edges_keep_their_intent_as_core_reads_it() {
         "the read and the view agree"
     );
     assert_eq!(
-        view.provenance["firewall.grace_s"].source,
+        view.provenance["temporary_allows.self_service"].source,
         crate::config::layers::Source::Default
     );
-    // A rename that sends `firewall: {}` again leaves the firewall inherited.
+    // A rename that sends `temporary_allows: {}` again leaves it inherited.
     ok(
         &mut c,
         EntityKind::Profile,
         Op::Update(
             "kids".into(),
-            json!({"name": "Kids two", "firewall": {}, "ttl": {"min": 0, "max": 60}}),
+            json!({"name": "Kids two", "temporary_allows": {}, "ttl": {"min": 0, "max": 60}}),
         ),
     );
     let m = crate::config::store::load_model(&c).unwrap();
@@ -548,7 +548,7 @@ fn profiles_and_edges_keep_their_intent_as_core_reads_it() {
             .stored
             .as_ref()
             .unwrap()
-            .get("firewall")
+            .get("temporary_allows")
             .is_none()
     );
 

@@ -154,6 +154,9 @@ pub struct HealthStatusReport {
     pub edge: Option<EdgeServiceStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picket_ui_url: Option<String>,
+    /// True when this report was written by a startup/config failure rather than a completed check.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub startup: bool,
 }
 
 fn is_unreachable(err: &std::io::Error) -> bool {
@@ -822,6 +825,7 @@ pub fn remove_public_status_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "internal testable writer separating full/public paths and optional metadata"
@@ -836,7 +840,7 @@ pub fn write_status_files_with(
     edge: Option<EdgeServiceStatus>,
     picket_ui_url: Option<String>,
 ) -> Result<()> {
-    write_status_files_with_warnings(
+    write_status_files_full(
         status_path,
         public_status_path,
         mode,
@@ -846,14 +850,15 @@ pub fn write_status_files_with(
         &[],
         edge,
         picket_ui_url,
+        false,
     )
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal testable writer separating full/public paths, warnings, and optional metadata"
+    reason = "internal testable writer separating full/public paths, warnings, startup flag, and metadata"
 )]
-fn write_status_files_with_warnings(
+fn write_status_files_full(
     status_path: Option<&Path>,
     public_status_path: Option<&Path>,
     mode: Mode,
@@ -863,6 +868,7 @@ fn write_status_files_with_warnings(
     warnings: &[String],
     edge: Option<EdgeServiceStatus>,
     picket_ui_url: Option<String>,
+    startup: bool,
 ) -> Result<()> {
     if let Some(primary) = status_path
         && is_reserved_state_or_lock_path(primary, None)
@@ -945,6 +951,7 @@ fn write_status_files_with_warnings(
             guard_version: Some(env!("CARGO_PKG_VERSION").to_string()),
             edge: edge.clone(),
             picket_ui_url,
+            startup,
         };
         atomic_write_json_0644(path, &report).err()
     } else {
@@ -1007,9 +1014,18 @@ pub fn write_startup_failure_status(path: Option<&Path>, write_public: bool, mod
     }
     let failures = [message.to_string()];
     let edge = detect_picket_edge_status();
-    if let Err(err) =
-        write_status_files_with(path, public_path, mode, false, &[], &failures, Some(edge), None)
-    {
+    if let Err(err) = write_status_files_full(
+        path,
+        public_path,
+        mode,
+        false,
+        &[],
+        &failures,
+        &[],
+        Some(edge),
+        None,
+        true,
+    ) {
         eprintln!("WARNING: failed writing failure status: {err:#}");
     }
 }
@@ -1097,6 +1113,7 @@ fn build_health_status_report(input: HealthStatusInput<'_>) -> (HealthStatusRepo
         guard_version: Some(env!("CARGO_PKG_VERSION").to_string()),
         edge: edge.clone(),
         picket_ui_url,
+        startup: false,
     };
     let public_edge = edge.map(|e| EdgeServiceStatus {
         installed: e.installed,

@@ -60,8 +60,8 @@ pub fn follow(
             .filter(|g| m.groups.contains(&g.id))
             .map(|g| {
                 let mut profile = ObjectRole::of(&g.name).map(|(_, p)| p);
-                if let Some(p) = profile
-                    && !store::profile_exists(tx, p)?
+                if let Some((role, p)) = ObjectRole::of(&g.name)
+                    && !store::valid_object(tx, role, p)?
                 {
                     profile = None;
                 }

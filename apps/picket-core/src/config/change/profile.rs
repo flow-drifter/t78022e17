@@ -75,6 +75,19 @@ impl Handler for Profile {
         Ok(())
     }
 
+    fn persist(
+        tx: &Transaction<'_>,
+        now: jiff::Timestamp,
+        _before: &Model,
+        after: &Model,
+        id: &str,
+        _set_off: &mut Vec<super::SetOff>,
+    ) -> Result<()> {
+        Self::write(tx, after, id)?;
+        crate::edges::grants::recheck_pending_in(tx, after, now)?;
+        Ok(())
+    }
+
     fn delete_rows(tx: &Transaction<'_>, _now: jiff::Timestamp, id: &str) -> Result<()> {
         tx.execute("DELETE FROM profiles WHERE id = ?1", [id])?;
         crate::unifi::store::expire_unwanted_writes(tx)?;

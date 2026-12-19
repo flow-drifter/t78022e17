@@ -2,7 +2,7 @@
 //!
 //! The foundation deletes what it can decide alone: config changes, edge events, provider
 //! Blocks, DNSSEC results, temporary-allow history, resolved warnings, feed checks and changes
-//! (60 days), cross-check admissions, pending edge keys unseen for 30 days, then reclaims free
+//! (60 days), cross-check admissions, pending edge keys unseen for 72 hours, then reclaims free
 //! pages with `PRAGMA incremental_vacuum` in small steps (never a full `VACUUM`, core.md §3),
 //! checkpoints the WAL and runs `ANALYZE` once a day.
 //!
@@ -446,7 +446,7 @@ pub(crate) fn unifi_window(s: &crate::settings::Settings) -> Duration {
 }
 
 /// Pending edge keys not seen for this long are forgotten.
-pub const PENDING_MAX_AGE: Duration = Duration::from_secs(30 * 86_400);
+pub const PENDING_MAX_AGE: Duration = Duration::from_secs(72 * 3_600);
 
 enum Task {
     Table(usize),
@@ -1152,5 +1152,92 @@ mod tests {
         );
         assert_eq!(ips_left, 0, "departed wired IP rows removed in one run");
         assert_eq!(mem_left, 0, "unlisted final membership rows removed in one run");
+    }
+
+    /// Pending edge keys age strictly by `last_seen` at the 72-hour boundary: keys seen at
+    /// exactly `now - 72 h` stay, keys refreshed within 72 h stay even with an older `first_seen`,
+    /// keys older than 72 h expire, and registered gateways in `edges` are never touched.
+    #[tokio::test]
+    async fn pending_keys_expire_after_72_hours_from_last_seen_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(crate::db::DbOptions::core(dir.path())).unwrap();
+        let metrics_db = crate::db::Db::open(crate::db::DbOptions::metrics(dir.path())).unwrap();
+        db.write(|c| crate::db::schema::create(c, &crate::db::schema::CORE))
+            .await
+            .unwrap();
+        metrics_db
+            .write(|c| crate::db::schema::create(c, &crate::db::schema::METRICS))
+            .await
+            .unwrap();
+        let now = jiff::Timestamp::from_second(1_796_500_000).unwrap();
+        let time = crate::clock::ManualTime::starting_at(now);
+        let clock = Arc::new(crate::clock::Clock::with_time(Some(time)));
+        clock.pin(true);
+        let settings = db.read(crate::settings::load).await.unwrap();
+        let config = crate::config::ConfigStore::with_modules(
+            db.clone(),
+            None,
+            settings,
+            Default::default(),
+            clock.clone(),
+        );
+        let ancient = crate::util::ts(&(now - jiff::SignedDuration::from_hours(120)));
+        let past_72h = crate::util::ts(&(now - jiff::SignedDuration::from_secs(72 * 3_600 + 1)));
+        let exact_72h = crate::util::ts(&(now - jiff::SignedDuration::from_secs(72 * 3_600)));
+        let fresh = crate::util::ts(&(now - jiff::SignedDuration::from_hours(1)));
+        db.write(move |c| {
+            // Registered gateway with ancient creation and last_seen stays untouched.
+            c.execute(
+                "INSERT INTO edges(id, name, key_sha256, settings_json, created_at)
+                 VALUES ('e-reg', 'Registered', 'SHA256:reg', '{}', ?1)",
+                [&ancient],
+            )?;
+            c.execute(
+                "INSERT INTO edge_status(edge_id, last_seen) VALUES ('e-reg', ?1)",
+                [&ancient],
+            )?;
+            for (key, first_seen, last_seen) in [
+                ("SHA256:expired", &past_72h, &past_72h),
+                ("SHA256:boundary", &ancient, &exact_72h),
+                ("SHA256:refreshed", &ancient, &fresh),
+            ] {
+                c.execute(
+                    "INSERT INTO edge_pending(key_sha256, addr, first_seen, last_seen)
+                     VALUES (?1, NULL, ?2, ?3)",
+                    rusqlite::params![key, first_seen, last_seen],
+                )?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+
+        let mut job = RetentionJob::new(
+            db.clone(),
+            metrics_db,
+            clock,
+            config,
+            Retention::default(),
+            Arc::new(crate::metrics::Metrics::default()),
+            false,
+        );
+        while matches!(job.step().await.unwrap(), crate::scheduler::Step::More) {}
+
+        let (pending, registered): (Vec<String>, Vec<String>) = db
+            .read(|c| {
+                let mut p = c.prepare("SELECT key_sha256 FROM edge_pending ORDER BY key_sha256")?;
+                let pending = p
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let mut e = c.prepare("SELECT id FROM edges ORDER BY id")?;
+                let registered = e
+                    .query_map([], |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok::<_, anyhow::Error>((pending, registered))
+            })
+            .await
+            .unwrap();
+        assert_eq!(pending, vec!["SHA256:boundary", "SHA256:refreshed"]);
+        assert_eq!(registered, vec!["e-reg"]);
     }
 }

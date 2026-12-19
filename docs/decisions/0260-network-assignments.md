@@ -19,7 +19,7 @@ Picket owns (#782). For every profile, every controller has two of each kind:
 
 | Name | What it gives its members |
 | --- | --- |
-| `Picket:Profile:<profile ID>` | The profile: plain DNS, and that profile by name. It replaces a client's network's profiles. |
+| `Picket:Default:<profile ID>` | The profile: plain DNS, and that profile by name. It replaces a client's network's profiles. |
 | `Picket:Allow:<profile ID>` | That profile by name over DoH or DoT, besides what the member has already |
 
 Here the name is the mapping. Earlier, an operator bound each group by its ID and a name granted

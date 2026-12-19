@@ -164,10 +164,10 @@ pub enum Cmd {
         #[arg(long)]
         yes: bool,
         /// Also delete untracked PicketEdge: firewall policies and NAT rules (and unknown
-        /// Picket:Profile:/Allow: objects when combined with --include-profile-objects).
+        /// Picket:Default:/Allow: objects when combined with --include-profile-objects).
         #[arg(long)]
         include_untracked: bool,
-        /// Also delete Picket:Profile:* and Picket:Allow:* client groups and device tags matching
+        /// Also delete Picket:Default:* and Picket:Allow:* client groups and device tags matching
         /// known profiles from this edge's stored config (opt-in; wipes client/device memberships).
         #[arg(long)]
         include_profile_objects: bool,

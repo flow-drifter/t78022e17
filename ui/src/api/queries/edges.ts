@@ -27,6 +27,14 @@ export function useEdgeStatus(id: string | undefined, refetchInterval?: number) 
   });
 }
 
+export function useEdgeResolved(id: string | undefined) {
+  return useQuery({
+    queryKey: ["edges", id ?? "", "resolved"] as const,
+    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/edges/{id}/resolved", { params: { path: { id: id ?? "" } }, signal })),
+    enabled: !!id,
+  });
+}
+
 /** Edge keys waiting for approval. Core sends no event when one arrives: `refetchInterval` reads them again while a view shows them on every page (the top bar). */
 export function usePendingEdges(refetchInterval?: number) {
   return useQuery({
@@ -36,6 +44,77 @@ export function usePendingEdges(refetchInterval?: number) {
       fetchAllPages<PendingEdge>((cursor) =>
         unwrap(client.GET("/api/ui/v1/edges/pending", { params: { query: { cursor, limit: 500 } }, signal })),
       ),
+  });
+}
+
+export function useRegisterEdge() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: EdgeDef) => unwrap(client.POST("/api/ui/v1/edges", { body })),
+    onSettled: async () => {
+      await qc.invalidateQueries({ queryKey: qk.edges });
+      void qc.invalidateQueries({ queryKey: qk.pending });
+      void qc.invalidateQueries({ queryKey: ["unifi"] });
+    },
+  });
+}
+
+export function useApprovePendingEdge() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ fp, name }: { fp: string; name: string }) =>
+      unwrap(client.POST("/api/ui/v1/edges/pending/{fp}/approve", { params: { path: { fp } }, body: { name } })),
+    onSettled: async () => {
+      await qc.invalidateQueries({ queryKey: qk.edges });
+      void qc.invalidateQueries({ queryKey: qk.pending });
+      void qc.invalidateQueries({ queryKey: ["unifi"] });
+    },
+  });
+}
+
+export function useDismissPendingEdge() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (fp: string) =>
+      unwrap(client.DELETE("/api/ui/v1/edges/pending/{fp}", { params: { path: { fp } } })),
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: qk.pending });
+    },
+  });
+}
+
+export function useDeleteEdge() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) =>
+      serialised(`edges/${id}`, () => unwrap(client.DELETE("/api/ui/v1/edges/{id}", { params: { path: { id } } }))),
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: qk.edges });
+      void qc.invalidateQueries({ queryKey: ["unifi"] });
+      void qc.invalidateQueries({ queryKey: qk.issues });
+    },
+  });
+}
+
+export function useFlushEdgeCache() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) =>
+      unwrap(client.POST("/api/ui/v1/edges/{id}/flush", { params: { path: { id } }, body: {} })),
+    onSettled: (_data, _err, id) => {
+      void qc.invalidateQueries({ queryKey: qk.edgeStatus(id) });
+    },
+  });
+}
+
+export function useUpdateEdgeRelease() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) =>
+      unwrap(client.POST("/api/ui/v1/edges/{id}/update", { params: { path: { id } }, body: {} })),
+    onSettled: (_data, _err, id) => {
+      void qc.invalidateQueries({ queryKey: qk.edgeStatus(id) });
+    },
   });
 }
 

@@ -26,6 +26,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use picket_api::unifi::{Inventory, InventoryAck, MAX_INVENTORY_BYTES};
+use rusqlite::OptionalExtension;
 use serde_json::json;
 
 use crate::alerts::{RaiseSpec, Severity};
@@ -244,10 +245,11 @@ pub async fn store(
 ) -> Result<Option<InventoryAck>, CoreError> {
     let now = state.clock.now();
     let edge_name = state.edges.hub.name_of(edge).unwrap_or_else(|| edge.to_owned());
+    let edge_id = edge.to_owned();
     let edge = edge.to_owned();
     let key = key.to_owned();
     let alerts = state.alerts.clone();
-    let Some((ack, ch)) = state
+    let Some((ack, ch, generation, candidate_deleted)) = state
         .db
         .write(move |c| {
             let tx = c.transaction()?;
@@ -284,7 +286,12 @@ pub async fn store(
                 ));
             }
             if super::store::read_known(&tx, &inv.read_id)? {
-                return Ok(Some((ack, crate::alerts::Changes::default())));
+                return Ok(Some((
+                    ack,
+                    crate::alerts::Changes::default(),
+                    controller.generation,
+                    std::collections::BTreeSet::new(),
+                )));
             }
             let observed = if inv.clock_synced {
                 picket_api::time::clamp_to_now(inv.observed_at, now)
@@ -312,7 +319,8 @@ pub async fn store(
                 observed_s: &observed_s,
                 now,
             };
-            let (stored, lost, enriched) = store_complete_site(&tx, &ctx, &inv, &mut ch)?;
+            let (stored, reject, enriched, candidate_deleted) =
+                store_complete_site(&tx, &ctx, &inv, &mut ch)?;
             ack.stored = stored;
             if inv
                 .error
@@ -324,17 +332,20 @@ pub async fn store(
                 super::store::set_multi_site_refused(&tx, &edge, false)?;
             }
             super::store::prune_reads(&tx, &edge)?;
-            record_read_alert(&tx, &ctx, &inv, lost, &mut ch)?;
+            record_read_alert(&tx, &ctx, &inv, reject, &mut ch)?;
             tx.commit()?;
             alerts.committed(&ch);
             alerts.evidence_changed(c, &enriched);
-            Ok(Some((ack, ch)))
+            Ok(Some((ack, ch, controller.generation, candidate_deleted)))
         })
         .await?
     else {
         return Ok(None);
     };
     state.alerts.announce(ch);
+    if !candidate_deleted.is_empty() {
+        retire_deleted_networks(state, &edge_id, &generation, &candidate_deleted).await;
+    }
     Ok(Some(ack))
 }
 
@@ -348,14 +359,29 @@ struct IngestCtx<'a> {
     now: jiff::Timestamp,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RejectReason {
+    None,
+    CapabilityLost,
+    EmptyNetworks,
+}
+
 fn store_complete_site(
     tx: &rusqlite::Transaction<'_>,
     ctx: &IngestCtx<'_>,
     inv: &Inventory,
     ch: &mut crate::alerts::Changes,
-) -> Result<(bool, bool, crate::logs::evidence::Touched), CoreError> {
+) -> Result<
+    (
+        bool,
+        RejectReason,
+        crate::logs::evidence::Touched,
+        std::collections::BTreeSet<String>,
+    ),
+    CoreError,
+> {
     let Some(s) = inv.site.as_ref().filter(|_| inv.complete) else {
-        return Ok((false, false, Default::default()));
+        return Ok((false, RejectReason::None, Default::default(), Default::default()));
     };
     let ahead = ctx.now.as_second().saturating_add(super::MAX_SKEW_S);
     let prev_observed =
@@ -366,7 +392,30 @@ fn store_complete_site(
         && super::store::site_capabilities(tx, ctx.edge)?
             .is_some_and(|had| lost_capability(&had, &inv.capabilities));
     if !newer || lost {
-        return Ok((false, lost, Default::default()));
+        let reason = if lost {
+            RejectReason::CapabilityLost
+        } else {
+            RejectReason::None
+        };
+        return Ok((false, reason, Default::default(), Default::default()));
+    }
+    // Read previous snapshot's network IDs for this same controller & site before overwriting it
+    // (`unifi_sites` is cleared whenever the controller or site changes, so `prev_observed.is_some()`
+    // guarantees the previous row belongs to the current generation).
+    let prev_snapshot_networks = if prev_observed.is_some() {
+        previous_site_network_ids(tx, ctx.edge, &s.id)?
+    } else {
+        std::collections::BTreeSet::new()
+    };
+    // Never overwrite a non-empty snapshot with an empty network list (permission-limited or
+    // partial controller response), so bindings, assignments and NAT redirects cannot be mass-retired.
+    if prev_observed.is_some() && !prev_snapshot_networks.is_empty() && s.networks.is_empty() {
+        return Ok((
+            false,
+            RejectReason::EmptyNetworks,
+            Default::default(),
+            Default::default(),
+        ));
     }
     // A read that found no client groups on the controller says nothing of them.
     if inv.capabilities.groups {
@@ -380,6 +429,27 @@ fn store_complete_site(
         ctx.observed_s,
         ctx.controller.max_age_s,
     )?;
+    let expires_at = ctx
+        .observed
+        .as_second()
+        .saturating_add(crate::util::sat_i64(ctx.controller.max_age_s));
+    let fresh = ctx.observed.as_second() <= ahead && expires_at > ctx.now.as_second();
+    // Identify candidate deletions only from a fresh, error-free, non-empty authoritative read.
+    // Rows are retired atomically with edge config pruning in `retire_deleted_networks` so a crash
+    // cannot lose deletion evidence and concurrent controller/inventory changes abort safely.
+    let candidate_deleted =
+        if inv.error.is_none() && !ctx.controller.multi_site_refused && fresh && !s.networks.is_empty() {
+            let live: std::collections::BTreeSet<&str> = s.networks.iter().map(|n| n.id.as_str()).collect();
+            let mut deleted = find_missing_same_gen(tx, ctx.edge, &ctx.controller.generation, &live)?;
+            for id in prev_snapshot_networks {
+                if !live.contains(id.as_str()) {
+                    deleted.insert(id);
+                }
+            }
+            deleted
+        } else {
+            std::collections::BTreeSet::new()
+        };
     if recovered_future {
         super::topology::prune_future_membership(
             tx,
@@ -413,24 +483,277 @@ fn store_complete_site(
             inv.started_at,
         )?;
     }
-    Ok((true, false, enriched))
+    Ok((true, RejectReason::None, enriched, candidate_deleted))
+}
+
+fn previous_site_network_ids(
+    tx: &rusqlite::Transaction<'_>,
+    edge: &str,
+    site_id: &str,
+) -> Result<std::collections::BTreeSet<String>, CoreError> {
+    let body: Option<String> = tx
+        .query_row(
+            "SELECT body_json FROM unifi_sites WHERE edge_id = ?1 AND site_id = ?2",
+            rusqlite::params![edge, site_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(body) = body else {
+        return Ok(std::collections::BTreeSet::new());
+    };
+    let Ok(inv) = serde_json::from_str::<picket_api::unifi::SiteInventory>(&body) else {
+        return Ok(std::collections::BTreeSet::new());
+    };
+    Ok(inv.networks.into_iter().map(|n| n.id).collect())
+}
+
+/// Network IDs recorded in `unifi_bindings` or `unifi_network_approvals` for `(edge, generation)`
+/// that are no longer present in `live`.
+fn find_missing_same_gen(
+    tx: &rusqlite::Transaction<'_>,
+    edge: &str,
+    generation: &str,
+    live: &std::collections::BTreeSet<&str>,
+) -> Result<std::collections::BTreeSet<String>, CoreError> {
+    let mut missing = std::collections::BTreeSet::new();
+    for sql in [
+        "SELECT DISTINCT object_id FROM unifi_bindings WHERE edge_id = ?1 AND generation = ?2",
+        "SELECT network_id FROM unifi_network_approvals WHERE edge_id = ?1 AND generation = ?2",
+    ] {
+        let mut st = tx.prepare(sql)?;
+        let rows = st.query_map(rusqlite::params![edge, generation], |r| r.get::<_, String>(0))?;
+        for id in rows {
+            let id = id?;
+            if !live.contains(id.as_str()) {
+                missing.insert(id);
+            }
+        }
+    }
+    Ok(missing)
+}
+
+/// Revalidates inside the committing transaction that `expected_generation` is still the edge's
+/// active controller without multi-site refusal and its stored snapshot is still fresh and
+/// non-empty, returning the network IDs still absent from that live snapshot.
+fn revalidate_deleted_in(
+    tx: &rusqlite::Transaction<'_>,
+    edge: &str,
+    expected_generation: &str,
+    candidate: &std::collections::BTreeSet<String>,
+    now: jiff::Timestamp,
+) -> Result<Option<std::collections::BTreeSet<String>>, CoreError> {
+    let Some(c) = super::store::controller(tx, edge)? else {
+        return Ok(None);
+    };
+    if c.generation != expected_generation || c.multi_site_refused {
+        return Ok(None);
+    }
+    let row: Option<(String, i64, String)> = tx
+        .query_row(
+            "SELECT observed_at, max_age_s, body_json FROM unifi_sites WHERE edge_id = ?1",
+            [edge],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((observed_s, max_age_i, body)) = row else {
+        return Ok(None);
+    };
+    let Some(observed) = crate::util::parse_ts(&observed_s) else {
+        return Ok(None);
+    };
+    let max_age_s: u64 = max_age_i.try_into().unwrap_or(0);
+    let ahead = now.as_second().saturating_add(super::MAX_SKEW_S);
+    let expires_at = observed
+        .as_second()
+        .saturating_add(crate::util::sat_i64(max_age_s.min(c.max_age_s)));
+    if observed.as_second() > ahead || expires_at <= now.as_second() {
+        return Ok(None);
+    }
+    let Ok(site) = serde_json::from_str::<picket_api::unifi::SiteInventory>(&body) else {
+        return Ok(None);
+    };
+    if site.networks.is_empty() {
+        return Ok(None);
+    }
+    let live: std::collections::BTreeSet<&str> = site.networks.iter().map(|n| n.id.as_str()).collect();
+    let mut confirmed = find_missing_same_gen(tx, edge, expected_generation, &live)?;
+    for id in candidate {
+        if !live.contains(id.as_str()) {
+            confirmed.insert(id.clone());
+        }
+    }
+    Ok(Some(confirmed))
+}
+
+fn delete_network_rows_in(
+    tx: &rusqlite::Transaction<'_>,
+    edge: &str,
+    generation: &str,
+    deleted: &std::collections::BTreeSet<String>,
+) -> Result<(), CoreError> {
+    for net_id in deleted {
+        tx.execute(
+            "DELETE FROM unifi_bindings
+             WHERE edge_id = ?1 AND generation = ?2 AND object_id = ?3",
+            rusqlite::params![edge, generation, net_id],
+        )?;
+        tx.execute(
+            "DELETE FROM unifi_network_approvals
+             WHERE edge_id = ?1 AND generation = ?2 AND network_id = ?3",
+            rusqlite::params![edge, generation, net_id],
+        )?;
+        tx.execute(
+            "DELETE FROM unifi_nat_targets
+             WHERE edge_id = ?1 AND network_id = ?2",
+            rusqlite::params![edge, net_id],
+        )?;
+    }
+    Ok(())
+}
+
+/// Atomically retires confirmed-deleted networks: prunes saved edge policies through `ConfigStore`
+/// and deletes their bindings, approvals and sticky NAT targets in the same committing transaction,
+/// revalidating the controller generation and fresh non-empty snapshot before committing.
+async fn retire_deleted_networks(
+    state: &SharedState,
+    edge: &str,
+    generation: &str,
+    candidate: &std::collections::BTreeSet<String>,
+) {
+    let has_deleted_policy = state
+        .config
+        .model()
+        .await
+        .ok()
+        .and_then(|m| m.edges.get(edge).cloned())
+        .is_some_and(|e| {
+            e.settings
+                .unifi
+                .networks
+                .iter()
+                .any(|p| candidate.contains(&p.network))
+        });
+
+    if has_deleted_policy {
+        let edge_id = edge.to_owned();
+        let edge_id_side = edge.to_owned();
+        let gen_side = generation.to_owned();
+        let cand_edit = candidate.clone();
+        let cand_side = candidate.clone();
+        let clock = state.clock.clone();
+        let removed_policies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let removed_side = std::sync::Arc::clone(&removed_policies);
+        let actor = crate::config::Actor {
+            source: "system".into(),
+            ip: None,
+        };
+        let res = state
+            .config
+            .apply_reading(
+                crate::config::EntityKind::Edge,
+                actor,
+                crate::config::SaveOpts::default(),
+                move |m| {
+                    let def = m
+                        .edges
+                        .get(&edge_id)
+                        .ok_or_else(|| CoreError::NotFound(format!("no edge {edge_id:?}")))?;
+                    let mut body = def.stored.clone().unwrap_or_else(|| serde_json::json!({}));
+                    if let (Some(b), serde_json::Value::Object(managed)) =
+                        (body.as_object_mut(), crate::config::edge_live::managed_of(def))
+                    {
+                        b.extend(managed);
+                    }
+                    let mut list = def.settings.unifi.networks.clone();
+                    let mut removed = Vec::new();
+                    list.retain(|p| {
+                        if cand_edit.contains(&p.network) {
+                            removed.push(p.network.clone());
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if let Ok(mut guard) = removed_policies.lock() {
+                        *guard = removed;
+                    }
+                    if !body.get("unifi").is_some_and(serde_json::Value::is_object) {
+                        body["unifi"] = serde_json::json!({});
+                    }
+                    body["unifi"]["networks"] = serde_json::to_value(&list).unwrap_or_default();
+                    Ok(crate::config::Op::Update(edge_id.clone(), body))
+                },
+                move |tx, _| {
+                    let Some(confirmed) =
+                        revalidate_deleted_in(tx, &edge_id_side, &gen_side, &cand_side, clock.now())?
+                    else {
+                        return Err(CoreError::Conflict("unifi_inventory_changed".into()));
+                    };
+                    let removed = removed_side.lock().unwrap_or_else(|e| e.into_inner());
+                    if removed.iter().any(|id| !confirmed.contains(id)) {
+                        return Err(CoreError::Conflict("unifi_inventory_changed".into()));
+                    }
+                    delete_network_rows_in(tx, &edge_id_side, &gen_side, &confirmed)?;
+                    Ok(())
+                },
+            )
+            .await;
+        match res {
+            Ok(_) => state.edges.publisher.trigger(Some(edge)),
+            Err(e) => {
+                tracing::warn!(edge, error = %e, "retiring deleted UniFi networks failed")
+            }
+        }
+        return;
+    }
+
+    let edge_id = edge.to_owned();
+    let gen_id = generation.to_owned();
+    let cand = candidate.clone();
+    let clock = state.clock.clone();
+    let res = state
+        .db
+        .write(move |c| {
+            let tx = c.transaction()?;
+            let Some(confirmed) = revalidate_deleted_in(&tx, &edge_id, &gen_id, &cand, clock.now())? else {
+                return Ok::<_, CoreError>(false);
+            };
+            if confirmed.is_empty() {
+                return Ok(false);
+            }
+            delete_network_rows_in(&tx, &edge_id, &gen_id, &confirmed)?;
+            tx.commit()?;
+            Ok(true)
+        })
+        .await;
+    match res {
+        Ok(true) => state.edges.publisher.trigger(Some(edge)),
+        Ok(false) => {}
+        Err(e) => {
+            tracing::warn!(edge, error = %e, "retiring deleted UniFi network rows failed")
+        }
+    }
 }
 
 fn record_read_alert(
     tx: &rusqlite::Transaction<'_>,
     ctx: &IngestCtx<'_>,
     inv: &Inventory,
-    lost: bool,
+    reject: RejectReason,
     ch: &mut crate::alerts::Changes,
 ) -> Result<(), CoreError> {
     let key = format!("{READ_FAILED}:{}", ctx.edge);
-    let error = match (&inv.error, inv.complete) {
-        (None, true) if !lost => None,
-        (None, true) => Some((
+    let error = match (&inv.error, inv.complete, reject) {
+        (None, true, RejectReason::None) => None,
+        (None, true, RejectReason::CapabilityLost) => Some((
             CAPABILITY_LOST,
             "the read lacks client groups, device tags or adoption state that the last snapshot had; that snapshot stays in force".to_owned(),
         )),
-        (e, _) => Some(e.as_ref().map_or(("incomplete", String::new()), |e| {
+        (None, true, RejectReason::EmptyNetworks) => Some((
+            "empty_networks",
+            "the read returned no UniFi networks while the previous snapshot had networks; that snapshot stays in force".to_owned(),
+        )),
+        (e, _, _) => Some(e.as_ref().map_or(("incomplete", String::new()), |e| {
             (e.code.as_str(), e.detail.clone())
         })),
     };

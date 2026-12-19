@@ -1010,7 +1010,7 @@ async fn temp_allows(
         return Err(ApiError::bad_request("state is active, recent or all"));
     }
     let edge = q.edge.clone();
-    let device = crate::logs::api::device_filter(&s, q.device.clone()).await?;
+    let device = crate::logs::api::device_filter(&s, edge.as_deref(), q.device.clone()).await?;
     let now = s.clock.now_ts();
     let rows: Vec<TempAllowView> =
         s.db.read(move |c| {

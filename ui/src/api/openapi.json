@@ -913,6 +913,14 @@
       "AllowGrant": {
         "description": "A temporary allow core asked an edge to make.",
         "properties": {
+          "alert_id": {
+            "description": "Refused: the alert created for this refusal, when recorded.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "block_id": {
             "type": [
               "string",
@@ -947,14 +955,14 @@
             "type": "string"
           },
           "refusal": {
-            "description": "Refused: the edge's code, `limit` (the edge holds as many allows as it keeps),\n`max_active` (the device has as many as its profiles permit), `bypass_off` (a profile\ngoverning the device doesn't permit temporary allows now), `unknown_device` (the address\nbelongs to another device now) or `invalid`.",
+            "description": "Refused: the edge's code, `limit` (the edge holds as many allows as it keeps),\n`bypass_off` (a profile governing the device doesn't permit temporary allows now),\n`profile_gone` (the block's profile was deleted), `unknown_device` (the address\nbelongs to another device now) or `invalid`.",
             "type": [
               "string",
               "null"
             ]
           },
           "reported_at": {
-            "description": "When the edge reported it made or refused it.",
+            "description": "When the edge reported it made or refused it (or when core refused it on a profile change).",
             "type": [
               "string",
               "null"
@@ -3061,7 +3069,7 @@
             ]
           },
           "profiles": {
-            "description": "Its profile: one, unless someone put it in several `Picket:Profile:` groups or tags in\nUniFi.",
+            "description": "Its profile: one, unless someone put it in several `Picket:Default:` groups or tags in\nUniFi.",
             "items": {
               "type": "string"
             },
@@ -4289,7 +4297,7 @@
             "type": "string"
           },
           "profiles": {
-            "description": "Its profile: one, unless someone put it in several `Picket:Profile:` groups or tags in\nUniFi.",
+            "description": "Its profile: one, unless someone put it in several `Picket:Default:` groups or tags in\nUniFi.",
             "items": {
               "type": "string"
             },
@@ -4505,6 +4513,36 @@
           "pending",
           "skipped",
           "reviewed"
+        ],
+        "type": "object"
+      },
+      "DnsEndpoint": {
+        "description": "One DNS, DoT or DoH listener endpoint reported by an edge.",
+        "properties": {
+          "addresses": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "bind": {
+            "type": "string"
+          },
+          "bound": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "proto": {
+            "$ref": "#/components/schemas/ListenerProto"
+          }
+        },
+        "required": [
+          "id",
+          "proto",
+          "bind",
+          "bound"
         ],
         "type": "object"
       },
@@ -5750,6 +5788,13 @@
             ],
             "description": "Where the edge's diagnostic lines go, why not its SSD, and how many were lost, as its\nlast heartbeat says (#248); null before one that says."
           },
+          "dns_endpoints": {
+            "description": "Active DNS, DoT and DoH endpoints as last reported in heartbeat.",
+            "items": {
+              "$ref": "#/components/schemas/DnsEndpoint"
+            },
+            "type": "array"
+          },
           "edge": {
             "type": "string"
           },
@@ -5765,6 +5810,17 @@
               "$ref": "#/components/schemas/ExternalHealthEntry"
             },
             "type": "array"
+          },
+          "guard": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GuardStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Typed Picket Guard installation and health status as last reported in heartbeat."
           },
           "have": {
             "description": "What the edge last reported it keeps."
@@ -5910,6 +5966,7 @@
           "name",
           "online",
           "alert_after_s",
+          "dns_endpoints",
           "conditions",
           "external_health",
           "ap_guard",
@@ -7967,6 +8024,19 @@
         ],
         "type": "object"
       },
+      "FirewallSettings": {
+        "description": "Global destination-firewall settings shared across all gateways and networks.",
+        "properties": {
+          "grace_s": {
+            "default": 120,
+            "description": "Seconds a destination-firewall entry stays open after the DNS answer's TTL expires\n(0–86,400, default 120).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
       "FleetRollout": {
         "description": "The fleet view.",
         "properties": {
@@ -8372,6 +8442,111 @@
           "failover"
         ],
         "type": "string"
+      },
+      "GuardState": {
+        "description": "Installation and health state of `picket-unifi-guard` on a UniFi gateway.",
+        "oneOf": [
+          {
+            "const": "ok",
+            "description": "Guard is installed and its latest self-test report is fresh and passing.",
+            "type": "string"
+          },
+          {
+            "const": "repaired",
+            "description": "Guard is installed and its latest self-test report repaired drift.",
+            "type": "string"
+          },
+          {
+            "const": "failed",
+            "description": "Guard is installed and its latest self-test report failed.",
+            "type": "string"
+          },
+          {
+            "const": "not_installed",
+            "description": "Guard is confirmed not installed on the gateway by an independent local host probe.",
+            "type": "string"
+          },
+          {
+            "const": "unknown",
+            "description": "Guard installation or health could not be verified (missing, stale, unreadable or startup\nreport alone, or host probe unavailable).",
+            "type": "string"
+          }
+        ]
+      },
+      "GuardStatus": {
+        "description": "Typed Picket Guard status reported by `picket-edge` in heartbeats and exposed by Core.",
+        "properties": {
+          "checked_at": {
+            "description": "Last completed self-test time (RFC 3339 UTC), when known from a fresh report.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "failures": {
+            "description": "Current self-test failures (bounded).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "installed": {
+            "description": "Result of the independent local installation probe (`Some(true)` installed,\n`Some(false)` confirmed absent, `None` unknown).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "last_repair_at": {
+            "description": "Time of the most recent repair (RFC 3339 UTC), when known.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mode": {
+            "description": "Guard operating mode (`enforce` or `monitor`), when known from a fresh report.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repair_count": {
+            "description": "Cumulative repair count from the latest fresh report.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "repaired_issues": {
+            "description": "Most recent repaired issues (bounded).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "state": {
+            "$ref": "#/components/schemas/GuardState",
+            "default": "unknown"
+          },
+          "summary": {
+            "description": "Short summary from the latest fresh report.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "description": "Guard release version, when known from a fresh report.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
       },
       "HeavyQueue": {
         "properties": {
@@ -9731,6 +9906,22 @@
           "state"
         ],
         "type": "object"
+      },
+      "ListenerProto": {
+        "oneOf": [
+          {
+            "enum": [
+              "dot",
+              "doh"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "dns",
+            "description": "UDP and TCP.",
+            "type": "string"
+          }
+        ]
       },
       "ListingPage": {
         "description": "A page of a provider's listing (S3 ListObjectsV2 semantics in the UI API's envelope): the\ncommon prefixes and the files of the page, each list in key order; together at most `limit`.",
@@ -13306,6 +13497,52 @@
         ],
         "type": "object"
       },
+      "NatRepair": {
+        "description": "Outcome of repairing an unexpected DNS redirect gap (distinguished from planned changes).",
+        "properties": {
+          "detected_at": {
+            "default": "",
+            "description": "When the unexpected gap was first detected (RFC 3339 UTC).",
+            "type": "string"
+          },
+          "fully_verified": {
+            "default": false,
+            "description": "True when controller read-back, gateway helper TCP/UDP coverage and UniFi firewall order\nare all confirmed for this network and family.",
+            "type": "boolean"
+          },
+          "generation": {
+            "description": "Controller generation under which this repair gap was detected.",
+            "type": "string"
+          },
+          "protected_at": {
+            "description": "Time protection was verified restored after confirmed or possible DNS exposure (RFC 3339 UTC).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "uninterrupted_protection": {
+            "default": false,
+            "description": "True only when UniFi gateway `:53` firewall policies and ordering held uninterrupted\nacross the gap.",
+            "type": "boolean"
+          },
+          "unprotected_from": {
+            "description": "Earliest time DNS protection may have been missing (RFC 3339 UTC), set when gateway\nfirewall coverage was not verified uninterrupted across the gap.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "verified_at": {
+            "description": "When controller read-back, gateway TCP/UDP coverage and UniFi firewall order were all\nverified again (RFC 3339 UTC).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "NatResult": {
         "description": "The edge's answer for one intent; core adds one per rule still to clean up.",
         "properties": {
@@ -13350,7 +13587,32 @@
             "type": "string"
           },
           "marker": {
-            "description": "The marker of that rule (in its description): what a cleanup is dismissed by.",
+            "description": "Internal tracking key for this rule (used to dismiss unproven/released rules).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "network": {
+            "description": "The UniFi network id of the intent, when reported by the edge.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repaired": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/NatRepair"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Present when an unexpected gap was detected or repaired for this network and family."
+          },
+          "rule_description": {
+            "description": "Predictable description of the managed redirect rule (`PicketEdge:DNS:<name>:IPv4`).",
             "type": [
               "string",
               "null"
@@ -13447,12 +13709,27 @@
       },
       "NetworkPolicy": {
         "additionalProperties": false,
-        "description": "One UniFi network's IPv6 DNS and destination access in an edge's settings.",
+        "description": "One UniFi network's IPv6 DNS and destination firewall policy in an edge's settings.",
         "properties": {
+          "add_entries": {
+            "default": true,
+            "description": "Admit destination firewall entries from DNS answers on this network.",
+            "type": "boolean"
+          },
+          "confirm_before_answer": {
+            "default": false,
+            "description": "Wait for firewall acknowledgement before answering under `enforce`.",
+            "type": "boolean"
+          },
           "destination": {
             "$ref": "#/components/schemas/FwMode",
             "default": "off",
             "description": "Destination access: whether DNS answers open the network's UniFi block."
+          },
+          "granularity": {
+            "$ref": "#/components/schemas/FwGranularity",
+            "default": "per_device",
+            "description": "Requesting-device (`per_device`) or shared (`whole_network`) destination firewall scope."
           },
           "ipv6": {
             "$ref": "#/components/schemas/Ipv6Dns",
@@ -13462,6 +13739,11 @@
           "network": {
             "description": "The network's controller id (`_id`): a rename keeps the policy.",
             "type": "string"
+          },
+          "on_full": {
+            "$ref": "#/components/schemas/OnFull",
+            "default": "reply_anyway",
+            "description": "Behaviour when the destination firewall set is full (`reply_anyway` or `servfail`)."
           }
         },
         "required": [
@@ -13659,11 +13941,11 @@
         "type": "object"
       },
       "ObjectRole": {
-        "description": "What a client group or device tag of Picket's does for its members. Its whole meaning is its\nname, the prefix and a profile's exact id: `Picket:Profile:kids`. Picket makes both, of both\nkinds, for every profile on every controller, and owns the prefixes.",
+        "description": "What a client group or device tag of Picket's does for its members. Its whole meaning is its\nname, the prefix and a profile's exact immutable id: `Picket:Default:kids` (or `Picket:Default:none`\nto disable ordinary DNS while keeping explicit `Picket:Allow:<id>` permissions). Picket makes both\nroles of both kinds for every profile on every controller, plus `Picket:Default:none`, and owns the\nprefixes.",
         "oneOf": [
           {
             "const": "profile",
-            "description": "The member's profile: plain DNS, and that profile by name. Replaces a client's network's.",
+            "description": "The member's default profile: plain DNS, unnamed DoH/DoT, and that profile by name (or\n`none` to refuse ordinary/unnamed DNS). Replaces a client's network's default and additional profiles.",
             "type": "string"
           },
           {
@@ -15600,16 +15882,6 @@
             "description": "The DNS label that names this profile in DoH URLs (`/dns-query/<dns_name>`) and DoT names\n(`<dns_name>.<edge_dns.name>`). Defaults to the profile's id when omitted on creation,\npreserves the stored value when omitted on update, and can be edited separately from the\nimmutable internal id.",
             "type": "string"
           },
-          "firewall": {
-            "$ref": "#/components/schemas/ProfileFirewall",
-            "default": {
-              "add_entries": true,
-              "confirm_before_answer": false,
-              "grace_s": 120,
-              "granularity": "per_device",
-              "on_full": "reply_anyway"
-            }
-          },
           "forward_zones": {
             "default": [],
             "items": {
@@ -15656,9 +15928,7 @@
             "$ref": "#/components/schemas/TemporaryAllows",
             "default": {
               "ips": false,
-              "max_active": 50,
               "max_duration": "1d",
-              "rate_per_hour": 20,
               "self_service": false
             }
           },
@@ -15721,34 +15991,6 @@
       "ProfileDraft": {
         "additionalProperties": true,
         "description": "A profile as a save would send it: its identity and relationships, and the behaviour it sets only.",
-        "type": "object"
-      },
-      "ProfileFirewall": {
-        "properties": {
-          "add_entries": {
-            "default": true,
-            "type": "boolean"
-          },
-          "confirm_before_answer": {
-            "default": false,
-            "description": "Where the edge's firewall decides what the client reaches (its interface is in\n`enforce` and it isn't exempt), an answer carrying addresses leaves only once the helper\nhas confirmed every firewall entry the answer needs, for at least as long as the client\nholds the answer; otherwise the client gets SERVFAIL, a full set included whatever\n`on_full` says. Off: the answer leaves after `firewall.ack_wait_ms`, confirmed or not.\nNeeds `add_entries`. With it, an entry is held one second longer than the answer's TTL\nand `grace_s`.",
-            "type": "boolean"
-          },
-          "grace_s": {
-            "default": 120,
-            "format": "uint32",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "granularity": {
-            "$ref": "#/components/schemas/FwGranularity",
-            "default": "per_device"
-          },
-          "on_full": {
-            "$ref": "#/components/schemas/OnFull",
-            "default": "reply_anyway"
-          }
-        },
         "type": "object"
       },
       "ProfileLookupScopes": {
@@ -19601,6 +19843,12 @@
               "max_per_provider": 50
             }
           },
+          "firewall": {
+            "$ref": "#/components/schemas/FirewallSettings",
+            "default": {
+              "grace_s": 120
+            }
+          },
           "lanca": {
             "$ref": "#/components/schemas/LancaSettings",
             "default": {
@@ -20111,6 +20359,27 @@
                   }
                 ],
                 "description": "The most feeds one feed provider may have."
+              }
+            },
+            "type": "object"
+          },
+          "firewall": {
+            "description": "Global destination-firewall settings shared across all gateways and networks.",
+            "properties": {
+              "grace_s": {
+                "anyOf": [
+                  {
+                    "default": 120,
+                    "description": "Seconds a destination-firewall entry stays open after the DNS answer's TTL expires\n(0–86,400, default 120).",
+                    "format": "uint32",
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "Seconds a destination-firewall entry stays open after the DNS answer's TTL expires\n(0–86,400, default 120)."
               }
             },
             "type": "object"
@@ -21158,7 +21427,7 @@
         "type": "object"
       },
       "StatusSummary": {
-        "description": "One edge's status summary (online/offline, open conditions).",
+        "description": "One edge's status summary (online/offline, open conditions, version, Guard health, DNS endpoints).",
         "properties": {
           "alert_after_s": {
             "description": "`edge_offline`'s delay in seconds (`settings.alerts.delays`): the alert opens once the\nedge has been offline this long since `offline_since`.",
@@ -21169,8 +21438,33 @@
           "conditions": {
             "description": "Open conditions as last reported (`[{kind, key?, since, detail?}]`)."
           },
+          "dns_endpoints": {
+            "description": "Active DNS, DoT and DoH endpoints as last reported in heartbeat.",
+            "items": {
+              "$ref": "#/components/schemas/DnsEndpoint"
+            },
+            "type": "array"
+          },
           "edge": {
             "type": "string"
+          },
+          "edge_version": {
+            "description": "Edge release version as last reported in hello.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "guard": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GuardStatus"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Typed Picket Guard installation and health summary as last reported in heartbeat."
           },
           "last_seen": {
             "type": [
@@ -21193,7 +21487,8 @@
           "edge",
           "online",
           "conditions",
-          "alert_after_s"
+          "alert_after_s",
+          "dns_endpoints"
         ],
         "type": "object"
       },
@@ -21574,21 +21869,10 @@
             "default": false,
             "type": "boolean"
           },
-          "max_active": {
-            "default": 50,
-            "format": "uint32",
-            "minimum": 0,
-            "type": "integer"
-          },
           "max_duration": {
             "$ref": "#/components/schemas/Duration",
-            "default": "1d"
-          },
-          "rate_per_hour": {
-            "default": 20,
-            "format": "uint32",
-            "minimum": 0,
-            "type": "integer"
+            "default": "1d",
+            "description": "Maximum duration (1m–72h, or 0s to deny)."
           },
           "self_service": {
             "default": false,
@@ -24484,6 +24768,11 @@
                 "edge_external_health_failed",
                 "edge_external_health_repaired",
                 "edge_ap_guard_deploy_failed",
+                "guard_missing",
+                "network_cleanup_failed",
+                "dns_redirect_repaired",
+                "temporary_allow_refused",
+                "dns_redirect_exposure",
                 "proxy_unreachable",
                 "release_invalid",
                 "feed_provider_down",

@@ -73,7 +73,6 @@ const group: Field = { key: "group", label: "Upstream group", ref: "groups" };
 const encrypted = (v: Values) => ["DoH", "DoT"].includes(String(v.transport));
 const category: Field = { key: "category", label: "Category", options: ["Security", "Privacy", "Mixed"] };
 const genericCredential = "Generic credential";
-const unifi = (v: Values) => v.kind === "UniFi";
 const dns = (v: Values) => v.module === "dns";
 const http = (v: Values) => v.module === "http_json";
 function authFields(applies: (v: Values) => boolean): Field[] {
@@ -318,20 +317,10 @@ export const specs: Record<Area, Spec> = {
   },
   secrets: {
     columns: ["kind", "revision", "updated"],
-    description: "This preview discards secret values when you save.",
+    description: "Secrets hold credential values only. Controller URLs and certificate trust are configured on each gateway.",
     defaults: { kind: genericCredential },
     fields: [
-      { key: "kind", label: "Secret type", help: "A generic credential stores a single value. A UniFi secret also holds the console address and certificate verification settings.", options: [genericCredential, "UniFi"] },
-      { key: "url", label: "Console URL", type: "url", when: unifi, hint: "Use the HTTPS address of a single-site console." },
       { key: "value", label: "Secret value", type: "secret" },
-      { ...trust, optional: false, empty: "Select a trust store", when: (v) => unifi(v) && v.trust !== undefined },
-      {
-        key: "pin",
-        label: "Console certificate",
-        placeholder: "Paste PEM or SHA-256 fingerprint",
-        type: "textarea",
-        when: (v) => unifi(v) && v.trust === undefined,
-      },
     ],
   },
   queues: {

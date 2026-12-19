@@ -33,9 +33,10 @@ fn outcome_text(o: &Outcome) -> Value {
 fn refusal_why(refusal: Option<Refusal>, choice: &Choice) -> String {
     let reason = match refusal {
         Some(Refusal::NetworkUnassigned) => "the client's network has no DNS profile",
-        Some(Refusal::GroupConflict) => "the client is in multiple Picket profile groups",
-        Some(Refusal::TagConflict) => "the UniFi device has multiple Picket profile tags",
-        Some(Refusal::DeviceUntagged) => "the adopted UniFi device has no Picket profile tag",
+        Some(Refusal::DefaultNone) => "ordinary DNS is disabled (default is None)",
+        Some(Refusal::GroupConflict) => "the client is in multiple Picket default groups",
+        Some(Refusal::TagConflict) => "the UniFi device has multiple Picket default tags",
+        Some(Refusal::DeviceUntagged) => "the adopted UniFi device has no Picket default tag",
         Some(Refusal::PendingAdoption) => "the UniFi device is pending adoption",
         Some(Refusal::AdoptionUnknown) => "the controller didn't report the UniFi device's adoption state",
         Some(Refusal::UnknownNetwork) => "the client's network isn't in the UniFi assignment",

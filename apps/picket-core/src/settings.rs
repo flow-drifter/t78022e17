@@ -54,6 +54,7 @@ pub const KEYS: &[&str] = &[
     "edge_dns.port",
     "edge_dns.dot_port",
     "edge_dns.doh_port",
+    "firewall.grace_s",
     "lanca.zones",
     "retention.query_logs",
     "retention.metrics",
@@ -108,6 +109,7 @@ pub struct Settings {
     pub metrics: MetricsSettings,
     pub edge_api: EdgeApiSettings,
     pub edge_dns: EdgeDnsSettings,
+    pub firewall: FirewallSettings,
     pub lanca: LancaSettings,
     pub retention: RetentionSettings,
     /// Core's own resolver for feed, SQS and lookup-provider hostnames: `system` (the host's), or
@@ -131,6 +133,23 @@ impl Settings {
             names.push(format!("picket.{zone}"));
         }
         names
+    }
+}
+
+/// Global destination-firewall settings shared across all gateways and networks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct FirewallSettings {
+    /// Seconds a destination-firewall entry stays open after the DNS answer's TTL expires
+    /// (0–86,400, default 120).
+    pub grace_s: u32,
+}
+
+impl Default for FirewallSettings {
+    fn default() -> Self {
+        Self {
+            grace_s: picket_api::edge_config::DEFAULT_FIREWALL_GRACE_S,
+        }
     }
 }
 
@@ -1206,6 +1225,15 @@ pub fn validate(s: &Settings) -> Vec<SettingIssue> {
     }
     if !(1..=3650).contains(&s.alerts.feed_stale_days) {
         err("alerts.feed_stale_days", "must be between 1 and 3650".into());
+    }
+    if s.firewall.grace_s > picket_api::edge_config::MAX_FIREWALL_GRACE_S {
+        err(
+            "firewall.grace_s",
+            format!(
+                "must be at most {}",
+                picket_api::edge_config::MAX_FIREWALL_GRACE_S
+            ),
+        );
     }
     for (kind, d) in &s.alerts.delays {
         match crate::alerts::kinds::get(kind).map(|k| k.delay) {

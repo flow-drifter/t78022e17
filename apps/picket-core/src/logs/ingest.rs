@@ -83,12 +83,10 @@ pub const SLOTS: usize = 4;
 pub const ADMIT_WAIT: Duration = Duration::from_secs(10);
 /// Unknown boots (no `hello` heard) one edge may hold in `edge_boots` (README §2, Bounded).
 pub const MAX_UNKNOWN_BOOTS: i64 = 256;
-/// `temp_allows` rows one edge may hold (README §2, Bounded: allow ids come from the edge). A
-/// record for a new allow past it is dropped and counted (`store_failed`); rows leave with
-/// retention (storage.md §4). A household's allows are capped per device by the profile's
-/// `max_active` and `rate_per_hour`, so this is far above real use. Policy choice: the spec
-/// gives no number.
-pub const MAX_TEMP_ALLOWS_PER_EDGE: i64 = 20_000;
+/// `temp_allows` rows one edge may hold (bounded: allow ids come from the edge). A record for a
+/// new allow past it is dropped and counted (`store_failed`); rows leave with retention. Matches
+/// the edge's shared active-allow capacity (`MAX_ALLOWS`).
+pub const MAX_TEMP_ALLOWS_PER_EDGE: i64 = 50_000;
 /// Runs of clamped records one edge may hold in `log_clamped` (README §2, Bounded: seqs come
 /// from the edge). An edge sends its records in seq order, so a clock running an hour or more
 /// ahead costs about one run per boot and hour. A record that would need a new run past the
@@ -1656,30 +1654,32 @@ fn store_one(
         }
         Record::Allow(a) => {
             let ts = crate::util::ts(&a.h.ts);
-            let updated: Option<Option<String>> = tx
+            let existing: Option<(Option<String>, Option<String>)> = tx
                 .query_row(
-                    "SELECT updated_at FROM temp_allows WHERE edge_id = ?1 AND allow_id = ?2",
+                    "SELECT updated_at, ended_at FROM temp_allows WHERE edge_id = ?1 AND allow_id = ?2",
                     params![edge, a.allow_id],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
             // Delivery is at-least-once: a record older than the one applied changes nothing.
-            if let Some(Some(u)) = &updated
+            if let Some((Some(u), _)) = &existing
                 && u.as_str() > ts.as_str()
             {
                 return Ok(Stored::Old);
-            }
-            if updated.is_none() {
-                // A new allow id: within the edge's share of the table (README §2, Bounded).
-                if *allows >= MAX_TEMP_ALLOWS_PER_EDGE {
-                    return Ok(Stored::OverShare);
-                }
-                *allows += 1;
             }
             let kind = enum_str(&a.kind);
             let expires = a.expires_at.map(|t| crate::util::ts(&t));
             match a.action {
                 AllowAction::Created | AllowAction::Changed => {
+                    if existing.is_none() {
+                        // Active capacity per edge matches the edge's active-allow cap; ended
+                        // historical rows are bounded separately below so revoking and replacing an
+                        // allow never gets discarded behind historical rows.
+                        if *allows >= MAX_TEMP_ALLOWS_PER_EDGE {
+                            return Ok(Stored::OverShare);
+                        }
+                        *allows += 1;
+                    }
                     tx.execute(
                         "INSERT INTO temp_allows(edge_id, allow_id, client, device, kind, target, profile, created_at, expires_at, updated_at)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?9, ?7, ?8, ?7)
@@ -1697,6 +1697,8 @@ fn store_one(
                     }
                 }
                 AllowAction::Revoked | AllowAction::Expired => {
+                    let was_active = matches!(existing, Some((_, None)));
+                    let newly_ended = existing.is_none() || was_active;
                     tx.execute(
                         "INSERT INTO temp_allows(edge_id, allow_id, client, device, kind, target, profile, expires_at, ended_at, updated_at)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?9, ?7, ?8, ?8)
@@ -1704,7 +1706,13 @@ fn store_one(
                             updated_at = excluded.updated_at",
                         params![edge, a.allow_id, a.source_addr, a.device, kind, a.target, expires, ts, a.profile],
                     )?;
-                    // The edge's log shows the allow ended: it leaves the revoke list (api.md §4).
+                    if was_active {
+                        *allows = (*allows - 1).max(0);
+                    }
+                    if newly_ended {
+                        prune_ended_allows_in(tx, edge)?;
+                    }
+                    // The edge's log shows the allow ended: it leaves the revoke list.
                     if crate::edges::requests::refresh_revoke_list(tx, edge, &ctx.clock.now_ts())? {
                         fx.revoke_list_changed = true;
                     }
@@ -1720,13 +1728,36 @@ fn store_one(
     }
 }
 
-/// The edge's `temp_allows` row count.
+/// The edge's active `temp_allows` row count (`ended_at IS NULL`).
 fn allow_rows(tx: &Transaction<'_>, edge: &str) -> rusqlite::Result<i64> {
     tx.query_row(
-        "SELECT count(*) FROM temp_allows WHERE edge_id = ?1",
+        "SELECT count(*) FROM temp_allows WHERE edge_id = ?1 AND ended_at IS NULL",
         [edge],
         |r| r.get(0),
     )
+}
+
+/// Keeps historical ended `temp_allows` rows bounded per edge without blocking active replacements.
+fn prune_ended_allows_in(tx: &Transaction<'_>, edge: &str) -> rusqlite::Result<()> {
+    let ended: i64 = tx.query_row(
+        "SELECT count(*) FROM temp_allows WHERE edge_id = ?1 AND ended_at IS NOT NULL",
+        [edge],
+        |r| r.get(0),
+    )?;
+    if ended > MAX_TEMP_ALLOWS_PER_EDGE {
+        let excess = ended - MAX_TEMP_ALLOWS_PER_EDGE;
+        tx.execute(
+            "DELETE FROM temp_allows
+             WHERE edge_id = ?1 AND allow_id IN (
+               SELECT allow_id FROM temp_allows
+               WHERE edge_id = ?1 AND ended_at IS NOT NULL
+               ORDER BY ended_at ASC, allow_id ASC
+               LIMIT ?2
+             )",
+            params![edge, excess],
+        )?;
+    }
+    Ok(())
 }
 
 /// Effects of a whole batch's records, after them in the same transaction: `edge_fw_repairs`

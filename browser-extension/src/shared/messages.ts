@@ -2,7 +2,7 @@
 // script, which alone calls the edge (browser-extension.md §4). Every request is checked in the
 // background before use; every reply is a `Result`.
 
-import { fail, MAX_DURATION_S, MAX_ENTRIES, MAX_ID_LENGTH, type AllowView, type Result } from './api';
+import { fail, MAX_DURATION_S, MAX_ENTRIES, MAX_ID_LENGTH, MIN_DURATION_S, type AllowView, type Result } from './api';
 import { MAX_URL } from './block-info';
 
 /** A blocked host the sub-resource detection found on a tab. */
@@ -110,7 +110,7 @@ export function parseRequest(x: unknown): Request | null {
     case 'createAllows': {
       const d = x.durationS;
       const list = x.entries;
-      if (typeof d !== 'number' || !Number.isInteger(d) || d < 1 || d > MAX_DURATION_S) {
+      if (typeof d !== 'number' || !Number.isInteger(d) || d < MIN_DURATION_S || d > MAX_DURATION_S) {
         return null;
       }
       if (!Array.isArray(list) || list.length === 0 || list.length > MAX_ENTRIES) {

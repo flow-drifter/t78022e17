@@ -30,10 +30,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
+use picket_api::session::condition_kind::{EXTERNAL_HEALTH_FAILED, EXTERNAL_HEALTH_REPAIRED};
 use picket_api::session::{
-    ExternalHealthEntry, ExternalHealthStatus, MAX_EXTERNAL_HEALTH,
-    condition_kind::{EXTERNAL_HEALTH_FAILED, EXTERNAL_HEALTH_REPAIRED},
+    ExternalHealthEntry, ExternalHealthStatus, GuardState, GuardStatus, MAX_EXTERNAL_HEALTH,
 };
 use picket_api::time::Timestamp;
 use serde::Deserialize;
@@ -45,6 +45,22 @@ use crate::conditions::{Conditions, Source};
 
 /// Default drop-in directory for external health reports.
 pub const DEFAULT_DIR: &str = "/run/picket-health";
+/// Canonical health check name used by `picket-unifi-guard`.
+pub const GUARD_CHECK_NAME: &str = "picket-unifi-guard";
+/// Default systemd unit directory probed for an independent Guard installation check.
+pub const DEFAULT_GUARD_SYSTEMD_DIR: &str = "/etc/systemd/system";
+/// Systemd units installed by `picket-unifi-guard`.
+pub const GUARD_UNITS: [&str; 3] = [
+    "picket-unifi-guard.service",
+    "picket-unifi-guard-check.timer",
+    "picket-unifi-guard-files.service",
+];
+/// Standard binary install locations probed independently of the health report and controller.
+pub const DEFAULT_GUARD_BINARIES: [&str; 3] = [
+    "/data/picket-unifi-guard/picket-unifi-guard",
+    "/usr/local/sbin/picket-unifi-guard",
+    "/usr/local/bin/picket-unifi-guard",
+];
 /// Supported report schema version.
 pub const SCHEMA_VERSION: u32 = 1;
 /// Most JSON report files inspected across all drop-in directories per scan.
@@ -58,6 +74,8 @@ const MAX_VERSION_CHARS: usize = 64;
 const MAX_SUMMARY_BYTES: usize = 256;
 const MAX_DETAIL_ITEMS: usize = 8;
 const MAX_ITEM_BYTES: usize = 200;
+const MAX_VERSION_BYTES: usize = 64;
+const MAX_MODE_BYTES: usize = 32;
 /// Reject report timestamps more than 5 minutes ahead once the edge clock is synchronized.
 const MAX_FUTURE_SKEW_SECS: u64 = 300;
 
@@ -100,6 +118,26 @@ impl ExternalHealthStore {
     }
 }
 
+/// Paths used to check independently whether `picket-unifi-guard` is installed on the host.
+#[derive(Clone, Debug)]
+pub struct GuardProbePaths {
+    pub systemd_dir: PathBuf,
+    pub binary_paths: Vec<PathBuf>,
+    /// Optional marker file (defaults to `/usr/lib/version`, present on UniFi OS gateways)
+    /// required before confirming Guard is absent so non-UniFi test/dev hosts report `unknown`.
+    pub host_marker: Option<PathBuf>,
+}
+
+impl Default for GuardProbePaths {
+    fn default() -> Self {
+        Self {
+            systemd_dir: PathBuf::from(DEFAULT_GUARD_SYSTEMD_DIR),
+            binary_paths: DEFAULT_GUARD_BINARIES.iter().map(PathBuf::from).collect(),
+            host_marker: Some(PathBuf::from(crate::firmware::VERSION_FILE)),
+        }
+    }
+}
+
 /// Where the watcher reads external health reports, and how often.
 #[derive(Clone, Debug)]
 pub struct ExternalHealthTuning {
@@ -107,6 +145,7 @@ pub struct ExternalHealthTuning {
     /// Additional drop-in directories (such as `<data_dir>/ap-guards/reports`).
     pub extra_dirs: Vec<PathBuf>,
     pub every: Duration,
+    pub guard_probe: GuardProbePaths,
 }
 
 impl Default for ExternalHealthTuning {
@@ -115,6 +154,7 @@ impl Default for ExternalHealthTuning {
             dir: PathBuf::from(DEFAULT_DIR),
             extra_dirs: Vec::new(),
             every: Duration::from_secs(60),
+            guard_probe: GuardProbePaths::default(),
         }
     }
 }
@@ -129,9 +169,11 @@ struct ReportFile {
     #[serde(default)]
     max_age_secs: Option<u64>,
     #[serde(default)]
-    summary: Option<String>,
+    mode: Option<String>,
     #[serde(default)]
     guard_version: Option<String>,
+    #[serde(default)]
+    summary: Option<String>,
     #[serde(default)]
     last_repair_at_unix: Option<u64>,
     #[serde(default)]
@@ -140,6 +182,8 @@ struct ReportFile {
     repaired_issues: Vec<String>,
     #[serde(default)]
     failures: Vec<String>,
+    #[serde(default)]
+    startup: bool,
 }
 
 fn absent(e: &std::io::Error) -> bool {
@@ -602,8 +646,240 @@ fn findings(
     scan_all(t, now_unix, clock_synced, warnings).map(|(f, _)| f)
 }
 
-/// Runs one scan, syncing conditions and updating the positive external health store.
-/// Returns `true` if the positive health summary snapshot changed.
+/// Outcome of the independent local host probe for `picket-unifi-guard`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallProbe {
+    Installed,
+    Absent,
+    Unknown,
+}
+
+/// Checks whether `picket-unifi-guard` is installed on the gateway independently of any health
+/// report file or UniFi controller access.
+pub fn probe_guard_installation(paths: &GuardProbePaths) -> InstallProbe {
+    let mut saw_error = false;
+
+    for bin in &paths.binary_paths {
+        match std::fs::metadata(bin) {
+            Ok(meta) if meta.is_file() => return InstallProbe::Installed,
+            Ok(_) => {}
+            Err(e) if absent(&e) => {}
+            Err(_) => saw_error = true,
+        }
+    }
+
+    let unit_dir_ok = match std::fs::metadata(&paths.systemd_dir) {
+        Ok(meta) if meta.is_dir() => true,
+        Ok(_) => return InstallProbe::Unknown,
+        Err(_) => return InstallProbe::Unknown,
+    };
+
+    if unit_dir_ok {
+        for unit in GUARD_UNITS {
+            let p = paths.systemd_dir.join(unit);
+            match std::fs::symlink_metadata(&p) {
+                Ok(_) => return InstallProbe::Installed,
+                Err(e) if absent(&e) => {}
+                Err(_) => saw_error = true,
+            }
+        }
+    }
+
+    if saw_error {
+        return InstallProbe::Unknown;
+    }
+
+    if let Some(marker) = &paths.host_marker {
+        match std::fs::metadata(marker) {
+            Ok(_) => {}
+            Err(_) => return InstallProbe::Unknown,
+        }
+    }
+
+    InstallProbe::Absent
+}
+
+fn format_unix_rfc3339(secs: u64) -> Option<String> {
+    let s = i64::try_from(secs).ok()?;
+    let ts = Timestamp::from_second(s).ok()?;
+    Some(picket_api::time::format_micros(&ts))
+}
+
+fn guard_status_from_report(
+    report: &ReportFile,
+    probe: InstallProbe,
+    now_unix: u64,
+    clock_synced: bool,
+) -> GuardStatus {
+    // Independently confirmed absence on a UniFi OS gateway always takes precedence over any
+    // leftover, stale, or corrupt status file left behind after uninstall.
+    if probe == InstallProbe::Absent {
+        return GuardStatus {
+            state: GuardState::NotInstalled,
+            installed: Some(false),
+            ..Default::default()
+        };
+    }
+    let installed_from_probe = match probe {
+        InstallProbe::Installed => Some(true),
+        InstallProbe::Absent => Some(false),
+        InstallProbe::Unknown => None,
+    };
+
+    // Missing, stale, unreadable, invalid, or startup reports alone mean unknown.
+    if report.version != SCHEMA_VERSION
+        || report.startup
+        || (clock_synced && report.checked_at_unix > now_unix.saturating_add(MAX_FUTURE_SKEW_SECS))
+    {
+        return GuardStatus {
+            state: GuardState::Unknown,
+            installed: installed_from_probe,
+            mode: report
+                .mode
+                .as_deref()
+                .map(|m| cap_text(m, MAX_MODE_BYTES))
+                .filter(|m| !m.is_empty()),
+            version: report
+                .guard_version
+                .as_deref()
+                .map(|v| cap_text(v, MAX_VERSION_BYTES))
+                .filter(|v| !v.is_empty()),
+            summary: report
+                .summary
+                .as_deref()
+                .map(|s| cap_text(s, MAX_SUMMARY_BYTES))
+                .filter(|s| !s.is_empty()),
+            ..Default::default()
+        };
+    }
+
+    let stale_limit = report.max_age_secs.filter(|&age| clock_synced && age > 0);
+    if let Some(max_age) = stale_limit
+        && now_unix > report.checked_at_unix.saturating_add(max_age)
+    {
+        return GuardStatus {
+            state: GuardState::Unknown,
+            installed: installed_from_probe,
+            ..Default::default()
+        };
+    }
+
+    let state = match report.status.as_str() {
+        "ok" => GuardState::Ok,
+        "repaired" => GuardState::Repaired,
+        "failed" => GuardState::Failed,
+        _ => {
+            return GuardStatus {
+                state: GuardState::Unknown,
+                installed: installed_from_probe,
+                ..Default::default()
+            };
+        }
+    };
+
+    GuardStatus {
+        state,
+        installed: Some(true),
+        mode: report
+            .mode
+            .as_deref()
+            .map(|m| cap_text(m, MAX_MODE_BYTES))
+            .filter(|m| !m.is_empty()),
+        version: report
+            .guard_version
+            .as_deref()
+            .map(|v| cap_text(v, MAX_VERSION_BYTES))
+            .filter(|v| !v.is_empty()),
+        checked_at: format_unix_rfc3339(report.checked_at_unix),
+        summary: report
+            .summary
+            .as_deref()
+            .map(|s| cap_text(s, MAX_SUMMARY_BYTES))
+            .filter(|s| !s.is_empty()),
+        repair_count: report.repair_count,
+        last_repair_at: report.last_repair_at_unix.and_then(format_unix_rfc3339),
+        repaired_issues: cap_list(&report.repaired_issues),
+        failures: cap_list(&report.failures),
+    }
+}
+
+/// Evaluates `GuardStatus` independently of controller access and stale/unreadable reports.
+pub fn scan_guard(t: &ExternalHealthTuning, now_unix: u64, clock_synced: bool) -> GuardStatus {
+    let probe = probe_guard_installation(&t.guard_probe);
+    if probe == InstallProbe::Absent {
+        return GuardStatus {
+            state: GuardState::NotInstalled,
+            installed: Some(false),
+            ..Default::default()
+        };
+    }
+    let report_path = t.dir.join(format!("{GUARD_CHECK_NAME}.json"));
+
+    let meta = match std::fs::symlink_metadata(&report_path) {
+        Ok(m) => m,
+        Err(e) if absent(&e) => {
+            return match probe {
+                InstallProbe::Absent => GuardStatus {
+                    state: GuardState::NotInstalled,
+                    installed: Some(false),
+                    ..Default::default()
+                },
+                InstallProbe::Installed => GuardStatus {
+                    state: GuardState::Unknown,
+                    installed: Some(true),
+                    ..Default::default()
+                },
+                InstallProbe::Unknown => GuardStatus {
+                    state: GuardState::Unknown,
+                    installed: None,
+                    ..Default::default()
+                },
+            };
+        }
+        Err(_) => {
+            return GuardStatus {
+                state: GuardState::Unknown,
+                installed: (probe == InstallProbe::Installed).then_some(true),
+                ..Default::default()
+            };
+        }
+    };
+
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > MAX_FILE_BYTES {
+        return GuardStatus {
+            state: GuardState::Unknown,
+            installed: (probe == InstallProbe::Installed).then_some(true),
+            ..Default::default()
+        };
+    }
+
+    let mut bytes = Vec::new();
+    let read =
+        std::fs::File::open(&report_path).and_then(|f| f.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes));
+    if read.is_err() || u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_FILE_BYTES {
+        return GuardStatus {
+            state: GuardState::Unknown,
+            installed: (probe == InstallProbe::Installed).then_some(true),
+            ..Default::default()
+        };
+    }
+
+    let report: ReportFile = match serde_json::from_slice(&bytes) {
+        Ok(r) => r,
+        Err(_) => {
+            return GuardStatus {
+                state: GuardState::Unknown,
+                installed: (probe == InstallProbe::Installed).then_some(true),
+                ..Default::default()
+            };
+        }
+    };
+
+    guard_status_from_report(&report, probe, now_unix, clock_synced)
+}
+
+/// Runs one scan, syncing conditions, updating the positive external health store, and returning
+/// whether the positive health snapshot changed alongside the independent Guard status.
 pub fn check_with_store(
     conditions: &Conditions,
     store: &ExternalHealthStore,
@@ -611,7 +887,7 @@ pub fn check_with_store(
     now_unix: u64,
     clock_synced: bool,
     warned: &mut HashSet<PathBuf>,
-) -> bool {
+) -> (bool, GuardStatus) {
     let mut warnings = Vec::new();
     let mut changed = false;
     if let Some((current, summaries)) = scan_all(t, now_unix, clock_synced, &mut warnings) {
@@ -628,7 +904,7 @@ pub fn check_with_store(
             tracing::warn!("external health check ({}): {msg}", path.display());
         }
     }
-    changed
+    (changed, scan_guard(t, now_unix, clock_synced))
 }
 
 #[cfg(test)]
@@ -644,10 +920,11 @@ fn check(
 }
 
 /// Scans at start, on store wakeups, and every `t.every`, invoking `on_change` after the
-/// positive health store updates so outbound heartbeats carry the freshly scanned report.
+/// positive health store or local Guard status updates so outbound heartbeats carry fresh status.
 pub async fn run(
     conditions: Arc<Conditions>,
     store: Arc<ExternalHealthStore>,
+    guard: Arc<ArcSwapOption<GuardStatus>>,
     clock: Arc<Clock>,
     on_change: Arc<dyn Fn() + Send + Sync>,
     t: ExternalHealthTuning,
@@ -657,13 +934,16 @@ pub async fn run(
         let now_unix = u64::try_from(Timestamp::now().as_second()).unwrap_or(0);
         let synced = clock.synced();
         let (c, s, tt) = (Arc::clone(&conditions), Arc::clone(&store), t.clone());
-        let (next_warned, changed) = tokio::task::spawn_blocking(move || {
-            let changed = check_with_store(&c, &s, &tt, now_unix, synced, &mut warned);
-            (warned, changed)
+        let (next_warned, store_changed, next_guard) = tokio::task::spawn_blocking(move || {
+            let (changed, status) = check_with_store(&c, &s, &tt, now_unix, synced, &mut warned);
+            (warned, changed, status)
         })
         .await?;
         warned = next_warned;
-        if changed {
+        let prev_guard = guard.load_full();
+        let guard_changed = prev_guard.as_deref() != Some(&next_guard);
+        guard.store(Some(Arc::new(next_guard)));
+        if store_changed || guard_changed {
             on_change();
         }
         tokio::select! {
@@ -689,6 +969,11 @@ mod tests {
             dir: dir.to_path_buf(),
             extra_dirs: Vec::new(),
             every: Duration::from_secs(60),
+            guard_probe: GuardProbePaths {
+                systemd_dir: dir.join("no-systemd"),
+                binary_paths: vec![dir.join("no-bin")],
+                host_marker: None,
+            },
         }
     }
 
@@ -859,8 +1144,9 @@ mod tests {
             dir: gw_dir,
             extra_dirs: vec![ap_dir],
             every: Duration::from_secs(60),
+            guard_probe: GuardProbePaths::default(),
         };
-        check_with_store(&c, &store, &t, 2_000, true, &mut warned);
+        let _ = check_with_store(&c, &store, &t, 2_000, true, &mut warned);
         assert!(c.snapshot().is_empty(), "ok reports raise no alert conditions");
 
         let snap = store.snapshot();
@@ -871,5 +1157,117 @@ mod tests {
         let ap = store.get("picket-unifi-guard-ap-020000000053").unwrap();
         assert_eq!(ap.status, ExternalHealthStatus::Ok);
         assert_eq!(ap.version.as_deref(), Some("0.1.1"));
+    }
+
+    #[test]
+    fn guard_installation_and_report_classification() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("health");
+        let systemd = tmp.path().join("systemd");
+        let bin = tmp.path().join("picket-unifi-guard");
+        let marker = tmp.path().join("version");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&systemd).unwrap();
+        std::fs::write(&marker, "4.0.0\n").unwrap();
+
+        let make_tuning = |host_marker: Option<PathBuf>| ExternalHealthTuning {
+            dir: dir.clone(),
+            extra_dirs: Vec::new(),
+            every: Duration::from_secs(60),
+            guard_probe: GuardProbePaths {
+                systemd_dir: systemd.clone(),
+                binary_paths: vec![bin.clone()],
+                host_marker,
+            },
+        };
+
+        // 1. Confirmed absent on a UniFi host -> NotInstalled.
+        let t = make_tuning(Some(marker.clone()));
+        let st = scan_guard(&t, 2_000, true);
+        assert_eq!(st.state, GuardState::NotInstalled);
+        assert_eq!(st.installed, Some(false));
+
+        // Without the UniFi host marker, missing files mean Unknown (not NotInstalled).
+        let non_unifi = make_tuning(Some(tmp.path().join("missing-version")));
+        let st = scan_guard(&non_unifi, 2_000, true);
+        assert_eq!(st.state, GuardState::Unknown);
+        assert_eq!(st.installed, None);
+
+        // 2. Installed via systemd unit, report missing -> Unknown with installed=Some(true).
+        let unit = systemd.join("picket-unifi-guard.service");
+        std::fs::write(&unit, "[Unit]\n").unwrap();
+        let st = scan_guard(&t, 2_000, true);
+        assert_eq!(st.state, GuardState::Unknown);
+        assert_eq!(st.installed, Some(true));
+
+        // 3. Stale report alone means Unknown.
+        let report = dir.join("picket-unifi-guard.json");
+        std::fs::write(
+            &report,
+            r#"{"version":1,"name":"picket-unifi-guard","status":"ok","checked_at_unix":100,"max_age_secs":600,"mode":"enforce","guard_version":"0.2.0"}"#,
+        )
+        .unwrap();
+        let st = scan_guard(&t, 2_000, true);
+        assert_eq!(st.state, GuardState::Unknown);
+        assert_eq!(st.installed, Some(true));
+
+        // 4. Corrupt/unreadable report alone means Unknown.
+        std::fs::write(&report, "{not-json").unwrap();
+        let st = scan_guard(&t, 2_000, true);
+        assert_eq!(st.state, GuardState::Unknown);
+        assert_eq!(st.installed, Some(true));
+
+        // 5. Startup failure report alone means Unknown (even when fresh).
+        std::fs::write(
+            &report,
+            r#"{"version":1,"name":"picket-unifi-guard","status":"failed","checked_at_unix":1995,"max_age_secs":1800,"mode":"enforce","guard_version":"0.2.0","summary":"bad config","failures":["bad config"],"startup":true}"#,
+        )
+        .unwrap();
+        let st = scan_guard(&t, 2_000, true);
+        assert_eq!(st.state, GuardState::Unknown);
+        assert_eq!(st.installed, Some(true));
+        assert_eq!(st.mode.as_deref(), Some("enforce"));
+
+        // 6. Fresh passing / repaired / failed reports populate mode, version, self-test, repairs.
+        std::fs::write(
+            &report,
+            r#"{"version":1,"name":"picket-unifi-guard","status":"repaired","checked_at_unix":1990,"max_age_secs":1800,"mode":"enforce","guard_version":"0.2.1","summary":"repaired hook","repair_count":3,"last_repair_at_unix":1980,"repaired_issues":["snat restored"]}"#,
+        )
+        .unwrap();
+        let st = scan_guard(&t, 2_000, true);
+        assert_eq!(st.state, GuardState::Repaired);
+        assert_eq!(st.installed, Some(true));
+        assert_eq!(st.mode.as_deref(), Some("enforce"));
+        assert_eq!(st.version.as_deref(), Some("0.2.1"));
+        assert!(st.checked_at.is_some());
+        assert_eq!(st.repair_count, Some(3));
+        assert!(st.last_repair_at.is_some());
+        assert_eq!(st.repaired_issues, vec!["snat restored"]);
+
+        // 7. Confirmed absence (unit removed) takes precedence over any leftover fresh, stale,
+        // or corrupt report file so uninstalling Guard is never masked.
+        std::fs::remove_file(&unit).unwrap();
+        let st = scan_guard(&t, 2_000, true);
+        assert_eq!(st.state, GuardState::NotInstalled);
+        assert_eq!(st.installed, Some(false));
+
+        std::fs::write(
+            &report,
+            r#"{"version":1,"name":"picket-unifi-guard","status":"ok","checked_at_unix":100,"max_age_secs":600}"#,
+        )
+        .unwrap();
+        let st = scan_guard(&t, 2_000, true);
+        assert_eq!(st.state, GuardState::NotInstalled);
+        assert_eq!(st.installed, Some(false));
+
+        std::fs::write(&report, "{corrupt json").unwrap();
+        let st = scan_guard(&t, 2_000, true);
+        assert_eq!(st.state, GuardState::NotInstalled);
+        assert_eq!(st.installed, Some(false));
+
+        std::fs::remove_file(&report).unwrap();
+        let st = scan_guard(&t, 2_000, true);
+        assert_eq!(st.state, GuardState::NotInstalled);
+        assert_eq!(st.installed, Some(false));
     }
 }

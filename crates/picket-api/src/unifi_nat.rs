@@ -28,7 +28,7 @@ use std::net::{IpAddr, SocketAddr};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::edge_config::FwMode;
+use crate::edge_config::{FwGranularity, FwMode, NetworkFirewall, OnFull};
 use crate::unifi::ControllerError;
 
 /// Most network policies one edge carries.
@@ -46,10 +46,38 @@ pub const MAX_NAT_RULES: usize = 512;
 pub const MAX_NAT_CONFLICTS: usize = 16;
 /// The port DNS clients send to; the only destination port the managed rule matches.
 pub const DNS_PORT: u16 = 53;
-/// The description prefix of a NAT rule Picket creates (`PicketEdge:DNS[<16-hex-marker>]` = 32
-/// chars, fitting UniFi's 32-character UI limit). A label only: Picket owns a rule by the id it
-/// recorded when it created it, never by its name.
+/// The description prefix of a NAT rule Picket creates (`PicketEdge:DNS:<name>:IPv4` / `:IPv6`,
+/// fitting UniFi's 32-character UI limit without random markers).
 pub const NAT_DESCRIPTION_PREFIX: &str = "PicketEdge:DNS";
+/// Colon-terminated prefix carried by every Edge-owned DNS redirect rule description.
+pub const NAT_DESCRIPTION_PREFIX_COLON: &str = "PicketEdge:DNS:";
+
+/// Builds a predictable Edge-owned DNS redirect description (`PicketEdge:DNS:<name>:IPv4` or
+/// `:IPv6`) fitting within UniFi's 32-character UI limit.
+pub fn nat_description(network_name: Option<&str>, family: Family) -> String {
+    let fam = match family {
+        Family::Ipv4 => "IPv4",
+        Family::Ipv6 => "IPv6",
+    };
+    let suffix = format!(":{fam}");
+    let budget = 32usize.saturating_sub(NAT_DESCRIPTION_PREFIX_COLON.len() + suffix.len());
+    let cleaned: String = network_name
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control() && *c != ':')
+        .collect::<String>()
+        .trim()
+        .to_owned();
+    let label = if cleaned.is_empty() {
+        "Network"
+    } else {
+        cleaned.as_str()
+    };
+    let trimmed: String = label.chars().take(budget).collect();
+    let trimmed = trimmed.trim_end();
+    let final_label = if trimmed.is_empty() { "Network" } else { trimmed };
+    format!("{NAT_DESCRIPTION_PREFIX_COLON}{final_label}{suffix}")
+}
 
 /// What happens to a network's IPv6 DNS while its IPv4 DNS is redirected.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -63,7 +91,7 @@ pub enum Ipv6Dns {
     Redirect,
 }
 
-/// One UniFi network's IPv6 DNS and destination access in an edge's settings.
+/// One UniFi network's IPv6 DNS and destination firewall policy in an edge's settings.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkPolicy {
@@ -75,10 +103,26 @@ pub struct NetworkPolicy {
     /// Destination access: whether DNS answers open the network's UniFi block.
     #[serde(default = "destination_off")]
     pub destination: FwMode,
+    /// Admit destination firewall entries from DNS answers on this network.
+    #[serde(default = "default_add_entries")]
+    pub add_entries: bool,
+    /// Requesting-device (`per_device`) or shared (`whole_network`) destination firewall scope.
+    #[serde(default)]
+    pub granularity: FwGranularity,
+    /// Behaviour when the destination firewall set is full (`reply_anyway` or `servfail`).
+    #[serde(default)]
+    pub on_full: OnFull,
+    /// Wait for firewall acknowledgement before answering under `enforce`.
+    #[serde(default)]
+    pub confirm_before_answer: bool,
 }
 
 fn destination_off() -> FwMode {
     FwMode::Off
+}
+
+fn default_add_entries() -> bool {
+    true
 }
 
 impl Default for NetworkPolicy {
@@ -87,6 +131,10 @@ impl Default for NetworkPolicy {
             network: String::new(),
             ipv6: Ipv6Dns::Reject,
             destination: FwMode::Off,
+            add_entries: true,
+            granularity: FwGranularity::PerDevice,
+            on_full: OnFull::ReplyAnyway,
+            confirm_before_answer: false,
         }
     }
 }
@@ -94,7 +142,12 @@ impl Default for NetworkPolicy {
 impl NetworkPolicy {
     /// Whether it says no more than having no policy does.
     pub fn is_default(&self) -> bool {
-        self.ipv6 == Ipv6Dns::Reject && self.destination == FwMode::Off
+        self.ipv6 == Ipv6Dns::Reject
+            && self.destination == FwMode::Off
+            && self.add_entries
+            && self.granularity == FwGranularity::PerDevice
+            && self.on_full == OnFull::ReplyAnyway
+            && !self.confirm_before_answer
     }
 }
 
@@ -111,6 +164,14 @@ pub struct AppliedNetwork {
     pub ipv6: Ipv6Dns,
     #[serde(default = "destination_off")]
     pub destination: FwMode,
+    #[serde(default = "default_add_entries")]
+    pub add_entries: bool,
+    #[serde(default)]
+    pub granularity: FwGranularity,
+    #[serde(default)]
+    pub on_full: OnFull,
+    #[serde(default)]
+    pub confirm_before_answer: bool,
 }
 
 impl Default for AppliedNetwork {
@@ -126,11 +187,26 @@ impl From<NetworkPolicy> for AppliedNetwork {
             redirect: false,
             ipv6: p.ipv6,
             destination: p.destination,
+            add_entries: p.add_entries,
+            granularity: p.granularity,
+            on_full: p.on_full,
+            confirm_before_answer: p.confirm_before_answer,
         }
     }
 }
 
 impl AppliedNetwork {
+    /// Effective destination-firewall settings for this network, combining its per-network policy
+    /// with the global `firewall.grace_s`.
+    pub fn firewall(&self, grace_s: u32) -> NetworkFirewall {
+        NetworkFirewall {
+            add_entries: self.add_entries,
+            granularity: self.granularity,
+            grace_s,
+            on_full: self.on_full,
+            confirm_before_answer: self.confirm_before_answer,
+        }
+    }
     /// Whether it asks anything of the edge's helper.
     pub fn needs_helper(&self) -> bool {
         self.redirect || self.destination != FwMode::Off
@@ -279,6 +355,10 @@ pub struct NatIntent {
     pub edge: String,
     /// The network's `_id`: the rule's ingress.
     pub network: String,
+    /// The network's display name from the latest complete read (used only for the human-readable
+    /// `PicketEdge:DNS:<name>:IPv4` description; identity is always `network` + `family`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_name: Option<String>,
     pub family: Family,
     /// Where port-53 traffic goes: the listener the edge proved under this
     /// generation, at one of the network's gateway addresses in the edge's latest read. `None`
@@ -341,6 +421,10 @@ pub struct NatRule {
     /// The controller's id of the rule, once known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rule_id: Option<String>,
+    /// The translation target (`ip:port`) written or last verified for this rule: persisted as
+    /// typed ownership evidence for lost-create recovery and cleanup verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<SocketAddr>,
     /// Core → edge: no intent wants it any more; remove it once proven Picket's.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub remove: bool,
@@ -363,6 +447,7 @@ impl NatRule {
             network,
             family,
             rule_id,
+            target,
             remove,
             state,
             error,
@@ -375,6 +460,7 @@ impl NatRule {
             && *network == other.network
             && *family == other.family
             && *rule_id == other.rule_id
+            && *target == other.target
             && *remove == other.remove
             && *state == other.state
             && *error == other.error
@@ -407,6 +493,34 @@ pub enum NatState {
     CleanupPending,
 }
 
+/// Outcome of repairing an unexpected DNS redirect gap (distinguished from planned changes).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct NatRepair {
+    /// Controller generation under which this repair gap was detected.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub generation: String,
+    /// When the unexpected gap was first detected (RFC 3339 UTC).
+    pub detected_at: String,
+    /// When controller read-back, gateway TCP/UDP coverage and UniFi firewall order were all
+    /// verified again (RFC 3339 UTC).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified_at: Option<String>,
+    /// Earliest time DNS protection may have been missing (RFC 3339 UTC), set when gateway
+    /// firewall coverage was not verified uninterrupted across the gap.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unprotected_from: Option<String>,
+    /// Time protection was verified restored after confirmed or possible DNS exposure (RFC 3339 UTC).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protected_at: Option<String>,
+    /// True only when UniFi gateway `:53` firewall policies and ordering held uninterrupted
+    /// across the gap.
+    pub uninterrupted_protection: bool,
+    /// True when controller read-back, gateway helper TCP/UDP coverage and UniFi firewall order
+    /// are all confirmed for this network and family.
+    pub fully_verified: bool,
+}
+
 /// The edge's answer for one intent; core adds one per rule still to clean up.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -419,10 +533,16 @@ pub struct NatResult {
     pub key: String,
     pub generation: String,
     pub family: Family,
+    /// The UniFi network id of the intent, when reported by the edge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    /// Predictable description of the managed redirect rule (`PicketEdge:DNS:<name>:IPv4`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_description: Option<String>,
     /// The controller id of the rule Picket owns under this key.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rule_id: Option<String>,
-    /// The marker of that rule (in its description): what a cleanup is dismissed by.
+    /// Internal tracking key for this rule (used to dismiss unproven/released rules).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub marker: Option<String>,
     /// Administrators' rules on the same traffic, by id.
@@ -432,6 +552,9 @@ pub struct NatResult {
     /// target) and needed an update in place on this pass; `error` says if the write failed.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub drift: bool,
+    /// Present when an unexpected gap was detected or repaired for this network and family.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repaired: Option<NatRepair>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<ControllerError>,
     /// Unix seconds of the pass that found this.
@@ -447,10 +570,13 @@ impl NatResult {
             key,
             generation,
             family,
+            network,
+            rule_description,
             rule_id,
             marker,
             conflicts,
             drift,
+            repaired,
             error,
             at: _,
         } = self;
@@ -459,10 +585,13 @@ impl NatResult {
             && *key == other.key
             && *generation == other.generation
             && *family == other.family
+            && *network == other.network
+            && *rule_description == other.rule_description
             && *rule_id == other.rule_id
             && *marker == other.marker
             && *conflicts == other.conflicts
             && *drift == other.drift
+            && *repaired == other.repaired
             && *error == other.error
     }
 }

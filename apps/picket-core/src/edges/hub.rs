@@ -75,12 +75,16 @@ pub const HEARTBEAT_NAT_EARLY_MAX: u8 = 3;
 /// assignment status updates.
 pub const HEARTBEAT_ASSIGNMENT_EARLY_MAX: u8 = 3;
 
+/// Most Guard status-change heartbeats stored sooner than [`HEARTBEAT_STORE_EVERY`].
+pub const HEARTBEAT_GUARD_EARLY_MAX: u8 = 3;
+
 /// Reasons a heartbeat may be stored ahead of [`HEARTBEAT_STORE_EVERY`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HeartbeatEarly {
     pub new_target: bool,
     pub controller_changed: bool,
     pub assignment_changed: bool,
+    pub guard_changed: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -89,6 +93,7 @@ struct StoredHeartbeat {
     target_early: bool,
     nat_early: u8,
     assignment_early: u8,
+    guard_early: u8,
 }
 /// Hellos an edge may send in a burst (each is a session start: a boot row, a transaction) …
 pub const HELLO_BURST: f64 = 10.0;
@@ -969,6 +974,7 @@ impl Hub {
                         || (early.new_target && !s.target_early)
                         || (early.controller_changed && s.nat_early < HEARTBEAT_NAT_EARLY_MAX)
                         || (early.assignment_changed && s.assignment_early < HEARTBEAT_ASSIGNMENT_EARLY_MAX)
+                        || (early.guard_changed && s.guard_early < HEARTBEAT_GUARD_EARLY_MAX)
                 })
             })
             .unwrap_or(true)
@@ -986,6 +992,7 @@ impl Hub {
                         s.target_early = false;
                         s.nat_early = 0;
                         s.assignment_early = 0;
+                        s.guard_early = 0;
                     } else if early.new_target && !s.target_early {
                         s.target_early = true;
                     } else if early.controller_changed && s.nat_early < HEARTBEAT_NAT_EARLY_MAX {
@@ -993,6 +1000,8 @@ impl Hub {
                     } else if early.assignment_changed && s.assignment_early < HEARTBEAT_ASSIGNMENT_EARLY_MAX
                     {
                         s.assignment_early = s.assignment_early.saturating_add(1);
+                    } else if early.guard_changed && s.guard_early < HEARTBEAT_GUARD_EARLY_MAX {
+                        s.guard_early = s.guard_early.saturating_add(1);
                     }
                     s.last = s.last.max(arrived);
                 })
@@ -1001,6 +1010,7 @@ impl Hub {
                     target_early: false,
                     nat_early: 0,
                     assignment_early: 0,
+                    guard_early: 0,
                 });
         }
     }

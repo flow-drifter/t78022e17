@@ -30,10 +30,10 @@ pub const PROFILE_FORWARD_ZONES: usize = 256;
 pub const PROFILE_SYNC_ATTACHMENTS: usize = 32;
 /// `ttl.max`, and `cache.stale_max_s`: a week.
 pub const TTL_MAX_S: u32 = 7 * 86_400;
-/// The longest `temporary_allows.max_duration`, 24 days: the whole days within the longest timeout a
-/// firewall entry can hold ([`crate::helper::MAX_TIMEOUT_S`], about 24.8 days), so an IP allow
-/// never outlives its entry.
-pub const BYPASS_MAX_DURATION_S: u64 = 24 * 86_400;
+/// The shortest non-zero `temporary_allows.max_duration` (1 minute; `0` denies temporary allows).
+pub const BYPASS_MIN_DURATION_S: u64 = 60;
+/// The longest `temporary_allows.max_duration` (72 hours).
+pub const BYPASS_MAX_DURATION_S: u64 = 72 * 3_600;
 const _: () = assert!(BYPASS_MAX_DURATION_S <= crate::helper::MAX_TIMEOUT_S as u64);
 
 // --- Upstreams ----------------------------------------------------------------------------------

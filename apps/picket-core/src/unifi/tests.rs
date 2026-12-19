@@ -108,7 +108,7 @@ fn site() -> SiteInventory {
         groups: vec![
             Group {
                 id: "g-kids".into(),
-                name: "Picket:Profile:kids".into(),
+                name: "Picket:Default:kids".into(),
                 members: vec![mac(1), mac(9)],
             },
             Group {
@@ -118,13 +118,13 @@ fn site() -> SiteInventory {
             },
             Group {
                 id: "g-adults".into(),
-                name: "Picket:Profile:Adults".into(),
+                name: "Picket:Default:Adults".into(),
                 members: vec![mac(1)],
             },
         ],
         tags: vec![Group {
             id: "t-infra".into(),
-            name: "Picket:Profile:infra".into(),
+            name: "Picket:Default:infra".into(),
             members: vec!["dd:00:00:00:00:01".into()],
         }],
         ..SiteInventory::default()
@@ -296,6 +296,11 @@ fn complete_site() -> SiteInventory {
                 list.push(group(&format!("{r:?}-{p}"), &r.object_name(p), &[]));
             }
         }
+        list.push(group(
+            "Profile-none",
+            &ObjectRole::Profile.object_name(picket_api::unifi::NONE_PROFILE),
+            &[],
+        ));
     }
     inv
 }
@@ -326,18 +331,18 @@ fn the_plan_makes_one_object_per_profile_role_and_kind() {
     // Three of one name: one pair at a time, into the lowest id, whatever their order. The wrong
     // case is another name.
     let mut inv = complete_site();
-    inv.groups.retain(|g| g.name != "Picket:Profile:kids");
+    inv.groups.retain(|g| g.name != "Picket:Default:kids");
     for (id, name) in [
-        ("c", "Picket:Profile:kids"),
-        ("a", "Picket:Profile:kids"),
-        ("b", "Picket:Profile:kids"),
-        ("d", "Picket:Profile:Kids"),
+        ("c", "Picket:Default:kids"),
+        ("a", "Picket:Default:kids"),
+        ("b", "Picket:Default:kids"),
+        ("d", "Picket:Default:Kids"),
     ] {
         inv.groups.push(group(id, name, &[1]));
     }
     let merge = WriteOp::MergeGroups {
         kind: GroupKind::ClientGroup,
-        name: "Picket:Profile:kids".into(),
+        name: "Picket:Default:kids".into(),
         keep: "a".into(),
         from: "b".into(),
     };
@@ -353,8 +358,8 @@ fn only_a_deleted_profiles_own_objects_are_deleted() {
         ..Capabilities::default()
     };
     let mut inv = complete_site();
-    inv.groups.push(group("old", "Picket:Profile:teens", &[1]));
-    inv.groups.push(group("typed", "Picket:Profile:teens", &[2]));
+    inv.groups.push(group("old", "Picket:Default:teens", &[1]));
+    inv.groups.push(group("typed", "Picket:Default:teens", &[2]));
     let deletion = |id: &str, name: &str| objects::Deletion {
         edge: "e1".into(),
         generation: "gen1".into(),
@@ -368,14 +373,14 @@ fn only_a_deleted_profiles_own_objects_are_deleted() {
     let delete = WriteOp::DeleteGroup {
         kind: GroupKind::ClientGroup,
         id: "old".into(),
-        name: "Picket:Profile:teens".into(),
+        name: "Picket:Default:teens".into(),
     };
-    let teens = [deletion("old", "Picket:Profile:teens")];
+    let teens = [deletion("old", "Picket:Default:teens")];
     assert_eq!(objects::plan(&inv, &caps, &m, &teens), [delete]);
     // Renamed since, or of a profile made again: it stays.
-    let renamed = [deletion("old", "Picket:Profile:tweens")];
+    let renamed = [deletion("old", "Picket:Default:tweens")];
     assert_eq!(objects::plan(&inv, &caps, &m, &renamed), []);
-    let again = [deletion("Profile-kids", "Picket:Profile:kids")];
+    let again = [deletion("Profile-kids", "Picket:Default:kids")];
     assert_eq!(objects::plan(&inv, &caps, &m, &again), []);
 }
 
@@ -778,7 +783,7 @@ fn reads_show_writes() {
         allowed: vec![],
     };
     inv.groups = vec![
-        group("g1", "Picket:Profile:kids", &[]),
+        group("g1", "Picket:Default:kids", &[]),
         group("g2", "Picket:Allow:home", &[2]),
         group("g3", "Printers", &[2]),
     ];
@@ -789,16 +794,16 @@ fn reads_show_writes() {
     assert!(join.confirmed_by(&inv));
     let create = WriteOp::CreateGroup {
         kind: picket_api::unifi::GroupKind::DeviceTag,
-        name: "Picket:Profile:kids".into(),
+        name: "Picket:Default:kids".into(),
     };
     assert!(!create.confirmed_by(&inv));
     inv.tags.push(Group {
         id: "t-new".into(),
-        name: "Picket:Profile:kids".into(),
+        name: "Picket:Default:kids".into(),
         members: vec![],
     });
     assert!(create.confirmed_by(&inv));
-    let (kind, name) = (picket_api::unifi::GroupKind::DeviceTag, "Picket:Profile:kids");
+    let (kind, name) = (picket_api::unifi::GroupKind::DeviceTag, "Picket:Default:kids");
     let merge = WriteOp::MergeGroups {
         kind,
         name: name.into(),
@@ -1098,4 +1103,59 @@ fn ap_guard_targets_selects_only_tested_models_and_orders_by_mac() {
     expired.now =
         Timestamp::from_second(expired.snapshots["e1"].expires_at(&expired.controllers["e1"])).unwrap();
     assert!(ap_guard_targets(&expired, "e1").is_none());
+}
+
+#[test]
+fn known_devices_mac_for_scopes_by_edge_and_rejects_ambiguous_unscoped_id() {
+    let mut ids = BTreeMap::new();
+    ids.insert(("aa:bb:cc:dd:ee:01".into(), "e1".into()), "dev-1".into());
+    ids.insert(("aa:bb:cc:dd:ee:02".into(), "e2".into()), "dev-1".into());
+    ids.insert(("aa:bb:cc:dd:ee:03".into(), "e1".into()), "dev-2".into());
+    let known = KnownDevices {
+        reads: BTreeMap::new(),
+        ids,
+        list: vec![
+            KnownDevice {
+                id: "dev-1".into(),
+                edge: "e1".into(),
+                mac: "aa:bb:cc:dd:ee:01".into(),
+                name: Some("Phone A".into()),
+                unifi_device: false,
+            },
+            KnownDevice {
+                id: "dev-1".into(),
+                edge: "e2".into(),
+                mac: "aa:bb:cc:dd:ee:02".into(),
+                name: Some("Phone B".into()),
+                unifi_device: false,
+            },
+            KnownDevice {
+                id: "dev-2".into(),
+                edge: "e1".into(),
+                mac: "aa:bb:cc:dd:ee:03".into(),
+                name: Some("Laptop".into()),
+                unifi_device: false,
+            },
+        ],
+    };
+    assert_eq!(known.mac_for(Some("e1"), "dev-1"), Ok(Some("aa:bb:cc:dd:ee:01")));
+    assert_eq!(known.mac_for(Some("e2"), "dev-1"), Ok(Some("aa:bb:cc:dd:ee:02")));
+    // Roaming device listed only on e1 resolves unambiguously even when filtering e2's records.
+    assert_eq!(known.mac_for(Some("e2"), "dev-2"), Ok(Some("aa:bb:cc:dd:ee:03")));
+    assert_eq!(known.mac_for(None, "dev-2"), Ok(Some("aa:bb:cc:dd:ee:03")));
+    assert_eq!(known.mac_for(None, "dev-1"), Err(AmbiguousDevice));
+    assert_eq!(known.mac_for(Some("e3"), "dev-1"), Err(AmbiguousDevice));
+    assert_eq!(
+        known.id(Some("e1"), Some("aa:bb:cc:dd:ee:03")),
+        Some("dev-2".into())
+    );
+    assert_eq!(known.id(Some("e2"), Some("aa:bb:cc:dd:ee:03")), None);
+    assert_eq!(
+        known.id(Some("all"), Some("aa:bb:cc:dd:ee:03")),
+        Some("dev-2".into())
+    );
+    assert_eq!(
+        known.id(Some(""), Some("aa:bb:cc:dd:ee:03")),
+        Some("dev-2".into())
+    );
 }

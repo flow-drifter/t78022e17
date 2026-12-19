@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use futures_util::FutureExt as _;
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 
-use picket_api::edge_config::{EdgeConfig, ProfileFirewall};
+use picket_api::edge_config::{EdgeConfig, NetworkFirewall};
 use picket_edge::allows::AllowsStore;
 use picket_edge::clock::Clock;
 use picket_edge::conditions::Conditions;
@@ -69,10 +69,10 @@ fn least<R>(mut f: impl FnMut() -> R) -> usize {
     least
 }
 
-fn confirming() -> ProfileFirewall {
-    ProfileFirewall {
+fn confirming() -> NetworkFirewall {
+    NetworkFirewall {
         confirm_before_answer: true,
-        ..ProfileFirewall::default()
+        ..NetworkFirewall::default()
     }
 }
 
@@ -162,7 +162,7 @@ impl Held {
         assert!(!first.late);
         assert!(s._h.has("picket4-br0", Some("192.168.1.10"), "93.184.216.34"));
         // From then on the answer needs nothing: it returns without waiting, whichever profile.
-        for fw in [ProfileFirewall::default(), confirming()] {
+        for fw in [NetworkFirewall::default(), confirming()] {
             for _ in 0..3 {
                 assert_eq!(s.ask(&fw), Some(FwOutcome::default()));
             }
@@ -170,7 +170,7 @@ impl Held {
         s
     }
 
-    fn req<'a>(&'a self, firewall: &'a ProfileFirewall) -> FwRequest<'a> {
+    fn req<'a>(&'a self, firewall: &'a NetworkFirewall) -> FwRequest<'a> {
         FwRequest {
             client: self.client,
             ingress: None,
@@ -183,7 +183,7 @@ impl Held {
     }
 
     /// One answer, polled once: `None` if it had to wait.
-    fn ask(&self, firewall: &ProfileFirewall) -> Option<FwOutcome> {
+    fn ask(&self, firewall: &NetworkFirewall) -> Option<FwOutcome> {
         self.c.ensure(&self.req(firewall)).now_or_never()
     }
 }
@@ -192,7 +192,7 @@ impl Held {
 fn confirming_costs_an_answer_whose_entry_is_held_no_allocation() {
     runtime().block_on(async {
         let s = Held::start().await;
-        let without = least(|| s.ask(&ProfileFirewall::default()));
+        let without = least(|| s.ask(&NetworkFirewall::default()));
         let with = least(|| s.ask(&confirming()));
         assert!(
             without <= HELD_KEY_CEILING,
@@ -215,14 +215,14 @@ fn the_time_a_held_key_costs_with_and_without_confirming() {
     const CALLS: u32 = 200_000;
     runtime().block_on(async {
         let s = Held::start().await;
-        let round = |fw: &ProfileFirewall| {
+        let round = |fw: &NetworkFirewall| {
             let t = Instant::now();
             for _ in 0..CALLS {
                 std::hint::black_box(s.ask(std::hint::black_box(fw)));
             }
             t.elapsed().as_nanos() / u128::from(CALLS)
         };
-        let (plain, strict) = (ProfileFirewall::default(), confirming());
+        let (plain, strict) = (NetworkFirewall::default(), confirming());
         let (mut without, mut with) = (u128::MAX, u128::MAX);
         for _ in 0..9 {
             without = without.min(round(&plain));

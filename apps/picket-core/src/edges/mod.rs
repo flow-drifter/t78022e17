@@ -766,7 +766,7 @@ pub async fn by_name(db: &Db, name: &str) -> CoreResult<Option<String>> {
     .await
 }
 
-/// One edge's status summary (online/offline, open conditions).
+/// One edge's status summary (online/offline, open conditions, version, Guard health, DNS endpoints).
 #[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
 pub struct StatusSummary {
     pub edge: String,
@@ -781,25 +781,75 @@ pub struct StatusSummary {
     /// `edge_offline`'s delay in seconds (`settings.alerts.delays`): the alert opens once the
     /// edge has been offline this long since `offline_since`.
     pub alert_after_s: u64,
+    /// Edge release version as last reported in hello.
+    pub edge_version: Option<String>,
+    /// Typed Picket Guard installation and health summary as last reported in heartbeat.
+    pub guard: Option<picket_api::session::GuardStatus>,
+    /// Active DNS, DoT and DoH endpoints as last reported in heartbeat.
+    pub dns_endpoints: Vec<picket_api::session::DnsEndpoint>,
 }
 
-/// Every registered edge's status, from `edge_status` (written by the session, next wave).
+/// Every registered edge's status, from `edge_status`.
 pub async fn statuses(db: &Db, now: Timestamp) -> CoreResult<Vec<StatusSummary>> {
     db.read(move |c| {
         let mut st = c.prepare(
-            "SELECT e.id, s.last_seen, s.conditions_json FROM edges e LEFT JOIN edge_status s ON s.edge_id = e.id ORDER BY e.id",
+            "SELECT e.id, s.last_seen, s.conditions_json, s.edge_version,
+                    s.guard_state, s.guard_installed, s.guard_mode, s.guard_version,
+                    s.guard_checked_at, s.guard_repair_count, s.guard_last_repair_at,
+                    s.guard_summary, s.guard_repaired_issues_json, s.guard_failures_json,
+                    s.dns_endpoints_json
+             FROM edges e LEFT JOIN edge_status s ON s.edge_id = e.id ORDER BY e.id",
         )?;
         let v = st
             .query_map([], |r| {
                 let last: Option<String> = r.get(1)?;
-                let online = last
-                    .as_deref()
-                    .and_then(crate::util::parse_ts)
-                    .is_some_and(|t| std::time::Duration::try_from(now - t).unwrap_or_default() < OFFLINE_AFTER);
+                let online = last.as_deref().and_then(crate::util::parse_ts).is_some_and(|t| {
+                    std::time::Duration::try_from(now - t).unwrap_or_default() < OFFLINE_AFTER
+                });
                 let conditions = r
                     .get::<_, Option<String>>(2)?
                     .and_then(|s| serde_json::from_str(&s).ok())
                     .unwrap_or(serde_json::Value::Array(vec![]));
+                let edge_version: Option<String> = r.get(3)?;
+                let guard = r
+                    .get::<_, Option<String>>(4)?
+                    .and_then(|st| picket_api::session::GuardState::from_str_opt(&st))
+                    .map(|state| {
+                        let installed = r.get::<_, Option<i64>>(5).ok().flatten().map(|n| n != 0);
+                        let repair_count = r
+                            .get::<_, Option<i64>>(9)
+                            .ok()
+                            .flatten()
+                            .and_then(|n| u64::try_from(n).ok());
+                        let repaired_issues = r
+                            .get::<_, Option<String>>(12)
+                            .ok()
+                            .flatten()
+                            .and_then(|s| serde_json::from_str(&s).ok())
+                            .unwrap_or_default();
+                        let failures = r
+                            .get::<_, Option<String>>(13)
+                            .ok()
+                            .flatten()
+                            .and_then(|s| serde_json::from_str(&s).ok())
+                            .unwrap_or_default();
+                        picket_api::session::GuardStatus {
+                            state,
+                            installed,
+                            mode: r.get(6).ok().flatten(),
+                            version: r.get(7).ok().flatten(),
+                            checked_at: r.get(8).ok().flatten(),
+                            summary: r.get(11).ok().flatten(),
+                            repair_count,
+                            last_repair_at: r.get(10).ok().flatten(),
+                            repaired_issues,
+                            failures,
+                        }
+                    });
+                let dns_endpoints = r
+                    .get::<_, Option<String>>(14)?
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
                 Ok(StatusSummary {
                     edge: r.get(0)?,
                     last_seen: last,
@@ -807,6 +857,9 @@ pub async fn statuses(db: &Db, now: Timestamp) -> CoreResult<Vec<StatusSummary>>
                     conditions,
                     offline_since: None,
                     alert_after_s: 0,
+                    edge_version,
+                    guard,
+                    dns_endpoints,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -815,12 +868,16 @@ pub async fn statuses(db: &Db, now: Timestamp) -> CoreResult<Vec<StatusSummary>>
     .await
 }
 
-/// True when every edge is online with no open condition (`/healthz?edges=1`).
+/// True when every edge is online with no open condition and no confirmed Guard absence
+/// (`/healthz?edges=1`).
 pub async fn all_healthy(db: &Db, now: Timestamp) -> CoreResult<bool> {
-    Ok(statuses(db, now)
-        .await?
-        .iter()
-        .all(|s| s.online && s.conditions.as_array().is_none_or(|a| a.is_empty())))
+    Ok(statuses(db, now).await?.iter().all(|s| {
+        s.online
+            && s.conditions.as_array().is_none_or(|a| a.is_empty())
+            && s.guard
+                .as_ref()
+                .is_none_or(|g| g.state != picket_api::session::GuardState::NotInstalled)
+    }))
 }
 
 /// Reads the request rows of an edge into render inputs (`edge_requests`, storage.md §3).

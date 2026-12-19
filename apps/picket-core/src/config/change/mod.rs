@@ -685,6 +685,9 @@ fn apply_kind<H: Handler>(
     let mut set_off = Vec::new();
     if after.entity_value(kind, &id).is_none() {
         H::delete_rows(tx, now, &id)?;
+        if kind == EntityKind::Profile {
+            crate::edges::grants::recheck_pending_in(tx, &after, now)?;
+        }
     } else {
         H::persist(tx, now, &before, &after, &id, &mut set_off)?;
     }

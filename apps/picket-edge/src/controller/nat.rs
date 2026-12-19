@@ -51,8 +51,8 @@ use serde_json::{Value, json};
 
 use picket_api::unifi::ControllerError;
 use picket_api::unifi_nat::{
-    DNS_PORT, Family, MAX_NAT_RULES, NAT_DESCRIPTION_PREFIX, NatIntent, NatResult, NatRule, NatState,
-    RuleState,
+    DNS_PORT, Family, MAX_NAT_RULES, NAT_DESCRIPTION_PREFIX_COLON, NatIntent, NatResult, NatRule, NatState,
+    RuleState, nat_description,
 };
 
 use picket_unifi::api::{Meta, nat_path};
@@ -103,11 +103,17 @@ fn family_text(f: Family) -> &'static str {
     }
 }
 
+/// True when `desc` carries Edge's reserved DNS redirect prefix (`PicketEdge:DNS:`), leaving
+/// `PicketGuard:` and administrator rules untouched.
+pub fn is_edge_nat_description(desc: &str) -> bool {
+    desc.starts_with(NAT_DESCRIPTION_PREFIX_COLON)
+}
+
 /// The body of the rule Picket keeps for `intent` at `target`.
-pub fn desired_body(intent: &NatIntent, target: SocketAddr, marker: &str) -> Value {
+pub fn desired_body(intent: &NatIntent, target: SocketAddr, _marker: &str) -> Value {
     json!({
         "type": "DNAT",
-        "description": format!("{NAT_DESCRIPTION_PREFIX}[{marker}]"),
+        "description": nat_description(intent.network_name.as_deref(), intent.family),
         "enabled": true,
         "exclude": false,
         "logging": false,
@@ -215,8 +221,9 @@ impl Rule {
         ingress_ok && fam_ok && proto_ok && port_ok
     }
 
-    /// Whether the rule is exactly the redirect `intent` wants to `target`.
-    pub fn is_wanted(&self, intent: &NatIntent, target: SocketAddr) -> bool {
+    /// Whether the rule matches Picket's DNAT filter/protocol/port-53/target shape for
+    /// `(network, family, target)`, independent of its `enabled` flag or description prefix.
+    fn matches_redirect_shape(&self, network: &str, family: Family, target: SocketAddr) -> bool {
         let r = &self.raw;
         let src = r.get("source_filter").cloned().unwrap_or(Value::Null);
         let dst = r.get("destination_filter").cloned().unwrap_or(Value::Null);
@@ -237,19 +244,54 @@ impl Rule {
             && no_groups(&dst)
             && !flag(&dst, "invert_address")
             && !flag(&dst, "invert_port");
-        let target_ok = s(r, "ip_address")
-            .and_then(|a| a.trim().parse::<std::net::IpAddr>().ok())
-            .is_some_and(|a| a.to_canonical() == target.ip().to_canonical())
-            && port_of(r) == Some(target.port());
+        let target_ok =
+            self.target_addr() == Some(SocketAddr::new(target.ip().to_canonical(), target.port()));
         self.is_dnat()
-            && self.enabled()
             && !flag(r, "exclude")
-            && s(r, "in_interface") == Some(intent.network.as_str())
-            && s(r, "ip_version").is_some_and(|f| f.eq_ignore_ascii_case(family_text(intent.family)))
+            && s(r, "in_interface") == Some(network)
+            && s(r, "ip_version").is_some_and(|f| f.eq_ignore_ascii_case(family_text(family)))
             && s(r, "protocol").is_some_and(|p| p.eq_ignore_ascii_case("tcp_udp"))
             && src_any
             && dst_53
             && target_ok
+    }
+
+    /// Whether the rule is exactly the redirect `intent` wants to `target`.
+    pub fn is_wanted(&self, intent: &NatIntent, target: SocketAddr) -> bool {
+        self.enabled() && self.matches_redirect_shape(&intent.network, intent.family, target)
+    }
+
+    /// The translation target (`ip:port`) configured on this DNAT rule, if valid.
+    pub(super) fn target_addr(&self) -> Option<SocketAddr> {
+        let ip = s(&self.raw, "ip_address")?
+            .trim()
+            .parse::<std::net::IpAddr>()
+            .ok()?
+            .to_canonical();
+        let port = port_of(&self.raw)?;
+        Some(SocketAddr::new(ip, port))
+    }
+
+    /// Whether this rule matches a tracked Edge NAT record's identity (reserved `PicketEdge:DNS:`
+    /// prefix, UniFi network ID and address family), even across a network rename.
+    pub(super) fn matches_identity(&self, network: &str, family: Family) -> bool {
+        is_edge_nat_description(self.description())
+            && s(&self.raw, "in_interface") == Some(network)
+            && s(&self.raw, "ip_version").is_some_and(|f| f.eq_ignore_ascii_case(family_text(family)))
+    }
+
+    /// Whether this rule matches a tracked Edge NAT record for safe cleanup: reserved
+    /// `PicketEdge:DNS:` prefix, UniFi network ID, address family, DNAT/TCP+UDP/port-53/filter
+    /// invariants, and exact recorded translation target.
+    pub(super) fn matches_cleanup(&self, network: &str, family: Family, target: SocketAddr) -> bool {
+        is_edge_nat_description(self.description()) && self.matches_redirect_shape(network, family, target)
+    }
+
+    /// Whether this rule is a valid lost-create recovery candidate for `intent` at `target`:
+    /// carries the reserved `PicketEdge:DNS:` prefix, matches network ID, family, TCP/UDP port 53,
+    /// enabled DNAT state, and exact translation target.
+    fn matches_lost_create(&self, intent: &NatIntent, target: SocketAddr) -> bool {
+        is_edge_nat_description(self.description()) && self.is_wanted(intent, target)
     }
 
     /// The rule as read with the wanted fields in place: what a `PUT` sends back.
@@ -258,10 +300,7 @@ impl Rule {
         let mut out = self.raw.clone();
         if let (Some(o), Some(w)) = (out.as_object_mut(), want.as_object()) {
             for (k, v) in w {
-                // Picket's own description (and marker) stays as the rule has it.
-                if k != "description" {
-                    o.insert(k.clone(), v.clone());
-                }
+                o.insert(k.clone(), v.clone());
             }
         }
         out
@@ -346,16 +385,56 @@ async fn send(
     Ok(decode(path, &r).unwrap_or(Value::Null))
 }
 
-fn tag(marker: &str) -> String {
-    format!("[{marker}]")
+enum LostCreateMatch<'a> {
+    One(&'a Rule),
+    None,
+    Ambiguous(Vec<String>),
 }
 
-/// The one rule carrying `marker`, if exactly one does.
-fn by_marker<'a>(rules: &'a [Rule], marker: &str) -> Option<&'a Rule> {
-    let t = tag(marker);
-    let mut it = rules.iter().filter(|r| r.description().contains(&t));
-    let first = it.next()?;
-    it.next().is_none().then_some(first)
+/// Finds the unique unclaimed rule matching a lost create for `r`: reserved `PicketEdge:DNS:`
+/// prefix, verified network ID, family, TCP/UDP port 53, enabled state, and exact translation
+/// target (required: never adopt a rule without verified port and target). More than one matching
+/// candidate is reported as `Ambiguous` so Picket never adopts or deletes a foreign/duplicate rule.
+fn recover_lost_create<'a>(
+    rules: &'a [Rule],
+    r: &NatRule,
+    intents: &[&NatIntent],
+    claimed: &BTreeSet<String>,
+) -> LostCreateMatch<'a> {
+    let intent = intents
+        .iter()
+        .copied()
+        .find(|i| i.key == r.key && i.network == r.network && i.family == r.family);
+    // Prefer the persisted target written at reservation time so a listener target change between
+    // a lost create and recovery still finds the rule (which `one()` then updates to the new target).
+    let Some(target) = r.target.or_else(|| intent.and_then(|i| i.target)) else {
+        return LostCreateMatch::None;
+    };
+    let mut matches: Vec<&Rule> = rules
+        .iter()
+        .filter(|x| !claimed.contains(&x.id))
+        .filter(|x| x.enabled() && x.matches_cleanup(&r.network, r.family, target))
+        .collect();
+    matches.sort_by(|a, b| a.id.cmp(&b.id));
+    match matches.len() {
+        0 => LostCreateMatch::None,
+        1 => LostCreateMatch::One(matches[0]),
+        _ => LostCreateMatch::Ambiguous(matches.into_iter().take(4).map(|x| x.id.clone()).collect()),
+    }
+}
+
+struct PassCtx<'a> {
+    client: &'a ControllerClient,
+    ctx: &'a Context,
+    site: &'a str,
+    intents: &'a [&'a NatIntent],
+    store: &'a dyn Store,
+}
+
+struct WrittenRule {
+    marker: String,
+    id: Option<String>,
+    target: SocketAddr,
 }
 
 /// The outcome of one pass.
@@ -443,6 +522,9 @@ fn candidates(
             Some(k) => {
                 if k.rule_id.is_none() {
                     k.rule_id.clone_from(&l.rule_id);
+                }
+                if k.target.is_none() {
+                    k.target = l.target;
                 }
                 if l.generation == generation {
                     k.generation.clone_from(&l.generation);
@@ -537,9 +619,16 @@ pub async fn reconcile(
                 break 'site;
             }
         };
-        prove(ctx, &rules, &mut out.rules, &mut out.absent);
+        prove(ctx, &intents, &rules, &mut out.rules, &mut out.absent);
+        let pass = PassCtx {
+            client,
+            ctx,
+            site: &name,
+            intents: &intents,
+            store,
+        };
         for intent in &intents {
-            let r = one(client, ctx, &name, intent, &mut rules, &mut out, store).await;
+            let r = one(&pass, intent, &mut rules, &mut out).await;
             out.retry |= r.state == NatState::Failed || r.state == NatState::Accepted;
             out.results.insert(intent.key.clone(), r);
         }
@@ -579,12 +668,12 @@ pub async fn reconcile(
                 .and_then(|r| intents.iter().find(|i| i.key == r.key))
                 .copied();
             if let Some(intent) = dup_of
-                && !still_kept(client, ctx, &name, intent, &mut rules, &mut out).await
+                && !still_kept(client, ctx, &name, intent, &intents, &mut rules, &mut out).await
             {
                 out.retry = true;
                 continue;
             }
-            remove(client, ctx, &name, &m, &mut rules, &mut out, store).await;
+            remove(&pass, &m, &mut rules, &mut out).await;
         }
         // A create still waiting to be found is looked for again soon.
         out.absent
@@ -608,9 +697,9 @@ pub async fn reconcile(
             )
         })
         .filter(|(m, r)| {
-            acked
-                .get(m.as_str())
-                .is_none_or(|k| k.rule_id != r.rule_id || k.generation != r.generation)
+            acked.get(m.as_str()).is_none_or(|k| {
+                k.rule_id != r.rule_id || k.generation != r.generation || k.target != r.target
+            })
         })
         .map(|(m, r)| {
             (
@@ -632,53 +721,97 @@ pub async fn reconcile(
     out
 }
 
-/// Proves each rule Picket recorded against the rules listed now. A create without an id that no
-/// rule answers to is gone only once `absent` has it so for [`LOST_CREATE_S`].
+/// Proves each rule Picket recorded against the rules listed now. Ownership requires matching
+/// controller generation, controller ID, reserved `PicketEdge:DNS:` prefix, network ID, and
+/// family so replacement controllers reusing IDs can never have foreign rules mutated or deleted.
 fn prove(
     ctx: &Context,
+    intents: &[&NatIntent],
     rules: &[Rule],
     recorded: &mut BTreeMap<String, NatRule>,
     absent: &mut BTreeMap<String, i64>,
 ) {
+    let mut claimed: BTreeSet<String> = BTreeSet::new();
+    // Pass 1: prove entries that already have a controller rule ID under the current generation.
     for (m, r) in recorded.iter_mut() {
+        let Some(id) = r.rule_id.as_deref() else {
+            continue;
+        };
         r.at = ctx.now;
         r.error = None;
-        let t = tag(m);
-        let found = match r.rule_id.as_deref() {
-            Some(id) => rules.iter().find(|x| x.id == id),
-            // A create the edge stopped during: its marker alone finds it, when only one rule
-            // carries it. Several (a copy made meanwhile) can't be told apart: a person decides.
-            None if rules.iter().filter(|x| x.description().contains(&t)).count() > 1 => {
-                r.state = RuleState::Unproven;
-                r.error = Some(ControllerError::new(
-                    "unproven",
-                    "several rules carry the marker of a create Picket made; remove the extra ones in UniFi, then dismiss this",
-                ));
-                continue;
-            }
-            None => by_marker(rules, m),
-        };
-        if found.is_some() {
-            absent.remove(m);
+        if r.generation != ctx.generation {
+            r.state = RuleState::Unproven;
+            r.error = Some(ControllerError::new(
+                "unproven",
+                format!(
+                    "rule {id} was created under another controller connection and cannot be proven on this one; verify and remove it in UniFi, then dismiss it"
+                ),
+            ));
+            continue;
         }
-        match found {
-            Some(x) if x.description().contains(&t) => {
-                r.rule_id = Some(x.id.clone());
-                r.generation.clone_from(&ctx.generation);
+        match rules.iter().find(|x| x.id == id) {
+            Some(x) if x.matches_identity(&r.network, r.family) => {
+                absent.remove(m);
+                claimed.insert(x.id.clone());
+                if r.target.is_none()
+                    && let Some(target) = x.target_addr()
+                {
+                    r.target = Some(target);
+                }
                 r.state = RuleState::Owned;
             }
             Some(x) => {
+                absent.remove(m);
+                claimed.insert(x.id.clone());
                 r.state = RuleState::Released;
                 r.error = Some(ControllerError::new(
                     "released",
                     format!(
-                        "rule {} was changed outside Picket (its marker is gone); Picket leaves it to the administrator",
+                        "rule {} was changed outside Picket (prefix, network or family changed); Picket leaves it to the administrator",
                         x.id
                     ),
                 ));
             }
-            // A create whose answer was lost may still be made.
-            None if r.generation == ctx.generation && r.rule_id.is_none() => {
+            None => r.state = RuleState::Removed,
+        }
+    }
+    // Pass 2: recover lost creates (rule_id == None) only under the current controller generation.
+    for (m, r) in recorded.iter_mut() {
+        if r.rule_id.is_some() {
+            continue;
+        }
+        r.at = ctx.now;
+        r.error = None;
+        if r.generation != ctx.generation {
+            r.state = RuleState::Unproven;
+            r.error = Some(ControllerError::new(
+                "unproven",
+                "rule (id never known) was created under another controller connection and isn't on this one; remove it on the controller that connection reached, then dismiss it",
+            ));
+            continue;
+        }
+        match recover_lost_create(rules, r, intents, &claimed) {
+            LostCreateMatch::One(x) => {
+                absent.remove(m);
+                claimed.insert(x.id.clone());
+                r.rule_id = Some(x.id.clone());
+                if let Some(target) = x.target_addr() {
+                    r.target = Some(target);
+                }
+                r.state = RuleState::Owned;
+            }
+            LostCreateMatch::Ambiguous(ids) => {
+                absent.remove(m);
+                r.state = RuleState::Unproven;
+                r.error = Some(ControllerError::new(
+                    "ambiguous",
+                    format!(
+                        "multiple matching PicketEdge:DNS rules ({}) found for lost create; remove duplicates in UniFi then dismiss",
+                        ids.join(", ")
+                    ),
+                ));
+            }
+            LostCreateMatch::None => {
                 let since = *absent.entry(m.clone()).or_insert(ctx.boot);
                 r.state = if ctx.boot.saturating_sub(since) < LOST_CREATE_S {
                     RuleState::Creating
@@ -686,25 +819,15 @@ fn prove(
                     RuleState::Removed
                 };
             }
-            None if r.generation == ctx.generation => r.state = RuleState::Removed,
-            None => {
-                r.state = RuleState::Unproven;
-                r.error = Some(ControllerError::new(
-                    "unproven",
-                    format!(
-                        "rule {} was created under another controller connection and isn't on this one; remove it on the controller that connection reached, then dismiss it",
-                        r.rule_id.as_deref().unwrap_or("(id never known)")
-                    ),
-                ));
-            }
         }
     }
 }
 
 /// [`prove`] against a read-back, for every rule but `written` (the one just written, which
-/// the read-back itself decides): one whose marker went meanwhile is never written to again.
+/// the read-back itself decides): one whose prefix went meanwhile is never written to again.
 fn reprove(
     ctx: &Context,
+    intents: &[&NatIntent],
     rules: &[Rule],
     recorded: &mut BTreeMap<String, NatRule>,
     absent: &mut BTreeMap<String, i64>,
@@ -719,7 +842,7 @@ fn reprove(
         }
         true
     });
-    prove(ctx, rules, recorded, absent);
+    prove(ctx, intents, rules, recorded, absent);
     recorded.extend(kept);
 }
 
@@ -730,42 +853,39 @@ async fn still_kept(
     ctx: &Context,
     name: &str,
     intent: &NatIntent,
+    intents: &[&NatIntent],
     rules: &mut Vec<Rule>,
     out: &mut Outcome,
 ) -> bool {
     let Ok(Some(now)) = list(client, name).await else {
         return false;
     };
-    reprove(ctx, &now, &mut out.rules, &mut out.absent, "");
+    reprove(ctx, intents, &now, &mut out.rules, &mut out.absent, "");
     *rules = now;
     let Some(res) = out.results.get(&intent.key) else {
         return false;
     };
-    let (Some(target), Some(id), Some(marker)) = (intent.target, &res.rule_id, &res.marker) else {
+    let (Some(target), Some(id)) = (intent.target, &res.rule_id) else {
         return false;
     };
     rules
         .iter()
-        .any(|r| r.id == *id && r.description().contains(&tag(marker)) && r.is_wanted(intent, target))
+        .any(|r| r.id == *id && is_edge_nat_description(r.description()) && r.is_wanted(intent, target))
 }
 
 /// Removes the owned rule `marker` and reads the removal back.
-async fn remove(
-    client: &ControllerClient,
-    ctx: &Context,
-    name: &str,
-    marker: &str,
-    rules: &mut Vec<Rule>,
-    out: &mut Outcome,
-    store: &dyn Store,
-) {
+async fn remove(pass: &PassCtx<'_>, marker: &str, rules: &mut Vec<Rule>, out: &mut Outcome) {
     // Proven again since the pass chose it: an earlier removal's read-back may have found that an
     // administrator changed the rule.
-    let Some(id) = out
+    let Some((id, network, family, recorded_target)) = out
         .rules
         .get(marker)
-        .filter(|r| r.state == RuleState::Owned)
-        .and_then(|r| r.rule_id.clone())
+        .filter(|r| r.state == RuleState::Owned && r.generation == pass.ctx.generation)
+        .and_then(|r| {
+            r.rule_id
+                .clone()
+                .map(|id| (id, r.network.clone(), r.family, r.target))
+        })
     else {
         return;
     };
@@ -775,12 +895,48 @@ async fn remove(
             r.error = e;
         }
     };
-    if let Err(e) = store.may_write().await {
+    let Some(recorded_target) = recorded_target else {
+        set(
+            out,
+            RuleState::Unproven,
+            Some(ControllerError::new(
+                "unproven",
+                format!(
+                    "rule {id} has no recorded Picket target and cannot be proven safe to delete; verify and remove it in UniFi, then dismiss it"
+                ),
+            )),
+        );
+        return;
+    };
+    if let Some(live) = rules.iter().find(|r| r.id == id)
+        && !live.matches_cleanup(&network, family, recorded_target)
+    {
+        set(
+            out,
+            RuleState::Released,
+            Some(ControllerError::new(
+                "released",
+                format!(
+                    "rule {id} was changed outside Picket (filter, protocol, port or target changed); Picket leaves it to the administrator"
+                ),
+            )),
+        );
+        return;
+    }
+    if let Err(e) = pass.store.may_write().await {
         set(out, RuleState::Owned, Some(e));
         out.retry = true;
         return;
     }
-    match send(client, store, Method::DELETE, &nat_path(name, Some(&id)), None).await {
+    match send(
+        pass.client,
+        pass.store,
+        Method::DELETE,
+        &nat_path(pass.site, Some(&id)),
+        None,
+    )
+    .await
+    {
         Ok(_) => {}
         Err(e) if e.code == code::NOT_FOUND => {}
         Err(e) => {
@@ -790,9 +946,16 @@ async fn remove(
         }
     }
     // Read back: the deletion counts only once the rule is no longer listed.
-    match list(client, name).await {
+    match list(pass.client, pass.site).await {
         Ok(Some(after)) if !after.iter().any(|r| r.id == id) => {
-            reprove(ctx, &after, &mut out.rules, &mut out.absent, marker);
+            reprove(
+                pass.ctx,
+                pass.intents,
+                &after,
+                &mut out.rules,
+                &mut out.absent,
+                marker,
+            );
             *rules = after;
             set(out, RuleState::Removed, None);
         }
@@ -806,7 +969,14 @@ async fn remove(
                 )),
             );
             if let Some(after) = after {
-                reprove(ctx, &after, &mut out.rules, &mut out.absent, marker);
+                reprove(
+                    pass.ctx,
+                    pass.intents,
+                    &after,
+                    &mut out.rules,
+                    &mut out.absent,
+                    marker,
+                );
                 *rules = after;
             }
             out.retry = true;
@@ -877,6 +1047,7 @@ fn reservation(out: &Outcome, intent: &NatIntent, now: i64) -> NatRule {
         network: intent.network.clone(),
         family: intent.family,
         rule_id: None,
+        target: intent.target,
         remove: false,
         state: RuleState::Creating,
         error: None,
@@ -884,33 +1055,232 @@ fn reservation(out: &Outcome, intent: &NatIntent, now: i64) -> NatRule {
     }
 }
 
-/// One intent against its site's rules (`name`: the site's path name). `rules` is refreshed by
-/// a write's read-back.
-async fn one(
-    client: &ControllerClient,
-    ctx: &Context,
-    name: &str,
+async fn write_nat_rule(
+    pass: &PassCtx<'_>,
     intent: &NatIntent,
+    target: SocketAddr,
+    own: Option<&(String, Rule)>,
+    rules: &[Rule],
+    out: &mut Outcome,
+    res: &mut NatResult,
+) -> Option<WrittenRule> {
+    if let Err(e) = pass.store.may_write().await {
+        res.error = Some(e);
+        return None;
+    }
+    let (marker, written) = match own {
+        Some((m, r)) => {
+            let id = r.id.clone();
+            let w = send(
+                pass.client,
+                pass.store,
+                Method::PUT,
+                &nat_path(pass.site, Some(&id)),
+                Some(&r.updated(intent, target)),
+            )
+            .await
+            .map(|_| id);
+            (m.clone(), w)
+        }
+        None => {
+            let Some(index) = next_rule_index(rules) else {
+                res.state = NatState::Failed;
+                res.error = Some(ControllerError::new(code::INCOMPATIBLE, "invalid NAT rule index"));
+                return None;
+            };
+            let rec = reservation(out, intent, pass.ctx.now);
+            let marker = rec.marker.clone();
+            let mut local = out.local.clone();
+            local.insert(marker.clone(), rec.clone());
+            if let Err(e) = pass.store.save(&local).await {
+                res.state = NatState::Failed;
+                res.error = Some(ControllerError::new("state", crate::diag::truncate(&e, 128)));
+                return None;
+            }
+            out.local = local;
+            let reserved = pass.store.reserved(&rec);
+            out.rules.insert(marker.clone(), rec);
+            res.marker = Some(marker.clone());
+            if !reserved {
+                res.state = NatState::Missing;
+                out.retry = true;
+                return None;
+            }
+            let mut body = desired_body(intent, target, &marker);
+            body["rule_index"] = json!(index);
+            out.absent.remove(&marker);
+            let w = send(
+                pass.client,
+                pass.store,
+                Method::POST,
+                &nat_path(pass.site, None),
+                Some(&body),
+            )
+            .await
+            .map(|v| {
+                let v = match v {
+                    Value::Array(mut a) if !a.is_empty() => a.swap_remove(0),
+                    v => v.get("data").and_then(|d| d.get(0)).cloned().unwrap_or(v),
+                };
+                s(&v, "_id").or_else(|| s(&v, "id")).unwrap_or("").to_string()
+            });
+            (marker, w)
+        }
+    };
+    let id = match written {
+        Ok(id) => Some(id).filter(|i| picket_api::unifi::is_object_id(i)),
+        Err(e) => {
+            res.state = NatState::Failed;
+            res.error = Some(e);
+            return None;
+        }
+    };
+    if let Some(i) = &id
+        && let Some(rec) = out.rules.get_mut(&marker)
+        && rec.rule_id.is_none()
+    {
+        rec.rule_id = Some(i.clone());
+        rec.target = Some(target);
+        let mut local = out.local.clone();
+        if let Some(l) = local.get_mut(&marker) {
+            l.rule_id = Some(i.clone());
+            l.target = Some(target);
+            match pass.store.save(&local).await {
+                Ok(()) => out.local = local,
+                Err(e) => tracing::warn!("saving a NAT rule's id: {e}"),
+            }
+        }
+    }
+    Some(WrittenRule { marker, id, target })
+}
+
+async fn verify_written_nat_rule(
+    pass: &PassCtx<'_>,
+    intent: &NatIntent,
+    written: &WrittenRule,
     rules: &mut Vec<Rule>,
     out: &mut Outcome,
-    store: &dyn Store,
-) -> NatResult {
+    res: &mut NatResult,
+) {
+    let after = match list(pass.client, pass.site).await {
+        Ok(Some(a)) => a,
+        Ok(None) => {
+            res.state = NatState::Accepted;
+            res.error = Some(ControllerError::new(
+                code::NOT_FOUND,
+                "the NAT list is gone after the write",
+            ));
+            return;
+        }
+        Err(e) => {
+            res.state = NatState::Accepted;
+            res.error = Some(e);
+            return;
+        }
+    };
+    let claimed_other: BTreeSet<String> = out
+        .rules
+        .iter()
+        .filter(|(m, r)| m.as_str() != written.marker && r.state != RuleState::Removed)
+        .filter_map(|(_, r)| r.rule_id.clone())
+        .collect();
+    let made = match written.id.as_deref() {
+        Some(id) => after
+            .iter()
+            .find(|r| r.id == id && is_edge_nat_description(r.description()))
+            .cloned(),
+        None => {
+            // A reply without an ID must match exactly one unclaimed rule carrying our prefix,
+            // network, family, port 53, enabled DNAT state, and exact translation target.
+            let mut candidates: Vec<&Rule> = after
+                .iter()
+                .filter(|r| !claimed_other.contains(&r.id) && r.matches_lost_create(intent, written.target))
+                .collect();
+            candidates.sort_by(|a, b| a.id.cmp(&b.id));
+            match candidates.len() {
+                1 => Some(candidates[0].clone()),
+                0 => None,
+                _ => {
+                    let ids: Vec<String> = candidates.into_iter().take(4).map(|r| r.id.clone()).collect();
+                    let err = ControllerError::new(
+                        "ambiguous",
+                        format!(
+                            "multiple matching PicketEdge:DNS rules ({}) found after create without id; remove duplicates in UniFi then dismiss",
+                            ids.join(", ")
+                        ),
+                    );
+                    reprove(
+                        pass.ctx,
+                        pass.intents,
+                        &after,
+                        &mut out.rules,
+                        &mut out.absent,
+                        &written.marker,
+                    );
+                    if let Some(rec) = out.rules.get_mut(&written.marker) {
+                        rec.state = RuleState::Unproven;
+                        rec.error = Some(err.clone());
+                    }
+                    *rules = after;
+                    res.state = NatState::Failed;
+                    res.error = Some(err);
+                    return;
+                }
+            }
+        }
+    };
+    reprove(
+        pass.ctx,
+        pass.intents,
+        &after,
+        &mut out.rules,
+        &mut out.absent,
+        &written.marker,
+    );
+    if let Some(m) = &made
+        && let Some(rec) = out.rules.get_mut(&written.marker)
+    {
+        rec.rule_id = Some(m.id.clone());
+        if m.is_wanted(intent, written.target) {
+            rec.target = Some(written.target);
+        } else if rec.target.is_none() {
+            rec.target = m.target_addr();
+        }
+        rec.state = RuleState::Owned;
+        rec.generation.clone_from(&pass.ctx.generation);
+        res.rule_id = Some(m.id.clone());
+    }
+    *rules = after;
+    match made {
+        Some(m) if m.is_wanted(intent, written.target) => res.state = NatState::Verified,
+        _ => {
+            res.state = NatState::Accepted;
+            res.error = Some(ControllerError::new(
+                code::MISMATCH,
+                "the read-back doesn't show the wanted rule",
+            ));
+        }
+    }
+}
+
+/// One intent against its site's rules. `rules` is refreshed by a write's read-back.
+async fn one(pass: &PassCtx<'_>, intent: &NatIntent, rules: &mut Vec<Rule>, out: &mut Outcome) -> NatResult {
     let mut res = NatResult {
         target: intent.target,
         key: intent.key.clone(),
-        generation: ctx.generation.clone(),
+        generation: pass.ctx.generation.clone(),
         family: intent.family,
-        at: ctx.now,
+        network: Some(intent.network.clone()),
+        rule_description: Some(nat_description(intent.network_name.as_deref(), intent.family)),
+        at: pass.ctx.now,
         ..Default::default()
     };
-    // Every rule proven Picket's now, whatever its key: never an administrator's.
     let ours: BTreeSet<String> = out
         .rules
         .values()
         .filter(|r| r.state == RuleState::Owned)
         .filter_map(|r| r.rule_id.clone())
         .collect();
-    // This key's: the one already as wanted first.
     let mut mine: Vec<(String, Rule)> = out
         .rules
         .iter()
@@ -931,7 +1301,6 @@ async fn one(
         res.rule_id = Some(r.id.clone());
         res.marker = Some(m.clone());
     }
-    // Administrators' rules on the same traffic (Picket's own rules for other keys never are).
     let mut others: Vec<&Rule> = rules
         .iter()
         .filter(|r| !ours.contains(&r.id) && r.touches(&intent.network, intent.family))
@@ -957,141 +1326,9 @@ async fn one(
         res.state = NatState::Verified;
         return res;
     }
-    // A write is needed: Picket's own rule changed or gone, a new target, or no rule yet.
     res.drift = own.is_some();
-    if let Err(e) = store.may_write().await {
-        res.error = Some(e);
-        return res;
-    }
-    let (marker, written) = match &own {
-        Some((m, r)) => {
-            let id = r.id.clone();
-            let w = send(
-                client,
-                store,
-                Method::PUT,
-                &nat_path(name, Some(&id)),
-                Some(&r.updated(intent, target)),
-            )
-            .await
-            .map(|_| id);
-            (m.clone(), w)
-        }
-        None => {
-            let Some(index) = next_rule_index(rules) else {
-                res.state = NatState::Failed;
-                res.error = Some(ControllerError::new(code::INCOMPATIBLE, "invalid NAT rule index"));
-                return res;
-            };
-            // The marker goes to disk first: a create cut short is found by it, never by name.
-            let rec = reservation(out, intent, ctx.now);
-            let marker = rec.marker.clone();
-            let mut local = out.local.clone();
-            local.insert(marker.clone(), rec.clone());
-            if let Err(e) = store.save(&local).await {
-                res.state = NatState::Failed;
-                res.error = Some(ControllerError::new("state", crate::diag::truncate(&e, 128)));
-                return res;
-            }
-            out.local = local;
-            let reserved = store.reserved(&rec);
-            out.rules.insert(marker.clone(), rec);
-            res.marker = Some(marker.clone());
-            if !reserved {
-                // The heartbeat carries the reservation. A returned marker
-                // triggers another pass, even before the periodic refresh.
-                res.state = NatState::Missing;
-                out.retry = true;
-                return res;
-            }
-            let mut body = desired_body(intent, target, &marker);
-            body["rule_index"] = json!(index);
-            // Sent again: a rule it makes late is waited for from now.
-            out.absent.remove(&marker);
-            let w = send(client, store, Method::POST, &nat_path(name, None), Some(&body))
-                .await
-                .map(|v| {
-                    let v = match v {
-                        Value::Array(mut a) if !a.is_empty() => a.swap_remove(0),
-                        v => v.get("data").and_then(|d| d.get(0)).cloned().unwrap_or(v),
-                    };
-                    s(&v, "_id").or_else(|| s(&v, "id")).unwrap_or("").to_string()
-                });
-            (marker, w)
-        }
-    };
-    let id = match written {
-        Ok(id) => id,
-        Err(e) => {
-            // A create whose answer was lost keeps its marker: the next pass finds the rule by
-            // it, or creates anew.
-            res.state = NatState::Failed;
-            res.error = Some(e);
-            return res;
-        }
-    };
-    // The id a create's reply gave is the rule's from now on, saved before anything else can
-    // fail: never again found by its marker, which a copy can carry too.
-    let id = Some(id).filter(|i| picket_api::unifi::is_object_id(i));
-    if let Some(i) = &id
-        && let Some(rec) = out.rules.get_mut(&marker)
-        && rec.rule_id.is_none()
-    {
-        rec.rule_id = Some(i.clone());
-        let mut local = out.local.clone();
-        if let Some(l) = local.get_mut(&marker) {
-            l.rule_id = Some(i.clone());
-            // Saved, or left for the pass's last save to try again.
-            match store.save(&local).await {
-                Ok(()) => out.local = local,
-                Err(e) => tracing::warn!("saving a NAT rule's id: {e}"),
-            }
-        }
-    }
-    // Read back: only a listed rule with the wanted meaning, and Picket's marker, counts.
-    let after = match list(client, name).await {
-        Ok(Some(a)) => a,
-        Ok(None) => {
-            res.state = NatState::Accepted;
-            res.error = Some(ControllerError::new(
-                code::NOT_FOUND,
-                "the NAT list is gone after the write",
-            ));
-            return res;
-        }
-        Err(e) => {
-            res.state = NatState::Accepted;
-            res.error = Some(e);
-            return res;
-        }
-    };
-    let t = tag(&marker);
-    let made = match &id {
-        Some(id) => after.iter().find(|r| r.id == *id),
-        // A reply without the id: the marker finds the one rule carrying it.
-        None => by_marker(&after, &marker),
-    }
-    .filter(|r| r.description().contains(&t))
-    .cloned();
-    reprove(ctx, &after, &mut out.rules, &mut out.absent, &marker);
-    if let Some(m) = &made
-        && let Some(rec) = out.rules.get_mut(&marker)
-    {
-        rec.rule_id = Some(m.id.clone());
-        rec.state = RuleState::Owned;
-        rec.generation.clone_from(&ctx.generation);
-        res.rule_id = Some(m.id.clone());
-    }
-    *rules = after;
-    match made {
-        Some(m) if m.is_wanted(intent, target) => res.state = NatState::Verified,
-        _ => {
-            res.state = NatState::Accepted;
-            res.error = Some(ControllerError::new(
-                code::MISMATCH,
-                "the read-back doesn't show the wanted rule",
-            ));
-        }
+    if let Some(written) = write_nat_rule(pass, intent, target, own.as_ref(), rules, out, &mut res).await {
+        verify_written_nat_rule(pass, intent, &written, rules, out, &mut res).await;
     }
     res
 }
@@ -1106,6 +1343,7 @@ mod tests {
             generation: "g1".into(),
             edge: "e1".into(),
             network: "aaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            network_name: Some("LAN".into()),
             family: Family::Ipv4,
             target: target.map(|t| t.parse().unwrap()),
         }
@@ -1234,15 +1472,16 @@ mod tests {
 
     #[test]
     fn an_update_keeps_every_other_field_and_the_description() {
-        let i = intent(Some("192.168.10.1:5353"));
+        let mut i = intent(Some("192.168.10.1:5353"));
+        i.network_name = Some("LAN".into());
         let r = rule(json!({
-            "_id": "dddddddddddddddddddddddd", "description": "PicketEdge:DNS[0123456789abcdef]",
+            "_id": "dddddddddddddddddddddddd", "description": "PicketEdge:DNS:OldName:IPv4",
             "rule_index": 7, "future_field": {"x": 1}, "port": "53", "type": "DNAT",
         }));
         let u = r.updated(&i, i.target.unwrap());
         assert_eq!(u["rule_index"], 7);
         assert_eq!(u["future_field"]["x"], 1);
-        assert_eq!(u["description"], "PicketEdge:DNS[0123456789abcdef]");
+        assert_eq!(u["description"], "PicketEdge:DNS:LAN:IPv4");
         assert_eq!(u["port"], "5353");
         assert_eq!(u["_id"], "dddddddddddddddddddddddd");
     }
@@ -1252,12 +1491,14 @@ mod tests {
         use picket_api::unifi::ObjectRole;
         use picket_unifi::ledger::MAX_UNIFI_UI_NAME_LEN;
 
-        assert!(NAT_DESCRIPTION_PREFIX.starts_with(ManagedOwner::Edge.prefix()));
-        let i = intent(Some("192.168.10.1:53"));
+        assert!(NAT_DESCRIPTION_PREFIX_COLON.starts_with(ManagedOwner::Edge.prefix()));
+        let mut i = intent(Some("192.168.10.1:53"));
+        i.network_name = Some("Guest Network With Very Long Name".into());
         let body = desired_body(&i, i.target.unwrap(), "0123456789abcdef");
         let desc = body["description"].as_str().unwrap();
-        assert_eq!(desc, "PicketEdge:DNS[0123456789abcdef]");
-        assert_eq!(desc.chars().count(), MAX_UNIFI_UI_NAME_LEN);
+        assert!(desc.starts_with("PicketEdge:DNS:"), "{desc}");
+        assert!(desc.ends_with(":IPv4"), "{desc}");
+        assert!(desc.chars().count() <= MAX_UNIFI_UI_NAME_LEN, "{desc}");
         assert!(ManagedOwner::Edge.matches_name(desc));
         assert_eq!(ManagedOwner::owner_of(desc), Some(ManagedOwner::Edge));
 
@@ -1273,10 +1514,10 @@ mod tests {
     #[test]
     fn find_untracked_flags_only_unowned_picket_edge_rules() {
         let rules = vec![
-            rule(json!({"_id": "owned1", "description": "PicketEdge:DNS[0123456789abcdef]"})),
-            rule(json!({"_id": "unproven1", "description": "PicketEdge:DNS[1111111111111111]"})),
+            rule(json!({"_id": "owned1", "description": "PicketEdge:DNS:LAN:IPv4"})),
+            rule(json!({"_id": "unproven1", "description": "PicketEdge:DNS:IoT:IPv4"})),
             rule(json!({"_id": "released1", "description": "PicketEdge: admin custom"})),
-            rule(json!({"_id": "orphan1", "description": "PicketEdge:DNS[fedcba9876543210]"})),
+            rule(json!({"_id": "orphan1", "description": "PicketEdge:DNS:Guest:IPv4"})),
             rule(json!({"_id": "orphan2", "description": "picketedge:stale"})),
             rule(json!({"_id": "guard1", "description": "PicketGuard:Block GW"})),
             rule(json!({"_id": "admin1", "description": "Corporate DNS"})),
@@ -1292,6 +1533,7 @@ mod tests {
                 network: "n1".into(),
                 family: Family::Ipv4,
                 rule_id: Some("owned1".into()),
+                target: None,
                 remove: false,
                 state: RuleState::Owned,
                 error: None,
@@ -1308,6 +1550,7 @@ mod tests {
                 network: "n2".into(),
                 family: Family::Ipv4,
                 rule_id: Some("unproven1".into()),
+                target: None,
                 remove: true,
                 state: RuleState::Unproven,
                 error: None,
@@ -1324,6 +1567,7 @@ mod tests {
                 network: "n3".into(),
                 family: Family::Ipv4,
                 rule_id: Some("released1".into()),
+                target: None,
                 remove: false,
                 state: RuleState::Released,
                 error: None,
@@ -1382,12 +1626,129 @@ mod tests {
             absent: BTreeMap::new(),
         };
         let mut out = Outcome::default();
-        let res = one(&client, &ctx, "default", &i, &mut rules, &mut out, &NoopStore).await;
+        let intents = [&i];
+        let pass = PassCtx {
+            client: &client,
+            ctx: &ctx,
+            site: "default",
+            intents: &intents,
+            store: &NoopStore,
+        };
+        let res = one(&pass, &i, &mut rules, &mut out).await;
         assert_eq!(res.state, NatState::Conflict);
         assert_eq!(res.conflicts.len(), picket_api::unifi_nat::MAX_NAT_CONFLICTS);
         let expected: Vec<String> = (0..picket_api::unifi_nat::MAX_NAT_CONFLICTS)
             .map(|idx| format!("adminrule{:02}", idx))
             .collect();
         assert_eq!(res.conflicts, expected);
+    }
+
+    #[test]
+    fn nat_description_uses_predictable_prefix_family_and_length_cap() {
+        let v4 = nat_description(Some("Guest Wi-Fi"), Family::Ipv4);
+        assert_eq!(v4, "PicketEdge:DNS:Guest Wi-Fi:IPv4");
+        assert!(v4.len() <= 32);
+        let long = nat_description(Some("Very Long Corporate Guest Network Name"), Family::Ipv6);
+        assert!(long.starts_with("PicketEdge:DNS:"));
+        assert!(long.ends_with(":IPv6"));
+        assert!(long.len() <= 32, "got len {} ({long})", long.len());
+        assert_eq!(nat_description(None, Family::Ipv4), "PicketEdge:DNS:Network:IPv4");
+    }
+
+    #[test]
+    fn prove_recovers_lost_create_and_releases_externally_changed_rule() {
+        let mut i = intent(Some("192.168.1.1:5335"));
+        i.network_name = Some("LAN".into());
+        let intents = [&i];
+        let body = desired_body(&i, "192.168.1.1:5335".parse().unwrap(), "m1");
+        let mut created = body.clone();
+        created["_id"] = json!("r-recovered");
+        let rules = vec![rule(created)];
+
+        // Lost create (rule_id: None) recovers the unclaimed matching PicketEdge:DNS rule.
+        let mut recorded = BTreeMap::from([(
+            "m1".to_owned(),
+            NatRule {
+                marker: "m1".into(),
+                key: i.key.clone(),
+                generation: "g1".into(),
+                edge: "e1".into(),
+                network: i.network.clone(),
+                family: Family::Ipv4,
+                rule_id: None,
+                target: i.target,
+                remove: false,
+                state: RuleState::Creating,
+                error: None,
+                at: 100,
+            },
+        )]);
+        let ctx = Context {
+            site: Some("default".into()),
+            generation: "g1".into(),
+            now: 200,
+            boot: 200,
+            absent: BTreeMap::new(),
+        };
+        let mut absent = BTreeMap::new();
+        prove(&ctx, &intents, &rules, &mut recorded, &mut absent);
+        assert_eq!(recorded["m1"].state, RuleState::Owned);
+        assert_eq!(recorded["m1"].rule_id.as_deref(), Some("r-recovered"));
+        assert_eq!(recorded["m1"].target, i.target);
+
+        // Under a different controller generation, even a matching rule ID + prefix + network +
+        // family MUST stay Unproven and never overwrite generation (replacement controller safety).
+        let other_ctx = Context {
+            generation: "g2".into(),
+            ..ctx.clone()
+        };
+        let mut cross_gen = recorded.clone();
+        prove(&other_ctx, &intents, &rules, &mut cross_gen, &mut absent);
+        assert_eq!(cross_gen["m1"].state, RuleState::Unproven);
+        assert_eq!(cross_gen["m1"].generation, "g1");
+
+        // If an administrator removes the PicketEdge:DNS: prefix from the rule, Picket releases
+        // it rather than modifying or deleting it.
+        let mut edited = body.clone();
+        edited["_id"] = json!("r-recovered");
+        edited["description"] = json!("Admin custom DNS");
+        prove(&ctx, &intents, &[rule(edited)], &mut recorded, &mut absent);
+        assert_eq!(recorded["m1"].state, RuleState::Released);
+
+        // Multiple unclaimed matching candidates during lost-create recovery must be marked
+        // Unproven (ambiguous) so Picket never silently adopts or deletes a foreign/duplicate rule.
+        let mut dup1 = body.clone();
+        dup1["_id"] = json!("r-dup-1");
+        let mut dup2 = body;
+        dup2["_id"] = json!("r-dup-2");
+        let mut ambiguous_rec = BTreeMap::from([(
+            "m2".to_owned(),
+            NatRule {
+                marker: "m2".into(),
+                key: i.key.clone(),
+                generation: "g1".into(),
+                edge: "e1".into(),
+                network: i.network.clone(),
+                family: Family::Ipv4,
+                rule_id: None,
+                target: i.target,
+                remove: false,
+                state: RuleState::Creating,
+                error: None,
+                at: 100,
+            },
+        )]);
+        prove(
+            &ctx,
+            &intents,
+            &[rule(dup1), rule(dup2)],
+            &mut ambiguous_rec,
+            &mut absent,
+        );
+        assert_eq!(ambiguous_rec["m2"].state, RuleState::Unproven);
+        assert_eq!(
+            ambiguous_rec["m2"].error.as_ref().map(|e| e.code.as_str()),
+            Some("ambiguous")
+        );
     }
 }

@@ -6,13 +6,13 @@
 //!   and relationships (`allow`, `block`, `upstream_group`, `forward_zones`,
 //!   `lookup_providers`, `trial_bundles`).
 //! - **Code defaults**: `ProfileDef`'s defaults for every other field: `ttl`, `block_response`,
-//!   `response_checks`, `firewall`, `query_log`, `temporary_allows`, `before_answer_budget_ms`,
+//!   `response_checks`, `query_log`, `temporary_allows`, `before_answer_budget_ms`,
 //!   `private_reverse`, `traffic_alerts`, `browser_list`.
 //! - **Leaves**: `block_response` (its `type` decides whether `ipv4` and `ipv6` apply) and `ttl`
 //!   (`min` and `max` are one range), each set or inherited whole. One set with some of its
 //!   fields is stored whole, the others as `ProfileDef` reads them, so a read of the profile and
 //!   its resolved view agree and a later default never mixes into it.
-//! - **Empty objects** set nothing: `"firewall": {}` is stored as left out, and inherits.
+//! - **Empty objects** set nothing: `"response_checks": {}` is stored as left out, and inherits.
 //! - **Overrides**: what the profile stores. A release that changes a default changes every
 //!   profile that doesn't set the field; `query_log` among them, so release notes call such a
 //!   change out.
@@ -251,16 +251,18 @@ mod tests {
     fn a_profile_inherits_what_it_leaves_out_and_keeps_what_it_sets() {
         let (p, r) = resolve(
             &managed("kids"),
-            &json!({"query_log": "none", "firewall": {"grace_s": 60}, "before_answer_budget_ms": 150}),
+            &json!({"query_log": "none", "temporary_allows": {"self_service": true}, "before_answer_budget_ms": 150}),
         )
         .unwrap();
         assert_eq!(p.edge.block, ["b"]);
         assert_eq!(p.edge.query_log, picket_api::edge_config::QueryLog::None);
-        assert_eq!(p.edge.firewall.grace_s, 60);
+        assert!(p.edge.temporary_allows.self_service);
         // Objects merge key by key.
-        assert!(p.edge.firewall.add_entries);
-        assert_eq!(r.provenance["firewall.grace_s"].source, Source::Override);
-        assert_eq!(r.provenance["firewall.add_entries"].source, Source::Default);
+        assert_eq!(
+            r.provenance["temporary_allows.self_service"].source,
+            Source::Override
+        );
+        assert_eq!(r.provenance["temporary_allows.ips"].source, Source::Default);
         // An override equal to the default is still an override.
         assert_eq!(p.edge.before_answer_budget_ms, 150);
         assert_eq!(r.provenance["before_answer_budget_ms"].source, Source::Override);
@@ -318,7 +320,7 @@ mod tests {
     #[test]
     fn unknown_fields_and_bad_values_are_refused() {
         assert!(resolve(&managed("p"), &json!({"bogus": 1})).is_err());
-        assert!(resolve(&managed("p"), &json!({"firewall": {"bogus": 1}})).is_err());
+        assert!(resolve(&managed("p"), &json!({"response_checks": {"bogus": 1}})).is_err());
         assert!(resolve(&managed("p"), &json!({"block_response": {"bogus": 1}})).is_err());
         assert!(resolve(&managed("p"), &json!({"query_log": "sometimes"})).is_err());
         assert!(resolve(&managed("p"), &json!({"before_answer_budget_ms": null})).is_err());

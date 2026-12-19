@@ -570,9 +570,9 @@ pub fn is_display_name(s: &str) -> bool {
 }
 
 /// A profile id: a DNS label (lowercase letters, digits, hyphens) not ending in `-all`
-/// (reserved for full browser lists `<id>-all.txt`).
+/// (reserved for full browser lists `<id>-all.txt`) and not the reserved sentinel `none`.
 pub fn is_profile_id(s: &str) -> bool {
-    is_ldh_label(s) && !s.ends_with("-all")
+    is_ldh_label(s) && !s.ends_with("-all") && s != picket_api::unifi::NONE_PROFILE
 }
 
 /// A zone name: labels of `a-z0-9-_` (forward zones may hold service labels).
@@ -991,6 +991,18 @@ fn edge_rules(m: &Model, o: &mut Out) {
                         format!("network {} is listed twice", p.network),
                     );
                 }
+                if p.confirm_before_answer && !p.add_entries {
+                    o.err(
+                        e,
+                        id,
+                        Some("unifi.networks"),
+                        "confirm_without_entries",
+                        format!(
+                            "network {}: confirm_before_answer needs add_entries: without entries there is nothing to confirm",
+                            p.network
+                        ),
+                    );
+                }
             }
         }
         let c = &s.cache;
@@ -1116,11 +1128,18 @@ fn profile_rules(m: &Model, o: &mut Out) {
     for (id, p) in &m.profiles {
         let id_ok = is_profile_id(id);
         if !id_ok {
-            o.err(e, id, Some("id"), "bad_profile_id",
-                format!("{id:?} is not a profile id: a DNS label (lowercase letters, digits, hyphens) not ending in -all"));
+            o.err(
+                e,
+                id,
+                Some("id"),
+                "bad_profile_id",
+                format!(
+                    "{id:?} is not a profile id: a DNS label (lowercase letters, digits, hyphens), not \"none\" and not ending in -all"
+                ),
+            );
         }
         check_name(o, e, id, &p.name);
-        if !is_ldh_label(&p.edge.dns_name) {
+        if !is_ldh_label(&p.edge.dns_name) || p.edge.dns_name == picket_api::unifi::NONE_PROFILE {
             if id_ok || p.edge.dns_name != *id {
                 o.err(
                     e,
@@ -1128,7 +1147,7 @@ fn profile_rules(m: &Model, o: &mut Out) {
                     Some("dns_name"),
                     "bad_dns_name",
                     format!(
-                        "{:?} is not a valid DNS name: a DNS label (lowercase letters, digits, hyphens; at most 63, no hyphen at either end)",
+                        "{:?} is not a valid DNS name: a DNS label (lowercase letters, digits, hyphens; at most 63, no hyphen at either end, and not \"none\")",
                         p.edge.dns_name
                     ),
                 );
@@ -1406,63 +1425,26 @@ fn profile_rules(m: &Model, o: &mut Out) {
                 ),
             );
         }
-        if ep.firewall.grace_s > 86_400 {
-            o.err(
-                e,
-                id,
-                Some("firewall.grace_s"),
-                "range",
-                "firewall.grace_s must be ≤ 86400".into(),
-            );
-        }
-        if ep.firewall.confirm_before_answer {
-            if !ep.firewall.add_entries {
-                o.err(
-                    e,
-                    id,
-                    Some("firewall.confirm_before_answer"),
-                    "confirm_without_entries",
-                    "firewall.confirm_before_answer needs firewall.add_entries: without entries there is nothing to confirm".into(),
-                );
-            } else if ep.ttl.min <= ep.ttl.max && ep.firewall.grace_s < ep.ttl.max {
-                // An entry is acked until answer + TTL + grace_s. A client asks again when its
-                // TTL has run out, for an answer it may hold up to ttl.max: the entry covers
-                // that without the helper only when grace_s ≥ ttl.max. Below it such answers
-                // wait for a new ack each time (and fail when it doesn't come); at 0 nearly
-                // every answer does.
-                o.warn(
-                    e,
-                    id,
-                    Some("firewall.grace_s"),
-                    "confirm_short_grace",
-                    format!(
-                        "firewall.confirm_before_answer with grace_s {} below ttl.max {}: a client asking again as its TTL runs out waits for the helper to confirm the entry anew (up to the edge's firewall.ack_wait_ms) and gets SERVFAIL when it doesn't in time; with grace_s at ttl.max or more, the entry already confirmed covers the new answer",
-                        ep.firewall.grace_s, ep.ttl.max
-                    ),
-                );
-            }
-        }
         let bp = &ep.temporary_allows;
-        // Within the longest timeout a firewall entry holds, so an IP allow never outlives it.
+        // 0 denies temporary allows; otherwise 1m–72h.
         let longest = edge_limits::BYPASS_MAX_DURATION_S;
-        if bp.max_duration.as_secs() < 60
-            || bp.max_duration.as_secs() > longest
-            || bp.max_active > 10_000
-            || bp.rate_per_hour > 10_000
-        {
+        let shortest = edge_limits::BYPASS_MIN_DURATION_S;
+        let dur_s = bp.max_duration.as_secs();
+        if dur_s != 0 && !(shortest..=longest).contains(&dur_s) {
             o.err(
                 e,
                 id,
                 Some("temporary_allows"),
                 "range",
                 format!(
-                    "temporary_allows: max_duration 1m–{}, max_active and rate_per_hour ≤ 10000",
+                    "temporary_allows: max_duration must be 0s (deny) or 1m–{}",
                     picket_api::duration::DurationStr::secs(longest)
                 ),
             );
         } else if bp.self_service
+            && dur_s > 0
             && br.ttl <= 86_400
-            && bp.max_duration.as_secs() < picket_api::edge_config::min_allow_for_block_s(br.ttl)
+            && dur_s < picket_api::edge_config::min_allow_for_block_s(br.ttl)
         {
             // An allow of a fresh block would end while browsers still use its cached answer:
             // the edge refuses those (`too_short`), so such a profile could lift no fresh block
@@ -1475,7 +1457,7 @@ fn profile_rules(m: &Model, o: &mut Out) {
                 "bypass_shorter_than_block_hold",
                 format!(
                     "temporary_allows.max_duration {} s is shorter than the {need} s a temporary allow needs to outlast the cached block answer (block_response.ttl {} s, plus 5 s slack and 5 s for the reload; at least 60 s): raise temporary_allows.max_duration to {need} s or more, or lower block_response.ttl",
-                    bp.max_duration.as_secs(),
+                    dur_s,
                     br.ttl.min(picket_api::edge_config::MAX_BLOCK_TTL_S),
                 ),
             );
@@ -1504,8 +1486,8 @@ fn profile_rules(m: &Model, o: &mut Out) {
                 }
             }
         }
-        if br.kind == BlockResponseType::CustomIp && ep.firewall.add_entries {
-            // core.md §12: block answers open no firewall entries.
+        if br.kind == BlockResponseType::CustomIp {
+            // Block answers open no firewall entries.
             o.warn(e, id, Some("block_response"), "custom_ip_firewall",
                 "under firewall enforce, clients reach the block-page host only if it is on one of UniFi's local networks or allowed in UniFi".into());
         }
@@ -4081,6 +4063,7 @@ mod tests {
         assert!(is_profile_id("kids"));
         assert!(is_profile_id("a-1"));
         assert!(!is_profile_id("kids-all"));
+        assert!(!is_profile_id("none"));
         assert!(!is_profile_id("Kids"));
         assert!(!is_profile_id("a_b"));
         assert!(!is_profile_id("-a"));

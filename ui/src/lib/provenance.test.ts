@@ -7,7 +7,7 @@ describe("a field's default, from core's document", () => {
     expect(schemaDefault("ProfileDef", "query_log")).toBe("all");
     expect(schemaDefault("ProfileDef", "traffic_alerts.feed_categories")).toEqual(["security"]);
     expect(schemaDefault("ProfileDef", "block_response.ttl")).toBe(10);
-    expect(schemaDefault("ProfileDef", ["firewall", "grace_s"])).toBe(120);
+    expect(schemaDefault("Settings", ["firewall", "grace_s"])).toBe(120);
     expect(schemaDefault("EdgeDef", "cache.size_mib")).toBe(8);
   });
 
@@ -57,11 +57,11 @@ describe("Default or Set here", () => {
   });
 
   it("gives SettingField its provenance, with the default in words for a value set here", () => {
-    const def: Provenance | null = schemaProvenance("ProfileDef", "firewall.grace_s", 120);
+    const def: Provenance | null = schemaProvenance("Settings", "firewall.grace_s", 120);
     expect(def).toEqual({ source: "default" });
-    const set: Provenance | null = schemaProvenance("ProfileDef", "firewall.grace_s", 30, (s) => `${String(s)} seconds`);
+    const set: Provenance | null = schemaProvenance("Settings", "firewall.grace_s", 30, (s) => `${String(s)} seconds`);
     expect(set).toEqual({ source: "override", inherited: "120 seconds" });
-    expect(schemaProvenance("ProfileDef", "firewall.grace_s", 30)).toEqual({ source: "override" });
+    expect(schemaProvenance("Settings", "firewall.grace_s", 30)).toEqual({ source: "override" });
   });
 
   it("claims nothing where the document states no default", () => {

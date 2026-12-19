@@ -547,7 +547,11 @@ pub fn check_binding(
     if !model.edges.contains_key(&b.edge) {
         return bad(format!("edge: no edge {:?}", b.edge));
     }
-    if !model.profiles.contains_key(&b.profile) {
+    if b.profile == wire::NONE_PROFILE {
+        if b.additional {
+            return bad("profile: \"none\" cannot be an additional profile".into());
+        }
+    } else if !model.profiles.contains_key(&b.profile) {
         return bad(format!("profile: no profile {:?}", b.profile));
     }
     let Some(generation) = inputs.generation(&b.edge).map(str::to_owned) else {
@@ -682,9 +686,12 @@ struct Reviewed {
 }
 
 impl Reviewed {
-    /// The edge the token is of.
-    fn edge(&self) -> &str {
-        self.token.rsplit_once(':').map_or("", |(edge, _)| edge)
+    /// The `(edge, network_object)` scope the token names (`edge:object:hash`).
+    fn scope(&self) -> (&str, &str) {
+        let Some((rest, _hash)) = self.token.rsplit_once(':') else {
+            return ("", "");
+        };
+        rest.split_once(':').unwrap_or(("", ""))
     }
 
     fn check(&self, token: &str) -> CoreResult<()> {
@@ -698,11 +705,18 @@ impl Reviewed {
     }
 }
 
-/// What a preview of `edge`'s bindings was worked out from, as one value: the edge, then a hash of
-/// its controller generation, the read of its snapshot (empty without one) and each of its
-/// bindings, inactive ones included. Another edge's state doesn't enter it. The edge comes first
-/// so that a save whose bindings are gone meanwhile still finds the edge to check.
-fn state_token(edge: &str, generation: Option<&str>, read_id: &str, bindings: &[&Binding]) -> String {
+/// What a preview of `(edge, object)`'s bindings was worked out from, as one value: the edge and
+/// target network, then a hash of the controller generation, the read of its snapshot (empty
+/// without one) and each of its bindings, inactive ones included. Another edge's state doesn't
+/// enter it. The edge and network come first so that a save whose bindings are gone meanwhile still
+/// finds the reviewed scope to check, and a token for one network can never save another.
+fn state_token(
+    edge: &str,
+    object: &str,
+    generation: Option<&str>,
+    read_id: &str,
+    bindings: &[&Binding],
+) -> String {
     let mut bindings: Vec<_> = bindings
         .iter()
         .map(|b| {
@@ -719,15 +733,16 @@ fn state_token(edge: &str, generation: Option<&str>, read_id: &str, bindings: &[
         })
         .collect();
     bindings.sort();
-    let state = serde_json::to_vec(&(edge, generation, read_id, bindings)).unwrap_or_default();
-    format!("{edge}:{}", blake3::hash(&state).to_hex())
+    let state = serde_json::to_vec(&(edge, object, generation, read_id, bindings)).unwrap_or_default();
+    format!("{edge}:{object}:{}", blake3::hash(&state).to_hex())
 }
 
-/// [`state_token`] of `edge` in `inputs`: what its preview returns and its save must send back.
-pub fn preview_token(inputs: &Inputs, edge: &str) -> String {
+/// [`state_token`] of `(edge, object)` in `inputs`: what its preview returns and its save must send back.
+pub fn preview_token(inputs: &Inputs, edge: &str, object: &str) -> String {
     let bindings: Vec<&Binding> = inputs.bindings.iter().filter(|b| b.edge == edge).collect();
     state_token(
         edge,
+        object,
         inputs.generation(edge),
         &snapshot_read(inputs, edge),
         &bindings,
@@ -744,10 +759,16 @@ async fn save_bindings(
     body.check_size()?;
     let model = s.config.model().await?;
     let inputs = super::inputs(&s).await?;
-    let edge = reviewed.edge().to_owned();
-    reviewed.check(&preview_token(&inputs, &edge))?;
-    if body.edge(&inputs)? != edge {
-        return Err(CoreError::Invalid("changes of exactly one edge: the one the token names".into()).into());
+    let (edge, object) = {
+        let (e, o) = reviewed.scope();
+        (e.to_owned(), o.to_owned())
+    };
+    reviewed.check(&preview_token(&inputs, &edge, &object))?;
+    let (scope_edge, scope_object) = body.scope(&inputs)?;
+    if scope_edge != edge || scope_object != object {
+        return Err(
+            CoreError::Invalid("changes of exactly one network on the edge the token names".into()).into(),
+        );
     }
     let applied = apply(&body, &model, &inputs, &s.clock.now_ts())?;
     let before: Vec<&Binding> = inputs.bindings.iter().filter(|b| b.edge == edge).collect();
@@ -758,7 +779,7 @@ async fn save_bindings(
         .cloned()
         .collect();
     let existing: BTreeSet<String> = before.iter().map(|b| b.id.clone()).collect();
-    let (id, delete) = (edge.clone(), body.delete);
+    let (id, obj, delete) = (edge.clone(), object.clone(), body.delete);
     s.db.write(move |c| {
         let tx = c.transaction()?;
         // An inactive binding can outlive its controller's snapshot: it is removed against an
@@ -771,6 +792,7 @@ async fn save_bindings(
         let bindings = store::bindings(&tx, Some(&id))?;
         reviewed.check(&state_token(
             &id,
+            &obj,
             store::generation(&tx, &id)?.as_deref(),
             current.as_deref().unwrap_or_default(),
             &bindings.iter().collect::<Vec<_>>(),
@@ -779,7 +801,9 @@ async fn save_bindings(
             store::delete_binding(&tx, d)?;
         }
         for b in &after {
-            if !store::profile_exists(&tx, &b.profile)? {
+            let valid =
+                (!b.additional && b.profile == wire::NONE_PROFILE) || store::profile_exists(&tx, &b.profile)?;
+            if !valid {
                 return Err(CoreError::Invalid(format!("profile: no profile {:?}", b.profile)));
             }
             if existing.contains(&b.id) {
@@ -872,12 +896,13 @@ fn effective_view(edge: &str, id: &str, a: &Assignment, source: Source<'_>) -> E
     }
 }
 
-/// The assignment issued now to `edge`: (edge, id, assignment).
+/// The active (non-expired) assignment issued now to `edge`: (edge, id, assignment).
 fn edge_assignment(inputs: &Inputs, model: &Model, edge: &str) -> Vec<(String, String, Assignment)> {
     model
         .edges
         .get(edge)
         .and_then(|e| super::issue(inputs, model, e))
+        .filter(|i| i.lease.expires_at > inputs.now.as_second())
         .map(|i| (edge.to_owned(), i.lease.id, i.assignment))
         .into_iter()
         .collect()
@@ -916,7 +941,7 @@ pub struct NetworkView {
 /// What Picket's groups or tags give a client or device ([`ObjectRole`](wire::ObjectRole)).
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct GrantedView {
-    /// Its profile: one, unless someone put it in several `Picket:Profile:` groups or tags in
+    /// Its profile: one, unless someone put it in several `Picket:Default:` groups or tags in
     /// UniFi.
     pub profiles: Vec<String>,
     /// The additional profiles it may name over DoH or DoT.
@@ -1111,19 +1136,26 @@ impl BindingChanges {
         Ok(())
     }
 
-    /// The one edge a save changes.
-    fn edge(&self, inputs: &Inputs) -> CoreResult<String> {
+    /// The one `(edge, network)` a preview or save changes.
+    fn scope(&self, inputs: &Inputs) -> CoreResult<(String, String)> {
         let mut edges: BTreeSet<&str> = self.upsert.iter().map(|u| u.edge.as_str()).collect();
+        let mut objects: BTreeSet<&str> = self.upsert.iter().map(|u| u.object.as_str()).collect();
         for id in &self.delete {
             let Some(b) = inputs.bindings.iter().find(|b| &b.id == id) else {
                 return Err(CoreError::Invalid(format!("delete: no binding {id:?}")));
             };
             edges.insert(&b.edge);
+            objects.insert(&b.object);
         }
-        match (edges.pop_first(), edges.is_empty()) {
-            (Some(edge), true) => Ok(edge.to_owned()),
+        match (
+            edges.pop_first(),
+            edges.is_empty(),
+            objects.pop_first(),
+            objects.is_empty(),
+        ) {
+            (Some(edge), true, Some(object), true) => Ok((edge.to_owned(), object.to_owned())),
             _ => Err(CoreError::Invalid(
-                "changes of exactly one edge: the token names that edge's preview".into(),
+                "changes must target exactly one network on one edge".into(),
             )),
         }
     }
@@ -1264,6 +1296,7 @@ fn apply(body: &BindingChanges, model: &Model, inputs: &Inputs, now: &str) -> Co
 
 /// The preview of `body` (module docs).
 pub fn preview(body: &BindingChanges, model: &Model, inputs: &Inputs, now: &str) -> CoreResult<PreviewView> {
+    let (_, scope_object) = body.scope(inputs)?;
     let Applied {
         bindings: after,
         edges: touched,
@@ -1348,7 +1381,7 @@ pub fn preview(body: &BindingChanges, model: &Model, inputs: &Inputs, now: &str)
         }
         edges.push(EdgePreview {
             read_id: snapshot_read(inputs, edge),
-            token: preview_token(inputs, edge),
+            token: preview_token(inputs, edge, &scope_object),
             edge: edge.clone(),
             before: was.map(|i| i.lease.id),
             after: will.map(|i| i.lease.id),
@@ -1372,6 +1405,7 @@ async fn post_preview(
     body.check_size()?;
     let model = s.config.model().await?;
     let inputs = super::inputs(&s).await?;
+    body.scope(&inputs)?;
     Ok(Json(preview(&body, &model, &inputs, &s.clock.now_ts())?))
 }
 
@@ -1491,6 +1525,9 @@ fn usage_of(
                 GroupKind::DeviceTag => c.tags,
             });
             for role in wire::ObjectRole::ALL {
+                if profile == wire::NONE_PROFILE && role == wire::ObjectRole::Allow {
+                    continue;
+                }
                 let name = role.object_name(&profile);
                 let named: Vec<&wire::Group> = list.iter().filter(|g| g.name == name).collect();
                 objects.push(ProfileObject {
@@ -1745,9 +1782,14 @@ pub fn write_op(
         ));
     }
     if let Some(p) = profile
+        && p != wire::NONE_PROFILE
+        && !model.profiles.contains_key(p)
+    {
+        return bad(format!("op: no profile {p:?}"));
+    }
+    if let Some(p) = allowed
         .iter()
-        .chain(allowed)
-        .find(|p| !model.profiles.contains_key(*p))
+        .find(|p| *p == wire::NONE_PROFILE || !model.profiles.contains_key(*p))
     {
         return bad(format!("op: no profile {p:?}"));
     }
@@ -2000,6 +2042,11 @@ fn check_policy(b: &NetworkPolicyBody, model: &Model, inputs: &Inputs) -> CoreRe
             "the controller changed since the policy was read: read it again".into(),
         );
     }
+    if b.policy.confirm_before_answer && !b.policy.add_entries {
+        return Err(CoreError::Invalid(
+            "policy.confirm_before_answer: requires add_entries".into(),
+        ));
+    }
     if b.policy.is_default() {
         return Ok(());
     }
@@ -2150,12 +2197,13 @@ async fn dismiss_cleanup(
         return Err(ApiError::not_found("no such rule"));
     }
     let now = crate::util::ts(&s.clock.now());
-    let owner = s
+    let alerts = s.alerts.clone();
+    let (owner, ch) = s
         .db
         .write(move |c| {
             let tx = c.transaction()?;
-            let owner = match super::nat::dismiss(&tx, &marker, &now)? {
-                Ok(r) => r.owner_edge,
+            let dismissed = match super::nat::dismiss(&tx, &marker, &now)? {
+                Ok(r) => r,
                 Err(super::nat::DismissError::NotFound) => {
                     return Err(CoreError::NotFound("no such rule to clean up".into()));
                 }
@@ -2166,10 +2214,35 @@ async fn dismiss_cleanup(
                     ));
                 }
             };
+            let mut ch = crate::alerts::Changes::default();
+            let remaining_failures: i64 = tx.query_row(
+                "SELECT count(*) FROM unifi_nat_rules
+                 WHERE owner_edge = ?1 AND network_id = ?2 AND family = ?3
+                   AND state NOT IN ('removed', 'dismissed')
+                   AND error_code IS NOT NULL",
+                rusqlite::params![dismissed.owner_edge, dismissed.network, dismissed.family.as_str()],
+                |r| r.get(0),
+            )?;
+            if remaining_failures == 0 {
+                let key = format!(
+                    "network_cleanup_failed:{}:{}:{}",
+                    dismissed.owner_edge,
+                    dismissed.network,
+                    dismissed.family.as_str()
+                );
+                alerts.resolve_in(
+                    &tx,
+                    &key,
+                    Some(&serde_json::json!({ "dismissed": true, "marker": marker })),
+                    &mut ch,
+                )?;
+            }
             tx.commit()?;
-            Ok::<_, CoreError>(owner)
+            alerts.committed(&ch);
+            Ok::<_, CoreError>((dismissed.owner_edge, ch))
         })
         .await?;
+    s.alerts.announce(ch);
     s.edges.publisher.trigger(Some(&owner));
     Ok(StatusCode::NO_CONTENT)
 }

@@ -98,6 +98,10 @@ pub struct State {
     /// create goes out.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub unifi_nat: std::collections::BTreeMap<String, picket_api::unifi_nat::NatRule>,
+    /// Unacknowledged NAT redirect gap / repair incidents, keyed by intent key, persisted across
+    /// restarts and disconnections until Core acknowledges them via `AckNatRepairs`.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub unifi_nat_repairs: std::collections::BTreeMap<String, picket_api::unifi_nat::NatRepair>,
     /// Redirect targets whose plain DNS listeners must stay open until the helper confirms every
     /// managed redirect moved off them (restored on restart so handover survives a crash).
     #[serde(skip_serializing_if = "Vec::is_empty")]

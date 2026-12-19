@@ -1646,7 +1646,7 @@ mod tests {
         assert!(parse_config_str(r#"{"backstop":{"gateway_ips":["127.0.0.1"]}}"#).is_err());
         assert!(parse_config_str(r#"{"backstop":{"gateway_ips":["198.51.100.1"]}}"#).is_ok());
         assert!(parse_config_str(r#"{"backstop":{"rule_prefix":"PicketEdge:"}}"#).is_err());
-        assert!(parse_config_str(r#"{"backstop":{"rule_prefix":"Picket:Profile:"}}"#).is_err());
+        assert!(parse_config_str(r#"{"backstop":{"rule_prefix":"Picket:Default:"}}"#).is_err());
         assert!(parse_config_str(r#"{"backstop":{"rule_prefix":"Picket:Allow:"}}"#).is_err());
         assert!(parse_config_str(r#"{"backstop":{"rule_prefix":"Picket"}}"#).is_err());
         assert!(parse_config_str(r#"{"backstop":{"wan_sla_name":"PicketEdge:SLA"}}"#).is_err());

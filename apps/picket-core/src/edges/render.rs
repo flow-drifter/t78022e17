@@ -680,6 +680,7 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
     cfg.cache = s.cache;
     cfg.firewall = picket_api::edge_config::FirewallConfig {
         ack_wait_ms: s.firewall.ack_wait_ms,
+        grace_s: settings.firewall.grace_s,
     };
     cfg.unifi = picket_api::edge_config::UnifiConfig {
         networks: state.unifi_networks.clone(),
@@ -1998,6 +1999,10 @@ mod tests {
             redirect: true,
             ipv6: Ipv6Dns::Redirect,
             destination: FwMode::Enforce,
+            add_entries: true,
+            granularity: picket_api::edge_config::FwGranularity::PerDevice,
+            on_full: picket_api::edge_config::OnFull::ReplyAnyway,
+            confirm_before_answer: false,
         };
         s.unifi_networks = vec![lan.clone()];
         let old = render(&m, "e-01", &s).unwrap();

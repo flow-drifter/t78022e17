@@ -16,6 +16,7 @@ import { providerView } from "../src/test/feed-core";
 import { feedBlocks, savedIntent } from "./lists";
 import { parseDuration } from "../src/lib/format";
 import { rangeOf } from "./window";
+import { rotateControllersForSecret } from "./unifi";
 import openapi from "../src/api/openapi.json";
 
 interface Answer {
@@ -120,6 +121,21 @@ export function getEvidencePerAlert(s: DemoState): number {
   const alerts = rawSettings?.alerts as Rec | undefined;
   const limit = alerts?.evidence_per_alert;
   return typeof limit === "number" && Number.isFinite(limit) && limit >= 2 ? Math.floor(limit) : 1000;
+}
+
+/** Effective `edge_dns` listener settings for `s` (ports + encrypted DNS hostname). */
+export function getEdgeDns(s: DemoState): { port: number | null; dot_port: number | null; doh_port: number | null; name: string | null } {
+  const st = states.get(s);
+  const rawSettings = st ? st.settings : (s.fixtures["/settings"] as { settings?: Rec } | undefined)?.settings;
+  const dns = rawSettings?.edge_dns as Rec | undefined;
+  const portOf = (v: unknown) => typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= 65535 ? v : null;
+  const name = typeof dns?.name === "string" && dns.name.trim() !== "" ? dns.name.trim() : null;
+  return {
+    port: portOf(dns?.port),
+    dot_port: portOf(dns?.dot_port),
+    doh_port: portOf(dns?.doh_port),
+    name,
+  };
 }
 
 function system(s: DemoState): SystemState {
@@ -635,8 +651,12 @@ export function withSystem(inner: Inner): Inner {
       if (method === "PUT") {
         if (!/^[a-z0-9_-]{1,64}$/.test(name)) return refuse(422, "invalid", "a secret's name is 1 to 64 of a-z, 0-9, - and _");
         if (typeof (body as { value?: unknown } | undefined)?.value !== "string" || (body as { value: string }).value === "") return refuse(422, "invalid", "a secret's value must not be empty");
-        if (at >= 0) st.secrets[at] = { name, has_value: true };
-        else st.secrets.push({ name, has_value: true });
+        if (at >= 0) {
+          st.secrets[at] = { name, has_value: true };
+        } else {
+          st.secrets.push({ name, has_value: true });
+        }
+        rotateControllersForSecret(s, name, now);
         return done;
       }
       if (method === "DELETE") {

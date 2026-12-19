@@ -335,7 +335,6 @@ pub struct Profile {
     pub ttl: TtlClamp,
     pub block_response: BlockResponse,
     pub response_checks: ResponseChecks,
-    pub firewall: ProfileFirewall,
     /// Which of the profile's queries core keeps as query records: what the query log, device
     /// views, traffic alerts, the DNSSEC audit, trials and alert evidence can see. Checks don't
     /// depend on it: lookups, and alerts for answers a provider marks bad, take the queries
@@ -372,7 +371,6 @@ impl Default for Profile {
             ttl: TtlClamp::default(),
             block_response: BlockResponse::default(),
             response_checks: ResponseChecks::default(),
-            firewall: ProfileFirewall::default(),
             query_log: QueryLog::default(),
             temporary_allows: TemporaryAllows::default(),
         }
@@ -530,32 +528,37 @@ pub enum OnFull {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
-pub struct ProfileFirewall {
+pub struct NetworkFirewall {
     pub add_entries: bool,
     pub granularity: FwGranularity,
     pub grace_s: u32,
     pub on_full: OnFull,
-    /// Where the edge's firewall decides what the client reaches (its interface is in
+    /// Where the edge's firewall decides what the client reaches (its network is in
     /// `enforce` and it isn't exempt), an answer carrying addresses leaves only once the helper
     /// has confirmed every firewall entry the answer needs, for at least as long as the client
     /// holds the answer; otherwise the client gets SERVFAIL, a full set included whatever
     /// `on_full` says. Off: the answer leaves after `firewall.ack_wait_ms`, confirmed or not.
     /// Needs `add_entries`. With it, an entry is held one second longer than the answer's TTL
-    /// and `grace_s`.
+    /// and global `firewall.grace_s`.
     pub confirm_before_answer: bool,
 }
 
-impl Default for ProfileFirewall {
+impl Default for NetworkFirewall {
     fn default() -> Self {
         Self {
             add_entries: true,
             granularity: FwGranularity::PerDevice,
-            grace_s: 120,
+            grace_s: DEFAULT_FIREWALL_GRACE_S,
             on_full: OnFull::ReplyAnyway,
             confirm_before_answer: false,
         }
     }
 }
+
+/// Default global DNS-expiry grace period (seconds) for destination firewall entries.
+pub const DEFAULT_FIREWALL_GRACE_S: u32 = 120;
+/// Maximum global DNS-expiry grace period (seconds) for destination firewall entries.
+pub const MAX_FIREWALL_GRACE_S: u32 = 86_400;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -570,10 +573,9 @@ pub enum QueryLog {
 #[serde(default)]
 pub struct TemporaryAllows {
     pub self_service: bool,
+    /// Maximum duration (1m–72h, or 0s to deny).
     pub max_duration: DurationStr,
     pub ips: bool,
-    pub max_active: u32,
-    pub rate_per_hour: u32,
 }
 
 impl Default for TemporaryAllows {
@@ -582,8 +584,6 @@ impl Default for TemporaryAllows {
             self_service: false,
             max_duration: DurationStr::hours(24),
             ips: false,
-            max_active: 50,
-            rate_per_hour: 20,
         }
     }
 }
@@ -1014,11 +1014,17 @@ pub use picket_helper_api::FwMode;
 #[serde(default)]
 pub struct FirewallConfig {
     pub ack_wait_ms: u32,
+    /// Global grace period (seconds, 0–86,400, default 120) added after DNS TTL expiry for
+    /// destination firewall entries across all networks.
+    pub grace_s: u32,
 }
 
 impl Default for FirewallConfig {
     fn default() -> Self {
-        Self { ack_wait_ms: 20 }
+        Self {
+            ack_wait_ms: 20,
+            grace_s: DEFAULT_FIREWALL_GRACE_S,
+        }
     }
 }
 
@@ -1273,7 +1279,8 @@ mod tests {
         assert_eq!(p.before_answer_budget_ms, 150);
         assert_eq!(p.block_response.ttl, 10);
         assert!(p.temporary_allows.self_service);
-        assert_eq!(p.temporary_allows.max_active, 50);
+        assert_eq!(p.temporary_allows.max_duration, DurationStr::hours(24));
+        assert!(p.temporary_allows.ips);
         assert_eq!(c.listeners[0].name, None);
         assert_eq!(c.listeners[1].name.as_deref(), Some("dns.home.arpa"));
         let lp = &c.lookup_providers["am-rt"];

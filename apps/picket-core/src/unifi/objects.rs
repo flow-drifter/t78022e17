@@ -1,5 +1,6 @@
 //! Picket's own client groups and device tags ([`ObjectRole`]): for every profile, on every edge's
-//! controller, a `Picket:Profile:<id>` and a `Picket:Allow:<id>` of both kinds.
+//! controller, a `Picket:Default:<id>` and a `Picket:Allow:<id>` of both kinds, plus
+//! `Picket:Default:none` (never `Picket:Allow:none`).
 //!
 //! - **The name is the mapping.** An object counts as a profile's exactly while it has the
 //!   profile's name, as the edge's snapshot shows it ([`granted`]). Nothing about it is stored, so
@@ -19,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
 use picket_api::unifi::{
-    Capabilities, ControllerWrite, Group, GroupKind, ObjectRole, SiteInventory, WriteOp,
+    Capabilities, ControllerWrite, Group, GroupKind, NONE_PROFILE, ObjectRole, SiteInventory, WriteOp,
 };
 
 use super::{Inputs, WRITE_TTL_S, store};
@@ -45,9 +46,12 @@ pub fn lists(inv: &SiteInventory) -> [(GroupKind, &[Group]); 2] {
     ]
 }
 
-/// The role and profile of `g` when it is named for a profile `model` has.
+/// The role and profile of `g` when it is named for a profile `model` has, or `Picket:Default:none`.
+/// `Picket:Allow:none` is never owned.
 pub fn owned<'a>(g: &'a Group, model: &Model) -> Option<(ObjectRole, &'a str)> {
-    ObjectRole::of(&g.name).filter(|(_, p)| model.profiles.contains_key(*p))
+    ObjectRole::of(&g.name).filter(|(role, p)| {
+        (*role == ObjectRole::Profile && *p == NONE_PROFILE) || model.profiles.contains_key(*p)
+    })
 }
 
 /// What a member's objects give it: the profiles of its Profile objects, and of its Allow ones.
@@ -133,6 +137,21 @@ pub fn plan(inv: &SiteInventory, caps: &Capabilities, model: &Model, deletions: 
                     }),
                 }
             }
+        }
+        // Reconcile the reserved `Picket:Default:none` object (never `Picket:Allow:none`).
+        let none_name = ObjectRole::Profile.object_name(NONE_PROFILE);
+        match named(list, &none_name).as_slice() {
+            [] => creates.push(WriteOp::CreateGroup {
+                kind,
+                name: none_name,
+            }),
+            [_] => {}
+            [keep, from, ..] => first.push(WriteOp::MergeGroups {
+                kind,
+                keep: keep.id.clone(),
+                from: from.id.clone(),
+                name: none_name,
+            }),
         }
     }
     first.append(&mut creates);

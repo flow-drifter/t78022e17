@@ -781,6 +781,13 @@ pub struct Outcome {
     /// `ExternalDns` (`:53, :853` IPv4+IPv6) policy verified and ordered cleanly. Used to gate
     /// omitting `:853/tcp` from `PICKET-DNS6` in `picket-edge-helper`.
     pub external_dot_armed: bool,
+    /// True iff every non-Gateway, non-External zone currently has its owned (non-released)
+    /// `GatewayDns` (`:53` IPv4+IPv6) policy verified and ordered cleanly.
+    pub gateway_dns_armed: bool,
+    /// True when this pass had to create, modify, or reorder any `GatewayDns` (`:53`) policy,
+    /// meaning uninterrupted gateway firewall protection cannot be claimed across a concurrent
+    /// redirect gap.
+    pub gateway_dns_repaired: bool,
     /// Whether the pass should be retried soon.
     pub retry: bool,
 }
@@ -953,10 +960,13 @@ struct ReconcileCtx<'a> {
     owned_by_pair: BTreeMap<(String, String), Vec<String>>,
     armed_ext_zones: BTreeSet<String>,
     ordered_ext_zones: BTreeSet<String>,
+    armed_gw_zones: BTreeSet<String>,
+    ordered_gw_zones: BTreeSet<String>,
     first_error: Option<ControllerError>,
     retry: bool,
     aborted: bool,
     wrote_any: bool,
+    gateway_dns_repaired: bool,
 }
 
 impl<'a> ReconcileCtx<'a> {
@@ -1067,6 +1077,9 @@ impl<'a> ReconcileCtx<'a> {
         match send_json(self.client, self.gate, Method::PUT, &path, Some(&body)).await {
             Ok(v) => {
                 self.wrote_any = true;
+                if want.kind == PolicyKind::GatewayDns {
+                    self.gateway_dns_repaired = true;
+                }
                 if let Ok(updated) = serde_json::from_value::<FirewallPolicy>(v)
                     && updated.id == id
                 {
@@ -1099,6 +1112,9 @@ impl<'a> ReconcileCtx<'a> {
             }
         };
         self.wrote_any = true;
+        if want.kind == PolicyKind::GatewayDns {
+            self.gateway_dns_repaired = true;
+        }
         match serde_json::from_value::<FirewallPolicy>(reply) {
             Ok(created) if is_object_id(&created.id) => {
                 let id = created.id.clone();
@@ -1151,6 +1167,8 @@ impl<'a> ReconcileCtx<'a> {
                     .push(id);
                 if want.kind == PolicyKind::ExternalDns {
                     self.armed_ext_zones.insert(want.src_zone_id.clone());
+                } else if want.kind == PolicyKind::GatewayDns {
+                    self.armed_gw_zones.insert(want.src_zone_id.clone());
                 }
             }
         }
@@ -1219,6 +1237,7 @@ impl<'a> ReconcileCtx<'a> {
         &mut self,
         src_zone: &str,
         dst_zone: &str,
+        gateway_id: &str,
         managed_ids: &[String],
     ) -> bool {
         let path = firewall_policy_ordering_path(self.integration_site_id, src_zone, dst_zone);
@@ -1263,16 +1282,47 @@ impl<'a> ReconcileCtx<'a> {
         match send_json(self.client, self.gate, Method::PUT, &path, Some(&body)).await {
             Ok(_) => {
                 self.wrote_any = true;
-                true
+                if dst_zone == gateway_id {
+                    self.gateway_dns_repaired = true;
+                }
             }
             Err(e) => {
                 self.record_error(e);
+                return false;
+            }
+        }
+        // Read back ordering independently: an accepted PUT alone does not prove active order.
+        let verify_reply = match self.client.call(Method::GET, &path, None, MAX_META_BYTES).await {
+            Ok(r) => r,
+            Err(e) => {
+                self.record_error(e);
+                return false;
+            }
+        };
+        let after: FirewallPolicyOrderingEnvelope = match decode(&path, &verify_reply) {
+            Ok(v) => v,
+            Err(e) => {
+                self.record_local_error(e);
+                return false;
+            }
+        };
+        match plan_ordering(&after.ordered_firewall_policy_ids, managed_ids, &policy_refs) {
+            Ok(None) => true,
+            Ok(Some(_)) => {
+                self.record_local_error(ControllerError::new(
+                    code::MISMATCH,
+                    "firewall policy ordering read-back did not reflect the requested order",
+                ));
+                false
+            }
+            Err(e) => {
+                self.record_local_error(e);
                 false
             }
         }
     }
 
-    async fn reconcile_policy_ordering(&mut self, external_id: &str) {
+    async fn reconcile_policy_ordering(&mut self, external_id: &str, gateway_id: &str) {
         let pairs: Vec<((String, String), Vec<String>)> = self
             .owned_by_pair
             .iter()
@@ -1283,11 +1333,15 @@ impl<'a> ReconcileCtx<'a> {
                 break;
             }
             if self
-                .reconcile_pair_ordering(&src_zone, &dst_zone, &managed_ids)
+                .reconcile_pair_ordering(&src_zone, &dst_zone, gateway_id, &managed_ids)
                 .await
-                && dst_zone == external_id
             {
-                self.ordered_ext_zones.insert(src_zone);
+                if dst_zone == external_id {
+                    self.ordered_ext_zones.insert(src_zone.clone());
+                }
+                if dst_zone == gateway_id {
+                    self.ordered_gw_zones.insert(src_zone);
+                }
             }
         }
     }
@@ -1373,10 +1427,13 @@ pub async fn reconcile(
         owned_by_pair: BTreeMap::new(),
         armed_ext_zones: BTreeSet::new(),
         ordered_ext_zones: BTreeSet::new(),
+        armed_gw_zones: BTreeSet::new(),
+        ordered_gw_zones: BTreeSet::new(),
         retry: dpi_error.is_some(),
         first_error: dpi_error,
         aborted: false,
         wrote_any: false,
+        gateway_dns_repaired: false,
     };
 
     ctx.reconcile_desired_policies(&desired).await;
@@ -1389,15 +1446,43 @@ pub async fn reconcile(
         ctx.sweep_obsolete_policies(&keep_keys).await;
     }
     if !ctx.aborted {
-        ctx.reconcile_policy_ordering(&site.external_id).await;
+        ctx.reconcile_policy_ordering(&site.external_id, &site.gateway_id)
+            .await;
     }
 
-    let live_policies = if ctx.wrote_any
-        && let Ok(Some(refreshed)) = list_firewall_policies(client, &site.integration_site_id).await
-    {
-        refreshed
+    let (live_policies, refreshed_ok) = if ctx.wrote_any {
+        match list_firewall_policies(client, &site.integration_site_id).await {
+            Ok(Some(refreshed)) => (refreshed, true),
+            Ok(None) => {
+                ctx.record_local_error(ControllerError::new(
+                    code::NOT_FOUND,
+                    "firewall policy list unavailable on post-write verification",
+                ));
+                (ctx.live_by_id.into_values().collect(), false)
+            }
+            Err(e) => {
+                ctx.record_error(e);
+                (ctx.live_by_id.into_values().collect(), false)
+            }
+        }
     } else {
-        ctx.live_by_id.into_values().collect()
+        (ctx.live_by_id.into_values().collect(), true)
+    };
+
+    let live_by_id: BTreeMap<&str, &FirewallPolicy> =
+        live_policies.iter().map(|p| (p.id.as_str(), p)).collect();
+    let policy_verified = |kind: PolicyKind, zone_id: &str| -> bool {
+        let Some(want) = desired
+            .iter()
+            .find(|d| d.kind == kind && d.src_zone_id == zone_id)
+        else {
+            return false;
+        };
+        ctx.tracked
+            .iter()
+            .find(|t| t.logical_key == want.logical_key && !t.released)
+            .and_then(|t| live_by_id.get(t.unifi_id.as_str()).map(|live| (t, *live)))
+            .is_some_and(|(t, live)| entry_is_owned(t, live) && policy_matches_desired(live, want))
     };
 
     out.live_names = live_policies
@@ -1415,13 +1500,24 @@ pub async fn reconcile(
         })
         .collect();
     out.untracked = find_untracked_resources(ManagedOwner::Edge, &[], &live_resources, &ctx.tracked);
-    out.tracked = ctx.tracked;
     out.external_dot_armed = !ctx.aborted
+        && refreshed_ok
         && !site.target_zones.is_empty()
-        && site
-            .target_zones
-            .iter()
-            .all(|z| ctx.armed_ext_zones.contains(&z.id) && ctx.ordered_ext_zones.contains(&z.id));
+        && site.target_zones.iter().all(|z| {
+            ctx.armed_ext_zones.contains(&z.id)
+                && ctx.ordered_ext_zones.contains(&z.id)
+                && policy_verified(PolicyKind::ExternalDns, &z.id)
+        });
+    out.gateway_dns_armed = !ctx.aborted
+        && refreshed_ok
+        && !site.target_zones.is_empty()
+        && site.target_zones.iter().all(|z| {
+            ctx.armed_gw_zones.contains(&z.id)
+                && ctx.ordered_gw_zones.contains(&z.id)
+                && policy_verified(PolicyKind::GatewayDns, &z.id)
+        });
+    out.tracked = ctx.tracked;
+    out.gateway_dns_repaired = ctx.gateway_dns_repaired;
     out.retry = ctx.retry;
     out.error = ctx.first_error;
     out

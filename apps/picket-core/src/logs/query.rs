@@ -1776,17 +1776,19 @@ fn device_clause(f: &DeviceFilter) -> (String, Vec<String>) {
     (clause, args)
 }
 
-/// The keys of the devices with a record in `hours` that names `profile`.
+/// The buckets of the devices with a record in `hours` that names `profile`: `(None, mac)` for
+/// MAC-identified devices and `(Some(edge_id), client_ip)` for address-keyed rows so overlapping
+/// private IPs across gateways stay distinct.
 fn keys_with_profile(
     store: &LogStore,
     hours: &[Timestamp],
     clause: &str,
     mut args: Vec<String>,
     profile: &str,
-) -> Result<HashSet<String>> {
+) -> Result<HashSet<(Option<String>, String)>> {
     args.push(profile.to_owned());
     let sql = format!(
-        "SELECT DISTINCT coalesce(device, client_ip) FROM events {clause} AND profile = ?{}",
+        "SELECT DISTINCT edge_id, coalesce(device, client_ip) FROM events {clause} AND profile = ?{}",
         args.len()
     );
     let mut keys = HashSet::new();
@@ -1796,10 +1798,12 @@ fn keys_with_profile(
         };
         let mut st = part.conn.prepare(&sql)?;
         let rows = st.query_map(rusqlite::params_from_iter(&args), |r| {
-            r.get::<_, Option<String>>(0)
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
         })?;
-        for key in rows {
-            keys.extend(key?);
+        for row in rows {
+            let (edge, Some(key)) = row? else { continue };
+            let bucket = (if is_mac(&key) { None } else { Some(edge) }, key);
+            keys.insert(bucket);
         }
     }
     Ok(keys)
@@ -1903,7 +1907,10 @@ pub fn devices(store: &LogStore, f: &DeviceFilter) -> Result<(Vec<Device>, bool)
         Some(p) => Some(keys_with_profile(store, &hours, &clause, args.clone(), p)?),
     };
     let mut complete = true;
-    let mut seen: HashMap<String, Seen> = HashMap::new();
+    // Key MAC-identified devices by MAC alone (`edge = None`), and address-keyed rows (`device IS
+    // NULL`) by `(Some(edge), client_ip)` so overlapping private IPs across different gateways
+    // stay distinct.
+    let mut seen: HashMap<(Option<String>, String), Seen> = HashMap::new();
     let mut hints = AddressMacs::default();
     for hour in hours.into_iter().rev() {
         let Some(p) = store.open(&hour, false)? else {
@@ -1926,20 +1933,24 @@ pub fn devices(store: &LogStore, f: &DeviceFilter) -> Result<(Vec<Device>, bool)
         })?;
         for row in rows {
             let (Some(key), s) = row? else { continue };
-            if with_profile.as_ref().is_some_and(|k| !k.contains(&key)) {
+            let bucket = (
+                if is_mac(&key) { None } else { Some(s.edge.clone()) },
+                key.clone(),
+            );
+            if with_profile.as_ref().is_some_and(|k| !k.contains(&bucket)) {
                 continue;
             }
             hints.note(&key, &s);
-            if !seen.contains_key(&key) && seen.len() >= MAX_DEVICES {
+            if !seen.contains_key(&bucket) && seen.len() >= MAX_DEVICES {
                 complete = false;
                 continue;
             }
-            seen.entry(key).or_default().add(s);
+            seen.entry(bucket).or_default().add(s);
         }
     }
     let mut items: Vec<Device> = seen
         .into_iter()
-        .map(|(key, s)| s.into_device(key, &hints))
+        .map(|((_, key), s)| s.into_device(key, &hints))
         .collect();
     if let Some(q) = f.q.as_deref().map(str::to_lowercase).filter(|q| !q.is_empty()) {
         items.retain(|d| {
@@ -1948,7 +1959,12 @@ pub fn devices(store: &LogStore, f: &DeviceFilter) -> Result<(Vec<Device>, bool)
                 || d.macs.iter().any(|m| m.contains(&q))
         });
     }
-    items.sort_by(|a, b| b.last_seen.cmp(&a.last_seen).then(a.key.cmp(&b.key)));
+    items.sort_by(|a, b| {
+        b.last_seen
+            .cmp(&a.last_seen)
+            .then(a.key.cmp(&b.key))
+            .then(a.edge.cmp(&b.edge))
+    });
     Ok((items, complete))
 }
 
@@ -3091,5 +3107,49 @@ mod totals_tests {
         )
         .unwrap();
         assert_eq!(t.total, 1);
+    }
+
+    #[test]
+    fn devices_isolates_overlapping_source_ips_across_edges() {
+        let d = tempfile::tempdir().unwrap();
+        let store = LogStore::new(d.path());
+        let now = hour_start(&Timestamp::now());
+        let p = store.open(&now, true).unwrap().unwrap();
+        let t1 = crate::util::ts(&(now + SignedDuration::from_mins(1)));
+        let t2 = crate::util::ts(&(now + SignedDuration::from_mins(2)));
+        // Same private IPv4 on two different gateways with different profiles must stay distinct.
+        p.conn
+            .execute(
+                "INSERT INTO events(edge_id, boot, seq, ts, client_ip, profile, qname, decision)
+                 VALUES ('edge-a', 'b1', 1, ?1, '192.168.1.50', 'kids', 'a.example', 'allow'),
+                        ('edge-b', 'b1', 1, ?2, '192.168.1.50', 'default', 'b.example', 'block')",
+                params![t1, t2],
+            )
+            .unwrap();
+        let (all, complete) = devices(&store, &DeviceFilter::default()).unwrap();
+        assert!(complete);
+        assert_eq!(
+            all.len(),
+            2,
+            "overlapping IPs on distinct edges must not merge: {all:?}"
+        );
+        assert_eq!(all[0].edge.as_deref(), Some("edge-b"));
+        assert_eq!(all[0].queries, 1);
+        assert_eq!(all[0].blocked, 1);
+        assert_eq!(all[1].edge.as_deref(), Some("edge-a"));
+        assert_eq!(all[1].queries, 1);
+        assert_eq!(all[1].blocked, 0);
+
+        // Filtering by profile only returns the gateway whose IP used that profile.
+        let (kids, _) = devices(
+            &store,
+            &DeviceFilter {
+                profile: Some("kids".into()),
+                ..DeviceFilter::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(kids.len(), 1, "profile filter must stay edge-isolated: {kids:?}");
+        assert_eq!(kids[0].edge.as_deref(), Some("edge-a"));
     }
 }

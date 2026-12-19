@@ -92,25 +92,26 @@ until the active configuration and the secret refer to the same key revision.
 ## Picket's groups and tags
 
 Within a few minutes of a connection, Picket creates four objects for each profile on the
-controller: a client group and a device tag named `Picket:Profile:` and the profile's ID, and one of
-each named `Picket:Allow:` and the ID. `Profile` gives its members the profile. `Allow` lets them ask
+controller: a client group and a device tag named `Picket:Default:` and the profile's ID, and one of
+each named `Picket:Allow:` and the ID. `Default` gives its members the profile as their default
+(and `Picket:Default:none` refuses default DNS while keeping named access intact). `Allow` lets them ask
 for it by name over DoH or DoT besides (using the profile's editable DNS name, which starts equal to
 its ID; changing the DNS name does not rename these UniFi objects). Change them on a client's or
 UniFi device's page in Picket, or add and remove members in UniFi.
 
 Leave the names as they are. Picket reads the profile from the name, so renaming
-`Picket:Profile:kids` takes that profile from its members, and Picket creates a new, empty group.
+`Picket:Default:kids` takes that profile from its members, and Picket creates a new, empty group.
 If there are two with exactly the same name, Picket keeps the one with the lowest ID, moves the
 other's members into it and deletes the other, whoever made them. Before you use one in a UniFi
 firewall or traffic rule, check that it has no duplicate: a rule can be left naming a group that is
 gone.
 
 Saving a client's or device's profiles in Picket puts it in exactly those groups or tags, and takes
-it out of every other one whose name starts with `Picket:Profile:` or `Picket:Allow:`. Its other
+it out of every other one whose name starts with `Picket:Default:` or `Picket:Allow:`. Its other
 groups and tags stay.
 
 A group or tag with one of these prefixes and anything else after it, such as
-`Picket:Profile:Kids` with a capital, raises the alert **UniFi group or tag needs attention**.
+`Picket:Default:Kids` with a capital, raises the alert **UniFi group or tag needs attention**.
 Picket does not use, merge or delete it. Rename or delete it in UniFi.
 
 Deleting a profile in Picket deletes its groups and tags on every edge's controller, even if they

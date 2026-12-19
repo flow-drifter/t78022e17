@@ -32,37 +32,52 @@ fn map_err(e: anyhow::Error) -> ApiError {
 }
 
 /// The MAC of the device a filter names by its controller's ID; the log names devices by MAC.
-async fn filter_mac(s: &SharedState, field: &str, id: &str) -> ApiResult<String> {
-    crate::unifi::known_devices(s)
-        .await?
-        .mac(id)
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            ApiError::bad_request(format!(
-                "{field}: no edge's UniFi controller lists a device with this ID"
-            ))
-        })
+async fn filter_mac(s: &SharedState, field: &str, edge: Option<&str>, id: &str) -> ApiResult<String> {
+    let edge = edge.filter(|e| !e.is_empty() && *e != "all");
+    match crate::unifi::known_devices(s).await?.mac_for(edge, id) {
+        Ok(Some(mac)) => Ok(mac.to_owned()),
+        Ok(None) => Err(ApiError::bad_request(format!(
+            "{field}: no edge's UniFi controller lists a device with this ID"
+        ))),
+        Err(crate::unifi::AmbiguousDevice) => Err(ApiError::bad_request(format!(
+            "{field}: multiple gateways list a device with this ID; specify edge"
+        ))),
+    }
 }
 
 /// [`filter_mac`] of an optional filter.
-pub(crate) async fn device_filter(s: &SharedState, id: Option<String>) -> ApiResult<Option<String>> {
-    device_filter_named(s, "device", id).await
+pub(crate) async fn device_filter(
+    s: &SharedState,
+    edge: Option<&str>,
+    id: Option<String>,
+) -> ApiResult<Option<String>> {
+    device_filter_named(s, "device", edge, id).await
 }
 
-async fn device_filter_named(s: &SharedState, field: &str, id: Option<String>) -> ApiResult<Option<String>> {
+async fn device_filter_named(
+    s: &SharedState,
+    field: &str,
+    edge: Option<&str>,
+    id: Option<String>,
+) -> ApiResult<Option<String>> {
     match id.filter(|id| !id.is_empty()) {
-        Some(id) => Ok(Some(filter_mac(s, field, &id).await?)),
+        Some(id) => Ok(Some(filter_mac(s, field, edge, &id).await?)),
         None => Ok(None),
     }
 }
 
 /// The MAC of the device a path names by its controller's ID.
-async fn device_at(s: &SharedState, id: &str) -> ApiResult<String> {
-    crate::unifi::known_devices(s)
-        .await?
-        .mac(id)
-        .map(str::to_owned)
-        .ok_or_else(|| ApiError::not_found("no edge's UniFi controller lists a device with this ID"))
+async fn device_at(s: &SharedState, edge: Option<&str>, id: &str) -> ApiResult<String> {
+    let edge = edge.filter(|e| !e.is_empty() && *e != "all");
+    match crate::unifi::known_devices(s).await?.mac_for(edge, id) {
+        Ok(Some(mac)) => Ok(mac.to_owned()),
+        Ok(None) => Err(ApiError::not_found(
+            "no edge's UniFi controller lists a device with this ID",
+        )),
+        Err(crate::unifi::AmbiguousDevice) => Err(ApiError::bad_request(
+            "device: multiple gateways list a device with this ID; specify edge",
+        )),
+    }
 }
 
 /// The window or range and the edge of a chart-like call (A-1), with the range it reads: a
@@ -111,8 +126,10 @@ async fn resolve_device_filters(s: &SharedState, q: &mut query::LogQuery) -> Api
             "send either device or exclude_device, not both",
         ));
     }
-    q.device = device_filter(s, q.device.take()).await?;
-    q.exclude_device = device_filter_named(s, "exclude_device", q.exclude_device.take()).await?;
+    let edge = q.edge.clone();
+    q.device = device_filter(s, edge.as_deref(), q.device.take()).await?;
+    q.exclude_device =
+        device_filter_named(s, "exclude_device", edge.as_deref(), q.exclude_device.take()).await?;
     Ok(())
 }
 
@@ -308,7 +325,7 @@ async fn device(
     ApiPath(id): ApiPath<String>,
     ApiQuery(q): ApiQuery<OneDeviceQuery>,
 ) -> ApiResult<Json<query::Device>> {
-    let mac = device_at(&s, &id).await?;
+    let mac = device_at(&s, q.edge.as_deref(), &id).await?;
     let store = s.logs.writer().store().clone();
     let mut device =
         tokio::task::spawn_blocking(move || query::device(&store, &mac, q.edge.filter(|e| e != "all")))
@@ -337,7 +354,7 @@ async fn device_protection(
     ApiPath(id): ApiPath<String>,
     ApiQuery(q): ApiQuery<ProtectionQuery>,
 ) -> ApiResult<Json<super::protection::Protection>> {
-    let mac = device_at(&s, &id).await?;
+    let mac = device_at(&s, q.edge.as_deref(), &id).await?;
     let (sc, used) = scope(&s, q.window.as_deref(), &q.range, q.edge.as_deref())?;
     let store = s.logs.writer().store().clone();
     let m = mac.clone();
@@ -414,7 +431,7 @@ async fn summary(
         q.device.filter(|d| !d.is_empty()),
         q.profile.filter(|p| !p.is_empty()),
     ) {
-        (Some(d), None) => Subject::Device(filter_mac(&s, "device", &d).await?),
+        (Some(d), None) => Subject::Device(filter_mac(&s, "device", q.edge.as_deref(), &d).await?),
         (None, Some(p)) if p.len() <= 128 => Subject::Profile(p),
         _ => return Err(ApiError::bad_request("name one device or one profile")),
     };
@@ -482,7 +499,7 @@ async fn trial_results(
     if q.profile.is_empty() || q.profile.len() > 128 || q.bundle.is_empty() || q.bundle.len() > 128 {
         return Err(ApiError::bad_request("profile and bundle: ids"));
     }
-    let device = device_filter(&s, q.device.clone()).await?;
+    let device = device_filter(&s, q.edge.as_deref(), q.device.clone()).await?;
     let (sc, used) = scope(&s, q.window.as_deref(), &q.range, q.edge.as_deref())?;
     let log = s
         .config

@@ -752,6 +752,10 @@ mod tests {
             redirect,
             ipv6,
             destination,
+            add_entries: true,
+            granularity: picket_api::edge_config::FwGranularity::PerDevice,
+            on_full: picket_api::edge_config::OnFull::ReplyAnyway,
+            confirm_before_answer: false,
         }
     }
 
@@ -1116,6 +1120,7 @@ mod tests {
                 network: "n20".into(),
                 family: Family::Ipv4,
                 rule_id: Some("r-gone".into()),
+                target: None,
                 state: RuleState::Removed,
                 remove: false,
                 error: None,
@@ -1139,6 +1144,7 @@ mod tests {
                 network: "n20".into(),
                 family: Family::Ipv4,
                 rule_id: None,
+                target: None,
                 state: RuleState::Creating,
                 remove: false,
                 error: None,

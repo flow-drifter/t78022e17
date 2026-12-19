@@ -33,8 +33,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use picket_api::unifi::{
-    ControllerError, ControllerWrite, Group, GroupKind, MAX_GROUP_MEMBERS, MAX_TEXT, ObjectRole, WriteOp,
-    access_names, gives_access, is_mac, is_object_id,
+    ControllerError, ControllerWrite, Group, GroupKind, MAX_GROUP_MEMBERS, MAX_TEXT, NONE_PROFILE,
+    ObjectRole, WriteOp, access_names, gives_access, is_mac, is_object_id,
 };
 
 use picket_unifi::api::{CLIENTS, Legacy, Meta, delete_tag_path, group_path, groups_path, legacy, tags_path};
@@ -42,10 +42,12 @@ use picket_unifi::api::{CLIENTS, Legacy, Meta, delete_tag_path, group_path, grou
 use super::client::{ControllerClient, MAX_SMALL, code, decode, error};
 use super::read::{MAX_LIST_BYTES, MAX_META_BYTES, clean, mac};
 
-/// Whether `name` is one Picket gives a group or tag.
+/// Whether `name` is one Picket gives a group or tag (`Picket:Default:<id>`, `Picket:Default:none`,
+/// or `Picket:Allow:<id>` — never `Picket:Allow:none`).
 fn ours(name: &str) -> bool {
-    ObjectRole::of(name).is_some_and(|(_, profile)| !profile.is_empty())
-        && name.len() <= MAX_TEXT
+    ObjectRole::of(name).is_some_and(|(role, profile)| {
+        !profile.is_empty() && !(role == ObjectRole::Allow && profile == NONE_PROFILE)
+    }) && name.len() <= MAX_TEXT
         && !name.chars().any(char::is_control)
 }
 
@@ -786,7 +788,7 @@ mod tests {
     /// one would drop every member it failed to show. Nor does it verify anything.
     #[test]
     fn changes_need_the_whole_member_list() {
-        let name = "Picket:Profile:kids";
+        let name = "Picket:Default:kids";
         for g in [
             json!({"id": "g1", "name": name}),
             json!({"id": "g1", "name": name, "members": null}),

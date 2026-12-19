@@ -232,6 +232,33 @@ async fn session(
                 match msg {
                     Some(Ok(Message::Text(text))) => match serde_json::from_str::<SessionMessage>(&text) {
                         Ok(SessionMessage::Changed(_)) => edge.fetch_now.notify_one(),
+                        Ok(SessionMessage::AckNatRepairs(acks)) if !acks.is_empty() => {
+                            if let Err(e) = edge
+                                .state
+                                .update_async(move |s| {
+                                    for ack in &acks {
+                                        if s.unifi_nat_repairs.get(&ack.key).is_some_and(|r| {
+                                            r.fully_verified && r.detected_at == ack.detected_at
+                                        }) {
+                                            s.unifi_nat_repairs.remove(&ack.key);
+                                        }
+                                        if let Some(res) = s.applied.controller_nat.get_mut(&ack.key)
+                                            && res.repaired.as_ref().is_some_and(|r| {
+                                                r.fully_verified && r.detected_at == ack.detected_at
+                                            })
+                                        {
+                                            res.repaired = None;
+                                        }
+                                    }
+                                })
+                                .await
+                            {
+                                tracing::warn!(
+                                    error = %crate::diag::cap(e),
+                                    "failed to clear acknowledged UniFi NAT repairs"
+                                );
+                            }
+                        }
                         Ok(SessionMessage::DiagRequest(req)) => {
                             if let Some(busy) = read_diag(edge, req, diag_tx.clone()) {
                                 send(&mut sink, &SessionMessage::DiagReply(Box::new(busy)), t.write).await?;

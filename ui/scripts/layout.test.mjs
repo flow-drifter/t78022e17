@@ -54,6 +54,7 @@ const LIVE_CONNECTED_PAGES = new Set([
   "alerts",
   "clients",
   "unifi",
+  "networks",
   "profiles",
   "bundles",
   "upstreams",
@@ -421,6 +422,38 @@ async function installLiveCoreStub(page, { startSignedIn = false } = {}) {
         bundles: [],
       });
     }
+    if (apiPath === "/edges/gw-1/resolved" && req.method() === "GET") {
+      return json(200, {
+        stored: { id: "gw-1", name: "Workshop Gateway", key: "SHA256:test" },
+        effective: { id: "gw-1", name: "Workshop Gateway", key: "SHA256:test", auto_update: true, firewall: { ack_wait_ms: 20 } },
+        inherited: { auto_update: true, firewall: { ack_wait_ms: 20 } },
+        revision: "rev-gw-1",
+      });
+    }
+    if (
+      (apiPath === "/edges/pending" ||
+        apiPath === "/temp-allows" ||
+        apiPath === "/allow-grants") &&
+      req.method() === "GET"
+    ) {
+      return json(200, { items: [], next_cursor: null });
+    }
+    if (
+      (apiPath === "/unifi/devices" ||
+        apiPath === "/unifi/networks" ||
+        apiPath === "/unifi/clients" ||
+        apiPath === "/unifi/bindings" ||
+        apiPath === "/unifi/network-policies" ||
+        apiPath === "/unifi/profile-usage" ||
+        apiPath === "/unifi/controllers" ||
+        apiPath === "/unifi/writes") &&
+      req.method() === "GET"
+    ) {
+      return json(200, []);
+    }
+    if (apiPath === "/unifi/status" && req.method() === "GET") {
+      return json(200, { edges: [] });
+    }
     if (apiPath === "/bundles" && req.method() === "GET") {
       return json(200, {
         items: [{ id: "core-block", name: "Core Blocklist", purpose: "block", feeds: [] }],
@@ -443,15 +476,9 @@ async function installLiveCoreStub(page, { startSignedIn = false } = {}) {
       });
     }
     if (apiPath === "/profiles" && req.method() === "GET") {
-      return json(200, { items: [{ id: "default", name: "Default" }] });
+      return json(200, { items: [{ id: "default", name: "Default" }], next_cursor: null });
     }
-    if (
-      (apiPath === "/queues" ||
-        apiPath === "/alert-kinds" ||
-        apiPath === "/unifi/clients" ||
-        apiPath === "/unifi/devices") &&
-      req.method() === "GET"
-    ) {
+    if ((apiPath === "/queues" || apiPath === "/alert-kinds") && req.method() === "GET") {
       return json(200, []);
     }
     if (apiPath === "/jobs" && req.method() === "GET") {
@@ -709,6 +736,7 @@ test("live ui/dist verifies route parity across all 26 routes, prototype safety,
       ["/alerts", "Alerts"],
       ["/clients", "Client Devices"],
       ["/unifi", "UniFi Devices"],
+      ["/networks", "Networks"],
       ["/profiles", "Profiles"],
       ["/upstreams", "Upstreams"],
       ["/groups", "Upstream groups"],

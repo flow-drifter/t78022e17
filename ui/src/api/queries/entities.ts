@@ -24,6 +24,15 @@ export function useEntity<K extends EntityKind>(kind: K, id: string | undefined)
   });
 }
 
+export function useProfileResolved(id: string | undefined) {
+  return useQuery({
+    queryKey: ["config", "profiles", "resolved", id ?? ""] as const,
+    queryFn: ({ signal }) =>
+      unwrap(client.GET("/api/ui/v1/profiles/{id}/resolved", { params: { path: { id: id ?? "" } }, signal })),
+    enabled: !!id,
+  });
+}
+
 // Most entities have no server-side version check, so every write to one goes through
 // one queue per entity (`serialised`): the read-modify-write actions (Add to bundle…, Enforce,
 // Disable, …), form saves, creates and deletes alike. Each action reads the entity fresh inside

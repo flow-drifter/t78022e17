@@ -16,7 +16,8 @@ import type { ConnectionState } from "@/api/events";
 import { useAllAlerts, useOpenAlerts } from "@/api/queries/alerts";
 import { useEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
-import type { Alert, BundleDef, EdgeView, LookupProviderDef, ProfileDef } from "@/api/types";
+import { useUnifiNetworks } from "@/api/queries/unifi";
+import type { Alert, BundleDef, EdgeView, LookupProviderDef, NetworkView, ProfileDef } from "@/api/types";
 import { escapeControl } from "@/lib/text";
 import { hasDraft, useDiscardPrompt } from "../../console/drafts";
 import { icons } from "../../console/icons";
@@ -38,25 +39,16 @@ import {
 import { ConsoleShell, SignedOutFrame } from "../../console/shell";
 import { LiveAdministration } from "./administration";
 import { LiveAlertInspector, LiveAlertsPage } from "./alerts";
-import {
-  LiveClientInspector,
-  LiveClientsPage,
-  LiveProfileInspector,
-  LiveProfilesPage,
-} from "./devices-profiles";
+import { LiveClientInspector, LiveClientsPage } from "./clients";
 import { LiveDiagnosticsPage } from "./diagnostics";
+import { LiveUnifiInspector, LiveUnifiPage } from "./edges";
 import { LiveLookupInspector, LiveLookupsPage } from "./lookups";
+import { encodeNetworkKey, LiveNetworkInspector, LiveNetworksPage } from "./networks";
 import { LiveOverview } from "./overview";
+import { LiveProfileInspector, LiveProfilesPage } from "./profiles";
 import { LiveProvider, useLiveSession } from "./provider";
 import { LiveProxiesPage, LiveProxyInspector } from "./proxies";
-import {
-  LiveBundleInspector,
-  LiveBundlesPage,
-  LiveEdgeInspector,
-  LiveEdgesPage,
-  NotFoundPage,
-  UnavailablePage,
-} from "./resources";
+import { LiveBundleInspector, LiveBundlesPage, NotFoundPage, UnavailablePage } from "./resources";
 import { LiveSettingsPage } from "./settings";
 import {
   FirstRunSetup,
@@ -173,10 +165,28 @@ function collectNamedFinderResults(
   return capFinderGroup(page, matches, term);
 }
 
+function collectNetworkFinderResults(networks: NetworkView[] | undefined, needle: string, term: string): FinderResult[] {
+  const matches: FinderResult[] = [];
+  for (const n of networks ?? []) {
+    const id = n.id ?? "";
+    const name = n.name || id;
+    if (id && (name.toLowerCase().includes(needle) || id.toLowerCase().includes(needle))) {
+      matches.push({
+        page: "networks",
+        id: encodeNetworkKey(n.edge, id),
+        name: escapeControl(name),
+        detail: "Network",
+      });
+    }
+  }
+  return capFinderGroup("networks", matches, term);
+}
+
 type FinderInputs = {
   term: string;
   edges: EdgeView[] | undefined;
   profiles: ProfileDef[] | undefined;
+  networks: NetworkView[] | undefined;
   bundles: BundleDef[] | undefined;
   upstreams: { id?: string; name?: string }[] | undefined;
   groups: { id?: string; name?: string }[] | undefined;
@@ -189,6 +199,7 @@ function buildFinderResults({
   term,
   edges,
   profiles,
+  networks,
   bundles,
   upstreams,
   groups,
@@ -210,6 +221,7 @@ function buildFinderResults({
     pageHits,
     collectEdgeFinderResults(edges, needle, trimmed),
     collectNamedFinderResults(profiles, "profiles", "Profile", needle, trimmed),
+    collectNetworkFinderResults(networks, needle, trimmed),
     collectBundleFinderResults(bundles, needle, trimmed),
     collectNamedFinderResults(upstreams, "upstreams", "Upstream", needle, trimmed),
     collectNamedFinderResults(groups, "groups", "Upstream group", needle, trimmed),
@@ -275,19 +287,21 @@ function LiveFinder({ go, close }: Readonly<{ go: Go; close: () => void }>) {
   const openAlertsQuery = useOpenAlerts();
   const edgesQuery = useEdges();
   const profilesQuery = useEntities("profiles");
+  const networksQuery = useUnifiNetworks();
   const bundlesQuery = useEntities("bundles");
   const upstreamsQuery = useEntities("upstreams");
   const groupsQuery = useEntities("upstream-groups");
   const proxiesQuery = useEntities("proxies");
   const lookupsQuery = useEntities("lookup-providers");
-
   const alerts = alertsQuery.data ?? openAlertsQuery.data;
+
   const results = useMemo(
     () =>
       buildFinderResults({
         term,
         edges: edgesQuery.data,
         profiles: profilesQuery.data,
+        networks: networksQuery.data,
         bundles: bundlesQuery.data,
         upstreams: upstreamsQuery.data,
         groups: groupsQuery.data,
@@ -299,6 +313,7 @@ function LiveFinder({ go, close }: Readonly<{ go: Go; close: () => void }>) {
       term,
       edgesQuery.data,
       profilesQuery.data,
+      networksQuery.data,
       bundlesQuery.data,
       upstreamsQuery.data,
       groupsQuery.data,
@@ -487,44 +502,61 @@ function LiveInspectorContent({
   go: Go;
   dismiss: () => void;
 }) {
-  if (page === "alerts") {
-    return <LiveAlertInspector key={id} alertId={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
+  switch (page) {
+    case "alerts":
+      return <LiveAlertInspector key={id} alertId={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
+    case "unifi":
+      return (
+        <LiveUnifiInspector
+          key={id}
+          id={id}
+          tab={tab}
+          setTab={setTab}
+          range={range}
+          onRangeChange={onRangeChange}
+          go={go}
+          dismiss={dismiss}
+        />
+      );
+    case "networks":
+      return <LiveNetworkInspector key={id} networkKey={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
+    case "clients":
+      return (
+        <LiveClientInspector
+          key={id}
+          clientKey={id}
+          tab={tab}
+          setTab={setTab}
+          range={range}
+          onRangeChange={onRangeChange}
+          go={go}
+          dismiss={dismiss}
+        />
+      );
+    case "profiles":
+      return (
+        <LiveProfileInspector
+          key={id}
+          profileId={id}
+          tab={tab}
+          setTab={setTab}
+          range={range}
+          onRangeChange={onRangeChange}
+          go={go}
+          dismiss={dismiss}
+        />
+      );
+    case "bundles":
+      return <LiveBundleInspector key={id} bundleId={id} dismiss={dismiss} />;
+    case "upstreams":
+      return <LiveUpstreamInspector key={id} upstreamId={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
+    case "groups":
+      return <LiveUpstreamGroupInspector key={id} groupId={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
+    case "proxies":
+      return <LiveProxyInspector key={id} proxyId={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
+    default:
+      return <LiveLookupInspector key={id} providerId={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
   }
-  if (page === "unifi") {
-    return (
-      <LiveEdgeInspector
-        key={id}
-        edgeId={id}
-        tab={tab}
-        setTab={setTab}
-        range={range}
-        onRangeChange={onRangeChange}
-        go={go}
-        dismiss={dismiss}
-      />
-    );
-  }
-  if (page === "clients") {
-    return <LiveClientInspector key={id} clientId={id} range={range} onRangeChange={onRangeChange} dismiss={dismiss} />;
-  }
-  if (page === "profiles") {
-    return (
-      <LiveProfileInspector key={id} profileId={id} range={range} onRangeChange={onRangeChange} dismiss={dismiss} />
-    );
-  }
-  if (page === "bundles") {
-    return <LiveBundleInspector key={id} bundleId={id} dismiss={dismiss} />;
-  }
-  if (page === "upstreams") {
-    return <LiveUpstreamInspector key={id} upstreamId={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
-  }
-  if (page === "groups") {
-    return <LiveUpstreamGroupInspector key={id} groupId={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
-  }
-  if (page === "proxies") {
-    return <LiveProxyInspector key={id} proxyId={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
-  }
-  return <LiveLookupInspector key={id} providerId={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
 }
 
 function LivePageContent({
@@ -546,131 +578,142 @@ function LivePageContent({
 }>) {
   const { page, id, search, filters, notFound } = route;
   if (notFound) return <NotFoundPage path={notFound} go={go} />;
-  if (page === "overview") return <LiveOverview go={go} range={range} onRangeChange={onRangeChange} />;
-  if (page === "health") return <LiveSystemStatus range={range} onRangeChange={onRangeChange} go={go} />;
-  if (page === "admin") return <LiveAdministration />;
-  if (page === "settings") return <LiveSettingsPage go={go} />;
-  if (page === "alerts") {
-    return (
-      <LiveAlertsPage
-        selectedId={id}
-        rowLink={rowLink("alerts")}
-        selectRow={selectRow("alerts")}
-        search={search}
-        filters={filters}
-        onRouteChange={updateRoute}
-      />
-    );
+  const onSearchChange = (next: string) => updateRoute({ search: next });
+
+  switch (page) {
+    case "overview":
+      return <LiveOverview go={go} range={range} onRangeChange={onRangeChange} />;
+    case "health":
+      return <LiveSystemStatus range={range} onRangeChange={onRangeChange} go={go} />;
+    case "admin":
+      return <LiveAdministration />;
+    case "settings":
+      return <LiveSettingsPage go={go} />;
+    case "alerts":
+      return (
+        <LiveAlertsPage
+          selectedId={id}
+          rowLink={rowLink("alerts")}
+          selectRow={selectRow("alerts")}
+          search={search}
+          filters={filters}
+          onRouteChange={updateRoute}
+        />
+      );
+    case "diagnostics":
+      return (
+        <LiveDiagnosticsPage
+          key={id ?? "core"}
+          source={id ?? "core"}
+          search={search}
+          filters={filters}
+          onRouteChange={updateRoute}
+          go={go}
+        />
+      );
+    case "unifi":
+      return (
+        <LiveUnifiPage
+          selectedId={id}
+          rowLink={rowLink("unifi")}
+          selectRow={selectRow("unifi")}
+          search={search}
+          onSearchChange={onSearchChange}
+          go={go}
+        />
+      );
+    case "networks":
+      return (
+        <LiveNetworksPage
+          selectedId={id}
+          rowLink={rowLink("networks")}
+          selectRow={selectRow("networks")}
+          search={search}
+          onSearchChange={onSearchChange}
+        />
+      );
+    case "clients":
+      return (
+        <LiveClientsPage
+          selectedId={id}
+          rowLink={rowLink("clients")}
+          selectRow={selectRow("clients")}
+          search={search}
+          onSearchChange={onSearchChange}
+          range={range}
+          onRangeChange={onRangeChange}
+        />
+      );
+    case "profiles":
+      return (
+        <LiveProfilesPage
+          selectedId={id}
+          rowLink={rowLink("profiles")}
+          selectRow={selectRow("profiles")}
+          search={search}
+          onSearchChange={onSearchChange}
+          range={range}
+          onRangeChange={onRangeChange}
+          go={go}
+        />
+      );
+    case "bundles":
+      return (
+        <LiveBundlesPage
+          selectedId={id}
+          rowLink={rowLink("bundles")}
+          selectRow={selectRow("bundles")}
+          search={search}
+          onSearchChange={onSearchChange}
+        />
+      );
+    case "upstreams":
+      return (
+        <LiveUpstreamsPage
+          selectedId={id}
+          rowLink={rowLink("upstreams")}
+          selectRow={selectRow("upstreams")}
+          search={search}
+          onSearchChange={onSearchChange}
+          go={go}
+        />
+      );
+    case "groups":
+      return (
+        <LiveUpstreamGroupsPage
+          selectedId={id}
+          rowLink={rowLink("groups")}
+          selectRow={selectRow("groups")}
+          search={search}
+          onSearchChange={onSearchChange}
+          go={go}
+        />
+      );
+    case "proxies":
+      return (
+        <LiveProxiesPage
+          selectedId={id}
+          rowLink={rowLink("proxies")}
+          selectRow={selectRow("proxies")}
+          search={search}
+          onSearchChange={onSearchChange}
+          go={go}
+        />
+      );
+    case "lookups":
+      return (
+        <LiveLookupsPage
+          selectedId={id}
+          rowLink={rowLink("lookups")}
+          selectRow={selectRow("lookups")}
+          search={search}
+          onSearchChange={onSearchChange}
+          go={go}
+        />
+      );
+    default:
+      return <UnavailablePage page={page} go={go} />;
   }
-  if (page === "diagnostics") {
-    return (
-      <LiveDiagnosticsPage
-        key={id ?? "core"}
-        source={id ?? "core"}
-        search={search}
-        filters={filters}
-        onRouteChange={updateRoute}
-        go={go}
-      />
-    );
-  }
-  if (page === "unifi") {
-    return (
-      <LiveEdgesPage
-        selectedId={id}
-        rowLink={rowLink("unifi")}
-        selectRow={selectRow("unifi")}
-        search={search}
-        onSearchChange={(next) => updateRoute({ search: next })}
-      />
-    );
-  }
-  if (page === "bundles") {
-    return (
-      <LiveBundlesPage
-        selectedId={id}
-        rowLink={rowLink("bundles")}
-        selectRow={selectRow("bundles")}
-        search={search}
-        onSearchChange={(next) => updateRoute({ search: next })}
-      />
-    );
-  }
-  if (page === "upstreams") {
-    return (
-      <LiveUpstreamsPage
-        selectedId={id}
-        rowLink={rowLink("upstreams")}
-        selectRow={selectRow("upstreams")}
-        search={search}
-        onSearchChange={(next) => updateRoute({ search: next })}
-        go={go}
-      />
-    );
-  }
-  if (page === "groups") {
-    return (
-      <LiveUpstreamGroupsPage
-        selectedId={id}
-        rowLink={rowLink("groups")}
-        selectRow={selectRow("groups")}
-        search={search}
-        onSearchChange={(next) => updateRoute({ search: next })}
-        go={go}
-      />
-    );
-  }
-  if (page === "proxies") {
-    return (
-      <LiveProxiesPage
-        selectedId={id}
-        rowLink={rowLink("proxies")}
-        selectRow={selectRow("proxies")}
-        search={search}
-        onSearchChange={(next) => updateRoute({ search: next })}
-        go={go}
-      />
-    );
-  }
-  if (page === "lookups") {
-    return (
-      <LiveLookupsPage
-        selectedId={id}
-        rowLink={rowLink("lookups")}
-        selectRow={selectRow("lookups")}
-        search={search}
-        onSearchChange={(next) => updateRoute({ search: next })}
-        go={go}
-      />
-    );
-  }
-  if (page === "clients") {
-    return (
-      <LiveClientsPage
-        selectedId={id}
-        rowLink={rowLink("clients")}
-        selectRow={selectRow("clients")}
-        search={search}
-        onSearchChange={(next) => updateRoute({ search: next })}
-        range={range}
-        onRangeChange={onRangeChange}
-      />
-    );
-  }
-  if (page === "profiles") {
-    return (
-      <LiveProfilesPage
-        selectedId={id}
-        rowLink={rowLink("profiles")}
-        selectRow={selectRow("profiles")}
-        search={search}
-        onSearchChange={(next) => updateRoute({ search: next })}
-        range={range}
-        onRangeChange={onRangeChange}
-      />
-    );
-  }
-  return <UnavailablePage page={page} go={go} />;
 }
 
 function destination([nextPage, nextId, nextSearch = "", nextTab]: Parameters<Go>, range?: TimeSpan): LiveRoute {
@@ -955,6 +998,7 @@ function LiveAuthenticatedShell({
     Boolean(id) &&
     (page === "alerts" ||
       page === "unifi" ||
+      page === "networks" ||
       page === "clients" ||
       page === "profiles" ||
       page === "bundles" ||

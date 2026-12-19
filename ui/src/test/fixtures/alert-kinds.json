@@ -1193,7 +1193,7 @@
  {
   "kind": "unifi_profile_object",
   "title": "UniFi group or tag needs attention",
-  "description": "A client group or device tag on an edge's controller has one of Picket's name prefixes (Picket:Profile: or Picket:Allow:) but not exactly a profile's ID after it, so Picket leaves it alone; or Picket couldn't create, merge or delete one of its own. The detail says which.",
+  "description": "A client group or device tag on an edge's controller has one of Picket's name prefixes (Picket:Default: or Picket:Allow:) but not exactly a profile's ID after it, so Picket leaves it alone; or Picket couldn't create, merge or delete one of its own. The detail says which.",
   "area": "health",
   "type": "operational",
   "delay": {

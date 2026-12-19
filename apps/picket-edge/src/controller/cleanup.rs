@@ -4,11 +4,11 @@
 //! - Preview by default (read-only); deletes only with `--yes`.
 //! - Deletes tracked `PicketEdge:` NAT rules from `unifi-state.json` by exact `_id`, verifying
 //!   the ownership marker is still present in the description (never deletes admin-edited rules).
-//! - Opt-in `--include-profile-objects` removes `Picket:Profile:<id>` and `Picket:Allow:<id>`
+//! - Opt-in `--include-profile-objects` removes `Picket:Default:<id>` and `Picket:Allow:<id>`
 //!   client groups and device tags matching known profiles from the stored edge config (only when
 //!   explicitly requested, so reinstalling or cleaning NAT rules never wipes client/device
-//!   memberships). Unknown or case-variant `Picket:Profile:` / `Picket:Allow:` names (such as
-//!   `Picket:Profile:Default`) are treated as untracked and require `--include-untracked` too.
+//!   memberships). Unknown or case-variant `Picket:Default:` / `Picket:Allow:` names (such as
+//!   `Picket:Default:Default`) are treated as untracked and require `--include-untracked` too.
 //! - Surfaces untracked `PicketEdge:` NAT rules; deletes them only when `--include-untracked`
 //!   is explicitly passed alongside `--yes`.
 
@@ -19,7 +19,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use http::{Method, StatusCode};
 
 use picket_api::edge_config::EdgeConfig;
-use picket_api::unifi::{ControllerConfig, ObjectRole, is_object_id};
+use picket_api::unifi::{ControllerConfig, NONE_PROFILE, ObjectRole, is_object_id};
 use picket_unifi::Trust;
 use picket_unifi::api::{
     CLIENTS, FirewallPolicy, Legacy, WGroup, WSite, WTag, delete_tag_path, firewall_policies_path,
@@ -84,7 +84,10 @@ pub struct CleanupReport {
 }
 
 fn matches_known_profile(name: &str, known_profiles: &BTreeSet<String>) -> bool {
-    ObjectRole::of(name).is_some_and(|(_, profile)| !profile.is_empty() && known_profiles.contains(profile))
+    ObjectRole::of(name).is_some_and(|(role, profile)| {
+        !profile.is_empty()
+            && ((role == ObjectRole::Profile && profile == NONE_PROFILE) || known_profiles.contains(profile))
+    })
 }
 
 fn claims_profile_prefix(name: &str) -> bool {
@@ -333,21 +336,43 @@ fn plan_firewall_cleanup(
         find_untracked_resources(ManagedOwner::Edge, &[], &live_resources, &ledger.resources);
 }
 
+fn parse_nat_logical_key(key: &str) -> Option<(&str, picket_api::unifi_nat::Family)> {
+    let rest = key.strip_prefix("nat:")?;
+    let (network, fam) = rest.rsplit_once(':')?;
+    let family = match fam {
+        "ipv4" => picket_api::unifi_nat::Family::Ipv4,
+        "ipv6" => picket_api::unifi_nat::Family::Ipv6,
+        _ => return None,
+    };
+    (!network.is_empty()).then_some((network, family))
+}
+
+fn tracked_nat_owned(tracked: &TrackedResource, live: &nat::Rule) -> bool {
+    let Some(target) = tracked
+        .extra
+        .get("target")
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse::<std::net::SocketAddr>().ok())
+    else {
+        return false;
+    };
+    let Some((network, family)) = parse_nat_logical_key(&tracked.logical_key) else {
+        return false;
+    };
+    live.matches_cleanup(network, family, target)
+}
+
 fn plan_nat_cleanup(ledger: &StateLedger, site: &str, live_nat: &[nat::Rule], report: &mut CleanupReport) {
     for tracked in ledger
         .resources_in_delete_order()
         .into_iter()
-        .filter(|r| r.kind == ResourceKind::NatRule && r.site.as_deref().is_none_or(|s| s == site))
+        .filter(|r| r.kind == ResourceKind::NatRule && r.site.as_deref() == Some(site))
     {
         match live_nat.iter().find(|r| r.id == tracked.unifi_id) {
             None => report.tracked_nat_already_gone.push(tracked),
             Some(_) if tracked.released => report.tracked_nat_released.push(tracked),
             Some(live) => {
-                let marker_ok = tracked
-                    .marker
-                    .as_deref()
-                    .is_none_or(|m| live.description().contains(&format!("[{m}]")));
-                if marker_ok {
+                if tracked_nat_owned(&tracked, live) {
                     report.tracked_nat_to_delete.push(tracked);
                 } else {
                     report.tracked_nat_skipped_modified.push(tracked);
@@ -556,6 +581,7 @@ async fn apply_nat_cleanup(
     client: &ControllerClient,
     state_path: &Path,
     site: &str,
+    initial_live: Option<&[nat::Rule]>,
     ledger: &mut StateLedger,
     opts: CleanupOptions,
     report: &mut CleanupReport,
@@ -564,7 +590,26 @@ async fn apply_nat_cleanup(
         for gone in &report.tracked_nat_already_gone {
             let _ = ledger.remove_resource(ResourceKind::NatRule, &gone.unifi_id);
         }
-        for res in &report.tracked_nat_to_delete {
+        let mut latest_live: Vec<nat::Rule> = initial_live.unwrap_or_default().to_vec();
+        let to_delete = std::mem::take(&mut report.tracked_nat_to_delete);
+        let mut deleted_or_planned = Vec::new();
+        for res in to_delete {
+            match latest_live.iter().find(|r| r.id == res.unifi_id) {
+                None => {
+                    let _ = ledger.remove_resource(ResourceKind::NatRule, &res.unifi_id);
+                    ledger
+                        .save_or_remove_atomic(state_path, 0o640)
+                        .with_context(|| format!("updating {}", state_path.display()))?;
+                    report.tracked_nat_already_gone.push(res);
+                    continue;
+                }
+                Some(live) if !tracked_nat_owned(&res, live) => {
+                    report.tracked_nat_skipped_modified.push(res);
+                    continue;
+                }
+                Some(_) => {}
+            }
+            deleted_or_planned.push(res.clone());
             let deleted = delete_ignoring_not_found(client, &nat_path(site, Some(&res.unifi_id))).await?;
             if deleted {
                 // UniFi can return 2xx while leaving the rule listed; confirm absence via a fresh
@@ -582,6 +627,7 @@ async fn apply_nat_cleanup(
                         res.unifi_id
                     );
                 }
+                latest_live = fresh;
                 report.deleted_tracked_nat += 1;
             }
             let _ = ledger.remove_resource(ResourceKind::NatRule, &res.unifi_id);
@@ -589,6 +635,7 @@ async fn apply_nat_cleanup(
                 .save_or_remove_atomic(state_path, 0o640)
                 .with_context(|| format!("updating {}", state_path.display()))?;
         }
+        report.tracked_nat_to_delete = deleted_or_planned;
         if !report.tracked_nat_already_gone.is_empty() || !report.tracked_nat_to_delete.is_empty() {
             ledger
                 .save_or_remove_atomic(state_path, 0o640)
@@ -692,7 +739,16 @@ pub async fn run_cleanup(
         &mut report,
     )
     .await?;
-    apply_nat_cleanup(client, state_path, &site, &mut ledger, opts, &mut report).await?;
+    apply_nat_cleanup(
+        client,
+        state_path,
+        &site,
+        live_nat.as_deref(),
+        &mut ledger,
+        opts,
+        &mut report,
+    )
+    .await?;
     apply_profile_cleanup(client, &site, opts, &mut report).await?;
     Ok(report)
 }
@@ -720,19 +776,33 @@ mod tests {
                 json!({
                     "_id": "nat_tracked_ok",
                     "type": "DNAT",
-                    "description": "PicketEdge:DNS[0123456789abcdef]",
+                    "description": "PicketEdge:DNS:LAN1:IPv4",
+                    "in_interface": "lan1",
+                    "ip_version": "IPV4",
+                    "protocol": "tcp_udp",
+                    "ip_address": "192.0.2.1",
+                    "port": "5353",
+                    "destination_filter": {"port": "53"},
                     "rule_index": 1,
                 }),
                 json!({
                     "_id": "nat_tracked_edited",
                     "type": "DNAT",
                     "description": "Admin customized rule",
+                    "in_interface": "lan2",
+                    "ip_version": "IPV4",
+                    "protocol": "tcp_udp",
+                    "destination_filter": {"port": "53"},
                     "rule_index": 2,
                 }),
                 json!({
                     "_id": "nat_untracked_edge",
                     "type": "DNAT",
-                    "description": "PicketEdge:DNS[fedcba9876543210]",
+                    "description": "PicketEdge:DNS:Guest:IPv4",
+                    "in_interface": "lan9",
+                    "ip_version": "IPV4",
+                    "protocol": "tcp_udp",
+                    "destination_filter": {"port": "53"},
                     "rule_index": 3,
                 }),
                 json!({
@@ -743,13 +813,13 @@ mod tests {
                 }),
             ]),
             groups: vec![
-                json!({"id": "grp_profile", "name": "Picket:Profile:kids", "type": "CLIENTS", "members": []}),
+                json!({"id": "grp_profile", "name": "Picket:Default:kids", "type": "CLIENTS", "members": []}),
                 json!({"id": "grp_allow", "name": "Picket:Allow:kids", "type": "CLIENTS", "members": []}),
-                json!({"id": "grp_unknown", "name": "Picket:Profile:Default", "type": "CLIENTS", "members": []}),
+                json!({"id": "grp_unknown", "name": "Picket:Default:Default", "type": "CLIENTS", "members": []}),
                 json!({"id": "grp_admin", "name": "Family Devices", "type": "CLIENTS", "members": []}),
             ],
             tags: Some(vec![
-                json!({"_id": "tag_profile", "name": "Picket:Profile:kids", "member_device_macs": []}),
+                json!({"_id": "tag_profile", "name": "Picket:Default:kids", "member_device_macs": []}),
                 json!({"_id": "tag_allow", "name": "Picket:Allow:kids", "member_device_macs": []}),
                 json!({"_id": "tag_unknown", "name": "Picket:Allow:Default", "member_device_macs": []}),
                 json!({"_id": "tag_admin", "name": "Core Switches", "member_device_macs": []}),
@@ -767,17 +837,17 @@ mod tests {
             logical_key: "nat:lan1:ipv4".into(),
             kind: ResourceKind::NatRule,
             unifi_id: "nat_tracked_ok".into(),
-            name: Some("PicketEdge:DNS[0123456789abcdef]".into()),
+            name: Some("PicketEdge:DNS:LAN1:IPv4".into()),
             site: Some("default".into()),
             marker: Some("0123456789abcdef".into()),
             released: false,
-            extra: BTreeMap::new(),
+            extra: BTreeMap::from([("target".into(), json!("192.0.2.1:5353"))]),
         });
         ledger.record_resource(TrackedResource {
             logical_key: "nat:lan2:ipv4".into(),
             kind: ResourceKind::NatRule,
             unifi_id: "nat_tracked_edited".into(),
-            name: Some("PicketEdge:DNS[1111111111111111]".into()),
+            name: Some("PicketEdge:DNS:LAN2:IPv4".into()),
             site: Some("default".into()),
             marker: Some("1111111111111111".into()),
             released: false,
@@ -787,7 +857,7 @@ mod tests {
             logical_key: "nat:lan3:ipv4".into(),
             kind: ResourceKind::NatRule,
             unifi_id: "nat_already_gone".into(),
-            name: Some("PicketEdge:DNS[2222222222222222]".into()),
+            name: Some("PicketEdge:DNS:LAN3:IPv4".into()),
             site: Some("default".into()),
             marker: Some("2222222222222222".into()),
             released: false,
@@ -833,7 +903,7 @@ mod tests {
         });
 
         // 3. --yes --include-profile-objects deletes ONLY known profile groups/tags; unknown
-        // `Picket:Profile:Default` / `Picket:Allow:Default` and admin objects stay untouched.
+        // `Picket:Default:Default` / `Picket:Allow:Default` and admin objects stay untouched.
         let with_profiles = run_cleanup(
             &client,
             &state_path,
@@ -865,7 +935,7 @@ mod tests {
         });
 
         // 4. --yes --include-untracked --include-profile-objects removes untracked PicketEdge NAT
-        // rules and unknown Picket:Profile:/Allow: objects, never touching PicketGuard or admin objects.
+        // rules and unknown Picket:Default:/Allow: objects, never touching PicketGuard or admin objects.
         let cleaned_untracked = run_cleanup(
             &client,
             &state_path,
@@ -1082,7 +1152,13 @@ mod tests {
             nat: Some(vec![json!({
                 "_id": "nat_tracked_ok",
                 "type": "DNAT",
-                "description": "PicketEdge:DNS[0123456789abcdef]",
+                "description": "PicketEdge:DNS:LAN1:IPv4",
+                "in_interface": "lan1",
+                "ip_version": "IPV4",
+                "protocol": "tcp_udp",
+                "ip_address": "192.0.2.1",
+                "port": "5353",
+                "destination_filter": {"port": "53"},
                 "rule_index": 1,
             })]),
             ..Site::default()
@@ -1200,11 +1276,11 @@ mod tests {
             logical_key: "nat:lan1:ipv4".into(),
             kind: ResourceKind::NatRule,
             unifi_id: "nat_tracked_ok".into(),
-            name: Some("PicketEdge:DNS[0123456789abcdef]".into()),
+            name: Some("PicketEdge:DNS:LAN1:IPv4".into()),
             site: Some("default".into()),
             marker: Some("0123456789abcdef".into()),
             released: false,
-            extra: BTreeMap::new(),
+            extra: BTreeMap::from([("target".into(), json!("192.0.2.1:5353"))]),
         });
         ledger.save_atomic(&state_path, 0o640).unwrap();
 
