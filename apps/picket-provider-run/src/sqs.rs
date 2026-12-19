@@ -31,6 +31,7 @@ pub async fn run(
     client: QueueClient,
     queue_url: String,
     conditions: Vec<Condition>,
+    receives_messages: bool,
     conn: Connection,
     clock: Arc<Clock>,
     cancel: CancellationToken,
@@ -42,6 +43,7 @@ pub async fn run(
     let mut hooks = RunnerPoller {
         queue_url,
         conditions,
+        receives_messages,
         conn: Arc::new(Mutex::new(conn)),
         clock: Arc::clone(&clock),
         checking,
@@ -58,6 +60,7 @@ pub async fn run(
 struct RunnerPoller {
     queue_url: String,
     conditions: Vec<Condition>,
+    receives_messages: bool,
     conn: Arc<Mutex<Connection>>,
     clock: Arc<Clock>,
     checking: Arc<AtomicBool>,
@@ -157,21 +160,27 @@ impl PollHooks for RunnerPoller {
         if fresh.is_empty() {
             return (StepOutcome::Stored, ids);
         }
+        let now = self.clock.now();
         let mut matched = 0usize;
         let mut new_ids = Vec::with_capacity(fresh.len());
+        let mut matched_messages = Vec::new();
         for msg in fresh {
-            if matches(&self.conditions, &msg.doc) {
+            let is_match = matches(&self.conditions, &msg.doc);
+            new_ids.push(msg.id.clone());
+            if is_match {
                 matched += 1;
+                if self.receives_messages {
+                    matched_messages.push(msg.into_sdk_message(now));
+                }
             }
-            new_ids.push(msg.id);
         }
-        let matched_at = (matched > 0).then(|| self.clock.now());
+        let matched_at = (matched > 0).then_some(now);
         let total = new_ids.len();
         let conn = Arc::clone(&self.conn);
         let queue_url = self.queue_url.clone();
         let persisted = tokio::task::spawn_blocking(move || {
             let mut guard = conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            db::record_sqs_messages(&mut guard, &queue_url, &new_ids, matched_at)
+            db::record_sqs_messages(&mut guard, &queue_url, &new_ids, matched_at, &matched_messages)
         })
         .await;
         match persisted {

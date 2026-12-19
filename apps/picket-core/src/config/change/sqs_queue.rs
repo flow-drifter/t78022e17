@@ -75,7 +75,9 @@ impl Handler for SqsQueue {
             new_gen(tx, id)?;
         }
         if old.is_some_and(|o| o.queue_url != q.queue_url) {
-            // Another queue: the old one's receive streak and message ids say nothing of it.
+            // Another queue: the old one's receive streak, message ids, and pending payloads say
+            // nothing of it.
+            crate::feeds::sqs::clear_queue_pending(tx, id)?;
             tx.execute(
                 "UPDATE sqs_queue_state SET receive_failing_since = NULL, recent_ids_json = '[]'
                  WHERE queue_id = ?1",

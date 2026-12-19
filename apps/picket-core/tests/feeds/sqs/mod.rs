@@ -36,6 +36,10 @@ struct Queue {
     waiting: VecDeque<(String, String)>,
     /// Message bodies by id ([`BODY`] for the others).
     bodies: std::collections::HashMap<String, String>,
+    /// Optional SQS system `Attributes` by message id (e.g., `SentTimestamp`, `MessageGroupId`).
+    sys_attrs: std::collections::HashMap<String, Value>,
+    /// Optional SQS `MessageAttributes` by message id.
+    msg_attrs: std::collections::HashMap<String, Value>,
     /// Receipts deleted, in order.
     deleted: Vec<String>,
     /// Receipts whose delete fails (once each).
@@ -213,7 +217,14 @@ fn handle(q: &mut Queue, s: &Seen, queue_url: &str) -> Reply {
                 .into_iter()
                 .map(|(id, rh)| {
                     let body = q.bodies.get(&id).map_or(BODY, String::as_str);
-                    json!({"MessageId": id, "ReceiptHandle": rh, "MD5OfBody": "x", "Body": body})
+                    let mut m = json!({"MessageId": id, "ReceiptHandle": rh, "MD5OfBody": "x", "Body": body});
+                    if let Some(a) = q.sys_attrs.get(&id) {
+                        m["Attributes"] = a.clone();
+                    }
+                    if let Some(a) = q.msg_attrs.get(&id) {
+                        m["MessageAttributes"] = a.clone();
+                    }
+                    m
                 })
                 .collect();
             let text = json!({"Messages": msgs}).to_string();
@@ -745,6 +756,7 @@ async fn save_config(c: &Core, method: Method, path: &str, body: &Value) {
 
 mod connect_proxy;
 mod mtls_tunnel;
+mod payloads;
 mod proxy_routes;
 mod receives;
 mod schedule_writes;

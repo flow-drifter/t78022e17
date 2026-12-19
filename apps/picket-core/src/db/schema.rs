@@ -197,9 +197,13 @@ pub struct Schema {
 /// long-retention feed daily summaries (`feed_daily_summaries`), global category safety checks
 /// (removing `feeds.safety_check_against_json`), and durable trial start timestamps
 /// (`profile_trials`) (#1001–#1003).
+/// Version 74: sequence-fenced SQS notification payload persistence for download modules that opt
+/// into `DownloadModule::receives_sqs_messages` (`feed_provider_sqs_messages`,
+/// `feed_provider_sqs_message_attributes`, and `nudge_seq`, `sqs_overflow_seq`, `sqs_failures`,
+/// `sqs_retry_at` on `feed_provider_state`) (#1051).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 73,
+    version: 74,
     sql: CORE_SQL,
 };
 
@@ -1876,7 +1880,42 @@ CREATE TABLE feed_provider_state (
     k_choice_json TEXT,
     -- schedule_dirty: 1 while a trigger edit has committed in `feed_providers` but its re-derived
     -- feed asks and `next_check_at` have not yet been persisted (recovered on startup).
-    schedule_dirty INTEGER NOT NULL DEFAULT 0
+    schedule_dirty INTEGER NOT NULL DEFAULT 0,
+    -- Sequence-fenced SQS nudge and payload-delivery state (#1051).
+    nudge_seq INTEGER NOT NULL DEFAULT 0,
+    sqs_overflow_seq INTEGER NOT NULL DEFAULT 0,
+    sqs_failures INTEGER NOT NULL DEFAULT 0,
+    sqs_retry_at TEXT
+) STRICT;
+
+-- Pending matched SQS messages persisted atomically before SQS deletion for providers whose
+-- module opts into `DownloadModule::receives_sqs_messages()`. Deleted on clean check completion
+-- (never exposed in API status, logs, or exports).
+CREATE TABLE feed_provider_sqs_messages (
+    provider_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    queue_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    body TEXT NOT NULL,
+    sent_at TEXT,
+    message_group_id TEXT,
+    received_at TEXT NOT NULL,
+    byte_len INTEGER NOT NULL,
+    PRIMARY KEY (provider_id, seq),
+    UNIQUE (provider_id, queue_id, message_id)
+) STRICT;
+
+CREATE INDEX feed_provider_sqs_messages_queue
+    ON feed_provider_sqs_messages(queue_id);
+
+CREATE TABLE feed_provider_sqs_message_attributes (
+    provider_id TEXT NOT NULL,
+    message_seq INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    data_type TEXT NOT NULL,
+    string_value TEXT,
+    binary_value BLOB,
+    PRIMARY KEY (provider_id, message_seq, name)
 ) STRICT;
 
 -- What a feed provider keeps for itself (picket_provider_sdk::download::store, #1041), written
@@ -2912,6 +2951,8 @@ mod tests {
         "feed_imports",
         "feed_provider_checks",
         "feed_provider_file_formats",
+        "feed_provider_sqs_message_attributes",
+        "feed_provider_sqs_messages",
         "feed_provider_state",
         "feed_providers",
         "feed_purges",
