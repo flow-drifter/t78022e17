@@ -382,7 +382,8 @@ export function startBuild(s: DemoState, b: DemoBundle, now: number, config = fa
 }
 
 function feed(template: FeedDef, id: string, name: string, provider: string | null, category: "security" | "privacy" | "mixed"): FeedDef {
-  return { ...template, id, name, provider, category, update_gates: provider ? { ...providerGates } : template.update_gates, system: false, safety_check_against: null, rule_policy: provider ? { redirects: null, client_rules: null, browser_changes: null } : template.rule_policy, file: provider ? `adblock/${id.replace(`${provider}-`, "")}.txt` : null } as FeedDef;
+  const file = provider ? `adblock/${id.replace(provider + "-", "")}.txt` : null;
+  return { ...template, id, name, provider, category, update_gates: provider ? { ...providerGates } : template.update_gates, system: false, safety_check_against: null, rule_policy: provider ? { redirects: null, client_rules: null, browser_changes: null } : template.rule_policy, file } as FeedDef;
 }
 
 type Rand = () => number;

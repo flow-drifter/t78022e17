@@ -95,7 +95,7 @@ export function useFeedPolicy(feed: FeedDef | undefined, format: FeedFormat, dow
               ? "Controls the original signatures published in .rules files. Replace uses the latest signatures, Aggregate keeps missing ones until expiry, and Ignore omits them. DNS and IP rules are independent."
               : "Replace uses only the latest list. Aggregate keeps missing rules until they expire. Ignore skips this rule type."} />
           <Choice label={types[key] + " rules"} value={mode}
-            options={[["replace", "Replace"], ["aggregate", "Aggregate"], ["drop", "Ignore"]]}
+            options={[{ value: "replace", label: "Replace" }, { value: "aggregate", label: "Aggregate" }, { value: "drop", label: "Ignore" }]}
             onChange={(value) => set({ ...draft, modes: { ...draft.modes, [key]: { mode: value } } })} />
           {mode === "aggregate" && <div className="field">
             <SettingLabel label={"Expire missing " + types[key] + " rules after"} htmlFor={id + key}

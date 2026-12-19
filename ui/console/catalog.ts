@@ -383,6 +383,18 @@ export function trustStore(item: Entry): Entry {
 }
 export const yes = (on?: boolean) => (on ? "Yes" : "No");
 export const protocols = { dot: "DoT", doh: "DoH", tcp: "TCP", udp: "UDP" };
+function providerSourceFields(p: FeedProviderDef, c: Record<string, string>): Values {
+  if (p.preset) return { preset: (p.preset as { id: string }).id };
+  if (p.module === "github") return { repo: `${c.owner}/${c.repo}`, branch: c.branch || "main" };
+  return { url: c.url ?? "" };
+}
+
+function providerTriggerFields(trigger: FeedProviderDef["trigger"]): Values {
+  if (trigger?.kind === "cron") return { trigger: "Cron", cron: trigger.cron };
+  if (trigger?.kind === "sqs") return { trigger: "SQS" };
+  return {};
+}
+
 export function initialCatalog(
   fixtures: Record<string, unknown>,
   providers: FeedProviderDef[],
@@ -395,18 +407,10 @@ export function initialCatalog(
       return entry(required(p.id, "provider ID"), required(p.name, "provider name"), {
         source: p.module === "github" ? "GitHub" : "HTTP",
         enabled: yes(p.enabled),
-        ...(p.preset
-          ? { preset: (p.preset as { id: string }).id }
-          : p.module === "github"
-            ? { repo: `${c.owner}/${c.repo}`, branch: c.branch || "main" }
-            : { url: c.url ?? "" }),
+        ...providerSourceFields(p, c),
         pattern: p.files?.length ? p.files.map((f) => f.match) : ["*.txt"],
         omit: p.exclude ?? [],
-        ...(p.trigger?.kind === "cron"
-          ? { trigger: "Cron", cron: p.trigger.cron }
-          : p.trigger?.kind === "sqs"
-            ? { trigger: "SQS" }
-            : {}),
+        ...providerTriggerFields(p.trigger),
         queue: p.trigger?.kind === "sqs" ? p.trigger.queue : "",
       });
     }),

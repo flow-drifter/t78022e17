@@ -77,7 +77,7 @@ try {
   });
   await byLabel("Default profile").click();
   await at("[role=listbox]").waitFor();
-  assert.equal(await page.evaluate(() => document.body.hasAttribute("data-scroll-locked")), false);
+  assert.equal(await page.evaluate(() => document.body.dataset.scrollLocked !== undefined), false);
   assert.deepEqual(await at("[role=listbox] .profile").allTextContents(), ["Default", "Kids", "Guests"]);
   await page.keyboard.press("Escape");
   await at("[role=listbox]").waitFor({ state: "hidden" });
@@ -216,7 +216,7 @@ try {
     const optionSearch = at(".filter-list input[type=search]");
     if (await optionSearch.count()) {
       await optionSearch.fill("no-such-option");
-      await at(".filter-results [role=status]").waitFor();
+      await at(".filter-results").getByRole("status").waitFor();
       await optionSearch.fill("");
     }
     assert.ok((await at(".filter-results button").count()) > 1, list);
@@ -406,7 +406,7 @@ try {
   await multi.click();
   await at(".multi-options input:focus").waitFor();
   assert.equal(await multiOption("Kids").count(), 0);
-  assert.equal(await page.evaluate(() => document.body.hasAttribute("data-scroll-locked")), false);
+  assert.equal(await page.evaluate(() => document.body.dataset.scrollLocked !== undefined), false);
   await closeMulti();
   await button("Apply Changes");
   assert.match(await at("tr[aria-selected=true]").innerText(), /Kids/);
@@ -618,7 +618,7 @@ try {
   assert.equal(await at(".pop [role=combobox]").count(), 0);
   const findDevice = byLabel("Search devices");
   await findDevice.fill("missing-device");
-  await at(".filter-results [role=status]").waitFor();
+  await at(".filter-results").getByRole("status").waitFor();
   for (const term of ["family tablet", "emma-tablet", "192.168.1.140"]) {
     await findDevice.fill(term);
     assert.equal(await at(".filter-results button").count(), 1);
@@ -803,7 +803,7 @@ try {
   assert.doesNotMatch(await panel(), /Quad9|waterfall|Query timeline|Background lookups/);
   await tab("Timeline");
   assert.equal(await at(".panel-head strong").innerText(), host);
-  assert.match(await at(".timing-total strong").innerText(), /[0-9]+ (µs|ms)/);
+  assert.match(await at(".timing-total strong").innerText(), /^\d+(?:\.\d+)? (µs|ms)$/);
   assert.match(await at(".timing-row.inline").first().innerText(), /Quad9/);
   assert.doesNotMatch(await panel(), /Recorded decision/);
   assert.deepEqual(await at(".waterfall .quick-actions .action").allInnerTexts(), ["Export timeline"]);

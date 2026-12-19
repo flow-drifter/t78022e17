@@ -464,7 +464,10 @@ try {
   await nav("diagnostics");
   const grid = at(".grid-scroll");
   async function scrollDown() {
-    assert.ok(await grid.evaluate((el) => (el.scrollTop = el.scrollHeight, el.scrollTop > 0)));
+    assert.ok(await grid.evaluate((el) => {
+      el.scrollTop = el.scrollHeight;
+      return el.scrollTop > 0;
+    }));
   }
   await scrollDown();
   await field("Search logs").fill("manifest");

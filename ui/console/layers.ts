@@ -42,98 +42,145 @@ export function presetOf(page: Area, v: Values) {
 }
 
 type Resolve = (path: string, method: string, body: object) => ResolvedView;
+type PresetMember = { slot: string; left_out: boolean; upstream: { name: string } };
+type FieldWriter = (view: Pick<ResolvedView, "inherited" | "provenance">, paths: Record<string, string>) => void;
+
+function displayFieldValue(value: unknown): string | string[] {
+  if (Array.isArray(value)) return value as string[];
+  if (typeof value === "boolean") return yes(value);
+  if (typeof value === "string" || typeof value === "number") return String(value);
+  return "";
+}
+
+function formatCacheTtl(raw: unknown) {
+  const seconds = Number(raw);
+  if (seconds && seconds % 86400 === 0) return `${seconds / 86400}d`;
+  if (seconds && seconds % 3600 === 0) return `${seconds / 3600}h`;
+  return `${seconds}s`;
+}
+
+function applyLookupLayer(
+  v: Values,
+  preset: ReturnType<typeof presetOf>,
+  label: string,
+  resolve: Resolve,
+  baseline: Values,
+  sources: Record<string, string>,
+  fields: FieldWriter,
+): DnsRule[] {
+  // The offline resolver exposes the shared provider defaults through DNS.
+  // HTTP has no preset and takes its method from its own module schema.
+  const view = resolve("/lookup-modules/dns/resolve", "POST", { preset });
+  fields(view, {
+    category: "category",
+    failure: "fail_mode",
+    timeout: "before_answer_timeout_ms",
+    background: "after_answer_timeout_ms",
+    blockTTL: "cache.block_ttl_s",
+    cleanTTL: "cache.clean_ttl_s",
+    qtypes: "scope.qtypes",
+    include_bundles: "scope.include_bundles",
+    exclude_bundles: "scope.exclude_bundles",
+  });
+  baseline.blockTTL = formatCacheTtl(baseline.blockTTL);
+  baseline.cleanTTL = formatCacheTtl(baseline.cleanTTL);
+  if (v.module !== "dns") {
+    const schema = lookupModules.find((m) => m.id === v.module)?.config_schema as {
+      properties: { method: { default: string } };
+    };
+    baseline.method = schema.properties.method.default;
+    sources.method = "Picket default";
+    baseline.auth = "Bearer token";
+    baseline.dnsGroup = "";
+    sources.dnsGroup = "Picket default";
+    return [];
+  }
+  fields(view, {
+    test: "config.self_test.name",
+    qtype: "config.qtype",
+    expected: "config.self_test.expect",
+    schedule: "config.self_test.cron",
+  });
+  baseline.expected ||= "block";
+  baseline.schedule ||= "0 * * * *";
+  const config = (view.inherited as { config: { rules: (Omit<DnsRule, "when"> & { when: Record<string, string | number | boolean | (string | number)[]> })[] } }).config;
+  sources.rules = preset ? "Preset · " + label : "Picket default";
+  return config.rules.map((rule) => ({
+    id: rule.id,
+    verdict: rule.verdict,
+    when: Object.fromEntries(
+      Object.entries(rule.when).map(([key, value]) => [key, Array.isArray(value) ? value.join(", ") : String(value)]),
+    ),
+  }));
+}
+
+function applyProviderLayer(
+  v: Values,
+  preset: ReturnType<typeof presetOf>,
+  label: string,
+  resolve: Resolve,
+  baseline: Values,
+  sources: Record<string, string>,
+  fields: FieldWriter,
+) {
+  baseline.auth = "Bearer token";
+  const github = v.source === "GitHub";
+  const view = resolve("/download-modules/" + (github ? "github" : "http") + "/resolve", "POST", { preset });
+  fields(view, github ? { repo: "config.repo", branch: "config.branch" } : { url: "config.url" });
+  if (github) {
+    if (!baseline.branch) sources.branch = "Repository default";
+    const config = (view.inherited as { config: { owner?: string } }).config;
+    if (config.owner) baseline.repo = config.owner + "/" + String(baseline.repo);
+  }
+  fields(view, { trigger: "trigger.kind" });
+  const trigger = (view.inherited as { trigger?: { cron?: string } }).trigger;
+  if (trigger?.cron) baseline.cron = trigger.cron;
+  sources.trigger = view.provenance.trigger?.source === "preset" ? "Preset · " + label : "Picket default";
+}
+
+function applyUpstreamLayer(
+  page: "upstreams" | "groups",
+  v: Values,
+  preset: ReturnType<typeof presetOf>,
+  baseline: Values,
+  fields: FieldWriter,
+): { problem?: string; members: PresetMember[] } {
+  const view = viewOf(page === "groups" ? "group" : "upstream", { preset, exclude: v.exclude });
+  const problem = view.preset_problem;
+  if (page === "groups") {
+    fields(view, { strategy: "strategy", optimistic: "optimistic" });
+    return { problem, members: problem ? [] : (view.effective.preset_members as PresetMember[]) };
+  }
+  if (preset) fields(view, { operator: "operator" });
+  fields(view, { ip: "ip", port: "port", transport: "protocol", host: "tls_host", path: "path", trust: "trust_store" });
+  baseline.transport = protocols[String(baseline.transport) as keyof typeof protocols];
+  if (!preset) baseline.ip = "";
+  return { problem, members: [] };
+}
+
 export function layerFor(page: Area, v: Values, resolve: Resolve) {
   const preset = presetOf(page, v);
+  const label = presetLabel(page, v);
   const baseline: Values = {};
   const sources: Record<string, string> = {};
   let problem: string | undefined;
   let rules: DnsRule[] = [];
-  let members: { slot: string; left_out: boolean; upstream: { name: string } }[] = [];
-  function fields(view: Pick<ResolvedView, "inherited" | "provenance">, paths: Record<string, string>) {
-    const label = presetLabel(page, v);
+  let members: PresetMember[] = [];
+  const fields: FieldWriter = (view, paths) => {
     for (const [key, path] of Object.entries(paths)) {
       const value = path
         .split(".")
         .reduce<unknown>((node, k) => (node as Record<string, unknown> | undefined)?.[k], view.inherited);
-      const display = Array.isArray(value) ? value : typeof value === "boolean" ? yes(value) : typeof value === "string" || typeof value === "number" ? String(value) : "";
-      baseline[key] = display;
+      baseline[key] = displayFieldValue(value);
       sources[key] = view.provenance[path]?.source === "preset" ? "Preset · " + label : "Picket default";
     }
-  }
+  };
   if (page === "lookups") {
-    // The offline resolver exposes the shared provider defaults through DNS.
-    // HTTP has no preset and takes its method from its own module schema.
-    const view = resolve("/lookup-modules/dns/resolve", "POST", { preset });
-    fields(view, {
-      category: "category",
-      failure: "fail_mode",
-      timeout: "before_answer_timeout_ms",
-      background: "after_answer_timeout_ms",
-      blockTTL: "cache.block_ttl_s",
-      cleanTTL: "cache.clean_ttl_s",
-      qtypes: "scope.qtypes",
-      include_bundles: "scope.include_bundles",
-      exclude_bundles: "scope.exclude_bundles",
-    });
-    for (const key of ["blockTTL", "cleanTTL"]) {
-      const seconds = Number(baseline[key]);
-      baseline[key] = seconds && seconds % 86400 === 0 ? `${seconds / 86400}d`
-        : seconds && seconds % 3600 === 0 ? `${seconds / 3600}h` : `${seconds}s`;
-    }
-    if (v.module === "dns") {
-      fields(view, {
-        test: "config.self_test.name",
-        qtype: "config.qtype",
-        expected: "config.self_test.expect",
-        schedule: "config.self_test.cron",
-      });
-      baseline.expected ||= "block";
-      baseline.schedule ||= "0 * * * *";
-      const config = (view.inherited as { config: { rules: (Omit<DnsRule, "when"> & { when: Record<string, string | number | boolean | (string | number)[]> })[] } }).config;
-      rules = config.rules.map((rule) => ({
-        id: rule.id,
-        verdict: rule.verdict,
-        when: Object.fromEntries(
-          Object.entries(rule.when).map(([key, value]) => [key, Array.isArray(value) ? value.join(", ") : String(value)]),
-        ),
-      }));
-      sources.rules = preset ? "Preset · " + presetLabel(page, v) : "Picket default";
-    } else {
-      const schema = lookupModules.find((m) => m.id === v.module)?.config_schema as {
-        properties: { method: { default: string } };
-      };
-      baseline.method = schema.properties.method.default;
-      sources.method = "Picket default";
-      baseline.auth = "Bearer token";
-      baseline.dnsGroup = "";
-      sources.dnsGroup = "Picket default";
-    }
+    rules = applyLookupLayer(v, preset, label, resolve, baseline, sources, fields);
   } else if (page === "providers") {
-    baseline.auth = "Bearer token";
-    const github = v.source === "GitHub";
-    const view = resolve("/download-modules/" + (github ? "github" : "http") + "/resolve", "POST", { preset });
-    fields(view, github ? { repo: "config.repo", branch: "config.branch" } : { url: "config.url" });
-    if (github) {
-      if (!baseline.branch) sources.branch = "Repository default";
-      const config = (view.inherited as { config: { owner?: string } }).config;
-      if (config.owner) baseline.repo = config.owner + "/" + String(baseline.repo);
-    }
-    fields(view, { trigger: "trigger.kind" });
-    const trigger = (view.inherited as { trigger?: { cron?: string } }).trigger;
-    if (trigger?.cron) baseline.cron = trigger.cron;
-    sources.trigger = view.provenance.trigger?.source === "preset" ? "Preset · " + presetLabel(page, v) : "Picket default";
+    applyProviderLayer(v, preset, label, resolve, baseline, sources, fields);
   } else if (page === "upstreams" || page === "groups") {
-    const view = viewOf(page === "groups" ? "group" : "upstream", { preset, exclude: v.exclude });
-    problem = view.preset_problem;
-    if (page === "groups") {
-      fields(view, { strategy: "strategy", optimistic: "optimistic" });
-      if (!problem) members = view.effective.preset_members as typeof members;
-    } else {
-      if (preset) fields(view, { operator: "operator" });
-      fields(view, { ip: "ip", port: "port", transport: "protocol", host: "tls_host", path: "path", trust: "trust_store" });
-      baseline.transport = protocols[String(baseline.transport) as keyof typeof protocols];
-      if (!preset) baseline.ip = "";
-    }
+    ({ problem, members } = applyUpstreamLayer(page, v, preset, baseline, fields));
   }
   for (const key of ["category", "failure", "strategy", "trigger"]) {
     if (baseline[key]) baseline[key] = String(baseline[key]).replace(/^./, (s) => s.toUpperCase());

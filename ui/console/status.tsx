@@ -32,8 +32,24 @@ function StatusRow({
   );
 }
 
-const size = (bytes?: number | null) =>
-  bytes == null ? "—" : bytes >= 2 ** 30 ? (bytes / 2 ** 30).toFixed(1) + " GiB" : `${Math.round(bytes / 2 ** 20)} MiB`;
+function size(bytes?: number | null) {
+  if (bytes == null) return "—";
+  if (bytes >= 2 ** 30) return (bytes / 2 ** 30).toFixed(1) + " GiB";
+  return `${Math.round(bytes / 2 ** 20)} MiB`;
+}
+
+function deliverySummary(gap: string | undefined, lost: number | null) {
+  if (gap) return <span className="amber">{gap}</span>;
+  if (lost) {
+    return (
+      <b>
+        <TriangleExclamationPoint size={14} />
+        {fmt(lost)} lost in 24h
+      </b>
+    );
+  }
+  return "No losses in 24h";
+}
 
 // Lane depths already cover the scheduler. Adding its individual queues would count work twice.
 function JobHistory({ chart, intervals }: { chart: Chart; intervals: { time: number; end: number }[] }) {
@@ -76,7 +92,7 @@ export function SystemStatus({ demo, data }: { demo: Session; data: Data }) {
     <div className="system-status">
       <div>
         <StatusRow icon={Cpu} title="Picket Core" summary={"v" + core.version}>
-          {core.started_at && <FactList rows={[["Started", relativeTime(core.started_at)]]} />}
+          {core.started_at && <FactList rows={[{ label: "Started", value: relativeTime(core.started_at) }]} />}
           <div className="section-title">
             <strong><SettingLabel label="Resource usage" help="Select Picket Core or Other to isolate its share across all three charts. CPU is a share of all cores. Core memory is resident memory and disk usage estimates the size of Core’s data directory. Grey bars show totals without a breakdown." /></strong>
             <small>Last 24 hours</small>
@@ -86,18 +102,7 @@ export function SystemStatus({ demo, data }: { demo: Session; data: Data }) {
         <StatusRow
           icon={ScrollText}
           title="Query log delivery"
-          summary={
-            gap ? (
-              <span className="amber">{gap}</span>
-            ) : lost ? (
-              <b>
-                <TriangleExclamationPoint size={14} />
-                {fmt(lost)} lost in 24h
-              </b>
-            ) : (
-              "No losses in 24h"
-            )
-          }
+          summary={deliverySummary(gap, lost)}
         >
           {gap && (
             <p>
@@ -107,15 +112,13 @@ export function SystemStatus({ demo, data }: { demo: Session; data: Data }) {
             </p>
           )}
           <FactList
-            rows={lines.map(
-              ({ line, total }) =>
-                [
-                  (data.edges.find((e) => e.id === line.edge)?.name ?? line.edge ?? "Core") +
-                    " · " +
-                    (line.labels.reason ?? "dropped").replaceAll("_", " "),
-                  total === null ? "—" : fmt(total),
-                ] as const,
-            )}
+            rows={lines.map(({ line, total }) => ({
+              label:
+                (data.edges.find((e) => e.id === line.edge)?.name ?? line.edge ?? "Core") +
+                " · " +
+                (line.labels.reason ?? "dropped").replaceAll("_", " "),
+              value: total === null ? "—" : fmt(total),
+            }))}
           />
           {last && lost !== 0 && (
             <>
@@ -137,10 +140,10 @@ export function SystemStatus({ demo, data }: { demo: Session; data: Data }) {
         <StatusRow icon={HardDrive} title="Storage" summary={size(latest("core_disk_free")) + " free"}>
           <FactList
             rows={[
-              ["Disk capacity", size(latest("core_disk_size"))],
+              { label: "Disk capacity", value: size(latest("core_disk_size")) },
               ...chart.series
                 .filter((s) => s.name === "db_bytes")
-                .map((s) => ["Database · " + (s.labels.db ?? "Unknown"), size(s.points.at(-1)?.[1])] as const),
+                .map((s) => ({ label: "Database · " + (s.labels.db ?? "Unknown"), value: size(s.points.at(-1)?.[1]) })),
             ]}
           />
         </StatusRow>

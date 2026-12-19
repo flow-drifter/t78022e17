@@ -23,12 +23,29 @@ const observations: Record<string, [number, number, number]> = {
   "DoH · 1.1.1.1:443": [53, 0, 10.6],
 };
 
+function expectedObservationHost(v: Values) {
+  if (v.transport === "DoH") return "cloudflare-dns.com";
+  const quad9 = v.ip === "9.9.9.9" || v.ip === "149.112.112.112";
+  return quad9 ? "dns.quad9.net" : "one.one.one.one";
+}
+
 function observation(v: Values) {
   const key = endpoint(v);
   if (!Object.hasOwn(observations, key)) return;
-  const quad9 = v.ip === "9.9.9.9" || v.ip === "149.112.112.112";
-  const host = v.transport === "DoH" ? "cloudflare-dns.com" : quad9 ? "dns.quad9.net" : "one.one.one.one";
+  const host = expectedObservationHost(v);
   if (host === v.host && (v.transport !== "DoH" || v.path === "/dns-query")) return observations[key];
+}
+
+function missingFamilyForSource(source: string) {
+  if (source === "e-home") return "IPv6";
+  if (source === "e-office") return "IPv4";
+  return undefined;
+}
+
+function missingHealthMessage(reason: string | undefined, state: React.ReactNode) {
+  if (reason) return `Skipped · ${reason}`;
+  if (state === "Offline") return "Gateway offline.";
+  return "No recorded queries for this endpoint.";
 }
 
 // Only model Internet routes for the demo resolver addresses. A custom resolver
@@ -42,11 +59,11 @@ function sourceFor(ctx: DetailProps) {
   const edge = ctx.data.edges.find((e) => e.id === selected);
   const source = edge?.id ?? "core";
   const picker = <Choice small label="Health source" value={source} onChange={setSource} options={[
-    ["core", "Picket Core"],
-    ...ctx.data.edges.map((e) => [e.id, <GatewayLabel key={e.id} data={ctx.data} edge={e.id} />] as [string, React.ReactNode]),
+    { value: "core", label: "Picket Core" },
+    ...ctx.data.edges.map((e) => ({ value: e.id, label: <GatewayLabel data={ctx.data} edge={e.id} /> })),
   ]} />;
   const offline = edge && !edge.online;
-  const missing = source === "e-home" ? "IPv6" : source === "e-office" ? "IPv4" : undefined;
+  const missing = missingFamilyForSource(source);
   function routeFor(proxyId?: Values[string]) {
     const proxy = ctx.data.proxies.find((p) => p.id === proxyId);
     function inspect(v: Values) {
@@ -59,9 +76,11 @@ function sourceFor(ctx: DetailProps) {
       const ipv6 = String(v.ip).includes(":");
       if (wanAddresses.has(v.ip) && missing === (ipv6 ? "IPv6" : "IPv4"))
         return { state: "Skipped", reason: `No ${missing} route from this gateway.` };
-      const sample = source === (ipv6 ? "core" : "e-home") ? observation(v) : undefined;
+      const expectedSource = ipv6 ? "core" : "e-home";
+      const sample = source === expectedSource ? observation(v) : undefined;
       if (!sample) return { state: "No data" };
-      const state = sample[1] ? <span className="amber">{sample[1]} {sample[1] === 1 ? "error" : "errors"}</span>
+      const errorNoun = sample[1] === 1 ? "error" : "errors";
+      const state = sample[1] ? <span className="amber">{sample[1]} {errorNoun}</span>
         : <span className="green">Healthy</span>;
       return { state, sample };
     }
@@ -79,16 +98,18 @@ export function EndpointHealth({ item, ctx }: Props) {
   if (!routes.size) routes.add("");
   return <Section title="Endpoint health" action={<small>Last 24 hours</small>}>
     {picker}
-    <FactList rows={[["Endpoint", endpoint(item.values)]]} />
+    <FactList rows={[{ label: "Endpoint", value: endpoint(item.values) }]} />
     {Array.from(routes, (id) => {
       const { inspect, proxy } = routeFor(id);
       const { state, sample, reason } = inspect(item.values);
+      const errorTone = sample?.[1] ? "amber" : "green";
       return <div key={String(id)}>
         {(id || routes.size > 1) && <p>{proxy ? `Via ${proxy.name}` : "Direct"}</p>}
         {sample ? <FactList rows={[
-          ["Queries", fmt(sample[0])], ["Errors", <span className={sample[1] ? "amber" : "green"}>{fmt(sample[1])}</span>],
-          ["Median response", `${sample[2]} ms`],
-        ]} /> : <p>{reason ? `Skipped · ${reason}` : state === "Offline" ? "Gateway offline." : "No recorded queries for this endpoint."}</p>}
+          { label: "Queries", value: fmt(sample[0]) },
+          { label: "Errors", value: <span className={errorTone}>{fmt(sample[1])}</span> },
+          { label: "Median response", value: `${sample[2]} ms` },
+        ]} /> : <p>{missingHealthMessage(reason, state)}</p>}
       </div>;
     })}
   </Section>;

@@ -25,7 +25,7 @@ export function CopyValue({ value, label }: { value: string; label: string }) {
       <button type="button" aria-label={label} onClick={() => void copy()}>
         {feedback?.message === "Copied" ? <Check /> : <Copy />}
       </button>
-      <span role="status">{feedback?.message}</span>
+      <output>{feedback?.message}</output>
     </span>
   );
 }

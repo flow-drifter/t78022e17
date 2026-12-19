@@ -15,6 +15,27 @@ export function saveFile(name: string, content: BlobPart, type: string) {
   setTimeout(() => URL.revokeObjectURL(anchor.href), 1000);
 }
 
+function validateLanCaZones(proposed: string[], outside: string | undefined, edgeDnsName?: string) {
+  if (!proposed.length) return "Enter at least one permitted zone, such as home.arpa.";
+  const invalid = proposed.some(
+    (z) => z.length > 253 || !z.includes(".") || z.split(".").some((part) => !/^([a-z0-9][a-z0-9-]{0,61})?[a-z0-9]$/.test(part)),
+  );
+  if (invalid) return "Enter DNS zones such as home.arpa.";
+  if (outside) return "Keep a permitted zone for " + outside + " or change the hostname in Administration first.";
+  if (proposed.includes(edgeDnsName ?? "")) return "The encrypted DNS hostname cannot be a zone itself.";
+  return "";
+}
+
+function gatewayCertStatus(online: boolean, caVersion: number) {
+  if (online) return "Current root";
+  return caVersion > 1 ? "Awaiting connection" : "Offline";
+}
+
+function rotateButtonLabel(review: boolean, changedZones: boolean) {
+  if (review) return "Replace root";
+  return changedZones ? "Review changes" : "Rotate root";
+}
+
 export function LanCA({ ctx }: { ctx: Pick<DetailProps, "demo" | "data" | "changed" | "go"> }) {
   const { demo, data, changed, go } = ctx;
   const ca = demo.ca;
@@ -44,13 +65,7 @@ export function LanCA({ ctx }: { ctx: Pick<DetailProps, "demo" | "data" | "chang
   const names = [...(web?.names ?? []), ...(edge_dns?.name ? [edge_dns.name] : [])];
   const outside = names.find((name) => !proposed.some((zone) => name.endsWith("." + zone)));
   const changedZones = proposed.join() !== ca.zones.join();
-  const issue = !proposed.length ? "Enter at least one permitted zone, such as home.arpa." : proposed.some(
-    (z) => z.length > 253 || !z.includes(".") || z.split(".").some((part) => !/^([a-z0-9][a-z0-9-]{0,61})?[a-z0-9]$/.test(part)),
-  )
-    ? "Enter DNS zones such as home.arpa."
-    : outside
-      ? "Keep a permitted zone for " + outside + " or change the hostname in Administration first."
-      : proposed.includes(edge_dns?.name ?? "") ? "The encrypted DNS hostname cannot be a zone itself." : "";
+  const issue = validateLanCaZones(proposed, outside, edge_dns?.name);
   function download(crt: boolean) {
     if (crt) saveFile("picket-demo-ca.crt", bytes, "application/x-x509-ca-cert");
     else
@@ -101,7 +116,7 @@ export function LanCA({ ctx }: { ctx: Pick<DetailProps, "demo" | "data" | "chang
           <a key={e.id} className="admin-line" {...go.link("unifi", e.gatewayId)}>
             <GatewayLabel data={data} edge={e.id} />
             <span className={e.online ? "green" : "muted"}>
-              {e.online ? "Current root" : ca.version > 1 ? "Awaiting connection" : "Offline"}
+              {gatewayCertStatus(e.online, ca.version)}
             </span>
           </a>
         ))}
@@ -162,7 +177,7 @@ export function LanCA({ ctx }: { ctx: Pick<DetailProps, "demo" | "data" | "chang
               document.querySelector(".admin-page")?.scrollTo(0, 0);
             }}
           >
-            {review ? "Replace root" : changedZones ? "Review changes" : "Rotate root"}
+            {rotateButtonLabel(review, changedZones)}
           </button>
         </div>
       </section>
@@ -208,9 +223,9 @@ sudo systemctl start picket-core`;
           <Download />
           Download sample
         </button>
-        <p role="status">
+        <output className="status-text">
           {saved ? "Sample downloaded. " : ""}The demo exports a JSON summary. Recovery requires a core archive.
-        </p>
+        </output>
       </section>
       <section>
         <h2>
@@ -220,13 +235,13 @@ sudo systemctl start picket-core`;
         <p>
           Use a release with the same database version. On a fresh host, run <code>picket-core init</code> first.
         </p>
-        <div className="segments" role="group" aria-label="Installation">
+        <fieldset className="segments" aria-label="Installation">
           {["Systemd", "Docker"].map((name, i) => (
             <button key={name} aria-pressed={container === !!i} onClick={() => setContainer(!!i)}>
               {name}
             </button>
           ))}
-        </div>
+        </fieldset>
         <p>
           Replace the example paths{container ? " and image version" : ""}. The service user must be able to read the archive.
         </p>

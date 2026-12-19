@@ -15,26 +15,55 @@ import { AlertLink, Choice, Note, Pop } from "./shared";
 import { DataTable, FilterPanel, SelectPage, limit, toggle } from "./table";
 
 type Props = { item: Entry; ctx: DetailProps };
+type ProviderFileRow = ReturnType<typeof listing>[number];
+type FileActionKind = "add" | "ignore" | "remove";
+
+function providerFileState(
+  path: string,
+  feed: DetailProps["data"]["feeds"][number] | undefined,
+  inUse: boolean,
+  github: boolean,
+  include: string[],
+  exclude: string[],
+) {
+  if (inUse) return "In use";
+  if (feed?.enabled === false || exclude.some((r) => globMatches(r, path))) return "Ignored";
+  if (feed) return "New";
+  if (!github || include.some((r) => globMatches(r, path))) return "Matched";
+  return "Available";
+}
+
 function listing({ item, ctx: { data, demo } }: Props) {
   const feeds = data.feeds.filter((f) => f.provider === item.id);
   const github = item.values.source === "GitHub";
-  const include = (item.values.pattern ?? []),
-    exclude = (item.values.omit ?? []);
+  const include = item.values.pattern ?? [];
+  const exclude = item.values.omit ?? [];
   const paths = github ? demo.listing(item).keys() : ["response"];
   return [...new Set([...paths, ...feeds.flatMap((f) => f.file ?? [])])].sort((a, b) => a.localeCompare(b)).map((path) => {
     const feed = feeds.find((f) => f.file === path);
-    const inUse = feed && data.bundles.some((b) => b.feeds?.some((f) => f.feed === feed.id));
-    const state = inUse
-      ? "In use"
-      : feed?.enabled === false || exclude.some((r) => globMatches(r, path))
-        ? "Ignored"
-        : feed
-          ? "New"
-          : !github || include.some((r) => globMatches(r, path))
-            ? "Matched"
-            : "Available";
+    const inUse = !!feed && data.bundles.some((b) => b.feeds?.some((f) => f.feed === feed.id));
+    const state = providerFileState(path, feed, inUse, github, include, exclude);
     return { path, feed, state, format: feed?.format ?? demo.detectedFormat(item, path) };
   });
+}
+
+function nextProviderCheck(item: Entry, cron: Date | undefined, last: { t: string } | undefined, at: number) {
+  if (cron) return timestamp(+cron);
+  if (item.values.trigger === "SQS") return "On queue message";
+  const baseTime = last ? Date.parse(last.t) : at;
+  return timestamp(baseTime + 35 * 60000);
+}
+
+function fileActionSubmitLabel(action: FileActionKind, target: string, alreadyEnabled: boolean) {
+  if (action === "add") return target || alreadyEnabled ? "Add to bundle" : "Create feeds";
+  if (action === "ignore") return "Ignore files";
+  return "Confirm removal";
+}
+
+function fileStatusTone(state: string) {
+  if (state === "New") return "blue";
+  if (state === "In use") return "green";
+  return "muted";
 }
 
 export function ProviderOverview(props: Props) {
@@ -47,18 +76,14 @@ export function ProviderOverview(props: Props) {
   const { at, checking, last } = checks;
   const enabled = item.values.enabled !== "No";
   const cron = item.values.trigger === "Cron" ? nextRuns(String(item.values.cron), 1)?.[0] : undefined;
-  const upcoming = cron
-    ? timestamp(+cron)
-    : item.values.trigger === "SQS"
-      ? "On queue message"
-      : timestamp((last ? Date.parse(last.t) : at) + 35 * 60000);
+  const upcoming = nextProviderCheck(item, cron, last, at);
   const pending = rows.filter((r) => r.state === "New" || r.state === "Matched").length;
   return (
     <CheckResults
       rows={checks.rows}
       facts={[
-        ["Next check", enabled ? upcoming : "Paused"],
-        ["Files to review", pending],
+        { label: "Next check", value: enabled ? upcoming : "Paused" },
+        { label: "Files to review", value: pending },
       ]}
       details={last?.ok === false && <AlertLink alert={providerFailure(data.alerts, item.id)} go={go} />}
     >
@@ -87,6 +112,123 @@ export function ProviderOverview(props: Props) {
   );
 }
 
+function FileSelectionPanel({
+  paths,
+  hidden,
+  action,
+  onChooseAction,
+  affected,
+  canRemove,
+  alreadyEnabled,
+  detected,
+  ambiguous,
+  unresolved,
+  formats,
+  onFormatChange,
+  bundles,
+  target,
+  onAssign,
+  usedCount,
+  editing,
+  error,
+  onClearSelection,
+  onApply,
+}: {
+  paths: string[];
+  hidden: number;
+  action: FileActionKind;
+  onChooseAction: (next: FileActionKind) => void;
+  affected: DetailProps["data"]["bundles"];
+  canRemove: boolean;
+  alreadyEnabled: boolean;
+  detected: string[];
+  ambiguous: ProviderFileRow[];
+  unresolved: boolean;
+  formats: Map<string, FeedFormat>;
+  onFormatChange: (path: string, format: FeedFormat) => void;
+  bundles: DetailProps["data"]["bundles"];
+  target: string;
+  onAssign: (id: string) => void;
+  usedCount: number;
+  editing: boolean;
+  error: string;
+  onClearSelection: () => void;
+  onApply: () => void;
+}) {
+  const actionOptions = [
+    { value: "add", label: "Add to bundle or create feeds" },
+    ...(!affected.length ? [{ value: "ignore", label: "Ignore" }] : []),
+    ...(canRemove ? [{ value: "remove", label: "Remove feeds" }] : []),
+  ];
+  const disableApply = editing || (action === "add" && (unresolved || (!target && alreadyEnabled)));
+  return (
+    <div className="file-selection">
+      <div className="row">
+        <strong>File action</strong>
+        <button className="text-link" onClick={onClearSelection}>
+          Clear selection
+        </button>
+      </div>
+      {hidden > 0 && (
+        <p>
+          {hidden} of {paths.length} selected outside this page.
+        </p>
+      )}
+      <Choice
+        label="File action"
+        options={actionOptions}
+        value={action}
+        onChange={(v) => onChooseAction(v as FileActionKind)}
+      />
+      {action === "add" && detected.length > 0 && <p>Detected · {detected.join(", ")}</p>}
+      {action === "add" && ambiguous.map(({ path }) => (
+        <div key={path} className="field">
+          {escapeControl(path)}
+          <Choice
+            label={"Format for " + escapeControl(path)}
+            inherited="Choose format…"
+            options={formatOptions}
+            value={formats.get(path) ?? ""}
+            onChange={(value) => onFormatChange(path, value as FeedFormat)}
+          />
+        </div>
+      ))}
+      {action === "add" && !unresolved && (
+        <Choice
+          label="Target bundle"
+          value={target}
+          onChange={onAssign}
+          options={[{ value: "", label: "No bundle" }, ...bundles.map((b) => ({ value: b.id, label: b.name }))]}
+        />
+      )}
+      {action === "remove" && (
+        <p>
+          Delete {paths.length} feeds and exclude their files.{" "}
+          {affected.length ? "Rebuild " + affected.map((b) => b.name).join(", ") + "." : ""}
+        </p>
+      )}
+      {action === "ignore" && <p>Exclude these files and disable their unassigned feeds.</p>}
+      {action === "add" && (!alreadyEnabled || !target) && (
+        <p>{alreadyEnabled ? "Selected feeds are already enabled." : "Creates or enables feeds for the selected files."}</p>
+      )}
+      {usedCount > 0 && (
+        <p>
+          Changes affect {usedCount} profile{usedCount === 1 ? "" : "s"}.
+        </p>
+      )}
+      {editing && <Note severity="warning">Apply or cancel provider settings before changing files.</Note>}
+      {error && <Note severity="warning">{error}</Note>}
+      <button
+        className={"action " + (action === "remove" ? "secondary danger" : "primary")}
+        disabled={disableApply}
+        onClick={onApply}
+      >
+        {fileActionSubmitLabel(action, target, alreadyEnabled)}
+      </button>
+    </div>
+  );
+}
+
 export function ProviderFiles(props: Props & { editing: boolean }) {
   const {
     item,
@@ -97,7 +239,7 @@ export function ProviderFiles(props: Props & { editing: boolean }) {
   const [offset, set] = useState(0);
   const [paths, select] = useState<string[]>([]);
   const [expanded, expand] = useState(false);
-  const [action, choose] = useState<"add" | "ignore" | "remove">("add");
+  const [action, choose] = useState<FileActionKind>("add");
   const [formats, setFormats] = useState(new Map<string, FeedFormat>());
   const [target, assign] = useState("");
   const [error, fail] = useState("");
@@ -143,7 +285,7 @@ export function ProviderFiles(props: Props & { editing: boolean }) {
   function apply() {
     try {
       demo.updateFiles(item.id, paths, action, formats, action === "add" ? target : undefined);
-      changed(`${paths.length} file${(paths.length === 1 ? "" : "s")} updated`);
+      changed(`${paths.length} file${paths.length === 1 ? "" : "s"} updated`);
       selectFiles([]);
     } catch (e) {
       fail((e as Error).message);
@@ -187,87 +329,35 @@ export function ProviderFiles(props: Props & { editing: boolean }) {
           />
         </Pop>
         {expanded && (
-          <div className="file-selection">
-            <div className="row">
-              <strong>File action</strong>
-              <button className="text-link" onClick={() => selectFiles([])}>
-                Clear selection
-              </button>
-            </div>
-            {hidden > 0 && (
-              <p>
-                {hidden} of {paths.length} selected outside this page.
-              </p>
-            )}
-            <Choice
-              label="File action"
-              options={[
-                ["add", "Add to bundle or create feeds"],
-                ...(!affected.length ? [["ignore", "Ignore"] as [string, string]] : []),
-                ...(canRemove ? [["remove", "Remove feeds"] as [string, string]] : []),
-              ]}
-              value={action}
-              onChange={(v) => {
-                choose(v as typeof action);
-                fail("");
-              }}
-            />
-            {action === "add" && detected.length > 0 && <p>Detected · {detected.join(", ")}</p>}
-            {action === "add" && ambiguous.map(({ path }) => (
-              <div key={path} className="field">
-                {escapeControl(path)}
-                <Choice
-                  label={"Format for " + escapeControl(path)}
-                  inherited="Choose format…"
-                  options={formatOptions}
-                  value={formats.get(path) ?? ""}
-                  onChange={(value) => {
-                    setFormats(new Map(formats).set(path, value as FeedFormat));
-                    if (!acceptsFeed(bundles.find((b) => b.id === target)?.purpose, value as FeedFormat)) assign("");
-                    fail("");
-                  }}
-                />
-              </div>
-            ))}
-            {action === "add" && !unresolved && (
-              <Choice
-                label="Target bundle"
-                value={target}
-                onChange={assign}
-                options={[["", "No bundle"], ...bundles.map((b) => [b.id, b.name] as [string, string])]}
-              />
-            )}
-            {action === "remove" && (
-              <p>
-                Delete {paths.length} feeds and exclude their files.{" "}
-                {affected.length ? "Rebuild " + affected.map((b) => b.name).join(", ") + "." : ""}
-              </p>
-            )}
-            {action === "ignore" && <p>Exclude these files and disable their unassigned feeds.</p>}
-            {action === "add" && (!alreadyEnabled || !target) && (
-              <p>{alreadyEnabled ? "Selected feeds are already enabled." : "Creates or enables feeds for the selected files."}</p>
-            )}
-            {used.length > 0 && (
-              <p>
-                Changes affect {used.length} profile{used.length === 1 ? "" : "s"}.
-              </p>
-            )}
-            {props.editing && <Note severity="warning">Apply or cancel provider settings before changing files.</Note>}
-            {error && <Note severity="warning">{error}</Note>}
-            <button
-              className={"action " + (action === "remove" ? "secondary danger" : "primary")}
-              disabled={props.editing || (action === "add" && (unresolved || (!target && alreadyEnabled)))}
-              onClick={apply}
-            >
-              {action === "add"
-                ? target || alreadyEnabled
-                  ? "Add to bundle"
-                  : "Create feeds"
-                : action === "ignore"
-                  ? "Ignore files"
-                  : "Confirm removal"}
-            </button>
-          </div>
+          <FileSelectionPanel
+            paths={paths}
+            hidden={hidden}
+            action={action}
+            onChooseAction={(next) => {
+              choose(next);
+              fail("");
+            }}
+            affected={affected}
+            canRemove={canRemove}
+            alreadyEnabled={alreadyEnabled}
+            detected={detected}
+            ambiguous={ambiguous}
+            unresolved={unresolved}
+            formats={formats}
+            onFormatChange={(path, value) => {
+              setFormats(new Map(formats).set(path, value));
+              if (!acceptsFeed(bundles.find((b) => b.id === target)?.purpose, value)) assign("");
+              fail("");
+            }}
+            bundles={bundles}
+            target={target}
+            onAssign={assign}
+            usedCount={used.length}
+            editing={props.editing}
+            error={error}
+            onClearSelection={() => selectFiles([])}
+            onApply={apply}
+          />
         )}
       </div>
       {!!status.length && (
@@ -324,7 +414,7 @@ export function ProviderFiles(props: Props & { editing: boolean }) {
                   escapeControl(path)
                 )}
               </td>
-              <td className={state === "New" ? "blue" : state === "In use" ? "green" : "muted"}>{state}</td>
+              <td className={fileStatusTone(state)}>{state}</td>
             </tr>
           ))}
         </tbody>

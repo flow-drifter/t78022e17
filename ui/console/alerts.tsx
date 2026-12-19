@@ -22,8 +22,20 @@ import {
   LinkRow,
   State,
   ProfileLabel,
+  withUniqueKeys,
+  type FactRow,
 } from "./shared";
 import type { DetailProps } from "./inventory";
+
+function overlapExplanation(warning: boolean, hasBundle: boolean, open: boolean) {
+  if (warning && !hasBundle) {
+    return open
+      ? "This feed is unassigned. These entries have no current impact on DNS traffic."
+      : "This feed was unassigned when checked. The entries had no impact on DNS traffic.";
+  }
+  if (warning) return "The reference list flags these entries for review. It does not change the block.";
+  return "The allow rule takes precedence in profiles that use both bundles.";
+}
 
 function Overlap({ alert, ctx }: { alert: Data["alerts"][number]; ctx: DetailProps }) {
   const { data, go } = ctx;
@@ -52,18 +64,10 @@ function Overlap({ alert, ctx }: { alert: Data["alerts"][number]; ctx: DetailPro
           </small>
         }
       >
-        <p>
-          {warning && !first.bundle
-            ? alert.state === "open"
-              ? "This feed is unassigned. These entries have no current impact on DNS traffic."
-              : "This feed was unassigned when checked. The entries had no impact on DNS traffic."
-            : warning
-              ? "The reference list flags these entries for review. It does not change the block."
-              : "The allow rule takes precedence in profiles that use both bundles."}
-        </p>
-        {findings.slice(0, 5).map((f, i) => (
+        <p>{overlapExplanation(warning, !!first.bundle, alert.state === "open")}</p>
+        {withUniqueKeys(findings.slice(0, 5), (f) => `${f.value}\0${f.feed}\0${f.by_feed}`).map(({ item: f, key }) => (
           <LinkRow
-            key={`${f.value}-${i}`}
+            key={key}
             page="queries"
             go={go}
             search={"name:" + f.value}
@@ -81,6 +85,31 @@ function Overlap({ alert, ctx }: { alert: Data["alerts"][number]; ctx: DetailPro
 
 type AlertProps = { alert: Data["alerts"][number]; ctx: DetailProps };
 type Evidence = ReturnType<DetailProps["demo"]["evidence"]>;
+type AlertHistoryEntry = Data["alerts"][number]["history"][number];
+
+type AlertDetailsPayload = {
+  name?: string;
+  qname?: string;
+  profile?: string;
+  device?: string;
+  lookup?: string;
+  retryAt?: number;
+  record?: string;
+  network?: string;
+  unprotected_from?: string;
+  protected_at?: string;
+  rule?: string;
+  reason?: string;
+  feeds?: { feed: string; category?: string }[];
+  add_to_manual_block?: { feed: string; line: string };
+  status?: string;
+  run?: number;
+  changes?: NonNullable<Data["feeds"][number]["status"]["pending_update"]>["changes"];
+  skipped?: string[];
+  unrecorded_answers?: number;
+  observed?: number;
+  window_s?: number;
+};
 
 export function AlertInspector(props: AlertProps) {
   const { alert, ctx } = props;
@@ -91,14 +120,46 @@ export function AlertInspector(props: AlertProps) {
       tab={ctx.tab}
       setTab={ctx.setTab}
       items={[
-        ["Overview", <AlertOverview {...props} />],
-        [hasEvidence ? "Recorded evidence" : "History", <>
-          {hasEvidence && <RecordedEvidence {...props} evidence={evidence} />}
-          <AlertHistory {...props} evidence={evidence} />
-        </>],
+        { label: "Overview", content: <AlertOverview {...props} /> },
+        {
+          label: hasEvidence ? "Recorded evidence" : "History",
+          content: (
+            <>
+              {hasEvidence && <RecordedEvidence {...props} evidence={evidence} />}
+              <AlertHistory {...props} evidence={evidence} />
+            </>
+          ),
+        },
       ]}
     />
   );
+}
+
+function alertLogSearch(edge: Data["edges"][number] | undefined, alert: Data["alerts"][number]) {
+  if (edge) return edge.online ? "" : edge.id;
+  return alert.feed_provider || alert.feed || "";
+}
+
+function raisedEventLabel(alert: Data["alerts"][number], entry: AlertHistoryEntry, isEarliest: boolean) {
+  if (alert.kind === "dns_redirect_repaired") return "Redirect missing";
+  if (alert.kind === "category_blocked") return "Blocked query";
+  if (alert.kind === "category_answered") return "Feed match";
+  if (alert.kind === "edge_fw_ack_late") {
+    const observed = (entry.detail as { observed?: number } | null)?.observed;
+    if (observed) return `${observed} late confirmations in 5 min`;
+  }
+  return isEarliest ? "Alert opened" : "Detected again";
+}
+
+function historyEventLabel(alert: Data["alerts"][number], entry: AlertHistoryEntry, isEarliest: boolean) {
+  if (entry.change === "repair_verified") return "Repair verified";
+  if (entry.change === "raised") return raisedEventLabel(alert, entry, isEarliest);
+  if (entry.change === "resolved") {
+    if (alert.kind === "edge_fw_ack_late" && !alert.resolved_by_hand) return "Recovered";
+    if (alert.kind === "dns_redirect_repaired" && alert.type === "operational") return "Repair verified";
+    return "Resolved";
+  }
+  return "Reopened";
 }
 
 function AlertHistory({ alert, ctx, evidence }: AlertProps & { evidence: Evidence }) {
@@ -109,14 +170,13 @@ function AlertHistory({ alert, ctx, evidence }: AlertProps & { evidence: Evidenc
     if (restored) events.splice(events.length - 1, 0, { at: restored, change: "repair_verified" });
   }
   const { items, start, pager } = useListPage(events, "events", 6);
-  const logs = ctx.go.link("diagnostics", edge?.online ? edge.id : "core",
-    edge ? (edge.online ? "" : edge.id) : alert.feed_provider || alert.feed || "");
+  const logs = ctx.go.link("diagnostics", edge?.online ? edge.id : "core", alertLogSearch(edge, alert));
   return (
     <Section title="History" action={<a className="text-link" {...logs}>View logs <ArrowUpRight size={14} /></a>}>
       <FactList rows={[
-        ["First seen", relativeTime(alert.first_seen)],
-        [alert.kind === "edge_fw_ack_late" ? "Detections" : "Occurrences", alert.count],
-        ["Type", alert.type === "security" ? "Security" : "Operational"],
+        { label: "First seen", value: relativeTime(alert.first_seen) },
+        { label: alert.kind === "edge_fw_ack_late" ? "Detections" : "Occurrences", value: alert.count },
+        { label: "Type", value: alert.type === "security" ? "Security" : "Operational" },
       ]} />
       <div className="check-history">
         <ol>
@@ -124,21 +184,8 @@ function AlertHistory({ alert, ctx, evidence }: AlertProps & { evidence: Evidenc
             // Live block events share the query time. Replays happen at feed update time.
             const matches = alert.kind === "category_blocked" && entry.change === "raised"
               ? evidence.items.filter((q) => q.ts === entry.at) : [];
-            const query = matches.length === 1 && ctx.data.queries.find((q) => q.id === matches[0]?.id);
-            let label = "Reopened";
-            if (entry.change === "resolved") label = alert.kind === "dns_redirect_repaired" && alert.type === "operational" ? "Repair verified" : "Resolved";
-            if (entry.change === "repair_verified") label = "Repair verified";
-            if (alert.kind === "edge_fw_ack_late" && entry.change === "resolved" && !alert.resolved_by_hand) label = "Recovered";
-            if (entry.change === "raised") {
-              label = start + i === events.length - 1 ? "Alert opened" : "Detected again";
-              if (alert.kind === "dns_redirect_repaired") label = "Redirect missing";
-              if (alert.kind === "category_blocked") label = "Blocked query";
-              if (alert.kind === "category_answered") label = "Feed match";
-              if (alert.kind === "edge_fw_ack_late") {
-                const observed = (entry.detail as { observed?: number } | null)?.observed;
-                if (observed) label = `${observed} late confirmations in 5 min`;
-              }
-            }
+            const query = matches.length === 1 ? ctx.data.queries.find((q) => q.id === matches[0]?.id) : undefined;
+            const label = historyEventLabel(alert, entry, start + i === events.length - 1);
             return (
               <li key={start + i} className="row">
                 {query ? <a className="text-link" {...ctx.go.link("queries", query.id)}>
@@ -166,6 +213,10 @@ function RecordedEvidence({ alert, ctx, evidence }: AlertProps & { evidence: Evi
   function download() {
     saveFile("picket-alert-" + alert.id + ".json", JSON.stringify({ exported_at: new Date().toISOString(), alert: { ...alert, name: alert.title }, evidence }, null, 2), "application/json");
   }
+  const keyedExamples = withUniqueKeys(
+    examples,
+    (example) => `${example.at}\0${example.kind}\0${(example.record as { qname?: string }).qname ?? ""}`,
+  );
   return (
     <>
       <Section title="Recorded evidence">
@@ -186,15 +237,15 @@ function RecordedEvidence({ alert, ctx, evidence }: AlertProps & { evidence: Evi
               <Outcome l={record} />
             </div>
             <FactList rows={[
-              ["Client", record.clientName ?? record.source_addr],
-              ...(record.clientName ? [["Source IP", record.source_addr] as const] : []),
-              ["Profile", record.profileName ?? record.profile],
-              ["Assignment", assignmentAtQuery(record)],
-              ["Response", record.rcode],
-              ["Answer", record.answers.map(ctx.data.display).join(", ") || "—"],
+              { label: "Client", value: record.clientName ?? record.source_addr },
+              ...(record.clientName ? [{ label: "Source IP", value: record.source_addr }] : []),
+              { label: "Profile", value: record.profileName ?? record.profile },
+              { label: "Assignment", value: assignmentAtQuery(record) },
+              { label: "Response", value: record.rcode },
+              { label: "Answer", value: record.answers.map(ctx.data.display).join(", ") || "—" },
               ...(match ? [
-                ["Block bundle", match.bundleName] as const,
-                ["Matching feed", match.feedName] as const,
+                { label: "Block bundle", value: match.bundleName },
+                { label: "Matching feed", value: match.feedName },
               ] : []),
             ]} />
             {match && <code className="rule">{escapeControl(match.rule)}</code>}
@@ -205,13 +256,18 @@ function RecordedEvidence({ alert, ctx, evidence }: AlertProps & { evidence: Evi
       </Section>
       {answers.map((answer) => (
         <Section key={answer.answer_id} title={answer.source === "validator" ? "DNSSEC validator" : "Recorded answer"}>
-          {answer.records.map((line, i) => <code className="rule" key={i}>{ctx.data.display(line)}</code>)}
+          {withUniqueKeys(answer.records, (line) => line).map(({ item: line, key }) => (
+            <code className="rule" key={key}>{ctx.data.display(line)}</code>
+          ))}
         </Section>
       ))}
-      {examples.map((example, i) => (
-        <Section key={i} title="Answer mismatch">
+      {keyedExamples.map(({ item: example, key }) => (
+        <Section key={key} title="Answer mismatch">
           <small>{relativeTime(example.at)}</small>
-          <FactList rows={[["Query", ctx.data.display((example.record as { qname?: string }).qname ?? "")], ["Mismatch", example.kind]]} />
+          <FactList rows={[
+            { label: "Query", value: ctx.data.display((example.record as { qname?: string }).qname ?? "") },
+            { label: "Mismatch", value: example.kind },
+          ]} />
         </Section>
       ))}
       <QuickActions>
@@ -230,168 +286,158 @@ function RecordedEvidence({ alert, ctx, evidence }: AlertProps & { evidence: Evi
   );
 }
 
-function AlertOverview({ alert: a, ctx }: AlertProps) {
-  const { data, demo, changed, go } = ctx;
-  const open = a.state === "open";
-  const d = (a.details ?? {}) as {
-    name?: string;
-    qname?: string;
-    profile?: string;
-    device?: string;
-    lookup?: string;
-    retryAt?: number;
-    record?: string;
-    network?: string;
-    unprotected_from?: string;
-    protected_at?: string;
-    rule?: string;
-    reason?: string;
-    feeds?: { feed: string; category?: string }[];
-    add_to_manual_block?: { feed: string; line: string };
-    status?: string;
-    run?: number;
-    changes?: NonNullable<Data["feeds"][number]["status"]["pending_update"]>["changes"];
-    skipped?: string[];
-    unrecorded_answers?: number;
-    observed?: number;
-    window_s?: number;
-  };
-  const crosscheck = a.kind === "crosscheck_paused";
-  const late = a.kind === "edge_fw_ack_late";
-  const repaired = a.kind === "dns_redirect_repaired";
-  const network = repaired ? data.networks.find((n) => n.edge === a.edge && n.id === d.network) : undefined;
-  const edge = data.edges.find((e) => e.id === a.edge);
-  const feed = data.feeds.find((f) => f.id === a.feed);
-  const bundle = data.bundles.find((b) => b.id === a.bundle);
-  const device = data.clients.find((c) => c.mac === d.device);
-  const profile = data.profiles.find((p) => p.id === d.profile);
-  const domain = d.name || d.qname;
-  const suggestion = d.add_to_manual_block;
-  const saved = suggestion && data.rules.some((r) => r.feed === suggestion.feed && r.text === suggestion.line);
-  const held = feed && matchesUpdate(a, feed, feed.status.pending_update?.run) && feed.status.pending_update;
-  const rejected = feed && d.status === "rejected" && matchesUpdate(a, feed, feed.status.latest_run?.id)
-    ? feed.status.latest_run : undefined;
-  const guidance: Record<string, string> = {
-    guard_missing:
-      "Install Picket Guard on this gateway. Check that its self-test passes and the status changes to Enforcing. Resolving this alert alone leaves the gateway unprotected by Guard.",
-    edge_offline:
-      "Check power and connectivity at the site, then check when the edge last reported. Resolving this alert won’t reconnect the edge. The demo raises it again after eight seconds if still offline.",
-    category_blocked: d.feeds?.some((f) => f.category === "security")
-      ? "A security feed blocked this DNS request. Review the recorded reply and check the device for repeated attempts."
-      : "The request was blocked. Check the query and the matching feed before deciding whether the device needs attention.",
-    category_answered: d.unrecorded_answers
-      ? "No full query was retained. Review the provider’s suggested rule before applying it."
-      : "Check the device and its DNS profile. The feed now lists the requested domain.",
-    dnssec_bogus: "Check the domain’s signatures and compare recent queries for validation failures.",
-    wire_mismatch: "Compare the edge release and the logged answer. Check for further mismatches before resolving.",
-    feed_added:
-      a.severity === "info"
+function alertGuidanceText(a: Data["alerts"][number], d: AlertDetailsPayload): string | undefined {
+  switch (a.kind) {
+    case "guard_missing":
+      return "Install Picket Guard on this gateway. Check that its self-test passes and the status changes to Enforcing. Resolving this alert alone leaves the gateway unprotected by Guard.";
+    case "edge_offline":
+      return "Check power and connectivity at the site, then check when the edge last reported. Resolving this alert won’t reconnect the edge. The demo raises it again after eight seconds if still offline.";
+    case "category_blocked":
+      return d.feeds?.some((f) => f.category === "security")
+        ? "A security feed blocked this DNS request. Review the recorded reply and check the device for repeated attempts."
+        : "The request was blocked. Check the query and the matching feed before deciding whether the device needs attention.";
+    case "category_answered":
+      return d.unrecorded_answers
+        ? "No full query was retained. Review the provider’s suggested rule before applying it."
+        : "Check the device and its DNS profile. The feed now lists the requested domain.";
+    case "dnssec_bogus":
+      return "Check the domain’s signatures and compare recent queries for validation failures.";
+    case "wire_mismatch":
+      return "Compare the edge release and the logged answer. Check for further mismatches before resolving.";
+    case "feed_added":
+      return a.severity === "info"
         ? "Review the new files together. Add the ones you want to a bundle or ignore them."
-        : "The feed limit prevented this check from creating some feeds. You can still select these files. Review capacity under Settings → Feed limits.",
-  };
-  function change(action: "resolve" | "reopen" | "delete") {
-    demo.updateAlert(a.id, action);
-    if (action === "delete") go("alerts");
-    changed(action === "delete" ? "Alert deleted" : action === "resolve" ? "Alert resolved" : "Alert reopened");
+        : "The feed limit prevented this check from creating some feeds. You can still select these files. Review capacity under Settings → Feed limits.";
+    default:
+      return undefined;
   }
-  const relatedFeeds = data.feeds.filter(
-    (f) => f.id !== feed?.id && (d.feeds?.some((m) => m.feed === f.id) || f.id === suggestion?.feed),
-  );
-  const query = domain && !d.unrecorded_answers ? domain : undefined;
-  const recorded = query && d.record && data.queries.find((q) => q.id === d.record);
-  const provider = open && a.kind === "feed_added" && data.providers.find((p) => p.id === a.feed_provider);
-  const failedProvider = a.kind === "feed_provider_down" && data.providers.find((p) => p.id === a.feed_provider);
-  const lookup = data.lookups.find((p) => p.id === d.lookup);
-  const links = [
-    lookup && "Related lookup provider",
-    failedProvider ? "Related feed provider" : undefined,
-    a.edge && "Affected device",
-    network && "Affected network",
-    device && "Affected device",
-    a.feed && "Related feed",
-    a.bundle && "Related bundle",
-    profile && "Related profile",
-    recorded && "Related query",
-    ...relatedFeeds.map(() => "Related feed"),
-  ].filter(Boolean);
-  const related = { go, showType: links.length > 1 };
-  const resolution = open ? (
-    <ActionHint hint="Mark this alert as resolved. It can return if the problem continues.">
-      <button className="action secondary" onClick={() => change("resolve")}>
-        <Check /> Resolve
-      </button>
-    </ActionHint>
-  ) : a.resolved_by_hand ? (
-    <ActionHint hint="Move this alert back to the open list for further investigation.">
-      <button className="action secondary" onClick={() => change("reopen")}>
-        <RotateCcw /> Reopen
-      </button>
-    </ActionHint>
-  ) : (
+}
+
+const ALERT_CHANGE_MESSAGES = {
+  delete: "Alert deleted",
+  resolve: "Alert resolved",
+  reopen: "Alert reopened",
+} as const;
+
+function alertStateLabel(open: boolean, resolvedByHand: boolean) {
+  if (open) return "Open";
+  return resolvedByHand ? "Resolved" : "Cleared automatically";
+}
+
+function firewallDelayMessage(open: boolean, resolvedByHand: boolean) {
+  if (open) return "Check firewall helper load and the gateway’s acknowledgement timeout.";
+  return resolvedByHand ? "Resolved manually." : "The gateway reported five minutes without a late confirmation.";
+}
+
+function crosscheckMessage(open: boolean, status?: string) {
+  if (open) return "Choose a separate provider for independent checks or finish changing device DNS. Checks resume automatically.";
+  if (status === "disabled") return "Independent checks were turned off.";
+  return "The providers are separate again. Independent checks resumed automatically.";
+}
+
+function AlertResolutionButton({
+  open,
+  resolvedByHand,
+  onChange,
+}: {
+  open: boolean;
+  resolvedByHand: boolean;
+  onChange: (action: "resolve" | "reopen") => void;
+}) {
+  if (open) {
+    return (
+      <ActionHint hint="Mark this alert as resolved. It can return if the problem continues.">
+        <button className="action secondary" onClick={() => onChange("resolve")}>
+          <Check /> Resolve
+        </button>
+      </ActionHint>
+    );
+  }
+  if (resolvedByHand) {
+    return (
+      <ActionHint hint="Move this alert back to the open list for further investigation.">
+        <button className="action secondary" onClick={() => onChange("reopen")}>
+          <RotateCcw /> Reopen
+        </button>
+      </ActionHint>
+    );
+  }
+  return (
     <UnavailableAction reason="Only alerts resolved by hand can be reopened.">
       <RotateCcw /> Reopen
     </UnavailableAction>
   );
-  return (
-    <>
-      <Identity
-        icon={<div className={"emblem " + alertColour(a)}><AlertIcon severity={a.severity} state={a.state} /></div>}
-        title={a.name}
-      >
-        <State tone={open ? "amber" : "green"}>
-          {open ? "Open" : a.resolved_by_hand ? "Resolved" : "Cleared automatically"}
-        </State>{" "}
-        · {a.severity} · {relativeTime(a.last_seen)}
-      </Identity>
-      {a.kind === "temporary_allow_refused" && (
+}
+
+function AlertSpecificSections({
+  a,
+  d,
+  ctx,
+  edge,
+}: {
+  a: Data["alerts"][number];
+  d: AlertDetailsPayload;
+  ctx: DetailProps;
+  edge?: Data["edges"][number];
+}) {
+  const { data, go } = ctx;
+  const open = a.state === "open";
+  switch (a.kind) {
+    case "temporary_allow_refused":
+      return (
         <Section title="Temporary allow refused">
           <p>{data.display(d.name ?? "")} · {escapeControl(d.reason ?? "")}</p>
           <p>Check the device’s current network before requesting access again.</p>
         </Section>
-      )}
-      {late && (
+      );
+    case "edge_fw_ack_late":
+      return (
         <Section title="Firewall delay" action={edge && (
           <a className="text-link" {...go.link("diagnostics", edge.id, "firewall")}>View logs <ArrowUpRight size={14} /></a>
         )}>
           <p>{d.observed} late confirmations in {(d.window_s ?? 300) / 60} minutes. DNS replied before the firewall confirmed access. Some devices may have had to retry.</p>
-          <p>{open ? "Check firewall helper load and the gateway’s acknowledgement timeout."
-            : a.resolved_by_hand ? "Resolved manually." : "The gateway reported five minutes without a late confirmation."}</p>
+          <p>{firewallDelayMessage(open, a.resolved_by_hand)}</p>
         </Section>
-      )}
-      {crosscheck && (
+      );
+    case "crosscheck_paused":
+      return (
         <Section title="Provider conflict" action={
           <a className="text-link" {...go.link("settings", "crosscheck")}>Settings <ArrowUpRight /></a>
         }>
           <p>{escapeControl(d.reason ?? "")} Device DNS continued to work.</p>
-          <p>{open ? "Choose a separate provider for independent checks or finish changing device DNS. Checks resume automatically."
-            : d.status === "disabled" ? "Independent checks were turned off." : "The providers are separate again. Independent checks resumed automatically."}</p>
+          <p>{crosscheckMessage(open, d.status)}</p>
         </Section>
-      )}
-      {a.kind === "lookup_paused" && (
+      );
+    case "lookup_paused":
+      return (
         <Section title="Lookups paused">
           <p>Core paused background checks after repeated refusals. Cached verdicts remained available.</p>
           {d.retryAt && <p>Scheduled retry · {timestamp(d.retryAt)}</p>}
         </Section>
-      )}
-      {a.kind === "safety_check_incomplete" && (
+      );
+    case "safety_check_incomplete":
+      return (
         <Section title="Check skipped">
           <p>{escapeControl(d.reason ?? "")} No results were recorded for this comparison. DNS filtering continues.</p>
           {open && <p>Review the feed and reduce the size of the reference bundle before the next check.</p>}
         </Section>
-      )}
-      {a.kind === "network_cleanup_failed" && (
+      );
+    case "network_cleanup_failed":
+      return (
         <Section title="Network cleanup">
           <p>{escapeControl(d.reason ?? "")}</p>
           {open && <p>Check the gateway’s UniFi write permissions. Picket will retry automatically.</p>}
         </Section>
-      )}
-      {a.kind === "edge_activation_failed" && (
+      );
+    case "edge_activation_failed":
+      return (
         <Section title="Application failure">
           <p>{escapeControl(d.reason ?? "")}</p>
           <p>{open ? "Check the gateway logs for the failed change." : "The gateway later confirmed the settings were active."}</p>
         </Section>
-      )}
-      {repaired && (
+      );
+    case "dns_redirect_repaired":
+      return (
         <Section title="Action taken">
           <code className="rule">{escapeControl(d.rule ?? "")}</code>
           {d.unprotected_from && d.protected_at ? (
@@ -399,8 +445,8 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
               <p>Picket restored the DNS redirect and the gateway firewall rule. Both were missing for {Math.round((Date.parse(d.protected_at) - Date.parse(d.unprotected_from)) / 1000)} seconds.</p>
               <p>DNS requests could have reached the gateway unfiltered. Traffic during this interval is unknown.</p>
               <FactList rows={[
-                ["Protection lost", timestamp(d.unprotected_from)],
-                ["Protection restored", timestamp(d.protected_at)],
+                { label: "Protection lost", value: timestamp(d.unprotected_from) },
+                { label: "Protection restored", value: timestamp(d.protected_at) },
               ]} />
               {open && <p>Review UniFi traffic logs for this interval before resolving the alert.</p>}
             </>
@@ -408,146 +454,312 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
             <p>Picket recreated the missing UniFi rule and verified the redirect. The firewall blocked direct DNS requests throughout the repair.</p>
           )}
         </Section>
-      )}
-      {a.checks ? (
-        <CheckResults
-          title={rejected ? "Feed check" : "Provider check"}
-          rows={a.checks}
-          failure={rejected ? "Rejected" : "Failed"}
-          facts={[
-            ["Checked", relativeTime(a.last_seen)],
-            ...(rejected?.parse ? [
-              ["Feed update", `#${rejected.id}`] as const,
-              ["Unreadable lines", fmt(rejected.parse.errors ?? 0) + " of " + fmt(rejected.parse.rule_lines ?? 0)] as const,
-            ] : []),
-          ]}
-          details={<>
-            {rejected?.parse?.error_samples?.map((line) => (
-              <div className="rejected-line" key={line.line_no}>
-                <small>Line {line.line_no} · {escapeControl(line.reason)}</small>
-                <code className="rule">{escapeControl(line.text)}</code>
-              </div>
-            ))}
-            {open && <p className="check-advice">{rejected
-              ? "Check the file format and correct the source before retrying."
-              : "Open the provider and select Check now. A successful check clears this alert."}</p>}
-          </>}
-        />
-      ) : a.kind === "feed_held" && d.status === "held" ? (
-        <Section title={held ? "Review held update" : "Update at time of alert"} action={d.run && <small>Feed update #{d.run}</small>}>
-          {(d.changes ?? (held ? held.changes : [])).map((c) => (
-            <div key={c.rule_type}>
-              <div className="figures">
-                <div>
-                  <small>{c.rule_type.toUpperCase()} rules added</small>
-                  <strong className="green">+{fmt(c.added)}</strong>
-                </div>
-                <div>
-                  <small>Removed</small>
-                  <strong className="red">−{fmt(c.removed)}</strong>
-                </div>
-              </div>
-              <FactList rows={[
-                ["Total changes", fmt(c.added + c.removed)],
-                ["Change limit", fmt(c.limit)],
-                ["Previous total", fmt(c.previous)],
-                ["Proposed total", fmt(c.previous + c.added - c.removed)],
-              ]} />
+      );
+    default:
+      return null;
+  }
+}
+
+function AlertCheckSection({
+  a,
+  open,
+  rejected,
+}: {
+  a: Data["alerts"][number];
+  open: boolean;
+  rejected?: Data["feeds"][number]["status"]["latest_run"];
+}) {
+  const parseFacts: FactRow[] = rejected?.parse ? [
+    { label: "Feed update", value: `#${rejected.id}` },
+    { label: "Unreadable lines", value: fmt(rejected.parse.errors ?? 0) + " of " + fmt(rejected.parse.rule_lines ?? 0) },
+  ] : [];
+  const advice = rejected
+    ? "Check the file format and correct the source before retrying."
+    : "Open the provider and select Check now. A successful check clears this alert.";
+  return (
+    <CheckResults
+      title={rejected ? "Feed check" : "Provider check"}
+      rows={a.checks ?? []}
+      failure={rejected ? "Rejected" : "Failed"}
+      facts={[{ label: "Checked", value: relativeTime(a.last_seen) }, ...parseFacts]}
+      details={<>
+        {rejected?.parse?.error_samples?.map((line) => (
+          <div className="rejected-line" key={line.line_no}>
+            <small>Line {line.line_no} · {escapeControl(line.reason)}</small>
+            <code className="rule">{escapeControl(line.text)}</code>
+          </div>
+        ))}
+        {open && <p className="check-advice">{advice}</p>}
+      </>}
+    />
+  );
+}
+
+function HeldUpdateSection({
+  d,
+  held,
+}: {
+  d: AlertDetailsPayload;
+  held?: NonNullable<Data["feeds"][number]["status"]["pending_update"]>;
+}) {
+  const changes = d.changes ?? (held ? held.changes : []);
+  return (
+    <Section title={held ? "Review held update" : "Update at time of alert"} action={d.run && <small>Feed update #{d.run}</small>}>
+      {changes.map((c) => (
+        <div key={c.rule_type}>
+          <div className="figures">
+            <div>
+              <small>{c.rule_type.toUpperCase()} rules added</small>
+              <strong className="green">+{fmt(c.added)}</strong>
             </div>
-          ))}
-          {held && <p>The previous list is still active. Resolving the alert alone leaves the update on hold.</p>}
-        </Section>
-      ) : (
-        open &&
-        guidance[a.kind] && (
-          <Section title="Recommended action">
-            <p>{guidance[a.kind]}</p>
-            {a.kind === "feed_added" &&
-              d.skipped?.map((path) => (
-                <code key={path} className="rule">
-                  {escapeControl(path)}
-                </code>
-              ))}
-            {saved && <p className="green">Rule added to manual block feed</p>}
-          </Section>
-        )
+            <div>
+              <small>Removed</small>
+              <strong className="red">−{fmt(c.removed)}</strong>
+            </div>
+          </div>
+          <FactList rows={[
+            { label: "Total changes", value: fmt(c.added + c.removed) },
+            { label: "Change limit", value: fmt(c.limit) },
+            { label: "Previous total", value: fmt(c.previous) },
+            { label: "Proposed total", value: fmt(c.previous + c.added - c.removed) },
+          ]} />
+        </div>
+      ))}
+      {held && <p>The previous list is still active. Resolving the alert alone leaves the update on hold.</p>}
+    </Section>
+  );
+}
+
+function AlertCheckOrGuidance({
+  a,
+  d,
+  held,
+  rejected,
+  saved,
+}: {
+  a: Data["alerts"][number];
+  d: AlertDetailsPayload;
+  held?: NonNullable<Data["feeds"][number]["status"]["pending_update"]>;
+  rejected?: Data["feeds"][number]["status"]["latest_run"];
+  saved?: boolean;
+}) {
+  const open = a.state === "open";
+  if (a.checks) return <AlertCheckSection a={a} open={open} rejected={rejected} />;
+  if (a.kind === "feed_held" && d.status === "held") return <HeldUpdateSection d={d} held={held} />;
+  const advice = open ? alertGuidanceText(a, d) : undefined;
+  if (!advice) return null;
+  return (
+    <Section title="Recommended action">
+      <p>{advice}</p>
+      {a.kind === "feed_added" &&
+        d.skipped?.map((path) => (
+          <code key={path} className="rule">
+            {escapeControl(path)}
+          </code>
+        ))}
+      {saved && <p className="green">Rule added to manual block feed</p>}
+    </Section>
+  );
+}
+
+function collectRelatedLinkTitles(params: {
+  a: Data["alerts"][number];
+  lookup?: Data["lookups"][number];
+  failedProvider?: Data["providers"][number];
+  network?: Data["networks"][number];
+  device?: Data["clients"][number];
+  profile?: Data["profiles"][number];
+  recorded?: Data["queries"][number];
+  relatedFeeds: Data["feeds"];
+}) {
+  const { a, lookup, failedProvider, network, device, profile, recorded, relatedFeeds } = params;
+  const titles: string[] = [];
+  if (lookup) titles.push("Related lookup provider");
+  if (failedProvider) titles.push("Related feed provider");
+  if (a.edge) titles.push("Affected device");
+  if (network) titles.push("Affected network");
+  if (device) titles.push("Affected device");
+  if (a.feed) titles.push("Related feed");
+  if (a.bundle) titles.push("Related bundle");
+  if (profile) titles.push("Related profile");
+  if (recorded) titles.push("Related query");
+  for (const _ of relatedFeeds) titles.push("Related feed");
+  return titles;
+}
+
+function AlertRelatedSection({
+  a,
+  ctx,
+  edge,
+  network,
+  feed,
+  bundle,
+  device,
+  profile,
+  failedProvider,
+  lookup,
+  relatedFeeds,
+  recorded,
+  query,
+}: {
+  a: Data["alerts"][number];
+  ctx: DetailProps;
+  edge?: Data["edges"][number];
+  network?: Data["networks"][number];
+  feed?: Data["feeds"][number];
+  bundle?: Data["bundles"][number];
+  device?: Data["clients"][number];
+  profile?: Data["profiles"][number];
+  failedProvider?: Data["providers"][number];
+  lookup?: Data["lookups"][number];
+  relatedFeeds: Data["feeds"];
+  recorded?: Data["queries"][number];
+  query?: string;
+}) {
+  const { data, go } = ctx;
+  if (a.overlaps) return <Overlap alert={a} ctx={ctx} />;
+  const linkTitles = collectRelatedLinkTitles({ a, lookup, failedProvider, network, device, profile, recorded, relatedFeeds });
+  if (!linkTitles.length) return null;
+  const related = { go, showType: linkTitles.length > 1 };
+  return (
+    <Section title={linkTitles.length === 1 ? linkTitles[0] : "Related items"}>
+      {lookup && <LinkRow {...related} page="lookups" id={lookup.id} label={lookup.name} icon={<Globe />} />}
+      {failedProvider && (
+        <LinkRow {...related} page="providers" id={failedProvider.id} label={failedProvider.name} icon={<CloudDownload />} />
       )}
-      {!late && !crosscheck && (!repaired || a.type === "security") && <QuickActions>
-        {provider && (
-          <ActionHint hint={"Open " + provider.name + " files to create feeds, assign them to a bundle or ignore them."}>
-            <a className="action secondary" {...go.link("providers", provider.id, "", "Files")}>
-              <Files /> Review files
-            </a>
-          </ActionHint>
-        )}
-        {query && !recorded && (
-          <ActionHint hint={"Find queries for " + data.display(query) + " in the query log."}>
-            <a className="action secondary" {...go.link("queries", undefined, query)}>
-              <Search /> Search queries
-            </a>
-          </ActionHint>
-        )}
-        {held && <HeldActions feed={feed} ctx={ctx} />}
-        {open && suggestion && !saved && (
-          <PanelAction
-            label="Add to manual block feed"
-            hint="Review a rule to block the domain and its subdomains for every profile using the manual block feed."
-            icon={<ShieldBan />}
-            title="New block rule"
-            submit="Add rule"
-            apply={() => {
-              demo.addRule(suggestion.feed, suggestion.line);
-              changed("Rule added to manual block feed");
-            }}
-          >
-            <code className="rule">{escapeControl(suggestion.line)}</code>
-            <p>
-              This covers the domain and its subdomains for all profiles using this feed. Resolve the alert separately after
-              review.
-            </p>
-          </PanelAction>
-        )}
-        {resolution}
-      </QuickActions>}
-      {a.overlaps ? (
-        <Overlap alert={a} ctx={ctx} />
-      ) : (
-        links.length > 0 && (
-          <Section title={links.length === 1 ? links[0] : "Related items"}>
-            {lookup && <LinkRow {...related} page="lookups" id={lookup.id} label={lookup.name} icon={<Globe />} />}
-            {failedProvider && (
-              <LinkRow {...related} page="providers" id={failedProvider.id} label={failedProvider.name} icon={<CloudDownload />} />
-            )}
-            {feed && <FeedLink feed={feed} {...related} />}
-            {bundle && <LinkRow {...related} page="bundles" id={bundle.id} label={bundle.name} icon={<Layers />} />}
-            {edge && <LinkRow {...related} page="unifi" id={edge.gatewayId} label={<GatewayLabel data={data} edge={edge.id} />} />}
-            {network && <LinkRow {...related} page="networks" id={network.id} label={network.name} meta="Network" icon={<Network />} />}
-            {device && <LinkRow {...related} page="clients" id={device.id} label={<DeviceLabel device={device} />} />}
-            {profile && (
-              <LinkRow
-                {...related}
-                page="profiles"
-                id={profile.id}
-                label={<ProfileLabel data={data} id={profile.id} />}
-                icon={<Shield />}
-              />
-            )}
-            {relatedFeeds.map((f) => (
-              <FeedLink key={f.id} feed={f} {...related} />
-            ))}
-            {recorded && <LinkRow {...related} page="queries" id={recorded.id} label={data.display(query)} icon={<Globe />} />}
-            {a.edge && !edge && <p>Edge removed</p>}
-            {a.feed && !feed && <p>Feed removed</p>}
-            {a.bundle && !bundle && <p>Bundle removed</p>}
-          </Section>
-        )
+      {feed && <FeedLink feed={feed} {...related} />}
+      {bundle && <LinkRow {...related} page="bundles" id={bundle.id} label={bundle.name} icon={<Layers />} />}
+      {edge && <LinkRow {...related} page="unifi" id={edge.gatewayId} label={<GatewayLabel data={data} edge={edge.id} />} />}
+      {network && <LinkRow {...related} page="networks" id={network.id} label={network.name} meta="Network" icon={<Network />} />}
+      {device && <LinkRow {...related} page="clients" id={device.id} label={<DeviceLabel device={device} />} />}
+      {profile && (
+        <LinkRow
+          {...related}
+          page="profiles"
+          id={profile.id}
+          label={<ProfileLabel data={data} id={profile.id} />}
+          icon={<Shield />}
+        />
       )}
-      {!((late || crosscheck) && open) && <div className="delete-row">
-        <Action danger label="Delete" title="Delete this alert?" submit="Delete alert" apply={() => change("delete")}>
-          <p>{a.name}</p>
-          <p>Its history and evidence will be removed. The cause can still trigger another alert.</p>
-        </Action>
-      </div>}
+      {relatedFeeds.map((f) => (
+        <FeedLink key={f.id} feed={f} {...related} />
+      ))}
+      {recorded && query && <LinkRow {...related} page="queries" id={recorded.id} label={data.display(query)} icon={<Globe />} />}
+      {a.edge && !edge && <p>Edge removed</p>}
+      {a.feed && !feed && <p>Feed removed</p>}
+      {a.bundle && !bundle && <p>Bundle removed</p>}
+    </Section>
+  );
+}
+
+function resolveAlertContext(a: Data["alerts"][number], d: AlertDetailsPayload, data: Data) {
+  const open = a.state === "open";
+  const repaired = a.kind === "dns_redirect_repaired";
+  const feed = data.feeds.find((f) => f.id === a.feed);
+  const suggestion = d.add_to_manual_block;
+  const domain = d.name || d.qname;
+  const query = domain && !d.unrecorded_answers ? domain : undefined;
+  return {
+    open,
+    network: repaired ? data.networks.find((n) => n.edge === a.edge && n.id === d.network) : undefined,
+    edge: data.edges.find((e) => e.id === a.edge),
+    feed,
+    bundle: data.bundles.find((b) => b.id === a.bundle),
+    device: data.clients.find((c) => c.mac === d.device),
+    profile: data.profiles.find((p) => p.id === d.profile),
+    suggestion,
+    saved: !!suggestion && data.rules.some((r) => r.feed === suggestion.feed && r.text === suggestion.line),
+    held: feed && matchesUpdate(a, feed, feed.status.pending_update?.run) ? (feed.status.pending_update ?? undefined) : undefined,
+    rejected: feed && d.status === "rejected" && matchesUpdate(a, feed, feed.status.latest_run?.id) ? feed.status.latest_run : undefined,
+    relatedFeeds: data.feeds.filter((f) => f.id !== feed?.id && (d.feeds?.some((m) => m.feed === f.id) || f.id === suggestion?.feed)),
+    query,
+    recorded: query && d.record ? data.queries.find((q) => q.id === d.record) : undefined,
+    provider: open && a.kind === "feed_added" ? data.providers.find((p) => p.id === a.feed_provider) : undefined,
+    failedProvider: a.kind === "feed_provider_down" ? data.providers.find((p) => p.id === a.feed_provider) : undefined,
+    lookup: data.lookups.find((p) => p.id === d.lookup),
+  };
+}
+
+function AlertOverview({ alert: a, ctx }: AlertProps) {
+  const { data, demo, changed, go } = ctx;
+  const d = (a.details ?? {}) as AlertDetailsPayload;
+  const crosscheck = a.kind === "crosscheck_paused";
+  const late = a.kind === "edge_fw_ack_late";
+  const repaired = a.kind === "dns_redirect_repaired";
+  const {
+    open, network, edge, feed, bundle, device, profile, suggestion, saved, held, rejected,
+    relatedFeeds, query, recorded, provider, failedProvider, lookup,
+  } = resolveAlertContext(a, d, data);
+  const showQuickActions = !late && !crosscheck && (!repaired || a.type === "security");
+  const canDelete = !((late || crosscheck) && open);
+  function change(action: "resolve" | "reopen" | "delete") {
+    demo.updateAlert(a.id, action);
+    if (action === "delete") go("alerts");
+    changed(ALERT_CHANGE_MESSAGES[action]);
+  }
+  return (
+    <>
+      <Identity
+        icon={<div className={"emblem " + alertColour(a)}><AlertIcon severity={a.severity} state={a.state} /></div>}
+        title={a.name}
+      >
+        <State tone={open ? "amber" : "green"}>{alertStateLabel(open, a.resolved_by_hand)}</State>{" "}
+        · {a.severity} · {relativeTime(a.last_seen)}
+      </Identity>
+      <AlertSpecificSections a={a} d={d} ctx={ctx} edge={edge} />
+      <AlertCheckOrGuidance a={a} d={d} held={held} rejected={rejected} saved={saved} />
+      {showQuickActions && (
+        <QuickActions>
+          {provider && (
+            <ActionHint hint={"Open " + provider.name + " files to create feeds, assign them to a bundle or ignore them."}>
+              <a className="action secondary" {...go.link("providers", provider.id, "", "Files")}>
+                <Files /> Review files
+              </a>
+            </ActionHint>
+          )}
+          {query && !recorded && (
+            <ActionHint hint={"Find queries for " + data.display(query) + " in the query log."}>
+              <a className="action secondary" {...go.link("queries", undefined, query)}>
+                <Search /> Search queries
+              </a>
+            </ActionHint>
+          )}
+          {held && feed && <HeldActions feed={feed} ctx={ctx} />}
+          {open && suggestion && !saved && (
+            <PanelAction
+              label="Add to manual block feed"
+              hint="Review a rule to block the domain and its subdomains for every profile using the manual block feed."
+              icon={<ShieldBan />}
+              title="New block rule"
+              submit="Add rule"
+              apply={() => {
+                demo.addRule(suggestion.feed, suggestion.line);
+                changed("Rule added to manual block feed");
+              }}
+            >
+              <code className="rule">{escapeControl(suggestion.line)}</code>
+              <p>
+                This covers the domain and its subdomains for all profiles using this feed. Resolve the alert separately after
+                review.
+              </p>
+            </PanelAction>
+          )}
+          <AlertResolutionButton open={open} resolvedByHand={a.resolved_by_hand} onChange={change} />
+        </QuickActions>
+      )}
+      <AlertRelatedSection
+        a={a} ctx={ctx} edge={edge} network={network} feed={feed} bundle={bundle}
+        device={device} profile={profile} failedProvider={failedProvider} lookup={lookup}
+        relatedFeeds={relatedFeeds} recorded={recorded} query={query}
+      />
+      {canDelete && (
+        <div className="delete-row">
+          <Action danger label="Delete" title="Delete this alert?" submit="Delete alert" apply={() => change("delete")}>
+            <p>{a.name}</p>
+            <p>Its history and evidence will be removed. The cause can still trigger another alert.</p>
+          </Action>
+        </div>
+      )}
     </>
   );
 }

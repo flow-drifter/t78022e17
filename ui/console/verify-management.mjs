@@ -534,7 +534,7 @@ try {
   assert.equal(await page.evaluate(() => window.copiedURL), "https://core.example:8444/lists/block-common.suricata.tar.gz");
   await btn("Copy Suricata rules URL");
   assert.equal(await page.evaluate(() => window.copiedURL), "https://core.example:8444/lists/block-common.rules");
-  const feedback = at('.suricata-download.subscription [role="status"]');
+  const feedback = at(".suricata-download.subscription").getByRole("status");
   assert.equal(await feedback.innerText(), "Copied");
   await page.evaluate(() => {
     navigator.clipboard.writeText = async () => { throw new Error("Permission denied"); };
@@ -867,7 +867,7 @@ try {
   await choose("Schedule (UTC)", "Weekly");
   await choose("Run on", "Wednesday");
   await fill("Run at (UTC)", "13:35");
-  assert.match(await panel.locator(".schedule small").innerText(), /13:35.*13:35 UTC/);
+  assert.match(await panel.locator(".schedule").getByRole("status").innerText(), /13:35.*13:35 UTC/);
   await choose("Schedule (UTC)", "Custom cron");
   assert.equal(await field("Cron expression").inputValue(), "35 13 * * 3");
   await fill("Cron expression", "75 * * * *");
@@ -1349,7 +1349,7 @@ try {
   assert.ok(Number(await panel.locator(".chart-total span").first().innerText()) > 0);
   const failedLookups = panel.locator(".lookup-figures .violet");
   await failedLookups.click();
-  assert.match(await panel.locator(".chart-total").innerText(), /\d+ of \d+ lookups/);
+  assert.match(await panel.locator(".chart-total").innerText(), /^\d+ of \d+ lookups$/);
   await failedLookups.click();
   assert.equal(await panel.locator('.lookup-figures [aria-pressed="true"]').count(), 3);
   const quad9Id = new URL(page.url()).hash.split("/")[1];

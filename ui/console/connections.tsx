@@ -5,53 +5,67 @@ import { isIpAddress } from "../src/lib/ip";
 import { pemProblem } from "../src/lib/pem";
 import type { Area, Entry, Values } from "./catalog";
 import type { DetailProps } from "./inventory";
-import { FactList, GatewayLabel, LinkRow, Section, TestResult } from "./shared";
+import { FactList, type FactRow, GatewayLabel, LinkRow, Section, TestResult } from "./shared";
 import { type Data } from "./model";
 import { icons } from "./icons";
+
+function validateQueue(values: Values) {
+  const queue = /^https:\/\/sqs\.[a-z0-9-]{1,32}\.amazonaws\.com\/\d{12}\/([A-Za-z0-9_-]+(?:\.fifo)?)$/.exec(
+    String(values.url),
+  );
+  if (!queue?.[1] || queue[1].length > 80) {
+    throw Error("Use a queue URL like https://sqs.eu-west-1.amazonaws.com/123456789012/lists.");
+  }
+  if (!values.accessSecret && !/^[a-zA-Z0-9]{16,128}$/.test(String(values.access))) {
+    throw Error("Use 16–128 letters or numbers for the access key ID, or choose a secret.");
+  }
+}
+
+function validateProxyEndpoint(address: string) {
+  const endpoint = /^(?:\[([:\da-fA-F.]+)\]|([\d.]+)):(\d{1,5})$/.exec(address);
+  const host = endpoint?.[1] ?? endpoint?.[2] ?? "";
+  const port = Number(endpoint?.[3]);
+  const invalidIpv6Brackets = !!endpoint?.[1] && !endpoint[1].includes(":");
+  if (!endpoint || !isIpAddress(host) || invalidIpv6Brackets || port < 1 || port > 65535) {
+    throw Error("Enter an IP address and port, e.g. 192.0.2.10:443 or [2001:db8::1]:443.");
+  }
+}
+
+function validateProxy(id: string, values: Values, data: Data) {
+  validateProxyEndpoint(String(values.address));
+  if (values.core !== "Yes") {
+    if (values.reach === "No gateways") throw Error("Allow Core or at least one gateway to use this proxy.");
+    if ([...data.queues, ...data.providers].some((r) => r.values.proxy === id)) {
+      throw Error("A queue or feed provider still needs this proxy from Core.");
+    }
+  }
+  if (values.access) {
+    const rawAccess = String(values.access);
+    const tooLong = new TextEncoder().encode(rawAccess).length > 255;
+    const badHttpUser = values.protocol !== "SOCKS5" && /[:\p{Cc}]/u.test(rawAccess);
+    if (tooLong || badHttpUser) {
+      throw Error("Use a username of at most 255 bytes. HTTP usernames cannot contain colons or control characters.");
+    }
+  }
+  if (values.certificate) {
+    const problem = pemProblem(String(values.certificate), false);
+    if (problem) throw Error(problem);
+  }
+  if (values.serverName && !/^[a-z0-9-]+(?:\.[a-z0-9-]+)*$/i.test(String(values.serverName))) {
+    throw Error("Use a hostname without a port or protocol.");
+  }
+}
 
 export function validateConnection(page: Area, id: string, values: Values, data: Data) {
   if (
     values.proxy &&
     (page === "queues" || page === "providers") &&
     !data.proxies.some((p) => p.id === values.proxy && p.values.core === "Yes")
-  )
+  ) {
     throw Error("Select a proxy reachable from Core.");
-  if (page === "queues") {
-    const queue = /^https:\/\/sqs\.[a-z0-9-]{1,32}\.amazonaws\.com\/\d{12}\/([A-Za-z0-9_-]+(?:\.fifo)?)$/.exec(
-      String(values.url),
-    );
-    if (!queue?.[1] || queue[1].length > 80)
-      throw Error("Use a queue URL like https://sqs.eu-west-1.amazonaws.com/123456789012/lists.");
-    if (!values.accessSecret && !/^[a-zA-Z0-9]{16,128}$/.test(String(values.access)))
-      throw Error("Use 16–128 letters or numbers for the access key ID, or choose a secret.");
   }
-  if (page !== "proxies") return;
-  const endpoint = /^(?:\[([:\da-fA-F.]+)\]|([\d.]+)):(\d{1,5})$/.exec(String(values.address));
-  if (
-    !endpoint ||
-    !isIpAddress(endpoint[1] ?? endpoint[2] ?? "") ||
-    (endpoint[1] && !endpoint[1].includes(":")) ||
-    Number(endpoint[3]) < 1 ||
-    Number(endpoint[3]) > 65535
-  )
-    throw Error("Enter an IP address and port, e.g. 192.0.2.10:443 or [2001:db8::1]:443.");
-  if (values.core !== "Yes") {
-    if (values.reach === "No gateways") throw Error("Allow Core or at least one gateway to use this proxy.");
-    if ([...data.queues, ...data.providers].some((r) => r.values.proxy === id))
-      throw Error("A queue or feed provider still needs this proxy from Core.");
-  }
-  if (
-    values.access &&
-    (new TextEncoder().encode(String(values.access)).length > 255 ||
-      (values.protocol !== "SOCKS5" && /[:\p{Cc}]/u.test(String(values.access))))
-  )
-    throw Error("Use a username of at most 255 bytes. HTTP usernames cannot contain colons or control characters.");
-  if (values.certificate) {
-    const problem = pemProblem(String(values.certificate), false);
-    if (problem) throw Error(problem);
-  }
-  if (values.serverName && !/^[a-z0-9-]+(?:\.[a-z0-9-]+)*$/i.test(String(values.serverName)))
-    throw Error("Use a hostname without a port or protocol.");
+  if (page === "queues") validateQueue(values);
+  if (page === "proxies") validateProxy(id, values, data);
 }
 
 type Props = { item: Entry; ctx: DetailProps };
@@ -106,8 +120,8 @@ export function ProxyHealth({ item, ctx }: Props) {
         >
           <FactList
             rows={[
-              ["Tested from", sources(last.reachable, core)],
-              ...(last.skipped.length ? [["Skipped (offline)", sources(last.skipped)] as const] : []),
+              { label: "Tested from", value: sources(last.reachable, core) },
+              ...(last.skipped.length ? [{ label: "Skipped (offline)", value: sources(last.skipped) }] : []),
             ]}
           />
         </TestResult>
@@ -121,21 +135,23 @@ export function QueueHealth({ item, ctx }: Props) {
   const subscribers = data.providers.filter((p) => p.values.trigger === "SQS" && p.values.queue === item.id);
   const polling = subscribers.some((p) => p.values.enabled === "Yes");
   const status = demo.queueHealth(item);
+  const pollTime = status?.last_receive_at ? relativeTime(status.last_receive_at, Date.now()) : "Waiting";
+  const messageTime = status?.last_message_at ? relativeTime(status.last_message_at, Date.now()) : "None";
+  const unreadableRow: FactRow[] = status?.unreadable ? [{ label: "Unreadable", value: status.unreadable }] : [];
+  const queueRows: FactRow[] = [
+    { label: "Last poll", value: pollTime },
+    { label: "Last message", value: messageTime },
+    { label: "Received", value: status?.received ?? 0 },
+    { label: "Matched", value: status?.matched ?? 0 },
+    { label: "Unmatched", value: status?.unmatched ?? 0 },
+    ...unreadableRow,
+  ];
   return (
     <>
       <Section title="Queue activity" action={polling ? <span className="green">Polling</span> : "Idle"}>
         {polling ? (
           <>
-            <FactList
-              rows={[
-                ["Last poll", status?.last_receive_at ? relativeTime(status.last_receive_at, Date.now()) : "Waiting"],
-                ["Last message", status?.last_message_at ? relativeTime(status.last_message_at, Date.now()) : "None"],
-                ["Received", status?.received ?? 0],
-                ["Matched", status?.matched ?? 0],
-                ["Unmatched", status?.unmatched ?? 0],
-                ...(status?.unreadable ? [["Unreadable", status.unreadable] as const] : []),
-              ]}
-            />
+            <FactList rows={queueRows} />
             {status?.last_unreadable && <p>Last unreadable message · {status.last_unreadable}</p>}
           </>
         ) : (
@@ -146,23 +162,26 @@ export function QueueHealth({ item, ctx }: Props) {
         {!subscribers.length && <p>Choose this queue in a feed provider’s schedule.</p>}
         {subscribers.map((p) => {
           const { last, checking } = demo.providerChecks(p.id);
-          const status =
-            p.values.enabled !== "Yes" ? (
-              "Disabled"
-            ) : checking ? (
-              "Checking"
-            ) : !last ? (
-              "Not checked"
-            ) : last.ok ? (
-              <span className="green">Check passed</span>
-            ) : (
-              <span className="red">Check failed</span>
-            );
           return (
-            <LinkRow key={p.id} page="providers" id={p.id} go={go} label={p.name} meta={status} icon={<icons.providers />} />
+            <LinkRow
+              key={p.id}
+              page="providers"
+              id={p.id}
+              go={go}
+              label={p.name}
+              meta={subscriberStatus(p.values.enabled === "Yes", checking, last)}
+              icon={<icons.providers />}
+            />
           );
         })}
       </Section>
     </>
   );
+}
+
+function subscriberStatus(enabled: boolean, checking: boolean, last?: { ok: boolean }) {
+  if (!enabled) return "Disabled";
+  if (checking) return "Checking";
+  if (!last) return "Not checked";
+  return last.ok ? <span className="green">Check passed</span> : <span className="red">Check failed</span>;
 }

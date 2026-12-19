@@ -41,13 +41,13 @@ export function CoverageDetails({ id, ctx }: { id?: string; ctx: DetailProps }) 
         <a className="text-link" {...go.link("bundles", bundle.id)}>{bundle.name} <ArrowUpRight aria-hidden size={14} /></a>
         <p>Only the Suricata archive is affected. DNS filtering is unchanged.</p>
       </div>
-      <div className="segments" role="group" aria-label="Coverage">
+      <fieldset className="segments" aria-label="Coverage">
         {(["All", "Omitted", "Reduced"] as const).map((label) => (
           <button type="button" key={label} aria-pressed={label === mode} onClick={() => { setMode(label); changePage(0); }}>
             {label}<span>{fmt(categories[label].length)}</span>
           </button>
         ))}
-      </div>
+      </fieldset>
       <div className="record-tools">
         <label className="source-search">
           <Search />
@@ -93,6 +93,11 @@ export function IdsIntegration({ data, id, go, demo, changed }: Pick<DetailProps
   const coverage = selected?.coverage;
   const omitted = coverage ? omittedCount(coverage) : 0;
   const narrowed = coverage?.narrowed.length ?? 0;
+  const suricataHelp = selected?.purpose === "allow"
+    ? "Suppress matching Picket alerts without affecting other IDS rules."
+    : "Raise alerts for matching traffic in Suricata 8.0.7 or later.";
+  const omittedLabel = omitted === 1 ? "entry omitted" : "entries omitted";
+  const narrowedLabel = narrowed === 1 ? "rule covers" : "rules cover";
   return (
     <div className="browser-integration">
       <section>
@@ -106,7 +111,7 @@ export function IdsIntegration({ data, id, go, demo, changed }: Pick<DetailProps
                 label="Bundle"
                 value={selected?.id ?? ""}
                 inherited="Select a bundle"
-                options={bundles.map((b) => [b.id, b.name + " · " + purpose(b.purpose)])}
+                options={bundles.map((b) => ({ value: b.id, label: b.name + " · " + purpose(b.purpose) }))}
                 onChange={(next) => go("ids", next)}
               />
             </div>
@@ -121,18 +126,16 @@ export function IdsIntegration({ data, id, go, demo, changed }: Pick<DetailProps
                     changed("Changes saved");
                   }}
                 />
-                <p>{selected.purpose === "allow"
-                  ? "Suppress matching Picket alerts without affecting other IDS rules."
-                  : "Raise alerts for matching traffic in Suricata 8.0.7 or later."}</p>
-                {selected.suricataPending && <p role="status" className="blue">Building the first archive…</p>}
+                <p>{suricataHelp}</p>
+                {selected.suricataPending && <output className="status-text blue">Building the first archive…</output>}
                 {selected.archiveUrl && (omitted > 0 || narrowed > 0) && (
                   <Note severity="warning" title="Partial coverage" action={
                     <a className="text-link" {...go.link("ids", selected.id, undefined, "Coverage")}>
                       View details <ArrowUpRight aria-hidden size={14} />
                     </a>
                   }>
-                    {omitted > 0 && <div>{fmt(omitted)} {omitted === 1 ? "entry omitted" : "entries omitted"} from the archive.</div>}
-                    {narrowed > 0 && <div>{fmt(narrowed)} {narrowed === 1 ? "rule covers" : "rules cover"} fewer subdomains in Suricata.</div>}
+                    {omitted > 0 && <div>{fmt(omitted)} {omittedLabel} from the archive.</div>}
+                    {narrowed > 0 && <div>{fmt(narrowed)} {narrowedLabel} fewer subdomains in Suricata.</div>}
                   </Note>
                 )}
                 {selected.archiveUrl && (

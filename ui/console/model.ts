@@ -105,14 +105,12 @@ export const countLabel = (n: number, singular: string) => `${n} ${singular}${(n
 export const fmt = (n: number) => n.toLocaleString("en-US");
 export function age(t?: string | number | null, at = Date.now()) {
   if (!t) return "—";
-  const minutes = Math.max(0, Math.floor((at - (typeof t === "string" ? Date.parse(t) : t * 1000)) / 60000));
-  return minutes < 1
-    ? "Just now"
-    : minutes < 60
-      ? `${minutes}m ago`
-      : minutes < 1440
-        ? `${Math.floor(minutes / 60)}h ago`
-        : `${Math.floor(minutes / 1440)}d ago`;
+  const ms = typeof t === "string" ? Date.parse(t) : t * 1000;
+  const minutes = Math.max(0, Math.floor((at - ms) / 60000));
+  if (minutes < 1) return "Just now";
+  if (minutes < 60) return `${minutes}m ago`;
+  if (minutes < 1440) return `${Math.floor(minutes / 60)}h ago`;
+  return `${Math.floor(minutes / 1440)}d ago`;
 }
 const stamp = new Intl.DateTimeFormat("en-GB", {
   day: "2-digit",
@@ -125,7 +123,11 @@ const stamp = new Intl.DateTimeFormat("en-GB", {
 export const queryTime = (t: number | string) => stamp.format(new Date(t)).replace(",", "");
 const tick = new Intl.DateTimeFormat("en-GB", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
 export const windowTime = (t: number) => tick.format(t).replace(",", "");
-export const memory = (b: number) => (b === 0 ? "0 MB" : b < 10000 ? "<0.01 MB" : (b / 1e6).toFixed(2) + " MB");
+export function memory(b: number) {
+  if (b === 0) return "0 MB";
+  if (b < 10000) return "<0.01 MB";
+  return (b / 1e6).toFixed(2) + " MB";
+}
 export const severityRank = { critical: 3, warning: 2, info: 1 };
 export const names: Record<string, string> = {
   allow: "Allowed",
@@ -149,7 +151,11 @@ export const reason = (r: string) =>
     pending_adoption: "Pending adoption",
   })[r] || assignmentReason(r);
 export const online = (s: Station) => ("adoption" in s ? s.connected : (s as ClientView).active);
-export const location = (s: Station) => (s.uplink?.essid ? "Wi-Fi" : s.uplink?.switch_mac ? "Wired" : "Gateway");
+export function location(s: Station) {
+  if (s.uplink?.essid) return "Wi-Fi";
+  if (s.uplink?.switch_mac) return "Wired";
+  return "Gateway";
+}
 // Neither an explicit refusal nor an unmanaged network is a configuration fault.
 export const isPolicyRefusal = (refusal?: string | null) => refusal === "network_unassigned" || refusal === "default_none";
 export const policy = (s: Station) => s.effective[0]?.ordinary;
@@ -161,7 +167,11 @@ export const profileBundles = (p: Profile) => [...(p.block ?? []), ...(p.allow ?
 export type TimeSpan = { from: number; to: number; hours?: number };
 export const preset = (hours: number, to = now): TimeSpan => ({ from: to - hours * 3600000, to, hours });
 export const shortestRange = 60_000;
-export const rangeLabel = ({ hours }: TimeSpan) => (hours === 1 ? "Last hour" : hours ? `Last ${hours} hours` : "Custom");
+export function rangeLabel({ hours }: TimeSpan) {
+  if (hours === 1) return "Last hour";
+  if (hours) return `Last ${hours} hours`;
+  return "Custom";
+}
 export const tickTime = (range: TimeSpan) => (range.to - range.from < 3600000 ? queryTime : windowTime);
 export function assignmentAtQuery(log: Pick<Log, "refusal" | "selected">) {
   const choice = log.refusal ?? log.selected;
@@ -233,18 +243,56 @@ function sourceTotals(source: ImportedRule[]) {
   return { dns: source.length - ip - browser - only, ip, browser };
 }
 
-// This read/write boundary is entirely in memory. The simulated controller already knows how
-// to calculate access, validate changes and preview the devices a network edit will affect.
-export function session() {
-  // Suricata source rules and the entries copied from them have different units.
-  // The shared simulator only seeds adblock feeds, so include a small review example.
-  const sample = structuredClone(fixtures);
-  const ids = { id: "local-ids", rules: parseList([
-    'alert dns any any -> any any (dns.query; content:"malware.example"; endswith; sid:10001;)',
-    'alert dns any any -> any any (dns.query; pcre:"/^tracker[0-9]+\\.example$/"; sid:10002;)',
-    'alert ip any any -> 192.0.2.0/24 any (sid:10003;)',
-    'alert http any any -> any any (http.uri; content:"/sample"; sid:10004;)',
-  ].join("\n"), "suricata") };
+function trimTrailingHyphens(value: string) {
+  let end = value.length;
+  while (end > 0 && value[end - 1] === "-") end--;
+  return value.slice(0, end);
+}
+
+function hageziFormatForPath(path: string): FeedFormat {
+  if (path.startsWith("hosts/")) return "hosts";
+  if (path.startsWith("wildcard/")) return "plain";
+  return "adblock";
+}
+
+function sampleEdgeVersion(id: string, lastSeen: number) {
+  if (!lastSeen) return undefined;
+  return id === "e-cabin" ? "0.0.9" : "0.1.0";
+}
+
+type SeedState = ReturnType<typeof seed>;
+type Investigation = ReturnType<typeof initInvestigate>;
+type DemoCatalog = ReturnType<typeof initialCatalog>;
+type ApiCall = (path: string, method?: string, body?: unknown, params?: URLSearchParams) => unknown;
+
+const DEMO_REJECTION = {
+  run: 12,
+  status: "rejected",
+  gate: "parse_errors",
+  reason: "3% of rule lines could not be read. The limit was 1%.",
+} as const;
+
+const SEED_EXTRA_RULES: Record<string, string[]> = {
+  canaries: ["canary.example.net", "check.example.org", "test.example.com"],
+  "lookup-exclude": ["accounts.example.net", "billing.example.org", "private.example.com"],
+  "kids-social": ["messages.example.social"],
+  "manual-warn": ["connectivitycheck.gstatic.com", "time.apple.com", "ocsp.digicert.com"],
+  // The answered alert predates this feed entry.
+  "hagezi-tif": ["connectivitycheck.gstatic.com", "telemetry.badcdn.example"],
+  "hagezi-light": ["time.apple.com", "ocsp.digicert.com"],
+  "hagezi-fake": ["time.apple.com"],
+};
+
+function createDemoIdsFixtures() {
+  const ids = {
+    id: "local-ids",
+    rules: parseList([
+      'alert dns any any -> any any (dns.query; content:"malware.example"; endswith; sid:10001;)',
+      'alert dns any any -> any any (dns.query; pcre:"/^tracker[0-9]+\\.example$/"; sid:10002;)',
+      'alert ip any any -> 192.0.2.0/24 any (sid:10003;)',
+      'alert http any any -> any any (http.uri; content:"/sample"; sid:10004;)',
+    ].join("\n"), "suricata"),
+  };
   const community = {
     id: "community-ids",
     provider: "community-rules",
@@ -254,6 +302,14 @@ export function session() {
       'alert http any any -> any any (http.uri; content:"/sample-path"; sid:20003;)',
     ].join("\n"), "suricata"),
   };
+  return { ids, community };
+}
+
+function prepareSeedState(
+  sample: typeof fixtures,
+  ids: ReturnType<typeof createDemoIdsFixtures>["ids"],
+  community: ReturnType<typeof createDemoIdsFixtures>["community"],
+) {
   (sample["/feeds"] as FeedDefPage).items.push({
     id: ids.id,
     name: "Local IDS rules",
@@ -288,35 +344,17 @@ export function session() {
   // The Block bundle also uses the extracted records. The simulator tracks built DNS counts.
   const common = required(state.bundles.find((b) => b.def.id === "block-common"), "block bundle");
   const sampleArchiveHead = common.head;
-  (common.def.feeds ??= []).push({ feed: ids.id, rule_types: ["dns", "ip"] });
+  common.def.feeds ??= [];
+  common.def.feeds.push({ feed: ids.id, rule_types: ["dns", "ip"] });
   common.built[ids.id] = ids.rules.filter((r) => r.name || r.recordKind === "regex").length;
   // The proposed policy covers both names and addresses with the same switch.
-  for (const p of state.profiles) if (p.temporary_allows?.self_service) p.temporary_allows.ips = true;
-  // The standalone build omits the Node certificate service in demo/network.ts.
-  let pendingEdges = [
-    {
-      key: "SHA256:Zk3vQ0p7m1Xc9sLwT2bYh8RjN4uEa6dGf5oKiPqUxWy",
-      claimed_name: "garage-gateway",
-      addr: "192.168.1.47:51820",
-      last_seen: new Date(now - 40000).toISOString(),
-    },
-  ];
-
-  function checkDnsName(name: string, current?: string) {
-    if (!isDnsLabel(name)) throw new Error("Use 1–63 lowercase letters, digits or internal hyphens for the DNS name.");
-    if (state.profiles.some((p: ProfileSettings) => p.id !== current && (p.dns_name ?? p.id) === name))
-      throw new Error("A profile with this DNS name already exists.");
+  for (const p of state.profiles) {
+    if (p.temporary_allows?.self_service) p.temporary_allows.ips = true;
   }
-  // Give each provider a single review entry while preserving separate operational alerts.
-  const reviews = new Map<string, number>();
-  state.alerts = state.alerts.filter((a) => {
-    if (a.kind !== "feed_added" || !a.feed || !a.feed_provider) return true;
-    if (reviews.has(a.feed_provider)) return false;
-    reviews.set(a.feed_provider, a.id);
-    a.feed = null;
-    return true;
-  });
-  const investigation = initInvestigate(state);
+  return { state, sampleArchiveHead };
+}
+
+function seedSecurityEvidenceAndThreats(state: SeedState, investigation: Investigation) {
   const security = state.alerts.find((a) => a.kind === "category_blocked" && a.state === "open" &&
     (a.details as { name?: string } | null)?.name === "malware-c2.example.org");
   const replies = new Map<string, string[]>();
@@ -327,10 +365,12 @@ export function session() {
     if (store) trimStoreToCap(store, 4);
     const copy = store?.rows.find(({ record }) =>
       record.id === (security.details as { record?: string }).record);
-    if (copy) replies.set(copy.record.id, ["malware-c2.example.org. 60 IN A 0.0.0.0"]);
-    if (copy) Object.assign(copy.record, {
-      response: "EjSBgAABAAEAAAAACm1hbHdhcmUtYzIHZXhhbXBsZQNvcmcAAAEAAcAMAAEAAQAAADwABAAAAAA=",
-    });
+    if (copy) {
+      replies.set(copy.record.id, ["malware-c2.example.org. 60 IN A 0.0.0.0"]);
+      Object.assign(copy.record, {
+        response: "EjSBgAABAAEAAAAACm1hbHdhcmUtYzIHZXhhbXBsZQNvcmcAAAEAAcAMAAEAAQAAADwABAAAAAA=",
+      });
+    }
   }
   // Keep the original query, rule and evidence for matching and export. Only
   // defang domains identified by security feeds or security lookup alerts.
@@ -341,27 +381,21 @@ export function session() {
     const domain = details?.name ?? details?.qname ?? details?.domain;
     if (domain?.includes(".")) threats.add(domain.toLowerCase());
   }
-  function display(text: string) {
-    return escapeControl(text).replace(/(?<![\w-])[\w-]+(?:\.[\w-]+)+/g, (host) =>
-      threats.has(host.toLowerCase()) ? host.replaceAll(".", "[.]") : host);
-  }
+  return { replies, threats };
+}
+
+function seedSampleRulesAndCoverage(
+  state: SeedState,
+  investigation: Investigation,
+  ids: ReturnType<typeof createDemoIdsFixtures>["ids"],
+  community: ReturnType<typeof createDemoIdsFixtures>["community"],
+) {
   for (const source of [ids, community]) {
     source.rules.forEach((rule, i) => investigation.rules.push({ ...rule, feed: source.id, line: i + 1 }));
   }
   recordManualRun(state, ids.id, now - 86400000, sourceTotals(ids.rules));
-  let safety = defaultSafety;
-  let graceSeconds: number | undefined;
   for (const feed of state.feeds) delete feed.safety_check_against;
-  for (const [feed, names] of Object.entries({
-    canaries: ["canary.example.net", "check.example.org", "test.example.com"],
-    "lookup-exclude": ["accounts.example.net", "billing.example.org", "private.example.com"],
-    "kids-social": ["messages.example.social"],
-    "manual-warn": ["connectivitycheck.gstatic.com", "time.apple.com", "ocsp.digicert.com"],
-    // The answered alert predates this feed entry.
-    "hagezi-tif": ["connectivitycheck.gstatic.com", "telemetry.badcdn.example"],
-    "hagezi-light": ["time.apple.com", "ocsp.digicert.com"],
-    "hagezi-fake": ["time.apple.com"],
-  })) {
+  for (const [feed, names] of Object.entries(SEED_EXTRA_RULES)) {
     let line = investigation.rules.filter((r) => r.feed === feed).length;
     for (const name of names) investigation.rules.push({ feed, text: "||" + name + "^", line: ++line, name, does: "block" });
   }
@@ -402,6 +436,10 @@ export function session() {
     const hours = r.name === "telemetry.badcdn.example" ? 1 : 72 + r.line % 360;
     seen.set(r, new Date(now - hours * 3600000).toISOString());
   }
+  return { sampleCoverage, seen };
+}
+
+function seedGuardAndRedirectAlerts(state: SeedState, investigation: Investigation) {
   for (const { def, online, lastSeen } of state.edges) {
     if (!def.id || guardReport(def.id, online).status !== "Not installed") continue;
     const id = Math.max(0, ...state.alerts.map((a) => a.id)) + 1;
@@ -424,6 +462,38 @@ export function session() {
     });
     investigation.history.set(id, [{ at, change: "raised", detail: null }]);
   }
+}
+
+function seedRedirectAlerts(state: SeedState, investigation: Investigation) {
+  // Guest traffic stayed protected by the firewall. Home lost both defences and requires review.
+  for (const [network, name, ago, gap] of [
+    [networkIds.guests, "Guest Wi-Fi", 18, false],
+    [networkIds.main, "Home", 45, true],
+  ] as const) {
+    const id = Math.max(...state.alerts.map((a) => a.id)) + 1;
+    const start = now - ago * 60000;
+    const detected = new Date(start).toISOString();
+    const restored = new Date(start + (gap ? 75000 : 12000)).toISOString();
+    state.alerts.push({
+      id, kind: "dns_redirect_repaired",
+      dedupe_key: "dns_redirect_repaired:e-home:" + network + ":ipv4",
+      edge: "e-home",
+      title: name + (gap ? " · DNS protection interrupted" : " · IPv4 DNS redirect restored"),
+      type: gap ? "security" : "operational",
+      area: "health",
+      severity: gap ? "warning" : "info",
+      first_seen: detected, last_seen: restored, count: 1,
+      state: gap ? "open" : "resolved", resolved_by_hand: false,
+      details: { network, family: "ipv4", rule: "PicketEdge:DNS:" + name + ":IPv4",
+        // Only the Home example has gateway evidence of the actual gap.
+        ...(gap && { unprotected_from: detected, protected_at: restored }) },
+    });
+    investigation.history.set(id, [{ at: detected, change: "raised", detail: null }]);
+    if (!gap) investigation.history.get(id)?.push({ at: restored, change: "resolved", detail: null });
+  }
+}
+
+function buildSeededQueries(state: SeedState, replies: Map<string, string[]>) {
   // The normal demo seeds about one day. Fill older gaps with the same
   // generator at earlier times, retaining original query IDs and evidence.
   const day = 86400000;
@@ -446,15 +516,12 @@ export function session() {
   const queries: (Log & { name: string })[] = [...state.logs, ...earlier, ...rewrites]
     .sort((a, b) => b.ts.localeCompare(a.ts))
     .map((l) => ({ ...l, name: l.qname, returnedRecords: replies.get(l.id), trials: wouldBlocks(state, l) }));
-  const replay = queries.filter((l) => !l.refusal && Date.parse(l.ts) >= now - day);
-  const flushed = new Map<string, Set<string>>();
-  let sequence = 0;
   // The offline seed only supplies inline checks. Pair one live lookup with
   // illustrative core timings from the shared lookup example in query-log.test.tsx.
   const example: Log | undefined = queries.find(
     (l) => l.decision === "allow" && lookupsOf(l).some((v) => v.source === "provider" && v.ms && v.ms > 1),
   );
-  if (example)
+  if (example) {
     example.async_waterfall = {
       truncated: false,
       spans: [
@@ -469,15 +536,396 @@ export function session() {
         },
       ],
     };
+  }
   // Two recent background failures account for the temporary pause on Core.
   const retryAt = now + 10 * 60000;
-  for (const [i, log] of queries.filter((q) => q.decision === "allow" && !lookupsOf(q).length && (!example || q.ts < example.ts)).slice(0, 2).entries()) {
+  const fallbackTargets = queries
+    .filter((q) => q.decision === "allow" && !lookupsOf(q).length && (!example || q.ts < example.ts))
+    .slice(0, 2);
+  for (const [i, log] of fallbackTargets.entries()) {
     log.async_waterfall = {
       truncated: false,
       spans: [{ provider: lookupId("q9"), prior_failures: 1 - i, outcome: "error", shared: false,
         queued_us: 0, start_us: 4000, end_us: 18000 }],
     };
   }
+  return { queries, retryAt };
+}
+
+function normalizeSeededCatalog(state: SeedState, catalog: DemoCatalog) {
+  for (const alert of state.alerts) {
+    if (alert.kind !== "feed_added" || alert.severity !== "warning") continue;
+    const provider = catalog.providers.find((p) => p.id === alert.feed_provider);
+    if (provider) alert.title = provider.name + " reached its feed limit during a check";
+  }
+  for (const provider of catalog.lookups) provider.id = lookupId(provider.id);
+  for (const profile of state.profiles) {
+    for (const l of profile.lookup_providers ?? []) {
+      if (l.provider) l.provider = lookupId(l.provider);
+    }
+    const alerts = profile.traffic_alerts;
+    if (alerts?.lookup_providers) alerts.lookup_providers = alerts.lookup_providers.map(lookupId);
+  }
+  // The fixtures use a shared key. Give each console its own connection in the preview.
+  for (const c of Object.values(state.unifi.controllers)) {
+    c.api_key_secret = "unifi-" + c.edge;
+    c.pin_sha256 = hex("demo-console-" + c.edge);
+    const name = state.edges.find((e) => e.def.id === c.edge)?.def.name;
+    catalog.secrets.push(
+      entry(c.api_key_secret, `${name} console`, {
+        kind: "UniFi",
+        url: c.url,
+        pin: c.pin_sha256,
+        revision: "1",
+      }),
+    );
+  }
+}
+
+function seedOperationalAlerts(state: SeedState, investigation: Investigation) {
+  const activationId = Math.max(...state.alerts.map((a) => a.id)) + 1;
+  const failedAt = new Date(now - 3 * 3600000).toISOString();
+  const activeAt = new Date(now - 3 * 3600000 + 120000).toISOString();
+  state.alerts.push({
+    id: activationId, kind: "edge_activation_failed", dedupe_key: "edge_activation_failed:e-home:settings",
+    title: "Home gateway couldn’t apply saved settings", edge: "e-home",
+    type: "operational", area: "health", severity: "warning", state: "resolved", resolved_by_hand: false,
+    first_seen: failedAt, last_seen: failedAt, count: 1,
+    details: { reason: "The DNS listener couldn’t start because its port was in use." },
+  });
+  investigation.history.set(activationId, [
+    { at: failedAt, change: "raised", detail: null },
+    { at: activeAt, change: "resolved", detail: null },
+  ]);
+  // One incomplete comparison illustrates a coverage gap independently of positive findings.
+  const skippedId = Math.max(...state.alerts.map((a) => a.id)) + 1;
+  const skippedAt = new Date(now - 75 * 60000).toISOString();
+  state.alerts.push({
+    id: skippedId, kind: "safety_check_incomplete", type: "operational", area: "lists", severity: "warning",
+    dedupe_key: "safety_check_incomplete:partner-threats:warn-common", feed: "partner-threats", bundle: "warn-common",
+    title: "Safety check incomplete for Partner threat list", state: "open", count: 1,
+    first_seen: skippedAt, last_seen: skippedAt, resolved_by_hand: false,
+    details: { reason: "The comparison with Common warninglist exceeded the safety check size limit." },
+  });
+  investigation.history.set(skippedId, [{ at: skippedAt, change: "raised", detail: null }]);
+  // UniFi confirmed deletion of this network. Only an owned redirect still needs cleanup.
+  const cleanupId = skippedId + 1;
+  const cleanupAt = new Date(now - 26 * 60000).toISOString();
+  state.alerts.push({
+    id: cleanupId, kind: "network_cleanup_failed", type: "operational", area: "health", severity: "warning",
+    edge: "e-home", dedupe_key: "network_cleanup_failed:e-home:old-lab",
+    title: "Home gateway couldn’t remove the Guest lab DNS redirect", state: "open", count: 1,
+    first_seen: cleanupAt, last_seen: cleanupAt, resolved_by_hand: false,
+    details: { reason: "UniFi deleted Guest lab. Picket removed its settings and assignments, but UniFi denied permission to remove the IPv4 redirect." },
+  });
+  investigation.history.set(cleanupId, [{ at: cleanupAt, change: "raised", detail: null }]);
+}
+
+function buildProviderListings(api: ApiCall) {
+  const providerPaths = (api("/feed-providers/hagezi/listing", "GET", undefined, new URLSearchParams({ q: "/" })) as { items: { file: string }[] }).items.map((r) => r.file);
+  // Simulate Core's detection results for the offline listing. Unknown files have no inferred format.
+  const samples = new Map<string, FeedFormat | undefined>([
+    ["examples/community.rules", "suricata"],
+    ["examples/domains.txt", undefined],
+    ["examples/warninglist.json", "misp-warninglist"],
+  ]);
+  for (let i = 1; i <= 54; i++) samples.set("examples/region-" + String(i).padStart(2, "0") + ".txt", "adblock");
+  const hagezi = new Map(samples);
+  for (const path of providerPaths) {
+    if (path.endsWith(".txt")) hagezi.set(path, hageziFormatForPath(path));
+  }
+  return { samples, hagezi };
+}
+
+function resolveOverlapAlert(
+  state: SeedState,
+  investigation: Investigation,
+  key: string,
+  at: string,
+) {
+  const existing = state.alerts.find((a) => a.dedupe_key === key);
+  if (!existing) return;
+  if (existing.state === "open") investigation.history.get(existing.id)?.push({ at, change: "resolved", detail: null });
+  existing.state = "resolved";
+  existing.resolved_by_hand = false;
+}
+
+function raiseOverlapAlert(
+  state: SeedState,
+  investigation: Investigation,
+  key: string,
+  examples: Overlap[],
+  at: string,
+) {
+  const existing = state.alerts.find((a) => a.dedupe_key === key);
+  if (existing) {
+    existing.state = "open";
+    existing.resolved_by_hand = false;
+    existing.last_seen = at;
+    existing.count++;
+    investigation.history.get(existing.id)?.push({ at, change: "raised", detail: null });
+    return;
+  }
+  const r = examples[0];
+  if (!r) return;
+  const id = Math.max(...state.alerts.map((a) => a.id), 0) + 1;
+  const target = state.bundles.find((b) => b.def.id === r.by_bundle)?.def;
+  const warning = key.startsWith("safety_finding:");
+  const source = warning
+    ? state.feeds.find((f) => f.id === r.feed)?.name
+    : state.bundles.find((b) => b.def.id === r.bundle)?.def.name;
+  state.alerts.push({
+    id,
+    dedupe_key: key,
+    kind: warning ? "safety_finding" : "allow_override",
+    area: "lists",
+    type: "operational",
+    severity: "info",
+    title: warning ? `${source} overlaps ${target?.name}` : `${target?.name} overrides ${source}`,
+    feed: warning ? r.feed : null,
+    bundle: warning ? null : r.bundle,
+    first_seen: at,
+    last_seen: at,
+    count: 1,
+    state: "open",
+    resolved_by_hand: false,
+    details: { by_bundle: r.by_bundle, open_findings: examples.length },
+  });
+  investigation.history.set(id, [{ at, change: "raised", detail: null }]);
+}
+
+function profileReferences(p: ProfileDef, page: Area, id: string) {
+  if (page === "groups") return p.upstream_group === id;
+  if (page === "lookups") {
+    return !!p.lookup_providers?.some((l) => l.provider === id) || !!p.traffic_alerts?.lookup_providers?.includes(id);
+  }
+  if (page === "zones") return !!p.forward_zones?.includes(id);
+  return false;
+}
+
+function collectCatalogDependencies(catalog: DemoCatalog, page: Area, id: string) {
+  const names: string[] = [];
+  for (const [area, rows] of Object.entries(catalog)) {
+    const fields = specs[area as Area].fields;
+    for (const row of rows) {
+      const refsPage = fields.some(
+        (f) => f.ref === page && (!f.when || f.when(row.values)) && [row.values[f.key]].flat().includes(id),
+      );
+      if (refsPage) names.push(row.name);
+    }
+  }
+  return names;
+}
+
+function validateCorePortCollisions(
+  patch: Record<string, Record<string, unknown>>,
+  current: import("../src/api/schema").Settings,
+) {
+  if (!patch.metrics && !patch.web && !patch.downloads && !patch.edge_api) return;
+  const listening = new Set<number>();
+  for (const key of ["web", "downloads", "edge_api", "metrics"] as const) {
+    if (key === "metrics" && !(patch.metrics?.enabled ?? current.metrics?.enabled)) continue;
+    const changed = patch[key]?.port;
+    const port = changed === undefined ? current[key]?.port : changed ?? corePortDefaults[key];
+    if (typeof port !== "number") continue;
+    if (listening.has(port)) throw Error(`Core port ${port} is already in use by another service.`);
+    listening.add(port);
+  }
+}
+
+function appendFirewallDiagnosticLogs(
+  records: DiagRecord[],
+  firewallReports: readonly { at: number; observed: number; reports: number }[],
+  since: number,
+  process: string,
+) {
+  for (const { at, observed } of firewallReports) {
+    if (at < since || at > Date.now()) continue;
+    records.push({
+      at: new Date(at).toISOString(),
+      id: `edge/fw-${at}`,
+      target: process,
+      severity: observed ? "warn" : "info",
+      text: observed ? `${observed} late firewall confirmations in the last 5 minutes.` : "Firewall confirmations on time for 5 minutes.",
+    });
+  }
+}
+
+function fetchDiagnosticPages(api: ApiCall, path: string, process: string, q: URLSearchParams, gaps: Set<EdgeDiagGap>, records: DiagRecord[]) {
+  for (;;) {
+    const result = api(path, "GET", undefined, q) as DiagPage | EdgeDiagPage;
+    if (result.gap) gaps.add(result.gap);
+    for (const line of result.items) {
+      records.push("target" in line ? line : { ...line, id: process + "/" + line.id, target: process });
+    }
+    if (!result.next_cursor) return;
+    q.set("cursor", result.next_cursor);
+  }
+}
+
+function appendImportedRules(
+  investigation: Investigation,
+  seen: WeakMap<object, string>,
+  feed: string,
+  previous: (ImportedRule & { line: number })[],
+  entries: ImportedRule[],
+  replace: boolean,
+) {
+  let line = replace ? 0 : previous.reduce((max, r) => Math.max(max, r.line), 0);
+  const original = new Map(previous.map((r) => [r.text, seen.get(r)]));
+  for (const rule of entries) {
+    const entry = { ...rule, feed, line: ++line };
+    seen.set(entry, original.get(rule.text) ?? new Date().toISOString());
+    investigation.rules.push(entry);
+  }
+}
+
+function recordImportTotals(params: {
+  state: SeedState;
+  merged: Map<string, ImportedRule[]>;
+  feed: string;
+  provider: string | null | undefined;
+  previous: ImportedRule[];
+  entries: ImportedRule[];
+  known: Set<string>;
+  replace: boolean;
+  at: number;
+}) {
+  const { state, merged, feed, provider, previous, entries, known, replace, at } = params;
+  if (provider) {
+    merged.set(feed, [...(merged.get(feed) ?? []), ...entries]);
+    return;
+  }
+  const current = new Set(entries.map((r) => r.text));
+  const added = replace ? entries.filter((r) => !known.has(r.text)) : entries;
+  const removed = replace ? previous.filter((r) => !current.has(r.text)) : [];
+  recordManualRun(state, feed, at, sourceTotals(added), sourceTotals(removed));
+}
+
+function updateManualFeedSource(params: {
+  files: Map<string, string>;
+  feed: string;
+  format: FeedFormat;
+  previous: ImportedRule[];
+  entries: ImportedRule[];
+  known: Set<string>;
+  replace: boolean;
+  source?: string;
+}) {
+  const { files, feed, format, previous, entries, known, replace, source } = params;
+  const input = source ?? entries.map((r) => r.text + "\n").join("");
+  if (replace || (!previous.length && !files.has(feed))) {
+    files.set(feed, input);
+    return;
+  }
+  const base = files.get(feed) ?? previous.map((r) => r.text + "\n").join("");
+  const file = sourceRows(input, format);
+  const added = file.rows.filter((row) => {
+    if (row.comment) return true;
+    const value = ruleValue(row.text, format);
+    if (known.has(value)) return false;
+    known.add(value);
+    return true;
+  });
+  files.set(feed, appendSource(base, writeSource(added, format, { ...file, header: file.header.replace(/^\ufeff/, "") })));
+}
+
+function applyFeedStatusOverrides(
+  f: FeedDef,
+  status: FeedStatus,
+  failedCheck: ProviderCheckView | undefined,
+  checkRows: ProviderCheckView[] | undefined,
+  rejectedChecks: CheckView[],
+  source: ImportedRule[],
+  added: ImportedRule[] | undefined,
+) {
+  if (failedCheck) {
+    status.failures = 3;
+    status.last_check = failedCheck.t;
+    status.last_ok = checkRows?.find((row) => row.ok)?.t;
+  }
+  // A rejected parse and a failed download leave the last accepted records in service.
+  if (f.id === "hagezi-fake" && status.latest_run) {
+    status.failures = 1;
+    status.last_ok = rejectedChecks.find((row) => row.ok)?.t;
+    status.latest_run = {
+      ...status.latest_run,
+      id: DEMO_REJECTION.run,
+      status: DEMO_REJECTION.status,
+      gate: DEMO_REJECTION.gate,
+      confirmed_at: null,
+      updated_at: status.last_check,
+      downloaded_at: status.last_check,
+      error: DEMO_REJECTION.reason,
+      parse: {
+        rule_lines: 10000,
+        errors: 300,
+        error_samples: [
+          { line_no: 43, reason: "Missing domain", text: "||^" },
+          { line_no: 78, reason: "Invalid address", text: "192.0.2.999/32" },
+        ],
+      },
+    };
+  }
+  const special = f.format === "suricata" || f.format === "misp-warninglist";
+  if (special || (!f.provider && source.some((r) => r.recordKind))) {
+    status.totals = sourceTotals(source);
+  }
+  // The shared simulator seeds DNS counts only. Include browser rules in one sample feed.
+  if (f.id === "partner-threats") status.totals.browser = 120;
+  if (added) {
+    const totals = sourceTotals(added);
+    for (const kind of ["dns", "ip", "browser"] as const) status.totals[kind] = (status.totals[kind] ?? 0) + totals[kind];
+  }
+}
+
+// This read/write boundary is entirely in memory. The simulated controller already knows how
+// to calculate access, validate changes and preview the devices a network edit will affect.
+export function session() {
+  // Suricata source rules and the entries copied from them have different units.
+  // The shared simulator only seeds adblock feeds, so include a small review example.
+  const sample = structuredClone(fixtures);
+  const { ids, community } = createDemoIdsFixtures();
+  const { state, sampleArchiveHead } = prepareSeedState(sample, ids, community);
+  // The standalone build omits the Node certificate service in demo/network.ts.
+  let pendingEdges = [
+    {
+      key: "SHA256:Zk3vQ0p7m1Xc9sLwT2bYh8RjN4uEa6dGf5oKiPqUxWy",
+      claimed_name: "garage-gateway",
+      addr: "192.168.1.47:51820",
+      last_seen: new Date(now - 40000).toISOString(),
+    },
+  ];
+
+  function checkDnsName(name: string, current?: string) {
+    if (!isDnsLabel(name)) throw new Error("Use 1–63 lowercase letters, digits or internal hyphens for the DNS name.");
+    if (state.profiles.some((p: ProfileSettings) => p.id !== current && (p.dns_name ?? p.id) === name))
+      throw new Error("A profile with this DNS name already exists.");
+  }
+  // Give each provider a single review entry while preserving separate operational alerts.
+  const reviews = new Map<string, number>();
+  state.alerts = state.alerts.filter((a) => {
+    if (a.kind !== "feed_added" || !a.feed || !a.feed_provider) return true;
+    if (reviews.has(a.feed_provider)) return false;
+    reviews.set(a.feed_provider, a.id);
+    a.feed = null;
+    return true;
+  });
+  const investigation = initInvestigate(state);
+  const { replies, threats } = seedSecurityEvidenceAndThreats(state, investigation);
+  function display(text: string) {
+    return escapeControl(text).replace(/(?<![\w-])[\w-]+(?:\.[\w-]+)+/g, (host) =>
+      threats.has(host.toLowerCase()) ? host.replaceAll(".", "[.]") : host);
+  }
+  let safety = defaultSafety;
+  let graceSeconds: number | undefined;
+  const { sampleCoverage, seen } = seedSampleRulesAndCoverage(state, investigation, ids, community);
+  seedGuardAndRedirectAlerts(state, investigation);
+  const day = 86400000;
+  const { queries, retryAt } = buildSeededQueries(state, replies);
+  const replay = queries.filter((l) => !l.refusal && Date.parse(l.ts) >= now - day);
+  const flushed = new Map<string, Set<string>>();
+  let sequence = 0;
   // Match the JSON request boundary. A reset removes the key from stored intent.
   function profileBody(profile: ProfileSettings) {
     if ((profile.trial_bundles?.length ?? 0) > trialLimit) throw Error("A profile can have up to 64 trials.");
@@ -524,81 +972,18 @@ export function session() {
       const examples = current.get(key);
       if (examples) overlaps.set(key, examples);
       if (!!examples === activePairs.has(key)) continue;
-      const existing = state.alerts.find((a) => a.dedupe_key === key);
       const at = new Date().toISOString();
       if (!examples) {
         activePairs.delete(key);
-        if (existing) {
-          if (existing.state === "open") investigation.history.get(existing.id)?.push({ at, change: "resolved", detail: null });
-          existing.state = "resolved";
-          existing.resolved_by_hand = false;
-        }
-        continue;
+        resolveOverlapAlert(state, investigation, key, at);
+      } else {
+        activePairs.add(key);
+        raiseOverlapAlert(state, investigation, key, examples, at);
       }
-      activePairs.add(key);
-      if (existing) {
-        existing.state = "open";
-        existing.resolved_by_hand = false;
-        existing.last_seen = at;
-        existing.count++;
-        investigation.history.get(existing.id)?.push({ at, change: "raised", detail: null });
-        continue;
-      }
-      const id = Math.max(...state.alerts.map((a) => a.id), 0) + 1;
-      const r = examples[0];
-      if (!r) continue;
-      const target = state.bundles.find((b) => b.def.id === r.by_bundle)?.def;
-      const warning = key.startsWith("safety_finding:");
-      const source = warning
-        ? state.feeds.find((f) => f.id === r.feed)?.name
-        : state.bundles.find((b) => b.def.id === r.bundle)?.def.name;
-      state.alerts.push({
-        id,
-        dedupe_key: key,
-        kind: warning ? "safety_finding" : "allow_override",
-        area: "lists",
-        type: "operational",
-        severity: "info",
-        title: warning ? `${source} overlaps ${target?.name}` : `${target?.name} overrides ${source}`,
-        feed: warning ? r.feed : null,
-        bundle: warning ? null : r.bundle,
-        first_seen: at,
-        last_seen: at,
-        count: 1,
-        state: "open",
-        resolved_by_hand: false,
-        details: { by_bundle: r.by_bundle, open_findings: examples.length },
-      });
-      investigation.history.set(id, [{ at, change: "raised", detail: null }]);
     }
   }
   refreshChecks();
-  // Guest traffic stayed protected by the firewall. Home lost both defences and requires review.
-  for (const [network, name, ago, gap] of [
-    [networkIds.guests, "Guest Wi-Fi", 18, false],
-    [networkIds.main, "Home", 45, true],
-  ] as const) {
-    const id = Math.max(...state.alerts.map((a) => a.id)) + 1;
-    const start = now - ago * 60000;
-    const detected = new Date(start).toISOString();
-    const restored = new Date(start + (gap ? 75000 : 12000)).toISOString();
-    state.alerts.push({
-      id, kind: "dns_redirect_repaired",
-      dedupe_key: "dns_redirect_repaired:e-home:" + network + ":ipv4",
-      edge: "e-home",
-      title: name + (gap ? " · DNS protection interrupted" : " · IPv4 DNS redirect restored"),
-      type: gap ? "security" : "operational",
-      area: "health",
-      severity: gap ? "warning" : "info",
-      first_seen: detected, last_seen: restored, count: 1,
-      state: gap ? "open" : "resolved", resolved_by_hand: false,
-      details: { network, family: "ipv4", rule: "PicketEdge:DNS:" + name + ":IPv4",
-        // Only the Home example has gateway evidence of the actual gap.
-        ...(gap && { unprotected_from: detected, protected_at: restored }) },
-    });
-    investigation.history.set(id, [{ at: detected, change: "raised", detail: null }]);
-    if (!gap) investigation.history.get(id)?.push({ at: restored, change: "resolved", detail: null });
-  }
+  seedRedirectAlerts(state, investigation);
   const checks = (api("/dnssec/results") as import("../src/api/schema").DnssecResultPage).items.toSorted((a, b) =>
     b.at.localeCompare(a.at),
   );
@@ -607,31 +992,7 @@ export function session() {
     (api("/feed-providers") as { items: FeedProviderDef[] }).items,
     fixtures["/lookup-providers/q9"] as LookupProviderDef,
   );
-  for (const alert of state.alerts) {
-    if (alert.kind !== "feed_added" || alert.severity !== "warning") continue;
-    const provider = catalog.providers.find((p) => p.id === alert.feed_provider);
-    if (provider) alert.title = provider.name + " reached its feed limit during a check";
-  }
-  for (const provider of catalog.lookups) provider.id = lookupId(provider.id);
-  for (const profile of state.profiles) {
-    for (const l of profile.lookup_providers ?? []) if (l.provider) l.provider = lookupId(l.provider);
-    const alerts = profile.traffic_alerts;
-    if (alerts?.lookup_providers) alerts.lookup_providers = alerts.lookup_providers.map(lookupId);
-  }
-  // The fixtures use a shared key. Give each console its own connection in the preview.
-  for (const c of Object.values(state.unifi.controllers)) {
-    c.api_key_secret = "unifi-" + c.edge;
-    c.pin_sha256 = hex("demo-console-" + c.edge);
-    const name = state.edges.find((e) => e.def.id === c.edge)?.def.name;
-    catalog.secrets.push(
-      entry(c.api_key_secret, `${name} console`, {
-        kind: "UniFi",
-        url: c.url,
-        pin: c.pin_sha256,
-        revision: "1",
-      }),
-    );
-  }
+  normalizeSeededCatalog(state, catalog);
   function connect(edge: string, secret?: Entry, rotated = false) {
     const path = "controllers/" + edge;
     // A key rotation invalidates the old controller generation even when its name stays the same.
@@ -682,10 +1043,6 @@ export function session() {
     });
   // Keep timestamps stable as manual checks move earlier results into history.
   const checkHistory = new Map<string, ProviderCheckView[]>();
-  const rejection = {
-    run: 12, status: "rejected", gate: "parse_errors",
-    reason: "3% of rule lines could not be read. The limit was 1%.",
-  } as const;
   const alertChecks = new Map<number, CheckView[]>();
   type Warning = Pick<(typeof state.alerts)[number], "kind" | "title" | "dedupe_key" | "details" | "feed" | "feed_provider" | "edge">;
   function seedWarning(at: string, fields: Warning) {
@@ -702,10 +1059,10 @@ export function session() {
     alertChecks.set(id, checks.slice());
   }
   const rejectedChecks = (api("/feeds/hagezi-fake/checks") as { items: CheckView[] }).items;
-  rejectedChecks[0] = { ...required(rejectedChecks[0], "rejected feed check"), ok: false, error: rejection.reason };
+  rejectedChecks[0] = { ...required(rejectedChecks[0], "rejected feed check"), ok: false, error: DEMO_REJECTION.reason };
   failureAlert(rejectedChecks, {
     kind: "feed_held", dedupe_key: "feed_held:hagezi-fake", feed: "hagezi-fake",
-    title: "HaGeZi Fake · Update rejected", details: rejection,
+    title: "HaGeZi Fake · Update rejected", details: DEMO_REJECTION,
   });
   for (const provider of catalog.providers) {
     const rows = (api("/feed-providers/" + provider.id + "/checks") as { items: ProviderCheckView[] }).items;
@@ -721,60 +1078,14 @@ export function session() {
     }
     checkHistory.set(provider.id, rows);
   }
-  const activationId = Math.max(...state.alerts.map((a) => a.id)) + 1;
-  const failedAt = new Date(now - 3 * 3600000).toISOString();
-  const activeAt = new Date(now - 3 * 3600000 + 120000).toISOString();
-  state.alerts.push({
-    id: activationId, kind: "edge_activation_failed", dedupe_key: "edge_activation_failed:e-home:settings",
-    title: "Home gateway couldn’t apply saved settings", edge: "e-home",
-    type: "operational", area: "health", severity: "warning", state: "resolved", resolved_by_hand: false,
-    first_seen: failedAt, last_seen: failedAt, count: 1,
-    details: { reason: "The DNS listener couldn’t start because its port was in use." },
-  });
-  investigation.history.set(activationId, [
-    { at: failedAt, change: "raised", detail: null },
-    { at: activeAt, change: "resolved", detail: null },
-  ]);
-  // One incomplete comparison illustrates a coverage gap independently of positive findings.
-  const skippedId = Math.max(...state.alerts.map((a) => a.id)) + 1;
-  const skippedAt = new Date(now - 75 * 60000).toISOString();
-  state.alerts.push({
-    id: skippedId, kind: "safety_check_incomplete", type: "operational", area: "lists", severity: "warning",
-    dedupe_key: "safety_check_incomplete:partner-threats:warn-common", feed: "partner-threats", bundle: "warn-common",
-    title: "Safety check incomplete for Partner threat list", state: "open", count: 1,
-    first_seen: skippedAt, last_seen: skippedAt, resolved_by_hand: false,
-    details: { reason: "The comparison with Common warninglist exceeded the safety check size limit." },
-  });
-  investigation.history.set(skippedId, [{ at: skippedAt, change: "raised", detail: null }]);
-  // UniFi confirmed deletion of this network. Only an owned redirect still needs cleanup.
-  const cleanupId = skippedId + 1;
-  const cleanupAt = new Date(now - 26 * 60000).toISOString();
-  state.alerts.push({
-    id: cleanupId, kind: "network_cleanup_failed", type: "operational", area: "health", severity: "warning",
-    edge: "e-home", dedupe_key: "network_cleanup_failed:e-home:old-lab",
-    title: "Home gateway couldn’t remove the Guest lab DNS redirect", state: "open", count: 1,
-    first_seen: cleanupAt, last_seen: cleanupAt, resolved_by_hand: false,
-    details: { reason: "UniFi deleted Guest lab. Picket removed its settings and assignments, but UniFi denied permission to remove the IPv4 redirect." },
-  });
-  investigation.history.set(cleanupId, [{ at: cleanupAt, change: "raised", detail: null }]);
+  seedOperationalAlerts(state, investigation);
   catalog.providers.push(entry(community.provider, "Community IDS", {
     source: "HTTP", enabled: "Yes", url: "https://ids.example/community.rules", pattern: ["response"], omit: [],
   }));
   checkHistory.set(community.provider, (api("/feeds/" + community.id + "/checks") as { items: CheckView[] }).items.map(
     ({ id, t, ok, duration_ms }) => ({ id, t, ok, duration_ms, cause: "trigger" }),
   ));
-  const providerPaths = (api("/feed-providers/hagezi/listing", "GET", undefined, new URLSearchParams({ q: "/" })) as { items: { file: string }[] }).items.map((r) => r.file);
-  // Simulate Core's detection results for the offline listing. Unknown files have no inferred format.
-  const samples = new Map<string, FeedFormat | undefined>([
-    ["examples/community.rules", "suricata"],
-    ["examples/domains.txt", undefined],
-    ["examples/warninglist.json", "misp-warninglist"],
-  ]);
-  for (let i = 1; i <= 54; i++) samples.set("examples/region-" + String(i).padStart(2, "0") + ".txt", "adblock");
-  const hagezi = new Map(samples);
-  for (const path of providerPaths) {
-    if (path.endsWith(".txt")) hagezi.set(path, path.startsWith("hosts/") ? "hosts" : path.startsWith("wildcard/") ? "plain" : "adblock");
-  }
+  const { samples, hagezi } = buildProviderListings(api);
   function listing(provider: Entry) {
     return provider.id === "hagezi" || provider.values.preset === "hagezi" ? hagezi : samples;
   }
@@ -873,31 +1184,23 @@ export function session() {
     });
   }
   function dependencies(page: Area, id: string) {
-    const names: string[] = [];
-    for (const [area, rows] of Object.entries(catalog)) {
-      for (const row of rows)
-        if (
-          specs[area as Area].fields.some(
-            (f) => f.ref === page && (!f.when || f.when(row.values)) && [row.values[f.key]].flat().includes(id),
-          )
-        )
-          names.push(row.name);
+    const names = collectCatalogDependencies(catalog, page, id);
+    if (page === "secrets") {
+      const edgeUsers = state.edges
+        .filter((e) => e.def.id && state.unifi.controllers[e.def.id]?.api_key_secret === id)
+        .map((e) => e.def.name ?? required(e.def.id, "edge ID"));
+      names.push(...edgeUsers);
     }
-    if (page === "secrets")
-      for (const e of state.edges) if (e.def.id && state.unifi.controllers[e.def.id]?.api_key_secret === id) names.push(e.def.name ?? e.def.id);
     if (page === "groups") {
       const { settings } = api("/settings") as import("../src/api/schema").SettingsView;
       names.push(...groupSettings(settings, id).map((s) => s.name));
     }
-    if (page === "providers") for (const f of state.feeds) if (f.provider === id && f.name) names.push(f.name);
-    for (const p of state.profiles)
-      if (
-        (page === "groups" && p.upstream_group === id) ||
-        (page === "lookups" &&
-          (p.lookup_providers?.some((l) => l.provider === id) || p.traffic_alerts?.lookup_providers?.includes(id))) ||
-        (page === "zones" && p.forward_zones?.includes(id))
-      )
-        names.push(required(p.name, "profile name"));
+    if (page === "providers") {
+      names.push(...state.feeds.filter((f) => f.provider === id && f.name).map((f) => required(f.name, "feed name")));
+    }
+    for (const p of state.profiles) {
+      if (profileReferences(p, page, id)) names.push(required(p.name, "profile name"));
+    }
     return names;
   }
   function presetServers() {
@@ -950,6 +1253,134 @@ export function session() {
     const checking = !!rows[0] && Date.parse(rows[0].t) > at;
     return { at, checking, rows: checking ? rows.slice(1) : rows, last: rows[checking ? 1 : 0] };
   }
+  function addProviderFiles(
+    provider: Entry,
+    paths: string[],
+    selected: FeedDef[],
+    patterns: Set<string>,
+    omit: Set<string>,
+    formats: Map<string, FeedFormat>,
+    bundle?: string,
+  ) {
+    if ([...omit].some((pattern) => pattern.includes("*") && paths.some((file) => globMatches(pattern, file)))) {
+      throw Error("Change the matching exclusion in File selection first.");
+    }
+    const newFiles = paths.filter((path) => !selected.some((f) => f.file === path));
+    checkFeedLimit(provider.id, newFiles.length);
+    const additions = newFiles.map((file) => {
+      const format = detectedFormat(provider, file) ?? formats.get(file);
+      if (!format) throw Error("Choose a format for " + escapeControl(file) + ".");
+      return { file, format };
+    });
+    const target = bundle ? state.bundles.find((b) => b.def.id === bundle) : undefined;
+    if (bundle && (!target || [...selected, ...additions].some((f) => !acceptsFeed(target.def.purpose, f.format)))) {
+      throw Error("Choose a compatible bundle.");
+    }
+    const ids = selected.map((f) => required(f.id, "feed ID"));
+    for (const { file, format } of additions) {
+      const key = demoId();
+      state.feeds.push({
+        id: key, provider: provider.id, file, name: escapeControl(provider.name + " · " + file),
+        enabled: true, system: false, format, category: "mixed",
+      });
+      ids.push(key);
+    }
+    for (const file of paths) {
+      omit.delete(file);
+      if (![...patterns].some((p) => globMatches(p, file))) patterns.add(file);
+    }
+    for (const f of selected) f.enabled = true;
+    if (target) {
+      target.def.feeds = [...new Set([...(target.def.feeds ?? []).map((m) => m.feed), ...ids])].map(
+        (feed) => target.def.feeds?.find((m) => m.feed === feed) ?? { feed },
+      );
+      startBuild(state, target, Date.now());
+    }
+  }
+  function removeOrIgnoreProviderFiles(
+    action: "ignore" | "remove",
+    paths: string[],
+    selected: FeedDef[],
+    omit: Set<string>,
+    removeFeed: (id: string) => void,
+  ) {
+    const inUse = selected.some((f) => state.bundles.some((b) => b.def.feeds?.some((m) => m.feed === f.id)));
+    if (action === "ignore" && inUse) {
+      throw Error("Remove feeds in use separately so you can review their bundles.");
+    }
+    for (const file of paths) omit.add(file);
+    for (const f of selected) {
+      if (action === "remove") removeFeed(required(f.id, "feed ID"));
+      else f.enabled = false;
+    }
+  }
+  function reconcileFeedAlerts() {
+    for (const [provider, id] of reviews) {
+      const alert = state.alerts.find((a) => a.id === id);
+      if (!alert || alert.state !== "open") continue;
+      const count = unassigned(provider).length;
+      if (count) {
+        alert.title = `${catalog.providers.find((p) => p.id === provider)?.name} · ${count} new feed${count === 1 ? "" : "s"} to review`;
+      } else alert.state = "resolved";
+    }
+    for (const alert of state.alerts) {
+      if (alert.kind !== "feed_provider_down" || alert.state !== "open" || !alert.feed_provider) continue;
+      const last = providerChecks(alert.feed_provider).last;
+      if (last?.ok && last.t > alert.last_seen) {
+        alert.state = "resolved";
+        investigation.history.get(alert.id)?.push({ at: last.t, change: "resolved", detail: null });
+      }
+    }
+  }
+  function reconcileCrosscheckAlert(
+    crosscheck: import("../src/api/schema").Settings["crosscheck"],
+    groups: ReturnType<typeof resolved>,
+    upstreams: Entry[],
+    profiles: Profile[],
+  ) {
+    const second = crosscheck?.enabled ? groups.find((g) => g.id === crosscheck.group) : undefined;
+    const conflict = !!second && !dnsGroups({ ...catalog, groups, upstreams, profiles }).independent.some((g) => g.id === second.id);
+    const paused = state.alerts.find((a) => a.kind === "crosscheck_paused" && a.state === "open");
+    if (conflict && !paused) {
+      seedWarning(new Date().toISOString(), {
+        kind: "crosscheck_paused", dedupe_key: "crosscheck_paused", title: "Independent DNS checks paused",
+        details: { reason: second.name + " was also in use for device DNS." },
+      });
+    } else if (!conflict && paused) {
+      paused.state = "resolved";
+      paused.details = { ...(paused.details as { reason: string }), status: crosscheck?.enabled ? "resumed" : "disabled" };
+      investigation.history.get(paused.id)?.push({ at: new Date().toISOString(), change: "resolved", detail: null });
+    }
+  }
+  function buildFeedView(f: FeedDef) {
+    const id = required(f.id, "feed ID");
+    const feedStatus = api("/feeds/" + id + "/status") as FeedStatus;
+    const check = f.provider && f.id === "partner-threats" ? providerChecks(f.provider) : undefined;
+    const failedCheck = check?.last?.ok === false ? check.last : undefined;
+    const source: ImportedRule[] = investigation.rules.filter((r) => r.feed === f.id);
+    applyFeedStatusOverrides(f, feedStatus, failedCheck, check?.rows, rejectedChecks, source, merged.get(id));
+    const modes: FeedModes | undefined = f.modes;
+    const idsMode = f.format === "suricata" ? modes?.suricata?.mode ?? "replace" : undefined;
+    const special = f.format === "suricata" || f.format === "misp-warninglist";
+    return {
+      ...f,
+      failedCheck,
+      providerName: catalog.providers.find((p) => p.id === f.provider)?.name,
+      id,
+      name: required(f.name, "feed name"),
+      format: required(f.format, "feed format"),
+      status: feedStatus,
+      source: f.provider || f.format === "misp-warninglist" ? undefined : files.get(id) ?? source.map((r) => r.text + "\n").join(""),
+      recordVersion: state.manualRuns.get(id)?.length ?? merged.get(id)?.length ?? 0,
+      // One retained DNS example for the offline Aggregate view.
+      retainedRule: id === "hagezi-light" && modes?.dns?.mode === "aggregate" ? "||ocsp.digicert.com^" : undefined,
+      idsMode,
+      idsRules: f.format === "suricata" ? source.length : undefined,
+      mispType: source[0]?.mispType,
+      recordKinds: new Map(source.map((r) => [r.text, r.recordKind])),
+      regex: special ? source.filter((r) => r.recordKind === "regex").length : undefined,
+    };
+  }
   return {
     listing,
     detectedFormat,
@@ -966,56 +1397,8 @@ export function session() {
       const patterns = new Set(provider.values.pattern);
       const omit = new Set(provider.values.omit);
       const selected = feedFiles(id).filter((f) => f.file && paths.includes(f.file));
-      const newFiles = paths.filter((path) => !selected.some((f) => f.file === path));
-      if (action === "add") {
-        if ([...omit].some((pattern) => pattern.includes("*") && paths.some((file) => globMatches(pattern, file))))
-          throw Error("Change the matching exclusion in File selection first.");
-        checkFeedLimit(id, newFiles.length);
-        const additions = newFiles.map((file) => {
-          const format = detectedFormat(provider, file) ?? formats.get(file);
-          if (!format) throw Error("Choose a format for " + escapeControl(file) + ".");
-          return { file, format };
-        });
-        const target = bundle && state.bundles.find((b) => b.def.id === bundle);
-        if (bundle && (!target || [...selected, ...additions].some((f) => !acceptsFeed(target.def.purpose, f.format))))
-          throw Error("Choose a compatible bundle.");
-        const ids = selected.map((f) => required(f.id, "feed ID"));
-        for (const { file, format } of additions) {
-          const key = demoId();
-          const name = escapeControl(provider.name + " · " + file);
-          state.feeds.push({
-            id: key,
-            provider: id,
-            file,
-            name,
-            enabled: true,
-            system: false,
-            format,
-            category: "mixed",
-          });
-          ids.push(key);
-        }
-        for (const file of paths) {
-          omit.delete(file);
-          if (![...patterns].some((p) => globMatches(p, file))) patterns.add(file);
-        }
-        for (const f of selected) f.enabled = true;
-        if (target) {
-          const b = target;
-          b.def.feeds = [...new Set([...(b.def.feeds ?? []).map((m) => m.feed), ...ids])].map(
-            (feed) => b.def.feeds?.find((m) => m.feed === feed) ?? { feed },
-          );
-          startBuild(state, b, Date.now());
-        }
-      } else {
-        if (action === "ignore" && selected.some((f) => state.bundles.some((b) => b.def.feeds?.some((m) => m.feed === f.id))))
-          throw Error("Remove feeds in use separately so you can review their bundles.");
-        for (const file of paths) omit.add(file);
-        for (const f of selected) {
-          if (action === "remove") this.remove("feeds", required(f.id, "feed ID"));
-          else f.enabled = false;
-        }
-      }
+      if (action === "add") addProviderFiles(provider, paths, selected, patterns, omit, formats, bundle);
+      else removeOrIgnoreProviderFiles(action, paths, selected, omit, (feedId) => this.remove("feeds", feedId));
       provider.values = { ...provider.values, pattern: [...patterns], omit: [...omit] };
       const cap = state.alerts.find((a) => a.kind === "feed_added" && a.feed_provider === id && a.severity === "warning");
       const skipped = (cap?.details as { skipped?: string[] } | undefined)?.skipped;
@@ -1042,25 +1425,12 @@ export function session() {
       const path = source === "core" ? "/diagnostics/core" : "/diagnostics/edges/" + source;
       const records: DiagRecord[] = [];
       if (source === "e-home" && process === "edge") {
-        for (const { at, observed } of firewallReports) {
-          if (at < since || at > Date.now()) continue;
-          records.push({
-            at: new Date(at).toISOString(), id: `edge/fw-${at}`, target: process, severity: observed ? "warn" : "info",
-            text: observed ? `${observed} late firewall confirmations in the last 5 minutes.` : "Firewall confirmations on time for 5 minutes.",
-          });
-        }
+        appendFirewallDiagnosticLogs(records, firewallReports, since, process);
       }
       const gaps = new Set<EdgeDiagGap>();
       if (expired) gaps.add("removed");
-      for (;;) {
-        const result = api(path, "GET", undefined, q) as DiagPage | EdgeDiagPage;
-        if (result.gap) gaps.add(result.gap);
-        for (const line of result.items) {
-          records.push("target" in line ? line : { ...line, id: process + "/" + line.id, target: process });
-        }
-        if (!result.next_cursor) return { records, gaps };
-        q.set("cursor", result.next_cursor);
-      }
+      fetchDiagnosticPages(api, path, process, q, gaps, records);
+      return { records, gaps };
     },
     ca: { zones: ["home.arpa"], version: 1, needsDownload: false },
     canGrant,
@@ -1145,21 +1515,13 @@ export function session() {
       };
     },
     saveSettings({ firewall, ...patch }: Record<string, Record<string, unknown>>, nextSafety: SafetySettings, resolver?: string | null) {
-      if (patch.metrics || patch.web || patch.downloads || patch.edge_api) {
-        const current = (api("/settings") as import("../src/api/schema").SettingsView).settings;
-        const listening = new Set<number>();
-        for (const key of ["web", "downloads", "edge_api", "metrics"] as const) {
-          if (key === "metrics" && !(patch.metrics?.enabled ?? current.metrics?.enabled)) continue;
-          const changed = patch[key]?.port;
-          const port = changed === undefined ? current[key]?.port : changed ?? corePortDefaults[key];
-          if (typeof port === "number") {
-            if (listening.has(port)) throw Error(`Core port ${port} is already in use by another service.`);
-            listening.add(port);
-          }
-        }
+      const current = (api("/settings") as import("../src/api/schema").SettingsView).settings;
+      validateCorePortCollisions(patch, current);
+      if (Object.keys(patch).length || resolver !== undefined) {
+        const resolverPatch = resolver ? { group: resolver } : null;
+        const payload = resolver === undefined ? patch : { ...patch, resolver: resolverPatch };
+        api("/settings", "PUT", payload);
       }
-      if (Object.keys(patch).length || resolver !== undefined)
-        api("/settings", "PUT", resolver === undefined ? patch : { ...patch, resolver: resolver ? { group: resolver } : null });
       safety = nextSafety;
       if (firewall) graceSeconds = typeof firewall.grace_s === "number" ? firewall.grace_s : undefined;
       refreshChecks();
@@ -1250,63 +1612,7 @@ export function session() {
       const profiles = [...state.profiles] as Profile[];
       const status = request("status") as StatusView;
       const policies = request("network-policies") as PolicyRow[];
-      const feeds = state.feeds.map((f) => {
-        const id = required(f.id, "feed ID");
-        const status = api("/feeds/" + id + "/status") as FeedStatus;
-        const check = f.provider && f.id === "partner-threats" ? providerChecks(f.provider) : undefined;
-        const failedCheck = check?.last?.ok === false ? check.last : undefined;
-        if (failedCheck) {
-          status.failures = 3;
-          status.last_check = failedCheck.t;
-          status.last_ok = check?.rows.find((row) => row.ok)?.t;
-        }
-        // A rejected parse and a failed download leave the last accepted records in service.
-        if (f.id === "hagezi-fake" && status.latest_run) {
-          status.failures = 1;
-          status.last_ok = rejectedChecks.find((row) => row.ok)?.t;
-          status.latest_run = { ...status.latest_run, id: rejection.run, status: rejection.status, gate: rejection.gate,
-            confirmed_at: null, updated_at: status.last_check, downloaded_at: status.last_check,
-            error: rejection.reason,
-            parse: { rule_lines: 10000, errors: 300, error_samples: [
-              { line_no: 43, reason: "Missing domain", text: "||^" },
-              { line_no: 78, reason: "Invalid address", text: "192.0.2.999/32" },
-            ] } };
-        }
-        const source: ImportedRule[] = investigation.rules.filter((r) => r.feed === f.id);
-        const modes: FeedModes | undefined = f.modes;
-        const idsMode = f.format === "suricata" ? modes?.suricata?.mode ?? "replace" : undefined;
-        const special = f.format === "suricata" || f.format === "misp-warninglist";
-        if (special || (!f.provider && source.some((r) => r.recordKind))) {
-          status.totals = sourceTotals(source);
-        }
-        // The shared simulator seeds DNS counts only. Include browser rules in one sample feed.
-        if (f.id === "partner-threats") status.totals.browser = 120;
-        const added = merged.get(id);
-        if (added) {
-          const totals = sourceTotals(added);
-          for (const kind of ["dns", "ip", "browser"] as const) status.totals[kind] = (status.totals[kind] ?? 0) + totals[kind];
-        }
-
-        return {
-          ...f,
-          failedCheck,
-          providerName: catalog.providers.find((p) => p.id === f.provider)?.name,
-          id,
-          name: required(f.name, "feed name"),
-          format: required(f.format, "feed format"),
-          status,
-          source: f.provider || f.format === "misp-warninglist" ? undefined :
-            files.get(id) ?? source.map((r) => r.text + "\n").join(""),
-          recordVersion: state.manualRuns.get(id)?.length ?? merged.get(id)?.length ?? 0,
-          // One retained DNS example for the offline Aggregate view.
-          retainedRule: id === "hagezi-light" && modes?.dns?.mode === "aggregate" ? "||ocsp.digicert.com^" : undefined,
-          idsMode,
-          idsRules: f.format === "suricata" ? source.length : undefined,
-          mispType: source[0]?.mispType,
-          recordKinds: new Map(source.map((r) => [r.text, r.recordKind])),
-          regex: special ? source.filter((r) => r.recordKind === "regex").length : undefined,
-        };
-      });
+      const feeds = state.feeds.map(buildFeedView);
       const view = api("/settings") as import("../src/api/schema").SettingsView;
       const origin = new URL(required((sample["/identity"] as IdentityInfo).services.downloads, "download origin"));
       if (view.settings.web?.names?.[0]) origin.hostname = view.settings.web.names[0];
@@ -1355,39 +1661,10 @@ export function session() {
           )
           .map((b) => b.id),
       );
-      for (const [provider, id] of reviews) {
-        const alert = state.alerts.find((a) => a.id === id);
-        if (!alert || alert.state !== "open") continue;
-        const count = unassigned(provider).length;
-        if (count)
-          alert.title =
-            `${catalog.providers.find((p) => p.id === provider)?.name} · ${count} new feed${(count === 1 ? "" : "s")} to review`;
-        else alert.state = "resolved";
-      }
-      for (const alert of state.alerts) {
-        if (alert.kind !== "feed_provider_down" || alert.state !== "open" || !alert.feed_provider) continue;
-        const last = providerChecks(alert.feed_provider).last;
-        if (last?.ok && last.t > alert.last_seen) {
-          alert.state = "resolved";
-          investigation.history.get(alert.id)?.push({ at: last.t, change: "resolved", detail: null });
-        }
-      }
+      reconcileFeedAlerts();
       const groups = resolved("groups");
       const upstreams = [...resolved("upstreams"), ...presetServers()];
-      const crosscheck = view.settings.crosscheck;
-      const second = crosscheck?.enabled && groups.find((g) => g.id === crosscheck.group);
-      const conflict = second && !dnsGroups({ ...catalog, groups, upstreams, profiles }).independent.some((g) => g.id === second.id);
-      const paused = state.alerts.find((a) => a.kind === "crosscheck_paused" && a.state === "open");
-      if (conflict && !paused) {
-        seedWarning(new Date().toISOString(), {
-          kind: "crosscheck_paused", dedupe_key: "crosscheck_paused", title: "Independent DNS checks paused",
-          details: { reason: second.name + " was also in use for device DNS." },
-        });
-      } else if (!conflict && paused) {
-        paused.state = "resolved";
-        paused.details = { ...(paused.details as { reason: string }), status: crosscheck?.enabled ? "resumed" : "disabled" };
-        investigation.history.get(paused.id)?.push({ at: new Date().toISOString(), change: "resolved", detail: null });
-      }
+      reconcileCrosscheckAlert(view.settings.crosscheck, groups, upstreams, profiles);
       const alerts = state.alerts
         .map((a) => ({
           ...a,
@@ -1410,7 +1687,7 @@ export function session() {
           guard: guardReport(id, online),
           delay: alerts.find((a) => a.edge === id && a.kind === "edge_fw_ack_late" && a.state === "open"),
           // Sample the version reported by each gateway independently of Core.
-          edgeVersion: lastSeen ? (id === "e-cabin" ? "0.0.9" : "0.1.0") : undefined,
+          edgeVersion: sampleEdgeVersion(id, lastSeen),
           lastSeen,
           gatewayId: gateway?.id ?? gatewayOf(state, id) ?? id,
           gateway,
@@ -1659,7 +1936,7 @@ export function session() {
       let i = 2;
       while (id === "none" || !isProfileId(id) || state.profiles.some((p) => p.id === id)) {
         const suffix = `-${i++}`;
-        id = profile.dns_name.slice(0, 63 - suffix.length).replace(/-+$/, "") + suffix;
+        id = trimTrailingHyphens(profile.dns_name.slice(0, 63 - suffix.length)) + suffix;
       }
       api("/profiles", "POST", profileBody({ ...profile, id }));
       refreshChecks();
@@ -1707,39 +1984,16 @@ export function session() {
       const entries = replace ? rules : rules.filter((r) => !known.has(r.text));
       if (!replace && !entries.length) return 0;
       if (!provider && format && format !== "misp-warninglist") {
-        const input = source ?? entries.map((r) => r.text + "\n").join("");
-        if (replace || !previous.length && !files.has(feed)) files.set(feed, input);
-        else {
-          const base = files.get(feed) ?? previous.map((r) => r.text + "\n").join("");
-          const file = sourceRows(input, format);
-          const added = file.rows.filter((row) => {
-            if (row.comment) return true;
-            const value = ruleValue(row.text, format);
-            if (known.has(value)) return false;
-            known.add(value);
-            return true;
-          });
-          files.set(feed, appendSource(base, writeSource(added, format, { ...file, header: file.header.replace(/^\ufeff/, "") })));
-        }
+        updateManualFeedSource({ files, feed, format, previous, entries, known, replace, source });
       }
       if (replace) investigation.rules = investigation.rules.filter((r) => r.feed !== feed);
-      let line = replace ? 0 : previous.reduce((max, r) => Math.max(max, r.line), 0);
-      const original = new Map(previous.map((r) => [r.text, seen.get(r)]));
-      for (const rule of entries) {
-        const entry = { ...rule, feed, line: ++line };
-        seen.set(entry, original.get(rule.text) ?? new Date().toISOString());
-        investigation.rules.push(entry);
-      }
+      appendImportedRules(investigation, seen, feed, previous, entries, replace);
       const at = Date.now();
-      if (provider) merged.set(feed, [...(merged.get(feed) ?? []), ...entries]);
-      else {
-        const current = new Set(entries.map((r) => r.text));
-        const added = replace ? entries.filter((r) => !known.has(r.text)) : entries;
-        const removed = replace ? previous.filter((r) => !current.has(r.text)) : [];
-        recordManualRun(state, feed, at, sourceTotals(added), sourceTotals(removed));
-      }
+      recordImportTotals({ state, merged, feed, provider, previous, entries, known, replace, at });
       refreshChecks();
-      for (const b of state.bundles) if (b.def.feeds?.some((m) => m.feed === feed)) startBuild(state, b, at);
+      for (const b of state.bundles) {
+        if (b.def.feeds?.some((m) => m.feed === feed)) startBuild(state, b, at);
+      }
       return entries.length;
     },
     addRule(feed: string, text: string) {
@@ -1839,7 +2093,10 @@ export type Bundle = Data["bundles"][number];
 export function sampleRandom(id: string) {
   let n = 1;
   for (const c of id) n = (n * 31 + c.charCodeAt(0)) >>> 0;
-  return () => (n = (Math.imul(n, 1664525) + 1013904223) >>> 0) / 4294967296;
+  return () => {
+    n = (Math.imul(n, 1664525) + 1013904223) >>> 0;
+    return n / 4294967296;
+  };
 }
 
 // Illustrative daily totals, only for the proposed historical view. Work backwards from

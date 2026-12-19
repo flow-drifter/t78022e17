@@ -6,7 +6,7 @@ import { traceOf } from "../demo/trace";
 import { rowOutcome, words, type Span } from "../src/features/queries/waterfall-outcomes";
 import { ruleSafe, ruleFor, ruleReach, type RuleReach } from "../src/features/bundles/rule";
 import { ActionHint, PanelAction, QuickActions, UnavailableAction } from "./actions";
-import { Choice, DeviceLabel, FactList, profileChips, Section, ProfileLabel, decisionTone } from "./shared";
+import { Choice, DeviceLabel, FactList, profileChips, Section, ProfileLabel, decisionTone, withUniqueKeys } from "./shared";
 import type { DetailProps } from "./inventory";
 import { lookupId, names, MAX_ALLOW_HOURS, type Log } from "./model";
 
@@ -23,6 +23,35 @@ const operations: Record<string, string> = {
   reply: "Build reply",
   provider: "Lookup provider",
 };
+function spanTone(s: Span) {
+  if (s.operation === "provider") return "inline";
+  return s.parent != null ? "nested" : "";
+}
+
+function allowDurationLabel(minutes: number) {
+  if (minutes === 1) return "1 minute";
+  if (minutes < 60) return `${minutes} minutes`;
+  if (minutes === 60) return "1 hour";
+  return `${minutes / 60} hours`;
+}
+
+function preferredFeedRank(feedId: string, action: "block" | "allow") {
+  if (feedId === "manual-" + action) return 0;
+  if (feedId === "manual-block") return 1;
+  return 2;
+}
+
+function permanentRuleLabel(log: Log | undefined, block: boolean) {
+  if (!log) return "Allow permanently…";
+  return block ? "Block" : "Allow permanently";
+}
+
+function queryRuleAction(decision: string): "allow" | "block" | null {
+  if (decision === "block") return "allow";
+  if (decision === "allow" || decision === "rewrite") return "block";
+  return null;
+}
+
 const titleOf = (span: Span) =>
   span.operation === "upstream_attempt" ? span.source : (operations[span.operation] ?? words(span.operation));
 
@@ -84,15 +113,14 @@ export function QueryTimeline({ log, lookups }: { log: Log; lookups: { id: strin
   return (
     <div className="waterfall">
       <section className="section" aria-label="Request waterfall">
-        <div
+        <fieldset
           className={"timing-total " + decisionTone(log)}
-          role="group"
           aria-label={names[log.decision] ?? log.decision}
           title={names[log.decision] ?? log.decision}
         >
           <span>Request duration</span>
           <strong>{time(total)}</strong>
-        </div>
+        </fieldset>
         <div className="timing-axis">
           <span>Edge request</span>
           <span>
@@ -125,7 +153,7 @@ export function QueryTimeline({ log, lookups }: { log: Log; lookups: { id: strin
                   start={s.start_us}
                   end={s.start_us + s.duration_us}
                   scale={total}
-                  tone={s.operation === "provider" ? "inline" : s.parent != null ? "nested" : ""}
+                  tone={spanTone(s)}
                 />
               ))}
               {send && (
@@ -221,10 +249,10 @@ function TemporaryAllow({ log, ctx }: { log: Log; ctx: DetailProps }) {
           label="Duration"
           value={minutes}
           onChange={setMinutes}
-          options={[1, 5, 15, 30, 60, 240, 480, 1440, 2880, MAX_ALLOW_HOURS * 60].map((n) => [
-            String(n),
-            n === 1 ? "1 minute" : n < 60 ? `${n} minutes` : n === 60 ? "1 hour" : `${n / 60} hours`,
-          ])}
+          options={[1, 5, 15, 30, 60, 240, 480, 1440, 2880, MAX_ALLOW_HOURS * 60].map((n) => ({
+            value: String(n),
+            label: allowDurationLabel(n),
+          }))}
         />
       </div>
     </PanelAction>
@@ -242,15 +270,21 @@ export function CheckLists({ checking, toggle }: { checking: boolean; toggle: ()
   );
 }
 
-export function PermanentRule({ ctx, action, name, log, blockingReach }: {
-  blockingReach?: RuleReach;
-  ctx: DetailProps; action: "block" | "allow"; name: string; log?: Log;
-}) {
-  const { demo, changed, data } = ctx;
-  const [target, setTarget] = useState<string>();
-  const line = ruleFor(action, name);
+type ManualFeedChoice = {
+  feed: DetailProps["data"]["feeds"][number];
+  reach: RuleReach;
+  uncovered: RuleReach["profiles"];
+  preferred: number;
+};
+
+function eligibleManualFeeds(
+  data: DetailProps["data"],
+  action: "block" | "allow",
+  log?: Log,
+  blockingReach?: RuleReach,
+): ManualFeedChoice[] {
   const blockedBy = (log?.reason as { bundle?: string } | null)?.bundle;
-  const choices = data.feeds.flatMap((feed) => {
+  return data.feeds.flatMap((feed) => {
     if (feed.provider || feed.format !== "adblock" || feed.enabled === false || feed.modes?.dns?.mode === "drop") return [];
     const reach = ruleReach(action, feed.id, data.dnsBundles, data.profiles);
     const direct = new Set(reach.profiles.map(({ profile }) => profile.id));
@@ -266,22 +300,73 @@ export function PermanentRule({ ctx, action, name, log, blockingReach }: {
         !blockingReach?.bundles.some((b) => exceptions.has(b.id))) return [];
     const uncovered = blockingReach?.profiles.filter(({ profile }) => !direct.has(profile.id) &&
       blockingReach.bundles.some((b) => profile.block?.includes(b.id ?? "") && !exceptions.has(b.id))) ?? [];
-    const preferred = feed.id === "manual-" + action ? 0 : feed.id === "manual-block" ? 1 : 2;
-    return [{ feed, reach, uncovered, preferred }];
+    return [{ feed, reach, uncovered, preferred: preferredFeedRank(feed.id, action) }];
   }).sort((a, b) => a.uncovered.length - b.uncovered.length || a.preferred - b.preferred);
+}
+
+function RuleReachDetails({
+  data,
+  action,
+  block,
+  reach,
+  uncovered,
+}: {
+  data: DetailProps["data"];
+  action: "block" | "allow";
+  block: boolean;
+  reach: RuleReach;
+  uncovered: RuleReach["profiles"];
+}) {
+  return (
+    <>
+      {reach.bundles.map((bundle) => {
+        const users = reach.profiles.filter(({ profile }) => (profile[action] ?? []).includes(bundle.id ?? ""));
+        if (!users.length) return null;
+        return (
+          <FactList key={bundle.id} rows={[
+            { label: block ? "Block bundle" : "Allow bundle", value: bundle.name },
+            { label: "Used by", value: profileChips(data, users.map(({ profile }) => profile), "Profiles using " + (bundle.name ?? "this bundle")) },
+          ]} />
+        );
+      })}
+      {reach.elsewhere.map(({ bundle, what, profiles }) =>
+        !block && (bundle.purpose ?? "block") === "block" ? (
+          <FactList key={bundle.id} rows={[
+            { label: "Exception in", value: <>{bundle.name} only</> },
+            { label: "Used by", value: profileChips(data, profiles, "Profiles using " + (bundle.name ?? "this bundle")) },
+          ]} />
+        ) : <p key={bundle.id}>{bundle.name} · {what}</p>
+      )}
+      {uncovered.length > 0 && (
+        <FactList rows={[{ label: "Not covered", value: profileChips(data, uncovered.map(({ profile }) => profile), "Profiles still blocked") }]} />
+      )}
+    </>
+  );
+}
+
+export function PermanentRule({ ctx, action, name, log, blockingReach }: {
+  blockingReach?: RuleReach;
+  ctx: DetailProps; action: "block" | "allow"; name: string; log?: Log;
+}) {
+  const { demo, changed, data } = ctx;
+  const [target, setTarget] = useState<string>();
+  const line = ruleFor(action, name);
+  const choices = eligibleManualFeeds(data, action, log, blockingReach);
   const selected = choices.find((choice) => choice.feed.id === target) ?? choices[0];
-  const saved = selected && data.rules.some((r) => r.feed === selected.feed.id && r.text === line);
+  const saved = !!selected && data.rules.some((r) => r.feed === selected.feed.id && r.text === line);
   const block = action === "block";
   const icon = block ? <ShieldBan /> : <ShieldCheck />;
-  const label = !log ? "Allow permanently…" : block ? "Block" : "Allow permanently";
+  const label = permanentRuleLabel(log, block);
   if (!ruleSafe(name) || !selected) {
     const reason = !ruleSafe(name) ? "This name cannot be added as a rule." : "No compatible manual feed covers this profile.";
     return log ? <UnavailableAction reason={reason}>{icon}{label}</UnavailableAction> : null;
   }
   const { feed, reach, uncovered } = selected;
-  if (saved && choices.length === 1) return log
-    ? <UnavailableAction reason={"Already in " + feed.name}>{icon}Rule added</UnavailableAction>
-    : <small>Already in {feed.name}</small>;
+  if (saved && choices.length === 1) {
+    return log
+      ? <UnavailableAction reason={"Already in " + feed.name}>{icon}Rule added</UnavailableAction>
+      : <small>Already in {feed.name}</small>;
+  }
   return (
     <PanelAction
       label={label}
@@ -308,28 +393,9 @@ export function PermanentRule({ ctx, action, name, log, blockingReach }: {
           <strong>{feed.name}</strong>
           {choices.length > 1 && <button type="button" className="text-link" onClick={() => setTarget(feed.id)}>Change</button>}
         </> : <Choice label="Manual feed" value={feed.id} onChange={setTarget}
-          options={choices.map((choice) => [choice.feed.id, choice.feed.name])} />}
+          options={choices.map((choice) => ({ value: choice.feed.id, label: choice.feed.name }))} />}
       </div>
-      {reach.bundles.map((bundle) => {
-        const users = reach.profiles.filter(({ profile }) => (profile[action] ?? []).includes(bundle.id ?? ""));
-        return users.length > 0 && (
-          <FactList key={bundle.id} rows={[
-            [block ? "Block bundle" : "Allow bundle", bundle.name],
-            ["Used by", profileChips(data, users.map(({ profile }) => profile), "Profiles using " + (bundle.name ?? "this bundle"))],
-          ]} />
-        );
-      })}
-      {reach.elsewhere.map(({ bundle, what, profiles }) =>
-        !block && (bundle.purpose ?? "block") === "block" ? (
-          <FactList key={bundle.id} rows={[
-            ["Exception in", <>{bundle.name} only</>],
-            ["Used by", profileChips(data, profiles, "Profiles using " + (bundle.name ?? "this bundle"))],
-          ]} />
-        ) : <p key={bundle.id}>{bundle.name} · {what}</p>
-      )}
-      {uncovered.length > 0 && (
-        <FactList rows={[["Not covered", profileChips(data, uncovered.map(({ profile }) => profile), "Profiles still blocked")]]} />
-      )}
+      <RuleReachDetails data={data} action={action} block={block} reach={reach} uncovered={uncovered} />
       {saved && <p>This rule is already in {feed.name}.</p>}
     </PanelAction>
   );
@@ -340,7 +406,7 @@ export function QueryActions({ log, ctx }: { log: Log; ctx: DetailProps }) {
   const [checking, check] = useState(false);
   const profile = data.profiles.find((p) => p.id === log.profile);
   const name = log.qname.replace(/\.$/, "");
-  const action = log.decision === "block" ? "allow" : log.decision === "allow" || log.decision === "rewrite" ? "block" : null;
+  const action = queryRuleAction(log.decision);
   return (
     <>
       <QuickActions>
@@ -380,8 +446,8 @@ export function CurrentLists({ ctx, profile, log }: {
               {bundle.name}
               <small>{typeof result.outcome === "string" ? result.outcome : "rewrite"}</small>
             </div>
-            {result.matches.map((m, i) => (
-              <code key={i} className="rule">
+            {withUniqueKeys(result.matches, (m) => `${m.feed}\0${m.rule}`).map(({ item: m, key }) => (
+              <code key={key} className="rule">
                 {escapeControl(m.rule)}
               </code>
             ))}

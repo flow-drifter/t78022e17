@@ -18,13 +18,13 @@ function BrowserLists({ data }: { data: Data }) {
       <div className="browser-controls">
         <Choice label="Profile" value={profile.id} options={profileOptions(data)} onChange={select} />
         {lists && (
-          <div className="segments" role="group" aria-label="Browser list">
+          <fieldset className="segments" aria-label="Browser list">
             {BROWSER_LIST_VARIANTS.map((v) => (
               <button key={v.kind} aria-pressed={variant.kind === v.kind} onClick={() => setVariant(v)} title={v.name}>
                 {v.kind === "all" ? "Full" : "DNS-pruned"}
               </button>
             ))}
-          </div>
+          </fieldset>
         )}
       </div>
       {lists ? (
@@ -56,6 +56,7 @@ export function BrowserIntegration({ data }: { data: Data }) {
         {extensions.map(({ browser, file, version, sha256, href }) => {
           const brave = browser === "brave";
           const name = brave ? "Brave" : "Firefox";
+          const packageType = brave ? "ZIP" : "Unsigned XPI";
           return (
             <div className="extension-build" key={file}>
               <div>
@@ -63,7 +64,7 @@ export function BrowserIntegration({ data }: { data: Data }) {
                 {href ? (
                   <>
                     <small>
-                      v{version} · {brave ? "ZIP" : "Unsigned XPI"}
+                      v{version} · {packageType}
                     </small>
                     <a className="text-link" download={file} href={href} aria-label={"Download for " + name}>
                       <Download /> Download

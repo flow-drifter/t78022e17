@@ -30,7 +30,7 @@ const paths = [
   "traffic_alerts.feed_categories",
   "traffic_alerts.lookup_providers",
 ];
-const options = (terms: typeof BLOCK_RESPONSE) => Object.entries(terms).map(([key, term]): [string, string] => [key, term.label]);
+const options = (terms: typeof BLOCK_RESPONSE) => Object.entries(terms).map(([value, term]) => ({ value, label: term.label }));
 
 export function useProfilePolicy(profile?: ProfileDef, stored?: ProfileDef, inherited?: ProfileDef) {
   const initial = valuesOf(
@@ -130,6 +130,9 @@ export function ProfilePolicy({
   const alertProviders = data.lookups;
   const security = alertProviders.filter((p) => p.values.category === "Security").map((p) => p.id);
   const allow = "temporary_allows.self_service";
+  let alertProvidersSummary: string | undefined;
+  if (alerts.lookup_providers === null) alertProvidersSummary = "All security providers";
+  else if (!alerts.lookup_providers.length) alertProvidersSummary = "None";
   return (
     <>
       {(show("block_response") || show(allow)) && (
@@ -232,9 +235,7 @@ export function ProfilePolicy({
               selected={alerts.lookup_providers ?? security}
               select={(ids) => edit("traffic_alerts.lookup_providers", ids)}
               edited={changed("traffic_alerts.lookup_providers")}
-              summary={
-                alerts.lookup_providers === null ? "All security providers" : !alerts.lookup_providers.length ? "None" : undefined
-              }
+              summary={alertProvidersSummary}
             />,
           )}
         </SettingsGroup>

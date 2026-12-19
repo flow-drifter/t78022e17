@@ -4,6 +4,13 @@ import type { Entry, Values } from "./catalog";
 
 type Routes = { groups: Entry[]; upstreams: Entry[]; profiles: ProfileDef[]; zones: Entry[]; proxies: Entry[]; lookups: Entry[] };
 
+function encryptedExclusionReason(ids: string[], transport: ReturnType<typeof groupTransport>) {
+  if (!ids.length) return "No upstreams";
+  if (transport === "plain" || transport === "mixed") return "Requires DoH or DoT";
+  if (transport === "unknown") return "Missing upstream";
+  return `Maximum ${MAX_ASKED_MEMBERS} upstreams`;
+}
+
 // Use the same eligibility checks for pickers and the proposed configuration before committing an edit.
 export function dnsGroups(data: Routes) {
   const groups = data.groups.map((g) => ({
@@ -20,14 +27,7 @@ export function dnsGroups(data: Routes) {
     const ids = groups[i]?.upstreams ?? [];
     const problem = encryptedGroupProblem(ids, servers);
     if (!reachable(group)) exclusions.set(group.id, "Proxy unavailable to Core");
-    else if (problem) {
-      const transport = groupTransport(ids, servers);
-      const reason = !ids.length ? "No upstreams"
-        : transport === "plain" || transport === "mixed" ? "Requires DoH or DoT"
-        : transport === "unknown" ? "Missing upstream"
-        : `Maximum ${MAX_ASKED_MEMBERS} upstreams`;
-      exclusions.set(group.id, reason);
-    }
+    else if (problem) exclusions.set(group.id, encryptedExclusionReason(ids, groupTransport(ids, servers)));
   });
   const encrypted = data.groups.filter((g) => !exclusions.has(g.id));
   const independent = encrypted.filter((g) =>
