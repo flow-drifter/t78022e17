@@ -382,8 +382,9 @@ function FinderResultRow({
   return (
     <a
       className={search && search === term.trim() ? "query-action" : undefined}
+      href={linkProps.href}
+      onClick={linkProps.onClick}
       onKeyDown={onKeyDown}
-      {...linkProps}
     >
       {device ? (
         <DeviceLabel device={device} />
