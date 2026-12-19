@@ -7,7 +7,7 @@ import { hasControlCharacter, MAX_PASSWORD_BYTES, passwordByteLength } from "../
 // to back up, and recovery history is empty.
 // Charts of core's own resources get plausible values, so limits and headroom have something to
 // show. Nothing here pretends a change it does not make: what it cannot do is refused.
-import { edgeRetentionH } from "../src/test/local-core";
+import { durationSecs, edgeRetentionH } from "../src/test/local-core";
 import type { components } from "../src/api/schema";
 import type { SecretView } from "../src/api/types";
 import { PROXIES, SQS_QUEUES } from "./connections";
@@ -260,7 +260,7 @@ function patched(st: SystemState, path: string, current: Rec | undefined, fresh:
   return now;
 }
 
-/** What core refuses of a settings patch, as far as the demo checks: a port out of range. */
+/** What core refuses of a settings patch, as far as the demo checks: invalid ports or retention durations. */
 function settingsIssues(patch: Rec) {
   const issues: unknown[] = [];
   for (const key of ["web.port", "downloads.port", "downloads.http_port", "metrics.port", "edge_api.port"]) {
@@ -269,6 +269,21 @@ function settingsIssues(patch: Rec) {
     const v = (patch[section] as Rec | null | undefined)?.[field];
     if (v === undefined || v === null) continue;
     if (typeof v !== "number" || !Number.isInteger(v) || v < 1 || v > 65_535) issues.push({ severity: "error", entity: "settings", id: key, field: null, code: "bad_setting", message: `${key} must be a port from 1 to 65535` });
+  }
+  for (const field of ["short_term", "long_term"] as const) {
+    const v = (patch.retention as Rec | null | undefined)?.[field];
+    if (v === undefined || v === null) continue;
+    const secs = typeof v === "string" ? durationSecs(v) : null;
+    if (secs === null || secs < 3600 || secs > 366 * 86_400) {
+      issues.push({
+        severity: "error",
+        entity: "settings",
+        id: `retention.${field}`,
+        field: null,
+        code: "bad_setting",
+        message: `retention.${field}: a retention window must be between 1h and 366d`,
+      });
+    }
   }
   return issues;
 }

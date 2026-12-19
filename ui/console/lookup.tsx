@@ -43,13 +43,24 @@ export function validateHeader(v: Values) {
   )
     throw Error("Choose a valid HTTP header that the client does not set.");
 }
+export function normalizeLookupRules(rules: DnsRule[]): DnsRule[] {
+  const next = rules.map((rule) => {
+    const ede = rule.when.ede;
+    if (ede === undefined) return rule;
+    const trimmed = ede.trim();
+    if (trimmed === ede) return rule;
+    return { ...rule, when: { ...rule.when, ede: trimmed } };
+  });
+  return next.some((rule, i) => rule !== rules[i]) ? next : rules;
+}
+
 function isValidConditionValue(key: Condition, value: string) {
   if (!value.trim()) return false;
   if (key === "ede_text") return new TextEncoder().encode(value).length <= 256;
   const parts = value.split(",").map((s) => s.trim());
   if (parts.length > 64 || parts.some((s) => !s)) return false;
   if (key === "rcode") return parts.every((s) => /^(NOERROR|NXDOMAIN|SERVFAIL|REFUSED)$/.test(s));
-  if (key === "ede") return value === "none" || parts.every((s) => /^\d+$/.test(s) && Number(s) <= 65535);
+  if (key === "ede") return value.trim() === "none" || parts.every((s) => /^\d+$/.test(s) && Number(s) <= 65535);
   if (key === "answers_in") return parts.every(address);
   if (key === "cname_suffix") return parts.every(domain);
   return true;
@@ -66,15 +77,17 @@ function validateLookupRule(rule: DnsRule, index: number) {
   }
 }
 
-export function validateLookup(data: Data, v: Values, rules: DnsRule[]) {
+export function validateLookup(data: Data, v: Values, rules: DnsRule[]): DnsRule[] {
   const problem = dnsGroups(data).lookupProblem(v);
   if (problem) throw Error(problem);
   if (v.test && !domain(String(v.test))) throw Error("Enter a valid self-test name.");
   if (v.module === "http_json") {
     validateHeader(v);
-    return;
+    return rules;
   }
-  for (const [i, rule] of rules.entries()) validateLookupRule(rule, i);
+  const normalized = normalizeLookupRules(rules);
+  for (const [i, rule] of normalized.entries()) validateLookupRule(rule, i);
+  return normalized;
 }
 
 const edeNames = new Map([
@@ -90,9 +103,10 @@ function ruleSummary({ when }: DnsRule) {
       if (!v) return conditions[k][0];
       if (k === "soa") return v === "true" ? "SOA present" : "No SOA";
       if (k === "ede") {
-        if (v === "none") return "No EDE";
-        const label = edeNames.get(v);
-        return label ? label + " (EDE " + v + ")" : "EDE " + v;
+        const trimmed = v.trim();
+        if (trimmed === "none") return "No EDE";
+        const label = edeNames.get(trimmed);
+        return label ? label + " (EDE " + trimmed + ")" : "EDE " + trimmed;
       }
       if (k === "rcode") return v;
       return `${conditions[k][0]} ${v}`;

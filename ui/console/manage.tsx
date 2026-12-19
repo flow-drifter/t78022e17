@@ -881,6 +881,18 @@ function FieldSectionGroup({
   );
 }
 
+function validateLookupSave(
+  page: Area,
+  data: DetailProps["data"],
+  values: Values,
+  customRules: Entry["rules"],
+  presetRules: NonNullable<Entry["rules"]>,
+): Entry["rules"] {
+  if (page !== "lookups") return customRules;
+  const validated = validateLookup(data, values, customRules ?? presetRules);
+  return customRules ? validated : customRules;
+}
+
 function validateCatalogPageSave(params: {
   page: Area;
   id: string;
@@ -911,12 +923,12 @@ function validateCatalogPageSave(params: {
     values.operator = values.operator.toLowerCase();
   }
   if (page === "providers") validateProviderSave(values, draft);
-  if (page === "lookups") validateLookup(data, { ...baseline, ...values }, customRules ?? presetRules);
+  const rules = validateLookupSave(page, data, { ...baseline, ...values }, customRules, presetRules);
   if (dependency?.coreRequired && draft.core !== "Yes") throw Error("This proxy must be reachable from Core.");
   validateDnsRoutingSave({ page, id, name, draft, data, dependency });
   validateConnection(page, id, values, data);
   delete values.value;
-  return values;
+  return { values, rules };
 }
 
 function CatalogConfigurationSection({
@@ -1160,18 +1172,20 @@ export function CatalogEditor({
     set(applyCatalogFieldUpdate(page, own, baseline, key, value));
   }
   function save() {
-    const values = validateCatalogPageSave({
+    const { values, rules } = validateCatalogPageSave({
       page, id, name, problem, draft, own, baseline, definitions,
       includedCount: included.length, customRules, presetRules, data, dependency,
     });
     const title = name.trim();
+    const savedRules = isDns ? rules : undefined;
     demo.saveEntry(
       page,
-      { id, name: title, values, rules: isDns ? customRules : undefined },
+      { id, name: title, values, rules: savedRules },
       !item,
       !!String(draft.value ?? "").trim(),
     );
     set(values);
+    if (isDns && rules !== customRules) setRules(rules);
     setName(title);
     changed(item ? "Changes saved" : "Created " + title);
     if (dependency) dependency.select(id);
