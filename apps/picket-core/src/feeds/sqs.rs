@@ -92,6 +92,42 @@ pub const MAX_DELETE_AGE: Duration = Duration::from_secs(15 * 60);
 pub const MAX_PENDING_DELETES: usize = 100;
 /// Entries per `DeleteMessageBatch` (SQS's limit).
 pub const DELETE_BATCH: usize = 10;
+/// The pending SQS payload tables' SQL, in `core.db`'s schema and in `picket-provider-run`'s file
+/// ([`PENDING_TABLES`]).
+macro_rules! pending_tables_sql {
+    () => {
+        "CREATE TABLE feed_provider_sqs_messages (
+    provider_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    queue_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    body TEXT NOT NULL,
+    sent_at TEXT,
+    message_group_id TEXT,
+    received_at TEXT NOT NULL,
+    byte_len INTEGER NOT NULL,
+    PRIMARY KEY (provider_id, seq),
+    UNIQUE (provider_id, queue_id, message_id)
+) STRICT;
+CREATE INDEX feed_provider_sqs_messages_queue
+    ON feed_provider_sqs_messages(queue_id);
+CREATE TABLE feed_provider_sqs_message_attributes (
+    provider_id TEXT NOT NULL,
+    message_seq INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    data_type TEXT NOT NULL,
+    string_value TEXT,
+    binary_value BLOB,
+    PRIMARY KEY (provider_id, message_seq, name)
+) STRICT;
+"
+    };
+}
+pub(crate) use pending_tables_sql;
+
+/// The pending SQS payload tables, for `picket-provider-run`'s own file.
+pub const PENDING_TABLES: &str = pending_tables_sql!();
+
 /// Maximum pending SQS messages persisted per provider for modules opting into
 /// `DownloadModule::receives_sqs_messages()`.
 pub const MAX_PENDING_MESSAGES: usize = 64;
@@ -1200,78 +1236,27 @@ fn record_messages(
         super::store::ensure_provider_state(tx, p)?;
         let last_id = &messages[*msg_indices.last().unwrap_or(&0)].id;
         if sub.receives_messages {
-            let (mut seq, mut overflow_seq): (i64, i64) = tx.query_row(
+            let (seq, overflow_seq): (i64, i64) = tx.query_row(
                 "SELECT nudge_seq, sqs_overflow_seq FROM feed_provider_state WHERE provider_id = ?1",
                 [p],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
-            let (mut pending_count, mut pending_bytes): (usize, usize) = tx.query_row(
-                "SELECT count(*), coalesce(sum(byte_len), 0)
-                 FROM feed_provider_sqs_messages WHERE provider_id = ?1",
-                [p],
-                |r| {
-                    Ok((
-                        usize::try_from(r.get::<_, i64>(0)?.max(0)).unwrap_or(usize::MAX),
-                        usize::try_from(r.get::<_, i64>(1)?.max(0)).unwrap_or(usize::MAX),
-                    ))
-                },
-            )?;
-            for msg_idx in msg_indices {
-                let m = &messages[msg_idx];
-                let exists: bool = tx.query_row(
-                    "SELECT EXISTS(
-                        SELECT 1 FROM feed_provider_sqs_messages
-                        WHERE provider_id = ?1 AND queue_id = ?2 AND message_id = ?3
-                     )",
-                    rusqlite::params![p, queue_id, m.id],
-                    |r| r.get(0),
-                )?;
-                if exists {
-                    continue;
-                }
-                seq = seq.saturating_add(1);
-                let byte_len = m.attributes.iter().fold(m.body.len(), |acc, (k, v)| {
-                    acc.saturating_add(k.len()).saturating_add(v.byte_len())
-                });
-                if overflow_seq == 0
-                    && pending_count < MAX_PENDING_MESSAGES
-                    && pending_bytes.saturating_add(byte_len) <= MAX_PENDING_BYTES
-                {
-                    tx.execute(
-                        "INSERT INTO feed_provider_sqs_messages(
-                             provider_id, seq, queue_id, message_id, body, sent_at,
-                             message_group_id, received_at, byte_len
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                        rusqlite::params![
-                            p,
-                            seq,
-                            queue_id,
-                            m.id,
-                            m.body,
-                            m.sent_at.as_ref().map(crate::util::ts),
-                            m.message_group_id,
-                            nudged_at,
-                            crate::util::sat_i64(byte_len),
-                        ],
-                    )?;
-                    for (name, attr) in &m.attributes {
-                        let (str_val, bin_val) = match &attr.value {
-                            SqsAttributeValue::String(s) => (Some(s.as_str()), None),
-                            SqsAttributeValue::Binary(b) => (None, Some(b.as_ref())),
-                        };
-                        tx.execute(
-                            "INSERT INTO feed_provider_sqs_message_attributes(
-                                 provider_id, message_seq, name, data_type, string_value, binary_value
-                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                            rusqlite::params![p, seq, name, attr.data_type, str_val, bin_val],
-                        )?;
+            let batch_msgs: Vec<SqsMessage> = msg_indices
+                .iter()
+                .map(|&idx| {
+                    let m = &messages[idx];
+                    SqsMessage {
+                        id: m.id.clone(),
+                        body: m.body.clone(),
+                        sent_at: m.sent_at,
+                        message_group_id: m.message_group_id.clone(),
+                        received_at: crate::util::parse_ts(nudged_at).unwrap_or(Timestamp::UNIX_EPOCH),
+                        attributes: m.attributes.clone(),
                     }
-                    pending_count = pending_count.saturating_add(1);
-                    pending_bytes = pending_bytes.saturating_add(byte_len);
-                } else {
-                    overflow_seq = seq;
-                }
-            }
+                })
+                .collect();
+            let (seq, overflow_seq) =
+                insert_pending_messages(tx, p, queue_id, &batch_msgs, seq, overflow_seq)?;
             // The nudge and payloads are durable before the batch is deleted.
             tx.execute(
                 "UPDATE feed_provider_state
@@ -1295,8 +1280,173 @@ fn record_messages(
     Ok(nudged)
 }
 
+/// Persists matched SQS messages and their attributes into `feed_provider_sqs_messages` /
+/// `feed_provider_sqs_message_attributes` within `tx`, bounded by [`MAX_PENDING_MESSAGES`] and
+/// [`MAX_PENDING_BYTES`]. Returns the updated `(nudge_seq, sqs_overflow_seq)`. Shared by Core
+/// and `picket-provider-run`.
+pub fn insert_pending_messages(
+    tx: &rusqlite::Transaction<'_>,
+    provider_id: &str,
+    queue_id: &str,
+    messages: &[SqsMessage],
+    mut seq: i64,
+    mut overflow_seq: i64,
+) -> rusqlite::Result<(i64, i64)> {
+    let (mut pending_count, mut pending_bytes): (usize, usize) = tx.query_row(
+        "SELECT count(*), coalesce(sum(byte_len), 0)
+         FROM feed_provider_sqs_messages WHERE provider_id = ?1",
+        [provider_id],
+        |r| {
+            Ok((
+                usize::try_from(r.get::<_, i64>(0)?.max(0)).unwrap_or(usize::MAX),
+                usize::try_from(r.get::<_, i64>(1)?.max(0)).unwrap_or(usize::MAX),
+            ))
+        },
+    )?;
+    for m in messages {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM feed_provider_sqs_messages
+                WHERE provider_id = ?1 AND queue_id = ?2 AND message_id = ?3
+             )",
+            rusqlite::params![provider_id, queue_id, m.id],
+            |r| r.get(0),
+        )?;
+        if exists {
+            continue;
+        }
+        seq = seq.saturating_add(1);
+        let byte_len = m.byte_len();
+        if overflow_seq == 0
+            && pending_count < MAX_PENDING_MESSAGES
+            && pending_bytes.saturating_add(byte_len) <= MAX_PENDING_BYTES
+        {
+            insert_one_pending_message(tx, provider_id, queue_id, seq, m, byte_len)?;
+            pending_count = pending_count.saturating_add(1);
+            pending_bytes = pending_bytes.saturating_add(byte_len);
+        } else {
+            overflow_seq = seq;
+        }
+    }
+    Ok((seq, overflow_seq))
+}
+
+fn insert_one_pending_message(
+    tx: &rusqlite::Transaction<'_>,
+    provider_id: &str,
+    queue_id: &str,
+    seq: i64,
+    m: &SqsMessage,
+    byte_len: usize,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO feed_provider_sqs_messages(
+             provider_id, seq, queue_id, message_id, body, sent_at,
+             message_group_id, received_at, byte_len
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        rusqlite::params![
+            provider_id,
+            seq,
+            queue_id,
+            m.id,
+            m.body,
+            m.sent_at.as_ref().map(crate::util::ts),
+            m.message_group_id,
+            crate::util::ts(&m.received_at),
+            crate::util::sat_i64(byte_len),
+        ],
+    )?;
+    for (name, attr) in &m.attributes {
+        let (str_val, bin_val) = match &attr.value {
+            SqsAttributeValue::String(s) => (Some(s.as_str()), None),
+            SqsAttributeValue::Binary(b) => (None, Some(b.as_ref())),
+        };
+        tx.execute(
+            "INSERT INTO feed_provider_sqs_message_attributes(
+                 provider_id, message_seq, name, data_type, string_value, binary_value
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![provider_id, seq, name, attr.data_type, str_val, bin_val],
+        )?;
+    }
+    Ok(())
+}
+
+/// Deletes pending SQS message rows and attributes up to `seen_seq` for `provider_id`. Shared by
+/// Core and `picket-provider-run`.
+pub fn consume_pending_rows(
+    tx: &rusqlite::Transaction<'_>,
+    provider_id: &str,
+    seen_seq: i64,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM feed_provider_sqs_message_attributes
+         WHERE provider_id = ?1 AND message_seq <= ?2",
+        rusqlite::params![provider_id, seen_seq],
+    )?;
+    tx.execute(
+        "DELETE FROM feed_provider_sqs_messages
+         WHERE provider_id = ?1 AND seq <= ?2",
+        rusqlite::params![provider_id, seen_seq],
+    )?;
+    Ok(())
+}
+
+/// Deletes all pending SQS message rows and attributes for `provider_id`. Shared by Core and
+/// `picket-provider-run`.
+pub fn delete_pending_rows(tx: &rusqlite::Transaction<'_>, provider_id: &str) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM feed_provider_sqs_message_attributes WHERE provider_id = ?1",
+        [provider_id],
+    )?;
+    tx.execute(
+        "DELETE FROM feed_provider_sqs_messages WHERE provider_id = ?1",
+        [provider_id],
+    )?;
+    Ok(())
+}
+
+/// Drops pending SQS message rows belonging to any queue other than `queue_id` for `provider_id`,
+/// returning whether any rows were removed and whether none remain.
+pub fn delete_other_queue_pending_rows(
+    tx: &rusqlite::Transaction<'_>,
+    provider_id: &str,
+    queue_id: &str,
+) -> rusqlite::Result<(bool, bool)> {
+    let has_other: bool = tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM feed_provider_sqs_messages
+            WHERE provider_id = ?1 AND queue_id != ?2
+         )",
+        rusqlite::params![provider_id, queue_id],
+        |r| r.get(0),
+    )?;
+    if !has_other {
+        return Ok((false, false));
+    }
+    tx.execute(
+        "DELETE FROM feed_provider_sqs_message_attributes
+         WHERE provider_id = ?1 AND message_seq IN (
+             SELECT seq FROM feed_provider_sqs_messages
+             WHERE provider_id = ?1 AND queue_id != ?2
+         )",
+        rusqlite::params![provider_id, queue_id],
+    )?;
+    tx.execute(
+        "DELETE FROM feed_provider_sqs_messages
+         WHERE provider_id = ?1 AND queue_id != ?2",
+        rusqlite::params![provider_id, queue_id],
+    )?;
+    let any_left: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM feed_provider_sqs_messages WHERE provider_id = ?1)",
+        [provider_id],
+        |r| r.get(0),
+    )?;
+    Ok((true, !any_left))
+}
+
 /// Loads all pending SQS messages up to `max_seq` for `provider_id`, returning `None` when neither
-/// pending messages nor an overflow marker exist at or before `max_seq`.
+/// pending messages nor an overflow marker exist at or before `max_seq`. Shared by Core and
+/// `picket-provider-run`.
 pub fn load_pending_delivery(
     c: &rusqlite::Connection,
     provider_id: &str,
@@ -1389,16 +1539,7 @@ pub fn consume_pending(
     provider_id: &str,
     seen_seq: i64,
 ) -> rusqlite::Result<()> {
-    tx.execute(
-        "DELETE FROM feed_provider_sqs_message_attributes
-         WHERE provider_id = ?1 AND message_seq <= ?2",
-        rusqlite::params![provider_id, seen_seq],
-    )?;
-    tx.execute(
-        "DELETE FROM feed_provider_sqs_messages
-         WHERE provider_id = ?1 AND seq <= ?2",
-        rusqlite::params![provider_id, seen_seq],
-    )?;
+    consume_pending_rows(tx, provider_id, seen_seq)?;
     tx.execute(
         "UPDATE feed_provider_state
          SET sqs_overflow_seq = CASE WHEN sqs_overflow_seq <= ?2 THEN 0 ELSE sqs_overflow_seq END,
@@ -1414,14 +1555,7 @@ pub fn consume_pending(
 /// Purges all pending SQS messages and delivery retry state for `provider_id` (on provider
 /// deletion, source change, or trigger/queue retargeting).
 pub fn clear_provider_pending(tx: &rusqlite::Transaction<'_>, provider_id: &str) -> rusqlite::Result<()> {
-    tx.execute(
-        "DELETE FROM feed_provider_sqs_message_attributes WHERE provider_id = ?1",
-        [provider_id],
-    )?;
-    tx.execute(
-        "DELETE FROM feed_provider_sqs_messages WHERE provider_id = ?1",
-        [provider_id],
-    )?;
+    delete_pending_rows(tx, provider_id)?;
     tx.execute(
         "UPDATE feed_provider_state
          SET nudged_at = NULL, sqs_overflow_seq = 0, sqs_failures = 0, sqs_retry_at = NULL

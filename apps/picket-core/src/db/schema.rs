@@ -1893,33 +1893,9 @@ CREATE TABLE feed_provider_state (
 -- Pending matched SQS messages persisted atomically before SQS deletion for providers whose
 -- module opts into `DownloadModule::receives_sqs_messages()`. Deleted on clean check completion
 -- (never exposed in API status, logs, or exports).
-CREATE TABLE feed_provider_sqs_messages (
-    provider_id TEXT NOT NULL,
-    seq INTEGER NOT NULL,
-    queue_id TEXT NOT NULL,
-    message_id TEXT NOT NULL,
-    body TEXT NOT NULL,
-    sent_at TEXT,
-    message_group_id TEXT,
-    received_at TEXT NOT NULL,
-    byte_len INTEGER NOT NULL,
-    PRIMARY KEY (provider_id, seq),
-    UNIQUE (provider_id, queue_id, message_id)
-) STRICT;
-
-CREATE INDEX feed_provider_sqs_messages_queue
-    ON feed_provider_sqs_messages(queue_id);
-
-CREATE TABLE feed_provider_sqs_message_attributes (
-    provider_id TEXT NOT NULL,
-    message_seq INTEGER NOT NULL,
-    name TEXT NOT NULL,
-    data_type TEXT NOT NULL,
-    string_value TEXT,
-    binary_value BLOB,
-    PRIMARY KEY (provider_id, message_seq, name)
-) STRICT;
-
+"#,
+    crate::feeds::sqs::pending_tables_sql!(),
+    r#"
 -- What a feed provider keeps for itself (picket_provider_sdk::download::store, #1041), written
 -- only by its module through core's store (feeds::provider_store), never by the API or a
 -- configuration export. provider_secrets: values sealed as `secrets` values are, with the

@@ -6,18 +6,16 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clap::Parser;
 use jiff::Timestamp;
 use picket_core::clock::ManualTime;
+use picket_download::testkit::{SqsPayloadTestModule, SqsPayloadTestState};
 use picket_provider_run::{Cli, Runner};
-use picket_provider_sdk::download::{
-    CheckError, CheckOutcome, Ctx, DownloadModule, FeedFormat, FileCheck, Normalized, ProviderCheck,
-    SqsAttribute, SqsDelivery,
-};
+use picket_provider_sdk::download::SqsAttribute;
 use picket_provider_sdk::testkit::{Reply, ReplyBody, Seen, TestServer};
 use serde_json::{Value, json};
 use tokio::sync::{oneshot, watch};
@@ -148,6 +146,117 @@ fn verify_signature(seen: &Seen) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn handle_sqs_receive(q: &mut TestQueue) -> Reply {
+    q.receives.send_modify(|n| *n += 1);
+    if q.receive_fails {
+        let mut r = Reply::ok(
+            r#"{"__type": "com.amazonaws.sqs#AccessDenied", "message": "PRIVATE-SQS-DETAIL-123456789012"}"#,
+        )
+        .header("content-type", "application/x-amz-json-1.0");
+        r.status = 400;
+        return r;
+    }
+    if q.redeliver {
+        let back = std::mem::take(&mut q.inflight);
+        for (id, _, msg_body) in back.into_iter().rev() {
+            q.next_seq += 1;
+            let rh = format!("rh-{id}-{}", q.next_seq);
+            q.waiting.push_front((id, rh, msg_body));
+        }
+    }
+    let n = q.waiting.len().min(10);
+    let batch: Vec<_> = q.waiting.drain(..n).collect();
+    if q.redeliver {
+        q.inflight.extend(batch.iter().cloned());
+    }
+    let msgs: Vec<Value> = batch
+        .into_iter()
+        .map(|(id, rh, msg_body)| {
+            let mut m = json!({"MessageId": id, "ReceiptHandle": rh, "MD5OfBody": "x", "Body": msg_body});
+            if let Some(a) = q.sys_attrs.get(&id) {
+                m["Attributes"] = a.clone();
+            }
+            if let Some(a) = q.msg_attrs.get(&id) {
+                m["MessageAttributes"] = a.clone();
+            }
+            m
+        })
+        .collect();
+    let text = json!({"Messages": msgs}).to_string();
+    if msgs.is_empty() {
+        return Reply {
+            status: 200,
+            headers: vec![("content-type".into(), "application/x-amz-json-1.0".into())],
+            body: ReplyBody::Slow {
+                chunk: bytes::Bytes::from(text),
+                count: 1,
+                delay: Duration::from_millis(40),
+            },
+        };
+    }
+    Reply::ok(text).header("content-type", "application/x-amz-json-1.0")
+}
+
+fn handle_sqs_delete(q: &mut TestQueue, body: &Value) -> Reply {
+    let nudged = q.db.as_ref().is_some_and(|db| {
+        let c = rusqlite::Connection::open(db).unwrap();
+        c.query_row(
+            "SELECT nudged_at IS NOT NULL FROM provider WHERE id = 1",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
+    });
+    q.nudged_at_delete.push(nudged);
+    let mut reply = if q.reject_deletes {
+        let mut r = Reply::ok(r#"{"__type":"ServiceUnavailable","message":"PRIVATE-DELETE-DETAIL"}"#)
+            .header("content-type", "application/x-amz-json-1.0");
+        r.status = 503;
+        r
+    } else {
+        delete_batch_reply(q, body)
+    };
+    if let Some((reached, release)) = q.hold_delete.take()
+        && let ReplyBody::Bytes(chunk) = reply.body
+    {
+        let _ = reached.send(());
+        reply.body = ReplyBody::Gated { chunk, release };
+    }
+    reply
+}
+
+fn delete_batch_reply(q: &mut TestQueue, body: &Value) -> Reply {
+    let mut ok = Vec::new();
+    let mut failed = Vec::new();
+    let entries = body["Entries"].as_array().cloned().unwrap_or_default();
+    assert!(entries.len() <= 10);
+    for entry in entries {
+        let rh = entry["ReceiptHandle"].as_str().unwrap().to_owned();
+        let id = entry["Id"].as_str().unwrap().to_owned();
+        if q.stale_delete_once.remove(&rh) {
+            failed.push(json!({
+                "Id": id,
+                "SenderFault": true,
+                "Code": "ReceiptHandleIsInvalid",
+                "Message": "stale"
+            }));
+        } else if q.fail_delete_once.remove(&rh) {
+            failed.push(json!({
+                "Id": id,
+                "SenderFault": false,
+                "Code": "InternalError",
+                "Message": "transient"
+            }));
+        } else {
+            q.inflight.retain(|(_, r, _)| *r != rh);
+            q.deleted.push(rh);
+            ok.push(json!({"Id": id}));
+        }
+    }
+    Reply::ok(json!({"Successful": ok, "Failed": failed}).to_string())
+        .header("content-type", "application/x-amz-json-1.0")
+}
+
 fn handle_sqs(q: &mut TestQueue, seen: &Seen) -> Reply {
     if let Err(e) = verify_signature(seen) {
         q.bad_auth.push(e.to_string());
@@ -155,112 +264,8 @@ fn handle_sqs(q: &mut TestQueue, seen: &Seen) -> Reply {
     let body: Value = serde_json::from_slice(&seen.body).unwrap_or(Value::Null);
     assert_eq!(body["QueueUrl"], TEST_QUEUE_URL);
     match seen.header("x-amz-target") {
-        Some("AmazonSQS.ReceiveMessage") => {
-            q.receives.send_modify(|n| *n += 1);
-            if q.receive_fails {
-                let mut r = Reply::ok(
-                    r#"{"__type": "com.amazonaws.sqs#AccessDenied", "message": "PRIVATE-SQS-DETAIL-123456789012"}"#,
-                )
-                .header("content-type", "application/x-amz-json-1.0");
-                r.status = 400;
-                return r;
-            }
-            if q.redeliver {
-                let back = std::mem::take(&mut q.inflight);
-                for (id, _, msg_body) in back.into_iter().rev() {
-                    q.next_seq += 1;
-                    let rh = format!("rh-{id}-{}", q.next_seq);
-                    q.waiting.push_front((id, rh, msg_body));
-                }
-            }
-            let n = q.waiting.len().min(10);
-            let batch: Vec<_> = q.waiting.drain(..n).collect();
-            if q.redeliver {
-                q.inflight.extend(batch.iter().cloned());
-            }
-            let msgs: Vec<Value> = batch
-                .into_iter()
-                .map(|(id, rh, msg_body)| {
-                    let mut m =
-                        json!({"MessageId": id, "ReceiptHandle": rh, "MD5OfBody": "x", "Body": msg_body});
-                    if let Some(a) = q.sys_attrs.get(&id) {
-                        m["Attributes"] = a.clone();
-                    }
-                    if let Some(a) = q.msg_attrs.get(&id) {
-                        m["MessageAttributes"] = a.clone();
-                    }
-                    m
-                })
-                .collect();
-            let text = json!({"Messages": msgs}).to_string();
-            if msgs.is_empty() {
-                return Reply {
-                    status: 200,
-                    headers: vec![("content-type".into(), "application/x-amz-json-1.0".into())],
-                    body: ReplyBody::Slow {
-                        chunk: bytes::Bytes::from(text),
-                        count: 1,
-                        delay: Duration::from_millis(40),
-                    },
-                };
-            }
-            Reply::ok(text).header("content-type", "application/x-amz-json-1.0")
-        }
-        Some("AmazonSQS.DeleteMessageBatch") => {
-            let nudged = q.db.as_ref().is_some_and(|db| {
-                let c = rusqlite::Connection::open(db).unwrap();
-                c.query_row(
-                    "SELECT nudged_at IS NOT NULL FROM provider WHERE id = 1",
-                    [],
-                    |r| r.get::<_, bool>(0),
-                )
-                .unwrap_or(false)
-            });
-            q.nudged_at_delete.push(nudged);
-            let mut reply = if q.reject_deletes {
-                let mut r = Reply::ok(r#"{"__type":"ServiceUnavailable","message":"PRIVATE-DELETE-DETAIL"}"#)
-                    .header("content-type", "application/x-amz-json-1.0");
-                r.status = 503;
-                r
-            } else {
-                let mut ok = Vec::new();
-                let mut failed = Vec::new();
-                let entries = body["Entries"].as_array().cloned().unwrap_or_default();
-                assert!(entries.len() <= 10);
-                for entry in entries {
-                    let rh = entry["ReceiptHandle"].as_str().unwrap().to_owned();
-                    let id = entry["Id"].as_str().unwrap().to_owned();
-                    if q.stale_delete_once.remove(&rh) {
-                        failed.push(json!({
-                            "Id": id,
-                            "SenderFault": true,
-                            "Code": "ReceiptHandleIsInvalid",
-                            "Message": "stale"
-                        }));
-                    } else if q.fail_delete_once.remove(&rh) {
-                        failed.push(json!({
-                            "Id": id,
-                            "SenderFault": false,
-                            "Code": "InternalError",
-                            "Message": "transient"
-                        }));
-                    } else {
-                        q.inflight.retain(|(_, r, _)| *r != rh);
-                        q.deleted.push(rh);
-                        ok.push(json!({"Id": id}));
-                    }
-                }
-                Reply::ok(json!({"Successful": ok, "Failed": failed}).to_string())
-                    .header("content-type", "application/x-amz-json-1.0")
-            };
-            if let Some((reached, release)) = q.hold_delete.take()
-                && let ReplyBody::Bytes(chunk) = reply.body
-            {
-                let _ = reached.send(());
-                reply.body = ReplyBody::Gated { chunk, release };
-            }
-            reply
-        }
+        Some("AmazonSQS.ReceiveMessage") => handle_sqs_receive(q),
+        Some("AmazonSQS.DeleteMessageBatch") => handle_sqs_delete(q, &body),
         other => panic!("unexpected SQS target {other:?}"),
     }
 }
@@ -1426,161 +1431,23 @@ async fn sqs_mid_check_nudge_cooldown_mid_check_shutdown_and_location_move() {
     );
 }
 
-#[derive(Default)]
-struct RunnerPayloadShared {
-    seen: Mutex<Vec<Option<SqsDelivery>>>,
-    fail_once: AtomicBool,
-    hold_next: Mutex<Option<(oneshot::Sender<()>, CancellationToken)>>,
-    version: Mutex<u32>,
-}
-
-struct RunnerPayloadModule {
-    shared: Arc<RunnerPayloadShared>,
-}
-
-#[async_trait::async_trait]
-impl DownloadModule for RunnerPayloadModule {
-    fn id(&self) -> &'static str {
-        "sqs_payload_runner"
-    }
-
-    fn config_schema(&self) -> schemars::Schema {
-        schemars::json_schema!({"type": "object"})
-    }
-
-    fn location(&self, cfg: &Value) -> String {
-        cfg.get("location")
-            .and_then(Value::as_str)
-            .unwrap_or("https://lists.example/folders")
-            .to_owned()
-    }
-
-    fn receives_sqs_messages(&self) -> bool {
-        true
-    }
-
-    fn default_files(&self) -> Vec<(String, Value)> {
-        vec![
-            ("group-a.txt".into(), json!({"format": "plain"})),
-            ("group-b.txt".into(), json!({"format": "plain"})),
-        ]
-    }
-
-    fn formats(&self) -> &'static [FeedFormat] {
-        &[FeedFormat::Plain]
-    }
-
-    fn normalize_config(&self, cfg: &Value) -> Result<Normalized, String> {
-        Ok(Normalized {
-            config: cfg.clone(),
-            notice: None,
-        })
-    }
-
-    async fn check(
-        &self,
-        ctx: &Ctx,
-        _cfg: &Value,
-        _state: Option<&Value>,
-        feeds: &[FileCheck],
-        _select: &[String],
-    ) -> Result<ProviderCheck, CheckError> {
-        let delivery = ctx.sqs().cloned();
-        self.shared.seen.lock().unwrap().push(delivery.clone());
-        let gate = self.shared.hold_next.lock().unwrap().take();
-        if let Some((entered, release)) = gate {
-            let _ = entered.send(());
-            tokio::select! {
-                () = release.cancelled() => {}
-                () = ctx.cancel.cancelled() => {
-                    return Err(CheckError::Failed(anyhow::anyhow!("cancelled")));
-                }
-            }
-        }
-        let fail = self.shared.fail_once.swap(false, Ordering::AcqRel);
-        let ver = {
-            let mut g = self.shared.version.lock().unwrap();
-            *g += 1;
-            *g
-        };
-        let groups: Option<HashSet<String>> =
-            delivery
-                .as_ref()
-                .and_then(SqsDelivery::complete_messages)
-                .map(|msgs| {
-                    msgs.iter()
-                        .filter_map(|m| {
-                            m.json()
-                                .ok()
-                                .and_then(|v| v.get("group").and_then(Value::as_str).map(str::to_owned))
-                        })
-                        .collect()
-                });
-
-        let mut files = Vec::with_capacity(feeds.len());
-        for fc in feeds {
-            if fail && fc.file == "group-a.txt" {
-                files.push((
-                    fc.file.clone(),
-                    Err(CheckError::Failed(anyhow::anyhow!("simulated partial failure"))),
-                ));
-                continue;
-            }
-            let should_update = match &groups {
-                None => true,
-                Some(set) => set.contains(fc.file.trim_end_matches(".txt")),
-            };
-            if should_update || fc.last.is_none() {
-                let mut w = ctx.stage_file().await?;
-                w.write(format!("v{ver}.{}.example\n", fc.file.trim_end_matches(".txt")).as_bytes())
-                    .await?;
-                let staged = w.finish().await?;
-                let bytes = staged.size();
-                files.push((
-                    fc.file.clone(),
-                    Ok(CheckOutcome::Changed {
-                        updated_at: ctx.now,
-                        version: format!("v{ver}"),
-                        state: json!({"v": ver}),
-                        change_times: vec![],
-                        file: staged,
-                        bytes,
-                        method: "full",
-                    }),
-                ));
-            } else {
-                files.push((
-                    fc.file.clone(),
-                    Ok(CheckOutcome::Unchanged {
-                        state: None,
-                        observed: vec![],
-                        bytes: 0,
-                        method: "conditional",
-                    }),
-                ));
-            }
-        }
-        Ok(ProviderCheck {
-            state: json!({"v": ver}),
-            files,
-            listing: None,
-        })
-    }
-}
-
 fn pending_msg_count(db: &Path) -> i64 {
     rusqlite::Connection::open(db)
         .unwrap()
-        .query_row("SELECT count(*) FROM sqs_pending_messages", [], |r| r.get(0))
+        .query_row("SELECT count(*) FROM feed_provider_sqs_messages", [], |r| {
+            r.get(0)
+        })
         .unwrap()
 }
 
 fn pending_msg_attr_count(db: &Path) -> i64 {
     rusqlite::Connection::open(db)
         .unwrap()
-        .query_row("SELECT count(*) FROM sqs_pending_message_attributes", [], |r| {
-            r.get(0)
-        })
+        .query_row(
+            "SELECT count(*) FROM feed_provider_sqs_message_attributes",
+            [],
+            |r| r.get(0),
+        )
         .unwrap()
 }
 
@@ -1602,13 +1469,14 @@ async fn sqs_payload_delivery_attributes_restart_failure_backoff_and_zero_min_in
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("x.sqlite");
     q.lock().unwrap().db = Some(db.clone());
-    let shared = Arc::new(RunnerPayloadShared::default());
+    let shared = Arc::new(SqsPayloadTestState::default());
     let make_modules = || {
         let mut m = modules();
         Arc::make_mut(&mut m.downloads)
-            .register(Arc::new(RunnerPayloadModule {
-                shared: Arc::clone(&shared),
-            }))
+            .register(Arc::new(SqsPayloadTestModule::new(
+                "sqs_payload_runner",
+                Arc::clone(&shared),
+            )))
             .unwrap();
         m
     };
@@ -1754,15 +1622,15 @@ async fn sqs_payload_delivery_attributes_restart_failure_backoff_and_zero_min_in
     // 4. In-flight run + queued arrival: hold check #4 while m5 arrives in SQS; release check #4
     //    and verify check #5 runs immediately after with m5.
     let (entered_tx, entered_rx) = oneshot::channel();
-    let release = CancellationToken::new();
-    *shared.hold_next.lock().unwrap() = Some((entered_tx, release.clone()));
+    let (release_tx, release_rx) = oneshot::channel();
+    *shared.hold_next.lock().unwrap() = Some((entered_tx, release_rx));
     q.lock().unwrap().push("m4", r#"{"group":"group-a"}"#);
     tokio::time::timeout(Duration::from_secs(10), entered_rx)
         .await
         .expect("check #4 did not enter")
         .unwrap();
     q.lock().unwrap().push("m5", r#"{"group":"group-b"}"#);
-    release.cancel();
+    release_tx.send(()).ok();
     wait_until("follow-up check #5 delivered m5", || run_count(&db) == 10).await;
     {
         let seen = shared.seen.lock().unwrap();
