@@ -744,7 +744,7 @@ function findCombinedClient(
     );
   }
   const normalizedKey = clientKey.trim().toLowerCase();
-  return rows.find(
+  const matches = rows.filter(
     (r) =>
       r.key === clientKey ||
       r.client?.id?.trim() === clientKey ||
@@ -752,6 +752,7 @@ function findCombinedClient(
       r.seen?.key === clientKey ||
       (r.mac !== null && r.mac === normalizedKey),
   );
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 function ClientRelatedSection({

@@ -231,7 +231,7 @@ function formatProfileRowAssignments(
   usage: ProfileUsage | undefined,
 ): string {
   if (isPending && !hasData) return "…";
-  if (hasError && !hasData) return "—";
+  if (hasError && !hasData) return "Unknown";
   const netCount = usage?.bindings.length ?? 0;
   const memCount = usage?.members.length ?? 0;
   const label = netCount > 0 || memCount > 0 ? `${fmt(netCount)} net · ${fmt(memCount)} dev` : "Unused";

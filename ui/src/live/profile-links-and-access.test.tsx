@@ -286,7 +286,8 @@ describe("profile member links and unknown-vs-empty access states (#1063)", () =
     expect(await screen.findByRole("heading", { name: "Legacy Printer" })).toBeInTheDocument();
     expect(screen.getByText("aa:bb:cc:dd:ee:30")).toBeInTheDocument();
 
-    // 6. Direct MAC-based URLs resolve strictly within the named gateway and never bleed across gateways.
+    // 6. Direct MAC-based URLs resolve strictly within the named gateway and never bleed across gateways,
+    // and bare unscoped IDs do not arbitrarily pick across gateways when ambiguous.
     window.history.pushState(null, "", "/clients/e1%7Caa%3Abb%3Acc%3Add%3Aee%3A10");
     window.dispatchEvent(new PopStateEvent("popstate"));
     expect(await screen.findByRole("heading", { name: "Office Tablet" })).toBeInTheDocument();
@@ -310,6 +311,34 @@ describe("profile member links and unknown-vs-empty access states (#1063)", () =
     expect(screen.queryByRole("heading", { name: "Office AP" })).not.toBeInTheDocument();
 
     unmount();
+
+    // Bare client URL without gateway prefix refuses ambiguous controller IDs shared across gateways.
+    mockApi([
+      {
+        method: "GET",
+        path: "/unifi/clients",
+        body: [
+          makeClient({ edge: "e1", id: "cli-shared", mac: "aa:bb:cc:dd:ee:10", name: "Office Tablet" }),
+          makeClient({ edge: "e2", id: "cli-shared", mac: "aa:bb:cc:dd:ee:20", name: "Cabin Tablet" }),
+        ],
+      },
+      { method: "GET", path: "/devices", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/unifi/networks", body: [] },
+      { method: "GET", path: "/unifi/status", body: { edges: [] } },
+      { method: "GET", path: "/unifi/writes", body: [] },
+      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/temp-allows", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/allow-grants", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/alerts", body: { items: [], next_cursor: null } },
+    ]);
+    const bareView = renderLive("/clients/cli-shared");
+    expect(
+      await screen.findByText("This client is not present in the current UniFi inventory or recent query logs."),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Office Tablet" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Cabin Tablet" })).not.toBeInTheDocument();
+    bareView.unmount();
   });
 
   it("distinguishes loading, errors, stale results and confirmed zero for profile assignments across failed refresh and recovery", async () => {
@@ -387,12 +416,13 @@ describe("profile member links and unknown-vs-empty access states (#1063)", () =
     const profileRow = screen.getByRole("link", { name: /Kids/i }).closest("tr")!;
     expect(within(profileRow).queryByText("Unused")).not.toBeInTheDocument();
 
-    // 2. Initial read fails: shows error + Retry, never empty-state or Unused.
+    // 2. Initial read fails: shows error + Retry, cell says "Unknown", never empty-state or Unused.
     firstAllUsage.resolve([]);
     firstProfileUsage.resolve([]);
     await waitFor(() =>
       expect(screen.getAllByText("Could not load profile assignments")).toHaveLength(2),
     );
+    expect(within(profileRow).getByText("Unknown")).toBeInTheDocument();
     expect(screen.queryByText(/No UniFi networks, clients or devices/i)).not.toBeInTheDocument();
     expect(within(profileRow).queryByText("Unused")).not.toBeInTheDocument();
 
