@@ -16,7 +16,7 @@ import { Collection } from "./collections";
 import { FeedDetails } from "./details";
 import { parseList } from "./feed-files";
 import type { DetailProps } from "./inventory";
-import { preset, session, type Data, type Go, type SelectTab, type Session } from "./model";
+import { preset, sampleTime, session, type Data, type Go, type SelectTab, type Session } from "./model";
 import { FeedRecords } from "./records";
 
 const noopLink = () => ({ href: "#", onClick: () => {} });
@@ -242,7 +242,7 @@ describe("provider import totals and bundle rebuild consistency", () => {
 
   it("keeps feed status, accepted revision, and compiled DNS totals aligned across repeated bundle builds", () => {
     vi.useFakeTimers();
-    const start = new Date("2026-12-19T15:00:00Z").getTime();
+    const start = sampleTime;
     vi.setSystemTime(start);
 
     const demo = session();
