@@ -510,6 +510,37 @@ class BuildSarifTests(unittest.TestCase):
         self.assertTrue(text.endswith(mod.build_issue_url(target, "linked")))
         self.assertNotIn("Related locations", by_key["plain"]["message"]["text"])
 
+    def test_limits_related_locations_and_links_after_deduplication(self) -> None:
+        target = mod.SyncTarget(PROJECT_KEY, "branch", "main", "refs/heads/main", SAMPLE_SHA)
+        component = f"{PROJECT_KEY}:src/example.ts"
+        locations = [
+            {"component": component, "textRange": {"startLine": n}, "msg": f"line {n}"}
+            for n in range(1, 107)
+        ]
+        for count in (100, 106):
+            with self.subTest(count=count):
+                issue = {
+                    "key": "complex",
+                    "rule": "typescript:S3776",
+                    "component": component,
+                    "flows": [
+                        {"locations": locations[:50]},
+                        {"locations": [{"component": PROJECT_KEY}, *locations[49:count]]},
+                    ],
+                }
+                sarif = mod.build_sarif(target, [issue], {})
+                result = sarif["runs"][0]["results"][0]
+                related = result["relatedLocations"]
+                self.assertEqual([loc["id"] for loc in related], list(range(1, 101)))
+                text = result["message"]["text"]
+                self.assertIn("[line 100](100)", text)
+                self.assertNotIn("](101)", text)
+                if count == 106:
+                    self.assertIn("Showing 100 of 106 related locations", text)
+                else:
+                    self.assertNotIn("Showing", text)
+                self.assertTrue(text.endswith(mod.build_issue_url(target, "complex")))
+
 
 class MainFlowTests(unittest.TestCase):
     def test_skips_when_analyzed_sha_changes_during_fetch(self) -> None:
