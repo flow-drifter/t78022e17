@@ -37,6 +37,7 @@
 //!   generation's calls, and a call of a generation no longer current isn't stored.
 
 mod admission;
+mod batch;
 mod metrics;
 mod outcome;
 mod ram;
@@ -231,6 +232,8 @@ struct Spec {
     auth_epoch: u64,
     module_id: String,
     module: Option<Arc<dyn LookupModule>>,
+    batch: Option<crate::BatchSettings>,
+    pending: Mutex<std::sync::Weak<batch::Window>>,
     raw_config: Value,
     /// The trust store the connections were built with.
     trust_store: Option<String>,
@@ -913,9 +916,9 @@ impl LookupClient {
 
     /// Joins the call in flight for `name`, or admits and starts one under `spec`.
     fn sync_flight(&self, name: &Arc<str>, spec: &Arc<Spec>) -> Result<(Arc<Flight>, bool), Refusal> {
+        let mut flights = lock(&self.inner.flights);
         let now = Instant::now();
         let epoch = self.inner.epoch.load(Ordering::Acquire);
-        let mut flights = lock(&self.inner.flights);
         // While credential backoff or pause is active, sync lookups apply fail_mode immediately
         // instead of joining an in-flight probe.
         if let Some(until) = lock(&self.inner.adm).auth_failed_until(now) {
@@ -930,11 +933,9 @@ impl LookupClient {
         {
             return Ok((f.clone(), true));
         }
-        let ticket = lock(&self.inner.adm).try_admit(now, &spec.settings)?;
         let flight = Arc::new(Flight::new(spec, epoch, *lock(&self.inner.activation)));
+        self.start_edge_call(spec, name, &flight, now)?;
         flights.insert(key, flight.clone());
-        drop(flights);
-        self.spawn_call(flight.clone(), ticket, spec.clone(), name.clone(), true, true);
         Ok((flight, false))
     }
 
@@ -1248,7 +1249,6 @@ impl LookupClient {
             Metrics::inc(&m.cache_misses);
         }
 
-        let epoch = self.inner.epoch.load(Ordering::Acquire);
         // Wait for an inflight slot and a token (core's queue is paced by the bucket), joining a
         // call that starts meanwhile. Each try reads the settings current then (edge.md §13), so
         // a call admitted after an update runs with its limits, config and connections.
@@ -1263,6 +1263,7 @@ impl LookupClient {
                     return None;
                 }
                 let mut flights = lock(&self.inner.flights);
+                let epoch = self.inner.epoch.load(Ordering::Acquire);
                 let key = (name.clone(), spec.gen_key);
                 if !call.skip_cache
                     && let Some(f) = flights.get(&key)
@@ -1327,16 +1328,27 @@ impl LookupClient {
             }
         };
 
+        self.wait_async(&flight, joined, call.one_attempt, !joined).await
+    }
+
+    async fn wait_async(
+        &self,
+        flight: &Flight,
+        joined: bool,
+        one_attempt: bool,
+        charged: bool,
+    ) -> Option<(AsyncResult, Arc<str>)> {
+        let m = &self.inner.metrics;
         // The call ends by itself within its after_answer_timeout_ms; the margin only guards against a
         // waiter outliving a lost task.
         let waited = tokio::time::timeout(
             flight.limit + Duration::from_secs(1),
-            self.wait_flight(&flight, false),
+            self.wait_flight(flight, false),
         )
         .await;
         // Past this point the lookup made its call (or joined one).
         let moved = || {
-            call.one_attempt.then(|| {
+            one_attempt.then(|| {
                 (
                     AsyncResult::GenerationMoved { called: !joined },
                     self.generation(),
@@ -1349,12 +1361,14 @@ impl LookupClient {
             Err(_) => None,
         };
         // In-flight results from an old generation are never used (providers.md §4).
-        if !self.is_current(&flight) {
+        if !self.is_current(flight) {
             return moved();
         }
         let generation = flight.generation.clone();
         let Some(done) = finished else {
-            Metrics::inc(&m.timeouts);
+            if charged {
+                Metrics::inc(&m.timeouts);
+            }
             let result = AsyncResult::Error {
                 kind: ErrorKind::Failed,
                 message: "no result within after_answer_timeout_ms".into(),
@@ -1375,7 +1389,7 @@ impl LookupClient {
                 storable: done.storable,
             },
             CallResult::Error { kind, message } => {
-                if done.timed_out {
+                if done.timed_out && charged {
                     Metrics::inc(&m.timeouts);
                 }
                 AsyncResult::Error {
@@ -1419,20 +1433,10 @@ impl LookupClient {
         registered: bool,
         store: bool,
     ) {
-        let inner = self.inner.clone();
-        Metrics::inc(&inner.metrics.calls);
+        let guard = CallGuard::new(&self.inner, flight, name, registered, Some(ticket));
+        Metrics::inc(&self.inner.metrics.calls);
         tokio::spawn(async move {
-            let mut guard = CallGuard {
-                inner,
-                flight,
-                ticket,
-                name,
-                registered,
-                finished: false,
-            };
-            let started = Instant::now();
-            let (result, timed_out) = run_module(&guard.inner, &spec, &guard.name).await;
-            guard.complete(result, started.elapsed(), timed_out, store);
+            run_module(&spec, vec![guard], store).await;
         });
     }
 }
@@ -1514,7 +1518,18 @@ fn build_spec(
             cancel.child_token(),
         ))
     });
+    let batch = module
+        .as_ref()
+        .zip(resolved.as_ref().ok())
+        .and_then(|(m, cfg)| m.batch_settings(cfg))
+        .filter(|b| b.max_size > 1)
+        .map(|b| crate::BatchSettings {
+            max_size: b.max_size.min(64),
+            max_wait_ms: b.max_wait_ms.min(10),
+        });
     Spec {
+        batch,
+        pending: Mutex::default(),
         settings: spec.settings.clone(),
         generation: spec.generation.as_str().into(),
         gen_key: generation_key(&spec.generation),
@@ -1533,48 +1548,80 @@ fn build_spec(
     }
 }
 
-/// Runs the module once, within `after_answer_timeout_ms`, catching a panic. Returns the result and
-/// whether the call ran out of time.
-async fn run_module(inner: &Inner, spec: &Spec, name: &str) -> (CallResult, bool) {
-    let other = |m: &str| CallResult::Error {
-        kind: ErrorKind::Other,
-        message: m.into(),
-    };
-    let (module, cfg) = match (&spec.module, &spec.resolved) {
-        (Some(m), Ok(c)) => (m, c),
-        (Some(_), Err(msg)) => {
-            return (CallResult::InvalidCredentials { message: msg.clone() }, false);
-        }
-        (None, Err(msg)) => return (other(msg), false),
-        (None, Ok(_)) => return (other("unknown lookup module"), false),
-    };
+/// Run one provider request. Only the first guard owns admission and request metrics.
+async fn run_module(spec: &Spec, mut guards: Vec<CallGuard>, store: bool) {
+    let started = Instant::now();
+    let names = guards.iter().map(|g| g.name.as_ref()).collect::<Vec<_>>();
+    let inner = &guards[0].inner;
     let limit = async_timeout(&spec.settings);
-    // The module learns when this call is dropped, to fit its own timeouts into it.
-    let ctx = spec.ctx.with_deadline(Instant::now() + limit);
-    let call = AssertUnwindSafe(module.lookup(&ctx, cfg, name)).catch_unwind();
-    tokio::select! {
+    let ctx = spec.ctx.with_deadline(started + limit);
+    let call = async {
+        let Some(module) = &spec.module else {
+            let message = spec
+                .resolved
+                .as_ref()
+                .err()
+                .map_or("unknown lookup module", AsRef::as_ref);
+            return Err(LookupError::Other(anyhow::anyhow!("{message}")));
+        };
+        let cfg = spec
+            .resolved
+            .as_ref()
+            .map_err(|e| LookupError::InvalidCredentials(anyhow::anyhow!("{e}")))?;
+        if let [name] = names.as_slice() {
+            let answer = module.lookup(&ctx, cfg, name).await?;
+            Ok(vec![Some(answer)])
+        } else {
+            let mut answers = module.lookup_batch(&ctx, cfg, &names).await?;
+            Ok(names.iter().map(|name| answers.remove(*name)).collect())
+        }
+    };
+    let mut timed_out = false;
+    let result = tokio::select! {
         biased;
-        _ = inner.cancel.cancelled() => (CallResult::Cancelled, false),
-        r = tokio::time::timeout(limit, call) => match r {
-            Err(_) => (
-                CallResult::Error {
+        _ = inner.cancel.cancelled() => Err(CallResult::Cancelled),
+        r = tokio::time::timeout(limit, AssertUnwindSafe(call).catch_unwind()) => match r {
+            Err(_) => {
+                timed_out = true;
+                Err(CallResult::Error {
                     kind: ErrorKind::Failed,
                     message: format!("no answer within {} ms", limit.as_millis()).into(),
-                },
-                true,
-            ),
-            Ok(Err(_panic)) => (other("the lookup module panicked"), false),
-            Ok(Ok(Ok(answer))) => {
-                let verdict = sanitize_verdict(&answer.verdict, &spec.redactor);
-                let detail = answer
+                })
+            }
+            Ok(Err(_panic)) => Err(CallResult::Error {kind: ErrorKind::Other, message: "the lookup module panicked".into()}),
+            Ok(Ok(r)) => r.map_err(|e| error_result(e, &spec.redactor)),
+        },
+    };
+    let elapsed = started.elapsed();
+    let obtained_at = inner.clock.now();
+    let missing = CallResult::Error {
+        kind: ErrorKind::Failed,
+        message: "missing domain in batch response".into(),
+    };
+    let incomplete = result
+        .as_ref()
+        .is_ok_and(|answers| answers.iter().any(Option::is_none));
+    let (answers, error) = match result {
+        Ok(answers) => (answers, missing.clone()),
+        Err(e) => (Vec::new(), e),
+    };
+    let mut answers = answers.into_iter();
+    for guard in &mut guards {
+        let item = match answers.next().flatten() {
+            None => error.clone(),
+            Some(answer) => CallResult::Answer {
+                verdict: sanitize_verdict(&answer.verdict, &spec.redactor),
+                detail: answer
                     .detail
                     .and_then(|d| sanitize_detail(d, &spec.redactor))
-                    .map(Arc::new);
-                let obtained_at = inner.clock.now();
-                (CallResult::Answer { verdict, detail, obtained_at }, false)
-            }
-            Ok(Ok(Err(e))) => (error_result(e, &spec.redactor), false),
-        },
+                    .map(Arc::new),
+                obtained_at,
+            },
+        };
+        if let Some(ticket) = guard.ticket.take() {
+            guard.settle(ticket, if incomplete { &missing } else { &item }, elapsed);
+        }
+        guard.complete(item, elapsed, timed_out, store);
     }
 }
 
@@ -1648,18 +1695,34 @@ fn sanitize_detail(d: Value, redactor: &Redactor) -> Option<Value> {
 struct CallGuard {
     inner: Arc<Inner>,
     flight: Arc<Flight>,
-    ticket: Ticket,
+    ticket: Option<Ticket>,
     name: Arc<str>,
     registered: bool,
     finished: bool,
 }
 
 impl CallGuard {
-    fn complete(&mut self, result: CallResult, elapsed: Duration, timed_out: bool, store: bool) {
-        self.finished = true;
+    fn new(
+        inner: &Arc<Inner>,
+        flight: Arc<Flight>,
+        name: Arc<str>,
+        registered: bool,
+        ticket: Option<Ticket>,
+    ) -> Self {
+        Self {
+            inner: inner.clone(),
+            flight,
+            name,
+            registered,
+            ticket,
+            finished: false,
+        }
+    }
+
+    fn settle(&self, ticket: Ticket, result: &CallResult, elapsed: Duration) {
         let inner = &self.inner;
         let m = &inner.metrics;
-        let finish = match &result {
+        let finish = match result {
             CallResult::Answer { .. } => Finish::Answer,
             CallResult::Error {
                 kind: ErrorKind::Failed,
@@ -1693,7 +1756,7 @@ impl CallGuard {
         ) {
             m.record_call(elapsed);
         }
-        match &result {
+        match result {
             CallResult::Error {
                 kind: ErrorKind::RouteUnavailable,
                 ..
@@ -1714,7 +1777,7 @@ impl CallGuard {
         }
         // Lock admission before reading `current` so secret rotation (`spec.store` -> `adm.clear`)
         // is strictly ordered with a late in-flight 401 completion.
-        let current = {
+        {
             let mut adm = lock(&inner.adm);
             let current = inner.spec.load_full();
             let finish = if matches!(finish, Finish::InvalidCredentials)
@@ -1724,10 +1787,16 @@ impl CallGuard {
             } else {
                 finish
             };
-            adm.finish(self.ticket, finish, Instant::now(), &current.settings);
-            current
-        };
+            adm.finish(ticket, finish, Instant::now(), &current.settings);
+        }
         inner.adm_notify.notify_waiters();
+    }
+
+    fn complete(&mut self, result: CallResult, elapsed: Duration, timed_out: bool, store: bool) {
+        self.finished = true;
+        let inner = &self.inner;
+        let m = &inner.metrics;
+        let current = inner.spec.load_full();
 
         // A verdict carries the generation current when its call started, and isn't stored if
         // the generation moved on or the cache was emptied after the call started.
@@ -1831,9 +1900,11 @@ impl Drop for CallGuard {
         if self.finished {
             return;
         }
-        let current = self.inner.spec.load_full();
-        lock(&self.inner.adm).finish(self.ticket, Finish::Other, Instant::now(), &current.settings);
-        self.inner.adm_notify.notify_waiters();
+        if let Some(ticket) = self.ticket {
+            let current = self.inner.spec.load_full();
+            lock(&self.inner.adm).finish(ticket, Finish::Other, Instant::now(), &current.settings);
+            self.inner.adm_notify.notify_waiters();
+        }
         self.flight.tx.send_replace(Some(Arc::new(CallDone {
             result: CallResult::Cancelled,
             elapsed: Duration::ZERO,

@@ -175,7 +175,7 @@ impl Execution {
         }
     }
 
-    pub(super) fn from_result(started: i64, out: &AsyncOutcome) -> Option<Self> {
+    pub(super) fn from_result(started: i64, ended: i64, out: &AsyncOutcome) -> Option<Self> {
         let (status, joined) = match &out.result {
             AsyncResult::Answer { verdict, source, .. } => (
                 match verdict {
@@ -199,7 +199,7 @@ impl Execution {
         };
         Some(Self {
             start: Some(started),
-            end: tick(),
+            end: ended,
             status,
             joined,
         })

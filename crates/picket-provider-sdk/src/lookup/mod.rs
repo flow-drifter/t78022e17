@@ -25,7 +25,19 @@ pub fn detail_fits(serialised_len: usize) -> bool {
     serialised_len < DETAIL_MAX
 }
 
-/// A lookup module: compiled-in code that answers whether a name is bad (providers.md §4).
+/// A provider's opt-in request limits. Core uses queued names immediately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BatchSettings {
+    /// Maximum distinct names in one request. The host caps this at 64.
+    #[schemars(range(min = 2, max = 64))]
+    pub max_size: u8,
+    /// Edge collection window from the first miss. Zero disables waiting.
+    #[schemars(range(max = 10))]
+    pub max_wait_ms: u8,
+}
+
+/// A lookup module answers whether a name is bad.
 ///
 /// One module backs any number of lookup providers. The registry builds a `Module` when a
 /// provider first needs it and shares it among the providers of that module while any holds it,
@@ -44,6 +56,21 @@ pub trait LookupModule: Send + Sync {
         cfg: &serde_json::Value,
         name: &str,
     ) -> Result<Answer, LookupError>;
+    /// Opt in for a configuration. Called when the provider settings are loaded.
+    fn batch_settings(&self, _cfg: &serde_json::Value) -> Option<BatchSettings> {
+        None
+    }
+    /// One request for distinct canonical names. Return answers keyed by the exact input names.
+    /// Omitted names fail independently. A request error applies to every name.
+    /// Implement this when advertising batching. Singletons still use `lookup`.
+    async fn lookup_batch(
+        &self,
+        _ctx: &LookupCtx,
+        _cfg: &serde_json::Value,
+        _names: &[&str],
+    ) -> Result<std::collections::BTreeMap<String, Answer>, LookupError> {
+        Err(LookupError::Other(anyhow::anyhow!("batch lookup unsupported")))
+    }
     /// Optional: a name whose verdict is known, which core checks on a schedule to catch a
     /// provider that answers but no longer filters.
     fn self_test(&self, _cfg: &serde_json::Value) -> Option<SelfTest> {
