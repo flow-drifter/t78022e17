@@ -1,0 +1,165 @@
+// Edge status facts, feed state precedence, import mismatch rules, lookup scope refusals, and path updates.
+import { describe, expect, it } from "vitest";
+import {
+  conditionTone,
+  conditionWords,
+  conditionsOf,
+  connectionWords,
+  detailText,
+  diagLogWords,
+  eventWords,
+  KEY_RE,
+  offeredRelease,
+  pendingRequest,
+  releaseNextWords,
+  releaseOf,
+  verdictTotal,
+} from "./facts";
+import { bundlesOf, declaredDomainsAs, feedState, FEED_STATE, importMismatch, sum } from "@/features/feeds/state";
+import { MAX_TTL_S, scopeRefusal } from "@/features/lookup-providers/policy";
+import { withValueAt } from "@/features/lists/value";
+import type { BundleDef, EdgeStatusView, FeedStatus, LookupProviderDef, ProfileDef } from "@/api/types";
+
+describe("edge facts and release wording", () => {
+  it("validates edge key fingerprints and formats arbitrary detail payloads", () => {
+    expect(KEY_RE.test("SHA256:" + "A".repeat(43))).toBe(true);
+    expect(KEY_RE.test("SHA256:" + "A".repeat(43) + "=")).toBe(true);
+    expect(KEY_RE.test("SHA256:short")).toBe(false);
+
+    expect(detailText(null)).toBeNull();
+    expect(detailText("")).toBeNull();
+    expect(detailText("port busy")).toBe("port busy");
+    expect(detailText(42)).toBe("42");
+    expect(detailText(["a", "b"])).toBe("a, b");
+    expect(detailText({ listen_port: 53, empty: "" })).toBe("listen port: 53");
+  });
+
+  it("reads conditions, secrets_unavailable explanations, tones, diagnostics destination, and connection wording", () => {
+    const conds = conditionsOf([
+      { kind: "upstream_down", key: "cf", since: "2026-12-01T00:00:00Z", detail: "timeout" },
+      { kind: "secrets_unavailable", detail: { reason: "key_lost" } },
+      { kind: "secrets_unavailable", detail: { reason: "key_unreadable" } },
+      { kind: "" },
+    ]);
+    expect(conds).toHaveLength(3);
+    expect(conditionTone("upstream_down")).toBe("critical");
+    expect(conditionTone("secrets_unavailable")).toBe("attention");
+    expect(conditionWords(conds[0]!).title).toContain("cf");
+    expect(conditionWords(conds[0]!).effect).toContain("The edge says: timeout");
+    expect(conds[1]!.detail).toContain("Its secrets key was lost.");
+    expect(conds[1]!.detail).toContain("The edge made a new key.");
+    expect(conds[2]!.detail).toContain("Its secrets key cannot be read.");
+    expect(conditionWords(conds[1]!).effect).toContain("Its secrets key was lost.");
+    expect(conditionsOf("invalid")).toEqual([]);
+
+    expect(diagLogWords(undefined)).toBeNull();
+    expect(diagLogWords({ destination: "ssd", lost: 0 })).toEqual({ tone: "ok", text: "On its SSD" });
+    const journalNote = diagLogWords({ destination: "journal", reason: "not_configured", lost: 0 });
+    expect(journalNote?.tone).toBe("neutral");
+    expect(journalNote?.text).toMatch(/^In the system journal:/);
+    const journalLost = diagLogWords({ destination: "journal", reason: "full", lost: 2 });
+    expect(journalLost?.tone).toBe("attention");
+    expect(journalLost?.text).toContain("2 lines lost");
+
+    expect(connectionWords(true, null)).toEqual({ tone: "ok", word: "Online" });
+    expect(connectionWords(false, null)).toEqual({ tone: "attention", word: "Never connected" });
+    expect(connectionWords(false, "2026-12-01T00:00:00Z")).toEqual({ tone: "critical", word: "Offline" });
+  });
+
+  it("reads release states, pending requests, history event sentences, and inline verdict cache RAM totals", () => {
+    const status = {
+      hello: { edge_version: "1.2.0" },
+      release: { version: "1.3.0" },
+      release_state: { running: "1.2.0", offered: "1.3.0", next: "update" },
+      requests: [
+        { request_id: "r1", kind: "flush_cache", pending: true },
+        { request_id: "r2", kind: "update", pending: false },
+      ],
+    } as unknown as EdgeStatusView;
+
+    expect(offeredRelease(status)).toBe("1.3.0");
+    const rel = releaseOf(status);
+    expect(rel).toEqual({ running: "1.2.0", offered: "1.3.0", next: "update" });
+    expect(releaseNextWords(rel)).toBe("waits for Install update");
+    expect(releaseNextWords({ ...rel, next: "automatic" })).toContain("installs it by itself");
+    expect(releaseNextWords({ ...rel, next: "downgrade" })).toContain("never downgrades");
+    expect(releaseNextWords({ ...rel, next: "updates_disabled" })).toContain("updates_enabled");
+    expect(releaseNextWords({ ...rel, next: "none" })).toBeNull();
+
+    expect(pendingRequest(status, "flush_cache")?.request_id).toBe("r1");
+    expect(pendingRequest(status, "update")).toBeUndefined();
+
+    expect(eventWords("condition", { kind: "upstream_down", key: "cf", change: "cleared" }).title).toBe("Condition cleared");
+    expect(eventWords("activated", { bundle: "block-common", head: "0123456789abcdef9999" }).text).toContain("bundle block-common");
+    expect(eventWords("activation_failed", { head: "0123456789abcdef", stage: "apply", reason: "disk full" }).text).toContain("disk full");
+    expect(eventWords("update_ok", { version: "1.3.0" }).text).toBe("Now running 1.3.0.");
+    expect(eventWords("update_failed", { version: "1.3.0", stage: "verify", reason: "bad sig" }).text).toContain("bad sig");
+
+    const profiles: ProfileDef[] = [
+      { id: "p1", lookup_providers: [{ provider: "q9", timing: "before_answer" }, { provider: "bg", timing: "after_answer" }] },
+      { id: "p2", lookup_providers: [{ provider: "q9" }] },
+    ];
+    const providers: LookupProviderDef[] = [
+      { id: "q9", module: "dns", cache: { max_mib: 4 } },
+      { id: "bg", module: "http_json", cache: { max_mib: 16 } },
+    ];
+    expect(verdictTotal(undefined, providers)).toBeNull();
+    expect(verdictTotal(profiles, providers)).toBe(4);
+  });
+});
+
+describe("feed state precedence, import mismatches, lookup scope refusals, and nested path writes", () => {
+  const baseStatus: FeedStatus = {
+    feed: "f1",
+    failures: 0,
+    busy: false,
+    totals: { dns: 10, ip: 2, browser: 3 },
+  } as unknown as FeedStatus;
+
+  it("computes totals and worst-first feed states", () => {
+    expect(sum({ dns: 10, ip: 2, browser: 3 })).toBe(15);
+    expect(sum(null)).toBe(0);
+    expect(feedState({ enabled: false }, baseStatus)).toBe("off");
+    expect(feedState({ enabled: true }, undefined)).toBeNull();
+    expect(feedState({ enabled: true }, { ...baseStatus, failures: 1, busy: true })).toBe("failing");
+    expect(feedState({ enabled: true }, { ...baseStatus, pending_update: { status: "held" } as FeedStatus["pending_update"] })).toBe("held");
+    expect(feedState({ enabled: true }, { ...baseStatus, manual_retry_at: "2026-12-01T00:00:00Z" })).toBe("retry");
+    expect(feedState({ enabled: true }, { ...baseStatus, busy: true })).toBe("busy");
+    expect(feedState({ enabled: true }, { ...baseStatus, totals: { dns: 0, ip: 0, browser: 0 } })).toBe("empty");
+    expect(feedState({ enabled: true }, baseStatus)).toBe("ok");
+    expect(FEED_STATE.failing.tone).toBe("critical");
+  });
+
+  it("matches bundle membership and detects export format or option mismatches safely", () => {
+    const bundles: BundleDef[] = [
+      { id: "b1", feeds: [{ feed: "f1" }] },
+      { id: "b2", feeds: [{ feed: "f2" }] },
+    ];
+    expect(bundlesOf("f1", bundles).map((b) => b.id)).toEqual(["b1"]);
+
+    expect(declaredDomainsAs({ format: "plain" })).toBe("exact");
+    expect(declaredDomainsAs({ format: "plain", format_options: { domains_as: "suffix" } })).toBe("suffix");
+    expect(declaredDomainsAs({ format: "plain", format_options: { domains_as: 42 as never } })).toBe("42");
+    expect(declaredDomainsAs({ format: "adblock" })).toBeUndefined();
+
+    expect(importMismatch(null, { format: "plain" })).toBeNull();
+    expect(importMismatch({ format: "hosts" }, { format: "adblock" })).toMatch(/read as hosts and this feed reads adblock/);
+    expect(importMismatch({ format: "adblock", format_options: { strict_hostnames: true } }, { format: "adblock" })).toMatch(/strict hostname/);
+    expect(importMismatch({ format: "plain", format_options: { domains_as: "suffix" } }, { format: "plain" })).toMatch(/format_options\.domains_as/);
+    expect(importMismatch({ format: "plain" }, { format: "plain", format_options: { domains_as: "exact" } })).toBeNull();
+  });
+
+  it("enforces lookup scope bundle restrictions and immutable dot-path updates", () => {
+    expect(MAX_TTL_S).toBe(30 * 86400);
+    expect(scopeRefusal({ id: "ref", purpose: "reference" })).toMatch(/safety-check bundle/);
+    expect(scopeRefusal({ id: "ids", purpose: "ids" })).toMatch(/IDS bundle/);
+    expect(scopeRefusal({ id: "cold", purpose: "block", feeds: [{ feed: "f1", tier: "cold" }] })).toMatch(/part on disk/);
+    expect(scopeRefusal({ id: "auto-cap", purpose: "block", hot_max_mib: 32, feeds: [{ feed: "f1", tier: "auto" }] })).toMatch(/part on disk/);
+    expect(scopeRefusal({ id: "hot", purpose: "block", feeds: [{ feed: "f1", tier: "hot" }] })).toBeNull();
+
+    const start = { a: { b: 1, c: 2 }, keep: true };
+    expect(withValueAt(start, "a.b", 9)).toEqual({ a: { b: 9, c: 2 }, keep: true });
+    expect(start.a.b).toBe(1);
+    expect(withValueAt(start, "top", "v")).toEqual({ a: { b: 1, c: 2 }, keep: true, top: "v" });
+  });
+});
