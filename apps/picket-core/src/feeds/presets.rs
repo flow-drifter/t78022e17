@@ -596,6 +596,60 @@ fn bundle_members(tx: &rusqlite::Transaction<'_>, bundle: &str) -> anyhow::Resul
         .unwrap_or_default())
 }
 
+fn format_extra(count: usize) -> String {
+    match count.saturating_sub(1) {
+        0 => String::new(),
+        extra => format!(" (and {extra} more)"),
+    }
+}
+
+/// Refuses installing a preset onto a shared provider when overlapping files are active in
+/// incompatible DNS/IP modes or remain blocked by a broad glob exclusion.
+fn check_shared_preset_conflicts(
+    model: &crate::config::Model,
+    pid: &str,
+    cur: &FeedProviderDef,
+    def: &FeedProviderDef,
+) -> CoreResult<()> {
+    let conflicts: Vec<(&str, (bool, bool))> = def
+        .files
+        .iter()
+        .filter_map(|f| {
+            let want = template_drops(f);
+            let got = effective_drops(model, pid, cur, &f.pattern)?;
+            (got != want).then_some((f.pattern.as_str(), want))
+        })
+        .collect();
+    if let Some((first, want)) = conflicts.first().copied() {
+        let others = format_extra(conflicts.len());
+        let want_label = if want == (true, true) {
+            "IDS alerts only"
+        } else {
+            "blocking"
+        };
+        return Err(CoreError::Conflict(format!(
+            "feed provider {pid:?} already selects {first:?}{others} in a different mode than this preset ({want_label}): delete {pid:?} first to switch presets, or keep the current setup"
+        )));
+    }
+    let broad: Vec<(&str, &str)> = def
+        .files
+        .iter()
+        .filter_map(|f| {
+            if live_feed(model, pid, &f.pattern).is_some() {
+                return None;
+            }
+            broad_exclusion(cur, &f.pattern).map(|glob| (f.pattern.as_str(), glob))
+        })
+        .collect();
+    if let Some((first, glob)) = broad.first().copied() {
+        let others = format_extra(broad.len());
+        return Err(CoreError::Conflict(format!(
+            "feed provider {pid:?} excludes {first:?}{others} via {glob:?}: narrow or remove that exclusion first to install this preset"
+        )));
+    }
+    Ok(())
+}
+
 /// Creates the preset's provider, or brings back the preset's files on the existing provider of
 /// the same source, in `tx`; refuses a provider with the id that reads another source.
 fn provider_step(
@@ -635,56 +689,8 @@ fn provider_step(
             source_label(&modules.downloads, def)
         )));
     }
-    // When multiple presets share one provider id (e.g. ET Open blocklist vs IDS-only), refuse
-    // an install whose files overlap with incompatible DNS/IP modes or remain blocked by a broad
-    // glob exclusion rather than silently keeping the wrong mode or stripping operator globs.
     if shares_provider(pid) {
-        let conflicts: Vec<(&str, (bool, bool))> = def
-            .files
-            .iter()
-            .filter_map(|f| {
-                let want = template_drops(f);
-                let got = effective_drops(&model, pid, cur, &f.pattern)?;
-                (got != want).then_some((f.pattern.as_str(), want))
-            })
-            .collect();
-        if let Some((first, want)) = conflicts.first().copied() {
-            let extra = conflicts.len() - 1;
-            let others = if extra > 0 {
-                format!(" (and {extra} more)")
-            } else {
-                String::new()
-            };
-            let want_label = if want == (true, true) {
-                "IDS alerts only"
-            } else {
-                "blocking"
-            };
-            return Err(CoreError::Conflict(format!(
-                "feed provider {pid:?} already selects {first:?}{others} in a different mode than this preset ({want_label}): delete {pid:?} first to switch presets, or keep the current setup"
-            )));
-        }
-        let broad: Vec<(&str, &str)> = def
-            .files
-            .iter()
-            .filter_map(|f| {
-                if live_feed(&model, pid, &f.pattern).is_some() {
-                    return None;
-                }
-                broad_exclusion(cur, &f.pattern).map(|glob| (f.pattern.as_str(), glob))
-            })
-            .collect();
-        if let Some((first, glob)) = broad.first().copied() {
-            let extra = broad.len() - 1;
-            let others = if extra > 0 {
-                format!(" (and {extra} more)")
-            } else {
-                String::new()
-            };
-            return Err(CoreError::Conflict(format!(
-                "feed provider {pid:?} excludes {first:?}{others} via {glob:?}: narrow or remove that exclusion first to install this preset"
-            )));
-        }
+        check_shared_preset_conflicts(&model, pid, cur, def)?;
     }
     // A preset feed the admin deleted comes back: its files leave `exclude`, and a files entry
     // the admin removed (or left behind under an excluded incompatible shared-preset mode) is
