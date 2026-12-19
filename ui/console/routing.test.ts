@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { icons } from "./icons";
 import { pages, preset, session } from "./model";
 import { readQueryWindow, writeQueryWindow } from "./period";
+import { livePathOf, readLiveRoute, routeModes } from "./routes";
 import { fieldPath, settingIndex } from "./setting-search";
 import { settingsSections } from "./settings";
 
@@ -18,20 +19,27 @@ describe("console routes, links, and icon registry", () => {
     }
   });
 
-  it("every literal go/go.link navigation target in console sources and settingIndex targets a known page", () => {
-    const dir = import.meta.dirname;
-    const files = readdirSync(dir).filter((f) => /\.(ts|tsx)$/.test(f) && !f.endsWith(".test.ts") && !f.endsWith(".test.tsx"));
+  it("every literal go/go.link navigation target in console and live sources and settingIndex targets a known page", () => {
+    const dirs = [import.meta.dirname, path.resolve(import.meta.dirname, "../src/live")];
     const unknown: string[] = [];
     let checked = 0;
-    for (const file of files) {
-      const src = readFileSync(path.join(dir, file), "utf8");
-      for (const m of src.matchAll(/\bgo(?:\.link)?\s*\(\s*["']([^"']+)["']/g)) {
-        checked += 1;
-        const target = m[1]!;
-        if (!Object.hasOwn(pages, target)) unknown.push(`${file}: ${target}`);
+    let liveChecked = 0;
+    for (const dir of dirs) {
+      const files = readdirSync(dir).filter(
+        (f) => /\.(ts|tsx)$/.test(f) && !f.endsWith(".test.ts") && !f.endsWith(".test.tsx"),
+      );
+      for (const file of files) {
+        const src = readFileSync(path.join(dir, file), "utf8");
+        for (const m of src.matchAll(/\bgo(?:\.link)?\s*\(\s*["']([^"']+)["']/g)) {
+          checked += 1;
+          if (dir.endsWith("/live")) liveChecked += 1;
+          const target = m[1]!;
+          if (!Object.hasOwn(pages, target)) unknown.push(`${path.basename(dir)}/${file}: ${target}`);
+        }
       }
     }
     expect(checked).toBeGreaterThanOrEqual(40);
+    expect(liveChecked).toBeGreaterThanOrEqual(10);
     expect(unknown).toEqual([]);
 
     const data = session().read();
@@ -40,6 +48,53 @@ describe("console routes, links, and icon registry", () => {
     for (const entry of index) {
       expect(Object.hasOwn(pages, entry.page), `settingIndex page ${entry.page}`).toBe(true);
     }
+  });
+
+  it("round-trips live routes across all pages, tabs, encoded IDs, and search, and rejects unknown or Object.prototype keys", () => {
+    expect(readLiveRoute({ pathname: "/", search: "" })).toEqual({ page: "overview", search: "" });
+    expect(readLiveRoute({ pathname: "/alerts///", search: "?q=edge+offline" })).toEqual({
+      page: "alerts",
+      id: undefined,
+      tab: undefined,
+      search: "edge offline",
+    });
+
+    for (const key of Object.keys(pages) as (keyof typeof pages)[]) {
+      const built = livePathOf({ page: key, id: "item/a b", search: "filter term" });
+      const url = new URL(built, "https://picket.test");
+      expect(readLiveRoute({ pathname: url.pathname, search: url.search }), key).toEqual({
+        page: key,
+        id: "item/a b",
+        tab: undefined,
+        search: "filter term",
+      });
+    }
+
+    for (const [slug, label] of routeModes.entries()) {
+      const built = livePathOf({ page: "alerts", id: "42", tab: label, search: "" });
+      expect(built).toBe(`/alerts/42/${slug}`);
+      expect(readLiveRoute({ pathname: built, search: "" })).toEqual({
+        page: "alerts",
+        id: "42",
+        tab: label,
+        search: "",
+      });
+    }
+
+    for (const badPage of ["/no-such-page", "/__proto__", "/constructor", "/toString", "/hasOwnProperty"]) {
+      const parsed = readLiveRoute({ pathname: badPage, search: "" });
+      expect(parsed.notFound, badPage).toBe(badPage);
+      expect(parsed.page, badPage).toBe("overview");
+    }
+
+    for (const badTab of ["__proto__", "constructor", "toString", "nonexistent-tab"]) {
+      const parsed = readLiveRoute({ pathname: `/alerts/42/${badTab}`, search: "" });
+      expect(parsed, badTab).toEqual({ page: "alerts", id: "42", tab: undefined, search: "" });
+    }
+
+    // Malformed percent-encoding falls back without throwing.
+    expect(() => readLiveRoute({ pathname: "/alerts/%E0%A4%A", search: "" })).not.toThrow();
+    expect(readLiveRoute({ pathname: "/alerts/%E0%A4%A", search: "" }).id).toBe("%E0%A4%A");
   });
 });
 

@@ -764,10 +764,10 @@ export function LiveAlertsPage({
           <button
             type="button"
             className="action secondary"
-            disabled={alertsQuery.isFetchingNextPage}
+            disabled={alertsQuery.isFetching}
             onClick={() => void alertsQuery.fetchNextPage()}
           >
-            {alertsQuery.isFetchingNextPage ? "Loading…" : "Load more"}
+            {alertsQuery.isFetching ? "Loading…" : "Load more"}
           </button>
         )}
       </footer>
