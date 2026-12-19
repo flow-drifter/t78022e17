@@ -141,6 +141,7 @@ export function useAllowGrants(params: { edge?: string; state?: "requested" | "m
   });
 }
 
+/** Saves an edge's UniFi controller (`PUT unifi/controllers/{edge}`). */
 export function useSaveController() {
   const qc = useQueryClient();
   return useMutation({
@@ -153,7 +154,10 @@ export function useSaveController() {
       ),
     onSettled: () => {
       void qc.invalidateQueries({ queryKey: ["unifi"] });
+      void qc.invalidateQueries({ queryKey: ["references"] });
+      void qc.invalidateQueries({ queryKey: qk.secrets });
       void qc.invalidateQueries({ queryKey: qk.edges });
+      void qc.invalidateQueries({ queryKey: qk.issues });
     },
   });
 }

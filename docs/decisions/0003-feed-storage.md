@@ -1144,6 +1144,9 @@ segment store, and a fresh `core.db` imports its feeds through the new path.
 (how long closed entries stay answerable) and so does `retention.bundle_versions`.
 `retention.raw_downloads` becomes the window in which earlier downloads may be kept, and
 `retention.raw_downloads_previous` (default 2) caps them per feed.
+(Note: `retention.feed_entries`, `retention.feed_runs`, `retention.raw_downloads`, and
+`retention.bundle_versions` were later unified under `retention.short_term` while
+`retention.raw_downloads_previous` remains separate.)
 
 ## The build
 

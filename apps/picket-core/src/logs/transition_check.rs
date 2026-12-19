@@ -21,11 +21,11 @@
 //!   Once a closed window is `checked` and final (its start seen, its endpoints known, so no later
 //!   event can reset its scan), the rows its cursor passed are deleted: recorded in the same
 //!   transaction (`transition_drop_json`) and retried until done ([`drop_pending_transition_only`]).
-//!   Otherwise they go with their partition under `query_logs` retention.
+//!   Otherwise they go with their partition under `retention.short_term`.
 //! - **Retention pins** ([`pinned_revisions`]) hold every open/pending window's `O`, `T` and
 //!   leftover manifests, configs, bundle heads (`bundle_versions`, and transitively `feed_runs`)
 //!   and verdict-set heads until the window is checked or its boundary and latest query age past
-//!   `query_logs` retention (so a dropped close event cannot pin revisions forever). Pins release
+//!   `retention.short_term` (so a dropped close event cannot pin revisions forever). Pins release
 //!   once a closed window reaches `checked`; if a late record arrives after an older non-current
 //!   revision has aged past retention, replay marks the window `unavailable` rather than raising a
 //!   false alert.

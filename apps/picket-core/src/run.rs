@@ -355,6 +355,7 @@ async fn open_after_recovery(
             web_cert: std::sync::OnceLock::new(),
             web_file_names: std::sync::OnceLock::new(),
             services: std::sync::OnceLock::new(),
+            edge_api: std::sync::OnceLock::new(),
             clock: clock.clone(),
             dir_lock: Arc::new(
                 dir_lock.take().ok_or_else(|| {
@@ -402,9 +403,17 @@ pub async fn start_with(
     // Until the heavy lane's worker starts, a failed start closes the lane as it drops.
     let headless = open_headless(data_dir, shutdown.clone(), opts.clone()).await?;
     let state = headless.state().clone();
-    let started = start_opened(headless, shutdown, opts)
-        .await
-        .map_err(|e| crate::recovery::start_failed(data_dir, &state.recovery.at_start, e))?;
+    let started = match start_opened(headless, shutdown.clone(), opts).await {
+        Ok(started) => started,
+        Err(e) => {
+            shutdown.cancel();
+            return Err(crate::recovery::start_failed(
+                data_dir,
+                &state.recovery.at_start,
+                e,
+            ));
+        }
+    };
     let state = confirm_install(state).await?;
     tracing::info!(
         version = picket_api::release_version(),
@@ -497,6 +506,13 @@ async fn start_opened(
         .load_refs()
         .await
         .map_err(|e| failed(format!("cannot read the shared references: {e}")))?;
+    // Bind web and edge ports before spawning background tasks so a bind failure stops startup
+    // cleanly without leaving tasks holding the data directory lock, and so Services and edge_api
+    // are populated before the initial edge render and first HTTP request.
+    let web_bound = crate::web::bind_services(&state, opts.any_port)
+        .map_err(|e| failed(format!("cannot start the web ports: {e:#}")))?;
+    let edge_bound = crate::edge_api::bind(&state, opts.any_port)
+        .map_err(|e| failed(format!("cannot start the edge port: {e:#}")))?;
     crate::web::events::forward_jobs(&state);
     crate::web::events::forward_coalesced(&state);
     state.scheduler.start(shutdown.clone());
@@ -511,6 +527,9 @@ async fn start_opened(
     state
         .retention
         .register(Arc::new(crate::feeds::retention::FeedRetention::of(&state)));
+    state
+        .retention
+        .register(Arc::new(crate::alerts::AlertRetention::of(&state)));
     crate::retention::schedule(state.clone());
     crate::logs::cold_share::schedule(state.clone());
     spawn_ip_refresh(state.clone());
@@ -518,8 +537,7 @@ async fn start_opened(
     if opts.disk_watch {
         spawn_disk_watch(state.clone());
     }
-    // Trust store certificates' expiry (core.md §9): at start, after each configuration change
-    // and daily.
+    // Trust store certificates' expiry: at start, after each configuration change and daily.
     crate::config::trust::spawn_expiry_watch(state.clone());
     // `proxy_unreachable` from what core's connections through a proxy find (#66).
     crate::config::routes::spawn_reach_alerts(state.clone());
@@ -532,10 +550,6 @@ async fn start_opened(
         Ok(n) => tracing::info!(files = n, "removed blob files no row names"),
         Err(e) => tracing::warn!(error = %format!("{e:#}"), "cannot sweep blob files no row names"),
     }
-    // Bind web ports and record Services before the initial edge render so EdgeConfig.core_ui is
-    // populated in a single boot render without starting to serve HTTP requests early.
-    let web_bound = crate::web::bind_services(&state, opts.any_port)
-        .map_err(|e| failed(format!("cannot start the web ports: {e:#}")))?;
     // Before anything that may submit a build (the edges' first render queues compactions): a
     // build that commits finds core's publication in place.
     state
@@ -560,8 +574,7 @@ async fn start_opened(
     crate::dnssec::start(&state, &state.feeds.base_http_options());
 
     let web = web_bound.serve(state.clone());
-    let (edge, _) = crate::edge_api::start(state.clone(), opts.any_port)
-        .map_err(|e| failed(format!("cannot start the edge port: {e:#}")))?;
+    let (edge, _) = edge_bound.serve(state.clone());
     let info = RunInfo {
         web,
         edge,

@@ -115,6 +115,9 @@ pub struct AppState {
     /// The HTTP ports this run listens on ([`crate::web::start`]), for the service URLs the UI API
     /// gives: a saved port or bind address applies only at the next start.
     pub services: std::sync::OnceLock<crate::web::Services>,
+    /// The edge API port this run listens on ([`crate::edge_api::bind`]), reported as the
+    /// enrolment address in `GET identity`.
+    pub edge_api: std::sync::OnceLock<std::net::SocketAddr>,
     /// Whether the wall clock is synchronised (README §2 Clocks): retention waits for it.
     pub clock: Arc<crate::clock::Clock>,
     /// The data directory's lock, held for as long as this core runs, and by what may still write

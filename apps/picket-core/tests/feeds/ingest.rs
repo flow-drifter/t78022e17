@@ -3493,12 +3493,12 @@ async fn retention_keeps_what_bundle_versions_need() {
 
 /// A feed keeps the download its entries were read from and the two newest earlier ones
 /// (`retention.raw_downloads_previous`), each as a gzip file; an earlier one only while its run
-/// is inside `retention.raw_downloads` or a bundle version records it
-/// (docs/decisions/0003-feed-storage.md, Raw downloads). The runs stay, without their downloads.
+/// is inside `retention.short_term` or a bundle version records it
+/// (docs/decisions/0003-feed-storage.md, Raw downloads).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_feed_keeps_its_head_download_and_the_newest_earlier_ones() {
     use picket_core::retention::RetentionHook;
-    let c = core_with(None, Some(json!({"retention": {"raw_downloads": "1h"}}))).await;
+    let c = core_with(None, Some(json!({"retention": {"short_term": "1h"}}))).await;
     create_feed(
         &c,
         json!({"id": "k", "name": "K", "provider": "manual", "format": "plain"}),
@@ -3600,8 +3600,8 @@ async fn a_feed_keeps_its_head_download_and_the_newest_earlier_ones() {
     );
     assert_eq!(
         runs(&c, "k").await,
-        5,
-        "the runs are kept for retention.feed_runs"
+        1,
+        "expired unrecorded runs age out with short_term, keeping the head run"
     );
     // The file reads back, and the feed re-ingests from it.
     assert_eq!(get_json(&c, "/feeds/k/file").await["content"], "a5.example\n");
@@ -3612,7 +3612,7 @@ async fn a_feed_keeps_its_head_download_and_the_newest_earlier_ones() {
     )
     .await;
     wait_until("the re-ingest", || async {
-        runs(&c, "k").await == 6 && !c.state.feeds.is_busy("k")
+        runs(&c, "k").await == 2 && !c.state.feeds.is_busy("k")
     })
     .await;
     let last = newest_run(&c, "k").await;

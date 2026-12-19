@@ -44,9 +44,11 @@ import {
   State,
   Toggle,
   editMark,
+  type Dependency,
   type FactRow,
 } from "../../console/primitives";
 import { fmt, lowerLabel, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
+import { NestedCreateDialog } from "./nested-create";
 import {
   asRecord,
   asString,
@@ -353,6 +355,7 @@ function UpstreamTlsFields({
   onPatchOverrides: (patch: Record<string, unknown>) => void;
   onResetField: (key: string) => void;
 }>) {
+  const [nestedReq, setNestedReq] = useState<Dependency | null>(null);
   if (protocol !== "dot" && protocol !== "doh") return null;
   return (
     <>
@@ -405,9 +408,11 @@ function UpstreamTlsFields({
             { value: "", label: "Public roots (Mozilla)" },
             ...trustStores.map((ts) => ({ value: ts.id, label: escapeControl(ts.name || ts.id) })),
           ]}
+          create={{ page: "stores", open: setNestedReq }}
           onChange={(v) => onPatchOverrides({ trust_store: v || null })}
         />
       </InheritedField>
+      <NestedCreateDialog request={nestedReq} onClose={() => setNestedReq(null)} />
     </>
   );
 }
@@ -1278,6 +1283,7 @@ function GroupEditorFields({
   onChange: (patch: Partial<GroupDraftState>) => void;
   onPresetChange: (next: PresetRef | null) => void;
 }) {
+  const [nestedReq, setNestedReq] = useState<Dependency | null>(null);
   const activePresetIds = presetMembers.filter((m) => !draft.exclude.includes(m.slot)).map((m) => m.id);
   const combinedMembers = [...activePresetIds, ...draft.upstreams];
   const transport = groupTransport(combinedMembers, allUpstreams);
@@ -1435,10 +1441,12 @@ function GroupEditorFields({
           unavailable={(val) =>
             val && transport === "plain" ? "Proxied groups require DoT or DoH upstreams" : undefined
           }
+          create={transport === "plain" ? undefined : { page: "proxies", open: setNestedReq }}
           onChange={(v) => onChange({ proxy: v || null })}
         />
       </InheritedField>
       {fieldErrors.proxy && <span className="field-error" role="alert">{fieldErrors.proxy}</span>}
+      <NestedCreateDialog request={nestedReq} onClose={() => setNestedReq(null)} />
     </>
   );
 }

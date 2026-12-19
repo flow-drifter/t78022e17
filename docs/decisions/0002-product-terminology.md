@@ -133,8 +133,9 @@ and the check of a rule update takes every query served during it (decision reco
 Checks are processing, not logging. The chosen value says so in a sentence in view ("Lookups and
 rule updates still check its queries on core."), and its **Details** say what core gets and how long it
 keeps it: that up to about 100,000 unlogged queries per rule update are checked and the rest reported
-as not kept, that they are dropped once checked (or at the query log retention, while a late report
-could still change the check), and that copies an alert keeps as evidence stay until it is deleted.
+as not kept, that they are dropped once checked (or at `retention.short_term`, while a late report
+could still change the check), and that copies an alert keeps as evidence stay until the alert is
+deleted or expires after `retention.long_term` once resolved.
 
 | Choice | Label | Stated consequences |
 |---|---|---|
@@ -148,9 +149,10 @@ still take the answers (those the traffic alerts name; with none named, the secu
 profile attaches), and what core keeps for the checks (names, verdicts, and per name, profile and
 edge a count of answers and the first and last time). It also says that during a rule update the
 edge sends every query with the device's address, that core keeps the ones the choice doesn't only
-until the update is checked (at most for the query log retention) where nothing else reads them,
-and that an alert the check raises keeps copies of its records until the alert is deleted (decision
-record 0043). The words "Nothing from this profile reaches core", "Only blocked
+until the update is checked (at most for `retention.short_term`) where nothing else reads them,
+and that an alert the check raises keeps copies of its records until the alert is deleted or
+expires after `retention.long_term` once resolved (decision record 0043). The words "Nothing from
+this profile reaches core", "Only blocked
 queries are logged", "core stores nowhere" and "no allow-side coverage" are not used.
 
 ## 4. Lifecycle vocabulary
@@ -239,7 +241,7 @@ order of how much misreading the current name causes.
 | R3 | `ProfileDef.log: full \| blocked \| off` | `query_log: all \| blocked_and_problems \| none` | It selects which queries core keeps; `blocked` admits more than blocks. Named `query_reporting` until #21, which read as what reaches core: checks still take unlogged queries (decision record 0042). |
 | R4 | `BundleDef.action` with `warn`, `scope` | `purpose` with `block \| allow \| lookup_scope \| reference` | A reference bundle takes no action. |
 | R5 | `FeedDef.warn_on` | `safety_check_against` | Names the check and its direction. |
-| R6 | `/warninglists`, `Warninglist`, `/bundles/{id}/warnings`, `WarningView` | `/safety-findings` (by reference bundle), `SafetyFinding` | One noun for the finding; "warning" is a severity. Finding pages use `findings`, reference summaries and alert details use `open_findings`, and the retention setting is `retention.safety_findings`. |
+| R6 | `/warninglists`, `Warninglist`, `/bundles/{id}/warnings`, `WarningView` | `/safety-findings` (by reference bundle), `SafetyFinding` | One noun for the finding; "warning" is a severity. Finding pages use `findings`, reference summaries and alert details use `open_findings`, and findings now expire under `retention.long_term` (formerly `retention.safety_findings`). |
 | R7 | Alert kinds `bundle_warning`, `warninglist_hit` | `bundle_guardrail`, `safety_finding` | As R6. |
 | R8 | `ProfileDef.alert_categories`, `alert_lookup_providers` | `traffic_alerts: { feed_categories, lookup_providers }` | Says what is alerted on; the description must mention "found later" requests. |
 | R9 | `ProfileDef.bypass`, `BypassMode: off \| self` | `temporary_allows: { self_service: bool, … }` | One name with the Temporary allows page and API. |

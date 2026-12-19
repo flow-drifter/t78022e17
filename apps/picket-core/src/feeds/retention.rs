@@ -1,13 +1,13 @@
-//! Feed retention (storage.md §4), a hook of the hourly retention job (heavy lane, P3; clock
+//! Feed retention, a hook of the hourly retention job (heavy lane, P3; clock
 //! gated there), one bounded step at a time:
 //!
 //! - **Closed entries.** A feed's store keeps an entry a run closed for as long as a reader may
 //!   ask about a run at which it was live: a run a retained bundle version or a bundle's last
-//!   build records, a run a job in progress reads at, or a run inside `retention.feed_entries`.
+//!   build records, a run a job in progress reads at, or a run inside `retention.short_term`.
 //!   The oldest of those is the store's floor, and a fold drops the entries closed at or below
 //!   it ([`super::maintain`], which also merges a store's deltas). An entry carries the time
 //!   of the run that closed it, so that run's row is not needed to date it (#171).
-//! - **`feed_runs`** older than `retention.feed_runs`, keeping per feed the newest, the latest
+//! - **`feed_runs`** older than `retention.short_term`, keeping per feed the newest, the latest
 //!   applied, the latest that changed entries (`applied` or `expired`: the version browsing,
 //!   export and builds read, `compiler::spec::snapshot`), the run the provider's `last` names
 //!   (its newest download, held included) and the latest applied source run (a download, a save,
@@ -22,13 +22,12 @@
 //!   head download (the latest applied source run's, which a re-ingest and a rebuild read), the
 //!   last full replacement (needed to identify obsolete salvaged entries), the feed's newest
 //!   download, a held run's, or one of the `retention.raw_downloads_previous`
-//!   newest other downloads whose run is inside `retention.raw_downloads` or is recorded by a
+//!   newest other downloads whose run is inside `retention.short_term` or is recorded by a
 //!   retained bundle version. A deleted feed's runs name none. Then the `download` and
 //!   `manual_file` blobs go that no `feed_runs` row, no `manual_files` row, no pending import
 //!   (`feed_imports`), no feed's last check (`feed_state`) and no row of another kind naming the
 //!   same bytes names (`crate::blobs::unreferenced`).
-//! - **Resolved `policy_drops`** past the resolved-warnings window (`retention.safety_findings`; a
-//!   dropped rule is kept "like warninglist warnings", feeds.md §8).
+//! - **Resolved `policy_drops`** past the short-term window (`retention.short_term`).
 //! - **Deleted feeds:** the deletion closed the feed's store and its purge moved its runs to a
 //!   tombstone id (`feeds::purge`). The store goes, rows and files, once no bundle version
 //!   records one of its runs ([`super::maintain`]); its runs (tombstoned) once no version
@@ -77,7 +76,7 @@ impl FeedRetention {
 }
 
 /// Takes the download from the runs that no longer keep theirs (module docs): `?1` the start of
-/// `retention.raw_downloads`, `?2` the recorded run ids as a JSON array, `?3`
+/// `retention.short_term`, `?2` the recorded run ids as a JSON array, `?3`
 /// `retention.raw_downloads_previous`, `?4` the most rows of one step. A run that names the
 /// head download's bytes keeps naming them: that costs nothing.
 const RELEASE_DOWNLOADS: &str = "
@@ -175,10 +174,11 @@ impl RetentionHook for FeedRetention {
             let s = &cx.settings;
             let now = cx.clock.now();
             let cut = |d: std::time::Duration| crate::util::ts(&crate::util::window_start(now, d));
-            let runs_cut = cut(s.retention.feed_runs.as_duration());
-            let blobs_cut = cut(s.retention.raw_downloads.as_duration());
+            let short = s.retention.short_term.as_duration();
+            let runs_cut = cut(short);
+            let blobs_cut = cut(short);
             let blobs_previous = s.retention.raw_downloads_previous;
-            let drops_cut = cut(s.retention.safety_findings.as_duration());
+            let drops_cut = cut(short);
             let data_dir = self.data_dir.clone();
             let more = self
                 .db

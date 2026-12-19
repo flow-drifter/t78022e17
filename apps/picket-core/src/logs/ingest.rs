@@ -253,7 +253,7 @@ impl Ingest {
         // Before the time is read: once this is true, `now` is right.
         let synced = state.clock.synced();
         let now = state.clock.now();
-        let window = state.settings().retention.query_logs.as_duration();
+        let window = state.settings().retention.short_term.as_duration();
         let ctx = decode::Context {
             now,
             oldest: crate::util::window_start(now, window),

@@ -250,88 +250,88 @@ const RULES: &[Rule] = &[
         phase: "Expire configuration history",
         key: "rowid",
         condition: "at < ?1",
-        window: |s| s.retention.config_changes.as_duration(),
+        window: |s| s.retention.short_term.as_duration(),
     },
     Rule {
         table: "edge_events",
         phase: "Expire edge events",
         key: "rowid",
         condition: "at < ?1",
-        window: |s| s.retention.edge_events.as_duration(),
+        window: |s| s.retention.short_term.as_duration(),
     },
     Rule {
         table: "lookup_blocks",
         phase: "Expire lookup provider blocks",
         key: "rowid",
         condition: "obtained_at < ?1",
-        window: |s| s.retention.lookup_blocks.as_duration(),
+        window: |s| s.retention.short_term.as_duration(),
     },
     Rule {
         table: "dnssec_results",
         phase: "Expire DNSSEC results",
         key: "rowid",
         condition: "at < ?1",
-        window: |s| s.retention.dnssec_results.as_duration(),
+        window: |s| s.retention.short_term.as_duration(),
     },
-    // Temporary-allow history (storage.md §4): an allow is over when the edge's log shows it
-    // ended, when the edge acknowledged a revoke list holding it (an allow core never heard of
-    // too), or past its reported expiry; the window runs from then. With none of these, its
-    // last news counts. An allow still on the revoke list stays whatever its expiry (api.md §4:
-    // the extension can extend it while core can't see it).
+    // Temporary-allow history: an allow is over when the edge's log shows it ended, when the edge
+    // acknowledged a revoke list holding it (an allow core never heard of too), or past its
+    // reported expiry; the window runs from then. With none of these, its last news counts. An
+    // allow still on the revoke list stays whatever its expiry (the extension can extend it while
+    // core can't see it).
     Rule {
         table: "temp_allows",
         phase: "Expire temporary allow history",
         key: "(edge_id, allow_id)",
         condition: "NOT (revoke_requested_at IS NOT NULL AND revoke_acked_at IS NULL AND ended_at IS NULL)
             AND coalesce(ended_at, revoke_acked_at, expires_at, updated_at, created_at, revoke_requested_at) < ?1",
-        window: |s| s.retention.temp_allows.as_duration(),
+        window: |s| s.retention.short_term.as_duration(),
     },
-    // Grants of temporary allows (A-26): kept as temporary-allow history is, from the grant's
-    // expiry (a grant still waiting is never past it while it is listed).
+    // Grants of temporary allows: kept as temporary-allow history is, from the grant's expiry
+    // (a grant still waiting is never past it while it is listed; grant lifetimes stay separate).
     Rule {
         table: "edge_grants",
         phase: "Expire temporary allow grants",
         key: "(edge_id, grant_id)",
         condition: "expires_at < ?1",
-        window: |s| s.retention.temp_allows.as_duration(),
+        window: |s| s.retention.short_term.as_duration(),
     },
-    // Hours of records clamped from a later hour (core.md §6), kept as long as that hour's
-    // partition, which goes once the whole hour is past the query-log window
-    // (`logs::LogRetention`): a retry in between still finds its hour.
+    // Hours of records clamped from a later hour, kept as long as that hour's partition, which
+    // goes once the whole hour is past the short-term window (`logs::LogRetention`): a retry in
+    // between still finds its hour.
     Rule {
         table: "log_clamped",
         phase: "Expire clamped log hours",
         key: "(edge_id, boot, lo)",
         condition: "hour < ?1",
-        window: |s| s.retention.query_logs.as_duration() + Duration::from_secs(3600),
+        window: |s| s.retention.short_term.as_duration() + Duration::from_secs(3600),
     },
     Rule {
         table: "warnings",
         phase: "Expire resolved list findings",
         key: "rowid",
         condition: "status = 'resolved' AND last_seen < ?1",
-        window: |s| s.retention.safety_findings.as_duration(),
+        window: |s| s.retention.short_term.as_duration(),
     },
     Rule {
         table: "feed_provider_checks",
         phase: "Expire feed provider checks",
         key: "rowid",
         condition: "t < ?1",
-        window: |s| s.retention.feed_checks.as_duration(),
+        window: |s| s.retention.long_term.as_duration(),
     },
     Rule {
         table: "feed_checks",
         phase: "Expire feed checks",
         key: "rowid",
         condition: "t < ?1",
-        window: |s| s.retention.feed_checks.as_duration(),
+        window: |s| s.retention.long_term.as_duration(),
     },
     Rule {
         table: "feed_changes",
         phase: "Expire feed changes",
         key: "rowid",
         condition: "t_seen < ?1",
-        window: |s| s.retention.feed_checks.as_duration(),
+        window: |s| s.retention.long_term.as_duration(),
     },
     Rule {
         table: "crosscheck_seen",
@@ -440,7 +440,7 @@ const RULES: &[Rule] = &[
 /// so a query up to an hour older can still be opened), but at least as long as an alert's device
 /// context may still be filled from the evidence at its record's time.
 pub(crate) fn unifi_window(s: &crate::settings::Settings) -> Duration {
-    (s.retention.query_logs.as_duration() + Duration::from_secs(3600)).max(Duration::from_millis(
+    (s.retention.short_term.as_duration() + Duration::from_secs(3600)).max(Duration::from_millis(
         crate::unifi::topology::ENRICH_MS.unsigned_abs(),
     ))
 }
@@ -629,6 +629,7 @@ fn hook_phase(name: &str) -> &'static str {
         "verdict_sets" => "Remove old verdict set versions",
         "bundle_key_hits" => "Expire bundle key hits",
         "bundles" => "Remove old bundle versions",
+        "alerts" => "Expire resolved alerts",
         _ => "Expire stored data",
     }
 }
@@ -991,12 +992,12 @@ mod tests {
     #[test]
     fn topology_window_covers_alert_enrichment() {
         let mut s = crate::settings::Settings::default();
-        s.retention.query_logs = picket_api::DurationStr::hours(1);
+        s.retention.short_term = picket_api::DurationStr::hours(1);
         assert_eq!(
             unifi_window(&s),
             Duration::from_millis(crate::unifi::topology::ENRICH_MS.unsigned_abs())
         );
-        s.retention.query_logs = picket_api::DurationStr::hours(72);
+        s.retention.short_term = picket_api::DurationStr::hours(72);
         assert_eq!(unifi_window(&s), Duration::from_secs(73 * 3600));
     }
 

@@ -1044,7 +1044,7 @@ async fn start_run(
     let window = cx
         .settings()
         .retention
-        .query_logs
+        .short_term
         .as_duration()
         .min(std::time::Duration::from_secs(72 * 3600));
     let from = crate::util::window_start(now, window);

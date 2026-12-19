@@ -96,8 +96,9 @@ it only for the check.
 - **Help.** The field's help ends: "Checks always receive what they need, including every query
   during a rule update (of those the log doesn't keep, about 100,000 per update; the check reports
   the rest as not kept). Anything the log doesn't keep is dropped once checked; while a late report
-  about the update could still change its check, it stays until the query log retention. Copies an
-  alert keeps as evidence stay until the alert is deleted." The alert kinds say the replay checks
+  about the update could still change its check, it stays until `retention.short_term`. Copies an
+  alert keeps as evidence stay until the alert is deleted or expires after `retention.long_term`
+  once resolved." The alert kinds say the replay checks
   about 100,000 of a window's queries the log doesn't keep, and counts the rest as not kept. The
   `blocked_and_problems` and `none` choices say what crosses during an update (below).
 
@@ -113,12 +114,13 @@ What the operator is told, in the choices' help (decision record 0002):
   them in alert evidence copies if replay raises `transition_false_allow` or
   `transition_false_block` (below)—never in the query log or external requests. See
   [what external services can receive](0042-checks-without-query-records.md#internal-processing-and-external-privacy).
-- **Retention.** Held until the window is checked, at most for `query_logs` retention (a window with
+- **Retention.** Held until the window is checked, at most for `retention.short_term` (a window with
   false blocks keeps its blocked records that long, for a late mixed-state reclassification), where
   nothing else reads them. The keys (edge, boot, seq) stay with their partition.
 - **Evidence.** A `transition_false_allow` or `transition_false_block` alert copies the records it
   concerns as evidence (`logs/evidence.rs`), transition-only ones included; the copies outlive the
-  rows until the alert is deleted. There is still no standing evidence rule.
+  rows until the alert is deleted or expires after `retention.long_term` once resolved. There is
+  still no standing evidence rule.
 - **Traffic.** One more query record per query the log doesn't keep (with its answer, beside any
   `check` record), only while an attempt's snapshot serves: during an update under `none`, about
   what `all` sends.

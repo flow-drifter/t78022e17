@@ -187,9 +187,12 @@ pub struct Schema {
 /// Version 71: typed `edge_status` columns for Guard health, edge version, DNS endpoints and
 /// unverified NAT repair flags (#997), `unifi_nat_rules.target` ownership evidence (#997),
 /// `edge_grants.alert_id` (#998), and `temp_allows_edge_ended` index (#998).
+/// Version 72: `alerts.resolved_at` timestamps alert resolution for long-term retention (#996);
+/// `secrets.display_name` stores an optional human-readable label for local secrets separate
+/// from the `${secret:name}` reference key (#996).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 71,
+    version: 72,
     sql: CORE_SQL,
 };
 
@@ -818,10 +821,13 @@ CREATE TABLE lookup_providers (
 ) STRICT;
 
 -- value_enc: AES-256-GCM-SIV when secrets.key exists, else the plain value with a marker
--- byte (config::secrets). revision: a new random id each time the value is set, so a party can
--- say which version of a secret it holds without the value (#169); updated_at: when it was set.
+-- byte (config::secrets). display_name: optional label shown in the UI while `${secret:name}`
+-- references keep using `name`. revision: a new random id each time the value is set, so a party
+-- can say which version of a secret it holds without the value (#169); updated_at: when the value
+-- was last set.
 CREATE TABLE secrets (
     name TEXT PRIMARY KEY,
+    display_name TEXT,
     value_enc BLOB NOT NULL,
     revision TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -1475,11 +1481,15 @@ CREATE TABLE alerts (
     history_dropped INTEGER NOT NULL DEFAULT 0,
     -- 1 while an alert resolved by hand may be reopened: cleared by a raise, and by core once
     -- the cause is gone.
-    resolved_by_hand INTEGER NOT NULL DEFAULT 0
+    resolved_by_hand INTEGER NOT NULL DEFAULT 0,
+    -- RFC 3339 instant when the alert moved to `resolved`; NULL while open or reopened.
+    -- Long-term retention ages resolved alerts from this instant.
+    resolved_at TEXT
 ) STRICT;
 CREATE INDEX alerts_state ON alerts(state, last_seen);
 CREATE INDEX alerts_kind ON alerts(kind, last_seen);
 CREATE INDEX alerts_last_seen ON alerts(last_seen);
+CREATE INDEX alerts_resolved ON alerts(state, resolved_at);
 
 CREATE TABLE alert_history (
     id INTEGER PRIMARY KEY,

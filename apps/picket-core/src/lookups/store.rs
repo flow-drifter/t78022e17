@@ -19,7 +19,7 @@
 //!   head's `published_seq` ([`super::verdict_sets`]). Retention deleting the rows with the
 //!   newest numbers never makes a later write reuse a published number.
 //! - **Blocks:** every Block of the current generation is also kept, with that generation, in
-//!   `lookup_blocks` for the retention window (a TTL of 0 or a later Clean doesn't hide it from
+//!   `lookup_blocks` for `retention.short_term` (a TTL of 0 or a later Clean doesn't hide it from
 //!   `category_answered`); one already seen (same provider, name and `obtained_at`, such as an
 //!   edge's cache hit) is ignored, so it is checked only once. A generation change deletes the
 //!   provider's Blocks with its verdicts.
@@ -222,7 +222,7 @@ pub fn discard_generation(tx: &Transaction<'_>, provider: &str) -> rusqlite::Res
 #[derive(Clone, Copy, Debug)]
 pub struct RecordClock {
     pub now: Timestamp,
-    /// Blocks obtained before this (older than the `lookup_blocks` window) aren't kept; `None`
+    /// Blocks obtained before this (older than `retention.short_term`) aren't kept; `None`
     /// while the clock isn't synchronised (every Block is kept).
     pub block_cutoff: Option<Timestamp>,
     /// The clock is synchronised: a verdict already expired when it arrives leaves a tombstone.

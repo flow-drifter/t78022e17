@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { Plus, Trash2, X } from "lucide-react";
 import type {
   BundleDef,
@@ -21,8 +22,11 @@ import {
   SettingInput,
   Toggle,
   editMark,
+  type Dependency,
 } from "../../console/primitives";
 import { asRecord, asString, generateRuleUuidHex, omitKey } from "./helpers";
+import { NestedCreateDialog } from "./nested-create";
+import { secretDisplayName } from "./references";
 
 export interface LookupPresetRef {
   id: string;
@@ -532,6 +536,7 @@ function HttpConfigEditor({
   const proxy = asString(readEffectiveValue(draft.stored, effective, ["proxy"]));
   const dnsGroup = asString(readEffectiveValue(draft.stored, effective, ["dns_group"]));
   const urlError = fieldErrors["config.url"] ?? fieldErrors.url;
+  const [nestedReq, setNestedReq] = useState<Dependency | null>(null);
 
   return (
     <Section title="HTTP JSON request">
@@ -597,22 +602,21 @@ function HttpConfigEditor({
           >
             <Plus size={14} /> Add header
           </button>
-          {secrets.length > 0 && (
-            <Choice
-              small
-              label="Insert secret header"
-              inherited="Insert secret reference…"
-              value=""
-              options={secrets.map((s) => ({ value: s.name, label: escapeControl(s.name) }))}
-              onChange={(secretName) => {
-                if (!secretName) return;
-                onHeadersChange([
-                  ...headers,
-                  { id: generateRuleUuidHex(), key: "Authorization", value: `Bearer \${secret:${secretName}}` },
-                ]);
-              }}
-            />
-          )}
+          <Choice
+            small
+            label="Insert secret header"
+            inherited="Insert secret reference…"
+            value=""
+            options={secrets.map((s) => ({ value: s.name, label: escapeControl(secretDisplayName(s)) }))}
+            create={{ page: "secrets", open: setNestedReq }}
+            onChange={(secretName) => {
+              if (!secretName) return;
+              onHeadersChange([
+                ...headers,
+                { id: generateRuleUuidHex(), key: "Authorization", value: `Bearer \${secret:${secretName}}` },
+              ]);
+            }}
+          />
         </div>
       </div>
 
@@ -667,6 +671,7 @@ function HttpConfigEditor({
             { value: "", label: "Direct (no proxy)" },
             ...proxies.map((p) => ({ value: p.id, label: escapeControl(p.name || p.id) })),
           ]}
+          create={{ page: "proxies", open: setNestedReq }}
           onChange={(v) => onSetStored(["proxy"], v || null)}
         />
       </InheritedField>
@@ -699,9 +704,11 @@ function HttpConfigEditor({
             { value: "", label: "Public roots (Mozilla)" },
             ...trustStores.map((ts) => ({ value: ts.id, label: escapeControl(ts.name || ts.id) })),
           ]}
+          create={{ page: "stores", open: setNestedReq }}
           onChange={(v) => onTrustStoreChange(v || null)}
         />
       </div>
+      <NestedCreateDialog request={nestedReq} onClose={() => setNestedReq(null)} />
     </Section>
   );
 }

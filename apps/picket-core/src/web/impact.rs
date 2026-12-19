@@ -28,10 +28,18 @@ pub async fn references(
     ApiQuery(q): ApiQuery<ReferencesQuery>,
 ) -> ApiResult<Json<References>> {
     let m = s.config.model().await?;
-    if !refs::exists(&m, q.kind, &q.id) {
+    let controllers =
+        s.db.read(|c| crate::unifi::store::controllers(c).map_err(crate::error::CoreError::from))
+            .await?;
+    let secrets = s.config.secret_sources().list().await?;
+    let r = refs::of_with(&m, &controllers, &secrets, q.kind, &q.id);
+    let known = refs::exists(&m, q.kind, &q.id)
+        || (q.kind == EntityKind::Secret
+            && (secrets.iter().any(|e| e.name == q.id) || !r.used_by.is_empty()));
+    if !known {
         return Err(ApiError::not_found(format!("no {} {:?}", q.kind.as_str(), q.id)));
     }
-    Ok(Json(refs::of(&m, q.kind, &q.id)))
+    Ok(Json(r))
 }
 
 /// `create`, `put` or `delete`.

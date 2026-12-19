@@ -444,7 +444,7 @@ override nobody made, and an admin who explicitly set the default value was show
 - **Managed:** `id`, `name`, `key`, `created_at` and `platform` itself; what names this host's own
   interfaces and networks (`firewall.interfaces`, `firewall.always_reachable`,
   `firewall.exempt_sources`, and `unifi`, whose port-53 redirect names interfaces); and
-  `logging.retention_h`, which always follows core's `retention.query_logs`: a read of the edge and
+  `logging.retention_h`, which always follows core's `retention.short_term`: a read of the edge and
   its resolved view show what the renderer sends (48 h for a 48-hour retention), whatever a body
   says.
 - **Inherited:** `auto_update`, `bundle_budget_mib`, `overlay_budget_mib`, `verdict_budget_mib`,

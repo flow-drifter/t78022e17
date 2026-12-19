@@ -158,8 +158,8 @@ function system(s: DemoState): SystemState {
 
 /** Core's log retention for every edge, from the demo's settings as they are now (edges/render.rs `log_retention_h`). */
 export function demoRetentionH(s: DemoState): number {
-  const retention = system(s).settings.retention as { query_logs?: string } | undefined;
-  return edgeRetentionH(retention?.query_logs);
+  const retention = system(s).settings.retention as { short_term?: string } | undefined;
+  return edgeRetentionH(retention?.short_term);
 }
 
 /**

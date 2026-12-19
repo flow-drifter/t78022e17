@@ -563,7 +563,7 @@ fn profiles_and_edges_keep_their_intent_as_core_reads_it() {
     crate::config::store::apply_settings(
         &tx,
         jiff::Timestamp::now(),
-        &json!({"retention": {"query_logs": "2d"}}),
+        &json!({"retention": {"short_term": "2d"}}),
         &Actor::cli(),
         false,
     )

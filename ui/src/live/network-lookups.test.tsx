@@ -247,7 +247,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
           settings: {
             dnssec: { audit: { enabled: true }, group: "g-cf", dedupe_window: "24h", max_per_minute: 120 },
             crosscheck: { enabled: true, group: "g-cf" },
-            retention: { dnssec_results: "1w" },
+            retention: { short_term: "1w" },
           },
           lanca: { zones: [], fingerprint: "SHA256:test", clock_synced: true, listeners: [] },
         }),
@@ -266,7 +266,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
             settings: {
               dnssec: { audit: { enabled: true }, group: "g-cf", dedupe_window: "12h", max_per_minute: 120 },
               crosscheck: { enabled: true, group: "g-cf" },
-              retention: { dnssec_results: "30d" },
+              retention: { short_term: "30d" },
             },
             lanca: { zones: [], fingerprint: "SHA256:test", clock_synced: true, listeners: [] },
           };
@@ -363,13 +363,13 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     expect(screen.getByText("Both use operator cloudflare")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /Open alert/i })).toHaveAttribute("href", "/alerts/88");
     expect(screen.getByText("signed.example")).toBeInTheDocument();
-    expect(screen.getByLabelText<HTMLInputElement>("DNSSEC history retention").value).toBe("7d");
+    expect(screen.getByLabelText<HTMLInputElement>("Short-term storage").value).toBe("7d");
 
     // Unrelated DNSSEC edit still saves cleanly while crosscheck is paused.
     const repeatInput = screen.getByLabelText("Audit repeat interval");
     fireEvent.change(repeatInput, { target: { value: "12h" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
-    expect(await screen.findByText("Settings saved")).toBeInTheDocument();
+    expect(await screen.findByText("Changes saved")).toBeInTheDocument();
     expect(putBody).toEqual({ dnssec: { dedupe_window: "12h" } });
   });
 

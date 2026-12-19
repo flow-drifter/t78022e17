@@ -98,7 +98,7 @@ pub async fn list(
     ApiQuery(q): ApiQuery<QueueQuery>,
 ) -> ApiResult<Json<Vec<QueueRow>>> {
     let now = s.clock.now();
-    let retention = crate::util::sat_i64(s.settings().retention.metrics.as_secs());
+    let retention = crate::util::sat_i64(s.settings().retention.short_term.as_secs());
     let range = q.bounds(now, retention)?;
     let mut drops = DropWindow::read(&s, range).await;
     let mut rows = Vec::with_capacity(registry::ALL.len());
@@ -119,7 +119,7 @@ pub async fn detail(
         .find(|item| item.id() == id)
         .ok_or_else(|| ApiError::not_found("unknown queue"))?;
     let now = s.clock.now();
-    let retention = crate::util::sat_i64(s.settings().retention.metrics.as_secs());
+    let retention = crate::util::sat_i64(s.settings().retention.short_term.as_secs());
     let range = q.bounds(now, retention)?;
     let mut drops = DropWindow::read(&s, range).await;
     let counts = read_counts(&s, queue).await;

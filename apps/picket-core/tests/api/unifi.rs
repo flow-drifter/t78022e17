@@ -3719,7 +3719,7 @@ async fn assignment_pruning_uses_unifi_window_at_both_retention_boundaries() {
         let now = Timestamp::from_second(1_796_500_000).unwrap();
         let time = picket_core::clock::ManualTime::starting_at(now);
         let c = common::start_core_at(
-            Some(json!({"web": {"tls": "off"}, "retention": {"query_logs": query_logs}})),
+            Some(json!({"web": {"tls": "off"}, "retention": {"short_term": query_logs}})),
             &time,
         )
         .await;

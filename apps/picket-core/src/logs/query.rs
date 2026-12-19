@@ -2376,7 +2376,7 @@ pub struct TrialResults {
     pub limits: Vec<String>,
     /// When the bundle last joined the profile's trial bundles, from the change journal (A-19):
     /// records from before were checked only if core had not checked them yet. Null when the
-    /// journal doesn't say: it keeps `retention.config_changes` (72 h by default), so a trial
+    /// journal doesn't say: it keeps `retention.short_term` (72 h by default), so a trial
     /// that began before that has none.
     pub observing_since: Option<String>,
     /// The range read (A-1). Filled by the API.

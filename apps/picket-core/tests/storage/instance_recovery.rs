@@ -1545,3 +1545,141 @@ async fn proxies_and_route_choices_survive_a_recovery() {
     );
     assert_eq!(relay.auths().last(), Some(&basic("core", "pw-1")));
 }
+
+/// Real backup and offline recovery preserve secret display names, alert `resolved_at`
+/// timestamps, shared short-term / long-term retention settings, and LAN CA identity.
+#[tokio::test(flavor = "multi_thread")]
+async fn backup_and_restore_preserves_secret_display_names_alert_resolved_at_and_retention() {
+    let srv = server().await;
+    let c = core_with(&srv).await;
+    c.state.clock.pin(true);
+
+    let send = |core: &Core, method: Method, path: &str, body: Value| {
+        let req = ui(core, method, path).json(&body);
+        async move {
+            let r = req.send().await.unwrap();
+            let st = r.status();
+            let v: Value = r.json().await.unwrap_or(Value::Null);
+            (st, v)
+        }
+    };
+
+    let (st, _) = send(
+        &c,
+        Method::PUT,
+        "/settings",
+        json!({"retention": {"short_term": "48h", "long_term": "30d"}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, secret) = send(
+        &c,
+        Method::PUT,
+        "/secrets/api_tok",
+        json!({"value": "original-secret-value", "display_name": "Primary API Token"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{secret}");
+    assert_eq!(secret["display_name"], json!("Primary API Token"));
+
+    let raised = c
+        .state
+        .alerts
+        .raise(picket_core::alerts::RaiseSpec::new(
+            "feed_held",
+            picket_core::alerts::Severity::Warning,
+            "recover-alert-1",
+            "Resolved before backup",
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    let resolved = c
+        .state
+        .alerts
+        .resolve(&raised.dedupe_key, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let resolved_at = resolved.resolved_at.expect("resolved_at recorded");
+    let ca_fp = c.state.lanca.load().fingerprint();
+
+    // Download a real backup archive.
+    let bytes = backup_bytes(&c).await;
+
+    // Mutate settings, secret display name & value, and delete the alert after the backup.
+    let (st, _) = send(
+        &c,
+        Method::PUT,
+        "/settings",
+        json!({"retention": {"short_term": "24h", "long_term": "14d"}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = send(
+        &c,
+        Method::PUT,
+        "/secrets/api_tok",
+        json!({"value": "mutated-value", "display_name": "Mutated Name"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    c.state.alerts.delete(vec![resolved.id]).await.unwrap();
+
+    // Recover offline and restart.
+    let restored = recover_and_restart(c, &bytes, &srv).await;
+
+    let settings: Value = ui(&restored, Method::GET, "/settings")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(settings["settings"]["retention"]["short_term"], json!("2d"));
+    assert_eq!(settings["settings"]["retention"]["long_term"], json!("30d"));
+    assert_eq!(settings["lanca"]["fingerprint"], json!(ca_fp));
+
+    let secrets: Value = ui(&restored, Method::GET, "/secrets")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let item = secrets["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "api_tok")
+        .expect("secret restored");
+    assert_eq!(item["display_name"], json!("Primary API Token"));
+    let decrypted = restored
+        .state
+        .config
+        .secret_values(vec!["api_tok".into()])
+        .await
+        .unwrap();
+    assert_eq!(
+        decrypted.get("api_tok").map(String::as_str),
+        Some("original-secret-value")
+    );
+
+    let restored_alert = restored
+        .state
+        .alerts
+        .get_by_key("recover-alert-1")
+        .await
+        .unwrap()
+        .expect("resolved alert restored");
+    assert_eq!(restored_alert.resolved_at.as_deref(), Some(resolved_at.as_str()));
+
+    let rec = recovery_view(&restored).await;
+    let recent = rec["recent"].as_array().unwrap();
+    assert!(
+        recent
+            .first()
+            .is_some_and(|op| op["phase"] == "completed" && op["source"] == "cli"),
+        "recovery history records the restore: {rec}"
+    );
+}

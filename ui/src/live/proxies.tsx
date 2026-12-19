@@ -1,623 +1,90 @@
-import { useMemo, useState, type SyntheticEvent } from "react";
-import { Dialog } from "@base-ui/react/dialog";
-import { FlaskConical, Globe, Plus, Radar, Waypoints, X } from "lucide-react";
-import { errorMessage } from "@/api/errors";
-import { useSecrets } from "@/api/queries/core";
+import { useMemo, useState } from "react";
+import { FlaskConical, Network, Plus, X } from "lucide-react";
+import { StaleEntity, errorMessage } from "@/api/errors";
+import { useOpenAlerts } from "@/api/queries/alerts";
+import { useReferences, useSecrets } from "@/api/queries/core";
 import { useEdges } from "@/api/queries/edges";
 import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entities";
 import { useTestProxy } from "@/api/queries/network";
-import type {
-  EdgeView,
-  ProxyDef,
-  ProxyTestResult,
-  SecretView,
-  TrustStoreDef,
-} from "@/api/types";
+import type { Alert, ProxyAuth, ProxyDef, ProxyTestResult, ReachableFrom } from "@/api/types";
+import { PROTOCOLS, isProtocol, protocolLabel } from "@/features/proxies/proxy-endpoint";
+import { isSlug, slugFromName } from "@/lib/ids";
+import { isIpAddress } from "@/lib/ip";
+import { pemProblem } from "@/lib/pem";
+import { secretNameOf, secretReference } from "@/lib/secret-refs";
 import { escapeControl } from "@/lib/text";
 import {
-  Action,
   Choice,
   FactList,
   Identity,
   InlineEdit,
-  LinkRow,
   ListSearch,
   Note,
   Panels,
   QuickActions,
   Section,
+  SettingLabel,
   State,
   Toggle,
-  type FactRow,
+  editMark,
+  type Dependency,
 } from "../../console/primitives";
-import { lowerLabel, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
-import {
-  asRecord,
-  asString,
-  liveListCount,
-  probeLabel,
-  probeTone,
-  protocolLabel,
-  proxyReachSummary,
-  shouldSelectLiveRow,
-  slugify,
-} from "./helpers";
+import { CREATE_ID, type Go, type LinkProps, type SelectTab } from "../../console/routes";
+import { probeLabel, probeTone } from "./helpers";
+import { NestedCreateDialog } from "./nested-create";
 import { useLiveSession } from "./provider";
+import {
+  EntityConflictBanner,
+  LiveDeleteSection,
+  LiveReferences,
+  ResourceAlertsSection,
+  alertDetailString,
+  buildSecretOptions,
+  buildStoreOptions,
+  liveCountText,
+  shouldSelectLiveRow,
+} from "./references";
 import { mapWriteError } from "./write-feedback";
 
-type ProxyProtocolValue = "socks5" | "http" | "https" | "mtls_tunnel";
-type AuthMode = "none" | "plain_user" | "secret_user" | "client_cert";
 type EdgeReachMode = "none" | "all" | "selected";
+type UserAuthMode = "none" | "plain" | "secret";
 
-interface ProxyDraft {
-  name: string;
-  protocol: ProxyProtocolValue;
-  address: string;
-  tls_server_name: string;
-  trust_store: string;
-  authMode: AuthMode;
-  username: string;
-  username_secret: string;
-  password_secret: string;
-  client_certificate: string;
-  client_key_secret: string;
-  coreReachable: boolean;
-  edgeMode: EdgeReachMode;
-  selectedEdges: string[];
+function edgeReachModeOf(rf?: ReachableFrom): EdgeReachMode {
+  if (!rf?.edges) return "none";
+  if (rf.edges === "all") return "all";
+  return rf.edges.length > 0 ? "selected" : "none";
 }
 
-function stripSecretRef(raw: string): string {
-  const m = /^\$\{secret:([a-z0-9][a-z0-9_-]{0,63})\}$/.exec(raw.trim());
-  return m?.[1] ?? raw.trim();
+function edgeReachLabel(rf?: ReachableFrom): string {
+  const mode = edgeReachModeOf(rf);
+  if (mode === "all") return "All gateways";
+  if (mode === "none") return "No gateways";
+  const count = Array.isArray(rf?.edges) ? rf.edges.length : 0;
+  return `${count} ${count === 1 ? "gateway" : "gateways"}`;
 }
 
-function toSecretRef(name: string): string {
-  const clean = stripSecretRef(name);
-  return clean ? `\${secret:${clean}}` : "";
+function alertsForProxy(alerts: readonly Alert[], proxyId: string): Alert[] {
+  return alerts.filter((a) => {
+    if (a.kind === "proxy_unreachable") {
+      const detailProxy = alertDetailString(a, "proxy");
+      return detailProxy !== undefined ? detailProxy === proxyId : a.dedupe_key === `proxy_unreachable:${proxyId}`;
+    }
+    if (a.kind === "edge_proxy_unreachable") {
+      const detailKey = alertDetailString(a, "key");
+      return detailKey !== undefined ? detailKey === proxyId : a.dedupe_key.endsWith(`:${proxyId}`);
+    }
+    return false;
+  });
 }
 
-function proxyToDraft(proxy: ProxyDef): ProxyDraft {
-  const auth = asRecord(proxy.authentication);
-  let authMode: AuthMode = "none";
-  if (typeof auth.client_certificate === "string" || typeof auth.client_key_secret === "string") {
-    authMode = "client_cert";
-  } else if (typeof auth.username_secret === "string") {
-    authMode = "secret_user";
-  } else if (typeof auth.username === "string" || typeof auth.password_secret === "string") {
-    authMode = "plain_user";
-  }
-  const edgeSet = proxy.reachable_from?.edges;
-  let edgeMode: EdgeReachMode = "none";
-  let selectedEdges: string[] = [];
-  if (edgeSet === "all") {
-    edgeMode = "all";
-  } else if (Array.isArray(edgeSet) && edgeSet.length > 0) {
-    edgeMode = "selected";
-    selectedEdges = edgeSet;
-  }
-  return {
-    name: proxy.name || proxy.id,
-    protocol: proxy.protocol ?? "socks5",
-    address: proxy.address,
-    tls_server_name: proxy.tls_server_name ?? "",
-    trust_store: proxy.trust_store ?? "",
-    authMode,
-    username: asString(auth.username),
-    username_secret: stripSecretRef(asString(auth.username_secret)),
-    password_secret: stripSecretRef(asString(auth.password_secret)),
-    client_certificate: asString(auth.client_certificate),
-    client_key_secret: stripSecretRef(asString(auth.client_key_secret)),
-    coreReachable: proxy.reachable_from?.core !== false,
-    edgeMode,
-    selectedEdges,
-  };
-}
-
-function emptyProxyDraft(): ProxyDraft {
-  return {
-    name: "",
-    protocol: "socks5",
-    address: "",
-    tls_server_name: "",
-    trust_store: "",
-    authMode: "none",
-    username: "",
-    username_secret: "",
-    password_secret: "",
-    client_certificate: "",
-    client_key_secret: "",
-    coreReachable: true,
-    edgeMode: "none",
-    selectedEdges: [],
-  };
-}
-
-function buildProxyAuth(draft: ProxyDraft): Record<string, unknown> | null {
-  if (draft.authMode === "plain_user") {
-    return { username: draft.username.trim(), password_secret: toSecretRef(draft.password_secret) };
-  }
-  if (draft.authMode === "secret_user") {
-    return {
-      username_secret: toSecretRef(draft.username_secret),
-      password_secret: toSecretRef(draft.password_secret),
-    };
-  }
-  if (draft.authMode === "client_cert") {
-    return {
-      client_certificate: draft.client_certificate.trim(),
-      client_key_secret: toSecretRef(draft.client_key_secret),
-    };
+function validateProxyEndpoint(raw: string): string | null {
+  const m = /^(?:\[([:\da-fA-F.]+)\]|([\d.]+)):(\d{1,5})$/.exec(raw.trim());
+  const ip = m?.[1] ?? m?.[2] ?? "";
+  const port = Number(m?.[3] ?? 0);
+  if (!m || !isIpAddress(ip) || (m[1] && !m[1].includes(":")) || port < 1 || port > 65535) {
+    return "Enter an IP address and port, e.g. 192.0.2.10:443 or [2001:db8::1]:443.";
   }
   return null;
-}
-
-function buildProxyPayload(id: string, draft: ProxyDraft): ProxyDef {
-  const isTls = draft.protocol === "https" || draft.protocol === "mtls_tunnel";
-  let edges: "all" | string[] = [];
-  if (draft.edgeMode === "all") edges = "all";
-  else if (draft.edgeMode === "selected") edges = draft.selectedEdges;
-  const auth = buildProxyAuth(draft);
-  const body: Record<string, unknown> = {
-    id,
-    name: draft.name.trim(),
-    protocol: draft.protocol,
-    address: draft.address.trim(),
-    reachable_from: { core: draft.coreReachable, edges },
-  };
-  if (isTls && draft.tls_server_name.trim()) body.tls_server_name = draft.tls_server_name.trim();
-  if (isTls && draft.trust_store) body.trust_store = draft.trust_store;
-  if (auth) body.authentication = auth;
-  return body as unknown as ProxyDef;
-}
-
-function authSummary(proxy: ProxyDef): string {
-  const auth = asRecord(proxy.authentication);
-  if (typeof auth.client_key_secret === "string") return `Client certificate (${escapeControl(auth.client_key_secret)})`;
-  if (typeof auth.username_secret === "string") return `Secret credentials (${escapeControl(auth.username_secret)})`;
-  if (typeof auth.username === "string") return `Username ${escapeControl(auth.username)} (password secret)`;
-  return "None";
-}
-
-function ProxyFormFields({
-  draft,
-  edges,
-  secrets,
-  trustStores,
-  fieldErrors,
-  onChange,
-}: {
-  draft: ProxyDraft;
-  edges: EdgeView[];
-  secrets: SecretView[];
-  trustStores: TrustStoreDef[];
-  fieldErrors: Record<string, string>;
-  onChange: (patch: Partial<ProxyDraft>) => void;
-}) {
-  const isTls = draft.protocol === "https" || draft.protocol === "mtls_tunnel";
-  const secretOptions = [
-    { value: "", label: "Select a secret…" },
-    ...secrets.map((s) => ({
-      value: s.name,
-      label: s.has_value ? escapeControl(s.name) : `${escapeControl(s.name)} (empty)`,
-    })),
-  ];
-
-  function toggleEdge(edgeId: string, checked: boolean) {
-    const next = checked
-      ? [...new Set([...draft.selectedEdges, edgeId])]
-      : draft.selectedEdges.filter((id) => id !== edgeId);
-    onChange({ selectedEdges: next });
-  }
-
-  return (
-    <>
-      <div className="field">
-        <span>Protocol</span>
-        <Choice
-          label="Protocol"
-          value={draft.protocol}
-          options={[
-            { value: "socks5", label: "SOCKS5" },
-            { value: "http", label: "HTTP CONNECT" },
-            { value: "https", label: "HTTPS CONNECT" },
-            { value: "mtls_tunnel", label: "mTLS tunnel" },
-          ]}
-          onChange={(v) => {
-            const proto = v as ProxyProtocolValue;
-            let nextAuth: AuthMode = draft.authMode;
-            if (proto === "mtls_tunnel") nextAuth = "client_cert";
-            else if (draft.authMode === "client_cert") nextAuth = "none";
-            onChange({ protocol: proto, authMode: nextAuth });
-          }}
-        />
-      </div>
-
-      <div className="field">
-        <label htmlFor="proxy-address">Numeric IP and port</label>
-        <input
-          id="proxy-address"
-          aria-label="Numeric IP and port"
-          required
-          placeholder="192.0.2.10:1080 or [2001:db8::10]:1080"
-          value={draft.address}
-          onChange={(e) => onChange({ address: e.target.value })}
-        />
-        {fieldErrors.address && <span className="field-error" role="alert">{fieldErrors.address}</span>}
-      </div>
-
-      {isTls && (
-        <>
-          <div className="field">
-            <label htmlFor="proxy-sni">TLS server name (SNI)</label>
-            <input
-              id="proxy-sni"
-              aria-label="TLS server name"
-              placeholder="proxy.internal.example (optional)"
-              value={draft.tls_server_name}
-              onChange={(e) => onChange({ tls_server_name: e.target.value })}
-            />
-            {fieldErrors.tls_server_name && (
-              <span className="field-error" role="alert">{fieldErrors.tls_server_name}</span>
-            )}
-          </div>
-          <div className="field">
-            <span>Proxy trust store</span>
-            <Choice
-              label="Proxy trust store"
-              value={draft.trust_store}
-              options={[
-                { value: "", label: "Public roots (Mozilla)" },
-                ...trustStores.map((ts) => ({ value: ts.id, label: escapeControl(ts.name || ts.id) })),
-              ]}
-              onChange={(trust_store) => onChange({ trust_store })}
-            />
-          </div>
-        </>
-      )}
-
-      <div className="field">
-        <span>Authentication</span>
-        <Choice
-          label="Authentication"
-          value={draft.authMode}
-          options={
-            draft.protocol === "mtls_tunnel"
-              ? [{ value: "client_cert", label: "Client certificate & key secret" }]
-              : [
-                  { value: "none", label: "None" },
-                  { value: "plain_user", label: "Username + password secret" },
-                  { value: "secret_user", label: "Username secret + password secret" },
-                ]
-          }
-          onChange={(v) => onChange({ authMode: v as AuthMode })}
-        />
-      </div>
-
-      {draft.authMode === "plain_user" && (
-        <>
-          <div className="field">
-            <label htmlFor="proxy-username">Username</label>
-            <input
-              id="proxy-username"
-              aria-label="Username"
-              value={draft.username}
-              onChange={(e) => onChange({ username: e.target.value })}
-            />
-          </div>
-          <div className="field">
-            <span>Password secret</span>
-            <Choice
-              label="Password secret"
-              value={draft.password_secret}
-              options={secretOptions}
-              onChange={(password_secret) => onChange({ password_secret })}
-            />
-          </div>
-        </>
-      )}
-
-      {draft.authMode === "secret_user" && (
-        <>
-          <div className="field">
-            <span>Username secret</span>
-            <Choice
-              label="Username secret"
-              value={draft.username_secret}
-              options={secretOptions}
-              onChange={(username_secret) => onChange({ username_secret })}
-            />
-          </div>
-          <div className="field">
-            <span>Password secret</span>
-            <Choice
-              label="Password secret"
-              value={draft.password_secret}
-              options={secretOptions}
-              onChange={(password_secret) => onChange({ password_secret })}
-            />
-          </div>
-        </>
-      )}
-
-      {draft.authMode === "client_cert" && (
-        <>
-          <div className="field">
-            <label htmlFor="proxy-client-cert">Client certificate (PEM)</label>
-            <textarea
-              id="proxy-client-cert"
-              aria-label="Client certificate (PEM)"
-              rows={4}
-              value={draft.client_certificate}
-              onChange={(e) => onChange({ client_certificate: e.target.value })}
-            />
-          </div>
-          <div className="field">
-            <span>Client key secret</span>
-            <Choice
-              label="Client key secret"
-              value={draft.client_key_secret}
-              options={secretOptions}
-              onChange={(client_key_secret) => onChange({ client_key_secret })}
-            />
-          </div>
-        </>
-      )}
-
-      <Section title="Reachable from">
-        <Toggle
-          label="Picket Core"
-          help="Allow Core to connect through this proxy for feed downloads, SQS queues, Core DNS, and lookups."
-          value={draft.coreReachable}
-          onChange={(coreReachable) => onChange({ coreReachable })}
-        />
-        <div className="field">
-          <span>Gateways</span>
-          <Choice
-            label="Gateway reachability"
-            value={draft.edgeMode}
-            options={[
-              { value: "none", label: "No gateways" },
-              { value: "all", label: "All gateways" },
-              { value: "selected", label: "Selected gateways" },
-            ]}
-            onChange={(v) => onChange({ edgeMode: v as EdgeReachMode })}
-          />
-        </div>
-        {draft.edgeMode === "selected" && (
-          <div>
-            {edges.length === 0 ? (
-              <p>No gateways registered.</p>
-            ) : (
-              edges.map((e) => {
-                const eid = e.id ?? "";
-                return (
-                  <Toggle
-                    key={eid}
-                    label={escapeControl(e.name || eid)}
-                    value={draft.selectedEdges.includes(eid)}
-                    onChange={(checked) => toggleEdge(eid, checked)}
-                  />
-                );
-              })
-            )}
-          </div>
-        )}
-        {fieldErrors.reachable_from && (
-          <span className="field-error" role="alert">{fieldErrors.reachable_from}</span>
-        )}
-      </Section>
-    </>
-  );
-}
-
-function ProxyProbeResults({ result }: { result: ProxyTestResult }) {
-  return (
-    <div className="live-subcard">
-      <FactList
-        rows={result.senders.map((s) => ({
-          label: escapeControl(s.name || s.sender),
-          value: (
-            <span>
-              <State tone={probeTone(s.state)}>{probeLabel(s.state)}</State>
-              {s.reason ? ` · ${escapeControl(s.reason)}` : ""}
-            </span>
-          ),
-        }))}
-      />
-    </div>
-  );
-}
-
-function ProxySettingsForm({
-  proxy,
-  edges,
-  secrets,
-  trustStores,
-}: {
-  proxy: ProxyDef;
-  edges: EdgeView[];
-  secrets: SecretView[];
-  trustStores: TrustStoreDef[];
-}) {
-  const { notify } = useLiveSession();
-  const saveProxy = useSaveEntity("proxies");
-  const initialDraft = useMemo(() => proxyToDraft(proxy), [proxy]);
-  const [draftOverride, setDraftOverride] = useState<ProxyDraft | null>(null);
-  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
-  const [saveError, setSaveError] = useState("");
-  const draft = draftOverride ?? initialDraft;
-  const dirty = draftOverride !== null;
-
-  function update(patch: Partial<ProxyDraft>) {
-    setDraftOverride((prev) => ({ ...(prev ?? initialDraft), ...patch }));
-    setFieldErrors({});
-    setSaveError("");
-  }
-
-  async function handleSave() {
-    setSaveError("");
-    setFieldErrors({});
-    try {
-      await saveProxy.mutateAsync({
-        id: proxy.id,
-        body: buildProxyPayload(proxy.id, draft),
-        base: proxy,
-      });
-      setDraftOverride(null);
-      notify("Proxy saved");
-    } catch (e) {
-      const mapped = mapWriteError(e);
-      if (Object.keys(mapped.fields).length > 0) setFieldErrors(mapped.fields);
-      setSaveError(mapped.message);
-      throw new Error(mapped.message, { cause: e });
-    }
-  }
-
-  return (
-    <InlineEdit
-      dirty={dirty}
-      error={saveError}
-      cancel={() => {
-        setDraftOverride(null);
-        setFieldErrors({});
-        setSaveError("");
-      }}
-      apply={handleSave}
-    >
-      <div className="field">
-        <label htmlFor="proxy-name">Name</label>
-        <input
-          id="proxy-name"
-          aria-label="Name"
-          required
-          value={draft.name}
-          onChange={(e) => update({ name: e.target.value })}
-        />
-      </div>
-      <ProxyFormFields
-        draft={draft}
-        edges={edges}
-        secrets={secrets}
-        trustStores={trustStores}
-        fieldErrors={fieldErrors}
-        onChange={update}
-      />
-    </InlineEdit>
-  );
-}
-
-function NewProxyDialog({
-  open,
-  onOpenChange,
-  edges,
-  secrets,
-  trustStores,
-  onCreated,
-}: {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  edges: EdgeView[];
-  secrets: SecretView[];
-  trustStores: TrustStoreDef[];
-  onCreated: (id: string) => void;
-}) {
-  const { notify } = useLiveSession();
-  const saveProxy = useSaveEntity("proxies");
-  const [idOverride, setIdOverride] = useState("");
-  const [draft, setDraft] = useState<ProxyDraft>(emptyProxyDraft);
-  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
-  const [error, setError] = useState("");
-  const computedId = idOverride.trim() || slugify(draft.name);
-
-  function resetForm() {
-    setIdOverride("");
-    setDraft(emptyProxyDraft());
-    setFieldErrors({});
-    setError("");
-  }
-
-  async function handleSubmit(e: SyntheticEvent) {
-    e.preventDefault();
-    setError("");
-    setFieldErrors({});
-    try {
-      await saveProxy.mutateAsync({ body: buildProxyPayload(computedId, draft) });
-      notify("Proxy created");
-      resetForm();
-      onOpenChange(false);
-      onCreated(computedId);
-    } catch (err) {
-      const mapped = mapWriteError(err);
-      if (Object.keys(mapped.fields).length > 0) setFieldErrors(mapped.fields);
-      setError(mapped.message);
-    }
-  }
-
-  return (
-    <Dialog.Root
-      open={open}
-      onOpenChange={(next) => {
-        if (!next) resetForm();
-        onOpenChange(next);
-      }}
-    >
-      <Dialog.Portal>
-        <Dialog.Backdrop className="scrim" />
-        <Dialog.Popup className="popup editor">
-          <div className="editor-head">
-            <Dialog.Title>New proxy</Dialog.Title>
-            <Dialog.Close className="icon" aria-label="Close dialog">
-              <X />
-            </Dialog.Close>
-          </div>
-          <form onSubmit={(e) => void handleSubmit(e)}>
-            <div className="field">
-              <label htmlFor="new-proxy-name">Name</label>
-              <input
-                id="new-proxy-name"
-                aria-label="Name"
-                required
-                placeholder="e.g. Lab SOCKS proxy"
-                value={draft.name}
-                onChange={(e) => setDraft({ ...draft, name: e.target.value })}
-              />
-            </div>
-            <div className="field">
-              <label htmlFor="new-proxy-id">ID</label>
-              <input
-                id="new-proxy-id"
-                aria-label="ID"
-                placeholder={computedId}
-                value={idOverride}
-                onChange={(e) => setIdOverride(e.target.value)}
-              />
-            </div>
-            <ProxyFormFields
-              draft={draft}
-              edges={edges}
-              secrets={secrets}
-              trustStores={trustStores}
-              fieldErrors={fieldErrors}
-              onChange={(patch) => setDraft({ ...draft, ...patch })}
-            />
-            {error && (
-              <div role="alert">
-                <Note severity="warning" title="Could not create proxy">
-                  <p>{error}</p>
-                </Note>
-              </div>
-            )}
-            <div className="editor-footer">
-              <Dialog.Close className="secondary action">Cancel</Dialog.Close>
-              <button type="submit" className="primary action" disabled={saveProxy.isPending}>
-                Create proxy
-              </button>
-            </div>
-          </form>
-        </Dialog.Popup>
-      </Dialog.Portal>
-    </Dialog.Root>
-  );
 }
 
 export function LiveProxiesPage({
@@ -636,31 +103,34 @@ export function LiveProxiesPage({
   go: Go;
 }>) {
   const proxiesQuery = useEntities("proxies");
-  const edgesQuery = useEdges();
-  const secretsQuery = useSecrets();
-  const trustStoresQuery = useEntities("trust-stores");
-  const [creating, setCreating] = useState(false);
-
-  const proxies = proxiesQuery.data ?? [];
-  const edges = edgesQuery.data ?? [];
+  const openAlertsQuery = useOpenAlerts();
+  const total = proxiesQuery.data?.length ?? 0;
   const needle = search.trim().toLowerCase();
-  const visible = proxies.filter((p) => {
-    if (!needle) return true;
-    return [p.name, p.id, p.address, p.protocol]
-      .filter((v): v is string => typeof v === "string")
-      .some((v) => v.toLowerCase().includes(needle));
-  });
+
+  const proxies = useMemo(() => {
+    const items = proxiesQuery.data ?? [];
+    if (!needle) return items;
+    return items.filter(
+      (p) =>
+        p.name.toLowerCase().includes(needle) ||
+        p.id.toLowerCase().includes(needle) ||
+        p.address.toLowerCase().includes(needle),
+    );
+  }, [proxiesQuery.data, needle]);
+  const openAlerts = openAlertsQuery.data ?? [];
 
   return (
     <>
-      <div className="log-tools">
+      <div className="list-toolbar">
         <ListSearch
-          label={"Search " + lowerLabel(pages.proxies)}
+          label="Filter proxies"
+          placeholder="Filter proxies by name, ID, or address"
           value={search}
           onChange={(e) => onSearchChange(e.target.value)}
         />
-        <button type="button" className="action primary" onClick={() => setCreating(true)}>
-          <Plus size={14} /> New proxy
+        <button type="button" className="action primary" onClick={() => go("proxies", CREATE_ID)}>
+          <Plus size={15} />
+          New proxy
         </button>
       </div>
       {proxiesQuery.error && (
@@ -676,7 +146,7 @@ export function LiveProxiesPage({
         </div>
       )}
       <div className="grid-scroll">
-        <table aria-label="Proxies" className="grid proxies">
+        <table aria-label="Proxies" className="grid">
           <thead>
             <tr>
               <th>Proxy</th>
@@ -686,49 +156,591 @@ export function LiveProxiesPage({
             </tr>
           </thead>
           <tbody>
-            {visible.map((p) => {
-              const id = p.id;
+            {proxies.map((p) => {
+              const alerts = alertsForProxy(openAlerts, p.id);
+              const coreAllowed = p.reachable_from?.core !== false;
               return (
                 <tr
-                  key={id}
-                  aria-selected={selectedId === id || undefined}
+                  key={p.id}
+                  aria-selected={selectedId === p.id || undefined}
                   onClick={(event) => {
-                    if (shouldSelectLiveRow(event)) selectRow(id);
+                    if (shouldSelectLiveRow(event)) selectRow(p.id);
                   }}
                 >
                   <td>
-                    <a className="row-link" {...rowLink(id)}>
-                      <Waypoints size={16} />
-                      <span>{escapeControl(p.name || id)}</span>
+                    <a className="row-link" {...rowLink(p.id)}>
+                      <Network size={16} />
+                      <span>{escapeControl(p.name || p.id)}</span>
                     </a>
                   </td>
                   <td>{protocolLabel(p.protocol)}</td>
-                  <td>{escapeControl(p.address)}</td>
-                  <td>{proxyReachSummary(p, edges)}</td>
+                  <td>
+                    <code>{escapeControl(p.address)}</code>
+                  </td>
+                  <td>
+                    <span className="row">
+                      <span>{coreAllowed ? "Core" : "Edges only"} · {edgeReachLabel(p.reachable_from)}</span>
+                      {alerts.length > 0 && <State tone="amber">Unreachable</State>}
+                    </span>
+                  </td>
                 </tr>
               );
             })}
           </tbody>
         </table>
         {proxiesQuery.isPending && <p className="log-empty">Loading proxies…</p>}
-        {!proxiesQuery.isPending && !proxiesQuery.error && visible.length === 0 && (
+        {!proxiesQuery.isPending && !proxiesQuery.error && proxies.length === 0 && (
           <p className="log-empty">
-            {proxies.length > 0 ? "No matching proxies." : "No proxies configured."}
+            {needle ? "No proxies match this filter." : "No outbound proxies configured."}
           </p>
         )}
       </div>
       <footer className="live-pager">
-        <output>{liveListCount(visible.length, proxies.length, "proxy", "proxies")}</output>
+        <output>{liveCountText(proxies.length, total, "proxy", "proxies")}</output>
       </footer>
-      <NewProxyDialog
-        open={creating}
-        onOpenChange={setCreating}
-        edges={edges}
-        secrets={secretsQuery.data ?? []}
-        trustStores={trustStoresQuery.data ?? []}
-        onCreated={(id) => go("proxies", id)}
-      />
     </>
+  );
+}
+
+interface ProxyDraftState {
+  name: string;
+  id: string;
+  protocol: NonNullable<ProxyDef["protocol"]>;
+  address: string;
+  core: boolean;
+  edgeMode: EdgeReachMode;
+  selectedEdges: string[];
+  userMode: UserAuthMode;
+  username: string;
+  usernameSecret: string;
+  passwordSecret: string;
+  clientCert: string;
+  clientKeySecret: string;
+  tlsServerName: string;
+  trustStore: string;
+}
+
+function draftFromProxy(p?: ProxyDef): ProxyDraftState {
+  const auth = p?.authentication;
+  let userMode: UserAuthMode = "none";
+  let username = "";
+  let usernameSecret = "";
+  let passwordSecret = "";
+  let clientCert = "";
+  let clientKeySecret = "";
+  if (auth) {
+    if ("client_certificate" in auth) {
+      clientCert = auth.client_certificate;
+      clientKeySecret = secretNameOf(auth.client_key_secret) ?? "";
+    } else if ("username_secret" in auth) {
+      userMode = "secret";
+      usernameSecret = secretNameOf(auth.username_secret) ?? "";
+      passwordSecret = secretNameOf(auth.password_secret) ?? "";
+    } else {
+      userMode = "plain";
+      username = auth.username;
+      passwordSecret = secretNameOf(auth.password_secret) ?? "";
+    }
+  }
+  return {
+    name: p?.name ?? "",
+    id: p?.id ?? "",
+    protocol: p?.protocol ?? "https",
+    address: p?.address ?? "",
+    core: p?.reachable_from?.core !== false,
+    edgeMode: edgeReachModeOf(p?.reachable_from),
+    selectedEdges: Array.isArray(p?.reachable_from?.edges) ? [...p.reachable_from.edges] : [],
+    userMode,
+    username,
+    usernameSecret,
+    passwordSecret,
+    clientCert,
+    clientKeySecret,
+    tlsServerName: p?.tls_server_name ?? "",
+    trustStore: p?.trust_store ?? "",
+  };
+}
+
+function buildProxyAuth(d: ProxyDraftState): ProxyAuth | null {
+  if (d.protocol === "mtls_tunnel") {
+    const certProblem = pemProblem(d.clientCert, false);
+    if (certProblem) throw new Error(certProblem);
+    if (!d.clientKeySecret) throw new Error("Select a secret holding the mTLS client private key.");
+    return {
+      client_certificate: d.clientCert,
+      client_key_secret: secretReference(d.clientKeySecret),
+    };
+  }
+  if (d.userMode === "none") return null;
+  if (!d.passwordSecret) throw new Error("Select a secret holding the proxy password.");
+  if (d.userMode === "secret") {
+    if (!d.usernameSecret) throw new Error("Select a secret holding the proxy username.");
+    return {
+      username_secret: secretReference(d.usernameSecret),
+      password_secret: secretReference(d.passwordSecret),
+    };
+  }
+  if (!d.username.trim()) throw new Error("Enter the proxy username or switch to no authentication.");
+  return {
+    username: d.username,
+    password_secret: secretReference(d.passwordSecret),
+  };
+}
+
+function resolveProxyEdges(d: ProxyDraftState): ReachableFrom["edges"] {
+  if (!d.core && d.edgeMode === "none") {
+    throw new Error("Allow Core or at least one gateway to reach this proxy.");
+  }
+  if (d.edgeMode === "selected") {
+    if (d.selectedEdges.length === 0) {
+      throw new Error("Select at least one gateway or change gateway access.");
+    }
+    return d.selectedEdges;
+  }
+  return d.edgeMode === "all" ? "all" : [];
+}
+
+function buildProxyDef(d: ProxyDraftState, existingId?: string): ProxyDef {
+  const id = (existingId ?? d.id).trim();
+  const name = d.name.trim();
+  if (!name) throw new Error("Enter a proxy name.");
+  if (!existingId && !isSlug(id)) {
+    throw new Error("Proxy ID must start with a lowercase letter or digit and use only a–z, 0–9, - or _.");
+  }
+  const addrErr = validateProxyEndpoint(d.address);
+  if (addrErr) throw new Error(addrErr);
+  const edges = resolveProxyEdges(d);
+  const auth = buildProxyAuth(d);
+  const tlsCapable = d.protocol === "https" || d.protocol === "mtls_tunnel";
+  const tlsServerName = tlsCapable ? d.tlsServerName.trim() : "";
+  const trustStore = tlsCapable ? d.trustStore : "";
+  return {
+    id,
+    name,
+    protocol: d.protocol,
+    address: d.address.trim(),
+    reachable_from: { core: d.core, edges },
+    ...(auth ? { authentication: auth } : {}),
+    ...(tlsServerName ? { tls_server_name: tlsServerName } : {}),
+    ...(trustStore ? { trust_store: trustStore } : {}),
+  };
+}
+
+function ProxyForm({
+  existing,
+  onSaved,
+  onCancel,
+}: {
+  existing?: ProxyDef;
+  onSaved: (id: string) => void;
+  onCancel: () => void;
+}) {
+  const { notify } = useLiveSession();
+  const saveProxy = useSaveEntity("proxies");
+  const secretsQuery = useSecrets();
+  const storesQuery = useEntities("trust-stores");
+  const edgesQuery = useEdges();
+
+  const isNew = !existing;
+  const savedDraft = useMemo(() => draftFromProxy(existing), [existing]);
+  const [edits, setEdits] = useState<ProxyDraftState | null>(null);
+  const [editBase, setEditBase] = useState<ProxyDef | undefined>(undefined);
+  const [idEdited, setIdEdited] = useState(false);
+  const [nestedReq, setNestedReq] = useState<Dependency | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+  const [saveError, setSaveError] = useState("");
+  const [staleEntity, setStaleEntity] = useState<StaleEntity<ProxyDef> | null>(null);
+
+  const draft = edits ?? savedDraft;
+  const baseProxy = editBase ?? existing;
+  const initial = useMemo(() => draftFromProxy(baseProxy), [baseProxy]);
+
+  const dirty = isNew
+    ? JSON.stringify(draft) !== JSON.stringify(savedDraft)
+    : edits !== null && JSON.stringify(draft) !== JSON.stringify(initial);
+  const tlsCapable = draft.protocol === "https" || draft.protocol === "mtls_tunnel";
+  const isMtls = draft.protocol === "mtls_tunnel";
+
+  const secretOptions = buildSecretOptions(
+    secretsQuery.data,
+    [draft.clientKeySecret, draft.usernameSecret, draft.passwordSecret],
+    "Select secret",
+  );
+  const storeOptions = buildStoreOptions(storesQuery.data, draft.trustStore, "Mozilla roots (default)");
+  const edges = edgesQuery.data ?? [];
+
+  function patchDraft(nextPatch: Partial<ProxyDraftState>) {
+    setSaveError("");
+    setStaleEntity(null);
+    const next = { ...draft, ...nextPatch };
+    const nextJson = JSON.stringify(next);
+    if (!isNew && (nextJson === JSON.stringify(savedDraft) || (edits !== null && nextJson === JSON.stringify(initial)))) {
+      setEdits(null);
+      setEditBase(undefined);
+    } else {
+      if (edits === null && existing) setEditBase(existing);
+      setEdits(next);
+    }
+  }
+
+  function toggleEdge(edgeId: string) {
+    patchDraft({
+      selectedEdges: draft.selectedEdges.includes(edgeId)
+        ? draft.selectedEdges.filter((e) => e !== edgeId)
+        : [...draft.selectedEdges, edgeId],
+    });
+  }
+
+  async function applySave(overwrite: boolean) {
+    setSaveError("");
+    setFieldErrors({});
+    setStaleEntity(null);
+    const body = buildProxyDef(draft, existing?.id);
+    try {
+      await saveProxy.mutateAsync({
+        id: existing?.id,
+        body,
+        base: overwrite ? undefined : baseProxy,
+      });
+      setEdits(null);
+      setEditBase(undefined);
+      notify(isNew ? "Proxy created" : "Proxy saved");
+      onSaved(body.id);
+    } catch (e) {
+      const mapped = mapWriteError(e);
+      if (Object.keys(mapped.fields).length > 0) setFieldErrors(mapped.fields);
+      if (mapped.staleEntity) {
+        setStaleEntity(mapped.staleEntity as StaleEntity<ProxyDef>);
+        return;
+      }
+      throw new Error(mapped.message, { cause: e });
+    }
+  }
+
+  const resetForm = () => {
+    setEdits(null);
+    setEditBase(undefined);
+    setFieldErrors({});
+    setSaveError("");
+    setStaleEntity(null);
+  };
+
+  return (
+    <>
+      <InlineEdit
+        dirty={dirty}
+        error={saveError}
+        submit={isNew ? "Create proxy" : "Apply Changes"}
+        cancel={isNew ? onCancel : resetForm}
+        apply={() => applySave(false)}
+        footerNote={
+          staleEntity && (
+            <EntityConflictBanner
+              title="Proxy changed elsewhere"
+              message={staleEntity.message}
+              busy={saveProxy.isPending}
+              onReload={resetForm}
+              onOverwrite={() => void applySave(true).catch((err: unknown) => setSaveError(errorMessage(err)))}
+            />
+          )
+        }
+      >
+        <label className="field">
+          <span>Name</span>
+          <input
+            aria-label="Name"
+            required
+            value={draft.name}
+            {...editMark(!isNew && draft.name !== initial.name)}
+            onChange={(e) => {
+              const nextName = e.target.value;
+              patchDraft({
+                name: nextName,
+                ...(isNew && !idEdited ? { id: slugFromName(nextName) } : {}),
+              });
+            }}
+          />
+        </label>
+        {isNew && (
+          <label className="field">
+            <span>ID</span>
+            <input
+              aria-label="ID"
+              required
+              spellCheck={false}
+              value={draft.id}
+              placeholder="egress-proxy"
+              onChange={(e) => {
+                setIdEdited(true);
+                patchDraft({ id: e.target.value });
+              }}
+            />
+          </label>
+        )}
+        <div className="field">
+          <SettingLabel label="Protocol" />
+          <Choice
+            label="Protocol"
+            value={draft.protocol}
+            edited={!isNew && draft.protocol !== initial.protocol}
+            options={PROTOCOLS.map((p) => ({ value: p.value, label: p.label }))}
+            onChange={(v) => {
+              if (isProtocol(v)) patchDraft({ protocol: v });
+            }}
+          />
+        </div>
+        <div className="field">
+          <SettingLabel
+            label="IP address and port"
+            help="Literal IPv4 or bracketed IPv6 address and TCP port (never DNS names)."
+          />
+          <input
+            aria-label="IP address and port"
+            required
+            spellCheck={false}
+            placeholder="192.0.2.10:3128"
+            value={draft.address}
+            {...editMark(!isNew && draft.address !== initial.address)}
+            onChange={(e) => patchDraft({ address: e.target.value })}
+          />
+          {fieldErrors.address && (
+            <span className="field-error" role="alert">
+              {fieldErrors.address}
+            </span>
+          )}
+        </div>
+        <div className="field">
+          <SettingLabel
+            label="Reachable from Core"
+            help="Required if feed providers, SQS queues, Core lookups, or Core's resolver/DNSSEC/crosscheck route through this proxy."
+          />
+          <Toggle
+            label="Reachable from Core"
+            value={draft.core}
+            edited={!isNew && draft.core !== initial.core}
+            onChange={(core) => patchDraft({ core })}
+          />
+          {fieldErrors.reachable_from && (
+            <span className="field-error" role="alert">
+              {fieldErrors.reachable_from}
+            </span>
+          )}
+        </div>
+        <div className="field">
+          <SettingLabel label="Gateway access" help="Which gateways can route traffic through this proxy." />
+          <Choice
+            label="Gateway access"
+            value={draft.edgeMode}
+            edited={!isNew && draft.edgeMode !== initial.edgeMode}
+            options={[
+              { value: "none", label: "No gateways" },
+              { value: "all", label: "All gateways" },
+              { value: "selected", label: "Selected gateways" },
+            ]}
+            onChange={(v) => {
+              if (v === "none" || v === "all" || v === "selected") patchDraft({ edgeMode: v });
+            }}
+          />
+        </div>
+        {draft.edgeMode === "selected" && (
+          <div className="field">
+            <SettingLabel label="Gateways" />
+            {edges.length === 0 ? (
+              <p>No gateways registered yet.</p>
+            ) : (
+              edges.map((e) => {
+                const edgeId = e.id ?? "";
+                return (
+                  <label key={edgeId} className="row">
+                    <input
+                      type="checkbox"
+                      checked={draft.selectedEdges.includes(edgeId)}
+                      onChange={() => toggleEdge(edgeId)}
+                    />
+                    <span>{escapeControl(e.name || edgeId)}</span>
+                  </label>
+                );
+              })
+            )}
+          </div>
+        )}
+        {isMtls ? (
+          <>
+            <div className="field">
+              <SettingLabel
+                label="Client certificate (PEM)"
+                help="PEM client certificate chain presented to the mTLS relay."
+              />
+              <textarea
+                aria-label="Client certificate (PEM)"
+                rows={5}
+                spellCheck={false}
+                value={draft.clientCert}
+                onChange={(e) => patchDraft({ clientCert: e.target.value })}
+              />
+            </div>
+            <div className="field">
+              <SettingLabel label="Client private key" help="Stored secret containing the matching private key PEM." />
+              <Choice
+                label="Client private key"
+                value={draft.clientKeySecret}
+                options={secretOptions}
+                create={{ page: "secrets", open: setNestedReq }}
+                onChange={(clientKeySecret) => patchDraft({ clientKeySecret })}
+              />
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="field">
+              <SettingLabel label="Authentication" />
+              <Choice
+                label="Authentication"
+                value={draft.userMode}
+                options={[
+                  { value: "none", label: "No authentication" },
+                  { value: "plain", label: "Username and secret password" },
+                  { value: "secret", label: "Secret username and secret password" },
+                ]}
+                onChange={(v) => {
+                  if (v === "none" || v === "plain" || v === "secret") patchDraft({ userMode: v });
+                }}
+              />
+            </div>
+            {draft.userMode === "plain" && (
+              <label className="field">
+                <span>Username</span>
+                <input
+                  aria-label="Username"
+                  required
+                  spellCheck={false}
+                  value={draft.username}
+                  onChange={(e) => patchDraft({ username: e.target.value })}
+                />
+              </label>
+            )}
+            {draft.userMode === "secret" && (
+              <div className="field">
+                <SettingLabel label="Username secret" />
+                <Choice
+                  label="Username secret"
+                  value={draft.usernameSecret}
+                  options={secretOptions}
+                  create={{ page: "secrets", open: setNestedReq }}
+                  onChange={(usernameSecret) => patchDraft({ usernameSecret })}
+                />
+              </div>
+            )}
+            {draft.userMode !== "none" && (
+              <div className="field">
+                <SettingLabel label="Password secret" />
+                <Choice
+                  label="Password secret"
+                  value={draft.passwordSecret}
+                  options={secretOptions}
+                  create={{ page: "secrets", open: setNestedReq }}
+                  onChange={(passwordSecret) => patchDraft({ passwordSecret })}
+                />
+              </div>
+            )}
+          </>
+        )}
+        {tlsCapable && (
+          <>
+            <div className="field">
+              <SettingLabel
+                label="TLS server name"
+                help="Optional DNS name expected on the proxy certificate (SNI only, never looked up via DNS)."
+              />
+              <input
+                aria-label="TLS server name"
+                spellCheck={false}
+                placeholder="Verify IP address"
+                value={draft.tlsServerName}
+                onChange={(e) => patchDraft({ tlsServerName: e.target.value })}
+              />
+            </div>
+            <div className="field">
+              <SettingLabel
+                label="Trust store"
+                help="Trust store verifying the proxy's own TLS certificate (not destinations inside the tunnel)."
+              />
+              <Choice
+                label="Trust store"
+                value={draft.trustStore}
+                options={storeOptions}
+                create={{ page: "stores", open: setNestedReq }}
+                onChange={(trustStore) => patchDraft({ trustStore })}
+              />
+            </div>
+          </>
+        )}
+      </InlineEdit>
+      <NestedCreateDialog request={nestedReq} onClose={() => setNestedReq(null)} />
+    </>
+  );
+}
+
+function proxyAuthSummary(auth: ProxyAuth | null | undefined): string {
+  if (!auth) return "None";
+  if ("client_certificate" in auth) return "mTLS client certificate";
+  if ("username_secret" in auth) return "Secret username & password";
+  return `Username (${escapeControl(auth.username)}) & secret password`;
+}
+
+function ProxyProbeResults({ result }: Readonly<{ result: ProxyTestResult }>) {
+  return (
+    <div className="live-subcard">
+      <FactList
+        rows={result.senders.map((s) => ({
+          label: escapeControl(s.name || s.sender),
+          value: (
+            <span>
+              <State tone={probeTone(s.state)}>{probeLabel(s.state)}</State>
+              {s.reason ? ` · ${escapeControl(s.reason)}` : ""}
+            </span>
+          ),
+        }))}
+      />
+    </div>
+  );
+}
+
+function ProxyReachabilityTestSection({ proxyId }: Readonly<{ proxyId: string }>) {
+  const testProxy = useTestProxy();
+  const [probeResult, setProbeResult] = useState<ProxyTestResult | null>(null);
+  const [probeError, setProbeError] = useState("");
+
+  async function runTest() {
+    setProbeError("");
+    try {
+      const res = await testProxy.mutateAsync(proxyId);
+      setProbeResult(res);
+    } catch (e) {
+      setProbeError(errorMessage(e));
+    }
+  }
+
+  return (
+    <Section title="Reachability test">
+      <p>Probes connectivity to the proxy from Picket Core and every registered gateway.</p>
+      <QuickActions>
+        <button
+          type="button"
+          className="action secondary"
+          disabled={testProxy.isPending}
+          onClick={() => void runTest()}
+        >
+          <FlaskConical size={14} /> {testProxy.isPending ? "Testing…" : "Test reachability"}
+        </button>
+      </QuickActions>
+      {probeError && (
+        <Note severity="warning" title="Proxy test failed">
+          <p>{probeError}</p>
+        </Note>
+      )}
+      {probeResult && <ProxyProbeResults result={probeResult} />}
+    </Section>
   );
 }
 
@@ -747,173 +759,98 @@ export function LiveProxyInspector({
 }) {
   const { notify } = useLiveSession();
   const proxiesQuery = useEntities("proxies");
-  const groupsQuery = useEntities("upstream-groups");
-  const lookupsQuery = useEntities("lookup-providers");
-  const feedProvidersQuery = useEntities("feed-providers");
-  const queuesQuery = useEntities("sqs-queues");
-  const edgesQuery = useEdges();
-  const secretsQuery = useSecrets();
-  const trustStoresQuery = useEntities("trust-stores");
+  const openAlertsQuery = useOpenAlerts();
+  const refsQuery = useReferences("proxy", proxyId, proxyId !== CREATE_ID);
   const deleteProxy = useDeleteEntity("proxies");
-  const testProxy = useTestProxy();
-  const [probeResult, setProbeResult] = useState<ProxyTestResult | null>(null);
-  const [probeError, setProbeError] = useState("");
+
+  if (proxyId === CREATE_ID) {
+    return (
+      <>
+        <div className="panel-head">
+          <strong>New proxy</strong>
+          <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
+            <X />
+          </button>
+        </div>
+        <div className="panel-body">
+          <div className="tab-body">
+            <ProxyForm onSaved={(id) => go("proxies", id)} onCancel={dismiss} />
+          </div>
+        </div>
+      </>
+    );
+  }
 
   const proxy = proxiesQuery.data?.find((p) => p.id === proxyId);
-  const edges = edgesQuery.data ?? [];
-  const usedGroups = (groupsQuery.data ?? []).filter((g) => g.proxy === proxyId);
-  const usedLookups = (lookupsQuery.data ?? []).filter((l) => l.proxy === proxyId);
-  const usedFeedProviders = (feedProvidersQuery.data ?? []).filter((f) => f.proxy === proxyId);
-  const usedQueues = (queuesQuery.data ?? []).filter((q) => q.proxy === proxyId);
-  const totalUses = usedGroups.length + usedLookups.length + usedFeedProviders.length + usedQueues.length;
+  const matchingAlerts = alertsForProxy(openAlertsQuery.data ?? [], proxyId);
 
-  async function runTest() {
-    setProbeError("");
-    try {
-      const res = await testProxy.mutateAsync(proxyId);
-      setProbeResult(res);
-    } catch (e) {
-      setProbeError(errorMessage(e));
-    }
+  async function handleDelete() {
+    await deleteProxy.mutateAsync(proxyId);
+    notify("Proxy deleted");
+    go("proxies");
   }
 
   function renderBody() {
-    if (proxiesQuery.isPending) return <div className="tab-body"><p>Loading proxy…</p></div>;
+    if (proxiesQuery.isPending && !proxy) return <p>Loading proxy…</p>;
     if (proxiesQuery.isError && !proxy) {
       return (
-        <div className="tab-body">
-          <Note severity="critical" title="Could not load proxy">
-            <p>{errorMessage(proxiesQuery.error)}</p>
-          </Note>
-        </div>
+        <Note severity="critical" title="Could not load proxy">
+          <p>{errorMessage(proxiesQuery.error)}</p>
+          <div className="live-banner-actions">
+            <button type="button" className="action secondary" onClick={() => void proxiesQuery.refetch()}>
+              Retry
+            </button>
+          </div>
+        </Note>
       );
     }
     if (!proxy) {
       return (
-        <div className="tab-body">
-          <Note severity="warning" title="Proxy not found">
-            <p>Core has no proxy named {escapeControl(proxyId)}.</p>
-          </Note>
-        </div>
+        <Note severity="warning" title="Proxy not found">
+          <p>Core has no proxy named {escapeControl(proxyId)}.</p>
+        </Note>
       );
     }
 
-    const facts: FactRow[] = [
-      { label: "Protocol", value: protocolLabel(proxy.protocol) },
-      { label: "Address", value: escapeControl(proxy.address) },
-      { label: "Authentication", value: authSummary(proxy) },
-      { label: "Reachable from", value: proxyReachSummary(proxy, edges) },
-    ];
-    if (proxy.tls_server_name) facts.push({ label: "TLS server name", value: escapeControl(proxy.tls_server_name) });
-    if (proxy.trust_store) facts.push({ label: "Trust store", value: escapeControl(proxy.trust_store) });
+    const authSummary = proxyAuthSummary(proxy.authentication);
 
     const overview = (
       <>
-        <Identity icon={<Waypoints size={22} />} title={escapeControl(proxy.name || proxyId)}>
-          <span>{protocolLabel(proxy.protocol)}</span>
-          {" · "}
-          <span>{escapeControl(proxy.address)}</span>
+        <Identity icon={<Network size={22} />} title={escapeControl(proxy.name || proxy.id)}>
+          <span>
+            {protocolLabel(proxy.protocol)} · {escapeControl(proxy.address)}
+          </span>
         </Identity>
-        <Section title="Proxy details">
-          <FactList rows={facts} />
-        </Section>
-        <Section title="Reachability test">
-          <p>Probes connectivity to the proxy from Picket Core and every registered gateway.</p>
-          <QuickActions>
-            <button
-              type="button"
-              className="action secondary"
-              disabled={testProxy.isPending}
-              onClick={() => void runTest()}
-            >
-              <FlaskConical size={14} /> {testProxy.isPending ? "Testing…" : "Test reachability"}
-            </button>
-          </QuickActions>
-          {probeError && (
-            <Note severity="warning" title="Proxy test failed">
-              <p>{probeError}</p>
-            </Note>
-          )}
-          {probeResult && <ProxyProbeResults result={probeResult} />}
-        </Section>
-        <Section title="Used by">
-          {totalUses === 0 ? (
-            <p>Not referenced by any upstream group, lookup provider, feed provider, or SQS queue.</p>
-          ) : (
-            <>
-              {usedGroups.map((g) => (
-                <LinkRow
-                  key={`g:${g.id ?? ""}`}
-                  go={go}
-                  page="groups"
-                  id={g.id}
-                  label={escapeControl(g.name || g.id || "")}
-                  meta="Upstream group"
-                  icon={<Globe size={16} />}
-                />
-              ))}
-              {usedLookups.map((l) => (
-                <LinkRow
-                  key={`l:${l.id ?? ""}`}
-                  go={go}
-                  page="lookups"
-                  id={l.id}
-                  label={escapeControl(l.name || l.id || "")}
-                  meta="Lookup provider"
-                  icon={<Radar size={16} />}
-                />
-              ))}
-              {usedFeedProviders.length > 0 && (
-                <FactList
-                  rows={usedFeedProviders.map((f) => ({
-                    label: `Feed provider · ${escapeControl(f.name || f.id || "")}`,
-                    value: "Routes downloads through this proxy",
-                  }))}
-                />
-              )}
-              {usedQueues.length > 0 && (
-                <FactList
-                  rows={usedQueues.map((q) => ({
-                    label: `SQS queue · ${escapeControl(q.name || q.id || "")}`,
-                    value: "Routes queue traffic through this proxy",
-                  }))}
-                />
-              )}
-            </>
-          )}
-        </Section>
-        <div className="delete-row">
-          {totalUses > 0 ? (
-            <Note title="Cannot delete while in use">
-              <p>Remove this proxy from the consumers listed above before deleting it.</p>
-            </Note>
-          ) : (
-            <Action
-              danger
-              deletesRecord
-              label="Delete proxy"
-              title="Delete this proxy?"
-              submit="Delete proxy"
-              apply={async () => {
-                await deleteProxy.mutateAsync(proxyId);
-                go("proxies");
-                notify("Proxy deleted");
-              }}
-            >
-              <p>{escapeControl(proxy.name || proxyId)}</p>
-            </Action>
-          )}
-        </div>
-      </>
-    );
 
-    const settings = (
-      <ProxySettingsForm
-        proxy={proxy}
-        edges={edges}
-        secrets={secretsQuery.data ?? []}
-        trustStores={trustStoresQuery.data ?? []}
-      />
+        <ResourceAlertsSection alerts={matchingAlerts} go={go} title="Reachability alerts" />
+
+        <ProxyReachabilityTestSection proxyId={proxy.id} />
+
+        <Section title="Proxy details">
+          <FactList
+            rows={[
+              { label: "ID", value: escapeControl(proxy.id) },
+              { label: "Protocol", value: protocolLabel(proxy.protocol) },
+              { label: "Address", value: <code>{escapeControl(proxy.address)}</code> },
+              { label: "Reachable from Core", value: proxy.reachable_from?.core !== false ? "Yes" : "No" },
+              { label: "Gateway access", value: edgeReachLabel(proxy.reachable_from) },
+              { label: "Authentication", value: authSummary },
+              ...(proxy.tls_server_name ? [{ label: "TLS server name", value: escapeControl(proxy.tls_server_name) }] : []),
+            ]}
+          />
+        </Section>
+
+        <LiveReferences kind="proxy" id={proxy.id} go={go} />
+
+        <LiveDeleteSection
+          noun="proxy"
+          name={proxy.name || proxy.id}
+          references={refsQuery.data}
+          referencesPending={refsQuery.isPending}
+          referencesError={refsQuery.isError}
+          onDelete={handleDelete}
+        />
+      </>
     );
 
     return (
@@ -922,7 +859,17 @@ export function LiveProxyInspector({
         setTab={setTab}
         items={[
           { label: "Overview", content: overview },
-          { label: "Settings", content: settings },
+          {
+            label: "Settings",
+            content: (
+              <ProxyForm
+                key={proxy.id}
+                existing={proxy}
+                onSaved={() => undefined}
+                onCancel={dismiss}
+              />
+            ),
+          },
         ]}
       />
     );
@@ -936,7 +883,9 @@ export function LiveProxyInspector({
           <X />
         </button>
       </div>
-      <div className="panel-body">{renderBody()}</div>
+      <div className="panel-body">
+        <div className="tab-body">{renderBody()}</div>
+      </div>
     </>
   );
 }

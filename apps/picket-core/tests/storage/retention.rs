@@ -1,5 +1,5 @@
-//! The retention job (storage.md §4): it deletes what the foundation owns once it is older than
-//! its window, keeps what is younger, and never touches alerts.
+//! The retention job: deletes expired short-term and long-term history (including resolved
+//! alerts aged from resolution time), while keeping recent, open, live, and pinned data.
 
 use crate::common;
 
@@ -11,7 +11,7 @@ use picket_core::scheduler::Priority;
 #[tokio::test(flavor = "multi_thread")]
 async fn hourly_job_ages_out_foundation_data() {
     let c = common::start_core(Some(
-        serde_json::json!({"web": {"tls": "off"}, "retention": {"config_changes": "1h"}}),
+        serde_json::json!({"web": {"tls": "off"}, "retention": {"short_term": "1h"}}),
     ))
     .await;
     c.state.clock.pin(true);
@@ -153,11 +153,11 @@ async fn hourly_job_ages_out_foundation_data() {
         })
         .await
         .unwrap();
-    assert_eq!(counts.0, 0, "config change past its window deleted");
+    assert_eq!(counts.0, 0, "config change past short-term window deleted");
     assert_eq!(counts.1, 1, "recent config change kept");
-    assert_eq!(counts.2, 1, "edge events: 72 h window");
-    assert_eq!(counts.3, 2, "feed checks keep 60 days");
-    assert_eq!(counts.4, 1, "alerts stay until deleted");
+    assert_eq!(counts.2, 1, "edge events follow short-term window");
+    assert_eq!(counts.3, 2, "feed checks keep long-term 60 days");
+    assert_eq!(counts.4, 1, "open alerts stay regardless of age");
     let pending: Vec<String> = c
         .state
         .db
@@ -347,7 +347,7 @@ async fn deletes_wait_for_a_synchronised_clock() {
     // README §2 Clocks: retention cutoffs are wall-clock decisions; with the clock not yet
     // synchronised (it may be far ahead), nothing is deleted.
     let c = common::start_core(Some(
-        serde_json::json!({"web": {"tls": "off"}, "retention": {"config_changes": "1h"}}),
+        serde_json::json!({"web": {"tls": "off"}, "retention": {"short_term": "1h"}}),
     ))
     .await;
     c.state.clock.pin(false);
@@ -518,7 +518,7 @@ async fn a_clamped_records_hour_stays_pinned_while_its_partition_is_kept() {
     let minute = now.as_second().rem_euclid(3600) / 60;
     let minutes = 72 * 60 + (minute - 30).rem_euclid(60);
     let c = common::start_core(Some(
-        serde_json::json!({"web": {"tls": "off"}, "retention": {"query_logs": format!("{minutes}m")}}),
+        serde_json::json!({"web": {"tls": "off"}, "retention": {"short_term": format!("{minutes}m")}}),
     ))
     .await;
     c.state.clock.pin(true);
@@ -1205,12 +1205,12 @@ async fn bundle_retention_follows_core_clock() {
         assert!(file);
     }
 
-    let window = c.state.settings().retention.bundle_versions.as_duration();
+    let window = c.state.settings().retention.short_term.as_duration();
     let hour = Duration::from_secs(3600);
     time.advance(window - hour);
     retain().await;
     let (used, _) = version(v1.clone()).await.unwrap();
-    assert!(used.is_some(), "v1 stays inside bundle_versions on core's clock");
+    assert!(used.is_some(), "v1 stays inside short_term on core's clock");
     let (used, _) = version(v2.clone()).await.unwrap();
     assert_eq!(
         used,
@@ -1298,7 +1298,7 @@ async fn log_retention_follows_core_clock() {
     // Core's clock is moved to just before, then just past, the end of each hour plus the
     // window: first the hour with no partition (it ends where the old hour starts), then the old
     // hour.
-    let window = c.state.settings().retention.query_logs.as_duration();
+    let window = c.state.settings().retention.short_term.as_duration();
     let to = |end: Timestamp| {
         let since = Duration::try_from(c.state.clock.now().duration_since(end)).unwrap_or_default();
         let left = Duration::try_from(end.duration_since(c.state.clock.now())).unwrap_or_default();
@@ -1403,11 +1403,352 @@ async fn verdict_retention_follows_core_clock() {
             .unwrap()
     };
 
-    let window = c.state.settings().retention.query_logs.as_duration();
+    let window = c.state.settings().retention.short_term.as_duration();
     time.advance(window - Duration::from_secs(60));
     retain().await;
-    assert_eq!(rows().await, 2, "kept inside query_logs on core's clock");
+    assert_eq!(rows().await, 2, "kept inside short_term on core's clock");
     time.advance(Duration::from_secs(120));
     retain().await;
-    assert_eq!(rows().await, 0, "gone once core's clock passes query_logs");
+    assert_eq!(rows().await, 0, "gone once core's clock passes short_term");
+}
+
+/// Shared short-term (72h) and long-term (60d) retention, resolved alert expiry aged strictly
+/// from resolution time, protection for open and reopened alerts, and separation of pending
+/// registration expiry (30d).
+#[tokio::test(flavor = "multi_thread")]
+async fn resolved_alerts_age_out_under_long_term_retention_and_protect_open_and_reopened() {
+    use picket_core::alerts::{RaiseSpec, Severity};
+    use serde_json::{Value, json};
+
+    let t0 = Timestamp::from_second(1_800_000_000).unwrap();
+    let time = picket_core::clock::ManualTime::starting_at(t0);
+    let c = common::start_core_at(Some(json!({"web": {"tls": "off"}})), &time).await;
+    c.state.clock.pin(true);
+    common::settled(&c).await;
+
+    let ui = |method: reqwest::Method, path: &str| {
+        common::client()
+            .request(method, format!("{}/api/ui/v1{path}", c.base("http")))
+            .header("cookie", c.cookie())
+            .header("X-Picket-UI", "1")
+    };
+
+    // Coverage reports 72h short-term and 60d long-term (including alerts).
+    let cov: Value = ui(reqwest::Method::GET, "/coverage")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cov["query_logs"]["retention_s"], json!(72 * 3600));
+    assert_eq!(cov["metrics"]["retention_s"], json!(72 * 3600));
+    assert_eq!(cov["dnssec_results"]["retention_s"], json!(72 * 3600));
+    assert_eq!(cov["alerts"]["retention_s"], json!(60 * 86_400));
+
+    let raise = |key: &str| {
+        let alerts = c.state.alerts.clone();
+        let key = key.to_string();
+        async move {
+            alerts
+                .raise(RaiseSpec::new(
+                    "feed_held",
+                    Severity::Warning,
+                    key.clone(),
+                    format!("Alert {key}"),
+                    json!({}),
+                ))
+                .await
+                .unwrap()
+        }
+    };
+
+    // Seed five alerts + short-term, long-term, and pending-registration rows at T0.
+    let open_old = raise("k-open-old").await;
+    let resolved_early = raise("k-resolved-early").await;
+    let resolved_late = raise("k-resolved-late").await;
+    let reopened_hand = raise("k-reopened-hand").await;
+    let reopened_raise = raise("k-reopened-raise").await;
+    assert_eq!(open_old.resolved_at, None);
+
+    let t0_s = picket_core::util::ts(&t0);
+    let early_id = resolved_early.id;
+    c.state
+        .db
+        .write(move |conn| {
+            conn.execute(
+                "INSERT INTO config_changes(at, entity, entity_id, diff_json) VALUES (?1, 'test', 'short', '{}')",
+                [&t0_s],
+            )?;
+            conn.execute(
+                "INSERT INTO feed_checks(feed_id, t, ok) VALUES ('f', ?1, 1)",
+                [&t0_s],
+            )?;
+            conn.execute(
+                "INSERT INTO feed_changes(feed_id, t_seen) VALUES ('f', ?1)",
+                [&t0_s],
+            )?;
+            conn.execute(
+                "INSERT INTO edge_pending(key_sha256, addr, first_seen, last_seen) VALUES ('SHA256:pending', NULL, ?1, ?1)",
+                [&t0_s],
+            )?;
+            conn.execute(
+                "INSERT INTO alert_evidence(alert_id, edge_id, boot, seq, ts, record_json)
+                 VALUES (?1, 'e1', 'b1', 1, ?2, '{}')",
+                rusqlite::params![early_id, t0_s],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+
+    // T0 + 1h: resolve early, reopened_hand (by hand), and reopened_raise.
+    time.advance(Duration::from_secs(3600));
+    let resolved_early = c
+        .state
+        .alerts
+        .resolve(&resolved_early.dedupe_key, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(resolved_early.resolved_at.is_some());
+    assert!(
+        c.state
+            .alerts
+            .resolve_id(reopened_hand.id)
+            .await
+            .unwrap()
+            .resolved_at
+            .is_some()
+    );
+    assert!(
+        c.state
+            .alerts
+            .resolve(&reopened_raise.dedupe_key, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .resolved_at
+            .is_some()
+    );
+
+    let alert_keys = || async {
+        c.state
+            .db
+            .read(|conn| {
+                let mut st = conn.prepare("SELECT dedupe_key FROM alerts ORDER BY dedupe_key")?;
+                let v = st
+                    .query_map([], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok::<_, anyhow::Error>(v)
+            })
+            .await
+            .unwrap()
+    };
+    let table_count = |sql: &'static str| {
+        let db = c.state.db.clone();
+        async move {
+            db.read(move |conn| Ok::<_, anyhow::Error>(conn.query_row(sql, [], |r| r.get::<_, i64>(0))?))
+                .await
+                .unwrap()
+        }
+    };
+
+    // T0 + 4d (> 72h short_term and > 72h PENDING_MAX_AGE, < 60d long_term): short-term and
+    // 4d-old pending key expire, long-term and alerts stay.
+    time.advance(Duration::from_secs(4 * 86_400 - 3600));
+    run_retention(&c).await;
+    assert_eq!(
+        table_count("SELECT count(*) FROM config_changes WHERE entity = 'test'").await,
+        0,
+        "short-term history expires after 72h"
+    );
+    assert_eq!(
+        table_count("SELECT count(*) FROM edge_pending WHERE key_sha256 = 'SHA256:pending'").await,
+        0,
+        "pending registration expires after its 72h limit"
+    );
+    assert_eq!(
+        table_count("SELECT count(*) FROM feed_checks WHERE feed_id = 'f'").await,
+        1
+    );
+    assert_eq!(
+        table_count("SELECT count(*) FROM feed_changes WHERE feed_id = 'f'").await,
+        1
+    );
+    assert_eq!(alert_keys().await.len(), 5);
+
+    // Shortening retention.short_term to 1d ages short-term history at 1d while leaving pending
+    // edge registration expiry at its fixed 72h window.
+    let t4d_s = picket_core::util::ts(&c.state.clock.now());
+    c.state
+        .db
+        .write(move |conn| {
+            conn.execute(
+                "INSERT INTO config_changes(at, entity, entity_id, diff_json) VALUES (?1, 'test', 'short-1d', '{}')",
+                [&t4d_s],
+            )?;
+            conn.execute(
+                "INSERT INTO edge_pending(key_sha256, addr, first_seen, last_seen)
+                 VALUES ('SHA256:pending-1d', NULL, ?1, ?1)",
+                [&t4d_s],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    c.state
+        .config
+        .patch_settings(
+            json!({"retention": {"short_term": "1d"}}),
+            picket_core::config::Actor::cli(),
+        )
+        .await
+        .unwrap();
+    // T0 + 6d (2d after T0 + 4d: > 1d short_term, < 72h PENDING_MAX_AGE).
+    time.advance(Duration::from_secs(2 * 86_400));
+    run_retention(&c).await;
+    assert_eq!(
+        table_count("SELECT count(*) FROM config_changes WHERE entity = 'test'").await,
+        0,
+        "short-term history follows shortened 1d window"
+    );
+    assert_eq!(
+        table_count("SELECT count(*) FROM edge_pending WHERE key_sha256 = 'SHA256:pending-1d'").await,
+        1,
+        "registration expiry stays at 72h independently of short-term retention"
+    );
+    c.state
+        .config
+        .patch_settings(
+            json!({"retention": {"short_term": null}}),
+            picket_core::config::Actor::cli(),
+        )
+        .await
+        .unwrap();
+
+    // T0 + 10d: reopen reopened_hand by hand -> resolved_at clears to NULL.
+    time.advance(Duration::from_secs(4 * 86_400));
+    let reopened = c.state.alerts.reopen_id(reopened_hand.id).await.unwrap();
+    assert_eq!(reopened.resolved_at, None);
+
+    // T0 + 20d: resolve resolved_late (aged from T0 + 20d, not T0).
+    time.advance(Duration::from_secs(10 * 86_400));
+    let late = c
+        .state
+        .alerts
+        .resolve(&resolved_late.dedupe_key, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(late.resolved_at.is_some());
+
+    // T0 + 31d: pending registration (> 30d) expires, while long-term (60d) stays.
+    time.advance(Duration::from_secs(11 * 86_400));
+    run_retention(&c).await;
+    assert_eq!(
+        table_count("SELECT count(*) FROM edge_pending WHERE key_sha256 = 'SHA256:pending'").await,
+        0,
+        "stale pending registration expires independently"
+    );
+    assert_eq!(
+        table_count("SELECT count(*) FROM feed_checks WHERE feed_id = 'f'").await,
+        1
+    );
+    assert_eq!(alert_keys().await.len(), 5);
+
+    // T0 + 50d: re-raise reopened_raise (clears resolved_at), then resolve again at T0 + 55d.
+    time.advance(Duration::from_secs(19 * 86_400));
+    let reraised = raise("k-reopened-raise").await;
+    assert_eq!(reraised.resolved_at, None);
+    time.advance(Duration::from_secs(5 * 86_400));
+    let resolved_again = c
+        .state
+        .alerts
+        .resolve(&reopened_raise.dedupe_key, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(resolved_again.resolved_at.is_some());
+
+    // T0 + 60d + 2h: long-term feed checks/changes and resolved_early (resolved at T0 + 1h) expire
+    // together with its history and evidence; open, reopened, and later-resolved alerts stay.
+    time.advance(Duration::from_secs(5 * 86_400 + 7200));
+    run_retention(&c).await;
+    assert_eq!(
+        table_count("SELECT count(*) FROM feed_checks WHERE feed_id = 'f'").await,
+        0
+    );
+    assert_eq!(
+        table_count("SELECT count(*) FROM feed_changes WHERE feed_id = 'f'").await,
+        0
+    );
+    assert_eq!(
+        alert_keys().await,
+        vec![
+            "k-open-old",
+            "k-reopened-hand",
+            "k-reopened-raise",
+            "k-resolved-late",
+        ],
+        "only resolved_early is >60d past resolution"
+    );
+    assert_eq!(
+        table_count("SELECT count(*) FROM alert_evidence").await,
+        0,
+        "expired alert's evidence rows are cleaned up"
+    );
+    let early_hist: i64 = c
+        .state
+        .db
+        .read(move |conn| {
+            Ok::<_, anyhow::Error>(conn.query_row(
+                "SELECT count(*) FROM alert_history WHERE alert_id = ?1",
+                [early_id],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(early_hist, 0, "expired alert's history rows are cleaned up");
+
+    // T0 + 116d: resolved_late (resolved T0 + 20d) and reopened_raise (resolved T0 + 55d) expire;
+    // open_old and reopened_hand stay protected forever while open.
+    time.advance(Duration::from_secs(56 * 86_400));
+    run_retention(&c).await;
+    assert_eq!(
+        alert_keys().await,
+        vec!["k-open-old", "k-reopened-hand"],
+        "open and reopened alerts never expire"
+    );
+
+    // Updating retention.long_term updates /coverage immediately. The manual clock moved far past
+    // web.session_lifetime (12h), so sign in again first.
+    let login = common::sign_in(&c.base("http"), &c.init.password).await;
+    assert_eq!(login.status(), reqwest::StatusCode::OK);
+    let fresh_cookie = common::cookie_for(&common::set_session(&login).expect("session cookie"));
+    let ui_fresh = |method: reqwest::Method, path: &str| {
+        let mut req = common::client()
+            .request(method.clone(), format!("{}/api/ui/v1{path}", c.base("http")))
+            .header("cookie", fresh_cookie.clone());
+        if method != reqwest::Method::GET {
+            req = req.header("X-Picket-UI", "1");
+        }
+        req
+    };
+    let r = ui_fresh(reqwest::Method::PUT, "/settings")
+        .json(&json!({"retention": {"short_term": "48h", "long_term": "30d"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), reqwest::StatusCode::OK);
+    let cov: Value = ui_fresh(reqwest::Method::GET, "/coverage")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cov["query_logs"]["retention_s"], json!(48 * 3600));
+    assert_eq!(cov["alerts"]["retention_s"], json!(30 * 86_400));
 }

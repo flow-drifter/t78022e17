@@ -545,6 +545,13 @@
           "last_seen": {
             "type": "string"
           },
+          "resolved_at": {
+            "description": "When the alert entered `resolved`; null while open or reopened. Resolved alerts age out\nunder `retention.long_term` from this instant.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "resolved_by_hand": {
             "description": "Resolved by hand, with its cause not seen to clear since: it can be reopened\n(`POST alerts/{id}/reopen`). Always false for an open alert and for one core resolved.",
             "type": "boolean"
@@ -3177,7 +3184,7 @@
                 "type": "null"
               }
             ],
-            "description": "The range read (A-1); null without `from`. The journal keeps changes for\n`retention.config_changes`: a range from before that is clipped, one wholly before it is\n`422 range_not_retained`."
+            "description": "The range read; null without `from`. The journal keeps changes for\n`retention.short_term`: a range from before that is clipped, one wholly before it is\n`422 range_not_retained`."
           }
         },
         "required": [
@@ -3403,7 +3410,7 @@
         "properties": {
           "alerts": {
             "$ref": "#/components/schemas/StoreCoverage",
-            "description": "Alerts (kept until deleted)."
+            "description": "Alerts (resolved alerts age out under `retention.long_term`; open alerts stay until resolved)."
           },
           "dnssec_results": {
             "$ref": "#/components/schemas/StoreCoverage",
@@ -5278,7 +5285,7 @@
               "spool_max_mib": 256,
               "ssd_spool_max_mib": null
             },
-            "description": "Spool and batch settings; `retention_h` always follows core's `retention.query_logs`."
+            "description": "Spool and batch settings; `retention_h` always follows core's `retention.short_term`."
           },
           "name": {
             "default": "",
@@ -6069,7 +6076,7 @@
               "spool_max_mib": 256,
               "ssd_spool_max_mib": null
             },
-            "description": "Spool and batch settings; `retention_h` always follows core's `retention.query_logs`."
+            "description": "Spool and batch settings; `retention_h` always follows core's `retention.short_term`."
           },
           "name": {
             "default": "",
@@ -18314,73 +18321,25 @@
         "type": "object"
       },
       "RetentionSettings": {
-        "description": "Retention windows per data class (default 72 h, feed checks 60 days).",
+        "description": "Shared short-term and long-term retention windows (defaults 72h and 60d), plus the\nper-feed count limit for previous raw downloads (kept separate from time windows).",
         "properties": {
-          "bundle_versions": {
-            "$ref": "#/components/schemas/Duration",
-            "default": "3d",
-            "description": "Bundle and verdict-set versions after the last edge stopped using them."
-          },
-          "config_changes": {
-            "$ref": "#/components/schemas/Duration",
-            "default": "3d"
-          },
-          "dnssec_results": {
-            "$ref": "#/components/schemas/Duration",
-            "default": "3d"
-          },
-          "edge_events": {
-            "$ref": "#/components/schemas/Duration",
-            "default": "3d"
-          },
-          "feed_checks": {
+          "long_term": {
             "$ref": "#/components/schemas/Duration",
             "default": "60d",
-            "description": "Feed checks and changes."
-          },
-          "feed_entries": {
-            "$ref": "#/components/schemas/Duration",
-            "default": "3d",
-            "description": "Feed entries a run removed: how long a moment in the past can still be explained."
-          },
-          "feed_runs": {
-            "$ref": "#/components/schemas/Duration",
-            "default": "3d"
-          },
-          "lookup_blocks": {
-            "$ref": "#/components/schemas/Duration",
-            "default": "3d"
-          },
-          "metrics": {
-            "$ref": "#/components/schemas/Duration",
-            "default": "3d"
-          },
-          "query_logs": {
-            "$ref": "#/components/schemas/Duration",
-            "default": "3d",
-            "description": "Query logs, attribution and would-blocks; also published configs, tombstones and edge spools."
-          },
-          "raw_downloads": {
-            "$ref": "#/components/schemas/Duration",
-            "default": "3d",
-            "description": "How long a feed's earlier downloads may be kept. The download its entries were last\nread from is always kept."
+            "description": "Long-term history (default 60d): feed provider checks, feed checks, feed change\nsummaries and resolved alerts (aged from resolution time)."
           },
           "raw_downloads_previous": {
             "default": 2,
-            "description": "The most earlier downloads kept per feed (0 to 64), the newest first.",
+            "description": "The most earlier raw downloads kept per feed (0 to 64), the newest first. The download\nits entries were last read from is always kept.",
             "format": "uint32",
             "maximum": 64,
             "minimum": 0,
             "type": "integer"
           },
-          "safety_findings": {
+          "short_term": {
             "$ref": "#/components/schemas/Duration",
             "default": "3d",
-            "description": "Resolved list safety findings and policy drops."
-          },
-          "temp_allows": {
-            "$ref": "#/components/schemas/Duration",
-            "default": "3d"
+            "description": "Short-term history (default 72h): query logs, edge spools, trial matches, metrics,\nsuperseded bundle and verdict-set versions, feed runs, closed feed entries, earlier raw\ndownloads, lookup blocks, DNSSEC results, ended temporary allows and expired grants,\nconfiguration changes, edge events, UniFi topology and resolved safety findings."
           }
         },
         "type": "object"
@@ -18885,6 +18844,31 @@
           "published_at",
           "mixed",
           "state"
+        ],
+        "type": "object"
+      },
+      "RotateLanca": {
+        "additionalProperties": false,
+        "description": "`POST lanca/rotate`: explicitly replaces the LAN CA root (keeping the current zones when\n`zones` is omitted or unchanged, or rotating to new `zones`).",
+        "properties": {
+          "rotate_from": {
+            "description": "The current LAN CA root's fingerprint (`lanca.fingerprint` in `GET settings`), confirming\nrotation to a new root that every device must trust again.",
+            "type": "string"
+          },
+          "zones": {
+            "default": null,
+            "description": "Optional permitted DNS zones for the new root; omit to keep the current zones.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "rotate_from"
         ],
         "type": "object"
       },
@@ -19469,6 +19453,14 @@
       },
       "SecretMeta": {
         "properties": {
+          "display_name": {
+            "default": null,
+            "description": "Optional human-readable label for a local secret, separate from the `${secret:name}`\nreference key. Null when unset.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "has_value": {
             "description": "The value itself is write-only and never returned.",
             "type": "boolean"
@@ -19524,20 +19516,37 @@
         "type": "object"
       },
       "SecretValue": {
+        "additionalProperties": false,
         "properties": {
+          "display_name": {
+            "default": null,
+            "description": "Optional human-readable label for a local secret (1–128 characters without control\ncharacters), shown in the UI while `${secret:name}` references keep using `name`.\nOmit to keep the current display name; send null to clear it back to `name`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "value": {
-            "description": "The value; stored encrypted, never returned.",
-            "type": "string"
+            "default": null,
+            "description": "The secret value; stored encrypted, never returned. Required when creating a new secret;\nomit or send null to update only `display_name` without rotating the stored value or\nrevision.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
-        "required": [
-          "value"
-        ],
         "type": "object"
       },
       "SecretView": {
         "description": "A secret for the Secrets page: never its value.",
         "properties": {
+          "display_name": {
+            "description": "Optional human-readable label: editable on local secrets without changing `${secret:name}`\nreferences; source-defined on external read-only sources.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "edges": {
             "description": "Each edge whose config needs it, by edge name. Empty when no edge does (a provider that\nruns on core only, or nothing uses it).",
             "items": {
@@ -19695,6 +19704,13 @@
           },
           "downloads_http": {
             "description": "The plain-HTTP downloads port, when `downloads.http_port` is set.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "edge_api": {
+            "description": "The edge API / gateway enrolment address (`https://<ip>:<port>`), where edges connect\nand pin Core's fingerprint (null when bound to a wildcard address, the console was reached\nby hostname, and no literal IP is configured in `web.addresses`).",
             "type": [
               "string",
               "null"
@@ -19885,20 +19901,9 @@
           "retention": {
             "$ref": "#/components/schemas/RetentionSettings",
             "default": {
-              "bundle_versions": "3d",
-              "config_changes": "3d",
-              "dnssec_results": "3d",
-              "edge_events": "3d",
-              "feed_checks": "60d",
-              "feed_entries": "3d",
-              "feed_runs": "3d",
-              "lookup_blocks": "3d",
-              "metrics": "3d",
-              "query_logs": "3d",
-              "raw_downloads": "3d",
+              "long_term": "60d",
               "raw_downloads_previous": 2,
-              "safety_findings": "3d",
-              "temp_allows": "3d"
+              "short_term": "3d"
             }
           },
           "web": {
@@ -20526,138 +20531,14 @@
             ]
           },
           "retention": {
-            "description": "Retention windows per data class (default 72 h, feed checks 60 days).",
+            "description": "Shared short-term and long-term retention windows (defaults 72h and 60d), plus the\nper-feed count limit for previous raw downloads (kept separate from time windows).",
             "properties": {
-              "bundle_versions": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/Duration",
-                    "default": "3d",
-                    "description": "Bundle and verdict-set versions after the last edge stopped using them."
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "A duration such as 30s, 2m, 24h, 7d or 1w"
-              },
-              "config_changes": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/Duration",
-                    "default": "3d"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "A duration such as 30s, 2m, 24h, 7d or 1w"
-              },
-              "dnssec_results": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/Duration",
-                    "default": "3d"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "A duration such as 30s, 2m, 24h, 7d or 1w"
-              },
-              "edge_events": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/Duration",
-                    "default": "3d"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "A duration such as 30s, 2m, 24h, 7d or 1w"
-              },
-              "feed_checks": {
+              "long_term": {
                 "anyOf": [
                   {
                     "$ref": "#/components/schemas/Duration",
                     "default": "60d",
-                    "description": "Feed checks and changes."
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "A duration such as 30s, 2m, 24h, 7d or 1w"
-              },
-              "feed_entries": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/Duration",
-                    "default": "3d",
-                    "description": "Feed entries a run removed: how long a moment in the past can still be explained."
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "A duration such as 30s, 2m, 24h, 7d or 1w"
-              },
-              "feed_runs": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/Duration",
-                    "default": "3d"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "A duration such as 30s, 2m, 24h, 7d or 1w"
-              },
-              "lookup_blocks": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/Duration",
-                    "default": "3d"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "A duration such as 30s, 2m, 24h, 7d or 1w"
-              },
-              "metrics": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/Duration",
-                    "default": "3d"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "A duration such as 30s, 2m, 24h, 7d or 1w"
-              },
-              "query_logs": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/Duration",
-                    "default": "3d",
-                    "description": "Query logs, attribution and would-blocks; also published configs, tombstones and edge spools."
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "A duration such as 30s, 2m, 24h, 7d or 1w"
-              },
-              "raw_downloads": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/Duration",
-                    "default": "3d",
-                    "description": "How long a feed's earlier downloads may be kept. The download its entries were last\nread from is always kept."
+                    "description": "Long-term history (default 60d): feed provider checks, feed checks, feed change\nsummaries and resolved alerts (aged from resolution time)."
                   },
                   {
                     "type": "null"
@@ -20669,7 +20550,7 @@
                 "anyOf": [
                   {
                     "default": 2,
-                    "description": "The most earlier downloads kept per feed (0 to 64), the newest first.",
+                    "description": "The most earlier raw downloads kept per feed (0 to 64), the newest first. The download\nits entries were last read from is always kept.",
                     "format": "uint32",
                     "maximum": 64,
                     "minimum": 0,
@@ -20679,26 +20560,14 @@
                     "type": "null"
                   }
                 ],
-                "description": "The most earlier downloads kept per feed (0 to 64), the newest first."
+                "description": "The most earlier raw downloads kept per feed (0 to 64), the newest first. The download\nits entries were last read from is always kept."
               },
-              "safety_findings": {
+              "short_term": {
                 "anyOf": [
                   {
                     "$ref": "#/components/schemas/Duration",
                     "default": "3d",
-                    "description": "Resolved list safety findings and policy drops."
-                  },
-                  {
-                    "type": "null"
-                  }
-                ],
-                "description": "A duration such as 30s, 2m, 24h, 7d or 1w"
-              },
-              "temp_allows": {
-                "anyOf": [
-                  {
-                    "$ref": "#/components/schemas/Duration",
-                    "default": "3d"
+                    "description": "Short-term history (default 72h): query logs, edge spools, trial matches, metrics,\nsuperseded bundle and verdict-set versions, feed runs, closed feed entries, earlier raw\ndownloads, lookup blocks, DNSSEC results, ended temporary allows and expired grants,\nconfiguration changes, edge events, UniFi topology and resolved safety findings."
                   },
                   {
                     "type": "null"
@@ -22254,7 +22123,7 @@
             ]
           },
           "observing_since": {
-            "description": "When the bundle last joined the profile's trial bundles, from the change journal (A-19):\nrecords from before were checked only if core had not checked them yet. Null when the\njournal doesn't say: it keeps `retention.config_changes` (72 h by default), so a trial\nthat began before that has none.",
+            "description": "When the bundle last joined the profile's trial bundles, from the change journal (A-19):\nrecords from before were checked only if core had not checked them yet. Null when the\njournal doesn't say: it keeps `retention.short_term` (72 h by default), so a trial\nthat began before that has none.",
             "type": [
               "string",
               "null"
@@ -32530,6 +32399,107 @@
         ]
       }
     },
+    "/api/ui/v1/lanca/rotate": {
+      "post": {
+        "operationId": "rotateLanca",
+        "parameters": [
+          {
+            "description": "`version` from the GET settings the change was made from: the write is refused (409,\n`settings_changed`, nothing changes) when the settings changed since. Without it the write\nis unconditional.",
+            "in": "query",
+            "name": "base_version",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/UiMutationHeader"
+          },
+          {
+            "$ref": "#/components/parameters/DatasetHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RotateLanca"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsView"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`lanca_root_changed` when rotate_from no longer names the current root, or `settings_changed` when base_version is stale. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`invalid` or `validation`: empty or invalid zones, or names in use the new zones would not cover. Nothing changed."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`unavailable`: core's wall clock isn't synchronised, so no new LAN CA root is made. Nothing changed. `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment."
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "security": [
+          {
+            "session": [],
+            "ui": []
+          },
+          {
+            "sessionPlain": [],
+            "ui": []
+          }
+        ],
+        "summary": "Explicitly replace the LAN CA root, keeping the current zones when zones is omitted or unchanged, or switching to new zones; requires rotate_from naming the current root's fingerprint",
+        "tags": [
+          "settings"
+        ]
+      }
+    },
     "/api/ui/v1/logs": {
       "get": {
         "operationId": "searchLogs",
@@ -35769,6 +35739,24 @@
             }
           },
           {
+            "description": "When true, refuse with `409 secret_exists` if a local secret with this key already exists.",
+            "in": "query",
+            "name": "create_only",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "When set, refuse with `409 secret_changed` unless a local secret exists with this revision.",
+            "in": "query",
+            "name": "revision",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
             "$ref": "#/components/parameters/UiMutationHeader"
           },
           {
@@ -35800,7 +35788,14 @@
             "$ref": "#/components/responses/Unauthenticated"
           },
           "409": {
-            "$ref": "#/components/responses/DatasetReplaced"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Refused, by `error.code`: `secret_exists` when `create_only=true` and a local secret already exists, or `read_only_source` for a name another source provides. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "503": {
             "$ref": "#/components/responses/Starting"
@@ -35826,7 +35821,7 @@
             "ui": []
           }
         ],
-        "summary": "Set a secret's value: a new revision, sent sealed to each edge that needs it (409 read_only_source for a name another source provides)",
+        "summary": "Create or update a local secret's value and/or display name: setting value produces a new revision sent sealed to each edge that needs it; updating only display_name preserves the stored value, revision and `${secret:name}` references (409 secret_exists when create_only=true and a local secret exists; 409 read_only_source for a name another source provides)",
         "tags": [
           "secrets"
         ]

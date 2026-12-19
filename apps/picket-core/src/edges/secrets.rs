@@ -62,6 +62,9 @@ pub struct SecretOnEdge {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct SecretView {
     pub name: String,
+    /// Optional human-readable label: editable on local secrets without changing `${secret:name}`
+    /// references; source-defined on external read-only sources.
+    pub display_name: Option<String>,
     pub has_value: bool,
     /// The source that provides it (`local`: core's own store); empty for a name an edge needs
     /// that no source lists now (its source can't be reached, or nothing provides it).
@@ -122,6 +125,7 @@ pub async fn views(state: &SharedState) -> CoreResult<Vec<SecretView>> {
     out.extend(unlisted.into_iter().map(|name| {
         view(SecretEntry {
             name,
+            display_name: None,
             source: String::new(),
             writable: false,
             has_value: false,
@@ -179,6 +183,7 @@ fn view(e: SecretEntry) -> SecretView {
     SecretView {
         reference: format!("${{secret:{}}}", e.name),
         name: e.name,
+        display_name: e.display_name,
         has_value: e.has_value,
         source: e.source,
         writable: e.writable,

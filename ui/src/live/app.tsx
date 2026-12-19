@@ -14,10 +14,22 @@ import { Search, X } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import type { ConnectionState } from "@/api/events";
 import { useAllAlerts, useOpenAlerts } from "@/api/queries/alerts";
+import { useSecrets } from "@/api/queries/core";
 import { useEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
 import { useUnifiNetworks } from "@/api/queries/unifi";
-import type { Alert, BundleDef, EdgeView, LookupProviderDef, NetworkView, ProfileDef } from "@/api/types";
+import type {
+  Alert,
+  BundleDef,
+  EdgeView,
+  LookupProviderDef,
+  NetworkView,
+  ProfileDef,
+  ProxyDef,
+  SecretView,
+  SqsQueueDef,
+  TrustStoreDef,
+} from "@/api/types";
 import { escapeControl } from "@/lib/text";
 import { hasDraft, useDiscardPrompt } from "../../console/drafts";
 import { icons } from "../../console/icons";
@@ -37,7 +49,7 @@ import {
   type SelectTab,
 } from "../../console/routes";
 import { ConsoleShell, SignedOutFrame } from "../../console/shell";
-import { LiveAdministration } from "./administration";
+import { ADMIN_ACCESS_FIELDS, ADMIN_CORE_PORTS, LiveAdministration } from "./administration";
 import { LiveAlertInspector, LiveAlertsPage } from "./alerts";
 import { LiveClientInspector, LiveClientsPage } from "./clients";
 import { LiveDiagnosticsPage } from "./diagnostics";
@@ -48,8 +60,12 @@ import { LiveOverview } from "./overview";
 import { LiveProfileInspector, LiveProfilesPage } from "./profiles";
 import { LiveProvider, useLiveSession } from "./provider";
 import { LiveProxiesPage, LiveProxyInspector } from "./proxies";
+import { LiveQueueInspector, LiveQueuesPage } from "./queues";
+import { LiveBackupPage, LiveLanCaPage } from "./recovery";
+import { secretDisplayName } from "./references";
 import { LiveBundleInspector, LiveBundlesPage, NotFoundPage, UnavailablePage } from "./resources";
-import { LiveSettingsPage } from "./settings";
+import { LiveSecretInspector, LiveSecretsPage } from "./secrets";
+import { LIVE_SETTINGS_FIELDS, LiveSettingsPage } from "./settings";
 import {
   FirstRunSetup,
   IncompleteSignOutBanner,
@@ -58,6 +74,7 @@ import {
 } from "./sign-in";
 import { LiveSystemStatus } from "./status";
 import { LiveTimePicker } from "./time-range";
+import { LiveTrustStoreInspector, LiveTrustStoresPage } from "./trust-stores";
 import { DEFAULT_PRESET_HOURS, presetRange, type TimeSpan } from "../../console/time-span";
 import {
   LiveUpstreamGroupInspector,
@@ -182,31 +199,77 @@ function collectNetworkFinderResults(networks: NetworkView[] | undefined, needle
   return capFinderGroup("networks", matches, term);
 }
 
-type FinderInputs = {
-  term: string;
-  edges: EdgeView[] | undefined;
-  profiles: ProfileDef[] | undefined;
-  networks: NetworkView[] | undefined;
-  bundles: BundleDef[] | undefined;
-  upstreams: { id?: string; name?: string }[] | undefined;
-  groups: { id?: string; name?: string }[] | undefined;
-  proxies: { id?: string; name?: string }[] | undefined;
-  lookups: LookupProviderDef[] | undefined;
-  alerts: Alert[] | undefined;
-};
+function collectSettingFinderResults(needle: string): FinderResult[] {
+  const out: FinderResult[] = [];
+  for (const field of LIVE_SETTINGS_FIELDS) {
+    const haystack = `${field.label} ${field.sectionTitle} ${field.path} ${field.aliases}`.toLowerCase();
+    if (haystack.includes(needle)) {
+      out.push({
+        page: "settings",
+        id: field.section,
+        name: field.label,
+        detail: `Settings · ${field.sectionTitle}`,
+      });
+    }
+  }
+  for (const label of ADMIN_ACCESS_FIELDS) {
+    if (`${label} https tls certificate dns doh dot`.toLowerCase().includes(needle)) {
+      out.push({ page: "admin", name: label, detail: "Administration · HTTPS and DNS" });
+    }
+  }
+  for (const [, label, base] of ADMIN_CORE_PORTS) {
+    if (`${label} core ports ${base}`.toLowerCase().includes(needle)) {
+      out.push({ page: "admin", name: label, detail: "Administration · Core ports" });
+    }
+  }
+  if ("permitted zones lan ca root certificate rotate".includes(needle)) {
+    out.push({ page: "ca", name: "Permitted zones & root rotation", detail: "LAN CA" });
+  }
+  return out.slice(0, 8);
+}
 
-function buildFinderResults({
-  term,
-  edges,
-  profiles,
-  networks,
-  bundles,
-  upstreams,
-  groups,
-  proxies,
-  lookups,
-  alerts,
-}: FinderInputs): FinderResult[] {
+function collectSecretFinderResults(secrets: readonly SecretView[] | undefined, needle: string, term: string): FinderResult[] {
+  const matches: FinderResult[] = [];
+  for (const s of secrets ?? []) {
+    const label = secretDisplayName(s);
+    if (label.toLowerCase().includes(needle) || s.name.toLowerCase().includes(needle)) {
+      matches.push({ page: "secrets", id: s.name, name: escapeControl(label), detail: "Secret" });
+    }
+  }
+  return capFinderGroup("secrets", matches, term);
+}
+
+function collectProxyFinderResults(proxies: readonly ProxyDef[] | undefined, needle: string, term: string): FinderResult[] {
+  const matches: FinderResult[] = [];
+  for (const p of proxies ?? []) {
+    const label = p.name || p.id;
+    if (
+      label.toLowerCase().includes(needle) ||
+      p.id.toLowerCase().includes(needle) ||
+      p.address.toLowerCase().includes(needle)
+    ) {
+      matches.push({ page: "proxies", id: p.id, name: escapeControl(label), detail: "Proxy" });
+    }
+  }
+  return capFinderGroup("proxies", matches, term);
+}
+
+interface FinderData {
+  edges?: EdgeView[];
+  profiles?: ProfileDef[];
+  networks?: NetworkView[];
+  bundles?: BundleDef[];
+  upstreams?: { id?: string; name?: string }[];
+  groups?: { id?: string; name?: string }[];
+  lookups?: LookupProviderDef[];
+  alerts?: Alert[];
+  secrets?: SecretView[];
+  stores?: TrustStoreDef[];
+  proxies?: ProxyDef[];
+  queues?: SqsQueueDef[];
+}
+
+function buildFinderResults(term: string, data: FinderData): FinderResult[] {
   const trimmed = term.trim();
   const needle = trimmed.toLowerCase();
   const pageHits: FinderResult[] = [];
@@ -217,19 +280,23 @@ function buildFinderResults({
     }
   }
   if (!needle) return pageHits.slice(0, 40);
-  const resultGroups = [
-    pageHits,
-    collectEdgeFinderResults(edges, needle, trimmed),
-    collectNamedFinderResults(profiles, "profiles", "Profile", needle, trimmed),
-    collectNetworkFinderResults(networks, needle, trimmed),
-    collectBundleFinderResults(bundles, needle, trimmed),
-    collectNamedFinderResults(upstreams, "upstreams", "Upstream", needle, trimmed),
-    collectNamedFinderResults(groups, "groups", "Upstream group", needle, trimmed),
-    collectNamedFinderResults(proxies, "proxies", "Proxy", needle, trimmed),
-    collectLookupFinderResults(lookups, needle, trimmed),
-    collectAlertFinderResults(alerts, needle, trimmed),
+  const groups = [
+    pageHits.slice(0, 8),
+    collectSettingFinderResults(needle),
+    collectEdgeFinderResults(data.edges, needle, trimmed),
+    collectNamedFinderResults(data.profiles, "profiles", "Profile", needle, trimmed),
+    collectNetworkFinderResults(data.networks, needle, trimmed),
+    collectBundleFinderResults(data.bundles, needle, trimmed),
+    collectNamedFinderResults(data.upstreams, "upstreams", "Upstream", needle, trimmed),
+    collectNamedFinderResults(data.groups, "groups", "Upstream group", needle, trimmed),
+    collectLookupFinderResults(data.lookups, needle, trimmed),
+    collectAlertFinderResults(data.alerts, needle, trimmed),
+    collectSecretFinderResults(data.secrets, needle, trimmed),
+    collectNamedFinderResults(data.stores, "stores", "Trust store", needle, trimmed),
+    collectProxyFinderResults(data.proxies, needle, trimmed),
+    collectNamedFinderResults(data.queues, "queues", "SQS queue", needle, trimmed),
   ];
-  return resultGroups.flat().slice(0, 40);
+  return groups.flat();
 }
 
 function moveFinderFocus(e: ReactKeyboardEvent<HTMLAnchorElement>, input: HTMLInputElement | null) {
@@ -293,21 +360,26 @@ function LiveFinder({ go, close }: Readonly<{ go: Go; close: () => void }>) {
   const groupsQuery = useEntities("upstream-groups");
   const proxiesQuery = useEntities("proxies");
   const lookupsQuery = useEntities("lookup-providers");
+  const secretsQuery = useSecrets();
+  const storesQuery = useEntities("trust-stores");
+  const queuesQuery = useEntities("sqs-queues");
   const alerts = alertsQuery.data ?? openAlertsQuery.data;
 
   const results = useMemo(
     () =>
-      buildFinderResults({
-        term,
+      buildFinderResults(term, {
         edges: edgesQuery.data,
         profiles: profilesQuery.data,
         networks: networksQuery.data,
         bundles: bundlesQuery.data,
         upstreams: upstreamsQuery.data,
         groups: groupsQuery.data,
-        proxies: proxiesQuery.data,
         lookups: lookupsQuery.data,
         alerts,
+        secrets: secretsQuery.data,
+        stores: storesQuery.data,
+        proxies: proxiesQuery.data,
+        queues: queuesQuery.data,
       }),
     [
       term,
@@ -317,9 +389,12 @@ function LiveFinder({ go, close }: Readonly<{ go: Go; close: () => void }>) {
       bundlesQuery.data,
       upstreamsQuery.data,
       groupsQuery.data,
-      proxiesQuery.data,
       lookupsQuery.data,
       alerts,
+      secretsQuery.data,
+      storesQuery.data,
+      proxiesQuery.data,
+      queuesQuery.data,
     ],
   );
 
@@ -334,7 +409,7 @@ function LiveFinder({ go, close }: Readonly<{ go: Go; close: () => void }>) {
             <input
               ref={input}
               aria-label="Search everywhere"
-              placeholder="Search pages, alerts, gateways, bundles, upstreams, proxies and lookups"
+              placeholder="Search pages, settings, alerts, gateways, upstreams, secrets and resources"
               value={term}
               onChange={(e) => setTerm(e.target.value)}
               onKeyDown={handleFinderInputKey}
@@ -552,8 +627,14 @@ function LiveInspectorContent({
       return <LiveUpstreamInspector key={id} upstreamId={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
     case "groups":
       return <LiveUpstreamGroupInspector key={id} groupId={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
+    case "secrets":
+      return <LiveSecretInspector key={id} secretName={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
+    case "stores":
+      return <LiveTrustStoreInspector key={id} storeId={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
     case "proxies":
       return <LiveProxyInspector key={id} proxyId={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
+    case "queues":
+      return <LiveQueueInspector key={id} queueId={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
     default:
       return <LiveLookupInspector key={id} providerId={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
   }
@@ -579,7 +660,6 @@ function LivePageContent({
   const { page, id, search, filters, notFound } = route;
   if (notFound) return <NotFoundPage path={notFound} go={go} />;
   const onSearchChange = (next: string) => updateRoute({ search: next });
-
   switch (page) {
     case "overview":
       return <LiveOverview go={go} range={range} onRangeChange={onRangeChange} />;
@@ -588,7 +668,11 @@ function LivePageContent({
     case "admin":
       return <LiveAdministration />;
     case "settings":
-      return <LiveSettingsPage go={go} />;
+      return <LiveSettingsPage section={id} go={go} />;
+    case "ca":
+      return <LiveLanCaPage go={go} />;
+    case "backup":
+      return <LiveBackupPage />;
     case "alerts":
       return (
         <LiveAlertsPage
@@ -706,6 +790,39 @@ function LivePageContent({
           selectedId={id}
           rowLink={rowLink("lookups")}
           selectRow={selectRow("lookups")}
+          search={search}
+          onSearchChange={onSearchChange}
+          go={go}
+        />
+      );
+    case "secrets":
+      return (
+        <LiveSecretsPage
+          selectedId={id}
+          rowLink={rowLink("secrets")}
+          selectRow={selectRow("secrets")}
+          search={search}
+          onSearchChange={onSearchChange}
+          go={go}
+        />
+      );
+    case "stores":
+      return (
+        <LiveTrustStoresPage
+          selectedId={id}
+          rowLink={rowLink("stores")}
+          selectRow={selectRow("stores")}
+          search={search}
+          onSearchChange={onSearchChange}
+          go={go}
+        />
+      );
+    case "queues":
+      return (
+        <LiveQueuesPage
+          selectedId={id}
+          rowLink={rowLink("queues")}
+          selectRow={selectRow("queues")}
           search={search}
           onSearchChange={onSearchChange}
           go={go}
@@ -1005,7 +1122,10 @@ function LiveAuthenticatedShell({
       page === "upstreams" ||
       page === "groups" ||
       page === "proxies" ||
-      page === "lookups");
+      page === "lookups" ||
+      page === "secrets" ||
+      page === "stores" ||
+      page === "queues");
 
   useEffect(() => {
     if (!active) return;

@@ -74,9 +74,9 @@ function normalized(stored: Rec, leaves: readonly string[], defaults: Rec): Rec 
   return out;
 }
 
-/** Core's log retention for every edge, as the renderer sends it (edges/render.rs `log_retention_h`): the query-log retention in whole hours, rounded up, at least 1. */
-export function edgeRetentionH(queryLogs: string = (fixtures["/settings"] as { settings: { retention: { query_logs: string } } }).settings.retention.query_logs): number {
-  const secs = durationSecs(queryLogs);
+/** Core's log retention for every edge, as the renderer sends it (edges/render.rs `log_retention_h`): short-term retention in whole hours, rounded up, at least 1. */
+export function edgeRetentionH(shortTerm: string = (fixtures["/settings"] as { settings: { retention: { short_term: string } } }).settings.retention.short_term): number {
+  const secs = durationSecs(shortTerm);
   return secs === null ? 72 : Math.max(1, Math.ceil(secs / 3600));
 }
 

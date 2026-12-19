@@ -157,6 +157,7 @@ function AlertHistoryPanel({ detail, edges, go }: { detail: AlertDetail; edges: 
         rows={[
           { label: "First seen", value: timestamp(alert.first_seen) },
           { label: "Last seen", value: relativeTime(alert.last_seen) },
+          ...(alert.resolved_at ? [{ label: "Resolved at", value: timestamp(alert.resolved_at) }] : []),
           { label: "Occurrences", value: fmt(alert.count) },
           { label: "Area", value: capitalise(alert.area) },
           { label: "Type", value: alert.type === "security" ? "Security" : "Operational" },

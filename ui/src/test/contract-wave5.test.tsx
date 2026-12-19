@@ -7,7 +7,7 @@ import { contractViolations } from "@/test/contract";
 
 describe("the contract the mocks check for the logs, lookups, DNSSEC and settings endpoints", () => {
   const q = (s = "") => new URLSearchParams(s);
-  const settings = (queryLogs: string) => (p: string) => (p === "/settings" ? { settings: { retention: { query_logs: queryLogs } } } : undefined);
+  const settings = (shortTerm: string) => (p: string) => (p === "/settings" ? { settings: { retention: { short_term: shortTerm } } } : undefined);
 
   it("models the query parameters core takes and refuses", () => {
     expect(contractViolations("GET", "/logs", q("qname=a.example&match=exact&decision=block&limit=100"), undefined)).toEqual([]);

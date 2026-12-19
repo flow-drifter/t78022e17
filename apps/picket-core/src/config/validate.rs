@@ -404,7 +404,7 @@ pub fn change_errors(before: &Model, after: &Model, now: Timestamp) -> Vec<Issue
         || before.proxies != after.proxies
         || before.lookup_providers != after.lookup_providers
         || before.bundles != after.bundles
-        || before.settings.retention.query_logs != after.settings.retention.query_logs
+        || before.settings.retention.short_term != after.settings.retention.short_term
         || before.settings.web_names() != after.settings.web_names()
         || before.settings.web.addresses != after.settings.web.addresses;
     let affected = after.edges.iter().filter_map(|(id, edge)| {

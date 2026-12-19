@@ -445,7 +445,7 @@ pub fn sync_providers(model: &Model) -> BTreeSet<String> {
 /// whole hours so it never drops a record core would still accept: every edge's
 /// `logging.retention_h`, whatever its settings store (#71, `config::edge_live`).
 pub fn log_retention_h(settings: &crate::settings::Settings) -> u32 {
-    u32::try_from(settings.retention.query_logs.as_secs().div_ceil(3600))
+    u32::try_from(settings.retention.short_term.as_secs().div_ceil(3600))
         .unwrap_or(72)
         .max(1)
 }
@@ -2331,7 +2331,7 @@ mod tests {
     fn spool_retention_rounds_up_and_missing_verdict_sets_are_reported() {
         let mut m = model();
         // The edge keeps spooled records at least as long as core accepts them.
-        m.settings.retention.query_logs = picket_api::DurationStr::minutes(90);
+        m.settings.retention.short_term = picket_api::DurationStr::minutes(90);
         let mut s = state();
         s.verdict_set_heads.clear();
         let r = render(&m, "e-01", &s).unwrap();
@@ -2362,7 +2362,7 @@ mod tests {
     #[test]
     fn objects_past_the_edge_bounds_are_refused_and_retention_fits() {
         let mut m = model();
-        m.settings.retention.query_logs = picket_api::DurationStr::secs(366 * 86_400);
+        m.settings.retention.short_term = picket_api::DurationStr::secs(366 * 86_400);
         let r = render(&m, "e-01", &state()).unwrap();
         assert!(picket_api::edge_limits::LOG_RETENTION_H.contains(&r.config.logging.retention_h));
         let mut s = state();

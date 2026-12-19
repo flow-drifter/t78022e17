@@ -586,12 +586,32 @@ pub async fn rotate_from_base(
     base: Option<String>,
 ) -> CoreResult<Snapshot> {
     let st = state.clone();
-    tokio::spawn(async move { rotate_owned(&st, zones, patch, from, actor, base).await })
+    tokio::spawn(async move { rotate_owned(&st, zones, patch, from, actor, base, false).await })
         .await
         .map_err(|e| CoreError::Other(anyhow::anyhow!("the rotation stopped: {e}")))?
 }
 
-/// The rotation itself ([`rotate`]), holding the lock throughout.
+/// Replaces the LAN CA root explicitly (`POST lanca/rotate`), even when `zones` matches the
+/// current root's zones (same-zone rotation). Refuses stale `from` (`409 lanca_root_changed`),
+/// stale `base` (`409 settings_changed`), unsynchronised wall clock (`503`), and invalid zones
+/// or orphaned names (`422`).
+pub async fn rotate_explicit_from_base(
+    state: &SharedState,
+    zones: Vec<String>,
+    from: String,
+    actor: Actor,
+    base: Option<String>,
+) -> CoreResult<Snapshot> {
+    let st = state.clone();
+    tokio::spawn(
+        async move { rotate_owned(&st, zones, serde_json::json!({}), from, actor, base, true).await },
+    )
+    .await
+    .map_err(|e| CoreError::Other(anyhow::anyhow!("the rotation stopped: {e}")))?
+}
+
+/// The rotation itself ([`rotate`]), holding the lock throughout. When `force` is true
+/// (`POST lanca/rotate`), a rotation runs even when `zones` equals the current root's zones.
 async fn rotate_owned(
     state: &SharedState,
     zones: Vec<String>,
@@ -599,11 +619,13 @@ async fn rotate_owned(
     from: String,
     actor: Actor,
     base: Option<String>,
+    force: bool,
 ) -> CoreResult<Snapshot> {
     let rt = &state.lanca_rt;
     let _serial = rt.lock.lock().await;
     let old = state.lanca.load_full();
-    if same_zones(old.zones(), &zones) {
+    let zones_changed = !same_zones(old.zones(), &zones);
+    if !force && !zones_changed {
         // A rotation to these zones finished meanwhile: the rest of the patch is a plain save
         // (an empty one still refused from a stale base, as any write from it).
         if patch.as_object().is_some_and(|p| p.is_empty()) {
@@ -631,12 +653,14 @@ async fn rotate_owned(
         return Err(CoreError::Invalid("settings are a JSON object".into()));
     };
     obj.remove("lanca.zones");
-    match obj.get_mut("lanca").and_then(Value::as_object_mut) {
-        Some(l) => {
-            l.insert("zones".into(), serde_json::json!(zones));
-        }
-        None => {
-            obj.insert("lanca".into(), serde_json::json!({ "zones": zones }));
+    if zones_changed || !same_zones(&state.settings().lanca.zones, &zones) {
+        match obj.get_mut("lanca").and_then(Value::as_object_mut) {
+            Some(l) => {
+                l.insert("zones".into(), serde_json::json!(zones));
+            }
+            None => {
+                obj.insert("lanca".into(), serde_json::json!({ "zones": zones }));
+            }
         }
     }
 
@@ -705,7 +729,13 @@ async fn rotate_owned(
                             "the LAN CA root changed during the rotation; reload the settings".into(),
                         ));
                     }
-                    let new = store::apply_settings_from(tx, now, &patch, &actor, true, base.as_deref(), &modules)?;
+                    let new = if patch.as_object().is_some_and(|p| p.is_empty()) {
+                        let before = store::load_selected(tx, None, &modules)?;
+                        store::check_settings_base(&before.settings, base.as_deref())?;
+                        before.settings
+                    } else {
+                        store::apply_settings_from(tx, now, &patch, &actor, true, base.as_deref(), &modules)?
+                    };
                     if !same_zones(&new.lanca.zones, &new_zones) {
                         return Err(CoreError::Invalid("lanca.zones changed during the rotation".into()));
                     }

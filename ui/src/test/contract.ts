@@ -355,10 +355,10 @@ export function isCoreCursor(c: string): boolean {
 const isRfc3339 = (v: string) => /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/i.test(v) && !Number.isNaN(Date.parse(v));
 const printable = (v: string, max: number) => v.trim().length <= max && !/\p{Cc}/u.test(v);
 
-/** What a test's core (its `/settings` mock or fixture) keeps the query log for, in seconds (default 72 h). */
+/** What a test's core (its `/settings` mock or fixture) keeps short-term history for, in seconds (default 72 h). */
 function queryLogRetention(lookup?: Lookup): number {
-  const s = lookup?.("/settings") as { settings?: { retention?: { query_logs?: string } } } | undefined;
-  return parseDuration(s?.settings?.retention?.query_logs) ?? 72 * 3600;
+  const s = lookup?.("/settings") as { settings?: { retention?: { short_term?: string } } } | undefined;
+  return parseDuration(s?.settings?.retention?.short_term) ?? 72 * 3600;
 }
 
 /** A test's core's settings view (`/settings`: the settings, their version and the LAN CA's state). */
@@ -498,6 +498,7 @@ export function isEvidenceCursor(c: string): boolean {
  */
 const REFUSALS: Record<string, Record<number, string[]>> = {
   "PUT /settings": { 400: ["bad_request"], 404: [], 409: ["lanca_root_changed", "settings_changed"], 422: ["invalid", "validation"], 503: ["unavailable"] },
+  "POST /lanca/rotate": { 400: ["bad_request"], 404: [], 409: ["lanca_root_changed", "settings_changed"], 422: ["invalid", "validation"], 503: ["unavailable"] },
   "POST /lookup-providers/{id}/test": { 400: ["bad_request"], 404: ["not_found"], 409: ["conflict"], 422: ["invalid"], 503: ["busy"] },
   "GET /alerts/{id}/evidence": { 400: ["bad_request"], 404: ["not_found"], 409: [], 422: [] },
 };
@@ -680,6 +681,25 @@ function waveFiveRefusals(method: string, template: string, query: URLSearchPara
     const before = out.length;
     zonesRefusals(body, lookup, bad);
     if (out.length === before) settingsBaseRefusal(query, lookup, bad);
+  }
+  if (method === "POST" && template === "/lanca/rotate") {
+    const b = body && typeof body === "object" && !Array.isArray(body) ? (body as { rotate_from?: unknown; zones?: unknown }) : undefined;
+    const s = lookup?.("/settings") as SettingsLookup;
+    if (b?.zones !== undefined && b.zones !== null) {
+      if (!Array.isArray(b.zones) || b.zones.some((x) => typeof x !== "string")) {
+        bad(422, "zones is a list of DNS names");
+      } else {
+        const zones = normZones(b.zones);
+        if (!zones || zones.length === 0) bad(422, "lanca.zones needs at least one zone");
+      }
+    }
+    if (s?.lanca?.fingerprint !== undefined && typeof b?.rotate_from === "string" && b.rotate_from !== s.lanca.fingerprint) {
+      bad(409, `lanca_root_changed: rotate_from names ${b.rotate_from}, but the LAN CA root is ${s.lanca.fingerprint} now`);
+    } else if (s?.lanca?.clock_synced === false) {
+      bad(503, "unavailable: core's clock isn't synchronised");
+    } else {
+      settingsBaseRefusal(query, lookup, bad);
+    }
   }
   return out;
 }

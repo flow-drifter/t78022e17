@@ -85,7 +85,7 @@ pub struct EdgeSettings {
     pub firewall: EdgeFirewall,
     pub unifi: UnifiSettings,
     pub cache: CacheSettings,
-    /// Spool and batch settings; `retention_h` always follows core's `retention.query_logs`.
+    /// Spool and batch settings; `retention_h` always follows core's `retention.short_term`.
     pub logging: LoggingConfig,
     pub limits: Limits,
 }
@@ -1388,6 +1388,10 @@ fn collect_secret_refs(v: &Value, out: &mut Vec<String>) {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SecretMeta {
     pub name: String,
+    /// Optional human-readable label for a local secret, separate from the `${secret:name}`
+    /// reference key. Null when unset.
+    #[serde(default)]
+    pub display_name: Option<String>,
     /// The value itself is write-only and never returned.
     pub has_value: bool,
     /// Moves on with each stored value (`secrets.revision`): what a proxy route's identity

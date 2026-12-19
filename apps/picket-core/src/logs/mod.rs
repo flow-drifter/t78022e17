@@ -6,7 +6,7 @@
 //! - [`writer`]: the one thread that writes partitions (durable before the ack).
 //! - [`ingest`]: the ingest pipeline (dedupe, answers by id, `answer_missing`, unknown boots,
 //!   `edge_events`, `temp_allows`, alert effects, metrics, the ack).
-//! - [`LogRetention`]: deletes whole partitions past `retention.query_logs` (storage.md §4).
+//! - [`LogRetention`]: deletes whole partitions past `retention.short_term`.
 //! - [`analysis`]: the pass over new records after ingest (light lane, never delaying the ack):
 //!   [`attribution`] by [`replay`], [`trial`] checks, unchecked [`cold`] lookups, the [`wire`]
 //!   check; [`retro`]-match and hour closes; alert [`evidence`].
@@ -67,7 +67,7 @@ impl RetentionHook for LogRetention {
 
     fn step<'a>(&'a self, cx: &'a crate::retention::RetentionCx) -> BoxFuture<'a, anyhow::Result<Step>> {
         Box::pin(async move {
-            let window = cx.settings.retention.query_logs.as_duration();
+            let window = cx.settings.retention.short_term.as_duration();
             let now = cx.clock.now();
             let cutoff = crate::util::window_start(now, window);
             let writer = self.writer.clone();

@@ -90,7 +90,7 @@ fn scope(
     edge: Option<&str>,
 ) -> ApiResult<(Scope, RangeUsed)> {
     let now = s.clock.now();
-    let retention = crate::util::sat_i64(s.settings().retention.query_logs.as_secs());
+    let retention = crate::util::sat_i64(s.settings().retention.short_term.as_secs());
     let retained = now - jiff::SignedDuration::from_secs(retention);
     if let Some(r) = range.parse(window.is_some(), now)? {
         let (r, clipped) = r.retained(retained)?;
@@ -139,7 +139,7 @@ async fn search(
 ) -> ApiResult<Json<query::LogPage>> {
     resolve_device_filters(&s, &mut q).await?;
     let store = s.logs.writer().store().clone();
-    let retention = s.settings().retention.query_logs.as_duration();
+    let retention = s.settings().retention.short_term.as_duration();
     let clock = s.clock.clone();
     let page = tokio::task::spawn_blocking(move || query::search(&store, &q, retention, clock.now()))
         .await
@@ -153,7 +153,7 @@ async fn totals(
     ApiQuery(q): ApiQuery<query::LogTotalsQuery>,
 ) -> ApiResult<Json<query::LogTotals>> {
     let store = s.logs.writer().store().clone();
-    let retention = s.settings().retention.query_logs.as_duration();
+    let retention = s.settings().retention.short_term.as_duration();
     let most = q.most.unwrap_or(false);
     let mut q: query::LogQuery = q.into();
     resolve_device_filters(&s, &mut q).await?;
@@ -271,7 +271,7 @@ async fn devices(
     let (range, used) = match q.range.parse(false, s.clock.now())? {
         Some(r) => {
             let now = s.clock.now();
-            let retention = crate::util::sat_i64(s.settings().retention.query_logs.as_secs());
+            let retention = crate::util::sat_i64(s.settings().retention.short_term.as_secs());
             let retained = now - jiff::SignedDuration::from_secs(retention);
             let (r, clipped) = r.retained(retained)?;
             (Some(r), Some(RangeUsed::new(r, Some(retained), clipped)))

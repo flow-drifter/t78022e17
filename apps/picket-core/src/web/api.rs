@@ -520,10 +520,27 @@ fn entity_routes(r: EntityRoute) -> Routes {
 // ---------------------------------------------------------------------------------------------
 // Secrets (write-only values)
 
-#[derive(Clone, Debug, Deserialize, JsonSchema)]
+fn deserialize_opt_string<'de, D>(d: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(d).map(Some)
+}
+
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SecretValue {
-    /// The value; stored encrypted, never returned.
-    pub value: String,
+    /// The secret value; stored encrypted, never returned. Required when creating a new secret;
+    /// omit or send null to update only `display_name` without rotating the stored value or
+    /// revision.
+    #[serde(default)]
+    pub value: Option<String>,
+    /// Optional human-readable label for a local secret (1–128 characters without control
+    /// characters), shown in the UI while `${secret:name}` references keep using `name`.
+    /// Omit to keep the current display name; send null to clear it back to `name`.
+    #[serde(default, deserialize_with = "deserialize_opt_string")]
+    #[schemars(with = "Option<String>")]
+    pub display_name: Option<Option<String>>,
 }
 
 async fn list_secrets(
@@ -538,18 +555,35 @@ async fn list_secrets(
     Ok(Json(page_by_key(items, &q)?))
 }
 
+#[derive(Deserialize, JsonSchema)]
+struct SecretPutQuery {
+    /// When true, refuse with `409 secret_exists` if a local secret with this key already exists.
+    #[serde(default)]
+    create_only: bool,
+    /// When set, refuse with `409 secret_changed` unless a local secret exists with this revision.
+    #[serde(default)]
+    revision: Option<String>,
+}
+
 async fn put_secret(
     State(s): State<SharedState>,
     peer: Option<axum::Extension<PeerAddr>>,
     ApiPath(name): ApiPath<String>,
+    ApiQuery(q): ApiQuery<SecretPutQuery>,
     ApiJson(body): ApiJson<SecretValue>,
 ) -> ApiResult<Json<SecretMeta>> {
-    s.config.set_secret(name.clone(), body.value, actor(peer)).await?;
-    Ok(Json(SecretMeta {
-        name,
-        has_value: true,
-        revision: String::new(),
-    }))
+    let meta = s
+        .config
+        .update_secret(
+            name,
+            body.value,
+            body.display_name,
+            q.create_only,
+            q.revision,
+            actor(peer),
+        )
+        .await?;
+    Ok(Json(meta))
 }
 
 async fn delete_secret(
@@ -806,7 +840,7 @@ pub struct Coverage {
     pub query_logs: StoreCoverage,
     /// The metrics (`/metrics`).
     pub metrics: StoreCoverage,
-    /// Alerts (kept until deleted).
+    /// Alerts (resolved alerts age out under `retention.long_term`; open alerts stay until resolved).
     pub alerts: StoreCoverage,
     /// DNSSEC validation results.
     pub dnssec_results: StoreCoverage,
@@ -836,24 +870,24 @@ async fn coverage(State(s): State<SharedState>) -> ApiResult<Json<Coverage>> {
     Ok(Json(Coverage {
         query_logs: StoreCoverage {
             retained_from: oldest_log.map(|t| crate::util::ts(&t)),
-            retention_s: Some(settings.retention.query_logs.as_secs()),
+            retention_s: Some(settings.retention.short_term.as_secs()),
             sample_s: None,
         },
         metrics: StoreCoverage {
             retained_from: oldest_point
                 .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
                 .map(|t| crate::util::ts(&t)),
-            retention_s: Some(settings.retention.metrics.as_secs()),
+            retention_s: Some(settings.retention.short_term.as_secs()),
             sample_s: Some(30),
         },
         alerts: StoreCoverage {
             retained_from: alerts,
-            retention_s: None,
+            retention_s: Some(settings.retention.long_term.as_secs()),
             sample_s: None,
         },
         dnssec_results: StoreCoverage {
             retained_from: dnssec,
-            retention_s: Some(settings.retention.dnssec_results.as_secs()),
+            retention_s: Some(settings.retention.short_term.as_secs()),
             sample_s: None,
         },
     }))
@@ -974,7 +1008,7 @@ async fn metrics_chart(
         return Err(ApiError::bad_request("name at least one series"));
     }
     let edges = crate::metrics::query::EdgeSel::parse(q.edge.as_deref());
-    let retention = crate::util::sat_i64(s.settings().retention.metrics.as_secs());
+    let retention = crate::util::sat_i64(s.settings().retention.short_term.as_secs());
     let (series2, edges2) = (series.clone(), edges.clone());
     let mut chart = match range {
         None => {
@@ -1214,6 +1248,38 @@ async fn put_settings(
         effects,
         ..settings_view(&s, new).await?
     }))
+}
+
+/// `POST lanca/rotate`: explicitly replaces the LAN CA root (keeping the current zones when
+/// `zones` is omitted or unchanged, or rotating to new `zones`).
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RotateLanca {
+    /// The current LAN CA root's fingerprint (`lanca.fingerprint` in `GET settings`), confirming
+    /// rotation to a new root that every device must trust again.
+    pub rotate_from: String,
+    /// Optional permitted DNS zones for the new root; omit to keep the current zones.
+    #[serde(default)]
+    pub zones: Option<Vec<String>>,
+}
+
+async fn rotate_lanca(
+    State(s): State<SharedState>,
+    peer: Option<axum::Extension<PeerAddr>>,
+    ApiQuery(q): ApiQuery<SettingsSaveQuery>,
+    ApiJson(body): ApiJson<RotateLanca>,
+) -> ApiResult<Json<SettingsView>> {
+    let base = q.base_version.filter(|b| !b.is_empty());
+    let zones = match body.zones {
+        Some(z) => {
+            crate::lanca::normalize_zones(&z).map_err(|e| ApiError::unprocessable(format!("{e:#}")))?
+        }
+        None => s.lanca.load().zones().to_vec(),
+    };
+    let new =
+        crate::lanca::rotation::rotate_explicit_from_base(&s, zones, body.rotate_from, actor(peer), base)
+            .await?;
+    Ok(Json(settings_view(&s, new).await?))
 }
 
 /// A backup file's schema (`instance/backup`).
@@ -1501,8 +1567,8 @@ pub struct ConfigChangePage {
     pub items: Vec<ConfigChange>,
     /// Pass as `cursor` for the next page; null on the last page.
     pub next_cursor: Option<String>,
-    /// The range read (A-1); null without `from`. The journal keeps changes for
-    /// `retention.config_changes`: a range from before that is clipped, one wholly before it is
+    /// The range read; null without `from`. The journal keeps changes for
+    /// `retention.short_term`: a range from before that is clipped, one wholly before it is
     /// `422 range_not_retained`.
     pub range: Option<super::range::RangeUsed>,
 }
@@ -1529,7 +1595,7 @@ async fn config_changes(
         return Err(ApiError::bad_request("entity and entity_id: names"));
     }
     let now = s.clock.now();
-    let retention = crate::util::sat_i64(s.settings().retention.config_changes.as_secs());
+    let retention = crate::util::sat_i64(s.settings().retention.short_term.as_secs());
     let retained = now - jiff::SignedDuration::from_secs(retention);
     let range = match q.range.parse(false, now)? {
         Some(r) => Some(r.retained(retained)?),
@@ -1643,7 +1709,7 @@ async fn list_alerts(
     } else {
         None
     };
-    // Alerts are kept until deleted: nothing older is gone, so retained_from is null.
+    // Open alerts stay indefinitely; resolved alerts age out under retention.long_term from resolved_at.
     Ok(Json(RangedPage {
         items,
         next_cursor,
@@ -1878,6 +1944,30 @@ pub fn routes() -> Routes {
             ),
             put_settings,
         )
+        .route(
+            Op::post(
+                "/lanca/rotate",
+                "rotateLanca",
+                "Explicitly replace the LAN CA root, keeping the current zones when zones is omitted or unchanged, or switching to new zones; requires rotate_from naming the current root's fingerprint",
+                "settings",
+            )
+            .query::<SettingsSaveQuery>()
+            .body::<RotateLanca>()
+            .ok::<SettingsView>()
+            .err(
+                "409",
+                "`lanca_root_changed` when rotate_from no longer names the current root, or `settings_changed` when base_version is stale. Nothing changed.",
+            )
+            .err(
+                "422",
+                "`invalid` or `validation`: empty or invalid zones, or names in use the new zones would not cover. Nothing changed.",
+            )
+            .err(
+                "503",
+                "`unavailable`: core's wall clock isn't synchronised, so no new LAN CA root is made. Nothing changed.",
+            ),
+            rotate_lanca,
+        )
         .route_with(
             Op::post(
                 "/session",
@@ -2031,11 +2121,16 @@ pub fn routes() -> Routes {
             Op::put(
                 "/secrets/{name}",
                 "putSecret",
-                "Set a secret's value: a new revision, sent sealed to each edge that needs it (409 read_only_source for a name another source provides)",
+                "Create or update a local secret's value and/or display name: setting value produces a new revision sent sealed to each edge that needs it; updating only display_name preserves the stored value, revision and `${secret:name}` references (409 secret_exists when create_only=true and a local secret exists; 409 read_only_source for a name another source provides)",
                 "secrets",
             )
-                .body::<SecretValue>()
-                .ok::<SecretMeta>(),
+            .query::<SecretPutQuery>()
+            .body::<SecretValue>()
+            .ok::<SecretMeta>()
+            .err(
+                "409",
+                "Refused, by `error.code`: `secret_exists` when `create_only=true` and a local secret already exists, or `read_only_source` for a name another source provides.",
+            ),
             put_secret,
         )
         .route(

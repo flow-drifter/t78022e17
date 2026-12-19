@@ -171,15 +171,13 @@ pub fn edges(m: &Model) -> Vec<Edge> {
         }
     }
     for (id, q) in &m.sqs_queues {
-        for name in q.secret_refs() {
-            push(
-                K::SqsQueue,
-                id,
-                "secret_access_key",
-                "credential",
-                K::Secret,
-                &name,
-            );
+        for (field, value) in [
+            ("access_key_id", &q.access_key_id),
+            ("secret_access_key", &q.secret_access_key),
+        ] {
+            for name in super::model::secret_refs_in(&serde_json::Value::String(value.clone())) {
+                push(K::SqsQueue, id, field, "credential", K::Secret, &name);
+            }
         }
         if let Some(proxy) = &q.proxy {
             push(K::SqsQueue, id, "proxy", "proxy", K::Proxy, proxy);
@@ -329,7 +327,8 @@ pub fn name_of(m: &Model, kind: EntityKind, id: &str) -> Option<String> {
         K::Feed => m.feeds.get(id).map(|e| e.name.clone()),
         K::Bundle => m.bundles.get(id).map(|e| e.name.clone()),
         K::LookupProvider => m.lookup_providers.get(id).map(|e| e.name.clone()),
-        K::Secret | K::Settings => None,
+        K::Secret => m.secrets.get(id).and_then(|s| s.display_name.clone()),
+        K::Settings => None,
     }
 }
 
@@ -338,16 +337,59 @@ pub fn exists(m: &Model, kind: EntityKind, id: &str) -> bool {
     kind == EntityKind::Settings || m.entity_value(kind, id).is_some()
 }
 
-/// What names `kind`/`id` and what it names.
+/// What names `kind`/`id` and what it names, from `m` alone.
 pub fn of(m: &Model, kind: EntityKind, id: &str) -> References {
-    let all = edges(m);
-    let item = |(k, i): &(EntityKind, String), e: &Edge| RefItem {
-        kind: *k,
-        id: i.clone(),
-        name: name_of(m, *k, i),
-        field: e.field.clone(),
-        role: e.role.to_string(),
-        exists: exists(m, *k, i),
+    of_with(m, &[], &[], kind, id)
+}
+
+/// What names `kind`/`id` and what it names, including UniFi controller credentials and trust
+/// stores (`controllers`) and external secrets (`secrets`).
+pub fn of_with(
+    m: &Model,
+    controllers: &[crate::unifi::Controller],
+    secrets: &[super::sources::SecretEntry],
+    kind: EntityKind,
+    id: &str,
+) -> References {
+    let mut all = edges(m);
+    for c in controllers {
+        all.push(Edge {
+            from: (EntityKind::Edge, c.edge.clone()),
+            field: "unifi.api_key_secret".to_string(),
+            role: "credential",
+            to: (EntityKind::Secret, c.api_key_secret.clone()),
+        });
+        if let Some(t) = &c.trust_store {
+            all.push(Edge {
+                from: (EntityKind::Edge, c.edge.clone()),
+                field: "unifi.trust_store".to_string(),
+                role: "trust",
+                to: (EntityKind::TrustStore, t.clone()),
+            });
+        }
+    }
+    all.sort();
+    all.dedup();
+    let secret_entry = |name: &str| secrets.iter().find(|e| e.name == name);
+    let item = |(k, i): &(EntityKind, String), e: &Edge| {
+        let name = if *k == EntityKind::Secret {
+            name_of(m, *k, i).or_else(|| secret_entry(i).and_then(|s| s.display_name.clone()))
+        } else {
+            name_of(m, *k, i)
+        };
+        let item_exists = if *k == EntityKind::Secret {
+            exists(m, *k, i) || secret_entry(i).is_some()
+        } else {
+            exists(m, *k, i)
+        };
+        RefItem {
+            kind: *k,
+            id: i.clone(),
+            name,
+            field: e.field.clone(),
+            role: e.role.to_string(),
+            exists: item_exists,
+        }
     };
     let used_by = all
         .iter()

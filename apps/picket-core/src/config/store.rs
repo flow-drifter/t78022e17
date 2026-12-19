@@ -660,20 +660,22 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
     }
 
     if want(EntityKind::Secret) {
-        let mut st = conn.prepare("SELECT name, length(value_enc), revision FROM secrets")?;
+        let mut st = conn.prepare("SELECT name, display_name, length(value_enc), revision FROM secrets")?;
         let rows = st.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
             ))
         })?;
         for row in rows {
-            let (name, len, revision) = row?;
+            let (name, display_name, len, revision) = row?;
             m.secrets.insert(
                 name.clone(),
                 SecretMeta {
                     name,
+                    display_name,
                     has_value: len > 1,
                     revision,
                 },
@@ -1213,21 +1215,133 @@ pub fn set_secret(
     value: &str,
     actor: &Actor,
 ) -> CoreResult<()> {
+    update_secret(
+        tx,
+        now,
+        key,
+        name,
+        SecretUpdate {
+            value: Some(value),
+            ..Default::default()
+        },
+        actor,
+    )?;
+    Ok(())
+}
+
+/// Payload and concurrency preconditions checked inside the [`update_secret`] transaction.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SecretUpdate<'a> {
+    pub value: Option<&'a str>,
+    pub display_name: Option<Option<&'a str>>,
+    /// Refuse with `409 secret_exists` if a local secret with this key already exists.
+    pub create_only: bool,
+    /// Refuse with `409 secret_changed` unless a local secret exists with this exact revision.
+    pub expected_revision: Option<&'a str>,
+}
+
+/// Creates or updates a local secret's value and/or display name.
+///
+/// - `update.value: Some(v)` creates or rotates the stored secret value (a new revision, renewing
+///   affected UniFi controllers and proxy consumers); if `display_name` is `None`, any existing
+///   display name is preserved.
+/// - `update.value: None` updates only `display_name` on an existing local secret without touching
+///   `value_enc`, `revision`, `updated_at`, UniFi controller generations, or proxy/SQS
+///   consumers, preserving all `${secret:name}` references.
+pub fn update_secret(
+    tx: &Transaction<'_>,
+    now: jiff::Timestamp,
+    key: Option<&SecretsKey>,
+    name: &str,
+    update: SecretUpdate<'_>,
+    actor: &Actor,
+) -> CoreResult<SecretMeta> {
+    let SecretUpdate {
+        value,
+        display_name,
+        create_only,
+        expected_revision,
+    } = update;
     if !validate::is_slug(name) {
         return Err(invalid(format!(
             "{name:?} is not a valid secret name (1–64 of a-z, 0-9, - and _)"
         )));
     }
+    if create_only && expected_revision.is_some() {
+        return Err(invalid("create_only and revision cannot both be set"));
+    }
+    if value.is_none() && display_name.is_none() {
+        return Err(invalid("provide value, display_name, or both"));
+    }
+    let normalized_label = match display_name {
+        None => None,
+        Some(None) => Some(None),
+        Some(Some(raw)) => {
+            let trimmed = raw.trim();
+            if !validate::is_display_name(trimmed) {
+                return Err(invalid(
+                    "display_name must be 1–128 characters without control characters",
+                ));
+            }
+            Some(Some(trimmed.to_string()))
+        }
+    };
+    let existing: Option<(Option<String>, String)> = tx
+        .query_row(
+            "SELECT display_name, revision FROM secrets WHERE name = ?1",
+            [name],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let existed = existing.is_some();
+    if create_only && existed {
+        return Err(CoreError::ConflictCode(
+            "secret_exists",
+            format!("secret {name:?} already exists; choose a different key or edit the existing secret"),
+        ));
+    }
+    if let Some(expected) = expected_revision {
+        let actual = existing.as_ref().map(|(_, rev)| rev.as_str());
+        if actual != Some(expected) {
+            return Err(CoreError::ConflictCode(
+                "secret_changed",
+                format!("secret {name:?} changed since it was read; reload it and make the change again"),
+            ));
+        }
+    }
+
+    let Some(value) = value else {
+        let Some((_, revision)) = existing else {
+            return Err(invalid("a secret value is required when creating a new secret"));
+        };
+        let label = normalized_label.flatten();
+        tx.execute(
+            "UPDATE secrets SET display_name = ?2 WHERE name = ?1",
+            params![name, label],
+        )?;
+        journal::record(
+            tx,
+            now,
+            actor.ip.as_deref(),
+            &actor.source,
+            EntityKind::Secret,
+            name,
+            &serde_json::json!({"op": "update", "display_name": label}),
+        )?;
+        return Ok(SecretMeta {
+            name: name.to_string(),
+            display_name: label,
+            has_value: true,
+            revision,
+        });
+    };
+
     if value.is_empty() {
         return Err(invalid(
             "a secret value can't be empty; delete the secret instead",
         ));
     }
     let sealed = secrets::seal(key, name, value).map_err(|e| invalid(format!("{e:#}")))?;
-    let existed: bool = tx
-        .query_row("SELECT 1 FROM secrets WHERE name = ?1", [name], |_| Ok(()))
-        .optional()?
-        .is_some();
     if !existed {
         let n: i64 = tx.query_row("SELECT count(*) FROM secrets", [], |r| r.get(0))?;
         if usize::try_from(n).unwrap_or(usize::MAX) >= validate::max_entities(EntityKind::Secret) {
@@ -1236,13 +1350,18 @@ pub fn set_secret(
             )]));
         }
     }
+    let next_label = match normalized_label {
+        Some(explicit) => explicit,
+        None => existing.and_then(|(prev, _)| prev),
+    };
+    let revision = picket_api::ids::new_id64();
     // A new revision with every value set, the same value included: edges report the revision
     // they use, so a rotation is done only once they use this one (#169).
     tx.execute(
-        "INSERT INTO secrets(name, value_enc, revision, updated_at) VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(name) DO UPDATE SET value_enc = excluded.value_enc, revision = excluded.revision,
-            updated_at = excluded.updated_at",
-        params![name, sealed, picket_api::ids::new_id64(), crate::util::ts(&now)],
+        "INSERT INTO secrets(name, display_name, value_enc, revision, updated_at) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(name) DO UPDATE SET display_name = excluded.display_name, value_enc = excluded.value_enc,
+            revision = excluded.revision, updated_at = excluded.updated_at",
+        params![name, next_label, sealed, revision, crate::util::ts(&now)],
     )?;
     crate::unifi::store::secret_changed(tx, name)?;
     // Retire the affected feed providers' pools without resetting feed validators, and restart
@@ -1272,9 +1391,14 @@ pub fn set_secret(
         &actor.source,
         EntityKind::Secret,
         name,
-        &serde_json::json!({"op": if existed { "update" } else { "create" }, "value": "<redacted>"}),
+        &serde_json::json!({"op": if existed { "update" } else { "create" }, "value": "<redacted>", "display_name": next_label}),
     )?;
-    Ok(())
+    Ok(SecretMeta {
+        name: name.to_string(),
+        display_name: next_label,
+        has_value: true,
+        revision,
+    })
 }
 
 /// Deletes a secret; refused while a lookup provider or a feed references it.

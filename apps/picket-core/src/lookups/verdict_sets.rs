@@ -34,7 +34,7 @@
 //!   rebuilds the part with the largest overlay on that edge: this set's base (published instead of
 //!   the delta), another set's base, or a bundle part (its compaction build); the delta waits for
 //!   it.
-//! - **Retention** ([`SetRetention`]): versions and their blobs go 72 h (`retention.bundle_versions`)
+//! - **Retention** ([`SetRetention`]): versions and their blobs go after `retention.short_term` (default 72 h)
 //!   after the last edge stopped using them, kept while pinned, named in a config core serves,
 //!   reported by an online edge (`have`), or current; a blob goes once nothing names it
 //!   (`crate::blobs::unreferenced`).
@@ -1415,8 +1415,8 @@ impl crate::retention::RetentionHook for SetRetention {
         cx: &'a crate::retention::RetentionCx,
     ) -> crate::scheduler::BoxFuture<'a, Result<crate::scheduler::Step>> {
         Box::pin(async move {
-            let window = cx.settings.retention.bundle_versions.as_duration();
-            let log_window = cx.settings.retention.query_logs.as_duration();
+            let window = cx.settings.retention.short_term.as_duration();
+            let log_window = window;
             let now = cx.clock.now();
             let cutoff = crate::util::ts(&crate::util::window_start(now, window));
             let log_cutoff = crate::util::ts(&crate::util::window_start(now, log_window));

@@ -29,12 +29,12 @@ describe("the contract models core's events and answers (unit)", () => {
     // A listener still on the old root holds nothing up (#160): the same change from the current root passes.
     expect(contractViolations("PUT", "/settings", new URLSearchParams(), { lanca: { zones: ["home.arpa"], rotate_from: ROTATING.lanca.fingerprint } }, at(ROTATING))).toEqual([]);
     // A plain save from a version that is no longer the settings' is `settings_changed`, and only that.
-    const stale = contractViolations("PUT", "/settings", new URLSearchParams("base_version=0000000000000000"), { retention: { metrics: "5d" } }, at(ROTATING));
+    const stale = contractViolations("PUT", "/settings", new URLSearchParams("base_version=0000000000000000"), { retention: { short_term: "5d" } }, at(ROTATING));
     expect(stale).toEqual([expect.stringMatching(/409 settings_changed: /)]);
     expect(refusalViolations("PUT", "/settings", 409, changed, stale)).toEqual([expect.stringMatching(/answers this request 409 settings_changed/)]);
     expect(refusalViolations("PUT", "/settings", 409, moved, stale)).toEqual([]);
-    expect(contractViolations("PUT", "/settings", new URLSearchParams(`base_version=${ROTATING.version}`), { retention: { metrics: "5d" } }, at(ROTATING))).toEqual([]);
-    expect(contractViolations("PUT", "/settings", new URLSearchParams(), { retention: { metrics: "5d" } }, at(ROTATING))).toEqual([]);
+    expect(contractViolations("PUT", "/settings", new URLSearchParams(`base_version=${ROTATING.version}`), { retention: { short_term: "5d" } }, at(ROTATING))).toEqual([]);
+    expect(contractViolations("PUT", "/settings", new URLSearchParams(), { retention: { short_term: "5d" } }, at(ROTATING))).toEqual([]);
     // Through the mock core.
     mockApi([
       { method: "GET", path: "/settings", pure: true, body: () => ROTATING },
@@ -47,7 +47,7 @@ describe("the contract models core's events and answers (unit)", () => {
   it("accepts core's middleware refusals on every change, before the handler's own", () => {
     const replaced = { error: { code: "dataset_replaced", message: "an instance recovery replaced the data this page read; reload it and make the change again" } };
     const starting = { error: { code: "starting", message: "core is finishing an instance recovery; try again in a moment" } };
-    const stale = contractViolations("PUT", "/settings", new URLSearchParams("base_version=0000000000000000"), { retention: { metrics: "5d" } }, (p) => (p === "/settings" ? ROTATING : undefined));
+    const stale = contractViolations("PUT", "/settings", new URLSearchParams("base_version=0000000000000000"), { retention: { short_term: "5d" } }, (p) => (p === "/settings" ? ROTATING : undefined));
     expect(refusalViolations("PUT", "/settings", 409, replaced, stale)).toEqual([]);
     expect(refusalViolations("PUT", "/settings", 503, starting)).toEqual([]);
     expect(refusalViolations("POST", "/lookup-providers/p1/test", 409, replaced)).toEqual([]);
