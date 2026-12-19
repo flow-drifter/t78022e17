@@ -601,6 +601,10 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
             let c = Arc::clone(&edge.conditions);
             let s = Arc::clone(&edge.external_health);
             let clk = Arc::clone(&edge.clock);
+            let hb_edge = Arc::clone(&edge);
+            let on_change: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                hb_edge.heartbeat_now.notify_one();
+            });
             let mut t = tuning.external_health.clone();
             if local.ap_guard.enabled {
                 let ap_rep = crate::ap_guard::reports_dir(&edge.layout.root);
@@ -609,7 +613,13 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
                 }
             }
             sup.spawn("external-health", Kind::Background, move || {
-                crate::external_health::run(Arc::clone(&c), Arc::clone(&s), Arc::clone(&clk), t.clone())
+                crate::external_health::run(
+                    Arc::clone(&c),
+                    Arc::clone(&s),
+                    Arc::clone(&clk),
+                    Arc::clone(&on_change),
+                    t.clone(),
+                )
             });
         }
         if trial.is_none() && local.ap_guard.enabled {

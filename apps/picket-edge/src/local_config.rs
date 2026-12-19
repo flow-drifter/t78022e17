@@ -706,18 +706,18 @@ mod tests {
         assert!(def.ap_guard.listen.is_none());
 
         let ok = parse(
-            br#"{"ap_guard":{"enabled":true,"listen":"192.0.2.1:8444","report_url":"https://192.0.2.1:8444/ap-guard/report","ssh_user":"admin","ssh_key_path":"/data/picket/ap.key"}}"#,
+            br#"{"ap_guard":{"enabled":true,"listen":"192.0.2.1:8449","report_url":"https://192.0.2.1:8449/ap-guard/report","ssh_user":"admin","ssh_key_path":"/data/picket/ap.key"}}"#,
         )
         .unwrap();
-        assert_eq!(ok.ap_guard.listen, Some("192.0.2.1:8444".parse().unwrap()));
+        assert_eq!(ok.ap_guard.listen, Some("192.0.2.1:8449".parse().unwrap()));
         assert_eq!(ok.ap_guard.ssh_user.as_deref(), Some("admin"));
 
         // Port 0, unspecified listen without report_url, non-HTTPS off-loopback, wrong path, and relative paths are rejected.
         for bad in [
             r#"{"ap_guard":{"listen":"192.0.2.1:0"}}"#,
-            r#"{"ap_guard":{"listen":"0.0.0.0:8444"}}"#,
-            r#"{"ap_guard":{"report_url":"http://192.0.2.1:8444/ap-guard/report"}}"#,
-            r#"{"ap_guard":{"report_url":"https://192.0.2.1:8444/wrong"}}"#,
+            r#"{"ap_guard":{"listen":"0.0.0.0:8449"}}"#,
+            r#"{"ap_guard":{"report_url":"http://192.0.2.1:8449/ap-guard/report"}}"#,
+            r#"{"ap_guard":{"report_url":"https://192.0.2.1:8449/wrong"}}"#,
             r#"{"ap_guard":{"ssh_key_path":"relative/key"}}"#,
             r#"{"ap_guard":{"ssh_user":"-oProxyCommand=true"}}"#,
             r#"{"ap_guard":{"ssh_user":"root;rm -rf /"}}"#,

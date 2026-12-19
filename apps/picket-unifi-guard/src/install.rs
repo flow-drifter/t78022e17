@@ -678,18 +678,14 @@ pub fn run_uninstall(
 
     let mut errors = Vec::new();
 
-    // Stop timer, watcher, any in-flight check service, files service, and the guard service
-    // before deleting the status drop-in, iptables chains, and managed files so nothing can race
-    // uninstall.
+    // Stop and disable each unit individually so missing gateway-only units on `role=ap`
+    // (where watch/guard services are never installed) cannot abort disabling `check.timer`
+    // or `files.service`.
     for args in [
-        &[
-            "disable",
-            "--now",
-            CHECK_TIMER,
-            WATCH_UNIT,
-            FILES_UNIT,
-            GUARD_UNIT,
-        ][..],
+        &["disable", "--now", CHECK_TIMER][..],
+        &["disable", "--now", WATCH_UNIT][..],
+        &["disable", "--now", FILES_UNIT][..],
+        &["disable", "--now", GUARD_UNIT][..],
         &["stop", CHECK_UNIT][..],
     ] {
         match Command::new("systemctl").args(args).output() {

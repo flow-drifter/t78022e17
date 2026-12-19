@@ -1318,7 +1318,7 @@
  {
   "kind": "edge_ap_guard_deploy_failed",
   "title": "AP guard deployment failed",
-  "description": "The edge could not deploy or update picket-unifi-guard on a supported UniFi AP.",
+  "description": "An edge could not deploy or update picket-unifi-guard on a supported UniFi access point.",
   "area": "health",
   "type": "operational",
   "delay": {

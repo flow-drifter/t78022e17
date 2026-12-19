@@ -81,8 +81,14 @@ impl ExternalHealthStore {
         self.entries.load().iter().find(|e| e.name == name).cloned()
     }
 
-    pub fn update(&self, entries: Vec<ExternalHealthEntry>) {
+    /// Stores `entries` and returns `true` if the positive health snapshot changed.
+    pub fn update(&self, entries: Vec<ExternalHealthEntry>) -> bool {
+        let prev = self.entries.load();
+        if **prev == entries {
+            return false;
+        }
         self.entries.store(Arc::new(entries));
+        true
     }
 
     pub fn wake(&self) {
@@ -597,6 +603,7 @@ fn findings(
 }
 
 /// Runs one scan, syncing conditions and updating the positive external health store.
+/// Returns `true` if the positive health summary snapshot changed.
 pub fn check_with_store(
     conditions: &Conditions,
     store: &ExternalHealthStore,
@@ -604,15 +611,16 @@ pub fn check_with_store(
     now_unix: u64,
     clock_synced: bool,
     warned: &mut HashSet<PathBuf>,
-) {
+) -> bool {
     let mut warnings = Vec::new();
+    let mut changed = false;
     if let Some((current, summaries)) = scan_all(t, now_unix, clock_synced, &mut warnings) {
         conditions.sync_kinds(
             Source::ExternalHealth,
             &[EXTERNAL_HEALTH_FAILED, EXTERNAL_HEALTH_REPAIRED],
             &current,
         );
-        store.update(summaries);
+        changed = store.update(summaries);
     }
     warned.retain(|p| warnings.iter().any(|(w, _)| w == p));
     for (path, msg) in warnings {
@@ -620,6 +628,7 @@ pub fn check_with_store(
             tracing::warn!("external health check ({}): {msg}", path.display());
         }
     }
+    changed
 }
 
 #[cfg(test)]
@@ -631,14 +640,16 @@ fn check(
     warned: &mut HashSet<PathBuf>,
 ) {
     let store = ExternalHealthStore::new();
-    check_with_store(conditions, &store, t, now_unix, clock_synced, warned);
+    let _ = check_with_store(conditions, &store, t, now_unix, clock_synced, warned);
 }
 
-/// Scans at start, on store wakeups, and every `t.every`.
+/// Scans at start, on store wakeups, and every `t.every`, invoking `on_change` after the
+/// positive health store updates so outbound heartbeats carry the freshly scanned report.
 pub async fn run(
     conditions: Arc<Conditions>,
     store: Arc<ExternalHealthStore>,
     clock: Arc<Clock>,
+    on_change: Arc<dyn Fn() + Send + Sync>,
     t: ExternalHealthTuning,
 ) -> anyhow::Result<()> {
     let mut warned = HashSet::new();
@@ -646,11 +657,15 @@ pub async fn run(
         let now_unix = u64::try_from(Timestamp::now().as_second()).unwrap_or(0);
         let synced = clock.synced();
         let (c, s, tt) = (Arc::clone(&conditions), Arc::clone(&store), t.clone());
-        warned = tokio::task::spawn_blocking(move || {
-            check_with_store(&c, &s, &tt, now_unix, synced, &mut warned);
-            warned
+        let (next_warned, changed) = tokio::task::spawn_blocking(move || {
+            let changed = check_with_store(&c, &s, &tt, now_unix, synced, &mut warned);
+            (warned, changed)
         })
         .await?;
+        warned = next_warned;
+        if changed {
+            on_change();
+        }
         tokio::select! {
             () = tokio::time::sleep(t.every) => {}
             () = store.notified() => {}

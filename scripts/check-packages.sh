@@ -449,7 +449,10 @@ build_unifi_guard() {
 		say "building picket-unifi-guard (aarch64, glibc 2.31) needs zig"
 		return 1
 	}
-	cargo zigbuild --release --locked --target aarch64-unknown-linux-gnu.2.31 -p picket-unifi-guard
+	# Zig's lld omits .note.gnu.build-id unless explicitly requested; both debug-symbol checks
+	# match stripped binaries to their .debug files by GNU build ID.
+	RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-Wl,--build-id=sha1" \
+		cargo zigbuild --release --locked --target aarch64-unknown-linux-gnu.2.31 -p picket-unifi-guard
 }
 
 unifi_guard_target_dir() {

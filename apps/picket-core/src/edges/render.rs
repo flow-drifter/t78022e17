@@ -80,8 +80,9 @@ pub struct Requests {
     /// (`crate::unifi::nat::requests`).
     pub controller_nat: Vec<picket_api::unifi_nat::NatIntent>,
     pub controller_nat_rules: Vec<picket_api::unifi_nat::NatRule>,
-    /// Tested AP-mode UniFi OS devices that core wants AP guard deployed/updated on.
-    pub ap_guard_targets: Vec<picket_api::edge_config::ApGuardTarget>,
+    /// Tested AP-mode UniFi OS devices that core authorizes AP guard on (`None` while controller
+    /// authority is unavailable or snapshot is expired/unverified).
+    pub ap_guard_targets: Option<Vec<picket_api::edge_config::ApGuardTarget>>,
 }
 
 /// Whether an edge may run a synchronous lookup provider of `module`: only once the edge has

@@ -380,8 +380,9 @@ pub struct Requests {
     pub release: Option<ReleaseOffer>,
     /// Signed `picket-unifi-guard` release offered by core for AP deployments/updates.
     pub guard_release: Option<GuardReleaseOffer>,
-    /// Tested AP-mode UniFi devices that core wants AP guard deployed/updated on.
-    pub ap_guard_targets: Vec<ApGuardTarget>,
+    /// Tested AP-mode UniFi devices that core authorizes AP guard on (`None` when controller
+    /// authority is unavailable or snapshot is expired/unverified).
+    pub ap_guard_targets: Option<Vec<ApGuardTarget>>,
     /// The lookup providers the config runs, once it is at hand (`applied.flush_lookups` keeps
     /// their ids).
     pub lookup_providers: Vec<String>,
@@ -454,8 +455,7 @@ pub fn requests_of(v: &serde_json::Value) -> Requests {
                 .take(MAX_AP_GUARD_TARGETS)
                 .filter_map(|t| ApGuardTarget::deserialize(t).ok())
                 .collect()
-        })
-        .unwrap_or_default();
+        });
     // Controller writes one by one, like grants: a malformed one costs only itself.
     let controller = crate::controller::ControllerRequests {
         writes: r
@@ -1058,7 +1058,6 @@ impl Convergence {
         self.apply_secrets(&f).await;
         self.edge.controller.set_requests(f.requests.controller.clone());
         self.edge.ap_guard.set_desired(crate::ap_guard::ApGuardDesired {
-            received: true,
             guard_release: f.requests.guard_release.clone(),
             targets: f.requests.ap_guard_targets.clone(),
         });

@@ -32,8 +32,8 @@ Core can also bundle a signed `picket-unifi-guard` release for automated AP depl
 (compiled against glibc 2.31 for Debian 11+ UniFi OS APs), `manifest.json`, and
 `manifest.json.minisig`.
 
-It uses the same Format 1 JSON schema as the edge manifest, with `arch` set to `aarch64` and
-`binaries` containing exactly one entry for `picket-unifi-guard`. The minisign trusted comment is
+It uses Format 1 JSON with `format: 1`, `version`, `arch` set to `aarch64`, and a single
+`binary` object (`name: "picket-unifi-guard"`, `size`, `blake3`). The minisign trusted comment is
 `picket-unifi-guard-manifest <version> aarch64`, keeping guard manifests domain-separated from
 edge release manifests even when signed by the same release key.
 

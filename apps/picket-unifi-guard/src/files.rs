@@ -2111,52 +2111,56 @@ fn apply_managed_files_inner(
     let uidb_cfg = uidb_active.then_some(&cfg.uidb_loopback);
 
     let mut nginx_failed = false;
-    if let Err(err) = reconcile_nginx_files(
-        csp_cfg,
-        badge_cfg,
-        uidb_cfg,
-        paths,
-        controls.nginx,
-        opts.reload,
-        &mut summary,
-    ) {
+    if cfg.role == crate::config::Role::Gateway
+        && let Err(err) = reconcile_nginx_files(
+            csp_cfg,
+            badge_cfg,
+            uidb_cfg,
+            paths,
+            controls.nginx,
+            opts.reload,
+            &mut summary,
+        )
+    {
         nginx_failed = true;
         errors.push(format!("{err:#}"));
     }
 
     if !opts.http_only {
-        // Avoid writing production.yaml pointing at loopback if nginx rejected site-picket-uidb.conf.
-        if !(nginx_failed && uidb_active)
-            && let Err(err) = reconcile_uidb_override(
-                uidb_cfg,
-                paths.unifi_core_overrides_dir,
+        if cfg.role == crate::config::Role::Gateway {
+            // Avoid writing production.yaml pointing at loopback if nginx rejected site-picket-uidb.conf.
+            if !(nginx_failed && uidb_active)
+                && let Err(err) = reconcile_uidb_override(
+                    uidb_cfg,
+                    paths.unifi_core_overrides_dir,
+                    paths.state_path,
+                    &mut summary,
+                )
+            {
+                errors.push(format!("{err:#}"));
+            }
+
+            if let Err(err) = reconcile_systemd_log_filters(
+                cfg.log_filters.systemd,
+                paths.systemd_runtime_dir,
+                controls.systemd,
+                opts.reload,
                 paths.state_path,
                 &mut summary,
-            )
-        {
-            errors.push(format!("{err:#}"));
-        }
+            ) {
+                errors.push(format!("{err:#}"));
+            }
 
-        if let Err(err) = reconcile_systemd_log_filters(
-            cfg.log_filters.systemd,
-            paths.systemd_runtime_dir,
-            controls.systemd,
-            opts.reload,
-            paths.state_path,
-            &mut summary,
-        ) {
-            errors.push(format!("{err:#}"));
-        }
-
-        if let Err(err) = reconcile_syslog_ng_filter(
-            cfg.log_filters.syslog_ng,
-            paths.syslog_ng_conf_d,
-            controls.syslog_ng,
-            opts.reload,
-            paths.state_path,
-            &mut summary,
-        ) {
-            errors.push(format!("{err:#}"));
+            if let Err(err) = reconcile_syslog_ng_filter(
+                cfg.log_filters.syslog_ng,
+                paths.syslog_ng_conf_d,
+                controls.syslog_ng,
+                opts.reload,
+                paths.state_path,
+                &mut summary,
+            ) {
+                errors.push(format!("{err:#}"));
+            }
         }
 
         if let Err(err) = reconcile_bluetooth_block(
@@ -2809,84 +2813,86 @@ pub fn verify_managed_files_with(
         },
     };
 
-    // 1. Console CSP nginx drop-in
-    let csp_path = csp_config_path(paths.csp.http_config_dir);
-    let csp_expected = cfg
-        .console_csp
-        .enabled
-        .then(|| render_csp_nginx_conf(&cfg.console_csp, paths.csp));
-    tracker.check_file(&csp_path, csp_expected.as_deref(), "console CSP config", false);
+    if cfg.role == crate::config::Role::Gateway {
+        // 1. Console CSP nginx drop-in
+        let csp_path = csp_config_path(paths.csp.http_config_dir);
+        let csp_expected = cfg
+            .console_csp
+            .enabled
+            .then(|| render_csp_nginx_conf(&cfg.console_csp, paths.csp));
+        tracker.check_file(&csp_path, csp_expected.as_deref(), "console CSP config", false);
 
-    // 2. Console status badge nginx drop-in + script
-    let badge_active = if cfg.console_badge.enabled {
-        match controls.nginx.supports_sub_filter() {
-            Ok(supported) => supported,
-            Err(err) => {
-                eprintln!(
-                    "WARNING: cannot check nginx http_sub_module support: {err:#}; skipping console badge"
-                );
-                false
+        // 2. Console status badge nginx drop-in + script
+        let badge_active = if cfg.console_badge.enabled {
+            match controls.nginx.supports_sub_filter() {
+                Ok(supported) => supported,
+                Err(err) => {
+                    eprintln!(
+                        "WARNING: cannot check nginx http_sub_module support: {err:#}; skipping console badge"
+                    );
+                    false
+                }
             }
+        } else {
+            false
+        };
+        let ui_nginx_path = ui_nginx_config_path(paths.csp.http_config_dir);
+        let ui_nginx_expected = badge_active.then(|| render_console_ui_nginx_conf(cfg, paths));
+        tracker.check_file(
+            &ui_nginx_path,
+            ui_nginx_expected.as_deref(),
+            "console badge nginx config",
+            false,
+        );
+        let badge_js_expected = badge_active.then(|| render_console_badge_js(&cfg.console_badge));
+        tracker.check_file(
+            paths.badge_js_path,
+            badge_js_expected.as_deref(),
+            "console badge script",
+            false,
+        );
+
+        // 3. UIDB loopback mirror + nginx site + UniFi Core override
+        let source_path = Path::new(&cfg.uidb_loopback.source_path);
+        let source_exists = path_is_file(source_path);
+        let seed_exists = path_is_file(paths.uidb_seed_path);
+        let uidb_active = cfg.uidb_loopback.enabled && (source_exists || seed_exists);
+
+        if uidb_active && !source_exists {
+            tracker.out.failures.push(format!(
+                "uidb loopback mirror missing at {} (seed available at {}; run 'apply-files' or 'check --repair')",
+                source_path.display(),
+                paths.uidb_seed_path.display()
+            ));
         }
-    } else {
-        false
-    };
-    let ui_nginx_path = ui_nginx_config_path(paths.csp.http_config_dir);
-    let ui_nginx_expected = badge_active.then(|| render_console_ui_nginx_conf(cfg, paths));
-    tracker.check_file(
-        &ui_nginx_path,
-        ui_nginx_expected.as_deref(),
-        "console badge nginx config",
-        false,
-    );
-    let badge_js_expected = badge_active.then(|| render_console_badge_js(&cfg.console_badge));
-    tracker.check_file(
-        paths.badge_js_path,
-        badge_js_expected.as_deref(),
-        "console badge script",
-        false,
-    );
 
-    // 3. UIDB loopback mirror + nginx site + UniFi Core override
-    let source_path = Path::new(&cfg.uidb_loopback.source_path);
-    let source_exists = path_is_file(source_path);
-    let seed_exists = path_is_file(paths.uidb_seed_path);
-    let uidb_active = cfg.uidb_loopback.enabled && (source_exists || seed_exists);
+        let uidb_nginx_path = uidb_nginx_config_path(paths.csp.http_config_dir);
+        let uidb_nginx_expected = uidb_active.then(|| render_uidb_nginx_conf(&cfg.uidb_loopback));
+        tracker.check_file(
+            &uidb_nginx_path,
+            uidb_nginx_expected.as_deref(),
+            "uidb loopback nginx config",
+            false,
+        );
 
-    if uidb_active && !source_exists {
-        tracker.out.failures.push(format!(
-            "uidb loopback mirror missing at {} (seed available at {}; run 'apply-files' or 'check --repair')",
-            source_path.display(),
-            paths.uidb_seed_path.display()
-        ));
+        let uidb_yaml_path = uidb_override_path(paths.unifi_core_overrides_dir);
+        let uidb_yaml_expected = uidb_active.then(|| render_uidb_override_yaml(&cfg.uidb_loopback));
+        tracker.check_file(
+            &uidb_yaml_path,
+            uidb_yaml_expected.as_deref(),
+            "UniFi Core override",
+            true,
+        );
+
+        if (cfg.console_csp.enabled || badge_active || uidb_active) && !controls.nginx.is_running() {
+            tracker
+                .out
+                .failures
+                .push("managed nginx integration enabled, but nginx is not running".to_string());
+        }
+
+        verify_log_filter_files(cfg, paths, controls, &mut tracker);
     }
-
-    let uidb_nginx_path = uidb_nginx_config_path(paths.csp.http_config_dir);
-    let uidb_nginx_expected = uidb_active.then(|| render_uidb_nginx_conf(&cfg.uidb_loopback));
-    tracker.check_file(
-        &uidb_nginx_path,
-        uidb_nginx_expected.as_deref(),
-        "uidb loopback nginx config",
-        false,
-    );
-
-    let uidb_yaml_path = uidb_override_path(paths.unifi_core_overrides_dir);
-    let uidb_yaml_expected = uidb_active.then(|| render_uidb_override_yaml(&cfg.uidb_loopback));
-    tracker.check_file(
-        &uidb_yaml_path,
-        uidb_yaml_expected.as_deref(),
-        "UniFi Core override",
-        true,
-    );
-
-    if (cfg.console_csp.enabled || badge_active || uidb_active) && !controls.nginx.is_running() {
-        tracker
-            .out
-            .failures
-            .push("managed nginx integration enabled, but nginx is not running".to_string());
-    }
-
-    verify_log_filter_files(cfg, paths, controls, &mut tracker);
     verify_bluetooth_block(cfg, paths, controls, &mut tracker);
 
     // 6. Check retired tracked files and Pass 2 untracked host files when ledger is configured.

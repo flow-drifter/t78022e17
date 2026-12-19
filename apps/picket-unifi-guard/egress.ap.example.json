@@ -9,7 +9,7 @@
   },
   "health_report": {
     "enabled": false,
-    "url": "https://192.0.2.1:8444/ap-guard/report",
+    "url": "https://192.0.2.1:8449/ap-guard/report",
     "token_file": "/data/picket-unifi-guard/ap-report-token",
     "report_name": "picket-unifi-guard-ap",
     "pin_sha256": null

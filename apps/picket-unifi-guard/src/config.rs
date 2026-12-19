@@ -276,7 +276,7 @@ pub struct BluetoothBlockConfig {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HealthReportConfig {
     pub enabled: bool,
-    /// Scheme + host + port origin (e.g. `https://192.0.2.1:8444`).
+    /// Scheme + host + port origin (e.g. `https://192.0.2.1:8449`).
     pub origin_url: String,
     /// Absolute request path (default `/ap-guard/report`).
     pub path: String,
@@ -1866,7 +1866,7 @@ mod tests {
                 "role": "ap",
                 "health_report": {{
                     "enabled": true,
-                    "url": "https://192.0.2.1:8444/ap-guard/report",
+                    "url": "https://192.0.2.1:8449/ap-guard/report",
                     "token_file": "/data/picket-unifi-guard/ap-report-token",
                     "report_name": "picket-unifi-guard-ap-020000000001",
                     "pin_sha256": "{pin}"
@@ -1875,27 +1875,27 @@ mod tests {
         ))
         .unwrap();
         assert!(ok.health_report.enabled);
-        assert_eq!(ok.health_report.origin_url, "https://192.0.2.1:8444");
+        assert_eq!(ok.health_report.origin_url, "https://192.0.2.1:8449");
         assert_eq!(ok.health_report.path, "/ap-guard/report");
         assert_eq!(ok.health_report.pin_sha256.as_deref(), Some(pin.as_str()));
 
         // Missing pin for non-loopback HTTPS is refused
         assert!(
             parse_config_str(
-                r#"{"role":"ap","health_report":{"enabled":true,"url":"https://192.0.2.1:8444/ap-guard/report"}}"#
+                r#"{"role":"ap","health_report":{"enabled":true,"url":"https://192.0.2.1:8449/ap-guard/report"}}"#
             )
             .is_err()
         );
         // Plain HTTP off loopback is refused
         assert!(
             parse_config_str(&format!(
-                r#"{{"role":"ap","health_report":{{"enabled":true,"url":"http://192.0.2.1:8444/ap-guard/report","pin_sha256":"{pin}"}}}}"#
+                r#"{{"role":"ap","health_report":{{"enabled":true,"url":"http://192.0.2.1:8449/ap-guard/report","pin_sha256":"{pin}"}}}}"#
             ))
             .is_err()
         );
         // Loopback HTTP allowed for local tests without pin
         let lb = parse_config_str(
-            r#"{"role":"ap","health_report":{"enabled":true,"url":"http://127.0.0.1:8444/ap-guard/report"}}"#,
+            r#"{"role":"ap","health_report":{"enabled":true,"url":"http://127.0.0.1:8449/ap-guard/report"}}"#,
         )
         .unwrap();
         assert!(lb.health_report.enabled);

@@ -200,8 +200,11 @@ pub struct Requests {
     pub controller_nat_rules: Vec<crate::unifi_nat::NatRule>,
     /// Supported AP-mode UniFi OS devices core authorizes this edge to deploy or update
     /// `picket-unifi-guard` onto, at most [`MAX_AP_GUARD_TARGETS`].
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub ap_guard_targets: Vec<ApGuardTarget>,
+    /// `None` means controller authority is unavailable or the snapshot is expired/unverified;
+    /// edges pause deploys without revoking pins, tokens, or reports. `Some(targets)` is the
+    /// authoritative set of adopted tested APs (each carrying its `connected` state).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ap_guard_targets: Option<Vec<ApGuardTarget>>,
 }
 
 /// Most AP guard deployment targets one manifest carries.
@@ -233,6 +236,9 @@ pub struct ApGuardTarget {
     pub name: String,
     pub model: String,
     pub ip: Ipv4Addr,
+    /// Whether the controller currently reports the AP online (`connected`); edges skip SSH
+    /// deploys while `false` without revoking its host-key pin, bearer token, or health report.
+    pub connected: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
