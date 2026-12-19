@@ -62,6 +62,7 @@ export const qk = {
   browserExtension: ["browser-extension"] as const,
   bundleStatus: ["bundles", "status"] as const,
   bundle: (id: string, part: string) => ["bundles", id, part] as const,
+  bundleRewritePrecedence: (params: object) => ["bundles", "rewrite-precedence", params] as const,
   downloadModules: ["modules", "download"] as const,
   lookupModules: ["modules", "lookup"] as const,
   upstreamPresets: ["upstream-presets"] as const,

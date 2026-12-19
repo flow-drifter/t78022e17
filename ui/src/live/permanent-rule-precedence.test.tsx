@@ -1,0 +1,901 @@
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import type { BundleDef, Explanation, FeedDef, ProfileDef } from "@/api/types";
+import { makeQueryClient } from "@/lib/query-client";
+import { mockApi, reply, type Call } from "@/test/mock-api";
+import {
+  LivePermanentRule,
+  resolveLivePermanentRuleDestinations,
+} from "./permanent-rule";
+import { LiveProvider } from "./provider";
+import { LiveQueryInspector } from "./query-inspector";
+import type { Go, SelectTab } from "../../console/routes";
+
+const noopGo: Go = Object.assign(() => {}, {
+  link: () => ({ href: "#", onClick: () => {} }),
+});
+const noopTab: SelectTab = Object.assign(() => {}, {
+  link: () => ({ href: "#", onClick: () => {} }),
+});
+
+function makeExplanation(
+  bundle: string,
+  name: string,
+  outcome: unknown,
+  matches: Explanation["matches"] = [],
+): Explanation {
+  return {
+    bundle,
+    name,
+    outcome,
+    step: outcome === "none" ? null : "query",
+    built: "same",
+    feed_runs: {},
+    represents: { kind: "current_feeds", head: null, built_at: null },
+    matches,
+  };
+}
+
+function makeFixtureEntities() {
+  const feeds: FeedDef[] = [
+    { id: "manual-block", name: "Manual block", format: "adblock", enabled: true },
+    { id: "canaries", name: "Canaries", format: "adblock", enabled: true },
+    { id: "kids-video", name: "Video sites", format: "adblock", enabled: true },
+    { id: "kids-social", name: "Social networks", format: "adblock", enabled: true },
+    { id: "late-manual", name: "Late manual", format: "adblock", enabled: true },
+  ];
+  const bundles: BundleDef[] = [
+    {
+      id: "block-common",
+      name: "Common blocks",
+      purpose: "block",
+      feeds: [{ feed: "manual-block" }, { feed: "canaries" }],
+    },
+    {
+      id: "block-kids",
+      name: "Kids: video and social",
+      purpose: "block",
+      feeds: [{ feed: "kids-video" }, { feed: "kids-social" }],
+    },
+    {
+      id: "block-late",
+      name: "Late blocks",
+      purpose: "block",
+      feeds: [{ feed: "late-manual" }],
+    },
+  ];
+  const profiles: ProfileDef[] = [
+    { id: "default", name: "Default", allow: [], block: ["block-common"] },
+    { id: "kids", name: "Kids", allow: [], block: ["block-common", "block-kids", "block-late"] },
+  ];
+  return { feeds, bundles, profiles };
+}
+
+function makeRewriteLogDetail(id = "2026121915_e-home_boot1_99") {
+  return {
+    id,
+    ts: "2026-12-19T15:00:00Z",
+    edge: "e-home",
+    boot: "boot1",
+    seq: 99,
+    listener: "lan",
+    proto: "udp",
+    source_addr: "192.0.2.25",
+    device: "aa:bb:cc:dd:ee:42",
+    device_key: "mac:aa:bb:cc:dd:ee:42",
+    mac: "aa:bb:cc:dd:ee:42",
+    network: "net-lan",
+    profile: "kids",
+    selected: "network_profile",
+    assignment: null,
+    refusal: null,
+    ctag: "kids",
+    qname: "search.example.com",
+    qtype: "A",
+    rcode: "NOERROR",
+    decision: "rewrite",
+    reason: { step: 3, kind: "bundle", bundle: "block-kids", stage: "query" },
+    answers: ["198.51.100.10"],
+    cname: ["safe.example.com"],
+    targets: [],
+    tc: false,
+    do: false,
+    truncated: false,
+    answer_missing: false,
+    incomplete: false,
+    answer_id: null,
+    wire_check: null,
+    cold_check: null,
+    cold_unchecked: [],
+    context: {
+      profile_selection: { listener: "lan", reason: "network_profile" },
+      policy: {
+        edge_config: null,
+        edge_config_recorded: null,
+        bundles: {
+          "block-kids": { head: "0123456789abcdef", recorded: "0123456789abcdef", partial: false },
+        },
+      },
+      since: { profile_changed: false, bundle_changed: [], complete: true },
+    },
+    response: {
+      incomplete: false,
+      approximate: false,
+      records: ["search.example.com. 10 IN CNAME safe.example.com."],
+      decoded: null,
+    },
+    answer: null,
+    attribution: null,
+    would_blocks: [],
+    lookups: [],
+    trace: null,
+    async_waterfall: null,
+  };
+}
+
+describe("live permanent-rule rewrite precedence model (#1102)", () => {
+  it("keeps effective earlier-bundle destinations, excludes same/later/bypassed destinations, and honors decisive feed attribution", () => {
+    const { feeds, bundles, profiles } = makeFixtureEntities();
+    const log = {
+      profile: "kids",
+      decision: "rewrite",
+      qtype: "A",
+      reason: { bundle: "block-kids" },
+    };
+    const rewriteExplain = makeExplanation(
+      "block-kids",
+      "search.example.com",
+      { rewrite: { cname: "safe.example.com" } },
+      [
+        { feed: "kids-social", line: 2, role: { overridden: "rewrite_exception" }, rule: "||search.example.com^$dnsrewrite=old.example" },
+        { feed: "kids-video", line: 5, role: "decisive", rule: "||search.example.com^$dnsrewrite=safe.example.com" },
+      ],
+    );
+
+    const res = resolveLivePermanentRuleDestinations({
+      feeds,
+      bundles,
+      profiles,
+      action: "block",
+      log,
+      ruleType: "dns",
+      explanations: {
+        "block-common": makeExplanation("block-common", "search.example.com", "none"),
+        "block-kids": rewriteExplain,
+        "block-late": makeExplanation("block-late", "search.example.com", "none"),
+      },
+    });
+    expect(res.choices.map((c) => c.feed.id)).toEqual(["manual-block", "canaries"]);
+    expect(res.overridden.map((c) => c.feed.id)).toEqual(["kids-video", "kids-social", "late-manual"]);
+    expect(res.rewrite?.bundleId).toBe("block-kids");
+    expect(res.rewrite?.feedName).toBe("Video sites");
+
+    // An exception in block-common bypasses it so block-kids still wins over every destination.
+    const bypassed = resolveLivePermanentRuleDestinations({
+      feeds,
+      bundles,
+      profiles,
+      action: "block",
+      log,
+      ruleType: "dns",
+      explanations: {
+        "block-common": makeExplanation("block-common", "search.example.com", "exception"),
+        "block-kids": rewriteExplain,
+        "block-late": makeExplanation("block-late", "search.example.com", "none"),
+      },
+    });
+    expect(bypassed.choices).toEqual([]);
+    expect(bypassed.overridden.map((c) => c.feed.id)).toEqual([
+      "manual-block",
+      "canaries",
+      "kids-video",
+      "kids-social",
+      "late-manual",
+    ]);
+
+    // An earlier bundle already blocking keeps earlier destinations eligible and still excludes rewriting/later ones.
+    const earlierBlock = resolveLivePermanentRuleDestinations({
+      feeds,
+      bundles,
+      profiles,
+      action: "block",
+      log,
+      ruleType: "dns",
+      explanations: {
+        "block-common": makeExplanation("block-common", "search.example.com", "block"),
+        "block-kids": rewriteExplain,
+      },
+    });
+    expect(earlierBlock.choices.map((c) => c.feed.id)).toEqual(["manual-block", "canaries"]);
+    expect(earlierBlock.overridden.map((c) => c.feed.id)).toEqual(["kids-video", "kids-social", "late-manual"]);
+
+    // Feed that is IP-only in block-common and DNS in block-kids does not beat block-kids for DNS targets.
+    const ipOnlyEarlierBundles: BundleDef[] = [
+      { id: "block-common", name: "Common blocks", purpose: "block", feeds: [{ feed: "manual-block", rule_types: ["ip"] }] },
+      { id: "block-kids", name: "Kids: video and social", purpose: "block", feeds: [{ feed: "manual-block", rule_types: ["dns"] }, { feed: "kids-video" }] },
+    ];
+    const ipOnlyRes = resolveLivePermanentRuleDestinations({
+      feeds,
+      bundles: ipOnlyEarlierBundles,
+      profiles,
+      action: "block",
+      log,
+      ruleType: "dns",
+      explanations: {
+        "block-common": makeExplanation("block-common", "search.example.com", "none"),
+        "block-kids": rewriteExplain,
+      },
+    });
+    expect(ipOnlyRes.choices).toEqual([]);
+    expect(ipOnlyRes.overridden.map((c) => c.feed.id)).toEqual(["manual-block", "kids-video"]);
+  });
+
+  it("matches Core host-mapping precedence (same/earlier bundle beats host_mapping; later bundle is overridden only when mapping rewrites)", () => {
+    const { feeds, bundles } = makeFixtureEntities();
+    const mappingExplain = makeExplanation(
+      "block-kids",
+      "mapped.example.com",
+      { host_mapping: ["192.0.2.9"] },
+      [{ feed: "kids-video", line: 1, role: "decisive", rule: "192.0.2.9 mapped.example.com" }],
+    );
+    const explanations = {
+      "block-common": makeExplanation("block-common", "mapped.example.com", "none"),
+      "block-kids": mappingExplain,
+      "block-late": makeExplanation("block-late", "mapped.example.com", "none"),
+    };
+
+    // With null_ip (default) and qtype A, host_mapping rewrites: earlier and same bundle beat it; later bundle does not.
+    const nullIpProfiles: ProfileDef[] = [
+      { id: "kids", name: "Kids", block_response: { type: "null_ip" }, block: ["block-common", "block-kids", "block-late"] },
+    ];
+    const nullIpRes = resolveLivePermanentRuleDestinations({
+      feeds,
+      bundles,
+      profiles: nullIpProfiles,
+      action: "block",
+      log: { profile: "kids", qtype: "A", decision: "rewrite" },
+      ruleType: "dns",
+      explanations,
+    });
+    expect(nullIpRes.rewrite?.kind).toBe("host_mapping");
+    expect(nullIpRes.choices.map((c) => c.feed.id)).toEqual(["manual-block", "canaries", "kids-video", "kids-social"]);
+    expect(nullIpRes.overridden.map((c) => c.feed.id)).toEqual(["late-manual"]);
+
+    // With nxdomain block_response or mismatched AAAA query, host_mapping already blocks rather than rewriting.
+    const nxProfiles: ProfileDef[] = [
+      { id: "kids", name: "Kids", block_response: { type: "nxdomain" }, block: ["block-common", "block-kids", "block-late"] },
+    ];
+    const nxRes = resolveLivePermanentRuleDestinations({
+      feeds,
+      bundles,
+      profiles: nxProfiles,
+      action: "block",
+      log: { profile: "kids", qtype: "A" },
+      ruleType: "dns",
+      explanations,
+    });
+    expect(nxRes.rewrite).toBeNull();
+    expect(nxRes.overridden).toEqual([]);
+
+    const aaaaRes = resolveLivePermanentRuleDestinations({
+      feeds,
+      bundles,
+      profiles: nullIpProfiles,
+      action: "block",
+      log: { profile: "kids", qtype: "AAAA" },
+      ruleType: "dns",
+      explanations,
+    });
+    expect(aaaaRes.rewrite).toBeNull();
+    expect(aaaaRes.overridden).toEqual([]);
+  });
+});
+
+describe("live query inspector and permanent-rule Block rewrite precedence (#1102)", () => {
+  it("forwards query context to Explain, keeps earlier-bundle destinations, excludes overridden ones, and appends to effective destination", async () => {
+    const { feeds, bundles, profiles } = makeFixtureEntities();
+    const detail = makeRewriteLogDetail();
+    const api = mockApi([
+      { method: "GET", path: `/logs/${detail.id}`, body: detail },
+      { method: "GET", path: "/feeds", body: { items: feeds, next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: bundles, next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: profiles, next_cursor: null } },
+      {
+        method: "GET",
+        path: "/bundles/block-common/explain",
+        body: makeExplanation("block-common", "search.example.com", "none"),
+      },
+      {
+        method: "GET",
+        path: "/bundles/block-kids/explain",
+        body: makeExplanation(
+          "block-kids",
+          "search.example.com",
+          { rewrite: { cname: "safe.example.com" } },
+          [{ feed: "kids-video", line: 4, role: "decisive", rule: "||search.example.com^$dnsrewrite=safe.example.com" }],
+        ),
+      },
+      {
+        method: "GET",
+        path: "/bundles/block-late/explain",
+        body: makeExplanation("block-late", "search.example.com", "none"),
+      },
+      {
+        method: "POST",
+        path: "/feeds/manual-block/file/lines",
+        body: { version: "v2", saved_at: "2026-12-19T15:05:00Z", size: 24 },
+      },
+    ]);
+
+    const qc = makeQueryClient({ retry: false });
+    render(
+      <LiveProvider queryClient={qc}>
+        <LiveQueryInspector
+          recordId={detail.id}
+          tab="Overview"
+          setTab={noopTab}
+          go={noopGo}
+          dismiss={() => {}}
+        />
+      </LiveProvider>,
+    );
+
+    let blockBtn: HTMLElement | null = null;
+    await waitFor(() => {
+      const btn = screen.getByRole("button", { name: "Block" });
+      expect(btn).toHaveAttribute("aria-haspopup", "dialog");
+      blockBtn = btn;
+    });
+
+    // Verify explain calls received the full query context and stopped at block-kids without needing block-late.
+    const commonExplain = api.calls.find((c) => c.path === "/bundles/block-common/explain");
+    const kidsExplain = api.calls.find((c) => c.path === "/bundles/block-kids/explain");
+    expect(commonExplain?.query.get("name")).toBe("search.example.com");
+    expect(commonExplain?.query.get("qtype")).toBe("A");
+    expect(commonExplain?.query.get("source_addr")).toBe("192.0.2.25");
+    expect(commonExplain?.query.get("client")).toBe("aa:bb:cc:dd:ee:42");
+    expect(commonExplain?.query.get("tags")).toBe("kids");
+    expect(kidsExplain).toBeDefined();
+    expect(api.calls.some((c) => c.path === "/bundles/block-late/explain")).toBe(false);
+
+    fireEvent.click(blockBtn!);
+    expect(await screen.findByText("||search.example.com^")).toBeInTheDocument();
+    expect(screen.getByText(/Only feeds checked before Kids: video and social can override/)).toBeInTheDocument();
+
+    // Destination picker keeps effective earlier feeds and excludes same/later-bundle feeds.
+    fireEvent.click(screen.getByRole("button", { name: "Change" }));
+    fireEvent.click(screen.getByRole("combobox", { name: "Manual feed" }));
+    expect(screen.getByRole("option", { name: "Manual block" })).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: "Canaries" })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: "Video sites" })).toBeNull();
+    expect(screen.queryByRole("option", { name: "Social networks" })).toBeNull();
+    expect(screen.queryByRole("option", { name: "Late manual" })).toBeNull();
+    fireEvent.click(screen.getByRole("option", { name: "Manual block" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Add block rule" }));
+    await waitFor(() => {
+      const post = api.calls.find((c) => c.method === "POST" && c.path === "/feeds/manual-block/file/lines");
+      expect(post?.body).toEqual({ lines: ["||search.example.com^"] });
+      expect(post?.query.get("expect_action")).toBe("block");
+      expect(post?.query.get("expect_rule_type")).toBe("dns");
+      expect(post?.query.get("expect_bundles")).toBe("block-common");
+      expect(post?.query.get("expect_profiles")).toBe("default,kids");
+    });
+  });
+
+  it("disables Block and explains editing the rewrite rule when only same-bundle or later-bundle destinations exist", async () => {
+    const { feeds, bundles, profiles } = makeFixtureEntities();
+    // Case 1: Earlier-bundle manual feeds disabled -> only same/later-bundle feeds remain.
+    const disabledEarlierFeeds = feeds.map((f) =>
+      f.id === "manual-block" || f.id === "canaries" ? { ...f, enabled: false } : f,
+    );
+    const api1 = mockApi([
+      { method: "GET", path: "/feeds", body: { items: disabledEarlierFeeds, next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: bundles, next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: profiles, next_cursor: null } },
+      {
+        method: "GET",
+        path: "/bundles/block-common/explain",
+        body: makeExplanation("block-common", "search.example.com", "none"),
+      },
+      {
+        method: "GET",
+        path: "/bundles/block-kids/explain",
+        body: makeExplanation(
+          "block-kids",
+          "search.example.com",
+          { rewrite: { cname: "safe.example.com" } },
+          [{ feed: "kids-video", line: 4, role: "decisive", rule: "||search.example.com^$dnsrewrite=safe.example.com" }],
+        ),
+      },
+    ]);
+
+    const qc1 = makeQueryClient({ retry: false });
+    const { unmount } = render(
+      <LiveProvider queryClient={qc1}>
+        <LivePermanentRule
+          action="block"
+          name="search.example.com"
+          log={{ profile: "kids", decision: "rewrite", qtype: "A", reason: { bundle: "block-kids" } }}
+        />
+      </LiveProvider>,
+    );
+
+    await waitFor(() => expect(api1.calls.some((c) => c.path === "/bundles/block-kids/explain")).toBe(true));
+    const btn1 = screen.getByRole("button", { name: "Block" });
+    expect(btn1).toHaveAttribute("aria-disabled", "true");
+    act(() => btn1.focus());
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(
+      /The rewrite rule in Video sites \(Kids: video and social\) takes precedence.*Edit or remove that rewrite rule in Video sites instead/,
+    );
+    fireEvent.click(btn1);
+    expect(screen.queryByRole("button", { name: "Add block rule" })).toBeNull();
+    expect(api1.calls.some((c) => c.method === "POST")).toBe(false);
+    unmount();
+
+    // Case 2: Rewriting bundle is ordered first -> later block-common destination is overridden too.
+    const reorderedProfiles: ProfileDef[] = [
+      { id: "kids", name: "Kids", allow: [], block: ["block-kids", "block-common"] },
+    ];
+    const api2 = mockApi([
+      { method: "GET", path: "/feeds", body: { items: feeds, next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: bundles, next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: reorderedProfiles, next_cursor: null } },
+      {
+        method: "GET",
+        path: "/bundles/block-kids/explain",
+        body: makeExplanation(
+          "block-kids",
+          "search.example.com",
+          { rewrite: { cname: "safe.example.com" } },
+          [{ feed: "kids-video", line: 4, role: "decisive", rule: "||search.example.com^$dnsrewrite=safe.example.com" }],
+        ),
+      },
+    ]);
+
+    const qc2 = makeQueryClient({ retry: false });
+    const { unmount: unmount2 } = render(
+      <LiveProvider queryClient={qc2}>
+        <LivePermanentRule
+          action="block"
+          name="search.example.com"
+          log={{ profile: "kids", decision: "rewrite", qtype: "A", reason: { bundle: "block-kids" } }}
+        />
+      </LiveProvider>,
+    );
+
+    await waitFor(() => expect(api2.calls.some((c) => c.path === "/bundles/block-kids/explain")).toBe(true));
+    expect(api2.calls.some((c) => c.path === "/bundles/block-common/explain")).toBe(false);
+    const btn2 = screen.getByRole("button", { name: "Block" });
+    expect(btn2).toHaveAttribute("aria-disabled", "true");
+    act(() => btn2.focus());
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(
+      /The rewrite rule in Video sites \(Kids: video and social\) takes precedence/,
+    );
+    unmount2();
+
+    // Case 3: No compatible manual feed covers the profile -> generic missing-feed message without Explain calls.
+    const allDisabled = feeds.map((f) => ({ ...f, enabled: false }));
+    const api3 = mockApi([
+      { method: "GET", path: "/feeds", body: { items: allDisabled, next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: bundles, next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: profiles, next_cursor: null } },
+    ]);
+
+    const qc3 = makeQueryClient({ retry: false });
+    render(
+      <LiveProvider queryClient={qc3}>
+        <LivePermanentRule
+          action="block"
+          name="search.example.com"
+          log={{ profile: "kids", decision: "rewrite", qtype: "A", reason: { bundle: "block-kids" } }}
+        />
+      </LiveProvider>,
+    );
+
+    await waitFor(() => expect(api3.calls.some((c) => c.path === "/profiles")).toBe(true));
+    const btn3 = screen.getByRole("button", { name: "Block" });
+    expect(btn3).toHaveAttribute("aria-disabled", "true");
+    act(() => btn3.focus());
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(
+      "No compatible enabled manual Adblock feed covers this profile.",
+    );
+    expect(api3.calls.some((c) => c.path.endsWith("/explain"))).toBe(false);
+  });
+
+  it("rechecks precedence on submit if profile block order or earlier exceptions change, and transitions back to disabled on Cancel", async () => {
+    const { feeds, bundles } = makeFixtureEntities();
+    let kidsBlockOrder = ["block-common", "block-kids"];
+    let commonOutcome: unknown = "none";
+
+    const api = mockApi([
+      { method: "GET", path: "/feeds", body: () => ({ items: feeds, next_cursor: null }) },
+      { method: "GET", path: "/bundles", body: () => ({ items: bundles, next_cursor: null }) },
+      {
+        method: "GET",
+        path: "/profiles",
+        body: () => ({
+          items: [
+            { id: "default", name: "Default", allow: [], block: ["block-common"] },
+            { id: "kids", name: "Kids", allow: [], block: kidsBlockOrder },
+          ],
+          next_cursor: null,
+        }),
+      },
+      {
+        method: "GET",
+        path: "/bundles/block-common/explain",
+        body: () => makeExplanation("block-common", "search.example.com", commonOutcome),
+      },
+      {
+        method: "GET",
+        path: "/bundles/block-kids/explain",
+        body: () =>
+          makeExplanation(
+            "block-kids",
+            "search.example.com",
+            { rewrite: { cname: "safe.example.com" } },
+            [{ feed: "kids-video", line: 4, role: "decisive", rule: "||search.example.com^$dnsrewrite=safe.example.com" }],
+          ),
+      },
+      {
+        method: "POST",
+        path: "/feeds/manual-block/file/lines",
+        body: { version: "v2", saved_at: "2026-12-19T15:05:00Z", size: 24 },
+      },
+    ]);
+
+    const qc = makeQueryClient({ retry: false });
+    render(
+      <LiveProvider queryClient={qc}>
+        <LivePermanentRule
+          action="block"
+          name="search.example.com"
+          log={{
+            profile: "kids",
+            decision: "rewrite",
+            qtype: "A",
+            source_addr: "192.0.2.25",
+            device: "aa:bb:cc:dd:ee:42",
+            ctag: "kids",
+            reason: { bundle: "block-kids" },
+          }}
+        />
+      </LiveProvider>,
+    );
+
+    let trigger: HTMLElement | null = null;
+    await waitFor(() => {
+      const btn = screen.getByRole("button", { name: "Block" });
+      expect(btn).toHaveAttribute("aria-haspopup", "dialog");
+      trigger = btn;
+    });
+    fireEvent.click(trigger!);
+    expect(await screen.findByRole("button", { name: "Add block rule" })).toBeEnabled();
+
+    // Reorder profile.block on Core while the dialog is open before submitting.
+    const explainCountBeforeSubmit = api.calls.filter((c) => c.path.endsWith("/explain")).length;
+    kidsBlockOrder = ["block-kids", "block-common"];
+    fireEvent.click(screen.getByRole("button", { name: "Add block rule" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /The rewrite rule in Video sites \(Kids: video and social\) now takes precedence over Manual block/,
+    );
+    const recheckExplain = api.calls
+      .slice(explainCountBeforeSubmit)
+      .find((c) => c.path === "/bundles/block-kids/explain");
+    expect(recheckExplain?.query.get("qtype")).toBe("A");
+    expect(recheckExplain?.query.get("source_addr")).toBe("192.0.2.25");
+    expect(recheckExplain?.query.get("client")).toBe("aa:bb:cc:dd:ee:42");
+    expect(recheckExplain?.query.get("tags")).toBe("kids");
+    expect(api.calls.some((c: Call) => c.method === "POST")).toBe(false);
+    expect(screen.getByRole("button", { name: "Add block rule" })).toBeDisabled();
+
+    // Closing the dialog transitions cleanly back to the disabled Block trigger.
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Add block rule" })).toBeNull());
+    const disabledTrigger = screen.getByRole("button", { name: "Block" });
+    expect(disabledTrigger).toHaveAttribute("aria-disabled", "true");
+    act(() => disabledTrigger.focus());
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(
+      /The rewrite rule in Video sites \(Kids: video and social\) takes precedence/,
+    );
+
+    // Also verify an exception added to an earlier bundle blocks submit.
+    kidsBlockOrder = ["block-common", "block-kids"];
+    await qc.invalidateQueries({ queryKey: ["config", "profiles"] });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Block" })).toHaveAttribute("aria-haspopup", "dialog"));
+    fireEvent.click(screen.getByRole("button", { name: "Block" }));
+    expect(await screen.findByRole("button", { name: "Add block rule" })).toBeEnabled();
+
+    commonOutcome = "exception";
+    fireEvent.click(screen.getByRole("button", { name: "Add block rule" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /The rewrite rule in Video sites \(Kids: video and social\) now takes precedence over Manual block/,
+    );
+    expect(api.calls.some((c: Call) => c.method === "POST")).toBe(false);
+  });
+
+  it("skips 404 bundles during Explain and fails closed when Explain returns a server error", async () => {
+    const { feeds, bundles } = makeFixtureEntities();
+    const profiles: ProfileDef[] = [
+      { id: "kids", name: "Kids", allow: [], block: ["block-common", "block-kids"] },
+    ];
+
+    // 404 on block-common (deleted bundle) is skipped so block-kids rewrite is still detected.
+    const api404 = mockApi([
+      { method: "GET", path: "/feeds", body: { items: feeds, next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: bundles, next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: profiles, next_cursor: null } },
+      {
+        method: "GET",
+        path: "/bundles/block-common/explain",
+        refuses: true,
+        body: () => reply(404, { error: { code: "not_found", message: "no such bundle" } }),
+      },
+      {
+        method: "GET",
+        path: "/bundles/block-kids/explain",
+        body: makeExplanation(
+          "block-kids",
+          "search.example.com",
+          { rewrite: { cname: "safe.example.com" } },
+          [{ feed: "kids-video", line: 4, role: "decisive", rule: "||search.example.com^$dnsrewrite=safe.example.com" }],
+        ),
+      },
+    ]);
+
+    const qc404 = makeQueryClient({ retry: false });
+    const { unmount } = render(
+      <LiveProvider queryClient={qc404}>
+        <LivePermanentRule
+          action="block"
+          name="search.example.com"
+          log={{ profile: "kids", decision: "rewrite", qtype: "A" }}
+        />
+      </LiveProvider>,
+    );
+    await waitFor(() => expect(api404.calls.some((c) => c.path === "/bundles/block-kids/explain")).toBe(true));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Block" })).toHaveAttribute("aria-haspopup", "dialog"));
+    unmount();
+
+    // 500 error on block-common fails closed instead of guessing there is no rewrite.
+    const api500 = mockApi([
+      { method: "GET", path: "/feeds", body: { items: feeds, next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: bundles, next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: profiles, next_cursor: null } },
+      {
+        method: "GET",
+        path: "/bundles/block-common/explain",
+        refuses: true,
+        body: () => reply(500, { error: { code: "internal", message: "explain unavailable" } }),
+      },
+    ]);
+
+    const qc500 = makeQueryClient({ retry: false });
+    render(
+      <LiveProvider queryClient={qc500}>
+        <LivePermanentRule
+          action="block"
+          name="search.example.com"
+          log={{ profile: "kids", decision: "rewrite", qtype: "A" }}
+        />
+      </LiveProvider>,
+    );
+
+    await waitFor(() => expect(api500.calls.some((c) => c.path === "/bundles/block-common/explain")).toBe(true));
+    const btn = screen.getByRole("button", { name: "Block" });
+    expect(btn).toHaveAttribute("aria-disabled", "true");
+    act(() => btn.focus());
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(
+      /Could not check active rewrite rules for Common blocks: explain unavailable/,
+    );
+  });
+
+  it("does not call Explain for allowed queries and keeps Block immediately interactive", async () => {
+    const { feeds, bundles, profiles } = makeFixtureEntities();
+    const api = mockApi([
+      { method: "GET", path: "/feeds", body: { items: feeds, next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: bundles, next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: profiles, next_cursor: null } },
+      {
+        method: "POST",
+        path: "/feeds/manual-block/file/lines",
+        body: { version: "v2", saved_at: "2026-12-19T15:05:00Z", size: 24 },
+      },
+    ]);
+
+    const qc = makeQueryClient({ retry: false });
+    render(
+      <LiveProvider queryClient={qc}>
+        <LivePermanentRule
+          action="block"
+          name="allowed.example.com"
+          log={{ profile: "kids", decision: "allow", qtype: "A" }}
+        />
+      </LiveProvider>,
+    );
+
+    let trigger: HTMLElement | null = null;
+    await waitFor(() => {
+      const btn = screen.getByRole("button", { name: "Block" });
+      expect(btn).toHaveAttribute("aria-haspopup", "dialog");
+      trigger = btn;
+    });
+    expect(api.calls.some((c) => c.path.endsWith("/explain"))).toBe(false);
+
+    fireEvent.click(trigger!);
+    fireEvent.click(await screen.findByRole("button", { name: "Add block rule" }));
+    await waitFor(() =>
+      expect(api.calls.some((c) => c.method === "POST" && c.path === "/feeds/manual-block/file/lines")).toBe(true),
+    );
+    expect(api.calls.some((c) => c.path.endsWith("/explain"))).toBe(false);
+  });
+
+  it("renders host-mapping wording in the dialog and unavailable tooltip", async () => {
+    const { feeds, bundles, profiles } = makeFixtureEntities();
+    const mappingExplain = makeExplanation(
+      "block-kids",
+      "mapped.example.com",
+      { host_mapping: ["192.0.2.9"] },
+      [{ feed: "kids-video", line: 1, role: "decisive", rule: "192.0.2.9 mapped.example.com" }],
+    );
+
+    // Case 1: Earlier and same-bundle feeds beat host_mapping; late-manual is overridden.
+    mockApi([
+      { method: "GET", path: "/feeds", body: { items: feeds, next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: bundles, next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: profiles, next_cursor: null } },
+      {
+        method: "GET",
+        path: "/bundles/block-common/explain",
+        body: makeExplanation("block-common", "mapped.example.com", "none"),
+      },
+      { method: "GET", path: "/bundles/block-kids/explain", body: mappingExplain },
+    ]);
+
+    const qc1 = makeQueryClient({ retry: false });
+    const { unmount } = render(
+      <LiveProvider queryClient={qc1}>
+        <LivePermanentRule
+          action="block"
+          name="mapped.example.com"
+          log={{ profile: "kids", decision: "rewrite", qtype: "A" }}
+        />
+      </LiveProvider>,
+    );
+
+    let trigger: HTMLElement | null = null;
+    await waitFor(() => {
+      const btn = screen.getByRole("button", { name: "Block" });
+      expect(btn).toHaveAttribute("aria-haspopup", "dialog");
+      trigger = btn;
+    });
+    fireEvent.click(trigger!);
+    expect(
+      await screen.findByText(
+        /Only feeds in or checked before Kids: video and social can override its host mapping in Video sites \(Kids: video and social\)/,
+      ),
+    ).toBeInTheDocument();
+    unmount();
+
+    // Case 2: Only late-manual (after block-kids) is enabled -> disabled with host-mapping explanation.
+    const lateOnlyFeeds = feeds.map((f) => (f.id === "late-manual" ? f : { ...f, enabled: false }));
+    const api2 = mockApi([
+      { method: "GET", path: "/feeds", body: { items: lateOnlyFeeds, next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: bundles, next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: profiles, next_cursor: null } },
+      {
+        method: "GET",
+        path: "/bundles/block-common/explain",
+        body: makeExplanation("block-common", "mapped.example.com", "none"),
+      },
+      { method: "GET", path: "/bundles/block-kids/explain", body: mappingExplain },
+    ]);
+
+    const qc2 = makeQueryClient({ retry: false });
+    render(
+      <LiveProvider queryClient={qc2}>
+        <LivePermanentRule
+          action="block"
+          name="mapped.example.com"
+          log={{ profile: "kids", decision: "rewrite", qtype: "A" }}
+        />
+      </LiveProvider>,
+    );
+
+    await waitFor(() => expect(api2.calls.some((c) => c.path === "/bundles/block-kids/explain")).toBe(true));
+    const btn = screen.getByRole("button", { name: "Block" });
+    expect(btn).toHaveAttribute("aria-disabled", "true");
+    act(() => btn.focus());
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(
+      /The host mapping in Video sites \(Kids: video and social\) takes precedence over block rules in later bundles/,
+    );
+  });
+
+  it("disables Block while initial Explain is pending and blocks submit with a status announcement while open re-checks", async () => {
+    const { feeds, bundles } = makeFixtureEntities();
+    let kidsBlockOrder = ["block-common", "block-kids"];
+    let releaseExplain: (() => void) | null = null;
+    let explainCall = 0;
+
+    mockApi([
+      { method: "GET", path: "/feeds", body: { items: feeds, next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: bundles, next_cursor: null } },
+      {
+        method: "GET",
+        path: "/profiles",
+        body: () => ({
+          items: [{ id: "kids", name: "Kids", allow: [], block: kidsBlockOrder }],
+          next_cursor: null,
+        }),
+      },
+      {
+        method: "GET",
+        path: "/bundles/block-common/explain",
+        body: async () => {
+          explainCall += 1;
+          if (explainCall === 1) {
+            await new Promise<void>((resolve) => {
+              releaseExplain = resolve;
+            });
+          }
+          return makeExplanation("block-common", "search.example.com", "none");
+        },
+      },
+      {
+        method: "GET",
+        path: "/bundles/block-kids/explain",
+        body: async () => {
+          if (kidsBlockOrder[0] === "block-kids") {
+            await new Promise<void>((resolve) => {
+              releaseExplain = resolve;
+            });
+          }
+          return makeExplanation(
+            "block-kids",
+            "search.example.com",
+            { rewrite: { cname: "safe.example.com" } },
+            [{ feed: "kids-video", line: 4, role: "decisive", rule: "||search.example.com^$dnsrewrite=safe.example.com" }],
+          );
+        },
+      },
+    ]);
+
+    const qc = makeQueryClient({ retry: false });
+    render(
+      <LiveProvider queryClient={qc}>
+        <LivePermanentRule
+          action="block"
+          name="search.example.com"
+          log={{ profile: "kids", decision: "rewrite", qtype: "A" }}
+        />
+      </LiveProvider>,
+    );
+
+    await waitFor(() => expect(releaseExplain).not.toBeNull());
+    const pendingBtn = screen.getByRole("button", { name: "Block" });
+    expect(pendingBtn).toHaveAttribute("aria-disabled", "true");
+    act(() => pendingBtn.focus());
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("Checking active rewrite rules…");
+
+    const releaseFirst = releaseExplain as unknown as () => void;
+    releaseExplain = null;
+    releaseFirst();
+
+    await waitFor(() => expect(screen.getByRole("button", { name: "Block" })).toHaveAttribute("aria-haspopup", "dialog"));
+    fireEvent.click(screen.getByRole("button", { name: "Block" }));
+    expect(await screen.findByRole("button", { name: "Add block rule" })).toBeEnabled();
+
+    // Change profile.block order while open so a new Explain query enters pending state.
+    kidsBlockOrder = ["block-kids", "block-common"];
+    await qc.invalidateQueries({ queryKey: ["config", "profiles"] });
+
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Checking active rewrite rules…"));
+    expect(screen.getByRole("button", { name: "Add block rule" })).toBeDisabled();
+
+    const releaseSecond = releaseExplain as unknown as () => void;
+    releaseSecond();
+    expect(await screen.findByText(/now takes precedence over Manual block/)).toBeInTheDocument();
+  });
+});
