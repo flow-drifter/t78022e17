@@ -493,8 +493,9 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
             clock: Arc::clone(&edge.clock),
             allow_index: Arc::clone(&edge.dns.allow_index),
         })));
-    // `active.json` (edge.md §2): the bundle heads a start from disk runs with.
-    edge.bundles.load_record(&edge);
+    // Load the bundle heads before starting convergence or any followers.
+    let source = Arc::clone(&edge);
+    tokio::task::spawn_blocking(move || source.bundles.load_record(&source)).await?;
 
     // Record terminal install IDs and release blocks before any handoff.
     if let Err(e) = update::record_startup_results(state, tuning.update_result.as_deref()) {

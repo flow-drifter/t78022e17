@@ -32,7 +32,7 @@ use picket_api::edge_api::keys;
 use crate::core_client::{ClientError, ObjectReply};
 use crate::edge::Edge;
 use crate::fsutil::{self, WriteOpts};
-use crate::storage::{BundlesLocation, Place, SsdPart};
+use crate::storage::{BundlesLocation, Place, SsdPart, Storage};
 
 /// Largest head (`head.json`, verdict-set head) accepted (picket-bundle's own limit).
 pub const MAX_HEAD: u64 = picket_bundle::head::MAX_HEAD_BYTES as u64;
@@ -114,11 +114,15 @@ pub enum Tree {
 
 /// The directory hot files are written to now (`None`: memory only). While an eMMC copy exists
 /// it stays the authority, so activations go there until the move to the SSD has completed
-/// (edge-unifi.md §1 "When the SSD passes": the SSD's record is never newer than the copy).
+/// and the eMMC copy has been removed. This may check the filesystem.
 pub fn hot_write_root(edge: &Edge) -> Option<PathBuf> {
-    match edge.storage.bundles_location() {
+    resolve_hot_root(&edge.storage)
+}
+
+pub(super) fn resolve_hot_root(storage: &Storage) -> Option<PathBuf> {
+    match storage.bundles_location() {
         BundlesLocation::Ssd(p) => {
-            let emmc = edge.layout.bundles_dir();
+            let emmc = storage.data.bundles_dir();
             if emmc == p {
                 return Some(p);
             }
@@ -132,7 +136,7 @@ pub fn hot_write_root(edge: &Edge) -> Option<PathBuf> {
                         record.display(),
                         crate::diag::cap(e)
                     );
-                    edge.storage.recheck();
+                    storage.recheck();
                     Some(emmc)
                 }
             }
@@ -145,9 +149,13 @@ pub fn hot_write_root(edge: &Edge) -> Option<PathBuf> {
 /// Every directory hot files may be read from: the eMMC copy, then the SSD while
 /// it passes. A file is verified whatever its source.
 pub fn hot_read_roots(edge: &Edge) -> Vec<PathBuf> {
-    let mut v = vec![edge.layout.bundles_dir()];
-    if let Some(s) = &edge.storage.ssd
-        && edge.storage.ssd_passing()
+    read_roots(&edge.storage)
+}
+
+pub(super) fn read_roots(storage: &Storage) -> Vec<PathBuf> {
+    let mut v = vec![storage.data.bundles_dir()];
+    if let Some(s) = &storage.ssd
+        && storage.ssd_passing()
     {
         v.push(s.bundles_dir());
     }
