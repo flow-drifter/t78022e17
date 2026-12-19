@@ -1,6 +1,26 @@
 import assert from "node:assert/strict";
-import { fileURLToPath } from "node:url";
+import { createHash } from "node:crypto";
 import { chromium, firefox } from "playwright-core";
+import { build } from "vite";
+
+async function buildConsoleHtml(extensions) {
+  const result = await build({
+    configFile: "console/vite.config.ts",
+    logLevel: "error",
+    build: { write: false },
+    plugins: [{
+      name: "test-extension-builds",
+      transform(code, id) {
+        if (id !== "\0review-data") return;
+        const start = code.indexOf("export const extensions = ");
+        const end = code.indexOf("; export default ", start);
+        if (start < 0 || end < 0) throw new Error("Unexpected virtual:review-data format");
+        return code.slice(0, start) + `export const extensions = ${JSON.stringify(extensions)}` + code.slice(end);
+      },
+    }],
+  });
+  return [result].flat()[0].output.find((f) => f.fileName === "Picket.html").source;
+}
 
 const engine = process.argv.includes("--firefox") ? firefox : chromium;
 const browser = await engine.launch();
@@ -86,13 +106,17 @@ try {
   await rule.click();
   await popup.waitFor({ state: "hidden" });
   const phone = await browser.newPage({ hasTouch: true, viewport: { width: 320, height: 660 } });
+  phone.on("pageerror", (e) => errors.push(e.message));
   phone.setDefaultTimeout(6000);
-  await phone.goto(page.url());
-  await phone.locator(".records .record-info-trigger").first().tap();
-  await phone.locator(".record-info").waitFor();
-  await phone.locator(".panel-head").tap();
-  await phone.locator(".record-info").waitFor({ state: "hidden" });
-  await phone.close();
+  try {
+    await phone.goto(page.url());
+    await phone.locator(".records .record-info-trigger").first().tap();
+    await phone.locator(".record-info").waitFor();
+    await phone.locator(".panel-head").tap();
+    await phone.locator(".record-info").waitFor({ state: "hidden" });
+  } finally {
+    await phone.close();
+  }
   await open("feeds/hagezi-pro");
   await at("summary").filter({ hasText: "Recent updates" }).click();
   assert.match(await at(".check-history").innerText(), /Held[\s\S]*Accepted/);
@@ -158,18 +182,60 @@ try {
   assert.deepEqual(errors, []);
   console.log(engine.name(), "Cloudflare Security presets passed");
 
-  const path = fileURLToPath(new URL("../../target/console/Picket.html", import.meta.url));
-  await page.route(/^https?:\/\/console\.example\//, (route) => route.fulfill({ path, contentType: "text/html" }));
+  const sampleBuild = (browserName, ext, content) => {
+    const body = Buffer.from(content);
+    const file = `picket-browser-extension-0.1.0-test-${browserName}${ext}`;
+    return {
+      browser: browserName,
+      version: "0.1.0-test",
+      file,
+      path: `/browser-extension/${file}`,
+      size: body.length,
+      sha256: createHash("sha256").update(body).digest("hex"),
+      href: `data:application/octet-stream;base64,${body.toString("base64")}`,
+    };
+  };
+  const packagedBuilds = [
+    sampleBuild("brave", ".zip", "brave-test-package"),
+    sampleBuild("firefox", ".xpi", "firefox-test-package"),
+  ];
+  const unavailableBuilds = packagedBuilds.map((item) => ({ ...item, href: null }));
+  const packagedHtml = await buildConsoleHtml(packagedBuilds);
+  const unavailableHtml = await buildConsoleHtml(unavailableBuilds);
+  await page.route(/^https?:\/\/console\.example\//, (route) => {
+    const { pathname } = new URL(route.request().url());
+    if (pathname === "/packaged") return route.fulfill({ body: packagedHtml, contentType: "text/html" });
+    if (pathname === "/unavailable") return route.fulfill({ body: unavailableHtml, contentType: "text/html" });
+    return route.fulfill({ status: 404, body: "" });
+  });
+  const expectedDownloads = packagedBuilds.map(({ file, href }) => ({ file, href }));
   for (const protocol of ["http", "https"]) {
-    await page.goto(protocol + "://console.example/#browser");
-    const downloads = at(".extension-build a[download]");
+    await page.goto(protocol + "://console.example/packaged#browser");
     await at(".extension-build").first().waitFor();
-    const warn = protocol === "http" && (await downloads.count()) > 0;
-    assert.equal(await downloadWarning.count(), warn ? 1 : 0);
-    if (warn) {
+    const downloads = at(".extension-build a[download]");
+    assert.equal(await downloads.count(), packagedBuilds.length);
+    assert.deepEqual(
+      await downloads.evaluateAll((links) => links.map((a) => ({ file: a.getAttribute("download"), href: a.getAttribute("href") }))),
+      expectedDownloads,
+    );
+    if (protocol === "http") {
+      assert.equal(await downloadWarning.count(), 1);
       assert.match(await downloadWarning.innerText(), /checksum.*HTTPS before downloading/s);
-      assert.equal(await at(".browser-integration .note.amber ~ .extension-build a[download]").count(), await downloads.count());
+      assert.equal(await at(".browser-integration .note.amber ~ .extension-build a[download]").count(), packagedBuilds.length);
+      const warningBox = await downloadWarning.boundingBox();
+      const firstLinkBox = await downloads.first().boundingBox();
+      assert.ok(warningBox && firstLinkBox && warningBox.y + warningBox.height <= firstLinkBox.y + 1);
+    } else {
+      assert.equal(await downloadWarning.count(), 0);
     }
+  }
+  for (const protocol of ["http", "https"]) {
+    await page.goto(protocol + "://console.example/unavailable#browser");
+    await at(".extension-build").first().waitFor();
+    assert.equal(await at(".extension-build").count(), unavailableBuilds.length);
+    assert.equal(await at(".extension-build a[download]").count(), 0);
+    assert.equal(await downloadWarning.count(), 0);
+    assert.equal(await at(".extension-build").filter({ hasText: "Build unavailable" }).count(), unavailableBuilds.length);
   }
   assert.deepEqual(errors, []);
   console.log(engine.name(), "extension download warnings passed");

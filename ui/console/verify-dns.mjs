@@ -2,9 +2,26 @@ import assert from "node:assert/strict";
 import { chromium, firefox } from "playwright-core";
 
 const engine = process.argv.includes("--firefox") ? firefox : chromium;
+const timeZone = "Australia/Brisbane";
+const formatLocal = (ms, zone) => {
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat("en-CA", {
+      timeZone: zone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    })
+      .formatToParts(new Date(ms))
+      .map(({ type, value }) => [type, value]),
+  );
+  return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}`;
+};
 const browser = await engine.launch();
 try {
-  const p = await browser.newPage({ viewport: { width: 1280, height: 820 } });
+  const p = await browser.newPage({ viewport: { width: 1280, height: 820 }, timezoneId: timeZone });
   p.setDefaultTimeout(8000);
   const errors = [];
   p.on("pageerror", (e) => errors.push(e.message));
@@ -195,9 +212,8 @@ try {
   await click("Custom");
   const end = Math.floor(Date.now() / 3600000) * 3600000 - 2 * 3600000 + 5 * 60000;
   const start = end - 10 * 60000;
-  const local = (ms) => new Date(ms - new Date(ms).getTimezoneOffset() * 60000).toISOString().slice(0, 16);
-  await field("From").fill(local(start));
-  await field("To").fill(local(end));
+  await field("From").fill(formatLocal(start, timeZone));
+  await field("To").fill(formatLocal(end, timeZone));
   await click("Apply");
   await p.locator(".grid tbody tr").filter({ hasText: "Home gateway" }).locator("td a").first().click();
   await p.getByRole("tab", { name: "Performance" }).click();
@@ -334,6 +350,91 @@ try {
   assert.equal(await p.getByRole("option", { name: /^cloudflare$/i }).count(), 1);
   assert.deepEqual(errors, []);
   console.log(engine.name(), "provider name cleanup and preset retention passed");
+
+  // Cover a DST rollback repeated hour separately from the fixed-offset interval check.
+  const dstZone = "Europe/London";
+  const dstPage = await browser.newPage({ viewport: { width: 1280, height: 820 }, timezoneId: dstZone });
+  dstPage.setDefaultTimeout(8000);
+  const dstErrors = [];
+  dstPage.on("pageerror", (e) => dstErrors.push(e.message));
+  try {
+    // Europe/London falls back from 02:00 UTC+01:00 to 01:00 UTC+00:00 at 2026-10-25T01:00:00Z.
+    await dstPage.clock.install({ time: new Date("2026-10-25T03:30:00Z") });
+    const rollbackStart = Date.parse("2026-10-25T00:55:00.000Z");
+    const rollbackEnd = Date.parse("2026-10-25T01:05:00.000Z");
+    const dstField = (label) => dstPage.getByLabel(label, { exact: true }).first();
+    const dstClick = (name) => dstPage.getByRole("button", { name, exact: true }).click();
+    const dstPanel = dstPage.locator(".inspector");
+    const fromOffset = dstPage.getByRole("group", { name: "From offset", exact: true });
+    const toOffset = dstPage.getByRole("group", { name: "To offset", exact: true });
+    const applyButton = dstPage.getByRole("button", { name: "Apply", exact: true });
+    await dstPage.goto(new URL("../../target/console/Picket.html#unifi", import.meta.url).href);
+    await dstPage.locator("#root > *").first().waitFor();
+    await dstField("Time range").click();
+    await dstClick("Custom");
+    // The initial 24h range starts in BST (UTC+01:00) and ends in GMT (UTC+00:00), so entering
+    // 01:55 -> 01:05 preserves UTC+01:00 on From and UTC+00:00 on To; switching To to UTC+01:00
+    // puts it before From and disables Apply until UTC+00:00 is selected again.
+    await dstField("From").fill("2026-10-25T01:55");
+    await dstField("To").fill("2026-10-25T01:05");
+    assert.equal(await fromOffset.getByRole("button", { name: "UTC+01:00", exact: true }).getAttribute("aria-pressed"), "true");
+    assert.equal(await toOffset.getByRole("button", { name: "UTC+00:00", exact: true }).getAttribute("aria-pressed"), "true");
+    assert.ok(await applyButton.isEnabled());
+    await toOffset.getByRole("button", { name: "UTC+01:00", exact: true }).click();
+    assert.ok(await applyButton.isDisabled());
+    await toOffset.getByRole("button", { name: "UTC+00:00", exact: true }).click();
+    assert.ok(await applyButton.isEnabled());
+    await applyButton.click();
+    await dstPage.locator(".grid tbody tr").filter({ hasText: "Home gateway" }).locator("td a").first().click();
+    await dstPage.getByRole("tab", { name: "Performance" }).click();
+    await dstPanel.locator(".edge-metric .under time").waitFor();
+    const rollbackTicks = dstPanel.locator(".edge-metric .ticks time");
+    const rollbackBounds = await rollbackTicks.evaluateAll((nodes) => nodes.map((n) => Date.parse(n.dateTime)));
+    assert.deepEqual(rollbackBounds, [
+      rollbackStart, rollbackEnd, rollbackStart, rollbackEnd, rollbackStart, rollbackEnd, rollbackStart, rollbackEnd,
+    ]);
+    assert.match(await rollbackTicks.nth(0).innerText(), /01:55:00$/);
+    assert.match(await rollbackTicks.nth(1).innerText(), /01:05:00$/);
+    assert.match(await rollbackTicks.nth(0).getAttribute("aria-label"), /UTC\+01:00[\s\S]*00:55:00 UTC/);
+    assert.match(await rollbackTicks.nth(1).getAttribute("aria-label"), /UTC\+00:00[\s\S]*01:05:00 UTC/);
+    for (const metric of ["CPU", "Memory"]) {
+      const graph = dstPanel.getByRole("slider", { name: "Router " + metric, exact: true });
+      assert.equal(await graph.locator(".bucket").count(), 10);
+      assert.equal(await graph.locator(".bucket.missing").count(), 0);
+    }
+    // Reopening Custom preserves both repeated-hour offsets and allows selecting the second occurrence.
+    await dstClick("Close details");
+    await dstField("Time range").click();
+    await dstClick("Custom");
+    assert.match(await dstField("From").inputValue(), /^2026-10-25T01:55(?::00)?$/);
+    assert.match(await dstField("To").inputValue(), /^2026-10-25T01:05(?::00)?$/);
+    assert.equal(await fromOffset.getByRole("button", { name: "UTC+01:00", exact: true }).getAttribute("aria-pressed"), "true");
+    assert.equal(await toOffset.getByRole("button", { name: "UTC+00:00", exact: true }).getAttribute("aria-pressed"), "true");
+    assert.ok(await applyButton.isEnabled());
+    await dstField("From").fill("2026-10-25T01:10");
+    await fromOffset.getByRole("button", { name: "UTC+00:00", exact: true }).click();
+    await dstField("To").fill("2026-10-25T01:20");
+    await toOffset.getByRole("button", { name: "UTC+00:00", exact: true }).click();
+    await applyButton.click();
+    await dstPage.locator(".grid tbody tr").filter({ hasText: "Home gateway" }).locator("td a").first().click();
+    await dstPage.getByRole("tab", { name: "Performance" }).click();
+    await dstPanel.locator(".edge-metric .under time").waitFor();
+    const secondStart = Date.parse("2026-10-25T01:10:00.000Z");
+    const secondEnd = Date.parse("2026-10-25T01:20:00.000Z");
+    const repeatedBounds = await rollbackTicks.evaluateAll((nodes) => nodes.map((n) => Date.parse(n.dateTime)));
+    assert.deepEqual(repeatedBounds, [
+      secondStart, secondEnd, secondStart, secondEnd, secondStart, secondEnd, secondStart, secondEnd,
+    ]);
+    for (const metric of ["CPU", "Memory"]) {
+      const graph = dstPanel.getByRole("slider", { name: "Router " + metric, exact: true });
+      assert.equal(await graph.locator(".bucket").count(), 10);
+      assert.equal(await graph.locator(".bucket.missing").count(), 0);
+    }
+    assert.deepEqual(dstErrors, []);
+    console.log(engine.name(), "repeated DST hour interval passed");
+  } finally {
+    await dstPage.close();
+  }
 } finally {
   await browser.close();
 }

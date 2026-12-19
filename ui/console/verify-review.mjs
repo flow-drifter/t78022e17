@@ -468,10 +468,15 @@ try {
   await at(".decisions button").filter({ hasText: /allowed/i }).click();
   await first.click();
   await investigate();
-  assert.equal(await at('.decisions button[aria-pressed="true"]').count(), 2);
+  const selectedDecisions = await at('.decisions button[aria-pressed="true"]').allInnerTexts();
+  assert.deepEqual(
+    selectedDecisions.map((text) => text.trim().split(/\s+/).at(-1)),
+    ["allowed", "blocked"],
+  );
   await click("Close details");
   await at(".decisions button").first().click();
   await at(".decisions button").nth(1).click();
+  assert.equal(await at('.decisions button[aria-pressed="true"]').count(), 5);
   console.log("Query history and keyboard focus passed");
 
   const chart = at(".activity.large .bars, .volume .bars").first();
@@ -624,24 +629,35 @@ try {
   await page.goto(new URL("../../target/console/Picket.html#alerts", import.meta.url).href);
   await page.reload();
   const incident = at(".grid tbody a").filter({ hasText: "Late firewall confirmations" });
+  await incident.first().waitFor();
+  assert.equal(await incident.count(), 1);
   await incident.click();
   const original = page.url();
   const inspector = at(".inspector");
+  const started = Date.parse(await inspector.locator(".identity time").getAttribute("datetime")) + 60000;
+  await page.clock.pauseAt(started + 20000);
   assert.match(await inspector.innerText(), /5 late confirmations in 5 minutes/);
   await inspector.locator(".linkrow").filter({ hasText: "Home gateway" }).click();
   await inspector.getByRole("link", { name: "Open alert", exact: true }).click();
   assert.equal(page.url(), original);
-  await page.clock.fastForward(31000);
+  await page.clock.pauseAt(started + 29999);
+  assert.match(await inspector.innerText(), /5 late confirmations in 5 minutes/);
+  assert.equal(await incident.count(), 1);
+  await page.clock.pauseAt(started + 30050);
   await inspector.getByText(/8 late confirmations in 5 minutes/).waitFor();
   assert.equal(await incident.count(), 1);
   await followLink("View logs");
   await at("tbody").getByText(/8 late firewall confirmations/).waitFor();
   await page.goBack();
-  await page.clock.fastForward(325000);
-  assert.match(await inspector.innerText(), /Open/);
-  await page.clock.fastForward(5000);
+  await page.clock.pauseAt(started + 359999);
+  assert.equal(await inspector.locator(".identity .state").innerText(), "Open");
+  assert.equal(await incident.count(), 1);
+  await page.clock.pauseAt(started + 360050);
   await inspector.getByText("Cleared automatically").waitFor();
   assert.equal(page.url(), original);
+  assert.equal(await incident.count(), 0);
+  await at(".segments button").filter({ hasText: "All" }).click();
+  assert.equal(await incident.count(), 1);
   await tab("History");
   assert.deepEqual(await inspector.locator(".check-history li").allInnerTexts().then((rows) => rows.map((r) => r.split("\n")[0].trim())),
     ["Recovered", "8 late confirmations in 5 min", "5 late confirmations in 5 min"]);
