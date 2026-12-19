@@ -112,7 +112,7 @@ export function startOptions(env: OptionsEnv = defaultEnv()): void {
     setText(el, text);
   };
 
-  /** Links core's Browser extension page for the saved core UI URL, if any. */
+  /** Links to Browser integration on the saved Core origin, if any. */
   const showUpdateLink = (coreUrl: string | null): void => {
     updateNone.hidden = coreUrl !== null;
     updateRow.hidden = coreUrl === null;

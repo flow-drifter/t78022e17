@@ -30,7 +30,10 @@ try {
   await open("browser");
   const downloadWarning = at(".browser-integration .note.amber");
   assert.equal(await downloadWarning.count(), 0);
-  assert.equal(await at(".extension-address code").innerText(), "https://resolver.home.arpa:9853/dns-query");
+  assert.deepEqual(await at(".extension-address code").allInnerTexts(), [
+    "https://resolver.home.arpa:9853",
+    "https://resolver.home.arpa:9853/dns-query",
+  ]);
   assert.match(await at(".subscription:not(.extension-address) code").innerText(), /^https:\/\/console.home.arpa:8444\//);
   await open("new/unifi");
   const connection = at(".inspector .subscription code");

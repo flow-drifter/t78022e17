@@ -63,13 +63,13 @@ describe('the popup', () => {
     expect(e.openOptions).toHaveBeenCalled();
   });
 
-  it("links core UI's Browser extension page for updates when core's UI URL is set", async () => {
+  it("links to Browser integration for updates when the Core URL is set", async () => {
     background({ getState: () => state(), listAllows: () => list([]), tabBlocks: () => ({ ok: true, value: [] }) });
     const e = env();
     await startPopup(e);
     expect($('update').hidden).toBe(false);
     button('Update extension').click();
-    expect(e.openTab).toHaveBeenCalledWith('https://core.home.arpa:8443/browser-extension');
+    expect(e.openTab).toHaveBeenCalledWith('https://core.home.arpa:8443/browser');
   });
 
   it('hides the update link without a core UI URL', async () => {
