@@ -397,8 +397,8 @@ function validateSingleGate(spec: GateSpec, raw: string): string | null {
 
 function gateStringFor(spec: GateSpec, layers: FeedPolicyLayers, draft: FeedSettingsDraft): string {
   const eff = formatGateValue(spec.kind, layers.effective.update_gates?.[spec.key]);
-  const inh = formatGateValue(spec.kind, layers.inherited.update_gates?.[spec.key]);
-  return resolveFieldValue(draft.gates?.[spec.key], eff, inh);
+  const inherited = formatGateValue(spec.kind, layers.inherited.update_gates?.[spec.key]);
+  return resolveFieldValue(draft.gates?.[spec.key], eff, inherited);
 }
 
 export function validateFeedSettings(
@@ -424,9 +424,9 @@ export function validateFeedSettings(
   }
 
   for (const key of applicableModesForFeed(options.format, options.applicable)) {
-    const inh = modeSpecValue(layers.inherited.modes?.[key], key === "browser" ? "drop" : "replace");
-    const eff = modeSpecValue(layers.effective.modes?.[key], inh.mode);
-    const current = resolveFieldValue(draft.modes?.[key], eff, inh);
+    const inherited = modeSpecValue(layers.inherited.modes?.[key], key === "browser" ? "drop" : "replace");
+    const eff = modeSpecValue(layers.effective.modes?.[key], inherited.mode);
+    const current = resolveFieldValue(draft.modes?.[key], eff, inherited);
     if (current.mode === "aggregate" && current.expire_after.trim() !== "") {
       const secs = parseCoreDuration(current.expire_after);
       if (secs === null || secs < MIN_EXPIRE_AFTER_SECONDS || secs > MAX_EXPIRE_AFTER_SECONDS) {
@@ -573,8 +573,8 @@ export function isFeedSettingsDirty(
   if (draft.enabled !== undefined && draft.enabled !== (feed.enabled !== false)) return true;
   if (draft.category !== undefined && draft.category !== (feed.category ?? "mixed")) return true;
 
-  const inhDomainsAs = layers.inherited.format_options?.domains_as ?? "exact";
-  const effDomainsAs = layers.effective.format_options?.domains_as ?? inhDomainsAs;
+  const inheritedDomainsAs = layers.inherited.format_options?.domains_as ?? "exact";
+  const effDomainsAs = layers.effective.format_options?.domains_as ?? inheritedDomainsAs;
   if (
     domainsAsApplies(options.format, options.applicable) &&
     isFieldEdited(draft.domainsAs, isStoredOverride(layers.stored, "format_options", "domains_as"), (v) => v === effDomainsAs)
@@ -582,8 +582,8 @@ export function isFeedSettingsDirty(
     return true;
   }
 
-  const inhStrict = layers.inherited.format_options?.strict_hostnames ?? false;
-  const effStrict = layers.effective.format_options?.strict_hostnames ?? inhStrict;
+  const inheritedStrict = layers.inherited.format_options?.strict_hostnames ?? false;
+  const effStrict = layers.effective.format_options?.strict_hostnames ?? inheritedStrict;
   if (
     isFieldEdited(draft.strictHostnames, isStoredOverride(layers.stored, "format_options", "strict_hostnames"), (v) => v === effStrict)
   ) {
@@ -599,8 +599,8 @@ export function isFeedSettingsDirty(
   }
 
   for (const key of applicableModesForFeed(options.format, options.applicable)) {
-    const inh = modeSpecValue(layers.inherited.modes?.[key], key === "browser" ? "drop" : "replace");
-    const eff = modeSpecValue(layers.effective.modes?.[key], inh.mode);
+    const inherited = modeSpecValue(layers.inherited.modes?.[key], key === "browser" ? "drop" : "replace");
+    const eff = modeSpecValue(layers.effective.modes?.[key], inherited.mode);
     const storedOverride = isStoredOverride(layers.stored, "modes", key);
     if (isModeSpecEdited(draft.modes?.[key], eff, storedOverride)) return true;
   }
@@ -646,12 +646,12 @@ function GateInputField({
   onReset: () => void;
 }) {
   const eff = formatGateValue(spec.kind, layers.effective.update_gates?.[spec.key]);
-  const inh = formatGateValue(spec.kind, layers.inherited.update_gates?.[spec.key]);
-  const value = resolveFieldValue(draftValue, eff, inh);
+  const inherited = formatGateValue(spec.kind, layers.inherited.update_gates?.[spec.key]);
+  const value = resolveFieldValue(draftValue, eff, inherited);
   const storedOverride = isStoredOverride(layers.stored, "update_gates", spec.key);
   const edited = isFieldEdited(draftValue, storedOverride, (v) => isGateValueEqual(spec.kind, v, eff));
   const overridden = fieldIsOverridden(draftValue, storedOverride, edited);
-  const baseline = inh.trim() === "" ? (spec.baselineEmpty ?? "None") : inh;
+  const baseline = inherited.trim() === "" ? (spec.baselineEmpty ?? "None") : inherited;
   const isPercent = spec.kind === "percent" || spec.kind === "nullable_percent";
 
   return (
@@ -713,9 +713,9 @@ function FeedModesGroup({
 }) {
   const activeModeSummary = applicableModes
     .filter((key) => {
-      const inh = modeSpecValue(layers.inherited.modes?.[key], key === "browser" ? "drop" : "replace");
-      const eff = modeSpecValue(layers.effective.modes?.[key], inh.mode);
-      return resolveFieldValue(draftModes?.[key], eff, inh).mode !== "drop";
+      const inherited = modeSpecValue(layers.inherited.modes?.[key], key === "browser" ? "drop" : "replace");
+      const eff = modeSpecValue(layers.effective.modes?.[key], inherited.mode);
+      return resolveFieldValue(draftModes?.[key], eff, inherited).mode !== "drop";
     })
     .map((key) => MODE_SHORT_LABELS[key]);
 
@@ -728,15 +728,17 @@ function FeedModesGroup({
     >
       {applicableModes.map((key) => {
         const draftEntry = draftModes?.[key];
-        const inhSpec = modeSpecValue(layers.inherited.modes?.[key], key === "browser" ? "drop" : "replace");
-        const effSpec = modeSpecValue(layers.effective.modes?.[key], inhSpec.mode);
-        const current = resolveFieldValue(draftEntry, effSpec, inhSpec);
+        const inheritedSpec = modeSpecValue(layers.inherited.modes?.[key], key === "browser" ? "drop" : "replace");
+        const effSpec = modeSpecValue(layers.effective.modes?.[key], inheritedSpec.mode);
+        const current = resolveFieldValue(draftEntry, effSpec, inheritedSpec);
         const storedOverride = isStoredOverride(layers.stored, "modes", key);
         const edited = isModeSpecEdited(draftEntry, effSpec, storedOverride);
         const overridden = fieldIsOverridden(draftEntry, storedOverride, edited);
-        const modeLabel = FEED_MODE[inhSpec.mode]?.label ?? inhSpec.mode;
+        const modeLabel = FEED_MODE[inheritedSpec.mode]?.label ?? inheritedSpec.mode;
         const baselineText =
-          inhSpec.mode === "aggregate" && inhSpec.expire_after ? `${modeLabel} (${inhSpec.expire_after})` : modeLabel;
+          inheritedSpec.mode === "aggregate" && inheritedSpec.expire_after
+            ? `${modeLabel} (${inheritedSpec.expire_after})`
+            : modeLabel;
 
         return (
           <InheritedField
@@ -854,16 +856,16 @@ function FeedSettingsForm({
   const enabled = draft.enabled ?? feed.enabled !== false;
   const category = draft.category ?? feed.category ?? "mixed";
 
-  const inhDomainsAs = layers.inherited.format_options?.domains_as ?? "exact";
-  const effDomainsAs = layers.effective.format_options?.domains_as ?? inhDomainsAs;
-  const domainsAsValue = resolveFieldValue(draft.domainsAs, effDomainsAs, inhDomainsAs);
+  const inheritedDomainsAs = layers.inherited.format_options?.domains_as ?? "exact";
+  const effDomainsAs = layers.effective.format_options?.domains_as ?? inheritedDomainsAs;
+  const domainsAsValue = resolveFieldValue(draft.domainsAs, effDomainsAs, inheritedDomainsAs);
   const domainsAsStored = isStoredOverride(layers.stored, "format_options", "domains_as");
   const domainsAsEdited = isFieldEdited(draft.domainsAs, domainsAsStored, (v) => v === effDomainsAs);
   const domainsAsOverridden = fieldIsOverridden(draft.domainsAs, domainsAsStored, domainsAsEdited);
 
-  const inhStrict = layers.inherited.format_options?.strict_hostnames ?? false;
-  const effStrict = layers.effective.format_options?.strict_hostnames ?? inhStrict;
-  const strictValue = resolveFieldValue(draft.strictHostnames, effStrict, inhStrict);
+  const inheritedStrict = layers.inherited.format_options?.strict_hostnames ?? false;
+  const effStrict = layers.effective.format_options?.strict_hostnames ?? inheritedStrict;
+  const strictValue = resolveFieldValue(draft.strictHostnames, effStrict, inheritedStrict);
   const strictStored = isStoredOverride(layers.stored, "format_options", "strict_hostnames");
   const strictEdited = isFieldEdited(draft.strictHostnames, strictStored, (v) => v === effStrict);
   const strictOverridden = fieldIsOverridden(draft.strictHostnames, strictStored, strictEdited);
@@ -974,7 +976,7 @@ function FeedSettingsForm({
           <InheritedField
             label="Domain matching"
             help="Plain-domain feeds match either the listed name alone or the listed name and every subdomain beneath it."
-            baseline={DOMAINS_AS[inhDomainsAs]?.label ?? inhDomainsAs}
+            baseline={DOMAINS_AS[inheritedDomainsAs]?.label ?? inheritedDomainsAs}
             reset={
               domainsAsOverridden
                 ? () => {
@@ -1009,7 +1011,7 @@ function FeedSettingsForm({
         <InheritedField
           label="Strict hostnames"
           help="Require valid IDNA2008 hostname literals when parsing entries from this feed."
-          baseline={inhStrict ? "On" : "Off"}
+          baseline={inheritedStrict ? "On" : "Off"}
           reset={
             strictOverridden
               ? () => {
