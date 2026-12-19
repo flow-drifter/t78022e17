@@ -5,6 +5,7 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { describe, expect, it, vi } from "vitest";
 import { qk } from "@/api/queries/keys";
 import { makeQueryClient } from "@/lib/query-client";
+import fixtures from "@/test/fixtures/core.json";
 import { mockApi, reply, type Call } from "@/test/mock-api";
 import { LiveApp } from "./app";
 
@@ -66,41 +67,52 @@ function manualFeedRoutes(id: string, name: string) {
     {
       method: "GET" as const,
       path: `/feeds/${id}/status`,
-      body: {
-        feed: id,
-        name,
-        enabled: true,
-        manual: true,
-        busy: false,
-        failures: 0,
-        failures_24h: 0,
-        checks_24h: 0,
-        changes_7d: 0,
-        delay: { samples: 0 },
-        hits_24h: { decisive: 0, also_matched: 0 },
-        totals: { dns: 0, ip: 0, browser: 0 },
-        original_signatures: 0,
-        active_by_kind: {
-          dns_exact: 0,
-          dns_subdomains: 0,
-          dns_pattern: 0,
-          dns_regex: 0,
-          dns_rewrite: 0,
-          dns_exception: 0,
-          ip_literal: 0,
-          ip_range: 0,
-          browser_network: 0,
-          browser_cosmetic: 0,
-          browser_other: 0,
-        },
-        applicable: {},
-      },
+      body: { ...fixtures["/feeds/manual-block/status"], feed: id, name },
     },
     { method: "GET" as const, path: `/feeds/${id}/summaries`, body: [] },
     { method: "GET" as const, path: `/feeds/${id}/entries`, body: { items: [], next_cursor: null } },
     { method: "GET" as const, path: "/bundles", body: { items: [], next_cursor: null } },
     { method: "GET" as const, path: "/profiles", body: { items: [], next_cursor: null } },
   ];
+}
+
+async function reopenManualEditor(beforeReopen: () => void) {
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  await waitFor(() => {
+    expect(screen.queryByLabelText("Manual feed rules")).not.toBeInTheDocument();
+  });
+  beforeReopen();
+  fireEvent.click(screen.getByRole("button", { name: "Edit file" }));
+}
+
+function manualFileReply(file: { content: string; version: string } | null) {
+  if (!file) {
+    return reply(404, { error: { code: "not_found", message: "the feed has no file yet" } });
+  }
+  return {
+    content: file.content,
+    version: file.version,
+    saved_at: "2026-12-19T12:00:00Z",
+    size: file.content.length,
+  };
+}
+
+async function expectConflictAndLoadLatest(
+  textarea: HTMLTextAreaElement,
+  draftValue: string,
+  remoteVersion: string,
+  remoteContent: string,
+) {
+  expect(await screen.findByText(new RegExp(`the file changed \\(version ${remoteVersion}\\)`, "i"))).toBeInTheDocument();
+  expect(await screen.findByText("File changed elsewhere")).toBeInTheDocument();
+  // Operator's draft stays intact until they choose Load latest.
+  expect(textarea.value).toBe(draftValue);
+
+  fireEvent.click(screen.getByRole("button", { name: "Load latest" }));
+  await waitFor(() => {
+    expect(textarea.value).toBe(remoteContent);
+    expect(screen.queryByText("File changed elsewhere")).not.toBeInTheDocument();
+  });
 }
 
 function submitImportButton(): HTMLButtonElement {
@@ -399,17 +411,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
       {
         method: "GET",
         path: "/feeds/manual-new/file",
-        body: () => {
-          if (!savedFile) {
-            return reply(404, { error: { code: "not_found", message: "the feed has no file yet" } });
-          }
-          return {
-            content: savedFile.content,
-            version: savedFile.version,
-            saved_at: "2026-12-19T12:00:00Z",
-            size: savedFile.content.length,
-          };
-        },
+        body: () => manualFileReply(savedFile),
       },
       {
         method: "PUT",
@@ -513,13 +515,9 @@ describe("live manual file editor for new feeds, load errors, and version confli
     expect(screen.queryByText("Could not load file")).not.toBeInTheDocument();
 
     // Close and reopen while Core returns 500: cached content must NOT become editable or savable.
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    await waitFor(() => {
-      expect(screen.queryByLabelText("Manual feed rules")).not.toBeInTheDocument();
+    await reopenManualEditor(() => {
+      mode = "reopen-500";
     });
-
-    mode = "reopen-500";
-    fireEvent.click(screen.getByRole("button", { name: "Edit file" }));
     expect(await screen.findByText("disk offline")).toBeInTheDocument();
     expect(screen.getByLabelText<HTMLTextAreaElement>("Manual feed rules").value).toBe("");
     expect(screen.getByLabelText("Manual feed rules")).toBeDisabled();
@@ -534,26 +532,18 @@ describe("live manual file editor for new feeds, load errors, and version confli
     });
 
     // Close and reopen when Core returns 404 for a deleted feed: must stay a real load error.
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    await waitFor(() => {
-      expect(screen.queryByLabelText("Manual feed rules")).not.toBeInTheDocument();
+    await reopenManualEditor(() => {
+      mode = "deleted-404";
     });
-
-    mode = "deleted-404";
-    fireEvent.click(screen.getByRole("button", { name: "Edit file" }));
     expect(await screen.findByText('no feed "manual-err"')).toBeInTheDocument();
     expect(screen.getByText("Could not load file")).toBeInTheDocument();
     expect(screen.getByLabelText("Manual feed rules")).toBeDisabled();
     expect(screen.getByRole("button", { name: "Save file" })).toBeDisabled();
 
     // An unexpected non-Core 404 (e.g. reverse proxy) must also stay a load error, not an empty new file.
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    await waitFor(() => {
-      expect(screen.queryByLabelText("Manual feed rules")).not.toBeInTheDocument();
+    await reopenManualEditor(() => {
+      mode = "proxy-404";
     });
-
-    mode = "proxy-404";
-    fireEvent.click(screen.getByRole("button", { name: "Edit file" }));
     expect(await screen.findByText("Could not load file")).toBeInTheDocument();
     expect(screen.getByLabelText("Manual feed rules")).toBeDisabled();
     expect(screen.getByRole("button", { name: "Save file" })).toBeDisabled();
@@ -567,17 +557,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
       {
         method: "GET",
         path: "/feeds/manual-conflict/file",
-        body: () => {
-          if (!remoteFile) {
-            return reply(404, { error: { code: "not_found", message: "the feed has no file yet" } });
-          }
-          return {
-            content: remoteFile.content,
-            version: remoteFile.version,
-            saved_at: "2026-12-19T12:00:00Z",
-            size: remoteFile.content.length,
-          };
-        },
+        body: () => manualFileReply(remoteFile),
       },
       {
         method: "PUT",
@@ -612,32 +592,13 @@ describe("live manual file editor for new feeds, load errors, and version confli
 
     remoteFile = { content: "||remote-first.example^\n", version: "ver-remote-1" };
     fireEvent.click(screen.getByRole("button", { name: "Save file" }));
-
-    expect(await screen.findByText(/the file changed \(version ver-remote-1\)/i)).toBeInTheDocument();
-    expect(await screen.findByText("File changed elsewhere")).toBeInTheDocument();
-    // Operator's draft stays intact until they choose Load latest.
-    expect(textarea.value).toBe("||my-draft.example^\n");
-
-    fireEvent.click(screen.getByRole("button", { name: "Load latest" }));
-    await waitFor(() => {
-      expect(textarea.value).toBe("||remote-first.example^\n");
-      expect(screen.queryByText("File changed elsewhere")).not.toBeInTheDocument();
-    });
+    await expectConflictAndLoadLatest(textarea, "||my-draft.example^\n", "ver-remote-1", "||remote-first.example^\n");
 
     // 2. Conflict on existing version (ver-remote-1 -> ver-remote-2), then Load latest and save.
     fireEvent.change(textarea, { target: { value: "||second-draft.example^\n" } });
     remoteFile = { content: "||remote-second.example^\n", version: "ver-remote-2" };
     fireEvent.click(screen.getByRole("button", { name: "Save file" }));
-
-    expect(await screen.findByText(/the file changed \(version ver-remote-2\)/i)).toBeInTheDocument();
-    expect(await screen.findByText("File changed elsewhere")).toBeInTheDocument();
-    expect(textarea.value).toBe("||second-draft.example^\n");
-
-    fireEvent.click(screen.getByRole("button", { name: "Load latest" }));
-    await waitFor(() => {
-      expect(textarea.value).toBe("||remote-second.example^\n");
-      expect(screen.queryByText("File changed elsewhere")).not.toBeInTheDocument();
-    });
+    await expectConflictAndLoadLatest(textarea, "||second-draft.example^\n", "ver-remote-2", "||remote-second.example^\n");
 
     fireEvent.change(textarea, { target: { value: "||remote-second.example^\n||merged.example^\n" } });
     fireEvent.click(screen.getByRole("button", { name: "Save file" }));

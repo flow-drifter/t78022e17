@@ -220,6 +220,14 @@ function buildImportQuery(
   };
 }
 
+function importStatusText(reading: boolean, source: ImportSourceValue): string | null {
+  if (reading) return "Reading file…";
+  if (!source.info) return null;
+  const label = escapeControl(KIND_LABEL[source.info.kind]);
+  if (source.file) return `Detected input: ${label} (${escapeControl(source.file.name)})`;
+  return `Detected input: ${label}`;
+}
+
 function ImportFeedPanel({
   feed,
   go,
@@ -405,12 +413,8 @@ function ImportFeedPanel({
         />
       </label>
       {fileError && <Note severity="warning">{fileError}</Note>}
-      <small role="status">
-        {reading
-          ? "Reading file…"
-          : source.info
-            ? `Detected input: ${escapeControl(KIND_LABEL[source.info.kind])}${source.file ? ` (${escapeControl(source.file.name)})` : ""}`
-            : null}
+      <small>
+        <output>{importStatusText(reading, source)}</output>
       </small>
     </PanelAction>
   );
