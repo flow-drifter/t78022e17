@@ -197,10 +197,11 @@ async fn version_polling_md5_verification_and_incremental_updates() {
         ]
     );
     assert_eq!(srv.seen().len(), 3);
+    let expected_ua = picket_provider_sdk::user_agent();
     assert!(
         srv.seen()
             .iter()
-            .all(|req| req.header("user-agent") == Some(picket_provider_sdk::USER_AGENT)),
+            .all(|req| req.header("user-agent") == expected_ua.to_str().ok()),
         "ET Open requests should send Picket's default Chrome User-Agent"
     );
     for (f, (_, res)) in feeds.iter_mut().zip(&first.files) {
