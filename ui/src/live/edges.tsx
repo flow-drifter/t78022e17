@@ -1957,8 +1957,9 @@ function LiveUnifiDeviceInspector({
     (d) => d.edge === edgeId && (d.id || d.mac) === deviceId,
   );
   const profiles: ProfileDef[] = profilesQuery.data ?? [];
+  const edgeRecord = edgesQuery.data?.find((e) => e.id === edgeId);
   const edgeUnifi = unifiStatusQuery.data?.edges.find((e) => e.edge === edgeId);
-  const edgeOnline = edgesQuery.data?.find((e) => e.id === edgeId)?.status?.online;
+  const edgeOnline = edgeRecord?.status?.online;
   const allEdgeWrites = useMemo(
     () => (writesQuery.data ?? []).filter((w) => w.edge === edgeId),
     [writesQuery.data, edgeId],
@@ -2008,11 +2009,11 @@ function LiveUnifiDeviceInspector({
     );
   }
 
-  const isGateway = Boolean(device.is_gateway);
+  const isGateway = Boolean(edgeRecord?.gateway_id && device.id === edgeRecord.gateway_id);
   const overview = (
     <>
       <Identity
-        icon={<DeviceArt device={{ name: title, model: device.model, is_gateway: isGateway }} size={36} />}
+        icon={<DeviceArt device={{ name: title, model: device.model, is_gateway: Boolean(device.is_gateway) }} size={36} />}
         title={title}
       >
         <State tone={device.connected ? "green" : "gray"}>{device.connected ? "Online" : "Offline"}</State>

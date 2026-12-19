@@ -660,7 +660,25 @@ describe("live console #997 and #998 flows", () => {
       { method: "GET", path: "/devices", body: { items: [], next_cursor: null } },
       { method: "GET", path: "/edges", body: { items: [{ id: "e1", name: "Home gateway" }], next_cursor: null } },
       { method: "GET", path: "/unifi/networks", body: [] },
-      { method: "GET", path: "/unifi/status", body: { edges: [] } },
+      {
+        method: "GET",
+        path: "/unifi/status",
+        body: {
+          edges: [
+            {
+              edge: "e1",
+              name: "Home gateway",
+              controller: { edge: "e1", url: "https://unifi.example", site: "default", generation: "g1" },
+              ready: true,
+              state: "active",
+              last_complete_read: {
+                at: "2026-12-19T05:00:00Z",
+                capabilities: { groups: true, tags: true },
+              },
+            },
+          ],
+        },
+      },
       { method: "GET", path: "/unifi/writes", body: [] },
       {
         method: "GET",

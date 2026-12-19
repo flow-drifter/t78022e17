@@ -777,12 +777,15 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
       within(panel("Overview")).getByText(/applies only to DNS queries the gateway verifies as its own traffic/i),
     ).toBeInTheDocument();
 
-    // First /unifi/status read is still in flight; saving cancels it and fetches post-save status immediately (#738 117).
+    // First /unifi/status read is still in flight; UniFi write editors stay disabled until readiness is verified,
+    // and saving the edge cancels that stale read and fetches post-save status immediately (#738 117).
     await waitFor(() => expect(statusCalls).toBe(1));
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
     const settings = panel("Settings");
     expect(await within(settings).findByText("Gateway profile tags")).toBeInTheDocument();
     expect(within(settings).getByLabelText("UniFi device name")).toHaveValue("UDM-Pro");
+    expect(within(settings).getByLabelText("UniFi device name")).toBeDisabled();
+    expect(within(settings).getAllByText(/Changes are off until Picket has a recent complete read/i).length).toBeGreaterThanOrEqual(2);
 
     fireEvent.change(await within(settings).findByLabelText("Gateway name"), { target: { value: "Primary gateway" } });
     fireEvent.click(within(settings).getByRole("button", { name: "Apply Changes" }));
@@ -791,6 +794,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     // Second post-save /unifi/status fetch starts right away without even waiting for the cancelled first read!
     await waitFor(() => expect(statusCalls).toBeGreaterThanOrEqual(2));
     releaseFirstStatus();
+    await waitFor(() => expect(within(settings).getByLabelText("UniFi device name")).not.toBeDisabled());
 
     fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
     expect(await within(panel("Overview")).findByText("active")).toBeInTheDocument();
@@ -804,6 +808,26 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     );
     expect(within(panel("Settings")).queryByText("Gateway profile tags")).not.toBeInTheDocument();
     unmount();
+
+    // In LiveUnifiDeviceInspector, only the edge's configured gateway_id gets gateway-scoped copy,
+    // not a second is_gateway device on the same controller.
+    gatewayId = "gw-1";
+    const secondaryView = renderLive(`/unifi/${encodeURIComponent("dev:e1:gw-1b")}`);
+    expect(await screen.findByRole("heading", { name: "Standby UDM" })).toBeInTheDocument();
+    expect(
+      within(panel("Overview")).queryByText("Edge-verified gateway-originated traffic only"),
+    ).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+    expect(await within(panel("Settings")).findByText("Device profile tags")).toBeInTheDocument();
+    expect(within(panel("Settings")).queryByText("Gateway profile tags")).not.toBeInTheDocument();
+    secondaryView.unmount();
+
+    const primaryView = renderLive(`/unifi/${encodeURIComponent("dev:e1:gw-1")}`);
+    expect(await screen.findByRole("heading", { name: "UDM-Pro" })).toBeInTheDocument();
+    expect(await within(panel("Overview")).findByText("Edge-verified gateway-originated traffic only")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+    expect(await within(panel("Settings")).findByText("Gateway profile tags")).toBeInTheDocument();
+    primaryView.unmount();
 
     // Verify edge_status WS event invalidates unifi status and ONLY the named edge's writes (plus "all").
     const eventQc = new QueryClient();

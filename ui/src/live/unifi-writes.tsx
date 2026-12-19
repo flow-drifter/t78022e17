@@ -153,19 +153,12 @@ export function checkWriteGuard(opts: {
   statusError?: unknown;
   generation: string;
   capability?: "groups" | "tags";
-  requireStatus?: boolean;
 }): WriteGuard {
   if (opts.statusError) {
     return { blocked: true, reason: "Cannot verify controller status right now. Retry before making UniFi changes." };
   }
   const { edgeUnifi } = opts;
-  if (!edgeUnifi) {
-    if (opts.requireStatus) {
-      return { blocked: true, reason: "Changes are off until Picket has a recent complete read of this controller." };
-    }
-    return { blocked: false, reason: null };
-  }
-  if (!edgeUnifi.ready) {
+  if (!edgeUnifi || !edgeUnifi.ready) {
     return { blocked: true, reason: "Changes are off until Picket has a recent complete read of this controller." };
   }
   if (edgeUnifi.controller.generation !== opts.generation) {
@@ -900,7 +893,6 @@ export function UnifiLeftBehindMemberships({
     edgeUnifi,
     statusError: statusQuery.error,
     generation,
-    requireStatus: true,
   });
 
   if (!edge || !generation || !mac) {
