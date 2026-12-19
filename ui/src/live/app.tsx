@@ -44,7 +44,7 @@ import {
   type SelectTab,
 } from "../../console/routes";
 import { revealSetting } from "../../console/setting-focus";
-import { ConsoleShell, SignedOutFrame } from "../../console/shell";
+import { ConsoleShell, overlayBlocksShortcut, SignedOutFrame } from "../../console/shell";
 import { LiveAdministration } from "./administration";
 import { LiveAlertInspector, LiveAlertsPage } from "./alerts";
 import { LiveBrowserPage } from "./browser";
@@ -863,7 +863,7 @@ function handleLiveShortcutKey(
   onDismissInspector: () => void,
 ) {
   if (e.defaultPrevented || !(e.target instanceof Element)) return;
-  if (document.querySelector("[role=dialog],.floating") || e.target.closest(".floating,[role=dialog]")) return;
+  if (overlayBlocksShortcut(e.target)) return;
   const typing = e.target.matches("input,textarea");
   if (isFinderShortcutKey(e, typing)) {
     e.preventDefault();

@@ -97,6 +97,12 @@ function ThemeIcon({ choice }: { choice: Theme | null }) {
   return <Contrast />;
 }
 
+export function overlayBlocksShortcut(target: Element): boolean {
+  // Base UI keeps closed Select positioners mounted and hidden. Still ignore
+  // keys from an overlay that closed while the event bubbled to the window.
+  return !!document.querySelector(":is([role=dialog],.floating):not([hidden])") || !!target.closest(".floating,[role=dialog]");
+}
+
 function redirectInspectorFocus(
   event: FocusEvent<HTMLElement>,
   aside: HTMLElement | null | undefined,
