@@ -1407,6 +1407,7 @@ export function session() {
           online,
           connection: status.edges.find((e) => e.edge === id),
           guard: guardReport(id, online),
+          delay: alerts.find((a) => a.edge === id && a.kind === "edge_fw_ack_late" && a.state === "open"),
           // Sample the version reported by each gateway independently of Core.
           edgeVersion: lastSeen ? (id === "e-cabin" ? "0.0.9" : "0.1.0") : undefined,
           lastSeen,

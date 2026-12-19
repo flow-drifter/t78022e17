@@ -261,7 +261,7 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
         kind: "category_answered",
         type: "security",
         severity: "warning",
-        title: "kids-console reached telemetry.badcdn.example, which a feed lists since",
+        title: "Kids console received a DNS answer for telemetry.badcdn.example before it appeared on a security feed",
         edge: "e-home",
         count: 2,
         details: { by: "feed", answered_at: earlier.ts, source_addr: earlier.source_addr, device: KIDS, domain: "telemetry.badcdn.example", name: "telemetry.badcdn.example", edge: "e-home", profile: "kids", feeds: [{ category: "security", feed: "hagezi-tif" }], record: earlier.id },

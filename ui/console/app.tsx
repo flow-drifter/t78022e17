@@ -485,16 +485,27 @@ function App() {
     if (leavesEditor(next)) guard(commit);
     else commit();
   }
+  // Evidence can predate the active window. Include its query in both the link
+  // and the in-app view so the next search can find the same record.
+  function queryWindow(next: Route) {
+    if (page !== "queries" && next.page === "queries" && next.id) {
+      const record = data.queries.find((q) => q.id === next.id);
+      if (record && !recent([record], range).length) return { period: preset(72, Date.now() + 1) };
+    }
+    return { period, zoom };
+  }
   function commitRoute(next: Route, replace: boolean, freshSearch: boolean) {
     if (pendingRoot && next.page !== "ca" && !confirmLeavingRoot()) return;
     if (freshSearch) startSearch((n) => n + 1);
     if (page !== next.page && (!inManagement || !isManagement(next.page))) setManageMode(undefined);
+    const target = queryWindow(next);
+    if (target.period !== period) setWindow(target);
     setRoute(next);
 
     // Embedded previews can have an opaque origin. They still support in-memory navigation.
     if (window.self !== window.top) return;
     if (!location.hash) history.replaceState(history.state, "", currentPath);
-    const path = pathOf(next, period, zoom);
+    const path = pathOf(next, target.period, target.zoom);
     if (path !== location.hash) {
       if (!replace) historyIndex.current++;
       history[replace ? "replaceState" : "pushState"]({ picketIndex: historyIndex.current }, "", path);
@@ -517,7 +528,8 @@ function App() {
     {
       link: (...args: Parameters<Go>) => {
         const next = destination(args);
-        return link(pathOf(next, period, zoom), () => openDestination(next));
+        const target = queryWindow(next);
+        return link(pathOf(next, target.period, target.zoom), () => openDestination(next));
       },
     },
   );

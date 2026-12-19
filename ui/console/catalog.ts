@@ -457,6 +457,7 @@ export const labels: Record<string, string> = {
   edge: "Gateway",
   profile: "Profile",
   members: "Servers",
+  roots: "Mozilla roots",
   certificates: "Custom roots",
   ip: "IP address",
 };

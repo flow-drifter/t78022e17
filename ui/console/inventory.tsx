@@ -24,6 +24,7 @@ import {
   DeviceLabel,
   GatewayLabel,
   Section,
+  Identity,
   FactList,
   Note,
   OfflineNotice,
@@ -401,15 +402,9 @@ export function DeviceDetails({ d, ctx }: { d: Station; ctx: DetailProps }) {
           [
             "Overview",
             <>
-              <div className="identity">
-                <DeviceArt device={d} size={66} />
-                <div>
-                  <h2>{deviceKind(d)}</h2>
-                  <div className="under">
-                    <State tone={online(d) ? "green" : "gray"}>{online(d) ? "Online" : "Offline"}</State>
-                  </div>
-                </div>
-              </div>
+              <Identity icon={<DeviceArt device={d} size={66} />} title={deviceKind(d)}>
+                <State tone={online(d) ? "green" : "gray"}>{online(d) ? "Online" : "Offline"}</State>
+              </Identity>
               <InventoryNotice ctx={ctx} edge={d.edge} />
               {!gatewayEdge && !data.active(d.edge) && (
                 <OfflineNotice edge={d.edge} ctx={ctx}>
@@ -856,15 +851,9 @@ export function NetworkDetails({ n, ctx }: { n: Net; ctx: DetailProps }) {
           [
             "Overview",
             <>
-              <div className="identity">
-                <div className="emblem">
-                  <Network />
-                </div>
-                <div>
-                  <h2>VLAN {n.vlan}</h2>
-                  <div className="under">{data.edge(n.edge)}</div>
-                </div>
-              </div>
+              <Identity icon={<div className="emblem"><Network /></div>} title={`VLAN ${n.vlan}`}>
+                {data.edge(n.edge)}
+              </Identity>
               <InventoryNotice ctx={ctx} edge={n.edge} />
               {!gateway?.online && (
                 <OfflineNotice edge={n.edge} ctx={ctx}>

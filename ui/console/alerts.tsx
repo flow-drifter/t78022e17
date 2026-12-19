@@ -17,6 +17,7 @@ import {
   DeviceLabel,
   GatewayLabel,
   Section,
+  Identity,
   FactList,
   LinkRow,
   State,
@@ -171,7 +172,7 @@ function RecordedEvidence({ alert, ctx, evidence }: AlertProps & { evidence: Evi
     <>
       <Section title="Recorded evidence">
         {evidence.total > 0 && evidence.total < alert.count && (
-          <p>{fmt(evidence.total)} {evidence.total === 1 ? "copy" : "copies"} saved for {fmt(alert.count)} occurrences.</p>
+          <p>{fmt(alert.count)} occurrences · {fmt(evidence.total)} {evidence.total === 1 ? "copy" : "copies"} available</p>
         )}
         {record && (
           <>
@@ -335,20 +336,15 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
   );
   return (
     <>
-      <div className="identity">
-        <div className={"emblem " + alertColour(a)}>
-          <AlertIcon severity={a.severity} state={a.state} />
-        </div>
-        <div>
-          <h2>{a.name}</h2>
-          <div className="under">
-            <State tone={open ? "amber" : "green"}>
-              {open ? "Open" : a.resolved_by_hand ? "Resolved" : "Cleared automatically"}
-            </State>{" "}
-            · {a.severity} · {relativeTime(a.last_seen)}
-          </div>
-        </div>
-      </div>
+      <Identity
+        icon={<div className={"emblem " + alertColour(a)}><AlertIcon severity={a.severity} state={a.state} /></div>}
+        title={a.name}
+      >
+        <State tone={open ? "amber" : "green"}>
+          {open ? "Open" : a.resolved_by_hand ? "Resolved" : "Cleared automatically"}
+        </State>{" "}
+        · {a.severity} · {relativeTime(a.last_seen)}
+      </Identity>
       {a.kind === "temporary_allow_refused" && (
         <Section title="Temporary allow refused">
           <p>{data.display(d.name ?? "")} · {escapeControl(d.reason ?? "")}</p>

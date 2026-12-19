@@ -26,6 +26,7 @@ import {
   Choice,
   OfflineNotice,
   editMark,
+  Identity,
   FactList,
   Section,
   LinkRow,
@@ -509,7 +510,7 @@ function GuardDetails({ edge, ctx }: Props) {
 }
 export function EdgeDetails({ edge, ctx }: Props) {
   const networks = ctx.data.networks.filter((n) => n.edge === edge.id);
-  const delay = ctx.data.alerts.find((a) => a.edge === edge.id && a.kind === "edge_fw_ack_late" && a.state === "open");
+  const { delay } = edge;
   return (
     <>
       {delay && (
@@ -537,8 +538,11 @@ export function EdgeDetails({ edge, ctx }: Props) {
           <ConnectToCore data={ctx.data} />
         </>
       )}
-      {edge.online && (
-        <QuickActions>
+      <QuickActions>
+        <a className="action secondary" {...ctx.go.link("diagnostics", edge.id)}>
+          <ScrollText /> Gateway logs
+        </a>
+        {edge.online && (
           <Action
             icon={<Eraser />}
             label="Flush cache"
@@ -551,12 +555,9 @@ export function EdgeDetails({ edge, ctx }: Props) {
           >
             {edge.name} will fetch fresh answers on the next request. Recorded queries and lookup provider caches are unchanged.
           </Action>
-        </QuickActions>
-      )}
+        )}
+      </QuickActions>
       <GuardDetails edge={edge} ctx={ctx} />
-      <a className="text-link" {...ctx.go.link("diagnostics", edge.id)}>
-        View logs <ArrowUpRight size={14} />
-      </a>
       {networks.length > 0 && (
         <Section title="Networks">
           {networks.map((n) => (
@@ -576,13 +577,9 @@ export function StandaloneGateway({ edge, ctx }: Props) {
         [
           "Overview",
           <>
-            <div className="identity">
-              <DeviceArt device={{ name: edge.name, model: "Gateway" }} size={66} />
-              <div>
-                <h2>Gateway</h2>
-                <div className="under">No UniFi controller</div>
-              </div>
-            </div>
+            <Identity icon={<DeviceArt device={{ name: edge.name, model: "Gateway" }} size={66} />} title="Gateway">
+              No UniFi controller
+            </Identity>
             <EdgeDetails edge={edge} ctx={ctx} />
           </>,
         ],

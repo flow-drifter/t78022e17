@@ -234,7 +234,7 @@ try {
     assert.doesNotMatch(logs, /invented|manifest unchanged/);
     await nav("UniFi Devices");
     await row("Home gateway");
-    await followLink("View logs");
+    await followLink("Gateway logs");
     assert.equal(await field("Process").count(), 0);
     await btn("Filter");
     await btn("Component");

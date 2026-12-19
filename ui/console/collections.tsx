@@ -169,6 +169,8 @@ function table(data: Data, page: List, range: TimeSpan): Table {
           ["Device type", 104, 2],
           ["Picket Guard", 122, 2],
         ];
+    const deviceCell = (device: Data["unifi"][number], issue?: string) =>
+      cell(device.name, <DeviceLabel device={device} detail={issue && <State attention tone="amber">{issue}</State>} />);
     const guardCell = (e?: Data["edges"][number]) => (e ? cell(e.guard.status, <GuardStatus report={e.guard} />) : cell("—"));
     return {
       headers: [
@@ -196,13 +198,14 @@ function table(data: Data, page: List, range: TimeSpan): Table {
         const kind = deviceKind(d);
         if ("standalone" in d) {
           const e = d.standalone;
+          const issue = e.delay ? "Firewall delay" : !e.online && e.lastSeen ? "Gateway offline" : undefined;
           return {
             id: d.id,
             search: [e.name, e.id, "gateway no controller", e.guard.status].join(" "),
             values: { type: [kind], guard: [e.guard.status] },
-            tags: [e.online ? "Online" : "Offline", "Gateways"],
+            tags: [e.online ? "Online" : "Offline", "Gateways", ...(issue || e.guard.status === "Not installed" ? ["Needs attention"] : [])],
             cells: [
-              cell(d.name, <DeviceLabel device={d} />),
+              deviceCell(d, issue),
               cell(kind),
               guardCell(e),
               cell("—"),
@@ -221,10 +224,17 @@ function table(data: Data, page: List, range: TimeSpan): Table {
         const requests = logs.filter((l) => l.device === d.mac && l.edge === d.edge);
         const network = clients ? data.networkOf(d)?.name : data.edge(d.edge);
         const isGateway = "is_gateway" in d && d.is_gateway;
-        const edge = isGateway ? data.edges.find((e) => e.id === d.edge) : undefined;
+        const gateway = data.edges.find((e) => e.id === d.edge);
+        const edge = isGateway ? gateway : undefined;
+        const request = data.grantRequest(d);
+        const site = gateway?.connection?.site;
+        const issue = !data.active(d.edge) ? "Gateway offline"
+          : request && request.refusal ? "Temporary allow refused"
+          : edge?.delay ? "Firewall delay"
+          : site && site.freshness !== "fresh" ? "Inventory out of date" : undefined;
         const tags = [
           onlineNow ? "Online" : "Offline",
-          ...(!p || (p.refusal && !isPolicyRefusal(p.refusal)) || !data.active(d.edge) ? ["Needs attention"] : []),
+          ...(issue || edge?.guard.status === "Not installed" || !p || (p.refusal && !isPolicyRefusal(p.refusal)) ? ["Needs attention"] : []),
           ...(isGateway ? ["Gateways"] : []),
         ];
         const ip = d.ips?.[0] ?? "—";
@@ -261,7 +271,7 @@ function table(data: Data, page: List, range: TimeSpan): Table {
             p?.refusal && reason(p.refusal),
           ].join(" "),
           cells: [
-            cell(d.name, <DeviceLabel device={d} />),
+            deviceCell(d, issue),
             ...(clients ? [] : [cell(kind), guardCell(edge)]),
             cell(
               access,

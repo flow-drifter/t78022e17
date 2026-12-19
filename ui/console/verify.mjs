@@ -378,7 +378,12 @@ try {
   await attention.click();
   assert.equal(await sensor.count(), 0);
   assert.equal(await laptop.count(), 1);
+  await at("tbody tr").filter({ hasText: "Test VM" }).getByText("Temporary allow refused").waitFor();
+  await nav("unifi");
   await attention.click();
+  await at("tbody tr").filter({ hasText: "Office" }).getByText("Not installed").waitFor();
+  await at("tbody tr").filter({ hasText: "Home gateway" }).getByText("Firewall delay").waitFor();
+  await nav("clients");
   await row("Lab sensor");
   assert.equal(await at(".inspector .note:visible").count(), 0);
   assert.deepEqual(await at(".inspector .facts .state.gray").allTextContents(), ["Blocked", "Blocked"]);

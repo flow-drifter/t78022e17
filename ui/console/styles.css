@@ -3346,7 +3346,7 @@ input[type="number"]::-webkit-outer-spin-button {
   .grid:is(.clients, .unifi) td {
     padding-block: 6px;
   }
-  .grid:is(.clients, .unifi) th button {
+  .grid th button {
     font-size: 11px;
   }
 }
@@ -3355,7 +3355,7 @@ input[type="number"]::-webkit-outer-spin-button {
     font-size: 11px;
     padding-inline: 3px;
   }
-  .grid:is(.clients, .unifi) th .sort-icon {
+  .grid th .sort-icon {
     display: none;
   }
 }

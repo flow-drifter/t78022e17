@@ -418,7 +418,7 @@ export function State({ tone = "gray", attention, children }: { tone?: string; a
 }
 type InventoryDevice = Data["unifi"][number];
 
-export function DeviceLabel({ device, detail, go }: { device: InventoryDevice; detail?: string; go?: Go }) {
+export function DeviceLabel({ device, detail, go }: { device: InventoryDevice; detail?: ReactNode; go?: Go }) {
   const standalone = "standalone" in device;
   const connected = standalone ? device.standalone.online : online(device);
   const status = connected ? "Online" : "Offline";
@@ -621,29 +621,29 @@ export function FeedIcon({ feed, large = false }: { feed: Feed; large?: boolean 
   );
 }
 
+export function Identity({ icon, title, children }: { icon: ReactNode; title?: ReactNode; children: ReactNode }) {
+  return (
+    <div className="identity">
+      {icon}
+      <div>
+        {title && <h2>{title}</h2>}
+        <div className="under">{children}</div>
+      </div>
+    </div>
+  );
+}
+
 export function FeedIdentity({ feed, total, go }: { feed: Feed; total: number; go: Go }) {
   const { provider } = feed;
   return (
-    <div className="identity">
-      <FeedIcon feed={feed} large />
-      <div>
-        <strong>
-          {fmt(total)} active {total === 1 ? "record" : "records"}
-        </strong>
-        <div className="under">
-          {provider ? (
-            <a className="text-link" title="View feed provider" {...go.link("providers", provider)}>
-              {feedSource(feed)} <ArrowUpRight aria-hidden />
-            </a>
-          ) : (
-            "Manual"
-          )}
-          <span>
-            · {feed.format} · {categoryName(feed.category)}
-          </span>
-        </div>
-      </div>
-    </div>
+    <Identity icon={<FeedIcon feed={feed} large />} title={`${fmt(total)} active ${total === 1 ? "record" : "records"}`}>
+      {provider ? (
+        <a className="text-link" title="View feed provider" {...go.link("providers", provider)}>
+          {feedSource(feed)} <ArrowUpRight aria-hidden />
+        </a>
+      ) : "Manual"}
+      <span>· {feed.format} · {categoryName(feed.category)}</span>
+    </Identity>
   );
 }
 

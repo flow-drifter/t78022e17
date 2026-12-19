@@ -489,7 +489,7 @@ try {
   const events = evidence.locator(".check-history li");
   assert.equal(await events.count(), 6);
   assert.equal(await events.getByRole("link", { name: "Blocked query" }).count(), 4);
-  assert.match(await evidence.innerText(), /4 copies saved for 6 occurrences/);
+  assert.match(await evidence.innerText(), /6 occurrences · 4 copies available/);
   assert.match(await events.first().locator("time").innerText(), /^(Just now|\d+[mhd] ago)$/);
   assert.equal(await evidence.locator(".evidence-record h3").innerText(), "malware-c2[.]example[.]org");
   const eventTime = await events.first().locator("time").getAttribute("datetime");
@@ -523,10 +523,15 @@ try {
   assert.equal(await at(".inspector .identity time").first().getAttribute("datetime"), eventTime);
   await page.goBack();
   await page.waitForURL(alertLink);
-  await row("kids-console reached");
+  await row("Kids console received");
   await click("Check lists");
   assert.match(await evidence.innerText(), /Allowed/);
   assert.equal(await evidence.locator(".rule-check code").first().innerText(), "||telemetry.badcdn.example^");
+  await followLink("View query");
+  await followLink("Same name");
+  await at("tbody tr").filter({ hasText: "telemetry[.]badcdn[.]example" }).first().waitFor();
+  await page.goBack();
+  await page.goBack();
   await row("fails DNSSEC validation");
   assert.match(await evidence.innerText(), /RRSIG/);
   await row("decode of a logged answer");

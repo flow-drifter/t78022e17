@@ -49,6 +49,7 @@ import {
   ChangeChart,
   SettingsGroup,
   Choice,
+  Identity,
   FactList,
   LinkRow,
   Note,
@@ -533,24 +534,16 @@ export function BundleDetails({ b, ctx }: { b: Bundle; ctx: DetailProps }) {
           [
             "Overview",
             <>
-              {" "}
-              <div className="identity">
-                <div className="emblem">
-                  <icons.bundles />
-                </div>
-                <div>
-                  <div className="under">
-                    <State tone={status.tone}>{status.label}</State>
-                    {b.build.built_at && (
-                      <span>
-                        {" · "}
-                        {b.build.building || b.build.error || b.behind ? "Last built " : ""}
-                        {relativeTime(b.build.built_at)}
-                      </span>
-                    )}
-                  </div>
-                </div>
-              </div>
+              <Identity icon={<div className="emblem"><icons.bundles /></div>}>
+                <State tone={status.tone}>{status.label}</State>
+                {b.build.built_at && (
+                  <span>
+                    {" · "}
+                    {b.build.building || b.build.error || b.behind ? "Last built " : ""}
+                    {relativeTime(b.build.built_at)}
+                  </span>
+                )}
+              </Identity>
               {b.build.error && <Note severity="warning">{escapeControl(b.build.error)}</Note>}
               <Section title="Latest build" action={<small>{purpose(b.purpose)}</small>}>
                 {edgeBuild(b) ? (
@@ -690,19 +683,9 @@ function Record({ l, ctx }: { l: Log; ctx: DetailProps }) {
   const bundle = (l.reason as { bundle?: string } | null)?.bundle;
   const overview = (
     <>
-      <div className="identity">
-        <div className="emblem">
-          <Earth />
-        </div>
-        <div>
-          <h2>
-            <Outcome l={l} />
-          </h2>
-          <div className="under">
-            {timestamp(l.ts)} · {l.qtype}
-          </div>
-        </div>
-      </div>
+      <Identity icon={<div className="emblem"><Earth /></div>} title={<Outcome l={l} />}>
+        {timestamp(l.ts)} · {l.qtype}
+      </Identity>
       {l.refusal && !isPolicyRefusal(l.refusal) && <Note severity="warning">{reason(l.refusal)} at the time of this query.</Note>}
       <QueryActions log={l} ctx={ctx} />
       <Section title="Recorded decision" action={<AlertLink alert={alert} go={go} />}>
