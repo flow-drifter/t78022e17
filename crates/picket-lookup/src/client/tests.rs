@@ -2510,3 +2510,5 @@ async fn late_invalid_credentials_does_not_undo_secret_rotation() {
     // AuthGate must remain Active for the new credentials.
     assert_eq!(f.client.state().0, picket_api::session::LookupClientState::Active);
 }
+
+mod batch;

@@ -3,6 +3,7 @@
 //! queue's share and caps.
 
 use super::*;
+use picket_lookup::{BatchSettings, LookupCtx, LookupModule};
 
 /// Source (b): an allowed query in a profile with an `after_answer` attachment queues a lookup; core
 /// stores the result (source `core`); a later query for a name with a live entry is settled
@@ -1164,4 +1165,146 @@ async fn scopes_are_combined_and_instances_listed() {
     );
     assert_eq!(edge["online"], true);
     assert_eq!(v["limits"]["max_inflight"], 64, "{v}");
+}
+
+struct Bulk;
+
+#[async_trait::async_trait]
+impl LookupModule for Bulk {
+    fn id(&self) -> &'static str {
+        "http_json"
+    }
+    fn config_schema(&self) -> schemars::Schema {
+        schemars::json_schema!({"type":"object"})
+    }
+    fn batch_settings(&self, _: &Value) -> Option<BatchSettings> {
+        Some(BatchSettings {
+            max_size: 20,
+            max_wait_ms: 0,
+        })
+    }
+    async fn lookup(&self, _: &LookupCtx, _: &Value, _: &str) -> Result<Answer, LookupError> {
+        Err(LookupError::Other(anyhow::anyhow!("expected grouped claims")))
+    }
+    async fn lookup_batch(
+        &self,
+        _: &LookupCtx,
+        _: &Value,
+        names: &[&str],
+    ) -> Result<BTreeMap<String, Answer>, LookupError> {
+        if names.contains(&"reject.example") {
+            return Err(LookupError::Rejected { retry_after: None });
+        }
+        Ok(names
+            .iter()
+            .filter(|&&name| name != "missing.example")
+            .map(|&name| {
+                let verdict = if name == "unknown.example" {
+                    Verdict::Unknown
+                } else {
+                    Verdict::Clean
+                };
+                (
+                    name.to_owned(),
+                    Answer {
+                        verdict,
+                        detail: None,
+                    },
+                )
+            })
+            .collect())
+    }
+}
+
+/// Distinct due rows share one provider request even when there is only one slot, but each
+/// verdict still settles its own queue row and is cached separately.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn custom_provider_batches_due_queue_rows() {
+    let s = Setup::new(
+        http_json(json!({"limits":{"max_inflight":1}})),
+        json!({"id":"kids","name":"Kids","lookup_providers":[{"provider":"q9","timing":"after_answer"}]}),
+        by_name(),
+    )
+    .await;
+    let mut registry = picket_core::modules::lookup::builtin();
+    registry.insert(Arc::new(Bulk));
+    let state = &s.c.state;
+    state.lookups.set_registry(state, registry).await;
+    s.post(vec![
+        s.query("good.example"),
+        s.query("unknown.example"),
+        s.query("good.example"),
+        s.query("missing.example"),
+    ])
+    .await;
+    wait_for("both names settled", 10, || async {
+        q::<i64>(
+            &s.c,
+            "SELECT count(*) FROM lookup_verdicts WHERE provider_id='q9'",
+        )
+        .await
+            == 2
+    })
+    .await;
+    state.lookups.wait_released("q9", "good.example").await;
+    assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await, 1);
+    assert_eq!(
+        q::<i64>(
+            &s.c,
+            "SELECT attempts FROM lookup_queue WHERE name='missing.example'"
+        )
+        .await,
+        1
+    );
+    assert_eq!(counter(&s.c, "lookup_errors", &[("provider", "q9")]), 1.0);
+    assert_eq!(
+        q::<String>(
+            &s.c,
+            "SELECT verdict FROM lookup_verdicts WHERE name='unknown.example'"
+        )
+        .await,
+        "unknown"
+    );
+    assert_eq!(
+        q::<String>(
+            &s.c,
+            "SELECT verdict FROM lookup_verdicts WHERE name='good.example'"
+        )
+        .await,
+        "clean"
+    );
+    assert_eq!(counter(&s.c, "lookup_calls", &[("provider", "q9")]), 1.0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn custom_provider_batches_rechecks_and_refunds_rejections() {
+    let s = Setup::new(
+        http_json(json!({"recheck": {"enabled": true, "after": ["1s"], "jitter":"0s", "max_per_day":4}})),
+        json!({"id":"kids","name":"Kids","lookup_providers":[{"provider":"q9","timing":"before_answer"}]}),
+        by_name(),
+    )
+    .await;
+    let mut registry = picket_core::modules::lookup::builtin();
+    registry.insert(Arc::new(Bulk));
+    let state = &s.c.state;
+    state.lookups.set_registry(state, registry).await;
+    let due = |name| {
+        let mut query = s.query(name);
+        query["ts"] = json!(ts_at(Timestamp::now() - jiff::SignedDuration::from_secs(3)));
+        query
+    };
+    let total = "SELECT coalesce(sum(count),0) FROM lookup_recheck_days WHERE provider_id='q9'";
+    s.post(vec![due("good.example"), due("missing.example")]).await;
+    wait_for("the partial batch to charge both rechecks", 10, || async {
+        counter(&s.c, "lookup_errors", &[("provider", "q9")]) == 1.0
+    })
+    .await;
+    state.lookups.wait_released("q9", "good.example").await;
+    assert_eq!(q::<i64>(&s.c, total).await, 2);
+    s.post(vec![due("reject.example"), due("other.example")]).await;
+    wait_for("the rejected batch to return its reservations", 10, || async {
+        counter(&s.c, "lookup_rejected", &[("provider", "q9")]) == 1.0 && q::<i64>(&s.c, total).await == 2
+    })
+    .await;
+    assert_eq!(counter(&s.c, "lookup_calls", &[("provider", "q9")]), 2.0);
 }

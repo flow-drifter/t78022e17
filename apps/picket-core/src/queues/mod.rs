@@ -290,6 +290,12 @@ impl<K: Eq + Hash + Clone> Claims<K> {
         }
     }
 
+    /// Includes claims waiting for a lane slot as well as running jobs.
+    pub(crate) fn count_matching(&self, matches: impl Fn(&K) -> bool) -> usize {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.keys.keys().filter(|key| matches(key)).count()
+    }
+
     pub fn running_keys(&self) -> (Activity, Vec<K>) {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let keys = state
