@@ -83,9 +83,10 @@ pub enum Gap {
     Dropped,
     /// The edge restarted since the cursor was given: the lines its buffer held then are gone.
     Restarted,
-    /// The log file the cursor was in was deleted by retention. Retention deletes the oldest
-    /// first, so older files are taken to be gone and paging goes on through the buffer only; an
-    /// older file a failed deletion left behind is read again from the newest page.
+    /// Retention deleted the log file the cursor was in, or older rotated files before the oldest
+    /// file still kept in the requested range. Retention deletes the oldest first, so older files
+    /// are taken to be gone and paging goes on through the buffer only; an older file a failed
+    /// deletion left behind is read again from the newest page.
     Removed,
 }
 
@@ -96,8 +97,8 @@ pub struct Page {
     pub items: Vec<Line>,
     /// Pass as `cursor` for older lines; `None` when the page reaches the oldest line held.
     pub next_cursor: Option<String>,
-    /// Lines are missing, and why; `None` when none are known to be.
-    pub gap: Option<Gap>,
+    /// Lines are missing, and why; empty when none are known to be.
+    pub gaps: Vec<Gap>,
 }
 
 /// core → edge (session `diag_request`): one page, answered by a [`Reply`] with the same `id`.

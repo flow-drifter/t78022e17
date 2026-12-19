@@ -254,7 +254,7 @@ fn read(c: &common::Core, path: String) -> tokio::task::JoinHandle<(StatusCode, 
 }
 
 fn reply(id: &Value, items: Value, next_cursor: Value) -> Value {
-    json!({"type": "diag_reply", "data": {"id": id, "page": {"items": items, "next_cursor": next_cursor, "gap": "removed"}}})
+    json!({"type": "diag_reply", "data": {"id": id, "page": {"items": items, "next_cursor": next_cursor, "gaps": ["removed"]}}})
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -304,7 +304,7 @@ async fn an_edges_page_is_read_from_it_over_its_session() {
     assert_eq!(
         v,
         json!({"items": [{"id": "f1.2.3", "at": "2026-12-10T10:00:00.000000Z", "severity": "error", "text": "probe failed"}],
-               "next_cursor": "c2", "gap": "removed"})
+               "next_cursor": "c2", "gaps": ["removed"]})
     );
 
     // The edge's own refusal of a cursor.
@@ -434,7 +434,7 @@ async fn an_edges_export_pages_through_it_oldest_first_one_at_a_time() {
     .await;
     let req = recv_type(&mut ws, "diag_request").await.unwrap();
     assert_eq!(req["query"]["cursor"], json!("c2"));
-    send(&mut ws, json!({"type": "diag_reply", "data": {"id": req["id"], "page": {"items": [line(1, "warn")], "next_cursor": null, "gap": "restarted"}}})).await;
+    send(&mut ws, json!({"type": "diag_reply", "data": {"id": req["id"], "page": {"items": [line(1, "warn")], "next_cursor": null, "gaps": ["restarted", "removed"]}}})).await;
     let (st, cd, body) = export.await.unwrap();
     assert_eq!(st, StatusCode::OK, "{body}");
     assert!(
@@ -445,10 +445,54 @@ async fn an_edges_export_pages_through_it_oldest_first_one_at_a_time() {
     assert_eq!(
         lines,
         [
+            "[gap: lines are missing here: a log file was deleted by the edge's retention]",
             "2026-12-10T10:00:01.000000Z WARN  picket-edge-update: lock 1",
             "[gap: lines are missing here: the edge restarted: lines it kept in memory are gone]",
             "2026-12-10T10:00:02.000000Z INFO  picket-edge-update: lock 2",
             "2026-12-10T10:00:03.000000Z ERROR picket-edge-update: lock 3",
+        ]
+    );
+
+    // Retention removal on the oldest page places its gap marker before the oldest exported line,
+    // while cursor-file deletion between pages with older buffered lines places its marker between
+    // the pages.
+    let export2 = {
+        let ui = common::bundles::ui(
+            &c,
+            reqwest::Method::GET,
+            &format!("/diagnostics/edges/{}/export", a.id),
+        );
+        tokio::spawn(async move {
+            let r = ui.send().await.unwrap();
+            (r.status(), r.text().await.unwrap())
+        })
+    };
+    let req = recv_type(&mut ws, "diag_request").await.unwrap();
+    send(
+        &mut ws,
+        json!({"type": "diag_reply", "data": {"id": req["id"],
+               "page": {"items": [line(2, "info")], "next_cursor": "c2", "gaps": []}}}),
+    )
+    .await;
+    let req = recv_type(&mut ws, "diag_request").await.unwrap();
+    let mem_line =
+        json!({"id": "m1.1", "at": "2026-12-10T10:00:01.000000Z", "severity": "warn", "text": "buffered 1"});
+    send(
+        &mut ws,
+        json!({"type": "diag_reply", "data": {"id": req["id"],
+               "page": {"items": [mem_line], "next_cursor": null, "gaps": ["removed", "dropped"]}}}),
+    )
+    .await;
+    let (st, body) = export2.await.unwrap();
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let lines: Vec<&str> = body.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "[gap: lines are missing here: the edge's in-memory buffer dropped older lines]",
+            "2026-12-10T10:00:01.000000Z WARN  picket-edge: buffered 1",
+            "[gap: lines are missing here: a log file was deleted by the edge's retention]",
+            "2026-12-10T10:00:02.000000Z INFO  picket-edge: lock 2",
         ]
     );
 }

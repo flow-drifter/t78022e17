@@ -108,6 +108,13 @@ fn sanitize_diag_reply(r: &mut picket_api::diag::Reply) {
         if p.next_cursor.as_ref().is_some_and(|c| c.len() > MAX_DIAG_TOKEN) {
             p.next_cursor = None;
         }
+        let mut unique = Vec::new();
+        for g in p.gaps.drain(..) {
+            if !unique.contains(&g) {
+                unique.push(g);
+            }
+        }
+        p.gaps = unique;
     }
 }
 
@@ -914,7 +921,8 @@ mod tests {
         let mut items = vec![line("y".repeat(picket_api::diag::MAX_LINE + 10))];
         items.extend((0..picket_api::diag::PAGE_RECORDS + 5).map(|_| line("z".into())));
         let msg = serde_json::json!({"type": "diag_reply",
-                                     "data": {"id": 7, "page": {"items": items, "next_cursor": "c".repeat(300)}}});
+                                     "data": {"id": 7, "page": {"items": items, "next_cursor": "c".repeat(300),
+                                                                "gaps": ["dropped", "removed", "dropped", "restarted", "removed"]}}});
         let Ok(Incoming::DiagReply(r)) = decode(&msg.to_string()) else {
             panic!("a diag_reply");
         };
@@ -922,6 +930,14 @@ mod tests {
         assert_eq!(
             (r.id, page.items.len(), page.next_cursor),
             (7, picket_api::diag::PAGE_RECORDS, None)
+        );
+        assert_eq!(
+            page.gaps,
+            vec![
+                picket_api::diag::Gap::Dropped,
+                picket_api::diag::Gap::Removed,
+                picket_api::diag::Gap::Restarted,
+            ]
         );
         assert_eq!(page.items[0].text.len(), picket_api::diag::MAX_LINE);
         assert!(page.items.iter().all(|l| l.id.len() == MAX_DIAG_TOKEN));

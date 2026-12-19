@@ -940,7 +940,11 @@ async fn edge_grant_allow(
     ApiPath(id): ApiPath<String>,
     ApiJson(body): ApiJson<crate::edges::grants::GrantBody>,
 ) -> ApiResult<Json<crate::edges::grants::GrantAnswer>> {
-    Ok(Json(crate::edges::grants::create(&s, &id, body).await?))
+    let mut answer = crate::edges::grants::create(&s, &id, body).await?;
+    answer.grant.device_id = crate::unifi::known_devices(&s)
+        .await?
+        .id(Some(&answer.grant.edge), answer.grant.device.as_deref());
+    Ok(Json(answer))
 }
 
 async fn allow_grants(
@@ -953,7 +957,7 @@ async fn allow_grants(
         Some(c) => Some(decode_cursor(c).ok_or_else(|| ApiError::bad_request("bad cursor"))?),
     };
     let clock = s.clock.clone();
-    let (items, next) =
+    let (mut items, next) =
         s.db.read(move |c| {
             Ok::<_, anyhow::Error>(crate::edges::grants::list(
                 c,
@@ -964,6 +968,10 @@ async fn allow_grants(
             )?)
         })
         .await?;
+    let known = crate::unifi::known_devices(&s).await?;
+    for g in &mut items {
+        g.device_id = known.id(Some(&g.edge), g.device.as_deref());
+    }
     Ok(Json(Page {
         items,
         next_cursor: next.map(|k| encode_cursor(&k)),

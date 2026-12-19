@@ -239,11 +239,17 @@ async fn one_result_and_one_copy_by_id() {
         .state
         .db
         .write(|c| {
+            let now = picket_core::clock::host_now_ts();
             c.execute(
-                "INSERT INTO dnssec_results(qname, qtype, outcome, detail, at) VALUES ('a.example', 'A', 'bogus', '{\"kind\":\"no_signature\"}', ?1)",
-                [picket_core::clock::host_now_ts()],
+                "INSERT INTO dnssec_results(qname, qtype, outcome, detail, answer_id, at) VALUES ('a.example', 'A', 'bogus', '{\"kind\":\"no_signature\"}', 'ans-older', ?1)",
+                [&now],
             )?;
-            Ok::<_, anyhow::Error>(c.last_insert_rowid())
+            let first = c.last_insert_rowid();
+            c.execute(
+                "INSERT INTO dnssec_results(qname, qtype, outcome, detail, answer_id, at) VALUES ('b.example', 'A', 'secure', '{\"kind\":\"answer\"}', 'ans-newer', ?1)",
+                [&now],
+            )?;
+            Ok::<_, anyhow::Error>(first)
         })
         .await
         .unwrap();
@@ -253,7 +259,17 @@ async fn one_result_and_one_copy_by_id() {
         (r["name"].as_str(), r["kind"].as_str()),
         (Some("a.example"), Some("no_signature"))
     );
-    let (st, _) = get(&c, &format!("/dnssec/results/{}", id + 1)).await;
+    let (st, by_ans) = get(&c, "/dnssec/results?answer_id=ans-older&limit=1").await;
+    assert_eq!(st, StatusCode::OK, "{by_ans}");
+    assert_eq!(by_ans["items"].as_array().unwrap().len(), 1, "{by_ans}");
+    assert_eq!(by_ans["items"][0]["id"], json!(id));
+    assert_eq!(by_ans["items"][0]["answer_id"], json!("ans-older"));
+    let (st, none) = get(&c, "/dnssec/results?answer_id=ans-missing").await;
+    assert_eq!(st, StatusCode::OK, "{none}");
+    assert!(none["items"].as_array().unwrap().is_empty(), "{none}");
+    let (st, _) = get(&c, "/dnssec/results?answer_id=").await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _) = get(&c, &format!("/dnssec/results/{}", id + 2)).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
     let a = c
         .state
@@ -1019,6 +1035,10 @@ async fn the_log_lists_what_a_trial_counted_and_totals_its_filters() {
 async fn an_allow_is_asked_for_from_a_logged_block() {
     use common::edge::{heartbeat, hello, send};
     let s = common::logs::Setup::new(None).await;
+    s.c.state
+        .edges
+        .hub
+        .set_heartbeat_interval(std::time::Duration::ZERO);
     let now = jiff::Timestamp::now();
     let mut lines = Vec::new();
     for (seq, name) in [
@@ -1222,6 +1242,187 @@ async fn an_allow_is_asked_for_from_a_logged_block() {
     assert!(v["items"].as_array().unwrap().is_empty(), "{v}");
     let (_, v) = get(c, &format!("/allow-grants?record={}", enc(&id_of("ads.example")))).await;
     assert_eq!(v["items"].as_array().unwrap().len(), 1, "{v}");
+}
+
+/// Refused temporary allow grants raise `temporary_allow_refused` alerts correlated by gateway,
+/// device and request (`grant_id`), link back from `GET /allow-grants` only while the alert
+/// exists, do not duplicate on repeated heartbeats, and keep distinct requests separate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refused_temporary_allow_grants_raise_correlated_alerts_without_duplicating() {
+    use common::edge::{heartbeat, hello, send};
+    let s = common::logs::Setup::new(None).await;
+    s.c.state
+        .edges
+        .hub
+        .set_heartbeat_interval(std::time::Duration::ZERO);
+    common::bundles::put_entity(
+        &s.c,
+        "profiles",
+        "p1",
+        json!({"id": "p1", "name": "p1", "block": ["b1"], "trial_bundles": ["trial-b"],
+               "ttl": {"min": 30, "max": 120}, "temporary_allows": {"self_service": true, "max_duration": "1h"}}),
+    )
+    .await;
+    let now = jiff::Timestamp::now();
+    const MAC_REFUSED: &str = "02:00:00:00:00:20";
+    let other_edge = common::edge::FakeEdge::registered(&s.c, "e-other").await;
+    // Only the OTHER gateway lists `MAC_REFUSED`: the grant's gateway must never borrow its ID.
+    common::unifi::list_clients(&s.c, &[(&other_edge, &[("c-other-gw", MAC_REFUSED)])]).await;
+    let mut lines = Vec::new();
+    for (seq, name) in [
+        (1, "ads.example"),
+        (2, "tracker.example"),
+        (3, "other.ads.example"),
+    ] {
+        let mut b = s.block("b1", seq, now, name, "ads.example");
+        b["device"] = json!(MAC_REFUSED);
+        b["reason"]["block_id"] = json!(format!("blk{seq}"));
+        lines.push(b);
+    }
+    s.post(lines).await;
+    let (_, logs) = get(&s.c, "/logs?profile=p1&limit=10").await;
+    let id_of = |name: &str| {
+        logs["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["qname"] == name)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let grant = |record: String| {
+        let c = &s.c;
+        let edge = s.edge.id.clone();
+        async move {
+            let r = ui(c, Method::POST, &format!("/edges/{edge}/allows"))
+                .json(&json!({"record": record, "duration_s": 600}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            r.json::<Value>().await.unwrap()["grant"]["id"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        }
+    };
+    let rec2 = id_of("tracker.example");
+    let g1 = grant(id_of("ads.example")).await;
+    let g2 = grant(rec2.clone()).await;
+    let g3 = grant(id_of("other.ads.example")).await;
+
+    let (mut ws, _) = s.edge.session(hello("b1")).await;
+    async fn send_report(ws: &mut common::edge::Ws, up_ms: u64, grants: Value) {
+        let mut hb = heartbeat("b1", jiff::Timestamp::now(), up_ms, 0);
+        hb["applied"] = json!({"grants": grants});
+        send(ws, json!({"type": "heartbeat", "data": hb})).await;
+    }
+    send_report(
+        &mut ws,
+        3000,
+        json!({g1.clone(): "made", g2.clone(): "unknown_device"}),
+    )
+    .await;
+
+    let c = &s.c;
+    let edge_id = s.edge.id.as_str();
+    let grant_of = |id: String| async move {
+        let (_, v) = get(c, &format!("/allow-grants?edge={edge_id}")).await;
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["id"] == id.as_str())
+            .cloned()
+            .unwrap()
+    };
+    until("g2 refused with alert", || async {
+        grant_of(g2.clone()).await["state"] == "refused"
+    })
+    .await;
+
+    let g1_row = grant_of(g1.clone()).await;
+    assert_eq!(g1_row["state"], "made");
+    assert!(
+        g1_row["alert_id"].is_null(),
+        "made grant has no refusal alert: {g1_row}"
+    );
+
+    let g2_row = grant_of(g2.clone()).await;
+    assert!(
+        g2_row["device_id"].is_null(),
+        "must not fall back to another gateway's device ID: {g2_row}"
+    );
+    let alert2_id = g2_row["alert_id"]
+        .as_i64()
+        .expect("refused grant linked to verified alert");
+    let (st, detail) = get(&s.c, &format!("/alerts/{alert2_id}")).await;
+    assert_eq!(st, StatusCode::OK, "{detail}");
+    assert!(
+        detail["device_id"].is_null(),
+        "alert must not fall back to another gateway's device ID: {detail}"
+    );
+    assert_eq!(detail["alert"]["kind"], "temporary_allow_refused");
+    assert_eq!(detail["alert"]["edge"], edge_id);
+    assert_eq!(detail["alert"]["count"], 1);
+    assert_eq!(detail["alert"]["details"]["grant"], g2);
+    assert_eq!(detail["alert"]["details"]["record"], rec2);
+    assert_eq!(detail["alert"]["details"]["device"], MAC_REFUSED);
+    assert_eq!(detail["alert"]["details"]["name"], "tracker.example");
+    assert_eq!(detail["alert"]["details"]["code"], "unknown_device");
+    assert!(
+        detail["alert"]["details"]["reason"]
+            .as_str()
+            .is_some_and(|r| !r.is_empty())
+    );
+
+    // Once the grant's own gateway lists `MAC_REFUSED`, both grant and alert resolve its own ID.
+    common::unifi::list_clients(
+        &s.c,
+        &[
+            (&s.edge, &[("c-own-gw", MAC_REFUSED)]),
+            (&other_edge, &[("c-other-gw", MAC_REFUSED)]),
+        ],
+    )
+    .await;
+    assert_eq!(grant_of(g2.clone()).await["device_id"], json!("c-own-gw"));
+    let (_, detail_own) = get(&s.c, &format!("/alerts/{alert2_id}")).await;
+    assert_eq!(detail_own["device_id"], json!("c-own-gw"));
+
+    // Repeating the same refusal report must not duplicate or re-count the alert.
+    // A second distinct refused grant (`g3`) on the same gateway and device gets its own alert.
+    send_report(
+        &mut ws,
+        6000,
+        json!({g2.clone(): "unknown_device", g3.clone(): "max_active"}),
+    )
+    .await;
+    until("g3 refused with distinct alert", || async {
+        grant_of(g3.clone()).await["state"] == "refused"
+    })
+    .await;
+    let g3_row = grant_of(g3.clone()).await;
+    let alert3_id = g3_row["alert_id"].as_i64().expect("g3 has its own alert");
+    assert_ne!(alert2_id, alert3_id, "distinct requests must not share one alert");
+    let (_, detail2_after) = get(&s.c, &format!("/alerts/{alert2_id}")).await;
+    assert_eq!(
+        detail2_after["alert"]["count"], 1,
+        "repeated heartbeat did not re-raise"
+    );
+
+    // Deleting the alert clears `alert_id` on `GET /allow-grants`.
+    let del = ui(&s.c, Method::DELETE, &format!("/alerts/{alert2_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status(), StatusCode::NO_CONTENT);
+    assert!(
+        grant_of(g2.clone()).await["alert_id"].is_null(),
+        "deleted alert must not stay linked"
+    );
+    assert_eq!(grant_of(g3.clone()).await["alert_id"], json!(alert3_id));
 }
 
 /// A-26: a grant revoked while its edge is offline stays revoked once the revoke's

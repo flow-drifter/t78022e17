@@ -206,7 +206,8 @@ pub enum EdgeDiagGap {
     Dropped,
     /// The edge restarted since the cursor was given: the lines its buffer held are gone.
     Restarted,
-    /// Retention deleted the log file the cursor was in, and the older ones.
+    /// Retention deleted the log file the cursor was in, or older rotated files before the oldest
+    /// file still kept in the requested range.
     Removed,
 }
 
@@ -216,8 +217,8 @@ pub struct EdgeDiagPage {
     pub items: Vec<EdgeDiagRecord>,
     /// Pass as `cursor` for older lines; null when the page reaches the oldest line held.
     pub next_cursor: Option<String>,
-    /// Lines are missing, and why; null when none are known to be.
-    pub gap: Option<EdgeDiagGap>,
+    /// Lines are missing, and why; empty when none are known to be.
+    pub gaps: Vec<EdgeDiagGap>,
 }
 
 impl From<picket_api::diag::Page> for EdgeDiagPage {
@@ -235,11 +236,15 @@ impl From<picket_api::diag::Page> for EdgeDiagPage {
                 })
                 .collect(),
             next_cursor: p.next_cursor,
-            gap: p.gap.map(|g| match g {
-                Gap::Dropped => EdgeDiagGap::Dropped,
-                Gap::Restarted => EdgeDiagGap::Restarted,
-                Gap::Removed => EdgeDiagGap::Removed,
-            }),
+            gaps: p
+                .gaps
+                .into_iter()
+                .map(|g| match g {
+                    Gap::Dropped => EdgeDiagGap::Dropped,
+                    Gap::Restarted => EdgeDiagGap::Restarted,
+                    Gap::Removed => EdgeDiagGap::Removed,
+                })
+                .collect(),
         }
     }
 }
@@ -338,6 +343,78 @@ const EDGE_EXPORT_TIME: std::time::Duration = std::time::Duration::from_secs(120
 /// How long an edge export waits for the edge's slot (a viewer's read in flight) before a page.
 const EDGE_EXPORT_BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+fn edge_diag_failure_error(e: crate::edges::hub::DiagFailure) -> ApiError {
+    use crate::edges::hub::DiagFailure;
+    match e {
+        DiagFailure::Offline | DiagFailure::Ended => ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "offline",
+            "the edge isn't connected",
+        ),
+        DiagFailure::Busy => ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "busy",
+            "diagnostics are being read from this edge or others already; try again in a moment",
+        ),
+        DiagFailure::TimedOut => ApiError::new(
+            StatusCode::GATEWAY_TIMEOUT,
+            "timed_out",
+            "the edge didn't answer in time",
+        ),
+        DiagFailure::BadCursor => ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "edge_error",
+            "the edge refused its own cursor",
+        ),
+    }
+}
+
+fn format_edge_export_page(
+    name: &str,
+    cursor_present: bool,
+    page: picket_api::diag::Page,
+) -> (Vec<String>, Option<String>) {
+    // Lines the edge says are missing: between the last page and this one (restarted, or the
+    // cursor's file vanished while older buffered lines remain), or older than this page's
+    // lines (retention-pruned older rotated files or a dropped in-memory buffer).
+    let cursor_file_removed =
+        cursor_present && !page.items.is_empty() && page.items.iter().all(|l| l.id.starts_with('m'));
+    let mut before_marks = Vec::new();
+    let mut after_marks = Vec::new();
+    for g in &page.gaps {
+        let (before, why) = match g {
+            picket_api::diag::Gap::Restarted => {
+                (true, "the edge restarted: lines it kept in memory are gone")
+            }
+            picket_api::diag::Gap::Removed => (
+                cursor_file_removed,
+                "a log file was deleted by the edge's retention",
+            ),
+            picket_api::diag::Gap::Dropped => (false, "the edge's in-memory buffer dropped older lines"),
+        };
+        let mark = format!("[gap: lines are missing here: {why}]\n");
+        if before {
+            before_marks.push(mark);
+        } else {
+            after_marks.push(mark);
+        }
+    }
+    let page_lines = page.items.into_iter().map(|l| {
+        format!(
+            "{} {:<5} {name}: {}\n",
+            crate::util::ts(&l.at),
+            format!("{:?}", crate::diag::Severity::from(l.severity)).to_uppercase(),
+            l.text
+        )
+    });
+    let combined = before_marks
+        .into_iter()
+        .chain(page_lines)
+        .chain(after_marks)
+        .collect();
+    (combined, page.next_cursor)
+}
+
 /// `GET diagnostics/edges/{edge}/export`: the lines a filter matches from the last 72 hours of a
 /// connected edge's, oldest first, as a text file of at most 10 MiB (the newest lines, after a
 /// line saying older ones were left out). Read from the edge a page at a time, as the viewer does.
@@ -351,9 +428,9 @@ pub async fn edge_export(
     if !s.config.model().await?.edges.contains_key(&edge) {
         return Err(ApiError::not_found("no such edge"));
     }
-    let unavailable = |code, m: &str| ApiError::new(StatusCode::SERVICE_UNAVAILABLE, code, m.to_owned());
     let exporting = ExportingEdge::start(&edge).ok_or_else(|| {
-        unavailable(
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
             "busy",
             "another export of this edge's diagnostics is being made; try again in a moment",
         )
@@ -399,55 +476,15 @@ pub async fn edge_export(
                 }
                 Ok(p) => break p,
                 // Nothing read yet: say why, as a page read would.
-                Err(e) if lines.is_empty() => {
-                    return Err(match e {
-                        DiagFailure::Offline | DiagFailure::Ended => {
-                            unavailable("offline", "the edge isn't connected")
-                        }
-                        DiagFailure::Busy => unavailable(
-                            "busy",
-                            "diagnostics are being read from this edge or others already; try again in a moment",
-                        ),
-                        DiagFailure::TimedOut => ApiError::new(
-                            StatusCode::GATEWAY_TIMEOUT,
-                            "timed_out",
-                            "the edge didn't answer in time",
-                        ),
-                        DiagFailure::BadCursor => ApiError::new(
-                            StatusCode::BAD_GATEWAY,
-                            "edge_error",
-                            "the edge refused its own cursor",
-                        ),
-                    });
-                }
+                Err(e) if lines.is_empty() => return Err(edge_diag_failure_error(e)),
                 Err(_) => {
                     cut = Some("the edge stopped answering");
                     break 'pages;
                 }
             }
         };
-        // Lines the edge says are missing: between the last page and this one, or (dropped) older
-        // than this page's buffered lines. Marked where they are, so the file isn't taken as whole.
-        let gap = page.gap.map(|g| match g {
-            picket_api::diag::Gap::Restarted => {
-                (true, "the edge restarted: lines it kept in memory are gone")
-            }
-            picket_api::diag::Gap::Removed => (true, "a log file was deleted by the edge's retention"),
-            picket_api::diag::Gap::Dropped => (false, "the edge's in-memory buffer dropped older lines"),
-        });
-        let marks = |before: bool| {
-            gap.filter(|(b, _)| *b == before)
-                .map(|(_, why)| format!("[gap: lines are missing here: {why}]\n"))
-        };
-        let page_lines = page.items.into_iter().map(|l| {
-            format!(
-                "{} {:<5} {name}: {}\n",
-                crate::util::ts(&l.at),
-                format!("{:?}", crate::diag::Severity::from(l.severity)).to_uppercase(),
-                l.text
-            )
-        });
-        for line in marks(true).into_iter().chain(page_lines).chain(marks(false)) {
+        let (batch, next_cursor) = format_edge_export_page(name, query.cursor.is_some(), page);
+        for line in batch {
             // Room is kept for the truncation line.
             if bytes + line.len() > EXPORT_BYTES - TRUNCATED_ROOM {
                 cut = Some("to keep this export within 10 MiB");
@@ -456,7 +493,7 @@ pub async fn edge_export(
             bytes += line.len();
             lines.push(line);
         }
-        match page.next_cursor {
+        match next_cursor {
             Some(c) => query.cursor = Some(c),
             None => break,
         }

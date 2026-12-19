@@ -79,6 +79,8 @@ use std::sync::PoisonError;
 
 /// Batches being decoded and stored at once, across edges.
 pub const SLOTS: usize = 4;
+/// Alert evidence exports streaming at once.
+pub const EVIDENCE_EXPORT_SLOTS: usize = 4;
 /// How long a batch waits for its edge's slot and a shared slot before `503`.
 pub const ADMIT_WAIT: Duration = Duration::from_secs(10);
 /// Unknown boots (no `hello` heard) one edge may hold in `edge_boots` (README §2, Bounded).
@@ -143,6 +145,7 @@ pub struct Ingest {
     writer: LogWriter,
     per_edge: std::sync::Mutex<HashMap<String, Arc<Semaphore>>>,
     slots: Arc<Semaphore>,
+    evidence_exports: Arc<Semaphore>,
     admit_wait_ms: std::sync::atomic::AtomicU64,
     /// Transition-only records kept per window
     /// ([`super::transition_check::MAX_TRANSITION_ONLY_PER_WINDOW`]; lower in tests).
@@ -177,6 +180,7 @@ impl Ingest {
             writer,
             per_edge: Default::default(),
             slots: Arc::new(Semaphore::new(SLOTS)),
+            evidence_exports: Arc::new(Semaphore::new(EVIDENCE_EXPORT_SLOTS)),
             admit_wait_ms: std::sync::atomic::AtomicU64::new(picket_api::duration::as_millis_u64(ADMIT_WAIT)),
             transition_only_cap: std::sync::atomic::AtomicI64::new(
                 super::transition_check::MAX_TRANSITION_ONLY_PER_WINDOW,
@@ -222,6 +226,11 @@ impl Ingest {
 
     pub fn writer(&self) -> &LogWriter {
         &self.writer
+    }
+
+    /// Acquires one concurrent alert evidence export slot without waiting.
+    pub fn try_evidence_export_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.evidence_exports.clone().try_acquire_owned().ok()
     }
 
     fn edge_slot(&self, edge: &str) -> Arc<Semaphore> {

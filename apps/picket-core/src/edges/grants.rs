@@ -78,6 +78,8 @@ pub struct AllowGrant {
     pub source_addr: String,
     /// The device the record named (client name or MAC).
     pub device: Option<String>,
+    /// The controller's ID of `device` now; null when none lists it. Filled by the API.
+    pub device_id: Option<String>,
     pub target: String,
     pub subdomains: bool,
     pub block_id: Option<String>,
@@ -124,7 +126,7 @@ pub struct GrantQuery {
 
 const COLUMNS: &str =
     "g.edge_id, g.grant_id, g.record_id, g.client, g.device, g.target, g.subdomains, g.block_id,
-    g.profile, g.requested_at, g.expires_at, g.state, g.refusal, g.reported_at, g.alert_id";
+    g.profile, g.requested_at, g.expires_at, g.state, g.refusal, g.reported_at, a.id";
 
 /// SQL: the grant is listed in its edge's config object at `?now` (module docs). A revoked one
 /// is `revoked` ([`revoked`]).
@@ -146,6 +148,7 @@ fn row(r: &rusqlite::Row<'_>, now: &str) -> rusqlite::Result<AllowGrant> {
         record: r.get(2)?,
         source_addr: r.get(3)?,
         device: r.get(4)?,
+        device_id: None,
         target: r.get(5)?,
         subdomains: r.get(6)?,
         block_id: r.get(7)?,
@@ -161,7 +164,11 @@ fn row(r: &rusqlite::Row<'_>, now: &str) -> rusqlite::Result<AllowGrant> {
 
 fn one(c: &rusqlite::Connection, edge: &str, id: &str, now: &str) -> rusqlite::Result<Option<AllowGrant>> {
     c.query_row(
-        &format!("SELECT {COLUMNS} FROM edge_grants g WHERE g.edge_id = ?1 AND g.grant_id = ?2"),
+        &format!(
+            "SELECT {COLUMNS} FROM edge_grants g
+             LEFT JOIN alerts a ON a.id = g.alert_id
+             WHERE g.edge_id = ?1 AND g.grant_id = ?2"
+        ),
         params![edge, id],
         |r| row(r, now),
     )
@@ -397,6 +404,7 @@ struct RefusalMeta<'a> {
     edge: &'a str,
     edge_name: &'a str,
     grant_id: &'a str,
+    record: &'a str,
     device: Option<&'a str>,
     source_addr: &'a str,
     target: &'a str,
@@ -423,6 +431,7 @@ fn raise_refusal_alert_in(
         json!({
             "edge": m.edge,
             "grant": m.grant_id,
+            "record": m.record,
             "device": m.device,
             "source_addr": m.source_addr,
             "name": target_s,
@@ -433,6 +442,14 @@ fn raise_refusal_alert_in(
     )
     .edge(m.edge);
     Ok(alerts.raise_in(tx, &spec, ch)?.map(|a| a.id))
+}
+
+struct AckGrantMeta {
+    record: String,
+    device: Option<String>,
+    source_addr: String,
+    target: String,
+    profile: Option<String>,
 }
 
 /// What an edge reported of its grants (`applied.grants`): each still `requested` becomes
@@ -456,12 +473,20 @@ pub fn ack(
                 params![edge, id, now],
             )?
         } else {
-            let meta: Option<(Option<String>, String, String, Option<String>)> = tx
+            let meta = tx
                 .query_row(
-                    "SELECT device, client, target, profile FROM edge_grants
+                    "SELECT record_id, device, client, target, profile FROM edge_grants
                      WHERE edge_id = ?1 AND grant_id = ?2 AND state = 'requested'",
                     params![edge, id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    |r| {
+                        Ok(AckGrantMeta {
+                            record: r.get(0)?,
+                            device: r.get(1)?,
+                            source_addr: r.get(2)?,
+                            target: r.get(3)?,
+                            profile: r.get(4)?,
+                        })
+                    },
                 )
                 .optional()?;
             let updated = tx.execute(
@@ -470,7 +495,7 @@ pub fn ack(
                 params![edge, id, what, now],
             )?;
             if updated > 0
-                && let Some((device, source_addr, target, profile)) = meta
+                && let Some(m) = meta
                 && let Some(alert_id) = raise_refusal_alert_in(
                     tx,
                     alerts,
@@ -478,10 +503,11 @@ pub fn ack(
                         edge,
                         edge_name,
                         grant_id: id,
-                        device: device.as_deref(),
-                        source_addr: &source_addr,
-                        target: &target,
-                        profile: profile.as_deref(),
+                        record: &m.record,
+                        device: m.device.as_deref(),
+                        source_addr: &m.source_addr,
+                        target: &m.target,
+                        profile: m.profile.as_deref(),
                         code: what,
                     },
                     ch,
@@ -813,6 +839,7 @@ struct RefusalAlertRow {
     edge: String,
     edge_name: String,
     grant_id: String,
+    record: String,
     device: Option<String>,
     source_addr: String,
     target: String,
@@ -829,7 +856,7 @@ pub async fn link_refusal_alerts(state: &AppState) {
         .write(move |c| {
             let tx = c.transaction()?;
             let mut st = tx.prepare(
-                "SELECT g.edge_id, coalesce(e.name, g.edge_id), g.grant_id, g.device, g.client,
+                "SELECT g.edge_id, coalesce(e.name, g.edge_id), g.grant_id, g.record_id, g.device, g.client,
                         g.target, g.profile, coalesce(g.refusal, 'bypass_off')
                  FROM edge_grants g
                  LEFT JOIN edges e ON e.id = g.edge_id
@@ -841,11 +868,12 @@ pub async fn link_refusal_alerts(state: &AppState) {
                         edge: r.get(0)?,
                         edge_name: r.get(1)?,
                         grant_id: r.get(2)?,
-                        device: r.get(3)?,
-                        source_addr: r.get(4)?,
-                        target: r.get(5)?,
-                        profile: r.get(6)?,
-                        code: r.get(7)?,
+                        record: r.get(3)?,
+                        device: r.get(4)?,
+                        source_addr: r.get(5)?,
+                        target: r.get(6)?,
+                        profile: r.get(7)?,
+                        code: r.get(8)?,
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -862,6 +890,7 @@ pub async fn link_refusal_alerts(state: &AppState) {
                         edge: &row.edge,
                         edge_name: &row.edge_name,
                         grant_id: &row.grant_id,
+                        record: &row.record,
                         device: row.device.as_deref(),
                         source_addr: &row.source_addr,
                         target: &row.target,
@@ -919,6 +948,7 @@ pub fn list(
     let mut st = c.prepare(&format!(
         "SELECT {COLUMNS}, g.requested_at || char(31) || g.edge_id || char(31) || g.grant_id AS k
          FROM edge_grants g
+         LEFT JOIN alerts a ON a.id = g.alert_id
          WHERE (?1 IS NULL OR g.edge_id = ?1) AND (?2 IS NULL OR g.record_id = ?2) AND (?3 IS NULL OR k < ?3)
          ORDER BY k DESC"
     ))?;

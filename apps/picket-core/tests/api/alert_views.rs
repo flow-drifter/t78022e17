@@ -470,3 +470,461 @@ async fn an_alert_resolved_by_hand_is_reopened_over_the_api() {
     c.state.alerts.resolve("feed_held:x", None).await.unwrap();
     assert_eq!(post("reopen").await.0, StatusCode::CONFLICT);
 }
+
+/// `GET alerts/{id}/evidence/export` returns an atomic point-in-time snapshot of all retained
+/// pages with UTC `exported_at`, keeps total occurrences separate from retained copies, preserves
+/// exact optional per-copy base64 `response` bytes even after query log expiry (never
+/// reconstructing bytes), stays consistent under concurrent inserts and evictions, and returns
+/// 404 after deletion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn evidence_export_returns_atomic_snapshot_across_pages_expiry_concurrency_and_deletion() {
+    use base64::Engine as _;
+    use jiff::Timestamp;
+    use picket_core::alerts::{RaiseSpec, Severity};
+    use picket_core::clock::ManualTime;
+    use std::collections::HashSet;
+
+    let start: Timestamp = "2026-12-10T10:00:00Z".parse().unwrap();
+    let rec_at = start - jiff::SignedDuration::from_secs(10);
+    let time = ManualTime::starting_at(start);
+    let s = common::logs::Setup::new_at(None, &time).await;
+
+    // Build a real DNS wire reply so `response_decoded` also exercises decoding, and keep a
+    // second record without `response` (only an upstream `answer` record) to prove bytes are
+    // never rebuilt.
+    let wire_reply = common::logs::answer_wire("ads.example", &[], &[[198, 51, 100, 9]]);
+    let wire_reply_b64 = base64::engine::general_purpose::STANDARD.encode(&wire_reply);
+    let wire_answer = common::logs::answer_wire("ads.example", &[], &[[198, 51, 100, 10]]);
+    let wire_answer_b64 = base64::engine::general_purpose::STANDARD.encode(&wire_answer);
+    let (ans_id, ans_rec) = common::logs::answer_record("b1", 10, rec_at, &wire_answer);
+
+    // Post two real query records through the edge ingest path, then delete the query log
+    // partition on disk to prove evidence export survives log expiry.
+    let mut r_with_resp = s.block("b1", 1, rec_at, "ads.example", "ads.example");
+    r_with_resp["response"] = json!(wire_reply_b64);
+    let mut r_without_resp = s.q("b1", 2, rec_at, "ads.example", "allow", json!({"step": 6}));
+    r_without_resp["answer_id"] = json!(ans_id);
+    s.post(vec![ans_rec, r_with_resp, r_without_resp]).await;
+
+    let (_, logs) = get(&s.c, "/logs?qname=ads.example&limit=10").await;
+    let rec_ids: Vec<String> = logs["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(rec_ids.len(), 2, "{logs}");
+
+    // Raise a security alert twice so `count` (600) is clearly distinct from retained copies (520),
+    // spanning more than one 500-item `GET alerts/{id}/evidence` page.
+    let alert =
+        s.c.state
+            .alerts
+            .raise(
+                RaiseSpec::new(
+                    "category_blocked",
+                    Severity::Warning,
+                    "category_blocked:tablet:ads.example",
+                    "Blocked ads.example",
+                    json!({"edge": s.edge.id, "device": "tablet", "domain": "ads.example"}),
+                )
+                .edge(&s.edge.id),
+            )
+            .await
+            .unwrap();
+    let alert_id = alert.id;
+    let store = s.c.state.logs.writer().store().clone();
+    let recs = tokio::task::spawn_blocking(move || {
+        let p = store.open(&rec_at, false).unwrap().unwrap();
+        picket_core::logs::record::load(&p, "ORDER BY e.seq", &[]).unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(recs.len(), 2);
+
+    // Seed 520 evidence copies (> EVIDENCE_PAGE_MAX = 500), including the two ingested records
+    // copied via `record_json`, plus distinct occurrence count = 600.
+    let rec0_json = picket_core::logs::evidence::record_json(&recs[0]);
+    let rec1_json = picket_core::logs::evidence::record_json(&recs[1]);
+    let rec0_id =
+        picket_core::logs::record::record_id(&recs[0].ts, &recs[0].edge, &recs[0].boot, recs[0].seq);
+    let rec1_id =
+        picket_core::logs::record::record_id(&recs[1].ts, &recs[1].edge, &recs[1].boot, recs[1].seq);
+    let ans_wire = wire_answer.clone();
+    let ans_id_db = ans_id.clone();
+    let rec_template = recs[0].clone();
+    s.c.state
+        .db
+        .write(move |db| {
+            let tx = db.transaction()?;
+            tx.execute("UPDATE alerts SET count = 600 WHERE id = ?1", [alert_id])?;
+            tx.execute(
+                "INSERT INTO alert_evidence_rules(alert_id, rule_json, created_at, domain, answers, has_ips)
+                 VALUES (?1, ?2, ?3, 'ads.example', 0, 0)",
+                rusqlite::params![
+                    alert_id,
+                    json!({"domain": "ads.example"}).to_string(),
+                    "2026-12-10T10:00:00.000000Z"
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO alert_evidence(alert_id, edge_id, boot, seq, ts, record_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![alert_id, recs[0].edge, recs[0].boot, recs[0].seq, recs[0].ts, rec0_json],
+            )?;
+            tx.execute(
+                "INSERT INTO alert_evidence(alert_id, edge_id, boot, seq, ts, record_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![alert_id, recs[1].edge, recs[1].boot, recs[1].seq, recs[1].ts, rec1_json],
+            )?;
+            tx.execute(
+                "INSERT INTO alert_evidence_answers(alert_id, answer_id, source, wire) VALUES (?1, ?2, 'log', ?3)",
+                rusqlite::params![alert_id, ans_id_db, ans_wire],
+            )?;
+            for seq in 3i64..=520 {
+                let ts = format!("2026-12-10T10:{:02}:{:02}.000000Z", seq / 60, seq % 60);
+                let rec = json!({
+                    "id": format!("2026121010/e1/b1/{seq}"),
+                    "ts": ts,
+                    "edge": "e1",
+                    "qname": "ads.example",
+                    "qtype": "A",
+                    "decision": "block",
+                    "source_addr": "192.0.2.10",
+                    "device": "tablet",
+                });
+                tx.execute(
+                    "INSERT INTO alert_evidence(alert_id, edge_id, boot, seq, ts, record_json) VALUES (?1, 'e1', 'b1', ?2, ?3, ?4)",
+                    rusqlite::params![alert_id, seq, ts, rec.to_string()],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO alert_evidence_counts(alert_id, kind, key, count) VALUES (?1, 'name', 'ads.example', 600)",
+                [alert_id],
+            )?;
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+
+    // Expire the hourly query log partitions on disk so `GET /logs/{id}` returns 404.
+    let logs_dir = s.c.state.data_dir.join("logs");
+    for entry in std::fs::read_dir(&logs_dir).unwrap() {
+        let p = entry.unwrap().path();
+        if p.is_file() {
+            std::fs::remove_file(p).unwrap();
+        }
+    }
+    let (st, _) = get(&s.c, &format!("/logs/{rec0_id}")).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "query log record expired");
+
+    // Advance manual clock and export the atomic snapshot.
+    // Also register a second gateway whose controller lists a MAC (`02:00:00:00:00:20`) that the
+    // alert's gateway does not, plus a MAC (`02:00:00:00:00:21`) listed on the alert's own gateway.
+    let other_edge = common::edge::FakeEdge::registered(&s.c, "e-other").await;
+    const MAC_OTHER_ONLY: &str = "02:00:00:00:00:20";
+    const MAC_OWN: &str = "02:00:00:00:00:21";
+    common::unifi::list_clients(
+        &s.c,
+        &[
+            (&s.edge, &[("c-own-old", MAC_OWN)]),
+            (
+                &other_edge,
+                &[("c-foreign", MAC_OTHER_ONLY), ("c-foreign-2", MAC_OWN)],
+            ),
+        ],
+    )
+    .await;
+    let mac_alert =
+        s.c.state
+            .alerts
+            .raise(
+                RaiseSpec::new(
+                    "category_blocked",
+                    Severity::Warning,
+                    "category_blocked:mac-check:ads.example",
+                    "Blocked mac check",
+                    json!({"edge": s.edge.id, "device": MAC_OTHER_ONLY, "domain": "ads.example"}),
+                )
+                .edge(&s.edge.id),
+            )
+            .await
+            .unwrap()
+            .id;
+    let own_alert =
+        s.c.state
+            .alerts
+            .raise(
+                RaiseSpec::new(
+                    "category_blocked",
+                    Severity::Warning,
+                    "category_blocked:mac-own:ads.example",
+                    "Blocked own mac",
+                    json!({"edge": s.edge.id, "device": MAC_OWN, "domain": "ads.example"}),
+                )
+                .edge(&s.edge.id),
+            )
+            .await
+            .unwrap()
+            .id;
+    let own_edge_id = s.edge.id.clone();
+    s.c.state
+        .db
+        .write(move |db| {
+            let mk = |seq: i64, dev: &str| {
+                json!({
+                    "id": format!("2026121010/{own_edge_id}/b1/{seq}"),
+                    "ts": "2026-12-10T10:00:01.000000Z",
+                    "edge": own_edge_id,
+                    "qname": "ads.example",
+                    "qtype": "A",
+                    "decision": "block",
+                    "source_addr": "192.0.2.10",
+                    "device": dev,
+                })
+                .to_string()
+            };
+            db.execute(
+                "INSERT INTO alert_evidence(alert_id, edge_id, boot, seq, ts, record_json) VALUES (?1, ?2, 'b1', 901, '2026-12-10T10:00:01.000000Z', ?3)",
+                rusqlite::params![mac_alert, own_edge_id, mk(901, MAC_OTHER_ONLY)],
+            )?;
+            db.execute(
+                "INSERT INTO alert_evidence(alert_id, edge_id, boot, seq, ts, record_json) VALUES (?1, ?2, 'b1', 902, '2026-12-10T10:00:01.000000Z', ?3)",
+                rusqlite::params![own_alert, own_edge_id, mk(902, MAC_OWN)],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    // Exact gateway+MAC match: a MAC listed only on another gateway never leaks onto this alert.
+    let (st, foreign_snap) = get(&s.c, &format!("/alerts/{mac_alert}/evidence/export")).await;
+    assert_eq!(st, StatusCode::OK, "{foreign_snap}");
+    assert!(foreign_snap["alert"]["device_id"].is_null(), "{foreign_snap}");
+    assert!(
+        foreign_snap["evidence"]["items"][0]["device_id"].is_null(),
+        "{foreign_snap}"
+    );
+    // Snapshot consistency: when a reader holds the WAL transaction and a newer controller
+    // snapshot commits before streaming finishes, the export keeps the snapshot's device ID.
+    let reader = rusqlite::Connection::open(s.c.state.db.path()).unwrap();
+    let mut streamed = Vec::new();
+    let st_ref = s.c.state.clone();
+    let edge_for_update = s.edge.id.clone();
+    let now_for_update = picket_api::time::format_micros(&(time.now() + std::time::Duration::from_secs(10)));
+    let handle = tokio::runtime::Handle::current();
+    // Warm the live cache with the old snapshot first so we also prove cache-mismatch fallback.
+    let _ = picket_core::unifi::known_devices(&s.c.state).await.unwrap();
+    tokio::task::spawn_blocking(move || {
+        picket_core::logs::query::write_evidence_export(
+            &reader,
+            own_alert,
+            || st_ref.clock.now_ts(),
+            |c| {
+                // Commit a newer controller snapshot on the writer BEFORE `known_devices_in` runs:
+                // because `reader` already started its WAL transaction in `Alerts::get_in`,
+                // `known_devices_in(&st_ref, c)` must still see `"c-own-old"`, not `"c-own-new"`.
+                let body = json!({
+                    "id": "s1", "name": "default", "desc": "Home", "networks": [],
+                    "clients": [{"id": "c-own-new", "mac": MAC_OWN, "name": "new"}],
+                    "devices": [], "groups": [], "tags": []
+                })
+                .to_string();
+                let eid = edge_for_update.clone();
+                let ts_u = now_for_update.clone();
+                handle
+                    .block_on(st_ref.db.write(move |w| {
+                        w.execute(
+                            "UPDATE unifi_sites SET read_id = 'listed-newer', observed_at = ?1, body_json = ?2 WHERE edge_id = ?3",
+                            rusqlite::params![ts_u, body, eid],
+                        )?;
+                        Ok::<_, anyhow::Error>(())
+                    }))
+                    .unwrap();
+                // Refresh live cache to `"c-own-new"` while the export's WAL snapshot still holds `"c-own-old"`.
+                let live = handle
+                    .block_on(picket_core::unifi::known_devices(&st_ref))
+                    .unwrap();
+                assert_eq!(live.id(Some(&edge_for_update), Some(MAC_OWN)).as_deref(), Some("c-own-new"));
+                picket_core::unifi::known_devices_in(&st_ref, c).map_err(anyhow::Error::from)
+            },
+            || {},
+            &mut streamed,
+        )
+        .unwrap()
+        .unwrap();
+        streamed
+    })
+    .await
+    .map(|bytes| {
+        let snap: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(snap["alert"]["device_id"], json!("c-own-old"), "{snap}");
+        assert_eq!(
+            snap["evidence"]["items"][0]["device_id"],
+            json!("c-own-old"),
+            "{snap}"
+        );
+    })
+    .unwrap();
+
+    time.advance(std::time::Duration::from_secs(42));
+    let expected_ts = picket_api::time::format_micros(&time.now());
+    let resp = ui(&s.c, Method::GET, &format!("/alerts/{alert_id}/evidence/export"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["content-type"], "application/json");
+    assert_eq!(resp.headers()["cache-control"], "no-store");
+    assert_eq!(
+        resp.headers()["content-disposition"],
+        format!("attachment; filename=\"picket-alert-{alert_id}.json\"")
+    );
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["exported_at"], json!(expected_ts));
+    assert!(body["exported_at"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(body["alert"]["alert"]["id"], json!(alert_id));
+    assert_eq!(body["alert"]["alert"]["count"], json!(600));
+    assert_eq!(body["evidence"]["total"], json!(520));
+    let items = body["evidence"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 520, "all retained pages exported in one snapshot");
+    assert_eq!(body["evidence"]["rule"]["domain"], json!("ads.example"));
+    assert_eq!(body["evidence"]["counts"]["name"]["ads.example"], json!(600));
+
+    // Exact optional `response` base64 preserved after log expiry; never reconstructed when absent.
+    let with_resp = items.iter().find(|v| v["id"] == rec0_id).unwrap();
+    assert_eq!(with_resp["response"], json!(wire_reply_b64));
+    assert!(with_resp["response_decoded"].is_object());
+    let without_resp = items.iter().find(|v| v["id"] == rec1_id).unwrap();
+    assert!(
+        without_resp.get("response").is_none_or(Value::is_null),
+        "must not reconstruct missing response bytes: {without_resp}"
+    );
+    assert!(without_resp["response_decoded"].is_null());
+    let answers = body["evidence"]["answers"].as_array().unwrap();
+    assert!(
+        answers
+            .iter()
+            .any(|a| a["answer_id"] == ans_id && a["wire"] == wire_answer_b64),
+        "{answers:?}"
+    );
+
+    // Concurrent arrivals and cap evictions: every export sees a self-consistent snapshot.
+    let cap_alert =
+        s.c.state
+            .alerts
+            .raise(RaiseSpec::new(
+                "category_blocked",
+                Severity::Warning,
+                "category_blocked:tablet:concurrent.example",
+                "Concurrent",
+                json!({"domain": "concurrent.example"}),
+            ))
+            .await
+            .unwrap()
+            .id;
+    let state_writer = s.c.state.clone();
+    let writer = tokio::spawn(async move {
+        for seq in 1i64..=60 {
+            let mut rec = rec_template.clone();
+            rec.boot = "conc".into();
+            rec.seq = seq;
+            rec.ts = format!("2026-12-10T11:00:{:02}.000000Z", seq % 60);
+            rec.qname = "concurrent.example".into();
+            rec.answer_id = Some(format!("ans-{seq}"));
+            rec.answer_wire = Some(wire_answer.clone());
+            let st = state_writer.clone();
+            state_writer
+                .db
+                .write(move |db| {
+                    let tx = db.transaction()?;
+                    let copied = st
+                        .analysis
+                        .capture
+                        .copy_in(&tx, cap_alert, &rec, 10, 64 * 1024 * 1024)?;
+                    tx.commit()?;
+                    st.analysis.capture.release(copied.freed);
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await
+                .unwrap();
+        }
+    });
+    for _ in 0..12 {
+        let (st, snap) = get(&s.c, &format!("/alerts/{cap_alert}/evidence/export")).await;
+        assert_eq!(st, StatusCode::OK, "{snap}");
+        let items = snap["evidence"]["items"].as_array().unwrap();
+        assert_eq!(snap["evidence"]["total"].as_u64().unwrap() as usize, items.len());
+        assert!(items.len() <= 10, "cap enforced: {}", items.len());
+        let seen_ids: HashSet<&str> = items.iter().map(|i| i["id"].as_str().unwrap()).collect();
+        assert_eq!(seen_ids.len(), items.len(), "no duplicate copies in snapshot");
+        let answer_ids: HashSet<&str> = snap["evidence"]["answers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["answer_id"].as_str().unwrap())
+            .collect();
+        for item in items {
+            if let Some(aid) = item["answer_id"].as_str() {
+                assert!(
+                    answer_ids.contains(aid),
+                    "snapshot missing referenced answer {aid}"
+                );
+            }
+        }
+    }
+    writer.await.unwrap();
+
+    // Malformed retained evidence copy must propagate an export error instead of silently skipping.
+    let corrupt_alert =
+        s.c.state
+            .alerts
+            .raise(RaiseSpec::new(
+                "category_blocked",
+                Severity::Warning,
+                "category_blocked:corrupt:bad.example",
+                "Corrupt",
+                json!({"domain": "bad.example"}),
+            ))
+            .await
+            .unwrap()
+            .id;
+    s.c.state
+        .db
+        .write(move |db| {
+            db.execute(
+                "INSERT INTO alert_evidence(alert_id, edge_id, boot, seq, ts, record_json) VALUES (?1, 'e1', 'b1', 1, '2026-12-10T10:00:00.000000Z', '{not-json')",
+                [corrupt_alert],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let st_err = s.c.state.clone();
+    let err_res =
+        s.c.state
+            .db
+            .read(move |reader| {
+                let mut out = Vec::new();
+                picket_core::logs::query::write_evidence_export(
+                    reader,
+                    corrupt_alert,
+                    || st_err.clock.now_ts(),
+                    |c| picket_core::unifi::known_devices_in(&st_err, c).map_err(anyhow::Error::from),
+                    || {},
+                    &mut out,
+                )
+            })
+            .await;
+    assert!(
+        err_res.is_err(),
+        "malformed copy must abort export, got {err_res:?}"
+    );
+
+    // Deleted alert returns 404.
+    let r = ui(&s.c, Method::DELETE, &format!("/alerts/{alert_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    let (st, _) = get(&s.c, &format!("/alerts/{alert_id}/evidence/export")).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+}

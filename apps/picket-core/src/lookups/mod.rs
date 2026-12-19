@@ -66,6 +66,11 @@ pub struct ProviderRuntime {
     /// Paused (or breaker open) until about this wall time, as the last refused attempt said.
     pub paused_until: Option<Timestamp>,
     pub breaker_until: Option<Timestamp>,
+    /// Cached wall-clock conversion for the current client pause instant, keeping repeated reads
+    /// stable while the same pause holds.
+    paused_gate: Option<(tokio::time::Instant, Timestamp)>,
+    /// Cached wall-clock conversion for the current client breaker instant.
+    breaker_gate: Option<(tokio::time::Instant, Timestamp)>,
     /// Since when the provider has been down (breaker open or paused, on core or an edge),
     /// monotonic; kept across gaps shorter than [`UP_GRACE`].
     pub down_since: Option<tokio::time::Instant>,
@@ -291,24 +296,74 @@ impl Lookups {
 
     /// Gate timestamps come from the current client, including the gates it retains on an in-place update.
     pub fn runtime(&self, provider: &str) -> ProviderRuntime {
-        let mut runtime = self
-            .runtime
-            .lock()
-            .ok()
-            .and_then(|m| m.get(provider).cloned())
-            .unwrap_or_default();
-        if picket_lookup::Clock::synced(&*self.wall) {
-            use picket_lookup::client::Refusal;
-            let wall = |until: tokio::time::Instant| {
-                jiff::SignedDuration::try_from(until.saturating_duration_since(tokio::time::Instant::now()))
+        let client = self.client(provider);
+        let synced = picket_lookup::Clock::synced(&*self.wall);
+        let paused_inst = client.as_ref().and_then(LookupClient::paused_until);
+        let breaker_inst = client.as_ref().and_then(|c| match c.queue_refusal() {
+            Some(picket_lookup::client::Refusal::BreakerOpen { until }) => Some(until),
+            _ => None,
+        });
+        let wall = |until: tokio::time::Instant| {
+            synced
+                .then(|| {
+                    jiff::SignedDuration::try_from(
+                        until.saturating_duration_since(tokio::time::Instant::now()),
+                    )
                     .ok()
                     .map(|delay| self.now() + delay)
-            };
-            match self.queue_refusal(provider) {
-                Some(Refusal::Paused { until }) => runtime.paused_until = wall(until),
-                Some(Refusal::BreakerOpen { until }) => runtime.breaker_until = wall(until),
-                Some(Refusal::InvalidCredentials { .. }) | Some(Refusal::Limits { .. }) | None => {}
+                })
+                .flatten()
+        };
+        const WALL_STEP_TOLERANCE: jiff::SignedDuration = jiff::SignedDuration::from_secs(5);
+        let resolve_gate = |gate: &mut Option<(tokio::time::Instant, Timestamp)>,
+                            until: tokio::time::Instant|
+         -> Option<Timestamp> {
+            let fresh = wall(until);
+            match (*gate, fresh) {
+                (Some((cached, ts)), Some(next))
+                    if cached == until && next.duration_since(ts).abs() <= WALL_STEP_TOLERANCE =>
+                {
+                    Some(ts)
+                }
+                (Some((cached, ts)), None) if cached == until => Some(ts),
+                (_, Some(next)) => {
+                    *gate = Some((until, next));
+                    Some(next)
+                }
+                (_, None) => None,
             }
+        };
+        let Ok(mut map) = self.runtime.lock() else {
+            return ProviderRuntime::default();
+        };
+        if let Some(entry) = map.get_mut(provider) {
+            if let Some(until) = paused_inst {
+                if let Some(ts) = resolve_gate(&mut entry.paused_gate, until) {
+                    entry.paused_until = Some(ts);
+                }
+            } else if entry.paused_gate.take().is_some() {
+                entry.paused_until = None;
+            }
+            if let Some(until) = breaker_inst {
+                if let Some(ts) = resolve_gate(&mut entry.breaker_gate, until) {
+                    entry.breaker_until = Some(ts);
+                }
+            } else if entry.breaker_gate.take().is_some() {
+                entry.breaker_until = None;
+            }
+            return entry.clone();
+        }
+        let mut runtime = ProviderRuntime::default();
+        if let Some(until) = paused_inst {
+            runtime.paused_until = wall(until);
+            runtime.paused_gate = runtime.paused_until.map(|ts| (until, ts));
+        }
+        if let Some(until) = breaker_inst {
+            runtime.breaker_until = wall(until);
+            runtime.breaker_gate = runtime.breaker_until.map(|ts| (until, ts));
+        }
+        if runtime.paused_gate.is_some() || runtime.breaker_gate.is_some() {
+            map.insert(provider.to_string(), runtime.clone());
         }
         runtime
     }
@@ -990,6 +1045,20 @@ pub async fn sample_once(state: &AppState) -> anyhow::Result<()> {
     sample_at(state, tokio::time::Instant::now()).await
 }
 
+fn edge_retry_at(
+    live: &crate::edges::hub::EdgeLive,
+    hb: &picket_api::session::Heartbeat,
+    m: &picket_api::session::LookupMetrics,
+    now: Timestamp,
+) -> Option<Timestamp> {
+    let secs = i64::try_from(m.retry_after_s.filter(|s| *s > 0)?).ok()?;
+    let anchor = live.heartbeat_at.unwrap_or(hb.ts);
+    anchor
+        .checked_add(jiff::SignedDuration::from_secs(secs))
+        .ok()
+        .filter(|t| *t > now)
+}
+
 /// [`sample_once`] as of the monotonic instant `mono` (tests pass a later one to see what the
 /// 15-minute timer, [`EDGE_PAUSE_FRESH`] and [`UP_GRACE`] do as time passes).
 pub async fn sample_at(state: &AppState, mono: tokio::time::Instant) -> anyhow::Result<()> {
@@ -1098,6 +1167,7 @@ pub async fn sample_at(state: &AppState, mono: tokio::time::Instant) -> anyhow::
         let mut edges_paused: Vec<String> = Vec::new();
         let mut edges_refused: Vec<String> = Vec::new();
         let mut edges_auth_failed: Vec<String> = Vec::new();
+        let mut earliest_edge_retry: Option<Timestamp> = None;
         for (e, l) in &live {
             let Some(hb) = l.heartbeat.as_ref().filter(|_| {
                 l.heartbeat_at
@@ -1112,6 +1182,9 @@ pub async fn sample_at(state: &AppState, mono: tokio::time::Instant) -> anyhow::
             if est == LookupClientState::InvalidCredentials {
                 edges_auth_failed.push(e.clone());
                 continue;
+            }
+            if let Some(edge_retry) = edge_retry_at(l, hb, m, now) {
+                earliest_edge_retry = Some(earliest_edge_retry.map_or(edge_retry, |cur| cur.min(edge_retry)));
             }
             if m.breaker_open != 0 || est == LookupClientState::BreakerOpen {
                 edges_open.push(e.clone());
@@ -1135,12 +1208,19 @@ pub async fn sample_at(state: &AppState, mono: tokio::time::Instant) -> anyhow::
         let auth_failed = core_auth_failed || !edges_auth_failed.is_empty();
         let breaker = core_breaker || !edges_open.is_empty();
         let rt = state.lookups.runtime(id);
-        let paused = core_paused || rt.paused_until.is_some_and(|u| u > now) || !edges_paused.is_empty();
+        let core_paused_until = rt.paused_until.filter(|u| *u > now);
+        let core_paused = core_paused || core_paused_until.is_some();
+        let paused = core_paused || !edges_paused.is_empty();
         let down = breaker || paused;
-        let core_retry_wall = core_retry_mono.and_then(|u| {
-            let d = u.saturating_duration_since(tokio::time::Instant::now());
-            jiff::SignedDuration::try_from(d).ok().map(|sd| now + sd)
-        });
+        let core_retry_wall = core_paused_until
+            .or_else(|| rt.breaker_until.filter(|u| *u > now))
+            .or_else(|| {
+                core_retry_mono.and_then(|u| {
+                    let d = u.saturating_duration_since(tokio::time::Instant::now());
+                    jiff::SignedDuration::try_from(d).ok().map(|sd| now + sd)
+                })
+            });
+        let down_retry_wall = [core_retry_wall, earliest_edge_retry].into_iter().flatten().min();
         let mut since = None;
         let mut calls_since: Option<picket_api::Histogram> = None;
         state.lookups.update_runtime(id, |r| {
@@ -1213,15 +1293,20 @@ pub async fn sample_at(state: &AppState, mono: tokio::time::Instant) -> anyhow::
                 "paused_on_edges": edges_paused,
                 "refused_on_core": core_refused,
                 "refused_on_edges": edges_refused,
-                "paused_until": rt.paused_until.map(|t| crate::util::ts(&t)),
-                "retry_at": core_retry_wall.map(|t| crate::util::ts(&t)),
+                "paused_until": core_paused_until.map(|t| crate::util::ts(&t)),
+                "retry_at": down_retry_wall.map(|t| crate::util::ts(&t)),
             }),
         );
         let threshold = state
             .settings()
             .alerts
             .threshold(crate::alerts::delayed::LOOKUP_PROVIDER_DOWN);
-        if let Err(e) = state.alerts.condition(spec, held, threshold, now).await {
+        let res = if down {
+            state.alerts.condition_following(spec, held, threshold, now).await
+        } else {
+            state.alerts.condition(spec, held, threshold, now).await
+        };
+        if let Err(e) = res {
             tracing::debug!(error = %e, "lookup_provider_down check failed");
         }
     }
