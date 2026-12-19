@@ -2,10 +2,14 @@ import {
   createContext,
   useCallback,
   useContext,
+  useEffect,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
+  type ChangeEvent,
   type ComponentProps,
+  type CompositionEvent,
   type ReactNode,
 } from "react";
 import { Select } from "@base-ui/react/select";
@@ -39,7 +43,7 @@ import {
 } from "lucide-react";
 import { ActionHint } from "./hint";
 import { hasDraft } from "./drafts";
-import { alertTone, newKind, type Go, type LiveFilters, type Page, type SelectTab } from "./routes";
+import { alertTone, navigationIndex, newKind, type Go, type LiveFilters, type Page, type SelectTab } from "./routes";
 
 export { ActionHint, alertTone };
 
@@ -400,11 +404,148 @@ export function State({ tone = "gray", attention, children }: { tone?: string; a
   );
 }
 
-export function ListSearch({ label, className, ...props }: Readonly<ComponentProps<"input"> & { label: string }>) {
+export type ListSearchChangeEvent = {
+  target: HTMLInputElement;
+  currentTarget: HTMLInputElement;
+};
+
+type ListSearchProps = Omit<
+  ComponentProps<"input">,
+  "onChange" | "value" | "onCompositionStart" | "onCompositionEnd"
+> & {
+  label: string;
+  value: string;
+  icon?: boolean;
+  onChange?: (e: ListSearchChangeEvent) => void;
+};
+
+type CompositionSession = {
+  input: HTMLInputElement;
+  index: number | undefined;
+  href: string;
+  explicit: boolean;
+};
+
+function captureComposition(input: HTMLInputElement, explicit: boolean): CompositionSession {
+  return {
+    input,
+    index: navigationIndex(window.history.state),
+    href: window.location.href,
+    explicit,
+  };
+}
+
+function sameHistoryEntry(session: CompositionSession): boolean {
+  const index = navigationIndex(window.history.state);
+  if (session.index !== undefined) return index === session.index;
+  return index === undefined && window.location.href === session.href;
+}
+
+function isNativeComposing(event: ChangeEvent<HTMLInputElement>): boolean {
+  return "isComposing" in event.nativeEvent && Boolean(event.nativeEvent.isComposing);
+}
+
+export function ListSearch({
+  label,
+  className,
+  value,
+  icon = true,
+  onChange,
+  ...props
+}: Readonly<ListSearchProps>) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const [inputKey, setInputKey] = useState(0);
+  const composition = useRef<CompositionSession | null>(null);
+  const abandoned = useRef(new WeakSet<HTMLInputElement>());
+  const committed = useRef<string | null>(null);
+  const prevValue = useRef(value);
+
+  const abandonComposition = useCallback(() => {
+    const active = composition.current;
+    if (!active) return;
+    // Detach the old input so a trailing native IME event cannot edit the restored view.
+    abandoned.current.add(active.input);
+    composition.current = null;
+    committed.current = null;
+    setDraft(null);
+    setInputKey((key) => key + 1);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (prevValue.current === value) return;
+    prevValue.current = value;
+    if (committed.current !== value) committed.current = null;
+    abandonComposition();
+  }, [value, abandonComposition]);
+
+  useEffect(() => {
+    window.addEventListener("popstate", abandonComposition);
+    return () => window.removeEventListener("popstate", abandonComposition);
+  }, [abandonComposition]);
+
+  function handleCompositionStart(e: CompositionEvent<HTMLInputElement>) {
+    if (abandoned.current.has(e.currentTarget)) return;
+    composition.current = captureComposition(e.currentTarget, true);
+    committed.current = null;
+  }
+
+  function handleChange(e: ChangeEvent<HTMLInputElement>) {
+    if (abandoned.current.has(e.currentTarget)) return;
+    const nativeComposing = isNativeComposing(e);
+    if (composition.current && (composition.current.explicit || nativeComposing)) {
+      if (!sameHistoryEntry(composition.current)) {
+        abandonComposition();
+        return;
+      }
+      setDraft(e.target.value);
+      return;
+    }
+    if (nativeComposing) {
+      composition.current = captureComposition(e.currentTarget, false);
+      committed.current = null;
+      setDraft(e.target.value);
+      return;
+    }
+    composition.current = null;
+    if (draft !== null) setDraft(null);
+    if (committed.current !== null) {
+      const last = committed.current;
+      committed.current = null;
+      if (e.target.value === last) return;
+    }
+    onChange?.(e);
+  }
+
+  function handleCompositionEnd(e: CompositionEvent<HTMLInputElement>) {
+    if (abandoned.current.has(e.currentTarget)) return;
+    const active = composition.current;
+    if (active && !sameHistoryEntry(active)) {
+      abandonComposition();
+      return;
+    }
+    composition.current = null;
+    setDraft(null);
+    const next = e.currentTarget.value;
+    committed.current = next;
+    if (next !== value) {
+      onChange?.({ target: e.currentTarget, currentTarget: e.currentTarget });
+    }
+  }
+
   return (
     <label className={className ? "source-search " + className : "source-search"}>
-      <Search />
-      <input type="search" aria-label={label} placeholder={label} {...props} />
+      {icon && <Search />}
+      <input
+        key={inputKey}
+        type="search"
+        aria-label={label}
+        placeholder={label}
+        {...props}
+        value={draft ?? value}
+        onChange={handleChange}
+        onCompositionStart={handleCompositionStart}
+        onCompositionEnd={handleCompositionEnd}
+      />
     </label>
   );
 }

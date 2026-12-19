@@ -333,3 +333,10 @@ export function livePathOf({ page, id, search, filters, tab, range }: LiveRoute)
   const parts = [page, id, mode].filter((s): s is string => Boolean(s)).map(encodeURIComponent);
   return "/" + parts.join("/") + (qs ? "?" + qs : "");
 }
+
+export function navigationIndex(state: unknown): number | undefined {
+  if (state && typeof state === "object" && "picketIndex" in state && typeof state.picketIndex === "number") {
+    return state.picketIndex;
+  }
+  return undefined;
+}

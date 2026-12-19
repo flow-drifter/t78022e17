@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ArrowLeft, ArrowRight, ArrowUpRight, Info, Search } from "lucide-react";
+import { ArrowLeft, ArrowRight, ArrowUpRight, Info } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
 import { useEntities, useModifyEntity } from "@/api/queries/entities";
 import { useBundleDetail, useBundleStatuses, useBundleSuricataCoverage } from "@/api/queries/lists";
@@ -8,7 +8,7 @@ import { BUNDLE_PURPOSE } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { CopyValue } from "../../console/copy";
 import { icons } from "../../console/icons";
-import { Choice, Note, Pop, State, Toggle } from "../../console/primitives";
+import { Choice, ListSearch, Note, Pop, State, Toggle } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
 import { resolveListDownloadUrl } from "./download-url";
 import { useLiveSession } from "./provider";
@@ -253,16 +253,12 @@ export function LiveSuricataCoverage({ bundleId, go }: { bundleId: string; go: G
       </fieldset>
 
       <div className="record-tools">
-        <label className="source-search">
-          <Search />
-          <input
-            type="search"
-            aria-label="Search coverage"
-            placeholder="Search rules, feeds or reasons"
-            value={search}
-            onChange={(e) => resetPagination(kind, e.target.value)}
-          />
-        </label>
+        <ListSearch
+          label="Search coverage"
+          placeholder="Search rules, feeds or reasons"
+          value={search}
+          onChange={(e) => resetPagination(kind, e.target.value)}
+        />
       </div>
 
       {page && (

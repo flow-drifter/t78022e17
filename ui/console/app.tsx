@@ -33,7 +33,7 @@ import { Collection, type ListFilters } from "./collections";
 import { filterKinds, limit } from "./table";
 import { Overview } from "./overview";
 import { pages, lowerLabel, session, recent, preset, type TimeSpan, type Data, type Page, type List, type Go, type SelectTab } from "./model";
-import { hasTable, isManagement, link, routeModes, tabPaths, titles, type LinkProps } from "./routes";
+import { hasTable, isManagement, link, navigationIndex, routeModes, tabPaths, titles, type LinkProps } from "./routes";
 import { ConsoleShell, SignedOutFrame, useApplyTheme, useBrowserDark, type Theme } from "./shell";
 import { readQueryWindow, TimePicker, writeQueryWindow } from "./period";
 import { DeviceLabel, ProfileLabel, FeedIcon, AlertIcon, Toggle } from "./shared";
@@ -458,10 +458,6 @@ function Finder({
 }
 function confirmLeavingRoot() {
   return window.confirm("Leave without downloading the replacement root? Devices still need it to trust the new certificates.");
-}
-function navigationIndex(state: unknown) {
-  if (state && typeof state === "object" && "picketIndex" in state && typeof state.picketIndex === "number")
-    return state.picketIndex;
 }
 
 // The offline console has one simulated account. Production preferences belong to the signed-in user.
