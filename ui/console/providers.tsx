@@ -10,7 +10,7 @@ import { nextRuns } from "../src/lib/cron";
 import { providerFailure, profileBundles } from "./model";
 import { providerAllowedFormats, providerFixedFile, providerListsFiles, type Entry } from "./catalog";
 import type { DetailProps } from "./inventory";
-import { ActionHint, QuickActions } from "./actions";
+import { ActionHint, QuickActions, UnavailableAction } from "./actions";
 import { AlertLink, Choice, ListSearch, Note, Pop } from "./shared";
 import { DataTable, FilterPanel, SelectPage, limit, toggle } from "./table";
 
@@ -88,25 +88,27 @@ export function ProviderOverview(props: Props) {
       details={last?.ok === false && <AlertLink alert={providerFailure(data.alerts, item.id)} go={go} />}
     >
       <QuickActions>
-        <ActionHint
-          hint={
-            enabled
-              ? "Check this provider for new files and updates in the demo."
-              : "Enable this provider in Settings to check it."
-          }
-        >
-          <button
-            disabled={!enabled || checking}
-            className="action secondary"
-            onClick={() => {
-              demo.checkProvider(item.id);
-              changed("Provider check started");
-            }}
-          >
+        {enabled ? (
+          <ActionHint hint="Check this provider for new files and updates in the demo.">
+            <button
+              type="button"
+              disabled={checking}
+              className="action secondary"
+              onClick={() => {
+                demo.checkProvider(item.id);
+                changed("Provider check started");
+              }}
+            >
+              <RefreshCw />
+              {checking ? "Checking…" : "Check now"}
+            </button>
+          </ActionHint>
+        ) : (
+          <UnavailableAction reason="Enable this provider in Settings to check it.">
             <RefreshCw />
-            {checking ? "Checking…" : "Check now"}
-          </button>
-        </ActionHint>
+            Check now
+          </UnavailableAction>
+        )}
       </QuickActions>
     </CheckResults>
   );

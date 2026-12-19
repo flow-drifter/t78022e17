@@ -90,6 +90,10 @@ describe("console theme palettes (styles.css)", () => {
     it("active switch/checkbox fill --blue-fill with white indicator reaches at least 3:1", () => {
       expect(contrast("#ffffff", palette["blue-fill"]!)).toBeGreaterThanOrEqual(3);
     });
+
+    it("active preset/navigation text --blue on --wash reaches at least 4.5:1", () => {
+      expect(contrast(palette.blue!, palette.wash!)).toBeGreaterThanOrEqual(4.5);
+    });
   });
 
   describe("tinted pill and badge contrast (color-mix(in srgb, var(--tone) 12%..14%, transparent))", () => {
@@ -121,20 +125,32 @@ describe("console theme palettes (styles.css)", () => {
       }
     });
 
-    it("guards tracked light-theme shortfall (#1015 primary hover) against further regression", () => {
-      const primaryHover = /\.primary:enabled:hover\s*\{[^}]*background:\s*(#[0-9a-fA-F]{6})/.exec(css)?.[1];
-      expect(primaryHover).toBeDefined();
-      expect(contrast("#ffffff", primaryHover!)).toBeGreaterThanOrEqual(3.9);
-    });
   });
 
-  it("primary and destructive button fills reach at least 4.5:1 with white text", () => {
+  it("primary and destructive button fills reach at least 4.5:1 with white text at rest and on hover", () => {
     const primary = /\.primary\s*\{[^}]*background:\s*(#[0-9a-fA-F]{6})/.exec(css)?.[1];
+    const primaryHover = /\.primary:enabled:hover\s*\{[^}]*background:\s*(#[0-9a-fA-F]{6})/.exec(css)?.[1];
     const destructive = /\.primary\.destructive\s*\{[^}]*background:\s*(#[0-9a-fA-F]{6})/.exec(css)?.[1];
+    const destructiveHover = /\.primary\.destructive:hover\s*\{[^}]*background:\s*(#[0-9a-fA-F]{6})/.exec(css)?.[1];
     expect(primary).toBeDefined();
+    expect(primaryHover).toBeDefined();
     expect(destructive).toBeDefined();
+    expect(destructiveHover).toBeDefined();
+    expect(primaryHover).not.toBe(primary);
+    expect(destructiveHover).not.toBe(destructive);
     expect(contrast("#ffffff", primary!)).toBeGreaterThanOrEqual(4.5);
+    expect(contrast("#ffffff", primaryHover!)).toBeGreaterThanOrEqual(4.5);
     expect(contrast("#ffffff", destructive!)).toBeGreaterThanOrEqual(4.5);
+    expect(contrast("#ffffff", destructiveHover!)).toBeGreaterThanOrEqual(4.5);
+  });
+
+  it("preserves keyboard focus outlines on search input and time-range options and keeps diagnostics headings in the accessibility tree under 600px", () => {
+    const strippedCss = css.replace(/\/\*[\s\S]*?\*\//g, "");
+    expect(strippedCss).not.toMatch(/\.find-input\s+input\s*\{[^}]*outline\s*:\s*(?:0|none)\b/);
+    expect(strippedCss).toMatch(/\.find-input\s+input:focus-visible\s*\{[^}]*outline\s*:\s*2px\s+solid\s+var\(--blue\)/);
+    expect(strippedCss).toMatch(/\.time-picker\s+\.option:focus-visible\s*\{[^}]*outline\s*:\s*2px\s+solid\s+var\(--blue\)/);
+    expect(strippedCss).not.toMatch(/\.log-lines\s+thead\s*\{[^}]*display\s*:\s*none\b/);
+    expect(strippedCss).toMatch(/\.log-lines\s+thead\s*\{[^}]*clip-path\s*:\s*inset\(50%\)/);
   });
 
   it("maps every Core ProfileColour value to a colour class in console/styles.css", () => {

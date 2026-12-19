@@ -200,6 +200,8 @@ try {
   await diagFirst.focus();
   await diagFirst.press("ArrowDown");
   assert.equal(await page.locator('.log-lines tbody tr:nth-child(2) .time-trigger[tabindex="0"]').count(), 1);
+  // Wait for the previous row's closing popover to finish unmounting before asserting the single active tooltip.
+  await page.waitForFunction(() => document.querySelectorAll(".time-hint").length === 1);
   await tooltip.waitFor();
   assert.ok((await tooltip.innerText()).includes("UTC+10:00\n"));
   await page.keyboard.press("Escape");
@@ -213,7 +215,146 @@ try {
   assert.equal(await page.locator('.log-lines tbody tr:nth-child(4) .time-trigger[tabindex="0"]').count(), 1);
   assert.equal(await page.locator('.log-lines tbody .time-trigger[tabindex="0"]').count(), 1);
   await page.keyboard.press("Escape");
-  // Touch tap access to exact timestamp on a touch context.
+
+  // Under 600px Diagnostics preserves column headings in the accessibility tree while visually hiding thead.
+  await page.setViewportSize({ width: 500, height: 768 });
+  assert.deepEqual(await page.getByRole("columnheader").allInnerTexts(), ["Date and time", "Severity", "Message"]);
+  const diagSnapshot = await page.locator(".log-lines").ariaSnapshot();
+  assert.match(diagSnapshot, /columnheader "Date and time"/);
+  assert.match(diagSnapshot, /columnheader "Severity"/);
+  assert.match(diagSnapshot, /columnheader "Message"/);
+  const narrowDiag = await page.locator(".grid-scroll").evaluate((scroll) => {
+    const theadRect = scroll.querySelector(".log-lines thead")?.getBoundingClientRect();
+    return {
+      overflow: scroll.scrollWidth > scroll.clientWidth,
+      theadW: theadRect?.width ?? 999,
+      theadH: theadRect?.height ?? 999,
+    };
+  });
+  assert.equal(narrowDiag.overflow, false);
+  assert.ok(narrowDiag.theadW <= 1 && narrowDiag.theadH <= 1, JSON.stringify(narrowDiag));
+  await page.setViewportSize({ width: 1366, height: 768 });
+
+  // Visible keyboard focus on global search input (after ArrowDown + ArrowUp) and time-range options in both themes.
+  for (const theme of ["light", "dark"]) {
+    await page.getByRole("button", { name: "Switch theme" }).click();
+    await page.getByRole("menuitemradio", { name: theme === "light" ? "Light" : "Dark" }).click();
+    assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), theme);
+
+    await page.getByRole("button", { name: "Search Picket" }).click();
+    const findInput = page.locator(".find-input input");
+    await findInput.waitFor();
+    await findInput.fill("Home");
+    await page.locator(".matches a, .matches button").first().waitFor();
+    await page.keyboard.press("ArrowDown");
+    await page.keyboard.press("ArrowUp");
+    const searchFocus = await findInput.evaluate((el) => {
+      const cs = getComputedStyle(el);
+      return { active: document.activeElement === el, outlineStyle: cs.outlineStyle, outlineWidth: cs.outlineWidth };
+    });
+    assert.equal(searchFocus.active, true);
+    assert.equal(searchFocus.outlineStyle, "solid");
+    assert.equal(searchFocus.outlineWidth, "2px");
+    await page.keyboard.press("Escape");
+
+    await page.locator('.navlink[href^="#queries"]').click();
+    await page.getByLabel("Time range").focus();
+    await page.keyboard.press("Enter");
+    await page.locator(".time-picker .option").first().waitFor();
+    const activeOption = page.locator('.time-picker .option[aria-pressed="true"]');
+    // Tab until an inactive option is focused so we verify focus vs active preset distinction.
+    for (let i = 0; i < 8; i++) {
+      await page.keyboard.press("Tab");
+      const onInactive = await page
+        .locator('.time-picker .option[aria-pressed="false"]')
+        .evaluateAll((els) => els.some((el) => document.activeElement === el));
+      if (onInactive) break;
+    }
+    const timeOptions = await page.locator(".time-picker .option").evaluateAll((els) =>
+      els.map((el) => {
+        const cs = getComputedStyle(el);
+        return {
+          pressed: el.getAttribute("aria-pressed"),
+          active: document.activeElement === el,
+          outlineStyle: cs.outlineStyle,
+          outlineWidth: cs.outlineWidth,
+          bg: cs.backgroundColor,
+          color: cs.color,
+        };
+      }),
+    );
+    const focusedOpt = timeOptions.find((o) => o.active);
+    const activePreset = timeOptions.find((o) => o.pressed === "true");
+    assert.ok(focusedOpt, "expected an inactive time-range option to receive focus");
+    assert.ok(activePreset, "expected an active time-range preset");
+    assert.equal(focusedOpt.pressed, "false");
+    assert.equal(focusedOpt.outlineStyle, "solid");
+    assert.equal(focusedOpt.outlineWidth, "2px");
+    assert.equal(activePreset.outlineStyle, "none");
+    assert.notEqual(focusedOpt.bg, activePreset.bg);
+    assert.notEqual(focusedOpt.color, activePreset.color);
+    for (let i = 0; i < 8; i++) {
+      if (await activeOption.evaluate((el) => document.activeElement === el)) break;
+      await page.keyboard.press("Tab");
+    }
+    const activeFocused = await activeOption.evaluate((el) => {
+      const cs = getComputedStyle(el);
+      return { active: document.activeElement === el, outlineStyle: cs.outlineStyle, outlineWidth: cs.outlineWidth };
+    });
+    assert.equal(activeFocused.active, true);
+    assert.equal(activeFocused.outlineStyle, "solid");
+    assert.equal(activeFocused.outlineWidth, "2px");
+    await page.keyboard.press("Escape");
+  }
+  await page.getByRole("button", { name: "Switch theme" }).click();
+  await page.getByRole("menuitemradio", { name: "Auto" }).click();
+
+  // Disabled provider Check now exposes its explanation to keyboard without starting a check.
+  await open("providers/hagezi/settings");
+  await panel.getByRole("switch", { name: "Enabled" }).click();
+  await button("Apply Changes").click();
+  await panel.getByRole("tab", { name: "Overview", exact: true }).click();
+  const disabledCheck = panel.locator(".quick-actions").getByRole("button", { name: "Check now" });
+  await disabledCheck.waitFor();
+  assert.equal(await disabledCheck.getAttribute("aria-disabled"), "true");
+  assert.equal(await disabledCheck.evaluate((el) => el.disabled), false);
+  await panel.getByRole("tab", { name: "Overview", exact: true }).focus();
+  for (let i = 0; i < 20; i++) {
+    await page.keyboard.press("Tab");
+    if (await disabledCheck.evaluate((el) => document.activeElement === el)) break;
+  }
+  assert.equal(await disabledCheck.evaluate((el) => document.activeElement === el), true);
+  const checkHint = page.getByRole("tooltip").filter({ hasText: "Enable this provider in Settings to check it." });
+  await checkHint.waitFor();
+  await page.keyboard.press("Escape");
+  await checkHint.waitFor({ state: "hidden" });
+  await page.keyboard.press("Enter");
+  await checkHint.waitFor();
+  await page.keyboard.press("Space");
+  await checkHint.waitFor({ state: "hidden" });
+  assert.equal(await page.getByText("Checking…").count(), 0);
+  // Restore HaGeZi enabled state for subsequent steps.
+  await panel.getByRole("tab", { name: "Settings", exact: true }).click();
+  await panel.getByRole("switch", { name: "Enabled" }).click();
+  await button("Apply Changes").click();
+
+  // Keyboard access to full timestamp in Last test (Proxies).
+  await page.locator('.manage-nav a[href="#proxies"]').click();
+  await page.locator(".grid tbody a").filter({ hasText: "Outbound proxy" }).click();
+  await panel.locator(".quick-actions").getByRole("button", { name: "Test connection" }).click();
+  const proxyLastTest = panel.locator(".quick-actions + .section");
+  await proxyLastTest.getByText("Last test · Demo", { exact: true }).waitFor();
+  const lastTestTrigger = proxyLastTest.locator(".time-trigger");
+  assert.equal(await lastTestTrigger.evaluate((el) => el.tabIndex), 0);
+  await panel.locator(".quick-actions button").first().focus();
+  await page.keyboard.press("Tab");
+  assert.equal(await lastTestTrigger.evaluate((el) => document.activeElement === el), true);
+  await tooltip.waitFor();
+  assert.match(await tooltip.innerText(), /UTC\+10:00\n[^\n]+ UTC$/);
+  await page.keyboard.press("Escape");
+  await tooltip.waitFor({ state: "hidden" });
+
+  // Touch tap access to exact timestamp (inspector + Last test) and disabled Check now on a touch context.
   const touchPage = await browser.newPage({ timezoneId: "Australia/Brisbane", hasTouch: true, viewport: { width: 390, height: 844 } });
   try {
     await touchPage.goto(new URL("../../target/console/Picket.html#alerts/102/evidence", import.meta.url).href);
@@ -223,6 +364,37 @@ try {
     await touchTip.waitFor();
     assert.ok((await touchTip.innerText()).includes("UTC+10:00\n"));
     await touchTrigger.tap();
+    await touchTip.waitFor({ state: "hidden" });
+
+    // Touch access to disabled Check now without starting a check.
+    await touchPage.goto(new URL("../../target/console/Picket.html#providers/hagezi/settings", import.meta.url).href);
+    await touchPage.reload();
+    await touchPage.getByRole("switch", { name: "Enabled" }).tap();
+    await touchPage.getByRole("button", { name: "Apply Changes" }).tap();
+    await touchPage.getByRole("tab", { name: "Overview", exact: true }).tap();
+    const touchCheck = touchPage.locator(".quick-actions").getByRole("button", { name: "Check now" });
+    await touchCheck.waitFor();
+    const box = await touchCheck.boundingBox();
+    assert.ok(box);
+    await touchPage.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
+    const touchCheckTip = touchPage.getByRole("tooltip").filter({ hasText: "Enable this provider in Settings to check it." });
+    await touchCheckTip.waitFor();
+    assert.equal(await touchPage.getByText("Checking…").count(), 0);
+    await touchPage.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2);
+    await touchCheckTip.waitFor({ state: "hidden" });
+
+    // Touch access to full timestamp in Last test.
+    await touchPage.goto(new URL("../../target/console/Picket.html#proxies", import.meta.url).href);
+    await touchPage.reload();
+    await touchPage.locator(".grid tbody a").filter({ hasText: "Outbound proxy" }).tap();
+    await touchPage.locator(".quick-actions").getByRole("button", { name: "Test connection" }).tap();
+    const touchLastTest = touchPage.locator(".quick-actions + .section");
+    await touchLastTest.getByText("Last test · Demo", { exact: true }).waitFor();
+    const touchLastTime = touchLastTest.locator(".time-trigger");
+    await touchLastTime.tap();
+    await touchTip.waitFor();
+    assert.match(await touchTip.innerText(), /UTC\+10:00\n[^\n]+ UTC$/);
+    await touchLastTime.tap();
     await touchTip.waitFor({ state: "hidden" });
   } finally {
     await touchPage.close();

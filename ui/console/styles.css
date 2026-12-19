@@ -598,9 +598,16 @@ kbd svg {
 }
 .time-picker .option[aria-pressed="true"] {
   color: var(--blue);
+  background: var(--wash);
+  font-weight: 560;
 }
-.time-picker .option:hover {
+.time-picker .option:not([aria-pressed="true"]):is(:hover, :focus-visible) {
   background: var(--hover);
+  color: var(--ink);
+}
+.time-picker .option:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: -2px;
 }
 .range-form {
   display: grid;
@@ -717,12 +724,16 @@ kbd svg {
 .find-input input {
   width: 100%;
   min-width: 0;
-  outline: 0;
   border: 0;
+  border-radius: 4px;
   background: none;
   color: var(--ink);
   padding: 0;
   font-size: 14px;
+}
+.find-input input:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 3px;
 }
 input::placeholder {
   color: var(--sub);
@@ -1786,7 +1797,7 @@ a:hover .profile {
   color: white;
 }
 .primary:enabled:hover {
-  background: #217df5;
+  background: #1662c9;
 }
 .figures > div {
   display: flex;
@@ -4425,9 +4436,11 @@ input[type="number"]::-webkit-outer-spin-button {
 .log-gap {display:block;padding:0 var(--pad) 12px}
 .log-empty {padding:14px var(--pad);color:var(--muted)}
 @container workspace (max-width:600px) {
-  .log-lines tr {display:grid;grid-template-columns:1fr auto;padding:8px var(--pad);border-bottom:1px solid var(--line)}
-  .log-lines thead {display:none}
-  .grid.log-lines tr td {height:auto;border:none;padding:0}
+  .log-lines {position:relative}
+  .log-lines tbody tr {display:grid;grid-template-columns:1fr auto;padding:8px var(--pad);border-bottom:1px solid var(--line)}
+  .log-lines thead {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+  .log-lines thead th {position:static;border:0;padding:0;height:auto}
+  .grid.log-lines tbody tr td {height:auto;border:none;padding:0}
   .log-lines td:last-child {grid-column:1/-1;margin-top:4px}
 }
 

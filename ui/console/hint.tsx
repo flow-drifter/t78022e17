@@ -13,9 +13,10 @@ export function ActionHint({
 }) {
   const description = useId();
   if (!hint) return children;
+  if (disabled) return <TouchHint hint={hint}>{children}</TouchHint>;
   return (
     <Tooltip.Root disableHoverablePopup>
-      <Tooltip.Trigger aria-describedby={description} delay={200} closeOnClick={!disabled} render={children} />
+      <Tooltip.Trigger aria-describedby={description} delay={200} closeOnClick render={children} />
       <Tooltip.Portal>
         <Tooltip.Positioner className="action-hint" side="bottom" align="center" sideOffset={6} collisionPadding={10}>
           <Tooltip.Popup id={description} role="tooltip" className="popup action-description">
