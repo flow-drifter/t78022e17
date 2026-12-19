@@ -1538,11 +1538,18 @@ try {
     }
   }
   await page.setViewportSize({ width: 1366, height: 800 });
+  const regularHeights = new Map();
   for (const compact of [false, true]) {
     if (compact) {
       await btn("Account menu");
-      await page.getByRole("menuitemcheckbox", { name: "Compact rows" }).click();
+      const compactRows = page.getByRole("menuitemcheckbox", { name: "Compact rows" });
+      assert.equal(await compactRows.getAttribute("aria-checked"), "false");
+      await compactRows.click();
+      assert.equal(await compactRows.getAttribute("aria-checked"), "true");
       await page.keyboard.press("Escape");
+      await at(".console.compact").waitFor();
+    } else {
+      assert.equal(await at(".console.compact").count(), 0);
     }
     for (const route of [
       "queries",
@@ -1566,6 +1573,10 @@ try {
       await page.goto(new URL("../../target/console/Picket.html#" + route, import.meta.url).href);
       const cells = at(".grid." + route + " tbody tr td:first-child");
       await cells.first().waitFor();
+      assert.equal(await at(".console.compact").count(), compact ? 1 : 0, route + " compact class");
+      const cellHeight = (await cells.first().boundingBox()).height;
+      if (!compact) regularHeights.set(route, cellHeight);
+      else assert.ok(cellHeight < regularHeights.get(route), `${route} compact height (${cellHeight}) < regular (${regularHeights.get(route)})`);
       assert.ok(
         await cells.evaluateAll((nodes) =>
           nodes.every((td) => {

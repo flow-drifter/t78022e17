@@ -1,7 +1,9 @@
 // Simulate Core retaining an inventory snapshot while withholding its assignment.
 import assert from "node:assert/strict";
-import { writeFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { chromium, firefox } from "playwright-core";
 import { build } from "vite";
 
@@ -32,27 +34,32 @@ const result = await build({
   }],
 });
 const html = [result].flat()[0].output.find((file) => file.fileName === "Picket.html").source;
-const file = new URL("../../target/console/NoAssignment.html", import.meta.url);
-await writeFile(file, html);
-const engine = process.argv.includes("--firefox") ? firefox : chromium;
-const browser = await engine.launch();
+const dir = await mkdtemp(join(tmpdir(), "picket-assignment-"));
 try {
-  const page = await browser.newPage();
-  page.setDefaultTimeout(4000);
-  for (const [list, name] of [["clients", "Family tablet"], ["unifi", "Office switch"]]) {
-    await page.goto(file.href + "#" + list);
-    const row = page.getByRole("row").filter({ hasText: name });
-    await row.getByRole("button", { name: "No assignment" }).waitFor();
-    assert.equal(await row.locator(".profile").count(), 0);
-    await page.getByRole("button", { name: /Needs attention/ }).click();
-    await row.getByRole("link").click();
-    const panel = page.locator(".inspector");
-    await panel.getByText("No assignment", { exact: true }).waitFor();
-    assert.doesNotMatch(await panel.innerText(), /Effective protection|DNS is refused/);
-    await panel.getByRole("link", { name: "View logs" }).click();
-    assert.match(page.url(), /#diagnostics\/core\?q=e-home/);
+  const file = pathToFileURL(join(dir, "NoAssignment.html"));
+  await writeFile(file, html);
+  const engine = process.argv.includes("--firefox") ? firefox : chromium;
+  const browser = await engine.launch();
+  try {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(4000);
+    for (const [list, name] of [["clients", "Family tablet"], ["unifi", "Office switch"]]) {
+      await page.goto(file.href + "#" + list);
+      const row = page.getByRole("row").filter({ hasText: name });
+      await row.getByRole("button", { name: "No assignment" }).waitFor();
+      assert.equal(await row.locator(".profile").count(), 0);
+      await page.getByRole("button", { name: /Needs attention/ }).click();
+      await row.getByRole("link").click();
+      const panel = page.locator(".inspector");
+      await panel.getByText("No assignment", { exact: true }).waitFor();
+      assert.doesNotMatch(await panel.innerText(), /Effective protection|DNS is refused/);
+      await panel.getByRole("link", { name: "View logs" }).click();
+      assert.match(page.url(), /#diagnostics\/core\?q=e-home/);
+    }
+    console.log(engine.name(), "Both inventories retain devices without an assignment.");
+  } finally {
+    await browser.close();
   }
-  console.log(engine.name(), "Both inventories retain devices without an assignment.");
 } finally {
-  await browser.close();
+  await rm(dir, { recursive: true, force: true });
 }
