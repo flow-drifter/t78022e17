@@ -36,6 +36,9 @@ tokio-util.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+aws-credential-types.workspace = true
+aws-sigv4.workspace = true
+bytes.workspace = true
 picket-download = { workspace = true, features = ["testkit"] }
 picket-provider-sdk = { workspace = true, features = ["testkit"] }
 # the reference modules a module author starts from (fixtures/provider-workspace), run here as

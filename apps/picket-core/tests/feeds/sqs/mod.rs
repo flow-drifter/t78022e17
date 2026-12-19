@@ -36,6 +36,10 @@ struct Queue {
     waiting: VecDeque<(String, String)>,
     /// Message bodies by id ([`BODY`] for the others).
     bodies: std::collections::HashMap<String, String>,
+    /// Optional SQS system `Attributes` by message id (e.g., `SentTimestamp`, `MessageGroupId`).
+    sys_attrs: std::collections::HashMap<String, Value>,
+    /// Optional SQS `MessageAttributes` by message id.
+    msg_attrs: std::collections::HashMap<String, Value>,
     /// Receipts deleted, in order.
     deleted: Vec<String>,
     /// Receipts whose delete fails (once each).
@@ -157,6 +161,117 @@ fn verify_signature(s: &Seen, key_id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn handle_receive(q: &mut Queue) -> Reply {
+    q.receives.send_modify(|n| *n += 1);
+    if let Some(reply) = q.receive_reply.take() {
+        return reply;
+    }
+    if let Some(location) = q.receive_redirect.clone() {
+        return Reply::status(307).header("location", &location);
+    }
+    if q.receive_fails {
+        let mut r = Reply::ok(
+            "{\"__type\": \"com.amazonaws.sqs#AccessDenied\", \"message\": \"account 123456789012\"}",
+        )
+        .header("content-type", "application/x-amz-json-1.0");
+        r.status = 400;
+        return r;
+    }
+    if q.redeliver {
+        let back: Vec<(String, String)> = std::mem::take(&mut q.inflight);
+        for (id, _) in back.into_iter().rev() {
+            q.next += 1;
+            let rh = format!("rh-{id}-{}", q.next);
+            q.waiting.push_front((id, rh));
+        }
+    }
+    let batch: Vec<(String, String)> = {
+        let n = q.waiting.len().min(10);
+        q.waiting.drain(..n).collect()
+    };
+    if q.redeliver {
+        q.inflight.extend(batch.iter().cloned());
+    }
+    let msgs: Vec<Value> = batch
+        .into_iter()
+        .map(|(id, rh)| {
+            let body = q.bodies.get(&id).map_or(BODY, String::as_str);
+            let mut m = json!({"MessageId": id, "ReceiptHandle": rh, "MD5OfBody": "x", "Body": body});
+            if let Some(a) = q.sys_attrs.get(&id) {
+                m["Attributes"] = a.clone();
+            }
+            if let Some(a) = q.msg_attrs.get(&id) {
+                m["MessageAttributes"] = a.clone();
+            }
+            m
+        })
+        .collect();
+    let text = json!({"Messages": msgs}).to_string();
+    if msgs.is_empty() {
+        // A long poll that waits: a short delay keeps the loop from spinning.
+        return Reply {
+            status: 200,
+            headers: vec![("content-type".into(), "application/x-amz-json-1.0".into())],
+            body: ReplyBody::Slow {
+                chunk: bytes::Bytes::from(text),
+                count: 1,
+                delay: Duration::from_millis(200),
+            },
+        };
+    }
+    Reply::ok(text).header("content-type", "application/x-amz-json-1.0")
+}
+
+fn handle_delete_batch(q: &mut Queue, body: &Value) -> Reply {
+    let nudged = q.db.as_ref().is_some_and(|db| {
+        let c = rusqlite::Connection::open(db).unwrap();
+        c.query_row(
+            "SELECT nudged_at IS NOT NULL FROM feed_provider_state WHERE provider_id = 'q'",
+            [],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
+    });
+    q.nudged_at_delete.push(nudged);
+    if q.reject_deletes {
+        let mut r = Reply::ok(r#"{"__type":"ServiceUnavailable","message":"private queue detail"}"#);
+        r.status = 503;
+        return r;
+    }
+    let mut ok = Vec::new();
+    let mut failed = Vec::new();
+    let entries = body["Entries"].as_array().cloned().unwrap_or_default();
+    assert!(entries.len() <= 10, "DeleteMessageBatch takes at most 10 entries");
+    for e in entries {
+        let rh = e["ReceiptHandle"].as_str().unwrap().to_string();
+        let id = e["Id"].as_str().unwrap().to_string();
+        let msg = rh
+            .strip_prefix("rh-")
+            .and_then(|r| r.rsplit_once('-'))
+            .map(|(m, _)| m.to_string())
+            .unwrap_or_default();
+        if let Some((code, sender)) = q.fail_always.get(&msg).cloned() {
+            failed.push(json!({"Id": id, "SenderFault": sender, "Code": code, "Message": "x"}));
+            q.delete_failures += 1;
+        } else if q.stale_once.remove(&rh) {
+            failed.push(
+                json!({"Id": id, "SenderFault": true, "Code": "ReceiptHandleIsInvalid", "Message": "x"}),
+            );
+            q.delete_failures += 1;
+        } else if q.omit_delete.remove(&rh) {
+            continue;
+        } else if q.fail_delete.remove(&rh) {
+            failed.push(json!({"Id": id, "SenderFault": false, "Code": "InternalError", "Message": "x"}));
+        } else {
+            q.inflight.retain(|(_, r)| *r != rh);
+            q.deleted.push(rh);
+            ok.push(json!({"Id": id}));
+        }
+    }
+    Reply::ok(json!({"Successful": ok, "Failed": failed}).to_string())
+        .header("content-type", "application/x-amz-json-1.0")
+}
+
 fn handle(q: &mut Queue, s: &Seen, queue_url: &str) -> Reply {
     if let Err(e) = verify_signature(s, q.expected_key_id.as_deref().unwrap_or("AKIDTEST")) {
         q.bad_auth.push(e.to_string());
@@ -178,110 +293,8 @@ fn handle(q: &mut Queue, s: &Seen, queue_url: &str) -> Reply {
     }
     assert_eq!(body["QueueUrl"], queue_url);
     match s.header("x-amz-target") {
-        Some("AmazonSQS.ReceiveMessage") => {
-            q.receives.send_modify(|n| *n += 1);
-            if let Some(reply) = q.receive_reply.take() {
-                return reply;
-            }
-            if let Some(location) = q.receive_redirect.clone() {
-                return Reply::status(307).header("location", &location);
-            }
-            if q.receive_fails {
-                let mut r = Reply::ok(
-                    "{\"__type\": \"com.amazonaws.sqs#AccessDenied\", \"message\": \"account 123456789012\"}",
-                )
-                .header("content-type", "application/x-amz-json-1.0");
-                r.status = 400;
-                return r;
-            }
-            if q.redeliver {
-                let back: Vec<(String, String)> = std::mem::take(&mut q.inflight);
-                for (id, _) in back.into_iter().rev() {
-                    q.next += 1;
-                    let rh = format!("rh-{id}-{}", q.next);
-                    q.waiting.push_front((id, rh));
-                }
-            }
-            let batch: Vec<(String, String)> = {
-                let n = q.waiting.len().min(10);
-                q.waiting.drain(..n).collect()
-            };
-            if q.redeliver {
-                q.inflight.extend(batch.iter().cloned());
-            }
-            let msgs: Vec<Value> = batch
-                .into_iter()
-                .map(|(id, rh)| {
-                    let body = q.bodies.get(&id).map_or(BODY, String::as_str);
-                    json!({"MessageId": id, "ReceiptHandle": rh, "MD5OfBody": "x", "Body": body})
-                })
-                .collect();
-            let text = json!({"Messages": msgs}).to_string();
-            if msgs.is_empty() {
-                // A long poll that waits: a short delay keeps the loop from spinning.
-                return Reply {
-                    status: 200,
-                    headers: vec![("content-type".into(), "application/x-amz-json-1.0".into())],
-                    body: ReplyBody::Slow {
-                        chunk: bytes::Bytes::from(text),
-                        count: 1,
-                        delay: Duration::from_millis(200),
-                    },
-                };
-            }
-            Reply::ok(text).header("content-type", "application/x-amz-json-1.0")
-        }
-        Some("AmazonSQS.DeleteMessageBatch") => {
-            let nudged = q.db.as_ref().is_some_and(|db| {
-                let c = rusqlite::Connection::open(db).unwrap();
-                c.query_row(
-                    "SELECT nudged_at IS NOT NULL FROM feed_provider_state WHERE provider_id = 'q'",
-                    [],
-                    |r| r.get::<_, bool>(0),
-                )
-                .unwrap_or(false)
-            });
-            q.nudged_at_delete.push(nudged);
-            if q.reject_deletes {
-                let mut r = Reply::ok(r#"{"__type":"ServiceUnavailable","message":"private queue detail"}"#);
-                r.status = 503;
-                return r;
-            }
-            let mut ok = Vec::new();
-            let mut failed = Vec::new();
-            let entries = body["Entries"].as_array().cloned().unwrap_or_default();
-            assert!(entries.len() <= 10, "DeleteMessageBatch takes at most 10 entries");
-            for e in entries {
-                let rh = e["ReceiptHandle"].as_str().unwrap().to_string();
-                let id = e["Id"].as_str().unwrap().to_string();
-                let msg = rh
-                    .strip_prefix("rh-")
-                    .and_then(|r| r.rsplit_once('-'))
-                    .map(|(m, _)| m.to_string())
-                    .unwrap_or_default();
-                if let Some((code, sender)) = q.fail_always.get(&msg).cloned() {
-                    failed.push(json!({"Id": id, "SenderFault": sender, "Code": code, "Message": "x"}));
-                    q.delete_failures += 1;
-                } else if q.stale_once.remove(&rh) {
-                    failed.push(
-                        json!({"Id": id, "SenderFault": true, "Code": "ReceiptHandleIsInvalid", "Message": "x"}),
-                    );
-                    q.delete_failures += 1;
-                } else if q.omit_delete.remove(&rh) {
-                    continue;
-                } else if q.fail_delete.remove(&rh) {
-                    failed.push(
-                        json!({"Id": id, "SenderFault": false, "Code": "InternalError", "Message": "x"}),
-                    );
-                } else {
-                    q.inflight.retain(|(_, r)| *r != rh);
-                    q.deleted.push(rh);
-                    ok.push(json!({"Id": id}));
-                }
-            }
-            Reply::ok(json!({"Successful": ok, "Failed": failed}).to_string())
-                .header("content-type", "application/x-amz-json-1.0")
-        }
+        Some("AmazonSQS.ReceiveMessage") => handle_receive(q),
+        Some("AmazonSQS.DeleteMessageBatch") => handle_delete_batch(q, &body),
         other => panic!("unexpected SQS target {other:?}"),
     }
 }
@@ -745,6 +758,7 @@ async fn save_config(c: &Core, method: Method, path: &str, body: &Value) {
 
 mod connect_proxy;
 mod mtls_tunnel;
+mod payloads;
 mod proxy_routes;
 mod receives;
 mod schedule_writes;

@@ -199,9 +199,13 @@ pub struct Schema {
 /// (`profile_trials`) (#1001–#1003).
 /// Version 74: `preset_pending` primary key is `(provider_id, preset_id)` so multiple presets
 /// can share one feed provider (e.g. Emerging Threats Open blocklist and IDS presets).
+/// Version 75: sequence-fenced SQS notification payload persistence for download modules that opt
+/// into `DownloadModule::receives_sqs_messages` (`feed_provider_sqs_messages`,
+/// `feed_provider_sqs_message_attributes`, and `nudge_seq`, `sqs_overflow_seq`, `sqs_failures`,
+/// `sqs_retry_at` on `feed_provider_state`) (#1051).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 74,
+    version: 75,
     sql: CORE_SQL,
 };
 
@@ -1878,9 +1882,20 @@ CREATE TABLE feed_provider_state (
     k_choice_json TEXT,
     -- schedule_dirty: 1 while a trigger edit has committed in `feed_providers` but its re-derived
     -- feed asks and `next_check_at` have not yet been persisted (recovered on startup).
-    schedule_dirty INTEGER NOT NULL DEFAULT 0
+    schedule_dirty INTEGER NOT NULL DEFAULT 0,
+    -- Sequence-fenced SQS nudge and payload-delivery state (#1051).
+    nudge_seq INTEGER NOT NULL DEFAULT 0,
+    sqs_overflow_seq INTEGER NOT NULL DEFAULT 0,
+    sqs_failures INTEGER NOT NULL DEFAULT 0,
+    sqs_retry_at TEXT
 ) STRICT;
 
+-- Pending matched SQS messages persisted atomically before SQS deletion for providers whose
+-- module opts into `DownloadModule::receives_sqs_messages()`. Deleted on clean check completion
+-- (never exposed in API status, logs, or exports).
+"#,
+    crate::feeds::sqs::pending_tables_sql!(),
+    r#"
 -- What a feed provider keeps for itself (picket_provider_sdk::download::store, #1041), written
 -- only by its module through core's store (feeds::provider_store), never by the API or a
 -- configuration export. provider_secrets: values sealed as `secrets` values are, with the
@@ -2916,6 +2931,8 @@ mod tests {
         "feed_imports",
         "feed_provider_checks",
         "feed_provider_file_formats",
+        "feed_provider_sqs_message_attributes",
+        "feed_provider_sqs_messages",
         "feed_provider_state",
         "feed_providers",
         "feed_purges",

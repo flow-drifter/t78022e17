@@ -2529,6 +2529,27 @@ pub fn parse_queue_url(url: &str) -> Option<(String, String, String)> {
 /// The most conditions an `sqs` trigger's `match` holds.
 pub const MAX_SQS_MATCH: usize = 16;
 
+/// Valid AWS SQS access key id: 16 to 128 ASCII letters and digits (no `${`), or a
+/// `${secret:name}` reference.
+pub fn is_valid_sqs_access_key_id(value: &str) -> bool {
+    let literal_id = !value.contains("${")
+        && (16..=128).contains(&value.len())
+        && value.bytes().all(|b| b.is_ascii_alphanumeric());
+    literal_id || crate::modules::download::is_secret_ref(value)
+}
+
+/// Valid range for feed trigger intervals (`dynamic`/`cron` `min_interval` and `sqs.backstop`):
+/// 1m–7d.
+pub fn is_valid_trigger_interval(d: picket_api::DurationStr) -> bool {
+    (60..=7 * 86_400).contains(&d.as_secs())
+}
+
+/// Valid range for `sqs.min_interval`: 0s–7d (allowing immediate successive checks when queued
+/// SQS payloads arrive, while error backoff and cooldowns still apply on failure).
+pub fn is_valid_sqs_min_interval(d: picket_api::DurationStr) -> bool {
+    d.as_secs() <= 7 * 86_400
+}
+
 /// SQS queues (feed-scheduling.md §7): the queue URL's form, its secret key as a secret (its key
 /// id typed or a secret), its proxy, and one object per queue URL (consumers of one queue take
 /// each other's messages).
@@ -2551,10 +2572,7 @@ fn sqs_queue_rules(m: &Model, o: &mut Out) {
         }
         // The access key id identifies the key and may be typed; a value holding a reference is
         // that one reference.
-        let literal_id = !q.access_key_id.contains("${")
-            && (16..=128).contains(&q.access_key_id.len())
-            && q.access_key_id.bytes().all(|b| b.is_ascii_alphanumeric());
-        if !literal_id && !crate::modules::download::is_secret_ref(&q.access_key_id) {
+        if !is_valid_sqs_access_key_id(&q.access_key_id) {
             o.err(
                 e,
                 id,
@@ -2678,9 +2696,23 @@ fn feed_provider_rules(m: &Model, o: &mut Out) {
         {
             o.err(e, id, Some("config"), "bad_config", msg);
         }
-        // Triggers (feed-scheduling.md).
+        // Triggers: SQS `min_interval` allows 0s–7d for modules that opt into
+        // `DownloadModule::receives_sqs_messages()`; all other `min_interval` and SQS `backstop`
+        // values stay in 1m–7d.
         let min_interval = p.trigger.min_interval();
-        if min_interval.as_secs() < 60 || min_interval.as_secs() > 7 * 86_400 {
+        if matches!(p.trigger, Trigger::Sqs { .. })
+            && module.as_ref().is_some_and(|md| md.receives_sqs_messages())
+        {
+            if !is_valid_sqs_min_interval(min_interval) {
+                o.err(
+                    e,
+                    id,
+                    Some("trigger.min_interval"),
+                    "range",
+                    "min_interval must be 0s–7d".into(),
+                );
+            }
+        } else if !is_valid_trigger_interval(min_interval) {
             o.err(
                 e,
                 id,
@@ -2745,7 +2777,7 @@ fn feed_provider_rules(m: &Model, o: &mut Out) {
                         o.err(e, id, Some(field.as_str()), "bad_match", why);
                     }
                 }
-                if backstop.as_secs() < 60 || backstop.as_secs() > 7 * 86_400 {
+                if !is_valid_trigger_interval(*backstop) {
                     o.err(
                         e,
                         id,

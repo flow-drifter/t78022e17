@@ -3146,12 +3146,18 @@ pub async fn start(state: &SharedState) -> anyhow::Result<()> {
                 jiff::SignedDuration::from_secs(crate::util::sat_i64(n).saturating_mul(7) % START_SPREAD_S);
             p.trigger_next = st.next_check_at;
             p.cause = match (st.nudged_at, st.due_cause.as_deref()) {
-                // A nudge recorded before a restart: due at once (feed-scheduling.md §7).
+                // A nudge recorded before a restart: due at once (subject to any persisted SQS
+                // failure retry backoff).
                 (Some(_), _) => Some(Cause::Sqs),
                 (None, Some(c)) if Cause::parse(c).now_wanted() => Some(Cause::parse(c)),
                 _ => None,
             };
-            p.due = Some(st.next_check_at.unwrap_or(now).max(now + spread));
+            p.retry_at = st.sqs_retry_at.filter(|r| *r > now);
+            let mut due = st.next_check_at.unwrap_or(now).max(now + spread);
+            if let Some(r) = p.retry_at {
+                due = due.max(r);
+            }
+            p.due = Some(due);
         }
     });
     state.feeds.reload(state).await;

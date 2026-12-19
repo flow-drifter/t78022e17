@@ -1,0 +1,55 @@
+# Run `picket-provider-run collect` with an SQS trigger against a dedicated test queue.
+#
+# Every message the runner receives is deleted after its pending trigger is recorded in SQLite,
+# so use a dedicated test queue rather than a queue Picket Core reads.
+#
+# Prepare a directory OUTSIDE this checkout (passed as an absolute path in CONFIG_DIR; Docker
+# Compose resolves relative paths from this file's directory, and keeping credentials outside the
+# checkout prevents them from entering the Docker build context) containing:
+#   cfg.json                   - provider config with an `sqs` block (see apps/picket-provider-run/README.md)
+#   aws_access_key_id.txt      - IAM access key id allowed sqs:ReceiveMessage and sqs:DeleteMessage
+#   aws_secret_access_key.txt  - matching IAM secret access key
+# The container runs as UID/GID 7444 (`picket`), so ensure `cfg.json` and the secret files are
+# readable by UID 7444 (bind-mounted files keep host ownership and permissions).
+#
+# Build and start (from the repository root):
+#   CONFIG_DIR=/path/outside/repo/sqs-test MODULE=http \
+#     docker compose -f packaging/docker/provider-run/compose.sqs-example.yml up --build
+#
+# To use an image built with your own custom module, pass IMAGE=my-runner MODULE=my_module
+# and omit --build.
+name: picket-provider-run-sqs-example
+
+services:
+  collect:
+    build:
+      context: ../../..
+      dockerfile: packaging/docker/provider-run/Dockerfile
+    image: ${IMAGE:-picket-provider-run}
+    command:
+      - collect
+      - --module
+      - ${MODULE:-http}
+      - --config
+      - /data/cfg.json
+      - --db
+      - /data/provider.sqlite
+    environment:
+      PICKET_SECRET_AWS_ACCESS_KEY_ID_FILE: /run/secrets/aws_access_key_id
+      PICKET_SECRET_AWS_SECRET_ACCESS_KEY_FILE: /run/secrets/aws_secret_access_key
+      PICKET_PROVIDER_RUN_LOG: ${PICKET_PROVIDER_RUN_LOG:-warn}
+    secrets:
+      - aws_access_key_id
+      - aws_secret_access_key
+    volumes:
+      - provider-data:/data
+      - ${CONFIG_DIR:?set CONFIG_DIR to an absolute path outside the checkout}/cfg.json:/data/cfg.json:ro
+
+secrets:
+  aws_access_key_id:
+    file: ${CONFIG_DIR:?set CONFIG_DIR to an absolute path outside the checkout}/aws_access_key_id.txt
+  aws_secret_access_key:
+    file: ${CONFIG_DIR:?set CONFIG_DIR to an absolute path outside the checkout}/aws_secret_access_key.txt
+
+volumes:
+  provider-data: {}

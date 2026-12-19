@@ -27,6 +27,14 @@ impl Drop for Proxy {
 
 impl Proxy {
     pub async fn start(kind: Kind) -> Self {
+        Self::start_with_target(kind, None).await
+    }
+
+    pub async fn forwarding(kind: Kind, target: SocketAddr) -> Self {
+        Self::start_with_target(kind, Some(target)).await
+    }
+
+    async fn start_with_target(kind: Kind, fixed_target: Option<SocketAddr>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let tunnels = Arc::new(Mutex::new(Vec::new()));
@@ -41,10 +49,10 @@ impl Proxy {
                     };
                     let Some((host, port)) = dest else { return };
                     log.lock().unwrap().push(format!("{host}:{port}"));
-                    let to = match host.parse::<std::net::IpAddr>() {
+                    let to = fixed_target.unwrap_or_else(|| match host.parse::<std::net::IpAddr>() {
                         Ok(ip) => SocketAddr::new(ip, port),
                         Err(_) => SocketAddr::from(([127, 0, 0, 1], port)),
-                    };
+                    });
                     let Ok(mut up) = TcpStream::connect(to).await else {
                         return;
                     };

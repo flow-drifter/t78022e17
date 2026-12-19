@@ -80,6 +80,29 @@ rotates the refresh token at each use.
   schedule them again from the next check. It removes the provider's secrets when the provider is
   deleted.
 
+## SQS notification payloads
+
+By default, an SQS trigger only wakes a provider for a normal check and discards message bodies
+after evaluating `sqs.match` conditions. When a provider needs the notification payload itself (for
+example, to know which folder, group, or revision changed and avoid redownloading untouched files),
+override `DownloadModule::receives_sqs_messages(&self) -> bool` to return `true`.
+
+- **Reading payloads.** In `check()`, call `ctx.sqs_messages()` (returns `Option<&[SqsMessage]>`)
+  or `ctx.sqs()` (returns `Option<&SqsDelivery>`, including the `truncated` flag). Each
+  `SqsMessage` carries `id`, raw `body`, `sent_at`, FIFO `message_group_id`, `received_at`, and
+  SQS transport `attributes` (`MessageAttributes`), plus helpers `json()` (same SNS-unwrapping JSON
+  rule as `sqs.match`), `raw_json()`, `sns_message()`, `sns_attributes()`, `all_attributes()`, and
+  `attribute(name)` (reading both SQS transport and SNS envelope `MessageAttributes`).
+- **Full-check fallback.** `ctx.sqs_messages()` returns `None` on initial checks, backstop checks,
+  manual "Check now", config edits, non-SQS runs, or if the pending message buffer truncated. In
+  those cases, perform a full check. On an incremental check, every file in `feeds` still needs an
+  entry in `ProviderCheck::files`: return `CheckOutcome::Unchanged` for untouched files.
+- **Durability and privacy.** Hosts persist matched payloads in SQLite before deleting them from
+  SQS and consume them only when the check completes cleanly. Messages arriving during a check are
+  kept for the next check. Producers must not place secrets in SQS payloads, and modules must not
+  echo raw SQS payloads into errors, versions, or provider state.
+- **Testing.** Pass `Ctx::with_sqs(SqsDelivery::new(vec![SqsMessage::new(...)]))` in unit tests.
+
 ## Lookup modules
 
 Implement `lookup::LookupModule`. A lookup gets a `lookup::LookupCtx`: an HTTP client (no

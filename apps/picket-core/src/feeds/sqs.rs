@@ -51,12 +51,16 @@
 //!   whose receipt handle expired waiting for the message's fresh one they work as nudges. S3
 //!   event notifications can't target them (an AWS restriction), SNS FIFO topics and CI jobs can.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 
 use jiff::Timestamp;
+use picket_provider_sdk::download::sqs::{
+    SqsAttribute, SqsAttributeValue, SqsBodyError, SqsDelivery, SqsMessage, parse_document,
+};
 use picket_provider_sdk::json_match::{Comparison, Condition, JsonPath};
 use rusqlite::OptionalExtension;
 use serde::Serialize;
@@ -70,13 +74,14 @@ use aws_sdk_sqs::config::Credentials;
 
 mod client;
 use crate::state::SharedState;
+pub use client::QueueClient;
 
 /// Message ids remembered against redelivery.
 pub const RECENT_IDS: usize = 1000;
 /// The longest retry delay after an error.
 pub const MAX_BACKOFF: Duration = Duration::from_secs(5 * 60);
 /// `WaitTimeSeconds` of a receive.
-const WAIT_SECONDS: u16 = 20;
+pub const WAIT_SECONDS: u16 = 20;
 /// How often a paused task looks again (a pending nudge, a running check).
 const PAUSE_TICK: Duration = Duration::from_millis(500);
 /// The longest a failed delete entry is retried (policy choice): by then its receipt handle may
@@ -87,6 +92,48 @@ pub const MAX_DELETE_AGE: Duration = Duration::from_secs(15 * 60);
 pub const MAX_PENDING_DELETES: usize = 100;
 /// Entries per `DeleteMessageBatch` (SQS's limit).
 pub const DELETE_BATCH: usize = 10;
+/// The pending SQS payload tables' SQL, in `core.db`'s schema and in `picket-provider-run`'s file
+/// ([`PENDING_TABLES`]).
+macro_rules! pending_tables_sql {
+    () => {
+        "CREATE TABLE feed_provider_sqs_messages (
+    provider_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    queue_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    body TEXT NOT NULL,
+    sent_at TEXT,
+    message_group_id TEXT,
+    received_at TEXT NOT NULL,
+    byte_len INTEGER NOT NULL,
+    PRIMARY KEY (provider_id, seq),
+    UNIQUE (provider_id, queue_id, message_id)
+) STRICT;
+CREATE INDEX feed_provider_sqs_messages_queue
+    ON feed_provider_sqs_messages(queue_id);
+CREATE TABLE feed_provider_sqs_message_attributes (
+    provider_id TEXT NOT NULL,
+    message_seq INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    data_type TEXT NOT NULL,
+    string_value TEXT,
+    binary_value BLOB,
+    PRIMARY KEY (provider_id, message_seq, name)
+) STRICT;
+"
+    };
+}
+pub(crate) use pending_tables_sql;
+
+/// The pending SQS payload tables, for `picket-provider-run`'s own file.
+pub const PENDING_TABLES: &str = pending_tables_sql!();
+
+/// Maximum pending SQS messages persisted per provider for modules opting into
+/// `DownloadModule::receives_sqs_messages()`.
+pub const MAX_PENDING_MESSAGES: usize = 64;
+/// Maximum total pending SQS payload bytes persisted per provider (holds a full 10 × 1 MiB batch
+/// losslessly while bounding SQLite on shared queues).
+pub const MAX_PENDING_BYTES: usize = 16 << 20;
 
 /// The running long-poll tasks, by queue.
 #[derive(Default)]
@@ -457,6 +504,7 @@ struct Subscriber {
     trigger: Trigger,
     creation_gen: Option<i64>,
     trigger_gen: i64,
+    receives_messages: bool,
     /// Its `match` (empty: every message); none when a condition can't be parsed (validation
     /// refuses that), which matches nothing.
     conditions: Option<Vec<Condition>>,
@@ -478,16 +526,22 @@ impl Subscriber {
 
     /// Whether a message whose body reads as `doc` nudges this subscriber.
     fn wants(&self, doc: &Result<Value, &'static str>) -> bool {
-        match (&self.conditions, doc) {
-            (None, _) => false,
-            (Some(c), Ok(doc)) => c.iter().all(|c| c.holds(doc)),
-            (Some(c), Err(_)) => c.is_empty(),
-        }
+        self.conditions.as_deref().is_some_and(|c| matches(c, doc))
+    }
+}
+
+/// Whether a message body parsed with [`document`] matches `conditions` (empty: every message,
+/// including unreadable ones).
+pub fn matches(conditions: &[Condition], doc: &Result<Value, &'static str>) -> bool {
+    match doc {
+        Ok(doc) => conditions.iter().all(|c| c.holds(doc)),
+        Err(_) => conditions.is_empty(),
     }
 }
 
 /// The queue's enabled subscribers as the runtime holds them now.
 fn subscribers(state: &SharedState, queue: &str) -> Vec<Subscriber> {
+    let reg = state.feeds.registry();
     state
         .feeds
         .with(|i| {
@@ -507,6 +561,7 @@ fn subscribers(state: &SharedState, queue: &str) -> Vec<Subscriber> {
                         trigger: d.trigger.clone(),
                         creation_gen: p.generations.route.creation_gen,
                         trigger_gen: p.generations.trigger,
+                        receives_messages: reg.receives_sqs_messages(&d.module),
                         conditions: conditions.iter().map(condition).collect::<Result<_, _>>().ok(),
                     })
                 })
@@ -520,18 +575,12 @@ fn subscribers(state: &SharedState, queue: &str) -> Vec<Subscriber> {
 /// A message body as the subscribers' conditions read it: its JSON, or an SNS notification's
 /// parsed `Message`; else why it can't be read.
 pub fn document(body: &str) -> Result<Value, &'static str> {
-    let v: Value = serde_json::from_str(body).map_err(|_| "the body isn't JSON")?;
-    if v.get("Type").and_then(Value::as_str) == Some("Notification")
-        && let Some(message) = v.get("Message").and_then(Value::as_str)
-    {
-        return serde_json::from_str(message).map_err(|_| "the SNS notification's Message isn't JSON");
-    }
-    Ok(v)
+    parse_document(body).map_err(SqsBodyError::as_str)
 }
 
 /// An error a reply carries, without anything the queue sent beyond its error type.
 #[derive(Debug, thiserror::Error)]
-enum SqsError {
+pub enum SqsError {
     #[error("{0}")]
     Failed(String),
     #[error("{0}")]
@@ -539,45 +588,132 @@ enum SqsError {
 }
 
 impl SqsError {
-    fn is_route_unavailable(&self) -> bool {
+    pub fn is_route_unavailable(&self) -> bool {
         matches!(self, Self::RouteUnavailable(_))
     }
 }
 
 /// The bounded fields Picket retains from an SDK message.
 #[derive(Clone, Debug)]
-struct MessageIds {
-    id: String,
-    receipt: String,
+pub struct MessageIds {
+    pub id: String,
+    pub receipt: String,
 }
 
-/// A received message: its ids and its body, until it is matched.
-#[derive(Debug)]
-struct Received {
-    ids: MessageIds,
-    body: Option<String>,
+/// A received message: its ids, body, and attributes, until it is matched.
+///
+/// [`fmt::Debug`] omits `body` and attribute values.
+pub struct Received {
+    pub ids: MessageIds,
+    pub body: Option<String>,
+    pub sent_at: Option<Timestamp>,
+    pub message_group_id: Option<String>,
+    pub attributes: BTreeMap<String, SqsAttribute>,
 }
 
-/// A new message as matched: whom it nudges (indexes into the subscribers), and why its body
-/// couldn't be read.
+impl fmt::Debug for Received {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Received")
+            .field("id", &self.ids.id)
+            .field("body_bytes", &self.body.as_deref().map_or(0, str::len))
+            .field("sent_at", &self.sent_at)
+            .field("message_group_id", &self.message_group_id)
+            .field("attributes", &self.attributes.len())
+            .finish()
+    }
+}
+
+/// A deduplicated new message with its raw payload, attributes, and parsed JSON document (or why
+/// it couldn't be read).
+///
+/// [`fmt::Debug`] omits `body` and attribute values.
+pub struct NewMessage {
+    pub id: String,
+    pub body: String,
+    pub sent_at: Option<Timestamp>,
+    pub message_group_id: Option<String>,
+    pub attributes: BTreeMap<String, SqsAttribute>,
+    pub doc: Result<Value, &'static str>,
+}
+
+impl fmt::Debug for NewMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NewMessage")
+            .field("id", &self.id)
+            .field("body_bytes", &self.body.len())
+            .field("sent_at", &self.sent_at)
+            .field("message_group_id", &self.message_group_id)
+            .field("attributes", &self.attributes.len())
+            .finish()
+    }
+}
+
+impl NewMessage {
+    /// Converts this received message into an SDK [`SqsMessage`] stamped with `received_at`.
+    pub fn into_sdk_message(self, received_at: Timestamp) -> SqsMessage {
+        SqsMessage {
+            id: self.id,
+            body: self.body,
+            sent_at: self.sent_at,
+            message_group_id: self.message_group_id,
+            received_at,
+            attributes: self.attributes,
+        }
+    }
+}
+
+/// Splits `messages` into messages not in `seen` (deduplicated within the batch too, each parsed
+/// with [`document`]) and every message's id and receipt handle for deletion.
+pub fn deduplicate_batch(
+    messages: Vec<Received>,
+    seen: &VecDeque<String>,
+) -> (Vec<NewMessage>, Vec<MessageIds>) {
+    let mut ids = Vec::with_capacity(messages.len());
+    let mut fresh = Vec::new();
+    let mut batch_seen: HashSet<String> = HashSet::new();
+    for m in messages {
+        if !seen.contains(&m.ids.id) && batch_seen.insert(m.ids.id.clone()) {
+            let body = m.body.unwrap_or_default();
+            let doc = document(&body);
+            fresh.push(NewMessage {
+                id: m.ids.id.clone(),
+                body,
+                sent_at: m.sent_at,
+                message_group_id: m.message_group_id,
+                attributes: m.attributes,
+                doc,
+            });
+        }
+        ids.push(m.ids);
+    }
+    (fresh, ids)
+}
+
+/// A new message as matched: its payload fields, whom it nudges (indexes into the subscribers),
+/// and why its body couldn't be read.
+#[derive(Clone)]
 struct Matched {
     id: String,
+    body: String,
+    sent_at: Option<Timestamp>,
+    message_group_id: Option<String>,
+    attributes: BTreeMap<String, SqsAttribute>,
     nudges: Vec<usize>,
     unreadable: Option<&'static str>,
 }
 
 /// What one round of deletes left.
 #[derive(Default)]
-struct DeleteRound {
+pub struct DeleteRound {
     /// Messages whose delete is worth retrying with the same receipt handle.
-    retry: Vec<MessageIds>,
+    pub retry: Vec<MessageIds>,
     /// Messages whose delete can't succeed with this receipt handle
     /// (a sender fault or invalid receipt): retried once they come back with a fresh one.
-    stale: Vec<MessageIds>,
+    pub stale: Vec<MessageIds>,
     /// What went wrong, if anything did.
-    error: Option<String>,
-    /// True when a delete attempt was skipped because Core had no usable route.
-    route_unavailable: bool,
+    pub error: Option<String>,
+    /// True when a delete attempt was skipped because no usable route existed.
+    pub route_unavailable: bool,
 }
 
 /// One message whose delete waits for a retry.
@@ -601,10 +737,9 @@ struct Pending {
     next_try: Option<tokio::time::Instant>,
 }
 
-/// What a settled round of deletes means for the delete streak (feed-scheduling.md §7 Errors:
-/// "resolved once both succeed again").
+/// What a settled round of deletes means for the delete streak.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Streak {
+pub enum Streak {
     /// Every delete tried went through and nothing is pending: the streak ends.
     Ended,
     /// An entry failed (one that can't succeed with its receipt handle included).
@@ -705,25 +840,177 @@ impl Pending {
     }
 }
 
-/// Runs a cancellable delete round and records what it means for the delete streak.
-async fn delete_messages(
-    state: &SharedState,
-    owner: &Arc<PollOwner>,
+/// Outcome of recording a poll step in storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepOutcome {
+    /// Persisted cleanly; polling continues (and received messages may now be deleted).
+    Stored,
+    /// Transient storage failure or stale snapshot: leave received messages in SQS and back off.
+    Retry,
+    /// The poller no longer owns this queue: exit returning `true`.
+    Gone,
+}
+
+/// State checked before each receive (pacing and recent message deduplication).
+pub enum PollReady<S> {
+    /// Ready to long-poll with the recent message ids and a caller-owned snapshot.
+    Ready { seen: VecDeque<String>, snapshot: S },
+    /// Every subscriber already has a pending nudge or running check; pause until notified.
+    Paused,
+    /// No enabled subscribers remain: exit returning `true`.
+    Stop,
+}
+
+/// Caller-specific storage and status hooks for [`poll_loop`], shared by Core and the standalone
+/// provider runner.
+#[async_trait::async_trait]
+pub trait PollHooks: Send {
+    type Snapshot: Send;
+
+    /// Checks pacing and loads recent message ids before each receive.
+    async fn prepare(&mut self) -> PollReady<Self::Snapshot>;
+    /// Clears any route-unavailable state after a receive attempt runs.
+    async fn on_route_available(&mut self);
+    /// Records that a receive was deferred because no route was available.
+    async fn on_route_unavailable(&mut self, reason: &str);
+    /// Resolves when routes may have changed, waking a route-unavailable wait early.
+    async fn wait_route_change(&mut self) {
+        std::future::pending().await
+    }
+    /// Records a failed receive attempt.
+    async fn on_receive_failed(&mut self, error: &str) -> StepOutcome;
+    /// Persists any new messages and pending nudges before [`poll_loop`] deletes `messages`.
+    /// Returning [`StepOutcome::Retry`] skips deletion so SQS redelivers after visibility timeout.
+    async fn on_messages(
+        &mut self,
+        messages: Vec<Received>,
+        seen: &VecDeque<String>,
+        snapshot: Self::Snapshot,
+    ) -> (StepOutcome, Vec<MessageIds>);
+    /// Records a delete streak transition.
+    async fn on_delete_streak(&mut self, streak: Streak) -> StepOutcome;
+}
+
+/// Runs a cancellable delete round and reports its streak transition through `hooks`.
+async fn delete_messages<H: PollHooks>(
+    clock: &crate::clock::Clock,
     cancel: &CancellationToken,
     pending: &mut Pending,
     tried: &[MessageIds],
-    client: &aws_sdk_sqs::Client,
-) -> Recorded {
-    let Some(round) = cancel
-        .run_until_cancelled(client::delete_all(client, &owner.queue.queue_url, tried))
-        .await
-    else {
-        return Recorded::Gone;
+    client: &QueueClient,
+    hooks: &mut H,
+) -> StepOutcome {
+    let Some(round) = cancel.run_until_cancelled(client.delete_all(tried)).await else {
+        return StepOutcome::Gone;
     };
-    match pending.settle(tried, &round, state.clock.instant()) {
-        Streak::Ended => record(state, owner, cancel, Event::DeleteDone).await,
-        Streak::Failing(msg) => record(state, owner, cancel, Event::DeleteFailed(&msg)).await,
-        Streak::Unchanged => Recorded::Stored,
+    let streak = pending.settle(tried, &round, clock.instant());
+    hooks.on_delete_streak(streak).await
+}
+
+/// Shared SQS long-poll, pacing, backoff and delete-retry loop used by Core and the standalone
+/// provider runner. Returns `true` when stopped by [`StepOutcome::Gone`] or [`PollReady::Stop`],
+/// and `false` when stopped by `cancel`.
+pub async fn poll_loop<H: PollHooks>(
+    client: &QueueClient,
+    clock: &crate::clock::Clock,
+    cancel: &CancellationToken,
+    checked: &tokio::sync::Notify,
+    hooks: &mut H,
+) -> bool {
+    let mut failures = 0u32;
+    let mut pending = Pending::default();
+    loop {
+        if cancel.is_cancelled() {
+            return false;
+        }
+        // Deletes that failed are retried on their own backoff, without holding up receives (a
+        // message whose delete keeps failing comes back and is ignored by id meanwhile).
+        let tried = pending.due(clock.instant());
+        if !tried.is_empty()
+            && delete_messages(clock, cancel, &mut pending, &tried, client, hooks).await == StepOutcome::Gone
+        {
+            return !cancel.is_cancelled();
+        }
+        // Pacing: no poll while every subscriber has a nudge pending or a check running.
+        // Register the wake notification before `prepare` reads the state so no completion is lost.
+        let wake_checked = checked.notified();
+        tokio::pin!(wake_checked);
+        wake_checked.as_mut().enable();
+        let (seen, snapshot) = match hooks.prepare().await {
+            PollReady::Stop => return true,
+            PollReady::Paused => {
+                let tick = pending.next_try.map_or(PAUSE_TICK, |t| {
+                    t.saturating_duration_since(clock.instant()).min(PAUSE_TICK)
+                });
+                tokio::select! {
+                    () = cancel.cancelled() => return false,
+                    () = &mut wake_checked => {}
+                    () = sleep(clock, cancel, tick.max(Duration::from_millis(50))) => {}
+                }
+                continue;
+            }
+            PollReady::Ready { seen, snapshot } => (seen, snapshot),
+        };
+        let r = tokio::select! {
+            _ = cancel.cancelled() => return false,
+            r = client.receive() => r,
+        };
+        let msgs = match r {
+            Ok(messages) => {
+                hooks.on_route_available().await;
+                messages
+            }
+            Err(e) if e.is_route_unavailable() => {
+                hooks.on_route_unavailable(&e.to_string()).await;
+                tokio::select! {
+                    _ = cancel.cancelled() => return false,
+                    _ = hooks.wait_route_change() => {
+                        pending.next_try = None;
+                    }
+                    _ = sleep(clock, cancel, Duration::from_secs(30)) => {}
+                }
+                continue;
+            }
+            Err(e) => {
+                hooks.on_route_available().await;
+                failures = failures.saturating_add(1);
+                if hooks.on_receive_failed(&e.to_string()).await == StepOutcome::Gone {
+                    return !cancel.is_cancelled();
+                }
+                sleep_receive_backoff(clock, cancel, backoff(failures)).await;
+                continue;
+            }
+        };
+        let (outcome, msgs) = hooks.on_messages(msgs, &seen, snapshot).await;
+        match outcome {
+            StepOutcome::Gone => return !cancel.is_cancelled(),
+            StepOutcome::Retry => {
+                // Leave the messages in SQS so they can return after their visibility timeout.
+                failures = failures.saturating_add(1);
+                sleep_receive_backoff(clock, cancel, backoff(failures)).await;
+                continue;
+            }
+            StepOutcome::Stored => failures = 0,
+        }
+        // A message whose delete is pending takes its fresh receipt handle and waits for
+        // the pending backoff; the others are deleted now.
+        let fresh: Vec<MessageIds> = msgs.iter().filter(|m| !pending.refresh(m)).cloned().collect();
+        if !fresh.is_empty() {
+            if delete_messages(clock, cancel, &mut pending, &fresh, client, hooks).await == StepOutcome::Gone
+            {
+                return !cancel.is_cancelled();
+            }
+        } else if !msgs.is_empty() {
+            // The queue handed back only messages whose delete is pending (a visibility
+            // timeout shorter than the backoff): the next receive waits for their retry,
+            // at most a long poll's time, so receives and DB writes don't spin.
+            let wait = pending
+                .next_try
+                .map_or(Duration::ZERO, |t| t.saturating_duration_since(clock.instant()))
+                .min(Duration::from_secs(u64::from(WAIT_SECONDS)));
+            let deadline = clock.instant() + wait;
+            sleep_until(clock, cancel, deadline).await;
+        }
     }
 }
 
@@ -799,7 +1086,7 @@ async fn record_nudges(
     // What the transaction needs of the event, owned.
     enum Step {
         Start,
-        Receive(Vec<(String, Vec<usize>, Option<&'static str>)>, Vec<Subscriber>),
+        Receive(Vec<Matched>, Vec<Subscriber>),
         ReceiveFailed(String),
         DeleteDone,
         DeleteFailed(String),
@@ -810,13 +1097,7 @@ async fn record_nudges(
         Event::Received {
             messages,
             subscribers,
-        } => Step::Receive(
-            messages
-                .iter()
-                .map(|m| (m.id.clone(), m.nudges.clone(), m.unreadable))
-                .collect(),
-            subscribers.to_vec(),
-        ),
+        } => Step::Receive(messages.to_vec(), subscribers.to_vec()),
         Event::ReceiveFailed(e) => Step::ReceiveFailed(e.to_string()),
         Event::DeleteDone => Step::DeleteDone,
         Event::DeleteFailed(e) => Step::DeleteFailed(e.to_string()),
@@ -848,7 +1129,7 @@ async fn record_nudges(
                     if !messages.is_empty() && !subscribers_current(&tx, q, &subscribers)? {
                         return Ok(Err(Recorded::Stale));
                     }
-                    nudged = record_messages(&tx, &mut st, &mut recent, messages, &subscribers, &ts, &nudged_at)?;
+                    nudged = record_messages(&tx, q, &mut st, &mut recent, messages, &subscribers, &ts, &nudged_at)?;
                     None
                 }
                 Step::ReceiveFailed(e) => {
@@ -910,53 +1191,392 @@ async fn record_nudges(
     }
 }
 
-/// Counts newly received messages in the queue's state and records the nudges of the subscribers
-/// they matched; returns those providers. The caller checked the subscribers are still current
-/// ([`subscribers_current`]).
+/// Counts newly received messages in the queue's state, persists matched payloads for opted-in
+/// subscribers, and records the nudges of the subscribers they matched; returns those providers.
+/// The caller checked the subscribers are still current ([`subscribers_current`]).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "atomic receive-recording transaction updating queue state, recent ids, payloads, and nudges"
+)]
 fn record_messages(
     tx: &rusqlite::Transaction<'_>,
+    queue_id: &str,
     st: &mut QueueState,
     recent: &mut VecDeque<String>,
-    messages: Vec<(String, Vec<usize>, Option<&'static str>)>,
+    messages: Vec<Matched>,
     subscribers: &[Subscriber],
     ts: &str,
     nudged_at: &str,
 ) -> anyhow::Result<Vec<String>> {
-    let mut last: HashMap<usize, String> = HashMap::new();
-    for (id, hits, unreadable) in messages {
+    let mut hits_by_sub: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (msg_idx, msg) in messages.iter().enumerate() {
         st.last_message_at = Some(ts.to_owned());
         st.received = st.received.saturating_add(1);
-        if hits.is_empty() {
+        if msg.nudges.is_empty() {
             st.unmatched = st.unmatched.saturating_add(1);
         } else {
             st.matched = st.matched.saturating_add(1);
         }
-        if let Some(why) = unreadable {
+        if let Some(why) = msg.unreadable {
             st.unreadable = st.unreadable.saturating_add(1);
             st.last_unreadable = Some(why.into());
         }
-        for i in hits {
-            last.insert(i, id.clone());
+        for &sub_idx in &msg.nudges {
+            hits_by_sub.entry(sub_idx).or_default().push(msg_idx);
         }
-        recent.push_back(id);
+        recent.push_back(msg.id.clone());
     }
     while recent.len() > RECENT_IDS {
         recent.pop_front();
     }
-    let mut nudged = Vec::with_capacity(last.len());
-    for (i, message) in last {
-        let p = &subscribers[i].provider;
+    let mut nudged = Vec::with_capacity(hits_by_sub.len());
+    for (sub_idx, msg_indices) in hits_by_sub {
+        let sub = &subscribers[sub_idx];
+        let p = &sub.provider;
         super::store::ensure_provider_state(tx, p)?;
-        // The nudge is durable before the batch is deleted (feed-scheduling.md §7).
-        tx.execute(
-            "UPDATE feed_provider_state SET nudged_at = ?2, due_cause = 'sqs',
-                 last_nudge_at = ?2, last_nudge_message = ?3
-             WHERE provider_id = ?1",
-            rusqlite::params![p, nudged_at, message],
-        )?;
+        let last_id = &messages[*msg_indices.last().unwrap_or(&0)].id;
+        if sub.receives_messages {
+            let (seq, overflow_seq): (i64, i64) = tx.query_row(
+                "SELECT nudge_seq, sqs_overflow_seq FROM feed_provider_state WHERE provider_id = ?1",
+                [p],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let batch_msgs: Vec<SqsMessage> = msg_indices
+                .iter()
+                .map(|&idx| {
+                    let m = &messages[idx];
+                    SqsMessage {
+                        id: m.id.clone(),
+                        body: m.body.clone(),
+                        sent_at: m.sent_at,
+                        message_group_id: m.message_group_id.clone(),
+                        received_at: crate::util::parse_ts(nudged_at).unwrap_or(Timestamp::UNIX_EPOCH),
+                        attributes: m.attributes.clone(),
+                    }
+                })
+                .collect();
+            let (seq, overflow_seq) =
+                insert_pending_messages(tx, p, queue_id, &batch_msgs, seq, overflow_seq)?;
+            // The nudge and payloads are durable before the batch is deleted.
+            tx.execute(
+                "UPDATE feed_provider_state
+                 SET nudged_at = ?2, due_cause = 'sqs', last_nudge_at = ?2,
+                     last_nudge_message = ?3, nudge_seq = ?4, sqs_overflow_seq = ?5
+                 WHERE provider_id = ?1",
+                rusqlite::params![p, nudged_at, last_id, seq, overflow_seq],
+            )?;
+        } else {
+            // The nudge is durable before the batch is deleted.
+            tx.execute(
+                "UPDATE feed_provider_state
+                 SET nudged_at = ?2, due_cause = 'sqs', last_nudge_at = ?2,
+                     last_nudge_message = ?3, nudge_seq = nudge_seq + 1
+                 WHERE provider_id = ?1",
+                rusqlite::params![p, nudged_at, last_id],
+            )?;
+        }
         nudged.push(p.clone());
     }
     Ok(nudged)
+}
+
+/// Persists matched SQS messages and their attributes into `feed_provider_sqs_messages` /
+/// `feed_provider_sqs_message_attributes` within `tx`, bounded by [`MAX_PENDING_MESSAGES`] and
+/// [`MAX_PENDING_BYTES`]. Returns the updated `(nudge_seq, sqs_overflow_seq)`. Shared by Core
+/// and `picket-provider-run`.
+pub fn insert_pending_messages(
+    tx: &rusqlite::Transaction<'_>,
+    provider_id: &str,
+    queue_id: &str,
+    messages: &[SqsMessage],
+    mut seq: i64,
+    mut overflow_seq: i64,
+) -> rusqlite::Result<(i64, i64)> {
+    let (mut pending_count, mut pending_bytes): (usize, usize) = tx.query_row(
+        "SELECT count(*), coalesce(sum(byte_len), 0)
+         FROM feed_provider_sqs_messages WHERE provider_id = ?1",
+        [provider_id],
+        |r| {
+            Ok((
+                usize::try_from(r.get::<_, i64>(0)?.max(0)).unwrap_or(usize::MAX),
+                usize::try_from(r.get::<_, i64>(1)?.max(0)).unwrap_or(usize::MAX),
+            ))
+        },
+    )?;
+    for m in messages {
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM feed_provider_sqs_messages
+                WHERE provider_id = ?1 AND queue_id = ?2 AND message_id = ?3
+             )",
+            rusqlite::params![provider_id, queue_id, m.id],
+            |r| r.get(0),
+        )?;
+        if exists {
+            continue;
+        }
+        seq = seq.saturating_add(1);
+        let byte_len = m.byte_len();
+        if overflow_seq == 0
+            && pending_count < MAX_PENDING_MESSAGES
+            && pending_bytes.saturating_add(byte_len) <= MAX_PENDING_BYTES
+        {
+            insert_one_pending_message(tx, provider_id, queue_id, seq, m, byte_len)?;
+            pending_count = pending_count.saturating_add(1);
+            pending_bytes = pending_bytes.saturating_add(byte_len);
+        } else {
+            overflow_seq = seq;
+        }
+    }
+    Ok((seq, overflow_seq))
+}
+
+fn insert_one_pending_message(
+    tx: &rusqlite::Transaction<'_>,
+    provider_id: &str,
+    queue_id: &str,
+    seq: i64,
+    m: &SqsMessage,
+    byte_len: usize,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO feed_provider_sqs_messages(
+             provider_id, seq, queue_id, message_id, body, sent_at,
+             message_group_id, received_at, byte_len
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        rusqlite::params![
+            provider_id,
+            seq,
+            queue_id,
+            m.id,
+            m.body,
+            m.sent_at.as_ref().map(crate::util::ts),
+            m.message_group_id,
+            crate::util::ts(&m.received_at),
+            crate::util::sat_i64(byte_len),
+        ],
+    )?;
+    for (name, attr) in &m.attributes {
+        let (str_val, bin_val) = match &attr.value {
+            SqsAttributeValue::String(s) => (Some(s.as_str()), None),
+            SqsAttributeValue::Binary(b) => (None, Some(b.as_ref())),
+        };
+        tx.execute(
+            "INSERT INTO feed_provider_sqs_message_attributes(
+                 provider_id, message_seq, name, data_type, string_value, binary_value
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![provider_id, seq, name, attr.data_type, str_val, bin_val],
+        )?;
+    }
+    Ok(())
+}
+
+/// Deletes pending SQS message rows and attributes up to `seen_seq` for `provider_id`. Shared by
+/// Core and `picket-provider-run`.
+pub fn consume_pending_rows(
+    tx: &rusqlite::Transaction<'_>,
+    provider_id: &str,
+    seen_seq: i64,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM feed_provider_sqs_message_attributes
+         WHERE provider_id = ?1 AND message_seq <= ?2",
+        rusqlite::params![provider_id, seen_seq],
+    )?;
+    tx.execute(
+        "DELETE FROM feed_provider_sqs_messages
+         WHERE provider_id = ?1 AND seq <= ?2",
+        rusqlite::params![provider_id, seen_seq],
+    )?;
+    Ok(())
+}
+
+/// Deletes all pending SQS message rows and attributes for `provider_id`. Shared by Core and
+/// `picket-provider-run`.
+pub fn delete_pending_rows(tx: &rusqlite::Transaction<'_>, provider_id: &str) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM feed_provider_sqs_message_attributes WHERE provider_id = ?1",
+        [provider_id],
+    )?;
+    tx.execute(
+        "DELETE FROM feed_provider_sqs_messages WHERE provider_id = ?1",
+        [provider_id],
+    )?;
+    Ok(())
+}
+
+/// Drops pending SQS message rows belonging to any queue other than `queue_id` for `provider_id`,
+/// returning whether any rows were removed and whether none remain.
+pub fn delete_other_queue_pending_rows(
+    tx: &rusqlite::Transaction<'_>,
+    provider_id: &str,
+    queue_id: &str,
+) -> rusqlite::Result<(bool, bool)> {
+    let has_other: bool = tx.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM feed_provider_sqs_messages
+            WHERE provider_id = ?1 AND queue_id != ?2
+         )",
+        rusqlite::params![provider_id, queue_id],
+        |r| r.get(0),
+    )?;
+    if !has_other {
+        return Ok((false, false));
+    }
+    tx.execute(
+        "DELETE FROM feed_provider_sqs_message_attributes
+         WHERE provider_id = ?1 AND message_seq IN (
+             SELECT seq FROM feed_provider_sqs_messages
+             WHERE provider_id = ?1 AND queue_id != ?2
+         )",
+        rusqlite::params![provider_id, queue_id],
+    )?;
+    tx.execute(
+        "DELETE FROM feed_provider_sqs_messages
+         WHERE provider_id = ?1 AND queue_id != ?2",
+        rusqlite::params![provider_id, queue_id],
+    )?;
+    let any_left: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM feed_provider_sqs_messages WHERE provider_id = ?1)",
+        [provider_id],
+        |r| r.get(0),
+    )?;
+    Ok((true, !any_left))
+}
+
+/// Loads all pending SQS messages up to `max_seq` for `provider_id`, returning `None` when neither
+/// pending messages nor an overflow marker exist at or before `max_seq`. Shared by Core and
+/// `picket-provider-run`.
+pub fn load_pending_delivery(
+    c: &rusqlite::Connection,
+    provider_id: &str,
+    max_seq: i64,
+    overflow_seq: i64,
+) -> rusqlite::Result<Option<SqsDelivery>> {
+    let truncated = overflow_seq > 0 && overflow_seq <= max_seq;
+    let mut stmt = c.prepare(
+        "SELECT seq, message_id, body, sent_at, message_group_id, received_at
+         FROM feed_provider_sqs_messages
+         WHERE provider_id = ?1 AND seq <= ?2
+         ORDER BY seq ASC",
+    )?;
+    let mut rows: Vec<(i64, SqsMessage)> = stmt
+        .query_map(rusqlite::params![provider_id, max_seq], |r| {
+            let seq: i64 = r.get(0)?;
+            let id: String = r.get(1)?;
+            let body: String = r.get(2)?;
+            let sent_at = r
+                .get::<_, Option<String>>(3)?
+                .as_deref()
+                .and_then(crate::util::parse_ts);
+            let message_group_id: Option<String> = r.get(4)?;
+            let received_at = r
+                .get::<_, String>(5)
+                .ok()
+                .as_deref()
+                .and_then(crate::util::parse_ts)
+                .unwrap_or(Timestamp::UNIX_EPOCH);
+            Ok((
+                seq,
+                SqsMessage {
+                    id,
+                    body,
+                    sent_at,
+                    message_group_id,
+                    received_at,
+                    attributes: BTreeMap::new(),
+                },
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    if rows.is_empty() && !truncated {
+        return Ok(None);
+    }
+    if !rows.is_empty() {
+        let mut by_seq: HashMap<i64, usize> = HashMap::with_capacity(rows.len());
+        for (idx, (seq, _)) in rows.iter().enumerate() {
+            by_seq.insert(*seq, idx);
+        }
+        let mut attr_stmt = c.prepare(
+            "SELECT message_seq, name, data_type, string_value, binary_value
+             FROM feed_provider_sqs_message_attributes
+             WHERE provider_id = ?1 AND message_seq <= ?2
+             ORDER BY message_seq ASC, name ASC",
+        )?;
+        let mut attrs = attr_stmt.query(rusqlite::params![provider_id, max_seq])?;
+        while let Some(r) = attrs.next()? {
+            let seq: i64 = r.get(0)?;
+            let Some(&idx) = by_seq.get(&seq) else {
+                continue;
+            };
+            let name: String = r.get(1)?;
+            let data_type: String = r.get(2)?;
+            let str_val: Option<String> = r.get(3)?;
+            let bin_val: Option<Vec<u8>> = r.get(4)?;
+            let value = if let Some(s) = str_val {
+                SqsAttributeValue::String(s)
+            } else if let Some(b) = bin_val {
+                SqsAttributeValue::Binary(bytes::Bytes::from(b))
+            } else {
+                continue;
+            };
+            rows[idx]
+                .1
+                .attributes
+                .insert(name, SqsAttribute::typed(data_type, value));
+        }
+    }
+    Ok(Some(SqsDelivery {
+        messages: rows.into_iter().map(|(_, m)| m).collect(),
+        truncated,
+    }))
+}
+
+/// Consumes pending SQS messages up to `seen_seq` after a clean check completion, leaving any
+/// messages that arrived during the check (`seq > seen_seq`) intact.
+pub fn consume_pending(
+    tx: &rusqlite::Transaction<'_>,
+    provider_id: &str,
+    seen_seq: i64,
+) -> rusqlite::Result<()> {
+    consume_pending_rows(tx, provider_id, seen_seq)?;
+    tx.execute(
+        "UPDATE feed_provider_state
+         SET sqs_overflow_seq = CASE WHEN sqs_overflow_seq <= ?2 THEN 0 ELSE sqs_overflow_seq END,
+             nudged_at = CASE WHEN nudge_seq <= ?2 THEN NULL ELSE nudged_at END,
+             sqs_failures = 0,
+             sqs_retry_at = NULL
+         WHERE provider_id = ?1",
+        rusqlite::params![provider_id, seen_seq],
+    )?;
+    Ok(())
+}
+
+/// Purges all pending SQS messages and delivery retry state for `provider_id` (on provider
+/// deletion, source change, or trigger/queue retargeting).
+pub fn clear_provider_pending(tx: &rusqlite::Transaction<'_>, provider_id: &str) -> rusqlite::Result<()> {
+    delete_pending_rows(tx, provider_id)?;
+    tx.execute(
+        "UPDATE feed_provider_state
+         SET nudged_at = NULL, sqs_overflow_seq = 0, sqs_failures = 0, sqs_retry_at = NULL
+         WHERE provider_id = ?1",
+        [provider_id],
+    )?;
+    Ok(())
+}
+
+/// Purges all pending SQS messages received from `queue_id` when that queue's URL changes.
+pub fn clear_queue_pending(tx: &rusqlite::Transaction<'_>, queue_id: &str) -> rusqlite::Result<()> {
+    let mut stmt =
+        tx.prepare("SELECT DISTINCT provider_id FROM feed_provider_sqs_messages WHERE queue_id = ?1")?;
+    let providers: Vec<String> = stmt
+        .query_map([queue_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    drop(stmt);
+    for p in providers {
+        clear_provider_pending(tx, &p)?;
+    }
+    Ok(())
 }
 
 /// Whether the stored enabled subscribers of `queue` are still exactly `subscribers`, each as it
@@ -995,25 +1615,27 @@ async fn record_received(
     seen: &VecDeque<String>,
     subscribers: &[Subscriber],
 ) -> (Recorded, Vec<MessageIds>) {
-    let mut ids = Vec::with_capacity(messages.len());
-    let mut matched = Vec::new();
-    let mut new: HashSet<String> = HashSet::new();
-    for m in messages {
-        if !seen.contains(&m.ids.id) && new.insert(m.ids.id.clone()) {
-            let doc = document(m.body.as_deref().unwrap_or_default());
-            matched.push(Matched {
-                id: m.ids.id.clone(),
-                nudges: subscribers
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, s)| s.wants(&doc))
-                    .map(|(i, _)| i)
-                    .collect(),
-                unreadable: doc.err(),
-            });
-        }
-        ids.push(m.ids);
-    }
+    let (fresh, ids) = deduplicate_batch(messages, seen);
+    let matched: Vec<Matched> = fresh
+        .into_iter()
+        .map(|m| {
+            let nudges = subscribers
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.wants(&m.doc))
+                .map(|(i, _)| i)
+                .collect();
+            Matched {
+                id: m.id,
+                body: m.body,
+                sent_at: m.sent_at,
+                message_group_id: m.message_group_id,
+                attributes: m.attributes,
+                nudges,
+                unreadable: m.doc.err(),
+            }
+        })
+        .collect();
     if matched.is_empty() {
         return (record(state, owner, cancel, Event::ReceiveOk).await, ids);
     }
@@ -1085,6 +1707,116 @@ async fn creds(state: &SharedState, q: &SqsQueueDef) -> Result<Credentials, SqsE
     Ok(Credentials::new(id, key, None, None, "picket"))
 }
 
+impl From<Recorded> for StepOutcome {
+    fn from(r: Recorded) -> Self {
+        match r {
+            Recorded::Stored => Self::Stored,
+            Recorded::Failed | Recorded::Stale => Self::Retry,
+            Recorded::Gone => Self::Gone,
+        }
+    }
+}
+
+struct CorePoller {
+    state: SharedState,
+    owner: Arc<PollOwner>,
+    cancel: CancellationToken,
+    route_changes: tokio::sync::watch::Receiver<u64>,
+}
+
+#[async_trait::async_trait]
+impl PollHooks for CorePoller {
+    type Snapshot = Vec<Subscriber>;
+
+    async fn prepare(&mut self) -> PollReady<Self::Snapshot> {
+        let queue = self.owner.id();
+        let subscribers = subscribers(&self.state, queue);
+        if subscribers.is_empty() {
+            // The reload that left it without one stops this task.
+            return PollReady::Stop;
+        }
+        let (seen, nudged) = stored(&self.state, queue, &subscribers).await;
+        if subscribers
+            .iter()
+            .all(|s| nudged.contains(&s.provider) || self.state.feeds.is_checking(&s.provider))
+        {
+            return PollReady::Paused;
+        }
+        PollReady::Ready {
+            seen,
+            snapshot: subscribers,
+        }
+    }
+
+    async fn on_route_available(&mut self) {
+        self.state
+            .feeds
+            .sqs
+            .set_skipped_reason(self.owner.id(), None)
+            .await;
+    }
+
+    async fn on_route_unavailable(&mut self, reason: &str) {
+        let queue = self.owner.id();
+        let prev = self.state.feeds.sqs.skipped_reason(queue).await;
+        if prev.as_deref() != Some(reason) {
+            tracing::info!(queue = %queue, reason = %reason, "SQS poll skipped: route unavailable");
+        }
+        self.state
+            .feeds
+            .sqs
+            .set_skipped_reason(queue, Some(reason.to_owned()))
+            .await;
+    }
+
+    async fn wait_route_change(&mut self) {
+        if self.route_changes.changed().await.is_err() {
+            std::future::pending().await
+        }
+    }
+
+    async fn on_receive_failed(&mut self, error: &str) -> StepOutcome {
+        record(
+            &self.state,
+            &self.owner,
+            &self.cancel,
+            Event::ReceiveFailed(error),
+        )
+        .await
+        .into()
+    }
+
+    async fn on_messages(
+        &mut self,
+        messages: Vec<Received>,
+        seen: &VecDeque<String>,
+        subscribers: Self::Snapshot,
+    ) -> (StepOutcome, Vec<MessageIds>) {
+        let (outcome, ids) = record_received(
+            &self.state,
+            &self.owner,
+            &self.cancel,
+            messages,
+            seen,
+            &subscribers,
+        )
+        .await;
+        (outcome.into(), ids)
+    }
+
+    async fn on_delete_streak(&mut self, streak: Streak) -> StepOutcome {
+        match streak {
+            Streak::Ended => record(&self.state, &self.owner, &self.cancel, Event::DeleteDone)
+                .await
+                .into(),
+            Streak::Failing(msg) => record(&self.state, &self.owner, &self.cancel, Event::DeleteFailed(&msg))
+                .await
+                .into(),
+            Streak::Unchanged => StepOutcome::Stored,
+        }
+    }
+}
+
 /// One queue's long-poll loop, until it is stopped (`cancel`) or the stored queue is no longer
 /// this one (then `true`: [`sync`] starts it again once it is wanted).
 async fn poll(state: SharedState, owner: Arc<PollOwner>, cancel: CancellationToken) -> bool {
@@ -1092,7 +1824,7 @@ async fn poll(state: SharedState, owner: Arc<PollOwner>, cancel: CancellationTok
     let Some((region, _, _)) = crate::config::validate::parse_queue_url(&owner.queue.queue_url) else {
         return false;
     };
-    let Some(client) = client::client(&state, Arc::clone(&owner), region) else {
+    let Some(client) = QueueClient::for_core(&state, Arc::clone(&owner), region) else {
         return false;
     };
     // Nothing is taken from the queue while a recovered instance's first start is unconfirmed:
@@ -1102,134 +1834,35 @@ async fn poll(state: SharedState, owner: Arc<PollOwner>, cancel: CancellationTok
         () = state.recovery.wait_confirmed() => {}
         () = cancel.cancelled() => return false,
     }
-    let mut failures = 0u32;
-    let mut pending = Pending::default();
-    let mut route_changes = state.routes.subscribe();
+    let route_changes = state.routes.subscribe();
     tracing::info!(queue = %queue, "SQS queue polling");
     if record(&state, &owner, &cancel, Event::Start).await == Recorded::Gone {
         return true;
     }
-    loop {
-        if cancel.is_cancelled() {
-            return false;
-        }
-        // Deletes that failed are retried on their own backoff, without holding up receives (a
-        // message whose delete keeps failing comes back and is ignored by id meanwhile).
-        let tried = pending.due(state.clock.instant());
-        if !tried.is_empty()
-            && delete_messages(&state, &owner, &cancel, &mut pending, &tried, &client).await == Recorded::Gone
-        {
-            return true;
-        }
-        // Pacing: no poll while every subscriber has a nudge pending or a check running
-        // (feed-scheduling.md §7).
-        let checked = state.feeds.checked.notified();
-        tokio::pin!(checked);
-        checked.as_mut().enable();
-        let subscribers = subscribers(&state, queue);
-        if subscribers.is_empty() {
-            // The reload that left it without one stops this task.
-            return true;
-        }
-        let (seen, nudged) = stored(&state, queue, &subscribers).await;
-        if subscribers
-            .iter()
-            .all(|s| nudged.contains(&s.provider) || state.feeds.is_checking(&s.provider))
-        {
-            let tick = pending.next_try.map_or(PAUSE_TICK, |t| {
-                t.saturating_duration_since(state.clock.instant()).min(PAUSE_TICK)
-            });
-            tokio::select! {
-                () = &mut checked => {}
-                () = sleep(&state, &cancel, tick.max(Duration::from_millis(50))) => {}
-            }
-            continue;
-        }
-        let r = tokio::select! {
-            _ = cancel.cancelled() => return false,
-            r = client::receive(&client, &owner.queue.queue_url) => r,
-        };
-        let msgs = match r {
-            Ok(messages) => {
-                state.feeds.sqs.set_skipped_reason(queue, None).await;
-                messages
-            }
-            Err(e) if e.is_route_unavailable() => {
-                let reason = e.to_string();
-                let prev = state.feeds.sqs.skipped_reason(queue).await;
-                if prev.as_deref() != Some(reason.as_str()) {
-                    tracing::info!(queue = %queue, reason = %reason, "SQS poll skipped: route unavailable");
-                }
-                state.feeds.sqs.set_skipped_reason(queue, Some(reason)).await;
-                tokio::select! {
-                    _ = cancel.cancelled() => return false,
-                    _ = route_changes.changed() => {
-                        pending.next_try = None;
-                    }
-                    _ = sleep(&state, &cancel, Duration::from_secs(30)) => {}
-                }
-                continue;
-            }
-            Err(e) => {
-                state.feeds.sqs.set_skipped_reason(queue, None).await;
-                failures += 1;
-                if record(&state, &owner, &cancel, Event::ReceiveFailed(&e.to_string())).await
-                    == Recorded::Gone
-                {
-                    return true;
-                }
-                sleep_receive_backoff(&state, &cancel, backoff(failures)).await;
-                continue;
-            }
-        };
-        let (outcome, msgs) = record_received(&state, &owner, &cancel, msgs, &seen, &subscribers).await;
-        match outcome {
-            Recorded::Gone => return true,
-            Recorded::Failed | Recorded::Stale => {
-                // Leave the messages in SQS so they can return after their visibility timeout.
-                failures += 1;
-                sleep_receive_backoff(&state, &cancel, backoff(failures)).await;
-                continue;
-            }
-            Recorded::Stored => failures = 0,
-        }
-        // A message whose delete is pending takes its fresh receipt handle and waits for
-        // the pending backoff (feed-scheduling.md §7 Errors); the others are deleted now.
-        let fresh: Vec<MessageIds> = msgs.iter().filter(|m| !pending.refresh(m)).cloned().collect();
-        if !fresh.is_empty() {
-            if delete_messages(&state, &owner, &cancel, &mut pending, &fresh, &client).await == Recorded::Gone
-            {
-                return true;
-            }
-        } else if !msgs.is_empty() {
-            // The queue handed back only messages whose delete is pending (a visibility
-            // timeout shorter than the backoff): the next receive waits for their retry,
-            // at most a long poll's time, so a receive and a core.db write don't loop.
-            let wait = pending
-                .next_try
-                .map_or(Duration::ZERO, |t| {
-                    t.saturating_duration_since(state.clock.instant())
-                })
-                .min(Duration::from_secs(u64::from(WAIT_SECONDS)));
-            let deadline = state.clock.instant() + wait;
-            sleep_until(&state, &cancel, deadline).await;
-        }
-    }
+    let mut hooks = CorePoller {
+        state: state.clone(),
+        owner,
+        cancel: cancel.clone(),
+        route_changes,
+    };
+    poll_loop(&client, &state.clock, &cancel, &state.feeds.checked, &mut hooks).await
 }
 
-async fn sleep(state: &SharedState, cancel: &CancellationToken, d: Duration) {
-    sleep_until(state, cancel, state.clock.instant() + d).await;
+async fn sleep(clock: &crate::clock::Clock, cancel: &CancellationToken, d: Duration) {
+    sleep_until(clock, cancel, clock.instant() + d).await;
 }
 
-async fn sleep_until(state: &SharedState, cancel: &CancellationToken, deadline: tokio::time::Instant) {
-    cancel
-        .run_until_cancelled(state.clock.sleep_until(deadline))
-        .await;
+async fn sleep_until(
+    clock: &crate::clock::Clock,
+    cancel: &CancellationToken,
+    deadline: tokio::time::Instant,
+) {
+    cancel.run_until_cancelled(clock.sleep_until(deadline)).await;
 }
 
-async fn sleep_receive_backoff(state: &SharedState, cancel: &CancellationToken, d: Duration) {
-    let deadline = state.clock.instant() + d;
-    sleep_until(state, cancel, deadline).await;
+async fn sleep_receive_backoff(clock: &crate::clock::Clock, cancel: &CancellationToken, d: Duration) {
+    let deadline = clock.instant() + d;
+    sleep_until(clock, cancel, deadline).await;
 }
 
 /// A queue deleted, or left without an enabled subscriber: its `sqs_queue_down` resolves (`by`)
@@ -1289,6 +1922,7 @@ mod tests {
             trigger: Trigger::default(),
             creation_gen: None,
             trigger_gen: 0,
+            receives_messages: false,
             conditions: conditions.iter().map(condition).collect::<Result<_, _>>().ok(),
         }
     }
