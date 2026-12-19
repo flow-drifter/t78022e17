@@ -3460,3 +3460,394 @@ async fn provider_files_probe_and_atomic_apply_and_format_mismatch() {
         "replacement feed must be created: {v}"
     );
 }
+
+/// Hostname-only MISP events with an untyped inclusion glob resolve cleanly to `plain` via the
+/// module's declared format, retain attribute `first_seen` dates, skip empty/failed probes safely,
+/// reject unsupported explicit formats, and survive reload without format mismatches.
+#[tokio::test(flavor = "multi_thread")]
+async fn misp_untyped_glob_detects_hostname_only_event_retains_first_seen_and_handles_empty_failed_probes() {
+    const MISP_HOST: &str = "misp.example";
+    const HOST_UUID: &str = "11111111-1111-4111-8111-111111111111";
+    const EMPTY_UUID: &str = "22222222-2222-4222-8222-222222222222";
+    const FAIL_UUID: &str = "33333333-3333-4333-8333-333333333333";
+
+    let index = json!([
+        {"id": "1", "uuid": HOST_UUID, "info": "Hostname Only", "timestamp": "1739600000", "published": true},
+        {"id": "2", "uuid": EMPTY_UUID, "info": "Empty Event", "timestamp": "1739600000", "published": true},
+        {"id": "3", "uuid": FAIL_UUID, "info": "Failing Event", "timestamp": "1739600000", "published": true},
+    ])
+    .to_string();
+    let host_event = json!({
+        "Event": {
+            "uuid": HOST_UUID,
+            "timestamp": "1739600000",
+            "Attribute": [
+                {
+                    "type": "hostname",
+                    "to_ids": true,
+                    "value": "c2.host-only.example",
+                    "first_seen": "2025-02-01T10:20:30Z",
+                    "timestamp": "1739000000"
+                },
+                {
+                    "type": "hostname",
+                    "to_ids": true,
+                    "value": "beacon.host-only.example",
+                    "timestamp": "1739500000"
+                }
+            ]
+        }
+    })
+    .to_string();
+    let empty_event = json!({
+        "Event": {
+            "uuid": EMPTY_UUID,
+            "timestamp": "1739600000",
+            "Attribute": [
+                {"type": "sha256", "to_ids": true, "value": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "timestamp": "1739500000"}
+            ]
+        }
+    })
+    .to_string();
+
+    let srv = TestServer::start(&[MISP_HOST], move |s: &Seen| match s.path.as_str() {
+        "/events/index" => Reply::ok(index.clone()).header("content-type", "application/json"),
+        p if p == format!("/events/view/{HOST_UUID}") => {
+            Reply::ok(host_event.clone()).header("content-type", "application/json")
+        }
+        p if p == format!("/events/view/{EMPTY_UUID}") => {
+            Reply::ok(empty_event.clone()).header("content-type", "application/json")
+        }
+        p if p == format!("/events/view/{FAIL_UUID}") => Reply::status(500),
+        _ => Reply::status(404),
+    })
+    .await;
+
+    let c = core_with(Some(&srv), None).await;
+    let (st, v) = post(
+        &c,
+        "/feed-providers",
+        json!({
+            "id": "misp",
+            "name": "MISP",
+            "module": "misp",
+            "config": {"url": format!("https://{MISP_HOST}")},
+            "files": [{"match": "*"}]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+
+    // Initial check probes all matched events; only the hostname-only event resolves to Plain and
+    // creates + ingests a feed, while empty and failed probes are skipped safely.
+    wait_until("hostname-only MISP feed created and ingested", || async {
+        let Some(feed) = c.state.feeds.def("misp-hostname-only") else {
+            return false;
+        };
+        if feed.format != picket_core::config::model::FeedFormat::Plain {
+            return false;
+        }
+        let st = get_json(&c, "/feeds/misp-hostname-only/status").await;
+        st["totals"]["dns"].as_u64() == Some(2)
+            && !c.state.feeds.is_checking("misp")
+            && !c.state.feeds.is_busy("misp-hostname-only")
+    })
+    .await;
+
+    let provider_feeds = c.state.feeds.provider_feeds("misp");
+    assert_eq!(
+        provider_feeds.iter().map(|f| f.id.as_str()).collect::<Vec<_>>(),
+        vec!["misp-hostname-only"],
+        "empty and failing MISP events must not auto-create feeds"
+    );
+
+    // Verify attribute first-seen dates (explicit `first_seen` and fallback attribute `timestamp`)
+    // are retained on the ingested entries.
+    let entries = get_json(&c, "/feeds/misp-hostname-only/entries").await;
+    let items = entries["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{entries}");
+    let entry_by_raw = |raw: &str| {
+        items
+            .iter()
+            .find(|e| e["raw"] == raw)
+            .unwrap_or_else(|| panic!("missing entry {raw}: {entries}"))
+    };
+    let c2_seen = entry_by_raw("c2.host-only.example")["first_seen_at"]
+        .as_str()
+        .unwrap();
+    assert!(
+        c2_seen.starts_with("2025-02-01T10:20:30"),
+        "expected explicit first_seen to be retained: {c2_seen}"
+    );
+    let beacon_expected = jiff::Timestamp::from_second(1_739_500_000).unwrap().to_string();
+    let beacon_seen = entry_by_raw("beacon.host-only.example")["first_seen_at"]
+        .as_str()
+        .unwrap();
+    assert!(
+        beacon_seen.starts_with(beacon_expected.trim_end_matches('Z')),
+        "expected attribute timestamp fallback to be retained: got {beacon_seen}, want prefix {beacon_expected}"
+    );
+
+    // Listing exposes persisted probe/confirmation state for all three events.
+    let listing = get_json(&c, "/feed-providers/misp/listing").await;
+    let row = |name: &str| {
+        listing["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["file"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing listing row {name}: {listing}"))
+    };
+    assert_eq!(row("Hostname Only")["feed"], "misp-hostname-only");
+    assert_eq!(row("Hostname Only")["detect_outcome"], "detected");
+    assert_eq!(row("Hostname Only")["detected_format"], "plain");
+    assert_eq!(row("Hostname Only")["confirmed_format"], "plain");
+    assert!(row("Empty Event")["feed"].is_null());
+    assert_eq!(row("Empty Event")["detect_outcome"], "empty");
+    assert!(row("Empty Event")["detected_format"].is_null());
+    assert!(row("Failing Event")["feed"].is_null());
+    assert_eq!(row("Failing Event")["detect_outcome"], "error");
+    assert!(row("Failing Event")["detected_format"].is_null());
+
+    // Direct probe endpoint narrows hostname-only output to Plain and preserves empty/error safely.
+    let (st, probes) = post(
+        &c,
+        "/feed-providers/misp/files/probe",
+        json!({"files": ["Hostname Only", "Empty Event", "Failing Event"]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{probes}");
+    let probe_of = |name: &str| {
+        probes
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["file"] == name)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(probe_of("Hostname Only")["outcome"], "detected");
+    assert_eq!(probe_of("Hostname Only")["detected_format"], "plain");
+    assert_eq!(probe_of("Hostname Only")["candidates"], json!(["plain"]));
+    assert_eq!(probe_of("Empty Event")["outcome"], "empty");
+    assert!(probe_of("Empty Event")["detected_format"].is_null());
+    assert_eq!(probe_of("Failing Event")["outcome"], "error");
+    assert!(probe_of("Failing Event")["detected_format"].is_null());
+
+    // `files/apply` refuses untyped empty/failed probes and unsupported explicit formats, but
+    // allows explicit `plain` selection.
+    let (st, v) = post(
+        &c,
+        "/feed-providers/misp/files/apply",
+        json!({"add": [{"file": "Empty Event"}]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert_eq!(v["error"]["issues"][0]["code"], "format_required");
+
+    let (st, v) = post(
+        &c,
+        "/feed-providers/misp/files/apply",
+        json!({"add": [{"file": "Failing Event"}]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert_eq!(v["error"]["issues"][0]["code"], "format_required");
+
+    let (st, v) = post(
+        &c,
+        "/feed-providers/misp/files/apply",
+        json!({"add": [{"file": "Empty Event", "format": "adblock"}]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert_eq!(v["error"]["issues"][0]["code"], "format_not_supported");
+
+    let (st, v) = post(
+        &c,
+        "/feed-providers/misp/files/apply",
+        json!({"add": [{"file": "Empty Event", "format": "plain"}]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["added"], json!(["misp-empty-event"]));
+
+    // Restarting Core on the persisted data directory and re-checking preserves state, retains
+    // first-seen dates, does not trigger format_mismatch, and never creates the failing event.
+    c.stop.cancel();
+    let restart_dir = tempfile::tempdir().unwrap();
+    common::snapshot_dir(c.dir.path(), restart_dir.path());
+    let init = c.init.clone();
+    drop(c);
+    let c = common::start_core_in(
+        restart_dir,
+        init,
+        picket_core::run::StartOptions {
+            release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+            feed_http: picket_download::testkit::http_options(&srv),
+            ..Default::default()
+        },
+    )
+    .await;
+    check_provider(&c, "misp").await;
+    settle(&c, "misp").await;
+
+    let mut feed_ids: Vec<String> = c
+        .state
+        .feeds
+        .provider_feeds("misp")
+        .into_iter()
+        .map(|f| f.id)
+        .collect();
+    feed_ids.sort();
+    assert_eq!(feed_ids, vec!["misp-empty-event", "misp-hostname-only"]);
+    let runs_after = get_json(&c, "/feeds/misp-hostname-only/runs?limit=5").await;
+    assert!(
+        runs_after["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["gate"] != "format_mismatch"),
+        "hostname-only MISP feed must stay compatible on reload/recheck: {runs_after}"
+    );
+    let listing_after = get_json(&c, "/feed-providers/misp/listing").await;
+    let row_after = |name: &str| {
+        listing_after["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["file"] == name)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(row_after("Hostname Only")["confirmed_format"], "plain");
+    assert_eq!(row_after("Empty Event")["confirmed_format"], "plain");
+    assert_eq!(row_after("Failing Event")["detect_outcome"], "error");
+    assert!(row_after("Failing Event")["feed"].is_null());
+}
+
+/// Multi-format HTTP sources (both single-file and tar archive) preserve genuine Plain/Adblock
+/// ambiguity on bare hostnames and handle empty or failed probes safely.
+#[tokio::test(flavor = "multi_thread")]
+async fn http_multi_format_sources_preserve_ambiguity_and_handle_empty_and_failed_probes() {
+    use picket_provider_sdk::testkit::tar;
+
+    const HTTP_HOST: &str = "lists.example";
+    let archive = tar(&[
+        (b"bare.txt", 0, b"bare1.example\nbare2.example\n"),
+        (b"hosts.txt", 0, b"0.0.0.0 blocked.example\n"),
+        (b"empty.txt", 0, b"# comment only\n\n"),
+    ]);
+    let srv = TestServer::start(&[HTTP_HOST], move |s: &Seen| match s.path.as_str() {
+        "/bare.txt" => Reply::ok("bare1.example\nbare2.example\n"),
+        "/empty.txt" => Reply::ok("# just a comment\n"),
+        "/fail.txt" => Reply::status(500),
+        "/bundle.tar" => Reply::ok(archive.clone()),
+        _ => Reply::status(404),
+    })
+    .await;
+
+    let c = core_with(Some(&srv), None).await;
+
+    // 1. Single-file HTTP sources: bare hostnames stay ambiguous; empty and 500 stay empty/error.
+    for (id, path) in [
+        ("http-bare", "/bare.txt"),
+        ("http-empty", "/empty.txt"),
+        ("http-fail", "/fail.txt"),
+    ] {
+        let (st, v) = post(
+            &c,
+            "/feed-providers",
+            json!({
+                "id": id,
+                "name": id,
+                "module": "http",
+                "config": {"url": format!("https://{HTTP_HOST}{path}")},
+                "exclude": ["response"]
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{v}");
+    }
+
+    let (st, bare_probe) = post(
+        &c,
+        "/feed-providers/http-bare/files/probe",
+        json!({"files": ["response"]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{bare_probe}");
+    assert_eq!(bare_probe[0]["outcome"], "ambiguous");
+    assert!(bare_probe[0]["detected_format"].is_null());
+    assert_eq!(bare_probe[0]["candidates"], json!(["plain", "adblock"]));
+
+    let (st, empty_probe) = post(
+        &c,
+        "/feed-providers/http-empty/files/probe",
+        json!({"files": ["response"]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{empty_probe}");
+    assert_eq!(empty_probe[0]["outcome"], "empty");
+    assert!(empty_probe[0]["detected_format"].is_null());
+
+    let (st, fail_probe) = post(
+        &c,
+        "/feed-providers/http-fail/files/probe",
+        json!({"files": ["response"]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{fail_probe}");
+    assert_eq!(fail_probe[0]["outcome"], "error");
+    assert!(fail_probe[0]["detected_format"].is_null());
+
+    // 2. Multi-file HTTP tar archive with untyped glob: hosts.txt auto-creates, bare.txt stays
+    //    ambiguous and skipped, empty.txt stays empty and skipped.
+    let (st, v) = post(
+        &c,
+        "/feed-providers",
+        json!({
+            "id": "http-tar",
+            "name": "HTTP Tar",
+            "module": "http",
+            "config": {"url": format!("https://{HTTP_HOST}/bundle.tar"), "archive": "tar"},
+            "files": [{"match": "*.txt"}]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+
+    wait_until("http tar auto-creates only unambiguous hosts feed", || async {
+        c.state.feeds.def("http-tar-hosts").is_some() && !c.state.feeds.is_checking("http-tar")
+    })
+    .await;
+    assert_eq!(
+        c.state
+            .feeds
+            .provider_feeds("http-tar")
+            .iter()
+            .map(|f| f.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["http-tar-hosts"],
+        "ambiguous bare.txt and empty.txt must not auto-create feeds"
+    );
+
+    let (st, v) = post(
+        &c,
+        "/feed-providers/http-tar/files/apply",
+        json!({"add": [{"file": "bare.txt"}]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert_eq!(v["error"]["issues"][0]["code"], "ambiguous_format");
+
+    let (st, v) = post(
+        &c,
+        "/feed-providers/http-tar/files/apply",
+        json!({"add": [{"file": "bare.txt", "format": "plain"}]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["added"], json!(["http-tar-bare"]));
+}

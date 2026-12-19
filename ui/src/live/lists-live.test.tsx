@@ -1405,6 +1405,240 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     expect(optionLabels).toEqual(["Plain domains", "Suricata rules"]);
   });
 
+  it("handles MISP discovery, probe, Plain-only manual format selection, and reload while preserving multi-format HTTP ambiguity (#1091)", async () => {
+    let mispProbed = false;
+    let appliedAdds = false;
+    const providerStatus = (provider: string, name: string, module: string) => ({
+      provider,
+      name,
+      module,
+      enabled: true,
+      checking: false,
+      checks_24h: 1,
+      failures_24h: 0,
+      feeds: [],
+      listing_incomplete: false,
+      skipped: { provider_cap: 0, install_limit: 0, pending: 0 },
+      trigger: "dynamic",
+    });
+    const listingFile = (
+      file: string,
+      overrides: Record<string, unknown> = {},
+    ) => ({
+      file,
+      selected: false,
+      feed: null,
+      no_feed: null,
+      confirmed_format: null,
+      detected_format: null,
+      detect_outcome: null,
+      detect_candidates: [],
+      ...overrides,
+    });
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/download-modules",
+        body: [
+          {
+            id: "http",
+            lists_files: false,
+            formats: ["adblock", "hosts", "plain", "suricata", "misp-warninglist"],
+            default_feed: { format: "adblock" },
+          },
+          {
+            id: "misp",
+            lists_files: true,
+            formats: ["plain"],
+            default_feed: { format: "plain" },
+          },
+        ],
+      },
+      {
+        method: "GET",
+        path: "/feed-providers",
+        body: {
+          items: [
+            {
+              id: "misp-main",
+              name: "MISP Main",
+              module: "misp",
+              enabled: true,
+              trigger: { kind: "dynamic" },
+              files: [{ match: "*" }],
+            },
+            {
+              id: "http-bare",
+              name: "HTTP Bare",
+              module: "http",
+              enabled: true,
+              trigger: { kind: "dynamic" },
+              files: [],
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/feed-provider-status", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/feed-providers/misp-main/status",
+        body: providerStatus("misp-main", "MISP Main", "misp"),
+      },
+      {
+        method: "GET",
+        path: "/feed-providers/http-bare/status",
+        body: providerStatus("http-bare", "HTTP Bare", "http"),
+      },
+      {
+        method: "GET",
+        path: "/feed-providers/misp-main/listing",
+        body: () => ({
+          items: [
+            listingFile("Hostname Only", {
+              selected: true,
+              feed: appliedAdds ? "misp-main-hostname-only" : null,
+              confirmed_format: appliedAdds ? "plain" : null,
+              detected_format: mispProbed ? "plain" : null,
+              detect_outcome: mispProbed ? "detected" : null,
+              detect_candidates: mispProbed ? ["plain"] : [],
+            }),
+            listingFile("Second Hostname Event", {
+              detected_format: mispProbed ? "plain" : null,
+              detect_outcome: mispProbed ? "detected" : null,
+              detect_candidates: mispProbed ? ["plain"] : [],
+            }),
+            listingFile("Empty Event", {
+              selected: appliedAdds,
+              feed: appliedAdds ? "misp-main-empty-event" : null,
+              confirmed_format: appliedAdds ? "plain" : null,
+              detect_outcome: mispProbed ? "empty" : null,
+            }),
+            listingFile("Failing Event", {
+              detect_outcome: mispProbed ? "error" : null,
+            }),
+          ],
+          prefixes: [],
+          next_cursor: null,
+          listing: { files: 4, complete: true, listed_at: "2026-12-19T05:00:00Z" },
+        }),
+      },
+      {
+        method: "POST",
+        path: "/feed-providers/misp-main/files/probe",
+        body: () => {
+          mispProbed = true;
+          return [
+            { file: "Hostname Only", outcome: "detected", detected_format: "plain", candidates: ["plain"], error: null },
+            { file: "Second Hostname Event", outcome: "detected", detected_format: "plain", candidates: ["plain"], error: null },
+            { file: "Empty Event", outcome: "empty", detected_format: null, candidates: [], error: null },
+            { file: "Failing Event", outcome: "error", detected_format: null, candidates: [], error: "HTTP 500" },
+          ];
+        },
+      },
+      {
+        method: "POST",
+        path: "/feed-providers/misp-main/files/apply",
+        body: () => {
+          appliedAdds = true;
+          return { applied: true };
+        },
+      },
+      {
+        method: "GET",
+        path: "/feed-providers/http-bare/listing",
+        body: {
+          items: [
+            listingFile("response", {
+              detect_outcome: "ambiguous",
+              detect_candidates: ["plain", "adblock"],
+            }),
+          ],
+          prefixes: [],
+          next_cursor: null,
+          listing: null,
+        },
+      },
+      { method: "GET", path: "/feeds", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/bundles",
+        body: {
+          items: [{ id: "block-main", name: "Main block", purpose: "block", feeds: [] }],
+          next_cursor: null,
+        },
+      },
+    ]);
+
+    // 1. MISP discovery, prospective inclusion pattern, and probe.
+    const first = renderLive("/providers/misp-main/files");
+    expect(await screen.findByText("Hostname Only")).toBeInTheDocument();
+    expect(await screen.findByLabelText("Inclusion pattern")).toHaveValue("*");
+
+    fireEvent.click(screen.getByRole("button", { name: /Probe formats/i }));
+    expect(await screen.findAllByText("Plain domains (detected)")).toHaveLength(2);
+    expect(screen.getByText("Empty (manual format required)")).toBeInTheDocument();
+    expect(screen.getByText("Probe error")).toBeInTheDocument();
+
+    // 2. Selecting detected Hostname Only + empty Empty Event requires manual choice only for the
+    //    empty file, and restricts the picker strictly to Plain domains.
+    fireEvent.click(screen.getByLabelText("Select Hostname Only"));
+    fireEvent.click(screen.getByLabelText("Select Empty Event"));
+    fireEvent.click(screen.getByRole("button", { name: /2 selected/i }));
+    expect(screen.queryByRole("combobox", { name: "Format for Hostname Only" })).toBeNull();
+    const emptyPicker = screen.getByRole("combobox", { name: "Format for Empty Event" });
+    expect(screen.getByRole("button", { name: "Apply selection" })).toBeDisabled();
+
+    fireEvent.click(emptyPicker);
+    const mispOptions = (await screen.findAllByRole("option")).map((el) => el.textContent);
+    expect(mispOptions).toEqual(["Plain domains"]);
+    const plainOpt = screen.getByRole("option", { name: "Plain domains" });
+    fireEvent.pointerDown(plainOpt);
+    fireEvent.mouseUp(plainOpt);
+    fireEvent.click(plainOpt);
+
+    fireEvent.click(screen.getByRole("button", { name: "Apply selection" }));
+    await waitFor(() => {
+      const apply = api.calls.find(
+        (c) => c.method === "POST" && c.path === "/feed-providers/misp-main/files/apply",
+      );
+      expect(apply?.body).toEqual({
+        add: [
+          { file: "Hostname Only", format: "plain" },
+          { file: "Empty Event", format: "plain" },
+        ],
+      });
+    });
+    first.unmount();
+
+    // 3. Reloading MISP Files preserves confirmed/detected/error badges and Plain-only restriction.
+    const reloaded = renderLive("/providers/misp-main/files");
+    expect(await screen.findAllByText("Plain domains (confirmed)")).toHaveLength(2);
+    expect(screen.getByText("Plain domains (detected)")).toBeInTheDocument();
+    expect(screen.getByText("Probe error")).toBeInTheDocument();
+    fireEvent.click(screen.getByLabelText("Select Failing Event"));
+    fireEvent.click(screen.getByRole("button", { name: /1 selected/i }));
+    fireEvent.click(screen.getByRole("combobox", { name: "Format for Failing Event" }));
+    const reloadedOptions = (await screen.findAllByRole("option")).map((el) => el.textContent);
+    expect(reloadedOptions).toEqual(["Plain domains"]);
+    reloaded.unmount();
+
+    // 4. Multi-format HTTP source preserves Ambiguous badge and offers all supported formats.
+    renderLive("/providers/http-bare/files");
+    expect(await screen.findByText("Ambiguous (Plain domains / Adblock)")).toBeInTheDocument();
+    fireEvent.click(screen.getByLabelText("Select response"));
+    fireEvent.click(screen.getByRole("button", { name: /1 selected/i }));
+    fireEvent.click(screen.getByRole("combobox", { name: "Format for response" }));
+    const httpOptions = (await screen.findAllByRole("option")).map((el) => el.textContent);
+    expect(httpOptions).toEqual([
+      "Adblock",
+      "Hosts",
+      "Plain domains",
+      "Suricata rules",
+      "MISP warninglist",
+    ]);
+  });
+
   it("renders Explain exception outcomes accurately and surfaces 409 trial revision conflicts (#1002)", async () => {
     mockApi([
       {

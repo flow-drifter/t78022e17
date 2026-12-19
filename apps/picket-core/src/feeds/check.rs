@@ -1608,6 +1608,7 @@ pub async fn probe_files(
         .registry()
         .get(&pdef.module)
         .ok_or_else(|| anyhow!("{:?} is not a download module", pdef.module))?;
+    let supported_formats = module.formats();
     let scope = state.feeds.registry().pause_scope(&pdef.module, &pdef.config);
     if let Some(until) = state.feeds.paused_until(&scope) {
         anyhow::bail!("provider is rate-limited until {}", crate::util::ts(&until));
@@ -1731,7 +1732,8 @@ pub async fn probe_files(
     let mut results = Vec::with_capacity(files.len());
     let mut to_save = Vec::with_capacity(files.len());
     for file in files {
-        let (probe, persist) = classify_probed_file(file, outcomes.remove(file), redact_text).await?;
+        let (probe, persist) =
+            classify_probed_file(file, outcomes.remove(file), supported_formats, redact_text).await?;
         if persist {
             to_save.push(probe.clone());
         }
@@ -1807,15 +1809,22 @@ async fn persist_probe_results(state: &SharedState, batch: ProbePersist) -> Resu
 async fn classify_probed_file(
     file: &str,
     outcome: Option<Result<CheckOutcome, CheckError>>,
+    supported_formats: &'static [crate::config::model::FeedFormat],
     redact_text: impl Fn(&str) -> String,
 ) -> Result<(FileFormatProbe, bool)> {
     match outcome {
         Some(Ok(CheckOutcome::Changed { file: staged, .. })) => {
+            let allowed: Vec<picket_rules::formats::Format> = supported_formats
+                .iter()
+                .copied()
+                .map(super::types::to_rules_format)
+                .collect();
             let det = tokio::task::spawn_blocking(move || -> Result<picket_rules::detect::Detection> {
                 let path = staged.path().to_path_buf();
                 let det = picket_rules::detect::detect_format_reader(|| {
                     std::fs::File::open(&path).map(std::io::BufReader::new)
-                })?;
+                })?
+                .constrain(&allowed);
                 drop(staged);
                 Ok(det)
             })
