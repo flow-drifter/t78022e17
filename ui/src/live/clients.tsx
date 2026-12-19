@@ -649,6 +649,39 @@ function ClientRelatedSection({
   );
 }
 
+function resolveKnownEdge(edge: string | undefined): string | undefined {
+  return edge && edge !== "unknown" ? edge : undefined;
+}
+
+function ClientNotFoundPanel({ loading, dismiss }: Readonly<{ loading: boolean; dismiss: () => void }>) {
+  return (
+    <>
+      <div className="panel-head">
+        <strong>{loading ? "Client details" : "Client not found"}</strong>
+        <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
+          <X />
+        </button>
+      </div>
+      <div className="panel-body">
+        <div className="tab-body">
+          {loading ? (
+            <p>Loading client…</p>
+          ) : (
+            <Note severity="warning" title="Client not found">
+              <p>This client is not present in the current UniFi inventory or recent query logs.</p>
+            </Note>
+          )}
+        </div>
+      </div>
+    </>
+  );
+}
+
+function ClientStateBadge({ client }: Readonly<{ client: UnifiClientView | undefined }>) {
+  if (!client) return <State tone="gray">Observed in logs</State>;
+  return <State tone={client.active ? "green" : "gray"}>{client.active ? "Active" : "Inactive"}</State>;
+}
+
 export function LiveClientInspector({
   clientKey,
   tab,
@@ -669,7 +702,7 @@ export function LiveClientInspector({
   const rangeParams = useMemo(() => metricsRangeParams(range), [range]);
   const keepPrevious = Boolean(range.hours);
   const parsed = decodeClientKey(clientKey);
-  const edgeScope = parsed && parsed.edge !== "unknown" ? parsed.edge : undefined;
+  const edgeScope = resolveKnownEdge(parsed?.edge);
   const clientsQuery = useUnifiClients(edgeScope);
   const seenQuery = useSeenDevicesPages(rangeParams, { limit: 1000, keepPrevious });
   const edgesQuery = useEdges();
@@ -688,7 +721,7 @@ export function LiveClientInspector({
     [clientsQuery.data, seenItems],
   );
   const row = findCombinedClient(rows, clientKey, parsed !== null);
-  const resolvedEdge = edgeScope ?? (row && row.edge !== "unknown" ? row.edge : undefined);
+  const resolvedEdge = edgeScope ?? resolveKnownEdge(row?.edge);
   const writesQuery = useUnifiWrites(resolvedEdge, { enabled: Boolean(resolvedEdge) });
   const profiles = profilesQuery.data ?? [];
   const edgeUnifi = resolvedEdge ? statusQuery.data?.edges.find((e) => e.edge === resolvedEdge) : undefined;
@@ -714,28 +747,7 @@ export function LiveClientInspector({
   );
 
   if (!row) {
-    const loading = clientsQuery.isPending || seenQuery.isPending;
-    return (
-      <>
-        <div className="panel-head">
-          <strong>{loading ? "Client details" : "Client not found"}</strong>
-          <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
-            <X />
-          </button>
-        </div>
-        <div className="panel-body">
-          <div className="tab-body">
-            {loading ? (
-              <p>Loading client…</p>
-            ) : (
-              <Note severity="warning" title="Client not found">
-                <p>This client is not present in the current UniFi inventory or recent query logs.</p>
-              </Note>
-            )}
-          </div>
-        </div>
-      </>
-    );
+    return <ClientNotFoundPanel loading={clientsQuery.isPending || seenQuery.isPending} dismiss={dismiss} />;
   }
 
   const title = escapeControl(row.name);
@@ -745,11 +757,7 @@ export function LiveClientInspector({
   const overview = (
     <>
       <Identity icon={<MonitorSmartphone size={22} />} title={title}>
-        {client ? (
-          <State tone={client.active ? "green" : "gray"}>{client.active ? "Active" : "Inactive"}</State>
-        ) : (
-          <State tone="gray">Observed in logs</State>
-        )}
+        <ClientStateBadge client={client} />
       </Identity>
 
       <ClippedRangeNote range={firstPage?.range} />

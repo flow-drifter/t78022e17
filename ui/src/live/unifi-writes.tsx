@@ -158,7 +158,7 @@ export function checkWriteGuard(opts: {
     return { blocked: true, reason: "Cannot verify controller status right now. Retry before making UniFi changes." };
   }
   const { edgeUnifi } = opts;
-  if (!edgeUnifi || !edgeUnifi.ready) {
+  if (!edgeUnifi?.ready) {
     return { blocked: true, reason: "Changes are off until Picket has a recent complete read of this controller." };
   }
   if (edgeUnifi.controller.generation !== opts.generation) {
