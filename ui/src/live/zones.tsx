@@ -47,16 +47,21 @@ function zoneFallbackOf(zone?: ForwardZoneDef): ZoneFallback {
 }
 
 function normalizeZoneInput(raw: string): string {
-  return raw.trim().replace(/\.+$/, "");
+  const trimmed = raw.trim();
+  let end = trimmed.length;
+  while (end > 0 && trimmed[end - 1] === ".") {
+    end -= 1;
+  }
+  return trimmed.slice(0, end);
 }
 
 function validateZoneName(raw: string): string | null {
   const normalized = normalizeZoneInput(raw);
   if (!normalized) {
-    return "Enter a DNS zone, such as home.arpa or 1.168.192.in-addr.arpa.";
+    return "Enter a DNS zone, such as home.arpa or 2.0.192.in-addr.arpa.";
   }
   if (normalized !== normalized.toLowerCase()) {
-    return "Use lowercase letters, such as home.arpa or 1.168.192.in-addr.arpa.";
+    return "Use lowercase letters, such as home.arpa or 2.0.192.in-addr.arpa.";
   }
   if (normalized.length > 253) {
     return "DNS zone must be at most 253 characters.";
@@ -333,7 +338,7 @@ function ForwardZoneForm({
     }
 
     const body: ForwardZoneDef = {
-      ...(baseZone ?? {}),
+      ...baseZone,
       id: trimmedId,
       zone: normalizedZone,
       group: trimmedGroup,

@@ -492,12 +492,12 @@ function ProfileForwardZonesField({
       ? Array.from(new Set(forwardZones.filter((zid) => !loadedZoneIds.has(zid))))
       : [];
 
-  function toggleZone(zid: string, checked: boolean) {
-    if (checked) {
-      onChange(forwardZones.includes(zid) ? [...forwardZones] : [...forwardZones, zid]);
-    } else {
-      onChange(forwardZones.filter((x) => x !== zid));
-    }
+  function addZone(zid: string) {
+    onChange(forwardZones.includes(zid) ? [...forwardZones] : [...forwardZones, zid]);
+  }
+
+  function removeZone(zid: string) {
+    onChange(forwardZones.filter((x) => x !== zid));
   }
 
   return (
@@ -541,7 +541,7 @@ function ProfileForwardZonesField({
             <input
               type="checkbox"
               checked={checked}
-              onChange={(e) => toggleZone(zid, e.target.checked)}
+              onChange={(e) => (e.target.checked ? addZone(zid) : removeZone(zid))}
             />
             <span>
               {escapeControl(z.zone || zid)}
@@ -552,7 +552,7 @@ function ProfileForwardZonesField({
       })}
       {unavailableSelected.map((zid) => (
         <label key={`missing-${zid}`} className="row">
-          <input type="checkbox" checked onChange={(e) => toggleZone(zid, e.target.checked)} />
+          <input type="checkbox" checked onChange={() => removeZone(zid)} />
           <span>
             {escapeControl(zid)}
             <small> · Unavailable</small>
