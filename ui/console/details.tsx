@@ -191,15 +191,9 @@ function StartTrial({ feed, ctx }: { feed: Feed; ctx: DetailProps }) {
         <span>Profile</span>
         <Choice label="Profile" value={id} options={profileOptions(data)} inherited="Select a profile" unavailable={unavailable} onChange={select} />
       </div>
-      <p>Picket creates a trial bundle for this feed and checks new logged queries. Blocking stays the same.</p>
-      {profile && <TrialLogging p={profile} />}
+      <p>Picket records what this feed would block, even when query logging is off. Blocking stays the same.</p>
     </PanelAction>
   );
-}
-
-function TrialLogging({ p }: { p: Profile }) {
-  if (!p.query_log || p.query_log === "all") return null;
-  return <Note severity="warning">{p.query_log === "none" ? "This profile logs no queries." : "This profile logs only blocked and problem queries."} Set Query log to All queries to see what the trial would block.</Note>;
 }
 
 function TrialSummary({ p, ctx, logs }: { p: Profile; ctx: DetailProps; logs: Log[] }) {
@@ -236,7 +230,6 @@ function TrialSummary({ p, ctx, logs }: { p: Profile; ctx: DetailProps; logs: Lo
         <span>Devices<b>{fmt(clients.size)}</b></span>
         <span>Domains<b>{fmt(domains.size)}</b></span>
       </div>
-      <TrialLogging p={p} />
       <div className="trial-actions" key={id}>
         <a className="text-link" {...ctx.go.link("queries", undefined, "trial:" + p.id + "/" + id)}>
           View matches <ArrowUpRight size={14} />

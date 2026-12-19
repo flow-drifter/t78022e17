@@ -15,6 +15,7 @@ import fixtures from "virtual:review-data";
 import { uniFi, mac, gatewayOf, ids as networkIds } from "../demo/unifi";
 import { creation, demoId, ruleId, catalogPages, specs, initialCatalog, entry, trustStore, type Entry, type Area } from "./catalog";
 import { feedRuns, includesDns, recordManualRun, seed, LISTED, hex, startBuild, type DemoBundle } from "../demo/seed";
+import { demoRetentionH } from "../demo/system";
 import { trialStarted, wouldBlocks } from "../demo/protect";
 import { initInvestigate } from "../demo/investigate";
 import { intents } from "../demo/intents";
@@ -1161,8 +1162,15 @@ export function session() {
         if (!warm.has(key)) row.upstream = { ...row.upstream, cached: false, stale: false };
         warm.add(key);
       }
-      queries.unshift(row);
-      while (Date.parse(queries.at(-1)?.ts ?? "") < timestamp - 3 * day) queries.pop();
+      // Simulate admission after trial matching. A match keeps the same row once,
+      // even if multiple trials or the normal query log also need it.
+      const level = state.profiles.find((p) => p.id === row.profile)?.query_log ?? "all";
+      const problem = ["block", "rewrite", "refused"].includes(row.decision) ||
+        (row.fw as { servfail?: string } | undefined)?.servfail != null || row.cold_unchecked.length > 0 ||
+        lookupsOf(row).some((l) => l.timed_out || l.retry || ["error", "rejected", "timeout"].includes(l.verdict ?? ""));
+      if (row.trials.length || level === "all" || (level === "blocked_and_problems" && problem)) queries.unshift(row);
+      const cutoff = timestamp - demoRetentionH(state) * 3600000;
+      while (Date.parse(queries.at(-1)?.ts ?? "") < cutoff) queries.pop();
       return timestamp + 1;
     },
     evidence(id: string) {

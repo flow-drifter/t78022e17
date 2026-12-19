@@ -1,4 +1,5 @@
 // Offline feed trials use the same profile, bundle and log screens as ordinary trials.
+import { readFile } from "node:fs/promises";
 import assert from "node:assert/strict";
 import { chromium, firefox } from "playwright-core";
 
@@ -26,7 +27,8 @@ try {
     await go("feeds/kids-video");
     await button("Start trial").click();
     await choice("Profile", "Guests");
-    assert.match(await panel.innerText(), /only blocked and problem queries/);
+    assert.match(await panel.innerText(), /even when query logging is off/);
+    assert.equal(await panel.locator(".note").count(), 0);
     await choice("Profile", "Default");
     assert.equal(await panel.locator(".note").count(), 0);
     await button("Start trial", panel).click();
@@ -89,8 +91,44 @@ try {
   await go("profiles/default");
   await stop();
   assert.match(await at(".grid tbody").innerText(), /Video sites/);
+  // Follow replays the same sample requests after each reload. Compare the same
+  // time slice with a restricted profile, then with normal logging turned off.
+  await page.clock.install();
+  for (const off of [false, true]) {
+    await go("bundles");
+    await page.reload();
+    await at(".grid tbody").getByText("Common blocks").waitFor();
+    if (off) {
+      await go("profiles/guests/settings");
+      await choice("Query log", "No queries");
+      await button("Apply Changes").click();
+      await page.getByText("Changes saved", { exact: true }).waitFor();
+    }
+    await go("feeds/kids-social");
+    await button("Start trial").click();
+    await choice("Profile", "Guests");
+    await button("Start trial", panel).click();
+    await summary.waitFor();
+    const follow = async () => {
+      await go("queries");
+      await page.getByRole("switch", { name: "Follow", exact: true }).click();
+      await page.clock.runFor(51000);
+      await page.getByRole("switch", { name: "Follow", exact: true }).click();
+      const file = page.waitForEvent("download");
+      await button("Export matching queries as JSON").click();
+      const report = JSON.parse(await readFile(await (await file).path(), "utf8"));
+      return report.queries.filter((q) => q.profile === "guests" && q.id.startsWith("live-"));
+    };
+    const rows = await follow();
+    assert.ok(rows.some((q) => q.trials.length && q.qname === "photos.example.cloud"));
+    assert.ok(rows.every((q) => q.trials.length || (!off && q.decision !== "allow")));
+    assert.equal(rows.some((q) => q.decision === "block"), !off);
+    await go("profiles/guests");
+    await stop();
+    if (off) assert.deepEqual(await follow(), rows);
+  }
   assert.deepEqual(errors, []);
-  console.log(engine.name(), "Rebuild status, trial creation, cleanup, shared use and both enforcement paths passed");
+  console.log(engine.name(), "Rebuild status, trial creation, cleanup, shared use, enforcement and restricted logging passed");
 } finally {
   await browser.close();
 }

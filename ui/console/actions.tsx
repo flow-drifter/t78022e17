@@ -1162,7 +1162,10 @@ function Membership({
               (b) => eligible.includes(b.id) || trials.includes(b.id),
               trials,
               setTrials,
-              "Count matches without blocking requests. Open the profile overview to review matching queries before enforcing a bundle.",
+              "Record what these bundles would block without changing DNS replies. Trial matches follow short-term retention.",
+            )}
+            {trials.some((id) => !profile.trial_bundles?.includes(id)) && (log || inherited) !== "all" && (
+              <p>Trial matches are recorded even when query logging is off.</p>
             )}
           </Section>
         )
@@ -1288,7 +1291,7 @@ function Membership({
           )}
           <InheritedField
             label="Query log"
-            help="Choose which future requests appear in Queries. Existing records stay until their retention period ends."
+            help="Choose which future requests appear in Queries. Active trials always record matches. Existing records stay until their retention period ends."
             source={view.source("query_log")}
             baseline={inheritedLog}
             reset={log ? () => setLog("") : undefined}
