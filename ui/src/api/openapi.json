@@ -12124,6 +12124,28 @@
           }
         ]
       },
+      "LookupTraceEvent": {
+        "description": "Query records whose background lookup timings changed (coalesced, at most one a second).",
+        "properties": {
+          "records": {
+            "description": "Log detail IDs to refresh, at most 128.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "truncated": {
+            "description": "More records changed than fit in this event.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "records",
+          "truncated"
+        ],
+        "type": "object"
+      },
       "LookupView": {
         "description": "One lookup on the record. Every field is always sent, null where it\nhas no value.",
         "properties": {
@@ -23542,7 +23564,7 @@
         "type": "object"
       },
       "UiEventFrame": {
-        "description": "One UI WebSocket frame (`/api/ui/v1/events`): `{type, data}`. `alert`, `feed_run`, `temp_allow`, `dnssec`, `dnssec_queued` and `lanca_served` are coalesced (at most one per type a second, carrying what changed since the previous one, bounded); `lagged` comes before the socket closes for a client too slow to keep up.",
+        "description": "One UI WebSocket frame (`/api/ui/v1/events`): `{type, data}`. `alert`, `feed_run`, `temp_allow`, `dnssec`, `dnssec_queued`, `lookup_trace` and `lanca_served` are coalesced (at most one per type a second, carrying what changed since the previous one, bounded); `lagged` comes before the socket closes for a client too slow to keep up.",
         "oneOf": [
           {
             "properties": {
@@ -23695,6 +23717,22 @@
               },
               "type": {
                 "const": "lanca_served",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "data"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "data": {
+                "$ref": "#/components/schemas/LookupTraceEvent"
+              },
+              "type": {
+                "const": "lookup_trace",
                 "type": "string"
               }
             },

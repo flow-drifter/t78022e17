@@ -844,6 +844,17 @@ pub struct LancaServedEvent {
     pub reports: u64,
 }
 
+/// Query records whose background lookup timings changed (coalesced, at most one a second).
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+pub struct LookupTraceEvent {
+    /// Log detail IDs to refresh, at most 128.
+    pub records: std::collections::BTreeSet<String>,
+    /// More records changed than fit in this event.
+    pub truncated: bool,
+}
+
+pub(crate) const MAX_TRACE_RECORDS: usize = 128;
+
 /// An `edge_status` event's data: an edge's session or live state changed.
 #[derive(Clone, Debug, serde::Serialize, schemars::JsonSchema)]
 pub struct EdgeStatusEvent {
@@ -979,6 +990,7 @@ pub const FRAME_TYPES: &[(&str, SchemaFn)] = &[
     ("dnssec_queued", schema::<DnssecQueuedEvent>),
     ("lanca", schema::<crate::lanca::rotation::LancaEvent>),
     ("lanca_served", schema::<LancaServedEvent>),
+    ("lookup_trace", schema::<LookupTraceEvent>),
     ("lagged", schema::<LaggedEvent>),
 ];
 
@@ -1000,7 +1012,7 @@ pub fn frame_schema(c: &mut Components) -> serde_json::Value {
         .collect();
     c.define("UiEventFrame", |_| {
         serde_json::json!({
-            "description": "One UI WebSocket frame (`/api/ui/v1/events`): `{type, data}`. `alert`, `feed_run`, `temp_allow`, `dnssec`, `dnssec_queued` and `lanca_served` are coalesced (at most one per type a second, carrying what changed since the previous one, bounded); `lagged` comes before the socket closes for a client too slow to keep up.",
+            "description": "One UI WebSocket frame (`/api/ui/v1/events`): `{type, data}`. `alert`, `feed_run`, `temp_allow`, `dnssec`, `dnssec_queued`, `lookup_trace` and `lanca_served` are coalesced (at most one per type a second, carrying what changed since the previous one, bounded); `lagged` comes before the socket closes for a client too slow to keep up.",
             "oneOf": variants
         })
     })
@@ -1057,6 +1069,7 @@ pub struct Coalesced {
     temp: std::sync::Mutex<Option<TempAllowEvent>>,
     dnssec: std::sync::Mutex<Option<DnssecEvent>>,
     dnssec_queued: std::sync::Mutex<Option<DnssecQueuedEvent>>,
+    lookup_trace: std::sync::Mutex<Option<LookupTraceEvent>>,
     lanca_served: std::sync::Mutex<Option<LancaServedEvent>>,
     /// Held across a whole take-and-send pass ([`Coalesced::send_waiting`]), so the forwarder
     /// and a flush (tests) are ordered, while notes (on the core.db writer) only ever hold a
@@ -1200,6 +1213,24 @@ impl Coalesced {
         self.wake.notify_one();
     }
 
+    pub(crate) fn lookup_trace(&self, records: Vec<String>) {
+        if records.is_empty() {
+            return;
+        }
+        {
+            let mut slot = self.lookup_trace.lock().unwrap_or_else(PoisonError::into_inner);
+            let event = slot.get_or_insert_with(LookupTraceEvent::default);
+            for id in records {
+                if event.records.len() == MAX_TRACE_RECORDS && !event.records.contains(&id) {
+                    event.truncated = true;
+                    break;
+                }
+                event.records.insert(id);
+            }
+        }
+        self.wake.notify_one();
+    }
+
     /// Sends each type's waiting event now, if any, under [`Coalesced::send_order`] (a slot's lock
     /// is held only to take its event, [`send_slot`]). True when one was sent. The forwarder calls
     /// it once per gap.
@@ -1212,6 +1243,7 @@ impl Coalesced {
             send_slot(&self.temp, events, "temp_allow"),
             send_slot(&self.dnssec, events, "dnssec"),
             send_slot(&self.dnssec_queued, events, "dnssec_queued"),
+            send_slot(&self.lookup_trace, events, "lookup_trace"),
             send_slot(&self.lanca_served, events, "lanca_served"),
         ];
         sent.contains(&true)
@@ -1532,6 +1564,24 @@ mod tests {
         c.alert(AlertEventItem::deleted(2, "feed_held".into(), 1));
         c.alert(alert_item(2, Open, 2));
         assert_eq!(c.take().alert.unwrap().alerts, vec![alert_item(2, Open, 2)]);
+    }
+
+    #[test]
+    fn lookup_trace_events_only_truncate_past_the_distinct_record_limit() {
+        let events = crate::state::UiEvents::new();
+        let mut rx = events.subscribe();
+        let c = events.coalesced();
+        c.lookup_trace(vec![]);
+        assert!(!c.send_waiting(&events));
+        for extra in ["0", "new"] {
+            c.lookup_trace((0..MAX_TRACE_RECORDS).map(|i| i.to_string()).collect());
+            c.lookup_trace(vec![extra.to_owned()]);
+            assert!(c.send_waiting(&events));
+            let frame = rx.try_recv().unwrap();
+            assert_eq!(frame.kind, "lookup_trace");
+            assert_eq!(frame.data["records"].as_array().unwrap().len(), MAX_TRACE_RECORDS);
+            assert_eq!(frame.data["truncated"], extra == "new");
+        }
     }
 
     /// api.md §7: a flush sends every type's waiting event at once, in the order the forwarder
