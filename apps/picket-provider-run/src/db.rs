@@ -35,6 +35,8 @@ CREATE TABLE provider (
     state TEXT,
     last_ok_at TEXT,
     last_check_at TEXT,
+    cooldown_until TEXT,
+    failures INTEGER NOT NULL DEFAULT 0,
     nudged_at TEXT,
     nudge_seq INTEGER NOT NULL DEFAULT 0
 );
@@ -137,7 +139,8 @@ pub fn bind_provider(tx: &Transaction<'_>, module: &str, location: &str) -> Resu
         Some((_, l)) if l != location => {
             tx.execute(
                 "UPDATE provider
-                 SET location = ?1, state = NULL, last_ok_at = NULL, last_check_at = NULL, nudged_at = NULL
+                 SET location = ?1, state = NULL, last_ok_at = NULL, last_check_at = NULL,
+                     cooldown_until = NULL, failures = 0, nudged_at = NULL
                  WHERE id = 1",
                 [location],
             )?;
@@ -176,14 +179,29 @@ pub fn provider_state(c: &Connection) -> Result<ProviderState> {
     })
 }
 
-/// The provider's last check time and pending SQS trigger time, for scheduling the next check.
-pub fn schedule_state(c: &Connection) -> Result<(Option<Timestamp>, Option<Timestamp>)> {
-    let (last_check, nudged): (Option<String>, Option<String>) = c.query_row(
-        "SELECT last_check_at, nudged_at FROM provider WHERE id = 1",
+/// Durable scheduling state stored on the singleton `provider` row.
+pub struct ScheduleState {
+    pub last_check_at: Option<Timestamp>,
+    pub nudged_at: Option<Timestamp>,
+    pub cooldown_until: Option<Timestamp>,
+    pub failures: u32,
+}
+
+/// The provider's last check time, pending SQS trigger, active cooldown, and consecutive failure
+/// count, for scheduling the next check across restarts.
+pub fn schedule_state(c: &Connection) -> Result<ScheduleState> {
+    let (last_check, nudged, cooldown, failures): (Option<String>, Option<String>, Option<String>, i64) = c
+        .query_row(
+        "SELECT last_check_at, nudged_at, cooldown_until, failures FROM provider WHERE id = 1",
         [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
-    Ok((read_ts(last_check)?, read_ts(nudged)?))
+    Ok(ScheduleState {
+        last_check_at: read_ts(last_check)?,
+        nudged_at: read_ts(nudged)?,
+        cooldown_until: read_ts(cooldown)?,
+        failures: u32::try_from(failures.max(0)).unwrap_or(u32::MAX),
+    })
 }
 
 pub fn set_provider(tx: &Transaction<'_>, state: &Value, ok_at: Timestamp) -> Result<()> {
@@ -194,21 +212,32 @@ pub fn set_provider(tx: &Transaction<'_>, state: &Value, ok_at: Timestamp) -> Re
     Ok(())
 }
 
-/// Records that a check starting at `started` finished. When `clear_nudge` is true, clears any
-/// pending SQS nudge that had already been recorded when the check began (`seen_nudge_seq`); a
-/// nudge that arrived while the check ran bumped `nudge_seq` and stays pending.
+/// Records that a check starting at `started` finished, persisting its cooldown and failure
+/// streak. When `clear_nudge` is true, clears any pending SQS nudge that had already been
+/// recorded when the check began (`seen_nudge_seq`); a nudge that arrived while the check ran
+/// bumped `nudge_seq` and stays pending.
 pub fn finish_check(
     tx: &Transaction<'_>,
     started: Timestamp,
     seen_nudge_seq: i64,
     clear_nudge: bool,
+    failed: bool,
+    cooldown_until: Option<Timestamp>,
 ) -> Result<()> {
     tx.execute(
         "UPDATE provider
          SET last_check_at = ?1,
+             cooldown_until = ?5,
+             failures = CASE WHEN ?4 THEN min(failures + 1, 1000) ELSE 0 END,
              nudged_at = CASE WHEN ?3 AND nudge_seq = ?2 THEN NULL ELSE nudged_at END
          WHERE id = 1",
-        params![ts(started), seen_nudge_seq, clear_nudge],
+        params![
+            ts(started),
+            seen_nudge_seq,
+            clear_nudge,
+            failed,
+            cooldown_until.map(ts)
+        ],
     )?;
     Ok(())
 }

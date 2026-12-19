@@ -141,8 +141,9 @@ Example `cfg.json` with an SQS trigger:
 [`packaging/docker/provider-run/compose.sqs-example.yml`](../../packaging/docker/provider-run/compose.sqs-example.yml) runs `collect` against a dedicated SQS test queue with Docker secrets for the AWS credentials:
 
 ```sh
-# Put cfg.json, aws_access_key_id.txt and aws_secret_access_key.txt in ./sqs-test
-CONFIG_DIR=./sqs-test MODULE=http \
+# Put cfg.json, aws_access_key_id.txt and aws_secret_access_key.txt in a directory outside
+# this checkout (so credentials never enter the Docker build context) and pass its absolute path:
+CONFIG_DIR="$HOME/picket-sqs-test" MODULE=http \
   docker compose -f packaging/docker/provider-run/compose.sqs-example.yml up --build
 
 # Send a matching test message to trigger a check (subject to min_interval):
@@ -151,7 +152,7 @@ aws sqs send-message \
   --message-body '{"list":"domains"}'
 ```
 
-`check` ignores the `sqs` block, so you can keep one `cfg.json` and still run one-off checks without AWS credentials set.
+`check` does not poll SQS or resolve `sqs` secrets, so you can keep one `cfg.json` and still run one-off checks without AWS credentials set.
 
 ## Proxies
 
@@ -237,8 +238,8 @@ Times are UTC, `YYYY-MM-DDTHH:MM:SS.ffffffZ`. The file is for one module (anothe
 - `files`: each file's `format`, the module's last run of it (`updated_at`, `version`, `state`),
   so conditional requests carry on after a restart, and `seen_at`, when its current list was last
   confirmed (its lines carry that `last_seen_at`; an import dates history and never changes it).
-- `provider`: the `module`, its `location`, its `state`, `last_ok_at`, `last_check_at`, and any pending SQS trigger (`nudged_at`, `nudge_seq`). When the config points elsewhere (a
-  new location, as core starts a new epoch), the module's state, last check, pending nudge and the files' last runs start
+- `provider`: the `module`, its `location`, its `state`, `last_ok_at`, `last_check_at`, `cooldown_until`, `failures`, and any pending SQS trigger (`nudged_at`, `nudge_seq`). When the config points elsewhere (a
+  new location, as core starts a new epoch), the module's state, last check, cooldown, failure count, pending nudge and the files' last runs start
   afresh; the records stay.
 - `sqs_recent_ids`: the last 1,000 SQS message IDs seen per `queue_url`, used to ignore redeliveries across restarts. Message bodies and receipt handles are never stored.
 
