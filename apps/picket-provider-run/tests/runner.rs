@@ -693,3 +693,158 @@ async fn lookup_and_selftest_run_a_lookup_module() {
     .unwrap_err();
     assert!(err.contains("the self-test failed"), "{err}");
 }
+
+/// Trades the refresh token it keeps (seeded from the secret its config names) at the token
+/// endpoint for the next one, in a `renew` task each check schedules to run at once.
+struct Rotating;
+
+#[async_trait::async_trait]
+impl picket_download::DownloadModule for Rotating {
+    fn id(&self) -> &'static str {
+        "rotating"
+    }
+    fn config_schema(&self) -> schemars::Schema {
+        schemars::schema_for!(Value)
+    }
+    fn location(&self, cfg: &Value) -> String {
+        cfg["url"].as_str().unwrap_or_default().to_owned()
+    }
+    fn fixed_file(&self) -> Option<&'static str> {
+        Some("response")
+    }
+    fn normalize_config(&self, cfg: &Value) -> Result<picket_download::Normalized, String> {
+        Ok(picket_download::Normalized {
+            config: cfg.clone(),
+            notice: None,
+        })
+    }
+    async fn check(
+        &self,
+        ctx: &picket_download::Ctx,
+        cfg: &Value,
+        _: Option<&Value>,
+        feeds: &[picket_download::FileCheck],
+        _: &[String],
+    ) -> Result<picket_download::ProviderCheck, picket_download::CheckError> {
+        use picket_download::store::{Expect, Schedule, StoreError};
+        let fail = |e: StoreError| picket_download::CheckError::Failed(e.into());
+        let store = ctx.store();
+        let seed = cfg["refresh_token"].as_str().unwrap_or_default();
+        match store.put_secret("refresh", seed, Expect::Absent).await {
+            Ok(_) | Err(StoreError::Conflict { .. }) => {}
+            Err(e) => return Err(fail(e)),
+        }
+        store
+            .schedule("renew", Schedule::once(ctx.now))
+            .await
+            .map_err(fail)?;
+        Ok(picket_download::ProviderCheck {
+            state: json!({}),
+            files: feeds
+                .iter()
+                .map(|f| {
+                    let unchanged = picket_download::CheckOutcome::Unchanged {
+                        state: None,
+                        observed: vec![],
+                        bytes: 0,
+                        method: "probe",
+                    };
+                    (f.file.clone(), Ok(unchanged))
+                })
+                .collect(),
+            listing: None,
+        })
+    }
+    async fn maintain(&self, ctx: &picket_download::Ctx, cfg: &Value, task: &str) -> anyhow::Result<()> {
+        use picket_download::store::Expect;
+        anyhow::ensure!(task == "renew", "no task {task:?}");
+        let store = ctx.store();
+        let old = store
+            .secret("refresh")
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("no token"))?;
+        let url = picket_download::http::check_url(cfg["url"].as_str().unwrap_or_default())
+            .map_err(anyhow::Error::msg)?;
+        let req =
+            picket_download::Req::get(url).credential("authorization", &format!("Bearer {}", old.value))?;
+        let next = ctx.http.send(req).await?.bytes_limited(1024).await?;
+        let next = String::from_utf8(next.to_vec())?;
+        store
+            .put_secret("refresh", next.trim(), Expect::Version(old.version))
+            .await?;
+        Ok(())
+    }
+}
+
+/// `collect` keeps the provider's own secrets and tasks in its database, sealed with the
+/// `secrets.key` beside it, and runs a task due once its check is done; a second run (a restart)
+/// trades the token the first one saved.
+#[tokio::test]
+async fn collect_runs_maintenance_and_keeps_rotated_secrets_across_restarts() {
+    let issued = Arc::new(Mutex::new(0u32));
+    let n = issued.clone();
+    let srv = TestServer::start(&["auth.example"], move |_| {
+        let mut n = n.lock().unwrap();
+        *n += 1;
+        Reply::ok(format!("rotated-token-{:04}", *n))
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = write_json(
+        dir.path(),
+        "cfg.json",
+        &json!({"config": {"url": "https://auth.example/token", "refresh_token": "${secret:seed}"}}),
+    );
+    let db = dir.path().join("x.sqlite");
+    let mut modules = modules();
+    Arc::make_mut(&mut modules.downloads)
+        .register(Arc::new(Rotating))
+        .unwrap();
+    let env: BTreeMap<String, OsString> =
+        [("PICKET_SECRET_SEED".to_owned(), "administrator-seed".into())].into();
+    let r = Runner::new(modules)
+        .with_http_options(picket_download::testkit::http_options(&srv))
+        .with_env(Arc::new(move |k| env.get(k).cloned()));
+    let args = [
+        "collect",
+        "--module",
+        "rotating",
+        "--config",
+        s(&cfg),
+        "--db",
+        s(&db),
+    ];
+
+    let out = run(&r, &args).await.unwrap();
+    assert!(out.contains("maintenance renew: ok"), "{out}");
+    let bearers = || -> Vec<String> {
+        srv.seen()
+            .iter()
+            .map(|s| s.header("authorization").unwrap_or_default().to_owned())
+            .collect()
+    };
+    assert_eq!(bearers(), ["Bearer administrator-seed"]);
+    assert!(dir.path().join("secrets.key").exists());
+    let c = rusqlite::Connection::open(&db).unwrap();
+    let sealed: Vec<u8> = c
+        .query_row(
+            "SELECT value_enc FROM provider_secrets WHERE name = 'refresh'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!sealed.windows(13).any(|w| w == b"rotated-token"));
+    // The one-time task is done.
+    let tasks: i64 = c
+        .query_row("SELECT count(*) FROM provider_tasks", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(tasks, 0);
+    drop(c);
+
+    let out = run(&r, &args).await.unwrap();
+    assert!(out.contains("maintenance renew: ok"), "{out}");
+    assert_eq!(
+        bearers(),
+        ["Bearer administrator-seed", "Bearer rotated-token-0001"]
+    );
+}

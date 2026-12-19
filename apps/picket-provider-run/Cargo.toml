@@ -42,5 +42,7 @@ picket-provider-sdk = { workspace = true, features = ["testkit"] }
 # an author's runner would
 reference-download = { path = "../../fixtures/provider-workspace/reference-download" }
 reference-lookup = { path = "../../fixtures/provider-workspace/reference-lookup" }
+# a test module's config schema
+schemars.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["net", "io-util"] }

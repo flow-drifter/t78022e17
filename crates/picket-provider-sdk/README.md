@@ -49,6 +49,37 @@ files, and other providers and DNS carry on. This relies on cooperative code: yi
 honour `ctx.cancel`, put deadlines on waits, bound work, and run CPU-bound or blocking work on
 a blocking thread that checks cancellation too.
 
+## Provider secrets and maintenance tasks
+
+A download provider can keep secrets of its own and run tasks between checks, through
+`ctx.store()` (`download::store::Store`), for credentials it renews itself: a long-lived refresh
+token it trades for a short-lived access token before the next check, say, where the upstream
+rotates the refresh token at each use.
+
+- **Secrets.** `secret`, `secret_names`, `put_secret` and `delete_secret` by name (1 to 64
+  characters of `a-z`, `0-9`, `_`, `-`, `.`; at most 64 secrets of 16 KiB each). The host keeps
+  them encrypted at rest, across restarts, apart for each provider (two providers of one module
+  can use the same names) and apart from the administrator's `${secret:…}` secrets, which a
+  module can't overwrite. Each write gets a new version, compared for equality only. Write with
+  `Expect::Version(v)` of the value you read, so a rotation is atomic and a check holding an
+  older token can't overwrite the one a task saved meanwhile (`StoreError::Conflict`);
+  `Expect::Absent` to seed a secret once. The host redacts every value read or written from
+  errors, logs and check records; never put one in a provider's or a file's state.
+- **Tasks.** `schedule(name, Schedule::once(at))` or `Schedule::repeating(at, every)` (at least a
+  minute) creates a task or gives it a new schedule; `cancel` ends it; `tasks` lists them (at most
+  64). When one is due the host calls `DownloadModule::maintain(ctx, cfg, task)` with a check's
+  context: the provider's HTTP client with its proxy and trust store, its config with secrets
+  resolved, and its store. `Ok` ends a one-time task and makes a repeating one due `every` after
+  the run started; `Err` (or a panic, or a stop) runs it again after `store::retry_delay` (a
+  minute, doubling to an hour). A task may reschedule itself while it runs (renew five minutes
+  before the new token expires): its outcome then leaves the new schedule alone. A task runs
+  between checks, possibly beside one, and changes neither the feeds' history nor when checks
+  run.
+- **Lifecycle.** The host cancels a provider's tasks when it is disabled, or its module, config
+  or route changes, and refuses to schedule from a check or task that started before (`StoreError::Gone`):
+  schedule them again from the next check. It removes the provider's secrets when the provider is
+  deleted.
+
 ## Lookup modules
 
 Implement `lookup::LookupModule`. A lookup gets a `lookup::LookupCtx`: an HTTP client (no
@@ -63,7 +94,10 @@ The `testkit` feature has a scripted HTTPS server with request capture
 (`testkit::TestServer`) and a download client that reaches it under real host names and follows
 redirects as the host's client does (`TestServer::client`), a temporary staging directory
 (`testkit::Staging`), a manual clock (`testkit::ManualClock`), and lookup HTTP and DNS server
-clients answering from a closure (`testkit::MockHttp`, `testkit::MockDns`).
+clients answering from a closure (`testkit::MockHttp`, `testkit::MockDns`), and the providers'
+own secrets and tasks as the host keeps them (`testkit::MemoryStore`: give a context
+`store.provider(id)`, and run due tasks with `store.run_due(&module, &ctx, &cfg, now)`; it outlives
+the module and its contexts, so a test of a restart builds new ones on the same store).
 
 ```rust
 use picket_provider_sdk::download::{CheckOutcome, Ctx, DownloadModule, FileCheck};

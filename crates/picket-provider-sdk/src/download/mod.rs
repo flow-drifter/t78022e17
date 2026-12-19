@@ -1,12 +1,14 @@
-//! Download modules (providers.md §2): the trait and the types of its signatures, the check
+//! Download modules: the trait and the types of its signatures, the check
 //! context [`Ctx`], the HTTP request and response types its client sends and returns
 //! ([`http`]), and the helpers the built-in modules share: conditional requests ([`http`]),
-//! dates a source reports ([`dates`]) and the globs of a provider's `files` ([`glob`]).
+//! dates a source reports ([`dates`]) and the globs of a provider's `files` ([`glob`]). A
+//! provider's own secrets and maintenance tasks are in [`store`].
 
 pub mod ctx;
 pub mod dates;
 pub mod glob;
 pub mod http;
+pub mod store;
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -216,6 +218,19 @@ pub trait DownloadModule: Send + Sync {
     /// (feed-scheduling.md §6).
     async fn history(&self, _ctx: &Ctx, _cfg: &Value, _file: &str) -> anyhow::Result<Vec<ChangeTime>> {
         Ok(vec![])
+    }
+    /// Runs the provider's maintenance task `task`, one a check or an earlier task scheduled
+    /// through [`Ctx::store`] (renewing an access token before the next check, say). The context
+    /// and config are a check's: the provider's HTTP client, proxy and trust store, its config
+    /// with secrets resolved, and the store. A task runs between checks and changes neither the
+    /// feeds' history nor when checks run; it may run while a check of the provider does, so
+    /// write secrets with [`store::Expect::Version`].
+    ///
+    /// `Ok`: a one-time task is done, a repeating one runs again `every` after this run started.
+    /// `Err`: the task runs again after [`store::retry_delay`]. Either way a schedule the task gave
+    /// itself while it ran is kept. The error is logged with secret values redacted.
+    async fn maintain(&self, _ctx: &Ctx, _cfg: &Value, task: &str) -> anyhow::Result<()> {
+        Err(anyhow::anyhow!("this module has no maintenance task {task:?}"))
     }
 
     // Core's additions (default methods):

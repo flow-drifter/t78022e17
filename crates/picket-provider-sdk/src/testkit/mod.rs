@@ -7,6 +7,8 @@
 //! - [`ManualClock`]: a wall clock a test sets by hand.
 //! - [`MockHttp`] and [`MockDns`]: lookup HTTP and DNS server clients answering from a closure
 //!   and recording what they were sent.
+//! - [`MemoryStore`]: the providers' own secrets and maintenance tasks, kept as the host keeps
+//!   them, and [`MemoryStore::run_due`] to run due tasks as the host does.
 //!
 //! None of them has a proxy: the host applies a provider's proxy in its own clients, which the
 //! module never sees.
@@ -16,6 +18,7 @@
 mod client;
 mod lookup;
 mod server;
+mod store;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -28,6 +31,7 @@ pub use client::TestClient;
 pub use lookup::{MockDns, MockHttp, connections};
 pub use server::{Reply, ReplyBody, Seen, TestServer, tar, tls_server};
 use std::sync::PoisonError;
+pub use store::MemoryStore;
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)

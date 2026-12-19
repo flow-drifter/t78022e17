@@ -8,6 +8,8 @@
 //!   list was last confirmed (`seen_at`: its lines carry that `last_seen_at`).
 //! - `runs`: one row per file per check.
 //! - `records`: one row per distinct line per file.
+//! - `provider_secrets`, `provider_tasks`: the provider's own secrets and maintenance tasks, as
+//!   core keeps them (`crate::store`).
 
 use std::io::BufRead;
 use std::path::Path;
@@ -19,9 +21,9 @@ use picket_provider_sdk::time::{format_micros, parse};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::Value;
 
-/// `PRAGMA user_version` of the schema below. Picket is pre-release: a file of another version
-/// is refused, not upgraded.
-const SCHEMA_VERSION: i64 = 1;
+/// `PRAGMA user_version` of the schema below (and core's provider store tables). Picket is
+/// pre-release: a file of another version is refused, not upgraded.
+const SCHEMA_VERSION: i64 = 2;
 
 const SCHEMA: &str = "
 CREATE TABLE provider (
@@ -81,6 +83,7 @@ pub fn open(path: &Path) -> Result<Connection> {
     match version {
         0 => {
             tx.execute_batch(SCHEMA)?;
+            tx.execute_batch(picket_core::feeds::provider_store::TABLES)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         SCHEMA_VERSION => {}
@@ -95,7 +98,8 @@ pub fn open(path: &Path) -> Result<Connection> {
 
 /// Binds the database to `module` at `location`; true when the location moved. A database of
 /// another module is refused; a new location (core's new epoch: the provider's config points at
-/// other files) drops the state and every file's last run, keeping the records.
+/// other files) drops the state, every file's last run and the provider's maintenance tasks,
+/// keeping the records and the provider's secrets.
 pub fn bind_provider(tx: &Transaction<'_>, module: &str, location: &str) -> Result<bool> {
     let row: Option<(String, String)> = tx
         .query_row("SELECT module, location FROM provider WHERE id = 1", [], |r| {
@@ -122,6 +126,9 @@ pub fn bind_provider(tx: &Transaction<'_>, module: &str, location: &str) -> Resu
                 "UPDATE files SET updated_at = NULL, version = NULL, state = NULL",
                 [],
             )?;
+            // The provider's maintenance tasks were for the old location, as core cancels them
+            // when a provider's config changes; its own secrets stay.
+            tx.execute("DELETE FROM provider_tasks", [])?;
             true
         }
         Some(_) => false,

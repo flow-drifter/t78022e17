@@ -10,8 +10,9 @@
 //!   provider with feeds, or a system provider, can't be deleted. An edit of `files` or
 //!   `exclude` that stops selecting feeds is refused unless the save confirms deleting them
 //!   (`delete_unselected`).
-//! - **Storage.** The `feed_providers` row. A delete takes its state and a preset install
-//!   waiting for its feeds.
+//! - **Storage.** The `feed_providers` row. A delete takes its state, a preset install waiting
+//!   for its feeds, and the provider's own secrets and maintenance tasks. A new source or route,
+//!   or disabling it, cancels its maintenance tasks.
 //! - **Sets off** (feeds.md §3 "Editing a feed provider"): a new source, route, listing or
 //!   trigger ([`SetOff`]) for the provider and its feeds; a new model epoch for each feed when
 //!   it points elsewhere. A save creates the feeds its `files` now select, and deletes the ones
@@ -226,6 +227,12 @@ impl Handler for FeedProvider {
                 }
             }
         }
+        // A disabled provider runs no maintenance: its pending tasks go (a source or route change
+        // took them above).
+        tx.execute(
+            "DELETE FROM provider_tasks WHERE provider_id = ?1 AND NOT ?2",
+            params![id, p.enabled],
+        )?;
         let trigger_changed = old.is_some_and(|o| o.trigger != p.trigger);
         if trigger_changed || old.is_some_and(|o| o.enabled != p.enabled) {
             // A poller must lose its receipts even if two edits restore identical settings
@@ -259,8 +266,10 @@ impl Handler for FeedProvider {
     fn delete_rows(tx: &Transaction<'_>, _now: jiff::Timestamp, id: &str) -> Result<()> {
         tx.execute("DELETE FROM feed_providers WHERE id = ?1", [id])?;
         tx.execute("DELETE FROM feed_provider_state WHERE provider_id = ?1", [id])?;
-        // A preset install waiting for the provider's feeds goes with it.
+        // A preset install waiting for the provider's feeds goes with it, and so do the
+        // provider's own secrets and maintenance tasks.
         tx.execute("DELETE FROM preset_pending WHERE provider_id = ?1", [id])?;
+        crate::feeds::provider_store::delete_provider(tx, id)?;
         Ok(())
     }
 
@@ -309,6 +318,9 @@ fn invalidate_provider_source(
     set_off: &mut Vec<SetOff>,
 ) -> Result<()> {
     crate::feeds::store::new_provider_source_gen(tx, id)?;
+    // The provider's maintenance tasks were scheduled for the old source or route; its own
+    // secrets stay (a token rotated upstream can't be had again).
+    crate::feeds::provider_store::delete_tasks(tx, id)?;
     // The check of the old source no longer holds the new one back: a restart before the next
     // check starts the provider as a live edit does (no last check, so no `min_interval` wait).
     tx.execute(

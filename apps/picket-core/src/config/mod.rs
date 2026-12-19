@@ -719,6 +719,11 @@ impl ConfigStore {
             .await
     }
 
+    /// The key `secrets` and `provider_secrets` values are sealed with, when there is one.
+    pub(crate) fn secrets_key(&self) -> Option<Arc<SecretsKey>> {
+        self.secrets_key.clone()
+    }
+
     /// Decrypted secret values for core's own uses (feed checks, lookups on core); never for the
     /// UI. A name without a value now is left out.
     pub async fn secret_values(

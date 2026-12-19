@@ -180,9 +180,11 @@ pub struct Schema {
 /// Version 68: `edge_guard_releases` tracks signed `picket-unifi-guard` binaries bundled for
 /// automated AP guard deployment, and `edge_external_health` stores normalized positive
 /// external health status and versions reported by edges (#991).
+/// Version 69: a feed provider keeps its own secrets (`provider_secrets`) and maintenance tasks
+/// (`provider_tasks`) (#1041).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 68,
+    version: 69,
     sql: CORE_SQL,
 };
 
@@ -577,7 +579,8 @@ pub fn check_core_using(data_dir: &Path, extra: &[std::path::PathBuf]) -> Result
 }
 
 /// `core.db`'s tables and indexes.
-const CORE_SQL: &str = r#"
+const CORE_SQL: &str = concat!(
+    r#"
 -- Configuration ---------------------------------------------------------------------------
 CREATE TABLE settings (
     key TEXT PRIMARY KEY,
@@ -1759,7 +1762,19 @@ CREATE TABLE feed_provider_state (
     -- feed asks and `next_check_at` have not yet been persisted (recovered on startup).
     schedule_dirty INTEGER NOT NULL DEFAULT 0
 ) STRICT;
-CREATE INDEX feed_runs_blob ON feed_runs(blob);
+
+-- What a feed provider keeps for itself (picket_provider_sdk::download::store, #1041), written
+-- only by its module through core's store (feeds::provider_store), never by the API or a
+-- configuration export. provider_secrets: values sealed as `secrets` values are, with the
+-- provider id and the name as associated data; version: a new one at each write, which a write
+-- may expect (compare-and-swap). provider_tasks: next_at, when the task runs next (its retry
+-- once a run has started); every_s, a repeating task's interval; failures, its runs that failed
+-- in a row; rev, a new one at each change, so a run's end leaves a task rescheduled meanwhile
+-- alone. A provider's tasks go when it is disabled, its source or route changes, or it is
+-- deleted; its secrets when it is deleted.
+"#,
+    crate::feeds::provider_store::tables_sql!(),
+    r#"CREATE INDEX feed_runs_blob ON feed_runs(blob);
 
 -- Run ids are never reused, even after a crash (AUTOINCREMENT); a run is open from its setup
 -- until its feed_runs row is final. An open run has published nothing: a run that fails, and
@@ -2608,7 +2623,8 @@ CREATE TABLE alert_device_parents (
     port_name TEXT,
     PRIMARY KEY (alert_id, depth)
 ) STRICT, WITHOUT ROWID;
-"#;
+"#
+);
 
 /// `metrics.db`'s tables and indexes.
 const METRICS_SQL: &str = r#"
@@ -2749,6 +2765,8 @@ mod tests {
         "policy_drops",
         "preset_pending",
         "profiles",
+        "provider_secrets",
+        "provider_tasks",
         "proxies",
         "rate_limit_pauses",
         "retro_progress",

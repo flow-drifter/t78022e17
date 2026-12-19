@@ -19,6 +19,7 @@ mod db;
 mod download;
 mod lines;
 mod lookup;
+mod store;
 
 use std::io::Write;
 use std::path::PathBuf;

@@ -1,7 +1,9 @@
-//! What a download module gets for one check of a feed provider (providers.md §2 `Ctx`): the
-//! host's HTTP client (with the provider's proxy, trust store and resolver applied), the staging directory with [`Ctx::stage_file`] (streamed, BLAKE3-hashed, bounded
-//! by the decoded size cap), cancellation, the check's time, and [`Ctx::listing_incomplete`],
-//! through which a module reports a listing walk it couldn't finish.
+//! What a download module gets for one check of a feed provider, or one of its maintenance
+//! tasks: the host's HTTP client (with the provider's proxy, trust store and resolver applied),
+//! the staging directory with [`Ctx::stage_file`] (streamed, BLAKE3-hashed, bounded by the
+//! decoded size cap), cancellation, the check's time, the provider's own secrets and tasks
+//! ([`Ctx::store`]), and [`Ctx::listing_incomplete`], through which a module reports a listing
+//! walk it couldn't finish.
 //!
 //! A [`StagedFile`] is either a temporary file in `staging/` (deleted when dropped unless core
 //! adopts it into the blob store) or a blob already in the store (a manual feed's saved file).
@@ -15,6 +17,7 @@ use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
 use super::http::{HttpClient, HttpError, Resp};
+use super::store::{NoStore, Store};
 
 /// A blob in the store, with what `manual_files` records for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,6 +58,8 @@ pub struct Ctx {
     gate: Option<CooldownGate>,
     /// A server cooldown a module met in this check ([`Ctx::note_cooldown`]).
     cooldown: std::sync::Mutex<Option<Timestamp>>,
+    /// The provider's own secrets and tasks ([`Ctx::store`]).
+    store: Arc<dyn Store>,
 }
 
 /// Core's side of a check's server cooldowns (providers.md §2): the provider's pause scope as
@@ -97,7 +102,20 @@ impl Ctx {
             incomplete: std::sync::Mutex::new(None),
             gate: None,
             cooldown: std::sync::Mutex::new(None),
+            store: Arc::new(NoStore),
         }
+    }
+
+    /// The provider's own secrets and tasks, bound to it by the host ([`super::store`]).
+    pub fn with_store(mut self, store: Arc<dyn Store>) -> Self {
+        self.store = store;
+        self
+    }
+
+    /// The provider's own secrets and maintenance tasks ([`super::store`]). Without one from
+    /// the host, every call fails with [`super::store::StoreError::Unavailable`].
+    pub fn store(&self) -> &dyn Store {
+        self.store.as_ref()
     }
 
     /// Asks `gate` before each request for a pause of the provider's scope that started while
