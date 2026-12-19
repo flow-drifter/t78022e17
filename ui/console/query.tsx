@@ -5,6 +5,7 @@ import { saveFile } from "./recovery";
 import { traceOf } from "../demo/trace";
 import { rowOutcome, words, type Span } from "../src/features/queries/waterfall-outcomes";
 import { ruleSafe, ruleFor, ruleReach, type RuleReach } from "../src/features/bundles/rule";
+import { outcomeName } from "../src/features/check/preview";
 import { ActionHint, PanelAction, QuickActions, UnavailableAction } from "./actions";
 import { Choice, DeviceLabel, FactList, ProfileList, Section, ProfileLabel, decisionTone, withUniqueKeys } from "./shared";
 import type { DetailProps } from "./inventory";
@@ -287,6 +288,57 @@ type ManualFeedChoice = {
   preferred: number;
 };
 
+type ActiveRewrite = {
+  bundleId: string;
+  bundleName: string;
+  index: number;
+  bypassed: Set<string>;
+  feedId?: string;
+  feedName?: string;
+};
+
+export function manualDnsFeedIssue(
+  feed: Pick<DetailProps["data"]["feeds"][number], "name" | "provider" | "format" | "enabled" | "modes">,
+): string | null {
+  if (feed.provider || feed.format !== "adblock") return `${feed.name} is not a manual Adblock feed.`;
+  if (feed.enabled === false) return `${feed.name} is disabled. Enable it before adding this rule.`;
+  if (feed.modes?.dns?.mode === "drop") return `${feed.name} ignores DNS rules.`;
+  return null;
+}
+
+function findActiveRewrite(
+  demo: Pick<DetailProps["demo"], "explain">,
+  data: Pick<DetailProps["data"], "bundles" | "feeds" | "profiles">,
+  name: string,
+  log: Pick<Log, "profile" | "qtype" | "source_addr">,
+): ActiveRewrite | null {
+  const blockOrder = data.profiles.find((p) => p.id === log.profile)?.block ?? [];
+  const bypassed = new Set<string>();
+  for (const [index, bundleId] of blockOrder.entries()) {
+    const bundle = data.bundles.find((b) => b.id === bundleId);
+    if (!bundle) continue;
+    const res = demo.explain(bundleId, { qname: name, qtype: log.qtype, source_addr: log.source_addr });
+    const kind = outcomeName(res.outcome);
+    if (kind === "exception") {
+      bypassed.add(bundleId);
+      continue;
+    }
+    if (kind === "rewrite" || kind === "host_mapping") {
+      const decisive = res.matches.find((m) => m.role === "decisive");
+      const feedName = decisive ? (data.feeds.find((f) => f.id === decisive.feed)?.name ?? decisive.feed) : undefined;
+      return { bundleId, bundleName: bundle.name, index, bypassed, feedId: decisive?.feed, feedName };
+    }
+  }
+  return null;
+}
+
+function beatsRewrite(choice: ManualFeedChoice, blockOrder: readonly string[], rewrite: ActiveRewrite) {
+  return choice.reach.bundles.some((b) => {
+    const idx = b.id ? blockOrder.indexOf(b.id) : -1;
+    return idx >= 0 && idx < rewrite.index && !rewrite.bypassed.has(b.id ?? "");
+  });
+}
+
 function eligibleManualFeeds(
   data: DetailProps["data"],
   action: "block" | "allow",
@@ -295,7 +347,7 @@ function eligibleManualFeeds(
 ): ManualFeedChoice[] {
   const blockedBy = (log?.reason as { bundle?: string } | null)?.bundle;
   return data.feeds.flatMap((feed) => {
-    if (feed.provider || feed.format !== "adblock" || feed.enabled === false || feed.modes?.dns?.mode === "drop") return [];
+    if (manualDnsFeedIssue(feed)) return [];
     const reach = ruleReach(action, feed.id, data.dnsBundles, data.profiles);
     const direct = new Set(reach.profiles.map(({ profile }) => profile.id));
     // An exception inside a block bundle skips just that bundle. A feed can
@@ -312,6 +364,36 @@ function eligibleManualFeeds(
       blockingReach.bundles.some((b) => profile.block?.includes(b.id ?? "") && !exceptions.has(b.id))) ?? [];
     return [{ feed, reach, uncovered, preferred: preferredFeedRank(feed.id, action) }];
   }).sort((a, b) => a.uncovered.length - b.uncovered.length || a.preferred - b.preferred);
+}
+
+export function resolvePermanentRuleDestinations(
+  demo: Pick<DetailProps["demo"], "explain">,
+  data: DetailProps["data"],
+  action: "block" | "allow",
+  name: string,
+  log?: Log,
+  blockingReach?: RuleReach,
+) {
+  const all = eligibleManualFeeds(data, action, log, blockingReach);
+  const rewrite = action === "block" && log ? findActiveRewrite(demo, data, name, log) : null;
+  if (!rewrite) return { choices: all, overridden: [] as ManualFeedChoice[], rewrite: null };
+  const blockOrder = data.profiles.find((p) => p.id === log?.profile)?.block ?? [];
+  const choices: ManualFeedChoice[] = [];
+  const overridden: ManualFeedChoice[] = [];
+  for (const choice of all) {
+    if (beatsRewrite(choice, blockOrder, rewrite)) choices.push(choice);
+    else overridden.push(choice);
+  }
+  return { choices, overridden, rewrite };
+}
+
+function rewriteSourceLabel(rewrite: ActiveRewrite) {
+  return rewrite.feedName ? `${rewrite.feedName} (${rewrite.bundleName})` : rewrite.bundleName;
+}
+
+function rewriteBlockedReason(rewrite: ActiveRewrite) {
+  const editTarget = rewrite.feedName ? ` in ${rewrite.feedName}` : "";
+  return `The rewrite rule in ${rewriteSourceLabel(rewrite)} takes precedence over block rules in available destinations. Edit or remove that rewrite rule${editTarget} instead.`;
 }
 
 function RuleReachDetails({
@@ -354,6 +436,36 @@ function RuleReachDetails({
   );
 }
 
+function applyPermanentRule(params: {
+  demo: DetailProps["demo"];
+  changed: DetailProps["changed"];
+  action: "block" | "allow";
+  name: string;
+  line: string;
+  feedId: string;
+  feedName: string;
+  log?: Log;
+  blockingReach?: RuleReach;
+}) {
+  const { demo, changed, action, name, line, feedId, feedName, log, blockingReach } = params;
+  const latest = demo.read();
+  const fresh = resolvePermanentRuleDestinations(demo, latest, action, name, log, blockingReach);
+  const current = fresh.choices.find((c) => c.feed.id === feedId);
+  if (!current) {
+    const overriddenByRewrite = fresh.rewrite && fresh.overridden.some((c) => c.feed.id === feedId);
+    throw Error(
+      overriddenByRewrite
+        ? `The rewrite rule in ${rewriteSourceLabel(fresh.rewrite)} now takes precedence over ${feedName}. Edit that rewrite rule instead.`
+        : `${feedName} is no longer eligible for this rule.`,
+    );
+  }
+  if (latest.rules.some((r) => r.feed === feedId && r.text === line)) {
+    throw Error(`This rule is already in ${current.feed.name}.`);
+  }
+  demo.addRule(feedId, line);
+  changed("Rule added to " + current.feed.name);
+}
+
 export function PermanentRule({ ctx, action, name, log, blockingReach }: {
   blockingReach?: RuleReach;
   ctx: DetailProps; action: "block" | "allow"; name: string; log?: Log;
@@ -361,15 +473,20 @@ export function PermanentRule({ ctx, action, name, log, blockingReach }: {
   const { demo, changed, data } = ctx;
   const [target, setTarget] = useState<string>();
   const line = ruleFor(action, name);
-  const choices = eligibleManualFeeds(data, action, log, blockingReach);
+  const { choices, overridden, rewrite } = resolvePermanentRuleDestinations(demo, data, action, name, log, blockingReach);
   const selected = choices.find((choice) => choice.feed.id === target) ?? choices[0];
   const saved = !!selected && data.rules.some((r) => r.feed === selected.feed.id && r.text === line);
   const block = action === "block";
   const icon = block ? <ShieldBan /> : <ShieldCheck />;
   const label = permanentRuleLabel(log, block);
-  if (!ruleSafe(name) || !selected) {
-    const reason = !ruleSafe(name) ? "This name cannot be added as a rule." : "No compatible manual feed covers this profile.";
-    return log ? <UnavailableAction reason={reason}>{icon}{label}</UnavailableAction> : null;
+  if (!ruleSafe(name)) {
+    return log ? <UnavailableAction reason="This name cannot be added as a rule.">{icon}{label}</UnavailableAction> : null;
+  }
+  if (!selected) {
+    if (block && log && rewrite && overridden.length > 0) {
+      return <UnavailableAction reason={rewriteBlockedReason(rewrite)}>{icon}{label}</UnavailableAction>;
+    }
+    return log ? <UnavailableAction reason="No compatible manual feed covers this profile.">{icon}{label}</UnavailableAction> : null;
   }
   const { feed, reach, uncovered } = selected;
   if (saved && choices.length === 1) {
@@ -387,10 +504,7 @@ export function PermanentRule({ ctx, action, name, log, blockingReach }: {
       submit={block ? "Add block rule" : "Add allow rule"}
       submitDisabled={saved}
       onOpen={() => setTarget(undefined)}
-      apply={() => {
-        demo.addRule(feed.id, line);
-        changed("Rule added to " + feed.name);
-      }}
+      apply={() => applyPermanentRule({ demo, changed, action, name, line, feedId: feed.id, feedName: feed.name, log, blockingReach })}
     >
       <div className="rule-summary">
         <strong>{data.display(name)}</strong>
@@ -406,6 +520,12 @@ export function PermanentRule({ ctx, action, name, log, blockingReach }: {
           options={choices.map((choice) => ({ value: choice.feed.id, label: choice.feed.name }))} />}
       </div>
       <RuleReachDetails data={data} action={action} block={block} reach={reach} uncovered={uncovered} />
+      {rewrite && overridden.length > 0 && (
+        <p>
+          Only feeds checked before {rewrite.bundleName} can override its rewrite rule in {rewriteSourceLabel(rewrite)}. Edit that
+          rewrite rule if you want to change it there instead.
+        </p>
+      )}
       {saved && <p>This rule is already in {feed.name}.</p>}
     </PanelAction>
   );
