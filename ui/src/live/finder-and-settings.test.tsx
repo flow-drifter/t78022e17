@@ -464,11 +464,18 @@ describe("live setting navigation, focus, collapsed sections, drafts, deep links
     const { qc } = renderLive("/overview");
     await screen.findByRole("heading", { name: "Overview", level: 1 });
 
-    // Select Long-term storage from Finder -> navigates to exact field URL and focuses the input.
-    await openFinder("resolved alerts");
+    const finder = await openFinder("resolved alerts");
     const longTermLink = await screen.findByRole("link", { name: /Long-term storage/i });
     expect(longTermLink).toHaveAttribute("href", "/settings/retention/long-term-storage");
-    fireEvent.click(longTermLink);
+
+    // WebKit can send compositionend before the commit keydown, leaving only keyCode 229.
+    for (const ime of [{ isComposing: true }, { isComposing: false, keyCode: 229 }]) {
+      const allowed = fireEvent.keyDown(finder, { key: "Enter", ...ime });
+      expect(window.location.pathname).toBe("/overview");
+      expect(allowed).toBe(true);
+      expect(finder).toBeInTheDocument();
+    }
+    fireEvent.keyDown(finder, { key: "Enter" });
 
     const longTermInput = await screen.findByLabelText("Long-term storage");
     await waitFor(() => expect(longTermInput).toHaveFocus());

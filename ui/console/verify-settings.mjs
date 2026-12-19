@@ -27,6 +27,17 @@ try {
     await find("resolved alerts");
     const result = page.locator('.matches a[href="#settings/retention/long-term-storage-days"]');
     assert.equal(await result.locator("span").first().innerText(), "Long-term storage");
+    const beforeEnter = page.url();
+    const finder = page.getByLabel("Search everywhere");
+    for (const ime of [{ isComposing: true }, { isComposing: false, keyCode: 229 }]) {
+      const allowed = await finder.evaluate(
+        (input, init) => input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...init })),
+        ime,
+      );
+      assert.equal(page.url(), beforeEnter);
+      assert.ok(allowed, "Enter must be available to commit the IME candidate");
+      assert.ok(await finder.isVisible());
+    }
     await page.keyboard.press("Enter");
     await checkFocus('input[aria-label="Long-term storage (days)"]');
     assert.equal(new URL(page.url()).hash, "#settings/retention/long-term-storage-days");
