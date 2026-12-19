@@ -214,7 +214,7 @@ export function invalidateConfig(qc: ReturnType<typeof useQueryClient>, kind?: E
 }
 
 /** `invalidateConfig`, settled once the kind's own reads (or every config read) are read again. */
-function refreshConfig(qc: ReturnType<typeof useQueryClient>, kind?: EntityKind): Promise<void> {
+export function refreshConfig(qc: ReturnType<typeof useQueryClient>, kind?: EntityKind): Promise<void> {
   const own = qc.invalidateQueries({ queryKey: kind ? qk.config(kind) : ["config"] });
   void qc.invalidateQueries({ queryKey: qk.issues });
   void qc.invalidateQueries({ queryKey: qk.changes });

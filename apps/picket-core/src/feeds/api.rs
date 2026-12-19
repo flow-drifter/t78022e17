@@ -1972,6 +1972,10 @@ pub struct ProviderStatus {
     pub k_choice: Option<super::schedule::KChoiceRecord>,
     /// Its feeds.
     pub feeds: Vec<String>,
+    /// Whether this provider currently supports multi-file listings and glob inclusion patterns.
+    /// True for listing modules and explicit multi-file configs (such as HTTP `tar`), and for
+    /// auto-detected HTTP archives once Core has discovered a member listing.
+    pub lists_files: bool,
     /// The browsable file listing from the last successful discovery. A source
     /// returning to one fixed file clears its previous listing.
     pub listing: Option<ListingSummary>,
@@ -2012,6 +2016,11 @@ async fn provider_status_of(s: &SharedState, p: &FeedProviderDef) -> ApiResult<P
         .await?
     };
     let feeds: Vec<String> = s.feeds.provider_feeds(&id).into_iter().map(|f| f.id).collect();
+    let lists_files = s
+        .feeds
+        .registry()
+        .get(&p.module)
+        .is_some_and(|m| super::select::lists_files(p, m.as_ref(), st.listing.is_some()));
     Ok(ProviderStatus {
         provider: id.clone(),
         name: p.name.clone(),
@@ -2035,6 +2044,7 @@ async fn provider_status_of(s: &SharedState, p: &FeedProviderDef) -> ApiResult<P
             .or_else(|| feeds.first().and_then(|f| s.feeds.learner(f)).map(|l| l.k)),
         k_choice,
         feeds,
+        lists_files,
         listing: st.listing.as_ref().map(|l| ListingSummary {
             files: l.files.len(),
             whole: l.whole,
@@ -2139,8 +2149,15 @@ async fn provider_status(
     State(s): State<SharedState>,
     ApiPath(id): ApiPath<String>,
 ) -> ApiResult<Json<ProviderStatus>> {
-    let p = provider_of(&s, &id).await?;
-    Ok(Json(provider_status_of(&s, &p).await?))
+    let model = s.config.model_of(crate::config::EntityKind::FeedProvider).await?;
+    let p = model
+        .feed_providers
+        .get(&id)
+        .ok_or_else(|| ApiError::not_found(format!("no feed provider {id:?}")))?;
+    if s.feeds.provider_def(&id).is_none() {
+        s.feeds.reload(&s).await;
+    }
+    Ok(Json(provider_status_of(&s, p).await?))
 }
 
 async fn all_provider_status(

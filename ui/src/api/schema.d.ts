@@ -7780,6 +7780,12 @@ export type ProviderStatus = {
      * An open `feed_provider_listing_incomplete`.
      */
     listing_incomplete: boolean;
+    /**
+     * Whether this provider currently supports multi-file listings and glob inclusion patterns.
+     * True for listing modules and explicit multi-file configs (such as HTTP `tar`), and for
+     * auto-detected HTTP archives once Core has discovered a member listing.
+     */
+    lists_files: boolean;
     module: string;
     name: string;
     next_check?: string | null;

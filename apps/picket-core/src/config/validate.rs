@@ -2801,8 +2801,9 @@ fn feed_provider_rules(m: &Model, o: &mut Out) {
         // Auto-detected sources start as their historic single file. Explicit
         // archive sources and sources with a confirmed listing allow member selection.
         let fixed = module.as_ref().and_then(|md| md.fixed_file_for(&p.config));
-        let lists = module.as_ref().is_some_and(|md| md.can_list(&p.config))
-            && (fixed.is_none() || m.listed_providers.contains(id));
+        let lists = module.as_ref().is_some_and(|md| {
+            crate::feeds::select::lists_files(p, md.as_ref(), m.listed_providers.contains(id))
+        });
         let mut seen = HashSet::new();
         let mut glob_count = 0usize;
         for (i, f) in p.files.iter().enumerate() {

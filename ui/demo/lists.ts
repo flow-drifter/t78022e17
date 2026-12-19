@@ -281,7 +281,13 @@ function dropFeeds(s: DemoState, ids: Set<string | undefined>, now: number): boo
 function providerStatus(s: DemoState, l: Lists, p: FeedProviderDef, now: number) {
   const template = (s.fixtures["/feed-providers/hagezi/status"] ?? {}) as Record<string, unknown>;
   const checking = now - (l.checkAt[p.id ?? ""] ?? 0) < 6_000;
-  const lists = p.module === "github" || p.module === "emerging_threats" || p.module === "misp";
+  const listingFiles = l.listing[p.id ?? ""];
+  const archive = (p.config as { archive?: string } | undefined)?.archive ?? "auto";
+  const lists =
+    p.module === "github" ||
+    p.module === "emerging_threats" ||
+    p.module === "misp" ||
+    (p.module === "http" && (archive === "tar" || (archive !== "none" && (listingFiles?.length ?? 0) > 0)));
   return {
     ...template,
     provider: p.id,
@@ -298,7 +304,8 @@ function providerStatus(s: DemoState, l: Lists, p: FeedProviderDef, now: number)
     last_ok: iso(now - 22 * MIN),
     next_check: iso(now + 13 * MIN),
     k: lists ? 2 : null,
-    listing: lists ? { files: l.listing[p.id ?? ""]?.length ?? 0, whole: true } : null,
+    lists_files: lists,
+    listing: lists && listingFiles ? { files: listingFiles.length, whole: true } : null,
     listing_incomplete: false,
     paused_until: null,
     sqs: p.trigger?.kind === "sqs" ? { queue: p.trigger.queue, last_nudge_at: iso(s.startedAt - 47 * MIN), last_nudge_message: "8c1f2a64-0b7e-4d53-9c1a-5e0f7b2d6a91", queue_status: queueStatus(s, p.trigger.queue, l.providers, now) } : null,

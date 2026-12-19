@@ -213,6 +213,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
               checks_24h: 4,
               failures_24h: 0,
               feeds: [],
+              lists_files: true,
               listing_incomplete: false,
               skipped: { provider_cap: 0, install_limit: 0, pending: 0 },
               trigger: "dynamic",
@@ -233,6 +234,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
           checks_24h: 4,
           failures_24h: 0,
           feeds: [],
+          lists_files: true,
           listing_incomplete: false,
           skipped: { provider_cap: 0, install_limit: 0, pending: 0 },
           trigger: "dynamic",
@@ -1163,6 +1165,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
           checks_24h: 1,
           failures_24h: 0,
           feeds: [],
+          lists_files: true,
           listing_incomplete: false,
           skipped: { provider_cap: 0, install_limit: 0, pending: 0 },
           trigger: "dynamic",
@@ -1336,6 +1339,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
           checks_24h: 1,
           failures_24h: 0,
           feeds: [],
+          lists_files: true,
           listing_incomplete: false,
           skipped: { provider_cap: 0, install_limit: 0, pending: 0 },
           trigger: "dynamic",
@@ -1417,6 +1421,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
       checks_24h: 1,
       failures_24h: 0,
       feeds: [],
+      lists_files: module !== "http",
       listing_incomplete: false,
       skipped: { provider_cap: 0, install_limit: 0, pending: 0 },
       trigger: "dynamic",
@@ -1637,6 +1642,344 @@ describe("live #1001, #1002, and #1003 console flows", () => {
       "Suricata rules",
       "MISP warninglist",
     ]);
+  });
+
+  it("honors provider-specific lists_files for HTTP tar, auto discovery, and single-file sources and reloads saved globs (#1090)", async () => {
+    let tarGlob = "";
+    let tarDiscovered = false;
+    let autoPhase: "before" | "archive" | "reverted" = "before";
+    let autoGlob = "";
+    let autoNewMember = false;
+
+    const statusOf = (
+      provider: string,
+      name: string,
+      listsFiles: boolean,
+      listing: { files: number; whole: boolean } | null,
+      feeds: string[],
+    ) => ({
+      provider,
+      name,
+      module: "http",
+      enabled: true,
+      checking: false,
+      checks_24h: 1,
+      failures_24h: 0,
+      feeds,
+      lists_files: listsFiles,
+      listing,
+      listing_incomplete: false,
+      skipped: { provider_cap: 0, install_limit: 0, pending: 0 },
+      trigger: "dynamic",
+    });
+
+    const row = (file: string, overrides: Record<string, unknown> = {}) => ({
+      file,
+      selected: false,
+      feed: null,
+      no_feed: null,
+      confirmed_format: null,
+      detected_format: null,
+      detect_outcome: null,
+      detect_candidates: [],
+      ...overrides,
+    });
+
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/download-modules",
+        body: [
+          {
+            id: "http",
+            lists_files: false,
+            fixed_file: "response",
+            formats: ["adblock", "hosts", "plain", "suricata", "misp-warninglist"],
+            default_feed: { format: "adblock" },
+          },
+        ],
+      },
+      {
+        method: "GET",
+        path: "/feed-providers",
+        body: () => ({
+          items: [
+            {
+              id: "http-tar",
+              name: "HTTP Explicit Tar",
+              module: "http",
+              enabled: true,
+              config: { url: "https://lists.example/bundle.tar", archive: "tar" },
+              trigger: { kind: "dynamic" },
+              files: [
+                { match: "lists/one.txt", feed: { format: "hosts" } },
+                ...(tarGlob ? [{ match: tarGlob }] : []),
+              ],
+            },
+            {
+              id: "http-auto",
+              name: "HTTP Auto Archive",
+              module: "http",
+              enabled: true,
+              config: { url: "https://lists.example/auto" },
+              trigger: { kind: "dynamic" },
+              files: [
+                { match: "lists/existing.txt", feed: { format: "hosts" } },
+                ...(autoGlob ? [{ match: autoGlob }] : []),
+              ],
+            },
+            {
+              id: "http-single",
+              name: "HTTP Single File",
+              module: "http",
+              enabled: true,
+              config: { url: "https://lists.example/list.txt", archive: "none" },
+              trigger: { kind: "dynamic" },
+              files: [],
+            },
+          ],
+          next_cursor: null,
+        }),
+      },
+      { method: "GET", path: "/feed-provider-status", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/feed-providers/http-tar/status",
+        body: () =>
+          statusOf(
+            "http-tar",
+            "HTTP Explicit Tar",
+            true,
+            tarDiscovered ? { files: 3, whole: true } : null,
+            tarDiscovered ? ["http-tar-lists-one", "http-tar-lists-two"] : ["http-tar-lists-one"],
+          ),
+      },
+      {
+        method: "GET",
+        path: "/feed-providers/http-tar/listing",
+        body: () => ({
+          items: tarDiscovered
+            ? [
+                row("lists/one.txt", { selected: true, feed: "http-tar-lists-one", confirmed_format: "hosts" }),
+                row("lists/two.txt", { selected: Boolean(tarGlob), feed: tarGlob ? "http-tar-lists-two" : null }),
+                row("other/skip.txt"),
+              ]
+            : [],
+          prefixes: [],
+          next_cursor: null,
+          listing: tarDiscovered ? { files: 3, whole: true } : null,
+        }),
+      },
+      {
+        method: "POST",
+        path: "/feed-providers/http-tar/files/apply",
+        body: (c: Call) => {
+          const b = c.body as { inclusion_pattern?: string };
+          if (typeof b.inclusion_pattern === "string") tarGlob = b.inclusion_pattern;
+          return { added: [], removed: [], ignored: [], unignored: [], bundles_updated: [] };
+        },
+      },
+      {
+        method: "POST",
+        path: "/feed-providers/http-auto/check",
+        status: 202,
+        body: () => {
+          autoPhase = "archive";
+          return { result: "started", at: null };
+        },
+      },
+      {
+        method: "GET",
+        path: "/feed-providers/http-auto/checks",
+        body: { items: [], next_cursor: null },
+      },
+      {
+        method: "GET",
+        path: "/feed-providers/http-auto/status",
+        body: () => ({
+          ...statusOf(
+            "http-auto",
+            "HTTP Auto Archive",
+            autoPhase === "archive",
+            autoPhase === "archive" ? { files: autoNewMember ? 3 : 2, whole: true } : null,
+            autoPhase === "archive"
+              ? ["http-auto-lists-existing", ...(autoNewMember ? ["http-auto-lists-new"] : [])]
+              : ["http-auto"],
+          ),
+          failures_24h: autoPhase === "before" ? 17 : 0,
+        }),
+      },
+      {
+        method: "GET",
+        path: "/feed-providers/http-auto/listing",
+        body: () => ({
+          items:
+            autoPhase === "archive"
+              ? [
+                  row("lists/existing.txt", {
+                    selected: true,
+                    feed: "http-auto-lists-existing",
+                    confirmed_format: "hosts",
+                  }),
+                  ...(autoNewMember ? [row("lists/new.txt", { selected: true, feed: "http-auto-lists-new" })] : []),
+                  row("other/skip.txt"),
+                ]
+              : [row("response", { selected: true, feed: "http-auto", confirmed_format: "adblock" })],
+          prefixes: [],
+          next_cursor: null,
+          listing: autoPhase === "archive" ? { files: autoNewMember ? 3 : 2, whole: true } : null,
+        }),
+      },
+      {
+        method: "POST",
+        path: "/feed-providers/http-auto/files/apply",
+        body: (c: Call) => {
+          const b = c.body as { inclusion_pattern?: string };
+          if (typeof b.inclusion_pattern === "string") autoGlob = b.inclusion_pattern;
+          return { added: [], removed: [], ignored: [], unignored: [], bundles_updated: [] };
+        },
+      },
+      {
+        method: "GET",
+        path: "/feed-providers/http-single/checks",
+        body: { items: [], next_cursor: null },
+      },
+      {
+        method: "GET",
+        path: "/feed-providers/http-single/status",
+        body: {
+          ...statusOf("http-single", "HTTP Single File", false, null, ["http-single"]),
+          failures_24h: 19,
+        },
+      },
+      {
+        method: "GET",
+        path: "/feed-providers/http-single/listing",
+        body: {
+          items: [row("response", { selected: true, feed: "http-single", confirmed_format: "adblock" })],
+          prefixes: [],
+          next_cursor: null,
+          listing: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/feeds",
+        body: {
+          items: [
+            { id: "http-tar-lists-one", name: "lists/one.txt", format: "hosts", provider: "http-tar", file: "lists/one.txt" },
+            { id: "http-auto-lists-existing", name: "lists/existing.txt", format: "hosts", provider: "http-auto", file: "lists/existing.txt" },
+            { id: "http-single", name: "HTTP Single File", format: "adblock", provider: "http-single", file: "response" },
+          ],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/bundles",
+        body: {
+          items: [
+            {
+              id: "block-main",
+              name: "Main block",
+              purpose: "block",
+              feeds: [{ feed: "http-tar-lists-one" }, { feed: "http-auto-lists-existing" }],
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+    ]);
+
+    // 1. Explicit tar shows inclusion pattern editor even before discovery; save and reload keeps it
+    //    and reflects newly discovered matching members alongside existing feeds.
+    const tarBefore = renderLive("/providers/http-tar/files");
+    const tarInput = await screen.findByLabelText("Inclusion pattern");
+    expect(tarInput).toHaveValue("");
+    fireEvent.change(tarInput, { target: { value: "lists/*.txt" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => {
+      const apply = api.calls.find((c) => c.method === "POST" && c.path === "/feed-providers/http-tar/files/apply");
+      expect(apply?.body).toEqual({ inclusion_pattern: "lists/*.txt" });
+    });
+    tarBefore.unmount();
+
+    tarDiscovered = true;
+    const tarReloaded = renderLive("/providers/http-tar/files");
+    expect(await screen.findByLabelText("Inclusion pattern")).toHaveValue("lists/*.txt");
+    expect(await screen.findByText("lists/two.txt")).toBeInTheDocument();
+    expect(screen.getByText("http-tar-lists-two")).toBeInTheDocument();
+    expect(screen.getByText("http-tar-lists-one")).toBeInTheDocument();
+    tarReloaded.unmount();
+
+    // 2. Automatic discovery hides the pattern editor before an archive is identified, then
+    //    surfaces it in the same mounted session once Check now identifies an archive.
+    const autoSession = renderLive("/providers/http-auto");
+    // Wait for status-backed 24h failures count ("17") so status has definitively loaded and rendered.
+    expect(await screen.findByText("17")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("tab", { name: "Files" }));
+    expect(await screen.findByText("response")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Inclusion pattern")).toBeNull();
+
+    // Trigger Check now in the same mounted session -> mock transitions http-auto to an archive
+    // and invalidates provider status + listing.
+    fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
+    fireEvent.click(await screen.findByRole("button", { name: /Check now/i }));
+    fireEvent.click(screen.getByRole("tab", { name: "Files" }));
+    const autoInput = await screen.findByLabelText("Inclusion pattern");
+    expect(await screen.findByText("lists/existing.txt")).toBeInTheDocument();
+
+    // 3. Save a glob on the discovered auto archive, reload, and verify newly discovered matching
+    //    member is selected while existing feed membership is preserved.
+    fireEvent.change(autoInput, { target: { value: "lists/*.txt" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => {
+      const apply = api.calls.find((c) => c.method === "POST" && c.path === "/feed-providers/http-auto/files/apply");
+      expect(apply?.body).toEqual({ inclusion_pattern: "lists/*.txt" });
+    });
+    autoSession.unmount();
+
+    autoNewMember = true;
+    const autoReloaded = renderLive("/providers/http-auto/files");
+    expect(await screen.findByLabelText("Inclusion pattern")).toHaveValue("lists/*.txt");
+    expect(await screen.findByText("lists/new.txt")).toBeInTheDocument();
+    expect(screen.getByText("http-auto-lists-new")).toBeInTheDocument();
+    expect(screen.getByText("http-auto-lists-existing")).toBeInTheDocument();
+    autoReloaded.unmount();
+
+    // 4. Reverting the auto source to a single response keeps the editor reachable while a stale
+    //    glob remains so the operator can clear it, then hides it once cleared.
+    autoPhase = "reverted";
+    const autoReverted = renderLive("/providers/http-auto/files");
+    expect(await screen.findByText("response")).toBeInTheDocument();
+    expect(await screen.findByText(/currently serves a single file/i)).toBeInTheDocument();
+    const staleInput = screen.getByLabelText("Inclusion pattern");
+    expect(staleInput).toHaveValue("lists/*.txt");
+    fireEvent.change(staleInput, { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => {
+      const clearCall = api.calls.find(
+        (c) =>
+          c.method === "POST" &&
+          c.path === "/feed-providers/http-auto/files/apply" &&
+          (c.body as { inclusion_pattern?: string }).inclusion_pattern === "",
+      );
+      expect(clearCall).toBeDefined();
+    });
+    await waitFor(() => {
+      expect(screen.queryByLabelText("Inclusion pattern")).toBeNull();
+    });
+    autoReverted.unmount();
+
+    // 5. Explicit single-file HTTP source (archive: none) keeps the pattern editor hidden even
+    //    after its status payload has rendered.
+    const single = renderLive("/providers/http-single");
+    // Wait for status-backed 24h failures count ("19") so status has definitively loaded and rendered.
+    expect(await screen.findByText("19")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("tab", { name: "Files" }));
+    expect(await screen.findByText("response")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Inclusion pattern")).toBeNull();
+    single.unmount();
   });
 
   it("renders Explain exception outcomes accurately and surfaces 409 trial revision conflicts (#1002)", async () => {

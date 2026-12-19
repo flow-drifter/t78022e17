@@ -420,6 +420,7 @@ function buildDefaultLiveFixtures(populated) {
     last_ok: nowMinus90,
     next_check: nowPlus50,
     feeds: ["hagezi-pro"],
+    lists_files: true,
     listing_incomplete: false,
     skipped: { provider_cap: 0, install_limit: 0, pending: 0 },
     trigger: "dynamic",

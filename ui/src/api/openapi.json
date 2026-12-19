@@ -17112,6 +17112,10 @@
             "description": "An open `feed_provider_listing_incomplete`.",
             "type": "boolean"
           },
+          "lists_files": {
+            "description": "Whether this provider currently supports multi-file listings and glob inclusion patterns.\nTrue for listing modules and explicit multi-file configs (such as HTTP `tar`), and for\nauto-detected HTTP archives once Core has discovered a member listing.",
+            "type": "boolean"
+          },
           "module": {
             "type": "string"
           },
@@ -17170,6 +17174,7 @@
           "checks_24h",
           "failures_24h",
           "feeds",
+          "lists_files",
           "listing_incomplete",
           "skipped"
         ],
