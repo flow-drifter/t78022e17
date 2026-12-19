@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from "vitest";
 import { qk } from "@/api/queries/keys";
 import { makeQueryClient } from "@/lib/query-client";
 import fixtures from "@/test/fixtures/core.json";
-import { mockApi, reply, type Call } from "@/test/mock-api";
+import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { LiveApp } from "./app";
 
 function renderLive(path: string) {
@@ -120,11 +120,30 @@ function submitImportButton(): HTMLButtonElement {
   return buttons.at(-1)!;
 }
 
+async function openNewFeedImport(importedFeedId = "imported", extraRoutes: Route[] = []) {
+  const api = mockApi([
+    { method: "GET", path: "/feeds", body: { items: [], next_cursor: null } },
+    { method: "GET", path: "/feed-status", body: { items: [], next_cursor: null } },
+    ...extraRoutes,
+    {
+      method: "POST",
+      path: "/feeds/import",
+      body: { feed: importedFeedId, created: true, mode: "replace", added: 1, removed: 0, unchanged: 0, errors: 0 },
+    },
+  ]);
+
+  renderLive("/feeds");
+  fireEvent.click(await screen.findByRole("button", { name: "Import feed" }));
+  return {
+    api,
+    fileInput: screen.getByLabelText<HTMLInputElement>("Import file"),
+    textarea: screen.getByLabelText<HTMLTextAreaElement>("Import content"),
+  };
+}
+
 describe("live feed import input invalidation and latest-choice semantics (#1065)", () => {
   it("invalidates a prior file immediately while a second file is inspecting and blocks saving stale content after failure", async () => {
-    const api = mockApi([
-      { method: "GET", path: "/feeds", body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/feed-status", body: { items: [], next_cursor: null } },
+    const { api, fileInput, textarea } = await openNewFeedImport("imported", [
       {
         method: "GET",
         path: "/settings",
@@ -137,17 +156,8 @@ describe("live feed import input invalidation and latest-choice semantics (#1065
           lanca: { zones: ["home.arpa"], fingerprint: "SHA256:test", clock_synced: true, listeners: [] },
         },
       },
-      {
-        method: "POST",
-        path: "/feeds/import",
-        body: { feed: "imported", created: true, mode: "replace", added: 1, removed: 0, unchanged: 0, errors: 0 },
-      },
     ]);
 
-    renderLive("/feeds");
-    fireEvent.click(await screen.findByRole("button", { name: "Import feed" }));
-
-    const fileInput = screen.getByLabelText<HTMLInputElement>("Import file");
     const first = new File(["||first.example^\n"], "first.txt", { type: "text/plain" });
     fireEvent.change(fileInput, { target: { files: [first] } });
 
@@ -170,7 +180,6 @@ describe("live feed import input invalidation and latest-choice semantics (#1065
     expect(api.calls.filter((c) => c.method === "POST" && c.path === "/feeds/import")).toHaveLength(0);
 
     // Selecting an oversized file after valid pasted text also invalidates the pasted text.
-    const textarea = screen.getByLabelText<HTMLTextAreaElement>("Import content");
     fireEvent.change(textarea, { target: { value: "||pasted-valid.example^\n" } });
     expect(submitImportButton()).toBeEnabled();
 
@@ -184,20 +193,7 @@ describe("live feed import input invalidation and latest-choice semantics (#1065
   });
 
   it("ignores out-of-order earlier completions, keeps the reading note on the latest file, and imports the latest choice", async () => {
-    const api = mockApi([
-      { method: "GET", path: "/feeds", body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/feed-status", body: { items: [], next_cursor: null } },
-      {
-        method: "POST",
-        path: "/feeds/import",
-        body: { feed: "latest-list", created: true, mode: "replace", added: 1, removed: 0, unchanged: 0, errors: 0 },
-      },
-    ]);
-
-    renderLive("/feeds");
-    fireEvent.click(await screen.findByRole("button", { name: "Import feed" }));
-
-    const fileInput = screen.getByLabelText<HTMLInputElement>("Import file");
+    const { api, fileInput } = await openNewFeedImport("latest-list");
     const first = deferredFile("first.txt", "||first.example^\n");
     const second = deferredFile("second.txt", "||second.example^\n");
 
@@ -241,21 +237,7 @@ describe("live feed import input invalidation and latest-choice semantics (#1065
   });
 
   it("keeps pasted text when a prior slow file later resolves or fails, and imports the pasted text", async () => {
-    const api = mockApi([
-      { method: "GET", path: "/feeds", body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/feed-status", body: { items: [], next_cursor: null } },
-      {
-        method: "POST",
-        path: "/feeds/import",
-        body: { feed: "pasted-list", created: true, mode: "replace", added: 1, removed: 0, unchanged: 0, errors: 0 },
-      },
-    ]);
-
-    renderLive("/feeds");
-    fireEvent.click(await screen.findByRole("button", { name: "Import feed" }));
-
-    const fileInput = screen.getByLabelText<HTMLInputElement>("Import file");
-    const textarea = screen.getByLabelText<HTMLTextAreaElement>("Import content");
+    const { api, fileInput, textarea } = await openNewFeedImport("pasted-list");
 
     // Start slow file 1, switch to pasted text, then let slow file 1 resolve late.
     const slowSuccess = deferredFile("late-ok.txt", "||late-file.example^\n");
@@ -294,13 +276,7 @@ describe("live feed import input invalidation and latest-choice semantics (#1065
   });
 
   it("ignores late completions after clearing the file input or cancelling and reopening the panel", async () => {
-    mockApi([
-      { method: "GET", path: "/feeds", body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/feed-status", body: { items: [], next_cursor: null } },
-    ]);
-
-    renderLive("/feeds");
-    fireEvent.click(await screen.findByRole("button", { name: "Import feed" }));
+    await openNewFeedImport();
 
     // 1. Clearing the file input cancels the reading state and ignores late completion.
     const cleared = deferredFile("cleared.txt", "||cleared.example^\n");
