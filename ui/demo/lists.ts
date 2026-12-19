@@ -551,152 +551,224 @@ function manualFeed(s: DemoState, f: FeedDef, now: number) {
   return { status, runs };
 }
 
-export function lists(s: DemoState, req: DemoRequest): Answer | null {
-  const { method, path, seg, q, body, now, publish } = req;
-  const l = listsOf(s);
-  // A bundle save may have taken a new feed in: its alert is resolved by then.
+function listsGetSafety(s: DemoState, req: DemoRequest): Answer | null {
+  const { path, seg, q, now } = req;
+  if (path === "/safety-findings") {
+    // Global category safety checks: security feeds default to warn-common.
+    const mine = s.feeds.filter((f) => f.category === "security").map((f) => f.id ?? "");
+    const open = findings(s, now).filter((r) => r.kind === "warn").length;
+    return ok((s.fixtures["/safety-findings"] as { bundle: string }[]).map((w) => (w.bundle === "warn-common" ? { ...w, checked_feeds: mine, open_findings: open } : w)));
+  }
+  if (seg[0] === "bundles" && seg[2] === "safety-findings" && s.bundles.some((b) => b.def.id === seg[1])) {
+    const rows = findings(s, now).filter((r) => r.bundle === seg[1] || r.by_bundle === seg[1]);
+    const kind = q.get("kind");
+    const counts = { warn: rows.filter((r) => r.kind === "warn").length, allow: rows.filter((r) => r.kind === "allow").length, complete: true };
+    return ok({ alerts: [], counts, findings: page(kind ? rows.filter((r) => r.kind === kind) : rows) });
+  }
+  return null;
+}
+
+function listsGetSingleProvider(s: DemoState, l: Lists, req: DemoRequest): Answer | null {
+  const { seg, q, now } = req;
+  const provider = l.providers.find((p) => p.id === seg[1]);
+  if (!provider) return notFound("feed provider");
+  if (seg.length === 2) return ok(provider);
+  // Live defaults (#70): core's view, as the mock core resolves it (src/test/feed-core.ts).
+  if (seg[2] === "resolved") {
+    const intent = l.intents[`feed-providers/${provider.id}`];
+    return ok(intent ? providerIntentView(intent) : providerView(provider as Record<string, unknown>));
+  }
+  if (seg[2] === "status") return ok(providerStatus(s, l, provider, now));
+  if (seg[2] === "checks") return ok(page(checksOf(provider.id, now)));
+  if (seg[2] === "listing") return ok(listing(s, l, provider, q));
+  return null;
+}
+
+function listsGetProvider(s: DemoState, l: Lists, req: DemoRequest): Answer | null {
+  const { path, seg, now } = req;
+  if (path === "/feed-providers") return ok(page(l.providers));
+  if (path === "/feed-provider-status") return ok(page(l.providers.map((p) => providerStatus(s, l, p, now))));
+  if (path === "/feed-providers-review") {
+    const since = (id?: string) => s.alerts.find((a) => a.kind === "feed_added" && a.feed === id)?.first_seen ?? iso(now - 9 * HOUR);
+    return ok(pending(s).map((f, i) => ({ feed: f.id, name: f.name, alert: 100 + i, provider: f.provider, file: f.file, since: since(f.id) })));
+  }
+  if (seg[0] === "feed-providers" && seg.length >= 2) return listsGetSingleProvider(s, l, req);
+  return null;
+}
+
+function listsGetFeedResolved(s: DemoState, l: Lists, id: string | undefined): Answer {
+  const f = s.feeds.find((x) => x.id === id);
+  if (!f) return notFound("feed");
+  const intent = l.intents[`feeds/${f.id}`];
+  return ok(intent ? feedIntentView(intent) : feedView(f as Record<string, unknown>));
+}
+
+function listsGetFeedChecks(s: DemoState, l: Lists, req: DemoRequest): Answer | null {
+  const { seg, q, now } = req;
+  const checked = s.feeds.find((f) => f.id === seg[1] && f.provider);
+  if (!checked) return null;
+  if (seg[2] === "checks") return ok(pageByKey(feedChecks(checked.provider, now), q, (c) => String(c.id).padStart(6, "0")));
+  return ok({ kind: l.providers.find((p) => p.id === checked.provider)?.trigger?.kind ?? "dynamic", pattern: "daily, most often around 04:00 UTC; about 5 changes a week", period_s: 86_400, k: 2, k_chosen_at: iso(now - 40 * HOUR), next_check: iso(now + 13 * MIN), changes_7d: 5, checks_24h: feedStatus(s, checked, now).status.checks_24h });
+}
+
+function listsGetFeedRuns(s: DemoState, req: DemoRequest): Answer | null {
+  const { seg, now } = req;
+  const f = s.feeds.find((x) => x.id === seg[1]);
+  if (!f) return null;
+  const view = f.provider ? feedStatus(s, f, now) : manualFeed(s, f, now);
+  if (seg[2] === "status") return ok(view.status);
+  if (seg.length === 3) return ok(page<unknown>(view.runs));
+  const run = view.runs.find((r) => String(r.id) === seg[3]);
+  return run ? ok({ run, policy_drops: [] }) : notFound("update");
+}
+
+function listsGetFeed(s: DemoState, l: Lists, req: DemoRequest): Answer | null {
+  const { path, seg, now } = req;
+  if (path === "/feed-status") {
+    return ok(page(s.feeds.map((f) => (f.provider ? feedStatus(s, f, now).status : manualFeed(s, f, now).status))));
+  }
+  if (seg[0] !== "feeds") return null;
+  if (seg[2] === "resolved") return listsGetFeedResolved(s, l, seg[1]);
+  if (seg.length === 3 && (seg[2] === "checks" || seg[2] === "schedule")) return listsGetFeedChecks(s, l, req);
+  if (seg.length >= 3 && (seg[2] === "status" || seg[2] === "runs")) return listsGetFeedRuns(s, req);
+  return null;
+}
+
+function listsGet(s: DemoState, l: Lists, req: DemoRequest): Answer | null {
+  const { seg, now } = req;
+  const safety = listsGetSafety(s, req);
+  if (safety) return safety;
+  const provider = listsGetProvider(s, l, req);
+  if (provider) return provider;
+  const connection = connections(seg);
+  if (connection) return connection;
+  if (seg[0] === "sqs-queues" && seg[2] === "status" && seg.length === 3) {
+    const status = queueStatus(s, seg[1] ?? "", l.providers, now);
+    return status ? ok(status) : notFound("SQS queue");
+  }
+  return listsGetFeed(s, l, req);
+}
+
+function listsPutFeed(s: DemoState, l: Lists, i: number, f: FeedDef, req: DemoRequest): Answer {
+  // The body is the feed's intent (#70): what it runs with is resolved as core resolves it;
+  // its provider and file are core's to keep.
+  const intent = { ...(req.body as Record<string, unknown>), id: f.id, provider: f.provider ?? null, file: f.file ?? null, system: f.system ?? false };
+  l.intents[`feeds/${f.id}`] = intent;
+  s.feeds[i] = feedIntentView(intent).effective as FeedDef;
   reconcile(s);
-  const provider = seg[0] === "feed-providers" && seg.length >= 2 ? l.providers.find((p) => p.id === seg[1]) : undefined;
-  // A draft's view (#70): what a new provider of the module, or a feed of the format, inherits.
-  if (method === "POST" && path === "/feed-drafts/resolve") return ok(feedIntentView((body ?? {}) as Record<string, unknown>));
-  if (method === "POST" && seg[0] === "download-modules" && seg[2] === "resolve") return ok(providerIntentView({ ...((body ?? {}) as Record<string, unknown>), module: seg[1] }));
-  if (method === "GET") {
-    if (path === "/safety-findings") {
-      // Global category safety checks: security feeds default to warn-common.
-      const mine = s.feeds.filter((f) => f.category === "security").map((f) => f.id ?? "");
-      const open = findings(s, now).filter((r) => r.kind === "warn").length;
-      return ok((s.fixtures["/safety-findings"] as { bundle: string }[]).map((w) => (w.bundle === "warn-common" ? { ...w, checked_feeds: mine, open_findings: open } : w)));
-    }
-    if (seg[0] === "bundles" && seg[2] === "safety-findings" && s.bundles.some((b) => b.def.id === seg[1])) {
-      const rows = findings(s, now).filter((r) => r.bundle === seg[1] || r.by_bundle === seg[1]);
-      const kind = q.get("kind");
-      const counts = { warn: rows.filter((r) => r.kind === "warn").length, allow: rows.filter((r) => r.kind === "allow").length, complete: true };
-      return ok({ alerts: [], counts, findings: page(kind ? rows.filter((r) => r.kind === kind) : rows) });
-    }
-    if (seg[0] === "feeds" && seg[2] === "resolved") {
-      const f = s.feeds.find((x) => x.id === seg[1]);
-      if (!f) return notFound("feed");
-      const intent = l.intents[`feeds/${f.id}`];
-      return ok(intent ? feedIntentView(intent) : feedView(f as Record<string, unknown>));
-    }
-    if (path === "/feed-providers") return ok(page(l.providers));
-    if (path === "/feed-provider-status") return ok(page(l.providers.map((p) => providerStatus(s, l, p, now))));
-    if (path === "/feed-providers-review") {
-      const since = (id?: string) => s.alerts.find((a) => a.kind === "feed_added" && a.feed === id)?.first_seen ?? iso(now - 9 * HOUR);
-      return ok(pending(s).map((f, i) => ({ feed: f.id, name: f.name, alert: 100 + i, provider: f.provider, file: f.file, since: since(f.id) })));
-    }
-    if (seg[0] === "feed-providers" && seg.length >= 2) {
-      if (!provider) return notFound("feed provider");
-      if (seg.length === 2) return ok(provider);
-      // Live defaults (#70): core's view, as the mock core resolves it (src/test/feed-core.ts).
-      if (seg[2] === "resolved") {
-        const intent = l.intents[`feed-providers/${provider.id}`];
-        return ok(intent ? providerIntentView(intent) : providerView(provider as Record<string, unknown>));
-      }
-      if (seg[2] === "status") return ok(providerStatus(s, l, provider, now));
-      if (seg[2] === "checks") return ok(page(checksOf(provider.id, now)));
-      if (seg[2] === "listing") return ok(listing(s, l, provider, q));
-      return null;
-    }
-    const connection = connections(seg);
-    if (connection) return connection;
-    if (seg[0] === "sqs-queues" && seg[2] === "status" && seg.length === 3) {
-      const status = queueStatus(s, seg[1] ?? "", l.providers, now);
-      return status ? ok(status) : notFound("SQS queue");
-    }
-    if (path === "/feed-status") {
-      return ok(page(s.feeds.map((f) => f.provider ? feedStatus(s, f, now).status : manualFeed(s, f, now).status)));
-    }
-    const checked = seg[0] === "feeds" && seg.length === 3 ? s.feeds.find((f) => f.id === seg[1] && f.provider) : undefined;
-    if (checked) {
-      if (seg[2] === "checks") return ok(pageByKey(feedChecks(checked.provider, now), q, (c) => String(c.id).padStart(6, "0")));
-      if (seg[2] === "schedule") return ok({ kind: l.providers.find((p) => p.id === checked.provider)?.trigger?.kind ?? "dynamic", pattern: "daily, most often around 04:00 UTC; about 5 changes a week", period_s: 86_400, k: 2, k_chosen_at: iso(now - 40 * HOUR), next_check: iso(now + 13 * MIN), changes_7d: 5, checks_24h: feedStatus(s, checked, now).status.checks_24h });
-    }
-    if (seg[0] === "feeds" && seg.length >= 3 && (seg[2] === "status" || seg[2] === "runs")) {
-      const f = s.feeds.find((x) => x.id === seg[1]);
-      if (!f) return null;
-      const view = f.provider ? feedStatus(s, f, now) : manualFeed(s, f, now);
-      if (seg[2] === "status") return ok(view.status);
-      if (seg.length === 3) return ok(page<unknown>(view.runs));
-      const run = view.runs.find((r) => String(r.id) === seg[3]);
-      return run ? ok({ run, policy_drops: [] }) : notFound("update");
-    }
-    return null;
+  req.publish();
+  return ok({ id: f.id, entity: s.feeds[i], warnings: [] });
+}
+
+function listsDeleteFeed(s: DemoState, l: Lists, i: number, f: FeedDef, req: DemoRequest): Answer {
+  if (f.system) return { status: 403, body: { error: { code: "forbidden", message: `feed "${f.id}" is a system feed` } } };
+  s.feeds.splice(i, 1);
+  s.manualRuns.delete(f.id ?? "");
+  s.providerRuns.delete(f.id ?? "");
+  s.providerTotals.delete(f.id ?? "");
+  // A feed created again with its id starts from its defaults, not from what this one set.
+  Reflect.deleteProperty(l.intents, `feeds/${f.id}`);
+  const built = dropFeeds(s, new Set([f.id]), req.now);
+  const p = l.providers.find((x) => x.id === f.provider);
+  if (p && f.file) p.exclude = excludeFile(p.exclude, f.file);
+  if (p) keepSelection(l, p);
+  reconcile(s);
+  if (!built) req.publish();
+  return ok({ id: f.id, entity: null, warnings: [] });
+}
+
+function listsPutOrDeleteFeed(s: DemoState, l: Lists, req: DemoRequest): Answer {
+  const i = s.feeds.findIndex((f) => f.id === req.seg[1]);
+  const f = s.feeds[i];
+  if (!f) return notFound("feed");
+  return req.method === "PUT" ? listsPutFeed(s, l, i, f, req) : listsDeleteFeed(s, l, i, f, req);
+}
+
+function acceptHeldUpdate(s: DemoState, f: FeedDef, feedId: string, req: DemoRequest): Answer {
+  const done = s.ended[feedId];
+  if (done?.how === "discarded") return { status: 409, body: { error: { code: "conflict", message: "update 12 no longer waits" } } };
+  const accepted = done ?? { how: "accepted" as const, at: req.now, run: nextProviderRunId(s, f) };
+  if (!done) {
+    s.ended[feedId] = accepted;
+    // The bundles that use the feed are built again from the entries it has now.
+    for (const b of s.bundles) if ((b.def.feeds ?? []).some((x) => x.feed === feedId)) startBuild(s, b, req.now);
   }
-  if (seg[0] === "feeds" && seg.length === 2 && (method === "PUT" || method === "DELETE")) {
-    const i = s.feeds.findIndex((f) => f.id === seg[1]);
-    const f = s.feeds[i];
-    if (!f) return notFound("feed");
-    if (method === "PUT") {
-      // The body is the feed's intent (#70): what it runs with is resolved as core resolves it;
-      // its provider and file are core's to keep.
-      const intent = { ...(body as Record<string, unknown>), id: f.id, provider: f.provider ?? null, file: f.file ?? null, system: f.system ?? false };
-      l.intents[`feeds/${f.id}`] = intent;
-      s.feeds[i] = feedIntentView(intent).effective as FeedDef;
-      reconcile(s);
-      publish();
-      return ok({ id: f.id, entity: s.feeds[i], warnings: [] });
-    }
-    if (f.system) return { status: 403, body: { error: { code: "forbidden", message: `feed "${f.id}" is a system feed` } } };
-    s.feeds.splice(i, 1);
-    s.manualRuns.delete(f.id ?? "");
-    s.providerRuns.delete(f.id ?? "");
-    s.providerTotals.delete(f.id ?? "");
-    // A feed created again with its id starts from its defaults, not from what this one set.
-    Reflect.deleteProperty(l.intents, `feeds/${f.id}`);
-    const built = dropFeeds(s, new Set([f.id]), now);
-    const p = l.providers.find((x) => x.id === f.provider);
-    if (p && f.file) p.exclude = excludeFile(p.exclude, f.file);
-    if (p) keepSelection(l, p);
-    reconcile(s);
-    if (!built) publish();
-    return ok({ id: f.id, entity: null, warnings: [] });
-  }
-  if (provider && method === "PUT" && seg.length === 2) {
-    // The body is the provider's intent: pattern edits are prospective and keep existing feeds.
-    const intent = { ...(body as Record<string, unknown>), id: provider.id, system: provider.system ?? false };
-    const next = providerIntentView(intent).effective as FeedProviderDef;
-    l.providers = l.providers.map((p) => (p.id === provider.id ? next : p));
-    l.intents[`feed-providers/${provider.id ?? ""}`] = intent;
-    reconcile(s);
-    publish();
-    return ok({ id: provider.id, entity: next, warnings: [] });
-  }
-  // An admin ends the held update (API-NEEDS A-7): accept applies exactly the download reviewed.
-  if (method === "POST" && seg[0] === "feeds" && seg[2] === "runs" && (seg[4] === "accept" || seg[4] === "discard")) {
-    const f = s.feeds.find((x) => x.id === seg[1]);
-    if (f?.id !== "hagezi-pro" || seg[3] !== "12") return notFound("update");
-    const done = s.ended[f.id];
-    if (seg[4] === "accept") {
-      if (done?.how === "discarded") return { status: 409, body: { error: { code: "conflict", message: "update 12 no longer waits" } } };
-      const accepted = done ?? { how: "accepted" as const, at: now, run: nextProviderRunId(s, f) };
-      if (!done) {
-        s.ended[f.id] = accepted;
-        // The bundles that use the feed are built again from the entries it has now.
-        for (const b of s.bundles) if ((b.def.feeds ?? []).some((x) => x.feed === f.id)) startBuild(s, b, now);
-      }
-      publish();
-      return ok({ run: 12, state: "accepted", accepted_as: accepted.run, gate: null, reason: null, resolution: { how: "accepted", by: "admin", run: accepted.run, at: iso(accepted.at) } });
-    }
-    if (done?.how === "accepted") return { status: 409, body: { error: { code: "conflict", message: "update 12 no longer waits" } } };
-    s.ended[f.id] = done ?? { how: "discarded", at: now, run: 12 };
-    publish();
-    return ok(feedStatus(s, f, now).runs.find((r) => r.id === 12));
-  }
-  if (provider && method === "POST" && seg[2] === "check") {
+  req.publish();
+  return ok({ run: 12, state: "accepted", accepted_as: accepted.run, gate: null, reason: null, resolution: { how: "accepted", by: "admin", run: accepted.run, at: iso(accepted.at) } });
+}
+
+function listsResolveHeldUpdate(s: DemoState, req: DemoRequest): Answer {
+  const { seg, now, publish } = req;
+  const f = s.feeds.find((x) => x.id === seg[1]);
+  if (f?.id !== "hagezi-pro" || seg[3] !== "12") return notFound("update");
+  if (seg[4] === "accept") return acceptHeldUpdate(s, f, f.id, req);
+  const done = s.ended[f.id];
+  if (done?.how === "accepted") return { status: 409, body: { error: { code: "conflict", message: "update 12 no longer waits" } } };
+  s.ended[f.id] = done ?? { how: "discarded", at: now, run: 12 };
+  publish();
+  return ok(feedStatus(s, f, now).runs.find((r) => r.id === 12));
+}
+
+function listsPutProvider(s: DemoState, l: Lists, provider: FeedProviderDef, req: DemoRequest): Answer {
+  // The body is the provider's intent: pattern edits are prospective and keep existing feeds.
+  const intent = { ...(req.body as Record<string, unknown>), id: provider.id, system: provider.system ?? false };
+  const next = providerIntentView(intent).effective as FeedProviderDef;
+  l.providers = l.providers.map((p) => (p.id === provider.id ? next : p));
+  l.intents[`feed-providers/${provider.id ?? ""}`] = intent;
+  reconcile(s);
+  req.publish();
+  return ok({ id: provider.id, entity: next, warnings: [] });
+}
+
+function listsAddProviderFile(s: DemoState, l: Lists, provider: FeedProviderDef, req: DemoRequest): Answer {
+  const file = (req.body as { file: string }).file;
+  const baseName = file.slice(file.lastIndexOf("/") + 1).replace(/\.[a-z]+$/, "");
+  const id = `${provider.id}-${baseName}`.toLowerCase().replace(/[^a-z0-9-]+/g, "-");
+  const template = s.feeds.find((f) => f.provider === provider.id) ?? s.feeds[0];
+  s.feeds.push({ ...template, id, name: file, file, provider: provider.id, enabled: true, system: false } as FeedDef);
+  provider.files = [...(provider.files ?? []), { match: file, feed: (req.body as { feed: Record<string, unknown> }).feed }];
+  provider.exclude = (provider.exclude ?? []).filter((x) => x !== file);
+  keepSelection(l, provider);
+  req.publish();
+  return ok({ id: provider.id, entity: provider, warnings: [], feeds_added: [id] });
+}
+
+function listsWriteProvider(s: DemoState, l: Lists, req: DemoRequest): Answer | null {
+  const { method, seg, now } = req;
+  const provider = l.providers.find((p) => p.id === seg[1]);
+  if (!provider) return null;
+  if (method === "PUT" && seg.length === 2) return listsPutProvider(s, l, provider, req);
+  if (method === "POST" && seg[2] === "check") {
     l.checkAt[provider.id ?? ""] = now;
     return { status: 202, body: { result: "started" } };
   }
-  if (provider && method === "POST" && seg[2] === "files") {
-    const file = (body as { file: string }).file;
-    const id = `${provider.id}-${file.replace(/^.*\//, "").replace(/\.[a-z]+$/, "")}`.toLowerCase().replace(/[^a-z0-9-]+/g, "-");
-    const template = s.feeds.find((f) => f.provider === provider.id) ?? s.feeds[0];
-    s.feeds.push({ ...template, id, name: file, file, provider: provider.id, enabled: true, system: false } as FeedDef);
-    provider.files = [...(provider.files ?? []), { match: file, feed: (body as { feed: Record<string, unknown> }).feed }];
-    provider.exclude = (provider.exclude ?? []).filter((x) => x !== file);
-    keepSelection(l, provider);
-    publish();
-    return ok({ id: provider.id, entity: provider, warnings: [], feeds_added: [id] });
+  if (method === "POST" && seg[2] === "files") return listsAddProviderFile(s, l, provider, req);
+  return null;
+}
+
+function listsWrite(s: DemoState, l: Lists, req: DemoRequest): Answer | null {
+  const { method, seg } = req;
+  if (seg[0] === "feeds" && seg.length === 2 && (method === "PUT" || method === "DELETE")) {
+    return listsPutOrDeleteFeed(s, l, req);
+  }
+  // An admin ends the held update (API-NEEDS A-7): accept applies exactly the download reviewed.
+  if (method === "POST" && seg[0] === "feeds" && seg[2] === "runs" && (seg[4] === "accept" || seg[4] === "discard")) {
+    return listsResolveHeldUpdate(s, req);
+  }
+  if (seg[0] === "feed-providers" && seg.length >= 2) {
+    return listsWriteProvider(s, l, req);
   }
   return null;
+}
+
+export function lists(s: DemoState, req: DemoRequest): Answer | null {
+  const { method, path, seg, body } = req;
+  const l = listsOf(s);
+  // A bundle save may have taken a new feed in: its alert is resolved by then.
+  reconcile(s);
+  // A draft's view (#70): what a new provider of the module, or a feed of the format, inherits.
+  if (method === "POST" && path === "/feed-drafts/resolve") return ok(feedIntentView((body ?? {}) as Record<string, unknown>));
+  if (method === "POST" && seg[0] === "download-modules" && seg[2] === "resolve") return ok(providerIntentView({ ...((body ?? {}) as Record<string, unknown>), module: seg[1] }));
+  if (method === "GET") return listsGet(s, l, req);
+  return listsWrite(s, l, req);
 }
