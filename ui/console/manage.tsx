@@ -76,7 +76,7 @@ function PresetFields({
     <fieldset aria-label="Inheritance" className="preset-fields">
       {source}
       {presets.length > 0 && (
-        <div className={source ? "field" : "field preset-wide"}>
+        <div className="field preset-wide">
           <SettingLabel label="Preset" help="Use the preset’s defaults and customise individual settings as needed. Reset an override to follow the preset again." />
           <Choice
             label="Preset"
