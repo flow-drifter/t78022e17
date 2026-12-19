@@ -25,6 +25,7 @@ HTTP_TIMEOUT_SECONDS = 30
 MAX_PAGE_SIZE = 500
 MAX_PAGES = 20
 MAX_RULE_TAGS = 10
+MAX_RELATED_LOCATIONS = 100  # GitHub Code Scanning retains this many per result.
 
 PROJECT_KEY_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -605,10 +606,13 @@ def build_sarif(
         severity = str(issue.get("severity") or "MAJOR")
         message_text = str(issue.get("message") or rule_id)
         issue_key = str(issue.get("key") or "")
-        related = build_related_locations(issue, target.project_key)
+        all_related = build_related_locations(issue, target.project_key)
+        related = all_related[:MAX_RELATED_LOCATIONS]
         message_parts = [message_text]
         if related:
             message_parts.append(related_locations_line(related))
+        if len(related) < len(all_related):
+            message_parts.append(f"Showing {len(related)} of {len(all_related)} related locations.")
         if issue_key:
             message_parts.append(f"SonarQube Cloud issue: {build_issue_url(target, issue_key)}")
         full_message = "\n\n".join(message_parts)
