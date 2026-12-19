@@ -285,7 +285,7 @@ function NavGroups({
 }
 
 function useShellRail() {
-  const [desktopRail, setDesktopRail] = useState(false);
+  const [desktopRail, setDesktopRail] = useState(true);
   const [tabletRail, setTabletRail] = useState(true);
   const [narrow, setNarrow] = useState(() => matchMedia("(max-width: 1160px)").matches);
   useEffect(() => {
@@ -346,7 +346,7 @@ function ManageSidebar({
   go: Go;
 }) {
   return (
-    <nav ref={manageNav} id="management" aria-label="Manage" className={"manage-nav " + (manageMode ?? "auto")}>
+    <nav ref={manageNav} id="management" aria-label="Manage" className={"manage-nav " + (manageMode ?? "labels")}>
       <div className="manage-heading">
         <strong>Manage</strong>
         <button

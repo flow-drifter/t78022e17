@@ -45,7 +45,7 @@ try {
     await row.getByRole("button", { name: "No assignment" }).waitFor();
     assert.equal(await row.locator(".profile").count(), 0);
     await page.getByRole("button", { name: /Needs attention/ }).click();
-    await row.getByRole("link").click();
+    await row.getByRole("link", { name }).click();
     const panel = page.locator(".inspector");
     await panel.getByText("No assignment", { exact: true }).waitFor();
     assert.doesNotMatch(await panel.innerText(), /Effective protection|DNS is refused/);

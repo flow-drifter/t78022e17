@@ -69,24 +69,27 @@ try {
   await nav("unifi");
   console.log("Cancelled Back and Forward preserve the draft and the entire history");
   const deviceLabel = at('.sidebar a[href="#unifi"] span');
-  await page.setViewportSize({ width: 600, height: 800 });
   const toggleNav = page.getByRole("button", { name: "Toggle navigation" });
+  const manageLabel = at('.manage-nav a[href="#providers"] span');
+  assert.equal(await toggleNav.getAttribute("aria-expanded"), "false");
+  assert.equal(await deviceLabel.isVisible(), false);
+  await page.setViewportSize({ width: 600, height: 800 });
   await deviceLabel.waitFor({ state: "hidden" });
   await toggleNav.tap();
   await click("Manage");
   assert.equal(await deviceLabel.isVisible(), true);
   await nav("providers");
+  await manageLabel.waitFor();
   await row("HaGeZi");
   const menu = await at(".manage-nav").boundingBox();
   assert.ok(menu.x + menu.width <= (await at(".inspector").boundingBox()).x + 1);
   await nav("unifi");
-  await toggleNav.tap();
-  assert.equal(await deviceLabel.isVisible(), false);
   await page.setViewportSize({ width: 1366, height: 768 });
-  await deviceLabel.waitFor();
-  for (const expanded of [true, false]) {
+  await deviceLabel.waitFor({ state: "hidden" });
+  for (const expanded of [false, true]) {
     assert.equal(await deviceLabel.isVisible(), expanded);
     await click("Manage");
+    await manageLabel.waitFor();
     assert.equal(await deviceLabel.isVisible(), expanded);
     await nav("providers");
     assert.equal(await deviceLabel.isVisible(), expanded);
@@ -94,6 +97,11 @@ try {
     assert.equal(await deviceLabel.isVisible(), expanded);
     await click("Toggle navigation");
   }
+  await page.setViewportSize({ width: 600, height: 800 });
+  await deviceLabel.waitFor();
+  await toggleNav.tap();
+  await deviceLabel.waitFor({ state: "hidden" });
+  await page.setViewportSize({ width: 1366, height: 768 });
   for (const clients of [false, true]) {
     await row("Home gateway");
     await tab("Activity");
