@@ -17,6 +17,8 @@ updates:
       actions:
         patterns:
           - '*'
+  # The provider fixture fails even in a separate job (dependabot/dependabot-core#15936).
+  # Update it by hand as described in docs/ci-security.md. Daily advisories cover its lockfile.
   - package-ecosystem: cargo
     directories:
       - /
@@ -56,37 +58,6 @@ updates:
       - dependency-name: netlink-packet-core
         versions:
           - ">= 0.10"
-  # Kept in its own entry rather than the shared `directories` list above so any failure in the
-  # nested fixture workspace (which uses relative path dependencies outside its directory) cannot
-  # stop updates for the other Cargo workspaces.
-  - package-ecosystem: cargo
-    directory: /fixtures/provider-workspace
-    schedule:
-      interval: weekly
-      day: monday
-      time: "02:00"
-      timezone: Australia/Sydney
-    cooldown:
-      default-days: 3
-    open-pull-requests-limit: 2
-    groups:
-      cargo-minor-and-patch:
-        applies-to: version-updates
-        patterns:
-          - '*'
-        update-types:
-          - minor
-          - patch
-      cargo-security:
-        applies-to: security-updates
-        patterns:
-          - '*'
-      cargo-major:
-        applies-to: version-updates
-        patterns:
-          - '*'
-        update-types:
-          - major
   - package-ecosystem: npm
     directories:
       - /ui
