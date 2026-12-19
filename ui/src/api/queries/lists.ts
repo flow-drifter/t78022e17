@@ -21,7 +21,7 @@ import type {
   TrialOutcome,
   TrialResults,
 } from "../types";
-import { entityWrite, invalidateConfig, invalidateProviders } from "./entities";
+import { entityWrite, invalidateConfig, invalidateProviders, refreshConfig } from "./entities";
 import { qk } from "./keys";
 
 export function useFeedStatuses(refetchInterval?: number) {
@@ -345,10 +345,10 @@ export function useApplyProviderFiles() {
       entityWrite("feed-providers", id, () =>
         unwrap(client.POST("/api/ui/v1/feed-providers/{id}/files/apply", { params: { path: { id } }, body })),
       ),
-    onSettled: () => {
-      invalidateConfig(qc, "feed-providers");
+    onSettled: async () => {
       invalidateConfig(qc, "feeds");
       invalidateConfig(qc, "bundles");
+      await refreshConfig(qc, "feed-providers");
     },
   });
 }

@@ -1164,8 +1164,16 @@ function ProviderFilesTab({
       {hasSkipped && status?.skipped && (
         <ProviderSkippedFilesSection providerId={provider.id} statusSkipped={status.skipped} />
       )}
-      {listsFiles && (
+      {(listsFiles || currentGlob !== "") && (
         <Section title="Prospective inclusion pattern">
+          {!listsFiles && (
+            <Note severity="warning">
+              <p>
+                This provider currently serves a single file and cannot list members. Clear the pattern below to
+                remove it.
+              </p>
+            </Note>
+          )}
           <p>
             Optional single glob pattern for future discoveries. Existing feeds and bundle memberships stay unchanged
             until you remove them explicitly below.
@@ -1483,9 +1491,7 @@ export function LiveProviderInspector({
     (p): p is FeedProviderDef & { id: string } => p.id === providerId,
   );
   const mod = modulesQuery.data?.find((m) => m.id === provider?.module);
-  const listsFiles = mod
-    ? mod.lists_files
-    : provider?.module === "github" || provider?.module === "emerging_threats";
+  const listsFiles = statusQuery.data?.lists_files ?? false;
   const allowedFormats = useMemo(
     () => moduleFormats(mod).map((value) => ({ value, label: feedFormatLabel(value) })),
     [mod],

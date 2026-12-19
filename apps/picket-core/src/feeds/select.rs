@@ -98,6 +98,14 @@ fn first_match(
     })
 }
 
+/// Whether `p` currently accepts multi-file listings and glob inclusion patterns:
+/// its module can list files for `p.config`, and either it has no single fixed file
+/// (e.g. GitHub, Emerging Threats, MISP, explicit HTTP `tar`) or Core has already
+/// recorded a multi-file listing for it (e.g. HTTP `auto` or `gzip` after archive discovery).
+pub fn lists_files(p: &FeedProviderDef, m: &dyn DownloadModule, has_listing: bool) -> bool {
+    m.can_list(&p.config) && (m.fixed_file_for(&p.config).is_none() || has_listing)
+}
+
 /// The first matching entry's template, respecting exclusions.
 pub fn selects(p: &FeedProviderDef, m: &dyn DownloadModule, file: &str) -> Option<Option<Value>> {
     let entries = entries(p, m);

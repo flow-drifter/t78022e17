@@ -1125,6 +1125,7 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
           checks_24h: 3,
           failures_24h: 0,
           feeds: ["existing-feed"],
+          lists_files: true,
           listing_incomplete: false,
           skipped: { provider_cap: 2, install_limit: 1, pending: 1, cap: 50, limit: 500 },
           trigger: "dynamic",

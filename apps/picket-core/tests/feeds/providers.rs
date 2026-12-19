@@ -3851,3 +3851,507 @@ async fn http_multi_format_sources_preserve_ambiguity_and_handle_empty_and_faile
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(v["added"], json!(["http-tar-bare"]));
 }
+
+/// Core exposes provider-specific `lists_files` capability on provider status:
+/// - true at creation for listing modules and explicit HTTP `tar` (even before discovery);
+/// - false for HTTP `auto` before archive discovery and for single-file sources (`archive: none`,
+///   plain responses, standalone gzip, alphaMountain);
+/// - flips true for HTTP `auto` once an archive listing is discovered, and back to false if the
+///   source reverts to a single response;
+/// - saving and reloading a glob selects newly discovered matching members (including cached
+///   listings on 304 Not Modified) while preserving existing feeds and bundle memberships.
+#[tokio::test(flavor = "multi_thread")]
+async fn http_archive_capability_and_glob_selection_preserve_existing_membership() {
+    use picket_provider_sdk::testkit::{gzip, tar};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    const HTTP_HOST: &str = "lists.example";
+
+    #[derive(Clone)]
+    struct VersionedBody {
+        etag: &'static str,
+        body: Vec<u8>,
+    }
+
+    let tar_state = Arc::new(Mutex::new(VersionedBody {
+        etag: "\"tar-v1\"",
+        body: tar(&[
+            (b"lists/one.txt", 0, b"0.0.0.0 tar-one.example\n"),
+            (b"other/skip.txt", 0, b"||tar-skip.example^\n"),
+        ]),
+    }));
+    let auto_state = Arc::new(Mutex::new(VersionedBody {
+        etag: "\"auto-plain\"",
+        body: b"||auto-single.example^\n".to_vec(),
+    }));
+    let revert_state = Arc::new(Mutex::new(VersionedBody {
+        etag: "\"revert-tar\"",
+        body: tar(&[(b"lists/a.txt", 0, b"0.0.0.0 revert-a.example\n")]),
+    }));
+    let auto_304_hits = Arc::new(AtomicUsize::new(0));
+
+    let single_gz = gzip(b"||gz-single.example^\n");
+    let tar_gz = gzip(&tar(&[(b"lists/gz.txt", 0, b"0.0.0.0 tar-gz.example\n")]));
+    let none_tar = tar(&[(b"lists/a.txt", 0, b"||none-a.example^\n")]);
+
+    let tar_srv = Arc::clone(&tar_state);
+    let auto_srv = Arc::clone(&auto_state);
+    let revert_srv = Arc::clone(&revert_state);
+    let auto_304_srv = Arc::clone(&auto_304_hits);
+
+    let reply_versioned =
+        |seen: &Seen, st: &Arc<Mutex<VersionedBody>>, hits_304: Option<&Arc<AtomicUsize>>| {
+            let cur = st.lock().unwrap().clone();
+            if seen.header("if-none-match") == Some(cur.etag) {
+                if let Some(counter) = hits_304 {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+                Reply::status(304).header("etag", cur.etag)
+            } else {
+                Reply::ok(cur.body).header("etag", cur.etag)
+            }
+        };
+
+    let srv = TestServer::start(&[HTTP_HOST], move |s: &Seen| match s.path.as_str() {
+        "/single.txt" => Reply::ok("||single.example^\n"),
+        "/single.txt.gz" => Reply::ok(single_gz.clone()),
+        "/bundle.tar.gz" => Reply::ok(tar_gz.clone()),
+        "/none.tar" => Reply::ok(none_tar.clone()),
+        "/bundle.tar" => reply_versioned(s, &tar_srv, None),
+        "/auto" => reply_versioned(s, &auto_srv, Some(&auto_304_srv)),
+        "/revert" => reply_versioned(s, &revert_srv, None),
+        _ => Reply::status(404),
+    })
+    .await;
+
+    let c = core_with(Some(&srv), None).await;
+
+    let provider_checks = |pid: &'static str| {
+        let c = &c;
+        async move {
+            q_i64(
+                c,
+                "SELECT count(*) FROM feed_provider_checks WHERE provider_id = ?1",
+                pid,
+            )
+            .await
+        }
+    };
+
+    let run_check = |pid: &'static str| {
+        let c = &c;
+        async move {
+            settle(c, pid).await;
+            let before = provider_checks(pid).await;
+            check_provider(c, pid).await;
+            wait_until("provider check recorded", || async {
+                provider_checks(pid).await > before && !c.state.feeds.is_checking(pid)
+            })
+            .await;
+            settle(c, pid).await;
+        }
+    };
+
+    // 1. Create providers covering static listing, explicit tar, auto discovery, and single-file sources.
+    for body in [
+        json!({
+            "id": "gh-idle",
+            "name": "GH Idle",
+            "enabled": false,
+            "module": "github",
+            "config": {"owner": "org", "repo": "lists"}
+        }),
+        json!({
+            "id": "am-single",
+            "name": "AlphaMountain",
+            "enabled": false,
+            "module": "alphamountain_threat_1000",
+            "config": {"min_risk_score": 7.0}
+        }),
+        json!({
+            "id": "http-none",
+            "name": "HTTP None",
+            "enabled": false,
+            "module": "http",
+            "config": {"url": format!("https://{HTTP_HOST}/none.tar"), "archive": "none"}
+        }),
+        json!({
+            "id": "http-gz",
+            "name": "HTTP Standalone Gzip",
+            "enabled": false,
+            "module": "http",
+            "config": {"url": format!("https://{HTTP_HOST}/single.txt.gz")}
+        }),
+        json!({
+            "id": "http-gzip-tar",
+            "name": "HTTP Explicit Gzip Tar",
+            "enabled": false,
+            "module": "http",
+            "config": {"url": format!("https://{HTTP_HOST}/bundle.tar.gz"), "archive": "gzip"}
+        }),
+        json!({
+            "id": "http-tar",
+            "name": "HTTP Explicit Tar",
+            "enabled": false,
+            "module": "http",
+            "config": {"url": format!("https://{HTTP_HOST}/bundle.tar"), "archive": "tar"}
+        }),
+        json!({
+            "id": "http-auto",
+            "name": "HTTP Auto",
+            "enabled": false,
+            "module": "http",
+            "config": {"url": format!("https://{HTTP_HOST}/auto")}
+        }),
+        json!({
+            "id": "http-revert",
+            "name": "HTTP Revert",
+            "enabled": false,
+            "module": "http",
+            "config": {"url": format!("https://{HTTP_HOST}/revert")}
+        }),
+    ] {
+        let (st, v) = post(&c, "/feed-providers", body).await;
+        assert_eq!(st, StatusCode::CREATED, "{v}");
+    }
+
+    // Before any check: github and explicit tar report lists_files=true; auto and single-file report false.
+    for (id, expected) in [
+        ("gh-idle", true),
+        ("http-tar", true),
+        ("am-single", false),
+        ("http-none", false),
+        ("http-gz", false),
+        ("http-gzip-tar", false),
+        ("http-auto", false),
+        ("http-revert", false),
+    ] {
+        let st = get_json(&c, &format!("/feed-providers/{id}/status")).await;
+        assert_eq!(st["lists_files"], expected, "{id}: {st}");
+    }
+    let all_status = get_json(&c, "/feed-provider-status?limit=50").await;
+    let status_by_id: std::collections::BTreeMap<String, bool> = all_status["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["provider"].as_str().unwrap().to_string(),
+                row["lists_files"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(status_by_id.get("http-tar"), Some(&true));
+    assert_eq!(status_by_id.get("http-auto"), Some(&false));
+    assert_eq!(status_by_id.get("http-none"), Some(&false));
+
+    // Config change via PUT immediately updates GET /feed-providers/{id}/status lists_files.
+    let mut toggle = get_json(&c, "/feed-providers/http-none").await;
+    toggle["config"]["archive"] = json!("tar");
+    let (st, v) = put(&c, "/feed-providers/http-none", toggle.clone()).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(
+        get_json(&c, "/feed-providers/http-none/status").await["lists_files"],
+        true
+    );
+    toggle["config"]["archive"] = json!("none");
+    let (st, v) = put(&c, "/feed-providers/http-none", toggle).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(
+        get_json(&c, "/feed-providers/http-none/status").await["lists_files"],
+        false
+    );
+
+    // 2. Single-file HTTP sources (archive: none and standalone gzip) stay lists_files=false after check.
+    for pid in ["http-none", "http-gz"] {
+        let mut p = get_json(&c, &format!("/feed-providers/{pid}")).await;
+        p["enabled"] = json!(true);
+        let (st, v) = put(&c, &format!("/feed-providers/{pid}"), p).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        wait_until("single-file check completed", || async {
+            provider_checks(pid).await >= 1 && !c.state.feeds.is_checking(pid)
+        })
+        .await;
+        settle(&c, pid).await;
+        let st_json = get_json(&c, &format!("/feed-providers/{pid}/status")).await;
+        assert_eq!(st_json["lists_files"], false, "{pid}: {st_json}");
+        assert!(st_json["listing"].is_null(), "{pid}: {st_json}");
+    }
+
+    // 3. Explicit tar: save and reload a glob BEFORE discovery, then verify initial discovery,
+    //    bundle membership preservation, and newly discovered matching member selection.
+    let (st, v) = post(
+        &c,
+        "/feed-providers/http-tar/files/apply",
+        json!({"inclusion_pattern": "lists/*.txt"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let reloaded_tar = get_json(&c, "/feed-providers/http-tar").await;
+    assert_eq!(reloaded_tar["files"], json!([{"match": "lists/*.txt"}]));
+
+    let mut enable_tar = reloaded_tar;
+    enable_tar["enabled"] = json!(true);
+    let (st, v) = put(&c, "/feed-providers/http-tar", enable_tar).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    wait_until("explicit tar discovers lists/one.txt", || async {
+        c.state.feeds.def("http-tar-lists-one").is_some() && !c.state.feeds.is_checking("http-tar")
+    })
+    .await;
+    settle(&c, "http-tar").await;
+    assert!(c.state.feeds.def("http-tar-other-skip").is_none());
+    let tar_status = get_json(&c, "/feed-providers/http-tar/status").await;
+    assert_eq!(tar_status["lists_files"], true);
+    assert_eq!(tar_status["listing"]["files"], 2);
+
+    // Attach existing tar feed to block-common.
+    let mut bc = get_json(&c, "/bundles/block-common").await;
+    bc["feeds"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"feed": "http-tar-lists-one"}));
+    let (st, v) = put(&c, "/bundles/block-common", bc).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    // Publish v2 of bundle.tar with a newly discovered matching member and a non-matching member.
+    *tar_state.lock().unwrap() = VersionedBody {
+        etag: "\"tar-v2\"",
+        body: tar(&[
+            (b"lists/one.txt", 0, b"0.0.0.0 tar-one.example\n"),
+            (b"lists/two.txt", 0, b"0.0.0.0 tar-two.example\n"),
+            (b"other/skip.txt", 0, b"||tar-skip.example^\n"),
+            (b"other/two.txt", 0, b"||tar-other-two.example^\n"),
+        ]),
+    };
+    run_check("http-tar").await;
+    assert!(
+        c.state.feeds.def("http-tar-lists-two").is_some(),
+        "newly discovered matching tar member must be selected"
+    );
+    assert!(c.state.feeds.def("http-tar-other-two").is_none());
+    assert!(c.state.feeds.def("http-tar-lists-one").is_some());
+    let bc_after_tar = get_json(&c, "/bundles/block-common").await;
+    assert!(
+        bc_after_tar["feeds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["feed"] == "http-tar-lists-one"),
+        "existing tar feed bundle membership must be preserved: {bc_after_tar}"
+    );
+
+    // Clearing the glob on an archive provider removes only the glob and keeps existing feeds and
+    // bundle memberships intact.
+    let (st, v) = post(
+        &c,
+        "/feed-providers/http-tar/files/apply",
+        json!({"inclusion_pattern": ""}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(get_json(&c, "/feed-providers/http-tar").await["files"], json!([]));
+    assert!(c.state.feeds.def("http-tar-lists-one").is_some());
+    assert!(c.state.feeds.def("http-tar-lists-two").is_some());
+    let bc_after_clear = get_json(&c, "/bundles/block-common").await;
+    assert!(
+        bc_after_clear["feeds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["feed"] == "http-tar-lists-one"),
+        "clearing glob must preserve existing bundle membership: {bc_after_clear}"
+    );
+
+    // Explicit `archive: gzip` serving a tar.gz flips lists_files from false to true on discovery.
+    let mut enable_gzip_tar = get_json(&c, "/feed-providers/http-gzip-tar").await;
+    enable_gzip_tar["enabled"] = json!(true);
+    let (st, v) = put(&c, "/feed-providers/http-gzip-tar", enable_gzip_tar).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    wait_until("explicit gzip tar.gz discovered", || async {
+        provider_checks("http-gzip-tar").await >= 1 && !c.state.feeds.is_checking("http-gzip-tar")
+    })
+    .await;
+    settle(&c, "http-gzip-tar").await;
+    let gzip_tar_status = get_json(&c, "/feed-providers/http-gzip-tar/status").await;
+    assert_eq!(gzip_tar_status["lists_files"], true, "{gzip_tar_status}");
+    assert_eq!(gzip_tar_status["listing"]["files"], 1, "{gzip_tar_status}");
+
+    // 4. Automatic discovery (archive: auto):
+    //    a) Before discovery and while serving a plain file, lists_files=false and globs are refused.
+    let (st, v) = post(
+        &c,
+        "/feed-providers/http-auto/files/apply",
+        json!({"inclusion_pattern": "lists/*.txt"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert!(
+        v["error"]["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["code"] == "glob_needs_listing"),
+        "{v}"
+    );
+
+    let mut enable_auto = get_json(&c, "/feed-providers/http-auto").await;
+    enable_auto["enabled"] = json!(true);
+    let (st, v) = put(&c, "/feed-providers/http-auto", enable_auto).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    wait_until("auto single-file check completes", || async {
+        provider_checks("http-auto").await >= 1 && !c.state.feeds.is_checking("http-auto")
+    })
+    .await;
+    settle(&c, "http-auto").await;
+    let auto_before = get_json(&c, "/feed-providers/http-auto/status").await;
+    assert_eq!(auto_before["lists_files"], false, "{auto_before}");
+    assert!(auto_before["listing"].is_null(), "{auto_before}");
+
+    //    b) Switch /auto to a tar.gz archive: Core discovers the listing and flips lists_files=true.
+    *auto_state.lock().unwrap() = VersionedBody {
+        etag: "\"auto-tar-v1\"",
+        body: gzip(&tar(&[
+            (b"lists/existing.txt", 0, b"0.0.0.0 auto-existing.example\n"),
+            (b"lists/pending.txt", 0, b"0.0.0.0 auto-pending.example\n"),
+            (b"other/skip.txt", 0, b"||auto-skip.example^\n"),
+        ])),
+    };
+    run_check("http-auto").await;
+    let auto_discovered = get_json(&c, "/feed-providers/http-auto/status").await;
+    assert_eq!(auto_discovered["lists_files"], true, "{auto_discovered}");
+    assert_eq!(auto_discovered["listing"]["files"], 3, "{auto_discovered}");
+
+    //    c) Add lists/existing.txt into block-common, confirm its version against the archive,
+    //       then save and reload glob `lists/*.txt`.
+    let (st, v) = post(
+        &c,
+        "/feed-providers/http-auto/files/apply",
+        json!({
+            "add": [{"file": "lists/existing.txt", "format": "hosts", "bundles": ["block-common"]}]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["added"], json!(["http-auto-lists-existing"]));
+    // Confirm the archive validator covers lists/existing.txt before adding the glob.
+    run_check("http-auto").await;
+    let hits_before_glob = auto_304_hits.load(Ordering::Relaxed);
+
+    let (st, v) = post(
+        &c,
+        "/feed-providers/http-auto/files/apply",
+        json!({"inclusion_pattern": "lists/*.txt"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    let reloaded_auto = get_json(&c, "/feed-providers/http-auto").await;
+    assert!(
+        reloaded_auto["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["match"] == "lists/*.txt"),
+        "saved glob must reload on auto archive provider: {reloaded_auto}"
+    );
+    let bc_after_glob = get_json(&c, "/bundles/block-common").await;
+    assert!(
+        bc_after_glob["feeds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["feed"] == "http-auto-lists-existing"),
+        "existing archive feed bundle membership must be preserved on glob save: {bc_after_glob}"
+    );
+
+    //    d) On an unchanged archive check (304 Not Modified -> no fresh listing), Core still
+    //       auto-probes unprobed matching members from the cached listing (lists/pending.txt).
+    run_check("http-auto").await;
+    assert!(
+        auto_304_hits.load(Ordering::Relaxed) > hits_before_glob,
+        "conditional check should have hit 304 Not Modified"
+    );
+    assert!(
+        c.state.feeds.def("http-auto-lists-pending").is_some(),
+        "matching member in stored archive listing must be probed and selected on 304"
+    );
+
+    //    e) Publish v2 adding newly discovered lists/new.txt and non-matching other/new.txt.
+    *auto_state.lock().unwrap() = VersionedBody {
+        etag: "\"auto-tar-v2\"",
+        body: gzip(&tar(&[
+            (b"lists/existing.txt", 0, b"0.0.0.0 auto-existing.example\n"),
+            (b"lists/pending.txt", 0, b"0.0.0.0 auto-pending.example\n"),
+            (b"lists/new.txt", 0, b"0.0.0.0 auto-new.example\n"),
+            (b"other/skip.txt", 0, b"||auto-skip.example^\n"),
+            (b"other/new.txt", 0, b"||auto-other-new.example^\n"),
+        ])),
+    };
+    run_check("http-auto").await;
+    assert!(
+        c.state.feeds.def("http-auto-lists-new").is_some(),
+        "newly discovered matching auto-archive member must be selected"
+    );
+    assert!(c.state.feeds.def("http-auto-other-new").is_none());
+    assert!(c.state.feeds.def("http-auto-lists-existing").is_some());
+    assert!(c.state.feeds.def("http-auto").is_some());
+    let bc_final = get_json(&c, "/bundles/block-common").await;
+    assert!(
+        bc_final["feeds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["feed"] == "http-auto-lists-existing"),
+        "existing archive feed bundle membership must remain intact after new discovery: {bc_final}"
+    );
+
+    // 5. Reverting an auto archive back to a single response clears listing and flips lists_files=false.
+    let mut enable_revert = get_json(&c, "/feed-providers/http-revert").await;
+    enable_revert["enabled"] = json!(true);
+    let (st, v) = put(&c, "/feed-providers/http-revert", enable_revert).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    wait_until("revert provider discovers tar", || async {
+        provider_checks("http-revert").await >= 1 && !c.state.feeds.is_checking("http-revert")
+    })
+    .await;
+    settle(&c, "http-revert").await;
+    assert_eq!(
+        get_json(&c, "/feed-providers/http-revert/status").await["lists_files"],
+        true
+    );
+    // Save a glob while the listing is present, then revert to a single response and clear the
+    // stale glob via files/apply.
+    let (st, v) = post(
+        &c,
+        "/feed-providers/http-revert/files/apply",
+        json!({"inclusion_pattern": "lists/*.txt"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    *revert_state.lock().unwrap() = VersionedBody {
+        etag: "\"revert-plain\"",
+        body: b"||back-to-single.example^\n".to_vec(),
+    };
+    run_check("http-revert").await;
+    let reverted = get_json(&c, "/feed-providers/http-revert/status").await;
+    assert_eq!(reverted["lists_files"], false, "{reverted}");
+    assert!(reverted["listing"].is_null(), "{reverted}");
+
+    let (st, v) = post(
+        &c,
+        "/feed-providers/http-revert/files/apply",
+        json!({"inclusion_pattern": ""}),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "clearing stale glob after revert must succeed: {v}"
+    );
+    assert_eq!(
+        get_json(&c, "/feed-providers/http-revert").await["files"],
+        json!([])
+    );
+}

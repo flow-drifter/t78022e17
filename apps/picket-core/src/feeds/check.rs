@@ -1077,7 +1077,7 @@ async fn finish_feeds(
     if has_globs && let Some(m) = &module {
         let effective_listing = match &listing {
             Some(l) => Some(l.clone()),
-            None if m.lists_files() => {
+            None if retain_listing && m.can_list(&pdef.config) => {
                 let pid_l = provider.clone();
                 state
                     .db
