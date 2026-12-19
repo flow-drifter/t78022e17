@@ -2,11 +2,13 @@
 // offline, a key waiting for approval, edge conditions and history, and a LAN CA whose
 // zones can be changed. It wraps the rest of the demo's API (`inner`): what it does not answer
 // itself it passes on, and it adds what the edges report to the edge reads.
+import { HOME_CA_PEM } from "./home-ca";
 import { intents } from "./intents";
 import { edgeIntentView } from "../src/test/local-core";
 import { demoRetentionH } from "./system";
 import { diagLog } from "./diagnostics";
-import { createHash, X509Certificate } from "node:crypto";
+import { certificateSummary } from "./certificate-summary";
+import { createHash } from "node:crypto";
 import type { Settings } from "../src/api/types";
 import { hex, iso, type DemoState } from "./seed";
 import { NetStore, SECURITY_GROUP, SYSTEM_GROUP, viewOf } from "../src/test/net-model";
@@ -61,33 +63,6 @@ function demoNet(): NetStore {
     [SYSTEM_GROUP, SECURITY_GROUP, { id: "quad9", name: "Quad9", preset: { id: "quad9", params: {} }, exclude: ["v6a", "v6b"], upstreams: ["quad9-ecs"] }, { id: "lan", name: "Home router", upstreams: ["router"], strategy: "failover" }],
   );
 }
-
-/** Two self-signed home CAs, made once with openssl (their keys thrown away): the demo's trust store. */
-const HOME_CA_PEM = `-----BEGIN CERTIFICATE-----
-MIIBszCCAVmgAwIBAgIUEOFsqTXVet8TrIAxRUzIE69EPEgwCgYIKoZIzj0EAwIw
-LjEaMBgGA1UECgwRRXhhbXBsZSBob3VzZWhvbGQxEDAOBgNVBAMMB0hvbWUgQ0Ew
-IBcNMjYxMjA1MDY1NDMxWhgPMjEyNjExMTEwNjU0MzFaMC4xGjAYBgNVBAoMEUV4
-YW1wbGUgaG91c2Vob2xkMRAwDgYDVQQDDAdIb21lIENBMFkwEwYHKoZIzj0CAQYI
-KoZIzj0DAQcDQgAEgmraVy1Jo6ALSBG95lxHbMolVwETGtJObhWCzgAPIwyp1tU5
-uhTMSFNkJtjyRNa3gixeu+BsoQFpbWjSQnVqhKNTMFEwHQYDVR0OBBYEFE8ipdNm
-yg7o92y+tLs/88l/rJewMB8GA1UdIwQYMBaAFE8ipdNmyg7o92y+tLs/88l/rJew
-MA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIhAJptwSqSIVxdP7Bu
-zrynpVhQIItQXsYPkJWsJcs57CmoAiAUTVbRXded3sBGD0INN9lIxqDPKON7QVzk
-WWoCB0mZXA==
------END CERTIFICATE-----
------BEGIN CERTIFICATE-----
-MIIBvjCCAWOgAwIBAgIUQQs5lYFCFJMsOj38oqa7yo93pyUwCgYIKoZIzj0EAwIw
-MzEaMBgGA1UECgwRRXhhbXBsZSBob3VzZWhvbGQxFTATBgNVBAMMDEhvbWUgQ0Eg
-MjAyNzAgFw0yNjEyMDUwNjU0MzFaGA8yMTI2MTExMTA2NTQzMVowMzEaMBgGA1UE
-CgwRRXhhbXBsZSBob3VzZWhvbGQxFTATBgNVBAMMDEhvbWUgQ0EgMjAyNzBZMBMG
-ByqGSM49AgEGCCqGSM49AwEHA0IABAYxueGhHIZFatdFV/ovWuMQ4OrhEgt2o8IM
-xovrMys2SQNCSOIeSl23IIZnfEO1rwOb2xPG984lbfojAos/mrejUzBRMB0GA1Ud
-DgQWBBR6qC9Y/n4ij/dq3yEs7wzN/xeWMzAfBgNVHSMEGDAWgBR6qC9Y/n4ij/dq
-3yEs7wzN/xeWMzAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0kAMEYCIQC/
-C2XWIJ4nuTZOw5dPe1/pNlJBboDO7gz/Ntty+/733QIhAMeWEPi+bpe78IVsFED8
-S78VhpPZmatLtkzIs3Tb1D18
------END CERTIFICATE-----
-`;
 
 const states = new WeakMap<DemoState, Network>();
 
@@ -178,10 +153,7 @@ function readCertificates(pem: string, mozillaRoots = false): { certificates: Re
   if ("refusal" in read) return read;
   try {
     return {
-      certificates: read.blocks.map((b) => {
-        const c = new X509Certificate(b);
-        return { subject: c.subject.replace(/\n/g, ", "), issuer: c.issuer.replace(/\n/g, ", "), not_before: new Date(c.validFrom).toISOString(), not_after: new Date(c.validTo).toISOString(), ca: c.ca };
-      }),
+      certificates: read.blocks.map(certificateSummary),
     };
   } catch {
     return { refusal: "a block that isn't an X.509 certificate" };
@@ -349,71 +321,6 @@ function lancaView(s: DemoState, n: Network, now: number, name: string | undefin
   };
 }
 
-const MIB = 1024 * 1024;
-
-/**
- * An edge's own measurements in their real units. The rest of the demo draws every series as a
- * small wave (`v`, about 0 to 12); here each named series gets the size it has on an edge, so
- * memory is in bytes, a counter in its step's units and the limits sit where they would.
- */
-const FW_MAXELEM = 262_144;
-
-const EDGE_SERIES: Record<string, (v: number, t: number, step: number) => number> = {
-  "cgroup_mem.unit": (v) => Math.round((300 + v * 9) * MIB),
-  rss: (v) => Math.round((210 + v * 7) * MIB),
-  bundle_mem: (v) => Math.round((96 + v) * MIB),
-  "cgroup_mem.helper_rss": (v) => Math.round((14 + v * 0.4) * MIB),
-  mem_available: (v) => Math.round((1_450 - v * 25) * MIB),
-  "cpu_ms.edge": (v, _t, step) => Math.round(step * 1000 * (0.015 + v * 0.008)),
-  "cpu_ms.helper": (v, _t, step) => Math.round(step * 1000 * (0.002 + v * 0.0008)),
-  "spool.bytes": (v) => Math.round(v * 48 * 1024),
-  "spool.oldest_ts": (v, t) => t - Math.round(4 + v * 2),
-  "disk.data_dir.used": (v) => Math.round((420 + v) * MIB),
-  "disk.data_dir.free": (v) => Math.round((5_300 - v) * MIB),
-  "disk.ssd_dir.used": (v) => Math.round((2_100 + v * 3) * MIB),
-  "disk.ssd_dir.free": (v) => Math.round((112_000 - v * 3) * MIB),
-  "disk.data_dir.size": () => 6_144 * MIB,
-  "disk.data_dir.reserved": () => 308 * MIB,
-  "disk.data_dir.floor": () => 512 * MIB,
-  "disk.ssd_dir.size": () => 120_000 * MIB,
-  "disk.ssd_dir.reserved": () => 5_900 * MIB,
-  "disk.ssd_dir.floor": () => 2_048 * MIB,
-  host_mem_size: () => 3_000_000_000,
-  cgroup_mem_limit: () => 768 * MIB,
-  host_zram_mem_used: (v) => Math.round((28 + v) * MIB),
-  host_cpu_busy_ratio: (v) => Math.round((0.08 + v * 0.02) * 1000) / 1000,
-  host_cpu_count: () => 4,
-  cgroup_cpu_throttled_ms: (v) => (v > 9 ? Math.round(v * 6) : 0),
-  tls_refused_unlogged: (v) => (v > 9 ? 1 : 0),
-  panics: () => 0,
-  fw_repairs: (v) => (v > 10 ? 1 : 0),
-};
-
-/** The series an edge splits by a label, with its values' lines, each sized as above. */
-const SPLIT_SERIES: Record<string, { label: string; lines: Record<string, (v: number) => number> }> = {
-  "fw.entries": { label: "set", lines: { picket4: (v) => Math.round(9_000 + v * 1_400), picket6: (v) => Math.round(2_500 + v * 400), "picket-g4": () => 0, "picket-g6": () => 0 } },
-  "fw.max": { label: "set", lines: { picket4: () => FW_MAXELEM, picket6: () => FW_MAXELEM, "picket-g4": () => FW_MAXELEM, "picket-g6": () => FW_MAXELEM } },
-  convergence_lag_s: { label: "kind", lines: { config: (v) => Math.round((2 + v * 0.5) * 10) / 10, bundle: (v) => Math.round((5 + v * 0.7) * 10) / 10, verdict_set: (v) => Math.round((1 + v * 0.2) * 10) / 10 } },
-  activations_failed: { label: "kind", lines: { config: () => 0, bundle: () => 0 } },
-  fw_drift: { label: "kind", lines: { missing: () => 0, unknown: () => 0, longer: () => 0 } },
-  fw_servfail: { label: "cause", lines: { ack_timeout: (v) => (v > 10 ? 1 : 0), set_full: () => 0 } },
-  host_swap_used: { label: "backing", lines: { disk: (v) => Math.round((6 + v) * MIB), zram: (v) => Math.round((90 + v * 4) * MIB) } },
-  host_swap_size: { label: "backing", lines: { disk: () => 512 * MIB, zram: () => 1_024 * MIB } },
-  "disk.ssd_dir.parts": { label: "part", lines: { bundles: (v) => Math.round((1_950 + v * 2) * MIB), spool: (v) => Math.round(v * 48 * 1024), verdicts: () => 2 * MIB, logs: (v) => Math.round((140 + v) * MIB) } },
-};
-
-function edgeMetrics(body: { step_s: number; series: { name: string; labels: Record<string, string>; points: [number, number][] }[] }) {
-  return {
-    ...body,
-    series: body.series.flatMap((l) => {
-      const split = SPLIT_SERIES[l.name];
-      if (split) return Object.entries(split.lines).map(([value, f]) => ({ ...l, labels: { ...l.labels, [split.label]: value }, points: l.points.map(([t, v]): [number, number] => [t, f(v)]) }));
-      const f = EDGE_SERIES[l.name];
-      return f ? { ...l, points: l.points.map(([t, v]): [number, number] => [t, f(v, t, body.step_s)]) } : l;
-    }),
-  };
-}
-
 /** The demo's root as core serves it outside the UI API (`/lanca/ca.pem`, `/lanca/ca.crt`), or null for another path. */
 export function rootFile(s: DemoState, path: string): { type: string; body: string | Buffer } | null {
   const n = network(s);
@@ -438,10 +345,10 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
       // Upstreams and groups with live defaults (#12): the store's, resolved as core resolves them.
       if (path === "/upstreams") return ok(page(n.net.allUpstreams()));
       if (path === "/upstream-groups") return ok(page(n.net.allGroups()));
-      if (seg[0] === "upstreams" && seg.length === 2) return n.net.upstream(seg[1]) ? ok(n.net.upstream(seg[1])) : refuse(404, "not_found", "no such upstream");
-      if (seg[0] === "upstream-groups" && seg.length === 2) return n.net.group(seg[1]) ? ok(n.net.group(seg[1])) : refuse(404, "not_found", "no such upstream group");
-      if (seg[0] === "upstreams" && seg[2] === "resolved") return n.net.upstreamView(seg[1]) ? ok(n.net.upstreamView(seg[1])) : refuse(404, "not_found", "no such upstream");
-      if (seg[0] === "upstream-groups" && seg[2] === "resolved") return n.net.groupView(seg[1]) ? ok(n.net.groupView(seg[1])) : refuse(404, "not_found", "no such upstream group");
+      if (seg[0] === "upstreams" && seg.length === 2) return n.net.upstream(seg[1] ?? "") ? ok(n.net.upstream(seg[1] ?? "")) : refuse(404, "not_found", "no such upstream");
+      if (seg[0] === "upstream-groups" && seg.length === 2) return n.net.group(seg[1] ?? "") ? ok(n.net.group(seg[1] ?? "")) : refuse(404, "not_found", "no such upstream group");
+      if (seg[0] === "upstreams" && seg[2] === "resolved") return n.net.upstreamView(seg[1] ?? "") ? ok(n.net.upstreamView(seg[1] ?? "")) : refuse(404, "not_found", "no such upstream");
+      if (seg[0] === "upstream-groups" && seg[2] === "resolved") return n.net.groupView(seg[1] ?? "") ? ok(n.net.groupView(seg[1] ?? "")) : refuse(404, "not_found", "no such upstream group");
       if (path === "/trust-stores") return ok(page(n.trustStores));
       if (seg[0] === "trust-stores" && seg.length === 2) {
         const t = n.trustStores.find((x) => x.id === seg[1]);
@@ -451,10 +358,9 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
       if (a.status !== 200) return a;
       if (path === "/edges") return ok(page((a.body as { items: Rec[] }).items.map((e) => withConditions(e, now))));
       if (seg[0] === "edges" && seg.length === 2) return ok(withConditions(a.body as Rec, now));
-      if (seg[0] === "edges" && seg[2] === "status") return ok(withReports(s, seg[1], a.body as Rec, now));
+      if (seg[0] === "edges" && seg[2] === "status") return ok(withReports(s, seg[1] ?? "", a.body as Rec, now));
       if (path === "/settings") return ok(settingsView(s, n, a.body as { settings: Rec; stored: string[] }, now));
       if (path === "/identity") return ok({ ...(a.body as Rec), lanca_fingerprint: n.root.fingerprint, lanca_zones: n.root.zones });
-      if (path === "/metrics" && q.get("edge")) return ok(edgeMetrics(a.body as Parameters<typeof edgeMetrics>[0]));
       return a;
     }
 
@@ -473,7 +379,7 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
       if (method === "DELETE" && seg.length === 2) {
         const i = n.trustStores.findIndex((x) => x.id === seg[1]);
         if (i < 0) return refuse(404, "not_found", "no such trust store");
-        if (users(seg[1]).length > 0) return refuse(409, "conflict", `trust store "${seg[1]}" is used: choose another trust store there first`);
+        if (users(seg[1] ?? "").length > 0) return refuse(409, "conflict", `trust store "${seg[1]}" is used: choose another trust store there first`);
         n.trustStores.splice(i, 1);
         return ok({ id: seg[1], entity: null, warnings: [] });
       }
@@ -530,6 +436,7 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
       const i = n.pending.findIndex((p) => p.key_path === seg[2]);
       if (i < 0) return refuse(404, "not_found", "no such pending key");
       const [p] = n.pending.splice(i, 1);
+      if (!p) return refuse(404, "not_found", "no such pending key");
       if (method === "DELETE") return ok({});
       if (method === "POST" && seg[3] === "approve") {
         return addEdge((body as { name?: string }).name ?? "", p.key);
@@ -543,13 +450,13 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
       if (!e) return refuse(404, "not_found", `no edge "${seg[1]}"`);
       const kind = seg[2] === "update" ? "install_now" : "flush_dns";
       if (kind === "install_now") {
-        const running = RUNNING[seg[1]] ?? OFFERED;
+        const running = RUNNING[seg[1] ?? ""] ?? OFFERED;
         if (running > OFFERED && (body as { downgrade?: boolean } | null)?.downgrade !== true) {
           return refuse(409, "conflict", `the edge runs ${running}, newer than the release core offers (${OFFERED}); installing the older release is a downgrade and must be asked for as one (downgrade: true)`);
         }
       }
       const request_id = hex(`${kind}:${seg[1]}:${now}`, 16);
-      n.requests[seg[1]] = [...(n.requests[seg[1]] ?? []).filter((r) => r.kind !== kind), request(kind, "pending", now, { request_id })];
+      n.requests[seg[1] ?? ""] = [...(n.requests[seg[1] ?? ""] ?? []).filter((r) => r.kind !== kind), request(kind, "pending", now, { request_id })];
       return ok({ request_id });
     }
 
@@ -559,7 +466,7 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
       // The body is the edge's intent (#71): it is kept, and the edge runs with what it resolves to,
       // its settings' objects whole (an edit of one field keeps the others). The log retention is core's.
       const intent = { ...(body as Record<string, unknown>), id: e.def.id };
-      intents(s, "edges").set(e.def.id ?? seg[1], intent);
+      intents(s, "edges").set(e.def.id ?? seg[1] ?? "", intent);
       const runs = edgeIntentView(intent, demoRetentionH(s)).effective as Record<string, unknown>;
       e.def = { ...e.def, ...runs, id: e.def.id, status: e.def.status } as typeof e.def;
       republish();

@@ -1,0 +1,499 @@
+import { timestamp } from "./time";
+import { escapeControl } from "../src/lib/text";
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Server, Clock, Download, Funnel, FingerprintPattern, KeyRound, Search } from "lucide-react";
+import { corePortDefaults, isDnsLabel } from "./model";
+import { CopyValue } from "./copy";
+import { PROCESSES, SEVERITIES, WINDOWS, WINDOW_SECONDS } from "../src/features/diagnostics/search";
+import { InlineEdit } from "./actions";
+import type { DetailProps } from "./inventory";
+import { saveFile } from "./recovery";
+import { alertTone, Choice, GatewayLabel, Note, SettingLabel, SettingInput, InheritedField, Pop, Toggle, editMark } from "./shared";
+import { capitalise, DataTable, FilterPanel, limit, toggle, type FilterGroup, type Selections } from "./table";
+
+type Context = Pick<DetailProps, "demo" | "data" | "changed" | "go">;
+const blank = { current: "", password: "", repeat: "" };
+const controlCharacter = /\p{Cc}/u;
+const passwordHint = "Remove tabs, line breaks and other control characters from the new password.";
+
+export const corePorts = [
+  ["web", "Administration port", corePortDefaults.web, "The HTTPS port for the console and its API."],
+  ["downloads", "Downloads port", corePortDefaults.downloads, "Used by list subscriptions, browser downloads and LAN CA certificates. Update subscriptions if this changes."],
+  ["edge_api", "Gateway connection port", corePortDefaults.edge_api, "The port on Core that Picket edges connect to. Existing gateways must be pointed to the new port."],
+] as const;
+
+export const accessFields = ["HTTPS certificate", "Core hostnames", "Encrypted DNS hostname"] as const;
+
+function Access({ ctx }: { ctx: Context }) {
+  const { web, edge_dns } = ctx.data.settings.settings;
+  const saved = {
+    tls: web?.tls ?? "managed", names: web?.names?.join(", ") ?? "",
+    cert: web?.cert_file ?? "", key: web?.key_file ?? "",
+    dns: edge_dns?.name ?? "",
+  };
+  const [draft, set] = useState<Partial<typeof saved>>({});
+  const values = { ...saved, ...draft };
+  const files = values.tls === "file";
+  const zones = ctx.demo.ca.zones;
+  function host(raw: string) {
+    const name = raw.trim().toLowerCase().replace(/\.$/, "");
+    if (name.length > 253 || !name.split(".").every(isDnsLabel) || !zones.some((z) => name.endsWith("." + z)))
+      throw Error("Use a hostname under a permitted LAN CA zone (" + zones.join(", ") + ").");
+    return name;
+  }
+  function apply() {
+    const names = [...new Set(values.names.split(/[\s,]+/).filter(Boolean).map(host))];
+    const dns = values.dns.trim() ? host(values.dns) : "";
+    const hosts = names.length ? names : ["picket." + (zones[0] ?? "home.arpa")];
+    if (dns && (zones.includes(dns) || hosts.some((name) => name === dns || name.slice(name.indexOf(".") + 1) === dns)))
+      throw Error("Choose a separate DNS hostname whose wildcard certificate cannot cover Core.");
+    if (files && (!values.cert.trim() || !values.key.trim() || values.cert.trim() === values.key.trim()))
+      throw Error("Enter separate certificate and private key file paths on Core.");
+    const webPatch = {
+      ...(values.names !== saved.names && { names }),
+      ...(values.tls !== saved.tls && { tls: values.tls }),
+      ...((files || saved.tls === "file") && {
+        cert_file: files ? values.cert.trim() : null, key_file: files ? values.key.trim() : null,
+      }),
+    };
+    ctx.demo.saveSettings({
+      ...(Object.keys(webPatch).length && { web: webPatch }),
+      ...(values.dns !== saved.dns && { edge_dns: { name: dns } }),
+    }, ctx.data.safety);
+    set({});
+    ctx.changed("Changes saved");
+  }
+  function input(key: Exclude<keyof typeof saved, "tls">, label: string, help: string, placeholder: string) {
+    return <div className="field">
+      <SettingLabel label={label} help={help} />
+      <input aria-label={label} value={values[key]} placeholder={placeholder} spellCheck={false}
+        required={key === "cert" || key === "key"} {...editMark(values[key] !== saved[key])}
+        onChange={(e) => set({ ...draft, [key]: e.target.value })} />
+    </div>;
+  }
+  const dirty = (Object.keys(draft) as (keyof typeof saved)[]).some((k) =>
+    (files || (k !== "cert" && k !== "key")) && values[k] !== saved[k]);
+  return <section className="access-fields">
+    <h2><Server size={16} />HTTPS and DNS</h2>
+    <InlineEdit dirty={dirty} cancel={() => set({})} apply={apply}>
+      <div className="field">
+        <SettingLabel label={accessFields[0]} help="Core uses this certificate for administration, downloads and HTTPS metrics. Certificate changes take effect after restart." />
+        <Choice label={accessFields[0]} value={values.tls} options={[["managed", "Managed by LAN CA"], ["file", "Certificate files on Core"]]}
+          onChange={(tls) => set({ ...draft, tls: tls === "file" ? "file" : "managed" })} />
+      </div>
+      {files && <>
+        {input("cert", "Certificate file", "Path to the PEM certificate chain on Core.", "/etc/picket/cert.pem")}
+        {input("key", "Private key file", "Enter only the path. Never paste the private key.", "/etc/picket/key.pem")}
+        <p>The demo cannot check files on Core. Check both paths before restarting.</p>
+      </>}
+      {input("names", accessFields[1], "Separate names with commas. Use names under a permitted LAN CA zone. The first is used for the console and gateways.", new URL(ctx.data.adminUrl).hostname)}
+      {values.names !== saved.names && <Note severity="warning" title="Check access before saving">
+        Core will only accept requests for the configured names. Make sure the new address resolves and is covered by the certificate.
+      </Note>}
+      {input("dns", accessFields[2], "All gateways share this name under a permitted LAN CA zone. Leave blank to turn off DoH and DoT.", "Off")}
+      {saved.dns && !values.dns.trim() && <Note severity="warning" title="Encrypted DNS will turn off">
+        Devices using DoH or DoT and temporary access through the extension will stop working.
+      </Note>}
+    </InlineEdit>
+  </section>;
+}
+
+function CorePorts({ ctx }: { ctx: Context }) {
+  const { settings } = ctx.data.settings;
+  const [draft, setDraft] = useState<Record<string, string>>({});
+  const current = (key: typeof corePorts[number][0]) => String(settings[key]?.port);
+  const [openedAt] = useState(ctx.data.adminUrl);
+  const url = new URL(ctx.data.adminUrl);
+  const port = Number(draft.web ?? current("web"));
+  const valid = Number.isInteger(port) && port > 0 && port <= 65535
+    && port !== Number(draft.downloads ?? current("downloads"))
+    && port !== Number(draft.edge_api ?? current("edge_api"))
+    && !(settings.metrics?.enabled && port === settings.metrics.port);
+  if (valid) url.port = String(port);
+  return (
+    <section>
+      <h2><Server size={16} />Core ports</h2>
+      <p>Port changes take effect after Core restarts. This demo only updates the example URLs.</p>
+      <InlineEdit dirty={corePorts.some(([key]) => draft[key] !== undefined && draft[key] !== current(key))} cancel={() => setDraft({})} apply={() => {
+        const patch: Record<string, { port: number | null }> = {};
+        for (const [key, , base] of corePorts) {
+          const port = draft[key];
+          if (port !== undefined && port !== current(key)) patch[key] = { port: +port === base ? null : +port };
+        }
+        ctx.demo.saveSettings(patch, ctx.data.safety);
+        setDraft({});
+        ctx.changed("Changes saved");
+      }}>
+        {corePorts.map(([key, label, base, help]) => {
+          const value = draft[key] ?? current(key);
+          function update(next: string) {
+            setDraft({ ...draft, [key]: next });
+          }
+          return (
+            <Fragment key={key}>
+              <InheritedField inline label={label} help={help} baseline={String(base)}
+                reset={+value === base ? undefined : () => update(String(base))}>
+                <SettingInput aria-label={label} type="number" required min={1} max={65535}
+                  value={value} {...editMark(value !== current(key))} onChange={(e) => update(e.target.value)} />
+              </InheritedField>
+              {key === "web" && valid && url.origin !== openedAt && (
+                <Note title="New console address">
+                  After Core restarts, use this address to sign in.
+                  <div className="subscription">
+                    <CopyValue key={url.origin} label="Copy new console URL" value={url.origin} />
+                  </div>
+                </Note>
+              )}
+              {key === "edge_api" && value !== current(key) && <p>Update existing gateways to use this port when Core restarts.</p>}
+            </Fragment>
+          );
+        })}
+      </InlineEdit>
+    </section>
+  );
+}
+
+export function Administration({ ctx }: { ctx: Context }) {
+  const { data, demo, changed } = ctx;
+  const [fields, setFields] = useState(blank);
+  const [pasteError, setPasteError] = useState("");
+  const { idle, lifetime, changedAt } = demo.access;
+  const [minutes, setMinutes] = useState({ idle: String(idle), lifetime: String(lifetime) });
+  function changePassword() {
+    if (!fields.current) throw Error("Enter the current password.");
+    if (fields.password !== fields.repeat) throw Error("The new passwords don’t match.");
+    if (fields.password === fields.current) throw Error("Choose a different password.");
+    if (controlCharacter.test(fields.password)) throw Error(passwordHint);
+    if (new TextEncoder().encode(fields.password).length > 1024) throw Error("Use at most 1,024 bytes.");
+    setFields(blank);
+    demo.access.changedAt = Date.now();
+    changed("Password change simulated");
+  }
+  return (
+    <div className="browser-integration admin-page administration">
+      <section>
+        <h2>
+          <KeyRound size={16} />
+          Admin password
+        </h2>
+        <p>Use made-up passwords. This preview discards them and keeps you signed in.</p>
+        {changedAt > 0 && <small>Last simulated change · {timestamp(changedAt)}</small>}
+        <InlineEdit
+          dirty={Object.values(fields).some(Boolean)}
+          cancel={() => { setFields(blank); setPasteError(""); }}
+          submitDisabled={!!pasteError}
+          apply={changePassword}
+          submit="Change password"
+        >
+          {(
+            [
+              ["current", "Current password"],
+              ["password", "New password"],
+              ["repeat", "Confirm new password"],
+            ] as const
+          ).map(([key, label]) => (
+            <label className="field" key={key}>
+              {label}
+              <input
+                type="password"
+                autoComplete="new-password"
+                required
+                value={fields[key]}
+                onPaste={(e) => {
+                  // Password inputs can silently remove line breaks before onChange.
+                  if (key === "current" || !controlCharacter.test(e.clipboardData.getData("text/plain"))) return;
+                  e.preventDefault();
+                  setPasteError(key);
+                }}
+                onChange={(e) => {
+                  if (key === pasteError) setPasteError("");
+                  setFields({ ...fields, [key]: e.target.value });
+                }}
+              />
+            </label>
+          ))}
+          {pasteError && <Note severity="warning" title="Password not pasted">{passwordHint}</Note>}
+        </InlineEdit>
+      </section>
+      <section>
+        <h2>
+          <Clock size={16} />
+          Session limits
+        </h2>
+        <p>Sign out at the first limit reached. The preview saves these limits without timing you out.</p>
+        <InlineEdit
+          dirty={minutes.idle !== String(idle) || minutes.lifetime !== String(lifetime)}
+          cancel={() => setMinutes({ idle: String(idle), lifetime: String(lifetime) })}
+          apply={() => {
+            if (+minutes.lifetime < +minutes.idle) throw Error("Maximum session length must cover the idle timeout.");
+            demo.access.idle = +minutes.idle;
+            demo.access.lifetime = +minutes.lifetime;
+            setMinutes({ idle: String(+minutes.idle), lifetime: String(+minutes.lifetime) });
+            changed("Changes saved");
+          }}
+        >
+          {(
+            [
+              ["idle", "Idle timeout (minutes)", 60, 10080],
+              ["lifetime", "Maximum session (minutes)", 720, 43200],
+            ] as const
+          ).map(([key, label, base, max]) => (
+            <InheritedField
+              inline
+              key={key}
+              label={label}
+              help={key === "idle"
+                ? "Sign out after this many minutes without activity."
+                : "Require a new sign-in after this many minutes, even during active use."}
+              baseline={String(base)}
+              reset={minutes[key] !== String(base) ? () => setMinutes({ ...minutes, [key]: String(base) }) : undefined}
+            >
+              <SettingInput
+                aria-label={label}
+                required
+                type="number"
+                min={5}
+                max={max}
+                value={minutes[key]}
+                {...editMark(minutes[key] !== String(demo.access[key]))}
+                onChange={(e) => setMinutes({ ...minutes, [key]: e.target.value })}
+              />
+            </InheritedField>
+          ))}
+        </InlineEdit>
+      </section>
+      <Access ctx={ctx} />
+      <CorePorts ctx={ctx} />
+      <section>
+        <h2>
+          <FingerprintPattern size={16} />
+          Instance identity
+        </h2>
+        {(
+          [
+            ["Instance ID", data.identity.instance_id],
+            ["Core fingerprint", data.identity.fingerprint],
+          ] as const
+        ).map(([name, value]) => (
+          <div key={name} className="subscription">
+            <small>{name}</small>
+            <CopyValue label={"Copy " + name} value={value} />
+          </div>
+        ))}
+        <details className="settings-group">
+          <summary>Release verification keys</summary>
+          {data.settings.release_keys.map((key) => (
+            <div className="subscription" key={key}>
+              <CopyValue label="Copy public key" value={key} />
+            </div>
+          ))}
+        </details>
+      </section>
+    </div>
+  );
+}
+
+const logTone = {
+  error: alertTone.critical,
+  warn: alertTone.warning,
+  info: alertTone.info,
+  debug: "muted",
+  trace: "muted",
+};
+
+const gapReasons = {
+  dropped: "Older entries are no longer available.",
+  restarted: "Entries from before the restart are no longer available.",
+  removed: "Older entries have expired under the retention policy.",
+};
+
+export function Diagnostics({ ctx, source = "core", search }: { ctx: Context; source?: string; search: string }) {
+  const { demo, data, go } = ctx;
+  const edge = data.edges.find((e) => e.id === source);
+  const [range, setRange] = useState<string>("24h");
+  const [term, setTerm] = useState(search);
+  const [selected, setSelected] = useState<Selections>({});
+  const { severity: levels = [], component: components = [] } = selected;
+  const [offset, setOffset] = useState(0);
+  const [follow, setFollow] = useState(false);
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (!follow) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 5000);
+    return () => window.clearInterval(timer);
+  }, [follow]);
+  const offline = source !== "core" && !edge?.online;
+  const { records, gaps } = useMemo(() => {
+    if (offline) return { records: [], gaps: [] };
+    const since = now - WINDOW_SECONDS[range as keyof typeof WINDOW_SECONDS] * 1000;
+    // Core supplies a module per line. Each gateway process has its own log.
+    const logs = (source === "core" ? ["edge"] : PROCESSES).map((process) => {
+      const { records, gaps } = demo.logs(source, process, since);
+      const component = source === "core" ? "" : capitalise(process);
+      return {
+        records: component ? records.map((line) => ({ ...line, target: component })) : records,
+        gaps: Array.from(gaps, (reason) => ({ component, reason })),
+      };
+    });
+    return {
+      records: logs.flatMap((log) => log.records).sort((a, b) => b.at.localeCompare(a.at)),
+      gaps: logs.flatMap((log) => log.gaps),
+    };
+  }, [demo, offline, source, now, range]);
+  const missing = gaps.filter((g) => !g.component || !components.length || components.includes(g.component));
+  // Keep a selection visible if its last entry ages out of the time window.
+  const targets = edge
+    ? PROCESSES.map(capitalise)
+    : [...new Set([...components, ...records.map((line) => line.target).filter(Boolean)])].sort((a, b) => a.localeCompare(b));
+  const groups: FilterGroup[] = [
+    { kind: "severity", options: SEVERITIES.map((id) => ({ id, label: capitalise(id), text: id })) },
+    { kind: "component", options: targets.map((id) => ({ id, label: escapeControl(id), text: id })) },
+  ];
+  const needle = term.trim().toLowerCase();
+  const rows = records.filter(
+    (l) =>
+      (!levels.length || levels.includes(l.severity)) &&
+      (!components.length || components.includes(l.target)) &&
+      [l.text, l.target, l.severity].some((part) => part.toLowerCase().includes(needle)),
+  );
+  const start = offset >= rows.length ? 0 : offset;
+  const scroll = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (scroll.current) scroll.current.scrollTop = 0;
+  }, [start, range, selected, term, now]);
+  function download() {
+    // Export only the demo API’s redacted log lines, never the search or configuration.
+    saveFile(
+      "picket-logs.txt",
+      rows.map((l) => [l.at, l.severity, l.target, l.text].filter(Boolean).join(" ")).join("\n"),
+      "text/plain",
+    );
+  }
+  return (
+    <>
+      <div className="log-tools">
+        <Choice
+          label="Log source"
+          value={source}
+          options={[
+            ["core", "Picket Core"],
+            ...data.edges.map((e) => [e.id, <GatewayLabel key={e.id} data={data} edge={e.id} />] as [string, React.ReactNode]),
+          ]}
+          onChange={(id) => go("diagnostics", id)}
+        />
+        {!offline && (
+          <>
+            <Choice
+              label="Log range"
+              value={range}
+              options={WINDOWS.map((w) => [w, "Last " + w])}
+              onChange={(r) => {
+                setRange(r);
+                setNow(Date.now());
+                setOffset(0);
+              }}
+            />
+            <Toggle
+              label="Follow"
+              value={follow}
+              onChange={(next) => {
+                setFollow(next);
+                if (next) {
+                  setNow(Date.now());
+                  setOffset(0);
+                }
+              }}
+            />
+            <label className="source-search">
+              <Search />
+              <input
+                type="search"
+                aria-label="Search logs"
+                placeholder="Search logs"
+                value={term}
+                onChange={(e) => {
+                  setTerm(e.target.value);
+                  setOffset(0);
+                }}
+              />
+            </label>
+            <Pop label="Filter" active={!!levels.length || !!components.length} buttonClass="tool" trigger={<Funnel size={16} />}>
+              <FilterPanel
+                groups={groups}
+                selected={selected}
+                onChange={(kind, id) => {
+                  setSelected({ ...selected, [kind]: toggle(selected[kind] ?? [], id) });
+                  setOffset(0);
+                }}
+                clear={() => {
+                  setSelected({});
+                  setOffset(0);
+                }}
+              />
+            </Pop>
+            <button
+              className="tool"
+              title="Download matching logs"
+              aria-label="Download matching logs"
+              disabled={!rows.length}
+              onClick={download}
+            >
+              <Download size={16} />
+            </button>
+          </>
+        )}
+      </div>
+      {!!missing.length && (
+        <div className="log-gap" role="status">
+          <Note title={missing.every((g) => g.reason === "removed") ? "Log retention" : "Log availability"}>
+            {[...new Set(missing.map((g) => g.reason))].map((reason) => <div key={reason}>{gapReasons[reason]}</div>)}
+          </Note>
+        </div>
+      )}
+      {offline ? (
+        <div className="log-empty">
+          Gateway logs are unavailable while disconnected.{" "}
+          <a className="text-link" {...go.link("diagnostics", "core", source)}>
+            Search Core logs
+          </a>
+        </div>
+      ) : (
+        <div className="grid-scroll" ref={scroll}>
+          <DataTable
+            label="Diagnostic logs"
+            className="log-lines"
+            count={rows.length}
+            total={records.length}
+            start={start}
+            setPage={(n) => {
+              setFollow(false);
+              setOffset(n);
+            }}
+            noun={rows.length === 1 ? "entry" : "entries"}
+            empty={<p className="log-empty">{missing.length ? "No matches in the available entries." : "No matching log entries."}</p>}
+          >
+            <thead>
+              <tr>
+                <th>Date and time</th>
+                <th>Severity</th>
+                <th>Message</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.slice(start, start + limit).map((l) => (
+                <tr key={l.id}>
+                  <td>{timestamp(l.at)}</td>
+                  <td className={logTone[l.severity]}>{capitalise(l.severity)}</td>
+                  <td>
+                    {escapeControl(l.text)}
+                    {l.target && <small>{escapeControl(l.target)}</small>}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </DataTable>
+        </div>
+      )}
+    </>
+  );
+}

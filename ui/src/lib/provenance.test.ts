@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Provenance } from "@/components/patterns/setting-field";
+import type { SchemaProvenance as Provenance } from "./provenance";
 import { defaultAt, isSchemaDefault, schemaDefault, schemaProvenance } from "./provenance";
 
 describe("a field's default, from core's document", () => {

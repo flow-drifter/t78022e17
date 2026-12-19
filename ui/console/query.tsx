@@ -1,0 +1,394 @@
+import { escapeControl } from "../src/lib/text";
+import { useState } from "react";
+import { Download, Timer, ShieldBan, ShieldCheck, RotateCcwClock, SearchCheck } from "lucide-react";
+import { saveFile } from "./recovery";
+import { traceOf } from "../demo/trace";
+import { rowOutcome, words, type Span } from "../src/features/queries/waterfall-outcomes";
+import { ruleSafe, ruleFor, ruleReach, type RuleReach } from "../src/features/bundles/rule";
+import { ActionHint, PanelAction, QuickActions, UnavailableAction } from "./actions";
+import { Choice, DeviceLabel, FactList, profileChips, Section, ProfileLabel, decisionTone } from "./shared";
+import type { DetailProps } from "./inventory";
+import { lookupId, names, MAX_ALLOW_HOURS, type Log } from "./model";
+
+const time = (us: number) =>
+  us < 1000 ? `${Math.round(us)} µs` : (us / 1000).toLocaleString("en-US", { maximumFractionDigits: 2 }) + " ms";
+const operations: Record<string, string> = {
+  admission: "Admission and profile",
+  query_filter: "Query filter",
+  answer_cache: "Answer cache",
+  resolution: "DNS resolution",
+  upstream_attempt: "Upstream attempt",
+  response_checks: "Response checks",
+  firewall: "Firewall",
+  reply: "Build reply",
+  provider: "Lookup provider",
+};
+const titleOf = (span: Span) =>
+  span.operation === "upstream_attempt" ? span.source : (operations[span.operation] ?? words(span.operation));
+
+function TimingRow({
+  title,
+  outcome,
+  start,
+  end,
+  scale,
+  tone = "",
+  wait,
+}: {
+  title: string;
+  outcome?: string;
+  start: number;
+  end: number;
+  scale: number;
+  tone?: string;
+  wait?: number;
+}) {
+  const pos = (us: number) => `${(100 * us) / scale}%`;
+  return (
+    <details className={"timing-row " + tone}>
+      <summary>
+        <span>
+          <strong>{escapeControl(title)}</strong>
+          {outcome && <small>{escapeControl(outcome)}</small>}
+        </span>
+        <span className="timing-track" aria-hidden>
+          {wait != null && wait < start && <i style={{ left: pos(wait), width: pos(start - wait) }} />}
+          <b style={{ left: `min(calc(100% - 2px), ${pos(start)})`, width: pos(end - start) }} />
+        </span>
+        <span>{time(end - start)}</span>
+      </summary>
+      <div className="timing-detail">
+        Start +{time(start)} · Finish +{time(end)}
+      </div>
+    </details>
+  );
+}
+
+export function QueryTimeline({ log, lookups }: { log: Log; lookups: { id: string; name: string }[] }) {
+  const trace = traceOf(log);
+  const { spans, delivery } = trace;
+  function download() {
+    const timeline = { id: log.id, ts: log.ts, trace, async_waterfall: log.async_waterfall ?? null };
+    saveFile("picket-timeline-" + log.id + ".json", JSON.stringify(timeline, null, 2), "application/json");
+  }
+  for (const span of spans) if (span.operation === "provider" && span.source) span.source = lookupId(span.source);
+  const providerName = (id?: string | null) => lookups.find((p) => p.id === id)?.name ?? id;
+  const total = delivery?.end_us ?? (log.us as { total: number }).total;
+  const background = log.async_waterfall?.spans ?? [];
+  const groups = [
+    ["Request handling", ["admission", "query_filter", "answer_cache"]],
+    ["Upstream DNS", ["resolution", "upstream_attempt"]],
+    ["Inline lookup providers", ["provider"]],
+    ["Reply to client", ["response_checks", "firewall", "reply"]],
+  ] as const;
+  return (
+    <div className="waterfall">
+      <section className="section" aria-label="Request waterfall">
+        <div
+          className={"timing-total " + decisionTone(log)}
+          role="group"
+          aria-label={names[log.decision] ?? log.decision}
+          title={names[log.decision] ?? log.decision}
+        >
+          <span>Request duration</span>
+          <strong>{time(total)}</strong>
+        </div>
+        <div className="timing-axis">
+          <span>Edge request</span>
+          <span>
+            <b>0</b>
+            <b>{time(total)}</b>
+          </span>
+          <span>Duration</span>
+        </div>
+        {groups.map(([heading, ops]) => {
+          const rows = spans.filter((s) => ops.some((op) => op === s.operation));
+          const send = heading === "Reply to client" && delivery;
+          if (!rows.length && !send) return null;
+          return (
+            <div key={heading} className="timing-group">
+              <h4>{heading}</h4>
+              {heading === "Inline lookup providers" && (
+                <small>The edge waits for these results. Checks can run alongside DNS resolution.</small>
+              )}
+              {rows.map((s) => (
+                <TimingRow
+                  key={s.id}
+                  title={(s.operation === "provider" ? providerName(s.source) : titleOf(s)) ?? s.operation}
+                  outcome={[
+                    s.operation === "resolution" || s.operation === "answer_cache" ? s.source : null,
+                    s.operation === "provider" && !s.cached ? "Live" : null,
+                    rowOutcome(s),
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                  start={s.start_us}
+                  end={s.start_us + s.duration_us}
+                  scale={total}
+                  tone={s.operation === "provider" ? "inline" : s.parent != null ? "nested" : ""}
+                />
+              ))}
+              {send && (
+                <TimingRow
+                  title={send.outcome === "http_handoff" ? "HTTP handoff" : "Answer sent"}
+                  start={send.start_us}
+                  end={send.end_us}
+                  scale={total}
+                  tone="sent"
+                />
+              )}
+            </div>
+          );
+        })}
+        <small>Select a step to see its start and finish times.</small>
+      </section>
+      <Section title="Background lookups" action={<small>Core · Async</small>}>
+        {!background.length ? (
+          <small>No background checks recorded for this query.</small>
+        ) : (
+          <>
+            <p>These checks run independently of the reply. Timing starts when core queues the work.</p>
+            {background.map((s) => {
+              if (s.queued_us == null || s.start_us == null || s.end_us == null)
+                return (
+                  <p key={s.provider}>
+                    {escapeControl(providerName(s.provider) ?? s.provider)} · {words(s.outcome)}
+                  </p>
+                );
+              const start = Math.max(s.queued_us, s.start_us);
+              return (
+                <div className="timing-group" key={s.provider}>
+                  <TimingRow
+                    title={providerName(s.provider) ?? s.provider}
+                    outcome={words(s.outcome) + (s.shared ? " · shared" : "")}
+                    start={start}
+                    end={s.end_us}
+                    wait={s.queued_us}
+                    scale={Math.max(1, ...background.map((b) => b.end_us ?? 0))}
+                    tone="async"
+                  />
+                  <small>
+                    Queued {time(start - s.queued_us)} · Finished +{time(s.end_us)}
+                  </small>
+                </div>
+              );
+            })}
+            <small>Illustrative background timing for this demo.</small>
+          </>
+        )}
+      </Section>
+      <QuickActions>
+        <ActionHint hint="Download this query’s request, delivery and background timings as a JSON file.">
+          <button type="button" className="action secondary" onClick={download}><Download /> Export timeline</button>
+        </ActionHint>
+      </QuickActions>
+    </div>
+  );
+}
+
+function TemporaryAllow({ log, ctx }: { log: Log; ctx: DetailProps }) {
+  const { data, demo, changed } = ctx;
+  const [minutes, setMinutes] = useState("15");
+  const client = data.clients.find((c) => c.edge === log.edge && c.mac === log.device);
+  if (!client || !demo.canGrant(client, log.profile) || !data.edges.some((e) => e.id === log.edge && e.online)) return null;
+  const name = log.qname.replace(/\.$/, "");
+  const current = data.allowsFor(client).find((a) => a.target === name && a.profile === log.profile);
+  if (current)
+    return (
+      <UnavailableAction reason="Manage active temporary allows on the client.">
+        <Timer />
+        Temporarily allowed
+      </UnavailableAction>
+    );
+  return (
+    <PanelAction
+      label="Allow temporarily"
+      onOpen={() => setMinutes("15")}
+      icon={<Timer />}
+      title="Temporary allow"
+      hint="Lift this block for one client until the chosen duration expires."
+      submit="Allow temporarily"
+      apply={() => {
+        demo.grant(log, Number(minutes));
+        changed("Temporary allow added to " + client.name);
+      }}
+    >
+      <DeviceLabel device={client} />
+      <p>Allow <strong>{data.display(name)}</strong> on this device only.</p>
+      <div className="field">
+        Duration
+        <Choice
+          label="Duration"
+          value={minutes}
+          onChange={setMinutes}
+          options={[1, 5, 15, 30, 60, 240, 480, 1440, 2880, MAX_ALLOW_HOURS * 60].map((n) => [
+            String(n),
+            n === 1 ? "1 minute" : n < 60 ? `${n} minutes` : n === 60 ? "1 hour" : `${n / 60} hours`,
+          ])}
+        />
+      </div>
+    </PanelAction>
+  );
+}
+
+export function CheckLists({ checking, toggle }: { checking: boolean; toggle: () => void }) {
+  return (
+    <ActionHint hint="Show current allow and block matches for this name in the recorded profile. The original decision stays unchanged.">
+      <button className="action secondary" aria-pressed={checking} onClick={toggle}>
+        <SearchCheck />
+        Check lists
+      </button>
+    </ActionHint>
+  );
+}
+
+export function PermanentRule({ ctx, action, name, log, blockingReach }: {
+  blockingReach?: RuleReach;
+  ctx: DetailProps; action: "block" | "allow"; name: string; log?: Log;
+}) {
+  const { demo, changed, data } = ctx;
+  const [target, setTarget] = useState<string>();
+  const line = ruleFor(action, name);
+  const blockedBy = (log?.reason as { bundle?: string } | null)?.bundle;
+  const choices = data.feeds.flatMap((feed) => {
+    if (feed.provider || feed.format !== "adblock" || feed.enabled === false || feed.modes?.dns?.mode === "drop") return [];
+    const reach = ruleReach(action, feed.id, data.dnsBundles, data.profiles);
+    const direct = new Set(reach.profiles.map(({ profile }) => profile.id));
+    // An exception inside a block bundle skips just that bundle. A feed can
+    // contribute to several of the same profile's block bundles.
+    const exceptions = new Set(reach.elsewhere.filter(({ bundle }) =>
+      action === "allow" && (bundle.purpose ?? "block") === "block").map(({ bundle }) => bundle.id));
+    if (log) {
+      const local = blockedBy && exceptions.has(blockedBy) &&
+        data.profiles.some((p) => p.id === log.profile && p.block?.includes(blockedBy));
+      if (!local && !direct.has(log.profile ?? "")) return [];
+    } else if (!blockingReach?.profiles.some(({ profile }) => direct.has(profile.id)) &&
+        !blockingReach?.bundles.some((b) => exceptions.has(b.id))) return [];
+    const uncovered = blockingReach?.profiles.filter(({ profile }) => !direct.has(profile.id) &&
+      blockingReach.bundles.some((b) => profile.block?.includes(b.id ?? "") && !exceptions.has(b.id))) ?? [];
+    const preferred = feed.id === "manual-" + action ? 0 : feed.id === "manual-block" ? 1 : 2;
+    return [{ feed, reach, uncovered, preferred }];
+  }).sort((a, b) => a.uncovered.length - b.uncovered.length || a.preferred - b.preferred);
+  const selected = choices.find((choice) => choice.feed.id === target) ?? choices[0];
+  const saved = selected && data.rules.some((r) => r.feed === selected.feed.id && r.text === line);
+  const block = action === "block";
+  const icon = block ? <ShieldBan /> : <ShieldCheck />;
+  const label = !log ? "Allow permanently…" : block ? "Block" : "Allow permanently";
+  if (!ruleSafe(name) || !selected) {
+    const reason = !ruleSafe(name) ? "This name cannot be added as a rule." : "No compatible manual feed covers this profile.";
+    return log ? <UnavailableAction reason={reason}>{icon}{label}</UnavailableAction> : null;
+  }
+  const { feed, reach, uncovered } = selected;
+  if (saved && choices.length === 1) return log
+    ? <UnavailableAction reason={"Already in " + feed.name}>{icon}Rule added</UnavailableAction>
+    : <small>Already in {feed.name}</small>;
+  return (
+    <PanelAction
+      label={label}
+      hint={`Review a rule to ${action} this name and its subdomains and see which profiles it affects.`}
+      compact={!log}
+      icon={log && icon}
+      title={block ? "New block rule" : "New allow rule"}
+      submit={block ? "Add block rule" : "Add allow rule"}
+      submitDisabled={saved}
+      onOpen={() => setTarget(undefined)}
+      apply={() => {
+        demo.addRule(feed.id, line);
+        changed("Rule added to " + feed.name);
+      }}
+    >
+      <div className="rule-summary">
+        <strong>{data.display(name)}</strong>
+        <small>Includes subdomains</small>
+        <code className="rule">{escapeControl(line)}</code>
+      </div>
+      <div className="rule-destination">
+        <span>Save to</span>
+        {target === undefined ? <>
+          <strong>{feed.name}</strong>
+          {choices.length > 1 && <button type="button" className="text-link" onClick={() => setTarget(feed.id)}>Change</button>}
+        </> : <Choice label="Manual feed" value={feed.id} onChange={setTarget}
+          options={choices.map((choice) => [choice.feed.id, choice.feed.name])} />}
+      </div>
+      {reach.bundles.map((bundle) => {
+        const users = reach.profiles.filter(({ profile }) => (profile[action] ?? []).includes(bundle.id ?? ""));
+        return users.length > 0 && (
+          <FactList key={bundle.id} rows={[
+            [block ? "Block bundle" : "Allow bundle", bundle.name],
+            ["Used by", profileChips(data, users.map(({ profile }) => profile), "Profiles using " + (bundle.name ?? "this bundle"))],
+          ]} />
+        );
+      })}
+      {reach.elsewhere.map(({ bundle, what, profiles }) =>
+        !block && (bundle.purpose ?? "block") === "block" ? (
+          <FactList key={bundle.id} rows={[
+            ["Exception in", <>{bundle.name} only</>],
+            ["Used by", profileChips(data, profiles, "Profiles using " + (bundle.name ?? "this bundle"))],
+          ]} />
+        ) : <p key={bundle.id}>{bundle.name} · {what}</p>
+      )}
+      {uncovered.length > 0 && (
+        <FactList rows={[["Not covered", profileChips(data, uncovered.map(({ profile }) => profile), "Profiles still blocked")]]} />
+      )}
+      {saved && <p>This rule is already in {feed.name}.</p>}
+    </PanelAction>
+  );
+}
+
+export function QueryActions({ log, ctx }: { log: Log; ctx: DetailProps }) {
+  const { data, go } = ctx;
+  const [checking, check] = useState(false);
+  const profile = data.profiles.find((p) => p.id === log.profile);
+  const name = log.qname.replace(/\.$/, "");
+  const action = log.decision === "block" ? "allow" : log.decision === "allow" || log.decision === "rewrite" ? "block" : null;
+  return (
+    <>
+      <QuickActions>
+        {log.decision === "block" && <TemporaryAllow log={log} ctx={ctx} />}
+        {action && <PermanentRule ctx={ctx} action={action} name={name} log={log} />}
+        {profile && (
+          <CheckLists checking={checking} toggle={() => check(!checking)} />
+        )}
+        <ActionHint hint="Filter the query log to this exact name across devices in the selected time range.">
+          <a className="action secondary" {...go.link("queries", undefined, "name:" + log.qname)}>
+            <RotateCcwClock />
+            Same name
+          </a>
+        </ActionHint>
+      </QuickActions>
+      {checking && profile && <CurrentLists ctx={ctx} profile={profile} log={log} />}
+    </>
+  );
+}
+
+export function CurrentLists({ ctx, profile, log }: {
+  ctx: DetailProps;
+  profile: DetailProps["data"]["profiles"][number];
+  log: Pick<Log, "qname" | "qtype" | "source_addr">;
+}) {
+  const { data, demo } = ctx;
+  return (
+    <Section title="Current profile lists" action={<ProfileLabel id={profile.id} data={data} />}>
+      <small>Current bundle matches for this name. The recorded decision stays unchanged.</small>
+      {[...(profile.allow ?? []), ...(profile.block ?? [])].map((id) => {
+        const bundle = data.bundles.find((b) => b.id === id);
+        if (!bundle) return null;
+        const result = demo.explain(id, log);
+        return (
+          <div className="rule-check" key={id}>
+            <div>
+              {bundle.name}
+              <small>{typeof result.outcome === "string" ? result.outcome : "rewrite"}</small>
+            </div>
+            {result.matches.map((m, i) => (
+              <code key={i} className="rule">
+                {escapeControl(m.rule)}
+              </code>
+            ))}
+          </div>
+        );
+      })}
+      {!profile.allow?.length && !profile.block?.length && <p>No allow or block bundles assigned.</p>}
+    </Section>
+  );
+}

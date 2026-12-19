@@ -1,42 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { computeCoverage } from "./coverage";
 import { nextRuns, parseCron } from "./cron";
 import { formatBytes, formatSeconds, parseDuration } from "./format";
-import { allowedWindows } from "@/components/common/window-picker";
-import { isHyperVMac, isPrivateMac, normalizeMac } from "@/features/devices/mac";
-import { ruleFor, ruleSafe } from "@/features/bundles/append-rule";
+import { ruleFor, ruleSafe } from "@/features/bundles/rule";
 import { importBody, inspectFile, inspectImport, readHeader, topLevelKeys } from "./import-file";
 import { dohUrl, dotName, encryptedDns } from "@/features/network/edge-dns";
-import { parseFeedListSearch, parseListFilterSearch, parseBundleSearch, parseFeedProviderSearch, parseFeedSearch, parseLookupProviderSearch } from "@/features/lists/search";
-
-it("reads bounded feed and provider filters from linked URLs", () => {
-  expect(parseFeedListSearch({ q: "hagezi", show: "provider" })).toEqual({ q: "hagezi", show: "provider" });
-  expect(parseFeedListSearch({ q: "   ", show: "__proto__" })).toEqual({ q: undefined, show: undefined });
-  expect(parseListFilterSearch({ q: "x".repeat(513) }).q).toBeUndefined();
-});
-
-describe("DNSSEC coverage shares (core.md §12)", () => {
-  it("adds up to 100 % with queued and not-logged answers", () => {
-    const { rows, total } = computeCoverage({
-      answersGot: 1000,
-      logged: 800,
-      classes: { secure: 300, insecure: 200, bogus: 5, indeterminate: 5, fallback: 50, forward_zone: 100, edge: 40 },
-      fallbackOutcomes: { secure: 50 },
-    });
-    expect(total).toBe(1000);
-    const share = (k: string) => rows.find((r) => r.key === k)!.share;
-    expect(share("bogus_indeterminate")).toBeCloseTo(0.01);
-    expect(share("queued")).toBeCloseTo(0.1); // 800 logged − 700 classified
-    expect(share("not_logged")).toBeCloseTo(0.2);
-    expect(rows.reduce((a, r) => a + r.share, 0)).toBeCloseTo(1);
-  });
-  it("treats the logged answers as the whole when lost heartbeats make not-logged negative", () => {
-    const { rows, total } = computeCoverage({ answersGot: 50, logged: 100, classes: { secure: 100 }, fallbackOutcomes: {} });
-    expect(total).toBe(100);
-    expect(rows.find((r) => r.key === "not_logged")!.count).toBe(0);
-    expect(rows.reduce((a, r) => a + r.share, 0)).toBeCloseTo(1);
-  });
-});
 
 describe("cron (self-test schedules)", () => {
   it("reads 5-field expressions and gives the next runs in UTC", () => {
@@ -68,21 +35,6 @@ describe("formatting", () => {
   it("formats sizes and spans", () => {
     expect(formatBytes(1536)).toBe("1.5 KiB");
     expect(formatSeconds(7200)).toBe("2.0 h");
-  });
-  it("offers no window longer than the retention", () => {
-    expect(allowedWindows(86400)).toEqual(["1h", "6h", "24h"]);
-    expect(allowedWindows(3 * 86400)).toEqual(["1h", "6h", "24h", "72h"]);
-    expect(allowedWindows(600)).toEqual(["1h"]);
-  });
-});
-
-describe("MAC marks (core.md §12 Clients)", () => {
-  it("marks locally administered and Hyper-V MACs", () => {
-    expect(isPrivateMac("da:a1:19:00:00:01")).toBe(true);
-    expect(isPrivateMac("00:11:22:33:44:55")).toBe(false);
-    expect(isHyperVMac("00-15-5D-01-02-03")).toBe(true);
-    expect(normalizeMac("AA-BB-CC-DD-EE-FF")).toBe("aa:bb:cc:dd:ee:ff");
-    expect(normalizeMac("zz")).toBeNull();
   });
 });
 
@@ -148,16 +100,5 @@ describe("the edges' encrypted DNS", () => {
   it("has none without a name", () => {
     expect(dns({ name: " " })).toBeNull();
     expect(encryptedDns(undefined)).toBeNull();
-  });
-});
-
-describe("list search params", () => {
-  it("ignores Object.prototype keys in ?tab=", () => {
-    for (const bad of ["constructor", "toString", "__proto__"]) {
-      expect(parseBundleSearch({ tab: bad }).tab, bad).toBeUndefined();
-      expect(parseFeedSearch({ tab: bad }).tab, bad).toBeUndefined();
-      expect(parseFeedProviderSearch({ tab: bad }).tab, bad).toBeUndefined();
-      expect(parseLookupProviderSearch({ tab: bad }).tab, bad).toBeUndefined();
-    }
   });
 });

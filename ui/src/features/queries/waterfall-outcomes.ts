@@ -1,5 +1,5 @@
 import { escapeControl } from "@/lib/text";
-import type { LogDetail } from "./evidence";
+import type { LogDetail } from "@/api/types";
 
 type Trace = NonNullable<LogDetail["trace"]>;
 export type Span = Trace["spans"][number];

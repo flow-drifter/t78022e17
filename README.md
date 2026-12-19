@@ -1,5 +1,7 @@
 # Picket
 
+> **The web console is temporarily demo-only.** It shows sample data and cannot administer Core. Use the authenticated API and command-line tools for live changes. Never enter real credentials in the demo. [Track live integration](https://github.com/flow-drifter/t78022e17/issues/993).
+
 A self-hosted DNS filtering system. **picket-edge** is a *network edge*: it provides DNS
 filtering for the devices on a network. It does not have to route their traffic, and its optional
 destination firewall does not have to be on. Today it runs on the UniFi Cloud Gateway Fiber, with
@@ -113,14 +115,13 @@ See [Connecting UniFi Network](docs/unifi-controller.md) for setup and
 for DNS selection and the effect of UniFi firewall exceptions. Before changing
 a block, check [how to edit UniFi rules on an Enforce network](docs/unifi-firewall-changes.md).
 
-## Signing in to the UI
+## Signing in to the administration API
 
 Core has one account, `admin`. `picket-core init` prints its first password and leaves it in
-`<data-dir>/initial-password` until the password is first changed (Settings → Admin password).
-Lost it? Stop core and run `picket-core passwd` (or `passwd --generate`) on core's host. A core
-built from source needs the UI built first ([Building](#building)).
+`<data-dir>/initial-password` until the password is first changed.
+Lost it? Stop core and run `picket-core passwd` (or `passwd --generate`) on core's host.
 
-The UI signs in with a session cookie that the page's scripts can't read: `__Host-picket-session`
+The API authenticates with a session cookie that the page's scripts can't read: `__Host-picket-session`
 over HTTPS, or `picket-session` with `web.tls = off` (marked `Secure` when the page itself is
 HTTPS, behind a proxy that ends TLS). A session ends:
 
@@ -131,11 +132,8 @@ HTTPS, behind a proxy that ends TLS). A session ends:
   restarts (sessions live only in memory). The offline `passwd` needs core stopped, so its new
   password applies when core starts.
 
-Both limits are under Settings → Web and access and apply at once. A lifetime shorter than the
-current session's age signs this browser out at its next request, and the page warns before the
-save. When a session ends, the page shows its sign-in form over whatever it was showing, and
-drafts stay. Browsers keep cookies per host name, not per port, so give core a name of its own
-in `web.names` rather than one other web apps on that machine share. Scripts sign in with
+Browsers share cookies across ports on a host. Give Core a dedicated hostname in
+`web.names`. Scripts sign in with
 `POST /api/ui/v1/session` and send the cookie with `X-Picket-UI: 1`. The design is in
 [0009](docs/decisions/0009-local-sessions.md).
 
@@ -169,8 +167,7 @@ which key answered there, not whose it is. Compare it with one read over a conso
 you already trust:
 
 - **Core's key**, as the edge pins it: `picket-core identity` on core's host prints it offline;
-  `picket-core init` printed it too, and core's UI shows it under Settings → Identity (proof only
-  over verified HTTPS). Interactive `picket-edge setup --core https://<core IP>:7443` shows the
+  `picket-core init` printed it too. Interactive `picket-edge setup --core https://<core IP>:7443` shows the
   key that answered at that address and asks before pinning it: accept it only if it matches.
 - **Unattended provisioning**: `picket-edge setup --core <url> --core-key SHA256:…` pins the
   fingerprint you pass without connecting first. The edge then refuses any core that presents
@@ -181,14 +178,12 @@ you already trust:
 - **`setup --ssd-dir`** sets the edge's SSD directory, or turns the SSD off. On UniFi the edge finds
   the gateway's drive without it ([docs/edge-storage.md](docs/edge-storage.md)).
 - **The edge's key**, as core pins it: `picket-edge key` on the edge (its own console or SSH
-  session) prints it, and `setup` prints it at the end. Add it under UniFi Devices → Add edge, or
-  approve the matching entry under Waiting for approval there. A waiting entry's name and address
+  session) prints it, and `setup` prints it at the end. Register it through `POST /api/ui/v1/edges`. A waiting entry's name and address
   are what the connecting device claims, so approve by fingerprint, never by name.
 
 ## Secrets
 
-Provider settings name a secret as `${secret:name}` and never hold its value. You set values on
-the Secrets page, or with the Secret button beside a field that takes one. A value can be
+Provider settings name a secret as `${secret:name}` and never hold its value. Use the authenticated API to set values. A value can be
 replaced but never read back.
 
 - **Storage.** Core stores values in `core.db`, encrypted under its `secrets.key`. Other sources
@@ -209,10 +204,8 @@ details.
 
 ## Building
 
-Core serves the web UI from `ui/dist`, which a fresh checkout doesn't have: without it, core
-serves a placeholder page and the sign-in and enrollment steps above have no UI to use. Build the
-UI first. It needs Node.js 26.15.0 or later (the version in `.node-version`, which CI uses);
-[ui/README.md](ui/README.md) has its other commands.
+Core serves the demo from `ui/dist`. Without an embedded build it serves a placeholder page.
+The UI needs Node.js 26.15.0 or later. See [ui/README.md](ui/README.md) for the available commands.
 
 ```sh
 (cd ui && npm ci && npm run build)  # writes ui/dist; Node.js >= 26.15.0
@@ -221,8 +214,7 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-A debug build of core reads `ui/dist` from disk; a release build embeds it, so build the UI
-before building core for release.
+Build the UI before compiling Core so the binary embeds the current assets.
 
 No `unsafe` code: `unsafe_code = "forbid"` applies workspace-wide.
 

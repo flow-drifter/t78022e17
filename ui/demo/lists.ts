@@ -6,7 +6,8 @@
 import { feedIntentView, feedView, providerIntentView, providerView } from "../src/test/feed-core";
 import type { Alert, FeedDef, FeedProviderDef } from "../src/api/types";
 import { connections, queueStatus } from "./connections";
-import { HELD_ENTRIES, LISTED, SEEDED_ENTRIES, feedEntries, hex, iso, pageByKey, startBuild, type DemoState } from "./seed";
+import type { RunRow } from "../src/api/schema";
+import { capturedStatus, HELD_CHANGE, HELD_ENTRIES, LISTED, SEEDED_ENTRIES, feedEntries, hex, iso, pageByKey, startBuild, type DemoState } from "./seed";
 
 interface Answer {
   status: number;
@@ -90,8 +91,8 @@ function globSegs(pattern: string): GlobSeg[] {
   let cur: (string | null)[] = [];
   const segs = [cur];
   for (let i = 0; i < pattern.length; i++) {
-    const c = pattern[i];
-    if (c === "\\" && (pattern[i + 1] === "*" || pattern[i + 1] === "\\")) cur.push(pattern[++i]);
+    const c = pattern.charAt(i);
+    if (c === "\\" && (pattern[i + 1] === "*" || pattern[i + 1] === "\\")) cur.push(pattern.charAt(++i));
     else if (c === "/") {
       cur = [];
       segs.push(cur);
@@ -137,10 +138,10 @@ export function globMatches(pattern: string, path: string): boolean {
   let next = s.map(() => false).concat(true);
   let cur = next.map(() => false);
   for (const seg of globSegs(pattern).reverse()) {
-    for (let j = s.length; j >= 0; j--) cur[j] = seg === "**" ? next[j] || (j < s.length && cur[j + 1]) : j < s.length && next[j + 1] && globSeg(seg, s[j]);
+    for (let j = s.length; j >= 0; j--) cur[j] = seg === "**" ? !!(next[j] || (j < s.length && cur[j + 1])) : !!next[j + 1] && globSeg(seg, s[j] ?? "");
     [next, cur] = [cur, next];
   }
-  return next[0];
+  return !!next[0];
 }
 
 /** Whether the provider's `files` select the file and no `exclude` entry takes it out. */
@@ -262,7 +263,8 @@ function feedStatus(s: DemoState, f: FeedDef, now: number) {
   const day = checksOf(f.provider, now).filter((c) => Date.parse(c.t) >= now - 24 * HOUR);
   const parse = (kept: number) => ({ ...((template.latest_run?.parse ?? {}) as object), lines: kept + 212, rule_lines: kept, kept, errors: 0, entries: { browser: 0, dns: kept, ip: 0 } });
   const applied = { ...template.latest_run, parse: parse(total.dns), id: 11, feed_id: f.id, status: "accepted", gate: null, error: null, source_run: null, total, added: { browser: 0, dns: 310, ip: 0 }, removed: { browser: 0, dns: 120, ip: 0 }, downloaded_at: iso(now - 26 * HOUR), confirmed_at: iso(now - 3 * HOUR), updated_at: iso(now - 26 * HOUR) };
-  const heldRun = { ...applied, parse: parse(HELD_ENTRIES), id: 12, status: "held", gate: "change_ratio", error: "70310 dns changes (+390 −69920) against 184000 entries, over the limit of 36800", added: { browser: 0, dns: 390, ip: 0 }, removed: { browser: 0, dns: 69_920, ip: 0 }, total: { browser: 0, dns: HELD_ENTRIES, ip: 0 }, downloaded_at: iso(now - 2 * HOUR), confirmed_at: null, updated_at: iso(now - 2 * HOUR) };
+  const { added, removed, previous, limit } = HELD_CHANGE;
+  const heldRun = { ...applied, parse: parse(HELD_ENTRIES), id: 12, status: "held", gate: "change_ratio", error: `${added + removed} dns changes (+${added} −${removed}) against ${previous} entries, over the limit of ${limit}`, added: { browser: 0, dns: added, ip: 0 }, removed: { browser: 0, dns: removed, ip: 0 }, total: { browser: 0, dns: HELD_ENTRIES, ip: 0 }, downloaded_at: iso(now - 2 * HOUR), confirmed_at: null, updated_at: iso(now - 2 * HOUR) };
   const ended = s.ended[f.id ?? ""];
   const resolution = ended ? { how: ended.how, by: "admin", run: ended.how === "accepted" ? 13 : 12, at: iso(ended.at) } : null;
   const accepted = ended?.how === "accepted" ? [{ ...heldRun, id: 13, status: "accepted", gate: null, error: null, source_run: 12, resolution, updated_at: iso(ended.at) }] : [];
@@ -277,9 +279,9 @@ function feedStatus(s: DemoState, f: FeedDef, now: number) {
           since: heldRun.downloaded_at,
           downloaded_at: heldRun.downloaded_at,
           blob: hex("hagezi-pro-12"),
-          changes: [{ rule_type: "dns", added: 390, removed: 69_920, previous: 184_000, limit: 36_800 }],
+          changes: [{ rule_type: "dns", ...HELD_CHANGE }],
           in_use: { run: 11, at: applied.confirmed_at, total },
-          next: { kind: "judged_again", ways: ["same_content", "close_download"], earliest: iso(now - 2 * HOUR + 24 * HOUR), explanation: "" },
+          next: { kind: "judged_again", ways: ["same_content", "close_download"], earliest: iso(now - HOUR), explanation: "" },
           actions: ["accept", "discard", "check_now"],
           accept: null,
           regate_queued: false,
@@ -348,6 +350,24 @@ function findings(s: DemoState, now: number) {
   ].filter((r) => inCommon(r.feed));
 }
 
+function manualFeed(s: DemoState, f: FeedDef, now: number) {
+  const id = f.id ?? "";
+  const saved = capturedStatus(s, id);
+  const history = s.fixtures[`/feeds/${id}/runs`] as { items: RunRow[] } | undefined;
+  const edits = s.manualRuns.get(id) ?? [];
+  const runs = [...edits, ...(history?.items ?? (saved?.latest_run ? [saved.latest_run] : []))];
+  const latest = runs[0];
+  const changed = edits[0]?.confirmed_at ?? saved?.last_change ?? null;
+  const status = {
+    ...saved, feed: id, name: f.name, manual: true, enabled: f.enabled !== false,
+    latest_run: latest ?? null, version: latest?.version ?? null, last_change: changed,
+    saved_at: edits[0]?.updated_at ?? saved?.saved_at ?? null,
+    since_last_change_s: changed ? Math.max(0, Math.floor((now - Date.parse(changed)) / 1000)) : null,
+    totals: edits[0]?.total ?? saved?.totals ?? { dns: 0, ip: 0, browser: 0 }, hits_24h: hits(s, id, now),
+  };
+  return { status, runs };
+}
+
 export function lists(s: DemoState, method: string, path: string, seg: string[], q: URLSearchParams, body: unknown, now: number, publish: () => void): Answer | null {
   const l = listsOf(s);
   // A bundle save may have taken a new feed in: its alert is resolved by then.
@@ -397,15 +417,11 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
     const connection = connections(seg);
     if (connection) return connection;
     if (seg[0] === "sqs-queues" && seg[2] === "status" && seg.length === 3) {
-      const status = queueStatus(s, seg[1], l.providers, now);
+      const status = queueStatus(s, seg[1] ?? "", l.providers, now);
       return status ? ok(status) : notFound("SQS queue");
     }
     if (path === "/feed-status") {
-      const known = (s.fixtures["/feed-status"] as { items: Record<string, unknown>[] }).items;
-      const extra = s.feeds
-        .filter((f) => !known.some((k) => k.feed === f.id))
-        .map((f) => (f.provider ? feedStatus(s, f, now).status : { ...known[0], feed: f.id, name: f.name, totals: { browser: 0, dns: feedEntries(s, f), ip: 0 } }));
-      return ok(page([...known, ...extra].map((st: Record<string, unknown>) => ({ ...st, hits_24h: hits(s, String(st.feed), now) }))));
+      return ok(page(s.feeds.map((f) => f.provider ? feedStatus(s, f, now).status : manualFeed(s, f, now).status)));
     }
     const checked = seg[0] === "feeds" && seg.length === 3 ? s.feeds.find((f) => f.id === seg[1] && f.provider) : undefined;
     if (checked) {
@@ -415,16 +431,9 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
     if (seg[0] === "feeds" && seg.length >= 3 && (seg[2] === "status" || seg[2] === "runs")) {
       const f = s.feeds.find((x) => x.id === seg[1]);
       if (!f) return null;
-      if (!f.provider) {
-        // Every manual list reads the captured one's status and updates (demo/api.ts `fixture`).
-        if (seg[2] === "status") return ok({ ...(s.fixtures["/feeds/manual-block/status"] as object), totals: { browser: 0, dns: feedEntries(s, f), ip: 0 }, hits_24h: hits(s, f.id ?? "", now) });
-        if (seg.length !== 4) return null;
-        const run = (s.fixtures["/feeds/manual-block/runs"] as { items: { id: number }[] }).items.find((r) => String(r.id) === seg[3]);
-        return run ? ok({ run, policy_drops: [] }) : notFound("update");
-      }
-      const view = feedStatus(s, f, now);
+      const view = f.provider ? feedStatus(s, f, now) : manualFeed(s, f, now);
       if (seg[2] === "status") return ok(view.status);
-      if (seg.length === 3) return ok(page(view.runs));
+      if (seg.length === 3) return ok(page<unknown>(view.runs));
       const run = view.runs.find((r) => String(r.id) === seg[3]);
       return run ? ok({ run, policy_drops: [] }) : notFound("update");
     }
@@ -432,8 +441,8 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
   }
   if (seg[0] === "feeds" && seg.length === 2 && (method === "PUT" || method === "DELETE")) {
     const i = s.feeds.findIndex((f) => f.id === seg[1]);
-    if (i < 0) return notFound("feed");
     const f = s.feeds[i];
+    if (!f) return notFound("feed");
     if (method === "PUT") {
       // The body is the feed's intent (#70): what it runs with is resolved as core resolves it;
       // its provider and file are core's to keep.
@@ -446,6 +455,7 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
     }
     if (f.system) return { status: 403, body: { error: { code: "forbidden", message: `feed "${f.id}" is a system feed` } } };
     s.feeds.splice(i, 1);
+    s.manualRuns.delete(f.id ?? "");
     // A feed created again with its id starts from its defaults, not from what this one set.
     Reflect.deleteProperty(l.intents, `feeds/${f.id}`);
     const built = dropFeeds(s, new Set([f.id]), now);
@@ -486,7 +496,7 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
         for (const b of s.bundles) if ((b.def.feeds ?? []).some((x) => x.feed === f.id)) startBuild(s, b, now);
       }
       publish();
-      return ok({ run: 12, state: "accepted", accepted_as: 13, gate: null, reason: null, resolution: { how: "accepted", by: "admin", run: 13, at: iso(s.ended[f.id].at) } });
+      return ok({ run: 12, state: "accepted", accepted_as: 13, gate: null, reason: null, resolution: { how: "accepted", by: "admin", run: 13, at: iso(done?.at ?? now) } });
     }
     if (done?.how === "accepted") return { status: 409, body: { error: { code: "conflict", message: "update 12 no longer waits" } } };
     s.ended[f.id] = done ?? { how: "discarded", at: now };
