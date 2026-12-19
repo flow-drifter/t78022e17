@@ -914,7 +914,8 @@ pub fn routes() -> Routes {
                 "logs",
             )
             .query::<query::LogQuery>()
-            .ok::<query::LogPage>(),
+            .ok::<query::LogPage>()
+            .uses(crate::web::openapi::schema::<query::LogDecision>),
             search,
         )
         .route(

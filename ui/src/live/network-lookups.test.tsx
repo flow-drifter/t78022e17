@@ -1401,7 +1401,12 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
       {
         method: "GET",
         path: "/coverage",
-        body: { query_logs: { retention_s: 259200, retained_from: "2026-11-21T01:04:00Z" } },
+        body: {
+          query_logs: { retention_s: 259200, retained_from: "2026-11-21T01:04:00Z", sample_s: null },
+          dnssec_results: { retention_s: 259200, retained_from: "2026-11-21T01:04:00Z", sample_s: null },
+          metrics: { retention_s: 259200, retained_from: "2026-11-21T01:04:00Z", sample_s: 30 },
+          alerts: { retention_s: null, retained_from: null, sample_s: null },
+        },
       },
       { method: "GET", path: "/allow-grants", body: { items: [], next_cursor: null } },
       { method: "GET", path: "/unifi/known-devices", body: [] },

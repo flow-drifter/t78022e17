@@ -772,6 +772,28 @@ async fn query_log_api_and_restart() {
     assert_eq!(v["items"].as_array().unwrap().len(), 7);
     let (st, v) = get(&s.c, "/logs?decision=maybe").await;
     assert_eq!(st, 400, "{v}");
+    let (st, v) = get(&s.c, "/logs?decision=block,maybe").await;
+    assert_eq!(st, 400, "{v}");
+    let (st, v) = get(&s.c, "/logs?decision=block,").await;
+    assert_eq!(st, 400, "{v}");
+    // Multi-decision filtering pages cleanly across matching decisions.
+    let (st, m1) = get(&s.c, "/logs?decision=block,allow&limit=5").await;
+    assert_eq!(st, 200, "{m1}");
+    assert_eq!(m1["items"].as_array().unwrap().len(), 5);
+    let m_cur = m1["next_cursor"].as_str().unwrap();
+    let (st, m2) = get(
+        &s.c,
+        &format!("/logs?decision=block,allow&limit=5&cursor={m_cur}"),
+    )
+    .await;
+    assert_eq!(st, 200, "{m2}");
+    assert_eq!(m2["items"].as_array().unwrap().len(), 3);
+    assert!(m2["next_cursor"].is_null());
+    let (st, mt) = get(&s.c, "/logs/totals?decision=block,allow").await;
+    assert_eq!(st, 200, "{mt}");
+    assert_eq!(mt["total"], 8, "{mt}");
+    assert_eq!(mt["by_decision"]["block"], 7);
+    assert_eq!(mt["by_decision"]["allow"], 1);
     let (st, _) = get(&s.c, "/logs/not-an-id").await;
     assert_eq!(st, 400);
     // Top panels.

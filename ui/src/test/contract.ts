@@ -609,11 +609,36 @@ function waveFiveRefusals(method: string, template: string, query: URLSearchPara
   if (method === "GET") {
     switch (template) {
       case "/logs":
+      case "/logs/totals": {
         for (const k of ["from", "to"]) if (q(k) && !isRfc3339(q(k) ?? "")) bad(400, `${k}: an RFC 3339 time`);
-        for (const [k, max] of [["edge", 256], ["source_addr", 64], ["device", 256], ["qname", 253], ["profile", 128], ["bundle", 128]] as const) {
+        for (const [k, max] of [
+          ["edge", 256],
+          ["source_addr", 64],
+          ["device", 256],
+          ["exclude_device", 256],
+          ["qname", 253],
+          ["profile", 128],
+          ["bundle", 128],
+          ["would_block", 128],
+          ["lookup_provider", 128],
+        ] as const) {
           if (q(k) !== null && !printable(q(k) ?? "", max)) bad(400, `${k}: at most ${max} printable characters`);
         }
+        if (q("device")?.trim() && q("exclude_device")?.trim()) {
+          bad(400, "send either device or exclude_device, not both");
+        }
+        const decisionParam = q("decision");
+        if (decisionParam !== null) {
+          const allowed = (resolve(root.components.schemas.LogDecision).enum as string[] | undefined) ?? [];
+          for (const part of decisionParam.split(",")) {
+            if (!allowed.includes(part)) {
+              bad(400, `decision=${part} isn't one of ${allowed.join(", ")}`);
+              break;
+            }
+          }
+        }
         break;
+      }
       case "/top":
         window();
         break;

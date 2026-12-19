@@ -10558,6 +10558,17 @@
           }
         ]
       },
+      "LogDecision": {
+        "description": "A decision value accepted by query-log filters.",
+        "enum": [
+          "allow",
+          "block",
+          "rewrite",
+          "refused",
+          "servfail"
+        ],
+        "type": "string"
+      },
       "LogDetail": {
         "description": "`GET logs/{id}`: the record, the reply the client got, the upstream answer, the attribution\nwith roles, each lookup's verdict, reason and detail, the trial would-blocks and the versions.",
         "properties": {
@@ -34158,18 +34169,11 @@
             }
           },
           {
-            "description": "allow, block, rewrite, refused or servfail.",
+            "description": "Comma-separated decisions: allow, block, rewrite, refused or servfail.",
             "in": "query",
             "name": "decision",
             "required": false,
             "schema": {
-              "enum": [
-                "allow",
-                "block",
-                "rewrite",
-                "refused",
-                "servfail"
-              ],
               "type": "string"
             }
           },
@@ -34334,18 +34338,11 @@
             }
           },
           {
-            "description": "allow, block, rewrite, refused or servfail.",
+            "description": "Comma-separated decisions: allow, block, rewrite, refused or servfail.",
             "in": "query",
             "name": "decision",
             "required": false,
             "schema": {
-              "enum": [
-                "allow",
-                "block",
-                "rewrite",
-                "refused",
-                "servfail"
-              ],
               "type": "string"
             }
           },

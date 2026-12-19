@@ -195,11 +195,18 @@ async fn every_enum_filter_refuses_other_values() {
     for p in [
         "/alerts kind",
         "/feeds/{id}/entries rule_type",
-        "/logs decision",
         "/logs match",
-        "/logs/totals decision",
         "/logs/totals match",
     ] {
         assert!(checked.iter().any(|c| c == p), "{p}: {checked:?}");
+    }
+    // `decision` accepts comma-separated `LogDecision` values rather than a single enum token.
+    for path in ["/logs", "/logs/totals"] {
+        let (st, v) = get(&c, &format!("{path}?decision=block,servfail")).await;
+        assert_eq!(st, StatusCode::OK, "{path}?decision=block,servfail: {v}");
+        for bad in ["", "nope", "block,", ",block", "block,nope"] {
+            let (st, v) = get(&c, &format!("{path}?decision={bad}")).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{path}?decision={bad}: {v}");
+        }
     }
 }

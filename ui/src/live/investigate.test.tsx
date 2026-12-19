@@ -611,6 +611,16 @@ describe("live alert evidence, snapshot export, defanging, replay, and correlati
     let evidenceTotal = 2;
 
     const api = mockApi([
+      {
+        method: "GET",
+        path: "/coverage",
+        body: {
+          query_logs: { retained_from: "2026-11-24T00:00:00Z", retention_s: 86400, sample_s: null },
+          dnssec_results: { retained_from: "2026-11-24T00:00:00Z", retention_s: 86400, sample_s: null },
+          metrics: { retained_from: "2026-11-20T00:00:00Z", retention_s: 2592000, sample_s: 300 },
+          alerts: { retained_from: null, retention_s: null, sample_s: null },
+        },
+      },
       { method: "GET", path: "/alerts", body: { items: [securityAlert], next_cursor: null } },
       {
         method: "GET",
@@ -1075,9 +1085,11 @@ describe("live alert evidence, snapshot export, defanging, replay, and correlati
     expect(href).toContain("to=2026-11-24T10%3A06%3A00Z");
   });
 
-  it("supports bulk resolving visible open alerts via POST /alerts/resolve", async () => {
-    const resolvedIds: number[] = [];
-    const makeOpen = (id: number, title: string) => ({
+  it("omits bulk Resolve all while keeping individual alert resolve, reopen, and delete actions", async () => {
+    let state: "open" | "resolved" = "open";
+    let resolvedByHand = false;
+    let deleted = false;
+    const makeAlert = (id: number, title: string, alertState: "open" | "resolved", byHand: boolean) => ({
       id,
       kind: "edge_offline",
       dedupe_key: `edge_offline:e-${id}`,
@@ -1092,8 +1104,8 @@ describe("live alert evidence, snapshot export, defanging, replay, and correlati
       first_seen: "2026-11-24T01:00:00Z",
       last_seen: "2026-11-24T01:05:00Z",
       count: 1,
-      state: resolvedIds.includes(id) ? "resolved" : "open",
-      resolved_by_hand: resolvedIds.includes(id),
+      state: alertState,
+      resolved_by_hand: byHand,
       details: {},
     });
 
@@ -1102,29 +1114,72 @@ describe("live alert evidence, snapshot export, defanging, replay, and correlati
         method: "GET",
         path: "/alerts",
         body: () => ({
-          items: [makeOpen(11, "Gateway A offline"), makeOpen(12, "Gateway B offline")],
+          items: [
+            ...(deleted ? [] : [makeAlert(11, "Gateway A offline", state, resolvedByHand)]),
+            makeAlert(12, "Gateway B offline", "open", false),
+          ],
           next_cursor: null,
         }),
       },
       {
+        method: "GET",
+        path: "/alerts/11",
+        body: () => ({
+          alert: makeAlert(11, "Gateway A offline", state, resolvedByHand),
+          device_id: null,
+          device_context: null,
+          history: [],
+          history_dropped: 0,
+        }),
+      },
+      {
         method: "POST",
-        path: "/alerts/resolve",
-        status: 200,
-        body: (c: Call) => {
-          const ids = (c.body as { ids: number[] }).ids;
-          resolvedIds.push(...ids);
-          return { resolved: ids, missing: [] };
+        path: "/alerts/11/resolve",
+        body: () => {
+          state = "resolved";
+          resolvedByHand = true;
+          return {};
+        },
+      },
+      {
+        method: "POST",
+        path: "/alerts/11/reopen",
+        body: () => {
+          state = "open";
+          resolvedByHand = false;
+          return {};
+        },
+      },
+      {
+        method: "DELETE",
+        path: "/alerts/11",
+        status: 204,
+        body: () => {
+          deleted = true;
+          return null;
         },
       },
       { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
     ]);
 
     renderLive("/alerts");
-    fireEvent.click(await screen.findByRole("button", { name: "Resolve 2 open" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Resolve all" }));
-    expect(await screen.findByText("Resolved 2 alerts")).toBeInTheDocument();
-    const bulkCall = api.calls.find((c) => c.method === "POST" && c.path === "/alerts/resolve");
-    expect(bulkCall?.body).toEqual({ ids: [11, 12] });
+    expect(await screen.findByText("Gateway A offline")).toBeInTheDocument();
+    expect(screen.getByText("Gateway B offline")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Resolve \d+ open/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Resolve all" })).not.toBeInTheDocument();
+
+    // Open individual alert and exercise Resolve, Reopen, and Delete.
+    fireEvent.click(screen.getByRole("link", { name: "Gateway A offline" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Resolve" }));
+    await waitFor(() => expect(api.calls.some((c) => c.method === "POST" && c.path === "/alerts/11/resolve")).toBe(true));
+
+    fireEvent.click(await screen.findByRole("button", { name: "Reopen" }));
+    await waitFor(() => expect(api.calls.some((c) => c.method === "POST" && c.path === "/alerts/11/reopen")).toBe(true));
+
+    fireEvent.click(await screen.findByRole("button", { name: "Delete" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Delete alert" }));
+    await waitFor(() => expect(api.calls.some((c) => c.method === "DELETE" && c.path === "/alerts/11")).toBe(true));
+    expect(api.calls.some((c) => c.path === "/alerts/resolve")).toBe(false);
   });
 });
 

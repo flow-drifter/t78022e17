@@ -73,8 +73,11 @@ export const LIVE_FILTER_KEYS = [
   "process",
   "from",
   "to",
+  "parentFrom",
+  "parentTo",
   "edge",
   "device",
+  "exclude_device",
   "source_addr",
   "qname",
   "match",
@@ -82,6 +85,7 @@ export const LIVE_FILTER_KEYS = [
   "profile",
   "bundle",
   "would_block",
+  "lookup_provider",
 ] as const;
 export type LiveFilterKey = (typeof LIVE_FILTER_KEYS)[number];
 export type LiveFilters = Partial<Record<LiveFilterKey, string>>;

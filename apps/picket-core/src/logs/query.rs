@@ -223,7 +223,66 @@ pub struct LogPage {
     pub next_cursor: Option<String>,
 }
 
-/// `GET logs` filters (core.md §12 query log).
+/// A decision value accepted by query-log filters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum LogDecision {
+    Allow,
+    Block,
+    Rewrite,
+    Refused,
+    Servfail,
+}
+
+impl LogDecision {
+    const ALL: [Self; 5] = [
+        Self::Allow,
+        Self::Block,
+        Self::Rewrite,
+        Self::Refused,
+        Self::Servfail,
+    ];
+
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "allow" => Some(Self::Allow),
+            "block" => Some(Self::Block),
+            "rewrite" => Some(Self::Rewrite),
+            "refused" => Some(Self::Refused),
+            "servfail" => Some(Self::Servfail),
+            _ => None,
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Block => "block",
+            Self::Rewrite => "rewrite",
+            Self::Refused => "refused",
+            Self::Servfail => "servfail",
+        }
+    }
+}
+
+/// Parse a comma-separated list of decision tokens, preserving order and dropping duplicates.
+fn parse_decisions(raw: Option<&str>) -> Result<Vec<LogDecision>> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let Some(decision) = LogDecision::parse(part) else {
+            return Err(bad("decision: allow, block, rewrite, refused or servfail"));
+        };
+        if !out.contains(&decision) {
+            out.push(decision);
+        }
+    }
+    Ok(out)
+}
+
+/// `GET logs` filters (query log search).
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 pub struct LogQuery {
     /// Oldest event time (RFC 3339); default the retention window's start.
@@ -247,8 +306,7 @@ pub struct LogQuery {
     #[serde(rename = "match")]
     #[schemars(extend("enum" = ["exact", "suffix", "substring"]))]
     pub match_: Option<String>,
-    /// allow, block, rewrite, refused or servfail.
-    #[schemars(extend("enum" = ["allow", "block", "rewrite", "refused", "servfail"]))]
+    /// Comma-separated decisions: allow, block, rewrite, refused or servfail.
     pub decision: Option<String>,
     /// A profile id.
     pub profile: Option<String>,
@@ -277,7 +335,7 @@ struct Filters {
     exclude_device: Option<String>,
     qname: Option<String>,
     mode: String,
-    decision: Option<String>,
+    decisions: Vec<LogDecision>,
     profile: Option<String>,
     bundle: Option<String>,
     would_block: Option<String>,
@@ -294,11 +352,7 @@ impl Filters {
             Some(_) => return Err(bad("match: exact, suffix or substring")),
         }
         .to_string();
-        let decision = match q.decision.as_deref() {
-            None => None,
-            Some(d @ ("allow" | "block" | "rewrite" | "refused" | "servfail")) => Some(d.to_string()),
-            Some(_) => return Err(bad("decision: allow, block, rewrite, refused or servfail")),
-        };
+        let decisions = parse_decisions(q.decision.as_deref())?;
         let device = short("device", &q.device, 256)?;
         let exclude_device = short("exclude_device", &q.exclude_device, 256)?;
         if device.is_some() && exclude_device.is_some() {
@@ -313,7 +367,7 @@ impl Filters {
             exclude_device,
             qname: short("qname", &q.qname, 253)?.map(|n| n.trim_end_matches('.').to_ascii_lowercase()),
             mode,
-            decision,
+            decisions,
             profile: short("profile", &q.profile, 128)?,
             bundle: short("bundle", &q.bundle, 128)?,
             would_block: short("would_block", &q.would_block, 128)?,
@@ -370,8 +424,23 @@ impl Filters {
                 }
             }
         }
-        if let Some(d) = &self.decision {
-            add(" AND e.decision = ?", Box::new(d.clone()), &mut clause);
+        match self.decisions.as_slice() {
+            [] => {}
+            [d] => add(
+                " AND e.decision = ?",
+                Box::new(d.as_str().to_string()),
+                &mut clause,
+            ),
+            many => {
+                clause.push_str(" AND e.decision IN (");
+                for (i, d) in many.iter().enumerate() {
+                    if i > 0 {
+                        clause.push_str(", ");
+                    }
+                    add("?", Box::new(d.as_str().to_string()), &mut clause);
+                }
+                clause.push(')');
+            }
         }
         if let Some(pr) = &self.profile {
             add(" AND e.profile = ?", Box::new(pr.clone()), &mut clause);
@@ -452,8 +521,7 @@ pub struct LogTotalsQuery {
     #[serde(rename = "match")]
     #[schemars(extend("enum" = ["exact", "suffix", "substring"]))]
     pub match_: Option<String>,
-    /// allow, block, rewrite, refused or servfail.
-    #[schemars(extend("enum" = ["allow", "block", "rewrite", "refused", "servfail"]))]
+    /// Comma-separated decisions: allow, block, rewrite, refused or servfail.
     pub decision: Option<String>,
     /// A profile id.
     pub profile: Option<String>,
@@ -506,9 +574,9 @@ pub fn totals(
     now: Timestamp,
 ) -> Result<LogTotals> {
     let f = Filters::of(q, retention, now)?;
-    let mut by: BTreeMap<String, u64> = ["allow", "block", "rewrite", "refused", "servfail"]
+    let mut by: BTreeMap<String, u64> = LogDecision::ALL
         .into_iter()
-        .map(|d| (d.to_string(), 0))
+        .map(|d| (d.as_str().to_string(), 0))
         .collect();
     let mut total = 0u64;
     let hours = partitions_between(store, f.from, f.to)?;
@@ -3449,5 +3517,58 @@ mod totals_tests {
         .unwrap();
         assert_eq!(kids.len(), 1, "profile filter must stay edge-isolated: {kids:?}");
         assert_eq!(kids[0].edge.as_deref(), Some("edge-a"));
+    }
+
+    #[test]
+    fn decision_filter_accepts_comma_separated_values_and_refuses_bad_lists() {
+        let d = tempfile::tempdir().unwrap();
+        let store = LogStore::new(d.path());
+        let now = hour_start(&Timestamp::now());
+        let p = store.open(&now, true).unwrap().unwrap();
+        for (seq, name, decision) in [
+            (1, "a.example", "allow"),
+            (2, "b.example", "block"),
+            (3, "c.example", "rewrite"),
+            (4, "d.example", "refused"),
+            (5, "e.example", "servfail"),
+        ] {
+            let ts = crate::util::ts(&(now + SignedDuration::from_secs(seq * 10)));
+            p.conn
+                .execute(
+                    "INSERT INTO events(edge_id, boot, seq, ts, qname, decision) VALUES ('e', 'b', ?1, ?2, ?3, ?4)",
+                    params![seq, ts, name, decision],
+                )
+                .unwrap();
+        }
+        drop(p);
+        let retention = std::time::Duration::from_secs(24 * 3600);
+        let end = now + SignedDuration::from_hours(1);
+        let q = |decision: &str| LogQuery {
+            from: Some(crate::util::ts(&now)),
+            to: Some(crate::util::ts(&end)),
+            decision: Some(decision.to_string()),
+            ..LogQuery::default()
+        };
+
+        let page = search(&store, &q("block,servfail,block"), retention, end).unwrap();
+        let seqs: Vec<i64> = page.items.iter().map(|r| r.seq).collect();
+        assert_eq!(seqs, vec![5, 2]);
+
+        let t = totals(&store, &q("block,servfail"), false, retention, end).unwrap();
+        assert_eq!(t.total, 2);
+        assert_eq!(t.by_decision["block"], 1);
+        assert_eq!(t.by_decision["servfail"], 1);
+        assert_eq!(t.by_decision["allow"], 0);
+
+        for bad in ["", "nope", "block,", ",block", "block,,servfail", "block,maybe"] {
+            assert!(
+                search(&store, &q(bad), retention, end).is_err(),
+                "search should refuse decision={bad:?}"
+            );
+            assert!(
+                totals(&store, &q(bad), false, retention, end).is_err(),
+                "totals should refuse decision={bad:?}"
+            );
+        }
     }
 }
