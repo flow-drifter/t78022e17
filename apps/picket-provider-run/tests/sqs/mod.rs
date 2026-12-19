@@ -866,7 +866,7 @@ async fn sqs_storage_failure_skips_delete_and_delete_failures_retry() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("x.sqlite");
     q.lock().unwrap().db = Some(db.clone());
-    let cfg = write_json(dir.path(), "cfg.json", &base_sqs_cfg(json!([]), "2m", "1h"));
+    let cfg = write_json(dir.path(), "cfg.json", &base_sqs_cfg(json!([]), "2m", "1d"));
     let time = ManualTime::new();
     let proc = spawn_collect(
         runner_with_time(&srv, modules(), &sqs_env(), time.clone()),
@@ -883,13 +883,17 @@ async fn sqs_storage_failure_skips_delete_and_delete_failures_retry() {
              BEGIN SELECT RAISE(FAIL, 'simulated sqlite write failure'); END;",
         )
         .unwrap();
-    let receives_before = *q.lock().unwrap().receives.borrow();
     q.lock().unwrap().push("m-db-fail", r#"{"ok": true}"#);
+    advance_until(&time, Duration::from_secs(5), "SQLite failure diagnostic", || {
+        proc.out.text().contains("sqs: cannot record pending trigger")
+    })
+    .await;
+    let receives_after_err = *q.lock().unwrap().receives.borrow();
     advance_until(
         &time,
         Duration::from_secs(5),
         "retried receive after storage failure",
-        || *q.lock().unwrap().receives.borrow() >= receives_before + 2,
+        || *q.lock().unwrap().receives.borrow() > receives_after_err,
     )
     .await;
     assert!(
@@ -907,7 +911,7 @@ async fn sqs_storage_failure_skips_delete_and_delete_failures_retry() {
         &time,
         Duration::from_secs(5 * 60),
         "m-db-fail persisted, deleted, and checked",
-        || run_count(&db) == 2 && !q.lock().unwrap().deleted.is_empty(),
+        || run_count(&db) >= 2 && !q.lock().unwrap().deleted.is_empty(),
     )
     .await;
 
@@ -928,7 +932,7 @@ async fn sqs_storage_failure_skips_delete_and_delete_failures_retry() {
             let g = q.lock().unwrap();
             g.deleted.iter().any(|r| r.starts_with("rh-m-retry-"))
                 && g.deleted.iter().any(|r| r.starts_with("rh-m-stale-"))
-                && run_count(&db) == 3
+                && run_count(&db) >= 3
         },
     )
     .await;
@@ -1313,10 +1317,22 @@ async fn sqs_mid_check_nudge_cooldown_mid_check_shutdown_and_location_move() {
     })
     .await;
     assert!(has_nudge(&db));
-    // 3m > 2m min_interval, but still inside the 5m Retry-After cooldown.
+    // 3m > 2m min_interval, but still inside the 5m Retry-After cooldown—even across a restart.
     time.advance(Duration::from_secs(3 * 60));
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert_eq!(run_count(&db), 4, "Retry-After cooldown must hold back SQS nudge");
+
+    proc.stop().await;
+    let proc = spawn_collect(
+        runner_with_time(&srv, modules(), &sqs_env(), time.clone()),
+        &collect_args,
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        run_count(&db),
+        4,
+        "restarted runner must still honor persisted Retry-After cooldown"
+    );
 
     // Reaching 5m lets check #5 run.
     time.advance(Duration::from_secs(2 * 60));

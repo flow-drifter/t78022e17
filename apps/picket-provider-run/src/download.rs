@@ -380,7 +380,7 @@ pub async fn collect(
         // Until the next check, the provider's maintenance tasks as they fall due.
         loop {
             let task = maintain_due(&p, &staging, &store, &clock, shutdown.child_token(), out).await?;
-            let now = clock.now();
+            let (now, mono) = clock.sample();
             let wake = task.map_or(next, |t| t.min(next));
             if wake <= now {
                 if now >= next {
@@ -389,7 +389,7 @@ pub async fn collect(
                 continue;
             }
             let sleep = Duration::try_from(wake.duration_since(now)).unwrap_or(Duration::ZERO);
-            let deadline = clock.instant() + sleep;
+            let deadline = mono + sleep;
             tokio::select! {
                 () = shutdown.cancelled() => return Ok(()),
                 () = clock.sleep_until(deadline) => {}
@@ -429,21 +429,14 @@ fn drain_events(events: &mut mpsc::Receiver<String>, out: &mut (dyn Write + Send
     Ok(())
 }
 
-fn next_sqs_due(
-    trigger: &Trigger,
-    now: Timestamp,
-    last_check: Option<Timestamp>,
-    has_nudge: bool,
-    failures: u32,
-    wait: Option<Timestamp>,
-) -> Timestamp {
-    let trigger_next = schedule::trigger_next(trigger, now, last_check);
-    let asks: Vec<Timestamp> = if failures > 0 {
+fn next_sqs_due(trigger: &Trigger, now: Timestamp, st: &db::ScheduleState) -> Timestamp {
+    let trigger_next = schedule::trigger_next(trigger, now, st.last_check_at);
+    let asks: Vec<Timestamp> = if st.failures > 0 {
         schedule::feed_ask(&schedule::Inputs {
             now,
             schedule: trigger,
-            last_check,
-            failures,
+            last_check: st.last_check_at,
+            failures: st.failures,
             expires_s: None,
             last_download: None,
             learner: None,
@@ -457,13 +450,13 @@ fn next_sqs_due(
     let mut due = schedule::provider_due(&schedule::ProviderDue {
         now,
         trigger,
-        last_check,
+        last_check: st.last_check_at,
         asks,
         trigger_next,
         globs: false,
-        now_wanted: has_nudge,
+        now_wanted: st.nudged_at.is_some(),
     });
-    if let Some(until) = wait {
+    if let Some(until) = st.cooldown_until {
         due = due.max(until);
     }
     due
@@ -514,8 +507,6 @@ async fn collect_sqs(
     let mut poller_done = false;
 
     let result: Result<()> = async {
-        let mut failures = 0u32;
-        let mut wait: Option<Timestamp> = None;
         let mut last_announced: Option<Timestamp> = None;
         let mut events_open = true;
         loop {
@@ -538,8 +529,8 @@ async fn collect_sqs(
             wake_nudge.as_mut().enable();
 
             let now = clock.now();
-            let (last_check, nudged_at) = db::schedule_state(&conn)?;
-            let due = next_sqs_due(&trigger, now, last_check, nudged_at.is_some(), failures, wait);
+            let sched = db::schedule_state(&conn)?;
+            let due = next_sqs_due(&trigger, now, &sched);
             if due <= now {
                 let guard = CheckGuard::enter(&checking, &checked);
                 let (next_conn, outcome) =
@@ -548,18 +539,8 @@ async fn collect_sqs(
                 drop(guard);
                 last_announced = None;
                 drain_events(&mut events_rx, out)?;
-                if shutdown.is_cancelled() {
+                if shutdown.is_cancelled() || matches!(outcome, RunOutcome::Cancelled) {
                     return Ok(());
-                }
-                match outcome {
-                    RunOutcome::Cancelled => return Ok(()),
-                    RunOutcome::Done {
-                        failed,
-                        wait: next_wait,
-                    } => {
-                        failures = if failed { failures.saturating_add(1) } else { 0 };
-                        wait = next_wait;
-                    }
                 }
                 let _ = maintain_due(p, staging, store, clock, shutdown.child_token(), out).await?;
                 continue;
@@ -570,9 +551,9 @@ async fn collect_sqs(
             if shutdown.is_cancelled() {
                 return Ok(());
             }
-            let now = clock.now();
-            let (last_check, nudged_at) = db::schedule_state(&conn)?;
-            let due = next_sqs_due(&trigger, now, last_check, nudged_at.is_some(), failures, wait);
+            let sched = db::schedule_state(&conn)?;
+            let (now, mono) = clock.sample();
+            let due = next_sqs_due(&trigger, now, &sched);
             if last_announced != Some(due) {
                 say(out, format_args!("next check: {due}"))?;
                 last_announced = Some(due);
@@ -582,7 +563,7 @@ async fn collect_sqs(
                 continue;
             }
             let sleep = Duration::try_from(wake.duration_since(now)).unwrap_or(Duration::ZERO);
-            let deadline = clock.instant() + sleep;
+            let deadline = mono + sleep;
             tokio::select! {
                 () = shutdown.cancelled() => return Ok(()),
                 res = &mut poller, if !poller_done => {
@@ -643,14 +624,15 @@ async fn maintain_due(
         )
         .await
         .unwrap_or_else(|_| Err(anyhow!("the task timed out")));
-        if cancel.is_cancelled() {
-            return Ok(None);
-        }
         match r {
             Ok(()) => {
                 store.succeeded(&task, rev, &lease)?;
                 say(out, format_args!("maintenance {task}: ok"))?;
+                if cancel.is_cancelled() {
+                    return Ok(None);
+                }
             }
+            Err(_) if cancel.is_cancelled() => return Ok(None),
             Err(e) => say(
                 out,
                 format_args!(
@@ -667,7 +649,7 @@ async fn maintain_due(
 
 enum RunOutcome {
     Cancelled,
-    Done { failed: bool, wait: Option<Timestamp> },
+    Done { wait: Option<Timestamp> },
 }
 
 /// One collect run: the check, then every file's outcome recorded. Returns the connection and
@@ -718,8 +700,8 @@ async fn run_once(
     let files = p.files.clone();
     let finished = clock.now();
     let seen_nudge_seq = pstate.nudge_seq;
-    let (conn, lines_out, failed) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let (lines, failed) = record(
+    let (conn, lines_out) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let lines = record(
             &mut conn,
             &files,
             &mut result,
@@ -727,23 +709,24 @@ async fn run_once(
             finished,
             seen_nudge_seq,
             cancelled,
+            wait,
             &route,
         )?;
-        Ok((conn, lines, failed))
+        Ok((conn, lines))
     })
     .await??;
     say(out, format_args!("check at {started} via {}", p.prepared.route))?;
     for l in lines_out {
         say(out, format_args!("  {l}"))?;
     }
-    Ok((conn, RunOutcome::Done { failed, wait }))
+    Ok((conn, RunOutcome::Done { wait }))
 }
 
 /// Records a check's outcome for each file in one transaction; returns a line per file for the
-/// output and whether the check failed.
+/// output.
 #[expect(
     clippy::too_many_arguments,
-    reason = "persists a completed check's files, timestamps, route, and nudge sequence in one transaction"
+    reason = "persists a completed check's files, timestamps, cooldown, route, and nudge sequence in one transaction"
 )]
 fn record(
     conn: &mut rusqlite::Connection,
@@ -753,8 +736,9 @@ fn record(
     finished: Timestamp,
     seen_nudge_seq: i64,
     cancelled: bool,
+    cooldown_until: Option<Timestamp>,
     route: &str,
-) -> Result<(Vec<String>, bool)> {
+) -> Result<Vec<String>> {
     let tx = db::write_tx(conn)?;
     let mut lines = Vec::new();
     let mut failed = false;
@@ -849,9 +833,9 @@ fn record(
     // Keep any pending nudge if shutdown interrupted a file mid-check; a full check that completed
     // right as shutdown arrived still served its nudge.
     let clear_nudge = !cancelled || !failed;
-    db::finish_check(&tx, started, seen_nudge_seq, clear_nudge)?;
+    db::finish_check(&tx, started, seen_nudge_seq, clear_nudge, failed, cooldown_until)?;
     tx.commit()?;
-    Ok((lines, failed))
+    Ok(lines)
 }
 
 fn base_run<'a>(
