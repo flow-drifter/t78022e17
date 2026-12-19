@@ -664,6 +664,79 @@ fn cmd_unprovision_unifi(
     Ok(true)
 }
 
+fn cleanup_unifi_orphans(
+    config_path: &Path,
+    state_path: &Path,
+    yes: bool,
+    only_unifi: bool,
+    api_key_file: Option<PathBuf>,
+) -> Result<usize> {
+    let cfg = load_config(config_path)?;
+    if cfg.role == Role::Ap {
+        if only_unifi {
+            bail!(
+                "cleanup-orphans --only-unifi is only supported on gateway role (config specifies role=ap)"
+            );
+        }
+        println!("Skipping UniFi controller orphan scan (role=ap).");
+        return Ok(0);
+    }
+    let key_path = api_key_file.unwrap_or_else(|| PathBuf::from(&cfg.backstop.api_key_file));
+    if !key_path.try_exists()? && !only_unifi {
+        println!(
+            "Skipping UniFi controller orphan scan ({} does not exist).",
+            key_path.display()
+        );
+        return Ok(0);
+    }
+    let dry_run = !yes;
+    let api_key = read_api_key(&key_path)?;
+    let mut client = HttpUnifiClient::new(&cfg.backstop.controller_url, api_key, cfg.backstop.insecure_tls)?;
+    let _lock = if yes {
+        Some(acquire_controller_lock(state_path)?)
+    } else {
+        None
+    };
+    let ledger = load_ledger(state_path)?;
+    let items = cleanup_untracked_unifi_resources(&cfg, &mut client, &ledger, dry_run)?;
+    if items.is_empty() {
+        println!("No untracked UniFi controller resources found.");
+    } else if dry_run {
+        println!(
+            "Untracked UniFi controller resources matching PicketGuard prefix ({}):",
+            items.len()
+        );
+        for item in &items {
+            println!(
+                "  [dry-run] {}: _id={} name={:?}",
+                item.kind, item.unifi_id, item.name
+            );
+        }
+    }
+    Ok(items.len())
+}
+
+fn cleanup_host_file_orphans(state_path: &Path, systemd_dir: &Path, dry_run: bool) -> Result<usize> {
+    let paths = ManagedFilePaths {
+        systemd_dir: Some(systemd_dir),
+        state_path: Some(state_path),
+        ..ManagedFilePaths::default()
+    };
+    let items = with_system_controls(|controls| cleanup_untracked_host_files_with(paths, controls, dry_run))?;
+    if items.is_empty() {
+        println!("No untracked host files found.");
+    } else if dry_run {
+        println!(
+            "Untracked host files matching picket-unifi-guard prefix ({}):",
+            items.len()
+        );
+        for item in &items {
+            println!("  [dry-run] {}", item.path);
+        }
+    }
+    Ok(items.len())
+}
+
 fn cmd_cleanup_orphans(
     config_path: &Path,
     yes: bool,
@@ -679,72 +752,10 @@ fn cmd_cleanup_orphans(
     let mut total_found = 0_usize;
 
     if do_unifi {
-        let cfg = load_config(config_path)?;
-        if cfg.role == Role::Ap {
-            if only_unifi {
-                bail!(
-                    "cleanup-orphans --only-unifi is only supported on gateway role (config specifies role=ap)"
-                );
-            }
-            println!("Skipping UniFi controller orphan scan (role=ap).");
-        } else {
-            let key_path = api_key_file.unwrap_or_else(|| PathBuf::from(&cfg.backstop.api_key_file));
-            let key_exists = key_path.try_exists()?;
-            if !key_exists && !only_unifi {
-                println!(
-                    "Skipping UniFi controller orphan scan ({} does not exist).",
-                    key_path.display()
-                );
-            } else {
-                let api_key = read_api_key(&key_path)?;
-                let mut client =
-                    HttpUnifiClient::new(&cfg.backstop.controller_url, api_key, cfg.backstop.insecure_tls)?;
-                let _lock = if yes {
-                    Some(acquire_controller_lock(&state_path)?)
-                } else {
-                    None
-                };
-                let ledger = load_ledger(&state_path)?;
-                let items = cleanup_untracked_unifi_resources(&cfg, &mut client, &ledger, dry_run)?;
-                total_found += items.len();
-                if items.is_empty() {
-                    println!("No untracked UniFi controller resources found.");
-                } else if dry_run {
-                    println!(
-                        "Untracked UniFi controller resources matching PicketGuard prefix ({}):",
-                        items.len()
-                    );
-                    for item in &items {
-                        println!(
-                            "  [dry-run] {}: _id={} name={:?}",
-                            item.kind, item.unifi_id, item.name
-                        );
-                    }
-                }
-            }
-        }
+        total_found += cleanup_unifi_orphans(config_path, &state_path, yes, only_unifi, api_key_file)?;
     }
-
     if do_files {
-        let paths = ManagedFilePaths {
-            systemd_dir: Some(systemd_dir),
-            state_path: Some(&state_path),
-            ..ManagedFilePaths::default()
-        };
-        let items =
-            with_system_controls(|controls| cleanup_untracked_host_files_with(paths, controls, dry_run))?;
-        total_found += items.len();
-        if items.is_empty() {
-            println!("No untracked host files found.");
-        } else if dry_run {
-            println!(
-                "Untracked host files matching picket-unifi-guard prefix ({}):",
-                items.len()
-            );
-            for item in &items {
-                println!("  [dry-run] {}", item.path);
-            }
-        }
+        total_found += cleanup_host_file_orphans(&state_path, systemd_dir, dry_run)?;
     }
 
     if dry_run && total_found > 0 {

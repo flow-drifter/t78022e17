@@ -281,52 +281,15 @@ impl Releases {
         }
         let candidate: Vec<_> = objects.iter().map(|(_, _, id)| id.clone()).collect();
         let guard_candidate: Vec<_> = guard_objects.iter().map(|(_, _, id)| id.clone()).collect();
-        let copy = failures.is_empty();
-        let data_dir = state.data_dir.clone();
-        let (copied, guard_copy_err) = tokio::task::spawn_blocking(move || {
-            let edge_errs = objects
-                .into_iter()
-                .filter_map(|(path, size, id)| {
-                    remove_stale_staging(&data_dir, &id);
-                    copy.then(|| crate::blobs::copy_in(&data_dir, &path, &id, size))
-                        .and_then(Result::err)
-                        .map(|e| {
-                            (
-                                is_storage_error(&e),
-                                format!("{}: cannot store: {e:#}", path.display()),
-                            )
-                        })
-                })
-                .collect::<Vec<_>>();
-            let guard_errs = guard_objects
-                .into_iter()
-                .filter_map(|(path, size, id)| {
-                    remove_stale_staging(&data_dir, &id);
-                    crate::blobs::copy_in(&data_dir, &path, &id, size).err().map(|e| {
-                        (
-                            is_storage_error(&e),
-                            format!("{}: cannot store: {e:#}", path.display()),
-                        )
-                    })
-                })
-                .collect::<Vec<_>>();
-            (edge_errs, guard_errs)
-        })
+        let (copied, guard_copy_err) = copy_candidate_blobs(
+            state.data_dir.clone(),
+            objects,
+            guard_objects,
+            failures.is_empty(),
+        )
         .await?;
         let guard_storage_failed = !guard_copy_err.is_empty() && guard_copy_err.iter().all(|(io, _)| *io);
-        let guard_registered = match (guard_file, guard_copy_err.is_empty()) {
-            (Some(gf), true) => Some(gf),
-            (Some(_), false) => {
-                let errs: Vec<&str> = guard_copy_err.iter().map(|(_, m)| m.as_str()).collect();
-                tracing::warn!(
-                    version,
-                    errors = ?errs,
-                    "cannot store bundled picket-unifi-guard release; withholding guard offer"
-                );
-                None
-            }
-            (None, _) => None,
-        };
+        let guard_registered = select_registered_guard(version, guard_file, &guard_copy_err);
         let guard_offer = guard_registered.as_ref().map(GuardReleaseFile::offer);
         // Fail closed either way; a storage failure alone is retried (no check refused the files).
         // Recovery stays pending until this registration's transaction commits: a database
@@ -364,82 +327,34 @@ impl Releases {
         let resolve = !failed && !registered.is_empty();
         let rows: Vec<ReleaseFile> = registered.values().cloned().collect();
         let guard_row = guard_registered.clone();
-        let (alerts, data_dir, version_s) =
-            (state.alerts.clone(), state.data_dir.clone(), version.to_string());
-        let clock = state.clock.clone();
-        let ch = state
-            .db
-            .write(move |c| {
-                let tx = c.transaction()?;
-                let keep: Vec<&str> = rows.iter().map(|f| f.arch.as_str()).collect();
-                tx.execute(
-                    "DELETE FROM edge_releases
-                     WHERE version = ?1 AND arch NOT IN (SELECT value FROM json_each(?2))",
-                    params![version_s, serde_json::to_string(&keep)?],
-                )?;
-                let now = clock.now_ts();
-                for f in &rows {
-                    register_release(&tx, f, &now)?;
-                }
-                match &guard_row {
-                    Some(gf) => {
-                        tx.execute(
-                            "DELETE FROM edge_guard_releases WHERE version = ?1 AND arch <> ?2",
-                            params![version_s, gf.arch],
-                        )?;
-                        register_guard_release(&tx, gf, &now)?;
-                    }
-                    None => {
-                        tx.execute("DELETE FROM edge_guard_releases WHERE version = ?1", [&version_s])?;
-                    }
-                }
-                let mut ch = crate::alerts::Changes::default();
-                if let Some(spec) = &raise {
-                    alerts.raise_in(&tx, spec, &mut ch)?;
-                }
-                if resolve {
-                    let detail = serde_json::json!({"version": version_s});
-                    alerts.resolve_in(&tx, key, Some(&detail), &mut ch)?;
-                }
-                // A failed candidate's files nothing registered (read before the commit, removed
-                // after it, still in the writer's turn, as retention removes blobs).
-                let mut orphans = if failed {
-                    unregistered(&tx, &candidate)?
-                } else {
-                    Vec::new()
-                };
-                if guard_row.is_none() && !guard_candidate.is_empty() {
-                    orphans.extend(unregistered(&tx, &guard_candidate)?);
-                }
-                tx.commit()?;
-                alerts.committed(&ch);
-                for b in &orphans {
-                    if let Ok(p) = crate::blobs::path(&data_dir, b) {
-                        #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
-                        let _ = std::fs::remove_file(p);
-                    }
-                }
-                Ok::<_, anyhow::Error>(ch)
-            })
-            .await?;
+        let ch = commit_release_registration(
+            state,
+            ReleaseCommit {
+                version: version.to_string(),
+                rows,
+                guard_row,
+                key,
+                raise,
+                resolve,
+                failed,
+                candidate,
+                guard_candidate,
+            },
+        )
+        .await?;
         // Committed: what it decided stands (published, or refused by a check), unless only
         // storage failed.
         self.storage_failed
             .store(storage_failed, std::sync::atomic::Ordering::SeqCst);
         state.alerts.announce(ch);
-        if resolve {
-            tracing::info!(version, arches = ?registered.keys().collect::<Vec<_>>(), "edge release registered");
-        } else if failed {
-            // core.md §5: on failure core offers no release.
-            tracing::warn!(version, failures = ?failures, "the bundled edge release fails its check; no release offered");
-        }
-        if let Some(ref g) = guard_offer {
-            tracing::info!(
-                version = %g.version,
-                arch = %g.arch,
-                "bundled picket-unifi-guard release registered"
-            );
-        }
+        log_registration_outcome(
+            version,
+            resolve,
+            failed,
+            &registered,
+            &failures,
+            guard_offer.as_ref(),
+        );
         self.files.store(std::sync::Arc::new(registered));
         self.offer.store(std::sync::Arc::new(offer.clone()));
         self.guard_offer.store(std::sync::Arc::new(guard_offer));
@@ -448,6 +363,169 @@ impl Releases {
         // Every edge's config names the release (core.md §5).
         state.edges.publisher.trigger(None);
         Ok(offer)
+    }
+}
+
+type BlobCopyItem = (PathBuf, u64, String);
+
+async fn copy_candidate_blobs(
+    data_dir: PathBuf,
+    objects: Vec<BlobCopyItem>,
+    guard_objects: Vec<BlobCopyItem>,
+    copy_edge: bool,
+) -> anyhow::Result<(Vec<(bool, String)>, Vec<(bool, String)>)> {
+    tokio::task::spawn_blocking(move || {
+        let edge_errs = objects
+            .into_iter()
+            .filter_map(|(path, size, id)| {
+                remove_stale_staging(&data_dir, &id);
+                copy_edge
+                    .then(|| crate::blobs::copy_in(&data_dir, &path, &id, size))
+                    .and_then(Result::err)
+                    .map(|e| {
+                        (
+                            is_storage_error(&e),
+                            format!("{}: cannot store: {e:#}", path.display()),
+                        )
+                    })
+            })
+            .collect::<Vec<_>>();
+        let guard_errs = guard_objects
+            .into_iter()
+            .filter_map(|(path, size, id)| {
+                remove_stale_staging(&data_dir, &id);
+                crate::blobs::copy_in(&data_dir, &path, &id, size).err().map(|e| {
+                    (
+                        is_storage_error(&e),
+                        format!("{}: cannot store: {e:#}", path.display()),
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        (edge_errs, guard_errs)
+    })
+    .await
+    .map_err(anyhow::Error::from)
+}
+
+fn select_registered_guard(
+    version: &str,
+    guard_file: Option<GuardReleaseFile>,
+    guard_copy_err: &[(bool, String)],
+) -> Option<GuardReleaseFile> {
+    match (guard_file, guard_copy_err.is_empty()) {
+        (Some(gf), true) => Some(gf),
+        (Some(_), false) => {
+            let errs: Vec<&str> = guard_copy_err.iter().map(|(_, m)| m.as_str()).collect();
+            tracing::warn!(
+                version,
+                errors = ?errs,
+                "cannot store bundled picket-unifi-guard release; withholding guard offer"
+            );
+            None
+        }
+        (None, _) => None,
+    }
+}
+
+struct ReleaseCommit {
+    version: String,
+    rows: Vec<ReleaseFile>,
+    guard_row: Option<GuardReleaseFile>,
+    key: &'static str,
+    raise: Option<RaiseSpec>,
+    resolve: bool,
+    failed: bool,
+    candidate: Vec<String>,
+    guard_candidate: Vec<String>,
+}
+
+async fn commit_release_registration(
+    state: &AppState,
+    commit: ReleaseCommit,
+) -> anyhow::Result<crate::alerts::Changes> {
+    let alerts = state.alerts.clone();
+    let data_dir = state.data_dir.clone();
+    let clock = state.clock.clone();
+    state
+        .db
+        .write(move |c| {
+            let tx = c.transaction()?;
+            let keep: Vec<&str> = commit.rows.iter().map(|f| f.arch.as_str()).collect();
+            tx.execute(
+                "DELETE FROM edge_releases
+                 WHERE version = ?1 AND arch NOT IN (SELECT value FROM json_each(?2))",
+                params![commit.version, serde_json::to_string(&keep)?],
+            )?;
+            let now = clock.now_ts();
+            for f in &commit.rows {
+                register_release(&tx, f, &now)?;
+            }
+            match &commit.guard_row {
+                Some(gf) => {
+                    tx.execute(
+                        "DELETE FROM edge_guard_releases WHERE version = ?1 AND arch <> ?2",
+                        params![commit.version, gf.arch],
+                    )?;
+                    register_guard_release(&tx, gf, &now)?;
+                }
+                None => {
+                    tx.execute(
+                        "DELETE FROM edge_guard_releases WHERE version = ?1",
+                        [&commit.version],
+                    )?;
+                }
+            }
+            let mut ch = crate::alerts::Changes::default();
+            if let Some(spec) = &commit.raise {
+                alerts.raise_in(&tx, spec, &mut ch)?;
+            }
+            if commit.resolve {
+                let detail = serde_json::json!({"version": commit.version});
+                alerts.resolve_in(&tx, commit.key, Some(&detail), &mut ch)?;
+            }
+            // A failed candidate's files nothing registered (read before the commit, removed
+            // after it, still in the writer's turn, as retention removes blobs).
+            let mut orphans = if commit.failed {
+                unregistered(&tx, &commit.candidate)?
+            } else {
+                Vec::new()
+            };
+            if commit.guard_row.is_none() && !commit.guard_candidate.is_empty() {
+                orphans.extend(unregistered(&tx, &commit.guard_candidate)?);
+            }
+            tx.commit()?;
+            alerts.committed(&ch);
+            for b in &orphans {
+                if let Ok(p) = crate::blobs::path(&data_dir, b) {
+                    #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+            Ok::<_, anyhow::Error>(ch)
+        })
+        .await
+}
+
+fn log_registration_outcome(
+    version: &str,
+    resolve: bool,
+    failed: bool,
+    registered: &BTreeMap<String, ReleaseFile>,
+    failures: &[String],
+    guard_offer: Option<&GuardReleaseOffer>,
+) {
+    if resolve {
+        tracing::info!(version, arches = ?registered.keys().collect::<Vec<_>>(), "edge release registered");
+    } else if failed {
+        tracing::warn!(version, failures = ?failures, "the bundled edge release fails its check; no release offered");
+    }
+    if let Some(g) = guard_offer {
+        tracing::info!(
+            version = %g.version,
+            arch = %g.arch,
+            "bundled picket-unifi-guard release registered"
+        );
     }
 }
 

@@ -2053,6 +2053,91 @@ pub(crate) fn repair_managed_files_with(
     apply_managed_files_inner(cfg, paths, controls, opts, false)
 }
 
+fn resolve_uidb_active(
+    cfg: &GuardConfig,
+    paths: ManagedFilePaths<'_>,
+    opts: ApplyFilesOptions,
+    summary: &mut ApplyFilesSummary,
+    errors: &mut Vec<String>,
+) -> bool {
+    if !cfg.uidb_loopback.enabled {
+        return false;
+    }
+    let source_path = Path::new(&cfg.uidb_loopback.source_path);
+    let available = match ensure_uidb_source_seeded(source_path, paths.uidb_seed_path) {
+        Ok((available, seeded)) => {
+            summary.uidb_seeded = seeded;
+            if !available {
+                summary.uidb_skipped_no_source = true;
+            }
+            available
+        }
+        Err(err) => {
+            errors.push(format!("{err:#}"));
+            return false;
+        }
+    };
+    if !available {
+        return false;
+    }
+    // Skip the UIDB nginx site if production.yaml is owned by the operator (also checked
+    // read-only in --http-only mode so ExecStartPre never serves an unused loopback endpoint).
+    let precheck = if opts.http_only {
+        check_uidb_override_unmanaged(paths.unifi_core_overrides_dir)
+    } else {
+        precheck_uidb_override_writable(paths.unifi_core_overrides_dir)
+    };
+    if let Err(err) = precheck {
+        if !opts.http_only {
+            errors.push(format!("{err:#}"));
+        }
+        return false;
+    }
+    true
+}
+
+fn apply_gateway_host_files(
+    cfg: &GuardConfig,
+    uidb_override: Option<Option<&UidbLoopbackConfig>>,
+    paths: ManagedFilePaths<'_>,
+    controls: &ManagedFileControls<'_>,
+    reload: bool,
+    summary: &mut ApplyFilesSummary,
+    errors: &mut Vec<String>,
+) {
+    // Avoid writing production.yaml pointing at loopback if nginx rejected site-picket-uidb.conf.
+    if let Some(uidb_cfg) = uidb_override
+        && let Err(err) = reconcile_uidb_override(
+            uidb_cfg,
+            paths.unifi_core_overrides_dir,
+            paths.state_path,
+            summary,
+        )
+    {
+        errors.push(format!("{err:#}"));
+    }
+    if let Err(err) = reconcile_systemd_log_filters(
+        cfg.log_filters.systemd,
+        paths.systemd_runtime_dir,
+        controls.systemd,
+        reload,
+        paths.state_path,
+        summary,
+    ) {
+        errors.push(format!("{err:#}"));
+    }
+    if let Err(err) = reconcile_syslog_ng_filter(
+        cfg.log_filters.syslog_ng,
+        paths.syslog_ng_conf_d,
+        controls.syslog_ng,
+        reload,
+        paths.state_path,
+        summary,
+    ) {
+        errors.push(format!("{err:#}"));
+    }
+}
+
 fn apply_managed_files_inner(
     cfg: &GuardConfig,
     paths: ManagedFilePaths<'_>,
@@ -2070,41 +2155,7 @@ fn apply_managed_files_inner(
 
     let mut summary = ApplyFilesSummary::default();
     let mut errors: Vec<String> = Vec::new();
-
-    let source_path = Path::new(&cfg.uidb_loopback.source_path);
-    let mut uidb_active = if cfg.uidb_loopback.enabled {
-        match ensure_uidb_source_seeded(source_path, paths.uidb_seed_path) {
-            Ok((available, seeded)) => {
-                summary.uidb_seeded = seeded;
-                if !available {
-                    summary.uidb_skipped_no_source = true;
-                }
-                available
-            }
-            Err(err) => {
-                errors.push(format!("{err:#}"));
-                false
-            }
-        }
-    } else {
-        false
-    };
-
-    // Skip the UIDB nginx site if production.yaml is owned by the operator (also checked
-    // read-only in --http-only mode so ExecStartPre never serves an unused loopback endpoint).
-    if uidb_active {
-        let precheck = if opts.http_only {
-            check_uidb_override_unmanaged(paths.unifi_core_overrides_dir)
-        } else {
-            precheck_uidb_override_writable(paths.unifi_core_overrides_dir)
-        };
-        if let Err(err) = precheck {
-            uidb_active = false;
-            if !opts.http_only {
-                errors.push(format!("{err:#}"));
-            }
-        }
-    }
+    let uidb_active = resolve_uidb_active(cfg, paths, opts, &mut summary, &mut errors);
 
     let csp_cfg = cfg.console_csp.enabled.then_some(&cfg.console_csp);
     let badge_cfg = cfg.console_badge.enabled.then_some(cfg);
@@ -2128,39 +2179,16 @@ fn apply_managed_files_inner(
 
     if !opts.http_only {
         if cfg.role == crate::config::Role::Gateway {
-            // Avoid writing production.yaml pointing at loopback if nginx rejected site-picket-uidb.conf.
-            if !(nginx_failed && uidb_active)
-                && let Err(err) = reconcile_uidb_override(
-                    uidb_cfg,
-                    paths.unifi_core_overrides_dir,
-                    paths.state_path,
-                    &mut summary,
-                )
-            {
-                errors.push(format!("{err:#}"));
-            }
-
-            if let Err(err) = reconcile_systemd_log_filters(
-                cfg.log_filters.systemd,
-                paths.systemd_runtime_dir,
-                controls.systemd,
+            let uidb_override = (!(nginx_failed && uidb_active)).then_some(uidb_cfg);
+            apply_gateway_host_files(
+                cfg,
+                uidb_override,
+                paths,
+                controls,
                 opts.reload,
-                paths.state_path,
                 &mut summary,
-            ) {
-                errors.push(format!("{err:#}"));
-            }
-
-            if let Err(err) = reconcile_syslog_ng_filter(
-                cfg.log_filters.syslog_ng,
-                paths.syslog_ng_conf_d,
-                controls.syslog_ng,
-                opts.reload,
-                paths.state_path,
-                &mut summary,
-            ) {
-                errors.push(format!("{err:#}"));
-            }
+                &mut errors,
+            );
         }
 
         if let Err(err) = reconcile_bluetooth_block(

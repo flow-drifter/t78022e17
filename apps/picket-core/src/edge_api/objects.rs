@@ -306,84 +306,56 @@ async fn resolve(
             blob_object(state, id, Serve::Named, "application/json").await
         }
         ["blobs", b3] => blob_object(state, b3, Serve::EdgeBlob, "application/octet-stream").await,
-        ["releases", version, arch, file] => {
-            if !picket_api::update::is_release_version(version) {
-                return Err(Miss::NotFound);
-            }
-            let arch = *arch;
-            if !crate::edges::releases::ARCHES.contains(&arch) {
-                return Err(Miss::NotFound);
-            }
-            let (v, a, name) = (version.to_string(), arch.to_string(), file.to_string());
-            let row = state
-                .db
-                .read(move |c| crate::edges::releases::lookup(c, &v, &a, &name).map_err(anyhow::Error::from))
-                .await
-                .map_err(|_| Miss::Internal)?;
-            let Some((value, added)) = row else {
-                return Err(Miss::NotFound);
-            };
-            if *file == "manifest.json.minisig" {
-                let bytes = Bytes::from(value.into_bytes());
-                Ok(Object {
-                    etag: picket_api::ids::object_id(&bytes),
-                    source: Source::Memory(bytes),
-                    last_modified: Some(added),
-                    cache_control: IMMUTABLE,
-                    content_type: "text/plain",
-                })
-            } else {
-                let mime = if *file == "manifest.json" {
-                    "application/json"
-                } else {
-                    "application/octet-stream"
-                };
-                let mut o = blob_object(state, &value, Serve::Named, mime).await?;
-                o.last_modified = Some(added);
-                Ok(o)
-            }
-        }
-        ["guard-releases", version, arch, file] => {
-            if !picket_api::update::is_release_version(version) {
-                return Err(Miss::NotFound);
-            }
-            let arch = *arch;
-            if !crate::edges::releases::ARCHES.contains(&arch) {
-                return Err(Miss::NotFound);
-            }
-            let (v, a, name) = (version.to_string(), arch.to_string(), file.to_string());
-            let row = state
-                .db
-                .read(move |c| {
-                    crate::edges::releases::lookup_guard(c, &v, &a, &name).map_err(anyhow::Error::from)
-                })
-                .await
-                .map_err(|_| Miss::Internal)?;
-            let Some((value, added)) = row else {
-                return Err(Miss::NotFound);
-            };
-            if *file == "manifest.json.minisig" {
-                let bytes = Bytes::from(value.into_bytes());
-                Ok(Object {
-                    etag: picket_api::ids::object_id(&bytes),
-                    source: Source::Memory(bytes),
-                    last_modified: Some(added),
-                    cache_control: IMMUTABLE,
-                    content_type: "text/plain",
-                })
-            } else {
-                let mime = if *file == "manifest.json" {
-                    "application/json"
-                } else {
-                    "application/octet-stream"
-                };
-                let mut o = blob_object(state, &value, Serve::Named, mime).await?;
-                o.last_modified = Some(added);
-                Ok(o)
-            }
-        }
+        ["releases", version, arch, file] => resolve_release(state, version, arch, file, false).await,
+        ["guard-releases", version, arch, file] => resolve_release(state, version, arch, file, true).await,
         _ => Err(Miss::NotFound),
     }
+}
+
+async fn resolve_release(
+    state: &SharedState,
+    version: &str,
+    arch: &str,
+    file: &str,
+    is_guard: bool,
+) -> Result<Object, Miss> {
+    if !picket_api::update::is_release_version(version) || !crate::edges::releases::ARCHES.contains(&arch) {
+        return Err(Miss::NotFound);
+    }
+    let (v, a, name) = (version.to_string(), arch.to_string(), file.to_string());
+    let row = state
+        .db
+        .read(move |c| {
+            let res = if is_guard {
+                crate::edges::releases::lookup_guard(c, &v, &a, &name)
+            } else {
+                crate::edges::releases::lookup(c, &v, &a, &name)
+            };
+            res.map_err(anyhow::Error::from)
+        })
+        .await
+        .map_err(|_| Miss::Internal)?;
+    let Some((value, added)) = row else {
+        return Err(Miss::NotFound);
+    };
+    if file == "manifest.json.minisig" {
+        let bytes = Bytes::from(value.into_bytes());
+        return Ok(Object {
+            etag: picket_api::ids::object_id(&bytes),
+            source: Source::Memory(bytes),
+            last_modified: Some(added),
+            cache_control: IMMUTABLE,
+            content_type: "text/plain",
+        });
+    }
+    let mime = if file == "manifest.json" {
+        "application/json"
+    } else {
+        "application/octet-stream"
+    };
+    let mut o = blob_object(state, &value, Serve::Named, mime).await?;
+    o.last_modified = Some(added);
+    Ok(o)
 }
 
 /// True when an `If-Match`/`If-None-Match` value lists `etag` (or is `*`).
