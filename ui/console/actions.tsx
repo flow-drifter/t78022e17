@@ -5,7 +5,7 @@ import { creation, demoId, isArea, type Area } from "./catalog";
 import type { Duplicable } from "./layers";
 import { DnsAddresses, ProfilePolicy, useProfilePolicy } from "./profile-policy";
 import { icons } from "./icons";
-import { ArrowUp, ArrowDown, Route, Server, ArrowLeftRight, Upload, Download, ArrowUpRight, Search, FileCheck, FileX, ChevronDown, X } from "lucide-react";
+import { ArrowUp, ArrowDown, Route, Server, ArrowLeftRight } from "lucide-react";
 import { encryptedDns, dotName } from "../src/features/network/edge-dns";
 import { feedCategories, usesReference } from "./safety";
 import { acceptsFeed, formatNames, formatOptions, exampleRule, importedSource, parseList, downloadList } from "./feed-files";
@@ -17,6 +17,7 @@ import { ActionHint } from "./hint";
 import { Dialog } from "@base-ui/react/dialog";
 import { COLOURS, nextColour, trialChoices, valuesOf, type ProfileColour } from "../src/features/profiles/model";
 import { PROFILE_COLOUR, QUERY_LOG } from "../src/lib/terms";
+import { Upload, Download, ArrowUpRight, Search, FileCheck, FileX, ChevronDown, X } from "lucide-react";
 import {
   isDnsLabel,
   feedCount,

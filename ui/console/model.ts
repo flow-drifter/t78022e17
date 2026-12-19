@@ -4,35 +4,12 @@ import { escapeControl } from "../src/lib/text";
 import { required } from "../demo/required";
 import { SQS_QUEUES } from "../demo/connections";
 import { defaultSafety, sampleOverlaps, usesReference, type SafetySettings, type Overlap } from "./safety";
-import type {
-  DiagPage,
-  DiagRecord,
-  EdgeDiagGap,
-  EdgeDiagPage,
-  FeedFormat,
-  AsyncWaterfall,
-  Explanation,
-  Chart,
-  IdentityInfo,
-  JobsView,
-  EvidenceView,
-  FeedDef,
-  FeedProviderDef,
-  FeedDefPage,
-  BundleDefPage,
-  ClientView,
-  DeviceView,
-  NetworkView,
-  StatusView,
-  PolicyRow,
-  PreviewView,
-  ProviderCheckView,
-  CheckView,
-} from "../src/api/schema";
+import type { DiagPage, DiagRecord, EdgeDiagGap, EdgeDiagPage, FeedFormat } from "../src/api/schema";
 import { acceptsFeed, appendSource, ruleValue, sourceRows, writeSource, parseList, type ImportedRule } from "./feed-files";
 import { groupServers, layerFor } from "./layers";
 import { isProfileId } from "../src/lib/ids";
 import { lookupsOf as sampleLookups } from "../demo/trace";
+import type { AsyncWaterfall, Explanation, Chart, IdentityInfo, JobsView } from "../src/api/schema";
 import schema from "../src/api/openapi.json";
 import fixtures from "virtual:review-data";
 import { uniFi, mac, gatewayOf, ids as networkIds } from "../demo/unifi";
@@ -54,6 +31,21 @@ import type {
   LogRecord,
   ProfileDef,
 } from "../src/api/types";
+import type {
+  EvidenceView,
+  FeedDef,
+  FeedProviderDef,
+  FeedDefPage,
+  BundleDefPage,
+  ClientView,
+  DeviceView,
+  NetworkView,
+  StatusView,
+  PolicyRow,
+  PreviewView,
+  ProviderCheckView,
+  CheckView,
+} from "../src/api/schema";
 import { assignmentReason } from "../src/features/unifi/reasons";
 
 // Demo query IDs contain timestamps. Reuse the seed time when reopening a query link.
