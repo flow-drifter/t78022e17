@@ -357,7 +357,7 @@ export function LiveProfilesPage({
           value={search}
           onChange={(e) => onSearchChange(e.target.value)}
         />
-        <button type="button" className="action primary" onClick={() => go("profiles", "new")}>
+        <button type="button" className="action primary" onClick={() => go("profiles", CREATE_ID)}>
           <Plus size={15} /> New profile
         </button>
       </div>
@@ -868,7 +868,8 @@ function ProfileEditorForm({
       : { ...base, upstream_group: effectiveUpstream };
   }, [draft, initialValues, isNew, groups]);
 
-  const dirty = isNew || (draft !== null && !deepEqual(activeValues, initialValues));
+  const hasChanges = draft !== null && !deepEqual(activeValues, initialValues);
+  const dirty = isNew || hasChanges;
   const identityWarnings = useMemo(
     () => profileWarnings(activeValues, isNew ? undefined : initialValues),
     [activeValues, isNew, initialValues],
@@ -1034,6 +1035,7 @@ function ProfileEditorForm({
       )}
       <InlineEdit
         dirty={dirty}
+        unsaved={hasChanges}
         cancel={() => {
           if (isNew) {
             dismiss();
@@ -1761,7 +1763,7 @@ export function LiveProfileInspector({
   go: Go;
   dismiss: () => void;
 }>) {
-  const isNew = profileId === "new";
+  const isNew = profileId === CREATE_ID;
   const [duplicateFrom, setDuplicateFrom] = useState<DuplicateSeed | null>(null);
   const profilesQuery = useEntities("profiles");
   const resolvedQuery = useProfileResolved(isNew ? undefined : profileId);

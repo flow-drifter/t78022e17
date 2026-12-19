@@ -96,7 +96,7 @@ import {
   type Dependency,
   type FactRow,
 } from "../../console/primitives";
-import { fmt, lowerLabel, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
+import { CREATE_ID, fmt, lowerLabel, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import type { TimeSpan } from "../../console/time-span";
 import { corePortDefaults } from "./defaults";
@@ -273,12 +273,12 @@ export function LiveUnifiPage({
           value={search}
           onChange={(e) => onSearchChange(e.target.value)}
         />
-        <button type="button" className="action primary" onClick={() => go("unifi", "new")}>
+        <button type="button" className="action primary" onClick={() => go("unifi", CREATE_ID)}>
           <Plus size={15} /> New gateway
         </button>
       </div>
 
-      <PendingKeysBanner pending={pending} onOpenNew={() => go("unifi", "new")} />
+      <PendingKeysBanner pending={pending} onOpenNew={() => go("unifi", CREATE_ID)} />
 
       {edgesQuery.error && (
         <div className="log-gap" role="alert">
@@ -2172,7 +2172,7 @@ export function LiveUnifiInspector({
   go: Go;
   dismiss: () => void;
 }) {
-  if (id === "new") return <NewEdgeInspector go={go} dismiss={dismiss} />;
+  if (id === CREATE_ID) return <NewEdgeInspector go={go} dismiss={dismiss} />;
   const dev = decodeUnifiDeviceId(id);
   if (dev) {
     return (

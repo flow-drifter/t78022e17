@@ -5,7 +5,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { icons } from "./icons";
 import { pages, preset, session } from "./model";
 import { readQueryWindow, writeQueryWindow } from "./period";
-import { CREATE_ID, livePathOf, readLiveRoute, routeModes } from "./routes";
+import { CREATE_ID, LIVE_CREATE_PAGES, TIME_SCOPED_PAGES, livePathOf, readLiveRoute, routeModes } from "./routes";
+import { presetRange } from "./time-span";
 import { fieldPath, settingIndex } from "./setting-search";
 import { settingsSections } from "./settings";
 
@@ -22,6 +23,7 @@ describe("console routes, links, and icon registry", () => {
   it("every literal go/go.link navigation target in console and live sources and settingIndex targets a known page", () => {
     const dirs = [import.meta.dirname, path.resolve(import.meta.dirname, "../src/live")];
     const unknown: string[] = [];
+    const literalNewSentinel: string[] = [];
     let checked = 0;
     let liveChecked = 0;
     for (const dir of dirs) {
@@ -36,11 +38,17 @@ describe("console routes, links, and icon registry", () => {
           const target = m[1]!;
           if (!Object.hasOwn(pages, target)) unknown.push(`${path.basename(dir)}/${file}: ${target}`);
         }
+        if (dir.endsWith("/live")) {
+          for (const m of src.matchAll(/\bgo(?:\.link)?\s*\(\s*["']([^"']+)["']\s*,\s*["']new["']/g)) {
+            literalNewSentinel.push(`${path.basename(dir)}/${file}: ${m[1]!}`);
+          }
+        }
       }
     }
     expect(checked).toBeGreaterThanOrEqual(40);
     expect(liveChecked).toBeGreaterThanOrEqual(10);
     expect(unknown).toEqual([]);
+    expect(literalNewSentinel).toEqual([]);
 
     const data = session().read();
     const index = settingIndex(data);
@@ -96,20 +104,47 @@ describe("console routes, links, and icon registry", () => {
     expect(() => readLiveRoute({ pathname: "/alerts/%E0%A4%A", search: "" })).not.toThrow();
     expect(readLiveRoute({ pathname: "/alerts/%E0%A4%A", search: "" }).id).toBe("%E0%A4%A");
 
-    // Forward zones creation route uses /new/zones and stays distinct from valid slug ID "new".
-    expect(livePathOf({ page: "zones", id: CREATE_ID, search: "" })).toBe("/new/zones");
-    expect(readLiveRoute({ pathname: "/new/zones", search: "" })).toEqual({
-      page: "zones",
-      id: CREATE_ID,
-      tab: undefined,
-      search: "",
-    });
-    expect(readLiveRoute({ pathname: "/zones/new", search: "" })).toEqual({
-      page: "zones",
-      id: "new",
-      tab: undefined,
-      search: "",
-    });
+    // Every live creation page uses /new/<page> and stays distinct from the legal slug/profile ID "new".
+    expect(LIVE_CREATE_PAGES.has("profiles")).toBe(true);
+    expect(LIVE_CREATE_PAGES.has("unifi")).toBe(true);
+    for (const page of LIVE_CREATE_PAGES) {
+      expect(livePathOf({ page, id: CREATE_ID, search: "" }), page).toBe(`/new/${page}`);
+      expect(readLiveRoute({ pathname: `/new/${page}`, search: "" }), page).toEqual({
+        page,
+        id: CREATE_ID,
+        tab: undefined,
+        search: "",
+      });
+      expect(livePathOf({ page, id: "new", search: "" }), page).toBe(`/${page}/new`);
+      expect(readLiveRoute({ pathname: `/${page}/new`, search: "" }), page).toEqual({
+        page,
+        id: "new",
+        tab: undefined,
+        search: "",
+      });
+      expect(readLiveRoute({ pathname: `/${page}/new/settings`, search: "" }), page).toEqual({
+        page,
+        id: "new",
+        tab: "Settings",
+        search: "",
+      });
+      if (TIME_SCOPED_PAGES.has(page)) {
+        const range = presetRange(6, Date.parse("2026-12-19T12:00:00.000Z"));
+        const builtCreate = livePathOf({ page, id: CREATE_ID, search: "", range });
+        expect(builtCreate, page).toBe(`/new/${page}?window=6h`);
+        const createUrl = new URL(builtCreate, "https://picket.test");
+        const parsedCreate = readLiveRoute({ pathname: createUrl.pathname, search: createUrl.search });
+        expect(parsedCreate.page, page).toBe(page);
+        expect(parsedCreate.id, page).toBe(CREATE_ID);
+        expect(parsedCreate.range?.hours, page).toBe(6);
+      }
+    }
+
+    for (const badCreate of ["/new/profiles/extra", "/new/profiles//extra", "/new/alerts", "/new"]) {
+      const parsed = readLiveRoute({ pathname: badCreate, search: "" });
+      expect(parsed.notFound, badCreate).toBe(badCreate);
+      expect(parsed.page, badCreate).toBe("overview");
+    }
   });
 });
 

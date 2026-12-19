@@ -266,7 +266,25 @@ function trimSlashes(value: string): string {
   return value.slice(start, end);
 }
 
-const LIVE_CREATE_PAGES = new Set<Page>(["zones", "secrets", "stores", "proxies", "queues"]);
+export const LIVE_CREATE_PAGES: ReadonlySet<Page> = new Set<Page>([
+  "unifi",
+  "profiles",
+  "zones",
+  "secrets",
+  "stores",
+  "proxies",
+  "queues",
+]);
+
+function routeQueryState(page: Page, params: URLSearchParams): Pick<LiveRoute, "filters" | "range"> {
+  const timeScoped = TIME_SCOPED_PAGES.has(page);
+  const filters = readLiveFilters(params, timeScoped);
+  const range = timeScoped ? parseRangeSearchOptional(params) : undefined;
+  return {
+    ...(filters ? { filters } : {}),
+    ...(range ? { range } : {}),
+  };
+}
 
 export function readLiveRoute(loc: Pick<Location, "pathname" | "search"> = window.location): LiveRoute {
   const rawPath = trimSlashes(loc.pathname);
@@ -274,29 +292,18 @@ export function readLiveRoute(loc: Pick<Location, "pathname" | "search"> = windo
   const params = new URLSearchParams(rawQuery);
   const search = params.get("q") ?? "";
   if (!rawPath) {
-    const filters = readLiveFilters(params, true);
-    const range = parseRangeSearchOptional(params);
-    return { page: "overview", search, ...(filters ? { filters } : {}), ...(range ? { range } : {}) };
+    return { page: "overview", search, ...routeQueryState("overview", params) };
   }
 
-  const [firstRaw = "", secondRaw, thirdRaw] = rawPath.split("/");
+  const segments = rawPath.split("/");
+  const [firstRaw = "", secondRaw, thirdRaw] = segments;
   const first = decodeSegment(firstRaw) ?? "";
   const second = decodeSegment(secondRaw);
   const third = decodeSegment(thirdRaw);
 
-  if (
-    first === "new" &&
-    second &&
-    !thirdRaw &&
-    Object.hasOwn(pages, second) &&
-    LIVE_CREATE_PAGES.has(second as Page)
-  ) {
-    return {
-      page: second as Page,
-      id: CREATE_ID,
-      tab: undefined,
-      search,
-    };
+  if (segments.length === 2 && first === "new" && second && LIVE_CREATE_PAGES.has(second as Page)) {
+    const page = second as Page;
+    return { page, id: CREATE_ID, tab: undefined, search, ...routeQueryState(page, params) };
   }
 
   if (!Object.hasOwn(pages, first)) {
@@ -304,16 +311,12 @@ export function readLiveRoute(loc: Pick<Location, "pathname" | "search"> = windo
     return { page: "overview", search, ...(range ? { range } : {}), notFound: "/" + rawPath };
   }
   const page = first as Page;
-  const timeScoped = TIME_SCOPED_PAGES.has(page);
-  const filters = readLiveFilters(params, timeScoped);
-  const range = timeScoped ? parseRangeSearchOptional(params) : undefined;
   return {
     page,
     id: second,
     tab: third ? routeModes.get(third) : undefined,
     search,
-    ...(filters ? { filters } : {}),
-    ...(range ? { range } : {}),
+    ...routeQueryState(page, params),
   };
 }
 
