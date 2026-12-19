@@ -65,6 +65,10 @@ impl Registry {
         self.get(id).map_or_else(|| id.to_owned(), |m| m.pause_scope(cfg))
     }
 
+    pub fn receives_sqs_messages(&self, id: &str) -> bool {
+        self.get(id).is_some_and(|m| m.receives_sqs_messages())
+    }
+
     pub fn get(&self, id: &str) -> Option<Arc<dyn DownloadModule>> {
         self.modules.get(id).cloned()
     }

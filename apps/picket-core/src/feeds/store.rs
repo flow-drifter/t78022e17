@@ -331,6 +331,10 @@ pub struct ProviderState {
     pub failing_since: Option<Timestamp>,
     pub check_started_at: Option<Timestamp>,
     pub schedule_dirty: bool,
+    pub nudge_seq: i64,
+    pub sqs_overflow_seq: i64,
+    pub sqs_failures: u32,
+    pub sqs_retry_at: Option<Timestamp>,
 }
 
 /// A stored listing (`feed_provider_state.listing_json`) without any empty or blank path: no file
@@ -344,7 +348,8 @@ pub fn parse_listing(json: &str) -> Option<Listing> {
 pub fn load_provider_state(c: &Connection, provider: &str) -> rusqlite::Result<ProviderState> {
     Ok(c.query_row(
         "SELECT state_json, listing_json, next_check_at, due_cause, nudged_at, k, last_nudge_at, source_gen,
-                last_check_at, last_ok_at, failing_since, check_started_at, schedule_dirty, last_nudge_message
+                last_check_at, last_ok_at, failing_since, check_started_at, schedule_dirty, last_nudge_message,
+                nudge_seq, sqs_overflow_seq, sqs_failures, sqs_retry_at
          FROM feed_provider_state WHERE provider_id = ?1",
         [provider],
         |r| {
@@ -365,6 +370,10 @@ pub fn load_provider_state(c: &Connection, provider: &str) -> rusqlite::Result<P
                 failing_since: t(r.get(10)?),
                 check_started_at: t(r.get(11)?),
                 schedule_dirty: r.get::<_, i64>(12)? != 0,
+                nudge_seq: r.get(14)?,
+                sqs_overflow_seq: r.get(15)?,
+                sqs_failures: u32::try_from(r.get::<_, i64>(16)?.max(0)).unwrap_or(u32::MAX),
+                sqs_retry_at: t(r.get(17)?),
             })
         },
     )

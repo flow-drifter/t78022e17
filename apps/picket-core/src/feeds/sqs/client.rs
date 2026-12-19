@@ -1,4 +1,5 @@
 //! The SQS SDK uses the feed HTTP pool and DNS resolver, with operation-specific response limits.
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
@@ -10,13 +11,17 @@ use aws_sdk_sqs::config::{
 };
 use aws_sdk_sqs::error::{ConnectorError, ProvideErrorMetadata, SdkError};
 use aws_sdk_sqs::operation::delete_message_batch::DeleteMessageBatchOutput;
-use aws_sdk_sqs::types::{DeleteMessageBatchRequestEntry, Message};
+use aws_sdk_sqs::types::{DeleteMessageBatchRequestEntry, Message, MessageSystemAttributeName};
 use aws_smithy_runtime_api::client::http::{
     HttpConnector, HttpConnectorFuture, SharedHttpConnector, http_client_fn,
 };
 use aws_smithy_runtime_api::client::orchestrator::{HttpRequest, HttpResponse};
 use aws_smithy_types::body::SdkBody;
 use futures_util::future::BoxFuture;
+use jiff::Timestamp;
+use picket_provider_sdk::download::sqs::{
+    MAX_ATTRIBUTES, MAX_MESSAGE_BYTES, SqsAttribute, SqsAttributeValue,
+};
 use tracing::instrument::WithSubscriber;
 
 use super::{DELETE_BATCH, DeleteRound, MessageIds, PollOwner, Received, SqsError, WAIT_SECONDS};
@@ -30,6 +35,9 @@ const SMALL_REPLY_LIMIT: usize = 1 << 20;
 const RECEIVE_REPLY_LIMIT: usize = (6 * MAX_RECEIVE_MESSAGES as usize + 1) << 20;
 const MAX_MESSAGE_ID: usize = 1024;
 const MAX_RECEIPT_HANDLE: usize = 8192;
+const MAX_GROUP_ID: usize = 128;
+const MAX_ATTRIBUTE_NAME: usize = 256;
+const MAX_ATTRIBUTE_TYPE: usize = 256;
 
 type HttpProvider = Arc<dyn Fn() -> BoxFuture<'static, Result<Http, HttpError>> + Send + Sync>;
 type CredsProvider = Arc<dyn Fn() -> BoxFuture<'static, Result<Credentials, SqsError>> + Send + Sync>;
@@ -253,9 +261,67 @@ fn extract_messages(raw: Option<Vec<Message>>) -> Result<Vec<Received>, SqsError
                 "SQS message has an invalid ID or receipt handle".into(),
             ));
         }
+        let sys_attrs = message.attributes.unwrap_or_default();
+        let sent_at = sys_attrs
+            .get(&MessageSystemAttributeName::SentTimestamp)
+            .and_then(|s| s.parse::<i64>().ok())
+            .and_then(|ms| Timestamp::from_millisecond(ms).ok());
+        let message_group_id = sys_attrs
+            .get(&MessageSystemAttributeName::MessageGroupId)
+            .cloned();
+        if let Some(ref g) = message_group_id
+            && g.len() > MAX_GROUP_ID
+        {
+            return Err(SqsError::Failed(
+                "SQS message has an oversized MessageGroupId".into(),
+            ));
+        }
+        let raw_attrs = message.message_attributes.unwrap_or_default();
+        if raw_attrs.len() > MAX_ATTRIBUTES {
+            return Err(SqsError::Failed(format!(
+                "SQS message has more than {MAX_ATTRIBUTES} attributes"
+            )));
+        }
+        let mut attributes = BTreeMap::new();
+        let mut total_bytes = message.body.as_deref().map_or(0, str::len);
+        for (name, val) in raw_attrs {
+            if name.is_empty() || name.len() > MAX_ATTRIBUTE_NAME {
+                return Err(SqsError::Failed(
+                    "SQS message attribute has an invalid name".into(),
+                ));
+            }
+            let data_type = val.data_type;
+            if data_type.is_empty() || data_type.len() > MAX_ATTRIBUTE_TYPE {
+                return Err(SqsError::Failed(
+                    "SQS message attribute has an invalid data type".into(),
+                ));
+            }
+            let attr_value = if let Some(s) = val.string_value {
+                SqsAttributeValue::String(s)
+            } else if let Some(b) = val.binary_value {
+                SqsAttributeValue::Binary(bytes::Bytes::from(b.into_inner()))
+            } else {
+                return Err(SqsError::Failed(
+                    "SQS message attribute is missing its value".into(),
+                ));
+            };
+            let attr = SqsAttribute::typed(data_type, attr_value);
+            total_bytes = total_bytes
+                .saturating_add(name.len())
+                .saturating_add(attr.byte_len());
+            attributes.insert(name, attr);
+        }
+        if total_bytes > MAX_MESSAGE_BYTES {
+            return Err(SqsError::Failed(format!(
+                "SQS message exceeds {MAX_MESSAGE_BYTES} bytes"
+            )));
+        }
         messages.push(Received {
             ids: MessageIds { id, receipt },
             body: message.body,
+            sent_at,
+            message_group_id,
+            attributes,
         });
     }
     Ok(messages)
@@ -267,6 +333,9 @@ pub(super) async fn receive(client: &aws_sdk_sqs::Client, queue: &str) -> Result
         .queue_url(queue)
         .max_number_of_messages(i32::from(MAX_RECEIVE_MESSAGES))
         .wait_time_seconds(i32::from(WAIT_SECONDS))
+        .message_system_attribute_names(MessageSystemAttributeName::SentTimestamp)
+        .message_system_attribute_names(MessageSystemAttributeName::MessageGroupId)
+        .message_attribute_names("All")
         .send()
         .with_subscriber(tracing::Dispatch::none())
         .await
@@ -511,6 +580,77 @@ mod tests {
             .receipt_handle("x".repeat(MAX_RECEIPT_HANDLE + 1))
             .build();
         assert!(extract_messages(Some(vec![valid, long_rh])).is_err());
+    }
+
+    #[test]
+    fn extract_messages_keeps_system_and_message_attributes_and_enforces_limits() {
+        use aws_sdk_sqs::types::MessageAttributeValue;
+        use aws_smithy_types::Blob;
+
+        let msg = Message::builder()
+            .message_id("m-attr")
+            .receipt_handle("rh-attr")
+            .body(r#"{"group":"g1"}"#)
+            .attributes(MessageSystemAttributeName::SentTimestamp, "1700000000123")
+            .attributes(MessageSystemAttributeName::MessageGroupId, "group-a")
+            .message_attributes(
+                "source_revision_token",
+                MessageAttributeValue::builder()
+                    .data_type("String")
+                    .string_value("rev-123")
+                    .build()
+                    .unwrap(),
+            )
+            .message_attributes(
+                "bin_attr",
+                MessageAttributeValue::builder()
+                    .data_type("Binary")
+                    .binary_value(Blob::new(vec![1_u8, 2, 3]))
+                    .build()
+                    .unwrap(),
+            )
+            .build();
+        let out = extract_messages(Some(vec![msg])).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].sent_at,
+            Timestamp::from_millisecond(1_700_000_000_123).ok()
+        );
+        assert_eq!(out[0].message_group_id.as_deref(), Some("group-a"));
+        assert_eq!(
+            out[0]
+                .attributes
+                .get("source_revision_token")
+                .and_then(SqsAttribute::as_str),
+            Some("rev-123")
+        );
+        assert_eq!(
+            out[0].attributes.get("bin_attr").and_then(SqsAttribute::as_bytes),
+            Some([1_u8, 2, 3].as_slice())
+        );
+
+        let oversized_body = Message::builder()
+            .message_id("m-big")
+            .receipt_handle("rh-big")
+            .body("x".repeat(MAX_MESSAGE_BYTES + 1))
+            .build();
+        assert!(extract_messages(Some(vec![oversized_body])).is_err());
+
+        let mut too_many = Message::builder()
+            .message_id("m-many")
+            .receipt_handle("rh-many")
+            .body("{}");
+        for i in 0..=MAX_ATTRIBUTES {
+            too_many = too_many.message_attributes(
+                format!("k{i}"),
+                MessageAttributeValue::builder()
+                    .data_type("String")
+                    .string_value("v")
+                    .build()
+                    .unwrap(),
+            );
+        }
+        assert!(extract_messages(Some(vec![too_many.build()])).is_err());
     }
 
     #[test]

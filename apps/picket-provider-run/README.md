@@ -107,7 +107,7 @@ reads the outcome from its output or the `runs` table. `PICKET_PROVIDER_RUN_LOG`
   - `secret_access_key`: `${secret:name}` (never a literal value).
   - `match` (optional): list of `{path, is}` JSONPath conditions (up to 16), all of which must hold for a message to trigger a check. An SNS notification's `Message` string is parsed and matched in place of its envelope. Omit or leave empty to trigger on every message.
   - `backstop` (optional): fallback check interval when the queue is idle (`1m`–`7d`, default `1h`).
-  - `min_interval` (optional): minimum interval between two checks (`1m`–`7d`, default `2m`).
+  - `min_interval` (optional): minimum interval between two checks (`0s`–`7d`, default `2m`).
   - `proxy` (optional): proxy for SQS requests (no direct fallback). Omit for direct HTTPS. SQS always uses the public Mozilla roots.
 
 ## SQS trigger
@@ -115,7 +115,8 @@ reads the outcome from its output or the `runs` table. `PICKET_PROVIDER_RUN_LOG`
 Add an `sqs` block to `cfg.json` to test SQS-triggered downloads without running Picket Core. The runner reuses Core's SQS client, long-poll loop, JSON/SNS matching, and receive/delete retry logic; existing download modules need no changes.
 
 - **Use a dedicated test queue.** Every message received from the queue is deleted (unmatched messages included), so never point the runner at a queue Picket Core is reading.
-- **Durable pending triggers.** New message IDs (`sqs_recent_ids`, up to 1,000 per queue URL) and any pending trigger (`provider.nudged_at`) are committed to SQLite *before* messages are deleted from SQS. A restart between receiving a message and running its check keeps the pending trigger, and redelivered message IDs do not re-trigger.
+- **Durable pending triggers and payloads.** New message IDs (`sqs_recent_ids`, up to 1,000 per queue URL), any pending trigger (`provider.nudged_at`), and (for modules whose `DownloadModule::receives_sqs_messages()` returns `true`) the matched message payloads (`body`, `SentTimestamp`, `MessageGroupId`, and `MessageAttributes`) are committed to SQLite *before* messages are deleted from SQS. A restart between receiving a message and running its check keeps the pending trigger and payloads, and redelivered message IDs do not re-trigger.
+- **Payload delivery.** Modules opting into `receives_sqs_messages()` read the accumulated messages via `ctx.sqs()` / `ctx.sqs_messages()` (including both SQS transport and SNS envelope `MessageAttributes` via `msg.attribute(name)` / `msg.all_attributes()`). Initial checks, backstop checks, and truncated bursts pass `None` from `ctx.sqs_messages()` to trigger a full check. Payloads are consumed only when a check completes cleanly; failures retain them and retry with backoff.
 - **Idle queues.** Backstop checks (`backstop`) and provider maintenance tasks continue on schedule when no messages arrive or while SQS requests are backing off.
 
 Example `cfg.json` with an SQS trigger:
@@ -238,10 +239,11 @@ Times are UTC, `YYYY-MM-DDTHH:MM:SS.ffffffZ`. The file is for one module (anothe
 - `files`: each file's `format`, the module's last run of it (`updated_at`, `version`, `state`),
   so conditional requests carry on after a restart, and `seen_at`, when its current list was last
   confirmed (its lines carry that `last_seen_at`; an import dates history and never changes it).
-- `provider`: the `module`, its `location`, its `state`, `last_ok_at`, `last_check_at`, `cooldown_until`, `failures`, and any pending SQS trigger (`nudged_at`, `nudge_seq`). When the config points elsewhere (a
-  new location, as core starts a new epoch), the module's state, last check, cooldown, failure count, pending nudge and the files' last runs start
+- `provider`: the `module`, its `location`, its `state`, `last_ok_at`, `last_check_at`, `cooldown_until`, `failures`, and any pending SQS trigger (`nudged_at`, `nudge_seq`, `sqs_overflow_seq`). When the config points elsewhere (a
+  new location, as core starts a new epoch), the module's state, last check, cooldown, failure count, pending nudge, pending SQS payloads and the files' last runs start
   afresh; the records stay.
-- `sqs_recent_ids`: the last 1,000 SQS message IDs seen per `queue_url`, used to ignore redeliveries across restarts. Message bodies and receipt handles are never stored.
+- `sqs_recent_ids`: the last 1,000 SQS message IDs seen per `queue_url`, used to ignore redeliveries across restarts. Receipt handles and unmatched message bodies are never stored.
+- `sqs_pending_messages`, `sqs_pending_message_attributes`: matched SQS payloads persisted before deletion for modules opting into `DownloadModule::receives_sqs_messages()`, cleared on clean check completion.
 
 - `provider_secrets`, `provider_tasks`: the provider's own secrets and maintenance tasks
   ([the SDK's README](../../crates/picket-provider-sdk/README.md#provider-secrets-and-maintenance-tasks)),

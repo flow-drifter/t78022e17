@@ -2538,9 +2538,16 @@ pub fn is_valid_sqs_access_key_id(value: &str) -> bool {
     literal_id || crate::modules::download::is_secret_ref(value)
 }
 
-/// Valid range for feed trigger intervals (`min_interval` and `sqs.backstop`): 1m–7d.
+/// Valid range for feed trigger intervals (`dynamic`/`cron` `min_interval` and `sqs.backstop`):
+/// 1m–7d.
 pub fn is_valid_trigger_interval(d: picket_api::DurationStr) -> bool {
     (60..=7 * 86_400).contains(&d.as_secs())
+}
+
+/// Valid range for `sqs.min_interval`: 0s–7d (allowing immediate successive checks when queued
+/// SQS payloads arrive, while error backoff and cooldowns still apply on failure).
+pub fn is_valid_sqs_min_interval(d: picket_api::DurationStr) -> bool {
+    d.as_secs() <= 7 * 86_400
 }
 
 /// SQS queues (feed-scheduling.md §7): the queue URL's form, its secret key as a secret (its key
@@ -2689,9 +2696,20 @@ fn feed_provider_rules(m: &Model, o: &mut Out) {
         {
             o.err(e, id, Some("config"), "bad_config", msg);
         }
-        // Triggers: min_interval and SQS backstop both stay in 1m–7d.
+        // Triggers: SQS `min_interval` allows 0s–7d; other `min_interval` and SQS `backstop`
+        // stay in 1m–7d.
         let min_interval = p.trigger.min_interval();
-        if !is_valid_trigger_interval(min_interval) {
+        if matches!(p.trigger, Trigger::Sqs { .. }) {
+            if !is_valid_sqs_min_interval(min_interval) {
+                o.err(
+                    e,
+                    id,
+                    Some("trigger.min_interval"),
+                    "range",
+                    "min_interval must be 0s–7d".into(),
+                );
+            }
+        } else if !is_valid_trigger_interval(min_interval) {
             o.err(
                 e,
                 id,

@@ -2,16 +2,22 @@
 //! queue (`sqs.us-east-1.amazonaws.com`) with SigV4 signature verification, plus interval-based
 //! `collect --every` regression coverage.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use clap::Parser;
+use jiff::Timestamp;
 use picket_core::clock::ManualTime;
 use picket_provider_run::{Cli, Runner};
+use picket_provider_sdk::download::{
+    CheckError, CheckOutcome, Ctx, DownloadModule, FeedFormat, FileCheck, Normalized, ProviderCheck,
+    SqsAttribute, SqsDelivery,
+};
 use picket_provider_sdk::testkit::{Reply, ReplyBody, Seen, TestServer};
 use serde_json::{Value, json};
 use tokio::sync::{oneshot, watch};
@@ -30,6 +36,8 @@ const TEST_SECRET_KEY: &str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
 /// `DeleteMessageBatch`) with SigV4 verification.
 struct TestQueue {
     waiting: VecDeque<(String, String, String)>,
+    sys_attrs: HashMap<String, Value>,
+    msg_attrs: HashMap<String, Value>,
     deleted: Vec<String>,
     fail_delete_once: HashSet<String>,
     stale_delete_once: HashSet<String>,
@@ -50,6 +58,8 @@ impl Default for TestQueue {
     fn default() -> Self {
         Self {
             waiting: VecDeque::new(),
+            sys_attrs: HashMap::new(),
+            msg_attrs: HashMap::new(),
             deleted: Vec::new(),
             fail_delete_once: HashSet::new(),
             stale_delete_once: HashSet::new(),
@@ -171,7 +181,15 @@ fn handle_sqs(q: &mut TestQueue, seen: &Seen) -> Reply {
             let msgs: Vec<Value> = batch
                 .into_iter()
                 .map(|(id, rh, msg_body)| {
-                    json!({"MessageId": id, "ReceiptHandle": rh, "MD5OfBody": "x", "Body": msg_body})
+                    let mut m =
+                        json!({"MessageId": id, "ReceiptHandle": rh, "MD5OfBody": "x", "Body": msg_body});
+                    if let Some(a) = q.sys_attrs.get(&id) {
+                        m["Attributes"] = a.clone();
+                    }
+                    if let Some(a) = q.msg_attrs.get(&id) {
+                        m["MessageAttributes"] = a.clone();
+                    }
+                    m
                 })
                 .collect();
             let text = json!({"Messages": msgs}).to_string();
@@ -994,10 +1012,10 @@ async fn sqs_validation_proxy_and_interval_collect() {
             "sqs.match[0]",
         ),
         (
-            "short-min.json",
-            base_sqs_cfg(json!([]), "30s", "1h"),
+            "long-min.json",
+            base_sqs_cfg(json!([]), "8d", "1h"),
             &[],
-            "sqs.min_interval must be 1m–7d",
+            "sqs.min_interval must be 0s–7d",
         ),
         (
             "short-backstop.json",
@@ -1406,4 +1424,437 @@ async fn sqs_mid_check_nudge_cooldown_mid_check_shutdown_and_location_move() {
         out.contains("the provider's location changed: its state starts afresh"),
         "{out}"
     );
+}
+
+#[derive(Default)]
+struct RunnerPayloadShared {
+    seen: Mutex<Vec<Option<SqsDelivery>>>,
+    fail_once: AtomicBool,
+    hold_next: Mutex<Option<(oneshot::Sender<()>, CancellationToken)>>,
+    version: Mutex<u32>,
+}
+
+struct RunnerPayloadModule {
+    shared: Arc<RunnerPayloadShared>,
+}
+
+#[async_trait::async_trait]
+impl DownloadModule for RunnerPayloadModule {
+    fn id(&self) -> &'static str {
+        "sqs_payload_runner"
+    }
+
+    fn config_schema(&self) -> schemars::Schema {
+        schemars::json_schema!({"type": "object"})
+    }
+
+    fn location(&self, cfg: &Value) -> String {
+        cfg.get("location")
+            .and_then(Value::as_str)
+            .unwrap_or("https://lists.example/folders")
+            .to_owned()
+    }
+
+    fn receives_sqs_messages(&self) -> bool {
+        true
+    }
+
+    fn default_files(&self) -> Vec<(String, Value)> {
+        vec![
+            ("group-a.txt".into(), json!({"format": "plain"})),
+            ("group-b.txt".into(), json!({"format": "plain"})),
+        ]
+    }
+
+    fn formats(&self) -> &'static [FeedFormat] {
+        &[FeedFormat::Plain]
+    }
+
+    fn normalize_config(&self, cfg: &Value) -> Result<Normalized, String> {
+        Ok(Normalized {
+            config: cfg.clone(),
+            notice: None,
+        })
+    }
+
+    async fn check(
+        &self,
+        ctx: &Ctx,
+        _cfg: &Value,
+        _state: Option<&Value>,
+        feeds: &[FileCheck],
+        _select: &[String],
+    ) -> Result<ProviderCheck, CheckError> {
+        let delivery = ctx.sqs().cloned();
+        self.shared.seen.lock().unwrap().push(delivery.clone());
+        let gate = self.shared.hold_next.lock().unwrap().take();
+        if let Some((entered, release)) = gate {
+            let _ = entered.send(());
+            tokio::select! {
+                () = release.cancelled() => {}
+                () = ctx.cancel.cancelled() => {
+                    return Err(CheckError::Failed(anyhow::anyhow!("cancelled")));
+                }
+            }
+        }
+        let fail = self.shared.fail_once.swap(false, Ordering::AcqRel);
+        let ver = {
+            let mut g = self.shared.version.lock().unwrap();
+            *g += 1;
+            *g
+        };
+        let groups: Option<HashSet<String>> =
+            delivery
+                .as_ref()
+                .and_then(SqsDelivery::complete_messages)
+                .map(|msgs| {
+                    msgs.iter()
+                        .filter_map(|m| {
+                            m.json()
+                                .ok()
+                                .and_then(|v| v.get("group").and_then(Value::as_str).map(str::to_owned))
+                        })
+                        .collect()
+                });
+
+        let mut files = Vec::with_capacity(feeds.len());
+        for fc in feeds {
+            if fail && fc.file == "group-a.txt" {
+                files.push((
+                    fc.file.clone(),
+                    Err(CheckError::Failed(anyhow::anyhow!("simulated partial failure"))),
+                ));
+                continue;
+            }
+            let should_update = match &groups {
+                None => true,
+                Some(set) => set.contains(fc.file.trim_end_matches(".txt")),
+            };
+            if should_update || fc.last.is_none() {
+                let mut w = ctx.stage_file().await?;
+                w.write(format!("v{ver}.{}.example\n", fc.file.trim_end_matches(".txt")).as_bytes())
+                    .await?;
+                let staged = w.finish().await?;
+                let bytes = staged.size();
+                files.push((
+                    fc.file.clone(),
+                    Ok(CheckOutcome::Changed {
+                        updated_at: ctx.now,
+                        version: format!("v{ver}"),
+                        state: json!({"v": ver}),
+                        change_times: vec![],
+                        file: staged,
+                        bytes,
+                        method: "full",
+                    }),
+                ));
+            } else {
+                files.push((
+                    fc.file.clone(),
+                    Ok(CheckOutcome::Unchanged {
+                        state: None,
+                        observed: vec![],
+                        bytes: 0,
+                        method: "conditional",
+                    }),
+                ));
+            }
+        }
+        Ok(ProviderCheck {
+            state: json!({"v": ver}),
+            files,
+            listing: None,
+        })
+    }
+}
+
+fn pending_msg_count(db: &Path) -> i64 {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .query_row("SELECT count(*) FROM sqs_pending_messages", [], |r| r.get(0))
+        .unwrap()
+}
+
+fn pending_msg_attr_count(db: &Path) -> i64 {
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .query_row("SELECT count(*) FROM sqs_pending_message_attributes", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+}
+
+/// End-to-end SQS payload delivery in `picket-provider-run`:
+/// 1. Initial check receives `ctx.sqs() == None` (full check).
+/// 2. Multi-message batch carries SQS transport `MessageAttributes` (String + Binary), FIFO
+///    `MessageGroupId`, `SentTimestamp`, and SNS Notification `MessageAttributes`, delivered in
+///    order with `min_interval: "0s"` and consumed on clean completion.
+/// 3. Selective update changes only the notified file while keeping the untouched file `unchanged`.
+/// 4. Messages arriving while a check is in progress queue in SQS and run immediately once the
+///    in-flight check finishes.
+/// 5. Partial file failure retains pending payloads + attributes, enforces exponential backoff
+///    even with `min_interval: "0s"`, survives process restart, and consumes on clean retry.
+/// 6. Backstop check delivers `ctx.sqs() == None` (full check), and stdout never leaks payloads.
+#[tokio::test(flavor = "multi_thread")]
+async fn sqs_payload_delivery_attributes_restart_failure_backoff_and_zero_min_interval() {
+    let body: Body = Arc::new(Mutex::new(("unused.example\n".into(), "\"1\"".into())));
+    let (srv, q) = start_servers(Arc::clone(&body), None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("x.sqlite");
+    q.lock().unwrap().db = Some(db.clone());
+    let shared = Arc::new(RunnerPayloadShared::default());
+    let make_modules = || {
+        let mut m = modules();
+        Arc::make_mut(&mut m.downloads)
+            .register(Arc::new(RunnerPayloadModule {
+                shared: Arc::clone(&shared),
+            }))
+            .unwrap();
+        m
+    };
+    let cfg = write_json(
+        dir.path(),
+        "cfg.json",
+        &json!({
+            "config": {"location": "https://lists.example/folders"},
+            "files": [
+                {"file": "group-a.txt", "format": "plain"},
+                {"file": "group-b.txt", "format": "plain"}
+            ],
+            "sqs": {
+                "queue_url": TEST_QUEUE_URL,
+                "access_key_id": "${secret:aws_id}",
+                "secret_access_key": "${secret:aws_key}",
+                "min_interval": "0s",
+                "backstop": "1h"
+            }
+        }),
+    );
+    let time = ManualTime::new();
+    let collect_args = [
+        "collect",
+        "--module",
+        "sqs_payload_runner",
+        "--config",
+        s(&cfg),
+        "--db",
+        s(&db),
+    ];
+    let proc = spawn_collect(
+        runner_with_time(&srv, make_modules(), &sqs_env(), time.clone()),
+        &collect_args,
+    );
+
+    // 1. Initial full check (`ctx.sqs() == None`).
+    wait_until("initial check", || run_count(&db) == 2).await;
+    assert_eq!(shared.seen.lock().unwrap().len(), 1);
+    assert!(shared.seen.lock().unwrap()[0].is_none());
+
+    // 2. Multi-message batch with SQS transport attributes + SNS Notification MessageAttributes.
+    let sns_body = json!({
+        "Type": "Notification",
+        "Message": r#"{"group":"group-b"}"#,
+        "MessageAttributes": {
+            "source_revision_token": {
+                "Type": "String",
+                "Value": "11111111-11111-111-111111111"
+            },
+            "something": {
+                "Type": "String",
+                "Value": "something"
+            }
+        }
+    })
+    .to_string();
+    {
+        let mut g = q.lock().unwrap();
+        g.sys_attrs.insert(
+            "m1".into(),
+            json!({
+                "SentTimestamp": "1700000000123",
+                "MessageGroupId": "grp-a"
+            }),
+        );
+        g.msg_attrs.insert(
+            "m1".into(),
+            json!({
+                "source_revision_token": {"DataType": "String", "StringValue": "sqs-rev-111"},
+                "sig": {"DataType": "Binary", "BinaryValue": "AQID"}
+            }),
+        );
+        g.push("m1", r#"{"group":"group-a"}"#);
+        g.push("m2", &sns_body);
+    }
+    wait_until("batch check #2", || run_count(&db) == 4).await;
+    {
+        let seen = shared.seen.lock().unwrap();
+        let msgs = seen[1]
+            .as_ref()
+            .expect("check #2 must receive SQS delivery")
+            .complete_messages()
+            .expect("delivery must be complete");
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].id, "m1");
+        assert_eq!(msgs[0].json().unwrap()["group"], "group-a");
+        assert_eq!(
+            msgs[0].sent_at,
+            Timestamp::from_millisecond(1_700_000_000_123).ok()
+        );
+        assert_eq!(msgs[0].message_group_id.as_deref(), Some("grp-a"));
+        assert_eq!(
+            msgs[0]
+                .attribute("source_revision_token")
+                .as_ref()
+                .and_then(SqsAttribute::as_str),
+            Some("sqs-rev-111")
+        );
+        assert_eq!(
+            msgs[0].attribute("sig").as_ref().and_then(SqsAttribute::as_bytes),
+            Some([1_u8, 2, 3].as_slice())
+        );
+
+        assert_eq!(msgs[1].id, "m2");
+        assert_eq!(msgs[1].json().unwrap()["group"], "group-b");
+        assert_eq!(
+            msgs[1]
+                .attribute("source_revision_token")
+                .as_ref()
+                .and_then(SqsAttribute::as_str),
+            Some("11111111-11111-111-111111111")
+        );
+        assert_eq!(
+            msgs[1]
+                .attribute("something")
+                .as_ref()
+                .and_then(SqsAttribute::as_str),
+            Some("something")
+        );
+    }
+    assert_eq!(pending_msg_count(&db), 0);
+    assert_eq!(pending_msg_attr_count(&db), 0);
+    assert!(q.lock().unwrap().nudged_at_delete.iter().all(|n| *n));
+
+    // 3. Selective update: only group-a changes; group-b returns `unchanged`.
+    q.lock().unwrap().push("m3", r#"{"group":"group-a"}"#);
+    wait_until("selective check #3", || run_count(&db) == 6).await;
+    let last_outcomes: Vec<(String, String)> = {
+        let c = rusqlite::Connection::open(&db).unwrap();
+        let mut st = c
+            .prepare("SELECT file, outcome FROM runs ORDER BY id DESC LIMIT 2")
+            .unwrap();
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let mut by_file: BTreeMap<String, String> = last_outcomes.into_iter().collect();
+    assert_eq!(by_file.remove("group-a.txt").as_deref(), Some("changed"));
+    assert_eq!(by_file.remove("group-b.txt").as_deref(), Some("unchanged"));
+
+    // 4. In-flight run + queued arrival: hold check #4 while m5 arrives in SQS; release check #4
+    //    and verify check #5 runs immediately after with m5.
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let release = CancellationToken::new();
+    *shared.hold_next.lock().unwrap() = Some((entered_tx, release.clone()));
+    q.lock().unwrap().push("m4", r#"{"group":"group-a"}"#);
+    tokio::time::timeout(Duration::from_secs(10), entered_rx)
+        .await
+        .expect("check #4 did not enter")
+        .unwrap();
+    q.lock().unwrap().push("m5", r#"{"group":"group-b"}"#);
+    release.cancel();
+    wait_until("follow-up check #5 delivered m5", || run_count(&db) == 10).await;
+    {
+        let seen = shared.seen.lock().unwrap();
+        assert_eq!(
+            seen[3]
+                .as_ref()
+                .unwrap()
+                .complete_messages()
+                .unwrap()
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["m4"]
+        );
+        assert_eq!(
+            seen[4]
+                .as_ref()
+                .unwrap()
+                .complete_messages()
+                .unwrap()
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["m5"]
+        );
+    }
+
+    // 5. Partial failure retains payload + attributes, honors exponential backoff (1m) even with
+    //    min_interval = 0s, and survives process restart.
+    shared.fail_once.store(true, Ordering::Release);
+    {
+        let mut g = q.lock().unwrap();
+        g.msg_attrs.insert(
+            "m6".into(),
+            json!({
+                "source_revision_token": {"DataType": "String", "StringValue": "retry-runner-tok"}
+            }),
+        );
+        g.push("m6", r#"{"group":"group-a"}"#);
+    }
+    wait_until("failing check #6", || run_count(&db) == 12).await;
+    assert!(has_nudge(&db), "failed check must retain pending SQS nudge");
+    assert_eq!(pending_msg_count(&db), 1);
+    assert_eq!(pending_msg_attr_count(&db), 1);
+
+    // 30s < 1m exponential backoff: must not spin-retry despite 0s min_interval.
+    time.advance(Duration::from_secs(30));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(run_count(&db), 12);
+
+    // Restart runner with empty queue; persisted failure backoff and payload must survive.
+    let out1 = proc.stop().await;
+    let proc = spawn_collect(
+        runner_with_time(&srv, make_modules(), &sqs_env(), time.clone()),
+        &collect_args,
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(run_count(&db), 12);
+    assert_eq!(pending_msg_count(&db), 1);
+
+    // Crossing 1m backoff retries check #7 with persisted m6 and consumes cleanly.
+    time.advance(Duration::from_secs(35));
+    wait_until("post-backoff retry #7", || run_count(&db) == 14).await;
+    {
+        let seen = shared.seen.lock().unwrap();
+        let retry_msgs = seen[6].as_ref().unwrap().complete_messages().unwrap();
+        assert_eq!(retry_msgs.len(), 1);
+        assert_eq!(retry_msgs[0].id, "m6");
+        assert_eq!(
+            retry_msgs[0]
+                .attribute("source_revision_token")
+                .as_ref()
+                .and_then(SqsAttribute::as_str),
+            Some("retry-runner-tok")
+        );
+    }
+    assert!(!has_nudge(&db));
+    assert_eq!(pending_msg_count(&db), 0);
+    assert_eq!(pending_msg_attr_count(&db), 0);
+
+    // 6. Backstop check (1h idle) passes `ctx.sqs() == None` (full check).
+    time.advance(Duration::from_secs(60 * 60));
+    wait_until("backstop check #8", || run_count(&db) == 16).await;
+    assert!(shared.seen.lock().unwrap()[7].is_none());
+
+    let out2 = proc.stop().await;
+    let combined = format!("{out1}\n{out2}");
+    for secret in ["sqs-rev-111", "11111111-11111-111-111111111", "retry-runner-tok"] {
+        assert!(
+            !combined.contains(secret),
+            "runner stdout leaked {secret}:\n{combined}"
+        );
+    }
+    assert!(q.lock().unwrap().bad_auth.is_empty());
 }

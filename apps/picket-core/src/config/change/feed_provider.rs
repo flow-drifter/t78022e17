@@ -166,7 +166,8 @@ impl Handler for FeedProvider {
             set_off.push(SetOff::ProviderTrigger(id.into()));
         }
         if old.is_some_and(|o| o.sqs_queue() != p.sqs_queue()) {
-            // Its last nudge was another queue's message.
+            // Its last nudge and any pending SQS payloads belonged to another queue.
+            crate::feeds::sqs::clear_provider_pending(tx, id)?;
             tx.execute(
                 "UPDATE feed_provider_state SET last_nudge_at = NULL, last_nudge_message = NULL
                  WHERE provider_id = ?1",
@@ -186,6 +187,7 @@ impl Handler for FeedProvider {
     }
 
     fn delete_rows(tx: &Transaction<'_>, _now: jiff::Timestamp, id: &str) -> Result<()> {
+        crate::feeds::sqs::clear_provider_pending(tx, id)?;
         tx.execute("DELETE FROM feed_providers WHERE id = ?1", [id])?;
         tx.execute("DELETE FROM feed_provider_state WHERE provider_id = ?1", [id])?;
         tx.execute(
@@ -244,8 +246,8 @@ fn invalidate_provider_source(
     set_off: &mut Vec<SetOff>,
 ) -> Result<()> {
     crate::feeds::store::new_provider_source_gen(tx, id)?;
-    // The provider's maintenance tasks were scheduled for the old source or route; its own
-    // secrets stay (a token rotated upstream can't be had again).
+    // Pending SQS payloads and maintenance tasks belonged to the previous source.
+    crate::feeds::sqs::clear_provider_pending(tx, id)?;
     crate::feeds::provider_store::delete_tasks(tx, id)?;
     // The check of the old source no longer holds the new one back: a restart before the next
     // check starts the provider as a live edit does (no last check, so no `min_interval` wait).

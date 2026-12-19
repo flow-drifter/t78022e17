@@ -111,7 +111,7 @@ impl Provider {
         ctx: Ctx,
         state: Option<&Value>,
         last: Vec<Option<LastRun>>,
-    ) -> (Result<ProviderCheck, CheckError>, Option<Timestamp>) {
+    ) -> (Result<ProviderCheck, CheckError>, Option<Timestamp>, bool) {
         let feeds: Vec<FileCheck> = self
             .files
             .iter()
@@ -126,7 +126,11 @@ impl Provider {
             .module
             .check(&ctx, &self.prepared.config, state, &feeds, &select)
             .await;
-        (result, ctx.take_cooldown())
+        (
+            result,
+            ctx.take_cooldown(),
+            ctx.take_listing_incomplete().is_some(),
+        )
     }
 
     /// The result for `file` in `check`.
@@ -232,7 +236,7 @@ pub async fn check(
         None,
         None,
     );
-    let (result, cooldown) = p.check(ctx, None, vec![None; p.files.len()]).await;
+    let (result, cooldown, _) = p.check(ctx, None, vec![None; p.files.len()]).await;
     if let Some(until) = cooldown {
         say(out, format_args!("cooldown: until {until}"))?;
     }
@@ -358,10 +362,19 @@ pub async fn collect(
     }
     loop {
         let started = clock.now();
-        let (next_conn, outcome) =
-            run_once(&p, conn, &staging, &store, &clock, shutdown.child_token(), out).await?;
+        let (next_conn, outcome) = run_once(
+            &p,
+            conn,
+            &staging,
+            &store,
+            &clock,
+            shutdown.child_token(),
+            false,
+            out,
+        )
+        .await?;
         conn = next_conn;
-        let RunOutcome::Done { wait, .. } = outcome else {
+        let RunOutcome::Done { wait } = outcome else {
             return Ok(());
         };
         if shutdown.is_cancelled() {
@@ -429,7 +442,7 @@ fn drain_events(events: &mut mpsc::Receiver<String>, out: &mut (dyn Write + Send
     Ok(())
 }
 
-fn next_sqs_due(trigger: &Trigger, now: Timestamp, st: &db::ScheduleState) -> Timestamp {
+fn next_sqs_due(trigger: &Trigger, now: Timestamp, st: &db::ScheduleState) -> (Timestamp, bool) {
     let trigger_next = schedule::trigger_next(trigger, now, st.last_check_at);
     let asks: Vec<Timestamp> = if st.failures > 0 {
         schedule::feed_ask(&schedule::Inputs {
@@ -447,6 +460,7 @@ fn next_sqs_due(trigger: &Trigger, now: Timestamp, st: &db::ScheduleState) -> Ti
     } else {
         Vec::new()
     };
+    let backoff = asks.first().copied();
     let mut due = schedule::provider_due(&schedule::ProviderDue {
         now,
         trigger,
@@ -456,10 +470,15 @@ fn next_sqs_due(trigger: &Trigger, now: Timestamp, st: &db::ScheduleState) -> Ti
         globs: false,
         now_wanted: st.nudged_at.is_some(),
     });
+    if let Some(b) = backoff {
+        due = due.max(b);
+    }
     if let Some(until) = st.cooldown_until {
         due = due.max(until);
     }
-    due
+    let backstop_due = trigger_next.is_some_and(|t| t <= now);
+    let is_sqs = st.last_check_at.is_some() && st.nudged_at.is_some() && !backstop_due;
+    (due, is_sqs)
 }
 
 /// SQS-triggered `collect` loop: polls SQS concurrently, runs downloads on matching messages
@@ -479,6 +498,7 @@ async fn collect_sqs(
     shutdown: CancellationToken,
     out: &mut (dyn Write + Send),
 ) -> Result<()> {
+    db::purge_other_queue_pending(&mut conn, &sqs_cfg.queue_url)?;
     let poll_conn = db::open(db_path)?;
     say(out, format_args!("sqs route: {}", sqs_cfg.route))?;
     let trigger = Trigger::Sqs {
@@ -496,6 +516,7 @@ async fn collect_sqs(
         sqs_cfg.client,
         sqs_cfg.queue_url,
         sqs_cfg.conditions,
+        p.module.receives_sqs_messages(),
         poll_conn,
         Arc::clone(clock),
         poll_cancel.clone(),
@@ -530,11 +551,20 @@ async fn collect_sqs(
 
             let now = clock.now();
             let sched = db::schedule_state(&conn)?;
-            let due = next_sqs_due(&trigger, now, &sched);
+            let (due, is_sqs) = next_sqs_due(&trigger, now, &sched);
             if due <= now {
                 let guard = CheckGuard::enter(&checking, &checked);
-                let (next_conn, outcome) =
-                    run_once(p, conn, staging, store, clock, shutdown.child_token(), out).await?;
+                let (next_conn, outcome) = run_once(
+                    p,
+                    conn,
+                    staging,
+                    store,
+                    clock,
+                    shutdown.child_token(),
+                    is_sqs,
+                    out,
+                )
+                .await?;
                 conn = next_conn;
                 drop(guard);
                 last_announced = None;
@@ -553,7 +583,7 @@ async fn collect_sqs(
             }
             let sched = db::schedule_state(&conn)?;
             let (now, mono) = clock.sample();
-            let due = next_sqs_due(&trigger, now, &sched);
+            let (due, _) = next_sqs_due(&trigger, now, &sched);
             if last_announced != Some(due) {
                 say(out, format_args!("next check: {due}"))?;
                 last_announced = Some(due);
@@ -654,6 +684,10 @@ enum RunOutcome {
 
 /// One collect run: the check, then every file's outcome recorded. Returns the connection and
 /// whether it completed (with any cooldown or rate limit) or was cancelled on shutdown.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "runs one check with its provider, SQLite connection, store, clock, shutdown token, and SQS trigger flag"
+)]
 async fn run_once(
     p: &Provider,
     mut conn: rusqlite::Connection,
@@ -661,16 +695,26 @@ async fn run_once(
     store: &Arc<RunStore>,
     clock: &Clock,
     cancel: CancellationToken,
+    sqs_triggered: bool,
     out: &mut (dyn Write + Send),
 ) -> Result<(rusqlite::Connection, RunOutcome)> {
     let started = clock.now();
+    let receives_sqs_messages = p.module.receives_sqs_messages();
     let pstate = db::provider_state(&conn)?;
+    let sqs_delivery = if sqs_triggered && receives_sqs_messages && pstate.last_ok_at.is_some() {
+        db::load_pending_sqs_delivery(&conn, pstate.nudge_seq, pstate.sqs_overflow_seq)?
+    } else {
+        None
+    };
     let mut last = Vec::new();
     for (file, _) in &p.files {
         last.push(db::last_run(&conn, file)?);
     }
-    let ctx = p.ctx(staging, clock, cancel.clone(), pstate.last_ok_at, Some(store));
-    let (mut result, cooldown) = p.check(ctx, pstate.state.as_ref(), last).await;
+    let mut ctx = p.ctx(staging, clock, cancel.clone(), pstate.last_ok_at, Some(store));
+    if let Some(delivery) = sqs_delivery {
+        ctx = ctx.with_sqs(delivery);
+    }
+    let (mut result, cooldown, listing_incomplete) = p.check(ctx, pstate.state.as_ref(), last).await;
     let cancelled = cancel.is_cancelled();
     // If shutdown aborted the check before any file succeeded, skip recording a spurious
     // cancellation failure and keep `last_check_at` and any pending SQS nudge as they were.
@@ -708,6 +752,8 @@ async fn run_once(
             started,
             finished,
             seen_nudge_seq,
+            receives_sqs_messages,
+            listing_incomplete,
             cancelled,
             wait,
             &route,
@@ -735,6 +781,8 @@ fn record(
     started: Timestamp,
     finished: Timestamp,
     seen_nudge_seq: i64,
+    receives_sqs_messages: bool,
+    listing_incomplete: bool,
     cancelled: bool,
     cooldown_until: Option<Timestamp>,
     route: &str,
@@ -830,10 +878,19 @@ fn record(
             }
         }
     }
-    // Keep any pending nudge if shutdown interrupted a file mid-check; a full check that completed
-    // right as shutdown arrived still served its nudge.
-    let clear_nudge = !cancelled || !failed;
-    db::finish_check(&tx, started, seen_nudge_seq, clear_nudge, failed, cooldown_until)?;
+    if listing_incomplete {
+        failed = true;
+    }
+    // Modules opting into `receives_sqs_messages()` consume their snapshotted SQS payloads only on
+    // clean completion so transient failures, 429 cooldowns, partial file failures, and incomplete
+    // listings retry with the same payloads. Other modules keep the pending nudge only if shutdown
+    // interrupted a file mid-check.
+    let consume_sqs = if receives_sqs_messages {
+        !cancelled && !failed
+    } else {
+        !cancelled || !failed
+    };
+    db::finish_check(&tx, started, seen_nudge_seq, consume_sqs, failed, cooldown_until)?;
     tx.commit()?;
     Ok(lines)
 }

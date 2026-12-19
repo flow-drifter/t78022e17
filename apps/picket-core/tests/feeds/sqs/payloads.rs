@@ -1,0 +1,530 @@
+//! End-to-end Core integration test for SQS payload delivery to a download module opting into
+//! `DownloadModule::receives_sqs_messages()`: SQS transport `MessageAttributes`, SNS envelope
+//! `MessageAttributes`, FIFO `MessageGroupId` / `SentTimestamp`, multi-message batching,
+//! `min_interval: "0s"`, in-flight arrival queueing, partial failure retention + backoff across
+//! restart, full-check fallbacks (`First`, `Backstop`, `Check now`), and status privacy.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use jiff::Timestamp;
+use picket_provider_sdk::download::{
+    CheckError, CheckOutcome, Ctx, DownloadModule, FeedFormat, FileCheck, Normalized, ProviderCheck,
+    SqsAttribute, SqsDelivery,
+};
+use serde_json::{Value, json};
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
+
+use super::*;
+
+type HoldGate = (oneshot::Sender<()>, CancellationToken);
+
+#[derive(Default)]
+struct SharedState {
+    seen: Mutex<Vec<Option<SqsDelivery>>>,
+    fail_once: AtomicBool,
+    hold_next: Mutex<Option<HoldGate>>,
+    version: Mutex<u32>,
+}
+
+struct PayloadModule {
+    shared: Arc<SharedState>,
+}
+
+#[async_trait::async_trait]
+impl DownloadModule for PayloadModule {
+    fn id(&self) -> &'static str {
+        "sqs_payload_test"
+    }
+
+    fn config_schema(&self) -> schemars::Schema {
+        schemars::json_schema!({"type": "object"})
+    }
+
+    fn location(&self, cfg: &Value) -> String {
+        cfg.get("location")
+            .and_then(Value::as_str)
+            .unwrap_or("https://lists.example/folders")
+            .to_owned()
+    }
+
+    fn receives_sqs_messages(&self) -> bool {
+        true
+    }
+
+    fn default_files(&self) -> Vec<(String, Value)> {
+        vec![
+            ("group-a.txt".into(), json!({"format": "plain"})),
+            ("group-b.txt".into(), json!({"format": "plain"})),
+        ]
+    }
+
+    fn formats(&self) -> &'static [FeedFormat] {
+        &[FeedFormat::Plain]
+    }
+
+    fn normalize_config(&self, cfg: &Value) -> Result<Normalized, String> {
+        Ok(Normalized {
+            config: cfg.clone(),
+            notice: None,
+        })
+    }
+
+    async fn check(
+        &self,
+        ctx: &Ctx,
+        _cfg: &Value,
+        _state: Option<&Value>,
+        feeds: &[FileCheck],
+        _select: &[String],
+    ) -> Result<ProviderCheck, CheckError> {
+        let delivery = ctx.sqs().cloned();
+        self.shared.seen.lock().unwrap().push(delivery.clone());
+        let gate = self.shared.hold_next.lock().unwrap().take();
+        if let Some((entered, release)) = gate {
+            entered.send(()).ok();
+            tokio::select! {
+                () = release.cancelled() => {}
+                () = ctx.cancel.cancelled() => {
+                    return Err(CheckError::Failed(anyhow::anyhow!("cancelled")));
+                }
+            }
+        }
+        let fail = self.shared.fail_once.swap(false, Ordering::AcqRel);
+        let ver = {
+            let mut g = self.shared.version.lock().unwrap();
+            *g += 1;
+            *g
+        };
+        let groups: Option<HashSet<String>> =
+            delivery
+                .as_ref()
+                .and_then(SqsDelivery::complete_messages)
+                .map(|msgs| {
+                    msgs.iter()
+                        .filter_map(|m| {
+                            m.json()
+                                .ok()
+                                .and_then(|v| v.get("group").and_then(Value::as_str).map(str::to_owned))
+                        })
+                        .collect()
+                });
+
+        let mut files = Vec::with_capacity(feeds.len());
+        for fc in feeds {
+            if fail && fc.file == "group-a.txt" {
+                files.push((
+                    fc.file.clone(),
+                    Err(CheckError::Failed(anyhow::anyhow!("simulated partial failure"))),
+                ));
+                continue;
+            }
+            let should_update = match &groups {
+                None => true,
+                Some(set) => set.contains(fc.file.trim_end_matches(".txt")),
+            };
+            if should_update || fc.last.is_none() {
+                let mut w = ctx.stage_file().await?;
+                w.write(format!("v{ver}.{}.example\n", fc.file.trim_end_matches(".txt")).as_bytes())
+                    .await?;
+                let staged = w.finish().await?;
+                let bytes = staged.size();
+                files.push((
+                    fc.file.clone(),
+                    Ok(CheckOutcome::Changed {
+                        updated_at: ctx.now,
+                        version: format!("v{ver}"),
+                        state: json!({"v": ver}),
+                        change_times: vec![],
+                        file: staged,
+                        bytes,
+                        method: "full",
+                    }),
+                ));
+            } else {
+                files.push((
+                    fc.file.clone(),
+                    Ok(CheckOutcome::Unchanged {
+                        state: None,
+                        observed: vec![],
+                        bytes: 0,
+                        method: "conditional",
+                    }),
+                ));
+            }
+        }
+        Ok(ProviderCheck {
+            state: json!({"v": ver}),
+            files,
+            listing: None,
+        })
+    }
+}
+
+fn payload_opts(
+    srv: &TestServer,
+    time: &picket_core::clock::ManualTime,
+    shared: Arc<SharedState>,
+) -> picket_core::run::StartOptions {
+    let mut opts = picket_core::run::StartOptions {
+        release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+        feed_http: picket_download::testkit::http_options(srv),
+        time: Some(time.clone()),
+        ..Default::default()
+    };
+    Arc::make_mut(&mut opts.modules.downloads)
+        .register(Arc::new(PayloadModule { shared }))
+        .unwrap();
+    opts
+}
+
+async fn pending_payload_count(c: &Core, provider: &str) -> i64 {
+    let p = provider.to_owned();
+    c.state
+        .db
+        .read(move |db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT count(*) FROM feed_provider_sqs_messages WHERE provider_id = ?1",
+                [p],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap()
+}
+
+async fn pending_attr_count(c: &Core, provider: &str) -> i64 {
+    let p = provider.to_owned();
+    c.state
+        .db
+        .read(move |db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT count(*) FROM feed_provider_sqs_message_attributes WHERE provider_id = ?1",
+                [p],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap()
+}
+
+fn provider_idle(c: &Core) -> bool {
+    !c.state.feeds.is_checking("p")
+        && !c.state.feeds.is_busy("p-group-a")
+        && !c.state.feeds.is_busy("p-group-b")
+}
+
+async fn advance_until(
+    time: &picket_core::clock::ManualTime,
+    step: Duration,
+    what: &str,
+    mut cond: impl FnMut() -> bool,
+) {
+    for _ in 0..40 {
+        if cond() {
+            return;
+        }
+        time.advance(step);
+        let until = tokio::time::Instant::now() + Duration::from_millis(100);
+        while tokio::time::Instant::now() < until {
+            if cond() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    assert!(cond(), "timed out waiting for {what}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sqs_payload_delivery_attributes_failure_backoff_restart_and_full_check_fallbacks() {
+    let (srv, q, _) = servers().await;
+    let time = picket_core::clock::ManualTime::new();
+    let shared = Arc::new(SharedState::default());
+    let c = common::start_core_with(
+        Some(json!({"web": {"tls": "off"}})),
+        payload_opts(&srv, &time, Arc::clone(&shared)),
+    )
+    .await;
+    q.lock().unwrap().db = Some(c.dir.path().join("core.db"));
+
+    // Create secrets, SQS queue, and payload-receiving provider with min_interval = 0s.
+    secrets(&c).await;
+    save_config(&c, Method::POST, "/sqs-queues", &queue("q", QUEUE)).await;
+    save_config(
+        &c,
+        Method::POST,
+        "/feed-providers",
+        &json!({
+            "id": "p",
+            "name": "Payload Provider",
+            "module": "sqs_payload_test",
+            "config": {"location": "https://lists.example/folders"},
+            "files": [
+                {"match": "group-a.txt", "feed": {"format": "plain"}},
+                {"match": "group-b.txt", "feed": {"format": "plain"}}
+            ],
+            "trigger": {
+                "kind": "sqs",
+                "queue": "q",
+                "match": [],
+                "backstop": "1h",
+                "min_interval": "0s"
+            }
+        }),
+    )
+    .await;
+    reloaded(&c).await;
+
+    // 1. Initial check (`First`): must receive `ctx.sqs() == None` (full check).
+    wait_until("initial full check", || async {
+        !shared.seen.lock().unwrap().is_empty() && provider_idle(&c)
+    })
+    .await;
+    assert_eq!(shared.seen.lock().unwrap().len(), 1);
+    assert!(shared.seen.lock().unwrap()[0].is_none());
+
+    // 2. Multi-message batch carrying both SQS transport MessageAttributes (String + Binary),
+    //    MessageGroupId / SentTimestamp, AND an SNS Notification envelope with SNS MessageAttributes.
+    let sns_body = json!({
+        "Type": "Notification",
+        "Message": r#"{"group":"group-b"}"#,
+        "MessageAttributes": {
+            "source_revision_token": {
+                "Type": "String",
+                "Value": "11111111-11111-111-111111111"
+            },
+            "something": {
+                "Type": "String",
+                "Value": "something"
+            }
+        }
+    })
+    .to_string();
+    {
+        let mut g = q.lock().unwrap();
+        g.sys_attrs.insert(
+            "m1".into(),
+            json!({
+                "SentTimestamp": "1700000000123",
+                "MessageGroupId": "grp-a"
+            }),
+        );
+        g.msg_attrs.insert(
+            "m1".into(),
+            json!({
+                "source_revision_token": {"DataType": "String", "StringValue": "sqs-rev-111"},
+                "sig": {"DataType": "Binary", "BinaryValue": "AQID"}
+            }),
+        );
+        g.push_body(
+            "m1",
+            r#"{"group":"group-a","secret_marker":"SECRET-BODY-SENTINEL"}"#,
+        );
+        g.push_body("m2", &sns_body);
+    }
+    wait_until("batch check #2", || async {
+        shared.seen.lock().unwrap().len() >= 2 && provider_idle(&c)
+    })
+    .await;
+    {
+        let seen = shared.seen.lock().unwrap();
+        let delivery = seen[1].as_ref().expect("check #2 must receive SQS delivery");
+        let msgs = delivery.complete_messages().expect("delivery must be complete");
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].id, "m1");
+        assert_eq!(msgs[0].json().unwrap()["group"], "group-a");
+        assert_eq!(
+            msgs[0].sent_at,
+            Timestamp::from_millisecond(1_700_000_000_123).ok()
+        );
+        assert_eq!(msgs[0].message_group_id.as_deref(), Some("grp-a"));
+        assert_eq!(
+            msgs[0]
+                .attribute("source_revision_token")
+                .as_ref()
+                .and_then(SqsAttribute::as_str),
+            Some("sqs-rev-111")
+        );
+        assert_eq!(
+            msgs[0].attribute("sig").as_ref().and_then(SqsAttribute::as_bytes),
+            Some([1_u8, 2, 3].as_slice())
+        );
+
+        assert_eq!(msgs[1].id, "m2");
+        assert_eq!(msgs[1].json().unwrap()["group"], "group-b");
+        assert_eq!(
+            msgs[1]
+                .attribute("source_revision_token")
+                .as_ref()
+                .and_then(SqsAttribute::as_str),
+            Some("11111111-11111-111-111111111")
+        );
+        assert_eq!(
+            msgs[1]
+                .attribute("something")
+                .as_ref()
+                .and_then(SqsAttribute::as_str),
+            Some("something")
+        );
+    }
+    assert_eq!(pending_payload_count(&c, "p").await, 0);
+    assert_eq!(pending_attr_count(&c, "p").await, 0);
+
+    // Privacy: status APIs must never expose body or attribute values.
+    let p_status = ui(&c, Method::GET, "/feed-providers/p/status")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let q_status = ui(&c, Method::GET, "/sqs-queues/q/status")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    for secret in [
+        "SECRET-BODY-SENTINEL",
+        "sqs-rev-111",
+        "11111111-11111-111-111111111",
+        "something",
+    ] {
+        assert!(
+            !p_status.contains(secret),
+            "provider status leaked {secret}: {p_status}"
+        );
+        assert!(
+            !q_status.contains(secret),
+            "queue status leaked {secret}: {q_status}"
+        );
+    }
+
+    // 3. In-flight check + queued follow-up with `min_interval: "0s"`:
+    //    push `m3`, hold check #3 in progress, push `m4` while check #3 runs, release check #3;
+    //    `m4` waits in SQS and runs immediately after check #3 completes. (If `group-a` is still
+    //    ingesting check #3's file when `m4`'s check starts, Core retains `m4` for the owed
+    //    catch-up check until `group-a` is also covered.)
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let release = CancellationToken::new();
+    *shared.hold_next.lock().unwrap() = Some((entered_tx, release.clone()));
+    q.lock().unwrap().push_body("m3", r#"{"group":"group-a"}"#);
+    wait_signal("check #3 entered", entered_rx).await;
+    q.lock().unwrap().push_body("m4", r#"{"group":"group-b"}"#);
+    release.cancel();
+    wait_until("follow-up check delivered and consumed m4", || async {
+        let saw_m4 = shared.seen.lock().unwrap().iter().skip(2).any(|d| {
+            d.as_ref()
+                .and_then(SqsDelivery::complete_messages)
+                .is_some_and(|msgs| msgs.iter().any(|m| m.id == "m4"))
+        });
+        saw_m4 && pending_payload_count(&c, "p").await == 0 && provider_idle(&c)
+    })
+    .await;
+    {
+        let seen = shared.seen.lock().unwrap();
+        let m3 = seen[2].as_ref().unwrap().complete_messages().unwrap();
+        assert_eq!(m3.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), vec!["m3"]);
+        let m4_check = seen[3..].iter().find(|d| {
+            d.as_ref()
+                .and_then(SqsDelivery::complete_messages)
+                .is_some_and(|msgs| msgs.iter().any(|m| m.id == "m4"))
+        });
+        assert!(m4_check.is_some(), "m4 must be delivered after m3");
+    }
+    assert_eq!(pending_payload_count(&c, "p").await, 0);
+
+    // 4. Partial failure retains payload + attributes, honors exponential backoff (1m) even with
+    //    `min_interval: "0s"`, and survives Core restart.
+    let before_fail = shared.seen.lock().unwrap().len();
+    shared.fail_once.store(true, Ordering::Release);
+    {
+        let mut g = q.lock().unwrap();
+        g.msg_attrs.insert(
+            "m5".into(),
+            json!({
+                "source_revision_token": {"DataType": "String", "StringValue": "retry-core-tok"}
+            }),
+        );
+        g.push_body("m5", r#"{"group":"group-a"}"#);
+    }
+    wait_until("failing check", || async {
+        shared.seen.lock().unwrap().len() > before_fail && provider_idle(&c)
+    })
+    .await;
+    let after_fail = shared.seen.lock().unwrap().len();
+    assert_eq!(after_fail, before_fail + 1);
+    assert_eq!(pending_payload_count(&c, "p").await, 1);
+    assert_eq!(pending_attr_count(&c, "p").await, 1);
+
+    // Advance 30s (< 1m backoff): must NOT spin-retry even though min_interval is 0s.
+    time.advance(Duration::from_secs(30));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        shared.seen.lock().unwrap().len(),
+        after_fail,
+        "backoff must hold failed SQS delivery despite 0s min_interval"
+    );
+
+    // Restart Core on a copy of the data directory while the queue is empty.
+    c.stop.cancel();
+    let dir = tempfile::tempdir().unwrap();
+    common::snapshot_dir(c.dir.path(), dir.path());
+    let init = c.init.clone();
+    drop(c);
+    let c = common::start_core_in(dir, init, payload_opts(&srv, &time, Arc::clone(&shared))).await;
+    assert_eq!(pending_payload_count(&c, "p").await, 1);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        shared.seen.lock().unwrap().len(),
+        after_fail,
+        "restarted Core must keep honoring persisted sqs_retry_at backoff"
+    );
+
+    // Crossing the 1m backoff lets the retry run with retained `m5` and consume it cleanly.
+    advance_until(&time, Duration::from_secs(10), "post-backoff retry", || {
+        shared.seen.lock().unwrap().len() > after_fail
+    })
+    .await;
+    wait_until("retry finished", || async {
+        pending_payload_count(&c, "p").await == 0 && provider_idle(&c)
+    })
+    .await;
+    {
+        let seen = shared.seen.lock().unwrap();
+        let retry_msgs = seen[after_fail].as_ref().unwrap().complete_messages().unwrap();
+        assert_eq!(retry_msgs.len(), 1);
+        assert_eq!(retry_msgs[0].id, "m5");
+        assert_eq!(
+            retry_msgs[0]
+                .attribute("source_revision_token")
+                .as_ref()
+                .and_then(SqsAttribute::as_str),
+            Some("retry-core-tok")
+        );
+    }
+    assert_eq!(pending_payload_count(&c, "p").await, 0);
+    assert_eq!(pending_attr_count(&c, "p").await, 0);
+
+    // 5. Manual `Check now` and `backstop` (1h idle) both deliver `ctx.sqs() == None` (full check).
+    let before_check_now = shared.seen.lock().unwrap().len();
+    check_provider(&c, "p").await;
+    wait_until("check-now finished", || async {
+        shared.seen.lock().unwrap().len() > before_check_now && provider_idle(&c)
+    })
+    .await;
+    assert!(shared.seen.lock().unwrap()[before_check_now].is_none());
+
+    let before_backstop = shared.seen.lock().unwrap().len();
+    advance_until(&time, Duration::from_secs(20 * 60), "backstop check", || {
+        shared.seen.lock().unwrap().len() > before_backstop
+    })
+    .await;
+    wait_until("backstop finished", || async { provider_idle(&c) }).await;
+    assert!(shared.seen.lock().unwrap()[before_backstop].is_none());
+    assert!(q.lock().unwrap().bad_auth.is_empty());
+}

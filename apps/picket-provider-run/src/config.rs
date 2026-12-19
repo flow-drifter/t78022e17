@@ -20,7 +20,8 @@ use picket_core::config::routes::{ProxyDialer, http_route};
 use picket_core::config::shared::ProxyRef;
 use picket_core::config::trust::Roots;
 use picket_core::config::validate::{
-    MAX_SQS_MATCH, is_valid_sqs_access_key_id, is_valid_trigger_interval, parse_queue_url,
+    MAX_SQS_MATCH, is_valid_sqs_access_key_id, is_valid_sqs_min_interval, is_valid_trigger_interval,
+    parse_queue_url,
 };
 use picket_core::feeds::sqs::{self, QueueClient};
 use picket_download::client::resolver::{Dialer, Dialers};
@@ -385,8 +386,8 @@ impl PreparedSqs {
         for (i, cond) in sqs.conditions.iter().enumerate() {
             conditions.push(sqs::condition(cond).map_err(|why| anyhow!("sqs.match[{i}]: {why}"))?);
         }
-        if !is_valid_trigger_interval(sqs.min_interval) {
-            bail!("sqs.min_interval must be 1m–7d");
+        if !is_valid_sqs_min_interval(sqs.min_interval) {
+            bail!("sqs.min_interval must be 0s–7d");
         }
         if !is_valid_trigger_interval(sqs.backstop) {
             bail!("sqs.backstop must be 1m–7d");

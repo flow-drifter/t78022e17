@@ -489,8 +489,10 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
     };
     let mut feeds: Vec<FeedDef> = candidates.into_iter().filter(|f| taken.contains(&f.id)).collect();
     tracing::debug!(provider = %provider, cause = cause.as_str(), feeds = feeds.len(), "feed provider check");
-    // What the stored history says, with the source generations this check observes for.
-    let (pstate, stored, befores) = {
+    // What the stored history says, with the source generations and pending SQS payload snapshot
+    // this check observes for.
+    let receives_sqs_messages = module.receives_sqs_messages();
+    let (pstate, stored, befores, sqs_delivery) = {
         let (p, fids) = (
             provider.to_string(),
             feeds.iter().map(|f| f.id.clone()).collect::<Vec<_>>(),
@@ -505,17 +507,23 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
                 for f in &fids {
                     befores.insert(f.clone(), load_feed_before(&tx, f, now)?);
                 }
-                // A nudge after this time makes the provider due again (feed-scheduling.md §7).
+                let sqs_delivery =
+                    if receives_sqs_messages && cause == Cause::Sqs && pstate.last_ok_at.is_some() {
+                        super::sqs::load_pending_delivery(&tx, &p, pstate.nudge_seq, pstate.sqs_overflow_seq)?
+                    } else {
+                        None
+                    };
                 store::ensure_provider_state(&tx, &p)?;
                 tx.execute(
                     "UPDATE feed_provider_state SET check_started_at = ?2 WHERE provider_id = ?1",
                     rusqlite::params![p, crate::util::ts(&now)],
                 )?;
                 tx.commit()?;
-                Ok::<_, anyhow::Error>((pstate, stored, befores))
+                Ok::<_, anyhow::Error>((pstate, stored, befores, sqs_delivery))
             })
             .await?
     };
+    let seen_nudge_seq = pstate.nudge_seq;
     // The stored provider must be the one `pdef` names, read with its generation: an edit or a
     // deletion committed after the runtime loaded `pdef` voids the check; the reload that
     // follows runs what comes next.
@@ -552,10 +560,16 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
     )
     .await;
     let (ctx, cfg, redactor) = match prepared {
-        Ok(p) => p,
+        Ok((ctx, cfg, redactor)) => {
+            let ctx = match sqs_delivery {
+                Some(delivery) => ctx.with_sqs(delivery),
+                None => ctx,
+            };
+            (ctx, cfg, redactor)
+        }
         Err(e) => {
             // A failure before the module is called (the resolver's client, the secrets) is a
-            // failed check like any other (feeds.md §6).
+            // failed check like any other.
             let e = CheckError::Failed(e);
             let outcome: Result<ProviderCheck, CheckError> = Err(e);
             return finish(
@@ -570,6 +584,7 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
                     provider_gen,
                     list_gen,
                     left_out,
+                    seen_nudge_seq,
                     duration_ms: picket_api::duration::as_millis_u64(started.elapsed()),
                     outcome,
                     incomplete: None,
@@ -683,6 +698,9 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
     else {
         // The light lane is full: try again in a minute, nothing recorded; the retry holds
         // through the check's end (#45).
+        if cause == Cause::Sqs {
+            state.feeds.want_now(provider, Cause::Sqs);
+        }
         state
             .feeds
             .retry_at(provider, now + jiff::SignedDuration::from_mins(1));
@@ -711,6 +729,10 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
     };
     let (history, outcome, incomplete, cooldown) = match h.await {
         Ok(LaneOut::Paused(u)) => {
+            if cause == Cause::Sqs {
+                state.feeds.want_now(provider, Cause::Sqs);
+                state.feeds.retry_at(provider, u);
+            }
             state.feeds.set_due(provider, u);
             return Ok(());
         }
@@ -765,6 +787,7 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
             provider_gen,
             list_gen,
             left_out,
+            seen_nudge_seq,
             duration_ms: picket_api::duration::as_millis_u64(started.elapsed()),
             outcome,
             incomplete,
@@ -783,6 +806,8 @@ struct Finish {
     list_gen: Option<i64>,
     /// Busy feeds the check left out.
     left_out: Vec<String>,
+    /// `feed_provider_state.nudge_seq` snapshotted when the check began.
+    seen_nudge_seq: i64,
     duration_ms: u64,
     outcome: Result<ProviderCheck, CheckError>,
     incomplete: Option<String>,
@@ -805,6 +830,7 @@ async fn finish(
         provider_gen,
         list_gen,
         left_out,
+        seen_nudge_seq,
         duration_ms,
         outcome,
         incomplete,
@@ -814,6 +840,7 @@ async fn finish(
         provider_gen,
         list_gen,
         left_out,
+        seen_nudge_seq,
         cooldown,
     };
     // Per-file results, in the order of `feeds`.
@@ -828,6 +855,9 @@ async fn finish(
                 reason = %why,
                 "feed provider check skipped: route unavailable"
             );
+            if cause == Cause::Sqs {
+                state.feeds.want_now(&pdef.id, Cause::Sqs);
+            }
             state
                 .feeds
                 .set_route_waiting(&pdef.id, now + jiff::SignedDuration::from_secs(30));
@@ -888,6 +918,9 @@ async fn finish(
                     reason = %why,
                     "feed provider check skipped: route unavailable"
                 );
+                if cause == Cause::Sqs {
+                    state.feeds.want_now(&pdef.id, Cause::Sqs);
+                }
                 state
                     .feeds
                     .set_route_waiting(&pdef.id, now + jiff::SignedDuration::from_secs(30));
@@ -943,6 +976,7 @@ struct Gens {
     provider_gen: Option<i64>,
     list_gen: Option<i64>,
     left_out: Vec<String>,
+    seen_nudge_seq: i64,
     /// A server cooldown the module met on a request whose check it kept
     /// ([`Ctx::note_cooldown`]): it pauses the scope like a `RateLimited` result.
     cooldown: Option<Timestamp>,
@@ -980,12 +1014,18 @@ async fn finish_feeds(
         provider_gen,
         list_gen,
         left_out,
+        seen_nudge_seq,
         cooldown,
     } = gens;
     let keep_nudges = !left_out.is_empty();
     let any_route_skipped = results
         .iter()
         .any(|r| matches!(r, Err(CheckError::RouteUnavailable(_))));
+    let any_file_failed = results
+        .iter()
+        .any(|r| matches!(r, Err(e) if !matches!(e, CheckError::Missing)));
+    let check_had_failure = whole.is_some() || any_file_failed || incomplete.is_some();
+    let clean_completion = !check_had_failure && left_out.is_empty();
     let all_failed = whole.is_some()
         || (!results.is_empty()
             && results
@@ -1025,6 +1065,7 @@ async fn finish_feeds(
         .threshold(crate::alerts::delayed::FEED_PROVIDER_DOWN);
     let has_globs = pdef.has_globs();
     let module = state.feeds.registry().get(&pdef.module);
+    let receives_sqs_messages = module.as_ref().is_some_and(|m| m.receives_sqs_messages());
     let retain_listing = pstate_new
         .as_ref()
         .is_none_or(|new_state| module.as_ref().is_none_or(|m| m.retain_listing(new_state)));
@@ -1115,134 +1156,121 @@ async fn finish_feeds(
     let modules = state.config.modules.clone();
     let clock = state.clock.clone();
     let commit_alerts = alerts.clone();
-    let stored = state.config.change_when(
-        move |tx| {
-            if let Some(u) = pause {
-                store::set_pause(tx, &scope2, u)?;
-            }
-            if !store::provider_source_current(tx, &p, provider_gen)? {
-                return Ok(None);
-            }
-            // The selection changed while the check ran: its provider state and listing are for
-            // the old one (an edit after a limited listing reset the state, so it lists again).
-            let selection_ok = store::provider_list_current(tx, &p, list_gen)?;
-            let check_id = store::record_provider_check(
-                tx,
-                &p,
-                now,
-                cause.as_str(),
-                duration_ms,
-                !all_failed,
-                error_text.as_deref(),
-            )?;
-            if let Some(s) = pstate_json.as_ref().filter(|_| selection_ok) {
-                tx.execute(
-                    "UPDATE feed_provider_state SET state_json = ?2 WHERE provider_id = ?1",
-                    rusqlite::params![p, s],
-                )?;
-            }
-            let applied = if selection_ok {
-                // Not `now`, the check's start: configuration changes are dated when they are made.
-                match super::select::record_listing(
-                    tx,
-                    clock.now(),
-                    &modules,
-                    &p,
-                    listing,
-                    retain_listing,
-                    singleton,
-                )? {
-                    Some(a) => Some(a),
-                    None if probed_detected => {
-                        let mut model = crate::config::store::load_selected(
-                            tx,
-                            Some(crate::config::EntityKind::Feed),
-                            &modules,
-                        )?;
-                        Some(super::select::apply_in(tx, clock.now(), &mut model, &p, None)?)
-                    }
-                    None => None,
+    let stored = state
+        .config
+        .change_when(
+            move |tx| {
+                if let Some(u) = pause {
+                    store::set_pause(tx, &scope2, u)?;
                 }
-            } else {
-                None
-            };
-            // The failing streak (feed_provider_down, core.md §9).
-            let since: Option<String> = tx.query_row(
-                "SELECT failing_since FROM feed_provider_state WHERE provider_id = ?1",
-                [&p],
-                |r| r.get(0),
-            )?;
-            let since = if all_failed {
-                let s = since.as_deref().and_then(crate::util::parse_ts).unwrap_or(now);
-                tx.execute(
-                    "UPDATE feed_provider_state SET failing_since = ?2 WHERE provider_id = ?1",
-                    rusqlite::params![p, crate::util::ts(&s)],
+                if !store::provider_source_current(tx, &p, provider_gen)? {
+                    return Ok(None);
+                }
+                // The selection changed while the check ran: its provider state and listing are for
+                // the old one (an edit after a limited listing reset the state, so it lists again).
+                let selection_ok = store::provider_list_current(tx, &p, list_gen)?;
+                let check_id = store::record_provider_check(
+                    tx,
+                    &p,
+                    now,
+                    cause.as_str(),
+                    duration_ms,
+                    !all_failed,
+                    error_text.as_deref(),
                 )?;
-                Some(s)
-            } else {
-                tx.execute(
-                    "UPDATE feed_provider_state SET failing_since = NULL WHERE provider_id = ?1",
+                if let Some(s) = pstate_json.as_ref().filter(|_| selection_ok) {
+                    tx.execute(
+                        "UPDATE feed_provider_state SET state_json = ?2 WHERE provider_id = ?1",
+                        rusqlite::params![p, s],
+                    )?;
+                }
+                let applied = if selection_ok {
+                    // Not `now`, the check's start: configuration changes are dated when they are made.
+                    match super::select::record_listing(
+                        tx,
+                        clock.now(),
+                        &modules,
+                        &p,
+                        listing,
+                        retain_listing,
+                        singleton,
+                    )? {
+                        Some(a) => Some(a),
+                        None if probed_detected => {
+                            let mut model = crate::config::store::load_selected(
+                                tx,
+                                Some(crate::config::EntityKind::Feed),
+                                &modules,
+                            )?;
+                            Some(super::select::apply_in(tx, clock.now(), &mut model, &p, None)?)
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                // The failing streak (feed_provider_down, core.md §9).
+                let since: Option<String> = tx.query_row(
+                    "SELECT failing_since FROM feed_provider_state WHERE provider_id = ?1",
                     [&p],
+                    |r| r.get(0),
                 )?;
-                None
-            };
-            let mut ch = AlertChanges::default();
-            let spec = RaiseSpec::new(
-                "feed_provider_down",
-                Severity::Warning,
-                format!("feed_provider_down:{p}"),
-                format!("Feed provider {pname}: every check has failed for an hour"),
-                json!({"since": since.map(|s| crate::util::ts(&s)), "last_error": error_text}),
-            )
-            .feed_provider(p.clone());
-            let provider_down = alerts.condition_in(tx, &spec, since, threshold, now, &mut ch)?;
-            if provider_down {
-                alerts.refresh_open_in(tx, &spec, &mut ch)?;
-            }
-            // A walk the module couldn't finish (providers.md §3).
-            let key = format!("feed_provider_listing_incomplete:{p}");
-            if applied.is_some() {
-                alerts.resolve_in(tx, &key, Some(&json!({"by": "a listing finished"})), &mut ch)?;
-            } else if let Some(why) = incomplete2.as_ref().filter(|_| has_globs && selection_ok) {
+                let since = if all_failed {
+                    let s = since.as_deref().and_then(crate::util::parse_ts).unwrap_or(now);
+                    tx.execute(
+                        "UPDATE feed_provider_state SET failing_since = ?2 WHERE provider_id = ?1",
+                        rusqlite::params![p, crate::util::ts(&s)],
+                    )?;
+                    Some(s)
+                } else {
+                    tx.execute(
+                        "UPDATE feed_provider_state SET failing_since = NULL WHERE provider_id = ?1",
+                        [&p],
+                    )?;
+                    None
+                };
+                let mut ch = AlertChanges::default();
                 let spec = RaiseSpec::new(
-                    "feed_provider_listing_incomplete",
+                    "feed_provider_down",
                     Severity::Warning,
-                    key,
-                    format!("Feed provider {pname} can't list the files its files can select"),
-                    json!({"reason": why}),
+                    format!("feed_provider_down:{p}"),
+                    format!("Feed provider {pname}: every check has failed for an hour"),
+                    json!({"since": since.map(|s| crate::util::ts(&s)), "last_error": error_text}),
                 )
                 .feed_provider(p.clone());
-                if !crate::alerts::Alerts::is_open_in(tx, &spec.dedupe_key)? {
-                    alerts.raise_in(tx, &spec, &mut ch)?;
+                let provider_down = alerts.condition_in(tx, &spec, since, threshold, now, &mut ch)?;
+                if provider_down {
+                    alerts.refresh_open_in(tx, &spec, &mut ch)?;
                 }
-            }
-            // The nudges recorded before this check started are served (feed-scheduling.md §7),
-            // unless it left busy feeds out: they stay until a check covers those feeds too
-            // (feeds.md §3 step 1), durable across a restart.
-            if !keep_nudges {
-                tx.execute(
-                    "UPDATE feed_provider_state SET nudged_at = NULL
-                     WHERE provider_id = ?1 AND nudged_at IS NOT NULL AND check_started_at IS NOT NULL AND nudged_at <= check_started_at",
-                    [&p],
-                )?;
-            }
-            let (nudge_pending, nudged_during): (bool, bool) = tx.query_row(
-                "SELECT nudged_at IS NOT NULL, nudged_at IS NOT NULL AND (check_started_at IS NULL OR nudged_at > check_started_at)
-                 FROM feed_provider_state WHERE provider_id = ?1",
-                [&p],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
-            Ok(Some((check_id, provider_down || all_failed, nudge_pending, nudged_during, applied, ch)))
-        },
-        move |stored| {
-            if let Some((_, _, _, _, applied, changes)) = stored {
-                commit_alerts.committed(changes);
-                return applied.is_some();
-            }
-            false
-        },
-    ).await?;
-    let Some((check_id, suppress_down, nudge_pending, nudged_during, applied, ch)) = stored else {
+                // A walk the module couldn't finish (providers.md §3).
+                let key = format!("feed_provider_listing_incomplete:{p}");
+                if applied.is_some() {
+                    alerts.resolve_in(tx, &key, Some(&json!({"by": "a listing finished"})), &mut ch)?;
+                } else if let Some(why) = incomplete2.as_ref().filter(|_| has_globs && selection_ok) {
+                    let spec = RaiseSpec::new(
+                        "feed_provider_listing_incomplete",
+                        Severity::Warning,
+                        key,
+                        format!("Feed provider {pname} can't list the files its files can select"),
+                        json!({"reason": why}),
+                    )
+                    .feed_provider(p.clone());
+                    if !crate::alerts::Alerts::is_open_in(tx, &spec.dedupe_key)? {
+                        alerts.raise_in(tx, &spec, &mut ch)?;
+                    }
+                }
+                Ok(Some((check_id, provider_down || all_failed, applied, ch)))
+            },
+            move |stored| {
+                if let Some((_, _, applied, changes)) = stored {
+                    commit_alerts.committed(changes);
+                    return applied.is_some();
+                }
+                false
+            },
+        )
+        .await?;
+    let Some((check_id, suppress_down, applied, ch)) = stored else {
         void(state, &provider);
         return Ok(());
     };
@@ -1330,10 +1358,80 @@ async fn finish_feeds(
             held.keep(&def.id);
         }
     }
+    // 3. Acknowledge SQS nudges/payloads only after per-file writes have committed.
+    // Modules opting into `receives_sqs_messages()` consume their snapshotted payloads only on
+    // clean completion; failures retain payloads and record exponential backoff.
+    let (nudge_pending, nudged_during, sqs_retry_at) = {
+        let p = provider.clone();
+        state
+            .db
+            .write(move |c| {
+                let tx = c.transaction()?;
+                if !store::provider_source_current(&tx, &p, provider_gen)? {
+                    return Ok::<_, anyhow::Error>((false, false, None));
+                }
+                if receives_sqs_messages {
+                    if clean_completion {
+                        super::sqs::consume_pending(&tx, &p, seen_nudge_seq)?;
+                    } else if check_had_failure {
+                        let has_pending: bool = tx.query_row(
+                            "SELECT nudged_at IS NOT NULL OR sqs_overflow_seq > 0
+                                    OR EXISTS(SELECT 1 FROM feed_provider_sqs_messages WHERE provider_id = ?1)
+                             FROM feed_provider_state WHERE provider_id = ?1",
+                            [&p],
+                            |r| r.get(0),
+                        )?;
+                        if has_pending {
+                            let prev_failures: i64 = tx.query_row(
+                                "SELECT sqs_failures FROM feed_provider_state WHERE provider_id = ?1",
+                                [&p],
+                                |r| r.get(0),
+                            )?;
+                            let new_failures = u32::try_from(prev_failures.max(0))
+                                .unwrap_or(1000)
+                                .saturating_add(1)
+                                .min(1000);
+                            let backoff_until = picket_api::time::saturating_add(
+                                now_done,
+                                super::schedule::backoff(new_failures),
+                            );
+                            let retry_at = pause.map_or(backoff_until, |u| backoff_until.max(u));
+                            tx.execute(
+                                "UPDATE feed_provider_state
+                                 SET sqs_failures = ?2, sqs_retry_at = ?3
+                                 WHERE provider_id = ?1",
+                                rusqlite::params![p, i64::from(new_failures), crate::util::ts(&retry_at)],
+                            )?;
+                        }
+                    }
+                } else if !keep_nudges {
+                    tx.execute(
+                        "UPDATE feed_provider_state SET nudged_at = NULL
+                         WHERE provider_id = ?1 AND nudged_at IS NOT NULL AND nudge_seq <= ?2",
+                        rusqlite::params![p, seen_nudge_seq],
+                    )?;
+                }
+                let (nudge_pending, nudged_during, retry_ts): (bool, bool, Option<String>) = tx.query_row(
+                    "SELECT nudged_at IS NOT NULL,
+                            nudged_at IS NOT NULL AND nudge_seq > ?2,
+                            sqs_retry_at
+                     FROM feed_provider_state WHERE provider_id = ?1",
+                    rusqlite::params![p, seen_nudge_seq],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?;
+                tx.commit()?;
+                Ok((
+                    nudge_pending,
+                    nudged_during,
+                    retry_ts.as_deref().and_then(crate::util::parse_ts),
+                ))
+            })
+            .await?
+    };
     // 4. The provider's next check: the trigger's own next time (cron, sqs backstop) from the
     // provider's current definition, so a trigger edited during the check isn't undone by the
-    // one it started under (feed-scheduling.md §5). Capture the schedule and trigger-commit
-    // generations under the same lock as `trigger_next`.
+    // one it started under. Capture the schedule and trigger-commit generations under the same
+    // lock as `trigger_next`.
     let super::ProviderChecked {
         trigger_next,
         trigger_edited,
@@ -1342,8 +1440,12 @@ async fn finish_feeds(
     } = state
         .feeds
         .provider_checked(&provider, now_done, &pdef.trigger, provider_gen);
-    if nudged_during {
-        // A nudge during the check: due again when it ends (feed-scheduling.md §7).
+    if let Some(retry_at) = sqs_retry_at {
+        state.feeds.retry_at(&provider, retry_at);
+    }
+    if nudged_during || (receives_sqs_messages && nudge_pending && left_out.is_empty()) {
+        // A nudge during the check, or retained SQS payloads after a failed check: schedule
+        // `Cause::Sqs` (holding any `sqs_retry_at` backoff set above).
         state.feeds.want_now(&provider, Cause::Sqs);
     } else if any_route_skipped {
         state

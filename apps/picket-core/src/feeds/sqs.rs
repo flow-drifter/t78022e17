@@ -51,12 +51,16 @@
 //!   whose receipt handle expired waiting for the message's fresh one they work as nudges. S3
 //!   event notifications can't target them (an AWS restriction), SNS FIFO topics and CI jobs can.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 
 use jiff::Timestamp;
+use picket_provider_sdk::download::sqs::{
+    SqsAttribute, SqsAttributeValue, SqsBodyError, SqsDelivery, SqsMessage, parse_document,
+};
 use picket_provider_sdk::json_match::{Comparison, Condition, JsonPath};
 use rusqlite::OptionalExtension;
 use serde::Serialize;
@@ -88,6 +92,12 @@ pub const MAX_DELETE_AGE: Duration = Duration::from_secs(15 * 60);
 pub const MAX_PENDING_DELETES: usize = 100;
 /// Entries per `DeleteMessageBatch` (SQS's limit).
 pub const DELETE_BATCH: usize = 10;
+/// Maximum pending SQS messages persisted per provider for modules opting into
+/// `DownloadModule::receives_sqs_messages()`.
+pub const MAX_PENDING_MESSAGES: usize = 64;
+/// Maximum total pending SQS payload bytes persisted per provider (holds a full 10 × 1 MiB batch
+/// losslessly while bounding SQLite on shared queues).
+pub const MAX_PENDING_BYTES: usize = 16 << 20;
 
 /// The running long-poll tasks, by queue.
 #[derive(Default)]
@@ -458,6 +468,7 @@ struct Subscriber {
     trigger: Trigger,
     creation_gen: Option<i64>,
     trigger_gen: i64,
+    receives_messages: bool,
     /// Its `match` (empty: every message); none when a condition can't be parsed (validation
     /// refuses that), which matches nothing.
     conditions: Option<Vec<Condition>>,
@@ -494,6 +505,7 @@ pub fn matches(conditions: &[Condition], doc: &Result<Value, &'static str>) -> b
 
 /// The queue's enabled subscribers as the runtime holds them now.
 fn subscribers(state: &SharedState, queue: &str) -> Vec<Subscriber> {
+    let reg = state.feeds.registry();
     state
         .feeds
         .with(|i| {
@@ -513,6 +525,7 @@ fn subscribers(state: &SharedState, queue: &str) -> Vec<Subscriber> {
                         trigger: d.trigger.clone(),
                         creation_gen: p.generations.route.creation_gen,
                         trigger_gen: p.generations.trigger,
+                        receives_messages: reg.receives_sqs_messages(&d.module),
                         conditions: conditions.iter().map(condition).collect::<Result<_, _>>().ok(),
                     })
                 })
@@ -526,13 +539,7 @@ fn subscribers(state: &SharedState, queue: &str) -> Vec<Subscriber> {
 /// A message body as the subscribers' conditions read it: its JSON, or an SNS notification's
 /// parsed `Message`; else why it can't be read.
 pub fn document(body: &str) -> Result<Value, &'static str> {
-    let v: Value = serde_json::from_str(body).map_err(|_| "the body isn't JSON")?;
-    if v.get("Type").and_then(Value::as_str) == Some("Notification")
-        && let Some(message) = v.get("Message").and_then(Value::as_str)
-    {
-        return serde_json::from_str(message).map_err(|_| "the SNS notification's Message isn't JSON");
-    }
-    Ok(v)
+    parse_document(body).map_err(SqsBodyError::as_str)
 }
 
 /// An error a reply carries, without anything the queue sent beyond its error type.
@@ -557,18 +564,66 @@ pub struct MessageIds {
     pub receipt: String,
 }
 
-/// A received message: its ids and its body, until it is matched.
-#[derive(Debug)]
+/// A received message: its ids, body, and attributes, until it is matched.
+///
+/// [`fmt::Debug`] omits `body` and attribute values.
 pub struct Received {
     pub ids: MessageIds,
     pub body: Option<String>,
+    pub sent_at: Option<Timestamp>,
+    pub message_group_id: Option<String>,
+    pub attributes: BTreeMap<String, SqsAttribute>,
 }
 
-/// A deduplicated new message with its parsed JSON body (or why it couldn't be read).
-#[derive(Debug)]
+impl fmt::Debug for Received {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Received")
+            .field("id", &self.ids.id)
+            .field("body_bytes", &self.body.as_deref().map_or(0, str::len))
+            .field("sent_at", &self.sent_at)
+            .field("message_group_id", &self.message_group_id)
+            .field("attributes", &self.attributes.len())
+            .finish()
+    }
+}
+
+/// A deduplicated new message with its raw payload, attributes, and parsed JSON document (or why
+/// it couldn't be read).
+///
+/// [`fmt::Debug`] omits `body` and attribute values.
 pub struct NewMessage {
     pub id: String,
+    pub body: String,
+    pub sent_at: Option<Timestamp>,
+    pub message_group_id: Option<String>,
+    pub attributes: BTreeMap<String, SqsAttribute>,
     pub doc: Result<Value, &'static str>,
+}
+
+impl fmt::Debug for NewMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NewMessage")
+            .field("id", &self.id)
+            .field("body_bytes", &self.body.len())
+            .field("sent_at", &self.sent_at)
+            .field("message_group_id", &self.message_group_id)
+            .field("attributes", &self.attributes.len())
+            .finish()
+    }
+}
+
+impl NewMessage {
+    /// Converts this received message into an SDK [`SqsMessage`] stamped with `received_at`.
+    pub fn into_sdk_message(self, received_at: Timestamp) -> SqsMessage {
+        SqsMessage {
+            id: self.id,
+            body: self.body,
+            sent_at: self.sent_at,
+            message_group_id: self.message_group_id,
+            received_at,
+            attributes: self.attributes,
+        }
+    }
 }
 
 /// Splits `messages` into messages not in `seen` (deduplicated within the batch too, each parsed
@@ -582,9 +637,14 @@ pub fn deduplicate_batch(
     let mut batch_seen: HashSet<String> = HashSet::new();
     for m in messages {
         if !seen.contains(&m.ids.id) && batch_seen.insert(m.ids.id.clone()) {
-            let doc = document(m.body.as_deref().unwrap_or_default());
+            let body = m.body.unwrap_or_default();
+            let doc = document(&body);
             fresh.push(NewMessage {
                 id: m.ids.id.clone(),
+                body,
+                sent_at: m.sent_at,
+                message_group_id: m.message_group_id,
+                attributes: m.attributes,
                 doc,
             });
         }
@@ -593,10 +653,15 @@ pub fn deduplicate_batch(
     (fresh, ids)
 }
 
-/// A new message as matched: whom it nudges (indexes into the subscribers), and why its body
-/// couldn't be read.
+/// A new message as matched: its payload fields, whom it nudges (indexes into the subscribers),
+/// and why its body couldn't be read.
+#[derive(Clone)]
 struct Matched {
     id: String,
+    body: String,
+    sent_at: Option<Timestamp>,
+    message_group_id: Option<String>,
+    attributes: BTreeMap<String, SqsAttribute>,
     nudges: Vec<usize>,
     unreadable: Option<&'static str>,
 }
@@ -985,7 +1050,7 @@ async fn record_nudges(
     // What the transaction needs of the event, owned.
     enum Step {
         Start,
-        Receive(Vec<(String, Vec<usize>, Option<&'static str>)>, Vec<Subscriber>),
+        Receive(Vec<Matched>, Vec<Subscriber>),
         ReceiveFailed(String),
         DeleteDone,
         DeleteFailed(String),
@@ -996,13 +1061,7 @@ async fn record_nudges(
         Event::Received {
             messages,
             subscribers,
-        } => Step::Receive(
-            messages
-                .iter()
-                .map(|m| (m.id.clone(), m.nudges.clone(), m.unreadable))
-                .collect(),
-            subscribers.to_vec(),
-        ),
+        } => Step::Receive(messages.to_vec(), subscribers.to_vec()),
         Event::ReceiveFailed(e) => Step::ReceiveFailed(e.to_string()),
         Event::DeleteDone => Step::DeleteDone,
         Event::DeleteFailed(e) => Step::DeleteFailed(e.to_string()),
@@ -1034,7 +1093,7 @@ async fn record_nudges(
                     if !messages.is_empty() && !subscribers_current(&tx, q, &subscribers)? {
                         return Ok(Err(Recorded::Stale));
                     }
-                    nudged = record_messages(&tx, &mut st, &mut recent, messages, &subscribers, &ts, &nudged_at)?;
+                    nudged = record_messages(&tx, q, &mut st, &mut recent, messages, &subscribers, &ts, &nudged_at)?;
                     None
                 }
                 Step::ReceiveFailed(e) => {
@@ -1096,53 +1155,294 @@ async fn record_nudges(
     }
 }
 
-/// Counts newly received messages in the queue's state and records the nudges of the subscribers
-/// they matched; returns those providers. The caller checked the subscribers are still current
-/// ([`subscribers_current`]).
+/// Counts newly received messages in the queue's state, persists matched payloads for opted-in
+/// subscribers, and records the nudges of the subscribers they matched; returns those providers.
+/// The caller checked the subscribers are still current ([`subscribers_current`]).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "atomic receive-recording transaction updating queue state, recent ids, payloads, and nudges"
+)]
 fn record_messages(
     tx: &rusqlite::Transaction<'_>,
+    queue_id: &str,
     st: &mut QueueState,
     recent: &mut VecDeque<String>,
-    messages: Vec<(String, Vec<usize>, Option<&'static str>)>,
+    messages: Vec<Matched>,
     subscribers: &[Subscriber],
     ts: &str,
     nudged_at: &str,
 ) -> anyhow::Result<Vec<String>> {
-    let mut last: HashMap<usize, String> = HashMap::new();
-    for (id, hits, unreadable) in messages {
+    let mut hits_by_sub: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (msg_idx, msg) in messages.iter().enumerate() {
         st.last_message_at = Some(ts.to_owned());
         st.received = st.received.saturating_add(1);
-        if hits.is_empty() {
+        if msg.nudges.is_empty() {
             st.unmatched = st.unmatched.saturating_add(1);
         } else {
             st.matched = st.matched.saturating_add(1);
         }
-        if let Some(why) = unreadable {
+        if let Some(why) = msg.unreadable {
             st.unreadable = st.unreadable.saturating_add(1);
             st.last_unreadable = Some(why.into());
         }
-        for i in hits {
-            last.insert(i, id.clone());
+        for &sub_idx in &msg.nudges {
+            hits_by_sub.entry(sub_idx).or_default().push(msg_idx);
         }
-        recent.push_back(id);
+        recent.push_back(msg.id.clone());
     }
     while recent.len() > RECENT_IDS {
         recent.pop_front();
     }
-    let mut nudged = Vec::with_capacity(last.len());
-    for (i, message) in last {
-        let p = &subscribers[i].provider;
+    let mut nudged = Vec::with_capacity(hits_by_sub.len());
+    for (sub_idx, msg_indices) in hits_by_sub {
+        let sub = &subscribers[sub_idx];
+        let p = &sub.provider;
         super::store::ensure_provider_state(tx, p)?;
-        // The nudge is durable before the batch is deleted (feed-scheduling.md §7).
-        tx.execute(
-            "UPDATE feed_provider_state SET nudged_at = ?2, due_cause = 'sqs',
-                 last_nudge_at = ?2, last_nudge_message = ?3
-             WHERE provider_id = ?1",
-            rusqlite::params![p, nudged_at, message],
-        )?;
+        let last_id = &messages[*msg_indices.last().unwrap_or(&0)].id;
+        if sub.receives_messages {
+            let (mut seq, mut overflow_seq): (i64, i64) = tx.query_row(
+                "SELECT nudge_seq, sqs_overflow_seq FROM feed_provider_state WHERE provider_id = ?1",
+                [p],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let (mut pending_count, mut pending_bytes): (usize, usize) = tx.query_row(
+                "SELECT count(*), coalesce(sum(byte_len), 0)
+                 FROM feed_provider_sqs_messages WHERE provider_id = ?1",
+                [p],
+                |r| {
+                    Ok((
+                        usize::try_from(r.get::<_, i64>(0)?.max(0)).unwrap_or(usize::MAX),
+                        usize::try_from(r.get::<_, i64>(1)?.max(0)).unwrap_or(usize::MAX),
+                    ))
+                },
+            )?;
+            for msg_idx in msg_indices {
+                let m = &messages[msg_idx];
+                let exists: bool = tx.query_row(
+                    "SELECT EXISTS(
+                        SELECT 1 FROM feed_provider_sqs_messages
+                        WHERE provider_id = ?1 AND queue_id = ?2 AND message_id = ?3
+                     )",
+                    rusqlite::params![p, queue_id, m.id],
+                    |r| r.get(0),
+                )?;
+                if exists {
+                    continue;
+                }
+                seq = seq.saturating_add(1);
+                let byte_len = m.attributes.iter().fold(m.body.len(), |acc, (k, v)| {
+                    acc.saturating_add(k.len()).saturating_add(v.byte_len())
+                });
+                if overflow_seq == 0
+                    && pending_count < MAX_PENDING_MESSAGES
+                    && pending_bytes.saturating_add(byte_len) <= MAX_PENDING_BYTES
+                {
+                    tx.execute(
+                        "INSERT INTO feed_provider_sqs_messages(
+                             provider_id, seq, queue_id, message_id, body, sent_at,
+                             message_group_id, received_at, byte_len
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        rusqlite::params![
+                            p,
+                            seq,
+                            queue_id,
+                            m.id,
+                            m.body,
+                            m.sent_at.as_ref().map(crate::util::ts),
+                            m.message_group_id,
+                            nudged_at,
+                            crate::util::sat_i64(byte_len),
+                        ],
+                    )?;
+                    for (name, attr) in &m.attributes {
+                        let (str_val, bin_val) = match &attr.value {
+                            SqsAttributeValue::String(s) => (Some(s.as_str()), None),
+                            SqsAttributeValue::Binary(b) => (None, Some(b.as_ref())),
+                        };
+                        tx.execute(
+                            "INSERT INTO feed_provider_sqs_message_attributes(
+                                 provider_id, message_seq, name, data_type, string_value, binary_value
+                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                            rusqlite::params![p, seq, name, attr.data_type, str_val, bin_val],
+                        )?;
+                    }
+                    pending_count = pending_count.saturating_add(1);
+                    pending_bytes = pending_bytes.saturating_add(byte_len);
+                } else {
+                    overflow_seq = seq;
+                }
+            }
+            // The nudge and payloads are durable before the batch is deleted.
+            tx.execute(
+                "UPDATE feed_provider_state
+                 SET nudged_at = ?2, due_cause = 'sqs', last_nudge_at = ?2,
+                     last_nudge_message = ?3, nudge_seq = ?4, sqs_overflow_seq = ?5
+                 WHERE provider_id = ?1",
+                rusqlite::params![p, nudged_at, last_id, seq, overflow_seq],
+            )?;
+        } else {
+            // The nudge is durable before the batch is deleted.
+            tx.execute(
+                "UPDATE feed_provider_state
+                 SET nudged_at = ?2, due_cause = 'sqs', last_nudge_at = ?2,
+                     last_nudge_message = ?3, nudge_seq = nudge_seq + 1
+                 WHERE provider_id = ?1",
+                rusqlite::params![p, nudged_at, last_id],
+            )?;
+        }
         nudged.push(p.clone());
     }
     Ok(nudged)
+}
+
+/// Loads all pending SQS messages up to `max_seq` for `provider_id`, returning `None` when neither
+/// pending messages nor an overflow marker exist at or before `max_seq`.
+pub fn load_pending_delivery(
+    c: &rusqlite::Connection,
+    provider_id: &str,
+    max_seq: i64,
+    overflow_seq: i64,
+) -> rusqlite::Result<Option<SqsDelivery>> {
+    let truncated = overflow_seq > 0 && overflow_seq <= max_seq;
+    let mut stmt = c.prepare(
+        "SELECT seq, message_id, body, sent_at, message_group_id, received_at
+         FROM feed_provider_sqs_messages
+         WHERE provider_id = ?1 AND seq <= ?2
+         ORDER BY seq ASC",
+    )?;
+    let mut rows: Vec<(i64, SqsMessage)> = stmt
+        .query_map(rusqlite::params![provider_id, max_seq], |r| {
+            let seq: i64 = r.get(0)?;
+            let id: String = r.get(1)?;
+            let body: String = r.get(2)?;
+            let sent_at = r
+                .get::<_, Option<String>>(3)?
+                .as_deref()
+                .and_then(crate::util::parse_ts);
+            let message_group_id: Option<String> = r.get(4)?;
+            let received_at = r
+                .get::<_, String>(5)
+                .ok()
+                .as_deref()
+                .and_then(crate::util::parse_ts)
+                .unwrap_or(Timestamp::UNIX_EPOCH);
+            Ok((
+                seq,
+                SqsMessage {
+                    id,
+                    body,
+                    sent_at,
+                    message_group_id,
+                    received_at,
+                    attributes: BTreeMap::new(),
+                },
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    if rows.is_empty() && !truncated {
+        return Ok(None);
+    }
+    if !rows.is_empty() {
+        let mut by_seq: HashMap<i64, usize> = HashMap::with_capacity(rows.len());
+        for (idx, (seq, _)) in rows.iter().enumerate() {
+            by_seq.insert(*seq, idx);
+        }
+        let mut attr_stmt = c.prepare(
+            "SELECT message_seq, name, data_type, string_value, binary_value
+             FROM feed_provider_sqs_message_attributes
+             WHERE provider_id = ?1 AND message_seq <= ?2
+             ORDER BY message_seq ASC, name ASC",
+        )?;
+        let mut attrs = attr_stmt.query(rusqlite::params![provider_id, max_seq])?;
+        while let Some(r) = attrs.next()? {
+            let seq: i64 = r.get(0)?;
+            let Some(&idx) = by_seq.get(&seq) else {
+                continue;
+            };
+            let name: String = r.get(1)?;
+            let data_type: String = r.get(2)?;
+            let str_val: Option<String> = r.get(3)?;
+            let bin_val: Option<Vec<u8>> = r.get(4)?;
+            let value = if let Some(s) = str_val {
+                SqsAttributeValue::String(s)
+            } else if let Some(b) = bin_val {
+                SqsAttributeValue::Binary(bytes::Bytes::from(b))
+            } else {
+                continue;
+            };
+            rows[idx]
+                .1
+                .attributes
+                .insert(name, SqsAttribute::typed(data_type, value));
+        }
+    }
+    Ok(Some(SqsDelivery {
+        messages: rows.into_iter().map(|(_, m)| m).collect(),
+        truncated,
+    }))
+}
+
+/// Consumes pending SQS messages up to `seen_seq` after a clean check completion, leaving any
+/// messages that arrived during the check (`seq > seen_seq`) intact.
+pub fn consume_pending(
+    tx: &rusqlite::Transaction<'_>,
+    provider_id: &str,
+    seen_seq: i64,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM feed_provider_sqs_message_attributes
+         WHERE provider_id = ?1 AND message_seq <= ?2",
+        rusqlite::params![provider_id, seen_seq],
+    )?;
+    tx.execute(
+        "DELETE FROM feed_provider_sqs_messages
+         WHERE provider_id = ?1 AND seq <= ?2",
+        rusqlite::params![provider_id, seen_seq],
+    )?;
+    tx.execute(
+        "UPDATE feed_provider_state
+         SET sqs_overflow_seq = CASE WHEN sqs_overflow_seq <= ?2 THEN 0 ELSE sqs_overflow_seq END,
+             nudged_at = CASE WHEN nudge_seq <= ?2 THEN NULL ELSE nudged_at END,
+             sqs_failures = 0,
+             sqs_retry_at = NULL
+         WHERE provider_id = ?1",
+        rusqlite::params![provider_id, seen_seq],
+    )?;
+    Ok(())
+}
+
+/// Purges all pending SQS messages and delivery retry state for `provider_id` (on provider
+/// deletion, source change, or trigger/queue retargeting).
+pub fn clear_provider_pending(tx: &rusqlite::Transaction<'_>, provider_id: &str) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM feed_provider_sqs_message_attributes WHERE provider_id = ?1",
+        [provider_id],
+    )?;
+    tx.execute(
+        "DELETE FROM feed_provider_sqs_messages WHERE provider_id = ?1",
+        [provider_id],
+    )?;
+    tx.execute(
+        "UPDATE feed_provider_state
+         SET nudged_at = NULL, sqs_overflow_seq = 0, sqs_failures = 0, sqs_retry_at = NULL
+         WHERE provider_id = ?1",
+        [provider_id],
+    )?;
+    Ok(())
+}
+
+/// Purges all pending SQS messages received from `queue_id` when that queue's URL changes.
+pub fn clear_queue_pending(tx: &rusqlite::Transaction<'_>, queue_id: &str) -> rusqlite::Result<()> {
+    let mut stmt =
+        tx.prepare("SELECT DISTINCT provider_id FROM feed_provider_sqs_messages WHERE queue_id = ?1")?;
+    let providers: Vec<String> = stmt
+        .query_map([queue_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    drop(stmt);
+    for p in providers {
+        clear_provider_pending(tx, &p)?;
+    }
+    Ok(())
 }
 
 /// Whether the stored enabled subscribers of `queue` are still exactly `subscribers`, each as it
@@ -1184,15 +1484,22 @@ async fn record_received(
     let (fresh, ids) = deduplicate_batch(messages, seen);
     let matched: Vec<Matched> = fresh
         .into_iter()
-        .map(|m| Matched {
-            id: m.id,
-            nudges: subscribers
+        .map(|m| {
+            let nudges = subscribers
                 .iter()
                 .enumerate()
                 .filter(|(_, s)| s.wants(&m.doc))
                 .map(|(i, _)| i)
-                .collect(),
-            unreadable: m.doc.err(),
+                .collect();
+            Matched {
+                id: m.id,
+                body: m.body,
+                sent_at: m.sent_at,
+                message_group_id: m.message_group_id,
+                attributes: m.attributes,
+                nudges,
+                unreadable: m.doc.err(),
+            }
         })
         .collect();
     if matched.is_empty() {
@@ -1481,6 +1788,7 @@ mod tests {
             trigger: Trigger::default(),
             creation_gen: None,
             trigger_gen: 0,
+            receives_messages: false,
             conditions: conditions.iter().map(condition).collect::<Result<_, _>>().ok(),
         }
     }
