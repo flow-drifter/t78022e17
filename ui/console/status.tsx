@@ -1,6 +1,6 @@
 import { required } from "../demo/required";
 import { timestamp, relativeTime } from "./time";
-import { useMemo, useState, type ReactNode } from "react";
+import { useEffect, useEffectEvent, useMemo, type ReactNode } from "react";
 import { Cpu, HardDrive, ListChecks, ScrollText, TriangleExclamationPoint } from "lucide-react";
 import type { Chart } from "../src/api/schema";
 import { formatBytes } from "../src/lib/format";
@@ -121,10 +121,10 @@ function BackgroundJobsStatusRow({
   const rows = buildQueueFacts(queueSummary);
   const summary: ReactNode = needsAttention ? (
     <State attention tone={queueSummary.tone === "critical" ? "red" : "amber"}>
-      {fmt(queueSummary.waitingNow)} waiting · Needs attention
+      {fmt(queueSummary.activeNow)} active · Needs attention
     </State>
   ) : (
-    `${fmt(queueSummary.waitingNow)} waiting`
+    `${fmt(queueSummary.activeNow)} active`
   );
 
   return (
@@ -227,20 +227,45 @@ function StorageStatusRow({
 export function SystemStatus({
   demo,
   data,
-  range: propRange,
+  range,
+  onRangeChange,
   go,
 }: Readonly<{
   demo: Session;
   data: Data;
-  range?: TimeSpan;
+  range: TimeSpan;
+  onRangeChange: (next: TimeSpan) => void;
   go?: Go;
 }>) {
-  const [defaultRange] = useState<TimeSpan>(() => preset(24));
-  const range = propRange ?? defaultRange;
   const { core, jobs, chart, queues, alertKinds } = useMemo(
     () => demo.systemStatus(range),
     [demo, range],
   );
+  const stepMs = Math.max(1, chart.step_s) * 1000;
+  const presetHours = range.hours;
+  const advanceWindow = useEffectEvent((hours: number, at: number) => {
+    onRangeChange(preset(hours, at));
+  });
+  useEffect(() => {
+    if (presetHours === undefined) return;
+    let timer: number | undefined;
+    const schedule = () => {
+      const now = Date.now();
+      const nextBoundary = (Math.floor(now / stepMs) + 1) * stepMs;
+      timer = window.setTimeout(() => {
+        const firedAt = Date.now();
+        if (firedAt < nextBoundary) {
+          schedule();
+          return;
+        }
+        advanceWindow(presetHours, firedAt);
+      }, Math.max(1, nextBoundary - now));
+    };
+    schedule();
+    return () => {
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [presetHours, range.to, stepMs]);
   const intervals = useMemo(
     () => chartIntervals(chart, range, { completedOnly: true, now: range.to }),
     [chart, range],

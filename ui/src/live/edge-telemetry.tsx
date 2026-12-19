@@ -502,12 +502,14 @@ export function LiveEdgeActivity({
 export function LiveEdgePerformance({
   edgeId,
   online,
+  lastSeen,
   hasReported,
   range,
   onRangeChange,
 }: Readonly<{
   edgeId: string;
   online: boolean;
+  lastSeen?: string | null;
   hasReported: boolean;
   range: TimeSpan;
   onRangeChange: (next: TimeSpan) => void;
@@ -524,9 +526,16 @@ export function LiveEdgePerformance({
     () => (chart ? chartIntervals(chart, range, { completedOnly: true, now: range.to }) : []),
     [chart, range],
   );
+  const lastSeenMs = useMemo(() => {
+    // Gate offline gateways only; online gateways stay within Core's 90 s offline threshold
+    // (below chart steps), avoiding false flickering gaps between heartbeats.
+    if (online || !lastSeen) return null;
+    const parsed = Date.parse(lastSeen);
+    return Number.isFinite(parsed) ? parsed : null;
+  }, [online, lastSeen]);
   const perf = useMemo(
-    () => (chart ? buildEdgePerformance(chart, edgeId, intervals, { tail }) : null),
-    [chart, edgeId, intervals, tail],
+    () => (chart ? buildEdgePerformance(chart, edgeId, intervals, { tail, lastSeenMs }) : null),
+    [chart, edgeId, intervals, tail, lastSeenMs],
   );
 
   if (!hasReported) {

@@ -20,8 +20,8 @@ import { relativeTime, timestamp } from "./time";
 import { rangeLabel, tickTime, type TimeSpan } from "./time-span";
 
 export const QUEUE_LANE_KEYS = [
-  { id: "Light lane (active)", colour: "blue", bar: "blue-fill" },
-  { id: "Heavy lane (waiting)", colour: "violet", bar: "violet" },
+  { id: "Light lane", colour: "blue", bar: "blue-fill" },
+  { id: "Heavy lane", colour: "violet", bar: "violet" },
 ] as const;
 
 export function StatusRow({
@@ -116,13 +116,13 @@ function buildQueueLanePoint(p: QueueDepthPoint, selected: readonly string[]): C
       p.total === null
         ? []
         : [
-            ["blue-fill", p.light ?? 0, "Light lane (active)"],
-            ["violet", p.heavy ?? 0, "Heavy lane (waiting)"],
+            ["blue-fill", p.light ?? 0, "Light lane"],
+            ["violet", p.heavy ?? 0, "Heavy lane"],
           ];
     return { time: p.time, end: p.end, total: p.total, parts };
   }
-  const showLight = selected.includes("Light lane (active)");
-  const showHeavy = selected.includes("Heavy lane (waiting)");
+  const showLight = selected.includes("Light lane");
+  const showHeavy = selected.includes("Heavy lane");
   const missing = (showLight && p.light === null) || (showHeavy && p.heavy === null);
   if (missing) {
     return { time: p.time, end: p.end, total: null, parts: [] };
@@ -130,8 +130,8 @@ function buildQueueLanePoint(p: QueueDepthPoint, selected: readonly string[]): C
   const lightVal = showLight ? (p.light ?? 0) : 0;
   const heavyVal = showHeavy ? (p.heavy ?? 0) : 0;
   const parts: ChartPart[] = [];
-  if (showLight) parts.push(["blue-fill", lightVal, "Light lane (active)"]);
-  if (showHeavy) parts.push(["violet", heavyVal, "Heavy lane (waiting)"]);
+  if (showLight) parts.push(["blue-fill", lightVal, "Light lane"]);
+  if (showHeavy) parts.push(["violet", heavyVal, "Heavy lane"]);
   return { time: p.time, end: p.end, total: lightVal + heavyVal, parts };
 }
 
@@ -164,7 +164,7 @@ export function QueueDepthHistory({
     <>
       <div className="section-title">
         <strong>
-          {headingPrefix} · {fmt(Math.max(...complete))} active/waiting
+          {headingPrefix} · {fmt(Math.max(...complete))} active
         </strong>
         <small>{rangeLabel(range)}</small>
       </div>
@@ -188,9 +188,9 @@ export function QueueDepthHistory({
         </p>
       )}
       <ChartBars
-        empty="No queued jobs"
-        summary={`Core queue depth (${rangeLabel(range)})`}
-        unit="Queue depth"
+        empty="No active jobs"
+        summary={`Core active jobs (${rangeLabel(range)})`}
+        unit="Active jobs"
         points={points}
       />
       <div className="ticks">

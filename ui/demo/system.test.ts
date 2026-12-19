@@ -68,9 +68,14 @@ describe("the demo Queues endpoints", () => {
         expect(detail.body).toMatchObject({ ...row, dropped: { window_s: seconds } });
       }
     }
-    const jobs = get("/jobs", "24h").body as { heavy_running: string };
-    const { heavy } = get("/queues/heavy", "24h").body as { heavy: { running: { kind: string; target: string } } };
+    const jobs = get("/jobs", "24h").body as { light_depth: number; heavy_depth: number; heavy_running: string };
+    const { heavy } = get("/queues/heavy", "24h").body as { heavy: { running: { kind: string; target: string }; waiting_total: number } };
+    const lightRow = get("/queues/light", "24h").body as { ready: number; delayed: number; in_flight: number };
+    const heavyRow = get("/queues/heavy", "24h").body as { ready: number; delayed: number; in_flight: number };
     expect(jobs.heavy_running).toBe(`${heavy.running.kind}:${heavy.running.target}`);
+    expect(jobs.light_depth).toBe(lightRow.ready + lightRow.delayed + lightRow.in_flight);
+    expect(jobs.heavy_depth).toBe(heavyRow.ready + heavyRow.delayed);
+    expect(heavy.waiting_total).toBe(jobs.heavy_depth);
     expect(get(`/queues/${heavy.running.kind}`, "24h").body).toMatchObject({ heavy });
     expect(get("/queues").body).toEqual(get("/queues", "24h").body);
     expect(get("/queues/lookup").body).toMatchObject({ heavy: null, retries: 0, wait_ms: null, dropped: { window_s: 86400 } });
@@ -126,5 +131,46 @@ describe("the demo Queues endpoints", () => {
         expect.objectContaining({ series: "core_rss", kind: "limit" }),
       ]),
     );
+  });
+
+  it("emits null for incomplete trailing offline edge buckets and admits exact end boundaries across cache, latency and resource metrics", () => {
+    const now = Date.parse("2026-12-19T10:00:00Z");
+    const state = seed({ ...wave5, ...core }, now);
+    const cabin = state.edges.find((e) => e.def.id === "e-cabin")!;
+    const from = "2026-12-18T10:00:00.000Z";
+    const to = "2026-12-19T10:00:00.000Z";
+    const bucket0830 = Date.parse("2026-12-19T08:30:00Z") / 1000;
+    const bucket0845 = Date.parse("2026-12-19T08:45:00Z") / 1000;
+    const bucket0900 = Date.parse("2026-12-19T09:00:00Z") / 1000;
+    const seriesNames = "cache_hits,cache_misses,latency_us.p50,host_cpu_busy_ratio,rss";
+
+    const readAt = (lastSeenIso: string) => {
+      cabin.lastSeen = Date.parse(lastSeenIso);
+      const res = handle(
+        state,
+        "GET",
+        "/metrics",
+        new URLSearchParams({ edge: "e-cabin", from, to, series: seriesNames }),
+        undefined,
+        now,
+      );
+      expect(res.status).toBe(200);
+      return (res.body as { series: { name: string; points: [number, number | null][] }[] }).series;
+    };
+
+    // Last seen at 08:48: 08:30-08:45 is complete, 08:45-09:00 is partial (null).
+    for (const line of readAt("2026-12-19T08:48:00Z")) {
+      const byTs = new Map(line.points);
+      expect(byTs.get(bucket0830), `${line.name} 08:30`).not.toBeNull();
+      expect(byTs.get(bucket0845), `${line.name} 08:45`).toBeNull();
+      expect(byTs.get(bucket0900), `${line.name} 09:00`).toBeNull();
+    }
+
+    // Last seen at exact end boundary 09:00: 08:45-09:00 is complete, 09:00-09:15 is null.
+    for (const line of readAt("2026-12-19T09:00:00Z")) {
+      const byTs = new Map(line.points);
+      expect(byTs.get(bucket0845), `${line.name} 08:45 exact`).not.toBeNull();
+      expect(byTs.get(bucket0900), `${line.name} 09:00 exact`).toBeNull();
+    }
   });
 });

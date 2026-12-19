@@ -590,6 +590,7 @@ function WorkspacePageContent({
   following,
   setFollow,
   setZoom,
+  advancePeriod,
   rowRoute,
   selectRow,
   navigate,
@@ -609,6 +610,7 @@ function WorkspacePageContent({
   following: boolean;
   setFollow: (next: boolean) => void;
   setZoom: (next?: TimeSpan) => void;
+  advancePeriod: (next: TimeSpan) => void;
   rowRoute: (nextId: string) => Route;
   selectRow: (nextId: string) => void;
   navigate: (next: Route, replace?: boolean) => void;
@@ -632,7 +634,7 @@ function WorkspacePageContent({
     case "ids":
       return <IdsIntegration id={id} {...ctx} />;
     case "health":
-      return <SystemStatus demo={demo} data={data} range={range} go={go} />;
+      return <SystemStatus demo={demo} data={data} range={range} onRangeChange={advancePeriod} go={go} />;
     case "overview":
       return <Overview data={data} range={range} go={go} />;
     default:
@@ -813,6 +815,9 @@ function App() {
     setWindow({ period: next });
     if (routeRef.current.listPage) navigate({ ...routeRef.current, listPage: undefined }, true);
   };
+  const advancePeriod = (next: TimeSpan) => {
+    setWindow({ period: next });
+  };
   const currentPath = pathOf(route, period, zoom);
   // A cancelled traversal must return to the existing entry. Pushing a new
   // one here would discard every entry ahead of the attempted destination.
@@ -882,10 +887,13 @@ function App() {
     if (pendingRoot && next.page !== "ca" && !confirmLeavingRoot()) return;
     if (freshSearch) startSearch((n) => n + 1);
     if (page !== next.page && (!inManagement || !isManagement(next.page))) setManageMode(undefined);
-    const target = queryWindow(next);
+    let target = queryWindow(next);
     if (target.period !== period) {
       setWindow(target);
       say("Showing the last 72 hours to include this query.");
+    } else if (next.page === "health" && page !== "health" && period.hours !== undefined && !zoom) {
+      target = { period: preset(period.hours, Date.now()) };
+      setWindow(target);
     }
     routeRef.current = next;
     setRoute(next);
@@ -1207,6 +1215,7 @@ function App() {
         following={following}
         setFollow={setFollow}
         setZoom={setZoom}
+        advancePeriod={advancePeriod}
         rowRoute={rowRoute}
         selectRow={selectRow}
         navigate={navigate}

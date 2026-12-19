@@ -493,13 +493,20 @@ impl HeavyLane {
         self.inner.queue.lock().map(|q| q.len()).unwrap_or(0)
     }
 
+    /// Jobs queued or currently running. Reads both under `queue -> stats`, the order
+    /// [`Self::pick`] and [`Self::requeue`] change them in, so a running job is counted once and
+    /// never double-counted or lost between steps.
+    pub fn active_depth(&self) -> usize {
+        let q = self.inner.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let s = self.inner.stats.lock().unwrap_or_else(PoisonError::into_inner);
+        q.len().saturating_add(usize::from(s.running.is_some()))
+    }
+
     /// True when no job is queued or running. Reads both under `queue -> stats`, the order
     /// [`Self::pick`] and [`Self::requeue`] change them in, so a job between steps (queued again,
     /// no longer running) never reads as idle.
     pub fn idle(&self) -> bool {
-        let q = self.inner.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        let s = self.inner.stats.lock().unwrap_or_else(PoisonError::into_inner);
-        q.is_empty() && s.running.is_none()
+        self.active_depth() == 0
     }
 
     pub fn stats(&self) -> HeavyStats {
@@ -2264,6 +2271,7 @@ mod tests {
         );
         let s3 = sched.snapshot();
         assert_eq!(s3.heavy_depth, 1);
+        assert_eq!(sched.heavy.active_depth(), 1);
         assert!(s3.seq > s2.seq);
 
         // Coalescing replaces the queued entry without changing any JobsView field.
@@ -2287,6 +2295,7 @@ mod tests {
         let s_running = sched.snapshot();
         assert_eq!(s_running.epoch, s0.epoch);
         assert_eq!(s_running.heavy_depth, 0);
+        assert_eq!(sched.heavy.active_depth(), 1);
         assert_eq!(s_running.heavy_running.as_deref(), Some("bundle_build:b1"));
         assert_eq!(s_running.heavy_completed, 0);
         assert_eq!(
@@ -2312,6 +2321,7 @@ mod tests {
         let s_done = sched.snapshot();
         assert_eq!(s_done.heavy_completed, 1);
         assert_eq!(s_done.heavy_running, None);
+        assert_eq!(sched.heavy.active_depth(), 0);
         assert_eq!(
             s_done.seq,
             s_running.seq + 1,
@@ -2932,5 +2942,38 @@ mod tests {
         assert_eq!(snap.light_depth, 1);
         hold.notify_one();
         h.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn heavy_active_depth_counts_running_and_queued_jobs() {
+        let lane = HeavyLane::new(100, Duration::from_secs(600));
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let s = started.clone();
+        let r = release.clone();
+        lane.submit_fn("feed_ingest", "a", Priority::P1, move || async move {
+            s.notify_one();
+            r.notified().await;
+            Ok(())
+        });
+        assert_eq!(lane.depth(), 1);
+        assert_eq!(lane.active_depth(), 1);
+
+        let stop = CancellationToken::new();
+        let worker = tokio::spawn(lane.clone().run(stop.clone()));
+        started.notified().await;
+        assert_eq!(lane.depth(), 0);
+        assert_eq!(lane.active_depth(), 1);
+
+        lane.submit_fn("feed_ingest", "b", Priority::P1, || async { Ok(()) });
+        assert_eq!(lane.depth(), 1);
+        assert_eq!(lane.active_depth(), 2);
+
+        release.notify_one();
+        wait_idle(&lane).await;
+        assert_eq!(lane.depth(), 0);
+        assert_eq!(lane.active_depth(), 0);
+        stop.cancel();
+        worker.await.unwrap();
     }
 }

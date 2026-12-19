@@ -149,6 +149,18 @@ describe("metricsRangeParams and chartIntervals", () => {
     expect(res.points).toHaveLength(2);
     expect(res.points[1]?.cpu.parts[0]).toEqual(["mint", 5, "Picket Core"]);
     expect(res.diskFreeBytes).toBe(80);
+
+    // When rendering crosses a step boundary while holding a previous chart response
+    // (keepPreviousData), chartIntervals caps at chart.range.to so the old in-progress tail
+    // does not appear as a false stale gap.
+    const crossBoundary = chartIntervals(partialChart, undefined, {
+      completedOnly: true,
+      now: (step2 + 300) * 1000 + 20_000,
+    });
+    expect(crossBoundary).toEqual([
+      { time: step0 * 1000, end: step1 * 1000 },
+      { time: step1 * 1000, end: step2 * 1000 },
+    ]);
   });
 });
 
@@ -360,6 +372,90 @@ describe("CPU, memory, disk normalisation and breakdown rules", () => {
 
     const p99 = buildEdgePerformance(chart, "e-home", intervals, { tail: true });
     expect(p99.lastLatency).toEqual({ time: t0 * 1000, ms: 18.5 });
+  });
+
+  it("admits only complete intervals up to lastSeenMs for cache, latency and resource metrics, honoring exact end boundaries and gaps", () => {
+    const b0 = Date.parse("2026-12-19T08:15:00Z");
+    const b1 = Date.parse("2026-12-19T08:30:00Z");
+    const b2 = Date.parse("2026-12-19T08:45:00Z");
+    const b3 = Date.parse("2026-12-19T09:00:00Z");
+    const b4 = Date.parse("2026-12-19T09:15:00Z");
+    const intervals = [
+      { time: b0, end: b1 },
+      { time: b1, end: b2 },
+      { time: b2, end: b3 },
+      { time: b3, end: b4 },
+    ];
+    const [s0, s1, s2, s3] = [b0 / 1000, b1 / 1000, b2 / 1000, b3 / 1000];
+    // Gateway had an interior gap at b1 (08:30-08:45) and reported partial data in b2 (08:45-09:00).
+    const chart = makeChart(900, [
+      { name: "cache_hits", labels: {}, edge: "e-cabin", points: [[s0, 80], [s1, null], [s2, 10], [s3, null]] },
+      { name: "cache_misses", labels: {}, edge: "e-cabin", points: [[s0, 20], [s1, null], [s2, 90], [s3, null]] },
+      { name: "latency_us.p50", labels: {}, edge: "e-cabin", points: [[s0, 1500], [s1, null], [s2, 9500], [s3, null]] },
+      { name: "host_cpu_busy_ratio", labels: {}, edge: "e-cabin", points: [[s0, 0.25], [s1, null], [s2, 0.6], [s3, null]] },
+      { name: "host_cpu_count", labels: {}, edge: "e-cabin", points: [[s0, 4], [s1, null], [s2, 4], [s3, null]] },
+      { name: "cpu_ms.edge", labels: {}, edge: "e-cabin", points: [[s0, 180_000], [s1, null], [s2, 36_000], [s3, null]] },
+      { name: "cpu_ms.helper", labels: {}, edge: "e-cabin", points: [[s0, 36_000], [s1, null], [s2, 18_000], [s3, null]] },
+      { name: "host_mem_size", labels: {}, edge: "e-cabin", points: [[s0, 2048 * MIB], [s1, null], [s2, 2048 * MIB], [s3, null]] },
+      { name: "mem_available", labels: {}, edge: "e-cabin", points: [[s0, 1048 * MIB], [s1, null], [s2, 548 * MIB], [s3, null]] },
+      { name: "rss", labels: {}, edge: "e-cabin", points: [[s0, 200 * MIB], [s1, null], [s2, 300 * MIB], [s3, null]] },
+      { name: "cgroup_mem.helper_rss", labels: {}, edge: "e-cabin", points: [[s0, 20 * MIB], [s1, null], [s2, 30 * MIB], [s3, null]] },
+    ]);
+
+    // Last seen at 08:48 -> 08:45-09:00 is partial and must stay a gap across every metric.
+    const partial = buildEdgePerformance(chart, "e-cabin", intervals, {
+      lastSeenMs: Date.parse("2026-12-19T08:48:00Z"),
+    });
+    expect(partial.points[0]?.hitRate).toBe(80);
+    expect(partial.points[0]?.latencyMs).toBe(1.5);
+    expect(partial.points[0]?.cpu.total).toBe(25);
+    expect(partial.points[0]?.memory.total).toBe(1000);
+    // Genuine interior gap preserved.
+    expect(partial.points[1]?.hits).toBeNull();
+    expect(partial.points[1]?.cpu.total).toBeNull();
+    // Incomplete 08:45-09:00 bucket rejected across cache, latency and resources.
+    expect(partial.points[2]).toMatchObject({
+      hits: null,
+      misses: null,
+      hitRate: null,
+      noLookups: false,
+      latencyMs: null,
+      cpu: { total: null, parts: [] },
+      memory: { total: null, parts: [] },
+    });
+    expect(partial.overallHitRate).toBe(80);
+    expect(partial.lastLatency).toEqual({ time: b0, ms: 1.5 });
+    expect(partial.hostMemAvailableBytes).toBe(1048 * MIB);
+    expect(partial.edgeRssBytes).toBe(200 * MIB);
+
+    // Exact end boundary 09:00 -> 08:45-09:00 is complete and admitted; 09:00-09:15 stays a gap.
+    const exact = buildEdgePerformance(chart, "e-cabin", intervals, {
+      lastSeenMs: Date.parse("2026-12-19T09:00:00Z"),
+    });
+    expect(exact.points[1]?.hits).toBeNull();
+    expect(exact.points[2]?.hitRate).toBe(10);
+    expect(exact.points[2]?.latencyMs).toBe(9.5);
+    expect(exact.points[2]?.cpu.total).toBe(60);
+    expect(exact.points[2]?.memory.total).toBe(1500);
+    expect(exact.points[3]?.hits).toBeNull();
+    expect(exact.points[3]?.cpu.total).toBeNull();
+    expect(exact.overallHitRate).toBe(45);
+    expect(exact.lastLatency).toEqual({ time: b2, ms: 9.5 });
+    expect(exact.hostMemAvailableBytes).toBe(548 * MIB);
+    expect(exact.edgeRssBytes).toBe(300 * MIB);
+  });
+
+  it("treats negative cache counters as missing samples rather than zero-lookup readings", () => {
+    const t0 = 1_700_000_000;
+    const intervals = [{ time: t0 * 1000, end: (t0 + 60) * 1000 }];
+    const chart = makeChart(60, [
+      { name: "cache_hits", labels: {}, edge: "e-home", points: [[t0, -1]] },
+      { name: "cache_misses", labels: {}, edge: "e-home", points: [[t0, 5]] },
+    ]);
+    const perf = buildEdgePerformance(chart, "e-home", intervals);
+    expect(perf.hasCacheReadings).toBe(false);
+    expect(perf.totalLookups).toBe(0);
+    expect(perf.points[0]).toMatchObject({ hits: null, misses: null, hitRate: null, noLookups: false });
   });
 
   it("maps Overview DNS totals without fractional rounding drift, ignores in-progress tail steps, and preserves gaps", () => {

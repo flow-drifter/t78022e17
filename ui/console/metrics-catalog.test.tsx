@@ -147,7 +147,7 @@ describe("Core MetricSeries catalog and console telemetry rendering", () => {
     const demo = session();
     const data = demo.read();
 
-    const statusRender = render(<SystemStatus demo={demo} data={data} />);
+    const statusRender = render(<SystemStatus demo={demo} data={data} range={preset(24)} onRangeChange={() => {}} />);
     expect(screen.getByText("Background jobs")).toBeInTheDocument();
     expect(screen.getByText("Storage")).toBeInTheDocument();
     expect(screen.getByText("CPU")).toBeInTheDocument();

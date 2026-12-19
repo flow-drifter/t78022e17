@@ -305,5 +305,47 @@ describe("safety checks, DNS group validation, connections, presets, and deliver
     );
     expect(stale.gap).toBe("Stale data");
     expect(stale.lost).toBeNull();
+
+    // Crossing a 15-minute boundary at render time must judge completeness against the request
+    // cutoff (`chart.range.to`) without raising a false stale warning, while preserving genuine gaps.
+    const step15 = 900;
+    const cutoffBeforeBoundary = Date.parse("2026-12-19T08:59:50Z");
+    const renderAfterBoundary = Date.parse("2026-12-19T09:00:10Z");
+    const end0845 = Date.parse("2026-12-19T08:45:00Z");
+    const dayTimes = Array.from({ length: 96 }, (_, i) => (end0845 - 86_400_000) / 1000 + i * step15);
+    const crossBoundary = delivery(
+      {
+        step_s: step15,
+        range: {
+          from: new Date(cutoffBeforeBoundary - 86_400_000).toISOString(),
+          to: new Date(cutoffBeforeBoundary).toISOString(),
+        },
+        series: [
+          { name: "log_dropped", edge: null, labels: {}, points: dayTimes.map((t) => [t, 0] as [number, number]) },
+          { name: "logs.dropped", edge: "e-home", labels: {}, points: dayTimes.map((t) => [t, 0] as [number, number]) },
+        ],
+      },
+      renderAfterBoundary,
+    );
+    expect(crossBoundary.gap).toBeUndefined();
+    expect(crossBoundary.lost).toBe(0);
+
+    // Genuine gap before the request cutoff (missing 08:30-08:45) is still flagged as Stale data.
+    const genuineStale = delivery(
+      {
+        step_s: step15,
+        range: {
+          from: new Date(cutoffBeforeBoundary - 86_400_000).toISOString(),
+          to: new Date(cutoffBeforeBoundary).toISOString(),
+        },
+        series: [
+          { name: "log_dropped", edge: null, labels: {}, points: dayTimes.slice(0, -1).map((t) => [t, 0] as [number, number]) },
+          { name: "logs.dropped", edge: "e-home", labels: {}, points: dayTimes.slice(0, -1).map((t) => [t, 0] as [number, number]) },
+        ],
+      },
+      renderAfterBoundary,
+    );
+    expect(genuineStale.gap).toBe("Stale data");
+    expect(genuineStale.lost).toBeNull();
   });
 });

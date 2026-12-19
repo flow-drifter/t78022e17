@@ -212,11 +212,11 @@ function LiveBackgroundJobsRow({
   } else if (needsAttention) {
     summary = (
       <State attention tone={queueSummary.tone === "critical" ? "red" : "amber"}>
-        {fmt(queueSummary.waitingNow)} waiting · Needs attention
+        {fmt(queueSummary.activeNow)} active · Needs attention
       </State>
     );
   } else {
-    summary = `${fmt(queueSummary.waitingNow)} waiting`;
+    summary = `${fmt(queueSummary.activeNow)} active`;
   }
 
   return (

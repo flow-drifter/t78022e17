@@ -391,7 +391,7 @@ function metrics(s: DemoState, q: URLSearchParams, range: ResolvedRange) {
     const scale = name.includes("block") ? 12 : name.includes("allow") ? 60 : name.includes("ms") || name.includes("p9") || name.includes("p5") ? 20 : 6;
     const points: [number, number | null][] = Array.from({ length: n }, (_, i) => {
       const ts = start + i * step;
-      if (offlineCutoff !== null && ts * 1000 > offlineCutoff) return [ts, null];
+      if (offlineCutoff !== null && (ts + step) * 1000 > offlineCutoff) return [ts, null];
       const day = Math.sin(((ts % 86_400) / 86_400) * Math.PI * 2 - 1.2);
       const wobble = Math.sin(i * 1.7 + k * 2.1) * 0.25 + Math.sin(i * 0.31 + k) * 0.2;
       return [ts, Math.max(0, Math.round(scale * (0.75 + 0.5 * day + wobble) * 10) / 10)];

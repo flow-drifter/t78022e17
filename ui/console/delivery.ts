@@ -24,22 +24,24 @@ function deliveryGap(
 // another gateway reported a zero. Keep this module free of Vite-only imports so `verify.mjs`
 // can import it directly under Node.
 export function delivery(
-  chart: Pick<Chart, "step_s" | "series">,
+  chart: Pick<Chart, "step_s" | "series"> & { range?: Partial<Chart["range"]> },
   now: number,
   intervals?: readonly { time: number; end: number }[],
 ) {
   const step = Math.max(1, chart.step_s) * 1000;
+  const chartTo = chart.range?.to ? Date.parse(chart.range.to) : Number.NaN;
+  const cutoff = Number.isFinite(chartTo) ? Math.min(now, chartTo) : now;
+  const expectedEnd = Math.floor(cutoff / step) * step;
   let slots: readonly { time: number; end: number }[];
   if (intervals !== undefined) {
     slots = intervals;
   } else {
-    const end = Math.floor(now / step) * step;
     slots = Array.from({ length: Math.max(1, Math.round(86_400_000 / step)) }, (_, i) => {
-      const time = end - 86_400_000 + i * step;
+      const time = expectedEnd - 86_400_000 + i * step;
       return { time, end: time + step };
     });
   }
-  const end = slots.at(-1)?.end ?? Math.floor(now / step) * step;
+  const end = slots.at(-1)?.end ?? expectedEnd;
   const times = slots.map((slot) => slot.time);
   const metrics = new Set(["log_dropped", "logs.dropped"]);
   const lines = chart.series

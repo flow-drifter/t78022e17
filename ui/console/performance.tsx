@@ -21,8 +21,14 @@ export function EdgePerformance({
     [chart, range],
   );
   const perf = useMemo(
-    () => buildEdgePerformance(chart, edge.id, intervals, { tail }),
-    [chart, edge.id, intervals, tail],
+    () =>
+      buildEdgePerformance(chart, edge.id, intervals, {
+        tail,
+        // Gate offline gateways only; online gateways stay within Core's 90 s offline threshold
+        // (below chart steps), avoiding false flickering gaps between heartbeats.
+        lastSeenMs: edge.online ? null : edge.lastSeen,
+      }),
+    [chart, edge.id, edge.lastSeen, edge.online, intervals, tail],
   );
   return (
     <EdgePerformanceView
