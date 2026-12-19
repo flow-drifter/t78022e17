@@ -550,11 +550,12 @@ describe("live provider check and bundle build status reporting (#1092)", () => 
     expect(screen.getByText("Bundle build queued")).toBeInTheDocument();
     expect(screen.getByText("Queued")).toBeInTheDocument();
 
-    // An earlier build ends while our requested build is still waiting (`building: true`, attempt not settled).
+    // An earlier build ends and bumps attempt while Core keeps `building: true` for our queued follow-up.
     act(() => socket().emit(jobFrame("bundle_build", "block-common", "start")));
     await waitFor(() => {
       expect(screen.getByRole("status", { name: "Bundle build status" })).toHaveTextContent("Build in progress");
     });
+    detail = { ...detail, building: true, attempt: 5 };
     act(() => socket().emit(jobFrame("bundle_build", "block-common", "end", { ms: 1200 })));
     await waitFor(() => {
       expect(screen.getByRole("status", { name: "Bundle build status" })).toHaveTextContent("Build queued");
@@ -570,7 +571,7 @@ describe("live provider check and bundle build status reporting (#1092)", () => 
       ...detail,
       building: false,
       status: "ok",
-      attempt: 5,
+      attempt: 6,
       head: "bbbb999988887777",
       built_at: "2026-12-19T15:20:00Z",
       stats: { duration_ms: 1500 },
@@ -585,7 +586,7 @@ describe("live provider check and bundle build status reporting (#1092)", () => 
     expect(await screen.findByText("bbbb999988887777")).toBeInTheDocument();
 
     // A later unrelated build failing does not overwrite how our requested build ended.
-    detail = { ...detail, building: false, status: "failed", attempt: 6, error: "disk full" };
+    detail = { ...detail, building: false, status: "failed", attempt: 7, error: "disk full" };
     act(() => socket().emit(jobFrame("bundle_build", "block-common", "end", { outcome: "failed", ms: 400 })));
     await waitFor(() => {
       expect(screen.getByText("Last build error")).toBeInTheDocument();
