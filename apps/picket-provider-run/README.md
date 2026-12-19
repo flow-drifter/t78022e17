@@ -61,7 +61,7 @@ CI (`packages.yml`) builds the default image and keeps it as a workflow artifact
 
 | Command | What it does |
 |---|---|
-| `check --module <id> --config cfg.json [--stage-dir <dir>]` | One download check. Prints the route, each file's outcome and version, and a changed file's staged path (left in `--stage-dir`, default the temporary directory), size and line count. Fails when a file's check failed. For a module that lists its files (`github`, `misp`), a config without `files` prints the files the provider lists instead, to choose from. |
+| `check --module <id> --config cfg.json [--stage-dir <dir>]` | One download check. Prints the route, each file's outcome and version, and a changed file's staged path (left in `--stage-dir`, default the temporary directory), size and line count. Fails when a file's check failed. For a module that lists its files (`github`, `emerging_threats`, `misp`), a config without `files` prints the files the provider lists instead, to choose from. |
 | `collect --module <id> --config cfg.json --db x.sqlite [--every 1h]` | A check now, then one each `--every` after each check started (`90s`, `30m`, `1h`, `1d`; a server's cooldown or rate limit waits longer), and the provider's maintenance tasks as they fall due in between. Without `--every`, one check, then the tasks due once it is done. Records every line in the database; prints each run. |
 | `import --db x.sqlite --file <name> --format <fmt> [--first-seen <date>] <path>` | Loads an existing list into the database. |
 | `export --db x.sqlite --file <name> [--since <date>] [--until <date>] [--seen-since <date>]` | Writes a file Picket's feed import takes, to standard output. |

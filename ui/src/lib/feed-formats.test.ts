@@ -21,6 +21,7 @@ describe("feed formats", () => {
   it("offers a module's feeds only the formats it writes, and every format while the module is not known", () => {
     expect(moduleFormats(module("alphamountain_threat_1000"))).toEqual(["plain"]);
     expect(moduleFormats(module("emerging_threats"))).toEqual(["plain", "suricata"]);
+    expect(moduleFormats(module("misp"))).toEqual(["plain"]);
     expect(moduleFormats(module("github"))).toEqual([...FEED_FORMATS]);
     expect(moduleFormats(undefined)).toEqual([...FEED_FORMATS]);
     // A core that does not say (older): every format, and core checks the save.
@@ -32,6 +33,7 @@ describe("feed formats", () => {
   it("starts a file's feed from the module's default feed, else adblock", () => {
     expect(defaultFeed(module("alphamountain_threat_1000"))).toEqual({ format: "plain" });
     expect(defaultFeed(module("emerging_threats"))).toEqual({ format: "suricata" });
+    expect(defaultFeed(module("misp"))).toEqual({ format: "plain" });
     expect(defaultFeed(module("github"))).toEqual({ format: "adblock" });
     expect(defaultFeed(undefined)).toEqual({ format: "adblock" });
     expect(defaultFeed({ id: "old", default_feed: null })).toEqual({ format: "adblock" });

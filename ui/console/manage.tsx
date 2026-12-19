@@ -406,6 +406,14 @@ function validateProviderSave(values: Values, draft: Values) {
     validateAlphaMountain(draft);
     return;
   }
+  if (draft.source === "MISP") {
+    validateHttpsUrl(
+      String(draft.mispUrl),
+      "Enter an HTTPS MISP server URL without credentials, query or fragment.",
+      true,
+    );
+    return;
+  }
   if (!/^[^/\s]+\/[^/\s]+$/.test(String(draft.repo))) {
     throw new Error("Enter a GitHub repository as owner/repository.");
   }

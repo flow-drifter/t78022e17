@@ -183,8 +183,8 @@ export type Activity = {
 export type AddFile = {
     /**
      * Feed settings. A setting left out takes the module's default (`download-modules`
-     * `default_feed`: `plain` for `alphamountain_threat_1000`, `suricata` for `emerging_threats`,
-     * else `adblock`).
+     * `default_feed`: `plain` for `alphamountain_threat_1000` and `misp`, `suricata` for
+     * `emerging_threats`, else `adblock`).
      */
     feed?: unknown;
     file: string;
@@ -3984,7 +3984,7 @@ export type FeedProviderDef = {
     files?: Array<FileSelect>;
     id?: string;
     /**
-     * The download module (`github`, `http`, `emerging_threats`, `alphamountain_threat_1000`).
+     * The download module (`github`, `http`, `emerging_threats`, `alphamountain_threat_1000`, `misp`).
      */
     module?: string;
     name?: string;
@@ -6297,8 +6297,8 @@ export type ModuleInfo = {
     config_schema: unknown;
     /**
      * The settings a file's feed takes by default (a new provider's one file, Add as feed, a new
-     * `files` entry): `alphamountain_threat_1000`'s `plain`, `emerging_threats`'s `suricata`, else
-     * `adblock`.
+     * `files` entry): `alphamountain_threat_1000` and `misp` use `plain`, `emerging_threats` uses
+     * `suricata`, else `adblock`.
      */
     default_feed: unknown;
     /**
@@ -6308,8 +6308,8 @@ export type ModuleInfo = {
     fixed_file?: string | null;
     /**
      * The formats its feeds may read their files as (validation refuses others):
-     * `alphamountain_threat_1000` writes `plain` only; `emerging_threats` reads `suricata` and
-     * `plain`.
+     * `alphamountain_threat_1000` and `misp` write `plain` only; `emerging_threats` reads
+     * `suricata` and `plain`.
      */
     formats: Array<FeedFormat>;
     id: string;

@@ -108,23 +108,29 @@ export function providerModuleFor(source: Values["source"] | undefined): string 
   if (source === "GitHub") return "github";
   if (source === "Emerging Threats Open") return "emerging_threats";
   if (source === "alphaMountain") return "alphamountain_threat_1000";
+  if (source === "MISP") return "misp";
   return "http";
 }
 export function providerSourceLabel(module?: string): string {
   if (module === "github") return "GitHub";
   if (module === "emerging_threats") return "Emerging Threats Open";
   if (module === "alphamountain_threat_1000") return "alphaMountain";
+  if (module === "misp") return "MISP";
   return "HTTP";
 }
 export function providerListsFiles(values: Values): boolean {
-  return values.source === "GitHub" || values.source === "Emerging Threats Open";
+  return (
+    values.source === "GitHub" ||
+    values.source === "Emerging Threats Open" ||
+    values.source === "MISP"
+  );
 }
 export function providerFixedFile(values: Values): string {
   return values.source === "alphaMountain" ? "community-threat-1000" : "response";
 }
 export function providerAllowedFormats(values: Values): readonly string[] | undefined {
   if (values.source === "Emerging Threats Open") return ["plain", "suricata"];
-  if (values.source === "alphaMountain") return ["plain"];
+  if (values.source === "alphaMountain" || values.source === "MISP") return ["plain"];
   return undefined;
 }
 const tunnel = (v: Values) => v.protocol === "mTLS tunnel";
@@ -144,7 +150,7 @@ export const specs: Record<Area, Spec> = {
     description: "Choose where to check for lists and how often to check them.",
     defaults: { source: "HTTP", enabled: "Yes", pattern: ["*.txt"] },
     fields: [
-      { key: "source", label: "Source", options: ["HTTP", "GitHub", "Emerging Threats Open", "alphaMountain"] },
+      { key: "source", label: "Source", options: ["HTTP", "GitHub", "Emerging Threats Open", "alphaMountain", "MISP"] },
       enabled,
       { key: "url", label: "Download URL", type: "url", when: (v) => v.source === "HTTP" },
       { key: "repo", label: "Repository", hint: "owner/repository", when: (v) => v.source === "GitHub" },
@@ -178,6 +184,25 @@ export const specs: Record<Area, Spec> = {
         when: (v) => v.source === "alphaMountain",
       },
       {
+        key: "mispUrl",
+        label: "MISP server URL",
+        type: "url",
+        placeholder: "https://misp.example.org",
+        when: (v) => v.source === "MISP",
+      },
+      {
+        key: "toIdsOnly",
+        label: "IDS-flagged attributes only",
+        type: "toggle",
+        when: (v) => v.source === "MISP",
+      },
+      {
+        key: "publishedOnly",
+        label: "Published events only",
+        type: "toggle",
+        when: (v) => v.source === "MISP",
+      },
+      {
         key: "pattern",
         label: "File patterns", help: "A pattern selects files for future checks. For example, lists/*.txt matches files directly in lists, while lists/**/*.txt also searches subfolders.",
         type: "patterns",
@@ -197,7 +222,7 @@ export const specs: Record<Area, Spec> = {
       { key: "queue", label: "SQS queue", help: "A message in this queue prompts Core to check the provider for new or updated files.", ref: "queues", when: (v) => v.trigger === "SQS" },
       ...authFields(
         () => true,
-        (v) => v.source === "HTTP" || v.source === "GitHub",
+        (v) => v.source === "HTTP" || v.source === "GitHub" || v.source === "MISP",
       ),
     ],
   },
@@ -396,7 +421,7 @@ export function trustStore(item: Entry): Entry {
 }
 export const yes = (on?: boolean) => (on ? "Yes" : "No");
 export const protocols = { dot: "DoT", doh: "DoH", tcp: "TCP", udp: "UDP" };
-function providerSourceFields(p: FeedProviderDef, c: Record<string, string | number | undefined>): Values {
+function providerSourceFields(p: FeedProviderDef, c: Record<string, string | number | boolean | undefined>): Values {
   if (p.preset) return { preset: (p.preset as { id: string }).id };
   if (p.module === "github") return { repo: `${c.owner}/${c.repo}`, branch: String(c.branch || "main") };
   if (p.module === "emerging_threats") {
@@ -409,6 +434,13 @@ function providerSourceFields(p: FeedProviderDef, c: Record<string, string | num
     return {
       minRiskScore: String(c.min_risk_score ?? "7.0"),
       ...(c.url ? { feedUrl: String(c.url) } : {}),
+    };
+  }
+  if (p.module === "misp") {
+    return {
+      mispUrl: String(c.url ?? ""),
+      toIdsOnly: yes(c.to_ids_only !== false),
+      publishedOnly: yes(Boolean(c.published_only)),
     };
   }
   return { url: String(c.url ?? "") };
@@ -428,7 +460,7 @@ export function initialCatalog(
   const queue = required(SQS_QUEUES[0], "demo queue");
   return {
     providers: providers.map((p) => {
-      const c = p.config as Record<string, string | number | undefined>;
+      const c = p.config as Record<string, string | number | boolean | undefined>;
       return entry(required(p.id, "provider ID"), required(p.name, "provider name"), {
         source: providerSourceLabel(p.module),
         enabled: yes(p.enabled),
