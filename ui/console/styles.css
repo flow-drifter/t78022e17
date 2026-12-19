@@ -3872,7 +3872,7 @@ input[type="number"]::-webkit-outer-spin-button {
   min-width: 0;
   margin: 0;
 }
-.preset-fields > :is(.preset-wide, .field:only-child, label, .note) {
+.preset-fields > :is(.preset-wide, .field:first-child, label, .note) {
   grid-column: 1 / -1;
 }
 .system-status {
