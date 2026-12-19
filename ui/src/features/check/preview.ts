@@ -24,6 +24,7 @@
 // A bundle whose Explain could not be read makes everything after it unknown: the decision is
 // then "unknown", never a guess.
 import type { BuiltMatch, Explanation, ForwardZoneDef, ProfileDef } from "@/api/types";
+import { isIpAddress } from "@/lib/ip";
 
 export type StepKind = "special_name" | "forward_zone" | "allow_bundle" | "block_bundle" | "trial_bundle" | "lookup";
 
@@ -121,6 +122,27 @@ export function wireName(text: string): string | null {
   } catch {
     return null;
   }
+}
+
+const DOMAIN_LABEL = /^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$/;
+
+/** Normalizes and validates a DNS domain name, rejecting empty or oversized labels, >253 chars, IP addresses, and malformed syntax. */
+export function validateDomainInput(input: string): string | null {
+  const trimmed = input.trim();
+  if (!trimmed || trimmed.includes(":") || trimmed.endsWith("..")) return null;
+  const name = wireName(trimmed);
+  if (!name || isAddress(name) || isIpAddress(name) || name.length > 253) return null;
+  if (name.split(".").some((label) => !DOMAIN_LABEL.test(label))) return null;
+  return name;
+}
+
+/** Validates a bundle Check a name target: either a valid domain name or a strict IPv4/IPv6 address. */
+export function validateBundleCheckInput(input: string): string | null {
+  const trimmed = input.trim();
+  if (!trimmed) return null;
+  const bareIp = trimmed.startsWith("[") && trimmed.endsWith("]") ? trimmed.slice(1, -1) : trimmed;
+  if (isIpAddress(bareIp)) return bareIp;
+  return validateDomainInput(trimmed);
 }
 
 /** The kind of an Explain outcome: `rewrite` and `host_mapping` are objects keyed by their name. */

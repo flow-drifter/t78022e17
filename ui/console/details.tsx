@@ -18,10 +18,9 @@ import { useRef, useState, useLayoutEffect } from "react";
 import {
   answersWithRecords,
   bundlesToExplain,
-  isAddress,
   outcomeName,
   previewFromLists,
-  wireName,
+  validateDomainInput,
   type PreviewInput,
 } from "../src/features/check/preview";
 import { ArrowUpRight, FlaskConical, ListFilter, Earth, RefreshCw, Search } from "lucide-react";
@@ -83,15 +82,7 @@ export const edgeBuild = (b: Bundle) => ["block", "allow"].includes(b.purpose);
 
 const INVALID_DOMAIN_MESSAGE = "Enter a domain such as ads.example.net.";
 
-function isValidDomainName(name: string | null): name is string {
-  if (!name || isAddress(name) || name.length > 253) return false;
-  return name.split(".").every((label) => /^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$/.test(label));
-}
-
-export function validateDomainInput(input: string): string | null {
-  const name = wireName(input);
-  return isValidDomainName(name) ? name : null;
-}
+export { validateDomainInput };
 
 function checkBadgeTone(label: string) {
   if (Object.hasOwn(decisionColours, label)) return decisionColours[label];

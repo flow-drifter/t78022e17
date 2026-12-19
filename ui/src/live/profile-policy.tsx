@@ -1,0 +1,922 @@
+import { useMemo } from "react";
+import { ArrowDown, ArrowUp, Trash2 } from "lucide-react";
+import { errorMessage } from "@/api/errors";
+import type { BundleDef, LookupProviderDef } from "@/api/types";
+import { scopeRefusal } from "@/features/lookup-providers/policy";
+import {
+  isSet,
+  moved,
+  profileWarnings,
+  type Attachment,
+  type LookupTiming,
+  type ProfileValues,
+} from "@/features/profiles/model";
+import {
+  BLOCK_RESPONSE,
+  CATEGORY,
+  LOOKUP_TIMING,
+  PRIVATE_REVERSE,
+  QUERY_LOG,
+  RESPONSE_CHECKS,
+  label as termLabel,
+  options as termOptions,
+} from "@/lib/terms";
+import { escapeControl } from "@/lib/text";
+import {
+  Choice,
+  InheritedField,
+  Note,
+  Section,
+  SettingInput,
+  SettingLabel,
+  Toggle,
+} from "../../console/primitives";
+import type { Go } from "../../console/routes";
+
+const FEED_CATEGORY_IDS = ["security", "privacy", "mixed"] as const;
+
+function asChoiceOptions(terms: Parameters<typeof termOptions>[0]) {
+  return termOptions(terms).map((opt) => ({ value: opt.value, label: opt.label }));
+}
+
+function toggleStringId(list: readonly string[], id: string, checked: boolean): string[] {
+  if (checked) return list.includes(id) ? [...list] : [...list, id];
+  return list.filter((x) => x !== id);
+}
+
+export function OrderedBundleField({
+  legend,
+  help,
+  selected,
+  bundles,
+  blockedIds = [],
+  blockedNote,
+  fieldError,
+  onChange,
+}: Readonly<{
+  legend: string;
+  help: string;
+  selected: readonly string[];
+  bundles: readonly BundleDef[];
+  blockedIds?: readonly string[];
+  blockedNote?: string;
+  fieldError?: string;
+  onChange: (next: string[]) => void;
+}>) {
+  const byId = useMemo(() => new Map(bundles.map((b) => [b.id ?? "", b])), [bundles]);
+  const unavailable = useMemo(
+    () => Array.from(new Set(selected.filter((id) => !byId.has(id)))),
+    [selected, byId],
+  );
+  const blockedSet = useMemo(() => new Set(blockedIds), [blockedIds]);
+
+  return (
+    <fieldset className="field">
+      <legend>
+        <SettingLabel label={legend} help={help} />
+      </legend>
+      {bundles.length === 0 && unavailable.length === 0 && <p>No {legend.toLowerCase()} configured.</p>}
+      {bundles.map((b) => {
+        const bid = b.id ?? "";
+        if (!bid) return null;
+        const checked = selected.includes(bid);
+        const blocked = !checked && blockedSet.has(bid);
+        return (
+          <label key={bid} className="row">
+            <input
+              type="checkbox"
+              checked={checked}
+              disabled={blocked}
+              onChange={(e) => onChange(toggleStringId(selected, bid, e.target.checked))}
+            />
+            <span>
+              {escapeControl(b.name || bid)}
+              {blocked && blockedNote && <small> · {blockedNote}</small>}
+            </span>
+          </label>
+        );
+      })}
+      {unavailable.map((bid) => (
+        <label key={`missing-${bid}`} className="row">
+          <input type="checkbox" checked onChange={() => onChange(selected.filter((x) => x !== bid))} />
+          <span>
+            {escapeControl(bid)}
+            <small> · Unavailable</small>
+          </span>
+        </label>
+      ))}
+      {selected.length > 1 && (
+        <div className="field" aria-label={`${legend} order`}>
+          <small>Evaluation order (first match wins)</small>
+          {selected.map((bid, idx) => {
+            const label = byId.get(bid)?.name || bid;
+            return (
+              <div key={bid} className="provider-order">
+                <span>
+                  {idx + 1}. {escapeControl(label)}
+                </span>
+                <button
+                  type="button"
+                  className="icon"
+                  aria-label={`Move ${label} up`}
+                  disabled={idx === 0}
+                  onClick={() => onChange(moved([...selected], idx, -1))}
+                >
+                  <ArrowUp size={14} />
+                </button>
+                <button
+                  type="button"
+                  className="icon"
+                  aria-label={`Move ${label} down`}
+                  disabled={idx === selected.length - 1}
+                  onClick={() => onChange(moved([...selected], idx, 1))}
+                >
+                  <ArrowDown size={14} />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+      {fieldError && (
+        <span className="field-error" role="alert">
+          {fieldError}
+        </span>
+      )}
+    </fieldset>
+  );
+}
+
+function LookupAttachmentScopeDetails({
+  attachment,
+  displayName,
+  bundles,
+  trialBundles,
+  onChange,
+}: Readonly<{
+  attachment: Attachment;
+  displayName: string;
+  bundles: readonly BundleDef[];
+  trialBundles: readonly string[];
+  onChange: (next: Attachment) => void;
+}>) {
+  const eligibleBundles = useMemo(
+    () => bundles.filter((b) => Boolean(b.id) && scopeRefusal(b) === null),
+    [bundles],
+  );
+  const byId = useMemo(() => new Map(bundles.map((b) => [b.id ?? "", b])), [bundles]);
+  const trialSet = useMemo(() => new Set(trialBundles), [trialBundles]);
+  const isBefore = attachment.timing === "before_answer";
+  const scopeCount = attachment.include_bundles.length + attachment.exclude_bundles.length;
+
+  function renderScopeList(
+    title: string,
+    selected: readonly string[],
+    onUpdate: (next: string[]) => void,
+  ) {
+    const extraSelected = selected.filter((id) => !eligibleBundles.some((b) => b.id === id));
+    return (
+      <fieldset className="field">
+        <legend>{title}</legend>
+        {eligibleBundles.length === 0 && extraSelected.length === 0 && <p>No eligible bundles available.</p>}
+        {eligibleBundles.map((b) => {
+          const bid = b.id ?? "";
+          const checked = selected.includes(bid);
+          const blockedByTrial = !checked && isBefore && trialSet.has(bid);
+          return (
+            <label key={bid} className="row">
+              <input
+                type="checkbox"
+                checked={checked}
+                disabled={blockedByTrial}
+                aria-label={`${displayName} ${title.toLowerCase()}: ${b.name || bid}`}
+                onChange={(e) => onUpdate(toggleStringId(selected, bid, e.target.checked))}
+              />
+              <span>
+                {escapeControl(b.name || bid)}
+                {blockedByTrial && <small> · On trial</small>}
+              </span>
+            </label>
+          );
+        })}
+        {extraSelected.map((bid) => (
+          <label key={`extra-${bid}`} className="row">
+            <input
+              type="checkbox"
+              checked
+              aria-label={`${displayName} ${title.toLowerCase()}: ${byId.get(bid)?.name || bid}`}
+              onChange={() => onUpdate(selected.filter((x) => x !== bid))}
+            />
+            <span>
+              {escapeControl(byId.get(bid)?.name || bid)}
+              <small> · Unavailable for scope</small>
+            </span>
+          </label>
+        ))}
+      </fieldset>
+    );
+  }
+
+  return (
+    <details className="field">
+      <summary>
+        Per-profile scope{scopeCount > 0 ? ` (${scopeCount} selected)` : " (optional)"}
+      </summary>
+      {renderScopeList("Include only bundles", attachment.include_bundles, (include_bundles) =>
+        onChange({ ...attachment, include_bundles }),
+      )}
+      {renderScopeList("Skip bundles", attachment.exclude_bundles, (exclude_bundles) =>
+        onChange({ ...attachment, exclude_bundles }),
+      )}
+    </details>
+  );
+}
+
+function LookupAttachmentRow({
+  attachment,
+  index,
+  total,
+  provider,
+  isUnavailable,
+  bundles,
+  trialBundles,
+  onMove,
+  onRemove,
+  onUpdate,
+}: Readonly<{
+  attachment: Attachment;
+  index: number;
+  total: number;
+  provider: LookupProviderDef | undefined;
+  isUnavailable: boolean;
+  bundles: readonly BundleDef[];
+  trialBundles: readonly string[];
+  onMove: (step: -1 | 1) => void;
+  onRemove: () => void;
+  onUpdate: (next: Attachment) => void;
+}>) {
+  const displayName = provider?.name || attachment.provider;
+  const timingOptions = useMemo(() => asChoiceOptions(LOOKUP_TIMING), []);
+
+  return (
+    <div className="verdict-rule">
+      <div className="provider-order">
+        <span>
+          {index + 1}. {escapeControl(displayName)}
+          {isUnavailable && <small> · Unavailable</small>}
+        </span>
+        {total > 1 && (
+          <>
+            <button
+              type="button"
+              className="icon"
+              aria-label={`Move ${displayName} up`}
+              disabled={index === 0}
+              onClick={() => onMove(-1)}
+            >
+              <ArrowUp size={14} />
+            </button>
+            <button
+              type="button"
+              className="icon"
+              aria-label={`Move ${displayName} down`}
+              disabled={index === total - 1}
+              onClick={() => onMove(1)}
+            >
+              <ArrowDown size={14} />
+            </button>
+          </>
+        )}
+        <button
+          type="button"
+          className="icon"
+          aria-label={`Remove ${displayName}`}
+          onClick={onRemove}
+        >
+          <Trash2 size={14} />
+        </button>
+      </div>
+      <div className="field">
+        Phase
+        <Choice
+          label={`Phase for ${displayName}`}
+          value={attachment.timing}
+          options={timingOptions}
+          onChange={(nextTiming) => onUpdate({ ...attachment, timing: nextTiming as LookupTiming })}
+        />
+        {LOOKUP_TIMING[attachment.timing].help && <small>{LOOKUP_TIMING[attachment.timing].help}</small>}
+      </div>
+      <LookupAttachmentScopeDetails
+        attachment={attachment}
+        displayName={displayName}
+        bundles={bundles}
+        trialBundles={trialBundles}
+        onChange={onUpdate}
+      />
+    </div>
+  );
+}
+
+export function ProfileLookupProvidersField({
+  values,
+  defaults,
+  providers,
+  providersPending,
+  providersError,
+  onRetryProviders,
+  bundles,
+  fieldErrors,
+  onChangeAttachments,
+  onEditBudget,
+  onResetBudget,
+  go,
+}: Readonly<{
+  values: ProfileValues;
+  defaults: ProfileValues;
+  providers: readonly LookupProviderDef[];
+  providersPending: boolean;
+  providersError: unknown;
+  onRetryProviders: () => void;
+  bundles: readonly BundleDef[];
+  fieldErrors: Record<string, string>;
+  onChangeAttachments: (next: Attachment[]) => void;
+  onEditBudget: (next: number | null) => void;
+  onResetBudget: () => void;
+  go: Go;
+}>) {
+  const byId = useMemo(() => new Map(providers.map((p) => [p.id ?? "", p])), [providers]);
+  const attachedIds = useMemo(
+    () => new Set(values.lookup_providers.map((a) => a.provider)),
+    [values.lookup_providers],
+  );
+  const availableToAdd = useMemo(
+    () =>
+      providers
+        .filter((p) => Boolean(p.id) && !attachedIds.has(p.id ?? ""))
+        .map((p) => ({ value: p.id ?? "", label: escapeControl(p.name || p.id || "") })),
+    [providers, attachedIds],
+  );
+
+  const hasBeforeAnswer = values.lookup_providers.some((a) => a.timing === "before_answer");
+  const budgetMs = values.before_answer_budget_ms;
+  const cappedProviders = useMemo(() => {
+    if (!hasBeforeAnswer || typeof budgetMs !== "number") return [];
+    return values.lookup_providers
+      .filter((a) => a.timing === "before_answer")
+      .map((a) => byId.get(a.provider))
+      .filter(
+        (p): p is LookupProviderDef =>
+          Boolean(p && typeof p.before_answer_timeout_ms === "number" && p.before_answer_timeout_ms > budgetMs),
+      );
+  }, [hasBeforeAnswer, budgetMs, values.lookup_providers, byId]);
+
+  const lookupError =
+    fieldErrors.lookup_providers ||
+    fieldErrors["lookup_providers.include_bundles"] ||
+    fieldErrors["lookup_providers.exclude_bundles"] ||
+    fieldErrors.trial_bundles;
+
+  return (
+    <>
+      <fieldset className="field">
+        <legend>
+          <SettingLabel
+            label="Lookup providers"
+            help="Consulted in this order. Providers asked before answering run on the edge within the lookup time budget and can block; providers asked after answering run on Core and only raise alerts."
+          />
+        </legend>
+        {providersPending && providers.length === 0 && <p>Loading lookup providers…</p>}
+        {Boolean(providersError) && providers.length === 0 && (
+          <Note
+            severity="warning"
+            title="Could not load lookup providers"
+            action={
+              <button type="button" className="text-link" onClick={onRetryProviders}>
+                Retry
+              </button>
+            }
+          >
+            <p>{errorMessage(providersError)}</p>
+          </Note>
+        )}
+        {!providersPending && !providersError && providers.length === 0 && values.lookup_providers.length === 0 && (
+          <p>
+            No lookup providers configured.{" "}
+            <a className="text-link" {...go.link("lookups")}>
+              Manage lookup providers
+            </a>
+          </p>
+        )}
+        {values.lookup_providers.map((attachment, idx) => {
+          const provider = byId.get(attachment.provider);
+          const isUnavailable = !providersPending && !providersError && !provider;
+          return (
+            <LookupAttachmentRow
+              key={attachment.provider}
+              attachment={attachment}
+              index={idx}
+              total={values.lookup_providers.length}
+              provider={provider}
+              isUnavailable={isUnavailable}
+              bundles={bundles}
+              trialBundles={values.trial_bundles}
+              onMove={(step) => onChangeAttachments(moved(values.lookup_providers, idx, step))}
+              onRemove={() =>
+                onChangeAttachments(values.lookup_providers.filter((_, i) => i !== idx))
+              }
+              onUpdate={(next) =>
+                onChangeAttachments(values.lookup_providers.map((item, i) => (i === idx ? next : item)))
+              }
+            />
+          );
+        })}
+        {availableToAdd.length > 0 && (
+          <div className="field">
+            Add lookup provider
+            <Choice
+              label="Add lookup provider"
+              inherited="Attach a lookup provider…"
+              value=""
+              options={availableToAdd}
+              onChange={(pid) => {
+                if (!pid || attachedIds.has(pid)) return;
+                onChangeAttachments([
+                  ...values.lookup_providers,
+                  { provider: pid, timing: "before_answer", include_bundles: [], exclude_bundles: [] },
+                ]);
+              }}
+            />
+          </div>
+        )}
+        {lookupError && (
+          <span className="field-error" role="alert">
+            {lookupError}
+          </span>
+        )}
+      </fieldset>
+
+      {hasBeforeAnswer && (
+        <InheritedField
+          label="Lookup time budget (ms)"
+          help="Maximum time in milliseconds (1–10,000) the edge waits for before-answer lookup providers before answering."
+          baseline={`${defaults.before_answer_budget_ms ?? 150} ms`}
+          reset={isSet("before_answer_budget_ms", values) ? onResetBudget : undefined}
+        >
+          <div className="field">
+            <SettingInput
+              aria-label="Lookup time budget (ms)"
+              type="number"
+              step="any"
+              value={values.before_answer_budget_ms ?? ""}
+              onChange={(e) => onEditBudget(e.target.value === "" ? null : Number(e.target.value))}
+            />
+            {fieldErrors.before_answer_budget_ms && (
+              <span className="field-error" role="alert">
+                {fieldErrors.before_answer_budget_ms}
+              </span>
+            )}
+            {cappedProviders.length > 0 && (
+              <Note severity="warning">
+                <p>
+                  {cappedProviders.map((p) => escapeControl(p.name || p.id || "")).join(", ")}{" "}
+                  {cappedProviders.length === 1 ? "has a timeout" : "have timeouts"} above this budget and will be capped at{" "}
+                  {budgetMs} ms.
+                </p>
+              </Note>
+            )}
+          </div>
+        </InheritedField>
+      )}
+    </>
+  );
+}
+
+function TrafficAlertsLookupField({
+  values,
+  providers,
+  fieldError,
+  onEdit,
+  onReset,
+}: Readonly<{
+  values: ProfileValues;
+  providers: readonly LookupProviderDef[];
+  fieldError?: string;
+  onEdit: (next: string[] | null) => void;
+  onReset: () => void;
+}>) {
+  const selected = values.traffic_alerts.lookup_providers;
+  const mode = selected === null ? "all_security" : "specific";
+  const byId = useMemo(() => new Map(providers.map((p) => [p.id ?? "", p])), [providers]);
+  const unavailableSelected = useMemo(
+    () => (selected ?? []).filter((id) => !byId.has(id)),
+    [selected, byId],
+  );
+
+  return (
+    <InheritedField
+      label="Lookup providers that alert"
+      help="Choose which lookup provider block verdicts raise traffic alerts. The default includes every security provider, including ones added later."
+      baseline="All security lookup providers"
+      reset={isSet("traffic_alerts.lookup_providers", values) ? onReset : undefined}
+    >
+      <Choice
+        label="Lookup alert scope"
+        value={mode}
+        options={[
+          { value: "all_security", label: "All security lookup providers" },
+          { value: "specific", label: "Selected lookup providers" },
+        ]}
+        onChange={(nextMode) => {
+          if (nextMode === "all_security") {
+            onEdit(null);
+            return;
+          }
+          const securityIds = providers
+            .filter((p) => p.category === "security" && Boolean(p.id))
+            .map((p) => p.id ?? "");
+          onEdit(securityIds);
+        }}
+      />
+      {selected !== null && (
+        <div className="field">
+          {providers.map((p) => {
+            const pid = p.id ?? "";
+            if (!pid) return null;
+            const checked = selected.includes(pid);
+            return (
+              <label key={pid} className="row">
+                <input
+                  type="checkbox"
+                  checked={checked}
+                  aria-label={`Alert for lookup provider ${p.name || pid}`}
+                  onChange={(e) => onEdit(toggleStringId(selected, pid, e.target.checked))}
+                />
+                <span>
+                  {escapeControl(p.name || pid)}
+                  {p.category && <small> · {termLabel(CATEGORY, p.category)}</small>}
+                </span>
+              </label>
+            );
+          })}
+          {unavailableSelected.map((pid) => (
+            <label key={`missing-${pid}`} className="row">
+              <input
+                type="checkbox"
+                checked
+                aria-label={`Alert for lookup provider ${pid}`}
+                onChange={() => onEdit(selected.filter((x) => x !== pid))}
+              />
+              <span>
+                {escapeControl(pid)}
+                <small> · Unavailable</small>
+              </span>
+            </label>
+          ))}
+          {selected.length === 0 && <small>No lookup providers will raise traffic alerts.</small>}
+        </div>
+      )}
+      {fieldError && (
+        <span className="field-error" role="alert">
+          {fieldError}
+        </span>
+      )}
+    </InheritedField>
+  );
+}
+
+export function ProfileDnsPolicySections({
+  values,
+  defaults,
+  providers,
+  fieldErrors,
+  onEdit,
+  onReset,
+}: Readonly<{
+  values: ProfileValues;
+  defaults: ProfileValues;
+  providers: readonly LookupProviderDef[];
+  fieldErrors: Record<string, string>;
+  onEdit: (path: string, next: unknown) => void;
+  onReset: (path: string) => void;
+}>) {
+  const warnings = useMemo(() => profileWarnings(values), [values]);
+  const queryLogOptions = useMemo(() => asChoiceOptions(QUERY_LOG), []);
+  const blockResponseOptions = useMemo(() => asChoiceOptions(BLOCK_RESPONSE), []);
+  const responseChecksOptions = useMemo(() => asChoiceOptions(RESPONSE_CHECKS), []);
+  const privateReverseOptions = useMemo(() => asChoiceOptions(PRIVATE_REVERSE), []);
+
+  const defaultFeedCategoriesLabel =
+    defaults.traffic_alerts.feed_categories.length > 0
+      ? defaults.traffic_alerts.feed_categories.map((c) => termLabel(CATEGORY, c)).join(", ")
+      : "None";
+
+  return (
+    <>
+      <Section title="Query logging">
+        <InheritedField
+          label="Query log"
+          help="Choose which future queries Core stores for this profile. Active trials still record matching queries."
+          baseline={termLabel(QUERY_LOG, defaults.query_log)}
+          reset={isSet("query_log", values) ? () => onReset("query_log") : undefined}
+        >
+          <Choice
+            label="Query log"
+            value={values.query_log}
+            options={queryLogOptions}
+            onChange={(val) => onEdit("query_log", val)}
+          />
+          {QUERY_LOG[values.query_log]?.help && (
+            <div className="field">
+              <small>{QUERY_LOG[values.query_log]?.help}</small>
+            </div>
+          )}
+          {warnings.trial && (
+            <div className="field">
+              <Note severity="warning">
+                <p>{warnings.trial}</p>
+              </Note>
+            </div>
+          )}
+          {fieldErrors.query_log && (
+            <span className="field-error" role="alert">
+              {fieldErrors.query_log}
+            </span>
+          )}
+        </InheritedField>
+      </Section>
+
+      <Section title="Blocked replies & temporary allows">
+        <InheritedField
+          label="Block response"
+          help="What devices receive for a blocked name and how long they can cache that blocked answer."
+          baseline={`${termLabel(BLOCK_RESPONSE, defaults.block_response.type)}, ${defaults.block_response.ttl ?? 10}s`}
+          reset={isSet("block_response", values) ? () => onReset("block_response") : undefined}
+        >
+          <Choice
+            label="Block response"
+            value={values.block_response.type}
+            options={blockResponseOptions}
+            onChange={(val) => onEdit("block_response.type", val)}
+          />
+          {values.block_response.type === "custom_ip" && (
+            <div className="field">
+              <small>Enter an IPv4 address, an IPv6 address, or both.</small>
+              <label className="field">
+                Custom block IPv4 address
+                <SettingInput
+                  aria-label="Custom block IPv4 address"
+                  placeholder="192.0.2.1"
+                  value={values.block_response.ipv4 ?? ""}
+                  onChange={(e) => onEdit("block_response.ipv4", e.target.value.trim() || null)}
+                />
+                {fieldErrors["block_response.ipv4"] && (
+                  <span className="field-error" role="alert">
+                    {fieldErrors["block_response.ipv4"]}
+                  </span>
+                )}
+              </label>
+              <label className="field">
+                Custom block IPv6 address
+                <SettingInput
+                  aria-label="Custom block IPv6 address"
+                  placeholder="2001:db8::1"
+                  value={values.block_response.ipv6 ?? ""}
+                  onChange={(e) => onEdit("block_response.ipv6", e.target.value.trim() || null)}
+                />
+                {fieldErrors["block_response.ipv6"] && (
+                  <span className="field-error" role="alert">
+                    {fieldErrors["block_response.ipv6"]}
+                  </span>
+                )}
+              </label>
+            </div>
+          )}
+          <label className="field">
+            Blocked reply lifetime
+            <SettingInput
+              aria-label="Blocked reply lifetime (seconds)"
+              type="number"
+              step="any"
+              value={values.block_response.ttl ?? ""}
+              onChange={(e) =>
+                onEdit("block_response.ttl", e.target.value === "" ? null : Number(e.target.value))
+              }
+            />
+            {fieldErrors["block_response.ttl"] && (
+              <span className="field-error" role="alert">
+                {fieldErrors["block_response.ttl"]}
+              </span>
+            )}
+          </label>
+          {fieldErrors.block_response && (
+            <span className="field-error" role="alert">
+              {fieldErrors.block_response}
+            </span>
+          )}
+          {warnings.blocked && (
+            <div className="field">
+              <Note severity="warning">
+                <p>{warnings.blocked}</p>
+              </Note>
+            </div>
+          )}
+        </InheritedField>
+
+        <InheritedField
+          inline
+          label="Allow self-service temporary allows"
+          baseline={defaults.temporary_allows.self_service ? "On" : "Off"}
+          reset={
+            isSet("temporary_allows.self_service", values)
+              ? () => onReset("temporary_allows.self_service")
+              : undefined
+          }
+        >
+          <Toggle
+            inline
+            label="Allow self-service temporary allows"
+            value={values.temporary_allows.self_service}
+            onChange={(v) => onEdit("temporary_allows.self_service", v)}
+          />
+        </InheritedField>
+
+        <InheritedField
+          inline
+          label="Allow temporary IP address bypasses"
+          baseline={defaults.temporary_allows.ips ? "On" : "Off"}
+          reset={
+            isSet("temporary_allows.ips", values) ? () => onReset("temporary_allows.ips") : undefined
+          }
+        >
+          <Toggle
+            inline
+            label="Allow temporary IP address bypasses"
+            value={values.temporary_allows.ips}
+            onChange={(v) => onEdit("temporary_allows.ips", v)}
+          />
+        </InheritedField>
+
+        <InheritedField
+          label="Maximum temporary allow duration"
+          help="1m–72h, or 0s to deny."
+          baseline={defaults.temporary_allows.max_duration ?? "1d"}
+          reset={
+            isSet("temporary_allows.max_duration", values)
+              ? () => onReset("temporary_allows.max_duration")
+              : undefined
+          }
+        >
+          <div className="field">
+            <SettingInput
+              aria-label="Maximum temporary allow duration"
+              value={values.temporary_allows.max_duration ?? ""}
+              placeholder="1d"
+              onChange={(e) => onEdit("temporary_allows.max_duration", e.target.value)}
+            />
+            {(fieldErrors["temporary_allows.max_duration"] || fieldErrors.temporary_allows) && (
+              <span className="field-error" role="alert">
+                {fieldErrors["temporary_allows.max_duration"] || fieldErrors.temporary_allows}
+              </span>
+            )}
+          </div>
+        </InheritedField>
+      </Section>
+
+      <Section title="DNS answers & cache">
+        <InheritedField
+          label="Answer lifetime (seconds)"
+          help="Clamp minimum and maximum DNS answer TTLs returned to devices (0–604,800 seconds)."
+          baseline={`${defaults.ttl.min ?? 0}–${defaults.ttl.max ?? 300} s`}
+          reset={isSet("ttl", values) ? () => onReset("ttl") : undefined}
+        >
+          <div className="ttl-fields">
+            <label className="field">
+              Minimum
+              <SettingInput
+                aria-label="Minimum answer TTL (seconds)"
+                type="number"
+                step="any"
+                value={values.ttl.min ?? ""}
+                onChange={(e) => onEdit("ttl.min", e.target.value === "" ? null : Number(e.target.value))}
+              />
+              {fieldErrors["ttl.min"] && (
+                <span className="field-error" role="alert">
+                  {fieldErrors["ttl.min"]}
+                </span>
+              )}
+            </label>
+            <label className="field">
+              Maximum
+              <SettingInput
+                aria-label="Maximum answer TTL (seconds)"
+                type="number"
+                step="any"
+                value={values.ttl.max ?? ""}
+                onChange={(e) => onEdit("ttl.max", e.target.value === "" ? null : Number(e.target.value))}
+              />
+              {fieldErrors["ttl.max"] && (
+                <span className="field-error" role="alert">
+                  {fieldErrors["ttl.max"]}
+                </span>
+              )}
+            </label>
+          </div>
+          {fieldErrors.ttl && (
+            <span className="field-error" role="alert">
+              {fieldErrors.ttl}
+            </span>
+          )}
+        </InheritedField>
+
+        <InheritedField
+          label="Answer checks"
+          help="Choose whether CNAME targets and answer IP addresses are checked against block lists even after an allow rule matched."
+          baseline={termLabel(RESPONSE_CHECKS, defaults.response_checks)}
+          reset={isSet("response_checks", values) ? () => onReset("response_checks") : undefined}
+        >
+          <Choice
+            label="Answer checks"
+            value={values.response_checks}
+            options={responseChecksOptions}
+            onChange={(val) => onEdit("response_checks", val)}
+          />
+          {fieldErrors.response_checks && (
+            <span className="field-error" role="alert">
+              {fieldErrors.response_checks}
+            </span>
+          )}
+        </InheritedField>
+
+        <InheritedField
+          label="Private reverse lookups"
+          help="When no forward zone matches a private-range reverse lookup (PTR), answer NXDOMAIN locally or forward to the profile's upstream group."
+          baseline={termLabel(PRIVATE_REVERSE, defaults.private_reverse)}
+          reset={isSet("private_reverse", values) ? () => onReset("private_reverse") : undefined}
+        >
+          <Choice
+            label="Private reverse lookups"
+            value={values.private_reverse}
+            options={privateReverseOptions}
+            onChange={(val) => onEdit("private_reverse", val)}
+          />
+          {fieldErrors.private_reverse && (
+            <span className="field-error" role="alert">
+              {fieldErrors.private_reverse}
+            </span>
+          )}
+        </InheritedField>
+      </Section>
+
+      <Section title="Traffic alerts">
+        <InheritedField
+          label="Feed categories that alert"
+          help="Raise a traffic alert when a feed in these categories blocks a query. Clearing all disables feed traffic alerts without disabling blocking."
+          baseline={defaultFeedCategoriesLabel}
+          reset={
+            isSet("traffic_alerts.feed_categories", values)
+              ? () => onReset("traffic_alerts.feed_categories")
+              : undefined
+          }
+        >
+          <div className="field">
+            {FEED_CATEGORY_IDS.map((cat) => {
+              const checked = values.traffic_alerts.feed_categories.includes(cat);
+              return (
+                <label key={cat} className="row">
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    aria-label={`Alert on ${termLabel(CATEGORY, cat)} feeds`}
+                    onChange={(e) =>
+                      onEdit(
+                        "traffic_alerts.feed_categories",
+                        toggleStringId(values.traffic_alerts.feed_categories, cat, e.target.checked),
+                      )
+                    }
+                  />
+                  <span>{termLabel(CATEGORY, cat)}</span>
+                </label>
+              );
+            })}
+            {values.traffic_alerts.feed_categories.length === 0 && (
+              <small>No feed categories will raise traffic alerts.</small>
+            )}
+            {fieldErrors["traffic_alerts.feed_categories"] && (
+              <span className="field-error" role="alert">
+                {fieldErrors["traffic_alerts.feed_categories"]}
+              </span>
+            )}
+          </div>
+        </InheritedField>
+
+        <TrafficAlertsLookupField
+          values={values}
+          providers={providers}
+          fieldError={fieldErrors["traffic_alerts.lookup_providers"]}
+          onEdit={(next) => onEdit("traffic_alerts.lookup_providers", next)}
+          onReset={() => onReset("traffic_alerts.lookup_providers")}
+        />
+      </Section>
+    </>
+  );
+}
