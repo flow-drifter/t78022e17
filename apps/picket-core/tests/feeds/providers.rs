@@ -1378,6 +1378,216 @@ async fn a_provider_failing_as_a_whole_and_deletion_order() {
     assert_eq!(r.status(), StatusCode::OK);
 }
 
+/// MISP 401/403 refusal reasons reach the `feed_provider_down` operational alert, refresh in place
+/// when the failure reason changes (e.g. IP allowlist vs expired key), and never expose the API key.
+#[tokio::test(flavor = "multi_thread")]
+async fn misp_refusal_reason_reaches_and_updates_provider_down_alert() {
+    const MISP_HOST: &str = "misp.example";
+    const SECRET_VALUE: &str = "misp-ops-alert-secret-key-482910";
+    let body = std::sync::Arc::new(std::sync::Mutex::new(
+        json!({"message": "It is not possible to use this Auth key from your IP address"}).to_string(),
+    ));
+    let body_srv = body.clone();
+    let srv = TestServer::start(&[MISP_HOST], move |_s: &Seen| Reply {
+        status: 403,
+        ..Reply::ok(body_srv.lock().unwrap().clone()).header("content-type", "application/json")
+    })
+    .await;
+    let c = core_with(
+        Some(&srv),
+        Some(json!({"alerts": {"delays": {"feed_provider_down": "0s", "feed_down": "0s"}}})),
+    )
+    .await;
+    let r = ui(&c, Method::PUT, "/secrets/mispkey")
+        .json(&json!({"value": SECRET_VALUE}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success());
+    let (st, _) = post(
+        &c,
+        "/feed-providers",
+        json!({
+            "id": "misp",
+            "name": "MISP",
+            "module": "misp",
+            "config": {
+                "url": format!("https://{MISP_HOST}"),
+                "headers": {"Authorization": "${secret:mispkey}"}
+            },
+            "files": []
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    wait_until("feed_provider_down", || async {
+        alert_state(&c, "feed_provider_down:misp").await.as_deref() == Some("open")
+            && !c.state.feeds.is_checking("misp")
+    })
+    .await;
+    let a = c
+        .state
+        .alerts
+        .get_by_key("feed_provider_down:misp")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        a.details["last_error"],
+        "the MISP server refused the request (HTTP 403): It is not possible to use this Auth key from your IP address",
+        "{}",
+        a.details
+    );
+    assert_eq!(a.count, 1);
+
+    // While the alert stays open, a different refusal reason (even one repeating the key) refreshes
+    // the alert's `last_error` in place without revealing the secret.
+    *body.lock().unwrap() =
+        json!({"message": format!("Authentication failed for key {SECRET_VALUE}")}).to_string();
+    common::feeds::check_provider(&c, "misp").await;
+    wait_until("refreshed last_error on feed_provider_down", || async {
+        c.state
+            .alerts
+            .get_by_key("feed_provider_down:misp")
+            .await
+            .ok()
+            .flatten()
+            .and_then(|a| a.details["last_error"].as_str().map(str::to_owned))
+            .is_some_and(|e| e.contains("Authentication failed for key"))
+    })
+    .await;
+    let a = c
+        .state
+        .alerts
+        .get_by_key("feed_provider_down:misp")
+        .await
+        .unwrap()
+        .unwrap();
+    let err = a.details["last_error"].as_str().unwrap();
+    assert!(
+        err.contains("Authentication failed for key ${secret:mispkey}"),
+        "{err}"
+    );
+    assert!(!err.contains("misp-ops-alert-secret"), "{err}");
+    assert_eq!(a.count, 1, "refreshed in place without repeating the alert");
+}
+
+/// When `/events/index` succeeds and one MISP event refuses with 403 while another succeeds,
+/// `feed_down` carries MISP's refusal message and refreshes in place when that reason changes.
+#[tokio::test(flavor = "multi_thread")]
+async fn misp_single_event_refusal_reaches_and_updates_feed_down_alert() {
+    const MISP_HOST: &str = "misp.example";
+    const GOOD_UUID: &str = "11111111-1111-4111-8111-111111111111";
+    const DENIED_UUID: &str = "22222222-2222-4222-8222-222222222222";
+    let index = json!([
+        {"id": "1", "uuid": GOOD_UUID, "info": "Open event", "timestamp": "1700000000", "published": true},
+        {"id": "2", "uuid": DENIED_UUID, "info": "Restricted event", "timestamp": "1700000000", "published": true},
+    ])
+    .to_string();
+    let good_event = json!({
+        "Event": {
+            "uuid": GOOD_UUID,
+            "timestamp": "1700000000",
+            "Attribute": [{"type": "domain", "to_ids": true, "value": "bad.example", "timestamp": "1700000000"}]
+        }
+    })
+    .to_string();
+    let denial = std::sync::Arc::new(std::sync::Mutex::new(
+        json!({"message": "It is not possible to use this Auth key from your IP address"}).to_string(),
+    ));
+    let denial_srv = denial.clone();
+    let srv = TestServer::start(&[MISP_HOST], move |s: &Seen| match s.path.as_str() {
+        "/events/index" => Reply::ok(index.clone()).header("content-type", "application/json"),
+        p if p == format!("/events/view/{GOOD_UUID}") => {
+            Reply::ok(good_event.clone()).header("content-type", "application/json")
+        }
+        p if p == format!("/events/view/{DENIED_UUID}") => Reply {
+            status: 403,
+            ..Reply::ok(denial_srv.lock().unwrap().clone()).header("content-type", "application/json")
+        },
+        _ => Reply::status(404),
+    })
+    .await;
+    let c = core_with(
+        Some(&srv),
+        Some(json!({"alerts": {"delays": {"feed_provider_down": "0s", "feed_down": "0s"}}})),
+    )
+    .await;
+    let (st, _) = post(
+        &c,
+        "/feed-providers",
+        json!({
+            "id": "misp",
+            "name": "MISP",
+            "module": "misp",
+            "config": {"url": format!("https://{MISP_HOST}")},
+            "files": [{"match": "*", "feed": {"format": "plain"}}]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    wait_until("both feeds created from listing", || async {
+        c.state.feeds.provider_feeds("misp").len() == 2 && !c.state.feeds.is_checking("misp")
+    })
+    .await;
+    let provider_feeds = c.state.feeds.provider_feeds("misp");
+    let good_feed_id = provider_feeds
+        .iter()
+        .find(|f| f.file.as_deref() == Some("Open event"))
+        .unwrap()
+        .id
+        .clone();
+    let denied_feed_id = provider_feeds
+        .iter()
+        .find(|f| f.file.as_deref() == Some("Restricted event"))
+        .unwrap()
+        .id
+        .clone();
+    let feed_down_key = format!("feed_down:{denied_feed_id}");
+
+    // Wait for the automatic first check after listing to ingest the good feed and raise feed_down
+    // on the refused one; both feeds must be idle before the follow-up check so the good feed is
+    // included rather than skipped as busy.
+    wait_until("good feed ingested and feed_down open", || async {
+        runs(&c, &good_feed_id).await >= 1
+            && alert_state(&c, &feed_down_key).await.as_deref() == Some("open")
+            && !c.state.feeds.is_checking("misp")
+            && !c.state.feeds.is_busy(&good_feed_id)
+            && !c.state.feeds.is_busy(&denied_feed_id)
+    })
+    .await;
+    assert_eq!(alert_state(&c, "feed_provider_down:misp").await, None);
+    let a = c.state.alerts.get_by_key(&feed_down_key).await.unwrap().unwrap();
+    assert_eq!(
+        a.details["last_error"],
+        "the MISP server refused the request (HTTP 403): It is not possible to use this Auth key from your IP address",
+        "{}",
+        a.details
+    );
+    assert_eq!(a.count, 1);
+
+    *denial.lock().unwrap() = json!({"message": "Event access revoked"}).to_string();
+    common::feeds::check_provider(&c, "misp").await;
+    wait_until("feed_down refreshed", || async {
+        c.state
+            .alerts
+            .get_by_key(&feed_down_key)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|a| a.details["last_error"].as_str().map(str::to_owned))
+            .is_some_and(|e| e.contains("Event access revoked"))
+    })
+    .await;
+    assert_eq!(alert_state(&c, "feed_provider_down:misp").await, None);
+    let a = c.state.alerts.get_by_key(&feed_down_key).await.unwrap().unwrap();
+    assert_eq!(
+        a.details["last_error"],
+        "the MISP server refused the request (HTTP 403): Event access revoked"
+    );
+    assert_eq!(a.count, 1, "refreshed in place without repeating the alert");
+}
+
 /// FP3 (providers.md §2 Listing, feeds.md §3 "Editing a feed provider"): `files` edited while a
 /// check lists for the old selection (a tree too large for one answer, walked only where the old
 /// patterns reach): the check stores neither its provider state nor its limited listing, so the

@@ -444,6 +444,7 @@ interface StructuredAlertDetails {
   family?: string;
   network?: string;
   reason?: string;
+  last_error?: string;
   name?: string;
   target?: string;
   device?: string;
@@ -1145,6 +1146,7 @@ function GenericAlertSummary({
 }>) {
   const edge = edges?.find((e) => e.id === alert.edge);
   const d = asAlertDetails(alert.details);
+  const lastError = typeof d.last_error === "string" && d.last_error.length > 0 ? d.last_error : undefined;
   const providerId = typeof d.provider === "string" ? d.provider : undefined;
   const isCrosscheckPaused = alert.kind === "crosscheck_paused";
   const rows: FactRow[] = [
@@ -1160,6 +1162,11 @@ function GenericAlertSummary({
 
   return (
     <>
+      {lastError && (
+        <Note severity={alert.state === "open" ? "warning" : undefined} title="Last error">
+          <p>{escapeControl(lastError)}</p>
+        </Note>
+      )}
       <Section
         title="Alert summary"
         action={
