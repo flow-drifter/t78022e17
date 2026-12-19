@@ -4593,10 +4593,9 @@ mod nat_rules {
         write_edge_json(&d.config, Some(&core), json!({}));
         core.set_config(&doc(json!({})));
         std::fs::create_dir_all(&d.data).unwrap();
-        let state_path = d.data.join("state.json");
         let mut seeded = picket_edge::state::State::default();
         seeded.unifi_writes_started.push("w-interrupted".into());
-        std::fs::write(&state_path, serde_json::to_vec(&seeded).unwrap()).unwrap();
+        std::fs::write(d.data.join("state.json"), serde_json::to_vec(&seeded).unwrap()).unwrap();
 
         let mut t = tuning(&d);
         t.controller.tick = Duration::from_millis(50);
@@ -4626,8 +4625,7 @@ mod nat_rules {
                 s.unifi_writes_started.push("w-retry".into());
             })
             .unwrap();
-        std::fs::remove_file(&state_path).unwrap();
-        std::fs::create_dir(&state_path).unwrap();
+        let state_path = crate::support::block_state_writes(&r.edge);
 
         let mut w = picket_edge::controller::Worker::new(Arc::clone(&r.edge), tuning(&d).controller);
         w.step().await;

@@ -946,6 +946,19 @@ pub fn write_edge_json(path: &Path, core: Option<&MockCore>, extra: serde_json::
     std::fs::write(path, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
 }
 
+/// Block saves even as root. Hold the state writer while replacing the file so a background
+/// save cannot recreate it between removal and mkdir. Remove the directory to allow saves again.
+pub fn block_state_writes(edge: &picket_edge::edge::Edge) -> PathBuf {
+    let path = edge.layout.state_json();
+    edge.state
+        .update(|_| {
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+        })
+        .unwrap();
+    path
+}
+
 /// A development edge's paths in fresh temporary directories.
 pub struct Dirs {
     _tmp: tempfile::TempDir,

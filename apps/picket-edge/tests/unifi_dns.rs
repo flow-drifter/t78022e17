@@ -1226,10 +1226,7 @@ async fn an_earlier_lease_end_holds_before_it_is_saved() {
     let env = start().await;
     let edge = Arc::clone(env.edge());
     env.assign(&assignment(), 3600).await;
-    let state = edge.layout.state_json();
-    // Replace `state.json` with a directory so saving fails even when running as root.
-    std::fs::remove_file(&state).unwrap();
-    std::fs::create_dir(&state).unwrap();
+    let state = crate::support::block_state_writes(&edge);
     // Only the end changes, as with a shorter maximum age.
     let lease = edge.assignment.held().unwrap().lease.clone();
     let end = lease.expires_at - 3000;
@@ -1688,11 +1685,7 @@ async fn an_old_lease_that_cant_be_taken_out_stops_granting() {
     let edge = Arc::clone(env.edge());
     env.assign(&assignment(), 3600).await;
     assert_eq!(ask_lan(&env, "ok.example").await, Answered);
-    let state = env._d.data.join("state.json");
-    // A directory where the file was: every write of `state.json` fails. Do not rename an older
-    // snapshot back on top when unblocking, as the convergence loop writes the new state itself.
-    std::fs::remove_file(&state).unwrap();
-    std::fs::create_dir(&state).unwrap();
+    let state = crate::support::block_state_writes(&edge);
     let mut next = assignment();
     next.clients.push(client(60, &["adults"]));
     let (id, _, _) = env.publish(&next, 3600, config(&env.up, None), None);
