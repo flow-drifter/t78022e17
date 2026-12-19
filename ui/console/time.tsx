@@ -1,5 +1,5 @@
 import { ActionHint } from "./hint";
-import { age, queryTime } from "./model";
+import { age, queryTime } from "./routes";
 
 const zone = new Intl.DateTimeFormat().resolvedOptions().timeZone;
 const utc = new Intl.DateTimeFormat("en-GB", {

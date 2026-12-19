@@ -1,0 +1,243 @@
+// End-to-end browser verification of the embedded live console against a real picket-core binary.
+// Run after `npm run build` and rebuilding `picket-core` so Core embeds the fresh ui/dist:
+//   node --test scripts/live-core.test.mjs
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { access, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import path from "node:path";
+import test from "node:test";
+import { chromium } from "playwright-core";
+
+const CORE_BIN = process.env.PICKET_CORE_BIN || path.resolve("../target/debug/picket-core");
+
+async function startCore(dataDir) {
+  execFileSync(CORE_BIN, ["init", "--data-dir", dataDir, "--web-addresses", "127.0.0.1"], {
+    stdio: "pipe",
+  });
+  const initPasswordPath = path.join(dataDir, "initial-password");
+  const initialPassword = (await readFile(initPasswordPath, "utf8")).trim();
+  assert.ok(initialPassword.length > 0, "initial-password should be non-empty");
+
+  const child = spawn(CORE_BIN, ["run", "--any-port", "--data-dir", dataDir], {
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, RUST_LOG: "info" },
+  });
+
+  const adminUrl = await new Promise((resolve, reject) => {
+    let logs = "";
+    const timer = setTimeout(() => {
+      reject(new Error(`picket-core did not start in time. Logs:\n${logs}`));
+    }, 30_000);
+    const onData = (chunk) => {
+      logs += chunk.toString("utf8");
+      const m = /admin:\s*(?:\[::\]|0\.0\.0\.0|127\.0\.0\.1|\[::1\]):(\d+)/.exec(logs);
+      if (m && /picket-core started/.test(logs)) {
+        clearTimeout(timer);
+        resolve(`https://127.0.0.1:${m[1]}`);
+      }
+    };
+    child.stdout.on("data", onData);
+    child.stderr.on("data", onData);
+    child.once("exit", (code) => {
+      clearTimeout(timer);
+      reject(new Error(`picket-core exited early with code ${code}. Logs:\n${logs}`));
+    });
+  });
+
+  return {
+    adminUrl,
+    initialPassword,
+    initPasswordPath,
+    stop: async () => {
+      if (child.exitCode === null) {
+        child.kill("SIGTERM");
+        await new Promise((r) => child.once("exit", r));
+      }
+    },
+  };
+}
+
+test("embedded live UI completes first login, short password setup, theme save, settings save, diagnostics, WS events, and logout against real picket-core", async (t) => {
+  await access(CORE_BIN);
+  const tmpBase = path.resolve("../target/tmp");
+  await mkdir(tmpBase, { recursive: true });
+  const dataDir = await mkdtemp(path.join(tmpBase, "live-core-e2e-"));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+
+  const core = await startCore(dataDir);
+  t.after(() => core.stop());
+
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+
+  const context = await browser.newContext({ ignoreHTTPSErrors: true, colorScheme: "light" });
+  const page = await context.newPage();
+  page.setDefaultTimeout(15_000);
+
+  const errors = [];
+  const wsUrls = [];
+  const status401 = [];
+  const status422 = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  page.on("console", (message) => {
+    if (message.type() === "error") errors.push(message.text());
+  });
+  page.on("response", (res) => {
+    if (res.status() === 401) {
+      status401.push(`${res.request().method()} ${new URL(res.url()).pathname}`);
+    } else if (res.status() === 422) {
+      status422.push(`${res.request().method()} ${new URL(res.url()).pathname}`);
+    }
+  });
+  page.on("websocket", (ws) => wsUrls.push(ws.url()));
+
+  // 1. Embedded index serves with Core's real CSP, external assets, no demo notice, and 404 on missing asset.
+  const indexRes = await page.goto(core.adminUrl + "/");
+  assert.ok(indexRes);
+  assert.equal(indexRes.status(), 200);
+  const csp = indexRes.headers()["content-security-policy"] ?? "";
+  assert.match(csp, /script-src 'self'/);
+  assert.match(csp, /connect-src 'self'/);
+
+  const missingAssetRes = await page.request.get(core.adminUrl + "/assets/definitely-missing-file.js");
+  assert.equal(missingAssetRes.status(), 404);
+
+  await page.getByRole("heading", { name: "Sign in to Picket" }).waitFor();
+  assert.equal(await page.locator("#demo-notice").count(), 0);
+  assert.equal(await page.locator('html[data-theme="light"]').count(), 1);
+
+  // 2. First login with generated initial-password -> FirstRunSetup -> set short password (no 12-char floor).
+  await page.getByLabel("Password").fill(core.initialPassword);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await page.getByRole("heading", { name: "Set administrator password" }).waitFor();
+
+  const shortPassword = "short!";
+  await page.getByLabel("Current password", { exact: true }).fill(core.initialPassword);
+  await page.getByLabel("New password", { exact: true }).fill(shortPassword);
+  await page.getByLabel("Confirm new password", { exact: true }).fill(shortPassword);
+  await page.getByRole("button", { name: "Change password" }).click();
+
+  await page.getByRole("heading", { name: "Overview" }).waitFor();
+  // Core deletes initial-password once changed.
+  await assert.rejects(() => access(core.initPasswordPath));
+
+  // Verify live WebSocket connected to Core's /api/ui/v1/events.
+  await page.waitForFunction(() => !document.querySelector(".live-status"));
+  assert.ok(wsUrls.some((u) => u.endsWith("/api/ui/v1/events")), `Expected WS /events, got ${wsUrls.join(", ")}`);
+
+  // 3. Save Dark theme on account, await the PUT, reload page, verify persistence from Core.
+  const themeSaved = page.waitForResponse(
+    (res) =>
+      res.request().method() === "PUT" &&
+      new URL(res.url()).pathname === "/api/ui/v1/account/preferences" &&
+      res.status() === 200,
+  );
+  await page.getByRole("button", { name: "Switch theme" }).click();
+  await page.getByRole("menuitemradio", { name: "Dark" }).click();
+  await themeSaved;
+  await page.locator('html[data-theme="dark"]').waitFor();
+  await page.reload();
+  await page.getByRole("heading", { name: "Overview" }).waitFor();
+  await page.locator('html[data-theme="dark"]').waitFor();
+
+  // 4. Save real session limit in Administration, reload to verify persistence, test inline validation failure,
+  //    and verify an independent Core settings update pushes to the mounted screen over WebSocket without reload.
+  await page.goto(core.adminUrl + "/admin");
+  await page.getByRole("heading", { name: "Administration" }).waitFor();
+  const idleInput = page.getByRole("spinbutton", { name: "Idle timeout (minutes)" });
+  await idleInput.waitFor();
+  await idleInput.fill("900");
+  await page.getByRole("button", { name: "Apply Changes" }).click();
+  await page.locator(".field-error", { hasText: /must be at least web\.session_idle/i }).waitFor();
+
+  await idleInput.fill("90");
+  await page.getByRole("button", { name: "Apply Changes" }).click();
+  await page.getByText("Changes saved").waitFor();
+
+  await page.reload();
+  await page.getByRole("heading", { name: "Administration" }).waitFor();
+  assert.equal(await page.getByRole("spinbutton", { name: "Idle timeout (minutes)" }).inputValue(), "90");
+
+  // 4b. Verify real WebSocket event invalidation updates a mounted live screen without reload:
+  //     create a manual feed + bundle, open /bundles/e2e-block, then independently save a rule
+  //     to the feed so Core rebuilds the bundle and pushes a bundle_version WS frame.
+  const createFeed = await page.request.post(core.adminUrl + "/api/ui/v1/feeds", {
+    headers: { "X-Picket-UI": "1", "Content-Type": "application/json" },
+    data: { id: "e2e-manual", name: "E2E manual", format: "plain" },
+  });
+  assert.equal(createFeed.status(), 201, await createFeed.text());
+  const createBundle = await page.request.post(core.adminUrl + "/api/ui/v1/bundles", {
+    headers: { "X-Picket-UI": "1", "Content-Type": "application/json" },
+    data: { id: "e2e-block", name: "E2E block", purpose: "block", feeds: [{ feed: "e2e-manual" }] },
+  });
+  assert.equal(createBundle.status(), 201, await createBundle.text());
+
+  await page.goto(core.adminUrl + "/bundles/e2e-block");
+  await page.getByRole("heading", { name: "Bundles" }).waitFor();
+  await page.waitForFunction(() => !document.querySelector(".live-status"));
+  await page.locator(".inspector").getByText("Bundle details").waitFor();
+
+  const readBundleVersion = () =>
+    page.evaluate(() => {
+      for (const row of document.querySelectorAll(".inspector .facts > div")) {
+        const dt = row.querySelector("dt")?.textContent?.trim();
+        if (dt === "Version") return row.querySelector("dd")?.textContent?.trim() ?? "";
+      }
+      return "";
+    });
+  const versionBefore = await readBundleVersion();
+
+  const saveRule = await page.request.put(core.adminUrl + "/api/ui/v1/feeds/e2e-manual/file", {
+    headers: { "X-Picket-UI": "1", "Content-Type": "text/plain" },
+    data: "blocked.example\n",
+  });
+  assert.equal(saveRule.status(), 200);
+
+  // Wait for Core's real WS event to invalidate bundle-status and render the new build version without reload.
+  await page.waitForFunction((prev) => {
+    for (const row of document.querySelectorAll(".inspector .facts > div")) {
+      const dt = row.querySelector("dt")?.textContent?.trim();
+      if (dt === "Version") {
+        const cur = row.querySelector("dd")?.textContent?.trim() ?? "";
+        return cur.length > 0 && cur !== "—" && cur !== prev;
+      }
+    }
+    return false;
+  }, versionBefore);
+
+  // 5. Real Core Diagnostics and Alerts load cleanly, and supported/unavailable routes render honestly.
+  await page.goto(core.adminUrl + "/diagnostics/core");
+  await page.getByRole("heading", { name: "Diagnostics" }).waitFor();
+  await page.locator(".log-lines tbody tr").first().waitFor();
+
+  await page.goto(core.adminUrl + "/alerts");
+  await page.getByRole("heading", { name: "Alerts" }).waitFor();
+
+  await page.goto(core.adminUrl + "/profiles");
+  await page.getByText("Profiles is not connected yet").waitFor();
+
+  await page.goto(core.adminUrl + "/does-not-exist");
+  await page.getByRole("heading", { name: "Page not found", level: 1 }).waitFor();
+
+  // 6. Real logout clears session, returns theme to browser light, old password fails, short password signs back in.
+  await page.getByRole("button", { name: "Account menu" }).click();
+  await page.getByRole("menuitem", { name: "Log out" }).click();
+  await page.getByRole("heading", { name: "Sign in to Picket" }).waitFor();
+  await page.locator('html[data-theme="light"]').waitFor();
+
+  await page.getByLabel("Password").fill(core.initialPassword);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await page.getByText("The password is wrong.").waitFor();
+
+  await page.getByLabel("Password").fill(shortPassword);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await page.getByRole("heading", { name: "Overview" }).waitFor();
+  await page.locator('html[data-theme="dark"]').waitFor();
+
+  // Only the expected 401s (initial unauthenticated GET /session + intentional wrong-password POST /session)
+  // and the expected 422 (intentional invalid session_idle PUT /settings validated by Core) should appear.
+  assert.deepEqual(status401, ["GET /api/ui/v1/session", "POST /api/ui/v1/session"]);
+  assert.deepEqual(status422, ["PUT /api/ui/v1/settings"]);
+  const unexpectedErrors = errors.filter((e) => !/status of (401|422) \(/.test(e));
+  assert.deepEqual(unexpectedErrors, []);
+});

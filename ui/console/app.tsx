@@ -1,4 +1,4 @@
-import { required } from "../demo/required";
+import { required } from "../src/lib/required";
 import { hasDraft, useDiscardPrompt } from "./drafts";
 import { canDuplicate } from "./layers";
 import { RecordTitle } from "./title";
@@ -13,31 +13,12 @@ import {
   useState,
   useRef,
   useMemo,
-  type FocusEvent as ReactFocusEvent,
   type KeyboardEvent as ReactKeyboardEvent,
-  type RefObject,
 } from "react";
 import { createRoot } from "react-dom/client";
 import { Menu } from "@base-ui/react/menu";
 import { Dialog } from "@base-ui/react/dialog";
-import {
-  ArrowLeft,
-  ChevronDown,
-  Contrast,
-  PanelLeftOpen,
-  LogOut,
-  Moon,
-  Plus,
-  PanelLeft,
-  PanelLeftClose,
-  Rows3,
-  Sun,
-  X,
-  RotateCcw,
-  Check,
-  Command,
-  Search,
-} from "lucide-react";
+import { ArrowLeft, Plus, X, RotateCcw, Search } from "lucide-react";
 import { catalogPages, type Area, isArea, newKind } from "./catalog";
 import { CatalogEditor } from "./manage";
 import { LanCA, Backup } from "./recovery";
@@ -46,56 +27,21 @@ import { CoverageDetails, IdsIntegration } from "./ids";
 import { SystemStatus } from "./status";
 import { fieldPath, settingIndex, revealSetting, type SettingHit } from "./setting-search";
 import { SystemSettings, settingsSections } from "./settings";
-import { Settings2 } from "lucide-react";
 import { icons } from "./icons";
-import { Brand } from "./art";
 import { Details } from "./details";
 import { Collection, type ListFilters } from "./collections";
 import { filterKinds } from "./table";
 import { Overview } from "./overview";
-import { pages, session, recent, preset, type TimeSpan, type Data, type Page, type List, type Go, type LinkProps, type SelectTab } from "./model";
+import { pages, session, recent, preset, type TimeSpan, type Data, type Page, type List, type Go, type SelectTab } from "./model";
+import { hasTable, isManagement, link, routeModes, tabPaths, titles, type LinkProps } from "./routes";
+import { ConsoleShell, SignedOutFrame, useApplyTheme, useBrowserDark, type Theme } from "./shell";
 import { readQueryWindow, TimePicker, writeQueryWindow } from "./period";
 import { DeviceLabel, ProfileLabel, FeedIcon, AlertIcon, Toggle } from "./shared";
 import { Administration, Diagnostics } from "./administration";
 import "./styles.css";
 
-const groups: [string, Page[]][] = [
-  ["Workspace", ["overview", "queries", "alerts"]],
-  ["Network", ["clients", "unifi", "networks"]],
-  ["Protection", ["profiles", "feeds", "bundles"]],
-];
-const titles = {
-  ...catalogPages,
-  clients: "Client details",
-  unifi: "Device details",
-  networks: "Network details",
-  queries: "Query details",
-  alerts: "Alert details",
-  profiles: "Profile details",
-  feeds: "Feed details",
-  bundles: "Bundle details",
-};
 const activityPages: Page[] = ["overview", "clients", "unifi", "profiles", "queries", "lookups"];
-const phoneLinks: Page[] = ["overview", "queries", "alerts", "clients", "unifi"];
-const moreLinks = groups.flatMap(([, items]) => items).filter((p) => !phoneLinks.includes(p));
-const sections: [string, Page[]][] = [
-  ["Protection", ["providers", "lookups", "browser", "ids"]],
-  ["DNS", ["upstreams", "groups", "zones", "stores", "ca"]],
-  ["System", ["health", "diagnostics", "settings", "admin", "backup", "proxies", "secrets", "queues"]],
-];
-const modes = new Map([
-  ["settings", "Settings"],
-  ["activity", "Activity"],
-  ["performance", "Performance"],
-  ["records", "Records"],
-  ["coverage", "Coverage"],
-  ["files", "Files"],
-  ["timeline", "Timeline"],
-  ["evidence", "Recorded evidence"],
-  ["history", "History"],
-  ["assignments", "Assignments"],
-]);
-const tabPaths = new Map([...modes].map(([path, label]) => [label, path]));
+const modes = routeModes;
 type Route = {
   page: Page;
   id?: string;
@@ -169,18 +115,6 @@ function pathOf(route: Route, period: TimeSpan, zoom?: TimeSpan) {
   const path = routePathSegments(route, mode);
   return "#" + path.filter(Boolean).join("/") + (params.size ? "?" + params.toString() : "");
 }
-// Let the browser handle new tabs, new windows and the link context menu.
-function link(href: string, activate: () => void): LinkProps {
-  return {
-    href,
-    onClick(event) {
-      if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-      event.preventDefault();
-      activate();
-    },
-  };
-}
-
 type FinderResult = {
   page: Page;
   name: string;
@@ -398,7 +332,6 @@ function FinderResultRow({
     </a>
   );
 }
-
 function Finder({ data, range, go, close }: { data: Data; range: TimeSpan; go: Go; close: () => void }) {
   const input = useRef<HTMLInputElement>(null);
   const [term, setTerm] = useState("");
@@ -479,12 +412,6 @@ function Finder({ data, range, go, close }: { data: Data; range: TimeSpan; go: G
     </Dialog.Root>
   );
 }
-function isManagement(page: Page) {
-  return sections.some(([, items]) => items.includes(page));
-}
-function hasTable(page: Page): page is List {
-  return Object.hasOwn(titles, page);
-}
 function confirmLeavingRoot() {
   return window.confirm("Leave without downloading the replacement root? Devices still need it to trust the new certificates.");
 }
@@ -495,15 +422,12 @@ function navigationIndex(state: unknown) {
 
 // The offline console has one simulated account. Production preferences belong to the signed-in user.
 const themeKey = "picket.demo.admin.theme";
-type Theme = "dark" | "light";
 function resolveConsoleTheme(signedOut: boolean, choice: Theme | null, dark: boolean): Theme {
   if (!signedOut && choice) return choice;
   return dark ? "dark" : "light";
 }
-
 function useConsoleTheme(signedOut: boolean) {
-  const [media] = useState(() => matchMedia("(prefers-color-scheme: dark)"));
-  const [dark, setDark] = useState(media.matches);
+  const dark = useBrowserDark();
   const [choice, setChoice] = useState<Theme | null>(() => {
     try {
       const value = localStorage.getItem(themeKey);
@@ -512,15 +436,8 @@ function useConsoleTheme(signedOut: boolean) {
       return null;
     }
   });
-  useEffect(() => {
-    const update = () => setDark(media.matches);
-    media.addEventListener("change", update);
-    return () => media.removeEventListener("change", update);
-  }, [media]);
   const theme = resolveConsoleTheme(signedOut, choice, dark);
-  useLayoutEffect(() => {
-    document.documentElement.dataset.theme = theme;
-  }, [theme]);
+  useApplyTheme(theme);
   function saveTheme(value: Theme | null) {
     setChoice(value);
     try {
@@ -539,16 +456,12 @@ function SignedOutScreen({ onSignIn }: { onSignIn: () => void }) {
     buttonRef.current?.focus();
   }, []);
   return (
-    <main className="console signed-out">
-      <section>
-        <Brand />
-        <h1>Logged out of Picket</h1>
-        <p>This is a local demo. No password is required.</p>
-        <button ref={buttonRef} className="primary full" onClick={onSignIn}>
-          Log back in as Admin
-        </button>
-      </section>
-    </main>
+    <SignedOutFrame title="Logged out of Picket">
+      <p>This is a local demo. No password is required.</p>
+      <button ref={buttonRef} className="primary full" onClick={onSignIn}>
+        Log back in as Admin
+      </button>
+    </SignedOutFrame>
   );
 }
 
@@ -564,18 +477,6 @@ function initialConsoleRoute(data: Data): Route {
 function resolveInspectorHeading(found: Data[List][number] | undefined, list: List, inspectorTitle: string, data: Data) {
   if (!found || !("name" in found) || list === "alerts") return inspectorTitle;
   return list === "queries" ? data.display(found.name) : found.name;
-}
-
-function themeButtonTitle(choice: Theme | null, theme: Theme) {
-  if (choice === "light") return "Light theme";
-  if (choice === "dark") return "Dark theme";
-  return "Auto · " + (theme === "dark" ? "Dark" : "Light");
-}
-
-function themeButtonIcon(choice: Theme | null) {
-  if (choice === "light") return <Sun />;
-  if (choice === "dark") return <Moon />;
-  return <Contrast />;
 }
 
 function tryInspectorShiftTab(
@@ -633,267 +534,6 @@ function handleAppKeydown(
     e.preventDefault();
     handlers.cycle(e.key === "ArrowUp" ? -1 : 1);
   }
-}
-
-function handleWorkspaceFocusCapture(e: ReactFocusEvent<HTMLElement>, aside: HTMLElement | null) {
-  if (!aside || !e.target.matches(":focus-visible")) return;
-  const edge = aside.getBoundingClientRect().left;
-  if (e.target.getBoundingClientRect().left < edge) return;
-  const backwards =
-    e.relatedTarget instanceof Node &&
-    (e.target.compareDocumentPosition(e.relatedTarget) & Node.DOCUMENT_POSITION_FOLLOWING);
-  if (backwards) {
-    const controls = e.currentTarget.querySelectorAll<HTMLElement>("button:enabled, a[href], [tabindex='0']");
-    const previous = Array.from(controls).findLast((el) =>
-      (el.compareDocumentPosition(e.target) & Node.DOCUMENT_POSITION_FOLLOWING) &&
-      el.offsetWidth && el.getBoundingClientRect().left < edge,
-    );
-    if (previous) {
-      previous.focus();
-      return;
-    }
-  }
-  aside.querySelector<HTMLButtonElement>('[aria-label="Close details"]')?.focus();
-}
-
-function TopHeader({
-  go,
-  rail,
-  setRail,
-  openFinder,
-  choice,
-  theme,
-  saveTheme,
-  data,
-  compact,
-  setCompact,
-  onResetDemo,
-  onSignOut,
-}: {
-  go: Go;
-  rail: boolean;
-  setRail: (next: boolean) => void;
-  openFinder: () => void;
-  choice: Theme | null;
-  theme: Theme;
-  saveTheme: (value: Theme | null) => void;
-  data: Data;
-  compact: boolean;
-  setCompact: (next: boolean) => void;
-  onResetDemo: () => void;
-  onSignOut: () => void;
-}) {
-  return (
-    <header className="top">
-      <a className="brand" {...go.link("overview")}>
-        <Brand />
-        Picket
-      </a>
-      <button
-        className="icon collapse"
-        title="Toggle navigation"
-        aria-label="Toggle navigation"
-        aria-expanded={!rail}
-        onClick={() => setRail(!rail)}
-      >
-        {rail ? <PanelLeft /> : <PanelLeftClose />}
-      </button>
-      <div className="separator" />
-      <button className="global" onClick={openFinder} aria-label="Search Picket">
-        <Search />
-        <span>Search Picket</span>
-        <kbd>{navigator.userAgent.includes("Macintosh") ? <Command /> : "Ctrl"} K</kbd>
-      </button>
-      <div className="top-actions">
-        <span className="demo" title="Offline sample data. Reload to reset edits.">
-          Demo
-        </span>
-        <div className="separator" />
-        <Menu.Root modal={false}>
-          <Menu.Trigger className="icon" aria-label="Switch theme" title={themeButtonTitle(choice, theme)}>
-            {themeButtonIcon(choice)}
-          </Menu.Trigger>
-          <Menu.Portal>
-            <Menu.Positioner className="floating" align="end" sideOffset={8} collisionPadding={8}>
-              <Menu.Popup className="popup theme-menu" aria-label="Theme">
-                <Menu.RadioGroup value={choice ?? "auto"} onValueChange={(next: Theme | "auto") => saveTheme(next === "auto" ? null : next)}>
-                  {([["light", Sun, "Light"], ["dark", Moon, "Dark"], ["auto", Contrast, "Auto"]] as const).map(([value, Icon, label]) => (
-                    <Menu.RadioItem key={value} value={value} className="option" closeOnClick>
-                      <Icon size={16} />{label}
-                      <Menu.RadioItemIndicator><Check size={15} /></Menu.RadioItemIndicator>
-                    </Menu.RadioItem>
-                  ))}
-                </Menu.RadioGroup>
-              </Menu.Popup>
-            </Menu.Positioner>
-          </Menu.Portal>
-        </Menu.Root>
-        <Menu.Root modal={false}>
-          <Menu.Trigger className="avatar" aria-label="Account menu" title="Admin">
-            A
-          </Menu.Trigger>
-          <Menu.Portal>
-            <Menu.Positioner className="floating" align="end" sideOffset={8} collisionPadding={8}>
-              <Menu.Popup className="popup account-menu">
-                <Menu.Group>
-                  <Menu.GroupLabel className="account-label">
-                    <strong>Admin</strong>
-                    <small>Picket v{data.version}</small>
-                  </Menu.GroupLabel>
-                  <Menu.CheckboxItem className="option" checked={compact} onCheckedChange={setCompact}>
-                    <Rows3 size={16} />
-                    Compact rows
-                    <span className="switch" data-checked={compact || undefined} aria-hidden="true">
-                      <span />
-                    </span>
-                  </Menu.CheckboxItem>
-                  <Menu.LinkItem className="option" {...go.link("admin")}>
-                    <icons.admin size={16} /> Administration
-                  </Menu.LinkItem>
-                  <Menu.Item className="option" onClick={onResetDemo}>
-                    <RotateCcw size={16} />
-                    Reset demo data
-                  </Menu.Item>
-                  <Menu.Item className="option" onClick={onSignOut}>
-                    <LogOut size={16} />
-                    Log out
-                  </Menu.Item>
-                </Menu.Group>
-              </Menu.Popup>
-            </Menu.Positioner>
-          </Menu.Portal>
-        </Menu.Root>
-      </div>
-    </header>
-  );
-}
-
-function ConsoleNavigation({
-  page,
-  active,
-  go,
-  inManagement,
-  showManage,
-  manageMode,
-  setManageMode,
-  manageNav,
-  mobileNav,
-  setMobileNav,
-}: {
-  page: Page;
-  active: number;
-  go: Go;
-  inManagement: boolean;
-  showManage: boolean;
-  manageMode?: "labels" | "icons" | "hidden";
-  setManageMode: (next?: "labels" | "icons" | "hidden") => void;
-  manageNav: RefObject<HTMLElement | null>;
-  mobileNav: boolean;
-  setMobileNav: (open: boolean) => void;
-}) {
-  function phoneSections(entries: [string, Page[]][]) {
-    return entries.map(([group, items]) => (
-      <section key={group}>
-        <h3 className="menu-group-title">{group}</h3>
-        {items.map((p) => {
-          const Icon = icons[p];
-          return (
-            <a key={p} className="option" aria-current={page === p ? "page" : undefined} {...go.link(p)}>
-              <Icon size={17} />
-              {pages[p]}
-            </a>
-          );
-        })}
-      </section>
-    ));
-  }
-  function navItem(p: Page) {
-    const Icon = icons[p];
-    const label = p === "alerts" ? `Alerts, ${active} open` : pages[p];
-    return (
-      <a
-        className={phoneLinks.includes(p) ? "navlink" : "navlink overflow-link"}
-        key={p}
-        {...go.link(p)}
-        title={label}
-        aria-label={label}
-        aria-current={p === page ? "page" : undefined}
-      >
-        <Icon />
-        <span>{pages[p]}</span>
-        {p === "alerts" && active > 0 && <b>{active}</b>}
-      </a>
-    );
-  }
-  function navigation(entries: [string, Page[]][]) {
-    return entries.map(([name, items]) => (
-      <div key={name} className="nav-group">
-        <h3>{name}</h3>
-        {items.map(navItem)}
-      </div>
-    ));
-  }
-  return (
-    <>
-      <nav className="sidebar" aria-label="Main navigation">
-        {navigation(groups)}
-        <button
-          className="navlink manage-link overflow-link"
-          title="Manage"
-          aria-label="Manage"
-          aria-expanded={showManage}
-          aria-controls={showManage ? "management" : undefined}
-          aria-current={inManagement ? "location" : undefined}
-          onClick={() => setManageMode(showManage ? "hidden" : "labels")}
-        >
-          <Settings2 />
-          <span>Manage</span>
-        </button>
-        <Dialog.Root open={mobileNav} onOpenChange={setMobileNav}>
-          <Dialog.Trigger className={"nav-more" + (!phoneLinks.includes(page) ? " current" : "")}>
-            More <ChevronDown size={14} />
-          </Dialog.Trigger>
-          <Dialog.Portal>
-            <Dialog.Popup className="mobile-nav">
-              <div className="mobile-nav-heading">
-                <Dialog.Title>Navigation</Dialog.Title>
-                <Dialog.Close className="icon" aria-label="Close navigation">
-                  <X size={19} />
-                </Dialog.Close>
-              </div>
-              <nav className="manage-menu" aria-label="More pages">
-                {phoneSections([["Workspace", moreLinks], ...sections])}
-              </nav>
-            </Dialog.Popup>
-          </Dialog.Portal>
-        </Dialog.Root>
-      </nav>
-      {showManage && (
-        <nav ref={manageNav} id="management" aria-label="Manage" className={"manage-nav " + (manageMode ?? "auto")}>
-          <div className="manage-heading">
-            <strong>Manage</strong>
-            <button
-              className="icon shrink-nav"
-              aria-label="Collapse Manage"
-              title="Collapse Manage"
-              onClick={() => setManageMode("icons")}
-            >
-              <PanelLeftClose size={16} />
-            </button>
-            <button
-              className="icon expand-nav"
-              aria-label="Expand Manage"
-              title="Expand Manage"
-              onClick={() => setManageMode("labels")}
-            >
-              <PanelLeftOpen size={16} />
-            </button>
-          </div>
-          <div className="manage-groups">{navigation(sections)}</div>
-        </nav>
-      )}
-    </>
-  );
 }
 
 function WorkspacePageContent({
@@ -1087,25 +727,8 @@ function resolveRouteView(route: Route, data: Data) {
   };
 }
 
-function useRailState() {
-  const [desktopRail, setDesktopRail] = useState(false);
-  const [tabletRail, setTabletRail] = useState(true);
-  const [narrow, setNarrow] = useState(() => matchMedia("(max-width: 1160px)").matches);
-  useEffect(() => {
-    const media = matchMedia("(max-width: 1160px)");
-    const resize = () => setNarrow(media.matches);
-    media.addEventListener("change", resize);
-    return () => media.removeEventListener("change", resize);
-  }, []);
-  return narrow ? ([tabletRail, setTabletRail] as const) : ([desktopRail, setDesktopRail] as const);
-}
-
 function initialQueryWindow(page: Page) {
   return activityPages.includes(page) ? readQueryWindow() : { period: preset(24) };
-}
-
-function consoleClassName(rail: boolean, compact: boolean, selected: boolean) {
-  return ["console", rail ? "rail" : "", compact ? "compact" : "", selected ? "inspecting" : ""].join(" ");
 }
 
 function inspectorKeyFor(page: Page, id: string | undefined, from: string | undefined, reset: number, data: Data) {
@@ -1133,12 +756,6 @@ function App() {
   const { theme, choice, saveTheme } = useConsoleTheme(signedOut);
   const inManagement = isManagement(page);
   const [manageMode, setManageMode] = useState<"labels" | "icons" | "hidden">();
-  const showManage = manageMode ? manageMode !== "hidden" : inManagement;
-  const [rail, setRail] = useRailState();
-  const manageNav = useRef<HTMLElement>(null);
-  useLayoutEffect(() => {
-    if (showManage) manageNav.current?.querySelector('[aria-current="page"]')?.scrollIntoView({ block: "nearest" });
-  }, [page, showManage, manageMode]);
   const [compact, setCompact] = useState(false);
 
   const [{ period, zoom }, setWindow] = useState<{ period: TimeSpan; zoom?: TimeSpan }>(() => initialQueryWindow(page));
@@ -1410,108 +1027,114 @@ function App() {
   };
   const inspectorKey = inspectorKeyFor(page, id, route.from, reset, data);
   return (
-    <div onSubmitCapture={() => say("")} className={consoleClassName(rail, compact, selected)}>
-      <TopHeader
-        go={go}
-        rail={rail}
-        setRail={setRail}
-        openFinder={() => setFinder(true)}
-        choice={choice}
-        theme={theme}
-        saveTheme={saveTheme}
-        data={data}
-        compact={compact}
-        setCompact={setCompact}
-        onResetDemo={() =>
-          guard(() => {
-            setFollow(false);
-            const next = session();
-            setDemo(next);
-            refresh(next.read());
-            resetPanel((v) => v + 1);
-            setTab("Overview");
-            say("Demo data restored");
-          })
-        }
-        onSignOut={() => guard(() => setSignedOut(true))}
-      />
-      <ConsoleNavigation
+    <ConsoleShell
+      page={page}
+      go={go}
+      activeAlerts={active}
+      version={data.version}
+      userLabel="Admin"
+      theme={theme}
+      themeChoice={choice}
+      onThemeChange={saveTheme}
+      compact={compact}
+      onCompactChange={setCompact}
+      selected={selected}
+      onOpenFinder={() => setFinder(true)}
+      mobileNav={mobileNav}
+      onMobileNavChange={setMobileNav}
+      manageMode={manageMode}
+      onManageModeChange={setManageMode}
+      onLogOut={() => guard(() => setSignedOut(true))}
+      onSubmitCapture={() => say("")}
+      inspectorRef={panel}
+      toast={toast}
+      topExtras={
+        <>
+          <span className="demo" title="Offline sample data. Reload to reset edits.">
+            Demo
+          </span>
+          <div className="separator" />
+        </>
+      }
+      accountMenuExtras={
+        <Menu.Item
+          className="option"
+          onClick={() =>
+            guard(() => {
+              setFollow(false);
+              const next = session();
+              setDemo(next);
+              refresh(next.read());
+              resetPanel((v) => v + 1);
+              setTab("Overview");
+              say("Demo data restored");
+            })
+          }
+        >
+          <RotateCcw size={16} />
+          Reset demo data
+        </Menu.Item>
+      }
+      inspector={
+        selected && (
+          <aside className="inspector" tabIndex={-1} ref={panel} aria-label={create ? draftTitle : inspectorTitle}>
+            <InspectorContent
+              key={inspectorKey}
+              page={inspectorPage}
+              id={id}
+              createTitle={create ? draftTitle : ""}
+              heading={heading}
+              context={ctx}
+              dismiss={dismiss}
+            />
+          </aside>
+        )
+      }
+      overlays={
+        <>
+          {dependency && <DependencyPanel request={dependency} context={ctx} close={() => createDependency(undefined)} />}
+          {dialog}
+          {finder && <Finder data={data} range={range} go={go} close={() => setFinder(false)} />}
+        </>
+      }
+    >
+      <PageHeading
         page={page}
-        active={active}
-        go={go}
-        inManagement={inManagement}
-        showManage={showManage}
-        manageMode={manageMode}
-        setManageMode={setManageMode}
-        manageNav={manageNav}
-        mobileNav={mobileNav}
-        setMobileNav={setMobileNav}
+        data={data}
+        createTitle={createTitle}
+        kind={kind}
+        createLink={routeLink({ page, search, filters: route.filters, create: true })}
+        following={following}
+        id={id}
+        search={search}
+        filters={route.filters}
+        range={range}
+        showClock={showClock}
+        navigate={navigate}
+        setWindow={setWindow}
+        setFollow={setFollow}
       />
-      <main
-        className="workspace"
-        key={page}
-        onFocusCapture={(e) => handleWorkspaceFocusCapture(e, panel.current)}
-      >
-        <PageHeading
-          page={page}
-          data={data}
-          createTitle={createTitle}
-          kind={kind}
-          createLink={routeLink({ page, search, filters: route.filters, create: true })}
-          following={following}
-          id={id}
-          search={search}
-          filters={route.filters}
-          range={range}
-          showClock={showClock}
-          navigate={navigate}
-          setWindow={setWindow}
-          setFollow={setFollow}
-        />
-        <WorkspacePageContent
-          page={page}
-          id={id}
-          search={search}
-          filters={route.filters}
-          reset={reset}
-          searchRun={searchRun}
-          ctx={ctx}
-          period={period}
-          zoom={zoom}
-          range={range}
-          following={following}
-          setFollow={setFollow}
-          setZoom={setZoom}
-          rowRoute={rowRoute}
-          selectRow={selectRow}
-          navigate={navigate}
-          route={route}
-          setIds={setIds}
-        />
-      </main>
-      {selected && (
-        <aside className="inspector" tabIndex={-1} ref={panel} aria-label={create ? draftTitle : inspectorTitle}>
-          <InspectorContent
-            key={inspectorKey}
-            page={inspectorPage}
-            id={id}
-            createTitle={create ? draftTitle : ""}
-            heading={heading}
-            context={ctx}
-            dismiss={dismiss}
-          />
-        </aside>
-      )}
-      {dependency && <DependencyPanel request={dependency} context={ctx} close={() => createDependency(undefined)} />}
-      {dialog}
-      {finder && <Finder data={data} range={range} go={go} close={() => setFinder(false)} />}
-      {toast && (
-        <output className="toast">
-          <Check size={16} />
-          {toast}
-        </output>
-      )}
-    </div>
+      <WorkspacePageContent
+        page={page}
+        id={id}
+        search={search}
+        filters={route.filters}
+        reset={reset}
+        searchRun={searchRun}
+        ctx={ctx}
+        period={period}
+        zoom={zoom}
+        range={range}
+        following={following}
+        setFollow={setFollow}
+        setZoom={setZoom}
+        rowRoute={rowRoute}
+        selectRow={selectRow}
+        navigate={navigate}
+        route={route}
+        setIds={setIds}
+      />
+    </ConsoleShell>
   );
 }
 createRoot(required(document.getElementById("root"), "root element")).render(<App />);

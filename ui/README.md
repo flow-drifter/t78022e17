@@ -1,11 +1,10 @@
 # Picket web console
 
-The normal build and offline demo use the same React screens in [console](console/README.md).
-They currently run with sample data. Changes stay in memory and reset on reload.
-Do not use real credentials. Core's API still operates independently.
-[Live access](https://github.com/flow-drifter/t78022e17/issues/993) and
-[test restoration](https://github.com/flow-drifter/t78022e17/issues/994) are tracked under
-[the redesign checklist](https://github.com/flow-drifter/t78022e17/issues/932).
+The live embedded build (`ui/dist`, built from `src/main.tsx`) talks directly to `picket-core`
+using the generated UI API contract (`src/api/`). The standalone demo (`npm run demo` and
+`npm run build:console`, built from `console/app.tsx`) runs offline against the in-memory
+simulator in `demo/` and shares the same shell and UI primitives. Build-time isolation checks keep
+demo fixtures, simulated accounts, and demo controls out of `ui/dist`.
 
 ## Commands
 
@@ -13,13 +12,14 @@ Use the Node version pinned in the repository's `.node-version`. Run these comma
 
 ```sh
 npm ci
-npm run dev           # Local demo, also available as npm run demo
-npm run build         # Type-check and build ui/dist for Core
-npm run build:console # Self-contained target/console/Picket.html in the repository root
+npm run dev           # Live dev server proxying /api to PICKET_CORE_DEV_URL (default https://127.0.0.1:8443)
+npm run demo          # Local offline demo (never proxies to Core)
+npm run build         # Type-check and build live ui/dist for Core
+npm run build:console # Self-contained offline target/console/Picket.html in the repository root
 npm run lint
 npm test -- --maxWorkers=8
 ./node_modules/.bin/playwright-core install --only-shell chromium
-npm run test:layout   # Check the built ui/dist under the Core content security policy
+npm run test:layout   # Check the built live ui/dist under Core's content security policy
 node console/verify-consistency.mjs
 node console/verify-links.mjs
 node console/verify-volume.mjs

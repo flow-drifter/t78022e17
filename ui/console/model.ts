@@ -13,7 +13,39 @@ import type { AsyncWaterfall, Explanation, Chart, IdentityInfo, JobsView } from 
 import schema from "../src/api/openapi.json";
 import fixtures from "virtual:review-data";
 import { uniFi, mac, gatewayOf, ids as networkIds } from "../demo/unifi";
-import { creation, demoId, ruleId, catalogPages, specs, initialCatalog, entry, trustStore, type Entry, type Area } from "./catalog";
+import { creation, demoId, entry, initialCatalog, ruleId, specs, trustStore, type Area, type Entry } from "./catalog";
+import {
+  age,
+  countLabel,
+  fmt,
+  memory,
+  names,
+  pages,
+  queryTime,
+  severityRank,
+  windowTime,
+  type Go,
+  type LinkProps,
+  type List,
+  type Page,
+  type SelectTab,
+} from "./routes";
+export {
+  age,
+  countLabel,
+  fmt,
+  memory,
+  names,
+  pages,
+  queryTime,
+  severityRank,
+  windowTime,
+  type Go,
+  type LinkProps,
+  type List,
+  type Page,
+  type SelectTab,
+};
 import { feedRuns, includesDns, recordManualRun, seed, LISTED, hex, startBuild, type DemoBundle } from "../demo/seed";
 import { demoRetentionH } from "../demo/system";
 import { trialStarted, wouldBlocks } from "../demo/protect";
@@ -55,35 +87,6 @@ const clock = Math.floor(Date.now() / 1000) * 1000;
 const now = sample && Number.isSafeInteger(sample) && sample <= clock && sample >= clock - 72 * 3600000 ? sample : clock;
 export const sampleTime = now;
 export const MAX_ALLOW_HOURS = 72;
-export const pages = {
-  overview: "Overview",
-  settings: "Settings",
-  health: "System status",
-  browser: "Browser integration",
-  admin: "Administration",
-  diagnostics: "Diagnostics",
-  ids: "IDS integration",
-  ca: "LAN CA",
-  backup: "Backup and recovery",
-  queries: "Queries",
-  alerts: "Alerts",
-  clients: "Client Devices",
-  unifi: "UniFi Devices",
-  networks: "Networks",
-  profiles: "Profiles",
-  feeds: "Feeds",
-  bundles: "Bundles",
-  ...catalogPages,
-};
-export type Page = keyof typeof pages;
-export type List = Exclude<
-  Page,
-  "admin" | "diagnostics" | "overview" | "settings" | "health" | "browser" | "ids" | "ca" | "backup"
->;
-export type LinkProps = { href: string; onClick: React.MouseEventHandler<HTMLAnchorElement> };
-type Navigation<T extends unknown[]> = ((...args: T) => void) & { link: (...args: T) => LinkProps };
-export type Go = Navigation<[page: Page, id?: string, search?: string, tab?: "Settings" | "Files" | "Coverage" | "Records", field?: string]>;
-export type SelectTab = Navigation<[tab: string]>;
 export type Log = LogRecord & { returnedRecords?: string[]; async_waterfall?: AsyncWaterfall; trials?: ReturnType<typeof wouldBlocks> };
 // Keep the shared demo's Quad9 references aligned with the standalone fixture across reloads.
 export const lookupId = (id: string) => (id === "q9" ? "3dd91e3a-52e5-4275-a015-4f73b0e7813d" : id);
@@ -100,44 +103,6 @@ export const corePortDefaults = {
   downloads: services.downloads.default.port,
   edge_api: services.edge_api.default.port,
   metrics: services.metrics.default.port,
-};
-export const countLabel = (n: number, singular: string) => `${n} ${singular}${(n === 1 ? "" : "s")}`;
-export const fmt = (n: number) => n.toLocaleString("en-US");
-export function age(t?: string | number | null, at = Date.now()) {
-  if (!t) return "—";
-  const ms = typeof t === "string" ? Date.parse(t) : t * 1000;
-  const minutes = Math.max(0, Math.floor((at - ms) / 60000));
-  if (minutes < 1) return "Just now";
-  if (minutes < 60) return `${minutes}m ago`;
-  if (minutes < 1440) return `${Math.floor(minutes / 60)}h ago`;
-  return `${Math.floor(minutes / 1440)}d ago`;
-}
-const stamp = new Intl.DateTimeFormat("en-GB", {
-  day: "2-digit",
-  month: "short",
-  year: "numeric",
-  hour: "2-digit",
-  minute: "2-digit",
-  second: "2-digit",
-});
-export const queryTime = (t: number | string) => stamp.format(new Date(t)).replace(",", "");
-const tick = new Intl.DateTimeFormat("en-GB", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
-export const windowTime = (t: number) => tick.format(t).replace(",", "");
-export function memory(b: number) {
-  if (b === 0) return "0 MB";
-  if (b < 10000) return "<0.01 MB";
-  return (b / 1e6).toFixed(2) + " MB";
-}
-export const severityRank = { critical: 3, warning: 2, info: 1 };
-export const names: Record<string, string> = {
-  allow: "Allowed",
-  block: "Blocked",
-  refused: "Refused",
-  servfail: "Failed",
-  rewrite: "Rewritten",
-  reference: "Reference",
-  lookup_scope: "Lookup scope",
-  ids: "IDS",
 };
 export const publishesIds = (purpose: string) => ["block", "allow", "ids"].includes(purpose);
 export const purpose = (p: string) => ({ allow: "Allow", block: "Block" })[p] || names[p] || p;

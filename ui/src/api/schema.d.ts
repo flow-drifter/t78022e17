@@ -41,6 +41,42 @@ export type AcceptOutcome = {
 };
 
 /**
+ * Request body for `PUT account/preferences`.
+ */
+export type AccountPreferences = {
+    /**
+     * Theme override (`light` or `dark`), or `null` to follow the browser.
+     */
+    theme: ThemeChoice;
+};
+
+/**
+ * The signed-in account's details and saved UI preferences.
+ */
+export type AccountView = {
+    /**
+     * True while the account still uses the generated initial password from `picket-core init`.
+     */
+    initial_password: boolean;
+    /**
+     * When the local password was last set (RFC 3339), if stored by core.
+     */
+    password_changed_at?: string | null;
+    /**
+     * What verified its credentials (`local`).
+     */
+    provider: string;
+    /**
+     * Saved UI theme override (`light` or `dark`), or `null` to follow the browser.
+     */
+    theme?: UiTheme | null;
+    /**
+     * The account name (`admin`).
+     */
+    user: string;
+};
+
+/**
  * A failed activation attempt.
  */
 export type ActivationFailure = {
@@ -6167,7 +6203,7 @@ export type PasswordChange = {
      */
     current: string;
     /**
-     * At least 12 characters, at most 1024 bytes, no control characters.
+     * Non-empty, at most 1024 bytes, no control characters.
      */
     new: string;
 };
@@ -9400,6 +9436,11 @@ export type TemporaryAllows = {
     self_service?: boolean;
 };
 
+/**
+ * Required nullable theme field for `PUT account/preferences` (`light`, `dark`, or `null`).
+ */
+export type ThemeChoice = UiTheme | null;
+
 export type Tier = 'hot' | 'cold' | 'auto';
 
 /**
@@ -9777,6 +9818,11 @@ export type UiEventFrame = {
     data: LaggedEvent;
     type: 'lagged';
 };
+
+/**
+ * Saved per-account UI theme override (`None` follows the browser).
+ */
+export type UiTheme = 'light' | 'dark';
 
 export type UnavailableView = {
     bundle: string;
@@ -10377,6 +10423,35 @@ export type DatasetHeader = string;
 
 export type UiMutationHeader = '1';
 
+export type GetAccountData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/api/ui/v1/account';
+};
+
+export type GetAccountErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type GetAccountError = GetAccountErrors[keyof GetAccountErrors];
+
+export type GetAccountResponses = {
+    /**
+     * Success
+     */
+    200: AccountView;
+};
+
+export type GetAccountResponse = GetAccountResponses[keyof GetAccountResponses];
+
 export type ChangePasswordData = {
     body: PasswordChange;
     headers: {
@@ -10409,7 +10484,7 @@ export type ChangePasswordErrors = {
      */
     413: Error;
     /**
-     * `invalid`: the new password breaks the rules (at least 12 characters, at most 1024 bytes, no control characters). Nothing changed.
+     * `invalid`: the new password breaks the rules (non-empty, at most 1024 bytes, no control characters). Nothing changed.
      */
     422: Error;
     /**
@@ -10436,6 +10511,50 @@ export type ChangePasswordResponses = {
 };
 
 export type ChangePasswordResponse = ChangePasswordResponses[keyof ChangePasswordResponses];
+
+export type PutAccountPreferencesData = {
+    body: AccountPreferences;
+    headers: {
+        'X-Picket-UI': '1';
+        /**
+         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
+         */
+        'X-Picket-Dataset'?: string;
+    };
+    path?: never;
+    query?: never;
+    url: '/api/ui/v1/account/preferences';
+};
+
+export type PutAccountPreferencesErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     */
+    409: Error;
+    /**
+     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
+     */
+    503: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type PutAccountPreferencesError = PutAccountPreferencesErrors[keyof PutAccountPreferencesErrors];
+
+export type PutAccountPreferencesResponses = {
+    /**
+     * Success
+     */
+    200: AccountView;
+};
+
+export type PutAccountPreferencesResponse = PutAccountPreferencesResponses[keyof PutAccountPreferencesResponses];
 
 export type ListAlertKindsData = {
     body?: never;
@@ -19456,6 +19575,8 @@ export interface components {
   schemas: {
     AcceptBody: AcceptBody;
     AcceptOutcome: AcceptOutcome;
+    AccountPreferences: AccountPreferences;
+    AccountView: AccountView;
     ActivationFailure: ActivationFailure;
     ActivationState: ActivationState;
     ActivationStatus: ActivationStatus;
@@ -19935,6 +20056,7 @@ export interface components {
     TempAllowEvent: TempAllowEvent;
     TempAllowView: TempAllowView;
     TemporaryAllows: TemporaryAllows;
+    ThemeChoice: ThemeChoice;
     Tier: Tier;
     TopItem: TopItem;
     TopList: TopList;
@@ -19955,6 +20077,7 @@ export interface components {
     TypeChange: TypeChange;
     TypeCounts: TypeCounts;
     UiEventFrame: UiEventFrame;
+    UiTheme: UiTheme;
     UnavailableView: UnavailableView;
     UnifiSettings: UnifiSettings;
     UpdateBucket: UpdateBucket;
@@ -19992,7 +20115,9 @@ export interface components {
 }
 
 export interface operations {
+  getAccount: { method: "GET"; data: GetAccountData; response: GetAccountResponse };
   changePassword: { method: "POST"; data: ChangePasswordData; response: ChangePasswordResponse };
+  putAccountPreferences: { method: "PUT"; data: PutAccountPreferencesData; response: PutAccountPreferencesResponse };
   listAlertKinds: { method: "GET"; data: ListAlertKindsData; response: ListAlertKindsResponse };
   deleteAlerts: { method: "DELETE"; data: DeleteAlertsData; response: DeleteAlertsResponse };
   listAlerts: { method: "GET"; data: ListAlertsData; response: ListAlertsResponse };

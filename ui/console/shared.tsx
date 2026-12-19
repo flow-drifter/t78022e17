@@ -1,41 +1,73 @@
 import { ChartFilters, ChartTotal, DecisionFilters, decisionColours } from "./chart-filters";
-import { required } from "../demo/required";
+import { required } from "../src/lib/required";
 import { timestamp } from "./time";
-import { newKind } from "./catalog";
-import { createContext, useId, useRef, useState, type ComponentProps, type ReactNode } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import { DeviceArt } from "./art";
-import { Select } from "@base-ui/react/select";
-import { Popover } from "@base-ui/react/popover";
-import { Tabs } from "@base-ui/react/tabs";
-import { Switch } from "@base-ui/react/switch";
 import {
-  type LucideIcon,
-  Check,
-  CircleQuestionMark,
   Funnel,
-  RotateCcw,
   X,
   ChevronDown,
-  ChevronRight,
   ArrowUpRight,
-  Info,
-  TriangleExclamationPoint,
-  Bell,
   Monitor,
-  Binoculars,
-  ChartColumn,
-  Gauge,
   File,
-  Files,
-  List,
   Shuffle,
-  ChartGantt,
-  FileSearch,
-  Search,
-  RotateCcwClock,
-  Settings,
-  Network,
 } from "lucide-react";
+import {
+  AlertIcon,
+  Choice,
+  ClearErrorContext,
+  FactList,
+  Identity,
+  InheritedField,
+  LinkRow,
+  ListSearch,
+  MultiCheck,
+  Note,
+  Panels,
+  Pop,
+  Section,
+  SettingInput,
+  SettingLabel,
+  SettingsGroup,
+  State,
+  Toggle,
+  alertColour,
+  alertTone,
+  editMark,
+  settingCaption,
+  type ChoiceOption,
+  type Dependency,
+  type FactRow,
+  type PanelItem,
+} from "./primitives";
+export {
+  AlertIcon,
+  Choice,
+  ClearErrorContext,
+  FactList,
+  Identity,
+  InheritedField,
+  LinkRow,
+  ListSearch,
+  MultiCheck,
+  Note,
+  Panels,
+  Pop,
+  Section,
+  SettingInput,
+  SettingLabel,
+  SettingsGroup,
+  State,
+  Toggle,
+  alertColour,
+  alertTone,
+  editMark,
+  settingCaption,
+  type ChoiceOption,
+  type Dependency,
+  type FactRow,
+  type PanelItem,
+};
 import {
   buckets,
   tickTime,
@@ -49,12 +81,8 @@ import {
   type Feed,
   type Go,
   type Log,
-  type Page,
-  type SelectTab,
   type TimeSpan,
 } from "./model";
-
-export const ClearErrorContext = createContext<(() => void) | undefined>(undefined);
 
 export function withUniqueKeys<T>(items: readonly T[], baseKey: (item: T) => string) {
   const counts = new Map<string, number>();
@@ -65,11 +93,6 @@ export function withUniqueKeys<T>(items: readonly T[], baseKey: (item: T) => str
     return { item, key: seen === 0 ? base : `${base}#${seen}` };
   });
 }
-
-export function editMark(edited?: boolean) {
-  return edited ? { "data-edited": true, "aria-description": "Unsaved change" } : {};
-}
-
 export function OverrideFilter({
   title,
   count,
@@ -117,324 +140,6 @@ export function EmptyOverrides({ showAll }: { showAll: () => void }) {
   );
 }
 
-// Keep the full name for assistive technology, setting search and deep links.
-// Only fixed numeric units move beside the value. Qualifiers like (UTC) stay put.
-export function settingCaption(label: string) {
-  const match = / \((days|minutes|seconds|ms|MiB|%)\)$/.exec(label);
-  return match ? { text: label.slice(0, match.index), unit: match[1] } : { text: label };
-}
-
-export function SettingInput(props: ComponentProps<"input"> & { "aria-label": string }) {
-  const { unit } = settingCaption(props["aria-label"]);
-  if (!unit) return <input {...props} />;
-  return (
-    <span className="unit-input" data-unit={unit}>
-      <input {...props} />
-      <span aria-hidden="true">{unit}</span>
-    </span>
-  );
-}
-
-export function SettingLabel({ label, help, htmlFor }: { label: string; help?: string; htmlFor?: string }) {
-  const { text } = settingCaption(label);
-  const caption = htmlFor ? <label htmlFor={htmlFor}>{text}</label> : text;
-  if (!help) return caption;
-  return (
-    <span className="setting-label">
-      {caption}
-      <Popover.Root modal={false}>
-        <Popover.Trigger type="button" className="setting-help" aria-label={"Help for " + label} openOnHover closeDelay={100}>
-          <CircleQuestionMark size={14} aria-hidden />
-        </Popover.Trigger>
-        <Popover.Portal>
-          <Popover.Positioner className="floating" side="top" sideOffset={5} collisionPadding={10}>
-            <Popover.Popup className="popup setting-explanation">
-              <Popover.Title>{text}</Popover.Title>
-              <Popover.Description>{help}</Popover.Description>
-            </Popover.Popup>
-          </Popover.Positioner>
-        </Popover.Portal>
-      </Popover.Root>
-    </span>
-  );
-}
-
-export function InheritedField({
-  label,
-  headingIcon: Icon,
-  resetLabel,
-  help,
-  description,
-  source = "Picket default",
-  baseline,
-  reset,
-  children,
-  inline = false,
-}: {
-  label: string;
-  headingIcon?: LucideIcon;
-  resetLabel?: string;
-  source?: string;
-  description?: string;
-  help?: string;
-  baseline: string;
-  reset?: () => void;
-  children: ReactNode;
-  inline?: boolean;
-}) {
-  const status = reset ? "Overridden" : source;
-  const caption = <SettingLabel label={label} help={help} />;
-  const { unit } = settingCaption(label);
-  return (
-    <fieldset className={"inherited-field" + (inline ? " edge-field" : "")} aria-label={label + " · " + status}>
-      <div className={Icon ? "field-source section-title" : "field-source"}>
-        {Icon ? <h3><Icon size={16} aria-hidden />{caption}</h3> : caption}
-        {description && <small className="field-description">{description}</small>}
-        <small className={reset ? "blue" : "muted"} title={status}>
-          {status}
-        </small>
-      </div>
-      {children}
-      {reset && (
-        <button
-          type="button"
-          className="icon reset-field"
-          title={"Reset to " + source + " · " + baseline + (unit && baseline !== "No cap" ? " " + unit : "")}
-          aria-label={resetLabel ?? "Reset " + label + " to default"}
-          onClick={reset}
-        >
-          <RotateCcw size={14} />
-        </button>
-      )}
-    </fieldset>
-  );
-}
-
-// The option or button owns the selected state and keyboard interaction.
-export function MultiCheck() {
-  return (
-    <span className="multi-check" aria-hidden>
-      <Check size={12} strokeWidth={3} />
-    </span>
-  );
-}
-
-export type Dependency = {
-  page: "groups" | "proxies" | "secrets" | "stores" | "queues";
-  select: (id: string) => void;
-  trigger: React.RefObject<HTMLButtonElement | null>;
-  unifi?: boolean;
-  coreRequired?: boolean;
-  encrypted?: boolean;
-  lookup?: boolean;
-  independent?: boolean;
-};
-
-export type ChoiceOption = { value: string; label: ReactNode };
-
-export function Choice({
-  value,
-  options,
-  label,
-  onChange,
-  small = false,
-  create,
-  unavailable,
-  inherited,
-  edited,
-}: {
-  value: string;
-  options: readonly ChoiceOption[];
-  label: string;
-  onChange: (id: string) => void;
-  small?: boolean;
-  unavailable?: (id: string) => string | undefined;
-  create?: Omit<Dependency, "select" | "trigger"> & { open: (request: Dependency) => void };
-  inherited?: ReactNode;
-  edited?: boolean;
-}) {
-  const trigger = useRef<HTMLButtonElement>(null);
-  const selected = options.find((opt) => opt.value === value)?.label;
-  const items: ChoiceOption[] = create
-    ? [...options, { value: "$create", label: <span className="blue">+ Create {newKind(create.page)}</span> }]
-    : [...options];
-  return (
-    <Select.Root
-      modal={false}
-      value={inherited !== undefined && selected === undefined ? null : value}
-      onValueChange={(v) => {
-        if (create && v === "$create") {
-          const { open, ...request } = create;
-          open({ ...request, select: onChange, trigger });
-        } else if (v !== null) onChange(v);
-      }}
-      items={items}
-    >
-      <Select.Trigger ref={trigger} {...editMark(edited)} className={"choice" + (small ? " small" : "")} aria-label={label}>
-        <Select.Value
-          className="choice-value"
-          title={typeof selected === "string" ? selected : undefined}
-          placeholder={inherited}
-        >
-          {value === "" ? inherited : undefined}
-        </Select.Value>
-        <Select.Icon>
-          <ChevronDown size={14} />
-        </Select.Icon>
-      </Select.Trigger>
-      <Select.Portal>
-        <Select.Positioner className="floating" sideOffset={6} align="start" alignItemWithTrigger={false}>
-          <Select.Popup className="popup choices">
-            <Select.List>
-              {items.map((opt) => {
-                const reason = unavailable?.(opt.value);
-                return (
-                  <Select.Item className="option" key={opt.value} value={opt.value} disabled={!!reason}>
-                    <Select.ItemText>{opt.label}</Select.ItemText>
-                    {reason ? <small>{reason}</small> : <Check className="single-check" aria-hidden size={14} />}
-                  </Select.Item>
-                );
-              })}
-            </Select.List>
-          </Select.Popup>
-        </Select.Positioner>
-      </Select.Portal>
-    </Select.Root>
-  );
-}
-export function Pop({
-  trigger,
-  label,
-  children,
-  active = false,
-  buttonClass = "icon",
-}: {
-  trigger: ReactNode;
-  label: string;
-  children: ReactNode;
-  active?: boolean;
-  buttonClass?: string;
-}) {
-  return (
-    <Popover.Root modal={false}>
-      <Popover.Trigger className={buttonClass + (active ? " selected" : "")} aria-label={label} title={label}>
-        {trigger}
-      </Popover.Trigger>
-      <Popover.Portal>
-        <Popover.Positioner className="floating" sideOffset={8} align="end" collisionPadding={10}>
-          <Popover.Popup className="popup pop">
-            <Popover.Title className="pop-title">{label}</Popover.Title>
-            {children}
-          </Popover.Popup>
-        </Popover.Positioner>
-      </Popover.Portal>
-    </Popover.Root>
-  );
-}
-export function Toggle({
-  value,
-  onChange,
-  label,
-  help,
-  inline,
-  edited,
-}: {
-  value: boolean;
-  onChange: (v: boolean) => void;
-  label: string;
-  help?: string;
-  inline?: boolean;
-  edited?: boolean;
-}) {
-  const id = useId();
-  const control = (
-    <Switch.Root id={help ? id : undefined} aria-label={label} className="switch" {...editMark(edited)} checked={value} onCheckedChange={onChange}>
-      <Switch.Thumb />
-    </Switch.Root>
-  );
-  if (inline) return control;
-  if (help) return (
-    <div className="setting">
-      <SettingLabel label={label} help={help} htmlFor={id} />
-      {control}
-    </div>
-  );
-  return (
-    <label className="setting">
-      <span>{label}</span>
-      {control}
-    </label>
-  );
-}
-const panelIcons = {
-  Overview: Binoculars,
-  Timeline: ChartGantt,
-  "Recorded evidence": FileSearch,
-  History: RotateCcwClock,
-  Activity: ChartColumn,
-  Performance: Gauge,
-  Records: List,
-  File,
-  Files,
-  Settings,
-  Assignments: Network,
-};
-export type PanelItem = { label: keyof typeof panelIcons; content: ReactNode };
-
-export function Panels({
-  items,
-  tab,
-  setTab,
-}: {
-  items: readonly PanelItem[];
-  tab: string;
-  setTab: SelectTab;
-}) {
-  return (
-    <Tabs.Root
-      className="detail-tabs"
-      value={items.some((item) => item.label === tab) ? tab : items[0]?.label ?? ""}
-      onValueChange={(v) => setTab(String(v))}
-    >
-      <Tabs.List className="tabs" aria-label="Details">
-        {items.map(({ label: n }) => {
-          const Icon = panelIcons[n];
-          return (
-            <Tabs.Tab
-              key={n}
-              value={n}
-              aria-label={n}
-              nativeButton={false}
-              render={<a href={setTab.link(n).href} />}
-              onClick={(event) => {
-                if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) event.preventBaseUIHandler();
-                else event.preventDefault();
-              }}
-            >
-              <Icon size={19} aria-hidden />
-              <span className="tab-label" aria-hidden>
-                {n}
-              </span>
-            </Tabs.Tab>
-          );
-        })}
-      </Tabs.List>
-      {items.map(({ label: n, content }) => (
-        <Tabs.Panel data-panel={n} keepMounted={n === "Settings" || n === "Records"} className="tab-body" value={n} key={n}>
-          {content}
-        </Tabs.Panel>
-      ))}
-    </Tabs.Root>
-  );
-}
-export function State({ tone = "gray", attention, children }: { tone?: string; attention?: boolean; children: ReactNode }) {
-  return (
-    <span className={"state " + tone}>
-      {attention && <AlertIcon severity={tone === "red" ? "critical" : "warning"} size={16} />}
-      {children}
-    </span>
-  );
-}
 type InventoryDevice = Data["unifi"][number];
 
 export function DeviceLabel({ device, detail, go }: { device: InventoryDevice; detail?: ReactNode; go?: Go }) {
@@ -473,14 +178,6 @@ export function GatewayLabel({ data, edge, go }: { data: Data; edge: string; go?
   const gatewayId = data.edges.find((e) => e.id === edge)?.gatewayId;
   const gateway = data.unifi.find((d) => d.id === gatewayId);
   return gateway ? <DeviceLabel device={gateway} go={go} /> : data.edge(edge);
-}
-export function ListSearch({ label, ...props }: ComponentProps<"input"> & { label: string }) {
-  return (
-    <label className="source-search">
-      <Search />
-      <input type="search" aria-label={label} placeholder={label} {...props} />
-    </label>
-  );
 }
 
 function ProfileChoices({ data, profiles }: { data: Data; profiles: { id?: string }[] }) {
@@ -524,45 +221,6 @@ export function ProfileLabel({ data, id, go }: { data: Data; id?: string | null;
     chip
   );
 }
-export type FactRow = { label: string; value: ReactNode };
-
-export function FactList({ rows }: { rows: readonly FactRow[] }) {
-  return (
-    <dl className="facts">
-      {rows.map(({ label: name, value }) => (
-        <div key={name}>
-          <dt>{name}</dt>
-          <dd>{value ?? "—"}</dd>
-        </div>
-      ))}
-    </dl>
-  );
-}
-export function SettingsGroup({
-  title,
-  summary,
-  icon: Icon,
-  open,
-  children,
-}: {
-  title: string;
-  icon: LucideIcon;
-  summary?: ReactNode;
-  open?: boolean;
-  children: ReactNode;
-}) {
-  return (
-    <details className="section edge-group settings-group" open={open}>
-      <summary>
-        <Icon size={16} />
-        <span className="group-heading">{title}</span>
-        <ChevronDown size={15} />
-        {summary && <small>{summary}</small>}
-      </summary>
-      {children}
-    </details>
-  );
-}
 
 export function TestResult({
   target,
@@ -585,30 +243,6 @@ export function TestResult({
   );
 }
 
-export function Section({
-  title,
-  icon: Icon,
-  action,
-  children,
-}: {
-  title: ReactNode;
-  icon?: LucideIcon;
-  action?: ReactNode;
-  children: ReactNode;
-}) {
-  return (
-    <section className="section">
-      <div className="section-title">
-        <h3>
-          {Icon && <Icon size={16} aria-hidden />}
-          {title}
-        </h3>
-        {action}
-      </div>
-      {children}
-    </section>
-  );
-}
 export const feedSource = (f: Feed) => f.providerName ?? "Manual";
 
 const categories = {
@@ -666,18 +300,6 @@ export function FeedIcon({ feed, large = false }: { feed: Feed; large?: boolean 
   );
 }
 
-export function Identity({ icon, title, children }: { icon: ReactNode; title?: ReactNode; children: ReactNode }) {
-  return (
-    <div className="identity">
-      {icon}
-      <div>
-        {title && <h2>{title}</h2>}
-        <div className="under">{children}</div>
-      </div>
-    </div>
-  );
-}
-
 export function FeedIdentity({ feed, total, go }: { feed: Feed; total: number; go: Go }) {
   const { provider } = feed;
   return (
@@ -706,52 +328,12 @@ export function FeedLink({ feed, go, showType }: { feed: Feed; go: Go; showType?
   return <LinkRow go={go} showType={showType} page="feeds" id={feed.id} label={feed.name} icon={<FeedIcon feed={feed} />} />;
 }
 
-export const alertTone = { critical: "red", warning: "amber", info: "blue" } as const;
-
-type AlertAppearance = { severity: Alert["severity"]; state?: Alert["state"] };
-
-export function alertColour({ severity, state }: AlertAppearance) {
-  return state === "resolved" ? "gray" : alertTone[severity];
-}
-
-export function AlertIcon({ severity, state, size }: AlertAppearance & { size?: number }) {
-  const Icon = severity === "info" ? Bell : TriangleExclamationPoint;
-  return <Icon aria-hidden className={alertColour({ severity, state })} size={size} />;
-}
-
 export function AlertLink({ alert, go }: { alert?: Alert; go: Go }) {
   return alert ? (
     <a className="text-link" title={alert.name} {...go.link("alerts", alert.id)}>
       Open alert <ArrowUpRight aria-hidden />
     </a>
   ) : null;
-}
-
-export function Note({
-  children,
-  severity,
-  title,
-  action,
-}: {
-  children: ReactNode;
-  severity?: "warning" | "critical";
-  title?: ReactNode;
-  action?: ReactNode;
-}) {
-  return (
-    <div className={severity ? "note " + alertTone[severity] : "note"}>
-      {severity ? <AlertIcon severity={severity} size={16} /> : <Info aria-hidden size={16} />}
-      <div>
-        {title && (
-          <div className="note-heading">
-            <strong>{title}</strong>
-            {action}
-          </div>
-        )}
-        {children}
-      </div>
-    </div>
-  );
 }
 
 export function OfflineNotice({ edge, ctx, children }: { edge: string; ctx: { data: Data; go: Go }; children: ReactNode }) {
@@ -763,42 +345,6 @@ export function OfflineNotice({ edge, ctx, children }: { edge: string; ctx: { da
   );
 }
 
-function linkType(page: Page) {
-  if (page === "unifi") return "Gateway";
-  if (page === "clients") return "Client";
-  if (page === "queries") return "Query";
-  const name = newKind(page);
-  return name && name.charAt(0).toUpperCase() + name.slice(1);
-}
-
-export function LinkRow({
-  go,
-  page,
-  id,
-  search,
-  label,
-  showType,
-  meta = showType ? linkType(page) : undefined,
-  icon,
-}: {
-  go: Go;
-  page: Page;
-  id?: string;
-  search?: string;
-  label: ReactNode;
-  showType?: boolean;
-  meta?: ReactNode;
-  icon?: ReactNode;
-}) {
-  return (
-    <a className="linkrow" {...go.link(page, id, search)}>
-      {icon}
-      <span>{label}</span>
-      {meta && <small>{meta}</small>}
-      <ChevronRight size={14} />
-    </a>
-  );
-}
 export { decisionColours };
 export const decisionTone = (l: Log) => decisionColours[names[l.decision] ?? ""] ?? "gray";
 export function Outcome({ l }: { l: Log }) {

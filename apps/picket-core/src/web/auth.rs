@@ -37,6 +37,8 @@ use std::time::Duration;
 use anyhow::{Result, anyhow};
 use argon2::Argon2;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 
@@ -45,9 +47,41 @@ use crate::db::Db;
 use crate::error::CoreError;
 use crate::instance::ADMIN;
 
-/// Password length bounds for changes.
-pub const MIN_PASSWORD: usize = 12;
+/// Maximum password length in bytes.
 pub const MAX_PASSWORD: usize = 1024;
+
+/// Saved per-account UI theme override (`None` follows the browser).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum UiTheme {
+    Light,
+    Dark,
+}
+
+impl UiTheme {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    fn from_db(value: &str) -> Result<Self, CoreError> {
+        match value {
+            "light" => Ok(Self::Light),
+            "dark" => Ok(Self::Dark),
+            other => Err(CoreError::Other(anyhow!("invalid stored UI theme {other:?}"))),
+        }
+    }
+}
+
+/// Stored metadata and preferences for a local account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountRecord {
+    pub changed_at: String,
+    pub initial_password: bool,
+    pub theme: Option<UiTheme>,
+}
 
 /// Hashes a password with argon2id (the `argon2` crate's defaults: m = 19 MiB, t = 2, p = 1).
 pub fn hash_password(pw: &str) -> Result<String> {
@@ -62,11 +96,10 @@ pub fn verify_password(pw: &str, hash: &str) -> bool {
     Argon2::default().verify_password(pw.as_bytes(), hash).is_ok()
 }
 
-/// Checks a new password's length.
+/// Checks a new password: non-empty, at most [`MAX_PASSWORD`] bytes, no control characters.
 pub fn check_new_password(pw: &str) -> Result<(), String> {
-    let n = pw.chars().count();
-    if n < MIN_PASSWORD {
-        return Err(format!("the password needs at least {MIN_PASSWORD} characters"));
+    if pw.is_empty() {
+        return Err("the password can't be empty".into());
     }
     if pw.len() > MAX_PASSWORD {
         return Err(format!("the password is longer than {MAX_PASSWORD} bytes"));
@@ -584,7 +617,7 @@ impl AuthState {
                 let tx = c.transaction()?;
                 let now = clock.now_ts();
                 let changed = tx.execute(
-                    "UPDATE ui_account SET password_argon2id = ?1, changed_at = ?2
+                    "UPDATE ui_account SET password_argon2id = ?1, changed_at = ?2, initial_password = 0
                      WHERE name = ?3 AND password_argon2id = ?4",
                     rusqlite::params![hash, now, ADMIN, current.hash],
                 )?;
@@ -613,6 +646,69 @@ impl AuthState {
                         Err(CoreError::Other(anyhow!("the session store is unavailable")))
                     }
                 }
+            })
+            .await
+    }
+
+    /// Reads the stored metadata and preferences for a local account.
+    pub async fn account(&self, identity: &Identity) -> Result<AccountRecord, CoreError> {
+        let Provider::Local = identity.provider;
+        let subject = identity.subject.clone();
+        self.inner
+            .db
+            .read(move |c| {
+                let row: Option<(String, i64, Option<String>)> =
+                    rusqlite::OptionalExtension::optional(c.query_row(
+                        "SELECT changed_at, initial_password, theme FROM ui_account WHERE name = ?1",
+                        [&subject],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    ))?;
+                let Some((changed_at, initial_password, theme)) = row else {
+                    return Err(CoreError::NotFound(format!("unknown account {subject:?}")));
+                };
+                let theme = theme.as_deref().map(UiTheme::from_db).transpose()?;
+                Ok(AccountRecord {
+                    changed_at,
+                    initial_password: initial_password != 0,
+                    theme,
+                })
+            })
+            .await
+    }
+
+    /// Saves or clears (`None` = follow browser) the UI theme preference for a local account.
+    pub async fn set_theme(
+        &self,
+        identity: &Identity,
+        theme: Option<UiTheme>,
+    ) -> Result<AccountRecord, CoreError> {
+        let Provider::Local = identity.provider;
+        let subject = identity.subject.clone();
+        let theme_value = theme.map(UiTheme::as_str);
+        self.inner
+            .db
+            .write(move |c| {
+                let tx = c.transaction()?;
+                let changed = tx.execute(
+                    "UPDATE ui_account SET theme = ?1 WHERE name = ?2",
+                    rusqlite::params![theme_value, &subject],
+                )?;
+                if changed == 0 {
+                    return Err(CoreError::NotFound(format!("unknown account {subject:?}")));
+                }
+                let (changed_at, initial_password, stored_theme): (String, i64, Option<String>) = tx
+                    .query_row(
+                        "SELECT changed_at, initial_password, theme FROM ui_account WHERE name = ?1",
+                        [&subject],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )?;
+                tx.commit()?;
+                let theme = stored_theme.as_deref().map(UiTheme::from_db).transpose()?;
+                Ok(AccountRecord {
+                    changed_at,
+                    initial_password: initial_password != 0,
+                    theme,
+                })
             })
             .await
     }
@@ -984,7 +1080,7 @@ mod tests {
         // A new password that breaks the rules is refused before anything is written.
         let current = auth.verify(ip, ADMIN, "the second password").await.unwrap();
         let e = auth
-            .set_password(d.path(), current, "short", LIMITS, None)
+            .set_password(d.path(), current, "", LIMITS, None)
             .await
             .unwrap_err();
         assert!(matches!(e, CoreError::Invalid(_)), "{e}");
@@ -1186,8 +1282,71 @@ mod tests {
 
     #[test]
     fn password_rules() {
-        assert!(check_new_password("short").is_err());
+        assert!(check_new_password("").is_err(), "empty password must be rejected");
+        assert!(
+            check_new_password("a").is_ok(),
+            "single-character password is allowed"
+        );
+        assert!(
+            check_new_password("short").is_ok(),
+            "short non-empty password is allowed"
+        );
         assert!(check_new_password("long enough password").is_ok());
-        assert!(check_new_password("with\ncontrol chars").is_err());
+        assert!(check_new_password(&"x".repeat(MAX_PASSWORD)).is_ok());
+        assert!(check_new_password(&"x".repeat(MAX_PASSWORD + 1)).is_err());
+        // Multibyte UTF-8 exceeding 1,024 bytes is rejected even with fewer than 1,024 chars.
+        assert!(check_new_password(&"é".repeat(512)).is_ok());
+        assert!(check_new_password(&"é".repeat(513)).is_err());
+        for bad in [
+            "with\ncontrol chars",
+            "tab\there",
+            "null\0byte",
+            "del\u{007f}char",
+            "nel\u{0085}char",
+        ] {
+            assert!(check_new_password(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn account_theme_and_initial_password_state_persist() {
+        let (d, auth) = auth_state("firstpw").await;
+        let admin = Identity::local_admin();
+        auth.inner
+            .db
+            .write(|c| {
+                c.execute(
+                    "UPDATE ui_account SET initial_password = 1 WHERE name = 'admin'",
+                    [],
+                )?;
+                Ok::<_, CoreError>(())
+            })
+            .await
+            .unwrap();
+        let rec = auth.account(&admin).await.unwrap();
+        assert!(rec.initial_password);
+        assert_eq!(rec.theme, None);
+
+        let updated = auth.set_theme(&admin, Some(UiTheme::Dark)).await.unwrap();
+        assert_eq!(updated.theme, Some(UiTheme::Dark));
+        assert_eq!(auth.account(&admin).await.unwrap().theme, Some(UiTheme::Dark));
+
+        let updated = auth.set_theme(&admin, Some(UiTheme::Light)).await.unwrap();
+        assert_eq!(updated.theme, Some(UiTheme::Light));
+
+        let cleared = auth.set_theme(&admin, None).await.unwrap();
+        assert_eq!(cleared.theme, None);
+
+        // Changing password clears initial_password while preserving a saved theme.
+        auth.set_theme(&admin, Some(UiTheme::Dark)).await.unwrap();
+        let ip: IpAddr = "192.0.2.15".parse().unwrap();
+        let verified = auth.verify(ip, ADMIN, "firstpw").await.unwrap();
+        auth.set_password(d.path(), verified, "ok", LIMITS, None)
+            .await
+            .unwrap();
+        let after = auth.account(&admin).await.unwrap();
+        assert!(!after.initial_password);
+        assert_eq!(after.theme, Some(UiTheme::Dark));
+        assert!(auth.verify(ip, ADMIN, "ok").await.is_ok());
     }
 }

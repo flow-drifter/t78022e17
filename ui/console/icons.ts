@@ -27,7 +27,7 @@ import {
   Workflow,
   type LucideIcon,
 } from "lucide-react";
-import type { Page } from "./model";
+import type { Page } from "./routes";
 
 export const icons = {
   overview: LayoutDashboard,

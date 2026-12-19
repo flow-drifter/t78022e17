@@ -335,25 +335,6 @@ small {
   margin: 0 5px;
   flex: none;
 }
-body:has(#demo-notice) {
-  display: grid;
-  height: 100dvh;
-  grid-template-rows: auto minmax(0, 1fr);
-}
-#demo-notice {
-  background: var(--surface2);
-  color: var(--ink);
-  font-size: 12px;
-  padding: 4px 12px;
-  text-align: center;
-}
-#demo-notice + #root .console {
-  height: 100%;
-}
-#demo-notice + #root .demo,
-#demo-notice + #root .demo + .separator {
-  display: none;
-}
 .console {
   --side: 202px;
   --pad: 24px;
@@ -542,16 +523,17 @@ kbd svg {
 }
 .console.signed-out {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: center;
   text-align: center;
 }
 .signed-out section {
+  margin: auto;
   padding: 30px;
   background: var(--surface);
   border: 1px solid var(--line);
   border-radius: 12px;
-  width: min(360px, 92%);
+  width: min(400px, 100%);
 }
 .signed-out h1 {
   margin-top: 10px;
@@ -2521,6 +2503,9 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
     width: 100%;
     border: 0;
   }
+  .session-banners {
+    top: calc(var(--bar) + var(--nav-height) + 8px);
+  }
 
   .inspecting .workspace {
     visibility: hidden;
@@ -4411,4 +4396,150 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
 }
 .record-info-trigger:is(:hover, [data-popup-open]) {
   background: var(--hover);
+}
+
+/* Live Core console additions */
+.signed-out {
+  overflow: auto;
+  padding: 20px 12px;
+}
+.signed-out form {
+  margin-top: 16px;
+  text-align: left;
+  display: grid;
+  gap: 12px;
+}
+.signed-out .field {
+  margin: 0;
+}
+.signed-out .field input {
+  width: 100%;
+  background: var(--canvas);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--ink);
+  padding: 9px 11px;
+}
+.signed-out .note {
+  text-align: left;
+  margin-top: 12px;
+}
+.signed-out .signed-out-actions {
+  display: grid;
+  gap: 8px;
+  margin-top: 4px;
+}
+.live-banners {
+  flex: none;
+  display: grid;
+  gap: 8px;
+  padding: 12px var(--pad) 0;
+}
+.live-banners .note {
+  margin: 0;
+}
+.session-banners {
+  position: fixed;
+  top: calc(var(--bar) + 8px);
+  left: var(--pad);
+  right: var(--pad);
+  max-width: 560px;
+  margin-inline: auto;
+  z-index: 6;
+  display: grid;
+  gap: 8px;
+  pointer-events: none;
+}
+.session-banners > * {
+  pointer-events: auto;
+  box-shadow: var(--shadow);
+  border-radius: 10px;
+  background: var(--surface);
+}
+.session-banners .note {
+  margin: 0;
+}
+.live-banner-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+.live-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+  padding: 0 6px;
+}
+.live-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 0 var(--pad) 24px;
+}
+.live-scroll.admin-scroll {
+  padding-top: 0;
+}
+.live-scroll .admin-page {
+  padding: 0;
+}
+.live-card-grid {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));
+}
+.live-card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 16px;
+  min-width: 0;
+}
+.live-card h2 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  margin-bottom: 10px;
+}
+.field-error {
+  display: block;
+  margin-top: 4px;
+  font-size: 11.5px;
+  color: var(--coral);
+}
+.unavailable-page {
+  max-width: 560px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 20px;
+}
+.unavailable-page h2 {
+  font-size: 15px;
+  margin-bottom: 6px;
+}
+.unavailable-page .row {
+  margin-top: 14px;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.live-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px var(--pad);
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--muted);
+  flex-wrap: wrap;
+}
+.live-conflict-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
 }

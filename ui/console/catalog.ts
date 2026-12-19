@@ -10,38 +10,9 @@ import type { FeedProviderDef, UpstreamGroupDef, LookupModuleInfoList, LookupPro
 import { PROTOCOLS } from "../src/features/proxies/proxy-endpoint";
 import fixtures from "virtual:review-data";
 
+import { catalogPages, creation, isArea, newKind, type Area } from "./routes";
+export { catalogPages, creation, isArea, newKind, type Area };
 export const lookupModules = fixtures["/lookup-modules"] as LookupModuleInfoList;
-export const catalogPages = {
-  providers: "Feed providers",
-  lookups: "Lookup providers",
-  upstreams: "Upstreams",
-  groups: "Upstream groups",
-  zones: "Forward zones",
-  stores: "Trust stores",
-  proxies: "Proxies",
-  secrets: "Secrets",
-  queues: "SQS queues",
-};
-export type Area = keyof typeof catalogPages;
-export const isArea = (page: string): page is Area => Object.hasOwn(catalogPages, page);
-export const creation = {
-  unifi: "edge",
-  profiles: "profile",
-  feeds: "feed",
-  bundles: "bundle",
-  providers: "feed provider",
-  lookups: "lookup provider",
-  upstreams: "upstream",
-  groups: "upstream group",
-  zones: "forward zone",
-  stores: "trust store",
-  proxies: "proxy",
-  secrets: "secret",
-  queues: "SQS queue",
-};
-export function newKind(page: string) {
-  return Object.hasOwn(creation, page) ? creation[page as keyof typeof creation] : undefined;
-}
 export type Values = Record<string, string | string[]> & { pattern?: string[]; omit?: string[] };
 // The offline demo can be served over HTTP, where randomUUID is unavailable.
 export function demoId() {

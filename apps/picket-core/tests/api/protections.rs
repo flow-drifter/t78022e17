@@ -510,17 +510,23 @@ async fn first_password_file_and_change() {
     let r = change("wrong wrong wrong", "a new long password").await.unwrap();
     assert_eq!(r.status(), StatusCode::FORBIDDEN);
     assert!(file.exists());
-    // Too short.
-    let r = change(&first, "short").await.unwrap();
-    assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    let body: Value = r.json().await.unwrap();
-    assert!(body["error"]["message"].as_str().is_some());
+    // Empty, control characters, and over 1,024 bytes are refused without changing anything.
+    let over_limit = "x".repeat(picket_core::web::auth::MAX_PASSWORD + 1);
+    for invalid in ["", "bad\npass", "bad\tpass", over_limit.as_str()] {
+        let r = change(&first, invalid).await.unwrap();
+        assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY, "{invalid:?}");
+        let body: Value = r.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "invalid");
+        assert!(body["error"]["message"].as_str().is_some());
+    }
+    assert!(file.exists());
     assert_eq!(
         get(&c, "/api/ui/v1/identity", Some(&c.cookie())).await.status(),
         StatusCode::OK
     );
+    // Short non-empty passwords are accepted (no 12-character minimum).
     // Changed: the file goes, every session ends, this browser gets a new one.
-    let r = change(&first, "a new long password").await.unwrap();
+    let r = change(&first, "short").await.unwrap();
     assert_eq!(r.status(), StatusCode::NO_CONTENT);
     let renewed = cookie_for(&set_session(&r).expect("a new session"));
     assert!(!file.exists());
@@ -533,14 +539,11 @@ async fn first_password_file_and_change() {
         get(&c, "/api/ui/v1/identity", Some(&renewed)).await.status(),
         StatusCode::OK
     );
-    // The old password no longer signs in; the new one does.
+    // The old password no longer signs in; the new short one does.
     let r = sign_in(&base, &first).await;
     assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(code(r).await, "invalid_credentials");
-    assert_eq!(
-        sign_in(&base, "a new long password").await.status(),
-        StatusCode::OK
-    );
+    assert_eq!(sign_in(&base, "short").await.status(), StatusCode::OK);
     // The journal records the change without the password.
     let changes: Value = get(&c, "/api/ui/v1/config-changes", Some(&renewed))
         .await
@@ -549,7 +552,7 @@ async fn first_password_file_and_change() {
         .unwrap();
     let text = changes.to_string();
     assert!(text.contains("account"));
-    assert!(!text.contains("a new long password"));
+    assert!(!text.contains("\"short\""));
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -215,9 +215,12 @@ export function mockApi(routes: Route[] = []) {
     const w5 = req.method === "GET" ? w5Get(path, url.searchParams) : undefined;
     if (w5 !== undefined) return respond(200, w5);
     if (req.method === "GET" && path === "/metrics") return respond(200, { step_s: 300, series: [] });
-    // The shell's startup read (features/session): a signed-in browser (web/session.rs `SessionView`).
+    // The shell's startup reads: a signed-in browser and its local account preferences.
     if (req.method === "GET" && path === "/session") {
       return respond(200, { user: "admin", provider: "local", created_at: "2026-11-24T01:00:00.000000Z", expires_at: "2026-11-24T13:00:00.000000Z", idle_timeout_s: 3600, id: "c2Vzc2lvbi1BLWlkLTAwMQ" });
+    }
+    if (req.method === "GET" && path === "/account") {
+      return respond(200, { user: "admin", provider: "local", initial_password: false, password_changed_at: "2026-11-24T01:00:00.000000Z", theme: null });
     }
     return respond(404, NO_ENDPOINT);
   });

@@ -490,8 +490,8 @@ fn passwd(data_dir: &Path, generate: bool) -> Result<(), ExitError> {
     let opts = crate::db::DbOptions::core(data_dir);
     let conn = crate::db::open_connection(&opts, 2048).map_err(|e| ExitError::new(1, format!("{e:#}")))?;
     conn.execute(
-        "INSERT INTO ui_account(name, password_argon2id, changed_at) VALUES (?1, ?2, ?3)
-         ON CONFLICT(name) DO UPDATE SET password_argon2id = excluded.password_argon2id, changed_at = excluded.changed_at",
+        "INSERT INTO ui_account(name, password_argon2id, changed_at, initial_password) VALUES (?1, ?2, ?3, 0)
+         ON CONFLICT(name) DO UPDATE SET password_argon2id = excluded.password_argon2id, changed_at = excluded.changed_at, initial_password = 0",
         rusqlite::params![crate::instance::ADMIN, hash, crate::clock::host_now_ts()],
     )
     .map_err(|e| ExitError::new(1, format!("cannot store the password: {e}")))?;

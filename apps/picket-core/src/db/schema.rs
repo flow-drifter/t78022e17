@@ -175,9 +175,11 @@ pub struct Schema {
 /// pruning and failures (#768); `unifi_reads.seq` orders and prunes reads by arrival sequence
 /// (#748); `unifi_edge_state` records the edge's applied lease identity (`applied_observed_at`,
 /// `applied_expires_at`, `applied_read_id`) (#748, #809).
+/// Version 67: `ui_account` tracks whether the generated initial password is still in use
+/// (`initial_password`) and the account's saved UI theme override (`theme`, NULL = follow browser).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 66,
+    version: 67,
     sql: CORE_SQL,
 };
 
@@ -582,7 +584,9 @@ CREATE TABLE settings (
 CREATE TABLE ui_account (
     name TEXT PRIMARY KEY,
     password_argon2id TEXT NOT NULL,
-    changed_at TEXT NOT NULL
+    changed_at TEXT NOT NULL,
+    initial_password INTEGER NOT NULL DEFAULT 0 CHECK (initial_password IN (0, 1)),
+    theme TEXT CHECK (theme IS NULL OR theme IN ('light', 'dark'))
 ) STRICT;
 
 CREATE TABLE edges (

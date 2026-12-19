@@ -1,6 +1,6 @@
 # Picket
 
-> **The web console is temporarily demo-only.** It shows sample data and cannot administer Core. Use the authenticated API and command-line tools for live changes. Never enter real credentials in the demo. [Track live integration](https://github.com/flow-drifter/t78022e17/issues/993).
+> **The live web console is in active rollout.** Core embeds the live console for sign-in, first-run password setup, account theme preferences, Administration (session limits, password change, identity), Alerts, Diagnostics, and read-only Gateways, Bundles, and Lookup providers. Other console pages are not connected yet and report that honestly. The standalone offline demo (`npm run build:console` / `npm run demo` in `ui/`) remains separate for design review.
 
 A self-hosted DNS filtering system. **picket-edge** is a *network edge*: it provides DNS
 filtering for the devices on a network. It does not have to route their traffic, and its optional
@@ -204,7 +204,7 @@ details.
 
 ## Building
 
-Core serves the demo from `ui/dist`. Without an embedded build it serves a placeholder page.
+Core serves the live console from `ui/dist`. Without an embedded build it serves a placeholder page.
 The UI needs Node.js 26.15.0 or later. See [ui/README.md](ui/README.md) for the available commands.
 
 ```sh

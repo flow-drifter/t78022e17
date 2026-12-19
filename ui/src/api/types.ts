@@ -5,6 +5,9 @@ type S = components["schemas"];
 /** An operation's query parameters as core's OpenAPI document types them (enums included). */
 export type QueryParams<O extends keyof operations> = NonNullable<operations[O]["data"]["query"]>;
 
+export type AccountPreferences = S["AccountPreferences"];
+export type AccountView = S["AccountView"];
+export type ActivationFailure = S["ActivationFailure"];
 export type Alert = S["Alert"];
 export type AlertDetail = S["AlertDetail"];
 /** One alert kind as core's catalogue describes it (`GET alert-kinds`, A-9): its area, how it resolves, what it is raised from. */
@@ -18,7 +21,11 @@ export type Chart = S["Chart"];
 export type ChartLine = S["Line"];
 export type CheckView = S["CheckView"];
 export type ConfigChange = S["ConfigChange"];
+export type DiagPage = S["DiagPage"];
+export type DiagRecord = S["DiagRecord"];
 export type EdgeDef = S["EdgeDef"];
+export type EdgeDiagGap = S["EdgeDiagGap"];
+export type EdgeDiagPage = S["EdgeDiagPage"];
 export type EdgeView = S["EdgeView"];
 export type EdgeConfigHeldReason = S["EdgeConfigHeldReason"];
 export type EdgeStatusView = S["EdgeStatusView"];
@@ -64,6 +71,7 @@ export type SecretOnEdge = S["SecretOnEdge"];
 export type Settings = S["Settings"];
 export type SettingsView = S["SettingsView"];
 export type TrustStoreDef = S["TrustStoreDef"];
+export type UiTheme = S["UiTheme"];
 export type UpstreamDef = S["UpstreamDef"];
 export type UpstreamGroupDef = S["UpstreamGroupDef"];
 export type VersionView = S["VersionView"];

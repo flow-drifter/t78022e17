@@ -1,4 +1,6 @@
-import { required } from "../demo/required";
+import { required } from "../src/lib/required";
+import { Action, ActionHint, InlineEdit, QuickActions, UnavailableAction, type ActionProps } from "./primitives";
+export { Action, ActionHint, InlineEdit, QuickActions, UnavailableAction };
 import { useFeedPolicy } from "./feed-policy";
 import { hasDraft } from "./drafts";
 import { creation, demoId, isArea, type Area } from "./catalog";
@@ -11,9 +13,8 @@ import { feedCategories, usesReference } from "./safety";
 import { acceptsFeed, formatNames, formatOptions, exampleRule, importedSource, parseList, downloadList } from "./feed-files";
 import { slugFromName } from "../src/lib/ids";
 import type { BundleFeed, Category, FeedFormat, BundlePurpose } from "../src/api/schema";
-import { useCallback, useContext, useEffect, useId, useState, type ReactNode } from "react";
+import { useContext, useEffect, useId, useState, type ReactNode } from "react";
 import { Combobox } from "@base-ui/react/combobox";
-import { ActionHint } from "./hint";
 import { Dialog } from "@base-ui/react/dialog";
 import { COLOURS, nextColour, trialChoices, valuesOf, type ProfileColour } from "../src/features/profiles/model";
 import { PROFILE_COLOUR, QUERY_LOG } from "../src/lib/terms";
@@ -50,37 +51,6 @@ import {
 } from "./shared";
 import type { DetailProps } from "./inventory";
 
-export function QuickActions({ children }: { children: ReactNode }) {
-  return (
-    <section className="quick-actions">
-      <h3>Quick actions</h3>
-      <div>{children}</div>
-    </section>
-  );
-}
-
-export function UnavailableAction({ reason, children }: { reason: ReactNode; children: ReactNode }) {
-  return (
-    <ActionHint hint={reason} disabled>
-      <button type="button" className="action secondary" aria-disabled="true">
-        {children}
-      </button>
-    </ActionHint>
-  );
-}
-
-export { ActionHint };
-
-type ActionProps = {
-  label: string;
-  hint?: string;
-  title: string;
-  submit: string;
-  children: ReactNode;
-  apply: () => void;
-  icon?: ReactNode;
-};
-
 // Use the same inspector and footer as nested resource creation. The parent
 // stays mounted so cancelling returns to the original row, tab and draft.
 export function PanelAction({
@@ -105,7 +75,7 @@ export function PanelAction({
           </div>
           <div className="tab-body">
             <InlineEdit dirty unsaved={false} submit={submit} submitDisabled={submitDisabled}
-              cancel={() => setOpen(false)} apply={() => { apply(); setOpen(false); }}>
+              cancel={() => setOpen(false)} apply={() => { void apply(); setOpen(false); }}>
               <div className="section">{children}</div>
             </InlineEdit>
           </div>
@@ -115,70 +85,6 @@ export function PanelAction({
   );
 }
 
-// A centred dialog is for a fixed action with nothing to configure.
-export function Action({
-  label, hint, title, submit, children, apply, danger = false, deletesRecord = false, icon,
-}: ActionProps & { danger?: boolean; deletesRecord?: boolean }) {
-  const [open, setOpen] = useState(false);
-  const [blocked, setBlocked] = useState(false);
-  const [error, setError] = useState("");
-  const submitClass = "primary action" + (danger ? " destructive" : "");
-  return (
-    <Dialog.Root
-      open={open}
-      onOpenChange={(next) => {
-        if (next) setBlocked(deletesRecord && hasDraft());
-        setOpen(next);
-        setError("");
-      }}
-    >
-      <ActionHint hint={hint}>
-        <Dialog.Trigger className={"action secondary" + (danger ? " danger" : "")}>
-          {icon}
-          {label}
-        </Dialog.Trigger>
-      </ActionHint>
-      <Dialog.Portal>
-        <Dialog.Backdrop className="scrim" />
-        <Dialog.Popup className="popup editor">
-          <div className="editor-head">
-            <Dialog.Title>{blocked ? "Unsaved changes" : title}</Dialog.Title>
-            <Dialog.Close className="icon" aria-label="Close dialog">
-              <X />
-            </Dialog.Close>
-          </div>
-          {blocked ? (
-            <Dialog.Description>Apply or cancel your changes before deleting this record.</Dialog.Description>
-          ) : (
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                try {
-                  apply();
-                  setOpen(false);
-                } catch (err) {
-                  setError((err as Error).message);
-                }
-              }}
-            >
-              {children}
-              {error && (
-                <div role="alert"><Note severity="warning" title="Action failed">{error}</Note></div>
-              )}
-              <div className="editor-footer">
-                <Dialog.Close className="secondary action">Cancel</Dialog.Close>
-                <button type="submit" className={submitClass}>
-                  {submit}
-                </button>
-              </div>
-            </form>
-          )}
-        </Dialog.Popup>
-      </Dialog.Portal>
-    </Dialog.Root>
-  );
-}
 export function useDraftId(saved?: string) {
   const [id] = useState(() => saved ?? demoId());
   return id;
@@ -316,75 +222,6 @@ export function NewProfile({ ctx, cancel }: { ctx: DetailProps; cancel: () => vo
     colour: nextColour(ctx.data.profiles),
   }));
   return <Membership record={{ page: "profiles", item: draft }} ctx={ctx} cancelNew={cancel} />;
-}
-export function InlineEdit({
-  submit = "Apply Changes",
-  submitDisabled = false,
-  unsaved,
-  dirty,
-  cancel,
-  apply,
-  children,
-}: {
-  submit?: string;
-  submitDisabled?: boolean;
-  unsaved?: boolean;
-  dirty: boolean;
-  cancel: () => void;
-  apply: () => void;
-  children: ReactNode;
-}) {
-  const [error, setError] = useState("");
-  const clearError = useCallback(() => setError(""), []);
-  // A successful create or an explicit Cancel may navigate synchronously.
-  function finish(form: HTMLFormElement, action: () => void) {
-    form.dataset.finishing = "";
-    try {
-      action();
-      setError("");
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      delete form.dataset.finishing;
-    }
-  }
-  return (
-    <form
-      className="inline-edit"
-      data-unsaved={(unsaved ?? dirty) || undefined}
-      onReset={(e) => {
-        e.preventDefault();
-        finish(e.currentTarget, cancel);
-      }}
-      onInvalidCapture={(e) => {
-        const group = (e.target as HTMLElement).closest("details");
-        if (group) group.open = true;
-      }}
-      onChange={() => setError("")}
-      onSubmit={(e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        if (dirty && !submitDisabled) finish(e.currentTarget, apply);
-      }}
-    >
-      <ClearErrorContext.Provider value={clearError}>{children}</ClearErrorContext.Provider>
-      {dirty && (
-        <div className="inline-footer">
-          {error && (
-            <div role="alert">
-              <Note severity="warning" title="Changes not saved">{error}</Note>
-            </div>
-          )}
-          <button type="reset" className="action">
-            Cancel
-          </button>
-          <button className="primary action" type="submit" disabled={submitDisabled}>
-            {submit}
-          </button>
-        </div>
-      )}
-    </form>
-  );
 }
 
 const maxListBytes = 4 * 1024 * 1024;

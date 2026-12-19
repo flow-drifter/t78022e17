@@ -1,4 +1,5 @@
 import type { SchemaProvenance as Provenance } from "@/lib/provenance";
+export type { Provenance };
 import type { BundleDef, BundleStatus, ConfigChange, LookupProviderDef, ProfileDef, ResolvedView } from "@/api/types";
 import { formatNumber, parseDuration } from "@/lib/format";
 import { isDnsLabel, isProfileId, profileIdFromName } from "@/lib/ids";

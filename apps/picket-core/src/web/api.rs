@@ -1251,6 +1251,105 @@ async fn identity(
     })
 }
 
+/// The signed-in account's details and saved UI preferences.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct AccountView {
+    /// The account name (`admin`).
+    pub user: String,
+    /// What verified its credentials (`local`).
+    pub provider: String,
+    /// Saved UI theme override (`light` or `dark`), or `null` to follow the browser.
+    pub theme: Option<super::auth::UiTheme>,
+    /// True while the account still uses the generated initial password from `picket-core init`.
+    pub initial_password: bool,
+    /// When the local password was last set (RFC 3339), if stored by core.
+    pub password_changed_at: Option<String>,
+}
+
+/// Required nullable theme field for `PUT account/preferences` (`light`, `dark`, or `null`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema)]
+#[schemars(transparent)]
+pub struct ThemeChoice(pub Option<super::auth::UiTheme>);
+
+impl<'de> Deserialize<'de> for ThemeChoice {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = ThemeChoice;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("`\"light\"`, `\"dark\"`, or `null`")
+            }
+
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(ThemeChoice(None))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                match v {
+                    "light" => Ok(ThemeChoice(Some(super::auth::UiTheme::Light))),
+                    "dark" => Ok(ThemeChoice(Some(super::auth::UiTheme::Dark))),
+                    other => Err(E::unknown_variant(other, &["light", "dark"])),
+                }
+            }
+        }
+
+        // `deserialize_any` rejects a missing field while still accepting explicit `null`.
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// Request body for `PUT account/preferences`.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(transform = super::openapi::sent_always)]
+pub struct AccountPreferences {
+    /// Theme override (`light` or `dark`), or `null` to follow the browser.
+    pub theme: ThemeChoice,
+}
+
+fn account_view(who: &session::Authenticated, rec: super::auth::AccountRecord) -> AccountView {
+    AccountView {
+        user: who.identity.subject.clone(),
+        provider: who.identity.provider.as_str().to_string(),
+        theme: rec.theme,
+        initial_password: rec.initial_password,
+        password_changed_at: (!rec.changed_at.is_empty()).then_some(rec.changed_at),
+    }
+}
+
+async fn get_account(
+    State(s): State<SharedState>,
+    auth: Option<axum::Extension<session::Authenticated>>,
+) -> Result<Json<AccountView>, ApiError> {
+    let Some(axum::Extension(who)) = auth else {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated",
+            "sign in first",
+        ));
+    };
+    let rec = s.auth.account(&who.identity).await?;
+    Ok(Json(account_view(&who, rec)))
+}
+
+async fn put_account_preferences(
+    State(s): State<SharedState>,
+    auth: Option<axum::Extension<session::Authenticated>>,
+    ApiJson(body): ApiJson<AccountPreferences>,
+) -> Result<Json<AccountView>, ApiError> {
+    let Some(axum::Extension(who)) = auth else {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "unauthenticated",
+            "sign in first",
+        ));
+    };
+    let rec = s.auth.set_theme(&who.identity, body.theme.0).await?;
+    Ok(Json(account_view(&who, rec)))
+}
+
 /// The largest `POST account/password` body: two passwords of [`super::auth::MAX_PASSWORD`]
 /// bytes even with every character `\u`-escaped, and the rest of the object.
 pub const PASSWORD_CHANGE_BODY_LIMIT: usize = 16 * 1024;
@@ -1260,7 +1359,7 @@ pub const PASSWORD_CHANGE_BODY_LIMIT: usize = 16 * 1024;
 pub struct PasswordChange {
     /// The password now.
     pub current: String,
-    /// At least 12 characters, at most 1024 bytes, no control characters.
+    /// Non-empty, at most 1024 bytes, no control characters.
     pub new: String,
 }
 
@@ -1270,10 +1369,10 @@ impl std::fmt::Debug for PasswordChange {
     }
 }
 
-/// `POST account/password` (core.md §12): the signed-in administrator's current password is
-/// checked like a sign-in (the failed-sign-in limit and its count), then replaced
-/// (`AuthState::set_password`: `409` when another change came first). Every session ends and this
-/// browser gets a new one in `Set-Cookie`.
+/// `POST account/password`: the signed-in administrator's current password is checked like a
+/// sign-in (the failed-sign-in limit and its count), then replaced (`AuthState::set_password`:
+/// `409` when another change came first). Every session ends and this browser gets a new one in
+/// `Set-Cookie`.
 async fn change_password(
     State(s): State<SharedState>,
     peer: Option<axum::Extension<PeerAddr>>,
@@ -1811,12 +1910,33 @@ pub fn routes() -> Routes {
             ),
             session::logout,
         )
+        .route(
+            Op::get(
+                "/account",
+                "getAccount",
+                "The signed-in account's details, first-run initial-password status, and saved UI theme preference",
+                "account",
+            )
+            .ok::<AccountView>(),
+            get_account,
+        )
+        .route(
+            Op::put(
+                "/account/preferences",
+                "putAccountPreferences",
+                "Save or clear the signed-in account's UI theme preference (null follows the browser)",
+                "account",
+            )
+            .body::<AccountPreferences>()
+            .ok::<AccountView>(),
+            put_account_preferences,
+        )
         .route_with(
             Op::post(
                 "/account/password",
                 "changePassword",
                 "Change the admin password; the current password is checked like a sign-in. Every session ends, and this browser gets a new one in the response's Set-Cookie",
-                "settings",
+                "account",
             )
             .body::<PasswordChange>()
             .no_content()
@@ -1830,7 +1950,7 @@ pub fn routes() -> Routes {
             )
             .err(
                 "422",
-                "`invalid`: the new password breaks the rules (at least 12 characters, at most 1024 bytes, no control characters). Nothing changed.",
+                "`invalid`: the new password breaks the rules (non-empty, at most 1024 bytes, no control characters). Nothing changed.",
             )
             .err(
                 "429",

@@ -6,8 +6,8 @@ import { canonicalIp } from "./addresses";
 // pointing at nothing (config/store.rs: the model must still validate), so a page shows them where
 // the object is and says "can't delete while used" instead of asking and then failing.
 
-type Consumer = { kind: string; label: string; to: string; params?: Record<string, string>; search?: Record<string, string>; effect: string };
-type Consumers = { state: "known"; items: Consumer[] } | { state: "loading" } | { state: "unknown"; why: string };
+export type Consumer = { kind: string; label: string; to: string; params?: Record<string, string>; search?: Record<string, string>; effect: string };
+export type Consumers = { state: "known"; items: Consumer[] } | { state: "loading" } | { state: "unknown"; why: string };
 
 type Query<T> = { data: T | undefined; error: unknown };
 

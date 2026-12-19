@@ -1,4 +1,5 @@
 import { required } from "./required";
+import { hasControlCharacter, MAX_PASSWORD_BYTES, passwordByteLength } from "../src/lib/password";
 // The demo's System area (DESIGN §10, area 5): what Overview, Status, Settings, Secrets, History
 // and the password form read and save, in core's shapes. Settings are kept per stored key the way
 // core keeps them; secrets can be stored and deleted, and a delete is refused while a provider
@@ -93,6 +94,7 @@ interface SystemState {
   /** The keys stored (`SettingsView.stored`): a key not listed follows its default. */
   stored: Set<string>;
   secrets: { name: string; has_value: boolean }[];
+  account: { theme: "light" | "dark" | null; initial_password: boolean; password_changed_at: string | null };
 }
 
 const states = new WeakMap<DemoState, SystemState>();
@@ -123,6 +125,7 @@ function system(s: DemoState): SystemState {
       // The name this page answers to is the demo's own (network.ts `webNames`), set there.
       stored: new Set([...view.stored, "web.names"]),
       secrets: DEMO_SECRETS.map((name) => ({ name, has_value: name !== "quad9_key" })),
+      account: { theme: null, initial_password: false, password_changed_at: iso(s.startedAt) },
     };
     states.set(s, st);
   }
@@ -471,6 +474,9 @@ export function withSystem(inner: Inner): Inner {
     };
 
     if (method === "GET") {
+      if (path === "/account") {
+        return ok({ user: "admin", provider: "local", ...st.account });
+      }
       if (seg[0] === "queues" && seg.length <= 2) return queues(q, now, seg[1]);
       if (path === "/secrets") {
         const items = st.secrets.map((secret): SecretView => ({
@@ -552,11 +558,29 @@ export function withSystem(inner: Inner): Inner {
       }
     }
 
+    if (method === "PUT" && path === "/account/preferences") {
+      const b = body as Record<string, unknown> | undefined;
+      if (!b || typeof b !== "object" || Array.isArray(b)) return refuse(400, "bad_request", "invalid account preferences");
+      const keys = Object.keys(b);
+      if (!("theme" in b) || keys.some((k) => k !== "theme")) {
+        return refuse(422, "invalid", "theme is required and unknown fields are not allowed");
+      }
+      if (b.theme !== null && b.theme !== "light" && b.theme !== "dark") {
+        return refuse(422, "invalid", "theme must be light, dark or null");
+      }
+      st.account.theme = b.theme;
+      return ok({ user: "admin", provider: "local", ...st.account });
+    }
+
     if (method === "POST" && path === "/account/password") {
       const b = body as { current?: string; new?: string } | undefined;
       // Any current password is taken, except the word "wrong", to show core's refusal.
       if (b?.current === "wrong") return refuse(403, "forbidden", "the current password is wrong");
-      if (typeof b?.new !== "string" || b.new.length < 12) return refuse(422, "invalid", "the password needs at least 12 characters");
+      if (typeof b?.new !== "string" || b.new.length === 0) return refuse(422, "invalid", "the password must not be empty");
+      if (passwordByteLength(b.new) > MAX_PASSWORD_BYTES) return refuse(422, "invalid", "the password is too long (at most 1024 bytes)");
+      if (hasControlCharacter(b.new)) return refuse(422, "invalid", "the password cannot contain control characters");
+      st.account.initial_password = false;
+      st.account.password_changed_at = iso(now);
       return done;
     }
 

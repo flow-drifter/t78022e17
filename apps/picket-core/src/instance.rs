@@ -454,7 +454,7 @@ fn create_databases(dir: &Path, settings: &crate::settings::Settings, hash: &str
     crate::config::store::write_profile(&tx, &crate::config::system::default_profile())?;
     crate::settings::write_rows(&tx, &rows)?;
     tx.execute(
-        "INSERT INTO ui_account(name, password_argon2id, changed_at) VALUES (?1, ?2, ?3)",
+        "INSERT INTO ui_account(name, password_argon2id, changed_at, initial_password) VALUES (?1, ?2, ?3, 1)",
         rusqlite::params![ADMIN, hash, crate::util::ts(&now)],
     )?;
     crate::config::journal::record(

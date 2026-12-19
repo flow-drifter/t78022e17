@@ -1,0 +1,872 @@
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+} from "react";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { Dialog } from "@base-ui/react/dialog";
+import { Search, X } from "lucide-react";
+import { errorMessage } from "@/api/errors";
+import type { ConnectionState } from "@/api/events";
+import { useOpenAlerts } from "@/api/queries/alerts";
+import { useEdges } from "@/api/queries/edges";
+import type { Alert, EdgeView } from "@/api/types";
+import { escapeControl } from "@/lib/text";
+import { hasDraft, useDiscardPrompt } from "../../console/drafts";
+import { icons } from "../../console/icons";
+import { AlertIcon, Note } from "../../console/primitives";
+import {
+  isManagement,
+  link,
+  livePathOf,
+  pages,
+  readLiveRoute,
+  type Go,
+  type LinkProps,
+  type LiveRoute,
+  type Page,
+  type SelectTab,
+} from "../../console/routes";
+import { ConsoleShell, SignedOutFrame } from "../../console/shell";
+import { LiveAdministration } from "./administration";
+import { LiveAlertInspector, LiveAlertsPage } from "./alerts";
+import { LiveDiagnosticsPage } from "./diagnostics";
+import { LiveOverview } from "./overview";
+import { LiveProvider, useLiveSession } from "./provider";
+import {
+  LiveBundleInspector,
+  LiveBundlesPage,
+  LiveEdgeInspector,
+  LiveEdgesPage,
+  LiveLookupInspector,
+  LiveLookupsPage,
+  NotFoundPage,
+  UnavailablePage,
+} from "./resources";
+import {
+  FirstRunSetup,
+  IncompleteSignOutBanner,
+  SignInScreen,
+  SignOutFailureBanner,
+} from "./sign-in";
+
+interface FinderResult {
+  page: Page;
+  name: string;
+  id?: string;
+  detail: string;
+  severity?: "critical" | "warning" | "info";
+}
+
+function pageMatchesFinder(page: Page, label: string, needle: string): boolean {
+  if (!needle || label.toLowerCase().includes(needle)) return true;
+  if (page === "admin" && "password session instance identity".includes(needle)) return true;
+  return page === "diagnostics" && "logs".includes(needle);
+}
+
+function collectEdgeFinderResults(edges: EdgeView[] | undefined, needle: string, out: FinderResult[]) {
+  for (const e of edges ?? []) {
+    const id = e.id ?? "";
+    const name = e.name || id;
+    if (id && (name.toLowerCase().includes(needle) || id.toLowerCase().includes(needle))) {
+      out.push({ page: "unifi", id, name: escapeControl(name), detail: "Gateway" });
+    }
+  }
+}
+
+function collectAlertFinderResults(alerts: Alert[] | undefined, needle: string, out: FinderResult[]) {
+  for (const a of alerts ?? []) {
+    if (!a.title.toLowerCase().includes(needle) && !a.kind.toLowerCase().includes(needle)) continue;
+    const severity = a.severity === "critical" || a.severity === "warning" ? a.severity : "info";
+    out.push({
+      page: "alerts",
+      id: String(a.id),
+      name: escapeControl(a.title),
+      detail: "Open alert",
+      severity,
+    });
+  }
+}
+
+function buildFinderResults(needle: string, edges: EdgeView[] | undefined, alerts: Alert[] | undefined): FinderResult[] {
+  const out: FinderResult[] = [];
+  for (const [key, label] of Object.entries(pages)) {
+    const page = key as Page;
+    if (pageMatchesFinder(page, label, needle)) {
+      out.push({ page, name: label, detail: "Page" });
+    }
+  }
+  if (!needle) return out.slice(0, 40);
+  collectEdgeFinderResults(edges, needle, out);
+  collectAlertFinderResults(alerts, needle, out);
+  return out.slice(0, 40);
+}
+
+function moveFinderFocus(e: ReactKeyboardEvent<HTMLAnchorElement>, input: HTMLInputElement | null) {
+  if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+  e.preventDefault();
+  const target = e.currentTarget;
+  if (e.key === "ArrowDown") {
+    (target.nextElementSibling as HTMLElement | null)?.focus();
+    return;
+  }
+  const prev = target.previousElementSibling;
+  if (prev?.matches("a,button")) (prev as HTMLElement).focus();
+  else input?.focus();
+}
+
+function handleFinderInputKey(e: ReactKeyboardEvent<HTMLInputElement>) {
+  const list = e.currentTarget.parentElement?.nextElementSibling;
+  if (e.key === "Enter") {
+    e.preventDefault();
+    list?.querySelector<HTMLElement>("a,button")?.click();
+  } else if (e.key === "ArrowDown") {
+    e.preventDefault();
+    list?.querySelector<HTMLElement>("a,button")?.focus();
+  }
+}
+
+function LiveFinderRow({
+  result,
+  go,
+  onKeyDown,
+}: {
+  result: FinderResult;
+  go: Go;
+  onKeyDown: (e: ReactKeyboardEvent<HTMLAnchorElement>) => void;
+}) {
+  const Icon = icons[result.page];
+  const linkProps = go.link(result.page, result.id);
+  return (
+    <a href={linkProps.href} onClick={linkProps.onClick} onKeyDown={onKeyDown}>
+      {result.severity ? <AlertIcon severity={result.severity} state="open" size={16} /> : <Icon size={16} />}
+      <span>{result.name}</span>
+      <small>{result.detail}</small>
+    </a>
+  );
+}
+
+function LiveFinder({ go, close }: { go: Go; close: () => void }) {
+  const input = useRef<HTMLInputElement>(null);
+  const [term, setTerm] = useState("");
+  const alertsQuery = useOpenAlerts();
+  const edgesQuery = useEdges();
+
+  const needle = term.trim().toLowerCase();
+  const results = useMemo(
+    () => buildFinderResults(needle, edgesQuery.data, alertsQuery.data),
+    [needle, edgesQuery.data, alertsQuery.data],
+  );
+
+  return (
+    <Dialog.Root open onOpenChange={(open) => !open && close()}>
+      <Dialog.Portal>
+        <Dialog.Backdrop className="scrim" />
+        <Dialog.Popup className="finder popup" initialFocus={input}>
+          <Dialog.Title className="sr">Search Picket</Dialog.Title>
+          <div className="find-input">
+            <Search size={19} />
+            <input
+              ref={input}
+              aria-label="Search everywhere"
+              placeholder="Search pages, open alerts and gateways"
+              value={term}
+              onChange={(e) => setTerm(e.target.value)}
+              onKeyDown={handleFinderInputKey}
+            />
+            <Dialog.Close className="icon" aria-label="Close search">
+              <X />
+            </Dialog.Close>
+          </div>
+          <div className="matches">
+            {results.length === 0 && <p>No matching pages or live items.</p>}
+            {results.map((r) => (
+              <LiveFinderRow
+                key={`${r.page}:${r.id ?? ""}:${r.name}`}
+                result={r}
+                go={go}
+                onKeyDown={(e) => moveFinderFocus(e, input.current)}
+              />
+            ))}
+          </div>
+        </Dialog.Popup>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}
+
+function LiveSessionBanners() {
+  const { datasetReplaced, incompleteSignOut, signOutFailure } = useLiveSession();
+  if (!datasetReplaced && !incompleteSignOut && !signOutFailure) return null;
+  return (
+    <div className="session-banners">
+      <IncompleteSignOutBanner />
+      <SignOutFailureBanner />
+      {datasetReplaced && (
+        <div role="alert">
+          <Note severity="critical" title="Core data replaced">
+            <p>An instance recovery replaced Core's data. Reload the page to continue making changes.</p>
+            <div className="live-banner-actions">
+              <button type="button" className="action primary" onClick={() => window.location.reload()}>
+                Reload page
+              </button>
+            </div>
+          </Note>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function LiveBanners({
+  page,
+  go,
+  skippedInitialPassword,
+  dismissedHttpWarning,
+  onDismissHttpWarning,
+}: {
+  page: Page;
+  go: Go;
+  skippedInitialPassword: boolean;
+  dismissedHttpWarning: boolean;
+  onDismissHttpWarning: () => void;
+}) {
+  const { account, accountQuery, identity, themeError, clearThemeError, coreUpdated } = useLiveSession();
+
+  const plainHttp = !dismissedHttpWarning && Boolean(identity?.plain_http);
+  const showInitialReminder = Boolean(account?.initial_password && skippedInitialPassword && page !== "admin");
+  const hasBanners =
+    plainHttp ||
+    Boolean(coreUpdated) ||
+    showInitialReminder ||
+    Boolean(themeError) ||
+    Boolean(accountQuery.error);
+
+  if (!hasBanners) return null;
+
+  return (
+    <div className="live-banners">
+      {coreUpdated && (
+        <div aria-live="polite">
+          <Note title={`Picket Core updated to v${escapeControl(coreUpdated)}`}>
+            <p>Reload the page to load the matching console assets.</p>
+            <div className="live-banner-actions">
+              <button type="button" className="action secondary" onClick={() => window.location.reload()}>
+                Reload page
+              </button>
+            </div>
+          </Note>
+        </div>
+      )}
+      {plainHttp && (
+        <Note
+          severity="warning"
+          title="Unencrypted connection"
+          action={
+            <button type="button" className="text-link" onClick={onDismissHttpWarning}>
+              Dismiss
+            </button>
+          }
+        >
+          <p>This console is served over plain HTTP. Use HTTPS before entering credentials on a shared network.</p>
+        </Note>
+      )}
+      {showInitialReminder && (
+        <Note
+          severity="warning"
+          title="Still using the initial password"
+          action={
+            <a className="text-link" {...go.link("admin")}>
+              Change password
+            </a>
+          }
+        >
+          <p>Replace the setup password in Administration so Core removes its initial-password file.</p>
+        </Note>
+      )}
+      {themeError && (
+        <div role="alert">
+          <Note
+            severity="warning"
+            title="Theme preference not saved"
+            action={
+              <button type="button" className="text-link" onClick={clearThemeError}>
+                Dismiss
+              </button>
+            }
+          >
+            <p>{themeError}</p>
+          </Note>
+        </div>
+      )}
+      {accountQuery.error && (
+        <div role="alert">
+          <Note
+            severity="warning"
+            title="Account preferences unavailable"
+            action={
+              <button type="button" className="text-link" onClick={() => void accountQuery.refetch()}>
+                Retry
+              </button>
+            }
+          >
+            <p>{errorMessage(accountQuery.error)}</p>
+          </Note>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function LiveInspectorContent({
+  page,
+  id,
+  tab,
+  setTab,
+  go,
+  dismiss,
+}: {
+  page: Page;
+  id: string;
+  tab: string;
+  setTab: SelectTab;
+  go: Go;
+  dismiss: () => void;
+}) {
+  if (page === "alerts") {
+    return <LiveAlertInspector key={id} alertId={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
+  }
+  if (page === "unifi") {
+    return <LiveEdgeInspector key={id} edgeId={id} go={go} dismiss={dismiss} />;
+  }
+  if (page === "bundles") {
+    return <LiveBundleInspector key={id} bundleId={id} dismiss={dismiss} />;
+  }
+  return <LiveLookupInspector key={id} providerId={id} dismiss={dismiss} />;
+}
+
+function LivePageContent({
+  route,
+  go,
+  rowLink,
+}: {
+  route: LiveRoute;
+  go: Go;
+  rowLink: (targetPage: Page) => (rowId: string) => LinkProps;
+}) {
+  const { page, id, search, notFound } = route;
+  if (notFound) return <NotFoundPage path={notFound} go={go} />;
+  if (page === "overview") return <LiveOverview go={go} />;
+  if (page === "admin") return <LiveAdministration />;
+  if (page === "alerts") return <LiveAlertsPage selectedId={id} rowLink={rowLink("alerts")} initialSearch={search} />;
+  if (page === "diagnostics") {
+    return <LiveDiagnosticsPage key={`${id ?? "core"}:${search}`} source={id ?? "core"} initialSearch={search} go={go} />;
+  }
+  if (page === "unifi") return <LiveEdgesPage selectedId={id} rowLink={rowLink("unifi")} />;
+  if (page === "bundles") return <LiveBundlesPage selectedId={id} rowLink={rowLink("bundles")} />;
+  if (page === "lookups") return <LiveLookupsPage selectedId={id} rowLink={rowLink("lookups")} />;
+  return <UnavailablePage page={page} go={go} />;
+}
+
+function destination([nextPage, nextId, nextSearch = "", nextTab]: Parameters<Go>): LiveRoute {
+  return { page: nextPage, id: nextId, search: nextSearch, tab: nextTab };
+}
+
+function isFinderShortcutKey(e: KeyboardEvent, typing: boolean): boolean {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") return true;
+  return e.key === "/" && !typing;
+}
+
+function handleLiveShortcutKey(
+  e: KeyboardEvent,
+  inspecting: boolean,
+  onOpenFinder: () => void,
+  onDismissInspector: () => void,
+) {
+  if (e.defaultPrevented || !(e.target instanceof Element)) return;
+  if (document.querySelector("[role=dialog],.floating") || e.target.closest(".floating,[role=dialog]")) return;
+  const typing = e.target.matches("input,textarea");
+  if (isFinderShortcutKey(e, typing)) {
+    e.preventDefault();
+    onOpenFinder();
+    return;
+  }
+  if (e.key === "Escape" && inspecting) onDismissInspector();
+}
+
+function useLiveShortcuts(
+  active: boolean,
+  inspecting: boolean,
+  onOpenFinder: () => void,
+  onDismissInspector: () => void,
+) {
+  useEffect(() => {
+    if (!active) return;
+    const onKey = (e: KeyboardEvent) => handleLiveShortcutKey(e, inspecting, onOpenFinder, onDismissInspector);
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
+}
+
+function navigationIndex(state: unknown): number | undefined {
+  if (state && typeof state === "object" && "picketIndex" in state && typeof state.picketIndex === "number") {
+    return state.picketIndex;
+  }
+  return undefined;
+}
+
+// Tracks this window's active history entry index so a cancelled Back/Forward traversal returns here.
+let liveHistoryIndex = 0;
+
+function syncHistoryUrl(nextPath: string, replace: boolean) {
+  const curPath = window.location.pathname + window.location.search;
+  if (nextPath === curPath) return;
+  if (!replace) liveHistoryIndex++;
+  history[replace ? "replaceState" : "pushState"]({ picketIndex: liveHistoryIndex }, "", nextPath);
+}
+
+function handleLivePopState(
+  event: PopStateEvent,
+  page: Page,
+  id: string | undefined,
+  onCommit: (next: LiveRoute) => void,
+) {
+  const previousIndex = navigationIndex(event.state);
+  const nextIndex = previousIndex ?? liveHistoryIndex + 1;
+  if (nextIndex === liveHistoryIndex) return;
+  if (previousIndex === undefined) history.replaceState({ picketIndex: nextIndex }, "");
+  const next = readLiveRoute();
+  const leavesEditor = page !== next.page || id !== next.id;
+  if (leavesEditor && hasDraft() && !window.confirm("Discard unsaved changes?")) {
+    history.go(liveHistoryIndex - nextIndex);
+    return;
+  }
+  liveHistoryIndex = nextIndex;
+  onCommit(next);
+}
+
+function useLiveRouter(
+  guard: (fn: () => void) => void,
+  onClearManageMode: () => void,
+  onCloseMenus: () => void,
+) {
+  const [route, setRoute] = useState<LiveRoute>(() => readLiveRoute());
+  const { page, id, search } = route;
+
+  useLayoutEffect(() => {
+    liveHistoryIndex = navigationIndex(history.state) ?? 0;
+    history.replaceState({ picketIndex: liveHistoryIndex }, "");
+  }, []);
+
+  function commitRoute(next: LiveRoute, replace = false) {
+    if (page !== next.page && (!isManagement(page) || !isManagement(next.page))) {
+      onClearManageMode();
+    }
+    setRoute(next);
+    syncHistoryUrl(livePathOf(next), replace);
+  }
+
+  function navigate(next: LiveRoute, replace = false) {
+    if (page !== next.page || id !== next.id) guard(() => commitRoute(next, replace));
+    else commitRoute(next, replace);
+  }
+
+  const go: Go = Object.assign(
+    (...args: Parameters<Go>) => {
+      navigate(destination(args));
+      onCloseMenus();
+    },
+    {
+      link: (...args: Parameters<Go>) => {
+        const next = destination(args);
+        return link(livePathOf(next), () => {
+          navigate(next);
+          onCloseMenus();
+        });
+      },
+    },
+  );
+
+  const setTab: SelectTab = Object.assign(
+    (nextTab: string) => navigate({ ...route, tab: nextTab === "Overview" ? undefined : nextTab }, true),
+    {
+      link: (nextTab: string) => {
+        const next = { ...route, tab: nextTab === "Overview" ? undefined : nextTab };
+        return link(livePathOf(next), () => navigate(next, true));
+      },
+    },
+  );
+
+  function dismissInspector() {
+    guard(() => commitRoute({ page, search }, true));
+  }
+
+  const rowLink = (targetPage: Page) => (rowId: string) => {
+    const next: LiveRoute = { page: targetPage, id: rowId, search };
+    return link(livePathOf(next), () => navigate(next));
+  };
+
+  useEffect(() => {
+    const onPop = (event: PopStateEvent) =>
+      handleLivePopState(event, page, id, (next) => {
+        onClearManageMode();
+        setRoute(next);
+      });
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (hasDraft()) e.preventDefault();
+    };
+    window.addEventListener("popstate", onPop);
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => {
+      window.removeEventListener("popstate", onPop);
+      window.removeEventListener("beforeunload", onBeforeUnload);
+    };
+  }, [page, id, onClearManageMode]);
+
+  return { route, go, setTab, dismissInspector, rowLink };
+}
+
+function ConnectionStatusBadge({ connection }: { connection: ConnectionState }) {
+  if (connection === "open") return null;
+  const dotClass = connection === "connecting" ? "dot amber" : "dot red";
+  const label = connection === "connecting" ? "Connecting…" : "Reconnecting…";
+  return (
+    <output className="live-status">
+      <i className={dotClass} aria-hidden="true" />
+      {label}
+    </output>
+  );
+}
+
+function LiveAuthenticatedShell({
+  active,
+  skippedInitialPassword,
+}: {
+  active: boolean;
+  skippedInitialPassword: boolean;
+}) {
+  const {
+    signedIn,
+    sessionView,
+    identity,
+    connection,
+    theme,
+    themeChoice,
+    setTheme,
+    signOutPending,
+    signOut,
+    toast,
+    clearToast,
+  } = useLiveSession();
+
+  const [finder, setFinder] = useState(false);
+  const [mobileNav, setMobileNav] = useState(false);
+  const [compact, setCompact] = useState(false);
+  const [manageMode, setManageMode] = useState<"labels" | "icons" | "hidden">();
+  const [dismissedHttpWarning, setDismissedHttpWarning] = useState(false);
+  const panel = useRef<HTMLElement>(null);
+  const { guard, dialog } = useDiscardPrompt();
+  const clearManageMode = useCallback(() => setManageMode(undefined), []);
+
+  const { route, go, setTab, dismissInspector, rowLink } = useLiveRouter(
+    guard,
+    clearManageMode,
+    () => {
+      setFinder(false);
+      setMobileNav(false);
+    },
+  );
+
+  const openAlertsQuery = useOpenAlerts(undefined, signedIn);
+  const activeAlerts = openAlertsQuery.data?.length ?? 0;
+
+  const { page, id, notFound } = route;
+  const tab = route.tab ?? "Overview";
+
+  const inspecting =
+    !notFound &&
+    Boolean(id) &&
+    (page === "alerts" || page === "unifi" || page === "bundles" || page === "lookups");
+
+  useEffect(() => {
+    if (!active) return;
+    document.title = notFound ? "Page not found · Picket" : `${pages[page]} · Picket`;
+  }, [active, page, notFound]);
+
+  useLiveShortcuts(active, inspecting, () => setFinder(true), dismissInspector);
+
+  const userLabel = sessionView?.user
+    ? sessionView.user.charAt(0).toUpperCase() + sessionView.user.slice(1)
+    : "Admin";
+
+  const inspector =
+    inspecting && id ? (
+      <aside className="inspector" tabIndex={-1} ref={panel} aria-label="Details">
+        <LiveInspectorContent
+          page={page}
+          id={id}
+          tab={tab}
+          setTab={setTab}
+          go={go}
+          dismiss={dismissInspector}
+        />
+      </aside>
+    ) : null;
+
+  return (
+    <ConsoleShell
+      page={page}
+      go={go}
+      activeAlerts={activeAlerts}
+      version={identity?.version ?? ""}
+      userLabel={userLabel}
+      theme={theme}
+      themeChoice={themeChoice}
+      onThemeChange={(next) => void setTheme(next)}
+      compact={compact}
+      onCompactChange={setCompact}
+      selected={inspecting}
+      onOpenFinder={() => setFinder(true)}
+      mobileNav={mobileNav}
+      onMobileNavChange={setMobileNav}
+      manageMode={manageMode}
+      onManageModeChange={setManageMode}
+      onLogOut={() => guard(() => void signOut())}
+      logOutDisabled={signOutPending}
+      onSubmitCapture={clearToast}
+      inspectorRef={panel}
+      toast={toast}
+      banners={
+        <LiveBanners
+          page={page}
+          go={go}
+          skippedInitialPassword={skippedInitialPassword}
+          dismissedHttpWarning={dismissedHttpWarning}
+          onDismissHttpWarning={() => setDismissedHttpWarning(true)}
+        />
+      }
+      sessionBanners={<LiveSessionBanners />}
+      topExtras={<ConnectionStatusBadge connection={connection} />}
+      inspector={inspector}
+      overlays={
+        <>
+          {dialog}
+          {finder && <LiveFinder go={go} close={() => setFinder(false)} />}
+        </>
+      }
+    >
+      <div className="page-heading">
+        <h1>{notFound ? "Page not found" : pages[page]}</h1>
+      </div>
+      <LivePageContent route={route} go={go} rowLink={rowLink} />
+    </ConsoleShell>
+  );
+}
+
+function BootstrapErrorFrame({
+  title,
+  error,
+  onRetry,
+  onSignOut,
+  signOutPending,
+}: {
+  title: string;
+  error: unknown;
+  onRetry: () => void;
+  onSignOut?: () => void;
+  signOutPending?: boolean;
+}) {
+  return (
+    <SignedOutFrame title={title}>
+      <p>{errorMessage(error)}</p>
+      <IncompleteSignOutBanner />
+      {onSignOut && <SignOutFailureBanner />}
+      <div className="signed-out-actions">
+        <button type="button" className="primary full" onClick={onRetry}>
+          Retry
+        </button>
+        {onSignOut && (
+          <button type="button" className="text-link" disabled={signOutPending} onClick={onSignOut}>
+            Log out
+          </button>
+        )}
+      </div>
+    </SignedOutFrame>
+  );
+}
+
+function renderBootstrapFrame(ctx: ReturnType<typeof useLiveSession>) {
+  const { signedIn, sessionQuery, account, accountQuery, identity, identityQuery, signOut, signOutPending } = ctx;
+  if (!signedIn) {
+    if (sessionQuery.error) {
+      return (
+        <BootstrapErrorFrame
+          title="Unable to reach Picket Core"
+          error={sessionQuery.error}
+          onRetry={() => void sessionQuery.refetch()}
+        />
+      );
+    }
+    return (
+      <SignedOutFrame title="Connecting to Picket">
+        <p>Checking your session with Picket Core…</p>
+      </SignedOutFrame>
+    );
+  }
+  if (!account) {
+    if (accountQuery.isError) {
+      return (
+        <BootstrapErrorFrame
+          title="Unable to load account"
+          error={accountQuery.error}
+          onRetry={() => void accountQuery.refetch()}
+          onSignOut={() => void signOut()}
+          signOutPending={signOutPending}
+        />
+      );
+    }
+    return (
+      <SignedOutFrame title="Connecting to Picket">
+        <p>Loading your account…</p>
+      </SignedOutFrame>
+    );
+  }
+  if (!identity) {
+    if (identityQuery.isError) {
+      return (
+        <BootstrapErrorFrame
+          title="Unable to load Core identity"
+          error={identityQuery.error}
+          onRetry={() => {
+            void identityQuery.refetch();
+            void accountQuery.refetch();
+          }}
+          onSignOut={() => void signOut()}
+          signOutPending={signOutPending}
+        />
+      );
+    }
+    return (
+      <SignedOutFrame title="Connecting to Picket">
+        <p>Loading Core identity…</p>
+      </SignedOutFrame>
+    );
+  }
+  return null;
+}
+
+function resolveWorkspaceTitle(
+  sessionState: string,
+  bootstrapped: boolean,
+  needsFirstRun: boolean,
+): string | null {
+  if (sessionState !== "ok") {
+    return (sessionState === "expired" ? "Session expired" : "Sign in") + " · Picket";
+  }
+  if (!bootstrapped) return "Picket";
+  if (needsFirstRun) return "Set administrator password · Picket";
+  return null;
+}
+
+function resolveMountedOverlay(
+  sessionState: string,
+  bootstrapFrame: ReactNode,
+  needsFirstRun: boolean,
+  onSkipFirstRun: () => void,
+) {
+  if (sessionState === "expired") return <SignInScreen />;
+  if (bootstrapFrame) return bootstrapFrame;
+  if (needsFirstRun) return <FirstRunSetup onSkip={onSkipFirstRun} />;
+  return null;
+}
+
+function LiveWorkspace() {
+  const qc = useQueryClient();
+  const ctx = useLiveSession();
+  const { sessionState, signedIn, sessionView, sessionQuery, account, identity } = ctx;
+  const [skippedSessionId, setSkippedSessionId] = useState<string | null>(null);
+  const [mountedAccountKey, setMountedAccountKey] = useState<string | null>(null);
+  const currentSessionId = sessionView?.id ?? sessionQuery.data?.id ?? null;
+  const skippedInitialPassword = skippedSessionId !== null && skippedSessionId === currentSessionId;
+  const bootstrapped = signedIn && account !== undefined && identity !== undefined;
+  const needsFirstRun = bootstrapped && account.initial_password && !skippedInitialPassword;
+  const currentAccountKey = bootstrapped ? `${account.provider}:${account.user}` : null;
+
+  // Keep the shell mounted (hidden + inert) across session expiry so unsaved drafts survive re-sign-in,
+  // while unmounting completely on explicit sign-out.
+  if (currentAccountKey && !needsFirstRun && mountedAccountKey !== currentAccountKey) {
+    setMountedAccountKey(currentAccountKey);
+  } else if (sessionState === "signed_out" && mountedAccountKey !== null) {
+    setMountedAccountKey(null);
+  }
+
+  useEffect(() => {
+    if (sessionState === "expired") {
+      qc.removeQueries({ type: "inactive" });
+    }
+  }, [sessionState, qc]);
+
+  const title = resolveWorkspaceTitle(sessionState, bootstrapped, needsFirstRun);
+  useEffect(() => {
+    if (title) document.title = title;
+  }, [title]);
+
+  if (sessionState === "signed_out") {
+    return <SignInScreen />;
+  }
+
+  const bootstrapFrame = sessionState === "ok" ? renderBootstrapFrame(ctx) : null;
+  if (mountedAccountKey !== null) {
+    const overlay = resolveMountedOverlay(sessionState, bootstrapFrame, needsFirstRun, () =>
+      setSkippedSessionId(currentSessionId),
+    );
+    const hidden = overlay !== null;
+    return (
+      <>
+        <div hidden={hidden} inert={hidden || undefined}>
+          <LiveAuthenticatedShell
+            key={mountedAccountKey}
+            active={!hidden}
+            skippedInitialPassword={skippedInitialPassword}
+          />
+        </div>
+        {overlay}
+      </>
+    );
+  }
+
+  if (sessionState === "expired") {
+    return <SignInScreen />;
+  }
+
+  if (bootstrapFrame) {
+    return bootstrapFrame;
+  }
+
+  if (needsFirstRun) {
+    return <FirstRunSetup onSkip={() => setSkippedSessionId(currentSessionId)} />;
+  }
+
+  return (
+    <div hidden={false}>
+      <LiveAuthenticatedShell
+        key={currentAccountKey ?? "live"}
+        active
+        skippedInitialPassword={skippedInitialPassword}
+      />
+    </div>
+  );
+}
+
+export function LiveApp({ queryClient }: { queryClient?: QueryClient }) {
+  return (
+    <LiveProvider queryClient={queryClient}>
+      <LiveWorkspace />
+    </LiveProvider>
+  );
+}
