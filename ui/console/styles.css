@@ -2214,6 +2214,7 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   align-items: center;
   border-radius: 14px;
   padding: 3px;
+  cursor: pointer;
 }
 .switch span {
   border-radius: 50%;
