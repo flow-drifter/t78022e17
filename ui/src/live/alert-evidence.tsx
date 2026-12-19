@@ -388,6 +388,9 @@ function stepOutcomeLabel(step: PreviewStep): string {
 }
 
 function answerSkipReason(profile: ProfileDef, decisionKind: ProfileCurrentCheckResult["preview"]["decision"]["kind"]): string {
+  if (decisionKind === "unknown") {
+    return "Response checks did not run because the query-name check could not be completed against current feeds.";
+  }
   if (decisionKind === "allow" || decisionKind === "none") {
     return `Response checks are skipped after an allow or exception under this profile (${escapeControl(profile.response_checks ?? "skip_after_allow")}).`;
   }

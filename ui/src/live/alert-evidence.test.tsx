@@ -656,10 +656,20 @@ describe("live alert evidence current feed checks and retained context (#1069)",
       ctag: "picket_strict",
       reason: { step: 5, bundle: "block-ip", key: "bad.svc.example", kind: "subs", stage: "svcb", value: "bad.svc.example" },
     });
+    const copyQueryUnknown = makeEvidenceCopy({
+      id: "rec-qerr",
+      seq: 4,
+      qname: "broken-q.example",
+      qtype: "A",
+      profile: "strict",
+      ctag: "picket_strict",
+      reason: { step: 5, bundle: "block-ip", key: "198.51.100.9", kind: "ip", stage: "answer_ip", value: "198.51.100.9" },
+    });
     const copyMap = new Map([
       ["rec-fwd", copyForwarded],
       ["rec-cname-local", copyLocalCname],
       ["rec-svcb", copySvcbError],
+      ["rec-qerr", copyQueryUnknown],
     ]);
 
     const wireAlert = {
@@ -713,9 +723,9 @@ describe("live alert evidence current feed checks and retained context (#1069)",
         method: "GET",
         path: "/alerts/503/evidence",
         body: {
-          items: [copyForwarded, copyLocalCname, copySvcbError],
+          items: [copyForwarded, copyLocalCname, copySvcbError, copyQueryUnknown],
           next_cursor: null,
-          total: 3,
+          total: 4,
           examples: [],
           counts: {},
           incomplete: false,
@@ -747,7 +757,7 @@ describe("live alert evidence current feed checks and retained context (#1069)",
       },
       {
         method: "GET",
-        path: /^\/logs\/rec-(cname-local|svcb)$/,
+        path: /^\/logs\/rec-(cname-local|svcb|qerr)$/,
         refuses: true,
         body: () => reply(404, { error: { code: "not_found", message: "expired" } }),
       },
@@ -868,7 +878,7 @@ describe("live alert evidence current feed checks and retained context (#1069)",
               matches: [{ feed: "ip-feed", line: 5, role: "decisive", rule: "||tracker.local^" }],
             };
           }
-          if (name === "bad.svc.example") {
+          if (name === "bad.svc.example" || name === "broken-q.example") {
             return reply(500, { error: { code: "internal", message: "explain unavailable" } });
           }
           return {
@@ -934,6 +944,18 @@ describe("live alert evidence current feed checks and retained context (#1069)",
           c.query.get("qtype") === "HTTPS",
       ),
     ).toBe(true);
+    // 3b. Copy D: query-name explain 500 -> Unknown and response-skip text explains the query check could not complete.
+    fireEvent.click(screen.getByRole("button", { name: "Next copy" }));
+    await screen.findByRole("heading", { name: /Evidence copy · rec-qerr/i });
+    fireEvent.click(screen.getByRole("button", { name: /Check current feeds/i }));
+    const qerrCheck = screen.getByRole("heading", { name: "Current feeds check" }).closest("section")!;
+    expect(await within(qerrCheck).findByText("Unknown")).toBeInTheDocument();
+    expect(
+      within(qerrCheck).getByText(
+        /Response checks did not run because the query-name check could not be completed against current feeds\./i,
+      ),
+    ).toBeInTheDocument();
+    expect(api.calls.some((c) => c.query.get("name") === "198.51.100.9")).toBe(false);
     first.unmount();
 
     // 4. wire_mismatch with 0 copies has no noisy "Current feed check unavailable" notice.
