@@ -915,6 +915,78 @@ function ClientStateBadge({ client }: Readonly<{ client: UnifiClientView | undef
   return <State tone={client.active ? "green" : "gray"}>{client.active ? "Active" : "Inactive"}</State>;
 }
 
+function useResolvedClient(
+  clientKey: string,
+  parsed: { edge: string; key: string } | null,
+  edgeScope: string | undefined,
+  rangeParams: ReturnType<typeof metricsRangeParams>,
+  keepPrevious: boolean,
+) {
+  const lookupKey = parsed?.key ?? clientKey;
+  const clientsQuery = useUnifiClients(edgeScope);
+  const seenQuery = useSeenDevicesPages(rangeParams, { limit: 1000, keepPrevious });
+  const baseSeenItems = useMemo(
+    () => (seenQuery.data?.pages ?? []).flatMap((p) => p.items),
+    [seenQuery.data],
+  );
+  const baseRows = useMemo(
+    () => combineClients(clientsQuery.data ?? [], baseSeenItems),
+    [clientsQuery.data, baseSeenItems],
+  );
+  const baseRow = findCombinedClient(baseRows, clientKey, parsed);
+  const readyForLookup = !clientsQuery.isPending && !seenQuery.isPending && !seenQuery.error && Boolean(lookupKey);
+
+  const needRangeLookup = !baseRow && readyForLookup && seenQuery.hasNextPage;
+  const edgeParam = edgeScope ? { edge: edgeScope } : {};
+  const seenRangeLookup = useSeenDevices(
+    { ...rangeParams, q: lookupKey, ...edgeParam, limit: 1000 },
+    { enabled: needRangeLookup },
+  );
+  const rangeItems = needRangeLookup ? seenRangeLookup.data?.items : undefined;
+  const rangeRows = useMemo(
+    () =>
+      rangeItems
+        ? combineClients(clientsQuery.data ?? [], mergeSeenDevices(baseSeenItems, rangeItems))
+        : baseRows,
+    [rangeItems, clientsQuery.data, baseSeenItems, baseRows],
+  );
+  const rangeRow = findCombinedClient(rangeRows, clientKey, parsed);
+
+  const rangeSettled = !needRangeLookup || !seenRangeLookup.isPending;
+  const needRetentionLookup = !rangeRow && readyForLookup && rangeSettled;
+  const seenRetentionLookup = useSeenDevices(
+    { q: lookupKey, ...edgeParam, limit: 1000 },
+    { enabled: needRetentionLookup },
+  );
+  const retentionItems = needRetentionLookup ? seenRetentionLookup.data?.items : undefined;
+  const rows = useMemo(
+    () =>
+      retentionItems
+        ? combineClients(clientsQuery.data ?? [], mergeSeenDevices(baseSeenItems, rangeItems ?? [], retentionItems))
+        : rangeRows,
+    [retentionItems, clientsQuery.data, baseSeenItems, rangeItems, rangeRows],
+  );
+
+  const queries = [
+    clientsQuery,
+    seenQuery,
+    ...(needRangeLookup ? [seenRangeLookup] : []),
+    ...(needRetentionLookup ? [seenRetentionLookup] : []),
+  ];
+
+  return {
+    row: findCombinedClient(rows, clientKey, parsed),
+    firstPage: seenQuery.data?.pages[0],
+    clientsQuery,
+    loading: queries.some((q) => q.isPending),
+    loadError: queries.find((q) => Boolean(q.error))?.error ?? null,
+    retrying: queries.some((q) => q.isFetching),
+    retry: () => {
+      for (const q of queries) void q.refetch();
+    },
+  };
+}
+
 export function LiveClientInspector({
   clientKey,
   tab,
@@ -936,68 +1008,19 @@ export function LiveClientInspector({
   const keepPrevious = Boolean(range.hours);
   const parsed = decodeClientKey(clientKey);
   const edgeScope = resolveKnownEdge(parsed?.edge);
-  const lookupKey = parsed?.key ?? clientKey;
-  const clientsQuery = useUnifiClients(edgeScope);
-  const seenQuery = useSeenDevicesPages(rangeParams, { limit: 1000, keepPrevious });
+  const { row, firstPage, clientsQuery, loading, loadError, retrying, retry } = useResolvedClient(
+    clientKey,
+    parsed,
+    edgeScope,
+    rangeParams,
+    keepPrevious,
+  );
   const edgesQuery = useEdges();
   const statusQuery = useControllerStatus();
   const profilesQuery = useEntities("profiles");
   const allowsQuery = useTempAllows({ state: "active", edge: edgeScope });
   const grantsQuery = useAllowGrants({ edge: edgeScope });
 
-  const baseSeenItems = useMemo(
-    () => (seenQuery.data?.pages ?? []).flatMap((p) => p.items),
-    [seenQuery.data],
-  );
-  const baseRows = useMemo(
-    () => combineClients(clientsQuery.data ?? [], baseSeenItems),
-    [clientsQuery.data, baseSeenItems],
-  );
-  const baseRow = findCombinedClient(baseRows, clientKey, parsed);
-
-  const needRangeLookup =
-    !baseRow && !clientsQuery.isPending && !seenQuery.isPending && !seenQuery.error && seenQuery.hasNextPage && Boolean(lookupKey);
-  const seenRangeLookup = useSeenDevices(
-    { ...rangeParams, q: lookupKey, ...(edgeScope ? { edge: edgeScope } : {}), limit: 1000 },
-    { enabled: needRangeLookup },
-  );
-  const rangeRows = useMemo(
-    () =>
-      needRangeLookup && seenRangeLookup.data
-        ? combineClients(clientsQuery.data ?? [], mergeSeenDevices(baseSeenItems, seenRangeLookup.data.items))
-        : baseRows,
-    [needRangeLookup, seenRangeLookup.data, clientsQuery.data, baseSeenItems, baseRows],
-  );
-  const rangeRow = findCombinedClient(rangeRows, clientKey, parsed);
-
-  const needRetentionLookup =
-    !rangeRow &&
-    !clientsQuery.isPending &&
-    !seenQuery.isPending &&
-    !seenQuery.error &&
-    (!needRangeLookup || !seenRangeLookup.isPending) &&
-    Boolean(lookupKey);
-  const seenRetentionLookup = useSeenDevices(
-    { q: lookupKey, ...(edgeScope ? { edge: edgeScope } : {}), limit: 1000 },
-    { enabled: needRetentionLookup },
-  );
-
-  const firstPage = seenQuery.data?.pages[0];
-  const rows = useMemo(() => {
-    if (!needRetentionLookup || !seenRetentionLookup.data) return rangeRows;
-    return combineClients(
-      clientsQuery.data ?? [],
-      mergeSeenDevices(baseSeenItems, seenRangeLookup.data?.items ?? [], seenRetentionLookup.data.items),
-    );
-  }, [
-    needRetentionLookup,
-    seenRetentionLookup.data,
-    rangeRows,
-    clientsQuery.data,
-    baseSeenItems,
-    seenRangeLookup.data,
-  ]);
-  const row = findCombinedClient(rows, clientKey, parsed);
   const resolvedEdge = edgeScope ?? resolveKnownEdge(row?.edge);
   const writesQuery = useUnifiWrites(resolvedEdge, { enabled: Boolean(resolvedEdge) });
   const profiles = profilesQuery.data ?? [];
@@ -1025,32 +1048,12 @@ export function LiveClientInspector({
   );
 
   if (!row) {
-    const loading =
-      clientsQuery.isPending ||
-      seenQuery.isPending ||
-      (needRangeLookup && seenRangeLookup.isPending) ||
-      (needRetentionLookup && seenRetentionLookup.isPending);
-    const loadError =
-      clientsQuery.error ??
-      seenQuery.error ??
-      (needRangeLookup ? seenRangeLookup.error : null) ??
-      (needRetentionLookup ? seenRetentionLookup.error : null);
-    const retrying =
-      clientsQuery.isFetching ||
-      seenQuery.isFetching ||
-      (needRangeLookup && seenRangeLookup.isFetching) ||
-      (needRetentionLookup && seenRetentionLookup.isFetching);
     return (
       <ClientNotFoundPanel
         loading={loading}
         error={loadError}
         retrying={retrying}
-        onRetry={() => {
-          void clientsQuery.refetch();
-          void seenQuery.refetch();
-          if (needRangeLookup) void seenRangeLookup.refetch();
-          if (needRetentionLookup) void seenRetentionLookup.refetch();
-        }}
+        onRetry={retry}
         dismiss={dismiss}
       />
     );

@@ -277,6 +277,10 @@ function LiveFinder({
       debouncedTrimmed !== trimmed ||
       seenQuery.isPending);
 
+  let emptyMessage = "No matching pages or live items.";
+  if (searching) emptyMessage = "Searching…";
+  else if (chosen) emptyMessage = "No matching records.";
+
   return (
     <Dialog.Root open onOpenChange={(open) => !open && close()}>
       <Dialog.Portal>
@@ -313,15 +317,7 @@ function LiveFinder({
                 {chosen.name} · {pages[chosen.page]}
               </div>
             )}
-            {results.length === 0 && (
-              <p>
-                {searching
-                  ? "Searching…"
-                  : chosen
-                    ? "No matching records."
-                    : "No matching pages or live items."}
-              </p>
-            )}
+            {results.length === 0 && <p>{emptyMessage}</p>}
             {results.map((r) => (
               <LiveFinderRow
                 key={

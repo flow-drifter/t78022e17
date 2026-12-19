@@ -344,7 +344,7 @@ export function readLiveRoute(loc: Pick<Location, "pathname" | "search"> = windo
   };
 }
 
-export function livePathOf({ page, id, search, filters, tab, field, range }: LiveRoute): string {
+function liveQueryString(page: Page, search?: string, filters?: LiveFilters, range?: TimeSpan): string {
   const params = new URLSearchParams();
   if (search) params.set("q", search);
   const timeScoped = TIME_SCOPED_PAGES.has(page);
@@ -353,24 +353,32 @@ export function livePathOf({ page, id, search, filters, tab, field, range }: Liv
     const value = filters?.[key];
     if (value) params.set(key, value);
   }
-  if (timeScoped && range) {
-    writeRangeSearch(params, range);
-  }
+  if (timeScoped && range) writeRangeSearch(params, range);
   const qs = params.toString();
-  if (id === CREATE_ID && LIVE_CREATE_PAGES.has(page)) {
-    return `/new/${encodeURIComponent(page)}` + (qs ? "?" + qs : "");
-  }
+  return qs ? "?" + qs : "";
+}
+
+function livePathSegments(
+  page: Page,
+  id: string | undefined,
+  tab: string | undefined,
+  field: string | undefined,
+): (string | undefined)[] {
+  if (LIVE_STANDALONE_FIELD_PAGES.has(page)) return [page, field];
+  if (page === "settings") return [page, id, field];
   const mode = tab ? tabPaths.get(tab) : undefined;
-  let segments: (string | undefined)[];
-  if (LIVE_STANDALONE_FIELD_PAGES.has(page)) {
-    segments = [page, field];
-  } else if (page === "settings") {
-    segments = [page, id, field];
-  } else {
-    segments = [page, id, mode, mode === "settings" ? field : undefined];
+  return [page, id, mode, mode === "settings" ? field : undefined];
+}
+
+export function livePathOf({ page, id, search, filters, tab, field, range }: LiveRoute): string {
+  const query = liveQueryString(page, search, filters, range);
+  if (id === CREATE_ID && LIVE_CREATE_PAGES.has(page)) {
+    return `/new/${encodeURIComponent(page)}` + query;
   }
-  const parts = segments.filter((s): s is string => Boolean(s)).map(encodeURIComponent);
-  return "/" + parts.join("/") + (qs ? "?" + qs : "");
+  const parts = livePathSegments(page, id, tab, field)
+    .filter((s): s is string => Boolean(s))
+    .map(encodeURIComponent);
+  return "/" + parts.join("/") + query;
 }
 
 export function navigationIndex(state: unknown): number | undefined {

@@ -968,19 +968,29 @@ function MetricsSettingsSection({
   );
 }
 
+function useOverridesOnly(field: string | undefined, revealSeq: number | undefined) {
+  const [overridesOnly, setOverridesOnly] = useState(false);
+  const [lastRevealSeq, setLastRevealSeq] = useState(revealSeq ?? 0);
+  if (field && revealSeq !== undefined && revealSeq !== lastRevealSeq) {
+    setLastRevealSeq(revealSeq);
+    if (overridesOnly) setOverridesOnly(false);
+  }
+  return [overridesOnly, setOverridesOnly] as const;
+}
+
 function SettingsEditor({
   view,
   section,
   field,
   revealSeq,
   go,
-}: {
+}: Readonly<{
   view: SettingsView;
   section?: string;
   field?: string;
   revealSeq?: number;
   go: Go;
-}) {
+}>) {
   const { identity, notify } = useLiveSession();
   const saveSettings = useSaveSettings();
   const groupsQuery = useEntities("upstream-groups");
@@ -992,17 +1002,11 @@ function SettingsEditor({
 
   const [edits, setEdits] = useState<Record<string, EditValue>>({});
   const [editBaseVersion, setEditBaseVersion] = useState<string | null>(null);
-  const [overridesOnly, setOverridesOnly] = useState(false);
-  const [lastRevealSeq, setLastRevealSeq] = useState(revealSeq ?? 0);
+  const [overridesOnly, setOverridesOnly] = useOverridesOnly(field, revealSeq);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [saveError, setSaveError] = useState("");
   const [conflict, setConflict] = useState<StaleSettings | null>(null);
   const [nestedReq, setNestedReq] = useState<Dependency | null>(null);
-
-  if (field && revealSeq !== undefined && revealSeq !== lastRevealSeq) {
-    setLastRevealSeq(revealSeq);
-    if (overridesOnly) setOverridesOnly(false);
-  }
 
   useLayoutEffect(() => {
     if (section && !field) document.getElementById(`settings-${section}`)?.scrollIntoView({ block: "start" });
@@ -1301,12 +1305,12 @@ export function LiveSettingsPage({
   field,
   revealSeq,
   go,
-}: {
+}: Readonly<{
   section?: string;
   field?: string;
   revealSeq?: number;
   go: Go;
-}) {
+}>) {
   const settingsQuery = useSettings();
   if (settingsQuery.isPending) {
     return (

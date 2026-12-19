@@ -5,10 +5,9 @@ import { hasTransport, presetsFor } from "./layers";
 import { policy, type Data, type Page } from "./model";
 import { settingCaption } from "./shared";
 import { accessFields, corePorts } from "./administration";
-import { fieldPath, revealSetting } from "./setting-focus";
 import { settingsSections } from "./settings";
 
-export { fieldPath, revealSetting };
+export { fieldPath, revealSetting } from "./setting-focus";
 
 type Target = { id: string; name: string };
 export type SettingHit = {

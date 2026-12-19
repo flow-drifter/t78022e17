@@ -1,8 +1,9 @@
 export const fieldPath = (name: string): string =>
   name
     .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "");
+    .replaceAll(/[^a-z0-9]+/g, "-")
+    .replace(/^-/, "")
+    .replace(/-$/, "");
 
 const REVEAL_CONTROLS = "input:not([type=hidden]),textarea,select,button:not(.setting-help)";
 

@@ -366,119 +366,142 @@ function addResourceSetting(
   });
 }
 
-function buildResourceSettingHits(data: FinderData): LiveSettingHit[] {
-  const map = new Map<string, LiveSettingHit>();
-  const edgeNames = new Map((data.edges ?? []).map((e) => [e.id ?? "", e.name || e.id || ""]));
+const FEED_EXPIRE_SPECS: readonly [keyof NonNullable<FeedDef["modes"]>, ResourceSettingSpec | undefined][] = [
+  ["dns", FEED_MODE_SETTINGS[4]],
+  ["ip", FEED_MODE_SETTINGS[5]],
+  ["browser", FEED_MODE_SETTINGS[6]],
+  ["suricata", FEED_MODE_SETTINGS[7]],
+];
 
-  for (const feed of data.feeds ?? []) {
+const FEED_DOMAIN_MATCHING_SPEC: ResourceSettingSpec = {
+  page: "feeds",
+  field: "Domain matching",
+  aliases: "format options domains as subdomains",
+};
+
+function addResourceSpecs(
+  map: Map<string, LiveSettingHit>,
+  specs: readonly ResourceSettingSpec[],
+  target: LiveSettingTarget,
+): void {
+  for (const spec of specs) addResourceSetting(map, spec, target);
+}
+
+function specsForFeed(feed: FeedDef): ResourceSettingSpec[] {
+  const specs: ResourceSettingSpec[] = [...FEED_COMMON_SETTINGS, ...FEED_MODE_SETTINGS.slice(0, 4)];
+  if (feed.format === "plain") specs.push(FEED_DOMAIN_MATCHING_SPEC);
+  if (feed.provider) specs.push(...FEED_DOWNLOAD_SETTINGS);
+  for (const [modeKey, spec] of FEED_EXPIRE_SPECS) {
+    if (spec && feed.modes?.[modeKey]?.mode === "aggregate") specs.push(spec);
+  }
+  return specs;
+}
+
+function addFeedSettingHits(map: Map<string, LiveSettingHit>, feeds: readonly FeedDef[]): void {
+  for (const feed of feeds) {
     if (!feed.id) continue;
-    const target: LiveSettingTarget = { id: feed.id, name: escapeControl(feed.name || feed.id) };
-    for (const spec of FEED_COMMON_SETTINGS) addResourceSetting(map, spec, target);
-    if (feed.format === "plain") {
-      addResourceSetting(
-        map,
-        { page: "feeds", field: "Domain matching", aliases: "format options domains as subdomains" },
-        target,
-      );
-    }
-    if (feed.provider) {
-      for (const spec of FEED_DOWNLOAD_SETTINGS) addResourceSetting(map, spec, target);
-    }
-    for (const spec of FEED_MODE_SETTINGS.slice(0, 4)) addResourceSetting(map, spec, target);
-    const expireByKey: readonly [keyof NonNullable<FeedDef["modes"]>, ResourceSettingSpec | undefined][] = [
-      ["dns", FEED_MODE_SETTINGS[4]],
-      ["ip", FEED_MODE_SETTINGS[5]],
-      ["browser", FEED_MODE_SETTINGS[6]],
-      ["suricata", FEED_MODE_SETTINGS[7]],
-    ];
-    for (const [modeKey, spec] of expireByKey) {
-      if (spec && feed.modes?.[modeKey]?.mode === "aggregate") addResourceSetting(map, spec, target);
-    }
+    addResourceSpecs(map, specsForFeed(feed), { id: feed.id, name: escapeControl(feed.name || feed.id) });
   }
+}
 
-  for (const profile of data.profiles ?? []) {
+function addProfileSettingHits(map: Map<string, LiveSettingHit>, profiles: readonly ProfileDef[]): void {
+  for (const profile of profiles) {
     if (!profile.id) continue;
-    const target: LiveSettingTarget = { id: profile.id, name: escapeControl(profile.name || profile.id) };
-    for (const spec of PROFILE_SETTINGS) {
-      if (
-        (spec.field === "Custom block IPv4 address" || spec.field === "Custom block IPv6 address") &&
-        profile.block_response?.type !== "custom_ip"
-      ) {
-        continue;
-      }
-      addResourceSetting(map, spec, target);
-    }
+    const customIp = profile.block_response?.type === "custom_ip";
+    const specs = customIp
+      ? PROFILE_SETTINGS
+      : PROFILE_SETTINGS.filter(
+          (spec) => spec.field !== "Custom block IPv4 address" && spec.field !== "Custom block IPv6 address",
+        );
+    addResourceSpecs(map, specs, { id: profile.id, name: escapeControl(profile.name || profile.id) });
   }
+}
 
-  const policyByNet = new Map(
-    (data.networkPolicies ?? []).map((p) => [encodeNetworkKey(p.edge, p.network), p]),
-  );
-  for (const network of data.networks ?? []) {
+function networkSettingVisible(field: string, policy: PolicyRow["policy"] | undefined): boolean {
+  if (field === "IPv6 DNS" || field === "Destination firewall") return Boolean(policy);
+  const firewallOn = policy != null && policy.destination !== "off";
+  if (field === "Admit entries from DNS answers" || field === "Firewall scope" || field === "When set is full") {
+    return firewallOn;
+  }
+  if (field === "Confirm before answering (Enforce)") return firewallOn && policy.add_entries !== false;
+  return true;
+}
+
+function addNetworkSettingHits(
+  map: Map<string, LiveSettingHit>,
+  networks: readonly NetworkView[],
+  networkPolicies: readonly PolicyRow[],
+  edgeNames: ReadonlyMap<string, string>,
+): void {
+  const policyByNet = new Map(networkPolicies.map((p) => [encodeNetworkKey(p.edge, p.network), p.policy]));
+  for (const network of networks) {
     if (!network.id) continue;
     const key = encodeNetworkKey(network.edge, network.id);
-    const target: LiveSettingTarget = {
+    const policy = policyByNet.get(key);
+    const specs = NETWORK_SETTINGS.filter((spec) => networkSettingVisible(spec.field, policy));
+    addResourceSpecs(map, specs, {
       id: key,
       name: escapeControl(network.name || network.id),
       detail: escapeControl(edgeNames.get(network.edge) || network.edge),
-    };
-    const policy = policyByNet.get(key)?.policy;
-    const firewallOn = policy != null && policy.destination !== "off";
-    const admitOn = firewallOn && policy.add_entries !== false;
-    for (const spec of NETWORK_SETTINGS) {
-      if (
-        (spec.field === "IPv6 DNS" || spec.field === "Destination firewall") &&
-        !policy
-      ) {
-        continue;
-      }
-      if (
-        (spec.field === "Admit entries from DNS answers" ||
-          spec.field === "Firewall scope" ||
-          spec.field === "When set is full") &&
-        !firewallOn
-      ) {
-        continue;
-      }
-      if (spec.field === "Confirm before answering (Enforce)" && !admitOn) {
-        continue;
-      }
-      addResourceSetting(map, spec, target);
-    }
+    });
   }
+}
 
-  for (const edge of data.edges ?? []) {
+function addEdgeSettingHits(map: Map<string, LiveSettingHit>, edges: readonly EdgeView[]): void {
+  for (const edge of edges) {
     if (!edge.id) continue;
-    const target: LiveSettingTarget = { id: edge.id, name: escapeControl(edge.name || edge.id) };
-    for (const spec of EDGE_SETTINGS) addResourceSetting(map, spec, target);
+    addResourceSpecs(map, EDGE_SETTINGS, { id: edge.id, name: escapeControl(edge.name || edge.id) });
   }
+}
 
-  for (const client of data.unifiClients ?? []) {
+function addClientSettingHits(
+  map: Map<string, LiveSettingHit>,
+  clients: readonly UnifiClientView[],
+  edgeNames: ReadonlyMap<string, string>,
+): void {
+  const clientSpecs = DEVICE_ASSIGNMENT_SETTINGS.filter((spec) => spec.page === "clients");
+  for (const client of clients) {
     const key = unifiClientKey(client);
     if (!key) continue;
     const mac = (client.mac ?? "").trim().toLowerCase();
-    const target: LiveSettingTarget = {
+    addResourceSpecs(map, clientSpecs, {
       id: unifiClientRowId(client),
       name: escapeControl(client.name || client.hostname || client.ips?.[0] || mac || key),
       detail: escapeControl(edgeNames.get(client.edge) || client.edge),
-    };
-    for (const spec of DEVICE_ASSIGNMENT_SETTINGS) {
-      if (spec.page === "clients") addResourceSetting(map, spec, target);
-    }
+    });
   }
+}
 
-  for (const dev of data.unifiDevices ?? []) {
-    const isPrimary = isPrimaryGatewayDevice(dev, data.edges ?? []);
+function addUnifiDeviceSettingHits(
+  map: Map<string, LiveSettingHit>,
+  devices: readonly UnifiDeviceView[],
+  edges: readonly EdgeView[],
+  edgeNames: ReadonlyMap<string, string>,
+): void {
+  const deviceSpecs = DEVICE_ASSIGNMENT_SETTINGS.filter((spec) => spec.page === "unifi");
+  for (const dev of devices) {
+    const isPrimary = isPrimaryGatewayDevice(dev, edges);
     const devKey = unifiDeviceKey(dev);
     if (!isPrimary && !devKey) continue;
-    const target: LiveSettingTarget = {
+    addResourceSpecs(map, deviceSpecs, {
       id: isPrimary ? dev.edge : unifiDeviceRowId(dev),
       name: escapeControl(dev.name || dev.model || dev.mac || devKey),
       detail: escapeControl(edgeNames.get(dev.edge) || dev.edge),
-    };
-    for (const spec of DEVICE_ASSIGNMENT_SETTINGS) {
-      if (spec.page === "unifi") addResourceSetting(map, spec, target);
-    }
+    });
   }
+}
+
+function buildResourceSettingHits(data: FinderData): LiveSettingHit[] {
+  const map = new Map<string, LiveSettingHit>();
+  const edges = data.edges ?? [];
+  const edgeNames = new Map(edges.map((e) => [e.id ?? "", e.name || e.id || ""]));
+
+  addFeedSettingHits(map, data.feeds ?? []);
+  addProfileSettingHits(map, data.profiles ?? []);
+  addNetworkSettingHits(map, data.networks ?? [], data.networkPolicies ?? [], edgeNames);
+  addEdgeSettingHits(map, edges);
+  addClientSettingHits(map, data.unifiClients ?? [], edgeNames);
+  addUnifiDeviceSettingHits(map, data.unifiDevices ?? [], edges, edgeNames);
 
   return [...map.values()];
 }
