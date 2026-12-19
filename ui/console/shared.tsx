@@ -412,7 +412,8 @@ export function Outcome({ l }: { l: Log }) {
 }
 
 type ChartPart = [colour: string, count: number, label: string];
-export type ChartPoint = { time: number; end?: number; total: number | null; parts: ChartPart[]; note?: string };
+export type ChartPoint = { time: number; end?: number; total: number | null; parts: ChartPart[]; note?: string; missing?: boolean };
+export type ChartThreshold = { value: number; label: string; tone?: "amber" | "blue" };
 
 const day = new Intl.DateTimeFormat("en-GB", { day: "2-digit", month: "short" });
 const clock = new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
@@ -444,10 +445,20 @@ function BarStack({ peak, values }: { peak: number; values: ChartPart[] }) {
   );
 }
 
+function isMissingPoint(p: ChartPoint): boolean {
+  return p.missing ?? p.total === null;
+}
+
+function describePointTotal(p: ChartPoint, unit: string): string | undefined {
+  if (isMissingPoint(p)) return "Data unavailable";
+  if (p.total === null) return undefined;
+  return unit + " " + fmt(p.total);
+}
+
 function describeChartPoint(p: ChartPoint, unit: string) {
   return [
     interval(p),
-    p.total == null ? "Data unavailable" : unit + " " + fmt(p.total),
+    describePointTotal(p, unit),
     ...(p.parts.length > 1 ? p.parts.map(([, count, label]) => label + " " + fmt(count)) : []),
     p.note,
   ]
@@ -467,7 +478,7 @@ function MiniChartBars({ points, summary, peak }: { points: ChartPoint[]; summar
   return (
     <figure className="bars mini" aria-label={summary} title={summary}>
       {points.map((p) => (
-        <div key={`${p.time}-${p.end ?? ""}`} className={"bucket" + (p.total === null ? " missing" : "")}>
+        <div key={`${p.time}-${p.end ?? ""}`} className={"bucket" + (isMissingPoint(p) ? " missing" : "")}>
           <BarStack peak={peak} values={p.parts} />
         </div>
       ))}
@@ -511,14 +522,16 @@ function ChartTooltipPoint({ point, unit }: { point: ChartPoint; unit: string })
   return (
     <>
       <strong>{interval(point)}</strong>
-      {point.total === null ? (
+      {isMissingPoint(point) ? (
         "Data unavailable"
       ) : (
         <>
-          <div>
-            {unit}
-            <b>{fmt(point.total)}</b>
-          </div>
+          {point.total !== null && (
+            <div>
+              {unit}
+              <b>{fmt(point.total)}</b>
+            </div>
+          )}
           {point.parts.length > 1 && (
             <div className="chart-values">
               {point.parts.map(([tone, count, label]) => (
@@ -543,6 +556,7 @@ export function ChartBars({
   mini = false,
   empty,
   peak,
+  threshold,
   className = "",
   zoom,
 }: {
@@ -552,13 +566,21 @@ export function ChartBars({
   mini?: boolean;
   empty?: string;
   peak?: number;
+  threshold?: ChartThreshold;
   className?: string;
   zoom?: { range: TimeSpan; select: (span: TimeSpan) => void };
 }) {
   const [hover, setHover] = useState<number | null>(null);
   const [anchor, setAnchor] = useState<number | null>(null);
   const touchStart = useRef(0);
-  const max = Math.max(peak ?? 1, ...points.map((p) => p.total ?? 0));
+  const dataMax = Math.max(peak ?? 1, ...points.map((p) => p.total ?? 0));
+  const showThreshold =
+    !mini &&
+    threshold !== undefined &&
+    threshold.value > 0 &&
+    dataMax > 0 &&
+    threshold.value <= dataMax * 3;
+  const max = showThreshold ? Math.max(dataMax, threshold.value) : dataMax;
   const first = points[0];
   if (!first) return <p>Data unavailable</p>;
   if (mini) return <MiniChartBars points={points} summary={summary} peak={max} />;
@@ -647,12 +669,22 @@ export function ChartBars({
       {points.map((p, i) => {
         const marked = i === hover || (lo >= 0 && i >= lo && i <= hi);
         return (
-          <div key={`${p.time}-${p.end ?? ""}`} className={"bucket" + (p.total === null ? " missing" : "") + (marked ? " marked" : "")}>
+          <div key={`${p.time}-${p.end ?? ""}`} className={"bucket" + (isMissingPoint(p) ? " missing" : "") + (marked ? " marked" : "")}>
             <BarStack peak={max} values={p.parts} />
           </div>
         );
       })}
-      {!point && points.every((p) => p.total === 0) && <small className="chart-empty">{emptyText}</small>}
+      {showThreshold && (
+        <div
+          className={"chart-threshold " + (threshold.tone ?? "amber")}
+          style={{ bottom: `${Math.min(100, (threshold.value / max) * 100)}%` }}
+          title={threshold.label}
+          aria-hidden="true"
+        />
+      )}
+      {!point && points.every((p) => !isMissingPoint(p) && (p.total === 0 || p.total === null)) && (
+        <small className="chart-empty">{emptyText}</small>
+      )}
       {point && hover !== null && <ChartTooltip points={points} point={point} hover={hover} lo={lo} hi={hi} unit={unit} />}
     </div>
   );

@@ -326,7 +326,7 @@ pub async fn drops(
             let mut stmt = c.prepare_cached(
                 "SELECT json_extract(labels_json,'$.queue'), json_extract(labels_json,'$.reason'),
             CAST(sum(value) AS INTEGER) FROM series JOIN points ON series.id = points.series_id
-            WHERE name = 'queue_dropped' AND ts >= ?1 AND ts <= ?2 GROUP BY 1,2",
+            WHERE name = 'queue_dropped' AND ts >= ?1 AND ts < ?2 GROUP BY 1,2",
             )?;
             let mut rows = stmt.query(rusqlite::params![from.as_millisecond(), to.as_millisecond()])?;
             while let Some(row) = rows.next()? {

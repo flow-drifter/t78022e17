@@ -179,6 +179,38 @@ async fn the_device_filters_take_the_controllers_id() {
     }
     let (_, v) = get(&c, &format!("/logs?device=c-roaming-1&edge={}", e2.id)).await;
     assert_eq!(names(&v), ["d.example"]);
+    let (st, v) = get(&c, &format!("/logs?exclude_device=c-roaming-1&edge={}", e1.id)).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(names(&v), ["a.example", "c.example"]);
+    let (st, v) = get(
+        &c,
+        &format!("/logs/totals?exclude_device=c-roaming-1&edge={}&most=true", e1.id),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["total"], 2, "{v}");
+    let profiles: Vec<&str> = v["most"]["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(profiles, ["adults", "kids"], "{v}");
+    for path in [
+        format!(
+            "/logs?device=c-roaming-1&exclude_device=c-roaming-1&edge={}",
+            e1.id
+        ),
+        format!(
+            "/logs/totals?device=c-roaming-1&exclude_device=c-roaming-1&edge={}",
+            e1.id
+        ),
+        "/logs?exclude_device=nope".to_string(),
+        "/logs/totals?exclude_device=nope".to_string(),
+    ] {
+        let (st, v) = get(&c, &path).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{path}: {v}");
+    }
     let (_, v) = get(&c, "/logs?source_addr=192.168.1.141").await;
     assert_eq!(names(&v), ["a.example", "b.example"]);
     for id in ["nope", ROAMING, "192.168.1.141"] {

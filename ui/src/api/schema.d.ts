@@ -5761,7 +5761,7 @@ export type ModuleInfo = {
 export type ModuleInfoList = Array<ModuleInfo>;
 
 /**
- * The names and devices with the most of the records counted, ten of each.
+ * The names, devices and profiles with the most of the records counted, ten of each.
  */
 export type MostOf = {
     /**
@@ -5773,6 +5773,10 @@ export type MostOf = {
      */
     devices: Array<TopItem>;
     names: Array<TopItem>;
+    /**
+     * By the profile that answered (omitting records with no profile).
+     */
+    profiles: Array<TopItem>;
 };
 
 export type NamedState = 'active' | 'pending';
@@ -15482,6 +15486,11 @@ export type SearchLogsData = {
          */
         edge?: string;
         /**
+         * Exclude the controller's ID of a client or UniFi device (for example a gateway's own
+         * requests when viewing client traffic served by that gateway); not with `device`.
+         */
+        exclude_device?: string;
+        /**
          * Oldest event time (RFC 3339); default the retention window's start.
          */
         from?: string;
@@ -15562,6 +15571,10 @@ export type GetLogTotalsData = {
          * An edge id (all or absent: every edge).
          */
         edge?: string;
+        /**
+         * Exclude this controller device ID (for example a gateway's own requests); not with `device`.
+         */
+        exclude_device?: string;
         /**
          * Oldest event time (RFC 3339); default the retention window's start.
          */
@@ -17144,7 +17157,17 @@ export type ListQueuesData = {
     path?: never;
     query?: {
         /**
-         * Window for dropped work. Scan depths come from the most recent completed sample.
+         * The range's start, inclusive (RFC 3339 with an offset, e.g. `2026-11-29T06:36:52Z`). Not
+         * with `window`.
+         */
+        from?: string;
+        /**
+         * The range's end, exclusive (RFC 3339 with an offset); with `from` left out of it, now.
+         * Only with `from`.
+         */
+        to?: string;
+        /**
+         * Window for dropped work (not with from and to). Scan depths come from the most recent completed sample.
          */
         window?: '1h' | '6h' | '24h' | '72h';
     };
@@ -17180,7 +17203,17 @@ export type GetQueueData = {
     };
     query?: {
         /**
-         * Window for dropped work. Scan depths come from the most recent completed sample.
+         * The range's start, inclusive (RFC 3339 with an offset, e.g. `2026-11-29T06:36:52Z`). Not
+         * with `window`.
+         */
+        from?: string;
+        /**
+         * The range's end, exclusive (RFC 3339 with an offset); with `from` left out of it, now.
+         * Only with `from`.
+         */
+        to?: string;
+        /**
+         * Window for dropped work (not with from and to). Scan depths come from the most recent completed sample.
          */
         window?: '1h' | '6h' | '24h' | '72h';
     };

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import core from "../src/test/fixtures/core.json";
 import wave5 from "../src/test/fixtures/w5.json";
+import alertKinds from "../src/test/fixtures/alert-kinds.json";
 import { handle } from "./api";
 import { DEMO_SECRETS } from "./system";
 import { seed } from "./seed";
@@ -78,5 +79,52 @@ describe("the demo Queues endpoints", () => {
     expect(get("/queues/unregistered", "2h").status).toBe(404);
     expect(get("/queues/unregistered", "24h").status).toBe(404);
     expect(get("/queues", "2h").status).toBe(400);
+
+    // Explicit historical [from, to) ranges work on queues and metrics, and reject conflicting params.
+    const to = new Date(state.startedAt - 3600_000).toISOString();
+    const from = new Date(state.startedAt - 3 * 3600_000).toISOString();
+    const ranged = handle(state, "GET", "/queues", new URLSearchParams({ from, to }), undefined, state.startedAt);
+    expect(ranged.status).toBe(200);
+    expect((ranged.body as { dropped: { window_s: number } }[])[0]?.dropped.window_s).toBe(7200);
+    expect(handle(state, "GET", "/queues", new URLSearchParams({ window: "1h", from, to }), undefined, state.startedAt).status).toBe(400);
+  });
+
+  it("reflects alerts.delays overrides in GET /alert-kinds and emits boundaries on GET /metrics", () => {
+    const state = seed({ ...wave5, ...core, "/alert-kinds": alertKinds });
+    const now = state.startedAt;
+    const before = handle(state, "GET", "/alert-kinds", new URLSearchParams(), undefined, now);
+    expect(before.status).toBe(200);
+    const diskBefore = (before.body as { kind: string; delay: { default_s: number; effective_s: number; overridden: boolean }; boundary: { value: number } | null }[])
+      .find((k) => k.kind === "core_disk_low");
+    expect(diskBefore?.delay).toMatchObject({ default_s: 0, effective_s: 0, overridden: false });
+    expect(diskBefore?.boundary?.value).toBeGreaterThan(0);
+
+    const save = handle(state, "PUT", "/settings", new URLSearchParams(), { alerts: { delays: { core_disk_low: "5m" } } }, now);
+    expect(save.status).toBe(200);
+    const after = handle(state, "GET", "/alert-kinds", new URLSearchParams(), undefined, now);
+    const diskAfter = (after.body as { kind: string; delay: { default_s: number; effective_s: number; overridden: boolean } }[])
+      .find((k) => k.kind === "core_disk_low");
+    expect(diskAfter?.delay).toMatchObject({ default_s: 0, effective_s: 300, overridden: true });
+
+    const chart = handle(
+      state,
+      "GET",
+      "/metrics",
+      new URLSearchParams({
+        window: "24h",
+        series: "core_disk_free,core_disk_used,core_rss,core_host_mem_available",
+      }),
+      undefined,
+      now,
+    );
+    expect(chart.status).toBe(200);
+    const boundaries = (chart.body as { boundaries: { alert_kind: string | null; kind: string; series: string; delay_s: number | null }[] }).boundaries;
+    expect(boundaries).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ series: "core_disk_free", alert_kind: "core_disk_low", delay_s: 300 }),
+        expect.objectContaining({ series: "core_disk_used", kind: "limit" }),
+        expect.objectContaining({ series: "core_rss", kind: "limit" }),
+      ]),
+    );
   });
 });

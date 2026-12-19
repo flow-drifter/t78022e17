@@ -40,7 +40,7 @@ import { DeviceLabel, ProfileLabel, FeedIcon, AlertIcon, Toggle } from "./shared
 import { Administration, Diagnostics } from "./administration";
 import "./styles.css";
 
-const activityPages: Page[] = ["overview", "clients", "unifi", "profiles", "queries", "lookups"];
+const activityPages: Page[] = ["overview", "clients", "unifi", "profiles", "queries", "lookups", "health"];
 const modes = routeModes;
 type Route = {
   page: Page;
@@ -636,7 +636,7 @@ function WorkspacePageContent({
     case "ids":
       return <IdsIntegration id={id} {...ctx} />;
     case "health":
-      return <SystemStatus demo={demo} data={data} />;
+      return <SystemStatus demo={demo} data={data} range={range} go={go} />;
     case "overview":
       return <Overview data={data} range={range} go={go} />;
     default:

@@ -51,14 +51,35 @@ const SPLIT_SERIES: Record<string, { label: string; lines: Record<string, (v: nu
   "disk.ssd_dir.parts": { label: "part", lines: { bundles: (v) => Math.round((1_950 + v * 2) * MIB), spool: (v) => Math.round(v * 48 * 1024), verdicts: () => 2 * MIB, logs: (v) => Math.round((140 + v) * MIB) } },
 };
 
-export function edgeMetrics(body: { step_s: number; series: { name: string; labels: Record<string, string>; points: [number, number][] }[] }) {
+export function edgeMetrics(body: {
+  step_s: number;
+  series: { name: string; labels: Record<string, string>; points: [number, number | null][] }[];
+  range?: unknown;
+  boundaries?: unknown[];
+  scopes?: Record<string, string>;
+  stale_after_s?: Record<string, number>;
+}) {
   return {
     ...body,
     series: body.series.flatMap((l) => {
       const split = SPLIT_SERIES[l.name];
-      if (split) return Object.entries(split.lines).map(([value, f]) => ({ ...l, labels: { ...l.labels, [split.label]: value }, points: l.points.map(([t, v]): [number, number] => [t, f(v)]) }));
+      if (split) {
+        return Object.entries(split.lines).map(([value, f]) => ({
+          ...l,
+          labels: { ...l.labels, [split.label]: value },
+          points: l.points.map(([t, v]): [number, number | null] => [t, v === null ? null : f(v)]),
+        }));
+      }
       const f = EDGE_SERIES[l.name];
-      return f ? { ...l, points: l.points.map(([t, v]): [number, number] => [t, f(v, t, body.step_s)]) } : l;
+      return f
+        ? {
+            ...l,
+            points: l.points.map(([t, v]): [number, number | null] => [
+              t,
+              v === null ? null : f(v, t, body.step_s),
+            ]),
+          }
+        : l;
     }),
   };
 }

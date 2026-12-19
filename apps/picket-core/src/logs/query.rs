@@ -196,6 +196,9 @@ pub struct LogQuery {
     /// The controller's ID of a client or UniFi device (400 when no edge's controller lists it
     /// now): the records that name its MAC. `source_addr` finds the rest by their address.
     pub device: Option<String>,
+    /// Exclude the controller's ID of a client or UniFi device (for example a gateway's own
+    /// requests when viewing client traffic served by that gateway); not with `device`.
+    pub exclude_device: Option<String>,
     /// A query name.
     pub qname: Option<String>,
     /// How qname matches: exact, suffix (default: the name and every name below it) or
@@ -228,6 +231,7 @@ struct Filters {
     edge: Option<String>,
     source_addr: Option<String>,
     device: Option<String>,
+    exclude_device: Option<String>,
     qname: Option<String>,
     mode: String,
     decision: Option<String>,
@@ -251,12 +255,18 @@ impl Filters {
             Some(d @ ("allow" | "block" | "rewrite" | "refused" | "servfail")) => Some(d.to_string()),
             Some(_) => return Err(bad("decision: allow, block, rewrite, refused or servfail")),
         };
+        let device = short("device", &q.device, 256)?;
+        let exclude_device = short("exclude_device", &q.exclude_device, 256)?;
+        if device.is_some() && exclude_device.is_some() {
+            return Err(bad("send either device or exclude_device, not both"));
+        }
         Ok(Self {
             from: time("from", &q.from)?.unwrap_or(oldest).max(oldest),
             to: time("to", &q.to)?.unwrap_or(now),
             edge: short("edge", &q.edge, 256)?.filter(|e| e != "all"),
             source_addr: short("source_addr", &q.source_addr, 64)?,
-            device: short("device", &q.device, 256)?,
+            device,
+            exclude_device,
             qname: short("qname", &q.qname, 253)?.map(|n| n.trim_end_matches('.').to_ascii_lowercase()),
             mode,
             decision,
@@ -290,6 +300,13 @@ impl Filters {
         }
         if let Some(d) = &self.device {
             add(" AND e.device = ?", Box::new(d.clone()), &mut clause);
+        }
+        if let Some(d) = &self.exclude_device {
+            add(
+                " AND (e.device IS NULL OR e.device != ?)",
+                Box::new(d.clone()),
+                &mut clause,
+            );
         }
         if let Some(n) = &self.qname {
             match self.mode.as_str() {
@@ -325,7 +342,7 @@ impl Filters {
     }
 }
 
-/// The names and devices with the most of the records counted, ten of each.
+/// The names, devices and profiles with the most of the records counted, ten of each.
 #[derive(Clone, Debug, Serialize, JsonSchema)]
 pub struct MostOf {
     pub names: Vec<TopItem>,
@@ -333,6 +350,8 @@ pub struct MostOf {
     pub blocked_names: Vec<TopItem>,
     /// By the device's MAC, else the source address.
     pub devices: Vec<TopItem>,
+    /// By the profile that answered (omitting records with no profile).
+    pub profiles: Vec<TopItem>,
 }
 
 /// `GET logs/totals`: how many records the filters match, by decision and over time.
@@ -369,6 +388,8 @@ pub struct LogTotalsQuery {
     /// The controller's ID of a client or UniFi device (400 when no edge's controller lists it
     /// now).
     pub device: Option<String>,
+    /// Exclude this controller device ID (for example a gateway's own requests); not with `device`.
+    pub exclude_device: Option<String>,
     /// A query name.
     pub qname: Option<String>,
     /// How qname matches: exact, suffix (default) or substring.
@@ -396,6 +417,7 @@ impl From<LogTotalsQuery> for LogQuery {
             edge: q.edge,
             source_addr: q.source_addr,
             device: q.device,
+            exclude_device: q.exclude_device,
             qname: q.qname,
             match_: q.match_,
             decision: q.decision,
@@ -442,7 +464,7 @@ pub fn totals(
     let step_s = crate::web::range::step_for(secs.saturating_mul(3), 60);
     let mut steps: BTreeMap<(String, i64), u64> = BTreeMap::new();
     let tmp = if most {
-        Some([agg_table()?, agg_table()?, agg_table()?])
+        Some([agg_table()?, agg_table()?, agg_table()?, agg_table()?])
     } else {
         None
     };
@@ -468,7 +490,7 @@ pub fn totals(
                 *steps.entry((d, r.get(2)?)).or_default() += n;
             }
         }
-        if let Some([names, blocked, devices]) = &tmp {
+        if let Some([names, blocked, devices, profiles]) = &tmp {
             count_into(names, &p, &clause, &refs, "qname")?;
             count_into(
                 blocked,
@@ -478,6 +500,13 @@ pub fn totals(
                 "qname",
             )?;
             count_into(devices, &p, &clause, &refs, "coalesce(device, client_ip)")?;
+            count_into(
+                profiles,
+                &p,
+                &format!("{clause} AND e.profile IS NOT NULL AND e.profile != ''"),
+                &refs,
+                "profile",
+            )?;
         }
     }
     let span = from.as_second() / step_s..=f.to.as_second() / step_s;
@@ -497,10 +526,11 @@ pub fn totals(
         })
         .collect();
     let most = match &tmp {
-        Some([names, blocked, devices]) => Some(MostOf {
+        Some([names, blocked, devices, profiles]) => Some(MostOf {
             names: agg_top(names, TOP_DEFAULT)?,
             blocked_names: agg_top(blocked, TOP_DEFAULT)?,
             devices: agg_top(devices, TOP_DEFAULT)?,
+            profiles: agg_top(profiles, TOP_DEFAULT)?,
         }),
         None => None,
     };

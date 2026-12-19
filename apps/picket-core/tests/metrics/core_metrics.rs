@@ -217,6 +217,74 @@ async fn queue_registry_reports_live_gates_and_windowed_drops() {
     assert_eq!(st, StatusCode::OK, "{detail}");
     assert_eq!(detail["dropped"]["by_reason"]["full"], 5);
     assert!(detail.get("next_retry").is_some());
+    // Explicit historical [from, to) range picks only the 2h-old drop and rejects conflicting params.
+    let hist_from = picket_core::util::ts(&(now - jiff::SignedDuration::from_hours(3)));
+    let hist_to = picket_core::util::ts(&(now - jiff::SignedDuration::from_hours(1)));
+    let (st, ranged) = get(&c, &format!("/queues/crosscheck?from={hist_from}&to={hist_to}")).await;
+    assert_eq!(st, StatusCode::OK, "{ranged}");
+    assert_eq!(
+        ranged["dropped"],
+        json!({"window_s": 7200, "by_reason": {"full": 3}})
+    );
+    let (st, ranged_list) = get(&c, &format!("/queues?from={hist_from}&to={hist_to}")).await;
+    assert_eq!(st, StatusCode::OK, "{ranged_list}");
+    let ranged_audit = ranged_list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "crosscheck")
+        .unwrap();
+    assert_eq!(
+        ranged_audit["dropped"],
+        json!({"window_s": 7200, "by_reason": {"full": 3}})
+    );
+    assert_eq!(
+        get(&c, &format!("/queues?window=1h&from={hist_from}&to={hist_to}"))
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    let expired_from = picket_core::util::ts(&(now - jiff::SignedDuration::from_hours(200)));
+    let expired_to = picket_core::util::ts(&(now - jiff::SignedDuration::from_hours(199)));
+    assert_eq!(
+        get(&c, &format!("/queues?from={expired_from}&to={expired_to}"))
+            .await
+            .0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    // Exact half-open [from, to) boundaries and 30s-binned unaligned range check on the 2h-old drop.
+    let drop_bin_ms = ((now - jiff::SignedDuration::from_hours(2)).as_millisecond() / 30_000) * 30_000;
+    let drop_bin = jiff::Timestamp::from_millisecond(drop_bin_ms).unwrap();
+    let bin_from = picket_core::util::ts(&drop_bin);
+    let bin_end = picket_core::util::ts(&(drop_bin + jiff::SignedDuration::from_secs(30)));
+    let bin_prev = picket_core::util::ts(&(drop_bin - jiff::SignedDuration::from_secs(30)));
+    let (st, at_from) = get(&c, &format!("/queues/crosscheck?from={bin_from}&to={bin_end}")).await;
+    assert_eq!(st, StatusCode::OK, "{at_from}");
+    assert_eq!(
+        at_from["dropped"]["by_reason"],
+        json!({"full": 3}),
+        "drop at exact from is included"
+    );
+    let (st, at_to) = get(&c, &format!("/queues/crosscheck?from={bin_prev}&to={bin_from}")).await;
+    assert_eq!(st, StatusCode::OK, "{at_to}");
+    assert_eq!(
+        at_to["dropped"]["by_reason"],
+        json!({}),
+        "drop at exact to is excluded"
+    );
+    let unaligned_from = picket_core::util::ts(&(drop_bin + jiff::SignedDuration::from_secs(15)));
+    let unaligned_to = picket_core::util::ts(&(drop_bin + jiff::SignedDuration::from_secs(45)));
+    let (st, unaligned) = get(
+        &c,
+        &format!("/queues/crosscheck?from={unaligned_from}&to={unaligned_to}"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{unaligned}");
+    assert_eq!(
+        unaligned["dropped"]["by_reason"],
+        json!({}),
+        "floored 30s bin before from is excluded"
+    );
     let (st, lane) = get(&c, "/queues/heavy").await;
     assert_eq!(st, StatusCode::OK);
     let waiting = lane["heavy"]["waiting"].as_array().unwrap();

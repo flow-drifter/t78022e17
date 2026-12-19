@@ -15,16 +15,29 @@ use std::collections::BTreeMap;
 
 #[derive(Default, Deserialize, JsonSchema)]
 pub struct QueueQuery {
-    /// Window for dropped work. Scan depths come from the most recent completed sample.
+    /// Window for dropped work (not with from and to). Scan depths come from the most recent completed sample.
     #[schemars(extend("enum" = crate::metrics::query::WINDOWS))]
     pub window: Option<String>,
+    #[serde(flatten)]
+    pub range: super::range::RangeQuery,
 }
 
 impl QueueQuery {
-    fn seconds(&self) -> ApiResult<i64> {
-        crate::metrics::query::Window::parse(self.window.as_deref().unwrap_or("24h"))
+    fn bounds(&self, now: jiff::Timestamp, retention_s: i64) -> ApiResult<super::range::Range> {
+        if let Some(r) = self.range.parse(self.window.is_some(), now)? {
+            let retained = now - jiff::SignedDuration::from_secs(retention_s);
+            let (r, _) = r.retained(retained)?;
+            return Ok(r);
+        }
+        let secs = crate::metrics::query::Window::parse(self.window.as_deref().unwrap_or("24h"))
             .map(|w| w.secs)
-            .ok_or_else(|| ApiError::bad_request("window is 1h, 6h, 24h or 72h"))
+            .ok_or_else(|| ApiError::bad_request("window is 1h, 6h, 24h or 72h"))?;
+        if secs > retention_s {
+            return Err(ApiError::unprocessable(
+                "the window is longer than the metrics retention",
+            ));
+        }
+        Ok(super::range::Range::ending(now, secs))
     }
 }
 
@@ -46,13 +59,13 @@ struct DropWindow {
 }
 
 impl DropWindow {
-    async fn read(s: &AppState, secs: i64, now: jiff::Timestamp) -> Self {
-        let by_queue = registry::drops(s, now - jiff::SignedDuration::from_secs(secs), now)
+    async fn read(s: &AppState, range: super::range::Range) -> Self {
+        let by_queue = registry::drops(s, range.from, range.to)
             .await
             .inspect_err(|error| tracing::warn!(%error, "queue drop history unavailable"))
             .ok();
         Self {
-            seconds: secs.unsigned_abs(),
+            seconds: range.secs().unsigned_abs(),
             by_queue,
         }
     }
@@ -84,9 +97,10 @@ pub async fn list(
     State(s): State<SharedState>,
     ApiQuery(q): ApiQuery<QueueQuery>,
 ) -> ApiResult<Json<Vec<QueueRow>>> {
-    let secs = q.seconds()?;
     let now = s.clock.now();
-    let mut drops = DropWindow::read(&s, secs, now).await;
+    let retention = crate::util::sat_i64(s.settings().retention.metrics.as_secs());
+    let range = q.bounds(now, retention)?;
+    let mut drops = DropWindow::read(&s, range).await;
     let mut rows = Vec::with_capacity(registry::ALL.len());
     for queue in registry::ALL {
         let counts = read_counts(&s, queue).await;
@@ -104,9 +118,10 @@ pub async fn detail(
         .iter()
         .find(|item| item.id() == id)
         .ok_or_else(|| ApiError::not_found("unknown queue"))?;
-    let secs = q.seconds()?;
     let now = s.clock.now();
-    let mut drops = DropWindow::read(&s, secs, now).await;
+    let retention = crate::util::sat_i64(s.settings().retention.metrics.as_secs());
+    let range = q.bounds(now, retention)?;
+    let mut drops = DropWindow::read(&s, range).await;
     let counts = read_counts(&s, queue).await;
     let row = QueueRow::new(queue, &counts, now, drops.take(queue.id()));
     Ok(Json(QueueDetail {
@@ -117,4 +132,29 @@ pub async fn detail(
         run_ms: counts.run_ms,
         heavy: queue.heavy_jobs(&s),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::StatusCode;
+
+    #[test]
+    fn preset_window_respects_metrics_retention() {
+        let now: jiff::Timestamp = "2026-12-19T12:00:00Z".parse().unwrap();
+        let q = QueueQuery {
+            window: Some("72h".into()),
+            range: Default::default(),
+        };
+        let err = q.bounds(now, 3600).unwrap_err();
+        assert_eq!(err.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        let ok = QueueQuery {
+            window: Some("1h".into()),
+            range: Default::default(),
+        }
+        .bounds(now, 3600)
+        .unwrap();
+        assert_eq!(ok.secs(), 3600);
+    }
 }
