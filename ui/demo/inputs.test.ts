@@ -105,6 +105,17 @@ describe("a provider's glob", () => {
     expect(globMatches(many, `${deep}/x`)).toBe(true);
   });
 
+  it("keeps a deleted feed out of the next provider listing", () => {
+    const { request } = demo();
+    const provider = "/feed-providers/hagezi";
+    const file = "adblock/ultimate.txt";
+    expect(request("DELETE", "/feeds/hagezi-ultimate").status).toBe(200);
+    expect(request<{ exclude: string[] }>("GET", provider).body.exclude).toContain(file);
+    expect(request("POST", provider + "/check").status).toBe(202);
+    const listing = request<{ items: unknown[] }>("GET", provider + "/listing?q=" + file, undefined, 7000);
+    expect(listing.body.items).toEqual([{ file, selected: false, feed: null }]);
+  });
+
   it("selects a top-level file with `**` and takes a folder out with it", () => {
     const { request } = demo();
     type Provider = { files: { match: string; feed: unknown }[]; exclude: string[] };

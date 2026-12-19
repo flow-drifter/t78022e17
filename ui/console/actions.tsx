@@ -651,7 +651,7 @@ export function FeedSettings({ feed, ctx, cancelNew }: { feed?: Feed; ctx: Detai
         ...changes,
         id,
         provider: provider || null,
-        file: provider ? file.trim() || fixedFile : null,
+        file: provider ? path : null,
         format,
       });
     }

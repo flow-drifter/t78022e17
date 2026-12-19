@@ -784,10 +784,11 @@ function App() {
   const [demo, setDemo] = useState(session);
   const [data, refresh] = useState(() => demo.read());
   useEffect(() => {
-    // Only refresh while a pending demo action can change the visible result.
-    const next = demo.nextChange();
+    // A check pending in this snapshot may have finished before the effect runs.
+    const next = demo.nextChange(data.readAt);
     if (next === undefined) return;
-    const timer = setTimeout(() => refresh(demo.read()), Math.max(0, next - Date.now()) + 50);
+    const delay = next - Date.now();
+    const timer = setTimeout(() => refresh(demo.read()), delay > 0 ? delay + 50 : 0);
     return () => clearTimeout(timer);
   }, [demo, data]);
   const [route, setRoute] = useState<Route>(() => initialConsoleRoute(data));

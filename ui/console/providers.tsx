@@ -47,8 +47,11 @@ function listing({ item, ctx: { data, demo } }: Props) {
   });
 }
 
-function nextProviderCheck(item: Entry, cron: Date | undefined, last: { t: string } | undefined, at: number) {
-  if (cron) return timestamp(+cron);
+function nextProviderCheck(item: Entry, last: { t: string } | undefined, at: number) {
+  if (item.values.trigger === "Cron") {
+    const cron = nextRuns(String(item.values.cron), 1)?.[0];
+    return cron ? timestamp(+cron) : "No runs in the next two years.";
+  }
   if (item.values.trigger === "SQS") return "On queue message";
   const baseTime = last ? Date.parse(last.t) : at;
   return timestamp(baseTime + 35 * 60000);
@@ -72,11 +75,10 @@ export function ProviderOverview(props: Props) {
     ctx: { demo, changed, data, go },
   } = props;
   const rows = listing(props);
-  const checks = demo.providerChecks(item.id);
+  const checks = demo.providerChecks(item.id, data.readAt);
   const { at, checking, last } = checks;
   const enabled = item.values.enabled !== "No";
-  const cron = item.values.trigger === "Cron" ? nextRuns(String(item.values.cron), 1)?.[0] : undefined;
-  const upcoming = nextProviderCheck(item, cron, last, at);
+  const upcoming = nextProviderCheck(item, last, at);
   const pending = rows.filter((r) => r.state === "New" || r.state === "Matched").length;
   return (
     <CheckResults

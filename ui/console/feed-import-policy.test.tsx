@@ -121,6 +121,45 @@ async function selectChoice(label: string, option: string) {
   await waitFor(() => expect(screen.queryByRole("listbox")).not.toBeInTheDocument());
 }
 
+describe("New feed ownership", () => {
+  it("checks typed provider paths at creation even outside the form", () => {
+    const demo = session();
+    const feed = { id: "extra", name: "Another feed", provider: "hagezi", format: "adblock" } as const;
+    expect(() => demo.createFeed({ ...feed, file: "  adblock/light.txt  " })).toThrow(/already uses/);
+    expect(() => demo.createFeed({ ...feed, file: "  " })).toThrow(/file/);
+    expect(() => demo.createFeed({ ...feed, provider: "oisd-big" })).toThrow(/file/);
+    expect(demo.read().feeds.some((f) => f.id === feed.id)).toBe(false);
+  });
+
+  it.each([
+    ["OISD big", ""],
+    ["HaGeZi", "  adblock/light.txt  "],
+  ])("rejects a second feed for the same %s file even under a new name", async (source, file) => {
+    const demo = session();
+    const onGo = vi.fn();
+    render(<NewFeedHarness demo={demo} initialName="Another feed" onGo={onGo} />);
+    await selectChoice("Source", source);
+    if (file) fireEvent.change(screen.getByLabelText("Repository file"), { target: { value: file } });
+    fireEvent.click(screen.getByRole("button", { name: "Create feed" }));
+    expect(onGo).not.toHaveBeenCalled();
+    expect(demo.read().feeds.some((f) => f.name === "Another feed")).toBe(false);
+    expect(screen.getByText(/already uses this provider file/i)).toBeInTheDocument();
+  });
+
+  it("stores a new path trimmed and allows independent manual feeds", async () => {
+    const demo = session();
+    render(<NewFeedHarness demo={demo} initialName="Another feed" />);
+    await selectChoice("Source", "HaGeZi");
+    fireEvent.change(screen.getByLabelText("Repository file"), { target: { value: "  adblock/native.apple.txt  " } });
+    fireEvent.click(screen.getByRole("button", { name: "Create feed" }));
+    expect(demo.read().feeds.find((f) => f.name === "Another feed")).toMatchObject({
+      provider: "hagezi", file: "adblock/native.apple.txt",
+    });
+    demo.createFeed({ id: "manual-new", name: "Another manual feed", format: "plain" });
+    expect(demo.read().feeds.some((f) => f.id === "manual-new")).toBe(true);
+  });
+});
+
 describe("FeedSettings draft validation for imports", () => {
   it("validates Plain exports against the updated Include subdomains draft for an existing feed and keeps state intact on rejection", () => {
     const demo = session();

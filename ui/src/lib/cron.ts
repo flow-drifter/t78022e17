@@ -65,7 +65,8 @@ function parseValue(s: string, f: Field): number | null {
 function parseField(text: string, f: Field): Set<number> | null {
   const out = new Set<number>();
   for (const part of text.split(",")) {
-    const [range = "", stepText] = part.split("/");
+    const [range = "", stepText, extraStep] = part.split("/");
+    if (extraStep !== undefined) return null;
     const step = stepText === undefined ? 1 : Number(stepText);
     if (!Number.isInteger(step) || step < 1) return null;
     let lo: number;
@@ -74,7 +75,8 @@ function parseField(text: string, f: Field): Set<number> | null {
       lo = f.min;
       hi = f.max;
     } else if (range.includes("-")) {
-      const [a = "", b = ""] = range.split("-");
+      const [a = "", b = "", extraBound] = range.split("-");
+      if (extraBound !== undefined) return null;
       const pa = parseValue(a, f);
       const pb = parseValue(b, f);
       if (pa === null || pb === null || pa > pb) return null;

@@ -249,6 +249,12 @@ export function globMatches(pattern: string, path: string): boolean {
   return !!next[0];
 }
 
+/** Exclude only the deleted file, even when its name contains a literal star. */
+export function excludeFile(exclude: string[] | undefined, file: string): string[] {
+  const pattern = file.includes("*") ? file.replace(/[\\*]/g, "\\$&") : file;
+  return [...new Set([...(exclude ?? []), pattern])];
+}
+
 /** Whether the provider's `files` select the file and no `exclude` entry takes it out. */
 function selects(p: FeedProviderDef, file: string): boolean {
   const any = (patterns: string[]) => patterns.some((x) => globMatches(x, file));
@@ -637,7 +643,7 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
     Reflect.deleteProperty(l.intents, `feeds/${f.id}`);
     const built = dropFeeds(s, new Set([f.id]), now);
     const p = l.providers.find((x) => x.id === f.provider);
-    if (p && f.file) p.exclude = [...(p.exclude ?? []), f.file.includes("*") ? f.file.replace(/[\\*]/g, "\\$&") : f.file];
+    if (p && f.file) p.exclude = excludeFile(p.exclude, f.file);
     if (p) keepSelection(l, p);
     reconcile(s);
     if (!built) publish();

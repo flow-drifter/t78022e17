@@ -8,6 +8,8 @@ import { useState } from "react";
 import "@testing-library/jest-dom/vitest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import * as simulator from "../demo/api";
+import { ProviderOverview, ProviderFiles } from "./providers";
 import { BUILD_MS } from "../demo/seed";
 import { FEED_STATE, feedState } from "../src/features/feeds/state";
 import { Collection } from "./collections";
@@ -96,6 +98,83 @@ function picketJsonExport(format: "adblock" | "suricata" | "misp-warninglist", e
     entries: entries.map((raw) => ({ raw })),
   });
 }
+
+describe("provider files and checks", () => {
+  it.each(["inspector", "Files"])("keeps a file deleted from %s ignored on the next check", (route) => {
+    vi.useFakeTimers();
+    const demo = session();
+    const file = "adblock/ultimate.txt";
+    const before = demo.read().providers.find((p) => p.id === "hagezi")!.values.omit!;
+    if (route === "inspector") demo.remove("feeds", "hagezi-ultimate");
+    else demo.updateFiles("hagezi", [file], "remove", new Map());
+    demo.checkProvider("hagezi");
+    vi.advanceTimersByTime(2100);
+    const data = demo.read();
+    const item = data.providers.find((p) => p.id === "hagezi")!;
+    expect(item.values.omit).toEqual([...before, file]);
+    expect(data.feeds.some((f) => f.id === "hagezi-ultimate")).toBe(false);
+    render(<ProviderFiles item={item} ctx={makeCtx({ demo, data })} editing={false} />);
+    fireEvent.change(screen.getByLabelText("Search files"), { target: { value: file } });
+    expect(screen.getByText("Ignored")).toBeInTheDocument();
+  });
+
+  it.each(["inspector", "Files"])("keeps selection intact when deletion from %s is refused", (route) => {
+    const demo = session();
+    const before = demo.read().providers.find((p) => p.id === "hagezi")!.values.omit;
+    const handle = vi.spyOn(simulator, "handle").mockReturnValueOnce({
+      status: 403, body: { error: { message: "Deletion refused" } },
+    });
+    try {
+      expect(() => {
+        if (route === "inspector") demo.remove("feeds", "hagezi-ultimate");
+        else demo.updateFiles("hagezi", ["adblock/ultimate.txt"], "remove", new Map());
+      }).toThrow("Deletion refused");
+    } finally {
+      handle.mockRestore();
+    }
+    const data = demo.read();
+    expect(data.providers.find((p) => p.id === "hagezi")!.values.omit).toEqual(before);
+    expect(data.feeds.some((f) => f.id === "hagezi-ultimate")).toBe(true);
+  });
+
+  it("retains the only refresh deadline when a check finishes between render and the effect", () => {
+    vi.useFakeTimers();
+    const demo = session();
+    vi.advanceTimersByTime(24 * 3_600_000);
+    expect(demo.nextChange(demo.read().readAt)).toBeUndefined();
+    const started = Date.now();
+    demo.checkProvider("partner-threats");
+    const data = demo.read();
+    const item = data.providers.find((p) => p.id === "partner-threats")!;
+    const { rerender } = render(<ProviderOverview item={item} ctx={makeCtx({ demo, data })} />);
+    expect(screen.getByRole("button", { name: "Checking…" })).toBeDisabled();
+    vi.advanceTimersByTime(2001);
+    expect(demo.nextChange(data.readAt)).toBe(started + 2000);
+    const refreshed = demo.read();
+    expect(demo.nextChange(refreshed.readAt)).toBeUndefined();
+    rerender(<ProviderOverview item={item} ctx={makeCtx({ demo, data: refreshed })} />);
+    expect(screen.getByRole("button", { name: "Check now" })).toBeEnabled();
+  });
+
+  it("only estimates the next check for Dynamic", () => {
+    const demo = session();
+    const data = demo.read();
+    const item = data.providers.find((p) => p.id === "hagezi")!;
+    const ctx = makeCtx({ demo, data });
+    const overview = (trigger: string, cron = "") =>
+      <ProviderOverview item={{ ...item, values: { ...item.values, trigger, cron } }} ctx={ctx} />;
+    const { rerender } = render(overview("Cron", "0 0 31 2 *"));
+    const next = () => screen.getByText("Next check").nextElementSibling!;
+    expect(next()).toHaveTextContent("No runs in the next two years");
+    rerender(overview("Cron", "0 * * * *"));
+    expect(next().querySelector("time")).toBeInTheDocument();
+    rerender(overview("SQS"));
+    expect(next()).toHaveTextContent("On queue message");
+    rerender(overview("Dynamic"));
+    const last = demo.providerChecks(item.id, data.readAt).last!;
+    expect(next().querySelector("time")).toHaveAttribute("datetime", new Date(Date.parse(last.t) + 35 * 60000).toISOString());
+  });
+});
 
 describe("provider import totals and bundle rebuild consistency", () => {
   it("increments Suricata and MISP provider totals by exactly one on import and zero on identical reimport", () => {
