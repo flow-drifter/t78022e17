@@ -49,6 +49,10 @@ export function TouchHint({
         onFocus={(e) => {
           if (e.currentTarget.matches(":focus-visible")) setOpen(true);
         }}
+        onKeyDown={(e) => {
+          // Close before the browser picks the next Tab stop so it skips the popover guards.
+          if (e.key === "Tab") setOpen(false);
+        }}
         onBlur={() => setOpen(false)}
         render={children}
       />
