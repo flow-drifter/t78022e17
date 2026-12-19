@@ -142,11 +142,11 @@ export function parseDaysSetting(edit: Change, field: Pick<Field, "label" | "min
   const min = field.min ?? 1;
   const max = field.max;
   if (!NUMERIC_INPUT.test(raw)) {
-    throw Error(daysRangeError(field.label, min, max));
+    throw new Error(daysRangeError(field.label, min, max));
   }
   const days = Number(raw);
   if (!Number.isInteger(days) || days < min || (max !== undefined && days > max)) {
-    throw Error(daysRangeError(field.label, min, max));
+    throw new Error(daysRangeError(field.label, min, max));
   }
   return `${days}d`;
 }
