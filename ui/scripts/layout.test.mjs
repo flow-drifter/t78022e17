@@ -1,4 +1,4 @@
-// Browser layout, CSP, demo isolation, route parity, live Core HTTP/WS integration, navigation,
+// Browser layout, CSP, demo isolation, route coverage, stubbed Core HTTP/WS integration, navigation,
 // theme, responsive, keyboard, touch, and overlay checks against both the embedded live build
 // (ui/dist) and the standalone demo build (ui/dist-demo) served with Core's Content-Security-Policy.
 import assert from "node:assert/strict";
@@ -1182,7 +1182,7 @@ test("live ui/dist excludes demo markers, preserves external assets and licences
   assert.deepEqual(errors.filter((e) => !/status of 401 \(Unauthorized\)/.test(e)), []);
 });
 
-test("live ui/dist verifies route parity across all 26 routes, prototype safety, real API traffic, and desktop bounds", async (t) => {
+test("live ui/dist checks 26 routes, unavailable pages, prototype safety, stubbed API traffic and desktop bounds", async (t) => {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   t.after(() => page.close());
   page.setDefaultTimeout(10_000);
@@ -1600,7 +1600,7 @@ test("layoutBoundsViolations fails on clipped status labels and populated live c
   );
 });
 
-test("live ui/dist handles real Core writes, 422 inline errors, theme saves, WS event refresh, API error isolation, keyboard, and logout", async (t) => {
+test("live ui/dist handles stubbed Core writes, 422 inline errors, theme saves, WS event refresh, API error isolation, keyboard, and logout", async (t) => {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   t.after(() => page.close());
   page.setDefaultTimeout(10_000);
