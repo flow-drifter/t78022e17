@@ -438,7 +438,7 @@ function table(data: Data, page: List, range: TimeSpan): Table {
         ["Records", 94, 1, true],
         ["RAM / edge", 108, 2, true],
         ["Last built", 98, 6, true],
-        ["Build", 90, 3],
+        ["Build", 132, 3],
       ],
       filters: ["Block", "Allow", "IDS", "Other"],
       groups: [
@@ -466,7 +466,9 @@ function table(data: Data, page: List, range: TimeSpan): Table {
           values: { feed: (b.feeds ?? []).map((f) => f.feed ?? "") },
           tags: [edge || b.purpose === "ids" ? purpose(b.purpose) : "Other"],
           cells: [
-            name(b.name, <icons.bundles />),
+            b.trial_profile ? cell(b.name, <span className="trial-name">
+              {name(b.name, <icons.bundles />).text}<small>Trial</small>
+            </span>) : name(b.name, <icons.bundles />),
             cell(purpose(b.purpose)),
             cell(b.feeds?.length || 0),
             cell(edge ? b.keys : -1, edge ? fmt(b.keys) : "—"),

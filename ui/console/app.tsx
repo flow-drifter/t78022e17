@@ -693,6 +693,10 @@ function App() {
   }
 
   const ctx = {
+    openTrial(profile: string) {
+      setWindow({ period: preset(period.hours ?? 24, Date.now() + 1) });
+      go("profiles", profile);
+    },
     healthSource,
     createDependency,
     data,

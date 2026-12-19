@@ -9,12 +9,13 @@ import { isArea } from "./catalog";
 import { CatalogDetails } from "./manage";
 import { enforceTrial, stopTrial } from "../src/features/profiles/model";
 import { hasDraft } from "./drafts";
-import { Action, ActionHint, Manage, HeldActions, QuickActions } from "./actions";
+import { acceptsFeed } from "./feed-files";
+import { Action, PanelAction, ActionHint, Manage, HeldActions, QuickActions } from "./actions";
 import { AlertInspector } from "./alerts";
 import { StandaloneGateway } from "./edges";
 import { useRef, useState, useLayoutEffect } from "react";
 import { bundlesToExplain, isAddress, previewFromLists, wireName, type PreviewInput } from "../src/features/check/preview";
-import { ArrowUpRight, ListFilter, Earth, RefreshCw, Search } from "lucide-react";
+import { ArrowUpRight, FlaskConical, ListFilter, Earth, RefreshCw, Search } from "lucide-react";
 import { QueryActions, QueryTimeline } from "./query";
 import {
   fmt,
@@ -25,6 +26,7 @@ import {
   isPolicyRefusal,
   policy,
   profileBundles,
+  trialLimit,
   preset,
   recent,
   rangeLabel,
@@ -53,6 +55,8 @@ import {
   Outcome,
   Panels,
   ProfileLabel,
+  profileOptions,
+  profileChips,
   QueryList,
   Section,
   State,
@@ -114,11 +118,12 @@ function checkName({ demo, data }: DetailProps, profile: Profile, input: string)
 function ProfileCheck({ p, ctx }: { p: Profile; ctx: DetailProps }) {
   return (
     <Section title="Check a name">
-      <DomainCheck run={(name) => checkName(ctx, p, name)} />
+      <DomainCheck run={(name) => checkName(ctx, p, name)}
+        pending={ctx.data.bundles.some((b) => b.behind && bundlesToExplain(p).includes(b.id))} />
     </Section>
   );
 }
-function DomainCheck({ run }: { run: (name: string) => [string, string] }) {
+function DomainCheck({ run, pending }: { run: (name: string) => [string, string]; pending: boolean }) {
   const [result, setResult] = useState<[string, string]>();
   const output = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -152,6 +157,8 @@ function DomainCheck({ run }: { run: (name: string) => [string, string] }) {
           <>
             <State tone={decisionColours[result[0]] ?? (result[0] === "Invalid name" ? "amber" : "gray")}>{result[0]}</State>{" "}
             {result[1]}
+            {pending && result[0] !== "Invalid name" && !["Local answer", "Forwarded"].includes(result[0]) &&
+              <p>This check uses current lists. The published rules may give a different result until the next build.</p>}
           </>
         )}
       </div>
@@ -159,13 +166,55 @@ function DomainCheck({ run }: { run: (name: string) => [string, string] }) {
   );
 }
 
+function StartTrial({ feed, ctx }: { feed: Feed; ctx: DetailProps }) {
+  const { data } = ctx;
+  const [id, select] = useState("");
+  const profile = data.profiles.find((p) => p.id === id);
+  function unavailable(id: string) {
+    const p = data.profiles.find((p) => p.id === id);
+    if ((p?.trial_bundles?.length ?? 0) >= trialLimit) return "Trial limit reached";
+    if (data.bundles.some((b) => b.feeds?.length === 1 && b.feeds[0]?.feed === feed.id && p?.trial_bundles?.includes(b.id)))
+      return "Already on trial";
+  }
+  return (
+    <PanelAction label="Start trial" icon={<FlaskConical />} title="Start trial" submit="Start trial"
+      hint="See what this feed would block without changing DNS replies."
+      onOpen={() => select("")} submitDisabled={!profile || !!unavailable(id)}
+      apply={() => {
+        if (hasDraft()) throw Error("Apply or cancel your changes first.");
+        ctx.demo.startTrial(id, feed.id);
+        ctx.changed("Trial started");
+        ctx.openTrial(id);
+      }}>
+      <div className="section-title"><h3>{feed.name}</h3></div>
+      <div className="field">
+        <span>Profile</span>
+        <Choice label="Profile" value={id} options={profileOptions(data)} inherited="Select a profile" unavailable={unavailable} onChange={select} />
+      </div>
+      <p>Picket creates a trial bundle for this feed and checks new logged queries. Blocking stays the same.</p>
+      {profile && <TrialLogging p={profile} />}
+    </PanelAction>
+  );
+}
+
+function TrialLogging({ p }: { p: Profile }) {
+  if (!p.query_log || p.query_log === "all") return null;
+  return <Note severity="warning">{p.query_log === "none" ? "This profile logs no queries." : "This profile logs only blocked and problem queries."} Set Query log to All queries to see what the trial would block.</Note>;
+}
+
 function TrialSummary({ p, ctx, logs }: { p: Profile; ctx: DetailProps; logs: Log[] }) {
   const [selected, select] = useState("");
-  const bundles = ctx.data.bundles.filter((b) => p.trial_bundles?.includes(b.id));
-  const bundle = bundles.find((b) => b.id === selected) ?? bundles[0];
+  const [destination, choose] = useState("");
+  const bundles = (p.trial_bundles ?? []).flatMap((id) => ctx.data.bundles.filter((b) => b.id === id));
+  const bundle = bundles.find((b) => b.id === selected) ?? bundles.at(-1);
   if (!bundle) return null;
   const { id, name } = bundle;
-  const matches = logs.filter((l) => l.trials?.some((hit) => hit.bundle === id));
+  const started = ctx.demo.trialStarted(p.id, id);
+  const matches = logs.filter((l) => (started === undefined || Date.parse(l.ts) >= started) && l.trials?.some((hit) => hit.bundle === id));
+  const targets = ctx.data.bundles.filter((b) => p.block?.includes(b.id) && !b.trial_profile &&
+    bundle.feeds?.some((m) => !b.feeds?.some((f) => f.feed === m.feed)));
+  const target = targets.find((b) => b.id === destination);
+  const affected = ctx.data.profiles.filter((other) => other.block?.includes(destination));
   const clients = new Set(matches.map((l) => l.edge + "/" + (l.device ?? l.source_addr)));
   const domains = new Set(matches.map((l) => l.qname));
   function finish(enforce: boolean) {
@@ -180,21 +229,47 @@ function TrialSummary({ p, ctx, logs }: { p: Profile; ctx: DetailProps; logs: Lo
       {bundles.length === 1 ? <strong>{name}</strong> : (
         <Choice label="Trial bundle" value={id} onChange={select} options={bundles.map((b) => [b.id, b.name])} />
       )}
+      {started !== undefined && <p>Started {timestamp(started)}{started >= ctx.range.to
+        ? " · Outside this time range" : started > ctx.range.from ? " · Earlier queries excluded" : ""}</p>}
       <div className="trial-stats">
         <span>Would block<b>{fmt(matches.length)}</b></span>
         <span>Devices<b>{fmt(clients.size)}</b></span>
         <span>Domains<b>{fmt(domains.size)}</b></span>
       </div>
-      {p.query_log && p.query_log !== "all" && <p>Only logged queries can show trial matches. Enable All queries for full coverage.</p>}
+      <TrialLogging p={p} />
       <div className="trial-actions" key={id}>
         <a className="text-link" {...ctx.go.link("queries", undefined, "trial:" + p.id + "/" + id)}>
           View matches <ArrowUpRight size={14} />
         </a>
-        <Action label="Enforce" title="Enforce this bundle?" submit="Enforce" apply={() => finish(true)}>
+        {bundle.trial_profile === p.id && targets.length ? (
+          <PanelAction label="Enforce" title="Enforce trial" submit="Enforce" onOpen={() => choose("")}
+            apply={() => {
+              if (!destination) {
+                finish(true);
+                return;
+              }
+              if (hasDraft()) throw Error("Apply or cancel your profile changes first.");
+              if (!target) throw Error("Choose a block bundle.");
+              ctx.demo.promoteTrial(p.id, id, destination);
+              ctx.changed("Added trial feeds to " + target.name);
+            }}>
+            <div className="section-title"><h3>{name}</h3></div>
+            <div className="field">
+              <span>Block bundle</span>
+              <Choice label="Block bundle" value={destination} onChange={choose}
+                options={[["", "Keep as a separate bundle"], ...targets.map((b): [string, string] => [b.id, b.name])]} />
+            </div>
+            {target ? <>
+              <p>Add missing feeds to {target.name}. Existing feed settings stay unchanged.</p>
+              <FactList rows={[["Used by", profileChips(ctx.data, affected, "Profiles using " + target.name)]]} />
+            </> : <p>Keep this bundle and enable blocking for {p.name}.</p>}
+          </PanelAction>
+        ) : <Action label="Enforce" title="Enforce this bundle?" submit="Enforce" apply={() => finish(true)}>
           Move {name} into the block bundles for {p.name}. Matching requests from any device using this profile can be blocked.
-        </Action>
+        </Action>}
         <Action label="Stop trial" title="Stop this trial?" submit="Stop trial" apply={() => finish(false)}>
           Stop checking {name} on {p.name} without enabling blocking. Recorded queries stay in the log.
+          {bundle.trial_profile === p.id && " Picket removes the trial bundle if nothing else uses it."}
         </Action>
       </div>
     </Section>
@@ -337,6 +412,7 @@ export function FeedDetails({ f, ctx }: { f: Feed; ctx: DetailProps }) {
     : data.alerts.find((a) => a.state === "open" && a.kind === "feed_down" && a.feed === f.id)
       ?? (f.provider ? providerFailure(data.alerts, f.provider) : undefined);
   const used = data.bundles.filter((b) => b.feeds?.some((m) => m.feed === f.id));
+  const canTrial = f.enabled !== false && acceptsFeed("block", f.format);
   return (
     <>
       <Panels
@@ -370,14 +446,15 @@ export function FeedDetails({ f, ctx }: { f: Feed; ctx: DetailProps }) {
                         : escapeControl(pending.reason ?? "")}
                     </p>
                   </Note>
-                  <QuickActions>
-                    <HeldActions feed={f} ctx={ctx} />
-                  </QuickActions>
                 </>
               )}
+              {(canTrial || pending) && <QuickActions>
+                {pending && <HeldActions feed={f} ctx={ctx} />}
+                {canTrial && <StartTrial feed={f} ctx={ctx} />}
+              </QuickActions>}
               <Section title="Bundles using this feed">
                 {used.map((b) => (
-                  <LinkRow key={b.id} go={go} page="bundles" id={b.id} label={b.name} icon={<icons.bundles />} />
+                  <LinkRow key={b.id} go={go} page="bundles" id={b.id} label={b.name} meta={b.trial_profile && "Trial"} icon={<icons.bundles />} />
                 ))}
                 {!used.length && <p>No bundle uses this feed.</p>}
               </Section>
@@ -436,14 +513,15 @@ function BundleCheck({ b, ctx }: { b: Bundle; ctx: DetailProps }) {
   }
   return (
     <SettingsGroup title="Check a name" icon={Search}>
-      <DomainCheck run={run} />
+      <DomainCheck run={run} pending={b.behind} />
     </SettingsGroup>
   );
 }
-export function buildState({ build }: Bundle) {
+export function buildState({ build, behind }: Bundle) {
   if (build.building) return { label: "Building", tone: "blue" };
   if (build.status === "failed") return { label: "Failed", tone: "red" };
   if (build.status === "never") return { label: "Not built", tone: "gray" };
+  if (behind) return { label: "Rebuild pending", tone: "blue" };
   return { label: "Built", tone: "green" };
 }
 
@@ -473,7 +551,7 @@ export function BundleDetails({ b, ctx }: { b: Bundle; ctx: DetailProps }) {
                     {b.build.built_at && (
                       <span>
                         {" · "}
-                        {b.build.building || b.build.error ? "Last built " : ""}
+                        {b.build.building || b.build.error || b.behind ? "Last built " : ""}
                         {relativeTime(b.build.built_at)}
                       </span>
                     )}

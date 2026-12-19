@@ -501,6 +501,7 @@ try {
   const pending = page.waitForEvent("download");
   await click("Export evidence");
   const saved = JSON.parse(await readFile(await (await pending).path(), "utf8"));
+  assert.ok(Number.isFinite(Date.parse(saved.exported_at)));
   assert.equal(saved.evidence.items.length, saved.evidence.total);
   assert.ok(saved.evidence.total > 1);
   assert.equal(saved.evidence.items[0].qname, "malware-c2.example.org");

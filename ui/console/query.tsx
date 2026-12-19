@@ -1,13 +1,12 @@
 import { escapeControl } from "../src/lib/text";
 import { useState } from "react";
-import { ChevronDown, Download, Timer, ShieldBan, ShieldCheck, RotateCcwClock, SearchCheck } from "lucide-react";
+import { Download, Timer, ShieldBan, ShieldCheck, RotateCcwClock, SearchCheck } from "lucide-react";
 import { saveFile } from "./recovery";
 import { traceOf } from "../demo/trace";
 import { rowOutcome, words, type Span } from "../src/features/queries/waterfall-outcomes";
 import { ruleSafe, ruleFor, ruleReach, type RuleReach } from "../src/features/bundles/rule";
 import { ActionHint, PanelAction, QuickActions, UnavailableAction } from "./actions";
-import { Choice, DeviceLabel, FactList, Pop, Section, ProfileLabel, decisionTone } from "./shared";
-import type { ProfileDef } from "../src/api/types";
+import { Choice, DeviceLabel, FactList, profileChips, Section, ProfileLabel, decisionTone } from "./shared";
 import type { DetailProps } from "./inventory";
 import { lookupId, names, MAX_ALLOW_HOURS, type Log } from "./model";
 
@@ -283,16 +282,6 @@ export function PermanentRule({ ctx, action, name, log, blockingReach }: {
   if (saved && choices.length === 1) return log
     ? <UnavailableAction reason={"Already in " + feed.name}>{icon}Rule added</UnavailableAction>
     : <small>Already in {feed.name}</small>;
-  const profileChips = (profiles: ProfileDef[], label: string) => {
-    if (!profiles.length) return "No profiles";
-    const chips = profiles.map((p) => <ProfileLabel key={p.id} id={p.id} data={data} />);
-    return profiles.length <= 3 ? <span className="chips">{chips}</span> : (
-      <Pop label={label} buttonClass="text-link"
-        trigger={<>{profiles.length} profiles <ChevronDown size={14} aria-hidden /></>}>
-        <div className="scope-profiles">{chips}</div>
-      </Pop>
-    );
-  };
   return (
     <PanelAction
       label={label}
@@ -326,7 +315,7 @@ export function PermanentRule({ ctx, action, name, log, blockingReach }: {
         return users.length > 0 && (
           <FactList key={bundle.id} rows={[
             [block ? "Block bundle" : "Allow bundle", bundle.name],
-            ["Used by", profileChips(users.map(({ profile }) => profile), "Profiles using " + (bundle.name ?? "this bundle"))],
+            ["Used by", profileChips(data, users.map(({ profile }) => profile), "Profiles using " + (bundle.name ?? "this bundle"))],
           ]} />
         );
       })}
@@ -334,12 +323,12 @@ export function PermanentRule({ ctx, action, name, log, blockingReach }: {
         !block && (bundle.purpose ?? "block") === "block" ? (
           <FactList key={bundle.id} rows={[
             ["Exception in", <>{bundle.name} only</>],
-            ["Used by", profileChips(profiles, "Profiles using " + (bundle.name ?? "this bundle"))],
+            ["Used by", profileChips(data, profiles, "Profiles using " + (bundle.name ?? "this bundle"))],
           ]} />
         ) : <p key={bundle.id}>{bundle.name} · {what}</p>
       )}
       {uncovered.length > 0 && (
-        <FactList rows={[["Not covered", profileChips(uncovered.map(({ profile }) => profile), "Profiles still blocked")]]} />
+        <FactList rows={[["Not covered", profileChips(data, uncovered.map(({ profile }) => profile), "Profiles still blocked")]]} />
       )}
       {saved && <p>This rule is already in {feed.name}.</p>}
     </PanelAction>

@@ -58,10 +58,10 @@ Review against main at `bef3b0f5`. The following gaps affect what an administrat
 
 | Area | What remains |
 | --- | --- |
-| Trials | Bundle trials already have a summary, matching queries and Enforce and Stop. Add the start time and show when the selected range extends beyond observations. Core now supports starting a trial directly from a feed. Reuse the summary for stopping, keeping the trial bundle or adding its feeds to an existing block bundle. Enforce the 64-bundle limit per profile. |
-| Bundle freshness | A successful build can be behind its feeds. Use Core’s `behind_feeds` and the build match from Explain to distinguish the latest list check from published content when they differ. |
-| Firewall delays | Handle `edge_fw_ack_late` in Alerts. Explain that DNS answered before access was confirmed, link to the affected gateway and its logs, and show recovery. Use incident-specific recovery steps when available. |
-| Evidence | Distinguish retained copies from total occurrences. Inform the user when copies were dropped or the evidence changed during export. Keep exported packets intact. |
+| Trials | Connect the demo’s feed action, observation start and profile controls to Core’s atomic start, stop, keep and promote operations. Check profile and bundle revisions. Use `trial_profile` for the generated bundle badge and ownership, and preserve the 64-trial limit. |
+| Bundle freshness | Connect Rebuild pending to Core’s `behind_feeds` and use the build match from Explain for Check a name. The demo compares accepted feed runs with the last build. |
+| Firewall delays | Update one operational alert for `edge_fw_ack_late` and automatically resolve it after five minutes of continuous healthy reports. Explain that DNS answered before access was confirmed, link to the affected gateway and its logs, and show recovery. Use incident-specific recovery steps when available. |
+| Evidence | Distinguish retained copies from total occurrences. Export a point-in-time snapshot of all retained copies, including full captured packets and a UTC export timestamp. Later arrivals belong to the next export. Only report an error when the snapshot cannot be downloaded. |
 | Browser integration | The demo warns once above available extension downloads on HTTP. Verify the same placement with Core’s live packages. |
 | Account | Apply Core’s new-password rules. Test first login, expiry, throttling and failed sign-out during integration. |
 

@@ -455,6 +455,17 @@ export function GatewayLabel({ data, edge, go }: { data: Data; edge: string; go?
   const gateway = data.unifi.find((d) => d.id === gatewayId);
   return gateway ? <DeviceLabel device={gateway} go={go} /> : data.edge(edge);
 }
+export function profileChips(data: Data, profiles: { id?: string }[], label: string) {
+  if (!profiles.length) return "No profiles";
+  const chips = profiles.map((p) => <ProfileLabel key={p.id} id={p.id} data={data} />);
+  return profiles.length <= 3 ? <span className="chips">{chips}</span> : (
+    <Pop label={label} buttonClass="text-link"
+      trigger={<>{profiles.length} profiles <ChevronDown size={14} aria-hidden /></>}>
+      <div className="scope-profiles">{chips}</div>
+    </Pop>
+  );
+}
+
 export function profileOptions(data: Data): [string, ReactNode][] {
   return data.profiles.map((p) => [p.id, <ProfileLabel key={p.id} data={data} id={p.id} />]);
 }

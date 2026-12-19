@@ -14,8 +14,8 @@ import schema from "../src/api/openapi.json";
 import fixtures from "virtual:review-data";
 import { uniFi, mac, gatewayOf, ids as networkIds } from "../demo/unifi";
 import { creation, demoId, ruleId, catalogPages, specs, initialCatalog, entry, trustStore, type Entry, type Area } from "./catalog";
-import { includesDns, recordManualRun, seed, LISTED, hex, startBuild, type DemoBundle } from "../demo/seed";
-import { wouldBlocks } from "../demo/protect";
+import { feedRuns, includesDns, recordManualRun, seed, LISTED, hex, startBuild, type DemoBundle } from "../demo/seed";
+import { trialStarted, wouldBlocks } from "../demo/protect";
 import { initInvestigate } from "../demo/investigate";
 import { intents } from "../demo/intents";
 import { globMatches } from "../demo/lists";
@@ -34,7 +34,6 @@ import type {
   EvidenceView,
   FeedDef,
   FeedProviderDef,
-  BundleDef,
   FeedDefPage,
   BundleDefPage,
   ClientView,
@@ -156,6 +155,7 @@ export const policy = (s: Station) => s.effective[0]?.ordinary;
 export const mainBinding = (n: Net) => n.bindings.find((b) => !b.additional && b.state === "active");
 export const asClient = (s: Station) => s as ClientView;
 export const servedForClients = (l: Log, gateway: Station) => l.edge === gateway.edge && l.device !== gateway.mac;
+export const trialLimit = 64;
 export const profileBundles = (p: Profile) => [...(p.block ?? []), ...(p.allow ?? []), ...(p.trial_bundles ?? [])];
 export type TimeSpan = { from: number; to: number; hours?: number };
 export const preset = (hours: number, to = now): TimeSpan => ({ from: to - hours * 3600000, to, hours });
@@ -476,6 +476,7 @@ export function session() {
   }
   // Match the JSON request boundary. A reset removes the key from stored intent.
   function profileBody(profile: ProfileSettings) {
+    if ((profile.trial_bundles?.length ?? 0) > trialLimit) throw Error("A profile can have up to 64 trials.");
     return Object.fromEntries(Object.entries<unknown>(profile).filter(([, value]) => value !== undefined));
   }
   function api(path: string, method = "GET", body?: unknown, params = new URLSearchParams()): unknown {
@@ -647,6 +648,9 @@ export function session() {
   // Provider totals in the shared simulator are fixed snapshots.
   const merged = new Map<string, ImportedRule[]>();
   const files = new Map<string, string>();
+  // Include console-only feeds in the seeded builds. The later social feed edit
+  // below leaves the two bundles that use it waiting for their next build.
+  for (const b of state.bundles) b.runs = feedRuns(state, b);
   recordManualRun(state, "kids-social", now - 20 * 3600000, { dns: 1 });
   for (const row of captured) {
     row.totals.dns = Math.max(row.totals.dns, investigation.rules.filter((r) => r.feed === row.feed).length);
@@ -817,6 +821,20 @@ export function session() {
   lookupStatus.set(lookupId("q9"), { retryAt, alertId: String(pausedId) });
   function lookupUsers(id: string) {
     return resolved("lookups").filter(({ values: v }) => v.include_bundles?.includes(id) || v.exclude_bundles?.includes(id));
+  }
+  function bundleInUse(id: string) {
+    return usesReference(safety, id) || lookupUsers(id).length > 0 || state.profiles.some((p) =>
+      profileBundles(p as Profile).includes(id) || p.lookup_providers?.some((l) =>
+        l.include_bundles?.includes(id) || l.exclude_bundles?.includes(id)));
+  }
+  // A shared trial bundle becomes an ordinary bundle when its owner's trial ends.
+  function releaseTrials(owner: string) {
+    const active = state.profiles.find((p) => p.id === owner)?.trial_bundles;
+    state.bundles = state.bundles.filter(({ def }) => {
+      if (def.trial_profile !== owner || !def.id || active?.includes(def.id)) return true;
+      delete def.trial_profile;
+      return bundleInUse(def.id);
+    });
   }
   function dependencies(page: Area, id: string) {
     const names: string[] = [];
@@ -1247,7 +1265,10 @@ export function session() {
       const gatewayUrl = origin.origin;
       const suricata = new Set(feeds.filter((f) => f.idsMode && f.idsMode !== "drop").map((f) => f.id));
       const builds = api("/bundle-status") as BundleStatus[];
-      const bundles = state.bundles.map(({ def: b, head, suricataPending }) => {
+      const bundles = state.bundles.map((source) => {
+        const { def: b, head, suricataPending } = source;
+        // Stand in for Core's behind_feeds using the simulator's accepted runs.
+        const behind = Object.entries(feedRuns(state, source)).some(([feed, run]) => run !== (source.runs[feed] ?? 0));
         const id = required(b.id, "bundle ID");
         const build = required(builds.find((x) => x.bundle === id), "bundle status");
         const path = downloads && downloads + "/lists/" + encodeURIComponent(id);
@@ -1261,6 +1282,7 @@ export function session() {
           id,
           name: required(b.name, "bundle name"),
           purpose,
+          behind,
           build,
           suricata_rules: generate,
           suricataPending,
@@ -1495,7 +1517,38 @@ export function session() {
       state.feeds.push({ ...f, system: false });
 
     },
-    createBundle(def: BundleDef & { id: string }) {
+    trialStarted(profile: string, bundle: string) {
+      return trialStarted(state, profile, bundle);
+    },
+    startTrial(profile: string, feed: string) {
+      const p = required(state.profiles.find((p) => p.id === profile), "profile");
+      const f = required(state.feeds.find((f) => f.id === feed), "feed");
+      if (f.enabled === false || !acceptsFeed("block", f.format)) throw Error("Choose an enabled feed for a block bundle.");
+      const trials = p.trial_bundles ?? [];
+      const id = "trial-" + demoId();
+      const base = required(f.name, "feed name").trim();
+      let name = base;
+      for (let i = 2; state.bundles.some((b) => b.def.name?.trim().toLowerCase() === name.toLowerCase()); i++)
+        name = `${base} (${i})`;
+      // A rejected profile save must not leave a generated bundle behind.
+      this.editProfile(profile, { trial_bundles: [...trials, id] });
+      this.createBundle({ id, name, purpose: "block", feeds: [{ feed }], trial_profile: profile });
+    },
+    promoteTrial(profile: string, bundle: string, into: string) {
+      const p = required(state.profiles.find((p) => p.id === profile), "profile");
+      const source = required(state.bundles.find((b) => b.def.id === bundle), "trial bundle").def;
+      const target = required(state.bundles.find((b) => b.def.id === into), "block bundle");
+      if (!p.trial_bundles?.includes(bundle) || !p.block?.includes(into) || target.def.trial_profile || target.def.purpose !== "block")
+        throw Error("Check the trial and destination bundle.");
+      const feeds = target.def.feeds ?? [];
+      const added = source.feeds?.filter((m) => !feeds.some((f) => f.feed === m.feed)) ?? [];
+      if (!added.length) throw Error("This bundle already includes the trial feeds.");
+      this.editProfile(profile, { trial_bundles: p.trial_bundles.filter((id) => id !== bundle) });
+      target.def.feeds = [...feeds, ...added];
+      startBuild(state, target, Date.now());
+      refreshChecks();
+    },
+    createBundle(def: DemoBundle["def"] & { id: string }) {
       checkName("bundles", required(def.name, "bundle name"));
       const b = { def, head: hex(def.id), builtAt: Date.now(), named: {}, active: {}, built: {}, runs: {} };
       state.bundles.push(b);
@@ -1524,6 +1577,7 @@ export function session() {
       const next = { ...this.profileView(id).stored, ...changes };
       const wasEnabled = state.profiles.find((p) => p.id === id)?.temporary_allows?.self_service;
       api("/profiles/" + id, "PUT", profileBody(next));
+      if (changes.trial_bundles) releaseTrials(id);
       if (wasEnabled && !state.profiles.find((p) => p.id === id)?.temporary_allows?.self_service) {
         // Simulate policy activation on connected edges. IP allows only carry a device, not a profile.
         const clients = request("clients") as Station[];
@@ -1562,7 +1616,7 @@ export function session() {
     remove(page: "feeds" | "profiles" | "bundles", id: string) {
       if (page !== "bundles") {
         api("/" + page + "/" + id, "DELETE");
-        if (page === "profiles") refreshChecks();
+        if (page === "profiles") { releaseTrials(id); refreshChecks(); }
         if (page === "feeds") {
           const i = captured.findIndex((f) => f.feed === id);
           if (i >= 0) captured.splice(i, 1);
@@ -1577,7 +1631,7 @@ export function session() {
       if (lookupUsers(id).length) throw Error("Remove this bundle from lookup provider scope first.");
       // The offline API only supplies PUT for bundles.
       const b = state.bundles.find((b) => b.def.id === id);
-      if (!b || b.def.system || state.profiles.some((p) => profileBundles(p as Profile).includes(id)))
+      if (!b || b.def.system || bundleInUse(id))
         throw new Error("Remove this bundle from its profiles first.");
       state.bundles = state.bundles.filter((x) => x !== b);
       refreshChecks();

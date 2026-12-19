@@ -4089,6 +4089,14 @@ input[type="number"]::-webkit-outer-spin-button {
   background: var(--surface2);
 }
 .traffic-scope button { flex: 1; }
+.trial-name { display: flex; gap: 6px; align-items: center; }
+.trial-name .name { min-width: 0; }
+.trial-name small {
+  padding: 1px 6px;
+  border-radius: 5px;
+  color: var(--blue);
+  background: var(--wash);
+}
 .trial-stats, .trial-actions {
   display: flex;
   align-items: center;

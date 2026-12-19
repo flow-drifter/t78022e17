@@ -160,7 +160,7 @@ function RecordedEvidence({ alert, ctx, evidence }: AlertProps & { evidence: Evi
   const live = record && ctx.data.queries.some((q) => q.id === record.id);
   const match = record?.match;
   function download() {
-    saveFile("picket-alert-" + alert.id + ".json", JSON.stringify({ alert: { ...alert, name: alert.title }, evidence }, null, 2), "application/json");
+    saveFile("picket-alert-" + alert.id + ".json", JSON.stringify({ exported_at: new Date().toISOString(), alert: { ...alert, name: alert.title }, evidence }, null, 2), "application/json");
   }
   return (
     <>

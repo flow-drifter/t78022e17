@@ -62,6 +62,10 @@ function protectOf(s: DemoState): Protect {
   return made;
 }
 
+export function trialStarted(s: DemoState, profile: string, bundle: string) {
+  return protectOf(s).trials.find((t) => t.profile === profile && t.bundle === bundle && t.to === null)?.from;
+}
+
 /** The rule of `bundle` that lists a name, if one does. */
 function ruleOf(s: DemoState, bundle: string, name: string): { feed: string; rule: string; line: number } | null {
   const def = s.bundles.find((b) => b.def.id === bundle)?.def;

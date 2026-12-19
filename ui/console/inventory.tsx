@@ -57,6 +57,7 @@ import {
 } from "./model";
 
 export interface DetailProps {
+  openTrial: (profile: string) => void;
   createDependency: (request: Dependency) => void;
   copyFrom?: Data[Duplicable][number];
   duplicate: (from: string) => LinkProps;
