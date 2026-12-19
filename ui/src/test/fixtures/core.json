@@ -1014,6 +1014,62 @@
       ],
       "id": "http",
       "lists_files": false
+    },
+    {
+      "config_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "additionalProperties": false,
+        "description": "A `misp` feed provider's settings.",
+        "properties": {
+          "headers": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "description": "Request headers: MISP's API key as `Authorization`, written as `${secret:name}`. Any header but `Accept-Language`, `Cache-Control`, `Pragma` and `User-Agent` takes only `${secret:name}` references; headers go to the server's host only.",
+            "type": "object"
+          },
+          "published_only": {
+            "default": false,
+            "description": "List only published events.",
+            "type": "boolean"
+          },
+          "to_ids_only": {
+            "default": true,
+            "description": "Keep only attributes with the IDS flag (`to_ids`), the ones MISP marks fit for detection.",
+            "type": "boolean"
+          },
+          "types": {
+            "default": null,
+            "description": "The attribute types to keep; by default every type the module reads: `domain`, `domain|ip`, `hostname`, `hostname|port`, `ip-dst`, `ip-dst|port`, `ip-src`, `ip-src|port`.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "url": {
+            "description": "The MISP server's `https://` base URL (`https://misp.example.org`), without a query.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "title": "Config",
+        "type": "object"
+      },
+      "default_feed": {
+        "format": "plain"
+      },
+      "fixed_file": null,
+      "formats": [
+        "plain"
+      ],
+      "id": "misp",
+      "lists_files": true
     }
   ],
   "/edges": {

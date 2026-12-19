@@ -136,6 +136,8 @@ function applyProviderLayer(
     fields(view, { suricataVersion: "config.suricata_version", baseUrl: "config.base_url" });
   } else if (mod === "alphamountain_threat_1000") {
     fields(view, { minRiskScore: "config.min_risk_score", feedUrl: "config.url" });
+  } else if (mod === "misp") {
+    fields(view, { mispUrl: "config.url", toIdsOnly: "config.to_ids_only", publishedOnly: "config.published_only" });
   } else {
     fields(view, { url: "config.url" });
   }

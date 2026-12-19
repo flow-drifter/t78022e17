@@ -316,6 +316,7 @@ function CreateProviderPanel({ go }: { go: Go }) {
                   { value: "github", label: "github" },
                   { value: "emerging_threats", label: "emerging_threats" },
                   { value: "alphamountain_threat_1000", label: "alphamountain_threat_1000" },
+                  { value: "misp", label: "misp" },
                 ]
           }
           onChange={(next) => {

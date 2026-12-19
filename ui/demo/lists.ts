@@ -1,6 +1,6 @@
-// The demo's stand-in for what the Lists pages read and write beyond bundles: five
-// feed providers covering all bundled download modules (GitHub, HTTP, Emerging Threats Open, and
-// alphaMountain) with their status, checks and file listing, new feeds waiting for a review,
+// The demo's stand-in for what the Lists pages read and write beyond bundles: six
+// feed providers covering all bundled download modules (GitHub, HTTP, Emerging Threats Open,
+// alphaMountain, and MISP) with their status, checks and file listing, new feeds waiting for a review,
 // files that got no feed, a held update with its history, and the writes the review makes
 // (a feed turned off or deleted, a provider save that deletes several feeds), answered the way
 // core answers them.
@@ -82,6 +82,12 @@ const ET_OPEN_LISTING = [
   "rules/emerging-p2p.rules",
 ];
 
+const MISP_LISTING = [
+  "Phishing campaign 2026-12",
+  "Ransomware C2 infrastructure",
+  "Credential harvesting domains",
+];
+
 function listsOf(s: DemoState): Lists {
   let l = state.get(s);
   if (l) return l;
@@ -142,6 +148,17 @@ function listsOf(s: DemoState): Lists {
         exclude: [],
         trigger: { kind: "dynamic", min_interval: "2m" },
       } as FeedProviderDef,
+      {
+        ...template,
+        id: "misp-events",
+        name: "MISP threat events",
+        module: "misp",
+        enabled: true,
+        config: { url: "https://misp.example.org", to_ids_only: true, published_only: true },
+        files: [{ match: "Phishing campaign *", feed: { category: "security", format: "plain" } }],
+        exclude: [],
+        trigger: { kind: "dynamic", min_interval: "2m" },
+      } as FeedProviderDef,
     ],
     listing: {
       hagezi: [
@@ -158,6 +175,7 @@ function listsOf(s: DemoState): Lists {
         "docs/sources/overview.md",
       ],
       "emerging-threats": ET_OPEN_LISTING,
+      "misp-events": MISP_LISTING,
     },
     checkAt: {},
     intents: {},
@@ -263,7 +281,7 @@ function dropFeeds(s: DemoState, ids: Set<string | undefined>, now: number): boo
 function providerStatus(s: DemoState, l: Lists, p: FeedProviderDef, now: number) {
   const template = (s.fixtures["/feed-providers/hagezi/status"] ?? {}) as Record<string, unknown>;
   const checking = now - (l.checkAt[p.id ?? ""] ?? 0) < 6_000;
-  const lists = p.module === "github" || p.module === "emerging_threats";
+  const lists = p.module === "github" || p.module === "emerging_threats" || p.module === "misp";
   return {
     ...template,
     provider: p.id,

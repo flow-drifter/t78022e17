@@ -1332,12 +1332,12 @@ pub struct ModuleInfo {
     /// `response`): a new provider's `files` entry names it with its feed's settings.
     pub fixed_file: Option<String>,
     /// The settings a file's feed takes by default (a new provider's one file, Add as feed, a new
-    /// `files` entry): `alphamountain_threat_1000`'s `plain`, `emerging_threats`'s `suricata`, else
-    /// `adblock`.
+    /// `files` entry): `alphamountain_threat_1000` and `misp` use `plain`, `emerging_threats` uses
+    /// `suricata`, else `adblock`.
     pub default_feed: Value,
     /// The formats its feeds may read their files as (validation refuses others):
-    /// `alphamountain_threat_1000` writes `plain` only; `emerging_threats` reads `suricata` and
-    /// `plain`.
+    /// `alphamountain_threat_1000` and `misp` write `plain` only; `emerging_threats` reads
+    /// `suricata` and `plain`.
     pub formats: Vec<crate::config::model::FeedFormat>,
     /// The `Config` JSON Schema (the UI renders the provider form from it).
     pub config_schema: Value,
@@ -2394,8 +2394,8 @@ async fn provider_listing(
 pub struct AddFile {
     pub file: String,
     /// Feed settings. A setting left out takes the module's default (`download-modules`
-    /// `default_feed`: `plain` for `alphamountain_threat_1000`, `suricata` for `emerging_threats`,
-    /// else `adblock`).
+    /// `default_feed`: `plain` for `alphamountain_threat_1000` and `misp`, `suricata` for
+    /// `emerging_threats`, else `adblock`).
     #[serde(default)]
     pub feed: Option<Value>,
 }
