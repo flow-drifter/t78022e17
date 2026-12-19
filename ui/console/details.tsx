@@ -15,7 +15,15 @@ import { Action, PanelAction, ActionHint, Manage, HeldActions, QuickActions } fr
 import { AlertInspector } from "./alerts";
 import { StandaloneGateway } from "./edges";
 import { useRef, useState, useLayoutEffect } from "react";
-import { bundlesToExplain, isAddress, previewFromLists, wireName, type PreviewInput } from "../src/features/check/preview";
+import {
+  answersWithRecords,
+  bundlesToExplain,
+  isAddress,
+  outcomeName,
+  previewFromLists,
+  wireName,
+  type PreviewInput,
+} from "../src/features/check/preview";
 import { ArrowUpRight, FlaskConical, ListFilter, Earth, RefreshCw, Search } from "lucide-react";
 import { QueryActions, QueryTimeline } from "./query";
 import {
@@ -73,9 +81,23 @@ export function profileRole(p: Profile, id: string) {
 }
 export const edgeBuild = (b: Bundle) => ["block", "allow"].includes(b.purpose);
 
+const INVALID_DOMAIN_MESSAGE = "Enter a domain such as ads.example.net.";
+
 function isValidDomainName(name: string | null): name is string {
   if (!name || isAddress(name) || name.length > 253) return false;
   return name.split(".").every((label) => /^[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?$/.test(label));
+}
+
+export function validateDomainInput(input: string): string | null {
+  const name = wireName(input);
+  return isValidDomainName(name) ? name : null;
+}
+
+function checkBadgeTone(label: string) {
+  if (Object.hasOwn(decisionColours, label)) return decisionColours[label];
+  if (label === "Invalid name") return "amber";
+  if (label === "Exception") return "blue";
+  return "gray";
 }
 
 function formatCheckDecision(
@@ -113,8 +135,8 @@ function formatCheckDecision(
 }
 
 function checkName({ demo, data }: DetailProps, profile: Profile, input: string): [string, string] {
-  const name = wireName(input);
-  if (!isValidDomainName(name)) return ["Invalid name", "Enter a domain such as ads.example.net."];
+  const name = validateDomainInput(input);
+  if (!name) return ["Invalid name", INVALID_DOMAIN_MESSAGE];
   const explanations: PreviewInput["explanations"] = Object.create(null) as PreviewInput["explanations"];
   for (const id of bundlesToExplain(profile)) {
     if (data.bundles.some((b) => b.id === id)) explanations[id] = demo.explain(id, { qname: name, qtype: "A" });
@@ -169,7 +191,7 @@ function DomainCheck({ run, pending }: { run: (name: string) => [string, string]
       <output ref={output} className="check-result">
         {result && (
           <>
-            <State tone={decisionColours[result[0]] ?? (result[0] === "Invalid name" ? "amber" : "gray")}>{result[0]}</State>{" "}
+            <State tone={checkBadgeTone(result[0])}>{result[0]}</State>{" "}
             {result[1]}
             {pending && result[0] !== "Invalid name" && !["Local answer", "Forwarded"].includes(result[0]) &&
               <p>This check uses current lists. The published rules may give a different result until the next build.</p>}
@@ -530,13 +552,58 @@ export function FeedDetails({ f, ctx }: { f: Feed; ctx: DetailProps }) {
     </>
   );
 }
+function noMatchResult(matchCount: number): [string, string] {
+  return [
+    "No match",
+    matchCount > 0
+      ? "Matching rules in this bundle don’t decide this name."
+      : "No rule in this bundle matches this name.",
+  ];
+}
+
+function matchedSource(source: string | undefined, fallback: string, prefix = "Matched ") {
+  return source ? `${prefix}${source}.` : fallback;
+}
+
+type BundleExplanation = Pick<ReturnType<DetailProps["demo"]["explain"]>, "outcome" | "matches">;
+
+function formatRewriteBundleCheck(result: BundleExplanation, source?: string): [string, string] {
+  const rewrites = result.outcome === "rewrite" || answersWithRecords(result.outcome);
+  return rewrites
+    ? ["Rewritten", matchedSource(source, "Matched a rewrite rule in this bundle.", "Matched rewrite in ")]
+    : ["Refused", matchedSource(source, "Matched a refusal rule in this bundle.", "Matched refusal rule in ")];
+}
+
+export function formatBundleCheckResult(
+  b: Pick<Bundle, "purpose">,
+  result: BundleExplanation,
+  feeds: readonly Pick<Feed, "id" | "name">[],
+): [string, string] {
+  const decisive = result.matches.find((m) => m.role === "decisive");
+  const source = decisive ? (feeds.find((f) => f.id === decisive.feed)?.name ?? decisive.feed) : undefined;
+  const outcome = outcomeName(result.outcome);
+  if (outcome === "none") return noMatchResult(result.matches.length);
+  if (outcome === "exception") {
+    return ["Exception", source ? `Exception in ${source} passes over this bundle.` : "An exception in this bundle passes over this name."];
+  }
+  if (outcome === "rewrite" || outcome === "host_mapping") return formatRewriteBundleCheck(result, source);
+  if (outcome === "block") {
+    return b.purpose === "reference"
+      ? ["Match", matchedSource(source, "Matched a rule in this bundle.")]
+      : ["Blocked", matchedSource(source, "Matched a blocking rule in this bundle.")];
+  }
+  if (outcome === "allow") return ["Allowed", matchedSource(source, "Matched an allow rule in this bundle.")];
+  if (outcome === "in_scope") return ["In scope", matchedSource(source, "Matched a scope rule in this bundle.")];
+  if (!decisive) return noMatchResult(result.matches.length);
+  return ["Match", matchedSource(source, "Matched a rule in this bundle.")];
+}
+
 function BundleCheck({ b, ctx }: { b: Bundle; ctx: DetailProps }) {
   function run(input: string): [string, string] {
-    const name = wireName(input);
-    if (!name || isAddress(name)) return ["Invalid name", "Enter a domain."];
-    const hit = ctx.demo.explain(b.id, { qname: name, qtype: "A" }).matches[0];
-    if (!hit) return ["No match", "No rule in this bundle matches this name."];
-    return ["Match", ctx.data.feeds.find((f) => f.id === hit.feed)?.name ?? b.name];
+    const name = validateDomainInput(input);
+    if (!name) return ["Invalid name", INVALID_DOMAIN_MESSAGE];
+    const explanation = ctx.demo.explain(b.id, { qname: name, qtype: "A" });
+    return formatBundleCheckResult(b, explanation, ctx.data.feeds);
   }
   return (
     <SettingsGroup title="Check a name" icon={Search}>

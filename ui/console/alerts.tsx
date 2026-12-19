@@ -1,13 +1,14 @@
 import { timestamp, relativeTime } from "./time";
 import { parseActivationDetails } from "../src/lib/activation-details";
 import { escapeControl } from "../src/lib/text";
+import { ruleReach, type RuleReach } from "../src/features/bundles/rule";
 import { CheckResults } from "./checks";
 import { useState } from "react";
 import { CloudDownload, Network, Download, ArrowUpRight, Check, ShieldBan, RotateCcw, Layers, Shield, Globe, Files, Search } from "lucide-react";
 import { ActionHint, Action, PanelAction, HeldActions, QuickActions, UnavailableAction } from "./actions";
 import { Pagination, useListPage } from "./table";
 import { saveFile } from "./recovery";
-import { CheckLists, CurrentLists } from "./query";
+import { CheckLists, CurrentLists, manualDnsFeedIssue } from "./query";
 import { assignmentAtQuery, matchesUpdate, fmt, type Data } from "./model";
 import {
   FeedLink,
@@ -21,8 +22,10 @@ import {
   Identity,
   FactList,
   LinkRow,
+  Note,
   State,
   ProfileLabel,
+  ProfileList,
   withUniqueKeys,
   type FactRow,
 } from "./shared";
@@ -804,6 +807,100 @@ function AlertRelatedSection({
   );
 }
 
+type ManualBlockSuggestionState =
+  | { eligible: true; target: Data["feeds"][number]; reach: RuleReach; saved: boolean }
+  | { eligible: false; target?: Data["feeds"][number]; saved: boolean; reason: string };
+
+export function checkManualBlockSuggestion(
+  data: Pick<Data, "feeds" | "dnsBundles" | "profiles" | "rules">,
+  suggestion: { feed: string; line: string },
+): ManualBlockSuggestionState {
+  const target = data.feeds.find((f) => f.id === suggestion.feed);
+  const saved = data.rules.some((r) => r.feed === suggestion.feed && r.text === suggestion.line);
+  if (!target) return { eligible: false, saved, reason: "The suggested manual block feed is no longer available." };
+  const issue = manualDnsFeedIssue(target);
+  if (issue) return { eligible: false, target, saved, reason: issue };
+  const reach = ruleReach("block", target.id, data.dnsBundles, data.profiles);
+  if (!reach.bundles.length) {
+    return { eligible: false, target, saved, reason: `${target.name} isn’t active for DNS blocking in any block bundle.` };
+  }
+  if (!reach.profiles.length) {
+    return { eligible: false, target, saved, reason: `${target.name} doesn’t currently cover any profile for DNS blocking.` };
+  }
+  return { eligible: true, target, reach, saved };
+}
+
+function ManualBlockSuggestionAction({
+  suggestion,
+  ctx,
+}: Readonly<{
+  suggestion: { feed: string; line: string };
+  ctx: DetailProps;
+}>) {
+  const { data, demo, changed } = ctx;
+  const [panelOpen, setPanelOpen] = useState(false);
+  const status = checkManualBlockSuggestion(data, suggestion);
+  if (status.saved && !panelOpen) return null;
+  if (!status.eligible && !panelOpen) {
+    return (
+      <UnavailableAction reason={status.reason}>
+        <ShieldBan />
+        Add to manual block feed
+      </UnavailableAction>
+    );
+  }
+  return (
+    <PanelAction
+      label="Add to manual block feed"
+      hint="Review a rule to block the domain and its subdomains for every profile using the manual block feed."
+      icon={<ShieldBan />}
+      title="New block rule"
+      submit="Add rule"
+      submitDisabled={!status.eligible || status.saved}
+      onOpenChange={setPanelOpen}
+      apply={() => {
+        const latest = checkManualBlockSuggestion(demo.read(), suggestion);
+        if (!latest.eligible) throw new Error(latest.reason);
+        if (latest.saved) throw new Error(`This rule is already in ${latest.target.name}.`);
+        demo.addRule(suggestion.feed, suggestion.line);
+        changed("Rule added to manual block feed");
+      }}
+    >
+      <code className="rule">{escapeControl(suggestion.line)}</code>
+      {!status.eligible && (
+        <Note severity="warning" title="Destination unavailable">
+          {status.reason}
+        </Note>
+      )}
+      {status.eligible && status.saved && <p>This rule is already in {status.target.name}.</p>}
+      {status.eligible && !status.saved && (
+        <>
+          <FactList
+            rows={[
+              { label: "Save to", value: status.target.name },
+              {
+                label: "Used by",
+                value: (
+                  <ProfileList
+                    data={data}
+                    ids={status.reach.profiles.flatMap(({ profile }) => profile.id ?? [])}
+                    label={"Profiles using " + status.target.name}
+                    empty="No profiles"
+                  />
+                ),
+              },
+            ]}
+          />
+          <p>
+            This covers the domain and its subdomains for all profiles using this feed. Resolve the alert separately after
+            review.
+          </p>
+        </>
+      )}
+    </PanelAction>
+  );
+}
+
 function resolveAlertContext(a: Data["alerts"][number], d: AlertDetailsPayload, data: Data) {
   const open = a.state === "open";
   const repaired = isRedirectRepairKind(a.kind);
@@ -881,25 +978,7 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
             </ActionHint>
           )}
           {held && feed && <HeldActions feed={feed} ctx={ctx} />}
-          {open && suggestion && !saved && (
-            <PanelAction
-              label="Add to manual block feed"
-              hint="Review a rule to block the domain and its subdomains for every profile using the manual block feed."
-              icon={<ShieldBan />}
-              title="New block rule"
-              submit="Add rule"
-              apply={() => {
-                demo.addRule(suggestion.feed, suggestion.line);
-                changed("Rule added to manual block feed");
-              }}
-            >
-              <code className="rule">{escapeControl(suggestion.line)}</code>
-              <p>
-                This covers the domain and its subdomains for all profiles using this feed. Resolve the alert separately after
-                review.
-              </p>
-            </PanelAction>
-          )}
+          {open && suggestion && <ManualBlockSuggestionAction key={a.id} suggestion={suggestion} ctx={ctx} />}
           <AlertResolutionButton open={open} resolvedByHand={a.resolved_by_hand} onChange={change} />
         </QuickActions>
       )}

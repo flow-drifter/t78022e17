@@ -55,20 +55,22 @@ import type { DetailProps } from "./inventory";
 // Use the same inspector and footer as nested resource creation. The parent
 // stays mounted so cancelling returns to the original row, tab and draft.
 export function PanelAction({
-  label, hint, title, submit, children, apply, compact, submitDisabled, icon, onOpen,
+  label, hint, title, submit, children, apply, compact, submitDisabled, icon, onOpen, onOpenChange,
 }: ActionProps & { compact?: boolean; submitDisabled?: boolean; onOpen?: () => void }) {
   const [open, setOpen] = useState(false);
+  function setDialogOpen(next: boolean) {
+    if (next) onOpen?.();
+    onOpenChange?.(next);
+    setOpen(next);
+  }
   return (
-    <Dialog.Root open={open} disablePointerDismissal onOpenChange={(next) => {
-      if (next) onOpen?.();
-      setOpen(next);
-    }}>
+    <Dialog.Root open={open} disablePointerDismissal onOpenChange={setDialogOpen}>
       <ActionHint hint={hint}>
         <Dialog.Trigger className={compact ? "text-link" : "action secondary"}>
           {icon}{label}
         </Dialog.Trigger>
       </ActionHint>
-      {open && <Dialog.Portal container={document.querySelector<HTMLElement>(".console")}>
+      {open && <Dialog.Portal container={document.querySelector<HTMLElement>(".console") ?? undefined}>
         <Dialog.Popup className="inspector dependency action-panel">
           <div className="panel-head">
             <Dialog.Title render={<strong />}>{title}</Dialog.Title>
@@ -76,7 +78,7 @@ export function PanelAction({
           </div>
           <div className="tab-body">
             <InlineEdit dirty unsaved={false} submit={submit} submitDisabled={submitDisabled}
-              cancel={() => setOpen(false)} apply={() => { void apply(); setOpen(false); }}>
+              cancel={() => setDialogOpen(false)} apply={() => { void apply(); setDialogOpen(false); }}>
               <div className="section">{children}</div>
             </InlineEdit>
           </div>
