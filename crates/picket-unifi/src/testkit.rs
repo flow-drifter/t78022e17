@@ -22,7 +22,7 @@
     reason = "a test fixture: a broken one should panic"
 )]
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
@@ -38,7 +38,7 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
-use crate::api::NETWORK;
+use crate::api::{INTEGRATION_V1, NETWORK};
 
 /// The API key it accepts.
 pub const KEY: &str = "fixture-api-key";
@@ -70,6 +70,46 @@ pub struct Site {
     pub wan_slas: Vec<Value>,
     /// `rest/setting`, each with its `key`.
     pub settings: Vec<Value>,
+    /// Integration API v1 site UUID (defaults to `self.id` when `firewall_zones` is `Some`).
+    pub integration_id: Option<String>,
+    /// `None`: no Integration API v1 firewall endpoints (404).
+    pub firewall_zones: Option<Vec<Value>>,
+    /// Integration API v1 firewall policies on this site.
+    pub firewall_policies: Vec<Value>,
+    /// Integration API v1 policy ordering per `(src_zone_id, dst_zone_id)` pair:
+    /// `(beforeSystemDefined, afterSystemDefined)`.
+    pub firewall_policy_ordering: BTreeMap<(String, String), (Vec<String>, Vec<String>)>,
+}
+
+/// Standard system-defined UniFi Zone-Based Firewall zones for tests.
+pub fn standard_firewall_zones() -> Vec<Value> {
+    [
+        ("zone-internal", "Internal"),
+        ("zone-external", "External"),
+        ("zone-gateway", "Gateway"),
+        ("zone-vpn", "Vpn"),
+        ("zone-dmz", "Dmz"),
+        ("zone-hotspot", "Hotspot"),
+    ]
+    .into_iter()
+    .map(|(id, name)| {
+        json!({
+            "id": id,
+            "name": name,
+            "networkIds": [],
+            "metadata": {"origin": "SYSTEM_DEFINED"},
+        })
+    })
+    .collect()
+}
+
+/// Standard UniFi DPI DNS application entries for tests.
+pub fn standard_dpi_applications() -> Vec<Value> {
+    vec![
+        json!({"id": 589_885, "name": "DNS"}),
+        json!({"id": 1_310_917, "name": "DNS over TLS"}),
+        json!({"id": 1_310_919, "name": "DNS over HTTPS (DoH)"}),
+    ]
 }
 
 /// The controller: its sites, the requests it got, and the faults a test asks for.
@@ -103,6 +143,9 @@ pub struct State {
     pub copy_nat_create: bool,
     /// The next list read after a create fails (500).
     pub fail_read_after_create: bool,
+    /// The next write (not a GET) is made, and its connection closed without a reply (the
+    /// answer lost on the way).
+    pub lose_write_reply: bool,
     /// Every NAT list read is answered with this, 200.
     pub nat_list_reply: Option<Value>,
     /// One response per window, with a missing response simulating a stalled request.
@@ -110,6 +153,16 @@ pub struct State {
     /// The next NAT write of this method also takes Picket's marker out of the rule with this id
     /// (an administrator's edit landing during a pass).
     pub strip_on_nat: Option<(Method, String)>,
+    /// Integration API v1 DPI applications (`None` falls back to [`standard_dpi_applications`]
+    /// whenever at least one site has `firewall_zones.is_some()`).
+    pub dpi_applications: Option<Vec<Value>>,
+    /// The next firewall policy create is stored on the controller but answered 502 (lost reply).
+    pub lose_firewall_policy_create: bool,
+    /// Optional server-side page cap for Integration API v1 list endpoints (for pagination tests).
+    pub integration_page_cap: Option<usize>,
+    /// Refuse firewall policy `POST`s targeting this source zone ID with HTTP 400 (for fault
+    /// isolation tests).
+    pub refuse_firewall_policy_zone: Option<String>,
 }
 
 /// An answer: the status, and the body unless it has none.
@@ -149,6 +202,217 @@ fn merge(into: &mut Value, from: &Value) {
 }
 
 impl Site {
+    /// Enables Integration API v1 zone-based firewall endpoints with standard zones and DPI
+    /// enabled in `rest/setting`.
+    pub fn enable_zone_firewall(&mut self) {
+        if self.firewall_zones.is_none() {
+            self.firewall_zones = Some(standard_firewall_zones());
+        }
+        if !self.settings.iter().any(|s| s["key"] == "dpi") {
+            self.settings.push(json!({"key": "dpi", "enabled": true}));
+        }
+    }
+
+    fn integration_site_id(&self) -> &str {
+        self.integration_id.as_deref().unwrap_or(self.id.as_str())
+    }
+
+    fn policy_zone_pair(p: &Value) -> Option<(String, String)> {
+        let src = p["source"]["zoneId"].as_str()?;
+        let dst = p["destination"]["zoneId"].as_str()?;
+        Some((src.to_owned(), dst.to_owned()))
+    }
+
+    fn is_user_defined_policy(p: &Value) -> bool {
+        !p["metadata"]["origin"]
+            .as_str()
+            .is_some_and(|o| o.eq_ignore_ascii_case("SYSTEM_DEFINED"))
+    }
+
+    /// Ensures the `(src, dst)` ordering entry contains every current user-defined policy ID for
+    /// that zone pair (appending newly seeded ones to `beforeSystemDefined` and pruning deleted
+    /// ones), returning `(before, after)`.
+    fn effective_policy_ordering(&mut self, src: &str, dst: &str) -> (Vec<String>, Vec<String>) {
+        let pair = (src.to_owned(), dst.to_owned());
+        let live_ids: Vec<String> = self
+            .firewall_policies
+            .iter()
+            .filter(|p| Self::is_user_defined_policy(p) && Self::policy_zone_pair(p).as_ref() == Some(&pair))
+            .filter_map(|p| p["id"].as_str().map(str::to_owned))
+            .collect();
+        let live_set: BTreeSet<&str> = live_ids.iter().map(String::as_str).collect();
+        let entry = self.firewall_policy_ordering.entry(pair).or_default();
+        entry.0.retain(|id| live_set.contains(id.as_str()));
+        entry.1.retain(|id| live_set.contains(id.as_str()));
+        let seen: BTreeSet<String> = entry.0.iter().chain(entry.1.iter()).cloned().collect();
+        for id in live_ids {
+            if !seen.contains(&id) {
+                entry.0.push(id);
+            }
+        }
+        entry.clone()
+    }
+
+    fn firewall_policy_refusal(body: &Value) -> Option<&'static str> {
+        let obj = body.as_object()?;
+        for forbidden in ["id", "index", "metadata"] {
+            if obj.contains_key(forbidden) {
+                return Some("api.request.unknown-property");
+            }
+        }
+        if obj.get("name").and_then(Value::as_str).is_none_or(str::is_empty) {
+            return Some("missing name");
+        }
+        if obj["action"]["type"].as_str().is_none_or(str::is_empty) {
+            return Some("missing action.type");
+        }
+        if obj["source"]["zoneId"].as_str().is_none_or(str::is_empty)
+            || obj["destination"]["zoneId"].as_str().is_none_or(str::is_empty)
+        {
+            return Some("missing zoneId");
+        }
+        if obj["ipProtocolScope"]["ipVersion"]
+            .as_str()
+            .is_none_or(str::is_empty)
+        {
+            return Some("missing ipProtocolScope.ipVersion");
+        }
+        None
+    }
+
+    fn next_policy_index(&self) -> i64 {
+        self.firewall_policies
+            .iter()
+            .filter_map(|p| p["index"].as_i64())
+            .filter(|i| *i >= 10_000 && *i < 30_000)
+            .max()
+            .map_or(10_000, |m| m + 1)
+    }
+
+    fn firewall_policy_write(
+        &mut self,
+        method: &Method,
+        id: Option<&str>,
+        new_id: &str,
+        body: &Value,
+        lose_create: bool,
+    ) -> Answer {
+        match (method.as_str(), id) {
+            ("POST", None) => {
+                if let Some(why) = Self::firewall_policy_refusal(body) {
+                    return refused(why);
+                }
+                let mut stored = body.clone();
+                stored["id"] = new_id.into();
+                stored["index"] = self.next_policy_index().into();
+                stored["metadata"] = json!({"origin": "USER_DEFINED"});
+                if let Some(pair) = Self::policy_zone_pair(&stored) {
+                    let (mut before, after) = self.effective_policy_ordering(&pair.0, &pair.1);
+                    before.push(new_id.to_owned());
+                    self.firewall_policy_ordering.insert(pair, (before, after));
+                }
+                self.firewall_policies.push(stored.clone());
+                if lose_create {
+                    status(502)
+                } else {
+                    (201, Some(stored))
+                }
+            }
+            ("PUT", Some(id)) => {
+                if let Some(why) = Self::firewall_policy_refusal(body) {
+                    return refused(why);
+                }
+                let Some(existing) = self.firewall_policies.iter_mut().find(|p| p["id"] == id) else {
+                    return status(404);
+                };
+                let index = existing["index"].clone();
+                let metadata = existing["metadata"].clone();
+                let mut updated = body.clone();
+                updated["id"] = id.into();
+                updated["index"] = index;
+                updated["metadata"] = metadata;
+                *existing = updated.clone();
+                ok(updated)
+            }
+            ("DELETE", Some(id)) => {
+                let before_len = self.firewall_policies.len();
+                self.firewall_policies.retain(|p| p["id"] != id);
+                if self.firewall_policies.len() == before_len {
+                    return status(404);
+                }
+                for (before, after) in self.firewall_policy_ordering.values_mut() {
+                    before.retain(|x| x != id);
+                    after.retain(|x| x != id);
+                }
+                (200, Some(json!({})))
+            }
+            _ => status(404),
+        }
+    }
+
+    fn firewall_policy_ordering_call(&mut self, method: &Method, query: &str, body: &Value) -> Answer {
+        let arg = |k: &str| {
+            query
+                .split('&')
+                .find_map(|p| p.strip_prefix(k)?.strip_prefix('='))
+        };
+        let (Some(src), Some(dst)) = (arg("sourceFirewallZoneId"), arg("destinationFirewallZoneId")) else {
+            return refused("missing zone query parameters");
+        };
+        let (cur_before, cur_after) = self.effective_policy_ordering(src, dst);
+        match method.as_str() {
+            "GET" => ok(json!({
+                "orderedFirewallPolicyIds": {
+                    "beforeSystemDefined": cur_before,
+                    "afterSystemDefined": cur_after,
+                }
+            })),
+            "PUT" => {
+                let ids_obj = &body["orderedFirewallPolicyIds"];
+                let (Some(before_arr), Some(after_arr)) = (
+                    ids_obj["beforeSystemDefined"].as_array(),
+                    ids_obj["afterSystemDefined"].as_array(),
+                ) else {
+                    return refused("missing orderedFirewallPolicyIds arrays");
+                };
+                let before: Vec<String> = before_arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                let after: Vec<String> = after_arr
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                if before.len() != before_arr.len() || after.len() != after_arr.len() {
+                    return refused("non-string policy id in ordering");
+                }
+                let expected: BTreeSet<&str> = cur_before
+                    .iter()
+                    .chain(cur_after.iter())
+                    .map(String::as_str)
+                    .collect();
+                let mut given = BTreeSet::new();
+                for id in before.iter().chain(after.iter()) {
+                    if !given.insert(id.as_str()) {
+                        return refused("duplicate policy id in ordering");
+                    }
+                }
+                if given != expected {
+                    return refused("ordering policy ids do not match user-defined policies for zone pair");
+                }
+                self.firewall_policy_ordering
+                    .insert((src.to_owned(), dst.to_owned()), (before.clone(), after.clone()));
+                ok(json!({
+                    "orderedFirewallPolicyIds": {
+                        "beforeSystemDefined": before,
+                        "afterSystemDefined": after,
+                    }
+                }))
+            }
+            _ => status(404),
+        }
+    }
+
     /// Each client record's `network_members_group_ids` as the groups list it, as the controller
     /// keeps them after a membership change.
     fn sync_memberships(&mut self) {
@@ -494,6 +758,9 @@ impl State {
         if *method == Method::GET && after_create && std::mem::take(&mut self.fail_read_after_create) {
             return Some(status(500));
         }
+        if let Some(a) = self.delete_device_tag(method, path) {
+            return Some(a);
+        }
         (path.strip_prefix(NETWORK) == Some("/api/self/sites")).then(|| {
             let data: Vec<Value> = self
                 .sites
@@ -504,9 +771,135 @@ impl State {
         })
     }
 
+    fn delete_device_tag(&mut self, method: &Method, path: &str) -> Option<Answer> {
+        if *method != Method::DELETE {
+            return None;
+        }
+        let id = path
+            .strip_prefix(NETWORK)
+            .and_then(|p| p.strip_prefix("/v2/api/device-tags/"))?;
+        if id.is_empty() || id.contains('/') {
+            return None;
+        }
+        let gone = self
+            .sites
+            .iter_mut()
+            .filter_map(|site| site.tags.as_mut())
+            .any(|tags| {
+                let n = tags.len();
+                tags.retain(|x| x["_id"] != id);
+                tags.len() < n
+            });
+        Some(if gone { (200, None) } else { status(404) })
+    }
+
+    fn integration_page(items: &[Value], query: &str, cap: Option<usize>) -> Answer {
+        let arg = |k: &str| {
+            query
+                .split('&')
+                .find_map(|p| p.strip_prefix(k)?.strip_prefix('='))
+                .and_then(|v| v.parse::<usize>().ok())
+        };
+        let offset = arg("offset").unwrap_or(0);
+        let mut limit = arg("limit").unwrap_or(25);
+        if let Some(c) = cap {
+            limit = limit.min(c);
+        }
+        let start = offset.min(items.len());
+        let end = start.saturating_add(limit).min(items.len());
+        let slice = &items[start..end];
+        ok(json!({
+            "offset": offset,
+            "limit": limit,
+            "count": slice.len(),
+            "totalCount": items.len(),
+            "data": slice,
+        }))
+    }
+
+    fn integration_v1(&mut self, method: &Method, rest: &str, query: &str, body: &Value) -> Answer {
+        let enabled = self.sites.iter().any(|s| s.firewall_zones.is_some());
+        if !enabled {
+            return status(404);
+        }
+        let cap = self.integration_page_cap;
+        if rest == "sites" && *method == Method::GET {
+            let items: Vec<Value> = self
+                .sites
+                .iter()
+                .filter(|s| s.firewall_zones.is_some())
+                .map(|s| {
+                    json!({
+                        "id": s.integration_site_id(),
+                        "internalReference": s.name,
+                        "name": format!("Site {}", s.name),
+                    })
+                })
+                .collect();
+            return Self::integration_page(&items, query, cap);
+        }
+        if rest == "dpi/applications" && *method == Method::GET {
+            let items = self
+                .dpi_applications
+                .clone()
+                .unwrap_or_else(standard_dpi_applications);
+            return Self::integration_page(&items, query, cap);
+        }
+        let Some(after_sites) = rest.strip_prefix("sites/") else {
+            return status(404);
+        };
+        let (site_id, sub) = after_sites.split_once('/').unwrap_or((after_sites, ""));
+        self.next_id += 1;
+        let new_id = format!("fp-{:08x}", self.next_id);
+        let lose_create = *method == Method::POST
+            && sub == "firewall/policies"
+            && std::mem::take(&mut self.lose_firewall_policy_create);
+        if *method == Method::POST
+            && sub == "firewall/policies"
+            && let Some(ref bad_zone) = self.refuse_firewall_policy_zone
+            && body["source"]["zoneId"].as_str() == Some(bad_zone.as_str())
+        {
+            return refused("zone rejected by test fault");
+        }
+        let Some(site) = self
+            .sites
+            .iter_mut()
+            .find(|s| s.firewall_zones.is_some() && s.integration_site_id() == site_id)
+        else {
+            return status(404);
+        };
+        match (method.as_str(), sub) {
+            ("GET", "firewall/zones") => {
+                let zones = site.firewall_zones.as_deref().unwrap_or_default();
+                Self::integration_page(zones, query, cap)
+            }
+            ("GET", "firewall/policies") => Self::integration_page(&site.firewall_policies, query, cap),
+            ("POST", "firewall/policies") => {
+                site.firewall_policy_write(method, None, &new_id, body, lose_create)
+            }
+            ("GET" | "PUT", "firewall/policies/ordering") => {
+                site.firewall_policy_ordering_call(method, query, body)
+            }
+            (_, s) if s.starts_with("firewall/policies/") => {
+                let id = &s["firewall/policies/".len()..];
+                if id.is_empty() || id.contains('/') {
+                    return status(404);
+                }
+                site.firewall_policy_write(method, Some(id), &new_id, body, false)
+            }
+            _ => status(404),
+        }
+    }
+
     fn answer(&mut self, method: &Method, path: &str, query: &str, authorised: bool, body: Value) -> Answer {
         if let Some(a) = self.before_sites(method, path, authorised) {
             return a;
+        }
+        if let Some(rest) = path
+            .strip_prefix(INTEGRATION_V1)
+            .and_then(|p| p.strip_prefix('/'))
+        {
+            return self.integration_v1(method, rest, query, &body);
         }
         self.next_id += 1;
         let new_id = format!("{:024x}", 0xa000 + self.next_id);
@@ -572,14 +965,9 @@ impl State {
                 ok(body)
             }
             ("PUT", "device-tags", Some(id)) => site.update_tag(id, &body),
-            ("DELETE", "device-tags", Some(id)) => {
-                let tags = site.tags.as_mut().map(|t| (t.len(), t));
-                let gone = tags.is_some_and(|(n, t)| {
-                    t.retain(|x| x["_id"] != id);
-                    t.len() < n
-                });
-                if gone { (204, None) } else { status(404) }
-            }
+            // Network 11.1.61 serves device-tag deletion at `/v2/api/device-tags/<id>` and
+            // rejects the site-prefixed DELETE route with 405.
+            ("DELETE", "device-tags", Some(_)) => status(405),
             ("DELETE", "network-members-group", Some(id)) => {
                 let n = site.groups.len();
                 site.groups.retain(|g| g["id"] != id);
@@ -688,7 +1076,7 @@ impl Server {
                             tokio::time::sleep(delay).await;
                             let r = handle(req, &st).await;
                             inf.fetch_sub(1, SeqCst);
-                            Ok::<_, std::convert::Infallible>(r)
+                            r.ok_or("the reply is lost")
                         }
                     });
                     #[expect(clippy::let_underscore_must_use, reason = "the client may hang up")]
@@ -718,7 +1106,8 @@ impl Server {
     }
 }
 
-async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Response<Full<Bytes>> {
+/// `None`: the connection closes without a reply ([`State::lose_write_reply`]).
+async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Option<Response<Full<Bytes>>> {
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
     let query = req.uri().query().unwrap_or("").to_owned();
@@ -730,9 +1119,14 @@ async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Response<Full<Byte
         .ok()
         .and_then(|b| serde_json::from_slice(&b.to_bytes()).ok())
         .unwrap_or(Value::Null);
+    let mut lost = false;
     let answer = {
         let mut s = st.lock().unwrap();
         s.log(&method, &path, &query);
+        if method != Method::GET && s.lose_write_reply {
+            s.lose_write_reply = false;
+            lost = true;
+        }
         if authorised
             && method == Method::GET
             && path.ends_with("/ports/history/timeline")
@@ -747,10 +1141,15 @@ async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Response<Full<Byte
     let Some((status, body)) = answer else {
         return std::future::pending().await;
     };
+    if lost {
+        return None;
+    }
     let body = body.map_or_else(Vec::new, |v| serde_json::to_vec(&v).unwrap());
-    Response::builder()
-        .status(status)
-        .header("content-type", "application/json")
-        .body(Full::new(Bytes::from(body)))
-        .unwrap()
+    Some(
+        Response::builder()
+            .status(status)
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(body)))
+            .unwrap(),
+    )
 }

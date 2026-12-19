@@ -2,9 +2,7 @@
 # is fuzzed; build-and-test.md §4 "Fuzzing"): feed lines in each format, MISP list.json, the Go →
 # Rust regex translator, stored rule columns, rich.json's entity table and rich rules, and the
 # reference matcher.
-# Its own workspace; the main workspace doesn't build it.
-#
-#   cargo +nightly fuzz run adblock_line     (from fuzz/rules)
+# Its own workspace; the main workspace doesn't build it. Run via `scripts/fuzz.sh`.
 [package]
 name = "picket-rules-fuzz"
 version = "0.0.0"

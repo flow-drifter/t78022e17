@@ -50,40 +50,48 @@ pub(super) fn no_controller() -> Response {
     )
 }
 
-fn retry(mut r: Response) -> Response {
+pub(super) fn retry(mut r: Response) -> Response {
     r.headers_mut()
         .insert(header::RETRY_AFTER, HeaderValue::from_static("10"));
     r
 }
 
-pub async fn inventory(
-    State(state): State<SharedState>,
-    Extension(peer): Extension<EdgePeer>,
-    headers: HeaderMap,
+/// Shared preamble for `POST /v1/unifi/inventory` and `POST /v1/unifi/topology`: verifies the edge
+/// has a controller and core's clock is synchronised, reads the bounded (optionally gzip) body,
+/// checks `refused_since`, decodes JSON as `T`, and runs `finish` on a blocking thread.
+pub(super) async fn decode_upload<T, F, O>(
+    state: &SharedState,
+    peer: &EdgePeer,
+    headers: &HeaderMap,
     body: Body,
-) -> Response {
+    what: &'static str,
+    kind: &'static str,
+    finish: F,
+) -> Result<O, Response>
+where
+    T: serde::de::DeserializeOwned,
+    F: FnOnce(T) -> Result<O, (StatusCode, &'static str, String)> + Send + 'static,
+    O: Send + 'static,
+{
     let edge = peer.edge_id.clone();
-    let controller = match state
+    let controller = state
         .db
         .read(move |c| super::store::controller(c, &edge).map_err(CoreError::from))
         .await
-    {
-        Ok(c) => c,
-        Err(e) => {
+        .map_err(|e| {
             tracing::warn!(error = %e, "reading the UniFi controller failed");
-            return retry(error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "try again"));
-        }
-    };
-    // Checked again when the read is stored.
+            retry(error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "try again"))
+        })?;
+    // Checked again when the payload is stored.
     if controller.is_none() {
-        return no_controller();
+        return Err(no_controller());
     }
     if !state.clock.synced() {
-        return retry(error(
+        return Err(retry(error(
             StatusCode::SERVICE_UNAVAILABLE,
             "clock_unsynced",
-            "core's clock isn't synchronised, so it can't date the read",
-        ));
+            format!("core's clock isn't synchronised, so it can't date the {what}"),
+        )));
     }
     let gzip = headers
         .get(header::CONTENT_ENCODING)
@@ -91,29 +99,32 @@ pub async fn inventory(
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("gzip"));
     let bytes = match tokio::time::timeout(BODY_DEADLINE, read_capped(body, MAX_INVENTORY_BYTES)).await {
         Err(_) => {
-            return error(
+            return Err(error(
                 StatusCode::REQUEST_TIMEOUT,
                 "timeout",
-                "the read arrived too slowly",
-            );
+                format!("the {what} arrived too slowly"),
+            ));
         }
         Ok(Err(BodyError::TooLarge)) => {
-            return error(
+            return Err(error(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "too_large",
-                "the read is too large",
-            );
+                format!("the {what} is too large"),
+            ));
         }
         Ok(Err(BodyError::Unreadable)) => {
-            return error(StatusCode::BAD_REQUEST, "bad_body", "the body couldn't be read");
+            return Err(error(
+                StatusCode::BAD_REQUEST,
+                "bad_body",
+                "the body couldn't be read",
+            ));
         }
         Ok(Ok(b)) => b,
     };
-    if let Some(r) = refused_since(&state, &peer).await {
-        return r;
+    if let Some(r) = refused_since(state, peer).await {
+        return Err(r);
     }
-    let dir = state.data_dir.join("unifi-icons");
-    let parsed = tokio::task::spawn_blocking(move || -> Result<_, (StatusCode, &'static str, String)> {
+    let parsed = tokio::task::spawn_blocking(move || -> Result<O, (StatusCode, &'static str, String)> {
         let raw = if gzip {
             crate::logs::decode::gunzip(&bytes, MAX_INVENTORY_BYTES).map_err(|e| {
                 (
@@ -125,31 +136,57 @@ pub async fn inventory(
         } else {
             bytes.to_vec()
         };
-        let mut inv: Inventory = serde_json::from_slice(&raw).map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                "bad_body",
-                format!("not an inventory: {e}"),
-            )
-        })?;
-        inv.check()
-            .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, "invalid", e))?;
-        let uploads = super::icons::resolve(&dir, &mut inv);
-        Ok((inv, uploads))
+        let val: T = serde_json::from_slice(&raw)
+            .map_err(|e| (StatusCode::BAD_REQUEST, "bad_body", format!("not {kind}: {e}")))?;
+        finish(val)
     })
     .await;
-    let (inv, uploads) = match parsed {
-        Ok(Ok(i)) => i,
-        Ok(Err((status, code, message))) => return error(status, code, message),
-        Err(_) => return retry(error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "try again")),
+    match parsed {
+        Ok(Ok(out)) => Ok(out),
+        Ok(Err((status, code, message))) => Err(error(status, code, message)),
+        Err(_) => Err(retry(error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+            "try again",
+        ))),
+    }
+}
+
+pub async fn inventory(
+    State(state): State<SharedState>,
+    Extension(peer): Extension<EdgePeer>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let dir = state.data_dir.join("unifi-icons");
+    let (inv, uploads) = match decode_upload(
+        &state,
+        &peer,
+        &headers,
+        body,
+        "read",
+        "an inventory",
+        move |mut inv: Inventory| {
+            inv.check()
+                .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, "invalid", e))?;
+            let uploads = super::icons::resolve(&dir, &mut inv);
+            Ok((inv, uploads))
+        },
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(r) => return r,
     };
-    let ahead = state.clock.now().as_second().saturating_add(super::MAX_SKEW_S);
-    if inv.observed_at.as_second() > ahead || inv.started_at.as_second() > ahead {
-        return error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "future",
-            "the read is dated ahead of core's clock",
-        );
+    if inv.clock_synced {
+        let ahead = state.clock.now().as_second().saturating_add(super::MAX_SKEW_S);
+        if inv.observed_at.as_second() > ahead || inv.started_at.as_second() > ahead {
+            return error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "future",
+                "the read is dated ahead of core's clock",
+            );
+        }
     }
     match store(&state, &peer.edge_id, inv).await {
         Ok(ack) => {
@@ -189,6 +226,7 @@ fn lost_capability(had: &picket_api::unifi::Capabilities, now: &picket_api::unif
 /// Stores a checked read (module docs).
 pub async fn store(state: &SharedState, edge: &str, inv: Inventory) -> Result<InventoryAck, CoreError> {
     let now = state.clock.now();
+    let edge_name = state.edges.hub.name_of(edge).unwrap_or_else(|| edge.to_owned());
     let edge = edge.to_owned();
     let alerts = state.alerts.clone();
     let (ack, ch) = state
@@ -227,72 +265,36 @@ pub async fn store(state: &SharedState, edge: &str, inv: Inventory) -> Result<In
             if super::store::read_known(&tx, &inv.read_id)? {
                 return Ok::<_, CoreError>((ack, crate::alerts::Changes::default()));
             }
-            let observed = picket_api::time::clamp_to_now(inv.observed_at, now);
-            let (observed_s, now_s) = (crate::util::ts(&observed), crate::util::ts(&now));
-            super::store::insert_read(&tx, &edge, &inv, &observed_s, &now_s)?;
-            let ahead = now.as_second().saturating_add(super::MAX_SKEW_S);
-            let mut lost = false;
-            let mut ch = crate::alerts::Changes::default();
-            if inv.complete
-                && let Some(s) = &inv.site
-            {
-                let newer = super::store::snapshot_observed(&tx, &edge)?
-                    .and_then(|o| crate::util::parse_ts(&o))
-                    .is_none_or(|o| o < observed || o.as_second() > ahead);
-                lost = newer
-                    && super::store::site_capabilities(&tx, &edge)?
-                        .is_some_and(|had| lost_capability(&had, &inv.capabilities));
-                if newer && !lost {
-                    // A read that found no client groups on the controller says nothing of them.
-                    if inv.capabilities.groups {
-                        super::orphans::follow(&tx, &alerts, &controller, s, &mut ch)?;
-                    }
-                    super::store::put_site(&tx, &edge, s, &inv.read_id, &observed_s, controller.max_age_s)?;
-                    super::topology::store_membership(
-                        &tx,
-                        &controller.generation,
-                        s,
-                        &inv.read_id,
-                        observed.as_millisecond(),
-                    )?;
-                    super::store::verify_writes(
-                        &tx,
-                        &edge,
-                        s,
-                        &controller.generation,
-                        &inv.read_id,
-                        &observed_s,
-                        inv.started_at,
-                    )?;
-                    ack.stored = true;
-                }
-            }
-            super::store::prune_reads(&tx, &edge)?;
-            let key = format!("{READ_FAILED}:{edge}");
-            let error = match (&inv.error, inv.complete) {
-                (None, true) if !lost => None,
-                (None, true) => Some((
-                    CAPABILITY_LOST,
-                    "the read lacks client groups, device tags or adoption state that the last snapshot had; that snapshot stays in force".to_owned(),
-                )),
-                (e, _) => Some(e.as_ref().map_or(("incomplete", String::new()), |e| (e.code.as_str(), e.detail.clone()))),
+            let observed = if inv.clock_synced {
+                picket_api::time::clamp_to_now(inv.observed_at, now)
+            } else {
+                now
             };
-            match error {
-                None => {
-                    alerts.resolve_in(&tx, &key, Some(&json!({"by": "complete_read", "read_id": inv.read_id})), &mut ch)?;
-                }
-                Some((code, detail)) => {
-                    let spec = RaiseSpec::new(
-                        READ_FAILED,
-                        Severity::Warning,
-                        key.clone(),
-                        format!("Edge {edge}: the UniFi controller read failed ({code}); the last complete snapshot stays in force"),
-                        json!({"read_id": inv.read_id, "code": code, "detail": detail, "edge": edge}),
-                    )
-                    .edge(&edge);
-                    alerts.raise_in(&tx, &spec, &mut ch)?;
-                }
-            }
+            let started = if inv.clock_synced {
+                picket_api::time::clamp_to_now(inv.started_at, observed)
+            } else {
+                observed
+            };
+            let (started_s, observed_s, now_s) = (
+                crate::util::ts(&started),
+                crate::util::ts(&observed),
+                crate::util::ts(&now),
+            );
+            super::store::insert_read(&tx, &edge, &inv, &started_s, &observed_s, &now_s)?;
+            let mut ch = crate::alerts::Changes::default();
+            let ctx = IngestCtx {
+                alerts: &alerts,
+                controller: &controller,
+                edge: &edge,
+                edge_name: &edge_name,
+                observed,
+                observed_s: &observed_s,
+                now,
+            };
+            let (stored, lost) = store_complete_site(&tx, &ctx, &inv, &mut ch)?;
+            ack.stored = stored;
+            super::store::prune_reads(&tx, &edge)?;
+            record_read_alert(&tx, &ctx, &inv, lost, &mut ch)?;
             tx.commit()?;
             alerts.committed(&ch);
             Ok((ack, ch))
@@ -300,4 +302,113 @@ pub async fn store(state: &SharedState, edge: &str, inv: Inventory) -> Result<In
         .await?;
     state.alerts.announce(ch);
     Ok(ack)
+}
+
+struct IngestCtx<'a> {
+    alerts: &'a crate::alerts::Alerts,
+    controller: &'a super::Controller,
+    edge: &'a str,
+    edge_name: &'a str,
+    observed: jiff::Timestamp,
+    observed_s: &'a str,
+    now: jiff::Timestamp,
+}
+
+fn store_complete_site(
+    tx: &rusqlite::Transaction<'_>,
+    ctx: &IngestCtx<'_>,
+    inv: &Inventory,
+    ch: &mut crate::alerts::Changes,
+) -> Result<(bool, bool), CoreError> {
+    let Some(s) = inv.site.as_ref().filter(|_| inv.complete) else {
+        return Ok((false, false));
+    };
+    let ahead = ctx.now.as_second().saturating_add(super::MAX_SKEW_S);
+    let newer = super::store::snapshot_observed(tx, ctx.edge)?
+        .and_then(|o| crate::util::parse_ts(&o))
+        .is_none_or(|o| o < ctx.observed || o.as_second() > ahead);
+    let lost = newer
+        && super::store::site_capabilities(tx, ctx.edge)?
+            .is_some_and(|had| lost_capability(&had, &inv.capabilities));
+    if !newer || lost {
+        return Ok((false, lost));
+    }
+    // A read that found no client groups on the controller says nothing of them.
+    if inv.capabilities.groups {
+        super::orphans::follow(tx, ctx.alerts, ctx.controller, s, ch)?;
+    }
+    super::store::put_site(
+        tx,
+        ctx.edge,
+        s,
+        &inv.read_id,
+        ctx.observed_s,
+        ctx.controller.max_age_s,
+    )?;
+    super::topology::store_membership(
+        tx,
+        &ctx.controller.generation,
+        s,
+        &inv.read_id,
+        ctx.observed.as_millisecond(),
+    )?;
+    // Never verify controller writes from an unsynced read: its timestamps are not
+    // in the same clock domain as the edge's `WriteResult.at`.
+    if inv.clock_synced {
+        super::store::verify_writes(
+            tx,
+            ctx.edge,
+            s,
+            &ctx.controller.generation,
+            &inv.read_id,
+            ctx.observed_s,
+            inv.started_at,
+        )?;
+    }
+    Ok((true, false))
+}
+
+fn record_read_alert(
+    tx: &rusqlite::Transaction<'_>,
+    ctx: &IngestCtx<'_>,
+    inv: &Inventory,
+    lost: bool,
+    ch: &mut crate::alerts::Changes,
+) -> Result<(), CoreError> {
+    let key = format!("{READ_FAILED}:{}", ctx.edge);
+    let error = match (&inv.error, inv.complete) {
+        (None, true) if !lost => None,
+        (None, true) => Some((
+            CAPABILITY_LOST,
+            "the read lacks client groups, device tags or adoption state that the last snapshot had; that snapshot stays in force".to_owned(),
+        )),
+        (e, _) => Some(e.as_ref().map_or(("incomplete", String::new()), |e| {
+            (e.code.as_str(), e.detail.clone())
+        })),
+    };
+    match error {
+        None => {
+            ctx.alerts.resolve_in(
+                tx,
+                &key,
+                Some(&json!({"by": "complete_read", "read_id": inv.read_id})),
+                ch,
+            )?;
+        }
+        Some((code, detail)) => {
+            let spec = RaiseSpec::new(
+                READ_FAILED,
+                Severity::Warning,
+                key,
+                format!(
+                    "Edge {}: the UniFi controller read failed ({code}); the last complete snapshot stays in force",
+                    ctx.edge_name
+                ),
+                json!({"read_id": inv.read_id, "code": code, "detail": detail, "edge": ctx.edge}),
+            )
+            .edge(ctx.edge);
+            ctx.alerts.raise_in(tx, &spec, ch)?;
+        }
+    }
+    Ok(())
 }

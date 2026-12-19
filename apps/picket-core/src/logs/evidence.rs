@@ -36,8 +36,8 @@
 //!   copied, counts go on (new clients and names into "other"), and `alert_evidence_full` is
 //!   raised (warning past 80 %, critical when full), resolved below 80 %.
 //!
-//! [`raise_security_with_rule_in`] (or [`raise_security_in`] then [`start`]) is the entry point
-//! for any module that raises a security alert.
+//! [`raise_security_with_rule_in`] is the entry point for any module that raises a security
+//! alert.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -721,7 +721,7 @@ pub fn raise_security_with_rule_in(
 }
 
 /// Starts evidence capture for alert `alert_id` (a security alert just raised, new or reopened
-/// with no rule yet, by a caller that used [`raise_security_in`]): stores the rule with its
+/// with no rule yet): stores the rule with its
 /// backfill, then wakes the backfill worker (or, when none runs, backfills here). Idempotent;
 /// a rule stored earlier only has its backfill resumed.
 pub async fn start(state: &AppState, alert_id: i64, rule: EvidenceRule) -> anyhow::Result<()> {
@@ -1235,27 +1235,6 @@ pub async fn check_budget(state: &AppState, alerts: &Alerts) -> anyhow::Result<u
             .await?;
     }
     Ok(used)
-}
-
-/// Raises `spec` in `tx` and, for a security alert without an evidence rule yet, returns its id
-/// so its evidence capture starts ([`start`]) after the commit. Prefer
-/// [`raise_security_with_rule_in`], which stores the rule in the same transaction.
-pub fn raise_security_in(
-    alerts: &Alerts,
-    tx: &Transaction<'_>,
-    spec: &RaiseSpec,
-    ch: &mut Changes,
-) -> rusqlite::Result<Option<i64>> {
-    let had_rule: bool = tx
-        .query_row(
-            "SELECT 1 FROM alert_evidence_rules r JOIN alerts a ON a.id = r.alert_id WHERE a.dedupe_key = ?1",
-            [&spec.dedupe_key],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some();
-    let a = alerts.raise_in(tx, spec, ch)?;
-    Ok(a.filter(|_| !had_rule).map(|a| a.id))
 }
 
 /// The handle the rest of core uses (cheap clone).

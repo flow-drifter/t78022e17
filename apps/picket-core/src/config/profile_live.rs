@@ -2,8 +2,8 @@
 //! ([`super::net_live`]), a profile stores its intent and core resolves it on every read from
 //! this release's code defaults and the profile's overrides. There are no profile presets.
 //!
-//! - **Managed** fields never inherit: identity (`id`, `name`, `colour`, `system`) and relationships
-//!   (`allow`, `block`, `upstream_group`, `forward_zones`,
+//! - **Managed** fields never inherit: identity (`id`, `name`, `dns_name`, `colour`, `system`)
+//!   and relationships (`allow`, `block`, `upstream_group`, `forward_zones`,
 //!   `lookup_providers`, `trial_bundles`).
 //! - **Code defaults**: `ProfileDef`'s defaults for every other field: `ttl`, `block_response`,
 //!   `response_checks`, `firewall`, `query_log`, `temporary_allows`, `before_answer_budget_ms`,
@@ -27,6 +27,7 @@ use super::model::ProfileDef;
 pub const MANAGED: &[&str] = &[
     "id",
     "name",
+    "dns_name",
     "colour",
     "system",
     "allow",
@@ -135,13 +136,6 @@ pub fn stored_of(p: &ProfileDef) -> Value {
     split(&serde_json::to_value(p).unwrap_or_else(|_| json!({}))).1
 }
 
-/// The intent a row with none adopts (decision record 0220, "Adoption of earlier data"): every
-/// inheritable field its stored body holds, as the row holds it, so a value the definition
-/// doesn't write out (a blocked reply's absent address) is taken as the row has it.
-pub fn adopted(body: &Value) -> Value {
-    split(body).1
-}
-
 /// The profile resolved from its intent with this release's defaults.
 pub fn resolve_definition(p: &ProfileDef) -> Result<ProfileDef, String> {
     if p.stored.as_ref().is_some_and(|s| !s.is_object()) {
@@ -248,6 +242,7 @@ mod tests {
         let mut m = Map::new();
         m.insert("id".into(), json!(id));
         m.insert("name".into(), json!(id));
+        m.insert("dns_name".into(), json!(id));
         m.insert("block".into(), json!(["b"]));
         m
     }
@@ -288,6 +283,17 @@ mod tests {
         let mut green = own;
         green.insert("colour".into(), json!("green"));
         assert!(resolve(&green, &stored).is_err());
+    }
+
+    #[test]
+    fn a_dns_name_is_managed_and_never_inherited() {
+        let (own, stored) =
+            split(&json!({"id": "kids", "name": "Kids", "dns_name": "children", "query_log": "none"}));
+        assert_eq!(stored, json!({"query_log": "none"}));
+        let (p, r) = resolve(&own, &stored).unwrap();
+        assert_eq!(p.edge.dns_name, "children");
+        assert!(!r.provenance.contains_key("dns_name"));
+        assert!(defaults().get("dns_name").is_none());
     }
 
     #[test]

@@ -98,8 +98,13 @@ try {
     await row("Home gateway");
     await tab("Activity");
     if (clients) await click("Client requests");
-    const total = Number(await at(".inspector .figures strong").first().innerText());
+    const total = Number(await at(".inspector .chart-total span").first().innerText());
     assert.ok(total > 0);
+    const active = at('.panel-figures [aria-pressed="true"]');
+    await at(".panel-figures .red").click();
+    assert.equal(await active.count(), 1);
+    await at(".panel-figures .red").click();
+    assert.equal(await active.count(), 5);
     await followLink("View queries");
     assert.ok((await at(".workspace").innerText()).includes(total + " queries"));
     const names = await at(".workspace tbody td:nth-child(3)").allInnerTexts();
@@ -177,7 +182,7 @@ try {
   await row("Home gateway");
   await tab("Settings");
   await field("Name").fill("Rejected gateway");
-  await choose("DNS profile", "Kids");
+  await choose("Default profile", "Kids");
   await at(".edge-group summary").filter({ hasText: "General" }).click();
   await field("Edge name").fill("Office");
   await blockedDelete("Delete edge");
@@ -189,7 +194,7 @@ try {
   await click("Apply Changes");
   await row("Home gateway");
   assert.equal(await field("Name").inputValue(), "Home gateway");
-  assert.match(await field("DNS profile").innerText(), /Default/);
+  assert.match(await field("Default profile").innerText(), /Default/);
   await click("Close details");
   console.log("Rejected combined gateway save and dirty edge deletion passed");
 
@@ -389,7 +394,7 @@ try {
   await click("Close details");
   await nav("overview");
   console.log("Cache flush, safe double click, feed filters, IDS and MISP transfers and Follow passed");
-  const blocked = at(".decision-figures button").filter({ hasText: "Blocked" });
+  const blocked = at(".dashboard-figures button").filter({ hasText: "Blocked" });
   const count = Number(await blocked.locator("strong").innerText());
   await blocked.click();
   await followLink("Query log");
@@ -432,6 +437,7 @@ try {
   assert.equal(await at('.decisions button[aria-pressed="true"]').count(), 2);
   await click("Close details");
   await at(".decisions button").first().click();
+  await at(".decisions button").nth(1).click();
   console.log("Query history and keyboard focus passed");
 
   const chart = at(".activity.large .bars, .volume .bars").first();
@@ -498,6 +504,7 @@ try {
   assert.equal(saved.evidence.items.length, saved.evidence.total);
   assert.ok(saved.evidence.total > 1);
   assert.equal(saved.evidence.items[0].qname, "malware-c2.example.org");
+  assert.deepEqual(saved.evidence.items[0].returnedRecords, ["malware-c2.example.org. 60 IN A 0.0.0.0"]);
   assert.equal(saved.evidence.items[0].match.rule, "||malware-c2.example.org^");
   assert.equal(saved.evidence.items[0].match.feedName, "HaGeZi Threat Intelligence");
   await followLink("View query");

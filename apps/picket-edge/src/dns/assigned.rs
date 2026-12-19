@@ -173,25 +173,31 @@ pub fn peer_ingress(peer: &SocketAddr) -> Option<u32> {
     }
 }
 
-/// The link the route back to `ip` leaves by: the connected subnet of `t` holding it most
-/// specifically. `Err` when two links hold it equally.
-pub(crate) fn route_link(t: &Table, ip: IpAddr) -> Result<Option<u32>, ()> {
-    let mut best: Option<(u8, u32)> = None;
+/// The value of `nets` whose subnet holds `ip` most specifically: `Ok(None)` for none, `Err(())`
+/// when two different values hold it equally.
+fn longest_prefix<T: Copy + Eq>(nets: &[(IpNet, T)], ip: IpAddr) -> Result<Option<T>, ()> {
+    let mut best: Option<(u8, T)> = None;
     let mut tied = false;
-    for (n, l) in &t.nets {
+    for &(n, v) in nets {
         if !n.contains(&ip) {
             continue;
         }
         match best {
             Some((len, _)) if n.prefix_len() < len => {}
-            Some((len, bl)) if n.prefix_len() == len => tied |= bl != *l,
+            Some((len, bv)) if n.prefix_len() == len => tied |= bv != v,
             _ => {
-                best = Some((n.prefix_len(), *l));
+                best = Some((n.prefix_len(), v));
                 tied = false;
             }
         }
     }
-    if tied { Err(()) } else { Ok(best.map(|(_, l)| l)) }
+    if tied { Err(()) } else { Ok(best.map(|(_, v)| v)) }
+}
+
+/// The link the route back to `ip` leaves by: the connected subnet of `t` holding it most
+/// specifically. `Err` when two links hold it equally.
+pub(crate) fn route_link(t: &Table, ip: IpAddr) -> Result<Option<u32>, ()> {
+    longest_prefix(&t.nets, ip)
 }
 
 /// The source of a query from `ip`, arrived on `ingress` when the transport knows it, under the
@@ -246,27 +252,6 @@ fn is_link_local(ip: IpAddr) -> bool {
     }
 }
 
-/// The network of `nets` whose subnet holds `ip` most specifically: `Ok(None)` for none, `Err`
-/// when two networks' subnets hold it equally.
-fn best(nets: &[(IpNet, u16)], ip: IpAddr) -> Result<Option<u16>, ()> {
-    let mut found: Option<(u8, u16)> = None;
-    let mut tied = false;
-    for (n, i) in nets {
-        if !n.contains(&ip) {
-            continue;
-        }
-        match found {
-            Some((len, _)) if n.prefix_len() < len => {}
-            Some((len, f)) if n.prefix_len() == len => tied |= f != *i,
-            _ => {
-                found = Some((n.prefix_len(), *i));
-                tied = false;
-            }
-        }
-    }
-    if tied { Err(()) } else { Ok(found.map(|(_, i)| i)) }
-}
-
 /// The one network of `nets` holding `ip`; `None` for none or several.
 fn only(nets: &[(IpNet, u16)], ip: IpAddr) -> Option<u16> {
     let mut found = None;
@@ -287,7 +272,7 @@ fn network(c: &Compiled, s: &Source) -> Result<u16, Refusal> {
     if let Some(l) = s.link
         && let Some(nets) = c.links.get(&l).filter(|v| !v.is_empty())
     {
-        match best(nets, s.ip) {
+        match longest_prefix(nets, s.ip) {
             Ok(Some(i)) => return Ok(i),
             Err(()) => return Err(Refusal::UnknownNetwork),
             Ok(None) => {}
@@ -505,6 +490,51 @@ pub fn resolve_arrived(
     named: Option<&str>,
     origin: Option<Verdict>,
 ) -> Resolved {
+    resolve_arrived_with_slot(edge, None, rt, config, ip, ingress, named, origin)
+}
+
+/// Like [`resolve_arrived`], reading the assignment from `active`'s config-local slot so a
+/// query or policy check captured against `active` cannot observe a newer config's assignment.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors resolve_arrived with the captured ActiveState for snapshot-consistent assignment lookup"
+)]
+pub fn resolve_arrived_in(
+    edge: &Edge,
+    active: &crate::edge::ActiveState,
+    rt: &DnsRuntime,
+    config: Option<&str>,
+    ip: IpAddr,
+    ingress: Option<u32>,
+    named: Option<&str>,
+    origin: Option<Verdict>,
+) -> Resolved {
+    resolve_arrived_with_slot(
+        edge,
+        active.assignment.as_deref(),
+        rt,
+        config,
+        ip,
+        ingress,
+        named,
+        origin,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared implementation for resolve_arrived and resolve_arrived_in"
+)]
+fn resolve_arrived_with_slot(
+    edge: &Edge,
+    slot: Option<&crate::assignment::Slot>,
+    rt: &DnsRuntime,
+    config: Option<&str>,
+    ip: IpAddr,
+    ingress: Option<u32>,
+    named: Option<&str>,
+    origin: Option<Verdict>,
+) -> Resolved {
     let snap = edge.dns.interfaces.snapshot();
     let (mut s, device, key) = identity_in(edge, &snap, ip, ingress);
     if s.local {
@@ -525,7 +555,8 @@ pub fn resolve_arrived(
         network: None,
     };
     let generation = rt.config.unifi.generation();
-    let held = match edge.assignment.checked(
+    let held = match edge.assignment.checked_in(
+        slot,
         generation,
         config,
         edge.clock.synced(),
@@ -555,7 +586,8 @@ pub fn resolve_arrived(
     };
     let c = edge.dns.assigned.get(&held.assignment, table);
     let a = &held.assignment;
-    let sel = select(&c, a, &s, named);
+    let resolved = named.map(|label| rt.profile_by_dns_name(label).unwrap_or(""));
+    let sel = select(&c, a, &s, resolved);
     out.network = sel.network;
     // Only a proven local sender can use the gateway's stable identity.
     if s.local
@@ -700,10 +732,24 @@ pub fn ordinary_profile(
     link: Option<u32>,
     mac: Mac,
 ) -> Option<Arc<str>> {
-    let r = resolve_arrived(
+    let active = edge.active();
+    ordinary_profile_in(edge, &active, rt, ip, link, mac)
+}
+
+/// Snapshot-consistent [`ordinary_profile`] evaluated against `active`'s config and assignment slot.
+pub fn ordinary_profile_in(
+    edge: &Edge,
+    active: &crate::edge::ActiveState,
+    rt: &DnsRuntime,
+    ip: IpAddr,
+    link: Option<u32>,
+    mac: Mac,
+) -> Option<Arc<str>> {
+    let r = resolve_arrived_in(
         edge,
+        active,
         rt,
-        edge.active().config_version.as_deref(),
+        active.config_version.as_deref(),
         ip,
         link,
         None,
@@ -729,11 +775,26 @@ pub fn authorised(
     mac: Mac,
     profile: &str,
 ) -> bool {
+    let active = edge.active();
+    authorised_in(edge, &active, rt, ip, link, mac, profile)
+}
+
+/// Snapshot-consistent [`authorised`] evaluated against `active`'s config and assignment slot.
+pub fn authorised_in(
+    edge: &Edge,
+    active: &crate::edge::ActiveState,
+    rt: &DnsRuntime,
+    ip: IpAddr,
+    link: Option<u32>,
+    mac: Mac,
+    profile: &str,
+) -> bool {
     let ok = |named| {
-        let r = resolve_arrived(
+        let r = resolve_arrived_in(
             edge,
+            active,
             rt,
-            edge.active().config_version.as_deref(),
+            active.config_version.as_deref(),
             ip,
             link,
             named,
@@ -741,7 +802,8 @@ pub fn authorised(
         );
         r.device.mac == Some(mac) && matches!(&r.choice, Choice::Profile(p) if &**p == profile)
     };
-    ok(None) || ok(Some(profile))
+    let dns_name = rt.profile(profile).map(|p| p.dns_name.as_ref());
+    ok(None) || dns_name.is_some_and(|n| ok(Some(n)))
 }
 
 /// `aa:bb:cc:dd:ee:ff` on the stack, for `$client` (nothing allocated on the query path).

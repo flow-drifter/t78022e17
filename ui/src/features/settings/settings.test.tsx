@@ -633,7 +633,7 @@ describe("the tabs", () => {
     renderApp("/settings/dnssec");
     await user.click(await screen.findByLabelText("Cross-check", undefined, T));
     // The captured profiles forward through cloudflare: its own upstreams can't check its answers.
-    await pickGroup(user, "Upstream group that answers the cross-check", /^Cloudflare/);
+    await pickGroup(user, "Upstream group that answers the cross-check", /^Cloudflare cloudflare\b/);
     const refused = await screen.findByText("Core refuses this group for the cross-check", undefined, T);
     expect(refused.closest("[data-slot=attention]")).toHaveTextContent("Cloudflare DoH 1.1.1.1 also forwards your devices' queries (group cloudflare)");
   });

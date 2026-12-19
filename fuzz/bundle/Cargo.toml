@@ -4,9 +4,7 @@
 # overrides.bin (an activation layer's allow items),
 # deltas (domain, IP, verdict set), verdict records, whole bundles with one blob mutated, and the
 # compiled matcher against picket-rules' reference matcher on arbitrary names.
-# Its own workspace; the main workspace doesn't build it.
-#
-#   cargo +nightly fuzz run --fuzz-dir bundle heads     (from fuzz/)
+# Its own workspace; the main workspace doesn't build it. Run via `scripts/fuzz.sh`.
 [package]
 name = "picket-bundle-fuzz"
 version = "0.0.0"

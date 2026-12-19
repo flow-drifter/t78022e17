@@ -79,6 +79,7 @@ fn bounded_apply_decode_and_semantic_parity() {
             port: 5335,
             ipv6: true,
         }],
+        unifi_dot_managed: false,
     };
     for mode in [FwMode::Enforce, FwMode::Monitor, FwMode::Off] {
         request.interfaces[0].mode = mode;

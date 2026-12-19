@@ -194,6 +194,7 @@ fn kernel_inner() {
             },
         ],
         redirect: vec![],
+        unifi_dot_managed: false,
     };
     let r = e.apply(&req_lo_eth9).unwrap();
     assert!(r.rules_ok, "{r:?}");
@@ -761,6 +762,7 @@ fn kernel_grants() {
             },
         ],
         redirect: vec![],
+        unifi_dot_managed: false,
     };
     let r = e.apply(&both).unwrap();
     assert!(r.rules_ok, "{r:?}");
@@ -992,6 +994,7 @@ fn unifi_layouts() {
             },
         ],
         redirect: vec![],
+        unifi_dot_managed: false,
     };
     let r = e.apply(&lan).unwrap();
     assert!(r.rules_ok, "{r:?}");

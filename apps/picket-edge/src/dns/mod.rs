@@ -88,6 +88,9 @@ pub struct FwRequest<'a> {
     /// The answer's addresses (A, AAAA, HTTPS/SVCB hints; a rewrite's addresses), each with its
     /// own `client_ttl`.
     pub addrs: &'a [FwAddr],
+    /// Optional cap (in seconds) on the firewall entry timeout, set when the answer depended on a
+    /// temporary allow so `grace_s` does not extend access past the allow's remaining lifetime.
+    pub ttl_cap: Option<u32>,
 }
 
 /// The firewall's verdict on an answer.

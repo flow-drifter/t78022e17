@@ -3,11 +3,11 @@ import { escapeControl } from "../src/lib/text";
 import { CheckResults } from "./checks";
 import { useState } from "react";
 import { CloudDownload, Network, Download, ArrowUpRight, Check, ShieldBan, RotateCcw, Layers, Shield, Globe, Files, Search } from "lucide-react";
-import { ActionHint, Action, HeldActions, QuickActions, UnavailableAction } from "./actions";
+import { ActionHint, Action, PanelAction, HeldActions, QuickActions, UnavailableAction } from "./actions";
 import { Pagination } from "./table";
 import { saveFile } from "./recovery";
 import { CheckLists, CurrentLists } from "./query";
-import { matchesUpdate, fmt, type Data } from "./model";
+import { assignmentAtQuery, matchesUpdate, fmt, type Data } from "./model";
 import {
   FeedLink,
   Panels,
@@ -182,6 +182,7 @@ function RecordedEvidence({ alert, ctx, evidence }: AlertProps & { evidence: Evi
               ["Client", record.clientName ?? record.source_addr],
               ...(record.clientName ? [["Source IP", record.source_addr] as const] : []),
               ["Profile", record.profileName ?? record.profile],
+              ["Assignment", assignmentAtQuery(record)],
               ["Response", record.rcode],
               ["Answer", record.answers.map(ctx.data.display).join(", ") || "—"],
               ...(match ? [
@@ -230,6 +231,8 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
     qname?: string;
     profile?: string;
     device?: string;
+    lookup?: string;
+    retryAt?: number;
     record?: string;
     network?: string;
     unprotected_from?: string;
@@ -244,6 +247,7 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
     skipped?: string[];
     unrecorded_answers?: number;
   };
+  const crosscheck = a.kind === "crosscheck_paused";
   const repaired = a.kind === "dns_redirect_repaired";
   const network = repaired ? data.networks.find((n) => n.edge === a.edge && n.id === d.network) : undefined;
   const edge = data.edges.find((e) => e.id === a.edge);
@@ -287,7 +291,9 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
   const recorded = query && d.record && data.queries.find((q) => q.id === d.record);
   const provider = open && a.kind === "feed_added" && data.providers.find((p) => p.id === a.feed_provider);
   const failedProvider = a.kind === "feed_provider_down" && data.providers.find((p) => p.id === a.feed_provider);
+  const lookup = data.lookups.find((p) => p.id === d.lookup);
   const links = [
+    lookup && "Related lookup provider",
     failedProvider ? "Related feed provider" : undefined,
     a.edge && "Affected device",
     network && "Affected network",
@@ -332,6 +338,39 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
           </div>
         </div>
       </div>
+      {a.kind === "temporary_allow_refused" && (
+        <Section title="Temporary allow refused">
+          <p>{data.display(d.name ?? "")} · {escapeControl(d.reason ?? "")}</p>
+          <p>Check the device’s current network before requesting access again.</p>
+        </Section>
+      )}
+      {crosscheck && (
+        <Section title="Provider conflict" action={
+          <a className="text-link" {...go.link("settings", "crosscheck")}>Settings <ArrowUpRight /></a>
+        }>
+          <p>{escapeControl(d.reason ?? "")} Device DNS continued to work.</p>
+          <p>{open ? "Choose a separate provider for independent checks or finish changing device DNS. Checks resume automatically."
+            : d.status === "disabled" ? "Independent checks were turned off." : "The providers are separate again. Independent checks resumed automatically."}</p>
+        </Section>
+      )}
+      {a.kind === "lookup_paused" && (
+        <Section title="Lookups paused">
+          <p>Core paused background checks after repeated refusals. Cached verdicts remained available.</p>
+          {d.retryAt && <p>Scheduled retry · {timestamp(d.retryAt)}</p>}
+        </Section>
+      )}
+      {a.kind === "safety_check_incomplete" && (
+        <Section title="Check skipped">
+          <p>{escapeControl(d.reason ?? "")} No results were recorded for this comparison. DNS filtering continues.</p>
+          {open && <p>Review the feed and reduce the size of the reference bundle before the next check.</p>}
+        </Section>
+      )}
+      {a.kind === "network_cleanup_failed" && (
+        <Section title="Network cleanup">
+          <p>{escapeControl(d.reason ?? "")}</p>
+          {open && <p>Check the gateway’s UniFi write permissions. Picket will retry automatically.</p>}
+        </Section>
+      )}
       {a.kind === "edge_activation_failed" && (
         <Section title="Application failure">
           <p>{escapeControl(d.reason ?? "")}</p>
@@ -419,7 +458,7 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
           </Section>
         )
       )}
-      {(!repaired || a.type === "security") && <QuickActions>
+      {!crosscheck && (!repaired || a.type === "security") && <QuickActions>
         {provider && (
           <ActionHint hint={"Open " + provider.name + " files to create feeds, assign them to a bundle or ignore them."}>
             <a className="action secondary" {...go.link("providers", provider.id, "", "Files")}>
@@ -436,11 +475,11 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
         )}
         {held && <HeldActions feed={feed} ctx={ctx} />}
         {open && suggestion && !saved && (
-          <Action
+          <PanelAction
             label="Add to manual block feed"
             hint="Review a rule to block the domain and its subdomains for every profile using the manual block feed."
             icon={<ShieldBan />}
-            title="Add blocking rule?"
+            title="New block rule"
             submit="Add rule"
             apply={() => {
               demo.addRule(suggestion.feed, suggestion.line);
@@ -452,7 +491,7 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
               This covers the domain and its subdomains for all profiles using this feed. Resolve the alert separately after
               review.
             </p>
-          </Action>
+          </PanelAction>
         )}
         {resolution}
       </QuickActions>}
@@ -461,6 +500,7 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
       ) : (
         links.length > 0 && (
           <Section title={links.length === 1 ? links[0] : "Related items"}>
+            {lookup && <LinkRow {...related} page="lookups" id={lookup.id} label={lookup.name} icon={<Globe />} />}
             {failedProvider && (
               <LinkRow {...related} page="providers" id={failedProvider.id} label={failedProvider.name} icon={<CloudDownload />} />
             )}
@@ -488,12 +528,12 @@ function AlertOverview({ alert: a, ctx }: AlertProps) {
           </Section>
         )
       )}
-      <div className="delete-row">
+      {!(crosscheck && open) && <div className="delete-row">
         <Action danger label="Delete" title="Delete this alert?" submit="Delete alert" apply={() => change("delete")}>
           <p>{a.name}</p>
           <p>Its history and evidence will be removed. The cause can still trigger another alert.</p>
         </Action>
-      </div>
+      </div>}
     </>
   );
 }

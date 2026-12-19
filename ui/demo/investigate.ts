@@ -13,7 +13,7 @@ import { required } from "./required";
 import type { Alert, LogRecord } from "../src/api/types";
 import { attention } from "./attention";
 import { captureQueries, deviceIdOf, deviceMacOf, mac } from "./unifi";
-import { capturedStatus, recordManualRun, BUILD_MS, EMMA, KIDS, LISTED, areaOfKind, compareKeyDesc, hex, iso, logCursorKey, observeDemoLogs, pageByKey, startBuild, type DemoBundle, type DemoState } from "./seed";
+import { capturedStatus, recordManualRun, EMMA, KIDS, LISTED, areaOfKind, compareKeyDesc, feedRuns, hex, includesDns, iso, logCursorKey, observeDemoLogs, pageByKey, startBuild, type DemoBundle, type DemoState } from "./seed";
 import { getEvidencePerAlert, onEvidenceCapChange } from "./system";
 import { lookupsOf } from "./trace";
 
@@ -753,16 +753,6 @@ function evidence(inv: Investigate, s: DemoState, a: Alert, q: URLSearchParams) 
   };
 }
 
-/** The run of each feed a bundle's build holds: a rule added to a list is in the bundle once it is built again. */
-function feedRuns(s: DemoState, b: DemoBundle, built: boolean) {
-  const feeds = built ? Object.keys(b.built) : (b.def.feeds ?? []).map((f) => f.feed ?? "");
-  return Object.fromEntries(feeds.map((id) => {
-    const latest = s.manualRuns.get(id)?.find((run) => !built || Date.parse(run.confirmed_at ?? "") + BUILD_MS <= b.builtAt);
-    const baseline = capturedStatus(s, id)?.latest_run?.id ?? (s.feeds.find((f) => f.id === id)?.provider ? 3 : 0);
-    return [id, latest?.id ?? baseline];
-  }));
-}
-
 /** What a block bundle answers when the rule decides. */
 function blockOutcome(r: Rule): unknown {
   if (r.does === "allow") return "exception";
@@ -772,7 +762,7 @@ function blockOutcome(r: Rule): unknown {
 /** `GET bundles/{id}/explain`: the bundle's rules as its lists stand now, each list by the bundle's kind. */
 function explain(s: DemoState, inv: Investigate, b: DemoBundle, q: URLSearchParams) {
   const name = (q.get("name") ?? "").toLowerCase().replace(/\.$/, "");
-  const feeds = new Set((b.def.feeds ?? []).map((f) => f.feed ?? ""));
+  const feeds = new Set((b.def.feeds ?? []).filter(includesDns).map((f) => f.feed ?? ""));
   const hits = inv.rules.filter((r) => feeds.has(r.feed) && under(name, r.name));
   const action = b.def.purpose ?? "block";
   let outcome: unknown = "none";
@@ -793,24 +783,36 @@ function explain(s: DemoState, inv: Investigate, b: DemoBundle, q: URLSearchPara
     name,
     outcome,
     step: winner ? (winner.does === "rewrite" ? "rewrite" : "network") : null,
-    feed_runs: feedRuns(s, b, false),
+    feed_runs: feedRuns(s, b),
     matches: hits.map((r) => ({ feed: r.feed, rule: r.text, line: r.line, role: r === winner ? "decisive" : "overridden", format: "adblock", rule_type: "dns", value: name })),
   };
 }
 
-/** `POST feeds/{id}/file/lines`: the list gains the lines as one new run, and every bundle holding it is built again. */
+/**
+ * `POST feeds/{id}/file/lines`: the list gains the lines as one new run, and every bundle holding
+ * it is built again. The whole batch is checked first, so a refused one changes nothing.
+ */
 function appendLines(s: DemoState, inv: Investigate, feed: string, body: unknown, now: number): Answer {
   const f = s.feeds.find((x) => x.id === feed);
   if (!f) return refuse(404, "not_found", "no such feed");
   if (f.provider) return refuse(409, "conflict", "only a manual list can be edited");
-  const lines = Array.isArray((body as { lines?: unknown } | undefined)?.lines) ? ((body as { lines: unknown[] }).lines.filter((l) => typeof l === "string") as string[]) : [];
+  const lines: unknown[] = Array.isArray((body as { lines?: unknown } | undefined)?.lines) ? (body as { lines: unknown[] }).lines : [];
+  const parsed: { text: string; m: RegExpExecArray }[] = [];
+  for (const line of lines) {
+    // A line is a string without a line break, as core takes it.
+    const text = typeof line === "string" && !/[\r\n]/.test(line) ? line.trim() : "";
+    const m = /^(@@)?\|\|([a-z0-9_.-]+)\^$/i.exec(text);
+    if (!m) return refuse(422, "invalid", `the demo adds only rules of the form ||name^ or @@||name^, not ${JSON.stringify(line)}`);
+    parsed.push({ text, m });
+  }
+  const mine = inv.rules.filter((r) => r.feed === feed);
+  const texts = new Set(mine.map((r) => r.text));
+  let last = mine.reduce((n, r) => Math.max(n, r.line), 0);
   let added = 0;
-  for (const text of lines) {
-    const m = /^(@@)?\|\|([a-z0-9_.-]+)\^$/i.exec(text.trim());
-    if (!m?.[2]) return refuse(422, "invalid", `the demo adds only rules of the form ||name^ or @@||name^, not ${text}`);
-    if (inv.rules.some((r) => r.feed === feed && r.text === text.trim())) continue;
-    const last = Math.max(0, ...inv.rules.filter((r) => r.feed === feed).map((r) => r.line));
-    inv.rules.push({ feed, text: text.trim(), line: last + 1, name: m[2].toLowerCase(), does: m[1] ? "allow" : "block" });
+  for (const { text, m } of parsed) {
+    if (texts.has(text)) continue;
+    texts.add(text);
+    inv.rules.push({ feed, text, line: ++last, name: required(m[2], "domain").toLowerCase(), does: m[1] ? "allow" : "block" });
     added++;
   }
   if (added) {
@@ -926,21 +928,9 @@ export function withInvestigate(inner: Inner): Inner {
       return ok(pageByKey(inv.results.filter((r) => !outcome || r.outcome === outcome), q, (r) => padId(r.id)));
     }
 
-    if (seg[0] === "bundles" && seg.length === 3 && method === "GET") {
+    if (seg[0] === "bundles" && seg.length === 3 && method === "GET" && seg[2] === "explain") {
       const b = s.bundles.find((x) => x.def.id === seg[1]);
-      if (b && seg[2] === "explain") return ok(explain(s, inv, b, q));
-      if (b && seg[2] === "status") {
-        const a = pass();
-        return a.status === 200 ? ok({ ...(a.body as Rec), feed_runs: feedRuns(s, b, true) }) : a;
-      }
-    }
-    if (method === "GET" && path === "/bundle-status") {
-      const a = pass();
-      if (a.status !== 200 || !Array.isArray(a.body)) return a;
-      return ok((a.body as Rec[]).map((st) => {
-        const b = s.bundles.find((x) => x.def.id === st.bundle);
-        return b ? { ...st, feed_runs: feedRuns(s, b, true) } : st;
-      }));
+      if (b) return ok(explain(s, inv, b, q));
     }
     // The hold ends with the decision, and its alert with it.
     if (method === "POST" && seg[0] === "feeds" && seg[2] === "runs" && (seg[4] === "accept" || seg[4] === "discard")) {

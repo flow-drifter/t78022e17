@@ -1,17 +1,155 @@
 import { timestamp } from "./time";
 import { escapeControl } from "../src/lib/text";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Clock, Download, Funnel, FingerprintPattern, KeyRound, Search } from "lucide-react";
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Server, Clock, Download, Funnel, FingerprintPattern, KeyRound, Search } from "lucide-react";
+import { corePortDefaults, isDnsLabel } from "./model";
 import { CopyValue } from "./copy";
 import { PROCESSES, SEVERITIES, WINDOWS, WINDOW_SECONDS } from "../src/features/diagnostics/search";
 import { InlineEdit } from "./actions";
 import type { DetailProps } from "./inventory";
 import { saveFile } from "./recovery";
-import { alertTone, Choice, GatewayLabel, SettingInput, InheritedField, Pop, Toggle, editMark } from "./shared";
+import { alertTone, Choice, GatewayLabel, Note, SettingLabel, SettingInput, InheritedField, Pop, Toggle, editMark } from "./shared";
 import { capitalise, DataTable, FilterPanel, limit, toggle, type FilterGroup, type Selections } from "./table";
 
 type Context = Pick<DetailProps, "demo" | "data" | "changed" | "go">;
 const blank = { current: "", password: "", repeat: "" };
+
+export const corePorts = [
+  ["web", "Administration port", corePortDefaults.web, "The HTTPS port for the console and its API."],
+  ["downloads", "Downloads port", corePortDefaults.downloads, "Used by list subscriptions, browser downloads and LAN CA certificates. Update subscriptions if this changes."],
+  ["edge_api", "Gateway connection port", corePortDefaults.edge_api, "The port on Core that Picket edges connect to. Existing gateways must be pointed to the new port."],
+] as const;
+
+export const accessFields = ["HTTPS certificate", "Core hostnames", "Encrypted DNS hostname"] as const;
+
+function Access({ ctx }: { ctx: Context }) {
+  const { web, edge_dns } = ctx.data.settings.settings;
+  const saved = {
+    tls: web?.tls ?? "managed", names: web?.names?.join(", ") ?? "",
+    cert: web?.cert_file ?? "", key: web?.key_file ?? "",
+    dns: edge_dns?.name ?? "",
+  };
+  const [draft, set] = useState<Partial<typeof saved>>({});
+  const values = { ...saved, ...draft };
+  const files = values.tls === "file";
+  const zones = ctx.demo.ca.zones;
+  function host(raw: string) {
+    const name = raw.trim().toLowerCase().replace(/\.$/, "");
+    if (name.length > 253 || !name.split(".").every(isDnsLabel) || !zones.some((z) => name.endsWith("." + z)))
+      throw Error("Use a hostname under a permitted LAN CA zone (" + zones.join(", ") + ").");
+    return name;
+  }
+  function apply() {
+    const names = [...new Set(values.names.split(/[\s,]+/).filter(Boolean).map(host))];
+    const dns = values.dns.trim() ? host(values.dns) : "";
+    const hosts = names.length ? names : ["picket." + (zones[0] ?? "home.arpa")];
+    if (dns && (zones.includes(dns) || hosts.some((name) => name === dns || name.slice(name.indexOf(".") + 1) === dns)))
+      throw Error("Choose a separate DNS hostname whose wildcard certificate cannot cover Core.");
+    if (files && (!values.cert.trim() || !values.key.trim() || values.cert.trim() === values.key.trim()))
+      throw Error("Enter separate certificate and private key file paths on Core.");
+    const webPatch = {
+      ...(values.names !== saved.names && { names }),
+      ...(values.tls !== saved.tls && { tls: values.tls }),
+      ...((files || saved.tls === "file") && {
+        cert_file: files ? values.cert.trim() : null, key_file: files ? values.key.trim() : null,
+      }),
+    };
+    ctx.demo.saveSettings({
+      ...(Object.keys(webPatch).length && { web: webPatch }),
+      ...(values.dns !== saved.dns && { edge_dns: { name: dns } }),
+    }, ctx.data.safety);
+    set({});
+    ctx.changed("Changes saved");
+  }
+  function input(key: Exclude<keyof typeof saved, "tls">, label: string, help: string, placeholder: string) {
+    return <div className="field">
+      <SettingLabel label={label} help={help} />
+      <input aria-label={label} value={values[key]} placeholder={placeholder} spellCheck={false}
+        required={key === "cert" || key === "key"} {...editMark(values[key] !== saved[key])}
+        onChange={(e) => set({ ...draft, [key]: e.target.value })} />
+    </div>;
+  }
+  const dirty = (Object.keys(draft) as (keyof typeof saved)[]).some((k) =>
+    (files || (k !== "cert" && k !== "key")) && values[k] !== saved[k]);
+  return <section className="access-fields">
+    <h2><Server size={16} />HTTPS and DNS</h2>
+    <InlineEdit dirty={dirty} cancel={() => set({})} apply={apply}>
+      <div className="field">
+        <SettingLabel label={accessFields[0]} help="Core uses this certificate for administration, downloads and HTTPS metrics. Certificate changes take effect after restart." />
+        <Choice label={accessFields[0]} value={values.tls} options={[["managed", "Managed by LAN CA"], ["file", "Certificate files on Core"]]}
+          onChange={(tls) => set({ ...draft, tls: tls === "file" ? "file" : "managed" })} />
+      </div>
+      {files && <>
+        {input("cert", "Certificate file", "Path to the PEM certificate chain on Core.", "/etc/picket/cert.pem")}
+        {input("key", "Private key file", "Enter only the path. Never paste the private key.", "/etc/picket/key.pem")}
+        <p>The demo cannot check files on Core. Check both paths before restarting.</p>
+      </>}
+      {input("names", accessFields[1], "Separate names with commas. Use names under a permitted LAN CA zone. The first is used for the console and gateways.", new URL(ctx.data.adminUrl).hostname)}
+      {values.names !== saved.names && <Note severity="warning" title="Check access before saving">
+        Core will only accept requests for the configured names. Make sure the new address resolves and is covered by the certificate.
+      </Note>}
+      {input("dns", accessFields[2], "All gateways share this name under a permitted LAN CA zone. Leave blank to turn off DoH and DoT.", "Off")}
+      {saved.dns && !values.dns.trim() && <Note severity="warning" title="Encrypted DNS will turn off">
+        Devices using DoH or DoT and temporary access through the extension will stop working.
+      </Note>}
+    </InlineEdit>
+  </section>;
+}
+
+function CorePorts({ ctx }: { ctx: Context }) {
+  const { settings } = ctx.data.settings;
+  const [draft, setDraft] = useState<Record<string, string>>({});
+  const current = (key: typeof corePorts[number][0]) => String(settings[key]?.port);
+  const [openedAt] = useState(ctx.data.adminUrl);
+  const url = new URL(ctx.data.adminUrl);
+  const port = Number(draft.web ?? current("web"));
+  const valid = Number.isInteger(port) && port > 0 && port <= 65535
+    && port !== Number(draft.downloads ?? current("downloads"))
+    && port !== Number(draft.edge_api ?? current("edge_api"))
+    && !(settings.metrics?.enabled && port === settings.metrics.port);
+  if (valid) url.port = String(port);
+  return (
+    <section>
+      <h2><Server size={16} />Core ports</h2>
+      <p>Port changes take effect after Core restarts. This demo only updates the example URLs.</p>
+      <InlineEdit dirty={corePorts.some(([key]) => draft[key] !== undefined && draft[key] !== current(key))} cancel={() => setDraft({})} apply={() => {
+        const patch: Record<string, { port: number | null }> = {};
+        for (const [key, , base] of corePorts) {
+          const port = draft[key];
+          if (port !== undefined && port !== current(key)) patch[key] = { port: +port === base ? null : +port };
+        }
+        ctx.demo.saveSettings(patch, ctx.data.safety);
+        setDraft({});
+        ctx.changed("Changes saved");
+      }}>
+        {corePorts.map(([key, label, base, help]) => {
+          const value = draft[key] ?? current(key);
+          function update(next: string) {
+            setDraft({ ...draft, [key]: next });
+          }
+          return (
+            <Fragment key={key}>
+              <InheritedField inline label={label} help={help} baseline={String(base)}
+                reset={+value === base ? undefined : () => update(String(base))}>
+                <SettingInput aria-label={label} type="number" required min={1} max={65535}
+                  value={value} {...editMark(value !== current(key))} onChange={(e) => update(e.target.value)} />
+              </InheritedField>
+              {key === "web" && valid && url.origin !== openedAt && (
+                <Note title="New console address">
+                  After Core restarts, use this address to sign in.
+                  <div className="subscription">
+                    <CopyValue key={url.origin} label="Copy new console URL" value={url.origin} />
+                  </div>
+                </Note>
+              )}
+              {key === "edge_api" && value !== current(key) && <p>Update existing gateways to use this port when Core restarts.</p>}
+            </Fragment>
+          );
+        })}
+      </InlineEdit>
+    </section>
+  );
+}
 
 export function Administration({ ctx }: { ctx: Context }) {
   const { data, demo, changed } = ctx;
@@ -109,6 +247,8 @@ export function Administration({ ctx }: { ctx: Context }) {
           ))}
         </InlineEdit>
       </section>
+      <Access ctx={ctx} />
+      <CorePorts ctx={ctx} />
       <section>
         <h2>
           <FingerprintPattern size={16} />
@@ -146,6 +286,12 @@ const logTone = {
   trace: "muted",
 };
 
+const gapReasons = {
+  dropped: "Older entries are no longer available.",
+  restarted: "Entries from before the restart are no longer available.",
+  removed: "Older entries have expired under the retention policy.",
+};
+
 export function Diagnostics({ ctx, source = "core", search }: { ctx: Context; source?: string; search: string }) {
   const { demo, data, go } = ctx;
   const edge = data.edges.find((e) => e.id === source);
@@ -162,19 +308,24 @@ export function Diagnostics({ ctx, source = "core", search }: { ctx: Context; so
     return () => window.clearInterval(timer);
   }, [follow]);
   const offline = source !== "core" && !edge?.online;
-  const records = useMemo(() => {
-    if (offline) return [];
+  const { records, gaps } = useMemo(() => {
+    if (offline) return { records: [], gaps: [] };
     const since = now - WINDOW_SECONDS[range as keyof typeof WINDOW_SECONDS] * 1000;
     // Core supplies a module per line. Each gateway process has its own log.
-    if (source === "core") return demo.logs(source, "edge", since);
-    return PROCESSES.flatMap((process) =>
-      demo.logs(source, process, since).map((line) => ({
-        ...line,
-        id: process + "/" + line.id,
-        target: capitalise(process),
-      })),
-    ).sort((a, b) => b.at.localeCompare(a.at));
+    const logs = (source === "core" ? ["edge"] : PROCESSES).map((process) => {
+      const { records, gaps } = demo.logs(source, process, since);
+      const component = source === "core" ? "" : capitalise(process);
+      return {
+        records: component ? records.map((line) => ({ ...line, target: component })) : records,
+        gaps: Array.from(gaps, (reason) => ({ component, reason })),
+      };
+    });
+    return {
+      records: logs.flatMap((log) => log.records).sort((a, b) => b.at.localeCompare(a.at)),
+      gaps: logs.flatMap((log) => log.gaps),
+    };
   }, [demo, offline, source, now, range]);
+  const missing = gaps.filter((g) => !g.component || !components.length || components.includes(g.component));
   // Keep a selection visible if its last entry ages out of the time window.
   const targets = edge
     ? PROCESSES.map(capitalise)
@@ -277,6 +428,13 @@ export function Diagnostics({ ctx, source = "core", search }: { ctx: Context; so
           </>
         )}
       </div>
+      {!!missing.length && (
+        <div className="log-gap" role="status">
+          <Note title={missing.every((g) => g.reason === "removed") ? "Log retention" : "Log availability"}>
+            {[...new Set(missing.map((g) => g.reason))].map((reason) => <div key={reason}>{gapReasons[reason]}</div>)}
+          </Note>
+        </div>
+      )}
       {offline ? (
         <div className="log-empty">
           Gateway logs are unavailable while disconnected.{" "}
@@ -297,7 +455,7 @@ export function Diagnostics({ ctx, source = "core", search }: { ctx: Context; so
               setOffset(n);
             }}
             noun={rows.length === 1 ? "entry" : "entries"}
-            empty={<p className="log-empty">No matching log entries.</p>}
+            empty={<p className="log-empty">{missing.length ? "No matches in the available entries." : "No matching log entries."}</p>}
           >
             <thead>
               <tr>

@@ -28,6 +28,9 @@ pub struct Desired {
     pub interfaces: Vec<(String, FwMode)>,
     /// The port-53 checks, interfaces sorted; an interface is in at most one.
     pub redirect: Vec<RedirectCheck>,
+    /// True when UniFi's managed `PicketEdge:DNS-Ext:*` policies handle IPv4/IPv6 `:853`, so
+    /// `PICKET-DNS6` omits `:853/tcp`. Defaults to `false` (fail-closed).
+    pub unifi_dot_managed: bool,
 }
 
 /// A kernel interface name, safe to put in an iptables rule ([`picket_api::helper::IfName`]).
@@ -87,6 +90,7 @@ impl Desired {
         Ok(Self {
             interfaces: ifs,
             redirect,
+            unifi_dot_managed: r.unifi_dot_managed,
         })
     }
 
@@ -102,6 +106,7 @@ impl Desired {
                 })
                 .collect(),
             redirect: self.redirect.clone(),
+            unifi_dot_managed: self.unifi_dot_managed,
         }
     }
 
@@ -171,6 +176,7 @@ mod tests {
                 mode: FwMode::Enforce,
             }],
             redirect: vec![],
+            unifi_dot_managed: false,
         }
     }
 

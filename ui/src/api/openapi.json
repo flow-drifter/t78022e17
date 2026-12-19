@@ -2003,6 +2003,19 @@
             "$ref": "#/components/schemas/BundlePurpose",
             "default": "block"
           },
+          "suricata_rules": {
+            "default": false,
+            "description": "Block and allow bundles only: publish a generated Suricata >= 8.0.7 dataset ruleset\narchive at `/lists/<id>.suricata.tar.gz`.",
+            "type": "boolean",
+            "x-picket": {
+              "applies_when": {
+                "purpose": [
+                  "block",
+                  "allow"
+                ]
+              }
+            }
+          },
           "system": {
             "default": false,
             "description": "System bundles can be edited but not deleted (read-only).",
@@ -2153,6 +2166,24 @@
           "status": {
             "description": "`ok`, `failed`, or `never` (not built yet).",
             "type": "string"
+          },
+          "suricata_rules_file": {
+            "description": "The generated Suricata >= 8.0.7 dataset archive's URL path on the downloads port, when the\nbundle opts into `suricata_rules`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "suricata_rules_stats": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SuricataStats"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Counts and SID block metadata of the last generated Suricata ruleset archive, when built."
           }
         },
         "required": [
@@ -2397,6 +2428,24 @@
           "status": {
             "description": "`ok`, `failed`, or `never` (not built yet).",
             "type": "string"
+          },
+          "suricata_rules_file": {
+            "description": "The generated Suricata >= 8.0.7 dataset archive's URL path on the downloads port, when the\nbundle opts into `suricata_rules`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "suricata_rules_stats": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SuricataStats"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Counts and SID block metadata of the last generated Suricata ruleset archive, when built."
           }
         },
         "required": [
@@ -3129,7 +3178,7 @@
         "properties": {
           "code": {
             "default": "",
-            "description": "`unreachable`, `timeout`, `tls_untrusted`, `unauthorized` (401), `forbidden` (403, or a\nkey that can only read),\n`not_found`, `incompatible` (an endpoint answered something this release can't read),\n`truncated` (a list over its bound), `no_secret` (the API key isn't available),\n`multi_site_unsupported` (the controller lists more than one site),\n`not_granted`, `invalid`, `mismatch` (a write's read-back differs),\n`client_known` (a write for a client without a record found one),\n`http_<status>`.",
+            "description": "`unreachable`, `timeout`, `no_reply` (a write went out and no reply came: it may have\nbeen made), `tls_untrusted`, `unauthorized` (401), `forbidden` (403, or a\nkey that can only read),\n`not_found`, `incompatible` (an endpoint answered something this release can't read),\n`truncated` (a list over its bound), `no_secret` (the API key isn't available),\n`multi_site_unsupported` (the controller lists more than one site),\n`not_granted`, `invalid`, `mismatch` (a write's read-back differs),\n`client_known` (a write for a client without a record found one),\n`http_<status>`.",
             "type": "string"
           },
           "detail": {
@@ -3752,7 +3801,7 @@
             "type": "array"
           },
           "gap": {
-            "description": "A gap may reflect `ports_unsupported`, `ports_forbidden`, `ports_unrecognised`,\n`truncated`, `unsupported`, `backfill_bound` (the edge's\nreasons), `not_observed` (no read covers it), `no_assignment` (the record names no\nassignment), `assignment_unknown` (core no longer keeps the one it names), `no_identity`.",
+            "description": "A gap may reflect `ports_unsupported`, `ports_forbidden`, `ports_unrecognised`,\n`truncated`, `unsupported`, `forbidden`, `backfill_bound` (the edge's\nreasons), `not_observed` (no read covers it), `no_assignment` (the record names no\nassignment), `assignment_unknown` (core no longer keeps the one it names), `no_identity`.",
             "type": [
               "string",
               "null"
@@ -12589,7 +12638,7 @@
             "type": "array"
           },
           "drift": {
-            "description": "Picket's own rule was changed or removed outside Picket since the last pass, and was put\nback.",
+            "description": "Picket's own rule differed from what is wanted (edited outside Picket, or a new listener\ntarget) and needed an update in place on this pass; `error` says if the write failed.",
             "type": "boolean"
           },
           "error": {
@@ -14096,7 +14145,7 @@
             "default": "serving"
           },
           "profile": {
-            "description": "The profile a DoH path or DoT name asks for; the source must be allowed it.",
+            "description": "The profile DNS name a DoH path or DoT name asks for; the source must be allowed the profile it names.",
             "type": [
               "string",
               "null"
@@ -14861,6 +14910,11 @@
             "default": "teal",
             "description": "What it is shown in on every page. Nothing but the UI reads it."
           },
+          "dns_name": {
+            "default": "",
+            "description": "The DNS label that names this profile in DoH URLs (`/dns-query/<dns_name>`) and DoT names\n(`<dns_name>.<edge_dns.name>`). Defaults to the profile's id when omitted on creation,\npreserves the stored value when omitted on update, and can be edited separately from the\nimmutable internal id.",
+            "type": "string"
+          },
           "firewall": {
             "$ref": "#/components/schemas/ProfileFirewall",
             "default": {
@@ -14880,7 +14934,7 @@
           },
           "id": {
             "default": "",
-            "description": "A DNS label that never changes; it appears in DoH URLs and DoT names.",
+            "description": "Internal identifier that never changes; UniFi groups and tags, policy tags (`$ctag`),\nbrowser lists and URLs key on it. Use `dns_name` to change the DoH URL and DoT name.",
             "type": "string"
           },
           "lookup_providers": {
@@ -15658,6 +15712,14 @@
           }
         ]
       },
+      "PslSection": {
+        "description": "PSL section for a public-suffix finding.",
+        "enum": [
+          "icann",
+          "private"
+        ],
+        "type": "string"
+      },
       "PublicSuffixRule": {
         "description": "One rule behind a public-suffix block: its text and source line, as the feed lists it now.",
         "properties": {
@@ -15726,6 +15788,10 @@
               "null"
             ]
           },
+          "section": {
+            "$ref": "#/components/schemas/PslSection",
+            "description": "PSL section: `icann` or `private`."
+          },
           "suffix": {
             "type": "string"
           }
@@ -15733,6 +15799,7 @@
         "required": [
           "feed",
           "suffix",
+          "section",
           "rules",
           "rule_count"
         ],
@@ -20465,6 +20532,106 @@
         ],
         "type": "object"
       },
+      "SuricataStats": {
+        "description": "Statistics stored in `suricata_lists.stats_json` and surfaced via bundle status.",
+        "properties": {
+          "base_sid": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "end_sid": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "exact_domains": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ipv4_cidrs": {
+            "description": "Emitted IPv4 CIDRs included in the generated rules (excluding CIDRs past the SID cap).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ipv6_cidrs": {
+            "description": "Emitted IPv6 CIDRs included in the generated rules (excluding CIDRs past the SID cap).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "narrowed_subtrees": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "omitted_by_pattern": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "omitted_ip_cidrs": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "omitted_ip_runs": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "omitted_patterns": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "omitted_rich": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "omitted_rich_ips": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rules": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "subs_domains": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "subs_only_domains": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "exact_domains",
+          "subs_domains",
+          "subs_only_domains",
+          "ipv4_cidrs",
+          "ipv6_cidrs",
+          "rules",
+          "base_sid",
+          "end_sid",
+          "narrowed_subtrees",
+          "omitted_rich",
+          "omitted_rich_ips",
+          "omitted_patterns",
+          "omitted_by_pattern",
+          "omitted_ip_runs",
+          "omitted_ip_cidrs"
+        ],
+        "type": "object"
+      },
       "TempAllowEvent": {
         "description": "A `temp_allow` event's data: temporary allows changed since the previous\n`temp_allow` event (coalesced: at most one a second). Refetch `GET temp-allows` (and a\ndevice's or profile's `query-summary`).",
         "properties": {
@@ -24517,6 +24684,19 @@
               "maximum": 500,
               "minimum": 1,
               "type": "integer"
+            }
+          },
+          {
+            "description": "Optional PSL section filter: `icann` or `private`.",
+            "in": "query",
+            "name": "section",
+            "required": false,
+            "schema": {
+              "enum": [
+                "icann",
+                "private"
+              ],
+              "type": "string"
             }
           }
         ],

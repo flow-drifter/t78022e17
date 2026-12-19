@@ -36,23 +36,23 @@ pub const HISTORY_DAYS: i64 = 60;
 /// See [`HISTORY_DAYS`].
 pub const HISTORY_CHANGES: usize = 20;
 
-#[cfg(feature = "modules")]
+#[cfg(feature = "lookup")]
 pub mod cron;
-#[cfg(feature = "modules")]
+#[cfg(feature = "download")]
 pub mod download;
-#[cfg(feature = "modules")]
+#[cfg(feature = "lookup")]
 pub mod json_match;
-#[cfg(feature = "modules")]
+#[cfg(feature = "lookup")]
 pub mod lookup;
-#[cfg(feature = "modules")]
+#[cfg(feature = "lookup")]
 pub mod secrets;
 #[cfg(feature = "testkit")]
 pub mod testkit;
 
-#[cfg(feature = "modules")]
+#[cfg(feature = "lookup")]
 pub use common::*;
 
-#[cfg(feature = "modules")]
+#[cfg(feature = "lookup")]
 mod common {
     use schemars::JsonSchema;
     use serde::{Deserialize, Serialize};

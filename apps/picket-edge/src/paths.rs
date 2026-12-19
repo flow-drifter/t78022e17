@@ -44,6 +44,10 @@ impl DataLayout {
     pub fn state_json(&self) -> PathBuf {
         self.root.join("state.json")
     }
+    /// Managed UniFi resource state ledger (`unifi-state.json`).
+    pub fn unifi_state_json(&self) -> PathBuf {
+        self.root.join("unifi-state.json")
+    }
     pub fn config_dir(&self) -> PathBuf {
         self.root.join("config")
     }

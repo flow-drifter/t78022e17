@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from "react";
-import { ArrowLeft, ArrowRight, Check, Search } from "lucide-react";
-import { decisionColours, MultiCheck } from "./shared";
+import { ArrowLeft, ArrowRight, Search } from "lucide-react";
+import { MultiCheck } from "./shared";
 import { fmt } from "./model";
 
 export const filterKinds = [
@@ -13,51 +13,7 @@ export type Selections = Partial<Record<FilterKind, string[]>>;
 export const capitalise = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 const pluralOf = (kind: FilterKind) =>
   kind === "status" ? "statuses" : kind === "access" ? "clients" : kind === "category" ? "categories" : kind === "severity" ? "severities" : kind + "s";
-export function toggle(values: string[], id: string) {
-  if (!id) return [];
-  return values.includes(id) ? values.filter((v) => v !== id) : [...values, id];
-}
-export function DecisionFilters({
-  decisions,
-  selected,
-  onChange,
-  figures = false,
-}: {
-  decisions: string[];
-  selected: string[];
-  onChange: (next: string[]) => void;
-  figures?: boolean;
-}) {
-  return (
-    <div className={figures ? "decision-figures figures" : "decisions"} role="group" aria-label="Filter by decision">
-      {["", ...Object.keys(decisionColours)].map((name) => {
-        const count = name ? decisions.filter((d) => d === name).length : decisions.length;
-        const active = name ? selected.includes(name) : !selected.length;
-        return (
-          <button
-            type="button"
-            key={name}
-            className={decisionColours[name]}
-            aria-pressed={active}
-            onClick={() => onChange(toggle(selected, name))}
-          >
-            {figures ? (
-              <>
-                <small>{name || "Queries"}</small>
-                <strong>{fmt(count)}</strong>
-              </>
-            ) : (
-              <>
-                {active ? <Check size={13} /> : name && <i className="chart-key" />}
-                {fmt(count)} {name ? name.toLowerCase() : count === 1 ? "query" : "queries"}
-              </>
-            )}
-          </button>
-        );
-      })}
-    </div>
-  );
-}
+export { toggle } from "./chart-filters";
 export function SelectPage<T extends string | number>({
   items,
   selected,

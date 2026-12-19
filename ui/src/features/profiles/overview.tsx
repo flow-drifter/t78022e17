@@ -83,6 +83,7 @@ function Attention({ profile }: { profile: ProfileDef }) {
 /** Who got the profile lately, and the addresses that name it. Its assignments are above (`ProfileUse`). */
 function WhoGetsIt({ profile }: { profile: ProfileDef }) {
   const id = profile.id ?? "";
+  const dnsName = profile.dns_name || id;
   const settings = useSettings();
   const reach = useReach(id);
   const dns = encryptedDns(settings.data?.settings);
@@ -120,11 +121,11 @@ function WhoGetsIt({ profile }: { profile: ProfileDef }) {
                 <ul className="space-y-1" aria-label="Addresses that select this profile">
                   <li className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
                     <span className="w-9 shrink-0 text-small text-muted-foreground">DoH</span>
-                    <CopyValue value={dohUrl(dns, id)} label="Copy the DoH URL" />
+                    <CopyValue value={dohUrl(dns, dnsName)} label="Copy the DoH URL" />
                   </li>
                   <li className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
                     <span className="w-9 shrink-0 text-small text-muted-foreground">DoT</span>
-                    <CopyValue value={dotName(dns, id)} label="Copy the DoT name" />
+                    <CopyValue value={dotName(dns, dnsName)} label="Copy the DoT name" />
                   </li>
                 </ul>
                 <p className="text-small text-muted-foreground">The edge checks whether the device may use this named profile.</p>

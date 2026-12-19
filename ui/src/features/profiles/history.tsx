@@ -13,6 +13,7 @@ import { CHANGES_READ, useNewestChanges } from "./data";
 import { FIELDS, type ProfileField } from "./model";
 
 const GROUP_LABEL: Record<string, string> = {
+  dns_name: "DNS name",
   block_response: "blocked replies",
   temporary_allows: "temporary allows",
   firewall: "edge firewall",

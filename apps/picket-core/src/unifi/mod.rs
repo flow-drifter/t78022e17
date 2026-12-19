@@ -73,6 +73,9 @@ pub const WRITE_TTL_S: i64 = 15 * 60;
 pub const STALE_REFRESHES: u64 = 3;
 /// Most bindings in all.
 pub const MAX_BINDINGS: usize = 4096;
+/// Grace window after a controller is created or replaced before a missing initial snapshot raises
+/// `unifi_snapshot_expired`.
+pub const INITIAL_SNAPSHOT_GRACE_S: u64 = 60;
 /// How far ahead of core's clock a read or snapshot may be dated and still count.
 pub const MAX_SKEW_S: i64 = 60;
 /// How long before its lease ends a previous assignment gives way to the current one
@@ -200,7 +203,7 @@ pub struct Inputs {
     /// Each edge's snapshot, by edge.
     pub snapshots: BTreeMap<String, Snapshot>,
     pub bindings: Vec<Binding>,
-    /// The listeners edges reported for their redirects ([`nat::note_networks`]).
+    /// The listeners edges reported for their redirects ([`nat::note_targets`]).
     pub nat_targets: nat::Targets,
     /// Every NAT rule Picket created that isn't gone ([`nat::load_rules`]).
     pub nat_rules: Vec<nat::RuleRow>,
@@ -467,6 +470,7 @@ pub fn issue(inputs: &Inputs, model: &Model, def: &EdgeDef) -> Option<Issued> {
             id: picket_api::ids::object_id(&bytes),
             observed_at: snapshot.observed_at.as_second(),
             expires_at: snapshot.expires_at(c),
+            read_id: Some(snapshot.read_id.clone()),
         },
         assignment,
         bytes,
@@ -731,10 +735,29 @@ pub async fn watch(state: &AppState, model: &Model) -> CoreResult<()> {
     let mut want: BTreeSet<String> = BTreeSet::new();
     for c in controllers.iter().filter(|c| model.edges.contains_key(&c.edge)) {
         let edge = &c.edge;
+        let edge_name = model.edges.get(edge).map_or(edge.as_str(), |e| e.name.as_str());
+        let raw_time = times.get(edge);
+        // Give a newly configured or replaced controller a short window to deliver its first
+        // complete read before alerting `unifi_snapshot_expired`.
+        if raw_time.is_none()
+            && crate::util::parse_ts(&c.updated_at).is_some_and(|u| {
+                let elapsed = (now - u).as_secs();
+                let grace = i64::try_from(INITIAL_SNAPSHOT_GRACE_S.min(c.max_age_s)).unwrap_or(i64::MAX);
+                elapsed >= 0 && elapsed < grace
+            })
+        {
+            // Suppress raising a new alert during the initial grace window, without auto-resolving
+            // an alert that is already open (e.g. when editing a failing controller).
+            for kind in ["unifi_snapshot_expired", "unifi_snapshot_stale"] {
+                let key = format!("{kind}:{edge}");
+                if open.contains(&key) {
+                    want.insert(key);
+                }
+            }
+            continue;
+        }
         // A snapshot dated ahead of core can't be aged: expired alike.
-        let time = times
-            .get(edge)
-            .filter(|(o, _)| o.as_second() <= now.as_second().saturating_add(MAX_SKEW_S));
+        let time = raw_time.filter(|(o, _)| o.as_second() <= now.as_second().saturating_add(MAX_SKEW_S));
         let observed = time.map(|t| t.0);
         let age = observed.map(|o| u64::try_from((now - o).as_secs()).unwrap_or(0));
         let expired = time.is_none_or(|(_, max_age)| age.is_none_or(|a| a >= c.max_age_s.min(*max_age)));
@@ -752,14 +775,14 @@ pub async fn watch(state: &AppState, model: &Model) -> CoreResult<()> {
                 "unifi_snapshot_expired",
                 Severity::Critical,
                 format!(
-                    "Edge {edge}: no complete UniFi controller read within the maximum age; it refuses DNS"
+                    "Edge {edge_name}: no complete UniFi controller read within the maximum age; it refuses DNS"
                 ),
             )
         } else if stale {
             raise(
                 "unifi_snapshot_stale",
                 Severity::Warning,
-                format!("Edge {edge}: UniFi controller reconciliation has stopped"),
+                format!("Edge {edge_name}: UniFi controller reconciliation has stopped"),
             )
         } else {
             None

@@ -34,7 +34,11 @@ jobs:
 
       - name: Check the configuration
         run: |
-          . scripts/renovate-image.env
+          RENOVATE_IMAGE=$(awk -F= '$1 == "RENOVATE_IMAGE" { print $2; exit }' scripts/renovate-image.env)
+          [[ "$RENOVATE_IMAGE" =~ ^renovate/renovate:[0-9]+\.[0-9]+\.[0-9]+@sha256:[0-9a-f]{64}$ ]] || {
+            echo "invalid RENOVATE_IMAGE: $RENOVATE_IMAGE" >&2
+            exit 1
+          }
           docker run --rm -v "$PWD:/repo:ro" -w /repo "$RENOVATE_IMAGE" renovate-config-validator --strict --no-global .github/renovate.json5
 
       # The `local` platform reads this checkout and changes nothing.
@@ -42,7 +46,11 @@ jobs:
         env:
           GITHUB_COM_TOKEN: ${{ github.token }}
         run: |
-          . scripts/renovate-image.env
+          RENOVATE_IMAGE=$(awk -F= '$1 == "RENOVATE_IMAGE" { print $2; exit }' scripts/renovate-image.env)
+          [[ "$RENOVATE_IMAGE" =~ ^renovate/renovate:[0-9]+\.[0-9]+\.[0-9]+@sha256:[0-9a-f]{64}$ ]] || {
+            echo "invalid RENOVATE_IMAGE: $RENOVATE_IMAGE" >&2
+            exit 1
+          }
           mkdir -m 777 "$RUNNER_TEMP/renovate"
           docker run --rm -v "$PWD:/repo:ro" -w /repo -v "$RUNNER_TEMP/renovate:/out" \
             -e GITHUB_COM_TOKEN -e RENOVATE_DOCKER_MAX_PAGES -e RENOVATE_PLATFORM=local \
@@ -78,6 +86,10 @@ jobs:
           RENOVATE_USERNAME: github-actions[bot]
           RENOVATE_GIT_AUTHOR: github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>
         run: |
-          . scripts/renovate-image.env
+          RENOVATE_IMAGE=$(awk -F= '$1 == "RENOVATE_IMAGE" { print $2; exit }' scripts/renovate-image.env)
+          [[ "$RENOVATE_IMAGE" =~ ^renovate/renovate:[0-9]+\.[0-9]+\.[0-9]+@sha256:[0-9a-f]{64}$ ]] || {
+            echo "invalid RENOVATE_IMAGE: $RENOVATE_IMAGE" >&2
+            exit 1
+          }
           docker run --rm -e RENOVATE_TOKEN -e RENOVATE_REPOSITORIES -e RENOVATE_USERNAME -e RENOVATE_GIT_AUTHOR \
             -e RENOVATE_DOCKER_MAX_PAGES -e RENOVATE_ONBOARDING=false -e RENOVATE_REQUIRE_CONFIG=required "$RENOVATE_IMAGE"

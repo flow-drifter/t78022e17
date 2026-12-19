@@ -13,6 +13,7 @@ import { PROXIES, SQS_QUEUES } from "./connections";
 import { feedEntries, hex, iso, type DemoState } from "./seed";
 import { providerView } from "../src/test/feed-core";
 import { feedBlocks, savedIntent } from "./lists";
+import { badWindow, windowOf } from "./window";
 import openapi from "../src/api/openapi.json";
 
 interface Answer {
@@ -26,8 +27,6 @@ const ok = (body: unknown): Answer => ({ status: 200, body });
 const done: Answer = { status: 204, body: undefined };
 const refuse = (status: number, code: string, message: string, issues?: unknown[]): Answer => ({ status, body: { error: { code, message, ...(issues ? { issues } : {}) } } });
 const page = <T>(items: T[]) => ({ items, next_cursor: null });
-
-const QUEUE_WINDOWS = new Map([["1h", 3600], ["6h", 21600], ["24h", 86400], ["72h", 259200]]);
 
 type Queue = Omit<components["schemas"]["QueueRow"], "dropped">;
 
@@ -67,12 +66,12 @@ const QUEUE_ROWS: Queue[] = [
   })),
 ];
 
-function queues(window: string, now: number, id?: string): Answer {
+function queues(q: URLSearchParams, now: number, id?: string): Answer {
   const rows = QUEUE_ROWS.map(queue => ["attribution", "retro_match"].includes(queue.id) ? { ...queue, sampled_at: iso(now) } : queue);
   const row = rows.find(queue => queue.id === id);
   if (id !== undefined && !row) return refuse(404, "not_found", "unknown queue");
-  const seconds = QUEUE_WINDOWS.get(window);
-  if (seconds === undefined) return refuse(400, "bad_request", "window is 1h, 6h, 24h or 72h");
+  const seconds = windowOf(q);
+  if (seconds === null) return badWindow;
   const dropped = { window_s: seconds, by_reason: {} };
   if (!row) return ok(rows.map(queue => ({ ...queue, dropped })));
   const running = row.in_flight > 0 ? RUNNING_JOB : null;
@@ -269,11 +268,20 @@ const tokenOf =
 
 /** A chart line of plausible values around `base`, one point per step, ending now. */
 function line(name: string, labels: Record<string, string>, q: URLSearchParams, now: number, base: number, shape: (i: number, n: number) => number) {
-  const span = ({ "1h": 3600, "6h": 21_600, "24h": 86_400, "72h": 259_200, "7d": 604_800, "30d": 2_592_000 } as Record<string, number>)[q.get("window") ?? "24h"] ?? 86_400;
+  // Only `/metrics` draws these, and the inner answer has refused any window core does not know.
+  const span = windowOf(q) ?? 86_400;
   const step = span <= 3600 ? 60 : span <= 21_600 ? 300 : span <= 86_400 ? 900 : 3600;
   const start = Math.floor((now / 1000 - span) / step) * step;
   const n = Math.ceil(span / step);
   return { step, line: { name, labels, edge: null, points: Array.from({ length: n }, (_, i) => [start + i * step, Math.max(0, Math.round(base * shape(i, n)))] as [number, number]) } };
+}
+
+// An edge-filtered chart represents just that gateway's readings.
+function dnsMetric(name: string, q: URLSearchParams, now: number, base: number, shape: (i: number, n: number) => number) {
+  const edge = q.get("edge");
+  if (!edge) return line(name, {}, q, now, base, shape);
+  const phase = edge === "e-home" ? 0 : edge === "e-office" ? 4 : 11;
+  return perEdge(name, edge, q, now, base, (i, n) => shape(i + phase, n));
 }
 
 const flat = (wobble: number, phase = 0) => (i: number) => 1 + Math.sin(i * 0.37 + phase) * wobble;
@@ -369,11 +377,11 @@ const CORE_SERIES: Record<string, (q: URLSearchParams, now: number, s: DemoState
   "job_ms.p99": (q, now) => ["feed_ingest", "bundle_build"].map((kind, k) => line("job_ms.p99", { kind }, q, now, [3_800, 9_500][k] ?? 0, flat(0.3, k))),
   // The totals Overview computes, in proportion to each other.
   queries: (q, now) => [line("queries", {}, q, now, 82, flat(0.3))],
-  cache_hits: (q, now) => [line("cache_hits", {}, q, now, 51, flat(0.3))],
-  cache_misses: (q, now) => [line("cache_misses", {}, q, now, 24, flat(0.3, 1))],
+  cache_hits: (q, now) => [dnsMetric("cache_hits", q, now, 51, flat(0.3))],
+  cache_misses: (q, now) => [dnsMetric("cache_misses", q, now, 24, flat(0.3, 1))],
   "by_decision.block": (q, now) => [line("by_decision.block", {}, q, now, 11, flat(0.4, 2))],
-  "latency_us.p50": (q, now) => [line("latency_us.p50", {}, q, now, 900, flat(0.2))],
-  "latency_us.p99": (q, now) => [line("latency_us.p99", {}, q, now, 14_000, flat(0.3, 1))],
+  "latency_us.p50": (q, now) => [dnsMetric("latency_us.p50", q, now, 900, flat(0.2))],
+  "latency_us.p99": (q, now) => [dnsMetric("latency_us.p99", q, now, 14_000, flat(0.3, 1))],
   stale_served: (q, now) => [line("stale_served", {}, q, now, 1, (i) => (i % 37 === 0 ? 1 : 0))],
   queries_by_transport: (q, now) => ["udp", "dot", "doh"].map((transport, k) => line("queries_by_transport", { transport }, q, now, [40, 9, 22][k] ?? 0, flat(0.4, k))),
   "upstream.queries": (q, now) => ["cloudflare--doh-v4a", "cloudflare--dot-v4a"].map((upstream, k) => line("upstream.queries", { upstream }, q, now, [30, 11][k] ?? 0, flat(0.4, k))),
@@ -457,7 +465,7 @@ export function withSystem(inner: Inner): Inner {
     };
 
     if (method === "GET") {
-      if (seg[0] === "queues" && seg.length <= 2) return queues(q.get("window") ?? "24h", now, seg[1]);
+      if (seg[0] === "queues" && seg.length <= 2) return queues(q, now, seg[1]);
       if (path === "/secrets") {
         const items = st.secrets.map((secret): SecretView => ({
           ...secret,
@@ -493,7 +501,7 @@ export function withSystem(inner: Inner): Inner {
       }
       if (path === "/metrics") {
         const m = a.body as { step_s: number; series: { name: string }[] };
-        const names = (q.get("series") ?? "").split(",").filter((n) => n in CORE_SERIES);
+        const names = (q.get("series") ?? "").split(",").filter((n) => Object.hasOwn(CORE_SERIES, n));
         if (names.length === 0) return a;
         const made = names.flatMap((n) => CORE_SERIES[n]?.(q, now, s) ?? []);
         return ok({ ...m, series: [...m.series.filter((l) => !names.includes(l.name)), ...made.map((x) => x.line)] });

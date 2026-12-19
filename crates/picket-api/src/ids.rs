@@ -100,12 +100,6 @@ pub fn new_boot_id() -> String {
     format!("{:012x}", rand::random::<u64>() & 0xffff_ffff_ffff)
 }
 
-/// The BLAKE3 of a canonical JSON value: object keys sorted, no whitespace (storage.md §3).
-pub fn canonical_json_blake3(value: &serde_json::Value) -> String {
-    let bytes = canonical_json(value);
-    object_id(&bytes)
-}
-
 /// Serialises a JSON value canonically: object keys sorted, no whitespace.
 pub fn canonical_json(value: &serde_json::Value) -> Vec<u8> {
     fn sort(v: &serde_json::Value) -> serde_json::Value {

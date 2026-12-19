@@ -1,3 +1,5 @@
+import { EdgePerformance } from "./performance";
+import { CopyValue } from "./copy";
 import { escapeControl } from "../src/lib/text";
 import { relativeTime } from "./time";
 import { KEY_RE } from "../src/features/edges/facts";
@@ -102,6 +104,16 @@ const fields = Object.values(sections).flatMap((s) => s.settings);
 
 export const edgeLabels = fields.map(([, label]) => label);
 
+function ConnectToCore({ data }: { data: Data }) {
+  return (
+    <Section title="Connect to Core" icon={ServerCog}>
+      <p>Use this address during setup and verify the fingerprint before trusting Core.</p>
+      <div className="subscription"><strong>Core address</strong><CopyValue label="Copy Core address" value={data.gatewayUrl} /></div>
+      <div className="subscription"><strong>Core fingerprint</strong><CopyValue label="Copy Core fingerprint" value={data.identity.fingerprint} /></div>
+    </Section>
+  );
+}
+
 export function NewEdge({ ctx, cancel }: { ctx: DetailProps; cancel: () => void }) {
   const { demo, changed, go } = ctx;
   const [name, setName] = useState("");
@@ -164,6 +176,7 @@ export function NewEdge({ ctx, cancel }: { ctx: DetailProps; cancel: () => void 
           </p>
         </Section>
       </InlineEdit>
+      <ConnectToCore data={ctx.data} />
       {request && (
         <div className="delete-row">
           <Action
@@ -219,10 +232,10 @@ export function EdgeSettings({
   const overrides = Object.entries(sections)
     .map(([title, { settings }]) => ({
       title,
-      settings: settings.filter(([key]) => at(draft, key) !== undefined),
+      settings: settings.filter(([key]) => at(draft, key) !== undefined || at(stored, key) !== undefined),
     }))
     .filter((group) => group.settings.length > 0);
-  const count = overrides.reduce((total, group) => total + group.settings.length, 0);
+  const count = overrides.reduce((total, group) => total + group.settings.filter(([key]) => at(draft, key) !== undefined).length, 0);
   function edit(key: string, value?: string | boolean) {
     const next = structuredClone(draft);
     const [parent, leaf] = key.split(".") as [string, string?];
@@ -328,7 +341,7 @@ export function EdgeSettings({
         apply={save}
       >
         {(!overridesOnly || device?.dirty) && children}
-        <OverrideFilter title="Picket edge" count={count} ctx={ctx} />
+        <OverrideFilter title="Picket edge" count={count} pending={!!overrides.length} ctx={ctx} />
         {overridesOnly &&
           overrides.map(({ title, settings }) => (
             <Section key={title} title={title} icon={sections[title]?.icon}>
@@ -503,16 +516,20 @@ export function EdgeDetails({ edge, ctx }: Props) {
           <FactList
             rows={[
               ...(edge.gateway && edge.gateway.name !== edge.name ? [["Edge name", edge.name] as const] : []),
+              ["Version", edge.edgeVersion],
               ["Last seen", relativeTime(edge.lastSeen / 1000)],
             ]}
           />
         </Section>
       ) : edge.lastSeen ? (
         <OfflineNotice edge={edge.id} ctx={ctx}>
-          Picket edge {edge.name} last reported {relativeTime(edge.lastSeen / 1000)}. Settings may be out of date.
+          Picket edge {edge.edgeVersion} last reported {relativeTime(edge.lastSeen / 1000)}. {edge.connection?.site ? "UniFi inventory may be out of date." : "Settings may be out of date."}
         </OfflineNotice>
       ) : (
-        <Note>Waiting for the first report from this edge.</Note>
+        <>
+          <Note>Waiting for the first report from this edge.</Note>
+          <ConnectToCore data={ctx.data} />
+        </>
       )}
       {edge.online && (
         <QuickActions>
@@ -563,6 +580,7 @@ export function StandaloneGateway({ edge, ctx }: Props) {
             <EdgeDetails edge={edge} ctx={ctx} />
           </>,
         ],
+        ["Performance", <EdgePerformance edge={edge} demo={ctx.demo} range={ctx.range} />],
         ["Settings", <EdgeSettings edge={edge} ctx={ctx} />],
       ]}
     />

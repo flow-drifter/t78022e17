@@ -17,7 +17,8 @@
 //! - **Inventory** goes to core whole (`POST /v1/unifi/inventory`, gzip JSON) over the edge's
 //!   own session client, complete or not: core builds assignments only from complete reads, and
 //!   takes an incomplete one for status. `applied.controller_refresh` names a refresh request once
-//!   a read it started was sent.
+//!   core stored a read it started as the snapshot; one core kept its older snapshot over is
+//!   retried as an incomplete read is.
 //! - **Writes** ([`mod@write`]) are made once each, in manifest order, and reported in
 //!   `applied.controller_writes` until the manifest drops them. A write asked under another
 //!   controller generation than the config in force waits (core's manifest can run ahead of the
@@ -39,7 +40,9 @@
 //! - **Conditions:** `unifi_controller`, keyed by the last read's error code, until a complete
 //!   read; `unifi_nat`, keyed by each NAT state that needs attention.
 
+pub mod cleanup;
 pub mod client;
+pub mod dns_firewall;
 pub mod hints;
 pub mod nat;
 pub mod ports;
@@ -66,7 +69,8 @@ use picket_api::unifi::{
     MAX_CONTROLLER_WRITES, MAX_INVENTORY_BYTES, RETRY_S, WriteResult, WriteState,
 };
 use picket_api::unifi::{Topology, TopologyAck};
-use picket_api::unifi_nat::{NatIntent, NatResult, NatRule, NatState, RuleState};
+use picket_api::unifi_nat::{NAT_DESCRIPTION_PREFIX, NatIntent, NatResult, NatRule, NatState, RuleState};
+use picket_unifi::ledger::{ManagedOwner, ResourceKind, StateLedger, TrackedResource, UntrackedResource};
 
 use crate::core_client::ClientError;
 use crate::edge::{CoreState, Edge};
@@ -137,6 +141,11 @@ impl Controller {
     /// A hint that the controller changed (a webhook): read soon.
     pub fn hint(&self) {
         self.hinted.store(true, SeqCst);
+        self.wake.notify_one();
+    }
+
+    /// Wakes the worker (for example after an update trial is confirmed so deferred writes run).
+    pub fn wake(&self) {
         self.wake.notify_one();
     }
 
@@ -228,6 +237,9 @@ async fn confirmed_requests(
     write: Option<&ControllerWrite>,
 ) -> Result<ControllerRequests, ControllerError> {
     let refused = |m: &str| ControllerError::new(code::NOT_GRANTED, m);
+    if edge.state.is_trial() {
+        return Err(refused("writes are paused during an unconfirmed update trial"));
+    }
     let now = current_requests(edge).await?;
     let active = edge.active();
     let same = active
@@ -303,9 +315,7 @@ pub fn encode(inv: &mut Inventory) -> std::io::Result<Bytes> {
         ));
         json = serde_json::to_vec(&*inv).map_err(std::io::Error::other)?;
     }
-    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    gz.write_all(&json)?;
-    Ok(Bytes::from(gz.finish()?))
+    gzip(&json)
 }
 
 /// The worker.
@@ -345,10 +355,39 @@ pub struct Worker {
     nat_due: Option<Instant>,
     nat_seen: Option<(Vec<NatIntent>, Vec<NatRule>, Option<ControllerAuthority>)>,
     nat_backoff: Duration,
-    /// The `unifi_nat` keys held.
+    /// The `unifi_nat` keys held for NAT redirects.
     nat_held: BTreeSet<String>,
+    /// Untracked `PicketEdge:` NAT rules found on the last live controller read (alert-only).
+    nat_untracked: Vec<UntrackedResource>,
+    /// When the next managed DNS firewall policy pass is due, the authority it last ran under,
+    /// and its retry delay.
+    dns_fw_due: Option<Instant>,
+    dns_fw_seen: Option<Option<ControllerAuthority>>,
+    dns_fw_backoff: Duration,
+    /// The `unifi_nat` keys held for managed DNS firewall policies (disjoint from `nat_held`).
+    dns_fw_held: BTreeSet<String>,
+    /// Last known DPI-disabled status (preserved if a transient `rest/setting` read fails).
+    dns_fw_dpi_disabled: bool,
+    /// Untracked `PicketEdge:` firewall policies found on the last pass (alert-only).
+    dns_fw_untracked: Vec<UntrackedResource>,
+    /// Creates without an id that no rule answers to yet ([`nat::Context::absent`]).
+    nat_absent: BTreeMap<String, i64>,
     /// Write results not yet in `state.json` (a save failed): saved before any other write.
     unsaved: BTreeMap<String, WriteResult>,
+}
+
+/// Wakes `heartbeat_now` once when dropped if any controller write result was persisted.
+struct HeartbeatWakeGuard {
+    edge: Arc<Edge>,
+    armed: bool,
+}
+
+impl Drop for HeartbeatWakeGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.edge.heartbeat_now.notify_one();
+        }
+    }
 }
 
 impl Worker {
@@ -380,6 +419,14 @@ impl Worker {
             nat_seen: None,
             nat_backoff: t.retry,
             nat_held: BTreeSet::new(),
+            nat_untracked: Vec::new(),
+            dns_fw_due: None,
+            dns_fw_seen: None,
+            dns_fw_backoff: t.retry,
+            dns_fw_held: BTreeSet::new(),
+            dns_fw_dpi_disabled: false,
+            dns_fw_untracked: Vec::new(),
+            nat_absent: BTreeMap::new(),
             unsaved: BTreeMap::new(),
         }
     }
@@ -400,29 +447,34 @@ impl Worker {
         }
     }
 
+    /// Updates `state.json`, logging a warning on failure. Returns whether the save succeeded.
+    async fn save_state(&self, f: impl FnOnce(&mut crate::state::State) + Send + 'static) -> bool {
+        match self.edge.state.update_async(f).await {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
+                false
+            }
+        }
+    }
+
     /// Writes marked started that have no result: the edge stopped during them.
     async fn recover_interrupted(&self) {
         let st = self.edge.state.get();
         if st.unifi_writes_started.is_empty() {
             return;
         }
-        let r = self
-            .edge
-            .state
-            .update_async(|s| {
-                for id in std::mem::take(&mut s.unifi_writes_started) {
-                    s.applied.controller_writes.entry(id).or_insert_with(|| {
-                        failed(ControllerError::new(
-                            code::INTERRUPTED,
-                            "the edge stopped during the write; read the controller before retrying",
-                        ))
-                    });
-                }
-            })
-            .await;
-        if let Err(e) = r {
-            tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
-        }
+        self.save_state(|s| {
+            for id in std::mem::take(&mut s.unifi_writes_started) {
+                s.applied.controller_writes.entry(id).or_insert_with(|| {
+                    failed(ControllerError::new(
+                        code::INTERRUPTED,
+                        "the edge stopped during the write; read the controller before retrying",
+                    ))
+                });
+            }
+        })
+        .await;
     }
 
     fn on_neighbour(&mut self, ev: Result<NeighbourEvent, broadcast::error::RecvError>) {
@@ -447,7 +499,7 @@ impl Worker {
                         ),
                         std::net::IpAddr::V6(v6) => (
                             false,
-                            !is_link_local(v6)
+                            !v6.is_unicast_link_local()
                                 && self.known_v6.get(&m).is_none_or(|known| !known.contains(&v6)),
                         ),
                     }
@@ -536,6 +588,11 @@ impl Worker {
         self.built = Some((cfg, hash));
         self.backoff = self.t.retry;
         self.next_read = Some(Instant::now());
+        self.dns_fw_due = None;
+        self.dns_fw_seen = None;
+        self.dns_fw_backoff = self.t.retry;
+        self.dns_fw_dpi_disabled = false;
+        self.edge.fw.set_unifi_dot_managed(false);
         Ok(())
     }
 
@@ -565,6 +622,7 @@ impl Worker {
             self.built = None;
             // Nothing can read: a deadline left in the past would wake the worker without end.
             self.next_read = None;
+            self.edge.fw.set_unifi_dot_managed(false);
             self.set_condition(Some(&e));
             return;
         }
@@ -573,21 +631,22 @@ impl Worker {
             self.edge.controller.unresolved.store(false, Relaxed);
             // Core keeps every rule Picket created and shows what is left to clean up; this
             // edge only reports, with every heartbeat, the creates core may not have heard of.
+            self.nat_untracked.clear();
             self.set_nat_condition(&BTreeMap::new(), &BTreeMap::new());
+            self.dns_fw_untracked.clear();
+            self.dns_fw_dpi_disabled = false;
+            self.edge.fw.set_unifi_dot_managed(false);
+            self.set_dns_fw_condition(None, false, None);
+            self.dns_fw_due = None;
+            self.dns_fw_seen = None;
             let st = self.edge.state.get();
             if !st.applied.controller_nat.is_empty() || st.applied.controller_nat_rules != st.unifi_nat {
                 let wal = st.unifi_nat.clone();
-                if let Err(e) = self
-                    .edge
-                    .state
-                    .update_async(move |s| {
-                        s.applied.controller_nat.clear();
-                        s.applied.controller_nat_rules = wal;
-                    })
-                    .await
-                {
-                    tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
-                }
+                self.save_state(move |s| {
+                    s.applied.controller_nat.clear();
+                    s.applied.controller_nat_rules = wal;
+                })
+                .await;
             }
             self.nat_seen = None;
             return;
@@ -613,19 +672,32 @@ impl Worker {
             self.refresh = Some(r.clone());
             self.soon();
         }
-        self.writes(&req).await;
+        // Never mutate UniFi or sweep previous-release tracked IDs during an unconfirmed edge
+        // update trial (see docs/decisions/0250-production-upgrades.md).
+        let in_trial = self.edge.state.is_trial();
+        if !in_trial {
+            self.writes(&req).await;
+        }
         if self.next_read.is_some_and(|n| Instant::now() >= n) {
             self.read_and_send().await;
         }
-        if self
-            .nat_seen
-            .as_ref()
-            .is_none_or(|(i, r, a)| *i != req.nat || *r != req.nat_rules || *a != req.authority)
-        {
-            self.nat_due = Some(Instant::now());
-        }
-        if self.nat_due.is_some_and(|n| Instant::now() >= n) {
-            self.nat_pass(&req).await;
+        if !in_trial {
+            if self
+                .nat_seen
+                .as_ref()
+                .is_none_or(|(i, r, a)| *i != req.nat || *r != req.nat_rules || *a != req.authority)
+            {
+                self.nat_due = Some(Instant::now());
+            }
+            if self.nat_due.is_some_and(|n| Instant::now() >= n) {
+                self.nat_pass(&req).await;
+            }
+            if self.dns_fw_seen.as_ref().is_none_or(|a| *a != req.authority) {
+                self.dns_fw_due = Some(Instant::now());
+            }
+            if self.dns_fw_due.is_some_and(|n| Instant::now() >= n) {
+                self.dns_fw_pass(&req).await;
+            }
         }
         self.prune().await;
     }
@@ -659,26 +731,36 @@ impl Worker {
             site: last.site.as_ref().map(|s| s.name.clone()),
             generation: cfg.generation.clone(),
             now: jiff::Timestamp::now().as_second(),
+            boot: crate::assignment::Now::read().boot,
+            absent: std::mem::take(&mut self.nat_absent),
         };
         let store = StateStore(Arc::clone(&self.edge), cfg.clone(), req);
         let out = nat::reconcile(&client, &ctx, &req.nat, &req.nat_rules, &st.unifi_nat, &store).await;
+        self.nat_absent.clone_from(&out.absent);
+        if out.read_ok {
+            if !self.edge.state.is_trial() {
+                self.sync_unifi_state_ledger(&cfg, ctx.site.as_deref(), &out.rules, &out.live_descriptions)
+                    .await;
+            }
+            let ledger_ids = self.load_matching_ledger_nat_ids(&cfg, ctx.site.as_deref()).await;
+            self.nat_untracked = out
+                .untracked
+                .into_iter()
+                .filter(|u| !ledger_ids.contains(&u.unifi_id))
+                .collect();
+        }
         self.set_nat_condition(&out.results, &out.rules);
-        let new_reservation = out.rules.values().any(|r| {
-            r.state == RuleState::Creating && !st.applied.controller_nat_rules.contains_key(&r.marker)
-        });
+        let nat_changed =
+            picket_api::unifi_nat::nat_results_changed(&st.applied.controller_nat, &out.results)
+                || picket_api::unifi_nat::nat_rules_changed(&st.applied.controller_nat_rules, &out.rules);
         let (results, rules) = (out.results, out.rules);
-        if let Err(e) = self
-            .edge
-            .state
-            .update_async(move |s| {
+        let saved = self
+            .save_state(move |s| {
                 s.applied.controller_nat = results;
                 s.applied.controller_nat_rules = rules;
             })
-            .await
-        {
-            tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
-        }
-        if new_reservation {
+            .await;
+        if saved && nat_changed {
             self.edge.heartbeat_now.notify_one();
         }
         self.nat_seen = Some((req.nat.clone(), req.nat_rules.clone(), req.authority.clone()));
@@ -693,8 +775,419 @@ impl Worker {
         }
     }
 
+    /// One pass reconciling managed UniFi Zone-Based Firewall policies blocking non-Picket DNS,
+    /// DoT, DoQ, and DoH across every non-Gateway/non-External zone ([`dns_firewall`]).
+    async fn dns_fw_pass(&mut self, req: &ControllerRequests) {
+        let (Some(client), Some((cfg, _))) = (self.client.clone(), self.built.clone()) else {
+            return;
+        };
+        if !granted(&cfg, req.authority.as_ref()) {
+            self.dns_fw_untracked.clear();
+            self.dns_fw_dpi_disabled = false;
+            self.edge.fw.set_unifi_dot_managed(false);
+            if self.set_dns_fw_condition(None, false, None) {
+                self.edge.heartbeat_now.notify_one();
+            }
+            self.dns_fw_seen = Some(req.authority.clone());
+            self.dns_fw_due = None;
+            return;
+        }
+        let Some(last) = self.last.clone() else {
+            self.soon();
+            self.dns_fw_due = None;
+            self.dns_fw_seen = None;
+            return;
+        };
+        let Some(site) = last.site.as_ref() else {
+            self.dns_fw_due = None;
+            self.dns_fw_seen = None;
+            return;
+        };
+        let existing = self
+            .load_matching_ledger_firewall_policies(&cfg, Some(&site.name))
+            .await;
+        let gate = DnsFirewallGate(Arc::clone(&self.edge), cfg.clone());
+        let out = dns_firewall::reconcile(&client, &site.name, &existing, &gate).await;
+        self.edge
+            .fw
+            .set_unifi_dot_managed(out.read_ok && out.external_dot_armed);
+        if out.read_ok {
+            if !self.edge.state.is_trial() {
+                self.sync_dns_firewall_ledger(&cfg, Some(&site.name), &out.tracked, &out.live_names)
+                    .await;
+            }
+            self.dns_fw_untracked = out.untracked;
+        }
+        if let Some(disabled) = out.dpi_disabled {
+            self.dns_fw_dpi_disabled = disabled;
+        }
+        let err = out.error.as_ref().filter(|e| e.code != code::NOT_GRANTED);
+        let changed = self.set_dns_fw_condition(out.unsupported.as_deref(), self.dns_fw_dpi_disabled, err);
+        if changed {
+            self.edge.heartbeat_now.notify_one();
+        }
+        self.dns_fw_seen = Some(req.authority.clone());
+        let every = Duration::from_secs(u64::from(cfg.refresh_s)).max(self.t.min_refresh);
+        let now = Instant::now();
+        if out.retry {
+            self.dns_fw_due = Some(now + self.dns_fw_backoff);
+            self.dns_fw_backoff = (self.dns_fw_backoff * 2).min(every);
+        } else {
+            self.dns_fw_backoff = self.t.retry;
+            self.dns_fw_due = Some(now + every);
+        }
+    }
+
+    /// Loads tracked/released `FirewallPolicy` entries from `unifi-state.json` when the ledger
+    /// matches `cfg`'s controller origin and `site`.
+    async fn load_matching_ledger_firewall_policies(
+        &self,
+        cfg: &ControllerConfig,
+        site: Option<&str>,
+    ) -> Vec<TrackedResource> {
+        let path = self.edge.layout.unifi_state_json();
+        let expected_origin = picket_unifi::client::Origin::parse(&cfg.url).ok();
+        let expected_site = site.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            let Ok(ledger) = StateLedger::load(&path, ManagedOwner::Edge) else {
+                return Vec::new();
+            };
+            if let (Some(want), Some(have)) = (
+                expected_origin.as_ref(),
+                ledger
+                    .controller_url
+                    .as_deref()
+                    .and_then(|u| picket_unifi::client::Origin::parse(u).ok()),
+            ) && want != &have
+            {
+                return Vec::new();
+            }
+            if expected_site.is_some() && ledger.site.is_some() && ledger.site != expected_site {
+                return Vec::new();
+            }
+            ledger
+                .resources
+                .into_iter()
+                .filter(|r| r.kind == ResourceKind::FirewallPolicy)
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// Persists the edge's tracked and released UniFi DNS firewall policies to
+    /// `data_dir/unifi-state.json` atomically without clobbering `NatRule` or other entries.
+    async fn sync_dns_firewall_ledger(
+        &self,
+        cfg: &ControllerConfig,
+        site: Option<&str>,
+        desired_policies: &[TrackedResource],
+        live_names: &BTreeMap<String, String>,
+    ) {
+        let path = self.edge.layout.unifi_state_json();
+        let url = cfg.url.clone();
+        let generation = cfg.generation.clone();
+        let site = site.map(str::to_owned);
+        let desired_policies = desired_policies.to_vec();
+        let live_names = live_names.clone();
+
+        let res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let mut ledger = match StateLedger::load(&path, ManagedOwner::Edge) {
+                Ok(l) => l,
+                Err(e) => {
+                    tracing::warn!(
+                        "preserving {}: refusing to overwrite unreadable/unsupported ledger ({e})",
+                        path.display()
+                    );
+                    return Ok(());
+                }
+            };
+            if !ledger_matches_controller(&ledger, &url, site.as_deref()) {
+                tracing::warn!(
+                    "preserving {}: recorded controller/site differs from active controller; run cleanup-unifi against the previous controller first",
+                    path.display()
+                );
+                return Ok(());
+            }
+            let existing_extras: HashMap<(String, Option<String>), BTreeMap<String, serde_json::Value>> =
+                ledger
+                    .resources
+                    .iter()
+                    .filter(|r| r.kind == ResourceKind::FirewallPolicy)
+                    .map(|r| ((r.unifi_id.clone(), r.site.clone()), r.extra.clone()))
+                    .collect();
+            let desired_ids: HashSet<String> = desired_policies.iter().map(|r| r.unifi_id.clone()).collect();
+            let mut merged: Vec<TrackedResource> = ledger
+                .resources
+                .into_iter()
+                .filter_map(|mut r| {
+                    if r.kind != ResourceKind::FirewallPolicy {
+                        return Some(r);
+                    }
+                    if desired_ids.contains(&r.unifi_id) {
+                        return None;
+                    }
+                    let name = live_names.get(&r.unifi_id)?;
+                    r.name = Some(name.clone());
+                    Some(r)
+                })
+                .collect();
+            for mut entry in desired_policies {
+                if let Some(extra) = existing_extras.get(&(entry.unifi_id.clone(), entry.site.clone())) {
+                    entry.extra = extra.clone();
+                }
+                merged.push(entry);
+            }
+            ledger.controller_url = Some(url);
+            ledger.controller_generation = Some(generation);
+            ledger.site = site;
+            ledger.resources = merged;
+            ledger.sort_entries();
+            ledger.save_or_remove_atomic(&path, 0o640)?;
+            Ok(())
+        })
+        .await;
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::warn!("writing unifi-state.json: {}", crate::diag::cap_chain(&e));
+            }
+            Err(e) => {
+                tracing::warn!("unifi-state.json task failed: {e}");
+            }
+        }
+    }
+
+    /// Updates `unifi_nat` conditions owned by the managed DNS firewall policy reconciler.
+    /// Returns whether the set of active DNS firewall condition keys changed.
+    fn set_dns_fw_condition(
+        &mut self,
+        unsupported: Option<&str>,
+        dpi_disabled: bool,
+        err: Option<&ControllerError>,
+    ) -> bool {
+        let mut next: BTreeMap<&'static str, serde_json::Value> = BTreeMap::new();
+        if let Some(msg) = unsupported {
+            next.insert(
+                "dns_firewall_unsupported",
+                serde_json::json!({ "detail": crate::diag::truncate(msg, 256) }),
+            );
+        }
+        if dpi_disabled {
+            next.insert(
+                "dns_firewall_dpi_disabled",
+                serde_json::json!({
+                    "detail": "UniFi Deep Packet Inspection (DPI) is disabled; DoH firewall policies cannot inspect encrypted DNS until DPI is enabled"
+                }),
+            );
+        }
+        if let Some(e) = err {
+            next.insert(
+                "dns_firewall_failed",
+                serde_json::json!({
+                    "code": e.code,
+                    "detail": crate::diag::truncate(&e.detail, 256),
+                }),
+            );
+        }
+        if !self.dns_fw_untracked.is_empty() {
+            let resources: Vec<_> = self
+                .dns_fw_untracked
+                .iter()
+                .take(16)
+                .map(|u| {
+                    serde_json::json!({
+                        "kind": u.kind.as_str(),
+                        "unifi_id": crate::diag::cap(&u.unifi_id),
+                        "name": crate::diag::truncate(&u.name, 64),
+                    })
+                })
+                .collect();
+            next.insert(
+                "dns_firewall_untracked",
+                serde_json::json!({
+                    "count": self.dns_fw_untracked.len(),
+                    "resources": resources,
+                }),
+            );
+        }
+        let next_keys: BTreeSet<String> = next.keys().map(|k| (*k).to_owned()).collect();
+        let changed = next_keys != self.dns_fw_held;
+        for k in std::mem::take(&mut self.dns_fw_held) {
+            if !next.contains_key(k.as_str()) {
+                self.edge.conditions.clear(UNIFI_NAT, Some(&k));
+            }
+        }
+        for (k, detail) in next {
+            self.edge.conditions.set(UNIFI_NAT, Some(k), Some(detail));
+            self.dns_fw_held.insert(k.to_owned());
+        }
+        changed
+    }
+
+    /// Loads tracked/released NAT rule `_id`s from `unifi-state.json` when the ledger belongs to
+    /// the same controller origin and site, so Pass 2 orphan detection never falsely flags entries
+    /// (such as released rules already dismissed by Core) that the ledger still accounts for.
+    async fn load_matching_ledger_nat_ids(
+        &self,
+        cfg: &ControllerConfig,
+        site: Option<&str>,
+    ) -> HashSet<String> {
+        let path = self.edge.layout.unifi_state_json();
+        let expected_origin = picket_unifi::client::Origin::parse(&cfg.url).ok();
+        let expected_site = site.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            let Ok(ledger) = StateLedger::load(&path, ManagedOwner::Edge) else {
+                return HashSet::new();
+            };
+            if let (Some(want), Some(have)) = (
+                expected_origin.as_ref(),
+                ledger
+                    .controller_url
+                    .as_deref()
+                    .and_then(|u| picket_unifi::client::Origin::parse(u).ok()),
+            ) && want != &have
+            {
+                return HashSet::new();
+            }
+            if expected_site.is_some() && ledger.site.is_some() && ledger.site != expected_site {
+                return HashSet::new();
+            }
+            ledger
+                .resources
+                .into_iter()
+                .filter(|r| r.kind == ResourceKind::NatRule)
+                .map(|r| r.unifi_id)
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// Persists the edge's owned UniFi NAT rules to `data_dir/unifi-state.json` atomically.
+    ///
+    /// Called only after a live controller NAT read succeeded and outside an unconfirmed update
+    /// trial, so transient outages or rollbacks never wipe tracked IDs needed for cleanup.
+    /// Preserves non-`NatRule` resources, per-entry additive `extra` fields, live previously
+    /// tracked or released NAT rules, and refuses to overwrite an unreadable or newer-format ledger.
+    async fn sync_unifi_state_ledger(
+        &self,
+        cfg: &ControllerConfig,
+        site: Option<&str>,
+        rules: &BTreeMap<String, NatRule>,
+        live_descriptions: &BTreeMap<String, String>,
+    ) {
+        let path = self.edge.layout.unifi_state_json();
+        let url = cfg.url.clone();
+        let generation = cfg.generation.clone();
+        let site = site.map(str::to_owned);
+        let desired_nat: Vec<TrackedResource> = rules
+            .values()
+            .filter(|r| {
+                matches!(
+                    r.state,
+                    RuleState::Owned
+                        | RuleState::Creating
+                        | RuleState::Unproven
+                        | RuleState::Unknown
+                        | RuleState::Released
+                )
+            })
+            .filter_map(|r| {
+                let id = r.rule_id.as_ref()?;
+                let name = live_descriptions
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("{NAT_DESCRIPTION_PREFIX}[{}]", r.marker));
+                Some(TrackedResource {
+                    logical_key: format!("nat:{}:{}", r.network, r.family.as_str()),
+                    kind: ResourceKind::NatRule,
+                    unifi_id: id.clone(),
+                    name: Some(name),
+                    site: site.clone(),
+                    marker: Some(r.marker.clone()),
+                    released: r.state == RuleState::Released,
+                    extra: BTreeMap::new(),
+                })
+            })
+            .collect();
+        let live_descriptions = live_descriptions.clone();
+
+        let res = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let mut ledger = match StateLedger::load(&path, ManagedOwner::Edge) {
+                Ok(l) => l,
+                Err(e) => {
+                    // Never clobber a newer-format or damaged ledger (e.g. after rollback to an
+                    // older release). Keep the on-disk file intact for inspection or re-upgrade.
+                    tracing::warn!(
+                        "preserving {}: refusing to overwrite unreadable/unsupported ledger ({e})",
+                        path.display()
+                    );
+                    return Ok(());
+                }
+            };
+            if !ledger_matches_controller(&ledger, &url, site.as_deref()) {
+                tracing::warn!(
+                    "preserving {}: recorded controller/site differs from active controller; run cleanup-unifi against the previous controller first",
+                    path.display()
+                );
+                return Ok(());
+            }
+            let existing_nat_extras: HashMap<(String, Option<String>), BTreeMap<String, serde_json::Value>> =
+                ledger
+                    .resources
+                    .iter()
+                    .filter(|r| r.kind == ResourceKind::NatRule)
+                    .map(|r| ((r.unifi_id.clone(), r.site.clone()), r.extra.clone()))
+                    .collect();
+            let desired_ids: HashSet<String> = desired_nat.iter().map(|r| r.unifi_id.clone()).collect();
+            // Preserve all non-NAT resources (e.g. additive kinds from newer releases) and any
+            // previously tracked or released NAT rule that is still live on the controller, so a
+            // wiped Core DB or dismissed released rule never drops IDs needed for cleanup/Pass 2.
+            // Rules confirmed absent from the live controller list are pruned automatically.
+            let mut merged: Vec<TrackedResource> = ledger
+                .resources
+                .into_iter()
+                .filter_map(|mut r| {
+                    if r.kind != ResourceKind::NatRule {
+                        return Some(r);
+                    }
+                    if desired_ids.contains(&r.unifi_id) {
+                        return None;
+                    }
+                    let desc = live_descriptions.get(&r.unifi_id)?;
+                    r.name = Some(desc.clone());
+                    Some(r)
+                })
+                .collect();
+            for mut entry in desired_nat {
+                if let Some(extra) = existing_nat_extras.get(&(entry.unifi_id.clone(), entry.site.clone())) {
+                    entry.extra = extra.clone();
+                }
+                merged.push(entry);
+            }
+            ledger.controller_url = Some(url);
+            ledger.controller_generation = Some(generation);
+            ledger.site = site;
+            ledger.resources = merged;
+            ledger.sort_entries();
+            ledger.save_or_remove_atomic(&path, 0o640)?;
+            Ok(())
+        })
+        .await;
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::warn!("writing unifi-state.json: {}", crate::diag::cap_chain(&e));
+            }
+            Err(e) => {
+                tracing::warn!("unifi-state.json task failed: {e}");
+            }
+        }
+    }
+
     /// `unifi_nat`, keyed by each state that needs attention, naming its intent keys or rule
-    /// markers.
+    /// markers (and `untracked` for Pass 2 alert-only untracked `PicketEdge:` NAT rules).
     fn set_nat_condition(
         &mut self,
         results: &BTreeMap<String, NatResult>,
@@ -724,8 +1217,10 @@ impl Worker {
                 by.entry("cleanup_pending").or_default().push(m.as_str());
             }
         }
+        let has_untracked = !self.nat_untracked.is_empty();
         for k in std::mem::take(&mut self.nat_held) {
-            if !by.contains_key(k.as_str()) {
+            let still_held = (k == "untracked" && has_untracked) || by.contains_key(k.as_str());
+            if !still_held {
                 self.edge.conditions.clear(UNIFI_NAT, Some(&k));
             }
         }
@@ -737,40 +1232,64 @@ impl Worker {
             );
             self.nat_held.insert(k.to_owned());
         }
+        if has_untracked {
+            let resources: Vec<_> = self
+                .nat_untracked
+                .iter()
+                .take(16)
+                .map(|u| {
+                    serde_json::json!({
+                        "kind": u.kind.as_str(),
+                        "unifi_id": crate::diag::cap(&u.unifi_id),
+                        "name": crate::diag::truncate(&u.name, 64),
+                    })
+                })
+                .collect();
+            self.edge.conditions.set(
+                UNIFI_NAT,
+                Some("untracked"),
+                Some(serde_json::json!({
+                    "count": self.nat_untracked.len(),
+                    "resources": resources,
+                })),
+            );
+            self.nat_held.insert("untracked".to_owned());
+        }
     }
 
-    /// Saves the write results a failed save left over. True when none is left.
-    async fn save_results(&mut self) -> bool {
+    /// Saves the write results a failed save left over. True when none is left; sets `saved_any`
+    /// when a non-empty batch was persisted.
+    async fn save_results(&mut self, saved_any: &mut bool) -> bool {
         if self.unsaved.is_empty() {
             return true;
         }
         let results = self.unsaved.clone();
-        let r = self
-            .edge
-            .state
-            .update_async(move |s| {
+        if !self
+            .save_state(move |s| {
                 for (id, res) in results {
                     s.unifi_writes_started.retain(|x| *x != id);
                     s.applied.controller_writes.insert(id, res);
                 }
             })
-            .await;
-        match r {
-            Ok(()) => {
-                self.unsaved.clear();
-                true
-            }
-            Err(e) => {
-                tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
-                false
-            }
+            .await
+        {
+            return false;
         }
+        self.unsaved.clear();
+        *saved_any = true;
+        true
     }
 
-    /// Makes the manifest's writes not yet acted on.
+    /// Makes the manifest's writes not yet acted on, coalescing the heartbeat wake to at most one
+    /// notification when the pass finishes so a multi-write batch does not exhaust Core's
+    /// early-heartbeat budget.
     async fn writes(&mut self, req: &ControllerRequests) {
+        let mut wake = HeartbeatWakeGuard {
+            edge: Arc::clone(&self.edge),
+            armed: false,
+        };
         // A result the controller gave is kept until it is saved, and is never made again.
-        if !self.save_results().await {
+        if !self.save_results(&mut wake.armed).await {
             return;
         }
         let Some(client) = self.client.clone() else { return };
@@ -804,11 +1323,11 @@ impl Worker {
                     // Wait for a complete read (one is due on start).
                     None => {
                         self.soon();
-                        return;
+                        break;
                     }
                     // Reads have been failing for a while: what it found may be gone. Wait
                     // for the retries already due to succeed.
-                    Some(_) if !recent => return,
+                    Some(_) if !recent => break,
                     Some(l) if !write::supported(&w.op, &l.capabilities) => Some(ControllerError::new(
                         code::UNSUPPORTED,
                         "the controller has no client groups or device tags for this write",
@@ -836,13 +1355,7 @@ impl Worker {
                         break;
                     }
                     let id = w.id.clone();
-                    if let Err(e) = self
-                        .edge
-                        .state
-                        .update_async(move |s| s.unifi_writes_started.push(id))
-                        .await
-                    {
-                        tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
+                    if !self.save_state(move |s| s.unifi_writes_started.push(id)).await {
                         continue;
                     }
                     wrote = true;
@@ -861,12 +1374,22 @@ impl Worker {
                             })),
                             d.created,
                         ),
+                        // Core couldn't confirm its grant before a request, which wasn't sent:
+                        // the write waits for the next pass, as above (a merge stopped between
+                        // its requests goes on from there).
+                        Err(e) if e.code == code::UNCONFIRMED => {
+                            tracing::debug!("a controller write waits: {}", e.detail);
+                            let id = w.id.clone();
+                            self.save_state(move |s| s.unifi_writes_started.retain(|x| *x != id))
+                                .await;
+                            break;
+                        }
                         Err(e) => failed(e),
                     }
                 }
             };
             self.unsaved.insert(w.id.clone(), res);
-            if !self.save_results().await {
+            if !self.save_results(&mut wake.armed).await {
                 break;
             }
         }
@@ -895,14 +1418,8 @@ impl Worker {
             return;
         }
         let keep: HashSet<String> = ids.iter().map(|s| (*s).to_owned()).collect();
-        if let Err(e) = self
-            .edge
-            .state
-            .update_async(move |s| s.applied.controller_writes.retain(|k, _| keep.contains(k)))
-            .await
-        {
-            tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
-        }
+        self.save_state(move |s| s.applied.controller_writes.retain(|k, _| keep.contains(k)))
+            .await;
     }
 
     /// Writes the controller accepted that this complete read shows done.
@@ -922,7 +1439,7 @@ impl Worker {
                 .site
                 .as_ref()
                 .filter(|s| s.id == w.site)
-                .is_some_and(|s| write::confirms(&w.op, s))
+                .is_some_and(|s| w.op.confirmed_by(s))
             {
                 verified.push(w.id.clone());
             }
@@ -930,23 +1447,56 @@ impl Worker {
         if verified.is_empty() {
             return;
         }
-        if let Err(e) = self
-            .edge
-            .state
-            .update_async(move |s| {
-                for id in verified {
-                    if let Some(r) = s.applied.controller_writes.get_mut(&id)
-                        && r.state == WriteState::Accepted
-                    {
-                        r.state = WriteState::Verified;
-                        r.error = None;
-                    }
+        self.save_state(move |s| {
+            for id in verified {
+                if let Some(r) = s.applied.controller_writes.get_mut(&id)
+                    && r.state == WriteState::Accepted
+                {
+                    r.state = WriteState::Verified;
+                    r.error = None;
                 }
-            })
-            .await
-        {
-            tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
+            }
+        })
+        .await;
+    }
+
+    /// Pass 2 untracked NAT scan and empty-manifest ledger sync after a complete controller read.
+    async fn reconcile_live_nat_after_read(
+        &mut self,
+        cfg: &ControllerConfig,
+        inv: &Inventory,
+        nat_rules: &[nat::Rule],
+    ) {
+        let st = self.edge.state.get();
+        let req = self.edge.controller.requests();
+        let mut known = st.applied.controller_nat_rules.clone();
+        for (m, r) in &st.unifi_nat {
+            known.entry(m.clone()).or_insert_with(|| r.clone());
         }
+        for r in &req.nat_rules {
+            known.entry(r.marker.clone()).or_insert_with(|| r.clone());
+        }
+        let site_name = inv.site.as_ref().map(|s| s.name.as_str());
+        if !self.edge.state.is_trial()
+            && self.edge.controller.requests_known.load(SeqCst)
+            && req.nat.is_empty()
+            && req.nat_rules.is_empty()
+            && st.unifi_nat.is_empty()
+            && st.applied.controller_nat_rules.is_empty()
+        {
+            let live_descriptions: BTreeMap<String, String> = nat_rules
+                .iter()
+                .map(|r| (r.id.clone(), r.description().to_owned()))
+                .collect();
+            self.sync_unifi_state_ledger(cfg, site_name, &BTreeMap::new(), &live_descriptions)
+                .await;
+        }
+        let ledger_ids = self.load_matching_ledger_nat_ids(cfg, site_name).await;
+        self.nat_untracked = nat::find_untracked(nat_rules, &known, site_name)
+            .into_iter()
+            .filter(|u| !ledger_ids.contains(&u.unifi_id))
+            .collect();
+        self.set_nat_condition(&st.applied.controller_nat, &st.applied.controller_nat_rules);
     }
 
     async fn read_and_send(&mut self) {
@@ -962,24 +1512,30 @@ impl Worker {
         let refresh = self.refresh.clone();
         let pending: Vec<String> = std::mem::take(&mut self.pending_macs).into_iter().collect();
         self.last_read = Some(Instant::now());
-        let read_id = format!("{:016x}", rand::random::<u64>());
+        let read_id = picket_api::ids::new_id64();
+        let started_boot = crate::assignment::Now::read().boot;
+        let clock_synced = self.edge.clock.synced();
         let started_at = Timestamp::now();
-        let mut inv = match tokio::time::timeout(
+        let (mut inv, live_nat) = match tokio::time::timeout(
             self.t.read_deadline,
-            read::read(&client, &cfg, read_id.clone()),
+            read::read_with_nat(&client, &cfg, read_id.clone()),
         )
         .await
         {
-            Ok(inv) => inv,
-            Err(_) => Inventory {
-                read_id,
-                generation: cfg.generation.clone(),
-                started_at,
-                observed_at: Timestamp::now().max(started_at),
-                error: Some(ControllerError::new(code::TIMEOUT, "the read took too long")),
-                ..Default::default()
-            },
+            Ok(pair) => pair,
+            Err(_) => (
+                Inventory {
+                    read_id,
+                    generation: cfg.generation.clone(),
+                    started_at,
+                    observed_at: Timestamp::now().max(started_at),
+                    error: Some(ControllerError::new(code::TIMEOUT, "the read took too long")),
+                    ..Default::default()
+                },
+                None,
+            ),
         };
+        inv.clock_synced = clock_synced;
         let mut batches = if inv.complete {
             let (batches, history) = self.topology_batches(&client, &inv).await;
             inv.capabilities.port_history = history;
@@ -994,46 +1550,54 @@ impl Worker {
         }
         self.set_condition(inv.error.as_ref());
         if inv.complete {
+            self.edge.assignment.record_boot_read(&inv.read_id, started_boot);
             self.remember_devices(&inv);
             self.reverify(&inv).await;
             self.last = Some(Arc::new(inv.clone()));
             self.last_at = Some(Instant::now());
+            if self.dns_fw_due.is_none() {
+                self.dns_fw_due = Some(Instant::now());
+            }
+            // The redirects are checked after each complete read, whatever asked for it.
+            self.nat_due = Some(Instant::now());
+            if let Some(ref nat_rules) = live_nat {
+                self.reconcile_live_nat_after_read(&cfg, &inv, nat_rules).await;
+            }
         }
-        let sent = match body {
+        // Whether core took it, and whether it replaced the snapshot with it.
+        let (sent, stored) = match body {
             Ok(body) => match core.post_unifi_inventory(body).await {
-                Ok(()) => true,
+                Ok(ack) => (true, ack.stored),
                 Err(ClientError::Status(s @ (400 | 413))) => {
                     tracing::warn!("core refused the controller read ({s}); reading again later");
-                    false
+                    (false, false)
                 }
                 Err(e) => {
                     tracing::debug!("sending the controller read: {e}");
-                    false
+                    (false, false)
                 }
             },
             Err(e) => {
                 tracing::warn!("encoding the controller read: {}", crate::diag::cap(e));
-                false
+                (false, false)
             }
         };
         let now = Instant::now();
         let every = Duration::from_secs(u64::from(cfg.refresh_s)).max(self.t.min_refresh);
         if inv.complete && sent {
             self.send_topology(&core, batches).await;
+        }
+        // A complete read core kept its older snapshot over (it lacks a capability that one had)
+        // answers no refresh: it is retried as an incomplete one is.
+        if inv.complete && stored {
             self.backoff = self.t.retry;
             self.next_read = Some(now + every);
             if let Some(r) = refresh {
                 if self.refresh.as_ref() == Some(&r) {
                     self.refresh = None;
                 }
-                if let Err(e) = self
-                    .edge
-                    .state
-                    .update_async(move |s| s.applied.controller_refresh = Some(r))
-                    .await
-                {
-                    tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
-                }
+                self.save_state(move |s| s.applied.controller_refresh = Some(r))
+                    .await;
             }
             // MACs the neighbour table showed that this read still doesn't know: once more,
             // shortly, in case the controller hadn't seen them yet.
@@ -1144,7 +1708,7 @@ impl Worker {
             let base = self.topology.base(generation, &site.id, at_ms);
             let (snapshot, macs) = topology::snapshot(base, &places, &inv.read_id, at_ms);
             let mut b = topology::batch(
-                format!("{:016x}", rand::random::<u64>()),
+                picket_api::ids::new_id64(),
                 generation,
                 &site.id,
                 Some((&inv.read_id, at_ms, snapshot)),
@@ -1155,7 +1719,11 @@ impl Worker {
             let ports = self
                 .topology
                 .pending_ports(generation, &site.id, &b.events, now_ms);
-            let held = topology::stale(&places, Some(&ports), at_ms);
+            let mut held = topology::stale(&places, Some(&ports), at_ms);
+            let started_ms = inv.started_at.as_millisecond();
+            for (m, p) in topology::roamed(&places, &b.events, started_ms, at_ms) {
+                held.entry(m).or_insert(p);
+            }
             b.events.retain(|e| {
                 e.source != picket_api::unifi::TopologySource::Snapshot || !held.contains_key(&e.mac)
             });
@@ -1167,6 +1735,7 @@ impl Worker {
                 cursor: cursor.map(|through_ms| crate::state::HistoryCursor {
                     through_ms,
                     caught_up: through_ms >= now_ms,
+                    resume_ms: None,
                 }),
             });
         }
@@ -1183,7 +1752,10 @@ impl Worker {
             cursor,
         } in batches
         {
-            let body = match encode_json(&b) {
+            let body = match serde_json::to_vec(&b)
+                .map_err(std::io::Error::other)
+                .and_then(|j| gzip(&j))
+            {
                 Ok(b) => b,
                 Err(e) => {
                     tracing::warn!("encoding the topology: {}", crate::diag::cap(e));
@@ -1198,21 +1770,15 @@ impl Worker {
                     }
                     if let Some(to) = cursor {
                         let (generation, site) = (b.generation.clone(), b.site.clone());
-                        if let Err(e) = self
-                            .edge
-                            .state
-                            .update_async(move |s| {
-                                crate::state::TopologyCursor::advance(
-                                    &mut s.unifi_topology_cursor,
-                                    &generation,
-                                    &site,
-                                    to,
-                                );
-                            })
-                            .await
-                        {
-                            tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
-                        }
+                        self.save_state(move |s| {
+                            crate::state::TopologyCursor::advance(
+                                &mut s.unifi_topology_cursor,
+                                &generation,
+                                &site,
+                                to,
+                            );
+                        })
+                        .await;
                     }
                 }
                 Ok(_) => tracing::warn!("core acknowledged another topology batch; sending again later"),
@@ -1232,16 +1798,10 @@ struct Batch {
     cursor: Option<crate::state::HistoryCursor>,
 }
 
-/// `fe80::/10`: a link's own, never one a read lists.
-fn is_link_local(a: std::net::Ipv6Addr) -> bool {
-    a.segments()[0] & 0xffc0 == 0xfe80
-}
-
-/// Gzip JSON of `v`.
-fn encode_json<T: serde::Serialize>(v: &T) -> std::io::Result<Bytes> {
-    let json = serde_json::to_vec(v).map_err(std::io::Error::other)?;
+/// Gzip `bytes`.
+fn gzip(bytes: &[u8]) -> std::io::Result<Bytes> {
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    gz.write_all(&json)?;
+    gz.write_all(bytes)?;
     Ok(Bytes::from(gz.finish()?))
 }
 
@@ -1279,6 +1839,37 @@ impl nat::Store for StateStore<'_> {
             ));
         }
         Ok(())
+    }
+}
+
+/// Whether `ledger` can be updated for `(url, site)` without clobbering resources tracked on a
+/// different controller origin or site. Empty ledgers always match.
+fn ledger_matches_controller(ledger: &StateLedger, url: &str, site: Option<&str>) -> bool {
+    if ledger.resources.is_empty() {
+        return true;
+    }
+    if let Some(recorded_url) = ledger.controller_url.as_deref() {
+        let want = picket_unifi::client::Origin::parse(url).ok();
+        let have = picket_unifi::client::Origin::parse(recorded_url).ok();
+        if want.is_none() || have.is_none() || want != have {
+            return false;
+        }
+    }
+    if let (Some(want_site), Some(have_site)) = (site, ledger.site.as_deref())
+        && want_site != have_site
+    {
+        return false;
+    }
+    true
+}
+
+/// Write-authority gate for managed DNS firewall policies ([`may_write`]).
+struct DnsFirewallGate(Arc<Edge>, ControllerConfig);
+
+#[async_trait::async_trait]
+impl dns_firewall::Gate for DnsFirewallGate {
+    async fn may_write(&self) -> Result<(), ControllerError> {
+        may_write(&self.0, &self.1, None).await
     }
 }
 

@@ -967,6 +967,11 @@ export type BundleDef = {
     name?: string;
     purpose?: BundlePurpose;
     /**
+     * Block and allow bundles only: publish a generated Suricata >= 8.0.7 dataset ruleset
+     * archive at `/lists/<id>.suricata.tar.gz`.
+     */
+    suricata_rules?: boolean;
+    /**
      * System bundles can be edited but not deleted (read-only).
      */
     system?: boolean;
@@ -1069,6 +1074,15 @@ export type BundleDetail = {
      * `ok`, `failed`, or `never` (not built yet).
      */
     status: string;
+    /**
+     * The generated Suricata >= 8.0.7 dataset archive's URL path on the downloads port, when the
+     * bundle opts into `suricata_rules`.
+     */
+    suricata_rules_file?: string | null;
+    /**
+     * Counts and SID block metadata of the last generated Suricata ruleset archive, when built.
+     */
+    suricata_rules_stats?: SuricataStats | null;
 };
 
 export type BundleFeed = {
@@ -1199,6 +1213,15 @@ export type BundleStatus = {
      * `ok`, `failed`, or `never` (not built yet).
      */
     status: string;
+    /**
+     * The generated Suricata >= 8.0.7 dataset archive's URL path on the downloads port, when the
+     * bundle opts into `suricata_rules`.
+     */
+    suricata_rules_file?: string | null;
+    /**
+     * Counts and SID block metadata of the last generated Suricata ruleset archive, when built.
+     */
+    suricata_rules_stats?: SuricataStats | null;
 };
 
 export type BundleStatusList = Array<BundleStatus>;
@@ -1573,7 +1596,8 @@ export type ControllerBody = {
  */
 export type ControllerError = {
     /**
-     * `unreachable`, `timeout`, `tls_untrusted`, `unauthorized` (401), `forbidden` (403, or a
+     * `unreachable`, `timeout`, `no_reply` (a write went out and no reply came: it may have
+     * been made), `tls_untrusted`, `unauthorized` (401), `forbidden` (403, or a
      * key that can only read),
      * `not_found`, `incompatible` (an endpoint answered something this release can't read),
      * `truncated` (a list over its bound), `no_secret` (the API key isn't available),
@@ -1896,7 +1920,7 @@ export type DeviceContext = {
     flags: Array<string>;
     /**
      * A gap may reflect `ports_unsupported`, `ports_forbidden`, `ports_unrecognised`,
-     * `truncated`, `unsupported`, `backfill_bound` (the edge's
+     * `truncated`, `unsupported`, `forbidden`, `backfill_bound` (the edge's
      * reasons), `not_observed` (no read covers it), `no_assignment` (the record names no
      * assignment), `assignment_unknown` (core no longer keeps the one it names), `no_identity`.
      */
@@ -5718,8 +5742,8 @@ export type NatResult = {
      */
     conflicts?: Array<string>;
     /**
-     * Picket's own rule was changed or removed outside Picket since the last pass, and was put
-     * back.
+     * Picket's own rule differed from what is wanted (edited outside Picket, or a new listener
+     * target) and needed an update in place on this pass; `error` says if the write failed.
      */
     drift?: boolean;
     error?: ControllerError | null;
@@ -6471,7 +6495,7 @@ export type PreviewBody = {
     name: string;
     policy?: PreviewPolicy;
     /**
-     * The profile a DoH path or DoT name asks for; the source must be allowed it.
+     * The profile DNS name a DoH path or DoT name asks for; the source must be allowed the profile it names.
      */
     profile?: string | null;
     proposed_change?: ImpactBody | null;
@@ -6697,10 +6721,18 @@ export type ProfileDef = {
      * What it is shown in on every page. Nothing but the UI reads it.
      */
     colour?: ProfileColour;
+    /**
+     * The DNS label that names this profile in DoH URLs (`/dns-query/<dns_name>`) and DoT names
+     * (`<dns_name>.<edge_dns.name>`). Defaults to the profile's id when omitted on creation,
+     * preserves the stored value when omitted on update, and can be edited separately from the
+     * immutable internal id.
+     */
+    dns_name?: string;
     firewall?: ProfileFirewall;
     forward_zones?: Array<string>;
     /**
-     * A DNS label that never changes; it appears in DoH URLs and DoT names.
+     * Internal identifier that never changes; UniFi groups and tags, policy tags (`$ctag`),
+     * browser lists and URLs key on it. Use `dns_name` to change the DoH URL and DoT name.
      */
     id?: string;
     /**
@@ -7096,6 +7128,11 @@ export type ProxyDefPage = {
 export type ProxyProtocol = 'socks5' | 'http' | 'https' | 'mtls_tunnel';
 
 /**
+ * PSL section for a public-suffix finding.
+ */
+export type PslSection = 'icann' | 'private';
+
+/**
  * One rule behind a public-suffix block: its text and source line, as the feed lists it now.
  */
 export type PublicSuffixRule = {
@@ -7133,6 +7170,10 @@ export type PublicSuffixView = {
      * `rules`; null when `rules` holds them all.
      */
     rules_cursor?: string | null;
+    /**
+     * PSL section: `icann` or `private`.
+     */
+    section: PslSection;
     suffix: string;
 };
 
@@ -9175,6 +9216,33 @@ export type Summary = {
 };
 
 /**
+ * Statistics stored in `suricata_lists.stats_json` and surfaced via bundle status.
+ */
+export type SuricataStats = {
+    base_sid: number;
+    end_sid: number;
+    exact_domains: number;
+    /**
+     * Emitted IPv4 CIDRs included in the generated rules (excluding CIDRs past the SID cap).
+     */
+    ipv4_cidrs: number;
+    /**
+     * Emitted IPv6 CIDRs included in the generated rules (excluding CIDRs past the SID cap).
+     */
+    ipv6_cidrs: number;
+    narrowed_subtrees: number;
+    omitted_by_pattern: number;
+    omitted_ip_cidrs: number;
+    omitted_ip_runs: number;
+    omitted_patterns: number;
+    omitted_rich: number;
+    omitted_rich_ips: number;
+    rules: number;
+    subs_domains: number;
+    subs_only_domains: number;
+};
+
+/**
  * A `temp_allow` event's data: temporary allows changed since the previous
  * `temp_allow` event (coalesced: at most one a second). Refetch `GET temp-allows` (and a
  * device's or profile's `query-summary`).
@@ -11209,6 +11277,10 @@ export type ListBundlePublicSuffixesData = {
          * Items per page (default 100, 1 to 500; else 400).
          */
         limit?: number;
+        /**
+         * Optional PSL section filter: `icann` or `private`.
+         */
+        section?: 'icann' | 'private';
     };
     url: '/api/ui/v1/bundles/{id}/public-suffixes';
 };
@@ -19349,6 +19421,7 @@ export interface components {
     ProxyDef: ProxyDef;
     ProxyDefPage: ProxyDefPage;
     ProxyProtocol: ProxyProtocol;
+    PslSection: PslSection;
     PublicSuffixRule: PublicSuffixRule;
     PublicSuffixRulePage: PublicSuffixRulePage;
     PublicSuffixView: PublicSuffixView;
@@ -19455,6 +19528,7 @@ export interface components {
     StatusView: StatusView;
     StoreCoverage: StoreCoverage;
     Summary: Summary;
+    SuricataStats: SuricataStats;
     TempAllowEvent: TempAllowEvent;
     TempAllowView: TempAllowView;
     TemporaryAllows: TemporaryAllows;

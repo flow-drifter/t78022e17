@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use self::msg::{Msg, a, aaaa, ede, n, ptr, soa};
 use super::config::{Config, PLAIN_DNS_WARNING, RawConfig};
-use super::presets::{Encrypted, NextDnsParams, nextdns_config, quad9_config};
+use super::presets::{Encrypted, NextDnsParams, cloudflare_security_config, nextdns_config, quad9_config};
 use super::{Module, SERVER_TIMEOUT};
 use picket_provider_sdk::lookup::{
     Answer, Category, DETAIL_MAX, DnsClientError, DnsServer, DnsServerClient, Expect, HttpError, LookupCtx,
@@ -144,6 +144,11 @@ async fn run_fixtures(file: &str, text: &str, cfg: Value) -> usize {
                 );
             }
             "servfail" => assert_eq!(d["rcode"], "SERVFAIL", "{file} {}", c.case),
+            "blocked" | "phishing" if file.starts_with("cloudflare-security-") => {
+                assert_eq!(d["rcode"], "NOERROR", "{file} {}", c.case);
+                assert_eq!(d["answers"], json!(["0.0.0.0"]), "{file} {}", c.case);
+                assert_eq!(d["ede"], json!([{"code": 16}]), "{file} {}", c.case);
+            }
             "blocked" if file.starts_with("nextdns-") => {
                 assert_eq!(d["rcode"], "NOERROR", "{file} {}", c.case);
                 assert_eq!(d["answers"], json!(["0.0.0.0"]), "{file} {}", c.case);
@@ -197,6 +202,37 @@ async fn nextdns_answers_per_transport() {
         };
         assert_eq!(run_fixtures(file, text, nextdns_config(&p).unwrap()).await, 4);
     }
+}
+
+/// Live Cloudflare Security replies: its malware and phishing test names (NOERROR, `0.0.0.0`,
+/// EDE 16), a normal name, NXDOMAIN and a DNSSEC SERVFAIL, per transport.
+#[tokio::test]
+async fn cloudflare_security_answers_per_transport() {
+    for (file, text, t) in [
+        (
+            "cloudflare-security-dot.txt",
+            include_str!("cloudflare-security-dot.txt"),
+            Encrypted::Dot,
+        ),
+        (
+            "cloudflare-security-doh.txt",
+            include_str!("cloudflare-security-doh.txt"),
+            Encrypted::Doh,
+        ),
+    ] {
+        assert_eq!(run_fixtures(file, text, cloudflare_security_config(t)).await, 5);
+    }
+    // Only the EDE marks a block: a bare 0.0.0.0 (an answer without EDNS, or a name whose own
+    // zone says 0.0.0.0) is Clean, as the unfiltered resolver's answer would be.
+    let m = Msg::response(0, "zero.example", 1, 0).rr(1, &ptr(12), 1, 60, &a("0.0.0.0"));
+    let a = lookup(
+        &cloudflare_security_config(Encrypted::Dot),
+        answering(m.build()),
+        "zero.example",
+    )
+    .await
+    .unwrap();
+    assert_eq!(verdict_and_rule(&a), ("clean".into(), None));
 }
 
 #[tokio::test]
@@ -989,6 +1025,38 @@ fn quad9_preset_exactly() {
     let doh = quad9_config(Encrypted::Doh);
     for s in doh["servers"].as_array().unwrap() {
         assert_eq!(s["tls_host"], "dns.quad9.net");
+        assert_eq!(s["path"], "/dns-query");
+    }
+    check(doh).unwrap();
+}
+
+#[test]
+fn cloudflare_security_preset_exactly() {
+    let presets = Module.presets();
+    let cf = presets.iter().find(|p| p.id == "cloudflare-security").unwrap();
+    let (cfg, cat) = (cf.build)(&json!({})).unwrap();
+    assert_eq!(cat, Some(Category::Security));
+    assert_eq!(
+        cfg,
+        json!({"qtype": "A",
+               "rules": [{"id": "blocked", "when": {"ede": [15, 16, 17]}, "verdict": "block"}],
+               "self_test": {"name": "malware.testcategory.com", "expect": "block", "cron": "0 * * * *"}})
+    );
+    assert_eq!((cf.build)(&Value::Null).unwrap().0, cfg);
+    assert!(
+        (cf.build)(&json!({"transport": "doh"})).is_err(),
+        "the transport is the group's"
+    );
+    // As core expands a `cloudflare-security` group.
+    let dot = cloudflare_security_config(Encrypted::Dot);
+    assert_eq!(
+        dot["servers"][0],
+        json!({"ip": "1.1.1.2", "tls_host": "security.cloudflare-dns.com"})
+    );
+    check(dot).unwrap();
+    let doh = cloudflare_security_config(Encrypted::Doh);
+    for s in doh["servers"].as_array().unwrap() {
+        assert_eq!(s["tls_host"], "security.cloudflare-dns.com");
         assert_eq!(s["path"], "/dns-query");
     }
     check(doh).unwrap();

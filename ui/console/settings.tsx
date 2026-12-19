@@ -1,12 +1,14 @@
 import { useLayoutEffect, useState } from "react";
 import { Database, ShieldExclamationPoint, ChartNoAxesCombined, FileCheck } from "lucide-react";
+import { dnsGroups } from "./dns-groups";
 import { defaultGrace } from "./model";
 import { icons } from "./icons";
+import { parseDuration } from "../src/lib/format";
 import { at } from "../src/test/layers";
 import fixtures from "virtual:review-data";
 import { feedCategories, defaultSafety, type SafetySettings } from "./safety";
 import { InlineEdit, MembershipChoices } from "./actions";
-import { categoryName, EmptyOverrides, SettingInput, InheritedField, OverrideFilter, Toggle, Choice, editMark } from "./shared";
+import { AlertLink, Note, categoryName, EmptyOverrides, SettingInput, InheritedField, OverrideFilter, Toggle, Choice, editMark } from "./shared";
 import type { DetailProps } from "./inventory";
 
 type Field = {
@@ -15,7 +17,7 @@ type Field = {
   label: string;
   includes?: string;
   help?: string;
-  type?: "days" | "toggle" | "group";
+  type?: "days" | "duration" | "toggle" | "group";
   min?: number;
   max?: number;
 };
@@ -51,16 +53,6 @@ export const settingsSections: { id: string; name: string; icon: typeof Database
     fields: feedCategories.map((category) => ({ key: category, category, label: categoryName(category) })),
   },
   {
-    id: "alerts",
-    name: "Alerts",
-    icon: icons.alerts,
-    fields: [
-      { key: "feed_stale_days", label: "Stale feed threshold (days)", help: "Picket compares each feed with its usual update pattern. This sets the expected days between false alarms for that feed. A higher value alerts later." },
-      { key: "evidence_per_alert", label: "Evidence records per alert", help: "The maximum number of query records saved with each alert. These copies remain after the query log expires.", min: 2 },
-      { key: "evidence_total_mib", label: "Evidence storage (MiB)", help: "Disk space shared by all alert evidence. If it fills, new alerts can arrive without a saved copy of the query." },
-    ],
-  },
-  {
     id: "firewall",
     name: "Destination firewall",
     icon: icons.networks,
@@ -76,7 +68,32 @@ export const settingsSections: { id: string; name: string; icon: typeof Database
     fields: [
       { key: "audit.enabled", label: "Enable DNSSEC audit", help: "Core checks DNSSEC signatures after the device receives its answer. A failed check raises an alert without delaying the reply.", type: "toggle" },
       { key: "group", label: "Upstream group", help: "Core asks these servers for the keys needed to verify signatures. The servers can see which names Core checks.", type: "group" },
+      {
+        key: "dedupe_window", label: "Audit repeat interval", type: "duration",
+        help: "How long Core reuses a DNSSEC check for the same answer. New answers can be checked sooner. Enter 1m to 30d, for example 72h.",
+      },
       { key: "max_per_minute", label: "Checks per minute", help: "Limits DNS lookups for the audit. Further checks wait in a queue." },
+    ],
+  },
+  {
+    id: "crosscheck",
+    name: "Independent DNS check",
+    icon: icons.queries,
+    fields: [
+      { key: "enabled", label: "Cross-check unsigned answers", type: "toggle",
+        help: "When an unsigned reply says a name is missing or points to a block page, Core can ask a second provider in the background. A disagreement raises an alert. The device keeps its original answer." },
+      { key: "group", label: "Independent upstream group", type: "group",
+        includes: "The second provider sees the names it checks. Choose an encrypted group independent of device DNS." },
+    ],
+  },
+  {
+    id: "resolver",
+    name: "Core DNS",
+    icon: icons.upstreams,
+    fields: [
+      { key: "resolver", label: "Resolve service hostnames", type: "group",
+        includes: "Applies only to direct connections. For proxied requests, the proxy resolves the hostname.",
+        help: "Core uses this default for feed downloads, SQS queues and HTTP lookup providers. A provider’s own DNS group takes precedence. Device DNS is unchanged. If the selected group fails, Core won’t fall back to system DNS." },
     ],
   },
   {
@@ -96,7 +113,16 @@ export function SystemSettings({ ctx, section }: { ctx: Omit<DetailProps, "nameD
   const { data, demo, changed, overridesOnly } = ctx;
   const { settings, stored } = data.settings;
   const [edits, setEdits] = useState<Record<string, Change>>({});
-  const read = (obj: unknown, path: string) => String(at(obj, path)).replace(/(\d)d$/, "$1");
+  function read(obj: unknown, path: string) {
+    const raw = at(obj, path === "resolver" ? "resolver.group" : path);
+    if (path === "resolver") return typeof raw === "string" ? raw : "system";
+    const value = typeof raw === "string" || typeof raw === "number" || typeof raw === "boolean" ? String(raw) : "";
+    if (path === "dnssec.dedupe_window") {
+      const seconds = parseDuration(value);
+      return seconds && seconds % 3600 === 0 ? `${seconds / 3600}h` : value;
+    }
+    return path.startsWith("retention.") ? value.replace(/d$/, "") : value;
+  }
   const [safety, setSafety] = useState(data.safety);
   const references = data.bundles.filter((b) => b.purpose === "reference");
   function differs(category: keyof SafetySettings, base: SafetySettings) {
@@ -105,23 +131,47 @@ export function SystemSettings({ ctx, section }: { ctx: Omit<DetailProps, "nameD
   }
   const modified = ({ path, category }: { path: string; category?: keyof SafetySettings }) =>
     category ? differs(category, defaultSafety) : Object.hasOwn(edits, path) ? edits[path] !== null : stored.includes(path);
-  const sections = settingsSections.map((s) => ({ ...s, fields: s.fields.map((f) => ({ ...f, path: s.id + "." + f.key })) }));
-  const count = sections.flatMap((s) => s.fields).filter((f) => modified(f)).length;
+  const sections = settingsSections.map((s) => ({ ...s, fields: s.fields.map((f) => ({ ...f, path: s.id === "resolver" ? s.id : s.id + "." + f.key })) }));
+
   useLayoutEffect(() => {
     if (section) document.getElementById("settings-" + section)?.scrollIntoView({ block: "start" });
   }, [section]);
+  const { encrypted, independent, unavailable } = dnsGroups(data);
+  const pause = data.alerts.find((a) => a.kind === "crosscheck_paused" && a.state === "open");
+  const enabled = edits["crosscheck.enabled"] === undefined ? settings.crosscheck?.enabled : edits["crosscheck.enabled"] === true;
+  const count = sections.flatMap((s) => s.fields)
+    .filter((f) => (f.path !== "crosscheck.group" || enabled) && modified(f)).length;
   function update(key: string, next: Change) {
     const changes = { ...edits };
     if (stored.includes(key) ? String(next) === read(settings, key) : next === null) Reflect.deleteProperty(changes, key);
     else changes[key] = next;
+    if (key === "crosscheck.enabled" && !next) {
+      if (!stored.includes("crosscheck.group")) Reflect.deleteProperty(changes, "crosscheck.group");
+      if (!stored.includes(key)) Reflect.deleteProperty(changes, key);
+      else changes[key] = null;
+    }
     setEdits(changes);
   }
   function apply() {
+    const second = edits["crosscheck.group"] === undefined ? settings.crosscheck?.group : edits["crosscheck.group"];
+    // A saved, paused group must not prevent changes to unrelated settings.
+    if (enabled && !(pause && second === settings.crosscheck?.group) && !independent.some((g) => g.id === second))
+      throw Error("Choose an independent encrypted upstream group for cross-checks.");
+    const audit = edits["dnssec.group"] === undefined ? settings.dnssec?.group : edits["dnssec.group"] ?? read(defaults, "dnssec.group");
+    if (audit && !encrypted.some((g) => g.id === audit))
+      throw Error("Choose an encrypted group accessible to Core for the DNSSEC audit.");
+    if (edits.resolver && !encrypted.some((g) => g.id === edits.resolver))
+      throw Error("Choose an encrypted upstream group accessible to Core.");
     const patch: Record<string, Record<string, unknown>> = {};
     for (const { id, fields } of sections)
       for (const { path, key, type } of fields) {
         const edit = edits[path];
-        if (edit === undefined) continue;
+        if (edit === undefined || path === "resolver") continue;
+        if (type === "duration" && edit !== null) {
+          const seconds = parseDuration(String(edit));
+          if (seconds === null || !Number.isInteger(seconds) || seconds < 60 || seconds > 30 * 86400)
+            throw Error("Enter an audit repeat interval from 1m to 30d, for example 72h.");
+        }
         const value = edit === null ? null : type === "days" ? `${edit}d` : type ? edit : Number(edit);
         const group = (patch[id] ??= {});
         // The demo API still exposes one duration per record type. Keep its count limits independent.
@@ -132,12 +182,20 @@ export function SystemSettings({ ctx, section }: { ctx: Omit<DetailProps, "nameD
         } else if (key === "audit.enabled") group.audit = { enabled: value };
         else group[key] = value;
       }
-    demo.saveSettings(patch, safety);
+    if (!enabled && patch.crosscheck) patch.crosscheck.group = null;
+    demo.saveSettings(patch, safety, edits.resolver as string | null | undefined);
     setEdits({});
     changed("Changes saved");
   }
   const shown = sections
-    .map((s) => ({ ...s, fields: s.fields.filter((f) => !overridesOnly || modified(f)) }))
+    .map((s) => ({
+      ...s,
+      fields: s.fields.filter((f) => {
+        if (f.path === "crosscheck.group") return enabled;
+        if (!overridesOnly || modified(f)) return true;
+        return f.category ? differs(f.category, data.safety) : Object.hasOwn(edits, f.path);
+      }),
+    }))
     .filter((s) => s.fields.length);
   return (
     <div className="system-settings">
@@ -201,7 +259,7 @@ export function SystemSettings({ ctx, section }: { ctx: Omit<DetailProps, "nameD
                   key={path}
                   label={label}
                   inline
-                  baseline={baseline}
+                  baseline={path === "resolver" ? "Use system DNS" : baseline}
                   description={includes}
                   help={help}
                   reset={modified({ path }) ? () => update(path, null) : undefined}
@@ -211,17 +269,22 @@ export function SystemSettings({ ctx, section }: { ctx: Omit<DetailProps, "nameD
                   ) : type === "group" ? (
                     <Choice
                       label={label}
-                      options={data.groups.map((g) => [g.id, g.name])}
-                      create={{ page: "groups", open: ctx.createDependency }}
+                      inherited={id === "crosscheck" ? "Select a group" : undefined}
+                      options={[
+                        ...(id === "resolver" ? [["system", "Use system DNS"] as [string, string]] : []),
+                        ...data.groups.map((g): [string, string] => [g.id, g.name]),
+                      ]}
+                      unavailable={(group) => unavailable(group, id === "crosscheck")}
+                      create={{ page: "groups", open: ctx.createDependency, encrypted: true, independent: id === "crosscheck" }}
                       value={value}
-                      onChange={(v) => update(path, v)}
+                      onChange={(v) => update(path, id === "resolver" && v === "system" ? null : v)}
                       edited={edited}
                     />
                   ) : (
                     <SettingInput
                       aria-label={label}
-                      type="number"
-                      min={min ?? 1}
+                      type={type === "duration" ? "text" : "number"}
+                      min={type === "duration" ? undefined : min ?? 1}
                       max={max}
                       required
                       value={value}
@@ -232,6 +295,11 @@ export function SystemSettings({ ctx, section }: { ctx: Omit<DetailProps, "nameD
                 </InheritedField>
               );
             })}
+            {id === "crosscheck" && pause && enabled && (
+              <Note severity="warning" title="Checks paused" action={<AlertLink alert={pause} go={ctx.go} />}>
+                Device DNS uses the same provider. Checks resume automatically when the providers are separate.
+              </Note>
+            )}
           </section>
         ))}
       </InlineEdit>

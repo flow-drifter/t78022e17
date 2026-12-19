@@ -211,7 +211,12 @@ impl Env {
     /// Publishes `a` under a lease ending `ttl` seconds from now and waits until the edge holds
     /// it (or, for an ended lease, holds it unusable).
     async fn assign(&self, a: &Assignment, ttl: i64) -> String {
-        let (id, now, m) = self.publish(a, ttl, config(&self.up, None), None);
+        self.assign_with(a, ttl, config(&self.up, None)).await
+    }
+
+    /// [`Self::assign`] with a custom edge config.
+    async fn assign_with(&self, a: &Assignment, ttl: i64, cfg: Value) -> String {
+        let (id, now, m) = self.publish(a, ttl, cfg, None);
         let edge = Arc::clone(self.edge());
         assert!(
             wait_until(T, || edge
@@ -934,6 +939,102 @@ async fn temporary_allows_hold_per_device_and_authorised_profile() {
     env.r.shutdown().await;
 }
 
+/// Renaming a profile's `dns_name` switches DoH/DoT named requests to the new DNS label and
+/// refuses the old one while keeping internal-ID plain DNS, `$ctag` matching, and active
+/// temporary allows for devices still authorised for that profile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn renaming_a_profile_dns_name_switches_named_queries_and_keeps_allows() {
+    use Heard::*;
+    let env = start().await;
+    let edge = Arc::clone(env.edge());
+    let base = assignment();
+    env.assign(&base, 3600).await;
+
+    // Client 2 (192.168.10.6) has ordinary profile `home` and may name `kids`.
+    assert_eq!(
+        env.ask("192.168.10.6", None, Proto::Doh, Some("kids"), "blocked.example")
+            .await,
+        Blocked
+    );
+    edge.allows
+        .upsert(allow("named-kids", 2, "kids", "192.168.10.6"))
+        .unwrap();
+    assert_eq!(
+        env.ask("192.168.10.6", None, Proto::Doh, Some("kids"), "blocked.example")
+            .await,
+        Answered
+    );
+
+    // Rename `kids`'s DNS name to `children` while keeping its internal ID `kids`.
+    let mut cfg = config(&env.up, None);
+    cfg["profiles"]["kids"]["dns_name"] = json!("children");
+    env.assign_with(&base, 3600, cfg.clone()).await;
+    // Wait for the allow re-check to finish synchronously rather than racing it.
+    edge.bypass.recheck_all(&edge).await;
+
+    // Old DNS name is refused over DoH and DoT; the new DNS name routes to `kids` and keeps the
+    // existing temporary allow active.
+    assert_eq!(
+        env.ask("192.168.10.6", None, Proto::Doh, Some("kids"), "old.example")
+            .await,
+        Forbidden
+    );
+    assert_eq!(
+        env.ask("192.168.10.6", None, Proto::Dot, Some("kids"), "old-dot.example")
+            .await,
+        Refused
+    );
+    assert_eq!(
+        env.ask(
+            "192.168.10.6",
+            None,
+            Proto::Doh,
+            Some("children"),
+            "blocked.example"
+        )
+        .await,
+        Answered,
+        "temporary allow for internal profile id stays authorised after dns_name rename"
+    );
+    assert!(
+        edge.allows.list().iter().any(|a| a.allow_id == "named-kids"),
+        "config recheck kept the allow"
+    );
+    // `$ctag` and plain DNS group assignment continue to use the immutable internal ID `kids`.
+    assert_eq!(
+        env.ask(
+            "192.168.10.6",
+            None,
+            Proto::Doh,
+            Some("children"),
+            "tagged.example"
+        )
+        .await,
+        Blocked
+    );
+    assert_eq!(
+        env.ask("192.168.10.5", Some(LAN), Proto::Udp, None, "blocked.example")
+            .await,
+        Blocked
+    );
+
+    // Taking `kids` away from client 2 revokes its temporary allow even under the renamed dns_name.
+    let mut revoked = base;
+    let c2 = revoked.clients.iter_mut().find(|c| c.mac == mac_text(2)).unwrap();
+    c2.allowed.clear();
+    env.assign_with(&revoked, 3600, cfg).await;
+    assert!(
+        wait_until(T, || !edge
+            .allows
+            .list()
+            .iter()
+            .any(|a| a.allow_id == "named-kids"))
+        .await,
+        "loss of authorisation revokes the allow"
+    );
+    env.r.shutdown().await;
+}
+
 /// What stops granting ends what it granted: a lease that lapses while held revokes the
 /// device's allows and clears conflicts (without a new manifest), an assignment the active
 /// config's site doesn't match grants nothing, and an assignment whose profiles the running
@@ -1135,43 +1236,73 @@ async fn an_earlier_lease_end_holds_before_it_is_saved() {
 }
 
 /// The assignment in use bridges its replacement's fetch only under the config it was confirmed
-/// with, and never past a failed fetch or a restart: a new config with a new assignment refuses
-/// until that assignment is in, a fetch that fails refuses (and ends the allows) rather than
-/// keeping what core superseded, and a restart then finds nothing stored to grant.
+/// with, and never past a failed fetch or a restart: a combined config and assignment update keeps
+/// the old pair answering while staging the replacement (with the old lease cleared from
+/// `state.json` first) and publishes the new pair together without cross-pairing or refusal, a
+/// fetch that fails refuses (and ends the allows) rather than keeping what core superseded, and a
+/// restart then finds nothing stored to grant.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replacement_never_pairs_the_old_assignment_with_a_new_config_or_outlives_a_failure() {
     use Heard::*;
+    use picket_edge::assignment::Paired;
     let env = start().await;
     let edge = Arc::clone(env.edge());
     let ask = |from: &'static str, name: &'static str| {
         let env = &env;
         async move { env.ask(from, Some(LAN), Proto::Udp, None, name).await }
     };
-    env.assign(&assignment(), 3600).await;
+    let a1 = env.assign(&assignment(), 3600).await;
+    let c1 = edge.active().config_version.clone().unwrap();
     assert_eq!(ask("192.168.10.5", "ok.example").await, Answered);
 
-    // A config that changed with the assignment: the old one stops while the new one is fetched.
+    // A config that changed with the assignment: the old config keeps serving the old assignment
+    // while the new assignment is fetched (clearing the persisted lease first), and both publish
+    // together without pairing the old assignment with the new config.
     let mut cfg = config(&env.up, None);
     cfg["logging"]["spool_after_s"] = 2.into();
     let mut next = assignment();
     next.clients.push(client(60, &["adults"]));
-    let (id, _, m) = env.publish(&next, 3600, cfg.clone(), Some(Duration::from_secs(3)));
+    let (id, _, m) = env.publish(&next, 3600, cfg.clone(), Some(Duration::from_secs(2)));
+    let c2 = env.core.config_id();
     assert!(
-        wait_until(T, || edge.active().object_id.as_deref() == Some(m.as_str())
-            && edge.assignment.held().is_none())
+        wait_until(T, || env
+            .core
+            .with(|s| s.object_gets.keys().any(|k| k.contains(&id))))
         .await,
-        "the new config runs and the old assignment stops"
+        "the replacement assignment fetch started"
     );
-    env.bundles();
-    assert_eq!(ask("192.168.10.5", "new-config.example").await, Refused);
     assert_eq!(
-        env.record("q", "new-config.example").await["refusal"],
-        "assignment_missing"
+        edge.active().config_version.as_deref(),
+        Some(c1.as_str()),
+        "the new config waits for its replacement assignment"
     );
     assert!(
-        wait_until(T, || edge.assignment.held().is_some_and(|h| h.lease.id == id)).await,
-        "then the new one is in"
+        edge.assignment
+            .held()
+            .is_some_and(|h| h.lease.id == a1 && h.paired == Paired::with(&c1)),
+        "the old assignment stays paired only with the old config"
     );
+    assert!(
+        edge.state.get().unifi_assignment.is_none(),
+        "the superseded lease leaves state.json before the fetch"
+    );
+    assert_eq!(ask("192.168.10.5", "during-stage.example").await, Answered);
+    assert!(
+        wait_until(T, || edge.active().object_id.as_deref() == Some(m.as_str())).await,
+        "then the new config activates"
+    );
+    assert!(
+        edge.assignment
+            .held()
+            .is_some_and(|h| h.lease.id == id && h.paired == Paired::with(&c2)),
+        "the new assignment published atomically with the new config"
+    );
+    assert_eq!(
+        edge.state.get().unifi_assignment.as_ref().map(|l| l.id.as_str()),
+        Some(id.as_str())
+    );
+    assert_eq!(edge.state.get().unifi_assignment_paired, Some(Paired::with(&c2)));
+    env.bundles();
     assert_eq!(ask("192.168.10.5", "ok.example").await, Answered);
 
     // A fetch that fails: nothing grants, the allow ends.
@@ -1259,6 +1390,248 @@ async fn a_query_uses_only_an_assignment_paired_with_its_own_config() {
     let r = resolve_arrived(&edge, &rt, Some("another-config"), ip, Some(LAN), None, None);
     assert_eq!(r.choice, Choice::Refused);
     assert_eq!(r.refusal, Some(picket_api::logs::Refusal::AssignmentMissing));
+    env.r.shutdown().await;
+}
+
+/// A combined config and assignment update answers queries continuously with no refusal gap,
+/// never drops the active assignment or raises `unifi_assignment`, and keeps still-valid allows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn combined_config_and_assignment_update_grants_without_a_gap() {
+    use Heard::*;
+    use picket_api::session::condition_kind::UNIFI_ASSIGNMENT;
+    use picket_edge::assignment::Paired;
+    let env = Arc::new(start().await);
+    let edge = Arc::clone(env.edge());
+    env.assign(&assignment(), 3600).await;
+    edge.allows
+        .upsert(allow("own", 1, "kids", "192.168.10.5"))
+        .unwrap();
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let asker = {
+        let (env, stop) = (Arc::clone(&env), Arc::clone(&stop));
+        tokio::spawn(async move {
+            let mut heard: HashMap<Heard, u32> = HashMap::new();
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let h = env
+                    .ask("192.168.10.5", Some(LAN), Proto::Udp, None, "ok.example")
+                    .await;
+                *heard.entry(h).or_default() += 1;
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            heard
+        })
+    };
+    let watcher = {
+        let (edge, stop) = (Arc::clone(&edge), Arc::clone(&stop));
+        tokio::spawn(async move {
+            let mut saw_none = false;
+            let mut saw_cond = false;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                if edge.assignment.held().is_none() {
+                    saw_none = true;
+                }
+                if edge
+                    .conditions
+                    .snapshot()
+                    .iter()
+                    .any(|c| c.kind == UNIFI_ASSIGNMENT)
+                {
+                    saw_cond = true;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            (saw_none, saw_cond)
+        })
+    };
+
+    let mut cfg = config(&env.up, None);
+    cfg["logging"]["spool_after_s"] = 2.into();
+    let mut next = assignment();
+    next.clients.push(client(60, &["adults"]));
+    let (id, _, m) = env.publish(&next, 3600, cfg, Some(Duration::from_millis(400)));
+    let c2 = env.core.config_id();
+    assert!(
+        wait_until(T, || edge.active().object_id.as_deref() == Some(m.as_str())
+            && edge
+                .assignment
+                .held()
+                .is_some_and(|h| h.lease.id == id && h.paired == Paired::with(&c2)))
+        .await,
+        "combined config and assignment published together"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let heard = asker.await.unwrap();
+    let (saw_none, saw_cond) = watcher.await.unwrap();
+    assert_eq!(heard.get(&Refused), None, "{heard:?}");
+    assert!(heard.get(&Answered).copied().unwrap_or(0) > 20, "{heard:?}");
+    assert!(!saw_none, "held assignment was never absent across the swap");
+    assert!(!saw_cond, "unifi_assignment condition was never raised");
+    assert!(
+        edge.allows.list().iter().any(|a| a.allow_id == "own"),
+        "still-valid allow survived the atomic swap"
+    );
+    let env = Arc::into_inner(env).expect("tasks finished");
+    // A restart without core keeps the atomically committed (C2, A2) pair from disk.
+    let Env { core, up, _d: d, r } = env;
+    drop(edge);
+    r.shutdown().await;
+    core.with(|s| s.forbid_config = true);
+    let r = service::start(
+        Options {
+            config: Some(d.config.clone()),
+            data_dir: Some(d.data.clone()),
+            runtime_dir: d.run.clone(),
+        },
+        tuning(&d),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    let held = r.edge.assignment.held().expect("held after restart");
+    assert_eq!(held.lease.id, id);
+    assert_eq!(held.paired, Paired::with(&c2));
+    let env = Env { core, up, _d: d, r };
+    let edge = Arc::clone(env.edge());
+    assert!(wait_until(T, || edge.active().config_version.as_deref() == Some(c2.as_str())).await);
+    assert!(wait_until(T, || edge.dns.interfaces.available()).await);
+    on_lan(&edge);
+    env.bundles();
+    assert_eq!(ask_lan(&env, "after-atomic-restart.example").await, Answered);
+    env.r.shutdown().await;
+}
+
+/// A query that captured `ActiveState` before a combined config + assignment swap continues to
+/// resolve against its own config's assignment slot after the new config and assignment publish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn captured_query_uses_its_own_config_assignment_across_combined_swap() {
+    use picket_edge::assignment::Paired;
+    use picket_edge::dns::assigned::resolve_arrived_in;
+    use picket_edge::dns::profiles::Choice;
+    let env = start().await;
+    let edge = Arc::clone(env.edge());
+    env.assign(&assignment(), 3600).await;
+    edge.dns.interfaces.set(table());
+    let c1_active = edge.active();
+    let c1_rt = c1_active.dns.clone().unwrap();
+    let c1_ver = c1_active.config_version.as_deref();
+
+    let mut cfg = config(&env.up, None);
+    cfg["logging"]["spool_after_s"] = 2.into();
+    let mut next = assignment();
+    // Move client 1 from kids to adults in the replacement assignment.
+    next.clients[0] = client(1, &["adults"]);
+    let (id, _, m) = env.publish(&next, 3600, cfg, None);
+    let c2 = env.core.config_id();
+    assert!(
+        wait_until(T, || edge.active().object_id.as_deref() == Some(m.as_str())
+            && edge
+                .assignment
+                .held()
+                .is_some_and(|h| h.lease.id == id && h.paired == Paired::with(&c2)))
+        .await
+    );
+    let c2_active = edge.active();
+    let c2_rt = c2_active.dns.clone().unwrap();
+    let c2_ver = c2_active.config_version.as_deref();
+    let ip: IpAddr = "192.168.10.5".parse().unwrap();
+
+    // The suspended query captured on C1 still sees C1's slot (kids).
+    let r1 = resolve_arrived_in(&edge, &c1_active, &c1_rt, c1_ver, ip, Some(LAN), None, None);
+    assert_eq!(r1.choice, Choice::Profile("kids".into()), "{:?}", r1.refusal);
+    // Queries on C2 see C2's slot (adults).
+    let r2 = resolve_arrived_in(&edge, &c2_active, &c2_rt, c2_ver, ip, Some(LAN), None, None);
+    assert_eq!(r2.choice, Choice::Profile("adults".into()), "{:?}", r2.refusal);
+    // Mismatched config version still fails closed.
+    let mismatch = resolve_arrived_in(&edge, &c1_active, &c1_rt, c2_ver, ip, Some(LAN), None, None);
+    assert_eq!(mismatch.choice, Choice::Refused);
+    assert_eq!(
+        mismatch.refusal,
+        Some(picket_api::logs::Refusal::AssignmentMissing)
+    );
+    env.r.shutdown().await;
+}
+
+/// When a combined config and assignment update cannot fetch the new assignment, the superseded
+/// assignment stops granting, its allows end, the new config activates fail-closed, a restart
+/// finds nothing stored, and restoring the assignment recovers cleanly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn combined_update_with_failed_assignment_fetch_fails_closed() {
+    use Heard::*;
+    use picket_api::session::condition_kind::UNIFI_ASSIGNMENT;
+    use picket_edge::assignment::Paired;
+    let env = start().await;
+    let edge = Arc::clone(env.edge());
+    env.assign(&assignment(), 3600).await;
+    edge.allows
+        .upsert(allow("own", 1, "kids", "192.168.10.5"))
+        .unwrap();
+
+    let mut cfg = config(&env.up, None);
+    cfg["logging"]["spool_after_s"] = 2.into();
+    let mut next = assignment();
+    next.clients.push(client(60, &["adults"]));
+    let (bad, _, m) = env.publish(&next, 3600, cfg, Some(Duration::MAX));
+    let c2 = env.core.config_id();
+    let fp = edge.identity.fp_path();
+    let key = format!("assignments/{fp}/{bad}.json");
+
+    assert!(
+        wait_until(T, || edge.active().object_id.as_deref() == Some(m.as_str())
+            && edge.assignment.held().is_none())
+        .await,
+        "new config activates fail-closed without the old assignment"
+    );
+    assert_eq!(ask_lan(&env, "failed-combined.example").await, Refused);
+    assert_eq!(
+        env.record("q", "failed-combined.example").await["refusal"],
+        "assignment_missing"
+    );
+    assert!(
+        wait_until(T, || !edge.allows.list().iter().any(|a| a.allow_id == "own")).await,
+        "superseded assignment's allows end"
+    );
+    assert!(edge.conditions.is_set(UNIFI_ASSIGNMENT, Some("missing")));
+    assert!(edge.state.get().unifi_assignment.is_none());
+
+    // Restart with the replacement still unavailable: nothing stored to grant.
+    let Env { core, up, _d: d, r } = env;
+    drop(edge);
+    r.shutdown().await;
+    let r = service::start(
+        Options {
+            config: Some(d.config.clone()),
+            data_dir: Some(d.data.clone()),
+            runtime_dir: d.run.clone(),
+        },
+        tuning(&d),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert!(r.edge.assignment.held().is_none());
+    let env = Env { core, up, _d: d, r };
+    let edge = Arc::clone(env.edge());
+    assert!(wait_until(T, || edge.dns.interfaces.available()).await);
+    on_lan(&edge);
+    assert_eq!(ask_lan(&env, "restarted-failed.example").await, Refused);
+
+    // Once the replacement becomes available, the active config recovers cleanly.
+    env.core.with(|s| {
+        s.unavailable.remove(&key);
+    });
+    edge.fetch_now.notify_one();
+    assert!(
+        wait_until(T, || edge
+            .assignment
+            .held()
+            .is_some_and(|h| h.lease.id == bad && h.paired == Paired::with(&c2)))
+        .await,
+        "assignment recovered for the active config"
+    );
+    env.bundles();
+    assert_eq!(ask_lan(&env, "recovered.example").await, Answered);
     env.r.shutdown().await;
 }
 
@@ -1599,7 +1972,7 @@ async fn an_assignment_grants_only_under_the_config_it_was_paired_with() {
     on_lan(&edge);
     assert_eq!(ask_lan(&env, "restarted.example").await, Refused);
 
-    // The config comes: it runs, then its assignment is fetched and grants under it alone.
+    // The config comes: its assignment is staged and both publish together, paired with it alone.
     env.core.with(|s| s.by_id.insert(z.clone(), z_bytes));
     assert!(
         wait_until(T, || edge.active().config_version.as_deref() == Some(z.as_str())

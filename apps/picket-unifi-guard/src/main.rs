@@ -4,9 +4,12 @@ mod csp;
 mod files;
 mod install;
 mod iptables;
+mod state;
 mod unifi;
 mod watch;
 
+use std::collections::BTreeSet;
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -15,23 +18,26 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use crate::check::{
-    clear_stale_default_status, format_probe_outcome_line, remove_public_status_file, run_check,
-    run_probe_connect, write_startup_failure_status,
+    BACKSTOP_SNAT_WAIT_ATTEMPTS, clear_stale_default_status, format_ip_list, format_probe_outcome_line,
+    remove_public_status_file, run_check, run_probe_connect, wait_backstop_snat,
+    write_startup_failure_status,
 };
 use crate::config::{
     DEFAULT_BLACKHOLE_IPV4, DEFAULT_CONFIG_PATH, DEFAULT_INSTALL_DIR, DEFAULT_PUBLIC_STATUS_FILE,
-    DEFAULT_STATUS_FILE, DEFAULT_SYSTEMD_DIR, Mode, load_config, parse_probe_target, resolve_uids,
-    set_console_ui_enabled,
+    DEFAULT_STATUS_FILE, DEFAULT_SYSTEMD_DIR, GuardConfig, Mode, ResolvedUids, load_config,
+    parse_probe_target, resolve_uids, set_console_ui_enabled,
 };
 use crate::files::{
-    ApplyFilesOptions, apply_managed_files, print_managed_files_status, remove_managed_files,
+    ApplyFilesOptions, ManagedFilePaths, apply_managed_files, cleanup_untracked_host_files_with,
+    print_managed_files_status, remove_managed_files, with_system_controls,
 };
 use crate::install::{run_install, run_uninstall};
 use crate::iptables::{
     apply_rules, detect_local_gateway_ipv4s, nat_exemption_active, print_status, remove_rules,
 };
+use crate::state::{acquire_controller_lock, load_ledger, state_path_for};
 use crate::unifi::{
-    HttpUnifiClient, ProvisionOptions, acquire_controller_lock, provision_unifi, read_api_key,
+    HttpUnifiClient, ProvisionOptions, cleanup_untracked_unifi_resources, provision_unifi, read_api_key,
     unprovision_unifi,
 };
 use crate::watch::{DEFAULT_DEBOUNCE_SECS, run_watch};
@@ -116,6 +122,24 @@ enum Commands {
         #[arg(long)]
         restore_ntp: bool,
     },
+    /// Inspect or remove untracked UniFi resources and local host files matching PicketGuard prefixes.
+    CleanupOrphans {
+        /// Delete the listed untracked resources/files (default is read-only preview).
+        #[arg(long)]
+        yes: bool,
+        /// Only inspect/clean untracked UniFi controller resources.
+        #[arg(long)]
+        unifi: bool,
+        /// Only inspect/clean untracked local host files.
+        #[arg(long)]
+        files: bool,
+        /// Override backstop.api_key_file from config.
+        #[arg(long)]
+        api_key_file: Option<PathBuf>,
+        /// Target systemd unit directory to scan for untracked guard units/drop-ins.
+        #[arg(long, default_value = DEFAULT_SYSTEMD_DIR)]
+        systemd_dir: PathBuf,
+    },
     /// Watch Linux IPv4 address changes and refresh UniFi's Gateway IPs group in place.
     Watch {
         /// Debounce window in seconds after an IPv4 address event (1-300).
@@ -179,14 +203,6 @@ enum ConsoleUiAction {
     },
 }
 
-fn prior_state_path_for(config_path: &Path) -> PathBuf {
-    config_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new(DEFAULT_INSTALL_DIR))
-        .join("prior-unifi-state.json")
-}
-
 fn record_failure_if_enabled(status_file: Option<&str>, write_public: bool, mode: Mode, msg: &str) {
     write_startup_failure_status(status_file.map(Path::new), write_public, mode, msg);
 }
@@ -239,8 +255,10 @@ fn cmd_apply(config_path: &Path, dry_run: bool) -> Result<bool> {
 
 fn cmd_apply_files(config_path: &Path, dry_run: bool, no_reload: bool, http_only: bool) -> Result<bool> {
     let cfg = load_config(config_path)?;
+    let state_path = state_path_for(config_path);
     let summary = apply_managed_files(
         &cfg,
+        &state_path,
         ApplyFilesOptions {
             dry_run,
             reload: !no_reload,
@@ -301,8 +319,9 @@ fn cmd_apply_files(config_path: &Path, dry_run: bool, no_reload: bool, http_only
     Ok(true)
 }
 
-fn cmd_remove_files() -> Result<bool> {
-    let summary = remove_managed_files()?;
+fn cmd_remove_files(config_path: &Path) -> Result<bool> {
+    let state_path = state_path_for(config_path);
+    let summary = remove_managed_files(&state_path)?;
     remove_public_status_file(Path::new(DEFAULT_PUBLIC_STATUS_FILE))?;
     if !summary.removed_paths.is_empty() {
         println!(
@@ -351,8 +370,10 @@ fn cmd_console_ui(config_path: &Path, enabled: bool, target: ConsoleUiTarget) ->
     if !cfg.console_badge.enabled {
         remove_public_status_file(Path::new(DEFAULT_PUBLIC_STATUS_FILE))?;
     }
+    let state_path = state_path_for(config_path);
     let summary = apply_managed_files(
         &cfg,
+        &state_path,
         ApplyFilesOptions {
             dry_run: false,
             reload: true,
@@ -413,21 +434,44 @@ fn cmd_check(config_path: &Path, repair: bool) -> Result<bool> {
             return Err(err);
         }
     };
-    let prior_path = prior_state_path_for(config_path);
-    run_check(&cfg, &uids, repair, &prior_path)
+    let state_path = state_path_for(config_path);
+    run_check(&cfg, &uids, repair, &state_path)
+}
+
+fn write_status(
+    cfg: &GuardConfig,
+    uids: &ResolvedUids,
+    state_path: &Path,
+    out: &mut impl std::io::Write,
+) -> std::io::Result<()> {
+    print_status(cfg, uids, out)?;
+    print_managed_files_status(cfg, state_path, out)?;
+    if let Some(status_path) = &cfg.check.status_file
+        && let Ok(text) = std::fs::read_to_string(status_path)
+    {
+        writeln!(
+            out,
+            "\n=== Last Health Status ({status_path}) ===\n{}",
+            text.trim()
+        )?;
+    }
+    out.flush()
+}
+
+fn finish_status_output(res: std::io::Result<()>) -> Result<bool> {
+    match res {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(true),
+        Err(err) => Err(err.into()),
+    }
 }
 
 fn cmd_status(config_path: &Path) -> Result<bool> {
     let cfg = load_config(config_path)?;
     let uids = resolve_uids(&cfg)?;
-    print_status(&cfg, &uids);
-    print_managed_files_status(&cfg);
-    if let Some(status_path) = &cfg.check.status_file
-        && let Ok(text) = std::fs::read_to_string(status_path)
-    {
-        println!("\n=== Last Health Status ({status_path}) ===\n{}", text.trim());
-    }
-    Ok(true)
+    let state_path = state_path_for(config_path);
+    let mut out = std::io::stdout().lock();
+    finish_status_output(write_status(&cfg, &uids, &state_path, &mut out))
 }
 
 fn cmd_provision_unifi(
@@ -460,13 +504,32 @@ fn cmd_provision_unifi(
         nat_exemption_ready,
         force_recreate: false,
     };
-    let prior_path = prior_state_path_for(config_path);
-    let _lock = if dry_run {
+    let state_path = state_path_for(config_path);
+    let lock = if dry_run {
         None
     } else {
-        Some(acquire_controller_lock(&prior_path)?)
+        Some(acquire_controller_lock(&state_path)?)
     };
-    provision_unifi(&cfg, &mut client, opts, &local_gateway_ips, Some(&prior_path))?;
+    provision_unifi(&cfg, &mut client, opts, &local_gateway_ips, Some(&state_path))?;
+    drop(lock);
+
+    if !dry_run && !prep_only && cfg.backstop.enabled {
+        let desired_ips = if !cfg.backstop.gateway_ips.is_empty() {
+            &cfg.backstop.gateway_ips
+        } else {
+            &local_gateway_ips
+        };
+        let desired_set: BTreeSet<Ipv4Addr> = desired_ips.iter().copied().collect();
+        let still_missing = wait_backstop_snat(cfg.backstop.blackhole_ipv4, &desired_set);
+        if !still_missing.is_empty() {
+            eprintln!(
+                "FAIL: Layer 2 SNAT backstop rules did not appear in kernel iptables within {}s for gateway IP(s): {}",
+                BACKSTOP_SNAT_WAIT_ATTEMPTS,
+                format_ip_list(&still_missing),
+            );
+            return Ok(false);
+        }
+    }
     Ok(true)
 }
 
@@ -479,9 +542,91 @@ fn cmd_unprovision_unifi(
     let key_path = api_key_file.unwrap_or_else(|| PathBuf::from(&cfg.backstop.api_key_file));
     let api_key = read_api_key(&key_path)?;
     let mut client = HttpUnifiClient::new(&cfg.backstop.controller_url, api_key, cfg.backstop.insecure_tls)?;
-    let prior_path = prior_state_path_for(config_path);
-    let _lock = acquire_controller_lock(&prior_path)?;
-    unprovision_unifi(&cfg, &mut client, restore_ntp, Some(&prior_path))?;
+    let state_path = state_path_for(config_path);
+    let _lock = acquire_controller_lock(&state_path)?;
+    unprovision_unifi(&cfg, &mut client, restore_ntp, Some(&state_path))?;
+    Ok(true)
+}
+
+fn cmd_cleanup_orphans(
+    config_path: &Path,
+    yes: bool,
+    only_unifi: bool,
+    only_files: bool,
+    api_key_file: Option<PathBuf>,
+    systemd_dir: &Path,
+) -> Result<bool> {
+    let do_unifi = only_unifi || !only_files;
+    let do_files = only_files || !only_unifi;
+    let state_path = state_path_for(config_path);
+    let dry_run = !yes;
+    let mut total_found = 0_usize;
+
+    if do_unifi {
+        let cfg = load_config(config_path)?;
+        let key_path = api_key_file.unwrap_or_else(|| PathBuf::from(&cfg.backstop.api_key_file));
+        let key_exists = key_path.try_exists()?;
+        if !key_exists && !only_unifi {
+            println!(
+                "Skipping UniFi controller orphan scan ({} does not exist).",
+                key_path.display()
+            );
+        } else {
+            let api_key = read_api_key(&key_path)?;
+            let mut client =
+                HttpUnifiClient::new(&cfg.backstop.controller_url, api_key, cfg.backstop.insecure_tls)?;
+            let _lock = if yes {
+                Some(acquire_controller_lock(&state_path)?)
+            } else {
+                None
+            };
+            let ledger = load_ledger(&state_path)?;
+            let items = cleanup_untracked_unifi_resources(&cfg, &mut client, &ledger, dry_run)?;
+            total_found += items.len();
+            if items.is_empty() {
+                println!("No untracked UniFi controller resources found.");
+            } else if dry_run {
+                println!(
+                    "Untracked UniFi controller resources matching PicketGuard prefix ({}):",
+                    items.len()
+                );
+                for item in &items {
+                    println!(
+                        "  [dry-run] {}: _id={} name={:?}",
+                        item.kind, item.unifi_id, item.name
+                    );
+                }
+            }
+        }
+    }
+
+    if do_files {
+        let paths = ManagedFilePaths {
+            systemd_dir: Some(systemd_dir),
+            state_path: Some(&state_path),
+            ..ManagedFilePaths::default()
+        };
+        let items =
+            with_system_controls(|controls| cleanup_untracked_host_files_with(paths, controls, dry_run))?;
+        total_found += items.len();
+        if items.is_empty() {
+            println!("No untracked host files found.");
+        } else if dry_run {
+            println!(
+                "Untracked host files matching picket-unifi-guard prefix ({}):",
+                items.len()
+            );
+            for item in &items {
+                println!("  [dry-run] {}", item.path);
+            }
+        }
+    }
+
+    if dry_run && total_found > 0 {
+        println!(
+            "Dry-run only (nothing deleted). Re-run with '--yes' to delete the {total_found} untracked item(s)."
+        );
+    }
     Ok(true)
 }
 
@@ -496,8 +641,9 @@ fn cmd_remove(config_path: &Path, force: bool) -> Result<bool> {
             ));
         }
     };
+    let state_path = state_path_for(config_path);
     remove_rules(blackhole_v4, force)?;
-    let removed = remove_managed_files()?;
+    let removed = remove_managed_files(&state_path)?;
     remove_public_status_file(Path::new(DEFAULT_PUBLIC_STATUS_FILE))?;
     if !removed.removed_paths.is_empty() {
         println!(
@@ -525,7 +671,14 @@ fn cmd_uninstall(config_path: &Path, systemd_dir: &Path, force: bool) -> Result<
             ));
         }
     };
-    run_uninstall(systemd_dir, status_path.as_deref(), blackhole_v4, force)?;
+    let state_path = state_path_for(config_path);
+    run_uninstall(
+        systemd_dir,
+        status_path.as_deref(),
+        blackhole_v4,
+        force,
+        &state_path,
+    )?;
     Ok(true)
 }
 
@@ -553,7 +706,7 @@ fn run(cli: Cli) -> Result<bool> {
             no_reload,
             http_only,
         } => cmd_apply_files(&cli.config, dry_run, no_reload, http_only),
-        Commands::RemoveFiles => cmd_remove_files(),
+        Commands::RemoveFiles => cmd_remove_files(&cli.config),
         Commands::ConsoleUi { action } => match action {
             ConsoleUiAction::Disable { badge_only, csp_only } => cmd_console_ui(
                 &cli.config,
@@ -578,9 +731,16 @@ fn run(cli: Cli) -> Result<bool> {
             api_key_file,
             restore_ntp,
         } => cmd_unprovision_unifi(&cli.config, api_key_file, restore_ntp),
+        Commands::CleanupOrphans {
+            yes,
+            unifi,
+            files,
+            api_key_file,
+            systemd_dir,
+        } => cmd_cleanup_orphans(&cli.config, yes, unifi, files, api_key_file, &systemd_dir),
         Commands::Watch { debounce_secs } => {
-            let prior_path = prior_state_path_for(&cli.config);
-            run_watch(&cli.config, &prior_path, Duration::from_secs(debounce_secs))?;
+            let state_path = state_path_for(&cli.config);
+            run_watch(&cli.config, &state_path, Duration::from_secs(debounce_secs))?;
             Ok(true)
         }
     }
@@ -595,5 +755,69 @@ fn main() -> ExitCode {
             eprintln!("ERROR: {err:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, ErrorKind, Write};
+
+    use super::*;
+    use crate::config::parse_config_str;
+
+    struct FailingWriter {
+        kind: ErrorKind,
+        fail_on_flush: bool,
+    }
+
+    impl Write for FailingWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.fail_on_flush {
+                Ok(buf.len())
+            } else {
+                Err(io::Error::new(self.kind, "boom"))
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.fail_on_flush {
+                Err(io::Error::new(self.kind, "flush boom"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn status_treats_broken_pipe_as_clean_exit_and_propagates_other_io_errors() {
+        let cfg = parse_config_str("{}").unwrap();
+        let uids = ResolvedUids {
+            picket_uid: 880,
+            ntp_uid: None,
+            extra_uids: Default::default(),
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = tmp.path().join("unifi-state.json");
+
+        let mut broken = FailingWriter {
+            kind: ErrorKind::BrokenPipe,
+            fail_on_flush: false,
+        };
+        assert!(finish_status_output(write_status(&cfg, &uids, &state_path, &mut broken)).unwrap());
+
+        let mut denied = FailingWriter {
+            kind: ErrorKind::PermissionDenied,
+            fail_on_flush: false,
+        };
+        let err = finish_status_output(write_status(&cfg, &uids, &state_path, &mut denied)).unwrap_err();
+        let io_err = err.downcast_ref::<io::Error>().expect("io error preserved");
+        assert_eq!(io_err.kind(), ErrorKind::PermissionDenied);
+
+        let mut flush_broken = FailingWriter {
+            kind: ErrorKind::BrokenPipe,
+            fail_on_flush: true,
+        };
+        assert!(finish_status_output(flush_broken.flush()).unwrap());
     }
 }

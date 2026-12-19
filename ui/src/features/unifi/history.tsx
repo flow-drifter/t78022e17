@@ -14,6 +14,7 @@ import { assignmentReason } from "./reasons";
 const gaps = new Map([
   ["truncated", "The controller returned only part of the history."],
   ["unsupported", "The controller did not provide port history."],
+  ["forbidden", "The controller denied access to wireless event history."],
   ["ports_unsupported", "This controller does not provide a wired port timeline."],
   ["ports_forbidden", "The controller denied access to wired port history."],
   ["ports_unrecognised", "Picket could not verify the format or completeness of the wired port history."],

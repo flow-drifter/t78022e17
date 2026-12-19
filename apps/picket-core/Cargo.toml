@@ -59,8 +59,8 @@ picket-lookup.workspace = true
 picket-schedule.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
-clap.workspace = true
-tokio.workspace = true
+clap = { workspace = true, features = ["env"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "fs", "signal"] }
 tokio-util = { workspace = true, features = ["io-util"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -73,7 +73,6 @@ hex.workspace = true
 blake3.workspace = true
 sha2.workspace = true
 ipnet.workspace = true
-publicsuffix.workspace = true
 futures-util.workspace = true
 bytes.workspace = true
 socket2.workspace = true
@@ -87,13 +86,12 @@ aws-credential-types.workspace = true
 rusqlite.workspace = true
 # web
 axum.workspace = true
-hyper.workspace = true
-hyper-util.workspace = true
+hyper = { workspace = true, features = ["server", "http2"] }
+hyper-util = { workspace = true, features = ["server-auto", "http1", "http2"] }
 http.workspace = true
 http-body-util.workspace = true
 tower.workspace = true
 schemars.workspace = true
-rust-embed.workspace = true
 # TLS and crypto
 rustls.workspace = true
 rustls-pki-types.workspace = true
@@ -101,13 +99,12 @@ tokio-rustls.workspace = true
 rcgen.workspace = true
 x509-parser.workspace = true
 argon2.workspace = true
-chacha20poly1305.workspace = true
+aws-lc-rs.workspace = true
 picket-release.workspace = true
 minisign-verify.workspace = true
 flate2.workspace = true
-# Instance backups (decision record 0240): tar.zst, pure Rust.
+# Instance backups (docs/decisions/0240-instance-backup-and-restart-recovery.md): USTAR + zstd, pure Rust.
 ruzstd.workspace = true
-tar.workspace = true
 # HTTPS feed downloads and provider URLs
 reqwest.workspace = true
 async-trait.workspace = true
@@ -117,7 +114,7 @@ percent-encoding.workspace = true
 # `dnssec-aws-lc-rs`, core only) and the messages its adapter reads and writes
 hickory-net.workspace = true
 hickory-proto.workspace = true
-rustix = { workspace = true, features = ["termios", "param"] }
+rustix = { workspace = true, features = ["process", "termios", "param"] }
 # the wire check's independent decode of logged answers (core.md §6; build-and-test.md §2: core only)
 domain.workspace = true
 # the reply a client got, rebuilt from the logged answer as the edge served it (core.md §6)
@@ -131,10 +128,11 @@ allocation-counter.workspace = true
 picket-bundle = { workspace = true, features = ["testkit"] }
 aws-sigv4.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["test-util", "process"] }
 # `connect_async` for the UI WebSocket tests (the workspace has only `handshake`)
 tokio-tungstenite = { workspace = true, features = ["connect"] }
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["json"] }
+rusqlite = { workspace = true, features = ["functions"] }
 futures-util.workspace = true
 # a signed test release (core.md §5)
 minisign.workspace = true
@@ -143,8 +141,6 @@ picket-edge = { workspace = true, features = ["testkit"] }
 picket-unifi = { workspace = true, features = ["testkit"] }
 # scripted lookup modules for core's async-lookup tests (core.md §7)
 picket-lookup = { workspace = true, features = ["testkit"] }
-# `/metrics` read by a Prometheus text parser (build-and-test.md §5 Metrics; never in runtime code)
-prometheus-scraper.workspace = true
 # this crate's own test server for its integration tests (feature `testkit` above)
 picket-core = { path = ".", features = ["testkit"] }
 # the golden timestamp tables of the chrono → jiff compatibility tests (README §2)

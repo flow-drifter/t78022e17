@@ -7,17 +7,19 @@ import type { BundleDef, LogRecord } from "../src/api/types";
 import type { components, LogTotals, Protection, Reach } from "../src/api/schema";
 import { diagnostics } from "./diagnostics";
 import { withInvestigate } from "./investigate";
+import { edgeMetrics } from "./edge-metrics";
 import { withNetwork } from "./network";
 import { lists, safetyChecks } from "./lists";
 import { protect, wouldBlocks } from "./protect";
 import { withSession } from "./session";
 import { demoRetentionH, withRevisions, withSettingsVersion, withSystem } from "./system";
-import { APPLY_MS, LISTED, PUBLISH_MS, hex, iso, lastSeenOf, logCursorKey, pageByKey, settleBuild, startBuild, type DemoBundle, type DemoState } from "./seed";
+import { APPLY_MS, LISTED, PUBLISH_MS, hex, iso, lastSeenOf, logCursorKey, pageByKey, publishConfig, settleBuild, startBuild, type DemoBundle, type DemoState } from "./seed";
 import { rolloutFromNamed, rolloutItem } from "../src/test/rollout";
 import { lookupsOf, traceOf } from "./trace";
 import { deviceIdOf, deviceMacOf, gatewayOf, uniFi } from "./unifi";
 import { presetLayerOf, resolveLayers } from "../src/test/layers";
 import { intents } from "./intents";
+import { badWindow, windowOf } from "./window";
 import { edgeIntentView, edgeView as edgeResolvedView, profileIntentView, profileView } from "../src/test/local-core";
 
 export interface Answer {
@@ -34,8 +36,9 @@ const LOOKUP_MANAGED = ["id", "name", "module", "preset", "cache_generation", "l
 
 /**
  * The preset layer a `dns` draft's reference gives, as core's presets build it (the captured
- * `quad9`; `nextdns` from the module's code, providers/lookup/dns/src/presets.rs), null
- * for none, or undefined for a reference the demo cannot build.
+ * `quad9`; `cloudflare-security` and `nextdns` from the module's code,
+ * providers/lookup/dns/src/presets.rs), null for none, or undefined for a reference the demo
+ * cannot build.
  */
 function dnsPresetLayer(fixtures: Record<string, unknown>, preset: unknown): { id: string; layer: Rec } | null | undefined {
   if (preset === undefined || preset === null) return null;
@@ -44,6 +47,14 @@ function dnsPresetLayer(fixtures: Record<string, unknown>, preset: unknown): { i
   if (typeof params !== "object" || Array.isArray(params)) return undefined;
   if (ref.id === "quad9" && Object.keys(params).length === 0) {
     return { id: "quad9", layer: presetLayerOf((fixtures["POST /lookup-providers/resolve (quad9)"] as { body: Parameters<typeof presetLayerOf>[0] }).body) };
+  }
+  if (ref.id === "cloudflare-security" && Object.keys(params).length === 0) {
+    const config: Rec = {
+      qtype: "A",
+      rules: [{ id: "blocked", when: { ede: [15, 16, 17] }, verdict: "block" }],
+      self_test: { name: "malware.testcategory.com", expect: "block", cron: "0 * * * *" },
+    };
+    return { id: "cloudflare-security", layer: { config, category: "security" } };
   }
   if (ref.id === "nextdns" && Object.keys(params).every((k) => k === "self_test")) {
     const name = typeof params.self_test === "string" ? params.self_test.trim() : "";
@@ -74,7 +85,7 @@ function dnsDraft(fixtures: Record<string, unknown>, body: unknown) {
   const managed = Object.fromEntries(Object.entries(draft).filter(([k]) => LOOKUP_MANAGED.includes(k)));
   const overrides = Object.fromEntries(Object.entries(draft).filter(([k]) => !LOOKUP_MANAGED.includes(k)));
   const { inherited, effective, provenance } = resolveLayers(defaults, preset, overrides);
-  const title = preset?.id === "quad9" ? "Quad9" : "NextDNS";
+  const title = ({ quad9: "Quad9", "cloudflare-security": "Cloudflare Security" } as Record<string, string>)[preset?.id ?? ""] ?? "NextDNS";
   return {
     stored: draft,
     inherited,
@@ -96,12 +107,6 @@ function settle(s: DemoState, now: number) {
     const c = s.config[e.def.id ?? ""];
     if (c && c.activeAt === null && e.online && now >= c.namedAt + APPLY_MS - PUBLISH_MS) c.activeAt = c.namedAt + APPLY_MS - PUBLISH_MS;
   }
-}
-
-/** A configuration change: core names a new configuration for every edge; online edges apply it shortly. */
-function publishConfig(s: DemoState, now: number) {
-  s.configSeq += 1;
-  for (const e of s.edges) s.config[e.def.id ?? ""] = { id: hex(`config:${s.configSeq}`), namedAt: now, activeAt: null };
 }
 
 /** A bundle's entries as its build stored them: shards in memory, none on disk. */
@@ -127,7 +132,7 @@ function bundleStatus(s: DemoState, b: DemoBundle, now: number, detail: boolean)
     built_at: iso(b.builtAt),
     bundle: b.def.id,
     error: null,
-    feed_runs: Object.fromEntries(Object.keys(b.built).map((f) => [f, 3])),
+    feed_runs: b.runs,
     head: b.head,
     open_alerts: 0,
     stats: { ...captured?.stats, entries_read: keys, hot_keys: keys, hot_bytes: bytes, edge_mem_bytes: bytes, shards: shards.length },
@@ -211,10 +216,8 @@ function detailOf(s: DemoState, r: LogRecord) {
   };
 }
 
-const WINDOW_S: Record<string, number> = { "1h": 3600, "6h": 21_600, "24h": 86_400, "72h": 259_200 };
-
-function inWindow(s: DemoState, q: URLSearchParams, now: number): LogRecord[] {
-  const from = now - (WINDOW_S[q.get("window") ?? "24h"] ?? 86_400) * 1000;
+function inWindow(s: DemoState, q: URLSearchParams, span: number, now: number): LogRecord[] {
+  const from = now - span * 1000;
   const edge = q.get("edge");
   return s.logs.filter((r) => Date.parse(r.ts) >= from && (!edge || edge === "all" || r.edge === edge));
 }
@@ -236,8 +239,7 @@ function top(records: LogRecord[], key: (r: LogRecord) => string | null | undefi
     .map(([k, v]) => ({ key: k, count: v.count, ...(v.bundle ? { bundle: v.bundle } : {}) }));
 }
 
-function decisionLines(records: LogRecord[], q: URLSearchParams, now: number) {
-  const span = WINDOW_S[q.get("window") ?? "24h"] ?? 86_400;
+function decisionLines(records: LogRecord[], span: number, now: number) {
   const step = span <= 3600 ? 60 : span <= 21_600 ? 300 : span <= 86_400 ? 900 : 3600;
   const start = Math.floor((now / 1000 - span) / step) * step;
   const buckets = Math.ceil(span / step);
@@ -311,9 +313,9 @@ const DAY = 86_400_000;
 const lastDay = (now: number) => ({ from: iso(now - DAY), to: iso(now), step_s: 3600, retained_from: null, clipped: false, complete: true, incomplete_reason: null });
 
 /** A device's protection: the profiles its retained queries got, and how the edge chose each. */
-function protectionOf(s: DemoState, device: string, q: URLSearchParams, now: number): Protection {
+function protectionOf(s: DemoState, device: string, q: URLSearchParams, span: number, now: number): Protection {
   const observed: Protection["observed"] = [];
-  for (const r of inWindow(s, q, now)) {
+  for (const r of inWindow(s, q, span, now)) {
     if (r.device !== device) continue;
     const row = observed.find((o) => o.edge === r.edge && o.listener === r.listener && o.profile === r.profile && o.selected === r.selected);
     if (row) row.queries++;
@@ -341,8 +343,7 @@ function reachOf(s: DemoState, profile: string, now: number): Reach {
   return { profile, devices, by_reason, devices_total: new Set(devices.map((d) => d.device)).size, complete: true, range: lastDay(now) };
 }
 
-function metrics(q: URLSearchParams, now: number) {
-  const span = WINDOW_S[q.get("window") ?? "24h"] ?? 86_400;
+function metrics(q: URLSearchParams, span: number, now: number) {
   const step = span <= 3600 ? 60 : span <= 21_600 ? 300 : span <= 86_400 ? 900 : 3600;
   const start = Math.floor((now / 1000 - span) / step) * step;
   const n = Math.ceil(span / step);
@@ -354,9 +355,10 @@ function metrics(q: URLSearchParams, now: number) {
       const wobble = Math.sin(i * 1.7 + k * 2.1) * 0.25 + Math.sin(i * 0.31 + k) * 0.2;
       return [start + i * step, Math.max(0, Math.round(scale * (0.75 + 0.5 * day + wobble) * 10) / 10)];
     });
-    return { name, labels: {}, edge: null, points };
+    return { name, labels: {}, edge: q.get("edge"), points };
   });
-  return { step_s: step, series };
+  const body = { step_s: step, series };
+  return q.get("edge") ? edgeMetrics(body) : body;
 }
 
 function fixture(s: DemoState, path: string, q: URLSearchParams): Answer | null {
@@ -379,29 +381,45 @@ function fixture(s: DemoState, path: string, q: URLSearchParams): Answer | null 
  * area's (demo/system.ts) around everything else. Each answers what is its own and passes on the rest.
  */
 export function handle(s: DemoState, method: string, rawPath: string, q: URLSearchParams, body: unknown, now = Date.now()): Answer {
-  const before = { ...s.config };
+  // What earlier changes set off by now comes first, so the effects below are this request's own.
+  settle(s, now);
+  const before = { config: { ...s.config }, builds: new Map(s.bundles.map((b) => [b, b.next])) };
   const a = withSession(withInvestigate(withRevisions(withSettingsVersion(withNetwork(withSystem(rest), publishConfig)))))(s, method, rawPath, q, body, now);
   return method === "GET" ? a : withEffects(s, rawPath, before, a);
 }
 
 /**
- * A configuration write's answer with what the change sets in motion (`Effects`): the edges it named
- * a new configuration for, and the revision their statuses report from then on. A bundle's save has
- * none: it reaches the edges with its build, not with a configuration.
+ * A configuration write's answer with what the change sets in motion (`Effects`): the bundles it
+ * builds again, the edges it names a new configuration for (now, or once those builds are
+ * published) and the revision their statuses report from then on. A bundle's save has none: it
+ * reaches the edges with its build, not with a configuration.
  */
-function withEffects(s: DemoState, path: string, before: DemoState["config"], a: Answer): Answer {
-  const changed = Object.entries(s.config).filter(([edge, c]) => c.id !== before[edge]?.id);
+function withEffects(s: DemoState, path: string, before: { config: DemoState["config"]; builds: Map<DemoBundle, DemoBundle["next"]> }, a: Answer): Answer {
+  const changed = Object.entries(s.config).filter(([edge, c]) => c.id !== before.config[edge]?.id);
   const outcome = Array.isArray((a.body as { warnings?: unknown } | undefined)?.warnings) && !path.startsWith("/bundles");
   if (a.status >= 300 || !(outcome || (path === "/settings" && changed.length > 0))) return a;
+  const builds = s.bundles.filter((b) => b.next && b.next !== before.builds.get(b));
+  const edges = s.edges.map((e) => e.def.id ?? "").filter((edge) => changed.some(([x]) => x === edge) || builds.some((b) => Object.hasOwn(b.named, edge)));
   const effects: components["schemas"]["Effects"] = {
-    builds: [],
-    edges: changed.map(([edge]) => edge),
+    builds: builds.map((b) => b.def.id ?? ""),
+    edges,
     edge_configs: Object.fromEntries(changed.map(([edge, c]) => [edge, c.id])),
     blocked: {},
-    none: changed.length === 0,
-    revision: s.configSeq,
+    none: builds.length === 0 && edges.length === 0,
+    // A change that waits for its builds is in the configuration named once they are published.
+    revision: changed.length === 0 && builds.length > 0 ? s.configSeq + 1 : s.configSeq,
   };
   return { ...a, body: { ...(a.body as object), effects } };
+}
+
+/**
+ * The UI events core has sent by `now` that the demo has not yet (demo/plugin.ts sends them on the
+ * events socket): a `bundle_version` for each build that ended, so a page showing the bundle
+ * reads it again.
+ */
+export function uiEvents(s: DemoState, now = Date.now()): components["schemas"]["UiEventFrame"][] {
+  settle(s, now);
+  return s.builtSince.splice(0).map((b) => ({ type: "bundle_version", data: { bundle: b.def.id ?? "", head: b.head, published: true, stats: bundleStatus(s, b, now, false).stats } }));
 }
 
 function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams, body: unknown, now: number): Answer {
@@ -462,9 +480,12 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
       const seen = devicesOf(s).find((x) => x.key === mac) ?? { key: mac, mac, macs: [mac], addresses: [], queries: 0, blocked: 0 };
       return ok({ ...seen, id: seg[1] });
     }
+    // The endpoints that take a chart window refuse one core does not know.
+    const span = windowOf(q);
     if (seg[0] === "devices" && seg[2] === "protection") {
       const mac = deviceMacOf(s, seg[1] ?? "");
-      return mac ? ok(protectionOf(s, mac, q, now)) : notFound("device");
+      if (!mac) return notFound("device");
+      return span === null ? badWindow : ok(protectionOf(s, mac, q, span, now));
     }
     if (seg[0] === "profiles" && seg[2] === "reach") return ok(reachOf(s, seg[1] ?? "", now));
     if (path === "/feeds") return ok(page(s.feeds));
@@ -480,19 +501,6 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
       if (!b) return notFound("bundle");
       if (seg.length === 2) return ok(b.def);
       if (seg[2] === "status") return ok(bundleStatus(s, b, now, true));
-      if (seg[2] === "explain") {
-        const name = (q.get("name") ?? "").toLowerCase().replace(/\.$/, "");
-        const l = LISTED[name];
-        const hit = l && l.bundle === b.def.id && (b.def.feeds ?? []).some((f) => f.feed === l.feed);
-        return ok({
-          bundle: b.def.id,
-          name,
-          outcome: hit ? "block" : "none",
-          step: hit ? "block" : null,
-          feed_runs: Object.fromEntries((b.def.feeds ?? []).map((f) => [f.feed ?? "", 3])),
-          matches: hit ? [{ feed: l.feed, rule: l.rule, line: l.line, role: "decisive", format: "adblock", rule_type: "dns", value: name }] : [],
-        });
-      }
       if (seg[2] === "safety-findings") return ok({ alerts: [], counts: { warn: 0, allow: 0, complete: true }, findings: page([]) });
     }
     if (path === "/logs") return ok(searchLogs(s, q));
@@ -507,16 +515,18 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
       return ok(page(s.alerts.filter((a) => (!state || a.state === state) && (!area || a.area === area))));
     }
     if (path === "/top") {
-      const records = inWindow(s, q, now);
+      if (span === null) return badWindow;
+      const records = inWindow(s, q, span, now);
       const kind = q.get("kind");
       if (kind === "clients") return ok({ items: top(records, (r) => r.device).map((t) => ({ ...t, id: deviceIdOf(s, t.key) })) });
       return ok({ items: top(records.filter((r) => (kind === "blocked" ? r.decision === "block" : r.decision === "allow")), (r) => r.qname) });
     }
     if (path === "/query-summary") {
+      if (span === null) return badWindow;
       const device = deviceMacOf(s, q.get("device"));
       const profile = q.get("profile");
-      const records = inWindow(s, q, now).filter((r) => (device ? r.device === device : profile ? r.profile === profile : true));
-      const d = decisionLines(records, q, now);
+      const records = inWindow(s, q, span, now).filter((r) => (device ? r.device === device : !profile || r.profile === profile));
+      const d = decisionLines(records, span, now);
       const devices = new Map<string, { key: string; queries: number; blocked: number }>();
       for (const r of records) {
         const k = r.device ?? r.source_addr;
@@ -536,7 +546,7 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
         temporary_allows: [],
       });
     }
-    if (path === "/metrics") return ok(metrics(q, now));
+    if (path === "/metrics") return span === null ? badWindow : ok(metrics(q, span, now));
     if (path === "/temp-allows") return ok(page([]));
     return fixture(s, path, q) ?? notFound("UI API endpoint");
   }

@@ -56,6 +56,9 @@ use picket_api::unifi_nat::{
 };
 
 use picket_unifi::api::{Meta, nat_path};
+use picket_unifi::ledger::{
+    LiveResource, ManagedOwner, ResourceKind, TrackedResource, UntrackedResource, find_untracked_resources,
+};
 
 use super::client::{ControllerClient, MAX_SMALL, code, decode, error};
 use super::read::MAX_META_BYTES;
@@ -81,7 +84,17 @@ pub struct Context {
     pub generation: String,
     /// Unix seconds, for results.
     pub now: i64,
+    /// Seconds on the boot clock, which `absent` is measured on: a wall clock stepped meanwhile
+    /// doesn't cut the wait short.
+    pub boot: i64,
+    /// The creates without an id that earlier passes found no rule for, by marker, and since
+    /// when (`boot`): [`Outcome::absent`] of the pass before.
+    pub absent: BTreeMap<String, i64>,
 }
+
+/// How long a create without an id, whose answer was lost, stays `creating` while no rule
+/// carries its marker: a controller may make it late, and only a rule found can be removed.
+pub const LOST_CREATE_S: i64 = 10 * 60;
 
 fn family_text(f: Family) -> &'static str {
     match f {
@@ -94,7 +107,7 @@ fn family_text(f: Family) -> &'static str {
 pub fn desired_body(intent: &NatIntent, target: SocketAddr, marker: &str) -> Value {
     json!({
         "type": "DNAT",
-        "description": format!("{NAT_DESCRIPTION_PREFIX} [{marker}]"),
+        "description": format!("{NAT_DESCRIPTION_PREFIX}[{marker}]"),
         "enabled": true,
         "exclude": false,
         "logging": false,
@@ -333,10 +346,6 @@ async fn send(
     decode(path, &r)
 }
 
-fn new_marker() -> String {
-    format!("{:016x}", rand::random::<u64>())
-}
-
 fn tag(marker: &str) -> String {
     format!("[{marker}]")
 }
@@ -358,8 +367,56 @@ pub struct Outcome {
     pub rules: BTreeMap<String, NatRule>,
     /// What `state.json` keeps after the pass: the rules core hasn't acknowledged as they are.
     pub local: BTreeMap<String, NatRule>,
+    /// Live descriptions of rules observed on the controller at the end of the pass, keyed by `_id`.
+    pub live_descriptions: BTreeMap<String, String>,
+    /// Untracked NAT rules matching [`ManagedOwner::Edge`] (`PicketEdge:`) that are not owned by
+    /// this edge. Never auto-deleted (Pass 2 alert-only detection).
+    pub untracked: Vec<UntrackedResource>,
+    /// Whether this pass successfully read the controller's live NAT rule list.
+    pub read_ok: bool,
+    /// [`Context::absent`] after this pass.
+    pub absent: BTreeMap<String, i64>,
     /// Something failed and should be retried soon.
     pub retry: bool,
+}
+
+/// Pass 2: finds live NAT rules carrying [`ManagedOwner::Edge`]'s prefix (`PicketEdge:`) whose
+/// `_id` is not currently tracked or released in `tracked`.
+pub fn find_untracked(
+    rules: &[Rule],
+    tracked: &BTreeMap<String, NatRule>,
+    site: Option<&str>,
+) -> Vec<UntrackedResource> {
+    let live: Vec<LiveResource> = rules
+        .iter()
+        .map(|r| LiveResource {
+            kind: ResourceKind::NatRule,
+            unifi_id: r.id.clone(),
+            name: r.description().to_owned(),
+            site: site.map(str::to_owned),
+        })
+        .collect();
+    // Account for every non-Removed rule with an assigned id (Owned, Unproven, Unknown, Creating,
+    // and Released). A Released rule was handed over to the administrator, so it must never be
+    // flagged as an untracked orphan even if its description still starts with `PicketEdge:`.
+    let known: Vec<TrackedResource> = tracked
+        .values()
+        .filter(|r| r.state != RuleState::Removed)
+        .filter_map(|r| {
+            let id = r.rule_id.as_ref()?;
+            Some(TrackedResource {
+                logical_key: format!("nat:{}:{}", r.network, r.family.as_str()),
+                kind: ResourceKind::NatRule,
+                unifi_id: id.clone(),
+                name: None,
+                site: site.map(str::to_owned),
+                marker: Some(r.marker.clone()),
+                released: r.state == RuleState::Released,
+                extra: BTreeMap::new(),
+            })
+        })
+        .collect();
+    find_untracked_resources(ManagedOwner::Edge, &[], &live, &known)
 }
 
 /// The rules the pass works from: core's, with what this edge learnt since (a create's id, a
@@ -422,6 +479,7 @@ pub async fn reconcile(
     let mut out = Outcome {
         rules: candidates(known, local, &ctx.generation),
         local: local.clone(),
+        absent: ctx.absent.clone(),
         ..Default::default()
     };
     let wanted: BTreeSet<&str> = intents.iter().map(|i| i.key.as_str()).collect();
@@ -461,7 +519,10 @@ pub async fn reconcile(
             break 'site;
         };
         let mut rules = match list(client, &name).await {
-            Ok(Some(r)) => r,
+            Ok(Some(r)) => {
+                out.read_ok = true;
+                r
+            }
             Ok(None) => {
                 fail_all(
                     &mut out,
@@ -476,7 +537,7 @@ pub async fn reconcile(
                 break 'site;
             }
         };
-        prove(ctx, &rules, &mut out.rules);
+        prove(ctx, &rules, &mut out.rules, &mut out.absent);
         for intent in &intents {
             let r = one(client, ctx, &name, intent, &mut rules, &mut out, store).await;
             out.retry |= r.state == NatState::Failed || r.state == NatState::Accepted;
@@ -510,8 +571,30 @@ pub async fn reconcile(
             .map(|(m, _)| m.clone())
             .collect();
         for m in gone {
+            // A duplicate goes only while the rule kept for its intent is still listed as
+            // wanted: one changed meanwhile may leave the duplicate the one that works.
+            let dup_of = out
+                .rules
+                .get(&m)
+                .and_then(|r| intents.iter().find(|i| i.key == r.key))
+                .copied();
+            if let Some(intent) = dup_of
+                && !still_kept(client, ctx, &name, intent, &mut rules, &mut out).await
+            {
+                out.retry = true;
+                continue;
+            }
             remove(client, ctx, &name, &m, &mut rules, &mut out, store).await;
         }
+        // A create still waiting to be found is looked for again soon.
+        out.absent
+            .retain(|m, _| out.rules.get(m).is_some_and(|r| r.state == RuleState::Creating));
+        out.retry |= out.rules.values().any(|r| r.state == RuleState::Creating);
+        out.untracked = find_untracked(&rules, &out.rules, Some(&name));
+        out.live_descriptions = rules
+            .iter()
+            .map(|r| (r.id.clone(), r.description().to_owned()))
+            .collect();
     }
     // What core hasn't acknowledged stays on disk; a rule read back as gone or released goes.
     let acked: BTreeMap<&str, &NatRule> = known.iter().map(|k| (k.marker.as_str(), k)).collect();
@@ -549,8 +632,14 @@ pub async fn reconcile(
     out
 }
 
-/// Proves each rule Picket recorded against the rules listed now.
-fn prove(ctx: &Context, rules: &[Rule], recorded: &mut BTreeMap<String, NatRule>) {
+/// Proves each rule Picket recorded against the rules listed now. A create without an id that no
+/// rule answers to is gone only once `absent` has it so for [`LOST_CREATE_S`].
+fn prove(
+    ctx: &Context,
+    rules: &[Rule],
+    recorded: &mut BTreeMap<String, NatRule>,
+    absent: &mut BTreeMap<String, i64>,
+) {
     for (m, r) in recorded.iter_mut() {
         r.at = ctx.now;
         r.error = None;
@@ -569,6 +658,9 @@ fn prove(ctx: &Context, rules: &[Rule], recorded: &mut BTreeMap<String, NatRule>
             }
             None => by_marker(rules, m),
         };
+        if found.is_some() {
+            absent.remove(m);
+        }
         match found {
             Some(x) if x.description().contains(&t) => {
                 r.rule_id = Some(x.id.clone());
@@ -584,6 +676,15 @@ fn prove(ctx: &Context, rules: &[Rule], recorded: &mut BTreeMap<String, NatRule>
                         x.id
                     ),
                 ));
+            }
+            // A create whose answer was lost may still be made.
+            None if r.generation == ctx.generation && r.rule_id.is_none() => {
+                let since = *absent.entry(m.clone()).or_insert(ctx.boot);
+                r.state = if ctx.boot.saturating_sub(since) < LOST_CREATE_S {
+                    RuleState::Creating
+                } else {
+                    RuleState::Removed
+                };
             }
             None if r.generation == ctx.generation => r.state = RuleState::Removed,
             None => {
@@ -602,7 +703,13 @@ fn prove(ctx: &Context, rules: &[Rule], recorded: &mut BTreeMap<String, NatRule>
 
 /// [`prove`] against a read-back, for every rule but `written` (the one just written, which
 /// the read-back itself decides): one whose marker went meanwhile is never written to again.
-fn reprove(ctx: &Context, rules: &[Rule], recorded: &mut BTreeMap<String, NatRule>, written: &str) {
+fn reprove(
+    ctx: &Context,
+    rules: &[Rule],
+    recorded: &mut BTreeMap<String, NatRule>,
+    absent: &mut BTreeMap<String, i64>,
+    written: &str,
+) {
     // A read-back for another mutation must not cancel a pending reservation.
     let mut kept = BTreeMap::new();
     recorded.retain(|marker, rule| {
@@ -612,8 +719,34 @@ fn reprove(ctx: &Context, rules: &[Rule], recorded: &mut BTreeMap<String, NatRul
         }
         true
     });
-    prove(ctx, rules, recorded);
+    prove(ctx, rules, recorded, absent);
     recorded.extend(kept);
+}
+
+/// Reads the NAT list again before a duplicate of `intent`'s rule goes: whether the rule the
+/// pass verified for it is still listed as Picket's and as wanted.
+async fn still_kept(
+    client: &ControllerClient,
+    ctx: &Context,
+    name: &str,
+    intent: &NatIntent,
+    rules: &mut Vec<Rule>,
+    out: &mut Outcome,
+) -> bool {
+    let Ok(Some(now)) = list(client, name).await else {
+        return false;
+    };
+    reprove(ctx, &now, &mut out.rules, &mut out.absent, "");
+    *rules = now;
+    let Some(res) = out.results.get(&intent.key) else {
+        return false;
+    };
+    let (Some(target), Some(id), Some(marker)) = (intent.target, &res.rule_id, &res.marker) else {
+        return false;
+    };
+    rules
+        .iter()
+        .any(|r| r.id == *id && r.description().contains(&tag(marker)) && r.is_wanted(intent, target))
 }
 
 /// Removes the owned rule `marker` and reads the removal back.
@@ -659,7 +792,7 @@ async fn remove(
     // Read back: the deletion counts only once the rule is no longer listed.
     match list(client, name).await {
         Ok(Some(after)) if !after.iter().any(|r| r.id == id) => {
-            reprove(ctx, &after, &mut out.rules, marker);
+            reprove(ctx, &after, &mut out.rules, &mut out.absent, marker);
             *rules = after;
             set(out, RuleState::Removed, None);
         }
@@ -673,7 +806,7 @@ async fn remove(
                 )),
             );
             if let Some(after) = after {
-                reprove(ctx, &after, &mut out.rules, marker);
+                reprove(ctx, &after, &mut out.rules, &mut out.absent, marker);
                 *rules = after;
             }
             out.retry = true;
@@ -689,7 +822,7 @@ async fn remove(
 fn labelled(others: &[&Rule]) -> Option<ControllerError> {
     let ids: Vec<&str> = others
         .iter()
-        .filter(|r| r.description().starts_with(NAT_DESCRIPTION_PREFIX))
+        .filter(|r| ManagedOwner::Edge.matches_name(r.description()))
         .map(|r| r.id.as_str())
         .take(4)
         .collect();
@@ -733,9 +866,9 @@ fn reservation(out: &Outcome, intent: &NatIntent, now: i64) -> NatRule {
                 && r.generation == intent.generation
                 && !r.remove
                 && r.rule_id.is_none()
-                && r.state == RuleState::Removed
+                && matches!(r.state, RuleState::Removed | RuleState::Creating)
         })
-        .map_or_else(new_marker, |r| r.marker.clone());
+        .map_or_else(picket_api::ids::new_id64, |r| r.marker.clone());
     NatRule {
         marker,
         key: intent.key.clone(),
@@ -868,6 +1001,8 @@ async fn one(
             }
             let mut body = desired_body(intent, target, &marker);
             body["rule_index"] = json!(index);
+            // Sent again: a rule it makes late is waited for from now.
+            out.absent.remove(&marker);
             let w = send(client, store, Method::POST, &nat_path(name, None), Some(&body))
                 .await
                 .map(|v| {
@@ -933,7 +1068,7 @@ async fn one(
     }
     .filter(|r| r.description().contains(&t))
     .cloned();
-    reprove(ctx, &after, &mut out.rules, &marker);
+    reprove(ctx, &after, &mut out.rules, &mut out.absent, &marker);
     if let Some(m) = &made
         && let Some(rec) = out.rules.get_mut(&marker)
     {
@@ -1096,14 +1231,102 @@ mod tests {
     fn an_update_keeps_every_other_field_and_the_description() {
         let i = intent(Some("192.168.10.1:5353"));
         let r = rule(json!({
-            "_id": "dddddddddddddddddddddddd", "description": "Picket DNS redirect [m1]",
+            "_id": "dddddddddddddddddddddddd", "description": "PicketEdge:DNS[0123456789abcdef]",
             "rule_index": 7, "future_field": {"x": 1}, "port": "53", "type": "DNAT",
         }));
         let u = r.updated(&i, i.target.unwrap());
         assert_eq!(u["rule_index"], 7);
         assert_eq!(u["future_field"]["x"], 1);
-        assert_eq!(u["description"], "Picket DNS redirect [m1]");
+        assert_eq!(u["description"], "PicketEdge:DNS[0123456789abcdef]");
         assert_eq!(u["port"], "5353");
         assert_eq!(u["_id"], "dddddddddddddddddddddddd");
+    }
+
+    #[test]
+    fn managed_owner_prefixes_match_api_constants_and_fit_unifi_ui_limit() {
+        use picket_api::unifi::ObjectRole;
+        use picket_unifi::ledger::MAX_UNIFI_UI_NAME_LEN;
+
+        assert!(NAT_DESCRIPTION_PREFIX.starts_with(ManagedOwner::Edge.prefix()));
+        let i = intent(Some("192.168.10.1:53"));
+        let body = desired_body(&i, i.target.unwrap(), "0123456789abcdef");
+        let desc = body["description"].as_str().unwrap();
+        assert_eq!(desc, "PicketEdge:DNS[0123456789abcdef]");
+        assert_eq!(desc.chars().count(), MAX_UNIFI_UI_NAME_LEN);
+        assert!(ManagedOwner::Edge.matches_name(desc));
+        assert_eq!(ManagedOwner::owner_of(desc), Some(ManagedOwner::Edge));
+
+        let profile_name = ObjectRole::Profile.object_name("kids");
+        assert!(profile_name.starts_with(ManagedOwner::Profile.prefix()));
+        assert_eq!(ManagedOwner::owner_of(&profile_name), Some(ManagedOwner::Profile));
+
+        let allow_name = ObjectRole::Allow.object_name("kids");
+        assert!(allow_name.starts_with(ManagedOwner::Allow.prefix()));
+        assert_eq!(ManagedOwner::owner_of(&allow_name), Some(ManagedOwner::Allow));
+    }
+
+    #[test]
+    fn find_untracked_flags_only_unowned_picket_edge_rules() {
+        let rules = vec![
+            rule(json!({"_id": "owned1", "description": "PicketEdge:DNS[0123456789abcdef]"})),
+            rule(json!({"_id": "unproven1", "description": "PicketEdge:DNS[1111111111111111]"})),
+            rule(json!({"_id": "released1", "description": "PicketEdge: admin custom"})),
+            rule(json!({"_id": "orphan1", "description": "PicketEdge:DNS[fedcba9876543210]"})),
+            rule(json!({"_id": "orphan2", "description": "picketedge:stale"})),
+            rule(json!({"_id": "guard1", "description": "PicketGuard:Block GW"})),
+            rule(json!({"_id": "admin1", "description": "Corporate DNS"})),
+        ];
+        let mut tracked = BTreeMap::new();
+        tracked.insert(
+            "0123456789abcdef".into(),
+            NatRule {
+                marker: "0123456789abcdef".into(),
+                key: "k".into(),
+                generation: "g1".into(),
+                edge: "e1".into(),
+                network: "n1".into(),
+                family: Family::Ipv4,
+                rule_id: Some("owned1".into()),
+                remove: false,
+                state: RuleState::Owned,
+                error: None,
+                at: 0,
+            },
+        );
+        tracked.insert(
+            "1111111111111111".into(),
+            NatRule {
+                marker: "1111111111111111".into(),
+                key: "k2".into(),
+                generation: "g1".into(),
+                edge: "e1".into(),
+                network: "n2".into(),
+                family: Family::Ipv4,
+                rule_id: Some("unproven1".into()),
+                remove: true,
+                state: RuleState::Unproven,
+                error: None,
+                at: 0,
+            },
+        );
+        tracked.insert(
+            "2222222222222222".into(),
+            NatRule {
+                marker: "2222222222222222".into(),
+                key: "k3".into(),
+                generation: "g1".into(),
+                edge: "e1".into(),
+                network: "n3".into(),
+                family: Family::Ipv4,
+                rule_id: Some("released1".into()),
+                remove: false,
+                state: RuleState::Released,
+                error: None,
+                at: 0,
+            },
+        );
+        let untracked = find_untracked(&rules, &tracked, Some("default"));
+        let ids: Vec<&str> = untracked.iter().map(|u| u.unifi_id.as_str()).collect();
+        assert_eq!(ids, vec!["orphan1", "orphan2"]);
     }
 }

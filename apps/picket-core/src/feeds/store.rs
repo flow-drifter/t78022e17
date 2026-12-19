@@ -622,10 +622,6 @@ pub fn delete_import(c: &Connection, id: i64, feed: &str, source_gen: Option<i64
     Ok(())
 }
 
-pub fn set_next_check(c: &Connection, feed: &str, next: Option<Timestamp>) -> rusqlite::Result<()> {
-    set_state_column(c, feed, "next_check_at", next.as_ref().map(ts))
-}
-
 pub fn set_held_since(c: &Connection, feed: &str, at: Option<Timestamp>) -> rusqlite::Result<()> {
     set_state_column(c, feed, "held_since", at.as_ref().map(ts))
 }
@@ -1002,13 +998,6 @@ pub fn confirm_run(c: &Connection, run: i64, at: Timestamp) -> rusqlite::Result<
     Ok(())
 }
 
-/// The run behind a feed's accepted entries: its newest applied run (never a held, rejected or
-/// expiry run), and none while a purge of a deleted feed with the id waits for one of the deleted
-/// feed's.
-pub fn accepted_run(c: &Connection, feed: &str) -> rusqlite::Result<Option<RunRow>> {
-    accepted_run_with(c, feed, RUN_COLUMNS, row_to_run)
-}
-
 /// The type evidence in the applied parse summary. Older counters and unrelated run columns
 /// have no bearing on the list type. Malformed evidence must still refuse the import.
 pub fn applied_misp_type(c: &Connection, feed: &str) -> rusqlite::Result<Option<String>> {
@@ -1046,6 +1035,9 @@ pub(super) fn applied_listing(c: &Connection, feed: &str) -> rusqlite::Result<Op
     })
 }
 
+/// The run behind a feed's accepted entries: its newest applied run (never a held, rejected or
+/// expiry run), and none while a purge of a deleted feed with the id waits for one of the deleted
+/// feed's.
 fn accepted_run_with<T>(
     c: &Connection,
     feed: &str,
@@ -1064,8 +1056,8 @@ fn accepted_run_with<T>(
     .optional()
 }
 
-/// [`accepted_run`] for the entries of a view whose newest run is `head`: the run whose
-/// settings read those entries, whatever was stored since the view was taken.
+/// The run behind the entries of a view whose newest run is `head`: the run whose settings read
+/// those entries, whatever was stored since the view was taken.
 pub fn accepted_run_at(c: &Connection, feed: &str, head: u64) -> rusqlite::Result<Option<RunRow>> {
     let sql = format!(
         "SELECT {RUN_COLUMNS} FROM feed_runs WHERE feed_id = ?1 AND status = 'accepted' AND id <= ?2

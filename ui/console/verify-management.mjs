@@ -7,7 +7,7 @@ import { HOME_CA_PEM } from "../demo/home-ca.ts";
 const engine = process.argv.includes("--firefox") ? firefox : chromium;
 const browser = await engine.launch({ ignoreDefaultArgs: ["--hide-scrollbars"] });
 try {
-  const page = await browser.newPage({ viewport: { width: 1366, height: 800 } });
+  const page = await browser.newPage({ colorScheme: "dark", viewport: { width: 1366, height: 800 } });
   page.setDefaultTimeout(3500);
   const errors = [];
   page.on("pageerror", (e) => {
@@ -160,6 +160,33 @@ try {
     assert.equal(await field("Access key ID").innerText(), "Partner key");
     await nav("Administration");
     assert.equal(await field("Idle timeout (minutes)").inputValue(), "90");
+    assert.equal(await field("Administration port").inputValue(), "8443");
+    const reconnect = at(".administration .note").filter({ hasText: "New console address" });
+    assert.equal(await reconnect.count(), 0);
+    await fill("Downloads port", "9444");
+    assert.equal(await reconnect.count(), 0);
+    await btn("Cancel");
+    await fill("Administration port", "9443");
+    assert.equal(await reconnect.locator("code").innerText(), "https://core.example:9443");
+    await btn("Cancel");
+    assert.equal(await reconnect.count(), 0);
+    await fill("Administration port", "8444");
+    assert.equal(await reconnect.count(), 0);
+    await btn("Apply Changes");
+    await at(".inline-footer [role=alert]").filter({ hasText: "already in use" }).waitFor();
+    await fill("Administration port", "9443");
+    await fill("Downloads port", "9444");
+    await save();
+    assert.equal(await reconnect.locator("code").innerText(), "https://core.example:9443");
+    for (const pageName of ["Browser integration", "IDS integration"]) {
+      await nav(pageName);
+      assert.match(await at(".subscription:not(.extension-address) code").first().innerText(), /^https:\/\/core.example:9444\//);
+    }
+    await nav("Administration");
+    for (const name of ["Administration port", "Downloads port"]) await btn("Reset " + name + " to default");
+    await save();
+    assert.equal(await field("Administration port").inputValue(), "8443");
+    assert.equal(await field("Downloads port").inputValue(), "8444");
     await nav("Diagnostics");
     const severityColour = (name) =>
       at(".log-lines tbody").getByText(name, { exact: true }).first().evaluate((el) => getComputedStyle(el).color);
@@ -307,10 +334,10 @@ try {
     assert.equal(await history.locator("li").count(), 5);
     assert.equal(await history.locator(".list-foot").count(), 0);
     assert.equal(await history.locator("li").filter({ hasText: "timed out" }).count(), 2);
-    assert.match(await latest.innerText(), /View alert/);
+    assert.match(await latest.innerText(), /Open alert/);
     await btn("Check now");
     await latest.getByText("Successful", { exact: true }).waitFor({ timeout: 6500 });
-    assert.doesNotMatch(await latest.innerText(), /timed out|Last successful check|View alert/);
+    assert.doesNotMatch(await latest.innerText(), /timed out|Last successful check|Open alert/);
     assert.match(await history.locator("li").first().innerText(), /Failed.*timed out/s);
     await history.getByLabel("Next page").click();
     assert.equal(await history.locator("li").count(), 1);
@@ -447,7 +474,7 @@ try {
   await nav("Browser integration");
   assert.deepEqual(await at(".browser-integration h2").allInnerTexts(), ["Picket extension", "Browser lists"]);
   assert.equal(await at(".extension-build details[open]").count(), 0);
-  const subscriptions = at(".subscription code");
+  const subscriptions = at(".subscription:not(.extension-address) code");
   const base = "https://core.example:8444/lists/profiles/";
   assert.equal(await at(".grid,.inspector").count(), 0);
   assert.deepEqual(await subscriptions.allTextContents(), [base + "default.txt"]);
@@ -699,6 +726,7 @@ try {
   console.log("Feed and bundle creation, manual entries, edit and dependencies passed");
   await nav("Upstreams");
   await create("upstream", "Office resolver");
+  await fill("DNS provider", "lan");
   await choose("Protocol", "UDP");
   assert.equal(await field("Port").inputValue(), "53");
   await fill("IP address", "192.0.2.53");
@@ -753,7 +781,7 @@ try {
   assert.match(await panel.innerText(), /valid HTTP header/);
   await fill("Header name", "X-API-Key");
   await field("Resolve host through").click();
-  assert.equal(await page.getByRole("option", { name: "Office DNS" }).count(), 0);
+  assert.ok(await page.getByRole("option", { name: /Office DNS.*Requires DoH or DoT/ }).isDisabled());
   await page.getByRole("option", { name: "Quad9", exact: true }).click();
   await expandSettings("Advanced");
   await fill("Request timeout (ms)", "2300");
@@ -1027,7 +1055,7 @@ try {
   await blocked.locator("a").first().click();
   await btn("Allow temporarily");
   await choose("Duration", "72 hours");
-  await at(".editor").getByRole("button", { name: "Allow temporarily" }).click();
+  await at(".action-panel").getByRole("button", { name: "Allow temporarily" }).click();
   assert.match(await panel.innerText(), /Temporarily allowed/);
   assert.match(await blocked.innerText(), /Blocked/);
   await nav("Client Devices");
@@ -1054,11 +1082,16 @@ try {
   await nav("System status");
   assert.equal(await at(".grid,.inspector").count(), 0);
   assert.equal(await at(".system-status details[open]").count(), 0);
-  for (const label of ["Memory", "Cabin", "Light jobs waiting", "Disk capacity"]) {
+  for (const label of ["Memory", "Cabin", "Background jobs", "Disk capacity"]) {
     const detail = at(".system-status details").filter({ hasText: label });
     await detail.locator("summary").click();
     await detail.locator(".diagnostics").waitFor();
     assert.equal(await at(".system-status details[open]").count(), 1);
+    if (label === "Background jobs") {
+      await detail.locator(".bars").press("Home");
+      assert.match(await detail.locator(".chart-tip").innerText(), /Jobs waiting\s+\d+/);
+      assert.match(await detail.innerText(), /Peak · \d+ waiting/);
+    }
     if (label === "Cabin") {
       await detail.locator(".bars").press("Home");
       assert.match(await detail.locator(".chart-tip").innerText(), / – .*Records lost/s);
@@ -1118,7 +1151,7 @@ try {
   await row("www.dnssec-failed.example");
   assert.match(await panel.innerText(), /Latest DNSSEC check/);
   assert.match(await panel.innerText(), /signature over the A records has expired/);
-  await followLink("View alert");
+  await followLink("Open alert");
   assert.match(await panel.innerText(), /fails DNSSEC validation/);
   console.log("Provider, trust, connection, retention, revocation, safety and DNSSEC checks passed");
   await nav("Feed providers");
@@ -1186,7 +1219,8 @@ try {
   await btn("1 override");
   assert.equal(await field("Branch").inputValue(), "review");
   await btn("Reset Branch to default");
-  await btn("Show all settings");
+  assert.doesNotMatch(await panel.innerText(), /No overrides/);
+  assert.ok(await field("Branch").isVisible());
   assert.equal(await field("Branch").inputValue(), "");
   await btn("Cancel");
   await btn("1 override");
@@ -1292,10 +1326,15 @@ try {
   await row("Quad9");
   assert.match(
     await panel.innerText(),
-    /Lookup activity.*Lookups.*Block verdicts.*Avg. time.*ms.*Quick actions.*Recent queries.*Usage/s,
+    /Lookup activity.*lookups.*Avg. time.*ms.*Block verdicts.*Quick actions.*Recent queries.*Usage/s,
   );
   assert.equal(await panel.locator(".activity .bucket").count(), 24);
-  assert.ok(Number(await panel.locator(".figures strong").first().innerText()) > 0);
+  assert.ok(Number(await panel.locator(".chart-total span").first().innerText()) > 0);
+  const failedLookups = panel.locator(".lookup-figures .violet");
+  await failedLookups.click();
+  assert.match(await panel.locator(".chart-total").innerText(), /\d+ of \d+ lookups/);
+  await failedLookups.click();
+  assert.equal(await panel.locator('.lookup-figures [aria-pressed="true"]').count(), 3);
   const quad9Id = new URL(page.url()).hash.split("/")[1];
   assert.match(quad9Id, /^[a-f0-9-]{36}$/);
   await panel.getByText("View queries", { exact: true }).click();
@@ -1442,7 +1481,10 @@ try {
   await btn("Delete profile");
   await nav("Feeds");
   for (const theme of ["dark", "light"]) {
-    if (theme === "light") await btn("Switch theme");
+    if (theme === "light") {
+      await btn("Switch theme");
+      await page.getByRole("menuitemradio", { name: "Light" }).click();
+    }
     const colours = await at(".grid .feed-emblem svg").evaluateAll((nodes) =>
       Array.from(new Set(nodes.map((n) => getComputedStyle(n).color))),
     );
@@ -1561,8 +1603,11 @@ try {
       assert.match(await at(".inline-footer [role=alert]").innerText(), /already registered/);
       await fill("Key fingerprint", "SHA256:" + "B".repeat(42) + "A");
     }
+    const setup = await panel.locator(".subscription code").allInnerTexts();
     await save(fromRequest ? "Approve edge" : "Add edge");
     assert.match(await panel.innerText(), /Waiting for the first report/);
+    assert.equal(setup.length, 2);
+    assert.deepEqual(await panel.locator(".subscription code").allInnerTexts(), setup);
     await page.getByRole("tab", { name: "Settings" }).click();
     await fill("Edge name", "Spare gateway");
     await save();
@@ -1735,16 +1780,16 @@ try {
     await nav("Client Devices");
     await row("Living room TV");
     await edit();
-    await field("DNS profile").click();
+    await field("Default profile").click();
     assert.equal(await page.getByRole("option", { name: "Network default", exact: true }).getAttribute("aria-selected"), "true");
     await page.getByRole("option", { name: "None", exact: true }).click();
     await save();
     await overview();
     assert.deepEqual(await named(), ["Kids"]);
     assert.deepEqual(await at(".access-source code").allTextContents(), ["Picket:Default:none", "Picket:Allow:kids"]);
-    assert.match(await panel.innerText(), /DNS profile\s+None\s+Assigned by\s+Client group/);
+    assert.match(await panel.innerText(), /Default profile\s+None\s+Assigned by\s+Client group/);
     await edit();
-    await choose("DNS profile", "Network default");
+    await choose("Default profile", "Network default");
     await save();
     await overview();
     assert.deepEqual(await named(), ["Default", "Guests", "Kids"]);
@@ -1752,31 +1797,31 @@ try {
     await nav("Networks");
     await row("Home");
     await edit();
-    await choose("Network profile", "None");
-    await multi("Profiles", "Guests");
-    await multi("Profiles", "Kids");
+    await choose("Default profile", "None");
+    await multi("Additional profiles", "Guests");
+    await multi("Additional profiles", "Kids");
     assert.match(await panel.innerText(), /Office workstation/);
     assert.doesNotMatch(await panel.innerText(), /Family tablet/);
     await save();
     await overview();
-    assert.match(await panel.innerText(), /Network default\s+None\s+Additional profiles\s+Kids/);
+    assert.match(await panel.innerText(), /Default profile\s+None\s+Additional profiles\s+Kids/);
     assert.match(await panel.locator(".note").filter({ hasText: "Network alert" }).innerText(), /DNS protection interrupted/);
     assert.doesNotMatch(await panel.locator("section").filter({ hasText: "Network status" }).innerText(), /IPv4|IPv6|DNS protection/);
     await nav("Client Devices");
     await row("Office workstation");
-    assert.match(await panel.innerText(), /DNS profile\s+None\s+Assigned by\s+Network default/);
+    assert.match(await panel.innerText(), /Default profile\s+None\s+Assigned by\s+Network default/);
     assert.deepEqual(await named(), ["Kids"]);
     await row("Living room TV");
     assert.deepEqual(await named(), ["Kids"]);
     await row("Family tablet");
-    assert.match(await panel.innerText(), /DNS profile\s+Kids/);
+    assert.match(await panel.innerText(), /Default profile\s+Kids/);
     await nav("Networks");
     await row("Home");
     await edit();
-    await choose("Network profile", "Unmanaged");
+    await choose("Default profile", "Unmanaged");
     await save();
     await overview();
-    assert.match(await panel.innerText(), /Network default\s+Unmanaged\s+Additional profiles\s+None/);
+    assert.match(await panel.innerText(), /Default profile\s+Unmanaged\s+Additional profiles\s+None/);
     assert.doesNotMatch(await panel.locator("section").filter({ hasText: "Network status" }).innerText(), /IPv4|IPv6|DNS protection/);
     await nav("Profiles");
     await create("profile", "None");

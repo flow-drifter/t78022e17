@@ -315,10 +315,6 @@ pub enum DenyallowError {
 /// entity), none is negated. Names are normalised (rules.md §1), and so are entity prefixes that
 /// are names (`Tracker.*` → `tracker`); other prefixes are kept, ASCII-lowercased (urlfilter
 /// accepts any text before `.*`). Returns the names and the entity prefixes, each sorted.
-pub fn parse_denyallow(value: &str) -> Result<(Vec<RuleName>, Vec<String>), DenyallowError> {
-    parse_denyallow_with(value, false)
-}
-
 pub(crate) fn parse_denyallow_with(
     value: &str,
     strict: bool,
@@ -480,6 +476,10 @@ mod tests {
         assert!(!c.matches(&[]));
         assert!(TagCond::parse("Bad").is_none());
         assert!(TagCond::parse("").is_none());
+    }
+
+    fn parse_denyallow(value: &str) -> Result<(Vec<RuleName>, Vec<String>), DenyallowError> {
+        parse_denyallow_with(value, false)
     }
 
     #[test]

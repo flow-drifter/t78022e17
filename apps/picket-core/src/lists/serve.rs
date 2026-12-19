@@ -1,9 +1,15 @@
-//! Serving browser lists (bundles.md §8 "Serving"): `GET /lists/<bundle>.txt`,
-//! `GET /lists/profiles/<profile>.txt` and `GET /lists/profiles/<profile>-all.txt` on the
-//! downloads port and the plain-HTTP downloads port, without a session. `ETag` is the BLAKE3 of the text, `Last-Modified` the write time, `304`
-//! for a matching `If-None-Match`, and the gzip copy when the client accepts it. A list core
-//! doesn't serve (an unknown bundle or profile, a profile whose list is off) is `404`.
-//! `GET /lists/<bundle>.rules` is a bundle's Suricata rules file ([`super::rules`]).
+//! Serving published lists on the downloads port and the plain-HTTP downloads port, without a
+//! session:
+//!
+//! - `GET /lists/<bundle>.txt`, `GET /lists/profiles/<profile>.txt`, and
+//!   `GET /lists/profiles/<profile>-all.txt` (browser subscription lists, with `ETag` = BLAKE3,
+//!   `Last-Modified`, `304` on `If-None-Match`, and gzip when accepted)
+//! - `GET /lists/<bundle>.rules` (a bundle's raw Suricata feed downloads, [`super::rules`])
+//! - `GET /lists/<bundle>.suricata.tar.gz` (a bundle's generated Suricata >= 8.0.7 dataset ruleset
+//!   archive, [`super::suricata`])
+//!
+//! A list core doesn't serve (an unknown bundle or profile, a profile whose list is off, or a
+//! bundle without generated Suricata rules) returns `404`.
 
 use axum::body::Body;
 use axum::extract::{Path, State};
@@ -46,6 +52,9 @@ fn not_found() -> Response {
 pub async fn get(State(s): State<SharedState>, Path(p): Path<String>, headers: HeaderMap) -> Response {
     if let Some(bundle) = p.strip_suffix(".rules").filter(|b| segment_ok(b)) {
         return super::rules::get(&s, bundle, &headers).await;
+    }
+    if let Some(bundle) = p.strip_suffix(".suricata.tar.gz").filter(|b| segment_ok(b)) {
+        return get_suricata_archive(&s, bundle, &headers).await;
     }
     let Some(path) = list_path(&p) else {
         return not_found();
@@ -110,6 +119,74 @@ pub async fn get(State(s): State<SharedState>, Path(p): Path<String>, headers: H
     h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
     if gzip {
         h.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
+    if let Ok(v) = HeaderValue::from_str(&quoted) {
+        h.insert(header::ETAG, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&last_modified) {
+        h.insert(header::LAST_MODIFIED, v);
+    }
+    r
+}
+
+async fn get_suricata_archive(s: &SharedState, bundle: &str, headers: &HeaderMap) -> Response {
+    let b = bundle.to_string();
+    let row: Option<(String, String, String)> = match s
+        .db
+        .read(move |c| {
+            c.query_row(
+                "SELECT s.path, s.blake3, s.written_at
+                 FROM suricata_lists s
+                 JOIN bundles b ON b.id = s.bundle_id
+                 WHERE s.bundle_id = ?1
+                   AND b.incarnation = s.incarnation
+                   AND b.purpose = s.purpose
+                   AND b.suricata_rules != 0",
+                [&b],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+            .map_err(anyhow::Error::from)
+        })
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    let Some((path, etag, written)) = row else {
+        return not_found();
+    };
+    let last_modified = crate::util::parse_ts(&written)
+        .map(|t| crate::util::http_date(&t))
+        .unwrap_or_default();
+    let quoted = format!("\"{etag}\"");
+    if headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| crate::edge_api::objects::tag_matches(v, &etag))
+    {
+        let mut r = Response::new(Body::empty());
+        *r.status_mut() = StatusCode::NOT_MODIFIED;
+        if let Ok(v) = HeaderValue::from_str(&quoted) {
+            r.headers_mut().insert(header::ETAG, v);
+        }
+        return r;
+    }
+    let file_path = s.data_dir.join(&path);
+    let file = match tokio::fs::File::open(&file_path).await {
+        Ok(f) => f,
+        Err(_) => return not_found(),
+    };
+    let len = file.metadata().await.ok().map(|m| m.len());
+    let stream = tokio_util::io::ReaderStream::new(file);
+    let mut r = Response::new(Body::from_stream(stream));
+    let h = r.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/gzip"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    if let Some(n) = len
+        && let Ok(v) = HeaderValue::from_str(&n.to_string())
+    {
+        h.insert(header::CONTENT_LENGTH, v);
     }
     if let Ok(v) = HeaderValue::from_str(&quoted) {
         h.insert(header::ETAG, v);

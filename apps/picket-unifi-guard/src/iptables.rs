@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write as _;
+use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr};
 use std::process::{Command, Stdio};
 
@@ -1176,36 +1176,38 @@ pub fn remove_rules(blackhole_ipv4: Ipv4Addr, force: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn print_status(cfg: &GuardConfig, uids: &ResolvedUids) {
-    println!(
+pub fn print_status(cfg: &GuardConfig, uids: &ResolvedUids, out: &mut impl Write) -> io::Result<()> {
+    writeln!(
+        out,
         "mode={} picket_uid={} ntp_uid={:?}",
         cfg.mode.as_str(),
         uids.picket_uid,
         uids.ntp_uid
-    );
+    )?;
     for family in [Family::V4, Family::V6] {
         let ipt = family.iptables_bin();
-        println!("\n=== {} *raw OUTPUT ===", family.label());
-        if let Ok(out) = run_cmd(ipt, &["-w", "10", "-t", "raw", "-S", "OUTPUT"], None) {
-            println!("{}", String::from_utf8_lossy(&out.stdout).trim());
+        writeln!(out, "\n=== {} *raw OUTPUT ===", family.label())?;
+        if let Ok(cmd_out) = run_cmd(ipt, &["-w", "10", "-t", "raw", "-S", "OUTPUT"], None) {
+            writeln!(out, "{}", String::from_utf8_lossy(&cmd_out.stdout).trim())?;
         }
         for chain in RAW_CHAINS {
-            if let Ok(out) = run_cmd(ipt, &["-w", "10", "-t", "raw", "-L", chain, "-nv"], None)
-                && out.status.success()
+            if let Ok(cmd_out) = run_cmd(ipt, &["-w", "10", "-t", "raw", "-L", chain, "-nv"], None)
+                && cmd_out.status.success()
             {
-                println!("{}", String::from_utf8_lossy(&out.stdout).trim());
+                writeln!(out, "{}", String::from_utf8_lossy(&cmd_out.stdout).trim())?;
             }
         }
     }
-    if let Ok(out) = run_cmd(
+    if let Ok(cmd_out) = run_cmd(
         "iptables",
         &["-w", "10", "-t", "nat", "-L", NAT_CHAIN, "-nv"],
         None,
-    ) && out.status.success()
+    ) && cmd_out.status.success()
     {
-        println!("\n=== IPv4 *nat {NAT_CHAIN} ===");
-        println!("{}", String::from_utf8_lossy(&out.stdout).trim());
+        writeln!(out, "\n=== IPv4 *nat {NAT_CHAIN} ===")?;
+        writeln!(out, "{}", String::from_utf8_lossy(&cmd_out.stdout).trim())?;
     }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -2,7 +2,8 @@
 //!
 //! A network with a DNS profile has its port-53 traffic redirected to Picket: the edge keeps one
 //! network-scoped DNAT rule per address family in UniFi, owned by Picket, and its helper
-//! verifies that every query reaches Picket. A network without a profile is left to UniFi.
+//! verifies that every query reaches Picket. Unassigned networks get no DNAT rule and fail closed
+//! under Picket's zone-wide UniFi DNS/DoT/DoH block firewall policies.
 //!
 //! The edge's settings name a UniFi network by its controller id ([`NetworkPolicy`]) and say,
 //! independently:
@@ -43,9 +44,10 @@ pub const MAX_NAT_INTENTS: usize = 2 * MAX_REDIRECTED_NETWORKS;
 pub const MAX_NAT_RULES: usize = 512;
 /// The port DNS clients send to; the only destination port the managed rule matches.
 pub const DNS_PORT: u16 = 53;
-/// The description prefix of a NAT rule Picket creates. A label only: Picket owns a rule by the
-/// id it recorded when it created it, never by its name.
-pub const NAT_DESCRIPTION_PREFIX: &str = "Picket DNS redirect";
+/// The description prefix of a NAT rule Picket creates (`PicketEdge:DNS[<16-hex-marker>]` = 32
+/// chars, fitting UniFi's 32-character UI limit). A label only: Picket owns a rule by the id it
+/// recorded when it created it, never by its name.
+pub const NAT_DESCRIPTION_PREFIX: &str = "PicketEdge:DNS";
 
 /// What happens to a network's IPv6 DNS while its IPv4 DNS is redirected.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -291,9 +293,7 @@ pub fn nat_key(edge: &str, network: &str, family: Family) -> String {
 
 /// Whether `s` is a rule marker: 16 lowercase hex digits.
 pub fn is_marker(s: &str) -> bool {
-    s.len() == 16
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    crate::ids::is_id64(s)
 }
 
 /// Where a rule Picket created stands, as its edge last found it.
@@ -350,6 +350,35 @@ pub struct NatRule {
     pub at: i64,
 }
 
+impl NatRule {
+    /// Whether `self` and `other` report the same rule state, ignoring the pass timestamp (`at`).
+    pub fn same_state(&self, other: &Self) -> bool {
+        let Self {
+            marker,
+            key,
+            generation,
+            edge,
+            network,
+            family,
+            rule_id,
+            remove,
+            state,
+            error,
+            at: _,
+        } = self;
+        *marker == other.marker
+            && *key == other.key
+            && *generation == other.generation
+            && *edge == other.edge
+            && *network == other.network
+            && *family == other.family
+            && *rule_id == other.rule_id
+            && *remove == other.remove
+            && *state == other.state
+            && *error == other.error
+    }
+}
+
 /// How far an intent got on the controller.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -397,14 +426,67 @@ pub struct NatResult {
     /// Administrators' rules on the same traffic, by id.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub conflicts: Vec<String>,
-    /// Picket's own rule was changed or removed outside Picket since the last pass, and was put
-    /// back.
+    /// Picket's own rule differed from what is wanted (edited outside Picket, or a new listener
+    /// target) and needed an update in place on this pass; `error` says if the write failed.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub drift: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<ControllerError>,
     /// Unix seconds of the pass that found this.
     pub at: i64,
+}
+
+impl NatResult {
+    /// Whether `self` and `other` report the same outcome, ignoring the pass timestamp (`at`).
+    pub fn same_outcome(&self, other: &Self) -> bool {
+        let Self {
+            target,
+            state,
+            key,
+            generation,
+            family,
+            rule_id,
+            marker,
+            conflicts,
+            drift,
+            error,
+            at: _,
+        } = self;
+        *target == other.target
+            && *state == other.state
+            && *key == other.key
+            && *generation == other.generation
+            && *family == other.family
+            && *rule_id == other.rule_id
+            && *marker == other.marker
+            && *conflicts == other.conflicts
+            && *drift == other.drift
+            && *error == other.error
+    }
+}
+
+/// Whether two maps of [`NatResult`] report different outcomes (ignoring `at`).
+pub fn nat_results_changed(
+    prev: &std::collections::BTreeMap<String, NatResult>,
+    next: &std::collections::BTreeMap<String, NatResult>,
+) -> bool {
+    prev.len() != next.len()
+        || prev
+            .iter()
+            .zip(next.iter())
+            .any(|((pk, pv), (nk, nv))| pk != nk || !pv.same_outcome(nv))
+}
+
+/// Whether two maps of [`NatRule`] report different rule states (ignoring `at`).
+pub fn nat_rules_changed(
+    prev: &std::collections::BTreeMap<String, NatRule>,
+    next: &std::collections::BTreeMap<String, NatRule>,
+) -> bool {
+    prev.len() != next.len()
+        || prev
+            .iter()
+            .zip(next.iter())
+            .any(|((pk, pv), (nk, nv))| pk != nk || !pv.same_state(nv))
 }
 
 #[cfg(test)]
@@ -435,5 +517,42 @@ mod tests {
         assert!(is_marker("0123456789abcdef"));
         assert!(!is_marker("0123456789ABCDEF"));
         assert!(!is_marker("0123"));
+    }
+
+    #[test]
+    fn nat_change_helpers_ignore_timestamps_and_detect_state_changes() {
+        let mut a = std::collections::BTreeMap::new();
+        a.insert(
+            "k4".to_owned(),
+            NatResult {
+                state: NatState::Missing,
+                key: "k4".into(),
+                at: 100,
+                ..Default::default()
+            },
+        );
+        let mut b = a.clone();
+        b.get_mut("k4").unwrap().at = 200;
+        assert!(!nat_results_changed(&a, &b));
+
+        b.get_mut("k4").unwrap().state = NatState::Verified;
+        assert!(nat_results_changed(&a, &b));
+
+        let mut ra = std::collections::BTreeMap::new();
+        ra.insert(
+            "0123456789abcdef".to_owned(),
+            NatRule {
+                marker: "0123456789abcdef".into(),
+                state: RuleState::Creating,
+                at: 100,
+                ..Default::default()
+            },
+        );
+        let mut rb = ra.clone();
+        rb.get_mut("0123456789abcdef").unwrap().at = 200;
+        assert!(!nat_rules_changed(&ra, &rb));
+
+        rb.get_mut("0123456789abcdef").unwrap().state = RuleState::Owned;
+        assert!(nat_rules_changed(&ra, &rb));
     }
 }

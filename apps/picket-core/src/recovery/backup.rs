@@ -38,6 +38,7 @@ pub const CLEARED: &[&str] = &[
     "activation_windows",
     "edge_events",
     "browser_lists",
+    "suricata_lists",
     // A build's work table, emptied at start anyway: what it marks as pending goes below.
     "bundle_build_blobs",
 ];
@@ -93,15 +94,6 @@ impl Snapshot {
     /// The archive's bytes, written to `out`: the compressed size.
     pub fn write<W: std::io::Write>(&self, out: W) -> Result<u64> {
         archive::compress(&self.manifest, self.sources.clone(), out)
-    }
-
-    /// The bytes the snapshot added to the data disk (its copy of `core.db`; the links share
-    /// their files).
-    pub fn copied_bytes(&self) -> u64 {
-        self.sources
-            .iter()
-            .find(|s| s.rel == "core.db")
-            .map_or(0, |s| s.size)
     }
 }
 

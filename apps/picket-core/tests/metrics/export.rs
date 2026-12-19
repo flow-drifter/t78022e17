@@ -10,13 +10,12 @@ use crate::common;
 use std::collections::{BTreeMap, BTreeSet};
 
 use common::edge::{FakeEdge, eventually, hello, send};
-use common::prom::{self, LabelSet};
+use common::prom::{self, LabelSet, MetricType};
 use jiff::Timestamp;
 use picket_core::config::model::EntityKind;
 use picket_core::config::{Actor, Op};
 use picket_core::metrics::export::{BUNDLE_PUBLISHED, BUNDLE_STATS, export_only};
 use picket_core::metrics::{CORE_SERIES, HEARTBEAT_SERIES, Kind, Series};
-use prometheus_scraper::owned::MetricType;
 use reqwest::StatusCode;
 use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
@@ -302,8 +301,7 @@ const NOT_METRICS: &[&str] = &[
     "diag_log",
     // A read hint for the UniFi controller (#729): an opaque id core acts on, not a series.
     "unifi_hint",
-    // UniFi network policies as applied (#729 §5): stored per network and family
-    // (`unifi_network_status`), not a series.
+    // UniFi network policies as applied: read directly from the edge's heartbeat, not a series.
     "unifi_networks",
 ];
 

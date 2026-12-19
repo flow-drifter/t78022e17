@@ -926,7 +926,13 @@ fn evaluate(
         Some((lease, _)) if lease.expires_at <= unifi.now.as_second() => {
             Some(Err(Refusal::AssignmentExpired))
         }
-        Some((_, a)) => placed.map(|source| picket_api::unifi::select(a, source, b.profile.as_deref())),
+        Some((_, a)) => placed.map(|source| {
+            let named = b
+                .profile
+                .as_deref()
+                .map(|label| cfg.profile_id_for_dns_name(label).unwrap_or(""));
+            picket_api::unifi::select(a, source, named)
+        }),
     };
     let mut ev = Evaluator::new(
         c,

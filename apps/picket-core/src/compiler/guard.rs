@@ -45,7 +45,7 @@ use picket_rules::badfilter::{
     CANCELLATION_SAMPLE, CancelKind, CrossFeedReport, ScanLimits, cross_feed_cancellations_within,
     is_pattern_exception, keyed_equivalent_key,
 };
-use picket_rules::compile::{blocks_public_suffix_below_tld, has_scoped_audience, is_broad};
+use picket_rules::compile::{has_scoped_audience, is_broad, public_suffix_below_tld_section};
 use picket_rules::name::reverse_dotted;
 use picket_rules::{Flags, Kind, Rule, RuleType};
 use rusqlite::OptionalExtension;
@@ -149,19 +149,26 @@ pub struct Finding {
 }
 
 /// A rule blocking a public suffix below the top level (#49): kept in `bundle_psl_hits` at
-/// commit, behind its (bundle, feed) pair's grouped warning.
+/// commit, behind its (bundle, feed, section) grouped alert.
 #[derive(Clone, Debug)]
 pub struct PslHit {
     pub suffix: String,
+    /// `true` for ICANN public suffixes (Warning), `false` for PSL private-section suffixes (Info).
+    pub icann: bool,
     pub identity: Identity,
 }
 
 /// Suffixes a grouped public-suffix warning previews (the full list: the API).
 pub const PSL_PREVIEW: usize = 10;
 
-/// The grouped public-suffix warning of `feed` in `bundle` (#49).
+/// The grouped ICANN public-suffix warning of `feed` in `bundle` (#49).
 pub fn psl_key(bundle: &str, feed: &str) -> String {
     format!("bundle_guardrail:{bundle}:public_suffix:{feed}")
+}
+
+/// The grouped PSL private-section public-suffix info alert of `feed` in `bundle`.
+pub fn psl_private_key(bundle: &str, feed: &str) -> String {
+    format!("bundle_guardrail:{bundle}:public_suffix_private:{feed}")
 }
 
 /// What a build found; applied in its commit.
@@ -271,11 +278,14 @@ pub fn check_entry(
         });
     }
     if !is_allow
-        && blocks_public_suffix_below_tld(&rule, |n| crate::psl::rules_list().is_public_suffix(n.as_str()))
+        && let Some(icann) = public_suffix_below_tld_section(&rule, |n| {
+            crate::psl::rules_list().public_suffix_section(n.as_str())
+        })
         && let Some(name) = rule.name()
     {
         ctx.findings.psl.push(PslHit {
             suffix: name.as_str().to_string(),
+            icann,
             identity: ident,
         });
     }
@@ -1532,9 +1542,8 @@ fn open_with_prefix(
 }
 
 /// The public-suffix step of a build's commit (#49): the rules it read go into
-/// `bundle_psl_hits`, rows whose rule left the bundle go, the per-rule public-suffix alerts of
-/// earlier releases are superseded (resolved, their history kept), and each (bundle, feed) pair's
-/// grouped warning is brought in line with its current set ([`psl_summarise`]).
+/// `bundle_psl_hits`, rows whose rule left the bundle go, and each (bundle, feed) pair's grouped
+/// warning is brought in line with its current set ([`psl_summarise_section`]).
 #[expect(
     clippy::too_many_arguments,
     reason = "one commit's transaction, entry store, bundle, runs and hits"
@@ -1551,13 +1560,14 @@ fn apply_public_suffix(
 ) -> Result<()> {
     for h in hits {
         tx.execute(
-            "INSERT OR IGNORE INTO bundle_psl_hits(bundle_id, feed_id, rule_hash, suffix, identity_json)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT OR IGNORE INTO bundle_psl_hits(bundle_id, feed_id, rule_hash, suffix, icann, identity_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             rusqlite::params![
                 bundle,
                 h.identity.feed,
                 h.identity.short(),
                 h.suffix,
+                i64::from(h.icann),
                 serde_json::to_string(&h.identity).unwrap_or_default()
             ],
         )?;
@@ -1573,7 +1583,8 @@ fn apply_public_suffix(
     tx.execute(
         "UPDATE bundle_psl_hits SET alerted = 1 WHERE bundle_id = ?1 AND alerted = 0 AND EXISTS (
            SELECT 1 FROM bundle_psl_hits o WHERE o.bundle_id = bundle_psl_hits.bundle_id
-             AND o.feed_id = bundle_psl_hits.feed_id AND o.suffix = bundle_psl_hits.suffix AND o.alerted = 1)",
+             AND o.feed_id = bundle_psl_hits.feed_id AND o.icann = bundle_psl_hits.icann
+             AND o.suffix = bundle_psl_hits.suffix AND o.alerted = 1)",
         [bundle],
     )?;
     let mut feeds: HashSet<String> = HashSet::new();
@@ -1598,42 +1609,48 @@ fn apply_public_suffix(
             )?;
         }
     }
-    for (key, feed) in open_with_prefix(tx, bundle, &format!("bundle_guardrail:{bundle}:psl:"))? {
-        let by = feed.as_deref().map(|f| psl_key(bundle, f));
-        alerts.resolve_in(tx, &key, Some(&json!({"superseded_by": by})), ch)?;
-    }
-    for (_, feed) in open_with_prefix(tx, bundle, &psl_key(bundle, ""))? {
-        if let Some(f) = feed {
-            feeds.insert(f);
+    for prefix in [psl_key(bundle, ""), psl_private_key(bundle, "")] {
+        for (_, feed) in open_with_prefix(tx, bundle, &prefix)? {
+            if let Some(f) = feed {
+                feeds.insert(f);
+            }
         }
     }
     let mut feeds: Vec<String> = feeds.into_iter().collect();
     feeds.sort();
     for feed in feeds {
-        psl_summarise(tx, alerts, bundle, &feed, ch)?;
+        psl_summarise_section(tx, alerts, bundle, &feed, true, ch)?;
+        psl_summarise_section(tx, alerts, bundle, &feed, false, ch)?;
     }
     Ok(())
 }
 
-/// Brings one (bundle, feed) pair's grouped public-suffix warning in line with its rows (#49):
-/// resolved when none are left; raised when it doesn't exist; its summary replaced while open
-/// (no new occurrence or history entry); while resolved, left resolved unless a suffix it hasn't
-/// shown entered, which reopens it with the added suffixes in its details.
-fn psl_summarise(
+/// Brings one `(bundle, feed, icann)` grouped public-suffix alert in line with its rows: ICANN
+/// suffixes alert as `Warning` under `public_suffix`, while PSL private-section suffixes record
+/// as `Info` under `public_suffix_private`.
+fn psl_summarise_section(
     tx: &rusqlite::Transaction<'_>,
     alerts: &crate::alerts::Alerts,
     bundle: &str,
     feed: &str,
+    icann: bool,
     ch: &mut Changes,
 ) -> rusqlite::Result<()> {
-    let key = psl_key(bundle, feed);
+    let key = if icann {
+        psl_key(bundle, feed)
+    } else {
+        psl_private_key(bundle, feed)
+    };
+    let section = if icann { "icann" } else { "private" };
+    let severity = if icann { Severity::Warning } else { Severity::Info };
     // suffix, rules, shown by the alert already
     let rows: Vec<(String, i64, bool)> = {
         let mut st = tx.prepare(
-            "SELECT suffix, count(*), max(alerted) FROM bundle_psl_hits WHERE bundle_id = ?1 AND feed_id = ?2
-             GROUP BY suffix ORDER BY suffix",
+            "SELECT suffix, count(*), max(alerted) FROM bundle_psl_hits
+              WHERE bundle_id = ?1 AND feed_id = ?2 AND icann = ?3
+              GROUP BY suffix ORDER BY suffix",
         )?;
-        st.query_map(rusqlite::params![bundle, feed], |r| {
+        st.query_map(rusqlite::params![bundle, feed, i64::from(icann)], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0))
         })?
         .collect::<rusqlite::Result<_>>()?
@@ -1649,6 +1666,7 @@ fn psl_summarise(
     let digest = picket_api::ids::object_id(all.join("\n").as_bytes())[..16].to_string();
     let detail = json!({
         "warning": "public_suffix",
+        "section": section,
         "bundle": bundle,
         "feed": feed,
         "suffixes": total,
@@ -1659,10 +1677,17 @@ fn psl_summarise(
         "added_count": added.len(),
         "suffix_digest": digest,
     });
-    let title = format!(
-        "Bundle {bundle} blocks {total} public suffix{} (feed {feed})",
-        if total == 1 { "" } else { "es" }
-    );
+    let title = if icann {
+        format!(
+            "Bundle {bundle} blocks {total} public suffix{} (feed {feed})",
+            if total == 1 { "" } else { "es" }
+        )
+    } else {
+        format!(
+            "Bundle {bundle} blocks {total} private public suffix{} (feed {feed})",
+            if total == 1 { "" } else { "es" }
+        )
+    };
     let current: Option<(String, Option<String>, Option<i64>)> = tx
         .query_row(
             "SELECT state, json_extract(details_json, '$.suffix_digest'), json_extract(details_json, '$.rules')
@@ -1683,7 +1708,7 @@ fn psl_summarise(
         }
         // New, or resolved and a suffix it hasn't shown entered: raised (reopened).
         _ => {
-            let spec = RaiseSpec::new("bundle_guardrail", Severity::Warning, key.clone(), title, detail)
+            let spec = RaiseSpec::new("bundle_guardrail", severity, key.clone(), title, detail)
                 .bundle(bundle.to_string())
                 .feed(feed.to_string());
             alerts.raise_in(tx, &spec, ch)?.is_some()
@@ -1691,8 +1716,9 @@ fn psl_summarise(
     };
     if shown && !added.is_empty() {
         tx.execute(
-            "UPDATE bundle_psl_hits SET alerted = 1 WHERE bundle_id = ?1 AND feed_id = ?2 AND alerted = 0",
-            rusqlite::params![bundle, feed],
+            "UPDATE bundle_psl_hits SET alerted = 1
+              WHERE bundle_id = ?1 AND feed_id = ?2 AND icann = ?3 AND alerted = 0",
+            rusqlite::params![bundle, feed, i64::from(icann)],
         )?;
     }
     Ok(())
@@ -1706,7 +1732,7 @@ pub fn retire_public_suffix(
     ch: &mut Changes,
 ) -> rusqlite::Result<()> {
     tx.execute("DELETE FROM bundle_psl_hits WHERE bundle_id = ?1", [bundle])?;
-    for prefix in [psl_key(bundle, ""), format!("bundle_guardrail:{bundle}:psl:")] {
+    for prefix in [psl_key(bundle, ""), psl_private_key(bundle, "")] {
         for (key, _) in open_with_prefix(tx, bundle, &prefix)? {
             alerts.resolve_in(tx, &key, Some(&json!({"bundle_deleted": true})), ch)?;
         }

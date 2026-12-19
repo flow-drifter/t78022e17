@@ -1393,6 +1393,184 @@ async fn profile_choice_and_refusals_over_dns_dot_and_doh() {
     env.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn named_profile_routes_by_dns_name_not_internal_id() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let mut cfg = one_upstream(&up, "udp");
+    let signer = support::CsrSigner::new(&["dns.home.arpa", "*.dns.home.arpa"], (2026, 1, 1));
+    cfg["listeners"] = json!([
+        {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"},
+        {"id": "lan-dot", "proto": "dot", "bind": "127.0.0.1:0", "name": "dns.home.arpa"},
+        {"id": "lan-doh", "proto": "doh", "bind": "127.0.0.1:0", "name": "dns.home.arpa"},
+    ]);
+    cfg["profiles"] = json!({
+        "default": {"dns_name": "default", "upstream_group": "g"},
+        "strict": {"dns_name": "family", "upstream_group": "g", "block": ["b"]},
+    });
+    cfg["lan"] = json!({"profile": "default", "additional": ["strict"]});
+    let core = MockCore::start().await;
+    core.with(|s| s.csr_signer = Some(signer.clone()));
+    let env = start_with_core(core, cfg.clone(), |_| {}).await;
+    set_bundles(
+        env.edge(),
+        vec![(
+            "b",
+            bundle(
+                "b",
+                BundlePurpose::Block,
+                &["||blocked.example^", "||ctag.example^$ctag=picket_strict"],
+            ),
+        )],
+    );
+    let edge = Arc::clone(env.edge());
+    assert!(
+        wait_until(T, || ["lan-dot", "lan-doh"].iter().all(|l| edge
+            .dns
+            .certs
+            .slot(l)
+            .is_some_and(|s| s.has_cert())))
+        .await,
+        "managed certificates from core"
+    );
+    let ca = signer.ca_cert_pem.clone();
+    let blocked = Q::new("blocked.example", 1).bytes();
+    let ctag_q = Q::new("ctag.example", 1).bytes();
+
+    // DoT with the custom DNS name routes to the internal profile `strict` and keeps `$ctag=picket_strict`.
+    let r = dot(
+        env.addr("lan-dot"),
+        "family.dns.home.arpa",
+        &ca,
+        &[blocked.clone(), ctag_q],
+    )
+    .await
+    .unwrap();
+    assert_eq!(parse(&r[0]).ede_codes(), vec![15, 4], "family selects strict");
+    assert_eq!(
+        parse(&r[1]).ede_codes(),
+        vec![15, 4],
+        "$ctag still uses internal id strict"
+    );
+    assert_eq!(env.q_record("ctag.example").await["profile"], "strict");
+
+    // DoH with the custom DNS name succeeds; the internal id is refused on both DoT and DoH.
+    let (st, _, body) = doh(
+        env.addr("lan-doh"),
+        "dns.home.arpa",
+        &ca,
+        "/dns-query/family",
+        &blocked,
+        true,
+        &[],
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(parse(&body).ede_codes(), vec![15, 4]);
+
+    let r = dot(
+        env.addr("lan-dot"),
+        "strict.dns.home.arpa",
+        &ca,
+        std::slice::from_ref(&blocked),
+    )
+    .await
+    .unwrap();
+    assert_eq!(parse(&r[0]).rcode, 5, "old id refused over DoT");
+    assert_eq!(parse(&r[0]).ede_codes(), vec![18]);
+
+    let (st, _, _) = doh(
+        env.addr("lan-doh"),
+        "dns.home.arpa",
+        &ca,
+        "/dns-query/strict",
+        &blocked,
+        true,
+        &[],
+    )
+    .await;
+    assert_eq!(st, 403, "old id refused over DoH");
+
+    // `explain` resolves by DNS name and reports the internal profile id.
+    let ex_ok = picket_edge::dns::explain::explain(
+        Arc::clone(env.edge()),
+        json!({"name": "blocked.example", "client": "127.0.0.1", "profile": "family"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ex_ok["profile"], "strict");
+    assert_eq!(ex_ok["decision"], "block");
+    let ex_old = picket_edge::dns::explain::explain(
+        Arc::clone(env.edge()),
+        json!({"name": "blocked.example", "client": "127.0.0.1", "profile": "strict"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ex_old["decision"], "refused");
+    assert_eq!(ex_old["refusal"], "named_not_permitted");
+
+    // Renaming dns_name again switches routing immediately once the new config activates,
+    // including for an already-open DoT connection whose SNI named the old label.
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let mut open_dot = tls_handshake(
+        env.addr("lan-dot"),
+        "family.dns.home.arpa",
+        &ca,
+        &[],
+        rustls::DEFAULT_VERSIONS,
+    )
+    .await
+    .unwrap();
+    let mut frame = (blocked.len() as u16).to_be_bytes().to_vec();
+    frame.extend_from_slice(&blocked);
+    open_dot.write_all(&frame).await.unwrap();
+    let mut len = [0u8; 2];
+    open_dot.read_exact(&mut len).await.unwrap();
+    let mut resp = vec![0u8; usize::from(u16::from_be_bytes(len))];
+    open_dot.read_exact(&mut resp).await.unwrap();
+    assert_eq!(
+        parse(&resp).ede_codes(),
+        vec![15, 4],
+        "open DoT works before rename"
+    );
+
+    let mut next = cfg.clone();
+    next["profiles"]["strict"]["dns_name"] = json!("filtered");
+    env.set_config(&next).await;
+
+    open_dot.write_all(&frame).await.unwrap();
+    open_dot.read_exact(&mut len).await.unwrap();
+    let mut after_resp = vec![0u8; usize::from(u16::from_be_bytes(len))];
+    open_dot.read_exact(&mut after_resp).await.unwrap();
+    assert_eq!(parse(&after_resp).rcode, 5, "open DoT refused after rename");
+    assert_eq!(parse(&after_resp).ede_codes(), vec![18]);
+
+    let (st, _, _) = doh(
+        env.addr("lan-doh"),
+        "dns.home.arpa",
+        &ca,
+        "/dns-query/family",
+        &blocked,
+        true,
+        &[],
+    )
+    .await;
+    assert_eq!(st, 403, "previous DNS name refused after rename");
+    let (st, _, body) = doh(
+        env.addr("lan-doh"),
+        "dns.home.arpa",
+        &ca,
+        "/dns-query/filtered",
+        &blocked,
+        true,
+        &[],
+    )
+    .await;
+    assert_eq!(st, 200, "new DNS name works after rename");
+    assert_eq!(parse(&body).ede_codes(), vec![15, 4]);
+
+    env.shutdown().await;
+}
+
 /// A TLS 1.2 ClientHello as OpenSSL or Go send one with TLS 1.3 off: legacy version 0x0303 and no
 /// `supported_versions` extension, with an SNI (a rustls client always sends the extension).
 fn tls12_client_hello(sni: &str) -> Vec<u8> {
@@ -5176,6 +5354,102 @@ async fn a_moved_listener_closes_its_old_port_and_is_reported_at_once() {
     assert!(
         udp(target(old), &Q::new("x.example", 1).bytes()).await.is_none(),
         "the old port is closed"
+    );
+    env.shutdown().await;
+}
+
+/// A helper `CONDITIONS` transition that changes `Heartbeat::unifi_networks` (such as IPv4 DNS
+/// coverage switching from `missing` to `redirect`) wakes an immediate heartbeat instead of
+/// waiting for the next periodic tick.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn helper_network_status_change_wakes_heartbeat_immediately() {
+    let h = crate::helperkit::start();
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["listeners"] = json!([{"id": "lan-dns", "proto": "dns", "bind": "[::]:0"}]);
+    cfg["unifi"] = json!({"networks": [{"network": picket_edge::testkit::NETWORK, "redirect": true}]});
+    let env = start(cfg.clone(), |t| {
+        t.firewall.socket = h.path.clone();
+        // Long periodic interval so only explicit `heartbeat_now` wakeups arrive during the test.
+        t.session.heartbeat = Duration::from_secs(600);
+        t.dns.watchdog_every = Duration::from_secs(60);
+    })
+    .await;
+    let port = move_to_free_port(&env, &mut cfg).await;
+    let core = &env.core;
+    assert!(
+        wait_until(T, || {
+            core.with(|s| {
+                s.heartbeats.iter().any(|hb| {
+                    hb.unifi_networks.iter().any(|n| {
+                        n.interface.is_some()
+                            && n.families.iter().any(|f| {
+                                f.family == picket_api::unifi_nat::Family::Ipv4
+                                    && f.target.is_some_and(|t| t.port() == port)
+                                    && f.dns == picket_api::unifi_nat::DnsState::Missing
+                            })
+                    })
+                })
+            })
+        })
+        .await,
+        "initial heartbeat should report target with missing redirect"
+    );
+    let iface = core
+        .with(|s| {
+            s.heartbeats
+                .iter()
+                .rev()
+                .find_map(|hb| hb.unifi_networks.iter().find_map(|n| n.interface.clone()))
+        })
+        .unwrap();
+    let before = core.with(|s| s.heartbeats.len());
+    h.b.st().addrs.push(picket_edge_helper::iptables::nat::IfAddr {
+        ifname: iface.clone(),
+        addr: std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1)),
+        prefix: 24,
+    });
+    let nat_rules = format!(
+        "-P PREROUTING ACCEPT\n\
+         -P INPUT ACCEPT\n\
+         -P OUTPUT ACCEPT\n\
+         -P POSTROUTING ACCEPT\n\
+         -N UBIOS_PREROUTING_JUMP\n\
+         -N UBIOS_DNAT_USER\n\
+         -A PREROUTING -j UBIOS_PREROUTING_JUMP\n\
+         -A UBIOS_PREROUTING_JUMP -j UBIOS_DNAT_USER\n\
+         -A UBIOS_DNAT_USER -i {iface} -p udp -m udp --dport 53 -j DNAT --to-destination 192.0.2.1:{port}\n\
+         -A UBIOS_DNAT_USER -i {iface} -p tcp -m tcp --dport 53 -j DNAT --to-destination 192.0.2.1:{port}\n"
+    );
+    h.b.set_table(
+        picket_edge_helper::iptables::Family::V4,
+        picket_edge_helper::iptables::TableName::Nat,
+        &nat_rules,
+    );
+    let sent = std::time::Instant::now();
+    assert!(
+        wait_until(T, || {
+            core.with(|s| {
+                s.heartbeats.iter().skip(before).any(|hb| {
+                    hb.unifi_networks.iter().any(|n| {
+                        n.families.iter().any(|f| {
+                            f.family == picket_api::unifi_nat::Family::Ipv4
+                                && f.dns == picket_api::unifi_nat::DnsState::Redirect
+                        })
+                    })
+                })
+            })
+        })
+        .await,
+        "helper DNS coverage change must wake heartbeat immediately; helper={:?}; edge_fw={:?}; last_hb={:?}",
+        h.shared.snapshot().conditions,
+        env.edge().fw.state.load(),
+        core.with(|s| s.heartbeats.last().map(|h| h.unifi_networks.clone())),
+    );
+    assert!(
+        sent.elapsed() < Duration::from_secs(6),
+        "wakeup took {:?}",
+        sent.elapsed()
     );
     env.shutdown().await;
 }

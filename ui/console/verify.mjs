@@ -74,7 +74,7 @@ try {
       return max;
     };
   });
-  await byLabel("DNS profile").click();
+  await byLabel("Default profile").click();
   await at("[role=listbox]").waitFor();
   assert.equal(await page.evaluate(() => document.body.hasAttribute("data-scroll-locked")), false);
   assert.deepEqual(await at("[role=listbox] .profile").allTextContents(), ["Default", "Kids", "Guests"]);
@@ -93,14 +93,15 @@ try {
       const { x, width, height } = el.getBoundingClientRect();
       return [x, width, height, el.offsetTop];
     });
-  const dns = byLabel("DNS profile");
+  const dns = byLabel("Default profile");
   const dnsPosition = await positionOf(dns);
   assert.equal(await filterOverrides.innerText(), "1 override");
-  await button("Reset DNS profile to default");
+  await button("Use network default");
   assert.equal(await dns.innerText(), "Default");
   assert.match(await panel(), /Network default/);
+  assert.deepEqual(await at(".inspector .section .chips .profile").allTextContents(), ["Guests"]);
   assert.deepEqual(await positionOf(dns), dnsPosition);
-  await choose("DNS profile", "Default");
+  await choose("Default profile", "Default");
   assert.equal(await filterOverrides.innerText(), "1 override");
   await filterOverrides.click();
   assert.equal(await byLabel("Name").isVisible(), false);
@@ -156,6 +157,15 @@ try {
   assert.deepEqual(await at(".inline-footer").boundingBox(), footer);
   assert.deepEqual(await at(".tabs").boundingBox(), tabs);
   await tab("Activity");
+  const domains = at(".inspector .domain-scope");
+  const ranking = at(".inspector .section:has(.domain-scope) .facts");
+  const requested = await ranking.innerText();
+  await domains.getByText("Blocked", { exact: true }).click();
+  assert.notEqual(await ranking.innerText(), requested);
+  assert.match(await ranking.innerText(), /ads\.example\.net/);
+  await domains.getByText("Requested", { exact: true }).click();
+  assert.equal(await ranking.innerText(), requested);
+  assert.match(await panel(), /Profiles used/);
   const miniature = at("tr[aria-selected=true] .bars.mini");
   const panelChart = at(".inspector .activity .bars");
   assert.equal(await miniature.locator(".bucket").count(), 24);
@@ -223,10 +233,10 @@ try {
   assert.deepEqual(await headerPositions(), expandedPositions);
   assert.ok(await at('a[href="#alerts"] b').isVisible());
   assert.equal(await at(".attention-list .attention").count(), 4);
-  await followLink("View all 16 alerts");
+  await followLink("View all 20 alerts");
   assert.match(await at(".segments [aria-pressed=true]").innerText(), /Open/);
-  assert.equal(await at(".grid tbody tr").count(), 16);
-  assert.match(await at(".list-foot").innerText(), /Showing all 16 matching alerts/);
+  assert.equal(await at(".grid tbody tr").count(), 20);
+  assert.match(await at(".list-foot").innerText(), /Showing all 20 matching alerts/);
   assert.equal(await byLabel("Next page").count(), 0);
   const severities = await at(".grid tbody td:nth-child(5)").allTextContents();
   const priority = ["Critical", "Warning", "Info"];
@@ -241,7 +251,7 @@ try {
   const security = await types();
   assert.ok(security.length && security.every((type) => type === "Security"));
   await option("Operational").click();
-  assert.equal((await types()).length, 16);
+  assert.equal((await types()).length, 20);
   await option("Security").click();
   await at(".filter-panel .segments button").filter({ hasText: "Severity" }).click();
   await option("Warning").click();
@@ -254,7 +264,11 @@ try {
   await page.keyboard.press("Escape");
   await at(".segments button").filter({ hasText: "All" }).click();
   const allAlerts = await at(".grid tbody tr").count();
-  assert.equal(allAlerts, 21);
+  assert.equal(allAlerts, 25);
+  await row("Safety check incomplete");
+  assert.match(await panel(), /No results were recorded/);
+  assert.ok((await at(".inspector .linkrow").count()) >= 2);
+  await byLabel("Close details").click();
   assert.equal(await at("h1").innerText(), "Alerts");
   await byLabel("Toggle navigation").click();
   await page.setViewportSize({ width: 990, height: 626 });
@@ -278,7 +292,7 @@ try {
   assert.deepEqual(await layout(), start);
   await page.setViewportSize({ width: 1366, height: 768 });
   await nav("overview");
-  assert.deepEqual(await at(".dashboard h3").allTextContents(), ["DNS activity", "Needs attention", "Record changes"]);
+  assert.deepEqual(await at(".dashboard h3").evaluateAll((nodes) => nodes.map((node) => node.firstChild.textContent.trim())), ["DNS activity", "Needs attention", "Record changes"]);
   assert.deepEqual(await barStyle(at(".dashboard .activity")), expected);
   assert.deepEqual(await barStyle(at(".dashboard .changes")), expected);
   assert.ok(
@@ -291,17 +305,18 @@ try {
     ),
   );
   const totals = () =>
-    at(".record-changes strong").evaluateAll((labels) => labels.map((el) => Number(el.textContent.replace(/\D/g, ""))));
+    at(".record-changes .change-figures strong").evaluateAll((labels) => labels.map((el) => Number(el.textContent.replace(/\D/g, ""))));
   const day = await totals();
-  const queries = async () => Number((await at(".activity .figures strong").first().innerText()).replace(/\D/g, ""));
+  const queries = async () => Number((await at(".dashboard .chart-total span").first().innerText()).replace(/\D/g, ""));
   const queryDay = await queries();
-  const figures = at(".decision-figures button");
+  const figures = at(".dashboard-figures button");
   const counts = await figures.locator("strong").evaluateAll((els) => els.map((el) => Number(el.textContent.replaceAll(",", ""))));
-  assert.equal(counts.length, 6);
-  assert.ok(counts[5] > 0);
-  assert.equal(counts.slice(1).reduce((sum, n) => sum + n), queryDay);
-  assert.equal(await figures.nth(1).locator("strong").evaluate((el) =>
-    getComputedStyle(el).color === getComputedStyle(document.querySelector(".decision-figures .blue")).color), true);
+  assert.equal(counts.length, 5);
+  assert.ok(counts[4] > 0);
+  assert.equal(counts.reduce((sum, n) => sum + n), queryDay);
+  assert.equal(await at(".dashboard-figures [aria-pressed=true]").count(), 5);
+  assert.equal(await figures.first().locator("strong").evaluate((el) =>
+    getComputedStyle(el).color === getComputedStyle(document.querySelector(".dashboard-figures .blue")).color), true);
   const activity = at(".dashboard .activity .bars");
   await activity.locator(".bucket").last().hover();
   const [left, right] = await activity.locator(".marked").evaluate((el) => {
@@ -317,23 +332,27 @@ try {
   await at(".changes").press("Home");
   assert.match(await at(".changes").getAttribute("aria-valuetext"), / – .*Changes.*Added.*Removed/);
   await at(".changes").press("Escape");
-  await figures.nth(1).click();
-  await figures.nth(2).click();
-  assert.equal(await figures.locator("svg").count(), 0);
-  assert.equal(await at(".decision-figures [aria-pressed=true]").count(), 2);
-  assert.ok((await activity.getAttribute("aria-label")).includes(counts[1] + counts[2] + " queries"));
-  await figures.nth(2).click();
-  await figures.nth(1).click();
-  assert.equal(await figures.first().getAttribute("aria-pressed"), "true");
-  await figures.nth(2).click();
-  await figures.first().click();
-  assert.equal(await figures.nth(2).getAttribute("aria-pressed"), "false");
-  await figures.nth(1).click();
-  await figures.nth(2).click();
+  const added = at(".change-figures button").first();
+  await added.click();
+  assert.equal(await at(".changes .bar-stack span:nth-child(2)").count(), 0);
+  await added.click();
+  assert.ok(await at(".changes .bar-stack span:nth-child(2)").count() > 0);
+  const overviewAllowed = figures.nth(0), overviewBlocked = figures.nth(1);
+  await overviewBlocked.click();
+  assert.equal(await at(".dashboard .chart-total").innerText(), counts[1] + " of " + queryDay + " queries");
+  await overviewAllowed.click();
+  assert.equal(await at(".dashboard-figures [aria-pressed=true]").count(), 2);
+  assert.ok((await activity.getAttribute("aria-label")).includes(counts[0] + counts[1] + " queries"));
+  await overviewBlocked.click();
+  await overviewAllowed.click();
+  assert.equal(await at(".dashboard-figures [aria-pressed=true]").count(), 5);
+  await overviewAllowed.click();
+  await overviewBlocked.click();
   await followLink("Query log");
   assert.deepEqual(new Set(await at(".queries tbody .state").allTextContents()), new Set(["Allowed", "Blocked"]));
-  await click(".decisions button:first-child");
-  assert.equal(await at(".decisions button").first().getAttribute("aria-pressed"), "true");
+  await at(".decisions button").first().click();
+  await at(".decisions button").nth(1).click();
+  assert.equal(await at(".decisions [aria-pressed=true]").count(), 5);
   await nav("overview");
   await choose("Time range", "Last 48 hours");
   const two = await totals(),
@@ -368,7 +387,7 @@ try {
   assert.equal(await conflictHeading.innerText(), "Profile conflict");
   await followLink("choose a default");
   assert.equal(await conflictHeading.innerText(), "Profile conflict");
-  await choose("DNS profile", "Kids");
+  await choose("Default profile", "Kids");
   assert.equal(await conflictHeading.count(), 0);
   await multi.click();
   await at(".multi-options input:focus").waitFor();
@@ -382,7 +401,7 @@ try {
   assert.equal(await at(".inspector .note:visible").count(), 0);
   assert.equal(await at("tr[aria-selected=true] .state.gray").first().innerText(), "Unmanaged");
   await tab("Settings");
-  await choose("Network profile", "Kids");
+  await choose("Default profile", "Kids");
   assert.match(await at(".change .device-label").first().innerText(), /Lab sensor/);
   assert.doesNotMatch(await at("tr[aria-selected=true]").innerText(), /Kids/);
   await button("Apply Changes");
@@ -466,7 +485,7 @@ try {
   assert.match(await panel(), /Common blocks/);
   await row("HaGeZi Pro");
   assert.match(await panel(), /Update held/);
-  const viewAlert = page.getByRole("link", { name: "View alert", exact: true });
+  const viewAlert = page.getByRole("link", { name: "Open alert", exact: true });
   const banner = at(".inspector .note:visible").first();
   assert.equal(await banner.locator(".lucide-triangle-alert").count(), 1);
   assert.equal((await colours(viewAlert))[0], (await colours(banner))[0]);
@@ -515,7 +534,7 @@ try {
   assert.equal(await at(".clear-filter").innerText(), "Hall access point");
   await button("Clear device filter");
   const decisionCount = async (button) => Number((await button.innerText()).replace(/\D/g, ""));
-  const chartTotal = () => decisionCount(at(".decisions button").first());
+  const chartTotal = () => decisionCount(at(".decisions .chart-total span"));
   assert.equal(await chartTotal(), queryDay);
   assert.equal(await at(".segments").count(), 0);
   assert.equal(await at(".decisions .chart-key").count(), 5);
@@ -603,7 +622,7 @@ try {
   await page.keyboard.press("Escape");
   await at(".decisions button").filter({ hasText: "blocked" }).click();
   assert.ok((await at(".queries tbody .state").allTextContents()).every((d) => d === "Blocked"));
-  await at(".decisions button").first().click();
+  await at(".decisions button").nth(1).click();
   assert.equal(await at(".filter-chips button").count(), 2);
   assert.ok((await chartTotal()) > 0);
   assert.equal(await chartTotal(), await at(".queries tbody tr").count());
@@ -697,7 +716,8 @@ try {
   assert.ok((await chart.getAttribute("aria-label")).includes(combined + " queries"));
   assert.match(await chart.getAttribute("aria-label"), /0 refused · 0 failed/);
   assert.ok((await at(".list-foot").innerText()).includes(combined + " queries"));
-  await at(".decisions button").first().click();
+  await allowedDecision.click();
+  await blockedDecision.click();
   assert.equal(await at(".decisions .chart-key").count(), 5);
   await allowedDecision.click();
   await blockedDecision.click();
@@ -715,8 +735,8 @@ try {
 
   const confirm = async (action, submit) => {
     await button(action);
-    await at(".editor").getByRole("button", { name: submit, exact: true }).click();
-    await at(".editor").waitFor({ state: "hidden" });
+    await at(".editor, .action-panel").getByRole("button", { name: submit, exact: true }).click();
+    await at(".editor, .action-panel").waitFor({ state: "hidden" });
   };
   const save = async () => {
     await button("Apply Changes");
@@ -734,7 +754,7 @@ try {
   };
   await hoverHint("Allow permanently", /subdomains/);
   await button("Allow permanently");
-  assert.match(await at(".editor .rule").innerText(), /^@@\|\|/);
+  assert.match(await at(".action-panel .rule").innerText(), /^@@\|\|/);
   await button("Cancel");
   await tab("Timeline");
   assert.match(await panel(), /No background checks recorded/);
@@ -750,7 +770,7 @@ try {
   await option("Lookup").click();
   await option("Background").click();
   await page.keyboard.press("Escape");
-  assert.equal(await at(".grid tbody tr").count(), 1);
+  assert.equal(await at(".grid tbody tr").count(), 3);
   await at(".grid tbody a").first().click();
   const host = await at(".panel-head strong").innerText();
   assert.match(await panel(), /Recorded decision/);
@@ -771,13 +791,16 @@ try {
   await hoverHint("Check lists", /current allow and block/);
   await hoverHint("Same name", /exact name/);
   await button("Block");
-  assert.ok(await at(".editor .profile").count());
-  assert.equal(await at(".editor .rule").innerText(), "||" + host + "^");
+  assert.ok(await at(".action-panel .profile").count());
+  assert.equal(await at(".action-panel .rule").innerText(), "||" + host + "^");
   await button("Add block rule");
   await button("Check lists");
   assert.ok((await at(".rule-check .rule").allTextContents()).includes("||" + host + "^"));
   assert.match(await at(".identity").innerText(), /Allowed/);
-  assert.ok(await page.getByRole("button", { name: "Rule added" }).isDisabled());
+  await button("Block");
+  await page.getByText("This rule is already in Manual block.").waitFor();
+  assert.ok(await page.getByRole("button", { name: "Add block rule" }).isDisabled());
+  await button("Cancel");
   await followLink("Same name");
   const matches = await at(".queries .query-name .name").allTextContents();
   assert.ok(matches.length > 1 && matches.every((m) => m === host));
@@ -848,7 +871,7 @@ try {
   await at(".segments button").filter({ hasText: "All" }).click();
   assert.equal(await at(".grid tbody tr").count(), allAlerts - 1);
   await nav("overview");
-  assert.match(await at(".attention-list").innerText(), /View all 12 alerts/);
+  assert.match(await at(".attention-list").innerText(), /View all 16 alerts/);
   console.log("Alert actions, history and dashboard counts passed.");
   assert.equal(await at('a[href="#edges"]').count(), 0);
   await nav("unifi");
@@ -871,7 +894,7 @@ try {
   assert.equal(await at(".grid tbody tr").count(), 1);
   await row("Office");
   assert.match(await panel(), /Not installed/);
-  await followLink("View alert");
+  await followLink("Open alert");
   assert.match(await panel(), /Picket Guard is not installed on Office/);
   assert.equal(await at(".grid tbody tr").filter({ hasText: "Picket Guard" }).count(), 1);
   await button("Resolve");
@@ -880,10 +903,13 @@ try {
   assert.match(await panel(), /Not installed/);
   await row("Cabin gateway");
   assert.match(await panel(), /cannot be verified/);
+  assert.match(await panel(), /inventory may be out of date/);
   assert.doesNotMatch(await panel(), /Not installed/);
   await row("Home gateway");
   assert.match(await panel(), /Enforcing/);
   assert.match(await panel(), /Last self-test/);
+  assert.equal(await at(".inspector dt").filter({ hasText: /^Version$/ }).count(), 2);
+  assert.doesNotMatch(await panel(), /inventory may be out of date/);
   await byLabel("Close details").click();
   await at(".segments button").filter({ hasText: "Gateways" }).click();
   assert.equal(await at(".grid tbody tr").count(), 3);
@@ -899,11 +925,11 @@ try {
   assert.equal(await at("[role=dialog]").count(), 0);
   assert.equal(await at(".grid").isVisible(), true);
   assert.match(page.url(), /#unifi\/[^/]+\/settings\?quick=Gateways$/);
-  assert.deepEqual(await at(".inspector .tab-label").allTextContents(), ["Overview", "Activity", "Settings"]);
+  assert.deepEqual(await at(".inspector .tab-label").allTextContents(), ["Overview", "Activity", "Performance", "Settings"]);
   const alias = byLabel("Name");
   await alias.fill("Draft gateway");
   await byLabel("Edge name").fill("Draft edge");
-  await choose("DNS profile", "Kids");
+  await choose("Default profile", "Kids");
   assert.equal(await at(".inspector .inline-footer").count(), 1);
   await button("Cancel");
   assert.equal(await alias.inputValue(), "Home gateway");
@@ -941,7 +967,7 @@ try {
   assert.deepEqual(await positionOf(cacheSize), cachePosition);
   await group("Answer cache");
   assert.equal(await autoUpdate.isChecked(), true);
-  await choose("DNS profile", "Kids");
+  await choose("Default profile", "Kids");
   await byLabel("Edge name").fill("Main edge");
   await group("Limits per device");
   await byLabel("Queries per second").fill("125");
@@ -965,7 +991,8 @@ try {
   await row("Home gateway");
   assert.equal(await fieldsShown(), 2);
   await button("Reset Queries per second to default");
-  assert.equal(await fieldsShown(), 1);
+  assert.equal(await fieldsShown(), 2);
+  assert.equal(await byLabel("Queries per second").inputValue(), "100");
   assert.equal(await filterOverrides.innerText(), "1 override");
   await filterOverrides.click();
   await save();
@@ -977,7 +1004,8 @@ try {
   await button("Monitor");
   await button("Apply Changes");
   await tab("Overview");
-  assert.doesNotMatch(await panel(), /Destination firewall|Default profile/);
+  assert.doesNotMatch(await panel(), /Destination firewall|Network policy/);
+  assert.equal(await at(".inspector .facts dt").filter({ hasText: "Default profile" }).count(), 1);
   await tab("Settings");
   assert.equal(await byLabel("Destination firewall").locator("[aria-pressed=true]").innerText(), "Monitor");
   await nav("profiles");
@@ -997,9 +1025,13 @@ try {
   await tab("Settings");
   assert.equal(await colour.innerText(), "Orange");
   assert.equal(new Set(await tones()).size, 8);
-  await byLabel("Switch theme").click();
+  const selectTheme = async (name) => {
+    await byLabel("Switch theme").click();
+    await page.getByRole("menuitemradio", { name }).click();
+  };
+  await selectTheme("Light");
   assert.equal(new Set(await tones()).size, 8);
-  await byLabel("Switch theme").click();
+  await selectTheme("Dark");
   const atTab = at(".tab-body:visible");
   await page.setViewportSize({ width: 1100, height: 490 });
   await atTab.evaluate((el) => (el.scrollTop = 115));
@@ -1100,7 +1132,7 @@ try {
   await filterOverrides.click();
   assert.equal(await colour.isVisible(), false);
   await button("Reset Query log to default");
-  assert.equal(await queryLog.isVisible(), false);
+  assert.equal(await queryLog.isVisible(), true);
   await filterOverrides.click();
   await button("Apply Changes");
   assert.equal(await at(".inline-footer").count(), 0);
@@ -1128,9 +1160,9 @@ try {
   await row("Family laptop");
   await tab("Settings");
   await multi.click();
-  await byLabel("Search profiles").fill("study-3");
+  await byLabel("Search additional profiles").fill("study-3");
   await multiOption("Study group 3").click();
-  await byLabel("Search profiles").fill("study-4");
+  await byLabel("Search additional profiles").fill("study-4");
   await multiOption("Study group 4").click();
   await closeMulti();
   assert.match(await multi.innerText(), /Study group 3/);
@@ -1265,7 +1297,7 @@ try {
   await row("HaGeZi Pro");
   await confirm("Discard", "Discard update");
   assert.match(await panel(), /Cleared automatically/);
-  await byLabel("Switch theme").click();
+  await selectTheme("Light");
   await nav("unifi");
   for (const [width, left] of [
     [728, true],

@@ -5,13 +5,9 @@ from pathlib import Path
 import runpy
 import unittest
 
-try:
-    from PIL import Image
-except ImportError:
-    Image = None
+from PIL import Image
 
 
-@unittest.skipIf(Image is None, "install Pillow to test the optional icon importer")
 class UnifiIcons(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

@@ -288,10 +288,7 @@ async fn ui_endpoints() {
         .inspect(|p| assert!(!p["description"].as_str().unwrap().is_empty(), "{p}"))
         .map(|p| p["id"].as_str().unwrap())
         .collect();
-    assert!(
-        presets.contains(&"quad9") && presets.contains(&"nextdns"),
-        "{presets:?}"
-    );
+    assert_eq!(presets, ["quad9", "cloudflare-security", "nextdns"]);
     assert!(dns["config_schema"].is_object());
     let changes_before: i64 = q(&s.c, "SELECT count(*) FROM config_changes").await;
     let resolve = |preset: &str| {

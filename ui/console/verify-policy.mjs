@@ -76,7 +76,7 @@ try {
   await panel.locator(".linkrow").filter({ hasText: "Guest Wi-Fi" }).click();
   await p.waitForURL("**#" + guest);
   assert.match(await panel.innerText(), /Network status/);
-  assert.doesNotMatch(await panel.innerText(), /cleanup pending|Review cleanup|Picket marker|IPv4|IPv6|DNS protection|View alert/);
+  assert.doesNotMatch(await panel.innerText(), /cleanup pending|Review cleanup|Picket marker|IPv4|IPv6|DNS protection|Open alert/);
   await show(home + "/settings");
   await expand("Advanced");
   assert.equal(await field("Confirm access before answering").getAttribute("aria-checked"), "true");
@@ -156,10 +156,10 @@ try {
   await button("Cancel");
 
   await show("feeds/hagezi-pro");
-  await followLink("View alert");
+  await followLink("Open alert");
   await button("Resolve");
   await show("feeds/hagezi-pro");
-  await followLink("View alert");
+  await followLink("Open alert");
   assert.match(await panel.innerText(), /Review held update.*110,790/s);
   await show("feeds/hagezi-pro/settings");
   await expand("Update thresholds");
@@ -194,7 +194,7 @@ try {
   await openFailure("HaGeZi Fake");
   await p.setViewportSize({ width: 1280, height: 850 });
   assert.doesNotMatch(await panel.innerText(), /Failure details|Line 43/);
-  await followLink("View alert");
+  await followLink("Open alert");
   assert.match(await panel.innerText(), /HaGeZi Fake · Update rejected/);
   assert.match(await panel.innerText(), /Line 43/);
   await expand("Previous checks");
@@ -202,7 +202,7 @@ try {
   assert.doesNotMatch(await panel.innerText(), /Accept update/);
   await button("Resolve");
   await show("feeds/hagezi-fake");
-  assert.doesNotMatch(await panel.innerText(), /View alert/);
+  assert.doesNotMatch(await panel.innerText(), /Open alert/);
   await show("feeds/hagezi-pro/settings");
   assert.equal(await field("Change limit (%)").inputValue(), "12.5");
   assert.equal(await field("Expire missing Browser rules after").inputValue(), "2d");
@@ -258,11 +258,11 @@ try {
   await p.locator('a.navlink[href="#feeds"]').click();
   await openFailure("Partner threat list");
   assert.match(await panel.innerText(), /Download timed out/);
-  await followLink("View alert");
+  await followLink("Open alert");
   assert.match(await panel.innerText(), /Partner threat list · Provider checks failing/);
   const providerAlert = p.url();
   await panel.locator('a[href="#providers/partner-threats"]').click();
-  await followLink("View alert");
+  await followLink("Open alert");
   assert.equal(p.url(), providerAlert);
   await panel.locator('a[href="#providers/partner-threats"]').click();
   await button("Check now");
@@ -271,7 +271,7 @@ try {
   await panel.getByText("Cleared automatically", { exact: true }).waitFor();
   assert.match(await panel.innerText(), /Download timed out/);
   await show("feeds/partner-threats");
-  assert.doesNotMatch(await panel.innerText(), /Download failed|View alert/);
+  assert.doesNotMatch(await panel.innerText(), /Download failed|Open alert/);
   await show(lookup);
   assert.equal(await field("Clean lifetime").inputValue(), "4h");
   assert.equal(await field("Block lifetime").inputValue(), "2d");

@@ -1,7 +1,7 @@
 import { required } from "../demo/required";
 import { timestamp, relativeTime } from "./time";
 import { useState } from "react";
-import { DecisionFilters } from "./table";
+import { ChartTotal, DecisionFilters } from "./chart-filters";
 import { ArrowUpRight } from "lucide-react";
 import { AlertIcon, Activity, ChangeChart, Section } from "./shared";
 import { names, feedCount, tickTime, type TimeSpan, history, sampleRandom, recent, type Data, type Go } from "./model";
@@ -50,7 +50,7 @@ export function Overview({ data, go, range }: { data: Data; go: Go; range: TimeS
     <div className="dashboard">
       <div className="dash-card wide">
         <Section
-          title="DNS activity"
+          title={<>DNS activity <ChartTotal total={logs.length} visible={visible.length} /></>}
           action={
             <a className="text-link" {...go.link("queries", undefined, scope)}>
               Query log <ArrowUpRight />
@@ -62,7 +62,7 @@ export function Overview({ data, go, range }: { data: Data; go: Go; range: TimeS
             range={range}
             size="large"
             figures={
-              <DecisionFilters figures decisions={logs.map((log) => names[log.decision] ?? log.decision)} selected={selected} onChange={select} />
+              <DecisionFilters layout="dashboard" decisions={logs.map((log) => names[log.decision] ?? log.decision)} selected={selected} onChange={select} />
             }
           />
         </Section>

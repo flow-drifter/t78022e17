@@ -234,7 +234,7 @@ async fn serve_conn(
     }
 }
 
-/// The profile id an SNI names: `<profile id>.<tls name>` with a single-label prefix. The bare
+/// The profile DNS name an SNI names: `<dns name>.<tls name>` with a single-label prefix. The bare
 /// TLS name names none.
 pub fn profile_prefix(sni: &str, tls_name: &str) -> Option<String> {
     let label = sni

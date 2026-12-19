@@ -5,7 +5,7 @@ import { useState } from "react";
 import { ChevronDown, Funnel, RefreshCw, Search, X } from "lucide-react";
 import type { FeedFormat } from "../src/api/schema";
 import { acceptsFeed, formatNames, formatOptions } from "./feed-files";
-import { glob } from "../demo/lists";
+import { globMatches } from "../demo/lists";
 import { nextRuns } from "../src/lib/cron";
 import { providerFailure, profileBundles } from "./model";
 import type { Entry } from "./catalog";
@@ -18,19 +18,19 @@ type Props = { item: Entry; ctx: DetailProps };
 function listing({ item, ctx: { data, demo } }: Props) {
   const feeds = data.feeds.filter((f) => f.provider === item.id);
   const github = item.values.source === "GitHub";
-  const include = (item.values.pattern ?? []).map(glob),
-    exclude = (item.values.omit ?? []).map(glob);
+  const include = (item.values.pattern ?? []),
+    exclude = (item.values.omit ?? []);
   const paths = github ? demo.listing(item).keys() : ["response"];
   return [...new Set([...paths, ...feeds.flatMap((f) => f.file ?? [])])].sort().map((path) => {
     const feed = feeds.find((f) => f.file === path);
     const inUse = feed && data.bundles.some((b) => b.feeds?.some((f) => f.feed === feed.id));
     const state = inUse
       ? "In use"
-      : feed?.enabled === false || exclude.some((r) => r.test(path))
+      : feed?.enabled === false || exclude.some((r) => globMatches(r, path))
         ? "Ignored"
         : feed
           ? "New"
-          : !github || include.some((r) => r.test(path))
+          : !github || include.some((r) => globMatches(r, path))
             ? "Matched"
             : "Available";
     return { path, feed, state, format: feed?.format ?? demo.detectedFormat(item, path) };

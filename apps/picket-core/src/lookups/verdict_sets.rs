@@ -250,17 +250,6 @@ pub fn states(c: &rusqlite::Connection) -> rusqlite::Result<BTreeMap<String, Set
     Ok(out)
 }
 
-/// The verdict-set heads core names (`EdgeConfig.verdict_sets`): each provider's current head
-/// under its current `cache_generation`.
-pub fn current_heads(c: &rusqlite::Connection) -> rusqlite::Result<BTreeMap<String, String>> {
-    let mut st = c.prepare(
-        "SELECT s.provider_id, s.head_id FROM verdict_set_state s
-         JOIN lookup_providers p ON p.id = s.provider_id AND p.cache_generation = s.generation",
-    )?;
-    st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-        .collect()
-}
-
 /// The overlay bytes each provider's current head costs an edge (edge.md §17).
 pub fn overlay_bytes(c: &rusqlite::Connection) -> rusqlite::Result<BTreeMap<String, u64>> {
     let mut st = c.prepare(

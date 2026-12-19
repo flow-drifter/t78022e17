@@ -439,6 +439,42 @@ fn tiers_only_on_block_bundles() {
     );
 }
 
+#[test]
+fn suricata_rules_only_on_block_or_allow_bundles() {
+    let mut c = Cfg::new();
+    c.ok(EntityKind::Feed, feed("f"));
+    c.ok(
+        EntityKind::Bundle,
+        json!({"id": "sb", "name": "sb", "purpose": "block", "suricata_rules": true, "feeds": [{"feed": "f"}]}),
+    );
+    c.ok(
+        EntityKind::Bundle,
+        json!({"id": "sa", "name": "sa", "purpose": "allow", "suricata_rules": true, "feeds": [{"feed": "f"}]}),
+    );
+    for purpose in ["ids", "reference", "lookup_scope"] {
+        refused(
+            c.create(
+                EntityKind::Bundle,
+                json!({"id": format!("bad-{purpose}"), "name": purpose, "purpose": purpose, "suricata_rules": true, "feeds": []}),
+            ),
+            "suricata_rules_purpose",
+        );
+        c.ok(
+            EntityKind::Bundle,
+            json!({"id": format!("ok-{purpose}"), "name": purpose, "purpose": purpose, "suricata_rules": false, "feeds": []}),
+        );
+    }
+    // Changing an opted-in block bundle's purpose to a disallowed purpose is refused.
+    refused(
+        c.update(
+            EntityKind::Bundle,
+            "sb",
+            json!({"name": "sb", "purpose": "reference", "suricata_rules": true, "feeds": [{"feed": "f"}]}),
+        ),
+        "suricata_rules_purpose",
+    );
+}
+
 /// An IDS bundle (#316) only serves its rules file: no profile, trial or lookup scope names it,
 /// and the system one stays an IDS bundle.
 #[test]
@@ -575,6 +611,9 @@ fn crosscheck_group_independence_in_either_order() {
     c.ok(EntityKind::UpstreamGroup, group("g-dom", &["cc-dom"]));
     refused(c.settings(check("g-dom")), "crosscheck_domain");
     refused(c.settings(check("cloudflare")), "crosscheck_forwards");
+    // Cloudflare's malware-blocking resolvers are the same operator as its 1.1.1.1, never an
+    // independent check of it.
+    refused(c.settings(check("cloudflare-security")), "crosscheck_operator");
     // Plain members and oversized groups can't answer the cross-check.
     c.ok(EntityKind::Upstream, json!({"id": "lan", "name": "lan", "protocol": "udp", "ip": "192.168.1.1", "port": 53, "operator": "lan"}));
     c.ok(EntityKind::UpstreamGroup, group("g-lan", &["lan"]));
@@ -637,6 +676,7 @@ fn system_objects_and_journal() {
         (EntityKind::Feed, "lookup-exclude"),
         (EntityKind::Bundle, "warn-common"),
         (EntityKind::UpstreamGroup, "cloudflare"),
+        (EntityKind::UpstreamGroup, "cloudflare-security"),
     ] {
         assert!(
             matches!(c.apply(kind, Op::Delete(id.into())), Err(CoreError::Forbidden(_))),
@@ -994,6 +1034,7 @@ fn full_profiles(n: usize) -> Vec<picket_core::config::model::ProfileDef> {
     (0..n)
         .map(|i| {
             serde_json::from_value(json!({"id": format!("p{i:03}"), "name": format!("p{i}"),
+                "dns_name": format!("p{i:03}"),
                 "upstream_group": "default", "forward_zones": zones}))
             .unwrap()
         })

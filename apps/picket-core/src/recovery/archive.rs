@@ -238,20 +238,178 @@ enum Piece {
     Zeros(usize),
 }
 
+const USTAR_MAGIC: &[u8; 6] = b"ustar\0";
+const USTAR_VERSION: &[u8; 2] = b"00";
+/// Largest size that fits in an 11-digit USTAR octal field (`8 GiB - 1`).
+const MAX_OCTAL_SIZE: u64 = (1u64 << 33) - 1;
+const TYPE_REGULAR: u8 = b'0';
+const TYPE_CONTINUOUS: u8 = b'7';
+
+fn ustar_checksum(raw: &[u8; 512]) -> u64 {
+    raw.iter()
+        .enumerate()
+        .map(|(i, b)| {
+            if (148..156).contains(&i) {
+                u64::from(b' ')
+            } else {
+                u64::from(*b)
+            }
+        })
+        .sum()
+}
+
+fn write_octal(dst: &mut [u8], mut value: u64) -> io::Result<()> {
+    let digits = dst
+        .len()
+        .checked_sub(1)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "octal field too short"))?;
+    dst[digits] = 0;
+    for slot in dst[..digits].iter_mut().rev() {
+        let digit = u8::try_from(value & 7).unwrap_or(0);
+        *slot = b'0' + digit;
+        value >>= 3;
+    }
+    if value != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "value overflows tar octal field",
+        ));
+    }
+    Ok(())
+}
+
+fn write_size(dst: &mut [u8], size: u64) -> io::Result<()> {
+    if size <= MAX_OCTAL_SIZE {
+        return write_octal(dst, size);
+    }
+    if dst.len() != 12 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "tar size field must be 12 bytes",
+        ));
+    }
+    // GNU/star positive base-256 extension for entries >= 8 GiB (up to Limits::default().entry).
+    dst[0] = 0x80;
+    dst[1..4].fill(0);
+    dst[4..12].copy_from_slice(&size.to_be_bytes());
+    Ok(())
+}
+
+fn parse_octal(field: &[u8]) -> Result<u64, &'static str> {
+    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
+    let mut slice = &field[..end];
+    while let Some((&b' ', rest)) = slice.split_first() {
+        slice = rest;
+    }
+    while let Some((&b' ', rest)) = slice.split_last() {
+        slice = rest;
+    }
+    if slice.is_empty() {
+        return Err("empty octal field");
+    }
+    let mut val = 0u64;
+    for &b in slice {
+        if !(b'0'..=b'7').contains(&b) {
+            return Err("non-octal digit");
+        }
+        val = val
+            .checked_mul(8)
+            .and_then(|v| v.checked_add(u64::from(b - b'0')))
+            .ok_or("octal overflow")?;
+    }
+    Ok(val)
+}
+
+fn parse_size(field: &[u8]) -> Result<u64, &'static str> {
+    if field.len() != 12 {
+        return Err("invalid size field length");
+    }
+    if field[0] & 0x80 != 0 {
+        if field[0] != 0x80 || field[1..4] != [0, 0, 0] {
+            return Err("unsupported base-256 size");
+        }
+        let bytes: [u8; 8] = field[4..12].try_into().map_err(|_| "invalid base-256 size")?;
+        return Ok(u64::from_be_bytes(bytes));
+    }
+    parse_octal(field)
+}
+
+fn encode_ustar_path(raw: &mut [u8; 512], path: &str) -> io::Result<()> {
+    let bytes = path.as_bytes();
+    if bytes.is_empty() || bytes.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "tar path is empty or contains NUL",
+        ));
+    }
+    if bytes.len() <= 100 {
+        raw[..bytes.len()].copy_from_slice(bytes);
+        return Ok(());
+    }
+    let max_prefix = bytes.len().saturating_sub(1).min(155);
+    let split = bytes[..=max_prefix]
+        .iter()
+        .rposition(|&b| b == b'/')
+        .filter(|&i| i > 0 && i + 1 < bytes.len() && bytes.len() - (i + 1) <= 100)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("tar path exceeds ustar bounds: {path}"),
+            )
+        })?;
+    raw[345..345 + split].copy_from_slice(&bytes[..split]);
+    let name = &bytes[split + 1..];
+    raw[..name.len()].copy_from_slice(name);
+    Ok(())
+}
+
+fn decode_ustar_path(raw: &[u8; 512]) -> Vec<u8> {
+    fn cstr(s: &[u8]) -> &[u8] {
+        &s[..s.iter().position(|&b| b == 0).unwrap_or(s.len())]
+    }
+    let name = cstr(&raw[0..100]);
+    let prefix = cstr(&raw[345..500]);
+    if prefix.is_empty() {
+        name.to_vec()
+    } else {
+        let mut out = Vec::with_capacity(prefix.len() + 1 + name.len());
+        out.extend_from_slice(prefix);
+        out.push(b'/');
+        out.extend_from_slice(name);
+        out
+    }
+}
+
+/// Builds a deterministic POSIX USTAR header block (uid/gid/mtime 0) for a regular file.
+pub(crate) fn ustar_header(path: &str, size: u64, mode: u64) -> io::Result<[u8; 512]> {
+    let mut raw = [0u8; 512];
+    encode_ustar_path(&mut raw, path)?;
+    write_octal(&mut raw[100..108], mode)?;
+    write_octal(&mut raw[108..116], 0)?;
+    write_octal(&mut raw[116..124], 0)?;
+    write_size(&mut raw[124..136], size)?;
+    write_octal(&mut raw[136..148], 0)?;
+    raw[156] = TYPE_REGULAR;
+    raw[257..263].copy_from_slice(USTAR_MAGIC);
+    raw[263..265].copy_from_slice(USTAR_VERSION);
+    let sum = ustar_checksum(&raw);
+    write_octal(&mut raw[148..155], sum)?;
+    raw[155] = b' ';
+    Ok(raw)
+}
+
+/// Zero-padding bytes needed after a tar entry of `size` bytes to align to 512 bytes.
+pub(crate) fn ustar_padding(size: u64) -> usize {
+    // The remainder is below 512: it fits.
+    usize::try_from((512 - size % 512) % 512).unwrap_or(0)
+}
+
 fn header(path: &str, size: u64) -> io::Result<Vec<u8>> {
-    let mut h = tar::Header::new_ustar();
-    h.set_path(path)?;
-    h.set_size(size);
-    h.set_mode(0o600);
-    h.set_entry_type(tar::EntryType::Regular);
-    h.set_mtime(0);
-    h.set_cksum();
-    Ok(h.as_bytes().to_vec())
+    Ok(ustar_header(path, size, 0o600)?.to_vec())
 }
 
 fn padding(size: u64) -> usize {
-    // The remainder is below 512: it fits.
-    usize::try_from((512 - size % 512) % 512).unwrap_or(0)
+    ustar_padding(size)
 }
 
 impl TarStream {
@@ -820,38 +978,23 @@ impl<R: Read> Ustar<R> {
         if raw.iter().all(|b| *b == 0) {
             return Ok(None);
         }
-        let h = tar::Header::from_byte_slice(&raw);
-        let sum: u64 = raw
-            .iter()
-            .enumerate()
-            .map(|(i, b)| {
-                if (148..156).contains(&i) {
-                    u64::from(b' ')
-                } else {
-                    u64::from(*b)
-                }
-            })
-            .sum();
-        if h.cksum().ok().map(u64::from) != Some(sum) {
+        let sum = ustar_checksum(&raw);
+        if parse_octal(&raw[148..156]).ok() != Some(sum) {
             return Err(invalid(
                 "the backup is damaged or cut off: a tar header's checksum doesn't match",
             ));
         }
-        if h.as_ustar().is_none() {
+        if &raw[257..263] != USTAR_MAGIC || &raw[263..265] != USTAR_VERSION {
             return Err(invalid("not a backup: an entry isn't a ustar header"));
         }
-        let name = String::from_utf8(h.path_bytes().into_owned())
-            .map_err(|_| invalid("an entry's name isn't UTF-8"))?;
-        if !matches!(
-            h.entry_type(),
-            tar::EntryType::Regular | tar::EntryType::Continuous
-        ) {
+        let name =
+            String::from_utf8(decode_ustar_path(&raw)).map_err(|_| invalid("an entry's name isn't UTF-8"))?;
+        if !matches!(raw[156], TYPE_REGULAR | 0 | TYPE_CONTINUOUS) {
             return Err(invalid(format!(
                 "{name}: only regular files belong in a backup (links, directories, extensions and special files are refused)"
             )));
         }
-        let size = h
-            .entry_size()
+        let size = parse_size(&raw[124..136])
             .map_err(|e| invalid(format!("{name}: its size is unreadable: {e}")))?;
         self.left = size.saturating_add((512 - size % 512) % 512);
         Ok(Some(UstarEntry { name, size }))
@@ -1187,31 +1330,53 @@ mod tests {
         assert_eq!(fs::read(dest.join("data/core.db")).unwrap(), b"db");
     }
 
-    fn archive_of(src: &Path, entries: &[(&str, &[u8], tar::EntryType)]) -> PathBuf {
-        let mut tar = tar::Builder::new(Vec::new());
-        for (name, bytes, kind) in entries {
-            let mut h = tar::Header::new_ustar();
-            h.set_size(bytes.len() as u64);
-            h.set_entry_type(*kind);
-            h.set_mode(0o600);
-            if *kind == tar::EntryType::Symlink {
-                h.set_link_name("/etc/passwd").unwrap();
-            }
-            // The name as it is, `..` included: what a crafted archive can hold.
-            let raw = h.as_mut_bytes();
-            raw[..100].fill(0);
-            raw[..name.len()].copy_from_slice(name.as_bytes());
-            h.set_cksum();
-            tar.append(&h, *bytes).unwrap();
+    const TYPE_SYMLINK: u8 = b'2';
+    const TYPE_XHEADER: u8 = b'x';
+    const TYPE_GNU_LONG_NAME: u8 = b'L';
+
+    fn raw_header(name: &str, size: u64, kind: u8, gnu: bool) -> [u8; 512] {
+        let mut raw = [0u8; 512];
+        // Write the raw name directly, `..` included, to construct crafted archives.
+        raw[..name.len()].copy_from_slice(name.as_bytes());
+        write_octal(&mut raw[100..108], 0o600).unwrap();
+        write_octal(&mut raw[108..116], 0).unwrap();
+        write_octal(&mut raw[116..124], 0).unwrap();
+        write_size(&mut raw[124..136], size).unwrap();
+        write_octal(&mut raw[136..148], 0).unwrap();
+        raw[156] = kind;
+        if kind == TYPE_SYMLINK {
+            let link = b"/etc/passwd";
+            raw[157..157 + link.len()].copy_from_slice(link);
         }
-        let raw = tar.into_inner().unwrap();
+        if gnu {
+            raw[257..263].copy_from_slice(b"ustar ");
+            raw[263..265].copy_from_slice(b" \0");
+        } else {
+            raw[257..263].copy_from_slice(USTAR_MAGIC);
+            raw[263..265].copy_from_slice(USTAR_VERSION);
+        }
+        let sum = ustar_checksum(&raw);
+        write_octal(&mut raw[148..155], sum).unwrap();
+        raw[155] = b' ';
+        raw
+    }
+
+    fn archive_of(src: &Path, entries: &[(&str, &[u8], u8)]) -> PathBuf {
+        let mut raw = Vec::new();
+        for (name, bytes, kind) in entries {
+            let h = raw_header(name, bytes.len() as u64, *kind, false);
+            raw.extend_from_slice(&h);
+            raw.extend_from_slice(bytes);
+            raw.resize(raw.len() + padding(bytes.len() as u64), 0);
+        }
+        raw.resize(raw.len() + 1024, 0);
         let z = ruzstd::encoding::compress_to_vec(&raw[..], ruzstd::encoding::CompressionLevel::Fastest);
         let p = src.join(format!("x{}.tar.zst", crate::util::random_hex(4)));
         fs::write(&p, z).unwrap();
         p
     }
 
-    fn refusal(src: &Path, entries: &[(&str, &[u8], tar::EntryType)], limits: &Limits) -> String {
+    fn refusal(src: &Path, entries: &[(&str, &[u8], u8)], limits: &Limits) -> String {
         let p = archive_of(src, entries);
         let dest = src.join(format!("o{}", crate::util::random_hex(4)));
         match unpack(&p, &dest, limits, &mut no_room(), &mut |_| Ok(())) {
@@ -1221,13 +1386,40 @@ mod tests {
     }
 
     #[test]
+    fn ustar_prefix_split_and_base256_sizes_round_trip() {
+        // Path > 100 bytes splits across USTAR prefix (155 B) and name (100 B).
+        let long_name = format!("data/feeds/1234567890123456789/{}.seg", "a".repeat(86));
+        assert!(long_name.len() > 100);
+        let raw_vec = header(&long_name, 42).unwrap();
+        let raw: [u8; 512] = raw_vec.try_into().unwrap();
+        assert_eq!(String::from_utf8(decode_ustar_path(&raw)).unwrap(), long_name);
+        assert_eq!(parse_size(&raw[124..136]), Ok(42));
+
+        // Sizes >= 8 GiB use GNU/star base-256 and round-trip cleanly up to the 64 GiB entry limit.
+        for size in [MAX_OCTAL_SIZE, MAX_OCTAL_SIZE + 1, 64u64 << 30] {
+            let h: [u8; 512] = header("data/core.db", size).unwrap().try_into().unwrap();
+            assert_eq!(parse_octal(&h[148..156]), Ok(ustar_checksum(&h)));
+            assert_eq!(parse_size(&h[124..136]), Ok(size));
+        }
+
+        // Negative or >64-bit base-256 size fields are refused.
+        let mut neg = [0u8; 12];
+        neg[0] = 0xff;
+        assert!(parse_size(&neg).is_err());
+        let mut wide = [0u8; 12];
+        wide[0] = 0x80;
+        wide[3] = 0x01;
+        assert!(parse_size(&wide).is_err());
+    }
+
+    #[test]
     fn unsafe_or_unexpected_archives_are_refused() {
         let src = tempfile::tempdir().unwrap();
         let mut m = manifest(&[]);
         m.entries = 1;
         m.bytes = 2;
         let mj = serde_json::to_vec(&m).unwrap();
-        let reg = tar::EntryType::Regular;
+        let reg = TYPE_REGULAR;
         let l = Limits::default();
         assert!(refusal(src.path(), &[("data/core.db", b"db", reg)], &l).contains("first entry"));
         assert!(
@@ -1241,10 +1433,7 @@ mod tests {
         assert!(
             refusal(
                 src.path(),
-                &[
-                    (MANIFEST, &mj, reg),
-                    ("data/core.db", b"", tar::EntryType::Symlink)
-                ],
+                &[(MANIFEST, &mj, reg), ("data/core.db", b"", TYPE_SYMLINK)],
                 &l
             )
             .contains("only regular files")
@@ -1309,29 +1498,19 @@ mod tests {
         assert!(
             refusal(
                 src.path(),
-                &[
-                    (MANIFEST, &mj, reg),
-                    ("data/core.db", b"9 a=b\n", tar::EntryType::XHeader)
-                ],
+                &[(MANIFEST, &mj, reg), ("data/core.db", b"9 a=b\n", TYPE_XHEADER)],
                 &l
             )
             .contains("only regular files")
         );
         assert!(
-            refusal(
-                src.path(),
-                &[("././@LongLink", b"x", tar::EntryType::GNULongName)],
-                &l
-            )
-            .contains("only regular files")
+            refusal(src.path(), &[("././@LongLink", b"x", TYPE_GNU_LONG_NAME)], &l)
+                .contains("only regular files")
         );
-        let mut tar = tar::Builder::new(Vec::new());
-        let mut h = tar::Header::new_gnu();
-        h.set_path(MANIFEST).unwrap();
-        h.set_size(mj.len() as u64);
-        h.set_cksum();
-        tar.append(&h, &mj[..]).unwrap();
-        let raw = tar.into_inner().unwrap();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&raw_header(MANIFEST, mj.len() as u64, reg, true));
+        raw.extend_from_slice(&mj);
+        raw.resize(raw.len() + padding(mj.len() as u64) + 1024, 0);
         let z = ruzstd::encoding::compress_to_vec(&raw[..], ruzstd::encoding::CompressionLevel::Fastest);
         let p = src.path().join("gnu.tar.zst");
         fs::write(&p, z).unwrap();
@@ -1358,7 +1537,7 @@ mod tests {
             entry: 1 << 20,
             ..Limits::default()
         };
-        let reg = tar::EntryType::Regular;
+        let reg = TYPE_REGULAR;
         assert!(refusal(src.path(), &[(MANIFEST, &mj, reg), (&name, &gz, reg)], &small).contains("unpacked"));
     }
 

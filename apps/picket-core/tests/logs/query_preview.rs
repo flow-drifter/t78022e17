@@ -1457,3 +1457,41 @@ async fn preview_separates_same_text_query_name_and_answer_address() {
     );
     c.stop.cancel();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn preview_resolves_named_profile_by_dns_name_across_proposed_rename() {
+    let (c, edge) = setup().await;
+    let mut renamed = profile();
+    renamed["dns_name"] = json!("renamed-preview");
+    let proposed = json!({
+        "kind": "profile",
+        "id": "preview-profile",
+        "op": "put",
+        "body": renamed,
+    });
+
+    // Old DNS name works under serving and is refused once the proposed rename takes effect.
+    let mut b = body(&edge, "exact.preview.demo");
+    b["profile"] = json!("preview-profile");
+    b["after"] = json!("proposed");
+    b["proposed_change"] = proposed.clone();
+    let r = preview(&c, b).await;
+    assert_eq!(r["before"]["selection"]["profile"], "preview-profile", "{r}");
+    assert_eq!(r["before"]["outcome"], "block_response", "{r}");
+    assert_eq!(r["after"]["selection"]["profile"], Value::Null, "{r}");
+    assert_eq!(r["after"]["selection"]["reason"], "named_not_permitted", "{r}");
+    assert_eq!(r["after"]["outcome"], "refused", "{r}");
+
+    // New DNS name is refused under serving and selects the profile under the proposed rename.
+    let mut b = body(&edge, "exact.preview.demo");
+    b["profile"] = json!("renamed-preview");
+    b["after"] = json!("proposed");
+    b["proposed_change"] = proposed;
+    let r = preview(&c, b).await;
+    assert_eq!(r["before"]["selection"]["profile"], Value::Null, "{r}");
+    assert_eq!(r["before"]["selection"]["reason"], "named_not_permitted", "{r}");
+    assert_eq!(r["before"]["outcome"], "refused", "{r}");
+    assert_eq!(r["after"]["selection"]["profile"], "preview-profile", "{r}");
+    assert_eq!(r["after"]["outcome"], "block_response", "{r}");
+    c.stop.cancel();
+}

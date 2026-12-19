@@ -126,8 +126,38 @@ def compare_lock(result, file, data, previous):
         owner, name, version, source = key
         if (owner, name, source) in prior_names:
             result.notes.add(f"{owner}: updated {name} to {version}")
+            if kind == "Cargo" and source == upstream.CRATES_IO:
+                yield kind, name, version, current[key], source, True
         else:
-            yield kind, name, version, current[key], source
+            yield kind, name, version, current[key], source, False
+
+
+@cache
+def cargo_crate(name):
+    time.sleep(1)
+    return upstream.fetch(f"https://crates.io/api/v1/crates/{name}")
+
+
+def check_cargo_owners(result, label, name, crate):
+    if crate.get("trustpub_only"):
+        result.notes.add(f"{label}: crates.io trusted publishing only")
+    time.sleep(1)
+    owners = upstream.fetch(f"https://crates.io/api/v1/crates/{name}/owners").get("users", [])
+    if not owners:
+        result.warnings.add(f"{label}: no crates.io owners listed")
+        return
+    for owner in owners:
+        if owner.get("kind") != "user":
+            continue
+        login = owner.get("login", "")
+        if not login:
+            continue
+        check = subprocess.run(["gh", "api", f"users/{login}"], capture_output=True, text=True)
+        if check.returncode:
+            if "HTTP 404" in check.stderr:
+                result.warnings.add(f"{label}: crates.io owner '{login}' missing on GitHub")
+            else:
+                check.check_returncode()
 
 
 def registry(result, kind, name, version, source):
@@ -144,14 +174,15 @@ def registry(result, kind, name, version, source):
     if kind == "Cargo":
         if source != upstream.CRATES_IO:
             return upstream.cargo_repository(source)
-        time.sleep(1)
-        data = upstream.fetch(f"https://crates.io/api/v1/crates/{name}")
+        data = cargo_crate(name)
         crate = data["crate"]
         with result.probe(f"{label} release"):
             release = next(v for v in data["versions"] if v["num"] == version)
             if release["yanked"]:
                 result.warnings.add(f"{label}: yanked")
             result.notes.add(f"{label}: latest {crate['max_stable_version']}, licence {release.get('license') or 'unknown'}")
+        with result.probe(f"{label} owners"):
+            check_cargo_owners(result, label, name, crate)
         return crate.get("repository")
     with result.probe(f"{label} module"):
         proxy = upstream.go_proxy(name)
@@ -163,12 +194,27 @@ def registry(result, kind, name, version, source):
     return upstream.go_repository(name)
 
 
+def check_cargo_upgrade(result, name, version):
+    label = f"Cargo {name} {version}"
+    with result.probe(f"{label} upgrade"):
+        data = cargo_crate(name)
+        release = next((v for v in data.get("versions", []) if v["num"] == version), None)
+        if release is None:
+            raise LookupError(f"version {version} not found in crates.io metadata for {name}")
+        if release.get("yanked"):
+            result.warnings.add(f"{label}: yanked")
+
+
 @cache
 def project(repo):
     return upstream.github("repos/" + repo)
 
 
-def inspect_dependency(result, kind, name, version, licence, source=""):
+def inspect_dependency(result, kind, name, version, licence, source="", is_upgrade=False):
+    if is_upgrade:
+        if kind == "Cargo" and source == upstream.CRATES_IO:
+            check_cargo_upgrade(result, name, version)
+        return
     label = f"{kind} {name} {version}"
     if licence:
         result.notes.add(f"{label}: licence {licence}")
@@ -198,8 +244,9 @@ def metadata(result):
     output("base", base)
     paths = git("diff", "--name-only", "--no-renames", "-z", base, "HEAD").split("\0")
     output("scope", ",".join(usage_scope(paths)) or "none")
-    if any(path.endswith((".yml", ".node-version", "rust-toolchain.toml", "Dockerfile",
-                          "package.json", "package-lock.json", "install-ci-tool.sh", "ci-versions.env")) for path in paths):
+    if any(path.endswith((".yml", ".yaml", ".node-version", "rust-toolchain.toml", "Dockerfile",
+                          "package.json", "package-lock.json", "Cargo.lock",
+                          "install-ci-tool.sh", "ci-versions.env")) for path in paths):
         with result.probe("tool pins"):
             result.warnings.update(report.inconsistent(report.pins()))
     previous = report.files(base)

@@ -574,6 +574,25 @@ impl KeySetView {
         }
         Ok(RunWalk { c })
     }
+
+    /// Streams one address shard's runs in sorted address order without loading the shard into RAM.
+    pub fn walk_runs_of(&self, shard: IpShardId) -> Result<ShardRunWalk> {
+        let Some(f) = &self.runs else {
+            return Ok(ShardRunWalk {
+                c: None,
+                prefix: Vec::new(),
+            });
+        };
+        let name = shard.to_string();
+        let mut prefix = run_key(&name, 0);
+        prefix.truncate(name.len() + 1);
+        let mut c = f.cursor();
+        let found = c.seek(&prefix)?;
+        Ok(ShardRunWalk {
+            c: found.then_some(c),
+            prefix,
+        })
+    }
 }
 
 /// Per-file state held by [`KeyLookup`].
@@ -774,6 +793,34 @@ impl RunWalk {
         };
         let run = decode_run(k, c.value().unwrap_or(&[]))?;
         c.advance()?;
+        Ok(Some(run))
+    }
+}
+
+/// A streaming walk over one address shard's runs: [`KeySetView::walk_runs_of`].
+pub struct ShardRunWalk {
+    c: Option<KvCursor>,
+    prefix: Vec<u8>,
+}
+
+impl ShardRunWalk {
+    /// The next run in the shard, or `None` once the shard ends.
+    pub fn pull(&mut self) -> Result<Option<Run>> {
+        let Some(c) = self.c.as_mut() else {
+            return Ok(None);
+        };
+        let Some(k) = c.key() else {
+            self.c = None;
+            return Ok(None);
+        };
+        if !k.starts_with(&self.prefix) {
+            self.c = None;
+            return Ok(None);
+        }
+        let (_, run) = decode_run(k, c.value().unwrap_or(&[]))?;
+        if !c.advance()? {
+            self.c = None;
+        }
         Ok(Some(run))
     }
 }

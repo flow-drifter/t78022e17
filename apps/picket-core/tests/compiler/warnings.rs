@@ -388,6 +388,19 @@ async fn a_decision_changes_with_the_object_it_explains() {
 async fn the_configuration_view_says_why_a_new_object_waits() {
     let c = core().await;
     let e = common::edge::FakeEdge::registered(&c, "e1").await;
+    // Added before `before` is read: every configuration commit rebuilds the system bundles that
+    // are behind their feeds' first runs, and a manifest naming a new build would replace `before`.
+    // No edge needs the provider until the profile uses it.
+    put_entity(
+        &c,
+        "lookup-providers",
+        "lp",
+        json!({"id": "lp", "name": "lp", "module": "http_json",
+            "config": {"url": "https://lookup.example/{domain}", "verdict": {"path": "$.risk", "block_if": ">= 7"}},
+            "recheck": {"enabled": false}}),
+    )
+    .await;
+    common::settled(&c).await;
     c.state.edges.publisher.render(&c.state, None).await.unwrap();
     let before = c.state.edges.publisher.current(&e.id).unwrap();
     let key = c.state.config.model().await.unwrap().edges[&e.id].key.clone();
@@ -399,15 +412,6 @@ async fn the_configuration_view_says_why_a_new_object_waits() {
         });
         live.hello_key = Some(key);
     });
-    put_entity(
-        &c,
-        "lookup-providers",
-        "lp",
-        json!({"id": "lp", "name": "lp", "module": "http_json",
-            "config": {"url": "https://lookup.example/{domain}", "verdict": {"path": "$.risk", "block_if": ">= 7"}},
-            "recheck": {"enabled": false}}),
-    )
-    .await;
     put_entity(
         &c,
         "profiles",

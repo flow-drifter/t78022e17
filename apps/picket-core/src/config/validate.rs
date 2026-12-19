@@ -484,7 +484,7 @@ pub fn is_display_name(s: &str) -> bool {
 }
 
 /// A profile id: a DNS label (lowercase letters, digits, hyphens) not ending in `-all`
-/// (core.md §2).
+/// (reserved for full browser lists `<id>-all.txt`).
 pub fn is_profile_id(s: &str) -> bool {
     is_ldh_label(s) && !s.ends_with("-all")
 }
@@ -966,12 +966,33 @@ fn sync_providers(m: &Model) -> BTreeSet<&str> {
 
 fn profile_rules(m: &Model, o: &mut Out) {
     let e = "profile";
+    let mut by_dns_name: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for (id, p) in &m.profiles {
-        if !is_profile_id(id) {
+        let id_ok = is_profile_id(id);
+        if !id_ok {
             o.err(e, id, Some("id"), "bad_profile_id",
                 format!("{id:?} is not a profile id: a DNS label (lowercase letters, digits, hyphens) not ending in -all"));
         }
         check_name(o, e, id, &p.name);
+        if !is_ldh_label(&p.edge.dns_name) {
+            if id_ok || p.edge.dns_name != *id {
+                o.err(
+                    e,
+                    id,
+                    Some("dns_name"),
+                    "bad_dns_name",
+                    format!(
+                        "{:?} is not a valid DNS name: a DNS label (lowercase letters, digits, hyphens; at most 63, no hyphen at either end)",
+                        p.edge.dns_name
+                    ),
+                );
+            }
+        } else {
+            by_dns_name
+                .entry(p.edge.dns_name.as_str())
+                .or_default()
+                .push(id.as_str());
+        }
         let ep = &p.edge;
         for (field, list, want) in [
             ("allow", &ep.allow, BundlePurpose::Allow),
@@ -1284,6 +1305,21 @@ fn profile_rules(m: &Model, o: &mut Out) {
             // core.md §12: block answers open no firewall entries.
             o.warn(e, id, Some("block_response"), "custom_ip_firewall",
                 "under firewall enforce, clients reach the block-page host only if it is on one of UniFi's local networks or allowed in UniFi".into());
+        }
+    }
+    for (dns_name, ids) in by_dns_name {
+        if ids.len() < 2 {
+            continue;
+        }
+        let listed = ids.join(", ");
+        for id in ids {
+            o.err(
+                e,
+                id,
+                Some("dns_name"),
+                "duplicate_dns_name",
+                format!("profiles {listed} all use the DNS name {dns_name:?}"),
+            );
         }
     }
 }
@@ -2967,6 +3003,15 @@ fn bundle_rules(m: &Model, o: &mut Out) {
                 );
             }
         }
+        if b.suricata_rules && !matches!(b.purpose, BundlePurpose::Block | BundlePurpose::Allow) {
+            o.err(
+                e,
+                id,
+                Some("suricata_rules"),
+                "suricata_rules_purpose",
+                "suricata_rules applies to block and allow bundles only".into(),
+            );
+        }
         if let Some(want) = system::system_bundle_action(id)
             && b.purpose != want
         {
@@ -3649,6 +3694,7 @@ mod tests {
             name: "p".into(),
             ..Default::default()
         };
+        profile.edge.dns_name = "p".into();
         profile.edge.upstream_group = "g".into();
         m.profiles.insert("p".into(), profile);
         assert_eq!(codes(&m, "upstream_group", "g"), refused);
@@ -3772,5 +3818,75 @@ mod tests {
         assert!(!is_slug(""));
         assert!(is_zone_name("_tcp.example"));
         assert!(is_zone_name("1.168.192.in-addr.arpa"));
+    }
+
+    #[test]
+    fn profile_dns_name_syntax_and_uniqueness() {
+        let mut m = Model::default();
+        m.upstream_groups.insert(
+            "cloudflare".into(),
+            UpstreamGroupDef {
+                id: "cloudflare".into(),
+                name: "Cloudflare".into(),
+                upstreams: vec!["u".into()],
+                ..Default::default()
+            },
+        );
+        m.upstreams.insert(
+            "u".into(),
+            UpstreamDef {
+                id: "u".into(),
+                name: "u".into(),
+                protocol: UpstreamProtocol::Udp,
+                ip: "192.0.2.53".parse().unwrap(),
+                port: 53,
+                ..Default::default()
+            },
+        );
+        let mk = |id: &str, dns_name: &str| {
+            let mut p = ProfileDef {
+                id: id.into(),
+                name: id.into(),
+                ..Default::default()
+            };
+            p.edge.dns_name = dns_name.into();
+            p
+        };
+        let dns_codes = |m: &Model| -> Vec<String> {
+            validate(m, Timestamp::now())
+                .into_iter()
+                .filter(|i| i.entity == "profile" && i.field.as_deref() == Some("dns_name"))
+                .map(|i| i.code)
+                .collect()
+        };
+        // Valid custom DNS name, including `-all` which only profile IDs reserve.
+        m.profiles.insert("kids".into(), mk("kids", "kids-all"));
+        assert_eq!(dns_codes(&m), Vec::<String>::new());
+        // Invalid labels are refused.
+        for bad in ["", "Kids", "-kids", "kids-", "a_b", "a.b", &"a".repeat(64)] {
+            m.profiles.insert("kids".into(), mk("kids", bad));
+            assert_eq!(dns_codes(&m), vec!["bad_dns_name"], "{bad:?}");
+        }
+        // Duplicate DNS names across profiles report an error on every colliding profile.
+        m.profiles.insert("kids".into(), mk("kids", "shared"));
+        m.profiles.insert("adults".into(), mk("adults", "shared"));
+        let dup_ids: Vec<String> = validate(&m, Timestamp::now())
+            .into_iter()
+            .filter(|i| i.entity == "profile" && i.code == "duplicate_dns_name")
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(dup_ids, vec!["adults", "kids"]);
+        // A bad profile id with matching defaulted dns_name does not add a duplicate bad_dns_name.
+        m.profiles.insert("Bad_Id".into(), mk("Bad_Id", "Bad_Id"));
+        assert!(
+            !validate(&m, Timestamp::now())
+                .into_iter()
+                .any(|i| i.entity == "profile" && i.id == "Bad_Id" && i.code == "bad_dns_name")
+        );
+        m.profiles.remove("Bad_Id");
+        // Distinct DNS names succeed even when one takes another's internal id.
+        m.profiles.insert("kids".into(), mk("kids", "children"));
+        m.profiles.insert("adults".into(), mk("adults", "kids"));
+        assert_eq!(dns_codes(&m), Vec::<String>::new());
     }
 }

@@ -88,12 +88,7 @@ async fn bundle_and_profile_lists() {
     let r = fetch(&c, "/lists/bl.txt", &[("If-None-Match", &etag)]).await;
     assert_eq!(r.status(), StatusCode::NOT_MODIFIED);
     // The gzip copy, as it goes over the wire (no client-side decoding).
-    let raw = reqwest::Client::builder()
-        .no_proxy()
-        .no_gzip()
-        .no_brotli()
-        .build()
-        .unwrap();
+    let raw = reqwest::Client::builder().no_proxy().no_gzip().build().unwrap();
     let r = raw
         .get(format!("{}/lists/bl.txt", c.downloads("http")))
         .header("Accept-Encoding", "gzip")
@@ -738,4 +733,1061 @@ async fn ids_bundle_serves_rules_only() {
     let r = fetch(&c, "/lists/ids-common.rules", &[]).await;
     assert_eq!(r.status(), StatusCode::OK);
     assert_eq!(r.text().await.unwrap(), format!("# picket feed: et\n{rules}\n"));
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ListRow {
+    blake3: String,
+    written_at: String,
+    version: String,
+    stats_json: String,
+    input_blake3: Option<String>,
+}
+
+async fn list_row(c: &Core, path: &str) -> Option<ListRow> {
+    use rusqlite::OptionalExtension;
+    let p = path.to_string();
+    c.state
+        .db
+        .read(move |db| {
+            db.query_row(
+                "SELECT blake3, written_at, version, stats_json, input_blake3 FROM browser_lists WHERE path = ?1",
+                [&p],
+                |r| {
+                    Ok(ListRow {
+                        blake3: r.get(0)?,
+                        written_at: r.get(1)?,
+                        version: r.get(2)?,
+                        stats_json: r.get(3)?,
+                        input_blake3: r.get(4)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(anyhow::Error::from)
+        })
+        .await
+        .unwrap()
+}
+
+async fn fetch_gzip_raw(c: &Core, path: &str) -> Vec<u8> {
+    let raw = reqwest::Client::builder().no_proxy().no_gzip().build().unwrap();
+    let r = raw
+        .get(format!("{}{path}", c.downloads("http")))
+        .header("Accept-Encoding", "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(
+        r.headers().get("content-encoding").and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+    r.bytes().await.unwrap().to_vec()
+}
+
+async fn open_profile_warnings(c: &Core) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = c
+        .state
+        .alerts
+        .list(
+            picket_core::alerts::AlertFilter {
+                kind: Some("bundle_guardrail".into()),
+                state: Some(picket_core::alerts::AlertState::Open),
+                ..Default::default()
+            },
+            None,
+            100,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|a| a.details["profile"] == "default")
+        .map(|a| {
+            (
+                a.details["warning"].as_str().unwrap_or("").to_string(),
+                a.details["rule"].as_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn non_comment_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .filter(|l| !l.starts_with('!'))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Issue #934: when only DNS coverage changes (adding DNS coverage, removing DNS coverage so a
+/// previously pruned rule returns, or changing forward zones), the pruned profile list and its
+/// warnings update while the full profile list (`<profile>-all.txt` and `.gz`) keeps its exact
+/// bytes, ETag, `written_at`, `version`, and row metadata — matching a clean rebuild in parity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dns_only_changes_keep_full_profile_list_unchanged() {
+    use std::time::Duration;
+    let time = picket_core::clock::ManualTime::new();
+    let c = common::start_core_at(Some(json!({"web": {"tls": "off"}})), &time).await;
+    common::settled(&c).await;
+
+    browser_feed(&c, "bf").await;
+    manual_feed(&c, "df", json!({})).await;
+    browser_feed(&c, "af").await;
+    put_entity(
+        &c,
+        "bundles",
+        "bl",
+        json!({"id": "bl", "name": "bl", "feeds": [{"feed": "bf"}, {"feed": "df"}]}),
+    )
+    .await;
+    put_entity(
+        &c,
+        "bundles",
+        "al",
+        json!({"id": "al", "name": "al", "purpose": "allow", "feeds": [{"feed": "af"}]}),
+    )
+    .await;
+    save(
+        &c,
+        "bf",
+        "||tracker.example/pixel.gif\n||keep.example/ad.js\n||alw.example/ok.js\n",
+    )
+    .await;
+    save(&c, "df", "||tracker.example^\n").await;
+    save(&c, "af", "||alw.example/ok.js\n||defeated.example/x.js\n").await;
+    build(&c, "bl").await;
+    build(&c, "al").await;
+
+    let (_, mut p) = get(&c, "/profiles/default").await;
+    p["browser_list"] = json!({"enabled": true});
+    p["allow"] = json!(["al"]);
+    p["block"] = json!(["bl"]);
+    let r = ui(&c, Method::PUT, "/profiles/default")
+        .json(&p)
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    picket_core::lists::build_profile_lists(&c.state, "default")
+        .await
+        .unwrap();
+
+    // Baseline snapshot of the full list.
+    let r = fetch(&c, "/lists/profiles/default-all.txt", &[]).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let full_etag = r.headers()["etag"].to_str().unwrap().to_string();
+    let full_lm = r.headers()["last-modified"].to_str().unwrap().to_string();
+    let full_bytes = r.bytes().await.unwrap().to_vec();
+    let full_gz = fetch_gzip_raw(&c, "/lists/profiles/default-all.txt").await;
+    let full_row = list_row(&c, "lists/profiles/default-all.txt").await.unwrap();
+    assert!(full_row.input_blake3.is_some());
+
+    let pruned1 = served(&c, "/lists/profiles/default.txt").await;
+    assert!(!pruned1.contains("||tracker.example/pixel.gif"), "{pruned1}");
+    assert!(pruned1.contains("||keep.example/ad.js\n"), "{pruned1}");
+    assert!(open_profile_warnings(&c).await.is_empty());
+
+    // 1. Add DNS coverage (and cause an allow_defeated warning) after advancing the clock 5 min:
+    //    pruned list and warnings update, full list is untouched.
+    time.advance(Duration::from_secs(300));
+    save(
+        &c,
+        "df",
+        "||tracker.example^\n||keep.example^\n||defeated.example^\n",
+    )
+    .await;
+    build(&c, "bl").await;
+    picket_core::lists::build_profile_lists(&c.state, "default")
+        .await
+        .unwrap();
+
+    let pruned2 = served(&c, "/lists/profiles/default.txt").await;
+    assert!(!pruned2.contains("||keep.example/ad.js"), "{pruned2}");
+    assert_eq!(
+        open_profile_warnings(&c).await,
+        vec![("browser_allow_defeated".into(), "||defeated.example/x.js".into())]
+    );
+    let r = fetch(
+        &c,
+        "/lists/profiles/default-all.txt",
+        &[("If-None-Match", &full_etag)],
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::NOT_MODIFIED);
+    let r = fetch(&c, "/lists/profiles/default-all.txt", &[]).await;
+    assert_eq!(r.headers()["etag"].to_str().unwrap(), full_etag);
+    assert_eq!(r.headers()["last-modified"].to_str().unwrap(), full_lm);
+    assert_eq!(r.bytes().await.unwrap().to_vec(), full_bytes);
+    assert_eq!(
+        fetch_gzip_raw(&c, "/lists/profiles/default-all.txt").await,
+        full_gz
+    );
+    assert_eq!(
+        list_row(&c, "lists/profiles/default-all.txt").await.unwrap(),
+        full_row
+    );
+
+    // 2. Remove DNS coverage: previously pruned rules return and allow_defeated resolves,
+    //    while the full list stays untouched.
+    time.advance(Duration::from_secs(300));
+    save(&c, "df", "").await;
+    build(&c, "bl").await;
+    picket_core::lists::build_profile_lists(&c.state, "default")
+        .await
+        .unwrap();
+
+    let pruned3 = served(&c, "/lists/profiles/default.txt").await;
+    assert!(pruned3.contains("||tracker.example/pixel.gif\n"), "{pruned3}");
+    assert!(pruned3.contains("||keep.example/ad.js\n"), "{pruned3}");
+    assert!(open_profile_warnings(&c).await.is_empty());
+    assert_eq!(
+        list_row(&c, "lists/profiles/default-all.txt").await.unwrap(),
+        full_row
+    );
+
+    // 3. Forward zone prevents pruning without touching the full list.
+    time.advance(Duration::from_secs(300));
+    save(&c, "df", "||tracker.example^\n||keep.example^\n").await;
+    build(&c, "bl").await;
+    put_entity(
+        &c,
+        "upstreams",
+        "u-lan",
+        json!({"id": "u-lan", "name": "u-lan", "protocol": "udp", "ip": "127.0.0.1", "port": 53, "operator": "lan"}),
+    )
+    .await;
+    put_entity(
+        &c,
+        "upstream-groups",
+        "g-lan",
+        json!({"id": "g-lan", "name": "g-lan", "upstreams": ["u-lan"], "optimistic": false}),
+    )
+    .await;
+    put_entity(
+        &c,
+        "forward-zones",
+        "fz-tracker",
+        json!({"id": "fz-tracker", "name": "fz-tracker", "zone": "tracker.example", "group": "g-lan"}),
+    )
+    .await;
+    let (_, mut p) = get(&c, "/profiles/default").await;
+    p["forward_zones"] = json!(["fz-tracker"]);
+    let r = ui(&c, Method::PUT, "/profiles/default")
+        .json(&p)
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    picket_core::lists::build_profile_lists(&c.state, "default")
+        .await
+        .unwrap();
+
+    let pruned4 = served(&c, "/lists/profiles/default.txt").await;
+    assert!(pruned4.contains("||tracker.example/pixel.gif\n"), "{pruned4}");
+    assert!(!pruned4.contains("||keep.example/ad.js"), "{pruned4}");
+    assert_eq!(
+        list_row(&c, "lists/profiles/default-all.txt").await.unwrap(),
+        full_row
+    );
+
+    // 4. Parity with a clean rebuild: wipe files and rows, rebuild, and compare lines, counts,
+    //    and open alerts.
+    let pruned_lines_before = non_comment_lines(&pruned4);
+    let full_lines_before = non_comment_lines(&String::from_utf8(full_bytes.clone()).unwrap());
+    let pruned_stats_before: Value = serde_json::from_str(
+        &list_row(&c, "lists/profiles/default.txt")
+            .await
+            .unwrap()
+            .stats_json,
+    )
+    .unwrap();
+    let full_stats_before: Value = serde_json::from_str(&full_row.stats_json).unwrap();
+    let alerts_before = open_profile_warnings(&c).await;
+
+    c.state
+        .db
+        .write(|db| {
+            db.execute("DELETE FROM browser_lists", [])?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    for f in [
+        "lists/profiles/default.txt",
+        "lists/profiles/default.txt.gz",
+        "lists/profiles/default-all.txt",
+        "lists/profiles/default-all.txt.gz",
+    ] {
+        std::fs::remove_file(c.state.data_dir.join(f)).unwrap();
+    }
+    picket_core::lists::build_profile_lists(&c.state, "default")
+        .await
+        .unwrap();
+
+    let pruned_after = served(&c, "/lists/profiles/default.txt").await;
+    let full_after = served(&c, "/lists/profiles/default-all.txt").await;
+    assert_eq!(non_comment_lines(&pruned_after), pruned_lines_before);
+    assert_eq!(non_comment_lines(&full_after), full_lines_before);
+    assert_eq!(open_profile_warnings(&c).await, alerts_before);
+
+    let pruned_stats_after: Value = serde_json::from_str(
+        &list_row(&c, "lists/profiles/default.txt")
+            .await
+            .unwrap()
+            .stats_json,
+    )
+    .unwrap();
+    let full_stats_after: Value = serde_json::from_str(
+        &list_row(&c, "lists/profiles/default-all.txt")
+            .await
+            .unwrap()
+            .stats_json,
+    )
+    .unwrap();
+    for k in ["rules", "cancelled", "dropped", "dns_blocked"] {
+        assert_eq!(pruned_stats_after[k], pruned_stats_before[k], "pruned {k}");
+    }
+    for k in ["rules", "cancelled", "dropped"] {
+        assert_eq!(full_stats_after[k], full_stats_before[k], "full {k}");
+    }
+}
+
+/// Issue #934: browser edits coalesced with DNS edits, bundle membership changes, and any missing
+/// or damaged full-list artifact (`.txt`, `.txt.gz`, or `browser_lists` row) rebuild both lists,
+/// while `between_bundles` warnings remain open across DNS-only skips.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn browser_or_membership_changes_and_damaged_full_list_rebuild_both() {
+    use std::time::Duration;
+    let time = picket_core::clock::ManualTime::new();
+    let c = common::start_core_at(Some(json!({"web": {"tls": "off"}})), &time).await;
+    common::settled(&c).await;
+
+    browser_feed(&c, "bf1").await;
+    browser_feed(&c, "bf2").await;
+    manual_feed(&c, "dns_only", json!({})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "b1",
+        json!({"id": "b1", "name": "b1", "feeds": [{"feed": "bf1"}]}),
+    )
+    .await;
+    put_entity(
+        &c,
+        "bundles",
+        "b2",
+        json!({"id": "b2", "name": "b2", "feeds": [{"feed": "bf2"}]}),
+    )
+    .await;
+    put_entity(
+        &c,
+        "bundles",
+        "b_dns",
+        json!({"id": "b_dns", "name": "b_dns", "feeds": [{"feed": "dns_only"}]}),
+    )
+    .await;
+    save(&c, "bf1", "||ads.example/banner.js\n").await;
+    save(&c, "bf2", "@@||ads.example/banner.js\n").await;
+    save(&c, "dns_only", "||other.example^\n").await;
+    build(&c, "b1").await;
+    build(&c, "b2").await;
+    build(&c, "b_dns").await;
+
+    profile_list(&c, &["b1", "b2"]).await;
+    picket_core::lists::build_profile_lists(&c.state, "default")
+        .await
+        .unwrap();
+
+    let row1 = list_row(&c, "lists/profiles/default-all.txt").await.unwrap();
+    assert_eq!(
+        open_profile_warnings(&c).await,
+        vec![(
+            "browser_between_bundles".into(),
+            "@@||ads.example/banner.js".into()
+        )]
+    );
+
+    // DNS-only change keeps full list unchanged AND preserves between_bundles warning.
+    time.advance(Duration::from_secs(300));
+    save(&c, "bf1", "||ads.example/banner.js\n||onlydns.example^\n").await;
+    build(&c, "b1").await;
+    picket_core::lists::build_profile_lists(&c.state, "default")
+        .await
+        .unwrap();
+    assert_eq!(
+        list_row(&c, "lists/profiles/default-all.txt").await.unwrap(),
+        row1
+    );
+    assert_eq!(
+        open_profile_warnings(&c).await,
+        vec![(
+            "browser_between_bundles".into(),
+            "@@||ads.example/banner.js".into()
+        )]
+    );
+
+    // Coalesced DNS + browser change rebuilds both lists.
+    time.advance(Duration::from_secs(300));
+    save(
+        &c,
+        "bf1",
+        "||ads.example/banner.js\n||onlydns.example^\n||new.example^\n||new.example/x.js\n",
+    )
+    .await;
+    build(&c, "b1").await;
+    picket_core::lists::build_profile_lists(&c.state, "default")
+        .await
+        .unwrap();
+    let row2 = list_row(&c, "lists/profiles/default-all.txt").await.unwrap();
+    assert_ne!(row2.blake3, row1.blake3);
+    assert_ne!(row2.written_at, row1.written_at);
+    assert!(
+        served(&c, "/lists/profiles/default-all.txt")
+            .await
+            .contains("||new.example/x.js\n")
+    );
+
+    // Membership change (adding even a DNS-only bundle) rebuilds both lists.
+    time.advance(Duration::from_secs(300));
+    profile_list(&c, &["b1", "b2", "b_dns"]).await;
+    picket_core::lists::build_profile_lists(&c.state, "default")
+        .await
+        .unwrap();
+    let row3 = list_row(&c, "lists/profiles/default-all.txt").await.unwrap();
+    assert_ne!(row3.written_at, row2.written_at);
+    assert_ne!(row3.input_blake3, row2.input_blake3);
+
+    let full_txt = c.state.data_dir.join("lists/profiles/default-all.txt");
+    let full_gz = c.state.data_dir.join("lists/profiles/default-all.txt.gz");
+
+    // Recovery 1: missing `.gz` copy forces a full rewrite.
+    time.advance(Duration::from_secs(300));
+    std::fs::remove_file(&full_gz).unwrap();
+    picket_core::lists::build_profile_lists(&c.state, "default")
+        .await
+        .unwrap();
+    let row4 = list_row(&c, "lists/profiles/default-all.txt").await.unwrap();
+    assert_ne!(row4.written_at, row3.written_at);
+    assert!(full_gz.try_exists().unwrap());
+
+    // Recovery 2: corrupted `.gz` bytes force a full rewrite.
+    time.advance(Duration::from_secs(300));
+    std::fs::write(&full_gz, b"corrupted-gzip-bytes").unwrap();
+    picket_core::lists::build_profile_lists(&c.state, "default")
+        .await
+        .unwrap();
+    let row5 = list_row(&c, "lists/profiles/default-all.txt").await.unwrap();
+    assert_ne!(row5.written_at, row4.written_at);
+    let gz_bytes = fetch_gzip_raw(&c, "/lists/profiles/default-all.txt").await;
+    let mut decoded = String::new();
+    std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(&gz_bytes[..]), &mut decoded).unwrap();
+    assert!(decoded.contains("||new.example/x.js\n"));
+
+    // Recovery 2b: trailing garbage appended after a valid gzip member forces a full rewrite.
+    time.advance(Duration::from_secs(300));
+    let mut polluted_gz = std::fs::read(&full_gz).unwrap();
+    polluted_gz.extend_from_slice(b"trailing-garbage");
+    std::fs::write(&full_gz, &polluted_gz).unwrap();
+    picket_core::lists::build_profile_lists(&c.state, "default")
+        .await
+        .unwrap();
+    let row5b = list_row(&c, "lists/profiles/default-all.txt").await.unwrap();
+    assert_ne!(row5b.written_at, row5.written_at);
+    let clean_gz = std::fs::read(&full_gz).unwrap();
+    assert!(!clean_gz.ends_with(b"trailing-garbage"));
+
+    // Recovery 3: tampered `.txt` bytes force a full rewrite.
+    time.advance(Duration::from_secs(300));
+    std::fs::write(&full_txt, b"! tampered\n").unwrap();
+    picket_core::lists::build_profile_lists(&c.state, "default")
+        .await
+        .unwrap();
+    let row6 = list_row(&c, "lists/profiles/default-all.txt").await.unwrap();
+    assert_ne!(row6.written_at, row5b.written_at);
+    assert!(
+        served(&c, "/lists/profiles/default-all.txt")
+            .await
+            .contains("||new.example/x.js\n")
+    );
+
+    // Recovery 4: missing `browser_lists` row forces a full rewrite.
+    time.advance(Duration::from_secs(300));
+    c.state
+        .db
+        .write(|db| {
+            db.execute(
+                "DELETE FROM browser_lists WHERE path = 'lists/profiles/default-all.txt'",
+                [],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    picket_core::lists::build_profile_lists(&c.state, "default")
+        .await
+        .unwrap();
+    let row7 = list_row(&c, "lists/profiles/default-all.txt").await.unwrap();
+    assert_ne!(row7.written_at, row6.written_at);
+}
+
+fn unpack_tar_gz(bytes: &[u8]) -> std::collections::BTreeMap<String, String> {
+    use std::io::Read as _;
+    let mut gz = flate2::read::GzDecoder::new(bytes);
+    let mut raw = Vec::new();
+    gz.read_to_end(&mut raw).unwrap();
+    assert_eq!(raw.len() % 512, 0, "tar stream must be 512-byte aligned");
+    let mut out = std::collections::BTreeMap::new();
+    let mut pos = 0usize;
+    while pos + 512 <= raw.len() {
+        let hdr = &raw[pos..pos + 512];
+        pos += 512;
+        if hdr.iter().all(|&b| b == 0) {
+            break;
+        }
+        assert_eq!(&hdr[257..263], b"ustar\0", "expected POSIX USTAR magic");
+        assert_eq!(hdr[156], b'0', "expected regular file entry");
+        let want_sum = u64::from_str_radix(
+            std::str::from_utf8(&hdr[148..156])
+                .unwrap()
+                .trim_matches(|c: char| c == '\0' || c == ' '),
+            8,
+        )
+        .unwrap();
+        let got_sum: u64 = hdr
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                if (148..156).contains(&i) {
+                    u64::from(b' ')
+                } else {
+                    u64::from(*b)
+                }
+            })
+            .sum();
+        assert_eq!(got_sum, want_sum, "USTAR header checksum mismatch");
+        let name_end = hdr[0..100].iter().position(|&b| b == 0).unwrap_or(100);
+        let name = std::str::from_utf8(&hdr[..name_end]).unwrap().to_string();
+        let size = usize::from_str_radix(
+            std::str::from_utf8(&hdr[124..136])
+                .unwrap()
+                .trim_matches(|c: char| c == '\0' || c == ' '),
+            8,
+        )
+        .unwrap();
+        let text = String::from_utf8(raw[pos..pos + size].to_vec()).unwrap();
+        pos += size;
+        let rem = size % 512;
+        if rem != 0 {
+            pos += 512 - rem;
+        }
+        out.insert(name, text);
+    }
+    out
+}
+
+fn decode_b64_lines(text: &str) -> Vec<String> {
+    use base64::Engine as _;
+    text.lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| String::from_utf8(base64::engine::general_purpose::STANDARD.decode(l).unwrap()).unwrap())
+        .collect()
+}
+
+/// Issue #940: generated Suricata >= 8.0.7 dataset archives for opt-in block and allow bundles,
+/// covering DNS/TLS/QUIC/HTTP datasets, same-bundle exception narrowing, rich omission, numeric
+/// multi-shard IPv4 + IPv6 CIDR coalescing, allow flowbits, unchanged-archive preservation,
+/// damaged keyset preservation, and SID block lifecycle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn suricata_generated_block_and_allow_rulesets() {
+    use std::time::Duration;
+    let time = picket_core::clock::ManualTime::new();
+    let c = common::start_core_at(Some(json!({"web": {"tls": "off"}})), &time).await;
+    common::settled(&c).await;
+
+    browser_feed(&c, "f-block").await;
+    manual_feed(&c, "f-hosts", json!({"format": "hosts"})).await;
+    manual_feed(&c, "f-ips", json!({"format": "plain"})).await;
+    manual_feed(&c, "f-allow", json!({})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "sec-block",
+        json!({
+            "id": "sec-block",
+            "name": "Security block",
+            "purpose": "block",
+            "suricata_rules": true,
+            "feeds": [{"feed": "f-block"}, {"feed": "f-hosts"}, {"feed": "f-ips"}]
+        }),
+    )
+    .await;
+    put_entity(
+        &c,
+        "bundles",
+        "sec-allow",
+        json!({
+            "id": "sec-allow",
+            "name": "Security allow",
+            "purpose": "allow",
+            "suricata_rules": true,
+            "feeds": [{"feed": "f-allow"}]
+        }),
+    )
+    .await;
+
+    save(&c, "f-hosts", "0.0.0.0 exact.example\n").await;
+    save(
+        &c,
+        "f-block",
+        "||malware.example^\n\
+         *.subonly.example^\n\
+         ||parent.example^\n\
+         @@||good.parent.example^\n\
+         ||evil.good.parent.example^$important\n\
+         ||rewrite.example^$dnsrewrite=192.0.2.5\n\
+         ||onlybrowser.example/ads.js\n\
+         ||1.0.0.1^\n",
+    )
+    .await;
+    save(
+        &c,
+        "f-ips",
+        "2.0.0.1\n\
+         10.0.0.1\n\
+         192.0.2.0/30\n\
+         192.0.2.4/30\n\
+         2001:db8::/126\n",
+    )
+    .await;
+    save(&c, "f-allow", "||trusted.example^\n||198.51.100.7^\n").await;
+
+    build(&c, "sec-block").await;
+    build(&c, "sec-allow").await;
+    picket_core::lists::build_suricata_rules(&c.state, "sec-block")
+        .await
+        .unwrap();
+    picket_core::lists::build_suricata_rules(&c.state, "sec-allow")
+        .await
+        .unwrap();
+
+    // Status API reports download path and typed stats.
+    let (_, st_block) = get(&c, "/bundles/sec-block/status").await;
+    assert_eq!(
+        st_block["suricata_rules_file"],
+        "/lists/sec-block.suricata.tar.gz"
+    );
+    assert_eq!(st_block["suricata_rules_stats"]["exact_domains"], 2);
+    assert_eq!(st_block["suricata_rules_stats"]["subs_domains"], 2);
+    assert_eq!(st_block["suricata_rules_stats"]["subs_only_domains"], 1);
+    assert_eq!(st_block["suricata_rules_stats"]["narrowed_subtrees"], 1);
+    assert_eq!(st_block["suricata_rules_stats"]["omitted_rich"], 1);
+    assert_eq!(st_block["suricata_rules_stats"]["ipv4_cidrs"], 4);
+    assert_eq!(st_block["suricata_rules_stats"]["ipv6_cidrs"], 1);
+    let block_sid = st_block["suricata_rules_stats"]["base_sid"].as_u64().unwrap();
+
+    let (_, st_allow) = get(&c, "/bundles/sec-allow/status").await;
+    assert_eq!(
+        st_allow["suricata_rules_file"],
+        "/lists/sec-allow.suricata.tar.gz"
+    );
+    let allow_sid = st_allow["suricata_rules_stats"]["base_sid"].as_u64().unwrap();
+    assert!(block_sid >= 1_000_000 && allow_sid >= 1_000_000);
+    assert!(block_sid.abs_diff(allow_sid) >= 1_000);
+
+    // Fetch & inspect block archive.
+    let r = fetch(&c, "/lists/sec-block.suricata.tar.gz", &[]).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(
+        r.headers().get("content-type").and_then(|v| v.to_str().ok()),
+        Some("application/gzip")
+    );
+    let etag1 = r.headers()["etag"].to_str().unwrap().to_string();
+    let lm1 = r.headers()["last-modified"].to_str().unwrap().to_string();
+    let bytes1 = r.bytes().await.unwrap().to_vec();
+    let r304 = fetch(
+        &c,
+        "/lists/sec-block.suricata.tar.gz",
+        &[("If-None-Match", &etag1)],
+    )
+    .await;
+    assert_eq!(r304.status(), StatusCode::NOT_MODIFIED);
+
+    let files = unpack_tar_gz(&bytes1);
+    assert_eq!(
+        files.keys().cloned().collect::<Vec<_>>(),
+        vec![
+            "picket-sec-block-exact.lst",
+            "picket-sec-block-subs-only.lst",
+            "picket-sec-block-subs.lst",
+            "picket-sec-block.rules",
+        ]
+    );
+    assert_eq!(
+        decode_b64_lines(&files["picket-sec-block-exact.lst"]),
+        vec!["exact.example", "parent.example"]
+    );
+    assert_eq!(
+        decode_b64_lines(&files["picket-sec-block-subs.lst"]),
+        vec![".malware.example", ".evil.good.parent.example"]
+    );
+    assert_eq!(
+        decode_b64_lines(&files["picket-sec-block-subs-only.lst"]),
+        vec![".subonly.example"]
+    );
+    let rules = &files["picket-sec-block.rules"];
+    assert!(rules.contains("requires: version >= 8.0.7;"), "{rules}");
+    assert!(rules.contains("alert dns $HOME_NET any -> any any "), "{rules}");
+    assert!(
+        rules.contains("alert tls $HOME_NET any -> $EXTERNAL_NET any "),
+        "{rules}"
+    );
+    assert!(rules.contains("dns.query; to_lowercase;"), "{rules}");
+    assert!(rules.contains("tls.sni; to_lowercase;"), "{rules}");
+    assert!(rules.contains("quic.sni; to_lowercase;"), "{rules}");
+    assert!(rules.contains("http.host; dotprefix; dataset:isset,"), "{rules}");
+    assert!(!rules.contains("http.host; to_lowercase;"), "{rules}");
+    assert!(
+        rules.contains(",match subdomain,load picket-sec-block-subs.lst"),
+        "{rules}"
+    );
+    assert!(rules.contains("flowbits:isnotset,picket.allow.name;"), "{rules}");
+    let ip_dedup = picket_core::lists::suricata::dataset_name("sec-block", "ip");
+    assert!(
+        rules.contains(&format!(
+            "flowbits:isnotset,picket.allow.ip; flowbits:isnotset,{ip_dedup}; flowbits:set,{ip_dedup};"
+        )),
+        "{rules}"
+    );
+    assert!(
+        rules.contains("alert ip $HOME_NET any <> [1.0.0.1,2.0.0.1,10.0.0.1,192.0.2.0/29] any"),
+        "{rules}"
+    );
+    assert!(
+        rules.contains("alert ip $HOME_NET any <> 2001:db8::/126 any"),
+        "{rules}"
+    );
+    assert!(st_block["suricata_rules_stats"]["end_sid"].as_u64().unwrap() == block_sid + 999);
+    assert!(!rules.contains("onlybrowser.example"), "{rules}");
+    assert!(!rules.contains("rewrite.example"), "{rules}");
+
+    // Fetch & inspect allow archive.
+    let r = fetch(&c, "/lists/sec-allow.suricata.tar.gz", &[]).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let allow_files = unpack_tar_gz(&r.bytes().await.unwrap());
+    assert_eq!(
+        decode_b64_lines(&allow_files["picket-sec-allow-subs.lst"]),
+        vec![".trusted.example"]
+    );
+    let allow_rules = &allow_files["picket-sec-allow.rules"];
+    assert!(
+        allow_rules.contains("flowbits:set,picket.allow.name; flowbits:noalert;"),
+        "{allow_rules}"
+    );
+    assert!(
+        allow_rules.contains("flowbits:set,picket.allow.ip; flowbits:noalert;"),
+        "{allow_rules}"
+    );
+    assert!(
+        allow_rules.contains("alert ip $HOME_NET any <> 198.51.100.7 any"),
+        "{allow_rules}"
+    );
+
+    // Browser-only change preserves exact archive bytes, ETag, and Last-Modified.
+    time.advance(Duration::from_secs(300));
+    save(
+        &c,
+        "f-block",
+        "||malware.example^\n\
+         *.subonly.example^\n\
+         ||parent.example^\n\
+         @@||good.parent.example^\n\
+         ||evil.good.parent.example^$important\n\
+         ||rewrite.example^$dnsrewrite=192.0.2.5\n\
+         ||onlybrowser.example/ads.js\n\
+         ||anotherbrowser.example/pop.js\n\
+         ||1.0.0.1^\n",
+    )
+    .await;
+    build(&c, "sec-block").await;
+    picket_core::lists::build_suricata_rules(&c.state, "sec-block")
+        .await
+        .unwrap();
+    let r = fetch(&c, "/lists/sec-block.suricata.tar.gz", &[]).await;
+    assert_eq!(r.headers()["etag"].to_str().unwrap(), etag1);
+    assert_eq!(r.headers()["last-modified"].to_str().unwrap(), lm1);
+    assert_eq!(r.bytes().await.unwrap().to_vec(), bytes1);
+
+    // IP-only change updates the archive and ETag.
+    time.advance(Duration::from_secs(300));
+    save(
+        &c,
+        "f-ips",
+        "2.0.0.1\n\
+         10.0.0.1\n\
+         192.0.2.0/30\n\
+         192.0.2.4/30\n\
+         203.0.113.5\n\
+         2001:db8::/126\n",
+    )
+    .await;
+    build(&c, "sec-block").await;
+    picket_core::lists::build_suricata_rules(&c.state, "sec-block")
+        .await
+        .unwrap();
+    let r = fetch(&c, "/lists/sec-block.suricata.tar.gz", &[]).await;
+    let etag2 = r.headers()["etag"].to_str().unwrap().to_string();
+    assert_ne!(etag2, etag1);
+    let files2 = unpack_tar_gz(&r.bytes().await.unwrap());
+    assert!(files2["picket-sec-block.rules"].contains("203.0.113.5"));
+
+    // Damaged keyset preserves the previously published archive instead of replacing it.
+    let reg = c.state.keys.registry().clone();
+    c.state.compiler.fail_next_build("sec-block", "held by test");
+    let mut events = c.state.compiler.events();
+    reg.mark_damaged("sec-block", "test damage");
+    let _ = common::wait::next_build(&c, &mut events, "sec-block").await;
+    picket_core::lists::build_suricata_rules(&c.state, "sec-block")
+        .await
+        .unwrap();
+    let r = fetch(&c, "/lists/sec-block.suricata.tar.gz", &[]).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()["etag"].to_str().unwrap(), etag2);
+
+    // Clear damage with a clean build.
+    let mut events = c.state.compiler.events();
+    c.state.compiler.request(
+        &picket_core::compiler::BuildCx::of(&c.state),
+        "sec-block",
+        picket_core::compiler::Request {
+            force: true,
+            ..Default::default()
+        },
+        picket_core::scheduler::Priority::P0,
+    );
+    let _ = common::wait::next_build(&c, &mut events, "sec-block").await;
+
+    // Disabling `suricata_rules` immediately returns 404 (even before the cleanup job runs) and
+    // retains the bundle's SID block.
+    put_entity(
+        &c,
+        "bundles",
+        "sec-block",
+        json!({
+            "id": "sec-block",
+            "name": "Security block",
+            "purpose": "block",
+            "suricata_rules": false,
+            "feeds": [{"feed": "f-block"}, {"feed": "f-hosts"}, {"feed": "f-ips"}]
+        }),
+    )
+    .await;
+    assert_eq!(
+        fetch(&c, "/lists/sec-block.suricata.tar.gz", &[]).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        fetch(
+            &c,
+            "/lists/sec-block.suricata.tar.gz",
+            &[("If-None-Match", &etag2)]
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    picket_core::lists::build_suricata_rules(&c.state, "sec-block")
+        .await
+        .unwrap();
+    assert_eq!(
+        fetch(&c, "/lists/sec-block.suricata.tar.gz", &[]).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let (_, st_off) = get(&c, "/bundles/sec-block/status").await;
+    assert_eq!(st_off["suricata_rules_file"], Value::Null);
+    assert_eq!(st_off["suricata_rules_stats"], Value::Null);
+
+    // Re-enabling keeps the exact same SID block.
+    put_entity(
+        &c,
+        "bundles",
+        "sec-block",
+        json!({
+            "id": "sec-block",
+            "name": "Security block",
+            "purpose": "block",
+            "suricata_rules": true,
+            "feeds": [{"feed": "f-block"}, {"feed": "f-hosts"}, {"feed": "f-ips"}]
+        }),
+    )
+    .await;
+    picket_core::lists::build_suricata_rules(&c.state, "sec-block")
+        .await
+        .unwrap();
+    let (_, st_on) = get(&c, "/bundles/sec-block/status").await;
+    assert_eq!(st_on["suricata_rules_stats"]["base_sid"], block_sid);
+
+    // Changing a block bundle's purpose to `allow` immediately withholds the old block archive
+    // and never generates an allowlist from a stale block head before the new build succeeds.
+    c.state
+        .compiler
+        .fail_next_build("sec-block", "held before recompile");
+    let mut events = c.state.compiler.events();
+    put_entity(
+        &c,
+        "bundles",
+        "sec-block",
+        json!({
+            "id": "sec-block",
+            "name": "Security block",
+            "purpose": "allow",
+            "suricata_rules": true,
+            "feeds": [{"feed": "f-block"}, {"feed": "f-hosts"}, {"feed": "f-ips"}]
+        }),
+    )
+    .await;
+    let _ = common::wait::next_build(&c, &mut events, "sec-block").await;
+    assert_eq!(
+        fetch(&c, "/lists/sec-block.suricata.tar.gz", &[]).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    picket_core::lists::build_suricata_rules(&c.state, "sec-block")
+        .await
+        .unwrap();
+    assert_eq!(
+        fetch(&c, "/lists/sec-block.suricata.tar.gz", &[]).await.status(),
+        StatusCode::NOT_FOUND,
+        "must not publish an allow archive from the stale block head"
+    );
+
+    // Removing all compiled feeds from an IP-only bundle transitions it to a headless empty
+    // archive rather than retaining old IP runs.
+    put_entity(
+        &c,
+        "bundles",
+        "ip-only",
+        json!({
+            "id": "ip-only",
+            "name": "IP only",
+            "purpose": "block",
+            "suricata_rules": true,
+            "feeds": [{"feed": "f-ips"}]
+        }),
+    )
+    .await;
+    build(&c, "ip-only").await;
+    picket_core::lists::build_suricata_rules(&c.state, "ip-only")
+        .await
+        .unwrap();
+    let (_, st_ip1) = get(&c, "/bundles/ip-only/status").await;
+    assert_eq!(st_ip1["suricata_rules_stats"]["ipv4_cidrs"], 4);
+
+    put_entity(
+        &c,
+        "bundles",
+        "ip-only",
+        json!({
+            "id": "ip-only",
+            "name": "IP only",
+            "purpose": "block",
+            "suricata_rules": true,
+            "feeds": []
+        }),
+    )
+    .await;
+    build(&c, "ip-only").await;
+    picket_core::lists::build_suricata_rules(&c.state, "ip-only")
+        .await
+        .unwrap();
+    let (_, st_ip2) = get(&c, "/bundles/ip-only/status").await;
+    assert_eq!(st_ip2["suricata_rules_stats"]["ipv4_cidrs"], 0);
+    assert_eq!(st_ip2["suricata_rules_stats"]["ipv6_cidrs"], 0);
+    assert_eq!(st_ip2["suricata_rules_stats"]["rules"], 0);
+
+    // Deleting a bundle removes its archive and frees its SID block.
+    let r = ui(&c, Method::DELETE, "/bundles/sec-allow").send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    picket_core::lists::build_suricata_rules(&c.state, "sec-allow")
+        .await
+        .unwrap();
+    assert_eq!(
+        fetch(&c, "/lists/sec-allow.suricata.tar.gz", &[]).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let sid_left: i64 = c
+        .state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(db.query_row(
+                "SELECT count(*) FROM suricata_sid_blocks WHERE bundle_id = 'sec-allow'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(sid_left, 0);
+
+    // Unknown and traversal paths return 404.
+    assert_eq!(
+        fetch(&c, "/lists/nope.suricata.tar.gz", &[]).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        fetch(&c, "/lists/..%2Fcore.db.suricata.tar.gz", &[])
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+/// Generated Suricata rulesets follow automatic triggers (no direct job call) and coexist cleanly
+/// with raw `/lists/<bundle>.rules` passthrough on the same bundle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn suricata_rules_follow_triggers_and_coexist_with_raw_rules() {
+    let c = core().await;
+    manual_feed(
+        &c,
+        "et-raw",
+        json!({"format": "suricata", "category": "security"}),
+    )
+    .await;
+    manual_feed(&c, "ab-dom", json!({})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "mixed",
+        json!({
+            "id": "mixed",
+            "name": "mixed",
+            "purpose": "block",
+            "suricata_rules": true,
+            "feeds": [{"feed": "et-raw"}, {"feed": "ab-dom"}]
+        }),
+    )
+    .await;
+    let raw_rule = "alert dns $HOME_NET any -> any any (msg:\"ET test\"; dns.query; content:\"raw.example\"; bsize:11; sid:42; rev:1;)";
+    save(&c, "et-raw", raw_rule).await;
+    save(&c, "ab-dom", "||auto.example^\n").await;
+
+    wait("generated Suricata ruleset archive", || async {
+        let r = fetch(&c, "/lists/mixed.suricata.tar.gz", &[]).await;
+        if r.status() != StatusCode::OK {
+            return false;
+        }
+        let files = unpack_tar_gz(&r.bytes().await.unwrap());
+        files
+            .get("picket-mixed-subs.lst")
+            .is_some_and(|s| decode_b64_lines(s).iter().any(|d| d == ".auto.example"))
+    })
+    .await;
+
+    // Raw `/lists/mixed.rules` continues to stream verbatim.
+    let r = fetch(&c, "/lists/mixed.rules", &[]).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(
+        r.text().await.unwrap(),
+        format!("# picket feed: et-raw\n{raw_rule}\n")
+    );
 }

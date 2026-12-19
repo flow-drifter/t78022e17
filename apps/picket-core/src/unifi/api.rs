@@ -103,12 +103,6 @@ fn controller_view(c: &Controller, model: &Model) -> ControllerView {
     }
 }
 
-pub(crate) fn is_hex64(s: &str) -> bool {
-    s.len() == 64
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 /// Checks `edge`'s controller body against `model`.
 pub fn check_controller(edge: &str, b: &ControllerBody, model: &Model, now: &str) -> CoreResult<Controller> {
     let bad = |m: String| Err(CoreError::Invalid(m));
@@ -146,7 +140,10 @@ pub fn check_controller(edge: &str, b: &ControllerBody, model: &Model, now: &str
     {
         return bad(format!("trust_store: no trust store {t:?}"));
     }
-    if b.pin_sha256.as_deref().is_some_and(|p| !is_hex64(p)) {
+    if b.pin_sha256
+        .as_deref()
+        .is_some_and(|p| !picket_api::ids::is_object_id(p))
+    {
         return bad("pin_sha256: 64 lowercase hex digits".into());
     }
     let refresh_s = b.refresh_s.unwrap_or(wire::DEFAULT_REFRESH_S);
@@ -733,12 +730,7 @@ async fn save_bindings(
             store::delete_binding(&tx, d)?;
         }
         for b in after.iter().filter(|b| upserted.contains(&b.id)) {
-            let profile: bool = tx.query_row(
-                "SELECT EXISTS (SELECT 1 FROM profiles WHERE id = ?1)",
-                [&b.profile],
-                |r| r.get(0),
-            )?;
-            if !profile {
+            if !store::profile_exists(&tx, &b.profile)? {
                 return Err(CoreError::Invalid(format!("profile: no profile {:?}", b.profile)));
             }
             if before.iter().any(|x| x.id == b.id) {
@@ -1601,8 +1593,7 @@ fn write_view(
                         i.lease.expires_at > now.as_second()
                             && applied == Some(i.lease.id.as_str())
                             && i.observed_at >= v
-                            && snap
-                                .is_some_and(|x| x.read_id == i.read_id && store::shows(&x.inventory, &w.op))
+                            && snap.is_some_and(|x| x.read_id == i.read_id && w.op.confirmed_by(&x.inventory))
                     })
                 }),
         })
@@ -1889,9 +1880,27 @@ async fn policy_rows(s: &AppState, edge: Option<&str>) -> CoreResult<Vec<super::
     }
     let inputs = super::inputs(s).await?;
     let edges: Vec<String> = inputs.snapshots.keys().cloned().collect();
-    let reports =
+    let mut reports =
         s.db.read(move |c| super::nat::load_reports(c, &edges).map_err(CoreError::from))
             .await?;
+    for id in model
+        .edges
+        .keys()
+        .filter(|id| edge.is_none_or(|e| e == id.as_str()))
+    {
+        let live = s.edges.hub.live(id);
+        if let (Some(hb), Some(hb_at)) = (
+            live.heartbeat.as_deref(),
+            live.heartbeat_at.or(live.stored_heartbeat_at),
+        ) {
+            reports
+                .networks
+                .insert(id.clone(), (hb.unifi_networks.clone(), crate::util::ts(&hb_at)));
+        }
+        if !live.stored_controller_nat.is_empty() {
+            reports.results.insert(id.clone(), live.stored_controller_nat);
+        }
+    }
     Ok(super::nat::rows(&inputs, &model, &reports, edge))
 }
 

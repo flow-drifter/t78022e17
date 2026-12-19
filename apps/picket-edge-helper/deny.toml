@@ -1,0 +1,52 @@
+# Dependency boundary for picket-edge-helper (runs with CAP_NET_ADMIN and CAP_NET_RAW).
+# Checked by scripts/check-updater-deps.sh alongside apps/picket-edge-update/deny.toml.
+#
+# The firewall helper listens only on a local Unix socket and talks to netlink/iptables.
+# Keep HTTP, TLS, DNS, crypto stacks, SQLite, archives, and non-helper Picket crates out of
+# its normal and build dependency graph.
+
+[graph]
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+exclude-dev = true
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow"
+deny = [
+    { crate = "hyper", reason = "firewall helper has no HTTP stack" },
+    { crate = "hyper-util", reason = "firewall helper has no HTTP stack" },
+    { crate = "h2", reason = "firewall helper has no HTTP stack" },
+    { crate = "reqwest", reason = "firewall helper has no HTTP client" },
+    { crate = "axum", reason = "firewall helper has no web server" },
+    { crate = "tower", reason = "firewall helper has no HTTP middleware" },
+    { crate = "rustls", reason = "firewall helper has no TLS" },
+    { crate = "tokio-rustls", reason = "firewall helper has no TLS" },
+    { crate = "aws-lc-rs", reason = "firewall helper has no TLS/AEAD crypto" },
+    { crate = "aws-lc-sys", reason = "firewall helper has no TLS/AEAD crypto" },
+    { crate = "rcgen", reason = "firewall helper issues no certificates" },
+    { crate = "x509-parser", reason = "firewall helper parses no certificates" },
+    { crate = "hickory-proto", reason = "firewall helper has no DNS stack" },
+    { crate = "hickory-net", reason = "firewall helper has no DNS stack" },
+    { crate = "hickory-resolver", reason = "firewall helper has no DNS stack" },
+    { crate = "domain", reason = "firewall helper has no DNS stack" },
+    { crate = "tungstenite", reason = "firewall helper has no WebSockets" },
+    { crate = "tokio-tungstenite", reason = "firewall helper has no WebSockets" },
+    { crate = "quinn-udp", reason = "firewall helper has no UDP DNS listeners" },
+    { crate = "rusqlite", reason = "firewall helper has no SQLite database" },
+    { crate = "libsqlite3-sys", reason = "firewall helper has no SQLite database" },
+    { crate = "ruzstd", reason = "firewall helper handles no backup archives" },
+    { crate = "flate2", reason = "firewall helper handles no compressed feeds or archives" },
+    { crate = "argon2", reason = "firewall helper handles no passwords" },
+    { crate = "minisign-verify", reason = "firewall helper verifies no releases" },
+    { crate = "picket-download", reason = "firewall helper must stay decoupled from download code" },
+    { crate = "picket-lookup", reason = "firewall helper must stay decoupled from lookup code" },
+    { crate = "picket-proxy", reason = "firewall helper must stay decoupled from outbound proxies" },
+    { crate = "picket-rules", reason = "firewall helper must stay decoupled from rule compilation" },
+    { crate = "picket-bundle", reason = "firewall helper must stay decoupled from bundles" },
+    { crate = "picket-wire", reason = "firewall helper must stay decoupled from DNS wire parsing" },
+    { crate = "picket-unifi", reason = "firewall helper must stay decoupled from UniFi API clients" },
+    { crate = "picket-release", reason = "firewall helper must stay decoupled from release verification" },
+    { crate = "picket-schedule", reason = "firewall helper must stay decoupled from scheduling" },
+    { crate = "picket-core", reason = "firewall helper must stay decoupled from core" },
+    { crate = "picket-edge", reason = "firewall helper must stay decoupled from edge" },
+]

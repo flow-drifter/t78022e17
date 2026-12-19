@@ -66,9 +66,9 @@ fn intent_json(s: Option<String>) -> Option<Value> {
     }
 }
 
-/// A profile's or an edge's `intent_json` (#71): an object is its intent; SQL NULL is a row with
-/// no recorded intent (adopted from what the row holds). Anything else (JSON `null`, an array, a
-/// scalar, text that doesn't parse) is unreadable: kept as its own text, as a `Value::String`, so
+/// A profile's or an edge's `intent_json` (#71): an object is its intent. SQL NULL is none, and
+/// the definition counts every field it holds as set (`stored_of`). Anything else (JSON `null`,
+/// an array, a scalar, text that doesn't parse) is unreadable: kept as its own text, as a `Value::String`, so
 /// the entity runs with its last definition, the row keeps it, and no view or write starts from
 /// it until a save sets a whole intent.
 fn object_intent(s: Option<String>) -> Option<Value> {
@@ -339,22 +339,13 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
         let mut st =
             conn.prepare("SELECT id, name, key_sha256, settings_json, created_at, intent_json FROM edges")?;
         let rows = st.query_map([], |r| {
-            let raw: Option<String> = r.get(3)?;
-            let intent: Option<String> = r.get(5)?;
-            // A row with no recorded intent adopts what its settings hold, as written there (an
-            // explicit `query_waterfall: false` included).
-            let adopted = intent
-                .is_none()
-                .then(|| raw.as_deref().and_then(|t| serde_json::from_str::<Value>(t).ok()))
-                .flatten()
-                .map(|v| super::edge_live::split(&v).1);
             Ok(EdgeDef {
                 id: r.get(0)?,
                 name: r.get(1)?,
                 key: r.get(2)?,
-                settings: json("edge settings", raw),
+                settings: json("edge settings", r.get(3)?),
                 created_at: r.get(4)?,
-                stored: object_intent(intent).or(adopted),
+                stored: object_intent(r.get(5)?),
             })
         })?;
         for e in rows {
@@ -367,29 +358,26 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
     }
 
     if want(EntityKind::Profile) {
-        let mut st = conn.prepare("SELECT id, name, system, body_json, intent_json FROM profiles")?;
+        let mut st =
+            conn.prepare("SELECT id, name, dns_name, system, body_json, intent_json FROM profiles")?;
         let rows = st.query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, Option<String>>(4)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<String>>(5)?,
             ))
         })?;
         for row in rows {
-            let (id, name, system, body, intent) = row?;
-            // A row with no recorded intent adopts what its body holds, as written there.
-            let adopted = intent
-                .is_none()
-                .then(|| serde_json::from_str::<Value>(&body).ok())
-                .flatten()
-                .map(|b| super::profile_live::adopted(&b));
+            let (id, name, dns_name, system, body, intent) = row?;
             let mut p: ProfileDef = json("profile body", Some(body));
             p.id = id;
             p.name = name;
+            p.edge.dns_name = dns_name;
             p.system = system != 0;
-            p.stored = object_intent(intent).or(adopted);
+            p.stored = object_intent(intent);
             // Live defaults (#71): resolved again from its intent with this release's defaults.
             let p = super::profile_live::refreshed(p);
             m.profiles.insert(p.id.clone(), p);
@@ -591,7 +579,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
             });
         }
         let mut st = conn.prepare(
-            r#"SELECT id, name, system, "purpose", max_shard_keys, hot_max_mib, description FROM bundles"#,
+            r#"SELECT id, name, system, "purpose", max_shard_keys, hot_max_mib, description, suricata_rules FROM bundles"#,
         )?;
         let rows = st.query_map([], |r| {
             Ok(BundleDef {
@@ -602,6 +590,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                 max_shard_keys: u64::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
                 hot_max_mib: r.get::<_, Option<i64>>(5)?.and_then(|v| u32::try_from(v).ok()),
                 description: r.get(6)?,
+                suricata_rules: r.get::<_, i64>(7)? != 0,
                 feeds: vec![],
             })
         })?;
@@ -729,10 +718,10 @@ fn intent_text(stored: &Option<Value>, of: impl FnOnce() -> Value) -> Result<Str
 pub fn write_profile(tx: &Transaction<'_>, p: &ProfileDef) -> Result<()> {
     let (body, intent) = profile_row(p)?;
     tx.execute(
-        "INSERT INTO profiles(id, name, system, body_json, intent_json) VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(id) DO UPDATE SET name = excluded.name, body_json = excluded.body_json,
-            intent_json = excluded.intent_json",
-        params![p.id, p.name, p.system as i64, body, intent],
+        "INSERT INTO profiles(id, name, dns_name, system, body_json, intent_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(id) DO UPDATE SET name = excluded.name, dns_name = excluded.dns_name,
+            body_json = excluded.body_json, intent_json = excluded.intent_json",
+        params![p.id, p.name, p.edge.dns_name, p.system as i64, body, intent],
     )?;
     Ok(())
 }
@@ -743,6 +732,7 @@ fn profile_row(p: &ProfileDef) -> Result<(String, String)> {
     if let Value::Object(m) = &mut body {
         m.remove("id");
         m.remove("name");
+        m.remove("dns_name");
         m.remove("system");
     }
     Ok((
@@ -927,11 +917,11 @@ pub fn write_feed_provider(tx: &Transaction<'_>, p: &FeedProviderDef) -> Result<
 
 pub fn write_bundle(tx: &Transaction<'_>, b: &BundleDef) -> Result<()> {
     tx.execute(
-        r#"INSERT INTO bundles(id, name, system, "purpose", max_shard_keys, hot_max_mib, description)
-           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        r#"INSERT INTO bundles(id, name, system, "purpose", max_shard_keys, hot_max_mib, description, suricata_rules)
+           VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
            ON CONFLICT(id) DO UPDATE SET name = excluded.name, "purpose" = excluded."purpose",
               max_shard_keys = excluded.max_shard_keys, hot_max_mib = excluded.hot_max_mib,
-              description = excluded.description"#,
+              description = excluded.description, suricata_rules = excluded.suricata_rules"#,
         params![
             b.id,
             b.name,
@@ -939,7 +929,8 @@ pub fn write_bundle(tx: &Transaction<'_>, b: &BundleDef) -> Result<()> {
             b.purpose.as_str(),
             i64::try_from(b.max_shard_keys).unwrap_or(i64::MAX),
             b.hot_max_mib.map(i64::from),
-            b.description
+            b.description,
+            i64::from(b.suricata_rules),
         ],
     )?;
     tx.execute("DELETE FROM bundle_feeds WHERE bundle_id = ?1", [&b.id])?;

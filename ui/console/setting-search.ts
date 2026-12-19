@@ -2,9 +2,10 @@ import type { DemoPolicy } from "./inventory";
 import { catalogPages, specs, type Area } from "./catalog";
 import { ruleModes } from "./feed-policy";
 import { edgeLabels } from "./edges";
-import { presetsFor } from "./layers";
+import { hasTransport, presetsFor } from "./layers";
 import { policy, type Data, type Page } from "./model";
 import { settingCaption } from "./shared";
+import { accessFields, corePorts } from "./administration";
 import { settingsSections } from "./settings";
 
 type Target = { id: string; name: string };
@@ -31,9 +32,18 @@ export function settingIndex(data: Data) {
     index.set(key, hit);
   }
   for (const section of settingsSections) {
-    for (const f of section.fields) add("settings", undefined, f.label, f.includes, f.label, section.id);
+    for (const f of section.fields) {
+      const hidden = section.id === "crosscheck" && f.key === "group" && !data.settings.settings.crosscheck?.enabled;
+      add("settings", undefined, f.label, section.name + " " + (f.includes ?? ""), hidden ? "Cross-check unsigned answers" : f.label, section.id);
+    }
   }
   add("ca", undefined, "Permitted zones");
+  for (const label of accessFields) add("admin", undefined, label, label === "Encrypted DNS hostname" ? "DoH DoT" : "HTTPS");
+  if (data.settings.settings.web?.tls === "file") {
+    add("admin", undefined, "Certificate file");
+    add("admin", undefined, "Private key file");
+  }
+  for (const [, label] of corePorts) add("admin", undefined, label, "Core ports");
   for (const label of ["Current password", "New password", "Idle timeout (minutes)", "Maximum session (minutes)"])
     add("admin", undefined, label);
   for (const p of data.profiles) {
@@ -71,8 +81,8 @@ export function settingIndex(data: Data) {
   for (const page of ["clients", "unifi"] as const) {
     for (const d of data[page]) {
       if ("standalone" in d || !data.active(d.edge) || policy(d)?.refusal === "pending_adoption") continue;
-      add(page, d, "DNS profile", "Ordinary DNS");
-      if (d.profiles.length <= 1) add(page, d, "Additional profiles", "DoH DoT", "Profiles");
+      add(page, d, "Default profile", "DNS profile Ordinary DNS DoH DoT");
+      if (d.profiles.length <= 1) add(page, d, "Additional profiles", "DoH DoT");
     }
   }
   for (const e of data.edges) {
@@ -81,9 +91,9 @@ export function settingIndex(data: Data) {
   }
   for (const n of data.networks) {
     if (!data.active(n.edge)) continue;
-    add("networks", n, "Network default", "Network profile", "Network profile");
+    add("networks", n, "Default profile", "Network default Network profile DNS profile DoH DoT");
     if (n.bindings.some((b) => !b.additional && ["active", "controller_changed"].includes(b.state)))
-      add("networks", n, "Additional profiles", "DoH DoT", "Profiles");
+      add("networks", n, "Additional profiles", "DoH DoT");
     const rule = data.policies.find((p) => p.network === n.id && p.edge === n.edge);
     if (!rule?.editable) continue;
     add("networks", n, "IPv6 DNS");
@@ -105,7 +115,7 @@ export function settingIndex(data: Data) {
       const preset = item.intent?.preset ?? v.preset;
       if (presetsFor(page, v).length) add(page, item, "Preset");
       if (preset && (page === "upstreams" || page === "groups")) {
-        if (page === "upstreams" || preset !== "cloudflare") add(page, item, "Preset transport");
+        if (hasTransport(page, preset)) add(page, item, "Preset transport");
         if (preset === "nextdns") add(page, item, "NextDNS configuration ID");
         add(page, item, page === "groups" ? "Preset servers" : "Address slot");
       }

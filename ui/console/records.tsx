@@ -1,12 +1,17 @@
+import { Popover } from "@base-ui/react/popover";
 import { escapeControl } from "../src/lib/text";
 import { required } from "../demo/required";
 import { useMemo, useRef, useState, type ReactNode } from "react";
-import { Check, ChevronDown, Funnel, Pencil, Plus, Search, Trash, X } from "lucide-react";
+import { Check, ChevronDown, Funnel, Info, Pencil, Plus, Search, Trash, X } from "lucide-react";
 import { InlineEdit } from "./actions";
 import { exampleRule, parseList, ruleValue, sourceRows, writeSource, type SourceRow } from "./feed-files";
 import type { DetailProps } from "./inventory";
-import type { Feed } from "./model";
-import { Pop, Toggle } from "./shared";
+import { isDnsLabel, type Feed } from "./model";
+import { PermanentRule } from "./query";
+import { isIpAddress } from "../src/lib/ip";
+import { ruleFor, ruleReach } from "../src/features/bundles/rule";
+import { relativeTime } from "./time";
+import { FactList, Pop, Toggle } from "./shared";
 import { DataTable, FilterPanel, SelectPage, limit, toggle } from "./table";
 
 // Only a few provider rules are captured in the offline fixture. Generate the rest
@@ -58,11 +63,15 @@ function browse(feed: Feed, lines: SourceRow[], types: string[], query: string, 
 }
 
 export function FeedRecords({ feed, ctx, children }: { feed: Feed; ctx: DetailProps; children: ReactNode }) {
+  const blockingReach = feed.enabled !== false && feed.modes?.dns?.mode !== "drop"
+    ? ruleReach("block", feed.id, ctx.data.dnsBundles, ctx.data.profiles) : undefined;
+  const blocking = !!blockingReach?.profiles.length;
   const misp = feed.format === "misp-warninglist";
   const editable = !feed.provider && (!misp || !!feed.mispType);
   const file = useMemo(() => feed.source === undefined ? undefined : sourceRows(feed.source, feed.format), [feed.source, feed.format]);
   const saved = useMemo<SourceRow[]>(() => file?.rows ??
     ctx.data.rules.filter((r) => r.feed === feed.id).map((r) => ({ text: r.text })), [file, ctx.data.rules, feed.id]);
+  const rules = useMemo(() => new Map(ctx.data.rules.filter((r) => r.feed === feed.id).map((r) => [r.text, r])), [ctx.data.rules, feed.id]);
   const [draft, setDraft] = useState<{ base: SourceRow[]; lines: SourceRow[] }>();
   const [editing, edit] = useState<number>();
   const [selected, select] = useState<number[]>([]);
@@ -243,6 +252,17 @@ export function FeedRecords({ feed, ctx, children }: { feed: Feed; ctx: DetailPr
               const active = editing === i;
               const display = escapeControl(text);
               const line = lines[i];
+              const rule = rules.get(ruleValue(text, feed.format));
+              const firstSeen = rule && ctx.demo.firstSeen(rule);
+              const domain = rule?.name.replace(/\.$/, "");
+              const allow = blocking && !draft && type === "DNS" && rule?.does === "block" && domain &&
+                domain.includes(".") && domain.split(".").every(isDnsLabel) && !isIpAddress(domain) &&
+                rule.text.toLowerCase() === ruleFor("block", domain);
+              const effect = feed.format === "misp-warninglist" ? "Reference only"
+                : type === "IDS" ? "IDS signature" : type === "Browser" ? "Browser filter"
+                : rule?.does === "rewrite" ? "Rewrite DNS answer" : rule?.does === "allow" ? "Allow exception"
+                : /^\|\|[\w.-]+\^$/.test(text) ? (blocking ? "Block name and subdomains" : "Match name and subdomains")
+                : type === "IP" ? "Match address or range" : "Match DNS name";
               const update = (patch: Partial<SourceRow>) => change(lines.with(i, { ...required(line, "record"), ...patch }));
               return (
                 <tr key={i} aria-selected={selected.includes(i)}>
@@ -276,12 +296,13 @@ export function FeedRecords({ feed, ctx, children }: { feed: Feed; ctx: DetailPr
                           </div>
                         )}
                       </div>
-                    ) : editable ? (
-                      <button className="rule-text" type="button" onClick={() => edit(i)}>
-                        {line?.comment ? <span className="muted">{line.marker ?? (feed.format === "adblock" ? "! " : "# ")}{display}</span> : display || "Empty rule"}
-                      </button>
+                    ) : line?.comment ? (
+                      <button className="rule-text muted" type="button" onClick={() => edit(i)}>{line.marker ?? (feed.format === "adblock" ? "! " : "# ")}{display}</button>
                     ) : (
-                      display
+                      <RecordInfo key={text} text={display} source={feed.file || feed.providerName || "Manual list"}
+                        type={type} firstSeen={firstSeen} effect={effect}
+                        retained={feed.retainedRule === text ? feed.modes?.dns?.expire_after || "never" : undefined}
+                        action={allow && <PermanentRule action="allow" name={domain} ctx={ctx} blockingReach={blockingReach} />} />
                     )}
                   </td>
                   {editable ? (
@@ -304,6 +325,36 @@ export function FeedRecords({ feed, ctx, children }: { feed: Feed; ctx: DetailPr
           </tbody>
         </DataTable>
       </InlineEdit>
+    </div>
+  );
+}
+
+function RecordInfo({ text, source, type, firstSeen, effect, action, retained }: {
+  effect: string; action: ReactNode; retained?: string;
+  text: string; source: string; type: string; firstSeen?: string;
+}) {
+  return (
+    <div className="record-line">
+      <span className="rule-text">{text || "Empty rule"}</span>
+      <Popover.Root modal={false}>
+        <Popover.Trigger type="button" className="record-info-trigger" aria-label={`Rule details for ${text || "empty rule"}`}>
+          <Info size={15} aria-hidden />
+        </Popover.Trigger>
+        <Popover.Portal>
+          <Popover.Positioner className="rule-positioner" sideOffset={5} collisionPadding={10}>
+            <Popover.Popup className="popup record-info" aria-label="Rule details" initialFocus={false}>
+              <FactList rows={[
+                ["Source", escapeControl(source)],
+                ["Type", type],
+                ["Effect", effect],
+                ["First seen", firstSeen ? relativeTime(firstSeen) : "Not recorded"],
+              ]} />
+              {retained && <p>Missing from the latest list. {retained === "never" ? "Aggregate keeps it indefinitely." : "Aggregate keeps it for " + retained + " after removal."}</p>}
+              {action}
+            </Popover.Popup>
+          </Popover.Positioner>
+        </Popover.Portal>
+      </Popover.Root>
     </div>
   );
 }

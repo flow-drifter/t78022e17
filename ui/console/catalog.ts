@@ -1,3 +1,4 @@
+import { SECURITY_GROUP } from "../src/test/net-model";
 import { required } from "../demo/required";
 import type { CertificateSummary } from "../src/api/schema";
 import { SQS_QUEUES } from "../demo/connections";
@@ -258,6 +259,11 @@ export const specs: Record<Area, Spec> = {
     description: "A DNS server used by one or more upstream groups.",
     defaults: {},
     fields: [
+      {
+        key: "operator", label: "DNS provider", when: (v) => !v.preset, placeholder: "Choose or enter a provider",
+        hint: "Use the same name for servers run by the same provider.",
+        help: "Picket uses this name to avoid asking a DNS provider to double-check its own answers. Choose an existing name or enter a new one, such as office-dns.",
+      },
       { key: "transport", label: "Protocol", options: ["DoT", "DoH", "UDP", "TCP"] },
       { key: "ip", label: "IP address" },
       { key: "port", label: "Port", type: "number", min: 1, max: 65535 },
@@ -402,6 +408,7 @@ export function initialCatalog(
       ...(fixtures["/upstream-groups"] as { items: UpstreamGroupDef[] }).items.map((g) =>
         entry(required(g.id, "group ID"), required(g.name, "group name"), { preset: (g.preset as { id: string }).id, members: [] }),
       ),
+      entry(SECURITY_GROUP.id, SECURITY_GROUP.name, { preset: SECURITY_GROUP.preset.id, members: [] }),
       entry("quad9", "Quad9", { strategy: "Failover", members: ["quad9-dot", "quad9-secondary"] }),
     ],
     lookups: [

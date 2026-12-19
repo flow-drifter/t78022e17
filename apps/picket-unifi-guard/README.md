@@ -39,26 +39,35 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
      scheme, host and optional port, without a path) to configure:
      - a Custom ICMP-only WAN SLA profile (replacing UniFi's default DNS/cloud probes),
      - manual IP-literal NTP servers (so time sync works without gateway DNS), and
-     - managed UniFi Firewall Groups (`Picket Guard - Gateway IPs` for the gateway's own IPv4
-       interface addresses, `Picket Guard - WAN SLA IPs` for WAN SLA ICMP probes, and
-       `Picket Guard - NTP Servers` + `Picket Guard - NTP Port` for UDP/123), referenced by
+     - managed UniFi Firewall Groups (`PicketGuard:Gateway IPs` for the gateway's own IPv4
+       interface addresses, `PicketGuard:WAN SLA IPs` for WAN SLA ICMP probes, and
+       `PicketGuard:NTP Servers` + `PicketGuard:NTP Port` for UDP/123), referenced by
        **3 NAT rules per enabled WAN** (Allow SLA and Allow NTP as `MASQUERADE` excludes without
        a dummy translated IP, plus Block GW as `SNAT` to RFC 5737 `192.0.2.1`; all names ≤ 32
        chars for the UniFi UI). Because every rule matches only the gateway-IP group (never `!LAN`
        or unscoped `Any`), forwarded client traffic on any existing or future VLAN, guest network,
        or VPN is never affected, and rule count stays constant regardless of VLAN, WAN SLA, or NTP
        target count.
+     - All managed UniFi objects (by exact `_id`), prior singleton values (WAN SLA / NTP), and
+       managed local host files (with path, content SHA-256, and `persistent`/`runtime` lifecycle)
+       are tracked in `/data/picket-unifi-guard/unifi-state.json`. Reconciles and uninstalls delete
+       only tracked IDs and unmodified tracked files; externally modified retired files are never
+       blindly deleted, and any untracked `PicketGuard:` controller objects or prefixed host files
+       are surfaced as alert-only warnings in `check` / `status` (removable via
+       `picket-unifi-guard cleanup-orphans --yes`).
    - `apply` installs `PICKET-EGRESS-NAT` at IPv4 `*nat POSTROUTING 1` so Picket's UID masquerades
      out WAN and root's DHCPv4 renewals (`68 -> 67`) bypass the SNAT backstop (while skipping `lo`
      and `lan_interfaces`).
    - `watch` (`picket-unifi-guard-watch.service`) listens to Linux IPv4 address events via
      `ip -4 monitor address` (netlink `RTMGRP_IPV4_IFADDR`), debounces bursts (5s default, 20s cap),
-     and updates only `Picket Guard - Gateway IPs` in place when local gateway IPv4 addresses
+     and updates only `PicketGuard:Gateway IPs` in place (by tracked `_id`) when local gateway IPv4 addresses
      change—making zero UniFi API calls on unchanged DHCP renewals and never creating NAT rules if
      Layer 2 is unprovisioned.
    - `check --repair` also monitors local gateway IPv4 addresses against the active kernel SNAT
-     ipset/rules as a periodic fallback: on steady state it makes zero UniFi API calls, and if
-     drift occurs it updates the `Gateway IPs` Address Group in place (when `backstop.gateway_ips`
+     ipset/rules as a periodic fallback: on steady state it makes zero UniFi write calls for
+     SNAT refresh (only running a read-only Pass 2 orphan scan into `warnings` when the UniFi
+     API key file is present and no provision lock is held), and if gateway-IP drift occurs it
+     updates the `Gateway IPs` Address Group in place (when `backstop.gateway_ips`
      is pinned to a non-empty list, auto-discovery is disabled in both `watch` and `check --repair`,
      and operators must update that list and re-run `provision-unifi`). When Layer 2 auto-sync is
      enabled on a systemd host with `picket-unifi-guard-watch.service` enabled, `check` also
@@ -182,7 +191,7 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
 - **Dynamic WAN IP rotation:** Layer 1 (`*raw OUTPUT`) blocks gateway egress by Linux UID and is
   unaffected by DHCP WAN IP changes. For Layer 2 SNAT, `picket-unifi-guard-watch.service` reacts to
   Linux IPv4 address events within seconds (5s debounce + ~4–10s UniFi ipset reload) to update
-  `Picket Guard - Gateway IPs` in place, with the 10-minute `check --repair` timer as a periodic
+  `PicketGuard:Gateway IPs` in place, with the 10-minute `check --repair` timer as a periodic
   fallback (provided `backstop.api_key_file` remains readable on the gateway and
   `backstop.gateway_ips` is not pinned).
 

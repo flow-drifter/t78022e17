@@ -13,6 +13,7 @@ import { Dialog } from "@base-ui/react/dialog";
 import {
   ArrowLeft,
   ChevronDown,
+  Contrast,
   PanelLeftOpen,
   LogOut,
   Moon,
@@ -31,7 +32,7 @@ import { catalogPages, type Area, isArea, newKind } from "./catalog";
 import { CatalogEditor } from "./manage";
 import { LanCA, Backup } from "./recovery";
 import { BrowserIntegration } from "./browser";
-import { IdsIntegration } from "./ids";
+import { CoverageDetails, IdsIntegration } from "./ids";
 import { SystemStatus } from "./status";
 import { fieldPath, settingIndex, revealSetting, type SettingHit } from "./setting-search";
 import { SystemSettings, settingsSections } from "./settings";
@@ -75,7 +76,9 @@ const sections: [string, Page[]][] = [
 const modes = new Map([
   ["settings", "Settings"],
   ["activity", "Activity"],
+  ["performance", "Performance"],
   ["records", "Records"],
+  ["coverage", "Coverage"],
   ["files", "Files"],
   ["timeline", "Timeline"],
   ["evidence", "Recorded evidence"],
@@ -332,7 +335,43 @@ function navigationIndex(state: unknown) {
     return state.picketIndex;
 }
 
+// The offline console has one simulated account. Production preferences belong to the signed-in user.
+const themeKey = "picket.demo.admin.theme";
+type Theme = "dark" | "light";
+function useConsoleTheme(signedOut: boolean) {
+  const [media] = useState(() => matchMedia("(prefers-color-scheme: dark)"));
+  const [dark, setDark] = useState(media.matches);
+  const [choice, setChoice] = useState<Theme | null>(() => {
+    try {
+      const value = localStorage.getItem(themeKey);
+      return value === "dark" || value === "light" ? value : null;
+    } catch {
+      return null;
+    }
+  });
+  useEffect(() => {
+    const update = () => setDark(media.matches);
+    media.addEventListener("change", update);
+    return () => media.removeEventListener("change", update);
+  }, [media]);
+  const theme = !signedOut && choice ? choice : dark ? "dark" : "light";
+  useLayoutEffect(() => {
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
+  function saveTheme(value: Theme | null) {
+    setChoice(value);
+    try {
+      if (value) localStorage.setItem(themeKey, value);
+      else localStorage.removeItem(themeKey);
+    } catch {
+      // Storage can be disabled for local files. Keep the choice for this session.
+    }
+  }
+  return { theme, choice, saveTheme };
+}
+
 function App() {
+  const healthSource = useState("e-home");
   const [finder, setFinder] = useState(false);
   const [mobileNav, setMobileNav] = useState(false);
   const [searchRun, startSearch] = useState(0);
@@ -356,7 +395,7 @@ function App() {
         },
   );
   const { page, id, search, create } = route;
-  const [theme, setTheme] = useState("dark");
+  const { theme, choice, saveTheme } = useConsoleTheme(signedOut);
   const inManagement = isManagement(page);
   const [manageMode, setManageMode] = useState<"labels" | "icons" | "hidden">();
   const showManage = manageMode ? manageMode !== "hidden" : inManagement;
@@ -391,7 +430,7 @@ function App() {
     history.replaceState({ picketIndex: historyIndex.current }, "");
   }, []);
   useLayoutEffect(() => {
-    if (page === "queries" && window.self === window.top && location.hash !== currentPath)
+    if (activityPages.includes(page) && window.self === window.top && location.hash !== currentPath)
       history.replaceState(history.state, "", currentPath);
   }, [page, currentPath]);
   const range = zoom ?? period;
@@ -422,10 +461,13 @@ function App() {
   const list = page as List;
   const isList = hasTable(page);
   const found = isList && id && data[page].find((d) => d.id === id);
-  const selected = !!found || !!create;
+  const coverage = page === "ids" && tab === "Coverage" && !!id;
+  const selected = !!found || !!create || coverage;
+  const inspectorPage = coverage ? "ids" : list;
+  const inspectorTitle = coverage ? "Suricata coverage" : titles[list];
   const kind = newKind(page);
   const createTitle = kind ? "New " + kind : "";
-  const heading = found && "name" in found && list !== "alerts" ? (list === "queries" ? data.display(found.name) : found.name) : titles[list];
+  const heading = found && "name" in found && list !== "alerts" ? (list === "queries" ? data.display(found.name) : found.name) : inspectorTitle;
   const active = data.alerts.filter((a) => a.state === "open").length;
   const index = ids.indexOf(id || "");
   const showClock = activityPages.includes(page);
@@ -484,12 +526,13 @@ function App() {
     say(label);
   }
   function panelOpener() {
+    if (coverage) return document.querySelector<HTMLElement>(".suricata-download .note-heading a");
     return document.querySelector<HTMLElement>(create ? ".page-heading .action" : ".workspace tr[aria-selected=true] a");
   }
   function dismiss() {
     const opener = panelOpener();
     guard(() => {
-      const next = ctx.copyFrom
+      const next = coverage ? { page, id, search } : ctx.copyFrom
         ? { page, search, filters: route.filters, id: ctx.copyFrom.id, tab: "Settings" }
         : { page, search, filters: route.filters };
       commitRoute(next, true, false);
@@ -573,7 +616,7 @@ function App() {
       else
         panel.current.querySelector<HTMLButtonElement>('[aria-label="Close details"]')?.focus({ preventScroll: true });
     }
-  }, [id, page, signedOut, create]);
+  }, [id, page, signedOut, create, coverage]);
   useEffect(() => {
     if (panel.current) {
       panel.current.scrollTop = 0;
@@ -594,9 +637,6 @@ function App() {
     const frame = requestAnimationFrame(() => revealLinkedSetting());
     return () => cancelAnimationFrame(frame);
   }, [page, id, tab, route.field, route.overrides, signedOut, searchRun]);
-  useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-  }, [theme]);
   useEffect(() => {
     if (!toast) return;
     const t = setTimeout(() => say(""), 3000);
@@ -629,7 +669,7 @@ function App() {
         else if (selected) dismiss();
       }
       if (typing || (e.target as HTMLElement).closest("[role=tab],.inline-edit")) return;
-      if (selected && !panel.current?.querySelector(".inline-footer") && ["ArrowDown", "ArrowUp"].includes(e.key)) {
+      if (found && !panel.current?.querySelector(".inline-footer") && ["ArrowDown", "ArrowUp"].includes(e.key)) {
         e.preventDefault();
         cycle(e.key === "ArrowUp" ? -1 : 1);
       }
@@ -653,6 +693,7 @@ function App() {
   }
 
   const ctx = {
+    healthSource,
     createDependency,
     data,
     go,
@@ -714,7 +755,7 @@ function App() {
     ));
   }
   return (
-    <div className={["console", rail ? "rail" : "", compact ? "compact" : "", selected ? "inspecting" : ""].join(" ")}>
+    <div onSubmitCapture={() => say("")} className={["console", rail ? "rail" : "", compact ? "compact" : "", selected ? "inspecting" : ""].join(" ")}>
       <header className="top">
         <a className="brand" {...go.link("overview")}>
           <Brand />
@@ -746,14 +787,26 @@ function App() {
             Demo
           </span>
           <div className="separator" />
-          <button
-            className="icon"
-            aria-label="Switch theme"
-            title="Switch theme"
-            onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
-          >
-            {theme === "dark" ? <Sun /> : <Moon />}
-          </button>
+          <Menu.Root modal={false}>
+            <Menu.Trigger className="icon" aria-label="Switch theme"
+              title={choice ? (choice === "light" ? "Light theme" : "Dark theme") : "Auto · " + (theme === "dark" ? "Dark" : "Light")}>
+              {choice === "light" ? <Sun /> : choice === "dark" ? <Moon /> : <Contrast />}
+            </Menu.Trigger>
+            <Menu.Portal>
+              <Menu.Positioner className="floating" align="end" sideOffset={8} collisionPadding={8}>
+                <Menu.Popup className="popup theme-menu" aria-label="Theme">
+                  <Menu.RadioGroup value={choice ?? "auto"} onValueChange={(next: Theme | "auto") => saveTheme(next === "auto" ? null : next)}>
+                    {([["light", Sun, "Light"], ["dark", Moon, "Dark"], ["auto", Contrast, "Auto"]] as const).map(([value, Icon, label]) => (
+                      <Menu.RadioItem key={value} value={value} className="option" closeOnClick>
+                        <Icon size={16} />{label}
+                        <Menu.RadioItemIndicator><Check size={15} /></Menu.RadioItemIndicator>
+                      </Menu.RadioItem>
+                    ))}
+                  </Menu.RadioGroup>
+                </Menu.Popup>
+              </Menu.Positioner>
+            </Menu.Portal>
+          </Menu.Root>
           <Menu.Root modal={false}>
             <Menu.Trigger className="avatar" aria-label="Account menu" title="Admin">
               A
@@ -960,12 +1013,12 @@ function App() {
         )}
       </main>
       {selected && (
-        <aside className="inspector" tabIndex={-1} ref={panel} aria-label={create ? draftTitle : titles[list]}>
+        <aside className="inspector" tabIndex={-1} ref={panel} aria-label={create ? draftTitle : inspectorTitle}>
           <InspectorContent
             key={
               `${page}:${id}:${route.from}:${reset}:${(page === "unifi" && data.edges.find((e) => e.gatewayId === id)?.connection?.controller.generation)}`
             }
-            page={list}
+            page={inspectorPage}
             id={id}
             createTitle={create ? draftTitle : ""}
             heading={heading}
@@ -1038,7 +1091,7 @@ function InspectorContent({
 }: {
   cancelNew?: () => void;
   dependency?: Dependency;
-  page: List;
+  page: List | "ids";
   id?: string;
   heading: string;
   createTitle: string;
@@ -1054,7 +1107,7 @@ function InspectorContent({
     <>
       {" "}
       <div className="panel-head">
-        {create ? (
+        {page === "ids" ? <strong>{heading}</strong> : create ? (
           <strong>{createTitle}</strong>
         ) : (
           <RecordTitle page={page} id={required(id, "record ID")} saved={heading} ctx={ctx}>
@@ -1067,10 +1120,12 @@ function InspectorContent({
       </div>
       <div
         className={
-          create || (page === "upstreams" && ctx.data.upstreams.some((u) => u.id === id && u.owner)) ? "tab-body" : "panel-body"
+          create || page === "ids" || (page === "upstreams" && ctx.data.upstreams.some((u) => u.id === id && u.owner)) ? "tab-body" : "panel-body"
         }
       >
-        {!create ? (
+        {page === "ids" ? (
+          <CoverageDetails key={id} id={id} ctx={ctx} />
+        ) : !create ? (
           <Details page={page} id={required(id, "record ID")} ctx={ctx} />
         ) : page === "unifi" ? (
           <NewEdge ctx={ctx} cancel={dismiss} />

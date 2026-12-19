@@ -93,10 +93,14 @@ pub struct State {
 
 /// Only overlap a completed read. A limited read may cover less than the
 /// overlap, in which case rewinding it would keep reading the same events.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryCursor {
     pub through_ms: i64,
     pub caught_up: bool,
+    /// Where a read that stopped short of `through_ms` got to, inside the overlap of a completed
+    /// read: the next one goes on from here rather than reading that part again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_ms: Option<i64>,
 }
 
 /// The ends of the controller history core acknowledged (Unix ms) by site, under the controller
@@ -114,8 +118,8 @@ impl TopologyCursor {
             .and_then(|c| c.sites.get(site).copied())
     }
 
-    /// Moves `site`'s cursor under `generation` to `to` (never back); a cursor of another
-    /// generation is dropped first.
+    /// Moves `site`'s cursor under `generation` to `to` (never back: one short of its end is
+    /// where the next read resumes); a cursor of another generation is dropped first.
     pub fn advance(c: &mut Option<Self>, generation: &str, site: &str, to: HistoryCursor) {
         let cur = match c {
             Some(c) if c.generation == generation => c,
@@ -127,6 +131,8 @@ impl TopologyCursor {
         let v = cur.sites.entry(site.to_owned()).or_insert(to);
         if to.through_ms >= v.through_ms {
             *v = to;
+        } else if v.resume_ms.is_none_or(|r| r < to.through_ms) {
+            v.resume_ms = Some(to.through_ms);
         }
     }
 }
@@ -266,6 +272,14 @@ impl StateStore {
     /// A snapshot of the state.
     pub fn get(&self) -> Arc<State> {
         self.current.load_full()
+    }
+
+    /// Whether this edge process is running an unconfirmed update trial.
+    pub fn is_trial(&self) -> bool {
+        self.trial
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
     }
 
     pub(crate) fn begin_trial(&mut self, result_id: String) {

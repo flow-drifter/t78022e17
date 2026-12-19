@@ -151,9 +151,22 @@ pub struct Schema {
 /// Version 55: every edge listens alike, by the `edge_dns` settings, so `listeners` and
 /// `listener_edges` are gone.
 /// Version 56: an edge's gateway is kept (`unifi_edge_state.gateway_id`).
+/// Version 57: profiles carry their own editable DNS label (`profiles.dns_name`), separate from
+/// their immutable internal `id`.
+/// Version 58: `bundle_psl_hits.icann` records whether each blocked public suffix belongs to the
+/// ICANN section (warning) or the PSL private section (info).
+/// Version 59: `unifi_network_status` and `unifi_nat_results` are replaced by `unifi_nat_targets`,
+/// keeping only each network family's proven redirect target while status and NAT results are read
+/// straight from `edge_status` (`heartbeat_json`, `heartbeat_at`, `applied_json`) (#742).
+/// Version 60: `secrets.value_enc` format byte `0x01` uses AES-256-GCM-SIV instead of
+/// XChaCha20-Poly1305 (#656).
+/// Version 61: `browser_lists.input_blake3` tracks the browser-input fingerprint for skipping
+/// unchanged full profile browser lists (#934); `bundles.suricata_rules` enables generated
+/// Suricata 8.0.7+ dataset rulesets per block or allow bundle, with persistent SID blocks in
+/// `suricata_sid_blocks` and published archive metadata in `suricata_lists` (#940).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 56,
+    version: 61,
     sql: CORE_SQL,
 };
 
@@ -583,6 +596,7 @@ CREATE INDEX edge_pending_last_seen ON edge_pending(last_seen);
 CREATE TABLE profiles (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
+    dns_name TEXT NOT NULL UNIQUE,
     system INTEGER NOT NULL DEFAULT 0,
     body_json TEXT NOT NULL,
     intent_json TEXT
@@ -726,6 +740,7 @@ CREATE TABLE bundles (
     max_shard_keys INTEGER NOT NULL,
     hot_max_mib INTEGER,
     description TEXT NOT NULL DEFAULT '',
+    suricata_rules INTEGER NOT NULL DEFAULT 0,
     incarnation INTEGER NOT NULL DEFAULT (random())
 ) STRICT;
 
@@ -773,7 +788,7 @@ CREATE TABLE lookup_providers (
     dns_group_id TEXT
 ) STRICT;
 
--- value_enc: XChaCha20-Poly1305 when secrets.key exists, else the plain value with a marker
+-- value_enc: AES-256-GCM-SIV when secrets.key exists, else the plain value with a marker
 -- byte (config::secrets). revision: a new random id each time the value is set, so a party can
 -- say which version of a secret it holds without the value (#169); updated_at: when it was set.
 CREATE TABLE secrets (
@@ -1113,6 +1128,8 @@ CREATE TABLE edge_status (
     previous_versions_json TEXT,
     conditions_json TEXT,
     heartbeat_json TEXT,
+    heartbeat_at TEXT,
+    applied_json TEXT,
     session_addr TEXT,
     update_result_json TEXT,
     -- hello_json: the last hello's release, architecture, firmware (and when it last changed),
@@ -1956,8 +1973,9 @@ CREATE TABLE safety_checks (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX safety_checks_reference ON safety_checks(reference_id);
 
--- Browser lists (bundles.md §8): each list file core serves, with its metrics and the BLAKE3 of
--- its text (ETag).
+-- Browser lists: each list file core serves, with its metrics, the BLAKE3 of its text (ETag),
+-- and the browser-input fingerprint (`input_blake3`) used to skip rewriting unchanged full
+-- profile subscriptions when only DNS coverage changes.
 CREATE TABLE browser_lists (
     path TEXT PRIMARY KEY,
     kind TEXT NOT NULL,
@@ -1965,7 +1983,27 @@ CREATE TABLE browser_lists (
     blake3 TEXT NOT NULL,
     written_at TEXT NOT NULL,
     version TEXT NOT NULL,
-    stats_json TEXT
+    stats_json TEXT,
+    input_blake3 TEXT
+) STRICT;
+
+-- Persistent non-overlapping 1,000-SID blocks allocated per bundle for generated Suricata rulesets
+-- in the local SID range (1,000,000–1,999,999). Retained across backups so SIDs stay stable.
+CREATE TABLE suricata_sid_blocks (
+    bundle_id TEXT PRIMARY KEY,
+    base_sid INTEGER NOT NULL UNIQUE
+) STRICT;
+
+-- Generated Suricata 8.0.7+ dataset ruleset archives served at `/lists/<bundle>.suricata.tar.gz`.
+CREATE TABLE suricata_lists (
+    bundle_id TEXT PRIMARY KEY,
+    incarnation INTEGER NOT NULL,
+    path TEXT NOT NULL UNIQUE,
+    purpose TEXT NOT NULL,
+    head_id TEXT,
+    blake3 TEXT NOT NULL,
+    written_at TEXT NOT NULL,
+    stats_json TEXT NOT NULL
 ) STRICT;
 
 -- Async lookups (core.md §7) ------------------------------------------------------------------
@@ -2124,20 +2162,22 @@ CREATE TABLE cold_share_state (
 ) STRICT, WITHOUT ROWID;
 
 -- bundle_psl_hits (compiler::guard, #49): the rules of each (bundle, feed) that block a public
--- suffix below the top level, the durable affected set behind that pair's one grouped
--- `bundle_guardrail` (`bundle_guardrail:{bundle}:public_suffix:{feed}`). A row goes when its rule
--- leaves the bundle (or the feed, or the bundle, goes). alerted: the alert has shown this rule's
--- suffix; a suffix no row of which is alerted is newly affected and reopens a resolved alert.
+-- suffix below the top level, the durable affected set behind that pair's grouped
+-- `bundle_guardrail` alerts (ICANN as Warning under `public_suffix`, private-section entries as
+-- Info under `public_suffix_private`). A row goes when its rule leaves the bundle (or the feed,
+-- or the bundle, goes). alerted: the alert has shown this rule's suffix; a suffix no row of which
+-- is alerted is newly affected and reopens a resolved alert.
 CREATE TABLE bundle_psl_hits (
     bundle_id TEXT NOT NULL,
     feed_id TEXT NOT NULL,
     rule_hash TEXT NOT NULL,
     suffix TEXT NOT NULL,
+    icann INTEGER NOT NULL DEFAULT 1,
     identity_json TEXT NOT NULL,
     alerted INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (bundle_id, feed_id, rule_hash)
 ) STRICT, WITHOUT ROWID;
-CREATE INDEX bundle_psl_hits_suffix ON bundle_psl_hits(bundle_id, feed_id, suffix);
+CREATE INDEX bundle_psl_hits_suffix ON bundle_psl_hits(bundle_id, feed_id, icann, suffix);
 
 -- preset_pending (feeds::presets, #76): a preset install whose feeds a listing adds later (a
 -- GitHub provider's files exist only once it has listed them). One row per preset provider, so
@@ -2193,6 +2233,7 @@ CREATE TABLE unifi_reads (
     cap_adoption INTEGER NOT NULL,
     cap_port_history INTEGER NOT NULL,
     cap_nat INTEGER NOT NULL,
+    clock_synced INTEGER NOT NULL DEFAULT 1,
     error_code TEXT,
     error_detail TEXT
 ) STRICT;
@@ -2274,30 +2315,17 @@ CREATE TABLE unifi_edge_state (
     gateway_id TEXT
 ) STRICT;
 
--- Per edge, network and family, what the edge last reported of its network policy
--- (#729). generation: the controller generation of the assignment the edge resolved the network
--- from. target: the listener a redirect must reach (`ip:port`), proven answering by the edge, kept
--- from the last report that named one, so an edge's outage keeps its NAT intent's target (queries
--- fail closed); core uses it only under the generation in force.
-CREATE TABLE unifi_network_status (
+-- Per edge, network and family, the redirect listener (`ip:port`) the edge last proved answering
+-- under the controller generation in force (#742). Kept separately from `edge_status.heartbeat_json`
+-- because a proven target outlives a report without one (so an edge's outage keeps the redirect
+-- and queries fail closed); core uses it only under the generation in force.
+CREATE TABLE unifi_nat_targets (
     edge_id TEXT NOT NULL,
     network_id TEXT NOT NULL,
     family TEXT NOT NULL,
     generation TEXT NOT NULL,
-    interface TEXT,
-    ingress_reason TEXT,
-    dns_state TEXT NOT NULL,
-    dns_reason TEXT,
-    destination_state TEXT NOT NULL,
-    destination_reason TEXT,
-    target TEXT,
-    target_at TEXT,
-    reported_at TEXT NOT NULL,
-    -- What the edge applied when it reported this (`unifi_nat::AppliedNetwork`; `Ipv6Dns` and
-    -- `FwMode` as text): a report of anything else is never shown as the current one's.
-    redirect INTEGER NOT NULL,
-    ipv6 TEXT NOT NULL,
-    destination TEXT NOT NULL,
+    target TEXT NOT NULL,
+    target_at TEXT NOT NULL,
     PRIMARY KEY (edge_id, network_id, family)
 ) STRICT, WITHOUT ROWID;
 
@@ -2316,28 +2344,6 @@ CREATE TABLE unifi_network_approvals (
     approved_at TEXT NOT NULL,
     PRIMARY KEY (edge_id, network_id)
 ) STRICT, WITHOUT ROWID;
-
--- Each edge's result for each of its port-53 NAT intents (`applied.controller_nat`), by the
--- reporting edge and the intent's key (`unifi_nat::nat_key`), with the generation it was answered
--- under: one edge's report never replaces another's. conflicts: administrators' rule ids,
--- space-separated.
-CREATE TABLE unifi_nat_results (
-    target TEXT,
-    intent_key TEXT NOT NULL,
-    edge_id TEXT NOT NULL,
-    generation TEXT NOT NULL,
-    family TEXT NOT NULL,
-    state TEXT NOT NULL,
-    rule_id TEXT,
-    marker TEXT,
-    conflicts TEXT NOT NULL,
-    drift INTEGER NOT NULL,
-    error_code TEXT,
-    error_detail TEXT,
-    checked_at INTEGER NOT NULL,
-    reported_at TEXT NOT NULL,
-    PRIMARY KEY (edge_id, intent_key)
-) STRICT;
 
 -- Every port-53 NAT rule Picket created (#729), by the random marker in its description, until
 -- its edge reads it back as gone (`state` removed) or a person dismisses one it can't prove gone.
@@ -2445,6 +2451,7 @@ CREATE TABLE unifi_membership (
     read_id TEXT NOT NULL,
     objects TEXT NOT NULL,
     icon TEXT,
+    name TEXT,
     listed INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX unifi_membership_mac ON unifi_membership(generation, site_id, mac, at_ms);
@@ -2694,6 +2701,8 @@ mod tests {
         "sqs_queue_state",
         "sqs_queues",
         "store_seq",
+        "suricata_lists",
+        "suricata_sid_blocks",
         "temp_allows",
         "tier_dry_runs",
         "trial_pending",
@@ -2705,10 +2714,9 @@ mod tests {
         "unifi_deletions",
         "unifi_edge_state",
         "unifi_membership",
-        "unifi_nat_results",
         "unifi_nat_rules",
+        "unifi_nat_targets",
         "unifi_network_approvals",
-        "unifi_network_status",
         "unifi_reads",
         "unifi_sites",
         "unifi_topology",

@@ -573,6 +573,70 @@ fn one_chain<'a>(t: &Table, candidates: impl Iterator<Item = (&'a Spec, bool)>) 
     }
 }
 
+fn is_wan_in_chain(chain: &str) -> bool {
+    chain
+        .strip_prefix("UBIOS_")
+        .and_then(|s| s.strip_suffix("_IN_USER"))
+        .is_some_and(is_external_zone)
+}
+
+/// Non-WAN client ingress interfaces, WAN ingress interfaces, and non-WAN zone→External chains
+/// discovered from UniFi's `UBIOS_FORWARD_IN_USER` dispatch table for scoped `dns-bypass` filter
+/// recovery (never matches WAN ingress and never touches inter-VLAN chains).
+#[derive(Clone, Debug, Default)]
+pub struct FilterBypassTargets {
+    pub input_ifaces: std::collections::BTreeSet<String>,
+    pub wan_ifaces: std::collections::BTreeSet<String>,
+    pub ext_chains: std::collections::BTreeSet<String>,
+}
+
+/// Discovers trusted non-WAN ingress interfaces and zone→External chains from `t`.
+pub fn non_wan_dns_bypass_targets(t: &Table) -> FilterBypassTargets {
+    let mut out = FilterBypassTargets::default();
+    let Some(fwd) = t.chain(UNIFI_FORWARD_IN) else {
+        return out;
+    };
+    for r in &fwd.rules {
+        let Some(spec) = r.spec() else { continue };
+        let Some(in_if) = spec.in_if.as_ref().filter(|n| !n.neg) else {
+            continue;
+        };
+        let Some(zone_chain) = spec.target_name() else {
+            continue;
+        };
+        if !t.has_chain(zone_chain) || OUR_CHAINS.contains(&zone_chain) {
+            continue;
+        }
+        let is_wan = is_wan_in_chain(zone_chain)
+            || spec
+                .comment()
+                .is_some_and(|c| c.contains("zone External") || c.contains("zone WAN"));
+        if is_wan {
+            out.wan_ifaces.insert(in_if.val.clone());
+            continue;
+        }
+        out.input_ifaces.insert(in_if.val.clone());
+        if let Some(zc) = t.chain(zone_chain) {
+            for zr in &zc.rules {
+                let Some(zs) = zr.spec() else { continue };
+                if !non_local_dst(zs) {
+                    continue;
+                }
+                if let Some(ext) = zs.target_name()
+                    && t.has_chain(ext)
+                    && !OUR_CHAINS.contains(&ext)
+                {
+                    out.ext_chains.insert(ext.to_owned());
+                }
+            }
+        }
+    }
+    for w in &out.wan_ifaces {
+        out.input_ifaces.remove(w);
+    }
+    out
+}
+
 /// UniFi: the zone→External chain of `iface`. Fails closed: `UBIOS_FORWARD_IN_USER` must send
 /// all of the interface's traffic to one zone chain (a jump on `-i <if>` alone, and no jump
 /// for some of it to another), and that zone chain must send what leaves UniFi's networks to
@@ -649,25 +713,26 @@ pub fn unifi_external_chain(t: &Table, iface: &str) -> Result<String, String> {
     };
     // Rules after the first jump for all of it to a user chain never see external traffic.
     let specs: Vec<&Spec> = zc.rules.iter().filter_map(Rule::spec).collect();
-    let seen = specs
-        .iter()
-        .position(|s| {
-            whole(s)
-                && s.target_name()
-                    .is_some_and(|n| t.has_chain(n) && !OUR_CHAINS.contains(&n))
-        })
-        .map_or(specs.len(), |i| i + 1);
-    // The second stage likewise: an `ACCEPT` or `RETURN` that can see external destinations above
-    // the zone→External dispatch takes those connections past Picket's jump.
-    let ext_at = seen.saturating_sub(1);
-    if specs[..ext_at.min(specs.len())]
-        .iter()
-        .any(|s| !local_dst_only(s) && skips_dispatch(s))
-    {
-        return Err(format!(
-            "an ACCEPT or RETURN rule above the zone→External dispatch in {zone}"
-        ));
-    }
+    let ext_pos = specs.iter().position(|s| {
+        whole(s)
+            && s.target_name()
+                .is_some_and(|n| t.has_chain(n) && !OUR_CHAINS.contains(&n))
+    });
+    let seen = if let Some(ext_at) = ext_pos {
+        // The second stage likewise: an `ACCEPT` or `RETURN` that can see external destinations
+        // above the zone→External dispatch takes those connections past Picket's jump.
+        if specs[..ext_at]
+            .iter()
+            .any(|s| !local_dst_only(s) && skips_dispatch(s))
+        {
+            return Err(format!(
+                "an ACCEPT or RETURN rule above the zone→External dispatch in {zone}"
+            ));
+        }
+        ext_at + 1
+    } else {
+        specs.len()
+    };
     one_chain(
         t,
         specs[..seen]
@@ -1712,6 +1777,21 @@ mod tests {
         // Below the dispatch for all external traffic, a rule never sees any of it.
         let t = chain(&format!("{DISPATCH}-A Z -j G\n"));
         assert_eq!(unifi_external_chain(&t, "br0"), Ok("ZW".into()));
+    }
+
+    #[test]
+    fn legacy_non_zbf_zone_chain_reports_no_external_jump() {
+        // Legacy (pre-ZBF) UniFi firewall: UBIOS_LAN_IN_USER has RETURN rules and no zone->External
+        // jump at all. Must report "no zone→External jump", not "ACCEPT or RETURN above dispatch".
+        let legacy = chain(
+            "-N UBIOS_FORWARD_IN_USER\n\
+-A UBIOS_FORWARD_IN_USER -i br0 -j UBIOS_LAN_IN_USER\n\
+-N UBIOS_LAN_IN_USER\n\
+-A UBIOS_LAN_IN_USER -s 192.0.2.0/24 -m comment --comment 00000001095216720481 -j RETURN\n\
+-A UBIOS_LAN_IN_USER -m comment --comment 00000001097364144127 -j RETURN\n",
+        );
+        let err = unifi_external_chain(&legacy, "br0").unwrap_err();
+        assert_eq!(err, "no zone→External jump in UBIOS_LAN_IN_USER");
     }
 
     #[test]

@@ -390,6 +390,39 @@ fn a_monitor_network_gets_no_guards_and_off_removes_them() {
 }
 
 #[test]
+fn monitor_to_enforce_with_guards_does_not_emit_rules_repaired() {
+    let mut g = gateway("", "", [true, true]);
+    let r = g.apply(&req(&[("br0", FwMode::Monitor)]));
+    assert_eq!(net(&r.conditions, "br0", Family::V4).guards, 2);
+    let fwd_mon = g.chain(Family::V4, FWD);
+    assert_eq!(fwd_mon, chain_rules(Family::V4, FWD, &[ifn("br0")]));
+    let _ = g.take_events();
+
+    // Monitor -> Enforce keeps pair_interfaces unchanged (`[br0]`), while adding br0's two guard
+    // rules to PICKET-FWD: must rewrite PICKET-FWD without emitting rules_repaired.
+    g.b.advance(std::time::Duration::from_secs(5));
+    let r = g.apply(&req(&[("br0", FwMode::Enforce)]));
+    assert_eq!(net(&r.conditions, "br0", Family::V4).guards, 2);
+    assert!(
+        g.chain(Family::V4, FWD).len() > fwd_mon.len(),
+        "PICKET-FWD must have changed to include br0 guards"
+    );
+    assert!(
+        g.take_events().repaired.is_none(),
+        "monitor -> enforce adding guards must not emit rules_repaired"
+    );
+
+    // Enforce -> Monitor removes the guard rules from PICKET-FWD without emitting rules_repaired.
+    g.b.advance(std::time::Duration::from_secs(5));
+    let _ = g.apply(&req(&[("br0", FwMode::Monitor)]));
+    assert_eq!(g.chain(Family::V4, FWD), fwd_mon);
+    assert!(
+        g.take_events().repaired.is_none(),
+        "enforce -> monitor removing guards must not emit rules_repaired"
+    );
+}
+
+#[test]
 fn an_unprovable_rule_below_a_block_withholds_only_that_networks_grants() {
     // A RETURN below br0's block (above br10's): what follows it for br0's traffic can't be
     // proven, so br0 gets no accepting jump; br10 is unaffected.
@@ -520,6 +553,7 @@ fn a_network_is_not_active_while_its_guards_are_missing() {
         family: x.f,
         interfaces: &ifs,
         dns6: &[],
+        dns6_block_dot: true,
         disabled: false,
         scopes: &scopes,
     };

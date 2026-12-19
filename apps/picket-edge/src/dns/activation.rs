@@ -83,7 +83,8 @@ impl Activator for DnsActivator {
         let prev = edge.active();
         let bundles = Arc::clone(&prev.bundles);
         let v = versions(&t.config_version, &bundles);
-        edge.active.store(Arc::new(ActiveState {
+        let assignment = crate::assignment::commit_for_activation(edge, t, &prev).await;
+        edge.publish_active(Arc::new(ActiveState {
             object_id: Some(t.object_id.clone()),
             config_version: Some(t.config_version.clone()),
             config_hash: Some(t.config_hash.clone()),
@@ -94,6 +95,7 @@ impl Activator for DnsActivator {
             services: Arc::new(super::services::Services::capture(&edge.dns)),
             attempt_id: None,
             publication_id: Some(edge.next_publication_id()),
+            assignment: Some(assignment),
         }));
         edge.log_control.set_config(t.config.logging);
         edge.dns.listeners.wake.notify_one();

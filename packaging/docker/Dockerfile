@@ -21,7 +21,7 @@
 # Core logs to stderr at `info`. Docker's default json-file driver never rotates, so the run above
 # caps the container's log at 5 × 50 MiB; `--log-driver journald` hands it to the host's journal
 # instead. A daemon-wide default in /etc/docker/daemon.json ("log-driver", "log-opts") works too.
-FROM debian:13-slim
+FROM docker.io/library/debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
 ARG DEB=picket-core.deb
 # A fixed UID/GID, so the data directory's owner is the same across rebuilds.
@@ -50,7 +50,7 @@ ENV MALLOC_ARENA_MAX=2 \
     SQLITE_TMPDIR=/var/lib/picket-core/tmp \
     PICKET_CLOCK_SYNCED=1
 
-USER picket-core
+USER ${UID}:${GID}
 VOLUME ["/var/lib/picket-core"]
 ENTRYPOINT ["/usr/local/bin/picket-core-container"]
 CMD ["run", "--data-dir", "/var/lib/picket-core"]

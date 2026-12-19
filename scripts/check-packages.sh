@@ -230,23 +230,23 @@ assemble() {
 	check "browser extension packaged" sh -c 'cd browser-extension && npm ci --ignore-scripts --no-audit --no-fund && npm run package'
 	# Core after the UI, so the release binary embeds this ui/dist.
 	if [ -n "${PICKET_CONSUMER_MANIFEST:-}" ]; then
-		check "composed core and edge built with embedded UI" cargo build --release --locked \
+		check "composed core and edge built with embedded UI" cargo_release_build \
 			--manifest-path "$PICKET_CONSUMER_MANIFEST" --bin picket-core --bin picket-edge
 		check "test edge built (release)" build_test_edge
-		check "edge helper and updater built" cargo build --release --locked -p picket-edge-helper -p picket-edge-update
+		check "edge helper and updater built" cargo_release_build -p picket-edge-helper -p picket-edge-update
 	else
 		# Separate invocations keep Cargo feature unification from compiling core's features into
 		# the edge binaries or picket-edge's `envelope`/unicode features into picket-edge-helper.
 		if [ "$pair" = 1 ]; then
-			check "core built (release, UI embedded)" cargo build --release --locked -p picket-core --features picket-api/package-ci
+			check "core built (release, UI embedded)" cargo_release_build -p picket-core --features picket-api/package-ci
 			check "edge and test edge built (release)" build_edge --features picket-api/package-ci
-			check "edge helper built (release)" cargo build --release --locked -p picket-edge-helper --features picket-api/package-ci
-			check "edge updater built (release)" cargo build --release --locked -p picket-edge-update --features picket-edge-update/package-ci
+			check "edge helper built (release)" cargo_release_build -p picket-edge-helper --features picket-api/package-ci
+			check "edge updater built (release)" cargo_release_build -p picket-edge-update --features picket-edge-update/package-ci
 		else
-			check "core built (release, UI embedded)" cargo build --release --locked -p picket-core
+			check "core built (release, UI embedded)" cargo_release_build -p picket-core
 			check "edge and test edge built (release)" build_edge
-			check "edge helper built (release)" cargo build --release --locked -p picket-edge-helper
-			check "edge updater built (release)" cargo build --release --locked -p picket-edge-update
+			check "edge helper built (release)" cargo_release_build -p picket-edge-helper
+			check "edge updater built (release)" cargo_release_build -p picket-edge-update
 		fi
 	fi
 	check "core .deb built" cargo deb -p picket-core --no-build --locked -o "$out/deb/"
@@ -308,13 +308,23 @@ release_key_kind() {
 	fi
 }
 
+# Embed `.dep-v0` dependency SBOM metadata in shipped release binaries when cargo-auditable is
+# installed (CI installs the pinned binary via scripts/install-ci-tool.sh cargo-auditable).
+cargo_release_build() {
+	if command -v cargo-auditable >/dev/null 2>&1; then
+		cargo auditable build --release --locked "$@"
+	else
+		cargo build --release --locked "$@"
+	fi
+}
+
 # picket-edge and picket-test-edge in target/release. Core must be built first:
 # PICKET_PACKAGES_PGO=1 runs the test edge beside it.
 build_edge() { # further cargo arguments
 	if [ "${PICKET_PACKAGES_PGO:-}" = 1 ]; then
 		build_edge_pgo "$@"
 	else
-		cargo build --release --locked -p picket-edge "$@" && build_test_edge "$@"
+		cargo_release_build -p picket-edge "$@" && build_test_edge "$@"
 	fi
 }
 
@@ -360,7 +370,7 @@ pgo_cargo() { # target directory, rustc flag, further cargo arguments
 	pgo_flag=$2
 	shift 2
 	CARGO_TARGET_DIR=$pgo_target RUSTFLAGS="${RUSTFLAGS:-} $pgo_flag" \
-		cargo build --release --locked --target "$arch-unknown-linux-gnu" -p picket-edge --features testkit "$@"
+		cargo_release_build --target "$arch-unknown-linux-gnu" -p picket-edge --features testkit "$@"
 }
 
 # The profile was recorded under load (the busiest function ran over a million times) and is of this
@@ -426,14 +436,14 @@ unifi_guard_target_dir() {
 
 build_unifi_guard() {
 	if [ "$host_arch" = aarch64 ]; then
-		cargo build --release --locked -p picket-unifi-guard
+		cargo_release_build -p picket-unifi-guard
 	else
 		command -v aarch64-linux-gnu-gcc >/dev/null || {
 			say "building picket-unifi-guard (aarch64) on $host_arch needs aarch64-linux-gnu-gcc"
 			return 1
 		}
 		CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
-			cargo build --release --locked --target aarch64-unknown-linux-gnu -p picket-unifi-guard
+			cargo_release_build --target aarch64-unknown-linux-gnu -p picket-unifi-guard
 	fi
 }
 
@@ -653,7 +663,7 @@ cross_releases() (
 	strip_tool=$triple-strip
 	for bin in picket-edge picket-edge-helper picket-edge-update; do
 		if [ "$bin" = picket-edge-update ]; then feature="package-ci"; else feature="picket-api/package-ci"; fi
-		cargo build --release --locked --target "$target" -p "$bin" --features "$feature" || return 1
+		cargo_release_build --target "$target" -p "$bin" --features "$feature" || return 1
 	done
 	check_edge_elf "$peer_dir" "$peer_arch" || return 1
 	arch="$peer_arch" tdir="$peer_dir" edge_release "$release_version" "$out/edge" || return 1
@@ -1791,11 +1801,11 @@ assemble_edge() {
 	# One cargo invocation per binary so feature unification never compiles core's features into
 	# the edge binaries or picket-edge's `envelope`/unicode features into picket-edge-helper. Core
 	# (with embedded UI) and its .deb are for the DNS and reboot checks.
-	check "picket-core built ($arch, release, UI embedded)" cargo build --release --locked -p picket-core
+	check "picket-core built ($arch, release, UI embedded)" cargo_release_build -p picket-core
 	check "core .deb built ($arch)" cargo deb -p picket-core --no-build --locked -o "$out/deb/"
 	check "edge and test edge built ($arch, release)" build_edge
-	check "edge helper built ($arch, release)" cargo build --release --locked -p picket-edge-helper
-	check "edge updater built ($arch, release)" cargo build --release --locked -p picket-edge-update --features picket-edge-update/package-ci
+	check "edge helper built ($arch, release)" cargo_release_build -p picket-edge-helper
+	check "edge updater built ($arch, release)" cargo_release_build -p picket-edge-update --features picket-edge-update/package-ci
 	check "edge binaries ($arch): ELF, glibc <= 2.41, NEEDED allowlist" check_edge_elf "$tdir" "$arch"
 	edge_release "$v" "$out/edge"
 	install -D -m 0755 "$tdir/picket-test-edge" "$out/test/picket-test-edge"

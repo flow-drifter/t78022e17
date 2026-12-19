@@ -32,11 +32,6 @@ impl KeyHash {
         halves(self.0).0
     }
 
-    /// The high 64 bits.
-    pub fn high64(self) -> u64 {
-        (self.0 >> 64) as u64
-    }
-
     /// The top 8 bits of the high half: the shard directory index.
     pub fn dir_index(self) -> u8 {
         (self.0 >> 120) as u8

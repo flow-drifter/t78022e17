@@ -24,18 +24,20 @@
 //!   meanwhile is left alone, and one that gained a member the other lacks isn't deleted.
 //! - After the controller accepts a write, the list it changed is read again: `verified` when the
 //!   read shows it, else `accepted` with `mismatch` (or the read's error, when it fails). Later
-//!   complete reads can still verify it ([`confirms`]), a creation by its name.
+//!   complete reads can still verify it ([`WriteOp::confirmed_by`]), a creation by its name.
+
+use std::collections::BTreeSet;
 
 use http::Method;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use picket_api::unifi::{
-    ControllerError, ControllerWrite, Group, GroupKind, MAX_GROUP_MEMBERS, MAX_TEXT, ObjectRole,
-    SiteInventory, WriteOp, access_names, gives_access, is_mac, is_object_id,
+    ControllerError, ControllerWrite, Group, GroupKind, MAX_GROUP_MEMBERS, MAX_TEXT, ObjectRole, WriteOp,
+    access_names, gives_access, is_mac, is_object_id,
 };
 
-use picket_unifi::api::{CLIENTS, Legacy, Meta, group_path, groups_path, legacy, tags_path};
+use picket_unifi::api::{CLIENTS, Legacy, Meta, delete_tag_path, group_path, groups_path, legacy, tags_path};
 
 use super::client::{ControllerClient, MAX_SMALL, code, decode, error};
 use super::read::{MAX_LIST_BYTES, MAX_META_BYTES, clean, mac};
@@ -114,39 +116,6 @@ pub fn supported(op: &WriteOp, caps: &picket_api::unifi::Capabilities) -> bool {
             GroupKind::ClientGroup => caps.groups,
             GroupKind::DeviceTag => caps.tags,
         },
-    }
-}
-
-/// Whether the site as read shows the write done.
-pub fn confirms(op: &WriteOp, site: &SiteInventory) -> bool {
-    let list = |kind: &GroupKind| match kind {
-        GroupKind::ClientGroup => &site.groups,
-        GroupKind::DeviceTag => &site.tags,
-    };
-    match op {
-        WriteOp::RenameClient { mac, name } => site
-            .clients
-            .iter()
-            .find(|c| c.mac == *mac)
-            .is_some_and(|c| c.name.as_deref().unwrap_or("") == clean(name)),
-        WriteOp::RenameDevice { mac, name } => site
-            .devices
-            .iter()
-            .any(|d| d.mac == *mac && (name.is_empty() || d.name == clean(name))),
-        WriteOp::SetProfiles {
-            kind,
-            mac,
-            profile,
-            allowed,
-        } => gives_access(list(kind), mac, &access_names(profile.as_deref(), allowed)),
-        WriteOp::RemoveMember { mac, group } => {
-            let mut held = site.groups.iter().filter(|g| g.members.contains(mac));
-            !held.any(|g| g.id == *group)
-        }
-        WriteOp::CreateGroup { kind, name } => list(kind).iter().any(|g| g.name == *name),
-        WriteOp::MergeGroups { kind, from: id, .. } | WriteOp::DeleteGroup { kind, id, .. } => {
-            !list(kind).iter().any(|g| g.id == *id)
-        }
     }
 }
 
@@ -249,7 +218,22 @@ async fn send(
     body: impl Into<Option<&Value>>,
 ) -> Result<Value, ControllerError> {
     gate.check().await?;
-    let r = client.call(method, path, body.into(), MAX_SMALL).await?;
+    send_now(client, method, path, body.into()).await
+}
+
+/// [`send`] without asking the gate.
+async fn send_now(
+    client: &ControllerClient,
+    method: Method,
+    path: &str,
+    body: Option<&Value>,
+) -> Result<Value, ControllerError> {
+    let r = match client.call(method, path, body, MAX_SMALL).await {
+        Ok(r) => r,
+        // The controller may have made it: the read-back decides, as for a cut body.
+        Err(e) if e.code == code::NO_REPLY => return Ok(Value::Null),
+        Err(e) => return Err(e),
+    };
     // A successful response head is acceptance. If the body was cut,
     // require independent read-back and never infer the new object's id.
     if r.status.is_success() && !r.body.as_ref().is_ok_and(|b| !b.is_empty()) {
@@ -330,16 +314,6 @@ async fn rename(
     Ok(Done::read_back(None, after, None))
 }
 
-/// The client groups as raw objects (a put sends back what it read).
-async fn raw_groups(client: &ControllerClient, site: &str) -> Result<Vec<Value>, ControllerError> {
-    let groups: Option<Vec<Value>> = match client.get(&groups_path(site), MAX_META_BYTES).await {
-        Ok(v) => Some(v),
-        Err(e) if e.code == code::NOT_FOUND => None,
-        Err(e) => return Err(e),
-    };
-    groups.ok_or_else(|| ControllerError::new(code::INCOMPATIBLE, "this controller has no client groups"))
-}
-
 /// The one object of `list` whose `key` is `id`: none is `not_found`, several `incompatible`.
 fn only<'a>(list: &'a [Value], key: &str, id: &str, what: &str) -> Result<&'a Value, ControllerError> {
     let mut it = list
@@ -377,32 +351,36 @@ fn members(obj: &Value, field: &str) -> Result<Vec<String>, ControllerError> {
         .collect()
 }
 
-/// Sends each membership put in turn. `Ok(Some(e))`: `e` stopped them after at least one went
-/// through.
-async fn put_all(
-    client: &ControllerClient,
+/// Puts `target` in group or tag `id` (`add`), or takes it out, every other member as the
+/// controller lists it right before the put, while it is still named `name`. `Ok(None)`: nothing
+/// to change, nothing sent; `Ok(Some(others))`: the other members a client group was put back
+/// with (a tag's put names only `target`).
+async fn put_member(
+    o: &Objects<'_>,
     gate: &dyn Gate,
-    puts: &[(String, Value)],
-    path: impl Fn(&str) -> String,
-) -> Result<Option<ControllerError>, ControllerError> {
-    for (i, (id, body)) in puts.iter().enumerate() {
-        if let Err(e) = send(client, gate, Method::PUT, &path(id), body).await {
-            return if i == 0 { Err(e) } else { Ok(Some(e)) };
-        }
+    (id, name): (&str, &str),
+    target: &str,
+    add: bool,
+) -> Result<Option<BTreeSet<String>>, ControllerError> {
+    gate.check().await?;
+    let list = o.list().await?;
+    let raw = o
+        .named(&list, id, name)?
+        .ok_or_else(|| ControllerError::new(code::NOT_FOUND, "a group or tag isn't there"))?;
+    if members(raw, field(o.kind))?.iter().any(|m| m == target) == add {
+        return Ok(None);
     }
-    Ok(None)
-}
-
-async fn raw_tags(client: &ControllerClient, site: &str) -> Result<Vec<Value>, ControllerError> {
-    let p = tags_path(site, None);
-    match client.get::<Vec<Value>>(&p, MAX_META_BYTES).await {
-        Ok(l) => Ok(l),
-        Err(e) if e.code == code::NOT_FOUND => Err(ControllerError::new(
-            code::INCOMPATIBLE,
-            "this controller has no device tags",
-        )),
-        Err(e) => Err(e),
-    }
+    let one = [target.to_owned()];
+    let (adds, removes): (&[String], &[String]) = if add { (&one, &[]) } else { (&[], &one) };
+    let body = change(o.kind, raw, adds, removes)?;
+    send_now(o.client, Method::PUT, &o.path(Some(id)), Some(&body)).await?;
+    Ok(Some(match o.kind {
+        GroupKind::ClientGroup => members(&body, field(o.kind))?
+            .into_iter()
+            .filter(|m| m != target)
+            .collect(),
+        GroupKind::DeviceTag => BTreeSet::new(),
+    }))
 }
 
 /// The key of an object's id.
@@ -484,15 +462,32 @@ impl Objects<'_> {
         }
     }
 
-    async fn list(&self) -> Result<Vec<Value>, ControllerError> {
+    fn delete_path(&self, id: &str) -> String {
         match self.kind {
-            GroupKind::ClientGroup => {
-                let mut l = raw_groups(self.client, self.site).await?;
-                l.retain(|g| g.get("type").and_then(Value::as_str) == Some(CLIENTS));
-                Ok(l)
-            }
-            GroupKind::DeviceTag => raw_tags(self.client, self.site).await,
+            GroupKind::ClientGroup => group_path(self.site, Some(id)),
+            GroupKind::DeviceTag => delete_tag_path(id),
         }
+    }
+
+    async fn list(&self) -> Result<Vec<Value>, ControllerError> {
+        let (path, what) = match self.kind {
+            GroupKind::ClientGroup => (groups_path(self.site), "client groups"),
+            GroupKind::DeviceTag => (tags_path(self.site, None), "device tags"),
+        };
+        let mut l = match self.client.get::<Vec<Value>>(&path, MAX_META_BYTES).await {
+            Ok(l) => l,
+            Err(e) if e.code == code::NOT_FOUND => {
+                return Err(ControllerError::new(
+                    code::INCOMPATIBLE,
+                    format!("this controller has no {what}"),
+                ));
+            }
+            Err(e) => return Err(e),
+        };
+        if self.kind == GroupKind::ClientGroup {
+            l.retain(|g| g.get("type").and_then(Value::as_str) == Some(CLIENTS));
+        }
+        Ok(l)
     }
 
     /// The object `id` of `list` while it is still named `name`; `None` once it is gone.
@@ -515,7 +510,7 @@ impl Objects<'_> {
 
     /// Deletes `id` and reads the list again.
     async fn remove(&self, gate: &dyn Gate, id: &str) -> Result<Done, ControllerError> {
-        send(self.client, gate, Method::DELETE, &self.path(Some(id)), None).await?;
+        send(self.client, gate, Method::DELETE, &self.delete_path(id), None).await?;
         let after = self.list().await.map(|l| {
             !l.iter()
                 .any(|o| o.get(id_key(self.kind)).and_then(Value::as_str) == Some(id))
@@ -525,6 +520,8 @@ impl Objects<'_> {
 }
 
 /// Puts `target` in a group or tag of each of `names`, and takes it out of every other of Picket's.
+/// Each is read again right before its put; a client group the read-back lists with other members
+/// than its put sent was changed meanwhile, and the write fails with `mismatch`.
 async fn set_profiles(
     client: &ControllerClient,
     gate: &dyn Gate,
@@ -537,6 +534,8 @@ async fn set_profiles(
     let list = o.list().await?;
     let groups = picket(kind, &list)?;
     let one = [target.to_owned()];
+    // Each change, checked against this read with nothing sent: the group or tag, and whether
+    // `target` goes in.
     let mut puts = Vec::new();
     for name in names {
         let named = || groups.iter().filter(|(g, _)| &g.name == name);
@@ -547,19 +546,58 @@ async fn set_profiles(
             ));
         };
         if !named().any(|(g, _)| g.members.contains(&one[0])) {
-            puts.push((g.id.clone(), change(kind, raw, &one, &[])?));
+            change(kind, raw, &one, &[])?;
+            puts.push((g, true));
         }
     }
     for (g, raw) in &groups {
         if !names.contains(&g.name) && g.members.contains(&one[0]) {
-            puts.push((g.id.clone(), change(kind, raw, &[], &one)?));
+            change(kind, raw, &[], &one)?;
+            puts.push((g, false));
         }
     }
-    let partial = put_all(client, gate, &puts, |id| o.path(Some(id))).await?;
+    // The puts made: each group's id, and the other members it was put back with.
+    let mut sent = Vec::new();
+    let mut partial = None;
+    for (g, add) in puts {
+        match put_member(&o, gate, (&g.id, &g.name), target, add).await {
+            Ok(others) => sent.extend(others.map(|m| (&g.id, m))),
+            // Nothing went out yet.
+            Err(e) if sent.is_empty() => return Err(e),
+            Err(e) => {
+                partial = Some(e);
+                break;
+            }
+        }
+    }
     let after = o.list().await.and_then(|l| {
-        let now: Vec<Group> = picket(kind, &l)?.into_iter().map(|(g, _)| g).collect();
-        Ok(gives_access(&now, target, names))
+        Ok(picket(kind, &l)?
+            .into_iter()
+            .map(|(g, _)| g)
+            .collect::<Vec<Group>>())
     });
+    // A client group listed with other members than its put sent was changed meanwhile: the
+    // write may have undone someone's change, and no later read can tell.
+    if partial.is_none()
+        && kind == GroupKind::ClientGroup
+        && let Ok(now) = &after
+        && sent.iter().any(|(id, others)| {
+            now.iter().find(|g| g.id == **id).is_some_and(|g| {
+                g.members
+                    .iter()
+                    .filter(|m| *m != target)
+                    .cloned()
+                    .collect::<BTreeSet<_>>()
+                    != *others
+            })
+        })
+    {
+        return Err(ControllerError::new(
+            code::MISMATCH,
+            "a client group was changed in UniFi during the write; check its members",
+        ));
+    }
+    let after = after.map(|now| gives_access(&now, target, names));
     Ok(Done::read_back(None, after, partial))
 }
 

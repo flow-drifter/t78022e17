@@ -36,6 +36,7 @@ fn ack_all(one_source: bool) -> Duration {
                 profile: "p",
                 firewall: &firewall,
                 addrs,
+                ttl_cap: None,
             })
             .now_or_never();
         assert!(answer.is_none(), "the answer waits for its acks");

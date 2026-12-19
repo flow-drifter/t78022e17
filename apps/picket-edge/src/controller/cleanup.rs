@@ -1,0 +1,1327 @@
+//! Explicit operator cleanup for UniFi resources owned by an edge (`picket-edge cleanup-unifi`).
+//!
+//! Designed for clean uninstalls and edge removal:
+//! - Preview by default (read-only); deletes only with `--yes`.
+//! - Deletes tracked `PicketEdge:` NAT rules from `unifi-state.json` by exact `_id`, verifying
+//!   the ownership marker is still present in the description (never deletes admin-edited rules).
+//! - Opt-in `--include-profile-objects` removes `Picket:Profile:<id>` and `Picket:Allow:<id>`
+//!   client groups and device tags matching known profiles from the stored edge config (only when
+//!   explicitly requested, so reinstalling or cleaning NAT rules never wipes client/device
+//!   memberships). Unknown or case-variant `Picket:Profile:` / `Picket:Allow:` names (such as
+//!   `Picket:Profile:Default`) are treated as untracked and require `--include-untracked` too.
+//! - Surfaces untracked `PicketEdge:` NAT rules; deletes them only when `--include-untracked`
+//!   is explicitly passed alongside `--yes`.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use anyhow::{Context, Result, anyhow, bail};
+use http::{Method, StatusCode};
+
+use picket_api::edge_config::EdgeConfig;
+use picket_api::unifi::{ControllerConfig, ObjectRole, is_object_id};
+use picket_unifi::Trust;
+use picket_unifi::api::{
+    CLIENTS, FirewallPolicy, Legacy, WGroup, WSite, WTag, delete_tag_path, firewall_policies_path,
+    group_path, groups_path, nat_path, sites_path, tags_path,
+};
+use picket_unifi::client::Origin;
+use picket_unifi::ledger::{
+    LiveResource, ManagedOwner, ResourceKind, StateLedger, TrackedResource, UntrackedResource,
+    find_untracked_resources,
+};
+
+use crate::conditions::Conditions;
+use crate::fsutil;
+use crate::identity;
+use crate::logs::LogProducer;
+use crate::paths::DataLayout;
+use crate::secrets::{self, EdgeSecrets};
+use crate::state::StateStore;
+
+use super::client::{ControllerClient, MAX_SMALL, code, decode, error, parse_hex32};
+use super::read::MAX_META_BYTES;
+use super::secret_name;
+use super::{dns_firewall, nat};
+
+const MAX_CONFIG_BYTES: u64 = 16 << 20;
+const MAX_API_KEY_BYTES: u64 = 4096;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CleanupOptions {
+    pub yes: bool,
+    pub include_untracked: bool,
+    pub include_profile_objects: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CleanupReport {
+    pub site: String,
+    pub nat_endpoint_unavailable: bool,
+    pub firewall_endpoint_unavailable: bool,
+    pub tracked_firewall_to_delete: Vec<TrackedResource>,
+    pub tracked_firewall_already_gone: Vec<TrackedResource>,
+    pub tracked_firewall_skipped_modified: Vec<TrackedResource>,
+    pub tracked_firewall_released: Vec<TrackedResource>,
+    pub untracked_firewall: Vec<UntrackedResource>,
+    pub tracked_nat_to_delete: Vec<TrackedResource>,
+    pub tracked_nat_already_gone: Vec<TrackedResource>,
+    pub tracked_nat_skipped_modified: Vec<TrackedResource>,
+    pub tracked_nat_released: Vec<TrackedResource>,
+    pub untracked_nat: Vec<UntrackedResource>,
+    pub known_profile_groups: Vec<(String, String)>,
+    pub untracked_profile_groups: Vec<(String, String)>,
+    pub known_profile_tags: Vec<(String, String)>,
+    pub untracked_profile_tags: Vec<(String, String)>,
+    pub deleted_tracked_firewall: usize,
+    pub deleted_untracked_firewall: usize,
+    pub deleted_tracked_nat: usize,
+    pub deleted_untracked_nat: usize,
+    pub deleted_profile_groups: usize,
+    pub deleted_untracked_profile_groups: usize,
+    pub deleted_profile_tags: usize,
+    pub deleted_untracked_profile_tags: usize,
+}
+
+fn matches_known_profile(name: &str, known_profiles: &BTreeSet<String>) -> bool {
+    ObjectRole::of(name).is_some_and(|(_, profile)| !profile.is_empty() && known_profiles.contains(profile))
+}
+
+fn claims_profile_prefix(name: &str) -> bool {
+    ManagedOwner::Profile.matches_name(name) || ManagedOwner::Allow.matches_name(name)
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ClientOverrides {
+    pub controller_url: Option<String>,
+    pub api_key_file: Option<std::path::PathBuf>,
+    pub insecure_tls: bool,
+    pub pin_sha256: Option<String>,
+}
+
+fn load_stored_edge_config(layout: &DataLayout) -> Option<(EdgeConfig, Vec<String>)> {
+    let store = StateStore::load(&layout.state_json()).ok()?;
+    let st = store.get();
+    let cfg_entry = st.configs.first()?;
+    if !is_object_id(&cfg_entry.hash) {
+        return None;
+    }
+    let cfg_path = layout.config_dir().join(format!("{}.json", cfg_entry.hash));
+    let bytes = fsutil::read_nofollow_bounded(&cfg_path, MAX_CONFIG_BYTES).ok()?;
+    let parsed: EdgeConfig = serde_json::from_slice(&bytes).ok()?;
+    Some((parsed, st.secrets.clone()))
+}
+
+/// Returns the profile IDs known to this edge's stored config (empty when none is stored).
+pub fn load_stored_known_profiles(layout: &DataLayout) -> BTreeSet<String> {
+    load_stored_edge_config(layout)
+        .map(|(cfg, _)| cfg.profiles.into_keys().collect())
+        .unwrap_or_default()
+}
+
+fn load_stored_controller_config(layout: &DataLayout) -> Option<(ControllerConfig, Vec<String>)> {
+    let (parsed, secrets) = load_stored_edge_config(layout)?;
+    let ctrl = parsed.unifi.controller?;
+    Some((ctrl, secrets))
+}
+
+fn resolve_stored_api_key(
+    layout: &DataLayout,
+    cfg: &ControllerConfig,
+    secret_envelopes: &[String],
+) -> Result<String> {
+    let name = secret_name(&cfg.api_key)
+        .ok_or_else(|| anyhow!("stored controller config has an invalid secret reference"))?;
+    let keys = identity::read_secrets_keys(layout);
+    let (logs, _rx) = LogProducer::new("cleanup".into(), Default::default());
+    let edge_secrets = EdgeSecrets::new(keys, !secret_envelopes.is_empty(), Conditions::new(logs));
+    for env_id in secret_envelopes {
+        let Some(bytes) = secrets::load(layout, env_id) else {
+            continue;
+        };
+        let Ok(held) = edge_secrets.open(env_id, &bytes, None) else {
+            continue;
+        };
+        if !cfg.api_key_revision.is_empty() && held.revisions.get(name) != Some(&cfg.api_key_revision) {
+            continue;
+        }
+        if let Some(val) = held.values.get(name) {
+            return Ok(val.clone());
+        }
+    }
+    bail!(
+        "could not decrypt the UniFi API key from stored secrets envelopes; \
+         pass --api-key-file <PATH> instead"
+    );
+}
+
+fn parse_pin(pin: &str) -> Result<[u8; 32]> {
+    parse_hex32(pin.trim()).ok_or_else(|| anyhow!("--pin-sha256 must be 64 lowercase hex digits"))
+}
+
+/// Builds a controller client for `cleanup-unifi` from stored edge state/config/secrets and CLI
+/// overrides.
+pub fn build_cleanup_client(layout: &DataLayout, overrides: &ClientOverrides) -> Result<ControllerClient> {
+    let stored = load_stored_controller_config(layout);
+    let ledger = StateLedger::load(&layout.unifi_state_json(), ManagedOwner::Edge)
+        .context("loading unifi-state.json")?;
+
+    let url = overrides
+        .controller_url
+        .clone()
+        .or_else(|| stored.as_ref().map(|(c, _)| c.url.clone()))
+        .or(ledger.controller_url)
+        .ok_or_else(|| {
+            anyhow!(
+                "no UniFi controller URL found in stored edge config or {}; \
+                 pass --controller-url <URL>",
+                layout.unifi_state_json().display()
+            )
+        })?;
+
+    let api_key = if let Some(path) = &overrides.api_key_file {
+        let bytes = fsutil::read_bounded(path, MAX_API_KEY_BYTES)
+            .with_context(|| format!("reading API key file {}", path.display()))?;
+        let key = String::from_utf8(bytes)
+            .with_context(|| format!("API key file {} is not UTF-8", path.display()))?
+            .trim()
+            .to_owned();
+        if key.is_empty() {
+            bail!("API key file {} is empty", path.display());
+        }
+        key
+    } else if let Some((ctrl, envelopes)) = &stored {
+        resolve_stored_api_key(layout, ctrl, envelopes)?
+    } else {
+        bail!("no stored UniFi controller config found; pass --api-key-file <PATH>");
+    };
+
+    if overrides.insecure_tls {
+        return ControllerClient::with_trust(&url, &api_key, Trust::Loopback)
+            .map_err(|e| anyhow!("{}: {}", e.code, e.detail));
+    }
+    if let Some(pin) = &overrides.pin_sha256 {
+        return ControllerClient::with_trust(&url, &api_key, Trust::Pin(parse_pin(pin)?))
+            .map_err(|e| anyhow!("{}: {}", e.code, e.detail));
+    }
+    if let Some((mut ctrl, _)) = stored {
+        ctrl.url = url;
+        return ControllerClient::new(&ctrl, &api_key).map_err(|e| anyhow!("{}: {}", e.code, e.detail));
+    }
+    let fallback = ControllerConfig {
+        url,
+        mozilla_roots: true,
+        ..Default::default()
+    };
+    ControllerClient::new(&fallback, &api_key).map_err(|e| anyhow!("{}: {}", e.code, e.detail))
+}
+
+async fn delete_ignoring_not_found(client: &ControllerClient, path: &str) -> Result<bool> {
+    let reply = client
+        .call(Method::DELETE, path, None, MAX_SMALL)
+        .await
+        .map_err(|e| anyhow!("DELETE {path}: {} ({})", e.detail, e.code))?;
+    if reply.status == StatusCode::NOT_FOUND {
+        return Ok(false);
+    }
+    if reply.status.is_success() {
+        return Ok(true);
+    }
+    Err(anyhow!("DELETE {path}: HTTP {}", reply.status))
+}
+
+async fn optional_get<T: serde::de::DeserializeOwned>(
+    client: &ControllerClient,
+    path: &str,
+) -> Result<Option<T>> {
+    match client.get::<T>(path, MAX_META_BYTES).await {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.code == code::NOT_FOUND => Ok(None),
+        Err(e) => Err(anyhow!("GET {path}: {} ({})", e.detail, e.code)),
+    }
+}
+
+async fn resolve_single_site(client: &ControllerClient) -> Result<String> {
+    let sp = sites_path();
+    let sites: Vec<WSite> = client
+        .get::<Legacy<WSite>>(&sp, MAX_META_BYTES)
+        .await
+        .map_err(|e| anyhow!("reading UniFi sites: {} ({})", e.detail, e.code))?
+        .ok(&sp)
+        .map_err(error)
+        .map_err(|e| anyhow!("reading UniFi sites: {} ({})", e.detail, e.code))?;
+    match sites.as_slice() {
+        [one] => Ok(one.name.clone()),
+        [] => bail!("controller lists no site the API key can see"),
+        _ => bail!("controller lists multiple sites; refusing ambiguous cleanup"),
+    }
+}
+
+async fn fetch_live_nat(client: &ControllerClient, site: &str) -> Result<Option<Vec<nat::Rule>>> {
+    let np = nat_path(site, None);
+    let reply = client
+        .call(Method::GET, &np, None, MAX_META_BYTES)
+        .await
+        .map_err(|e| anyhow!("reading NAT rules: {} ({})", e.detail, e.code))?;
+    if reply.status == StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    let val = decode(&np, &reply).map_err(|e| anyhow!("decoding NAT rules: {} ({})", e.detail, e.code))?;
+    let parsed =
+        nat::parse_list(&np, val).map_err(|e| anyhow!("parsing NAT rules: {} ({})", e.detail, e.code))?;
+    Ok(Some(parsed))
+}
+
+async fn fetch_live_firewall_policies(
+    client: &ControllerClient,
+    site: &str,
+) -> Result<Option<(String, Vec<FirewallPolicy>)>> {
+    let Some(site_id) = dns_firewall::resolve_integration_site_id(client, site)
+        .await
+        .map_err(|e| anyhow!("resolving Integration API site: {} ({})", e.detail, e.code))?
+    else {
+        return Ok(None);
+    };
+    let Some(policies) = dns_firewall::list_firewall_policies(client, &site_id)
+        .await
+        .map_err(|e| anyhow!("reading firewall policies: {} ({})", e.detail, e.code))?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((site_id, policies)))
+}
+
+fn plan_firewall_cleanup(
+    ledger: &StateLedger,
+    site: &str,
+    live_policies: &[FirewallPolicy],
+    report: &mut CleanupReport,
+) {
+    for tracked in ledger
+        .resources_in_delete_order()
+        .into_iter()
+        .filter(|r| r.kind == ResourceKind::FirewallPolicy && r.site.as_deref().is_none_or(|s| s == site))
+    {
+        match live_policies.iter().find(|p| p.id == tracked.unifi_id) {
+            None => report.tracked_firewall_already_gone.push(tracked),
+            Some(_) if tracked.released => report.tracked_firewall_released.push(tracked),
+            Some(live) => {
+                let owned = tracked.marker.as_deref().map_or_else(
+                    || ManagedOwner::Edge.matches_name(&live.name),
+                    |m| dns_firewall::is_owned_live(live, m),
+                );
+                if owned {
+                    report.tracked_firewall_to_delete.push(tracked);
+                } else {
+                    report.tracked_firewall_skipped_modified.push(tracked);
+                }
+            }
+        }
+    }
+
+    let live_resources: Vec<LiveResource> = live_policies
+        .iter()
+        .filter(|p| !p.metadata.is_system_defined())
+        .map(|p| LiveResource {
+            kind: ResourceKind::FirewallPolicy,
+            unifi_id: p.id.clone(),
+            name: p.name.clone(),
+            site: Some(site.to_owned()),
+        })
+        .collect();
+    report.untracked_firewall =
+        find_untracked_resources(ManagedOwner::Edge, &[], &live_resources, &ledger.resources);
+}
+
+fn plan_nat_cleanup(ledger: &StateLedger, site: &str, live_nat: &[nat::Rule], report: &mut CleanupReport) {
+    for tracked in ledger
+        .resources_in_delete_order()
+        .into_iter()
+        .filter(|r| r.kind == ResourceKind::NatRule && r.site.as_deref().is_none_or(|s| s == site))
+    {
+        match live_nat.iter().find(|r| r.id == tracked.unifi_id) {
+            None => report.tracked_nat_already_gone.push(tracked),
+            Some(_) if tracked.released => report.tracked_nat_released.push(tracked),
+            Some(live) => {
+                let marker_ok = tracked
+                    .marker
+                    .as_deref()
+                    .is_none_or(|m| live.description().contains(&format!("[{m}]")));
+                if marker_ok {
+                    report.tracked_nat_to_delete.push(tracked);
+                } else {
+                    report.tracked_nat_skipped_modified.push(tracked);
+                }
+            }
+        }
+    }
+
+    let live_resources: Vec<LiveResource> = live_nat
+        .iter()
+        .map(|r| LiveResource {
+            kind: ResourceKind::NatRule,
+            unifi_id: r.id.clone(),
+            name: r.description().to_owned(),
+            site: Some(site.to_owned()),
+        })
+        .collect();
+    report.untracked_nat =
+        find_untracked_resources(ManagedOwner::Edge, &[], &live_resources, &ledger.resources);
+}
+
+struct ClassifiedProfileObjects {
+    known: Vec<(String, String)>,
+    untracked: Vec<(String, String)>,
+}
+
+fn classify_profile_objects(
+    entries: impl Iterator<Item = (String, String)>,
+    known_profiles: &BTreeSet<String>,
+) -> ClassifiedProfileObjects {
+    let mut known_matched: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut untracked_matched: BTreeSet<(String, String)> = BTreeSet::new();
+    for (id, name) in entries {
+        if !is_object_id(&id) || !claims_profile_prefix(&name) {
+            continue;
+        }
+        if matches_known_profile(&name, known_profiles) {
+            known_matched.insert((name, id));
+        } else {
+            untracked_matched.insert((name, id));
+        }
+    }
+    ClassifiedProfileObjects {
+        known: known_matched.into_iter().map(|(n, id)| (id, n)).collect(),
+        untracked: untracked_matched.into_iter().map(|(n, id)| (id, n)).collect(),
+    }
+}
+
+async fn scan_profile_objects(
+    client: &ControllerClient,
+    site: &str,
+    known_profiles: &BTreeSet<String>,
+    report: &mut CleanupReport,
+) -> Result<()> {
+    if let Some(groups) = optional_get::<Vec<WGroup>>(client, &groups_path(site)).await? {
+        let client_groups = groups
+            .into_iter()
+            .filter(|g| g.kind == CLIENTS)
+            .map(|g| (g.id, g.name));
+        let classified = classify_profile_objects(client_groups, known_profiles);
+        report.known_profile_groups = classified.known;
+        report.untracked_profile_groups = classified.untracked;
+    }
+    if let Some(tags) = optional_get::<Vec<WTag>>(client, &tags_path(site, None)).await? {
+        let tag_items = tags.into_iter().map(|t| (t.id, t.name));
+        let classified = classify_profile_objects(tag_items, known_profiles);
+        report.known_profile_tags = classified.known;
+        report.untracked_profile_tags = classified.untracked;
+    }
+    Ok(())
+}
+
+fn ensure_ledger_matches_target(
+    ledger: &StateLedger,
+    state_path: &Path,
+    client: &ControllerClient,
+    site: &str,
+) -> Result<()> {
+    if ledger.resources.is_empty() {
+        return Ok(());
+    }
+    if let Some(ref recorded_url) = ledger.controller_url {
+        let recorded_origin = Origin::parse(recorded_url).map_err(|e| {
+            anyhow!(
+                "{} records unparseable controller_url {:?} ({}); refusing cleanup",
+                state_path.display(),
+                recorded_url,
+                e.detail
+            )
+        })?;
+        if &recorded_origin != client.origin() {
+            bail!(
+                "{} belongs to controller {:?}, refusing cleanup against different controller ({}); \
+                 point cleanup at the original controller to preserve tracked IDs",
+                state_path.display(),
+                recorded_url,
+                client.origin().authority
+            );
+        }
+    }
+    if let Some(ref recorded_site) = ledger.site
+        && recorded_site != site
+    {
+        bail!(
+            "{} belongs to UniFi site {:?}, refusing cleanup against site {:?}",
+            state_path.display(),
+            recorded_site,
+            site
+        );
+    }
+    Ok(())
+}
+
+async fn apply_firewall_cleanup(
+    client: &ControllerClient,
+    state_path: &Path,
+    integration_site_id: Option<&str>,
+    initial_live: Option<&[FirewallPolicy]>,
+    ledger: &mut StateLedger,
+    opts: CleanupOptions,
+    report: &mut CleanupReport,
+) -> Result<()> {
+    let Some(site_id) = integration_site_id else {
+        return Ok(());
+    };
+    if !report.firewall_endpoint_unavailable {
+        for gone in &report.tracked_firewall_already_gone {
+            let _ = ledger.remove_resource(ResourceKind::FirewallPolicy, &gone.unifi_id);
+        }
+        let mut latest_live: Vec<FirewallPolicy> = initial_live.unwrap_or_default().to_vec();
+        let to_delete = std::mem::take(&mut report.tracked_firewall_to_delete);
+        let mut deleted_or_planned = Vec::new();
+        for res in to_delete {
+            // Re-verify ownership against the latest live read so an administrator edit landing
+            // during multi-policy cleanup is never overwritten or deleted.
+            match latest_live.iter().find(|p| p.id == res.unifi_id) {
+                None => {
+                    let _ = ledger.remove_resource(ResourceKind::FirewallPolicy, &res.unifi_id);
+                    ledger
+                        .save_or_remove_atomic(state_path, 0o640)
+                        .with_context(|| format!("updating {}", state_path.display()))?;
+                    report.tracked_firewall_already_gone.push(res);
+                    continue;
+                }
+                Some(live) => {
+                    let owned = res.marker.as_deref().map_or_else(
+                        || ManagedOwner::Edge.matches_name(&live.name),
+                        |m| dns_firewall::is_owned_live(live, m),
+                    );
+                    if !owned {
+                        report.tracked_firewall_skipped_modified.push(res);
+                        continue;
+                    }
+                }
+            }
+            deleted_or_planned.push(res.clone());
+            let deleted =
+                delete_ignoring_not_found(client, &firewall_policies_path(site_id, Some(&res.unifi_id)))
+                    .await?;
+            if deleted {
+                let fresh = dns_firewall::list_firewall_policies(client, site_id)
+                    .await
+                    .map_err(|e| anyhow!("reading firewall policies: {} ({})", e.detail, e.code))?
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "firewall policy endpoint became unavailable while verifying deletion of policy {}; preserving ledger entry",
+                            res.unifi_id
+                        )
+                    })?;
+                if fresh.iter().any(|p| p.id == res.unifi_id) {
+                    bail!(
+                        "controller returned success for DELETE of firewall policy {} but the policy is still listed; \
+                         preserving ledger entry",
+                        res.unifi_id
+                    );
+                }
+                latest_live = fresh;
+                report.deleted_tracked_firewall += 1;
+            }
+            let _ = ledger.remove_resource(ResourceKind::FirewallPolicy, &res.unifi_id);
+            ledger
+                .save_or_remove_atomic(state_path, 0o640)
+                .with_context(|| format!("updating {}", state_path.display()))?;
+        }
+        report.tracked_firewall_to_delete = deleted_or_planned;
+        if !report.tracked_firewall_already_gone.is_empty() || !report.tracked_firewall_to_delete.is_empty() {
+            ledger
+                .save_or_remove_atomic(state_path, 0o640)
+                .with_context(|| format!("updating {}", state_path.display()))?;
+        }
+    }
+
+    if opts.include_untracked {
+        for item in &report.untracked_firewall {
+            if delete_ignoring_not_found(client, &firewall_policies_path(site_id, Some(&item.unifi_id)))
+                .await?
+            {
+                report.deleted_untracked_firewall += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn apply_nat_cleanup(
+    client: &ControllerClient,
+    state_path: &Path,
+    site: &str,
+    ledger: &mut StateLedger,
+    opts: CleanupOptions,
+    report: &mut CleanupReport,
+) -> Result<()> {
+    if !report.nat_endpoint_unavailable {
+        for gone in &report.tracked_nat_already_gone {
+            let _ = ledger.remove_resource(ResourceKind::NatRule, &gone.unifi_id);
+        }
+        for res in &report.tracked_nat_to_delete {
+            let deleted = delete_ignoring_not_found(client, &nat_path(site, Some(&res.unifi_id))).await?;
+            if deleted {
+                // UniFi can return 2xx while leaving the rule listed; confirm absence via a fresh
+                // list before removing the tracked ID from the ledger (matching nat.rs).
+                let fresh = fetch_live_nat(client, site).await?.ok_or_else(|| {
+                    anyhow!(
+                        "NAT endpoint became unavailable while verifying deletion of rule {}; preserving ledger entry",
+                        res.unifi_id
+                    )
+                })?;
+                if fresh.iter().any(|r| r.id == res.unifi_id) {
+                    bail!(
+                        "controller returned success for DELETE of NAT rule {} but the rule is still listed; \
+                         preserving ledger entry",
+                        res.unifi_id
+                    );
+                }
+                report.deleted_tracked_nat += 1;
+            }
+            let _ = ledger.remove_resource(ResourceKind::NatRule, &res.unifi_id);
+            ledger
+                .save_or_remove_atomic(state_path, 0o640)
+                .with_context(|| format!("updating {}", state_path.display()))?;
+        }
+        if !report.tracked_nat_already_gone.is_empty() || !report.tracked_nat_to_delete.is_empty() {
+            ledger
+                .save_or_remove_atomic(state_path, 0o640)
+                .with_context(|| format!("updating {}", state_path.display()))?;
+        }
+    }
+
+    if opts.include_untracked {
+        for item in &report.untracked_nat {
+            if delete_ignoring_not_found(client, &nat_path(site, Some(&item.unifi_id))).await? {
+                report.deleted_untracked_nat += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn delete_id_list(
+    client: &ControllerClient,
+    items: &[(String, String)],
+    path_for: impl Fn(&str) -> String,
+) -> Result<usize> {
+    let mut deleted = 0;
+    for (id, _) in items {
+        if delete_ignoring_not_found(client, &path_for(id)).await? {
+            deleted += 1;
+        }
+    }
+    Ok(deleted)
+}
+
+async fn apply_profile_cleanup(
+    client: &ControllerClient,
+    site: &str,
+    opts: CleanupOptions,
+    report: &mut CleanupReport,
+) -> Result<()> {
+    if !opts.include_profile_objects {
+        return Ok(());
+    }
+    report.deleted_profile_groups += delete_id_list(client, &report.known_profile_groups, |id| {
+        group_path(site, Some(id))
+    })
+    .await?;
+    report.deleted_profile_tags +=
+        delete_id_list(client, &report.known_profile_tags, delete_tag_path).await?;
+    if opts.include_untracked {
+        report.deleted_untracked_profile_groups +=
+            delete_id_list(client, &report.untracked_profile_groups, |id| {
+                group_path(site, Some(id))
+            })
+            .await?;
+        report.deleted_untracked_profile_tags +=
+            delete_id_list(client, &report.untracked_profile_tags, delete_tag_path).await?;
+    }
+    Ok(())
+}
+
+/// Inspects (and with `opts.yes`, removes) Picket-managed UniFi resources on the controller.
+pub async fn run_cleanup(
+    client: &ControllerClient,
+    state_path: &Path,
+    known_profiles: &BTreeSet<String>,
+    opts: CleanupOptions,
+) -> Result<CleanupReport> {
+    let mut ledger = StateLedger::load(state_path, ManagedOwner::Edge)
+        .with_context(|| format!("loading {}", state_path.display()))?;
+    let site = resolve_single_site(client).await?;
+    ensure_ledger_matches_target(&ledger, state_path, client, &site)?;
+    let live_firewall = fetch_live_firewall_policies(client, &site).await?;
+    let live_nat = fetch_live_nat(client, &site).await?;
+
+    let mut report = CleanupReport {
+        site: site.clone(),
+        nat_endpoint_unavailable: live_nat.is_none(),
+        firewall_endpoint_unavailable: live_firewall.is_none(),
+        ..Default::default()
+    };
+
+    if let Some((_, ref live_policies)) = live_firewall {
+        plan_firewall_cleanup(&ledger, &site, live_policies, &mut report);
+    }
+    if let Some(ref live_nat) = live_nat {
+        plan_nat_cleanup(&ledger, &site, live_nat, &mut report);
+    }
+    scan_profile_objects(client, &site, known_profiles, &mut report).await?;
+
+    if !opts.yes {
+        return Ok(report);
+    }
+
+    let integration_site_id = live_firewall.as_ref().map(|(id, _)| id.as_str());
+    let initial_live_fw = live_firewall.as_ref().map(|(_, p)| p.as_slice());
+    apply_firewall_cleanup(
+        client,
+        state_path,
+        integration_site_id,
+        initial_live_fw,
+        &mut ledger,
+        opts,
+        &mut report,
+    )
+    .await?;
+    apply_nat_cleanup(client, state_path, &site, &mut ledger, opts, &mut report).await?;
+    apply_profile_cleanup(client, &site, opts, &mut report).await?;
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    use picket_unifi::testkit::{KEY, Server, Site};
+    use serde_json::json;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn cleanup_unifi_previews_deletes_tracked_and_profiles_and_protects_modified_and_guard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = tmp.path().join("unifi-state.json");
+
+        let site = Site {
+            id: "site1".into(),
+            name: "default".into(),
+            role: "admin".into(),
+            nat: Some(vec![
+                json!({
+                    "_id": "nat_tracked_ok",
+                    "type": "DNAT",
+                    "description": "PicketEdge:DNS[0123456789abcdef]",
+                    "rule_index": 1,
+                }),
+                json!({
+                    "_id": "nat_tracked_edited",
+                    "type": "DNAT",
+                    "description": "Admin customized rule",
+                    "rule_index": 2,
+                }),
+                json!({
+                    "_id": "nat_untracked_edge",
+                    "type": "DNAT",
+                    "description": "PicketEdge:DNS[fedcba9876543210]",
+                    "rule_index": 3,
+                }),
+                json!({
+                    "_id": "nat_guard",
+                    "type": "SNAT",
+                    "description": "PicketGuard:Block GW",
+                    "rule_index": 4,
+                }),
+            ]),
+            groups: vec![
+                json!({"id": "grp_profile", "name": "Picket:Profile:kids", "type": "CLIENTS", "members": []}),
+                json!({"id": "grp_allow", "name": "Picket:Allow:kids", "type": "CLIENTS", "members": []}),
+                json!({"id": "grp_unknown", "name": "Picket:Profile:Default", "type": "CLIENTS", "members": []}),
+                json!({"id": "grp_admin", "name": "Family Devices", "type": "CLIENTS", "members": []}),
+            ],
+            tags: Some(vec![
+                json!({"_id": "tag_profile", "name": "Picket:Profile:kids", "member_device_macs": []}),
+                json!({"_id": "tag_allow", "name": "Picket:Allow:kids", "member_device_macs": []}),
+                json!({"_id": "tag_unknown", "name": "Picket:Allow:Default", "member_device_macs": []}),
+                json!({"_id": "tag_admin", "name": "Core Switches", "member_device_macs": []}),
+            ]),
+            ..Site::default()
+        };
+        let server = Server::start(vec![site], Duration::ZERO).await;
+        let client = ControllerClient::with_trust(&server.url(), KEY, Trust::Loopback).unwrap();
+        let known_profiles = BTreeSet::from(["kids".to_owned()]);
+
+        let mut ledger = StateLedger::new(ManagedOwner::Edge);
+        ledger.controller_url = Some(server.url());
+        ledger.site = Some("default".into());
+        ledger.record_resource(TrackedResource {
+            logical_key: "nat:lan1:ipv4".into(),
+            kind: ResourceKind::NatRule,
+            unifi_id: "nat_tracked_ok".into(),
+            name: Some("PicketEdge:DNS[0123456789abcdef]".into()),
+            site: Some("default".into()),
+            marker: Some("0123456789abcdef".into()),
+            released: false,
+            extra: BTreeMap::new(),
+        });
+        ledger.record_resource(TrackedResource {
+            logical_key: "nat:lan2:ipv4".into(),
+            kind: ResourceKind::NatRule,
+            unifi_id: "nat_tracked_edited".into(),
+            name: Some("PicketEdge:DNS[1111111111111111]".into()),
+            site: Some("default".into()),
+            marker: Some("1111111111111111".into()),
+            released: false,
+            extra: BTreeMap::new(),
+        });
+        ledger.record_resource(TrackedResource {
+            logical_key: "nat:lan3:ipv4".into(),
+            kind: ResourceKind::NatRule,
+            unifi_id: "nat_already_gone".into(),
+            name: Some("PicketEdge:DNS[2222222222222222]".into()),
+            site: Some("default".into()),
+            marker: Some("2222222222222222".into()),
+            released: false,
+            extra: BTreeMap::new(),
+        });
+        ledger.save_atomic(&state_path, 0o640).unwrap();
+
+        // 1. Dry-run preview makes zero writes.
+        let preview = run_cleanup(&client, &state_path, &known_profiles, CleanupOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(preview.tracked_nat_to_delete.len(), 1);
+        assert_eq!(preview.tracked_nat_already_gone.len(), 1);
+        assert_eq!(preview.tracked_nat_skipped_modified.len(), 1);
+        assert_eq!(preview.untracked_nat.len(), 1);
+        assert_eq!(preview.known_profile_groups.len(), 2);
+        assert_eq!(preview.untracked_profile_groups.len(), 1);
+        assert_eq!(preview.known_profile_tags.len(), 2);
+        assert_eq!(preview.untracked_profile_tags.len(), 1);
+        assert_eq!(server.with(|st| st.sites[0].nat.as_ref().unwrap().len()), 4);
+
+        // 2. --yes alone deletes ONLY tracked NAT rules; profile objects and untracked rules stay.
+        let nat_only = run_cleanup(
+            &client,
+            &state_path,
+            &known_profiles,
+            CleanupOptions {
+                yes: true,
+                include_untracked: false,
+                include_profile_objects: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(nat_only.deleted_tracked_nat, 1);
+        assert_eq!(nat_only.deleted_untracked_nat, 0);
+        assert_eq!(nat_only.deleted_profile_groups, 0);
+        assert_eq!(nat_only.deleted_profile_tags, 0);
+        server.with(|st| {
+            let s = &st.sites[0];
+            assert_eq!(s.groups.len(), 4);
+            assert_eq!(s.tags.as_ref().unwrap().len(), 4);
+        });
+
+        // 3. --yes --include-profile-objects deletes ONLY known profile groups/tags; unknown
+        // `Picket:Profile:Default` / `Picket:Allow:Default` and admin objects stay untouched.
+        let with_profiles = run_cleanup(
+            &client,
+            &state_path,
+            &known_profiles,
+            CleanupOptions {
+                yes: true,
+                include_untracked: false,
+                include_profile_objects: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(with_profiles.deleted_profile_groups, 2);
+        assert_eq!(with_profiles.deleted_untracked_profile_groups, 0);
+        assert_eq!(with_profiles.deleted_profile_tags, 2);
+        assert_eq!(with_profiles.deleted_untracked_profile_tags, 0);
+        server.with(|st| {
+            let s = &st.sites[0];
+            let g_ids: Vec<&str> = s.groups.iter().map(|g| g["id"].as_str().unwrap()).collect();
+            assert_eq!(g_ids, vec!["grp_unknown", "grp_admin"]);
+            let t_ids: Vec<&str> = s
+                .tags
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|t| t["_id"].as_str().unwrap())
+                .collect();
+            assert_eq!(t_ids, vec!["tag_unknown", "tag_admin"]);
+        });
+
+        // 4. --yes --include-untracked --include-profile-objects removes untracked PicketEdge NAT
+        // rules and unknown Picket:Profile:/Allow: objects, never touching PicketGuard or admin objects.
+        let cleaned_untracked = run_cleanup(
+            &client,
+            &state_path,
+            &known_profiles,
+            CleanupOptions {
+                yes: true,
+                include_untracked: true,
+                include_profile_objects: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(cleaned_untracked.deleted_untracked_nat, 1);
+        assert_eq!(cleaned_untracked.deleted_untracked_profile_groups, 1);
+        assert_eq!(cleaned_untracked.deleted_untracked_profile_tags, 1);
+        server.with(|st| {
+            let s = &st.sites[0];
+            let nat_ids: Vec<&str> = s
+                .nat
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|r| r["_id"].as_str().unwrap())
+                .collect();
+            assert_eq!(nat_ids, vec!["nat_tracked_edited", "nat_guard"]);
+            assert_eq!(s.groups.len(), 1);
+            assert_eq!(s.groups[0]["id"], "grp_admin");
+            assert_eq!(s.tags.as_ref().unwrap().len(), 1);
+            assert_eq!(s.tags.as_ref().unwrap()[0]["_id"], "tag_admin");
+        });
+    }
+
+    #[tokio::test]
+    async fn cleanup_unifi_preserves_ledger_when_nat_endpoint_returns_404() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = tmp.path().join("unifi-state.json");
+
+        // Site with `nat: None` causes GET /v2/api/site/default/nat to return 404.
+        let site = Site {
+            id: "site1".into(),
+            name: "default".into(),
+            role: "admin".into(),
+            nat: None,
+            ..Site::default()
+        };
+        let server = Server::start(vec![site], Duration::ZERO).await;
+        let client = ControllerClient::with_trust(&server.url(), KEY, Trust::Loopback).unwrap();
+
+        let mut ledger = StateLedger::new(ManagedOwner::Edge);
+        ledger.controller_url = Some(server.url());
+        ledger.site = Some("default".into());
+        ledger.record_resource(TrackedResource {
+            logical_key: "nat:lan1:ipv4".into(),
+            kind: ResourceKind::NatRule,
+            unifi_id: "nat_keep_me".into(),
+            name: Some("PicketEdge:DNS[0123456789abcdef]".into()),
+            site: Some("default".into()),
+            marker: Some("0123456789abcdef".into()),
+            released: false,
+            extra: BTreeMap::new(),
+        });
+        ledger.save_atomic(&state_path, 0o640).unwrap();
+
+        let report = run_cleanup(
+            &client,
+            &state_path,
+            &BTreeSet::new(),
+            CleanupOptions {
+                yes: true,
+                include_untracked: false,
+                include_profile_objects: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(report.nat_endpoint_unavailable);
+        assert!(report.tracked_nat_already_gone.is_empty());
+
+        let after = StateLedger::load(&state_path, ManagedOwner::Edge).unwrap();
+        assert_eq!(after.resources.len(), 1);
+        assert_eq!(after.resources[0].unifi_id, "nat_keep_me");
+    }
+
+    #[tokio::test]
+    async fn cleanup_unifi_never_deletes_released_nat_rule_even_with_picket_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = tmp.path().join("unifi-state.json");
+
+        let site = Site {
+            id: "site1".into(),
+            name: "default".into(),
+            role: "admin".into(),
+            nat: Some(vec![json!({
+                "_id": "nat_released_prefixed",
+                "type": "DNAT",
+                "description": "PicketEdge:DNS admin edited without marker",
+                "rule_index": 1,
+            })]),
+            ..Site::default()
+        };
+        let server = Server::start(vec![site], Duration::ZERO).await;
+        let client = ControllerClient::with_trust(&server.url(), KEY, Trust::Loopback).unwrap();
+
+        let mut ledger = StateLedger::new(ManagedOwner::Edge);
+        ledger.controller_url = Some(server.url());
+        ledger.site = Some("default".into());
+        ledger.record_resource(TrackedResource {
+            logical_key: "nat:lan1:ipv4".into(),
+            kind: ResourceKind::NatRule,
+            unifi_id: "nat_released_prefixed".into(),
+            name: Some("PicketEdge:DNS admin edited without marker".into()),
+            site: Some("default".into()),
+            marker: Some("0123456789abcdef".into()),
+            released: true,
+            extra: BTreeMap::new(),
+        });
+        ledger.save_atomic(&state_path, 0o640).unwrap();
+
+        let preview = run_cleanup(
+            &client,
+            &state_path,
+            &BTreeSet::new(),
+            CleanupOptions {
+                yes: false,
+                include_untracked: true,
+                include_profile_objects: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(preview.tracked_nat_released.len(), 1);
+        assert!(preview.tracked_nat_to_delete.is_empty());
+        assert!(preview.untracked_nat.is_empty());
+
+        let applied = run_cleanup(
+            &client,
+            &state_path,
+            &BTreeSet::new(),
+            CleanupOptions {
+                yes: true,
+                include_untracked: true,
+                include_profile_objects: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied.deleted_tracked_nat, 0);
+        assert_eq!(applied.deleted_untracked_nat, 0);
+        assert_eq!(server.with(|st| st.sites[0].nat.as_ref().unwrap().len()), 1);
+
+        let after = StateLedger::load(&state_path, ManagedOwner::Edge).unwrap();
+        assert_eq!(after.resources.len(), 1);
+        assert!(after.resources[0].released);
+    }
+
+    #[tokio::test]
+    async fn cleanup_unifi_refuses_mismatched_controller_and_preserves_ledger() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = tmp.path().join("unifi-state.json");
+
+        let site = Site {
+            id: "site1".into(),
+            name: "default".into(),
+            role: "admin".into(),
+            nat: Some(vec![]),
+            ..Site::default()
+        };
+        let other_server = Server::start(vec![site], Duration::ZERO).await;
+        let client = ControllerClient::with_trust(&other_server.url(), KEY, Trust::Loopback).unwrap();
+
+        let mut ledger = StateLedger::new(ManagedOwner::Edge);
+        ledger.controller_url = Some("https://127.0.0.1:1".into());
+        ledger.site = Some("default".into());
+        ledger.record_resource(TrackedResource {
+            logical_key: "nat:lan1:ipv4".into(),
+            kind: ResourceKind::NatRule,
+            unifi_id: "nat_on_controller_a".into(),
+            name: Some("PicketEdge:DNS[0123456789abcdef]".into()),
+            site: Some("default".into()),
+            marker: Some("0123456789abcdef".into()),
+            released: false,
+            extra: BTreeMap::new(),
+        });
+        ledger.save_atomic(&state_path, 0o640).unwrap();
+
+        let err = run_cleanup(
+            &client,
+            &state_path,
+            &BTreeSet::new(),
+            CleanupOptions {
+                yes: true,
+                include_untracked: false,
+                include_profile_objects: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("belongs to controller"));
+
+        let after = StateLedger::load(&state_path, ManagedOwner::Edge).unwrap();
+        assert_eq!(after.resources.len(), 1);
+        assert_eq!(after.resources[0].unifi_id, "nat_on_controller_a");
+    }
+
+    #[tokio::test]
+    async fn cleanup_unifi_handles_firewall_policies_before_nat_and_preserves_modified_and_released() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = tmp.path().join("unifi-state.json");
+
+        let mut site = Site {
+            id: "site1".into(),
+            name: "default".into(),
+            role: "admin".into(),
+            nat: Some(vec![json!({
+                "_id": "nat_tracked_ok",
+                "type": "DNAT",
+                "description": "PicketEdge:DNS[0123456789abcdef]",
+                "rule_index": 1,
+            })]),
+            ..Site::default()
+        };
+        site.enable_zone_firewall();
+        site.firewall_policies = vec![
+            json!({
+                "id": "fp_tracked_ok",
+                "enabled": true,
+                "name": "PicketEdge:DNS-GW:Internal",
+                "description": "PicketEdge:DNSFW[gw:zone-internal]",
+                "action": {"type": "REJECT"},
+                "source": {"zoneId": "zone-internal"},
+                "destination": {"zoneId": "zone-gateway"},
+                "ipProtocolScope": {"ipVersion": "IPV4_AND_IPV6"},
+                "loggingEnabled": true,
+                "metadata": {"origin": "USER_DEFINED"}
+            }),
+            json!({
+                "id": "fp_tracked_edited",
+                "enabled": true,
+                "name": "Admin Custom DNS Block",
+                "description": "edited by admin",
+                "action": {"type": "REJECT"},
+                "source": {"zoneId": "zone-internal"},
+                "destination": {"zoneId": "zone-external"},
+                "ipProtocolScope": {"ipVersion": "IPV4_AND_IPV6"},
+                "loggingEnabled": true,
+                "metadata": {"origin": "USER_DEFINED"}
+            }),
+            json!({
+                "id": "fp_released_prefixed",
+                "enabled": true,
+                "name": "PicketEdge:DNS-Ext:Vpn",
+                "description": "admin kept prefix",
+                "action": {"type": "REJECT"},
+                "source": {"zoneId": "zone-vpn"},
+                "destination": {"zoneId": "zone-external"},
+                "ipProtocolScope": {"ipVersion": "IPV4_AND_IPV6"},
+                "loggingEnabled": true,
+                "metadata": {"origin": "USER_DEFINED"}
+            }),
+            json!({
+                "id": "fp_untracked_edge",
+                "enabled": true,
+                "name": "PicketEdge:DNS-GW:OldZone",
+                "description": "PicketEdge:DNSFW[gw:zone-old]",
+                "action": {"type": "REJECT"},
+                "source": {"zoneId": "zone-dmz"},
+                "destination": {"zoneId": "zone-gateway"},
+                "ipProtocolScope": {"ipVersion": "IPV4_AND_IPV6"},
+                "loggingEnabled": true,
+                "metadata": {"origin": "USER_DEFINED"}
+            }),
+            json!({
+                "id": "fp_guard",
+                "enabled": true,
+                "name": "PicketGuard:Block GW",
+                "description": "guard policy",
+                "action": {"type": "BLOCK"},
+                "source": {"zoneId": "zone-internal"},
+                "destination": {"zoneId": "zone-external"},
+                "ipProtocolScope": {"ipVersion": "IPV4_AND_IPV6"},
+                "loggingEnabled": true,
+                "metadata": {"origin": "USER_DEFINED"}
+            }),
+        ];
+        let server = Server::start(vec![site], Duration::ZERO).await;
+        let client = ControllerClient::with_trust(&server.url(), KEY, Trust::Loopback).unwrap();
+
+        let mut ledger = StateLedger::new(ManagedOwner::Edge);
+        ledger.controller_url = Some(server.url());
+        ledger.site = Some("default".into());
+        ledger.record_resource(TrackedResource {
+            logical_key: "dns_fw:gateway_dns:zone-internal".into(),
+            kind: ResourceKind::FirewallPolicy,
+            unifi_id: "fp_tracked_ok".into(),
+            name: Some("PicketEdge:DNS-GW:Internal".into()),
+            site: Some("default".into()),
+            marker: Some("gw:zone-internal".into()),
+            released: false,
+            extra: BTreeMap::new(),
+        });
+        ledger.record_resource(TrackedResource {
+            logical_key: "dns_fw:external_dns:zone-internal".into(),
+            kind: ResourceKind::FirewallPolicy,
+            unifi_id: "fp_tracked_edited".into(),
+            name: Some("PicketEdge:DNS-Ext:Internal".into()),
+            site: Some("default".into()),
+            marker: Some("ext:zone-internal".into()),
+            released: false,
+            extra: BTreeMap::new(),
+        });
+        ledger.record_resource(TrackedResource {
+            logical_key: "dns_fw:external_dns:zone-vpn".into(),
+            kind: ResourceKind::FirewallPolicy,
+            unifi_id: "fp_released_prefixed".into(),
+            name: Some("PicketEdge:DNS-Ext:Vpn".into()),
+            site: Some("default".into()),
+            marker: Some("ext:zone-vpn".into()),
+            released: true,
+            extra: BTreeMap::new(),
+        });
+        ledger.record_resource(TrackedResource {
+            logical_key: "dns_fw:gateway_dns:zone-gone".into(),
+            kind: ResourceKind::FirewallPolicy,
+            unifi_id: "fp_already_gone".into(),
+            name: Some("PicketEdge:DNS-GW:Gone".into()),
+            site: Some("default".into()),
+            marker: Some("gw:zone-gone".into()),
+            released: false,
+            extra: BTreeMap::new(),
+        });
+        ledger.record_resource(TrackedResource {
+            logical_key: "nat:lan1:ipv4".into(),
+            kind: ResourceKind::NatRule,
+            unifi_id: "nat_tracked_ok".into(),
+            name: Some("PicketEdge:DNS[0123456789abcdef]".into()),
+            site: Some("default".into()),
+            marker: Some("0123456789abcdef".into()),
+            released: false,
+            extra: BTreeMap::new(),
+        });
+        ledger.save_atomic(&state_path, 0o640).unwrap();
+
+        let preview = run_cleanup(&client, &state_path, &BTreeSet::new(), CleanupOptions::default())
+            .await
+            .unwrap();
+        assert!(!preview.firewall_endpoint_unavailable);
+        assert_eq!(preview.tracked_firewall_to_delete.len(), 1);
+        assert_eq!(preview.tracked_firewall_already_gone.len(), 1);
+        assert_eq!(preview.tracked_firewall_skipped_modified.len(), 1);
+        assert_eq!(preview.tracked_firewall_released.len(), 1);
+        assert_eq!(preview.untracked_firewall.len(), 1);
+        assert_eq!(preview.untracked_firewall[0].unifi_id, "fp_untracked_edge");
+
+        let applied = run_cleanup(
+            &client,
+            &state_path,
+            &BTreeSet::new(),
+            CleanupOptions {
+                yes: true,
+                include_untracked: false,
+                include_profile_objects: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied.deleted_tracked_firewall, 1);
+        assert_eq!(applied.deleted_untracked_firewall, 0);
+        assert_eq!(applied.deleted_tracked_nat, 1);
+
+        // Verify firewall policy DELETE happened before NAT rule DELETE.
+        let delete_paths: Vec<String> = server.with(|st| {
+            st.requests
+                .iter()
+                .filter(|(m, _)| *m == Method::DELETE)
+                .map(|(_, p)| p.clone())
+                .collect()
+        });
+        assert_eq!(delete_paths.len(), 2, "{delete_paths:?}");
+        assert!(delete_paths[0].contains("/firewall/policies/fp_tracked_ok"));
+        assert!(delete_paths[1].contains("/nat/nat_tracked_ok"));
+
+        // --include-untracked deletes only untracked PicketEdge policy, never guard/edited/released.
+        let with_untracked = run_cleanup(
+            &client,
+            &state_path,
+            &BTreeSet::new(),
+            CleanupOptions {
+                yes: true,
+                include_untracked: true,
+                include_profile_objects: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(with_untracked.deleted_untracked_firewall, 1);
+        let remaining_ids: Vec<String> = server.with(|st| {
+            st.sites[0]
+                .firewall_policies
+                .iter()
+                .map(|p| p["id"].as_str().unwrap().to_owned())
+                .collect()
+        });
+        assert_eq!(
+            remaining_ids,
+            vec!["fp_tracked_edited", "fp_released_prefixed", "fp_guard"]
+        );
+    }
+
+    #[tokio::test]
+    async fn cleanup_unifi_preserves_firewall_ledger_when_integration_endpoint_returns_404() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = tmp.path().join("unifi-state.json");
+
+        let site = Site {
+            id: "site1".into(),
+            name: "default".into(),
+            role: "admin".into(),
+            nat: Some(vec![]),
+            firewall_zones: None,
+            ..Site::default()
+        };
+        let server = Server::start(vec![site], Duration::ZERO).await;
+        let client = ControllerClient::with_trust(&server.url(), KEY, Trust::Loopback).unwrap();
+
+        let mut ledger = StateLedger::new(ManagedOwner::Edge);
+        ledger.controller_url = Some(server.url());
+        ledger.site = Some("default".into());
+        ledger.record_resource(TrackedResource {
+            logical_key: "dns_fw:gateway_dns:zone-internal".into(),
+            kind: ResourceKind::FirewallPolicy,
+            unifi_id: "fp_keep_me".into(),
+            name: Some("PicketEdge:DNS-GW:Internal".into()),
+            site: Some("default".into()),
+            marker: Some("gw:zone-internal".into()),
+            released: false,
+            extra: BTreeMap::new(),
+        });
+        ledger.save_atomic(&state_path, 0o640).unwrap();
+
+        let report = run_cleanup(
+            &client,
+            &state_path,
+            &BTreeSet::new(),
+            CleanupOptions {
+                yes: true,
+                include_untracked: false,
+                include_profile_objects: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(report.firewall_endpoint_unavailable);
+        assert!(report.tracked_firewall_already_gone.is_empty());
+
+        let after = StateLedger::load(&state_path, ManagedOwner::Edge).unwrap();
+        assert_eq!(after.resources.len(), 1);
+        assert_eq!(after.resources[0].unifi_id, "fp_keep_me");
+    }
+}

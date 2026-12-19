@@ -72,6 +72,46 @@ export function BuildNote({ build }: { build: ReturnType<typeof useBundleBuild> 
   );
 }
 
+function downloadLink(downloads: string | null | undefined, path: string, label: string) {
+  return downloads ? <CopyValue value={`${downloads}${path}`} label={label} /> : "Download address unavailable";
+}
+
+function formatSuricataStats(st: NonNullable<BundleDetail["suricata_rules_stats"]>): string {
+  const omitted = st.omitted_rich + st.omitted_rich_ips + st.omitted_patterns + st.omitted_by_pattern + st.omitted_ip_runs + st.omitted_ip_cidrs;
+  const notes: string[] = [];
+  if (st.narrowed_subtrees > 0) notes.push(`${formatNumber(st.narrowed_subtrees)} narrowed subtrees`);
+  if (omitted > 0) notes.push(`${formatNumber(omitted)} omitted entries`);
+  const noteSuffix = notes.length > 0 ? `; ${notes.join(", ")}` : "";
+  return ` ${formatNumber(st.rules)} rules (${formatNumber(st.exact_domains + st.subs_domains + st.subs_only_domains)} domains, ${formatNumber(st.ipv4_cidrs + st.ipv6_cidrs)} IP CIDRs; SIDs ${st.base_sid}–${st.end_sid}${noteSuffix}).`;
+}
+
+function GeneratedSuricataFact({
+  bundle,
+  file,
+  stats,
+  downloads,
+}: Readonly<{
+  bundle: BundleDef;
+  file: string;
+  stats: BundleDetail["suricata_rules_stats"];
+  downloads: string | null | undefined;
+}>) {
+  const summary =
+    bundle.purpose === "allow"
+      ? "Suricata 8.0.7+ dataset archive setting flow-scoped Picket allow flowbits (noalert) to suppress Picket block alerts without affecting other IDS rules."
+      : "Suricata 8.0.7+ alert dataset archive covering DNS, TLS SNI, QUIC SNI, HTTP host, and IP indicators.";
+  const statsText = stats ? formatSuricataStats(stats) : " Waiting for its first build.";
+  return (
+    <span className="space-y-1">
+      {downloadLink(downloads, file, `Copy the generated Suricata ruleset address of ${bundle.id}`)}
+      <span className="block text-small text-muted-foreground">
+        {summary}
+        {statsText}
+      </span>
+    </span>
+  );
+}
+
 /** What the built bundle holds, and the address of its browser list. */
 export function BundleHolds({ bundle, d }: { bundle: BundleDef; d: BundleDetail }) {
   const downloads = useIdentity().data?.services.downloads;
@@ -97,7 +137,7 @@ export function BundleHolds({ bundle, d }: { bundle: BundleDef; d: BundleDetail 
                   [
                     "Browser list",
                     <span className="space-y-1">
-                      {downloads ? <CopyValue value={`${downloads}${d.browser_list}`} label={`Copy the browser-list address of ${bundle.id}`} /> : "Download address unavailable"}
+                      {downloadLink(downloads, d.browser_list, `Copy the browser-list address of ${bundle.id}`)}
                       <span className="block text-small text-muted-foreground">The bundle's browser rules, for a content blocker. {BROWSER_LIST_NOTE}</span>
                     </span>,
                   ],
@@ -108,9 +148,17 @@ export function BundleHolds({ bundle, d }: { bundle: BundleDef; d: BundleDetail 
                   [
                     "Suricata rules",
                     <span key="rules-file" className="space-y-1">
-                      {downloads ? <CopyValue value={`${downloads}${d.rules_file}`} label={`Copy the Suricata rules address of ${bundle.id}`} /> : "Download address unavailable"}
+                      {downloadLink(downloads, d.rules_file, `Copy the Suricata rules address of ${bundle.id}`)}
                       <span className="block text-small text-muted-foreground">The rules of the bundle's Suricata feeds as written, for an IDS. Some rules only fire after a rule in another bundle's file, so the IDS may need both.</span>
                     </span>,
+                  ],
+                ] as [React.ReactNode, React.ReactNode][])
+              : []),
+            ...(d.suricata_rules_file
+              ? ([
+                  [
+                    "Generated Suricata ruleset",
+                    <GeneratedSuricataFact key="suricata-rules-file" bundle={bundle} file={d.suricata_rules_file} stats={d.suricata_rules_stats} downloads={downloads} />,
                   ],
                 ] as [React.ReactNode, React.ReactNode][])
               : []),

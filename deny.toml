@@ -67,6 +67,11 @@ deny = [
     { crate = "picket-schedule", wrappers = ["picket-core"], reason = "#323: host crate; modules use picket-provider-sdk" },
     { crate = "picket-core", wrappers = ["picket-core", "picket-provider-run"], reason = "#323: the core application; #324: the runner runs modules on its services" },
     { crate = "picket-edge", wrappers = ["picket-core", "picket-edge"], reason = "#323: the edge application" },
+    { crate = "picket-bundle", wrappers = ["picket-bundle", "picket-core", "picket-edge"], reason = "#323: host crate; modules use picket-provider-sdk" },
+    { crate = "picket-release", wrappers = ["picket-core", "picket-edge", "picket-edge-update"], reason = "#323: host crate; modules use picket-provider-sdk" },
+    { crate = "picket-unifi", wrappers = ["picket-core", "picket-edge", "picket-unifi", "picket-unifi-guard"], reason = "#323: host crate; modules use picket-provider-sdk" },
+    { crate = "picket-edge-helper", wrappers = ["picket-edge", "picket-edge-helper"], reason = "#323: privileged firewall helper application" },
+    { crate = "picket-edge-update", wrappers = ["picket-edge"], reason = "#323: privileged updater application" },
     { crate = "picket-wire", wrappers = ["picket-bundle", "picket-core", "picket-edge", "picket-lookup-dns"], reason = "#323: host crate; only the dns module's answer checks use it" },
 ]
 # Duplicates we can't remove without changing a dependency; each names the older version.

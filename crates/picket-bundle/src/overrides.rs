@@ -935,15 +935,6 @@ impl OverridesPart {
         ))
     }
 
-    /// The same file as head `head`'s overrides.
-    pub fn for_head(&self, head: Arc<str>) -> OverridesPart {
-        OverridesPart {
-            head,
-            blob: Arc::clone(&self.blob),
-            data: Arc::clone(&self.data),
-        }
-    }
-
     /// The bytes the loaded file holds.
     pub fn memory_usage(&self) -> usize {
         self.data.memory

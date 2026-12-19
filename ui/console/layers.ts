@@ -26,12 +26,16 @@ export type Duplicable = keyof typeof presetSources | "profiles" | "bundles";
 export const canDuplicate = (page: string): page is Duplicable =>
   page === "profiles" || page === "bundles" || supportsPresets(page);
 
+export function hasTransport(page: Area, preset: Values["preset"] | undefined) {
+  return page === "upstreams" || (page === "groups" && preset !== "cloudflare" && preset !== "cloudflare-security");
+}
+
 export function presetOf(page: Area, v: Values) {
   if (!v.preset) return;
   const params: Values = {};
   if (page === "upstreams" || page === "groups") {
     if (v.preset === "nextdns") params.profile = v.configuration ?? "";
-    if (page === "upstreams" || v.preset !== "cloudflare") params.transport = v.serviceProtocol ?? "dot";
+    if (hasTransport(page, v.preset)) params.transport = v.serviceProtocol ?? "dot";
     if (page === "upstreams") params.address = v.addressSlot ?? "v4a";
   }
   return { id: String(v.preset), params };
@@ -125,6 +129,7 @@ export function layerFor(page: Area, v: Values, resolve: Resolve) {
       fields(view, { strategy: "strategy", optimistic: "optimistic" });
       if (!problem) members = view.effective.preset_members as typeof members;
     } else {
+      if (preset) fields(view, { operator: "operator" });
       fields(view, { ip: "ip", port: "port", transport: "protocol", host: "tls_host", path: "path", trust: "trust_store" });
       baseline.transport = protocols[String(baseline.transport) as keyof typeof protocols];
       if (!preset) baseline.ip = "";
@@ -144,6 +149,7 @@ export function groupServers(id: string, v: Values): Entry[] {
     values: {
       preset: v.preset ?? "",
       transport: protocols[String(u.protocol) as keyof typeof protocols],
+      operator: typeof u.operator === "string" ? u.operator : "",
       ip: String(u.ip),
       port: String(u.port),
       host: String(u.tls_host),

@@ -19,11 +19,11 @@ deadlines.
 ## Presets
 
 A preset says what the service's answers mean: its rules, query type and self-test. The servers
-are the provider's group, which core's own `quad9` and `nextdns` group presets build from the
-addresses below (`apps/picket-core/src/config/presets.rs`, #12): a provider made from the `quad9`
-preset names a group made from the `quad9` group preset. `quad9_config` and `nextdns_config` in
-`presets.rs` build the whole config as it runs, the servers listed, for the module's examples and
-tests.
+are the provider's group, which core's group presets of the same ids build from the addresses
+below (`apps/picket-core/src/config/presets.rs`, #12): a provider made from the `quad9` preset
+names a group made from the `quad9` group preset. `quad9_config`, `cloudflare_security_config` and
+`nextdns_config` in `presets.rs` build the whole config as it runs, the servers listed, for the
+module's examples and tests.
 
 ### `quad9` (category `security`)
 
@@ -38,6 +38,22 @@ tests.
   a block for a legal requirement). `nxdomain_without_soa` gives Unknown rather than Block, so a
   nonexistent name answered without an SOA isn't blocked for `block_ttl_s`.
 - Self-test: `isitblocked.org`, expected Block, hourly (`0 * * * *`).
+
+### `cloudflare-security` (category `security`)
+
+- Servers `1.1.1.2`, `1.0.0.2`, `2606:4700:4700::1112`, `2606:4700:4700::1002`; TLS name
+  `security.cloudflare-dns.com`; DoT on 853, DoH on 443 at `/dns-query`. Core's system group
+  `cloudflare-security` holds them. Source: Cloudflare's 1.1.1.1 setup page ("1.1.1.1 for
+  Families", Block malware), <https://developers.cloudflare.com/1.1.1.1/setup/>.
+- Blocks: the live recordings below for the test names `malware.testcategory.com` and
+  `phishing.testcategory.com` return NOERROR, `0.0.0.0` and EDE 16 *Censored* without text. A
+  blocked AAAA query gets `::`, and HTTPS gets `1 . alpn="h2"`, each with EDE 16. Other types
+  (TXT, MX) get REFUSED without an OPT record, which the preset never asks for. Cloudflare uses
+  EDE 16 for malware, not for legal blocks, so unlike Quad9's `censored` it is part of the one
+  `blocked` rule (EDE 15, 16 or 17). The block's EDE needs EDNS, which the module always sends:
+  without it the answer is a bare `0.0.0.0`.
+- Self-test: `malware.testcategory.com`, expected Block, hourly. Cloudflare's docs name it as the
+  test for its malware filtering.
 
 ### `nextdns` (category `mixed`)
 
@@ -61,6 +77,7 @@ replayed with the query's ID) and `expect <verdict> <rule|->`:
 | File | Live recordings | Synthesised |
 |---|---|---|
 | `nextdns-dot.txt`, `nextdns-doh.txt` | `example.com` (denylisted: NOERROR, `0.0.0.0`, EDE 17 `Blocked by NextDNS: blacklist`), `example.org` (normal), `nxdomain-picket-fixture.iana.org` (NXDOMAIN + SOA), from `45.90.28.0` using a profile (2026-11-28; UTC timestamp per case) | `sinkhole_without_ede`: `0.0.0.0` without EDE, not observed with these queries |
+| `cloudflare-security-dot.txt`, `cloudflare-security-doh.txt` | `malware.testcategory.com` and `phishing.testcategory.com` (NOERROR, `0.0.0.0`, EDE 16), `example.com` (normal), `nxdomain-picket-fixture.iana.org` (NXDOMAIN + SOA), `dnssec-failed.org` (SERVFAIL with EDE 9), from `1.1.1.2` (2026-12-18; UTC timestamp per case) | none |
 | `quad9-dot.txt`, `quad9-doh.txt`, `quad9-udp.txt` | `isitblocked.org` (NXDOMAIN, EDE 17, no SOA), `nxdomain-picket-fixture.iana.org` (NXDOMAIN + SOA), `x.invalid` (NXDOMAIN + SOA, EDE 29 `Result synthesized by root-nx-trust`), `example.com` (normal), `dnssec-failed.org` (SERVFAIL with DNSSEC EDE 6 or 7), from `9.9.9.9` (2026-11-28; UTC timestamp per case) | `censored` (EDE 16), `filtered` (EDE 17 on SERVFAIL), `nxdomain_without_soa` (no SOA or EDE); no live test names available |
 
 The 2026-11-28 recordings were collected on a remote Linux host over SSH. Each live case is
@@ -70,7 +87,8 @@ remaining synthetic cases are marked individually and retained for rule coverage
 
 Queries match the module's `picket-wire` upstream writer: A/IN, RD set, DO and CD clear, an OPT
 with payload 1232, and no ECS. DoT and DoH queries carry RFC 8467 padding to 128-byte blocks;
-UDP queries are unpadded. **All live replies were unpadded**, including Quad9 DoT/DoH. Padding
+UDP queries are unpadded. **Quad9 and NextDNS replies were unpadded**, including over DoT/DoH;
+Cloudflare Security's were padded to 468 bytes. Padding
 in the remaining synthetic Quad9 DoT/DoH edge cases is test-only parser coverage, not an observed
 resolver behaviour.
 
@@ -78,6 +96,8 @@ To re-record, send those queries to the preset's first server, with TLS certific
 
 - Quad9: `9.9.9.9`, TLS name `dns.quad9.net`, DoT port 853, DoH `/dns-query` on 443.
   Use HTTP/2 for DoH (HTTP/1.1 returned 505 on this recording network).
+- Cloudflare Security: `1.1.1.2`, TLS name `security.cloudflare-dns.com`, DoT port 853, DoH
+  `/dns-query` on 443.
 - NextDNS: `45.90.28.0`, DoT TLS name `<profile>.dns.nextdns.io` on 853, DoH
   `https://dns.nextdns.io/<profile>` on 443. Use a profile with the test name denylisted and a
   different normal name. These recordings use `example.com` and `example.org`, respectively.
@@ -87,6 +107,7 @@ Use a nonexistent name under a real zone and verify NXDOMAIN plus SOA before rep
 NOERROR/NODATA. Check EDE 29 for `synthesized`, and the actual RCODE, address and EDE text for a
 denylisted name; do not infer them from the case name or a Clean/Block verdict.
 
-Run `cargo test --locked -p picket-lookup answers_per_transport` to replay all eight Quad9 cases
-per transport and all four NextDNS cases per transport. The tests check every verdict and rule,
+Run `cargo test --locked -p picket-lookup-dns answers_per_transport` to replay all eight Quad9
+cases per transport, all five Cloudflare Security cases per transport and all four NextDNS cases
+per transport. The tests check every verdict and rule,
 the NXDOMAIN/SOA, synthesized, SERVFAIL and NextDNS denylist facts, and detail under 512 bytes.

@@ -30,13 +30,40 @@ try {
     await page.keyboard.press("Enter");
     await checkFocus('input[aria-label="Long-term storage (days)"]');
     assert.equal(new URL(page.url()).hash, "#settings/retention/long-term-storage-days");
+    assert.equal(await page.locator("#settings-alerts").count(), 0);
     const checks = page.getByLabel("Checks per minute", { exact: true });
-    await checks.fill((await checks.inputValue()) === "10" ? "11" : "10");
+    const draft = (await checks.inputValue()) === "10" ? "11" : "10";
+    await checks.fill(draft);
+    // Enter must stop at the finder, even if focus moves into the form before keypress.
+    await find("resolved alerts");
+    await page.keyboard.press("Enter");
+    await checkFocus('input[aria-label="Long-term storage (days)"]');
+    assert.equal(await checks.inputValue(), draft);
+    assert.ok(await page.getByRole("button", { name: "Apply Changes" }).isVisible());
     await page.getByRole("button", { name: "Apply Changes" }).click();
     await page.locator(".toast").filter({ hasText: "Changes saved" }).waitFor();
     // Wait for any reveal scheduled by the refresh to run.
     await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     assert.equal(await page.locator('input[aria-label="Long-term storage (days)"]:focus').count(), 0);
+    await find("audit repeat interval");
+    await page.keyboard.press("Enter");
+    await checkFocus('input[aria-label="Audit repeat interval"]');
+    const interval = page.getByLabel("Audit repeat interval", { exact: true });
+    const apply = page.getByRole("button", { name: "Apply Changes" });
+    assert.equal(await interval.inputValue(), "24h");
+    for (const invalid of ["59s", "31d", "invalid"]) {
+      await interval.fill(invalid);
+      await apply.click();
+      await page.getByRole("alert").filter({ hasText: "1m to 30d" }).waitFor();
+    }
+    await interval.fill(width === 360 ? "3d" : "72h");
+    await apply.click();
+    await apply.waitFor({ state: "hidden" });
+    assert.equal(await interval.inputValue(), "72h");
+    await page.getByRole("button", { name: "Reset Audit repeat interval to default" }).click();
+    await apply.click();
+    await apply.waitFor({ state: "hidden" });
+    assert.equal(await interval.inputValue(), "24h");
     await find("change limit");
     await page.keyboard.press("Enter");
     await page.locator(".setting-context").waitFor();
@@ -47,8 +74,19 @@ try {
     await page.getByLabel("Search everywhere").fill("hagezi pro");
     const target = page.locator(".matches a").first();
     assert.equal(await target.getAttribute("href"), "#feeds/hagezi-pro/settings/change-limit");
-    await target.click();
+    await page.keyboard.press("Enter");
     await checkFocus('input[id$="limit"]');
+    const limit = page.locator('input[id$="limit"]:focus');
+    await limit.fill("61");
+    await find("change limit");
+    await page.keyboard.press("Enter");
+    await page.locator(".setting-context").waitFor();
+    await page.getByLabel("Search everywhere").fill("hagezi pro");
+    await page.keyboard.press("Enter");
+    await checkFocus('input[id$="limit"]');
+    assert.equal(await limit.inputValue(), "61");
+    assert.ok(await page.getByRole("button", { name: "Apply Changes" }).isVisible());
+    await page.getByRole("button", { name: "Cancel", exact: true }).click();
     await page.reload();
     await checkFocus('input[id$="limit"]');
     await find("query log");

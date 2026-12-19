@@ -441,7 +441,7 @@ async fn writes_change_only_what_they_name_and_are_read_back() {
 
     // A later read confirms what a write did.
     let inv = read::read(&c, &cfg, "r1".into()).await;
-    assert!(write::confirms(&create.op, inv.site.as_ref().unwrap()));
+    assert!(create.op.confirmed_by(inv.site.as_ref().unwrap()));
 
     // A creation the controller answers without the new id is verified by its name.
     f.with(|s| s.anonymous_creates = true);
@@ -499,7 +499,7 @@ async fn a_unifi_device_is_renamed_and_its_name_cleared() {
         assert!(done.verified, "{to:?}: {done:?}");
         assert_eq!(name(), shown);
         let inv = read::read(&c, &f.config(), "r1".into()).await;
-        assert!(write::confirms(&op.op, inv.site.as_ref().unwrap()), "{to:?}");
+        assert!(op.op.confirmed_by(inv.site.as_ref().unwrap()), "{to:?}");
     }
     let path = format!("/proxy/network/api/s/default/rest/device/{ID}");
     let sent = f.writes_seen();
@@ -575,7 +575,7 @@ async fn the_last_profile_set_is_the_only_one() {
         assert!(write::apply(&c, "default", &op, &open).await.unwrap().verified);
         assert_eq!(holds(), want);
         let inv = read::read(&c, &f.config(), "r1".into()).await;
-        assert!(write::confirms(&op.op, inv.site.as_ref().unwrap()));
+        assert!(op.op.confirmed_by(inv.site.as_ref().unwrap()));
     }
 }
 
@@ -618,6 +618,19 @@ async fn duplicates_are_merged_without_losing_a_member() {
         assert!(write::apply(&c, "default", op, &open).await.unwrap().verified);
         assert_eq!(f.writes_seen().len(), sent);
     }
+    let deletes: Vec<String> = f
+        .writes_seen()
+        .into_iter()
+        .filter(|(m, _)| *m == Method::DELETE)
+        .map(|(_, p)| p)
+        .collect();
+    assert_eq!(
+        deletes,
+        [
+            "/proxy/network/v2/api/site/default/network-members-group/g2",
+            "/proxy/network/v2/api/device-tags/t2",
+        ]
+    );
     assert_eq!(
         f.with(|s| (s.sites[0].groups.clone(), s.sites[0].tags.clone().unwrap())),
         (
@@ -666,44 +679,74 @@ async fn duplicates_are_merged_without_losing_a_member() {
     }
 }
 
-/// A deleted profile's group goes by its id, members or not, while it still has its name.
+/// A deleted profile's group or device tag goes by its id, members or not, while it still has its
+/// name.
 #[tokio::test]
 async fn a_group_is_deleted_by_id_while_it_has_its_name() {
-    let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
+    let mut s = site("s1", "default", "admin");
+    s.tags = Some(vec![
+        json!({"_id": "t1", "name": "Picket:Profile:kids", "member_device_macs": ["f0:00:00:00:00:02"]}),
+        json!({"_id": "t2", "name": "Switches", "member_device_macs": []}),
+    ]);
+    let f = Fixture::start(vec![s], Duration::ZERO).await;
     let cfg = f.config();
     let c = client(&cfg);
-    let delete = |id: &str| {
+    let delete = |kind, id: &str| {
         w(
             "d",
             WriteOp::DeleteGroup {
-                kind: GroupKind::ClientGroup,
+                kind,
                 id: id.into(),
                 name: "Picket:Profile:kids".into(),
             },
         )
     };
-    // `g2` is the administrator's own.
-    let e = write::apply(&c, "default", &delete("g2"), &open)
-        .await
-        .unwrap_err();
-    assert_eq!(e.code, code::MISMATCH);
+    // `g2` and `t2` are the administrator's own.
+    for (kind, id) in [(GroupKind::ClientGroup, "g2"), (GroupKind::DeviceTag, "t2")] {
+        let e = write::apply(&c, "default", &delete(kind, id), &open)
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, code::MISMATCH);
+    }
     assert!(f.writes_seen().is_empty());
-    let op = delete("g1");
-    assert!(write::apply(&c, "default", &op, &open).await.unwrap().verified);
+
+    let group_op = delete(GroupKind::ClientGroup, "g1");
+    assert!(
+        write::apply(&c, "default", &group_op, &open)
+            .await
+            .unwrap()
+            .verified
+    );
+    let tag_op = delete(GroupKind::DeviceTag, "t1");
+    assert!(
+        write::apply(&c, "default", &tag_op, &open)
+            .await
+            .unwrap()
+            .verified
+    );
+    assert_eq!(
+        f.writes_seen(),
+        [
+            (
+                Method::DELETE,
+                "/proxy/network/v2/api/site/default/network-members-group/g1".into(),
+            ),
+            (Method::DELETE, "/proxy/network/v2/api/device-tags/t1".into()),
+        ]
+    );
     let inv = read::read(&c, &cfg, "r1".into()).await;
-    let left: Vec<&str> = inv
-        .site
-        .as_ref()
-        .unwrap()
-        .groups
-        .iter()
-        .map(|g| g.id.as_str())
-        .collect();
-    assert_eq!(left, ["g2"]);
-    assert!(write::confirms(&op.op, inv.site.as_ref().unwrap()));
-    // Gone already: done.
+    let inv_site = inv.site.as_ref().unwrap();
+    let left_groups: Vec<&str> = inv_site.groups.iter().map(|g| g.id.as_str()).collect();
+    assert_eq!(left_groups, ["g2"]);
+    let left_tags: Vec<&str> = inv_site.tags.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(left_tags, ["t2"]);
+    assert!(group_op.op.confirmed_by(inv_site));
+    assert!(tag_op.op.confirmed_by(inv_site));
+    // Gone already: done without another write.
     let sent = f.writes_seen().len();
-    assert!(write::apply(&c, "default", &op, &open).await.unwrap().verified);
+    for op in [&group_op, &tag_op] {
+        assert!(write::apply(&c, "default", op, &open).await.unwrap().verified);
+    }
     assert_eq!(f.writes_seen().len(), sent);
 }
 
@@ -1243,7 +1286,8 @@ async fn topology_follows_each_complete_read_and_resumes() {
             "s1"
         ) == Some(picket_edge::state::HistoryCursor {
             through_ms: to,
-            caught_up: true
+            caught_up: true,
+            resume_ms: None,
         }))
         .await,
         "the acknowledged end is kept"
@@ -1457,7 +1501,8 @@ async fn a_short_timeline_page_resumes_after_the_last_complete_window() {
             "s1"
         ) == Some(HistoryCursor {
             through_ms: midpoint,
-            caught_up: false
+            caught_up: false,
+            resume_ms: None,
         }))
         .await
     );
@@ -1694,6 +1739,173 @@ async fn a_closed_gate_stops_a_write_between_requests() {
     assert_eq!(f.writes_seen().len(), 1, "{:?}", f.writes_seen());
 }
 
+/// A write whose reply is lost may have been made: the read-back decides, and one it shows is
+/// verified, never failed for good.
+#[tokio::test]
+async fn a_write_whose_reply_is_lost_is_read_back() {
+    let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
+    let c = client(&f.config());
+    f.with(|s| s.lose_write_reply = true);
+    let path = "/proxy/network/api/s/default/rest/user/u2";
+    let e = c
+        .call(Method::PUT, path, Some(&json!({"name": "Desk"})), 1 << 20)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, code::NO_REPLY);
+    let rename = w(
+        "w1",
+        WriteOp::RenameClient {
+            mac: "aa:bb:cc:00:00:02".into(),
+            name: "Study".into(),
+        },
+    );
+    f.with(|s| s.lose_write_reply = true);
+    let done = write::apply(&c, "default", &rename, &open).await.unwrap();
+    assert!(done.verified, "{done:?}");
+    let create = w(
+        "w2",
+        WriteOp::CreateGroup {
+            kind: GroupKind::ClientGroup,
+            name: "Picket:Profile:guests".into(),
+        },
+    );
+    f.with(|s| s.lose_write_reply = true);
+    let done = write::apply(&c, "default", &create, &open).await.unwrap();
+    let made = f.with(|s| s.sites[0].groups.last().unwrap()["id"].clone());
+    assert!(
+        done.verified && done.created.as_deref() == made.as_str(),
+        "{done:?}"
+    );
+    assert!(!f.with(|s| s.lose_write_reply), "the replies were lost");
+    assert_eq!(f.writes_seen().len(), 3, "each sent once: {:?}", f.writes_seen());
+}
+
+/// A profile write puts each group back as it is listed right before its put, so a member an
+/// administrator adds meanwhile stays; one added after its put shows in the read-back as a group
+/// changed during the write (`mismatch`).
+#[tokio::test]
+async fn a_member_added_in_unifi_during_a_profile_write_is_kept_or_reported() {
+    let mut s = site("s1", "default", "admin");
+    s.groups[1]["name"] = json!("Picket:Profile:home");
+    let f = Fixture::start(vec![s], Duration::ZERO).await;
+    let c = client(&f.config());
+    // The laptop goes into home (g2), then out of kids (g1): two puts.
+    let op = w(
+        "w1",
+        WriteOp::SetProfiles {
+            kind: GroupKind::ClientGroup,
+            mac: "aa:bb:cc:00:00:02".into(),
+            profile: Some("home".into()),
+            allowed: vec![],
+        },
+    );
+    let add = |m: &str| {
+        f.with(|s| {
+            s.sites[0].groups[1]["members"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(m));
+        });
+    };
+    let checks = AtomicUsize::new(0);
+    let gate = || {
+        match checks.fetch_add(1, SeqCst) {
+            0 => add("aa:bb:cc:00:00:07"),
+            1 => add("aa:bb:cc:00:00:08"),
+            _ => {}
+        }
+        Ok(())
+    };
+    let e = write::apply(&c, "default", &op, &gate).await.unwrap_err();
+    assert_eq!(e.code, code::MISMATCH);
+    let home = f.with(|s| s.sites[0].groups[1]["members"].clone());
+    for m in ["aa:bb:cc:00:00:02", "aa:bb:cc:00:00:07", "aa:bb:cc:00:00:08"] {
+        assert!(home.as_array().unwrap().contains(&json!(m)), "{m}: {home}");
+    }
+    assert_eq!(f.writes_seen().len(), 2, "{:?}", f.writes_seen());
+}
+
+/// What the read right before a put finds decides it: a change someone already made sends
+/// nothing (so a check that stops the next put stops the write with nothing sent), and a group
+/// renamed meanwhile is left alone.
+#[tokio::test]
+async fn each_profile_put_goes_by_the_read_right_before_it() {
+    let mut s = site("s1", "default", "admin");
+    s.groups[1]["name"] = json!("Picket:Profile:home");
+    let f = Fixture::start(vec![s], Duration::ZERO).await;
+    let c = client(&f.config());
+    let op = w(
+        "w1",
+        WriteOp::SetProfiles {
+            kind: GroupKind::ClientGroup,
+            mac: "aa:bb:cc:00:00:02".into(),
+            profile: Some("home".into()),
+            allowed: vec![],
+        },
+    );
+    let checks = AtomicUsize::new(0);
+    let gate = || match checks.fetch_add(1, SeqCst) {
+        0 => {
+            f.with(|s| {
+                s.sites[0].groups[1]["members"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!("aa:bb:cc:00:00:02"));
+            });
+            Ok(())
+        }
+        _ => Err(ControllerError::new(code::UNCONFIRMED, "core didn't answer")),
+    };
+    let e = write::apply(&c, "default", &op, &gate).await.unwrap_err();
+    assert_eq!(e.code, code::UNCONFIRMED, "nothing went out");
+    assert!(f.writes_seen().is_empty(), "{:?}", f.writes_seen());
+    f.with(|s| {
+        s.sites[0].groups[1]["members"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|m| m != "aa:bb:cc:00:00:02");
+    });
+    let renamed = || {
+        f.with(|s| s.sites[0].groups[1]["name"] = json!("Admins"));
+        Ok(())
+    };
+    let e = write::apply(&c, "default", &op, &renamed).await.unwrap_err();
+    assert_eq!(e.code, code::MISMATCH);
+    assert!(f.writes_seen().is_empty(), "{:?}", f.writes_seen());
+}
+
+/// A refused event list makes the interval a gap, so the history moves on; a failure for a
+/// moment is read again next time.
+#[tokio::test]
+async fn a_refused_event_list_is_a_gap() {
+    let mut s = site("s1", "default", "admin");
+    s.events = Some(vec![]);
+    let f = Fixture::start(vec![s], Duration::ZERO).await;
+    let c = client(&f.config());
+    for (status, reason) in [
+        (403, Some("forbidden")),
+        (401, Some("forbidden")),
+        (404, Some("unsupported")),
+        (500, None),
+    ] {
+        f.with(|s| s.fail.insert("system-log/all".into(), status));
+        let read = picket_edge::controller::topology::read_history(&c, "default", 1_000, 2_000).await;
+        match reason {
+            Some(reason) => {
+                let h = read.unwrap();
+                let gaps: Vec<_> = h
+                    .gaps
+                    .iter()
+                    .map(|g| (g.from_ms, g.to_ms, g.reason.as_str()))
+                    .collect();
+                assert_eq!(gaps, [(1_000, 2_000, reason)], "{status}");
+                assert_eq!(h.covered, None);
+            }
+            None => assert!(read.is_err(), "{status}"),
+        }
+    }
+}
+
 /// A creation the controller accepted stands when the read-back fails: a later read verifies it.
 #[tokio::test]
 async fn a_later_read_verifies_a_creation_whose_read_back_failed() {
@@ -1712,7 +1924,7 @@ async fn a_later_read_verifies_a_creation_whose_read_back_failed() {
     assert!(!done.verified);
     assert!(done.error.is_some());
     let inv = read::read(&c, &cfg, "r1".into()).await;
-    assert!(write::confirms(&create.op, inv.site.as_ref().unwrap()));
+    assert!(create.op.confirmed_by(inv.site.as_ref().unwrap()));
 }
 
 #[tokio::test]
@@ -1925,6 +2137,154 @@ async fn a_grant_core_cant_confirm_writes_nothing() {
     r.shutdown().await;
 }
 
+/// Core confirms the grant before a write is marked started, then can't at the check right before
+/// its request: nothing was sent, and the write waits for the next pass instead of failing for
+/// good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_core_cant_confirm_at_its_request_waits() {
+    let core = MockCore::start().await;
+    let d = dirs();
+    let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
+    let (r, env) = integrated(&core, &d, &f, tuning(&d)).await;
+    let edge = Arc::clone(&r.edge);
+    let mut steps = core.step_config_fetches();
+    let controller = serde_json::to_value(f.config()).unwrap();
+    let m = core.set_config(&doc(json!({
+        "secrets": {"id": env}, "unifi": {"controller": controller},
+        "controller_writes": [rename("w1")], "controller_authority": grant("gen1"),
+    })));
+    core.changed(&m);
+    let mut confirmations = 0;
+    while let Ok(Some((inm, permit))) = tokio::time::timeout(T, steps.recv()).await {
+        if inm.is_none() {
+            confirmations += 1;
+            if confirmations == 2 {
+                core.with(|s| s.forbid_config = true);
+            }
+        }
+        #[expect(clippy::let_underscore_must_use, reason = "the fetch may have given up")]
+        let _ = permit.send(());
+        if confirmations == 2 {
+            break;
+        }
+    }
+    assert_eq!(confirmations, 2, "the write asked core twice");
+    core.resume_config_fetches();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert!(f.writes_seen().is_empty(), "{:?}", f.writes_seen());
+    assert!(!edge.state.get().applied.controller_writes.contains_key("w1"));
+    assert!(edge.state.get().unifi_writes_started.is_empty());
+    core.with(|s| s.forbid_config = false);
+    assert!(
+        wait_until(T, || edge
+            .state
+            .get()
+            .applied
+            .controller_writes
+            .get("w1")
+            .is_some_and(|r| r.state == WriteState::Verified))
+        .await,
+        "{:?}",
+        edge.state.get().applied.controller_writes
+    );
+    assert_eq!(f.writes_seen().len(), 1);
+    r.shutdown().await;
+}
+
+/// A refresh is answered only by a read core stores as the snapshot: one core kept its older
+/// snapshot over is read again soon, as an incomplete one is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refresh_waits_for_a_read_core_stores() {
+    let core = MockCore::start().await;
+    let d = dirs();
+    let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
+    let (r, env) = integrated(&core, &d, &f, tuning(&d)).await;
+    let edge = Arc::clone(&r.edge);
+    let reads = core.with(|s| {
+        s.keep_snapshot = 1;
+        s.inventories.len()
+    });
+    let controller = serde_json::to_value(f.config()).unwrap();
+    let m = core.set_config(&doc(json!({
+        "secrets": {"id": env}, "unifi": {"controller": controller},
+        "controller_refresh": "0123456789abcdef", "controller_authority": grant("gen1"),
+    })));
+    core.changed(&m);
+    assert!(
+        wait_until(T, || edge.state.get().applied.controller_refresh.as_deref()
+            == Some("0123456789abcdef"))
+        .await
+    );
+    core.with(|s| {
+        assert_eq!(s.keep_snapshot, 0);
+        let complete = s.inventories[reads..].iter().filter(|i| i.complete).count();
+        assert!(
+            complete >= 2,
+            "the read core didn't store answered nothing: {complete}"
+        );
+    });
+    r.shutdown().await;
+}
+
+/// A withdrawal, or a replacement that comes with a new config, that `state.json` can't keep
+/// still takes the stored assignment away: a restart without core applies none, rather than the
+/// superseded one until its lease ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_that_cant_be_saved_leaves_no_assignment_to_restart_with() {
+    use std::os::unix::fs::PermissionsExt as _;
+    for replaced in [false, true] {
+        let core = MockCore::start().await;
+        let d = dirs();
+        write_edge_json(&d.config, Some(&core), json!({}));
+        core.set_config(&doc(json!({})));
+        let r = start(&d, tuning(&d)).await;
+        let edge = Arc::clone(&r.edge);
+        let a = picket_api::unifi::Assignment {
+            site: "s1".into(),
+            generation: "g1".into(),
+            ..Default::default()
+        };
+        let bytes = serde_json::to_vec(&a).unwrap();
+        let id = picket_api::ids::object_id(&bytes);
+        let fp = edge.identity.fp_path();
+        core.with(|s| s.objects.insert(format!("assignments/{fp}/{id}.json"), bytes));
+        let now = jiff::Timestamp::now().as_second();
+        let lease = |id: &str| json!({"id": id, "observed_at": now - 10, "expires_at": now + 3600});
+        let m = core.set_config(&doc(
+            json!({"unifi": {"controller": {"generation": "g1"}}, "assignment": lease(&id)}),
+        ));
+        core.changed(&m);
+        let stored = d.data.join(format!("assignments/{id}.json"));
+        assert!(wait_until(T, || edge.assignment.held().is_some() && stored.exists()).await);
+        // `state.json` can't be replaced while its directory takes no new files.
+        let mode = |m: u32| std::fs::set_permissions(&d.data, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o500);
+        let next = if replaced {
+            // Another assignment, under another config.
+            json!({"unifi": {"controller": {"generation": "g1"}}, "edge": {"id": "e-01", "name": "renamed"},
+                "assignment": lease(&"a".repeat(64))})
+        } else {
+            json!({"unifi": {"controller": {"generation": "g1"}}})
+        };
+        let m = core.set_config(&doc(next));
+        core.changed(&m);
+        let gone = wait_until(T, || edge.assignment.held().is_none() && !stored.exists()).await;
+        mode(0o700);
+        assert!(gone, "replaced {replaced}: it stops, and its stored copy goes");
+        r.shutdown().await;
+        let st: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(d.data.join("state.json")).unwrap()).unwrap();
+        assert!(
+            !st["unifi_assignment"].is_null(),
+            "replaced {replaced}: the save failed: {st}"
+        );
+        drop(core);
+        let r = start(&d, tuning(&d)).await;
+        assert!(r.edge.assignment.held().is_none(), "replaced {replaced}");
+        r.shutdown().await;
+    }
+}
+
 /// A release-only reply supersedes the last manifest: the controller grant it carried goes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_release_only_reply_withdraws_the_grant() {
@@ -2047,6 +2407,8 @@ mod nat_rules {
             site: Some("default".to_owned()),
             generation: "g1".into(),
             now: 1_800_000_000,
+            boot: 1_000,
+            absent: BTreeMap::new(),
         }
     }
 
@@ -2118,6 +2480,265 @@ mod nat_rules {
         assert!(wait_until(T, || state().is_some_and(|v| v.state == RuleState::Owned)).await);
         assert_eq!(state().unwrap().marker, rec.marker);
         assert_eq!(count(&f, Method::POST), 1);
+        r.shutdown().await;
+    }
+
+    /// A redirect changed in UniFi is put back after any complete read, a hinted one too, not
+    /// only at the next periodic pass.
+    #[tokio::test]
+    async fn a_hinted_read_checks_the_redirects() {
+        let core = MockCore::start().await;
+        let d = dirs();
+        let f = with_nat(vec![]).await;
+        let (r, env) = integrated(&core, &d, &f, tuning(&d)).await;
+        let mut intent = managed("k4", "192.0.2.1:5353");
+        intent.generation = "gen1".into();
+        let serve = |known: &[NatRule]| {
+            let m = core.set_config(&doc(json!({
+                "secrets": {"id": env},
+                "unifi": {"controller": f.config()},
+                "controller_authority": grant("gen1"),
+                "controller_nat": [intent],
+                "controller_nat_rules": known,
+            })));
+            core.changed(&m);
+        };
+        serve(&[]);
+        let state = || {
+            r.edge
+                .state
+                .get()
+                .applied
+                .controller_nat_rules
+                .values()
+                .next()
+                .cloned()
+        };
+        assert!(wait_until(T, || state().is_some_and(|v| v.state == RuleState::Creating)).await);
+        serve(std::slice::from_ref(&state().unwrap()));
+        let verified = || {
+            r.edge
+                .state
+                .get()
+                .applied
+                .controller_nat
+                .get("k4")
+                .is_some_and(|x| x.state == NatState::Verified)
+        };
+        assert!(wait_until(T, verified).await);
+        // An administrator sends the redirect elsewhere; a webhook asks for a read.
+        f.with(|s| s.sites[0].nat.as_mut().unwrap()[0]["port"] = json!("53"));
+        let puts = count(&f, Method::PUT);
+        r.edge.controller.hint();
+        assert!(
+            wait_until(T, || count(&f, Method::PUT) > puts
+                && rules(&f)[0]["port"] == "5353")
+            .await,
+            "{:?}",
+            rules(&f)
+        );
+        r.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn nat_transitions_wake_heartbeat_immediately() {
+        let core = MockCore::start().await;
+        let d = dirs();
+        let f = with_nat(vec![]).await;
+        f.with(|s| s.sites[0].enable_zone_firewall());
+        let mut t = tuning(&d);
+        // Long periodic interval so only explicit `heartbeat_now` wakeups arrive during the test.
+        t.session.heartbeat = Duration::from_secs(600);
+        let (r, env) = integrated(&core, &d, &f, t).await;
+        let mut intent = managed("k4", "192.0.2.1:5353");
+        intent.generation = "gen1".into();
+        let serve = |known: &[NatRule]| {
+            let m = core.set_config(&doc(json!({
+                "secrets": {"id": env},
+                "unifi": {"controller": f.config()},
+                "controller_authority": grant("gen1"),
+                "controller_nat": [intent],
+                "controller_nat_rules": known,
+            })));
+            core.changed(&m);
+        };
+        let before_reserve = core.with(|s| s.heartbeats.len());
+        serve(&[]);
+        assert!(
+            wait_until(T, || {
+                core.with(|s| {
+                    s.heartbeats.iter().skip(before_reserve).any(|h| {
+                        h.applied
+                            .controller_nat
+                            .get("k4")
+                            .is_some_and(|res| res.state == NatState::Missing)
+                            && h.applied
+                                .controller_nat_rules
+                                .values()
+                                .any(|rule| rule.state == RuleState::Creating)
+                    })
+                })
+            })
+            .await,
+            "reservation transition must wake heartbeat immediately"
+        );
+        let rec = core
+            .with(|s| {
+                s.heartbeats.iter().rev().find_map(|h| {
+                    h.applied
+                        .controller_nat_rules
+                        .values()
+                        .find(|rule| rule.state == RuleState::Creating)
+                        .cloned()
+                })
+            })
+            .unwrap();
+        let before_verify = core.with(|s| s.heartbeats.len());
+        serve(std::slice::from_ref(&rec));
+        assert!(
+            wait_until(T, || {
+                core.with(|s| {
+                    s.heartbeats.len() > before_verify
+                        && s.heartbeats.last().is_some_and(|h| {
+                            h.applied
+                                .controller_nat
+                                .get("k4")
+                                .is_some_and(|res| res.state == NatState::Verified)
+                                && h.applied
+                                    .controller_nat_rules
+                                    .get(&rec.marker)
+                                    .is_some_and(|rule| rule.state == RuleState::Owned)
+                                && !h.conditions.iter().any(|c| c.kind == "unifi_nat")
+                        })
+                })
+            })
+            .await,
+            "verification and condition clearance must wake heartbeat immediately"
+        );
+        r.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn controller_write_wakes_heartbeat_immediately() {
+        let core = MockCore::start().await;
+        let d = dirs();
+        let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
+        let mut t = tuning(&d);
+        // Long periodic interval so only explicit `heartbeat_now` wakeups arrive during the test.
+        t.session.heartbeat = Duration::from_secs(600);
+        let (r, env) = integrated(&core, &d, &f, t).await;
+        let before = core.with(|s| s.heartbeats.len());
+        let w_ok = json!({
+            "id": "w-fast-1",
+            "generation": "gen1",
+            "site": "s1",
+            "op": {"rename_client": {"mac": "aa:bb:cc:00:00:01", "name": "renamed-fast"}}
+        });
+        let w_bad = json!({
+            "id": "w-fast-bad",
+            "generation": "gen1",
+            "site": "s1",
+            "op": {"rename_client": {"mac": "not-a-mac", "name": "bad"}}
+        });
+        let m = core.set_config(&doc(json!({
+            "secrets": {"id": env},
+            "unifi": {"controller": f.config()},
+            "controller_authority": grant("gen1"),
+            "controller_writes": [w_ok, w_bad],
+        })));
+        core.changed(&m);
+        assert!(
+            wait_until(T, || {
+                core.with(|s| {
+                    s.heartbeats.iter().skip(before).any(|h| {
+                        h.applied
+                            .controller_writes
+                            .get("w-fast-1")
+                            .is_some_and(|res| res.state == WriteState::Verified)
+                            && h.applied
+                                .controller_writes
+                                .get("w-fast-bad")
+                                .is_some_and(|res| res.state == WriteState::Failed)
+                    })
+                })
+            })
+            .await,
+            "completed and locally rejected controller writes must wake heartbeat immediately"
+        );
+        r.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn controller_write_batch_coalesces_heartbeat_wakeup() {
+        let core = MockCore::start().await;
+        let d = dirs();
+        let mut s = site("s1", "default", "admin");
+        for i in 1..=4 {
+            s.users.push(json!({
+                "_id": format!("ub{i}"),
+                "mac": format!("02:00:00:00:00:0{i}"),
+                "name": format!("initial-{i}"),
+                "network_members_group_ids": [],
+            }));
+        }
+        let f = Fixture::start(vec![s], Duration::ZERO).await;
+        let mut t = tuning(&d);
+        // Long periodic interval so only explicit `heartbeat_now` wakeups arrive during the test.
+        t.session.heartbeat = Duration::from_secs(600);
+        let (r, env) = integrated(&core, &d, &f, t).await;
+        let before = core.with(|s| s.heartbeats.len());
+        let writes: Vec<Value> = (1..=4)
+            .map(|i| {
+                json!({
+                    "id": format!("w-batch-{i}"),
+                    "generation": "gen1",
+                    "site": "s1",
+                    "op": {"rename_client": {"mac": format!("02:00:00:00:00:0{i}"), "name": format!("dev-{i}")}}
+                })
+            })
+            .collect();
+        let m = core.set_config(&doc(json!({
+            "secrets": {"id": env},
+            "unifi": {"controller": f.config()},
+            "controller_authority": grant("gen1"),
+            "controller_writes": writes,
+        })));
+        core.changed(&m);
+        assert!(
+            wait_until(T, || {
+                core.with(|s| {
+                    s.heartbeats.iter().skip(before).any(|h| {
+                        (1..=4).all(|i| {
+                            h.applied
+                                .controller_writes
+                                .get(&format!("w-batch-{i}"))
+                                .is_some_and(|res| res.state == WriteState::Verified)
+                        })
+                    })
+                })
+            })
+            .await,
+            "all four writes in a batch must be reported promptly"
+        );
+        // The very first heartbeat carrying any write result from this batch must carry all four,
+        // confirming writes() coalesced the four saves into one heartbeat wake.
+        let first_with_writes = core.with(|s| {
+            s.heartbeats
+                .iter()
+                .skip(before)
+                .find(|h| (1..=4).any(|i| h.applied.controller_writes.contains_key(&format!("w-batch-{i}"))))
+                .cloned()
+        });
+        let first = first_with_writes.expect("heartbeat with batch write results");
+        for i in 1..=4 {
+            let id = format!("w-batch-{i}");
+            assert_eq!(
+                first.applied.controller_writes.get(&id).map(|res| res.state),
+                Some(WriteState::Verified),
+                "first write heartbeat must already carry {id}, got {:?}",
+                first.applied.controller_writes.keys().collect::<Vec<_>>()
+            );
+        }
         r.shutdown().await;
     }
 
@@ -2338,7 +2959,7 @@ mod nat_rules {
     #[tokio::test]
     async fn an_interrupted_create_is_found_by_its_marker_never_by_name() {
         let lookalike = json!({
-            "_id": "lookalike", "type": "DNAT", "enabled": false, "description": "Picket DNS redirect [0000]",
+            "_id": "lookalike", "type": "DNAT", "enabled": false, "description": "PicketEdge:DNS[0000]",
             "in_interface": "s1n2", "ip_version": "IPV4", "protocol": "tcp_udp", "ip_address": "192.168.20.1",
             "port": "53", "destination_filter": {"port": "53"}
         });
@@ -2622,6 +3243,107 @@ mod nat_rules {
         assert_eq!(rules(&f).len(), 1);
     }
 
+    /// A duplicate goes only while the rule kept for its redirect is still listed as wanted: one an
+    /// administrator changes during the pass (here, during the removal of another duplicate)
+    /// leaves the rest, and the pass is retried.
+    #[tokio::test]
+    async fn a_duplicate_stays_while_the_kept_rule_changes() {
+        let f = with_nat(vec![]).await;
+        let c = client(&f.config());
+        let mut sim = Sim::default();
+        let x = ctx();
+        let i = managed("k", "192.168.20.1:53");
+        sim.pass(&c, &x, std::slice::from_ref(&i)).await;
+        let first = sim.core.values().next().unwrap().clone();
+        let kept = first.rule_id.clone().unwrap();
+        // Two more rules Picket made for the same key, turned off: never the one kept.
+        for (marker, id) in [
+            ("0000000000000001", "000000000000000000000001"),
+            ("0000000000000002", "000000000000000000000002"),
+        ] {
+            f.with(|s| {
+                let nat = s.sites[0].nat.as_mut().unwrap();
+                let mut r = nat[0].clone();
+                r["_id"] = id.into();
+                r["enabled"] = false.into();
+                r["rule_index"] = (nat.len() + 10).into();
+                r["description"] = r["description"]
+                    .as_str()
+                    .unwrap()
+                    .replace(&first.marker, marker)
+                    .into();
+                nat.push(r);
+            });
+            sim.core.insert(
+                marker.into(),
+                NatRule {
+                    marker: marker.into(),
+                    rule_id: Some(id.into()),
+                    ..first.clone()
+                },
+            );
+        }
+        // The first removal lands with an administrator's edit of the kept rule.
+        f.with(|s| s.strip_on_nat = Some((Method::DELETE, kept.clone())));
+        let out = sim.pass(&c, &x, std::slice::from_ref(&i)).await;
+        assert_eq!(count(&f, Method::DELETE), 1, "{:?}", f.writes_seen());
+        let left: Vec<_> = rules(&f).iter().map(|r| r["_id"].clone()).collect();
+        assert_eq!(left, [json!(kept), json!("000000000000000000000002")]);
+        assert!(out.retry);
+    }
+
+    /// A create whose answer was lost, for a redirect turned off before its rule shows: it stays
+    /// `creating` for a while, so a rule the controller makes late is found and removed. Only one
+    /// absent for [`nat::LOST_CREATE_S`] counts as gone.
+    #[tokio::test]
+    async fn a_lost_create_is_awaited_before_it_counts_as_gone() {
+        let f = with_nat(vec![]).await;
+        let c = client(&f.config());
+        let mut sim = Sim::default();
+        let mut x = ctx();
+        let i = managed("k", "192.168.20.1:53");
+        f.with(|s| s.refuse_nat_create = true);
+        let out = sim.pass(&c, &x, std::slice::from_ref(&i)).await;
+        assert_eq!(out.results["k"].state, NatState::Failed);
+        let marker = sim.core.keys().next().unwrap().clone();
+        assert!(rules(&f).is_empty());
+        // Turned off: the controller makes the create later.
+        x.absent = out.absent;
+        let out = sim.pass(&c, &x, &[]).await;
+        assert_eq!(out.rules[&marker].state, RuleState::Creating);
+        assert!(out.retry);
+        x.absent = out.absent;
+        let almost = nat::Context {
+            boot: x.boot + nat::LOST_CREATE_S - 1,
+            ..x.clone()
+        };
+        let out = sim.pass(&c, &almost, &[]).await;
+        assert_eq!(out.rules[&marker].state, RuleState::Creating);
+        x.absent = out.absent;
+        let mut late = nat::desired_body(&i, "192.168.20.1:53".parse().unwrap(), &marker);
+        late["_id"] = "000000000000000000000009".into();
+        f.with(|s| s.sites[0].nat.as_mut().unwrap().push(late));
+        let out = sim.pass(&c, &x, &[]).await;
+        assert_eq!(out.rules[&marker].state, RuleState::Removed);
+        assert_eq!(count(&f, Method::DELETE), 1);
+        assert!(rules(&f).is_empty());
+
+        // One that never shows is gone once it has been absent long enough.
+        let mut sim = Sim::default();
+        let mut x = ctx();
+        f.with(|s| s.refuse_nat_create = true);
+        let out = sim.pass(&c, &x, std::slice::from_ref(&i)).await;
+        let marker = sim.core.keys().next().unwrap().clone();
+        x.absent = out.absent;
+        let out = sim.pass(&c, &x, &[]).await;
+        assert_eq!(out.rules[&marker].state, RuleState::Creating);
+        x.absent = out.absent;
+        x.boot += nat::LOST_CREATE_S;
+        let out = sim.pass(&c, &x, &[]).await;
+        assert_eq!(out.rules[&marker].state, RuleState::Removed);
+        assert!(sim.core.is_empty());
+    }
+
     /// A pass that can't read the site's NAT rules, or has no complete read of the site yet,
     /// leaves every rule as it was: unknown, never removed.
     #[tokio::test]
@@ -2854,5 +3576,1177 @@ mod nat_rules {
         assert!(out.rules.values().all(|r| r.state == RuleState::Owned));
         assert_eq!(count(&f, Method::DELETE), 0);
         assert_eq!(rules(&f).len(), 1);
+    }
+
+    /// Pass 2 raises `unifi_nat:untracked` for untracked `PicketEdge:` NAT rules even when no NAT
+    /// intents are active (without auto-deleting them or flagging `PicketGuard:` rules), and live
+    /// NAT passes persist tracked NAT IDs to `unifi-state.json` without wiping them on transient
+    /// controller errors.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn unifi_state_ledger_and_untracked_nat_alert() {
+        use picket_unifi::ledger::{ManagedOwner, ResourceKind, StateLedger};
+
+        let orphan = json!({
+            "_id": "orphan_edge_nat",
+            "type": "DNAT",
+            "enabled": true,
+            "description": "PicketEdge:DNS[fedcba9876543210]",
+            "in_interface": "s1n1",
+            "ip_version": "IPV4",
+            "protocol": "tcp_udp",
+            "ip_address": "192.168.1.53",
+            "port": "53",
+            "destination_filter": {"port": "53"},
+            "source_filter": {"filter_type": "NONE"}
+        });
+        let guard_rule = json!({
+            "_id": "guard_nat_rule",
+            "type": "DNAT",
+            "enabled": true,
+            "description": "PicketGuard:Block GW",
+            "in_interface": "s1n1",
+            "ip_version": "IPV4",
+            "protocol": "tcp_udp",
+            "ip_address": "192.168.1.1",
+            "port": "443",
+            "destination_filter": {"port": "443"},
+            "source_filter": {"filter_type": "NONE"}
+        });
+
+        let core = MockCore::start().await;
+        let d = dirs();
+        let f = with_nat(vec![orphan.clone(), guard_rule.clone()]).await;
+        let (r, env) = integrated(&core, &d, &f, tuning(&d)).await;
+
+        // Even with 0 active NAT intents, Pass 2 raises `unifi_nat:untracked` for the orphan
+        // `PicketEdge:` rule only, without touching the controller.
+        assert!(
+            wait_until(T, || {
+                r.edge
+                    .conditions
+                    .snapshot()
+                    .iter()
+                    .any(|c| c.kind == "unifi_nat" && c.key.as_deref() == Some("untracked"))
+            })
+            .await,
+            "expected unifi_nat:untracked condition: {:?}",
+            r.edge.conditions.snapshot()
+        );
+        let cond = r
+            .edge
+            .conditions
+            .snapshot()
+            .into_iter()
+            .find(|c| c.kind == "unifi_nat" && c.key.as_deref() == Some("untracked"))
+            .unwrap();
+        let detail = cond.detail.as_ref().unwrap();
+        assert_eq!(detail["count"], 1, "{detail}");
+        assert_eq!(detail["resources"][0]["unifi_id"], "orphan_edge_nat");
+        assert_eq!(detail["resources"][0]["kind"], "nat_rule");
+        assert_eq!(count(&f, Method::DELETE), 0, "Pass 2 must be alert-only");
+        assert!(rules(&f).iter().any(|x| x["_id"] == "orphan_edge_nat"));
+
+        // Configure a managed NAT intent on s1n2 -> edge creates its own rule and persists it to
+        // `unifi-state.json`.
+        let mut i = managed("k4", "192.0.2.1:5353");
+        i.generation = "gen1".into();
+        let serve = |known: &[NatRule]| {
+            let m = core.set_config(&doc(json!({
+                "secrets": {"id": env},
+                "unifi": {"controller": f.config()},
+                "controller_authority": grant("gen1"),
+                "controller_nat": [i],
+                "controller_nat_rules": known,
+            })));
+            core.changed(&m);
+        };
+        serve(&[]);
+        assert!(
+            wait_until(T, || {
+                r.edge
+                    .state
+                    .get()
+                    .applied
+                    .controller_nat_rules
+                    .values()
+                    .any(|v| v.state == RuleState::Creating)
+            })
+            .await
+        );
+        let rec = r
+            .edge
+            .state
+            .get()
+            .applied
+            .controller_nat_rules
+            .values()
+            .next()
+            .cloned()
+            .unwrap();
+        serve(std::slice::from_ref(&rec));
+        assert!(
+            wait_until(T, || {
+                r.edge
+                    .state
+                    .get()
+                    .applied
+                    .controller_nat_rules
+                    .values()
+                    .any(|v| v.state == RuleState::Owned)
+            })
+            .await
+        );
+        let owned = r
+            .edge
+            .state
+            .get()
+            .applied
+            .controller_nat_rules
+            .values()
+            .find(|v| v.state == RuleState::Owned)
+            .cloned()
+            .unwrap();
+        let state_path = d.data.join("unifi-state.json");
+        assert!(
+            wait_until(T, || {
+                StateLedger::load(&state_path, ManagedOwner::Edge).is_ok_and(|l| l.resources.len() == 1)
+            })
+            .await
+        );
+        let ledger = StateLedger::load(&state_path, ManagedOwner::Edge).unwrap();
+        assert_eq!(ledger.owner, ManagedOwner::Edge);
+        assert_eq!(ledger.site.as_deref(), Some("default"));
+        assert_eq!(ledger.controller_generation.as_deref(), Some("gen1"));
+        assert_eq!(ledger.resources.len(), 1);
+        assert_eq!(ledger.resources[0].kind, ResourceKind::NatRule);
+        assert_eq!(ledger.resources[0].unifi_id, owned.rule_id.clone().unwrap());
+        assert_eq!(ledger.resources[0].marker.as_deref(), Some(owned.marker.as_str()));
+        assert!(
+            ledger.resources[0]
+                .name
+                .as_deref()
+                .is_some_and(|n| n.starts_with("PicketEdge:DNS[")),
+            "{:?}",
+            ledger.resources[0]
+        );
+
+        // A transient controller 500 on /nat must never wipe unifi-state.json.
+        f.with(|s| s.fail.insert("default/nat".into(), 500));
+        let remove = NatRule {
+            remove: true,
+            ..owned.clone()
+        };
+        let m = core.set_config(&doc(json!({
+            "secrets": {"id": env},
+            "unifi": {"controller": f.config()},
+            "controller_authority": grant("gen1"),
+            "controller_nat": [],
+            "controller_nat_rules": [remove],
+        })));
+        core.changed(&m);
+        assert!(
+            wait_until(T, || {
+                r.edge
+                    .state
+                    .get()
+                    .applied
+                    .controller_nat_rules
+                    .values()
+                    .any(|v| v.state == RuleState::Unknown)
+            })
+            .await
+        );
+        let kept = StateLedger::load(&state_path, ManagedOwner::Edge).unwrap();
+        assert_eq!(
+            kept.resources.len(),
+            1,
+            "transient controller failure must not wipe unifi-state.json"
+        );
+        assert_eq!(kept.resources[0].unifi_id, owned.rule_id.unwrap());
+
+        r.shutdown().await;
+    }
+
+    /// During an unconfirmed update trial, `picket-edge` must neither apply controller writes nor
+    /// delete/reconcile NAT rules or sweep `unifi-state.json`; once confirmed, deferred writes and
+    /// NAT cleanup proceed immediately.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn trial_mode_defers_unifi_writes_and_ledger_updates_until_confirmed() {
+        use picket_edge::controller::ControllerRequests;
+        use picket_edge_update::release::{HANDOFF, Handoff};
+        use picket_edge_update::snapshot::NAME as SNAPSHOT_NAME;
+        use picket_edge_update::update::READY_FILE;
+        use picket_unifi::ledger::{ManagedOwner, StateLedger};
+
+        let core = MockCore::start().await;
+        let d = dirs();
+        let f = with_nat(vec![]).await;
+        let (r1, env) = integrated(&core, &d, &f, tuning(&d)).await;
+
+        // First boot (confirmed): create one owned NAT rule and persist unifi-state.json.
+        let mut i = managed("k4", "192.0.2.1:5353");
+        i.generation = "gen1".into();
+        let serve = |known: &[NatRule]| {
+            let m = core.set_config(&doc(json!({
+                "secrets": {"id": env},
+                "unifi": {"controller": f.config()},
+                "controller_authority": grant("gen1"),
+                "controller_nat": [i],
+                "controller_nat_rules": known,
+            })));
+            core.changed(&m);
+        };
+        serve(&[]);
+        assert!(
+            wait_until(T, || {
+                r1.edge
+                    .state
+                    .get()
+                    .applied
+                    .controller_nat_rules
+                    .values()
+                    .any(|v| v.state == RuleState::Creating)
+            })
+            .await
+        );
+        let rec = r1
+            .edge
+            .state
+            .get()
+            .applied
+            .controller_nat_rules
+            .values()
+            .next()
+            .cloned()
+            .unwrap();
+        serve(std::slice::from_ref(&rec));
+        assert!(
+            wait_until(T, || {
+                r1.edge
+                    .state
+                    .get()
+                    .applied
+                    .controller_nat_rules
+                    .values()
+                    .any(|v| v.state == RuleState::Owned)
+            })
+            .await
+        );
+        let owned = r1
+            .edge
+            .state
+            .get()
+            .applied
+            .controller_nat_rules
+            .values()
+            .find(|v| v.state == RuleState::Owned)
+            .cloned()
+            .unwrap();
+        let state_path = d.data.join("unifi-state.json");
+        assert!(
+            wait_until(T, || {
+                StateLedger::load(&state_path, ManagedOwner::Edge).is_ok_and(|l| l.resources.len() == 1)
+            })
+            .await
+        );
+        let active_cfg_hash = r1.edge.active().config_hash.clone().unwrap();
+        assert!(
+            wait_until(T, || {
+                r1.edge
+                    .state
+                    .get()
+                    .configs
+                    .iter()
+                    .any(|c| c.hash == active_cfg_hash)
+            })
+            .await
+        );
+        r1.shutdown().await;
+
+        // Prepare an unconfirmed trial restart against the same data dir.
+        let run_id = "1111222233334444";
+        std::fs::create_dir_all(d.data.join(SNAPSHOT_NAME)).unwrap();
+        let current_link = d.data.join("current");
+        if std::fs::symlink_metadata(&current_link).is_err() {
+            std::os::unix::fs::symlink(picket_api::release_version(), &current_link).unwrap();
+        }
+        let policy_bytes = serde_json::to_vec(&(
+            &active_cfg_hash,
+            BTreeMap::<&str, (&str, bool)>::new(),
+            BTreeMap::<&str, &str>::new(),
+        ))
+        .unwrap();
+        let handoff = Handoff {
+            version: picket_api::release_version().to_owned(),
+            result_id: run_id.into(),
+            policy: *blake3::hash(&policy_bytes).as_bytes(),
+            bound_listeners: 1,
+        };
+        std::fs::write(d.data.join(HANDOFF), serde_json::to_vec(&handoff).unwrap()).unwrap();
+
+        // While the candidate restarts in trial mode, Core requests a write and removal of the
+        // existing NAT rule.
+        let remove = NatRule {
+            remove: true,
+            ..owned.clone()
+        };
+        let m = core.set_config(&doc(json!({
+            "secrets": {"id": env},
+            "unifi": {"controller": f.config()},
+            "controller_authority": grant("gen1"),
+            "controller_writes": [{
+                "id": "w-trial-1",
+                "generation": "gen1",
+                "site": "s1",
+                "op": {"rename_client": {"mac": "aa:bb:cc:00:00:01", "name": "After Trial"}}
+            }],
+            "controller_nat": [],
+            "controller_nat_rules": [remove],
+        })));
+        core.changed(&m);
+
+        let writes_before = f.writes_seen().len();
+        let mut t = tuning(&d);
+        let result_path = d.data.join("update-result.json");
+        t.update_result = Some(result_path.clone());
+        let r2 = start(&d, t).await;
+        assert!(r2.edge.state.is_trial(), "edge must start in trial mode");
+        assert!(
+            wait_until(T, || d.data.join(READY_FILE).exists()).await,
+            "trial candidate should pass offline readiness"
+        );
+        // Even if controller requests (a write and a NAT removal) are already queued on the
+        // worker during the trial, `Worker` must defer all UniFi mutations and ledger sweeps
+        // until the trial is confirmed.
+        r2.edge.controller.set_requests(ControllerRequests {
+            writes: vec![ControllerWrite {
+                id: "w-trial-1".into(),
+                generation: "gen1".into(),
+                site: "s1".into(),
+                op: WriteOp::RenameClient {
+                    mac: "aa:bb:cc:00:00:01".into(),
+                    name: "After Trial".into(),
+                },
+            }],
+            refresh: None,
+            authority: Some(picket_api::unifi::ControllerAuthority {
+                generation: "gen1".into(),
+            }),
+            nat: Vec::new(),
+            nat_rules: vec![remove],
+        });
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        assert_eq!(
+            f.writes_seen().len(),
+            writes_before,
+            "no controller mutations may occur during an unconfirmed trial: {:?}",
+            f.writes_seen()
+        );
+        assert_eq!(rules(&f).len(), 1, "existing NAT rule must remain during trial");
+        let during_trial = StateLedger::load(&state_path, ManagedOwner::Edge).unwrap();
+        assert_eq!(
+            during_trial.resources.len(),
+            1,
+            "unifi-state.json must preserve previous-release IDs during trial"
+        );
+
+        // Confirm the trial -> pending write and NAT cleanup proceed immediately.
+        let confirmed = json!({
+            "outcome": "ok",
+            "result_id": run_id,
+            "version": picket_api::release_version(),
+        });
+        std::fs::write(&result_path, confirmed.to_string()).unwrap();
+
+        assert!(
+            wait_until(T, || {
+                !r2.edge.state.is_trial()
+                    && r2
+                        .edge
+                        .state
+                        .get()
+                        .applied
+                        .controller_writes
+                        .get("w-trial-1")
+                        .is_some_and(|w| w.state == WriteState::Verified)
+                    && rules(&f).is_empty()
+            })
+            .await,
+            "deferred writes and NAT cleanup should complete after trial confirmation"
+        );
+        assert!(
+            wait_until(T, || {
+                StateLedger::load(&state_path, ManagedOwner::Edge).is_ok_and(|l| l.resources.is_empty())
+            })
+            .await
+        );
+        r2.shutdown().await;
+    }
+
+    async fn with_zone_firewall() -> Fixture {
+        let mut s = site("s1", "default", "admin");
+        s.nat = Some(vec![]);
+        s.enable_zone_firewall();
+        Fixture::start(vec![s], Duration::ZERO).await
+    }
+
+    fn firewall_policies(f: &Fixture) -> Vec<Value> {
+        f.with(|s| s.sites[0].firewall_policies.clone())
+    }
+
+    /// Connecting a UniFi controller with write authority arms zone-wide DNS/DoT/DoH block
+    /// policies immediately across every non-Gateway/non-External zone even with zero network
+    /// profiles or NAT intents, persists them in `unifi-state.json`, and performs zero writes in
+    /// steady state.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dns_firewall_arms_immediately_on_connect_without_profiles_and_is_idempotent() {
+        use picket_unifi::ledger::{ManagedOwner, ResourceKind, StateLedger};
+
+        let core = MockCore::start().await;
+        let d = dirs();
+        let f = with_zone_firewall().await;
+        let mut t = tuning(&d);
+        t.controller.min_refresh = Duration::from_millis(100);
+        let (r, env) = integrated(&core, &d, &f, t).await;
+
+        let m = core.set_config(&doc(json!({
+            "secrets": {"id": env},
+            "unifi": {"controller": f.config()},
+            "controller_authority": grant("gen1"),
+            "controller_nat": [],
+            "controller_nat_rules": [],
+        })));
+        core.changed(&m);
+
+        let state_path = d.data.join("unifi-state.json");
+        // 4 non-Gateway/non-External zones (Internal, Vpn, Dmz, Hotspot) * 3 policies = 12.
+        assert!(
+            wait_until(T, || {
+                StateLedger::load(&state_path, ManagedOwner::Edge).is_ok_and(|l| {
+                    l.resources
+                        .iter()
+                        .filter(|res| res.kind == ResourceKind::FirewallPolicy)
+                        .count()
+                        == 12
+                })
+            })
+            .await,
+            "policies={:?}, conds={:?}",
+            firewall_policies(&f),
+            r.edge.conditions.snapshot()
+        );
+
+        let policies = firewall_policies(&f);
+        assert_eq!(policies.len(), 12);
+        for p in &policies {
+            let name = p["name"].as_str().unwrap();
+            assert!(name.starts_with("PicketEdge:"), "{name}");
+            assert!(name.chars().count() <= 32, "{name}");
+            assert_eq!(p["enabled"], true);
+            assert_eq!(p["loggingEnabled"], true);
+            assert_eq!(p["action"]["type"], "REJECT");
+            assert_eq!(p["ipProtocolScope"]["ipVersion"], "IPV4_AND_IPV6");
+            assert!(p.get("connectionStateFilter").is_none(), "{p}");
+            assert!(
+                p["description"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("PicketEdge:DNSFW["),
+                "{p}"
+            );
+        }
+        // Gateway rule blocks :53 only (never :853 or :9853).
+        let gw_internal = policies
+            .iter()
+            .find(|p| p["name"] == "PicketEdge:DNS-GW:Internal")
+            .unwrap();
+        assert_eq!(gw_internal["destination"]["zoneId"], "zone-gateway");
+        assert_eq!(
+            gw_internal["destination"]["trafficFilter"]["portFilter"]["items"],
+            json!([{"type": "PORT_NUMBER", "value": 53}])
+        );
+        // External port rule blocks :53 and :853 TCP/UDP.
+        let ext_vpn = policies
+            .iter()
+            .find(|p| p["name"] == "PicketEdge:DNS-Ext:Vpn")
+            .unwrap();
+        assert_eq!(ext_vpn["destination"]["zoneId"], "zone-external");
+        assert_eq!(
+            ext_vpn["destination"]["trafficFilter"]["portFilter"]["items"],
+            json!([
+                {"type": "PORT_NUMBER", "value": 53},
+                {"type": "PORT_NUMBER", "value": 853}
+            ])
+        );
+        // External DPI rule blocks DoH + DoT apps with all protocols / all states.
+        let app_internal = policies
+            .iter()
+            .find(|p| p["name"] == "PicketEdge:DNS-App:Internal")
+            .unwrap();
+        assert_eq!(app_internal["destination"]["zoneId"], "zone-external");
+        assert!(app_internal["ipProtocolScope"].get("protocolFilter").is_none());
+        assert_eq!(
+            app_internal["destination"]["trafficFilter"]["applicationFilter"]["applicationIds"],
+            json!([1_310_917, 1_310_919])
+        );
+        assert!(
+            !r.edge.conditions.snapshot().iter().any(|c| c.kind == "unifi_nat"),
+            "{:?}",
+            r.edge.conditions.snapshot()
+        );
+
+        // Force an actual second periodic firewall reconciliation pass (via short refresh_s /
+        // min_refresh) and verify steady state performs zero controller writes and zero ledger
+        // rewrites (identical bytes and mtime).
+        let writes_after_initial = f.writes_seen().len();
+        let reads_before = f.reads_of("/firewall/policies");
+        let ledger_before = std::fs::read(&state_path).unwrap();
+        let mtime_before = std::fs::metadata(&state_path).unwrap().modified().unwrap();
+        let mut fast_cfg = f.config();
+        fast_cfg.refresh_s = 0;
+        let m2 = core.set_config(&doc(json!({
+            "secrets": {"id": env},
+            "unifi": {"controller": fast_cfg},
+            "controller_authority": grant("gen1"),
+            "controller_nat": [],
+            "controller_nat_rules": [],
+        })));
+        core.changed(&m2);
+        assert!(
+            wait_until(T, || f.reads_of("/firewall/policies") > reads_before).await,
+            "expected a second steady-state firewall policy read"
+        );
+        // Wait for one more periodic tick so any stray write/save would land.
+        let reads_second = f.reads_of("/firewall/policies");
+        assert!(
+            wait_until(T, || f.reads_of("/firewall/policies") > reads_second).await,
+            "expected periodic steady-state firewall reconciliation"
+        );
+        assert_eq!(
+            f.writes_seen().len(),
+            writes_after_initial,
+            "steady state must make zero controller writes: {:?}",
+            f.writes_seen()
+        );
+        assert_eq!(std::fs::read(&state_path).unwrap(), ledger_before);
+        assert_eq!(
+            std::fs::metadata(&state_path).unwrap().modified().unwrap(),
+            mtime_before,
+            "steady-state ledger save must skip disk writes (mtime unchanged)"
+        );
+
+        r.shutdown().await;
+    }
+
+    /// Ordering preserves admin DoH/DoT `ALLOW` policies ahead of Picket's rules while placing
+    /// Picket's rules above any broad `Block All` catch-all; drift is repaired in place via `PUT`,
+    /// admin-edited policies are marked `released: true`, deleted zones are cleaned up, and a lost
+    /// `POST` (502) is adopted on retry without duplicating.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dns_firewall_ordering_drift_release_zone_removal_and_lost_create() {
+        use picket_edge::controller::dns_firewall;
+        use picket_unifi::ledger::{ManagedOwner, ResourceKind, StateLedger};
+
+        let f = with_zone_firewall().await;
+        // Force multi-page pagination and seed an admin DoH/DoT ALLOW + a Block All catch-all.
+        f.with(|st| {
+            st.integration_page_cap = Some(2);
+            let s = &mut st.sites[0];
+            s.firewall_zones.as_mut().unwrap().push(json!({
+                "id": "zone-iot",
+                "name": "IoT",
+                "networkIds": [],
+                "metadata": {"origin": "USER_DEFINED"}
+            }));
+            s.firewall_policies.push(json!({
+                "id": "admin-allow-doh",
+                "enabled": true,
+                "name": "Allow Test Resolver",
+                "description": "",
+                "index": 10_000,
+                "action": {"type": "ALLOW", "allowReturnTraffic": false},
+                "source": {"zoneId": "zone-internal"},
+                "destination": {
+                    "zoneId": "zone-external",
+                    "trafficFilter": {"type": "IP_ADDRESS", "ipAddressFilter": {"items": [{"type": "IP_ADDRESS", "value": "198.51.100.53"}]}}
+                },
+                "ipProtocolScope": {"ipVersion": "IPV4_AND_IPV6"},
+                "loggingEnabled": false,
+                "metadata": {"origin": "USER_DEFINED"}
+            }));
+            s.firewall_policies.push(json!({
+                "id": "admin-block-all",
+                "enabled": true,
+                "name": "Block All",
+                "description": "",
+                "index": 10_001,
+                "action": {"type": "REJECT"},
+                "source": {"zoneId": "zone-internal"},
+                "destination": {"zoneId": "zone-external"},
+                "ipProtocolScope": {"ipVersion": "IPV4_AND_IPV6"},
+                "loggingEnabled": true,
+                "metadata": {"origin": "USER_DEFINED"}
+            }));
+            s.firewall_policy_ordering.insert(
+                ("zone-internal".into(), "zone-external".into()),
+                (vec!["admin-allow-doh".into(), "admin-block-all".into()], vec![]),
+            );
+        });
+
+        struct AlwaysGate;
+        #[async_trait::async_trait]
+        impl dns_firewall::Gate for AlwaysGate {
+            async fn may_write(&self) -> Result<(), ControllerError> {
+                Ok(())
+            }
+        }
+
+        let c = client(&f.config());
+        let out1 = dns_firewall::reconcile(&c, "default", &[], &AlwaysGate).await;
+        assert!(out1.read_ok && out1.error.is_none(), "{out1:?}");
+        // 5 target zones (Internal, Vpn, Dmz, Hotspot, IoT) * 3 = 15 managed policies.
+        assert_eq!(out1.tracked.len(), 15);
+        assert!(out1.untracked.is_empty());
+
+        // Verify Internal -> External ordering is: [admin-allow-doh, DNS-Ext, DNS-App, admin-block-all].
+        let ext_id = out1
+            .tracked
+            .iter()
+            .find(|r| r.logical_key == "dns_fw:external_dns:zone-internal")
+            .unwrap()
+            .unifi_id
+            .clone();
+        let app_id = out1
+            .tracked
+            .iter()
+            .find(|r| r.logical_key == "dns_fw:external_dpi_dns:zone-internal")
+            .unwrap()
+            .unifi_id
+            .clone();
+        let (before, after) = f.with(|st| {
+            st.sites[0]
+                .firewall_policy_ordering
+                .get(&("zone-internal".into(), "zone-external".into()))
+                .cloned()
+                .unwrap()
+        });
+        assert_eq!(
+            before,
+            vec![
+                "admin-allow-doh",
+                ext_id.as_str(),
+                app_id.as_str(),
+                "admin-block-all"
+            ]
+        );
+        assert!(after.is_empty());
+
+        // Steady-state second pass: zero writes!
+        let writes_before = f.writes_seen().len();
+        let out2 = dns_firewall::reconcile(&c, "default", &out1.tracked, &AlwaysGate).await;
+        assert!(out2.read_ok && out2.error.is_none());
+        assert_eq!(f.writes_seen().len(), writes_before);
+
+        // Drift on DNS-GW:Internal (loggingEnabled toggled off) + admin takeover on DNS-Ext:Internal
+        // (prefix stripped) + IoT zone deleted.
+        let gw_id = out2
+            .tracked
+            .iter()
+            .find(|r| r.logical_key == "dns_fw:gateway_dns:zone-internal")
+            .unwrap()
+            .unifi_id
+            .clone();
+        f.with(|st| {
+            let s = &mut st.sites[0];
+            for p in &mut s.firewall_policies {
+                if p["id"] == gw_id {
+                    p["loggingEnabled"] = json!(false);
+                }
+                if p["id"] == ext_id {
+                    p["name"] = json!("Admin Managed External DNS");
+                }
+            }
+            s.firewall_zones
+                .as_mut()
+                .unwrap()
+                .retain(|z| z["id"] != "zone-iot");
+        });
+
+        let out3 = dns_firewall::reconcile(&c, "default", &out2.tracked, &AlwaysGate).await;
+        assert!(out3.read_ok && out3.error.is_none(), "{out3:?}");
+        // IoT's 3 policies deleted -> 12 remain (including the 1 released policy).
+        assert_eq!(out3.tracked.len(), 12);
+        assert!(out3.untracked.is_empty(), "{:?}", out3.untracked);
+        // Drift repaired via PUT.
+        let gw_after = firewall_policies(&f)
+            .into_iter()
+            .find(|p| p["id"] == gw_id)
+            .unwrap();
+        assert_eq!(gw_after["loggingEnabled"], true);
+        // Released policy left untouched and not duplicated.
+        let ext_tracked = out3.tracked.iter().find(|r| r.unifi_id == ext_id).unwrap();
+        assert!(ext_tracked.released);
+        let ext_after = firewall_policies(&f)
+            .into_iter()
+            .find(|p| p["id"] == ext_id)
+            .unwrap();
+        assert_eq!(ext_after["name"], "Admin Managed External DNS");
+        assert!(
+            !firewall_policies(&f)
+                .iter()
+                .any(|p| p["name"] == "PicketEdge:DNS-Ext:Internal"),
+            "released slot must not be duplicated while live"
+        );
+
+        // Lost POST reply (502 after store) on a newly added custom zone: next pass adopts by
+        // unique marker without creating a duplicate.
+        f.with(|st| {
+            st.lose_firewall_policy_create = true;
+            st.sites[0].firewall_zones.as_mut().unwrap().push(json!({
+                "id": "zone-guest",
+                "name": "Guest",
+                "networkIds": [],
+                "metadata": {"origin": "USER_DEFINED"}
+            }));
+        });
+        let out4 = dns_firewall::reconcile(&c, "default", &out3.tracked, &AlwaysGate).await;
+        assert!(out4.error.is_some() && out4.retry);
+        let out5 = dns_firewall::reconcile(&c, "default", &out4.tracked, &AlwaysGate).await;
+        assert!(out5.read_ok && out5.error.is_none(), "{out5:?}");
+        assert_eq!(out5.tracked.len(), 15);
+        let guest_gw_count = firewall_policies(&f)
+            .iter()
+            .filter(|p| p["name"] == "PicketEdge:DNS-GW:Guest")
+            .count();
+        assert_eq!(guest_gw_count, 1, "lost create must adopt without duplicating");
+
+        // Verify StateLedger round-trip preserves FirewallPolicy entries cleanly.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("unifi-state.json");
+        let mut ledger = StateLedger::new(ManagedOwner::Edge);
+        ledger.resources = out5.tracked;
+        ledger.save_atomic(&path, 0o640).unwrap();
+        let loaded = StateLedger::load(&path, ManagedOwner::Edge).unwrap();
+        assert_eq!(
+            loaded
+                .resources
+                .iter()
+                .filter(|r| r.kind == ResourceKind::FirewallPolicy)
+                .count(),
+            15
+        );
+    }
+
+    /// DPI disabled, untracked `PicketEdge:` firewall policies, missing Integration API (404), and
+    /// unauthorized write gating all surface accurate conditions without unsafe writes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dns_firewall_conditions_dpi_disabled_untracked_unsupported_and_authority_gate() {
+        let core = MockCore::start().await;
+        let d = dirs();
+        let f = with_zone_firewall().await;
+        f.with(|st| {
+            let s = &mut st.sites[0];
+            // Disable DPI in rest/setting.
+            for setting in &mut s.settings {
+                if setting["key"] == "dpi" {
+                    setting["enabled"] = json!(false);
+                }
+            }
+            // Seed an untracked PicketEdge firewall policy and a PicketGuard firewall policy.
+            s.firewall_policies.push(json!({
+                "id": "fp-orphan-edge",
+                "enabled": true,
+                "name": "PicketEdge:DNS-GW:Orphan",
+                "description": "PicketEdge:DNSFW[gw:zone-orphan]",
+                "action": {"type": "REJECT"},
+                "source": {"zoneId": "zone-internal"},
+                "destination": {"zoneId": "zone-gateway"},
+                "ipProtocolScope": {"ipVersion": "IPV4_AND_IPV6"},
+                "loggingEnabled": true,
+                "metadata": {"origin": "USER_DEFINED"}
+            }));
+            s.firewall_policies.push(json!({
+                "id": "fp-guard",
+                "enabled": true,
+                "name": "PicketGuard:Block GW",
+                "description": "guard",
+                "action": {"type": "BLOCK"},
+                "source": {"zoneId": "zone-internal"},
+                "destination": {"zoneId": "zone-external"},
+                "ipProtocolScope": {"ipVersion": "IPV4_AND_IPV6"},
+                "loggingEnabled": true,
+                "metadata": {"origin": "USER_DEFINED"}
+            }));
+        });
+
+        // Connect the controller WITHOUT `controller_authority` first so we verify an
+        // unauthorized edge completes inventory reads without mutating firewall policies.
+        write_edge_json(&d.config, Some(&core), json!({}));
+        core.set_config(&doc(json!({})));
+        let r = start(&d, tuning(&d)).await;
+        assert!(wait_until(T, || core.edge_secrets_key().is_some()).await);
+        let env = core.seal_secrets(&core.edge_secrets_key().unwrap(), &[("unifi_key", "r1", KEY)]);
+        let m_no_auth = core.set_config(&doc(json!({
+            "secrets": {"id": env},
+            "unifi": {"controller": f.config()},
+            "controller_nat": [],
+            "controller_nat_rules": [],
+        })));
+        core.changed(&m_no_auth);
+        assert!(wait_until(T, || core.with(|s| s.inventories.iter().any(|i| i.complete))).await);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            f.writes_seen().is_empty(),
+            "unauthorized edge must not write firewall policies: {:?}",
+            f.writes_seen()
+        );
+
+        // Grant controller_authority -> policies arm, DPI-disabled and untracked conditions fire.
+        let m = core.set_config(&doc(json!({
+            "secrets": {"id": env},
+            "unifi": {"controller": f.config()},
+            "controller_authority": grant("gen1"),
+            "controller_nat": [],
+            "controller_nat_rules": [],
+        })));
+        core.changed(&m);
+
+        assert!(
+            wait_until(T, || {
+                let snap = r.edge.conditions.snapshot();
+                snap.iter()
+                    .any(|c| c.kind == "unifi_nat" && c.key.as_deref() == Some("dns_firewall_dpi_disabled"))
+                    && snap
+                        .iter()
+                        .any(|c| c.kind == "unifi_nat" && c.key.as_deref() == Some("dns_firewall_untracked"))
+            })
+            .await,
+            "{:?}",
+            r.edge.conditions.snapshot()
+        );
+        let untracked = r
+            .edge
+            .conditions
+            .snapshot()
+            .into_iter()
+            .find(|c| c.kind == "unifi_nat" && c.key.as_deref() == Some("dns_firewall_untracked"))
+            .unwrap();
+        assert_eq!(untracked.detail.as_ref().unwrap()["count"], 1);
+        assert_eq!(
+            untracked.detail.as_ref().unwrap()["resources"][0]["unifi_id"],
+            "fp-orphan-edge"
+        );
+        // Orphan policy must not be auto-deleted; all zones' ExternalDns policies are armed so
+        // `unifi_dot_managed` is active on the firewall client.
+        assert!(firewall_policies(&f).iter().any(|p| p["id"] == "fp-orphan-edge"));
+        assert!(
+            r.edge.fw.unifi_dot_managed(),
+            "unifi_dot_managed must be true while all zones' ExternalDns policies are armed"
+        );
+
+        // Revoking controller_authority clears the edge's DNS firewall conditions and reverts
+        // `unifi_dot_managed` to false (fail-closed IPv6 :853).
+        let m_revoke = core.set_config(&doc(json!({
+            "secrets": {"id": env},
+            "unifi": {"controller": f.config()},
+            "controller_nat": [],
+            "controller_nat_rules": [],
+        })));
+        core.changed(&m_revoke);
+        assert!(
+            wait_until(T, || {
+                !r.edge.fw.unifi_dot_managed()
+                    && !r.edge.conditions.snapshot().iter().any(|c| {
+                        c.kind == "unifi_nat"
+                            && c.key.as_deref().is_some_and(|k| k.starts_with("dns_firewall_"))
+                    })
+            })
+            .await,
+            "{:?}",
+            r.edge.conditions.snapshot()
+        );
+        r.shutdown().await;
+
+        // Controller without Integration API v1 (404) raises `dns_firewall_unsupported` and keeps
+        // `unifi_dot_managed` false (fail-closed IPv6 :853).
+        let core2 = MockCore::start().await;
+        let d2 = dirs();
+        let f2 = with_nat(vec![]).await;
+        let (r2, env2) = integrated(&core2, &d2, &f2, tuning(&d2)).await;
+        let m2 = core2.set_config(&doc(json!({
+            "secrets": {"id": env2},
+            "unifi": {"controller": f2.config()},
+            "controller_authority": grant("gen1"),
+            "controller_nat": [],
+            "controller_nat_rules": [],
+        })));
+        core2.changed(&m2);
+        assert!(
+            wait_until(T, || {
+                r2.edge
+                    .conditions
+                    .snapshot()
+                    .iter()
+                    .any(|c| c.kind == "unifi_nat" && c.key.as_deref() == Some("dns_firewall_unsupported"))
+            })
+            .await,
+            "{:?}",
+            r2.edge.conditions.snapshot()
+        );
+        assert!(
+            !r2.edge.fw.unifi_dot_managed(),
+            "unsupported controller must keep unifi_dot_managed false"
+        );
+        r2.shutdown().await;
+    }
+
+    /// DPI catalogue failures (5xx, 404, or partial app matches) never block deterministic Rules A
+    /// and B and never delete or weaken existing Rule C policies; a per-zone 400 failure isolates
+    /// that zone without blocking remaining zones or ordering; controller replacement preserves
+    /// previous controller ledger entries; and an unconfirmed update trial defers firewall writes
+    /// until confirmed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dns_firewall_dpi_faults_zone_isolation_controller_switch_and_trial_mode() {
+        use picket_edge::controller::dns_firewall;
+        use picket_edge_update::release::{HANDOFF, Handoff};
+        use picket_edge_update::snapshot::NAME as SNAPSHOT_NAME;
+        use picket_edge_update::update::READY_FILE;
+        use picket_unifi::ledger::{ManagedOwner, ResourceKind, StateLedger, TrackedResource};
+
+        struct AlwaysGate;
+        #[async_trait::async_trait]
+        impl dns_firewall::Gate for AlwaysGate {
+            async fn may_write(&self) -> Result<(), ControllerError> {
+                Ok(())
+            }
+        }
+
+        // 1. DPI endpoint 500 on fresh controller: Rules A & B still arm for all 4 zones (8 rules),
+        // error is reported and retry is set.
+        let f = with_zone_firewall().await;
+        f.with(|st| {
+            st.fail.insert("dpi/applications".into(), 500);
+        });
+        let c = client(&f.config());
+        let out_dpi_500 = dns_firewall::reconcile(&c, "default", &[], &AlwaysGate).await;
+        assert!(out_dpi_500.read_ok);
+        assert!(out_dpi_500.error.is_some() && out_dpi_500.retry);
+        assert!(
+            out_dpi_500.external_dot_armed,
+            "deterministic ExternalDns policies armed across all zones despite DPI 500"
+        );
+        assert_eq!(
+            out_dpi_500.tracked.len(),
+            8,
+            "all 4 zones get Rules A & B despite DPI 500"
+        );
+
+        // 2. Restore DPI -> all 12 policies (including Rule C) arm cleanly.
+        f.with(|st| {
+            st.fail.remove("dpi/applications");
+        });
+        let out_full = dns_firewall::reconcile(&c, "default", &out_dpi_500.tracked, &AlwaysGate).await;
+        assert!(out_full.read_ok && out_full.error.is_none(), "{out_full:?}");
+        assert_eq!(out_full.tracked.len(), 12);
+
+        // 3. Partial DPI catalogue (only DoT present, DoH missing) AND 404 after arming:
+        // existing Rule C policies must NOT be deleted or weakened, while error + retry are set.
+        let writes_before = f.writes_seen().len();
+        f.with(|st| {
+            st.dpi_applications = Some(vec![json!({"id": 1_310_917, "name": "DNS over TLS"})]);
+        });
+        let out_partial = dns_firewall::reconcile(&c, "default", &out_full.tracked, &AlwaysGate).await;
+        assert!(out_partial.read_ok && out_partial.error.is_some() && out_partial.retry);
+        assert_eq!(
+            out_partial.tracked.len(),
+            12,
+            "partial DPI lookup must preserve Rule C"
+        );
+        assert_eq!(
+            f.writes_seen().len(),
+            writes_before,
+            "partial DPI lookup must not PUT or DELETE existing Rule C policies"
+        );
+
+        f.with(|st| {
+            st.fail.insert("dpi/applications".into(), 404);
+        });
+        let out_404 = dns_firewall::reconcile(&c, "default", &out_partial.tracked, &AlwaysGate).await;
+        assert!(out_404.read_ok && out_404.error.is_some() && out_404.retry);
+        assert_eq!(out_404.tracked.len(), 12, "DPI 404 must preserve existing Rule C");
+        assert_eq!(f.writes_seen().len(), writes_before);
+
+        // 4. Per-zone 400 failure on `zone-dmz` must NOT prevent `Hotspot`, `Internal`, or `Vpn`
+        // from receiving all 3 policies AND ordering above Block All.
+        let f_iso = with_zone_firewall().await;
+        f_iso.with(|st| {
+            st.refuse_firewall_policy_zone = Some("zone-dmz".into());
+            let s = &mut st.sites[0];
+            s.firewall_policies.push(json!({
+                "id": "admin-block-all",
+                "enabled": true,
+                "name": "Block All",
+                "description": "",
+                "index": 10_000,
+                "action": {"type": "REJECT"},
+                "source": {"zoneId": "zone-internal"},
+                "destination": {"zoneId": "zone-external"},
+                "ipProtocolScope": {"ipVersion": "IPV4_AND_IPV6"},
+                "loggingEnabled": true,
+                "metadata": {"origin": "USER_DEFINED"}
+            }));
+            s.firewall_policy_ordering.insert(
+                ("zone-internal".into(), "zone-external".into()),
+                (vec!["admin-block-all".into()], vec![]),
+            );
+        });
+        let c_iso = client(&f_iso.config());
+        let out_iso = dns_firewall::reconcile(&c_iso, "default", &[], &AlwaysGate).await;
+        assert!(out_iso.read_ok && out_iso.error.is_some() && out_iso.retry);
+        assert!(
+            !out_iso.external_dot_armed,
+            "missing Dmz ExternalDns must keep external_dot_armed false (fail-closed IPv6 :853)"
+        );
+        // 3 healthy zones (Hotspot, Internal, Vpn) * 3 = 9 policies armed despite Dmz 400.
+        assert_eq!(out_iso.tracked.len(), 9, "{:?}", out_iso.tracked);
+        let (before_int, _) = f_iso.with(|st| {
+            st.sites[0]
+                .firewall_policy_ordering
+                .get(&("zone-internal".into(), "zone-external".into()))
+                .cloned()
+                .unwrap()
+        });
+        assert_eq!(
+            before_int.last().map(String::as_str),
+            Some("admin-block-all"),
+            "Internal rules must still be ordered above Block All despite Dmz 400: {before_int:?}"
+        );
+
+        // 5. Controller origin mismatch preserves previous controller's tracked ledger IDs, AND
+        // trial mode defers firewall policy writes until trial confirmation.
+        use picket_edge::controller::ControllerRequests;
+        let core = MockCore::start().await;
+        let d = dirs();
+        let f_trial = with_zone_firewall().await;
+
+        // First boot (confirmed, no controller_authority): persist secrets & config so the trial
+        // restart can pass offline readiness without having written any firewall policies yet.
+        write_edge_json(&d.config, Some(&core), json!({}));
+        core.set_config(&doc(json!({})));
+        let r1 = start(&d, tuning(&d)).await;
+        assert!(wait_until(T, || core.edge_secrets_key().is_some()).await);
+        let env = core.seal_secrets(&core.edge_secrets_key().unwrap(), &[("unifi_key", "r1", KEY)]);
+        let m1 = core.set_config(&doc(json!({
+            "secrets": {"id": env},
+            "unifi": {"controller": f_trial.config()},
+        })));
+        core.changed(&m1);
+        assert!(wait_until(T, || core.with(|s| s.inventories.iter().any(|i| i.complete))).await);
+        let active_cfg_hash = r1.edge.active().config_hash.clone().unwrap();
+        assert!(
+            wait_until(T, || {
+                r1.edge
+                    .state
+                    .get()
+                    .configs
+                    .iter()
+                    .any(|c| c.hash == active_cfg_hash)
+            })
+            .await
+        );
+        assert!(f_trial.writes_seen().is_empty());
+        r1.shutdown().await;
+
+        // Pre-seed a ledger belonging to a DIFFERENT controller origin and verify it is preserved.
+        let state_path = d.data.join("unifi-state.json");
+        let mut old_ledger = StateLedger::new(ManagedOwner::Edge);
+        old_ledger.controller_url = Some("https://127.0.0.1:1".into());
+        old_ledger.site = Some("default".into());
+        old_ledger.record_resource(TrackedResource {
+            logical_key: "dns_fw:gateway_dns:zone-internal".into(),
+            kind: ResourceKind::FirewallPolicy,
+            unifi_id: "fp-old-controller".into(),
+            name: Some("PicketEdge:DNS-GW:Internal".into()),
+            site: Some("default".into()),
+            marker: Some("gw:zone-internal".into()),
+            released: false,
+            extra: BTreeMap::new(),
+        });
+        old_ledger.save_atomic(&state_path, 0o640).unwrap();
+
+        // Enter an unconfirmed update trial before restarting the edge.
+        let run_id = "2222333344445555";
+        std::fs::create_dir_all(d.data.join(SNAPSHOT_NAME)).unwrap();
+        let current_link = d.data.join("current");
+        if std::fs::symlink_metadata(&current_link).is_err() {
+            std::os::unix::fs::symlink(picket_api::release_version(), &current_link).unwrap();
+        }
+        let policy_bytes = serde_json::to_vec(&(
+            &active_cfg_hash,
+            BTreeMap::<&str, (&str, bool)>::new(),
+            BTreeMap::<&str, &str>::new(),
+        ))
+        .unwrap();
+        let handoff = Handoff {
+            version: picket_api::release_version().to_owned(),
+            result_id: run_id.into(),
+            policy: *blake3::hash(&policy_bytes).as_bytes(),
+            bound_listeners: 1,
+        };
+        std::fs::write(d.data.join(HANDOFF), serde_json::to_vec(&handoff).unwrap()).unwrap();
+
+        let m2 = core.set_config(&doc(json!({
+            "secrets": {"id": env},
+            "unifi": {"controller": f_trial.config()},
+            "controller_authority": grant("gen1"),
+        })));
+        core.changed(&m2);
+
+        let mut t = tuning(&d);
+        let result_path = d.data.join("trial-fw-result.json");
+        t.update_result = Some(result_path.clone());
+        let r2 = start(&d, t).await;
+        assert!(r2.edge.state.is_trial(), "edge must be in unconfirmed trial");
+        assert!(
+            wait_until(T, || d.data.join(READY_FILE).exists()).await,
+            "trial candidate should pass offline readiness"
+        );
+        r2.edge.controller.set_requests(ControllerRequests {
+            writes: Vec::new(),
+            refresh: None,
+            authority: Some(picket_api::unifi::ControllerAuthority {
+                generation: "gen1".into(),
+            }),
+            nat: Vec::new(),
+            nat_rules: Vec::new(),
+        });
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            f_trial.writes_seen().is_empty() && firewall_policies(&f_trial).is_empty(),
+            "trial mode must make zero firewall policy writes: {:?}",
+            f_trial.writes_seen()
+        );
+
+        // Confirm the trial -> firewall policies arm on f_trial, while old controller's ledger
+        // remains preserved rather than clobbered.
+        let confirmed = json!({
+            "outcome": "ok",
+            "result_id": run_id,
+            "version": picket_api::release_version(),
+        });
+        std::fs::write(&result_path, confirmed.to_string()).unwrap();
+        assert!(
+            wait_until(T, || !r2.edge.state.is_trial()
+                && firewall_policies(&f_trial).len() == 12)
+            .await,
+            "firewall policies must arm immediately after trial confirmation"
+        );
+        let preserved = StateLedger::load(&state_path, ManagedOwner::Edge).unwrap();
+        assert_eq!(preserved.controller_url.as_deref(), Some("https://127.0.0.1:1"));
+        assert_eq!(preserved.resources.len(), 1);
+        assert_eq!(preserved.resources[0].unifi_id, "fp-old-controller");
+
+        r2.shutdown().await;
     }
 }

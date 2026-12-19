@@ -177,7 +177,8 @@ pub struct Capabilities {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct ControllerError {
-    /// `unreachable`, `timeout`, `tls_untrusted`, `unauthorized` (401), `forbidden` (403, or a
+    /// `unreachable`, `timeout`, `no_reply` (a write went out and no reply came: it may have
+    /// been made), `tls_untrusted`, `unauthorized` (401), `forbidden` (403, or a
     /// key that can only read),
     /// `not_found`, `incompatible` (an endpoint answered something this release can't read),
     /// `truncated` (a list over its bound), `no_secret` (the API key isn't available),
@@ -215,6 +216,10 @@ pub struct Inventory {
     #[serde(with = "crate::time::micros")]
     #[schemars(with = "String")]
     pub observed_at: Timestamp,
+    /// Whether the reporting edge's wall clock was NTP-synchronised when the read started.
+    /// When `false`, core timestamps the read with its own clock rather than trusting the edge's
+    /// unsynchronised wall clock.
+    pub clock_synced: bool,
     /// Every required list of the controller's site was read in full. Core builds assignments
     /// only from complete reads; an incomplete one updates status alone.
     pub complete: bool,
@@ -477,6 +482,10 @@ pub struct AssignmentLease {
     pub observed_at: i64,
     /// When it may no longer grant access, Unix seconds.
     pub expires_at: i64,
+    /// The complete controller read this assignment was built from, so an edge in the same boot
+    /// can verify freshness with `CLOCK_BOOTTIME` before NTP sync completes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_id: Option<String>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -529,6 +538,41 @@ pub enum WriteOp {
         id: String,
         name: String,
     },
+}
+
+impl WriteOp {
+    /// Whether `site` as read shows the effect of this write.
+    pub fn confirmed_by(&self, site: &SiteInventory) -> bool {
+        let list = |kind: GroupKind| match kind {
+            GroupKind::ClientGroup => &site.groups,
+            GroupKind::DeviceTag => &site.tags,
+        };
+        match self {
+            Self::RenameClient { mac, name } => site
+                .clients
+                .iter()
+                .any(|c| c.mac == *mac && c.name.as_deref().unwrap_or("") == name),
+            // Without a name the controller lists its model's, so any name shows one cleared.
+            Self::RenameDevice { mac, name } => site
+                .devices
+                .iter()
+                .any(|d| d.mac == *mac && (name.is_empty() || d.name == *name)),
+            Self::SetProfiles {
+                kind,
+                mac,
+                profile,
+                allowed,
+            } => gives_access(list(*kind), mac, &access_names(profile.as_deref(), allowed)),
+            Self::RemoveMember { mac, group } => !site
+                .groups
+                .iter()
+                .any(|g| g.id == *group && g.members.contains(mac)),
+            Self::CreateGroup { kind, name } => list(*kind).iter().any(|g| g.name == *name),
+            Self::MergeGroups { kind, from: id, .. } | Self::DeleteGroup { kind, id, .. } => {
+                !list(*kind).iter().any(|g| g.id == *id)
+            }
+        }
+    }
 }
 
 /// What core lets an edge do to its controller now (`requests.controller_authority`).
@@ -705,9 +749,10 @@ pub struct TopologyGap {
     pub to_ms: i64,
     /// `truncated` (more history than [`MAX_HISTORY_PAGES`] pages, or a port timeline window
     /// still full at its narrowest), `unsupported` (the controller has no readable event list),
-    /// `ports_unsupported`, `ports_forbidden` or `ports_unrecognised` (its wired port timeline is
-    /// missing, refused or in a format this release can't read), `failed` (the history read
-    /// failed), `backfill_bound` (the edge was away longer than [`TOPOLOGY_BACKFILL_MS`]).
+    /// `forbidden` (its event list is refused), `ports_unsupported`, `ports_forbidden` or
+    /// `ports_unrecognised` (its wired port timeline is missing, refused or in a format this
+    /// release can't read), `failed` (the history read failed), `backfill_bound` (the edge was
+    /// away longer than [`TOPOLOGY_BACKFILL_MS`]).
     pub reason: String,
 }
 
@@ -890,17 +935,6 @@ impl Assignment {
             .ok()
             .map(|i| &self.devices[i])
     }
-
-    /// The one routed network whose subnets hold `addr` (a routed client's trusted mapping);
-    /// `None` when none or several do.
-    pub fn network_for_addr(&self, addr: IpAddr) -> Option<&NetworkAssignment> {
-        let mut found = self
-            .networks
-            .iter()
-            .filter(|n| n.routed && n.subnets.iter().any(|s| subnet_contains(s, addr)));
-        let one = found.next()?;
-        found.next().is_none().then_some(one)
-    }
 }
 
 /// `addr/len` with the address and prefix length (`192.168.1.1/24`).
@@ -910,24 +944,6 @@ pub fn parse_subnet(s: &str) -> Option<(IpAddr, u8)> {
     let len: u8 = l.parse().ok()?;
     let max = if addr.is_ipv4() { 32 } else { 128 };
     (len <= max).then_some((addr, len))
-}
-
-/// Whether the subnet `s` (`192.168.1.1/24`) holds `addr`. A malformed subnet holds nothing.
-pub fn subnet_contains(s: &str, addr: IpAddr) -> bool {
-    let Some((net, len)) = parse_subnet(s) else {
-        return false;
-    };
-    match (net, addr) {
-        (IpAddr::V4(n), IpAddr::V4(a)) => {
-            let mask = u32::MAX.checked_shl(32 - u32::from(len)).unwrap_or(0);
-            u32::from(n) & mask == u32::from(a) & mask
-        }
-        (IpAddr::V6(n), IpAddr::V6(a)) => {
-            let mask = u128::MAX.checked_shl(128 - u32::from(len)).unwrap_or(0);
-            u128::from(n) & mask == u128::from(a) & mask
-        }
-        _ => false,
-    }
 }
 
 fn text(what: &str, s: &str) -> Result<(), String> {
@@ -1646,30 +1662,26 @@ mod tests {
         );
         assert_eq!(pick(Source::Unresolved, None), Err(R::UnresolvedIdentity));
         assert_eq!(pick(Source::Unresolved, Some("home")), Err(R::UnresolvedIdentity));
-        // Routed clients: the routed network that alone holds the address.
-        let routed = |ip: &str| Source::Routed {
-            network: a.network_for_addr(ip.parse().unwrap()).map(|n| n.id.as_str()),
-        };
+        // Routed clients: the routed network the edge placed them on.
         assert_eq!(
-            pick(routed("10.8.9.5"), None),
+            pick(
+                Source::Routed {
+                    network: Some("overlap")
+                },
+                None
+            ),
             Ok(("home".into(), S::RoutedNetwork))
         );
         assert_eq!(
-            pick(routed("10.8.0.5"), None),
+            pick(Source::Routed { network: None }, None),
             Err(R::UnknownNetwork),
-            "two networks hold it"
-        );
-        assert_eq!(
-            pick(routed("192.168.1.77"), None),
-            Err(R::UnknownNetwork),
-            "a LAN address is no routed client's"
+            "no one routed network holds the address"
         );
         assert_eq!(
             pick(Source::Routed { network: Some("lan") }, None),
             Err(R::UnresolvedIdentity),
             "a LAN client needs its link-layer identity"
         );
-        assert_eq!(pick(routed("172.16.0.1"), None), Err(R::UnknownNetwork));
         // The gateway, for a query it sent itself: its tag profile, like any device.
         assert_eq!(
             pick(local("lan", "dd:00:00:00:00:06"), Some("infra")),
@@ -1692,14 +1704,12 @@ mod tests {
 
     #[test]
     fn subnets() {
-        assert!(subnet_contains(
-            "192.168.1.1/24",
-            "192.168.1.200".parse().unwrap()
-        ));
-        assert!(!subnet_contains("192.168.1.1/24", "192.168.2.1".parse().unwrap()));
-        assert!(subnet_contains("fd00::1/64", "fd00::abcd".parse().unwrap()));
-        assert!(subnet_contains("0.0.0.0/0", "8.8.8.8".parse().unwrap()));
-        assert!(!subnet_contains("fd00::1/64", "192.168.1.1".parse().unwrap()));
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert_eq!(parse_subnet("192.168.1.1/24"), Some((ip("192.168.1.1"), 24)));
+        assert_eq!(parse_subnet("0.0.0.0/0"), Some((ip("0.0.0.0"), 0)));
+        assert_eq!(parse_subnet("fd00::1/64"), Some((ip("fd00::1"), 64)));
+        assert_eq!(parse_subnet("::/128"), Some((ip("::"), 128)));
+        assert!(parse_subnet("fd00::1/129").is_none());
         assert!(parse_subnet("192.168.1.1/33").is_none());
         assert!(parse_subnet("192.168.1.1").is_none());
     }

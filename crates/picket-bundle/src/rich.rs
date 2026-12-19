@@ -527,18 +527,6 @@ impl<'a> RichRuleRef<'a> {
         read_header(self.bytes).1
     }
 
-    pub fn has_dnstype(self) -> bool {
-        self.present() & BIT_DNSTYPE != 0
-    }
-
-    pub fn has_ctag(self) -> bool {
-        self.present() & BIT_CTAG != 0
-    }
-
-    pub fn has_client(self) -> bool {
-        self.present() & BIT_CLIENT != 0
-    }
-
     pub fn has_denyallow(self) -> bool {
         self.present() & (BIT_DENYALLOW | BIT_ENTITIES) != 0
     }

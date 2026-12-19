@@ -149,10 +149,99 @@ describe("a bundle's settings", () => {
     await screen.findByRole("form", { name: "Edit bundle" }, T);
     expect(screen.getByText("How each feed is taken")).toBeInTheDocument();
     expect(screen.queryByText(/entries live on an edge/)).toBeNull();
+    expect(screen.getByRole("switch", { name: "Generated Suricata ruleset" })).toBeInTheDocument();
     first.unmount();
+    const second = renderApp("/bundles/warn-common/settings");
+    await screen.findByRole("form", { name: "Edit bundle" }, T);
+    expect(screen.queryByRole("switch", { name: "Generated Suricata ruleset" })).toBeNull();
+    second.unmount();
     renderApp("/bundles/block-common/settings");
     await screen.findByRole("form", { name: "Edit bundle" }, T);
     expect(screen.getByLabelText("Where manual-block's entries live on an edge")).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: "Generated Suricata ruleset" })).toBeInTheDocument();
+  });
+
+  it("saves the generated Suricata ruleset toggle and shows its archive link and counts on Overview", async () => {
+    const user = userEvent.setup();
+    const baseStatus = mockApi().fixtures["/bundles/block-common/status"] as Rec;
+    const { calls, bundles } = core([
+      {
+        path: "/bundles/spare/status",
+        body: {
+          ...baseStatus,
+          bundle: "spare",
+          edges: {},
+          feed_runs: { "manual-block": 7 },
+          suricata_rules_file: "/lists/spare.suricata.tar.gz",
+          suricata_rules_stats: {
+            exact_domains: 2,
+            subs_domains: 10,
+            subs_only_domains: 1,
+            ipv4_cidrs: 4,
+            ipv6_cidrs: 1,
+            rules: 14,
+            base_sid: 1_000_000,
+            end_sid: 1_000_999,
+            narrowed_subtrees: 0,
+            omitted_rich: 0,
+            omitted_rich_ips: 0,
+            omitted_patterns: 0,
+            omitted_by_pattern: 0,
+            omitted_ip_runs: 0,
+            omitted_ip_cidrs: 0,
+          },
+        },
+      },
+    ]);
+    const first = renderApp("/bundles/spare/settings");
+    await screen.findByRole("form", { name: "Edit bundle" }, T);
+    const toggle = screen.getByRole("switch", { name: "Generated Suricata ruleset" });
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+    await user.click(toggle);
+    await user.click(screen.getByRole("button", { name: "Save bundle" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(1), T);
+    expect(bundles.get("spare")).toMatchObject({ suricata_rules: true });
+    first.unmount();
+
+    // Switching purpose away from block/allow clears `suricata_rules` so the hidden field does not
+    // cause a core validation refusal.
+    const second = renderApp("/bundles/spare/settings");
+    await screen.findByRole("form", { name: "Edit bundle" }, T);
+    const purposes = await optionsOf(user, "Purpose");
+    await user.click(within(purposes).getByRole("option", { name: /Reference/i }));
+    expect(screen.queryByRole("switch", { name: "Generated Suricata ruleset" })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Save bundle" }));
+    await waitFor(() => expect(mutations(calls)).toHaveLength(2), T);
+    expect(bundles.get("spare")).toMatchObject({ purpose: "reference", suricata_rules: false });
+    second.unmount();
+
+    // Restore block purpose for overview rendering check.
+    bundles.elsewhere("spare", (b) => ({ ...b, purpose: "block", suricata_rules: true }));
+    renderApp("/bundles/spare");
+    expect(await screen.findByRole("button", { name: "Copy the generated Suricata ruleset address of spare" }, T)).toBeInTheDocument();
+    expect(screen.getByText(/\/lists\/spare\.suricata\.tar\.gz/)).toBeInTheDocument();
+    expect(screen.getByText(/14 rules \(13 domains, 5 IP CIDRs; SIDs 1000000–1000999\)/)).toBeInTheDocument();
+  });
+
+  it("submits the consuming profile's DNS name in the bundle query preview", async () => {
+    const user = userEvent.setup();
+    const { calls, profiles } = core([
+      { method: "POST", path: "/preview", body: { name: "ads.example", qtype: "A", source: { address: "192.0.2.20", address_from: "input", mac: null, mac_from: "unknown", last_seen_at: null }, before: { outcome: "allow", policy: { kind: "serving", confirmation: "confirmed", online: true, serving_configuration: "c1", applied_configuration: "c1", evaluated_heads: {}, applied_heads: {}, proposed_feed_runs: {} }, selection: { profile: "default", reason: "named_network" }, winning_rule: null, stages: [], providers: [], response: {}, sample_returned: null, host_mapping_rewrites: false, grants: [], notes: [], unknowns: [] }, after: null } },
+    ]);
+    profiles.elsewhere("default", (p) => ({ ...p, dns_name: "home-dns" }));
+    renderApp("/bundles/block-common/settings");
+    await screen.findByRole("form", { name: "Edit bundle" }, T);
+    await user.type(screen.getByLabelText("Description"), " updated");
+    await user.click(await screen.findByRole("button", { name: "Preview a query" }, T));
+    const dialog = await screen.findByRole("dialog", { name: "Preview a query" }, T);
+    expect(dialog).toHaveTextContent("Through profile home-dns's own DoH or DoT address");
+    const edgeList = await optionsOf(user, "Edge");
+    await user.click(within(edgeList).getAllByRole("option")[1]!);
+    await user.type(within(dialog).getByLabelText("Device"), "192.0.2.20");
+    await user.type(within(dialog).getByLabelText("Name"), "ads.example");
+    await user.click(within(dialog).getByRole("button", { name: "Preview query" }));
+    await waitFor(() => expect(calls.filter((c) => c.path === "/preview")).toHaveLength(1), T);
+    expect(calls.find((c) => c.path === "/preview")?.body).toMatchObject({ profile: "home-dns" });
   });
 
   it("saves where a feed's entries live, saying who the change reaches first, and marks the tab while unsaved", async () => {

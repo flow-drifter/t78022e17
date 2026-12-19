@@ -3,6 +3,7 @@
 //! - [`client`]: one bounded HTTPS connection with the API key, and how the controller is trusted.
 //! - [`api`]: the endpoints' paths, and the fields Picket reads of their replies.
 //! - [`icons`]: which icon a client or a UniFi device shows.
+//! - [`ledger`]: managed resource state ledger and alert-only orphan detection.
 //! - `testkit` (feature): one fake controller for every program's tests.
 //!
 //! It depends on no other `picket-*` crate: picket-unifi-guard, which runs beside the edge and
@@ -21,6 +22,7 @@
 pub mod api;
 pub mod client;
 pub mod icons;
+pub mod ledger;
 #[cfg(feature = "testkit")]
 pub mod testkit;
 
@@ -30,6 +32,8 @@ pub use client::{ApiKey, Client, Reply, Timeouts, Trust};
 pub mod code {
     pub const UNREACHABLE: &str = "unreachable";
     pub const TIMEOUT: &str = "timeout";
+    /// A write went out and no reply came: the controller may have made it.
+    pub const NO_REPLY: &str = "no_reply";
     pub const TLS_UNTRUSTED: &str = "tls_untrusted";
     pub const UNAUTHORIZED: &str = "unauthorized";
     pub const FORBIDDEN: &str = "forbidden";

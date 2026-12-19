@@ -27,7 +27,3 @@ path = "fuzz_targets/tar.rs"
 test = false
 doc = false
 bench = false
-
-[profile.release]
-overflow-checks = true
-panic = "unwind"

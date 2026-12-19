@@ -31,8 +31,8 @@ async function entry(anchor: string): Promise<HTMLElement> {
 
 describe("the preset picker", () => {
   it.each([
-    ["/upstreams", "Presets for upstreams", ["Cloudflare cloudflare", "Quad9 quad9", "NextDNS nextdns", "Cloudflare cloudflare", "Quad9 quad9", "NextDNS nextdns"]],
-    ["/lookup-providers", "Presets for lookup providers", ["Quad9 quad9", "NextDNS nextdns"]],
+    ["/upstreams", "Presets for upstreams", ["Cloudflare cloudflare", "Cloudflare Security cloudflare-security", "Quad9 quad9", "NextDNS nextdns", "Cloudflare cloudflare", "Cloudflare Security cloudflare-security", "Quad9 quad9", "NextDNS nextdns"]],
+    ["/lookup-providers", "Presets for lookup providers", ["Quad9 quad9", "Cloudflare Security cloudflare-security", "NextDNS nextdns"]],
     ["/feeds", "Presets for manual lists", ["Private IPv4 (DNS rebinding) private-ipv4", "Private IPv6 (DNS rebinding) private-ipv6"]],
   ])("opens from the Presets button of %s, with that page's presets", async (path, title, presets) => {
     const user = userEvent.setup();

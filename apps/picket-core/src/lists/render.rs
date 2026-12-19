@@ -497,11 +497,23 @@ enum PStage {
     Done,
 }
 
+/// Which profile browser lists [`ProfileListBuild`] populates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProfileBuildMode {
+    /// Populate both the DNS-pruned list and the full list.
+    #[default]
+    Both,
+    /// Populate only the DNS-pruned list while still computing warnings, tracked names, and
+    /// cancellation/drop counters identically to [`Self::Both`].
+    PrunedOnly,
+}
+
 /// A profile's lists built a bounded step at a time ([`ProfileListBuild::step`]); the DNS oracle
 /// is handed in at each step (it may read storage).
 pub struct ProfileListBuild {
     allow_src: Vec<Source>,
     block_src: Vec<Source>,
+    mode: ProfileBuildMode,
     stage: PStage,
     at: usize,
     seen: HashSet<String>,
@@ -518,9 +530,14 @@ pub struct ProfileListBuild {
 
 impl ProfileListBuild {
     pub fn new(allow: Vec<Source>, block: Vec<Source>) -> Self {
+        Self::with_mode(allow, block, ProfileBuildMode::Both)
+    }
+
+    pub fn with_mode(allow: Vec<Source>, block: Vec<Source>, mode: ProfileBuildMode) -> Self {
         Self {
             allow_src: allow,
             block_src: block,
+            mode,
             stage: PStage::Allows,
             at: 0,
             seen: HashSet::new(),
@@ -679,7 +696,9 @@ impl ProfileListBuild {
                         continue;
                     };
                     let (text, names, p) = (text.clone(), names_of(rule), prunable(rule));
-                    self.out.full.push(text.clone());
+                    if self.mode == ProfileBuildMode::Both {
+                        self.out.full.push(text.clone());
+                    }
                     self.out.names.extend(names);
                     let keep = match p {
                         Prunable::Never => true,
@@ -714,7 +733,9 @@ impl ProfileListBuild {
                     }
                     let text = self.block_src[*si].text.clone();
                     let (names, p) = (names_of(rule), prunable(rule));
-                    self.out.full.push(text.clone());
+                    if self.mode == ProfileBuildMode::Both {
+                        self.out.full.push(text.clone());
+                    }
                     self.out.names.extend(names);
                     match p {
                         Prunable::Never => self.keep_pruned(text),
@@ -1063,6 +1084,17 @@ mod tests {
         }
         assert!(steps > 10);
         assert_eq!(b.finish(), whole);
+        let mut po =
+            ProfileListBuild::with_mode(allow.to_vec(), block.to_vec(), ProfileBuildMode::PrunedOnly);
+        while !po.step(&mut dns, 1) {}
+        let po = po.finish();
+        assert!(po.full.is_empty());
+        assert_eq!(po.pruned, whole.pruned);
+        assert_eq!(po.cancelled, whole.cancelled);
+        assert_eq!(po.dropped, whole.dropped);
+        assert_eq!(po.dns_blocked, whole.dns_blocked);
+        assert_eq!(po.warnings, whole.warnings);
+        assert_eq!(po.names, whole.names);
         let whole = bundle_list(false, &block);
         let mut b = BundleListBuild::new(false, block.to_vec());
         while !b.step(1) {}

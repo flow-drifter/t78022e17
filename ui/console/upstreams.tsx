@@ -1,9 +1,11 @@
 import { ListOrdered } from "lucide-react";
 import { OrderButtons } from "./actions";
 import type { Entry, Values } from "./catalog";
+import { proxyAllows } from "./connections";
+import { groupServers, presetsFor } from "./layers";
 import type { DetailProps } from "./inventory";
 import { fmt } from "./model";
-import { FactList, LinkRow, Section, SettingsGroup } from "./shared";
+import { Choice, FactList, GatewayLabel, LinkRow, Section, SettingsGroup } from "./shared";
 
 function endpoint(v: Values) {
   const ip = String(v.ip ?? "");
@@ -29,21 +31,66 @@ function observation(v: Values) {
   if (host === v.host && (v.transport !== "DoH" || v.path === "/dns-query")) return observations[key];
 }
 
-function health(v: Values) {
-  const sample = observation(v);
-  if (!sample) return "No data";
-  return sample[1] ? <span className="amber">{sample[1]} {sample[1] === 1 ? "error" : "errors"}</span>
-    : <span className="green">Healthy</span>;
+// Only model Internet routes for the demo resolver addresses. A custom resolver
+// could be on a LAN or VPN. Production needs the actual route from each sender.
+const wanAddresses = new Set(presetsFor("groups", {}).flatMap(({ id }) =>
+  groupServers(id, { preset: id, configuration: "example" }).map((s) => s.values.ip),
+));
+
+function sourceFor(ctx: DetailProps) {
+  const [selected, setSource] = ctx.healthSource;
+  const edge = ctx.data.edges.find((e) => e.id === selected);
+  const source = edge?.id ?? "core";
+  const picker = <Choice small label="Health source" value={source} onChange={setSource} options={[
+    ["core", "Picket Core"],
+    ...ctx.data.edges.map((e) => [e.id, <GatewayLabel key={e.id} data={ctx.data} edge={e.id} />] as [string, React.ReactNode]),
+  ]} />;
+  const offline = edge && !edge.online;
+  const missing = source === "e-home" ? "IPv6" : source === "e-office" ? "IPv4" : undefined;
+  function routeFor(proxyId?: Values[string]) {
+    const proxy = ctx.data.proxies.find((p) => p.id === proxyId);
+    function inspect(v: Values) {
+      if (offline) return { state: "Offline" };
+      if (proxyId) {
+        if (!proxy || !proxyAllows(proxy.values, source)) return { state: "Skipped", reason: "Proxy access is disabled." };
+        // The proxy makes the onward connection. Direct samples do not describe this path.
+        return { state: "No data" };
+      }
+      const ipv6 = String(v.ip).includes(":");
+      if (wanAddresses.has(v.ip) && missing === (ipv6 ? "IPv6" : "IPv4"))
+        return { state: "Skipped", reason: `No ${missing} route from this gateway.` };
+      const sample = source === (ipv6 ? "core" : "e-home") ? observation(v) : undefined;
+      if (!sample) return { state: "No data" };
+      const state = sample[1] ? <span className="amber">{sample[1]} {sample[1] === 1 ? "error" : "errors"}</span>
+        : <span className="green">Healthy</span>;
+      return { state, sample };
+    }
+    return { proxy, inspect };
+  }
+  return { picker, routeFor };
 }
 
-export function EndpointHealth({ values }: { values: Values }) {
-  const sample = observation(values);
+type Props = { item: Entry; ctx: DetailProps };
+
+export function EndpointHealth({ item, ctx }: Props) {
+  const { picker, routeFor } = sourceFor(ctx);
+  const groups = ctx.data.groups.filter((g) => g.id === item.owner || g.values.members?.includes(item.id));
+  const routes = new Set(groups.map((g) => g.values.proxy || ""));
+  if (!routes.size) routes.add("");
   return <Section title="Endpoint health" action={<small>Last 24 hours</small>}>
-    <FactList rows={[["Endpoint", endpoint(values)]]} />
-    {sample ? <FactList rows={[
-      ["Queries", fmt(sample[0])], ["Errors", <span className={sample[1] ? "amber" : "green"}>{fmt(sample[1])}</span>],
-      ["Median response", `${sample[2]} ms`],
-    ]} /> : <p>No recorded queries for this endpoint.</p>}
+    {picker}
+    <FactList rows={[["Endpoint", endpoint(item.values)]]} />
+    {Array.from(routes, (id) => {
+      const { inspect, proxy } = routeFor(id);
+      const { state, sample, reason } = inspect(item.values);
+      return <div key={String(id)}>
+        {(id || routes.size > 1) && <p>{proxy ? `Via ${proxy.name}` : "Direct"}</p>}
+        {sample ? <FactList rows={[
+          ["Queries", fmt(sample[0])], ["Errors", <span className={sample[1] ? "amber" : "green"}>{fmt(sample[1])}</span>],
+          ["Median response", `${sample[2]} ms`],
+        ]} /> : <p>{reason ? `Skipped · ${reason}` : state === "Offline" ? "Gateway offline." : "No recorded queries for this endpoint."}</p>}
+      </div>;
+    })}
   </Section>;
 }
 
@@ -51,13 +98,20 @@ function standalone(v: Values, upstreams: Entry[]) {
   return (v.members as string[]).flatMap((id) => upstreams.filter((s) => !s.owner && s.id === id));
 }
 
-export function ServerList({ item, ctx }: { item: Entry; ctx: DetailProps }) {
+export function ServerList({ item, ctx }: Props) {
   const servers = ctx.data.upstreams;
   const ordered = [...servers.filter((s) => s.owner === item.id), ...standalone(item.values, servers)];
   const failover = item.values.strategy === "Failover";
+  const { picker, routeFor } = sourceFor(ctx);
+  const { inspect, proxy } = routeFor(item.values.proxy);
+  const rows = ordered.map((s) => ({ ...s, ...inspect(s.values) }));
+  const reason = rows.find((s) => s.reason)?.reason;
   return <Section title={failover ? "Failover order" : "Endpoint health"} action={<small>Last 24 hours</small>}>
-    {ordered.map((s, i) => <LinkRow key={s.id} page="upstreams" go={ctx.go} id={s.id}
-      label={(failover ? `${(i + 1)}. ` : "") + s.name} meta={health(s.values)} />)}
+    {picker}
+    {proxy && <p>Via {proxy.name}</p>}
+    {reason && <p>{reason}</p>}
+    {rows.map((s, i) => <LinkRow key={s.id} page="upstreams" go={ctx.go} id={s.id}
+      label={<span className="endpoint-name">{failover && `${i + 1}. `}{s.owner ? `${String(s.values.transport)} ${String(s.values.ip)}` : s.name}</span>} meta={s.state} />)}
   </Section>;
 }
 

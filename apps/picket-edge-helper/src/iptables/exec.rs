@@ -7,10 +7,11 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ipnet::IpNet;
 use serde::Deserialize;
 
-use super::ExecError;
 use super::nat::IfAddr;
+use super::{ExecError, Family};
 
 /// `PATH` for child processes; nothing is inherited from the service environment.
 const SAFE_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
@@ -86,7 +87,11 @@ pub fn run(
         } else {
             Stdio::null()
         })
-        .stdout(Stdio::piped())
+        .stdout(if max_out == 0 {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| ExecError::Spawn(format!("{cmd}: {e}")))?;
@@ -282,6 +287,45 @@ fn version_is_legacy(stdout: &[u8]) -> bool {
     std::str::from_utf8(stdout).is_ok_and(|s| s.contains("(legacy)"))
 }
 
+const CONNTRACK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Deletes UDP and TCP port-53 conntrack entries originating from `src_nets` in `family` so
+/// long-lived `[ASSURED]` client DNS sockets immediately pick up added, removed, or moved DNAT
+/// redirect rules.
+pub fn flush_dns_conntrack(family: Family, src_nets: &[IpNet]) -> Result<(), ExecError> {
+    if src_nets.is_empty() {
+        return Ok(());
+    }
+    let fam = match family {
+        Family::V4 => "ipv4",
+        Family::V6 => "ipv6",
+    };
+    let mut first_err: Option<ExecError> = None;
+    for net in src_nets {
+        let cidr = net.to_string();
+        for proto in ["udp", "tcp"] {
+            let args = ["-D", "-f", fam, "-p", proto, "--dport", "53", "-s", &cidr];
+            if let Err(e) = run("conntrack", &args, None, CONNTRACK_TIMEOUT, 0)
+                && !is_conntrack_empty(&e)
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
+        }
+    }
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+fn is_conntrack_empty(err: &ExecError) -> bool {
+    matches!(
+        err,
+        ExecError::Failed { stderr, .. } if stderr.contains("0 flow entries have been deleted")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -346,6 +390,7 @@ mod tests {
             family: super::super::Family::V4,
             interfaces: &[],
             dns6: &[],
+            dns6_block_dot: true,
             disabled: false,
             scopes: &super::super::layout::Scopes::default(),
         };

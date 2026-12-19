@@ -599,6 +599,18 @@ fn labels_are_go_ip(tail: &[&[u8]]) -> bool {
     false
 }
 
+/// Result of matching a domain against a [`PublicSuffixTrie`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PublicSuffixMatch<'a> {
+    /// The matched public suffix (a suffix of the input domain).
+    pub suffix: &'a str,
+    /// True when the deciding rule is in the ICANN section.
+    pub icann: bool,
+    /// True when an explicit rule in the list matched (`false` for the implicit `*` fallback or
+    /// IP addresses).
+    pub known: bool,
+}
+
 /// Compact lookup-only public suffix trie (12 B/node + contiguous label arena).
 ///
 /// Used by edge `RichSegment` entity slots and `EntityCache` where serializable rule lists and
@@ -725,11 +737,24 @@ impl PublicSuffixTrie {
     /// passes the request host): the public suffix (a suffix of `domain`) and whether the deciding
     /// rule is in the ICANN section. An IP address is its own suffix, not ICANN.
     pub fn public_suffix<'a>(&self, domain: &'a str) -> (&'a str, bool) {
+        let m = self.public_suffix_match(domain);
+        (m.suffix, m.icann)
+    }
+
+    /// Like [`PublicSuffixTrie::public_suffix`], also reporting `known`: `true` when an explicit
+    /// rule in the list matched, `false` when the implicit `*` fallback prevailed or `domain` is
+    /// an IP address.
+    pub fn public_suffix_match<'a>(&self, domain: &'a str) -> PublicSuffixMatch<'a> {
         if crate::ip::parse_go_ip(domain).is_some() && !domain.contains('%') {
-            return (domain, false);
+            return PublicSuffixMatch {
+                suffix: domain,
+                icann: false,
+                known: false,
+            };
         }
         let mut s = domain;
         let mut suffix = domain.len();
+        let mut matched = false;
         let mut icann_node = false;
         let mut wildcard = false;
         let mut icann = false;
@@ -740,6 +765,7 @@ impl PublicSuffixTrie {
             if wildcard {
                 icann = icann_node;
                 suffix = after_dot;
+                matched = true;
             }
             let Some(&cur) = self.nodes.get(node) else { break };
             let child_count = cur.child_count();
@@ -754,9 +780,13 @@ impl PublicSuffixTrie {
             let Some(&found) = self.nodes.get(f) else { break };
             icann_node = found.icann();
             match found.node_type() {
-                NodeType::Normal => suffix = after_dot,
+                NodeType::Normal => {
+                    suffix = after_dot;
+                    matched = true;
+                }
                 NodeType::Exception => {
                     suffix = s.len().saturating_add(1);
+                    matched = true;
                     break;
                 }
                 NodeType::ParentOnly => {}
@@ -771,12 +801,20 @@ impl PublicSuffixTrie {
                 Some(d) => s = s.get(..d).unwrap_or(""),
             }
         }
-        if suffix == domain.len() {
+        if !matched {
             // No rule matched: the prevailing rule is "*".
             let start = domain.rfind('.').map_or(0, |d| d.saturating_add(1));
-            return (domain.get(start..).unwrap_or(""), icann);
+            return PublicSuffixMatch {
+                suffix: domain.get(start..).unwrap_or(""),
+                icann,
+                known: false,
+            };
         }
-        (domain.get(suffix.min(domain.len())..).unwrap_or(""), icann)
+        PublicSuffixMatch {
+            suffix: domain.get(suffix.min(domain.len())..).unwrap_or(""),
+            icann,
+            known: true,
+        }
     }
 
     /// Zero-allocation [`PublicSuffixTrie::public_suffix`] directly on wire labels that hold no
@@ -912,11 +950,6 @@ impl PublicSuffixList {
         &self.trie
     }
 
-    /// The shared compiled lookup trie.
-    pub fn trie_arc(&self) -> &Arc<PublicSuffixTrie> {
-        &self.trie
-    }
-
     /// The rules, in list order.
     pub fn rules(&self) -> &[SuffixRule] {
         &self.rules
@@ -968,20 +1001,32 @@ impl PublicSuffixList {
         self.trie.public_suffix_labels(tail)
     }
 
-    /// True when `name` (normalised, dotted) is a public suffix by the ICANN or private rules,
-    /// private-section wildcards excluded: the compiler's guardrail (bundles.md §2).
-    pub fn is_public_suffix(&self, name: &str) -> bool {
-        let (ps, _) = self.trie.public_suffix(name);
+    /// Whether `name` (normalised, dotted) is itself a public suffix (excluding children matched
+    /// only by a private wildcard) and which PSL section owns it: `Some(true)` for ICANN,
+    /// `Some(false)` for an explicit private-section rule, `None` otherwise.
+    pub fn public_suffix_section(&self, name: &str) -> Option<bool> {
+        let (ps, icann) = self.trie.public_suffix(name);
         if ps != name {
-            return false;
+            return None;
+        }
+        if let Some(exact) = self.rules.iter().find(|r| r.rule == name) {
+            return Some(exact.icann);
         }
         // A private wildcard's children don't count.
         let parent = name.split_once('.').map(|(_, p)| p).unwrap_or("");
-        !self
+        if self
             .rules
             .iter()
             .any(|r| !r.icann && r.rule.strip_prefix("*.") == Some(parent))
-            || self.rules.iter().any(|r| r.rule == name)
+        {
+            return None;
+        }
+        Some(icann)
+    }
+
+    /// True when `name` is itself a public suffix (excluding private-section wildcard children).
+    pub fn is_public_suffix(&self, name: &str) -> bool {
+        self.public_suffix_section(name).is_some()
     }
 }
 
@@ -1010,6 +1055,16 @@ mod tests {
         // x/net: a node only implied by a longer rule counts as ICANN.
         assert_eq!(ps("t.r.blogspot.com"), ("blogspot.com", true));
         assert_eq!(ps("a.b.compute.example.com"), ("b.compute.example.com", false));
+        assert_eq!(l.public_suffix_section("co.uk"), Some(true));
+        assert_eq!(l.public_suffix_section("co.ck"), Some(true));
+        assert_eq!(l.public_suffix_section("blogspot.com"), Some(false));
+        assert_eq!(l.public_suffix_section("q.r.blogspot.com"), Some(false));
+        assert_eq!(l.public_suffix_section("example.com"), None);
+        assert_eq!(
+            l.public_suffix_section("b.compute.example.com"),
+            None,
+            "private wildcard child"
+        );
         assert!(l.is_public_suffix("co.uk"));
         assert!(l.is_public_suffix("blogspot.com"));
         assert!(!l.is_public_suffix("example.com"));

@@ -1,3 +1,4 @@
+import { dohUrl, encryptedDns } from "../src/features/network/edge-dns";
 import { useState } from "react";
 import { ChevronDown, Download, ListFilter, Puzzle } from "lucide-react";
 import { extensions } from "virtual:review-data";
@@ -39,6 +40,7 @@ function BrowserLists({ data }: { data: Data }) {
 }
 
 export function BrowserIntegration({ data }: { data: Data }) {
+  const dns = encryptedDns(data.settings.settings);
   return (
     <div className="browser-integration">
       <section>
@@ -86,12 +88,16 @@ export function BrowserIntegration({ data }: { data: Data }) {
                       content blocker there. In about:addons, use the gear menu to install the XPI from file.
                     </p>
                   )}
-                  <p>Enter your Picket edge’s DoH address in the extension options.</p>
                 </details>
               )}
             </div>
           );
         })}
+        {dns ? <div className="subscription extension-address">
+          <strong>DoH URL</strong>
+          <p>Enter this address in the extension options to use the device’s assigned profile.</p>
+          <CopyValue key={dohUrl(dns)} label="Copy DoH URL" value={dohUrl(dns)} />
+        </div> : <p>Encrypted DNS is off. Set the encrypted DNS hostname in Administration to use the extension.</p>}
       </section>
       <section>
         <h2>

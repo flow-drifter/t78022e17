@@ -1202,7 +1202,7 @@ pub fn asker_of(q: &picket_api::logs::QueryRecord) -> crate::lookups::answered::
         selected: q.selected.map(|s| s.as_str().to_string()),
         mac: q.mac.clone().filter(|m| picket_api::unifi::is_mac(m)),
         network: q.network.clone().filter(|n| picket_api::unifi::is_object_id(n)),
-        assignment: q.assignment.clone().filter(|a| crate::unifi::api::is_hex64(a)),
+        assignment: q.assignment.clone().filter(|a| picket_api::ids::is_object_id(a)),
         refusal: q.refusal.map(|r| r.as_str().to_string()),
         device_key: q.device_key.clone().filter(|k| valid_device_key(k)),
     }

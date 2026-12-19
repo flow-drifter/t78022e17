@@ -288,6 +288,26 @@ fn write_secrets_key(dir: &OwnedFd, name: &str, k: &picket_api::envelope::KeyPai
     fsutil::atomic_write_at(dir, name, text.as_bytes(), opts).with_context(|| format!("writing {name}"))
 }
 
+/// Loads existing secrets keys without creating any directory or key file.
+pub fn read_secrets_keys(layout: &DataLayout) -> SecretsKeys {
+    let Ok(dir) = fsutil::open_dir_nofollow(&layout.identity_dir()) else {
+        return SecretsKeys::default();
+    };
+    let previous = read_secrets_key(&dir, SECRETS_KEY_PREVIOUS).ok().flatten();
+    match read_secrets_key(&dir, SECRETS_KEY) {
+        Ok(current) => SecretsKeys {
+            current,
+            previous,
+            ..SecretsKeys::default()
+        },
+        Err(e) => SecretsKeys {
+            previous,
+            unreadable: Some(crate::diag::cap_chain(&e)),
+            ..SecretsKeys::default()
+        },
+    }
+}
+
 /// Loads the secrets keys, making the current one at first use. A current key that exists but
 /// can't be read is left as it is and reported (`unreadable`), never replaced: the edge then
 /// reports no key and holds `secrets_unavailable` until it is fixed or rotated.

@@ -23,11 +23,16 @@ use picket_edge_helper::iptables::{Family, TableName};
 
 const WAN: &str = "UBIOS_LAN_WAN_USER";
 
-fn found(i: &str, f: &str) -> CatchAllFinding {
+fn found(i: &str, family: &str, f: &str) -> CatchAllFinding {
     CatchAllFinding {
         interface: i.into(),
+        family: family.into(),
         found: f.into(),
     }
+}
+
+fn found_both(i: &str, f: &str) -> Vec<CatchAllFinding> {
+    vec![found(i, "ipv4", f), found(i, "ipv6", f)]
 }
 
 /// Picket's jumps sit together directly above `anchor` (the catch-all or its NFLOG rule).
@@ -70,8 +75,8 @@ fn default_allow() {
     let r = g.apply(&lan());
     let rules = g.chain(Family::V4, WAN);
     assert_only_monitor_above(&rules, "UBIOS default Internal-External allow");
-    // Only the enforce interface reports its catch-all.
-    assert_eq!(r.conditions.fw_catch_all, vec![found("br0", "allow")]);
+    // Only the enforce interface reports its catch-all (IPv6 uses block-all-reject here).
+    assert_eq!(r.conditions.fw_catch_all, vec![found("br0", "ipv4", "allow")]);
     assert!(r.conditions.fw_layout_unknown.is_empty());
     assert!(r.conditions.unifi_conflict.is_empty());
     assert!(r.rules_ok);
@@ -103,7 +108,7 @@ fn block_all_with_action_block_reports_drop() {
     let mut g = unifi("filter-block-all-drop.rules");
     let r = g.apply(&lan());
     assert_jumps_above(&g.chain(Family::V4, WAN), "[FIREWALL_POLICY-D-30000]");
-    assert_eq!(r.conditions.fw_catch_all, vec![found("br0", "drop")]);
+    assert_eq!(r.conditions.fw_catch_all, vec![found("br0", "ipv4", "drop")]);
 }
 
 #[test]
@@ -112,7 +117,7 @@ fn state_limited_block_all_gets_no_jump() {
     let r = g.apply(&lan());
     let rules = g.chain(Family::V4, WAN);
     assert!(!rules.iter().any(|x| x.contains("PICKET")), "{rules:#?}");
-    assert_eq!(r.conditions.fw_catch_all, vec![found("br0", "partial")]);
+    assert_eq!(r.conditions.fw_catch_all, vec![found("br0", "ipv4", "partial")]);
     // The monitor interface's jump has no place either; fw_catch_all is for enforce ones only.
     assert_eq!(r.conditions.fw_layout_unknown, vec!["br10".to_string()]);
     assert!(!r.rules_ok);
@@ -128,7 +133,7 @@ fn earlier_broad_deny_is_a_shadowed_rules_conflict() {
     let rules = g.chain(Family::V4, WAN);
     assert!(pos(&rules, "Block everything") < pos(&rules, "PICKET-MON"));
     assert!(!rules.iter().any(|r| r.contains("PICKET-FWD")), "{rules:#?}");
-    assert_eq!(r.conditions.fw_catch_all, vec![found("br0", "allow")]);
+    assert_eq!(r.conditions.fw_catch_all, vec![found("br0", "ipv4", "allow")]);
 }
 
 #[test]
@@ -145,7 +150,7 @@ fn a_deny_dnat_new_connections_pass_is_no_shadowed_rules_conflict() {
     let rules = g.chain(Family::V4, WAN);
     assert!(pos(&rules, "Block all but port forwards") < pos(&rules, "PICKET-MON"));
     assert!(!rules.iter().any(|r| r.contains("PICKET-FWD")), "{rules:#?}");
-    assert_eq!(r.conditions.fw_catch_all, vec![found("br0", "allow")]);
+    assert_eq!(r.conditions.fw_catch_all, vec![found("br0", "ipv4", "allow")]);
 }
 
 #[test]
@@ -216,7 +221,7 @@ fn policy_landing_between_jump_and_catch_all_moves_the_jump() {
     );
     let ev = g.take_events().repaired.expect("rules_repaired");
     assert!(ev.missing.contains(&"moved4:br10".to_string()));
-    assert!(ev.gap_ms >= 2000);
+    assert!(ev.since_verified_ms >= 2000);
 }
 
 #[test]
@@ -377,7 +382,7 @@ fn allow_policy_below_the_block_all_leaves_it_above_picket() {
     assert_only_monitor_above(&rules, "UBIOS default Internal-External allow");
     assert!(pos(&rules, "30000 Block All\" -j REJECT") < pos(&rules, "PICKET-MON"));
     assert!(pos(&rules, "Allow HTTPS") < pos(&rules, "PICKET-MON"));
-    assert_eq!(r.conditions.fw_catch_all, vec![found("br0", "allow")]);
+    assert_eq!(r.conditions.fw_catch_all, vec![found("br0", "ipv4", "allow")]);
     assert_eq!(r.conditions.unifi_conflict, vec!["shadowed_rules".to_string()]);
     assert!(r.conditions.fw_layout_unknown.is_empty());
     assert!(r.rules_ok);
@@ -471,7 +476,13 @@ fn ambiguous_zone_dispatch_is_an_unknown_layout() {
             .any(|x| x == "-i br10 -j PICKET-MON")
     );
     // A zone chain that sends some of its traffic to a second zone→External chain.
+    // Give br10 a routed IPv6 prefix so IPv6 layout findings apply to both interfaces in the zone.
     let mut g = ids("filter-default-allow.rules");
+    g.b.st().addrs.push(picket_edge_helper::iptables::nat::IfAddr {
+        ifname: "br10".into(),
+        addr: "2001:db8:10::1".parse().expect("valid v6 addr"),
+        prefix: 64,
+    });
     let mut t = g.b.table(Family::V6, TableName::Filter);
     t.chains
         .iter_mut()
@@ -560,7 +571,11 @@ fn ids_default_allow_and_the_hotspot_zone() {
     ]));
     assert_eq!(
         r.conditions.fw_catch_all,
-        vec![found("br0", "allow"), found("br20", "allow")]
+        vec![
+            found("br0", "ipv4", "allow"),
+            found("br20", "ipv4", "allow"),
+            found("br0", "ipv6", "allow"),
+        ]
     );
     assert_only_monitor_above(&g.chain(Family::V4, WAN), "UBIOS_DEFAULT_LAN_WAN");
     // The Guest zone has its own zone→External chain.
@@ -579,7 +594,7 @@ fn ids_default_allow_and_the_hotspot_zone() {
 fn ids_block_all_drop() {
     let mut g = ids("filter-block-all-drop.rules");
     let r = g.apply(&req(&[("br0", FwMode::Enforce)]));
-    assert_eq!(r.conditions.fw_catch_all, vec![found("br0", "drop")]);
+    assert_eq!(r.conditions.fw_catch_all, found_both("br0", "drop"));
     let rules = g.chain(Family::V4, WAN);
     assert_eq!(
         pos(&rules, "-i br0 -j PICKET-FWD") + 1,
@@ -591,7 +606,7 @@ fn ids_block_all_drop() {
 fn ids_state_limited_block_all() {
     let mut g = ids("filter-block-all-state-limited.rules");
     let r = g.apply(&lan());
-    assert_eq!(r.conditions.fw_catch_all, vec![found("br0", "partial")]);
+    assert_eq!(r.conditions.fw_catch_all, found_both("br0", "partial"));
     assert_eq!(r.conditions.fw_layout_unknown, vec!["br10".to_string()]);
     assert!(!g.chain(Family::V4, WAN).iter().any(|x| x.contains("PICKET")));
 }
@@ -824,7 +839,12 @@ fn ucgf_6019_default_allow_silent_drop_and_allow_below_block_all() {
     assert!(r.rules_ok, "{r:?}");
     assert_eq!(
         r.conditions.fw_catch_all,
-        vec![found("br0", "allow"), found("br99", "allow")]
+        vec![
+            found("br0", "ipv4", "allow"),
+            found("br99", "ipv4", "allow"),
+            found("br0", "ipv6", "allow"),
+            found("br99", "ipv6", "allow"),
+        ]
     );
     assert!(r.conditions.fw_layout_unknown.is_empty());
     assert!(r.conditions.unifi_conflict.is_empty());
@@ -855,7 +875,7 @@ fn ucgf_6019_default_allow_silent_drop_and_allow_below_block_all() {
     );
     let r = g.apply(&req(&[("br0", FwMode::Enforce)]));
     assert!(r.rules_ok, "{r:?}");
-    assert_eq!(r.conditions.fw_catch_all, vec![found("br0", "drop")]);
+    assert_eq!(r.conditions.fw_catch_all, found_both("br0", "drop"));
     assert!(r.conditions.unifi_conflict.is_empty());
     for f in [Family::V4, Family::V6] {
         let rules = g.chain(f, "UBIOS_LAN_WAN_USER");
@@ -874,7 +894,7 @@ fn ucgf_6019_default_allow_silent_drop_and_allow_below_block_all() {
     );
     let r = g.apply(&req(&[("br0", FwMode::Enforce)]));
     assert!(r.rules_ok, "{r:?}");
-    assert_eq!(r.conditions.fw_catch_all, vec![found("br0", "allow")]);
+    assert_eq!(r.conditions.fw_catch_all, found_both("br0", "allow"));
     assert_eq!(r.conditions.unifi_conflict, vec!["shadowed_rules".to_string()]);
     let r = g.apply(&req(&[("br0", FwMode::Monitor)]));
     assert!(r.rules_ok, "{r:?}");
@@ -945,4 +965,149 @@ fn ucgf_6019_nat_prerouting_order_and_dnsfilter() {
         resp.conditions.redirect_missing,
         vec!["ipv4".to_string(), "ipv6".to_string()]
     );
+}
+
+#[test]
+fn ipv4_only_interface_omits_ipv6_catch_all_until_global_ipv6_present() {
+    // IPv4 has Block All Reject, IPv6 has Default Allow: an interface with only IPv4 + IPv6
+    // link-local addresses must not emit an IPv6 fw_catch_all finding.
+    let mut g = ucgf(
+        "filter-block-all-reject-silent.rules",
+        "filter6-default-allow.rules",
+    );
+    // Keep only IPv4 and link-local IPv6 addresses on br0.
+    g.b.st().addrs.retain(|a| {
+        a.ifname != "br0"
+            || a.addr.is_ipv4()
+            || matches!(a.addr, std::net::IpAddr::V6(v6) if v6.is_unicast_link_local())
+    });
+    let enforce_br0 = req(&[("br0", FwMode::Enforce)]);
+    let r = g.apply(&enforce_br0);
+    assert!(r.rules_ok, "{r:?}");
+    assert!(
+        r.conditions.fw_catch_all.is_empty(),
+        "IPv4-only interface must not report ipv6 catch-all: {:?}",
+        r.conditions.fw_catch_all
+    );
+
+    // Once br0 gains a global IPv6 prefix, the IPv6 catch-all finding is reported.
+    g.b.st().addrs.push(picket_edge_helper::iptables::nat::IfAddr {
+        ifname: "br0".into(),
+        addr: "2001:db8:1::1".parse().expect("valid v6 addr"),
+        prefix: 64,
+    });
+    g.b.advance(std::time::Duration::from_secs(1));
+    let r = g.apply(&enforce_br0);
+    assert!(r.rules_ok, "{r:?}");
+    assert_eq!(r.conditions.fw_catch_all, vec![found("br0", "ipv6", "allow")]);
+}
+
+#[test]
+fn ipv4_only_interface_omits_ipv6_layout_unknown_until_global_ipv6_present() {
+    // IPv4 has a valid zone-based layout, IPv6 has no zone->External jump: an interface with only
+    // IPv4 + IPv6 link-local addresses must not raise fw_layout_unknown solely for IPv6.
+    let mut g = ucgf(
+        "filter-block-all-reject-silent.rules",
+        "filter6-default-allow.rules",
+    );
+    let legacy_v6 = "*filter\n\
+:INPUT ACCEPT [0:0]\n\
+:FORWARD ACCEPT [0:0]\n\
+:OUTPUT ACCEPT [0:0]\n\
+:UBIOS_FORWARD_IN_USER - [0:0]\n\
+:UBIOS_LAN_IN_USER - [0:0]\n\
+-A UBIOS_FORWARD_IN_USER -i br0 -j UBIOS_LAN_IN_USER\n\
+-A UBIOS_LAN_IN_USER -j RETURN\n\
+COMMIT\n";
+    g.b.set_table(Family::V6, TableName::Filter, legacy_v6);
+    g.b.st().addrs.retain(|a| {
+        a.ifname != "br0"
+            || a.addr.is_ipv4()
+            || matches!(a.addr, std::net::IpAddr::V6(v6) if v6.is_unicast_link_local())
+    });
+    let monitor_br0 = req(&[("br0", FwMode::Monitor)]);
+    let r = g.apply(&monitor_br0);
+    assert!(r.ok, "{r:?}");
+    assert!(
+        r.conditions.fw_layout_unknown.is_empty(),
+        "IPv4-only interface must not report fw_layout_unknown for IPv6: {:?}",
+        r.conditions.fw_layout_unknown
+    );
+
+    // Once br0 gains a global IPv6 prefix, the unknown IPv6 layout is reported.
+    g.b.st().addrs.push(picket_edge_helper::iptables::nat::IfAddr {
+        ifname: "br0".into(),
+        addr: "2001:db8:1::1".parse().expect("valid v6 addr"),
+        prefix: 64,
+    });
+    g.b.advance(std::time::Duration::from_secs(1));
+    let r = g.apply(&monitor_br0);
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.conditions.fw_layout_unknown, vec!["br0".to_string()]);
+}
+
+#[test]
+fn redirect_transitions_and_dns_bypass_flush_conntrack() {
+    let mut g = ucgf(
+        "filter-block-all-reject-log-and-flow.rules",
+        "filter6-block-all-reject-log-and-flow.rules",
+    );
+    let nat_empty = "*nat\n:PREROUTING ACCEPT [0:0]\n:UBIOS_PREROUTING_USER_HOOK - [0:0]\n-A PREROUTING -j UBIOS_PREROUTING_USER_HOOK\nCOMMIT\n";
+    let nat_5335 = fx("ucgf-6.0.19/nat-redirect-present.rules");
+    let nat_5336 = nat_5335.replace("5335", "5336");
+    g.b.set_table(Family::V4, TableName::Nat, nat_empty);
+
+    // 1. Apply redirect before UniFi installs DNAT: not covered yet -> no conntrack flush.
+    let mut r5335 = req(&[("br0", FwMode::Enforce)]);
+    r5335.redirect = vec![RedirectCheck {
+        interfaces: vec!["br0".into()],
+        port: 5335,
+        ipv6: false,
+    }];
+    g.apply(&r5335);
+    assert!(g.b.st().conntrack_flushes.is_empty());
+
+    // 2. UniFi installs DNAT for port 5335 -> coverage flips false->true -> flush br0 IPv4 subnet.
+    g.b.set_table(Family::V4, TableName::Nat, &nat_5335);
+    g.e.pass(Mode::Reassert);
+    let flushes = std::mem::take(&mut g.b.st().conntrack_flushes);
+    assert_eq!(flushes.len(), 1, "{flushes:?}");
+    assert_eq!(flushes[0].0, Family::V4);
+    assert_eq!(flushes[0].1, vec!["192.0.2.0/24".parse().unwrap()]);
+
+    // 3. Repeated pass with unchanged redirect does not flush again.
+    g.e.pass(Mode::Reassert);
+    assert!(g.b.st().conntrack_flushes.is_empty());
+
+    // 4. Redirect moves to port 5336 -> flushes conntrack.
+    g.b.set_table(Family::V4, TableName::Nat, &nat_5336);
+    let mut r5336 = req(&[("br0", FwMode::Enforce)]);
+    r5336.redirect = vec![RedirectCheck {
+        interfaces: vec!["br0".into()],
+        port: 5336,
+        ipv6: false,
+    }];
+    g.apply(&r5336);
+    let flushes = std::mem::take(&mut g.b.st().conntrack_flushes);
+    assert_eq!(flushes.len(), 1, "{flushes:?}");
+    assert_eq!(flushes[0].0, Family::V4);
+
+    // 5. Toggling dns-bypass on and off flushes conntrack on each transition.
+    g.e.dns_bypass(true);
+    assert!(!std::mem::take(&mut g.b.st().conntrack_flushes).is_empty());
+    g.e.dns_bypass(false);
+    assert!(!std::mem::take(&mut g.b.st().conntrack_flushes).is_empty());
+
+    // 6. Unbinding while DNAT is still present waits until UniFi removes the DNAT rule, then flushes.
+    g.apply(&req(&[("br0", FwMode::Enforce)]));
+    assert!(
+        g.b.st().conntrack_flushes.is_empty(),
+        "must not flush before DNAT rule is removed"
+    );
+    g.b.set_table(Family::V4, TableName::Nat, nat_empty);
+    g.e.pass(Mode::Reassert);
+    let flushes = std::mem::take(&mut g.b.st().conntrack_flushes);
+    assert_eq!(flushes.len(), 1, "{flushes:?}");
+    assert_eq!(flushes[0].0, Family::V4);
+    assert_eq!(flushes[0].1, vec!["192.0.2.0/24".parse().unwrap()]);
 }

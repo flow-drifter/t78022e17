@@ -40,14 +40,17 @@ export function LanCA({ ctx }: { ctx: Pick<DetailProps, "demo" | "data" | "chang
         .filter(Boolean),
     ),
   ).sort();
+  const { web, edge_dns } = data.settings.settings;
+  const names = [...(web?.names ?? []), ...(edge_dns?.name ? [edge_dns.name] : [])];
+  const outside = names.find((name) => !proposed.some((zone) => name.endsWith("." + zone)));
   const changedZones = proposed.join() !== ca.zones.join();
-  const issue = proposed.some(
+  const issue = !proposed.length ? "Enter at least one permitted zone, such as home.arpa." : proposed.some(
     (z) => z.length > 253 || !z.includes(".") || z.split(".").some((part) => !/^([a-z0-9][a-z0-9-]{0,61})?[a-z0-9]$/.test(part)),
   )
     ? "Enter DNS zones such as home.arpa."
-    : !proposed.includes("home.arpa")
-      ? "Keep home.arpa while picket.home.arpa and dns.home.arpa use it."
-      : "";
+    : outside
+      ? "Keep a permitted zone for " + outside + " or change the hostname in Administration first."
+      : proposed.includes(edge_dns?.name ?? "") ? "The encrypted DNS hostname cannot be a zone itself." : "";
   function download(crt: boolean) {
     if (crt) saveFile("picket-demo-ca.crt", bytes, "application/x-x509-ca-cert");
     else
@@ -93,8 +96,8 @@ export function LanCA({ ctx }: { ctx: Pick<DetailProps, "demo" | "data" | "chang
           <Router />
           Gateway certificates
         </h2>
-        <p>DoH and DoT · dns.home.arpa</p>
-        {data.edges.map((e) => (
+        <p>{edge_dns?.name ? "DoH and DoT · " + edge_dns.name : "Encrypted DNS is off."}</p>
+        {edge_dns?.name && data.edges.map((e) => (
           <a key={e.id} className="admin-line" {...go.link("unifi", e.gatewayId)}>
             <GatewayLabel data={data} edge={e.id} />
             <span className={e.online ? "green" : "muted"}>
@@ -121,9 +124,7 @@ export function LanCA({ ctx }: { ctx: Pick<DetailProps, "demo" | "data" | "chang
           />
         </label>
         {issue && (
-          <p className="amber" role="alert">
-            {issue}
-          </p>
+          <div role="alert"><Note severity="warning" title="Check permitted zones">{issue}</Note></div>
         )}
         {review && (
           <Note severity="warning">

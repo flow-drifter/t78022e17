@@ -7,6 +7,7 @@ import { LISTED, hex, iso, type DemoState } from "./seed";
 import { intents } from "./intents";
 import { deviceIdOf } from "./unifi";
 import { profileIntentView } from "../src/test/local-core";
+import { badWindow, windowOf } from "./window";
 
 interface Answer {
   status: number;
@@ -15,7 +16,6 @@ interface Answer {
 
 const ok = (body: unknown): Answer => ({ status: 200, body });
 const HOUR = 3_600_000;
-const WINDOW_S: Record<string, number> = { "1h": 3600, "6h": 21_600, "24h": 86_400, "72h": 259_200 };
 
 /** Names the demo's social-network feed lists that devices outside the Kids profile ask for. */
 const SOCIAL: Record<string, { feed: string; rule: string; line: number }> = {
@@ -89,17 +89,17 @@ export function wouldBlocks(s: DemoState, r: LogRecord): { bundle: string; feed:
   return out;
 }
 
-function matching(s: DemoState, q: URLSearchParams, now: number): LogRecord[] {
+function matching(s: DemoState, q: URLSearchParams, span: number, now: number): LogRecord[] {
   const profile = q.get("profile");
   const bundle = q.get("bundle");
-  const from = now - (WINDOW_S[q.get("window") ?? "24h"] ?? 86_400) * 1000;
+  const from = now - span * 1000;
   const edge = q.get("edge");
   return s.logs.filter((r) => Date.parse(r.ts) >= from && r.profile === profile && (!edge || edge === "all" || r.edge === edge) && wouldBlocks(s, r).some((w) => w.bundle === bundle));
 }
 
-function trialResults(s: DemoState, q: URLSearchParams, now: number) {
+function trialResults(s: DemoState, q: URLSearchParams, span: number, now: number) {
   const bundle = q.get("bundle") ?? "";
-  const records = matching(s, q, now);
+  const records = matching(s, q, span, now);
   const tally = (key: (r: LogRecord) => string | null | undefined) => {
     const counts = new Map<string, number>();
     for (const r of records) {
@@ -124,8 +124,7 @@ function trialResults(s: DemoState, q: URLSearchParams, now: number) {
 }
 
 /** `trial_would_block`: one line per profile and bundle on trial, counted when each query happened. */
-function trialMetric(s: DemoState, q: URLSearchParams, now: number) {
-  const span = WINDOW_S[q.get("window") ?? "24h"] ?? 86_400;
+function trialMetric(s: DemoState, q: URLSearchParams, span: number, now: number) {
   const step = span <= 3600 ? 60 : span <= 21_600 ? 300 : span <= 86_400 ? 900 : 3600;
   const start = Math.floor((now / 1000 - span) / step) * step;
   const n = Math.ceil(span / step);
@@ -151,7 +150,8 @@ const refused = (issues: { field?: string; code: string; message: string }[], pr
   body: { error: { code: "validation", message: "the change was refused", issues: issues.map((i) => ({ severity: "error", entity: "profile", id: profile, ...i })) } },
 });
 
-const isProfileId = (id: string) => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(id);
+const isDnsLabel = (s: string) => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(s);
+const isProfileId = (id: string) => isDnsLabel(id) && !id.endsWith("-all");
 
 /** What changed between two saved profiles, as the journal records it. */
 function diffOf(before: ProfileDef, after: ProfileDef): Record<string, { before: unknown; after: unknown }> {
@@ -175,8 +175,11 @@ function followTrials(p: Protect, profile: string, before: string[], after: stri
 export function protect(s: DemoState, method: string, path: string, seg: string[], q: URLSearchParams, body: unknown, now: number, publish: () => void): Answer | null {
   const p = protectOf(s);
   if (method === "GET") {
-    if (path === "/trial-results") return ok(trialResults(s, q, now));
-    if (path === "/metrics" && q.get("series") === "trial_would_block") return ok(trialMetric(s, q, now));
+    if (path === "/trial-results" || (path === "/metrics" && q.get("series") === "trial_would_block")) {
+      const span = windowOf(q);
+      if (span === null) return badWindow;
+      return ok(path === "/trial-results" ? trialResults(s, q, span, now) : trialMetric(s, q, span, now));
+    }
     if (path === "/config-changes") {
       const older = (s.fixtures["/config-changes"] as { items: ConfigChange[] }).items;
       const limit = Math.min(Number(q.get("limit") ?? 100) || 100, 500);
@@ -207,11 +210,15 @@ export function protect(s: DemoState, method: string, path: string, seg: string[
   const def = body as ProfileDef;
   if (method === "POST" && seg.length === 1) {
     const id = def.id ?? "";
+    const dnsName = def.dns_name ?? id;
     if (!isProfileId(id)) return refused([{ field: "id", code: "bad_profile_id", message: `"${id}" is not a profile id` }], id);
+    if (!isDnsLabel(dnsName)) return refused([{ field: "dns_name", code: "bad_dns_name", message: `"${dnsName}" is not a valid DNS name` }], id);
     if (s.profiles.some((x) => x.id === id)) return { status: 409, body: { error: { code: "conflict", message: `a profile with the id ${id} exists` } } };
+    if (s.profiles.some((x) => (x.dns_name || x.id) === dnsName)) return refused([{ field: "dns_name", code: "duplicate_dns_name", message: `another profile uses the DNS name "${dnsName}"` }], id);
     // The body is the profile's intent (#71): it is kept, and the profile runs with what it resolves to.
-    intents(s, "profiles").set(id, { ...(def as Record<string, unknown>), system: false });
-    const created = { ...(profileIntentView({ ...(def as Record<string, unknown>), system: false }).effective as ProfileDef), system: false };
+    const nextIntent = { ...(def as Record<string, unknown>), dns_name: dnsName, system: false };
+    intents(s, "profiles").set(id, nextIntent);
+    const created = { ...(profileIntentView(nextIntent).effective as ProfileDef), system: false };
     s.profiles.push(created);
     followTrials(p, id, [], created.trial_bundles ?? [], now);
     p.journal.unshift(change(++p.seq, now, id, { op: "create", after: created }));
@@ -224,8 +231,11 @@ export function protect(s: DemoState, method: string, path: string, seg: string[
   if (method === "PUT") {
     // The body is the profile's intent (#71): it is kept, and the profile runs with what it resolves to.
     // Kept only once the save is taken: a refused one changes nothing, its view included.
-    const intent = { ...(def as Record<string, unknown>), id: before.id, system: before.system };
-    const after = { ...(profileIntentView(intent).effective as ProfileDef), id: before.id, system: before.system };
+    const dnsName = def.dns_name ?? before.dns_name ?? before.id ?? "";
+    if (!isDnsLabel(dnsName)) return refused([{ field: "dns_name", code: "bad_dns_name", message: `"${dnsName}" is not a valid DNS name` }], seg[1]);
+    if (s.profiles.some((x) => x.id !== before.id && (x.dns_name || x.id) === dnsName)) return refused([{ field: "dns_name", code: "duplicate_dns_name", message: `another profile uses the DNS name "${dnsName}"` }], seg[1]);
+    const intent = { ...(def as Record<string, unknown>), id: before.id, dns_name: dnsName, system: before.system };
+    const after = { ...(profileIntentView(intent).effective as ProfileDef), id: before.id, dns_name: dnsName, system: before.system };
     const twice = (after.trial_bundles ?? []).filter((b) => (after.block ?? []).includes(b));
     if (twice.length > 0) return refused([{ field: "trial_bundles", code: "trial_in_block", message: `${twice.join(", ")} is also a block bundle of the profile` }], seg[1]);
     intents(s, "profiles").set(before.id ?? seg[1], intent);

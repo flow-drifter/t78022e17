@@ -2589,6 +2589,80 @@ async fn a_hand_resolved_public_suffix_warning_survives_a_restart() {
     assert_eq!(a.details["added"], json!(["me.uk"]));
 }
 
+/// Public-suffix guardrail splits ICANN suffixes (Warning) from PSL private-section entries
+/// (Info), keeping their dedupe keys, resolution states, and API listings independent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn public_suffix_splits_icann_warnings_from_private_info() {
+    let c = core().await;
+    manual_feed(&c, "ps", json!({})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "ps1",
+        json!({"id": "ps1", "name": "ps1", "feeds": [{"feed": "ps"}]}),
+    )
+    .await;
+    save(&c, "ps", "||com.au^\n||duckdns.org^\n||normal.example^\n").await;
+    build(&c, "ps1").await.unwrap();
+
+    let icann_key = psl_key("ps1", "ps");
+    let private_key = "bundle_guardrail:ps1:public_suffix_private:ps";
+    let icann = alert_of(&c, &icann_key).await;
+    assert!(is_open(&icann));
+    assert_eq!(icann.severity, picket_core::alerts::Severity::Warning);
+    assert_eq!(icann.details["warning"], "public_suffix");
+    assert_eq!(icann.details["section"], "icann");
+    assert_eq!(icann.details["suffixes"], 1);
+    assert_eq!(icann.details["preview"], json!(["com.au"]));
+
+    let priv_alert = alert_of(&c, private_key).await;
+    assert!(is_open(&priv_alert));
+    assert_eq!(priv_alert.severity, picket_core::alerts::Severity::Info);
+    assert_eq!(priv_alert.details["warning"], "public_suffix");
+    assert_eq!(priv_alert.details["section"], "private");
+    assert_eq!(priv_alert.details["suffixes"], 1);
+    assert_eq!(priv_alert.details["preview"], json!(["duckdns.org"]));
+
+    // Resolving the ICANN warning stays resolved even when a new PSL private suffix enters.
+    resolve_by_hand(&c, &icann_key).await;
+    save(
+        &c,
+        "ps",
+        "||com.au^\n||duckdns.org^\n||blogspot.com^\n||normal.example^\n",
+    )
+    .await;
+    build(&c, "ps1").await.unwrap();
+    assert!(
+        !is_open(&alert_of(&c, &icann_key).await),
+        "new private suffix must not reopen a resolved ICANN warning"
+    );
+    let priv_alert = alert_of(&c, private_key).await;
+    assert!(is_open(&priv_alert));
+    assert_eq!(priv_alert.details["suffixes"], 2);
+
+    // Section filter on GET /bundles/{id}/public-suffixes.
+    let (st, v_icann) = get(&c, "/bundles/ps1/public-suffixes?feed=ps&section=icann").await;
+    assert_eq!(st, 200, "{v_icann}");
+    assert_eq!(v_icann["total"], 1);
+    assert_eq!(v_icann["items"][0]["suffix"], "com.au");
+    assert_eq!(v_icann["items"][0]["section"], "icann");
+
+    let (st, v_priv) = get(&c, "/bundles/ps1/public-suffixes?feed=ps&section=private").await;
+    assert_eq!(st, 200, "{v_priv}");
+    assert_eq!(v_priv["total"], 2);
+    let priv_suffixes: Vec<&str> = v_priv["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["suffix"].as_str().unwrap())
+        .collect();
+    assert_eq!(priv_suffixes, vec!["blogspot.com", "duckdns.org"]);
+    assert_eq!(v_priv["items"][0]["section"], "private");
+
+    let (st, _) = get(&c, "/bundles/ps1/public-suffixes?section=invalid").await;
+    assert_eq!(st, 400);
+}
+
 /// Stops `c` and starts a core on a copy of its data directory.
 async fn restarted(c: Core) -> Core {
     c.stop.cancel();

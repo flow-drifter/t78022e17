@@ -1,6 +1,7 @@
 import { escapeControl } from "../src/lib/text";
 import { required } from "../demo/required";
 import { timestamp, relativeTime } from "./time";
+import { FeedHistory } from "./checks";
 import { FeedRecords } from "./records";
 import { checksFor } from "./safety";
 import { icons } from "./icons";
@@ -27,7 +28,7 @@ import {
   preset,
   recent,
   rangeLabel,
-  reason,
+  reason, assignmentAtQuery,
   mainBinding,
   matchesUpdate,
   providerFailure,
@@ -56,7 +57,7 @@ import {
   Section,
   State,
 } from "./shared";
-import { DeviceDetails, NetworkDetails, StationList, type DetailProps } from "./inventory";
+import { DeviceDetails, NetworkDetails, StationList, TopDomains, type DetailProps } from "./inventory";
 import { DeviceLabel, GatewayLabel, UnknownDevice } from "./shared";
 
 export const profileRole = (p: Profile, id: string) =>
@@ -224,6 +225,7 @@ export function ProfileDetails({ p, ctx }: { p: Profile; ctx: DetailProps }) {
               <Section title="Recent queries">
                 <QueryList data={data} logs={logs} go={go} scope={"profile:" + p.id} />
               </Section>
+              <TopDomains logs={logs} data={data} />
               <ProfileCheck key={p.id} p={p} ctx={ctx} />
             </>,
           ],
@@ -387,6 +389,7 @@ export function FeedDetails({ f, ctx }: { f: Feed; ctx: DetailProps }) {
                   ]}
                 />
               </Section>
+              <FeedHistory demo={ctx.demo} feed={f} />
               {f.provider && <Trend f={f} />}
             </>,
           ],
@@ -641,6 +644,7 @@ function Record({ l, ctx }: { l: Log; ctx: DetailProps }) {
             ["Device", device ? <DeviceLabel device={device} go={go} /> : <UnknownDevice />],
             ["Gateway", <GatewayLabel data={data} edge={l.edge} go={go} />],
             ["Profile", <ProfileLabel data={data} id={l.profile} go={go} />],
+            ["Assignment", assignmentAtQuery(l)],
             ["Response", l.rcode],
             ["Answer", l.answers.map(data.display).join(", ") || "—"],
             ["Cached answer", cachedAnswer(l.upstream)],

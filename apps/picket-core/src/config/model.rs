@@ -178,7 +178,8 @@ pub enum ProfileColour {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct ProfileDef {
-    /// A DNS label that never changes; it appears in DoH URLs and DoT names.
+    /// Internal identifier that never changes; UniFi groups and tags, policy tags (`$ctag`),
+    /// browser lists and URLs key on it. Use `dns_name` to change the DoH URL and DoT name.
     pub id: String,
     pub name: String,
     /// What it is shown in on every page. Nothing but the UI reads it.
@@ -1220,6 +1221,10 @@ pub struct BundleDef {
     /// Block bundles only: the hot part's cap for `auto` feeds; null = no cap.
     #[schemars(extend("x-picket" = {"applies_when": {"purpose": ["block"]}}))]
     pub hot_max_mib: Option<u32>,
+    /// Block and allow bundles only: publish a generated Suricata >= 8.0.7 dataset ruleset
+    /// archive at `/lists/<id>.suricata.tar.gz`.
+    #[schemars(extend("x-picket" = {"applies_when": {"purpose": ["block", "allow"]}}))]
+    pub suricata_rules: bool,
     /// System bundles can be edited but not deleted (read-only).
     pub system: bool,
 }
@@ -1234,6 +1239,7 @@ impl Default for BundleDef {
             feeds: vec![],
             max_shard_keys: 1_000_000,
             hot_max_mib: None,
+            suricata_rules: false,
             system: false,
         }
     }

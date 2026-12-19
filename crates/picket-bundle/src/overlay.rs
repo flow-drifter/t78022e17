@@ -360,6 +360,7 @@ impl<V: OverlayValue + Clone> HashOverlay<V> {
     }
 
     /// The longest probe run a hit can take (tests: a keyed mix keeps it short).
+    #[cfg(test)]
     pub fn longest_probe(&self) -> usize {
         let mut longest = 0usize;
         for (i, s) in self.slots.iter().enumerate() {
@@ -374,6 +375,7 @@ impl<V: OverlayValue + Clone> HashOverlay<V> {
 
     /// The mean number of slots a miss reads, over every home slot (tests and measurements:
     /// review round 2, CR5).
+    #[cfg(test)]
     pub fn mean_miss_probes(&self) -> f64 {
         let cap = self.slots.len();
         if self.len == 0 || cap == 0 {

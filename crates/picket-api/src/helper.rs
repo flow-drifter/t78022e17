@@ -144,7 +144,9 @@ pub mod kind {
     pub const DISABLE: &str = "disable";
     pub const ENABLE: &str = "enable";
     /// Local recovery (root only, `picket-edge-helper dns-bypass on|off`): port-53 traffic skips
-    /// every nat rule, UniFi's DNS redirects included, and reaches what it was sent to.
+    /// every nat rule (UniFi's DNS redirects included), suspends `PICKET-DNS6`, and accepts
+    /// non-WAN client `:53` traffic in the filter table (gateway `INPUT` per non-WAN interface and
+    /// non-WAN zone→External chains) while preserving WAN-in blocks and inter-VLAN isolation.
     pub const DNS_BYPASS_ON: &str = "dns_bypass_on";
     pub const DNS_BYPASS_OFF: &str = "dns_bypass_off";
     pub const ENSURE: &str = "ensure";
@@ -205,6 +207,12 @@ pub struct ApplyRequest {
     /// networks. An interface is in at most one.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub redirect: Vec<RedirectCheck>,
+    /// True when UniFi's managed `PicketEdge:DNS-Ext:*` firewall policies are armed across all
+    /// zones and handle IPv4/IPv6 `:853` (DoT/DoQ), so `PICKET-DNS6` omits `:853/tcp` and admin
+    /// DoT `ALLOW` policies in UniFi apply symmetrically to IPv4 and IPv6. Defaults to `false`
+    /// (fail-closed: `PICKET-DNS6` rejects IPv6 `:853/tcp` independently of UniFi).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unifi_dot_managed: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -456,6 +464,8 @@ pub struct LocalDst {
 #[serde(default)]
 pub struct CatchAllFinding {
     pub interface: String,
+    /// `ipv4` or `ipv6`.
+    pub family: String,
     /// `allow`, `drop` or `partial`.
     pub found: String,
 }
@@ -467,9 +477,9 @@ pub struct RulesRepaired {
     /// `jump6:<if>`, `dns6:<if>`, and `moved4:<if>` / `moved6:<if>` / `moved-dns6:<if>` for a
     /// jump moved back above its catch-all.
     pub missing: Vec<String>,
-    /// Upper bound of the repair gap: milliseconds since the repaired objects were last seen
-    /// in place (the largest among them).
-    pub gap_ms: u64,
+    /// Upper bound since the repaired objects were last verified in place (milliseconds; largest
+    /// among the repaired objects), not proven downtime.
+    pub since_verified_ms: u64,
     pub recreated_sets: Vec<String>,
 }
 

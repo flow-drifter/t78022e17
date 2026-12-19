@@ -483,11 +483,15 @@ impl Drop for Captured {
     }
 }
 
-/// Installs core's `tracing` subscriber: the `PICKET_CORE_LOG` filter (default `info`), lines
-/// redacted on their way to stderr and to [`BUFFER`].
+/// Default tracing filter when `PICKET_CORE_LOG` is unset: keeps info logs while silencing
+/// per-query `hickory_net::dnssec` WARN noise for unsigned responses lacking NSEC/NSEC3 records.
+const DEFAULT_LOG_FILTER: &str = "info,hickory_net::dnssec=error";
+
+/// Installs core's `tracing` subscriber: the `PICKET_CORE_LOG` filter (default
+/// `info,hickory_net::dnssec=error`), lines redacted on their way to stderr and to [`BUFFER`].
 pub fn init() {
     let filter = tracing_subscriber::EnvFilter::try_from_env("PICKET_CORE_LOG")
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(DEFAULT_LOG_FILTER));
     #[expect(
         clippy::let_underscore_must_use,
         reason = "global tracing subscriber may already be initialized"

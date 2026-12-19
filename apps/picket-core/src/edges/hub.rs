@@ -14,13 +14,17 @@
 //!   registry refresh closes every session whose key went away. An admission's early registry
 //!   entry is skipped when a refresh ran since its database read ([`Hub::note_registered`]), so a
 //!   replaced key never returns to the registry.
-//! - **Session message rates** (README §2, Bounded; api.md §3: a heartbeat every 30 s): an
-//!   edge's heartbeat is stored at most once per [`HEARTBEAT_STORE_EVERY`], counted from the
-//!   arrival of the last stored one; one arriving sooner only updates the live copy, and the next
-//!   one after the interval is stored (running totals lose nothing). One naming a new redirect
-//!   target is stored at once, as DNS fails until the redirect follows, but only one of those per
-//!   interval. Hellos are admitted per edge
-//!   by a token bucket ([`HELLO_BURST`], [`HELLO_REFILL`]), so a reconnect loop can't add boots
+//! - **Session message rates:** an edge's heartbeat is stored at most once per
+//!   [`HEARTBEAT_STORE_EVERY`], counted from the arrival of the last stored one; one arriving
+//!   sooner only updates the live copy, and the next one after the interval is stored (running
+//!   totals lose nothing). One naming a new redirect target gets a dedicated early store per
+//!   interval, and controller state transitions (NAT results/rules or controller write results)
+//!   share a separate bounded allowance of [`HEARTBEAT_NAT_EARLY_MAX`] early stores per interval,
+//!   and active UniFi assignment changes get their own bounded allowance of
+//!   [`HEARTBEAT_ASSIGNMENT_EARLY_MAX`] early stores per interval so controller NAT transitions
+//!   cannot starve assignment status updates (or a new listener target) while keeping database
+//!   writes bounded.
+//!   Hellos are admitted per edge by a token bucket ([`HELLO_BURST`], [`HELLO_REFILL`]), so a reconnect loop can't add boots
 //!   or tie up the writer; a hello takes a token only once its key is checked
 //!   ([`Hub::register`]), so a replaced key can't spend the edge's share.
 //! - **Incarnations:** each registration (an edge registered with a key) has a number from a
@@ -56,10 +60,36 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
-/// An edge's heartbeats are stored at most this often (README §2, Bounded). The edge sends one
-/// every 30 s (api.md §3); a little less leaves room for jitter. Policy choice: the spec gives
-/// no number.
+/// An edge's heartbeats are stored at most this often; the edge sends one every 30 s, so a
+/// slightly shorter interval leaves room for jitter.
 pub const HEARTBEAT_STORE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
+/// Most controller-state-change heartbeats (NAT transitions or controller write results) stored
+/// sooner than [`HEARTBEAT_STORE_EVERY`] before normal interval pacing resumes (separate from the
+/// dedicated early slot reserved for a new redirect target so controller churn cannot delay a
+/// listener target update). Three covers marker reservation, controller acceptance, and final
+/// verification in one flow.
+pub const HEARTBEAT_NAT_EARLY_MAX: u8 = 3;
+/// Most UniFi assignment-change heartbeats stored sooner than [`HEARTBEAT_STORE_EVERY`] before
+/// normal interval pacing resumes, kept separate from [`HEARTBEAT_NAT_EARLY_MAX`] so a single
+/// bind's NAT transitions (marker reservation, controller acceptance, verification) cannot starve
+/// assignment status updates.
+pub const HEARTBEAT_ASSIGNMENT_EARLY_MAX: u8 = 3;
+
+/// Reasons a heartbeat may be stored ahead of [`HEARTBEAT_STORE_EVERY`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HeartbeatEarly {
+    pub new_target: bool,
+    pub controller_changed: bool,
+    pub assignment_changed: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StoredHeartbeat {
+    last: tokio::time::Instant,
+    target_early: bool,
+    nat_early: u8,
+    assignment_early: u8,
+}
 /// Hellos an edge may send in a burst (each is a session start: a boot row, a transaction) …
 pub const HELLO_BURST: f64 = 10.0;
 /// … and how often it earns one more. The edge reconnects with backoff from 1 s to 60 s, so a
@@ -182,8 +212,15 @@ pub struct EdgeLive {
     /// Registered key of the session that supplied the hello (core-local evidence).
     pub hello_key: Option<String>,
     pub heartbeat: Option<Arc<Heartbeat>>,
-    /// When core received the last heartbeat.
+    /// When core received the last heartbeat in this process (`None` after a restart until one
+    /// arrives).
     pub heartbeat_at: Option<Timestamp>,
+    /// When core received the last stored heartbeat (`edge_status.heartbeat_at`).
+    pub stored_heartbeat_at: Option<Timestamp>,
+    /// Controller NAT results as last stored (`on_hello` or a stored heartbeat; persisted in
+    /// `edge_status.applied_json`), so unstored timestamp-only heartbeats do not shift `nat[].at`
+    /// and a restart after a hello does not resurrect older heartbeat results.
+    pub stored_controller_nat: std::collections::BTreeMap<String, picket_api::unifi_nat::NatResult>,
     /// The last hello or heartbeat (wall clock, for display and after a restart).
     pub last_seen: Option<Timestamp>,
     /// The last heartbeat on the monotonic clock (README §2 Clocks); `None` after a restart
@@ -520,9 +557,8 @@ pub struct Hub {
     /// Each registration's incarnation, replaced whole by each refresh (lock-free to read).
     incarnations: ArcSwap<Incarnations>,
     sessions_replaced: AtomicU64,
-    /// When each edge's last heartbeat was stored (monotonic).
-    /// Each edge's last stored heartbeat: when it arrived, and whether that was within the interval.
-    stored_heartbeat: Mutex<HashMap<String, (tokio::time::Instant, bool)>>,
+    /// Each edge's last stored heartbeat and early-store allowances within the current interval.
+    stored_heartbeat: Mutex<HashMap<String, StoredHeartbeat>>,
     heartbeat_every_ms: AtomicU64,
     /// Each edge's hello tokens and when they were last topped up.
     hellos: Mutex<HashMap<String, (tokio::time::Instant, f64)>>,
@@ -881,18 +917,26 @@ impl Hub {
         })
     }
 
-    // -- session message rates (README §2, Bounded) -----------------------------------------
+    // -- session message rates ---------------------------------------------------------------
 
-    /// True when `edge`'s heartbeat that arrived at `arrived` should be stored: none stored yet, or the last stored
-    /// one arrived at least the interval ago. One that names a redirect target the last one didn't
-    /// (`new_target`) may come sooner, once.
-    pub fn heartbeat_due(&self, edge: &str, arrived: tokio::time::Instant, new_target: bool) -> bool {
+    /// True when `edge`'s heartbeat that arrived at `arrived` should be stored: none stored yet,
+    /// or the last stored one arrived at least the interval ago. A new redirect target
+    /// (`new_target`) gets one dedicated early store per interval, meaningful controller
+    /// transitions (`controller_changed`: NAT results/rules or controller write results) share a
+    /// separate bounded allowance of [`HEARTBEAT_NAT_EARLY_MAX`] early stores per interval, and
+    /// active UniFi assignment transitions (`assignment_changed`) get their own bounded allowance
+    /// of [`HEARTBEAT_ASSIGNMENT_EARLY_MAX`] so NAT phases in a binding flow cannot starve
+    /// assignment persistence or redirect target updates.
+    pub fn heartbeat_due(&self, edge: &str, arrived: tokio::time::Instant, early: HeartbeatEarly) -> bool {
         let every = self.heartbeat_interval();
         self.stored_heartbeat
             .lock()
             .map(|m| {
-                m.get(edge).is_none_or(|(t, early)| {
-                    arrived.saturating_duration_since(*t) >= every || (new_target && !early)
+                m.get(edge).is_none_or(|s| {
+                    arrived.saturating_duration_since(s.last) >= every
+                        || (early.new_target && !s.target_early)
+                        || (early.controller_changed && s.nat_early < HEARTBEAT_NAT_EARLY_MAX)
+                        || (early.assignment_changed && s.assignment_early < HEARTBEAT_ASSIGNMENT_EARLY_MAX)
                 })
             })
             .unwrap_or(true)
@@ -900,16 +944,32 @@ impl Hub {
 
     /// Records that a heartbeat of `edge` that arrived at `arrived` was stored. The interval
     /// runs from its arrival, not from its commit, so a writer running behind doesn't make the
-    /// next heartbeat early (api.md §3: one every 30 s).
-    pub fn heartbeat_stored(&self, edge: &str, arrived: tokio::time::Instant) {
+    /// next heartbeat early.
+    pub fn heartbeat_stored(&self, edge: &str, arrived: tokio::time::Instant, early: HeartbeatEarly) {
         if let Ok(mut m) = self.stored_heartbeat.lock() {
             let every = self.heartbeat_interval();
             m.entry(edge.to_string())
-                .and_modify(|(t, early)| {
-                    *early = arrived.saturating_duration_since(*t) < every;
-                    *t = (*t).max(arrived);
+                .and_modify(|s| {
+                    if arrived.saturating_duration_since(s.last) >= every {
+                        s.target_early = false;
+                        s.nat_early = 0;
+                        s.assignment_early = 0;
+                    } else if early.new_target && !s.target_early {
+                        s.target_early = true;
+                    } else if early.controller_changed && s.nat_early < HEARTBEAT_NAT_EARLY_MAX {
+                        s.nat_early = s.nat_early.saturating_add(1);
+                    } else if early.assignment_changed && s.assignment_early < HEARTBEAT_ASSIGNMENT_EARLY_MAX
+                    {
+                        s.assignment_early = s.assignment_early.saturating_add(1);
+                    }
+                    s.last = s.last.max(arrived);
                 })
-                .or_insert((arrived, false));
+                .or_insert(StoredHeartbeat {
+                    last: arrived,
+                    target_early: false,
+                    nat_early: 0,
+                    assignment_early: 0,
+                });
         }
     }
 
@@ -1075,15 +1135,6 @@ impl Hub {
         self.sessions_replaced.load(Ordering::Relaxed)
     }
 
-    /// Closes every session (shutdown).
-    pub fn close_all(&self) {
-        if let Ok(s) = self.sessions.lock() {
-            for slot in s.values() {
-                slot.close.cancel();
-            }
-        }
-    }
-
     // -- live state --------------------------------------------------------------------------
 
     /// A copy of `edge`'s live state.
@@ -1144,7 +1195,8 @@ impl Hub {
     pub fn load_live(&self, c: &Connection) -> rusqlite::Result<()> {
         let mut st = c.prepare(
             "SELECT s.edge_id, s.last_seen, s.versions_json, s.conditions_json, s.heartbeat_json,
-                    s.update_result_json, s.hello_json, s.interfaces_json, json_extract(s.hello_json, '$.reported_key')
+                    s.heartbeat_at, s.applied_json, s.update_result_json, s.hello_json, s.interfaces_json,
+                    json_extract(s.hello_json, '$.reported_key')
              FROM edge_status s JOIN edges e ON e.id = s.edge_id",
         )?;
         let rows = st.query_map([], |r| {
@@ -1158,23 +1210,40 @@ impl Hub {
                 r.get::<_, Option<String>>(6)?,
                 r.get::<_, Option<String>>(7)?,
                 r.get::<_, Option<String>>(8)?,
+                r.get::<_, Option<String>>(9)?,
+                r.get::<_, Option<String>>(10)?,
             ))
         })?;
         let mut map = HashMap::new();
         for row in rows.filter_map(Result::ok) {
-            let (edge, last_seen, versions, conditions, heartbeat, update, hello, interfaces, hello_key) =
-                row;
+            let (
+                edge,
+                last_seen,
+                versions,
+                conditions,
+                heartbeat,
+                heartbeat_at,
+                applied,
+                update,
+                hello,
+                interfaces,
+                hello_key,
+            ) = row;
             fn parse<T: for<'de> Deserialize<'de>>(s: Option<String>) -> Option<T> {
                 s.and_then(|s| serde_json::from_str(&s).ok())
             }
             let heartbeat: Option<Heartbeat> = parse(heartbeat);
+            let applied: Applied = parse(applied).unwrap_or_default();
+            let stored_controller_nat = applied.controller_nat.clone();
             let live = EdgeLive {
                 hello: parse(hello),
                 hello_key,
-                applied: heartbeat.as_ref().map(|h| h.applied.clone()).unwrap_or_default(),
+                applied,
                 have: heartbeat.as_ref().map(|h| h.have.clone()).unwrap_or_default(),
                 heartbeat: heartbeat.map(Arc::new),
                 heartbeat_at: None,
+                stored_heartbeat_at: heartbeat_at.as_deref().and_then(crate::util::parse_ts),
+                stored_controller_nat,
                 last_seen: last_seen.as_deref().and_then(crate::util::parse_ts),
                 last_seen_mono: None,
                 conditions: parse(conditions).unwrap_or_default(),
@@ -1400,16 +1469,73 @@ mod tests {
         let hub = Hub::new();
         let first = tokio::time::Instant::now();
         let every = hub.heartbeat_interval();
-        assert!(hub.heartbeat_due("e1", first, false));
-        hub.heartbeat_stored("e1", first);
-        assert!(!hub.heartbeat_due("e1", first + every / 2, false));
-        assert!(hub.heartbeat_due("e2", first, false));
-        // A new redirect target is stored sooner, once per interval.
-        let early = first + every / 2;
-        assert!(hub.heartbeat_due("e1", early, true));
-        hub.heartbeat_stored("e1", early);
-        assert!(!hub.heartbeat_due("e1", early + every / 2, true));
-        assert!(hub.heartbeat_due("e1", early + every, false));
+        let plain = HeartbeatEarly::default();
+        let nat = HeartbeatEarly {
+            controller_changed: true,
+            ..Default::default()
+        };
+        let asgn = HeartbeatEarly {
+            assignment_changed: true,
+            ..Default::default()
+        };
+        let target = HeartbeatEarly {
+            new_target: true,
+            ..Default::default()
+        };
+        assert!(hub.heartbeat_due("e1", first, plain));
+        hub.heartbeat_stored("e1", first, plain);
+        assert!(!hub.heartbeat_due("e1", first + every / 2, plain));
+        assert!(hub.heartbeat_due("e2", first, plain));
+        // NAT transitions get their own bounded early allowance that cannot starve assignments or
+        // a new target.
+        let mut last = first;
+        for step in 1..=u32::from(HEARTBEAT_NAT_EARLY_MAX) {
+            let early = first + std::time::Duration::from_secs(u64::from(step));
+            assert!(!hub.heartbeat_due("e1", early, plain));
+            assert!(hub.heartbeat_due("e1", early, nat), "nat early #{step}");
+            hub.heartbeat_stored("e1", early, nat);
+            last = early;
+        }
+        assert!(
+            !hub.heartbeat_due("e1", last + std::time::Duration::from_secs(1), nat),
+            "NAT early allowance is bounded"
+        );
+        // Even after NAT early stores are exhausted, assignment transitions still get their own
+        // bounded allowance immediately.
+        for step in 1..=u32::from(HEARTBEAT_ASSIGNMENT_EARLY_MAX) {
+            let early = last + std::time::Duration::from_secs(u64::from(step));
+            assert!(hub.heartbeat_due("e1", early, asgn), "assignment early #{step}");
+            hub.heartbeat_stored("e1", early, asgn);
+        }
+        last += std::time::Duration::from_secs(u64::from(HEARTBEAT_ASSIGNMENT_EARLY_MAX));
+        assert!(
+            !hub.heartbeat_due("e1", last + std::time::Duration::from_secs(1), asgn),
+            "assignment early allowance is bounded"
+        );
+        // Even after NAT and assignment early stores are exhausted, a newly proved redirect target
+        // still gets its dedicated early store immediately, once per interval.
+        let target_at = last + std::time::Duration::from_secs(2);
+        assert!(hub.heartbeat_due("e1", target_at, target));
+        hub.heartbeat_stored("e1", target_at, target);
+        assert!(
+            !hub.heartbeat_due("e1", target_at + every / 2, target),
+            "target early allowance is one per interval"
+        );
+        let after_interval = target_at + every;
+        assert!(hub.heartbeat_due("e1", after_interval, plain));
+        hub.heartbeat_stored("e1", after_interval, plain);
+        assert!(
+            hub.heartbeat_due("e1", after_interval + every / 2, target),
+            "target allowance resets after a full interval"
+        );
+        assert!(
+            hub.heartbeat_due("e1", after_interval + every / 2, nat),
+            "NAT allowance resets after a full interval"
+        );
+        assert!(
+            hub.heartbeat_due("e1", after_interval + every / 2, asgn),
+            "assignment allowance resets after a full interval"
+        );
         let admitted = (0..50).filter(|_| hub.admit_hello("e1")).count();
         assert_eq!(admitted, HELLO_BURST as usize);
         assert!(hub.admit_hello("e2"), "each edge has its own share");

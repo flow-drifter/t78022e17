@@ -162,6 +162,7 @@ fn problems(
     deletions: &[Deletion],
     failed: &[(&WriteOp, &store::WriteRow)],
 ) -> Vec<RaiseSpec> {
+    let edge_name = model.edges.get(edge).map_or(edge, |e| e.name.as_str());
     let alert = |key: String, title: String, details: serde_json::Value| {
         RaiseSpec::new(
             ALERT,
@@ -183,7 +184,7 @@ fn problems(
             }
             out.push(alert(
                 g.id.clone(),
-                format!("Edge {edge}: UniFi {} {:?} matches no profile", word(kind), g.name),
+                format!("Edge {edge_name}: UniFi {} {:?} matches no profile", word(kind), g.name),
                 serde_json::json!({"edge": edge, "kind": kind, "id": g.id, "name": g.name, "reason": "untracked"}),
             ));
         }
@@ -198,7 +199,7 @@ fn problems(
         out.push(alert(
             format!("{what}:{}:{name}", word(*kind)),
             format!(
-                "Edge {edge}: Picket couldn't {what} the UniFi {} {name:?}",
+                "Edge {edge_name}: Picket couldn't {what} the UniFi {} {name:?}",
                 word(*kind)
             ),
             serde_json::json!({"edge": edge, "kind": kind, "name": name, "reason": what, "error": w.error}),

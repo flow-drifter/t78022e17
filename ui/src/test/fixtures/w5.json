@@ -610,6 +610,18 @@
      }
     },
     {
+     "id": "cloudflare-security",
+     "description": "Asks Cloudflare's malware-blocking resolver (1.1.1.2) whether it blocks a name: known malware and phishing sites. Tests itself every hour.",
+     "title": "Cloudflare Security",
+     "params_schema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "`cloudflare-security` preset parameters: none (the servers come from the provider's group).",
+      "title": "CloudflareSecurityPresetParams",
+      "type": "object"
+     }
+    },
+    {
      "id": "nextdns",
      "description": "Asks your NextDNS profile whether it blocks a name, with the filtering you set up at NextDNS. Tests itself every hour once you name a site on your denylist.",
      "title": "NextDNS",

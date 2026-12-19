@@ -2,9 +2,11 @@ import { required } from "../demo/required";
 import { timestamp, relativeTime } from "./time";
 import { useMemo, type ReactNode } from "react";
 import { ChevronDown, Cpu, HardDrive, ListChecks, ScrollText, TriangleExclamationPoint, type LucideIcon } from "lucide-react";
+import type { Chart } from "../src/api/schema";
 import { fmt, windowTime, type Data, type Session } from "./model";
 import { delivery } from "./delivery";
-import { ChartBars, FactList } from "./shared";
+import { CorePerformance } from "./performance";
+import { ChartBars, FactList, SettingLabel } from "./shared";
 
 function StatusRow({
   icon: Icon,
@@ -33,23 +35,53 @@ function StatusRow({
 const size = (bytes?: number | null) =>
   bytes == null ? "—" : bytes >= 2 ** 30 ? (bytes / 2 ** 30).toFixed(1) + " GiB" : `${Math.round(bytes / 2 ** 20)} MiB`;
 
+// Lane depths already cover the scheduler. Adding its individual queues would count work twice.
+function JobHistory({ chart, intervals }: { chart: Chart; intervals: { time: number; end: number }[] }) {
+  const lanes = ["light", "heavy"].map((queue) => new Map(
+    chart.series.find((s) => s.name === "queue_depth" && s.labels.queue === queue)?.points,
+  ));
+  const points = intervals.map(({ time, end }) => {
+    const [light, heavy] = lanes.map((lane) => lane.get(time / 1000));
+    return { time, end, total: light == null || heavy == null ? null : light + heavy };
+  });
+  const first = points[0];
+  const last = points.at(-1);
+  const complete = points.flatMap((p) => p.total ?? []);
+  if (!first || !last || !complete.length) return <p>No queue readings in the last 24 hours.</p>;
+  return (
+    <>
+      <div className="section-title">
+        <strong>Peak · {fmt(Math.max(...complete))} waiting</strong>
+        <small>Last 24 hours</small>
+      </div>
+      {complete.length !== points.length && <p className="amber">
+        {last.total === null ? "Stale data" : "Incomplete data"} · Stripes mark missing readings.
+      </p>}
+      <ChartBars empty="No jobs waiting" summary="Core jobs waiting in the last 24 hours" unit="Jobs waiting"
+        points={points.map((p) => ({ ...p, parts: p.total === null ? [] : [["blue-fill", p.total, "Waiting"]] }))} />
+      <div className="ticks">
+        <span>{timestamp(first.time, windowTime(first.time))}</span>
+        <span>{timestamp(last.end, windowTime(last.end))}</span>
+      </div>
+    </>
+  );
+}
+
 // Keep the high-volume metrics request local to this page.
 export function SystemStatus({ demo, data }: { demo: Session; data: Data }) {
   const { core, jobs, chart } = useMemo(() => demo.systemStatus(), [demo]);
   const latest = (name: string) => chart.series.find((s) => s.name === name)?.points.at(-1)?.[1];
-  const cpu = latest("core_cpu_ms");
   const { points, lines, last, gap, lost } = useMemo(() => delivery(chart, Date.now()), [chart]);
   return (
     <div className="system-status">
       <div>
         <StatusRow icon={Cpu} title="Picket Core" summary={"v" + core.version}>
-          <FactList
-            rows={[
-              ...(core.started_at ? [["Started", relativeTime(core.started_at)] as const] : []),
-              ["CPU (one core)", cpu == null ? "—" : (cpu / (chart.step_s * 10)).toFixed(1) + "%"],
-              ["Memory", size(latest("core_rss"))],
-            ]}
-          />
+          {core.started_at && <FactList rows={[["Started", relativeTime(core.started_at)]]} />}
+          <div className="section-title">
+            <strong><SettingLabel label="Resource usage" help="Select Picket Core or Other to isolate its share across all three charts. CPU is a share of all cores. Core memory is resident memory and disk usage estimates the size of Core’s data directory. Grey bars show totals without a breakdown." /></strong>
+            <small>Last 24 hours</small>
+          </div>
+          <CorePerformance chart={chart} intervals={points} />
         </StatusRow>
         <StatusRow
           icon={ScrollText}
@@ -100,14 +132,7 @@ export function SystemStatus({ demo, data }: { demo: Session; data: Data }) {
           )}
         </StatusRow>
         <StatusRow icon={ListChecks} title="Background jobs" summary={`${jobs.light_depth + jobs.heavy_depth} waiting`}>
-          <FactList
-            rows={[
-              ["Light jobs waiting", jobs.light_depth],
-              ["Heavy jobs waiting", jobs.heavy_depth],
-              ["Running heavy job", jobs.heavy_running ?? "None"],
-              ["Heavy jobs failed since start", jobs.heavy_failed],
-            ]}
-          />
+          <JobHistory chart={chart} intervals={points} />
         </StatusRow>
         <StatusRow icon={HardDrive} title="Storage" summary={size(latest("core_disk_free")) + " free"}>
           <FactList

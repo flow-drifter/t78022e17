@@ -15,7 +15,7 @@ base64.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["net", "io-util", "macros"] }
 tokio-rustls.workspace = true
 url = { workspace = true, optional = true }
 percent-encoding = { workspace = true, optional = true }

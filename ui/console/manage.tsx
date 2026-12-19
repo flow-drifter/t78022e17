@@ -1,3 +1,4 @@
+import { dnsGroups, groupSettings, validateDnsGroups } from "./dns-groups";
 import { timestamp, relativeTime } from "./time";
 import { EndpointHealth, Failover, ServerList } from "./upstreams";
 import { validateConnection, ProxyHealth, QueueHealth } from "./connections";
@@ -5,10 +6,11 @@ import { ProviderFiles, ProviderOverview } from "./providers";
 import { parseDuration } from "../src/lib/format";
 import { parseCron } from "../src/lib/cron";
 import { Schedule } from "./schedule";
-import { groupServers, presetsFor, presetLabel, supportsPresets } from "./layers";
+import { hasTransport, groupServers, presetsFor, presetLabel, supportsPresets } from "./layers";
 import { createElement, useEffect, useId, useRef, useState, type ReactNode } from "react";
-import { LookupOverview, VerdictRules, validateHeader, validateLookup, routeProblem } from "./lookup";
-import { Database, Plus, X, Settings, FlaskConical, ListFilter, KeyRound, ListOrdered } from "lucide-react";
+import { LookupOverview, VerdictRules, validateHeader, validateLookup } from "./lookup";
+import { Autocomplete } from "@base-ui/react/autocomplete";
+import { ChevronDown, Database, Plus, X, Settings, FlaskConical, ListFilter, KeyRound, ListOrdered } from "lucide-react";
 import { icons } from "./icons";
 import { MAX_TTL_S, scopeRefusal } from "../src/features/lookup-providers/policy";
 import { derFingerprint, rootCertificate } from "../src/lib/pem";
@@ -175,6 +177,8 @@ export function CatalogEditor({
   const { baseline, sources, problem, members, rules: presetRules } = demo.layer(page, own, id);
   const draft = { ...baseline, ...own };
   const isDns = page === "lookups" && draft.module === "dns";
+  const lookupGroups = page === "lookups" ? dnsGroups(data) : undefined;
+  const coreProxy = page === "queues" || page === "providers" || page === "lookups";
   const isConsole = page === "secrets" && draft.kind === "UniFi";
   const linked = isConsole && item && data.edges.find((e) => e.connection?.controller.api_key_secret === id);
   const definitions = specs[page].fields
@@ -203,7 +207,9 @@ export function CatalogEditor({
   const shown = fields.filter(
     (f) => !((item || dependency) && page === "secrets" && f.key === "kind") && f.key !== "source" && f.key !== "module" && f.key !== "cron",
   );
-  const filteredFields = shown.filter((f) => overrides.includes(f) || (f.key === "queue" && own.trigger));
+  const filteredFields = shown.filter((f) => overrides.includes(f) || (sources[f.key] && different(f.key)) || (f.key === "queue" && own.trigger));
+  const showServers = excludedServers || (!!members.length && different("exclude"));
+  const showRules = isDns && !!(customRules || initialRules);
   const layeredPage = supportsPresets(page);
   const showOverrides = layeredPage && !!(item || copy);
   const filtered = showOverrides && ctx.overridesOnly;
@@ -248,6 +254,9 @@ export function CatalogEditor({
     }
     if (key === "serviceProtocol" || key === "configuration") delete next.exclude;
     if (key === "preset") {
+      if (page === "upstreams" && value) delete next.operator;
+      if (page === "lookups" && value === "cloudflare-security") next.group = "cloudflare-security";
+      if (page === "lookups" && value === "quad9" && own.preset === "cloudflare-security" && own.group === "cloudflare-security") next.group = "quad9";
       delete next.configuration;
       delete next.serviceProtocol;
       delete next.addressSlot;
@@ -296,6 +305,8 @@ export function CatalogEditor({
       if (field.key === "members" && included.length && !value?.length) continue;
       if (field.type !== "toggle" && !field.optional && (!value || !value.length || !String(value).trim()))
         throw Error("Enter a value for " + field.label + ".");
+      if (field.key === "operator" && !/^[A-Za-z0-9._-]{1,64}$/.test(String(value).trim()))
+        throw Error("Use 1 to 64 letters, digits, dots, underscores or hyphens for DNS provider.");
       if (field.key === "blockTTL" || field.key === "cleanTTL") {
         const seconds = parseDuration(String(value));
         if (seconds === null || !Number.isInteger(seconds) || seconds > MAX_TTL_S)
@@ -334,11 +345,18 @@ export function CatalogEditor({
       }
     }
     if (dependency?.coreRequired && draft.core !== "Yes") throw Error("This proxy must be reachable from Core.");
-    if (dependency?.encrypted) {
-      const servers = groupServers(id, draft);
-      const problem = routeProblem({ ...data, upstreams: [...data.upstreams, ...servers] }, "",
-        [...servers.map((s) => s.id), ...((draft.members ?? []) as string[])], true);
-      if (problem) throw Error("Choose an encrypted group. " + problem);
+    if (page === "groups" || page === "upstreams" || page === "zones" || page === "proxies") {
+      const proposed = { ...data, [page]: [...data[page].filter((row) => row.id !== id), { id, name, values: draft }] };
+      const routes = page === "groups"
+        ? { ...proposed, upstreams: [...data.upstreams.filter((u) => u.owner !== id), ...groupServers(id, draft)] }
+        : proposed;
+      validateDnsGroups(routes, data.settings.settings);
+      if (dependency?.lookup && !dnsGroups(routes).lookup.some((g) => g.id === id))
+        throw Error("Choose a group reachable from Core with up to eight upstreams.");
+      if (dependency?.encrypted) {
+        const reason = dnsGroups(routes).unavailable(id, dependency.independent);
+        if (reason) throw Error(reason + ". Choose an encrypted group reachable from Core.");
+      }
     }
     validateConnection(page, id, values, data);
     delete values.value;
@@ -361,6 +379,35 @@ export function CatalogEditor({
     const value = String(draft[f.key] ?? "");
     const change = (v: string | string[]) => update(f.key, v);
     const edited = !!item && different(f.key);
+    if (f.key === "operator") {
+      const names = new Map<string, string>();
+      for (const { values } of data.upstreams) {
+        const provider = String(values.operator ?? "").trim();
+        if (provider) names.set(provider.toLowerCase(), provider);
+      }
+      return (
+        <div key={f.key} className="field">
+          <SettingLabel label={f.label} help={f.help} htmlFor={fieldId + f.key} />
+          <Autocomplete.Root items={[...names.values()].sort()} value={value} onValueChange={change} openOnInputClick>
+            <Autocomplete.InputGroup className="provider-input">
+              <Autocomplete.Input id={fieldId + f.key} aria-required="true" aria-label={f.label} aria-description={f.hint}
+                placeholder={f.placeholder} autoComplete="off" spellCheck={false} {...editMark(edited)} />
+              <Autocomplete.Trigger className="icon" aria-label="Show DNS providers"><ChevronDown size={14} /></Autocomplete.Trigger>
+            </Autocomplete.InputGroup>
+            <Autocomplete.Portal>
+              <Autocomplete.Positioner className="floating" sideOffset={6} align="start" collisionPadding={8}>
+                <Autocomplete.Popup className="popup choices provider-options">
+                  <Autocomplete.List>
+                    {(provider: string) => <Autocomplete.Item className="option" key={provider} value={provider}>{provider}</Autocomplete.Item>}
+                  </Autocomplete.List>
+                </Autocomplete.Popup>
+              </Autocomplete.Positioner>
+            </Autocomplete.Portal>
+          </Autocomplete.Root>
+          <small aria-hidden="true">{f.hint}</small>
+        </div>
+      );
+    }
     if (f.key === "reachableEdges")
       return (
         <div key={f.key} className="field">
@@ -414,7 +461,8 @@ export function CatalogEditor({
         page: target,
         open: ctx.createDependency,
         encrypted: f.key === "dnsGroup",
-        coreRequired: target === "proxies" && (page === "queues" || page === "providers"),
+        lookup: page === "lookups" && f.key === "group",
+        coreRequired: target === "proxies" && coreProxy,
       } : undefined;
       const rows =
         f.type === "bundles"
@@ -423,9 +471,9 @@ export function CatalogEditor({
             ? data[f.ref].filter(
                 (r) =>
                   !r.owner &&
-                  !(f.ref === "proxies" && (page === "queues" || page === "providers") && r.values.core !== "Yes") &&
+                  !(f.ref === "proxies" && coreProxy && r.values.core !== "Yes") &&
                   !(f.ref === "secrets" && r.values.kind === "UniFi") &&
-                  !(f.key === "dnsGroup" && routeProblem(data, r.id, [], true)),
+                  (f.key !== "group" || !lookupGroups || lookupGroups.lookup.includes(r)),
               )
             : (f.options ?? []).map((id) => ({ id, name: id }));
       const options: [string, string][] = rows.map((r) => [r.id, r.name]);
@@ -448,6 +496,7 @@ export function CatalogEditor({
           ) : options.length || create ? (
             <Choice
               create={create}
+              unavailable={f.key === "dnsGroup" ? lookupGroups?.unavailable : undefined}
               label={f.label}
               value={value}
               options={options}
@@ -563,7 +612,7 @@ export function CatalogEditor({
         apply={save}
         submit={item ? "Apply Changes" : "Create " + (kind ?? "record")}
       >
-        {showOverrides && <OverrideFilter title={catalogPages[page]} count={overrideCount} ctx={ctx} />}
+        {showOverrides && <OverrideFilter title={catalogPages[page]} count={overrideCount} pending={!!filteredFields.length || showServers || showRules} ctx={ctx} />}
         {kind && (!filtered || (item && name !== item.name)) && (
           <NameCard name={name} saved={item?.name} set={setName}>
             {page === "lookups" &&
@@ -577,7 +626,7 @@ export function CatalogEditor({
               ))}
           </NameCard>
         )}
-        {(!filtered || configuration.length > 0 || excludedServers) && (
+        {(!filtered || configuration.length > 0 || showServers) && (
           <Section title="Configuration" icon={Settings}>
             {!filtered && !layeredPage && <p>{specs[page].description}</p>}
             {layeredPage && !filtered && (
@@ -591,7 +640,7 @@ export function CatalogEditor({
                 {(page === "upstreams" || page === "groups") && (
                   <>
                     {own.preset === "nextdns" && control({ key: "configuration", label: "NextDNS configuration ID" })}
-                    {(page === "upstreams" || own.preset !== "cloudflare") && (
+                    {hasTransport(page, own.preset) && (
                       <div className={page === "groups" ? "field preset-wide" : "field"}>
                         <SettingLabel label="Preset transport" help="Choose how to connect to this preset’s DNS servers. DoT uses DNS over TLS and DoH uses DNS over HTTPS." />
                         <Choice
@@ -628,7 +677,7 @@ export function CatalogEditor({
                 )}
               </PresetFields>
             )}
-            {!!members.length && (!filtered || excludedServers) && (
+            {!!members.length && (!filtered || showServers) && (
               <InheritedField
                 label="Preset servers"
                 help="Choose which of the preset’s servers this group can use. Excluding a server only affects this group."
@@ -661,7 +710,7 @@ export function CatalogEditor({
         )}
         {!filtered && page === "groups" && <Failover values={draft} upstreams={data.upstreams}
           preset={members.filter((m) => !m.left_out).map((m) => m.upstream.name)} change={(ids) => update("members", ids)} />}
-        {isDns && (!filtered || customRules) && (
+        {isDns && (!filtered || showRules) && (
           <SettingsGroup title={`Verdict rules (${(customRules ?? presetRules).length})`} icon={ListOrdered} open={filtered}>
             <InheritedField
               label="Order and conditions"
@@ -717,7 +766,7 @@ export function CatalogEditor({
         })}
         {item && layeredPage && !filtered && <Duplicate page={page} dirty={dirty} link={ctx.duplicate(id)} />}
       </InlineEdit>
-      {item && kind && !filtered && (
+      {item && kind && !filtered && !(page === "groups" && ["cloudflare", "cloudflare-security"].includes(item.id)) && (
         <DeleteResource
           page={page}
           item={item}
@@ -737,7 +786,7 @@ export function CatalogDetails(props: Props) {
     const owner = required(data.groups.find((g) => g.id === item.owner), "upstream group");
     return (
       <>
-      <EndpointHealth values={item.values} />
+      <EndpointHealth item={item} ctx={ctx} />
       <Section title="Provided by upstream group">
         <FactList
           rows={["transport", "ip", "port", "host", "path"]
@@ -763,10 +812,11 @@ export function CatalogDetails(props: Props) {
         ? p.forward_zones?.includes(item.id)
         : page === "lookups" && p.lookup_providers?.some((x) => x.provider === item.id),
   );
+  const settings = page === "groups" ? groupSettings(data.settings.settings, item.id) : [];
   const gateways = page === "secrets" ? data.edges.filter((e) => e.connection?.controller.api_key_secret === item.id) : [];
   const links = (Object.keys(catalogPages) as Area[]).flatMap((area) =>
     data[area]
-      .filter((r) => specs[area].fields.some((f) => f.ref === page && [r.values[f.key]].flat().includes(item.id)))
+      .filter((r) => specs[area].fields.some((f) => f.ref === page && (!f.when || f.when(r.values)) && [r.values[f.key]].flat().includes(item.id)))
       .map((r) => ({ area, r })),
   );
   return (
@@ -783,7 +833,7 @@ export function CatalogDetails(props: Props) {
               <ProviderOverview key={item.id} item={item} ctx={ctx} />
             ) : (
               <>
-                {page === "upstreams" && <EndpointHealth values={item.values} />}
+                {page === "upstreams" && <EndpointHealth item={item} ctx={ctx} />}
                 {page === "groups" && <ServerList item={item} ctx={ctx} />}
                 {page === "lookups" && <LookupOverview key={item.id} item={item} ctx={ctx} />}
                 {page === "proxies" && <ProxyHealth item={item} ctx={ctx} />}
@@ -800,7 +850,10 @@ export function CatalogDetails(props: Props) {
                 )}
                 <Section title="Usage">
                   {page !== "lookups" && <p>{specs[page].description}</p>}
-                  {!profiles.length && !links.length && !gateways.length && <p>No linked records.</p>}
+                  {!profiles.length && !links.length && !gateways.length && !settings.length && <p>No linked records.</p>}
+                  {settings.map(({ section, name }) => (
+                    <LinkRow key={section} go={go} page="settings" id={section} label={name} meta="Global settings" />
+                  ))}
                   {gateways.map((e) => (
                     <LinkRow key={e.id} go={go} showType page="unifi" id={e.gatewayId} label={<GatewayLabel data={data} edge={e.id} />} />
                   ))}

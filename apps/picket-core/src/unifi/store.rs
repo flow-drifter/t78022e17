@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use jiff::Timestamp;
 use picket_api::unifi::{
     Capabilities, ControllerError, ControllerWrite, GroupKind, Inventory, ObjectRole, SiteInventory, WriteOp,
-    WriteResult, WriteState, access_names, gives_access,
+    WriteResult, WriteState,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
@@ -123,7 +123,7 @@ fn renew(tx: &Transaction<'_>, column: &str, value: &str) -> rusqlite::Result<()
         forget_controller(tx, &edge)?;
         tx.execute(
             "UPDATE unifi_controllers SET generation = ?1 WHERE edge_id = ?2",
-            params![format!("{:016x}", rand::random::<u64>()), edge],
+            params![picket_api::ids::new_id64(), edge],
         )?;
     }
     Ok(())
@@ -153,7 +153,7 @@ pub fn put_controller(tx: &Transaction, v: &Controller) -> CoreResult<Controller
         Some(old) if same_controller(&old, v) => old.generation,
         _ => {
             forget_controller(tx, &v.edge)?;
-            format!("{:016x}", rand::random::<u64>())
+            picket_api::ids::new_id64()
         }
     };
     let v = Controller {
@@ -455,7 +455,7 @@ pub fn prune_deletions(c: &mut Connection) -> CoreResult<()> {
         let snap: Option<(String, String)> = tx
             .query_row(
                 "SELECT s.body_json, r.started_at FROM unifi_sites s JOIN unifi_reads r ON r.read_id = s.read_id
-                 WHERE s.edge_id = ?1",
+                 WHERE s.edge_id = ?1 AND r.clock_synced = 1",
                 [&c.edge],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -698,16 +698,17 @@ pub fn insert_read(
     tx: &Transaction<'_>,
     edge: &str,
     inv: &Inventory,
+    started_at: &str,
     observed_at: &str,
     received_at: &str,
 ) -> rusqlite::Result<()> {
     let caps = &inv.capabilities;
     tx.execute(
-        &format!("INSERT INTO unifi_reads({READ_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"),
+        &format!("INSERT INTO unifi_reads({READ_COLUMNS}, clock_synced) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"),
         params![
             inv.read_id,
             edge,
-            crate::util::ts(&inv.started_at),
+            started_at,
             observed_at,
             received_at,
             inv.complete,
@@ -719,6 +720,7 @@ pub fn insert_read(
             caps.nat,
             inv.error.as_ref().map(|e| e.code.clone()),
             inv.error.as_ref().map(|e| e.detail.clone()),
+            inv.clock_synced,
         ],
     )?;
     Ok(())
@@ -1055,7 +1057,7 @@ pub fn request_conflict_refresh(
     now: Timestamp,
     gap_s: i64,
 ) -> rusqlite::Result<bool> {
-    let id = format!("{:016x}", rand::random::<u64>());
+    let id = picket_api::ids::new_id64();
     let (now_s, cutoff) = (
         crate::util::ts(&now),
         crate::util::ts(&(now - jiff::SignedDuration::from_secs(gap_s))),
@@ -1141,7 +1143,8 @@ fn verify_by_snapshot(tx: &Transaction<'_>, id: &str) -> rusqlite::Result<()> {
     let snap: Option<(String, String, String, String)> = tx
         .query_row(
             "SELECT s.read_id, s.observed_at, r.started_at, s.body_json FROM unifi_sites s
-               JOIN unifi_reads r ON r.read_id = s.read_id WHERE s.edge_id = ?1",
+               JOIN unifi_reads r ON r.read_id = s.read_id
+              WHERE s.edge_id = ?1 AND r.clock_synced = 1",
             [&w.edge],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
@@ -1158,7 +1161,7 @@ fn verify_by_snapshot(tx: &Transaction<'_>, id: &str) -> rusqlite::Result<()> {
     let Ok(inv) = serde_json::from_str::<SiteInventory>(&body) else {
         return Ok(());
     };
-    if shows(&inv, &w.op) {
+    if w.op.confirmed_by(&inv) {
         tx.execute(
             "UPDATE unifi_writes SET state = 'verified', verified_read_id = ?2, verified_observed_at = ?3
              WHERE write_id = ?1 AND verified_read_id IS NULL",
@@ -1173,39 +1176,6 @@ fn verify_by_snapshot(tx: &Transaction<'_>, id: &str) -> rusqlite::Result<()> {
 /// read that started within that second may have come first.
 fn made_before(written_at: Option<i64>, started: Timestamp) -> bool {
     written_at.is_some_and(|w| started.as_second() > w)
-}
-
-/// Whether `inv` shows the effect of `op`.
-pub fn shows(inv: &SiteInventory, op: &WriteOp) -> bool {
-    let list = |kind: &GroupKind| match kind {
-        GroupKind::ClientGroup => &inv.groups,
-        GroupKind::DeviceTag => &inv.tags,
-    };
-    match op {
-        WriteOp::RenameClient { mac, name } => inv
-            .clients
-            .iter()
-            .any(|c| &c.mac == mac && c.name.as_deref().unwrap_or("") == name),
-        // Without a name the controller lists its model's, so any name shows one cleared.
-        WriteOp::RenameDevice { mac, name } => inv
-            .devices
-            .iter()
-            .any(|d| &d.mac == mac && (name.is_empty() || &d.name == name)),
-        WriteOp::SetProfiles {
-            kind,
-            mac,
-            profile,
-            allowed,
-        } => gives_access(list(kind), mac, &access_names(profile.as_deref(), allowed)),
-        WriteOp::RemoveMember { mac, group } => {
-            let mut held = inv.groups.iter().filter(|g| g.members.contains(mac));
-            !held.any(|g| g.id == *group)
-        }
-        WriteOp::CreateGroup { kind, name } => list(kind).iter().any(|g| &g.name == name),
-        WriteOp::MergeGroups { kind, from: id, .. } | WriteOp::DeleteGroup { kind, id, .. } => {
-            !list(kind).iter().any(|g| &g.id == id)
-        }
-    }
 }
 
 /// A complete read of `edge`'s controller under `generation`, started at `started_at` (the
@@ -1231,7 +1201,7 @@ pub fn verify_writes(
     };
     let mut n = 0;
     for w in rows {
-        if made_before(w.written_at, started_at) && shows(inv, &w.op) {
+        if made_before(w.written_at, started_at) && w.op.confirmed_by(inv) {
             n += tx.execute(
                 "UPDATE unifi_writes SET state = 'verified', verified_read_id = ?2, verified_observed_at = ?3
                  WHERE write_id = ?1",

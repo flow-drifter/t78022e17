@@ -193,7 +193,7 @@ pub struct PreviewBody {
     pub device: String,
     /// Explicit source address; overrides an address supplied as the device key.
     pub address: Option<String>,
-    /// The profile a DoH path or DoT name asks for; the source must be allowed it.
+    /// The profile DNS name a DoH path or DoT name asks for; the source must be allowed the profile it names.
     pub profile: Option<String>,
     pub name: String,
     /// DNS record type. OPT and meta types 128–254 are rejected; the edge answers NOTIMP for them.

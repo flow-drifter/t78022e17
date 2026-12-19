@@ -1,3 +1,4 @@
+import { ChartFilters, ChartTotal, DecisionFilters, decisionColours } from "./chart-filters";
 import { required } from "../demo/required";
 import { timestamp } from "./time";
 import { newKind } from "./catalog";
@@ -23,6 +24,7 @@ import {
   Monitor,
   Binoculars,
   ChartColumn,
+  Gauge,
   File,
   Files,
   List,
@@ -58,10 +60,12 @@ export function editMark(edited?: boolean) {
 export function OverrideFilter({
   title,
   count,
+  pending = false,
   ctx,
 }: {
   title?: string;
   count: number;
+  pending?: boolean;
   ctx: { overridesOnly: boolean; toggleOverrides: () => void };
 }) {
   const button = (
@@ -82,7 +86,7 @@ export function OverrideFilter({
         <strong>{title}</strong>
         {button}
       </div>
-      {ctx.overridesOnly && !count && <EmptyOverrides showAll={ctx.toggleOverrides} />}
+      {ctx.overridesOnly && !count && !pending && <EmptyOverrides showAll={ctx.toggleOverrides} />}
     </>
   ) : (
     button
@@ -144,6 +148,8 @@ export function SettingLabel({ label, help, htmlFor }: { label: string; help?: s
 
 export function InheritedField({
   label,
+  headingIcon: Icon,
+  resetLabel,
   help,
   description,
   source = "Picket default",
@@ -153,6 +159,8 @@ export function InheritedField({
   inline = false,
 }: {
   label: string;
+  headingIcon?: LucideIcon;
+  resetLabel?: string;
   source?: string;
   description?: string;
   help?: string;
@@ -162,23 +170,24 @@ export function InheritedField({
   inline?: boolean;
 }) {
   const status = reset ? "Overridden" : source;
+  const caption = <SettingLabel label={label} help={help} />;
   const { unit } = settingCaption(label);
   return (
     <div className={"inherited-field" + (inline ? " edge-field" : "")} role="group" aria-label={label + " · " + status}>
-      <span className="field-source">
-        <SettingLabel label={label} help={help} />
+      <div className={Icon ? "field-source section-title" : "field-source"}>
+        {Icon ? <h3><Icon size={16} aria-hidden />{caption}</h3> : caption}
         {description && <small className="field-description">{description}</small>}
         <small className={reset ? "blue" : "muted"} title={status}>
           {status}
         </small>
-      </span>
+      </div>
       {children}
       {reset && (
         <button
           type="button"
           className="icon reset-field"
           title={"Reset to " + source + " · " + baseline + (unit && baseline !== "No cap" ? " " + unit : "")}
-          aria-label={"Reset " + label + " to default"}
+          aria-label={resetLabel ?? "Reset " + label + " to default"}
           onClick={reset}
         >
           <RotateCcw size={14} />
@@ -204,6 +213,8 @@ export type Dependency = {
   unifi?: boolean;
   coreRequired?: boolean;
   encrypted?: boolean;
+  lookup?: boolean;
+  independent?: boolean;
 };
 
 export function Choice({
@@ -213,6 +224,7 @@ export function Choice({
   onChange,
   small = false,
   create,
+  unavailable,
   inherited,
   edited,
 }: {
@@ -221,6 +233,7 @@ export function Choice({
   label: string;
   onChange: (id: string) => void;
   small?: boolean;
+  unavailable?: (id: string) => string | undefined;
   create?: Omit<Dependency, "select" | "trigger"> & { open: (request: Dependency) => void };
   inherited?: ReactNode;
   edited?: boolean;
@@ -256,12 +269,15 @@ export function Choice({
         <Select.Positioner className="floating" sideOffset={6} align="start" alignItemWithTrigger={false}>
           <Select.Popup className="popup choices">
             <Select.List>
-              {options.map(([value, label]) => (
-                <Select.Item className="option" key={value} value={value}>
-                  <Select.ItemText>{label}</Select.ItemText>
-                  <Check className="single-check" aria-hidden size={14} />
-                </Select.Item>
-              ))}
+              {options.map(([value, label]) => {
+                const reason = unavailable?.(value);
+                return (
+                  <Select.Item className="option" key={value} value={value} disabled={!!reason}>
+                    <Select.ItemText>{label}</Select.ItemText>
+                    {reason ? <small>{reason}</small> : <Check className="single-check" aria-hidden size={14} />}
+                  </Select.Item>
+                );
+              })}
             </Select.List>
           </Select.Popup>
         </Select.Positioner>
@@ -339,6 +355,7 @@ const panelIcons = {
   "Recorded evidence": FileSearch,
   History: RotateCcwClock,
   Activity: ChartColumn,
+  Performance: Gauge,
   Records: List,
   File,
   Files,
@@ -474,7 +491,7 @@ export function SettingsGroup({
 }: {
   title: string;
   icon: LucideIcon;
-  summary?: string;
+  summary?: ReactNode;
   open?: boolean;
   children: ReactNode;
 }) {
@@ -649,7 +666,7 @@ export function AlertIcon({ severity, state, size }: AlertAppearance & { size?: 
 export function AlertLink({ alert, go }: { alert?: Alert; go: Go }) {
   return alert ? (
     <a className="text-link" title={alert.name} {...go.link("alerts", alert.id)}>
-      View alert <ArrowUpRight aria-hidden />
+      Open alert <ArrowUpRight aria-hidden />
     </a>
   ) : null;
 }
@@ -726,14 +743,14 @@ export function LinkRow({
     </a>
   );
 }
-export const decisionColours: Record<string, string> = { Allowed: "blue", Blocked: "red", Refused: "amber", Failed: "violet", Rewritten: "teal" };
+export { decisionColours };
 export const decisionTone = (l: Log) => decisionColours[names[l.decision] ?? ""] ?? "gray";
 export function Outcome({ l }: { l: Log }) {
   return <State tone={decisionTone(l)}>{names[l.decision] || l.decision}</State>;
 }
 
 type ChartPart = [colour: string, count: number, label: string];
-type ChartPoint = { time: number; end?: number; total: number | null; parts: ChartPart[]; note?: string };
+export type ChartPoint = { time: number; end?: number; total: number | null; parts: ChartPart[]; note?: string };
 
 const day = new Intl.DateTimeFormat("en-GB", { day: "2-digit", month: "short" });
 const clock = new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
@@ -768,6 +785,8 @@ export function ChartBars({
   summary,
   unit,
   mini = false,
+  empty,
+  peak,
   className = "",
   zoom,
 }: {
@@ -775,6 +794,8 @@ export function ChartBars({
   summary: string;
   unit: string;
   mini?: boolean;
+  empty?: string;
+  peak?: number;
   className?: string;
   zoom?: { range: TimeSpan; select: (span: TimeSpan) => void };
 }) {
@@ -782,7 +803,7 @@ export function ChartBars({
   const [anchor, setAnchor] = useState<number | null>(null);
   const touchStart = useRef(0);
   const point = hover === null ? undefined : points[hover];
-  const max = Math.max(1, ...points.map((p) => p.total ?? 0));
+  const max = Math.max(peak ?? 1, ...points.map((p) => p.total ?? 0));
   const describe = (p: ChartPoint) =>
     [
       interval(p),
@@ -898,7 +919,7 @@ export function ChartBars({
         </div>
       ))}
       {!mini && !point && points.every((p) => p.total === 0) && (
-        <small className="chart-empty">{unit === "Changes" ? "No record changes" : "No queries recorded"}</small>
+        <small className="chart-empty">{empty ?? (unit === "Changes" ? "No record changes" : "No queries recorded")}</small>
       )}
       {point && hover !== null && (
         <div
@@ -950,31 +971,32 @@ export function ChangeChart({
   label: string;
   range?: TimeSpan;
 }) {
-  const added = series.reduce((sum, row) => sum + row.added, 0),
-    removed = series.reduce((sum, row) => sum + row.removed, 0);
+  const [selected, select] = useState<string[]>([]);
+  const added = series.reduce((sum, row) => sum + row.added, 0);
+  const removed = series.reduce((sum, row) => sum + row.removed, 0);
+  const showAdded = !selected.length || selected.includes("Added");
+  const showRemoved = !selected.length || selected.includes("Removed");
   return (
     <>
-      <div className="figures">
-        <div>
-          <small>Added</small>
-          <strong className="green">+{fmt(added)}</strong>
-        </div>
-        <div>
-          <small>Removed</small>
-          <strong className="red">−{fmt(removed)}</strong>
-        </div>
-      </div>
+      <ChartFilters className="decision-figures figures change-figures" label="Filter record changes"
+        items={[{ id: "Added", colour: "green" }, { id: "Removed", colour: "red" }]}
+        selected={selected} onChange={select}>
+        {(name) => <>
+          <small>{name}</small>
+          <strong>{name === "Added" ? "+" + fmt(added) : "−" + fmt(removed)}</strong>
+        </>}
+      </ChartFilters>
       <ChartBars
         className="changes"
-        summary={label + ", " + fmt(added) + " added, " + fmt(removed) + " removed"}
+        summary={label + (showAdded ? ", " + fmt(added) + " added" : "") + (showRemoved ? ", " + fmt(removed) + " removed" : "")}
         unit="Changes"
         points={series.map((s, i) => ({
           time: s.time,
           end: range && (series[i + 1]?.time ?? range.to),
-          total: s.added + s.removed,
+          total: (showAdded ? s.added : 0) + (showRemoved ? s.removed : 0),
           parts: [
-            ["mint", s.added, "Added"],
-            ["coral", s.removed, "Removed"],
+            ...(showAdded ? [["mint", s.added, "Added"] as ChartPart] : []),
+            ...(showRemoved ? [["coral", s.removed, "Removed"] as ChartPart] : []),
           ],
           note: s.total === undefined ? undefined : fmt(s.total) + " active records",
         }))}
@@ -991,7 +1013,13 @@ type ActivityProps = { range: TimeSpan } & (
 );
 
 export function Activity(props: ActivityProps) {
-  const { logs, range, size } = props;
+  const { logs: source, range, size } = props;
+  const [selected, select] = useState<string[]>([]);
+  const lookup = size === "lookup";
+  const outcome = ({ decision }: { decision: string }) => lookup
+    ? decision === "block" ? "Block verdicts" : decision === "servfail" ? "Failed" : "Other verdicts"
+    : names[decision] ?? decision;
+  const logs = selected.length ? source.filter((row) => selected.includes(outcome(row))) : source;
   const mini = size === "mini";
   const timeline = size === "timeline";
   const points = buckets(logs, range, size === "large" || timeline ? 48 : 24);
@@ -1000,7 +1028,6 @@ export function Activity(props: ActivityProps) {
   const refused = points.reduce((sum, p) => sum + p.refused, 0);
   const rewritten = points.reduce((sum, p) => sum + p.rewritten, 0);
   const failed = points.reduce((sum, p) => sum + p.failed, 0);
-  const lookup = size === "lookup";
   const countLabel = (n: number) =>
     fmt(n) + " " + (lookup ? (n === 1 ? "lookup" : "lookups") : n === 1 ? "query" : "queries");
   const total = countLabel(logs.length);
@@ -1055,29 +1082,19 @@ export function Activity(props: ActivityProps) {
       {size === "large" ? (
         props.figures
       ) : (
-        <div className="figures">
-          <div>
-            <small>{lookup ? "Lookups" : "Queries"}</small>
-            <strong>{fmt(logs.length)}</strong>
+        <>
+          <div className="chart-context">
+            <ChartTotal total={source.length} visible={logs.length} lookup={lookup} />
+            {size === "lookup" ? (
+              <small title="Average duration of all timed provider calls, excluding cached results">
+                Avg. time {props.meanMs === null ? "—" : `${Number(props.meanMs.toFixed(1))} ms`}
+              </small>
+            ) : (
+              <small>Block rate {source.length ? (100 * source.filter((row) => row.decision === "block").length / source.length).toFixed(1) + "%" : "—"}</small>
+            )}
           </div>
-          <div>
-            <small>{lookup ? "Block verdicts" : "Blocked"}</small>
-            <strong className="red">{fmt(blocked)}</strong>
-          </div>
-          {size === "lookup" ? (
-            <div title="Average duration of timed provider calls, excluding cached results">
-              <small>Avg. time</small>
-              <strong>{props.meanMs === null ? "—" : `${Number(props.meanMs.toFixed(1))} ms`}</strong>
-            </div>
-          ) : (
-            <div>
-              <small>{refused ? "Refused" : "Block rate"}</small>
-              <strong className={refused ? "amber" : ""}>
-                {refused ? fmt(refused) : logs.length ? ((100 * blocked) / logs.length).toFixed(1) + "%" : "—"}
-              </strong>
-            </div>
-          )}
-        </div>
+          <DecisionFilters decisions={source.map(outcome)} selected={selected} onChange={select} layout={lookup ? "lookup" : "panel"} />
+        </>
       )}
       {bars}
       {ticks}

@@ -146,6 +146,7 @@ fn target(policy: &EdgeConfig, bundles: &[(&str, &str)]) -> ActivationTarget {
         from_disk: false,
         attempt_id: None,
         cautious: false,
+        assignment: None,
     }
 }
 

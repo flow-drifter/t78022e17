@@ -70,27 +70,54 @@ export function UnavailableAction({ reason, children }: { reason: ReactNode; chi
 
 export { ActionHint };
 
-export function Action({
-  label,
-  hint,
-  title,
-  submit,
-  children,
-  apply,
-  danger = false,
-  deletesRecord = false,
-  icon,
-}: {
+type ActionProps = {
   label: string;
   hint?: string;
   title: string;
   submit: string;
   children: ReactNode;
   apply: () => void;
-  danger?: boolean;
-  deletesRecord?: boolean;
   icon?: ReactNode;
-}) {
+};
+
+// Use the same inspector and footer as nested resource creation. The parent
+// stays mounted so cancelling returns to the original row, tab and draft.
+export function PanelAction({
+  label, hint, title, submit, children, apply, compact, submitDisabled, icon, onOpen,
+}: ActionProps & { compact?: boolean; submitDisabled?: boolean; onOpen?: () => void }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <Dialog.Root open={open} disablePointerDismissal onOpenChange={(next) => {
+      if (next) onOpen?.();
+      setOpen(next);
+    }}>
+      <ActionHint hint={hint}>
+        <Dialog.Trigger className={compact ? "text-link" : "action secondary"}>
+          {icon}{label}
+        </Dialog.Trigger>
+      </ActionHint>
+      {open && <Dialog.Portal container={document.querySelector<HTMLElement>(".console")}>
+        <Dialog.Popup className="inspector dependency action-panel">
+          <div className="panel-head">
+            <Dialog.Title render={<strong />}>{title}</Dialog.Title>
+            <Dialog.Close className="icon" aria-label="Close details"><X /></Dialog.Close>
+          </div>
+          <div className="tab-body">
+            <InlineEdit dirty unsaved={false} submit={submit} submitDisabled={submitDisabled}
+              cancel={() => setOpen(false)} apply={() => { apply(); setOpen(false); }}>
+              <div className="section">{children}</div>
+            </InlineEdit>
+          </div>
+        </Dialog.Popup>
+      </Dialog.Portal>}
+    </Dialog.Root>
+  );
+}
+
+// A centred dialog is for a fixed action with nothing to configure.
+export function Action({
+  label, hint, title, submit, children, apply, danger = false, deletesRecord = false, icon,
+}: ActionProps & { danger?: boolean; deletesRecord?: boolean }) {
   const [open, setOpen] = useState(false);
   const [blocked, setBlocked] = useState(false);
   const [error, setError] = useState("");
@@ -135,9 +162,7 @@ export function Action({
             >
               {children}
               {error && (
-                <p className="red" role="alert">
-                  {error}
-                </p>
+                <div role="alert"><Note severity="warning" title="Action failed">{error}</Note></div>
               )}
               <div className="editor-footer">
                 <Dialog.Close className="secondary action">Cancel</Dialog.Close>
@@ -290,6 +315,7 @@ export function NewProfile({ ctx, cancel }: { ctx: DetailProps; cancel: () => vo
 }
 export function InlineEdit({
   submit = "Apply Changes",
+  submitDisabled = false,
   unsaved,
   dirty,
   cancel,
@@ -297,6 +323,7 @@ export function InlineEdit({
   children,
 }: {
   submit?: string;
+  submitDisabled?: boolean;
   unsaved?: boolean;
   dirty: boolean;
   cancel: () => void;
@@ -334,21 +361,22 @@ export function InlineEdit({
       }}
       onSubmit={(e) => {
         e.preventDefault();
-        if (dirty) finish(e.currentTarget, apply);
+        e.stopPropagation();
+        if (dirty && !submitDisabled) finish(e.currentTarget, apply);
       }}
     >
       {children}
       {dirty && (
         <div className="inline-footer">
           {error && (
-            <p className="red" role="alert">
-              {error}
-            </p>
+            <div role="alert">
+              <Note severity="warning" title="Changes not saved">{error}</Note>
+            </div>
           )}
           <button type="reset" className="action">
             Cancel
           </button>
-          <button className="primary action" type="submit">
+          <button className="primary action" type="submit" disabled={submitDisabled}>
             {submit}
           </button>
         </div>
@@ -435,9 +463,7 @@ function useListInput(format: FeedFormat, provider: boolean) {
             )}
           </div>
           {error && (
-            <p className="red" role="alert">
-              {error}
-            </p>
+            <div role="alert"><Note severity="warning" title="File not loaded">{error}</Note></div>
           )}
           {file && fileText === null && !error && <p>Reading file…</p>}
         </>
@@ -661,8 +687,8 @@ export function FeedSettings({ feed, ctx, cancelNew }: { feed?: Feed; ctx: Detai
                   />
                 </div>
               )}
-              {input}
               {replace && <Note severity="warning">This replaces all active records in {feed.name}.</Note>}
+              {input}
             </div>
           )}
           {transfer === "Export" && <ExportRules feed={feed} ctx={ctx} />}
@@ -1051,7 +1077,7 @@ function Membership({
         })
       }
     >
-      {showOverrides && <OverrideFilter title="Profile settings" count={overrideCount} ctx={ctx} />}
+      {showOverrides && <OverrideFilter title="Profile settings" count={overrideCount} pending={rules.dirty || log !== originalLog} ctx={ctx} />}
       {(!filtered || identityChanged) && (
         <NameCard saved={cancelNew ? undefined : original} name={name} set={set}>
           {profile && (
@@ -1245,7 +1271,7 @@ function Membership({
           )}
         </>
       )}
-      {profile && view && (!filtered || log) && (
+      {profile && view && (!filtered || log || log !== originalLog) && (
         <Section title="DNS settings" icon={Server}>
           {!filtered && (
             <div className="field">

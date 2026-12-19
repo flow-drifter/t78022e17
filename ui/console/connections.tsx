@@ -55,13 +55,16 @@ export function validateConnection(page: Area, id: string, values: Values, data:
 }
 
 type Props = { item: Entry; ctx: DetailProps };
+export function proxyAllows(v: Values, source: string) {
+  return source === "core" ? v.core === "Yes"
+    : v.reach === "All gateways" || (v.reach === "Selected gateways" && v.reachableEdges?.includes(source));
+}
+
 export function ProxyHealth({ item, ctx }: Props) {
   const { data, demo, go, changed } = ctx;
   const v = item.values;
-  const core = v.core === "Yes";
-  const gateways = data.edges.filter(
-    (e) => v.reach === "All gateways" || (v.reach === "Selected gateways" && v.reachableEdges?.includes(e.id)),
-  );
+  const core = proxyAllows(v, "core");
+  const gateways = data.edges.filter((e) => proxyAllows(v, e.id));
   const last = demo.proxyTests.get(item.id);
   function test() {
     demo.proxyTests.set(item.id, {

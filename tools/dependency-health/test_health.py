@@ -46,6 +46,7 @@ class HealthTests(unittest.TestCase):
     @patch("report.subprocess.run", return_value=subprocess.CompletedProcess([], 0, "{}", ""))
     def test_clean_machete_continues_to_js_without_credentials(self, run, output):
         self.assertEqual(list(report.unused()), [])
+        self.assertEqual(run.call_args.args[0], ["cargo-machete", "--with-metadata", "--json"])
         self.assertEqual(output.call_count, 4)
         for call in [run.call_args, *output.call_args_list]:
             self.assertTrue({"GH_TOKEN", "GITHUB_TOKEN", "GITHUB_OUTPUT"}.isdisjoint(call.kwargs["env"]))
@@ -274,7 +275,130 @@ exclude (
 
     def test_every_accepted_risk_has_a_reason(self):
         self.assertEqual(set(upstream.ACCEPTED),
-                         {"low-stars", "quiet", "archived", "maintenance-notice", "unmapped", "deprecated"})
+                         {"low-stars", "quiet", "stale-release", "archived", "maintenance-notice", "unmapped", "deprecated"})
         for entries in upstream.ACCEPTED.values():
             for name, reason in entries.items():
                 self.assertTrue(reason.strip(), name)
+
+    def test_accepted_rejects_empty_names(self):
+        with patch.dict(upstream.ACCEPTED, unmapped={"": "bad", "   ": "bad"}):
+            self.assertFalse(upstream.accepted("unmapped", ""))
+            self.assertFalse(upstream.accepted("unmapped", "   "))
+            self.assertFalse(upstream.accepted("unmapped", None))
+
+    def test_docker_digests_and_lockfile_sync_on_isolated_fixtures(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "packaging/docker/sub").mkdir(parents=True)
+            (root / "packaging/docker/Dockerfile").write_text(
+                "FROM debian:13-slim@sha256:" + "a" * 64 + " AS build\nFROM build\n"
+            )
+            (root / "packaging/docker/sub/compose.test.yml").write_text(
+                "services:\n  a:\n    image: python:3.13@sha256:" + "b" * 64 + "\n  b:\n    image: ${IMAGE:?}\n"
+            )
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(root)
+                self.assertEqual(list(report.docker_digests()), [])
+                (root / "packaging/docker/Dockerfile").write_text("FROM debian:13-slim AS build\nFROM build\n")
+                (root / "packaging/docker/sub/compose.test.yml").write_text(
+                    "services:\n  a:\n    image: python:3.13\n  b:\n    image: ${IMAGE:?}\n"
+                )
+                findings = list(report.docker_digests())
+            finally:
+                os.chdir(old_cwd)
+        self.assertEqual(len(findings), 2, findings)
+        self.assertTrue(any("debian:13-slim" in f for f in findings))
+        self.assertTrue(any("python:3.13" in f for f in findings))
+
+        lock_root = '[[package]]\nname = "serde"\nversion = "1.0.230"\nsource = "registry"\n'
+        lock_match = lock_root
+        lock_drift = '[[package]]\nname = "serde"\nversion = "1.0.200"\nsource = "registry"\n'
+        with patch("report.files", return_value=["Cargo.lock", "fuzz/core/Cargo.lock"]), \
+             patch("report.Path.read_text", side_effect=[lock_root, lock_match]):
+            self.assertEqual(list(report.cargo_lock_sync()), [])
+        with patch("report.files", return_value=["Cargo.lock", "fuzz/core/Cargo.lock"]), \
+             patch("report.Path.read_text", side_effect=[lock_root, lock_drift]):
+            drift = list(report.cargo_lock_sync())
+        self.assertEqual(len(drift), 1, drift)
+        self.assertIn("serde", drift[0])
+
+    def _run_health_publisher(self, *, gh_list_exit="0", result="success", inv_result="success", security="false"):
+        from pathlib import Path
+        import stat
+        from tempfile import TemporaryDirectory
+        wf = Path(".github/workflows/dependency-health.yml").read_text()
+        marker = '          title="Dependency health review ($MODE)"\n'
+        start = wf.index(marker)
+        script = "\n".join(line[10:] for line in wf[start:].splitlines())
+        fake_gh = """#!/bin/sh
+set -eu
+printf '%s\\n' "$*" >> "$FAKE_GH_LOG"
+case "$1 $2" in
+  "issue list")
+    if [ "${FAKE_LIST_EXIT:-0}" != "0" ]; then
+      exit "$FAKE_LIST_EXIT"
+    fi
+    jq_expr=""
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = "--jq" ]; then jq_expr="$2"; break; fi
+      shift
+    done
+    printf '%s\\n' '[{"number":10,"title":"Dependency health review (weekly)"},{"number":25,"title":"Dependency health review (weekly)"},{"number":30,"title":"Dependency health review (daily)"}]' | jq -r "$jq_expr"
+    ;;
+  "api -X")
+    echo "open"
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"""
+        with TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bin_dir = tmp_path / "bin"
+            bin_dir.mkdir()
+            gh = bin_dir / "gh"
+            gh.write_text(fake_gh)
+            gh.chmod(gh.stat().st_mode | stat.S_IXUSR)
+            log = tmp_path / "gh.log"
+            env = {
+                **os.environ,
+                "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+                "FAKE_GH_LOG": str(log),
+                "FAKE_LIST_EXIT": gh_list_exit,
+                "GH_REPO": "owner/repo",
+                "RUN_URL": "https://example.invalid/run/1",
+                "RESULT": result,
+                "COUNT": "2",
+                "INVENTORY_RESULT": inv_result,
+                "INVENTORY_COUNT": "1",
+                "MODE": "weekly",
+                "SECURITY": security,
+            }
+            res = subprocess.run(["bash", "-euo", "pipefail", "-c", script], env=env, capture_output=True, text=True, check=False)
+            return res, log.read_text() if log.exists() else ""
+
+    def test_duplicate_tracker_reconciliation_keeps_newest_and_preserves_cadence(self):
+        res, calls = self._run_health_publisher()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("api -X PATCH repos/owner/repo/issues/25", calls)
+        self.assertIn("issue comment 25 --body Reconciled duplicate tracker(s) #10", calls)
+        self.assertIn("issue comment 10 --body Superseded by #25", calls)
+        self.assertIn("issue close 10 --reason not planned", calls)
+        self.assertNotIn("30", calls)
+
+    def test_tracker_lookup_failure_aborts_without_creating_duplicate(self):
+        res, calls = self._run_health_publisher(gh_list_exit="42")
+        self.assertEqual(res.returncode, 42)
+        self.assertNotIn("issue create", calls)
+        self.assertNotIn("issue close", calls)
+
+    def test_incomplete_scan_comments_without_closing_duplicates(self):
+        res, calls = self._run_health_publisher(result="failure", security="false")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("issue comment 25", calls)
+        self.assertNotIn("issue close 10", calls)
+        self.assertNotIn("api -X PATCH", calls)

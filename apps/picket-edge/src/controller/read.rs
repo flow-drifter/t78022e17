@@ -136,10 +136,7 @@ fn addr(s: Option<&str>) -> Option<IpAddr> {
 
 /// A subnet as the contract carries it (`192.168.1.1/24`), when it parses.
 fn subnet(s: &str) -> Option<String> {
-    let (a, l) = s.trim().split_once('/')?;
-    let a: IpAddr = a.parse().ok()?;
-    let l: u8 = l.parse().ok()?;
-    (l <= if a.is_ipv4() { 32 } else { 128 }).then(|| format!("{a}/{l}"))
+    picket_api::unifi::parse_subnet(s.trim()).map(|(a, l)| format!("{a}/{l}"))
 }
 
 /// The gateway types: USG, UDM/UCG family, UXG.
@@ -284,19 +281,24 @@ fn site_devices(l: &SiteLists) -> Result<(Vec<DeviceInfo>, bool), ControllerErro
     Ok((devices, adoption_reported))
 }
 
+fn group_members(what: &str, listed: Option<&[String]>) -> Result<Vec<String>, ControllerError> {
+    let listed = listed.ok_or_else(|| no_members(what))?;
+    bound(&format!("{what} members"), listed.len(), MAX_GROUP_MEMBERS)?;
+    let mut members = BTreeSet::new();
+    for m in listed {
+        if !members.insert(need_mac(&format!("{what} member"), m)?) {
+            return Err(twice(&format!("{what} members")));
+        }
+    }
+    Ok(members.into_iter().collect())
+}
+
 fn site_groups(l: &SiteLists) -> Result<(BTreeMap<String, Group>, Vec<Group>), ControllerError> {
     // Groups and tags: only client groups (`CLIENTS`); members by MAC.
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     for g in l.groups.iter().flatten().filter(|g| g.kind == CLIENTS) {
         let id = object_id("group", &g.id)?;
-        let listed = g.members.as_deref().ok_or_else(|| no_members("group"))?;
-        bound("group members", listed.len(), MAX_GROUP_MEMBERS)?;
-        let mut members = BTreeSet::new();
-        for m in listed {
-            if !members.insert(need_mac("group member", m)?) {
-                return Err(twice("group members"));
-            }
-        }
+        let members = group_members("group", g.members.as_deref())?;
         if groups.contains_key(&id) {
             return Err(twice("groups"));
         }
@@ -305,21 +307,14 @@ fn site_groups(l: &SiteLists) -> Result<(BTreeMap<String, Group>, Vec<Group>), C
             Group {
                 id,
                 name: clean(&g.name),
-                members: members.into_iter().collect(),
+                members,
             },
         );
     }
     let mut tags = Vec::new();
     let mut tag_ids = BTreeSet::new();
     for t in l.tags.iter().flatten() {
-        let listed = t.member_device_macs.as_deref().ok_or_else(|| no_members("tag"))?;
-        bound("tag members", listed.len(), MAX_GROUP_MEMBERS)?;
-        let mut members = BTreeSet::new();
-        for m in listed {
-            if !members.insert(need_mac("tag member", m)?) {
-                return Err(twice("tag members"));
-            }
-        }
+        let members = group_members("tag", t.member_device_macs.as_deref())?;
         let id = object_id("tag", &t.id)?;
         if !tag_ids.insert(id.clone()) {
             return Err(twice("tags"));
@@ -327,7 +322,7 @@ fn site_groups(l: &SiteLists) -> Result<(BTreeMap<String, Group>, Vec<Group>), C
         tags.push(Group {
             id,
             name: clean(&t.name),
-            members: members.into_iter().collect(),
+            members,
         });
     }
     tags.sort_by(|a, b| a.id.cmp(&b.id));
@@ -481,9 +476,17 @@ fn merge_client(e: &mut ClientInfo, c: &WClient, active: bool) -> Result<(), Con
         e.wired = w;
     }
     e.last_seen = e.last_seen.max(c.last_seen);
-    let mut ips: BTreeSet<IpAddr> = e.ips.iter().copied().collect();
+    // An active client has the addresses the active list gives it now: its known record's
+    // reservation or last address may be another device's.
+    let mut ips: BTreeSet<IpAddr> = if active {
+        BTreeSet::new()
+    } else {
+        e.ips.iter().copied().collect()
+    };
     ips.extend(addr(c.ip.as_deref()));
-    ips.extend(addr(c.fixed_ip.as_deref()));
+    if !active {
+        ips.extend(addr(c.fixed_ip.as_deref()));
+    }
     ips.extend(c.last_ipv6.iter().filter_map(|a| addr(Some(a))));
     e.ips = ips.into_iter().take(MAX_ADDRESSES).collect();
     if active {
@@ -527,6 +530,15 @@ async fn legacy_list<T: serde::de::DeserializeOwned>(
 /// Reads the controller's one site, one request at a time. Never fails: an error leaves the
 /// read incomplete, with what it had read, and says why.
 pub async fn read(client: &ControllerClient, cfg: &ControllerConfig, read_id: String) -> Inventory {
+    read_with_nat(client, cfg, read_id).await.0
+}
+
+/// Like [`read`], also returning the parsed NAT rule list when the controller exposes `/nat`.
+pub async fn read_with_nat(
+    client: &ControllerClient,
+    cfg: &ControllerConfig,
+    read_id: String,
+) -> (Inventory, Option<Vec<super::nat::Rule>>) {
     let started_at = Timestamp::now();
     let mut inv = Inventory {
         read_id,
@@ -535,18 +547,23 @@ pub async fn read(client: &ControllerClient, cfg: &ControllerConfig, read_id: St
         observed_at: started_at,
         ..Default::default()
     };
-    match read_sites(client, &mut inv).await {
-        Ok(()) => inv.complete = true,
+    let live_nat = match read_sites(client, &mut inv).await {
+        Ok(nat) => {
+            inv.complete = true;
+            nat
+        }
         Err(e) => {
             inv.complete = false;
             inv.error = Some(ControllerError::new(
                 e.code,
                 crate::diag::truncate(&e.detail, 1024),
             ));
+            None
         }
-    }
+    };
     inv.observed_at = Timestamp::now().max(inv.started_at);
-    checked(inv)
+    let inv = checked(inv);
+    (inv, live_nat)
 }
 
 /// `inv`, or, when it fails core's check, incomplete without its site (core would refuse it
@@ -563,7 +580,10 @@ pub fn checked(mut inv: Inventory) -> Inventory {
     inv
 }
 
-async fn read_sites(client: &ControllerClient, inv: &mut Inventory) -> Result<(), ControllerError> {
+async fn read_sites(
+    client: &ControllerClient,
+    inv: &mut Inventory,
+) -> Result<Option<Vec<super::nat::Rule>>, ControllerError> {
     let path = sites_path();
     let listed: Vec<WSite> = legacy_list(client, &path, MAX_META_BYTES).await?;
     let site = match listed.as_slice() {
@@ -609,14 +629,15 @@ async fn read_sites(client: &ControllerClient, inv: &mut Inventory) -> Result<()
     // The NAT rule list, as the redirect work reads it: the capability is what the
     // controller answers, never assumed. A failure here costs only the capability.
     let nat_path = nat_path(&name, None);
-    let nat_cap = match optional::<serde_json::Value>(client, &nat_path, MAX_META_BYTES).await {
-        Ok(Some(v)) => super::nat::parse_list(&nat_path, v).is_ok(),
-        Ok(None) => false,
+    let live_nat = match optional::<serde_json::Value>(client, &nat_path, MAX_META_BYTES).await {
+        Ok(Some(v)) => super::nat::parse_list(&nat_path, v).ok(),
+        Ok(None) => None,
         Err(e) => {
             tracing::debug!(code = %e.code, "reading the NAT rule list for its capability");
-            false
+            None
         }
     };
+    let nat_cap = live_nat.is_some();
     let (s, adoption) = assemble(SiteLists {
         site: WSite {
             id: site.id.clone(),
@@ -639,7 +660,7 @@ async fn read_sites(client: &ControllerClient, inv: &mut Inventory) -> Result<()
         port_history: false,
         nat: nat_cap,
     };
-    Ok(())
+    Ok(live_nat)
 }
 
 #[cfg(test)]
@@ -736,6 +757,31 @@ mod tests {
         assert_eq!(read(1), (true, Some(8)));
         assert_eq!(read(5), (true, Some(8)), "provisioning");
         assert_eq!(read(0), (false, Some(7)), "offline");
+    }
+
+    /// An active client has the addresses the active list gives it; its known record's
+    /// reservation and last addresses count only while it is offline.
+    #[test]
+    fn an_active_client_has_only_its_live_addresses() {
+        let known = WClient {
+            ip: Some("192.168.1.20".into()),
+            fixed_ip: Some("192.168.1.30".into()),
+            last_ipv6: vec!["fd00::20".into()],
+            ..Default::default()
+        };
+        let mut offline = ClientInfo::default();
+        merge_client(&mut offline, &known, false).unwrap();
+        let ips = |c: &ClientInfo| c.ips.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(ips(&offline), ["192.168.1.20", "192.168.1.30", "fd00::20"]);
+        let live = WClient {
+            ip: Some("192.168.1.40".into()),
+            fixed_ip: Some("192.168.1.30".into()),
+            last_ipv6: vec!["fd00::40".into()],
+            ..Default::default()
+        };
+        let mut active = offline.clone();
+        merge_client(&mut active, &live, true).unwrap();
+        assert_eq!(ips(&active), ["192.168.1.40", "fd00::40"]);
     }
 
     #[test]

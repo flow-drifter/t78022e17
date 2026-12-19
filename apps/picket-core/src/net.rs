@@ -35,13 +35,6 @@ pub fn is_lan_ip(ip: &IpAddr) -> bool {
     lan_ranges().iter().any(|n| n.contains(&ip))
 }
 
-/// True when every address of `net` is in RFC 1918 or ULA space.
-pub fn is_lan_net(net: &IpNet) -> bool {
-    lan_ranges()
-        .iter()
-        .any(|r| r.contains(&net.network()) && r.contains(&net.broadcast()))
-}
-
 /// IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) as IPv4, so allowlists match either form.
 pub fn canonical_ip(ip: IpAddr) -> IpAddr {
     match ip {
@@ -157,6 +150,7 @@ impl PerIp {
     }
 
     /// Units `ip`'s IPv6 /64 holds now (an IPv4 address's own units).
+    #[cfg(test)]
     pub fn held_net(&self, ip: IpAddr) -> usize {
         let ip = canonical_ip(ip);
         if ip.is_ipv4() {
@@ -188,12 +182,6 @@ pub fn parse_net(s: &str) -> Option<IpNet> {
         return Some(n.trunc());
     }
     IpAddr::from_str(s).ok().map(IpNet::from)
-}
-
-/// True when any net in `nets` contains `ip`.
-pub fn nets_contain(nets: &[IpNet], ip: IpAddr) -> bool {
-    let ip = canonical_ip(ip);
-    nets.iter().any(|n| n.contains(&ip))
 }
 
 /// Core's own addresses: the IPs of the `Host` allowlist, and where edges say core is. Read from `/proc/net/fib_trie` (local IPv4
@@ -365,8 +353,6 @@ mod tests {
         assert!(is_lan_ip(&"::ffff:10.1.2.3".parse().unwrap()));
         assert!(!is_lan_ip(&"8.8.8.8".parse().unwrap()));
         assert!(!is_lan_ip(&"127.0.0.1".parse().unwrap()));
-        assert!(is_lan_net(&"192.168.1.0/24".parse().unwrap()));
-        assert!(!is_lan_net(&"192.0.0.0/8".parse().unwrap()));
     }
 
     #[test]
@@ -416,6 +402,5 @@ mod tests {
         let n = parse_net("192.168.1.7/24").unwrap();
         assert_eq!(n.to_string(), "192.168.1.0/24");
         assert_eq!(parse_net("10.0.0.1").unwrap().prefix_len(), 32);
-        assert!(nets_contain(&[n], "::ffff:192.168.1.9".parse().unwrap()));
     }
 }

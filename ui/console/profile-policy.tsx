@@ -77,7 +77,7 @@ export function ProfilePolicy({
   filtered: boolean;
 }) {
   const { v, defaults, edit, changed, reset } = policy;
-  const show = (key: string) => !filtered || isSet(key, v);
+  const show = (key: string) => !filtered || isSet(key, v) || changed(key);
   function field(key: string, label: string, help: string, baseline: string, input: ReactNode, inline = false) {
     return (
       show(key) && (
@@ -204,7 +204,7 @@ export function ProfilePolicy({
           )}
         </SettingsGroup>
       )}
-      {show("traffic_alerts") && (
+      {(show("traffic_alerts.feed_categories") || show("traffic_alerts.lookup_providers")) && (
         <SettingsGroup title="Traffic alerts" icon={Bell} open={filtered}>
           {field(
             "traffic_alerts.feed_categories",

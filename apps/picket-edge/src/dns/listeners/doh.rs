@@ -1,7 +1,7 @@
 //! DoH listeners (RFC 8484): hyper 1 serving h2 and http/1.1 over TLS 1.3 (refusals
 //! reported: [`super::handshake`]).
 //!
-//! - Paths `/dns-query` and `/dns-query/<profile id>`; GET with `?dns=` (base64url) and POST
+//! - Paths `/dns-query` and `/dns-query/<profile DNS name>`; GET with `?dns=` (base64url) and POST
 //!   with `application/dns-message`.
 //! - `Cache-Control: private, max-age=<freshness>`, or `no-store` on a reply to a query with
 //!   `X-Picket-Client: extension`. The freshness is read from the reply sent: its smallest record
@@ -304,13 +304,13 @@ fn status(code: StatusCode, body: &'static str) -> Response<ReplyBody> {
 pub enum DohPath<'a> {
     /// `/dns-query`: no profile named.
     Default,
-    /// `/dns-query/<profile id>`.
+    /// `/dns-query/<profile DNS name>`.
     Profile(&'a str),
     /// Any other path.
     NotFound,
 }
 
-/// The profile a path names (edge.md §5).
+/// The profile DNS name a path names.
 pub fn path_profile(path: &str) -> DohPath<'_> {
     if path == PATH || path == "/dns-query/" {
         return DohPath::Default;
