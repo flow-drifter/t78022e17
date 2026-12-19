@@ -25,13 +25,20 @@ export function ruleModes(format: FeedFormat, selected: Settings["modes"]) {
   return { available, modes: { ...defaults.modes, ...selected }, types };
 }
 
+function scale10(value: number, exponentDelta: number): number {
+  if (!Number.isFinite(value)) return value;
+  if (value === 0) return 0;
+  const [mantissa, exp = "0"] = value.toExponential().split("e");
+  return Number(`${mantissa}e${Number(exp) + exponentDelta}`);
+}
+
 export function useFeedPolicy(feed: FeedDef | undefined, format: FeedFormat, downloaded: boolean) {
   const id = useId();
   const [draft, set] = useState(() => initial(feed));
   const defaults = feedDefaults(format, !downloaded) as Settings;
   const gates = { ...defaults.update_gates, ...draft.update_gates };
   const { modes, available } = ruleModes(format, draft.modes);
-  const limit = Number((100 * (gates.max_change_ratio ?? 0.5)).toFixed(8));
+  const limit = scale10(gates.max_change_ratio ?? 0.5, 2);
   const active = available.filter((k) => modes[k]?.mode !== "drop").map((k) => k === "suricata" ? "IDS" : types[k]);
 
   function changes() {
@@ -76,7 +83,7 @@ export function useFeedPolicy(feed: FeedDef | undefined, format: FeedFormat, dow
           help={"Picket adds up additions and removals for each rule type. It holds an update if the count exceeds this share of the previous total and is over " + String(gates.min_change_allowance) + " changes."} />
         <SettingInput id={id + "limit"} aria-label="Change limit (%)" type="number" required step="any" min={0} max={100}
           value={Number.isFinite(limit) ? limit : ""}
-          onChange={(e) => set({ ...draft, update_gates: { ...draft.update_gates, max_change_ratio: e.target.valueAsNumber / 100 } })} />
+          onChange={(e) => set({ ...draft, update_gates: { ...draft.update_gates, max_change_ratio: scale10(e.target.valueAsNumber, -2) } })} />
       </div>
       <div className="field">
         <SettingLabel label="Confirmation delay" htmlFor={id + "confirm"}

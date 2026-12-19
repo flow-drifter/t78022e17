@@ -638,8 +638,12 @@ export function FeedSettings({ feed, ctx, cancelNew }: { feed?: Feed; ctx: Detai
   function save() {
     validateFeedSaveInput({ feed, repository, path, resolved, allowedFormats, pendingImport, importing, rules, openImport: () => show("Import") });
     const ruleText = rules ?? "";
-    const lines = ruleText.trim() ? parseList(ruleText, format, feed, replace) : [];
     const changes = { name: name.trim(), enabled, category, ...handling.changes() };
+    const replaceImport = replace || (!feed && !provider);
+    const target = feed
+      ? { ...feed, format, format_options: changes.format_options }
+      : { format, format_options: changes.format_options };
+    const lines = ruleText.trim() ? parseList(ruleText, format, target, replaceImport) : [];
     if (feed) {
       if (settingsDirty) ctx.demo.editFeed(id, changes);
     } else {
@@ -651,7 +655,7 @@ export function FeedSettings({ feed, ctx, cancelNew }: { feed?: Feed; ctx: Detai
         format,
       });
     }
-    const added = pendingImport ? ctx.demo.importRules(id, lines, replace || (!feed && !provider), importedSource(ruleText, format)) : 0;
+    const added = pendingImport ? ctx.demo.importRules(id, lines, replaceImport, importedSource(ruleText, format)) : 0;
     resetTransfer();
     set(name.trim());
     ctx.changed(feedSaveMessage({ settingsDirty, feed, name, added, replace, pendingImport }));
