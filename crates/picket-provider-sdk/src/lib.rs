@@ -9,7 +9,7 @@
 //!   client, per-provider state, clock).
 //! - Shared: [`secrets`] (`${secret:name}` references), [`Clock`], [`Category`], module ids,
 //!   [`cron`] schedules, [`json_match`] (JSONPath conditions), [`time`] (Picket's timestamp
-//!   forms), [`upstream`] (DNS server addressing) and [`user_agent`] (the `User-Agent` hosts send
+//!   forms), [`upstream`] (DNS server addressing) and [`mod@user_agent`] (the `User-Agent` hosts send
 //!   to outside servers).
 //! - `testkit` (feature `testkit`): a scripted HTTPS server and its client, a manual clock, a
 //!   temporary staging directory and mock lookup clients.

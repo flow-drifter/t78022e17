@@ -174,5 +174,6 @@ mod tests {
         let http = Http::new(picket_download::testkit::http_options(&srv)).unwrap();
         assert!(update(&http).await.is_err());
         assert_eq!(chrome_major(), next, "kept");
+        set_chrome_major(CHROME_MAJOR);
     }
 }

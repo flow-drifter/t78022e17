@@ -658,9 +658,15 @@ mod tests {
             let first = futures_util::future::join_all((0..8).map(|_| c.send(request(&url)))).await;
             for r in first.into_iter().chain([c.send(request(&url)).await]) {
                 let r = r.unwrap_or_else(|e| panic!("{host}: {e:?}"));
-                let agent = picket_lookup::user_agent();
-                let agent = agent.as_bytes();
-                assert_eq!((r.status, r.body.as_slice()), (200, agent), "{host}");
+                // One field, Chrome's, whichever major the process names now.
+                let agent = String::from_utf8_lossy(&r.body);
+                assert_eq!(r.status, 200, "{host}");
+                assert!(
+                    agent.starts_with("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+                        && agent.contains(" Chrome/")
+                        && !agent.contains('\n'),
+                    "{host}: {agent}"
+                );
             }
             assert_eq!(c.tls_builds(), 1, "{host}");
             // A provider's own `User-Agent` replaces the default.

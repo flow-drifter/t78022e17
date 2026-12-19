@@ -1117,8 +1117,12 @@ mod tests {
         assert_eq!(h.send(req(None)).await.unwrap().status, 200);
         assert_eq!(h.send(req(Some("lookup-agent/1"))).await.unwrap().status, 200);
         let seen = srv.seen();
-        let agent = picket_provider_sdk::user_agent();
-        assert_eq!(seen[0].all("user-agent"), [agent.to_str().unwrap()]);
+        // Chrome's, whichever major the process names now.
+        let sent = seen[0].all("user-agent");
+        assert!(
+            matches!(sent[..], [a] if a.starts_with("Mozilla/5.0 (Windows NT 10.0; Win64; x64)") && a.contains(" Chrome/")),
+            "{sent:?}"
+        );
         assert_eq!(seen[1].all("user-agent"), ["lookup-agent/1"]);
     }
 

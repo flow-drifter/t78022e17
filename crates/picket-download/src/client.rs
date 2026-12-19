@@ -1,6 +1,6 @@
 //! The download providers' HTTP client (their `Ctx::http`): `reqwest` over rustls with the
 //! Mozilla roots, `Accept-Encoding: gzip, br` (bodies are decoded as they stream), Chrome's
-//! `User-Agent` ([`picket_provider_sdk::user_agent`]) unless a request sets its own, and core's
+//! `User-Agent` ([`picket_provider_sdk::user_agent()`]) unless a request sets its own, and core's
 //! resolver (`resolver`: the host's, or the members of an encrypted upstream group by IP over
 //! DoT or DoH through `hickory-resolver`).
 //!

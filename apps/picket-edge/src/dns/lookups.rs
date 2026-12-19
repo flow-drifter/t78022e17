@@ -705,6 +705,7 @@ mod tests {
         assert_eq!(picket_lookup::user_agent::chrome_major(), ahead);
         lk.configure(&cfg(providers.clone(), &["d1"]));
         assert_eq!(picket_lookup::user_agent::chrome_major(), ahead);
+        picket_lookup::user_agent::set_chrome_major(picket_lookup::user_agent::CHROME_MAJOR);
         assert_eq!(lk.ids(), ["d1"]);
         look(&lk, "d1").await;
         assert!(registry.is_live("dns") && !registry.is_live("http_json"));
