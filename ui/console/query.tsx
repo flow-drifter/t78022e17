@@ -1,6 +1,7 @@
-import { escapeControl, prettyJson } from "../src/lib/text";
+import { escapeControl } from "../src/lib/text";
 import { useState } from "react";
-import { ChevronDown, Timer, ShieldBan, ShieldCheck, RotateCcwClock, SearchCheck } from "lucide-react";
+import { ChevronDown, Download, Timer, ShieldBan, ShieldCheck, RotateCcwClock, SearchCheck } from "lucide-react";
+import { saveFile } from "./recovery";
 import { traceOf } from "../demo/trace";
 import { rowOutcome, words, type Span } from "../src/features/queries/waterfall-outcomes";
 import { ruleSafe, ruleFor, ruleReach, type RuleReach } from "../src/features/bundles/rule";
@@ -32,7 +33,6 @@ function TimingRow({
   start,
   end,
   scale,
-  record,
   tone = "",
   wait,
 }: {
@@ -41,7 +41,6 @@ function TimingRow({
   start: number;
   end: number;
   scale: number;
-  record: object;
   tone?: string;
   wait?: number;
 }) {
@@ -60,17 +59,19 @@ function TimingRow({
         <span>{time(end - start)}</span>
       </summary>
       <div className="timing-detail">
-        <span>
-          Start +{time(start)} · Finish +{time(end)}
-        </span>
-        <pre>{prettyJson(record)}</pre>
+        Start +{time(start)} · Finish +{time(end)}
       </div>
     </details>
   );
 }
 
 export function QueryTimeline({ log, lookups }: { log: Log; lookups: { id: string; name: string }[] }) {
-  const { spans, delivery } = traceOf(log);
+  const trace = traceOf(log);
+  const { spans, delivery } = trace;
+  function download() {
+    const timeline = { id: log.id, ts: log.ts, trace, async_waterfall: log.async_waterfall ?? null };
+    saveFile("picket-timeline-" + log.id + ".json", JSON.stringify(timeline, null, 2), "application/json");
+  }
   for (const span of spans) if (span.operation === "provider" && span.source) span.source = lookupId(span.source);
   const providerName = (id?: string | null) => lookups.find((p) => p.id === id)?.name ?? id;
   const total = delivery?.end_us ?? (log.us as { total: number }).total;
@@ -125,7 +126,6 @@ export function QueryTimeline({ log, lookups }: { log: Log; lookups: { id: strin
                   start={s.start_us}
                   end={s.start_us + s.duration_us}
                   scale={total}
-                  record={s}
                   tone={s.operation === "provider" ? "inline" : s.parent != null ? "nested" : ""}
                 />
               ))}
@@ -136,13 +136,12 @@ export function QueryTimeline({ log, lookups }: { log: Log; lookups: { id: strin
                   end={send.end_us}
                   scale={total}
                   tone="sent"
-                  record={send}
                 />
               )}
             </div>
           );
         })}
-        <small>Select a step for start, finish and trace data.</small>
+        <small>Select a step to see its start and finish times.</small>
       </section>
       <Section title="Background lookups" action={<small>Core · Async</small>}>
         {!background.length ? (
@@ -168,7 +167,6 @@ export function QueryTimeline({ log, lookups }: { log: Log; lookups: { id: strin
                     wait={s.queued_us}
                     scale={Math.max(1, ...background.map((b) => b.end_us ?? 0))}
                     tone="async"
-                    record={s}
                   />
                   <small>
                     Queued {time(start - s.queued_us)} · Finished +{time(s.end_us)}
@@ -180,6 +178,11 @@ export function QueryTimeline({ log, lookups }: { log: Log; lookups: { id: strin
           </>
         )}
       </Section>
+      <QuickActions>
+        <ActionHint hint="Download this query’s request, delivery and background timings as a JSON file.">
+          <button type="button" className="action secondary" onClick={download}><Download /> Export timeline</button>
+        </ActionHint>
+      </QuickActions>
     </div>
   );
 }

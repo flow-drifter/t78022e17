@@ -1688,12 +1688,6 @@ a:hover .profile {
   background: var(--surface);
   border-radius: 6px;
 }
-.timing-detail pre {
-  color: var(--text);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  margin: 7px 0 0;
-}
 .rule-check {
   margin-top: 9px;
   padding-top: 9px;

@@ -1,5 +1,6 @@
 // Run against the offline build. No controller or server is involved.
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { chromium, firefox } from "playwright-core";
 import { delivery } from "./delivery.ts";
 
@@ -753,11 +754,23 @@ try {
     await hint.waitFor({ state: "hidden" });
   };
   await hoverHint("Allow permanently", /subdomains/);
+  const downloadTimeline = async () => {
+    const pending = page.waitForEvent("download");
+    await button("Export timeline");
+    const file = await pending;
+    const timeline = JSON.parse(await readFile(await file.path(), "utf8"));
+    assert.equal(file.suggestedFilename(), "picket-timeline-" + timeline.id + ".json");
+    assert.ok(Number.isFinite(Date.parse(timeline.ts)));
+    assert.ok(timeline.trace.spans.some((step) => step.operation === "admission"));
+    assert.equal(timeline.trace.truncated, false);
+    return timeline;
+  };
   await button("Allow permanently");
   assert.match(await at(".action-panel .rule").innerText(), /^@@\|\|/);
   await button("Cancel");
   await tab("Timeline");
   assert.match(await panel(), /No background checks recorded/);
+  assert.equal((await downloadTimeline()).async_waterfall, null);
   assert.doesNotMatch(await panel(), /Request waterfall/);
   assert.equal(await at(".timing-total.red").count(), 1);
   await at(".grid tbody td:first-child > a").nth(1).click();
@@ -779,13 +792,21 @@ try {
   assert.equal(await at(".panel-head strong").innerText(), host);
   assert.match(await at(".timing-total strong").innerText(), /[0-9]+ (µs|ms)/);
   assert.match(await at(".timing-row.inline").first().innerText(), /Quad9/);
-  assert.doesNotMatch(await panel(), /Recorded decision|Quick actions/);
+  assert.doesNotMatch(await panel(), /Recorded decision/);
+  assert.deepEqual(await at(".waterfall .quick-actions .action").allInnerTexts(), ["Export timeline"]);
   assert.match(await panel(), /Queued 24 ms · Finished \+89 ms/);
   assert.match(await at(".timing-row.async summary").innerText(), /65 ms/);
   assert.equal((await panel()).match(/http handoff/gi)?.length, 1);
   await click(".timing-row.inline summary");
-  const providerId = JSON.parse(await at(".timing-row.inline pre").innerText()).source;
+  assert.match(await at(".timing-row.inline .timing-detail").innerText(), /Start .*Finish/);
+  assert.equal(await at(".waterfall pre").count(), 0);
+  await hoverHint("Export timeline", /JSON file/);
+  const exportedTimeline = await downloadTimeline();
+  const providerId = exportedTimeline.trace.spans.find((step) => step.operation === "provider").source;
   assert.match(providerId, /^[a-f0-9-]{36}$/);
+  assert.equal(exportedTimeline.trace.delivery.outcome, "http_handoff");
+  assert.equal(exportedTimeline.async_waterfall.spans[0].start_us, 24000);
+  assert.equal(exportedTimeline.async_waterfall.spans[0].end_us, 89000);
   await tab("Overview");
   await hoverHint("Block", /subdomains/);
   await hoverHint("Check lists", /current allow and block/);
