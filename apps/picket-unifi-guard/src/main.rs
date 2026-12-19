@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 
 use crate::check::{
@@ -439,6 +439,10 @@ impl ConsoleUiTarget {
 }
 
 fn cmd_console_ui(config_path: &Path, enabled: bool, target: ConsoleUiTarget) -> Result<bool> {
+    let existing = load_config(config_path)?;
+    if existing.role == Role::Ap {
+        bail!("console-ui is only supported on gateway role (config specifies role=ap)");
+    }
     let cfg = set_console_ui_enabled(config_path, enabled, target.update_badge(), target.update_csp())?;
     if !cfg.console_badge.enabled {
         remove_public_status_file(Path::new(DEFAULT_PUBLIC_STATUS_FILE))?;
@@ -588,6 +592,9 @@ fn cmd_provision_unifi(
     force: bool,
 ) -> Result<bool> {
     let cfg = load_config(config_path)?;
+    if cfg.role == Role::Ap {
+        bail!("provision-unifi is only supported on gateway role (config specifies role=ap)");
+    }
     let key_path = api_key_file.unwrap_or_else(|| PathBuf::from(&cfg.backstop.api_key_file));
     let api_key = read_api_key(&key_path)?;
     let mut client = HttpUnifiClient::new(&cfg.backstop.controller_url, api_key, cfg.backstop.insecure_tls)?;
@@ -645,6 +652,9 @@ fn cmd_unprovision_unifi(
     restore_ntp: bool,
 ) -> Result<bool> {
     let cfg = load_config(config_path)?;
+    if cfg.role == Role::Ap {
+        bail!("unprovision-unifi is only supported on gateway role (config specifies role=ap)");
+    }
     let key_path = api_key_file.unwrap_or_else(|| PathBuf::from(&cfg.backstop.api_key_file));
     let api_key = read_api_key(&key_path)?;
     let mut client = HttpUnifiClient::new(&cfg.backstop.controller_url, api_key, cfg.backstop.insecure_tls)?;
@@ -670,37 +680,46 @@ fn cmd_cleanup_orphans(
 
     if do_unifi {
         let cfg = load_config(config_path)?;
-        let key_path = api_key_file.unwrap_or_else(|| PathBuf::from(&cfg.backstop.api_key_file));
-        let key_exists = key_path.try_exists()?;
-        if !key_exists && !only_unifi {
-            println!(
-                "Skipping UniFi controller orphan scan ({} does not exist).",
-                key_path.display()
-            );
-        } else {
-            let api_key = read_api_key(&key_path)?;
-            let mut client =
-                HttpUnifiClient::new(&cfg.backstop.controller_url, api_key, cfg.backstop.insecure_tls)?;
-            let _lock = if yes {
-                Some(acquire_controller_lock(&state_path)?)
-            } else {
-                None
-            };
-            let ledger = load_ledger(&state_path)?;
-            let items = cleanup_untracked_unifi_resources(&cfg, &mut client, &ledger, dry_run)?;
-            total_found += items.len();
-            if items.is_empty() {
-                println!("No untracked UniFi controller resources found.");
-            } else if dry_run {
-                println!(
-                    "Untracked UniFi controller resources matching PicketGuard prefix ({}):",
-                    items.len()
+        if cfg.role == Role::Ap {
+            if only_unifi {
+                bail!(
+                    "cleanup-orphans --only-unifi is only supported on gateway role (config specifies role=ap)"
                 );
-                for item in &items {
+            }
+            println!("Skipping UniFi controller orphan scan (role=ap).");
+        } else {
+            let key_path = api_key_file.unwrap_or_else(|| PathBuf::from(&cfg.backstop.api_key_file));
+            let key_exists = key_path.try_exists()?;
+            if !key_exists && !only_unifi {
+                println!(
+                    "Skipping UniFi controller orphan scan ({} does not exist).",
+                    key_path.display()
+                );
+            } else {
+                let api_key = read_api_key(&key_path)?;
+                let mut client =
+                    HttpUnifiClient::new(&cfg.backstop.controller_url, api_key, cfg.backstop.insecure_tls)?;
+                let _lock = if yes {
+                    Some(acquire_controller_lock(&state_path)?)
+                } else {
+                    None
+                };
+                let ledger = load_ledger(&state_path)?;
+                let items = cleanup_untracked_unifi_resources(&cfg, &mut client, &ledger, dry_run)?;
+                total_found += items.len();
+                if items.is_empty() {
+                    println!("No untracked UniFi controller resources found.");
+                } else if dry_run {
                     println!(
-                        "  [dry-run] {}: _id={} name={:?}",
-                        item.kind, item.unifi_id, item.name
+                        "Untracked UniFi controller resources matching PicketGuard prefix ({}):",
+                        items.len()
                     );
+                    for item in &items {
+                        println!(
+                            "  [dry-run] {}: _id={} name={:?}",
+                            item.kind, item.unifi_id, item.name
+                        );
+                    }
                 }
             }
         }
@@ -812,7 +831,20 @@ fn run(cli: Cli) -> Result<bool> {
                 .then(|| load_config(&cli.config))
                 .transpose()?;
             let effective_role = match role {
-                Some(r) => Role::parse(&r)?,
+                Some(r) => {
+                    let parsed = Role::parse(&r)?;
+                    if let Some(ref existing) = existing_cfg
+                        && existing.role != parsed
+                    {
+                        bail!(
+                            "refusing to install with --role {} when existing config {} specifies role={}",
+                            parsed.as_str(),
+                            cli.config.display(),
+                            existing.role.as_str()
+                        );
+                    }
+                    parsed
+                }
                 None => existing_cfg.as_ref().map_or(Role::Gateway, |c| c.role),
             };
             let effective_allow_untested =

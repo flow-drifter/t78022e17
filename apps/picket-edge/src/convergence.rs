@@ -1052,6 +1052,7 @@ impl Convergence {
             }
             // A release-only reply superseded the last manifest: no write under its grant.
             self.edge.controller.withdraw();
+            self.edge.ap_guard.withdraw();
             return;
         };
         self.apply_secrets(&f).await;

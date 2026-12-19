@@ -622,11 +622,25 @@ pub async fn inputs(state: &AppState) -> CoreResult<Inputs> {
 }
 
 /// Tested AP-mode UniFi OS devices under `edge`'s controller that are eligible for automated
-/// `picket-unifi-guard` deployment and updates. Untested models are omitted.
+/// `picket-unifi-guard` deployment and updates. Untested models are omitted, and no targets are
+/// issued when controller authority is refused, adoption state is unknown, or the snapshot is
+/// expired or dated ahead of core's clock.
 pub fn ap_guard_targets(inputs: &Inputs, edge: &str) -> Vec<picket_api::edge_config::ApGuardTarget> {
+    let Some(controller) = inputs.controller(edge) else {
+        return Vec::new();
+    };
+    if controller.multi_site_refused {
+        return Vec::new();
+    }
     let Some(snapshot) = inputs.snapshots.get(edge) else {
         return Vec::new();
     };
+    if !snapshot.adoption
+        || snapshot.ahead_of(inputs.now)
+        || inputs.now.as_second() >= snapshot.expires_at(controller)
+    {
+        return Vec::new();
+    }
     let mut targets: Vec<picket_api::edge_config::ApGuardTarget> = snapshot
         .inventory
         .devices
@@ -643,7 +657,6 @@ pub fn ap_guard_targets(inputs: &Inputs, edge: &str) -> Vec<picket_api::edge_con
                 name: d.name.clone(),
                 model: d.model.clone(),
                 ip,
-                report_name: picket_api::unifi::ap_guard_report_name(&d.mac),
             })
         })
         .collect();

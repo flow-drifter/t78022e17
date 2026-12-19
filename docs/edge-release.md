@@ -25,6 +25,26 @@ is tracked in the [updater fuzz corpus](../fuzz/update/corpus/manifest/complete.
 The minisign trusted comment is `picket-edge-manifest <version> <arch>`. The standalone
 archive uses the distinct comment `picket-edge <version> <arch>`.
 
+## UniFi guard manifest (`picket-unifi-guard`)
+
+Core can also bundle a signed `picket-unifi-guard` release for automated AP deployment under
+`picket-unifi-guard-<version>-aarch64/`, containing the stripped `picket-unifi-guard` binary
+(compiled against glibc 2.31 for Debian 11+ UniFi OS APs), `manifest.json`, and
+`manifest.json.minisig`.
+
+It uses the same Format 1 JSON schema as the edge manifest, with `arch` set to `aarch64` and
+`binaries` containing exactly one entry for `picket-unifi-guard`. The minisign trusted comment is
+`picket-unifi-guard-manifest <version> aarch64`, keeping guard manifests domain-separated from
+edge release manifests even when signed by the same release key.
+
+`scripts/check-packages.sh` runs `picket-release create-guard VERSION aarch64 DIR`, signs
+`manifest.json` with minisign, and checks it with
+`picket-release verify-guard VERSION aarch64 DIR PUBLIC_KEY`. `scripts/bundle-edge-releases.sh`
+verifies and bundles `picket-unifi-guard-<version>-aarch64/` alongside both edge architectures
+under `/usr/share/picket-core/edge/<version>/`. Core serves the verified files over
+`/objects/guard-releases/<version>/aarch64/{manifest.json,manifest.json.minisig,picket-unifi-guard}`
+and advertises them via `guard_release` in the edge's config manifest.
+
 ## Packaging and verification
 
 `scripts/check-packages.sh` runs `picket-release create VERSION ARCH DIR`, signs the

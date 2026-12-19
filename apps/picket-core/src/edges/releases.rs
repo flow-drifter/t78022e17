@@ -298,22 +298,29 @@ impl Releases {
                         })
                 })
                 .collect::<Vec<_>>();
-            let mut g_err = None;
-            for (path, size, id) in guard_objects {
-                remove_stale_staging(&data_dir, &id);
-                if let Err(e) = crate::blobs::copy_in(&data_dir, &path, &id, size) {
-                    g_err = Some(format!("{}: cannot store: {e:#}", path.display()));
-                }
-            }
-            (edge_errs, g_err)
+            let guard_errs = guard_objects
+                .into_iter()
+                .filter_map(|(path, size, id)| {
+                    remove_stale_staging(&data_dir, &id);
+                    crate::blobs::copy_in(&data_dir, &path, &id, size).err().map(|e| {
+                        (
+                            is_storage_error(&e),
+                            format!("{}: cannot store: {e:#}", path.display()),
+                        )
+                    })
+                })
+                .collect::<Vec<_>>();
+            (edge_errs, guard_errs)
         })
         .await?;
-        let guard_registered = match (guard_file, guard_copy_err) {
-            (Some(gf), None) => Some(gf),
-            (Some(_), Some(err)) => {
+        let guard_storage_failed = !guard_copy_err.is_empty() && guard_copy_err.iter().all(|(io, _)| *io);
+        let guard_registered = match (guard_file, guard_copy_err.is_empty()) {
+            (Some(gf), true) => Some(gf),
+            (Some(_), false) => {
+                let errs: Vec<&str> = guard_copy_err.iter().map(|(_, m)| m.as_str()).collect();
                 tracing::warn!(
                     version,
-                    error = %err,
+                    errors = ?errs,
                     "cannot store bundled picket-unifi-guard release; withholding guard offer"
                 );
                 None
@@ -324,7 +331,10 @@ impl Releases {
         // Fail closed either way; a storage failure alone is retried (no check refused the files).
         // Recovery stays pending until this registration's transaction commits: a database
         // failure below leaves the flag set, so the retry runs again.
-        let storage_failed = failures.is_empty() && !copied.is_empty() && copied.iter().all(|(io, _)| *io);
+        let edge_storage_failed =
+            failures.is_empty() && !copied.is_empty() && copied.iter().all(|(io, _)| *io);
+        let storage_failed =
+            edge_storage_failed || (failures.is_empty() && copied.is_empty() && guard_storage_failed);
         self.storage_failed
             .store(true, std::sync::atomic::Ordering::SeqCst);
         failures.extend(copied.into_iter().map(|(_, m)| m));

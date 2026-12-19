@@ -1074,8 +1074,23 @@ fn ap_guard_targets_selects_only_tested_models_and_orders_by_mac() {
     assert_eq!(targets.len(), 2);
     assert_eq!(targets[0].mac, "02:00:00:00:00:53");
     assert_eq!(targets[0].ip, std::net::Ipv4Addr::new(192, 0, 2, 53));
-    assert_eq!(targets[0].report_name, "picket-unifi-guard-ap-020000000053");
     assert_eq!(targets[1].mac, "02:00:00:00:00:54");
     assert_eq!(targets[1].ip, std::net::Ipv4Addr::new(192, 0, 2, 54));
     assert!(ap_guard_targets(&i, "other-edge").is_empty());
+
+    // Multi-site refusal withdraws AP guard targets.
+    let mut refused = i.clone();
+    refused.controllers.get_mut("e1").unwrap().multi_site_refused = true;
+    assert!(ap_guard_targets(&refused, "e1").is_empty());
+
+    // Unknown adoption state withdraws AP guard targets.
+    let mut no_adoption = i.clone();
+    no_adoption.snapshots.get_mut("e1").unwrap().adoption = false;
+    assert!(ap_guard_targets(&no_adoption, "e1").is_empty());
+
+    // Expired snapshot withdraws AP guard targets.
+    let mut expired = i.clone();
+    expired.now =
+        Timestamp::from_second(expired.snapshots["e1"].expires_at(&expired.controllers["e1"])).unwrap();
+    assert!(ap_guard_targets(&expired, "e1").is_empty());
 }

@@ -301,10 +301,9 @@ fn sanitize_external_health(list: &mut Vec<picket_api::session::ExternalHealthEn
     let mut seen = std::collections::BTreeSet::new();
     list.retain_mut(|e| {
         cut(&mut e.name, 64);
-        cut(&mut e.status, 32);
         cut_opt(&mut e.version, 64);
         cut_opt(&mut e.summary, 256);
-        !e.name.is_empty() && !e.status.is_empty() && seen.insert(e.name.clone())
+        !e.name.is_empty() && seen.insert(e.name.clone())
     });
 }
 

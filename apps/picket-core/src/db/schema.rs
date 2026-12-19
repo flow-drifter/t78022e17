@@ -178,7 +178,7 @@ pub struct Schema {
 /// Version 67: `ui_account` tracks whether the generated initial password is still in use
 /// (`initial_password`) and the account's saved UI theme override (`theme`, NULL = follow browser).
 /// Version 68: `edge_guard_releases` tracks signed `picket-unifi-guard` binaries bundled for
-/// automated AP guard deployment, and `edge_status.external_health_json` stores positive
+/// automated AP guard deployment, and `edge_external_health` stores normalized positive
 /// external health status and versions reported by edges (#991).
 pub const CORE: Schema = Schema {
     name: "core.db",
@@ -1161,11 +1161,21 @@ CREATE TABLE edge_status (
     -- interfaces_json: the network interfaces the edge last reported (#125), kept apart from
     -- the heartbeat: a heartbeat carries them only when they changed. Shown in the edge's status
     -- only (they name the device's networks).
-    interfaces_json TEXT,
-    -- external_health_json: positive status and version entries from local and AP guard health
-    -- checks (#991).
-    external_health_json TEXT
+    interfaces_json TEXT
 ) STRICT;
+
+-- Positive external health reports (local gateway guard and managed AP guards) last reported by
+-- each edge (#991), stored in typed columns rather than a JSON blob.
+CREATE TABLE edge_external_health (
+    edge_id TEXT NOT NULL REFERENCES edges(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    version TEXT,
+    summary TEXT,
+    checked_at_unix INTEGER NOT NULL,
+    max_age_secs INTEGER,
+    PRIMARY KEY (edge_id, name)
+) STRICT, WITHOUT ROWID;
 
 -- An edge's configs (decision record 0131): config_id is the BLAKE3 of body_json, the exact
 -- bytes served as configs/<fp>/<id>.json, which hold no secret value. last_used_at: when an edge
@@ -2692,6 +2702,7 @@ mod tests {
         "edge_configs",
         "edge_envelopes",
         "edge_events",
+        "edge_external_health",
         "edge_grants",
         "edge_guard_releases",
         "edge_keys",

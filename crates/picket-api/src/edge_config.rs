@@ -225,7 +225,7 @@ pub struct GuardReleaseOffer {
 /// `picket-unifi-guard` onto.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ApGuardTarget {
-    /// Lowercase `aa:bb:cc:dd:ee:ff`.
+    /// Lowercase `02:00:00:00:00:01`.
     pub mac: String,
     /// Controller's per-adoption record id (`_id`), if known; changes across factory resets.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -233,8 +233,6 @@ pub struct ApGuardTarget {
     pub name: String,
     pub model: String,
     pub ip: Ipv4Addr,
-    /// Deterministic external-health report name (`picket-unifi-guard-ap-<mac12>`).
-    pub report_name: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

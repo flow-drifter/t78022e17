@@ -2205,10 +2205,10 @@ default via fe80::1 dev eth4 table 201 proto ra metric 1024
             bluetooth: &bluetooth,
         };
 
-        // Without --repair: reports missing integration files
+        // Without --repair: reports missing integration files (including Bluetooth modprobe/udev)
         let mut state = ManagedFileCheckState::default();
         check_and_repair_managed_files_with(&cfg, false, paths, &controls, &mut state);
-        assert_eq!(state.rule_failures.len(), 9);
+        assert_eq!(state.rule_failures.len(), 11);
         assert!(state.warnings.is_empty());
         assert!(!state.repaired);
 
@@ -2221,7 +2221,7 @@ default via fe80::1 dev eth4 table 201 proto ra metric 1024
             state.rule_failures
         );
         assert!(state.repaired);
-        assert_eq!(state.repaired_issues.len(), 9);
+        assert_eq!(state.repaired_issues.len(), 11);
 
         // Subsequent check passes cleanly with zero repair
         state.repaired = false;

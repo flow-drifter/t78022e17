@@ -7052,9 +7052,8 @@
             "type": "string"
           },
           "status": {
-            "default": "",
-            "description": "`\"ok\"`, `\"repaired\"`, `\"failed\"`, `\"stale\"`, or `\"invalid\"`.",
-            "type": "string"
+            "$ref": "#/components/schemas/ExternalHealthStatus",
+            "default": "ok"
           },
           "summary": {
             "type": [
@@ -7070,6 +7069,17 @@
           }
         },
         "type": "object"
+      },
+      "ExternalHealthStatus": {
+        "description": "Status of one external health check report.",
+        "enum": [
+          "ok",
+          "repaired",
+          "failed",
+          "stale",
+          "invalid"
+        ],
+        "type": "string"
       },
       "FailMode": {
         "enum": [

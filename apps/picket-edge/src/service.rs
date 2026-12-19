@@ -602,9 +602,11 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
             let s = Arc::clone(&edge.external_health);
             let clk = Arc::clone(&edge.clock);
             let mut t = tuning.external_health.clone();
-            let ap_rep = crate::ap_guard::reports_dir(&edge.layout.root);
-            if !t.extra_dirs.contains(&ap_rep) {
-                t.extra_dirs.push(ap_rep);
+            if local.ap_guard.enabled {
+                let ap_rep = crate::ap_guard::reports_dir(&edge.layout.root);
+                if !t.extra_dirs.contains(&ap_rep) {
+                    t.extra_dirs.push(ap_rep);
+                }
             }
             sup.spawn("external-health", Kind::Background, move || {
                 crate::external_health::run(Arc::clone(&c), Arc::clone(&s), Arc::clone(&clk), t.clone())
@@ -733,16 +735,24 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
                 edge.dns.listeners.allow_webhook();
                 crate::dns::spawn(&edge, client.clone(), t.bound_listeners);
                 let e = Arc::clone(&edge);
+                let ap_cfg = local.ap_guard.clone();
                 sup.spawn("offline-handoff", Kind::Critical, move || {
                     let edge = Arc::clone(&e);
                     let trial = t.clone();
                     let client = client.clone();
                     let result = tuning.update_result.clone();
+                    let ap_cfg = ap_cfg.clone();
                     async move {
                         trial.wait(&edge).await?;
                         edge.core.store(client.clone());
                         spawn_followers(&edge, result, tuning.import_every);
                         spawn_core(&edge, client, tuning.convergence, tuning.session);
+                        if ap_cfg.enabled {
+                            let e2 = Arc::clone(&edge);
+                            edge.supervisor.spawn("ap-guard", Kind::Background, move || {
+                                crate::ap_guard::run(Arc::clone(&e2), ap_cfg.clone())
+                            });
+                        }
                         Ok(())
                     }
                 });

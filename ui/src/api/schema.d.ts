@@ -3569,13 +3569,15 @@ export type ExternalHealthEntry = {
     checked_at_unix?: number;
     max_age_secs?: number | null;
     name?: string;
-    /**
-     * `"ok"`, `"repaired"`, `"failed"`, `"stale"`, or `"invalid"`.
-     */
-    status?: string;
+    status?: ExternalHealthStatus;
     summary?: string | null;
     version?: string | null;
 };
+
+/**
+ * Status of one external health check report.
+ */
+export type ExternalHealthStatus = 'ok' | 'repaired' | 'failed' | 'stale' | 'invalid';
 
 export type FailMode = 'open' | 'closed';
 
@@ -19790,6 +19792,7 @@ export interface components {
     ExportSettings: ExportSettings;
     ExportSize: ExportSize;
     ExternalHealthEntry: ExternalHealthEntry;
+    ExternalHealthStatus: ExternalHealthStatus;
     FailMode: FailMode;
     Family: Family;
     FamilyStatus: FamilyStatus;

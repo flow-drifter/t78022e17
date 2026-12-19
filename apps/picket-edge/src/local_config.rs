@@ -217,7 +217,6 @@ struct RawApGuard {
     report_url: Option<String>,
     ssh_user: Option<String>,
     ssh_key_path: Option<PathBuf>,
-    binary_path: Option<PathBuf>,
 }
 
 /// Parses and validates `edge.json` text.
@@ -302,7 +301,6 @@ fn parse_ap_guard(raw: RawApGuard) -> Result<crate::ap_guard::ApGuardConfig> {
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty()),
         ssh_key_path: raw.ssh_key_path,
-        binary_path: raw.binary_path,
     };
     cfg.validate().map_err(|e| anyhow!("edge.json: {e}"))?;
     Ok(cfg)
@@ -721,7 +719,7 @@ mod tests {
             r#"{"ap_guard":{"report_url":"http://192.0.2.1:8444/ap-guard/report"}}"#,
             r#"{"ap_guard":{"report_url":"https://192.0.2.1:8444/wrong"}}"#,
             r#"{"ap_guard":{"ssh_key_path":"relative/key"}}"#,
-            r#"{"ap_guard":{"binary_path":"relative/bin"}}"#,
+            r#"{"ap_guard":{"ssh_user":"-oProxyCommand=true"}}"#,
             r#"{"ap_guard":{"ssh_user":"root;rm -rf /"}}"#,
         ] {
             assert!(parse(bad.as_bytes()).is_err(), "{bad}");

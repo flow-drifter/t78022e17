@@ -386,7 +386,7 @@ impl crate::retention::RetentionHook for EdgesRetention {
                              AND coalesce(m.served_seq, -1) < coalesce(
                                (SELECT max(x.served_seq) FROM edge_manifests x WHERE x.edge_id = m.edge_id), -1)
                              AND coalesce(m.served_seq, -1) < coalesce(
-                               (SELECT min(p.served_seq) FROM edge_pins p WHERE p.edge_id = m.edge_id AND p.kind <> 'release'), 9223372036854775807)
+                               (SELECT min(p.served_seq) FROM edge_pins p WHERE p.edge_id = m.edge_id AND p.kind NOT IN ('release', 'guard_release')), 9223372036854775807)
                            LIMIT 5000)",
                         params![cutoff, current],
                     )?;

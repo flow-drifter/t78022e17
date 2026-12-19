@@ -270,7 +270,9 @@ fn enable_and_refresh_units_with(
         }
         Role::Ap => {
             run_systemctl(&["enable", FILES_UNIT, CHECK_TIMER]).context("failed enabling systemd units")?;
-            println!("Enabled {FILES_UNIT} and {CHECK_TIMER} (role=ap).");
+            run_systemctl(&["start", CHECK_TIMER])
+                .with_context(|| format!("installed binary and units, but failed starting {CHECK_TIMER}"))?;
+            println!("Enabled {FILES_UNIT} and enabled+started {CHECK_TIMER} (role=ap).");
         }
     }
     Ok(())
@@ -1051,7 +1053,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             ap_calls,
-            vec![vec!["daemon-reload"], vec!["enable", FILES_UNIT, CHECK_TIMER],]
+            vec![
+                vec!["daemon-reload"],
+                vec!["enable", FILES_UNIT, CHECK_TIMER],
+                vec!["start", CHECK_TIMER],
+            ]
         );
 
         let err = enable_and_refresh_units_with(Role::Gateway, &mut |args| {

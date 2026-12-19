@@ -1194,10 +1194,42 @@ impl Hub {
 
     /// Loads every edge's stored status (at start).
     pub fn load_live(&self, c: &Connection) -> rusqlite::Result<()> {
+        let mut ext_by_edge: HashMap<String, Vec<ExternalHealthEntry>> = HashMap::new();
+        {
+            let mut ext_st = c.prepare(
+                "SELECT edge_id, name, status, version, summary, checked_at_unix, max_age_secs
+                 FROM edge_external_health
+                 ORDER BY edge_id, name",
+            )?;
+            let ext_rows = ext_st.query_map([], |r| {
+                let edge_id: String = r.get(0)?;
+                let name: String = r.get(1)?;
+                let status_s: String = r.get(2)?;
+                let version: Option<String> = r.get(3)?;
+                let summary: Option<String> = r.get(4)?;
+                let checked_at_unix: i64 = r.get(5)?;
+                let max_age_secs: Option<i64> = r.get(6)?;
+                Ok((
+                    edge_id,
+                    ExternalHealthEntry {
+                        name,
+                        status: picket_api::session::ExternalHealthStatus::parse(&status_s)
+                            .unwrap_or(picket_api::session::ExternalHealthStatus::Invalid),
+                        version,
+                        summary,
+                        checked_at_unix: u64::try_from(checked_at_unix).unwrap_or(0),
+                        max_age_secs: max_age_secs.and_then(|v| u64::try_from(v).ok()),
+                    },
+                ))
+            })?;
+            for (edge_id, entry) in ext_rows.filter_map(Result::ok) {
+                ext_by_edge.entry(edge_id).or_default().push(entry);
+            }
+        }
         let mut st = c.prepare(
             "SELECT s.edge_id, s.last_seen, s.versions_json, s.conditions_json, s.heartbeat_json,
                     s.heartbeat_at, s.applied_json, s.update_result_json, s.hello_json, s.interfaces_json,
-                    json_extract(s.hello_json, '$.reported_key'), s.external_health_json
+                    json_extract(s.hello_json, '$.reported_key')
              FROM edge_status s JOIN edges e ON e.id = s.edge_id",
         )?;
         let rows = st.query_map([], |r| {
@@ -1213,7 +1245,6 @@ impl Hub {
                 r.get::<_, Option<String>>(8)?,
                 r.get::<_, Option<String>>(9)?,
                 r.get::<_, Option<String>>(10)?,
-                r.get::<_, Option<String>>(11)?,
             ))
         })?;
         let mut map = HashMap::new();
@@ -1230,7 +1261,6 @@ impl Hub {
                 hello,
                 interfaces,
                 hello_key,
-                external_health,
             ) = row;
             fn parse<T: for<'de> Deserialize<'de>>(s: Option<String>) -> Option<T> {
                 s.and_then(|s| serde_json::from_str(&s).ok())
@@ -1238,9 +1268,7 @@ impl Hub {
             let heartbeat: Option<Heartbeat> = parse(heartbeat);
             let applied: Applied = parse(applied).unwrap_or_default();
             let stored_controller_nat = applied.controller_nat.clone();
-            let external_health: Vec<ExternalHealthEntry> = parse(external_health)
-                .or_else(|| heartbeat.as_ref().map(|h| h.external_health.clone()))
-                .unwrap_or_default();
+            let external_health = ext_by_edge.remove(&edge).unwrap_or_default();
             let live = EdgeLive {
                 hello: parse(hello),
                 hello_key,

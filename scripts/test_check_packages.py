@@ -543,6 +543,61 @@ sign_in "https://127.0.0.1:8443" "{pw_file}"
                 f"{job}: apt-get update must execute before installing minisign (cmds={cmds})",
             )
 
+    def test_check_guard_elf_enforces_glibc_231_and_guard_needed_allowlist(self) -> None:
+        gdir = self.root / "guard-bin"
+        gdir.mkdir()
+        # Fake 64-bit little-endian aarch64 ELF header (e_machine = 0x00b7 at bytes 18..20).
+        (gdir / "picket-unifi-guard").write_bytes(
+            b"\x7fELF\x02\x01\x01" + b"\x00" * 11 + b"\xb7\x00" + b"\x00" * 12
+        )
+        fake_objdump = self.bin_dir / "aarch64-linux-gnu-objdump"
+        fake_objdump.write_text(
+            "#!/bin/sh\n"
+            'case "$1" in\n'
+            '  -T) printf "0000000000000000 DF *UND* 0000000000000000 %s foo\\n" "$FAKE_GLIBC" ;;\n'
+            '  -p) printf "  NEEDED               %s\\n" $FAKE_NEEDED ;;\n'
+            '  *) exit 2 ;;\n'
+            "esac\n",
+            encoding="utf-8",
+        )
+        fake_objdump.chmod(0o755)
+
+        ok = self._run_helper(
+            f'check_guard_elf "{gdir}"',
+            {
+                "FAKE_GLIBC": "GLIBC_2.30",
+                "FAKE_NEEDED": "libc.so.6 libpthread.so.0 libdl.so.2 ld-linux-aarch64.so.1",
+            },
+        )
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+
+        too_new = self._run_helper(
+            f'check_guard_elf "{gdir}"',
+            {
+                "FAKE_GLIBC": "GLIBC_2.32",
+                "FAKE_NEEDED": "libc.so.6 libpthread.so.0 ld-linux-aarch64.so.1",
+            },
+        )
+        self.assertNotEqual(too_new.returncode, 0)
+        self.assertIn("above 2.31", too_new.stderr)
+
+        bad_lib = self._run_helper(
+            f'check_guard_elf "{gdir}"',
+            {
+                "FAKE_GLIBC": "GLIBC_2.30",
+                "FAKE_NEEDED": "libc.so.6 libssl.so.3",
+            },
+        )
+        self.assertNotEqual(bad_lib.returncode, 0)
+        self.assertIn("unexpected NEEDED library libssl.so.3", bad_lib.stderr)
+
+    def test_packages_workflow_installs_zig_and_zigbuild_for_guard_builds(self) -> None:
+        steps = extract_workflow_run_steps(PACKAGES_WORKFLOW.read_text(encoding="utf-8"))
+        zigbuild_jobs = [job for job, body in steps if "install-ci-tool.sh cargo-zigbuild" in body]
+        zig_jobs = [job for job, body in steps if "ZIG_VERSION" in body]
+        self.assertCountEqual(zigbuild_jobs, ["assemble", "edge-arm64"])
+        self.assertCountEqual(zig_jobs, ["assemble", "edge-arm64"])
+
 
 if __name__ == "__main__":
     unittest.main()

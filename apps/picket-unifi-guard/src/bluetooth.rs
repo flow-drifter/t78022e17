@@ -681,26 +681,39 @@ pub fn scan_rfkill_bluetooth(sys_class_rfkill: &Path) -> Result<Vec<RfkillBlueto
     Ok(result)
 }
 
-fn is_bt_remoteproc_device(entry_path: &Path) -> bool {
+fn is_bt_remoteproc_device(entry_path: &Path) -> Result<bool> {
     let dev_dir = entry_path.join("device");
-    if driver_link_name(&dev_dir).as_deref() == Some("bt_rproc_driver") {
-        return true;
+    let driver = driver_link_name(&dev_dir);
+    if driver.as_deref() == Some("bt_rproc_driver") {
+        return Ok(true);
     }
-    if let Ok(uevent) = fs::read_to_string(dev_dir.join("uevent"))
-        && uevent.lines().any(|line| line.trim() == "DRIVER=bt_rproc_driver")
+    let uevent = fs::read_to_string(dev_dir.join("uevent"));
+    if let Ok(ref text) = uevent
+        && text
+            .lines()
+            .any(|line| matches!(line.trim(), "DRIVER=bt_rproc_driver" | "OF_NAME=bt"))
     {
-        return true;
+        return Ok(true);
     }
-    false
+    // If both driver link and uevent failed to read and device/ exists, surface the error rather
+    // than silently treating an unreadable remoteproc entry as non-Bluetooth.
+    if driver.is_none()
+        && let Err(err) = uevent
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(err).with_context(|| format!("cannot inspect remoteproc {}", entry_path.display()));
+    }
+    Ok(false)
 }
 
 /// Scans `/sys/class/remoteproc/remoteproc*` strictly for Qualcomm Bluetooth M0 remoteprocs
-/// bound to `bt_rproc_driver`, leaving Wi-Fi WCSS remoteprocs (`qcom-q6v5-wcss-pil`) untouched.
+/// bound to `bt_rproc_driver` (or OF node `bt`), leaving Wi-Fi WCSS remoteprocs
+/// (`qcom-q6v5-wcss-pil`) untouched.
 pub fn scan_remoteproc_bluetooth(sys_class_remoteproc: &Path) -> Result<Vec<RemoteprocBluetoothEntry>> {
     let entries = sorted_dir_entries(sys_class_remoteproc)?;
     let mut result = Vec::new();
     for (name, path) in entries {
-        if !name.starts_with("remoteproc") || !is_bt_remoteproc_device(&path) {
+        if !name.starts_with("remoteproc") || !is_bt_remoteproc_device(&path)? {
             continue;
         }
         let state = read_sysfs_trimmed(&path.join("state")).unwrap_or_else(|| "unknown".to_string());
@@ -1151,24 +1164,24 @@ mod tests {
         let up = "\
 hci0:\tType: Primary  Bus: USB
 \tBD Address: 02:00:00:00:00:01  ACL MTU: 310:10  SCO MTU: 64:8
-\tUP RUNNING 
+\tUP RUNNING
 \tRX bytes:1154 acl:0 sco:0 events:61 errors:0
 ";
         let down = "\
 hci0:\tType: Primary  Bus: USB
 \tBD Address: 02:00:00:00:00:01  ACL MTU: 310:10  SCO MTU: 64:8
-\tDOWN 
+\tDOWN
 ";
         assert!(parse_hciconfig_is_up(up));
         assert!(!parse_hciconfig_is_up(down));
 
         let powered = "\
 hci0:\tPrimary controller
-\tcurrent settings: powered br/edr 
+\tcurrent settings: powered br/edr
 ";
         let unpowered = "\
 hci0:\tPrimary controller
-\tcurrent settings: br/edr 
+\tcurrent settings: br/edr
 ";
         assert!(parse_btmgmt_is_powered(powered));
         assert!(!parse_btmgmt_is_powered(unpowered));

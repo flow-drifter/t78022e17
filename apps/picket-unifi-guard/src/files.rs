@@ -1607,52 +1607,16 @@ fn apply_persistent_host_file(
     Ok(())
 }
 
-fn retire_obsolete_plain_files(
-    ledger: &StateLedger,
-    prefixes: &[&str],
-    target: &Path,
-    label: &'static str,
-    batch: &mut ReconcileBatch,
-) -> Result<()> {
-    let known = BTreeSet::from([target.to_string_lossy().into_owned()]);
-    for entry in ledger.obsolete_host_files(prefixes, &known) {
-        let p = Path::new(&entry.path);
-        match check_tracked_host_file(&entry)? {
-            TrackedFileStatus::Matches => {
-                let old = read_existing_file(p)?;
-                if let Err(err) = fs::remove_file(p) {
-                    rollback_all(&batch.backups);
-                    return Err(err)
-                        .with_context(|| format!("failed removing retired {label} {}", p.display()));
-                }
-                if let Some(old_content) = old {
-                    batch.backups.push(FileBackup {
-                        path: p.to_path_buf(),
-                        prev: Some(old_content),
-                        label,
-                    });
-                }
-                batch.removed.push(p.to_path_buf());
-                batch.removed_ledger_paths.push(entry.path.clone());
-            }
-            TrackedFileStatus::Missing => batch.removed_ledger_paths.push(entry.path.clone()),
-            TrackedFileStatus::ModifiedExternally { .. } => batch.refused_errors.push(format!(
-                "refusing to delete externally modified retired file {} \
-                 (SHA-256 differs from state ledger)",
-                p.display()
-            )),
-        }
-    }
-    Ok(())
-}
-
 fn reconcile_bluetooth_modprobe(
     enabled: bool,
     modprobe_dir: &Path,
     state_path: Option<&Path>,
     summary: &mut ApplyFilesSummary,
 ) -> Result<()> {
-    if !path_is_dir(modprobe_dir) {
+    if enabled {
+        fs::create_dir_all(modprobe_dir)
+            .with_context(|| format!("cannot create {}", modprobe_dir.display()))?;
+    } else if !path_is_dir(modprobe_dir) {
         return Ok(());
     }
     let mut locked = lock_and_load_ledger_best_effort(state_path)?;
@@ -1668,18 +1632,6 @@ fn reconcile_bluetooth_modprobe(
         locked.access(),
         &mut batch,
     )?;
-    if let Some(ledger) = locked.ledger.as_ref()
-        && let Err(err) = retire_obsolete_plain_files(
-            ledger,
-            &["bluetooth_modprobe:"],
-            &target,
-            "Bluetooth modprobe blacklist",
-            &mut batch,
-        )
-    {
-        rollback_all(&batch.backups);
-        return Err(err);
-    }
 
     commit_host_file_updates_locked(
         state_path,
@@ -1701,7 +1653,10 @@ fn reconcile_bluetooth_udev(
     state_path: Option<&Path>,
     summary: &mut ApplyFilesSummary,
 ) -> Result<()> {
-    if !path_is_dir(udev_rules_dir) {
+    if enabled {
+        fs::create_dir_all(udev_rules_dir)
+            .with_context(|| format!("cannot create {}", udev_rules_dir.display()))?;
+    } else if !path_is_dir(udev_rules_dir) {
         return Ok(());
     }
     let mut locked = lock_and_load_ledger_best_effort(state_path)?;
@@ -1717,18 +1672,6 @@ fn reconcile_bluetooth_udev(
         locked.access(),
         &mut batch,
     )?;
-    if let Some(ledger) = locked.ledger.as_ref()
-        && let Err(err) = retire_obsolete_plain_files(
-            ledger,
-            &["bluetooth_udev:"],
-            &target,
-            "Bluetooth udev rules",
-            &mut batch,
-        )
-    {
-        rollback_all(&batch.backups);
-        return Err(err);
-    }
 
     if !batch.backups.is_empty() && reload {
         if let Err(err) = bluetooth.reload_udev_rules() {
@@ -1840,55 +1783,6 @@ fn apply_bluetooth_systemd_dropin(
     Ok(())
 }
 
-fn retire_obsolete_bluetooth_systemd_dropins(
-    ledger: &StateLedger,
-    known_paths: &BTreeSet<String>,
-    batch: &mut ReconcileBatch,
-    created_dirs: &[PathBuf],
-) -> Result<()> {
-    for entry in ledger.obsolete_host_files(&["bluetooth_systemd:"], known_paths) {
-        let target = Path::new(&entry.path);
-        match check_tracked_host_file(&entry) {
-            Ok(TrackedFileStatus::Matches) => {
-                let old = read_existing_file(target).ok().flatten();
-                if let Err(err) = fs::remove_file(target) {
-                    rollback_systemd_dropins(&batch.backups, created_dirs);
-                    return Err(err).with_context(|| {
-                        format!("failed removing retired Bluetooth drop-in {}", target.display())
-                    });
-                }
-                if let Some(old_content) = old {
-                    batch.backups.push(FileBackup {
-                        path: target.to_path_buf(),
-                        prev: Some(old_content),
-                        label: "retired Bluetooth systemd drop-in",
-                    });
-                }
-                if let Some(parent) = target.parent() {
-                    drop(remove_empty_dir_best_effort(parent));
-                }
-                batch.removed.push(target.to_path_buf());
-                batch.removed_ledger_paths.push(entry.path.clone());
-            }
-            Ok(TrackedFileStatus::Missing) => {
-                batch.removed_ledger_paths.push(entry.path.clone());
-            }
-            Ok(TrackedFileStatus::ModifiedExternally { .. }) => {
-                batch.refused_errors.push(format!(
-                    "refusing to delete externally modified retired file {} \
-                     (SHA-256 differs from state ledger)",
-                    target.display()
-                ));
-            }
-            Err(err) => {
-                rollback_systemd_dropins(&batch.backups, created_dirs);
-                return Err(err.into());
-            }
-        }
-    }
-    Ok(())
-}
-
 fn reconcile_bluetooth_systemd_dropins(
     enabled: bool,
     systemd_dir: Option<&Path>,
@@ -1909,14 +1803,8 @@ fn reconcile_bluetooth_systemd_dropins(
 
     let mut batch = ReconcileBatch::new();
     let mut created_dirs: Vec<PathBuf> = Vec::new();
-    let mut known_paths = BTreeSet::new();
 
     for unit in BLUETOOTH_SYSTEMD_UNITS {
-        known_paths.insert(
-            bluetooth_systemd_dropin_path(&abs_systemd, unit)
-                .to_string_lossy()
-                .into_owned(),
-        );
         if let Err(err) = apply_bluetooth_systemd_dropin(
             &abs_systemd,
             unit,
@@ -1928,10 +1816,6 @@ fn reconcile_bluetooth_systemd_dropins(
             rollback_systemd_dropins(&batch.backups, &created_dirs);
             return Err(err);
         }
-    }
-
-    if let Some(ledger) = locked.ledger.as_ref() {
-        retire_obsolete_bluetooth_systemd_dropins(ledger, &known_paths, &mut batch, &created_dirs)?;
     }
 
     if !batch.backups.is_empty() && reload && path_is_dir(systemd_runtime_dir) {
@@ -2780,13 +2664,13 @@ fn verify_bluetooth_block(
 ) {
     let enabled = cfg.bluetooth_block.enabled;
 
-    if path_is_dir(paths.bluetooth.modprobe_dir) {
+    if enabled || path_is_dir(paths.bluetooth.modprobe_dir) {
         let p = modprobe_bluetooth_path(paths.bluetooth.modprobe_dir);
         let expected = enabled.then(render_modprobe_bluetooth_conf);
         tracker.check_file(&p, expected.as_deref(), "Bluetooth modprobe blacklist", false);
     }
 
-    if path_is_dir(paths.bluetooth.udev_rules_dir) {
+    if enabled || path_is_dir(paths.bluetooth.udev_rules_dir) {
         let p = udev_bluetooth_path(paths.bluetooth.udev_rules_dir);
         tracker.check_file(
             &p,
@@ -3767,7 +3651,7 @@ mod tests {
             bluetooth: &NoopBluetooth,
         };
 
-        // First apply writes all 8 managed files and reloads each daemon exactly once
+        // First apply writes all 10 managed files (including Bluetooth modprobe + udev) and reloads each daemon once
         let summary = apply_managed_files_with(
             &cfg,
             env.paths(),
@@ -3784,7 +3668,7 @@ mod tests {
         assert!(summary.override_changed);
         assert!(summary.systemd_reloaded);
         assert!(summary.syslog_ng_reloaded);
-        assert_eq!(summary.changed_paths.len(), 8);
+        assert_eq!(summary.changed_paths.len(), 10);
         assert_eq!(
             *nginx.calls.borrow(),
             vec!["version", "sub_filter", "test", "reload"]
@@ -3818,13 +3702,13 @@ mod tests {
         assert_eq!(*systemd.calls.borrow(), vec!["version"]);
         assert!(syslog_ng.calls.borrow().is_empty());
 
-        // Remove cleans up all 8 managed integration files and empty drop-in/overrides dirs,
+        // Remove cleans up all 10 managed integration files and empty drop-in/overrides dirs,
         // while preserving the mirror file in the guard data directory.
         nginx.calls.borrow_mut().clear();
         systemd.calls.borrow_mut().clear();
         syslog_ng.calls.borrow_mut().clear();
         let removed = remove_managed_files_with(env.paths(), &controls).unwrap();
-        assert_eq!(removed.removed_paths.len(), 8);
+        assert_eq!(removed.removed_paths.len(), 10);
         assert!(removed.nginx_reloaded);
         assert!(removed.systemd_reloaded);
         assert!(removed.syslog_ng_reloaded);
@@ -3995,6 +3879,7 @@ mod tests {
         disabled.console_badge.enabled = false;
         disabled.log_filters.systemd = false;
         disabled.log_filters.syslog_ng = false;
+        disabled.bluetooth_block.enabled = false;
         assert!(verify_managed_files_with(&disabled, env.paths(), &controls).is_empty());
     }
 
@@ -4740,7 +4625,7 @@ mod tests {
             bluetooth: &NoopBluetooth,
         };
 
-        // 1. Apply records all 8 host files in unifi-state.json with persistent vs runtime lifecycle.
+        // 1. Apply records all 10 host files in unifi-state.json with persistent vs runtime lifecycle.
         apply_managed_files_with(
             &cfg,
             env.paths(),
@@ -4753,7 +4638,7 @@ mod tests {
         )
         .unwrap();
         let ledger = load_ledger(&env.state_path).unwrap();
-        assert_eq!(ledger.host_files.len(), 8);
+        assert_eq!(ledger.host_files.len(), 10);
         assert_eq!(
             ledger
                 .host_files
@@ -4845,6 +4730,7 @@ mod tests {
         disabled.uidb_loopback.enabled = false;
         disabled.log_filters.systemd = false;
         disabled.log_filters.syslog_ng = false;
+        disabled.bluetooth_block.enabled = false;
 
         let verify = verify_managed_files_with(&disabled, env.paths(), &controls);
         assert!(

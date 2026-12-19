@@ -32,7 +32,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use picket_api::session::{
-    ExternalHealthEntry, MAX_EXTERNAL_HEALTH,
+    ExternalHealthEntry, ExternalHealthStatus, MAX_EXTERNAL_HEALTH,
     condition_kind::{EXTERNAL_HEALTH_FAILED, EXTERNAL_HEALTH_REPAIRED},
 };
 use picket_api::time::Timestamp;
@@ -320,7 +320,7 @@ fn classify_report(
         let summary = format!("unsupported health report version {}", report.version);
         let entry = ExternalHealthEntry {
             name: name.clone(),
-            status: "invalid".to_owned(),
+            status: ExternalHealthStatus::Invalid,
             version,
             summary: Some(summary.clone()),
             checked_at_unix: report.checked_at_unix,
@@ -343,7 +343,7 @@ fn classify_report(
         let summary = "health check report timestamp is in the future".to_owned();
         let entry = ExternalHealthEntry {
             name: name.clone(),
-            status: "invalid".to_owned(),
+            status: ExternalHealthStatus::Invalid,
             version,
             summary: Some(summary.clone()),
             checked_at_unix: report.checked_at_unix,
@@ -369,7 +369,7 @@ fn classify_report(
         let summary = format!("health check report is stale (max age {max_age}s)");
         let entry = ExternalHealthEntry {
             name: name.clone(),
-            status: "stale".to_owned(),
+            status: ExternalHealthStatus::Stale,
             version,
             summary: Some(summary.clone()),
             checked_at_unix: report.checked_at_unix,
@@ -395,7 +395,7 @@ fn classify_report(
         "ok" => {
             let entry = ExternalHealthEntry {
                 name,
-                status: "ok".to_owned(),
+                status: ExternalHealthStatus::Ok,
                 version,
                 summary: report
                     .summary
@@ -411,7 +411,7 @@ fn classify_report(
             let summary = report_summary_or(&report, "external health check repaired drift");
             let entry = ExternalHealthEntry {
                 name: name.clone(),
-                status: "repaired".to_owned(),
+                status: ExternalHealthStatus::Repaired,
                 version,
                 summary: Some(summary.clone()),
                 checked_at_unix: report.checked_at_unix,
@@ -435,7 +435,7 @@ fn classify_report(
             let summary = report_summary_or(&report, "external health check failed");
             let entry = ExternalHealthEntry {
                 name: name.clone(),
-                status: "failed".to_owned(),
+                status: ExternalHealthStatus::Failed,
                 version,
                 summary: Some(summary.clone()),
                 checked_at_unix: report.checked_at_unix,
@@ -460,7 +460,7 @@ fn classify_report(
             let summary = cap_text(&format!("unknown health status {other:?}"), MAX_SUMMARY_BYTES);
             let entry = ExternalHealthEntry {
                 name: name.clone(),
-                status: "invalid".to_owned(),
+                status: ExternalHealthStatus::Invalid,
                 version,
                 summary: Some(summary.clone()),
                 checked_at_unix: report.checked_at_unix,
@@ -491,15 +491,10 @@ pub fn scan_all(
 ) -> Option<(Vec<Finding>, Vec<ExternalHealthEntry>)> {
     let mut entries = Vec::new();
     for dir in std::iter::once(&t.dir).chain(t.extra_dirs.iter()) {
+        // Each directory enforces its own MAX_DIR_ENTRIES cap inside collect_json_entries so
+        // 64 AP guard reports never crowd out the gateway's own /run/picket-health reports.
         let dir_entries = collect_json_entries(dir, warnings)?;
         entries.extend(dir_entries);
-        if entries.len() > MAX_DIR_ENTRIES {
-            warnings.push((
-                dir.to_path_buf(),
-                format!("external health dirs exceed {MAX_DIR_ENTRIES} JSON reports; preserving prior state"),
-            ));
-            return None;
-        }
     }
 
     let mut by_key: BTreeMap<String, (&'static str, Value)> = BTreeMap::new();
@@ -518,7 +513,7 @@ pub fn scan_all(
                     stem.clone(),
                     ExternalHealthEntry {
                         name: stem.clone(),
-                        status: "invalid".to_owned(),
+                        status: ExternalHealthStatus::Invalid,
                         version: None,
                         summary: Some(summary.clone()),
                         checked_at_unix: 0,
@@ -544,7 +539,7 @@ pub fn scan_all(
                     stem.clone(),
                     ExternalHealthEntry {
                         name: stem.clone(),
-                        status: "invalid".to_owned(),
+                        status: ExternalHealthStatus::Invalid,
                         version: None,
                         summary: Some(summary.clone()),
                         checked_at_unix: 0,
@@ -567,7 +562,13 @@ pub fn scan_all(
         let (entry, finding) = classify_report(report, stem, now_unix, clock_synced);
         let name_key = entry.name.clone();
         match summaries.get(&name_key) {
-            Some(prev) if prev.status == "failed" || prev.status == "invalid" || prev.status == "stale" => {}
+            Some(prev)
+                if matches!(
+                    prev.status,
+                    ExternalHealthStatus::Failed
+                        | ExternalHealthStatus::Invalid
+                        | ExternalHealthStatus::Stale
+                ) => {}
             _ => {
                 summaries.insert(name_key, entry);
             }
@@ -585,10 +586,8 @@ pub fn scan_all(
     Some((findings, entries_out))
 }
 
-/// Scans `t.dir` for `*.json` health reports and returns `Some(findings)` when the directory
-/// was absent or readable, or `None` when the directory itself could not be read (so callers
-/// preserve existing conditions instead of silently clearing them).
-pub fn findings(
+#[cfg(test)]
+fn findings(
     t: &ExternalHealthTuning,
     now_unix: u64,
     clock_synced: bool,
@@ -600,7 +599,7 @@ pub fn findings(
 /// Runs one scan, syncing conditions and updating the positive external health store.
 pub fn check_with_store(
     conditions: &Conditions,
-    store: Option<&ExternalHealthStore>,
+    store: &ExternalHealthStore,
     t: &ExternalHealthTuning,
     now_unix: u64,
     clock_synced: bool,
@@ -613,9 +612,7 @@ pub fn check_with_store(
             &[EXTERNAL_HEALTH_FAILED, EXTERNAL_HEALTH_REPAIRED],
             &current,
         );
-        if let Some(store) = store {
-            store.update(summaries);
-        }
+        store.update(summaries);
     }
     warned.retain(|p| warnings.iter().any(|(w, _)| w == p));
     for (path, msg) in warnings {
@@ -625,15 +622,16 @@ pub fn check_with_store(
     }
 }
 
-/// Runs one scan and syncs [`EXTERNAL_HEALTH_FAILED`] and [`EXTERNAL_HEALTH_REPAIRED`].
-pub fn check(
+#[cfg(test)]
+fn check(
     conditions: &Conditions,
     t: &ExternalHealthTuning,
     now_unix: u64,
     clock_synced: bool,
     warned: &mut HashSet<PathBuf>,
 ) {
-    check_with_store(conditions, None, t, now_unix, clock_synced, warned);
+    let store = ExternalHealthStore::new();
+    check_with_store(conditions, &store, t, now_unix, clock_synced, warned);
 }
 
 /// Scans at start, on store wakeups, and every `t.every`.
@@ -649,7 +647,7 @@ pub async fn run(
         let synced = clock.synced();
         let (c, s, tt) = (Arc::clone(&conditions), Arc::clone(&store), t.clone());
         warned = tokio::task::spawn_blocking(move || {
-            check_with_store(&c, Some(&s), &tt, now_unix, synced, &mut warned);
+            check_with_store(&c, &s, &tt, now_unix, synced, &mut warned);
             warned
         })
         .await?;
@@ -847,16 +845,16 @@ mod tests {
             extra_dirs: vec![ap_dir],
             every: Duration::from_secs(60),
         };
-        check_with_store(&c, Some(&store), &t, 2_000, true, &mut warned);
+        check_with_store(&c, &store, &t, 2_000, true, &mut warned);
         assert!(c.snapshot().is_empty(), "ok reports raise no alert conditions");
 
         let snap = store.snapshot();
         assert_eq!(snap.len(), 2);
         let gw = store.get("picket-unifi-guard").unwrap();
-        assert_eq!(gw.status, "ok");
+        assert_eq!(gw.status, ExternalHealthStatus::Ok);
         assert_eq!(gw.version.as_deref(), Some("0.1.0"));
         let ap = store.get("picket-unifi-guard-ap-020000000053").unwrap();
-        assert_eq!(ap.status, "ok");
+        assert_eq!(ap.status, ExternalHealthStatus::Ok);
         assert_eq!(ap.version.as_deref(), Some("0.1.1"));
     }
 }

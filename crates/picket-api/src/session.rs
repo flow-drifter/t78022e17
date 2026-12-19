@@ -120,8 +120,44 @@ pub struct InterfaceReport {
     pub truncated: bool,
 }
 
-/// Most external health entries carried in a hello or heartbeat.
-pub const MAX_EXTERNAL_HEALTH: usize = 64;
+/// Most external health entries carried in a hello or heartbeat (64 managed AP guards + up to
+/// 16 local gateway health checks).
+pub const MAX_EXTERNAL_HEALTH: usize = 80;
+
+/// Status of one external health check report.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalHealthStatus {
+    #[default]
+    Ok,
+    Repaired,
+    Failed,
+    Stale,
+    Invalid,
+}
+
+impl ExternalHealthStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Repaired => "repaired",
+            Self::Failed => "failed",
+            Self::Stale => "stale",
+            Self::Invalid => "invalid",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "ok" => Some(Self::Ok),
+            "repaired" => Some(Self::Repaired),
+            "failed" => Some(Self::Failed),
+            "stale" => Some(Self::Stale),
+            "invalid" => Some(Self::Invalid),
+            _ => None,
+        }
+    }
+}
 
 /// Summary of one external health report (local gateway guard or managed AP guard) reported to
 /// core for positive OK/version visibility alongside condition alerts.
@@ -129,8 +165,7 @@ pub const MAX_EXTERNAL_HEALTH: usize = 64;
 #[serde(default)]
 pub struct ExternalHealthEntry {
     pub name: String,
-    /// `"ok"`, `"repaired"`, `"failed"`, `"stale"`, or `"invalid"`.
-    pub status: String,
+    pub status: ExternalHealthStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

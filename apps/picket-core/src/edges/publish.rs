@@ -1496,11 +1496,12 @@ impl Publisher {
         }
         let publisher = state.edges.publisher.clone();
         let mut named = policy.map(Published::named).unwrap_or_default();
-        let release_version = release
-            .map(|r| r.version.clone())
-            .or_else(|| policy.and_then(|p| p.manifest.guard_release.as_ref().map(|g| g.version.clone())))
-            .unwrap_or_default();
+        let release_version = release.map(|r| r.version.clone()).unwrap_or_default();
         named.push(("release", String::new(), release_version));
+        let guard_version = policy
+            .and_then(|p| p.manifest.guard_release.as_ref().map(|g| g.version.clone()))
+            .unwrap_or_default();
+        named.push(("guard_release", String::new(), guard_version));
         let (edge, id) = (edge.to_string(), id.to_string());
         let clock = state.clock.clone();
         state
@@ -1521,11 +1522,11 @@ impl Publisher {
                     )?;
                 }
                 // Only policy pins have a serve limit. A request alone cannot
-                // retire a release the edge may still be using.
+                // retire a release or guard release the edge may still be using.
                 tx.execute(
-                    "DELETE FROM edge_pins WHERE edge_id = ?1 AND kind <> 'release' AND served_seq < (
+                    "DELETE FROM edge_pins WHERE edge_id = ?1 AND kind NOT IN ('release', 'guard_release') AND served_seq < (
                        SELECT min(s) FROM (SELECT DISTINCT served_seq AS s FROM edge_pins
-                         WHERE edge_id = ?1 AND kind <> 'release' ORDER BY served_seq DESC LIMIT ?2))",
+                         WHERE edge_id = ?1 AND kind NOT IN ('release', 'guard_release') ORDER BY served_seq DESC LIMIT ?2))",
                     params![edge, MAX_PINNED_SERVES],
                 )?;
                 tx.commit()?;
@@ -2112,8 +2113,8 @@ pub fn end_pins(tx: &Transaction<'_>, edge: &str, have: &Have, now: &str) -> rus
     // current pin on this edge can retire earlier release versions.
     if let Some(receipt) = have.release_receipt {
         tx.execute(
-            "DELETE FROM edge_pins WHERE edge_id = ?1 AND kind = 'release' AND served_seq < ?2
-             AND EXISTS (SELECT 1 FROM edge_pins WHERE edge_id = ?1 AND kind = 'release' AND served_seq = ?2)",
+            "DELETE FROM edge_pins WHERE edge_id = ?1 AND kind IN ('release', 'guard_release') AND served_seq < ?2
+             AND EXISTS (SELECT 1 FROM edge_pins WHERE edge_id = ?1 AND kind IN ('release', 'guard_release') AND served_seq = ?2)",
             params![edge, receipt],
         )?;
     }

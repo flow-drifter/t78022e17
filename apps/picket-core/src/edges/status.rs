@@ -779,6 +779,37 @@ fn upsert_status(
     Ok(())
 }
 
+/// Replaces the normalized positive external health rows for `edge`.
+fn replace_external_health(
+    tx: &Transaction<'_>,
+    edge: &str,
+    entries: &[picket_api::session::ExternalHealthEntry],
+) -> rusqlite::Result<()> {
+    tx.execute("DELETE FROM edge_external_health WHERE edge_id = ?1", [edge])?;
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let mut st = tx.prepare_cached(
+        "INSERT INTO edge_external_health
+         (edge_id, name, status, version, summary, checked_at_unix, max_age_secs)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?;
+    for entry in entries {
+        let checked_at = i64::try_from(entry.checked_at_unix).unwrap_or(i64::MAX);
+        let max_age = entry.max_age_secs.map(|v| i64::try_from(v).unwrap_or(i64::MAX));
+        st.execute(params![
+            edge,
+            entry.name,
+            entry.status.as_str(),
+            entry.version,
+            entry.summary,
+            checked_at,
+            max_age,
+        ])?;
+    }
+    Ok(())
+}
+
 fn clamp_conditions(list: &mut [Condition], now: Timestamp) {
     for c in list.iter_mut() {
         c.since = picket_api::time::clamp_to_now(c.since, now);
@@ -883,7 +914,6 @@ pub async fn on_hello(
             stored["reported_key"] = serde_json::Value::String(fp.clone());
             let hello_json = stored.to_string();
             let conditions = serde_json::to_string(&h.conditions).unwrap_or_default();
-            let external_health_json = serde_json::to_string(&h.external_health).unwrap_or_default();
             let applied_json = serde_json::to_string(&h.applied).unwrap_or_default();
             let addr = inf.addr.clone();
             let interfaces_json = interfaces.as_deref().and_then(|r| serde_json::to_string(r).ok());
@@ -894,12 +924,12 @@ pub async fn on_hello(
                     ("last_seen", &now_s),
                     ("hello_json", &hello_json),
                     ("conditions_json", &conditions),
-                    ("external_health_json", &external_health_json),
                     ("applied_json", &applied_json),
                     ("session_addr", &addr),
                     ("interfaces_json", &interfaces_json),
                 ],
             )?;
+            replace_external_health(&tx, &edge_id, &h.external_health)?;
             if let Some(u) = &h.update {
                 fx.update = reconcile_update(&tx, &edge_id, update_record(u, now))?;
             }
@@ -1201,7 +1231,6 @@ pub async fn on_heartbeat(
                 .optional()?;
             let versions = hb2.versions.as_ref().and_then(|v| serde_json::to_string(v).ok());
             let conditions = serde_json::to_string(&hb2.conditions).unwrap_or_default();
-            let external_health_json = serde_json::to_string(&hb2.external_health).unwrap_or_default();
             let heartbeat = serde_json::to_string(&*hb2).unwrap_or_default();
             let applied_json = serde_json::to_string(&hb2.applied).unwrap_or_default();
             let interfaces_json = save.as_deref().and_then(|r| serde_json::to_string(r).ok());
@@ -1209,7 +1238,6 @@ pub async fn on_heartbeat(
                 ("last_seen", &now_s),
                 ("versions_json", &versions),
                 ("conditions_json", &conditions),
-                ("external_health_json", &external_health_json),
                 ("heartbeat_json", &heartbeat),
                 ("heartbeat_at", &now_s),
                 ("applied_json", &applied_json),
@@ -1218,6 +1246,7 @@ pub async fn on_heartbeat(
                 cols.push(("interfaces_json", &interfaces_json));
             }
             upsert_status(&tx, &edge_id, &cols)?;
+            replace_external_health(&tx, &edge_id, &hb2.external_health)?;
             if let Some(Some(old)) = stored
                 && versions.as_deref().is_some_and(|v| v != old)
             {
