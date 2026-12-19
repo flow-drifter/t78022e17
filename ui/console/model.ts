@@ -656,7 +656,40 @@ function buildProviderListings(api: ApiCall) {
   for (const path of providerPaths) {
     if (path.endsWith(".txt")) hagezi.set(path, hageziFormatForPath(path));
   }
-  return { samples, hagezi };
+  const emergingThreats = new Map<string, FeedFormat | undefined>([
+    ["rules/emerging-malware.rules", "suricata"],
+    ["rules/emerging-exploit_kit.rules", "suricata"],
+    ["rules/emerging-phishing.rules", "suricata"],
+    ["rules/emerging-mobile_malware.rules", "suricata"],
+    ["rules/emerging-coinminer.rules", "suricata"],
+    ["rules/emerging-current_events.rules", "suricata"],
+    ["rules/botcc.rules", "suricata"],
+    ["rules/compromised.rules", "suricata"],
+    ["rules/compromised-ips.txt", "plain"],
+    ["rules/drop.rules", "suricata"],
+    ["rules/dshield.rules", "suricata"],
+    ["rules/threatview_CS_c2.rules", "suricata"],
+    ["rules/ciarmy.rules", "suricata"],
+    ["rules/emerging-info.rules", "suricata"],
+    ["rules/emerging-dyn_dns.rules", "suricata"],
+    ["rules/emerging-file_sharing.rules", "suricata"],
+    ["rules/emerging-remote_access.rules", "suricata"],
+    ["rules/emerging-ta_abused_services.rules", "suricata"],
+    ["rules/emerging-hunting.rules", "suricata"],
+    ["rules/emerging-scan.rules", "suricata"],
+    ["rules/tor.rules", "suricata"],
+    ["rules/emerging-web_client.rules", "suricata"],
+    ["rules/emerging-user_agents.rules", "suricata"],
+    ["rules/emerging-attack_response.rules", "suricata"],
+    ["rules/emerging-chat.rules", "suricata"],
+    ["rules/emerging-exploit.rules", "suricata"],
+    ["rules/emerging-web_specific_apps.rules", "suricata"],
+    ["rules/emerging-dns.rules", "suricata"],
+    ["rules/emerging-adware_pup.rules", "suricata"],
+    ["rules/emerging-worm.rules", "suricata"],
+    ["rules/emerging-p2p.rules", "suricata"],
+  ]);
+  return { samples, hagezi, emergingThreats };
 }
 
 function resolveOverlapAlert(
@@ -1137,12 +1170,16 @@ export function session() {
   checkHistory.set(community.provider, (api("/feeds/" + community.id + "/checks") as { items: CheckView[] }).items.map(
     ({ id, t, ok, duration_ms }) => ({ id, t, ok, duration_ms, cause: "trigger" }),
   ));
-  const { samples, hagezi } = buildProviderListings(api);
+  const { samples, hagezi, emergingThreats } = buildProviderListings(api);
   function listing(provider: Entry) {
+    if (provider.values.source === "Emerging Threats Open") return emergingThreats;
     return provider.id === "hagezi" || provider.values.preset === "hagezi" ? hagezi : samples;
   }
   function detectedFormat(provider: Entry, file: string) {
-    if (provider.values.source === "GitHub") return listing(provider).get(file);
+    if (provider.values.source === "GitHub" || provider.values.source === "Emerging Threats Open") {
+      return listing(provider).get(file);
+    }
+    if (provider.values.source === "alphaMountain") return "plain";
     return state.feeds.find((f) => f.provider === provider.id && f.file === file)?.format;
   }
   const feedFiles = (id: string) => state.feeds.filter((f) => f.provider === id);

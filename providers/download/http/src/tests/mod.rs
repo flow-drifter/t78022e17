@@ -691,7 +691,7 @@ async fn the_range_fallback_honours_a_cooldown() {
 
 #[tokio::test]
 async fn archive_checks_share_one_get_and_compare_each_selected_file() {
-    use super::archive::tests::{gzip, tar};
+    use picket_provider_sdk::testkit::{gzip, tar};
     let first = tar(&[(b"a", 0, b"A"), (b"b", 0, b"B")]);
     let compressed = gzip(&first);
     let cost = u64::try_from(compressed.len()).unwrap();
@@ -822,7 +822,7 @@ async fn cancelling_a_pending_archive_download_releases_staging() {
 
 #[tokio::test]
 async fn a_validator_confirms_removed_members_until_the_archive_changes() {
-    let data = archive::tests::tar(&[(b"a", 0, b"one")]);
+    let data = picket_provider_sdk::testkit::tar(&[(b"a", 0, b"one")]);
     let server = TestServer::start(&[HOST], move |r| {
         if r.header("if-none-match") == Some("\"v1\"") {
             Reply::status(304)
@@ -853,7 +853,7 @@ async fn a_validator_confirms_removed_members_until_the_archive_changes() {
 
 #[tokio::test]
 async fn an_auto_source_returning_to_one_file_replaces_the_old_archive_listing() {
-    use super::archive::tests::{gzip, tar};
+    use picket_provider_sdk::testkit::{gzip, tar};
     let original = tar(&[(b"old", 0, b"old data")]);
     let wire = Arc::new(Mutex::new(original.clone()));
     let server = TestServer::start(&[HOST], {
@@ -905,8 +905,12 @@ async fn archive_validators_belong_to_the_final_redirect_target() {
                 Reply::status(302).header("location", if moved.load(Ordering::SeqCst) { "/b" } else { "/a" })
             }
             _ if s.header("if-none-match").is_some() => Reply::status(304),
-            path => Reply::ok(archive::tests::tar(&[(&path.as_bytes()[1..], 0, b"file")]))
-                .header("etag", "\"shared\""),
+            path => Reply::ok(picket_provider_sdk::testkit::tar(&[(
+                &path.as_bytes()[1..],
+                0,
+                b"file",
+            )]))
+            .header("etag", "\"shared\""),
         }
     })
     .await;
@@ -927,7 +931,7 @@ async fn archive_validators_belong_to_the_final_redirect_target() {
 
 #[tokio::test]
 async fn member_identity_uses_the_plain_body_digest_and_charges_the_archive() {
-    let body = archive::tests::tar(&[(b"response", 0, b"new"), (b"other", 0, &[b'x'; 8192])]);
+    let body = picket_provider_sdk::testkit::tar(&[(b"response", 0, b"new"), (b"other", 0, &[b'x'; 8192])]);
     let cost = u64::try_from(body.len()).unwrap();
     let srv = TestServer::start(&[HOST], move |_| Reply::ok(body.clone())).await;
     let dir = Staging::new();

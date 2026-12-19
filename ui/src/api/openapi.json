@@ -384,7 +384,7 @@
         "properties": {
           "feed": {
             "default": null,
-            "description": "Feed settings. A setting left out takes the module's default (`download-modules`\n`default_feed`: `plain` for `alphamountain_threat_1000`, else `adblock`)."
+            "description": "Feed settings. A setting left out takes the module's default (`download-modules`\n`default_feed`: `plain` for `alphamountain_threat_1000`, `suricata` for `emerging_threats`,\nelse `adblock`)."
           },
           "file": {
             "type": "string"
@@ -7919,7 +7919,7 @@
           },
           "module": {
             "default": "",
-            "description": "The download module (`github`, `http`, `alphamountain_threat_1000`).",
+            "description": "The download module (`github`, `http`, `emerging_threats`, `alphamountain_threat_1000`).",
             "type": "string"
           },
           "name": {
@@ -13901,7 +13901,7 @@
             "description": "The `Config` JSON Schema (the UI renders the provider form from it)."
           },
           "default_feed": {
-            "description": "The settings a file's feed takes by default (a new provider's one file, Add as feed, a new\n`files` entry): `alphamountain_threat_1000`'s `plain`, else `adblock`."
+            "description": "The settings a file's feed takes by default (a new provider's one file, Add as feed, a new\n`files` entry): `alphamountain_threat_1000`'s `plain`, `emerging_threats`'s `suricata`, else\n`adblock`."
           },
           "fixed_file": {
             "description": "Each provider's one file, for a module whose providers have exactly one (`http`'s\n`response`): a new provider's `files` entry names it with its feed's settings.",
@@ -13911,7 +13911,7 @@
             ]
           },
           "formats": {
-            "description": "The formats its feeds may read their files as (validation refuses others):\n`alphamountain_threat_1000` writes `plain` only.",
+            "description": "The formats its feeds may read their files as (validation refuses others):\n`alphamountain_threat_1000` writes `plain` only; `emerging_threats` reads `suricata` and\n`plain`.",
             "items": {
               "$ref": "#/components/schemas/FeedFormat"
             },

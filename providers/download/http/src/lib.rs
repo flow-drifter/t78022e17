@@ -39,7 +39,7 @@
     )
 )]
 
-pub mod archive;
+pub use picket_provider_sdk::download::archive;
 mod members;
 
 use archive::Format;

@@ -1,0 +1,25 @@
+[package]
+name = "picket-download-emerging-threats"
+description = "The emerging_threats download module: Proofpoint Emerging Threats Open Suricata rulesets"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+picket-provider-sdk.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+http.workspace = true
+jiff.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+picket-provider-sdk = { workspace = true, features = ["testkit"] }

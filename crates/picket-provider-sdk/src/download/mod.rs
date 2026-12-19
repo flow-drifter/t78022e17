@@ -1,9 +1,10 @@
 //! Download modules: the trait and the types of its signatures, the check
 //! context [`Ctx`], the HTTP request and response types its client sends and returns
-//! ([`http`]), and the helpers the built-in modules share: conditional requests ([`http`]),
-//! dates a source reports ([`dates`]) and the globs of a provider's `files` ([`glob`]). A
-//! provider's own secrets and maintenance tasks are in [`store`].
+//! ([`http`]), and the helpers the built-in modules share: archive readers ([`archive`]),
+//! conditional requests ([`http`]), dates a source reports ([`dates`]) and the globs of a
+//! provider's `files` ([`glob`]). A provider's own secrets and maintenance tasks are in [`store`].
 
+pub mod archive;
 pub mod ctx;
 pub mod dates;
 pub mod glob;

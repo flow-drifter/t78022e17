@@ -177,7 +177,7 @@ function dropFeeds(s: DemoState, ids: Set<string | undefined>, now: number): boo
 function providerStatus(s: DemoState, l: Lists, p: FeedProviderDef, now: number) {
   const template = (s.fixtures["/feed-providers/hagezi/status"] ?? {}) as Record<string, unknown>;
   const checking = now - (l.checkAt[p.id ?? ""] ?? 0) < 6_000;
-  const lists = p.module === "github";
+  const lists = p.module === "github" || p.module === "emerging_threats";
   return {
     ...template,
     provider: p.id,
