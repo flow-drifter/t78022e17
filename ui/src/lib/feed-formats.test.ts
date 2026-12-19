@@ -20,6 +20,8 @@ describe("feed formats", () => {
 
   it("offers a module's feeds only the formats it writes, and every format while the module is not known", () => {
     expect(moduleFormats(module("alphamountain_threat_1000"))).toEqual(["plain"]);
+    expect(moduleFormats(module("emerging_threats"))).toEqual(["plain", "suricata"]);
+    expect(moduleFormats(module("misp"))).toEqual(["plain"]);
     expect(moduleFormats(module("github"))).toEqual([...FEED_FORMATS]);
     expect(moduleFormats(undefined)).toEqual([...FEED_FORMATS]);
     // A core that does not say (older): every format, and core checks the save.
@@ -30,6 +32,8 @@ describe("feed formats", () => {
 
   it("starts a file's feed from the module's default feed, else adblock", () => {
     expect(defaultFeed(module("alphamountain_threat_1000"))).toEqual({ format: "plain" });
+    expect(defaultFeed(module("emerging_threats"))).toEqual({ format: "suricata" });
+    expect(defaultFeed(module("misp"))).toEqual({ format: "plain" });
     expect(defaultFeed(module("github"))).toEqual({ format: "adblock" });
     expect(defaultFeed(undefined)).toEqual({ format: "adblock" });
     expect(defaultFeed({ id: "old", default_feed: null })).toEqual({ format: "adblock" });
@@ -40,6 +44,7 @@ describe("feed formats", () => {
 
   it("starts the picker on the default feed's format when the module writes it, else on the first it writes", () => {
     expect(defaultFormat(module("alphamountain_threat_1000"))).toBe("plain");
+    expect(defaultFormat(module("emerging_threats"))).toBe("suricata");
     expect(defaultFormat(module("github"))).toBe("adblock");
     expect(defaultFormat({ id: "x", formats: ["hosts", "plain"], default_feed: { format: "adblock" } })).toBe("hosts");
     expect(defaultFormat({ id: "x", formats: ["hosts", "plain"], default_feed: { format: "plain" } })).toBe("plain");
@@ -48,6 +53,7 @@ describe("feed formats", () => {
 
   it("says why fewer formats are offered, in the module's name, and nothing for a module that writes all", () => {
     expect(formatsNote(module("alphamountain_threat_1000"))).toBe("alphamountain_threat_1000 writes plain files, so its feeds read them as that.");
+    expect(formatsNote(module("emerging_threats"))).toBe("emerging_threats writes plain or suricata files, so its feeds read them as one of those.");
     expect(formatsNote({ id: "x", formats: ["hosts", "plain"] })).toBe("x writes hosts or plain files, so its feeds read them as one of those.");
     expect(formatsNote(module("github"))).toBeNull();
     expect(formatsNote(module("http"))).toBeNull();
@@ -56,6 +62,9 @@ describe("feed formats", () => {
 
   it("knows the save core would refuse, in core's words", () => {
     expect(formatRefusal(module("alphamountain_threat_1000"), "adblock")).toBe("a alphamountain_threat_1000 feed's format must be plain");
+    expect(formatRefusal(module("emerging_threats"), "adblock")).toBe("a emerging_threats feed's format must be plain or suricata");
+    expect(formatRefusal(module("emerging_threats"), "suricata")).toBeNull();
+    expect(formatRefusal(module("emerging_threats"), "plain")).toBeNull();
     expect(formatRefusal({ id: "x", formats: ["hosts", "plain"] }, "adblock")).toBe("a x feed's format must be hosts or plain");
     expect(formatRefusal(module("alphamountain_threat_1000"), "plain")).toBeNull();
     expect(formatRefusal(module("github"), "hosts")).toBeNull();

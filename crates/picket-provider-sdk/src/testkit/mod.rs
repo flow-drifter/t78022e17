@@ -30,8 +30,16 @@ use crate::time::Timestamp;
 pub use client::TestClient;
 pub use lookup::{MockDns, MockHttp, connections};
 pub use server::{Reply, ReplyBody, Seen, TestServer, tar, tls_server};
+use std::io::Write as _;
 use std::sync::PoisonError;
 pub use store::MemoryStore;
+
+/// Gzip-compresses `input`, for module archive tests.
+pub fn gzip(input: &[u8]) -> Vec<u8> {
+    let mut out = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    out.write_all(input).expect("write gzip body");
+    out.finish().expect("finish gzip stream")
+}
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)

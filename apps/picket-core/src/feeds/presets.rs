@@ -1,11 +1,11 @@
-//! Bundled feed presets (feeds.md §9), shipped in `data/feed-presets.json` and compiled in:
+//! Bundled feed presets, shipped in `data/feed-presets.json` and compiled in:
 //! each a feed provider with its feeds (HaGeZi TIF and Ultimate as two feeds of one `hagezi`
-//! provider; OISD big and the AdGuard DNS filter, `github` providers; the alphaMountain community threat 1000 list with
-//! `dns: aggregate`; FireHOL level 1; Emerging Threats Open, an `http` provider over the ET Open
-//! Suricata archive whose security members are `suricata` feeds), each provider's `files`
-//! selecting just its own feeds,
+//! provider; OISD big and the AdGuard DNS filter, `github` providers; the alphaMountain community
+//! threat 1000 list with `dns: aggregate`; FireHOL level 1; Emerging Threats Open, an
+//! `emerging_threats` provider over the ET Open Suricata ruleset shared by the blocklist, IDS
+//! alert, and IDS-only presets), each provider's `files` selecting just its own feeds,
 //! and the two rebinding presets, `plain` manual feeds with the private IPv4 and IPv6 ranges.
-//! Every preset goes in `block-common`.
+//! Most presets go in `block-common`; the IDS presets go in `ids-common`.
 //!
 //! The UI offers them as editable starting points. Installing one creates its provider (whose
 //! `files` create its feeds) or manual feed (and its file) when missing, and adds the feeds to
@@ -13,16 +13,18 @@
 //! leaves the provider's `exclude`), as is a preset manual feed whose file is gone. An existing
 //! provider or feed is otherwise never changed: the admin's edits stay.
 //!
-//! A GitHub provider's feeds exist only once it has listed its repository, after the install
-//! returns. So the install keeps its intent ([`Pending`], table `preset_pending`, one row per
-//! preset provider): the preset's files still without a feed and the bundle they go in. Whenever
-//! a provider's selection creates feeds ([`super::select::apply_in`]: its first listing, a
-//! retry, a restart's next check), the same transaction adds each preset file's feed to the
-//! bundle ([`complete_in`]) and drops the file from the intent; the row goes once every file has
-//! its feed. Only those feeds, only that bundle: other new files of the provider stay for review,
-//! and a feed the admin takes out of the bundle afterwards stays out until the preset is
-//! installed again. The intent stops, and says why, when the provider's source changes, the
-//! bundle is gone or refuses the feeds; a file the provider no longer selects leaves it.
+//! A provider that discovers files at check time (such as GitHub or Emerging Threats Open) creates
+//! its feeds only once it has listed its files, after the install returns. So the install keeps its
+//! intent ([`Pending`], table `preset_pending`, one row per `(provider_id, preset_id)` so multiple
+//! presets sharing one provider track their own bundle and files independently): the preset's files
+//! still without a feed and the bundle they go in. Whenever a provider's selection creates feeds
+//! ([`super::select::apply_in`]: its first listing, a retry, a restart's next check), the same
+//! transaction adds each preset file's feed to the bundle ([`complete_in`]) and drops the file from
+//! the intent; the row goes once every file has its feed. Only those feeds, only that bundle: other
+//! new files of the provider stay for review, and a feed the admin takes out of the bundle
+//! afterwards stays out until the preset is installed again. The intent stops, and says why, when
+//! the provider's source changes, the bundle is gone or refuses the feeds; a file the provider no
+//! longer selects leaves it.
 //!
 //! A provider with a preset's id is that preset only when it reads the preset's source
 //! ([`same_source`]): the same module and the same normalized source (the module's
@@ -171,13 +173,18 @@ fn source_key(reg: &picket_download::Registry, p: &FeedProviderDef) -> String {
     format!("{}\n{key}", p.module)
 }
 
-/// The stored intent of `provider`'s preset install, if any.
-pub fn pending(conn: &rusqlite::Connection, provider: &str) -> rusqlite::Result<Option<Pending>> {
+/// The stored intent of `preset`'s install on `provider`, if any.
+pub fn pending(
+    conn: &rusqlite::Connection,
+    provider: &str,
+    preset: &str,
+) -> rusqlite::Result<Option<Pending>> {
     use rusqlite::OptionalExtension;
     Ok(conn
         .query_row(
-            "SELECT bundle_id, files_json, state, detail FROM preset_pending WHERE provider_id = ?1",
-            [provider],
+            "SELECT bundle_id, files_json, state, detail FROM preset_pending
+             WHERE provider_id = ?1 AND preset_id = ?2",
+            rusqlite::params![provider, preset],
             |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -196,19 +203,33 @@ pub fn pending(conn: &rusqlite::Connection, provider: &str) -> rusqlite::Result<
         }))
 }
 
-/// Every stored preset intent, by provider (one per preset at most).
+/// Every stored preset intent, keyed by `preset_id`.
 pub fn all_pending(
     conn: &rusqlite::Connection,
 ) -> anyhow::Result<std::collections::BTreeMap<String, Pending>> {
-    let ids: Vec<String> = {
-        let mut st = conn.prepare("SELECT provider_id FROM preset_pending")?;
-        st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
-    };
+    let mut st =
+        conn.prepare("SELECT preset_id, bundle_id, files_json, state, detail FROM preset_pending")?;
+    let rows = st.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, Option<String>>(4)?,
+        ))
+    })?;
     let mut out = std::collections::BTreeMap::new();
-    for id in ids {
-        if let Some(p) = pending(conn, &id)? {
-            out.insert(id, p);
-        }
+    for row in rows {
+        let (preset_id, bundle, files, state, detail) = row?;
+        out.insert(
+            preset_id,
+            Pending {
+                bundle,
+                files: serde_json::from_str(&files).unwrap_or_default(),
+                state: PendingState::parse(&state),
+                detail,
+            },
+        );
     }
     Ok(out)
 }
@@ -232,14 +253,14 @@ fn intend_in(
     tx.execute(
         "INSERT INTO preset_pending(provider_id, preset_id, bundle_id, source, files_json, state, detail, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, 'waiting', NULL, ?6)
-         ON CONFLICT(provider_id) DO UPDATE SET preset_id = excluded.preset_id, bundle_id = excluded.bundle_id,
+         ON CONFLICT(provider_id, preset_id) DO UPDATE SET bundle_id = excluded.bundle_id,
              source = excluded.source, files_json = excluded.files_json, state = 'waiting', detail = NULL,
              created_at = excluded.created_at",
         rusqlite::params![
             def.id,
             preset,
             bundle,
-            source_key(reg,def),
+            source_key(reg, def),
             serde_json::to_string(&files)?,
             crate::util::ts(&now)
         ],
@@ -250,23 +271,24 @@ fn intend_in(
 fn stop_in(
     tx: &rusqlite::Transaction<'_>,
     provider: &str,
+    preset: &str,
     state: PendingState,
     detail: Option<&str>,
 ) -> rusqlite::Result<()> {
     tx.execute(
-        "UPDATE preset_pending SET state = ?2, detail = ?3 WHERE provider_id = ?1",
-        rusqlite::params![provider, state.as_str(), detail],
+        "UPDATE preset_pending SET state = ?3, detail = ?4 WHERE provider_id = ?1 AND preset_id = ?2",
+        rusqlite::params![provider, preset, state.as_str(), detail],
     )?;
     Ok(())
 }
 
-/// Completes what it can of `provider`'s waiting preset install, in `tx` (module docs): each
-/// preset file whose feed exists leaves the intent, its feed added to the bundle (journaled, and
+/// Completes what it can of `provider`'s waiting preset installs, in `tx` (module docs): each
+/// preset file whose feed exists leaves its intent, its feed added to its bundle (journaled, and
 /// no longer announced for review); a file the provider no longer selects leaves it too; the row
-/// goes once no file is left. The intent stops instead when the provider is gone or reads
-/// another source, the bundle is gone, or the bundle with the feeds wouldn't validate. Returns
-/// the feeds it added to the bundle. Reads the stored configuration (callers may hold a partial
-/// model), so it sees everything written in `tx` so far.
+/// goes once no file is left. An intent stops instead when the provider is gone or reads another
+/// source, the bundle is gone, or the bundle with the feeds wouldn't validate. Returns the feeds
+/// added to bundles. Reads the stored configuration (callers may hold a partial model), so it sees
+/// everything written in `tx` so far.
 pub fn complete_in(
     tx: &rusqlite::Transaction<'_>,
     now: jiff::Timestamp,
@@ -274,111 +296,135 @@ pub fn complete_in(
     modules: &crate::modules::Catalogues,
 ) -> anyhow::Result<Vec<String>> {
     use crate::config::validate::{self, Severity};
-    let Some(want) = pending(tx, provider)? else {
-        return Ok(vec![]);
+    let rows: Vec<(String, String, Pending)> = {
+        let mut st = tx.prepare(
+            "SELECT preset_id, source, bundle_id, files_json, state, detail
+             FROM preset_pending
+             WHERE provider_id = ?1 AND state = 'waiting'
+             ORDER BY created_at, preset_id",
+        )?;
+        st.query_map([provider], |r| {
+            let files: String = r.get(3)?;
+            let state: String = r.get(4)?;
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                Pending {
+                    bundle: r.get(2)?,
+                    files: serde_json::from_str(&files).unwrap_or_default(),
+                    state: PendingState::parse(&state),
+                    detail: r.get(5)?,
+                },
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?
     };
-    if want.state != PendingState::Waiting {
+    if rows.is_empty() {
         return Ok(vec![]);
     }
-    let source: String = tx.query_row(
-        "SELECT source FROM preset_pending WHERE provider_id = ?1",
-        [provider],
-        |r| r.get(0),
-    )?;
     let mut model = crate::config::store::load_selected(tx, None, modules)?;
     let reg = &modules.downloads;
     let Some(p) = model.feed_providers.get(provider).cloned() else {
         tx.execute("DELETE FROM preset_pending WHERE provider_id = ?1", [provider])?;
         return Ok(vec![]);
     };
-    if source_key(reg, &p) != source {
-        stop_in(tx, provider, PendingState::SourceChanged, None)?;
-        return Ok(vec![]);
-    }
-    let Some(before) = model.bundles.get(&want.bundle).cloned() else {
-        stop_in(tx, provider, PendingState::BundleMissing, None)?;
-        return Ok(vec![]);
-    };
     let module = reg.get(&p.module);
-    let mut left = Vec::new();
-    let mut feeds = Vec::new();
-    for file in &want.files {
-        let feed = model
-            .feeds
-            .values()
-            .find(|f| f.provider.as_deref() == Some(provider) && f.file.as_deref() == Some(file.as_str()));
-        match feed {
-            Some(f) => feeds.push(f.id.clone()),
-            // Still selected: its feed comes with a listing. Deselected by the admin (an edit
-            // of `files` or `exclude`, or the feed deleted): no feed will come.
-            None if module
-                .as_ref()
-                .is_some_and(|m| super::select::selects(&p, m.as_ref(), file).is_some()) =>
-            {
-                left.push(file.clone())
-            }
-            None => {}
+    let current_source = source_key(reg, &p);
+    let mut all_added = Vec::new();
+    for (preset_id, source, want) in rows {
+        if current_source != source {
+            stop_in(tx, provider, &preset_id, PendingState::SourceChanged, None)?;
+            continue;
         }
-    }
-    let mut bundle = before.clone();
-    let mut added = Vec::new();
-    for f in feeds {
-        if !bundle.feeds.iter().any(|x| x.feed == f) {
-            bundle.feeds.push(BundleFeed {
-                feed: f.clone(),
-                rule_types: None,
-                tier: None,
-            });
-            added.push(f);
-        }
-    }
-    if !added.is_empty() {
-        let errors = |m: &crate::config::Model| -> Vec<validate::Issue> {
-            validate::model_issues(m, now)
-                .into_iter()
-                .filter(|i| i.severity == Severity::Error && i.entity == "bundle" && i.id == want.bundle)
-                .collect()
+        let Some(before) = model.bundles.get(&want.bundle).cloned() else {
+            stop_in(tx, provider, &preset_id, PendingState::BundleMissing, None)?;
+            continue;
         };
-        let had = errors(&model);
-        model.bundles.insert(want.bundle.clone(), bundle.clone());
-        let has = errors(&model);
-        if has.len() > had.len() {
-            // Name an error the attachment brings, not one the bundle already had.
-            stop_in(
+        let mut left = Vec::new();
+        let mut feeds = Vec::new();
+        for file in &want.files {
+            let feed = model.feeds.values().find(|f| {
+                f.provider.as_deref() == Some(provider) && f.file.as_deref() == Some(file.as_str())
+            });
+            match feed {
+                Some(f) => feeds.push(f.id.clone()),
+                // Still selected: its feed comes with a listing. Deselected by the admin (an edit
+                // of `files` or `exclude`, or the feed deleted): no feed will come.
+                None if module
+                    .as_ref()
+                    .is_some_and(|m| super::select::selects(&p, m.as_ref(), file).is_some()) =>
+                {
+                    left.push(file.clone())
+                }
+                None => {}
+            }
+        }
+        let mut bundle = before.clone();
+        let mut added = Vec::new();
+        for f in feeds {
+            if !bundle.feeds.iter().any(|x| x.feed == f) {
+                bundle.feeds.push(BundleFeed {
+                    feed: f.clone(),
+                    rule_types: None,
+                    tier: None,
+                });
+                added.push(f);
+            }
+        }
+        if !added.is_empty() {
+            let errors = |m: &crate::config::Model| -> Vec<validate::Issue> {
+                validate::model_issues(m, now)
+                    .into_iter()
+                    .filter(|i| i.severity == Severity::Error && i.entity == "bundle" && i.id == want.bundle)
+                    .collect()
+            };
+            let had = errors(&model);
+            model.bundles.insert(want.bundle.clone(), bundle.clone());
+            let has = errors(&model);
+            if has.len() > had.len() {
+                model.bundles.insert(want.bundle.clone(), before);
+                // Name an error the attachment brings, not one the bundle already had.
+                stop_in(
+                    tx,
+                    provider,
+                    &preset_id,
+                    PendingState::Refused,
+                    has.iter().find(|i| !had.contains(i)).map(|i| i.message.as_str()),
+                )?;
+                continue;
+            }
+            crate::config::store::write_bundle(tx, &bundle)?;
+            crate::config::journal::record(
                 tx,
-                provider,
-                PendingState::Refused,
-                has.iter().find(|i| !had.contains(i)).map(|i| i.message.as_str()),
+                now,
+                None,
+                "system",
+                EntityKind::Bundle,
+                &want.bundle,
+                &crate::config::journal::diff(
+                    serde_json::to_value(&before).ok().as_ref(),
+                    serde_json::to_value(&bundle).ok().as_ref(),
+                ),
             )?;
-            return Ok(vec![]);
+            for f in &added {
+                // In its bundle: nothing to review.
+                tx.execute("UPDATE feed_state SET added_pending = 0 WHERE feed_id = ?1", [f])?;
+            }
+            all_added.extend(added);
         }
-        crate::config::store::write_bundle(tx, &bundle)?;
-        crate::config::journal::record(
-            tx,
-            now,
-            None,
-            "system",
-            EntityKind::Bundle,
-            &want.bundle,
-            &crate::config::journal::diff(
-                serde_json::to_value(&before).ok().as_ref(),
-                serde_json::to_value(&bundle).ok().as_ref(),
-            ),
-        )?;
-        for f in &added {
-            // In its bundle: nothing to review (core.md §9).
-            tx.execute("UPDATE feed_state SET added_pending = 0 WHERE feed_id = ?1", [f])?;
+        if left.is_empty() {
+            tx.execute(
+                "DELETE FROM preset_pending WHERE provider_id = ?1 AND preset_id = ?2",
+                rusqlite::params![provider, preset_id],
+            )?;
+        } else if left != want.files {
+            tx.execute(
+                "UPDATE preset_pending SET files_json = ?3 WHERE provider_id = ?1 AND preset_id = ?2",
+                rusqlite::params![provider, preset_id, serde_json::to_string(&left)?],
+            )?;
         }
     }
-    if left.is_empty() {
-        tx.execute("DELETE FROM preset_pending WHERE provider_id = ?1", [provider])?;
-    } else if left != want.files {
-        tx.execute(
-            "UPDATE preset_pending SET files_json = ?2 WHERE provider_id = ?1",
-            rusqlite::params![provider, serde_json::to_string(&left)?],
-        )?;
-    }
-    Ok(added)
+    Ok(all_added)
 }
 
 fn id_of(v: &Value) -> CoreResult<String> {
@@ -434,17 +480,97 @@ fn install_body(p: &Preset, pv: &Value) -> Value {
     body
 }
 
+/// Whether a `files` template drops DNS and/or IP rules: `(dns_dropped, ip_dropped)`.
+fn template_drops(entry: &crate::config::model::FileSelect) -> (bool, bool) {
+    let Some(modes) = entry.feed.as_ref().and_then(|f| f.get("modes")) else {
+        return (false, false);
+    };
+    (
+        modes.pointer("/dns/mode").and_then(Value::as_str) == Some("drop"),
+        modes.pointer("/ip/mode").and_then(Value::as_str) == Some("drop"),
+    )
+}
+
+/// Whether a live feed drops DNS and/or IP rules: `(dns_dropped, ip_dropped)`.
+fn feed_drops(feed: &crate::config::model::FeedDef) -> (bool, bool) {
+    use crate::config::model::Mode;
+    (
+        feed.modes.dns.mode == Mode::Drop,
+        feed.modes.ip.mode == Mode::Drop,
+    )
+}
+
+/// The live feed created for `pid` + `pat`, if any.
+fn live_feed<'a>(
+    m: &'a crate::config::Model,
+    pid: &str,
+    pat: &str,
+) -> Option<&'a crate::config::model::FeedDef> {
+    m.feeds
+        .values()
+        .find(|fd| fd.provider.as_deref() == Some(pid) && fd.file.as_deref() == Some(pat))
+}
+
+/// First `exclude` entry on `cur` that matches `pat` (literal or glob).
+fn matching_exclusion<'a>(cur: &'a FeedProviderDef, pat: &str) -> Option<&'a str> {
+    cur.exclude
+        .iter()
+        .find(|x| x.as_str() == pat || crate::modules::download::glob::matches(x, pat))
+        .map(String::as_str)
+}
+
+/// An `exclude` pattern other than the exact literal `pat` that still matches `pat` (e.g. a glob
+/// such as `rules/*`), so removing literal `pat` from `exclude` would leave `pat` excluded.
+fn broad_exclusion<'a>(cur: &'a FeedProviderDef, pat: &str) -> Option<&'a str> {
+    cur.exclude
+        .iter()
+        .find(|x| x.as_str() != pat && crate::modules::download::glob::matches(x, pat))
+        .map(String::as_str)
+}
+
+/// Effective `(dns_dropped, ip_dropped)` for `pat` on shared provider `pid`: the live feed's
+/// actual modes once created, otherwise the non-excluded template's modes in `cur.files`.
+fn effective_drops(
+    m: &crate::config::Model,
+    pid: &str,
+    cur: &FeedProviderDef,
+    pat: &str,
+) -> Option<(bool, bool)> {
+    if let Some(fd) = live_feed(m, pid, pat) {
+        return Some(feed_drops(fd));
+    }
+    if matching_exclusion(cur, pat).is_some() {
+        return None;
+    }
+    cur.files.iter().find(|x| x.pattern == pat).map(template_drops)
+}
+
+/// True when more than one bundled preset targets the same provider id.
+fn shares_provider(pid: &str) -> bool {
+    all()
+        .iter()
+        .filter(|p| provider_id(p).as_deref() == Some(pid))
+        .count()
+        > 1
+}
+
 /// True when the preset's provider (of its module and source, [`same_source`]: another provider
-/// with its id is no install of it) or manual feed exists.
+/// with its id is no install of it; when multiple presets share a provider id, every file of this
+/// preset must also be selected in a compatible mode) or manual feed exists.
 pub fn installed(p: &Preset, m: &crate::config::Model) -> bool {
     match (&p.provider, &p.feed) {
         (Some(pv), _) => {
             let Ok(def) = provider_def(p, pv) else {
                 return false;
             };
-            m.feed_providers
-                .get(&def.id)
-                .is_some_and(|cur| same_source(&m.modules.downloads, &def, cur))
+            m.feed_providers.get(&def.id).is_some_and(|cur| {
+                same_source(&m.modules.downloads, &def, cur)
+                    && (!shares_provider(&def.id)
+                        || def
+                            .files
+                            .iter()
+                            .all(|f| effective_drops(m, &def.id, cur, &f.pattern) == Some(template_drops(f))))
+            })
         }
         (None, Some(f)) => f
             .get("id")
@@ -468,6 +594,60 @@ fn bundle_members(tx: &rusqlite::Transaction<'_>, bundle: &str) -> anyhow::Resul
         .get(bundle)
         .map(|b| b.feeds.iter().map(|f| f.feed.clone()).collect())
         .unwrap_or_default())
+}
+
+fn format_extra(count: usize) -> String {
+    match count.saturating_sub(1) {
+        0 => String::new(),
+        extra => format!(" (and {extra} more)"),
+    }
+}
+
+/// Refuses installing a preset onto a shared provider when overlapping files are active in
+/// incompatible DNS/IP modes or remain blocked by a broad glob exclusion.
+fn check_shared_preset_conflicts(
+    model: &crate::config::Model,
+    pid: &str,
+    cur: &FeedProviderDef,
+    def: &FeedProviderDef,
+) -> CoreResult<()> {
+    let conflicts: Vec<(&str, (bool, bool))> = def
+        .files
+        .iter()
+        .filter_map(|f| {
+            let want = template_drops(f);
+            let got = effective_drops(model, pid, cur, &f.pattern)?;
+            (got != want).then_some((f.pattern.as_str(), want))
+        })
+        .collect();
+    if let Some((first, want)) = conflicts.first().copied() {
+        let others = format_extra(conflicts.len());
+        let want_label = if want == (true, true) {
+            "IDS alerts only"
+        } else {
+            "blocking"
+        };
+        return Err(CoreError::Conflict(format!(
+            "feed provider {pid:?} already selects {first:?}{others} in a different mode than this preset ({want_label}): delete {pid:?} first to switch presets, or keep the current setup"
+        )));
+    }
+    let broad: Vec<(&str, &str)> = def
+        .files
+        .iter()
+        .filter_map(|f| {
+            if live_feed(model, pid, &f.pattern).is_some() {
+                return None;
+            }
+            broad_exclusion(cur, &f.pattern).map(|glob| (f.pattern.as_str(), glob))
+        })
+        .collect();
+    if let Some((first, glob)) = broad.first().copied() {
+        let others = format_extra(broad.len());
+        return Err(CoreError::Conflict(format!(
+            "feed provider {pid:?} excludes {first:?}{others} via {glob:?}: narrow or remove that exclusion first to install this preset"
+        )));
+    }
+    Ok(())
 }
 
 /// Creates the preset's provider, or brings back the preset's files on the existing provider of
@@ -509,12 +689,25 @@ fn provider_step(
             source_label(&modules.downloads, def)
         )));
     }
+    if shares_provider(pid) {
+        check_shared_preset_conflicts(&model, pid, cur, def)?;
+    }
     // A preset feed the admin deleted comes back: its files leave `exclude`, and a files entry
-    // the admin removed is added again.
+    // the admin removed (or left behind under an excluded incompatible shared-preset mode) is
+    // added or updated to match this preset.
     let mut next = cur.clone();
     for f in &def.files {
+        let was_excluded = cur.exclude.contains(&f.pattern);
         next.exclude.retain(|x| x != &f.pattern);
-        if !next.files.iter().any(|x| x.pattern == f.pattern) {
+        if let Some(existing) = next.files.iter_mut().find(|x| x.pattern == f.pattern) {
+            if was_excluded
+                && shares_provider(pid)
+                && live_feed(&model, pid, &f.pattern).is_none()
+                && template_drops(existing) != template_drops(f)
+            {
+                *existing = f.clone();
+            }
+        } else {
             next.files.push(f.clone());
         }
     }
@@ -567,7 +760,7 @@ pub async fn install(state: &SharedState, id: &str, actor: Actor) -> CoreResult<
                     // the call after it finds nothing left to add (issue 116).
                     let (step, changed) = provider_step(&modules, tx, now, &pv, &def2, &a)?;
                     complete_in(tx, now, &def2.id, &modules).map_err(CoreError::Other)?;
-                    let waiting = pending(tx, &def2.id).map_err(|e| CoreError::Other(e.into()))?;
+                    let waiting = pending(tx, &def2.id, &p.id).map_err(|e| CoreError::Other(e.into()))?;
                     // Its feeds from the same snapshot as `waiting`, so the two agree.
                     let mut st =
                         tx.prepare("SELECT id, file FROM feeds WHERE provider_id = ?1 ORDER BY id")?;
@@ -813,6 +1006,21 @@ mod tests {
             &preset,
             &http("https://iplists.firehol.org/files/firehol_level2.netset")
         ));
+        // emerging_threats: suricata_version and normalized base_url determine the source.
+        let et = |c: Value| provider("emerging_threats", c);
+        assert!(same_source(
+            crate::modules::download::builtin(),
+            &et(serde_json::json!({"suricata_version": "8.0.7"})),
+            &et(serde_json::json!({
+                "suricata_version": "8.0.7",
+                "base_url": "https://RULES.EMERGINGTHREATS.NET:443/"
+            }))
+        ));
+        assert!(!same_source(
+            crate::modules::download::builtin(),
+            &et(serde_json::json!({"suricata_version": "8.0.7"})),
+            &et(serde_json::json!({"suricata_version": "7.0.3"}))
+        ));
         // Another module is never the same source.
         assert!(!same_source(
             crate::modules::download::builtin(),
@@ -836,15 +1044,292 @@ mod tests {
     }
 
     #[test]
+    fn shared_provider_presets_report_installed_independently() {
+        let block = get("emerging-threats-open").unwrap();
+        let alerts = get("emerging-threats-open-alerts").unwrap();
+        let ids = get("emerging-threats-open-ids").unwrap();
+        let mut m = crate::config::Model::default();
+        assert!(!installed(block, &m));
+        assert!(!installed(alerts, &m));
+        assert!(!installed(ids, &m));
+
+        let block_def = provider_def(block, block.provider.as_ref().unwrap()).unwrap();
+        let alerts_def = provider_def(alerts, alerts.provider.as_ref().unwrap()).unwrap();
+        let ids_def = provider_def(ids, ids.provider.as_ref().unwrap()).unwrap();
+
+        // Only blocklist preset installed.
+        m.feed_providers
+            .insert("emerging-threats".into(), block_def.clone());
+        assert!(installed(block, &m));
+        assert!(!installed(alerts, &m));
+        assert!(!installed(ids, &m));
+
+        // Both blocklist and alerts merged onto one provider.
+        let mut combined = block_def;
+        combined.files.extend(alerts_def.files.clone());
+        m.feed_providers.insert("emerging-threats".into(), combined);
+        assert!(installed(block, &m));
+        assert!(installed(alerts, &m));
+        assert!(!installed(ids, &m), "block files are not alert-only");
+
+        // IDS-only preset installed instead.
+        m.feed_providers.insert("emerging-threats".into(), ids_def);
+        assert!(!installed(block, &m));
+        assert!(installed(alerts, &m));
+        assert!(installed(ids, &m));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn excluded_shared_preset_files_do_not_block_switching_modes() {
+        let (_dir, headless) = headless_state().await;
+        let state = headless.state().clone();
+
+        // Install the blocklist preset, then exclude all 12 of its files as if the admin deleted its feeds.
+        let r = install(&state, "emerging-threats-open", Actor::cli())
+            .await
+            .unwrap();
+        assert!(r.created);
+        state
+            .config
+            .apply_from(EntityKind::FeedProvider, Actor::cli(), Default::default(), |m| {
+                let mut p = m.feed_providers["emerging-threats"].clone();
+                p.exclude = p.files.iter().map(|f| f.pattern.clone()).collect();
+                Ok(Op::Update(
+                    "emerging-threats".into(),
+                    crate::config::feed_live::provider_body(&p),
+                ))
+            })
+            .await
+            .unwrap();
+        let model = state.config.model().await.unwrap();
+        assert!(!installed(get("emerging-threats-open").unwrap(), &model));
+
+        // Installing IDS-only now succeeds and replaces the excluded blocklist templates with alert-only ones.
+        let switched = install(&state, "emerging-threats-open-ids", Actor::cli())
+            .await
+            .unwrap();
+        assert!(!switched.created);
+        let model = state.config.model().await.unwrap();
+        assert!(installed(get("emerging-threats-open-ids").unwrap(), &model));
+        assert!(!installed(get("emerging-threats-open").unwrap(), &model));
+        let p = &model.feed_providers["emerging-threats"];
+        for f in &get("emerging-threats-open-ids")
+            .unwrap()
+            .provider
+            .as_ref()
+            .unwrap()["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["match"].as_str().unwrap())
+            .collect::<Vec<_>>()
+        {
+            let entry = p.files.iter().find(|x| x.pattern == *f).unwrap();
+            assert_eq!(
+                template_drops(entry),
+                (true, true),
+                "{f} should have been switched to alert-only"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn partial_mode_mismatch_refuses_shared_preset() {
+        let (_dir, headless) = headless_state().await;
+        let state = headless.state().clone();
+
+        install(&state, "emerging-threats-open", Actor::cli())
+            .await
+            .unwrap();
+        // Keep only rules/botcc.rules active with IP drop + DNS replace so both blocklist and
+        // IDS-only conflict specifically on the partial mode mismatch.
+        state
+            .config
+            .apply_from(EntityKind::FeedProvider, Actor::cli(), Default::default(), |m| {
+                let mut p = m.feed_providers["emerging-threats"].clone();
+                p.exclude = p
+                    .files
+                    .iter()
+                    .filter(|f| f.pattern != "rules/botcc.rules")
+                    .map(|f| f.pattern.clone())
+                    .collect();
+                let botcc = p
+                    .files
+                    .iter_mut()
+                    .find(|f| f.pattern == "rules/botcc.rules")
+                    .unwrap();
+                botcc.feed = Some(serde_json::json!({
+                    "format": "suricata",
+                    "category": "security",
+                    "modes": {"dns": {"mode": "replace"}, "ip": {"mode": "drop"}}
+                }));
+                Ok(Op::Update(
+                    "emerging-threats".into(),
+                    crate::config::feed_live::provider_body(&p),
+                ))
+            })
+            .await
+            .unwrap();
+
+        let model = state.config.model().await.unwrap();
+        assert!(!installed(get("emerging-threats-open").unwrap(), &model));
+        assert!(!installed(get("emerging-threats-open-ids").unwrap(), &model));
+
+        let err = install(&state, "emerging-threats-open", Actor::cli())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Conflict(ref m) if m.contains("rules/botcc.rules")));
+        let err = install(&state, "emerging-threats-open-ids", Actor::cli())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Conflict(ref m) if m.contains("rules/botcc.rules")));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn glob_exclusion_refuses_shared_preset_naming_glob() {
+        let (_dir, headless) = headless_state().await;
+        let state = headless.state().clone();
+
+        install(&state, "emerging-threats-open", Actor::cli())
+            .await
+            .unwrap();
+        state
+            .config
+            .apply_from(EntityKind::FeedProvider, Actor::cli(), Default::default(), |m| {
+                let mut p = m.feed_providers["emerging-threats"].clone();
+                p.exclude = vec!["rules/*".into()];
+                Ok(Op::Update(
+                    "emerging-threats".into(),
+                    crate::config::feed_live::provider_body(&p),
+                ))
+            })
+            .await
+            .unwrap();
+
+        let model = state.config.model().await.unwrap();
+        assert!(!installed(get("emerging-threats-open").unwrap(), &model));
+
+        let err = install(&state, "emerging-threats-open-ids", Actor::cli())
+            .await
+            .unwrap_err();
+        match err {
+            CoreError::Conflict(msg) => {
+                assert!(msg.contains("rules/*"), "expected glob in conflict: {msg}");
+                assert!(
+                    !msg.contains("different mode"),
+                    "should not misreport glob exclusion as mode conflict: {msg}"
+                );
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+        let after = state.config.model().await.unwrap();
+        assert_eq!(after.feed_providers["emerging-threats"].exclude, vec!["rules/*"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn live_feed_mode_overrides_template_for_shared_preset() {
+        let (_dir, headless) = headless_state().await;
+        let state = headless.state().clone();
+
+        install(&state, "emerging-threats-open", Actor::cli())
+            .await
+            .unwrap();
+        let files: Vec<String> = get("emerging-threats-open").unwrap().provider.as_ref().unwrap()["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["match"].as_str().unwrap().to_string())
+            .collect();
+        let listing = crate::modules::download::Listing { files, whole: true };
+        let modules = state.config.modules.clone();
+        let now = state.clock.now();
+        state
+            .config
+            .change_when(
+                move |tx| {
+                    let mut m =
+                        crate::config::store::load_selected(tx, None, &modules).map_err(CoreError::Other)?;
+                    crate::feeds::select::apply_in(tx, now, &mut m, "emerging-threats", Some(&listing))
+                        .map_err(CoreError::Other)?;
+                    Ok(((), true))
+                },
+                |_| true,
+            )
+            .await
+            .unwrap();
+
+        // Editing the provider template to drop DNS/IP leaves the already-created live feeds
+        // blocking, so IDS-only must still see the live blocking feeds and refuse with 409.
+        state
+            .config
+            .apply_from(EntityKind::FeedProvider, Actor::cli(), Default::default(), |m| {
+                let mut p = m.feed_providers["emerging-threats"].clone();
+                for f in &mut p.files {
+                    f.feed = Some(serde_json::json!({
+                        "format": "suricata",
+                        "category": "security",
+                        "modes": {"dns": {"mode": "drop"}, "ip": {"mode": "drop"}}
+                    }));
+                }
+                Ok(Op::Update(
+                    "emerging-threats".into(),
+                    crate::config::feed_live::provider_body(&p),
+                ))
+            })
+            .await
+            .unwrap();
+
+        let model = state.config.model().await.unwrap();
+        assert!(installed(get("emerging-threats-open").unwrap(), &model));
+        assert!(!installed(get("emerging-threats-open-ids").unwrap(), &model));
+        let err = install(&state, "emerging-threats-open-ids", Actor::cli())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Conflict(ref m) if m.contains("different mode")));
+
+        // Conversely, editing a live feed to alert-only makes blocklist report not-installed and
+        // refuse reinstall with 409 even if the template is restored to blocking.
+        let malware_id = model
+            .feeds
+            .values()
+            .find(|fd| {
+                fd.provider.as_deref() == Some("emerging-threats")
+                    && fd.file.as_deref() == Some("rules/emerging-malware.rules")
+            })
+            .unwrap()
+            .id
+            .clone();
+        state
+            .config
+            .apply_from(EntityKind::Feed, Actor::cli(), Default::default(), move |m| {
+                let mut fd = m.feeds[&malware_id].clone();
+                fd.modes.dns.mode = crate::config::model::Mode::Drop;
+                fd.modes.ip.mode = crate::config::model::Mode::Drop;
+                Ok(Op::Update(malware_id.clone(), serde_json::to_value(&fd).unwrap()))
+            })
+            .await
+            .unwrap();
+        let model = state.config.model().await.unwrap();
+        assert!(!installed(get("emerging-threats-open").unwrap(), &model));
+        let err = install(&state, "emerging-threats-open", Actor::cli())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Conflict(ref m) if m.contains("rules/emerging-malware.rules")));
+    }
+
+    #[test]
     fn presets_parse_and_validate() {
         let p = all();
-        assert_eq!(p.len(), 9);
-        let mut m = crate::config::Model::default();
+        assert_eq!(p.len(), 10);
+        let mut providers_by_preset: std::collections::BTreeMap<String, FeedProviderDef> = Default::default();
         let reg = crate::modules::download::builtin();
         let mut cats: Vec<(String, String)> = Vec::new();
         for x in p {
-            // The alert-only ET Open rules go in the IDS bundle (#316), every other preset blocks.
-            let bundle = if x.id == "emerging-threats-open-alerts" {
+            // The IDS ET Open presets go in the IDS bundle; every other preset blocks.
+            let bundle = if matches!(
+                x.id.as_str(),
+                "emerging-threats-open-alerts" | "emerging-threats-open-ids"
+            ) {
                 "ids-common"
             } else {
                 "block-common"
@@ -857,6 +1342,7 @@ mod tests {
                     // record 0220).
                     assert!(pv.get("trigger").is_none_or(|t| t["kind"] != "sqs"), "{}", x.id);
                     let d: FeedProviderDef = serde_json::from_value(pv.clone()).unwrap();
+                    assert!(!d.has_globs(), "{}", x.id);
                     let n = reg.normalize(&d.module, &d.config);
                     assert!(n.is_ok(), "{}: {n:?}", x.id);
                     let module = reg.get(&d.module).unwrap();
@@ -872,8 +1358,24 @@ mod tests {
                             "{}",
                             x.id
                         );
+                        let fmt_str = f
+                            .feed
+                            .as_ref()
+                            .and_then(|t| t.get("format"))
+                            .and_then(Value::as_str)
+                            .unwrap();
+                        let fmt: crate::config::model::FeedFormat =
+                            serde_json::from_value(serde_json::json!(fmt_str)).unwrap();
+                        assert!(
+                            module.formats().contains(&fmt),
+                            "{}: {} format {:?} not allowed by {}",
+                            x.id,
+                            f.pattern,
+                            fmt,
+                            d.module
+                        );
                         let cat = f.feed.as_ref().unwrap()["category"].as_str().unwrap().to_string();
-                        cats.push((format!("{}:{}", d.id, f.pattern), cat));
+                        cats.push((format!("{}:{}", x.id, f.pattern), cat));
                         // Each preset feed has a readable name: its files entry's, or (a provider
                         // of one fixed file) its provider's.
                         let name = match module.fixed_file() {
@@ -888,7 +1390,7 @@ mod tests {
                         );
                     }
                     assert!(x.file.is_none());
-                    m.feed_providers.insert(d.id.clone(), d);
+                    providers_by_preset.insert(x.id.clone(), d);
                 }
                 (None, Some(fv)) => {
                     let f: FeedDef = serde_json::from_value(fv.clone()).unwrap();
@@ -900,34 +1402,82 @@ mod tests {
         }
         for (k, cat) in [
             ("hagezi:adblock/tif.txt", "security"),
-            ("alphamountain:community-threat-1000", "security"),
-            ("firehol:response", "security"),
-            ("emerging-threats:rules/emerging-malware.rules", "security"),
-            ("emerging-threats:rules/botcc.rules", "security"),
-            ("emerging-threats-alerts:rules/emerging-info.rules", "security"),
-            // These set flowbits that rules of other selected files check (#515).
-            ("emerging-threats-alerts:rules/emerging-chat.rules", "security"),
-            ("emerging-threats-alerts:rules/emerging-exploit.rules", "security"),
+            ("alphamountain-threat-1000:community-threat-1000", "security"),
+            ("firehol-level1:response", "security"),
+            ("emerging-threats-open:rules/emerging-malware.rules", "security"),
+            ("emerging-threats-open:rules/botcc.rules", "security"),
+            ("emerging-threats-open:rules/compromised-ips.txt", "security"),
+            ("emerging-threats-open-alerts:rules/ciarmy.rules", "security"),
             (
-                "emerging-threats-alerts:rules/emerging-web_specific_apps.rules",
+                "emerging-threats-open-alerts:rules/emerging-info.rules",
                 "security",
             ),
+            (
+                "emerging-threats-open-alerts:rules/emerging-dns.rules",
+                "security",
+            ),
+            (
+                "emerging-threats-open-alerts:rules/emerging-adware_pup.rules",
+                "security",
+            ),
+            (
+                "emerging-threats-open-alerts:rules/emerging-worm.rules",
+                "security",
+            ),
+            // These set flowbits that rules of other selected files check (#515).
+            (
+                "emerging-threats-open-alerts:rules/emerging-chat.rules",
+                "security",
+            ),
+            (
+                "emerging-threats-open-alerts:rules/emerging-exploit.rules",
+                "security",
+            ),
+            (
+                "emerging-threats-open-alerts:rules/emerging-web_specific_apps.rules",
+                "security",
+            ),
+            (
+                "emerging-threats-open-ids:rules/emerging-malware.rules",
+                "security",
+            ),
+            ("emerging-threats-open-ids:rules/emerging-info.rules", "security"),
             ("private-ipv4", "security"),
             ("private-ipv6", "security"),
-            ("adguard:Filters/filter.txt", "privacy"),
+            ("adguard-dns-filter:Filters/filter.txt", "privacy"),
             ("hagezi:adblock/ultimate.txt", "mixed"),
             ("oisd-big:abp_big.txt", "mixed"),
         ] {
             assert!(cats.contains(&(k.to_string(), cat.to_string())), "{k} {cat}");
         }
-        // The two ET Open presets' rules depend on each other, so both read one rule set.
-        assert_eq!(
-            m.feed_providers["emerging-threats"].config["url"],
-            m.feed_providers["emerging-threats-alerts"].config["url"]
-        );
-        // Each preset's files select just its own feeds: no glob.
-        for d in m.feed_providers.values() {
-            assert!(!d.has_globs(), "{}", d.id);
+        // All three ET Open presets share one provider id, module, Suricata version and trigger.
+        let et_block = &providers_by_preset["emerging-threats-open"];
+        let et_alerts = &providers_by_preset["emerging-threats-open-alerts"];
+        let et_ids = &providers_by_preset["emerging-threats-open-ids"];
+        assert_eq!(et_block.id, "emerging-threats");
+        assert_eq!(et_alerts.id, "emerging-threats");
+        assert_eq!(et_ids.id, "emerging-threats");
+        assert_eq!(et_block.module, "emerging_threats");
+        assert_eq!(et_alerts.module, "emerging_threats");
+        assert_eq!(et_ids.module, "emerging_threats");
+        assert_eq!(et_block.config["suricata_version"], "8.0.7");
+        assert_eq!(et_block.config, et_alerts.config);
+        assert_eq!(et_block.config, et_ids.config);
+        assert_eq!(et_block.trigger, et_alerts.trigger);
+        assert_eq!(et_block.trigger, et_ids.trigger);
+        assert_eq!(et_block.files.len(), 12);
+        assert_eq!(et_alerts.files.len(), 18);
+        assert_eq!(et_ids.files.len(), 29);
+        assert!(et_block.files.iter().all(|f| template_drops(f) == (false, false)));
+        assert!(et_alerts.files.iter().all(|f| template_drops(f) == (true, true)));
+        assert!(et_ids.files.iter().all(|f| template_drops(f) == (true, true)));
+        // Blocklist and alerts presets have disjoint file sets so they merge onto one provider.
+        for f in &et_block.files {
+            assert!(
+                !et_alerts.files.iter().any(|a| a.pattern == f.pattern),
+                "unexpected overlap: {}",
+                f.pattern
+            );
         }
         assert!(
             get("private-ipv4")

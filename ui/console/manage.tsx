@@ -358,17 +358,64 @@ function validateCatalogFieldValue(params: {
   }
 }
 
+function validateHttpsUrl(raw: string, message: string, forbidQueryOrHash = false) {
+  const url = URL.parse(raw);
+  if (
+    url?.protocol !== "https:" ||
+    url.username ||
+    url.password ||
+    (forbidQueryOrHash && (url.search || url.hash))
+  ) {
+    throw new Error(message);
+  }
+}
+
+function validateEmergingThreats(draft: Values) {
+  const version = String(draft.suricataVersion ?? "").trim();
+  if (!/^\d+(?:\.\d+){1,3}$/.test(version)) {
+    throw new Error("Enter a dotted numeric Suricata version (for example, 8.0.7).");
+  }
+  const base = String(draft.baseUrl ?? "").trim();
+  if (base) {
+    validateHttpsUrl(base, "Enter an HTTPS mirror base URL without credentials, query or fragment.", true);
+  }
+}
+
+function validateAlphaMountain(draft: Values) {
+  const score = Number(draft.minRiskScore);
+  if (!Number.isFinite(score) || score < 0 || score > 10) {
+    throw new Error("Enter a minimum risk score between 0 and 10.");
+  }
+  const feedUrl = String(draft.feedUrl ?? "").trim();
+  if (feedUrl) {
+    validateHttpsUrl(feedUrl, "Enter an HTTPS CSV URL without credentials.");
+  }
+}
+
 function validateProviderSave(values: Values, draft: Values) {
   validateHeader(values);
   if (draft.source === "HTTP") {
-    const url = URL.parse(String(draft.url));
-    if (!url || url.protocol !== "https:" || url.username || url.password) {
-      throw Error("Enter an HTTPS download URL without credentials.");
-    }
+    validateHttpsUrl(String(draft.url), "Enter an HTTPS download URL without credentials.");
+    return;
+  }
+  if (draft.source === "Emerging Threats Open") {
+    validateEmergingThreats(draft);
+    return;
+  }
+  if (draft.source === "alphaMountain") {
+    validateAlphaMountain(draft);
+    return;
+  }
+  if (draft.source === "MISP") {
+    validateHttpsUrl(
+      String(draft.mispUrl),
+      "Enter an HTTPS MISP server URL without credentials, query or fragment.",
+      true,
+    );
     return;
   }
   if (!/^[^/\s]+\/[^/\s]+$/.test(String(draft.repo))) {
-    throw Error("Enter a GitHub repository as owner/repository.");
+    throw new Error("Enter a GitHub repository as owner/repository.");
   }
 }
 

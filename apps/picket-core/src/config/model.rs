@@ -905,7 +905,7 @@ pub struct FeedProviderDef {
     pub enabled: bool,
     /// System providers can be edited but not deleted (read-only).
     pub system: bool,
-    /// The download module (`github`, `http`, `alphamountain_threat_1000`).
+    /// The download module (`github`, `http`, `emerging_threats`, `alphamountain_threat_1000`, `misp`).
     pub module: String,
     /// The module's settings: what the provider's files share (its `Config` JSON Schema).
     pub config: Value,

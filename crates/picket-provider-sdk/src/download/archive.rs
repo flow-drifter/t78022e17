@@ -1,12 +1,20 @@
-//! Bounded streaming readers. Member names are catalogue keys. Only the host's
-//! staging callback can open an output file.
+//! Bounded streaming archive readers and staged extraction helpers shared across download modules.
+//! Member names are catalogue keys. Only the host's staging callback can open an output file.
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, BufReader, Read};
 
 use anyhow::{Result, bail, ensure};
+use jiff::Timestamp;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::ctx::{Ctx, StagedFile, stage_sync_in};
+use super::{ChangeTime, CheckError, CheckOutcome, FileCheck, LastRun};
+
+/// The catalogue file name used when a standalone gzip stream decompresses to a single file.
+pub const SINGLE_FILE: &str = "response";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -184,7 +192,7 @@ impl std::fmt::Display for ArchiveError {
 
 impl std::error::Error for ArchiveError {}
 
-pub(super) fn refuse(refusal: ArchiveRefusal, detail: impl Into<String>) -> ArchiveError {
+pub fn refuse(refusal: ArchiveRefusal, detail: impl Into<String>) -> ArchiveError {
     ArchiveError {
         refusal,
         detail: detail.into(),
@@ -193,7 +201,7 @@ pub(super) fn refuse(refusal: ArchiveRefusal, detail: impl Into<String>) -> Arch
 
 /// A member name for a message: quoted, control characters escaped, length capped.
 fn shown(name: &str) -> String {
-    format!("\"{}\"", picket_provider_sdk::sanitize_for_message(name, 160))
+    format!("\"{}\"", crate::sanitize_for_message(name, 160))
 }
 
 fn describe(format: Format) -> &'static str {
@@ -206,14 +214,14 @@ fn describe(format: Format) -> &'static str {
     }
 }
 
-pub(super) fn compressed_too_large(limit: u64) -> ArchiveError {
+pub fn compressed_too_large(limit: u64) -> ArchiveError {
     refuse(
         ArchiveRefusal::CompressedTooLarge,
         format!("more than {limit} bytes"),
     )
 }
 
-pub(super) fn timed_out(seconds: u32) -> ArchiveError {
+pub fn timed_out(seconds: u32) -> ArchiveError {
     refuse(
         ArchiveRefusal::TimedOut,
         format!("reading took more than {seconds} seconds"),
@@ -259,7 +267,7 @@ fn zero_block(bytes: &[u8]) -> bool {
 
 /// The format of a stream from its first bytes. Tar needs a first header with a valid checksum:
 /// `ustar` alone or a zero block is not evidence of tar.
-pub(super) fn detect(bytes: &[u8]) -> Format {
+pub fn detect(bytes: &[u8]) -> Format {
     if bytes.starts_with(&[0x1f, 0x8b, 0x08]) {
         Format::Gzip
     } else if [b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"]
@@ -331,7 +339,7 @@ fn segments(raw: &str, limit: usize) -> Result<Vec<&str>, ArchiveError> {
 }
 
 /// A file's normalised path.
-pub(super) fn safe_path(raw: &str, limit: usize) -> Result<String, ArchiveError> {
+pub fn safe_path(raw: &str, limit: usize) -> Result<String, ArchiveError> {
     let parts = segments(raw, limit)?;
     if raw.ends_with('/') || parts.is_empty() {
         return Err(refuse(
@@ -340,6 +348,24 @@ pub(super) fn safe_path(raw: &str, limit: usize) -> Result<String, ArchiveError>
         ));
     }
     Ok(parts.join("/"))
+}
+
+/// Validates an archive member path or glob pattern for [`crate::download::DownloadModule::check_file`].
+pub fn check_member_path(file: &str, pattern: bool) -> Result<(), String> {
+    if pattern {
+        super::glob::check(file)?;
+    }
+    let literal = if pattern {
+        file.replace(r"\*", "*")
+    } else {
+        file.to_owned()
+    };
+    let path = safe_path(&literal, 1024).map_err(|e| e.to_string())?;
+    if path == literal {
+        Ok(())
+    } else {
+        Err("unsafe path".into())
+    }
 }
 
 /// A directory's normalised path, `None` for the archive's top directory (`./`).
@@ -527,7 +553,7 @@ pub fn read<R: Read>(
                     ArchiveRefusal::MemberTooLarge,
                     format!(
                         "{} is over the {}-byte limit",
-                        shown(crate::FILE),
+                        shown(SINGLE_FILE),
                         limits.member_bytes
                     ),
                 )
@@ -538,7 +564,7 @@ pub fn read<R: Read>(
                 checkpoint: &checkpoint,
                 refuse: &over_member,
             };
-            deliver(crate::FILE, kind, bounded, &mut member)?;
+            deliver(SINGLE_FILE, kind, bounded, &mut member)?;
         }
         ensure!(
             compressed.fill_buf()?.is_empty(),
@@ -870,16 +896,223 @@ fn tar_members(
     }
 }
 
+/// Extracted archive listing and staged contents of selected members.
+#[derive(Debug)]
+pub struct ExtractedArchive {
+    /// Staged files for each requested member found in the archive.
+    pub staged: BTreeMap<String, StagedFile>,
+    /// Every regular file member path discovered in archive order.
+    pub names: Vec<String>,
+    /// True for multi-file tar archives, false for standalone single-file gzip streams.
+    pub multi: bool,
+}
+
+/// Outcomes built from extracted archive members, ready for a `ProviderCheck` and state update.
+#[derive(Debug)]
+pub struct MemberOutcomes {
+    pub files: Vec<(String, Result<CheckOutcome, CheckError>)>,
+    pub versions: BTreeMap<String, String>,
+    pub missing: BTreeSet<String>,
+}
+
+/// The content digest of a previous run: archive runs store the member SHA-256 directly as
+/// `version` (with `state: null`), while plain HTTP runs keep it in `state.sha256`.
+pub fn content_hash(last: &LastRun) -> Option<&str> {
+    if last.state.is_null() {
+        Some(&last.version)
+    } else {
+        last.state["sha256"].as_str()
+    }
+}
+
+fn checkpoint(
+    cancel: &tokio_util::sync::CancellationToken,
+    deadline: tokio::time::Instant,
+    seconds: u32,
+) -> io::Result<()> {
+    if cancel.is_cancelled() {
+        return Err(io::Error::other("archive check cancelled"));
+    }
+    if tokio::time::Instant::now() >= deadline {
+        return Err(io::Error::other(timed_out(seconds)));
+    }
+    Ok(())
+}
+
+fn extract_sync(
+    source: StagedFile,
+    format: Format,
+    limits: &Limits,
+    needed: &BTreeSet<String>,
+    id: &str,
+    cap: u64,
+    check: impl Fn() -> io::Result<()>,
+) -> anyhow::Result<ExtractedArchive> {
+    let staging = source
+        .path()
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("missing staging directory"))?;
+    let mut staged = BTreeMap::new();
+    let mut names = Vec::new();
+    let file = BufReader::new(std::fs::File::open(source.path())?);
+    let multi = read(file, format, limits, &check, |name, reader| {
+        names.push(name.to_owned());
+        if needed.contains(name) {
+            let mut out = stage_sync_in(staging, id, cap)?;
+            let mut buf = [0; 32768];
+            loop {
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                out.write(&buf[..n])?;
+            }
+            staged.insert(name.to_owned(), out.finish()?);
+        }
+        Ok(())
+    })?;
+    check()?;
+    Ok(ExtractedArchive { staged, names, multi })
+}
+
+/// Extracts `source` on a blocking thread with deadline and cancellation enforcement, staging
+/// every member named in `needed`. Failure or cancellation drops all provisional staged files.
+pub async fn extract_staged(
+    ctx: &Ctx,
+    source: StagedFile,
+    format: Format,
+    limits: &Limits,
+    needed: BTreeSet<String>,
+) -> Result<ExtractedArchive, CheckError> {
+    let limits = limits.clone();
+    let id = ctx.provider_id.clone();
+    let cap = ctx.max_download;
+    let cancel = ctx.cancel.child_token();
+    let _guard = cancel.clone().drop_guard();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(u64::from(limits.seconds));
+    let seconds = limits.seconds;
+    let extracted = tokio::task::spawn_blocking(move || -> anyhow::Result<ExtractedArchive> {
+        let check = || checkpoint(&cancel, deadline, seconds);
+        extract_sync(source, format, &limits, &needed, &id, cap, check)
+    })
+    .await
+    .map_err(anyhow::Error::from)??;
+    Ok(extracted)
+}
+
+/// Converts extracted archive members into per-file check outcomes, splitting `transfer_bytes`
+/// evenly across the staged members and comparing each member's SHA-256 against `feeds[i].last`.
+pub fn build_outcomes(
+    ctx: &Ctx,
+    transfer_bytes: u64,
+    last_modified: Option<Timestamp>,
+    mut staged: BTreeMap<String, StagedFile>,
+    feeds: &[FileCheck],
+) -> Result<MemberOutcomes, CheckError> {
+    let mut versions = BTreeMap::new();
+    let mut missing = BTreeSet::new();
+    let mut files = Vec::with_capacity(feeds.len());
+    let count = u64::try_from(staged.len()).map_err(anyhow::Error::from)?.max(1);
+    let share = transfer_bytes / count;
+    let mut remainder = transfer_bytes % count;
+    for f in feeds {
+        let Some(file) = staged.remove(&f.file) else {
+            missing.insert(f.file.clone());
+            files.push((f.file.clone(), Err(CheckError::Missing)));
+            continue;
+        };
+        let version = file.sha256().to_owned();
+        versions.insert(f.file.clone(), version.clone());
+        let bytes = share + u64::from(remainder > 0);
+        remainder = remainder.saturating_sub(1);
+        let out = if f.last.as_ref().and_then(content_hash) == Some(&version) {
+            Ok(CheckOutcome::Unchanged {
+                state: None,
+                observed: vec![],
+                bytes,
+                method: "full",
+            })
+        } else {
+            let change_times = last_modified
+                .map(ChangeTime::Exact)
+                .or_else(|| ctx.last_ok.map(|lo| ChangeTime::Interval { lo, hi: ctx.now }))
+                .into_iter()
+                .collect();
+            Ok(CheckOutcome::Changed {
+                version,
+                state: Value::Null,
+                file,
+                bytes,
+                method: "full",
+                updated_at: last_modified.unwrap_or(ctx.now),
+                change_times,
+            })
+        };
+        files.push((f.file.clone(), out));
+    }
+    Ok(MemberOutcomes {
+        files,
+        versions,
+        missing,
+    })
+}
+
 #[cfg(test)]
-pub(super) mod tests {
+mod tests {
     use super::*;
     use std::io::Write;
-    pub(crate) fn gzip(input: &[u8]) -> Vec<u8> {
+    fn gzip(input: &[u8]) -> Vec<u8> {
         let mut out = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         out.write_all(input).unwrap();
         out.finish().unwrap()
     }
-    pub(crate) use picket_provider_sdk::testkit::tar;
+    fn tar(entries: &[(&[u8], u8, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (name, kind, bytes) in entries {
+            let mut h = [0u8; 512];
+            h[..name.len()].copy_from_slice(name);
+            h[124..136].copy_from_slice(format!("{:011o}\0", bytes.len()).as_bytes());
+            h[148..156].fill(b' ');
+            h[156] = *kind;
+            h[257..263].copy_from_slice(b"ustar\0");
+            let sum: u32 = h.iter().map(|b| u32::from(*b)).sum();
+            h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+            out.extend(h);
+            out.extend(*bytes);
+            out.resize(out.len().next_multiple_of(512), 0);
+        }
+        out.resize(out.len() + 1024, 0);
+        out
+    }
+
+    #[test]
+    fn cancellation_drops_finished_and_partial_members() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap = 1 << 20;
+        let mut source = stage_sync_in(dir.path(), "source", cap).unwrap();
+        source
+            .write(&tar(&[(b"first", 0, b"one"), (b"next", 0, &[b'x'; 4096])]))
+            .unwrap();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        let needed = BTreeSet::from(["first".to_owned(), "next".to_owned()]);
+        let result = extract_sync(
+            source.finish().unwrap(),
+            Format::Tar,
+            &Limits::default(),
+            &needed,
+            "member",
+            cap,
+            || {
+                if std::fs::read_dir(dir.path())?.count() == 3 {
+                    cancel.cancel();
+                }
+                checkpoint(&cancel, deadline, 60)
+            },
+        );
+        assert!(format!("{:#}", result.unwrap_err()).contains("archive check cancelled"));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
     fn extract(bytes: &[u8], limits: &Limits) -> Result<Vec<(String, Vec<u8>)>> {
         extract_as(bytes, Format::Auto, limits)
     }
