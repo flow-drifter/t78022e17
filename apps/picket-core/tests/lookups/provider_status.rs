@@ -252,6 +252,9 @@ async fn flush_confirmation_auth_alerts_scopes_scores_and_log_filter() {
 
     let c = core().await;
     let edge = FakeEdge::registered(&c, "edge-1").await;
+    // Core holds back a config whose synchronous provider needs a module the edge hasn't
+    // reported, so edge-1 would keep whatever was rendered before sync1 was attached.
+    edge.report_modules(&c).await;
 
     // Scripted http_json module: starts answering Block with numeric score 8.5, then switches to
     // InvalidCredentials (HTTP 401) on demand.
@@ -433,6 +436,18 @@ async fn flush_confirmation_auth_alerts_scopes_scores_and_log_filter() {
     assert!(st_confirmed["flush_history"][0]["confirmed_at"].is_string());
 
     // 4. Per-edge flush records scope="edge" pending row, confirmed once applied.flush_lookups acks it.
+    // The edge flush refuses a provider missing from the config core serves edge-1 now, and the
+    // render that attaches sync1 runs debounced after the profile saves: wait for it, so a
+    // render from before them is not the one served.
+    common::wait::Signals::of(&c.state)
+        .until("edge-1 to be served sync1", || async {
+            c.state
+                .edges
+                .publisher
+                .current(&edge.id)
+                .is_some_and(|p| p.config.lookup_providers.contains_key("sync1"))
+        })
+        .await;
     let r = ui(&c, Method::POST, &format!("/edges/{}/flush", edge.id))
         .json(&json!({"kind": "lookups", "provider": "sync1"}))
         .send()
