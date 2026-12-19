@@ -134,11 +134,12 @@ it("retains authentication schemes when clearing and reselecting secrets before 
   await choose("Credential secret", "None");
   await choose("Credential secret", "key");
   expect(screen.queryByRole("button", { name: "Apply Changes" })).toBeNull();
+  await change("Header 2 name", "X-Other");
   await choose("Header 2 secret", "Choose a secret");
   await choose("Header 2 secret", "new-key");
   save();
   await waitFor(() => expect(puts()).toEqual([{
     ...stored,
-    config: { ...config, headers: { ...config.headers, "X-Auth": "Basic ${secret:new-key}" } },
+    config: { ...config, headers: { authorization: config.headers.authorization, "X-Other": "Basic ${secret:new-key}" } },
   }]));
 });
