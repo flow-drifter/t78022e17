@@ -801,6 +801,17 @@ struct PreparedSet {
     change: verdicts::SetChange,
 }
 
+/// The last batch waits for the config swap. Keep the original heads for
+/// restart even if a disk start had to serve fallback heads instead.
+struct StagedBundles {
+    cfg: Arc<Desired>,
+    before: Before,
+    stored: BTreeMap<String, String>,
+    fallen: BTreeMap<String, unstaged::Fallback>,
+    heads: HashMap<String, Arc<HeadInfo>>,
+    last_batch: (Vec<Pending>, Vec<String>),
+}
+
 /// The foundation hook: makes config objects live through [`BundleManager`].
 pub struct EdgeActivator;
 
@@ -2187,29 +2198,36 @@ impl BundleManager {
     /// it loads, read from the store alone, as core may be unreachable, so the plan counts their
     /// directories. One not stored, or that doesn't verify or parse, is left out: the plan
     /// doesn't count it, and its load fetches it from core.
-    fn stored_set_heads(
+    async fn stored_set_heads(
         &self,
         edge: &Edge,
         cold_ok: bool,
     ) -> HashMap<String, picket_bundle::verdict::VerdictHead> {
-        let mut out = HashMap::new();
         let Some(root) = store::verdicts_root(edge).filter(|_| cold_ok) else {
-            return out;
+            return HashMap::new();
         };
         let p = self.progress.load_full();
-        for (provider, heads) in &p.verdict_sets {
-            let Some(h) = heads.first() else { continue };
-            let path = store::head_path(&root, provider, h);
-            let Ok(bytes) = store::read_verified(store::Local::Path(path), h, store::MAX_HEAD) else {
-                continue;
-            };
-            if let Ok(vh) = picket_bundle::verdict::VerdictHead::from_bytes(&bytes)
-                && vh.provider == *provider
-            {
-                out.insert(provider.clone(), vh);
+        tokio::task::spawn_blocking(move || {
+            let mut out = HashMap::new();
+            for (provider, heads) in &p.verdict_sets {
+                let Some(h) = heads.first() else { continue };
+                let path = store::head_path(&root, provider, h);
+                let Ok(bytes) = store::read_verified(store::Local::Path(path), h, store::MAX_HEAD) else {
+                    continue;
+                };
+                if let Ok(vh) = picket_bundle::verdict::VerdictHead::from_bytes(&bytes)
+                    && vh.provider == *provider
+                {
+                    out.insert(provider.clone(), vh);
+                }
             }
-        }
-        out
+            out
+        })
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!("reading stored verdict heads: {e}");
+            HashMap::new()
+        })
     }
 
     /// Keeps `bundle` becoming `candidate` within the budgets (edge.md §17): see [`Self::fit_bytes`].
@@ -2917,7 +2935,7 @@ impl BundleManager {
         if t.from_disk {
             self.reload_record(edge).await;
         }
-        let mut cfg = if t.from_disk {
+        let cfg = if t.from_disk {
             match Self::disk_config(&self.lock_record(), &t.config_hash, &t.config) {
                 Ok(c) => c,
                 Err(a) => return a,
@@ -2971,6 +2989,21 @@ impl BundleManager {
         if let Err(reason) = crate::gateway::loops::check_async(edge, &t.config.policy).await {
             return crate::gateway::loops::activation_failure(&t.config.policy, reason);
         }
+        let staged = match self.stage_bundles(edge, t, cfg, cold_ok).await {
+            Ok(staged) => staged,
+            Err(a) => return a,
+        };
+        self.finish_activation(edge, t, rt, cold_ok, staged).await
+    }
+
+    /// Plan and run the bundle batches, retrying a disk start with fallback heads.
+    async fn stage_bundles(
+        &self,
+        edge: &LockedEdge<'_>,
+        t: &ActivationTarget,
+        mut cfg: Arc<Desired>,
+        cold_ok: bool,
+    ) -> Result<StagedBundles, Activation> {
         self.set_progress(|p| {
             p.bundles = cfg
                 .bundles
@@ -2995,12 +3028,9 @@ impl BundleManager {
             p.done = 0;
         });
         let vheads = if t.from_disk {
-            self.stored_set_heads(edge, cold_ok)
+            self.stored_set_heads(edge, cold_ok).await
         } else {
-            match self.preflight(edge, cold_ok).await {
-                Ok(v) => v,
-                Err(a) => return a,
-            }
+            self.preflight(edge, cold_ok).await?
         };
         // Phase 0 (#153 §5.2, §5.3): the whole object planned from its heads before any payload
         // is fetched, and admitted by that plan alone. One that waits is retried and one that
@@ -3036,7 +3066,7 @@ impl BundleManager {
                         head: Some(h),
                         part: Some("head".into()),
                     }));
-                    return outcome(e);
+                    return Err(outcome(e));
                 }
             };
             // Reserve the attempt ID once from the new target (never reusing a stale `self.attempt`
@@ -3059,7 +3089,7 @@ impl BundleManager {
                 self.diverge(f.divergence(b));
             }
             if let Some(a) = self.admission(edge, t, &cfg, &object) {
-                return a;
+                return Err(a);
             }
             self.evict_for(edge, t, &object).await;
             // The steady state the per-step checks hold the target to: its directories, not the
@@ -3104,10 +3134,37 @@ impl BundleManager {
                         cfg = self.fall_back(&cfg, &before, (&b, &h, &why), &mut fallen);
                         continue;
                     }
-                    return self.reverted(edge, t, &before, cold_ok, a).await;
+                    return Err(self.reverted(edge, t, &before, cold_ok, a).await);
                 }
             }
         };
+        Ok(StagedBundles {
+            cfg,
+            before,
+            stored,
+            fallen,
+            heads,
+            last_batch,
+        })
+    }
+
+    /// Complete the reversible steps before publishing the config and its record.
+    async fn finish_activation(
+        &self,
+        edge: &LockedEdge<'_>,
+        t: &ActivationTarget,
+        rt: DnsRuntime,
+        cold_ok: bool,
+        staged: StagedBundles,
+    ) -> Activation {
+        let StagedBundles {
+            cfg,
+            before,
+            stored,
+            fallen,
+            heads,
+            last_batch,
+        } = staged;
         // Verdict sets load now and are swapped in with the config (edge.md §13): a config that
         // fails leaves the running one's sets as they were, except one a degraded replacement
         // detached ([`Self::detach_set`]), which the follower loads again once the attempt has
@@ -3291,33 +3348,7 @@ impl BundleManager {
         for p in &later {
             p.emit(edge);
         }
-        {
-            let mut g = self.lingering.lock().unwrap_or_else(PoisonError::into_inner);
-            for (ws, previous) in dropped_layers {
-                let still_held = ws.iter().any(|w| w.strong_count() > 0)
-                    || previous.as_ref().is_some_and(|p| p.strong_count() > 0);
-                if still_held {
-                    let ws_collect = ws.clone();
-                    let prev_collect = previous.clone();
-                    g.push(Lingering {
-                        held: Box::new(move || {
-                            ws.iter().any(|w| w.strong_count() > 0)
-                                || previous.as_ref().is_some_and(|p| p.strong_count() > 0)
-                        }),
-                        collect: Arc::new(move |seen| {
-                            for w in &ws_collect {
-                                if let Some(data) = w.upgrade() {
-                                    OverridesPart::allocations_of(&data, seen);
-                                }
-                            }
-                            if let Some(p) = prev_collect.as_ref().and_then(Weak::upgrade) {
-                                p.allocations(seen);
-                            }
-                        }),
-                    });
-                }
-            }
-        }
+        self.track_dropped_layers(dropped_layers);
         edge.log_control.set_config(cfg.logging);
         edge.dns.listeners.wake.notify_one();
 
@@ -3425,6 +3456,34 @@ impl BundleManager {
         self.prune_heads(edge);
         self.gc(edge).await;
         Activation::Active
+    }
+
+    fn track_dropped_layers(&self, dropped_layers: Vec<Dropped>) {
+        let mut g = self.lingering.lock().unwrap_or_else(PoisonError::into_inner);
+        for (ws, previous) in dropped_layers {
+            let still_held = ws.iter().any(|w| w.strong_count() > 0)
+                || previous.as_ref().is_some_and(|p| p.strong_count() > 0);
+            if still_held {
+                let ws_collect = ws.clone();
+                let prev_collect = previous.clone();
+                g.push(Lingering {
+                    held: Box::new(move || {
+                        ws.iter().any(|w| w.strong_count() > 0)
+                            || previous.as_ref().is_some_and(|p| p.strong_count() > 0)
+                    }),
+                    collect: Arc::new(move |seen| {
+                        for w in &ws_collect {
+                            if let Some(data) = w.upgrade() {
+                                OverridesPart::allocations_of(&data, seen);
+                            }
+                        }
+                        if let Some(p) = prev_collect.as_ref().and_then(Weak::upgrade) {
+                            p.allocations(seen);
+                        }
+                    }),
+                });
+            }
+        }
     }
 
     /// Drops what the attempt under way built and hasn't published: its batch's versions, its
@@ -7167,62 +7226,63 @@ impl BundleManager {
         // would otherwise find its page file gone and ask for it to be fetched again. A read of
         // an unregistered file fails as "not held", which asks for nothing.
         self.pages.retain(&|id| in_use.contains(id));
-        let sweep = |root: &Path,
-                     sub: &str,
-                     keep: &HashMap<String, HashSet<String>>,
-                     heads: bool,
-                     drop_unknown: bool| {
-            let Ok(rd) = std::fs::read_dir(root) else { return };
-            for e in rd.flatten() {
-                let Some(scope) = e.file_name().to_str().map(str::to_owned) else {
-                    continue;
-                };
-                if scope == "active.json" || !std::fs::metadata(e.path()).is_ok_and(|m| m.is_dir()) {
-                    continue;
-                }
-                let Some(k) = keep.get(&scope) else {
-                    if drop_unknown {
-                        #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
-                        let _ = std::fs::remove_dir_all(e.path().join(sub));
-                        #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
-                        let _ = std::fs::remove_dir(e.path());
-                    }
-                    continue;
-                };
-                if k.contains("*") {
-                    continue;
-                }
-                let Ok(files) = std::fs::read_dir(e.path().join(sub)) else {
-                    continue;
-                };
-                for f in files.flatten() {
-                    let Some(name) = f.file_name().to_str().map(str::to_owned) else {
-                        continue;
-                    };
-                    let id = if heads {
-                        name.strip_suffix(".json").unwrap_or(&name).to_owned()
-                    } else {
-                        name.clone()
-                    };
-                    if !k.contains(&id) && !in_use.contains(&id) {
-                        #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
-                        let _ = std::fs::remove_file(f.path());
-                    }
-                }
-            }
-        };
         for root in &hot_roots {
-            sweep(root, "heads", &keep_heads, true, true);
-            sweep(root, "blobs", &keep_hot, false, true);
+            Self::sweep_files(root, "heads", &keep_heads, true, &in_use);
+            Self::sweep_files(root, "blobs", &keep_hot, false, &in_use);
         }
         if let Some(c) = &cold_root {
-            sweep(c, "cold", &keep_cold, false, true);
+            Self::sweep_files(c, "cold", &keep_cold, false, &in_use);
         }
         if let Some(v) = &vroot {
-            sweep(v, "heads", &keep_vheads, true, true);
-            sweep(v, "blobs", &keep_vblobs, false, true);
+            Self::sweep_files(v, "heads", &keep_vheads, true, &in_use);
+            Self::sweep_files(v, "blobs", &keep_vblobs, false, &in_use);
         }
         storage.recount();
+    }
+
+    fn sweep_files(
+        root: &Path,
+        sub: &str,
+        keep: &HashMap<String, HashSet<String>>,
+        heads: bool,
+        in_use: &HashSet<String>,
+    ) {
+        let Ok(rd) = std::fs::read_dir(root) else { return };
+        for e in rd.flatten() {
+            let Some(scope) = e.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if scope == "active.json" || !std::fs::metadata(e.path()).is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            let Some(k) = keep.get(&scope) else {
+                #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
+                let _ = std::fs::remove_dir_all(e.path().join(sub));
+                #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
+                let _ = std::fs::remove_dir(e.path());
+                continue;
+            };
+            if k.contains("*") {
+                continue;
+            }
+            let Ok(files) = std::fs::read_dir(e.path().join(sub)) else {
+                continue;
+            };
+            for f in files.flatten() {
+                let Some(name) = f.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                let id = if heads {
+                    name.strip_suffix(".json").unwrap_or(&name).to_owned()
+                } else {
+                    name.clone()
+                };
+                if !k.contains(&id) && !in_use.contains(&id) {
+                    #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
+                    let _ = std::fs::remove_file(f.path());
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------------------------------------
