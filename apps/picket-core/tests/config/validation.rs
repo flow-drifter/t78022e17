@@ -1906,6 +1906,8 @@ fn credentials_only_as_secret_references() {
     // README §2 Secrets, security.md §4, providers.md §2–§5: a provider config carries a
     // credential only as ${secret:name}; one written in clear is refused, so it is never stored
     // unencrypted, returned by the CRUD routes or rendered into a config object.
+    use base64::Engine as _;
+    let basic = base64::engine::general_purpose::STANDARD.encode("dummy_user:dummy_pass");
     let mut c = Cfg::new();
     for (id, module, cfg) in [
         (
@@ -1931,7 +1933,7 @@ fn credentials_only_as_secret_references() {
         (
             "h4",
             "http",
-            json!({"url": "https://lists.example/l.txt", "headers": {"X-Feed": "Basic dXNlcjpwYXNz"}}),
+            json!({"url": "https://lists.example/l.txt", "headers": {"X-Feed": format!("Basic {basic}")}}),
         ),
     ] {
         refused(
