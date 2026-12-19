@@ -769,7 +769,7 @@ pub enum AllowChange {
     Expired(u64),
     RevokeRequested,
     RevokeAcked(u64),
-    /// A grant was asked for, or an edge reported grants.
+    /// A grant was asked for, rechecked by core, or reported by an edge.
     Granted,
 }
 

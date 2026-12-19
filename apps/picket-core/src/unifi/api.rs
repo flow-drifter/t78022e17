@@ -244,7 +244,7 @@ async fn put_controller(
     let alerts = s.alerts.clone();
     let secrets = external_secret_presence(&s).await?;
     let secrets_tx = secrets.clone();
-    let (c, model, ch) =
+    let (c, model, ch, grant_edges) =
         s.db.write(move |db| {
             let tx = db.transaction()?;
             let model = crate::config::store::load_model(&tx)?;
@@ -260,14 +260,16 @@ async fn put_controller(
             }
             let checked = check_controller_with_secrets(&e, &body, &model, &secrets_tx, &now)?;
             let c = store::put_controller(&tx, &checked)?;
+            let grant_edges = crate::edges::grants::recheck_pending_in(&tx, &model, now_ts)?;
             let mut ch = crate::alerts::Changes::default();
             crate::config::trust::reconcile_in(&tx, &alerts, &model, now_ts, &mut ch)?;
             tx.commit()?;
             alerts.committed(&ch);
-            Ok::<_, CoreError>((c, model, ch))
+            Ok::<_, CoreError>((c, model, ch, grant_edges))
         })
         .await?;
     s.alerts.announce(ch);
+    crate::edges::grants::notify_rechecked(&s, &grant_edges).await;
     s.edges.publisher.trigger(Some(&edge));
     Ok(Json(controller_view(&c, &model, &secrets)))
 }
@@ -810,43 +812,47 @@ async fn save_bindings(
         .collect();
     let existing: BTreeSet<String> = before.iter().map(|b| b.id.clone()).collect();
     let (id, obj, delete) = (edge.clone(), object.clone(), body.delete);
-    s.db.write(move |c| {
-        let tx = c.transaction()?;
-        // An inactive binding can outlive its controller's snapshot: it is removed against an
-        // empty read.
-        let current: Option<String> = rusqlite::OptionalExtension::optional(tx.query_row(
-            "SELECT read_id FROM unifi_sites WHERE edge_id = ?1",
-            [&id],
-            |r| r.get(0),
-        ))?;
-        let bindings = store::bindings(&tx, Some(&id))?;
-        reviewed.check(&state_token(
-            &id,
-            &obj,
-            store::generation(&tx, &id)?.as_deref(),
-            current.as_deref().unwrap_or_default(),
-            &bindings.iter().collect::<Vec<_>>(),
-        ))?;
-        for d in &delete {
-            store::delete_binding(&tx, d)?;
-        }
-        for b in &after {
-            let valid =
-                (!b.additional && b.profile == wire::NONE_PROFILE) || store::profile_exists(&tx, &b.profile)?;
-            if !valid {
-                return Err(CoreError::Invalid(format!("profile: no profile {:?}", b.profile)));
+    let now_ts = s.clock.now();
+    let grant_edges =
+        s.db.write(move |c| {
+            let tx = c.transaction()?;
+            // An inactive binding can outlive its controller's snapshot: it is removed against an
+            // empty read.
+            let current: Option<String> = rusqlite::OptionalExtension::optional(tx.query_row(
+                "SELECT read_id FROM unifi_sites WHERE edge_id = ?1",
+                [&id],
+                |r| r.get(0),
+            ))?;
+            let bindings = store::bindings(&tx, Some(&id))?;
+            reviewed.check(&state_token(
+                &id,
+                &obj,
+                store::generation(&tx, &id)?.as_deref(),
+                current.as_deref().unwrap_or_default(),
+                &bindings.iter().collect::<Vec<_>>(),
+            ))?;
+            for d in &delete {
+                store::delete_binding(&tx, d)?;
             }
-            if existing.contains(&b.id) {
-                store::update_binding(&tx, b)?;
-            } else {
-                check_limit(tx.query_row("SELECT count(*) FROM unifi_bindings", [], |r| r.get(0))?)?;
-                store::insert_binding(&tx, b)?;
+            for b in &after {
+                let valid = (!b.additional && b.profile == wire::NONE_PROFILE)
+                    || store::profile_exists(&tx, &b.profile)?;
+                if !valid {
+                    return Err(CoreError::Invalid(format!("profile: no profile {:?}", b.profile)));
+                }
+                if existing.contains(&b.id) {
+                    store::update_binding(&tx, b)?;
+                } else {
+                    check_limit(tx.query_row("SELECT count(*) FROM unifi_bindings", [], |r| r.get(0))?)?;
+                    store::insert_binding(&tx, b)?;
+                }
             }
-        }
-        tx.commit()?;
-        Ok::<_, CoreError>(())
-    })
-    .await?;
+            let grant_edges = crate::edges::grants::recheck_pending_for_stored_model_in(&tx, now_ts)?;
+            tx.commit()?;
+            Ok::<_, CoreError>(grant_edges)
+        })
+        .await?;
+    crate::edges::grants::notify_rechecked(&s, &grant_edges).await;
     s.edges.publisher.trigger(Some(&edge));
     Ok(Json(
         applied

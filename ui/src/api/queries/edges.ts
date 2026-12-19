@@ -4,7 +4,7 @@ import { deepEqual } from "@/lib/merge";
 import { client, request, unwrap } from "../http";
 import { fetchAllPages } from "../entities";
 import { StaleEntity } from "../errors";
-import type { EdgeDef, EdgeView, PendingEdge } from "../types";
+import type { EdgeDef, EdgeView, GrantAnswer, GrantBody, PendingEdge } from "../types";
 import { composedWrite, serialised, type Composed } from "./entities";
 import { qk } from "./keys";
 
@@ -175,6 +175,11 @@ export function saveEdgeComposed(id: string, compose: () => Promise<Composed<Edg
   return serialised(`edges/${id}`, () =>
     composedWrite(compose, (c) => unwrap(client.PUT("/api/ui/v1/edges/{id}", { params: { path: { id }, query: c.revision ? { base_revision: c.revision } : {} }, body: c.body }))),
   );
+}
+
+/** Requests a bounded temporary allow from a recorded block on an edge (`POST edges/{id}/allows`). */
+export async function grantAllow(edge: string, body: GrantBody): Promise<GrantAnswer> {
+  return unwrap(client.POST("/api/ui/v1/edges/{id}/allows", { params: { path: { id: edge } }, body }));
 }
 
 /** Revokes a temporary allow on an edge. The revoke waits until the edge reports it done. */

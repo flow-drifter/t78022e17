@@ -3463,6 +3463,7 @@ fn unchanged_provider(p: &FeedProviderDef) -> crate::config::Outcome {
         revision: None,
         models: None,
         set_off: vec![],
+        grant_edges: vec![],
     }
 }
 

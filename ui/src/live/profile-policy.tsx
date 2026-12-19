@@ -32,6 +32,7 @@ import {
   Toggle,
 } from "../../console/primitives";
 import type { Go } from "../../console/routes";
+import { formatAllowDurationLabel, parseProfileTemporaryAllowPolicy } from "./temporary-allow";
 
 const FEED_CATEGORY_IDS = ["security", "privacy", "mixed"] as const;
 
@@ -584,6 +585,63 @@ function TrafficAlertsLookupField({
   );
 }
 
+function TemporaryAllowsPolicyField({
+  values,
+  defaults,
+  fieldError,
+  onToggle,
+}: Readonly<{
+  values: ProfileValues;
+  defaults: ProfileValues;
+  fieldError: string | undefined;
+  onToggle: (enabled: boolean) => void;
+}>) {
+  const allowPolicy = parseProfileTemporaryAllowPolicy(values.temporary_allows);
+  const defaultPolicy = parseProfileTemporaryAllowPolicy(defaults.temporary_allows);
+  const hasOverride =
+    isSet("temporary_allows.self_service", values) ||
+    isSet("temporary_allows.ips", values) ||
+    isSet("temporary_allows.max_duration", values);
+  const scopeLabel = allowPolicy.ips ? "names and IP addresses" : "names only";
+  return (
+    <InheritedField
+      inline
+      label="Temporary allows"
+      help="Allow temporary exceptions for blocked names and IP addresses on this profile for up to 72 hours."
+      baseline={defaultPolicy.enabled ? "On" : "Off"}
+      reset={hasOverride ? () => onToggle(false) : undefined}
+    >
+      <Toggle inline label="Temporary allows" value={allowPolicy.enabled} onChange={onToggle} />
+      {allowPolicy.isRestricted && (
+        <div className="field">
+          <Note title="Custom temporary allow limits active">
+            <p>
+              This profile currently limits temporary allows to {formatAllowDurationLabel(allowPolicy.maxDurationS)} (
+              {scopeLabel}). Unrelated edits preserve these API limits; toggling this switch off and back on resets it
+              to names and IP addresses up to 72 hours.
+            </p>
+          </Note>
+        </div>
+      )}
+      {allowPolicy.zeroDenied && (
+        <div className="field">
+          <Note title="Temporary allows denied by 0s limit">
+            <p>
+              Core currently denies temporary allows on this profile because its maximum duration is set to 0s. Turn
+              this switch on to allow temporary exceptions up to 72 hours, or leave it off to keep them disabled.
+            </p>
+          </Note>
+        </div>
+      )}
+      {fieldError && (
+        <span className="field-error" role="alert">
+          {fieldError}
+        </span>
+      )}
+    </InheritedField>
+  );
+}
+
 export function ProfileDnsPolicySections({
   values,
   defaults,
@@ -591,6 +649,7 @@ export function ProfileDnsPolicySections({
   fieldErrors,
   onEdit,
   onReset,
+  onToggleTemporaryAllows,
 }: Readonly<{
   values: ProfileValues;
   defaults: ProfileValues;
@@ -598,6 +657,7 @@ export function ProfileDnsPolicySections({
   fieldErrors: Record<string, string>;
   onEdit: (path: string, next: unknown) => void;
   onReset: (path: string) => void;
+  onToggleTemporaryAllows: (enabled: boolean) => void;
 }>) {
   const warnings = useMemo(() => profileWarnings(values), [values]);
   const queryLogOptions = useMemo(() => asChoiceOptions(QUERY_LOG), []);
@@ -722,64 +782,12 @@ export function ProfileDnsPolicySections({
           )}
         </InheritedField>
 
-        <InheritedField
-          inline
-          label="Allow self-service temporary allows"
-          baseline={defaults.temporary_allows.self_service ? "On" : "Off"}
-          reset={
-            isSet("temporary_allows.self_service", values)
-              ? () => onReset("temporary_allows.self_service")
-              : undefined
-          }
-        >
-          <Toggle
-            inline
-            label="Allow self-service temporary allows"
-            value={values.temporary_allows.self_service}
-            onChange={(v) => onEdit("temporary_allows.self_service", v)}
-          />
-        </InheritedField>
-
-        <InheritedField
-          inline
-          label="Allow temporary IP address bypasses"
-          baseline={defaults.temporary_allows.ips ? "On" : "Off"}
-          reset={
-            isSet("temporary_allows.ips", values) ? () => onReset("temporary_allows.ips") : undefined
-          }
-        >
-          <Toggle
-            inline
-            label="Allow temporary IP address bypasses"
-            value={values.temporary_allows.ips}
-            onChange={(v) => onEdit("temporary_allows.ips", v)}
-          />
-        </InheritedField>
-
-        <InheritedField
-          label="Maximum temporary allow duration"
-          help="1m–72h, or 0s to deny."
-          baseline={defaults.temporary_allows.max_duration ?? "1d"}
-          reset={
-            isSet("temporary_allows.max_duration", values)
-              ? () => onReset("temporary_allows.max_duration")
-              : undefined
-          }
-        >
-          <div className="field">
-            <SettingInput
-              aria-label="Maximum temporary allow duration"
-              value={values.temporary_allows.max_duration ?? ""}
-              placeholder="1d"
-              onChange={(e) => onEdit("temporary_allows.max_duration", e.target.value)}
-            />
-            {(fieldErrors["temporary_allows.max_duration"] || fieldErrors.temporary_allows) && (
-              <span className="field-error" role="alert">
-                {fieldErrors["temporary_allows.max_duration"] || fieldErrors.temporary_allows}
-              </span>
-            )}
-          </div>
-        </InheritedField>
+        <TemporaryAllowsPolicyField
+          values={values}
+          defaults={defaults}
+          fieldError={fieldErrors["temporary_allows.max_duration"] || fieldErrors.temporary_allows}
+          onToggle={onToggleTemporaryAllows}
+        />
       </Section>
 
       <Section title="DNS answers & cache">

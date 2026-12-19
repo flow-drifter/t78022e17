@@ -74,6 +74,12 @@ import { shouldSelectLiveRow } from "./helpers";
 import { encodeNetworkKey } from "./networks";
 import { ProfileCheckName } from "./profile-check";
 import {
+  SINGLE_SWITCH_ON_POLICY,
+  formatAllowDurationCompact,
+  formatAllowDurationLabel,
+  parseProfileTemporaryAllowPolicy,
+} from "./temporary-allow";
+import {
   OrderedBundleField,
   ProfileDnsPolicySections,
   ProfileLookupProvidersField,
@@ -229,7 +235,14 @@ function ProfilesTableRow({
   const id = profile.id ?? "";
   const netCount = usage?.bindings.length ?? 0;
   const memCount = usage?.members.length ?? 0;
-  const allows = profile.temporary_allows;
+  const allowPolicy = parseProfileTemporaryAllowPolicy(profile.temporary_allows);
+  const allowDuration = formatAllowDurationCompact(allowPolicy.maxDurationS);
+  let allowLabel = "Off";
+  if (allowPolicy.isStandardSingleSwitch) {
+    allowLabel = "Up to 72h";
+  } else if (allowPolicy.enabled) {
+    allowLabel = allowPolicy.ips ? `Up to ${allowDuration}` : `Up to ${allowDuration} (names only)`;
+  }
   const assignmentLabel = netCount > 0 || memCount > 0 ? `${fmt(netCount)} net · ${fmt(memCount)} dev` : "Unused";
   return (
     <tr
@@ -250,11 +263,7 @@ function ProfilesTableRow({
       <td>{queryCount}</td>
       <td>{escapeControl(profile.upstream_group || "—")}</td>
       <td>
-        {allows?.self_service ? (
-          <State tone="green">Up to {escapeControl(allows.max_duration ?? "1d")}</State>
-        ) : (
-          <State tone="gray">Off</State>
-        )}
+        <State tone={allowPolicy.enabled ? "green" : "gray"}>{allowLabel}</State>
       </td>
       <td>{assignmentLabel}</td>
     </tr>
@@ -811,6 +820,34 @@ function ProfileEditorForm({
     updateValues((cur) => inheritIn(cur, [path], defaults), errorKeysForPolicy(path));
   }
 
+  function toggleTemporaryAllows(enabled: boolean) {
+    updateValues((cur) => {
+      if (!enabled) {
+        return inheritIn(
+          cur,
+          ["temporary_allows.self_service", "temporary_allows.ips", "temporary_allows.max_duration"],
+          defaults,
+        );
+      }
+      let next = withOverride(
+        withValueAt(cur, "temporary_allows.self_service", SINGLE_SWITCH_ON_POLICY.self_service),
+        "temporary_allows.self_service",
+        true,
+      );
+      next = withOverride(
+        withValueAt(next, "temporary_allows.ips", SINGLE_SWITCH_ON_POLICY.ips),
+        "temporary_allows.ips",
+        true,
+      );
+      next = withOverride(
+        withValueAt(next, "temporary_allows.max_duration", SINGLE_SWITCH_ON_POLICY.max_duration),
+        "temporary_allows.max_duration",
+        true,
+      );
+      return next;
+    }, errorKeysForPolicy("temporary_allows"));
+  }
+
   async function submit(forceOverwrite = false) {
     setFieldErrors({});
     setConflict(null);
@@ -1118,6 +1155,7 @@ function ProfileEditorForm({
           fieldErrors={fieldErrors}
           onEdit={editPolicy}
           onReset={resetPolicy}
+          onToggleTemporaryAllows={toggleTemporaryAllows}
         />
       </InlineEdit>
 
@@ -1459,9 +1497,14 @@ function ProfileOverviewPanel({
   go: Go;
 }>) {
   const effectiveVals = valuesOf(profile);
-  const selfServiceText = effectiveVals.temporary_allows.self_service
-    ? `Enabled (max ${escapeControl(effectiveVals.temporary_allows.max_duration ?? "1d")})`
-    : "Disabled";
+  const allowPolicy = parseProfileTemporaryAllowPolicy(effectiveVals.temporary_allows);
+  let selfServiceText = "Disabled";
+  if (allowPolicy.enabled) {
+    const scope = allowPolicy.ips ? "names and IP addresses" : "names only";
+    selfServiceText = `Up to ${formatAllowDurationLabel(allowPolicy.maxDurationS)} (${scope})`;
+  } else if (allowPolicy.zeroDenied) {
+    selfServiceText = "Disabled (0s max duration)";
+  }
 
   return (
     <>

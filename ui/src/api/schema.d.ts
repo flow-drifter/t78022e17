@@ -561,6 +561,15 @@ export type AllowGrant = {
      * Refused: the alert created for this refusal, when recorded.
      */
     alert_id?: number | null;
+    /**
+     * Latest expiry reported by the edge in `temp_allows`, when present on a `made` grant.
+     */
+    allow_expires_at?: string | null;
+    /**
+     * Post-acknowledgement lifecycle of a `made` grant's allow (`active`, `revoke_pending`,
+     * `revoked`, `ended`, or `expired`). Omitted for non-`made` grants.
+     */
+    allow_state?: GrantAllowState | null;
     block_id?: string | null;
     /**
      * The device the record named (client name or MAC).
@@ -4429,6 +4438,20 @@ export type FwMode = 'enforce' | 'monitor' | 'off';
 export type Gap = 'dropped' | 'restarted';
 
 /**
+ * One governing profile evaluated for a temporary allow request.
+ */
+export type GoverningProfile = {
+    id: string;
+    max_duration_s: number;
+    name: string;
+};
+
+/**
+ * Lifecycle of a `made` grant's allow on the edge.
+ */
+export type GrantAllowState = 'active' | 'revoke_pending' | 'revoked' | 'ended' | 'expired';
+
+/**
  * The answer to `POST edges/{id}/allows`.
  */
 export type GrantAnswer = {
@@ -5451,6 +5474,10 @@ export type LogDetail = {
     source_addr: string;
     targets: Array<string>;
     tc: boolean;
+    /**
+     * Live temporary-allow eligibility and governing profiles for a blocked query record.
+     */
+    temporary_allow?: TemporaryAllowEligibility | null;
     /**
      * Request-relative operations retained by the edge, when capture was enabled.
      */
@@ -10276,6 +10303,18 @@ export type TempAllowView = {
      */
     state: AllowState;
     target?: string | null;
+};
+
+/**
+ * Core's live temporary-allow eligibility evaluation for a blocked query record.
+ */
+export type TemporaryAllowEligibility = {
+    eligible: boolean;
+    governing_profiles: Array<GoverningProfile>;
+    limiting_profile?: string | null;
+    limiting_profile_name?: string | null;
+    max_duration_s?: number | null;
+    reason?: string | null;
 };
 
 export type TemporaryAllows = {
@@ -21211,6 +21250,8 @@ export interface components {
     FwGranularity: FwGranularity;
     FwMode: FwMode;
     Gap: Gap;
+    GoverningProfile: GoverningProfile;
+    GrantAllowState: GrantAllowState;
     GrantAnswer: GrantAnswer;
     GrantBody: GrantBody;
     GrantPreview: GrantPreview;
@@ -21510,6 +21551,7 @@ export interface components {
     SuricataStats: SuricataStats;
     TempAllowEvent: TempAllowEvent;
     TempAllowView: TempAllowView;
+    TemporaryAllowEligibility: TemporaryAllowEligibility;
     TemporaryAllows: TemporaryAllows;
     ThemeChoice: ThemeChoice;
     Tier: Tier;
