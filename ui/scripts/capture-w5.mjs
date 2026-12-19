@@ -145,6 +145,7 @@ function tool(name) {
   throw new Error(`${name} isn't on PATH`);
 }
 const OPENSSL = tool("openssl");
+const UNSHARE = tool("unshare");
 
 const [bin, workArg, outFile] = process.argv.slice(2);
 // Absolute, as core reports its data directory as it was given.
@@ -153,6 +154,9 @@ const WEB = 18963;
 const EDGE = 18964;
 const DOWNLOADS = 18965;
 const data = path.join(work, "data");
+// The second core, whose clock isn't synchronised (below).
+const W2 = 18966;
+const data2 = path.join(work, "data-unsynced");
 fs.rmSync(work, { recursive: true, force: true });
 fs.mkdirSync(work, { recursive: true });
 execFileSync(bin, ["init", "--data-dir", data, "--web-port", String(WEB), "--edge-port", String(EDGE), "--downloads-port", String(DOWNLOADS)], { stdio: "inherit" });
@@ -176,9 +180,24 @@ process.on("exit", () => {
 const password = fs.readFileSync(path.join(data, "initial-password"), "utf8").trim();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/**
+ * TLS options that verify the core listening on `port` with what that core wrote to its data
+ * directory, as scripts/core-curl.sh does: a web port against its LAN CA root and the name on its
+ * web certificate (read for each connection, as a rotation replaces both), the edge API against
+ * core's identity certificate.
+ */
+function verifyCore(port) {
+  if (port === EDGE) return { ca: fs.readFileSync(path.join(data, "identity", "core.crt")), servername: "picket-core" };
+  const dir = path.join(port === W2 ? data2 : data, "lanca");
+  const web = new crypto.X509Certificate(fs.readFileSync(path.join(dir, "web.crt")));
+  const name = web.subjectAltName?.split(", ").find((n) => n.startsWith("DNS:"))?.slice(4);
+  if (!name) throw new Error(`${dir}/web.crt carries no DNS name`);
+  return { ca: fs.readFileSync(path.join(dir, "ca.crt")), servername: name };
+}
+
 function req(opts, body) {
   return new Promise((resolve, reject) => {
-    const r = https.request({ host: "127.0.0.1", rejectUnauthorized: false, ...opts }, (res) => {
+    const r = https.request({ host: "127.0.0.1", ...verifyCore(opts.port), ...opts }, (res) => {
       const chunks = [];
       res.on("data", (c) => chunks.push(c));
       res.on("end", () => {
@@ -219,7 +238,7 @@ function wsConnect(port, p, headers = {}, tlsOpts = {}) {
       port,
       path: p,
       method: "GET",
-      rejectUnauthorized: false,
+      ...verifyCore(port),
       ...tlsOpts,
       headers: { connection: "Upgrade", upgrade: "websocket", "sec-websocket-version": "13", "sec-websocket-key": crypto.randomBytes(16).toString("base64"), ...headers },
     });
@@ -838,8 +857,6 @@ uiEvents.close();
 // --- a core whose clock isn't synchronised (README §2 Clocks) ---------------------------------
 // `clock_synced` false and a rotation refused with 503. In a user and mount namespace, with
 // systemd-timesyncd's flag hidden (a tmpfs over its directory) and a `timedatectl` that says no.
-const W2 = 18966;
-const data2 = path.join(work, "data-unsynced");
 const fakeBin = path.join(work, "fakebin");
 fs.mkdirSync(fakeBin, { recursive: true });
 fs.writeFileSync(path.join(fakeBin, "timedatectl"), "#!/bin/sh\necho no\n", { mode: 0o755 });
@@ -847,7 +864,7 @@ execFileSync(bin, ["init", "--data-dir", data2, "--web-port", String(W2), "--edg
 const env2 = { ...process.env, PATH: `${fakeBin}:${process.env.PATH}` };
 delete env2.PICKET_CLOCK_SYNCED;
 const log2 = fs.openSync(path.join(work, "core-unsynced.log"), "w");
-core2 = spawn("unshare", ["-rm", "sh", "-c", 'mount -t tmpfs tmpfs /run/systemd/timesync 2>/dev/null; exec "$0" run --data-dir "$1"', bin, data2], { stdio: ["ignore", log2, log2], env: env2 });
+core2 = spawn(UNSHARE, ["-rm", "sh", "-c", 'mount -t tmpfs tmpfs /run/systemd/timesync 2>/dev/null; exec "$0" run --data-dir "$1"', bin, data2], { stdio: ["ignore", log2, log2], env: env2 });
 const session2 = await waitFor("the unsynchronised core", () => signIn(W2, fs.readFileSync(path.join(data2, "initial-password"), "utf8").trim()));
 const ui2 = (method, p, body) => {
   const b = body === undefined ? undefined : Buffer.from(JSON.stringify(body));

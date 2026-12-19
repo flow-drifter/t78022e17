@@ -323,7 +323,7 @@ export function isReadOnly(s: SchemaObject): boolean {
 export function activeWarning(s: SchemaObject, value: unknown): string | null {
   const w = s["x-picket-warning"];
   if (!w || typeof w !== "object" || !Array.isArray(w.when) || typeof w.text !== "string") return null;
-  return w.when.some((x) => x === value) ? w.text : null;
+  return w.when.includes(value) ? w.text : null;
 }
 
 /** Every x-picket-warning that applies anywhere in a value (for marking providers in lists). */
