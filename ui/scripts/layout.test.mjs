@@ -1195,9 +1195,9 @@ test("live ui/dist checks 26 routes, unavailable pages, prototype safety, stubbe
   await page.getByLabel("Password").fill("live-secret");
   await page.getByRole("button", { name: "Sign in" }).click();
   await page.getByRole("heading", { name: "Overview", level: 1 }).waitFor();
-  assert.ok(live.requests.includes("POST /session"), "expected real POST /session");
-  assert.ok(live.requests.includes("GET /account"), "expected real GET /account");
-  assert.ok(live.requests.includes("GET /identity"), "expected real GET /identity");
+  assert.ok(live.requests.includes("POST /session"), "expected POST /session");
+  assert.ok(live.requests.includes("GET /account"), "expected GET /account");
+  assert.ok(live.requests.includes("GET /identity"), "expected GET /identity");
   assert.ok(live.sockets.length >= 1, "expected live /api/ui/v1/events WebSocket");
 
   // Verify every registered route renders with the right heading, no demo markers, and clean bounds.
@@ -1437,11 +1437,7 @@ test("live ui/dist populated phone layouts and touch controls fit 320px and 390p
     const page = await browser.newPage({ isMobile: true, hasTouch: true, viewport: { width, height: 844 } });
     t.after(() => page.close());
     page.setDefaultTimeout(10_000);
-    const errors = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    page.on("console", (message) => {
-      if (message.type() === "error") errors.push(message.text());
-    });
+    const errors = attachPageErrorListeners(page);
     const live = await installLiveCoreStub(page, { startSignedIn: true, populated: true });
 
     await verifyPopulatedLivePhoneViewport(page, width);
@@ -1474,11 +1470,7 @@ test("live ui/dist empty states fit 320px and 390px phone viewports separately f
     const page = await browser.newPage({ isMobile: true, hasTouch: true, viewport: { width, height: 844 } });
     t.after(() => page.close());
     page.setDefaultTimeout(10_000);
-    const errors = [];
-    page.on("pageerror", (error) => errors.push(error.message));
-    page.on("console", (message) => {
-      if (message.type() === "error") errors.push(message.text());
-    });
+    const errors = attachPageErrorListeners(page);
     await installLiveCoreStub(page, { startSignedIn: true, populated: false });
 
     for (const [routePath, heading, emptyText, hasTable] of emptyScreens) {
@@ -1980,11 +1972,7 @@ test("Back abandons an active IME composition in demo and live search filters an
   const livePage = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   t.after(() => livePage.close());
   livePage.setDefaultTimeout(10_000);
-  const liveErrors = [];
-  livePage.on("pageerror", (error) => liveErrors.push(error.message));
-  livePage.on("console", (message) => {
-    if (message.type() === "error") liveErrors.push(message.text());
-  });
+  const liveErrors = attachPageErrorListeners(livePage);
   await installLiveCoreStub(livePage, { startSignedIn: true });
 
   await livePage.goto(liveURL + "/diagnostics/core?q=ready");
