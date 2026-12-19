@@ -271,11 +271,11 @@ async fn rows(s: &AppState, table: &'static str) -> anyhow::Result<Counts> {
     Ok(out)
 }
 
-/// Legacy lane gauges have different definitions: admitted light work and waiting heavy jobs.
+/// Active jobs (waiting and running) in each lane, matching every other `queue_depth` gauge.
 pub fn lane_depths(s: &AppState) -> [(&'static str, usize); 2] {
     [
         ("light", s.scheduler.light.depth()),
-        ("heavy", s.scheduler.heavy.depth()),
+        ("heavy", s.scheduler.heavy.active_depth()),
     ]
 }
 
@@ -285,7 +285,7 @@ pub async fn gauges(s: &AppState) -> Vec<(String, crate::metrics::Labels, f64)> 
     for q in ALL {
         let depth = match q.source {
             Source::Light => as_count(s.scheduler.light.depth()),
-            Source::Heavy(None) => as_count(s.scheduler.heavy.depth()),
+            Source::Heavy(None) => as_count(s.scheduler.heavy.active_depth()),
             // A heavy kind's jobs count in the heavy lane's depth. Its own series would add a line
             // of zeros most of the time; the Queues page shows each kind live.
             Source::Heavy(Some(_)) => continue,

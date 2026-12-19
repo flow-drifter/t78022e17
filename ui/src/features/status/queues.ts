@@ -50,7 +50,7 @@ export interface QueueHealthRow {
 }
 
 export interface BackgroundQueuesSummary {
-  waitingNow: number;
+  activeNow: number;
   lightWaiting: number;
   lightInFlight: number;
   heavyWaiting: number;
@@ -237,12 +237,15 @@ export function summarizeBackgroundQueues(
 
   const lightRow = rows.find((r) => r.id === "light");
   const heavyRow = rows.find((r) => r.id === "heavy");
-  // `/jobs.light_depth` counts admitted light work (running + waiting), whereas `/queues`
-  // separates ready/delayed waiting work from in-flight light work.
+  // Both lanes define active depth consistently as waiting + running (`ready + delayed + in_flight`),
+  // matching `queue_depth{queue=light|heavy}` and `/jobs` (`light_depth` + `heavy_depth` + running).
   const lightWaiting = lightRow ? lightRow.ready + lightRow.delayed : 0;
   const lightInFlight = lightRow ? lightRow.inFlight : (jobs?.light_depth ?? 0);
   const heavyWaiting = heavyRow ? heavyRow.ready + heavyRow.delayed : (jobs?.heavy_depth ?? 0);
   const heavyRunning = heavyRow ? heavyRow.inFlight > 0 : Boolean(jobs?.heavy_running);
+  const lightActive = lightRow ? lightWaiting + lightInFlight : (jobs?.light_depth ?? 0);
+  const heavyInFlight = heavyRow ? heavyRow.inFlight : Number(heavyRunning);
+  const heavyActive = heavyWaiting + heavyInFlight;
 
   const droppedByReason = [...dropTotals.entries()]
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
@@ -250,7 +253,7 @@ export function summarizeBackgroundQueues(
   const droppedTotal = droppedByReason.reduce((sum, [, , count]) => sum + count, 0);
 
   return {
-    waitingNow: lightWaiting + heavyWaiting,
+    activeNow: lightActive + heavyActive,
     lightWaiting,
     lightInFlight,
     heavyWaiting,

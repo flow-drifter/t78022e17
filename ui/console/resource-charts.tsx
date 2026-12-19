@@ -287,7 +287,7 @@ export function EdgePerformanceView({
                 summary="Gateway cache hit rate"
                 unit="Hit rate (%)"
                 peak={100}
-                empty="No cache hits"
+                empty={perf.totalLookups === 0 ? "No cache lookups" : "No cache hits"}
                 points={perf.points.map(({ time, end: pointEnd, hits, misses, hitRate, noLookups }) => ({
                   time,
                   end: pointEnd,

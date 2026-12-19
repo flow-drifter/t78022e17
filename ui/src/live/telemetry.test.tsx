@@ -331,7 +331,8 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     expect(screen.getByText("Light lane waiting (current)")).toBeInTheDocument();
     expect(screen.getByText(/Queue full \(4\)/)).toBeInTheDocument();
     expect(screen.getByText(/Out of retries \(2\)/)).toBeInTheDocument();
-    expect(screen.getByText("Highest sampled · 7 active/waiting")).toBeInTheDocument();
+    expect(screen.getByText("Highest sampled · 7 active")).toBeInTheDocument();
+    expect(screen.getByText("5 active · Needs attention")).toBeInTheDocument();
     expect(screen.getByText("Bundle build failed for block-common")).toBeInTheDocument();
     expect(screen.getByText(/Showing 1–6 of 7 queues/)).toBeInTheDocument();
 
@@ -1004,5 +1005,175 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     expect(pts).toHaveLength(2);
     expect(pts[0]).toMatchObject({ time: t0 * 1000, total: 12 });
     expect(pts[1]).toMatchObject({ time: t1 * 1000, total: null, missing: true });
+  });
+
+  it("drops partial trailing buckets for offline gateways in LiveEdgePerformance", async () => {
+    const b0 = Date.parse("2026-12-19T08:30:00Z");
+    const b1 = Date.parse("2026-12-19T08:45:00Z");
+    const b2 = Date.parse("2026-12-19T09:00:00Z");
+    const fromIso = "2026-12-19T08:30:00.000Z";
+    const toIso = "2026-12-19T09:00:00.000Z";
+    const s0 = b0 / 1000;
+    const s1 = b1 / 1000;
+
+    mockApi([
+      {
+        method: "GET",
+        path: "/edges",
+        body: {
+          items: [
+            {
+              id: "e-cabin",
+              name: "Cabin gateway",
+              status: { edge: "e-cabin", online: false, last_seen: "2026-12-19T08:48:00Z", conditions: [] },
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/edges/e-cabin/status",
+        body: {
+          edge: "e-cabin",
+          name: "Cabin gateway",
+          online: false,
+          last_seen: "2026-12-19T08:48:00Z",
+          alert_after_s: 120,
+          conditions: [],
+          requests: [],
+          named: [],
+        },
+      },
+      {
+        method: "GET",
+        path: "/metrics",
+        body: () => ({
+          step_s: 900,
+          range: makeChartRange(fromIso, toIso, 900),
+          series: [
+            { name: "cache_hits", labels: {}, edge: "e-cabin", points: [[s0, 80], [s1, 10]] },
+            { name: "cache_misses", labels: {}, edge: "e-cabin", points: [[s0, 20], [s1, 90]] },
+            { name: "latency_us.p50", labels: {}, edge: "e-cabin", points: [[s0, 2000], [s1, 9000]] },
+            { name: "latency_us.p99", labels: {}, edge: "e-cabin", points: [[s0, 12_000], [s1, 45_000]] },
+            { name: "host_cpu_busy_ratio", labels: {}, edge: "e-cabin", points: [[s0, 0.2], [s1, 0.7]] },
+            { name: "host_cpu_count", labels: {}, edge: "e-cabin", points: [[s0, 4], [s1, 4]] },
+            { name: "cpu_ms.edge", labels: {}, edge: "e-cabin", points: [[s0, 180_000], [s1, 36_000]] },
+            { name: "cpu_ms.helper", labels: {}, edge: "e-cabin", points: [[s0, 36_000], [s1, 18_000]] },
+            { name: "host_mem_size", labels: {}, edge: "e-cabin", points: [[s0, 2 * 2 ** 30], [s1, 2 * 2 ** 30]] },
+            { name: "mem_available", labels: {}, edge: "e-cabin", points: [[s0, 1 * 2 ** 30], [s1, 512 * 2 ** 20]] },
+            { name: "rss", labels: {}, edge: "e-cabin", points: [[s0, 100 * 2 ** 20], [s1, 120 * 2 ** 20]] },
+            { name: "cgroup_mem.helper_rss", labels: {}, edge: "e-cabin", points: [[s0, 20 * 2 ** 20], [s1, 25 * 2 ** 20]] },
+          ],
+        }),
+      },
+      { method: "GET", path: "/alerts", body: { items: [], next_cursor: null } },
+    ]);
+
+    renderLive(`/unifi/e-cabin/performance?from=${encodeURIComponent(fromIso)}&to=${encodeURIComponent(toIso)}`);
+    await screen.findByText("Cache hit rate");
+    // Only 08:30-08:45 (80% hit rate, 2 ms latency) is admitted; partial 08:45-09:00 is excluded as a gap.
+    expect(await screen.findByText("80%")).toBeInTheDocument();
+    expect(screen.getByText(/Last reading · 2 ms/)).toBeInTheDocument();
+    const cacheSlider = screen.getByRole("slider", { name: "Gateway cache hit rate" });
+    expect(cacheSlider.querySelectorAll(".bucket")).toHaveLength(2);
+    expect(cacheSlider.querySelectorAll(".bucket.missing")).toHaveLength(1);
+    expect(b2).toBeGreaterThan(b1);
+  });
+
+  it("avoids false stale delivery warnings while LiveSystemStatus refreshes across a step boundary", async () => {
+    const startMs = Date.parse("2026-12-19T08:59:50.000Z");
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+    vi.setSystemTime(startMs);
+
+    const t0 = Date.parse("2026-12-19T08:45:00Z") / 1000;
+    const t1 = Date.parse("2026-12-19T08:50:00Z") / 1000;
+    const t2 = Date.parse("2026-12-19T08:55:00Z") / 1000;
+    let releaseRefresh!: () => void;
+    let metricsCalls = 0;
+
+    mockApi([
+      {
+        method: "GET",
+        path: "/metrics",
+        body: async (c: Call) => {
+          metricsCalls += 1;
+          const from = c.query.get("from") ?? "";
+          const to = c.query.get("to") ?? "";
+          if (metricsCalls === 1) {
+            return {
+              step_s: 300,
+              range: makeChartRange(from, to, 300),
+              series: [
+                // t2 (08:55-09:00) is still in progress at 08:59:50 and carries null.
+                { name: "core_rss", labels: {}, edge: null, points: [[t0, 64_000_000], [t1, 64_000_000], [t2, null]] },
+                { name: "queries", labels: {}, edge: "e-home", points: [[t0, 10], [t1, 12], [t2, null]] },
+              ],
+            };
+          }
+          await new Promise<void>((resolve) => {
+            releaseRefresh = resolve;
+          });
+          return {
+            step_s: 300,
+            range: makeChartRange(from, to, 300),
+            series: [
+              { name: "core_rss", labels: {}, edge: null, points: [[t0, 64_000_000], [t1, 64_000_000], [t2, 64_000_000]] },
+              { name: "queries", labels: {}, edge: "e-home", points: [[t0, 10], [t1, 12], [t2, 15]] },
+            ],
+          };
+        },
+      },
+      { method: "GET", path: "/queues", body: [] },
+      {
+        method: "GET",
+        path: "/jobs",
+        body: {
+          snapshot_epoch: "ep-1",
+          snapshot_seq: 1,
+          light_depth: 0,
+          light_dropped: 0,
+          heavy_depth: 0,
+          heavy_dropped: 0,
+          heavy_completed: 0,
+          heavy_failed: 0,
+          heavy_running: null,
+        },
+      },
+      { method: "GET", path: "/alert-kinds", body: [] },
+      { method: "GET", path: "/alerts", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/edges",
+        body: {
+          items: [
+            {
+              id: "e-home",
+              name: "Home gateway",
+              created_at: "2026-12-18T00:00:00Z",
+              status: { edge: "e-home", online: true, last_seen: "2026-12-19T08:59:45Z", conditions: [] },
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+    ]);
+
+    renderLive("/health");
+    expect(await screen.findByText("No losses in 24h")).toBeInTheDocument();
+
+    // Advance 31s past the 09:00 boundary while the second /metrics request is still pending.
+    await act(async () => {
+      vi.advanceTimersByTime(31_000);
+    });
+    await waitFor(() => expect(metricsCalls).toBeGreaterThanOrEqual(2));
+    // Must keep showing "No losses in 24h", never flashing a false "Stale data" from the previous response.
+    expect(screen.getByText("No losses in 24h")).toBeInTheDocument();
+    expect(screen.queryByText("Stale data")).not.toBeInTheDocument();
+
+    await act(async () => {
+      releaseRefresh();
+    });
+    expect(await screen.findByText("No losses in 24h")).toBeInTheDocument();
   });
 });

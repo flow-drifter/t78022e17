@@ -326,7 +326,7 @@ function line(name: string, labels: Record<string, string>, q: URLSearchParams, 
       edge: null,
       points: Array.from({ length: n }, (_, i): [number, number | null] => {
         const ts = start + i * step;
-        if (cutoffMs !== null && ts * 1000 > cutoffMs) return [ts, null];
+        if (cutoffMs !== null && (ts + step) * 1000 > cutoffMs) return [ts, null];
         return [ts, Math.max(0, Math.round(base * shape(i, n)))];
       }),
     },
@@ -435,7 +435,7 @@ const CORE_SERIES: Record<string, (q: URLSearchParams, now: number, s: DemoState
   // None, as the queues themselves say (`queues`).
   queue_dropped: (q, now) => [line("queue_dropped", { queue: "attribution", reason: "full" }, q, now, 0, flat(0))],
   queue_depth: (q, now) => QUEUE_ROWS.filter(row => row.lane === "light" || row.id === "heavy")
-    .map((row, k) => line("queue_depth", { queue: row.id }, q, now, row.ready + row.in_flight, flat(0.8, k))),
+    .map((row, k) => line("queue_depth", { queue: row.id }, q, now, row.ready + row.delayed + row.in_flight, flat(0.8, k))),
   "job_ms.p50": (q, now) => ["feed_ingest", "bundle_build"].map((kind, k) => line("job_ms.p50", { kind }, q, now, [900, 2_400][k] ?? 0, flat(0.2, k))),
   "job_ms.p99": (q, now) => ["feed_ingest", "bundle_build"].map((kind, k) => line("job_ms.p99", { kind }, q, now, [3_800, 9_500][k] ?? 0, flat(0.3, k))),
   // The totals Overview computes, in proportion to each other.
@@ -545,7 +545,7 @@ export function withSystem(inner: Inner): Inner {
       if (path === "/config/issues") {
         return ok(page([]));
       }
-      if (path === "/jobs") return ok({ snapshot_epoch: "demo-jobs-epoch", snapshot_seq: 1, light_depth: 2, light_dropped: 0, heavy_depth: 1, heavy_dropped: 0, heavy_completed: 214, heavy_failed: 1, heavy_running: `${RUNNING_JOB.kind}:${RUNNING_JOB.target}` });
+      if (path === "/jobs") return ok({ snapshot_epoch: "demo-jobs-epoch", snapshot_seq: 1, light_depth: 2, light_dropped: 0, heavy_depth: 0, heavy_dropped: 0, heavy_completed: 214, heavy_failed: 1, heavy_running: `${RUNNING_JOB.kind}:${RUNNING_JOB.target}` });
       if (path === "/dnssec/queue") return ok({ items: [], depth: 6, crosscheck_depth: 0, crosscheck_items: [] });
       // No recovery ever ran here (decision record 0240); a backup is refused.
       if (path === "/instance/recovery") {

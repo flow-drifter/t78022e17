@@ -104,8 +104,8 @@ describe("summarizeBackgroundQueues", () => {
       ],
     );
 
-    // Waiting uses ready+delayed from queue rows (2 light + 1 heavy = 3), not admitted light_depth (5).
-    expect(summary.waitingNow).toBe(3);
+    // Active counts include waiting + running across both lanes (5 light + 2 heavy = 7).
+    expect(summary.activeNow).toBe(7);
     expect(summary.lightWaiting).toBe(2);
     expect(summary.lightInFlight).toBe(3);
     expect(summary.heavyWaiting).toBe(1);
@@ -154,9 +154,9 @@ describe("summarizeBackgroundQueues", () => {
       { light_depth: 2, heavy_depth: 0, heavy_running: null },
       [],
     );
+    expect(summary.activeNow).toBe(2);
     expect(summary.lightWaiting).toBe(0);
     expect(summary.lightInFlight).toBe(2);
-    expect(summary.waitingNow).toBe(0);
     // Upstream gate without Core's delayed alert shows warning tone without premature intervention.
     const dnssec = summary.rows.find((r) => r.id === "dnssec")!;
     expect(dnssec.tone).toBe("warning");
@@ -216,5 +216,28 @@ describe("summarizeBackgroundQueues", () => {
     // Only `bundle_build` has exhausted retries requiring intervention.
     expect(summary.attentionRows.map((r) => r.id)).toEqual(["bundle_build"]);
     expect(summary.rows.find((r) => r.id === "feed_ingest")?.needsIntervention).toBe(false);
+  });
+
+  it("derives activeNow consistently across both lanes from /jobs when /queues rows are absent", () => {
+    const busy = summarizeBackgroundQueues(
+      undefined,
+      { light_depth: 3, heavy_depth: 2, heavy_running: "feed_ingest:hagezi-tif" },
+      [],
+    );
+    // 3 active light jobs + (2 queued + 1 running) heavy jobs = 6 active.
+    expect(busy.activeNow).toBe(6);
+    expect(busy.lightInFlight).toBe(3);
+    expect(busy.heavyWaiting).toBe(2);
+    expect(busy.heavyRunning).toBe(true);
+
+    const idle = summarizeBackgroundQueues(
+      undefined,
+      { light_depth: 0, heavy_depth: 0, heavy_running: null },
+      [],
+    );
+    expect(idle.activeNow).toBe(0);
+    expect(idle.lightWaiting).toBe(0);
+    expect(idle.heavyWaiting).toBe(0);
+    expect(idle.heavyRunning).toBe(false);
   });
 });

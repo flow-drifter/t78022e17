@@ -121,12 +121,65 @@ function ChartTooltipPoint({ point, unit }: Readonly<{ point: ChartPoint; unit: 
   );
 }
 
+function clampZoomSpan(span: TimeSpan, bounds: TimeSpan): TimeSpan | null {
+  if (span.to <= bounds.from || span.from >= bounds.to) return null;
+  const from = Math.max(bounds.from, span.from);
+  const to = Math.min(bounds.to, span.to);
+  const boundsSpan = bounds.to - bounds.from;
+  if (to - from >= boundsSpan) return null;
+  if (to - from >= SHORTEST_RANGE_MS) return { from, to };
+  if (boundsSpan <= SHORTEST_RANGE_MS) return null;
+  const centered = Math.max(
+    bounds.from,
+    Math.min(bounds.to - SHORTEST_RANGE_MS, (from + to - SHORTEST_RANGE_MS) / 2),
+  );
+  return { from: centered, to: centered + SHORTEST_RANGE_MS };
+}
+
+function resolveZoomSpan(
+  points: readonly ChartPoint[],
+  range: TimeSpan | undefined,
+  currentBounds: TimeSpan | undefined,
+  a: number,
+  b: number,
+): TimeSpan | null {
+  if (!range) return null;
+  const start = points[Math.min(a, b)]?.time;
+  const end = points[Math.max(a, b)]?.end;
+  if (start == null || end == null) return null;
+  // Keep the smallest selection centred on the chosen bars and inside the current window.
+  const duration = Math.max(SHORTEST_RANGE_MS, end - start);
+  const from = Math.max(range.from, Math.min(range.to - duration, (start + end - duration) / 2));
+  if (duration >= range.to - range.from) return null;
+  const span = { from, to: from + duration };
+  return currentBounds ? clampZoomSpan(span, currentBounds) : span;
+}
+
+function describeSelection(
+  points: readonly ChartPoint[],
+  range: TimeSpan | undefined,
+  currentBounds: TimeSpan | undefined,
+  lo: number,
+  hi: number,
+): string | undefined {
+  const start = points[lo];
+  const end = points[hi];
+  if (!start || !end) return undefined;
+  const target = resolveZoomSpan(points, range, currentBounds, lo, hi);
+  if (target) {
+    return `Selected range ${interval({ time: target.from, end: target.to })}, press Enter to zoom`;
+  }
+  return `Selected range ${interval({ ...start, end: end.end })}`;
+}
+
 function ChartTooltip({
   points,
   point,
   hover,
   lo,
   hi,
+  range,
+  currentBounds,
   unit,
 }: Readonly<{
   points: readonly ChartPoint[];
@@ -134,9 +187,18 @@ function ChartTooltip({
   hover: number;
   lo: number;
   hi: number;
+  range?: TimeSpan;
+  currentBounds?: TimeSpan;
   unit: string;
 }>) {
   const spanSelection = lo >= 0 && hi > lo ? { start: points[lo], end: points[hi] } : undefined;
+  const zoomTarget = spanSelection ? resolveZoomSpan(points, range, currentBounds, lo, hi) : null;
+  let selectionLabel: string | undefined;
+  if (zoomTarget) {
+    selectionLabel = interval({ time: zoomTarget.from, end: zoomTarget.to });
+  } else if (spanSelection?.start && spanSelection.end) {
+    selectionLabel = interval({ ...spanSelection.start, end: spanSelection.end.end });
+  }
   return (
     <div
       className="chart-tip"
@@ -144,13 +206,16 @@ function ChartTooltip({
       data-side={hover < points.length / 2 ? "right" : "left"}
       style={{ "--position": `${((hover + 0.5) / points.length) * 100}%` } as React.CSSProperties}
     >
-      {spanSelection?.start && spanSelection.end ? (
-        interval({ ...spanSelection.start, end: spanSelection.end.end })
-      ) : (
-        <ChartTooltipPoint point={point} unit={unit} />
-      )}
+      {selectionLabel ?? <ChartTooltipPoint point={point} unit={unit} />}
     </div>
   );
+}
+
+interface SelectionSnapshot {
+  kind: "drag" | "key";
+  anchor: number;
+  range: TimeSpan;
+  points: readonly ChartPoint[];
 }
 
 export function ChartBars({
@@ -175,9 +240,13 @@ export function ChartBars({
   zoom?: { range: TimeSpan; select: (span: TimeSpan) => void };
 }>) {
   const [hover, setHover] = useState<number | null>(null);
-  const [anchor, setAnchor] = useState<number | null>(null);
+  const [selection, setSelection] = useState<SelectionSnapshot | null>(null);
   const touchStart = useRef(0);
-  const dataMax = Math.max(peak ?? 1, ...points.map((p) => p.total ?? 0));
+  const selectable = !!zoom;
+  const activeSelection = selectable ? selection : null;
+  const activePoints = activeSelection?.points ?? points;
+  const activeRange = activeSelection?.range ?? zoom?.range;
+  const dataMax = Math.max(peak ?? 1, ...activePoints.map((p) => p.total ?? 0));
   const showThreshold =
     !mini &&
     threshold !== undefined &&
@@ -185,60 +254,69 @@ export function ChartBars({
     dataMax > 0 &&
     threshold.value <= dataMax * 3;
   const max = showThreshold ? Math.max(dataMax, threshold.value) : dataMax;
-  const first = points[0];
+  const first = activePoints[0];
   if (!first) return <p>Data unavailable</p>;
-  if (mini) return <MiniChartBars points={points} summary={summary} peak={max} />;
+  if (mini) return <MiniChartBars points={activePoints} summary={summary} peak={max} />;
 
-  const point = hover === null ? undefined : points[hover];
-  const lo = Math.min(anchor ?? -1, hover ?? -1);
-  const hi = Math.max(anchor ?? -1, hover ?? -1);
-  const selectable = !!zoom;
+  const effectiveHover = hover === null ? null : Math.min(activePoints.length - 1, hover);
+  const anchor = activeSelection?.anchor ?? null;
+  const point = effectiveHover === null ? undefined : activePoints[effectiveHover];
+  const lo = anchor !== null && effectiveHover !== null ? Math.min(anchor, effectiveHover) : -1;
+  const hi = anchor !== null && effectiveHover !== null ? Math.max(anchor, effectiveHover) : -1;
   const emptyText = empty ?? (unit === "Changes" ? "No record changes" : "No queries recorded");
-  const indexAt = (e: React.PointerEvent<HTMLDivElement>) => {
+  const indexAt = (e: React.PointerEvent<HTMLDivElement>, length = activePoints.length) => {
     const box = e.currentTarget.getBoundingClientRect();
-    return Math.min(points.length - 1, Math.max(0, Math.floor(((e.clientX - box.left) * points.length) / box.width)));
+    return Math.min(length - 1, Math.max(0, Math.floor(((e.clientX - box.left) * length) / box.width)));
   };
   function cancel() {
-    setAnchor(null);
+    setSelection(null);
     setHover(null);
   }
-  function select(a: number, b: number) {
+  function selectRange(pts: readonly ChartPoint[], range: TimeSpan | undefined, a: number, b: number) {
     if (!zoom) return;
-    const { range } = zoom;
-    const start = points[Math.min(a, b)]?.time;
-    const end = points[Math.max(a, b)]?.end;
-    if (start == null || end == null) return;
-    // Keep the smallest selection centred on the chosen bars and inside the current window.
-    const duration = Math.max(SHORTEST_RANGE_MS, end - start);
-    const from = Math.max(range.from, Math.min(range.to - duration, (start + end - duration) / 2));
-    if (duration < range.to - range.from) zoom.select({ from, to: from + duration });
+    const span = resolveZoomSpan(pts, range, zoom.range, a, b);
+    if (span) zoom.select(span);
     cancel();
   }
   function handleKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
-    const i = hover ?? 0;
-    const next = nextChartIndex(e.key, i, points.length);
+    const i = effectiveHover ?? 0;
     if (selectable && (e.key === "Enter" || e.key === " ")) {
-      select(anchor ?? i, i);
+      selectRange(activePoints, activeRange, anchor ?? i, i);
     } else if (e.key === "Escape") {
       cancel();
-    } else if (next !== null) {
-      setAnchor(selectable && e.shiftKey ? (anchor ?? i) : null);
+    } else if (e.shiftKey && zoom) {
+      // Snapshot the starting points and range so Follow ticks cannot drop an in-progress keyboard selection.
+      const basePoints = activeSelection?.kind === "key" ? activeSelection.points : points;
+      const baseIndex = Math.min(basePoints.length - 1, i);
+      const next = nextChartIndex(e.key, baseIndex, basePoints.length);
+      if (next === null) return;
+      if (activeSelection?.kind !== "key") {
+        setSelection({ kind: "key", anchor: baseIndex, range: zoom.range, points });
+      }
       setHover(next);
     } else {
-      return;
+      const keyIndex = Math.min(points.length - 1, i);
+      const next = nextChartIndex(e.key, keyIndex, points.length);
+      if (next === null) return;
+      setSelection(null);
+      setHover(next);
     }
     e.preventDefault();
     e.stopPropagation();
   }
+  const valueText =
+    (selectable && lo >= 0 && hi > lo
+      ? describeSelection(activePoints, activeRange, zoom.range, lo, hi)
+      : undefined) ?? describeChartPoint(point ?? first, unit);
   return (
     <div
       className={"bars " + className}
       role="slider"
       aria-label={summary}
       aria-valuemin={1}
-      aria-valuemax={points.length}
-      aria-valuenow={(hover ?? 0) + 1}
-      aria-valuetext={describeChartPoint(point ?? first, unit)}
+      aria-valuemax={activePoints.length}
+      aria-valuenow={(effectiveHover ?? 0) + 1}
+      aria-valuetext={valueText}
       tabIndex={0}
       data-zoom={selectable || undefined}
       onFocus={() => setHover((index) => index ?? 0)}
@@ -249,29 +327,37 @@ export function ChartBars({
       }}
       onPointerDown={(e) => {
         if (e.button !== 0 || !e.isPrimary) return;
+        const idx = indexAt(e, points.length);
         if (e.pointerType === "touch") {
           touchStart.current = e.clientX;
           e.currentTarget.focus({ preventScroll: true });
         }
-        setHover(indexAt(e));
-        if (selectable) {
+        setHover(idx);
+        if (zoom) {
           e.currentTarget.setPointerCapture(e.pointerId);
-          setAnchor(indexAt(e));
+          // Snapshot the pointer-down points and range so Follow ticks cannot shift an in-progress drag.
+          setSelection({ kind: "drag", anchor: idx, range: zoom.range, points });
+        } else {
+          setSelection(null);
         }
       }}
       onPointerCancel={cancel}
+      onLostPointerCapture={() => setSelection((cur) => (cur?.kind === "drag" ? null : cur))}
       onPointerUp={(e) => {
-        if (anchor === null || !e.isPrimary) return;
+        if (activeSelection?.kind !== "drag" || !e.isPrimary) return;
+        const idx = indexAt(e, activeSelection.points.length);
         if (e.pointerType === "touch" && Math.abs(e.clientX - touchStart.current) < 8) {
-          setAnchor(null);
-          setHover(indexAt(e));
-        } else select(anchor, indexAt(e));
+          setSelection(null);
+          setHover(idx);
+        } else {
+          selectRange(activeSelection.points, activeSelection.range, activeSelection.anchor, idx);
+        }
       }}
       onBlur={cancel}
       onKeyDown={handleKeyDown}
     >
-      {points.map((p, i) => {
-        const marked = i === hover || (lo >= 0 && i >= lo && i <= hi);
+      {activePoints.map((p, i) => {
+        const marked = i === effectiveHover || (lo >= 0 && i >= lo && i <= hi);
         return (
           <div key={`${p.time}-${p.end ?? ""}`} className={"bucket" + (isMissingPoint(p) ? " missing" : "") + (marked ? " marked" : "")}>
             <BarStack peak={max} values={p.parts} />
@@ -286,10 +372,21 @@ export function ChartBars({
           aria-hidden="true"
         />
       )}
-      {!point && points.every((p) => !isMissingPoint(p) && (p.total === 0 || p.total === null)) && (
+      {!point && activePoints.every((p) => !isMissingPoint(p) && (p.total === 0 || p.total === null)) && (
         <small className="chart-empty">{emptyText}</small>
       )}
-      {point && hover !== null && <ChartTooltip points={points} point={point} hover={hover} lo={lo} hi={hi} unit={unit} />}
+      {point && effectiveHover !== null && (
+        <ChartTooltip
+          points={activePoints}
+          point={point}
+          hover={effectiveHover}
+          lo={lo}
+          hi={hi}
+          range={activeRange}
+          currentBounds={zoom?.range}
+          unit={unit}
+        />
+      )}
     </div>
   );
 }

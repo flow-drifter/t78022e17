@@ -3,16 +3,22 @@
 import { useState } from "react";
 import "@testing-library/jest-dom/vitest";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import type { Chart } from "../src/api/types";
+import { buildEdgePerformance, chartIntervals } from "../src/features/status/metrics";
 import { Administration } from "./administration";
 import { BrowserIntegration } from "./browser";
+import { ChartBars, interval as formatInterval, type ChartPoint } from "./charts";
 import { hasDraft, useDiscardPrompt } from "./drafts";
-import { coreHosts, preset, session, type Go } from "./model";
+import { coreHosts, preset, session, type Data, type Go, type Session, type TimeSpan } from "./model";
+import { EdgePerformance } from "./performance";
 import { TimePicker } from "./period";
 import { ListSearch } from "./primitives";
 import { Backup, LanCA } from "./recovery";
+import { EdgePerformanceView } from "./resource-charts";
 import { revealSetting } from "./setting-search";
 import { SystemStatus } from "./status";
+import { QueueDepthHistory } from "./status-parts";
 
 const noopGo: Go = Object.assign(() => {}, {
   link: () => ({ href: "#", onClick: () => {} }),
@@ -20,6 +26,7 @@ const noopGo: Go = Object.assign(() => {}, {
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.restoreAllMocks();
   window.history.replaceState(null, "", "/");
 });
@@ -249,7 +256,7 @@ describe("BrowserIntegration, Backup, LanCA, and SystemStatus components", () =>
   it("renders SystemStatus summary sections for Core, query log loss, background jobs, and storage", () => {
     const demo = session();
     const data = demo.read();
-    render(<SystemStatus demo={demo} data={data} />);
+    render(<SystemStatus demo={demo} data={data} range={preset(24)} onRangeChange={() => {}} />);
     expect(screen.getAllByText("Picket Core").length).toBeGreaterThanOrEqual(2);
     expect(screen.getByRole("button", { name: "Picket Core" })).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByText("Background jobs")).toBeInTheDocument();
@@ -575,5 +582,384 @@ describe("ListSearch IME composition handling", () => {
     expect(input).not.toBe(composing);
     expect(input.value).toBe("");
     expect(committed).toEqual(["日本"]);
+  });
+});
+
+function makeChart(stepS: number, fromMs: number, toMs: number, series: Chart["series"]): Chart {
+  return {
+    step_s: stepS,
+    boundaries: [],
+    scopes: {},
+    stale_after_s: {},
+    range: {
+      from: new Date(fromMs).toISOString(),
+      to: new Date(toMs).toISOString(),
+      clipped: false,
+      complete: true,
+      retained_from: null,
+      step_s: stepS,
+    },
+    series,
+  };
+}
+
+describe("chart ranges, status windows, and queue labels", () => {
+  it("admits complete intervals only up to gateway lastSeen across cache, latency, CPU, and memory", () => {
+    const b0 = Date.parse("2026-12-19T08:30:00Z");
+    const b1 = Date.parse("2026-12-19T08:45:00Z");
+    const b2 = Date.parse("2026-12-19T09:00:00Z");
+    const b3 = Date.parse("2026-12-19T09:15:00Z");
+    const s0 = b0 / 1000;
+    const s1 = b1 / 1000;
+    const s2 = b2 / 1000;
+    const range: TimeSpan = { from: b0, to: b3 };
+    const edgeId = "e-cabin";
+    const perfChart = makeChart(900, b0, b3, [
+      { name: "cache_hits", labels: {}, edge: edgeId, points: [[s0, 80], [s1, 10], [s2, 95]] },
+      { name: "cache_misses", labels: {}, edge: edgeId, points: [[s0, 20], [s1, 90], [s2, 5]] },
+      { name: "latency_us.p50", labels: {}, edge: edgeId, points: [[s0, 2_000], [s1, 45_000], [s2, 3_000]] },
+      { name: "latency_us.p99", labels: {}, edge: edgeId, points: [[s0, 8_000], [s1, 90_000], [s2, 12_000]] },
+      { name: "host_cpu_busy_ratio", labels: {}, edge: edgeId, points: [[s0, 0.25], [s1, 0.6], [s2, 0.2]] },
+      { name: "host_cpu_count", labels: {}, edge: edgeId, points: [[s0, 4], [s1, 4], [s2, 4]] },
+      { name: "cpu_ms.edge", labels: {}, edge: edgeId, points: [[s0, 180_000], [s1, 900_000], [s2, 180_000]] },
+      { name: "cpu_ms.helper", labels: {}, edge: edgeId, points: [[s0, 36_000], [s1, 180_000], [s2, 36_000]] },
+      { name: "host_mem_size", labels: {}, edge: edgeId, points: [[s0, 2 * 2 ** 30], [s1, 2 * 2 ** 30], [s2, 2 * 2 ** 30]] },
+      { name: "mem_available", labels: {}, edge: edgeId, points: [[s0, 1 * 2 ** 30], [s1, 512 * 2 ** 20], [s2, 1 * 2 ** 30]] },
+      { name: "rss", labels: {}, edge: edgeId, points: [[s0, 100 * 2 ** 20], [s1, 300 * 2 ** 20], [s2, 100 * 2 ** 20]] },
+      { name: "cgroup_mem.helper_rss", labels: {}, edge: edgeId, points: [[s0, 20 * 2 ** 20], [s1, 60 * 2 ** 20], [s2, 20 * 2 ** 20]] },
+    ]);
+
+    const demoStub = {
+      performance: () => perfChart,
+    } as unknown as Session;
+    const sampleEdge = session().read().edges[0];
+    if (!sampleEdge) throw new Error("expected demo edge");
+    const baseEdge: Data["edges"][number] = {
+      ...sampleEdge,
+      id: edgeId,
+      name: "Cabin",
+      online: false,
+      lastSeen: Date.parse("2026-12-19T08:48:00Z"),
+    };
+
+    const { rerender } = render(<EdgePerformance edge={baseEdge} demo={demoStub} range={range} />);
+
+    // At lastSeen 08:48, only 08:30-08:45 is complete; 08:45-09:00 and 09:00-09:15 are missing gaps.
+    expect(screen.getByText("80%")).toBeInTheDocument();
+    expect(screen.getByText(/Last reading · 2 ms/)).toBeInTheDocument();
+    expect(screen.getByText("25%")).toBeInTheDocument();
+    expect(screen.getByText("1,024 MiB")).toBeInTheDocument();
+    for (const label of ["Gateway cache hit rate", "Gateway DNS latency · Median", "Router CPU", "Router Memory"]) {
+      const slider = screen.getByRole("slider", { name: label });
+      expect(slider.querySelectorAll(".bucket")).toHaveLength(3);
+      expect(slider.querySelectorAll(".bucket.missing")).toHaveLength(2);
+    }
+
+    // At exact end boundary 09:00, 08:45-09:00 is complete while 09:00-09:15 stays a gap.
+    rerender(<EdgePerformance edge={{ ...baseEdge, lastSeen: b2 }} demo={demoStub} range={range} />);
+    expect(screen.getByText("45%")).toBeInTheDocument();
+    expect(screen.getByText(/Last reading · 45 ms/)).toBeInTheDocument();
+    expect(screen.getByText("60%")).toBeInTheDocument();
+    expect(screen.getByText("1,536 MiB")).toBeInTheDocument();
+    for (const label of ["Gateway cache hit rate", "Gateway DNS latency · Median", "Router CPU", "Router Memory"]) {
+      const slider = screen.getByRole("slider", { name: label });
+      expect(slider.querySelectorAll(".bucket")).toHaveLength(3);
+      expect(slider.querySelectorAll(".bucket.missing")).toHaveLength(1);
+    }
+  });
+
+  it("announces the exact Shift+Arrow zoom range and preserves pointer drags across Follow updates", () => {
+    const stepMs = 15 * 60_000;
+    const base0 = Date.parse("2026-12-19T08:00:00Z");
+    const makePoints = (start: number): ChartPoint[] =>
+      Array.from({ length: 6 }, (_, i) => ({
+        time: start + i * stepMs,
+        end: start + (i + 1) * stepMs,
+        total: (i + 1) * 10,
+        parts: [["blue-fill", (i + 1) * 10, "Queries"]],
+      }));
+
+    const points1 = makePoints(base0);
+    const range1: TimeSpan = { from: base0, to: base0 + 6 * stepMs };
+    const select = vi.fn();
+
+    const { rerender } = render(
+      <ChartBars points={points1} summary="Queries over time" unit="Queries" zoom={{ range: range1, select }} />,
+    );
+    const slider = screen.getByRole("slider", { name: "Queries over time" });
+    fireEvent.focus(slider);
+    expect(slider.getAttribute("aria-valuetext")).toContain("Queries 10");
+    expect(slider.getAttribute("aria-valuetext")).not.toContain("Selected range");
+
+    // Shift+ArrowRight extends selection from bucket 0 to bucket 2 and announces the exact zoom range.
+    fireEvent.keyDown(slider, { key: "ArrowRight", shiftKey: true });
+    fireEvent.keyDown(slider, { key: "ArrowRight", shiftKey: true });
+    const expectedSpan = { from: points1[0]!.time, to: points1[2]!.end! };
+    const expectedLabel = formatInterval({ time: expectedSpan.from, end: expectedSpan.to });
+    expect(slider).toHaveAttribute("aria-valuetext", `Selected range ${expectedLabel}, press Enter to zoom`);
+
+    // Pressing Enter zooms that exact announced range.
+    fireEvent.keyDown(slider, { key: "Enter" });
+    expect(select).toHaveBeenCalledTimes(1);
+    expect(select).toHaveBeenLastCalledWith(expectedSpan);
+
+    // Extending and collapsing back to a single point restores the single-point accessible value.
+    fireEvent.focus(slider);
+    fireEvent.keyDown(slider, { key: "ArrowRight", shiftKey: true });
+    expect(slider.getAttribute("aria-valuetext")).toContain("press Enter to zoom");
+    fireEvent.keyDown(slider, { key: "ArrowLeft", shiftKey: true });
+    expect(slider.getAttribute("aria-valuetext")).toContain("Queries 10");
+    expect(slider.getAttribute("aria-valuetext")).not.toContain("Selected range");
+
+    // Selecting the entire range omits "press Enter to zoom" and Enter is a no-op.
+    fireEvent.keyDown(slider, { key: "Home" });
+    fireEvent.keyDown(slider, { key: "End", shiftKey: true });
+    expect(slider.getAttribute("aria-valuetext")).toMatch(/^Selected range /);
+    expect(slider.getAttribute("aria-valuetext")).not.toContain("press Enter to zoom");
+    fireEvent.keyDown(slider, { key: "Enter" });
+    expect(select).toHaveBeenCalledTimes(1);
+
+    // A keyboard Shift+Arrow selection survives Follow ticks, stays clamped inside the current parent
+    // window, and zooms the exact announced range on Enter.
+    fireEvent.focus(slider);
+    fireEvent.keyDown(slider, { key: "ArrowRight", shiftKey: true });
+    fireEvent.keyDown(slider, { key: "ArrowRight", shiftKey: true });
+    const followShiftMs = 3_000;
+    const pointsFollow = makePoints(base0 + followShiftMs);
+    const rangeFollow: TimeSpan = { from: base0 + followShiftMs, to: base0 + 6 * stepMs + followShiftMs };
+    rerender(<ChartBars points={pointsFollow} summary="Queries over time" unit="Queries" zoom={{ range: rangeFollow, select }} />);
+    const clampedSpan = { from: rangeFollow.from, to: points1[2]!.end! };
+    const clampedLabel = formatInterval({ time: clampedSpan.from, end: clampedSpan.to });
+    expect(slider).toHaveAttribute("aria-valuetext", `Selected range ${clampedLabel}, press Enter to zoom`);
+    fireEvent.keyDown(slider, { key: "Enter" });
+    expect(select).toHaveBeenCalledTimes(2);
+    expect(select).toHaveBeenLastCalledWith(clampedSpan);
+
+    // Pointer drag during Follow snapshots the pointer-down points and range.
+    const base1 = base0 + stepMs;
+    const points2 = makePoints(base1);
+    const range2: TimeSpan = { from: base1, to: base1 + 6 * stepMs };
+    vi.spyOn(slider, "getBoundingClientRect").mockReturnValue({
+      x: 0,
+      y: 0,
+      left: 0,
+      top: 0,
+      right: 600,
+      bottom: 100,
+      width: 600,
+      height: 100,
+      toJSON: () => ({}),
+    });
+    rerender(<ChartBars points={points1} summary="Queries over time" unit="Queries" zoom={{ range: range1, select }} />);
+    fireEvent.pointerDown(slider, { button: 0, isPrimary: true, pointerId: 1, pointerType: "mouse", clientX: 150 });
+    // Follow advances the chart mid-drag.
+    rerender(<ChartBars points={points2} summary="Queries over time" unit="Queries" zoom={{ range: range2, select }} />);
+    fireEvent.pointerMove(slider, { isPrimary: true, pointerId: 1, pointerType: "mouse", clientX: 350 });
+    fireEvent.pointerUp(slider, { isPrimary: true, pointerId: 1, pointerType: "mouse", clientX: 350 });
+    expect(select).toHaveBeenCalledTimes(3);
+    expect(select).toHaveBeenLastCalledWith({ from: points1[1]!.time, to: points1[3]!.end! });
+
+    // Losing pointer capture mid-drag releases the snapshot so live updates resume cleanly.
+    rerender(<ChartBars points={points1} summary="Queries over time" unit="Queries" zoom={{ range: range1, select }} />);
+    fireEvent.pointerDown(slider, { button: 0, isPrimary: true, pointerId: 1, pointerType: "mouse", clientX: 150 });
+    rerender(<ChartBars points={points2} summary="Queries over time" unit="Queries" zoom={{ range: range2, select }} />);
+    expect(slider.getAttribute("aria-valuetext")).toContain(formatInterval(points1[1]!));
+    fireEvent.lostPointerCapture(slider, { pointerId: 1 });
+    expect(slider.getAttribute("aria-valuetext")).toContain(formatInterval(points2[1]!));
+    fireEvent.pointerUp(slider, { isPrimary: true, pointerId: 1, pointerType: "mouse", clientX: 350 });
+    expect(select).toHaveBeenCalledTimes(3);
+  });
+
+  it("preserves zero hits and zero misses explanation and distinguishes it from missing cache samples", () => {
+    const b0 = Date.parse("2026-12-19T08:00:00Z");
+    const b1 = Date.parse("2026-12-19T08:15:00Z");
+    const b2 = Date.parse("2026-12-19T08:30:00Z");
+    const b3 = Date.parse("2026-12-19T08:45:00Z");
+    const range: TimeSpan = { from: b0, to: b3 };
+    const edgeId = "e-home";
+    const chart = makeChart(900, b0, b3, [
+      { name: "cache_hits", labels: {}, edge: edgeId, points: [[b0 / 1000, 75], [b1 / 1000, 0], [b2 / 1000, null]] },
+      { name: "cache_misses", labels: {}, edge: edgeId, points: [[b0 / 1000, 25], [b1 / 1000, 0], [b2 / 1000, null]] },
+    ]);
+    const intervals = chartIntervals(chart, range, { completedOnly: true, now: b3 });
+    const perf = buildEdgePerformance(chart, edgeId, intervals);
+
+    const { rerender } = render(
+      <EdgePerformanceView perf={perf} stepS={900} range={range} online hasReported tail={false} onTailChange={() => {}} />,
+    );
+    const slider = screen.getByRole("slider", { name: "Gateway cache hit rate" });
+    const buckets = slider.querySelectorAll(".bucket");
+    expect(buckets).toHaveLength(3);
+    expect(buckets[0]).not.toHaveClass("missing");
+    expect(buckets[1]).not.toHaveClass("missing");
+    expect(buckets[2]).toHaveClass("missing");
+
+    // Bucket 1 (0 hits, 0 misses) explains zero lookups rather than missing data.
+    fireEvent.focus(slider);
+    fireEvent.keyDown(slider, { key: "ArrowRight" });
+    expect(slider.getAttribute("aria-valuetext")).toContain("No cache lookups · 0 hits · 0 misses");
+    expect(slider.getAttribute("aria-valuetext")).not.toContain("Data unavailable");
+    const tip = slider.querySelector(".chart-tip");
+    expect(tip).toHaveTextContent("No cache lookups · 0 hits · 0 misses");
+    expect(tip).not.toHaveTextContent("Data unavailable");
+
+    // Bucket 2 (missing sample) reports Data unavailable.
+    fireEvent.keyDown(slider, { key: "ArrowRight" });
+    expect(slider.getAttribute("aria-valuetext")).toContain("Data unavailable");
+    expect(slider.querySelector(".chart-tip")).toHaveTextContent("Data unavailable");
+
+    // All-zero-lookup range shows "No cache lookups" empty overlay vs 0% hits showing "No cache hits".
+    fireEvent.blur(slider);
+    const zeroLookupsChart = makeChart(900, b0, b2, [
+      { name: "cache_hits", labels: {}, edge: edgeId, points: [[b0 / 1000, 0], [b1 / 1000, 0]] },
+      { name: "cache_misses", labels: {}, edge: edgeId, points: [[b0 / 1000, 0], [b1 / 1000, 0]] },
+    ]);
+    const zeroIntervals = chartIntervals(zeroLookupsChart, { from: b0, to: b2 }, { completedOnly: true, now: b2 });
+    rerender(
+      <EdgePerformanceView
+        perf={buildEdgePerformance(zeroLookupsChart, edgeId, zeroIntervals)}
+        stepS={900}
+        range={{ from: b0, to: b2 }}
+        online
+        hasReported
+        tail={false}
+        onTailChange={() => {}}
+      />,
+    );
+    expect(screen.getByText("No cache lookups")).toBeInTheDocument();
+
+    const zeroHitsChart = makeChart(900, b0, b2, [
+      { name: "cache_hits", labels: {}, edge: edgeId, points: [[b0 / 1000, 0], [b1 / 1000, 0]] },
+      { name: "cache_misses", labels: {}, edge: edgeId, points: [[b0 / 1000, 10], [b1 / 1000, 5]] },
+    ]);
+    rerender(
+      <EdgePerformanceView
+        perf={buildEdgePerformance(zeroHitsChart, edgeId, zeroIntervals)}
+        stepS={900}
+        range={{ from: b0, to: b2 }}
+        online
+        hasReported
+        tail={false}
+        onTailChange={() => {}}
+      />,
+    );
+    expect(screen.getByText("No cache hits")).toBeInTheDocument();
+  });
+
+  it("uses consistent active-job labels across Background jobs summary, chart, tooltip, filters, and empty state", () => {
+    const demo = session();
+    const data = demo.read();
+    const b0 = Date.parse("2026-12-19T08:00:00Z");
+    const b1 = Date.parse("2026-12-19T08:15:00Z");
+    const b2 = Date.parse("2026-12-19T08:30:00Z");
+    const range: TimeSpan = { from: b0, to: b2 };
+
+    // SystemStatus summary uses active jobs (waiting + running) across both lanes.
+    render(<SystemStatus demo={demo} data={data} range={range} onRangeChange={() => {}} />);
+    const bgSummary = screen.getByText("Background jobs").closest("summary");
+    expect(bgSummary).not.toBeNull();
+    expect(within(bgSummary as HTMLElement).getByText(/3 active/)).toBeInTheDocument();
+    expect(bgSummary).not.toHaveTextContent(/waiting/i);
+    cleanup();
+
+    // QueueDepthHistory heading, filters, tooltip, and single-lane isolation match active jobs.
+    const queueChart = makeChart(900, b0, b2, [
+      { name: "queue_depth", labels: { queue: "light" }, edge: null, points: [[b0 / 1000, 4], [b1 / 1000, 1]] },
+      { name: "queue_depth", labels: { queue: "heavy" }, edge: null, points: [[b0 / 1000, 2], [b1 / 1000, 3]] },
+    ]);
+    const intervals = chartIntervals(queueChart, range, { completedOnly: true, now: b2 });
+    const { rerender } = render(<QueueDepthHistory chart={queueChart} intervals={intervals} range={range} />);
+    expect(screen.getByText("Highest sampled · 6 active")).toBeInTheDocument();
+
+    const lightBtn = screen.getByRole("button", { name: "Light lane" });
+    const heavyBtn = screen.getByRole("button", { name: "Heavy lane" });
+    const slider = screen.getByRole("slider", { name: /Core active jobs/ });
+    fireEvent.focus(slider);
+    expect(slider.getAttribute("aria-valuetext")).toContain("Active jobs 6, Light lane 4, Heavy lane 2");
+    expect(slider.querySelector(".chart-tip")).toHaveTextContent("Active jobs6Light lane4Heavy lane2");
+
+    fireEvent.click(heavyBtn);
+    expect(screen.getByText("Highest sampled · 3 active")).toBeInTheDocument();
+    fireEvent.click(heavyBtn);
+    fireEvent.click(lightBtn);
+    expect(screen.getByText("Highest sampled · 4 active")).toBeInTheDocument();
+
+    // Empty state uses "No active jobs".
+    const zeroChart = makeChart(900, b0, b2, [
+      { name: "queue_depth", labels: { queue: "light" }, edge: null, points: [[b0 / 1000, 0], [b1 / 1000, 0]] },
+      { name: "queue_depth", labels: { queue: "heavy" }, edge: null, points: [[b0 / 1000, 0], [b1 / 1000, 0]] },
+    ]);
+    rerender(<QueueDepthHistory chart={zeroChart} intervals={intervals} range={range} />);
+    fireEvent.blur(screen.getByRole("slider", { name: /Core active jobs/ }));
+    expect(screen.getByText("No active jobs")).toBeInTheDocument();
+  });
+
+  it("refreshes relative SystemStatus windows across a 15-minute boundary without false stale warnings and preserves real gaps", () => {
+    vi.useFakeTimers();
+    const beforeBoundary = Date.parse("2026-12-19T08:59:50Z");
+    const afterBoundary = Date.parse("2026-12-19T09:00:00Z");
+    vi.setSystemTime(beforeBoundary);
+
+    const demo = session();
+    const data = demo.read();
+    const observedRanges: (TimeSpan | undefined)[] = [];
+    const baseSystemStatus = demo.systemStatus.bind(demo);
+    vi.spyOn(demo, "systemStatus").mockImplementation((r) => {
+      observedRanges.push(r);
+      return baseSystemStatus(r);
+    });
+
+    function StatusHarness({ initial }: Readonly<{ initial: TimeSpan }>) {
+      const [range, setRange] = useState<TimeSpan>(initial);
+      return <SystemStatus demo={demo} data={data} range={range} onRangeChange={setRange} />;
+    }
+
+    const { rerender } = render(<StatusHarness initial={preset(24, beforeBoundary)} />);
+    expect(observedRanges.at(-1)?.to).toBe(beforeBoundary);
+    const deliverySummary = () => screen.getByText("Query log delivery").closest("summary") as HTMLElement;
+    expect(deliverySummary()).toHaveTextContent(/in 24h/);
+    expect(deliverySummary()).not.toHaveTextContent("Stale data");
+    const cpuSlider = () => screen.getByRole("slider", { name: "Host CPU" });
+    const lastBucketEnd = () => {
+      const s = cpuSlider();
+      fireEvent.focus(s);
+      fireEvent.keyDown(s, { key: "End" });
+      return s.getAttribute("aria-valuetext") ?? "";
+    };
+    expect(lastBucketEnd()).toContain("08:30 – 08:45");
+
+    // Crossing 09:00:00Z refreshes the relative Last 24 hours window and admits the newly completed interval.
+    act(() => {
+      vi.advanceTimersByTime(10_000);
+    });
+    expect(observedRanges.at(-1)?.to).toBe(afterBoundary);
+    expect(lastBucketEnd()).toContain("08:45 – 09:00");
+    expect(deliverySummary()).toHaveTextContent(/in 24h/);
+    expect(deliverySummary()).not.toHaveTextContent("Stale data");
+
+    // A custom range (no `hours`) stays stationary across a step boundary.
+    const customRange: TimeSpan = { from: beforeBoundary - 2 * 3600_000, to: beforeBoundary };
+    const countBeforeCustom = observedRanges.length;
+    rerender(<SystemStatus demo={demo} data={data} range={customRange} onRangeChange={() => {}} />);
+    expect(observedRanges).toHaveLength(countBeforeCustom + 1);
+    act(() => {
+      vi.advanceTimersByTime(15 * 60_000);
+    });
+    expect(observedRanges).toHaveLength(countBeforeCustom + 1);
+
+    // A genuine delivery gap before the request cutoff still surfaces "Stale data".
+    const b0 = Date.parse("2026-12-19T08:30:00Z");
+    const b1 = Date.parse("2026-12-19T08:45:00Z");
+    const b2 = Date.parse("2026-12-19T09:00:00Z");
+    const gapRange: TimeSpan = { from: b0, to: b2 };
+    const baseStatus = baseSystemStatus(gapRange);
+    vi.spyOn(demo, "systemStatus").mockReturnValue({
+      ...baseStatus,
+      chart: makeChart(900, b0, b2, [
+        { name: "log_dropped", labels: { reason: "queue_full" }, edge: null, points: [[b0 / 1000, 0], [b1 / 1000, null]] },
+      ]),
+    });
+    rerender(<SystemStatus demo={demo} data={data} range={gapRange} onRangeChange={() => {}} />);
+    expect(deliverySummary()).toHaveTextContent("Stale data");
   });
 });

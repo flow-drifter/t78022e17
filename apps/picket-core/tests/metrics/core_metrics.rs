@@ -396,3 +396,83 @@ async fn scan_reports_unavailability_and_recovers_at_the_next_sample() {
         assert!(report["sampled_at"].as_str().unwrap() > last_success);
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lane_queue_depth_gauges_count_active_jobs_consistently_across_both_lanes() {
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    common::wait::poll("heavy lane idle before test", || async {
+        c.state.scheduler.heavy.idle()
+    })
+    .await;
+
+    let heavy_started = Arc::new(Notify::new());
+    let heavy_release = Arc::new(Notify::new());
+    let hs = heavy_started.clone();
+    let hr = heavy_release.clone();
+    c.state.scheduler.heavy.submit_fn(
+        "test_heavy",
+        "running",
+        picket_core::scheduler::Priority::P0,
+        move || async move {
+            hs.notify_one();
+            hr.notified().await;
+            Ok(())
+        },
+    );
+    heavy_started.notified().await;
+    // Queue a second heavy job behind the running one: 1 running + 1 waiting = 2 active.
+    c.state.scheduler.heavy.submit_fn(
+        "test_heavy",
+        "queued",
+        picket_core::scheduler::Priority::P1,
+        || async { Ok(()) },
+    );
+
+    let light_started = Arc::new(Notify::new());
+    let light_release = Arc::new(Notify::new());
+    let ls = light_started.clone();
+    let lr = light_release.clone();
+    let light_handle = c
+        .state
+        .scheduler
+        .light
+        .spawn(Some("test_light"), async move {
+            ls.notify_one();
+            lr.notified().await;
+        })
+        .expect("light slot available");
+    light_started.notified().await;
+
+    let depths = std::collections::HashMap::from(picket_core::queues::registry::lane_depths(&c.state));
+    assert!(
+        depths["heavy"] >= 2,
+        "heavy lane gauge should count both running and queued jobs: {depths:?}"
+    );
+    assert!(
+        depths["light"] >= 1,
+        "light lane gauge should count running jobs: {depths:?}"
+    );
+
+    let gauges = picket_core::queues::registry::gauges(&c.state).await;
+    let gauge_of = |name: &str| {
+        gauges
+            .iter()
+            .find(|(series, labels, _)| {
+                series == "queue_depth" && labels.get("queue").map(String::as_str) == Some(name)
+            })
+            .map(|(_, _, v)| *v)
+    };
+    assert!(gauge_of("heavy").unwrap_or(0.0) >= 2.0, "{gauges:?}");
+    assert!(gauge_of("light").unwrap_or(0.0) >= 1.0, "{gauges:?}");
+
+    light_release.notify_one();
+    light_handle.await.unwrap();
+    heavy_release.notify_one();
+    common::wait::poll("heavy lane idle after test", || async {
+        c.state.scheduler.heavy.idle()
+    })
+    .await;
+}

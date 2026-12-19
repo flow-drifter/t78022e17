@@ -257,7 +257,13 @@ export function chartIntervals(
 
   if (!opts.completedOnly) return all;
   const lowerBound = parseOptIso(chart.range?.from) ?? fallbackRange?.from;
-  const upperBound = opts.now ?? parseOptIso(chart.range?.to) ?? end;
+  const responseTo = parseOptIso(chart.range?.to);
+  let upperBound: number;
+  if (opts.now !== undefined && responseTo !== undefined) {
+    upperBound = Math.min(opts.now, responseTo);
+  } else {
+    upperBound = opts.now ?? responseTo ?? end;
+  }
   return all.filter(
     (interval) =>
       (lowerBound === undefined || interval.time >= lowerBound) && interval.end <= upperBound,
@@ -488,20 +494,41 @@ export function buildEdgePerformance(
   chart: Pick<Chart, "step_s" | "series" | "boundaries"> & { range?: Partial<Chart["range"]> },
   edgeId: string,
   intervals: readonly StepInterval[],
-  opts: { tail?: boolean } = {},
+  opts: { tail?: boolean; lastSeenMs?: number | null } = {},
 ): EdgePerformanceSummary {
   const edgeLines = chart.series.filter((s) => s.edge === edgeId);
   const lines = indexSeries(edgeLines, () => true);
   const latencySeries = opts.tail ? "latency_us.p99" : "latency_us.p50";
+  const lastSeenCutoff =
+    opts.lastSeenMs !== null && opts.lastSeenMs !== undefined && Number.isFinite(opts.lastSeenMs)
+      ? opts.lastSeenMs
+      : null;
 
   const points: EdgeDnsPoint[] = intervals.map(({ time, end }) => {
+    // Only admit intervals completed by the gateway's last report; partial trailing buckets stay gaps.
+    if (lastSeenCutoff !== null && end > lastSeenCutoff) {
+      return {
+        time,
+        end,
+        hits: null,
+        misses: null,
+        hitRate: null,
+        noLookups: false,
+        latencyMs: null,
+        cpu: { total: null, parts: [] },
+        memory: { total: null, parts: [] },
+      };
+    }
+
     const value = (name: string) => lines.get(name)?.get(time / 1000) ?? null;
 
-    const hits = value("cache_hits");
-    const misses = value("cache_misses");
-    const hasCache = hits !== null && misses !== null && hits >= 0 && misses >= 0;
-    const lookupSum = hasCache ? hits + misses : 0;
-    const hitRate = hasCache && lookupSum > 0 ? Math.round((1000 * hits) / lookupSum) / 10 : null;
+    const rawHits = value("cache_hits");
+    const rawMisses = value("cache_misses");
+    const hasCache = rawHits !== null && rawMisses !== null && rawHits >= 0 && rawMisses >= 0;
+    const hits = hasCache ? rawHits : null;
+    const misses = hasCache ? rawMisses : null;
+    const lookupSum = hasCache ? rawHits + rawMisses : 0;
+    const hitRate = hasCache && lookupSum > 0 ? Math.round((1000 * rawHits) / lookupSum) / 10 : null;
     const noLookups = hasCache && lookupSum === 0;
 
     const latencyUs = value(latencySeries);
@@ -550,11 +577,14 @@ export function buildEdgePerformance(
     if (p.latencyMs !== null) lastLatency = { time: p.time, ms: p.latencyMs };
   }
 
+  const admittedIntervals =
+    lastSeenCutoff !== null ? intervals.filter((iv) => iv.end <= lastSeenCutoff) : intervals;
+
   const containerMemLimitBytes =
-    latestInIntervals(edgeLines, "cgroup_mem_limit", intervals, edgeId) ??
+    latestInIntervals(edgeLines, "cgroup_mem_limit", admittedIntervals, edgeId) ??
     boundaryLimitBytes(chart, "rss", edgeId);
   const hostMemTotalBytes =
-    latestInIntervals(edgeLines, "host_mem_size", intervals, edgeId) ??
+    latestInIntervals(edgeLines, "host_mem_size", admittedIntervals, edgeId) ??
     boundaryLimitBytes(chart, "mem_available", edgeId);
 
   return {
@@ -565,10 +595,10 @@ export function buildEdgePerformance(
     hasCacheReadings,
     lastLatency,
     hostMemTotalBytes,
-    hostMemAvailableBytes: latestInIntervals(edgeLines, "mem_available", intervals, edgeId),
+    hostMemAvailableBytes: latestInIntervals(edgeLines, "mem_available", admittedIntervals, edgeId),
     containerMemLimitBytes,
-    edgeRssBytes: latestInIntervals(edgeLines, "rss", intervals, edgeId),
-    helperRssBytes: latestInIntervals(edgeLines, "cgroup_mem.helper_rss", intervals, edgeId),
+    edgeRssBytes: latestInIntervals(edgeLines, "rss", admittedIntervals, edgeId),
+    helperRssBytes: latestInIntervals(edgeLines, "cgroup_mem.helper_rss", admittedIntervals, edgeId),
   };
 }
 

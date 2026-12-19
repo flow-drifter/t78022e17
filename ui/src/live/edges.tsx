@@ -1688,7 +1688,8 @@ function LiveEdgeInspector({
   const policies = policiesQuery.data ?? [];
   const conn = connectionWords(status?.online ?? edge?.status?.online, status?.last_seen ?? edge?.status?.last_seen);
   const online = status?.online ?? edge?.status?.online ?? false;
-  const hasReported = Boolean(status?.last_seen ?? edge?.status?.last_seen ?? online);
+  const lastSeen = status?.last_seen ?? edge?.status?.last_seen ?? null;
+  const hasReported = Boolean(lastSeen ?? online);
   const displayName = escapeControl(edge?.name || status?.name || edgeId);
 
   const overview = (
@@ -1795,6 +1796,7 @@ function LiveEdgeInspector({
                 <LiveEdgePerformance
                   edgeId={edgeId}
                   online={online}
+                  lastSeen={lastSeen}
                   hasReported={hasReported}
                   range={range}
                   onRangeChange={onRangeChange}
