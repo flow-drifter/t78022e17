@@ -202,6 +202,7 @@ export type NetworkPolicyBody = S["NetworkPolicyBody"];
 export type WriteView = S["WriteView"];
 export type WriteOp = S["WriteOp"];
 export type WriteBody = S["WriteBody"];
+export type ProfileMember = S["ProfileMember"];
 export type ProfileUsage = S["ProfileUsage"];
 export type DeviceProtection = S["Protection"];
 export type ApproveEdge = S["ApproveEdge"];

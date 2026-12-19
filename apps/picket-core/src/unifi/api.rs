@@ -1498,6 +1498,8 @@ pub struct ProfileMember {
     pub kind: GroupKind,
     pub role: wire::ObjectRole,
     pub mac: String,
+    /// Controller object ID of the client or device, when present in the snapshot.
+    pub id: Option<String>,
     pub name: Option<String>,
 }
 
@@ -1548,12 +1550,18 @@ fn usage_of(
     for (edge, snap) in &inputs.snapshots {
         let inv = &snap.inventory;
         let clients: HashMap<&str, _> = inv.clients.iter().map(|c| (c.mac.as_str(), c)).collect();
-        let name_of = |kind, mac: &str| match kind {
-            GroupKind::ClientGroup => {
-                let c = clients.get(mac)?;
-                c.name.clone().or_else(|| c.hostname.clone())
-            }
-            GroupKind::DeviceTag => inv.devices.iter().find(|d| d.mac == mac).map(|d| d.name.clone()),
+        let member_info = |kind, mac: &str| match kind {
+            GroupKind::ClientGroup => clients.get(mac).map(|c| {
+                (
+                    c.id.clone().filter(|id| !id.is_empty()),
+                    c.name.clone().or_else(|| c.hostname.clone()),
+                )
+            }),
+            GroupKind::DeviceTag => inv
+                .devices
+                .iter()
+                .find(|d| d.mac == mac)
+                .map(|d| (d.id.clone().filter(|id| !id.is_empty()), Some(d.name.clone()))),
         };
         for (kind, list) in super::objects::lists(inv) {
             let supported = caps.get(edge).is_none_or(|c| match kind {
@@ -1578,12 +1586,16 @@ fn usage_of(
                     },
                 });
                 let macs: BTreeSet<&String> = named.iter().flat_map(|g| &g.members).collect();
-                members.extend(macs.into_iter().map(|mac| ProfileMember {
-                    edge: edge.clone(),
-                    kind,
-                    role,
-                    mac: mac.clone(),
-                    name: name_of(kind, mac),
+                members.extend(macs.into_iter().map(|mac| {
+                    let (id, name) = member_info(kind, mac).unwrap_or((None, None));
+                    ProfileMember {
+                        edge: edge.clone(),
+                        kind,
+                        role,
+                        mac: mac.clone(),
+                        id,
+                        name,
+                    }
                 }));
             }
         }

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { ArrowUpRight, MonitorSmartphone, Network, Router, ShieldCheck, X } from "lucide-react";
 import { useOpenAlerts } from "@/api/queries/alerts";
 import { useEdges } from "@/api/queries/edges";
@@ -55,8 +55,15 @@ import { encodeNetworkKey } from "./networks";
 import { LivePermanentRule } from "./permanent-rule";
 import { useLiveSession } from "./provider";
 import { shouldSelectLiveRow } from "./helpers";
+import { ReadErrorNote } from "./read-note";
 import { describeGrantState } from "./temporary-allow";
 import { ClippedRangeNote, RangeErrorNote } from "./time-range";
+import {
+  decodeClientKey,
+  encodeClientKey,
+  unifiClientKey,
+  unifiClientRowId,
+} from "./unifi-identity";
 import {
   UnifiProfileAssignmentSection,
   UnifiRenameSection,
@@ -78,26 +85,16 @@ export interface CombinedClientRow {
   seen?: SeenDevice;
 }
 
-export function encodeClientKey(edge: string, key: string): string {
-  return `${edge}|${key}`;
-}
-
-export function decodeClientKey(raw: string): { edge: string; key: string } | null {
-  const sep = raw.indexOf("|");
-  if (sep <= 0 || sep === raw.length - 1) return null;
-  return { edge: raw.slice(0, sep), key: raw.slice(sep + 1) };
-}
-
 function combineClients(clients: UnifiClientView[], seen: SeenDevice[]): CombinedClientRow[] {
   const byEdgeMac = new Map<string, CombinedClientRow>();
   const rows: CombinedClientRow[] = [];
 
   for (const c of clients) {
-    const mac = (c.mac ?? "").toLowerCase();
+    const mac = (c.mac ?? "").trim().toLowerCase();
     const ips = c.ips ?? [];
-    const clientKey = c.id || mac || ips[0] || "";
+    const clientKey = unifiClientKey(c);
     const row: CombinedClientRow = {
-      rowId: encodeClientKey(c.edge, clientKey),
+      rowId: unifiClientRowId(c),
       edge: c.edge,
       key: clientKey,
       name: c.name || c.hostname || ips[0] || mac || clientKey,
@@ -172,13 +169,31 @@ function matchesDeviceGrant(row: CombinedClientRow, grant: AllowGrant): boolean 
   return row.ips.includes(grant.source_addr);
 }
 
+function formatClientRowAllows(
+  isPending: boolean,
+  hasError: boolean,
+  hasData: boolean,
+  activeAllows: number,
+): ReactNode {
+  if (isPending && !hasData) return "…";
+  if (hasError && !hasData) return "Unknown";
+  if (hasError && hasData) {
+    return activeAllows > 0 ? (
+      <State tone="amber">{fmt(activeAllows)} active (stale)</State>
+    ) : (
+      "None (stale)"
+    );
+  }
+  return activeAllows > 0 ? <State tone="amber">{fmt(activeAllows)} active</State> : "—";
+}
+
 function ClientsTableRow({
   row,
   selected,
   edgeName,
   netName,
   profiles,
-  activeAllows,
+  allowsCell,
   rowLink,
   selectRow,
 }: Readonly<{
@@ -187,7 +202,7 @@ function ClientsTableRow({
   edgeName: string;
   netName: string;
   profiles: ProfileDef[];
-  activeAllows: number;
+  allowsCell: ReactNode;
   rowLink: (id: string) => LinkProps;
   selectRow: (id: string) => void;
 }>) {
@@ -208,7 +223,7 @@ function ClientsTableRow({
       <td>{escapeControl(netName)}</td>
       <td>{effectiveSummary(row.client, profiles)}</td>
       <td>{row.seen ? `${fmt(row.seen.queries)} (${fmt(row.seen.blocked)} blocked)` : "—"}</td>
-      <td>{activeAllows > 0 ? <State tone="amber">{fmt(activeAllows)} active</State> : "—"}</td>
+      <td>{allowsCell}</td>
     </tr>
   );
 }
@@ -322,6 +337,21 @@ export function LiveClientsPage({
           />
         </div>
       )}
+      {Boolean(allowsQuery.error) && (
+        <div className="log-gap" role="alert">
+          <ReadErrorNote
+            title={
+              allowsQuery.data !== undefined
+                ? "Could not refresh temporary allows"
+                : "Could not load temporary allows"
+            }
+            prefix={allowsQuery.data !== undefined ? "Showing last loaded temporary allows. " : undefined}
+            error={allowsQuery.error}
+            retrying={allowsQuery.isFetching}
+            onRetry={() => void allowsQuery.refetch()}
+          />
+        </div>
+      )}
       <ClippedRangeNote range={firstPage?.range} />
       {firstPage && !firstPage.complete && (
         <div className="log-gap">
@@ -357,7 +387,12 @@ export function LiveClientsPage({
                   edgeName={edgeNames.get(r.edge) || r.edge}
                   netName={netName}
                   profiles={profiles}
-                  activeAllows={activeAllows}
+                  allowsCell={formatClientRowAllows(
+                    allowsQuery.isPending,
+                    Boolean(allowsQuery.error),
+                    allowsQuery.data !== undefined,
+                    activeAllows,
+                  )}
                   rowLink={rowLink}
                   selectRow={selectRow}
                 />
@@ -412,19 +447,31 @@ function ActiveTempAllowActions({
   );
 }
 
+interface AccessReadState {
+  isPending: boolean;
+  isFetching: boolean;
+  hasData: boolean;
+  error: unknown;
+  onRetry: () => void;
+}
+
 function ClientAllowsSection({
   allows,
   grants,
   asOfMs,
   edgeOffline,
+  allowsState,
+  grantsState,
   go,
-}: {
+}: Readonly<{
   allows: TempAllowView[];
   grants: AllowGrant[];
   asOfMs: number;
   edgeOffline: boolean;
+  allowsState: AccessReadState;
+  grantsState: AccessReadState;
   go: Go;
-}) {
+}>) {
   const { notify } = useLiveSession();
   const openAlerts = useOpenAlerts().data;
   const flagged = useMemo(() => flaggedDomainsOf(openAlerts), [openAlerts]);
@@ -453,6 +500,20 @@ function ClientAllowsSection({
       .catch((e: unknown) => setRevokeError(mapWriteError(e).message));
   }
 
+  const allowsLoading = allowsState.isPending && !allowsState.hasData;
+  const grantsLoading = grantsState.isPending && !grantsState.hasData;
+  const anyError = Boolean(allowsState.error || grantsState.error);
+  const anyStale = Boolean(
+    (allowsState.error && allowsState.hasData) || (grantsState.error && grantsState.hasData),
+  );
+  const allLoaded = allowsState.hasData && grantsState.hasData;
+  const hasItems = allows.length > 0 || visibleGrants.length > 0;
+
+  let loadingText: string | null = null;
+  if (allowsLoading && grantsLoading) loadingText = "Loading temporary access…";
+  else if (allowsLoading) loadingText = "Loading active temporary allows…";
+  else if (grantsLoading) loadingText = "Loading temporary allow grants…";
+
   return (
     <Section title="Temporary access">
       {revokeError && (
@@ -460,7 +521,37 @@ function ClientAllowsSection({
           <p>{revokeError}</p>
         </Note>
       )}
-      {allows.length === 0 && visibleGrants.length === 0 && <p>No active temporary allows or recent grants.</p>}
+      {Boolean(allowsState.error) && (
+        <ReadErrorNote
+          title={
+            allowsState.hasData
+              ? "Showing last loaded active temporary allows"
+              : "Could not load active temporary allows"
+          }
+          prefix={allowsState.hasData ? "Could not refresh active temporary allows: " : undefined}
+          error={allowsState.error}
+          retrying={allowsState.isFetching}
+          onRetry={allowsState.onRetry}
+        />
+      )}
+      {Boolean(grantsState.error) && (
+        <ReadErrorNote
+          title={
+            grantsState.hasData
+              ? "Showing last loaded temporary allow grants"
+              : "Could not load temporary allow grants"
+          }
+          prefix={grantsState.hasData ? "Could not refresh temporary allow grants: " : undefined}
+          error={grantsState.error}
+          retrying={grantsState.isFetching}
+          onRetry={grantsState.onRetry}
+        />
+      )}
+      {loadingText && <p>{loadingText}</p>}
+      {!hasItems && allLoaded && !anyError && <p>No active temporary allows or recent grants.</p>}
+      {!hasItems && allLoaded && anyStale && (
+        <p>No active temporary allows or recent grants were listed in the last loaded results.</p>
+      )}
 
       {allows.map((a) => (
         <div key={a.allow_id} className="live-card">
@@ -633,15 +724,33 @@ function ClientDnsActivitySection({
   );
 }
 
-function findCombinedClient(rows: CombinedClientRow[], clientKey: string, hasEncodedEdge: boolean): CombinedClientRow | undefined {
+function findCombinedClient(
+  rows: CombinedClientRow[],
+  clientKey: string,
+  parsed: { edge: string; key: string } | null,
+): CombinedClientRow | undefined {
   const exact = rows.find((r) => r.rowId === clientKey);
-  if (exact || hasEncodedEdge) return exact;
+  if (exact) return exact;
+  if (parsed) {
+    const normalizedKey = parsed.key.trim().toLowerCase();
+    return rows.find(
+      (r) =>
+        r.edge === parsed.edge &&
+        (r.key === parsed.key ||
+          r.client?.id?.trim() === parsed.key ||
+          r.seen?.id?.trim() === parsed.key ||
+          r.seen?.key === parsed.key ||
+          (r.mac !== null && r.mac === normalizedKey)),
+    );
+  }
+  const normalizedKey = clientKey.trim().toLowerCase();
   return rows.find(
     (r) =>
       r.key === clientKey ||
-      r.client?.id === clientKey ||
-      r.seen?.id === clientKey ||
-      r.seen?.key === clientKey,
+      r.client?.id?.trim() === clientKey ||
+      r.seen?.id?.trim() === clientKey ||
+      r.seen?.key === clientKey ||
+      (r.mac !== null && r.mac === normalizedKey),
   );
 }
 
@@ -695,11 +804,26 @@ function resolveKnownEdge(edge: string | undefined): string | undefined {
   return edge && edge !== "unknown" ? edge : undefined;
 }
 
-function ClientNotFoundPanel({ loading, dismiss }: Readonly<{ loading: boolean; dismiss: () => void }>) {
+function ClientNotFoundPanel({
+  loading,
+  error,
+  retrying,
+  onRetry,
+  dismiss,
+}: Readonly<{
+  loading: boolean;
+  error: unknown;
+  retrying: boolean;
+  onRetry: () => void;
+  dismiss: () => void;
+}>) {
+  let heading = "Client not found";
+  if (loading) heading = "Client details";
+  else if (error) heading = "Client unavailable";
   return (
     <>
       <div className="panel-head">
-        <strong>{loading ? "Client details" : "Client not found"}</strong>
+        <strong>{heading}</strong>
         <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
           <X />
         </button>
@@ -708,6 +832,8 @@ function ClientNotFoundPanel({ loading, dismiss }: Readonly<{ loading: boolean; 
         <div className="tab-body">
           {loading ? (
             <p>Loading client…</p>
+          ) : error ? (
+            <ReadErrorNote title="Could not load client" error={error} retrying={retrying} onRetry={onRetry} />
           ) : (
             <Note severity="warning" title="Client not found">
               <p>This client is not present in the current UniFi inventory or recent query logs.</p>
@@ -762,7 +888,7 @@ export function LiveClientInspector({
     () => combineClients(clientsQuery.data ?? [], seenItems),
     [clientsQuery.data, seenItems],
   );
-  const row = findCombinedClient(rows, clientKey, parsed !== null);
+  const row = findCombinedClient(rows, clientKey, parsed);
   const resolvedEdge = edgeScope ?? resolveKnownEdge(row?.edge);
   const writesQuery = useUnifiWrites(resolvedEdge, { enabled: Boolean(resolvedEdge) });
   const profiles = profilesQuery.data ?? [];
@@ -790,7 +916,19 @@ export function LiveClientInspector({
   );
 
   if (!row) {
-    return <ClientNotFoundPanel loading={clientsQuery.isPending || seenQuery.isPending} dismiss={dismiss} />;
+    const loadError = clientsQuery.error ?? seenQuery.error;
+    return (
+      <ClientNotFoundPanel
+        loading={clientsQuery.isPending || seenQuery.isPending}
+        error={loadError}
+        retrying={clientsQuery.isFetching || seenQuery.isFetching}
+        onRetry={() => {
+          void clientsQuery.refetch();
+          void seenQuery.refetch();
+        }}
+        dismiss={dismiss}
+      />
+    );
   }
 
   const title = escapeControl(row.name);
@@ -804,6 +942,20 @@ export function LiveClientInspector({
       </Identity>
 
       <ClippedRangeNote range={firstPage?.range} />
+
+      {Boolean(clientsQuery.error) && (
+        <ReadErrorNote
+          title={
+            clientsQuery.data !== undefined
+              ? "Showing last loaded client details"
+              : "Could not load UniFi client inventory"
+          }
+          prefix={clientsQuery.data !== undefined ? "Could not refresh UniFi clients: " : undefined}
+          error={clientsQuery.error}
+          retrying={clientsQuery.isFetching}
+          onRetry={() => void clientsQuery.refetch()}
+        />
+      )}
 
       {edgeUnifi && !edgeUnifi.ready && (
         <Note severity="warning" title="Stale or unavailable UniFi inventory">
@@ -837,6 +989,20 @@ export function LiveClientInspector({
         grants={deviceGrants}
         asOfMs={Math.max(grantsQuery.dataUpdatedAt, allowsQuery.dataUpdatedAt)}
         edgeOffline={edgeOffline}
+        allowsState={{
+          isPending: allowsQuery.isPending,
+          isFetching: allowsQuery.isFetching,
+          hasData: allowsQuery.data !== undefined,
+          error: allowsQuery.error,
+          onRetry: () => void allowsQuery.refetch(),
+        }}
+        grantsState={{
+          isPending: grantsQuery.isPending,
+          isFetching: grantsQuery.isFetching,
+          hasData: grantsQuery.data !== undefined,
+          error: grantsQuery.error,
+          onRetry: () => void grantsQuery.refetch(),
+        }}
         go={go}
       />
       <ClientDnsActivitySection row={row} range={range} onRangeChange={onRangeChange} />

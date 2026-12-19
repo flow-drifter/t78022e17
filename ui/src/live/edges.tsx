@@ -104,7 +104,14 @@ import { LiveEdgeActivity, LiveEdgePerformance } from "./edge-telemetry";
 import { NestedCreateDialog } from "./nested-create";
 import { useLiveSession } from "./provider";
 import { shouldSelectLiveRow } from "./helpers";
+import { ReadErrorNote } from "./read-note";
 import { LiveReferences, secretDisplayName } from "./references";
+import {
+  decodeUnifiDeviceId,
+  findUnifiDevice,
+  unifiDeviceKey,
+  unifiDeviceRowId,
+} from "./unifi-identity";
 import {
   GATEWAY_OWN_TRAFFIC_NOTE,
   GATEWAY_OWN_TRAFFIC_SCOPE,
@@ -114,22 +121,8 @@ import {
 } from "./unifi-writes";
 import { mapWriteError } from "./write-feedback";
 
-const UNIFI_DEVICE_PREFIX = "dev:";
-
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === "object" && !Array.isArray(v);
-}
-
-export function encodeUnifiDeviceId(edge: string, id: string): string {
-  return `${UNIFI_DEVICE_PREFIX}${edge}:${id}`;
-}
-
-export function decodeUnifiDeviceId(raw: string): { edge: string; id: string } | null {
-  if (!raw.startsWith(UNIFI_DEVICE_PREFIX)) return null;
-  const rest = raw.slice(UNIFI_DEVICE_PREFIX.length);
-  const sep = rest.indexOf(":");
-  if (sep <= 0 || sep === rest.length - 1) return null;
-  return { edge: rest.slice(0, sep), id: rest.slice(sep + 1) };
 }
 
 export function guardDisplay(guard: GuardStatus | null | undefined): {
@@ -344,8 +337,8 @@ export function LiveUnifiPage({
               );
             })}
             {visibleDevices.map((d) => {
-              const devKey = d.id || d.mac || "";
-              const rowId = encodeUnifiDeviceId(d.edge, devKey);
+              const devKey = unifiDeviceKey(d);
+              const rowId = unifiDeviceRowId(d);
               const label = escapeControl(d.name || d.model || d.mac || devKey);
               return (
                 <tr
@@ -1464,29 +1457,55 @@ function EdgeRefusedAllowsSection({ edgeId, go }: Readonly<{ edgeId: string; go:
     retry: false,
   });
 
-  if (grantsQuery.error) {
-    return (
-      <Section title="Refused temporary allows">
-        <Note severity="warning" title="Could not load refused temporary allows">
-          <p>{errorMessage(grantsQuery.error)}</p>
-          <div className="live-banner-actions">
-            <button type="button" className="action secondary" onClick={() => void grantsQuery.refetch()}>
-              Retry
-            </button>
-          </div>
-        </Note>
-      </Section>
-    );
-  }
-
+  const hasData = grantsQuery.data !== undefined;
+  const stale = Boolean(grantsQuery.error && hasData);
   const refused: AllowGrant[] = (grantsQuery.data?.items ?? []).filter(
     (g) => g.edge === edgeId && g.state === "refused",
   );
   const partial = Boolean(grantsQuery.data?.next_cursor);
-  if (refused.length === 0) return null;
+
+  if (grantsQuery.error && !hasData) {
+    return (
+      <Section title="Refused temporary allows">
+        <ReadErrorNote
+          title="Could not load refused temporary allows"
+          error={grantsQuery.error}
+          retrying={grantsQuery.isFetching}
+          onRetry={() => void grantsQuery.refetch()}
+        />
+      </Section>
+    );
+  }
+
+  if (grantsQuery.isPending && !hasData) {
+    return (
+      <Section title="Refused temporary allows">
+        <p>Loading refused temporary allows…</p>
+      </Section>
+    );
+  }
+
+  if (!stale && refused.length === 0) return null;
+
+  const sectionTitle =
+    refused.length > 0
+      ? `Refused temporary allows (${fmt(refused.length)}${partial ? "+" : ""})`
+      : "Refused temporary allows";
 
   return (
-    <Section title={`Refused temporary allows (${fmt(refused.length)}${partial ? "+" : ""})`}>
+    <Section title={sectionTitle}>
+      {stale && (
+        <ReadErrorNote
+          title="Showing last loaded refused temporary allows"
+          prefix="Could not refresh refused temporary allows: "
+          error={grantsQuery.error}
+          retrying={grantsQuery.isFetching}
+          onRetry={() => void grantsQuery.refetch()}
+        />
+      )}
+      {stale && refused.length === 0 && (
+        <p>No refused temporary allows were listed in the last loaded results.</p>
+      )}
       {refused.map((g) => {
         const displayTarget = displayText(g.target, flagged);
         return (
@@ -1953,9 +1972,7 @@ function LiveUnifiDeviceInspector({
   const profilesQuery = useEntities("profiles");
   const writesQuery = useUnifiWrites(edgeId);
 
-  const device: UnifiDeviceView | undefined = devicesQuery.data?.find(
-    (d) => d.edge === edgeId && (d.id || d.mac) === deviceId,
-  );
+  const device: UnifiDeviceView | undefined = findUnifiDevice(devicesQuery.data, edgeId, deviceId);
   const profiles: ProfileDef[] = profilesQuery.data ?? [];
   const edgeRecord = edgesQuery.data?.find((e) => e.id === edgeId);
   const edgeUnifi = unifiStatusQuery.data?.edges.find((e) => e.edge === edgeId);
@@ -1983,6 +2000,29 @@ function LiveUnifiDeviceInspector({
         <div className="panel-body">
           <div className="tab-body">
             <p>Loading UniFi device…</p>
+          </div>
+        </div>
+      </>
+    );
+  }
+
+  if (!device && devicesQuery.error) {
+    return (
+      <>
+        <div className="panel-head">
+          <strong>Device unavailable</strong>
+          <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
+            <X />
+          </button>
+        </div>
+        <div className="panel-body">
+          <div className="tab-body">
+            <ReadErrorNote
+              title="Could not load UniFi device"
+              error={devicesQuery.error}
+              retrying={devicesQuery.isFetching}
+              onRetry={() => void devicesQuery.refetch()}
+            />
           </div>
         </div>
       </>
@@ -2019,6 +2059,15 @@ function LiveUnifiDeviceInspector({
         <State tone={device.connected ? "green" : "gray"}>{device.connected ? "Online" : "Offline"}</State>
         {device.model && <> · {escapeControl(device.model)}</>}
       </Identity>
+      {Boolean(devicesQuery.error) && (
+        <ReadErrorNote
+          title="Showing last loaded UniFi device details"
+          prefix="Could not refresh UniFi devices: "
+          error={devicesQuery.error}
+          retrying={devicesQuery.isFetching}
+          onRetry={() => void devicesQuery.refetch()}
+        />
+      )}
       <Section title="UniFi device details">
         <FactList
           rows={[

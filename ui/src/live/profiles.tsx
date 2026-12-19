@@ -69,9 +69,7 @@ import {
 } from "../../console/primitives";
 import { CREATE_ID, fmt, lowerLabel, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { rangeLabel, type TimeSpan } from "../../console/time-span";
-import { encodeClientKey } from "./clients";
 import { LiveDecisionSummary, LiveTopDomainsSection } from "./edge-telemetry";
-import { encodeUnifiDeviceId } from "./edges";
 import { shouldSelectLiveRow } from "./helpers";
 import { encodeNetworkKey } from "./networks";
 import { ProfileCheckName } from "./profile-check";
@@ -86,6 +84,7 @@ import {
   ProfileLookupProvidersField,
 } from "./profile-policy";
 import { useLiveSession } from "./provider";
+import { ReadErrorNote } from "./read-note";
 import {
   SINGLE_SWITCH_ON_POLICY,
   formatAllowDurationCompact,
@@ -94,6 +93,7 @@ import {
 } from "./temporary-allow";
 import { ClippedRangeNote, RangeErrorNote } from "./time-range";
 import { LiveBundleTrialCard } from "./trials";
+import { profileMemberTarget } from "./unifi-identity";
 import { mapWriteError } from "./write-feedback";
 
 const MAX_ALLOW_S = 72 * 3600;
@@ -224,24 +224,36 @@ function formatBlockResponseSummary(br: ProfileValues["block_response"]): string
   return `${label} · ${ttl}s`;
 }
 
+function formatProfileRowAssignments(
+  isPending: boolean,
+  hasError: boolean,
+  hasData: boolean,
+  usage: ProfileUsage | undefined,
+): string {
+  if (isPending && !hasData) return "…";
+  if (hasError && !hasData) return "—";
+  const netCount = usage?.bindings.length ?? 0;
+  const memCount = usage?.members.length ?? 0;
+  const label = netCount > 0 || memCount > 0 ? `${fmt(netCount)} net · ${fmt(memCount)} dev` : "Unused";
+  return hasError ? `${label} (stale)` : label;
+}
+
 function ProfilesTableRow({
   profile,
   selected,
   queryCount,
-  usage,
+  assignmentLabel,
   rowLink,
   selectRow,
 }: Readonly<{
   profile: ProfileDef;
   selected: boolean;
   queryCount: string;
-  usage: ProfileUsage | undefined;
+  assignmentLabel: string;
   rowLink: (id: string) => LinkProps;
   selectRow: (id: string) => void;
 }>) {
   const id = profile.id ?? "";
-  const netCount = usage?.bindings.length ?? 0;
-  const memCount = usage?.members.length ?? 0;
   const allowPolicy = parseProfileTemporaryAllowPolicy(profile.temporary_allows);
   const allowDuration = formatAllowDurationCompact(allowPolicy.maxDurationS);
   let allowLabel = "Off";
@@ -250,7 +262,6 @@ function ProfilesTableRow({
   } else if (allowPolicy.enabled) {
     allowLabel = allowPolicy.ips ? `Up to ${allowDuration}` : `Up to ${allowDuration} (names only)`;
   }
-  const assignmentLabel = netCount > 0 || memCount > 0 ? `${fmt(netCount)} net · ${fmt(memCount)} dev` : "Unused";
   return (
     <tr
       aria-selected={selected || undefined}
@@ -371,6 +382,21 @@ export function LiveProfilesPage({
           />
         </div>
       )}
+      {usageQuery.error && !profilesQuery.error && (
+        <div className="log-gap" role="alert">
+          <ReadErrorNote
+            title={
+              usageQuery.data !== undefined
+                ? "Could not refresh profile assignments"
+                : "Could not load profile assignments"
+            }
+            prefix={usageQuery.data !== undefined ? "Showing last loaded assignments. " : undefined}
+            error={usageQuery.error}
+            retrying={usageQuery.isFetching}
+            onRetry={() => void usageQuery.refetch()}
+          />
+        </div>
+      )}
       {truncatedTopProfiles && (
         <div className="log-gap">
           <Note title="Showing top 100 active profiles">
@@ -406,7 +432,12 @@ export function LiveProfilesPage({
                     truncatedTopProfiles,
                     countsByProfile.get(id),
                   )}
-                  usage={usageByProfile.get(id)}
+                  assignmentLabel={formatProfileRowAssignments(
+                    usageQuery.isPending,
+                    Boolean(usageQuery.error),
+                    usageQuery.data !== undefined,
+                    usageByProfile.get(id),
+                  )}
                   rowLink={rowLink}
                   selectRow={selectRow}
                 />
@@ -428,16 +459,67 @@ export function LiveProfilesPage({
   );
 }
 
-function ProfileAssignmentsPanel({ usage, go }: Readonly<{ usage: ProfileUsage | undefined; go: Go }>) {
+function ProfileAssignmentsPanel({
+  usage,
+  isPending,
+  isFetching,
+  hasData,
+  error,
+  onRetry,
+  go,
+}: Readonly<{
+  usage: ProfileUsage | undefined;
+  isPending: boolean;
+  isFetching: boolean;
+  hasData: boolean;
+  error: unknown;
+  onRetry: () => void;
+  go: Go;
+}>) {
+  if (isPending && !hasData) {
+    return (
+      <Section title="Assignments">
+        <p>Loading profile assignments…</p>
+      </Section>
+    );
+  }
+  if (error && !hasData) {
+    return (
+      <Section title="Assignments">
+        <ReadErrorNote
+          title="Could not load profile assignments"
+          error={error}
+          retrying={isFetching}
+          onRetry={onRetry}
+        />
+      </Section>
+    );
+  }
+  const stale = Boolean(error && hasData);
+  const staleNote = stale ? (
+    <ReadErrorNote
+      title="Showing last loaded assignments"
+      prefix="Could not refresh profile assignments: "
+      error={error}
+      retrying={isFetching}
+      onRetry={onRetry}
+    />
+  ) : null;
   if (!usage || (usage.bindings.length === 0 && usage.members.length === 0)) {
     return (
       <Section title="Assignments">
-        <p>No UniFi networks, clients or devices currently reference this profile.</p>
+        {staleNote}
+        <p>
+          {stale
+            ? "No UniFi networks, clients or devices were listed in the last loaded assignments."
+            : "No UniFi networks, clients or devices currently reference this profile."}
+        </p>
       </Section>
     );
   }
   return (
     <>
+      {staleNote}
       {usage.bindings.length > 0 && (
         <Section title="Networks">
           {usage.bindings.map((b) => (
@@ -456,17 +538,13 @@ function ProfileAssignmentsPanel({ usage, go }: Readonly<{ usage: ProfileUsage |
       {usage.members.length > 0 && (
         <Section title="Clients and UniFi devices">
           {usage.members.map((m) => {
-            const page = m.kind === "device_tag" ? "unifi" : "clients";
-            const id =
-              m.kind === "device_tag"
-                ? encodeUnifiDeviceId(m.edge, m.mac)
-                : encodeClientKey(m.edge, m.mac);
+            const target = profileMemberTarget(m);
             return (
               <LinkRow
-                key={`${m.edge}:${m.kind}:${m.mac}:${m.role}`}
+                key={`${m.edge}:${m.kind}:${m.id ?? ""}:${m.mac.toLowerCase()}:${m.role}`}
                 go={go}
-                page={page}
-                id={id}
+                page={target.page}
+                id={target.id}
                 label={escapeControl(m.name || m.mac)}
                 meta={`${escapeControl(m.edge)} · ${escapeControl(m.role)}`}
                 icon={<MonitorSmartphone size={16} />}
@@ -1756,6 +1834,29 @@ export function LiveProfileInspector({
     );
   }
 
+  if (!profile && profilesQuery.error) {
+    return (
+      <>
+        <div className="panel-head">
+          <strong>Profile unavailable</strong>
+          <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
+            <X />
+          </button>
+        </div>
+        <div className="panel-body">
+          <div className="tab-body">
+            <ReadErrorNote
+              title="Could not load profile"
+              error={profilesQuery.error}
+              retrying={profilesQuery.isFetching}
+              onRetry={() => void profilesQuery.refetch()}
+            />
+          </div>
+        </div>
+      </>
+    );
+  }
+
   if (!profile) {
     return (
       <>
@@ -1845,7 +1946,20 @@ export function LiveProfileInspector({
           items={[
             { label: "Overview", content: overview },
             { label: "Settings", content: settingsContent },
-            { label: "Assignments", content: <ProfileAssignmentsPanel usage={usage} go={go} /> },
+            {
+              label: "Assignments",
+              content: (
+                <ProfileAssignmentsPanel
+                  usage={usage}
+                  isPending={usageQuery.isPending}
+                  isFetching={usageQuery.isFetching}
+                  hasData={usageQuery.data !== undefined}
+                  error={usageQuery.error}
+                  onRetry={() => void usageQuery.refetch()}
+                  go={go}
+                />
+              ),
+            },
           ]}
         />
       </div>
