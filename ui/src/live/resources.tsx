@@ -170,6 +170,17 @@ function EdgeActivationFailureSection({ failure, go }: { failure: ActivationFail
   );
 }
 
+function externalHealthTone(status: string | undefined): string {
+  if (status === "ok") return "green";
+  if (status === "repaired" || status === "stale") return "amber";
+  return "red";
+}
+
+function apGuardTone(state: string | undefined): string {
+  if (state === "deployed") return "green";
+  return "red";
+}
+
 function EdgeStatusDetails({
   edgeId,
   online,
@@ -185,6 +196,10 @@ function EdgeStatusDetails({
   const conditions = conditionsOf(status.conditions);
   const activation = status.activation;
   const failure = activation?.failure;
+  const externalHealth = Array.isArray(status.external_health) ? status.external_health : [];
+  const apGuards = Object.entries(typeof status.ap_guard === "object" ? status.ap_guard : {}).toSorted(([a], [b]) =>
+    a.localeCompare(b),
+  );
 
   return (
     <>
@@ -208,6 +223,51 @@ function EdgeStatusDetails({
       </Section>
 
       {failure && <EdgeActivationFailureSection failure={failure} go={go} />}
+
+      {externalHealth.length > 0 && (
+        <Section title="Guard health">
+          <FactList
+            rows={externalHealth.map((entry): FactRow => {
+              const name = entry.name ? escapeControl(entry.name) : "unknown";
+              const statusWord = entry.status ? escapeControl(entry.status) : "unknown";
+              const version = entry.version ? ` v${escapeControl(entry.version)}` : "";
+              const summary = entry.summary ? ` — ${escapeControl(entry.summary)}` : "";
+              return {
+                label: name,
+                value: (
+                  <>
+                    <State tone={externalHealthTone(entry.status)}>{statusWord}</State>
+                    {version}
+                    {summary}
+                  </>
+                ),
+              };
+            })}
+          />
+        </Section>
+      )}
+
+      {apGuards.length > 0 && (
+        <Section title="AP guard rollout">
+          <FactList
+            rows={apGuards.map(([mac, result]): FactRow => {
+              const stateWord = result.state ? escapeControl(result.state) : "unknown";
+              const version = result.version ? ` v${escapeControl(result.version)}` : "";
+              const error = result.error ? ` — ${escapeControl(result.error)}` : "";
+              return {
+                label: escapeControl(mac),
+                value: (
+                  <>
+                    <State tone={apGuardTone(result.state)}>{stateWord}</State>
+                    {version}
+                    {error}
+                  </>
+                ),
+              };
+            })}
+          />
+        </Section>
+      )}
 
       {conditions.length > 0 && (
         <Section title="Open conditions">
