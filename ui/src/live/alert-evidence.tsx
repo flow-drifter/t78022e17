@@ -212,12 +212,10 @@ function extractTriggerAlertContext(alert: Alert, item: EvidenceRecord): Trigger
   if (!triggerRecord || triggerRecord !== item.id) return { feeds: [] };
 
   const detailFeeds = parseAlertFeeds(Object.hasOwn(details, "feeds") ? details.feeds : undefined);
-  const feeds =
-    detailFeeds.length > 0
-      ? detailFeeds
-      : alert.kind === "category_blocked" && alert.feed
-        ? [{ feed: alert.feed }]
-        : [];
+  let feeds = detailFeeds;
+  if (feeds.length === 0 && alert.kind === "category_blocked" && alert.feed) {
+    feeds = [{ feed: alert.feed }];
+  }
 
   const retroFeed = strField(details, "feed") ?? alert.feed ?? undefined;
   const retroRuleText = strField(details, "rule");
