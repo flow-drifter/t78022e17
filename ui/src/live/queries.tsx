@@ -1050,33 +1050,29 @@ export function LiveQueriesPage({
     setExportError("");
     setExporting(true);
     try {
-      // Fetch totals directly from Core for the exact exported filter and window so Follow ticks
-      // or multi-decision selections never mix windows or duplicate Core's aggregation logic.
-      const exportTotalsPromise = unwrap(
-        client.GET("/api/ui/v1/logs/totals", {
-          params: { query: buildLogApiQuery(listFilter) },
-        }),
-      );
-      const collected: LogRecord[] = [];
-      let cursor: string | undefined;
-      let truncated = false;
-      for (let page = 0; page < MAX_EXPORT_PAGES; page++) {
-        const res = await unwrap(
+      const fetchPage = (cursor?: string) =>
+        unwrap(
           client.GET("/api/ui/v1/logs", {
             params: { query: { ...buildLogApiQuery(listFilter, cursor), limit: 500 } },
           }),
         );
+      // Use the same filter and window for both requests even as Follow advances.
+      const [exportTotals, firstPage] = await Promise.all([
+        unwrap(client.GET("/api/ui/v1/logs/totals", { params: { query: buildLogApiQuery(listFilter) } })),
+        fetchPage(),
+      ]);
+      const collected = [...firstPage.items];
+      let cursor = firstPage.next_cursor;
+      for (let page = 1; cursor && page < MAX_EXPORT_PAGES; page++) {
+        const res = await fetchPage(cursor);
         collected.push(...res.items);
-        if (!res.next_cursor) break;
         cursor = res.next_cursor;
-        if (page === MAX_EXPORT_PAGES - 1) truncated = true;
       }
-      const exportTotals = await exportTotalsPromise;
       const payload = {
         exported_at: new Date().toISOString(),
         filter: listFilter,
         totals: exportTotals,
-        truncated,
+        truncated: Boolean(cursor),
         items: collected,
       };
       const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });

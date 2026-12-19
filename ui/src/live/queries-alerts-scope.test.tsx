@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as http from "@/api/http";
 import { makeQueryClient } from "@/lib/query-client";
-import { mockApi, type Call } from "@/test/mock-api";
+import { mockApi, reply, type Call } from "@/test/mock-api";
 import { LiveApp } from "./app";
 
 function renderLive(path: string) {
@@ -236,12 +236,104 @@ describe("live Queries Follow mode, chart zoom, multi-decision, lookup filtering
     const exported: unknown = JSON.parse(savedBlobs.at(-1)!.text);
     expect(exported).toMatchObject({
       filter: { decision: "block,servfail" },
+      truncated: false,
       totals: {
         total: 5,
         by_decision: { allow: 0, block: 3, refused: 0, servfail: 2, rewrite: 0 },
       },
       items: [{ id: "q-block-1" }, { id: "q-fail-1" }, { id: "q-block-2" }],
     });
+  });
+
+  it("keeps the export window and filters across Follow ticks and stops after ten pages", async () => {
+    const from = "2026-11-24T01:00:00Z";
+    const to = "2026-11-24T02:00:00Z";
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "Date"] });
+    vi.setSystemTime(Date.parse(to));
+    const save = vi.spyOn(http, "saveBlob").mockImplementation(() => {});
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    const api = mockApi(baseQueryRoutes([
+      {
+        path: "/logs/totals",
+        body: (c: Call) => makeTotals(c.query.get("from")!, c.query.get("to")!),
+      },
+      {
+        path: "/logs",
+        body: async (c: Call) => {
+          if (c.query.get("limit") !== "500") return { items: [], next_cursor: null };
+          if (!c.query.has("cursor")) await pending;
+          const id = String(Number(c.query.get("cursor")) + 1);
+          return { items: [makeLog({ id, qname: "ads.example", decision: "block" })], next_cursor: id };
+        },
+      },
+    ]));
+
+    renderLive(`/queries?window=1h&from=${from}&to=${to}&decision=block&profile=family`);
+    fireEvent.click(await screen.findByRole("switch", { name: "Follow" }));
+    fireEvent.click(screen.getByRole("button", { name: "Export matching queries" }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+    expect(new URLSearchParams(window.location.search).get("to")).toBe("2026-11-24T02:00:03Z");
+    release();
+    await waitFor(() => expect(save).toHaveBeenCalledOnce());
+
+    const filter = { from, to, decision: "block", profile: "family" };
+    const pages = api.calls.filter((c) => c.path === "/logs" && c.query.get("limit") === "500");
+    expect(pages).toHaveLength(10);
+    for (const c of pages) expect(Object.fromEntries(c.query)).toMatchObject(filter);
+    const totals = api.calls.find((c) => c.path === "/logs/totals" && c.query.has("decision"));
+    expect(Object.fromEntries(totals!.query)).toMatchObject(filter);
+    const exported: unknown = JSON.parse(await save.mock.calls[0]![0].text());
+    expect(exported).toMatchObject({
+      filter,
+      totals: { from, to },
+      truncated: true,
+      items: Array.from({ length: 10 }, (_, i) => ({ id: String(i + 1) })),
+    });
+  });
+
+  it.each(["totals", "first page", "second page", "both"])("handles export failure in %s without saving a partial file", async (failure) => {
+    const save = vi.spyOn(http, "saveBlob").mockImplementation(() => {});
+    const totalsFail = failure === "totals" || failure === "both";
+    const from = "2026-11-24T01:00:00Z";
+    const to = "2026-11-24T02:00:00Z";
+    const empty = { items: [], next_cursor: null };
+    let finishPage!: () => void;
+    const page = new Promise<void>((resolve) => { finishPage = resolve; });
+    const api = mockApi(baseQueryRoutes([
+      {
+        path: "/logs/totals",
+        body: (c: Call) => c.query.has("decision") && totalsFail
+          ? reply(500, { error: { code: "internal", message: "Totals failed" } })
+          : makeTotals(from, to),
+      },
+      {
+        path: "/logs",
+        body: async (c: Call) => {
+          if (c.query.get("limit") !== "500") return empty;
+          await page;
+          if (failure === "second page" && !c.query.has("cursor")) {
+            return { items: [makeLog({ id: "1", qname: "ads.example", decision: "block" })], next_cursor: "page2" };
+          }
+          return failure === "totals" ? empty : reply(500, { error: { code: "internal", message: "Page failed" } });
+        },
+      },
+    ]));
+
+    renderLive(`/queries?from=${from}&to=${to}&decision=block`);
+    const button = await screen.findByRole("button", { name: "Export matching queries" });
+    fireEvent.click(button);
+    expect(button).toBeDisabled();
+    expect(api.calls.some((c) => c.path === "/logs" && c.query.get("limit") === "500")).toBe(true);
+    // Leave the first page pending across a turn so Vitest catches any unhandled totals rejection.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      finishPage();
+    });
+    expect(await screen.findByText("Could not export queries")).toBeInTheDocument();
+    expect(screen.getByText(totalsFail ? "Totals failed" : "Page failed")).toBeInTheDocument();
+    expect(button).toBeEnabled();
+    expect(save).not.toHaveBeenCalled();
   });
 
   it("advances bounds in Follow mode without polluting history and pauses on toggle, row open, Load more, scroll, or zoom", async () => {
