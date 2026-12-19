@@ -257,15 +257,15 @@ function ProfilesTableRow({
           <span>{escapeControl(profile.name || id)}</span>
         </a>
       </td>
-      <td>
+      <td className="col-secondary">
         <code>{escapeControl(id)}</code>
       </td>
       <td>{queryCount}</td>
-      <td>{escapeControl(profile.upstream_group || "—")}</td>
-      <td>
+      <td className="col-secondary">{escapeControl(profile.upstream_group || "—")}</td>
+      <td className="col-secondary">
         <State tone={allowPolicy.enabled ? "green" : "gray"}>{allowLabel}</State>
       </td>
-      <td>{assignmentLabel}</td>
+      <td className="col-secondary">{assignmentLabel}</td>
     </tr>
   );
 }
@@ -377,11 +377,11 @@ export function LiveProfilesPage({
           <thead>
             <tr>
               <th>Profile</th>
-              <th>ID</th>
+              <th className="col-secondary">ID</th>
               <th>Queries ({rangeLabel(range)})</th>
-              <th>Upstream group</th>
-              <th>Temporary allows</th>
-              <th>Assignments</th>
+              <th className="col-secondary">Upstream group</th>
+              <th className="col-secondary">Temporary allows</th>
+              <th className="col-secondary">Assignments</th>
             </tr>
           </thead>
           <tbody>

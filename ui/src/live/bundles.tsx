@@ -242,10 +242,10 @@ export function LiveBundlesPage({
           <thead>
             <tr>
               <th>Bundle</th>
-              <th>Purpose</th>
-              <th>Status</th>
-              <th>Compiled</th>
-              <th>Feeds</th>
+              <th className="col-secondary">Purpose</th>
+              <th className="col-status">Status</th>
+              <th className="col-secondary">Compiled</th>
+              <th className="col-secondary">Feeds</th>
             </tr>
           </thead>
           <tbody>
@@ -269,12 +269,12 @@ export function LiveBundlesPage({
                       {b.trial_profile && <State tone="blue">Trial</State>}
                     </a>
                   </td>
-                  <td>{BUNDLE_PURPOSE[b.purpose ?? "block"]?.label ?? escapeControl(b.purpose ?? "block")}</td>
+                  <td className="col-secondary">{BUNDLE_PURPOSE[b.purpose ?? "block"]?.label ?? escapeControl(b.purpose ?? "block")}</td>
                   <td>
                     <State tone={badge.tone}>{badge.label}</State>
                   </td>
-                  <td>{st ? fmt(total) : "—"}</td>
-                  <td>{fmt(b.feeds?.length ?? 0)}</td>
+                  <td className="col-secondary">{st ? fmt(total) : "—"}</td>
+                  <td className="col-secondary">{fmt(b.feeds?.length ?? 0)}</td>
                 </tr>
               );
             })}

@@ -154,8 +154,8 @@ export function LiveForwardZonesPage({
             <tr>
               <th>Zone</th>
               <th>Upstream group</th>
-              <th>Fallback</th>
-              <th>Profiles</th>
+              <th className="col-secondary">Fallback</th>
+              <th className="col-secondary">Profiles</th>
             </tr>
           </thead>
           <tbody>
@@ -179,8 +179,8 @@ export function LiveForwardZonesPage({
                     </a>
                   </td>
                   <td>{groupLabel}</td>
-                  <td>{termLabel(ZONE_FALLBACK, fallback)}</td>
-                  <td>
+                  <td className="col-secondary">{termLabel(ZONE_FALLBACK, fallback)}</td>
+                  <td className="col-secondary">
                     {formatZoneProfileCount(id, profilesQuery.data, profilesQuery.isPending, profilesQuery.isError)}
                   </td>
                 </tr>

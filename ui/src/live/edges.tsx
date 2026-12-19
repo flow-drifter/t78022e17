@@ -305,10 +305,10 @@ export function LiveUnifiPage({
           <thead>
             <tr>
               <th>Device</th>
-              <th>Type</th>
-              <th>Status</th>
-              <th>Guard</th>
-              <th>Last seen</th>
+              <th className="col-secondary">Type</th>
+              <th className="col-status">Status</th>
+              <th className="col-secondary">Guard</th>
+              <th className="col-time">Last seen</th>
             </tr>
           </thead>
           <tbody>
@@ -330,11 +330,11 @@ export function LiveUnifiPage({
                       <span>{escapeControl(e.name || id)}</span>
                     </a>
                   </td>
-                  <td>Gateway</td>
+                  <td className="col-secondary">Gateway</td>
                   <td>
                     <State tone={connectionBadgeTone(conn.tone)}>{conn.word}</State>
                   </td>
-                  <td>
+                  <td className="col-secondary">
                     <State tone={guard.tone} attention={guard.attention}>
                       {guard.label}
                     </State>
@@ -361,13 +361,13 @@ export function LiveUnifiPage({
                       <span>{label}</span>
                     </a>
                   </td>
-                  <td>{escapeControl(deviceKind({ name: label, model: d.model, is_gateway: false }))}</td>
+                  <td className="col-secondary">{escapeControl(deviceKind({ name: label, model: d.model, is_gateway: false }))}</td>
                   <td>
                     <State tone={d.connected ? "green" : "gray"}>
                       {d.connected ? "Online" : "Offline"}
                     </State>
                   </td>
-                  <td>—</td>
+                  <td className="col-secondary">—</td>
                   <td>{relativeTime(d.last_seen, undefined, { inline: true })}</td>
                 </tr>
               );

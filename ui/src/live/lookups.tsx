@@ -1006,8 +1006,8 @@ export function LiveLookupsPage({
             <tr>
               <th>Provider</th>
               <th>Module</th>
-              <th>Category</th>
-              <th>Preset</th>
+              <th className="col-secondary">Category</th>
+              <th className="col-secondary">Preset</th>
             </tr>
           </thead>
           <tbody>
@@ -1029,8 +1029,8 @@ export function LiveLookupsPage({
                     </a>
                   </td>
                   <td>{escapeControl(p.module ?? "—")}</td>
-                  <td>{escapeControl(p.category ?? "—")}</td>
-                  <td>{presetId ? escapeControl(presetId) : "Custom"}</td>
+                  <td className="col-secondary">{escapeControl(p.category ?? "—")}</td>
+                  <td className="col-secondary">{presetId ? escapeControl(presetId) : "Custom"}</td>
                 </tr>
               );
             })}
