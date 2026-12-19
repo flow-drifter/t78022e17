@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { icons } from "./icons";
 import { pages, preset, session } from "./model";
 import { readQueryWindow, writeQueryWindow } from "./period";
-import { livePathOf, readLiveRoute, routeModes } from "./routes";
+import { CREATE_ID, livePathOf, readLiveRoute, routeModes } from "./routes";
 import { fieldPath, settingIndex } from "./setting-search";
 import { settingsSections } from "./settings";
 
@@ -95,6 +95,21 @@ describe("console routes, links, and icon registry", () => {
     // Malformed percent-encoding falls back without throwing.
     expect(() => readLiveRoute({ pathname: "/alerts/%E0%A4%A", search: "" })).not.toThrow();
     expect(readLiveRoute({ pathname: "/alerts/%E0%A4%A", search: "" }).id).toBe("%E0%A4%A");
+
+    // Forward zones creation route uses /new/zones and stays distinct from valid slug ID "new".
+    expect(livePathOf({ page: "zones", id: CREATE_ID, search: "" })).toBe("/new/zones");
+    expect(readLiveRoute({ pathname: "/new/zones", search: "" })).toEqual({
+      page: "zones",
+      id: CREATE_ID,
+      tab: undefined,
+      search: "",
+    });
+    expect(readLiveRoute({ pathname: "/zones/new", search: "" })).toEqual({
+      page: "zones",
+      id: "new",
+      tab: undefined,
+      search: "",
+    });
   });
 });
 

@@ -1581,7 +1581,7 @@ function GroupSettingsForm({
   );
 }
 
-function NewUpstreamGroupDialog({
+export function NewUpstreamGroupDialog({
   open,
   onOpenChange,
   presets,

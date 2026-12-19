@@ -24,6 +24,7 @@ import type {
   EdgeView,
   FeedDef,
   FeedProviderDef,
+  ForwardZoneDef,
   LookupProviderDef,
   NetworkView,
   ProfileDef,
@@ -75,7 +76,7 @@ import { LiveQueryInspector } from "./query-inspector";
 import { LiveQueueInspector, LiveQueuesPage } from "./queues";
 import { LiveBackupPage, LiveLanCaPage } from "./recovery";
 import { secretDisplayName } from "./references";
-import { NotFoundPage, UnavailablePage } from "./resources";
+import { NotFoundPage } from "./resources";
 import { LiveSecretInspector, LiveSecretsPage } from "./secrets";
 import { LIVE_SETTINGS_FIELDS, LiveSettingsPage } from "./settings";
 import {
@@ -94,6 +95,7 @@ import {
   LiveUpstreamInspector,
   LiveUpstreamsPage,
 } from "./upstreams";
+import { LiveForwardZoneInspector, LiveForwardZonesPage } from "./zones";
 
 interface FinderResult {
   page: Page;
@@ -271,6 +273,25 @@ function collectProxyFinderResults(proxies: readonly ProxyDef[] | undefined, nee
   return capFinderGroup("proxies", matches, term);
 }
 
+function collectForwardZoneFinderResults(
+  zones: readonly ForwardZoneDef[] | undefined,
+  needle: string,
+  term: string,
+): FinderResult[] {
+  const matches: FinderResult[] = [];
+  for (const z of zones ?? []) {
+    const id = z.id ?? "";
+    const label = z.zone || id;
+    if (
+      id &&
+      [label, id, z.group].some((v) => typeof v === "string" && v.toLowerCase().includes(needle))
+    ) {
+      matches.push({ page: "zones", id, name: escapeControl(label), detail: "Forward zone" });
+    }
+  }
+  return capFinderGroup("zones", matches, term);
+}
+
 interface FinderData {
   edges?: EdgeView[];
   profiles?: ProfileDef[];
@@ -280,6 +301,7 @@ interface FinderData {
   providers?: FeedProviderDef[];
   upstreams?: { id?: string; name?: string }[];
   groups?: { id?: string; name?: string }[];
+  zones?: ForwardZoneDef[];
   lookups?: LookupProviderDef[];
   alerts?: Alert[];
   secrets?: SecretView[];
@@ -310,6 +332,7 @@ function buildFinderResults(term: string, data: FinderData): FinderResult[] {
     collectNamedFinderResults(data.providers, "providers", "Feed providers", needle, trimmed),
     collectNamedFinderResults(data.upstreams, "upstreams", "Upstream", needle, trimmed),
     collectNamedFinderResults(data.groups, "groups", "Upstream group", needle, trimmed),
+    collectForwardZoneFinderResults(data.zones, needle, trimmed),
     collectLookupFinderResults(data.lookups, needle, trimmed),
     collectAlertFinderResults(data.alerts, needle, trimmed),
     collectSecretFinderResults(data.secrets, needle, trimmed),
@@ -382,6 +405,7 @@ function LiveFinder({
   const bundlesQuery = useEntities("bundles");
   const upstreamsQuery = useEntities("upstreams");
   const groupsQuery = useEntities("upstream-groups");
+  const zonesQuery = useEntities("forward-zones");
   const proxiesQuery = useEntities("proxies");
   const lookupsQuery = useEntities("lookup-providers");
   const feedsQuery = useEntities("feeds");
@@ -401,6 +425,7 @@ function LiveFinder({
         providers: providersQuery.data,
         upstreams: upstreamsQuery.data,
         groups: groupsQuery.data,
+        zones: zonesQuery.data,
         lookups: lookupsQuery.data,
         alerts,
         secrets: secretsQuery.data,
@@ -418,6 +443,7 @@ function LiveFinder({
       providersQuery.data,
       upstreamsQuery.data,
       groupsQuery.data,
+      zonesQuery.data,
       lookupsQuery.data,
       alerts,
       secretsQuery.data,
@@ -690,6 +716,8 @@ function LiveInspectorContent({
       return <LiveUpstreamInspector key={id} upstreamId={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
     case "groups":
       return <LiveUpstreamGroupInspector key={id} groupId={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
+    case "zones":
+      return <LiveForwardZoneInspector key={id} zoneId={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
     case "secrets":
       return <LiveSecretInspector key={id} secretName={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
     case "stores":
@@ -873,6 +901,17 @@ function LivePageContent({
           go={go}
         />
       );
+    case "zones":
+      return (
+        <LiveForwardZonesPage
+          selectedId={id}
+          rowLink={rowLink("zones")}
+          selectRow={selectRow("zones")}
+          search={search}
+          onSearchChange={onSearchChange}
+          go={go}
+        />
+      );
     case "proxies":
       return (
         <LiveProxiesPage
@@ -928,8 +967,6 @@ function LivePageContent({
           go={go}
         />
       );
-    default:
-      return <UnavailablePage page={page} go={go} />;
   }
 }
 
@@ -1221,6 +1258,7 @@ function LiveAuthenticatedShell({
       page === "providers" ||
       page === "upstreams" ||
       page === "groups" ||
+      page === "zones" ||
       page === "proxies" ||
       page === "lookups" ||
       page === "secrets" ||
