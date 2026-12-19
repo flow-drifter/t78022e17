@@ -362,6 +362,10 @@ function validateEncryptedSettingGroup(
   return null;
 }
 
+function recordFieldError(errors: Record<string, string>, key: string, problem: string | null) {
+  if (problem) errors[key] = problem;
+}
+
 function validateDnsGroupEdits(
   edits: Record<string, EditValue>,
   view: SettingsView,
@@ -373,19 +377,17 @@ function validateDnsGroupEdits(
   const crosscheckEdited = Object.hasOwn(edits, "crosscheck.enabled") || Object.hasOwn(edits, "crosscheck.group");
   if (crosscheckEnabled && crosscheckEdited) {
     const group = String(resolveEffectiveSetting(view, edits, "crosscheck.group"));
-    const problem = validateCrosscheckGroupEdit(group, view, dnsGroups, readiness);
-    if (problem) errors["crosscheck.group"] = problem;
+    recordFieldError(errors, "crosscheck.group", validateCrosscheckGroupEdit(group, view, dnsGroups, readiness));
   }
   if (Object.hasOwn(edits, "dnssec.group")) {
     const group = String(resolveEffectiveSetting(view, edits, "dnssec.group") || "cloudflare");
-    const problem = validateEncryptedSettingGroup(group, dnsGroups, readiness);
-    if (problem) errors["dnssec.group"] = problem;
+    recordFieldError(errors, "dnssec.group", validateEncryptedSettingGroup(group, dnsGroups, readiness));
   }
   if (Object.hasOwn(edits, "resolver")) {
     const resolver = String(resolveEffectiveSetting(view, edits, "resolver") || SYSTEM_RESOLVER_SENTINEL);
-    const problem =
-      resolver === SYSTEM_RESOLVER_SENTINEL ? null : validateEncryptedSettingGroup(resolver, dnsGroups, readiness);
-    if (problem) errors.resolver = problem;
+    if (resolver !== SYSTEM_RESOLVER_SENTINEL) {
+      recordFieldError(errors, "resolver", validateEncryptedSettingGroup(resolver, dnsGroups, readiness));
+    }
   }
 }
 

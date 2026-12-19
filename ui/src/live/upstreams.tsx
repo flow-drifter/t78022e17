@@ -1773,6 +1773,36 @@ function GroupSettingsForm({
   );
 }
 
+function checkProposedGroupEligibility(
+  checkNeeded: boolean,
+  draft: GroupDraftState,
+  currentEffective: Record<string, unknown>,
+  allUpstreams: readonly UpstreamDef[],
+  dnsGroups: ReturnType<typeof classifyLiveDnsGroups>,
+  requirements: ProposedGroupRequirements | undefined,
+): string | null {
+  if (!checkNeeded) return null;
+  const currentMembers = extractPresetMembers(currentEffective).filter((m) => !draft.exclude.includes(m.slot));
+  const proposedMemberIds = [...currentMembers.map((m) => m.id), ...draft.upstreams];
+  const proposedUpstreams = [
+    ...allUpstreams,
+    ...currentMembers.flatMap((m) => (m.upstream ? [m.upstream] : [])),
+  ];
+  return dnsGroups.validateProposedGroup(
+    { upstreams: proposedMemberIds, proxy: draft.proxy ?? null },
+    proposedUpstreams,
+    requirements ?? {},
+  );
+}
+
+function validateGroupFormIdentity(name: string, computedId: string): { error?: string; idError?: string } {
+  if (!name.trim()) return { error: "Enter a name for the upstream group." };
+  if (!isSlug(computedId) || computedId.includes("--")) {
+    return { idError: 'Group ID must be a lowercase slug without "--".' };
+  }
+  return {};
+}
+
 export function UpstreamGroupCreateForm({
   requirements,
   submitLabel = "Create upstream group",
@@ -1872,68 +1902,69 @@ export function UpstreamGroupCreateForm({
     );
   }
 
+  const stillActive = () => !isActive || isActive();
+
+  async function resolvePresetForSubmit(): Promise<{
+    effective: Record<string, unknown>;
+    problem: string | null;
+  } | null> {
+    const presetKey = JSON.stringify(draft.preset);
+    if (!draft.preset || resolvedPresetKey === presetKey) {
+      return { effective, problem: presetProblem };
+    }
+    const view = await resolveUpstreamGroupDraft(buildGroupPayload(computedId, draft));
+    if (!stillActive()) return null;
+    const nextEffective = asRecord(view.effective);
+    const nextProblem = view.preset_problem ?? null;
+    setEffective(nextEffective);
+    setResolvedPresetKey(presetKey);
+    setPresetProblem(nextProblem);
+    return { effective: nextEffective, problem: nextProblem };
+  }
+
   async function handleSubmit(e: SyntheticEvent<HTMLFormElement>) {
     e.preventDefault();
     e.stopPropagation();
     if (submittingRef.current || saveGroup.isPending || !dataReady) return;
     setError("");
     setFieldErrors({});
-    const trimmedName = draft.name.trim();
-    if (!trimmedName) {
-      setError("Enter a name for the upstream group.");
+    const identity = validateGroupFormIdentity(draft.name, computedId);
+    if (identity.error) {
+      setError(identity.error);
       return;
     }
-    if (!isSlug(computedId) || computedId.includes("--")) {
-      setFieldErrors({ id: 'Group ID must be a lowercase slug without "--".' });
+    if (identity.idError) {
+      setFieldErrors({ id: identity.idError });
       return;
     }
 
     submittingRef.current = true;
     try {
-      let currentEffective = effective;
-      let currentPresetProblem = presetProblem;
-      const presetKey = JSON.stringify(draft.preset);
-      if (draft.preset && resolvedPresetKey !== presetKey) {
-        const view = await resolveUpstreamGroupDraft(buildGroupPayload(computedId, draft));
-        if (isActive && !isActive()) return;
-        currentEffective = asRecord(view.effective);
-        currentPresetProblem = view.preset_problem ?? null;
-        setEffective(currentEffective);
-        setResolvedPresetKey(presetKey);
-        setPresetProblem(currentPresetProblem);
-      }
-      if (currentPresetProblem) {
-        setError(currentPresetProblem);
+      const resolved = await resolvePresetForSubmit();
+      if (!resolved) return;
+      const eligibilityError = checkProposedGroupEligibility(
+        needsContext || baseDataLoaded,
+        draft,
+        resolved.effective,
+        allUpstreams,
+        dnsGroups,
+        requirements,
+      );
+      const validationError = resolved.problem ?? eligibilityError;
+      if (validationError) {
+        setError(validationError);
         return;
-      }
-
-      if (needsContext || baseDataLoaded) {
-        const currentMembers = extractPresetMembers(currentEffective).filter((m) => !draft.exclude.includes(m.slot));
-        const proposedMemberIds = [...currentMembers.map((m) => m.id), ...draft.upstreams];
-        const proposedUpstreams = [
-          ...allUpstreams,
-          ...currentMembers.flatMap((m) => (m.upstream ? [m.upstream] : [])),
-        ];
-        const eligibilityError = dnsGroups.validateProposedGroup(
-          { upstreams: proposedMemberIds, proxy: draft.proxy ?? null },
-          proposedUpstreams,
-          requirements ?? {},
-        );
-        if (eligibilityError) {
-          setError(eligibilityError);
-          return;
-        }
       }
 
       const body = buildGroupPayload(computedId, draft) as unknown as UpstreamGroupDef;
       await saveGroup.mutateAsync({ body });
-      if (isActive && !isActive()) return;
+      if (!stillActive()) return;
       notify("Upstream group created");
       onCreated(computedId);
     } catch (err) {
-      if (isActive && !isActive()) return;
+      if (!stillActive()) return;
       const mapped = mapWriteError(err);
-      if (Object.keys(mapped.fields).length > 0) setFieldErrors(mapped.fields);
+      setFieldErrors(mapped.fields);
       setError(mapped.message);
     } finally {
       submittingRef.current = false;
