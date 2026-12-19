@@ -994,3 +994,108 @@ fn conflict_refreshes_are_coalesced() {
         None
     );
 }
+
+#[test]
+fn ap_guard_targets_selects_only_tested_models_and_orders_by_mac() {
+    let mut i = inputs(standard());
+    let mut inv = site();
+    inv.devices = vec![
+        picket_api::unifi::DeviceInfo {
+            id: Some("gw-1".into()),
+            mac: "02:00:00:00:00:01".into(),
+            name: "Gateway".into(),
+            model: "UDMA6A8".into(),
+            kind: "udm".into(),
+            architecture: Some("aarch64".into()),
+            adoption: picket_api::unifi::Adoption::Adopted,
+            connected: true,
+            is_gateway: true,
+            ips: vec!["192.0.2.1".parse().unwrap()],
+            ..Default::default()
+        },
+        picket_api::unifi::DeviceInfo {
+            id: Some("ux-b".into()),
+            mac: "02:00:00:00:00:54".into(),
+            name: "Studio UX".into(),
+            model: "UX".into(),
+            kind: "udm".into(),
+            architecture: Some("aarch64".into()),
+            adoption: picket_api::unifi::Adoption::Adopted,
+            connected: true,
+            is_gateway: false,
+            ips: vec!["192.0.2.54".parse().unwrap()],
+            ..Default::default()
+        },
+        picket_api::unifi::DeviceInfo {
+            id: Some("ux-a".into()),
+            mac: "02:00:00:00:00:53".into(),
+            name: "Office UX".into(),
+            model: "UX".into(),
+            kind: "udm".into(),
+            architecture: Some("aarch64".into()),
+            adoption: picket_api::unifi::Adoption::Adopted,
+            connected: true,
+            is_gateway: false,
+            ips: vec!["2001:db8::53".parse().unwrap(), "192.0.2.53".parse().unwrap()],
+            ..Default::default()
+        },
+        // Untested AP model must be excluded.
+        picket_api::unifi::DeviceInfo {
+            id: Some("u6-1".into()),
+            mac: "02:00:00:00:00:60".into(),
+            name: "Hallway U6".into(),
+            model: "U6-Pro".into(),
+            kind: "uap".into(),
+            architecture: Some("aarch64".into()),
+            adoption: picket_api::unifi::Adoption::Adopted,
+            connected: true,
+            is_gateway: false,
+            ips: vec!["192.0.2.60".parse().unwrap()],
+            ..Default::default()
+        },
+        // Disconnected UX must be excluded.
+        picket_api::unifi::DeviceInfo {
+            id: Some("ux-off".into()),
+            mac: "02:00:00:00:00:55".into(),
+            name: "Offline UX".into(),
+            model: "UX".into(),
+            kind: "udm".into(),
+            architecture: Some("aarch64".into()),
+            adoption: picket_api::unifi::Adoption::Adopted,
+            connected: false,
+            is_gateway: false,
+            ips: vec!["192.0.2.55".parse().unwrap()],
+            ..Default::default()
+        },
+    ];
+    i.snapshots.get_mut("e1").unwrap().inventory = Arc::new(inv);
+
+    let targets = ap_guard_targets(&i, "e1").expect("fresh authorized snapshot");
+    assert_eq!(targets.len(), 3);
+    assert_eq!(targets[0].mac, "02:00:00:00:00:53");
+    assert_eq!(targets[0].ip, std::net::Ipv4Addr::new(192, 0, 2, 53));
+    assert!(targets[0].connected);
+    assert_eq!(targets[1].mac, "02:00:00:00:00:54");
+    assert_eq!(targets[1].ip, std::net::Ipv4Addr::new(192, 0, 2, 54));
+    assert!(targets[1].connected);
+    // Disconnected adopted UX remains listed with connected = false so pins/tokens survive reboots.
+    assert_eq!(targets[2].mac, "02:00:00:00:00:55");
+    assert!(!targets[2].connected);
+    assert!(ap_guard_targets(&i, "other-edge").is_none());
+
+    // Multi-site refusal withdraws AP guard target authority (None, not empty list).
+    let mut refused = i.clone();
+    refused.controllers.get_mut("e1").unwrap().multi_site_refused = true;
+    assert!(ap_guard_targets(&refused, "e1").is_none());
+
+    // Unknown adoption state withdraws AP guard target authority.
+    let mut no_adoption = i.clone();
+    no_adoption.snapshots.get_mut("e1").unwrap().adoption = false;
+    assert!(ap_guard_targets(&no_adoption, "e1").is_none());
+
+    // Expired snapshot withdraws AP guard target authority.
+    let mut expired = i.clone();
+    expired.now =
+        Timestamp::from_second(expired.snapshots["e1"].expires_at(&expired.controllers["e1"])).unwrap();
+    assert!(ap_guard_targets(&expired, "e1").is_none());
+}

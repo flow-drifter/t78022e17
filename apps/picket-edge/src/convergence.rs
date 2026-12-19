@@ -38,7 +38,8 @@ use async_trait::async_trait;
 
 use picket_api::edge_api::keys;
 use picket_api::edge_config::{
-    EdgeConfig, Flush, GrantedAllow, InstallNow, ReleaseOffer, RevokedAllows, SecretsRef,
+    ApGuardTarget, EdgeConfig, Flush, GrantedAllow, GuardReleaseOffer, InstallNow, MAX_AP_GUARD_TARGETS,
+    ReleaseOffer, RevokedAllows, SecretsRef,
 };
 use picket_api::logs::{Versions, event_kind};
 use picket_api::session::{ActivationFailure, ActivationState, ActivationStatus, Applied};
@@ -377,6 +378,11 @@ pub struct Requests {
     pub granted_allows: Vec<GrantedAllow>,
     /// The release offer with `install_now` joined to it, when both parse whole.
     pub release: Option<ReleaseOffer>,
+    /// Signed `picket-unifi-guard` release offered by core for AP deployments/updates.
+    pub guard_release: Option<GuardReleaseOffer>,
+    /// Tested AP-mode UniFi devices that core authorizes AP guard on (`None` when controller
+    /// authority is unavailable or snapshot is expired/unverified).
+    pub ap_guard_targets: Option<Vec<ApGuardTarget>>,
     /// The lookup providers the config runs, once it is at hand (`applied.flush_lookups` keeps
     /// their ids).
     pub lookup_providers: Vec<String>,
@@ -437,6 +443,18 @@ pub fn requests_of(v: &serde_json::Value) -> Requests {
         .map(|mut o| {
             o.install_now = install_now.filter(|i| i.version == o.version && i.blake3 == o.blake3);
             o
+        });
+    let guard_release = v
+        .get("guard_release")
+        .and_then(|g| Option::<GuardReleaseOffer>::deserialize(g).ok().flatten());
+    let ap_guard_targets = r
+        .and_then(|f| f.get("ap_guard_targets"))
+        .and_then(serde_json::Value::as_array)
+        .map(|a| {
+            a.iter()
+                .take(MAX_AP_GUARD_TARGETS)
+                .filter_map(|t| ApGuardTarget::deserialize(t).ok())
+                .collect()
         });
     // Controller writes one by one, like grants: a malformed one costs only itself.
     let controller = crate::controller::ControllerRequests {
@@ -499,6 +517,8 @@ pub fn requests_of(v: &serde_json::Value) -> Requests {
         revoked_allows,
         granted_allows,
         release,
+        guard_release,
+        ap_guard_targets,
         lookup_providers: Vec::new(),
         controller,
     }
@@ -1032,10 +1052,15 @@ impl Convergence {
             }
             // A release-only reply superseded the last manifest: no write under its grant.
             self.edge.controller.withdraw();
+            self.edge.ap_guard.withdraw();
             return;
         };
         self.apply_secrets(&f).await;
         self.edge.controller.set_requests(f.requests.controller.clone());
+        self.edge.ap_guard.set_desired(crate::ap_guard::ApGuardDesired {
+            guard_release: f.requests.guard_release.clone(),
+            targets: f.requests.ap_guard_targets.clone(),
+        });
         // Apply the assignment before requests and the config attempt so a renewed lease
         // arriving with a granted allow is already in place while requests (revocations,
         // flushes) still run before config activation (#154).
@@ -1535,6 +1560,7 @@ impl Convergence {
                     applied
                         .controller_nat_rules
                         .clone_from(&s.applied.controller_nat_rules);
+                    applied.ap_guard.clone_from(&s.applied.ap_guard);
                     s.set_applied(applied);
                 })
                 .await?;

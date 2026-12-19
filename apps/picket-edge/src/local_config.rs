@@ -88,6 +88,8 @@ pub struct LocalConfig {
     /// Which local processes' DNS queries are the gateway's own (#729,
     /// [`crate::gateway::origin`]): none by default.
     pub gateway_origin: crate::gateway::origin::OriginConfig,
+    /// Core-driven AP guard deployment and LAN HTTPS health receiver settings.
+    pub ap_guard: crate::ap_guard::ApGuardConfig,
 }
 
 impl Default for LocalConfig {
@@ -101,6 +103,7 @@ impl Default for LocalConfig {
             data_dir: None,
             unifi_webhook: None,
             gateway_origin: Default::default(),
+            ap_guard: Default::default(),
         }
     }
 }
@@ -197,12 +200,23 @@ struct Raw {
     data_dir: Option<PathBuf>,
     unifi_webhook: Option<RawWebhook>,
     gateway_origin: Option<crate::gateway::origin::OriginConfig>,
+    ap_guard: Option<RawApGuard>,
 }
 
 #[derive(Deserialize)]
 struct RawWebhook {
     listen: String,
     token: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RawApGuard {
+    enabled: Option<bool>,
+    listen: Option<String>,
+    report_url: Option<String>,
+    ssh_user: Option<String>,
+    ssh_key_path: Option<PathBuf>,
 }
 
 /// Parses and validates `edge.json` text.
@@ -260,7 +274,36 @@ pub fn parse(text: &[u8]) -> Result<LocalConfig> {
         g.validate().map_err(|e| anyhow!("edge.json: {e}"))?;
         c.gateway_origin = g;
     }
+    if let Some(a) = raw.ap_guard {
+        c.ap_guard = parse_ap_guard(a)?;
+    }
     Ok(c)
+}
+
+fn parse_ap_guard(raw: RawApGuard) -> Result<crate::ap_guard::ApGuardConfig> {
+    let listen = match raw.listen.filter(|s| !s.trim().is_empty()) {
+        Some(s) => Some(
+            s.trim()
+                .parse::<SocketAddr>()
+                .map_err(|_| anyhow!("edge.json: ap_guard.listen isn't ip:port"))?,
+        ),
+        None => None,
+    };
+    let cfg = crate::ap_guard::ApGuardConfig {
+        enabled: raw.enabled.unwrap_or(true),
+        listen,
+        report_url: raw
+            .report_url
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+        ssh_user: raw
+            .ssh_user
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
+        ssh_key_path: raw.ssh_key_path,
+    };
+    cfg.validate().map_err(|e| anyhow!("edge.json: {e}"))?;
+    Ok(cfg)
 }
 
 fn parse_webhook(w: RawWebhook) -> Result<crate::controller::webhook::WebhookConfig> {
@@ -654,5 +697,32 @@ mod tests {
         .unwrap_err();
         assert!(format!("{e:#}").contains("symlink"), "{e:#}");
         assert!(!real.join("edge.json").exists());
+    }
+
+    #[test]
+    fn ap_guard_config_defaults_and_validation() {
+        let def = parse(b"{}").unwrap();
+        assert!(def.ap_guard.enabled);
+        assert!(def.ap_guard.listen.is_none());
+
+        let ok = parse(
+            br#"{"ap_guard":{"enabled":true,"listen":"192.0.2.1:8449","report_url":"https://192.0.2.1:8449/ap-guard/report","ssh_user":"admin","ssh_key_path":"/data/picket/ap.key"}}"#,
+        )
+        .unwrap();
+        assert_eq!(ok.ap_guard.listen, Some("192.0.2.1:8449".parse().unwrap()));
+        assert_eq!(ok.ap_guard.ssh_user.as_deref(), Some("admin"));
+
+        // Port 0, unspecified listen without report_url, non-HTTPS off-loopback, wrong path, and relative paths are rejected.
+        for bad in [
+            r#"{"ap_guard":{"listen":"192.0.2.1:0"}}"#,
+            r#"{"ap_guard":{"listen":"0.0.0.0:8449"}}"#,
+            r#"{"ap_guard":{"report_url":"http://192.0.2.1:8449/ap-guard/report"}}"#,
+            r#"{"ap_guard":{"report_url":"https://192.0.2.1:8449/wrong"}}"#,
+            r#"{"ap_guard":{"ssh_key_path":"relative/key"}}"#,
+            r#"{"ap_guard":{"ssh_user":"-oProxyCommand=true"}}"#,
+            r#"{"ap_guard":{"ssh_user":"root;rm -rf /"}}"#,
+        ] {
+            assert!(parse(bad.as_bytes()).is_err(), "{bad}");
+        }
     }
 }

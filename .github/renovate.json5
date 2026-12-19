@@ -34,6 +34,14 @@
     {
       customType: "regex",
       managerFilePatterns: ["scripts/ci-versions.env"],
+      matchStrings: ["ZIG_VERSION=(?<currentValue>\\S+)\\nZIG_SHA256=\\S+\\nZIG_AARCH64_SHA256=(?<currentDigest>\\S+)"],
+      depNameTemplate: "zig-aarch64",
+      datasourceTemplate: "custom.zig-aarch64",
+      versioningTemplate: "semver",
+    },
+    {
+      customType: "regex",
+      managerFilePatterns: ["scripts/ci-versions.env"],
       matchStrings: ["CARGO_DEB_VERSION=(?<currentValue>\\S+)"],
       depNameTemplate: "cargo-deb",
       datasourceTemplate: "crate",
@@ -51,6 +59,12 @@
       defaultRegistryUrlTemplate: "https://ziglang.org/download/index.json",
       transformTemplates: [
         '{"releases": [$each($sift($, function($v, $k) { $k != "master" }), function($v, $k) { {"version": $k, "releaseTimestamp": $v.date, "digest": $lookup($v, "x86_64-linux").shasum} })]}',
+      ],
+    },
+    "zig-aarch64": {
+      defaultRegistryUrlTemplate: "https://ziglang.org/download/index.json",
+      transformTemplates: [
+        '{"releases": [$each($sift($, function($v, $k) { $k != "master" }), function($v, $k) { {"version": $k, "releaseTimestamp": $v.date, "digest": $lookup($v, "aarch64-linux").shasum} })]}',
       ],
     },
   },

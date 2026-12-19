@@ -50,6 +50,9 @@ pub mod keys {
     pub fn release(version: &str, arch: &str, file: &str) -> String {
         format!("releases/{version}/{arch}/{file}")
     }
+    pub fn guard_release(version: &str, arch: &str, file: &str) -> String {
+        format!("guard-releases/{version}/{arch}/{file}")
+    }
 }
 
 /// `POST /v1/csr` body.

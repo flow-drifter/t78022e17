@@ -621,6 +621,48 @@ pub async fn inputs(state: &AppState) -> CoreResult<Inputs> {
     Ok(inputs_from_rows(state, rows))
 }
 
+/// Tested AP-mode UniFi OS devices under `edge`'s controller that are eligible for automated
+/// `picket-unifi-guard` deployment and updates. Untested models are omitted, and `None` is
+/// returned when controller authority is refused, adoption state is unknown, or the snapshot is
+/// expired or dated ahead of core's clock so edges pause deploys without revoking pins or tokens.
+pub fn ap_guard_targets(inputs: &Inputs, edge: &str) -> Option<Vec<picket_api::edge_config::ApGuardTarget>> {
+    let controller = inputs.controller(edge)?;
+    if controller.multi_site_refused {
+        return None;
+    }
+    let snapshot = inputs.snapshots.get(edge)?;
+    if !snapshot.adoption
+        || snapshot.ahead_of(inputs.now)
+        || inputs.now.as_second() >= snapshot.expires_at(controller)
+    {
+        return None;
+    }
+    let mut targets: Vec<picket_api::edge_config::ApGuardTarget> = snapshot
+        .inventory
+        .devices
+        .iter()
+        .filter(|d| picket_api::unifi::is_tested_ap_guard_device(d))
+        .filter_map(|d| {
+            let ip = d.ips.iter().find_map(|ip| match ip {
+                std::net::IpAddr::V4(v4) => Some(*v4),
+                std::net::IpAddr::V6(_) => None,
+            })?;
+            Some(picket_api::edge_config::ApGuardTarget {
+                mac: d.mac.clone(),
+                device_id: d.id.clone(),
+                name: d.name.clone(),
+                model: d.model.clone(),
+                ip,
+                connected: d.connected,
+            })
+        })
+        .collect();
+    targets.sort_by(|a, b| a.mac.cmp(&b.mac));
+    targets.dedup_by(|a, b| a.mac == b.mac);
+    targets.truncate(picket_api::edge_config::MAX_AP_GUARD_TARGETS);
+    Some(targets)
+}
+
 /// A client or UniFi device an edge's controller lists with an ID.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
 pub struct KnownDevice {

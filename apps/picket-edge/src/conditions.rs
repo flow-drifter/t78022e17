@@ -29,6 +29,8 @@ pub enum Source {
     UnifiFiles,
     /// Local external health drop-in files under `/run/picket-health/*.json`.
     ExternalHealth,
+    /// Core-driven AP guard deployment and update worker.
+    ApGuard,
 }
 
 /// Each synced condition's reporters, with their details.

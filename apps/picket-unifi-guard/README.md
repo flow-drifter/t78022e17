@@ -153,21 +153,68 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
        `syslog-ng --syntax-only` with automatic rollback on failure, dropping the repetitive `/dpi`
        cgroup ML lookup failure lines (`dpi-flow-stats` / `ubios-udapi-server`) before fan-out to
        `messages`, `daemon.log`, and `error`.
+   - **Persistent Bluetooth Block (`bluetooth_block`):** enabled by default
+     (`"bluetooth_block": { "enabled": true }`) to keep onboard Bluetooth radios disabled across
+     reboots and UniFi OS updates without modifying Ubiquiti-owned files, touching Wi-Fi radios,
+     or disrupting `bluetooth.target` / `udapi-server.service`:
+     - Writes `/etc/modprobe.d/picket-unifi-guard-bluetooth.conf` (`alias net-pf-31 off` plus
+       `blacklist` and `install <module> /bin/false` for `bluetooth`, `btusb`, `hci_uart`,
+       `bnep`, `rfcomm`, `hidp`, and vendor HCI drivers) for UART-based gateways and kernels with
+       loadable modules. Qualcomm's `bt_rproc` driver is intentionally **not** blacklisted so
+       the kernel keeps its `remoteproc` handle to power off the bootloader-started M0 Bluetooth
+       subsystem cleanly on every boot while leaving Wi-Fi `remoteproc` devices untouched.
+     - Writes `/etc/udev/rules.d/90-picket-unifi-guard-bluetooth.rules` to deauthorize USB
+       Bluetooth devices/interfaces (`ATTR{authorized}="0"` on USB-IF class `e0/01/01|04` and
+       `DRIVER=="btusb"`), soft-block Bluetooth `rfkill` switches (`ATTR{state}="0"`), and stop
+       Qualcomm Bluetopia Bluetooth remoteproc devices (`SUBSYSTEM=="remoteproc"`,
+       `DRIVERS=="bt_rproc_driver"`, `ATTR{state}="stop"`), covering UniFi OS kernels with
+       built-in `bluetooth`/`btusb` (such as UCG-Fiber) as well as Qualcomm Bluetopia IPQ5018
+       devices (such as UniFi Express).
+     - Writes add-only systemd drop-ins at
+       `/etc/systemd/system/{bluetooth,bt,ble-http-transport,bluetooth-controller@,bt_hci}.service.d/picket-unifi-guard-bluetooth.conf`
+       (`ConditionPathExists=!<dropin>`) so `systemctl start`/`enable` from OS updates or
+       `udapi-server`'s `Wants=bluetooth.target` skips those services cleanly with exit `0`
+       instead of failing package scripts or leaving units masked.
+     - At runtime (`apply-files` and 10-minute `check --repair`), stops any active Bluetooth
+       units first (including `bt.service` and `bluetooth-controller@hciN`), stops any running
+       `bt_rproc_driver` remoteproc instances, soft-blocks Bluetooth `rfkill` switches,
+       deauthorizes USB Bluetooth devices/interfaces, brings down any remaining UP non-USB
+       `hci*` adapters, and unloads dynamically loaded Bluetooth modules from `/proc/modules`.
+       Set `"bluetooth_block": { "enabled": false }` to disable and remove the managed block
+       files.
    - `apply-files` (and `systemctl reload picket-unifi-guard-files.service`) reconciles all
      managed integration files live (testing nginx and syslog-ng configs with automatic rollback on
-     failure), and `check --repair` detects and restores missing or drifted files. Existing running
+     failure), and `check --repair` detects and restores missing or drifted files (and re-blocks
+     any Bluetooth drift if an OS update re-enables services, USB adapters, rfkill, HCI, or
+     modules). Existing running
      `unifi-core`, `mcagent`, and `linkcheck` processes are not restarted automatically during
      `apply-files`; restart them (or reboot) once to pick up new `production.yaml` overrides or
      systemd `LogFilterPatterns=` drop-ins.
 
-4. **Health Status Drop-in (Optional Picket Ops Alerts):**
+4. **Health Status Drop-in & AP Check-in Reporting:**
    - Each `check` run atomically writes `/run/picket-health/picket-unifi-guard.json` (`0644`),
-     recording `status` (`ok`, `repaired`, or `failed`), timestamps, and any failures or repaired
-     drift.
-   - If `picket-edge` is installed, its generic external health watcher reads `/run/picket-health/*.json`
-     and surfaces failures, stale checks, or hook repairs as native Picket System Health alerts
-     (`edge_external_health_failed`, `edge_external_health_repaired`). When `picket-unifi-guard`
-     is not installed or uninstalled, no file is present and Picket stays quiet.
+     recording `status` (`ok`, `repaired`, or `failed`), `guard_version`, timestamps, and any
+     failures or repaired drift.
+   - When `health_report.enabled` is `true` (used in AP mode), each `check` run also pushes the
+     report over pinned-TLS HTTPS (`Authorization: Bearer <token>`, `pin_sha256` required off
+     loopback) to `picket-edge`'s LAN AP guard receiver (`POST /ap-guard/report`).
+   - `picket-edge` reads `/run/picket-health/*.json` and `<data_dir>/ap-guards/reports/*.json`,
+     forwards positive status + `guard_version` entries to `picket-core` in `hello`/heartbeats,
+     and raises native Picket System Health alerts (`edge_external_health_failed`,
+     `edge_external_health_repaired`, `edge_ap_guard_deploy_failed`) on failures, staleness,
+     drift repair, or AP deployment errors. When no guards are installed, Picket stays quiet.
+
+5. **AP / Host-Only Mode (`"role": "ap"`, `egress.ap.example.json`):**
+   - Uses the same `aarch64` binary (built against glibc `2.31` so it also runs on Debian 11
+     AP-mode UniFi OS devices such as UniFi Express `UX`).
+   - Skips gateway firewall (`*raw`/`*nat`), Layer 2 SNAT backstop, `watch`, and local console UI
+     injections; installs only `picket-unifi-guard-files.service` (wired into both
+     `multi-user.target` and `mesh-mode.target`, ordered `Before=bt.service ...`),
+     `picket-unifi-guard-check.service`, and `picket-unifi-guard-check.timer`.
+   - Enforces a tested-model allowlist (`UX` / `systemid=a667` via `/proc/ubnthal/system.info`;
+     override only explicitly with `--allow-untested-model`). When bundled with `picket-core`,
+     `picket-core` and `picket-edge` automatically deploy and update AP guard on adopted tested
+     AP models and leave untested models untouched.
 
 ## Known Limitations
 
@@ -205,10 +252,10 @@ cargo clippy -p picket-unifi-guard --all-targets --locked -- -D warnings
 cargo test -p picket-unifi-guard --locked
 ```
 
-Cross-compile for a UniFi OS `aarch64` gateway (Debian 13 / glibc 2.41):
+Cross-compile for UniFi OS `aarch64` gateways (Debian 13) and AP-mode devices (Debian 11 / glibc 2.31):
 
 ```sh
-cargo zigbuild -p picket-unifi-guard --release --locked --target aarch64-unknown-linux-gnu.2.41
+cargo zigbuild -p picket-unifi-guard --release --locked --target aarch64-unknown-linux-gnu.2.31
 aarch64-linux-gnu-strip --strip-all target/aarch64-unknown-linux-gnu/release/picket-unifi-guard
 ```
 

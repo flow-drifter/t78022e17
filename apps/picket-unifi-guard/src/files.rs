@@ -11,6 +11,13 @@ use picket_unifi::ledger::{
     check_tracked_host_file, find_untracked_host_files, sha256_hex,
 };
 
+use crate::bluetooth::{
+    BLUETOOTH_SYSTEMD_UNITS, BluetoothControl, BluetoothEnforceSummary, BluetoothPaths,
+    KEY_BLUETOOTH_MODPROBE, KEY_BLUETOOTH_UDEV, SystemBluetooth, bluetooth_systemd_dropin_path,
+    bluetooth_systemd_key, enforce_bluetooth_runtime, inspect_bluetooth_runtime, modprobe_bluetooth_path,
+    render_bluetooth_systemd_dropin, render_modprobe_bluetooth_conf, render_udev_bluetooth_rules,
+    udev_bluetooth_path, verify_bluetooth_runtime,
+};
 use crate::config::{
     ConsoleBadgeConfig, ConsoleCspConfig, DEFAULT_CONSOLE_BADGE_JS_PATH, DEFAULT_PUBLIC_STATUS_FILE,
     DEFAULT_SYSTEMD_DIR, DEFAULT_UNIFI_UIDB_SEED_PATH, GuardConfig, UidbLoopbackConfig,
@@ -112,8 +119,11 @@ pub struct ApplyFilesSummary {
     pub uidb_skipped_no_source: bool,
     pub override_changed: bool,
     pub systemd_reloaded: bool,
+    pub systemd_logfilters_changed: bool,
     pub systemd_skipped_unsupported: bool,
     pub syslog_ng_reloaded: bool,
+    pub udev_reloaded: bool,
+    pub bluetooth_enforced: BluetoothEnforceSummary,
     pub refused_removals: Vec<String>,
 }
 
@@ -225,6 +235,7 @@ pub struct ManagedFileControls<'a> {
     pub nginx: &'a dyn NginxControl,
     pub systemd: &'a dyn SystemdControl,
     pub syslog_ng: &'a dyn SyslogNgControl,
+    pub bluetooth: &'a dyn BluetoothControl,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -236,6 +247,7 @@ pub struct ManagedFilePaths<'a> {
     pub uidb_seed_path: &'a Path,
     pub systemd_runtime_dir: &'a Path,
     pub syslog_ng_conf_d: &'a Path,
+    pub bluetooth: BluetoothPaths<'a>,
     pub systemd_dir: Option<&'a Path>,
     pub state_path: Option<&'a Path>,
 }
@@ -250,6 +262,7 @@ impl Default for ManagedFilePaths<'static> {
             uidb_seed_path: Path::new(DEFAULT_UNIFI_UIDB_SEED_PATH),
             systemd_runtime_dir: Path::new(DEFAULT_SYSTEMD_RUNTIME_DIR),
             syslog_ng_conf_d: Path::new(DEFAULT_SYSLOG_NG_CONF_D),
+            bluetooth: BluetoothPaths::default(),
             systemd_dir: None,
             state_path: None,
         }
@@ -1366,6 +1379,9 @@ fn reconcile_systemd_log_filters(
         }
         summary.systemd_reloaded = true;
     }
+    if !batch.backups.is_empty() {
+        summary.systemd_logfilters_changed = true;
+    }
 
     commit_host_file_updates_locked(
         state_path,
@@ -1529,6 +1545,351 @@ fn reconcile_syslog_ng_filter(
     Ok(())
 }
 
+fn apply_persistent_host_file(
+    target: &Path,
+    logical_key: &str,
+    desired: Option<&str>,
+    label: &'static str,
+    ledger: LedgerAccess<'_>,
+    batch: &mut ReconcileBatch,
+) -> Result<()> {
+    let prev = read_existing_file(target)?;
+    match desired {
+        Some(content) => {
+            if prev.as_deref() != Some(content) {
+                ensure_safe_to_overwrite(target, prev.as_deref(), label, ledger.as_loaded())?;
+                atomic_write_0644(target, content)?;
+                batch.backups.push(FileBackup {
+                    path: target.to_path_buf(),
+                    prev,
+                    label,
+                });
+                batch.written.push(target.to_path_buf());
+            }
+            batch.upserts.push(make_tracked_host_file(
+                logical_key,
+                target,
+                content,
+                FileLifecycle::Persistent,
+            ));
+        }
+        None => match check_remove_tracked_file(target, ledger)? {
+            TrackedRemoveAction::Delete => {
+                if let Some(old) = prev {
+                    fs::remove_file(target)
+                        .with_context(|| format!("failed removing {label} {}", target.display()))?;
+                    batch.backups.push(FileBackup {
+                        path: target.to_path_buf(),
+                        prev: Some(old),
+                        label,
+                    });
+                    batch.removed.push(target.to_path_buf());
+                }
+                batch
+                    .removed_ledger_paths
+                    .push(target.to_string_lossy().into_owned());
+            }
+            TrackedRemoveAction::DropMissing => {
+                batch
+                    .removed_ledger_paths
+                    .push(target.to_string_lossy().into_owned());
+            }
+            TrackedRemoveAction::RefuseModified => {
+                batch.refused_errors.push(format!(
+                    "refusing to delete externally modified tracked {label} {} \
+                     (SHA-256 differs from state ledger)",
+                    target.display()
+                ));
+            }
+            TrackedRemoveAction::Untracked => {}
+        },
+    }
+    Ok(())
+}
+
+fn reconcile_bluetooth_modprobe(
+    enabled: bool,
+    modprobe_dir: &Path,
+    state_path: Option<&Path>,
+    summary: &mut ApplyFilesSummary,
+) -> Result<()> {
+    if enabled {
+        fs::create_dir_all(modprobe_dir)
+            .with_context(|| format!("cannot create {}", modprobe_dir.display()))?;
+    } else if !path_is_dir(modprobe_dir) {
+        return Ok(());
+    }
+    let mut locked = lock_and_load_ledger_best_effort(state_path)?;
+    let target = modprobe_bluetooth_path(modprobe_dir);
+    let desired = enabled.then(render_modprobe_bluetooth_conf);
+
+    let mut batch = ReconcileBatch::new();
+    apply_persistent_host_file(
+        &target,
+        KEY_BLUETOOTH_MODPROBE,
+        desired.as_deref(),
+        "Bluetooth modprobe blacklist",
+        locked.access(),
+        &mut batch,
+    )?;
+
+    commit_host_file_updates_locked(
+        state_path,
+        &mut locked,
+        &batch.upserts,
+        &batch.removed_ledger_paths,
+    )?;
+    summary.changed_paths.extend(batch.written);
+    summary.removed_paths.extend(batch.removed);
+    summary.refused_removals.extend(batch.refused_errors);
+    Ok(())
+}
+
+fn reconcile_bluetooth_udev(
+    enabled: bool,
+    udev_rules_dir: &Path,
+    bluetooth: &dyn BluetoothControl,
+    reload: bool,
+    state_path: Option<&Path>,
+    summary: &mut ApplyFilesSummary,
+) -> Result<()> {
+    if enabled {
+        fs::create_dir_all(udev_rules_dir)
+            .with_context(|| format!("cannot create {}", udev_rules_dir.display()))?;
+    } else if !path_is_dir(udev_rules_dir) {
+        return Ok(());
+    }
+    let mut locked = lock_and_load_ledger_best_effort(state_path)?;
+    let target = udev_bluetooth_path(udev_rules_dir);
+    let desired = enabled.then(render_udev_bluetooth_rules);
+
+    let mut batch = ReconcileBatch::new();
+    apply_persistent_host_file(
+        &target,
+        KEY_BLUETOOTH_UDEV,
+        desired,
+        "Bluetooth udev rules",
+        locked.access(),
+        &mut batch,
+    )?;
+
+    if !batch.backups.is_empty() && reload {
+        if let Err(err) = bluetooth.reload_udev_rules() {
+            rollback_all(&batch.backups);
+            return Err(err.context("udev rules reload failed after updating Bluetooth rules; rolled back"));
+        }
+        summary.udev_reloaded = true;
+    }
+
+    commit_host_file_updates_locked(
+        state_path,
+        &mut locked,
+        &batch.upserts,
+        &batch.removed_ledger_paths,
+    )?;
+    summary.changed_paths.extend(batch.written);
+    summary.removed_paths.extend(batch.removed);
+    summary.refused_removals.extend(batch.refused_errors);
+    Ok(())
+}
+
+fn apply_bluetooth_systemd_dropin(
+    systemd_dir: &Path,
+    unit: &str,
+    enabled: bool,
+    ledger: LedgerAccess<'_>,
+    batch: &mut ReconcileBatch,
+    created_dirs: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let dropin_dir = systemd_dir.join(format!("{unit}.d"));
+    let target = bluetooth_systemd_dropin_path(systemd_dir, unit);
+    let prev = read_existing_file(&target)?;
+
+    if enabled {
+        let template = render_bluetooth_systemd_dropin(&target);
+        if prev.as_deref() == Some(template.as_str()) {
+            batch.upserts.push(make_tracked_host_file(
+                bluetooth_systemd_key(unit),
+                &target,
+                &template,
+                FileLifecycle::Persistent,
+            ));
+            return Ok(());
+        }
+        ensure_safe_to_overwrite(
+            &target,
+            prev.as_deref(),
+            "Bluetooth systemd drop-in",
+            ledger.as_loaded(),
+        )?;
+        let dir_existed = dropin_dir
+            .try_exists()
+            .with_context(|| format!("cannot stat {}", dropin_dir.display()))?;
+        ensure_dir_0755(&dropin_dir)?;
+        if !dir_existed {
+            created_dirs.push(dropin_dir);
+        }
+        atomic_write_0644(&target, &template)?;
+        batch.backups.push(FileBackup {
+            path: target.clone(),
+            prev,
+            label: "Bluetooth systemd drop-in",
+        });
+        batch.upserts.push(make_tracked_host_file(
+            bluetooth_systemd_key(unit),
+            &target,
+            &template,
+            FileLifecycle::Persistent,
+        ));
+        batch.written.push(target);
+    } else {
+        match check_remove_tracked_file(&target, ledger)? {
+            TrackedRemoveAction::Delete => {
+                let Some(old) = prev else {
+                    batch
+                        .removed_ledger_paths
+                        .push(target.to_string_lossy().into_owned());
+                    return Ok(());
+                };
+                fs::remove_file(&target).with_context(|| {
+                    format!("failed removing Bluetooth systemd drop-in {}", target.display())
+                })?;
+                batch.backups.push(FileBackup {
+                    path: target.clone(),
+                    prev: Some(old),
+                    label: "Bluetooth systemd drop-in",
+                });
+                remove_empty_dir_best_effort(&dropin_dir)?;
+                batch
+                    .removed_ledger_paths
+                    .push(target.to_string_lossy().into_owned());
+                batch.removed.push(target);
+            }
+            TrackedRemoveAction::DropMissing => {
+                batch
+                    .removed_ledger_paths
+                    .push(target.to_string_lossy().into_owned());
+            }
+            TrackedRemoveAction::RefuseModified => {
+                batch.refused_errors.push(format!(
+                    "refusing to delete externally modified tracked Bluetooth systemd drop-in {} \
+                     (SHA-256 differs from state ledger)",
+                    target.display()
+                ));
+            }
+            TrackedRemoveAction::Untracked => {}
+        }
+    }
+    Ok(())
+}
+
+fn reconcile_bluetooth_systemd_dropins(
+    enabled: bool,
+    systemd_dir: Option<&Path>,
+    systemd_runtime_dir: &Path,
+    systemd: &dyn SystemdControl,
+    reload: bool,
+    state_path: Option<&Path>,
+    summary: &mut ApplyFilesSummary,
+) -> Result<()> {
+    let Some(raw_systemd_dir) = systemd_dir else {
+        return Ok(());
+    };
+    let abs_systemd = crate::install::normalize_absolute(raw_systemd_dir)?;
+    if !path_is_dir(&abs_systemd) {
+        return Ok(());
+    }
+    let mut locked = lock_and_load_ledger_best_effort(state_path)?;
+
+    let mut batch = ReconcileBatch::new();
+    let mut created_dirs: Vec<PathBuf> = Vec::new();
+
+    for unit in BLUETOOTH_SYSTEMD_UNITS {
+        if let Err(err) = apply_bluetooth_systemd_dropin(
+            &abs_systemd,
+            unit,
+            enabled,
+            locked.access(),
+            &mut batch,
+            &mut created_dirs,
+        ) {
+            rollback_systemd_dropins(&batch.backups, &created_dirs);
+            return Err(err);
+        }
+    }
+
+    if !batch.backups.is_empty() && reload && path_is_dir(systemd_runtime_dir) {
+        if let Err(err) = systemd.daemon_reload() {
+            rollback_systemd_dropins(&batch.backups, &created_dirs);
+            return Err(err.context(
+                "systemctl daemon-reload failed after updating Bluetooth systemd drop-ins; rolled back",
+            ));
+        }
+        summary.systemd_reloaded = true;
+    }
+
+    commit_host_file_updates_locked(
+        state_path,
+        &mut locked,
+        &batch.upserts,
+        &batch.removed_ledger_paths,
+    )?;
+    summary.changed_paths.extend(batch.written);
+    summary.removed_paths.extend(batch.removed);
+    summary.refused_removals.extend(batch.refused_errors);
+    Ok(())
+}
+
+fn reconcile_bluetooth_block(
+    enabled: bool,
+    paths: ManagedFilePaths<'_>,
+    controls: &ManagedFileControls<'_>,
+    reload: bool,
+    summary: &mut ApplyFilesSummary,
+) -> Result<()> {
+    let mut errors = Vec::new();
+    if let Err(err) =
+        reconcile_bluetooth_modprobe(enabled, paths.bluetooth.modprobe_dir, paths.state_path, summary)
+    {
+        errors.push(format!("{err:#}"));
+    }
+    if let Err(err) = reconcile_bluetooth_udev(
+        enabled,
+        paths.bluetooth.udev_rules_dir,
+        controls.bluetooth,
+        reload,
+        paths.state_path,
+        summary,
+    ) {
+        errors.push(format!("{err:#}"));
+    }
+    if let Err(err) = reconcile_bluetooth_systemd_dropins(
+        enabled,
+        paths.systemd_dir,
+        paths.systemd_runtime_dir,
+        controls.systemd,
+        reload,
+        paths.state_path,
+        summary,
+    ) {
+        errors.push(format!("{err:#}"));
+    }
+    if enabled && reload {
+        match enforce_bluetooth_runtime(
+            paths.bluetooth,
+            path_is_dir(paths.systemd_runtime_dir),
+            controls.bluetooth,
+        ) {
+            Ok(enforced) => summary.bluetooth_enforced = enforced,
+            Err(err) => errors.push(format!("{err:#}")),
+        }
+    }
+    if !errors.is_empty() {
+        bail!("{}", errors.join("\n- "));
+    }
+    Ok(())
+}
+
 fn print_dry_run(cfg: &GuardConfig, paths: ManagedFilePaths<'_>, opts: ApplyFilesOptions) {
     let csp_target = csp_config_path(paths.csp.http_config_dir);
     if cfg.console_csp.enabled {
@@ -1637,6 +1998,39 @@ fn print_dry_run(cfg: &GuardConfig, paths: ManagedFilePaths<'_>, opts: ApplyFile
             syslog_target.display()
         );
     }
+
+    let modprobe_target = modprobe_bluetooth_path(paths.bluetooth.modprobe_dir);
+    let udev_target = udev_bluetooth_path(paths.bluetooth.udev_rules_dir);
+    if cfg.bluetooth_block.enabled {
+        println!(
+            "\n=== Bluetooth modprobe blacklist ({}) ===\n{}",
+            modprobe_target.display(),
+            render_modprobe_bluetooth_conf().trim_end()
+        );
+        println!(
+            "\n=== Bluetooth udev rules ({}) ===\n{}",
+            udev_target.display(),
+            render_udev_bluetooth_rules().trim_end()
+        );
+        if let Some(systemd_dir) = paths.systemd_dir {
+            let abs_systemd =
+                crate::install::normalize_absolute(systemd_dir).unwrap_or_else(|_| systemd_dir.to_path_buf());
+            for unit in BLUETOOTH_SYSTEMD_UNITS {
+                let target = bluetooth_systemd_dropin_path(&abs_systemd, unit);
+                println!(
+                    "\n=== Bluetooth systemd drop-in ({}) ===\n{}",
+                    target.display(),
+                    render_bluetooth_systemd_dropin(&target).trim_end()
+                );
+            }
+        }
+    } else {
+        println!(
+            "\n=== Bluetooth block disabled (would remove {}, {}, and Bluetooth systemd drop-ins) ===",
+            modprobe_target.display(),
+            udev_target.display()
+        );
+    }
 }
 
 pub fn apply_managed_files_with(
@@ -1659,6 +2053,91 @@ pub(crate) fn repair_managed_files_with(
     apply_managed_files_inner(cfg, paths, controls, opts, false)
 }
 
+fn resolve_uidb_active(
+    cfg: &GuardConfig,
+    paths: ManagedFilePaths<'_>,
+    opts: ApplyFilesOptions,
+    summary: &mut ApplyFilesSummary,
+    errors: &mut Vec<String>,
+) -> bool {
+    if !cfg.uidb_loopback.enabled {
+        return false;
+    }
+    let source_path = Path::new(&cfg.uidb_loopback.source_path);
+    let available = match ensure_uidb_source_seeded(source_path, paths.uidb_seed_path) {
+        Ok((available, seeded)) => {
+            summary.uidb_seeded = seeded;
+            if !available {
+                summary.uidb_skipped_no_source = true;
+            }
+            available
+        }
+        Err(err) => {
+            errors.push(format!("{err:#}"));
+            return false;
+        }
+    };
+    if !available {
+        return false;
+    }
+    // Skip the UIDB nginx site if production.yaml is owned by the operator (also checked
+    // read-only in --http-only mode so ExecStartPre never serves an unused loopback endpoint).
+    let precheck = if opts.http_only {
+        check_uidb_override_unmanaged(paths.unifi_core_overrides_dir)
+    } else {
+        precheck_uidb_override_writable(paths.unifi_core_overrides_dir)
+    };
+    if let Err(err) = precheck {
+        if !opts.http_only {
+            errors.push(format!("{err:#}"));
+        }
+        return false;
+    }
+    true
+}
+
+fn apply_gateway_host_files(
+    cfg: &GuardConfig,
+    uidb_override: Option<Option<&UidbLoopbackConfig>>,
+    paths: ManagedFilePaths<'_>,
+    controls: &ManagedFileControls<'_>,
+    reload: bool,
+    summary: &mut ApplyFilesSummary,
+    errors: &mut Vec<String>,
+) {
+    // Avoid writing production.yaml pointing at loopback if nginx rejected site-picket-uidb.conf.
+    if let Some(uidb_cfg) = uidb_override
+        && let Err(err) = reconcile_uidb_override(
+            uidb_cfg,
+            paths.unifi_core_overrides_dir,
+            paths.state_path,
+            summary,
+        )
+    {
+        errors.push(format!("{err:#}"));
+    }
+    if let Err(err) = reconcile_systemd_log_filters(
+        cfg.log_filters.systemd,
+        paths.systemd_runtime_dir,
+        controls.systemd,
+        reload,
+        paths.state_path,
+        summary,
+    ) {
+        errors.push(format!("{err:#}"));
+    }
+    if let Err(err) = reconcile_syslog_ng_filter(
+        cfg.log_filters.syslog_ng,
+        paths.syslog_ng_conf_d,
+        controls.syslog_ng,
+        reload,
+        paths.state_path,
+        summary,
+    ) {
+        errors.push(format!("{err:#}"));
+    }
+}
+
 fn apply_managed_files_inner(
     cfg: &GuardConfig,
     paths: ManagedFilePaths<'_>,
@@ -1676,90 +2155,47 @@ fn apply_managed_files_inner(
 
     let mut summary = ApplyFilesSummary::default();
     let mut errors: Vec<String> = Vec::new();
-
-    let source_path = Path::new(&cfg.uidb_loopback.source_path);
-    let mut uidb_active = if cfg.uidb_loopback.enabled {
-        match ensure_uidb_source_seeded(source_path, paths.uidb_seed_path) {
-            Ok((available, seeded)) => {
-                summary.uidb_seeded = seeded;
-                if !available {
-                    summary.uidb_skipped_no_source = true;
-                }
-                available
-            }
-            Err(err) => {
-                errors.push(format!("{err:#}"));
-                false
-            }
-        }
-    } else {
-        false
-    };
-
-    // Skip the UIDB nginx site if production.yaml is owned by the operator (also checked
-    // read-only in --http-only mode so ExecStartPre never serves an unused loopback endpoint).
-    if uidb_active {
-        let precheck = if opts.http_only {
-            check_uidb_override_unmanaged(paths.unifi_core_overrides_dir)
-        } else {
-            precheck_uidb_override_writable(paths.unifi_core_overrides_dir)
-        };
-        if let Err(err) = precheck {
-            uidb_active = false;
-            if !opts.http_only {
-                errors.push(format!("{err:#}"));
-            }
-        }
-    }
+    let uidb_active = resolve_uidb_active(cfg, paths, opts, &mut summary, &mut errors);
 
     let csp_cfg = cfg.console_csp.enabled.then_some(&cfg.console_csp);
     let badge_cfg = cfg.console_badge.enabled.then_some(cfg);
     let uidb_cfg = uidb_active.then_some(&cfg.uidb_loopback);
 
     let mut nginx_failed = false;
-    if let Err(err) = reconcile_nginx_files(
-        csp_cfg,
-        badge_cfg,
-        uidb_cfg,
-        paths,
-        controls.nginx,
-        opts.reload,
-        &mut summary,
-    ) {
+    if cfg.role == crate::config::Role::Gateway
+        && let Err(err) = reconcile_nginx_files(
+            csp_cfg,
+            badge_cfg,
+            uidb_cfg,
+            paths,
+            controls.nginx,
+            opts.reload,
+            &mut summary,
+        )
+    {
         nginx_failed = true;
         errors.push(format!("{err:#}"));
     }
 
     if !opts.http_only {
-        // Avoid writing production.yaml pointing at loopback if nginx rejected site-picket-uidb.conf.
-        if !(nginx_failed && uidb_active)
-            && let Err(err) = reconcile_uidb_override(
-                uidb_cfg,
-                paths.unifi_core_overrides_dir,
-                paths.state_path,
+        if cfg.role == crate::config::Role::Gateway {
+            let uidb_override = (!(nginx_failed && uidb_active)).then_some(uidb_cfg);
+            apply_gateway_host_files(
+                cfg,
+                uidb_override,
+                paths,
+                controls,
+                opts.reload,
                 &mut summary,
-            )
-        {
-            errors.push(format!("{err:#}"));
+                &mut errors,
+            );
         }
 
-        if let Err(err) = reconcile_systemd_log_filters(
-            cfg.log_filters.systemd,
-            paths.systemd_runtime_dir,
-            controls.systemd,
+        if let Err(err) = reconcile_bluetooth_block(
+            cfg.bluetooth_block.enabled,
+            paths,
+            controls,
             opts.reload,
-            paths.state_path,
-            &mut summary,
-        ) {
-            errors.push(format!("{err:#}"));
-        }
-
-        if let Err(err) = reconcile_syslog_ng_filter(
-            cfg.log_filters.syslog_ng,
-            paths.syslog_ng_conf_d,
-            controls.syslog_ng,
-            opts.reload,
-            paths.state_path,
             &mut summary,
         ) {
             errors.push(format!("{err:#}"));
@@ -1783,10 +2219,12 @@ pub fn with_system_controls<T>(f: impl FnOnce(&ManagedFileControls<'_>) -> T) ->
     let nginx = SystemNginx::default();
     let systemd = SystemSystemd;
     let syslog_ng = SystemSyslogNg;
+    let bluetooth = SystemBluetooth;
     let controls = ManagedFileControls {
         nginx: &nginx,
         systemd: &systemd,
         syslog_ng: &syslog_ng,
+        bluetooth: &bluetooth,
     };
     f(&controls)
 }
@@ -1838,6 +2276,9 @@ pub fn remove_managed_files_with(
     ) {
         errors.push(format!("{err:#}"));
     }
+    if let Err(err) = reconcile_bluetooth_block(false, paths, controls, true, &mut summary) {
+        errors.push(format!("{err:#}"));
+    }
     errors.extend(summary.refused_removals.iter().cloned());
     if !errors.is_empty() {
         bail!(
@@ -1874,6 +2315,16 @@ pub fn scan_untracked_host_files(
         WatchedDir {
             dir: paths.syslog_ng_conf_d,
             filename_prefixes: &["00-picket-unifi-guard", "picket-unifi-guard"],
+            scan_service_dropin_dirs: false,
+        },
+        WatchedDir {
+            dir: paths.bluetooth.modprobe_dir,
+            filename_prefixes: &["picket-unifi-guard"],
+            scan_service_dropin_dirs: false,
+        },
+        WatchedDir {
+            dir: paths.bluetooth.udev_rules_dir,
+            filename_prefixes: &["90-picket-unifi-guard", "picket-unifi-guard"],
             scan_service_dropin_dirs: false,
         },
     ];
@@ -1924,6 +2375,7 @@ struct OrphanReloadFlags {
     nginx: bool,
     systemd: bool,
     syslog_ng: bool,
+    udev: bool,
 }
 
 fn record_removed_orphan_scope(
@@ -1951,6 +2403,9 @@ fn record_removed_orphan_scope(
     }
     if p.starts_with(paths.syslog_ng_conf_d) {
         flags.syslog_ng = true;
+    }
+    if p.starts_with(paths.bluetooth.udev_rules_dir) {
+        flags.udev = true;
     }
 }
 
@@ -1983,6 +2438,11 @@ fn reload_services_after_orphan_cleanup(
             .and_then(|()| controls.syslog_ng.reload())
     {
         errors.push(format!("syslog-ng reload after orphan cleanup failed: {err:#}"));
+    }
+    if flags.udev
+        && let Err(err) = controls.bluetooth.reload_udev_rules()
+    {
+        errors.push(format!("udev rules reload after orphan cleanup failed: {err:#}"));
     }
 }
 
@@ -2228,6 +2688,59 @@ fn verify_log_filter_files(
     }
 }
 
+fn verify_bluetooth_block(
+    cfg: &GuardConfig,
+    paths: ManagedFilePaths<'_>,
+    controls: &ManagedFileControls<'_>,
+    tracker: &mut VerifyTracker<'_>,
+) {
+    let enabled = cfg.bluetooth_block.enabled;
+
+    if enabled || path_is_dir(paths.bluetooth.modprobe_dir) {
+        let p = modprobe_bluetooth_path(paths.bluetooth.modprobe_dir);
+        let expected = enabled.then(render_modprobe_bluetooth_conf);
+        tracker.check_file(&p, expected.as_deref(), "Bluetooth modprobe blacklist", false);
+    }
+
+    if enabled || path_is_dir(paths.bluetooth.udev_rules_dir) {
+        let p = udev_bluetooth_path(paths.bluetooth.udev_rules_dir);
+        tracker.check_file(
+            &p,
+            enabled.then(render_udev_bluetooth_rules),
+            "Bluetooth udev rules",
+            false,
+        );
+    }
+
+    if let Some(systemd_dir) = paths.systemd_dir {
+        match crate::install::normalize_absolute(systemd_dir) {
+            Ok(abs_systemd) if path_is_dir(&abs_systemd) => {
+                for unit in BLUETOOTH_SYSTEMD_UNITS {
+                    let p = bluetooth_systemd_dropin_path(&abs_systemd, unit);
+                    let expected = enabled.then(|| render_bluetooth_systemd_dropin(&p));
+                    tracker.check_file(&p, expected.as_deref(), "Bluetooth systemd drop-in", false);
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracker
+                    .out
+                    .failures
+                    .push(format!("cannot resolve systemd_dir for Bluetooth block: {err:#}"));
+            }
+        }
+    }
+
+    if enabled {
+        let runtime_failures = verify_bluetooth_runtime(
+            paths.bluetooth,
+            path_is_dir(paths.systemd_runtime_dir),
+            controls.bluetooth,
+        );
+        tracker.out.failures.extend(runtime_failures);
+    }
+}
+
 fn verify_retired_and_untracked_files(
     paths: ManagedFilePaths<'_>,
     ledger: &StateLedger,
@@ -2239,6 +2752,9 @@ fn verify_retired_and_untracked_files(
         "unifi_core:",
         "systemd_logfilter:",
         "syslog_ng:",
+        "bluetooth_modprobe:",
+        "bluetooth_udev:",
+        "bluetooth_systemd:",
     ];
     for entry in ledger.obsolete_host_files(&file_scopes, &tracker.known_paths) {
         match check_tracked_host_file(&entry) {
@@ -2325,84 +2841,87 @@ pub fn verify_managed_files_with(
         },
     };
 
-    // 1. Console CSP nginx drop-in
-    let csp_path = csp_config_path(paths.csp.http_config_dir);
-    let csp_expected = cfg
-        .console_csp
-        .enabled
-        .then(|| render_csp_nginx_conf(&cfg.console_csp, paths.csp));
-    tracker.check_file(&csp_path, csp_expected.as_deref(), "console CSP config", false);
+    if cfg.role == crate::config::Role::Gateway {
+        // 1. Console CSP nginx drop-in
+        let csp_path = csp_config_path(paths.csp.http_config_dir);
+        let csp_expected = cfg
+            .console_csp
+            .enabled
+            .then(|| render_csp_nginx_conf(&cfg.console_csp, paths.csp));
+        tracker.check_file(&csp_path, csp_expected.as_deref(), "console CSP config", false);
 
-    // 2. Console status badge nginx drop-in + script
-    let badge_active = if cfg.console_badge.enabled {
-        match controls.nginx.supports_sub_filter() {
-            Ok(supported) => supported,
-            Err(err) => {
-                eprintln!(
-                    "WARNING: cannot check nginx http_sub_module support: {err:#}; skipping console badge"
-                );
-                false
+        // 2. Console status badge nginx drop-in + script
+        let badge_active = if cfg.console_badge.enabled {
+            match controls.nginx.supports_sub_filter() {
+                Ok(supported) => supported,
+                Err(err) => {
+                    eprintln!(
+                        "WARNING: cannot check nginx http_sub_module support: {err:#}; skipping console badge"
+                    );
+                    false
+                }
             }
+        } else {
+            false
+        };
+        let ui_nginx_path = ui_nginx_config_path(paths.csp.http_config_dir);
+        let ui_nginx_expected = badge_active.then(|| render_console_ui_nginx_conf(cfg, paths));
+        tracker.check_file(
+            &ui_nginx_path,
+            ui_nginx_expected.as_deref(),
+            "console badge nginx config",
+            false,
+        );
+        let badge_js_expected = badge_active.then(|| render_console_badge_js(&cfg.console_badge));
+        tracker.check_file(
+            paths.badge_js_path,
+            badge_js_expected.as_deref(),
+            "console badge script",
+            false,
+        );
+
+        // 3. UIDB loopback mirror + nginx site + UniFi Core override
+        let source_path = Path::new(&cfg.uidb_loopback.source_path);
+        let source_exists = path_is_file(source_path);
+        let seed_exists = path_is_file(paths.uidb_seed_path);
+        let uidb_active = cfg.uidb_loopback.enabled && (source_exists || seed_exists);
+
+        if uidb_active && !source_exists {
+            tracker.out.failures.push(format!(
+                "uidb loopback mirror missing at {} (seed available at {}; run 'apply-files' or 'check --repair')",
+                source_path.display(),
+                paths.uidb_seed_path.display()
+            ));
         }
-    } else {
-        false
-    };
-    let ui_nginx_path = ui_nginx_config_path(paths.csp.http_config_dir);
-    let ui_nginx_expected = badge_active.then(|| render_console_ui_nginx_conf(cfg, paths));
-    tracker.check_file(
-        &ui_nginx_path,
-        ui_nginx_expected.as_deref(),
-        "console badge nginx config",
-        false,
-    );
-    let badge_js_expected = badge_active.then(|| render_console_badge_js(&cfg.console_badge));
-    tracker.check_file(
-        paths.badge_js_path,
-        badge_js_expected.as_deref(),
-        "console badge script",
-        false,
-    );
 
-    // 3. UIDB loopback mirror + nginx site + UniFi Core override
-    let source_path = Path::new(&cfg.uidb_loopback.source_path);
-    let source_exists = path_is_file(source_path);
-    let seed_exists = path_is_file(paths.uidb_seed_path);
-    let uidb_active = cfg.uidb_loopback.enabled && (source_exists || seed_exists);
+        let uidb_nginx_path = uidb_nginx_config_path(paths.csp.http_config_dir);
+        let uidb_nginx_expected = uidb_active.then(|| render_uidb_nginx_conf(&cfg.uidb_loopback));
+        tracker.check_file(
+            &uidb_nginx_path,
+            uidb_nginx_expected.as_deref(),
+            "uidb loopback nginx config",
+            false,
+        );
 
-    if uidb_active && !source_exists {
-        tracker.out.failures.push(format!(
-            "uidb loopback mirror missing at {} (seed available at {}; run 'apply-files' or 'check --repair')",
-            source_path.display(),
-            paths.uidb_seed_path.display()
-        ));
+        let uidb_yaml_path = uidb_override_path(paths.unifi_core_overrides_dir);
+        let uidb_yaml_expected = uidb_active.then(|| render_uidb_override_yaml(&cfg.uidb_loopback));
+        tracker.check_file(
+            &uidb_yaml_path,
+            uidb_yaml_expected.as_deref(),
+            "UniFi Core override",
+            true,
+        );
+
+        if (cfg.console_csp.enabled || badge_active || uidb_active) && !controls.nginx.is_running() {
+            tracker
+                .out
+                .failures
+                .push("managed nginx integration enabled, but nginx is not running".to_string());
+        }
+
+        verify_log_filter_files(cfg, paths, controls, &mut tracker);
     }
-
-    let uidb_nginx_path = uidb_nginx_config_path(paths.csp.http_config_dir);
-    let uidb_nginx_expected = uidb_active.then(|| render_uidb_nginx_conf(&cfg.uidb_loopback));
-    tracker.check_file(
-        &uidb_nginx_path,
-        uidb_nginx_expected.as_deref(),
-        "uidb loopback nginx config",
-        false,
-    );
-
-    let uidb_yaml_path = uidb_override_path(paths.unifi_core_overrides_dir);
-    let uidb_yaml_expected = uidb_active.then(|| render_uidb_override_yaml(&cfg.uidb_loopback));
-    tracker.check_file(
-        &uidb_yaml_path,
-        uidb_yaml_expected.as_deref(),
-        "UniFi Core override",
-        true,
-    );
-
-    if (cfg.console_csp.enabled || badge_active || uidb_active) && !controls.nginx.is_running() {
-        tracker
-            .out
-            .failures
-            .push("managed nginx integration enabled, but nginx is not running".to_string());
-    }
-
-    verify_log_filter_files(cfg, paths, controls, &mut tracker);
+    verify_bluetooth_block(cfg, paths, controls, &mut tracker);
 
     // 6. Check retired tracked files and Pass 2 untracked host files when ledger is configured.
     if let Some(ledger) = ledger.as_ref() {
@@ -2600,6 +3119,93 @@ fn print_syslog_ng_status(
     )
 }
 
+fn print_bluetooth_block_status(
+    cfg: &GuardConfig,
+    paths: ManagedFilePaths<'_>,
+    bluetooth: &dyn BluetoothControl,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    let enabled = cfg.bluetooth_block.enabled;
+    let label = if enabled { "enabled" } else { "disabled" };
+    writeln!(out, "bluetooth_block ({label}):")?;
+
+    let modprobe_target = modprobe_bluetooth_path(paths.bluetooth.modprobe_dir);
+    let modprobe_expected =
+        (enabled && path_is_dir(paths.bluetooth.modprobe_dir)).then(render_modprobe_bluetooth_conf);
+    writeln!(
+        out,
+        "  modprobe blacklist: {} ({})",
+        modprobe_target.display(),
+        if !path_is_dir(paths.bluetooth.modprobe_dir) {
+            "skipped (no modprobe.d)"
+        } else {
+            describe_file_state(&modprobe_target, modprobe_expected.as_deref(), false)
+        }
+    )?;
+
+    let udev_target = udev_bluetooth_path(paths.bluetooth.udev_rules_dir);
+    let udev_expected =
+        (enabled && path_is_dir(paths.bluetooth.udev_rules_dir)).then(render_udev_bluetooth_rules);
+    writeln!(
+        out,
+        "  udev rules: {} ({})",
+        udev_target.display(),
+        if !path_is_dir(paths.bluetooth.udev_rules_dir) {
+            "skipped (no udev/rules.d)"
+        } else {
+            describe_file_state(&udev_target, udev_expected, false)
+        }
+    )?;
+
+    if let Some(systemd_dir) = paths.systemd_dir
+        && let Ok(abs_systemd) = crate::install::normalize_absolute(systemd_dir)
+        && path_is_dir(&abs_systemd)
+    {
+        for unit in BLUETOOTH_SYSTEMD_UNITS {
+            let target = bluetooth_systemd_dropin_path(&abs_systemd, unit);
+            let expected = enabled.then(|| render_bluetooth_systemd_dropin(&target));
+            writeln!(
+                out,
+                "  systemd drop-in ({unit}): {} ({})",
+                target.display(),
+                describe_file_state(&target, expected.as_deref(), false)
+            )?;
+        }
+    }
+
+    let snap = inspect_bluetooth_runtime(paths.bluetooth, path_is_dir(paths.systemd_runtime_dir), bluetooth);
+    let usb_active = snap.usb_entries.iter().filter(|e| e.is_active()).count();
+    let usb_blocked = snap.usb_entries.len() - usb_active;
+    let rfkill_unblocked = snap.rfkill_entries.iter().filter(|e| !e.blocked).count();
+    let rfkill_blocked = snap.rfkill_entries.len() - rfkill_unblocked;
+    let rproc_active = snap.remoteproc_entries.iter().filter(|e| e.is_active()).count();
+    let rproc_offline = snap.remoteproc_entries.len() - rproc_active;
+    let runtime_state = if snap.active_services.is_empty()
+        && usb_active == 0
+        && rfkill_unblocked == 0
+        && rproc_active == 0
+        && snap.up_hci_adapters.is_empty()
+        && snap.loaded_modules.is_empty()
+        && snap.inspection_errors.is_empty()
+    {
+        "blocked"
+    } else {
+        "active/unblocked"
+    };
+    writeln!(
+        out,
+        "  runtime: {runtime_state} (services active={}, usb authorized={usb_active}/deauthorized={usb_blocked}, rfkill unblocked={rfkill_unblocked}/blocked={rfkill_blocked}, remoteproc active={rproc_active}/offline={rproc_offline}, hci up={}/{}, modules loaded={})",
+        snap.active_services.len(),
+        snap.up_hci_adapters.len(),
+        snap.hci_adapters.len(),
+        snap.loaded_modules.len()
+    )?;
+    for err in &snap.inspection_errors {
+        writeln!(out, "  inspection error: {err}")?;
+    }
+    Ok(())
+}
+
 fn print_managed_files_status_with(
     cfg: &GuardConfig,
     paths: ManagedFilePaths<'_>,
@@ -2612,6 +3218,7 @@ fn print_managed_files_status_with(
     print_uidb_status(cfg, paths, controls.nginx, out)?;
     print_systemd_log_filters_status(cfg, paths, controls.systemd, out)?;
     print_syslog_ng_status(cfg, paths, controls.syslog_ng, out)?;
+    print_bluetooth_block_status(cfg, paths, controls.bluetooth, out)?;
     if let Some(state_path) = paths.state_path {
         match load_ledger(state_path) {
             Ok(ledger) => {
@@ -2803,6 +3410,100 @@ mod tests {
         }
     }
 
+    struct NoopBluetooth;
+
+    impl BluetoothControl for NoopBluetooth {
+        fn active_services(&self) -> Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+
+        fn stop_service(&self, _unit: &str) -> Result<()> {
+            Ok(())
+        }
+
+        fn reload_udev_rules(&self) -> Result<()> {
+            Ok(())
+        }
+
+        fn unload_module(&self, _module: &str) -> Result<()> {
+            Ok(())
+        }
+
+        fn is_hci_up(&self, _hci: &str) -> Result<bool> {
+            Ok(false)
+        }
+
+        fn bring_hci_down(&self, _hci: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct FakeBluetooth {
+        active_services: RefCell<Vec<String>>,
+        up_hcis: RefCell<BTreeSet<String>>,
+        udev_reload_ok: bool,
+        calls: RefCell<Vec<String>>,
+        proc_modules_path: Option<PathBuf>,
+    }
+
+    impl FakeBluetooth {
+        fn new() -> Self {
+            Self {
+                active_services: RefCell::new(Vec::new()),
+                up_hcis: RefCell::new(BTreeSet::new()),
+                udev_reload_ok: true,
+                calls: RefCell::new(Vec::new()),
+                proc_modules_path: None,
+            }
+        }
+    }
+
+    impl BluetoothControl for FakeBluetooth {
+        fn active_services(&self) -> Result<Vec<String>> {
+            Ok(self.active_services.borrow().clone())
+        }
+
+        fn stop_service(&self, unit: &str) -> Result<()> {
+            self.calls.borrow_mut().push(format!("stop:{unit}"));
+            self.active_services.borrow_mut().retain(|u| u != unit);
+            Ok(())
+        }
+
+        fn reload_udev_rules(&self) -> Result<()> {
+            self.calls.borrow_mut().push("udev-reload".to_string());
+            if self.udev_reload_ok {
+                Ok(())
+            } else {
+                bail!("simulated udevadm control --reload-rules failure")
+            }
+        }
+
+        fn unload_module(&self, module: &str) -> Result<()> {
+            self.calls.borrow_mut().push(format!("rmmod:{module}"));
+            if let Some(ref proc_path) = self.proc_modules_path
+                && let Ok(text) = fs::read_to_string(proc_path)
+            {
+                let remaining: String = text
+                    .lines()
+                    .filter(|l| l.split_whitespace().next() != Some(module))
+                    .map(|l| format!("{l}\n"))
+                    .collect();
+                fs::write(proc_path, remaining).unwrap();
+            }
+            Ok(())
+        }
+
+        fn is_hci_up(&self, hci: &str) -> Result<bool> {
+            Ok(self.up_hcis.borrow().contains(hci))
+        }
+
+        fn bring_hci_down(&self, hci: &str) -> Result<()> {
+            self.calls.borrow_mut().push(format!("hci-down:{hci}"));
+            self.up_hcis.borrow_mut().remove(hci);
+            Ok(())
+        }
+    }
+
     struct TestEnv {
         _tmp: tempfile::TempDir,
         http_dir: PathBuf,
@@ -2813,6 +3514,15 @@ mod tests {
         uidb_mirror: PathBuf,
         systemd_dir: PathBuf,
         syslog_dir: PathBuf,
+        etc_systemd_dir: PathBuf,
+        modprobe_dir: PathBuf,
+        udev_rules_dir: PathBuf,
+        sys_usb_dir: PathBuf,
+        sys_btusb_unbind: PathBuf,
+        sys_bt_class: PathBuf,
+        sys_rfkill_dir: PathBuf,
+        sys_remoteproc_dir: PathBuf,
+        proc_modules: PathBuf,
         state_path: PathBuf,
     }
 
@@ -2827,6 +3537,15 @@ mod tests {
             let uidb_mirror = tmp.path().join("guard/uidb.json");
             let systemd_dir = tmp.path().join("run/systemd/system");
             let syslog_dir = tmp.path().join("etc/syslog-ng/conf.d");
+            let etc_systemd_dir = tmp.path().join("etc/systemd/system");
+            let modprobe_dir = tmp.path().join("etc/modprobe.d");
+            let udev_rules_dir = tmp.path().join("etc/udev/rules.d");
+            let sys_usb_dir = tmp.path().join("sys/bus/usb/devices");
+            let sys_btusb_unbind = tmp.path().join("sys/bus/usb/drivers/btusb/unbind");
+            let sys_bt_class = tmp.path().join("sys/class/bluetooth");
+            let sys_rfkill_dir = tmp.path().join("sys/class/rfkill");
+            let sys_remoteproc_dir = tmp.path().join("sys/class/remoteproc");
+            let proc_modules = tmp.path().join("proc/modules");
             let state_path = tmp.path().join("guard/unifi-state.json");
             fs::create_dir_all(&http_dir).unwrap();
             fs::create_dir_all(&systemd_dir).unwrap();
@@ -2841,8 +3560,23 @@ mod tests {
                 uidb_mirror,
                 systemd_dir,
                 syslog_dir,
+                etc_systemd_dir,
+                modprobe_dir,
+                udev_rules_dir,
+                sys_usb_dir,
+                sys_btusb_unbind,
+                sys_bt_class,
+                sys_rfkill_dir,
+                sys_remoteproc_dir,
+                proc_modules,
                 state_path,
             }
+        }
+
+        fn enable_bluetooth_host_dirs(&self) {
+            fs::create_dir_all(&self.etc_systemd_dir).unwrap();
+            fs::create_dir_all(&self.modprobe_dir).unwrap();
+            fs::create_dir_all(&self.udev_rules_dir).unwrap();
         }
 
         fn write_seed(&self, content: &str) {
@@ -2862,8 +3596,25 @@ mod tests {
                 uidb_seed_path: &self.uidb_seed,
                 systemd_runtime_dir: &self.systemd_dir,
                 syslog_ng_conf_d: &self.syslog_dir,
+                bluetooth: BluetoothPaths {
+                    modprobe_dir: &self.modprobe_dir,
+                    udev_rules_dir: &self.udev_rules_dir,
+                    sys_bus_usb_devices: &self.sys_usb_dir,
+                    sys_usb_btusb_unbind: &self.sys_btusb_unbind,
+                    sys_class_bluetooth: &self.sys_bt_class,
+                    sys_class_rfkill: &self.sys_rfkill_dir,
+                    sys_class_remoteproc: &self.sys_remoteproc_dir,
+                    proc_modules: &self.proc_modules,
+                },
                 systemd_dir: None,
                 state_path: Some(&self.state_path),
+            }
+        }
+
+        fn paths_with_etc_systemd(&self) -> ManagedFilePaths<'_> {
+            ManagedFilePaths {
+                systemd_dir: Some(&self.etc_systemd_dir),
+                ..self.paths()
             }
         }
 
@@ -2931,9 +3682,10 @@ mod tests {
             nginx: &nginx,
             systemd: &systemd,
             syslog_ng: &syslog_ng,
+            bluetooth: &NoopBluetooth,
         };
 
-        // First apply writes all 8 managed files and reloads each daemon exactly once
+        // First apply writes all 10 managed files (including Bluetooth modprobe + udev) and reloads each daemon once
         let summary = apply_managed_files_with(
             &cfg,
             env.paths(),
@@ -2950,7 +3702,7 @@ mod tests {
         assert!(summary.override_changed);
         assert!(summary.systemd_reloaded);
         assert!(summary.syslog_ng_reloaded);
-        assert_eq!(summary.changed_paths.len(), 8);
+        assert_eq!(summary.changed_paths.len(), 10);
         assert_eq!(
             *nginx.calls.borrow(),
             vec!["version", "sub_filter", "test", "reload"]
@@ -2984,13 +3736,13 @@ mod tests {
         assert_eq!(*systemd.calls.borrow(), vec!["version"]);
         assert!(syslog_ng.calls.borrow().is_empty());
 
-        // Remove cleans up all 8 managed integration files and empty drop-in/overrides dirs,
+        // Remove cleans up all 10 managed integration files and empty drop-in/overrides dirs,
         // while preserving the mirror file in the guard data directory.
         nginx.calls.borrow_mut().clear();
         systemd.calls.borrow_mut().clear();
         syslog_ng.calls.borrow_mut().clear();
         let removed = remove_managed_files_with(env.paths(), &controls).unwrap();
-        assert_eq!(removed.removed_paths.len(), 8);
+        assert_eq!(removed.removed_paths.len(), 10);
         assert!(removed.nginx_reloaded);
         assert!(removed.systemd_reloaded);
         assert!(removed.syslog_ng_reloaded);
@@ -3020,6 +3772,7 @@ mod tests {
             nginx: &nginx,
             systemd: &systemd,
             syslog_ng: &syslog_ng,
+            bluetooth: &NoopBluetooth,
         };
 
         // Early boot: nginx and syslog-ng are stopped, so nginx files are deferred to unifi-core
@@ -3088,6 +3841,7 @@ mod tests {
             nginx: &nginx,
             systemd: &systemd,
             syslog_ng: &syslog_ng,
+            bluetooth: &NoopBluetooth,
         };
 
         let summary = apply_managed_files_with(
@@ -3125,6 +3879,7 @@ mod tests {
             nginx: &nginx,
             systemd: &systemd,
             syslog_ng: &syslog_ng,
+            bluetooth: &NoopBluetooth,
         };
 
         // Apply must fail before writing site-picket-uidb.conf and leave production.yaml intact
@@ -3158,6 +3913,7 @@ mod tests {
         disabled.console_badge.enabled = false;
         disabled.log_filters.systemd = false;
         disabled.log_filters.syslog_ng = false;
+        disabled.bluetooth_block.enabled = false;
         assert!(verify_managed_files_with(&disabled, env.paths(), &controls).is_empty());
     }
 
@@ -3172,6 +3928,7 @@ mod tests {
             nginx: &nginx,
             systemd: &old_systemd,
             syslog_ng: &syslog_ng,
+            bluetooth: &NoopBluetooth,
         };
 
         let summary = apply_managed_files_with(
@@ -3200,6 +3957,7 @@ mod tests {
             nginx: &nginx,
             systemd: &bad_systemd,
             syslog_ng: &syslog_ng,
+            bluetooth: &NoopBluetooth,
         };
         assert!(
             apply_managed_files_with(
@@ -3235,6 +3993,7 @@ mod tests {
             nginx: &ok_nginx,
             systemd: &systemd,
             syslog_ng: &syslog_ng,
+            bluetooth: &NoopBluetooth,
         };
 
         // Fresh install failing nginx -t rolls back ALL nginx/badge files and skips production.yaml
@@ -3244,6 +4003,7 @@ mod tests {
             nginx: &bad_test,
             systemd: &systemd,
             syslog_ng: &syslog_ng,
+            bluetooth: &NoopBluetooth,
         };
         assert!(
             apply_managed_files_with(
@@ -3288,6 +4048,7 @@ mod tests {
             nginx: &bad_reload,
             systemd: &systemd,
             syslog_ng: &syslog_ng,
+            bluetooth: &NoopBluetooth,
         };
         assert!(
             apply_managed_files_with(
@@ -3339,6 +4100,7 @@ mod tests {
             nginx: &old_nginx,
             systemd: &systemd,
             syslog_ng: &syslog_ng,
+            bluetooth: &NoopBluetooth,
         };
         let err = apply_managed_files_with(
             &cfg_v1,
@@ -3374,6 +4136,7 @@ mod tests {
             nginx: &nginx,
             systemd: &systemd,
             syslog_ng: &bad_syntax,
+            bluetooth: &NoopBluetooth,
         };
         assert!(
             apply_managed_files_with(
@@ -3396,6 +4159,7 @@ mod tests {
             nginx: &nginx,
             systemd: &systemd,
             syslog_ng: &ok_syslog,
+            bluetooth: &NoopBluetooth,
         };
         apply_managed_files_with(
             &cfg,
@@ -3416,6 +4180,7 @@ mod tests {
             nginx: &nginx,
             systemd: &systemd,
             syslog_ng: &bad_reload,
+            bluetooth: &NoopBluetooth,
         };
         assert!(remove_managed_files_with(env.paths(), &bad_reload_controls).is_err());
         assert_eq!(
@@ -3436,6 +4201,7 @@ mod tests {
             nginx: &nginx,
             systemd: &systemd,
             syslog_ng: &syslog_ng,
+            bluetooth: &NoopBluetooth,
         };
 
         let summary = apply_managed_files_with(
@@ -3476,11 +4242,13 @@ mod tests {
             nginx: &running,
             systemd: &systemd,
             syslog_ng: &syslog_ng,
+            bluetooth: &NoopBluetooth,
         };
         let stopped_controls = ManagedFileControls {
             nginx: &stopped,
             systemd: &systemd,
             syslog_ng: &syslog_ng,
+            bluetooth: &NoopBluetooth,
         };
 
         // Before apply: reports every missing managed file + missing mirror
@@ -3620,6 +4388,7 @@ mod tests {
             nginx: &ok_nginx,
             systemd: &systemd,
             syslog_ng: &syslog_ng,
+            bluetooth: &NoopBluetooth,
         };
         let first = apply_managed_files_with(
             &cfg,
@@ -3667,6 +4436,7 @@ mod tests {
             nginx: &no_sub,
             systemd: &systemd,
             syslog_ng: &syslog_ng,
+            bluetooth: &NoopBluetooth,
         };
         let skipped = apply_managed_files_with(
             &cfg,
@@ -3696,6 +4466,7 @@ mod tests {
             nginx: &err_sub,
             systemd: &systemd,
             syslog_ng: &syslog_ng,
+            bluetooth: &NoopBluetooth,
         };
         let fail_open = apply_managed_files_with(
             &all_cfg,
@@ -3772,6 +4543,7 @@ mod tests {
             nginx: &nginx,
             systemd: &systemd,
             syslog_ng: &syslog_ng,
+            bluetooth: &NoopBluetooth,
         };
 
         let err = apply_managed_files_with(
@@ -3823,6 +4595,7 @@ mod tests {
             nginx: &bad_nginx,
             systemd: &systemd,
             syslog_ng: &syslog_ng,
+            bluetooth: &NoopBluetooth,
         };
         assert!(remove_managed_files_with(env.paths(), &bad_controls).is_err());
         assert!(csp_config_path(&env.http_dir).try_exists().unwrap());
@@ -3855,6 +4628,7 @@ mod tests {
             nginx: &nginx,
             systemd: &systemd,
             syslog_ng: &syslog_ng,
+            bluetooth: &NoopBluetooth,
         };
 
         let mut broken = FailWriter(ErrorKind::BrokenPipe);
@@ -3882,9 +4656,10 @@ mod tests {
             nginx: &nginx,
             systemd: &systemd,
             syslog_ng: &syslog_ng,
+            bluetooth: &NoopBluetooth,
         };
 
-        // 1. Apply records all 8 host files in unifi-state.json with persistent vs runtime lifecycle.
+        // 1. Apply records all 10 host files in unifi-state.json with persistent vs runtime lifecycle.
         apply_managed_files_with(
             &cfg,
             env.paths(),
@@ -3897,7 +4672,7 @@ mod tests {
         )
         .unwrap();
         let ledger = load_ledger(&env.state_path).unwrap();
-        assert_eq!(ledger.host_files.len(), 8);
+        assert_eq!(ledger.host_files.len(), 10);
         assert_eq!(
             ledger
                 .host_files
@@ -3989,6 +4764,7 @@ mod tests {
         disabled.uidb_loopback.enabled = false;
         disabled.log_filters.systemd = false;
         disabled.log_filters.syslog_ng = false;
+        disabled.bluetooth_block.enabled = false;
 
         let verify = verify_managed_files_with(&disabled, env.paths(), &controls);
         assert!(
@@ -4038,6 +4814,7 @@ mod tests {
             nginx: &nginx,
             systemd: &systemd,
             syslog_ng: &syslog_ng,
+            bluetooth: &NoopBluetooth,
         };
 
         // 1. Corrupt unifi-state.json must not prevent apply-files from writing Console CSP/badge
@@ -4122,6 +4899,7 @@ mod tests {
             nginx: &nginx,
             systemd: &systemd,
             syslog_ng: &syslog_ng,
+            bluetooth: &NoopBluetooth,
         };
         let mut paths = env.paths();
         paths.systemd_dir = Some(&unnormalized_dir);
@@ -4130,5 +4908,326 @@ mod tests {
         assert_eq!(removed.len(), 1);
         assert!(tracked_unit.try_exists().unwrap(), "tracked unit must remain");
         assert!(!orphan_unit.try_exists().unwrap(), "orphan unit must be removed");
+    }
+
+    #[test]
+    fn bluetooth_block_applies_verifies_is_idempotent_and_removes_cleanly() {
+        let env = TestEnv::new();
+        env.enable_bluetooth_host_dirs();
+        env.write_seed(r#"{"devices":[]}"#);
+
+        // Create fake USB root hub (must stay authorized) + pure USB Bluetooth device 1-1.
+        let usb_hub = env.sys_usb_dir.join("usb1");
+        fs::create_dir_all(&usb_hub).unwrap();
+        fs::write(usb_hub.join("bDeviceClass"), "09\n").unwrap();
+        fs::write(usb_hub.join("bDeviceSubClass"), "00\n").unwrap();
+        fs::write(usb_hub.join("bDeviceProtocol"), "01\n").unwrap();
+        fs::write(usb_hub.join("authorized"), "1\n").unwrap();
+
+        let usb_bt = env.sys_usb_dir.join("1-1");
+        fs::create_dir_all(&usb_bt).unwrap();
+        fs::write(usb_bt.join("bDeviceClass"), "e0\n").unwrap();
+        fs::write(usb_bt.join("bDeviceSubClass"), "01\n").unwrap();
+        fs::write(usb_bt.join("bDeviceProtocol"), "01\n").unwrap();
+        fs::write(usb_bt.join("authorized"), "1\n").unwrap();
+
+        let rf_bt = env.sys_rfkill_dir.join("rfkill0");
+        fs::create_dir_all(&rf_bt).unwrap();
+        fs::write(rf_bt.join("type"), "bluetooth\n").unwrap();
+        fs::write(rf_bt.join("soft"), "0\n").unwrap();
+
+        fs::create_dir_all(env.sys_bt_class.join("hci0")).unwrap();
+        fs::create_dir_all(env.proc_modules.parent().unwrap()).unwrap();
+        fs::write(
+            &env.proc_modules,
+            "hci_uart 100 0 - Live 0x0\nbluetooth 200 1 hci_uart, Live 0x0\n",
+        )
+        .unwrap();
+
+        let mut cfg = env.default_cfg();
+        cfg.console_csp.enabled = false;
+        cfg.console_badge.enabled = false;
+        cfg.uidb_loopback.enabled = false;
+        cfg.log_filters.systemd = false;
+        cfg.log_filters.syslog_ng = false;
+        cfg.bluetooth_block.enabled = true;
+
+        let nginx = FakeNginx::healthy(true);
+        let systemd = FakeSystemd::healthy(257);
+        let syslog_ng = FakeSyslogNg::healthy(true);
+        let mut bluetooth = FakeBluetooth::new();
+        bluetooth.proc_modules_path = Some(env.proc_modules.clone());
+        bluetooth
+            .active_services
+            .borrow_mut()
+            .push("bluetooth-controller@hci0.service".to_string());
+        bluetooth.up_hcis.borrow_mut().insert("hci0".to_string());
+
+        let controls = ManagedFileControls {
+            nginx: &nginx,
+            systemd: &systemd,
+            syslog_ng: &syslog_ng,
+            bluetooth: &bluetooth,
+        };
+        let paths = env.paths_with_etc_systemd();
+
+        // --http-only must not touch Bluetooth files or live runtime state.
+        let http_only = apply_managed_files_with(
+            &cfg,
+            paths,
+            &controls,
+            ApplyFilesOptions {
+                dry_run: false,
+                reload: true,
+                http_only: true,
+            },
+        )
+        .unwrap();
+        assert!(http_only.changed_paths.is_empty());
+        assert!(!modprobe_bluetooth_path(&env.modprobe_dir).try_exists().unwrap());
+        assert_eq!(fs::read_to_string(usb_bt.join("authorized")).unwrap().trim(), "1");
+
+        // Full apply writes 7 Bluetooth block files (modprobe + udev + 5 systemd drop-ins),
+        // reloads udev + systemd, and blocks runtime.
+        let first = apply_managed_files_with(
+            &cfg,
+            paths,
+            &controls,
+            ApplyFilesOptions {
+                dry_run: false,
+                reload: true,
+                http_only: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(first.changed_paths.len(), 7);
+        assert!(first.udev_reloaded);
+        assert!(first.systemd_reloaded);
+        assert_eq!(
+            first.bluetooth_enforced.services_stopped,
+            vec!["bluetooth-controller@hci0.service"]
+        );
+        assert_eq!(first.bluetooth_enforced.rfkill_blocked, vec!["rfkill0"]);
+        assert_eq!(first.bluetooth_enforced.usb_deauthorized, vec!["1-1"]);
+        assert_eq!(first.bluetooth_enforced.hci_downed, vec!["hci0"]);
+        assert_eq!(
+            first.bluetooth_enforced.modules_unloaded,
+            vec!["hci_uart", "bluetooth"]
+        );
+        assert_eq!(
+            fs::read_to_string(usb_hub.join("authorized")).unwrap().trim(),
+            "1"
+        );
+        assert_eq!(fs::read_to_string(usb_bt.join("authorized")).unwrap().trim(), "0");
+        assert_eq!(fs::read_to_string(rf_bt.join("soft")).unwrap().trim(), "1");
+
+        // Verify passes cleanly and status shows blocked runtime.
+        let verify_ok = verify_managed_files_with(&cfg, paths, &controls);
+        assert!(verify_ok.is_empty(), "{verify_ok:?}");
+        let mut status_buf = Vec::new();
+        print_managed_files_status_with(&cfg, paths, &controls, &mut status_buf).unwrap();
+        let status_text = String::from_utf8(status_buf).unwrap();
+        assert!(
+            status_text.contains("bluetooth_block (enabled):"),
+            "{status_text}"
+        );
+        assert!(status_text.contains("runtime: blocked"), "{status_text}");
+
+        // Second apply is completely idempotent (0 writes, 0 reloads, 0 runtime changes).
+        systemd.calls.borrow_mut().clear();
+        bluetooth.calls.borrow_mut().clear();
+        let second = apply_managed_files_with(
+            &cfg,
+            paths,
+            &controls,
+            ApplyFilesOptions {
+                dry_run: false,
+                reload: true,
+                http_only: false,
+            },
+        )
+        .unwrap();
+        assert!(second.changed_paths.is_empty());
+        assert!(second.removed_paths.is_empty());
+        assert!(!second.udev_reloaded);
+        assert!(!second.systemd_reloaded);
+        assert_eq!(second.bluetooth_enforced, BluetoothEnforceSummary::default());
+        assert!(systemd.calls.borrow().is_empty());
+        assert!(bluetooth.calls.borrow().is_empty());
+
+        // Disabling bluetooth_block removes all 7 managed files and empty drop-in dirs cleanly.
+        cfg.bluetooth_block.enabled = false;
+        let removed = apply_managed_files_with(
+            &cfg,
+            paths,
+            &controls,
+            ApplyFilesOptions {
+                dry_run: false,
+                reload: true,
+                http_only: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(removed.removed_paths.len(), 7);
+        assert!(removed.udev_reloaded);
+        assert!(removed.systemd_reloaded);
+        assert!(!modprobe_bluetooth_path(&env.modprobe_dir).try_exists().unwrap());
+        assert!(!udev_bluetooth_path(&env.udev_rules_dir).try_exists().unwrap());
+        for unit in BLUETOOTH_SYSTEMD_UNITS {
+            assert!(
+                !bluetooth_systemd_dropin_path(&env.etc_systemd_dir, unit)
+                    .try_exists()
+                    .unwrap()
+            );
+            assert!(
+                !env.etc_systemd_dir
+                    .join(format!("{unit}.d"))
+                    .try_exists()
+                    .unwrap()
+            );
+        }
+        assert!(verify_managed_files_with(&cfg, paths, &controls).is_empty());
+    }
+
+    #[test]
+    fn bluetooth_block_rolls_back_on_reload_failure_guards_unmanaged_and_cleans_orphans() {
+        let env = TestEnv::new();
+        env.enable_bluetooth_host_dirs();
+        let mut cfg = env.default_cfg();
+        cfg.console_csp.enabled = false;
+        cfg.console_badge.enabled = false;
+        cfg.uidb_loopback.enabled = false;
+        cfg.log_filters.systemd = false;
+        cfg.log_filters.syslog_ng = false;
+        cfg.bluetooth_block.enabled = true;
+
+        let nginx = FakeNginx::healthy(true);
+        let syslog_ng = FakeSyslogNg::healthy(true);
+        let paths = env.paths_with_etc_systemd();
+
+        // Failing udev reload rolls back the udev rules file.
+        let mut bad_udev_bt = FakeBluetooth::new();
+        bad_udev_bt.udev_reload_ok = false;
+        let ok_systemd = FakeSystemd::healthy(257);
+        let bad_udev_controls = ManagedFileControls {
+            nginx: &nginx,
+            systemd: &ok_systemd,
+            syslog_ng: &syslog_ng,
+            bluetooth: &bad_udev_bt,
+        };
+        let err = apply_managed_files_with(
+            &cfg,
+            paths,
+            &bad_udev_controls,
+            ApplyFilesOptions {
+                dry_run: false,
+                reload: true,
+                http_only: false,
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("udev rules reload failed"), "{err:#}");
+        assert!(!udev_bluetooth_path(&env.udev_rules_dir).try_exists().unwrap());
+
+        // Failing systemd daemon-reload rolls back newly created drop-in files and dirs.
+        let _ = remove_managed_files_with(
+            paths,
+            &ManagedFileControls {
+                nginx: &nginx,
+                systemd: &ok_systemd,
+                syslog_ng: &syslog_ng,
+                bluetooth: &NoopBluetooth,
+            },
+        )
+        .unwrap();
+        let mut bad_systemd = FakeSystemd::healthy(257);
+        bad_systemd.reload_ok = false;
+        let bad_systemd_controls = ManagedFileControls {
+            nginx: &nginx,
+            systemd: &bad_systemd,
+            syslog_ng: &syslog_ng,
+            bluetooth: &NoopBluetooth,
+        };
+        let err = apply_managed_files_with(
+            &cfg,
+            paths,
+            &bad_systemd_controls,
+            ApplyFilesOptions {
+                dry_run: false,
+                reload: true,
+                http_only: false,
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("daemon-reload failed"), "{err:#}");
+        for unit in BLUETOOTH_SYSTEMD_UNITS {
+            assert!(
+                !env.etc_systemd_dir
+                    .join(format!("{unit}.d"))
+                    .try_exists()
+                    .unwrap()
+            );
+        }
+
+        // Unmanaged file without managed header is refused and untouched.
+        let _ = remove_managed_files_with(
+            paths,
+            &ManagedFileControls {
+                nginx: &nginx,
+                systemd: &ok_systemd,
+                syslog_ng: &syslog_ng,
+                bluetooth: &NoopBluetooth,
+            },
+        )
+        .unwrap();
+        let modprobe_path = modprobe_bluetooth_path(&env.modprobe_dir);
+        fs::write(&modprobe_path, "# custom admin file\nblacklist btusb\n").unwrap();
+        let ok_bt = FakeBluetooth::new();
+        let ok_controls = ManagedFileControls {
+            nginx: &nginx,
+            systemd: &ok_systemd,
+            syslog_ng: &syslog_ng,
+            bluetooth: &ok_bt,
+        };
+        let err = apply_managed_files_with(
+            &cfg,
+            paths,
+            &ok_controls,
+            ApplyFilesOptions {
+                dry_run: false,
+                reload: true,
+                http_only: false,
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("unmanaged"), "{err:#}");
+        assert_eq!(
+            fs::read_to_string(&modprobe_path).unwrap(),
+            "# custom admin file\nblacklist btusb\n"
+        );
+        fs::remove_file(&modprobe_path).unwrap();
+
+        // Untracked prefixed orphans in modprobe.d, udev/rules.d, and systemd drop-in dir are
+        // surfaced by Pass 2 scan and removed with udev + systemd reload by cleanup-orphans.
+        let _ = remove_managed_files_with(paths, &ok_controls).unwrap();
+        let orphan_modprobe = env.modprobe_dir.join("picket-unifi-guard-old-bt.conf");
+        let orphan_udev = env.udev_rules_dir.join("90-picket-unifi-guard-old-bt.rules");
+        let orphan_dropin_dir = env.etc_systemd_dir.join("bluetooth.service.d");
+        let orphan_dropin = orphan_dropin_dir.join("picket-unifi-guard-old-bt.conf");
+        fs::create_dir_all(&orphan_dropin_dir).unwrap();
+        fs::write(&orphan_modprobe, "# old\n").unwrap();
+        fs::write(&orphan_udev, "# old\n").unwrap();
+        fs::write(&orphan_dropin, "# old\n").unwrap();
+
+        ok_systemd.calls.borrow_mut().clear();
+        ok_bt.calls.borrow_mut().clear();
+        let removed = cleanup_untracked_host_files_with(paths, &ok_controls, false).unwrap();
+        assert_eq!(removed.len(), 3, "{removed:?}");
+        assert!(!orphan_modprobe.try_exists().unwrap());
+        assert!(!orphan_udev.try_exists().unwrap());
+        assert!(!orphan_dropin.try_exists().unwrap());
+        assert!(!orphan_dropin_dir.try_exists().unwrap());
+        assert!(ok_bt.calls.borrow().iter().any(|c| c == "udev-reload"));
+        assert!(ok_systemd.calls.borrow().contains(&"daemon-reload"));
     }
 }

@@ -380,6 +380,8 @@ fn prepare_start(opts: Options, mut tuning: Tuning) -> Result<PreparedStart> {
         log_control,
         metrics,
         conditions,
+        external_health: crate::external_health::ExternalHealthStore::new(),
+        ap_guard: crate::ap_guard::ApGuard::new(),
         clock,
         storage,
         allows,
@@ -457,7 +459,6 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
     let storage = &edge.storage;
     let log_control = &edge.log_control;
     let sup = &edge.supervisor;
-    let clock = &edge.clock;
 
     // `oom_killed` before any task runs, so the first hello carries it: its welcome is how the
     // edge knows core has it (#56). The memory task keeps it from then on.
@@ -546,86 +547,13 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
     };
 
     // Background tasks.
-    {
-        let s = Arc::clone(storage);
-        sup.spawn("storage", Kind::Background, move || Arc::clone(&s).run());
-        let c = Arc::clone(clock);
-        sup.spawn("clock", Kind::Background, move || Arc::clone(&c).run());
-        {
-            let ifs = Arc::clone(&edge.dns.interfaces);
-            sup.spawn("dns-interfaces", Kind::Background, move || Arc::clone(&ifs).run());
-        }
-        if watch_neighbours {
-            let n = Arc::clone(&edge.neighbours);
-            sup.spawn("neighbours", Kind::Background, move || Arc::clone(&n).run());
-        }
-        let w = Arc::clone(&edge.watchdog);
-        sup.spawn("watchdog", Kind::Background, move || Arc::clone(&w).run());
-        let e = Arc::clone(&edge);
-        let ft = tuning.firmware;
-        sup.spawn("firmware-check", Kind::Background, move || {
-            firmware::self_check(Arc::clone(&e), ft)
-        });
-        let e = Arc::clone(&edge);
-        // A kill for memory (#56): `oom_killed` holds for an hour of uptime when this start found
-        // it, and until core has had it (as it stood before any session could deliver it).
-        let found = ended.oom.is_some();
-        let undelivered = state.get().oom_kill.as_ref().is_some_and(|o| !o.delivered);
-        sup.spawn("memory", Kind::Background, move || {
-            memory_monitor(Arc::clone(&e), found, undelivered)
-        });
-        // UniFi features that fight Picket, checked in files (edge-unifi.md §7).
-        let c = Arc::clone(&edge.conditions);
-        let t = tuning.unifi.clone();
-        sup.spawn("unifi-check", Kind::Background, move || {
-            crate::unifi::run(Arc::clone(&c), t.clone())
-        });
-        // The UniFi assignment's lease, and the controller worker (#729).
-        let e = Arc::clone(&edge);
-        sup.spawn("unifi-assignment", Kind::Background, move || {
-            crate::assignment::run(Arc::clone(&e))
-        });
-        let e = Arc::clone(&edge);
-        let t = tuning.controller;
-        sup.spawn("unifi-controller", Kind::Background, move || {
-            crate::controller::run(Arc::clone(&e), t)
-        });
-        // UniFi network policies: ingress, the helper's networks, the targets redirects may reach.
-        let e = Arc::clone(&edge);
-        sup.spawn("unifi-networks", Kind::Background, move || {
-            crate::network_dns::run(Arc::clone(&e))
-        });
-        {
-            let c = Arc::clone(&edge.conditions);
-            let clk = Arc::clone(&edge.clock);
-            let t = tuning.external_health.clone();
-            sup.spawn("external-health", Kind::Background, move || {
-                crate::external_health::run(Arc::clone(&c), Arc::clone(&clk), t.clone())
-            });
-        }
-        let e = Arc::clone(&edge);
-        sup.spawn("allows-expiry", Kind::Background, move || {
-            allows_expiry(Arc::clone(&e))
-        });
-        if trial.is_none() {
-            spawn_followers(&edge, tuning.update_result.clone(), tuning.import_every);
-        }
-        // Each firewall queue has a single receiver. A panic must stop the service.
-        let f = Arc::clone(&edge.fw);
-        sup.spawn("fw-control", Kind::Critical, move || Arc::clone(&f).run_control());
-        let f = Arc::clone(&edge.fw);
-        sup.spawn("fw-fast", Kind::Critical, move || Arc::clone(&f).run_fast());
-        let f = Arc::clone(&edge.fw);
-        let n = Arc::clone(&edge.neighbours);
-        sup.spawn("fw-maintenance", Kind::Background, move || {
-            Arc::clone(&f).run_maintenance(Arc::clone(&n))
-        });
-        let b = Arc::clone(&edge.bypass);
-        let e = Arc::clone(&edge);
-        sup.spawn("bypass-rechecks", Kind::Background, move || {
-            Arc::clone(&b).run_rechecks(Arc::clone(&e))
-        });
-    }
+    spawn_background_tasks(
+        &edge,
+        &tuning,
+        ended.oom.is_some(),
+        watch_neighbours,
+        trial.is_some(),
+    );
 
     // Step 2: seed the firewall from the helper if the newest stored config needs it. After the
     // firewall tasks above start (they say `hello` and seed), so a healthy helper answers at once
@@ -719,16 +647,24 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
                 edge.dns.listeners.allow_webhook();
                 crate::dns::spawn(&edge, client.clone(), t.bound_listeners);
                 let e = Arc::clone(&edge);
+                let ap_cfg = local.ap_guard.clone();
                 sup.spawn("offline-handoff", Kind::Critical, move || {
                     let edge = Arc::clone(&e);
                     let trial = t.clone();
                     let client = client.clone();
                     let result = tuning.update_result.clone();
+                    let ap_cfg = ap_cfg.clone();
                     async move {
                         trial.wait(&edge).await?;
                         edge.core.store(client.clone());
                         spawn_followers(&edge, result, tuning.import_every);
                         spawn_core(&edge, client, tuning.convergence, tuning.session);
+                        if ap_cfg.enabled {
+                            let e2 = Arc::clone(&edge);
+                            edge.supervisor.spawn("ap-guard", Kind::Background, move || {
+                                crate::ap_guard::run(Arc::clone(&e2), ap_cfg.clone())
+                            });
+                        }
                         Ok(())
                     }
                 });
@@ -747,6 +683,115 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
         shipper: shipper_handle,
         socket,
     })
+}
+
+fn spawn_background_tasks(
+    edge: &Arc<Edge>,
+    tuning: &Tuning,
+    found_oom: bool,
+    watch_neighbours: bool,
+    is_trial: bool,
+) {
+    let sup = &edge.supervisor;
+    let s = Arc::clone(&edge.storage);
+    sup.spawn("storage", Kind::Background, move || Arc::clone(&s).run());
+    let c = Arc::clone(&edge.clock);
+    sup.spawn("clock", Kind::Background, move || Arc::clone(&c).run());
+    let ifs = Arc::clone(&edge.dns.interfaces);
+    sup.spawn("dns-interfaces", Kind::Background, move || Arc::clone(&ifs).run());
+    if watch_neighbours {
+        let n = Arc::clone(&edge.neighbours);
+        sup.spawn("neighbours", Kind::Background, move || Arc::clone(&n).run());
+    }
+    let w = Arc::clone(&edge.watchdog);
+    sup.spawn("watchdog", Kind::Background, move || Arc::clone(&w).run());
+    let e = Arc::clone(edge);
+    let ft = tuning.firmware;
+    sup.spawn("firmware-check", Kind::Background, move || {
+        firmware::self_check(Arc::clone(&e), ft)
+    });
+    let e = Arc::clone(edge);
+    // A kill for memory (#56): `oom_killed` holds for an hour of uptime when this start found
+    // it, and until core has had it (as it stood before any session could deliver it).
+    let undelivered = edge.state.get().oom_kill.as_ref().is_some_and(|o| !o.delivered);
+    sup.spawn("memory", Kind::Background, move || {
+        memory_monitor(Arc::clone(&e), found_oom, undelivered)
+    });
+    let c = Arc::clone(&edge.conditions);
+    let t = tuning.unifi.clone();
+    sup.spawn("unifi-check", Kind::Background, move || {
+        crate::unifi::run(Arc::clone(&c), t.clone())
+    });
+    let e = Arc::clone(edge);
+    sup.spawn("unifi-assignment", Kind::Background, move || {
+        crate::assignment::run(Arc::clone(&e))
+    });
+    let e = Arc::clone(edge);
+    let t = tuning.controller;
+    sup.spawn("unifi-controller", Kind::Background, move || {
+        crate::controller::run(Arc::clone(&e), t)
+    });
+    let e = Arc::clone(edge);
+    sup.spawn("unifi-networks", Kind::Background, move || {
+        crate::network_dns::run(Arc::clone(&e))
+    });
+    spawn_external_health_and_ap_guard(edge, tuning, is_trial);
+    let e = Arc::clone(edge);
+    sup.spawn("allows-expiry", Kind::Background, move || {
+        allows_expiry(Arc::clone(&e))
+    });
+    if !is_trial {
+        spawn_followers(edge, tuning.update_result.clone(), tuning.import_every);
+    }
+    // Each firewall queue has a single receiver. A panic must stop the service.
+    let f = Arc::clone(&edge.fw);
+    sup.spawn("fw-control", Kind::Critical, move || Arc::clone(&f).run_control());
+    let f = Arc::clone(&edge.fw);
+    sup.spawn("fw-fast", Kind::Critical, move || Arc::clone(&f).run_fast());
+    let f = Arc::clone(&edge.fw);
+    let n = Arc::clone(&edge.neighbours);
+    sup.spawn("fw-maintenance", Kind::Background, move || {
+        Arc::clone(&f).run_maintenance(Arc::clone(&n))
+    });
+    let b = Arc::clone(&edge.bypass);
+    let e = Arc::clone(edge);
+    sup.spawn("bypass-rechecks", Kind::Background, move || {
+        Arc::clone(&b).run_rechecks(Arc::clone(&e))
+    });
+}
+
+fn spawn_external_health_and_ap_guard(edge: &Arc<Edge>, tuning: &Tuning, is_trial: bool) {
+    let c = Arc::clone(&edge.conditions);
+    let s = Arc::clone(&edge.external_health);
+    let clk = Arc::clone(&edge.clock);
+    let hb_edge = Arc::clone(edge);
+    let on_change: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        hb_edge.heartbeat_now.notify_one();
+    });
+    let mut t = tuning.external_health.clone();
+    if edge.local.ap_guard.enabled {
+        let ap_rep = crate::ap_guard::reports_dir(&edge.layout.root);
+        if !t.extra_dirs.contains(&ap_rep) {
+            t.extra_dirs.push(ap_rep);
+        }
+    }
+    edge.supervisor
+        .spawn("external-health", Kind::Background, move || {
+            crate::external_health::run(
+                Arc::clone(&c),
+                Arc::clone(&s),
+                Arc::clone(&clk),
+                Arc::clone(&on_change),
+                t.clone(),
+            )
+        });
+    if !is_trial && edge.local.ap_guard.enabled {
+        let e = Arc::clone(edge);
+        let cfg = edge.local.ap_guard.clone();
+        edge.supervisor.spawn("ap-guard", Kind::Background, move || {
+            crate::ap_guard::run(Arc::clone(&e), cfg.clone())
+        });
+    }
 }
 
 /// Only a bound admin task may confirm a verified trial that had no working

@@ -1133,6 +1133,42 @@
         ],
         "type": "object"
       },
+      "ApGuardDeployState": {
+        "description": "Outcome state of one edge-executed AP guard deploy/update attempt.",
+        "enum": [
+          "deployed",
+          "failed"
+        ],
+        "type": "string"
+      },
+      "ApGuardResult": {
+        "description": "Result of the edge's most recent AP guard deploy/update for one AP MAC.",
+        "properties": {
+          "at": {
+            "default": "1970-01-01T00:00:00.000000Z",
+            "type": "string"
+          },
+          "blake3": {
+            "default": "",
+            "type": "string"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/ApGuardDeployState",
+            "default": "deployed"
+          },
+          "version": {
+            "default": "",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
       "Applies": {
         "description": "Whether a setting does something, and why not.",
         "properties": {
@@ -4147,6 +4183,13 @@
             },
             "type": "array"
           },
+          "architecture": {
+            "description": "CPU architecture reported by `stat/device` (e.g. `aarch64`), when present.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "connected": {
             "default": false,
             "type": "boolean"
@@ -5604,6 +5647,13 @@
             "minimum": 0,
             "type": "integer"
           },
+          "ap_guard": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ApGuardResult"
+            },
+            "description": "Last AP guard deploy/update outcomes reported by the edge, keyed by AP MAC.",
+            "type": "object"
+          },
           "conditions": {
             "items": true,
             "type": "array"
@@ -5658,6 +5708,13 @@
           "events": {
             "items": {
               "$ref": "#/components/schemas/EventView"
+            },
+            "type": "array"
+          },
+          "external_health": {
+            "description": "Positive external health status and versions reported by gateway and AP guards.",
+            "items": {
+              "$ref": "#/components/schemas/ExternalHealthEntry"
             },
             "type": "array"
           },
@@ -5806,6 +5863,8 @@
           "online",
           "alert_after_s",
           "conditions",
+          "external_health",
+          "ap_guard",
           "missing_heads",
           "missing_verdict_sets",
           "missing_secrets",
@@ -6970,6 +7029,57 @@
           "body_cap"
         ],
         "type": "object"
+      },
+      "ExternalHealthEntry": {
+        "description": "Summary of one external health report (local gateway guard or managed AP guard) reported to\ncore for positive OK/version visibility alongside condition alerts.",
+        "properties": {
+          "checked_at_unix": {
+            "default": 0,
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_age_secs": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "name": {
+            "default": "",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ExternalHealthStatus",
+            "default": "ok"
+          },
+          "summary": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "ExternalHealthStatus": {
+        "description": "Status of one external health check report.",
+        "enum": [
+          "ok",
+          "repaired",
+          "failed",
+          "stale",
+          "invalid"
+        ],
+        "type": "string"
       },
       "FailMode": {
         "enum": [
@@ -23677,6 +23787,7 @@
                 "edge_proxy_unreachable",
                 "edge_external_health_failed",
                 "edge_external_health_repaired",
+                "edge_ap_guard_deploy_failed",
                 "proxy_unreachable",
                 "release_invalid",
                 "feed_provider_down",

@@ -1,0 +1,2514 @@
+//! Core-driven AP guard deployment, updates, and LAN HTTPS health check-in receiver.
+//!
+//! When `edge.json` enables `ap_guard` (default: enabled, lazy until Core targets a tested AP):
+//! - A LAN-facing TLS 1.3/1.2 receiver (`POST /ap-guard/report`) accepts per-AP bearer-authenticated
+//!   `HealthStatusReport` JSON from deployed `picket-unifi-guard` AP instances, pins each report's
+//!   `name` server-side to that token's MAC (`picket-unifi-guard-ap-<mac12>`), and atomically writes
+//!   it into `<data_dir>/ap-guards/reports/` where [`crate::external_health`] picks it up for both
+//!   positive Core status/version visibility and failure/repair/staleness alerts.
+//! - A background worker reconciles Core's `manifest.guard_release` and
+//!   `manifest.requests.ap_guard_targets` (strictly filtered to [`TESTED_AP_GUARD_MODELS`]):
+//!   downloads & verifies the signed `picket-unifi-guard` binary from Core via `GET /objects/`,
+//!   verifies the AP's identity & host key before sending credentials, pins host keys under
+//!   `HostKeyAlias=picket-ap-<mac12>-<device_id>` (immune to DHCP IP changes), deploys or updates
+//!   eligible APs over SSH (zero ongoing SSH traffic once up-to-date), records results in
+//!   `applied.ap_guard`, and manages `ap_guard_deploy_failed`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write as _;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use arc_swap::ArcSwap;
+use base64::Engine as _;
+use bytes::Bytes;
+use http::{Method, Request, Response, StatusCode, header};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Incoming;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use picket_api::edge_api::keys;
+use picket_api::edge_config::{ApGuardTarget, GuardReleaseOffer};
+use picket_api::session::{
+    ApGuardDeployState, ApGuardResult, ExternalHealthEntry, ExternalHealthStatus,
+    condition_kind::AP_GUARD_DEPLOY_FAILED,
+};
+use picket_api::time::Timestamp;
+use picket_api::unifi::{TESTED_AP_GUARD_MODELS, ap_guard_report_name};
+use picket_release::{GUARD_BINARY, GuardManifest};
+use picket_unifi::api::{Legacy, WDevice, WMgmtSetting, WSite, legacy, sites_path};
+use picket_unifi::client::sha256;
+use rustls::ServerConfig;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpListener;
+use tokio::sync::{Notify, Semaphore};
+use tokio::time::Instant;
+use tokio_rustls::TlsAcceptor;
+
+use crate::conditions::Source;
+use crate::controller::client::ControllerClient;
+use crate::edge::Edge;
+use crate::fsutil::{self, WriteOpts};
+
+/// Subdirectory under `<data_dir>` holding AP guard TLS cert, tokens, cached binaries, and reports.
+pub const DIR_NAME: &str = "ap-guards";
+pub const REPORTS_SUBDIR: &str = "reports";
+pub const REPORT_PATH: &str = "/ap-guard/report";
+pub const DEFAULT_LISTEN_PORT: u16 = 8449;
+const MAX_CONNECTIONS: usize = 16;
+const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+const BODY_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_REPORT_BODY: usize = 64 << 10;
+const REPORT_EVERY: Duration = Duration::from_secs(2);
+const REPORT_BURST: u32 = 8;
+const REFUSAL_EVERY: Duration = Duration::from_secs(10);
+const REFUSAL_BURST: u32 = 4;
+const INITIAL_RETRY_BACKOFF: Duration = Duration::from_secs(30);
+const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(15 * 60);
+const PERIODIC_RECONCILE: Duration = Duration::from_secs(60);
+const SSH_TIMEOUT: Duration = Duration::from_secs(90);
+const KEYSCAN_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_SSH_OUTPUT: u64 = 64 << 10;
+/// Grace period after deployment before a missing AP health report is treated as a repair trigger.
+const MISSING_REPORT_GRACE_SECS: i64 = 180;
+/// Minimum cooldown between health-driven repair redeploys so a blocked report push or stamped
+/// version difference never loops every 60 seconds.
+const HEALTH_REDEPLOY_COOLDOWN_SECS: i64 = 15 * 60;
+
+/// Validates an SSH username from either `edge.json` or the UniFi controller (`x_ssh_username`).
+/// Rejects empty strings, leading hyphens (SSH option injection), and non-POSIX characters.
+pub fn validate_ssh_user(user: &str, source: &str) -> Result<()> {
+    if user.is_empty() || user.len() > 64 {
+        bail!("{source} must be 1–64 characters");
+    }
+    if user.starts_with('-') {
+        bail!("{source} must not start with '-'");
+    }
+    if !user
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        bail!("{source} contains disallowed characters");
+    }
+    Ok(())
+}
+
+/// `ap_guard` block in `edge.json`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApGuardConfig {
+    /// Enable automatic AP guard deployment/updates for Core-targeted tested models.
+    pub enabled: bool,
+    /// Optional LAN bind address for the AP health check-in HTTPS listener (e.g. `192.0.2.1:8449`).
+    /// When omitted, bound lazily on `<route-ip>:8449` once Core targets a tested AP.
+    pub listen: Option<SocketAddr>,
+    /// Optional HTTPS URL written into deployed AP configs (`https://<gateway-ip>:<port>/ap-guard/report`).
+    /// Defaults to `https://<listen>/ap-guard/report` when `listen` is a concrete IP.
+    pub report_url: Option<String>,
+    /// Optional SSH username override; when `None`, uses the controller's `mgmt.x_ssh_username`.
+    pub ssh_user: Option<String>,
+    /// Optional SSH private key path; when `None`, uses controller `mgmt` SSH credentials via
+    /// temporary `SSH_ASKPASS`.
+    pub ssh_key_path: Option<PathBuf>,
+}
+
+impl Default for ApGuardConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            listen: None,
+            report_url: None,
+            ssh_user: None,
+            ssh_key_path: None,
+        }
+    }
+}
+
+impl ApGuardConfig {
+    pub fn validate(&self) -> Result<()> {
+        if let Some(listen) = self.listen {
+            if listen.port() == 0 {
+                bail!("ap_guard.listen needs a fixed non-zero port");
+            }
+            if picket_api::is_unspecified(listen.ip()) && self.report_url.is_none() {
+                bail!("ap_guard.report_url is required when ap_guard.listen uses an unspecified IP");
+            }
+        }
+        if let Some(ref report_url) = self.report_url {
+            let u = url::Url::parse(report_url.trim())
+                .with_context(|| format!("ap_guard.report_url {report_url:?} is not a valid URL"))?;
+            let is_https = u.scheme() == "https";
+            let is_loopback_http = u.scheme() == "http"
+                && u.host_str()
+                    .and_then(|h| h.parse::<IpAddr>().ok())
+                    .is_some_and(|ip| ip.is_loopback());
+            if !is_https && !is_loopback_http {
+                bail!("ap_guard.report_url must use https (or http only on loopback)");
+            }
+            if !u.username().is_empty()
+                || u.password().is_some()
+                || u.query().is_some()
+                || u.fragment().is_some()
+            {
+                bail!("ap_guard.report_url must not contain user info, query, or fragment");
+            }
+            if u.path() != REPORT_PATH {
+                bail!("ap_guard.report_url path must be {REPORT_PATH}");
+            }
+        }
+        if let Some(ref user) = self.ssh_user {
+            validate_ssh_user(user, "ap_guard.ssh_user")?;
+        }
+        if let Some(ref key) = self.ssh_key_path
+            && !key.is_absolute()
+        {
+            bail!("ap_guard.ssh_key_path must be an absolute path");
+        }
+        Ok(())
+    }
+}
+
+fn report_host(report_url: &str) -> Option<String> {
+    url::Url::parse(report_url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+}
+
+fn route_source_ipv4(dest: Ipv4Addr) -> Result<Ipv4Addr> {
+    let sock = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+        .context("binding probe UDP socket for AP guard listener address")?;
+    sock.connect((dest, 443))
+        .with_context(|| format!("determining gateway source IP towards AP {dest}"))?;
+    match sock.local_addr()?.ip() {
+        IpAddr::V4(v4) if !v4.is_unspecified() => Ok(v4),
+        other => bail!("unexpected non-IPv4 route source {other} towards AP {dest}"),
+    }
+}
+
+/// Core's latest AP guard desired state from the manifest.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ApGuardDesired {
+    pub guard_release: Option<GuardReleaseOffer>,
+    /// `None` while controller authority is unavailable, withdrawn, or snapshot is expired;
+    /// `Some(targets)` is the authoritative set of adopted tested APs.
+    pub targets: Option<Vec<ApGuardTarget>>,
+}
+
+/// Shared coordinator between convergence (`manifest`) and the AP guard background worker.
+#[derive(Default)]
+pub struct ApGuard {
+    desired: ArcSwap<ApGuardDesired>,
+    wake: Notify,
+}
+
+impl ApGuard {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn set_desired(&self, next: ApGuardDesired) {
+        if **self.desired.load() != next {
+            self.desired.store(Arc::new(next));
+            self.wake.notify_one();
+        }
+    }
+
+    /// Withdraws AP guard deployment authority when a release-only reply supersedes the last
+    /// policy manifest.
+    pub fn withdraw(&self) {
+        self.set_desired(ApGuardDesired::default());
+    }
+
+    pub fn desired(&self) -> Arc<ApGuardDesired> {
+        self.desired.load_full()
+    }
+
+    pub fn wake(&self) {
+        self.wake.notify_one();
+    }
+}
+
+/// Directory containing AP guard reports read by [`crate::external_health`].
+pub fn reports_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join(DIR_NAME).join(REPORTS_SUBDIR)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct TokenRecord {
+    token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device_id: Option<String>,
+    report_name: String,
+}
+
+#[derive(Default)]
+struct TokenStore {
+    path: PathBuf,
+    /// AP MAC (lowercase) -> TokenRecord.
+    by_mac: BTreeMap<String, TokenRecord>,
+    /// BLAKE3(token) -> report_name for constant-time auth lookup.
+    by_hash: BTreeMap<[u8; 32], String>,
+}
+
+impl TokenStore {
+    fn load(path: PathBuf) -> Result<Self> {
+        let mut store = Self {
+            path,
+            by_mac: BTreeMap::new(),
+            by_hash: BTreeMap::new(),
+        };
+        match fsutil::read_bounded(&store.path, 256 << 10) {
+            Ok(bytes) => {
+                let parsed: BTreeMap<String, TokenRecord> =
+                    serde_json::from_slice(&bytes).context("invalid ap-guard tokens.json")?;
+                for (mac, rec) in parsed {
+                    let h = *blake3::hash(rec.token.as_bytes()).as_bytes();
+                    store.by_hash.insert(h, rec.report_name.clone());
+                    store.by_mac.insert(mac, rec);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("reading {}", store.path.display())),
+        }
+        Ok(store)
+    }
+
+    fn lookup_report_name(&self, token: &str) -> Option<String> {
+        if token.is_empty() || token.len() > 256 {
+            return None;
+        }
+        let h = *blake3::hash(token.as_bytes()).as_bytes();
+        self.by_hash.get(&h).cloned()
+    }
+
+    fn has_token(&self, mac: &str, device_id: Option<&str>, report_name: &str) -> bool {
+        self.by_mac
+            .get(mac)
+            .is_some_and(|rec| rec.report_name == report_name && rec.device_id.as_deref() == device_id)
+    }
+
+    /// Returns the existing bearer token for `(mac, device_id)` or rotates to a fresh random token
+    /// when `device_id` changed (factory reset / re-adoption). Persists to disk before updating
+    /// in-memory state so a save failure never leaves phantom active tokens.
+    fn ensure_token(&mut self, mac: &str, device_id: Option<&str>, report_name: &str) -> Result<String> {
+        if let Some(rec) = self.by_mac.get(mac)
+            && rec.report_name == report_name
+            && rec.device_id.as_deref() == device_id
+        {
+            return Ok(rec.token.clone());
+        }
+        let raw: [u8; 32] = rand::random();
+        let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
+        let mut next_by_mac = self.by_mac.clone();
+        next_by_mac.insert(
+            mac.to_owned(),
+            TokenRecord {
+                token: token.clone(),
+                device_id: device_id.map(str::to_owned),
+                report_name: report_name.to_owned(),
+            },
+        );
+        Self::save_map(&self.path, &next_by_mac)?;
+        self.replace_maps(next_by_mac);
+        Ok(token)
+    }
+
+    /// Revokes bearer tokens for any MAC no longer in `active_macs`.
+    fn retain_macs(&mut self, active_macs: &BTreeSet<&str>) -> Result<bool> {
+        if self.by_mac.keys().all(|m| active_macs.contains(m.as_str())) {
+            return Ok(false);
+        }
+        let mut next_by_mac = self.by_mac.clone();
+        next_by_mac.retain(|m, _| active_macs.contains(m.as_str()));
+        Self::save_map(&self.path, &next_by_mac)?;
+        self.replace_maps(next_by_mac);
+        Ok(true)
+    }
+
+    fn replace_maps(&mut self, next_by_mac: BTreeMap<String, TokenRecord>) {
+        let mut next_by_hash = BTreeMap::new();
+        for rec in next_by_mac.values() {
+            let h = *blake3::hash(rec.token.as_bytes()).as_bytes();
+            next_by_hash.insert(h, rec.report_name.clone());
+        }
+        self.by_mac = next_by_mac;
+        self.by_hash = next_by_hash;
+    }
+
+    fn save_map(path: &Path, map: &BTreeMap<String, TokenRecord>) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(map)?;
+        fsutil::atomic_write(path, &bytes, WriteOpts::mode(0o600))
+            .with_context(|| format!("writing {}", path.display()))
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct ApDeployRecord {
+    device_id: Option<String>,
+    version: String,
+    blake3: String,
+    report_url: String,
+    pin_sha256: String,
+    deployed_at_unix: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct ApDeployStateFile {
+    by_mac: BTreeMap<String, ApDeployRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_listen: Option<SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_report_url: Option<String>,
+}
+
+impl ApDeployStateFile {
+    fn load(path: &Path) -> Self {
+        match fsutil::read_bounded(path, 256 << 10) {
+            Ok(b) => serde_json::from_slice(&b).unwrap_or_default(),
+            Err(_) => Self::default(),
+        }
+    }
+
+    fn save(&self, path: &Path) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(self)?;
+        fsutil::atomic_write(path, &bytes, WriteOpts::mode(0o600))
+            .with_context(|| format!("writing {}", path.display()))
+    }
+}
+
+struct ListenerIdentity {
+    tls: Arc<ServerConfig>,
+    pin_sha256: String,
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        #[expect(clippy::let_underscore_must_use, reason = "String fmt::Write is infallible")]
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+/// Loads or creates the persistent self-signed ECDSA P-256 certificate for the LAN AP guard
+/// HTTPS report receiver, returning its `rustls::ServerConfig` and 64-hex SHA-256 leaf pin.
+fn load_or_create_listener_tls(dir: &Path, san_host: Option<&str>) -> Result<ListenerIdentity> {
+    let cert_path = dir.join("listener.crt");
+    let key_path = dir.join("listener.key");
+    let (cert_pem, key_pem) = match (
+        fsutil::read_bounded(&cert_path, 64 << 10),
+        fsutil::read_bounded(&key_path, 64 << 10),
+    ) {
+        (Ok(c), Ok(k)) => (c, k),
+        _ => {
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("creating AP guard directory {}", dir.display()))?;
+            let mut sans = vec!["127.0.0.1".to_owned()];
+            if let Some(h) = san_host
+                && !h.is_empty()
+                && !sans.iter().any(|s| s == h)
+            {
+                sans.push(h.to_owned());
+            }
+            let cert = rcgen::generate_simple_self_signed(sans)
+                .context("generating AP guard receiver self-signed TLS certificate")?;
+            let cert_pem = cert.cert.pem().into_bytes();
+            let key_pem = cert.signing_key.serialize_pem().into_bytes();
+            fsutil::atomic_write(&key_path, &key_pem, WriteOpts::mode(0o600))
+                .with_context(|| format!("writing {}", key_path.display()))?;
+            fsutil::atomic_write(&cert_path, &cert_pem, WriteOpts::mode(0o644))
+                .with_context(|| format!("writing {}", cert_path.display()))?;
+            (cert_pem, key_pem)
+        }
+    };
+
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cert_pem)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .context("parsing AP guard receiver certificate PEM")?;
+    let leaf = certs
+        .first()
+        .ok_or_else(|| anyhow!("AP guard receiver certificate PEM is empty"))?;
+    let pin_sha256 = hex_lower(&sha256(leaf.as_ref()));
+    let key = PrivateKeyDer::from_pem_slice(&key_pem).context("parsing AP guard receiver key PEM")?;
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut tls = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .context("configuring TLS versions for AP guard receiver")?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .context("configuring AP guard receiver TLS")?;
+    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(ListenerIdentity {
+        tls: Arc::new(tls),
+        pin_sha256,
+    })
+}
+
+/// Token bucket rate limiter (matches `controller/webhook.rs`).
+struct Bucket {
+    burst: f64,
+    rate: f64,
+    tokens: f64,
+    at: Instant,
+}
+
+impl Bucket {
+    fn new(burst: u32, every: Duration) -> Self {
+        Self {
+            burst: f64::from(burst),
+            rate: 1.0 / every.as_secs_f64(),
+            tokens: f64::from(burst),
+            at: Instant::now(),
+        }
+    }
+
+    fn take(&mut self, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.at).as_secs_f64();
+        self.tokens = (self.tokens + elapsed * self.rate).min(self.burst);
+        self.at = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+struct ReceiverState {
+    tokens: Arc<Mutex<TokenStore>>,
+    reports_dir: PathBuf,
+    accepts: Mutex<Bucket>,
+    refusals: Mutex<Bucket>,
+    on_report: Arc<dyn Fn() + Send + Sync>,
+}
+
+fn reply(status: StatusCode, body: &'static str) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CONNECTION, "close")
+        .body(Full::new(Bytes::from_static(body.as_bytes())))
+        .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
+}
+
+/// Validates a submitted AP guard report JSON and overwrites `name` server-side with `report_name`.
+pub(crate) fn sanitize_and_pin_report(raw: &[u8], report_name: &str) -> Result<Vec<u8>> {
+    let mut val: serde_json::Value =
+        serde_json::from_slice(raw).context("AP guard report is not valid JSON")?;
+    let Some(obj) = val.as_object_mut() else {
+        bail!("AP guard report must be a JSON object");
+    };
+    if obj.get("version").and_then(serde_json::Value::as_u64) != Some(1) {
+        bail!("unsupported AP guard health report version");
+    }
+    let status = obj
+        .get("status")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    if !matches!(status, "ok" | "repaired" | "failed") {
+        bail!("invalid health report status");
+    }
+    if obj
+        .get("checked_at_unix")
+        .and_then(serde_json::Value::as_u64)
+        .is_none()
+    {
+        bail!("missing checked_at_unix");
+    }
+    // Pin `name` server-side to the bearer token's bound AP report name so an AP can never forge
+    // another AP's or the gateway's external health report.
+    obj.insert(
+        "name".to_owned(),
+        serde_json::Value::String(report_name.to_owned()),
+    );
+    Ok(serde_json::to_vec(&val)?)
+}
+
+impl ReceiverState {
+    async fn handle(&self, req: Request<Incoming>) -> Response<Full<Bytes>> {
+        if req.method() != Method::POST || req.uri().path() != REPORT_PATH {
+            return reply(StatusCode::NOT_FOUND, "");
+        }
+        let bearer = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(str::trim)
+            .unwrap_or("");
+        let report_name = self
+            .tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .lookup_report_name(bearer);
+        let Some(report_name) = report_name else {
+            let allow_refusal = self
+                .refusals
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take(Instant::now());
+            return reply(
+                if allow_refusal {
+                    StatusCode::UNAUTHORIZED
+                } else {
+                    StatusCode::TOO_MANY_REQUESTS
+                },
+                "",
+            );
+        };
+        // Defense in depth: ensure report_name is a bare filename with no path separators.
+        if report_name.is_empty()
+            || report_name.contains('/')
+            || report_name.contains('\\')
+            || report_name.contains("..")
+        {
+            return reply(StatusCode::INTERNAL_SERVER_ERROR, "");
+        }
+        let allowed = self
+            .accepts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take(Instant::now());
+        if !allowed {
+            return reply(StatusCode::TOO_MANY_REQUESTS, "");
+        }
+        let Ok(body_res) = tokio::time::timeout(
+            BODY_TIMEOUT,
+            Limited::new(req.into_body(), MAX_REPORT_BODY).collect(),
+        )
+        .await
+        else {
+            return reply(StatusCode::REQUEST_TIMEOUT, "");
+        };
+        let Ok(collected) = body_res else {
+            return reply(StatusCode::PAYLOAD_TOO_LARGE, "");
+        };
+        let bytes = collected.to_bytes();
+        let Ok(pinned) = sanitize_and_pin_report(&bytes, &report_name) else {
+            return reply(StatusCode::BAD_REQUEST, "");
+        };
+        let dest = self.reports_dir.join(format!("{report_name}.json"));
+        if let Err(e) = fsutil::atomic_write(&dest, &pinned, WriteOpts::mode(0o644)) {
+            tracing::warn!(error = %crate::diag::cap(e), "failed storing AP guard report");
+            return reply(StatusCode::INTERNAL_SERVER_ERROR, "");
+        }
+        (self.on_report)();
+        reply(StatusCode::OK, r#"{"ok":true}"#)
+    }
+}
+
+async fn serve_receiver(listener: TcpListener, tls: Arc<ServerConfig>, state: Arc<ReceiverState>) {
+    let acceptor = TlsAcceptor::from(tls);
+    let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    loop {
+        let Ok(permit) = Arc::clone(&permits).acquire_owned().await else {
+            return;
+        };
+        let (stream, _) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(e) => {
+                drop(permit);
+                tracing::warn!(error = %e, "AP guard receiver accept failed");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                continue;
+            }
+        };
+        let acceptor = acceptor.clone();
+        let state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let _permit = permit;
+            let Ok(Ok(tls_stream)) = tokio::time::timeout(HEADER_TIMEOUT, acceptor.accept(stream)).await
+            else {
+                return;
+            };
+            let service = hyper::service::service_fn(move |req| {
+                let s = Arc::clone(&state);
+                async move { Ok::<_, std::convert::Infallible>(s.handle(req).await) }
+            });
+            let mut builder = hyper::server::conn::http1::Builder::new();
+            builder
+                .timer(TokioTimer::new())
+                .header_read_timeout(HEADER_TIMEOUT)
+                .keep_alive(false);
+            #[expect(clippy::let_underscore_must_use, reason = "client disconnects are expected")]
+            let _ = builder.serve_connection(TokioIo::new(tls_stream), service).await;
+        });
+    }
+}
+
+/// Evaluates whether `target` needs an SSH deploy or update right now.
+///
+/// Immediate triggers: no prior record, factory reset / re-adoption (`device_id` changed), or
+/// offered version/hash/listener/pin change.
+/// Health-driven repair triggers (stale report, missing report past grace period, or reported
+/// version mismatch) are gated by [`HEALTH_REDEPLOY_COOLDOWN_SECS`] so a blocked report push or
+/// version mismatch can never cause a 60 s SSH deploy loop.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit pure decision inputs for testing"
+)]
+fn needs_deploy(
+    target: &ApGuardTarget,
+    desired_version: &str,
+    desired_blake3: &str,
+    report_url: &str,
+    pin_sha256: &str,
+    has_token: bool,
+    record: Option<&ApDeployRecord>,
+    health: Option<&ExternalHealthEntry>,
+    now_unix: i64,
+) -> bool {
+    if !has_token {
+        return true;
+    }
+    let Some(rec) = record else {
+        return true;
+    };
+    if rec.device_id != target.device_id
+        || rec.version != desired_version
+        || rec.blake3 != desired_blake3
+        || rec.report_url != report_url
+        || rec.pin_sha256 != pin_sha256
+    {
+        return true;
+    }
+    let elapsed = now_unix.saturating_sub(rec.deployed_at_unix);
+    if elapsed < HEALTH_REDEPLOY_COOLDOWN_SECS {
+        return false;
+    }
+    match health {
+        None => true,
+        Some(entry) => {
+            entry.status == ExternalHealthStatus::Stale || entry.version.as_deref() != Some(desired_version)
+        }
+    }
+}
+
+/// Renders the AP-mode `egress.json` uploaded to a managed UniFi OS AP.
+pub fn render_ap_guard_config(report_url: &str, report_name: &str, pin_sha256: &str) -> serde_json::Value {
+    serde_json::json!({
+        "role": "ap",
+        "bluetooth_block": {
+            "enabled": true
+        },
+        "log_filters": {
+            "systemd": false,
+            "syslog_ng": false
+        },
+        "health_report": {
+            "enabled": true,
+            "url": report_url,
+            "token_file": "/data/picket-unifi-guard/ap-report-token",
+            "report_name": report_name,
+            "pin_sha256": pin_sha256
+        },
+        "check": {
+            "status_file": "/run/picket-health/picket-unifi-guard.json"
+        }
+    })
+}
+
+/// Deterministic `HostKeyAlias` binding an AP's SSH host key to `(mac, device_id)` rather than
+/// its DHCP IP address.
+fn host_key_alias(mac: &str, device_id: Option<&str>) -> String {
+    let mac12: String = mac.chars().filter(char::is_ascii_hexdigit).collect();
+    let id_part: String = device_id
+        .unwrap_or("none")
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .take(48)
+        .collect();
+    format!(
+        "picket-ap-{mac12}-{}",
+        if id_part.is_empty() { "none" } else { &id_part }
+    )
+}
+
+fn host_key_mac_prefix(mac: &str) -> String {
+    let mac12: String = mac.chars().filter(char::is_ascii_hexdigit).collect();
+    format!("picket-ap-{mac12}-")
+}
+
+/// Returns true when `known_hosts` already contains a pinned entry for `alias`.
+fn known_hosts_has_alias(known_hosts: &Path, alias: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string(known_hosts) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        let trimmed = line.trim();
+        !trimmed.is_empty()
+            && !trimmed.starts_with('#')
+            && trimmed
+                .split_whitespace()
+                .next()
+                .is_some_and(|hosts| hosts.split(',').any(|h| h == alias))
+    })
+}
+
+/// Stores `key_lines` under `alias` in `known_hosts` while pruning any older aliases for `mac`
+/// (e.g. from a prior adoption before a factory reset).
+fn upsert_known_host_alias(known_hosts: &Path, mac: &str, alias: &str, key_lines: &[String]) -> Result<()> {
+    let prefix = host_key_mac_prefix(mac);
+    let existing = match std::fs::read_to_string(known_hosts) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", known_hosts.display())),
+    };
+    let mut out: Vec<String> = existing
+        .lines()
+        .filter(|line| {
+            let first = line.split_whitespace().next().unwrap_or("");
+            !first.split(',').any(|h| h == alias || h.starts_with(&prefix))
+        })
+        .map(str::to_owned)
+        .collect();
+    for line in key_lines {
+        out.push(format!("{alias} {line}"));
+    }
+    let body = if out.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", out.join("\n"))
+    };
+    fsutil::atomic_write(known_hosts, body.as_bytes(), WriteOpts::mode(0o600))
+        .with_context(|| format!("writing {}", known_hosts.display()))
+}
+
+/// Prunes `known_hosts` entries belonging to MACs no longer in `active_macs`.
+fn prune_known_hosts(known_hosts: &Path, active_macs: &BTreeSet<&str>) {
+    let Ok(text) = std::fs::read_to_string(known_hosts) else {
+        return;
+    };
+    let active_prefixes: Vec<String> = active_macs.iter().map(|m| host_key_mac_prefix(m)).collect();
+    let mut kept = Vec::new();
+    let mut changed = false;
+    for line in text.lines() {
+        let first = line.split_whitespace().next().unwrap_or("");
+        let is_managed = first.starts_with("picket-ap-");
+        if is_managed && !active_prefixes.iter().any(|p| first.starts_with(p)) {
+            changed = true;
+            continue;
+        }
+        kept.push(line);
+    }
+    if changed {
+        let body = if kept.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", kept.join("\n"))
+        };
+        #[expect(clippy::let_underscore_must_use, reason = "best-effort known_hosts prune")]
+        let _ = fsutil::atomic_write(known_hosts, body.as_bytes(), WriteOpts::mode(0o600));
+    }
+}
+
+/// UniFi OS devices commonly report a synthetic `ba:d0:ba:d0:...` placeholder for
+/// `x_ssh_hostkey_fingerprint` instead of their OpenSSH host key fingerprint.
+fn is_placeholder_hostkey_fingerprint(fp: &str) -> bool {
+    let cleaned = fp.trim().to_ascii_lowercase();
+    if cleaned.is_empty() {
+        return true;
+    }
+    let hex_only: String = cleaned.chars().filter(char::is_ascii_hexdigit).collect();
+    hex_only.len() == 32
+        && hex_only
+            .as_bytes()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|c| c == b"bad0")
+}
+
+/// Reads `/proc/net/arp` as a fast fallback for immediate post-probe IPv4 -> MAC resolution on Linux.
+fn read_proc_arp_mac(ip: Ipv4Addr) -> Option<String> {
+    let text = std::fs::read_to_string("/proc/net/arp").ok()?;
+    let ip_s = ip.to_string();
+    for line in text.lines().skip(1) {
+        let mut cols = line.split_whitespace();
+        let addr = cols.next()?;
+        let _hw_type = cols.next()?;
+        let flags = cols.next()?;
+        let mac = cols.next()?;
+        if addr == ip_s && flags != "0x0" && mac != "00:00:00:00:00:00" {
+            return Some(mac.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn verify_neighbor_mac(edge: &Edge, ip: Ipv4Addr, expected_mac: &str) -> Result<()> {
+    let snap = edge.neighbours.snapshot();
+    let expected = crate::neighbours::parse_mac(expected_mac)
+        .ok_or_else(|| anyhow!("invalid target MAC {expected_mac:?}"))?;
+    if let Some(observed) = snap.by_ip.get(&IpAddr::V4(ip)) {
+        if *observed != expected {
+            bail!(
+                "refusing SSH to {ip}: neighbor table maps {ip} to {} instead of target {expected_mac}",
+                crate::neighbours::format_mac(observed)
+            );
+        }
+        return Ok(());
+    }
+    if let Some(arp_mac) = read_proc_arp_mac(ip) {
+        if arp_mac != expected_mac {
+            bail!("refusing SSH to {ip}: ARP maps {ip} to {arp_mac} instead of target {expected_mac}");
+        }
+        return Ok(());
+    }
+    // Fail closed when neither the gateway neighbor table nor /proc/net/arp confirms `ip -> mac`.
+    bail!("refusing unpinned SSH to {ip}: unable to verify L2 neighbor MAC {expected_mac}");
+}
+
+/// Extracts `MD5:...` and `SHA256:...` fingerprints for a scanned OpenSSH public key line via
+/// `ssh-keygen -lf -`.
+async fn key_fingerprints(key_line: &str) -> Result<Vec<String>> {
+    let mut fps = Vec::new();
+    for alg in ["md5", "sha256"] {
+        let mut cmd = tokio::process::Command::new("ssh-keygen");
+        cmd.args(["-lf", "-", "-E", alg])
+            .kill_on_drop(true)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = cmd.spawn().context("spawning ssh-keygen")?;
+        let mut stdin = child.stdin.take();
+        let line_bytes = format!("{key_line}\n").into_bytes();
+        let res = tokio::time::timeout(KEYSCAN_TIMEOUT, async {
+            if let Some(mut s) = stdin.take() {
+                s.write_all(&line_bytes).await?;
+                s.shutdown().await?;
+            }
+            let out = child.wait_with_output().await?;
+            Ok::<_, std::io::Error>(out)
+        })
+        .await
+        .context("ssh-keygen timed out")?
+        .context("running ssh-keygen")?;
+        if res.status.success() {
+            let stdout = String::from_utf8_lossy(&res.stdout);
+            if let Some(tok) = stdout.split_whitespace().nth(1) {
+                fps.push(tok.trim().to_owned());
+            }
+        }
+    }
+    Ok(fps)
+}
+
+fn fingerprint_matches(expected_raw: &str, observed: &[String]) -> bool {
+    let exp = expected_raw.trim();
+    if let Some(exp_b64) = exp.strip_prefix("SHA256:") {
+        let exp_trimmed = exp_b64.trim_end_matches('=');
+        return observed.iter().any(|fp| {
+            fp.strip_prefix("SHA256:")
+                .is_some_and(|obs_b64| obs_b64.trim_end_matches('=') == exp_trimmed)
+        });
+    }
+    let exp_lower = exp.to_ascii_lowercase();
+    if let Some(exp_md5) = exp_lower.strip_prefix("md5:") {
+        return observed.iter().any(|fp| {
+            fp.to_ascii_lowercase()
+                .strip_prefix("md5:")
+                .is_some_and(|obs| obs == exp_md5)
+        });
+    }
+    // Bare colon-hex MD5 fingerprint (e.g. `11:22:...`) vs bare case-sensitive base64 SHA256.
+    let is_colon_hex = !exp.is_empty() && exp.bytes().all(|b| b.is_ascii_hexdigit() || b == b':');
+    if is_colon_hex {
+        return observed.iter().any(|fp| {
+            fp.to_ascii_lowercase()
+                .strip_prefix("md5:")
+                .is_some_and(|obs| obs == exp_lower)
+        });
+    }
+    let exp_trimmed = exp.trim_end_matches('=');
+    observed.iter().any(|fp| {
+        fp.strip_prefix("SHA256:")
+            .is_some_and(|obs_b64| obs_b64.trim_end_matches('=') == exp_trimmed)
+    })
+}
+
+/// Confirms live Core controller write authority (`controller::may_write`) and live UniFi
+/// controller `stat/device` state before every SSH deployment (even when `known_hosts` already
+/// holds a pin for this `(mac, device_id)`).
+async fn verify_live_authority_and_device(edge: &Edge, target: &ApGuardTarget) -> Result<WDevice> {
+    let controller_cfg = edge
+        .active()
+        .config
+        .as_ref()
+        .and_then(|d| d.unifi.controller.clone())
+        .ok_or_else(|| anyhow!("edge has no active UniFi controller config"))?;
+    crate::controller::may_write(edge, &controller_cfg, None)
+        .await
+        .map_err(|e| anyhow!("controller write authority refused ({}): {}", e.code, e.detail))?;
+
+    let live_dev = fetch_controller_device(edge, &target.mac).await?;
+    if live_dev.adopted != Some(true) {
+        bail!("controller reports AP {} is not adopted", target.mac);
+    }
+    if live_dev.state != Some(1) {
+        bail!("controller reports AP {} is not connected", target.mac);
+    }
+    if live_dev.kind != "udm" || !TESTED_AP_GUARD_MODELS.contains(&live_dev.model.as_str()) {
+        bail!(
+            "controller reports AP {} has unsupported kind/model ({}/{})",
+            target.mac,
+            live_dev.kind,
+            live_dev.model
+        );
+    }
+    let live_ip: Option<Ipv4Addr> = live_dev.ip.as_deref().and_then(|s| s.parse().ok());
+    if live_ip != Some(target.ip) {
+        bail!(
+            "controller live IP ({live_ip:?}) for AP {} differs from target IP {}",
+            target.mac,
+            target.ip
+        );
+    }
+    if live_dev.id.as_deref() != target.device_id.as_deref() {
+        bail!(
+            "controller live device_id changed for AP {} during deploy; retrying on next sync",
+            target.mac
+        );
+    }
+    Ok(live_dev)
+}
+
+/// Unauthenticated host-key discovery and verification prior to first SSH login for `(mac, device_id)`.
+///
+/// 1. Scans the host's public keys with `ssh-keyscan` (sends no credentials and populates ARP).
+/// 2. Verifies the gateway's L2 neighbor table / ARP maps `target.ip` to `target.mac` (fail-closed).
+/// 3. If the controller provides a real (non-`ba:d0:...` placeholder) `x_ssh_hostkey_fingerprint`,
+///    requires an exact cryptographic match and pins ONLY the matching key line(s).
+/// 4. Pins the verified host key(s) in `known_hosts` under `HostKeyAlias=picket-ap-<mac12>-<device_id>`
+///    so every subsequent authenticated SSH command runs with `StrictHostKeyChecking=yes`.
+async fn ensure_verified_host_key(
+    edge: &Edge,
+    target: &ApGuardTarget,
+    live_dev: &WDevice,
+    known_hosts: &Path,
+    alias: &str,
+) -> Result<()> {
+    if known_hosts_has_alias(known_hosts, alias) {
+        return Ok(());
+    }
+
+    // Unauthenticated keyscan (also triggers ARP resolution on the LAN segment).
+    let mut cmd = tokio::process::Command::new("ssh-keyscan");
+    cmd.args(["-T", "5", "-t", "ed25519,rsa", &target.ip.to_string()])
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let out = tokio::time::timeout(KEYSCAN_TIMEOUT, cmd.output())
+        .await
+        .context("ssh-keyscan timed out")?
+        .context("running ssh-keyscan")?;
+    if !out.status.success() {
+        bail!(
+            "ssh-keyscan failed for {} ({}): {}",
+            target.ip,
+            out.status,
+            crate::diag::truncate(String::from_utf8_lossy(&out.stderr).trim(), 200)
+        );
+    }
+    let key_lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                return None;
+            }
+            let mut parts = trimmed.split_whitespace();
+            let _host = parts.next()?;
+            let key_type = parts.next()?;
+            let key_data = parts.next()?;
+            Some(format!("{key_type} {key_data}"))
+        })
+        .collect();
+    if key_lines.is_empty() {
+        bail!("ssh-keyscan returned no host keys for {}", target.ip);
+    }
+
+    // Always verify L2 neighbor MAC mapping for the target IP before trusting scanned keys.
+    verify_neighbor_mac(edge, target.ip, &target.mac)?;
+
+    // When the controller provides a real (non-placeholder) SSH host key fingerprint, enforce it
+    // and pin ONLY the matching key line(s) so unverified peer algorithms are never trusted.
+    let lines_to_pin = if let Some(ref fp) = live_dev.x_ssh_hostkey_fingerprint
+        && !is_placeholder_hostkey_fingerprint(fp)
+    {
+        let mut matched_lines = Vec::new();
+        for line in &key_lines {
+            let observed = key_fingerprints(line).await?;
+            if fingerprint_matches(fp, &observed) {
+                matched_lines.push(line.clone());
+            }
+        }
+        if matched_lines.is_empty() {
+            bail!(
+                "SSH host key for AP {} ({}) does not match controller x_ssh_hostkey_fingerprint",
+                target.mac,
+                target.ip
+            );
+        }
+        matched_lines
+    } else {
+        key_lines
+    };
+
+    upsert_known_host_alias(known_hosts, &target.mac, alias, &lines_to_pin)?;
+    Ok(())
+}
+
+struct TempAskpass {
+    path: PathBuf,
+}
+
+impl TempAskpass {
+    fn create(password: &str) -> Result<Self> {
+        let suffix: [u8; 8] = rand::random();
+        let path = std::env::temp_dir().join(format!("picket-ap-askpass-{}.sh", hex_lower(&suffix)));
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&path)
+            .with_context(|| format!("creating temp askpass {}", path.display()))?;
+        let guard = Self { path };
+        let escaped = password.replace('\'', "'\\''");
+        writeln!(f, "#!/bin/sh\nprintf '%s\\n' '{escaped}'")?;
+        f.sync_all()?;
+        Ok(guard)
+    }
+}
+
+impl Drop for TempAskpass {
+    fn drop(&mut self) {
+        #[expect(clippy::let_underscore_must_use, reason = "best-effort cleanup in Drop")]
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+struct SshAuth {
+    user: String,
+    key_path: Option<PathBuf>,
+    password: Option<String>,
+}
+
+/// Builds a [`ControllerClient`] only after verifying that the held API key secret matches the
+/// active controller configuration's `api_key_revision` (matching `controller/mod.rs`).
+async fn controller_client_and_site(edge: &Edge) -> Result<(ControllerClient, String)> {
+    let active = edge.active();
+    let cfg = active
+        .config
+        .as_ref()
+        .and_then(|d| d.unifi.controller.as_ref())
+        .ok_or_else(|| anyhow!("edge has no configured UniFi controller"))?;
+    let secret_name = cfg
+        .api_key
+        .strip_prefix("${secret:")
+        .and_then(|s| s.strip_suffix('}'))
+        .ok_or_else(|| anyhow!("invalid controller api_key reference"))?;
+    let held = edge.secrets.held();
+    if cfg.api_key_revision.is_empty() || held.revisions.get(secret_name) != Some(&cfg.api_key_revision) {
+        bail!("controller API key secret is not at the revision the active config requires");
+    }
+    let api_key = held
+        .values
+        .get(secret_name)
+        .ok_or_else(|| anyhow!("controller API key secret is unavailable"))?;
+    let client = ControllerClient::new(cfg, api_key)
+        .map_err(|e| anyhow!("controller client setup failed ({}): {}", e.code, e.detail))?;
+    let sites_p = sites_path();
+    let sites_reply: Legacy<WSite> = client
+        .get(&sites_p, 2 << 20)
+        .await
+        .map_err(|e| anyhow!("controller api/self/sites failed ({}): {}", e.code, e.detail))?;
+    let sites = sites_reply
+        .ok(&sites_p)
+        .map_err(|e| anyhow!("controller api/self/sites error ({}): {}", e.code, e.detail))?;
+    let site = match sites.as_slice() {
+        [one] if !one.name.is_empty() => one.name.clone(),
+        [] => bail!("controller lists no site"),
+        [_] => bail!("controller site has empty name"),
+        _ => bail!("multi-site UniFi controller is not supported for AP guard"),
+    };
+    Ok((client, site))
+}
+
+async fn fetch_controller_mgmt(edge: &Edge) -> Result<WMgmtSetting> {
+    let (client, site) = controller_client_and_site(edge).await?;
+    let path = legacy(&site, "get/setting");
+    let reply: Legacy<WMgmtSetting> = client
+        .get(&path, 2 << 20)
+        .await
+        .map_err(|e| anyhow!("controller get/setting failed ({}): {}", e.code, e.detail))?;
+    let items = reply
+        .ok(&path)
+        .map_err(|e| anyhow!("controller get/setting error ({}): {}", e.code, e.detail))?;
+    items
+        .into_iter()
+        .find(|s| s.key == "mgmt")
+        .ok_or_else(|| anyhow!("controller get/setting returned no mgmt object"))
+}
+
+async fn fetch_controller_device(edge: &Edge, mac: &str) -> Result<WDevice> {
+    let (client, site) = controller_client_and_site(edge).await?;
+    let path = legacy(&site, "stat/device");
+    let reply: Legacy<WDevice> = client
+        .get(&path, 16 << 20)
+        .await
+        .map_err(|e| anyhow!("controller stat/device failed ({}): {}", e.code, e.detail))?;
+    let devices = reply
+        .ok(&path)
+        .map_err(|e| anyhow!("controller stat/device error ({}): {}", e.code, e.detail))?;
+    devices
+        .into_iter()
+        .find(|d| d.mac.trim().eq_ignore_ascii_case(mac))
+        .ok_or_else(|| anyhow!("controller stat/device no longer lists AP {mac}"))
+}
+
+async fn resolve_ssh_auth(edge: &Edge, cfg: &ApGuardConfig) -> Result<SshAuth> {
+    if let Some(ref key_path) = cfg.ssh_key_path {
+        let user = match cfg.ssh_user.clone() {
+            Some(u) => u,
+            None => fetch_controller_mgmt(edge)
+                .await
+                .ok()
+                .and_then(|m| m.x_ssh_username)
+                .filter(|u| !u.is_empty())
+                .unwrap_or_else(|| "root".to_owned()),
+        };
+        validate_ssh_user(&user, "SSH username")?;
+        return Ok(SshAuth {
+            user,
+            key_path: Some(key_path.clone()),
+            password: None,
+        });
+    }
+    let mgmt = fetch_controller_mgmt(edge).await?;
+    if mgmt.x_ssh_enabled != Some(true) {
+        bail!("UniFi controller device SSH is disabled (enable device SSH or set ap_guard.ssh_key_path)");
+    }
+    let user = cfg
+        .ssh_user
+        .clone()
+        .or(mgmt.x_ssh_username)
+        .filter(|u| !u.is_empty())
+        .ok_or_else(|| anyhow!("UniFi controller mgmt setting has no x_ssh_username"))?;
+    validate_ssh_user(&user, "UniFi controller x_ssh_username")?;
+    let password = mgmt
+        .x_ssh_password
+        .filter(|p| !p.is_empty())
+        .ok_or_else(|| anyhow!("UniFi controller mgmt setting has no x_ssh_password"))?;
+    Ok(SshAuth {
+        user,
+        key_path: None,
+        password: Some(password),
+    })
+}
+
+/// Reads up to `limit` bytes into memory and drains any remaining bytes to EOF so the remote
+/// command does not receive `SIGPIPE` on verbose output.
+async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut reader: R, limit: u64) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+    loop {
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        let room = limit.saturating_sub(buf.len());
+        if room > 0 {
+            buf.extend_from_slice(&chunk[..n.min(room)]);
+        }
+    }
+    Ok(buf)
+}
+
+async fn run_ssh_command(
+    ip: Ipv4Addr,
+    alias: &str,
+    auth: &SshAuth,
+    known_hosts: &Path,
+    remote_cmd: &str,
+    stdin_bytes: &[u8],
+) -> Result<()> {
+    validate_ssh_user(&auth.user, "SSH username")?;
+    let askpass = auth.password.as_deref().map(TempAskpass::create).transpose()?;
+    let mut cmd = tokio::process::Command::new("ssh");
+    cmd.kill_on_drop(true);
+    cmd.args([
+        "-F",
+        "/dev/null",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        "CheckHostIP=no",
+        "-o",
+        &format!("HostKeyAlias={alias}"),
+        "-o",
+        &format!("UserKnownHostsFile={}", known_hosts.display()),
+        "-o",
+        "ConnectTimeout=15",
+        "-o",
+        "ServerAliveInterval=10",
+        "-o",
+        "ServerAliveCountMax=3",
+    ]);
+    if let Some(ref key) = auth.key_path {
+        cmd.args([
+            "-i",
+            &key.to_string_lossy(),
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "IdentitiesOnly=yes",
+        ]);
+    } else if let Some(ref ap) = askpass {
+        cmd.args(["-o", "PubkeyAuthentication=no"])
+            .env("DISPLAY", "none")
+            .env("SSH_ASKPASS", &ap.path)
+            .env("SSH_ASKPASS_REQUIRE", "force");
+    }
+    cmd.args(["-l", &auth.user, "--", &ip.to_string(), remote_cmd])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+    let mut child = cmd.spawn().context("spawning ssh for AP guard deploy")?;
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+
+    let (status, out_bytes, err_bytes, write_res) = tokio::time::timeout(SSH_TIMEOUT, async {
+        let write_fut = async move {
+            if let Some(mut s) = stdin {
+                s.write_all(stdin_bytes).await.context("writing ssh stdin")?;
+                s.shutdown().await.context("closing ssh stdin")?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let stdout_fut = async move {
+            match stdout {
+                Some(r) => read_capped(r, MAX_SSH_OUTPUT).await,
+                None => Ok(Vec::new()),
+            }
+        };
+        let stderr_fut = async move {
+            match stderr {
+                Some(r) => read_capped(r, MAX_SSH_OUTPUT).await,
+                None => Ok(Vec::new()),
+            }
+        };
+        let (write_res, out_res, err_res) = tokio::join!(write_fut, stdout_fut, stderr_fut);
+        let status = child.wait().await.context("waiting for ssh deploy command")?;
+        Ok::<_, anyhow::Error>((
+            status,
+            out_res.unwrap_or_default(),
+            err_res.unwrap_or_default(),
+            write_res,
+        ))
+    })
+    .await
+    .context("ssh deploy command timed out")??;
+
+    if !status.success() {
+        let stderr_s = String::from_utf8_lossy(&err_bytes);
+        let stdout_s = String::from_utf8_lossy(&out_bytes);
+        let detail = if !stderr_s.trim().is_empty() {
+            stderr_s.trim()
+        } else {
+            stdout_s.trim()
+        };
+        bail!(
+            "ssh deploy to {ip} failed ({status}): {}",
+            crate::diag::truncate(detail, 300)
+        );
+    }
+    write_res?;
+    Ok(())
+}
+
+async fn deploy_ap_over_ssh(
+    target: &ApGuardTarget,
+    alias: &str,
+    binary_bytes: &[u8],
+    ap_config_json: &[u8],
+    token: &str,
+    auth: &SshAuth,
+    known_hosts: &Path,
+) -> Result<()> {
+    // Step 0: Read-only hardware verification BEFORE writing any files on the remote host.
+    run_ssh_command(
+        target.ip,
+        alias,
+        auth,
+        known_hosts,
+        "grep -Eq '^systemid=a667$' /proc/ubnthal/system.info && grep -Eq '^shortname=UX$' /proc/ubnthal/system.info",
+        b"",
+    )
+    .await
+    .context("remote AP hardware model check failed (expected UX / systemid=a667)")?;
+
+    // Step 1: Upload stripped binary to a mktemp staging file, verify exact byte count, then mv.
+    let bin_len = binary_bytes.len();
+    let upload_bin_cmd = format!(
+        "set -e; mkdir -p /data/picket-unifi-guard; \
+         tmp=$(mktemp /data/picket-unifi-guard/.picket-unifi-guard.XXXXXX); \
+         trap 'rm -f \"$tmp\"' EXIT; \
+         cat > \"$tmp\"; \
+         test \"$(wc -c < \"$tmp\")\" -eq {bin_len}; \
+         chmod 0755 \"$tmp\"; \
+         mv -f \"$tmp\" /data/picket-unifi-guard/picket-unifi-guard; \
+         trap - EXIT"
+    );
+    run_ssh_command(target.ip, alias, auth, known_hosts, &upload_bin_cmd, binary_bytes)
+        .await
+        .context("uploading picket-unifi-guard binary")?;
+
+    // Step 2: Upload per-AP 0600 bearer token via mktemp + byte-count check.
+    let token_bytes = format!("{token}\n");
+    let tok_len = token_bytes.len();
+    let upload_tok_cmd = format!(
+        "set -e; umask 077; \
+         tmp=$(mktemp /data/picket-unifi-guard/.ap-report-token.XXXXXX); \
+         trap 'rm -f \"$tmp\"' EXIT; \
+         cat > \"$tmp\"; \
+         test \"$(wc -c < \"$tmp\")\" -eq {tok_len}; \
+         chmod 0600 \"$tmp\"; \
+         mv -f \"$tmp\" /data/picket-unifi-guard/ap-report-token; \
+         trap - EXIT"
+    );
+    run_ssh_command(
+        target.ip,
+        alias,
+        auth,
+        known_hosts,
+        &upload_tok_cmd,
+        token_bytes.as_bytes(),
+    )
+    .await
+    .context("uploading AP report token")?;
+
+    // Step 3: Upload AP config via mktemp, install AP units (which enables & starts check.timer),
+    // apply Bluetooth files, and trigger a best-effort initial check push. Failing checks report
+    // via external_health rather than marking the deployment itself failed.
+    let cfg_len = ap_config_json.len();
+    let install_cmd = format!(
+        "set -e; umask 027; \
+         tmp=$(mktemp /data/picket-unifi-guard/.egress.json.XXXXXX); \
+         trap 'rm -f \"$tmp\"' EXIT; \
+         cat > \"$tmp\"; \
+         test \"$(wc -c < \"$tmp\")\" -eq {cfg_len}; \
+         chmod 0640 \"$tmp\"; \
+         mv -f \"$tmp\" /data/picket-unifi-guard/egress.json; \
+         trap - EXIT; \
+         /data/picket-unifi-guard/picket-unifi-guard --config /data/picket-unifi-guard/egress.json install --role ap; \
+         /data/picket-unifi-guard/picket-unifi-guard --config /data/picket-unifi-guard/egress.json apply-files; \
+         /data/picket-unifi-guard/picket-unifi-guard --config /data/picket-unifi-guard/egress.json check --repair || true"
+    );
+    run_ssh_command(target.ip, alias, auth, known_hosts, &install_cmd, ap_config_json)
+        .await
+        .context("installing and starting AP guard")?;
+    Ok(())
+}
+
+/// Fetches (or loads cached) `manifest.json`, `manifest.json.minisig`, and `picket-unifi-guard`
+/// and ALWAYS verifies the minisign signature against current `edge.local.release_keys`,
+/// `offer.version`, `offer.arch`, `offer.manifest_blake3`, `offer.binary_blake3`, and `offer.size`,
+/// returning the verified binary bytes directly without a TOCTOU reopen.
+async fn fetch_verified_guard_binary(
+    edge: &Edge,
+    base_dir: &Path,
+    offer: &GuardReleaseOffer,
+) -> Result<Vec<u8>> {
+    if offer.arch != "aarch64"
+        || !picket_api::ids::is_object_id(&offer.manifest_blake3)
+        || !picket_api::ids::is_object_id(&offer.binary_blake3)
+    {
+        bail!(
+            "unsupported guard release offer ({} {})",
+            offer.version,
+            offer.arch
+        );
+    }
+    let cache_dir = base_dir.join("bin").join(&offer.manifest_blake3);
+    let manifest_path = cache_dir.join("manifest.json");
+    let sig_path = cache_dir.join("manifest.json.minisig");
+    let bin_path = cache_dir.join(GUARD_BINARY);
+
+    let verify_triplet = |manifest_bytes: &[u8], sig_bytes: &[u8], bin_bytes: &[u8]| -> Result<()> {
+        if blake3::hash(manifest_bytes).to_hex().as_str() != offer.manifest_blake3 {
+            bail!("guard manifest.json BLAKE3 does not match offer");
+        }
+        let manifest = GuardManifest::verify(
+            manifest_bytes,
+            sig_bytes,
+            &edge.local.release_keys,
+            &offer.version,
+            &offer.arch,
+        )
+        .context("verifying signed guard manifest")?;
+        if manifest.blake3() != offer.binary_blake3 || manifest.size() != offer.size {
+            bail!("guard manifest binary metadata does not match Core offer");
+        }
+        if !manifest
+            .matches(std::io::Cursor::new(bin_bytes))
+            .context("hashing guard binary")?
+        {
+            bail!("guard binary failed signed BLAKE3/size verification");
+        }
+        Ok(())
+    };
+
+    if let (Ok(m), Ok(s), Ok(b)) = (
+        fsutil::read_bounded(&manifest_path, picket_release::MAX_MANIFEST),
+        fsutil::read_bounded(&sig_path, picket_release::MAX_SIGNATURE),
+        fsutil::read_bounded(&bin_path, picket_release::MAX_BINARY),
+    ) && verify_triplet(&m, &s, &b).is_ok()
+    {
+        return Ok(b);
+    }
+
+    let core = edge
+        .core
+        .load_full()
+        .ok_or_else(|| anyhow!("core client not ready to download AP guard release"))?;
+    let fetch_bytes = |file: &str, max: u64| {
+        let key = keys::guard_release(&offer.version, &offer.arch, file);
+        let core = Arc::clone(&core);
+        async move {
+            match core.get_object(&key, None, max).await? {
+                crate::core_client::ObjectReply::Body { bytes, .. } => Ok(bytes),
+                crate::core_client::ObjectReply::NotModified => bail!("unexpected 304 for {key}"),
+            }
+        }
+    };
+    let manifest_bytes = fetch_bytes("manifest.json", picket_release::MAX_MANIFEST)
+        .await
+        .context("downloading guard manifest.json")?;
+    let sig_bytes = fetch_bytes("manifest.json.minisig", picket_release::MAX_SIGNATURE)
+        .await
+        .context("downloading guard manifest.json.minisig")?;
+    let bin_bytes = fetch_bytes(GUARD_BINARY, picket_release::MAX_BINARY)
+        .await
+        .context("downloading picket-unifi-guard binary")?;
+
+    verify_triplet(&manifest_bytes, &sig_bytes, &bin_bytes)?;
+
+    tokio::fs::create_dir_all(&cache_dir).await?;
+    fsutil::atomic_write(&manifest_path, &manifest_bytes, WriteOpts::mode(0o600))?;
+    fsutil::atomic_write(&sig_path, &sig_bytes, WriteOpts::mode(0o600))?;
+    fsutil::atomic_write(&bin_path, &bin_bytes, WriteOpts::mode(0o600))?;
+    prune_old_cached_binaries(&base_dir.join("bin"), &offer.manifest_blake3);
+    Ok(bin_bytes.to_vec())
+}
+
+fn prune_old_cached_binaries(bin_root: &Path, keep_dir: &str) {
+    let Ok(rd) = std::fs::read_dir(bin_root) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        if ent.file_name().to_str() != Some(keep_dir) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort cleanup of superseded cached guard binary"
+            )]
+            let _ = std::fs::remove_dir_all(ent.path());
+        }
+    }
+}
+
+struct BackoffEntry {
+    failures: u32,
+    next_try: Instant,
+    last_error: String,
+}
+
+struct ActiveReceiver {
+    listen: SocketAddr,
+    report_url: String,
+    pin_sha256: String,
+    tokens: Arc<Mutex<TokenStore>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ActiveReceiver {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Resolves the LAN bind address and report URL. When `cfg.listen` is omitted, prefers fresh route
+/// detection towards the first eligible AP so gateway LAN renumbering recovers automatically,
+/// falling back to `deploy_state.last_listen` only when no target is present or route probing fails.
+fn resolve_listen_and_url(
+    cfg: &ApGuardConfig,
+    deploy_state: &ApDeployStateFile,
+    first_target: Option<&ApGuardTarget>,
+) -> Result<Option<(SocketAddr, String)>> {
+    let listen = if let Some(l) = cfg.listen {
+        Some(l)
+    } else if let Some(t) = first_target {
+        match route_source_ipv4(t.ip) {
+            Ok(ip) => Some(SocketAddr::new(IpAddr::V4(ip), DEFAULT_LISTEN_PORT)),
+            Err(_) => deploy_state.last_listen,
+        }
+    } else {
+        deploy_state.last_listen
+    };
+    let Some(listen) = listen else {
+        return Ok(None);
+    };
+    let report_url = if let Some(ref u) = cfg.report_url {
+        u.clone()
+    } else {
+        if picket_api::is_unspecified(listen.ip()) {
+            bail!("ap_guard.report_url is required when ap_guard.listen is unspecified");
+        }
+        format!("https://{listen}{REPORT_PATH}")
+    };
+    Ok(Some((listen, report_url)))
+}
+
+async fn start_receiver(
+    edge: &Arc<Edge>,
+    base_dir: &Path,
+    rep_dir: &Path,
+    listen: SocketAddr,
+    report_url: String,
+) -> Result<ActiveReceiver> {
+    tokio::fs::create_dir_all(rep_dir).await?;
+    let identity = load_or_create_listener_tls(base_dir, report_host(&report_url).as_deref())?;
+    let pin_sha256 = identity.pin_sha256.clone();
+    let tokens = Arc::new(Mutex::new(TokenStore::load(base_dir.join("tokens.json"))?));
+
+    let listener = TcpListener::bind(listen)
+        .await
+        .with_context(|| format!("binding AP guard report listener on {listen}"))?;
+    tracing::info!(
+        listen = %listen,
+        report_url = %report_url,
+        "AP guard HTTPS report receiver listening"
+    );
+
+    let on_report_edge = Arc::clone(edge);
+    let recv_state = Arc::new(ReceiverState {
+        tokens: Arc::clone(&tokens),
+        reports_dir: rep_dir.to_path_buf(),
+        accepts: Mutex::new(Bucket::new(REPORT_BURST, REPORT_EVERY)),
+        refusals: Mutex::new(Bucket::new(REFUSAL_BURST, REFUSAL_EVERY)),
+        on_report: Arc::new(move || {
+            // external_health::run rescans and notifies heartbeat_now once the updated report is
+            // loaded into the store so the heartbeat carries the new AP status immediately.
+            on_report_edge.external_health.wake();
+        }),
+    });
+    let task = tokio::spawn(serve_receiver(listener, identity.tls, recv_state));
+    Ok(ActiveReceiver {
+        listen,
+        report_url,
+        pin_sha256,
+        tokens,
+        task,
+    })
+}
+
+/// Runs the AP guard LAN HTTPS report receiver and Core-driven SSH deploy/update worker.
+/// Stays completely idle (no files created, no ports bound) until `cfg.listen` is configured,
+/// persisted AP state exists, or Core targets at least one tested AP model.
+pub async fn run(edge: Arc<Edge>, cfg: ApGuardConfig) -> Result<()> {
+    let base_dir = edge.layout.root.join(DIR_NAME);
+    let rep_dir = reports_dir(&edge.layout.root);
+    let state_path = base_dir.join("state.json");
+    let known_hosts = base_dir.join("known_hosts");
+    let mut deploy_state = ApDeployStateFile::load(&state_path);
+    let mut backoff: BTreeMap<String, BackoffEntry> = BTreeMap::new();
+    let mut receiver: Option<ActiveReceiver> = None;
+
+    loop {
+        let desired = edge.ap_guard.desired();
+        let eligible: Vec<&ApGuardTarget> = desired
+            .targets
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
+            .filter(|t| TESTED_AP_GUARD_MODELS.contains(&t.model.as_str()))
+            .collect();
+
+        // If the gateway's LAN IP changed (auto-detected listen shifted), rebind cleanly.
+        let mut receiver_failed = false;
+        let resolved_listen = resolve_listen_and_url(&cfg, &deploy_state, eligible.first().copied());
+        match resolved_listen {
+            Ok(Some((listen, report_url))) => {
+                let need_rebind = receiver
+                    .as_ref()
+                    .is_none_or(|r| r.listen != listen || r.task.is_finished());
+                if need_rebind {
+                    receiver = None;
+                    match start_receiver(&edge, &base_dir, &rep_dir, listen, report_url.clone()).await {
+                        Ok(active) => {
+                            if deploy_state.last_listen != Some(listen)
+                                || deploy_state.last_report_url.as_deref() != Some(report_url.as_str())
+                            {
+                                deploy_state.last_listen = Some(listen);
+                                deploy_state.last_report_url = Some(report_url);
+                                if let Err(e) = deploy_state.save(&state_path) {
+                                    tracing::warn!(
+                                        error = %crate::diag::cap_chain(&e),
+                                        "saving AP guard listener state failed"
+                                    );
+                                }
+                            }
+                            receiver = Some(active);
+                        }
+                        Err(e) => {
+                            receiver_failed = true;
+                            let err_text = crate::diag::cap_chain(&e);
+                            tracing::warn!(error = %err_text, "AP guard receiver bind failed");
+                            edge.conditions.sync_kinds(
+                                Source::ApGuard,
+                                &[AP_GUARD_DEPLOY_FAILED],
+                                &[(
+                                    AP_GUARD_DEPLOY_FAILED.to_owned(),
+                                    Some("receiver".to_owned()),
+                                    Some(serde_json::json!({ "error": err_text })),
+                                )],
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                receiver_failed = true;
+                let err_text = crate::diag::cap_chain(&e);
+                tracing::warn!(error = %err_text, "resolving AP guard listener failed");
+                edge.conditions.sync_kinds(
+                    Source::ApGuard,
+                    &[AP_GUARD_DEPLOY_FAILED],
+                    &[(
+                        AP_GUARD_DEPLOY_FAILED.to_owned(),
+                        Some("receiver".to_owned()),
+                        Some(serde_json::json!({ "error": err_text })),
+                    )],
+                );
+            }
+        }
+
+        if let Some(ref recv) = receiver {
+            let mut ctx = ReconcileCtx {
+                edge: &edge,
+                cfg: &cfg,
+                base_dir: &base_dir,
+                rep_dir: &rep_dir,
+                state_path: &state_path,
+                known_hosts: &known_hosts,
+                report_url: &recv.report_url,
+                pin_sha256: &recv.pin_sha256,
+                tokens: &recv.tokens,
+                deploy_state: &mut deploy_state,
+                backoff: &mut backoff,
+            };
+            reconcile_once(&mut ctx, &desired, &eligible).await;
+        }
+
+        if receiver.is_some() || !eligible.is_empty() || receiver_failed {
+            tokio::select! {
+                () = edge.ap_guard.wake.notified() => {}
+                () = tokio::time::sleep(PERIODIC_RECONCILE) => {}
+            }
+        } else {
+            edge.ap_guard.wake.notified().await;
+        }
+    }
+}
+
+fn prune_removed_reports(rep_dir: &Path, active_reports: &BTreeSet<String>) {
+    let Ok(rd) = std::fs::read_dir(rep_dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.extension().and_then(std::ffi::OsStr::to_str) != Some("json") {
+            continue;
+        }
+        let Some(stem) = p.file_stem().and_then(std::ffi::OsStr::to_str) else {
+            continue;
+        };
+        if !active_reports.contains(stem) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort cleanup of unadopted AP report"
+            )]
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
+struct ReconcileCtx<'a> {
+    edge: &'a Edge,
+    cfg: &'a ApGuardConfig,
+    base_dir: &'a Path,
+    rep_dir: &'a Path,
+    state_path: &'a Path,
+    known_hosts: &'a Path,
+    report_url: &'a str,
+    pin_sha256: &'a str,
+    tokens: &'a Arc<Mutex<TokenStore>>,
+    deploy_state: &'a mut ApDeployStateFile,
+    backoff: &'a mut BTreeMap<String, BackoffEntry>,
+}
+
+type FailedCondition = (String, Option<String>, Option<serde_json::Value>);
+
+fn compute_retry_backoff(prev_failures: u32) -> (u32, Instant) {
+    let failures = prev_failures.saturating_add(1);
+    let wait = INITIAL_RETRY_BACKOFF
+        .saturating_mul(1_u32.checked_shl(failures.saturating_sub(1).min(6)).unwrap_or(64))
+        .min(MAX_RETRY_BACKOFF);
+    (failures, Instant::now() + wait)
+}
+
+async fn prune_unadopted_aps(ctx: &mut ReconcileCtx<'_>, eligible: &[&ApGuardTarget]) {
+    let active_macs: BTreeSet<&str> = eligible.iter().map(|t| t.mac.as_str()).collect();
+    ctx.backoff
+        .retain(|k, _| k == "release" || active_macs.contains(k.as_str()));
+
+    let active_reports: BTreeSet<String> = eligible.iter().map(|t| ap_guard_report_name(&t.mac)).collect();
+    prune_removed_reports(ctx.rep_dir, &active_reports);
+    prune_known_hosts(ctx.known_hosts, &active_macs);
+    if let Err(e) = ctx
+        .tokens
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain_macs(&active_macs)
+    {
+        tracing::warn!(error = %crate::diag::cap_chain(&e), "revoking removed AP guard tokens failed");
+    }
+    let before_state_len = ctx.deploy_state.by_mac.len();
+    ctx.deploy_state
+        .by_mac
+        .retain(|m, _| active_macs.contains(m.as_str()));
+    if ctx.deploy_state.by_mac.len() != before_state_len
+        && let Err(e) = ctx.deploy_state.save(ctx.state_path)
+    {
+        tracing::warn!(error = %crate::diag::cap_chain(&e), "saving pruned AP guard deploy state failed");
+    }
+    let had_stale = ctx
+        .edge
+        .state
+        .get()
+        .applied
+        .ap_guard
+        .keys()
+        .any(|m| !active_macs.contains(m.as_str()));
+    if had_stale {
+        let keep: BTreeSet<String> = active_macs.iter().map(|m| (*m).to_owned()).collect();
+        if let Err(e) = ctx
+            .edge
+            .state
+            .update_async(move |s| {
+                s.applied.ap_guard.retain(|m, _| keep.contains(m));
+            })
+            .await
+        {
+            tracing::warn!(error = %crate::diag::cap_chain(&e), "pruning applied.ap_guard failed");
+        }
+        ctx.edge.external_health.wake();
+    }
+}
+
+async fn handle_steady_ap(
+    ctx: &mut ReconcileCtx<'_>,
+    target: &ApGuardTarget,
+    target_version: &str,
+    prev: Option<ApDeployRecord>,
+    health: Option<&ExternalHealthEntry>,
+    now_unix: i64,
+    failed_conditions: &mut Vec<FailedCondition>,
+) {
+    ctx.backoff.remove(&target.mac);
+    if let Some(ref rec) = prev
+        && health.is_none()
+        && now_unix.saturating_sub(rec.deployed_at_unix) >= MISSING_REPORT_GRACE_SECS
+    {
+        failed_conditions.push((
+            AP_GUARD_DEPLOY_FAILED.to_owned(),
+            Some(target.mac.clone()),
+            Some(serde_json::json!({
+                "name": target.name,
+                "model": target.model,
+                "version": target_version,
+                "error": format!(
+                    "AP guard deployed but no health report received within {MISSING_REPORT_GRACE_SECS}s"
+                ),
+            })),
+        ));
+    }
+    if !ctx.edge.state.get().applied.ap_guard.contains_key(&target.mac)
+        && let Some(rec) = prev
+    {
+        let mac = target.mac.clone();
+        let restored = ApGuardResult {
+            state: ApGuardDeployState::Deployed,
+            version: rec.version,
+            blake3: rec.blake3,
+            at: Timestamp::from_second(rec.deployed_at_unix).unwrap_or_else(|_| Timestamp::now()),
+            error: None,
+        };
+        if let Err(e) = ctx
+            .edge
+            .state
+            .update_async(move |s| {
+                s.applied.ap_guard.insert(mac, restored);
+            })
+            .await
+        {
+            tracing::warn!(error = %crate::diag::cap_chain(&e), "restoring applied.ap_guard failed");
+        }
+    }
+}
+
+async fn ensure_guard_binary_cached<'a>(
+    ctx: &mut ReconcileCtx<'_>,
+    offer: &GuardReleaseOffer,
+    cache: &'a mut Option<Result<Vec<u8>, String>>,
+    now_mono: Instant,
+) -> Result<&'a [u8], &'a str> {
+    if cache.is_none() {
+        if let Some(b) = ctx.backoff.get("release")
+            && now_mono < b.next_try
+        {
+            *cache = Some(Err(b.last_error.clone()));
+        } else {
+            match fetch_verified_guard_binary(ctx.edge, ctx.base_dir, offer).await {
+                Ok(bytes) => {
+                    ctx.backoff.remove("release");
+                    *cache = Some(Ok(bytes));
+                }
+                Err(e) => {
+                    let err_text = crate::diag::cap_chain(&e);
+                    tracing::warn!(error = %err_text, "AP guard binary download/verify failed");
+                    let prev_failures = ctx.backoff.get("release").map_or(0, |b| b.failures);
+                    let (failures, next_try) = compute_retry_backoff(prev_failures);
+                    ctx.backoff.insert(
+                        "release".to_owned(),
+                        BackoffEntry {
+                            failures,
+                            next_try,
+                            last_error: err_text.clone(),
+                        },
+                    );
+                    *cache = Some(Err(err_text));
+                }
+            }
+        }
+    }
+    match cache.as_ref() {
+        Some(Ok(bytes)) => Ok(bytes.as_slice()),
+        Some(Err(err)) => Err(err.as_str()),
+        None => Err("guard release unavailable"),
+    }
+}
+
+async fn execute_ap_deploy(
+    ctx: &ReconcileCtx<'_>,
+    target: &ApGuardTarget,
+    report_name: &str,
+    binary_bytes: &[u8],
+    ssh_auth: &SshAuth,
+) -> Result<()> {
+    let alias = host_key_alias(&target.mac, target.device_id.as_deref());
+    let live_dev = verify_live_authority_and_device(ctx.edge, target).await?;
+    ensure_verified_host_key(ctx.edge, target, &live_dev, ctx.known_hosts, &alias).await?;
+    let token = ctx
+        .tokens
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .ensure_token(&target.mac, target.device_id.as_deref(), report_name)?;
+    let cfg_json = render_ap_guard_config(ctx.report_url, report_name, ctx.pin_sha256);
+    let cfg_bytes = serde_json::to_vec_pretty(&cfg_json)?;
+    deploy_ap_over_ssh(
+        target,
+        &alias,
+        binary_bytes,
+        &cfg_bytes,
+        &token,
+        ssh_auth,
+        ctx.known_hosts,
+    )
+    .await
+}
+
+async fn record_ap_deploy_outcome(
+    ctx: &mut ReconcileCtx<'_>,
+    target: &ApGuardTarget,
+    offer: &GuardReleaseOffer,
+    outcome: Result<()>,
+    failed_conditions: &mut Vec<FailedCondition>,
+) {
+    let now_ts = Timestamp::now();
+    match outcome {
+        Ok(()) => {
+            tracing::info!(
+                mac = %target.mac,
+                model = %target.model,
+                version = %offer.version,
+                "deployed AP picket-unifi-guard"
+            );
+            ctx.backoff.remove(&target.mac);
+            ctx.deploy_state.by_mac.insert(
+                target.mac.clone(),
+                ApDeployRecord {
+                    device_id: target.device_id.clone(),
+                    version: offer.version.clone(),
+                    blake3: offer.binary_blake3.clone(),
+                    report_url: ctx.report_url.to_owned(),
+                    pin_sha256: ctx.pin_sha256.to_owned(),
+                    deployed_at_unix: now_ts.as_second(),
+                },
+            );
+            if let Err(e) = ctx.deploy_state.save(ctx.state_path) {
+                tracing::warn!(error = %crate::diag::cap_chain(&e), "saving AP guard deploy state failed");
+            }
+            let mac = target.mac.clone();
+            let res = ApGuardResult {
+                state: ApGuardDeployState::Deployed,
+                version: offer.version.clone(),
+                blake3: offer.binary_blake3.clone(),
+                at: now_ts,
+                error: None,
+            };
+            if let Err(e) = ctx
+                .edge
+                .state
+                .update_async(move |s| {
+                    s.applied.ap_guard.insert(mac, res);
+                })
+                .await
+            {
+                tracing::warn!(error = %crate::diag::cap_chain(&e), "saving applied.ap_guard failed");
+            }
+            ctx.edge.external_health.wake();
+            ctx.edge.heartbeat_now.notify_one();
+        }
+        Err(e) => {
+            let err_text = crate::diag::cap_chain(&e);
+            tracing::warn!(
+                mac = %target.mac,
+                model = %target.model,
+                error = %err_text,
+                "AP picket-unifi-guard deploy/update failed"
+            );
+            let prev_failures = ctx.backoff.get(&target.mac).map_or(0, |b| b.failures);
+            let (failures, next_try) = compute_retry_backoff(prev_failures);
+            ctx.backoff.insert(
+                target.mac.clone(),
+                BackoffEntry {
+                    failures,
+                    next_try,
+                    last_error: err_text.clone(),
+                },
+            );
+            failed_conditions.push((
+                AP_GUARD_DEPLOY_FAILED.to_owned(),
+                Some(target.mac.clone()),
+                Some(serde_json::json!({
+                    "name": target.name,
+                    "model": target.model,
+                    "version": offer.version,
+                    "error": err_text,
+                    "failures": failures,
+                })),
+            ));
+            let mac = target.mac.clone();
+            let res = ApGuardResult {
+                state: ApGuardDeployState::Failed,
+                version: offer.version.clone(),
+                blake3: offer.binary_blake3.clone(),
+                at: now_ts,
+                error: Some(err_text),
+            };
+            if let Err(e) = ctx
+                .edge
+                .state
+                .update_async(move |s| {
+                    s.applied.ap_guard.insert(mac, res);
+                })
+                .await
+            {
+                tracing::warn!(error = %crate::diag::cap_chain(&e), "saving applied.ap_guard failed");
+            }
+            ctx.edge.heartbeat_now.notify_one();
+        }
+    }
+}
+
+fn target_still_authorized(edge: &Edge, target: &ApGuardTarget, offer: &GuardReleaseOffer) -> bool {
+    let latest = edge.ap_guard.desired();
+    latest.guard_release.as_ref() == Some(offer)
+        && latest.targets.as_deref().is_some_and(|list| {
+            list.iter().any(|t| {
+                t.connected && t.mac == target.mac && t.device_id == target.device_id && t.ip == target.ip
+            })
+        })
+}
+
+async fn reconcile_once(ctx: &mut ReconcileCtx<'_>, desired: &ApGuardDesired, eligible: &[&ApGuardTarget]) {
+    // When Core has not supplied an authoritative AP target list (controller refused, snapshot
+    // expired, or release-only withdrawal), pause SSH deploys WITHOUT pruning existing host-key
+    // pins, bearer tokens, deploy records, or health reports.
+    if desired.targets.is_none() {
+        return;
+    }
+
+    prune_unadopted_aps(ctx, eligible).await;
+
+    let Some(offer) = desired.guard_release.as_ref().filter(|_| !eligible.is_empty()) else {
+        ctx.edge
+            .conditions
+            .sync_kinds(Source::ApGuard, &[AP_GUARD_DEPLOY_FAILED], &[]);
+        return;
+    };
+
+    let mut failed_conditions = Vec::new();
+    let mut binary_bytes_cache: Option<Result<Vec<u8>, String>> = None;
+    let mut ssh_auth_cache: Option<Result<SshAuth, String>> = None;
+
+    for target in eligible {
+        if !target.connected || !target_still_authorized(ctx.edge, target, offer) {
+            continue;
+        }
+
+        let report_name = ap_guard_report_name(&target.mac);
+        let health = ctx.edge.external_health.get(&report_name);
+        let prev = ctx.deploy_state.by_mac.get(&target.mac).cloned();
+        let has_token = ctx
+            .tokens
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .has_token(&target.mac, target.device_id.as_deref(), &report_name);
+        let now_unix = Timestamp::now().as_second();
+
+        if !needs_deploy(
+            target,
+            &offer.version,
+            &offer.binary_blake3,
+            ctx.report_url,
+            ctx.pin_sha256,
+            has_token,
+            prev.as_ref(),
+            health.as_ref(),
+            now_unix,
+        ) {
+            handle_steady_ap(
+                ctx,
+                target,
+                &offer.version,
+                prev,
+                health.as_ref(),
+                now_unix,
+                &mut failed_conditions,
+            )
+            .await;
+            continue;
+        }
+
+        let now_mono = Instant::now();
+        if let Some(b) = ctx.backoff.get(&target.mac)
+            && now_mono < b.next_try
+        {
+            failed_conditions.push((
+                AP_GUARD_DEPLOY_FAILED.to_owned(),
+                Some(target.mac.clone()),
+                Some(serde_json::json!({
+                    "name": target.name,
+                    "model": target.model,
+                    "version": offer.version,
+                    "error": b.last_error,
+                    "failures": b.failures,
+                })),
+            ));
+            continue;
+        }
+
+        let binary_bytes =
+            match ensure_guard_binary_cached(ctx, offer, &mut binary_bytes_cache, now_mono).await {
+                Ok(bytes) => bytes,
+                Err(err_text) => {
+                    failed_conditions.push((
+                        AP_GUARD_DEPLOY_FAILED.to_owned(),
+                        Some("release".to_owned()),
+                        Some(serde_json::json!({
+                            "version": offer.version,
+                            "error": err_text,
+                        })),
+                    ));
+                    break;
+                }
+            };
+
+        if ssh_auth_cache.is_none() {
+            ssh_auth_cache = Some(
+                resolve_ssh_auth(ctx.edge, ctx.cfg)
+                    .await
+                    .map_err(|e| crate::diag::cap_chain(&e)),
+            );
+        }
+        let outcome = match ssh_auth_cache.as_ref() {
+            Some(Ok(ssh_auth)) => execute_ap_deploy(ctx, target, &report_name, binary_bytes, ssh_auth).await,
+            Some(Err(msg)) => Err(anyhow!("{msg}")),
+            None => Err(anyhow!("SSH credentials unavailable")),
+        };
+        record_ap_deploy_outcome(ctx, target, offer, outcome, &mut failed_conditions).await;
+    }
+
+    ctx.edge
+        .conditions
+        .sync_kinds(Source::ApGuard, &[AP_GUARD_DEPLOY_FAILED], &failed_conditions);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_target(device_id: Option<&str>) -> ApGuardTarget {
+        ApGuardTarget {
+            mac: "02:00:00:00:00:01".to_owned(),
+            device_id: device_id.map(str::to_owned),
+            name: "Office AP".to_owned(),
+            model: "UX".to_owned(),
+            ip: Ipv4Addr::new(192, 0, 2, 53),
+            connected: true,
+        }
+    }
+
+    #[test]
+    fn needs_deploy_handles_initial_update_reset_cooldown_and_missing_report() {
+        let target = sample_target(Some("dev-1"));
+        let pin = "ab".repeat(32);
+        let url = "https://192.0.2.1:8449/ap-guard/report";
+        let hash = "11".repeat(32);
+
+        // Initial deploy required when no prior record exists.
+        assert!(needs_deploy(
+            &target, "0.1.0", &hash, url, &pin, true, None, None, 1000
+        ));
+
+        let rec = ApDeployRecord {
+            device_id: Some("dev-1".to_owned()),
+            version: "0.1.0".to_owned(),
+            blake3: hash.clone(),
+            report_url: url.to_owned(),
+            pin_sha256: pin.clone(),
+            deployed_at_unix: 1000,
+        };
+        let ok_health = ExternalHealthEntry {
+            name: ap_guard_report_name(&target.mac),
+            status: ExternalHealthStatus::Ok,
+            version: Some("0.1.0".to_owned()),
+            summary: None,
+            checked_at_unix: 1000,
+            max_age_secs: Some(1800),
+        };
+        // Steady state: zero SSH needed.
+        assert!(!needs_deploy(
+            &target,
+            "0.1.0",
+            &hash,
+            url,
+            &pin,
+            true,
+            Some(&rec),
+            Some(&ok_health),
+            5000,
+        ));
+        // Missing bearer token triggers immediate redeploy regardless of cooldown.
+        assert!(needs_deploy(
+            &target,
+            "0.1.0",
+            &hash,
+            url,
+            &pin,
+            false,
+            Some(&rec),
+            Some(&ok_health),
+            1005,
+        ));
+        // Version/hash bump triggers immediate update.
+        assert!(needs_deploy(
+            &target,
+            "0.2.0",
+            &"22".repeat(32),
+            url,
+            &pin,
+            true,
+            Some(&rec),
+            Some(&ok_health),
+            1010,
+        ));
+        // Factory reset + re-adoption assigns a new device_id -> triggers immediate re-deploy.
+        let reset_target = sample_target(Some("dev-2"));
+        assert!(needs_deploy(
+            &reset_target,
+            "0.1.0",
+            &hash,
+            url,
+            &pin,
+            true,
+            Some(&rec),
+            Some(&ok_health),
+            1010,
+        ));
+        // Stale AP health is suppressed during cooldown (no 60s loop), then triggers repair.
+        let stale_health = ExternalHealthEntry {
+            status: ExternalHealthStatus::Stale,
+            ..ok_health
+        };
+        assert!(!needs_deploy(
+            &target,
+            "0.1.0",
+            &hash,
+            url,
+            &pin,
+            true,
+            Some(&rec),
+            Some(&stale_health),
+            1000 + 60,
+        ));
+        assert!(needs_deploy(
+            &target,
+            "0.1.0",
+            &hash,
+            url,
+            &pin,
+            true,
+            Some(&rec),
+            Some(&stale_health),
+            1000 + HEALTH_REDEPLOY_COOLDOWN_SECS,
+        ));
+        // Missing report is suppressed during cooldown, then triggers repair once cooldown passes.
+        assert!(!needs_deploy(
+            &target,
+            "0.1.0",
+            &hash,
+            url,
+            &pin,
+            true,
+            Some(&rec),
+            None,
+            1000 + 60,
+        ));
+        assert!(needs_deploy(
+            &target,
+            "0.1.0",
+            &hash,
+            url,
+            &pin,
+            true,
+            Some(&rec),
+            None,
+            1000 + HEALTH_REDEPLOY_COOLDOWN_SECS,
+        ));
+    }
+
+    #[test]
+    fn sanitize_and_pin_report_prevents_name_spoofing() {
+        let forged = serde_json::json!({
+            "version": 1,
+            "name": "picket-unifi-guard",
+            "status": "ok",
+            "checked_at_unix": 1_700_000_000_u64,
+            "guard_version": "0.1.0"
+        });
+        let pinned = sanitize_and_pin_report(
+            &serde_json::to_vec(&forged).unwrap(),
+            "picket-unifi-guard-ap-020000000001",
+        )
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&pinned).unwrap();
+        assert_eq!(parsed["name"], "picket-unifi-guard-ap-020000000001");
+        assert_eq!(parsed["guard_version"], "0.1.0");
+    }
+
+    #[test]
+    fn ssh_user_validation_and_placeholder_fingerprint_detection() {
+        assert!(validate_ssh_user("admin", "test").is_ok());
+        assert!(validate_ssh_user("ubnt_1.a-b", "test").is_ok());
+        assert!(validate_ssh_user("-oProxyCommand=true", "test").is_err());
+        assert!(validate_ssh_user("", "test").is_err());
+        assert!(validate_ssh_user("root;id", "test").is_err());
+
+        assert!(is_placeholder_hostkey_fingerprint(
+            "ba:d0:ba:d0:ba:d0:ba:d0:ba:d0:ba:d0:ba:d0:ba:d0"
+        ));
+        assert!(!is_placeholder_hostkey_fingerprint(
+            "11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00"
+        ));
+        assert!(fingerprint_matches(
+            "11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00",
+            &["MD5:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00".to_owned()]
+        ));
+        // SHA256 base64 fingerprints must be compared case-sensitively.
+        assert!(fingerprint_matches(
+            "SHA256:AbCdEf123456",
+            &["SHA256:AbCdEf123456".to_owned()]
+        ));
+        assert!(!fingerprint_matches(
+            "SHA256:AbCdEf123456",
+            &["SHA256:abcdef123456".to_owned()]
+        ));
+    }
+
+    #[test]
+    fn host_key_alias_pinning_rotation_and_pruning_and_token_lifecycle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = load_or_create_listener_tls(tmp.path(), Some("192.0.2.1")).unwrap();
+        let second = load_or_create_listener_tls(tmp.path(), Some("192.0.2.1")).unwrap();
+        assert_eq!(first.pin_sha256.len(), 64);
+        assert_eq!(first.pin_sha256, second.pin_sha256);
+
+        let kh = tmp.path().join("known_hosts");
+        let alias1 = host_key_alias("02:00:00:00:00:01", Some("dev1"));
+        let alias2 = host_key_alias("02:00:00:00:00:01", Some("dev2"));
+        let other = host_key_alias("02:00:00:00:00:02", Some("dev9"));
+        upsert_known_host_alias(
+            &kh,
+            "02:00:00:00:00:01",
+            &alias1,
+            &["ssh-ed25519 AAAA1".to_owned()],
+        )
+        .unwrap();
+        upsert_known_host_alias(
+            &kh,
+            "02:00:00:00:00:02",
+            &other,
+            &["ssh-ed25519 AAAA9".to_owned()],
+        )
+        .unwrap();
+        assert!(known_hosts_has_alias(&kh, &alias1));
+
+        // Factory reset rotates alias for MAC 01 without touching MAC 02.
+        upsert_known_host_alias(
+            &kh,
+            "02:00:00:00:00:01",
+            &alias2,
+            &["ssh-ed25519 AAAA2".to_owned()],
+        )
+        .unwrap();
+        assert!(!known_hosts_has_alias(&kh, &alias1));
+        assert!(known_hosts_has_alias(&kh, &alias2));
+        assert!(known_hosts_has_alias(&kh, &other));
+
+        // Pruning removed MACs drops MAC 02.
+        prune_known_hosts(&kh, &BTreeSet::from(["02:00:00:00:00:01"]));
+        assert!(known_hosts_has_alias(&kh, &alias2));
+        assert!(!known_hosts_has_alias(&kh, &other));
+
+        // Token rotation on device_id change and revocation on removal.
+        let mut store = TokenStore::load(tmp.path().join("tokens.json")).unwrap();
+        let rep = ap_guard_report_name("02:00:00:00:00:01");
+        let t1 = store
+            .ensure_token("02:00:00:00:00:01", Some("dev1"), &rep)
+            .unwrap();
+        assert_eq!(
+            store
+                .ensure_token("02:00:00:00:00:01", Some("dev1"), &rep)
+                .unwrap(),
+            t1
+        );
+        let t2 = store
+            .ensure_token("02:00:00:00:00:01", Some("dev2"), &rep)
+            .unwrap();
+        assert_ne!(t1, t2);
+        assert!(store.lookup_report_name(&t1).is_none());
+        assert_eq!(store.lookup_report_name(&t2).as_deref(), Some(rep.as_str()));
+        assert!(store.retain_macs(&BTreeSet::new()).unwrap());
+        assert!(store.lookup_report_name(&t2).is_none());
+    }
+
+    #[tokio::test]
+    async fn https_receiver_accepts_pinned_bearer_report_and_rejects_bad_tokens() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rep_dir = tmp.path().join("reports");
+        std::fs::create_dir_all(&rep_dir).unwrap();
+        let id = load_or_create_listener_tls(tmp.path(), Some("127.0.0.1")).unwrap();
+        let mut store = TokenStore::load(tmp.path().join("tokens.json")).unwrap();
+        let report_name = ap_guard_report_name("02:00:00:00:00:01");
+        let token = store
+            .ensure_token("02:00:00:00:00:01", Some("dev-1"), &report_name)
+            .unwrap();
+        let tokens = Arc::new(Mutex::new(store));
+
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_cb = Arc::clone(&hits);
+        let state = Arc::new(ReceiverState {
+            tokens,
+            reports_dir: rep_dir.clone(),
+            accepts: Mutex::new(Bucket::new(REPORT_BURST, REPORT_EVERY)),
+            refusals: Mutex::new(Bucket::new(REFUSAL_BURST, REFUSAL_EVERY)),
+            on_report: Arc::new(move || {
+                hits_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_receiver(listener, id.tls, state));
+
+        let pin = picket_unifi::client::parse_pin_sha256(&id.pin_sha256).unwrap();
+        let ok_client = picket_unifi::client::Client::new_bearer(
+            &format!("https://{addr}"),
+            &token,
+            picket_unifi::client::Trust::Pin(pin),
+            "test/1",
+        )
+        .unwrap();
+        let body = serde_json::json!({
+            "version": 1,
+            "name": "spoofed-name",
+            "status": "ok",
+            "checked_at_unix": 1_700_000_000_u64,
+            "max_age_secs": 1800,
+            "guard_version": "0.1.0",
+            "summary": "AP guard check passed (role=ap)"
+        });
+        let reply = ok_client
+            .post_json(REPORT_PATH, &body, picket_unifi::client::MAX_SMALL)
+            .await
+            .unwrap();
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let stored: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(rep_dir.join(format!("{report_name}.json"))).unwrap())
+                .unwrap();
+        assert_eq!(stored["name"], report_name);
+        assert_eq!(stored["guard_version"], "0.1.0");
+
+        // Wrong bearer token is rejected with 401.
+        let bad_client = picket_unifi::client::Client::new_bearer(
+            &format!("https://{addr}"),
+            "wrong-token",
+            picket_unifi::client::Trust::Pin(pin),
+            "test/1",
+        )
+        .unwrap();
+        let bad_reply = bad_client
+            .post_json(REPORT_PATH, &body, picket_unifi::client::MAX_SMALL)
+            .await
+            .unwrap();
+        assert_eq!(bad_reply.status, StatusCode::UNAUTHORIZED);
+
+        server.abort();
+    }
+}

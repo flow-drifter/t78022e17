@@ -296,6 +296,17 @@ fn sanitize_conditions(list: &mut Vec<Condition>) {
     list.retain(|c| seen.insert((c.kind.clone(), c.key.clone())));
 }
 
+fn sanitize_external_health(list: &mut Vec<picket_api::session::ExternalHealthEntry>) {
+    list.truncate(picket_api::session::MAX_EXTERNAL_HEALTH);
+    let mut seen = std::collections::BTreeSet::new();
+    list.retain_mut(|e| {
+        cut(&mut e.name, 64);
+        cut_opt(&mut e.version, 64);
+        cut_opt(&mut e.summary, 256);
+        !e.name.is_empty() && seen.insert(e.name.clone())
+    });
+}
+
 fn sanitize_applied(a: &mut Applied) {
     let Applied {
         flush_dns,
@@ -307,6 +318,7 @@ fn sanitize_applied(a: &mut Applied) {
         controller_refresh,
         controller_nat,
         controller_nat_rules,
+        ap_guard,
     } = a;
     let id = |o: &mut Option<String>| {
         if o.as_deref().is_some_and(|i| !picket_api::ids::is_id64(i)) {
@@ -360,6 +372,21 @@ fn sanitize_applied(a: &mut Applied) {
         *controller_refresh = None;
     }
     sanitize_nat(controller_nat, controller_nat_rules);
+    let mut bounded_ap_guard = BTreeMap::new();
+    for (mac, mut res) in std::mem::take(ap_guard) {
+        if bounded_ap_guard.len() >= picket_api::edge_config::MAX_AP_GUARD_TARGETS
+            || !picket_api::unifi::is_mac(&mac)
+        {
+            continue;
+        }
+        cut(&mut res.version, 64);
+        if !picket_api::ids::is_object_id(&res.blake3) {
+            res.blake3.clear();
+        }
+        cut_opt(&mut res.error, 512);
+        bounded_ap_guard.insert(mac, res);
+    }
+    *ap_guard = bounded_ap_guard;
 }
 
 fn sanitize_nat(
@@ -574,6 +601,7 @@ pub fn sanitize_hello(h: &mut Hello) -> Result<(), MessageError> {
         boot,
         starts: _,
         conditions,
+        external_health,
         applied,
         update,
         cert_roots,
@@ -590,6 +618,7 @@ pub fn sanitize_hello(h: &mut Hello) -> Result<(), MessageError> {
     lookup_modules.truncate(MAX_LOOKUP_PROVIDERS);
     sanitize_have(have);
     sanitize_conditions(conditions);
+    sanitize_external_health(external_health);
     sanitize_applied(applied);
     sanitize_update(update);
     sanitize_cert_roots(cert_roots);
@@ -619,6 +648,7 @@ pub fn sanitize_heartbeat(hb: &mut Heartbeat) -> Result<(), MessageError> {
         ready_version,
         have,
         conditions,
+        external_health,
         applied,
         update,
         cert_roots,
@@ -647,6 +677,7 @@ pub fn sanitize_heartbeat(hb: &mut Heartbeat) -> Result<(), MessageError> {
     cut_opt(ready_version, 64);
     sanitize_have(have);
     sanitize_conditions(conditions);
+    sanitize_external_health(external_health);
     sanitize_applied(applied);
     sanitize_update(update);
     sanitize_cert_roots(cert_roots);

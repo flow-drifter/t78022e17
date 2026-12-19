@@ -21,6 +21,11 @@ case "$tool:$platform" in
         checksum=f9cc0d0a3d055ff276f097bf5fe0c879c674f27f1bd815fced4bdb0937264cb8
         url="https://github.com/rust-cross/cargo-zigbuild/releases/download/$tag/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz"
         ;;
+    cargo-zigbuild:Linux-aarch64)
+        tag=v0.25.0
+        checksum=2ac02979554f9ef6ca8506e200294d5cc4eef9c641b56ea0826dd115d5b635f0
+        url="https://github.com/rust-cross/cargo-zigbuild/releases/download/$tag/cargo-zigbuild-aarch64-unknown-linux-gnu.tar.xz"
+        ;;
     cargo-nextest:Linux-x86_64)
         tag=cargo-nextest-0.9.154
         checksum=20e8811cceb5e48aadaec635b5f8429933d358ab701891f2eebb31a8e1c080a1

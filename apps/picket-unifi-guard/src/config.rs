@@ -5,7 +5,7 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
-use picket_unifi::client::Origin;
+use picket_unifi::client::{Origin, parse_pin_sha256};
 use picket_unifi::ledger::{ManagedOwner, prefixes_overlap};
 use serde::Deserialize;
 
@@ -14,6 +14,9 @@ use crate::csp::DEFAULT_CONSOLE_CSP;
 pub const DEFAULT_INSTALL_DIR: &str = "/data/picket-unifi-guard";
 pub const DEFAULT_CONFIG_PATH: &str = "/data/picket-unifi-guard/egress.json";
 pub const DEFAULT_API_KEY_FILE: &str = "/data/picket-unifi-guard/unifi-api-key";
+pub const DEFAULT_AP_REPORT_TOKEN_FILE: &str = "/data/picket-unifi-guard/ap-report-token";
+pub const DEFAULT_AP_REPORT_PATH: &str = "/ap-guard/report";
+pub const DEFAULT_UBNTHAL_SYSTEM_INFO: &str = "/proc/ubnthal/system.info";
 pub const DEFAULT_STATUS_FILE: &str = "/run/picket-health/picket-unifi-guard.json";
 pub const DEFAULT_PUBLIC_STATUS_FILE: &str = "/run/picket-unifi-guard/public-status.json";
 pub const DEFAULT_CONSOLE_BADGE_JS_PATH: &str = "/data/picket-unifi-guard/console-badge.js";
@@ -32,6 +35,116 @@ const MAX_PICKET_UI_URL_LEN: usize = 256;
 const MIN_UNPRIVILEGED_PORT: u16 = 1024;
 const PASSWD_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_UNIFI_NTP_SERVERS: usize = 4;
+
+/// UniFi OS AP-mode models tested with `picket-unifi-guard`: `(systemid, shortname)` from
+/// `/proc/ubnthal/system.info`. Untested AP models are refused by default so AP deployment never
+/// touches unverified hardware.
+pub const TESTED_AP_MODELS: [(&str, &str); 1] = [("a667", "UX")];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Role {
+    #[default]
+    Gateway,
+    Ap,
+}
+
+impl Role {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Gateway => "gateway",
+            Self::Ap => "ap",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "gateway" => Ok(Self::Gateway),
+            "ap" => Ok(Self::Ap),
+            other => bail!("role must be 'gateway' or 'ap', got {other:?}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DetectedUnifiModel {
+    pub system_id: String,
+    pub shortname: String,
+}
+
+impl DetectedUnifiModel {
+    pub fn is_tested_ap(&self) -> bool {
+        TESTED_AP_MODELS.iter().any(|(sysid, short)| {
+            self.system_id.eq_ignore_ascii_case(sysid) && self.shortname.eq_ignore_ascii_case(short)
+        })
+    }
+}
+
+pub fn parse_ubnthal_system_info(text: &str) -> Option<DetectedUnifiModel> {
+    let mut system_id = None;
+    let mut shortname = None;
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let val = v.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match k.trim() {
+            "systemid" => system_id = Some(val.to_string()),
+            "shortname" => shortname = Some(val.to_string()),
+            _ => {}
+        }
+    }
+    Some(DetectedUnifiModel {
+        system_id: system_id?,
+        shortname: shortname?,
+    })
+}
+
+pub fn detect_unifi_model(system_info_path: &Path) -> Result<Option<DetectedUnifiModel>> {
+    match fs::read_to_string(system_info_path) {
+        Ok(text) => Ok(parse_ubnthal_system_info(&text)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("cannot read {}", system_info_path.display())),
+    }
+}
+
+pub fn format_tested_ap_models() -> String {
+    TESTED_AP_MODELS
+        .iter()
+        .map(|(sysid, short)| format!("{short} ({sysid})"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Ensures the local host is in [`TESTED_AP_MODELS`] before applying AP-role changes unless
+/// `allow_untested` is set explicitly.
+pub fn verify_ap_model_supported(
+    allow_untested: bool,
+    system_info_path: &Path,
+) -> Result<Option<DetectedUnifiModel>> {
+    let detected = detect_unifi_model(system_info_path)?;
+    if allow_untested {
+        return Ok(detected);
+    }
+    match detected {
+        Some(model) if model.is_tested_ap() => Ok(Some(model)),
+        Some(model) => bail!(
+            "refusing AP mode on untested UniFi model {} (systemid={}); tested AP models: {} \
+             (pass --allow-untested-model or set allow_untested_model=true to override)",
+            model.shortname,
+            model.system_id,
+            format_tested_ap_models()
+        ),
+        None => bail!(
+            "refusing AP mode because UniFi model could not be identified from {}; tested AP models: {} \
+             (pass --allow-untested-model or set allow_untested_model=true to override)",
+            system_info_path.display(),
+            format_tested_ap_models()
+        ),
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -155,6 +268,24 @@ pub struct LogFiltersConfig {
     pub syslog_ng: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BluetoothBlockConfig {
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HealthReportConfig {
+    pub enabled: bool,
+    /// Scheme + host + port origin (e.g. `https://192.0.2.1:8449`).
+    pub origin_url: String,
+    /// Absolute request path (default `/ap-guard/report`).
+    pub path: String,
+    pub token_file: String,
+    pub report_name: Option<String>,
+    /// 64-hex-digit SHA-256 of the receiver's DER leaf certificate (required for non-loopback HTTPS).
+    pub pin_sha256: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct CheckConfig {
     pub probe_user: String,
@@ -165,6 +296,8 @@ pub struct CheckConfig {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct GuardConfig {
+    pub role: Role,
+    pub allow_untested_model: bool,
     pub mode: Mode,
     pub lan_interfaces: Vec<String>,
     pub wan_interfaces: Vec<String>,
@@ -175,6 +308,8 @@ pub struct GuardConfig {
     pub console_badge: ConsoleBadgeConfig,
     pub uidb_loopback: UidbLoopbackConfig,
     pub log_filters: LogFiltersConfig,
+    pub bluetooth_block: BluetoothBlockConfig,
+    pub health_report: HealthReportConfig,
     pub check: CheckConfig,
 }
 
@@ -235,6 +370,8 @@ impl PasswdDb {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawConfig {
+    role: Option<String>,
+    allow_untested_model: Option<bool>,
     mode: Option<String>,
     lan_interfaces: Option<Vec<String>>,
     wan_interfaces: Option<Vec<String>>,
@@ -252,6 +389,10 @@ struct RawConfig {
     uidb_loopback: RawUidbLoopbackConfig,
     #[serde(default)]
     log_filters: RawLogFiltersConfig,
+    #[serde(default)]
+    bluetooth_block: RawBluetoothBlockConfig,
+    #[serde(default)]
+    health_report: RawHealthReportConfig,
     #[serde(default)]
     check: RawCheckConfig,
 }
@@ -335,6 +476,22 @@ struct RawUidbLoopbackConfig {
 struct RawLogFiltersConfig {
     systemd: Option<bool>,
     syslog_ng: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawBluetoothBlockConfig {
+    enabled: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawHealthReportConfig {
+    enabled: Option<bool>,
+    url: Option<String>,
+    token_file: Option<String>,
+    report_name: Option<String>,
+    pin_sha256: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -724,8 +881,12 @@ fn parse_unifi_config(raw: RawUnifiConfig) -> Result<UnifiConfig> {
     })
 }
 
-fn parse_backstop_config(raw: RawBackstopConfig, ntp_server_count: usize) -> Result<BackstopConfig> {
-    let enabled = raw.enabled.unwrap_or(true);
+fn parse_backstop_config(
+    raw: RawBackstopConfig,
+    ntp_server_count: usize,
+    default_enabled: bool,
+) -> Result<BackstopConfig> {
+    let enabled = raw.enabled.unwrap_or(default_enabled);
     let bh_v4_str = raw
         .blackhole_ipv4
         .unwrap_or_else(|| DEFAULT_BLACKHOLE_IPV4.to_string());
@@ -816,8 +977,8 @@ fn parse_backstop_config(raw: RawBackstopConfig, ntp_server_count: usize) -> Res
     })
 }
 
-fn parse_console_csp_config(raw: RawConsoleCspConfig) -> Result<ConsoleCspConfig> {
-    let enabled = raw.enabled.unwrap_or(true);
+fn parse_console_csp_config(raw: RawConsoleCspConfig, default_enabled: bool) -> Result<ConsoleCspConfig> {
+    let enabled = raw.enabled.unwrap_or(default_enabled);
     let report_only = raw.report_only.unwrap_or(false);
     let policy = match raw.policy {
         Some(text) => {
@@ -871,8 +1032,11 @@ pub(crate) fn validate_picket_ui_url(raw: &str) -> Result<Option<String>> {
     Ok(Some(trimmed.to_string()))
 }
 
-fn parse_console_badge_config(raw: RawConsoleBadgeConfig) -> Result<ConsoleBadgeConfig> {
-    let enabled = raw.enabled.unwrap_or(true);
+fn parse_console_badge_config(
+    raw: RawConsoleBadgeConfig,
+    default_enabled: bool,
+) -> Result<ConsoleBadgeConfig> {
+    let enabled = raw.enabled.unwrap_or(default_enabled);
     let hide_remote_access_notice = raw.hide_remote_access_notice.unwrap_or(true);
     let picket_ui_url = match raw.picket_ui_url {
         Some(text) => validate_picket_ui_url(&text)?,
@@ -1039,8 +1203,11 @@ fn validate_uidb_source_path(raw: &str) -> Result<String> {
     Ok(normalized_str.to_string())
 }
 
-fn parse_uidb_loopback_config(raw: RawUidbLoopbackConfig) -> Result<UidbLoopbackConfig> {
-    let enabled = raw.enabled.unwrap_or(true);
+fn parse_uidb_loopback_config(
+    raw: RawUidbLoopbackConfig,
+    default_enabled: bool,
+) -> Result<UidbLoopbackConfig> {
+    let enabled = raw.enabled.unwrap_or(default_enabled);
     let listen_port = raw.listen_port.unwrap_or(DEFAULT_UIDB_LOOPBACK_PORT);
     if listen_port < MIN_UNPRIVILEGED_PORT {
         bail!("uidb_loopback.listen_port must be {MIN_UNPRIVILEGED_PORT}..=65535, got {listen_port}");
@@ -1056,11 +1223,115 @@ fn parse_uidb_loopback_config(raw: RawUidbLoopbackConfig) -> Result<UidbLoopback
     })
 }
 
-fn parse_log_filters_config(raw: RawLogFiltersConfig) -> LogFiltersConfig {
+fn parse_log_filters_config(raw: RawLogFiltersConfig, default_enabled: bool) -> LogFiltersConfig {
     LogFiltersConfig {
-        systemd: raw.systemd.unwrap_or(true),
-        syslog_ng: raw.syslog_ng.unwrap_or(true),
+        systemd: raw.systemd.unwrap_or(default_enabled),
+        syslog_ng: raw.syslog_ng.unwrap_or(default_enabled),
     }
+}
+
+fn parse_bluetooth_block_config(raw: RawBluetoothBlockConfig) -> BluetoothBlockConfig {
+    BluetoothBlockConfig {
+        enabled: raw.enabled.unwrap_or(true),
+    }
+}
+
+fn validate_report_name(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        bail!("health_report.report_name must be 1..=64 characters");
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        bail!(
+            "health_report.report_name contains disallowed characters \
+             (only ASCII letters, digits, '.', '_', '-' are permitted): {trimmed:?}"
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
+fn split_origin_and_path(raw_url: &str) -> Result<(String, String)> {
+    let trimmed = raw_url.trim();
+    let Some(scheme_end) = trimmed.find("://") else {
+        bail!("health_report.url must include https:// or http:// scheme: {trimmed:?}");
+    };
+    let rest = &trimmed[scheme_end + 3..];
+    let (origin_part, path_part) = match rest.find('/') {
+        Some(idx) => (&trimmed[..scheme_end + 3 + idx], &rest[idx..]),
+        None => (trimmed, DEFAULT_AP_REPORT_PATH),
+    };
+    if path_part.contains('?') || path_part.contains('#') || path_part.contains("..") {
+        bail!("health_report.url path must not contain query, fragment, or '..': {trimmed:?}");
+    }
+    if !path_part.starts_with('/')
+        || path_part.len() > 128
+        || !path_part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
+    {
+        bail!("health_report.url has invalid path: {path_part:?}");
+    }
+    let _ = Origin::parse(origin_part)
+        .with_context(|| format!("invalid health_report.url origin: {origin_part:?}"))?;
+    Ok((origin_part.to_string(), path_part.to_string()))
+}
+
+fn parse_health_report_config(raw: RawHealthReportConfig) -> Result<HealthReportConfig> {
+    let enabled = raw.enabled.unwrap_or(false);
+    let token_file = raw
+        .token_file
+        .unwrap_or_else(|| DEFAULT_AP_REPORT_TOKEN_FILE.to_string());
+    if token_file.trim().is_empty() || !Path::new(&token_file).is_absolute() {
+        bail!("health_report.token_file must be an absolute path: {token_file:?}");
+    }
+    let report_name = match raw.report_name {
+        Some(name) if !name.trim().is_empty() => Some(validate_report_name(&name)?),
+        _ => None,
+    };
+    let pin_sha256 = match raw.pin_sha256 {
+        Some(pin) if !pin.trim().is_empty() => {
+            parse_pin_sha256(&pin).context("invalid health_report.pin_sha256")?;
+            Some(pin.trim().to_ascii_lowercase())
+        }
+        _ => None,
+    };
+    if !enabled {
+        let (origin_url, path) = match raw.url {
+            Some(u) if !u.trim().is_empty() => split_origin_and_path(&u)?,
+            _ => (String::new(), DEFAULT_AP_REPORT_PATH.to_string()),
+        };
+        return Ok(HealthReportConfig {
+            enabled: false,
+            origin_url,
+            path,
+            token_file,
+            report_name,
+            pin_sha256,
+        });
+    }
+    let raw_url = raw
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .context("health_report.url is required when health_report.enabled is true")?;
+    let (origin_url, path) = split_origin_and_path(raw_url)?;
+    let origin = Origin::parse(&origin_url)
+        .with_context(|| format!("invalid health_report.url origin: {origin_url:?}"))?;
+    if !origin.is_loopback() && pin_sha256.is_none() {
+        bail!("health_report.pin_sha256 is required for non-loopback health_report.url ({origin_url})");
+    }
+    Ok(HealthReportConfig {
+        enabled: true,
+        origin_url,
+        path,
+        token_file,
+        report_name,
+        pin_sha256,
+    })
 }
 
 fn parse_check_config(raw: RawCheckConfig) -> Result<CheckConfig> {
@@ -1098,21 +1369,45 @@ fn parse_check_config(raw: RawCheckConfig) -> Result<CheckConfig> {
 
 pub fn parse_config_str(json_text: &str) -> Result<GuardConfig> {
     let raw: RawConfig = serde_json::from_str(json_text).context("invalid JSON config")?;
+    let role = match raw.role.as_deref() {
+        Some(r) => Role::parse(r)?,
+        None => Role::Gateway,
+    };
+    let allow_untested_model = raw.allow_untested_model.unwrap_or(false);
     let mode = match raw.mode.as_deref().unwrap_or("enforce") {
         "enforce" => Mode::Enforce,
         "monitor" => Mode::Monitor,
         other => bail!("mode must be 'enforce' or 'monitor', got {other:?}"),
     };
+    let is_gateway = role == Role::Gateway;
     let (lan_interfaces, wan_interfaces) = parse_interfaces(raw.lan_interfaces, raw.wan_interfaces)?;
     let picket = parse_picket_config(raw.picket)?;
     let unifi = parse_unifi_config(raw.unifi)?;
-    let backstop = parse_backstop_config(raw.backstop, unifi.ntp_servers.len())?;
-    let console_csp = parse_console_csp_config(raw.console_csp)?;
-    let console_badge = parse_console_badge_config(raw.console_badge)?;
-    let uidb_loopback = parse_uidb_loopback_config(raw.uidb_loopback)?;
-    let log_filters = parse_log_filters_config(raw.log_filters);
+    let backstop = parse_backstop_config(raw.backstop, unifi.ntp_servers.len(), is_gateway)?;
+    let console_csp = parse_console_csp_config(raw.console_csp, is_gateway)?;
+    let console_badge = parse_console_badge_config(raw.console_badge, is_gateway)?;
+    let uidb_loopback = parse_uidb_loopback_config(raw.uidb_loopback, is_gateway)?;
+    let log_filters = parse_log_filters_config(raw.log_filters, is_gateway);
+    let bluetooth_block = parse_bluetooth_block_config(raw.bluetooth_block);
+    let health_report = parse_health_report_config(raw.health_report)?;
     let check = parse_check_config(raw.check)?;
+    if role == Role::Ap {
+        if backstop.enabled {
+            bail!("backstop.enabled cannot be true when role is 'ap'");
+        }
+        if console_csp.enabled {
+            bail!("console_csp.enabled cannot be true when role is 'ap'");
+        }
+        if console_badge.enabled {
+            bail!("console_badge.enabled cannot be true when role is 'ap'");
+        }
+        if uidb_loopback.enabled {
+            bail!("uidb_loopback.enabled cannot be true when role is 'ap'");
+        }
+    }
     Ok(GuardConfig {
+        role,
+        allow_untested_model,
         mode,
         lan_interfaces,
         wan_interfaces,
@@ -1123,6 +1418,8 @@ pub fn parse_config_str(json_text: &str) -> Result<GuardConfig> {
         console_badge,
         uidb_loopback,
         log_filters,
+        bluetooth_block,
+        health_report,
         check,
     })
 }
@@ -1269,6 +1566,7 @@ mod tests {
         assert_eq!(cfg.uidb_loopback.source_path, DEFAULT_UIDB_SOURCE_PATH);
         assert!(cfg.log_filters.systemd);
         assert!(cfg.log_filters.syslog_ng);
+        assert!(cfg.bluetooth_block.enabled);
     }
 
     #[test]
@@ -1434,6 +1732,9 @@ mod tests {
         );
         assert!(parse_config_str(r#"{"uidb_loopback":{"source_path":"/etc/shadow"}}"#).is_err());
         assert!(parse_config_str(r#"{"log_filters":{"systemd":false,"syslog_ng":false}}"#).is_ok());
+        assert!(parse_config_str(r#"{"bluetooth_block":{"enabled":false}}"#).is_ok());
+        assert!(parse_config_str(r#"{"bluetooth_block":{"enabled":true}}"#).is_ok());
+        assert!(parse_config_str(r#"{"bluetooth_block":{"unknown":true}}"#).is_err());
         assert!(parse_config_str(r#"{"unknown_field":1}"#).is_err());
     }
 
@@ -1534,5 +1835,90 @@ mod tests {
         let missing_path = tmp.path().join("missing/egress.json");
         assert!(set_console_ui_enabled(&missing_path, false, true, true).is_err());
         assert!(!missing_path.try_exists().unwrap());
+    }
+
+    #[test]
+    fn parses_ap_role_defaults_and_rejects_gateway_only_features() {
+        let cfg = parse_config_str(r#"{"role":"ap"}"#).unwrap();
+        assert_eq!(cfg.role, Role::Ap);
+        assert!(!cfg.allow_untested_model);
+        assert!(cfg.bluetooth_block.enabled);
+        assert!(!cfg.backstop.enabled);
+        assert!(!cfg.console_csp.enabled);
+        assert!(!cfg.console_badge.enabled);
+        assert!(!cfg.uidb_loopback.enabled);
+        assert!(!cfg.log_filters.systemd);
+        assert!(!cfg.log_filters.syslog_ng);
+        assert!(!cfg.health_report.enabled);
+
+        assert!(parse_config_str(r#"{"role":"ap","backstop":{"enabled":true}}"#).is_err());
+        assert!(parse_config_str(r#"{"role":"ap","console_csp":{"enabled":true}}"#).is_err());
+        assert!(parse_config_str(r#"{"role":"ap","console_badge":{"enabled":true}}"#).is_err());
+        assert!(parse_config_str(r#"{"role":"ap","uidb_loopback":{"enabled":true}}"#).is_err());
+        assert!(parse_config_str(r#"{"role":"switch"}"#).is_err());
+    }
+
+    #[test]
+    fn validates_health_report_config_and_requires_pin_off_loopback() {
+        let pin = "ab".repeat(32);
+        let ok = parse_config_str(&format!(
+            r#"{{
+                "role": "ap",
+                "health_report": {{
+                    "enabled": true,
+                    "url": "https://192.0.2.1:8449/ap-guard/report",
+                    "token_file": "/data/picket-unifi-guard/ap-report-token",
+                    "report_name": "picket-unifi-guard-ap-020000000001",
+                    "pin_sha256": "{pin}"
+                }}
+            }}"#
+        ))
+        .unwrap();
+        assert!(ok.health_report.enabled);
+        assert_eq!(ok.health_report.origin_url, "https://192.0.2.1:8449");
+        assert_eq!(ok.health_report.path, "/ap-guard/report");
+        assert_eq!(ok.health_report.pin_sha256.as_deref(), Some(pin.as_str()));
+
+        // Missing pin for non-loopback HTTPS is refused
+        assert!(
+            parse_config_str(
+                r#"{"role":"ap","health_report":{"enabled":true,"url":"https://192.0.2.1:8449/ap-guard/report"}}"#
+            )
+            .is_err()
+        );
+        // Plain HTTP off loopback is refused
+        assert!(
+            parse_config_str(&format!(
+                r#"{{"role":"ap","health_report":{{"enabled":true,"url":"http://192.0.2.1:8449/ap-guard/report","pin_sha256":"{pin}"}}}}"#
+            ))
+            .is_err()
+        );
+        // Loopback HTTP allowed for local tests without pin
+        let lb = parse_config_str(
+            r#"{"role":"ap","health_report":{"enabled":true,"url":"http://127.0.0.1:8449/ap-guard/report"}}"#,
+        )
+        .unwrap();
+        assert!(lb.health_report.enabled);
+    }
+
+    #[test]
+    fn checks_tested_ap_models_from_ubnthal_system_info() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ux_info = tmp.path().join("ux.info");
+        fs::write(&ux_info, "cpu=Maple 1.1\nsystemid=a667\nshortname=UX\n").unwrap();
+        let model = verify_ap_model_supported(false, &ux_info).unwrap().unwrap();
+        assert_eq!(model.system_id, "a667");
+        assert_eq!(model.shortname, "UX");
+        assert!(model.is_tested_ap());
+
+        let other_info = tmp.path().join("other.info");
+        fs::write(&other_info, "systemid=beef\nshortname=U7Pro\n").unwrap();
+        assert!(verify_ap_model_supported(false, &other_info).is_err());
+        let forced = verify_ap_model_supported(true, &other_info).unwrap().unwrap();
+        assert_eq!(forced.shortname, "U7Pro");
+
+        let missing = tmp.path().join("missing.info");
+        assert!(verify_ap_model_supported(false, &missing).is_err());
+        assert!(verify_ap_model_supported(true, &missing).unwrap().is_none());
     }
 }

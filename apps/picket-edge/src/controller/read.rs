@@ -228,6 +228,7 @@ fn site_devices(l: &SiteLists) -> Result<(Vec<DeviceInfo>, bool), ControllerErro
             is_gateway: is_gateway(&d.kind)
                 && d.is_access_point != Some(true)
                 && d.device_mode_override.as_deref() != Some("mesh"),
+            architecture: clean_opt(d.architecture.as_deref()),
             last_seen: d.last_seen,
             ips: addr(d.ip.as_deref()).into_iter().collect(),
             uplink: Uplink {

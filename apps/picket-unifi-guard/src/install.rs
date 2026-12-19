@@ -14,7 +14,9 @@ use picket_unifi::ledger::{
 };
 
 use crate::check::{is_reserved_state_or_lock_path, remove_public_status_file};
-use crate::config::DEFAULT_PUBLIC_STATUS_FILE;
+use crate::config::{
+    DEFAULT_PUBLIC_STATUS_FILE, DEFAULT_UBNTHAL_SYSTEM_INFO, Role, verify_ap_model_supported,
+};
 use crate::csp::atomic_write_0644;
 use crate::files::{
     LedgerAccess, ManagedFilePaths, TrackedRemoveAction, check_remove_tracked_file, remove_managed_files,
@@ -27,6 +29,7 @@ use crate::state::{
 };
 
 const EXAMPLE_CONFIG: &str = include_str!("../egress.example.json");
+const AP_EXAMPLE_CONFIG: &str = include_str!("../egress.ap.example.json");
 const BIN_NAME: &str = "picket-unifi-guard";
 const GUARD_UNIT: &str = "picket-unifi-guard.service";
 const FILES_UNIT: &str = "picket-unifi-guard-files.service";
@@ -120,16 +123,29 @@ pub fn render_unit_guard(install_dir: &Path, config_path: &Path) -> Result<Strin
     ))
 }
 
+#[cfg(test)]
 pub fn render_unit_files_service(install_dir: &Path, config_path: &Path) -> Result<String> {
+    render_unit_files_service_for_role(install_dir, config_path, Role::Gateway)
+}
+
+pub fn render_unit_files_service_for_role(
+    install_dir: &Path,
+    config_path: &Path,
+    role: Role,
+) -> Result<String> {
     let bin = validate_systemd_path(&install_dir.join(BIN_NAME), "binary path")?;
     let cfg = validate_systemd_path(config_path, "config path")?;
     let mounts = mounts_for(install_dir, config_path)?;
+    let after = match role {
+        Role::Gateway => format!("{GUARD_UNIT} sysinit.target"),
+        Role::Ap => "sysinit.target".to_string(),
+    };
     Ok(format!(
         "[Unit]\n\
          Description=UniFi OS host integration files for Picket egress guard\n\
-         After={GUARD_UNIT} sysinit.target\n\
+         After={after}\n\
          RequiresMountsFor={mounts}\n\
-         Before=syslog-ng.service linkcheck.service mcagent.service unifi-core.service unifi.service\n\
+         Before=bt.service bt_hci.service ble-http-transport.service bluetooth.service syslog-ng.service linkcheck.service mcagent.service unifi-core.service unifi.service\n\
          \n\
          [Service]\n\
          Type=oneshot\n\
@@ -143,18 +159,31 @@ pub fn render_unit_files_service(install_dir: &Path, config_path: &Path) -> Resu
          TasksMax=64\n\
          \n\
          [Install]\n\
-         WantedBy=multi-user.target\n"
+         WantedBy=multi-user.target mesh-mode.target\n"
     ))
 }
 
+#[cfg(test)]
 pub fn render_unit_check_service(install_dir: &Path, config_path: &Path) -> Result<String> {
+    render_unit_check_service_for_role(install_dir, config_path, Role::Gateway)
+}
+
+pub fn render_unit_check_service_for_role(
+    install_dir: &Path,
+    config_path: &Path,
+    role: Role,
+) -> Result<String> {
     let bin = validate_systemd_path(&install_dir.join(BIN_NAME), "binary path")?;
     let cfg = validate_systemd_path(config_path, "config path")?;
     let mounts = mounts_for(install_dir, config_path)?;
+    let after = match role {
+        Role::Gateway => format!("{GUARD_UNIT} {FILES_UNIT} network-online.target"),
+        Role::Ap => format!("{FILES_UNIT} network-online.target"),
+    };
     Ok(format!(
         "[Unit]\n\
          Description=UniFi gateway egress guard leak self-test and repair\n\
-         After={GUARD_UNIT} {FILES_UNIT} network-online.target\n\
+         After={after}\n\
          RequiresMountsFor={mounts}\n\
          \n\
          [Service]\n\
@@ -225,13 +254,27 @@ pub fn render_unifi_core_files_dropin(install_dir: &Path, config_path: &Path) ->
     ))
 }
 
-fn enable_and_refresh_units_with(run_systemctl: &mut impl FnMut(&[&str]) -> Result<()>) -> Result<()> {
+fn enable_and_refresh_units_with(
+    role: Role,
+    run_systemctl: &mut impl FnMut(&[&str]) -> Result<()>,
+) -> Result<()> {
     run_systemctl(&["daemon-reload"]).context("failed running systemctl daemon-reload")?;
-    run_systemctl(&["enable", GUARD_UNIT, FILES_UNIT, CHECK_TIMER, WATCH_UNIT])
-        .context("failed enabling systemd units")?;
-    println!("Enabled {GUARD_UNIT}, {FILES_UNIT}, {CHECK_TIMER}, and {WATCH_UNIT}.");
-    run_systemctl(&["try-restart", WATCH_UNIT])
-        .with_context(|| format!("installed binary and units, but failed refreshing active {WATCH_UNIT}"))?;
+    match role {
+        Role::Gateway => {
+            run_systemctl(&["enable", GUARD_UNIT, FILES_UNIT, CHECK_TIMER, WATCH_UNIT])
+                .context("failed enabling systemd units")?;
+            println!("Enabled {GUARD_UNIT}, {FILES_UNIT}, {CHECK_TIMER}, and {WATCH_UNIT}.");
+            run_systemctl(&["try-restart", WATCH_UNIT]).with_context(|| {
+                format!("installed binary and units, but failed refreshing active {WATCH_UNIT}")
+            })?;
+        }
+        Role::Ap => {
+            run_systemctl(&["enable", FILES_UNIT, CHECK_TIMER]).context("failed enabling systemd units")?;
+            run_systemctl(&["start", CHECK_TIMER])
+                .with_context(|| format!("installed binary and units, but failed starting {CHECK_TIMER}"))?;
+            println!("Enabled {FILES_UNIT} and enabled+started {CHECK_TIMER} (role=ap).");
+        }
+    }
     Ok(())
 }
 
@@ -274,14 +317,44 @@ fn copy_if_different(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn run_install(install_dir: &Path, config_path: &Path, systemd_dir: &Path, enable: bool) -> Result<()> {
+pub fn run_install(
+    install_dir: &Path,
+    config_path: &Path,
+    systemd_dir: &Path,
+    enable: bool,
+    role: Role,
+    allow_untested_model: bool,
+) -> Result<()> {
+    run_install_with_system_info(
+        install_dir,
+        config_path,
+        systemd_dir,
+        enable,
+        role,
+        allow_untested_model,
+        Path::new(DEFAULT_UBNTHAL_SYSTEM_INFO),
+    )
+}
+
+pub fn run_install_with_system_info(
+    install_dir: &Path,
+    config_path: &Path,
+    systemd_dir: &Path,
+    enable: bool,
+    role: Role,
+    allow_untested_model: bool,
+    system_info_path: &Path,
+) -> Result<()> {
+    if role == Role::Ap {
+        let _ = verify_ap_model_supported(allow_untested_model, system_info_path)?;
+    }
     let abs_install = normalize_absolute(install_dir)?;
     let abs_config = normalize_absolute(config_path)?;
     let abs_systemd = normalize_absolute(systemd_dir)?;
 
     let guard_unit = render_unit_guard(&abs_install, &abs_config)?;
-    let files_unit = render_unit_files_service(&abs_install, &abs_config)?;
-    let check_unit = render_unit_check_service(&abs_install, &abs_config)?;
+    let files_unit = render_unit_files_service_for_role(&abs_install, &abs_config, role)?;
+    let check_unit = render_unit_check_service_for_role(&abs_install, &abs_config, role)?;
     let watch_unit = render_unit_watch_service(&abs_install, &abs_config)?;
     let files_dropin = render_unifi_core_files_dropin(&abs_install, &abs_config)?;
 
@@ -298,43 +371,86 @@ pub fn run_install(install_dir: &Path, config_path: &Path, systemd_dir: &Path, e
     let example_dst = abs_install.join("egress.example.json");
     fs::write(&example_dst, EXAMPLE_CONFIG)
         .with_context(|| format!("cannot write {}", example_dst.display()))?;
+    let ap_example_dst = abs_install.join("egress.ap.example.json");
+    fs::write(&ap_example_dst, AP_EXAMPLE_CONFIG)
+        .with_context(|| format!("cannot write {}", ap_example_dst.display()))?;
 
     if !abs_config.try_exists()? {
         if let Some(parent) = abs_config.parent() {
             fs::create_dir_all(parent).with_context(|| format!("cannot create {}", parent.display()))?;
         }
-        fs::write(&abs_config, EXAMPLE_CONFIG)
-            .with_context(|| format!("cannot write {}", abs_config.display()))?;
+        let template = match role {
+            Role::Gateway => EXAMPLE_CONFIG,
+            Role::Ap => AP_EXAMPLE_CONFIG,
+        };
+        fs::write(&abs_config, template).with_context(|| format!("cannot write {}", abs_config.display()))?;
         fs::set_permissions(&abs_config, fs::Permissions::from_mode(0o640))
             .with_context(|| format!("cannot chmod {}", abs_config.display()))?;
-        println!("Created default config at {}", abs_config.display());
+        println!(
+            "Created default config at {} (role={})",
+            abs_config.display(),
+            role.as_str()
+        );
     }
 
     fs::create_dir_all(&abs_systemd).with_context(|| format!("cannot create {}", abs_systemd.display()))?;
     let check_timer = render_unit_check_timer();
     let dropin_dir = abs_systemd.join(UNIFI_CORE_DROPIN_DIR);
-    fs::create_dir_all(&dropin_dir).with_context(|| format!("cannot create {}", dropin_dir.display()))?;
-
-    let managed_units: [(&str, PathBuf, &str); 6] = [
-        ("systemd_unit:guard", abs_systemd.join(GUARD_UNIT), &guard_unit),
-        ("systemd_unit:files", abs_systemd.join(FILES_UNIT), &files_unit),
-        (
-            "systemd_unit:check_service",
-            abs_systemd.join(CHECK_UNIT),
-            &check_unit,
-        ),
-        (
-            "systemd_unit:check_timer",
-            abs_systemd.join(CHECK_TIMER),
-            check_timer,
-        ),
-        ("systemd_unit:watch", abs_systemd.join(WATCH_UNIT), &watch_unit),
-        (
-            "systemd_dropin:unifi_core_files",
-            dropin_dir.join(UNIFI_CORE_FILES_DROPIN),
-            &files_dropin,
-        ),
-    ];
+    let managed_units: Vec<(&str, PathBuf, &str)> = match role {
+        Role::Gateway => {
+            fs::create_dir_all(&dropin_dir)
+                .with_context(|| format!("cannot create {}", dropin_dir.display()))?;
+            vec![
+                (
+                    "systemd_unit:guard",
+                    abs_systemd.join(GUARD_UNIT),
+                    guard_unit.as_str(),
+                ),
+                (
+                    "systemd_unit:files",
+                    abs_systemd.join(FILES_UNIT),
+                    files_unit.as_str(),
+                ),
+                (
+                    "systemd_unit:check_service",
+                    abs_systemd.join(CHECK_UNIT),
+                    check_unit.as_str(),
+                ),
+                (
+                    "systemd_unit:check_timer",
+                    abs_systemd.join(CHECK_TIMER),
+                    check_timer,
+                ),
+                (
+                    "systemd_unit:watch",
+                    abs_systemd.join(WATCH_UNIT),
+                    watch_unit.as_str(),
+                ),
+                (
+                    "systemd_dropin:unifi_core_files",
+                    dropin_dir.join(UNIFI_CORE_FILES_DROPIN),
+                    files_dropin.as_str(),
+                ),
+            ]
+        }
+        Role::Ap => vec![
+            (
+                "systemd_unit:files",
+                abs_systemd.join(FILES_UNIT),
+                files_unit.as_str(),
+            ),
+            (
+                "systemd_unit:check_service",
+                abs_systemd.join(CHECK_UNIT),
+                check_unit.as_str(),
+            ),
+            (
+                "systemd_unit:check_timer",
+                abs_systemd.join(CHECK_TIMER),
+                check_timer,
+            ),
+        ],
+    };
     let state_path = state_path_for(&abs_config);
     let mut retired_errors = Vec::new();
     {
@@ -423,13 +539,19 @@ pub fn run_install(install_dir: &Path, config_path: &Path, systemd_dir: &Path, e
         save_ledger_unlocked(&state_path, &ledger)?;
     }
 
-    println!(
-        "Installed binary, systemd units, and unifi-core integration drop-in into {}",
-        abs_systemd.display()
-    );
+    match role {
+        Role::Gateway => println!(
+            "Installed binary, systemd units, and unifi-core integration drop-in into {}",
+            abs_systemd.display()
+        ),
+        Role::Ap => println!(
+            "Installed binary and AP-mode systemd units into {}",
+            abs_systemd.display()
+        ),
+    }
 
     if enable {
-        enable_and_refresh_units_with(&mut run_systemctl_status)?;
+        enable_and_refresh_units_with(role, &mut run_systemctl_status)?;
     }
 
     if !retired_errors.is_empty() {
@@ -545,26 +667,25 @@ pub fn run_uninstall(
     status_file: Option<&Path>,
     blackhole_ipv4: Ipv4Addr,
     force: bool,
+    role: Role,
     state_path: &Path,
 ) -> Result<()> {
     // Check before touching systemd units so a refused uninstall leaves the boot unit intact
     // rather than dropping PICKET-EGRESS-NAT on the next reboot while UniFi SNAT stays loaded.
-    ensure_safe_to_remove_nat(blackhole_ipv4, force)?;
+    if role == Role::Gateway {
+        ensure_safe_to_remove_nat(blackhole_ipv4, force)?;
+    }
 
     let mut errors = Vec::new();
 
-    // Stop timer, watcher, any in-flight check service, files service, and the guard service
-    // before deleting the status drop-in, iptables chains, and managed files so nothing can race
-    // uninstall.
+    // Stop and disable each unit individually so missing gateway-only units on `role=ap`
+    // (where watch/guard services are never installed) cannot abort disabling `check.timer`
+    // or `files.service`.
     for args in [
-        &[
-            "disable",
-            "--now",
-            CHECK_TIMER,
-            WATCH_UNIT,
-            FILES_UNIT,
-            GUARD_UNIT,
-        ][..],
+        &["disable", "--now", CHECK_TIMER][..],
+        &["disable", "--now", WATCH_UNIT][..],
+        &["disable", "--now", FILES_UNIT][..],
+        &["disable", "--now", GUARD_UNIT][..],
         &["stop", CHECK_UNIT][..],
     ] {
         match Command::new("systemctl").args(args).output() {
@@ -631,7 +752,9 @@ pub fn run_uninstall(
         errors.push(format!("{err:#}"));
     }
 
-    if let Err(err) = remove_rules(blackhole_ipv4, force) {
+    if role == Role::Gateway
+        && let Err(err) = remove_rules(blackhole_ipv4, force)
+    {
         errors.push(format!("{err:#}"));
     }
 
@@ -691,7 +814,7 @@ mod tests {
         let sysd_dir = tmp.path().join("systemd");
         let cfg_path = inst_dir.join("egress.json");
 
-        run_install(&inst_dir, &cfg_path, &sysd_dir, false).unwrap();
+        run_install(&inst_dir, &cfg_path, &sysd_dir, false, Role::Gateway, false).unwrap();
         assert!(inst_dir.join(BIN_NAME).try_exists().unwrap());
         assert!(cfg_path.try_exists().unwrap());
 
@@ -711,7 +834,7 @@ mod tests {
         assert!(files_unit.contains(&format!("After={GUARD_UNIT} sysinit.target")));
         assert!(!files_unit.contains("Requires="));
         assert!(files_unit.contains(
-            "Before=syslog-ng.service linkcheck.service mcagent.service unifi-core.service unifi.service"
+            "Before=bt.service bt_hci.service ble-http-transport.service bluetooth.service syslog-ng.service linkcheck.service mcagent.service unifi-core.service unifi.service"
         ));
         assert!(files_unit.contains("apply-files\n"));
         assert!(files_unit.contains("RequiresMountsFor="));
@@ -763,8 +886,56 @@ mod tests {
 
         // Re-install must preserve customized config
         fs::write(&cfg_path, r#"{"mode":"monitor"}"#).unwrap();
-        run_install(&inst_dir, &cfg_path, &sysd_dir, false).unwrap();
+        run_install(&inst_dir, &cfg_path, &sysd_dir, false, Role::Gateway, false).unwrap();
         assert_eq!(fs::read_to_string(&cfg_path).unwrap(), r#"{"mode":"monitor"}"#);
+    }
+
+    #[test]
+    fn install_ap_role_installs_only_ap_units_and_enforces_tested_models() {
+        let tmp = tempfile::tempdir().unwrap();
+        let inst_dir = tmp.path().join("install");
+        let sysd_dir = tmp.path().join("systemd");
+        let cfg_path = inst_dir.join("egress.json");
+        let ux_info = tmp.path().join("ux.info");
+        let other_info = tmp.path().join("other.info");
+        fs::write(&ux_info, "systemid=a667\nshortname=UX\n").unwrap();
+        fs::write(&other_info, "systemid=beef\nshortname=U7Pro\n").unwrap();
+
+        // Untested AP model is refused by default.
+        assert!(
+            run_install_with_system_info(
+                &inst_dir,
+                &cfg_path,
+                &sysd_dir,
+                false,
+                Role::Ap,
+                false,
+                &other_info
+            )
+            .is_err()
+        );
+        assert!(!sysd_dir.join(FILES_UNIT).try_exists().unwrap());
+
+        // Tested UX model succeeds and writes only files + check service + check timer.
+        run_install_with_system_info(&inst_dir, &cfg_path, &sysd_dir, false, Role::Ap, false, &ux_info)
+            .unwrap();
+        assert!(sysd_dir.join(FILES_UNIT).try_exists().unwrap());
+        assert!(sysd_dir.join(CHECK_UNIT).try_exists().unwrap());
+        assert!(sysd_dir.join(CHECK_TIMER).try_exists().unwrap());
+        assert!(!sysd_dir.join(GUARD_UNIT).try_exists().unwrap());
+        assert!(!sysd_dir.join(WATCH_UNIT).try_exists().unwrap());
+        assert!(!sysd_dir.join(UNIFI_CORE_DROPIN_DIR).try_exists().unwrap());
+
+        let files_unit = fs::read_to_string(sysd_dir.join(FILES_UNIT)).unwrap();
+        assert!(files_unit.contains("WantedBy=multi-user.target mesh-mode.target\n"));
+        assert!(files_unit.contains("Before=bt.service bt_hci.service"));
+        assert!(!files_unit.contains("After=picket-unifi-guard.service"));
+
+        let check_unit = fs::read_to_string(sysd_dir.join(CHECK_UNIT)).unwrap();
+        assert!(check_unit.contains("After=picket-unifi-guard-files.service network-online.target\n"));
+
+        let created_cfg = fs::read_to_string(&cfg_path).unwrap();
+        assert!(created_cfg.contains(r#""role": "ap""#));
     }
 
     #[test]
@@ -856,7 +1027,7 @@ mod tests {
     #[test]
     fn enable_and_refresh_runs_daemon_reload_enable_and_try_restart_watch() {
         let mut calls: Vec<Vec<String>> = Vec::new();
-        enable_and_refresh_units_with(&mut |args| {
+        enable_and_refresh_units_with(Role::Gateway, &mut |args| {
             calls.push(args.iter().map(|s| (*s).to_string()).collect());
             Ok(())
         })
@@ -870,7 +1041,22 @@ mod tests {
             ]
         );
 
-        let err = enable_and_refresh_units_with(&mut |args| {
+        let mut ap_calls: Vec<Vec<String>> = Vec::new();
+        enable_and_refresh_units_with(Role::Ap, &mut |args| {
+            ap_calls.push(args.iter().map(|s| (*s).to_string()).collect());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            ap_calls,
+            vec![
+                vec!["daemon-reload"],
+                vec!["enable", FILES_UNIT, CHECK_TIMER],
+                vec!["start", CHECK_TIMER],
+            ]
+        );
+
+        let err = enable_and_refresh_units_with(Role::Gateway, &mut |args| {
             if args.first() == Some(&"try-restart") {
                 bail!("systemctl try-restart failed (exit status: 1)");
             }
@@ -890,7 +1076,7 @@ mod tests {
         let cfg_path = inst_dir.join("egress.json");
         let state_path = state_path_for(&cfg_path);
 
-        run_install(&inst_dir, &cfg_path, &sysd_dir, false).unwrap();
+        run_install(&inst_dir, &cfg_path, &sysd_dir, false, Role::Gateway, false).unwrap();
         let ledger = load_ledger(&state_path).unwrap();
         assert_eq!(ledger.host_files.len(), 6);
 
@@ -909,7 +1095,7 @@ mod tests {
         })
         .unwrap();
 
-        run_install(&inst_dir, &cfg_path, &sysd_dir, false).unwrap();
+        run_install(&inst_dir, &cfg_path, &sysd_dir, false, Role::Gateway, false).unwrap();
         assert!(!legacy_unit.try_exists().unwrap());
         assert_eq!(load_ledger(&state_path).unwrap().host_files.len(), 6);
 

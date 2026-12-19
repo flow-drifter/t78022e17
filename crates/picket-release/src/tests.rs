@@ -171,3 +171,49 @@ fn metadata_reads_stop_at_the_limit_and_packaging_refuses_invalid_inputs() {
     assert!(generate(VERSION, "arm64", payload).is_err());
     assert!(generate(VERSION, ARCH, |_| Ok(io::empty())).is_err());
 }
+
+#[test]
+fn guard_manifest_generate_verify_and_reject_tampering() {
+    let keys = KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
+    let other = KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
+    let binary = b"ELF guard test payload";
+    let doc = generate_guard(VERSION, ARCH, || Ok(io::Cursor::new(binary))).unwrap();
+    assert_eq!(
+        generate_guard(VERSION, ARCH, || Ok(io::Cursor::new(binary))).unwrap(),
+        doc
+    );
+
+    let comment = format!("picket-unifi-guard-manifest {VERSION} {ARCH}");
+    let sig = sign(&keys, &doc, &comment);
+    let trusted = [keys.pk.to_base64()];
+
+    let verified = GuardManifest::verify(doc.as_slice(), sig.as_bytes(), &trusted, VERSION, ARCH).unwrap();
+    assert_eq!(verified.id(), blake3::hash(&doc));
+    assert_eq!(verified.size(), binary.len() as u64);
+    assert_eq!(verified.blake3(), blake3::hash(binary).to_hex().as_str());
+    assert!(verified.matches(io::Cursor::new(binary)).unwrap());
+    assert!(
+        !verified
+            .matches(io::Cursor::new(b"ELF guard tampered!!!"))
+            .unwrap()
+    );
+
+    // Wrong key, wrong version, wrong arch, wrong comment prefix must fail.
+    assert!(
+        GuardManifest::verify(
+            doc.as_slice(),
+            sig.as_bytes(),
+            &[other.pk.to_base64()],
+            VERSION,
+            ARCH
+        )
+        .is_err()
+    );
+    assert!(GuardManifest::verify(doc.as_slice(), sig.as_bytes(), &trusted, "9.9.9", ARCH).is_err());
+    assert!(GuardManifest::verify(doc.as_slice(), sig.as_bytes(), &trusted, VERSION, "x86_64").is_err());
+    let wrong_comment = sign(&keys, &doc, &format!("picket-edge-manifest {VERSION} {ARCH}"));
+    assert!(
+        GuardManifest::verify(doc.as_slice(), wrong_comment.as_bytes(), &trusted, VERSION, ARCH).is_err()
+    );
+    assert!(generate_guard(VERSION, "arm64", || Ok(io::Cursor::new(binary))).is_err());
+}

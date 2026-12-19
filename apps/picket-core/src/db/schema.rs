@@ -177,9 +177,12 @@ pub struct Schema {
 /// `applied_expires_at`, `applied_read_id`) (#748, #809).
 /// Version 67: `ui_account` tracks whether the generated initial password is still in use
 /// (`initial_password`) and the account's saved UI theme override (`theme`, NULL = follow browser).
+/// Version 68: `edge_guard_releases` tracks signed `picket-unifi-guard` binaries bundled for
+/// automated AP guard deployment, and `edge_external_health` stores normalized positive
+/// external health status and versions reported by edges (#991).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 67,
+    version: 68,
     sql: CORE_SQL,
 };
 
@@ -1161,6 +1164,19 @@ CREATE TABLE edge_status (
     interfaces_json TEXT
 ) STRICT;
 
+-- Positive external health reports (local gateway guard and managed AP guards) last reported by
+-- each edge (#991), stored in typed columns rather than a JSON blob.
+CREATE TABLE edge_external_health (
+    edge_id TEXT NOT NULL REFERENCES edges(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    version TEXT,
+    summary TEXT,
+    checked_at_unix INTEGER NOT NULL,
+    max_age_secs INTEGER,
+    PRIMARY KEY (edge_id, name)
+) STRICT, WITHOUT ROWID;
+
 -- An edge's configs (decision record 0131): config_id is the BLAKE3 of body_json, the exact
 -- bytes served as configs/<fp>/<id>.json, which hold no secret value. last_used_at: when an edge
 -- last reported the config as active or previous (retention: the query-log window after the
@@ -1323,6 +1339,18 @@ CREATE TABLE edge_releases (
     added_at TEXT NOT NULL,
     -- unoffered_at: when retention first found no config core may still serve offering the release
     -- (edges::releases; README §2, data in use); NULL while one does. Its rows go 72 h later.
+    unoffered_at TEXT,
+    PRIMARY KEY (version, arch)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE edge_guard_releases (
+    version TEXT NOT NULL,
+    arch TEXT NOT NULL,
+    blob TEXT NOT NULL,
+    binary_blob TEXT NOT NULL,
+    binary_size INTEGER NOT NULL,
+    minisig TEXT NOT NULL,
+    added_at TEXT NOT NULL,
     unoffered_at TEXT,
     PRIMARY KEY (version, arch)
 ) STRICT, WITHOUT ROWID;
@@ -2674,7 +2702,9 @@ mod tests {
         "edge_configs",
         "edge_envelopes",
         "edge_events",
+        "edge_external_health",
         "edge_grants",
+        "edge_guard_releases",
         "edge_keys",
         "edge_manifests",
         "edge_named",

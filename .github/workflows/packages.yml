@@ -28,6 +28,7 @@ on:
       - apps/picket-core/Cargo.toml
       - apps/picket-unifi-guard/Cargo.toml
       - apps/picket-unifi-guard/egress.example.json
+      - apps/picket-unifi-guard/egress.ap.example.json
       - 'apps/picket-unifi-guard/systemd/**'
       - 'crates/picket-release/**'
       - scripts/ci-versions.env
@@ -108,12 +109,14 @@ jobs:
           shared-key: packages
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Cache cargo-deb and cargo-auditable
+      - name: Cache cargo-deb, cargo-auditable, zig and cargo-zigbuild
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.local/cargo-deb-*
             ~/.local/cargo-auditable-*
+            ~/.local/zig-*
+            ~/.local/cargo-zigbuild-*
           key: packages-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci-versions.env', 'scripts/install-ci-tool.sh') }}
 
       - name: cargo-deb
@@ -127,6 +130,37 @@ jobs:
 
       - name: Install cargo-auditable (pinned prebuilt)
         run: scripts/install-ci-tool.sh cargo-auditable
+
+      - name: Install zig (pinned, SHA-256 checked, for glibc 2.31 picket-unifi-guard)
+        run: |
+          . scripts/ci-versions.env
+          dir="$HOME/.local/zig-$ZIG_VERSION"
+          if [ ! -x "$dir/zig" ]; then
+            tarball="zig-x86_64-linux-$ZIG_VERSION.tar.xz"
+            tmp="$(mktemp -d)"
+            for url in \
+              "https://pkg.alexrp.com/zig/$tarball" \
+              "https://pkg.hexops.org/zig/$tarball" \
+              "https://zig.linus.dev/zig/$tarball" \
+              "https://ziglang.org/download/$ZIG_VERSION/$tarball"; do
+              if curl --proto '=https' --proto-redir '=https' -sSfL --connect-timeout 20 --retry 2 -o "$tmp/$tarball" "$url" \
+                && echo "$ZIG_SHA256  $tmp/$tarball" | sha256sum -c --quiet -; then
+                break
+              fi
+              rm -f "$tmp/$tarball"
+            done
+            if [ ! -f "$tmp/$tarball" ]; then
+              echo "no source gave a zig $ZIG_VERSION tarball matching ZIG_SHA256" >&2
+              exit 1
+            fi
+            mkdir -p "$dir"
+            tar -xJf "$tmp/$tarball" -C "$dir" --strip-components=1
+            rm -rf "$tmp"
+          fi
+          echo "$dir" >> "$GITHUB_PATH"
+
+      - name: Install cargo-zigbuild (pinned prebuilt)
+        run: scripts/install-ci-tool.sh cargo-zigbuild
 
       - name: minisign (the run's release key for the adjacent pair)
         run: |
@@ -329,12 +363,14 @@ jobs:
           shared-key: packages-arm64
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Cache cargo-deb and cargo-auditable
+      - name: Cache cargo-deb, cargo-auditable, zig and cargo-zigbuild
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.local/cargo-deb-*
             ~/.local/cargo-auditable-*
+            ~/.local/zig-*
+            ~/.local/cargo-zigbuild-*
           key: packages-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci-versions.env', 'scripts/install-ci-tool.sh') }}
 
       - name: cargo-deb
@@ -348,6 +384,37 @@ jobs:
 
       - name: Install cargo-auditable (pinned prebuilt)
         run: scripts/install-ci-tool.sh cargo-auditable
+
+      - name: Install zig (pinned, SHA-256 checked, for glibc 2.31 picket-unifi-guard)
+        run: |
+          . scripts/ci-versions.env
+          dir="$HOME/.local/zig-$ZIG_VERSION"
+          if [ ! -x "$dir/zig" ]; then
+            tarball="zig-aarch64-linux-$ZIG_VERSION.tar.xz"
+            tmp="$(mktemp -d)"
+            for url in \
+              "https://pkg.alexrp.com/zig/$tarball" \
+              "https://pkg.hexops.org/zig/$tarball" \
+              "https://zig.linus.dev/zig/$tarball" \
+              "https://ziglang.org/download/$ZIG_VERSION/$tarball"; do
+              if curl --proto '=https' --proto-redir '=https' -sSfL --connect-timeout 20 --retry 2 -o "$tmp/$tarball" "$url" \
+                && echo "$ZIG_AARCH64_SHA256  $tmp/$tarball" | sha256sum -c --quiet -; then
+                break
+              fi
+              rm -f "$tmp/$tarball"
+            done
+            if [ ! -f "$tmp/$tarball" ]; then
+              echo "no source gave a zig $ZIG_VERSION tarball matching ZIG_AARCH64_SHA256" >&2
+              exit 1
+            fi
+            mkdir -p "$dir"
+            tar -xJf "$tmp/$tarball" -C "$dir" --strip-components=1
+            rm -rf "$tmp"
+          fi
+          echo "$dir" >> "$GITHUB_PATH"
+
+      - name: Install cargo-zigbuild (pinned prebuilt)
+        run: scripts/install-ci-tool.sh cargo-zigbuild
 
       - name: Tools (minisign, systemd-nspawn, mmdebstrap, Debian keyring)
         run: |
