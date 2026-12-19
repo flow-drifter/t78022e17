@@ -1,6 +1,6 @@
 import { useContext, useState } from "react";
 import { describe, expect, it } from "vitest";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { createKeyedRows, PatternRows, reconcileKeyedRows, spliceKeyedRows } from "./manage";
 import { InlineEdit } from "./actions";
 import { ClearErrorContext, withUniqueKeys } from "./shared";
@@ -31,7 +31,7 @@ function ErrorClearingHarness() {
             type="button"
             aria-pressed={source === "text"}
             onClick={() => {
-              clearError?.();
+              if (source !== "text") clearError?.();
               setSource("text");
             }}
           >
@@ -41,7 +41,7 @@ function ErrorClearingHarness() {
             type="button"
             aria-pressed={source === "secret"}
             onClick={() => {
-              clearError?.();
+              if (source !== "secret") clearError?.();
               setSource("secret");
             }}
           >
@@ -116,9 +116,37 @@ describe("PatternRows stable row identity and focus", () => {
     expect(screen.getByLabelText("File patterns 2")).toBe(second);
   });
 
+  it("moves focus to the adjacent remove button or Add button when removing a row via keyboard", async () => {
+    render(<PatternRowsHarness initial={["alpha.txt", "beta.txt", "gamma.txt"]} />);
+    const removeFirst = screen.getByLabelText("Remove pattern 1");
+    removeFirst.focus();
+    expect(document.activeElement).toBe(removeFirst);
+
+    fireEvent.click(removeFirst);
+    await waitFor(() => {
+      expect(document.activeElement).toBe(screen.getByLabelText("Remove pattern 1"));
+    });
+
+    const removeSecond = screen.getByLabelText("Remove pattern 2");
+    removeSecond.focus();
+    fireEvent.click(removeSecond);
+    await waitFor(() => {
+      expect(document.activeElement).toBe(screen.getByLabelText("Remove pattern 1"));
+    });
+
+    const removeLast = screen.getByLabelText("Remove pattern 1");
+    fireEvent.click(removeLast);
+    await waitFor(() => {
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: /Add pattern/ }));
+    });
+  });
+
   it("clears InlineEdit submission error when switching source toggle buttons via ClearErrorContext", () => {
     render(<ErrorClearingHarness />);
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(screen.getByRole("alert").textContent).toContain("Missing credential");
+
+    fireEvent.click(screen.getByRole("button", { name: "Text" }));
     expect(screen.getByRole("alert").textContent).toContain("Missing credential");
 
     fireEvent.click(screen.getByRole("button", { name: "Secret" }));

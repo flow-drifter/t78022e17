@@ -176,7 +176,7 @@ export function settingIndex(data: Data) {
 // Use the editor's accessible names for both native controls and composite fields.
 export function revealSetting(root: Element, field: string) {
   const name = CSS.escape(field);
-  const group = root.querySelector<HTMLElement>(`[aria-label="${name}"], :is(fieldset, [role=group])[aria-label^="${name} · "]`);
+  const group = root.querySelector<HTMLElement>(`[aria-label="${name}"], fieldset[aria-label^="${name} · "]`);
   const label = [...root.querySelectorAll("label")].find((l) => l.firstChild?.textContent?.trim() === field);
   const controls = "input:not([type=hidden]),textarea,button:not(.setting-help)";
   const control = group?.matches(controls) ? group : group?.querySelector<HTMLElement>(controls) ?? label?.control;

@@ -131,6 +131,26 @@ export function reconcileKeyedRows(state: KeyedRowState, rows: readonly string[]
   return { nextId, items };
 }
 
+function focusAfterRowRemoval(fieldset: HTMLFieldSetElement | null, removedIndex: number) {
+  if (!fieldset) return;
+  const removes = fieldset.querySelectorAll<HTMLButtonElement>(".row button.icon");
+  const target = removes.length > 0
+    ? removes[Math.min(removedIndex, removes.length - 1)]
+    : fieldset.querySelector<HTMLButtonElement>("button.text-link");
+  target?.focus();
+}
+
+function pastePatternLines(text: string, row: string, input: HTMLInputElement): string[] | null {
+  if (!/[\r\n]/.test(text)) return null;
+  const lines = text
+    .split(/[\r\n]+/)
+    .map((v) => v.trim())
+    .filter(Boolean);
+  if (!lines.length) return [];
+  const overwrite = !row || (input.selectionStart === 0 && input.selectionEnd === row.length);
+  return overwrite ? lines : [row, ...lines];
+}
+
 export function PatternRows({
   field,
   rows,
@@ -151,6 +171,7 @@ export function PatternRows({
     const updated = spliceKeyedRows(synced, i, next);
     setKeyed(updated);
     change(updated.items.map((item) => item.text));
+    if (!next.length) requestAnimationFrame(() => focusAfterRowRemoval(list.current, i));
   }
   function add() {
     const updated = spliceKeyedRows(synced, synced.items.length, [""]);
@@ -170,17 +191,10 @@ export function PatternRows({
             value={row}
             onChange={(e) => replace(i, e.target.value)}
             onPaste={(e) => {
-              const text = e.clipboardData.getData("text");
-              if (!/[\r\n]/.test(text)) return;
+              const pasted = pastePatternLines(e.clipboardData.getData("text"), row, e.currentTarget);
+              if (pasted === null) return;
               e.preventDefault();
-              const lines = text
-                .split(/[\r\n]+/)
-                .map((v) => v.trim())
-                .filter(Boolean);
-              if (!lines.length) return;
-              const input = e.currentTarget;
-              const overwrite = !row || (input.selectionStart === 0 && input.selectionEnd === row.length);
-              replace(i, ...(overwrite ? lines : [row, ...lines]));
+              if (pasted.length) replace(i, ...pasted);
             }}
           />
           <button type="button" className="icon" aria-label={`Remove ${label} ${(i + 1)}`} onClick={() => replace(i)}>
@@ -692,10 +706,10 @@ function SourceToggleField({
           ? "PEM pins this specific console certificate. CA uses a trust store to verify the certificate and the name or IP address in the console URL."
           : "Text saves the identifier here. Secret uses the value of a saved credential."} />
         <fieldset className="segments" aria-label={isConsole ? "Certificate verification" : title + " source"}>
-          <button type="button" aria-pressed={!stored} onClick={() => { clearError?.(); update(key); }}>
+          <button type="button" aria-pressed={!stored} onClick={() => { if (stored) clearError?.(); update(key); }}>
             {isConsole ? "PEM" : "Text"}
           </button>
-          <button type="button" aria-pressed={stored} onClick={() => { clearError?.(); update(key, draft[key] ?? initial[key] ?? ""); }}>
+          <button type="button" aria-pressed={stored} onClick={() => { if (!stored) clearError?.(); update(key, draft[key] ?? initial[key] ?? ""); }}>
             {isConsole ? "CA" : "Secret"}
           </button>
         </fieldset>

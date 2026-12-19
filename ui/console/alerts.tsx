@@ -583,7 +583,7 @@ function collectRelatedLinkTitles(params: {
   if (a.bundle) titles.push("Related bundle");
   if (profile) titles.push("Related profile");
   if (recorded) titles.push("Related query");
-  for (const _ of relatedFeeds) titles.push("Related feed");
+  titles.push(...relatedFeeds.map(() => "Related feed"));
   return titles;
 }
 

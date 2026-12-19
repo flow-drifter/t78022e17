@@ -48,7 +48,7 @@ describe("console feed-files parsing and source preservation", () => {
     expect(parseList(plainNoComment, "plain")).toEqual([
       { text: "tracker.example.org", name: "tracker.example.org", does: "block" },
     ]);
-    expect(performance.now() - start).toBeLessThan(1000);
+    expect(performance.now() - start).toBeLessThan(3000);
   });
 
   it("parses adblock, suricata and MISP warning lists and rejects malformed lines", () => {

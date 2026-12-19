@@ -143,7 +143,7 @@ function recordTrialPoint(
   step: number,
   n: number,
 ) {
-  const key = `${profile ?? ""}\n${bundle}`;
+  const key = `${String(profile)}\n${bundle}`;
   let line = lines.get(key);
   if (!line) {
     line = {

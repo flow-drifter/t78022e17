@@ -439,7 +439,7 @@ function seedSampleRulesAndCoverage(
   return { sampleCoverage, seen };
 }
 
-function seedGuardAndRedirectAlerts(state: SeedState, investigation: Investigation) {
+function seedGuardAlerts(state: SeedState, investigation: Investigation) {
   for (const { def, online, lastSeen } of state.edges) {
     if (!def.id || guardReport(def.id, online).status !== "Not installed") continue;
     const id = Math.max(0, ...state.alerts.map((a) => a.id)) + 1;
@@ -920,7 +920,7 @@ export function session() {
   let safety = defaultSafety;
   let graceSeconds: number | undefined;
   const { sampleCoverage, seen } = seedSampleRulesAndCoverage(state, investigation, ids, community);
-  seedGuardAndRedirectAlerts(state, investigation);
+  seedGuardAlerts(state, investigation);
   const day = 86400000;
   const { queries, retryAt } = buildSeededQueries(state, replies);
   const replay = queries.filter((l) => !l.refusal && Date.parse(l.ts) >= now - day);

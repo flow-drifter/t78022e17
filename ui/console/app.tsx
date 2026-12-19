@@ -1086,6 +1086,32 @@ function resolveRouteView(route: Route, data: Data) {
   };
 }
 
+function useRailState() {
+  const [desktopRail, setDesktopRail] = useState(false);
+  const [tabletRail, setTabletRail] = useState(true);
+  const [narrow, setNarrow] = useState(() => matchMedia("(max-width: 1160px)").matches);
+  useEffect(() => {
+    const media = matchMedia("(max-width: 1160px)");
+    const resize = () => setNarrow(media.matches);
+    media.addEventListener("change", resize);
+    return () => media.removeEventListener("change", resize);
+  }, []);
+  return narrow ? ([tabletRail, setTabletRail] as const) : ([desktopRail, setDesktopRail] as const);
+}
+
+function initialQueryWindow(page: Page) {
+  return activityPages.includes(page) ? readQueryWindow() : { period: preset(24) };
+}
+
+function consoleClassName(rail: boolean, compact: boolean, selected: boolean) {
+  return ["console", rail ? "rail" : "", compact ? "compact" : "", selected ? "inspecting" : ""].join(" ");
+}
+
+function inspectorKeyFor(page: Page, id: string | undefined, from: string | undefined, reset: number, data: Data) {
+  const generation = page === "unifi" && data.edges.find((e) => e.gatewayId === id)?.connection?.controller.generation;
+  return `${page}:${id}:${from}:${reset}:${generation}`;
+}
+
 function App() {
   const healthSource = useState("e-home");
   const [finder, setFinder] = useState(false);
@@ -1107,26 +1133,14 @@ function App() {
   const inManagement = isManagement(page);
   const [manageMode, setManageMode] = useState<"labels" | "icons" | "hidden">();
   const showManage = manageMode ? manageMode !== "hidden" : inManagement;
-  const [desktopRail, setDesktopRail] = useState(false);
-  const [tabletRail, setTabletRail] = useState(true);
-  const [narrow, setNarrow] = useState(() => matchMedia("(max-width: 1160px)").matches);
-  useEffect(() => {
-    const media = matchMedia("(max-width: 1160px)");
-    const resize = () => setNarrow(media.matches);
-    media.addEventListener("change", resize);
-    return () => media.removeEventListener("change", resize);
-  }, []);
-  const rail = narrow ? tabletRail : desktopRail;
-  const setRail = narrow ? setTabletRail : setDesktopRail;
+  const [rail, setRail] = useRailState();
   const manageNav = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
     if (showManage) manageNav.current?.querySelector('[aria-current="page"]')?.scrollIntoView({ block: "nearest" });
   }, [page, showManage, manageMode]);
   const [compact, setCompact] = useState(false);
 
-  const [{ period, zoom }, setWindow] = useState<{ period: TimeSpan; zoom?: TimeSpan }>(() =>
-    activityPages.includes(page) ? readQueryWindow() : { period: preset(24) },
-  );
+  const [{ period, zoom }, setWindow] = useState<{ period: TimeSpan; zoom?: TimeSpan }>(() => initialQueryWindow(page));
   const setZoom = (nextZoom?: TimeSpan) => setWindow({ period, zoom: nextZoom });
   const currentPath = pathOf(route, period, zoom);
   // A cancelled traversal must return to the existing entry. Pushing a new
@@ -1393,9 +1407,9 @@ function App() {
     overridesOnly: !!route.overrides,
     toggleOverrides: () => navigate({ ...route, field: undefined, overrides: !route.overrides }, true),
   };
-  const inspectorKey = `${page}:${id}:${route.from}:${reset}:${page === "unifi" && data.edges.find((e) => e.gatewayId === id)?.connection?.controller.generation}`;
+  const inspectorKey = inspectorKeyFor(page, id, route.from, reset, data);
   return (
-    <div onSubmitCapture={() => say("")} className={["console", rail ? "rail" : "", compact ? "compact" : "", selected ? "inspecting" : ""].join(" ")}>
+    <div onSubmitCapture={() => say("")} className={consoleClassName(rail, compact, selected)}>
       <TopHeader
         go={go}
         rail={rail}
