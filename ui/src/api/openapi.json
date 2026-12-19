@@ -1017,6 +1017,24 @@
               "null"
             ]
           },
+          "allow_expires_at": {
+            "description": "Latest expiry reported by the edge in `temp_allows`, when present on a `made` grant.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "allow_state": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GrantAllowState"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Post-acknowledgement lifecycle of a `made` grant's allow (`active`, `revoke_pending`,\n`revoked`, `ended`, or `expired`). Omitted for non-`made` grants."
+          },
           "block_id": {
             "type": [
               "string",
@@ -8712,6 +8730,58 @@
           }
         ]
       },
+      "GoverningProfile": {
+        "description": "One governing profile evaluated for a temporary allow request.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "max_duration_s": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "max_duration_s"
+        ],
+        "type": "object"
+      },
+      "GrantAllowState": {
+        "description": "Lifecycle of a `made` grant's allow on the edge.",
+        "oneOf": [
+          {
+            "const": "active",
+            "description": "Acknowledged and active on the edge.",
+            "type": "string"
+          },
+          {
+            "const": "revoke_pending",
+            "description": "Revocation was requested and awaits gateway confirmation.",
+            "type": "string"
+          },
+          {
+            "const": "revoked",
+            "description": "Revocation was confirmed by the gateway (or the allow ended after revoke was requested).",
+            "type": "string"
+          },
+          {
+            "const": "ended",
+            "description": "Ended early on the gateway without an operator revoke request.",
+            "type": "string"
+          },
+          {
+            "const": "expired",
+            "description": "Past its effective expiry time.",
+            "type": "string"
+          }
+        ]
+      },
       "GrantAnswer": {
         "description": "The answer to `POST edges/{id}/allows`.",
         "properties": {
@@ -10725,6 +10795,17 @@
           },
           "tc": {
             "type": "boolean"
+          },
+          "temporary_allow": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TemporaryAllowEligibility"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Live temporary-allow eligibility and governing profiles for a blocked query record."
           },
           "trace": {
             "anyOf": [
@@ -22709,6 +22790,51 @@
           "allow_id",
           "state",
           "revoke_pending"
+        ],
+        "type": "object"
+      },
+      "TemporaryAllowEligibility": {
+        "description": "Core's live temporary-allow eligibility evaluation for a blocked query record.",
+        "properties": {
+          "eligible": {
+            "type": "boolean"
+          },
+          "governing_profiles": {
+            "items": {
+              "$ref": "#/components/schemas/GoverningProfile"
+            },
+            "type": "array"
+          },
+          "limiting_profile": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limiting_profile_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "max_duration_s": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "eligible",
+          "governing_profiles"
         ],
         "type": "object"
       },

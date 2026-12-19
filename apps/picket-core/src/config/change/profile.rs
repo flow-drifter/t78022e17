@@ -86,7 +86,6 @@ impl Handler for Profile {
         _set_off: &mut Vec<SetOff>,
     ) -> Result<()> {
         Self::write(tx, after, id)?;
-        crate::edges::grants::recheck_pending_in(tx, after, now)?;
         let active: BTreeSet<&str> = after.profiles[id]
             .trial_bundles
             .iter()

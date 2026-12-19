@@ -249,7 +249,7 @@ pub async fn store(
     let edge = edge.to_owned();
     let key = key.to_owned();
     let alerts = state.alerts.clone();
-    let Some((ack, ch, generation, candidate_deleted)) = state
+    let Some((ack, ch, generation, candidate_deleted, grant_edges, site_changed)) = state
         .db
         .write(move |c| {
             let tx = c.transaction()?;
@@ -279,11 +279,16 @@ pub async fn store(
                 && super::store::snapshot_site(&tx, &edge)?.is_some_and(|old| old != s.id)
             {
                 super::store::site_changed(&tx, &edge)?;
+                let grant_edges = crate::edges::grants::recheck_pending_for_stored_model_in(&tx, now)?;
                 tx.commit()?;
-                return Err(CoreError::ConflictCode(
-                    STALE_GENERATION,
-                    "the controller reports another site: it is read again under a new generation".into(),
-                ));
+                return Ok(Some((
+                    ack,
+                    crate::alerts::Changes::default(),
+                    controller.generation,
+                    std::collections::BTreeSet::new(),
+                    grant_edges,
+                    true,
+                )));
             }
             if super::store::read_known(&tx, &inv.read_id)? {
                 return Ok(Some((
@@ -291,6 +296,8 @@ pub async fn store(
                     crate::alerts::Changes::default(),
                     controller.generation,
                     std::collections::BTreeSet::new(),
+                    Vec::new(),
+                    false,
                 )));
             }
             let observed = if inv.clock_synced {
@@ -331,17 +338,36 @@ pub async fn store(
             } else if stored {
                 super::store::set_multi_site_refused(&tx, &edge, false)?;
             }
+            let grant_edges = if stored {
+                crate::edges::grants::recheck_pending_for_stored_model_in(&tx, now)?
+            } else {
+                Vec::new()
+            };
             super::store::prune_reads(&tx, &edge)?;
             record_read_alert(&tx, &ctx, &inv, reject, &mut ch)?;
             tx.commit()?;
             alerts.committed(&ch);
             alerts.evidence_changed(c, &enriched);
-            Ok(Some((ack, ch, controller.generation, candidate_deleted)))
+            Ok(Some((
+                ack,
+                ch,
+                controller.generation,
+                candidate_deleted,
+                grant_edges,
+                false,
+            )))
         })
         .await?
     else {
         return Ok(None);
     };
+    crate::edges::grants::notify_rechecked(state, &grant_edges).await;
+    if site_changed {
+        return Err(CoreError::ConflictCode(
+            STALE_GENERATION,
+            "the controller reports another site: it is read again under a new generation".into(),
+        ));
+    }
     state.alerts.announce(ch);
     if !candidate_deleted.is_empty() {
         retire_deleted_networks(state, &edge_id, &generation, &candidate_deleted).await;
@@ -643,6 +669,8 @@ async fn retire_deleted_networks(
         let clock = state.clock.clone();
         let removed_policies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let removed_side = std::sync::Arc::clone(&removed_policies);
+        let rechecked_edges = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let rechecked_side = std::sync::Arc::clone(&rechecked_edges);
         let actor = crate::config::Actor {
             source: "system".into(),
             ip: None,
@@ -694,12 +722,21 @@ async fn retire_deleted_networks(
                         return Err(CoreError::Conflict("unifi_inventory_changed".into()));
                     }
                     delete_network_rows_in(tx, &edge_id_side, &gen_side, &confirmed)?;
+                    let grant_edges =
+                        crate::edges::grants::recheck_pending_for_stored_model_in(tx, clock.now())?;
+                    if let Ok(mut guard) = rechecked_side.lock() {
+                        *guard = grant_edges;
+                    }
                     Ok(())
                 },
             )
             .await;
         match res {
-            Ok(_) => state.edges.publisher.trigger(Some(edge)),
+            Ok(_) => {
+                let grant_edges = rechecked_edges.lock().map(|g| g.clone()).unwrap_or_default();
+                crate::edges::grants::notify_rechecked(state, &grant_edges).await;
+                state.edges.publisher.trigger(Some(edge));
+            }
             Err(e) => {
                 tracing::warn!(edge, error = %e, "retiring deleted UniFi networks failed")
             }
@@ -716,19 +753,23 @@ async fn retire_deleted_networks(
         .write(move |c| {
             let tx = c.transaction()?;
             let Some(confirmed) = revalidate_deleted_in(&tx, &edge_id, &gen_id, &cand, clock.now())? else {
-                return Ok::<_, CoreError>(false);
+                return Ok::<_, CoreError>(None);
             };
             if confirmed.is_empty() {
-                return Ok(false);
+                return Ok(None);
             }
             delete_network_rows_in(&tx, &edge_id, &gen_id, &confirmed)?;
+            let grant_edges = crate::edges::grants::recheck_pending_for_stored_model_in(&tx, clock.now())?;
             tx.commit()?;
-            Ok(true)
+            Ok(Some(grant_edges))
         })
         .await;
     match res {
-        Ok(true) => state.edges.publisher.trigger(Some(edge)),
-        Ok(false) => {}
+        Ok(Some(grant_edges)) => {
+            crate::edges::grants::notify_rechecked(state, &grant_edges).await;
+            state.edges.publisher.trigger(Some(edge));
+        }
+        Ok(None) => {}
         Err(e) => {
             tracing::warn!(edge, error = %e, "retiring deleted UniFi network rows failed")
         }

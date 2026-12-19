@@ -131,6 +131,10 @@ pub struct Outcome {
     #[serde(skip)]
     #[schemars(skip)]
     pub set_off: Vec<SetOff>,
+    /// Edges whose pending temporary-allow grants were refused or shortened by this change.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub grant_edges: Vec<String>,
 }
 
 /// What a configuration change sets in motion (UI need A-3), so a page can follow exactly this
@@ -669,13 +673,14 @@ fn apply_kind<H: Handler>(
 
     // Storage, and what it sets off.
     let mut set_off = Vec::new();
+    let mut grant_edges = Vec::new();
     if after.entity_value(kind, &id).is_none() {
         H::delete_rows(tx, now, &id)?;
-        if kind == EntityKind::Profile {
-            crate::edges::grants::recheck_pending_in(tx, &after, now)?;
-        }
     } else {
         H::persist(tx, now, &before, &after, &id, &mut set_off)?;
+    }
+    if kind == EntityKind::Profile {
+        grant_edges = crate::edges::grants::recheck_pending_in(tx, &after, now)?;
     }
     for (k, other) in &cascade.rewritten {
         write(tx, *k, &after, other)?;
@@ -747,6 +752,7 @@ fn apply_kind<H: Handler>(
         revision: Some(bump_revision(tx)?),
         models: None,
         set_off,
+        grant_edges,
     })
 }
 

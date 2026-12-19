@@ -5,13 +5,14 @@ import type {
   AllowGrant,
   BindingChanges,
   ControllerBody,
+  GrantBody,
   NetworkPolicyBody,
   TempAllowView,
   UnifiEdgeStatus,
   WriteBody,
   WriteView,
 } from "@/api/types";
-import { revokeAllow } from "./edges";
+import { grantAllow, revokeAllow } from "./edges";
 import { qk } from "./keys";
 
 function isPendingControllerWrite(write: WriteView): boolean {
@@ -130,9 +131,19 @@ export function useTempAllows(params: { state?: "active" | "all" | "recent"; edg
   });
 }
 
-export function useAllowGrants(params: { edge?: string; state?: "requested" | "made" | "refused" | "expired" | "revoked" } = {}) {
+export function useAllowGrants(
+  params: {
+    edge?: string;
+    record?: string;
+    state?: "requested" | "made" | "refused" | "expired" | "revoked";
+  } = {},
+  opts: { enabled?: boolean } = {},
+) {
+  const queryKey = params.record
+    ? qk.allowGrants({ edge: params.edge ?? "", record: params.record, state: params.state ?? "all" })
+    : ([...qk.tempAllows, "grants", params.edge, params.state ?? "all"] as const);
   return useQuery({
-    queryKey: [...qk.tempAllows, "grants", params.edge, params.state ?? "all"] as const,
+    queryKey,
     queryFn: ({ signal }) =>
       fetchAllPages<AllowGrant>((cursor) =>
         unwrap(
@@ -142,6 +153,7 @@ export function useAllowGrants(params: { edge?: string; state?: "requested" | "m
                 cursor,
                 limit: 500,
                 ...(params.edge ? { edge: params.edge } : {}),
+                ...(params.record ? { record: params.record } : {}),
                 ...(params.state ? { state: params.state } : {}),
               },
             },
@@ -149,6 +161,7 @@ export function useAllowGrants(params: { edge?: string; state?: "requested" | "m
           }),
         ),
       ),
+    enabled: opts.enabled ?? true,
   });
 }
 
@@ -170,6 +183,7 @@ export function useSaveController() {
       void qc.invalidateQueries({ queryKey: qk.secrets });
       void qc.invalidateQueries({ queryKey: qk.edges });
       void qc.invalidateQueries({ queryKey: qk.issues });
+      void qc.invalidateQueries({ queryKey: ["logs", "item"] });
     },
   });
 }
@@ -188,6 +202,7 @@ export function useSaveBindings() {
     onSettled: () => {
       void qc.invalidateQueries({ queryKey: ["unifi"] });
       void qc.invalidateQueries({ queryKey: ["devices"] });
+      void qc.invalidateQueries({ queryKey: ["logs", "item"] });
     },
   });
 }
@@ -227,12 +242,28 @@ export function usePostUnifiWrite() {
   });
 }
 
+export function useGrantTempAllow() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ edge, body }: { edge: string; body: GrantBody }) => grantAllow(edge, body),
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: qk.tempAllows });
+      void qc.invalidateQueries({ queryKey: ["allow-grants"] });
+      void qc.invalidateQueries({ queryKey: qk.querySummary });
+      void qc.invalidateQueries({ queryKey: ["logs", "item"] });
+    },
+  });
+}
+
 export function useRevokeTempAllow() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: ({ edge, allowId }: { edge: string; allowId: string }) => revokeAllow(edge, allowId),
     onSettled: () => {
       void qc.invalidateQueries({ queryKey: qk.tempAllows });
+      void qc.invalidateQueries({ queryKey: ["allow-grants"] });
+      void qc.invalidateQueries({ queryKey: qk.querySummary });
+      void qc.invalidateQueries({ queryKey: ["logs", "item"] });
     },
   });
 }

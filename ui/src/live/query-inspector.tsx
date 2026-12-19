@@ -1,7 +1,6 @@
 import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
-  AlertTriangle,
   ArrowUpRight,
   Download,
   Globe,
@@ -19,10 +18,10 @@ import { useEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
 import type {
-  AllowGrant,
   Coverage,
   DecodedMessage,
   DnssecResult,
+  EdgeView,
   Explanation,
   LogDetail,
 } from "@/api/types";
@@ -45,6 +44,7 @@ import {
 import { fmt, names, type Go, type LiveFilters, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import { LivePermanentRule } from "./permanent-rule";
+import { LiveTemporaryAllow, QueryGrantsSection } from "./temporary-allow";
 
 const OPERATIONS: Record<string, string> = {
   admission: "Admission and profile",
@@ -671,63 +671,6 @@ function DnssecQuerySection({
   );
 }
 
-function CorrelatedGrantsSection({
-  detail,
-  go,
-}: {
-  detail: LogDetail;
-  go: Go;
-}) {
-  const grantsQuery = useQuery({
-    queryKey: qk.allowGrants({ edge: detail.edge, record: detail.id }),
-    queryFn: ({ signal }) =>
-      unwrap(
-        client.GET("/api/ui/v1/allow-grants", {
-          params: { query: { edge: detail.edge, record: detail.id, limit: 100 } },
-          signal,
-        }),
-      ),
-    enabled: detail.decision === "block",
-  });
-
-  const matching: AllowGrant[] = useMemo(
-    () =>
-      (grantsQuery.data?.items ?? []).filter(
-        (g) => g.edge === detail.edge && g.record === detail.id,
-      ),
-    [grantsQuery.data, detail.edge, detail.id],
-  );
-
-  if (detail.decision !== "block" || matching.length === 0) return null;
-
-  return (
-    <Section title="Temporary allow requests">
-      {matching.map((g) => (
-        <div key={g.id}>
-          <FactList
-            rows={[
-              { label: "Request", value: escapeControl(g.id) },
-              { label: "State", value: escapeControl(g.state) },
-              ...(g.refusal ? [{ label: "Refusal", value: escapeControl(g.refusal) }] : []),
-              { label: "Requested", value: timestamp(g.requested_at) },
-            ]}
-          />
-          {g.alert_id != null && (
-            <LinkRow
-              go={go}
-              page="alerts"
-              id={String(g.alert_id)}
-              label={`Refused temporary allow alert #${g.alert_id}`}
-              meta="Alert"
-              icon={<AlertTriangle size={16} />}
-            />
-          )}
-        </div>
-      ))}
-    </Section>
-  );
-}
-
 function formatQueryDeviceContext(ctx: NonNullable<LogDetail["device_context"]>): string {
   return escapeControl(
     [
@@ -1098,16 +1041,29 @@ function queryPermanentAction(decision: string): "allow" | "block" | null {
   return null;
 }
 
-function QueryPermanentRuleActions({ detail }: Readonly<{ detail: LogDetail }>) {
+function QueryQuickActions({
+  detail,
+  edges,
+  flagged,
+}: Readonly<{
+  detail: LogDetail;
+  edges: readonly EdgeView[] | undefined;
+  flagged: ReadonlySet<string>;
+}>) {
   const action = queryPermanentAction(detail.decision);
-  if (!action || !detail.qname) return null;
+  const showTemporary = detail.decision === "block";
+  const showPermanent = Boolean(action && detail.qname);
+  if (!showTemporary && !showPermanent) return null;
   return (
     <QuickActions>
-      <LivePermanentRule
-        action={action}
-        name={detail.qname}
-        log={{ profile: detail.profile, reason: detail.reason }}
-      />
+      {showTemporary && <LiveTemporaryAllow detail={detail} edges={edges} flagged={flagged} />}
+      {showPermanent && action && (
+        <LivePermanentRule
+          action={action}
+          name={detail.qname}
+          log={{ profile: detail.profile, reason: detail.reason }}
+        />
+      )}
     </QuickActions>
   );
 }
@@ -1126,7 +1082,7 @@ function QueryOverviewContent({
   detail: LogDetail;
   routeFilters?: LiveFilters;
   coverage: Coverage | undefined;
-  edges: readonly { id?: string; name?: string }[] | undefined;
+  edges: readonly EdgeView[] | undefined;
   bundles: readonly { id?: string; name?: string }[] | undefined;
   providerNames: ReadonlyMap<string, string>;
   knownProviders: ReadonlySet<string>;
@@ -1205,9 +1161,9 @@ function QueryOverviewContent({
 
       <DnssecQuerySection answerId={detail.answer_id} flagged={flagged} />
 
-      <CorrelatedGrantsSection detail={detail} go={go} />
+      <QueryGrantsSection detail={detail} edges={edges} flagged={flagged} go={go} />
 
-      <QueryPermanentRuleActions detail={detail} />
+      <QueryQuickActions detail={detail} edges={edges} flagged={flagged} />
     </>
   );
 }

@@ -1960,3 +1960,713 @@ async fn profile_dns_name_can_be_edited_independently_of_id() {
         "{changes}"
     );
 }
+
+/// Issue #1059: `POST /edges/{id}/allows` enforces governing profiles, duration bounds (1m–72h, 0s deny),
+/// verified UniFi identity, stale records, and offline-gateway policy rechecks across profile edits,
+/// UniFi binding changes, and inventory moves, raising linked refusal alerts and supporting revoke/expiry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn temporary_allow_grants_enforce_governing_profiles_policy_rechecks_and_stale_records() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = common::logs::Setup::new_at(None, &time).await;
+    let c = &s.c;
+    let fake_edge = &s.edge;
+    let edge = fake_edge.id.clone();
+    let other_edge = common::edge::FakeEdge::registered(c, "e-other").await;
+
+    // Single-switch 72h profile (p1), tighter governing profile (p2, 1h), disabled profile (strict), and 0s-denied profile.
+    common::bundles::put_entity(
+        c,
+        "profiles",
+        "p1",
+        json!({
+            "id": "p1", "name": "Home", "block": ["b1"], "trial_bundles": ["trial-b"],
+            "ttl": {"min": 30, "max": 120},
+            "temporary_allows": {"self_service": true, "ips": true, "max_duration": "72h"}
+        }),
+    )
+    .await;
+    let put_new_profile = |id: &str, ta: Value| {
+        let id = id.to_owned();
+        async move {
+            let (st, v) = common::unifi::send_ui(
+                c,
+                Method::POST,
+                "/profiles",
+                Some(json!({
+                    "id": id, "name": id, "block": ["b1"],
+                    "ttl": {"min": 30, "max": 120},
+                    "temporary_allows": ta
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "{id}: {v}");
+        }
+    };
+    common::bundles::put_entity(
+        c,
+        "profiles",
+        "p2",
+        json!({
+            "id": "p2", "name": "p2", "block": ["b1"],
+            "ttl": {"min": 30, "max": 120},
+            "temporary_allows": {"self_service": true, "ips": false, "max_duration": "1h"}
+        }),
+    )
+    .await;
+    put_new_profile("strict", json!({"self_service": false})).await;
+    put_new_profile(
+        "zero-deny",
+        json!({"self_service": true, "ips": true, "max_duration": "0s"}),
+    )
+    .await;
+
+    const MAC_A: &str = "02:00:00:00:00:44";
+    common::unifi::connect(c, &edge).await;
+    let upload_inventory = |read_id: &str, client_net: &str, client_ip: &str| {
+        time.step_wall(jiff::SignedDuration::from_secs(1));
+        let at = picket_api::time::format_micros(&time.now());
+        let read = json!({
+            "read_id": read_id, "started_at": at, "observed_at": at,
+            "clock_synced": true, "complete": true,
+            "capabilities": {"groups": true, "tags": true, "adoption": true},
+            "site": {
+                "id": "s1", "name": "default", "desc": "Home",
+                "networks": [
+                    {"id": "lan", "name": "LAN", "purpose": "corporate", "subnets": ["192.0.2.1/24"], "enabled": true},
+                    {"id": "guest", "name": "Guest", "purpose": "corporate", "subnets": ["10.9.0.1/24"], "enabled": true}
+                ],
+                "clients": [
+                    {"id": "c-a", "mac": MAC_A, "name": "Tablet", "network_id": client_net, "ips": [client_ip], "active": true}
+                ],
+                "devices": [], "groups": [], "tags": []
+            }
+        });
+        async move {
+            let (st, v) = common::unifi::post_read(c, fake_edge, &read).await;
+            assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
+        }
+    };
+    upload_inventory("r-1", "lan", "192.0.2.20").await;
+    // Bind LAN default -> p2 (1h max), additional named -> p1 (72h max).
+    let lan_default = common::unifi::bind(
+        c,
+        &s.edge,
+        json!({"object": "lan", "profile": "p2", "additional": false}),
+    )
+    .await;
+    let lan_default_id = lan_default["id"].as_str().unwrap().to_string();
+    let lan_p1 = common::unifi::bind(
+        c,
+        &s.edge,
+        json!({"object": "lan", "profile": "p1", "additional": true}),
+    )
+    .await;
+    let lan_p1_id = lan_p1["id"].as_str().unwrap().to_string();
+    common::unifi::bind(
+        c,
+        &s.edge,
+        json!({"object": "guest", "profile": "none", "additional": false}),
+    )
+    .await;
+
+    let at = time.now() - jiff::SignedDuration::from_secs(1);
+    let mut blk_no_mac = s.block("b1", 1, at, "nomac.example", "nomac.example");
+    blk_no_mac["device"] = Value::Null;
+    blk_no_mac["reason"]["block_id"] = json!("blk-nomac");
+    let mut blk_named = s.block("b1", 2, at, "ads.example", "ads.example");
+    blk_named["source_addr"] = json!("192.0.2.20");
+    blk_named["mac"] = json!(MAC_A);
+    blk_named["device"] = Value::Null;
+    blk_named["network"] = json!("lan");
+    blk_named["reason"]["block_id"] = json!("blk-named");
+    let mut blk_zero = s.block("b1", 3, at, "zero.example", "zero.example");
+    blk_zero["profile"] = json!("zero-deny");
+    blk_zero["source_addr"] = json!("192.0.2.20");
+    blk_zero["mac"] = json!(MAC_A);
+    blk_zero["network"] = json!("lan");
+    blk_zero["reason"]["block_id"] = json!("blk-zero");
+    s.post(vec![blk_no_mac, blk_named, blk_zero]).await;
+
+    let (_, logs) = get(c, "/logs?limit=10").await;
+    let id_of = |qname: &str| {
+        logs["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["qname"] == qname)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let rec_no_mac = id_of("nomac.example");
+    let rec_named = id_of("ads.example");
+    let rec_zero = id_of("zero.example");
+
+    let post_grant = |target_edge: &str, record: &str, duration_s: u64, subdomains: bool| {
+        let target_edge = target_edge.to_owned();
+        let record = record.to_owned();
+        async move {
+            common::unifi::send_ui(
+                c,
+                Method::POST,
+                &format!("/edges/{target_edge}/allows"),
+                Some(json!({"record": record, "duration_s": duration_s, "subdomains": subdomains})),
+            )
+            .await
+        }
+    };
+
+    // Missing verified MAC on UniFi-backed edge -> LogDetail reports ineligible, POST -> 403.
+    let (st, det) = get(c, &format!("/logs/{}", enc(&rec_no_mac))).await;
+    assert_eq!(st, StatusCode::OK, "{det}");
+    assert_eq!(det["temporary_allow"]["eligible"], false, "{det}");
+    assert!(
+        det["temporary_allow"]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("MAC")),
+        "{det}"
+    );
+    let (st, v) = post_grant(&edge, &rec_no_mac, 600, false).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+    // Malformed record -> 422; stale/missing record -> 404; wrong gateway -> 422; duration < 60s -> 422.
+    let (st, v) = post_grant(&edge, "not-a-record-id", 600, false).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    let stale_id = picket_core::logs::record::record_id("2020-01-01T00:00:00Z", &edge, "b0", 999);
+    let (st, v) = post_grant(&edge, &stale_id, 600, false).await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "{v}");
+    let (st, v) = post_grant(&other_edge.id, &rec_named, 600, false).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    let (st, v) = post_grant(&edge, &rec_named, 30, false).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+
+    // GET /logs/{id} reports Core's live governing profiles and 1h cap (p2 limits p1).
+    let (st, det) = get(c, &format!("/logs/{}", enc(&rec_named))).await;
+    assert_eq!(st, StatusCode::OK, "{det}");
+    assert_eq!(det["temporary_allow"]["eligible"], true, "{det}");
+    assert_eq!(det["temporary_allow"]["max_duration_s"], 3600, "{det}");
+    assert_eq!(det["temporary_allow"]["limiting_profile"], "p2", "{det}");
+    let gov_ids: Vec<&str> = det["temporary_allow"]["governing_profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(gov_ids, vec!["p1", "p2"], "{det}");
+
+    // Governing ordinary profile p2 (1h) caps a block from named profile p1 (72h): 2h -> 409 too_long.
+    let (st, v) = post_grant(&edge, &rec_named, 7200, false).await;
+    assert_eq!(
+        (st, v["error"]["code"].clone()),
+        (StatusCode::CONFLICT, json!("too_long")),
+        "{v}"
+    );
+
+    // 1h succeeds while the gateway is offline; MAC is stored even when log.device was null.
+    let (st, v) = post_grant(&edge, &rec_named, 3600, true).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let g1 = v["grant"]["id"].as_str().unwrap().to_string();
+    assert_eq!(v["grant"]["state"], "requested");
+    assert_eq!(v["grant"]["device"], MAC_A);
+    assert_eq!(v["grant"]["device_id"], "c-a");
+    assert_eq!(v["grant"]["subdomains"], true);
+    let initial_exp = v["grant"]["expires_at"].as_str().unwrap().to_string();
+
+    let grant_row = |gid: &str| {
+        let gid = gid.to_owned();
+        let edge_id = edge.clone();
+        async move {
+            let (_, list) = get(c, &format!("/allow-grants?edge={edge_id}")).await;
+            list["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|g| g["id"] == gid.as_str())
+                .cloned()
+                .unwrap()
+        }
+    };
+
+    // Policy recheck 1: tightening governing profile p2 max_duration to 15m clamps pending grant expiry.
+    common::bundles::put_entity(
+        c,
+        "profiles",
+        "p2",
+        json!({
+            "id": "p2", "name": "p2", "block": ["b1"],
+            "ttl": {"min": 30, "max": 120},
+            "temporary_allows": {"self_service": true, "ips": false, "max_duration": "15m"}
+        }),
+    )
+    .await;
+    let clamped = grant_row(&g1).await;
+    assert_eq!(clamped["state"], "requested");
+    assert!(
+        clamped["expires_at"].as_str().unwrap() < initial_exp.as_str(),
+        "tightened max_duration must clamp pending grant expires_at: before={initial_exp} after={clamped}"
+    );
+
+    // Policy recheck 2: changing LAN's UniFi binding to `strict` (self_service: false) immediately
+    // refuses the pending grant and links an exact temporary_allow_refused alert.
+    let rebind_lan = |profile: &str, delete: Vec<String>| {
+        let edge_id = edge.clone();
+        let lan_default_id = lan_default_id.clone();
+        let profile = profile.to_owned();
+        async move {
+            let gen_id = common::unifi::generation(c, fake_edge).await;
+            let body = json!({
+                "delete": delete,
+                "upsert": [{"id": lan_default_id, "edge": edge_id, "generation": gen_id, "object": "lan", "profile": profile, "additional": false}]
+            });
+            let (st, prev) =
+                common::unifi::send_ui(c, Method::POST, "/unifi/preview", Some(body.clone())).await;
+            assert_eq!(st, StatusCode::OK, "{prev}");
+            let token = prev["edges"][0]["token"].as_str().unwrap();
+            let (st, res) = common::unifi::send_ui(
+                c,
+                Method::POST,
+                &format!("/unifi/bindings?token={token}"),
+                Some(body),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{res}");
+        }
+    };
+    rebind_lan("strict", vec![]).await;
+    let g1_refused = grant_row(&g1).await;
+    assert_eq!(g1_refused["state"], "refused", "{g1_refused}");
+    assert_eq!(g1_refused["refusal"], "bypass_off", "{g1_refused}");
+    let alert1 = g1_refused["alert_id"]
+        .as_i64()
+        .expect("binding recheck must link refusal alert");
+    let (st, detail1) = get(c, &format!("/alerts/{alert1}")).await;
+    assert_eq!(st, StatusCode::OK, "{detail1}");
+    assert_eq!(detail1["alert"]["kind"], "temporary_allow_refused");
+    assert_eq!(detail1["alert"]["details"]["grant"], g1);
+
+    // 0s-denied profile fails closed in both LogDetail preview and grant creation.
+    common::unifi::bind(
+        c,
+        &s.edge,
+        json!({"object": "lan", "profile": "zero-deny", "additional": true}),
+    )
+    .await;
+    rebind_lan("p1", vec![lan_p1_id]).await;
+    let (st, det) = get(c, &format!("/logs/{}", enc(&rec_zero))).await;
+    assert_eq!(st, StatusCode::OK, "{det}");
+    assert_eq!(det["temporary_allow"]["eligible"], false, "{det}");
+    let (st, v) = post_grant(&edge, &rec_zero, 600, false).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "0s max_duration must deny grants: {v}");
+
+    // Full 72h single-switch grant succeeds when LAN uses p1 (72h).
+    let (st, v) = post_grant(&edge, &rec_named, 72 * 3600, false).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let g2 = v["grant"]["id"].as_str().unwrap().to_string();
+    assert_eq!(v["grant"]["state"], "requested");
+
+    // Policy recheck 3: moving client in UniFi inventory off LAN onto `guest` (`none`) immediately
+    // refuses the pending grant (stale rec_network must not keep it authorised).
+    upload_inventory("r-2", "guest", "10.9.0.50").await;
+    let g2_refused = grant_row(&g2).await;
+    assert_eq!(g2_refused["state"], "refused", "{g2_refused}");
+    assert_eq!(g2_refused["refusal"], "bypass_off", "{g2_refused}");
+    let alert2 = g2_refused["alert_id"]
+        .as_i64()
+        .expect("inventory move must link refusal alert");
+    assert_ne!(alert1, alert2);
+
+    // Client returns to LAN -> grant created while offline -> revoked while offline -> state == revoked.
+    upload_inventory("r-3", "lan", "192.0.2.20").await;
+    let (st, v) = post_grant(&edge, &rec_named, 600, false).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let g3 = v["grant"]["id"].as_str().unwrap().to_string();
+    let (st, v) = common::unifi::send_ui(
+        c,
+        Method::POST,
+        &format!("/edges/{edge}/allows/{g3}/revoke"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(grant_row(&g3).await["state"], "revoked");
+
+    // Another grant expires when time passes without gateway confirmation -> state == expired.
+    let (st, v) = post_grant(&edge, &rec_named, 120, false).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let g4 = v["grant"]["id"].as_str().unwrap().to_string();
+    time.step_wall(jiff::SignedDuration::from_secs(180));
+    assert_eq!(grant_row(&g4).await["state"], "expired");
+
+    // Once query-log retention ages out `rec_named`, requesting a grant for it fails with 404.
+    let (st, v) = common::unifi::send_ui(
+        c,
+        Method::PUT,
+        "/settings",
+        Some(json!({"retention": {"short_term": "1d"}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    time.step_wall(jiff::SignedDuration::from_hours(26));
+    common::logs::run_retention(c).await;
+    let (st, v) = post_grant(&edge, &rec_named, 600, false).await;
+    assert_eq!(
+        st,
+        StatusCode::NOT_FOUND,
+        "expired query record must be rejected: {v}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn temporary_allow_grant_allow_state_edge_refusal_profile_delete_and_unifi_rechecks() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = common::logs::Setup::new_at(None, &time).await;
+    let c = &s.c;
+    let edge = s.edge.id.clone();
+    let fake_edge = &s.edge;
+
+    common::bundles::put_entity(
+        c,
+        "profiles",
+        "p1",
+        json!({
+            "id": "p1", "name": "Home", "block": ["b1"],
+            "ttl": {"min": 30, "max": 120},
+            "temporary_allows": {"self_service": true, "ips": true, "max_duration": "72h"}
+        }),
+    )
+    .await;
+    let (st, v) = common::unifi::send_ui(
+        c,
+        Method::POST,
+        "/profiles",
+        Some(json!({
+            "id": "p-del", "name": "Temp Profile", "block": ["b1"],
+            "ttl": {"min": 30, "max": 120},
+            "temporary_allows": {"self_service": true, "ips": true, "max_duration": "2h"}
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+
+    let at = time.now() - jiff::SignedDuration::from_secs(1);
+    const MAC_B: &str = "02:00:00:00:00:55";
+    let mk_block = |seq: u64, name: &str, profile: &str, net: &str| {
+        let mut r = s.block("b1", seq, at, name, name);
+        r["profile"] = json!(profile);
+        r["source_addr"] = json!("192.0.2.30");
+        r["mac"] = json!(MAC_B);
+        r["device"] = json!(MAC_B);
+        r["network"] = json!(net);
+        r["reason"]["block_id"] = json!(format!("blk-{seq}"));
+        r
+    };
+    s.post(vec![
+        mk_block(1, "rev.example", "p1", "lan"),
+        mk_block(2, "end.example", "p1", "lan"),
+        mk_block(3, "exp.example", "p1", "lan"),
+        mk_block(4, "ref.example", "p1", "lan"),
+        mk_block(5, "del.example", "p-del", "lan"),
+        mk_block(6, "retire-plain.example", "p1", "lan"),
+        mk_block(7, "retire-pol.example", "p1", "lan2"),
+        mk_block(8, "site.example", "p1", "lan3"),
+        mk_block(9, "ctrl.example", "p1", "lan"),
+    ])
+    .await;
+
+    let (_, logs) = get(c, "/logs?limit=20").await;
+    let id_of = |qname: &str| {
+        logs["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["qname"] == qname)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    let post_grant = |record: &str, duration_s: u64| {
+        let edge_id = edge.clone();
+        let record = record.to_owned();
+        async move {
+            let (st, v) = common::unifi::send_ui(
+                c,
+                Method::POST,
+                &format!("/edges/{edge_id}/allows"),
+                Some(json!({"record": record, "duration_s": duration_s, "subdomains": false})),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{v}");
+            v["grant"]["id"].as_str().unwrap().to_string()
+        }
+    };
+    let grant_row = |gid: &str| {
+        let gid = gid.to_owned();
+        let edge_id = edge.clone();
+        async move {
+            let (_, list) = get(c, &format!("/allow-grants?edge={edge_id}")).await;
+            list["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|g| g["id"] == gid.as_str())
+                .cloned()
+                .unwrap()
+        }
+    };
+
+    // 1. Edge reports made + refused (`applied.grants`), offline revoke of a `made` grant,
+    //    reconnect ack, early Edge end, expiry, and profile delete (`profile_gone`).
+    let g_rev = post_grant(&id_of("rev.example"), 3600).await;
+    let g_end = post_grant(&id_of("end.example"), 3600).await;
+    let g_exp = post_grant(&id_of("exp.example"), 120).await;
+    let g_ref = post_grant(&id_of("ref.example"), 600).await;
+    let g_del = post_grant(&id_of("del.example"), 600).await;
+
+    let (mut ws, _) = s.edge.session(common::edge::hello("b1")).await;
+    let mut hb = common::edge::heartbeat("b1", time.now(), 3000, 0);
+    hb["applied"] = json!({
+        "grants": {
+            g_rev.clone(): "made",
+            g_end.clone(): "made",
+            g_exp.clone(): "made",
+            g_ref.clone(): "bypass_off",
+        }
+    });
+    common::edge::send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    until("edge grant acks applied", || async {
+        grant_row(&g_ref).await["state"] == "refused"
+    })
+    .await;
+
+    let ref_row = grant_row(&g_ref).await;
+    assert_eq!(ref_row["refusal"], "bypass_off", "{ref_row}");
+    let ref_alert = ref_row["alert_id"].as_i64().expect("edge refusal links alert");
+    let (st, alert_detail) = get(c, &format!("/alerts/{ref_alert}")).await;
+    assert_eq!(st, StatusCode::OK, "{alert_detail}");
+    assert_eq!(alert_detail["alert"]["details"]["grant"], g_ref);
+
+    assert_eq!(grant_row(&g_rev).await["allow_state"], "active");
+    assert_eq!(grant_row(&g_end).await["allow_state"], "active");
+
+    // Disconnect gateway (offline), then revoke the `made` grant -> allow_state == revoke_pending.
+    drop(ws);
+    let (st, rev_res) = common::unifi::send_ui(
+        c,
+        Method::POST,
+        &format!("/edges/{edge}/allows/{g_rev}/revoke"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{rev_res}");
+    let revoke_req_id = rev_res["request_id"].as_str().unwrap().to_string();
+    let rev_pending = grant_row(&g_rev).await;
+    assert_eq!(rev_pending["state"], "made", "{rev_pending}");
+    assert_eq!(rev_pending["allow_state"], "revoke_pending", "{rev_pending}");
+
+    // Reconnect gateway and acknowledge the revoke list in hello -> allow_state == revoked.
+    let mut h2 = common::edge::hello("b1");
+    h2["applied"] = json!({"revoked_allows": revoke_req_id});
+    let (ws2, _) = s.edge.session(h2).await;
+    until("revoke acked", || async {
+        grant_row(&g_rev).await["allow_state"] == "revoked"
+    })
+    .await;
+    drop(ws2);
+
+    // Edge logs an early allow end without an operator revoke -> allow_state == ended.
+    s.post(vec![json!({
+        "t": "allow", "ts": common::logs::ts(time.now()), "boot": "b1", "seq": 50,
+        "action": "revoked", "allow_id": g_end, "source_addr": "192.0.2.30", "device": MAC_B,
+        "kind": "dns", "target": "end.example",
+        "expires_at": picket_api::time::format_micros(&(time.now() + jiff::SignedDuration::from_secs(3600))),
+        "via": "core"
+    })])
+    .await;
+    until("early end recorded", || async {
+        grant_row(&g_end).await["allow_state"] == "ended"
+    })
+    .await;
+
+    // Deleting `p-del` refuses pending `g_del` with `profile_gone` and links an alert.
+    let (st, v) = common::unifi::send_ui(c, Method::DELETE, "/profiles/p-del", None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let del_row = grant_row(&g_del).await;
+    assert_eq!(del_row["state"], "refused", "{del_row}");
+    assert_eq!(del_row["refusal"], "profile_gone", "{del_row}");
+    assert!(del_row["alert_id"].as_i64().is_some(), "{del_row}");
+
+    // Advancing clock past `g_exp`'s expiry marks `allow_state == expired`.
+    time.step_wall(jiff::SignedDuration::from_secs(180));
+    assert_eq!(grant_row(&g_exp).await["allow_state"], "expired");
+
+    // 2. UniFi recheck paths: retire_deleted_networks (delete-only + config-apply), site_changed (409),
+    //    and put_controller generation change.
+    common::unifi::connect(c, &edge).await;
+    let post_site = |read_id: &str, site_id: &str, nets: Value, clients: Value| {
+        time.step_wall(jiff::SignedDuration::from_secs(1));
+        let at = picket_api::time::format_micros(&time.now());
+        let read = json!({
+            "read_id": read_id, "started_at": at, "observed_at": at,
+            "clock_synced": true, "complete": true,
+            "capabilities": {"groups": true, "tags": true, "adoption": true},
+            "site": {
+                "id": site_id, "name": "default", "desc": "Home",
+                "networks": nets,
+                "clients": clients,
+                "devices": [], "groups": [], "tags": []
+            }
+        });
+        async move { common::unifi::post_read(c, fake_edge, &read).await }
+    };
+    let net_lan = json!({"id": "lan", "name": "LAN", "purpose": "corporate", "subnets": ["192.0.2.1/24"], "enabled": true});
+    let net_lan2 = json!({"id": "lan2", "name": "LAN2", "purpose": "corporate", "subnets": ["10.10.0.1/24"], "enabled": true});
+    let net_lan3 = json!({"id": "lan3", "name": "LAN3", "purpose": "corporate", "subnets": ["10.11.0.1/24"], "enabled": true});
+    let net_guest = json!({"id": "guest", "name": "Guest", "purpose": "corporate", "subnets": ["10.9.0.1/24"], "enabled": true});
+    let client_on = |net: &str, ip: &str| json!([{"id": "c-b", "mac": MAC_B, "name": "Phone", "network_id": net, "ips": [ip], "active": true}]);
+
+    let (st, v) = post_site(
+        "r-u1",
+        "s1",
+        json!([net_lan, net_lan2, net_guest]),
+        client_on("lan", "192.0.2.30"),
+    )
+    .await;
+    assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
+    common::unifi::bind(
+        c,
+        &s.edge,
+        json!({"object": "lan", "profile": "p1", "additional": false}),
+    )
+    .await;
+    common::unifi::bind(
+        c,
+        &s.edge,
+        json!({"object": "lan2", "profile": "p1", "additional": false}),
+    )
+    .await;
+    common::unifi::bind(
+        c,
+        &s.edge,
+        json!({"object": "guest", "profile": "none", "additional": false}),
+    )
+    .await;
+
+    // 2a. Delete-only branch of retire_deleted_networks (no saved network policy on `lan`).
+    let g_retire_plain = post_grant(&id_of("retire-plain.example"), 600).await;
+    let (st, v) = post_site(
+        "r-u2",
+        "s1",
+        json!([net_lan2, net_guest]),
+        client_on("guest", "10.9.0.30"),
+    )
+    .await;
+    assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
+    let r_plain = grant_row(&g_retire_plain).await;
+    assert_eq!(r_plain["state"], "refused", "{r_plain}");
+    assert_eq!(r_plain["refusal"], "bypass_off", "{r_plain}");
+    assert!(r_plain["alert_id"].as_i64().is_some(), "{r_plain}");
+    let (_, bindings) = get(c, &format!("/unifi/bindings?edge={edge}")).await;
+    assert!(
+        !bindings.as_array().unwrap().iter().any(|b| b["object"] == "lan"),
+        "retired lan binding must be deleted: {bindings}"
+    );
+
+    // 2b. Config-apply branch of retire_deleted_networks (saved network policy on `lan2`).
+    let (st, v) = post_site(
+        "r-u3",
+        "s1",
+        json!([net_lan2, net_guest]),
+        client_on("lan2", "10.10.0.30"),
+    )
+    .await;
+    assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
+    let gen_id = common::unifi::generation(c, fake_edge).await;
+    let (st, v) = common::unifi::send_ui(
+        c,
+        Method::PUT,
+        "/unifi/network-policies",
+        Some(json!({
+            "edge": edge,
+            "generation": gen_id,
+            "policy": {
+                "network": "lan2",
+                "destination": "enforce",
+                "add_entries": true
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let g_retire_pol = post_grant(&id_of("retire-pol.example"), 600).await;
+    let (st, v) = post_site("r-u4", "s1", json!([net_guest]), client_on("guest", "10.9.0.30")).await;
+    assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
+    let r_pol = grant_row(&g_retire_pol).await;
+    assert_eq!(r_pol["state"], "refused", "{r_pol}");
+    assert_eq!(r_pol["refusal"], "bypass_off", "{r_pol}");
+    assert!(r_pol["alert_id"].as_i64().is_some(), "{r_pol}");
+    let (_, np) = get(c, &format!("/unifi/network-policies?edge={edge}")).await;
+    assert!(
+        !np.as_array().unwrap().iter().any(|p| p["network"] == "lan2"),
+        "retired lan2 network policy must be pruned: {np}"
+    );
+
+    // 2c. put_controller changing the controller starts a new generation and refuses pending grants.
+    let (st, v) = post_site(
+        "r-u5",
+        "s1",
+        json!([net_lan, net_guest]),
+        client_on("lan", "192.0.2.30"),
+    )
+    .await;
+    assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
+    common::unifi::bind(
+        c,
+        &s.edge,
+        json!({"object": "lan", "profile": "p1", "additional": false}),
+    )
+    .await;
+    let g_ctrl = post_grant(&id_of("ctrl.example"), 600).await;
+    let (st, v) = common::unifi::send_ui(
+        c,
+        Method::PUT,
+        &format!("/unifi/controllers/{edge}"),
+        Some(json!({"url": "https://192.0.2.2", "api_key_secret": "unifi_test_key"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let r_ctrl = grant_row(&g_ctrl).await;
+    assert_eq!(r_ctrl["state"], "refused", "{r_ctrl}");
+    assert_eq!(r_ctrl["refusal"], "bypass_off", "{r_ctrl}");
+    assert!(r_ctrl["alert_id"].as_i64().is_some(), "{r_ctrl}");
+
+    // 2d. Ingest site_changed branch returns 409 Conflict AND refuses pending grants with alert.
+    let (st, v) = post_site(
+        "r-u6",
+        "s1",
+        json!([net_lan3, net_guest]),
+        client_on("lan3", "10.11.0.30"),
+    )
+    .await;
+    assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
+    common::unifi::bind(
+        c,
+        &s.edge,
+        json!({"object": "lan3", "profile": "p1", "additional": false}),
+    )
+    .await;
+    let g_site = post_grant(&id_of("site.example"), 600).await;
+    let (st, v) = post_site(
+        "r-u7",
+        "s2",
+        json!([net_lan3, net_guest]),
+        client_on("lan3", "10.11.0.30"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "site change must return 409: {v}");
+    let r_site = grant_row(&g_site).await;
+    assert_eq!(r_site["state"], "refused", "{r_site}");
+    assert_eq!(r_site["refusal"], "bypass_off", "{r_site}");
+    assert!(r_site["alert_id"].as_i64().is_some(), "{r_site}");
+}

@@ -877,6 +877,9 @@ pub struct LogDetail {
     pub device_context: Option<crate::unifi::topology::DeviceContext>,
     /// The controller's ID of `device` now; null when none lists it. Filled by the API.
     pub device_id: Option<String>,
+    /// Live temporary-allow eligibility and governing profiles for a blocked query record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporary_allow: Option<crate::edges::grants::TemporaryAllowEligibility>,
 }
 
 /// How the edge chose the record's profile (A-4's `selected`).
@@ -1394,7 +1397,13 @@ pub fn reply_of(r: &Rec, cfg: Option<&super::replay::PublishedConfig>) -> Reply 
 }
 
 /// `GET logs/{id}`.
-pub fn detail(store: &LogStore, core: &Connection, id: &str, now: &str) -> Result<Option<LogDetail>> {
+pub fn detail(
+    store: &LogStore,
+    core: &Connection,
+    id: &str,
+    now: jiff::Timestamp,
+) -> Result<Option<LogDetail>> {
+    let now_s = crate::util::ts(&now);
     let Some((hour, edge, boot, seq)) = record::parse_record_id(id) else {
         return Err(bad("id: a record id from the log search"));
     };
@@ -1517,7 +1526,14 @@ pub fn detail(store: &LogStore, core: &Connection, id: &str, now: &str) -> Resul
     let model = crate::config::store::load_model(core)?;
     let context = context(core, &model, &record, &r.versions_json)?;
     let device_context = if facts.recorded() {
-        Some(crate::unifi::topology::context_at(core, &facts, now)?)
+        Some(crate::unifi::topology::context_at(core, &facts, &now_s)?)
+    } else {
+        None
+    };
+    let temporary_allow = if r.decision == "block" {
+        let raw = crate::unifi::store::load_inputs_from(core)?;
+        let inputs = crate::unifi::inputs_from_raw(raw, now);
+        Some(crate::edges::grants::eligibility_for_record(&model, &inputs, &r))
     } else {
         None
     };
@@ -1540,6 +1556,7 @@ pub fn detail(store: &LogStore, core: &Connection, id: &str, now: &str) -> Resul
         context,
         device_context,
         device_id: None,
+        temporary_allow,
     }))
 }
 

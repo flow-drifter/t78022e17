@@ -12,6 +12,7 @@ export interface Reason {
   cold?: boolean;
   provider?: string;
   allow_id?: string;
+  block_id?: string | null;
   value?: string;
 }
 

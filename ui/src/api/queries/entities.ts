@@ -247,7 +247,10 @@ function refreshConfig(qc: ReturnType<typeof useQueryClient>, kind?: EntityKind)
   }
   if (!kind) void qc.invalidateQueries({ queryKey: qk.edges });
   // What a device gets by the configuration is core's (`configured`, a device's protection, A-4).
-  if (!kind || kind === "profiles") void qc.invalidateQueries({ queryKey: ["devices"] });
+  if (!kind || kind === "profiles") {
+    void qc.invalidateQueries({ queryKey: ["devices"] });
+    void qc.invalidateQueries({ queryKey: ["logs", "item"] });
+  }
   // Saving a preset upstream group creates or updates its owned member upstreams on Core.
   if (kind === "upstream-groups") {
     return Promise.all([own, qc.invalidateQueries({ queryKey: qk.config("upstreams") })]).then(() => undefined);

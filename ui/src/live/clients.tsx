@@ -55,6 +55,7 @@ import { encodeNetworkKey } from "./networks";
 import { LivePermanentRule } from "./permanent-rule";
 import { useLiveSession } from "./provider";
 import { shouldSelectLiveRow } from "./helpers";
+import { describeGrantState } from "./temporary-allow";
 import { ClippedRangeNote, RangeErrorNote } from "./time-range";
 import {
   UnifiProfileAssignmentSection,
@@ -164,8 +165,9 @@ function matchesDeviceAllows(row: CombinedClientRow, allow: TempAllowView): bool
 
 function matchesDeviceGrant(row: CombinedClientRow, grant: AllowGrant): boolean {
   if (grant.edge !== row.edge) return false;
-  if (grant.device) {
-    return Boolean(row.mac && grant.device.toLowerCase() === row.mac);
+  if (grant.device || grant.device_id) {
+    if (row.mac && grant.device?.toLowerCase() === row.mac) return true;
+    return Boolean(row.client && grant.device_id && grant.device_id === row.client.id);
   }
   return row.ips.includes(grant.source_addr);
 }
@@ -413,10 +415,14 @@ function ActiveTempAllowActions({
 function ClientAllowsSection({
   allows,
   grants,
+  asOfMs,
+  edgeOffline,
   go,
 }: {
   allows: TempAllowView[];
   grants: AllowGrant[];
+  asOfMs: number;
+  edgeOffline: boolean;
   go: Go;
 }) {
   const { notify } = useLiveSession();
@@ -424,6 +430,28 @@ function ClientAllowsSection({
   const flagged = useMemo(() => flaggedDomainsOf(openAlerts), [openAlerts]);
   const revokeMutation = useRevokeTempAllow();
   const [revokeError, setRevokeError] = useState("");
+  const activeAllowIds = useMemo(() => new Set(allows.map((a) => a.allow_id)), [allows]);
+
+  const visibleGrants = useMemo(
+    () =>
+      grants.flatMap((g) => {
+        const status = describeGrantState(g, edgeOffline, asOfMs);
+        if (status.kind === "refused" || status.kind === "pending") return [{ grant: g, status }];
+        if ((status.kind === "acknowledged" || status.kind === "revoke_pending") && !activeAllowIds.has(g.id)) {
+          return [{ grant: g, status }];
+        }
+        return [];
+      }),
+    [grants, activeAllowIds, edgeOffline, asOfMs],
+  );
+
+  function requestRevoke(edge: string, allowId: string, pendingGrant = false) {
+    setRevokeError("");
+    void revokeMutation
+      .mutateAsync({ edge, allowId })
+      .then(() => notify(pendingGrant ? "Pending temporary allow revoked" : "Temporary allow revoke requested"))
+      .catch((e: unknown) => setRevokeError(mapWriteError(e).message));
+  }
 
   return (
     <Section title="Temporary access">
@@ -432,7 +460,7 @@ function ClientAllowsSection({
           <p>{revokeError}</p>
         </Note>
       )}
-      {allows.length === 0 && grants.length === 0 && <p>No active temporary allows or recent grants.</p>}
+      {allows.length === 0 && visibleGrants.length === 0 && <p>No active temporary allows or recent grants.</p>}
 
       {allows.map((a) => (
         <div key={a.allow_id} className="live-card">
@@ -455,39 +483,53 @@ function ClientAllowsSection({
           <ActiveTempAllowActions
             allow={a}
             revokePending={revokeMutation.isPending}
-            onRevoke={() => {
-              setRevokeError("");
-              void revokeMutation
-                .mutateAsync({ edge: a.edge, allowId: a.allow_id })
-                .then(() => notify("Temporary allow revoke requested"))
-                .catch((e: unknown) => setRevokeError(mapWriteError(e).message));
-            }}
+            onRevoke={() => requestRevoke(a.edge, a.allow_id)}
           />
         </div>
       ))}
 
-      {grants
-        .filter((g) => g.state === "requested" || g.state === "refused")
-        .map((g) => (
+      {visibleGrants.map(({ grant: g, status }) => {
+        const refused = status.kind === "refused";
+        let title = "Temporary allow pending";
+        if (refused) title = "Temporary allow refused";
+        else if (status.kind === "revoke_pending") title = "Temporary allow revoke pending";
+        else if (status.kind === "acknowledged") title = "Temporary allow acknowledged";
+        return (
           <Note
             key={g.id}
-            severity={g.state === "refused" ? "warning" : undefined}
-            title={g.state === "refused" ? "Temporary allow refused" : "Temporary allow pending"}
+            severity={refused ? "warning" : undefined}
+            title={title}
             action={
               g.alert_id != null ? (
                 <a className="text-link" {...go.link("alerts", String(g.alert_id))}>
                   Open alert <ArrowUpRight size={14} />
                 </a>
-              ) : undefined
+              ) : (
+                <a className="text-link" {...go.link("queries", g.record)}>
+                  View query <ArrowUpRight size={14} />
+                </a>
+              )
             }
           >
             <p>
               <code>{displayText(g.target, flagged)}</code>
-              {g.refusal ? ` · ${escapeControl(g.refusal)}` : ""}
-              {g.state === "requested" ? " · Waiting for gateway confirmation." : ""}
+              {g.subdomains ? " (and subdomains)" : ""} · {status.detail}
             </p>
+            {status.canRevoke && (
+              <div className="live-banner-actions">
+                <button
+                  type="button"
+                  className="action secondary"
+                  disabled={revokeMutation.isPending}
+                  onClick={() => requestRevoke(g.edge, g.id, status.kind === "pending")}
+                >
+                  Revoke
+                </button>
+              </div>
+            )}
           </Note>
-        ))}
+        );
+      })}
     </Section>
   );
 }
@@ -728,6 +770,7 @@ export function LiveClientInspector({
   const edgeOnline = resolvedEdge
     ? edgesQuery.data?.find((e) => e.id === resolvedEdge)?.status?.online
     : undefined;
+  const edgeOffline = edgeOnline === false;
 
   const deviceAllows = useMemo(
     () => (row ? (allowsQuery.data ?? []).filter((a) => matchesDeviceAllows(row, a)) : []),
@@ -789,7 +832,13 @@ export function LiveClientInspector({
         edgeOnline={edgeOnline}
         profiles={profiles}
       />
-      <ClientAllowsSection allows={deviceAllows} grants={deviceGrants} go={go} />
+      <ClientAllowsSection
+        allows={deviceAllows}
+        grants={deviceGrants}
+        asOfMs={Math.max(grantsQuery.dataUpdatedAt, allowsQuery.dataUpdatedAt)}
+        edgeOffline={edgeOffline}
+        go={go}
+      />
       <ClientDnsActivitySection row={row} range={range} onRangeChange={onRangeChange} />
       <ClientRelatedSection row={row} client={client} go={go} />
     </>
