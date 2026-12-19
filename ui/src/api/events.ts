@@ -250,6 +250,8 @@ const EVENT_KEPT: readonly (readonly unknown[])[] = [
   qk.config("feeds"),
   qk.config("feed-providers"),
   qk.edges,
+  ["unifi", "status"],
+  ["unifi", "writes"],
   qk.diagSources,
   ["allow-grants"],
   ["lookup-providers"],
@@ -313,6 +315,7 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       break;
     case "edge_status": {
       inv(qk.edges);
+      inv(["unifi", "status"]);
       inv(["lookup-providers"]);
       inv(["upstreams"]);
       inv(["upstream-groups"]);
@@ -320,7 +323,13 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       const edge = field(ev.data, "edge");
       // The LAN CA view's listeners follow `lanca_served`, which core also sends when a session
       // starts or ends (#160): nothing of the settings is read for an edge's status.
-      if (edge) inv(qk.edgeStatus(edge));
+      if (edge) {
+        inv(qk.edgeStatus(edge));
+        inv(["unifi", "writes", edge]);
+        inv(["unifi", "writes", "all"]);
+      } else {
+        inv(["unifi", "writes"]);
+      }
       break;
     }
     case "temp_allow": {
