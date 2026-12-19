@@ -3727,6 +3727,52 @@ async fn misp_untyped_glob_detects_hostname_only_event_retains_first_seen_and_ha
     assert!(row_after("Failing Event")["feed"].is_null());
 }
 
+#[tokio::test]
+async fn duplicate_archive_probes_preserve_request_order_and_cached_format() {
+    use picket_core::feeds::store::load_provider_file_formats;
+    use picket_provider_sdk::testkit::tar;
+
+    let archive = tar(&[
+        (b"empty.txt", 0, b"# comment only\n"),
+        (b"rules.txt", 0, b"||ad.example^\n||track.example^\n"),
+    ]);
+    let srv = TestServer::start(&["lists.example"], move |_| Reply::ok(archive.clone())).await;
+    let c = core_with(Some(&srv), None).await;
+    let (status, body) = post(
+        &c,
+        "/feed-providers",
+        json!({
+            "id": "parts", "name": "Parts", "module": "http",
+            "config": {"url": "https://lists.example/bundle.tar", "archive": "tar"}
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    let (status, probes) = post(
+        &c,
+        "/feed-providers/parts/files/probe",
+        json!({"files": ["rules.txt", "empty.txt", "rules.txt"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{probes}");
+    assert_eq!(probes.as_array().unwrap().len(), 2, "{probes}");
+    assert_eq!(probes[0]["file"], "rules.txt");
+    assert_eq!(probes[0]["outcome"], "detected");
+    assert_eq!(probes[0]["detected_format"], "adblock");
+    assert_eq!(probes[1]["file"], "empty.txt");
+    assert_eq!(probes[1]["outcome"], "empty");
+
+    let cached = c
+        .state
+        .db
+        .read(|db| Ok::<_, anyhow::Error>(load_provider_file_formats(db, "parts")?))
+        .await
+        .unwrap();
+    assert_eq!(cached["rules.txt"].outcome, "detected");
+    assert_eq!(cached["rules.txt"].detected_format.as_deref(), Some("adblock"));
+}
+
 /// Multi-format HTTP sources (both single-file and tar archive) preserve genuine Plain/Adblock
 /// ambiguity on bare hostnames and handle empty or failed probes safely.
 #[tokio::test(flavor = "multi_thread")]
