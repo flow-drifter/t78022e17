@@ -5,10 +5,10 @@
  */
 export function offlineRecoveryCommand(container: boolean): string {
   return container
-    ? `docker stop picket-core && \\
-docker run --rm -v <data-dir>:/var/lib/picket-core -v /path/to/backup.tar.zst:/backup.tar.zst:ro picket-core:<version> recover --data-dir /var/lib/picket-core --archive /backup.tar.zst && \\
+    ? String.raw`docker stop picket-core && \
+docker run --rm -v <data-dir>:/var/lib/picket-core -v /path/to/backup.tar.zst:/backup.tar.zst:ro picket-core:<version> recover --data-dir /var/lib/picket-core --archive /backup.tar.zst && \
 docker start picket-core`
-    : `sudo systemctl stop picket-core && \\
-sudo -u picket-core picket-core recover --data-dir /var/lib/picket-core --archive /path/to/backup.tar.zst && \\
+    : String.raw`sudo systemctl stop picket-core && \
+sudo -u picket-core picket-core recover --data-dir /var/lib/picket-core --archive /path/to/backup.tar.zst && \
 sudo systemctl start picket-core`;
 }

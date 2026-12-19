@@ -465,39 +465,10 @@ function LanCaGatewaySection({
   );
 }
 
-function LanCaEditor({ view, go }: Readonly<{ view: SettingsView; go: Go }>) {
-  const { identity, notify } = useLiveSession();
-  const rotateLanca = useRotateLanca();
-  const currentZones = view.lanca.zones;
-  const currentFp = view.lanca.fingerprint || identity?.lanca_fingerprint || "";
-  const clockSynced = view.lanca.clock_synced;
-
-  const [zonesText, setZonesText] = useState<string | null>(null);
-  const [editBaseVersion, setEditBaseVersion] = useState<string | null>(null);
-  const [reviewSnapshot, setReviewSnapshot] = useState<ReviewSnapshot | null>(null);
-  const [needsDownload, setNeedsDownload] = useState(false);
-  const [rotatedFrom, setRotatedFrom] = useState<string | null>(null);
-  const [rotatedRoot, setRotatedRoot] = useState<{ fingerprint: string; pem: string } | null>(null);
-  const [verifiedFp, setVerifiedFp] = useState<{ pem: string; fp: string | null } | null>(null);
-  const [error, setError] = useState("");
-  const [staleRoot, setStaleRoot] = useState<StaleRoot | null>(null);
-  const [staleSettings, setStaleSettings] = useState<StaleSettings | null>(null);
-  const [openedLoc] = useState(() => ({
-    protocol: window.location.protocol,
-    hostname: window.location.hostname,
-    port: window.location.port,
-    origin: window.location.origin,
-  }));
-
-  const displayedZones = zonesText ?? currentZones.join(", ");
-  const proposed = normalizeZonesInput(displayedZones);
-  const zonesChanged = !sameZonesList(proposed, currentZones);
-  const zoneIssue = validateZonesDraft(proposed, view);
-  const reviewing = reviewSnapshot !== null;
-  const rootDrifted = reviewSnapshot !== null && reviewSnapshot.from !== currentFp;
-  const availablePem = view.lanca.pem || (rotatedRoot?.fingerprint === currentFp ? rotatedRoot.pem : "");
+function useCheckedRoot(availablePem: string, currentFp: string) {
   const parsedRoot = useMemo(() => (availablePem ? rootCertificate(availablePem) : null), [availablePem]);
   const validRoot = parsedRoot && "der" in parsedRoot ? parsedRoot : null;
+  const [verifiedFp, setVerifiedFp] = useState<{ pem: string; fp: string | null } | null>(null);
 
   useEffect(() => {
     if (!validRoot) return;
@@ -522,8 +493,46 @@ function LanCaEditor({ view, go }: Readonly<{ view: SettingsView; go: Go }>) {
     rootError =
       "The certificate bytes returned by Core do not match the reported SHA-256 fingerprint. Do not install it; verify <data-dir>/lanca/ca.crt directly on Core's host.";
   }
-  const readyRoot = rootChecked && !rootMismatch ? validRoot : null;
-  const displayFp = currentFp || derivedFp || "";
+  return {
+    validRoot,
+    readyRoot: rootChecked && !rootMismatch ? validRoot : null,
+    rootError,
+    subtleUnavailable,
+    displayFp: currentFp || derivedFp || "",
+  };
+}
+
+function LanCaEditor({ view, go }: Readonly<{ view: SettingsView; go: Go }>) {
+  const { identity, notify } = useLiveSession();
+  const rotateLanca = useRotateLanca();
+  const currentZones = view.lanca.zones;
+  const currentFp = view.lanca.fingerprint || identity?.lanca_fingerprint || "";
+  const clockSynced = view.lanca.clock_synced;
+
+  const [zonesText, setZonesText] = useState<string | null>(null);
+  const [editBaseVersion, setEditBaseVersion] = useState<string | null>(null);
+  const [reviewSnapshot, setReviewSnapshot] = useState<ReviewSnapshot | null>(null);
+  const [needsDownload, setNeedsDownload] = useState(false);
+  const [rotatedFrom, setRotatedFrom] = useState<string | null>(null);
+  const [rotatedRoot, setRotatedRoot] = useState<{ fingerprint: string; pem: string } | null>(null);
+  const [error, setError] = useState("");
+  const [staleRoot, setStaleRoot] = useState<StaleRoot | null>(null);
+  const [staleSettings, setStaleSettings] = useState<StaleSettings | null>(null);
+  const [openedLoc] = useState(() => ({
+    protocol: window.location.protocol,
+    hostname: window.location.hostname,
+    port: window.location.port,
+    origin: window.location.origin,
+  }));
+
+  const displayedZones = zonesText ?? currentZones.join(", ");
+  const proposed = normalizeZonesInput(displayedZones);
+  const zonesChanged = !sameZonesList(proposed, currentZones);
+  const zoneIssue = validateZonesDraft(proposed, view);
+  const reviewing = reviewSnapshot !== null;
+  const rootDrifted = reviewSnapshot !== null && reviewSnapshot.from !== currentFp;
+  const availablePem = view.lanca.pem || (rotatedRoot?.fingerprint === currentFp ? rotatedRoot.pem : "");
+  const { validRoot, readyRoot, rootError, subtleUnavailable, displayFp } = useCheckedRoot(availablePem, currentFp);
   const hostImpact = computeZoneHostImpact(view, currentZones, reviewSnapshot?.proposed ?? proposed, openedLoc);
 
   const rootBase = stripTrailingSlashes(
