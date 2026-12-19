@@ -1644,9 +1644,13 @@ pub async fn probe_files(
         true,
     )
     .await?;
+    // Archive members and probe outcomes are consumed once per filename. Keep the
+    // first occurrence for both the module check and the response.
+    let mut seen = BTreeSet::new();
+    let files: Vec<_> = files.iter().filter(|&file| seen.insert(file)).collect();
     let checks: Vec<FileCheck> = files
         .iter()
-        .map(|f| FileCheck {
+        .map(|&f| FileCheck {
             file: f.clone(),
             last: None,
         })
