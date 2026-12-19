@@ -682,6 +682,7 @@ function PageHeading({
   search,
   filters,
   listPage,
+  periodHours,
   range,
   showClock,
   navigate,
@@ -699,6 +700,7 @@ function PageHeading({
   search: string;
   filters?: ListFilters;
   listPage?: number;
+  periodHours?: number;
   range: TimeSpan;
   showClock: boolean;
   navigate: (next: Route, replace?: boolean) => void;
@@ -723,7 +725,7 @@ function PageHeading({
           onChange={(on) => {
             if (on) {
               if (id || listPage) navigate({ page, search, filters }, !id);
-              setWindow({ period: preset(range.hours ?? 24, Date.now()) });
+              setWindow({ period: preset(periodHours ?? 24, Date.now()) });
             }
             setFollow(on);
           }}
@@ -856,7 +858,7 @@ function App() {
   const index = ids.indexOf(id || "");
   const showClock = activityPages.includes(page);
 
-  const { guard, dialog } = useDiscardPrompt();
+  const { guard, clear: clearDiscard, dialog } = useDiscardPrompt();
   const [dependency, createDependency] = useState<Dependency>();
   const pendingRoot = page === "ca" && demo.ca.needsDownload;
   function leavesEditor(next: Route) {
@@ -1001,6 +1003,7 @@ function App() {
         history.go(historyIndex.current - nextIndex);
         return;
       }
+      clearDiscard();
       historyIndex.current = nextIndex;
       if (activityPages.includes(next.page) && !next.create) {
         setFollow(false);
@@ -1034,12 +1037,14 @@ function App() {
   }, [tab]);
   // Read the latest settings when navigating. Refreshing data is not navigation.
   const revealLinkedSetting = useEffectEvent(() => {
-    const field = settingIndex(data).find((s) =>
+    const hit = settingIndex(data).find((s) =>
       s.page === page && fieldPath(s.field) === route.field &&
       (s.targets ? s.targets.some((t) => t.id === id) : s.id === id),
-    )?.field;
+    );
     const root = activeBody() ?? document.querySelector(".system-settings,.admin-page");
-    if (!root || !field || !revealSetting(root, field)) say("This setting is unavailable for the current configuration.");
+    if (!root || !hit || !revealSetting(root, hit.field, hit.focus)) {
+      say("This setting is unavailable for the current configuration.");
+    }
   });
   useEffect(() => {
     if (!route.field || signedOut || route.overrides) return;
@@ -1186,6 +1191,7 @@ function App() {
         search={search}
         filters={route.filters}
         listPage={route.listPage}
+        periodHours={period.hours}
         range={range}
         showClock={showClock}
         navigate={navigate}

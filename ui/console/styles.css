@@ -611,6 +611,19 @@ kbd svg {
 .range-form .pop-title {
   margin: 0;
 }
+.range-field,
+.range-offset-row {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.range-offset {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.range-offset button {
+  justify-content: center;
+}
 .range-form label {
   display: grid;
   gap: 4px;

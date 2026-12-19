@@ -1,7 +1,7 @@
 // Console navigation registry, static link validation, retained time windows, and global setting search index.
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { icons } from "./icons";
 import { pages, preset, session } from "./model";
 import { readQueryWindow, writeQueryWindow } from "./period";
@@ -115,6 +115,7 @@ describe("console routes, links, and icon registry", () => {
 
 describe("retained time windows in URL hash", () => {
   afterEach(() => {
+    vi.useRealTimers();
     window.location.hash = "";
   });
 
@@ -145,6 +146,97 @@ describe("retained time windows in URL hash", () => {
     const readZoom = readQueryWindow();
     expect(readZoom.zoom).toEqual(zoom);
     expect("hours" in readZoom.period ? readZoom.period.hours : undefined).toBe(6);
+  });
+
+  it("restores explicit preset vs custom mode past one minute, including zoomed parents and custom 1-hour spans", () => {
+    vi.useFakeTimers();
+    const t0 = Date.parse("2026-12-19T12:00:00.000Z");
+    vi.setSystemTime(t0);
+
+    // A Last hour link opened 5 minutes later must still restore preset 1h mode.
+    const lastHour = preset(1, t0);
+    const lastHourParams = new URLSearchParams();
+    writeQueryWindow(lastHourParams, lastHour);
+    expect(lastHourParams.get("window")).toBe("1h");
+
+    // A zoomed Last hour link opened 5 minutes later must restore the 1h preset on its parent.
+    const zoomedFromPreset = { from: t0 - 30 * 60_000, to: t0 - 10 * 60_000 };
+    const zoomedPresetParams = new URLSearchParams();
+    writeQueryWindow(zoomedPresetParams, lastHour, zoomedFromPreset);
+    expect(zoomedPresetParams.get("window")).toBe("1h");
+
+    // Advance well past 1 minute.
+    vi.setSystemTime(t0 + 5 * 60_000);
+
+    window.location.hash = "#queries?" + lastHourParams.toString();
+    const restoredLastHour = readQueryWindow();
+    expect(restoredLastHour.zoom).toBeUndefined();
+    expect(restoredLastHour.period).toEqual(lastHour);
+    expect(restoredLastHour.period.hours).toBe(1);
+
+    window.location.hash = "#queries?" + zoomedPresetParams.toString();
+    const restoredZoomedPreset = readQueryWindow();
+    expect(restoredZoomedPreset.zoom).toEqual(zoomedFromPreset);
+    expect(restoredZoomedPreset.period).toEqual(lastHour);
+    expect(restoredZoomedPreset.period.hours).toBe(1);
+
+    // An explicit custom interval of exactly 1 hour (even ending right now) must remain custom.
+    const now = Date.now();
+    const customOneHour = { from: now - 3600_000, to: now };
+    const customOneHourParams = new URLSearchParams();
+    writeQueryWindow(customOneHourParams, customOneHour);
+    expect(customOneHourParams.has("window")).toBe(false);
+    window.location.hash = "#queries?" + customOneHourParams.toString();
+    const restoredCustom = readQueryWindow();
+    expect(restoredCustom.zoom).toBeUndefined();
+    expect(restoredCustom.period).toEqual(customOneHour);
+    expect(restoredCustom.period.hours).toBeUndefined();
+
+    // A zoomed view whose parent is an explicit 1-hour custom range keeps its parent custom too.
+    const zoomInsideCustom = { from: customOneHour.from + 60_000, to: customOneHour.to - 60_000 };
+    const zoomedCustomParams = new URLSearchParams();
+    writeQueryWindow(zoomedCustomParams, customOneHour, zoomInsideCustom);
+    expect(zoomedCustomParams.has("window")).toBe(false);
+    window.location.hash = "#queries?" + zoomedCustomParams.toString();
+    const restoredZoomedCustom = readQueryWindow();
+    expect(restoredZoomedCustom.zoom).toEqual(zoomInsideCustom);
+    expect(restoredZoomedCustom.period).toEqual(customOneHour);
+    expect(restoredZoomedCustom.period.hours).toBeUndefined();
+
+    // Mismatched or invalid preset markers are rejected instead of corrupting custom bounds.
+    const mismatched = new URLSearchParams({
+      from: new Date(now - 2 * 3600_000).toISOString(),
+      to: new Date(now).toISOString(),
+      window: "6h",
+    });
+    window.location.hash = "#queries?" + mismatched.toString();
+    const readMismatched = readQueryWindow();
+    expect(readMismatched.period.hours).toBeUndefined();
+
+    const mismatchedZoom = new URLSearchParams({
+      from: new Date(now - 30 * 60_000).toISOString(),
+      to: new Date(now - 10 * 60_000).toISOString(),
+      parentFrom: new Date(now - 2 * 3600_000).toISOString(),
+      parentTo: new Date(now).toISOString(),
+      window: "1h",
+    });
+    window.location.hash = "#queries?" + mismatchedZoom.toString();
+    const readMismatchedZoom = readQueryWindow();
+    expect(readMismatchedZoom.zoom).toBeDefined();
+    expect(readMismatchedZoom.period.hours).toBeUndefined();
+
+    // Invalid parent bounds must not let a parent's window= marker reclassify the zoom range as a preset.
+    const invalidParent = new URLSearchParams({
+      from: new Date(now - 3600_000).toISOString(),
+      to: new Date(now).toISOString(),
+      parentFrom: "invalid",
+      parentTo: "invalid",
+      window: "1h",
+    });
+    window.location.hash = "#queries?" + invalidParent.toString();
+    const readInvalidParent = readQueryWindow();
+    expect(readInvalidParent.zoom).toBeUndefined();
+    expect(readInvalidParent.period.hours).toBeUndefined();
   });
 
   it("falls back to 24h on invalid, future, sub-minute, or over-72h URL windows", () => {
@@ -187,8 +279,28 @@ describe("global setting search index", () => {
       expect(manualIds.has(target.id), `manual feed ${target.id} should not appear for Change limit`).toBe(false);
     }
 
-    // When independent cross-checks are off, searching its group routes to the toggle switch.
+    // When independent cross-checks are off, keep the group's URL slug stable and target the enable toggle for focus.
     const ccGroup = index.find((h) => h.page === "settings" && h.id === "crosscheck" && h.name === "Independent upstream group");
-    expect(ccGroup?.field).toBe("Cross-check unsigned answers");
+    expect(ccGroup?.field).toBe("Independent upstream group");
+    expect(fieldPath(ccGroup!.field)).toBe("independent-upstream-group");
+    expect(ccGroup?.focus).toBe("Cross-check unsigned answers");
+
+    // Once independent cross-checks are enabled, the URL slug stays identical and the toggle fallback remains available if hidden in a draft.
+    const enabledData = {
+      ...data,
+      settings: {
+        ...data.settings,
+        settings: {
+          ...data.settings.settings,
+          crosscheck: { ...data.settings.settings.crosscheck, enabled: true },
+        },
+      },
+    };
+    const enabledGroup = settingIndex(enabledData).find(
+      (h) => h.page === "settings" && h.id === "crosscheck" && h.name === "Independent upstream group",
+    );
+    expect(enabledGroup?.field).toBe("Independent upstream group");
+    expect(fieldPath(enabledGroup!.field)).toBe("independent-upstream-group");
+    expect(enabledGroup?.focus).toBe("Cross-check unsigned answers");
   });
 });

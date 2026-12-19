@@ -1,21 +1,40 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Check, Copy } from "lucide-react";
 import { escapeControl } from "../src/lib/text";
 
 export function CopyValue({ value, label }: { value: string; label: string }) {
-  const [feedback, setFeedback] = useState<{ message: string }>();
+  const [feedback, setFeedback] = useState<{ value: string; message: string }>();
+  const attempt = useRef(0);
+
+  useLayoutEffect(() => {
+    attempt.current += 1;
+    setFeedback((current) => (current?.value === value ? current : undefined));
+    return () => {
+      attempt.current += 1;
+    };
+  }, [value]);
+
+  const visible = feedback?.value === value ? feedback : undefined;
+
   useEffect(() => {
-    if (!feedback) return;
+    if (!visible) return;
     const timer = window.setTimeout(() => setFeedback(undefined), 4000);
     return () => window.clearTimeout(timer);
-  }, [feedback]);
+  }, [visible]);
 
   async function copy() {
+    const copiedValue = value;
+    const id = ++attempt.current;
     try {
-      await navigator.clipboard.writeText(value);
-      setFeedback({ message: "Copied" });
+      await navigator.clipboard.writeText(copiedValue);
+      if (attempt.current !== id) return;
+      setFeedback({ value: copiedValue, message: "Copied" });
     } catch {
-      setFeedback({ message: "The browser did not allow copying: select the text instead." });
+      if (attempt.current !== id) return;
+      setFeedback({
+        value: copiedValue,
+        message: "The browser did not allow copying: select the text instead.",
+      });
     }
   }
 
@@ -23,9 +42,9 @@ export function CopyValue({ value, label }: { value: string; label: string }) {
     <span>
       <code>{escapeControl(value)}</code>
       <button type="button" aria-label={label} onClick={() => void copy()}>
-        {feedback?.message === "Copied" ? <Check /> : <Copy />}
+        {visible?.message === "Copied" ? <Check /> : <Copy />}
       </button>
-      <output>{feedback?.message}</output>
+      <output>{visible?.message}</output>
     </span>
   );
 }

@@ -66,13 +66,27 @@ try {
   await click("Time range");
   await click("Last hour");
   const start = p.url();
-  assert.match(start, /#overview\?from=.*&to=/);
+  assert.match(start, /#overview\?from=.*&to=.*window=1h/);
   await p.getByRole("link", { name: "Query log" }).click();
   await p.waitForURL(/#queries/);
   await p.goBack();
   await p.getByRole("heading", { name: "Overview", exact: true }).waitFor();
   assert.equal(p.url(), start);
   assert.match(await p.getByRole("button", { name: "Time range" }).innerText(), /Last hour/);
+  // Opening a Last hour link over a minute after its end still restores preset mode and keeps Follow at 1h.
+  const staleEnd = Date.now() - 5 * 60_000;
+  const staleFrom = staleEnd - 3600_000;
+  await open(`queries?from=${encodeURIComponent(new Date(staleFrom).toISOString())}&to=${encodeURIComponent(new Date(staleEnd).toISOString())}&window=1h`);
+  assert.match(await p.getByRole("button", { name: "Time range" }).innerText(), /Last hour/);
+  await field("Follow").click();
+  assert.match(await p.getByRole("button", { name: "Time range" }).innerText(), /Last hour/);
+  assert.match(p.url(), /window=1h/);
+  await field("Follow").click();
+  // An explicit custom 1-hour interval (without window=1h) stays Custom even when ending now.
+  const customEnd = Date.now();
+  const customFrom = customEnd - 3600_000;
+  await open(`queries?from=${encodeURIComponent(new Date(customFrom).toISOString())}&to=${encodeURIComponent(new Date(customEnd).toISOString())}`);
+  assert.match(await p.getByRole("button", { name: "Time range" }).innerText(), /Custom/);
   console.log("Activity period restored");
 
   await open("upstreams/quad9-dot/settings");
@@ -182,6 +196,77 @@ try {
   assert.doesNotMatch(scope, /Not covered/);
   await click("Cancel");
   console.log("Exception within the blocking bundle passed");
+
+  // Discard dialog + browser Back: cancelling preserves the pending dialog, accepting clears it so it cannot navigate elsewhere.
+  await open("profiles");
+  await p.locator("tbody a", { hasText: "Kids" }).first().click();
+  await p.waitForURL(/#profiles\/kids/);
+  await p.getByRole("tab", { name: "Settings" }).click();
+  await field("DNS name").fill("kids-dirty");
+  await p.locator('.navlink[href="#alerts"]').click();
+  await p.getByText("Discard unsaved changes?").waitFor();
+  const cancelBack = p.waitForEvent("dialog").then((d) => d.dismiss());
+  await p.goBack();
+  await cancelBack;
+  await p.getByText("Discard unsaved changes?").waitFor();
+  assert.equal(await field("DNS name").inputValue(), "kids-dirty");
+  const acceptBack = p.waitForEvent("dialog").then((d) => d.accept());
+  await p.goBack();
+  await acceptBack;
+  await p.waitForURL(/#profiles$/);
+  await p.getByText("Discard unsaved changes?").waitFor({ state: "hidden" });
+  assert.equal(await panel.count(), 0);
+  // Cancelling Back keeps the pending discard dialog's callback executable when Discard changes is clicked.
+  await p.locator("tbody a", { hasText: "Kids" }).first().click();
+  await p.waitForURL(/#profiles\/kids/);
+  await p.getByRole("tab", { name: "Settings" }).click();
+  await field("DNS name").fill("kids-dirty-2");
+  await p.locator('.navlink[href="#alerts"]').click();
+  await p.getByText("Discard unsaved changes?").waitFor();
+  const cancelBackAgain = p.waitForEvent("dialog").then((d) => d.dismiss());
+  await p.goBack();
+  await cancelBackAgain;
+  await p.getByText("Discard unsaved changes?").waitFor();
+  await click("Discard changes");
+  await p.waitForURL(/#alerts$/);
+  console.log("Discard dialog browser Back cancel and accept passed");
+
+  // Clipboard feedback stays bound to the copied URL across profile renames and late clipboard completion.
+  await open("profiles/kids/settings");
+  await expand("Encrypted DNS");
+  await p.evaluate(() => {
+    window.__clipboardResolve = null;
+    window.__clipboardMode = "immediate";
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: () =>
+          window.__clipboardMode === "deferred"
+            ? new Promise((resolve) => {
+                window.__clipboardResolve = resolve;
+              })
+            : Promise.resolve(),
+      },
+    });
+  });
+  const dohRow = panel.locator(".subscription").filter({ hasText: "DoH URL" });
+  await dohRow.getByRole("button", { name: "Copy DoH URL" }).click();
+  assert.equal(await dohRow.getByRole("status").innerText(), "Copied");
+  await field("DNS name").fill("teens");
+  await apply();
+  await dohRow.locator("code", { hasText: /\/dns-query\/teens$/ }).waitFor();
+  assert.equal(await dohRow.getByRole("status").innerText(), "");
+  await p.evaluate(() => {
+    window.__clipboardMode = "deferred";
+  });
+  await dohRow.getByRole("button", { name: "Copy DoH URL" }).click();
+  await field("DNS name").fill("kids");
+  await apply();
+  await dohRow.locator("code", { hasText: /\/dns-query\/kids$/ }).waitFor();
+  await p.evaluate(() => window.__clipboardResolve?.());
+  await p.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+  assert.equal(await dohRow.getByRole("status").innerText(), "");
+  console.log("Profile rename clipboard feedback isolation passed");
 
   await open("admin");
   await field("Encrypted DNS hostname").fill("");

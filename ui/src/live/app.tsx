@@ -1055,6 +1055,7 @@ const PRESET_REFRESH_MS = 30_000;
 function useLiveRouter(
   active: boolean,
   guard: (fn: () => void) => void,
+  onClearDiscard: () => void,
   onClearManageMode: () => void,
   onCloseMenus: () => void,
 ) {
@@ -1168,6 +1169,7 @@ function useLiveRouter(
   useEffect(() => {
     const onPop = (event: PopStateEvent) =>
       handleLivePopState(event, page, id, (next) => {
+        onClearDiscard();
         onClearManageMode();
         if (next.range) setActiveRange(next.range);
         setRoute(next);
@@ -1181,7 +1183,7 @@ function useLiveRouter(
       window.removeEventListener("popstate", onPop);
       window.removeEventListener("beforeunload", onBeforeUnload);
     };
-  }, [page, id, onClearManageMode]);
+  }, [page, id, onClearDiscard, onClearManageMode]);
 
   return { route, range, setRange, go, setTab, dismissInspector, rowLink, selectRow, updateRoute };
 }
@@ -1225,12 +1227,13 @@ function LiveAuthenticatedShell({
   const [manageMode, setManageMode] = useState<"labels" | "icons" | "hidden">();
   const [dismissedHttpWarning, setDismissedHttpWarning] = useState(false);
   const panel = useRef<HTMLElement>(null);
-  const { guard, dialog } = useDiscardPrompt();
+  const { guard, clear: clearDiscard, dialog } = useDiscardPrompt();
   const clearManageMode = useCallback(() => setManageMode(undefined), []);
 
   const { route, range, setRange, go, setTab, dismissInspector, rowLink, selectRow, updateRoute } = useLiveRouter(
     active,
     guard,
+    clearDiscard,
     clearManageMode,
     () => {
       setFinder(false);

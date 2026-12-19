@@ -1,12 +1,14 @@
 // Live Core integration checks covering shell state, non-session refusals, dataset headers,
 // password-change policy in Administration, in-flight Load more guards, and error isolation.
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
 import { makeQueryClient } from "@/lib/query-client";
 import { alertFrame } from "@/test/events";
 import { mockApi, reply, type Call } from "@/test/mock-api";
 import { openSocket, reconnect, socket, sockets } from "@/test/sockets";
 import { LiveApp } from "./app";
+import { LiveTimePicker } from "./time-range";
 
 function renderLive(path: string) {
   window.history.replaceState(null, "", path);
@@ -496,6 +498,91 @@ describe("live in-flight Load more guard and API error isolation", () => {
       for (const marker of demoMarkers) {
         expect(bodyText, `${routePath} leaked demo marker ${marker}`).not.toContain(marker);
       }
+    }
+  });
+
+  it("clears a pending discard dialog in LiveApp when browser Back is accepted and preserves it when cancelled", async () => {
+    mockApi([
+      { method: "GET", path: "/settings", body: makeSettings() },
+      { method: "GET", path: "/alerts", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/alert-kinds", body: { kinds: [] } },
+      { method: "GET", path: "/edges", body: [] },
+    ]);
+    renderLive("/admin");
+    expect(await screen.findByRole("heading", { name: "Administration", level: 1 })).toBeInTheDocument();
+
+    // Dirty the Administration password form so leaving triggers the discard guard.
+    fireEvent.change(await screen.findByLabelText("Current password"), { target: { value: "old-pass" } });
+    fireEvent.change(screen.getByLabelText("New password"), { target: { value: "new-pass-12345" } });
+
+    // Open the discard dialog by trying to navigate to Alerts.
+    fireEvent.click(screen.getByRole("link", { name: /^Alerts/ }));
+    expect(screen.getByText("Discard unsaved changes?")).toBeInTheDocument();
+
+    // Cancelling browser Back keeps the editor and pending discard dialog open.
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
+    const goSpy = vi.spyOn(window.history, "go").mockImplementation(() => {});
+    act(() => {
+      window.history.replaceState({ picketIndex: 1 }, "", "/alerts");
+      window.dispatchEvent(new PopStateEvent("popstate", { state: { picketIndex: 1 } }));
+    });
+    expect(confirmSpy).toHaveBeenCalledWith("Discard unsaved changes?");
+    expect(goSpy).toHaveBeenCalledWith(-1);
+    expect(screen.getByText("Discard unsaved changes?")).toBeInTheDocument();
+
+    // Accepting browser Back traverses to /alerts and clears the stale discard dialog.
+    confirmSpy.mockReturnValue(true);
+    act(() => {
+      window.history.replaceState({ picketIndex: 1 }, "", "/alerts");
+      window.dispatchEvent(new PopStateEvent("popstate", { state: { picketIndex: 1 } }));
+    });
+    expect(screen.queryByText("Discard unsaved changes?")).not.toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Alerts", level: 1 })).toBeInTheDocument();
+    confirmSpy.mockRestore();
+    goSpy.mockRestore();
+  });
+
+  it("preserves untouched To instants across New York autumn DST in LiveTimePicker and shows ambiguous offsets", () => {
+    const previousTz = process.env.TZ;
+    process.env.TZ = "America/New_York";
+    vi.useFakeTimers();
+    try {
+      const now = Date.parse("2026-11-01T07:00:00.000Z");
+      vi.setSystemTime(now);
+      const originalFrom = Date.parse("2026-11-01T04:00:00.123Z");
+      const originalTo = Date.parse("2026-11-01T06:30:00.456Z");
+      const onChange = vi.fn();
+      const qc = makeQueryClient();
+      qc.setQueryData(["coverage"], {
+        metrics: { retention_s: 72 * 3600, retained_from: null },
+        query_logs: { retention_s: 72 * 3600, retained_from: null },
+      });
+
+      render(
+        <QueryClientProvider client={qc}>
+          <LiveTimePicker range={{ from: originalFrom, to: originalTo }} onChange={onChange} />
+        </QueryClientProvider>,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Time range" }));
+      fireEvent.click(screen.getByRole("button", { name: "Custom" }));
+
+      const toOffsets = screen.getByRole("group", { name: "To offset" });
+      expect(within(toOffsets).getByRole("button", { name: "UTC-05:00" })).toHaveAttribute("aria-pressed", "true");
+
+      fireEvent.change(screen.getByLabelText("From"), { target: { value: "2026-11-01T01:30:00" } });
+      const fromOffsets = screen.getByRole("group", { name: "From offset" });
+      expect(within(fromOffsets).getByRole("button", { name: "UTC-04:00" })).toHaveAttribute("aria-pressed", "true");
+
+      fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+      expect(onChange).toHaveBeenCalledWith({
+        from: Date.parse("2026-11-01T05:30:00.000Z"),
+        to: originalTo,
+      });
+    } finally {
+      vi.useRealTimers();
+      if (previousTz === undefined) delete process.env.TZ;
+      else process.env.TZ = previousTz;
     }
   });
 });
