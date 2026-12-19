@@ -4,7 +4,18 @@ See [remaining demo gaps](DEMO-GAPS.md) for the current split between agreed sim
 
 ## How to read this review
 
-All page links below open the **old demo** at `http://localhost:5173`. To restart the old demo, run `npm run demo` from `ui` with dependencies installed. The new console uses the [standalone build](README.md). Its locations below use the visible menu labels. Both demos use sample data. Query and evidence IDs change with the seed, so those links open a stable parent with instructions for selecting a record.
+The localhost links open the **old demo** at `http://localhost:5173`. From the repository root, run these commands in a shell with the project's Node version. The archive has its own dependencies and leaves your current checkout unchanged.
+
+```sh
+mkdir -p target/tmp
+old_demo=$(mktemp -d "$PWD/target/tmp/old-demo.XXXXXXXX")
+git archive f424d40e7a5b64a1f6dd5e543a50191993baf92b ui | tar -x -C "$old_demo"
+cd "$old_demo/ui"
+npm ci
+npm run demo -- --port 5173 --strictPort
+```
+
+Keep port 5173 free for this server. To compare the **redesigned console**, use the [standalone build](README.md) from the current checkout in a separate shell. Its locations below use the visible menu labels. Both demos use sample data. Query and evidence IDs change with the seed, so those links open a stable parent with instructions for selecting a record.
 
 I checked all 26 sidebar destinations, all 53 route patterns including creation and detail pages, nested tabs and settings steps, search parameters that open panels, and the menu and dialog components. The old demo uses the repository version at `f424d40e`. The new build includes global safety settings and the account version. This is a comparison of visible workflows. A working demo form does not establish that the live API supports the same operation.
 
@@ -128,7 +139,7 @@ These are easy to miss when comparing screenshots. Items marked **source** were 
 
 ## 4. Verification and scope
 
-- **Route inventory.** Checked the [route registry](../src/routes/index.ts), [address rewriting](../src/lib/addresses.ts), [list tabs](../src/features/lists/search.ts), [gateway tabs](../src/features/edges/search.ts) and [settings tabs](../src/features/settings/tabs.ts). The browser pass covered 154 distinct old addresses including aliases, redirects, filters and record selections. I also opened all 118 distinct old demo links in this report directly. All 20 top-level new destinations were also opened.
-- **Nested surfaces.** Checked the [old shell](../src/components/layout/app-shell.tsx), shared [drafts](../src/components/patterns/drafts.tsx), [overrides](../src/components/patterns/overrides.tsx), [impact confirmations](../src/components/patterns/impact.tsx), [rollout feedback](../src/features/rollout/rollout.tsx) and feature-specific menus, pickers, sheets and tests. Compared with the [new shell](app.tsx), [tables](collections.tsx), [actions](actions.tsx) and [management fields](catalog.ts).
+- **Route inventory.** Checked the [route registry](https://github.com/flow-drifter/t78022e17/blob/f424d40e7a5b64a1f6dd5e543a50191993baf92b/ui/src/routes/index.ts), [address rewriting](https://github.com/flow-drifter/t78022e17/blob/f424d40e7a5b64a1f6dd5e543a50191993baf92b/ui/src/lib/addresses.ts), [list tabs](https://github.com/flow-drifter/t78022e17/blob/f424d40e7a5b64a1f6dd5e543a50191993baf92b/ui/src/features/lists/search.ts), [gateway tabs](https://github.com/flow-drifter/t78022e17/blob/f424d40e7a5b64a1f6dd5e543a50191993baf92b/ui/src/features/edges/search.ts) and [settings tabs](https://github.com/flow-drifter/t78022e17/blob/f424d40e7a5b64a1f6dd5e543a50191993baf92b/ui/src/features/settings/tabs.ts). The browser pass covered 154 distinct old addresses including aliases, redirects, filters and record selections. I also opened all 118 distinct old demo links in this report directly. All 20 top-level new destinations were also opened.
+- **Nested surfaces.** Checked the [old shell](https://github.com/flow-drifter/t78022e17/blob/f424d40e7a5b64a1f6dd5e543a50191993baf92b/ui/src/components/layout/app-shell.tsx), shared [drafts](https://github.com/flow-drifter/t78022e17/blob/f424d40e7a5b64a1f6dd5e543a50191993baf92b/ui/src/components/patterns/drafts.tsx), [overrides](https://github.com/flow-drifter/t78022e17/blob/f424d40e7a5b64a1f6dd5e543a50191993baf92b/ui/src/components/patterns/overrides.tsx), [impact confirmations](https://github.com/flow-drifter/t78022e17/blob/f424d40e7a5b64a1f6dd5e543a50191993baf92b/ui/src/components/patterns/impact.tsx), [rollout feedback](https://github.com/flow-drifter/t78022e17/blob/f424d40e7a5b64a1f6dd5e543a50191993baf92b/ui/src/features/rollout/rollout.tsx) and feature-specific menus, pickers, sheets and tests. Compared with the [new shell](app.tsx), [tables](collections.tsx), [actions](actions.tsx) and [management fields](catalog.ts).
 - **Tests.** The existing UI suite passed 1,994 tests in 175 files. The standalone console passed type checking, lint, build and both [interaction](verify.mjs) and [management](verify-management.mjs) suites in Chromium and Firefox. These suites exercise the twelve editable resource types, assignment flows, navigation and sample alerts. They do not test a live controller or real DNS enforcement.
 - **Limits.** The browser review used seeded records. I did not execute a real update, downgrade, certificate rotation, backup recovery, controller replacement or credential change. Some selectable states only appear under failures, concurrent edits or a pending rollout. Those findings come from the source and test scenarios. Recommendations here are for demo review, with no implied change to production retention, alerting or policy.
