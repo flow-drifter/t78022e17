@@ -402,10 +402,6 @@ function resolveRenameBaseline(
   return savedName;
 }
 
-function toggleAllowedProfile(current: readonly string[], pid: string, checked: boolean): string[] {
-  return checked ? [...current, pid] : current.filter((x) => x !== pid);
-}
-
 function assertWriteReady(guard: WriteGuard, inFlight: boolean, inFlightMessage: string): void {
   if (guard.blocked && guard.reason) {
     throw new Error(guard.reason);
@@ -535,13 +531,13 @@ function ProfileAllowedCheckboxes({
   selectedProfile,
   selectedAllowed,
   canEdit,
-  onToggle,
+  onChange,
 }: Readonly<{
   profiles: readonly ProfileDef[];
   selectedProfile: string;
   selectedAllowed: readonly string[];
   canEdit: boolean;
-  onToggle: (pid: string, checked: boolean) => void;
+  onChange: (nextAllowed: string[]) => void;
 }>) {
   const candidates = profiles.filter((p) => p.id && p.id !== NONE_PROFILE && p.id !== selectedProfile);
   return (
@@ -555,7 +551,13 @@ function ProfileAllowedCheckboxes({
               type="checkbox"
               checked={selectedAllowed.includes(pid)}
               disabled={!canEdit}
-              onChange={(e) => onToggle(pid, e.target.checked)}
+              onChange={(e) =>
+                onChange(
+                  e.target.checked
+                    ? [...selectedAllowed, pid]
+                    : selectedAllowed.filter((x) => x !== pid),
+                )
+              }
             />
             <span>
               {escapeControl(p.name || pid)} (<code>Picket:Allow:{escapeControl(pid)}</code>)
@@ -754,11 +756,11 @@ export function UnifiProfileAssignmentSection({
     });
   }
 
-  function handleAllowedToggle(pid: string, checked: boolean) {
+  function handleAllowedChange(nextAllowed: string[]) {
     setInventoryNotice("");
     setDraft({
       profile: selectedProfile,
-      allowed: toggleAllowedProfile(selectedAllowed, pid, checked),
+      allowed: nextAllowed,
     });
   }
 
@@ -810,7 +812,7 @@ export function UnifiProfileAssignmentSection({
             selectedProfile={selectedProfile}
             selectedAllowed={selectedAllowed}
             canEdit={canEdit}
-            onToggle={handleAllowedToggle}
+            onChange={handleAllowedChange}
           />
         </fieldset>
       </InlineEdit>
