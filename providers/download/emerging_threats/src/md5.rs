@@ -132,7 +132,7 @@ impl Md5 {
 
 /// Computes the lowercase hex MD5 digest of `data`.
 pub fn hex_digest(data: &[u8]) -> String {
-    let mut h = Md5::new();
+    let mut h = Md5::new(); // NOSONAR: Emerging Threats Open publishes MD5 sidecars for transfer integrity over HTTPS
     h.update(data);
     h.finalize_hex()
 }

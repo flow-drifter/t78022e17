@@ -197,6 +197,12 @@ async fn version_polling_md5_verification_and_incremental_updates() {
         ]
     );
     assert_eq!(srv.seen().len(), 3);
+    assert!(
+        srv.seen()
+            .iter()
+            .all(|req| req.header("user-agent") == Some(picket_provider_sdk::USER_AGENT)),
+        "ET Open requests should send Picket's default Chrome User-Agent"
+    );
     for (f, (_, res)) in feeds.iter_mut().zip(&first.files) {
         let out = res.as_ref().unwrap();
         match out {
@@ -604,4 +610,30 @@ async fn honours_retry_after_on_429_and_503_and_refuses_html_responses() {
         assert!(err.to_string().contains("text/html"), "{m}: {err}");
         assert_eq!(dir.files(), 0, "{m}");
     }
+}
+
+#[tokio::test]
+async fn provider_state_hashes_mirror_url_instead_of_storing_plaintext() {
+    let (arch, digest) = archive_with(&[(
+        b"rules/botcc.rules",
+        b"alert ip any any -> 198.51.100.1 any (sid:1;)\n",
+    )]);
+    let srv = TestServer::start(&["mirror.example"], move |req| match req.path.as_str() {
+        "/secret-mirror-token/open/suricata-8.0.7/version.txt" => Reply::ok("11360\n"),
+        "/secret-mirror-token/open/suricata-8.0.7/emerging.rules.tar.gz" => Reply::ok(arch.clone()),
+        "/secret-mirror-token/open/suricata-8.0.7/emerging.rules.tar.gz.md5" => {
+            Reply::ok(format!("{digest}\n"))
+        }
+        _ => Reply::status(404),
+    })
+    .await;
+
+    let now = Timestamp::now();
+    let dir = Staging::new();
+    let c = ctx(srv.client(), dir.path(), now, None);
+    let cfg = json!({"base_url": "https://mirror.example/secret-mirror-token"});
+    let res = Module.check(&c, &cfg, None, &[], &[]).await.unwrap();
+    let serialized = res.state.to_string();
+    assert!(!serialized.contains("secret-mirror-token"), "{serialized}");
+    assert!(!serialized.contains("mirror.example"), "{serialized}");
 }

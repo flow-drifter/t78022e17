@@ -117,6 +117,31 @@ describe("a provider's glob", () => {
     expect(selected("?prefix=docs/sources/")).toEqual({ "docs/sources/overview.md": false });
     expect(selected("?prefix=adblock/")).toMatchObject({ "adblock/legacy-2023.txt": false, "adblock/native.apple.txt": true });
   });
+
+  it("seeds every bundled download provider module including Emerging Threats Open", () => {
+    const { request } = demo();
+    const modules = request<{ id: string }[]>("GET", "/download-modules").body.map((m) => m.id).sort();
+    const providers = request<{ items: { id: string; module: string }[] }>("GET", "/feed-providers").body.items;
+    expect([...new Set(providers.map((p) => p.module))].sort()).toEqual(modules);
+
+    const resolved = request<{ effective: { config: { suricata_version: string } }; preset_problem?: string }>(
+      "GET",
+      "/feed-providers/emerging-threats/resolved",
+    );
+    expect(resolved.status).toBe(200);
+    expect(resolved.body.preset_problem).toBeUndefined();
+    expect(resolved.body.effective.config.suricata_version).toBe("8.0.7");
+
+    type Listing = { items: { file: string; selected: boolean }[] };
+    const etFiles = Object.fromEntries(
+      request<Listing>("GET", "/feed-providers/emerging-threats/listing?prefix=rules/").body.items.map((i) => [i.file, i.selected]),
+    );
+    expect(etFiles).toMatchObject({
+      "rules/emerging-malware.rules": true,
+      "rules/compromised-ips.txt": true,
+      "rules/emerging-info.rules": false,
+    });
+  });
 });
 
 describe("a batch of rules appended to a manual list", () => {
