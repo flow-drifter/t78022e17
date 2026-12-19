@@ -244,9 +244,8 @@ export function summarizeBackgroundQueues(
   const heavyWaiting = heavyRow ? heavyRow.ready + heavyRow.delayed : (jobs?.heavy_depth ?? 0);
   const heavyRunning = heavyRow ? heavyRow.inFlight > 0 : Boolean(jobs?.heavy_running);
   const lightActive = lightRow ? lightWaiting + lightInFlight : (jobs?.light_depth ?? 0);
-  const heavyActive = heavyRow
-    ? heavyWaiting + heavyRow.inFlight
-    : heavyWaiting + (heavyRunning ? 1 : 0);
+  const heavyInFlight = heavyRow ? heavyRow.inFlight : Number(heavyRunning);
+  const heavyActive = heavyWaiting + heavyInFlight;
 
   const droppedByReason = [...dropTotals.entries()]
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))

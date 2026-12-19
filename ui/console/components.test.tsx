@@ -941,11 +941,11 @@ describe("chart ranges, status windows, and queue labels", () => {
     const customRange: TimeSpan = { from: beforeBoundary - 2 * 3600_000, to: beforeBoundary };
     const countBeforeCustom = observedRanges.length;
     rerender(<SystemStatus demo={demo} data={data} range={customRange} onRangeChange={() => {}} />);
-    expect(observedRanges.length).toBe(countBeforeCustom + 1);
+    expect(observedRanges).toHaveLength(countBeforeCustom + 1);
     act(() => {
       vi.advanceTimersByTime(15 * 60_000);
     });
-    expect(observedRanges.length).toBe(countBeforeCustom + 1);
+    expect(observedRanges).toHaveLength(countBeforeCustom + 1);
 
     // A genuine delivery gap before the request cutoff still surfaces "Stale data".
     const b0 = Date.parse("2026-12-19T08:30:00Z");

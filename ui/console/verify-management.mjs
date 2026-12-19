@@ -1106,8 +1106,8 @@ try {
     assert.equal(await at(".system-status details[open]").count(), 1);
     if (label === "Background jobs") {
       await detail.locator(".bars").press("Home");
-      assert.match(await detail.locator(".chart-tip").innerText(), /Queue depth\s+\d+/);
-      assert.match(await detail.innerText(), /Peak · \d+ active\/waiting/);
+      assert.match(await detail.locator(".chart-tip").innerText(), /Active jobs\s+\d+/);
+      assert.match(await detail.innerText(), /Peak · \d+ active/);
     }
     if (label === "Cabin") {
       await detail.locator(".bars").press("Home");
