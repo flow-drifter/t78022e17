@@ -60,6 +60,7 @@ import { relativeTime, timestamp } from "../../console/time";
 import { LiveAlertEvidence } from "./alert-evidence";
 import { shouldSelectLiveRow } from "./helpers";
 import { useLiveSession } from "./provider";
+import { UnifiLeftBehindMemberships } from "./unifi-writes";
 import { mapWriteError } from "./write-feedback";
 
 const FALLBACK_EVIDENCE_KINDS = new Set([
@@ -1286,6 +1287,13 @@ function AlertKindBody({
       return <LookupProviderDownSection alert={a} edges={edges} kindInfo={kindInfo} go={go} />;
     case "edge_fw_ack_late":
       return <FwAckLateSection alert={a} edges={edges} go={go} />;
+    case "unifi_member_without_client":
+      return (
+        <>
+          <UnifiLeftBehindMemberships key={a.id} alert={a} edges={edges} />
+          <GenericAlertSummary alert={a} edges={edges} kindInfo={kindInfo} go={go} omitSteps />
+        </>
+      );
     default:
       if (SECURITY_TRAFFIC_KINDS.has(a.kind) || a.type === "security") {
         return (

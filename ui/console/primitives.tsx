@@ -188,6 +188,7 @@ export function Choice({
   unavailable,
   inherited,
   edited,
+  disabled = false,
 }: {
   value: string;
   options: readonly ChoiceOption[];
@@ -198,6 +199,7 @@ export function Choice({
   create?: Omit<Dependency, "select" | "trigger"> & { open: (request: Dependency) => void };
   inherited?: ReactNode;
   edited?: boolean;
+  disabled?: boolean;
 }) {
   const trigger = useRef<HTMLButtonElement>(null);
   const clearError = useContext(ClearErrorContext);
@@ -208,6 +210,7 @@ export function Choice({
   return (
     <Select.Root
       modal={false}
+      disabled={disabled}
       value={inherited !== undefined && selected === undefined ? null : value}
       onValueChange={(v) => {
         clearError?.();
