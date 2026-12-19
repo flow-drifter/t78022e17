@@ -725,7 +725,9 @@ fn unheld_rows(c: &rusqlite::Connection, held: &str) -> rusqlite::Result<bool> {
     .query_row([held], |r| r.get(0))
 }
 
-/// One dispatch pass; returns how long to wait before the next.
+type Due = (String, String, i64);
+
+/// One dispatch pass, returning how long to wait before the next.
 async fn dispatch(state: &SharedState) -> anyhow::Result<Duration> {
     // No call before the wall clock is synchronised (module docs, README §2 Clocks).
     if state.shutdown.is_cancelled() || !state.clock.synced() {
@@ -772,7 +774,6 @@ async fn dispatch(state: &SharedState) -> anyhow::Result<Duration> {
     }
     let held_json = serde_json::to_string(&held).unwrap_or_else(|_| "[]".into());
     let any_held = !held.is_empty();
-    type Due = (String, String, i64);
     let (due, next): (Vec<Due>, Option<String>) = state
         .db
         .read(move |c| {
@@ -800,7 +801,6 @@ async fn dispatch(state: &SharedState) -> anyhow::Result<Duration> {
             Ok::<_, anyhow::Error>((due, next))
         })
         .await?;
-    let mut busy = false;
     let mut due = due.into_iter().peekable();
     while let Some((provider, first, class)) = due.next() {
         if state.shutdown.is_cancelled() {
@@ -809,65 +809,18 @@ async fn dispatch(state: &SharedState) -> anyhow::Result<Duration> {
         if state.lookups.queue_refusal(&provider).is_some() {
             continue;
         }
-        let max = batches.get(&provider).map_or(1, |&(size, left)| size.min(left));
-        if max == 0 {
+        let batch = batches.get_mut(&provider);
+        if matches!(batch, Some((_, 0))) {
             continue;
         }
-        let mut claims = Vec::new();
-        let mut rows = Vec::new();
-        let mut next = Some(first);
-        while let Some(name) = next {
-            let key = (provider.clone(), name.clone());
-            match q.claims.claim(key, MAX_DISPATCHED) {
-                Ok(claim) => {
-                    if let Some(snapshot) = snapshot(state, &provider, &name).await? {
-                        claims.push(claim);
-                        rows.push((name, snapshot));
-                    }
-                }
-                Err(Refused::Busy) => {}
-                Err(Refused::Full) => {
-                    busy = true;
-                    break;
-                }
-            }
-            if max == 1 || rows.len() == max {
-                break;
-            }
-            // Only adjacent rows in dispatch order may share a request.
-            next = due
-                .next_if(|(p, _, priority)| p == &provider && *priority == class)
-                .map(|(_, name, _)| name);
+        // Only adjacent rows in dispatch order may share a request.
+        let names = std::iter::once(first).chain(std::iter::from_fn(|| {
+            due.next_if(|(p, _, priority)| p == &provider && *priority == class)
+                .map(|(_, name, _)| name)
+        }));
+        if !dispatch_group(state, &provider, names, batch).await? {
+            return Ok(Duration::from_secs(1));
         }
-        if !rows.is_empty() {
-            if let Some((_, left)) = batches.get_mut(&provider) {
-                *left -= rows.len();
-            }
-            let st = state.clone();
-            let lane = lane_key_of(&provider);
-            let spawned = state
-                .scheduler
-                .light
-                .spawn_slotted(&[&lane], move |slot| async move {
-                    for claim in &mut claims {
-                        claim.start();
-                    }
-                    if st.clock.synced()
-                        && st.lookups.queue_refusal(&provider).is_none()
-                        && let Err(e) = process_group(&st, &provider, rows, Some(&slot)).await
-                    {
-                        tracing::warn!(%provider, error = %format!("{e:#}"), "a lookup queue item failed");
-                    }
-                    drop(claims);
-                });
-            busy |= spawned.is_none();
-        }
-        if busy {
-            break;
-        }
-    }
-    if busy {
-        return Ok(Duration::from_secs(1));
     }
     let wait = next
         .as_deref()
@@ -877,6 +830,63 @@ async fn dispatch(state: &SharedState) -> anyhow::Result<Duration> {
     Ok(wait
         .min(next_gate)
         .clamp(Duration::from_millis(20), Duration::from_secs(5)))
+}
+
+/// Return false when the claim limit or the light lane is full.
+async fn dispatch_group(
+    state: &SharedState,
+    provider: &str,
+    names: impl Iterator<Item = String>,
+    batch: Option<&mut (usize, usize)>,
+) -> anyhow::Result<bool> {
+    let max = batch.as_deref().map_or(1, |&(size, left)| size.min(left));
+    let mut busy = false;
+    let mut claims = Vec::new();
+    let mut rows = Vec::new();
+    for name in names {
+        let key = (provider.to_owned(), name.clone());
+        match state.lookups.queue.claims.claim(key, MAX_DISPATCHED) {
+            Ok(claim) => {
+                if let Some(snapshot) = snapshot(state, provider, &name).await? {
+                    claims.push(claim);
+                    rows.push((name, snapshot));
+                }
+            }
+            Err(Refused::Busy) => {}
+            Err(Refused::Full) => {
+                busy = true;
+                break;
+            }
+        }
+        if max == 1 || rows.len() == max {
+            break;
+        }
+    }
+    if !rows.is_empty() {
+        if let Some((_, left)) = batch {
+            *left -= rows.len();
+        }
+        let st = state.clone();
+        let lane = lane_key_of(provider);
+        let provider = provider.to_owned();
+        let spawned = state
+            .scheduler
+            .light
+            .spawn_slotted(&[&lane], move |slot| async move {
+                for claim in &mut claims {
+                    claim.start();
+                }
+                if st.clock.synced()
+                    && st.lookups.queue_refusal(&provider).is_none()
+                    && let Err(e) = process_group(&st, &provider, rows, Some(&slot)).await
+                {
+                    tracing::warn!(%provider, error = %format!("{e:#}"), "a lookup queue item failed");
+                }
+                drop(claims);
+            });
+        busy |= spawned.is_none();
+    }
+    Ok(!busy)
 }
 
 fn lane_key_of(provider: &str) -> String {
@@ -1345,7 +1355,6 @@ where
 struct Prepared {
     name: String,
     snapshot: Snapshot,
-    recheck: bool,
     reserved: Option<String>,
 }
 
@@ -1444,7 +1453,13 @@ async fn process_group(
     }
     let claims = ready
         .iter()
-        .map(|r| (r.name.as_str(), r.recheck, r.snapshot.generation.as_str()))
+        .map(|r| {
+            (
+                r.name.as_str(),
+                r.reserved.is_some(),
+                r.snapshot.generation.as_str(),
+            )
+        })
         .collect::<Vec<_>>();
     let call_start = crate::util::ts(&state.lookups.now());
     let started = super::waterfall::tick();
@@ -1536,12 +1551,8 @@ async fn prepare(
             .await
             .map(|()| None);
     }
-    let cache = p.settings.cache;
-    let today = crate::util::day_key(&now);
-    let mut recheck = false;
-    // A share of today's max_per_day reserved for this re-check (given back if no call is made).
-    let mut reserved: Option<String> = None;
     if re_due {
+        let today = crate::util::day_key(&now);
         let (m2, pid, nm, c2, p2, t2) = (
             model.clone(),
             provider.to_string(),
@@ -1558,9 +1569,8 @@ async fn prepare(
             })
             .await?;
         let skip = match skip {
-            Some(s) => Some(s),
+            Some(s) => s,
             None => {
-                // Reserve the call's share of max_per_day before making it (core.md §7).
                 let (pid, t2, max) = (
                     provider.to_string(),
                     today.clone(),
@@ -1576,53 +1586,57 @@ async fn prepare(
                     })
                     .await?;
                 if ok {
-                    reserved = Some(today.clone());
-                    None
-                } else {
-                    Some(RecheckSkip::Dropped)
+                    return Ok(Some(Prepared {
+                        name: owned_name,
+                        snapshot,
+                        reserved: Some(today),
+                    }));
                 }
+                RecheckSkip::Dropped
             }
         };
-        match skip {
-            None => recheck = true,
-            Some(s) => {
-                let result = match s {
-                    RecheckSkip::Skipped(_) => "skipped",
-                    RecheckSkip::Dropped => "dropped",
-                };
-                count(
-                    state,
-                    &mut metrics,
-                    "rechecks",
-                    &[("provider", provider), ("result", result)],
-                );
-                state
-                    .metrics
-                    .count(&state.metrics_db, std::mem::take(&mut metrics))
-                    .await;
-                finish(
-                    state,
-                    provider,
-                    name,
-                    &snapshot,
-                    Outcome {
-                        completion: Some(match s {
-                            RecheckSkip::Skipped("not_attached") => Completion::Superseded,
-                            RecheckSkip::Skipped(_) => Completion::Dropped(DropReason::NoLongerApplies),
-                            RecheckSkip::Dropped => Completion::Dropped(DropReason::DailyLimit),
-                        }),
-                        clear_rechecks_by: Some(now_s.clone()),
-                        ..Outcome::default()
-                    },
-                )
-                .await?;
-                if need_due.is_none() {
-                    return Ok(None);
-                }
-            }
-        }
+        let (result, completion) = match skip {
+            RecheckSkip::Skipped("not_attached") => ("skipped", Completion::Superseded),
+            RecheckSkip::Skipped(_) => ("skipped", Completion::Dropped(DropReason::NoLongerApplies)),
+            RecheckSkip::Dropped => ("dropped", Completion::Dropped(DropReason::DailyLimit)),
+        };
+        count(
+            state,
+            &mut metrics,
+            "rechecks",
+            &[("provider", provider), ("result", result)],
+        );
+        state.metrics.count(&state.metrics_db, metrics).await;
+        finish(
+            state,
+            provider,
+            name,
+            &snapshot,
+            Outcome {
+                completion: Some(completion),
+                clear_rechecks_by: Some(now_s),
+                ..Outcome::default()
+            },
+        )
+        .await?;
     }
-    if !recheck && let Some(need) = &need_due {
+    prepare_need(group, owned_name, snapshot, need_due, now).await
+}
+
+async fn prepare_need(
+    group: &Group<'_>,
+    owned_name: String,
+    snapshot: Snapshot,
+    need_due: Option<Need>,
+    now: Timestamp,
+) -> anyhow::Result<Option<Prepared>> {
+    let (state, provider) = (group.state, group.provider);
+    let (model, p) = (&group.model, group.definition);
+    let name = owned_name.as_str();
+    let ctx = &snapshot.ctx;
+    let mut metrics = Vec::new();
+    let cache = p.settings.cache;
+    if let Some(need) = need_due {
         // Checked again before every attempt: a live entry of the provider's current generation
         // settles the need without a call; a name no asking profile's attachment (or the
         // provider) has in scope any more, or a provider no asking profile attaches, gets none.
@@ -1689,20 +1703,165 @@ async fn prepare(
                             Completion::Dropped(DropReason::NoLongerApplies)
                         }
                     }),
-                    clear_need_due_by: Some(now_s.clone()),
+                    clear_need_due_by: Some(crate::util::ts(&now)),
                     ..Outcome::default()
                 },
             )
             .await
             .map(|()| None);
         }
+        return Ok(Some(Prepared {
+            name: owned_name,
+            snapshot,
+            reserved: None,
+        }));
     }
-    Ok(Some(Prepared {
-        name: owned_name,
-        snapshot,
-        recheck,
-        reserved,
-    }))
+    Ok(None)
+}
+
+/// Store a verdict and settle its row in the same transaction. Return whether the answer
+/// was accepted under the current generation and clock.
+async fn record_answer(
+    group: &Group<'_>,
+    row: &Prepared,
+    answer: store::Incoming<'_>,
+    done: Outcome,
+    synced: bool,
+) -> anyhow::Result<bool> {
+    let (state, provider) = (group.state, group.provider);
+    let (pid, nm) = (provider.to_owned(), answer.name.to_owned());
+    let generation = answer.generation.to_owned();
+    let cache = group.definition.settings.cache;
+    let (v, score) = (answer.verdict, answer.score);
+    let reason = answer.reason.map(str::to_owned);
+    let detail = answer.detail.cloned();
+    let obtained_at = answer.obtained_at.min(state.clock.now());
+    let window = state.settings().retention.short_term.as_duration();
+    let (me, m2) = (state.alerts.clone(), group.model.clone());
+    let answer_claim = row.snapshot.clone();
+    let decision_clock = state.clock.clone();
+    let lookups = state.lookups.clone();
+
+    let refund = row.reserved.clone();
+    let write_answer = move |c: &mut rusqlite::Connection| {
+        let tx = c.transaction()?;
+        let pv = ProviderView {
+            id: &pid,
+            generation: &generation,
+            cache: &cache,
+        };
+        // Both the original answer time and this write's clock must be trusted.
+        let clock = store::RecordClock::now(&decision_clock, synced && decision_clock.synced(), window);
+        let r = store::record(
+            &tx,
+            &pv,
+            &store::Incoming {
+                name: &nm,
+                verdict: v,
+                score,
+                reason: reason.as_deref(),
+                detail: detail.as_ref(),
+                obtained_at: obtained_at.min(clock.now),
+                generation: &generation,
+                source: store::Source::Core,
+            },
+            &clock,
+        )?;
+        // The name's answers no query record holds (`super::answered`): no Block
+        // scan finds them, so the Block raises for them here.
+        let mut ch = crate::alerts::Changes::default();
+        let made_rule = if r.new_block {
+            let since = crate::util::ts(&crate::util::window_start(clock.now, window));
+            super::answered::raise_unrecorded_in(&tx, &me, &m2, &pid, &nm, &since, &mut ch)?.unwrap_or(false)
+        } else {
+            false
+        };
+        let done = if r.wrong_generation || r.unsynced {
+            let mut outcome = if r.wrong_generation && decision_clock.synced() {
+                Outcome::reload(lookups.now())
+            } else {
+                Outcome::default()
+            };
+            outcome.release_recheck = refund;
+            outcome
+        } else {
+            done
+        };
+        let mut applied = apply_in(
+            &tx,
+            &pid,
+            &nm,
+            &answer_claim,
+            &done,
+            &crate::util::ts(&lookups.now()),
+            &decision_clock,
+        )?;
+        let key = (pid, nm);
+        let obsolete = lookups.queue.receipts.obsolete(&tx, Some(&key))?;
+        tx.commit()?;
+        let timing = applied.take_timing(&answer_claim, &done, &decision_clock);
+        applied.publish(obsolete, &lookups.queue, key, &answer_claim.generation);
+        me.committed(&ch);
+        Ok::<_, anyhow::Error>((r, ch, made_rule, timing))
+    };
+    let (rec, ch, made_rule, timing) =
+        retry_commit(state, group.slot, || state.db.write(write_answer.clone())).await?;
+    state.alerts.announce(ch);
+    if made_rule {
+        crate::logs::evidence::wake_backfills(state);
+    }
+    if rec.new_block {
+        state.lookups.blocks_wake.notify_one();
+    }
+    if rec.changed && v == picket_bundle::verdict::VerdictKind::Block {
+        state.lookups.sets.block_recorded(provider);
+    }
+    if let Some(timing) = timing {
+        timing.enqueue(state);
+    }
+    if rec.unsynced {
+        tracing::debug!(
+            provider,
+            "a lookup result on an unsynchronised clock is discarded"
+        );
+    }
+    Ok(!rec.wrong_generation && !rec.unsynced)
+}
+
+/// Request metrics belong to one member even when every name needs its own retry.
+fn count_request(
+    group: &Group<'_>,
+    metrics: &mut Vec<(String, crate::metrics::Labels, i64, f64)>,
+    result: &AsyncResult,
+) {
+    let mut increment = |metric: &str| count(group.state, metrics, metric, &[("provider", group.provider)]);
+    match result {
+        AsyncResult::Answer { .. } | AsyncResult::GenerationMoved { called: true } => {}
+        AsyncResult::Rejected { .. } => increment("lookup_rejected"),
+        AsyncResult::Error {
+            kind: ErrorKind::RouteUnavailable,
+            ..
+        } => return,
+        AsyncResult::Error {
+            kind: ErrorKind::InvalidCredentials,
+            ..
+        } => {
+            increment("lookup_auth_errors");
+            increment("lookup_errors");
+        }
+        AsyncResult::Error { kind, timed_out, .. } => {
+            if *kind == ErrorKind::Refused {
+                increment("lookup_refused");
+            }
+            increment(if *timed_out {
+                "lookup_timeouts"
+            } else {
+                "lookup_errors"
+            });
+        }
+        _ => return,
+    }
+    increment("lookup_calls");
 }
 
 async fn reconcile(
@@ -1714,12 +1873,7 @@ async fn reconcile(
     observed: Option<super::waterfall::Execution>,
 ) -> anyhow::Result<()> {
     let (state, provider, slot) = (group.state, group.provider, group.slot);
-    let Prepared {
-        name,
-        snapshot,
-        recheck,
-        reserved,
-    } = row;
+    let recheck = row.reserved.is_some();
     let mut metrics = Vec::new();
     if !recheck {
         state.lookups.record_cache_miss(provider);
@@ -1730,21 +1884,22 @@ async fn reconcile(
             &[("provider", provider)],
         );
     }
-    let name = name.as_str();
-    let model = &group.model;
-    let cache = group.definition.settings.cache;
-    let attempts = snapshot.attempts;
-    let generation = out.generation.to_string();
+    if charged {
+        count_request(group, &mut metrics, &out.result);
+    }
+    let attempts = row.snapshot.attempts;
     let now = state.lookups.now();
     // Read after the lookup: a deadline from a clock that lost its synchronisation during it is
     // never written (module docs, Clocks).
     let synced = state.clock.synced();
-    let mut o = Outcome::default();
+    let mut o = Outcome {
+        observed,
+        ..Outcome::default()
+    };
     // The reservation is kept only for a call the provider answered (made, not rejected) whose
     // result isn't discarded (module docs).
     let mut keep_reservation = false;
     let mut applied_with_verdict = false;
-    o.observed = observed;
     match out.result {
         AsyncResult::Answer {
             verdict,
@@ -1753,13 +1908,12 @@ async fn reconcile(
             storable,
             ..
         } => {
-            if charged {
-                count(state, &mut metrics, "lookup_calls", &[("provider", provider)]);
-            }
-            let v = match &verdict {
-                picket_lookup::StoredVerdict::Block { .. } => picket_bundle::verdict::VerdictKind::Block,
-                picket_lookup::StoredVerdict::Clean => picket_bundle::verdict::VerdictKind::Clean,
-                picket_lookup::StoredVerdict::Unknown => picket_bundle::verdict::VerdictKind::Unknown,
+            use picket_bundle::verdict::VerdictKind;
+            use picket_lookup::StoredVerdict;
+            let (v, score, reason) = match &verdict {
+                StoredVerdict::Block { score, reason } => (VerdictKind::Block, *score, Some(reason.as_ref())),
+                StoredVerdict::Clean => (VerdictKind::Clean, None, None),
+                StoredVerdict::Unknown => (VerdictKind::Unknown, None, None),
             };
             count(
                 state,
@@ -1767,167 +1921,48 @@ async fn reconcile(
                 "lookup_verdicts",
                 &[("provider", provider), ("result", store::verdict_text(v))],
             );
-            // Discarded: the call spanned a generation change, or the clock lost its
-            // synchronisation during it (its `obtained_at` can't be trusted).
-            let mut discarded = false;
-            if storable {
-                let (score, reason) = match &verdict {
-                    picket_lookup::StoredVerdict::Block { score, reason } => {
-                        (*score, Some(reason.to_string()))
-                    }
-                    _ => (None, None),
-                };
-                let (pid, nm) = (provider.to_string(), name.to_string());
-                let detail = detail.map(|d| (*d).clone());
-                let block_window = state.settings().retention.short_term.as_duration();
-                let obtained_at = obtained_at.min(state.clock.now());
-                let (me, m2) = (state.alerts.clone(), model.clone());
-                let query_window = state.settings().retention.short_term.as_duration();
-                let answer_claim = snapshot.clone();
-                let decision_clock = state.clock.clone();
-                let lookups = state.lookups.clone();
-                let answered_at = call_start.to_owned();
-                let refund = reserved.clone();
-                let write_answer = move |c: &mut rusqlite::Connection| {
-                    let tx = c.transaction()?;
-                    let pv = ProviderView {
-                        id: &pid,
-                        generation: &generation,
-                        cache: &cache,
-                    };
-                    // Both the original answer time and this write's clock must be trusted.
-                    let clock = store::RecordClock::now(
-                        &decision_clock,
-                        synced && decision_clock.synced(),
-                        block_window,
-                    );
-                    let r = store::record(
-                        &tx,
-                        &pv,
-                        &store::Incoming {
-                            name: &nm,
-                            verdict: v,
-                            score,
-                            reason: reason.as_deref(),
-                            detail: detail.as_ref(),
-                            obtained_at: obtained_at.min(clock.now),
-                            generation: &generation,
-                            source: store::Source::Core,
-                        },
-                        &clock,
-                    )?;
-                    // The name's answers no query record holds (`super::answered`): no Block
-                    // scan finds them, so the Block raises for them here.
-                    let mut ch = crate::alerts::Changes::default();
-                    let made_rule = if r.new_block {
-                        let since = crate::util::ts(&crate::util::window_start(clock.now, query_window));
-                        super::answered::raise_unrecorded_in(&tx, &me, &m2, &pid, &nm, &since, &mut ch)?
-                            .unwrap_or(false)
-                    } else {
-                        false
-                    };
-                    let done = if r.wrong_generation || r.unsynced {
-                        let mut outcome = if r.wrong_generation && decision_clock.synced() {
-                            Outcome::reload(lookups.now())
-                        } else {
-                            Outcome::default()
-                        };
-                        outcome.release_recheck = refund;
-                        outcome
-                    } else {
-                        Outcome {
-                            observed,
-                            clear_need_due_by: Some(answered_at.clone()),
-                            clear_rechecks_by: recheck.then_some(answered_at),
-                            attempts: Some(0),
-                            retry_at: Some(None),
-                            last_error: Some(None),
-                            ..Outcome::default()
-                        }
-                    };
-                    let mut applied = apply_in(
-                        &tx,
-                        &pid,
-                        &nm,
-                        &answer_claim,
-                        &done,
-                        &crate::util::ts(&lookups.now()),
-                        &decision_clock,
-                    )?;
-                    let key = (pid, nm);
-                    let obsolete = lookups.queue.receipts.obsolete(&tx, Some(&key))?;
-                    tx.commit()?;
-                    let timing = applied.take_timing(&answer_claim, &done, &decision_clock);
-                    applied.publish(obsolete, &lookups.queue, key, &answer_claim.generation);
-                    me.committed(&ch);
-                    Ok::<_, anyhow::Error>(Some((r, ch, made_rule, timing)))
-                };
-                let committed = retry_commit(state, slot, || state.db.write(write_answer.clone())).await?;
-                let Some((rec, ch, made_rule, timing)) = committed else {
-                    return Ok(());
-                };
+            o.clear_need_due_by = Some(call_start.to_owned());
+            o.clear_rechecks_by = recheck.then(|| call_start.to_owned());
+            o.attempts = Some(0);
+            o.retry_at = Some(None);
+            o.last_error = Some(None);
+            keep_reservation = if storable {
                 applied_with_verdict = true;
-                state.alerts.announce(ch);
-                if made_rule {
-                    crate::logs::evidence::wake_backfills(state);
+                let answer = store::Incoming {
+                    name: &row.name,
+                    verdict: v,
+                    score,
+                    reason,
+                    detail: detail.as_deref(),
+                    obtained_at,
+                    generation: &out.generation,
+                    source: store::Source::Core,
+                };
+                record_answer(group, &row, answer, std::mem::take(&mut o), synced).await?
+            } else {
+                true
+            };
+            if keep_reservation && recheck {
+                count(
+                    state,
+                    &mut metrics,
+                    "rechecks",
+                    &[("provider", provider), ("result", "run")],
+                );
+                if v == VerdictKind::Block {
+                    count(state, &mut metrics, "recheck_blocks", &[("provider", provider)]);
                 }
-                if rec.new_block {
-                    state.lookups.blocks_wake.notify_one();
-                }
-                if rec.changed && v == picket_bundle::verdict::VerdictKind::Block {
-                    state.lookups.sets.block_recorded(provider);
-                }
-                if let Some(timing) = timing {
-                    timing.enqueue(state);
-                }
-                discarded = rec.wrong_generation || rec.unsynced;
-                if rec.unsynced {
-                    // The row stays due: the dispatcher calls again once the clock is
-                    // synchronised (no wall-clock retry time is written).
-                    tracing::debug!(
-                        provider,
-                        "a lookup result on an unsynchronised clock is discarded"
-                    );
-                }
-            }
-            if !discarded {
-                keep_reservation = true;
-                if recheck {
-                    count(
-                        state,
-                        &mut metrics,
-                        "rechecks",
-                        &[("provider", provider), ("result", "run")],
-                    );
-                    if v == picket_bundle::verdict::VerdictKind::Block {
-                        count(state, &mut metrics, "recheck_blocks", &[("provider", provider)]);
-                    }
-                }
-                o.clear_need_due_by = Some(call_start.to_owned());
-                if recheck {
-                    o.clear_rechecks_by = Some(call_start.to_owned());
-                }
-                o.attempts = Some(0);
-                o.retry_at = Some(None);
-                o.last_error = Some(None);
             }
         }
-        AsyncResult::GenerationMoved { called } => {
-            // The generation moved on during the lookup: whatever it got is never used
-            // (providers.md §4). The work stays; the next attempt calls under the new generation
-            // with a reservation of its own. No attempt is used.
-            if called && charged {
-                count(state, &mut metrics, "lookup_calls", &[("provider", provider)]);
-            }
+        AsyncResult::GenerationMoved { .. } => {
+            // The next attempt calls under the new generation with its own reservation.
             o = Outcome::reload(now);
         }
         AsyncResult::Cached { .. } | AsyncResult::NameCheck => {
             // Unknown without a call (a name the module may not see), or a cache tier core
             // doesn't plug in: nothing to store, nothing left to do.
             o.clear_need_due_by = Some(call_start.to_owned());
-            if recheck {
-                o.clear_rechecks_by = Some(call_start.to_owned());
-            }
+            o.clear_rechecks_by = recheck.then(|| call_start.to_owned());
         }
         AsyncResult::Error {
             kind: ErrorKind::RouteUnavailable,
@@ -1946,34 +1981,13 @@ async fn reconcile(
             message,
             ..
         } => {
-            if charged {
-                for metric in ["lookup_calls", "lookup_auth_errors", "lookup_errors"] {
-                    count(state, &mut metrics, metric, &[("provider", provider)]);
-                }
-            }
             let d = jiff::SignedDuration::try_from(picket_lookup::client::FIRST_PAUSE)
                 .unwrap_or(jiff::SignedDuration::from_secs(60));
             o.retry_at = Some(Some(crate::util::ts(&(now + d))));
             o.last_error = Some(Some(crate::util::sanitize_for_message(&message, 300)));
         }
-        AsyncResult::Error {
-            kind,
-            message,
-            timed_out,
-        } => {
-            // Made and not rejected: it counts against max_per_day.
+        AsyncResult::Error { message, .. } => {
             keep_reservation = true;
-            if charged {
-                count(state, &mut metrics, "lookup_calls", &[("provider", provider)]);
-                if kind == ErrorKind::Refused {
-                    count(state, &mut metrics, "lookup_refused", &[("provider", provider)]);
-                }
-                if timed_out {
-                    count(state, &mut metrics, "lookup_timeouts", &[("provider", provider)]);
-                } else {
-                    count(state, &mut metrics, "lookup_errors", &[("provider", provider)]);
-                }
-            }
             if let Ok(n) =
                 crate::queues::RetryBudget(i64::from(group.definition.settings.after_answer_max_attempts))
                     .after_failure(attempts)
@@ -1999,21 +2013,14 @@ async fn reconcile(
                     );
                 }
                 o.clear_need_due_by = Some(call_start.to_owned());
-                if recheck {
-                    o.clear_rechecks_by = Some(call_start.to_owned());
-                }
+                o.clear_rechecks_by = recheck.then(|| call_start.to_owned());
                 o.attempts = Some(0);
                 o.retry_at = Some(None);
             }
             o.last_error = Some(Some(crate::util::sanitize_for_message(&message, 300)));
         }
         AsyncResult::Rejected { retry_after } => {
-            // Not a failure: the provider is paused; the item waits. The call was made but
-            // rejected: it doesn't count against max_per_day.
-            if charged {
-                count(state, &mut metrics, "lookup_calls", &[("provider", provider)]);
-                count(state, &mut metrics, "lookup_rejected", &[("provider", provider)]);
-            }
+            // The provider rejected the request. Pause the item and refund its daily allowance.
             let d = retry_after
                 .unwrap_or(picket_lookup::client::FIRST_PAUSE)
                 .min(picket_lookup::client::MAX_PAUSE);
@@ -2057,14 +2064,14 @@ async fn reconcile(
         o.retry_at = None;
     }
     if !keep_reservation {
-        o.release_recheck = reserved;
+        o.release_recheck = row.reserved;
     }
     state.metrics.count(&state.metrics_db, metrics).await;
     if applied_with_verdict {
         Ok(())
     } else {
         retry_commit(state, slot, || {
-            finish(state, provider, name, &snapshot, o.clone())
+            finish(state, provider, &row.name, &row.snapshot, o.clone())
         })
         .await
     }
