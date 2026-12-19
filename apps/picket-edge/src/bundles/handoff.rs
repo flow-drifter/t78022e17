@@ -34,12 +34,15 @@ impl BundleManager {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         let (guard, digest) = loop {
             let guard = Arc::clone(&self.lock).lock_owned().await;
+            // Sampled before the check too: persisting can finish while `policy` reads
+            // `state.json`, and the copy in memory then says there was nothing to wait for.
+            let waiting = should_wait_for_disk(edge);
             let source = Arc::clone(edge);
             let res = tokio::task::spawn_blocking(move || policy(&source, true)).await?;
             match res {
                 Ok(digest) => break (guard, digest),
                 Err(err) => {
-                    let waiting = should_wait_for_disk(edge);
+                    let waiting = waiting || should_wait_for_disk(edge);
                     drop(guard);
                     if !waiting || tokio::time::Instant::now() >= deadline {
                         return Err(err);
@@ -80,7 +83,7 @@ fn should_wait_for_disk(edge: &Edge) -> bool {
     edge.active()
         .config_hash
         .as_ref()
-        .is_some_and(|hash| !edge.state.get().configs.iter().any(|c| c.hash == *hash))
+        .is_some_and(|hash| edge.state.get().configs.first().is_none_or(|c| c.hash != *hash))
 }
 
 /// Check the choice a restart would make, even if a failed write left the
