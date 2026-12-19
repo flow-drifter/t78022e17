@@ -623,3 +623,144 @@ async fn flush_confirmation_auth_alerts_scopes_scores_and_log_filter() {
         .unwrap();
     assert_eq!(ans_alert["details"]["score"], json!(8.5), "{ans_alert}");
 }
+
+/// `GET /logs?lookup_provider=` returns each matched record's recorded lookup entries for that
+/// provider only (preserving score, reason, cached source and detail), omits `provider_lookups`
+/// when a record matched only via `reason.provider` without lookup details, and keeps unfiltered
+/// `GET /logs` and `GET /logs/{id}` free of `provider_lookups`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lookup_provider_log_filter_returns_per_provider_verdicts() {
+    use common::edge::FakeEdge;
+    use jiff::Timestamp;
+
+    let c = core().await;
+    let edge = FakeEdge::registered(&c, "edge-1").await;
+    let now = Timestamp::now();
+    let now_s = picket_api::time::format_micros(&now);
+    let gen_a = "00000000000000a1";
+    let gen_b = "00000000000000b1";
+
+    // 1. Multiple providers on one query with different outcomes: prov_a reports cached clean,
+    //    prov_b blocks with score, reason and detail and decides the query.
+    let mut q_multi = common::edge::query("b1", 1, &now_s, "multi-outcome.example", None);
+    q_multi["profile"] = json!("default");
+    q_multi["rcode"] = json!("NXDOMAIN");
+    q_multi["decision"] = json!("block");
+    q_multi["answers"] = json!([]);
+    q_multi["reason"] = json!({"step": 4, "kind": "lookup", "provider": "prov_b", "stage": "query"});
+    q_multi["lookups"] = json!([
+        {"provider": "prov_a", "verdict": "clean", "cached": true, "gen": gen_a, "ms": 0, "timed_out": false, "retry": false},
+        {"provider": "prov_b", "verdict": "block", "score": 8.5, "reason": "$.risk >= 7", "detail": {"category": "phishing"}, "cached": false, "gen": gen_b, "ms": 12, "timed_out": false, "retry": false}
+    ]);
+
+    // 2. Cached clean check on an allowed query (no score or reason).
+    let mut q_cached = common::edge::query("b1", 2, &now_s, "cached-clean.example", None);
+    q_cached["profile"] = json!("default");
+    q_cached["lookups"] = json!([
+        {"provider": "prov_a", "verdict": "clean", "cached": true, "gen": gen_a, "ms": 0, "timed_out": false, "retry": false}
+    ]);
+
+    // 3. Missing lookup details: reason names prov_a, while lookups is empty.
+    let mut q_missing = common::edge::query("b1", 3, &now_s, "missing-details.example", None);
+    q_missing["profile"] = json!("default");
+    q_missing["rcode"] = json!("NXDOMAIN");
+    q_missing["decision"] = json!("block");
+    q_missing["answers"] = json!([]);
+    q_missing["reason"] = json!({"step": 4, "kind": "lookup", "provider": "prov_a", "stage": "query"});
+    q_missing["lookups"] = json!([]);
+
+    // 4. Multiple entries for the same provider on one query are all preserved in order.
+    let mut q_repeat = common::edge::query("b1", 4, &now_s, "multi-entry.example", None);
+    q_repeat["profile"] = json!("default");
+    q_repeat["lookups"] = json!([
+        {"provider": "prov_a", "verdict": "timeout", "cached": false, "gen": gen_a, "ms": 150, "timed_out": true, "retry": true},
+        {"provider": "prov_a", "verdict": "clean", "cached": false, "gen": gen_a, "ms": 8, "timed_out": false, "retry": false}
+    ]);
+
+    let resp = edge.post_logs(&[q_multi, q_cached, q_missing, q_repeat]).await;
+    assert_eq!(resp.status(), StatusCode::OK, "{}", resp.text().await.unwrap());
+
+    // Filtering by prov_a returns prov_a's cached clean verdict on multi-outcome.example, not prov_b's block.
+    let (st, logs_a) = get(&c, "/logs?lookup_provider=prov_a").await;
+    assert_eq!(st, StatusCode::OK, "{logs_a}");
+    let items_a = logs_a["items"].as_array().unwrap();
+    assert_eq!(items_a.len(), 4, "{logs_a}");
+
+    let by_name = |items: &[Value], name: &str| -> Value {
+        items
+            .iter()
+            .find(|i| i["qname"] == name)
+            .unwrap_or_else(|| panic!("missing {name} in {items:?}"))
+            .clone()
+    };
+
+    let multi_a = by_name(items_a, "multi-outcome.example");
+    assert_eq!(multi_a["decision"], "block");
+    assert_eq!(multi_a["reason"]["provider"], "prov_b");
+    let lookups_a = multi_a["provider_lookups"].as_array().unwrap();
+    assert_eq!(lookups_a.len(), 1, "{multi_a}");
+    assert_eq!(lookups_a[0]["provider"], "prov_a");
+    assert_eq!(lookups_a[0]["verdict"], "clean");
+    assert_eq!(lookups_a[0]["source"], "cache");
+    assert_eq!(lookups_a[0]["ms"], 0);
+    assert!(lookups_a[0]["score"].is_null());
+    assert!(lookups_a[0]["reason"].is_null());
+
+    let cached_a = by_name(items_a, "cached-clean.example");
+    assert_eq!(cached_a["decision"], "allow");
+    let cached_lookups = cached_a["provider_lookups"].as_array().unwrap();
+    assert_eq!(cached_lookups.len(), 1, "{cached_a}");
+    assert_eq!(cached_lookups[0]["verdict"], "clean");
+    assert_eq!(cached_lookups[0]["source"], "cache");
+
+    let missing_a = by_name(items_a, "missing-details.example");
+    assert_eq!(missing_a["decision"], "block");
+    assert_eq!(missing_a["reason"]["provider"], "prov_a");
+    assert!(
+        missing_a.get("provider_lookups").is_none(),
+        "missing lookup entry must omit provider_lookups: {missing_a}"
+    );
+
+    let repeat_a = by_name(items_a, "multi-entry.example");
+    let repeat_lookups = repeat_a["provider_lookups"].as_array().unwrap();
+    assert_eq!(repeat_lookups.len(), 2, "{repeat_a}");
+    assert_eq!(repeat_lookups[0]["verdict"], "timeout");
+    assert_eq!(repeat_lookups[0]["timed_out"], json!(true));
+    assert_eq!(repeat_lookups[0]["retry"], json!(true));
+    assert_eq!(repeat_lookups[1]["verdict"], "clean");
+    assert_eq!(repeat_lookups[1]["ms"], 8);
+
+    // Filtering by prov_b returns only prov_b's block verdict with score, reason and detail.
+    let (st, logs_b) = get(&c, "/logs?lookup_provider=prov_b").await;
+    assert_eq!(st, StatusCode::OK, "{logs_b}");
+    let items_b = logs_b["items"].as_array().unwrap();
+    assert_eq!(items_b.len(), 1, "{logs_b}");
+    let multi_b = &items_b[0];
+    assert_eq!(multi_b["qname"], "multi-outcome.example");
+    let lookups_b = multi_b["provider_lookups"].as_array().unwrap();
+    assert_eq!(lookups_b.len(), 1, "{multi_b}");
+    assert_eq!(lookups_b[0]["provider"], "prov_b");
+    assert_eq!(lookups_b[0]["verdict"], "block");
+    assert_eq!(lookups_b[0]["source"], "provider");
+    assert_eq!(lookups_b[0]["ms"], 12);
+    assert_eq!(lookups_b[0]["score"], json!(8.5));
+    assert_eq!(lookups_b[0]["reason"], "$.risk >= 7");
+    assert_eq!(lookups_b[0]["detail"], json!({"category": "phishing"}));
+
+    // Unfiltered GET /logs omits provider_lookups.
+    let (st, all_logs) = get(&c, "/logs").await;
+    assert_eq!(st, StatusCode::OK, "{all_logs}");
+    for item in all_logs["items"].as_array().unwrap() {
+        assert!(
+            item.get("provider_lookups").is_none(),
+            "unfiltered /logs must omit provider_lookups: {item}"
+        );
+    }
+
+    // GET /logs/{id} returns full lookups and omits provider_lookups.
+    let multi_id = multi_a["id"].as_str().unwrap();
+    let (st, detail) = get(&c, &format!("/logs/{multi_id}")).await;
+    assert_eq!(st, StatusCode::OK, "{detail}");
+    assert!(detail.get("provider_lookups").is_none(), "{detail}");
+    assert_eq!(detail["lookups"].as_array().unwrap().len(), 2, "{detail}");
+}

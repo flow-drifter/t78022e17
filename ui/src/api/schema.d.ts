@@ -3542,6 +3542,11 @@ export type EvidenceRecord = {
      * `udp`, `tcp`, `dot` or `doh`.
      */
     proto: string;
+    /**
+     * Recorded lookup results for the `lookup_provider` filter on `GET logs`; omitted otherwise
+     * and when the record has no lookup entry for that provider.
+     */
+    provider_lookups?: Array<LookupView>;
     qname: string;
     qtype: string;
     rcode: string;
@@ -5407,6 +5412,11 @@ export type LogDetail = {
      * `udp`, `tcp`, `dot` or `doh`.
      */
     proto: string;
+    /**
+     * Recorded lookup results for the `lookup_provider` filter on `GET logs`; omitted otherwise
+     * and when the record has no lookup entry for that provider.
+     */
+    provider_lookups?: Array<LookupView>;
     qname: string;
     qtype: string;
     rcode: string;
@@ -5551,6 +5561,11 @@ export type LogRecord = {
      * `udp`, `tcp`, `dot` or `doh`.
      */
     proto: string;
+    /**
+     * Recorded lookup results for the `lookup_provider` filter on `GET logs`; omitted otherwise
+     * and when the record has no lookup entry for that provider.
+     */
+    provider_lookups?: Array<LookupView>;
     qname: string;
     qtype: string;
     rcode: string;
