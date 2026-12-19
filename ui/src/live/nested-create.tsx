@@ -11,6 +11,7 @@ import { pemProblem } from "@/lib/pem";
 import { SECRET_NAME } from "@/lib/secret-refs";
 import { Choice, Note, SettingLabel, Toggle, type Dependency } from "../../console/primitives";
 import { useLiveSession } from "./provider";
+import { UpstreamGroupCreateForm } from "./upstreams";
 import { mapWriteError } from "./write-feedback";
 
 function validateProxyAddress(raw: string): string | null {
@@ -464,11 +465,27 @@ function NestedCreateDialogContent({
                 onCancel={() => finish()}
               />
             )}
-            {request.page !== "secrets" && request.page !== "stores" && request.page !== "proxies" && (
-              <Note severity="warning" title="Create from its main page">
-                <p>Inline creation is not available for this resource type here.</p>
-              </Note>
+            {request.page === "groups" && (
+              <UpstreamGroupCreateForm
+                requirements={{
+                  encrypted: request.encrypted,
+                  independent: request.independent,
+                  lookup: request.lookup,
+                }}
+                formClassName="nested-create-form"
+                isActive={isActive}
+                onCreated={(id) => finish(id)}
+                onCancel={() => finish()}
+              />
             )}
+            {request.page !== "secrets" &&
+              request.page !== "stores" &&
+              request.page !== "proxies" &&
+              request.page !== "groups" && (
+                <Note severity="warning" title="Create from its main page">
+                  <p>Inline creation is not available for this resource type here.</p>
+                </Note>
+              )}
           </div>
         </Dialog.Popup>
       </Dialog.Portal>

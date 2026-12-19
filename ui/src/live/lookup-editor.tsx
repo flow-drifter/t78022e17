@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Plus, Trash2, X } from "lucide-react";
 import type {
   BundleDef,
@@ -12,7 +12,6 @@ import type {
   UpstreamGroupDef,
 } from "@/api/types";
 import { scopeRefusal } from "@/features/lookup-providers/policy";
-import { lookupGroupProblem } from "@/features/network/references";
 import { escapeControl } from "@/lib/text";
 import {
   Choice,
@@ -24,6 +23,7 @@ import {
   editMark,
   type Dependency,
 } from "../../console/primitives";
+import { classifyLiveDnsGroups, isProxyReachableFromCore } from "./dns-groups";
 import { asRecord, asString, generateRuleUuidHex, omitKey } from "./helpers";
 import { NestedCreateDialog } from "./nested-create";
 import { secretDisplayName } from "./references";
@@ -499,6 +499,7 @@ function HttpConfigEditor({
   draft,
   effective,
   groups,
+  upstreams,
   proxies,
   secrets,
   trustStores,
@@ -511,6 +512,7 @@ function HttpConfigEditor({
   draft: LookupIntentDraft;
   effective: Record<string, unknown>;
   groups: UpstreamGroupDef[];
+  upstreams: UpstreamDef[];
   proxies: ProxyDef[];
   secrets: SecretView[];
   trustStores: TrustStoreDef[];
@@ -537,6 +539,10 @@ function HttpConfigEditor({
   const dnsGroup = asString(readEffectiveValue(draft.stored, effective, ["dns_group"]));
   const urlError = fieldErrors["config.url"] ?? fieldErrors.url;
   const [nestedReq, setNestedReq] = useState<Dependency | null>(null);
+  const dnsGroups = useMemo(
+    () => classifyLiveDnsGroups({ groups, upstreams, proxies }),
+    [groups, upstreams, proxies],
+  );
 
   return (
     <Section title="HTTP JSON request">
@@ -671,7 +677,10 @@ function HttpConfigEditor({
             { value: "", label: "Direct (no proxy)" },
             ...proxies.map((p) => ({ value: p.id, label: escapeControl(p.name || p.id) })),
           ]}
-          create={{ page: "proxies", open: setNestedReq }}
+          unavailable={(id) =>
+            id && id !== "$create" && !isProxyReachableFromCore(id, proxies) ? "Proxy unavailable to Core" : undefined
+          }
+          create={{ page: "proxies", open: setNestedReq, coreRequired: true }}
           onChange={(v) => onSetStored(["proxy"], v || null)}
         />
       </InheritedField>
@@ -690,6 +699,8 @@ function HttpConfigEditor({
             { value: "", label: "Use Core DNS default" },
             ...groups.map((g) => ({ value: g.id ?? "", label: escapeControl(g.name || g.id || "") })),
           ]}
+          unavailable={(id) => dnsGroups.unavailable(id)}
+          create={{ page: "groups", open: setNestedReq, encrypted: true }}
           onChange={(v) => onSetStored(["dns_group"], v || null)}
         />
       </InheritedField>
@@ -777,6 +788,7 @@ function DnsLookupSection({
   dnsPresets,
   groups,
   upstreams,
+  proxies,
   fieldErrors,
   onSetStored,
   onResetStored,
@@ -788,12 +800,18 @@ function DnsLookupSection({
   dnsPresets: LookupModuleInfo["presets"];
   groups: UpstreamGroupDef[];
   upstreams: UpstreamDef[];
+  proxies: ProxyDef[];
   fieldErrors: Record<string, string>;
   onSetStored: (path: readonly string[], value: unknown) => void;
   onResetStored: (path: readonly string[]) => void;
   onRulesChange: (rules: DnsRuleDraft[]) => void;
   onPresetChange: (next: LookupPresetRef | null, debounce?: boolean) => void;
 }) {
+  const [nestedReq, setNestedReq] = useState<Dependency | null>(null);
+  const dnsGroups = useMemo(
+    () => classifyLiveDnsGroups({ groups, upstreams, proxies }),
+    [groups, upstreams, proxies],
+  );
   const serversRaw = readEffectiveValue(draft.stored, effective, ["config", "servers"]);
   const hasExplicitServerList = Array.isArray(serversRaw);
   const dnsGroupId = hasExplicitServerList
@@ -881,11 +899,8 @@ function DnsLookupSection({
               { value: "", label: emptyGroupLabel },
               ...groups.map((g) => ({ value: g.id ?? "", label: escapeControl(g.name || g.id || "") })),
             ]}
-            unavailable={(id) => {
-              if (!id) return undefined;
-              const g = groups.find((x) => x.id === id);
-              return g ? (lookupGroupProblem(g.upstreams ?? [], upstreams) ?? undefined) : "Group not found";
-            }}
+            unavailable={(id) => dnsGroups.lookupUnavailable(id)}
+            create={{ page: "groups", open: setNestedReq, lookup: true }}
             onChange={(groupId) => {
               if (groupId) onSetStored(["config", "servers"], { group: groupId });
               else onResetStored(["config", "servers"]);
@@ -893,6 +908,7 @@ function DnsLookupSection({
           />
         </InheritedField>
         {serversError && <span className="field-error" role="alert">{serversError}</span>}
+        <NestedCreateDialog request={nestedReq} onClose={() => setNestedReq(null)} />
         <InheritedField
           inline
           label="Query type"
@@ -1267,6 +1283,7 @@ export function LookupFormFields({
           dnsPresets={dnsPresets}
           groups={groups}
           upstreams={upstreams}
+          proxies={proxies}
           fieldErrors={fieldErrors}
           onSetStored={onSetStored}
           onResetStored={onResetStored}
@@ -1278,6 +1295,7 @@ export function LookupFormFields({
           draft={draft}
           effective={effective}
           groups={groups}
+          upstreams={upstreams}
           proxies={proxies}
           secrets={secrets}
           trustStores={trustStores}

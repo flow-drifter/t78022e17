@@ -6,6 +6,7 @@ import { ApiError, StaleEntity } from "../errors";
 import { client, unwrap } from "../http";
 import type { Outcome } from "../types";
 import { qk } from "./keys";
+import { invalidateAlerts } from "./alerts";
 
 export function useEntities<K extends EntityKind>(kind: K, opts: { enabled?: boolean; refetchInterval?: number } = {}) {
   return useQuery({
@@ -237,6 +238,9 @@ function refreshConfig(qc: ReturnType<typeof useQueryClient>, kind?: EntityKind)
     void qc.invalidateQueries({ queryKey: ["upstream-groups"] });
     void qc.invalidateQueries({ queryKey: qk.settings });
     void qc.invalidateQueries({ queryKey: qk.dnssecQueue });
+    if (kind !== "proxies") {
+      invalidateAlerts(qc);
+    }
   }
   if (!kind || kind === "lookup-providers" || kind === "proxies" || kind === "upstream-groups") {
     void qc.invalidateQueries({ queryKey: ["lookup-providers"] });
@@ -244,6 +248,10 @@ function refreshConfig(qc: ReturnType<typeof useQueryClient>, kind?: EntityKind)
   if (!kind) void qc.invalidateQueries({ queryKey: qk.edges });
   // What a device gets by the configuration is core's (`configured`, a device's protection, A-4).
   if (!kind || kind === "profiles") void qc.invalidateQueries({ queryKey: ["devices"] });
+  // Saving a preset upstream group creates or updates its owned member upstreams on Core.
+  if (kind === "upstream-groups") {
+    return Promise.all([own, qc.invalidateQueries({ queryKey: qk.config("upstreams") })]).then(() => undefined);
+  }
   return own;
 }
 

@@ -2158,7 +2158,7 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   font-size: 12.5px;
 }
 .floating {
-  z-index: 30;
+  z-index: 70;
 }
 .choices,
 .pop {

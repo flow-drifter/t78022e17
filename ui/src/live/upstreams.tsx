@@ -1,6 +1,7 @@
-import { useMemo, useState, type ReactNode, type SyntheticEvent } from "react";
+import { useId, useMemo, useRef, useState, type ReactNode, type SyntheticEvent } from "react";
+import { Autocomplete } from "@base-ui/react/autocomplete";
 import { Dialog } from "@base-ui/react/dialog";
-import { ArrowDown, ArrowUp, Globe, Layers, Plus, Server, X } from "lucide-react";
+import { ArrowDown, ArrowUp, ChevronDown, Globe, Layers, Plus, Server, X } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import { useEdges } from "@/api/queries/edges";
 import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entities";
@@ -26,7 +27,15 @@ import type {
   UpstreamPathHealth,
   UpstreamPresetInfo,
 } from "@/api/types";
-import { forwardingGroupProblem, groupTransport, groupUsers, upstreamUsers } from "@/features/network/references";
+import {
+  forwardingGroupProblem,
+  groupTransport,
+  groupUsers,
+  lookupGroupOf,
+  resolverGroupOf,
+  upstreamUsers,
+} from "@/features/network/references";
+import { isSlug } from "@/lib/ids";
 import { escapeControl } from "@/lib/text";
 import {
   Action,
@@ -41,6 +50,7 @@ import {
   Panels,
   Section,
   SettingInput,
+  SettingLabel,
   State,
   Toggle,
   editMark,
@@ -48,6 +58,13 @@ import {
   type FactRow,
 } from "../../console/primitives";
 import { fmt, lowerLabel, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
+import {
+  classifyLiveDnsGroups,
+  encryptedGroupUnavailableReason,
+  isProxyReachableFromCore,
+  lookupGroupUnavailableReason,
+  type ProposedGroupRequirements,
+} from "./dns-groups";
 import { NestedCreateDialog } from "./nested-create";
 import {
   asRecord,
@@ -69,6 +86,16 @@ import { useLiveSession } from "./provider";
 import { mapWriteError } from "./write-feedback";
 
 const PRESET_OPERATORS = ["cloudflare", "quad9", "nextdns"] as const;
+const OPERATOR_PATTERN = /^[a-z0-9._-]{1,64}$/;
+
+function validateCustomOperator(raw: unknown): string | null {
+  const normalized = normalizeOperator(asString(raw));
+  if (!normalized) return "Enter a value for DNS provider.";
+  if (!OPERATOR_PATTERN.test(normalized)) {
+    return "Use 1 to 64 letters, digits, dots, underscores or hyphens for DNS provider.";
+  }
+  return null;
+}
 
 interface PresetRef {
   id: string;
@@ -187,7 +214,10 @@ function buildUpstreamPayload(id: string, draft: UpstreamDraftState): Record<str
     preset: draft.preset,
     ...draft.overrides,
   };
-  if (typeof out.operator === "string") {
+  if (draft.preset !== null) {
+    // Preset provider identity is derived automatically by Core.
+    delete out.operator;
+  } else if (typeof out.operator === "string") {
     const normalized = normalizeOperator(out.operator);
     if (normalized) out.operator = normalized;
     else delete out.operator;
@@ -198,10 +228,12 @@ function buildUpstreamPayload(id: string, draft: UpstreamDraftState): Record<str
 function upstreamStoredOverrides(resolved: ResolvedView): Record<string, unknown> {
   const stored = asRecord(resolved.stored);
   const copy = { ...stored };
+  const hasPreset = parsePresetRef(stored.preset) !== null;
   delete copy.id;
   delete copy.name;
   delete copy.preset;
   delete copy.owner;
+  if (hasPreset) delete copy.operator;
   return copy;
 }
 
@@ -270,6 +302,7 @@ function PresetParamControls({
   presets: UpstreamPresetInfo[];
   onChange: (next: PresetRef | null) => void;
 }) {
+  const paramIdPrefix = useId();
   const presetOptions = [
     { value: "", label: "Custom (no preset)" },
     ...presets.map((p) => ({ value: p.id, label: escapeControl(p.title) })),
@@ -315,9 +348,9 @@ function PresetParamControls({
           }
           return (
             <div className="field" key={spec.key}>
-              <label htmlFor={`preset-param-${spec.key}`}>{spec.label}</label>
+              <label htmlFor={`${paramIdPrefix}-${spec.key}`}>{spec.label}</label>
               <input
-                id={`preset-param-${spec.key}`}
+                id={`${paramIdPrefix}-${spec.key}`}
                 aria-label={spec.label}
                 placeholder={spec.description}
                 value={asString(preset.params[spec.key])}
@@ -417,6 +450,82 @@ function UpstreamTlsFields({
   );
 }
 
+function OperatorFieldControl({
+  value,
+  edited,
+  operators,
+  error,
+  onChange,
+}: Readonly<{
+  value: string;
+  edited: boolean;
+  operators: readonly string[];
+  error?: string;
+  onChange: (value: string) => void;
+}>) {
+  const fieldId = useId();
+  const existing = useMemo(() => new Set(operators), [operators]);
+  const typed = normalizeOperator(value);
+  const newName = OPERATOR_PATTERN.test(typed) && !existing.has(typed) ? typed : undefined;
+  const options = useMemo(() => (newName ? [...operators, newName] : [...operators]), [operators, newName]);
+  const hint = "Use the same name for servers run by the same provider.";
+  const help =
+    "Picket uses this name to avoid asking a DNS provider to double-check its own answers. Choose an existing name or enter a new one, such as office-dns.";
+
+  return (
+    <div className="field">
+      <SettingLabel label="DNS provider" help={help} htmlFor={fieldId} />
+      <Autocomplete.Root
+        modal={false}
+        items={options}
+        value={value}
+        onValueChange={(name) => onChange(name.toLowerCase())}
+        openOnInputClick
+      >
+        <Autocomplete.InputGroup className="provider-input">
+          <Autocomplete.Input
+            id={fieldId}
+            aria-required="true"
+            aria-label="DNS provider"
+            aria-description={hint}
+            placeholder="Search or type a new name"
+            autoCapitalize="none"
+            autoComplete="off"
+            spellCheck={false}
+            {...editMark(edited)}
+          />
+          <Autocomplete.Trigger className="icon" aria-label="Show DNS providers">
+            <ChevronDown size={14} />
+          </Autocomplete.Trigger>
+        </Autocomplete.InputGroup>
+        <Autocomplete.Portal>
+          <Autocomplete.Positioner className="floating" sideOffset={6} align="start" collisionPadding={8}>
+            <Autocomplete.Popup className="popup choices provider-options">
+              <Autocomplete.List>
+                {(provider: string) => (
+                  <Autocomplete.Item className="option" key={provider} value={provider}>
+                    {provider === newName ? (
+                      <span className="blue">+ Use “{provider}” as a new name</span>
+                    ) : (
+                      provider
+                    )}
+                  </Autocomplete.Item>
+                )}
+              </Autocomplete.List>
+            </Autocomplete.Popup>
+          </Autocomplete.Positioner>
+        </Autocomplete.Portal>
+      </Autocomplete.Root>
+      <small aria-hidden="true">{hint}</small>
+      {error && (
+        <span className="field-error" role="alert">
+          {error}
+        </span>
+      )}
+    </div>
+  );
+}
+
 function UpstreamFields({
   draft,
   effective,
@@ -440,12 +549,11 @@ function UpstreamFields({
   const port = typeof rawPort === "number" ? String(rawPort) : asString(rawPort);
   const tlsHost = asString(draft.overrides.tls_host ?? effective.tls_host);
   const dohPath = asString(draft.overrides.path ?? effective.path);
-  const operator = asString(draft.overrides.operator ?? effective.operator);
-  const trustStore = asString(draft.overrides.trust_store ?? effective.trust_store);
   const hasPreset = draft.preset !== null;
+  const operator = hasPreset ? "" : asString(draft.overrides.operator);
+  const trustStore = asString(draft.overrides.trust_store ?? effective.trust_store);
   const isOverridden = (key: string) => Object.hasOwn(draft.overrides, key);
   const sourceLabel = hasPreset ? "Preset" : "Picket default";
-  const listId = "live-operator-suggestions";
 
   function handleProtocolChange(nextProto: string) {
     const patch: Record<string, unknown> = { protocol: nextProto };
@@ -457,6 +565,16 @@ function UpstreamFields({
 
   return (
     <>
+      {!hasPreset && (
+        <OperatorFieldControl
+          value={operator}
+          edited={isOverridden("operator")}
+          operators={operators}
+          error={fieldErrors.operator}
+          onChange={(next) => onPatchOverrides({ operator: next })}
+        />
+      )}
+
       <InheritedField
         inline
         label="Protocol"
@@ -509,29 +627,6 @@ function UpstreamFields({
         />
       </InheritedField>
       {fieldErrors.port && <span className="field-error" role="alert">{fieldErrors.port}</span>}
-
-      <InheritedField
-        inline
-        label="DNS provider"
-        help="Lowercase operator identity used to check independent DNS resolvers. Block-page detection is automatic."
-        source={sourceLabel}
-        reset={hasPreset && isOverridden("operator") ? () => onResetField("operator") : undefined}
-      >
-        <SettingInput
-          aria-label="DNS provider"
-          list={listId}
-          placeholder="e.g. cloudflare, quad9, custom-dns"
-          value={operator}
-          {...editMark(isOverridden("operator"))}
-          onChange={(e) => onPatchOverrides({ operator: e.target.value })}
-        />
-      </InheritedField>
-      <datalist id={listId}>
-        {operators.map((op) => (
-          <option key={op} value={op} />
-        ))}
-      </datalist>
-      {fieldErrors.operator && <span className="field-error" role="alert">{fieldErrors.operator}</span>}
 
       <UpstreamTlsFields
         protocol={protocol}
@@ -611,7 +706,15 @@ function UpstreamSettingsForm({
     setDraftOverride(next);
     setFieldErrors({});
     setSaveError("");
-    refreshPreview(next);
+    if (nextPreset) {
+      refreshPreview(next);
+    } else {
+      setPreviewOverride({
+        protocol: nextProto,
+        ip: preview.ip ?? "",
+        port: preview.port ?? defaultPortForProtocol(nextProto),
+      });
+    }
   }
 
   function handlePatchOverrides(patch: Record<string, unknown>) {
@@ -637,6 +740,13 @@ function UpstreamSettingsForm({
   async function handleSave() {
     setSaveError("");
     setFieldErrors({});
+    if (draft.preset === null) {
+      const opError = validateCustomOperator(draft.overrides.operator);
+      if (opError) {
+        setFieldErrors({ operator: opError });
+        return;
+      }
+    }
     const body = buildUpstreamPayload(upstream.id ?? "", draft) as unknown as UpstreamDef;
     try {
       await saveUpstream.mutateAsync({ id: upstream.id ?? "", body });
@@ -748,6 +858,13 @@ function NewUpstreamDialog({
     e.preventDefault();
     setError("");
     setFieldErrors({});
+    if (preset === null) {
+      const opError = validateCustomOperator(overrides.operator);
+      if (opError) {
+        setFieldErrors({ operator: opError });
+        return;
+      }
+    }
     const proto = asString(overrides.protocol ?? preview.protocol) || "dot";
     const finalOverrides =
       preset === null && !Object.hasOwn(overrides, "port")
@@ -803,7 +920,10 @@ function NewUpstreamDialog({
                 aria-label="ID"
                 placeholder={computedId}
                 value={idOverride}
-                onChange={(e) => setIdOverride(e.target.value)}
+                onChange={(e) => {
+            setIdOverride(e.target.value);
+            setFieldErrors((prev) => omitKey(prev, "id"));
+          }}
               />
               {fieldErrors.id && <span className="field-error" role="alert">{fieldErrors.id}</span>}
             </div>
@@ -811,10 +931,17 @@ function NewUpstreamDialog({
               preset={preset}
               presets={presets}
               onChange={(nextPreset) => {
+                previewTask.cancel();
                 const nextOverrides: Record<string, unknown> = nextPreset ? {} : { protocol: "dot" };
                 setPreset(nextPreset);
                 setOverrides(nextOverrides);
-                refreshPreview(nextPreset, nextOverrides);
+                setFieldErrors({});
+                setError("");
+                if (nextPreset) {
+                  refreshPreview(nextPreset, nextOverrides);
+                } else {
+                  setPreview({ protocol: "dot", port: 853 });
+                }
               }}
             />
             <UpstreamFields
@@ -823,7 +950,16 @@ function NewUpstreamDialog({
               fieldErrors={fieldErrors}
               operators={operators}
               trustStores={trustStores}
-              onPatchOverrides={(patch) => setOverrides((prev) => ({ ...prev, ...patch }))}
+              onPatchOverrides={(patch) => {
+                setOverrides((prev) => ({ ...prev, ...patch }));
+                setFieldErrors((prev) => {
+                  let next = prev;
+                  for (const key of Object.keys(patch)) {
+                    if (Object.hasOwn(next, key)) next = omitKey(next, key);
+                  }
+                  return next;
+                });
+              }}
               onResetField={(k) => {
                 const copy = omitKey(overrides, k);
                 setOverrides(copy);
@@ -1127,6 +1263,7 @@ interface PresetMemberSummary {
   id: string;
   excluded: boolean;
   label: string;
+  upstream?: UpstreamDef;
 }
 
 function extractPresetMembers(effective: Record<string, unknown>): PresetMemberSummary[] {
@@ -1138,13 +1275,22 @@ function extractPresetMembers(effective: Record<string, unknown>): PresetMemberS
     const slot = asString(rec.slot);
     if (!slot) continue;
     const up = asRecord(rec.upstream);
+    const id = asString(rec.id) || slot;
     const proto = protocolLabel(asString(up.protocol));
     const ip = asString(up.ip);
+    const upstream: UpstreamDef | undefined =
+      Object.keys(up).length > 0
+        ? {
+            ...(up as UpstreamDef),
+            id: asString(up.id) || id,
+          }
+        : undefined;
     out.push({
       slot,
-      id: asString(rec.id) || slot,
-      excluded: Boolean(rec.excluded),
+      id,
+      excluded: Boolean(rec.left_out ?? rec.excluded),
       label: ip ? `${slot.toUpperCase()} · ${proto} ${ip}` : slot.toUpperCase(),
+      upstream,
     });
   }
   return out;
@@ -1269,6 +1415,8 @@ function GroupEditorFields({
   allUpstreams,
   proxies,
   fieldErrors,
+  encryptedRequired = false,
+  coreRequired = false,
   onChange,
   onPresetChange,
 }: {
@@ -1280,21 +1428,46 @@ function GroupEditorFields({
   allUpstreams: UpstreamDef[];
   proxies: ProxyDef[];
   fieldErrors: Record<string, string>;
+  encryptedRequired?: boolean;
+  coreRequired?: boolean;
   onChange: (patch: Partial<GroupDraftState>) => void;
   onPresetChange: (next: PresetRef | null) => void;
 }) {
   const [nestedReq, setNestedReq] = useState<Dependency | null>(null);
-  const activePresetIds = presetMembers.filter((m) => !draft.exclude.includes(m.slot)).map((m) => m.id);
+  const activePresetMembers = presetMembers.filter((m) => !draft.exclude.includes(m.slot));
+  const activePresetIds = activePresetMembers.map((m) => m.id);
   const combinedMembers = [...activePresetIds, ...draft.upstreams];
-  const transport = groupTransport(combinedMembers, allUpstreams);
-  const groupProblem = combinedMembers.length > 0 ? forwardingGroupProblem(combinedMembers, allUpstreams) : null;
+  const combinedUpstreams: UpstreamDef[] = [
+    ...allUpstreams,
+    ...activePresetMembers.flatMap((m) => (m.upstream ? [m.upstream] : [])),
+  ];
+  const transport = groupTransport(combinedMembers, combinedUpstreams);
+  const effProxy = draft.proxy !== undefined ? (draft.proxy ?? "") : asString(effective.proxy);
+  let groupProblem: string | null = null;
+  if (combinedMembers.length > 0) {
+    if (encryptedRequired) {
+      groupProblem = encryptedGroupUnavailableReason(
+        { upstreams: combinedMembers, proxy: effProxy || null },
+        combinedUpstreams,
+        proxies,
+      );
+    } else if (coreRequired) {
+      groupProblem = lookupGroupUnavailableReason(
+        { upstreams: combinedMembers, proxy: effProxy || null },
+        combinedUpstreams,
+        proxies,
+      );
+    } else {
+      groupProblem = forwardingGroupProblem(combinedMembers, combinedUpstreams);
+    }
+  }
   const availableToAdd = standaloneUpstreams.filter((u) => u.id && !draft.upstreams.includes(u.id));
   const effStrategyRaw = draft.strategy ?? asString(effective.strategy);
   const effStrategy: "fastest" | "failover" | "round_robin" =
     effStrategyRaw === "failover" || effStrategyRaw === "round_robin" ? effStrategyRaw : "fastest";
   const effOptimistic = draft.optimistic ?? (effective.optimistic !== false);
-  const effProxy = draft.proxy !== undefined ? (draft.proxy ?? "") : asString(effective.proxy);
   const sourceLabel = draft.preset ? "Preset" : "Picket default";
+  const requireCoreProxy = coreRequired || encryptedRequired;
 
   function toggleSlot(slot: string, included: boolean) {
     const nextExclude = included
@@ -1438,10 +1611,23 @@ function GroupEditorFields({
             { value: "", label: "Direct (no proxy)" },
             ...proxies.map((p) => ({ value: p.id, label: escapeControl(p.name || p.id) })),
           ]}
-          unavailable={(val) =>
-            val && transport === "plain" ? "Proxied groups require DoT or DoH upstreams" : undefined
+          unavailable={(val) => {
+            if (!val || val === "$create") return undefined;
+            if (transport === "plain") return "Proxied groups require DoT or DoH upstreams";
+            if (requireCoreProxy && !isProxyReachableFromCore(val, proxies)) {
+              return "Proxy unavailable to Core";
+            }
+            return undefined;
+          }}
+          create={
+            transport === "plain"
+              ? undefined
+              : {
+                  page: "proxies",
+                  open: setNestedReq,
+                  ...(requireCoreProxy ? { coreRequired: true } : {}),
+                }
           }
-          create={transport === "plain" ? undefined : { page: "proxies", open: setNestedReq }}
           onChange={(v) => onChange({ proxy: v || null })}
         />
       </InheritedField>
@@ -1457,12 +1643,16 @@ function GroupSettingsForm({
   presets,
   upstreams,
   proxies,
+  encryptedRequired = false,
+  coreRequired = false,
 }: {
   group: UpstreamGroupDef;
   resolved: ResolvedView;
   presets: UpstreamPresetInfo[];
   upstreams: UpstreamDef[];
   proxies: ProxyDef[];
+  encryptedRequired?: boolean;
+  coreRequired?: boolean;
 }) {
   const { notify } = useLiveSession();
   const saveGroup = useSaveEntity("upstream-groups");
@@ -1569,6 +1759,8 @@ function GroupSettingsForm({
         allUpstreams={upstreams}
         proxies={proxies}
         fieldErrors={fieldErrors}
+        encryptedRequired={encryptedRequired}
+        coreRequired={coreRequired}
         onChange={updateDraft}
         onPresetChange={(nextPreset) => {
           previewTask.cancel();
@@ -1581,24 +1773,67 @@ function GroupSettingsForm({
   );
 }
 
-export function NewUpstreamGroupDialog({
-  open,
-  onOpenChange,
-  presets,
-  upstreams,
-  proxies,
+function checkProposedGroupEligibility(
+  checkNeeded: boolean,
+  draft: GroupDraftState,
+  currentEffective: Record<string, unknown>,
+  allUpstreams: readonly UpstreamDef[],
+  dnsGroups: ReturnType<typeof classifyLiveDnsGroups>,
+  requirements: ProposedGroupRequirements | undefined,
+): string | null {
+  if (!checkNeeded) return null;
+  const currentMembers = extractPresetMembers(currentEffective).filter((m) => !draft.exclude.includes(m.slot));
+  const proposedMemberIds = [...currentMembers.map((m) => m.id), ...draft.upstreams];
+  const proposedUpstreams = [
+    ...allUpstreams,
+    ...currentMembers.flatMap((m) => (m.upstream ? [m.upstream] : [])),
+  ];
+  return dnsGroups.validateProposedGroup(
+    { upstreams: proposedMemberIds, proxy: draft.proxy ?? null },
+    proposedUpstreams,
+    requirements ?? {},
+  );
+}
+
+function validateGroupFormIdentity(name: string, computedId: string): { error?: string; idError?: string } {
+  if (!name.trim()) return { error: "Enter a name for the upstream group." };
+  if (!isSlug(computedId) || computedId.includes("--")) {
+    return { idError: 'Group ID must be a lowercase slug without "--".' };
+  }
+  return {};
+}
+
+export function UpstreamGroupCreateForm({
+  requirements,
+  submitLabel = "Create upstream group",
+  formClassName,
+  footerClassName = "live-conflict-actions",
+  isActive,
   onCreated,
-}: {
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  presets: UpstreamPresetInfo[];
-  upstreams: UpstreamDef[];
-  proxies: ProxyDef[];
+  onCancel,
+}: Readonly<{
+  requirements?: ProposedGroupRequirements;
+  submitLabel?: string;
+  formClassName?: string;
+  footerClassName?: string;
+  isActive?: () => boolean;
   onCreated: (id: string) => void;
-}) {
+  onCancel: () => void;
+}>) {
   const { notify } = useLiveSession();
+  const fieldPrefix = useId();
+  const submittingRef = useRef(false);
+  const needsContext = Boolean(requirements?.encrypted || requirements?.independent || requirements?.lookup);
+  const needsIndependence = Boolean(requirements?.independent);
+  const upstreamsQuery = useEntities("upstreams");
+  const proxiesQuery = useEntities("proxies");
+  const groupsQuery = useEntities("upstream-groups", { enabled: needsIndependence });
+  const profilesQuery = useEntities("profiles", { enabled: needsIndependence });
+  const zonesQuery = useEntities("forward-zones", { enabled: needsIndependence });
+  const presetsQuery = useUpstreamGroupPresets();
   const saveGroup = useSaveEntity("upstream-groups");
   const previewTask = useLatestAsync();
+
   const [idOverride, setIdOverride] = useState("");
   const [draft, setDraft] = useState<GroupDraftState>({
     name: "",
@@ -1607,58 +1842,226 @@ export function NewUpstreamGroupDialog({
     upstreams: [],
   });
   const [effective, setEffective] = useState<Record<string, unknown>>({ strategy: "fastest", optimistic: true });
+  const [resolvedPresetKey, setResolvedPresetKey] = useState<string>("null");
+  const [presetProblem, setPresetProblem] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [error, setError] = useState("");
-  const standaloneUpstreams = useMemo(() => upstreams.filter((u) => !u.owner), [upstreams]);
+
+  const allUpstreams = useMemo(() => upstreamsQuery.data ?? [], [upstreamsQuery.data]);
+  const proxies = useMemo(() => proxiesQuery.data ?? [], [proxiesQuery.data]);
+  const standaloneUpstreams = useMemo(() => allUpstreams.filter((u) => !u.owner), [allUpstreams]);
   const computedId = idOverride.trim() || slugify(draft.name);
   const presetMembers = extractPresetMembers(effective);
+  const baseDataLoaded = upstreamsQuery.data !== undefined && proxiesQuery.data !== undefined;
+  const independenceDataLoaded =
+    !needsIndependence ||
+    (groupsQuery.data !== undefined && profilesQuery.data !== undefined && zonesQuery.data !== undefined);
+  const dataReady = !needsContext || (baseDataLoaded && independenceDataLoaded);
+  const dataFailed =
+    needsContext &&
+    !dataReady &&
+    ((upstreamsQuery.data === undefined && upstreamsQuery.isError) ||
+      (proxiesQuery.data === undefined && proxiesQuery.isError) ||
+      (needsIndependence &&
+        ((groupsQuery.data === undefined && groupsQuery.isError) ||
+          (profilesQuery.data === undefined && profilesQuery.isError) ||
+          (zonesQuery.data === undefined && zonesQuery.isError))));
 
-  function resetForm() {
-    previewTask.cancel();
-    setIdOverride("");
-    setDraft({ name: "", preset: null, exclude: [], upstreams: [] });
-    setEffective({ strategy: "fastest", optimistic: true });
-    setFieldErrors({});
-    setError("");
-  }
+  const dnsGroups = useMemo(
+    () =>
+      classifyLiveDnsGroups({
+        groups: groupsQuery.data ?? [],
+        upstreams: allUpstreams,
+        proxies,
+        profiles: profilesQuery.data ?? [],
+        zones: zonesQuery.data ?? [],
+      }),
+    [groupsQuery.data, allUpstreams, proxies, profilesQuery.data, zonesQuery.data],
+  );
 
   function refreshPreview(next: GroupDraftState) {
+    const presetKey = JSON.stringify(next.preset);
+    if (!next.preset) {
+      previewTask.cancel();
+      setEffective({ strategy: "fastest", optimistic: true });
+      setResolvedPresetKey("null");
+      setPresetProblem(null);
+      return;
+    }
     void previewTask.run(
       (signal) =>
         resolveUpstreamGroupDraft(
           buildGroupPayload(computedId || "new-group", { ...next, name: next.name || "New group" }),
           signal,
         ),
-      (view) => setEffective(asRecord(view.effective)),
+      (view) => {
+        setEffective(asRecord(view.effective));
+        setResolvedPresetKey(presetKey);
+        setPresetProblem(view.preset_problem ?? null);
+      },
     );
   }
 
-  async function handleSubmit(e: SyntheticEvent) {
+  const stillActive = () => !isActive || isActive();
+
+  async function resolvePresetForSubmit(): Promise<{
+    effective: Record<string, unknown>;
+    problem: string | null;
+  } | null> {
+    const presetKey = JSON.stringify(draft.preset);
+    if (!draft.preset || resolvedPresetKey === presetKey) {
+      return { effective, problem: presetProblem };
+    }
+    const view = await resolveUpstreamGroupDraft(buildGroupPayload(computedId, draft));
+    if (!stillActive()) return null;
+    const nextEffective = asRecord(view.effective);
+    const nextProblem = view.preset_problem ?? null;
+    setEffective(nextEffective);
+    setResolvedPresetKey(presetKey);
+    setPresetProblem(nextProblem);
+    return { effective: nextEffective, problem: nextProblem };
+  }
+
+  async function handleSubmit(e: SyntheticEvent<HTMLFormElement>) {
     e.preventDefault();
+    e.stopPropagation();
+    if (submittingRef.current || saveGroup.isPending || !dataReady) return;
     setError("");
     setFieldErrors({});
-    const body = buildGroupPayload(computedId, draft) as unknown as UpstreamGroupDef;
+    const identity = validateGroupFormIdentity(draft.name, computedId);
+    if (identity.error) {
+      setError(identity.error);
+      return;
+    }
+    if (identity.idError) {
+      setFieldErrors({ id: identity.idError });
+      return;
+    }
+
+    submittingRef.current = true;
     try {
+      const resolved = await resolvePresetForSubmit();
+      if (!resolved) return;
+      const eligibilityError = checkProposedGroupEligibility(
+        needsContext || baseDataLoaded,
+        draft,
+        resolved.effective,
+        allUpstreams,
+        dnsGroups,
+        requirements,
+      );
+      const validationError = resolved.problem ?? eligibilityError;
+      if (validationError) {
+        setError(validationError);
+        return;
+      }
+
+      const body = buildGroupPayload(computedId, draft) as unknown as UpstreamGroupDef;
       await saveGroup.mutateAsync({ body });
+      if (!stillActive()) return;
       notify("Upstream group created");
-      resetForm();
-      onOpenChange(false);
       onCreated(computedId);
     } catch (err) {
+      if (!stillActive()) return;
       const mapped = mapWriteError(err);
-      if (Object.keys(mapped.fields).length > 0) setFieldErrors(mapped.fields);
+      setFieldErrors(mapped.fields);
       setError(mapped.message);
+    } finally {
+      submittingRef.current = false;
     }
   }
 
   return (
-    <Dialog.Root
-      open={open}
-      onOpenChange={(next) => {
-        if (!next) resetForm();
-        onOpenChange(next);
-      }}
-    >
+    <form className={formClassName} noValidate onSubmit={(e) => void handleSubmit(e)}>
+      <div className="field">
+        <label htmlFor={`${fieldPrefix}-name`}>Name</label>
+        <input
+          id={`${fieldPrefix}-name`}
+          aria-label="Name"
+          required
+          placeholder="e.g. Quad9 encrypted"
+          value={draft.name}
+          onChange={(e) => setDraft((prev) => ({ ...prev, name: e.target.value }))}
+        />
+      </div>
+      <div className="field">
+        <label htmlFor={`${fieldPrefix}-id`}>ID</label>
+        <input
+          id={`${fieldPrefix}-id`}
+          aria-label="ID"
+          placeholder={computedId}
+          value={idOverride}
+          onChange={(e) => {
+            setIdOverride(e.target.value);
+            setFieldErrors((prev) => omitKey(prev, "id"));
+          }}
+        />
+        {fieldErrors.id && (
+          <span className="field-error" role="alert">
+            {fieldErrors.id}
+          </span>
+        )}
+      </div>
+      <GroupEditorFields
+        draft={draft}
+        effective={effective}
+        presetMembers={presetMembers}
+        presets={presetsQuery.data ?? []}
+        standaloneUpstreams={standaloneUpstreams}
+        allUpstreams={allUpstreams}
+        proxies={proxies}
+        fieldErrors={fieldErrors}
+        encryptedRequired={Boolean(requirements?.encrypted)}
+        coreRequired={Boolean(requirements?.encrypted || requirements?.lookup)}
+        onChange={(patch) => {
+          setError("");
+          setDraft((prev) => ({ ...prev, ...patch }));
+        }}
+        onPresetChange={(nextPreset) => {
+          setError("");
+          previewTask.cancel();
+          const next: GroupDraftState = { ...draft, preset: nextPreset, exclude: [] };
+          setDraft(next);
+          refreshPreview(next);
+        }}
+      />
+      {dataFailed && (
+        <div role="alert">
+          <Note severity="warning" title="Could not load group requirements">
+            <p>Part of the DNS configuration could not be loaded. Close this dialog and try again.</p>
+          </Note>
+        </div>
+      )}
+      {error && (
+        <div role="alert">
+          <Note severity="warning" title="Could not create upstream group">
+            <p>{error}</p>
+          </Note>
+        </div>
+      )}
+      <div className={footerClassName}>
+        <button type="button" className="action secondary" onClick={onCancel}>
+          Cancel
+        </button>
+        <button type="submit" className="action primary" disabled={saveGroup.isPending || !dataReady}>
+          {saveGroup.isPending ? "Creating…" : submitLabel}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+export function NewUpstreamGroupDialog({
+  open,
+  onOpenChange,
+  onCreated,
+}: Readonly<{
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onCreated: (id: string) => void;
+}>) {
+  return (
+    <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Portal>
         <Dialog.Backdrop className="scrim" />
         <Dialog.Popup className="popup editor">
@@ -1668,59 +2071,17 @@ export function NewUpstreamGroupDialog({
               <X />
             </Dialog.Close>
           </div>
-          <form onSubmit={(e) => void handleSubmit(e)}>
-            <div className="field">
-              <label htmlFor="new-group-name">Name</label>
-              <input
-                id="new-group-name"
-                aria-label="Name"
-                required
-                placeholder="e.g. Quad9 encrypted"
-                value={draft.name}
-                onChange={(e) => setDraft((prev) => ({ ...prev, name: e.target.value }))}
-              />
-            </div>
-            <div className="field">
-              <label htmlFor="new-group-id">ID</label>
-              <input
-                id="new-group-id"
-                aria-label="ID"
-                placeholder={computedId}
-                value={idOverride}
-                onChange={(e) => setIdOverride(e.target.value)}
-              />
-            </div>
-            <GroupEditorFields
-              draft={draft}
-              effective={effective}
-              presetMembers={presetMembers}
-              presets={presets}
-              standaloneUpstreams={standaloneUpstreams}
-              allUpstreams={upstreams}
-              proxies={proxies}
-              fieldErrors={fieldErrors}
-              onChange={(patch) => setDraft((prev) => ({ ...prev, ...patch }))}
-              onPresetChange={(nextPreset) => {
-                previewTask.cancel();
-                const next = { ...draft, preset: nextPreset, exclude: [] };
-                setDraft(next);
-                refreshPreview(next);
+          {open && (
+            <UpstreamGroupCreateForm
+              submitLabel="Create group"
+              footerClassName="editor-footer"
+              onCreated={(id) => {
+                onOpenChange(false);
+                onCreated(id);
               }}
+              onCancel={() => onOpenChange(false)}
             />
-            {error && (
-              <div role="alert">
-                <Note severity="warning" title="Could not create upstream group">
-                  <p>{error}</p>
-                </Note>
-              </div>
-            )}
-            <div className="editor-footer">
-              <Dialog.Close className="secondary action">Cancel</Dialog.Close>
-              <button type="submit" className="primary action" disabled={saveGroup.isPending}>
-                Create group
-              </button>
-            </div>
-          </form>
+          )}
         </Dialog.Popup>
       </Dialog.Portal>
     </Dialog.Root>
@@ -1745,7 +2106,6 @@ export function LiveUpstreamGroupsPage({
   const groupsQuery = useEntities("upstream-groups");
   const upstreamsQuery = useEntities("upstreams");
   const proxiesQuery = useEntities("proxies");
-  const presetsQuery = useUpstreamGroupPresets();
   const [creating, setCreating] = useState(false);
 
   const groups = groupsQuery.data ?? [];
@@ -1836,9 +2196,6 @@ export function LiveUpstreamGroupsPage({
       <NewUpstreamGroupDialog
         open={creating}
         onOpenChange={setCreating}
-        presets={presetsQuery.data ?? []}
-        upstreams={upstreams}
-        proxies={proxies}
         onCreated={(id) => go("groups", id)}
       />
     </>
@@ -1875,6 +2232,15 @@ export function LiveUpstreamGroupInspector({
   const upstreams = upstreamsQuery.data ?? [];
   const proxies = proxiesQuery.data ?? [];
   const group = groups.find((g) => g.id === groupId);
+
+  const settingsData = settingsQuery.data?.settings;
+  const lookups = lookupsQuery.data ?? [];
+  const encryptedRequired =
+    resolverGroupOf(settingsData) === groupId ||
+    settingsData?.dnssec?.group === groupId ||
+    settingsData?.crosscheck?.group === groupId ||
+    lookups.some((p) => p.dns_group === groupId);
+  const coreRequired = encryptedRequired || lookups.some((p) => lookupGroupOf(p) === groupId);
 
   const users = useMemo(
     () =>
@@ -1958,6 +2324,8 @@ export function LiveUpstreamGroupInspector({
         presets={presetsQuery.data ?? []}
         upstreams={upstreams}
         proxies={proxies}
+        encryptedRequired={encryptedRequired}
+        coreRequired={coreRequired}
       />
     ) : (
       <p>{resolvedQuery.error ? errorMessage(resolvedQuery.error) : "Loading upstream group settings…"}</p>

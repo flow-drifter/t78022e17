@@ -1,11 +1,17 @@
 // Alerts. (Investigate area.)
 import * as React from "react";
-import { hashKey, keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { hashKey, keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { client, unwrap } from "../http";
 import { fetchAllPages } from "../entities";
 import type { Alert, AlertKindView, Page, QueryParams } from "../types";
 import { qk } from "./keys";
 import { pagesLoaded } from "./paged";
+
+/** Refreshes single-page alert views immediately while letting multi-page lists refresh on their own timer. */
+export function invalidateAlerts(qc: QueryClient) {
+  void qc.invalidateQueries({ queryKey: ["alerts"], predicate: (q) => pagesLoaded(q) <= 1 });
+  void qc.invalidateQueries({ queryKey: ["alerts"], predicate: (q) => pagesLoaded(q) > 1, refetchType: "none" });
+}
 
 /** `GET alerts` filters, typed by core's OpenAPI document. */
 export type AlertFilter = Omit<QueryParams<"listAlerts">, "cursor" | "limit">;
