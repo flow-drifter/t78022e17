@@ -116,6 +116,7 @@ use crate::dns::runtime::DnsRuntime;
 use crate::edge::{ActiveState, Edge};
 use crate::hooks::{Activation, ActivationTarget, Activator, Component, HaveProvider};
 use crate::logs::fields;
+use crate::storage::{BundlesLocation, Storage};
 use load::{HeadInfo, Loader};
 use pages::{FilePages, Owner};
 use plan::object::Mode;
@@ -283,6 +284,38 @@ enum SwapAttempt {
     Preserve,
     /// Full revert back to steady state `O`: clears `attempt_id` to `None`.
     Clear,
+}
+
+/// A blocking write or sweep keeps the activation lock even if its caller
+/// is cancelled. Otherwise the detached job could overwrite a newer record
+/// or remove files that the next activation just installed.
+struct LockedEdge<'a> {
+    edge: &'a Edge,
+    guard: Arc<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl std::ops::Deref for LockedEdge<'_> {
+    type Target = Edge;
+
+    fn deref(&self) -> &Edge {
+        self.edge
+    }
+}
+
+impl LockedEdge<'_> {
+    async fn blocking<T: Send + 'static>(
+        &self,
+        job: impl FnOnce(&BundleManager, &Storage) -> T + Send + 'static,
+    ) -> Result<T, tokio::task::JoinError> {
+        let guard = Arc::clone(&self.guard);
+        let mgr = Arc::clone(&self.bundles);
+        let storage = Arc::clone(&self.storage);
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            job(&mgr, &storage)
+        })
+        .await
+    }
 }
 
 /// Bundle and verdict-set state that survives activations.
@@ -1209,6 +1242,13 @@ impl BundleManager {
         }
     }
 
+    async fn lock_edge<'a>(&self, edge: &'a Edge) -> LockedEdge<'a> {
+        LockedEdge {
+            edge,
+            guard: Arc::new(Arc::clone(&self.lock).lock_owned().await),
+        }
+    }
+
     fn lock_record(&self) -> std::sync::MutexGuard<'_, Record> {
         self.record.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -1255,28 +1295,27 @@ impl BundleManager {
     /// exists; otherwise the SSD's (read only: every file is verified before use anyway), else
     /// `data_dir`'s on an edge without `ssd_dir`.
     pub fn load_record(&self, edge: &Edge) {
-        *self.lock_record() = Self::disk_record(edge);
+        *self.lock_record() = Self::disk_record(&edge.storage);
     }
 
-    fn disk_record(edge: &Edge) -> Record {
-        let emmc = Record::load(&edge.layout.bundles_dir());
-        match (emmc, &edge.storage.ssd) {
+    fn disk_record(storage: &Storage) -> Record {
+        let emmc = Record::load(&storage.data.bundles_dir());
+        match (emmc, &storage.ssd) {
             (Some(r), _) => r,
             (None, Some(s)) => Record::load(&s.bundles_dir()).unwrap_or_default(),
             (None, None) => Record::default(),
         }
     }
 
-    /// Reads `active.json` again while no config runs (edge.md §3, edge-unifi.md §1): a newly
-    /// mounted SSD or an eMMC copy may hold what the start needs. With nothing
-    /// running, the record in memory holds nothing newer than what is on disk but the progress of
-    /// activations that never went live, which the next one redoes.
-    fn reload_record(&self, edge: &Edge) {
-        if edge.active().config.is_none() {
-            let r = Self::disk_record(edge);
-            if !r.configs.is_empty() || !r.heads.is_empty() {
-                *self.lock_record() = r;
-            }
+    /// A newly mounted SSD or eMMC copy may now hold what a start from disk
+    /// needs. Before any config runs, the only newer state in memory is the
+    /// progress of attempts that never went live, which the next one redoes.
+    async fn reload_record(&self, edge: &Edge) {
+        let storage = Arc::clone(&edge.storage);
+        match tokio::task::spawn_blocking(move || Self::disk_record(&storage)).await {
+            Ok(r) if !r.configs.is_empty() || !r.heads.is_empty() => *self.lock_record() = r,
+            Ok(_) => {}
+            Err(e) => tracing::warn!("reading activation record: {e}"),
         }
     }
 
@@ -1776,7 +1815,7 @@ impl BundleManager {
 
     /// Publishes the batch under way in one swap (#153 §3.5), each bundle's parts recorded, with
     /// the transitional runtime when the batch holds its step (§3.9).
-    fn publish_pending(&self, edge: &Edge) {
+    async fn publish_pending(&self, edge: &LockedEdge<'_>) {
         let pend = std::mem::take(&mut *self.pending.lock().unwrap_or_else(PoisonError::into_inner));
         let dns = self
             .pending_dns
@@ -1799,7 +1838,7 @@ impl BundleManager {
                 }
             }
         }
-        self.persist(edge);
+        self.persist(edge).await;
     }
 
     /// Records a departure from the plan the preflight approved, with why.
@@ -1890,16 +1929,25 @@ impl BundleManager {
         Allowance::new(u64::try_from(budget.saturating_sub(self.resident(edge))).unwrap_or(u64::MAX))
     }
 
-    fn persist(&self, edge: &Edge) {
+    async fn persist(&self, edge: &LockedEdge<'_>) {
         if self.in_trial() {
             return;
         }
-        let Some(dir) = store::hot_write_root(edge) else {
-            return; // memory only (edge-unifi.md §1): nothing is written
-        };
-        let r = self.lock_record().clone();
-        if let Err(e) = r.save(&dir) {
-            tracing::warn!("writing {}/active.json: {}", dir.display(), crate::diag::cap(e));
+        if matches!(edge.storage.bundles_location(), BundlesLocation::MemoryOnly) {
+            return;
+        }
+        if let Err(e) = edge
+            .blocking(move |mgr, storage| {
+                if let Some(dir) = store::resolve_hot_root(storage)
+                    && let Err(e) = mgr.record().save(&dir)
+                {
+                    tracing::warn!("writing {}/active.json: {}", dir.display(), crate::diag::cap(e));
+                    storage.recheck();
+                }
+            })
+            .await
+        {
+            tracing::warn!("writing activation record: {e}");
             edge.storage.recheck();
         }
     }
@@ -2715,7 +2763,7 @@ impl BundleManager {
     /// ([`Self::fit_bytes`]). One refused for good ([`Activation::Failed`], not retried until core
     /// sends another object) also gives back what it loaded ([`Self::drop_refused`]).
     pub async fn activate(&self, edge: &Edge, t: &ActivationTarget) -> Activation {
-        let _g = self.lock.lock().await;
+        let edge = &self.lock_edge(edge).await;
         self.set_failed_at(None);
         self.failed_early.store(false, Relaxed);
         self.from_disk.store(t.from_disk, Relaxed);
@@ -2835,7 +2883,7 @@ impl BundleManager {
     /// nothing; a later config that names them reads their files from disk again) and clears
     /// what it reported in progress. With no config running (a refused start), nothing keeps any.
     /// Their files stay on disk for later starts.
-    async fn drop_refused(&self, edge: &Edge) {
+    async fn drop_refused(&self, edge: &LockedEdge<'_>) {
         self.set_progress(|p| *p = Progress::default());
         let running = edge.active().config.clone();
         let kept = |k: &str| running.as_ref().is_some_and(|c| c.bundles.contains_key(k));
@@ -2851,7 +2899,7 @@ impl BundleManager {
         self.gc(edge).await;
     }
 
-    async fn activate_locked(&self, edge: &Edge, t: &ActivationTarget) -> Activation {
+    async fn activate_locked(&self, edge: &LockedEdge<'_>, t: &ActivationTarget) -> Activation {
         if let Err(reason) = edge.dns.lookups.check_availability(&t.config) {
             return Activation::Failed {
                 at: Box::new(Component::config()),
@@ -2867,7 +2915,7 @@ impl BundleManager {
             };
         }
         if t.from_disk {
-            self.reload_record(edge);
+            self.reload_record(edge).await;
         }
         let mut cfg = if t.from_disk {
             match Self::disk_config(&self.lock_record(), &t.config_hash, &t.config) {
@@ -3314,7 +3362,7 @@ impl BundleManager {
         *self.revert_pending.lock().unwrap_or_else(PoisonError::into_inner) = None;
         self.leftover.store(false, Relaxed);
         self.disk_leftover.store(!fallen.is_empty(), Relaxed);
-        self.persist(edge);
+        self.persist(edge).await;
         let publications = self
             .executed
             .lock()
@@ -3519,7 +3567,7 @@ impl BundleManager {
     /// to the state it started from ([`Self::revert`]) before `a`, the failure, is the outcome.
     async fn reverted(
         &self,
-        edge: &Edge,
+        edge: &LockedEdge<'_>,
         t: &ActivationTarget,
         before: &Before,
         cold_ok: bool,
@@ -3706,7 +3754,7 @@ impl BundleManager {
     /// Finish only the interrupted undo when core has withdrawn the target.
     /// The follower can reload detached verdict sets once the journal clears.
     pub(crate) async fn resume_revert(&self, edge: &Edge) -> bool {
-        let _guard = self.lock.lock().await;
+        let edge = &self.lock_edge(edge).await;
         let cold_ok = store::cold_root(edge).is_some();
         if self.pending_revert(edge, None, cold_ok).await.is_some() {
             return false;
@@ -3723,7 +3771,12 @@ impl BundleManager {
     /// `recovery_unavailable`, the attempt waits (`Some`, a retry). After it, the attempt runs
     /// from the leftover: the failed target resumes (`after_degraded` if its failed attempt was
     /// degraded), a newer one runs `after_degraded`.
-    async fn pending_revert(&self, edge: &Edge, next: Option<&str>, cold_ok: bool) -> Option<Activation> {
+    async fn pending_revert(
+        &self,
+        edge: &LockedEdge<'_>,
+        next: Option<&str>,
+        cold_ok: bool,
+    ) -> Option<Activation> {
         // A start from disk's leftover holds until a config swap ends it (§3.7 Restart).
         let disk = self.disk_leftover.load(Relaxed);
         self.leftover.store(disk, Relaxed);
@@ -3888,7 +3941,7 @@ impl BundleManager {
     /// executed record names each undo after what it undoes.
     async fn revert(
         &self,
-        edge: &Edge,
+        edge: &LockedEdge<'_>,
         running: &Desired,
         before: &Before,
         cold_ok: bool,
@@ -4004,7 +4057,7 @@ impl BundleManager {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
-        self.persist(edge);
+        self.persist(edge).await;
         Ok(())
     }
 
@@ -4035,7 +4088,7 @@ impl BundleManager {
     /// waited for together. A failure publishes nothing.
     async fn undo(
         &self,
-        edge: &Edge,
+        edge: &LockedEdge<'_>,
         cfg: &Desired,
         run: &[journal::Entry],
         cold_ok: bool,
@@ -4086,7 +4139,7 @@ impl BundleManager {
                 }
             }
         }
-        self.persist(edge);
+        self.persist(edge).await;
         drop(pend);
         if !replaced.is_empty() {
             self.wait_all_freed(edge, replaced, "the versions the revert replaced")
@@ -4600,7 +4653,7 @@ impl BundleManager {
     /// of its steps.
     async fn run_plan(
         &self,
-        edge: &Edge,
+        edge: &LockedEdge<'_>,
         t: &ActivationTarget,
         cfg: &Desired,
         cold_ok: bool,
@@ -4732,7 +4785,7 @@ impl BundleManager {
                     .unwrap_or_else(PoisonError::into_inner)
                     .ran
                     .push(ran);
-                self.publish_pending(edge);
+                self.publish_pending(edge).await;
             } else {
                 // Its steps changed nothing (a phase 1 whose layer can't attach): no publication,
                 // and nothing to undo (#261 item 20).
@@ -5964,7 +6017,7 @@ impl BundleManager {
     }
 
     /// Swaps `b` in for `bundle` and records the step in `active.json`.
-    fn publish(&self, edge: &Edge, bundle: &str, b: &Bundle) {
+    async fn publish(&self, edge: &LockedEdge<'_>, bundle: &str, b: &Bundle) {
         let arc = Arc::new(b.clone());
         self.swap(edge, |ab| {
             ab.bundles.insert(bundle.into(), arc);
@@ -5975,7 +6028,7 @@ impl BundleManager {
                 e.parts = Some(b.versions());
             }
         }
-        self.persist(edge);
+        self.persist(edge).await;
     }
 
     /// The `patterns.bin` id of head `head` (known while its parsed head is held).
@@ -6286,7 +6339,11 @@ impl BundleManager {
     /// Swaps a prepared set in: attached at once to its provider's client when one exists (no
     /// query sees the new set behind an older RAM entry), recorded, and logged `activated`.
     /// Returns the change for a provider without a client yet ([`Self::attach_sets`]).
-    async fn commit_set(&self, edge: &Edge, x: PreparedSet) -> Option<(String, verdicts::SetChange)> {
+    async fn commit_set(
+        &self,
+        edge: &LockedEdge<'_>,
+        x: PreparedSet,
+    ) -> Option<(String, verdicts::SetChange)> {
         self.directories
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -6320,7 +6377,7 @@ impl BundleManager {
                 e.active = x.head.clone();
             }
         }
-        self.persist(edge);
+        self.persist(edge).await;
         Self::set_event(
             edge,
             event_kind::ACTIVATED,
@@ -6437,7 +6494,7 @@ impl BundleManager {
     /// Loads or unloads cold parts and verdict sets for where they can live now, moves the files
     /// between the SSD and the eMMC copy, and republishes `versions`.
     pub async fn follow_locations(&self, edge: &Edge) {
-        let _g = self.lock.lock().await;
+        let edge = &self.lock_edge(edge).await;
         let cold_ok = store::cold_root(edge).is_some();
         let Some(cfg) = edge.active().config.clone() else {
             return;
@@ -6513,7 +6570,7 @@ impl BundleManager {
                                 continue;
                             }
                             self.follow_result("bundle", k, None);
-                            self.publish(edge, k, &nb);
+                            self.publish(edge, k, &nb).await;
                             for r in &head.head.cold_shards {
                                 Self::bundle_event(
                                     edge,
@@ -6542,7 +6599,7 @@ impl BundleManager {
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .remove(&**k);
-                    self.publish(edge, k, &nb);
+                    self.publish(edge, k, &nb).await;
                 }
                 _ => {}
             }
@@ -6627,7 +6684,7 @@ impl BundleManager {
     /// copy with those files and a record (edge-unifi.md §1 "Bundles"). Any failure stops there,
     /// keeps what exists, and leaves the move pending for the next follower round. Once a move
     /// completed, a round with no copy to move does nothing.
-    async fn move_files(&self, edge: &Edge) {
+    async fn move_files(&self, edge: &LockedEdge<'_>) {
         if edge.storage.ssd.is_none() {
             self.placement_pending.store(false, Relaxed);
             self.emmc_cleanup_pending.store(false, Relaxed);
@@ -6651,80 +6708,77 @@ impl BundleManager {
         let done = match edge.storage.bundles_location() {
             // With no copy, the files fetched while they were in memory only, and the record in
             // memory, go there too.
-            crate::storage::BundlesLocation::Ssd(dir) if dir != emmc => {
+            BundlesLocation::Ssd(dir) if dir != emmc => {
                 // A later failure fills a new copy.
                 self.emmc_filled.store(false, Relaxed);
                 let need_cleanup = has_copy || self.emmc_cleanup_pending.load(Relaxed);
                 if !need_cleanup && self.placed_complete(&dir) {
                     true
                 } else if self.place_hot_files(edge, &dir).await.is_ok() {
-                    let r = {
-                        let mut r = self.lock_record().clone();
+                    edge.blocking(move |mgr, storage| {
+                        // The SSD can fail while files are placed or this job is queued.
+                        if !storage.ssd_passing() {
+                            return false;
+                        }
+                        let mut r = mgr.record();
                         if let Some(there) = Record::load(&dir) {
                             merge_configs(&mut r, there);
                         }
-                        r
-                    };
-                    match save_if_changed(&r, &dir) {
-                        Ok(()) => {
-                            *self.lock_record() = r;
-                            let removed = if need_cleanup {
-                                match tokio::fs::remove_dir_all(&emmc).await {
-                                    Ok(()) => {
-                                        self.emmc_cleanup_pending.store(false, Relaxed);
-                                        edge.storage.recount();
-                                        true
-                                    }
-                                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                                        self.emmc_cleanup_pending.store(false, Relaxed);
-                                        edge.storage.recount();
-                                        true
-                                    }
-                                    Err(e) => {
-                                        self.emmc_cleanup_pending.store(true, Relaxed);
-                                        tracing::warn!(
-                                            "removing {}: {}; leaving bundle placement pending",
-                                            emmc.display(),
-                                            crate::diag::cap(e)
-                                        );
-                                        edge.storage.recheck();
-                                        false
-                                    }
-                                }
-                            } else {
-                                true
-                            };
-                            if removed {
-                                self.placed_lock().complete = true;
-                            }
-                            removed
-                        }
-                        Err(e) => {
+                        if let Err(e) = save_if_changed(&r, &dir) {
                             tracing::warn!("writing {}/active.json: {}", dir.display(), crate::diag::cap(e));
-                            edge.storage.recheck();
-                            false
+                            storage.recheck();
+                            return false;
                         }
-                    }
+                        if !storage.ssd_passing() {
+                            return false;
+                        }
+                        *mgr.lock_record() = r;
+                        if need_cleanup {
+                            if let Err(e) = std::fs::remove_dir_all(&emmc)
+                                && e.kind() != std::io::ErrorKind::NotFound
+                            {
+                                mgr.emmc_cleanup_pending.store(true, Relaxed);
+                                tracing::warn!(
+                                    "removing {}: {}; leaving bundle placement pending",
+                                    emmc.display(),
+                                    crate::diag::cap(e)
+                                );
+                                storage.recheck();
+                                return false;
+                            }
+                            mgr.emmc_cleanup_pending.store(false, Relaxed);
+                            storage.recount();
+                        }
+                        mgr.placed_lock().complete = true;
+                        true
+                    })
+                    .await
+                    .unwrap_or_else(|e| {
+                        tracing::warn!("moving activation record: {e}");
+                        false
+                    })
                 } else {
                     false
                 }
             }
-            crate::storage::BundlesLocation::DataDir(dir) => {
+            BundlesLocation::DataDir(dir) => {
                 self.forget_placed();
                 if self.emmc_filled.load(Relaxed) {
                     true
                 } else if self.place_hot_files(edge, &dir).await.is_ok() {
-                    let r = self.lock_record().clone();
-                    match save_if_changed(&r, &dir) {
-                        Ok(()) => {
-                            self.emmc_filled.store(true, Relaxed);
-                            true
-                        }
-                        Err(e) => {
+                    edge.blocking(move |mgr, _| {
+                        if let Err(e) = save_if_changed(&mgr.record(), &dir) {
                             tracing::warn!("writing {}/active.json: {}", dir.display(), crate::diag::cap(e));
-                            false
+                            return false;
                         }
-                    }
+                        mgr.emmc_filled.store(true, Relaxed);
+                        true
+                    })
+                    .await
+                    .unwrap_or_else(|e| {
+                        tracing::warn!("copying activation record: {e}");
+                        false
+                    })
                 } else {
                     false
                 }
@@ -6861,12 +6915,15 @@ impl BundleManager {
                 false,
             )
             .await?;
-            let m = crate::fsutil::read_nofollow_bounded(&blob(&s.base), store::MAX_MANIFEST)
-                .ok()
-                .and_then(|m| picket_bundle::head::Manifest::from_bytes(&m).ok())
-                .ok_or_else(|| {
-                    StepError::retry("verify", format!("{k}: shard manifest {}", short(&s.base)))
-                })?;
+            let path = blob(&s.base);
+            let m = tokio::task::spawn_blocking(move || {
+                let bytes = crate::fsutil::read_nofollow_bounded(&path, store::MAX_MANIFEST).ok()?;
+                picket_bundle::head::Manifest::from_bytes(&bytes).ok()
+            })
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(|| StepError::retry("verify", format!("{k}: shard manifest {}", short(&s.base))))?;
             for f in m.files.values() {
                 self.place_once(
                     edge,
@@ -6977,14 +7034,23 @@ impl BundleManager {
     /// held, and those the published bundle holds, #153 §3.7), keeping every page file an
     /// active cold part (a union's retained version's included) or verdict set still reads
     /// (edge.md §2), a replaced or dropped set's while a snapshot holds it (#153 §3.6).
-    async fn gc(&self, edge: &Edge) {
+    async fn gc(&self, edge: &LockedEdge<'_>) {
         if self.in_trial() {
             return;
         }
+        let ab = edge.active().bundles.clone();
+        if let Err(e) = edge
+            .blocking(move |mgr, storage| mgr.gc_files(&ab, storage))
+            .await
+        {
+            tracing::warn!("collecting unused bundle files: {e}");
+        }
+    }
+
+    fn gc_files(&self, ab: &ActiveBundles, storage: &Storage) {
         // It may delete a file a later head names again: placed files are checked again.
         self.placed_lock().files.clear();
         let r = self.lock_record().clone();
-        let ab = edge.active().bundles.clone();
         let mut in_use: HashSet<String> = HashSet::new();
         let mut kept: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (bundle, h) in &r.heads {
@@ -7006,14 +7072,11 @@ impl BundleManager {
             in_use.insert(s.set.base_id().to_owned());
             in_use.insert(s.set.index_id().to_owned());
         }
-        let mut hot_roots: Vec<PathBuf> = store::hot_read_roots(edge);
-        if let Some(w) = store::hot_write_root(edge)
-            && !hot_roots.contains(&w)
-        {
-            hot_roots.push(w);
-        }
-        let cold_root = store::cold_root(edge);
-        let vroot = store::verdicts_root(edge);
+        // Both possible write roots are already among the readable roots.
+        let hot_roots = store::read_roots(storage);
+        let cold = storage.cold_root();
+        let cold_root = cold.as_ref().map(|root| root.join("bundles"));
+        let vroot = cold.as_ref().map(|root| root.join("verdicts"));
         let mut keep_hot: HashMap<String, HashSet<String>> = HashMap::new();
         let mut keep_cold: HashMap<String, HashSet<String>> = HashMap::new();
         let mut keep_heads: HashMap<String, HashSet<String>> = HashMap::new();
@@ -7095,83 +7158,66 @@ impl BundleManager {
                 .or_default()
                 .insert(b.to_string());
         }
-        let in_use = Arc::new(in_use);
         // Unregistered before any file goes: a query still holding a bundle that was replaced
         // would otherwise find its page file gone and ask for it to be fetched again. A read of
         // an unregistered file fails as "not held", which asks for nothing.
         self.pages.retain(&|id| in_use.contains(id));
-        let edge_disk = Arc::clone(&edge.storage);
-        let ssd_root = edge.storage.ssd.as_ref().map(|s| s.root.clone());
-        #[expect(clippy::let_underscore_must_use, reason = "best-effort background task")]
-        let _ = tokio::task::spawn_blocking(move || {
-            let sweep = |root: &Path,
-                         sub: &str,
-                         keep: &HashMap<String, HashSet<String>>,
-                         heads: bool,
-                         drop_unknown: bool| {
-                let Ok(rd) = std::fs::read_dir(root) else { return };
-                for e in rd.flatten() {
-                    let Some(scope) = e.file_name().to_str().map(str::to_owned) else {
-                        continue;
-                    };
-                    if scope == "active.json" || !std::fs::metadata(e.path()).is_ok_and(|m| m.is_dir()) {
-                        continue;
+        let sweep = |root: &Path,
+                     sub: &str,
+                     keep: &HashMap<String, HashSet<String>>,
+                     heads: bool,
+                     drop_unknown: bool| {
+            let Ok(rd) = std::fs::read_dir(root) else { return };
+            for e in rd.flatten() {
+                let Some(scope) = e.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if scope == "active.json" || !std::fs::metadata(e.path()).is_ok_and(|m| m.is_dir()) {
+                    continue;
+                }
+                let Some(k) = keep.get(&scope) else {
+                    if drop_unknown {
+                        #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
+                        let _ = std::fs::remove_dir_all(e.path().join(sub));
+                        #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
+                        let _ = std::fs::remove_dir(e.path());
                     }
-                    let Some(k) = keep.get(&scope) else {
-                        if drop_unknown {
-                            #[expect(
-                                clippy::let_underscore_must_use,
-                                reason = "best-effort filesystem cleanup"
-                            )]
-                            let _ = std::fs::remove_dir_all(e.path().join(sub));
-                            #[expect(
-                                clippy::let_underscore_must_use,
-                                reason = "best-effort filesystem cleanup"
-                            )]
-                            let _ = std::fs::remove_dir(e.path());
-                        }
+                    continue;
+                };
+                if k.contains("*") {
+                    continue;
+                }
+                let Ok(files) = std::fs::read_dir(e.path().join(sub)) else {
+                    continue;
+                };
+                for f in files.flatten() {
+                    let Some(name) = f.file_name().to_str().map(str::to_owned) else {
                         continue;
                     };
-                    if k.contains("*") {
-                        continue;
-                    }
-                    let Ok(files) = std::fs::read_dir(e.path().join(sub)) else {
-                        continue;
+                    let id = if heads {
+                        name.strip_suffix(".json").unwrap_or(&name).to_owned()
+                    } else {
+                        name.clone()
                     };
-                    for f in files.flatten() {
-                        let Some(name) = f.file_name().to_str().map(str::to_owned) else {
-                            continue;
-                        };
-                        let id = if heads {
-                            name.strip_suffix(".json").unwrap_or(&name).to_owned()
-                        } else {
-                            name.clone()
-                        };
-                        if !k.contains(&id) && !in_use.contains(&id) {
-                            #[expect(
-                                clippy::let_underscore_must_use,
-                                reason = "best-effort filesystem cleanup"
-                            )]
-                            let _ = std::fs::remove_file(f.path());
-                        }
+                    if !k.contains(&id) && !in_use.contains(&id) {
+                        #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
+                        let _ = std::fs::remove_file(f.path());
                     }
                 }
-            };
-            for root in &hot_roots {
-                sweep(root, "heads", &keep_heads, true, true);
-                sweep(root, "blobs", &keep_hot, false, true);
             }
-            if let Some(c) = &cold_root {
-                sweep(c, "cold", &keep_cold, false, true);
-            }
-            if let Some(v) = &vroot {
-                sweep(v, "heads", &keep_vheads, true, true);
-                sweep(v, "blobs", &keep_vblobs, false, true);
-            }
-            let _ = ssd_root;
-            edge_disk.recount();
-        })
-        .await;
+        };
+        for root in &hot_roots {
+            sweep(root, "heads", &keep_heads, true, true);
+            sweep(root, "blobs", &keep_hot, false, true);
+        }
+        if let Some(c) = &cold_root {
+            sweep(c, "cold", &keep_cold, false, true);
+        }
+        if let Some(v) = &vroot {
+            sweep(v, "heads", &keep_vheads, true, true);
+            sweep(v, "blobs", &keep_vblobs, false, true);
+        }
+        storage.recount();
     }
 
     // ------------------------------------------------------------------------------------------
@@ -7219,7 +7265,7 @@ impl BundleManager {
     /// loads it again through the placement that made the directory in the first place, on
     /// storage it has checked, fetching what is missing.
     async fn unload_for_placement(&self, edge: &Edge, owner: &Owner, id: &str) {
-        let _g = self.lock.lock().await;
+        let edge = &self.lock_edge(edge).await;
         self.verified
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -7238,7 +7284,7 @@ impl BundleManager {
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .remove(&**k);
-                    self.publish(edge, k, &nb);
+                    self.publish(edge, k, &nb).await;
                 }
             }
             Owner::Provider(p) => {

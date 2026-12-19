@@ -96,7 +96,7 @@ fn should_wait_for_disk(edge: &Edge, before: &State) -> bool {
 /// Check the choice a restart would make, even if a failed write left the
 /// running policy somewhere in the history. Leave payload validation to the trial.
 fn check_restart(edge: &Edge, active: &ActiveState, state: &State) -> Result<()> {
-    let disk = BundleManager::disk_record(edge);
+    let disk = BundleManager::disk_record(&edge.storage);
     let Some(config) = &active.config_hash else {
         ensure!(
             state.configs.is_empty() && disk.configs.is_empty(),

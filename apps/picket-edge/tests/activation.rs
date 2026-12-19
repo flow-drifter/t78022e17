@@ -5118,6 +5118,97 @@ async fn an_applied_object_lists_the_parts_it_runs_without() {
     r.shutdown().await;
 }
 
+#[test]
+fn cancelled_activation_keeps_its_record_write_in_order() {
+    use picket_edge::bundles::{PublicationObserver, record::Record};
+    use picket_edge::edge::{ActiveState, Edge};
+    use picket_edge::hooks::{Activation, ActivationTarget};
+
+    // Queue work ahead of the first record write on the only blocking thread.
+    #[derive(Debug)]
+    struct HoldWrite {
+        release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        published: tokio::sync::Notify,
+    }
+    impl PublicationObserver for HoldWrite {
+        fn published(&self, _: &Edge, state: &ActiveState) {
+            if state.object_id.is_some()
+                && let Some(rx) = self.release.lock().unwrap().take()
+            {
+                tokio::task::spawn_blocking(move || rx.recv_timeout(T));
+                self.published.notify_one();
+            }
+        }
+    }
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let d = dirs();
+            let s = ssd(&d);
+            write_edge_json(&d.config, None, json!({"ssd_dir": s.root}));
+            let (release, rx) = std::sync::mpsc::channel();
+            let hold = Arc::new(HoldWrite {
+                release: std::sync::Mutex::new(Some(rx)),
+                published: tokio::sync::Notify::new(),
+            });
+            let mut t = tuning(&d, true);
+            s.tune(&mut t);
+            t.bundles.observe = Some(hold.clone());
+            let r = start(&d, t).await;
+            let edge = &r.edge;
+            assert!(wait_until(T, || edge.storage.ssd_passing()).await);
+            let dir = d.data.join("bundles");
+            let target = |n: u8| ActivationTarget {
+                object_id: format!("{n:064x}"),
+                config_version: format!("{n:064x}"),
+                config_hash: format!("{n:064x}"),
+                config: Arc::default(),
+                config_changed: true,
+                from_disk: false,
+                attempt_id: None,
+                cautious: false,
+                assignment: None,
+            };
+            let first = target(1);
+            tokio::select! {
+                result = edge.bundles.activate(edge, &first) => panic!("finished early: {result:?}"),
+                () = hold.published.notified() => {}
+            }
+            // The async worker regained control while the write was queued.
+            assert_eq!(edge.bundles.record().object, Some(first.object_id.clone()));
+            let ssd_record = s.root.join("bundles/active.json");
+            assert!(!ssd_record.exists());
+            // Storage can fail independently of the activation lock.
+            s.set(false);
+            edge.storage.check_now();
+            assert!(!edge.storage.ssd_passing());
+
+            // A disk start with a running config immediately returns Retry once
+            // it acquires the lock. It must still wait for the cancelled write.
+            let restart = ActivationTarget {
+                from_disk: true,
+                ..first.clone()
+            };
+            let mut retry = Box::pin(edge.bundles.activate(edge, &restart));
+            assert!(futures_util::poll!(&mut retry).is_pending());
+            release.send(()).unwrap();
+            assert!(matches!(retry.await, Activation::Retry { .. }));
+            assert!(!ssd_record.exists());
+            assert_eq!(Record::load(&dir).unwrap().object, Some(first.object_id));
+
+            let next = target(2);
+            assert_eq!(edge.bundles.activate(edge, &next).await, Activation::Active);
+            let disk = Record::load(&dir).unwrap();
+            assert_eq!(disk.object, Some(next.object_id));
+            assert_eq!(disk, edge.bundles.record());
+            r.shutdown().await;
+        });
+}
+
 #[tokio::test]
 async fn unavailable_sync_module_preserves_the_active_dns_configuration() {
     use picket_edge::hooks::{Activation, ActivationTarget, Activator};

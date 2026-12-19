@@ -94,6 +94,14 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
         .map_err(|e| StepError::retry("load", crate::diag::cap(e)))
 }
 
+async fn hot_write_root(edge: &Edge) -> Result<Option<std::path::PathBuf>, StepError> {
+    if edge.storage.ssd.is_none() {
+        return Ok(store::hot_write_root(edge));
+    }
+    let storage = Arc::clone(&edge.storage);
+    blocking(move || store::resolve_hot_root(&storage)).await
+}
+
 /// What a loader needs for one bundle head.
 pub struct Loader<'a> {
     pub edge: &'a Edge,
@@ -207,8 +215,8 @@ impl Loader<'_> {
 
     /// Fetches blob `id` (at most `max` bytes: a size reserved ahead, or a [`Self::cap`]).
     async fn hot_blob(&self, id: &str, max: u64) -> Result<Vec<u8>, StepError> {
+        let write = hot_write_root(self.edge).await?;
         let read = store::hot_read_roots(self.edge);
-        let write = store::hot_write_root(self.edge);
         store::fetch_bytes(
             self.edge,
             &read,
@@ -313,8 +321,8 @@ impl Loader<'_> {
                 )
                 .await?
             } else {
+                let write = hot_write_root(self.edge).await?;
                 let read = store::hot_read_roots(self.edge);
-                let write = store::hot_write_root(self.edge);
                 store::fetch_local(
                     self.edge,
                     &read,
@@ -410,7 +418,7 @@ impl Loader<'_> {
         let Some(o) = &self.head.head.overrides else {
             return;
         };
-        let Some(write) = store::hot_write_root(self.edge) else {
+        let Ok(Some(write)) = hot_write_root(self.edge).await else {
             return;
         };
         let read = store::hot_read_roots(self.edge);
@@ -1028,8 +1036,8 @@ pub async fn admit_whole(
 
 /// Fetches and parses a bundle head (`bundles/<bundle>/heads/<id>.json`), verifying its id.
 pub async fn fetch_head(edge: &Edge, bundle: &str, id: &str) -> Result<HeadInfo, StepError> {
+    let write = hot_write_root(edge).await?;
     let read = store::hot_read_roots(edge);
-    let write = store::hot_write_root(edge);
     let bytes = store::fetch_bytes(
         edge,
         &read,
