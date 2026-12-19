@@ -42,6 +42,7 @@ import {
   isManagement,
   link,
   livePathOf,
+  navigationIndex,
   pages,
   readLiveRoute,
   TIME_SCOPED_PAGES,
@@ -980,13 +981,6 @@ function useLiveShortcuts(
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [active, inspecting, onOpenFinder, onDismissInspector]);
-}
-
-function navigationIndex(state: unknown): number | undefined {
-  if (state && typeof state === "object" && "picketIndex" in state && typeof state.picketIndex === "number") {
-    return state.picketIndex;
-  }
-  return undefined;
 }
 
 // Tracks this window's active history entry index so a cancelled Back/Forward traversal returns here.

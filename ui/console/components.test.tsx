@@ -8,6 +8,7 @@ import { BrowserIntegration } from "./browser";
 import { hasDraft, useDiscardPrompt } from "./drafts";
 import { preset, session, type Go } from "./model";
 import { TimePicker } from "./period";
+import { ListSearch } from "./primitives";
 import { Backup, LanCA } from "./recovery";
 import { revealSetting } from "./setting-search";
 import { SystemStatus } from "./status";
@@ -19,6 +20,7 @@ const noopGo: Go = Object.assign(() => {}, {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  window.history.replaceState(null, "", "/");
 });
 
 describe("BrowserIntegration, Backup, LanCA, and SystemStatus components", () => {
@@ -287,5 +289,201 @@ describe("draft guards, TimePicker, and revealSetting accessibility", () => {
     expect(details.open).toBe(true);
     expect(document.activeElement).toBe(input);
     expect(revealSetting(root, "Nonexistent field")).toBe(false);
+  });
+});
+
+describe("ListSearch IME composition handling", () => {
+  function SearchHarness({
+    initial = "",
+    onCommit,
+  }: {
+    initial?: string;
+    onCommit: (value: string) => void;
+  }) {
+    const [value, setValue] = useState(initial);
+    return (
+      <>
+        <ListSearch
+          label="Search feeds"
+          value={value}
+          onChange={(e) => {
+            setValue(e.target.value);
+            onCommit(e.target.value);
+          }}
+        />
+        <button type="button" onClick={() => setValue("")}>
+          Reset externally
+        </button>
+        <button type="button" onClick={() => setValue("manual")}>
+          Restore manual
+        </button>
+      </>
+    );
+  }
+
+  it("defers onChange during IME composition, commits once on compositionend, and ignores cancelled no-op edits", () => {
+    const committed: string[] = [];
+    render(<SearchHarness onCommit={(v) => committed.push(v)} />);
+    const input = screen.getByLabelText<HTMLInputElement>("Search feeds");
+
+    fireEvent.compositionStart(input);
+    fireEvent.input(input, { target: { value: "に" }, isComposing: true });
+    expect(input.value).toBe("に");
+    expect(committed).toEqual([]);
+
+    fireEvent.input(input, { target: { value: "にほ" }, isComposing: true });
+    expect(input.value).toBe("にほ");
+    expect(committed).toEqual([]);
+
+    // Commit via compositionend, followed by a Safari/Firefox-style insertFromComposition input.
+    fireEvent.compositionEnd(input, { data: "日本", target: { value: "日本" } });
+    fireEvent.input(input, { inputType: "insertFromComposition", target: { value: "日本" } });
+    expect(input.value).toBe("日本");
+    expect(committed).toEqual(["日本"]);
+
+    // Subsequent non-IME typing commits immediately.
+    fireEvent.change(input, { target: { value: "日本a" } });
+    expect(input.value).toBe("日本a");
+    expect(committed).toEqual(["日本", "日本a"]);
+
+    // Cancelling composition back to the existing value does not trigger a redundant onChange.
+    fireEvent.compositionStart(input);
+    fireEvent.input(input, { target: { value: "日本aに" }, isComposing: true });
+    fireEvent.compositionEnd(input, { data: "", target: { value: "日本a" } });
+    fireEvent.input(input, { inputType: "insertFromComposition", target: { value: "日本a" } });
+    expect(input.value).toBe("日本a");
+    expect(committed).toEqual(["日本", "日本a"]);
+  });
+
+  it("defers native isComposing inputs without compositionstart and commits once on compositionend or plain change", () => {
+    const committed: string[] = [];
+    render(<SearchHarness onCommit={(v) => committed.push(v)} />);
+    const input = screen.getByLabelText<HTMLInputElement>("Search feeds");
+
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    expect(setValue).toBeTypeOf("function");
+    setValue?.call(input, "に");
+    fireEvent(input, new InputEvent("input", { bubbles: true, isComposing: true }));
+    expect(input.value).toBe("に");
+    expect(committed).toEqual([]);
+
+    fireEvent.compositionEnd(input, { data: "日本", target: { value: "日本" } });
+    fireEvent.input(input, { inputType: "insertFromComposition", target: { value: "日本" } });
+    expect(committed).toEqual(["日本"]);
+    expect(input.value).toBe("日本");
+
+    // Also commits if a subsequent non-composing change arrives with no compositionend.
+    setValue?.call(input, "日本に");
+    fireEvent(input, new InputEvent("input", { bubbles: true, isComposing: true }));
+    expect(input.value).toBe("日本に");
+    expect(committed).toEqual(["日本"]);
+
+    fireEvent.change(input, { target: { value: "日本東京" } });
+    expect(committed).toEqual(["日本", "日本東京"]);
+    expect(input.value).toBe("日本東京");
+  });
+
+  it.each(["during", "after"] as const)(
+    "discards an IME completion %s Browser Back and accepts a new composition on the restored input",
+    (timing) => {
+      const committed: string[] = [];
+      window.history.replaceState({ picketIndex: 0 }, "", "/feeds?q=manual");
+      window.history.pushState({ picketIndex: 1 }, "", "/feeds");
+
+      let abandoned: HTMLInputElement | null = null;
+      const finish = () => {
+        if (!abandoned) return;
+        fireEvent.compositionEnd(abandoned, { data: "日本", target: { value: "日本" } });
+        fireEvent.input(abandoned, { inputType: "insertFromComposition", target: { value: "日本" } });
+        fireEvent.blur(abandoned);
+      };
+      // Register BEFORE render so the "during" case runs ahead of ListSearch's popstate listener,
+      // exercising the sameHistoryEntry + abandoned-input guards before ListSearch unmounts the input.
+      const onEarlyPop = () => {
+        window.removeEventListener("popstate", onEarlyPop);
+        finish();
+      };
+      if (timing === "during") {
+        window.addEventListener("popstate", onEarlyPop);
+      }
+
+      try {
+        render(<SearchHarness initial="" onCommit={(v) => committed.push(v)} />);
+
+        abandoned = screen.getByLabelText<HTMLInputElement>("Search feeds");
+        fireEvent.compositionStart(abandoned);
+        fireEvent.input(abandoned, { target: { value: "に" }, isComposing: true });
+        expect(abandoned.value).toBe("に");
+        expect(committed).toEqual([]);
+
+        // Simulate Browser Back restoring entry 0 (?q=manual) synchronously before popstate fires.
+        window.history.replaceState({ picketIndex: 0 }, "", "/feeds?q=manual");
+        fireEvent(window, new PopStateEvent("popstate", { state: { picketIndex: 0 } }));
+        fireEvent.click(screen.getByRole("button", { name: "Restore manual" }));
+        if (timing === "after") finish();
+
+        const restored = screen.getByLabelText<HTMLInputElement>("Search feeds");
+        expect(restored).not.toBe(abandoned);
+        expect(restored.value).toBe("manual");
+        expect(committed).toEqual([]);
+
+        fireEvent.compositionStart(restored);
+        fireEvent.input(restored, { target: { value: "東京" }, isComposing: true });
+        expect(committed).toEqual([]);
+        fireEvent.compositionEnd(restored, { data: "東京", target: { value: "東京" } });
+        expect(restored.value).toBe("東京");
+        expect(committed).toEqual(["東京"]);
+      } finally {
+        window.removeEventListener("popstate", onEarlyPop);
+      }
+    },
+  );
+
+  it("abandons an active IME composition on Back even when the restored route keeps the same search value", () => {
+    const committed: string[] = [];
+    window.history.replaceState({ picketIndex: 0 }, "", "/feeds?q=manual");
+    window.history.pushState({ picketIndex: 1 }, "", "/feeds/manual-block?q=manual");
+    render(<SearchHarness initial="manual" onCommit={(v) => committed.push(v)} />);
+
+    const abandoned = screen.getByLabelText<HTMLInputElement>("Search feeds");
+    fireEvent.compositionStart(abandoned);
+    fireEvent.input(abandoned, { target: { value: "に" }, isComposing: true });
+    expect(abandoned.value).toBe("に");
+
+    window.history.replaceState({ picketIndex: 0 }, "", "/feeds?q=manual");
+    fireEvent(window, new PopStateEvent("popstate", { state: { picketIndex: 0 } }));
+    fireEvent.compositionEnd(abandoned, { data: "日本", target: { value: "日本" } });
+
+    const restored = screen.getByLabelText<HTMLInputElement>("Search feeds");
+    expect(restored).not.toBe(abandoned);
+    expect(restored.value).toBe("manual");
+    expect(committed).toEqual([]);
+  });
+
+  it("abandons an active IME composition on external value resets but preserves it across same-entry replaceState", () => {
+    const committed: string[] = [];
+    window.history.replaceState({ picketIndex: 3 }, "", "/queries?from=1");
+    render(<SearchHarness initial="manual" onCommit={(v) => committed.push(v)} />);
+
+    // Same-entry replaceState (such as Follow advancing a relative time window) must not cancel IME.
+    let input = screen.getByLabelText<HTMLInputElement>("Search feeds");
+    fireEvent.compositionStart(input);
+    fireEvent.input(input, { target: { value: "に" }, isComposing: true });
+    window.history.replaceState({ picketIndex: 3 }, "", "/queries?from=2");
+    fireEvent.compositionEnd(input, { data: "日本", target: { value: "日本" } });
+    expect(committed).toEqual(["日本"]);
+    expect(input.value).toBe("日本");
+
+    // External reset (such as Clear filter) detaches the composing input and shows the reset value.
+    const composing = screen.getByLabelText<HTMLInputElement>("Search feeds");
+    fireEvent.compositionStart(composing);
+    fireEvent.input(composing, { target: { value: "にほ" }, isComposing: true });
+    fireEvent.click(screen.getByRole("button", { name: "Reset externally" }));
+    fireEvent.compositionEnd(composing, { data: "東京", target: { value: "東京" } });
+
+    input = screen.getByLabelText<HTMLInputElement>("Search feeds");
+    expect(input).not.toBe(composing);
+    expect(input.value).toBe("");
+    expect(committed).toEqual(["日本"]);
   });
 });

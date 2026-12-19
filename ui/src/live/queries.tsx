@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
-import { Download, Globe, Search } from "lucide-react";
+import { Download, Globe } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import { client, saveBlob, unwrap } from "@/api/http";
 import { useOpenAlerts } from "@/api/queries/alerts";
@@ -18,7 +18,7 @@ import {
   toUrlInstant,
   type RelativePreset,
 } from "@/lib/time-range";
-import { Choice, Note, State, type ChoiceOption } from "../../console/primitives";
+import { Choice, ListSearch, Note, State, type ChoiceOption } from "../../console/primitives";
 import { cleanLiveFilters, fmt, names, type LinkProps, type LiveFilters } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 
@@ -318,16 +318,12 @@ function QueriesToolbar({
         options={bundleOptions(bundles, "All queries (no trial filter)", wouldBlock)}
         onChange={onWouldBlockChange}
       />
-      <label className="source-search">
-        <Search />
-        <input
-          type="search"
-          aria-label="Filter by domain"
-          placeholder="Domain (e.g. ads.example)"
-          value={qname}
-          onChange={(e) => onQnameChange(e.target.value)}
-        />
-      </label>
+      <ListSearch
+        label="Filter by domain"
+        placeholder="Domain (e.g. ads.example)"
+        value={qname}
+        onChange={(e) => onQnameChange(e.target.value)}
+      />
       {qname.trim() !== "" && (
         <Choice
           label="Name match"
@@ -340,15 +336,13 @@ function QueriesToolbar({
           onChange={(v) => onMatchChange(v as MatchMode)}
         />
       )}
-      <label className="source-search">
-        <input
-          type="search"
-          aria-label="Source address"
-          placeholder="Source IP"
-          value={sourceAddr}
-          onChange={(e) => onSourceAddrChange(e.target.value)}
-        />
-      </label>
+      <ListSearch
+        icon={false}
+        label="Source address"
+        placeholder="Source IP"
+        value={sourceAddr}
+        onChange={(e) => onSourceAddrChange(e.target.value)}
+      />
       <button
         type="button"
         className="tool"

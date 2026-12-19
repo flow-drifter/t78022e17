@@ -1174,14 +1174,20 @@ test("demo feed search and provider filters update counts, Back/Forward preserve
   const providerCount = await rows.count();
   assert.ok(providerCount > 0 && providerCount < totalCount, `provider filter count ${providerCount} vs total ${totalCount}`);
 
-  // Open text filter popover and verify committed non-ASCII text insertion (mid-composition deferral tracked in #1024).
+  // Open text filter popover and verify IME pre-edit text is deferred until compositionend.
   await page.getByRole("button", { name: "Filter", exact: true }).click();
   const input = page.getByLabel("Search feeds");
   await input.focus();
 
   const ime = await page.context().newCDPSession(page);
-  await ime.send("Input.imeSetComposition", { text: "に", selectionStart: 1, selectionEnd: 1 });
-  await ime.send("Input.imeSetComposition", { text: "にほ", selectionStart: 2, selectionEnd: 2 });
+  for (const text of ["に", "にほ"]) {
+    await ime.send("Input.imeSetComposition", { text, selectionStart: text.length, selectionEnd: text.length });
+  }
+  await page.waitForTimeout(250);
+  assert.equal(await input.inputValue(), "にほ");
+  assert.equal(new URLSearchParams(new URL(page.url()).hash.split("?")[1]).has("q"), false);
+  assert.equal(await rows.count(), providerCount);
+
   await ime.send("Input.insertText", { text: "日本" });
   assert.equal(await input.inputValue(), "日本");
   await page.waitForFunction(() => new URLSearchParams(location.hash.split("?")[1]).get("q") === "日本");
@@ -1222,6 +1228,127 @@ test("demo feed search and provider filters update counts, Back/Forward preserve
   await page.waitForFunction(() => new URLSearchParams(location.hash.split("?")[1]).get("quick") === "All");
   assert.equal(await rows.count(), totalCount);
   assert.deepEqual(errors, []);
+});
+
+test("Back abandons an active IME composition in demo and live search filters and restores the previous URL filter", async (t) => {
+  // 1. Demo console: Back from a second history entry with the same q=manual and from an unfiltered #feeds view.
+  const demoPage = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  t.after(() => demoPage.close());
+  const demoErrors = attachDemoErrorListeners(demoPage);
+  demoPage.setDefaultTimeout(10_000);
+
+  await demoPage.goto(demoURL + "#feeds?q=manual");
+  await demoPage.locator("main.workspace h1", { hasText: "Feeds" }).waitFor();
+  // Push a second history entry on #feeds that keeps q=manual (e.g. a linked filtered view).
+  await demoPage.goto(demoURL + "#feeds?q=manual&quick=Provider");
+  await demoPage.waitForFunction(() => new URLSearchParams(location.hash.split("?")[1]).get("quick") === "Provider");
+
+  await demoPage.getByRole("button", { name: "Filter", exact: true }).click();
+  const demoInput = demoPage.getByLabel("Search feeds");
+  await demoInput.focus();
+  await demoInput.evaluate((el) => el.select());
+  const demoIme = await demoPage.context().newCDPSession(demoPage);
+  await demoIme.send("Input.imeSetComposition", { text: "に", selectionStart: 1, selectionEnd: 1 });
+  assert.equal(await demoInput.inputValue(), "に");
+  assert.equal(new URLSearchParams(new URL(demoPage.url()).hash.split("?")[1]).get("q"), "manual");
+
+  await demoPage.goBack();
+  await demoPage.waitForFunction(() => location.hash === "#feeds?q=manual");
+  await demoIme.send("Input.insertText", { text: "日本" });
+  assert.equal(await demoInput.inputValue(), "manual");
+  assert.equal(new URL(demoPage.url()).hash, "#feeds?q=manual");
+
+  await demoInput.fill("hagezi");
+  await demoPage.waitForFunction(() => new URLSearchParams(location.hash.split("?")[1]).get("q") === "hagezi");
+
+  // Navigating to unfiltered #feeds and going Back during IME composition restores q=hagezi cleanly.
+  await demoPage.locator("nav.sidebar").getByRole("link", { name: "Feeds" }).click();
+  await demoPage.waitForFunction(() => location.hash === "#feeds");
+  await demoPage.getByRole("button", { name: "Filter", exact: true }).click();
+  await demoInput.focus();
+  await demoIme.send("Input.imeSetComposition", { text: "にほ", selectionStart: 2, selectionEnd: 2 });
+  assert.equal(await demoInput.inputValue(), "にほ");
+  assert.equal(new URL(demoPage.url()).hash, "#feeds");
+
+  await demoPage.goBack();
+  await demoPage.waitForFunction(() => location.hash === "#feeds?q=hagezi");
+  await demoIme.send("Input.insertText", { text: "日本" });
+  assert.equal(await demoInput.inputValue(), "hagezi");
+  assert.equal(new URL(demoPage.url()).hash, "#feeds?q=hagezi");
+  assert.deepEqual(demoErrors, []);
+
+  // 2. Live console: Diagnostics search defers URL & API fetches until compositionend, and Back abandons pre-edit.
+  const livePage = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  t.after(() => livePage.close());
+  livePage.setDefaultTimeout(10_000);
+  const liveErrors = [];
+  livePage.on("pageerror", (error) => liveErrors.push(error.message));
+  livePage.on("console", (message) => {
+    if (message.type() === "error") liveErrors.push(message.text());
+  });
+  await installLiveCoreStub(livePage, { startSignedIn: true });
+
+  await livePage.goto(liveURL + "/diagnostics/core?q=ready");
+  await livePage.getByRole("heading", { name: "Diagnostics", level: 1 }).waitFor();
+  await livePage.getByText("live admin endpoint ready").waitFor();
+
+  // Navigate to unfiltered Diagnostics via the Manage nav link and wait for its unfiltered fetch to settle.
+  const unfilteredResponse = livePage.waitForResponse((res) => {
+    const u = new URL(res.url());
+    return res.request().method() === "GET" && u.pathname === "/api/ui/v1/diagnostics/core" && !u.searchParams.has("q");
+  });
+  await livePage.locator("nav.manage-nav").getByRole("link", { name: "Diagnostics" }).click();
+  await unfilteredResponse;
+  await livePage.waitForFunction(() => location.pathname.startsWith("/diagnostics") && location.search === "");
+
+  const imeDiagQueries = [];
+  const trackDiagRequest = (req) => {
+    if (req.method() !== "GET") return;
+    const u = new URL(req.url());
+    if (u.pathname === "/api/ui/v1/diagnostics/core") {
+      imeDiagQueries.push(u.searchParams.get("q"));
+    }
+  };
+  livePage.on("request", trackDiagRequest);
+
+  const liveInput = livePage.getByLabel("Search logs");
+  await liveInput.focus();
+  const liveIme = await livePage.context().newCDPSession(livePage);
+  for (const text of ["に", "にほ"]) {
+    await liveIme.send("Input.imeSetComposition", { text, selectionStart: text.length, selectionEnd: text.length });
+  }
+  await livePage.waitForTimeout(250);
+  livePage.off("request", trackDiagRequest);
+  assert.equal(await liveInput.inputValue(), "にほ");
+  assert.equal(new URL(livePage.url()).searchParams.has("q"), false);
+  assert.deepEqual(
+    imeDiagQueries,
+    [],
+    "mid-composition pre-edit must not trigger diagnostics API fetches",
+  );
+
+  await livePage.goBack();
+  await livePage.waitForFunction(() => new URLSearchParams(location.search).get("q") === "ready");
+  await liveIme.send("Input.insertText", { text: "日本" });
+  assert.equal(await liveInput.inputValue(), "ready");
+  assert.equal(new URL(livePage.url()).search, "?q=ready");
+
+  // New composition on the restored live search commits once and updates URL + API fetch.
+  await liveInput.focus();
+  await liveInput.evaluate((el) => el.select());
+  await liveIme.send("Input.imeSetComposition", { text: "とう", selectionStart: 2, selectionEnd: 2 });
+  assert.equal(new URL(livePage.url()).search, "?q=ready");
+  const commitFetch = livePage.waitForRequest(
+    (req) =>
+      req.method() === "GET" &&
+      new URL(req.url()).pathname === "/api/ui/v1/diagnostics/core" &&
+      new URL(req.url()).searchParams.get("q") === "東京",
+  );
+  await liveIme.send("Input.insertText", { text: "東京" });
+  await commitFetch;
+  await livePage.waitForFunction(() => new URLSearchParams(location.search).get("q") === "東京");
+  assert.equal(await liveInput.inputValue(), "東京");
+  assert.deepEqual(liveErrors, []);
 });
 
 test("demo global search (Ctrl+K) focuses linked settings, excludes manual feeds from download gates, and fits 320px", async (t) => {
