@@ -305,7 +305,8 @@ export function safetyChecks(s: DemoState, id: string) {
   if (!own) return [];
   const warnOn = (feed: string) => {
     const f = s.feeds.find((x) => x.id === feed);
-    return f ? (f.safety_check_against ?? (f.category === "security" ? ["warn-common"] : [])) : [];
+    if (!f) return [];
+    return f.safety_check_against ?? (f.category === "security" ? ["warn-common"] : []);
   };
   const pairs = s.bundles
     .filter((b) => (b.def.purpose ?? "block") === "block")
