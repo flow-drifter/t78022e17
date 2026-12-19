@@ -227,12 +227,13 @@ async fn advance_until(
             return;
         }
         time.advance(step);
-        let until = tokio::time::Instant::now() + Duration::from_millis(100);
-        while tokio::time::Instant::now() < until {
-            if cond() {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        if common::wait::poll_within(Duration::from_millis(100), || {
+            let ready = cond();
+            async move { ready }
+        })
+        .await
+        {
+            return;
         }
     }
     assert!(cond(), "timed out waiting for {what}");
@@ -463,10 +464,11 @@ async fn sqs_payload_delivery_attributes_failure_backoff_restart_and_full_check_
 
     // Advance 30s (< 1m backoff): must NOT spin-retry even though min_interval is 0s.
     time.advance(Duration::from_secs(30));
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(
-        shared.seen.lock().unwrap().len(),
-        after_fail,
+    assert!(
+        !common::wait::poll_within(Duration::from_millis(150), || async {
+            shared.seen.lock().unwrap().len() > after_fail
+        })
+        .await,
         "backoff must hold failed SQS delivery despite 0s min_interval"
     );
 
@@ -478,10 +480,11 @@ async fn sqs_payload_delivery_attributes_failure_backoff_restart_and_full_check_
     drop(c);
     let c = common::start_core_in(dir, init, payload_opts(&srv, &time, Arc::clone(&shared))).await;
     assert_eq!(pending_payload_count(&c, "p").await, 1);
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(
-        shared.seen.lock().unwrap().len(),
-        after_fail,
+    assert!(
+        !common::wait::poll_within(Duration::from_millis(150), || async {
+            shared.seen.lock().unwrap().len() > after_fail
+        })
+        .await,
         "restarted Core must keep honoring persisted sqs_retry_at backoff"
     );
 

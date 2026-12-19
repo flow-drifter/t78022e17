@@ -107,7 +107,7 @@ reads the outcome from its output or the `runs` table. `PICKET_PROVIDER_RUN_LOG`
   - `secret_access_key`: `${secret:name}` (never a literal value).
   - `match` (optional): list of `{path, is}` JSONPath conditions (up to 16), all of which must hold for a message to trigger a check. An SNS notification's `Message` string is parsed and matched in place of its envelope. Omit or leave empty to trigger on every message.
   - `backstop` (optional): fallback check interval when the queue is idle (`1m`–`7d`, default `1h`).
-  - `min_interval` (optional): minimum interval between two checks (`0s`–`7d`, default `2m`).
+  - `min_interval` (optional): minimum interval between two checks (`1m`–`7d`, or `0s`–`7d` for modules opting into `DownloadModule::receives_sqs_messages()`; default `2m`).
   - `proxy` (optional): proxy for SQS requests (no direct fallback). Omit for direct HTTPS. SQS always uses the public Mozilla roots.
 
 ## SQS trigger

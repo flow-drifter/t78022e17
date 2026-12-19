@@ -1012,10 +1012,10 @@ async fn sqs_validation_proxy_and_interval_collect() {
             "sqs.match[0]",
         ),
         (
-            "long-min.json",
-            base_sqs_cfg(json!([]), "8d", "1h"),
+            "short-min.json",
+            base_sqs_cfg(json!([]), "30s", "1h"),
             &[],
-            "sqs.min_interval must be 0s–7d",
+            "sqs.min_interval must be 1m–7d",
         ),
         (
             "short-backstop.json",
