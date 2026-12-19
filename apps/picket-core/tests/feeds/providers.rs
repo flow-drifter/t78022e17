@@ -4401,3 +4401,93 @@ async fn http_archive_capability_and_glob_selection_preserve_existing_membership
         json!([])
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn edited_provider_checks_the_saved_source_and_keeps_selected_files() {
+    use picket_provider_sdk::testkit::tar;
+
+    let server = TestServer::start(&["lists.example"], |req| {
+        let body: &[u8] = match req.path.as_str() {
+            "/old" => b"||old.example^\n",
+            "/new"
+                if req.header("authorization") == Some("Bearer test-value")
+                    && req.header("accept") == Some("application/x-tar") =>
+            {
+                b"||new.example^\n"
+            }
+            _ => return Reply::status(403),
+        };
+        Reply::ok(tar(&[(b"list.txt", 0, body), (b"skip.txt", 0, body)]))
+    })
+    .await;
+    let c = core_with(Some(&server), None).await;
+    assert!(
+        put(&c, "/secrets/key", json!({"value":"test-value"}))
+            .await
+            .0
+            .is_success()
+    );
+    let (status, result) = post(
+        &c,
+        "/feed-providers",
+        json!({
+            "id":"lists", "name":"Lists", "module":"http",
+            "config":{"url":"https://lists.example/old", "archive":"tar",
+                "headers":{"Authorization":"Bearer ${secret:key}"}},
+            "files":[{"match":"*.txt","feed":{"format":"adblock"}}], "exclude":["skip.txt"]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{result}");
+    wait_until("initial selection", || async { runs(&c, "lists-list").await > 0 }).await;
+    settle(&c, "lists").await;
+    let mut bundle = get_json(&c, "/bundles/block-common").await;
+    bundle["feeds"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"feed":"lists-list"}));
+    assert_eq!(put(&c, "/bundles/block-common", bundle).await.0, StatusCode::OK);
+
+    let path = "/feed-providers/lists";
+    let resolved = "/feed-providers/lists/resolved";
+    let mut edit = get_json(&c, resolved).await["stored"].clone();
+    assert_eq!(edit["config"]["headers"]["Authorization"], "Bearer ${secret:key}");
+    for (key, value) in [
+        ("url", json!("http://lists.example/new")),
+        ("headers", json!({"Authorization":"literal"})),
+    ] {
+        let mut invalid = edit.clone();
+        invalid["config"][key] = value;
+        assert_eq!(put(&c, path, invalid).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(get_json(&c, resolved).await["stored"], edit);
+    }
+
+    edit["config"]["url"] = json!("https://lists.example/new");
+    edit["config"]["headers"]["Accept"] = json!("application/x-tar");
+    let (status, result) = put(&c, path, edit.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    let saved = get_json(&c, resolved).await;
+    assert_eq!(saved["stored"], edit);
+    assert!(!saved.to_string().contains("test-value"));
+    wait_until("the edited source to be checked", || async {
+        server.seen().iter().any(|r| r.path == "/new")
+    })
+    .await;
+    settle(&c, "lists").await;
+    server.clear();
+    common::feeds::check_now(&c, "lists-list").await;
+    let requests = server.seen();
+    assert!(!requests.is_empty());
+    assert!(requests.iter().all(|r| r.path == "/new"
+        && r.header("authorization") == Some("Bearer test-value")
+        && r.header("accept") == Some("application/x-tar")));
+    assert_eq!(get_json(&c, "/feeds/lists-list").await["file"], "list.txt");
+    assert!(c.state.feeds.def("lists-skip").is_none());
+    assert!(
+        get_json(&c, "/bundles/block-common").await["feeds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["feed"] == "lists-list")
+    );
+}
