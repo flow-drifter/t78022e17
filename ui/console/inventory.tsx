@@ -1,3 +1,4 @@
+import { RelatedList } from "./table";
 import { timestamp, relativeTime } from "./time";
 import { groupBy } from "./group";
 import { NO_DEFAULT } from "../demo/unifi";
@@ -618,11 +619,11 @@ export function DeviceDetails({ d, ctx }: { d: Station; ctx: DetailProps }) {
 }
 export function StationList({ list, go }: { list: Station[]; go: Go }) {
   return list.length ? (
-    <>
+    <RelatedList noun="devices">
       {list.map((d) => (
         <LinkRow key={d.id} go={go} page={"adoption" in d ? "unifi" : "clients"} id={d.id} label={<DeviceLabel device={d} />} />
       ))}
-    </>
+    </RelatedList>
   ) : (
     <p>No devices in this group.</p>
   );

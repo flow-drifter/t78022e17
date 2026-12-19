@@ -100,8 +100,9 @@ export function TimePicker({ range, apply }: Props) {
     >
       <Popover.Trigger className="period" aria-label="Time range" title={fullTime(range.from) + " – " + fullTime(range.to)}>
         <Clock3 />
-        {rangeLabel(range)}
-        {!range.hours && <span>{interval}</span>}
+        <span className="range-label">{rangeLabel(range)}</span>
+        <span className="short-range">{range.hours ? `${range.hours}h` : "Custom"}</span>
+        {!range.hours && <span className="interval">{interval}</span>}
         <ChevronDown size={14} />
       </Popover.Trigger>
       <Popover.Portal>

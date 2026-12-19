@@ -1,3 +1,4 @@
+import { RelatedList } from "./table";
 import { escapeControl } from "../src/lib/text";
 import { required } from "../demo/required";
 import { timestamp, relativeTime } from "./time";
@@ -302,9 +303,11 @@ export function ProfileDetails({ p, ctx }: { p: Profile; ctx: DetailProps }) {
             "Assignments",
             <>
               <Section title="Network defaults">
-                {networks.map((n) => (
-                  <LinkRow key={n.id} id={n.id} page="networks" go={go} icon={<icons.networks />} label={n.name} />
-                ))}
+                <RelatedList noun="networks">
+                  {networks.map((n) => (
+                    <LinkRow key={n.id} id={n.id} page="networks" go={go} icon={<icons.networks />} label={n.name} />
+                  ))}
+                </RelatedList>
                 {!networks.length && <p>No network uses this default.</p>}
               </Section>
               <Section title="Client Devices">
@@ -447,9 +450,11 @@ export function FeedDetails({ f, ctx }: { f: Feed; ctx: DetailProps }) {
                 {canTrial && <StartTrial feed={f} ctx={ctx} />}
               </QuickActions>}
               <Section title="Bundles using this feed">
-                {used.map((b) => (
-                  <LinkRow key={b.id} go={go} page="bundles" id={b.id} label={b.name} meta={b.trial_profile && "Trial"} icon={<icons.bundles />} />
-                ))}
+                <RelatedList noun="bundles">
+                  {used.map((b) => (
+                    <LinkRow key={b.id} go={go} page="bundles" id={b.id} label={b.name} meta={b.trial_profile && "Trial"} icon={<icons.bundles />} />
+                  ))}
+                </RelatedList>
                 {!used.length && <p>No bundle uses this feed.</p>}
               </Section>
               <Section title="Query matches" action={<small>{rangeLabel(preset(24))}</small>}>
@@ -601,9 +606,11 @@ export function BundleDetails({ b, ctx }: { b: Bundle; ctx: DetailProps }) {
               {b.purpose !== "ids" && <BundleCheck key={b.id} b={b} ctx={ctx} />}
               {b.purpose === "reference" ? (
                 <Section title="Feeds checked against this bundle">
-                  {sources.map((f) => (
-                    <FeedLink key={f.id} feed={f} go={go} />
-                  ))}
+                  <RelatedList noun="feeds">
+                    {sources.map((f) => (
+                      <FeedLink key={f.id} feed={f} go={go} />
+                    ))}
+                  </RelatedList>
                   {!sources.length && <p>No feeds are checked against this bundle.</p>}
                   <a className="text-link" {...go.link("settings", "safety")}>
                     Safety settings
@@ -612,33 +619,37 @@ export function BundleDetails({ b, ctx }: { b: Bundle; ctx: DetailProps }) {
               ) : (
                 edgeBuild(b) && (
                   <Section title="Profiles using this bundle">
-                    {used.map((p) => (
-                      <LinkRow
-                        key={p.id}
-                        go={go}
-                        page="profiles"
-                        id={p.id}
-                        label={<ProfileLabel data={data} id={p.id} />}
-                        meta={profileRole(p, b.id)}
-                      />
-                    ))}
+                    <RelatedList noun="profiles">
+                      {used.map((p) => (
+                        <LinkRow
+                          key={p.id}
+                          go={go}
+                          page="profiles"
+                          id={p.id}
+                          label={<ProfileLabel data={data} id={p.id} />}
+                          meta={profileRole(p, b.id)}
+                        />
+                      ))}
+                    </RelatedList>
                     {!used.length && <p>No direct profile assignments.</p>}
                   </Section>
                 )
               )}
               {(providers.length > 0 || b.purpose === "lookup_scope") && (
                 <Section title="Lookup providers using this bundle">
-                  {providers.map(({ id, name, values }) => (
-                    <LinkRow
-                      key={id}
-                      go={go}
-                      page="lookups"
-                      id={id}
-                      label={name}
-                      icon={<icons.lookups />}
-                      meta={values.exclude_bundles?.includes(b.id) ? "Skip" : "Include"}
-                    />
-                  ))}
+                  <RelatedList noun="providers">
+                    {providers.map(({ id, name, values }) => (
+                      <LinkRow
+                        key={id}
+                        go={go}
+                        page="lookups"
+                        id={id}
+                        label={name}
+                        icon={<icons.lookups />}
+                        meta={values.exclude_bundles?.includes(b.id) ? "Skip" : "Include"}
+                      />
+                    ))}
+                  </RelatedList>
                   {!providers.length && <p>No providers use this bundle.</p>}
                 </Section>
               )}

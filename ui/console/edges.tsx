@@ -1,3 +1,4 @@
+import { RelatedList } from "./table";
 import { EdgePerformance } from "./performance";
 import { CopyValue } from "./copy";
 import { escapeControl } from "../src/lib/text";
@@ -560,9 +561,11 @@ export function EdgeDetails({ edge, ctx }: Props) {
       <GuardDetails edge={edge} ctx={ctx} />
       {networks.length > 0 && (
         <Section title="Networks">
-          {networks.map((n) => (
-            <LinkRow key={n.id} go={ctx.go} page="networks" id={n.id} label={n.name} icon={<icons.networks />} />
-          ))}
+          <RelatedList noun="networks">
+            {networks.map((n) => (
+              <LinkRow key={n.id} go={ctx.go} page="networks" id={n.id} label={n.name} icon={<icons.networks />} />
+            ))}
+          </RelatedList>
         </Section>
       )}
     </>

@@ -207,10 +207,18 @@ try {
   for (const list of ["clients", "unifi", "networks", "queries", "alerts", "profiles", "feeds", "bundles"]) {
     await nav(list);
     await button("Filter");
-    const search = at(".filter-panel input[type=search]");
-    await search.fill("no-such-option");
-    await at(".filter-results [role=status]").waitFor();
-    await search.fill("");
+    if (list !== "queries") {
+      const search = at(".filter-panel > .source-search input");
+      await search.fill("no-such-record");
+      assert.equal(await at(".grid tbody tr").count(), 0, list);
+      await search.fill("");
+    }
+    const optionSearch = at(".filter-list input[type=search]");
+    if (await optionSearch.count()) {
+      await optionSearch.fill("no-such-option");
+      await at(".filter-results [role=status]").waitFor();
+      await optionSearch.fill("");
+    }
     assert.ok((await at(".filter-results button").count()) > 1, list);
     const option = at(".filter-results button").nth(1);
     const tick = option.locator(".multi-check");

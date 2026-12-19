@@ -192,6 +192,7 @@ function Finder({ data, range, go, close }: { data: Data; range: TimeSpan; go: G
       "alerts",
       ...(Object.keys(catalogPages) as Area[]),
     ] as const) {
+      const first = results.length;
       for (const item of data[page]) {
         const fields = [item.name.replaceAll("[.]", "."), item.id];
         if ("dns_name" in item && item.dns_name) fields.push(item.dns_name);
@@ -201,6 +202,11 @@ function Finder({ data, range, go, close }: { data: Data; range: TimeSpan; go: G
         if (uuid && item.id.toLowerCase().replaceAll("-", "") === uuid) {
           results.unshift({ page, id: item.id, name: item.name });
         } else if (fields.join(" ").toLowerCase().includes(needle)) results.push({ page, id: item.id, name: item.name });
+      }
+      if (!uuid && results.length - first > 5) {
+        const matches = results.splice(first);
+        matches.sort((a, b) => Number(b.name.toLowerCase() === needle) - Number(a.name.toLowerCase() === needle));
+        results.push(...matches.slice(0, 5), { page, name: "Show matches in " + pages[page], search: term.trim() });
       }
     }
     if (uuid) {
@@ -287,7 +293,7 @@ function Finder({ data, range, go, close }: { data: Data; range: TimeSpan; go: G
                   <Icon size={16} /><span>{name}</span><small>{pages[page]} ›</small>
                 </button>
               );
-              const detail = field ? pages[page] : search ? (range.hours ? `Last ${range.hours}h` : "Custom") : id ? pages[page] : "Page";
+              const detail = field ? pages[page] : search && page === "queries" ? (range.hours ? `Last ${range.hours}h` : "Custom") : id ? pages[page] : search ? "Filter" : "Page";
               const feed = page === "feeds" && id && data.feeds.find((f) => f.id === id);
               const alert = page === "alerts" && id && data.alerts.find((a) => a.id === id);
               const device = id && (page === "clients" || page === "unifi") && data[page].find((d) => d.id === id);
@@ -499,7 +505,10 @@ function App() {
     if (freshSearch) startSearch((n) => n + 1);
     if (page !== next.page && (!inManagement || !isManagement(next.page))) setManageMode(undefined);
     const target = queryWindow(next);
-    if (target.period !== period) setWindow(target);
+    if (target.period !== period) {
+      setWindow(target);
+      say("Showing the last 72 hours to include this query.");
+    }
     setRoute(next);
 
     // Embedded previews can have an opaque origin. They still support in-memory navigation.
@@ -963,7 +972,7 @@ function App() {
                 title={createTitle}
                 {...routeLink({ page, search, filters: route.filters, create: true })}
               >
-                <Plus /> <span>{createTitle}</span>
+                <Plus /> <span>New<span className="kind"> {kind}</span></span>
               </a>
             )}
             {page === "queries" && (

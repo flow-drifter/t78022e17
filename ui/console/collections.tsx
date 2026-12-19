@@ -54,6 +54,7 @@ import {
   categoryName,
   feedSource,
   DeviceLabel,
+  ListSearch,
   GatewayLabel,
   UnknownDevice,
   Pop,
@@ -744,6 +745,7 @@ export function Collection({
   );
   const ids = useMemo(() => filtered.map((r) => r.id), [filtered]);
   const current = ids.indexOf(id || "");
+  const [width, measure] = useState(940);
   const start = current >= 0 ? Math.floor(current / limit) * limit : offset >= ids.length ? 0 : offset;
   useEffect(() => {
     order(ids);
@@ -752,14 +754,14 @@ export function Collection({
     const box = frame.current;
     const row = id && box?.querySelector<HTMLElement>("tr[aria-selected=true]");
     if (!row || !box) return;
-    // Follow previous/next only outside the viewport. Clicking a partially
-    // visible row must preserve both scroll axes underneath the inspector.
+    // Preserve the scroll position when clicking a partially visible row.
+    if (row.matches(":hover, :focus-within")) return;
     const view = box.getBoundingClientRect();
     const bounds = row.getBoundingClientRect();
     const top = view.top + (box.querySelector("thead")?.clientHeight ?? 0);
-    if (bounds.bottom <= top) box.scrollTop += bounds.top - top;
-    if (bounds.top >= view.bottom) box.scrollTop += bounds.bottom - view.bottom;
-  }, [id, start]);
+    if (bounds.top < top) box.scrollTop += bounds.top - top;
+    else if (bounds.bottom > view.bottom) box.scrollTop += bounds.bottom - view.bottom;
+  }, [id, start, width]);
   function reset() {
     setOffset(0);
     if (frame.current) frame.current.scrollTop = 0;
@@ -767,7 +769,6 @@ export function Collection({
   const visible = headers
     .map(([title, width, priority = 0, right], i) => ({ title, width, priority, right, i }))
     .filter((c) => !hide.includes(c.i));
-  const [width, measure] = useState(940);
   useEffect(() => {
     const observer = new ResizeObserver(([e]) => {
       if (e) measure(e.contentRect.width);
@@ -895,7 +896,16 @@ export function Collection({
             buttonClass="tool"
           >
             {page === "queries" && searchChip}
-            <FilterPanel groups={groups} selected={selected} onChange={changeFilter} clear={clearFilters} />
+            <FilterPanel
+              groups={groups}
+              selected={selected}
+              onChange={changeFilter}
+              clear={clearFilters}
+              search={page !== "queries" && (
+                <ListSearch label={"Search " + pages[page].toLowerCase()} value={search}
+                  onChange={(e) => { updateScope(e.target.value, selected); reset(); }} />
+              )}
+            />
           </Pop>
           <Pop label="Table columns" trigger={<Columns3 size={16} />} buttonClass="tool">
             {headers.map(
@@ -1036,7 +1046,7 @@ export function Collection({
                       <a {...rowLink(r.id)}>
                         {value.text}
                         {inlineFeedStatus && r.values?.status?.includes("Needs attention") && (
-                          <small className="folded-device">{r.cells[1]?.text}</small>
+                          <small className="feed-warning">{r.cells[1]?.text}</small>
                         )}
                         {inlineType && <small className="folded-device">{r.cells[1]?.text}</small>}
                         {inlineGuard && r.cells[2]?.key !== "—" && (

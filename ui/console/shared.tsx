@@ -31,6 +31,7 @@ import {
   Shuffle,
   ChartGantt,
   FileSearch,
+  Search,
   RotateCcwClock,
   Settings,
   Network,
@@ -455,13 +456,37 @@ export function GatewayLabel({ data, edge, go }: { data: Data; edge: string; go?
   const gateway = data.unifi.find((d) => d.id === gatewayId);
   return gateway ? <DeviceLabel device={gateway} go={go} /> : data.edge(edge);
 }
+export function ListSearch({ label, ...props }: ComponentProps<"input"> & { label: string }) {
+  return (
+    <label className="source-search">
+      <Search />
+      <input type="search" aria-label={label} placeholder={label} {...props} />
+    </label>
+  );
+}
+
+function ProfileChoices({ data, profiles }: { data: Data; profiles: { id?: string }[] }) {
+  const [search, setSearch] = useState("");
+  const term = search.trim().toLowerCase();
+  const ids = new Set(profiles.map((p) => p.id));
+  const visible = data.profiles.filter((p) => ids.has(p.id) && p.name.toLowerCase().includes(term));
+  return <>
+    {profiles.length > 10 && <ListSearch label="Search profiles" value={search} onChange={(e) => setSearch(e.target.value)} />}
+    <div className="scope-profiles">
+      {visible.map((p) => <ProfileLabel key={p.id} id={p.id} data={data} />)}
+      {!visible.length && <p>No matching profiles</p>}
+    </div>
+  </>;
+}
+
 export function profileChips(data: Data, profiles: { id?: string }[], label: string) {
   if (!profiles.length) return "No profiles";
-  const chips = profiles.map((p) => <ProfileLabel key={p.id} id={p.id} data={data} />);
-  return profiles.length <= 3 ? <span className="chips">{chips}</span> : (
+  return profiles.length <= 3 ? (
+    <span className="chips">{profiles.map((p) => <ProfileLabel key={p.id} id={p.id} data={data} />)}</span>
+  ) : (
     <Pop label={label} buttonClass="text-link"
       trigger={<>{profiles.length} profiles <ChevronDown size={14} aria-hidden /></>}>
-      <div className="scope-profiles">{chips}</div>
+      <ProfileChoices data={data} profiles={profiles} />
     </Pop>
   );
 }

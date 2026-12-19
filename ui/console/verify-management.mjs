@@ -215,6 +215,8 @@ try {
     await btn(publish);
     const targets = () => at(".log-lines tbody small").allTextContents();
     assert.deepEqual([...new Set(await targets())], [publish]);
+    assert.equal(await field("Search components").inputValue(), "publish");
+    await fill("Search components", "hub");
     await btn(hub);
     assert.deepEqual(new Set(await targets()), new Set([publish, hub]));
     await btn("Severity");

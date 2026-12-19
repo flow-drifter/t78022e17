@@ -1,3 +1,4 @@
+import { RelatedList } from "./table";
 import { dnsGroups, groupSettings, validateDnsGroups } from "./dns-groups";
 import { timestamp, relativeTime } from "./time";
 import { EndpointHealth, Failover, ServerList } from "./upstreams";
@@ -863,34 +864,36 @@ export function CatalogDetails(props: Props) {
                 <Section title="Usage">
                   {page !== "lookups" && <p>{specs[page].description}</p>}
                   {!profiles.length && !links.length && !gateways.length && !settings.length && <p>No linked records.</p>}
-                  {settings.map(({ section, name }) => (
-                    <LinkRow key={section} go={go} page="settings" id={section} label={name} meta="Global settings" />
-                  ))}
-                  {gateways.map((e) => (
-                    <LinkRow key={e.id} go={go} showType page="unifi" id={e.gatewayId} label={<GatewayLabel data={data} edge={e.id} />} />
-                  ))}
+                  <RelatedList noun="records">
+                    {settings.map(({ section, name }) => (
+                      <LinkRow key={section} go={go} page="settings" id={section} label={name} meta="Global settings" />
+                    ))}
+                    {gateways.map((e) => (
+                      <LinkRow key={e.id} go={go} showType page="unifi" id={e.gatewayId} label={<GatewayLabel data={data} edge={e.id} />} />
+                    ))}
 
-                  {profiles.map((p) => (
-                    <LinkRow
-                      key={p.id}
-                      go={go}
-                      page="profiles"
-                      id={p.id}
-                      label={<ProfileLabel id={p.id} data={data} />}
-                      showType
-                    />
-                  ))}
-                  {links.map(({ area, r }) => (
-                    <LinkRow
-                      key={area + r.id}
-                      page={area}
-                      id={r.id}
-                      label={r.name}
-                      go={go}
-                      showType
-                      icon={createElement(icons[area])}
-                    />
-                  ))}
+                    {profiles.map((p) => (
+                      <LinkRow
+                        key={p.id}
+                        go={go}
+                        page="profiles"
+                        id={p.id}
+                        label={<ProfileLabel id={p.id} data={data} />}
+                        showType
+                      />
+                    ))}
+                    {links.map(({ area, r }) => (
+                      <LinkRow
+                        key={area + r.id}
+                        page={area}
+                        id={r.id}
+                        label={r.name}
+                        go={go}
+                        showType
+                        icon={createElement(icons[area])}
+                      />
+                    ))}
+                  </RelatedList>
                 </Section>
                 {page === "secrets" && (
                   <Section title="Secret version">

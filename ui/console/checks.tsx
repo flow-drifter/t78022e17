@@ -1,26 +1,23 @@
 import { escapeControl } from "../src/lib/text";
 import { relativeTime } from "./time";
-import { useState, type ReactNode } from "react";
+import type { ReactNode } from "react";
 import { RotateCcwClock } from "lucide-react";
 import type { CheckView, TypeCounts } from "../src/api/schema";
 import { fmt, preset, rangeLabel, type Feed, type Session } from "./model";
 import { FactList, Section, SettingsGroup } from "./shared";
-import { Pagination } from "./table";
+import { useListPage } from "./table";
 
 const checksPerPage = 5;
 
 function HistoryList<T extends { id: number }>({ rows, noun, render }: {
   rows: T[]; noun: string; render: (row: T) => ReactNode;
 }) {
-  const [offset, setOffset] = useState(0);
-  const count = rows.length;
-  const start = Math.min(offset, Math.floor(Math.max(0, count - 1) / checksPerPage) * checksPerPage);
+  const { items, pager } = useListPage(rows, noun, checksPerPage);
   return <div className="check-history">
     <ol>
-      {rows.slice(start, start + checksPerPage).map((row) => <li key={row.id}>{render(row)}</li>)}
+      {items.map((row) => <li key={row.id}>{render(row)}</li>)}
     </ol>
-    {count > checksPerPage && <Pagination count={count} total={count} start={start}
-      setPage={setOffset} pageSize={checksPerPage} noun={noun} />}
+    {pager}
   </div>;
 }
 

@@ -1,6 +1,6 @@
-import { useState, type ReactNode } from "react";
-import { ArrowLeft, ArrowRight, Search } from "lucide-react";
-import { MultiCheck } from "./shared";
+import { Children, useState, type ReactNode } from "react";
+import { ArrowLeft, ArrowRight } from "lucide-react";
+import { ListSearch, MultiCheck } from "./shared";
 import { fmt } from "./model";
 
 export const filterKinds = [
@@ -49,11 +49,13 @@ export function SelectPage<T extends string | number>({
 function FilterChoices({
   kind,
   options,
+  searchable,
   value,
   onChange,
 }: {
   kind: FilterKind;
   options: FilterOption[];
+  searchable: boolean;
   value: string[];
   onChange: (id: string) => void;
 }) {
@@ -62,19 +64,15 @@ function FilterChoices({
   const results = term ? options.filter((o) => o.text.toLowerCase().includes(term)) : options;
 
   const plural = pluralOf(kind);
-  function choose(id: string) {
-    onChange(id);
-    setSearch("");
-  }
   const choices = (
     <>
       {!term && (
-        <button aria-pressed={!value.length} onClick={() => choose("")}>
+        <button aria-pressed={!value.length} onClick={() => onChange("")}>
           <MultiCheck /> All {plural}
         </button>
       )}
       {results.map(({ id, label }) => (
-        <button key={id} aria-pressed={value.includes(id)} onClick={() => choose(id)}>
+        <button key={id} aria-pressed={value.includes(id)} onClick={() => onChange(id)}>
           <MultiCheck /> {label}
         </button>
       ))}
@@ -83,30 +81,28 @@ function FilterChoices({
   );
   return (
     <div className="filter-list" role="group" aria-label={"Filter by " + kind}>
-      <label className="source-search">
-        <Search />
-        <input
-          type="search"
-          aria-label={"Search " + plural}
-          placeholder={kind === "device" ? "Search by name, IP or MAC" : "Search " + plural}
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && results.length === 1 && results[0] && !e.nativeEvent.isComposing) choose(results[0].id);
-          }}
-        />
-      </label>
+      {searchable && <ListSearch
+        label={"Search " + plural}
+        placeholder={kind === "device" ? "Search by name, IP or MAC" : "Search " + plural}
+        value={search}
+        onChange={(e) => setSearch(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && results.length === 1 && results[0] && !e.nativeEvent.isComposing) onChange(results[0].id);
+        }}
+      />}
       <div className="filter-results">{choices}</div>
     </div>
   );
 }
 
 export function FilterPanel({
+  search,
   groups,
   selected,
   onChange,
   clear,
 }: {
+  search?: ReactNode;
   groups: FilterGroup[];
   selected: Selections;
   onChange: (kind: FilterKind, id: string) => void;
@@ -115,6 +111,7 @@ export function FilterPanel({
   const [current, show] = useState(() => groups.find(({ kind }) => selected[kind]?.length)?.kind ?? groups[0]?.kind);
   return (
     <div className="filter-panel">
+      {search}
       <button className="text-link reset-filters" onClick={clear}>
         Clear all
       </button>
@@ -133,6 +130,7 @@ export function FilterPanel({
           group.kind === current && (
             <FilterChoices
               key={group.kind}
+              searchable={!search || group.options.length > 6}
               {...group}
               value={selected[group.kind] ?? []}
               onChange={(id) => onChange(group.kind, id)}
@@ -191,6 +189,23 @@ export function Pagination({ count, total, start, setPage, noun, action, pageSiz
       )}
     </footer>
   );
+}
+
+// Short inspector lists stay inline. Keep the current page valid when a live
+// update removes the last item on it.
+export function useListPage<T>(rows: T[], noun: string, pageSize: number) {
+  const [offset, setPage] = useState(0);
+  const count = rows.length;
+  const start = Math.min(offset, Math.floor(Math.max(0, count - 1) / pageSize) * pageSize);
+  const pager = count > pageSize && (
+    <Pagination count={count} total={count} start={start} setPage={setPage} pageSize={pageSize} noun={noun} />
+  );
+  return { items: rows.slice(start, start + pageSize), start, pager };
+}
+
+export function RelatedList({ children, noun }: { children: ReactNode; noun: string }) {
+  const { items, pager } = useListPage(Children.toArray(children), noun, 8);
+  return <>{items}{pager}</>;
 }
 
 export function DataTable({

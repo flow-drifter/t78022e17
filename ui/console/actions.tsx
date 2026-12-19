@@ -774,11 +774,13 @@ export function MembershipChoices({
   const byId = new Map(options.map((o) => [o.id, o]));
   const searchLabel = "Search " + title.toLowerCase();
   // Put existing selections first when opening, then keep the rows still while picking.
-  const [pinned, pin] = useState(new Set<string>());
+  const [snapshot, pin] = useState<Set<string>>();
+  const pinned = snapshot ?? new Set(selected);
+  const [search, setSearch] = useState("");
   const items = options.map((o) => o.id).sort((a, b) => Number(pinned.has(b)) - Number(pinned.has(a)));
   const chosen = selected.flatMap((id) => byId.get(id) ?? []);
-  // Keep enough space for a readable feed name beside the source and category.
-  const limit = showAll ? chosen.length : chosen[0]?.icon && chosen.length > 2 ? 1 : 3;
+  // Keep space for an identifiable name when labels are long or include icons.
+  const limit = showAll ? chosen.length : chosen.some((o) => !!o.icon || o.name.length > 13) && chosen.length > 2 ? 1 : 3;
   return (
     <>
       <Combobox.Root
@@ -788,7 +790,12 @@ export function MembershipChoices({
         value={selected}
         onValueChange={select}
         onOpenChange={(open) => {
-          if (open) pin(new Set(selected));
+          pin(open ? new Set(selected) : undefined);
+          if (!open) setSearch("");
+        }}
+        inputValue={search}
+        onInputValueChange={(value, details) => {
+          if (!details.isItemPress) setSearch(value);
         }}
         itemToStringLabel={(id) => byId.get(id)?.name ?? id}
         filter={(id, query) => {
@@ -844,7 +851,7 @@ export function MembershipChoices({
               <Combobox.List aria-label={title}>
                 {(id: string) => {
                   const o = byId.get(id);
-            if (!o) return null;
+                  if (!o) return null;
                   return (
                     <Combobox.Item className="option" key={id} value={id} aria-label={o.name}>
                       <MultiCheck />

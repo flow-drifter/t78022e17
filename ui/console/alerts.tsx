@@ -4,7 +4,7 @@ import { CheckResults } from "./checks";
 import { useState } from "react";
 import { CloudDownload, Network, Download, ArrowUpRight, Check, ShieldBan, RotateCcw, Layers, Shield, Globe, Files, Search } from "lucide-react";
 import { ActionHint, Action, PanelAction, HeldActions, QuickActions, UnavailableAction } from "./actions";
-import { Pagination } from "./table";
+import { Pagination, useListPage } from "./table";
 import { saveFile } from "./recovery";
 import { CheckLists, CurrentLists } from "./query";
 import { assignmentAtQuery, matchesUpdate, fmt, type Data } from "./model";
@@ -103,13 +103,12 @@ export function AlertInspector(props: AlertProps) {
 
 function AlertHistory({ alert, ctx, evidence }: AlertProps & { evidence: Evidence }) {
   const edge = ctx.data.edges.find((e) => e.id === alert.edge);
-  const [offset, setOffset] = useState(0);
   const events = alert.history.toReversed();
   if (alert.kind === "dns_redirect_repaired") {
     const restored = (alert.details as { protected_at?: string } | null)?.protected_at;
     if (restored) events.splice(events.length - 1, 0, { at: restored, change: "repair_verified" });
   }
-  const pageSize = 6;
+  const { items, start, pager } = useListPage(events, "events", 6);
   const logs = ctx.go.link("diagnostics", edge?.online ? edge.id : "core",
     edge ? (edge.online ? "" : edge.id) : alert.feed_provider || alert.feed || "");
   return (
@@ -121,7 +120,7 @@ function AlertHistory({ alert, ctx, evidence }: AlertProps & { evidence: Evidenc
       ]} />
       <div className="check-history">
         <ol>
-          {events.slice(offset, offset + pageSize).map((entry, i) => {
+          {items.map((entry, i) => {
             // Live block events share the query time. Replays happen at feed update time.
             const matches = alert.kind === "category_blocked" && entry.change === "raised"
               ? evidence.items.filter((q) => q.ts === entry.at) : [];
@@ -131,7 +130,7 @@ function AlertHistory({ alert, ctx, evidence }: AlertProps & { evidence: Evidenc
             if (entry.change === "repair_verified") label = "Repair verified";
             if (alert.kind === "edge_fw_ack_late" && entry.change === "resolved" && !alert.resolved_by_hand) label = "Recovered";
             if (entry.change === "raised") {
-              label = offset + i === events.length - 1 ? "Alert opened" : "Detected again";
+              label = start + i === events.length - 1 ? "Alert opened" : "Detected again";
               if (alert.kind === "dns_redirect_repaired") label = "Redirect missing";
               if (alert.kind === "category_blocked") label = "Blocked query";
               if (alert.kind === "category_answered") label = "Feed match";
@@ -141,7 +140,7 @@ function AlertHistory({ alert, ctx, evidence }: AlertProps & { evidence: Evidenc
               }
             }
             return (
-              <li key={offset + i} className="row">
+              <li key={start + i} className="row">
                 {query ? <a className="text-link" {...ctx.go.link("queries", query.id)}>
                   {label} <ArrowUpRight size={14} />
                 </a> : label}
@@ -150,8 +149,7 @@ function AlertHistory({ alert, ctx, evidence }: AlertProps & { evidence: Evidenc
             );
           })}
         </ol>
-        {events.length > pageSize && <Pagination count={events.length} total={events.length} start={offset}
-          setPage={setOffset} pageSize={pageSize} noun="events" />}
+        {pager}
       </div>
     </Section>
   );
