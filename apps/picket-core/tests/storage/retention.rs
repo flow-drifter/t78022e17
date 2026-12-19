@@ -341,7 +341,10 @@ async fn the_reserve_keeps_room_for_the_last_days_builds() {
     assert_eq!(gauge("freed"), Some(m.pages_freed as f64 * page));
     assert_eq!(gauge("free_after"), Some(m.freelist_after as f64 * page));
     assert_eq!(gauge("wal_before"), Some(m.wal_bytes_before as f64));
-    assert_eq!(gauge("wal_after"), Some(m.wal_bytes_after as f64));
+    // A busy checkpoint leaves the WAL in place. Later writes can grow it again after truncation.
+    let cp = m.checkpoint.expect("checkpointed");
+    let expected = if cp.busy { cp.wal_bytes_before } else { 0 };
+    assert_eq!(gauge("wal_after"), Some(expected as f64));
 }
 
 async fn config_changes_named(c: &common::Core, id: &str) -> i64 {
