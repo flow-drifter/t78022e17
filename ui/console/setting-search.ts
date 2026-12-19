@@ -5,10 +5,12 @@ import { hasTransport, presetsFor } from "./layers";
 import { policy, type Data, type Page } from "./model";
 import { settingCaption } from "./shared";
 import { accessFields, corePorts } from "./administration";
+import { fieldPath, revealSetting } from "./setting-focus";
 import { settingsSections } from "./settings";
 
+export { fieldPath, revealSetting };
+
 type Target = { id: string; name: string };
-export const fieldPath = (name: string) => name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/-$/, "");
 export type SettingHit = {
   page: Page;
   name: string;
@@ -195,21 +197,4 @@ export function settingIndex(data: Data) {
     for (const item of data[page]) indexCatalogItem(page, item, add);
   }
   return [...index.values()];
-}
-
-// Use the editor's accessible names for both native controls and composite fields.
-export function revealSetting(root: Element, field: string, fallback?: string): boolean {
-  const name = CSS.escape(field);
-  const group = root.querySelector<HTMLElement>(`[aria-label="${name}"], fieldset[aria-label^="${name} · "]`);
-  const label = [...root.querySelectorAll("label")].find((l) => l.firstChild?.textContent?.trim() === field);
-  const controls = "input:not([type=hidden]),textarea,button:not(.setting-help)";
-  const control = group?.matches(controls) ? group : group?.querySelector<HTMLElement>(controls) ?? label?.control;
-  if (!control) return fallback && fallback !== field ? revealSetting(root, fallback) : false;
-  for (let el = control.parentElement; el; el = el.parentElement) {
-    if (el instanceof HTMLDetailsElement) el.open = true;
-  }
-  control.focus({ preventScroll: true });
-  control.scrollIntoView({ block: "center" });
-  control.animate([{ outline: "2px solid var(--blue)", outlineOffset: "3px" }, { outlineColor: "transparent" }], 1800);
-  return true;
 }

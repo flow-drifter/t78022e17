@@ -1,0 +1,923 @@
+import type {
+  Alert,
+  BundleDef,
+  EdgeView,
+  FeedDef,
+  FeedProviderDef,
+  ForwardZoneDef,
+  LookupProviderDef,
+  NetworkView,
+  PolicyRow,
+  ProfileDef,
+  ProxyDef,
+  SecretView,
+  SeenDevice,
+  SettingsView,
+  SqsQueueDef,
+  TrustStoreDef,
+  UnifiClientView,
+  UnifiDeviceView,
+} from "@/api/types";
+import { displayText, flaggedDomainsOf, unfangDomain } from "@/lib/defang";
+import { escapeControl } from "@/lib/text";
+import { deviceKind } from "../../console/art";
+import { pages, type Page } from "../../console/routes";
+import { fieldPath } from "../../console/setting-focus";
+import { ADMIN_ACCESS_FIELDS, ADMIN_CORE_PORTS } from "./administration";
+import { clientSearchFields, combineClients, type CombinedClientRow } from "./clients";
+import { findGatewayDevice, isPrimaryGatewayDevice } from "./edges";
+import { encodeNetworkKey } from "./networks";
+import { secretDisplayName } from "./references";
+import { LIVE_SETTINGS_FIELDS } from "./settings";
+import { unifiClientKey, unifiClientRowId, unifiDeviceKey, unifiDeviceRowId } from "./unifi-identity";
+
+export interface LiveSettingTarget {
+  id: string;
+  name: string;
+  detail?: string;
+}
+
+export interface LiveSettingHit {
+  page: Page;
+  id?: string;
+  name: string;
+  field: string;
+  fallback?: string;
+  aliases: string;
+  detail: string;
+  targets?: LiveSettingTarget[];
+}
+
+export interface FinderResult {
+  page: Page;
+  name: string;
+  id?: string;
+  search?: string;
+  tab?: "Settings";
+  field?: string;
+  detail: string;
+  severity?: "critical" | "warning" | "info";
+  state?: string;
+  setting?: LiveSettingHit;
+}
+
+export interface FinderData {
+  edges?: EdgeView[];
+  unifiDevices?: UnifiDeviceView[];
+  unifiClients?: UnifiClientView[];
+  seenDevices?: SeenDevice[];
+  seenMore?: boolean;
+  profiles?: ProfileDef[];
+  networks?: NetworkView[];
+  networkPolicies?: PolicyRow[];
+  bundles?: BundleDef[];
+  feeds?: FeedDef[];
+  providers?: FeedProviderDef[];
+  upstreams?: { id?: string; name?: string }[];
+  groups?: { id?: string; name?: string }[];
+  zones?: ForwardZoneDef[];
+  lookups?: LookupProviderDef[];
+  alerts?: Alert[];
+  secrets?: SecretView[];
+  stores?: TrustStoreDef[];
+  proxies?: ProxyDef[];
+  queues?: SqsQueueDef[];
+  settings?: SettingsView;
+}
+
+interface SettingDescriptor {
+  page: Page;
+  section?: string;
+  name: string;
+  field: string;
+  fallback?: string;
+  aliases: string;
+  detail: string;
+}
+
+const SAFETY_SETTING_DESCRIPTORS: readonly SettingDescriptor[] = [
+  {
+    page: "settings",
+    section: "safety",
+    name: "Security",
+    field: "Security",
+    aliases: "safety checks warninglist reference bundles security",
+    detail: "Settings · Safety checks",
+  },
+  {
+    page: "settings",
+    section: "safety",
+    name: "Privacy",
+    field: "Privacy",
+    aliases: "safety checks warninglist reference bundles privacy",
+    detail: "Settings · Safety checks",
+  },
+  {
+    page: "settings",
+    section: "safety",
+    name: "Mixed",
+    field: "Mixed",
+    aliases: "safety checks warninglist reference bundles mixed",
+    detail: "Settings · Safety checks",
+  },
+];
+
+const ADMIN_STATIC_DESCRIPTORS: readonly SettingDescriptor[] = [
+  {
+    page: "admin",
+    name: "Current password",
+    field: "Current password",
+    aliases: "admin password change password",
+    detail: "Administration · Admin password",
+  },
+  {
+    page: "admin",
+    name: "New password",
+    field: "New password",
+    aliases: "admin password change password",
+    detail: "Administration · Admin password",
+  },
+  {
+    page: "admin",
+    name: "Confirm new password",
+    field: "Confirm new password",
+    aliases: "admin password change password",
+    detail: "Administration · Admin password",
+  },
+  {
+    page: "admin",
+    name: "Idle timeout (minutes)",
+    field: "Idle timeout (minutes)",
+    aliases: "session limits idle timeout",
+    detail: "Administration · Session limits",
+  },
+  {
+    page: "admin",
+    name: "Maximum session (minutes)",
+    field: "Maximum session (minutes)",
+    aliases: "session limits lifetime",
+    detail: "Administration · Session limits",
+  },
+  ...ADMIN_ACCESS_FIELDS.map(
+    (label): SettingDescriptor => ({
+      page: "admin",
+      name: label,
+      field: label,
+      aliases: "https tls certificate dns doh dot hostnames",
+      detail: "Administration · HTTPS and DNS",
+    }),
+  ),
+  {
+    page: "admin",
+    name: "Certificate file",
+    field: "Certificate file",
+    aliases: "https tls pem certificate file path",
+    detail: "Administration · HTTPS and DNS",
+  },
+  {
+    page: "admin",
+    name: "Private key file",
+    field: "Private key file",
+    aliases: "https tls pem private key file path",
+    detail: "Administration · HTTPS and DNS",
+  },
+  ...ADMIN_CORE_PORTS.map(
+    ([, label, base]): SettingDescriptor => ({
+      page: "admin",
+      name: label,
+      field: label,
+      aliases: `core ports ${base}`,
+      detail: "Administration · Core ports",
+    }),
+  ),
+  {
+    page: "admin",
+    name: "Release verification keys",
+    field: "Release verification keys",
+    aliases: "instance identity public keys minisign release verification",
+    detail: "Administration · Instance identity",
+  },
+];
+
+const CA_DESCRIPTORS: readonly SettingDescriptor[] = [
+  {
+    page: "ca",
+    name: "Permitted zones",
+    field: "Permitted zones",
+    aliases: "lan ca root certificate rotate permitted zones",
+    detail: "LAN CA",
+  },
+];
+
+interface ResourceSettingSpec {
+  page: Page;
+  field: string;
+  aliases: string;
+}
+
+const FEED_COMMON_SETTINGS: readonly ResourceSettingSpec[] = [
+  { page: "feeds", field: "Enabled", aliases: "feed active status" },
+  { page: "feeds", field: "Category", aliases: "feed category security privacy mixed" },
+  { page: "feeds", field: "Strict hostnames", aliases: "idna2008 format options" },
+  { page: "feeds", field: "Unreadable lines (%)", aliases: "update thresholds gates parse errors" },
+];
+
+const FEED_DOWNLOAD_SETTINGS: readonly ResourceSettingSpec[] = [
+  { page: "feeds", field: "Change limit (%)", aliases: "update thresholds gates change ratio" },
+  { page: "feeds", field: "Changes always allowed", aliases: "update thresholds gates change allowance" },
+  { page: "feeds", field: "Confirmation delay", aliases: "update thresholds gates confirm after" },
+  { page: "feeds", field: "Large drop (%)", aliases: "update thresholds gates drop ratio" },
+  { page: "feeds", field: "Large drop applies from", aliases: "update thresholds gates drop min entries" },
+  { page: "feeds", field: "Fewest entries", aliases: "update thresholds gates min entries" },
+  { page: "feeds", field: "Most entries", aliases: "update thresholds gates max entries" },
+];
+
+const FEED_MODE_SETTINGS: readonly ResourceSettingSpec[] = [
+  { page: "feeds", field: "DNS rules", aliases: "rule handling modes" },
+  { page: "feeds", field: "IP rules", aliases: "rule handling modes" },
+  { page: "feeds", field: "Browser rules", aliases: "rule handling modes" },
+  { page: "feeds", field: "Original Suricata signatures", aliases: "rule handling modes ids" },
+  { page: "feeds", field: "Expire missing DNS rules after", aliases: "rule handling aggregate expire" },
+  { page: "feeds", field: "Expire missing IP rules after", aliases: "rule handling aggregate expire" },
+  { page: "feeds", field: "Expire missing Browser rules after", aliases: "rule handling aggregate expire" },
+  { page: "feeds", field: "Expire missing IDS rules after", aliases: "rule handling aggregate expire" },
+];
+
+const PROFILE_SETTINGS: readonly ResourceSettingSpec[] = [
+  { page: "profiles", field: "Profile name", aliases: "profile" },
+  { page: "profiles", field: "DNS name", aliases: "profile doh dot hostname" },
+  { page: "profiles", field: "Profile colour", aliases: "profile color" },
+  { page: "profiles", field: "Upstream group", aliases: "profile dns forwarding" },
+  { page: "profiles", field: "Query log", aliases: "profile logging privacy" },
+  { page: "profiles", field: "Block response", aliases: "profile blocked queries nxdomain zero ip" },
+  { page: "profiles", field: "Custom block IPv4 address", aliases: "profile block response custom ip" },
+  { page: "profiles", field: "Custom block IPv6 address", aliases: "profile block response custom ip" },
+  { page: "profiles", field: "Blocked reply lifetime (seconds)", aliases: "profile block ttl" },
+  { page: "profiles", field: "Minimum answer TTL (seconds)", aliases: "profile answer lifetime ttl" },
+  { page: "profiles", field: "Maximum answer TTL (seconds)", aliases: "profile answer lifetime ttl" },
+  { page: "profiles", field: "Answer checks", aliases: "profile response checks" },
+  { page: "profiles", field: "Private reverse lookups", aliases: "profile ptr reverse dns" },
+  { page: "profiles", field: "Temporary allows", aliases: "profile temporary access permits" },
+  { page: "profiles", field: "Lookup time budget (ms)", aliases: "profile lookup timeout" },
+  { page: "profiles", field: "Lookup alert scope", aliases: "profile traffic alerts" },
+];
+
+const NETWORK_SETTINGS: readonly ResourceSettingSpec[] = [
+  { page: "networks", field: "Default profile", aliases: "network profile dns assignment" },
+  { page: "networks", field: "IPv6 DNS", aliases: "network ipv6 policy" },
+  { page: "networks", field: "Destination firewall", aliases: "network firewall monitor enforce" },
+  { page: "networks", field: "Admit entries from DNS answers", aliases: "network firewall destination" },
+  { page: "networks", field: "Firewall scope", aliases: "network firewall granularity" },
+  { page: "networks", field: "When set is full", aliases: "network firewall full" },
+  { page: "networks", field: "Confirm before answering (Enforce)", aliases: "network firewall confirm" },
+  { page: "networks", field: "Grace after DNS expiry (seconds)", aliases: "network firewall grace global" },
+];
+
+const EDGE_SETTINGS: readonly ResourceSettingSpec[] = [
+  { page: "unifi", field: "Gateway name", aliases: "edge name" },
+  { page: "unifi", field: "Key fingerprint", aliases: "edge key sha256" },
+  { page: "unifi", field: "Install Picket edge updates automatically", aliases: "edge auto update" },
+  { page: "unifi", field: "Firewall acknowledgement wait (ms)", aliases: "edge firewall ack wait" },
+  { page: "unifi", field: "Console URL", aliases: "unifi controller url" },
+  { page: "unifi", field: "API key secret name", aliases: "unifi controller api key secret" },
+  { page: "unifi", field: "Trust store", aliases: "unifi controller tls ca" },
+  { page: "unifi", field: "Certificate SHA-256 pin", aliases: "unifi controller tls pin" },
+  { page: "unifi", field: "Refresh interval (seconds)", aliases: "unifi controller refresh" },
+  { page: "unifi", field: "Assignment max age (seconds)", aliases: "unifi controller lease max age" },
+];
+
+const DEVICE_ASSIGNMENT_SETTINGS: readonly ResourceSettingSpec[] = [
+  { page: "clients", field: "Default profile", aliases: "client dns profile assignment" },
+  { page: "clients", field: "UniFi client alias", aliases: "client rename name unifi" },
+  { page: "unifi", field: "Default profile", aliases: "device dns profile assignment" },
+  { page: "unifi", field: "UniFi device name", aliases: "device rename unifi" },
+];
+
+const ALL_SYSTEM_DESCRIPTORS: readonly SettingDescriptor[] = [
+  ...LIVE_SETTINGS_FIELDS.map(
+    (f): SettingDescriptor => ({
+      page: "settings",
+      section: f.section,
+      name: f.label,
+      field: f.label,
+      ...(f.path === "crosscheck.group" ? { fallback: "Cross-check unsigned answers" } : {}),
+      aliases: `${f.sectionTitle} ${f.path} ${f.aliases}`,
+      detail: `Settings · ${f.sectionTitle}`,
+    }),
+  ),
+  ...SAFETY_SETTING_DESCRIPTORS,
+  ...ADMIN_STATIC_DESCRIPTORS,
+  ...CA_DESCRIPTORS,
+];
+
+const ALL_RESOURCE_SPECS: readonly ResourceSettingSpec[] = [
+  ...FEED_COMMON_SETTINGS,
+  { page: "feeds", field: "Domain matching", aliases: "format options domains as subdomains" },
+  ...FEED_DOWNLOAD_SETTINGS,
+  ...FEED_MODE_SETTINGS,
+  ...PROFILE_SETTINGS,
+  ...NETWORK_SETTINGS,
+  ...EDGE_SETTINGS,
+  ...DEVICE_ASSIGNMENT_SETTINGS,
+];
+
+export const LIVE_INDEXED_SETTINGS = {
+  system: ALL_SYSTEM_DESCRIPTORS,
+  resource: ALL_RESOURCE_SPECS,
+} as const;
+
+export function resolveLiveSettingTarget(
+  page: Page,
+  id: string | undefined,
+  fieldSlug: string,
+): { field: string; fallback?: string } | null {
+  if (page === "settings") {
+    const found = ALL_SYSTEM_DESCRIPTORS.find(
+      (d) => d.page === "settings" && d.section === id && fieldPath(d.field) === fieldSlug,
+    );
+    return found ? { field: found.field, fallback: found.fallback } : null;
+  }
+  if (page === "admin" || page === "ca") {
+    const found = ALL_SYSTEM_DESCRIPTORS.find((d) => d.page === page && fieldPath(d.field) === fieldSlug);
+    return found ? { field: found.field, fallback: found.fallback } : null;
+  }
+  const found = ALL_RESOURCE_SPECS.find((s) => s.page === page && fieldPath(s.field) === fieldSlug);
+  return found ? { field: found.field } : null;
+}
+
+function addResourceSetting(
+  map: Map<string, LiveSettingHit>,
+  spec: ResourceSettingSpec,
+  target: LiveSettingTarget,
+) {
+  const key = `${spec.page}:${spec.field}`;
+  const existing = map.get(key);
+  if (existing) {
+    existing.targets?.push(target);
+    return;
+  }
+  map.set(key, {
+    page: spec.page,
+    name: spec.field,
+    field: spec.field,
+    aliases: spec.aliases,
+    detail: `${pages[spec.page]} ›`,
+    targets: [target],
+  });
+}
+
+function buildResourceSettingHits(data: FinderData): LiveSettingHit[] {
+  const map = new Map<string, LiveSettingHit>();
+  const edgeNames = new Map((data.edges ?? []).map((e) => [e.id ?? "", e.name || e.id || ""]));
+
+  for (const feed of data.feeds ?? []) {
+    if (!feed.id) continue;
+    const target: LiveSettingTarget = { id: feed.id, name: escapeControl(feed.name || feed.id) };
+    for (const spec of FEED_COMMON_SETTINGS) addResourceSetting(map, spec, target);
+    if (feed.format === "plain") {
+      addResourceSetting(
+        map,
+        { page: "feeds", field: "Domain matching", aliases: "format options domains as subdomains" },
+        target,
+      );
+    }
+    if (feed.provider) {
+      for (const spec of FEED_DOWNLOAD_SETTINGS) addResourceSetting(map, spec, target);
+    }
+    for (const spec of FEED_MODE_SETTINGS.slice(0, 4)) addResourceSetting(map, spec, target);
+    const expireByKey: readonly [keyof NonNullable<FeedDef["modes"]>, ResourceSettingSpec | undefined][] = [
+      ["dns", FEED_MODE_SETTINGS[4]],
+      ["ip", FEED_MODE_SETTINGS[5]],
+      ["browser", FEED_MODE_SETTINGS[6]],
+      ["suricata", FEED_MODE_SETTINGS[7]],
+    ];
+    for (const [modeKey, spec] of expireByKey) {
+      if (spec && feed.modes?.[modeKey]?.mode === "aggregate") addResourceSetting(map, spec, target);
+    }
+  }
+
+  for (const profile of data.profiles ?? []) {
+    if (!profile.id) continue;
+    const target: LiveSettingTarget = { id: profile.id, name: escapeControl(profile.name || profile.id) };
+    for (const spec of PROFILE_SETTINGS) {
+      if (
+        (spec.field === "Custom block IPv4 address" || spec.field === "Custom block IPv6 address") &&
+        profile.block_response?.type !== "custom_ip"
+      ) {
+        continue;
+      }
+      addResourceSetting(map, spec, target);
+    }
+  }
+
+  const policyByNet = new Map(
+    (data.networkPolicies ?? []).map((p) => [encodeNetworkKey(p.edge, p.network), p]),
+  );
+  for (const network of data.networks ?? []) {
+    if (!network.id) continue;
+    const key = encodeNetworkKey(network.edge, network.id);
+    const target: LiveSettingTarget = {
+      id: key,
+      name: escapeControl(network.name || network.id),
+      detail: escapeControl(edgeNames.get(network.edge) || network.edge),
+    };
+    const policy = policyByNet.get(key)?.policy;
+    const firewallOn = policy != null && policy.destination !== "off";
+    const admitOn = firewallOn && policy.add_entries !== false;
+    for (const spec of NETWORK_SETTINGS) {
+      if (
+        (spec.field === "IPv6 DNS" || spec.field === "Destination firewall") &&
+        !policy
+      ) {
+        continue;
+      }
+      if (
+        (spec.field === "Admit entries from DNS answers" ||
+          spec.field === "Firewall scope" ||
+          spec.field === "When set is full") &&
+        !firewallOn
+      ) {
+        continue;
+      }
+      if (spec.field === "Confirm before answering (Enforce)" && !admitOn) {
+        continue;
+      }
+      addResourceSetting(map, spec, target);
+    }
+  }
+
+  for (const edge of data.edges ?? []) {
+    if (!edge.id) continue;
+    const target: LiveSettingTarget = { id: edge.id, name: escapeControl(edge.name || edge.id) };
+    for (const spec of EDGE_SETTINGS) addResourceSetting(map, spec, target);
+  }
+
+  for (const client of data.unifiClients ?? []) {
+    const key = unifiClientKey(client);
+    if (!key) continue;
+    const mac = (client.mac ?? "").trim().toLowerCase();
+    const target: LiveSettingTarget = {
+      id: unifiClientRowId(client),
+      name: escapeControl(client.name || client.hostname || client.ips?.[0] || mac || key),
+      detail: escapeControl(edgeNames.get(client.edge) || client.edge),
+    };
+    for (const spec of DEVICE_ASSIGNMENT_SETTINGS) {
+      if (spec.page === "clients") addResourceSetting(map, spec, target);
+    }
+  }
+
+  for (const dev of data.unifiDevices ?? []) {
+    const isPrimary = isPrimaryGatewayDevice(dev, data.edges ?? []);
+    const devKey = unifiDeviceKey(dev);
+    if (!isPrimary && !devKey) continue;
+    const target: LiveSettingTarget = {
+      id: isPrimary ? dev.edge : unifiDeviceRowId(dev),
+      name: escapeControl(dev.name || dev.model || dev.mac || devKey),
+      detail: escapeControl(edgeNames.get(dev.edge) || dev.edge),
+    };
+    for (const spec of DEVICE_ASSIGNMENT_SETTINGS) {
+      if (spec.page === "unifi") addResourceSetting(map, spec, target);
+    }
+  }
+
+  return [...map.values()];
+}
+
+function pageMatchesFinder(page: Page, label: string, needle: string): boolean {
+  if (!needle || label.toLowerCase().includes(needle)) return true;
+  if (page === "admin" && "password session instance identity".includes(needle)) return true;
+  if (page === "health" && "status resources cpu memory disk storage queues jobs delivery".includes(needle)) return true;
+  return page === "diagnostics" && "logs".includes(needle);
+}
+
+function capFinderGroup(page: Page, matches: FinderResult[], term: string, hasMore = false): FinderResult[] {
+  if (matches.length <= 5 && !hasMore) return matches;
+  return [...matches.slice(0, 5), { page, name: "Show matches in " + pages[page], search: term, detail: "Filter" }];
+}
+
+function matchRank(
+  authoritativeFields: readonly (string | null | undefined)[],
+  nameFields: readonly (string | null | undefined)[],
+  allFields: readonly string[],
+  needle: string,
+): number {
+  const exactAuth = authoritativeFields.some((v) => typeof v === "string" && v.toLowerCase() === needle);
+  if (exactAuth) return 3;
+  const exactName = nameFields.some((v) => typeof v === "string" && v.toLowerCase() === needle);
+  if (exactName) return 2;
+  return allFields.some((v) => v.toLowerCase().includes(needle)) ? 1 : 0;
+}
+
+function countBy<T>(items: readonly T[], keyOf: (item: T) => string): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const item of items) {
+    const k = keyOf(item);
+    counts.set(k, (counts.get(k) ?? 0) + 1);
+  }
+  return counts;
+}
+
+function disambiguatedDetail(
+  base: string,
+  edgeLabel: string,
+  identifier: string,
+  showEdge: boolean,
+  duplicateName: boolean,
+  duplicateNameOnEdge: boolean,
+): string {
+  const parts = [base];
+  if (edgeLabel && (showEdge || duplicateName)) parts.push(edgeLabel);
+  if (duplicateNameOnEdge && identifier) parts.push(identifier);
+  return parts.join(" · ");
+}
+
+function isKnownUnifiInfraSeen(d: SeenDevice, devices: readonly UnifiDeviceView[] | undefined): boolean {
+  if (!devices || devices.length === 0) return false;
+  const edge = d.edge || "";
+  const mac = d.mac?.toLowerCase() ?? "";
+  return devices.some(
+    (u) =>
+      (!edge || u.edge === edge) &&
+      ((mac && u.mac?.toLowerCase() === mac) || (Boolean(d.id) && Boolean(u.id) && u.id === d.id)),
+  );
+}
+
+function collectClientFinderResults(data: FinderData, needle: string, term: string): FinderResult[] {
+  const edges = data.edges ?? [];
+  const edgeNames = new Map(edges.map((e) => [e.id ?? "", e.name || e.id || ""]));
+  const netNames = new Map(
+    (data.networks ?? []).map((n) => [encodeNetworkKey(n.edge, n.id ?? ""), n.name || n.id || ""]),
+  );
+  const filteredSeen = (data.seenDevices ?? []).filter((d) => !isKnownUnifiInfraSeen(d, data.unifiDevices));
+  const combined = combineClients(data.unifiClients ?? [], filteredSeen);
+
+  const ranked: { row: CombinedClientRow; rank: number }[] = [];
+  for (const row of combined) {
+    if (!row.key) continue;
+    const allFields = clientSearchFields(row, edgeNames, netNames);
+    const rank = matchRank(
+      [row.client?.id, row.seen?.id, row.mac, row.key, row.seen?.key, ...row.ips, ...(row.seen?.addresses ?? [])],
+      [row.name, row.client?.hostname, row.seen?.dhcp_name, row.seen?.ptr],
+      allFields,
+      needle,
+    );
+    if (rank > 0) ranked.push({ row, rank });
+  }
+  ranked.sort((a, b) => b.rank - a.rank);
+
+  const multipleEdges = edges.length > 1;
+  const nameCounts = countBy(ranked, ({ row }) => row.name.toLowerCase());
+  const edgeLabelOf = (edge: string) => (edge === "unknown" ? "" : escapeControl(edgeNames.get(edge) || edge));
+  const nameEdgeCounts = countBy(ranked, ({ row }) => `${row.name.toLowerCase()}|${edgeLabelOf(row.edge).toLowerCase()}`);
+
+  const matches: FinderResult[] = ranked.map(({ row }) => {
+    const nameKey = row.name.toLowerCase();
+    const edgeLabel = edgeLabelOf(row.edge);
+    const identifier = escapeControl(row.mac || row.ips[0] || row.key);
+    const duplicateName = (nameCounts.get(nameKey) ?? 0) > 1;
+    const duplicateNameOnEdge = (nameEdgeCounts.get(`${nameKey}|${edgeLabel.toLowerCase()}`) ?? 0) > 1;
+    return {
+      page: "clients",
+      id: row.rowId,
+      name: escapeControl(row.name),
+      detail: disambiguatedDetail("Client", edgeLabel, identifier, multipleEdges, duplicateName, duplicateNameOnEdge),
+    };
+  });
+
+  return capFinderGroup("clients", matches, term, Boolean(data.seenMore));
+}
+
+interface UnifiRankedEntry {
+  id: string;
+  name: string;
+  baseDetail: string;
+  edgeLabel: string;
+  identifier: string;
+  rank: number;
+}
+
+function collectUnifiFinderResults(data: FinderData, needle: string, term: string): FinderResult[] {
+  const edges = data.edges ?? [];
+  const allDevices = data.unifiDevices ?? [];
+  const edgeNames = new Map(edges.map((e) => [e.id ?? "", e.name || e.id || ""]));
+  const ranked: UnifiRankedEntry[] = [];
+
+  for (const e of edges) {
+    const id = e.id ?? "";
+    if (!id) continue;
+    const name = e.name || id;
+    const gw = findGatewayDevice(allDevices, id, e.gateway_id);
+    const allFields = [
+      name,
+      id,
+      e.gateway_id,
+      gw?.name,
+      gw?.mac,
+      gw?.model,
+      gw?.type,
+      ...(gw?.ips ?? []),
+    ].filter((v): v is string => typeof v === "string" && v.length > 0);
+    const rank = matchRank(
+      [id, e.gateway_id, gw?.mac, ...(gw?.ips ?? [])],
+      [name, gw?.name],
+      allFields,
+      needle,
+    );
+    if (rank > 0) {
+      ranked.push({
+        id,
+        name: escapeControl(name),
+        baseDetail: "Gateway",
+        edgeLabel: "",
+        identifier: escapeControl(id),
+        rank,
+      });
+    }
+  }
+
+  for (const d of allDevices) {
+    if (isPrimaryGatewayDevice(d, edges)) continue;
+    const devKey = unifiDeviceKey(d);
+    if (!devKey) continue;
+    const name = d.name || d.model || d.mac || devKey;
+    const kind = deviceKind({ name, model: d.model, is_gateway: Boolean(d.is_gateway) });
+    const edgeLabel = escapeControl(edgeNames.get(d.edge) || d.edge);
+    const allFields = [
+      name,
+      d.id,
+      d.mac,
+      d.model,
+      d.type,
+      kind,
+      d.edge,
+      edgeNames.get(d.edge),
+      ...(d.ips ?? []),
+    ].filter((v): v is string => typeof v === "string" && v.length > 0);
+    const rank = matchRank([d.id, d.mac, ...(d.ips ?? [])], [name], allFields, needle);
+    if (rank > 0) {
+      ranked.push({
+        id: unifiDeviceRowId(d),
+        name: escapeControl(name),
+        baseDetail: escapeControl(kind),
+        edgeLabel,
+        identifier: escapeControl(d.mac || d.ips?.[0] || devKey),
+        rank,
+      });
+    }
+  }
+
+  ranked.sort((a, b) => b.rank - a.rank);
+
+  const multipleEdges = edges.length > 1;
+  const nameCounts = countBy(ranked, (entry) => entry.name.toLowerCase());
+  const nameEdgeCounts = countBy(ranked, (entry) => `${entry.name.toLowerCase()}|${entry.edgeLabel.toLowerCase()}`);
+
+  const matches: FinderResult[] = ranked.map((entry) => {
+    const nameKey = entry.name.toLowerCase();
+    const duplicateName = (nameCounts.get(nameKey) ?? 0) > 1;
+    const duplicateNameOnEdge = (nameEdgeCounts.get(`${nameKey}|${entry.edgeLabel.toLowerCase()}`) ?? 0) > 1;
+    return {
+      page: "unifi",
+      id: entry.id,
+      name: entry.name,
+      detail: disambiguatedDetail(
+        entry.baseDetail,
+        entry.edgeLabel,
+        entry.identifier,
+        multipleEdges,
+        duplicateName,
+        duplicateNameOnEdge,
+      ),
+    };
+  });
+
+  return capFinderGroup("unifi", matches, term);
+}
+
+function collectBundleFinderResults(bundles: BundleDef[] | undefined, needle: string, term: string): FinderResult[] {
+  const matches: FinderResult[] = [];
+  for (const b of bundles ?? []) {
+    const id = b.id ?? "";
+    const name = b.name || id;
+    if (id && [name, id, b.purpose].some((v) => typeof v === "string" && v.toLowerCase().includes(needle))) {
+      matches.push({ page: "bundles", id, name: escapeControl(name), detail: "Bundles" });
+    }
+  }
+  return capFinderGroup("bundles", matches, term);
+}
+
+function collectLookupFinderResults(
+  lookups: LookupProviderDef[] | undefined,
+  needle: string,
+  term: string,
+): FinderResult[] {
+  const matches: FinderResult[] = [];
+  for (const p of lookups ?? []) {
+    const id = p.id ?? "";
+    const name = p.name || id;
+    if (id && [name, id, p.module, p.category].some((v) => typeof v === "string" && v.toLowerCase().includes(needle))) {
+      matches.push({ page: "lookups", id, name: escapeControl(name), detail: "Lookup providers" });
+    }
+  }
+  return capFinderGroup("lookups", matches, term);
+}
+
+function collectAlertFinderResults(alerts: Alert[] | undefined, needle: string, term: string): FinderResult[] {
+  const matches: FinderResult[] = [];
+  const flagged = flaggedDomainsOf(alerts);
+  const rawNeedle = unfangDomain(needle);
+  for (const a of alerts ?? []) {
+    const fields = [String(a.id), a.title, a.kind, a.area, a.severity];
+    if (!fields.some((v) => v.toLowerCase().includes(rawNeedle))) continue;
+    const severity = a.severity === "critical" || a.severity === "warning" ? a.severity : "info";
+    matches.push({
+      page: "alerts",
+      id: String(a.id),
+      name: displayText(a.title, flagged),
+      detail: a.state === "open" ? "Open alert" : "Resolved alert",
+      severity,
+      state: a.state,
+    });
+  }
+  const ordered = matches.toSorted((a, b) => Number(b.state === "open") - Number(a.state === "open"));
+  return capFinderGroup("alerts", ordered, term);
+}
+
+function collectNamedFinderResults(
+  items: { id?: string; name?: string }[] | undefined,
+  page: Page,
+  detail: string,
+  needle: string,
+  term: string,
+): FinderResult[] {
+  const matches: FinderResult[] = [];
+  for (const item of items ?? []) {
+    const id = item.id ?? "";
+    const name = item.name || id;
+    if (id && (name.toLowerCase().includes(needle) || id.toLowerCase().includes(needle))) {
+      matches.push({ page, id, name: escapeControl(name), detail });
+    }
+  }
+  return capFinderGroup(page, matches, term);
+}
+
+function collectNetworkFinderResults(networks: NetworkView[] | undefined, needle: string, term: string): FinderResult[] {
+  const matches: FinderResult[] = [];
+  for (const n of networks ?? []) {
+    const id = n.id ?? "";
+    const name = n.name || id;
+    if (id && (name.toLowerCase().includes(needle) || id.toLowerCase().includes(needle))) {
+      matches.push({
+        page: "networks",
+        id: encodeNetworkKey(n.edge, id),
+        name: escapeControl(name),
+        detail: "Network",
+      });
+    }
+  }
+  return capFinderGroup("networks", matches, term);
+}
+
+function collectSettingFinderResults(data: FinderData, needle: string): FinderResult[] {
+  const words = needle.replaceAll("-", " ");
+  const tlsMode = data.settings?.settings.web?.tls;
+  const hasReleaseKeys = (data.settings?.release_keys.length ?? 0) > 0;
+  const out: FinderResult[] = [];
+
+  for (const d of ALL_SYSTEM_DESCRIPTORS) {
+    if (d.page === "admin" && (d.field === "Certificate file" || d.field === "Private key file") && tlsMode !== "file") {
+      continue;
+    }
+    if (d.page === "admin" && d.field === "Release verification keys" && !hasReleaseKeys) {
+      continue;
+    }
+    const haystack = `${d.name} ${d.field} ${d.aliases} ${d.detail}`.toLowerCase().replaceAll("-", " ");
+    if (haystack.includes(words)) {
+      out.push({
+        page: d.page,
+        id: d.section,
+        field: fieldPath(d.field),
+        name: d.name,
+        detail: d.detail,
+      });
+    }
+  }
+
+  for (const hit of buildResourceSettingHits(data)) {
+    const haystack = `${hit.name} ${hit.field} ${hit.aliases} ${pages[hit.page]}`.toLowerCase().replaceAll("-", " ");
+    if (haystack.includes(words)) {
+      out.push({
+        page: hit.page,
+        name: hit.name,
+        detail: hit.detail,
+        setting: hit,
+      });
+    }
+  }
+
+  out.sort((a, b) => {
+    const aExact = Number(a.name.toLowerCase().replaceAll("-", " ") === words);
+    const bExact = Number(b.name.toLowerCase().replaceAll("-", " ") === words);
+    return bExact - aExact;
+  });
+  return out.slice(0, 10);
+}
+
+export function collectChosenSettingTargets(chosen: LiveSettingHit, objectTerm: string): FinderResult[] {
+  const needle = objectTerm.trim().toLowerCase();
+  const slug = fieldPath(chosen.field);
+  const out: FinderResult[] = [];
+  for (const target of chosen.targets ?? []) {
+    const haystack = `${target.name} ${target.id} ${target.detail ?? ""}`.toLowerCase();
+    if (!needle || haystack.includes(needle)) {
+      out.push({
+        page: chosen.page,
+        id: target.id,
+        tab: "Settings",
+        field: slug,
+        name: target.name,
+        detail: target.detail ? `${pages[chosen.page]} · ${target.detail}` : pages[chosen.page],
+      });
+    }
+  }
+  return out;
+}
+
+function collectSecretFinderResults(secrets: readonly SecretView[] | undefined, needle: string, term: string): FinderResult[] {
+  const matches: FinderResult[] = [];
+  for (const s of secrets ?? []) {
+    const label = secretDisplayName(s);
+    if (label.toLowerCase().includes(needle) || s.name.toLowerCase().includes(needle)) {
+      matches.push({ page: "secrets", id: s.name, name: escapeControl(label), detail: "Secret" });
+    }
+  }
+  return capFinderGroup("secrets", matches, term);
+}
+
+function collectProxyFinderResults(proxies: readonly ProxyDef[] | undefined, needle: string, term: string): FinderResult[] {
+  const matches: FinderResult[] = [];
+  for (const p of proxies ?? []) {
+    const label = p.name || p.id;
+    if (
+      label.toLowerCase().includes(needle) ||
+      p.id.toLowerCase().includes(needle) ||
+      p.address.toLowerCase().includes(needle)
+    ) {
+      matches.push({ page: "proxies", id: p.id, name: escapeControl(label), detail: "Proxy" });
+    }
+  }
+  return capFinderGroup("proxies", matches, term);
+}
+
+function collectForwardZoneFinderResults(
+  zones: readonly ForwardZoneDef[] | undefined,
+  needle: string,
+  term: string,
+): FinderResult[] {
+  const matches: FinderResult[] = [];
+  for (const z of zones ?? []) {
+    const id = z.id ?? "";
+    const label = z.zone || id;
+    if (
+      id &&
+      [label, id, z.group].some((v) => typeof v === "string" && v.toLowerCase().includes(needle))
+    ) {
+      matches.push({ page: "zones", id, name: escapeControl(label), detail: "Forward zone" });
+    }
+  }
+  return capFinderGroup("zones", matches, term);
+}
+
+export function buildFinderResults(term: string, data: FinderData): FinderResult[] {
+  const trimmed = term.trim();
+  const needle = trimmed.toLowerCase();
+  const pageHits: FinderResult[] = [];
+  for (const [key, label] of Object.entries(pages)) {
+    const page = key as Page;
+    if (pageMatchesFinder(page, label, needle)) {
+      pageHits.push({ page, name: label, detail: "Page" });
+    }
+  }
+  if (!needle) return pageHits.slice(0, 40);
+  const groups = [
+    pageHits.slice(0, 8),
+    collectSettingFinderResults(data, needle),
+    collectClientFinderResults(data, needle, trimmed),
+    collectUnifiFinderResults(data, needle, trimmed),
+    collectNamedFinderResults(data.profiles, "profiles", "Profile", needle, trimmed),
+    collectNetworkFinderResults(data.networks, needle, trimmed),
+    collectBundleFinderResults(data.bundles, needle, trimmed),
+    collectNamedFinderResults(data.feeds, "feeds", "Feeds", needle, trimmed),
+    collectNamedFinderResults(data.providers, "providers", "Feed providers", needle, trimmed),
+    collectNamedFinderResults(data.upstreams, "upstreams", "Upstream", needle, trimmed),
+    collectNamedFinderResults(data.groups, "groups", "Upstream group", needle, trimmed),
+    collectForwardZoneFinderResults(data.zones, needle, trimmed),
+    collectLookupFinderResults(data.lookups, needle, trimmed),
+    collectAlertFinderResults(data.alerts, needle, trimmed),
+    collectSecretFinderResults(data.secrets, needle, trimmed),
+    collectNamedFinderResults(data.stores, "stores", "Trust store", needle, trimmed),
+    collectProxyFinderResults(data.proxies, needle, trimmed),
+    collectNamedFinderResults(data.queues, "queues", "SQS queue", needle, trimmed),
+  ];
+  return groups.flat();
+}

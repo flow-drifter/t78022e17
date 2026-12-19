@@ -221,6 +221,7 @@ export interface LiveRoute {
   search: string;
   filters?: LiveFilters;
   tab?: string;
+  field?: string;
   notFound?: string;
   range?: TimeSpan;
 }
@@ -275,6 +276,7 @@ export const LIVE_CREATE_PAGES: ReadonlySet<Page> = new Set<Page>([
   "proxies",
   "queues",
 ]);
+const LIVE_STANDALONE_FIELD_PAGES = new Set<Page>(["admin", "ca"]);
 
 function routeQueryState(page: Page, params: URLSearchParams): Pick<LiveRoute, "filters" | "range"> {
   const timeScoped = TIME_SCOPED_PAGES.has(page);
@@ -283,6 +285,25 @@ function routeQueryState(page: Page, params: URLSearchParams): Pick<LiveRoute, "
   return {
     ...(filters ? { filters } : {}),
     ...(range ? { range } : {}),
+  };
+}
+
+function liveRouteField(
+  page: Page,
+  second?: string,
+  third?: string,
+  fourth?: string,
+): { id?: string; tab?: string; field?: string } {
+  if (LIVE_STANDALONE_FIELD_PAGES.has(page)) {
+    return { id: undefined, tab: undefined, field: second };
+  }
+  if (page === "settings") {
+    return { id: second, tab: undefined, field: third };
+  }
+  return {
+    id: second,
+    tab: third ? routeModes.get(third) : undefined,
+    field: third === "settings" ? fourth : undefined,
   };
 }
 
@@ -296,10 +317,11 @@ export function readLiveRoute(loc: Pick<Location, "pathname" | "search"> = windo
   }
 
   const segments = rawPath.split("/");
-  const [firstRaw = "", secondRaw, thirdRaw] = segments;
+  const [firstRaw = "", secondRaw, thirdRaw, fourthRaw] = segments;
   const first = decodeSegment(firstRaw) ?? "";
   const second = decodeSegment(secondRaw);
   const third = decodeSegment(thirdRaw);
+  const fourth = decodeSegment(fourthRaw);
 
   if (segments.length === 2 && first === "new" && second && LIVE_CREATE_PAGES.has(second as Page)) {
     const page = second as Page;
@@ -311,16 +333,18 @@ export function readLiveRoute(loc: Pick<Location, "pathname" | "search"> = windo
     return { page: "overview", search, ...(range ? { range } : {}), notFound: "/" + rawPath };
   }
   const page = first as Page;
+  const { id, tab, field } = liveRouteField(page, second, third, fourth);
   return {
     page,
-    id: second,
-    tab: third ? routeModes.get(third) : undefined,
+    id,
+    tab,
+    ...(field ? { field } : {}),
     search,
     ...routeQueryState(page, params),
   };
 }
 
-export function livePathOf({ page, id, search, filters, tab, range }: LiveRoute): string {
+export function livePathOf({ page, id, search, filters, tab, field, range }: LiveRoute): string {
   const params = new URLSearchParams();
   if (search) params.set("q", search);
   const timeScoped = TIME_SCOPED_PAGES.has(page);
@@ -337,7 +361,15 @@ export function livePathOf({ page, id, search, filters, tab, range }: LiveRoute)
     return `/new/${encodeURIComponent(page)}` + (qs ? "?" + qs : "");
   }
   const mode = tab ? tabPaths.get(tab) : undefined;
-  const parts = [page, id, mode].filter((s): s is string => Boolean(s)).map(encodeURIComponent);
+  let segments: (string | undefined)[];
+  if (LIVE_STANDALONE_FIELD_PAGES.has(page)) {
+    segments = [page, field];
+  } else if (page === "settings") {
+    segments = [page, id, field];
+  } else {
+    segments = [page, id, mode, mode === "settings" ? field : undefined];
+  }
+  const parts = segments.filter((s): s is string => Boolean(s)).map(encodeURIComponent);
   return "/" + parts.join("/") + (qs ? "?" + qs : "");
 }
 

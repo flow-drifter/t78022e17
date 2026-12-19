@@ -207,6 +207,21 @@ function PendingKeysBanner({
   );
 }
 
+export function findGatewayDevice(
+  devices: readonly UnifiDeviceView[] | undefined,
+  edgeId: string,
+  gatewayId: string | null | undefined,
+): UnifiDeviceView | undefined {
+  if (!gatewayId || !devices) return undefined;
+  return devices.find((d) => d.edge === edgeId && d.id === gatewayId);
+}
+
+export function isPrimaryGatewayDevice(device: UnifiDeviceView, edges: readonly EdgeView[]): boolean {
+  const edge = edges.find((e) => e.id === device.edge);
+  if (!edge) return false;
+  return edge.gateway_id ? edge.gateway_id === device.id : Boolean(device.is_gateway);
+}
+
 export function LiveUnifiPage({
   selectedId,
   rowLink,
@@ -228,9 +243,10 @@ export function LiveUnifiPage({
 
   const edges = useMemo(() => edgesQuery.data ?? [], [edgesQuery.data]);
   const pending = pendingQuery.data ?? [];
+  const allDevices = useMemo(() => devicesQuery.data ?? [], [devicesQuery.data]);
   const nonGatewayDevices = useMemo(
-    () => (devicesQuery.data ?? []).filter((d) => !d.is_gateway),
-    [devicesQuery.data],
+    () => allDevices.filter((d) => !isPrimaryGatewayDevice(d, edges)),
+    [allDevices, edges],
   );
   const edgeNames = useMemo(
     () => new Map(edges.map((e) => [e.id ?? "", e.name || e.id || ""])),
@@ -244,17 +260,41 @@ export function LiveUnifiPage({
         if (!needle) return true;
         const g = guardDisplay(e.status?.guard).label;
         const conn = connectionWords(e.status?.online, e.status?.last_seen).word;
-        return [e.name, e.id, g, conn, e.status?.edge_version]
+        const gw = e.id ? findGatewayDevice(allDevices, e.id, e.gateway_id) : undefined;
+        return [
+          e.name,
+          e.id,
+          e.gateway_id,
+          g,
+          conn,
+          e.status?.edge_version,
+          gw?.name,
+          gw?.mac,
+          gw?.model,
+          gw?.type,
+          ...(gw?.ips ?? []),
+        ]
           .filter((v): v is string => typeof v === "string")
           .some((v) => v.toLowerCase().includes(needle));
       }),
-    [edges, needle],
+    [edges, allDevices, needle],
   );
   const visibleDevices = useMemo(
     () =>
       nonGatewayDevices.filter((d) => {
         if (!needle) return true;
-        return [d.name, d.model, d.mac, d.edge, edgeNames.get(d.edge), ...(d.ips ?? [])]
+        const label = d.name || d.model || d.mac || d.id || "";
+        return [
+          d.name,
+          d.id,
+          d.model,
+          d.type,
+          deviceKind({ name: label, model: d.model, is_gateway: Boolean(d.is_gateway) }),
+          d.mac,
+          d.edge,
+          edgeNames.get(d.edge),
+          ...(d.ips ?? []),
+        ]
           .filter((v): v is string => typeof v === "string")
           .some((v) => v.toLowerCase().includes(needle));
       }),
@@ -350,11 +390,11 @@ export function LiveUnifiPage({
                 >
                   <td>
                     <a className="row-link" {...rowLink(rowId)}>
-                      <DeviceArt device={{ name: label, model: d.model, is_gateway: false }} size={20} />
+                      <DeviceArt device={{ name: label, model: d.model, is_gateway: Boolean(d.is_gateway) }} size={20} />
                       <span>{label}</span>
                     </a>
                   </td>
-                  <td className="col-secondary">{escapeControl(deviceKind({ name: label, model: d.model, is_gateway: false }))}</td>
+                  <td className="col-secondary">{escapeControl(deviceKind({ name: label, model: d.model, is_gateway: Boolean(d.is_gateway) }))}</td>
                   <td>
                     <State tone={d.connected ? "green" : "gray"}>
                       {d.connected ? "Online" : "Offline"}
@@ -1734,15 +1774,6 @@ function EdgeOverviewBody({
   );
 }
 
-function findGatewayDevice(
-  devices: readonly UnifiDeviceView[] | undefined,
-  edgeId: string,
-  gatewayId: string | null | undefined,
-): UnifiDeviceView | undefined {
-  if (!gatewayId || !devices) return undefined;
-  return devices.find((d) => d.edge === edgeId && d.id === gatewayId);
-}
-
 function LiveEdgeInspector({
   edgeId,
   tab,
@@ -1831,7 +1862,7 @@ function LiveEdgeInspector({
     </>
   );
 
-  let gatewaySettingsContent = <p>Loading gateway settings…</p>;
+  let gatewaySettingsContent = <p data-settings-loading="true">Loading gateway settings…</p>;
   if (edge && !resolvedQuery.isPending) {
     if (resolvedQuery.error) {
       gatewaySettingsContent = (
@@ -1858,8 +1889,9 @@ function LiveEdgeInspector({
   }
 
   const gatewayScopeKey = gatewayDevice ? `${gatewayDevice.edge}:${gatewayDevice.mac ?? gatewayDevice.id ?? ""}` : "";
+  const gatewayWritesLoading = unifiStatusQuery.isPending || writesQuery.isPending;
   const settings = (
-    <>
+    <div data-settings-loading={gatewayWritesLoading ? "true" : undefined}>
       {gatewaySettingsContent}
       {gatewayDevice && (
         <>
@@ -1899,7 +1931,7 @@ function LiveEdgeInspector({
         onSaved={() => notify("UniFi controller saved")}
       />
       <EdgeDeleteRow edgeId={edgeId} policies={policies} unifiStatus={unifiStatus} go={go} />
-    </>
+    </div>
   );
 
   return (
@@ -2000,7 +2032,7 @@ function LiveUnifiDeviceInspector({
         </div>
         <div className="panel-body">
           <div className="tab-body">
-            <p>Loading UniFi device…</p>
+            <p data-settings-loading="true">Loading UniFi device…</p>
           </div>
         </div>
       </>
@@ -2101,8 +2133,9 @@ function LiveUnifiDeviceInspector({
   );
 
   const deviceScopeKey = `${device.edge}:${device.mac ?? device.id ?? ""}`;
+  const deviceSettingsLoading = edgesQuery.isPending || unifiStatusQuery.isPending || writesQuery.isPending;
   const settings = (
-    <>
+    <div data-settings-loading={deviceSettingsLoading ? "true" : undefined}>
       <UnifiProfileAssignmentSection
         key={`dev-profiles:${deviceScopeKey}`}
         kind="device"
@@ -2130,7 +2163,7 @@ function LiveUnifiDeviceInspector({
         statusError={unifiStatusQuery.error}
         edgeOnline={edgeOnline}
       />
-    </>
+    </div>
   );
 
   return (

@@ -1158,7 +1158,7 @@ export function LiveFeedInspector({
   const selectedRunId = selectedRun?.feedId === feedId ? selectedRun.runId : null;
 
   function renderContent() {
-    if (feedsQuery.isPending) return <div className="tab-body"><p>Loading feed…</p></div>;
+    if (feedsQuery.isPending) return <div className="tab-body"><p data-settings-loading="true">Loading feed…</p></div>;
     if (feedsQuery.isError && !feed) {
       return (
         <div className="tab-body">
