@@ -57,7 +57,7 @@ use picket_provider_sdk::download::http::{
 };
 use picket_provider_sdk::download::{
     ChangeTime, CheckError, CheckOutcome, Ctx, DownloadModule, FileCheck, LITERAL_HEADERS, LastRun, Listing,
-    Normalized, ProviderCheck, StagedFile, config_of, dates, glob, parse_config, schema_of,
+    Normalized, ProviderCheck, StagedFile, config_of, dates, parse_config, schema_of,
 };
 
 /// How much of a list's head the `range` rung reads.
@@ -69,7 +69,7 @@ const MAX_HEADERS: usize = 32;
 /// The longest `date_line_regex`.
 const MAX_REGEX: usize = 512;
 /// A provider's one file: what its URL answers (no file name is empty).
-pub const FILE: &str = "response";
+pub const FILE: &str = archive::SINGLE_FILE;
 
 /// An `http` feed provider's settings.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
@@ -591,19 +591,7 @@ impl DownloadModule for Module {
             return Ok(());
         }
         if self.can_list(cfg) && cfg.get("url").is_some() {
-            if pattern {
-                glob::check(file)?;
-            }
-            let literal = if pattern {
-                file.replace(r"\*", "*")
-            } else {
-                file.to_owned()
-            };
-            let path = archive::safe_path(&literal, 1024).map_err(|e| e.to_string())?;
-            if path == literal {
-                return Ok(());
-            }
-            return Err("unsafe path".into());
+            return archive::check_member_path(file, pattern);
         }
         Err(one_file())
     }

@@ -4748,9 +4748,34 @@ async fn emerging_threats_ids_only_preset() {
     }
 
     assert!(preset_installed(&c, "emerging-threats-open-ids").await);
+    assert!(preset_installed(&c, "emerging-threats-open-alerts").await);
     assert!(!preset_installed(&c, "emerging-threats-open").await);
     let (st, conflict) = install_preset(&c, "emerging-threats-open").await;
     assert_eq!(st, StatusCode::CONFLICT, "{conflict}");
+
+    // Installing alerts on top of IDS-only is a clean no-op (all 18 alert files are already present).
+    let (st, v_alerts) = install_preset(&c, "emerging-threats-open-alerts").await;
+    assert_eq!(st, StatusCode::OK, "{v_alerts}");
+    assert_eq!(v_alerts["created"], false);
+    assert_eq!(v_alerts["bundle_added"], false);
+
+    // Deleting one IDS-only feed excludes it and marks the preset uninstalled; reinstalling restores it.
+    let drop_feed = all_feeds[0].clone();
+    let del = ui(&c, Method::DELETE, &format!("/feeds/{drop_feed}"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status(), StatusCode::OK, "{}", del.text().await.unwrap());
+    assert!(!preset_installed(&c, "emerging-threats-open-ids").await);
+    let (st, restored) = install_preset(&c, "emerging-threats-open-ids").await;
+    assert_eq!(st, StatusCode::OK, "{restored}");
+    assert_eq!(restored["feeds"].as_array().unwrap().len(), 29, "{restored}");
+    assert!(preset_installed(&c, "emerging-threats-open-ids").await);
+    wait_until("restored IDS-only feed visible in runtime", || async {
+        provider_feed_ids(&c, "emerging-threats").len() == 29
+    })
+    .await;
 
     let ids_rules = client()
         .get(format!("{}/lists/ids-common.rules", c.downloads("http")))

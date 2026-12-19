@@ -591,6 +591,9 @@ fn provider_step(
             .files
             .iter()
             .filter_map(|f| {
+                if cur.exclude.contains(&f.pattern) {
+                    return None;
+                }
                 cur.files
                     .iter()
                     .find(|x| x.pattern == f.pattern && is_alert_only(x) != is_alert_only(f))
@@ -615,11 +618,17 @@ fn provider_step(
         }
     }
     // A preset feed the admin deleted comes back: its files leave `exclude`, and a files entry
-    // the admin removed is added again.
+    // the admin removed (or left behind under an excluded incompatible shared-preset mode) is
+    // added or updated to match this preset.
     let mut next = cur.clone();
     for f in &def.files {
+        let was_excluded = cur.exclude.contains(&f.pattern);
         next.exclude.retain(|x| x != &f.pattern);
-        if !next.files.iter().any(|x| x.pattern == f.pattern) {
+        if let Some(existing) = next.files.iter_mut().find(|x| x.pattern == f.pattern) {
+            if was_excluded && shares_provider(pid) && is_alert_only(existing) != is_alert_only(f) {
+                *existing = f.clone();
+            }
+        } else {
             next.files.push(f.clone());
         }
     }
@@ -989,6 +998,59 @@ mod tests {
         assert!(!installed(block, &m));
         assert!(installed(alerts, &m));
         assert!(installed(ids, &m));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn excluded_shared_preset_files_do_not_block_switching_modes() {
+        let (_dir, headless) = headless_state().await;
+        let state = headless.state().clone();
+
+        // Install the blocklist preset, then exclude all 12 of its files as if the admin deleted its feeds.
+        let r = install(&state, "emerging-threats-open", Actor::cli())
+            .await
+            .unwrap();
+        assert!(r.created);
+        state
+            .config
+            .apply_from(EntityKind::FeedProvider, Actor::cli(), Default::default(), |m| {
+                let mut p = m.feed_providers["emerging-threats"].clone();
+                p.exclude = p.files.iter().map(|f| f.pattern.clone()).collect();
+                Ok(Op::Update(
+                    "emerging-threats".into(),
+                    crate::config::feed_live::provider_body(&p),
+                ))
+            })
+            .await
+            .unwrap();
+        let model = state.config.model().await.unwrap();
+        assert!(!installed(get("emerging-threats-open").unwrap(), &model));
+
+        // Installing IDS-only now succeeds and replaces the excluded blocklist templates with alert-only ones.
+        let switched = install(&state, "emerging-threats-open-ids", Actor::cli())
+            .await
+            .unwrap();
+        assert!(!switched.created);
+        let model = state.config.model().await.unwrap();
+        assert!(installed(get("emerging-threats-open-ids").unwrap(), &model));
+        assert!(!installed(get("emerging-threats-open").unwrap(), &model));
+        let p = &model.feed_providers["emerging-threats"];
+        for f in &get("emerging-threats-open-ids")
+            .unwrap()
+            .provider
+            .as_ref()
+            .unwrap()["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["match"].as_str().unwrap())
+            .collect::<Vec<_>>()
+        {
+            let entry = p.files.iter().find(|x| x.pattern == *f).unwrap();
+            assert!(
+                is_alert_only(entry),
+                "{f} should have been switched to alert-only"
+            );
+        }
     }
 
     #[test]

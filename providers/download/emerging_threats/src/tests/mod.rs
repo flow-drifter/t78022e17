@@ -465,3 +465,143 @@ async fn enforces_30_minute_default_cooldown_on_429_and_refuses_unsafe_archives(
     );
     assert_eq!(dir.files(), 0);
 }
+
+#[tokio::test]
+async fn does_not_latch_new_version_when_archive_md5_is_stale() {
+    #[derive(Clone)]
+    struct Remote {
+        version: String,
+        version_etag: String,
+        archive: Vec<u8>,
+        md5: String,
+    }
+    let (arch1, md5_1) = archive_with(&[(
+        b"rules/botcc.rules",
+        b"alert ip any any -> 198.51.100.1 any (sid:1;)\n",
+    )]);
+    let (arch2, md5_2) = archive_with(&[(
+        b"rules/botcc.rules",
+        b"alert ip any any -> 198.51.100.2 any (sid:1; rev:2;)\n",
+    )]);
+    let remote = Arc::new(Mutex::new(Remote {
+        version: "11360".into(),
+        version_etag: "\"v-11360\"".into(),
+        archive: arch1,
+        md5: md5_1,
+    }));
+    let srv = TestServer::start(&[HOST], {
+        let remote = remote.clone();
+        move |req| {
+            let r = remote.lock().unwrap().clone();
+            match req.path.as_str() {
+                "/open/suricata-8.0.7/version.txt" => {
+                    if req.header("if-none-match") == Some(r.version_etag.as_str()) {
+                        return Reply::status(304);
+                    }
+                    Reply::ok(format!("{}\n", r.version)).header("etag", &r.version_etag)
+                }
+                "/open/suricata-8.0.7/emerging.rules.tar.gz" => Reply::ok(r.archive),
+                "/open/suricata-8.0.7/emerging.rules.tar.gz.md5" => Reply::ok(format!("{}\n", r.md5)),
+                _ => Reply::status(404),
+            }
+        }
+    })
+    .await;
+
+    let now: Timestamp = "2026-12-19T08:00:00Z".parse().unwrap();
+    let dir = Staging::new();
+    let c = ctx(srv.client(), dir.path(), now, None);
+    let mut feeds = [FileCheck {
+        file: "rules/botcc.rules".into(),
+        last: None,
+    }];
+    let r1 = Module.check(&c, &json!({}), None, &feeds, &[]).await.unwrap();
+    feeds[0].last = Some(last_of(r1.files[0].1.as_ref().unwrap()));
+    drop(r1.files);
+
+    // CDN lag: version.txt advances to 11361 while archive + md5 are still 11360's bytes.
+    {
+        let mut r = remote.lock().unwrap();
+        r.version = "11361".into();
+        r.version_etag = "\"v-11361\"".into();
+    }
+    let r2 = Module
+        .check(&c, &json!({}), Some(&r1.state), &feeds, &[])
+        .await
+        .unwrap();
+    assert!(matches!(r2.files[0].1, Ok(CheckOutcome::Unchanged { .. })));
+    assert_eq!(r2.state["ruleset_version"], "11360");
+    drop(r2.files);
+
+    // Once the new tarball propagates, the next check fetches it and records 11361.
+    {
+        let mut r = remote.lock().unwrap();
+        r.archive = arch2;
+        r.md5 = md5_2;
+    }
+    let r3 = Module
+        .check(&c, &json!({}), Some(&r2.state), &feeds, &[])
+        .await
+        .unwrap();
+    assert!(matches!(r3.files[0].1, Ok(CheckOutcome::Changed { .. })));
+    assert_eq!(r3.state["ruleset_version"], "11361");
+    drop(r3.files);
+    assert_eq!(dir.files(), 0);
+}
+
+#[tokio::test]
+async fn honours_retry_after_on_429_and_503_and_refuses_html_responses() {
+    let mode = Arc::new(Mutex::new("429_ra"));
+    let (arch, _digest) = archive_with(&[(
+        b"rules/botcc.rules",
+        b"alert ip any any -> 198.51.100.1 any (sid:1;)\n",
+    )]);
+    let srv = TestServer::start(&[HOST], {
+        let mode = mode.clone();
+        move |req| match (*mode.lock().unwrap(), req.path.as_str()) {
+            ("429_ra", _) => Reply::status(429).header("retry-after", "120"),
+            ("503_ra", _) => Reply::status(503).header("retry-after", "90"),
+            ("html_ver", "/open/suricata-8.0.7/version.txt") => {
+                Reply::ok("<html>captive</html>").header("content-type", "text/html; charset=utf-8")
+            }
+            ("html_arch", "/open/suricata-8.0.7/version.txt") => Reply::ok("11360\n"),
+            ("html_arch", "/open/suricata-8.0.7/emerging.rules.tar.gz") => {
+                Reply::ok("<html>error</html>").header("content-type", "text/html")
+            }
+            ("html_md5", "/open/suricata-8.0.7/version.txt") => Reply::ok("11360\n"),
+            ("html_md5", "/open/suricata-8.0.7/emerging.rules.tar.gz") => Reply::ok(arch.clone()),
+            ("html_md5", "/open/suricata-8.0.7/emerging.rules.tar.gz.md5") => {
+                Reply::ok("<html>err</html>").header("content-type", "text/html")
+            }
+            _ => Reply::status(404),
+        }
+    })
+    .await;
+
+    let dir = Staging::new();
+
+    for (m, secs) in [("429_ra", 120i64), ("503_ra", 90i64)] {
+        *mode.lock().unwrap() = m;
+        let before = Timestamp::now();
+        let c = ctx(srv.client(), dir.path(), before, None);
+        match Module.check(&c, &json!({}), None, &[], &[]).await.unwrap_err() {
+            CheckError::RateLimited { until } => {
+                let lo = before.checked_add(jiff::SignedDuration::from_secs(secs)).unwrap();
+                let hi = Timestamp::now()
+                    .checked_add(jiff::SignedDuration::from_secs(secs + 10))
+                    .unwrap();
+                assert!(until >= lo && until <= hi, "{m}: {until} not in [{lo}, {hi}]");
+            }
+            other => panic!("{m}: expected RateLimited, got {other:?}"),
+        }
+    }
+
+    let now = Timestamp::now();
+    for m in ["html_ver", "html_arch", "html_md5"] {
+        *mode.lock().unwrap() = m;
+        let c = ctx(srv.client(), dir.path(), now, None);
+        let err = Module.check(&c, &json!({}), None, &[], &[]).await.unwrap_err();
+        assert!(err.to_string().contains("text/html"), "{m}: {err}");
+        assert_eq!(dir.files(), 0, "{m}");
+    }
+}
