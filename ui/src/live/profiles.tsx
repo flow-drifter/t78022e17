@@ -103,6 +103,54 @@ const LEAF_ERROR_KEYS: Record<string, readonly string[]> = {
   ],
 };
 
+function errorKeysForPolicy(path: string): readonly string[] {
+  const top = path.split(".")[0] ?? path;
+  return LEAF_ERROR_KEYS[top] ?? [path, top];
+}
+
+function trimTrailingHyphens(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.codePointAt(end - 1) === 45) end -= 1;
+  return value.slice(0, end);
+}
+
+function normalizeProfileForSubmit(
+  activeValues: ProfileValues,
+  initialValues: ProfileValues,
+  isNew: boolean,
+): ProfileValues {
+  const finalId = (isNew ? activeValues.id : initialValues.id).trim().toLowerCase();
+  const trimmedName = activeValues.name.trim();
+  const trimmedDns = (activeValues.dns_name.trim() || (isNew ? finalId : "")).toLowerCase();
+  const rawDuration = (activeValues.temporary_allows.max_duration ?? "").trim();
+  return {
+    ...activeValues,
+    id: finalId,
+    name: trimmedName,
+    dns_name: trimmedDns,
+    temporary_allows: {
+      ...activeValues.temporary_allows,
+      max_duration: rawDuration === "0" ? "0s" : rawDuration,
+    },
+  };
+}
+
+function mapProfileSaveFailure(e: unknown): {
+  conflict?: string;
+  fields?: Record<string, string>;
+  message: string;
+} {
+  if (e instanceof StaleEntity || (e instanceof ApiError && e.status === 409)) {
+    const message = errorMessage(e);
+    return { conflict: message, message };
+  }
+  const fb = mapWriteError(e);
+  return {
+    fields: Object.keys(fb.fields).length > 0 ? fb.fields : undefined,
+    message: fb.message,
+  };
+}
+
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === "object" && !Array.isArray(v);
 }
@@ -126,7 +174,7 @@ function uniqueProfileId(baseSlug: string, existing: readonly ProfileDef[]): str
   if (!takenIds.has(seed) && !takenDns.has(seed)) return seed;
   for (let n = 2; n < 1000; n += 1) {
     const suffix = `-${n}`;
-    const prefix = seed.slice(0, Math.max(1, 63 - suffix.length)).replace(/-+$/, "") || "profile";
+    const prefix = trimTrailingHyphens(seed.slice(0, Math.max(1, 63 - suffix.length))) || "profile";
     const candidate = `${prefix}${suffix}`;
     if (isProfileId(candidate) && !takenIds.has(candidate) && !takenDns.has(candidate)) {
       return candidate;
@@ -668,13 +716,13 @@ function ProfileEditorForm({
   isNew: boolean;
   duplicateFrom?: DuplicateSeed;
   existingProfiles: readonly ProfileDef[];
-  groups: UpstreamGroupDef[];
-  bundles: BundleDef[];
-  zones: ForwardZoneDef[];
+  groups: readonly UpstreamGroupDef[];
+  bundles: readonly BundleDef[];
+  zones: readonly ForwardZoneDef[];
   zonesPending: boolean;
   zonesError: unknown;
   onRetryZones: () => void;
-  providers: LookupProviderDef[];
+  providers: readonly LookupProviderDef[];
   providersPending: boolean;
   providersError: unknown;
   onRetryProviders: () => void;
@@ -715,10 +763,10 @@ function ProfileEditorForm({
 
   const activeValues = useMemo(() => {
     const base = draft?.values ?? initialValues;
-    const effectiveUpstream =
-      draft !== null
-        ? base.upstream_group
-        : base.upstream_group || (isNew ? (groups[0]?.id ?? "") : "");
+    let effectiveUpstream = base.upstream_group;
+    if (draft === null && !effectiveUpstream && isNew) {
+      effectiveUpstream = groups[0]?.id ?? "";
+    }
     return effectiveUpstream === base.upstream_group
       ? base
       : { ...base, upstream_group: effectiveUpstream };
@@ -755,11 +803,6 @@ function ProfileEditorForm({
     });
   }
 
-  function errorKeysForPolicy(path: string): readonly string[] {
-    const top = path.split(".")[0] ?? path;
-    return LEAF_ERROR_KEYS[top] ?? [path, top];
-  }
-
   function editPolicy(path: string, nextValue: unknown) {
     updateValues((cur) => withOverride(withValueAt(cur, path, nextValue), path, true), errorKeysForPolicy(path));
   }
@@ -771,22 +814,8 @@ function ProfileEditorForm({
   async function submit(forceOverwrite = false) {
     setFieldErrors({});
     setConflict(null);
-    const finalId = (isNew ? activeValues.id : initialValues.id).trim().toLowerCase();
-    const trimmedName = activeValues.name.trim();
-    const trimmedDns = (activeValues.dns_name.trim() || (isNew ? finalId : "")).toLowerCase();
-    const rawDuration = (activeValues.temporary_allows.max_duration ?? "").trim();
-    const normalizedDuration = rawDuration === "0" ? "0s" : rawDuration;
-
-    const normalized: ProfileValues = {
-      ...activeValues,
-      id: finalId,
-      name: trimmedName,
-      dns_name: trimmedDns,
-      temporary_allows: {
-        ...activeValues.temporary_allows,
-        max_duration: normalizedDuration,
-      },
-    };
+    const normalized = normalizeProfileForSubmit(activeValues, initialValues, isNew);
+    const finalId = normalized.id;
 
     const errs = validateProfileSubmission(normalized, {
       isNew,
@@ -803,12 +832,13 @@ function ProfileEditorForm({
       normalized,
       isNew ? undefined : effectiveSource,
     );
+    const createdMessage = duplicateFrom ? "Profile duplicated" : "Profile created";
 
     try {
       if (isNew) {
         await saveProfile.mutateAsync({ body: mineBody });
         setDraft(null);
-        notify(duplicateFrom ? "Profile duplicated" : "Profile created");
+        notify(createdMessage);
         go("profiles", finalId);
         return;
       }
@@ -823,13 +853,10 @@ function ProfileEditorForm({
       setDraft(null);
       notify("Profile saved");
     } catch (e) {
-      if (e instanceof StaleEntity || (e instanceof ApiError && e.status === 409)) {
-        setConflict(errorMessage(e));
-        throw new Error(errorMessage(e), { cause: e });
-      }
-      const fb = mapWriteError(e);
-      if (Object.keys(fb.fields).length > 0) setFieldErrors(fb.fields);
-      throw new Error(fb.message, { cause: e });
+      const failure = mapProfileSaveFailure(e);
+      if (failure.conflict) setConflict(failure.conflict);
+      if (failure.fields) setFieldErrors(failure.fields);
+      throw new Error(failure.message, { cause: e });
     }
   }
 
@@ -1396,6 +1423,172 @@ function ProfileActiveTrials({
   );
 }
 
+function ProfileOverviewPanel({
+  profileId,
+  profile,
+  title,
+  profiles,
+  zones,
+  zonesPending,
+  zonesError,
+  groups,
+  bundles,
+  feeds,
+  providers,
+  providersPending,
+  providersError,
+  range,
+  onRangeChange,
+  go,
+}: Readonly<{
+  profileId: string;
+  profile: ProfileDef;
+  title: string;
+  profiles: readonly ProfileDef[];
+  zones: readonly ForwardZoneDef[];
+  zonesPending: boolean;
+  zonesError: unknown;
+  groups: readonly UpstreamGroupDef[];
+  bundles: readonly BundleDef[];
+  feeds: readonly FeedDef[];
+  providers: readonly LookupProviderDef[];
+  providersPending: boolean;
+  providersError: unknown;
+  range: TimeSpan;
+  onRangeChange: (next: TimeSpan) => void;
+  go: Go;
+}>) {
+  const effectiveVals = valuesOf(profile);
+  const selfServiceText = effectiveVals.temporary_allows.self_service
+    ? `Enabled (max ${escapeControl(effectiveVals.temporary_allows.max_duration ?? "1d")})`
+    : "Disabled";
+
+  return (
+    <>
+      <Identity icon={<ShieldCheck size={22} />} title={title}>
+        <code>{escapeControl(profileId)}</code>
+        {profile.system && <> · System profile</>}
+      </Identity>
+      <Section title="Profile details">
+        <FactList
+          rows={[
+            { label: "UniFi default group/tag", value: <code>Picket:Default:{escapeControl(profileId)}</code> },
+            { label: "UniFi allow group/tag", value: <code>Picket:Allow:{escapeControl(profileId)}</code> },
+            { label: "DNS name", value: escapeControl(effectiveVals.dns_name || profileId) },
+            { label: "Upstream group", value: escapeControl(effectiveVals.upstream_group || "—") },
+            { label: "Query log", value: termLabel(QUERY_LOG, effectiveVals.query_log) },
+            { label: "Block response", value: formatBlockResponseSummary(effectiveVals.block_response) },
+            { label: "Answer TTL", value: `${effectiveVals.ttl.min ?? 0}–${effectiveVals.ttl.max ?? 0} s` },
+            { label: "Answer checks", value: termLabel(RESPONSE_CHECKS, effectiveVals.response_checks) },
+            { label: "Private reverse lookups", value: termLabel(PRIVATE_REVERSE, effectiveVals.private_reverse) },
+            { label: "Forward zones", value: fmt(effectiveVals.forward_zones.length) },
+            { label: "Lookup providers", value: fmt(effectiveVals.lookup_providers.length) },
+            { label: "Block bundles", value: fmt(effectiveVals.block.length) },
+            { label: "Allow bundles", value: fmt(effectiveVals.allow.length) },
+            { label: "Self-service temporary allows", value: selfServiceText },
+          ]}
+        />
+      </Section>
+      <ProfileCheckName
+        key={profileId}
+        profile={profile}
+        zones={zones}
+        zonesPending={zonesPending}
+        zonesError={zonesError}
+        groups={groups}
+        bundles={bundles}
+        feeds={feeds}
+        providers={providers}
+        providersPending={providersPending}
+        providersError={providersError}
+      />
+      <ProfileForwardZonesSection
+        zoneIds={profile.forward_zones ?? []}
+        zones={zones}
+        groups={groups}
+        zonesPending={zonesPending}
+        go={go}
+      />
+      <ProfileLookupProvidersSection
+        attachments={profile.lookup_providers ?? []}
+        providers={providers}
+        go={go}
+      />
+      <ProfileActivitySection profileId={profileId} range={range} onRangeChange={onRangeChange} />
+      <ProfileActiveTrials profile={profile} bundles={bundles} profiles={profiles} />
+    </>
+  );
+}
+
+function ProfileDraftPanel({
+  duplicateFrom,
+  profiles,
+  groups,
+  bundles,
+  zones,
+  zonesPending,
+  zonesError,
+  onRetryZones,
+  providers,
+  providersPending,
+  providersError,
+  onRetryProviders,
+  go,
+  dismiss,
+}: Readonly<{
+  duplicateFrom: DuplicateSeed | null;
+  profiles: readonly ProfileDef[];
+  groups: readonly UpstreamGroupDef[];
+  bundles: readonly BundleDef[];
+  zones: readonly ForwardZoneDef[];
+  zonesPending: boolean;
+  zonesError: unknown;
+  onRetryZones: () => void;
+  providers: readonly LookupProviderDef[];
+  providersPending: boolean;
+  providersError: unknown;
+  onRetryProviders: () => void;
+  go: Go;
+  dismiss: () => void;
+}>) {
+  const heading = duplicateFrom ? "Duplicate profile" : "New profile";
+  const formKey = duplicateFrom ? `dup:${duplicateFrom.source.id ?? ""}` : "new";
+  return (
+    <>
+      <div className="panel-head">
+        <strong>{heading}</strong>
+        <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
+          <X />
+        </button>
+      </div>
+      <div className="panel-body">
+        <div className="tab-body">
+          <ProfileEditorForm
+            key={formKey}
+            profile={undefined}
+            resolved={undefined}
+            isNew
+            duplicateFrom={duplicateFrom ?? undefined}
+            existingProfiles={profiles}
+            groups={groups}
+            bundles={bundles}
+            zones={zones}
+            zonesPending={zonesPending}
+            zonesError={zonesError}
+            onRetryZones={onRetryZones}
+            providers={providers}
+            providersPending={providersPending}
+            providersError={providersError}
+            onRetryProviders={onRetryProviders}
+            go={go}
+            dismiss={dismiss}
+          />
+        </div>
+      </div>
+    </>
+  );
+}
+
 export function LiveProfileInspector({
   profileId,
   tab,
@@ -1436,44 +1629,24 @@ export function LiveProfileInspector({
   const retryProviders = () => void providersQuery.refetch();
 
   if (isNew || duplicateFrom) {
+    const closeDraft = duplicateFrom ? () => setDuplicateFrom(null) : dismiss;
     return (
-      <>
-        <div className="panel-head">
-          <strong>{duplicateFrom ? "Duplicate profile" : "New profile"}</strong>
-          <button
-            type="button"
-            className="icon"
-            aria-label="Close details"
-            onClick={duplicateFrom ? () => setDuplicateFrom(null) : dismiss}
-          >
-            <X />
-          </button>
-        </div>
-        <div className="panel-body">
-          <div className="tab-body">
-            <ProfileEditorForm
-              key={duplicateFrom ? `dup:${duplicateFrom.source.id ?? ""}` : "new"}
-              profile={undefined}
-              resolved={undefined}
-              isNew
-              duplicateFrom={duplicateFrom ?? undefined}
-              existingProfiles={profiles}
-              groups={groups}
-              bundles={bundles}
-              zones={zones}
-              zonesPending={zonesQuery.isPending}
-              zonesError={zonesQuery.error}
-              onRetryZones={retryZones}
-              providers={providers}
-              providersPending={providersQuery.isPending}
-              providersError={providersQuery.error}
-              onRetryProviders={retryProviders}
-              go={go}
-              dismiss={duplicateFrom ? () => setDuplicateFrom(null) : dismiss}
-            />
-          </div>
-        </div>
-      </>
+      <ProfileDraftPanel
+        duplicateFrom={duplicateFrom}
+        profiles={profiles}
+        groups={groups}
+        bundles={bundles}
+        zones={zones}
+        zonesPending={zonesQuery.isPending}
+        zonesError={zonesQuery.error}
+        onRetryZones={retryZones}
+        providers={providers}
+        providersPending={providersQuery.isPending}
+        providersError={providersQuery.error}
+        onRetryProviders={retryProviders}
+        go={go}
+        dismiss={closeDraft}
+      />
     );
   }
 
@@ -1516,66 +1689,25 @@ export function LiveProfileInspector({
   }
 
   const title = escapeControl(profile.name || profileId);
-  const effectiveVals = valuesOf(profile);
   const overview = (
-    <>
-      <Identity icon={<ShieldCheck size={22} />} title={title}>
-        <code>{escapeControl(profileId)}</code>
-        {profile.system && <> · System profile</>}
-      </Identity>
-      <Section title="Profile details">
-        <FactList
-          rows={[
-            { label: "UniFi default group/tag", value: <code>Picket:Default:{escapeControl(profileId)}</code> },
-            { label: "UniFi allow group/tag", value: <code>Picket:Allow:{escapeControl(profileId)}</code> },
-            { label: "DNS name", value: escapeControl(effectiveVals.dns_name || profileId) },
-            { label: "Upstream group", value: escapeControl(effectiveVals.upstream_group || "—") },
-            { label: "Query log", value: termLabel(QUERY_LOG, effectiveVals.query_log) },
-            { label: "Block response", value: formatBlockResponseSummary(effectiveVals.block_response) },
-            { label: "Answer TTL", value: `${effectiveVals.ttl.min ?? 0}–${effectiveVals.ttl.max ?? 0} s` },
-            { label: "Answer checks", value: termLabel(RESPONSE_CHECKS, effectiveVals.response_checks) },
-            { label: "Private reverse lookups", value: termLabel(PRIVATE_REVERSE, effectiveVals.private_reverse) },
-            { label: "Forward zones", value: fmt(effectiveVals.forward_zones.length) },
-            { label: "Lookup providers", value: fmt(effectiveVals.lookup_providers.length) },
-            { label: "Block bundles", value: fmt(effectiveVals.block.length) },
-            { label: "Allow bundles", value: fmt(effectiveVals.allow.length) },
-            {
-              label: "Self-service temporary allows",
-              value: effectiveVals.temporary_allows.self_service
-                ? `Enabled (max ${escapeControl(effectiveVals.temporary_allows.max_duration ?? "1d")})`
-                : "Disabled",
-            },
-          ]}
-        />
-      </Section>
-      <ProfileCheckName
-        key={profileId}
-        profile={profile}
-        zones={zones}
-        zonesPending={zonesQuery.isPending}
-        zonesError={zonesQuery.error}
-        groups={groups}
-        bundles={bundles}
-        feeds={feeds}
-        providers={providers}
-        providersPending={providersQuery.isPending}
-        providersError={providersQuery.error}
-      />
-      <ProfileForwardZonesSection
-        zoneIds={profile.forward_zones ?? []}
-        zones={zones}
-        groups={groups}
-        zonesPending={zonesQuery.isPending}
-        go={go}
-      />
-      <ProfileLookupProvidersSection
-        attachments={profile.lookup_providers ?? []}
-        providers={providers}
-        go={go}
-      />
-      <ProfileActivitySection profileId={profileId} range={range} onRangeChange={onRangeChange} />
-      <ProfileActiveTrials profile={profile} bundles={bundles} profiles={profiles} />
-    </>
+    <ProfileOverviewPanel
+      profileId={profileId}
+      profile={profile}
+      title={title}
+      profiles={profiles}
+      zones={zones}
+      zonesPending={zonesQuery.isPending}
+      zonesError={zonesQuery.error}
+      groups={groups}
+      bundles={bundles}
+      feeds={feeds}
+      providers={providers}
+      providersPending={providersQuery.isPending}
+      providersError={providersQuery.error}
+      range={range}
+      onRangeChange={onRangeChange}
+      go={go}
+    />
   );
 
   const settingsContent = (

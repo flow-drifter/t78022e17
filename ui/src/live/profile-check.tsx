@@ -233,6 +233,51 @@ function prerequisiteError(params: {
   return null;
 }
 
+async function explainSingleBundle(
+  bundleId: string,
+  name: string,
+  signal: AbortSignal,
+): Promise<{ explanation?: Explanation; missing?: boolean; error?: string }> {
+  try {
+    const explanation = await unwrap(
+      client.GET("/api/ui/v1/bundles/{id}/explain", {
+        params: { path: { id: bundleId }, query: { name, qtype: "A" } },
+        signal,
+      }),
+    );
+    return { explanation };
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) return { missing: true };
+    return { error: errorMessage(err) };
+  }
+}
+
+async function explainProfileBundles(
+  bundleIds: readonly string[],
+  name: string,
+  signal: AbortSignal,
+  isCurrent: () => boolean,
+): Promise<{
+  explanations: Record<string, Explanation | undefined>;
+  explainErrors: Record<string, string>;
+  missing: string[];
+} | null> {
+  const explanations = Object.create(null) as Record<string, Explanation | undefined>;
+  const explainErrors = Object.create(null) as Record<string, string>;
+  const missing: string[] = [];
+
+  for (const bundleId of bundleIds) {
+    if (!isCurrent()) return null;
+    const result = await explainSingleBundle(bundleId, name, signal);
+    if (!isCurrent()) return null;
+    if (result.explanation) explanations[bundleId] = result.explanation;
+    else if (result.missing) missing.push(bundleId);
+    else if (result.error) explainErrors[bundleId] = result.error;
+  }
+
+  return { explanations, explainErrors, missing };
+}
+
 export function ProfileCheckName({
   profile,
   zones,
@@ -321,13 +366,13 @@ export function ProfileCheckName({
     setError("");
 
     try {
+      const isCurrent = () => reqId === reqIdRef.current;
       const lookups = buildLookupScopes(profile, providers);
       const quick = previewFromLists(
         { name: cleaned, profile, forwardZones: [...zones], explanations: {}, qtype: "A" },
         lookups,
       );
       if (quick.decision.kind === "local" || quick.decision.kind === "forward") {
-        if (reqId !== reqIdRef.current) return;
         const formatted = formatProfileDecision({
           name: cleaned,
           preview: quick,
@@ -345,37 +390,16 @@ export function ProfileCheckName({
 
       const scopeBundleIds = lookups.flatMap((l) => [...l.skips, ...l.onlyIn.flat()]);
       const bundleIds = bundlesToExplain(profile, scopeBundleIds);
-      const explanations = Object.create(null) as Record<string, Explanation | undefined>;
-      const explainErrors = Object.create(null) as Record<string, string>;
-      const missing: string[] = [];
+      const explained = await explainProfileBundles(bundleIds, cleaned, controller.signal, isCurrent);
+      if (!explained) return;
 
-      for (const bundleId of bundleIds) {
-        if (reqId !== reqIdRef.current) return;
-        try {
-          explanations[bundleId] = await unwrap(
-            client.GET("/api/ui/v1/bundles/{id}/explain", {
-              params: { path: { id: bundleId }, query: { name: cleaned, qtype: "A" } },
-              signal: controller.signal,
-            }),
-          );
-        } catch (err) {
-          if (reqId !== reqIdRef.current) return;
-          if (err instanceof ApiError && err.status === 404) {
-            missing.push(bundleId);
-          } else {
-            explainErrors[bundleId] = errorMessage(err);
-          }
-        }
-      }
-
-      if (reqId !== reqIdRef.current) return;
       const preview = previewFromLists(
         {
           name: cleaned,
           profile,
           forwardZones: [...zones],
-          explanations,
-          missing,
+          explanations: explained.explanations,
+          missing: explained.missing,
           qtype: "A",
         },
         lookups,
@@ -383,8 +407,8 @@ export function ProfileCheckName({
       const formatted = formatProfileDecision({
         name: cleaned,
         preview,
-        explanations,
-        explainErrors,
+        explanations: explained.explanations,
+        explainErrors: explained.explainErrors,
         zones,
         groups,
         bundles,
