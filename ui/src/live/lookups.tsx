@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type SyntheticEvent } from "react";
 import { Dialog } from "@base-ui/react/dialog";
-import { ArrowUpRight, Eraser, FlaskConical, Plus, Radar, X } from "lucide-react";
+import { ArrowUpRight, Eraser, FlaskConical, Globe, Plus, Radar, X } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import { useOpenAlerts } from "@/api/queries/alerts";
 import { useSecrets } from "@/api/queries/core";
@@ -25,6 +25,7 @@ import type {
   LookupModuleInfo,
   LookupProviderDef,
   LookupProviderStatus,
+  LookupView,
   ProxyDef,
   ResolvedView,
   SecretView,
@@ -33,6 +34,7 @@ import type {
   UpstreamDef,
   UpstreamGroupDef,
 } from "@/api/types";
+import { asReason, reasonWords } from "@/features/queries/reason";
 import { displayText, flaggedDomainsOf } from "@/lib/defang";
 import { escapeControl } from "@/lib/text";
 import {
@@ -40,6 +42,7 @@ import {
   FactList,
   Identity,
   InlineEdit,
+  LinkRow,
   ListSearch,
   Note,
   Panels,
@@ -48,7 +51,7 @@ import {
   State,
   type FactRow,
 } from "../../console/primitives";
-import { fmt, lowerLabel, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
+import { fmt, lowerLabel, names, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import {
   asRecord,
@@ -385,7 +388,142 @@ function CacheFlushSection({
   );
 }
 
-function RecentVerdictsSection({ providerId }: Readonly<{ providerId: string }>) {
+function lookupVerdictPresentation(lookup: LookupView): { label: string; tone: string } {
+  switch (lookup.verdict) {
+    case "block":
+      return { label: "Block", tone: "red" };
+    case "clean":
+      return { label: "Clean", tone: "green" };
+    case "unknown":
+      return { label: "Unknown", tone: "gray" };
+    case "timeout":
+      return { label: "Timed out", tone: "amber" };
+    case "error":
+      return { label: "Error", tone: "amber" };
+    case "rejected":
+      return { label: "Rejected", tone: "amber" };
+    case null:
+    case "":
+      return lookup.timed_out
+        ? { label: "Timed out", tone: "amber" }
+        : { label: "No verdict available", tone: "gray" };
+    default:
+      return { label: escapeControl(lookup.verdict), tone: "gray" };
+  }
+}
+
+function decisionTone(decision: string): string {
+  if (decision === "block") return "red";
+  if (decision === "allow") return "green";
+  if (decision === "rewrite") return "blue";
+  return "amber";
+}
+
+function queryOutcomeDetail(
+  log: LogRecord,
+  providerId: string,
+  providerNames: ReadonlyMap<string, string>,
+): string | null {
+  if (!asReason(log.reason)) return null;
+  const words = reasonWords(log.decision, log.reason, log.profile);
+  if (words.subject?.kind === "provider") {
+    if (words.subject.id === providerId) return "decided by this provider";
+    return `decided by ${escapeControl(providerNames.get(words.subject.id) ?? words.subject.id)}`;
+  }
+  if (words.subject?.kind === "bundle") {
+    return `${words.short} (${escapeControl(words.subject.id)})`;
+  }
+  if (words.short === "No rule matched" || words.short === "Not reported") return null;
+  return words.short;
+}
+
+function formatLookupMeta(lookup: LookupView): string[] {
+  const meta: string[] = [];
+  if (lookup.source === "cache") meta.push("cached");
+  if (lookup.timed_out && lookup.verdict && lookup.verdict !== "timeout") meta.push("timed out");
+  if (lookup.retry) meta.push("retry");
+  if (typeof lookup.ms === "number" && Number.isFinite(lookup.ms)) meta.push(`${fmt(lookup.ms)} ms`);
+  return meta;
+}
+
+function buildRecentVerdictRows(
+  log: LogRecord,
+  providerId: string,
+  providerNames: ReadonlyMap<string, string>,
+  flagged: ReadonlySet<string>,
+): FactRow[] {
+  const entries = (log.provider_lookups ?? []).filter((l) => l.provider === providerId);
+  const rows: FactRow[] = [];
+
+  if (entries.length === 0) {
+    rows.push({
+      key: "verdict-missing",
+      label: "Provider verdict",
+      value: <State tone="gray">No verdict available</State>,
+    });
+  } else {
+    entries.forEach((lookup, idx) => {
+      const suffix = entries.length > 1 ? ` #${idx + 1}` : "";
+      const verdict = lookupVerdictPresentation(lookup);
+      const meta = formatLookupMeta(lookup);
+      rows.push({
+        key: `verdict-${idx}`,
+        label: `Provider verdict${suffix}`,
+        value: (
+          <span>
+            <State tone={verdict.tone}>{verdict.label}</State>
+            {meta.length > 0 ? ` · ${meta.join(" · ")}` : ""}
+          </span>
+        ),
+      });
+      if (typeof lookup.score === "number" && Number.isFinite(lookup.score)) {
+        rows.push({
+          key: `score-${idx}`,
+          label: `Score${suffix}`,
+          value: String(lookup.score),
+        });
+      }
+      if (typeof lookup.reason === "string" && lookup.reason.trim()) {
+        rows.push({
+          key: `reason-${idx}`,
+          label: `Reason${suffix}`,
+          value: displayText(lookup.reason, flagged),
+        });
+      }
+    });
+  }
+
+  const outcomeLabel = names[log.decision] ?? escapeControl(log.decision);
+  const outcomeDetail = queryOutcomeDetail(log, providerId, providerNames);
+  rows.push(
+    {
+      key: "query-outcome",
+      label: "Query outcome",
+      value: (
+        <span>
+          <State tone={decisionTone(log.decision)}>{outcomeLabel}</State>
+          {outcomeDetail ? ` · ${outcomeDetail}` : ""}
+        </span>
+      ),
+    },
+    {
+      key: "time",
+      label: "Time",
+      value: relativeTime(log.ts),
+    },
+  );
+  return rows;
+}
+
+function RecentVerdictsSection({
+  providerId,
+  providerNames,
+  go,
+}: Readonly<{
+  providerId: string;
+  providerNames: ReadonlyMap<string, string>;
+  go: Go;
+}>) {
   const logsQuery = useLookupProviderLogs(providerId, 10);
   const openAlerts = useOpenAlerts().data;
   const flagged = useMemo(() => flaggedDomainsOf(openAlerts), [openAlerts]);
@@ -402,25 +540,19 @@ function RecentVerdictsSection({ providerId }: Readonly<{ providerId: string }>)
       {!logsQuery.isPending && !logsQuery.error && logs.length === 0 && (
         <p>No logged queries matched this lookup provider yet.</p>
       )}
-      {logs.length > 0 && (
-        <FactList
-          rows={logs.map((log) => {
-            const reasonObj = asRecord(log.reason);
-            const parts: string[] = [escapeControl(log.decision)];
-            if (typeof reasonObj.score === "number") parts.push(`score ${reasonObj.score}`);
-            if (typeof reasonObj.reason === "string" && reasonObj.reason) parts.push(displayText(reasonObj.reason, flagged));
-            else if (typeof reasonObj.value === "string" && reasonObj.value) parts.push(displayText(reasonObj.value, flagged));
-            return {
-              label: `${displayText(log.qname, flagged)} (${escapeControl(log.qtype)})`,
-              value: (
-                <span>
-                  {parts.join(" · ")} · {relativeTime(log.ts)}
-                </span>
-              ),
-            };
-          })}
-        />
-      )}
+      {logs.map((log) => (
+        <div key={log.id} className="live-subcard">
+          <LinkRow
+            go={go}
+            page="queries"
+            id={log.id}
+            label={displayText(log.qname, flagged)}
+            meta={escapeControl(log.qtype)}
+            icon={<Globe size={16} />}
+          />
+          <FactList rows={buildRecentVerdictRows(log, providerId, providerNames, flagged)} />
+        </div>
+      ))}
     </Section>
   );
 }
@@ -930,6 +1062,10 @@ export function LiveLookupInspector({
   const [flushError, setFlushError] = useState("");
 
   const provider = providersQuery.data?.find((p) => p.id === providerId);
+  const providerNames = useMemo(
+    () => new Map((providersQuery.data ?? []).map((p) => [p.id ?? "", p.name || p.id || ""])),
+    [providersQuery.data],
+  );
   const status = statusQuery.data;
 
   async function handleTestNow() {
@@ -1028,7 +1164,7 @@ export function LiveLookupInspector({
             />
           </>
         )}
-        <RecentVerdictsSection providerId={providerId} />
+        <RecentVerdictsSection providerId={providerId} providerNames={providerNames} go={go} />
         <div className="delete-row">
           <Action
             danger
