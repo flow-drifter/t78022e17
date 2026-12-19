@@ -315,7 +315,9 @@ fn clean(v: &str, domain: bool) -> Option<String> {
     }
     let unfit = v.is_empty()
         || v.len() > 1024
-        || v.chars().any(|c| c.is_whitespace() || c.is_control())
+        // A leading U+FEFF is dropped by the line readers, so it could turn a value into a
+        // comment or directive.
+        || v.chars().any(|c| c.is_whitespace() || c.is_control() || c == '\u{feff}')
         || v.starts_with(['#', '!', ';']);
     (!unfit).then_some(v)
 }

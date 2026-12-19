@@ -17,8 +17,9 @@
 //!   attributes of [`event::TYPES`] (or `types`) with the IDS flag (unless `to_ids_only` is
 //!   false), not deleted, in the event and its objects. Each value is written under a
 //!   `picket-first-seen` line with its attribute's `first_seen`, else its `timestamp`. A
-//!   timestamp in the second the server answered in (its `Date`) isn't kept: a change later in
-//!   that second wouldn't move it, so the next check fetches the event again.
+//!   timestamp less than [`SETTLE_SECS`] before the server's answer (its `Date`) isn't kept: an
+//!   edit stamped then may not be committed yet and wouldn't move it, so the next check fetches
+//!   the event again.
 //! - `version` = the SHA-256 of the converted list (an event change that leaves the values and
 //!   their dates alone is `Unchanged`); `updated_at` = the event's timestamp.
 
@@ -49,6 +50,10 @@ use picket_provider_sdk::download::{
 
 /// The most extra headers a provider may send.
 const MAX_HEADERS: usize = 32;
+/// How long before the server's answer (its `Date`) an event timestamp must be for the fast
+/// path to trust it. MISP stamps an edit when it starts handling it and commits it later, so an
+/// answer in the same second, or just after, may not hold an edit stamped then.
+const SETTLE_SECS: i64 = 60;
 /// Headers the module or the HTTP client sets.
 const SET_BY_THE_CLIENT: &[&str] = &[
     "accept",
@@ -107,7 +112,8 @@ impl Config {
 pub struct State {
     /// The event converted, lowercase.
     pub uuid: String,
-    /// Its timestamp then; `None` when it was the second the server answered in.
+    /// Its timestamp then; `None` when it was less than [`SETTLE_SECS`] before the server's
+    /// answer.
     pub timestamp: Option<i64>,
     pub filter: Filter,
     /// SHA-256 of the list written.
@@ -242,7 +248,9 @@ impl Module {
         let timestamp = conv.timestamp.unwrap_or(ev.timestamp);
         let state = State {
             uuid: ev.uuid.clone(),
-            timestamp: served.is_none_or(|d| timestamp < d).then_some(timestamp),
+            timestamp: served
+                .is_none_or(|d| timestamp.saturating_add(SETTLE_SECS) < d)
+                .then_some(timestamp),
             filter,
             sha256: plain.sha256().to_string(),
             counts: conv.counts,

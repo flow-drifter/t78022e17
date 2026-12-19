@@ -26,9 +26,9 @@ The events of a [MISP](https://www.misp-project.org/) server, one file per event
 - **Check:** one `GET /events/index` lists the events with their `timestamp`, the time the event
   or any of its attributes last changed. An event whose timestamp and filter are the ones its
   file was converted with is unchanged without another request. Any other is fetched
-  (`GET /events/view/<uuid>`) and converted. A timestamp counts whole seconds: one in the
-  second the server answered in (its `Date`) isn't kept, so an edit later in that second is read
-  at the next check. The converted values are those of the kept types,
+  (`GET /events/view/<uuid>`) and converted. MISP stamps an edit when it starts and commits it
+  later, so a timestamp less than a minute before the server's answer (its `Date`) isn't kept:
+  the next check reads the event again. The converted values are those of the kept types,
   not deleted, in the event and its objects. A `domain` is written twice, as the name and as
   `*.name` (name and subdomains, as MISP's RPZ export reads it). A `hostname` is written as the
   name, and an `ip-*` value as an address or CIDR; a composite type gives its name or address

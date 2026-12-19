@@ -16,13 +16,14 @@ fn cfg() -> Value {
     json!({"url": "https://misp.example/", "headers": {"Authorization": "test-key"}})
 }
 
-/// A MISP server with the recorded index and event 2.
+/// A MISP server with the recorded index and event 2, answering a day after the event's last
+/// change.
 async fn server() -> TestServer {
     TestServer::start(&[HOST], |s: &Seen| match s.path.as_str() {
         "/events/index" => Reply::ok(INDEX).header("content-type", "application/json"),
-        p if p == format!("/events/view/{UUID_2}") => {
-            Reply::ok(EVENT_2).header("content-type", "application/json")
-        }
+        p if p == format!("/events/view/{UUID_2}") => Reply::ok(EVENT_2)
+            .header("content-type", "application/json")
+            .header("date", "Sun, 20 Dec 2026 10:00:00 GMT"),
         _ => Reply::status(404),
     })
     .await
@@ -91,6 +92,14 @@ async fn lists_each_event_as_a_file_named_by_its_title() {
     );
     assert_eq!(seen[0].header("accept"), Some("application/json"));
     assert_eq!(seen[0].header("authorization"), Some("test-key"));
+    // The client's default User-Agent, unless the provider's headers set one.
+    assert_eq!(seen[0].all("user-agent"), [picket_provider_sdk::USER_AGENT]);
+    let mut own_agent = cfg();
+    own_agent["headers"]["User-Agent"] = json!("misp-sync/1");
+    srv.clear();
+    let (out, _) = check(&ctx(&srv, &d), &own_agent, "Scanning infrastructure", None).await;
+    assert!(out.is_ok(), "{out:?}");
+    assert!(srv.seen().iter().all(|s| s.all("user-agent") == ["misp-sync/1"]));
 
     // Published only: the unpublished event 2 is left out, and event 5 keeps its name, so
     // publishing or editing event 2 never moves a feed to another event.
@@ -195,14 +204,14 @@ async fn a_renamed_or_removed_event_is_missing() {
     assert!(matches!(out, Err(CheckError::Missing)), "{out:?}");
 }
 
-/// A timestamp in the second the server answered in isn't kept: an edit later in that second
-/// wouldn't move it.
+/// A timestamp less than a minute before the server's answer isn't kept: an edit stamped then
+/// may not be committed yet.
 #[tokio::test]
 async fn an_event_read_in_the_second_it_changed_is_read_again() {
     let srv = TestServer::start(&[HOST], |s: &Seen| match s.path.as_str() {
         "/events/index" => Reply::ok(INDEX),
         p if p == format!("/events/view/{UUID_2}") => {
-            Reply::ok(EVENT_2).header("date", "Sat, 19 Dec 2026 10:00:00 GMT")
+            Reply::ok(EVENT_2).header("date", "Sat, 19 Dec 2026 10:00:59 GMT")
         }
         // Another event's answer.
         p if p == format!("/events/view/{UUID_5}") => Reply::ok(EVENT_2),
@@ -339,4 +348,33 @@ fn file_names() {
     assert!(names.keys().all(|n| n.chars().count() <= event::MAX_NAME));
     assert!(event::is_uuid(UUID_2));
     assert!(!event::is_uuid("5e6b322a/9f80-4e2f-9f2a-1c0d2b3a4f01"));
+}
+
+/// A value the line format can't hold is skipped, never written.
+#[test]
+fn unfit_values_are_skipped() {
+    let doc = json!({"Event": {"uuid": UUID_2, "timestamp": "1", "Attribute": [
+        {"type": "hostname", "to_ids": true, "value": "\u{feff}#picket-first-seen: 2000-01-01"},
+        {"type": "hostname", "to_ids": true, "value": "# comment.example"},
+        {"type": "hostname", "to_ids": true, "value": "two\nlines.example"},
+        {"type": "hostname", "to_ids": true, "value": "kept.example"}
+    ]}});
+    let filter = Config {
+        url: String::new(),
+        headers: BTreeMap::new(),
+        types: None,
+        to_ids_only: true,
+        published_only: false,
+    }
+    .filter();
+    let mut out = Vec::new();
+    let conv = event::convert(doc.to_string().as_bytes(), UUID_2, &filter, |b| {
+        out.extend_from_slice(b);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!((conv.counts.unreadable, conv.counts.kept), (3, 1));
+    let text = String::from_utf8(out).unwrap();
+    let values: Vec<&str> = text.lines().filter(|l| !l.starts_with('#')).collect();
+    assert_eq!(values, ["kept.example"]);
 }
