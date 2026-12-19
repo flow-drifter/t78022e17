@@ -376,7 +376,6 @@ fn build_http(opts: &HttpOptions) -> anyhow::Result<Transport> {
         .tls_backend_preconfigured(tls)
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent(picket_provider_sdk::USER_AGENT)
         .gzip(true)
         .no_proxy()
         .referer(false)
@@ -447,6 +446,10 @@ impl CoreHttp {
         for (k, v) in req.headers.iter() {
             sending.headers_mut().append(k.clone(), v.clone());
         }
+        sending
+            .headers_mut()
+            .entry(http::header::USER_AGENT)
+            .or_insert_with(picket_provider_sdk::user_agent);
         if let Some(b) = req.body {
             *sending.body_mut() = Some(b.into());
         }
@@ -1089,6 +1092,38 @@ mod tests {
             })
             .await;
         assert!(matches!(r, Err(HttpError::Refused(_))), "{r:?}");
+    }
+
+    /// A lookup request carries the current `User-Agent`, once, unless the provider sets its own.
+    #[tokio::test]
+    async fn http_sends_the_user_agent_unless_the_request_sets_one() {
+        use picket_provider_sdk::testkit::{Reply, TestServer};
+        let srv = TestServer::start(&["lookup.example"], |_| Reply::ok("{}")).await;
+        let h = CoreHttp::new(&picket_download::testkit::http_options(&srv)).unwrap();
+        let req = |agent: Option<&'static str>| {
+            let mut headers = http::HeaderMap::new();
+            if let Some(a) = agent {
+                headers.insert(http::header::USER_AGENT, http::HeaderValue::from_static(a));
+            }
+            HttpRequest {
+                method: http::Method::GET,
+                url: url::Url::parse("https://lookup.example/v1/x").unwrap(),
+                headers,
+                body: None,
+                timeout: Duration::from_secs(5),
+                max_body: 1024,
+            }
+        };
+        assert_eq!(h.send(req(None)).await.unwrap().status, 200);
+        assert_eq!(h.send(req(Some("lookup-agent/1"))).await.unwrap().status, 200);
+        let seen = srv.seen();
+        // Chrome's, whichever major the process names now.
+        let sent = seen[0].all("user-agent");
+        assert!(
+            matches!(sent[..], [a] if a.starts_with("Mozilla/5.0 (Windows NT 10.0; Win64; x64)") && a.contains(" Chrome/")),
+            "{sent:?}"
+        );
+        assert_eq!(seen[1].all("user-agent"), ["lookup-agent/1"]);
     }
 
     /// L9 (README §2 "Settings reach their user"; core.md §11): a provider's existing HTTP client

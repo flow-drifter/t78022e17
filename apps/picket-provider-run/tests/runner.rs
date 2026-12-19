@@ -956,10 +956,11 @@ async fn a_misp_provider_lists_its_events_and_keeps_each_attributes_date() {
     );
     let all = exported(&runner(&srv, &env), &db, "Scanning infrastructure", &[]).await;
     // Core's download client sends its default User-Agent.
+    let agent = picket_provider_sdk::user_agent();
     assert!(
         srv.seen()
             .iter()
-            .all(|r| r.all("user-agent") == [picket_provider_sdk::USER_AGENT])
+            .all(|r| r.all("user-agent") == [agent.to_str().unwrap()])
     );
     let pair = |d: &str, l: &str| (d.to_owned(), l.to_owned());
     assert_eq!(

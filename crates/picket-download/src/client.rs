@@ -1,6 +1,6 @@
 //! The download providers' HTTP client (their `Ctx::http`): `reqwest` over rustls with the
 //! Mozilla roots, `Accept-Encoding: gzip, br` (bodies are decoded as they stream), Chrome's
-//! `User-Agent` ([`picket_provider_sdk::USER_AGENT`]) unless a request sets its own, and core's
+//! `User-Agent` ([`picket_provider_sdk::user_agent()`]) unless a request sets its own, and core's
 //! resolver (`resolver`: the host's, or the members of an encrypted upstream group by IP over
 //! DoT or DoH through `hickory-resolver`).
 //!
@@ -503,7 +503,6 @@ impl Http {
             .tls_backend_preconfigured(tls)
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
-            .user_agent(picket_provider_sdk::USER_AGENT)
             .gzip(true)
             .no_proxy()
             .referer(false)
@@ -618,6 +617,9 @@ impl Http {
                 }
                 hop.headers_mut().append(h.name.clone(), h.value.clone());
             }
+            hop.headers_mut()
+                .entry(http::header::USER_AGENT)
+                .or_insert_with(picket_provider_sdk::user_agent);
             if let Some(b) = &body {
                 *hop.body_mut() = Some(b.clone().into());
             }
@@ -1701,7 +1703,7 @@ mod tests {
         );
         assert_eq!(
             seen[0].header("user-agent"),
-            Some(picket_provider_sdk::USER_AGENT)
+            Some(picket_provider_sdk::user_agent().to_str().unwrap())
         );
 
         let resp = http

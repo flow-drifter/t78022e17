@@ -93,7 +93,8 @@ async fn lists_each_event_as_a_file_named_by_its_title() {
     assert_eq!(seen[0].header("accept"), Some("application/json"));
     assert_eq!(seen[0].header("authorization"), Some("test-key"));
     // The client's default User-Agent, unless the provider's headers set one.
-    assert_eq!(seen[0].all("user-agent"), [picket_provider_sdk::USER_AGENT]);
+    let agent = picket_provider_sdk::user_agent();
+    assert_eq!(seen[0].all("user-agent"), [agent.to_str().unwrap()]);
     let mut own_agent = cfg();
     own_agent["headers"]["User-Agent"] = json!("misp-sync/1");
     srv.clear();

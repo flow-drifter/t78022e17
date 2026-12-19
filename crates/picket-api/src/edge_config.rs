@@ -70,6 +70,9 @@ pub struct EdgeConfig {
     /// certificates now. A `lanca.zones` change makes a new root (core.md §11); the edge then
     /// replaces each managed certificate another root issued (edge.md §5). Null: no check.
     pub lanca_root: Option<String>,
+    /// The Chrome major version the `User-Agent` of the edge's lookup requests names: core's
+    /// current one. A value the edge's build doesn't accept (0: none given) keeps its own.
+    pub chrome_major: u16,
 }
 
 /// Core's names and where the LAN reaches it.

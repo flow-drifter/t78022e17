@@ -478,7 +478,7 @@ impl HttpClient for EdgeHttpClient {
                 b = b.header(k, v);
             }
             if !req.headers.contains_key(header::USER_AGENT) {
-                b = b.header(header::USER_AGENT, picket_lookup::USER_AGENT);
+                b = b.header(header::USER_AGENT, picket_lookup::user_agent());
             }
             b.body(Full::new(body.clone()))
                 .map_err(|e| HttpError::Refused(crate::diag::cap(e)))
@@ -658,8 +658,15 @@ mod tests {
             let first = futures_util::future::join_all((0..8).map(|_| c.send(request(&url)))).await;
             for r in first.into_iter().chain([c.send(request(&url)).await]) {
                 let r = r.unwrap_or_else(|e| panic!("{host}: {e:?}"));
-                let agent = picket_lookup::USER_AGENT.as_bytes();
-                assert_eq!((r.status, r.body.as_slice()), (200, agent), "{host}");
+                // One field, Chrome's, whichever major the process names now.
+                let agent = String::from_utf8_lossy(&r.body);
+                assert_eq!(r.status, 200, "{host}");
+                assert!(
+                    agent.starts_with("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+                        && agent.contains(" Chrome/")
+                        && !agent.contains('\n'),
+                    "{host}: {agent}"
+                );
             }
             assert_eq!(c.tls_builds(), 1, "{host}");
             // A provider's own `User-Agent` replaces the default.

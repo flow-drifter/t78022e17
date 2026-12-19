@@ -137,6 +137,9 @@ pub struct EdgeState {
     /// The edge's networks as it applies them now (`crate::unifi::nat::applied`).
     pub unifi_networks: Vec<picket_api::unifi_nat::AppliedNetwork>,
     pub dns_cleanup_pending: bool,
+    /// The Chrome major version core's outbound `User-Agent` names now
+    /// (`picket_provider_sdk::user_agent`), for `EdgeConfig.chrome_major`.
+    pub chrome_major: u16,
 }
 
 impl EdgeState {
@@ -194,6 +197,7 @@ impl EdgeState {
                 tls: model.settings.web.tls != crate::settings::WebTls::Off,
                 managed: model.settings.web.tls == crate::settings::WebTls::Managed,
             }),
+            chrome_major: u16::MAX,
             ..EdgeState::default()
         }
     }
@@ -530,6 +534,7 @@ pub fn render(model: &Model, edge_id: &str, state: &EdgeState) -> Result<Rendere
             name: edge.name.clone(),
         },
         lanca_root: state.lanca_root.clone(),
+        chrome_major: state.chrome_major,
         ..EdgeConfig::default()
     };
 
@@ -1457,6 +1462,7 @@ mod tests {
             arch: Some("aarch64".into()),
         };
         s.lanca_root = Some(format!("SHA256:{}", "ab".repeat(32)));
+        s.chrome_major = 163;
         // The edge has reported the built-in modules.
         s.lookup_modules = Some(vec!["dns".into(), "http_json".into()]);
         s
@@ -1987,6 +1993,7 @@ mod tests {
         assert_eq!(c.edge.id, "e-01");
         // The LAN CA's current root, for the edge's managed certificates (core.md §11).
         assert_eq!(c.lanca_root, state().lanca_root);
+        assert_eq!(c.chrome_major, 163);
         let listeners = |m: &Model| -> Vec<(String, String, Option<String>)> {
             let c = render(m, "e-01", &state()).unwrap().config;
             c.listeners

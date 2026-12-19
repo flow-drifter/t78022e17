@@ -45,7 +45,7 @@ impl TestClient {
             .tls_backend_preconfigured(tls)
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
-            .user_agent(crate::USER_AGENT)
+            .user_agent(crate::user_agent())
             .gzip(true)
             .no_proxy()
             .referer(false);

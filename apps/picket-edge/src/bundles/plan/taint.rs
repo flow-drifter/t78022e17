@@ -233,7 +233,7 @@ fn differing(a: &Map<String, Value>, b: &Map<String, Value>) -> Vec<String> {
 /// `upstream_groups` and `forward_zones` (rule 3). `listeners` count without their `limits`, and
 /// `limits` without `client_qps` and `client_inflight`. A field this list doesn't name taints.
 pub fn global_changes(old: &EdgeConfig, new: &EdgeConfig) -> Vec<String> {
-    const SKIP: [&str; 13] = [
+    const SKIP: [&str; 14] = [
         "edge",
         "logging",
         "checks",
@@ -242,6 +242,7 @@ pub fn global_changes(old: &EdgeConfig, new: &EdgeConfig) -> Vec<String> {
         "firewall",
         "unifi",
         "lanca_root",
+        "chrome_major",
         "lookup_providers",
         "upstreams",
         "upstream_groups",
@@ -709,6 +710,7 @@ mod tests {
         b.logging = picket_api::edge_config::LoggingConfig::default();
         b.limits.client_qps = 7;
         b.lanca_root = Some("x".into());
+        b.chrome_major = 170;
         assert!(global_changes(&a, &b).is_empty(), "{:?}", global_changes(&a, &b));
         b.limits.max_rrset_records = 3;
         assert_eq!(global_changes(&a, &b), vec!["limits".to_owned()]);

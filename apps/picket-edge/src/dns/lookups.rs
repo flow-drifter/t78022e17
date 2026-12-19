@@ -416,6 +416,7 @@ impl Lookups {
     /// Applies a config (edge.md §13 "Lookup clients survive config activations").
     pub fn configure(&self, cfg: &EdgeConfig) {
         let _g = self.configure_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        picket_lookup::user_agent::set_chrome_major(cfg.chrome_major);
         let secrets = self.secrets.load_full();
         let mut specs = HashMap::new();
         self.levels.store(Arc::new(
@@ -696,7 +697,15 @@ mod tests {
         assert!(!registry.is_live("dns") && !registry.is_live("http_json"));
         assert_eq!(lk.http_tls_builds("d1"), None);
 
+        // Core's Chrome version names the lookups' `User-Agent`; a config without one keeps it.
+        let ahead = picket_lookup::user_agent::CHROME_MAJOR + 1;
+        let mut with_major = cfg(providers.clone(), &["d1"]);
+        with_major.chrome_major = ahead;
+        lk.configure(&with_major);
+        assert_eq!(picket_lookup::user_agent::chrome_major(), ahead);
         lk.configure(&cfg(providers.clone(), &["d1"]));
+        assert_eq!(picket_lookup::user_agent::chrome_major(), ahead);
+        picket_lookup::user_agent::set_chrome_major(picket_lookup::user_agent::CHROME_MAJOR);
         assert_eq!(lk.ids(), ["d1"]);
         look(&lk, "d1").await;
         assert!(registry.is_live("dns") && !registry.is_live("http_json"));
