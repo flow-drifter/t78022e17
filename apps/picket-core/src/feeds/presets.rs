@@ -480,13 +480,69 @@ fn install_body(p: &Preset, pv: &Value) -> Value {
     body
 }
 
-/// Whether a `files` entry drops both DNS and IP rules (alert-only IDS feed).
-fn is_alert_only(entry: &crate::config::model::FileSelect) -> bool {
+/// Whether a `files` template drops DNS and/or IP rules: `(dns_dropped, ip_dropped)`.
+fn template_drops(entry: &crate::config::model::FileSelect) -> (bool, bool) {
     let Some(modes) = entry.feed.as_ref().and_then(|f| f.get("modes")) else {
-        return false;
+        return (false, false);
     };
-    modes.pointer("/dns/mode").and_then(Value::as_str) == Some("drop")
-        && modes.pointer("/ip/mode").and_then(Value::as_str) == Some("drop")
+    (
+        modes.pointer("/dns/mode").and_then(Value::as_str) == Some("drop"),
+        modes.pointer("/ip/mode").and_then(Value::as_str) == Some("drop"),
+    )
+}
+
+/// Whether a live feed drops DNS and/or IP rules: `(dns_dropped, ip_dropped)`.
+fn feed_drops(feed: &crate::config::model::FeedDef) -> (bool, bool) {
+    use crate::config::model::Mode;
+    (
+        feed.modes.dns.mode == Mode::Drop,
+        feed.modes.ip.mode == Mode::Drop,
+    )
+}
+
+/// The live feed created for `pid` + `pat`, if any.
+fn live_feed<'a>(
+    m: &'a crate::config::Model,
+    pid: &str,
+    pat: &str,
+) -> Option<&'a crate::config::model::FeedDef> {
+    m.feeds
+        .values()
+        .find(|fd| fd.provider.as_deref() == Some(pid) && fd.file.as_deref() == Some(pat))
+}
+
+/// First `exclude` entry on `cur` that matches `pat` (literal or glob).
+fn matching_exclusion<'a>(cur: &'a FeedProviderDef, pat: &str) -> Option<&'a str> {
+    cur.exclude
+        .iter()
+        .find(|x| x.as_str() == pat || crate::modules::download::glob::matches(x, pat))
+        .map(String::as_str)
+}
+
+/// An `exclude` pattern other than the exact literal `pat` that still matches `pat` (e.g. a glob
+/// such as `rules/*`), so removing literal `pat` from `exclude` would leave `pat` excluded.
+fn broad_exclusion<'a>(cur: &'a FeedProviderDef, pat: &str) -> Option<&'a str> {
+    cur.exclude
+        .iter()
+        .find(|x| x.as_str() != pat && crate::modules::download::glob::matches(x, pat))
+        .map(String::as_str)
+}
+
+/// Effective `(dns_dropped, ip_dropped)` for `pat` on shared provider `pid`: the live feed's
+/// actual modes once created, otherwise the non-excluded template's modes in `cur.files`.
+fn effective_drops(
+    m: &crate::config::Model,
+    pid: &str,
+    cur: &FeedProviderDef,
+    pat: &str,
+) -> Option<(bool, bool)> {
+    if let Some(fd) = live_feed(m, pid, pat) {
+        return Some(feed_drops(fd));
+    }
+    if matching_exclusion(cur, pat).is_some() {
+        return None;
+    }
+    cur.files.iter().find(|x| x.pattern == pat).map(template_drops)
 }
 
 /// True when more than one bundled preset targets the same provider id.
@@ -510,14 +566,10 @@ pub fn installed(p: &Preset, m: &crate::config::Model) -> bool {
             m.feed_providers.get(&def.id).is_some_and(|cur| {
                 same_source(&m.modules.downloads, &def, cur)
                     && (!shares_provider(&def.id)
-                        || def.files.iter().all(|f| {
-                            !cur.exclude.contains(&f.pattern)
-                                && cur
-                                    .files
-                                    .iter()
-                                    .find(|x| x.pattern == f.pattern)
-                                    .is_some_and(|x| is_alert_only(x) == is_alert_only(f))
-                        }))
+                        || def
+                            .files
+                            .iter()
+                            .all(|f| effective_drops(m, &def.id, cur, &f.pattern) == Some(template_drops(f))))
             })
         }
         (None, Some(f)) => f
@@ -584,42 +636,53 @@ fn provider_step(
         )));
     }
     // When multiple presets share one provider id (e.g. ET Open blocklist vs IDS-only), refuse
-    // an install whose files overlap with incompatible DNS/IP modes rather than silently keeping
-    // the wrong mode.
+    // an install whose files overlap with incompatible DNS/IP modes or remain blocked by a broad
+    // glob exclusion rather than silently keeping the wrong mode or stripping operator globs.
     if shares_provider(pid) {
-        let has_live_feed = |pat: &str| {
-            model
-                .feeds
-                .values()
-                .any(|fd| fd.provider.as_deref() == Some(pid.as_str()) && fd.file.as_deref() == Some(pat))
-        };
-        let conflicts: Vec<(&str, bool)> = def
+        let conflicts: Vec<(&str, (bool, bool))> = def
             .files
             .iter()
             .filter_map(|f| {
-                if cur.exclude.contains(&f.pattern) && !has_live_feed(&f.pattern) {
-                    return None;
-                }
-                cur.files
-                    .iter()
-                    .find(|x| x.pattern == f.pattern && is_alert_only(x) != is_alert_only(f))
-                    .map(|_| (f.pattern.as_str(), is_alert_only(f)))
+                let want = template_drops(f);
+                let got = effective_drops(&model, pid, cur, &f.pattern)?;
+                (got != want).then_some((f.pattern.as_str(), want))
             })
             .collect();
-        if let Some((first, want_alerts)) = conflicts.first().copied() {
+        if let Some((first, want)) = conflicts.first().copied() {
             let extra = conflicts.len() - 1;
             let others = if extra > 0 {
                 format!(" (and {extra} more)")
             } else {
                 String::new()
             };
-            let want = if want_alerts {
+            let want_label = if want == (true, true) {
                 "IDS alerts only"
             } else {
                 "blocking"
             };
             return Err(CoreError::Conflict(format!(
-                "feed provider {pid:?} already selects {first:?}{others} in a different mode than this preset ({want}): delete {pid:?} first to switch presets, or keep the current setup"
+                "feed provider {pid:?} already selects {first:?}{others} in a different mode than this preset ({want_label}): delete {pid:?} first to switch presets, or keep the current setup"
+            )));
+        }
+        let broad: Vec<(&str, &str)> = def
+            .files
+            .iter()
+            .filter_map(|f| {
+                if live_feed(&model, pid, &f.pattern).is_some() {
+                    return None;
+                }
+                broad_exclusion(cur, &f.pattern).map(|glob| (f.pattern.as_str(), glob))
+            })
+            .collect();
+        if let Some((first, glob)) = broad.first().copied() {
+            let extra = broad.len() - 1;
+            let others = if extra > 0 {
+                format!(" (and {extra} more)")
+            } else {
+                String::new()
+            };
+            return Err(CoreError::Conflict(format!(
+                "feed provider {pid:?} excludes {first:?}{others} via {glob:?}: narrow or remove that exclusion first to install this preset"
             )));
         }
     }
@@ -631,7 +694,11 @@ fn provider_step(
         let was_excluded = cur.exclude.contains(&f.pattern);
         next.exclude.retain(|x| x != &f.pattern);
         if let Some(existing) = next.files.iter_mut().find(|x| x.pattern == f.pattern) {
-            if was_excluded && shares_provider(pid) && is_alert_only(existing) != is_alert_only(f) {
+            if was_excluded
+                && shares_provider(pid)
+                && live_feed(&model, pid, &f.pattern).is_none()
+                && template_drops(existing) != template_drops(f)
+            {
                 *existing = f.clone();
             }
         } else {
@@ -1052,11 +1119,196 @@ mod tests {
             .collect::<Vec<_>>()
         {
             let entry = p.files.iter().find(|x| x.pattern == *f).unwrap();
-            assert!(
-                is_alert_only(entry),
+            assert_eq!(
+                template_drops(entry),
+                (true, true),
                 "{f} should have been switched to alert-only"
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn partial_mode_mismatch_refuses_shared_preset() {
+        let (_dir, headless) = headless_state().await;
+        let state = headless.state().clone();
+
+        install(&state, "emerging-threats-open", Actor::cli())
+            .await
+            .unwrap();
+        // Keep only rules/botcc.rules active with IP drop + DNS replace so both blocklist and
+        // IDS-only conflict specifically on the partial mode mismatch.
+        state
+            .config
+            .apply_from(EntityKind::FeedProvider, Actor::cli(), Default::default(), |m| {
+                let mut p = m.feed_providers["emerging-threats"].clone();
+                p.exclude = p
+                    .files
+                    .iter()
+                    .filter(|f| f.pattern != "rules/botcc.rules")
+                    .map(|f| f.pattern.clone())
+                    .collect();
+                let botcc = p
+                    .files
+                    .iter_mut()
+                    .find(|f| f.pattern == "rules/botcc.rules")
+                    .unwrap();
+                botcc.feed = Some(serde_json::json!({
+                    "format": "suricata",
+                    "category": "security",
+                    "modes": {"dns": {"mode": "replace"}, "ip": {"mode": "drop"}}
+                }));
+                Ok(Op::Update(
+                    "emerging-threats".into(),
+                    crate::config::feed_live::provider_body(&p),
+                ))
+            })
+            .await
+            .unwrap();
+
+        let model = state.config.model().await.unwrap();
+        assert!(!installed(get("emerging-threats-open").unwrap(), &model));
+        assert!(!installed(get("emerging-threats-open-ids").unwrap(), &model));
+
+        let err = install(&state, "emerging-threats-open", Actor::cli())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Conflict(ref m) if m.contains("rules/botcc.rules")));
+        let err = install(&state, "emerging-threats-open-ids", Actor::cli())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Conflict(ref m) if m.contains("rules/botcc.rules")));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn glob_exclusion_refuses_shared_preset_naming_glob() {
+        let (_dir, headless) = headless_state().await;
+        let state = headless.state().clone();
+
+        install(&state, "emerging-threats-open", Actor::cli())
+            .await
+            .unwrap();
+        state
+            .config
+            .apply_from(EntityKind::FeedProvider, Actor::cli(), Default::default(), |m| {
+                let mut p = m.feed_providers["emerging-threats"].clone();
+                p.exclude = vec!["rules/*".into()];
+                Ok(Op::Update(
+                    "emerging-threats".into(),
+                    crate::config::feed_live::provider_body(&p),
+                ))
+            })
+            .await
+            .unwrap();
+
+        let model = state.config.model().await.unwrap();
+        assert!(!installed(get("emerging-threats-open").unwrap(), &model));
+
+        let err = install(&state, "emerging-threats-open-ids", Actor::cli())
+            .await
+            .unwrap_err();
+        match err {
+            CoreError::Conflict(msg) => {
+                assert!(msg.contains("rules/*"), "expected glob in conflict: {msg}");
+                assert!(
+                    !msg.contains("different mode"),
+                    "should not misreport glob exclusion as mode conflict: {msg}"
+                );
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+        let after = state.config.model().await.unwrap();
+        assert_eq!(after.feed_providers["emerging-threats"].exclude, vec!["rules/*"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn live_feed_mode_overrides_template_for_shared_preset() {
+        let (_dir, headless) = headless_state().await;
+        let state = headless.state().clone();
+
+        install(&state, "emerging-threats-open", Actor::cli())
+            .await
+            .unwrap();
+        let files: Vec<String> = get("emerging-threats-open").unwrap().provider.as_ref().unwrap()["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["match"].as_str().unwrap().to_string())
+            .collect();
+        let listing = crate::modules::download::Listing { files, whole: true };
+        let modules = state.config.modules.clone();
+        let now = state.clock.now();
+        state
+            .config
+            .change_when(
+                move |tx| {
+                    let mut m =
+                        crate::config::store::load_selected(tx, None, &modules).map_err(CoreError::Other)?;
+                    crate::feeds::select::apply_in(tx, now, &mut m, "emerging-threats", Some(&listing))
+                        .map_err(CoreError::Other)?;
+                    Ok(((), true))
+                },
+                |_| true,
+            )
+            .await
+            .unwrap();
+
+        // Editing the provider template to drop DNS/IP leaves the already-created live feeds
+        // blocking, so IDS-only must still see the live blocking feeds and refuse with 409.
+        state
+            .config
+            .apply_from(EntityKind::FeedProvider, Actor::cli(), Default::default(), |m| {
+                let mut p = m.feed_providers["emerging-threats"].clone();
+                for f in &mut p.files {
+                    f.feed = Some(serde_json::json!({
+                        "format": "suricata",
+                        "category": "security",
+                        "modes": {"dns": {"mode": "drop"}, "ip": {"mode": "drop"}}
+                    }));
+                }
+                Ok(Op::Update(
+                    "emerging-threats".into(),
+                    crate::config::feed_live::provider_body(&p),
+                ))
+            })
+            .await
+            .unwrap();
+
+        let model = state.config.model().await.unwrap();
+        assert!(installed(get("emerging-threats-open").unwrap(), &model));
+        assert!(!installed(get("emerging-threats-open-ids").unwrap(), &model));
+        let err = install(&state, "emerging-threats-open-ids", Actor::cli())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Conflict(ref m) if m.contains("different mode")));
+
+        // Conversely, editing a live feed to alert-only makes blocklist report not-installed and
+        // refuse reinstall with 409 even if the template is restored to blocking.
+        let malware_id = model
+            .feeds
+            .values()
+            .find(|fd| {
+                fd.provider.as_deref() == Some("emerging-threats")
+                    && fd.file.as_deref() == Some("rules/emerging-malware.rules")
+            })
+            .unwrap()
+            .id
+            .clone();
+        state
+            .config
+            .apply_from(EntityKind::Feed, Actor::cli(), Default::default(), move |m| {
+                let mut fd = m.feeds[&malware_id].clone();
+                fd.modes.dns.mode = crate::config::model::Mode::Drop;
+                fd.modes.ip.mode = crate::config::model::Mode::Drop;
+                Ok(Op::Update(malware_id.clone(), serde_json::to_value(&fd).unwrap()))
+            })
+            .await
+            .unwrap();
+        let model = state.config.model().await.unwrap();
+        assert!(!installed(get("emerging-threats-open").unwrap(), &model));
+        let err = install(&state, "emerging-threats-open", Actor::cli())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Conflict(ref m) if m.contains("rules/emerging-malware.rules")));
     }
 
     #[test]
@@ -1210,9 +1462,9 @@ mod tests {
         assert_eq!(et_block.files.len(), 12);
         assert_eq!(et_alerts.files.len(), 18);
         assert_eq!(et_ids.files.len(), 29);
-        assert!(et_block.files.iter().all(|f| !is_alert_only(f)));
-        assert!(et_alerts.files.iter().all(is_alert_only));
-        assert!(et_ids.files.iter().all(is_alert_only));
+        assert!(et_block.files.iter().all(|f| template_drops(f) == (false, false)));
+        assert!(et_alerts.files.iter().all(|f| template_drops(f) == (true, true)));
+        assert!(et_ids.files.iter().all(|f| template_drops(f) == (true, true)));
         // Blocklist and alerts presets have disjoint file sets so they merge onto one provider.
         for f in &et_block.files {
             assert!(

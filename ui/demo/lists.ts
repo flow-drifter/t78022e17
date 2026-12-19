@@ -1,5 +1,6 @@
-// The demo's stand-in for what the Lists pages read and write beyond bundles (DESIGN §10): three
-// feed providers with their status, checks and file listing, new feeds waiting for a review,
+// The demo's stand-in for what the Lists pages read and write beyond bundles: five
+// feed providers covering all bundled download modules (GitHub, HTTP, Emerging Threats Open, and
+// alphaMountain) with their status, checks and file listing, new feeds waiting for a review,
 // files that got no feed, a held update with its history, and the writes the review makes
 // (a feed turned off or deleted, a provider save that deletes several feeds), answered the way
 // core answers them.
@@ -47,6 +48,40 @@ export function savedIntent(s: DemoState, kind: "feeds" | "feed-providers", id: 
 
 const state = new WeakMap<DemoState, Lists>();
 
+const ET_OPEN_LISTING = [
+  "rules/emerging-malware.rules",
+  "rules/emerging-exploit_kit.rules",
+  "rules/emerging-phishing.rules",
+  "rules/emerging-mobile_malware.rules",
+  "rules/emerging-coinminer.rules",
+  "rules/emerging-current_events.rules",
+  "rules/botcc.rules",
+  "rules/compromised.rules",
+  "rules/compromised-ips.txt",
+  "rules/drop.rules",
+  "rules/dshield.rules",
+  "rules/threatview_CS_c2.rules",
+  "rules/ciarmy.rules",
+  "rules/emerging-info.rules",
+  "rules/emerging-dyn_dns.rules",
+  "rules/emerging-file_sharing.rules",
+  "rules/emerging-remote_access.rules",
+  "rules/emerging-ta_abused_services.rules",
+  "rules/emerging-hunting.rules",
+  "rules/emerging-scan.rules",
+  "rules/tor.rules",
+  "rules/emerging-web_client.rules",
+  "rules/emerging-user_agents.rules",
+  "rules/emerging-attack_response.rules",
+  "rules/emerging-chat.rules",
+  "rules/emerging-exploit.rules",
+  "rules/emerging-web_specific_apps.rules",
+  "rules/emerging-dns.rules",
+  "rules/emerging-adware_pup.rules",
+  "rules/emerging-worm.rules",
+  "rules/emerging-p2p.rules",
+];
+
 function listsOf(s: DemoState): Lists {
   let l = state.get(s);
   if (l) return l;
@@ -57,6 +92,56 @@ function listsOf(s: DemoState): Lists {
       { ...template, id: "hagezi", name: "HaGeZi", preset: { id: "hagezi" }, enabled: true, files: [{ match: "adblock/*.txt", feed: { format: "adblock" } }], exclude: ["adblock/legacy-*.txt", "adblock/doh.txt", "adblock/gambling.txt"] },
       { ...template, id: "oisd-big", name: "OISD big", module: "http", enabled: true, config: { url: "https://big.oisd.nl/" }, files: [{ match: "response", feed: { format: "adblock" } }], exclude: [], trigger: { kind: "cron", cron: "17 */6 * * *", min_interval: "2m" } } as FeedProviderDef,
       { ...template, id: "partner-threats", name: "Partner threat list", module: "http", enabled: true, config: { url: "https://lists.partner.example/threats.txt" }, files: [{ match: "response", feed: { category: "security", format: "adblock" } }], exclude: [], trigger: { kind: "sqs", queue: "lists", match: [{ path: "$.list", is: '== "threats"' }], min_interval: "2m", backstop: "1h" } } as FeedProviderDef,
+      {
+        ...template,
+        id: "emerging-threats",
+        name: "Emerging Threats Open",
+        module: "emerging_threats",
+        preset: { id: "emerging-threats-open" },
+        enabled: true,
+        config: { suricata_version: "8.0.7" },
+        files: [
+          { match: "rules/emerging-malware.rules", feed: { category: "security", format: "suricata" } },
+          { match: "rules/emerging-exploit_kit.rules", feed: { category: "security", format: "suricata" } },
+          { match: "rules/emerging-phishing.rules", feed: { category: "security", format: "suricata" } },
+          { match: "rules/emerging-mobile_malware.rules", feed: { category: "security", format: "suricata" } },
+          { match: "rules/emerging-coinminer.rules", feed: { category: "security", format: "suricata" } },
+          { match: "rules/emerging-current_events.rules", feed: { category: "security", format: "suricata" } },
+          { match: "rules/botcc.rules", feed: { category: "security", format: "suricata" } },
+          { match: "rules/compromised.rules", feed: { category: "security", format: "suricata" } },
+          { match: "rules/compromised-ips.txt", feed: { category: "security", format: "plain" } },
+          { match: "rules/drop.rules", feed: { category: "security", format: "suricata" } },
+          { match: "rules/dshield.rules", feed: { category: "security", format: "suricata" } },
+          { match: "rules/threatview_CS_c2.rules", feed: { category: "security", format: "suricata" } },
+        ],
+        exclude: [],
+        trigger: { kind: "dynamic", min_interval: "1h" },
+      } as FeedProviderDef,
+      {
+        ...template,
+        id: "alphamountain",
+        name: "alphaMountain community threat 1000",
+        module: "alphamountain_threat_1000",
+        preset: { id: "alphamountain-threat-1000" },
+        enabled: true,
+        config: { min_risk_score: 7.0 },
+        files: [
+          {
+            match: "community-threat-1000",
+            feed: {
+              category: "security",
+              format: "plain",
+              modes: {
+                browser: { mode: "drop" },
+                dns: { expire_after: "7d", mode: "aggregate" },
+                ip: { mode: "drop" },
+              },
+            },
+          },
+        ],
+        exclude: [],
+        trigger: { kind: "dynamic", min_interval: "2m" },
+      } as FeedProviderDef,
     ],
     listing: {
       hagezi: [
@@ -72,6 +157,7 @@ function listsOf(s: DemoState): Lists {
         ...["light", "pro", "tif"].map((n) => `wildcard/${n}-onlydomains.txt`),
         "docs/sources/overview.md",
       ],
+      "emerging-threats": ET_OPEN_LISTING,
     },
     checkAt: {},
     intents: {},

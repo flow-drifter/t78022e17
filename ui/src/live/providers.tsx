@@ -154,19 +154,40 @@ function InstallPresetPanel() {
   );
 }
 
-function buildProviderConfig(
-  moduleId: string,
-  fields: {
-    url: string;
-    owner: string;
-    repo: string;
-    branch: string;
-    secretName: string;
-    minRiskScore: string;
-    suricataVersion: string;
-    baseUrl: string;
-  },
-): Record<string, unknown> {
+type ProviderConfigFields = {
+  url: string;
+  owner: string;
+  repo: string;
+  branch: string;
+  secretName: string;
+  minRiskScore: string;
+  suricataVersion: string;
+  baseUrl: string;
+};
+
+function buildEmergingThreatsConfig(fields: ProviderConfigFields): Record<string, unknown> {
+  const version = fields.suricataVersion.trim() || "8.0.7";
+  if (!/^\d+(?:\.\d+){1,3}$/.test(version)) {
+    throw new Error("Suricata version must be a dotted numeric version (e.g. 8.0.7).");
+  }
+  return {
+    suricata_version: version,
+    ...(fields.baseUrl.trim() ? { base_url: fields.baseUrl.trim() } : {}),
+  };
+}
+
+function buildAlphaMountainConfig(fields: ProviderConfigFields): Record<string, unknown> {
+  const score = Number(fields.minRiskScore.trim() || "7.0");
+  if (!Number.isFinite(score) || score < 0 || score > 10) {
+    throw new Error("Minimum risk score must be a number between 0 and 10.");
+  }
+  return {
+    ...(fields.url.trim() ? { url: fields.url.trim() } : {}),
+    min_risk_score: score,
+  };
+}
+
+function buildProviderConfig(moduleId: string, fields: ProviderConfigFields): Record<string, unknown> {
   if (moduleId === "github") {
     return {
       owner: fields.owner.trim(),
@@ -175,26 +196,8 @@ function buildProviderConfig(
       ...(fields.secretName ? { token: `\${secret:${fields.secretName}}` } : {}),
     };
   }
-  if (moduleId === "emerging_threats") {
-    const version = fields.suricataVersion.trim() || "8.0.7";
-    if (!/^\d+(?:\.\d+){1,3}$/.test(version)) {
-      throw new Error("Suricata version must be a dotted numeric version (e.g. 8.0.7).");
-    }
-    return {
-      suricata_version: version,
-      ...(fields.baseUrl.trim() ? { base_url: fields.baseUrl.trim() } : {}),
-    };
-  }
-  if (moduleId === "alphamountain_threat_1000") {
-    const score = Number(fields.minRiskScore.trim() || "7.0");
-    if (!Number.isFinite(score) || score < 0 || score > 10) {
-      throw new Error("Minimum risk score must be a number between 0 and 10.");
-    }
-    return {
-      ...(fields.url.trim() ? { url: fields.url.trim() } : {}),
-      min_risk_score: score,
-    };
-  }
+  if (moduleId === "emerging_threats") return buildEmergingThreatsConfig(fields);
+  if (moduleId === "alphamountain_threat_1000") return buildAlphaMountainConfig(fields);
   return {
     url: fields.url.trim(),
     ...(fields.secretName ? { headers: { Authorization: `\${secret:${fields.secretName}}` } } : {}),

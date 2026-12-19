@@ -276,6 +276,12 @@ pub fn url_key(u: &Url) -> String {
     u.to_string()
 }
 
+/// BLAKE3 hex digest of [`url_key`], safe to store in provider state when a URL or redirect
+/// target may contain resolved secrets.
+pub fn url_key_digest(u: &Url) -> String {
+    blake3::hash(url_key(u).as_bytes()).to_hex().to_string()
+}
+
 /// An ETag as a version: trimmed, at most 256 bytes of visible ASCII.
 pub fn etag_of(resp: &Resp) -> Option<String> {
     let v = resp.header("etag")?.trim();

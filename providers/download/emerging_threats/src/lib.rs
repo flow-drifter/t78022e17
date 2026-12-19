@@ -34,6 +34,7 @@ use url::Url;
 use picket_provider_sdk::download::archive::{self, Format, Limits};
 use picket_provider_sdk::download::http::{
     HEAD_COST, HttpError, Req, Resp, bad_status, check_url, etag_of, last_modified_of, url_key,
+    url_key_digest,
 };
 use picket_provider_sdk::download::{
     CheckError, CheckOutcome, Ctx, DownloadModule, FeedFormat, FileCheck, Listing, Normalized, ProviderCheck,
@@ -263,6 +264,14 @@ impl Module {
         }
         Ok(resp)
     }
+
+    async fn read_limited(ctx: &Ctx, resp: Resp, limit: usize) -> Result<Vec<u8>, CheckError> {
+        tokio::select! {
+            biased;
+            _ = ctx.cancel.cancelled() => Err(HttpError::Cancelled.into()),
+            bytes = resp.bytes_limited(limit) => Ok(bytes?.to_vec()),
+        }
+    }
 }
 
 enum VersionProbe {
@@ -315,7 +324,7 @@ impl Module {
                 }
                 let etag = etag_of(&resp);
                 let lm = last_modified_of(&resp).map(|(s, _)| s);
-                let bytes = resp.bytes_limited(MAX_VERSION_BYTES).await?;
+                let bytes = Self::read_limited(ctx, resp, MAX_VERSION_BYTES).await?;
                 let text = std::str::from_utf8(&bytes)
                     .map_err(|_| CheckError::Failed(anyhow::anyhow!("version.txt is not valid UTF-8")))?;
                 let version = parse_version(text).map_err(|e| CheckError::Failed(anyhow::anyhow!(e)))?;
@@ -356,7 +365,7 @@ impl Module {
                 "the server answered .md5 with text/html (a captive portal or an error page)".into(),
             )));
         }
-        let bytes = resp.bytes_limited(MAX_MD5_BYTES).await?;
+        let bytes = Self::read_limited(ctx, resp, MAX_MD5_BYTES).await?;
         let text = std::str::from_utf8(&bytes).map_err(|_| {
             CheckError::Failed(anyhow::anyhow!("emerging.rules.tar.gz.md5 is not valid UTF-8"))
         })?;
@@ -439,7 +448,9 @@ impl DownloadModule for Module {
         cfg.archive_limits.validate().map_err(CheckError::Failed)?;
         let (version_url, archive_url, md5_url) =
             urls_for(&cfg).map_err(|e| CheckError::Failed(anyhow::anyhow!(e)))?;
-        let source = url_key(&archive_url);
+        // Store only a digest of the canonical archive URL so a mirror path containing a
+        // resolved `${secret:...}` reference never lands in provider state.
+        let source = url_key_digest(&archive_url);
         let previous = state
             .and_then(State::parse)
             .filter(|p| p.source.as_deref() == Some(source.as_str()));
@@ -499,7 +510,7 @@ impl DownloadModule for Module {
         let archive_lm = last_modified_of(&resp);
         let max_compressed = cfg.archive_limits.compressed_bytes;
         let mut writer = ctx.stage_file().await?;
-        let mut hasher = md5::Md5::new();
+        let mut hasher = md5::Md5::new(); // NOSONAR: Emerging Threats Open publishes MD5 sidecars for transfer integrity over HTTPS
         resp.stream_checked(&mut writer, &ctx.cancel, |chunk, total| {
             if total > max_compressed {
                 return Err(HttpError::Refused(

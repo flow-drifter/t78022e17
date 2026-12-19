@@ -1491,7 +1491,7 @@
     },
     {
       "bundle": "block-common",
-      "description": "Proofpoint's ET Open rules for Suricata 8.0.7+: malware, exploit kit, phishing, mobile malware, coin miner and current-event rules become DNS name blocks, and the botnet C2, compromised host (including compromised-ips.txt), Spamhaus DROP, DShield and Cobalt Strike address lists become IP blocks. The raw Suricata rules are also served at /lists/<bundle>.rules. For full IDS flowbit coverage, install Emerging Threats Open (IDS alerts) too: both presets share one provider and one archive download.",
+      "description": "Proofpoint's ET Open rules for Suricata 8.0.7+: malware, exploit kit, phishing, mobile malware, coin miner and current-event rules become DNS name blocks, and the botnet C2, compromised host (including compromised-ips.txt), Spamhaus DROP, DShield and Cobalt Strike address lists become IP blocks. The raw Suricata rules are also served at /lists/<bundle>.rules. For full IDS flowbit coverage, install Emerging Threats Open (IDS alerts) too and load both /lists/block-common.rules and /lists/ids-common.rules in Suricata: both presets share one provider and one archive download.",
       "id": "emerging-threats-open",
       "installed": false,
       "provider": {

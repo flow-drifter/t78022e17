@@ -652,39 +652,10 @@ function buildProviderListings(api: ApiCall) {
   for (const path of providerPaths) {
     if (path.endsWith(".txt")) hagezi.set(path, hageziFormatForPath(path));
   }
-  const emergingThreats = new Map<string, FeedFormat | undefined>([
-    ["rules/emerging-malware.rules", "suricata"],
-    ["rules/emerging-exploit_kit.rules", "suricata"],
-    ["rules/emerging-phishing.rules", "suricata"],
-    ["rules/emerging-mobile_malware.rules", "suricata"],
-    ["rules/emerging-coinminer.rules", "suricata"],
-    ["rules/emerging-current_events.rules", "suricata"],
-    ["rules/botcc.rules", "suricata"],
-    ["rules/compromised.rules", "suricata"],
-    ["rules/compromised-ips.txt", "plain"],
-    ["rules/drop.rules", "suricata"],
-    ["rules/dshield.rules", "suricata"],
-    ["rules/threatview_CS_c2.rules", "suricata"],
-    ["rules/ciarmy.rules", "suricata"],
-    ["rules/emerging-info.rules", "suricata"],
-    ["rules/emerging-dyn_dns.rules", "suricata"],
-    ["rules/emerging-file_sharing.rules", "suricata"],
-    ["rules/emerging-remote_access.rules", "suricata"],
-    ["rules/emerging-ta_abused_services.rules", "suricata"],
-    ["rules/emerging-hunting.rules", "suricata"],
-    ["rules/emerging-scan.rules", "suricata"],
-    ["rules/tor.rules", "suricata"],
-    ["rules/emerging-web_client.rules", "suricata"],
-    ["rules/emerging-user_agents.rules", "suricata"],
-    ["rules/emerging-attack_response.rules", "suricata"],
-    ["rules/emerging-chat.rules", "suricata"],
-    ["rules/emerging-exploit.rules", "suricata"],
-    ["rules/emerging-web_specific_apps.rules", "suricata"],
-    ["rules/emerging-dns.rules", "suricata"],
-    ["rules/emerging-adware_pup.rules", "suricata"],
-    ["rules/emerging-worm.rules", "suricata"],
-    ["rules/emerging-p2p.rules", "suricata"],
-  ]);
+  const etPaths = (api("/feed-providers/emerging-threats/listing", "GET", undefined, new URLSearchParams({ q: "/" })) as { items: { file: string }[] }).items.map((r) => r.file);
+  const emergingThreats = new Map<string, FeedFormat | undefined>(
+    etPaths.map((path) => [path, path.endsWith(".txt") ? "plain" : "suricata"]),
+  );
   return { samples, hagezi, emergingThreats };
 }
 
