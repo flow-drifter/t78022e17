@@ -68,10 +68,9 @@ pub fn parse(mut buf: &[u8]) -> Result<Vec<Pkt<'_>>, PktError> {
 
 /// The `ls-refs` request (protocol v2) for one ref: `refs/heads/<branch>`, or `HEAD` for the
 /// default branch.
-pub fn ls_refs_request(branch: Option<&str>, agent: &str) -> Vec<u8> {
+pub fn ls_refs_request(branch: Option<&str>) -> Vec<u8> {
     let mut out = Vec::new();
     write_line(&mut out, "command=ls-refs\n");
-    write_line(&mut out, &format!("agent={agent}\n"));
     out.extend_from_slice(b"0001");
     write_line(&mut out, "symrefs\n");
     match branch {
@@ -141,7 +140,7 @@ mod tests {
 
     #[test]
     fn request_framing() {
-        let r = ls_refs_request(Some("main"), "picket/1");
+        let r = ls_refs_request(Some("main"));
         let text = String::from_utf8(r.clone()).unwrap();
         assert!(text.starts_with("0014command=ls-refs\n"), "{text}");
         assert!(text.contains("0001"));
@@ -150,7 +149,7 @@ mod tests {
         let pkts = parse(&r).unwrap();
         assert_eq!(pkts.last(), Some(&Pkt::Flush));
         assert!(
-            String::from_utf8(ls_refs_request(None, "a"))
+            String::from_utf8(ls_refs_request(None))
                 .unwrap()
                 .contains("ref-prefix HEAD\n")
         );

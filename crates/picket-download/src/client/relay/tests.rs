@@ -49,7 +49,7 @@ async fn a_download_goes_through_the_relay_with_its_redirects_and_route_guard() 
             Some("identity"),
             "bodies come as sent"
         );
-        assert!(s.header("user-agent").is_some_and(|a| a.starts_with("picket/")));
+        assert_eq!(s.header("user-agent"), Some(picket_provider_sdk::USER_AGENT));
     }
     // Each hop and the connection were admitted by the route guard.
     assert!(admitted.load(Ordering::SeqCst) >= 3);

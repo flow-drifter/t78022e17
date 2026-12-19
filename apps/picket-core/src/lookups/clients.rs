@@ -376,7 +376,7 @@ fn build_http(opts: &HttpOptions) -> anyhow::Result<Transport> {
         .tls_backend_preconfigured(tls)
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
-        .user_agent(crate::modules::download::client::user_agent())
+        .user_agent(picket_provider_sdk::USER_AGENT)
         .gzip(true)
         .no_proxy()
         .referer(false)

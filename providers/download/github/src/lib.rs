@@ -620,7 +620,7 @@ async fn ls_refs_answer(
 ) -> Result<bytes::Bytes, CheckError> {
     let url = Url::parse(&format!("{GIT_HOST}/{owner}/{repo}.git/git-upload-pack"))
         .map_err(|_| failed("bad repository URL"))?;
-    let body = pktline::ls_refs_request(branch, &http.user_agent());
+    let body = pktline::ls_refs_request(branch);
     let mut req = Req::post(url, bytes::Bytes::from(body))
         .header("git-protocol", "version=2")?
         .header("content-type", "application/x-git-upload-pack-request")?

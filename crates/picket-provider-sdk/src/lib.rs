@@ -36,6 +36,11 @@ pub const HISTORY_DAYS: i64 = 60;
 /// See [`HISTORY_DAYS`].
 pub const HISTORY_CHANGES: usize = 20;
 
+/// The `User-Agent` Picket's clients send to outside servers by default: desktop Chrome's own
+/// (reduced form, current stable on Windows), so a server treats Picket as it treats a browser.
+/// A request that sets its own `User-Agent` (a feed's configured headers) sends that instead.
+pub const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
+
 #[cfg(feature = "lookup")]
 pub mod cron;
 #[cfg(feature = "download")]

@@ -264,7 +264,10 @@ async fn last_modified_is_the_change_time_and_gzip_is_decoded() {
     }
     let ae = srv.seen()[0].header("accept-encoding").unwrap().replace(' ', "");
     assert_eq!(ae, "gzip");
-    assert!(srv.seen()[0].header("user-agent").unwrap().starts_with("picket/"));
+    assert_eq!(
+        srv.seen()[0].header("user-agent"),
+        Some(picket_provider_sdk::USER_AGENT)
+    );
 }
 
 #[tokio::test]

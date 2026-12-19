@@ -57,9 +57,9 @@ impl RelayClient {
     /// Sends `req` (an `https://` URL) and returns once its response head arrived.
     pub async fn execute(&self, req: reqwest::Request) -> Result<reqwest::Response, BoxError> {
         let mut req = http::Request::<reqwest::Body>::try_from(req)?;
-        if let Ok(agent) = http::HeaderValue::from_str(&super::user_agent()) {
-            req.headers_mut().entry(http::header::USER_AGENT).or_insert(agent);
-        }
+        req.headers_mut()
+            .entry(http::header::USER_AGENT)
+            .or_insert(http::HeaderValue::from_static(picket_provider_sdk::USER_AGENT));
         req.headers_mut().insert(
             http::header::ACCEPT_ENCODING,
             http::HeaderValue::from_static("identity"),
