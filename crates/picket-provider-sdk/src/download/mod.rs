@@ -1,4 +1,4 @@
-//! Download modules (providers.md §2): the trait and the types of its signatures, the check
+//! Download modules: the trait and the types of its signatures, the check
 //! context [`Ctx`], the HTTP request and response types its client sends and returns
 //! ([`http`]), and the helpers the built-in modules share: conditional requests ([`http`]),
 //! dates a source reports ([`dates`]) and the globs of a provider's `files` ([`glob`]). A

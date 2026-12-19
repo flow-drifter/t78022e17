@@ -159,6 +159,24 @@ async fn secret_names(c: &Core, provider: &str) -> Vec<String> {
     .await
 }
 
+/// Whether every task's last run ended: a run's lease counts a failure until its success is
+/// stored, after the secrets it saved.
+async fn runs_ended(c: &Core) -> bool {
+    c.state
+        .db
+        .read(|db| {
+            Ok::<_, anyhow::Error>(
+                db.query_row(
+                    "SELECT count(*) FROM provider_tasks WHERE failures > 0",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )? == 0,
+            )
+        })
+        .await
+        .unwrap()
+}
+
 async fn task_names(c: &Core, provider: &str) -> Vec<String> {
     query(
         c,
@@ -283,7 +301,10 @@ async fn provider_secrets_and_maintenance_tasks() {
     .await;
     assert!(srv.seen().is_empty());
     time.advance(Duration::from_secs(1800));
-    wait_until("both renewals", || async { srv.seen().len() == 2 }).await;
+    wait_until("both renewals", || async {
+        srv.seen().len() == 2 && runs_ended(&c).await
+    })
+    .await;
     let mut sent = bearers(&srv);
     sent.sort();
     assert_eq!(sent, ["Bearer administrator-seed", "Bearer administrator-seed"]);
@@ -291,7 +312,10 @@ async fn provider_secrets_and_maintenance_tasks() {
 
     // The next renewal sends the token the last one saved: rotations persist.
     time.advance(Duration::from_secs(3600));
-    wait_until("the second renewals", || async { srv.seen().len() == 4 }).await;
+    wait_until("the second renewals", || async {
+        srv.seen().len() == 4 && runs_ended(&c).await
+    })
+    .await;
     let second: Vec<String> = bearers(&srv)[2..].to_vec();
     assert!(
         second.iter().all(|b| b.starts_with("Bearer rotated-token-")),
@@ -325,7 +349,10 @@ async fn provider_secrets_and_maintenance_tasks() {
     assert_eq!(task_names(&c, "one").await, ["renew"]);
     srv.clear();
     time.advance(Duration::from_secs(3600));
-    wait_until("renewals after the restart", || async { srv.seen().len() == 2 }).await;
+    wait_until("renewals after the restart", || async {
+        srv.seen().len() == 2 && runs_ended(&c).await
+    })
+    .await;
     let tokens: Vec<u32> = bearers(&srv)
         .iter()
         .map(|b| b.trim_start_matches("Bearer rotated-token-").parse().unwrap())

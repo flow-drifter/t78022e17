@@ -98,7 +98,8 @@ pub fn open(path: &Path) -> Result<Connection> {
 
 /// Binds the database to `module` at `location`; true when the location moved. A database of
 /// another module is refused; a new location (core's new epoch: the provider's config points at
-/// other files) drops the state and every file's last run, keeping the records.
+/// other files) drops the state, every file's last run and the provider's maintenance tasks,
+/// keeping the records and the provider's secrets.
 pub fn bind_provider(tx: &Transaction<'_>, module: &str, location: &str) -> Result<bool> {
     let row: Option<(String, String)> = tx
         .query_row("SELECT module, location FROM provider WHERE id = 1", [], |r| {
@@ -125,6 +126,9 @@ pub fn bind_provider(tx: &Transaction<'_>, module: &str, location: &str) -> Resu
                 "UPDATE files SET updated_at = NULL, version = NULL, state = NULL",
                 [],
             )?;
+            // The provider's maintenance tasks were for the old location, as core cancels them
+            // when a provider's config changes; its own secrets stay.
+            tx.execute("DELETE FROM provider_tasks", [])?;
             true
         }
         Some(_) => false,

@@ -324,9 +324,9 @@ async fn maintain_due(
     cancel: CancellationToken,
     out: &mut (dyn Write + Send),
 ) -> Result<Option<Timestamp>> {
-    let now = Timestamp::now();
-    for task in store.due(now)? {
-        let Some((lease, rev)) = store.lease(&task, now)? else {
+    for task in store.due(Timestamp::now())? {
+        // Read at each start: an earlier task's run takes its time.
+        let Some((lease, rev)) = store.lease(&task, Timestamp::now())? else {
             continue;
         };
         let ctx = p.ctx(staging, cancel.clone(), None, Some(store));

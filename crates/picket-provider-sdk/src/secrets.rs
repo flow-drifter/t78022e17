@@ -516,7 +516,8 @@ pub struct Redactor {
 }
 
 impl Redactor {
-    fn new(used: Vec<(String, String)>) -> Self {
+    /// Redacts each `(name, value)`'s value as `${secret:name}`.
+    pub fn new(used: Vec<(String, String)>) -> Self {
         let mut needles: Vec<Needle> = Vec::new();
         for (name, value) in used {
             if value.is_empty() {

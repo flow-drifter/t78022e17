@@ -1,8 +1,9 @@
-//! What a download module gets for one check of a feed provider (providers.md §2 `Ctx`): the
-//! host's HTTP client (with the provider's proxy, trust store and resolver applied), the staging directory with [`Ctx::stage_file`] (streamed, BLAKE3-hashed, bounded
-//! by the decoded size cap), cancellation, the check's time, the provider's own secrets and
-//! tasks ([`Ctx::store`]), and [`Ctx::listing_incomplete`], through which a module reports a
-//! listing walk it couldn't finish.
+//! What a download module gets for one check of a feed provider, or one of its maintenance
+//! tasks: the host's HTTP client (with the provider's proxy, trust store and resolver applied),
+//! the staging directory with [`Ctx::stage_file`] (streamed, BLAKE3-hashed, bounded by the
+//! decoded size cap), cancellation, the check's time, the provider's own secrets and tasks
+//! ([`Ctx::store`]), and [`Ctx::listing_incomplete`], through which a module reports a listing
+//! walk it couldn't finish.
 //!
 //! A [`StagedFile`] is either a temporary file in `staging/` (deleted when dropped unless core
 //! adopts it into the blob store) or a blob already in the store (a manual feed's saved file).

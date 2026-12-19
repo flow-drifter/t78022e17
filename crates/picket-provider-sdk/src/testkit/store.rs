@@ -9,8 +9,8 @@ use serde_json::Value;
 
 use super::lock;
 use crate::download::store::{
-    Expect, Lease, MAX_SECRETS, MAX_TASKS, Schedule, Secret, Store, StoreError, Task, check_secret,
-    check_task,
+    Expect, Lease, MAX_SECRETS, MAX_TASKS, Schedule, Secret, Store, StoreError, Task, check_name,
+    check_secret, check_task,
 };
 use crate::download::{Ctx, DownloadModule};
 
@@ -72,29 +72,30 @@ impl MemoryStore {
         now: Timestamp,
     ) -> Vec<(String, Result<(), String>)> {
         let provider = ctx.provider_id.clone();
-        let due: Vec<(String, Lease, u64)> = {
-            let mut g = lock(&self.0);
-            let names: Vec<String> = g
-                .tasks
-                .iter()
-                .filter(|((p, _), (t, _))| *p == provider && t.schedule.at <= now)
-                .map(|((_, n), _)| n.clone())
-                .collect();
-            let mut leased = Vec::new();
-            for name in names {
-                let rev = g.next();
-                if let Some((task, r)) = g.tasks.get_mut(&(provider.clone(), name.clone())) {
-                    let lease = Lease::start(task, now);
-                    task.schedule.at = lease.retry_at;
-                    task.failures = lease.failures;
-                    *r = rev;
-                    leased.push((name, lease, rev));
-                }
-            }
-            leased
-        };
+        let names: Vec<String> = lock(&self.0)
+            .tasks
+            .iter()
+            .filter(|((p, _), (t, _))| *p == provider && t.schedule.at <= now)
+            .map(|((_, n), _)| n.clone())
+            .collect();
         let mut out = Vec::new();
-        for (name, lease, rev) in due {
+        for name in names {
+            // Leased as it starts: an earlier task may have cancelled or rescheduled it.
+            let leased = {
+                let mut g = lock(&self.0);
+                let rev = g.next();
+                g.tasks
+                    .get_mut(&(provider.clone(), name.clone()))
+                    .filter(|(t, _)| t.schedule.at <= now)
+                    .map(|(task, r)| {
+                        let lease = Lease::start(task, now);
+                        task.schedule.at = lease.retry_at;
+                        task.failures = lease.failures;
+                        *r = rev;
+                        (lease, rev)
+                    })
+            };
+            let Some((lease, rev)) = leased else { continue };
             let r = module.maintain(ctx, cfg, &name).await;
             if r.is_ok() {
                 let mut g = lock(&self.0);
@@ -137,6 +138,7 @@ impl View {
 #[async_trait::async_trait]
 impl Store for View {
     async fn secret(&self, name: &str) -> Result<Option<Secret>, StoreError> {
+        check_name(name)?;
         Ok(lock(&self.store.0).secrets.get(&self.key(name)).cloned())
     }
 
@@ -172,6 +174,7 @@ impl Store for View {
     }
 
     async fn delete_secret(&self, name: &str, expect: Expect) -> Result<bool, StoreError> {
+        check_name(name)?;
         let mut g = lock(&self.store.0);
         let key = self.key(name);
         expect.holds(g.secrets.get(&key).map(|s| s.version))?;
@@ -209,6 +212,7 @@ impl Store for View {
     }
 
     async fn cancel(&self, name: &str) -> Result<bool, StoreError> {
+        check_name(name)?;
         Ok(lock(&self.store.0).tasks.remove(&self.key(name)).is_some())
     }
 }

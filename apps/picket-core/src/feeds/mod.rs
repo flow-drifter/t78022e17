@@ -2415,6 +2415,8 @@ impl Feeds {
         select::announce(state).await;
         select::resolve_reviewed(state).await;
         self.claims.wake.notify_one();
+        // A task skipped while its provider's definition was loading runs now.
+        self.upkeep.wake.notify_one();
     }
 }
 

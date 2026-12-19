@@ -534,15 +534,22 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
             .is_some_and(|s| s.provider == f.provider && s.file == f.file)
     });
     let started = tokio::time::Instant::now();
-    let store = super::provider_store::DbStore::bound(
+    let provider_store = super::provider_store::DbStore::bound(
         state,
         super::provider_store::Bound {
             provider: provider.to_owned(),
-            creation_gen: generations.route.creation_gen,
             source_gen: provider_gen,
         },
     );
-    let prepared = prepare(state, &pdef, pstate.last_ok_at, generations.route, store).await;
+    let prepared = prepare(
+        state,
+        &pdef,
+        pstate.last_ok_at,
+        generations.route,
+        provider_store.clone(),
+        true,
+    )
+    .await;
     let (ctx, cfg, redactor) = match prepared {
         Ok(p) => p,
         Err(e) => {
@@ -682,9 +689,9 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
             Err(e) => Err(e.to_string()),
         }
     };
-    // The config's secrets, then the provider's own ones the check read or wrote (remembered
-    // process-wide by its store).
-    let redact_text = |t: &str| picket_lookup::secrets::redact_resolved(&redactor.redact(t));
+    // The config's secrets, then the provider's own ones the check read or wrote.
+    let own = provider_store.redactor();
+    let redact_text = |t: &str| own.redact(&redactor.redact(t));
     let redact = |e: CheckError| match e {
         CheckError::Failed(err) => CheckError::Failed(anyhow!(redact_text(&format!("{err:#}")))),
         other => other,
@@ -711,7 +718,7 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
         }
         Err(e) => (
             vec![],
-            Err(CheckError::Failed(anyhow!("the check panicked: {e}"))),
+            Err(redact(CheckError::Failed(anyhow!("the check panicked: {e}")))),
             None,
             None,
         ),
@@ -1305,13 +1312,15 @@ async fn finish_feeds(
 }
 
 /// The module's context (with the provider's own store), its config with secrets resolved, and
-/// the redactor for its errors: a check's, and a maintenance task's ([`super::upkeep`]).
+/// the redactor for its errors: a check's, and a maintenance task's ([`super::upkeep`], without
+/// `cooldown_gate`).
 pub(super) async fn prepare(
     state: &SharedState,
     pdef: &FeedProviderDef,
     last_ok: Option<Timestamp>,
     revision: super::proxy::RouteRevision,
     provider_store: std::sync::Arc<dyn crate::modules::download::store::Store>,
+    cooldown_gate: bool,
 ) -> Result<(Ctx, Value, picket_lookup::secrets::Redactor)> {
     let settings = state.settings();
     let http = state
@@ -1342,6 +1351,19 @@ pub(super) async fn prepare(
         state.config.secret_values(names).await?
     };
     let r = picket_lookup::secrets::resolve(&pdef.config, &values).map_err(|e| anyhow!("{e}"))?;
+    let ctx = Ctx::new(
+        std::sync::Arc::new(http),
+        &pdef.id,
+        &staging,
+        max,
+        state.shutdown.child_token(),
+    )
+    .with_now(state.clock.now(), last_ok)
+    .with_store(provider_store);
+    if !cooldown_gate {
+        // A maintenance task: a cooldown it meets leaves the provider's checks alone.
+        return Ok((ctx, r.config, r.redactor));
+    }
     // Every request of the check asks for a pause of the provider's scope that started
     // meanwhile (a sibling's rate limit), not only the check's start; a cooldown the module
     // meets pauses the scope at once, in memory (the check's end stores it).
@@ -1352,17 +1374,7 @@ pub(super) async fn prepare(
         held: std::sync::Arc::new(move || s2.feeds.paused_until(&scope2)),
         pause: std::sync::Arc::new(move |until| s3.feeds.set_pause(&scope3, until)),
     };
-    let ctx = Ctx::new(
-        std::sync::Arc::new(http),
-        &pdef.id,
-        &staging,
-        max,
-        state.shutdown.child_token(),
-    )
-    .with_now(state.clock.now(), last_ok)
-    .with_cooldown_gate(gate)
-    .with_store(provider_store);
-    Ok((ctx, r.config, r.redactor))
+    Ok((ctx.with_cooldown_gate(gate), r.config, r.redactor))
 }
 
 /// The secret names a config references.

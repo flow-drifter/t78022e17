@@ -2,25 +2,28 @@
 //! #1041): the `provider_secrets` and `provider_tasks` rows, and [`DbStore`], the store a check or
 //! a task of the provider gets ([`crate::modules::download::Ctx::store`]).
 //!
-//! - **Scope.** Rows are keyed by provider id, and a [`DbStore`] is bound to one provider's
-//!   incarnation (`feed_provider_state.creation_gen`): a provider deleted and created again under
-//!   the same id never sees the old one's rows, and a check or task of the old one is refused
-//!   ([`StoreError::Gone`]). The administrator's `secrets` table is out of reach.
+//! - **Scope.** Rows are keyed by provider id, and a [`DbStore`] is bound to the provider's
+//!   source generation its check or task started at (`feed_provider_state.source_gen`, new at
+//!   each edit of the provider's module, config or route, and for a provider created again under
+//!   the same id). A check or task that started before such an edit, or before the provider was
+//!   deleted, reads and writes nothing ([`StoreError::Gone`]), as such a check stores nothing it
+//!   observed. Only an enabled provider schedules tasks. The administrator's `secrets` table is
+//!   out of reach.
 //! - **Secrets** are sealed with `secrets.key`, bound to the provider and name
 //!   ([`secrets::seal_provider`]), and versioned: each write gets a new random version and may
 //!   expect the one it read, in the writer's transaction, so a rotation is atomic and a check
-//!   holding an older token can't overwrite a newer one. Every value read or written is
-//!   remembered for redaction ([`picket_lookup::secrets::remember_values`]), so it never reaches
-//!   a log, an error or a check record. They are never in the API or a configuration export.
-//! - **Tasks** are also bound to the provider's source generation, and only an enabled provider
-//!   schedules: a check or task that started before an edit of the provider's module, config or
-//!   route, or before it was disabled, schedules nothing ([`StoreError::Gone`]). The edit itself
-//!   removes the tasks (`config::change::feed_provider`); [`super::upkeep`] runs them.
+//!   holding an older token can't overwrite a newer one. The values a check or task read or wrote
+//!   are redacted from its errors ([`DbStore::redactor`]) and from `Debug` output
+//!   ([`picket_lookup::secrets::remember_values`]), so they never reach a log or a check record.
+//!   They are never in the API or a configuration export. They outlive edits of the provider and
+//!   go with its deletion.
+//! - **Tasks** go when the provider is disabled, or its module, config or route changes
+//!   (`config::change::feed_provider`); [`super::upkeep`] runs them.
 //!
 //! The row functions take a connection and leave the scope check to the caller, so
 //! `picket-provider-run` keeps the same rows in its own SQLite file.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -258,16 +261,14 @@ pub fn cancel(c: &Connection, provider: &str, name: &str) -> rusqlite::Result<bo
 /// Tasks due, as (provider, name), and when the next of the others is due.
 pub type Due = (Vec<(String, String)>, Option<Timestamp>);
 
-/// Up to `limit` tasks due at `now`, the earliest first, and when the next of the others is due.
-pub fn due(c: &Connection, now: Timestamp, limit: usize) -> rusqlite::Result<Due> {
+/// The tasks due at `now`, the earliest first, and when the next of the others is due.
+pub fn due(c: &Connection, now: Timestamp) -> rusqlite::Result<Due> {
     let at = crate::util::ts(&now);
     let mut st = c.prepare(
-        "SELECT provider_id, name FROM provider_tasks WHERE next_at <= ?1 ORDER BY next_at, provider_id, name LIMIT ?2",
+        "SELECT provider_id, name FROM provider_tasks WHERE next_at <= ?1 ORDER BY next_at, provider_id, name",
     )?;
     let due = st
-        .query_map(params![at, crate::util::sat_i64(limit)], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })?
+        .query_map([&at], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let next: Option<String> = c.query_row(
         "SELECT min(next_at) FROM provider_tasks WHERE next_at > ?1",
@@ -329,52 +330,59 @@ pub fn succeeded(
     Ok(())
 }
 
-/// The provider incarnation and source generation a check or task observed.
+/// The provider and the source generation a check or task started at.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Bound {
     pub provider: String,
-    pub creation_gen: Option<i64>,
     pub source_gen: Option<i64>,
 }
 
 impl Bound {
-    /// The provider is still this incarnation.
-    fn current(&self, c: &Connection) -> rusqlite::Result<bool> {
+    /// The provider exists at this source generation; `enabled`: and is enabled.
+    fn current(&self, c: &Connection, enabled: bool) -> rusqlite::Result<bool> {
         c.query_row(
-            "SELECT EXISTS (SELECT 1 FROM feed_providers WHERE id = ?1)
-                AND (SELECT creation_gen FROM feed_provider_state WHERE provider_id = ?1) IS ?2",
-            params![self.provider, self.creation_gen],
-            |r| r.get(0),
-        )
-    }
-
-    /// The provider is still this incarnation, enabled, at this source generation.
-    fn schedules(&self, c: &Connection) -> rusqlite::Result<bool> {
-        c.query_row(
-            "SELECT EXISTS (SELECT 1 FROM feed_providers WHERE id = ?1 AND enabled = 1)
-                AND (SELECT creation_gen FROM feed_provider_state WHERE provider_id = ?1) IS ?2
-                AND (SELECT source_gen FROM feed_provider_state WHERE provider_id = ?1) IS ?3",
-            params![self.provider, self.creation_gen, self.source_gen],
+            "SELECT EXISTS (SELECT 1 FROM feed_providers WHERE id = ?1 AND (enabled = 1 OR NOT ?3))
+                AND (SELECT source_gen FROM feed_provider_state WHERE provider_id = ?1) IS ?2",
+            params![self.provider, self.source_gen, enabled],
             |r| r.get(0),
         )
     }
 }
 
-/// The store a check or a task of one provider incarnation gets.
+/// The store a check or a task of one provider gets.
 pub(crate) struct DbStore {
     state: SharedState,
     bound: Bound,
+    /// The secret values read or written through it, for [`DbStore::redactor`].
+    used: Mutex<Vec<(String, String)>>,
 }
 
 impl DbStore {
-    pub(crate) fn bound(state: &SharedState, bound: Bound) -> Arc<dyn Store> {
+    pub(crate) fn bound(state: &SharedState, bound: Bound) -> Arc<Self> {
         Arc::new(Self {
             state: state.clone(),
             bound,
+            used: Mutex::default(),
         })
     }
 
-    /// Runs `f` in a write transaction once the provider is `scope`'s, and commits.
+    /// Redacts the secret values read or written through this store so far, as
+    /// `${secret:provider:<name>}`: for the errors of its check or task.
+    pub(crate) fn redactor(&self) -> picket_lookup::secrets::Redactor {
+        picket_lookup::secrets::Redactor::new(
+            self.used.lock().unwrap_or_else(PoisonError::into_inner).clone(),
+        )
+    }
+
+    fn used(&self, name: &str, value: &str) {
+        self.used
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((format!("provider:{name}"), value.to_owned()));
+    }
+
+    /// Runs `f` in a write transaction once the provider is still the one bound (and enabled,
+    /// for `tasks`), and commits.
     async fn write<T: Send + 'static>(
         &self,
         tasks: bool,
@@ -386,8 +394,7 @@ impl DbStore {
             .db
             .write(move |c| {
                 let tx = c.transaction()?;
-                let ok = if tasks { b.schedules(&tx)? } else { b.current(&tx)? };
-                if !ok {
+                if !b.current(&tx, tasks)? {
                     return Ok(Err(StoreError::Gone));
                 }
                 let out = f(&tx, &b, now)?;
@@ -400,6 +407,7 @@ impl DbStore {
         unavailable(r)
     }
 
+    /// Runs `f` once the provider is still the one bound, in one snapshot.
     async fn read<T: Send + 'static>(
         &self,
         f: impl FnOnce(&Connection, &Bound) -> Result<T> + Send + 'static,
@@ -409,10 +417,11 @@ impl DbStore {
             .state
             .db
             .read(move |c| {
-                if !b.current(c)? {
+                let tx = c.unchecked_transaction()?;
+                if !b.current(&tx, false)? {
                     return Ok(Err(StoreError::Gone));
                 }
-                Ok::<_, anyhow::Error>(Ok(f(c, &b)?))
+                Ok::<_, anyhow::Error>(Ok(f(&tx, &b)?))
             })
             .await;
         unavailable(r)
@@ -433,9 +442,14 @@ fn unavailable<T>(r: Result<Result<T, StoreError>>) -> Result<T, StoreError> {
 impl Store for DbStore {
     async fn secret(&self, name: &str) -> Result<Option<Secret>, StoreError> {
         check_name(name)?;
-        let (key, name) = (self.key(), name.to_owned());
-        self.read(move |c, b| secret(c, key.as_deref(), &b.provider, &name))
-            .await
+        let (key, n) = (self.key(), name.to_owned());
+        let found = self
+            .read(move |c, b| secret(c, key.as_deref(), &b.provider, &n))
+            .await?;
+        if let Some(s) = &found {
+            self.used(name, &s.value);
+        }
+        Ok(found)
     }
 
     async fn secret_names(&self) -> Result<Vec<String>, StoreError> {
@@ -444,6 +458,7 @@ impl Store for DbStore {
 
     async fn put_secret(&self, name: &str, value: &str, expect: Expect) -> Result<u64, StoreError> {
         check_secret(name, value)?;
+        self.used(name, value);
         let (key, name, value) = (self.key(), name.to_owned(), value.to_owned());
         self.write(false, move |c, b, now| {
             put_secret(c, key.as_deref(), &b.provider, &name, &value, expect, now)
@@ -493,20 +508,14 @@ pub(crate) fn delete_tasks(c: &Connection, provider: &str) -> rusqlite::Result<(
     Ok(())
 }
 
-/// Reads the scope a maintenance run is bound to, with the provider's current generations.
-pub(crate) fn bound_now(c: &Connection, provider: &str) -> Result<Option<Bound>> {
+/// The source generation of `provider` while it is enabled: what a maintenance run binds to.
+pub(crate) fn enabled_source_gen(c: &Connection, provider: &str) -> Result<Option<Option<i64>>> {
     c.query_row(
-        "SELECT s.creation_gen, s.source_gen FROM feed_provider_state s JOIN feed_providers p ON p.id = s.provider_id
+        "SELECT s.source_gen FROM feed_provider_state s JOIN feed_providers p ON p.id = s.provider_id
          WHERE s.provider_id = ?1 AND p.enabled = 1",
         [provider],
-        |r| {
-            Ok(Bound {
-                provider: provider.to_owned(),
-                creation_gen: r.get(0)?,
-                source_gen: r.get(1)?,
-            })
-        },
+        |r| r.get(0),
     )
     .optional()
-    .context("read the provider's generations")
+    .context("read the provider's source generation")
 }
