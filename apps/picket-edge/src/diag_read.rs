@@ -604,6 +604,35 @@ impl<'a> Files<'a> {
         }
     }
 
+    /// Report expiry on the page that exhausted the files. If we read the first
+    /// rotation in full, use the snapshot taken before a concurrent prune.
+    fn report_retention(
+        &self,
+        dir: &Path,
+        q: &Query,
+        history: std::io::Result<Option<bool>>,
+        gaps: &mut Vec<Gap>,
+    ) {
+        let history = if self.reached_first_rotated {
+            history
+        } else {
+            recorded_removal(dir, q)
+        };
+        // An observed disappearance can precede publication of its marker.
+        let disappeared = self.removed_in_range(q.from, q.to);
+        let numbered = matches!(history, Ok(None))
+            && !self.unreadable
+            && !self.reached_first_rotated
+            && q.to.is_none()
+            && confirmed_retention_removed(dir, q.from);
+        if history.is_err() && !self.unreadable {
+            gaps.push(Gap::Unreadable);
+        }
+        if matches!(history, Ok(Some(true))) || disappeared || numbered {
+            gaps.push(Gap::Removed);
+        }
+    }
+
     /// The next file disappeared mid-scan. Without its marker the previous file
     /// can bound missing history from above, but cannot tell how early it began.
     fn removed_in_range(&self, from: Option<Timestamp>, to: Option<Timestamp>) -> bool {
@@ -766,24 +795,7 @@ fn page_from(buffer: &Buffer, dir: Option<&Path>, q: &Query, scan: u64) -> Resul
         // doesn't depend on a trusted clock or on the writer publishing a marker.
         gaps.push(Gap::Removed);
     } else if files_finished && let Some(dir) = files.dir {
-        let history = if files.reached_first_rotated {
-            history
-        } else {
-            recorded_removal(dir, q)
-        };
-        // An observed disappearance can precede publication of its marker.
-        let disappeared = files.removed_in_range(q.from, q.to);
-        let numbered = matches!(history, Ok(None))
-            && !files.unreadable
-            && !files.reached_first_rotated
-            && q.to.is_none()
-            && confirmed_retention_removed(dir, q.from);
-        if history.is_err() && !files.unreadable {
-            gaps.push(Gap::Unreadable);
-        }
-        if matches!(history, Ok(Some(true))) || disappeared || numbered {
-            gaps.push(Gap::Removed);
-        }
+        files.report_retention(dir, q, history, &mut gaps);
     }
     // Said on the page that reaches the buffer's oldest line held (its next cursor holds none of
     // the buffer's, so it's said once), and only when the dropped lines were the cursor's to read.
