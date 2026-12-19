@@ -77,6 +77,16 @@ pub struct IngestParams {
     pub update_gates: UpdateGates,
 }
 
+pub fn to_rules_format(format: FeedFormat) -> picket_rules::formats::Format {
+    match format {
+        FeedFormat::Adblock => picket_rules::formats::Format::Adblock,
+        FeedFormat::Hosts => picket_rules::formats::Format::Hosts,
+        FeedFormat::Plain => picket_rules::formats::Format::Plain,
+        FeedFormat::MispWarninglist => picket_rules::formats::Format::MispWarninglist,
+        FeedFormat::Suricata => picket_rules::formats::Format::Suricata,
+    }
+}
+
 impl IngestParams {
     pub fn of(f: &FeedDef) -> Self {
         Self {
@@ -166,13 +176,7 @@ impl IngestParams {
     }
 
     pub fn rules_format(&self) -> picket_rules::formats::Format {
-        match self.format {
-            FeedFormat::Adblock => picket_rules::formats::Format::Adblock,
-            FeedFormat::Hosts => picket_rules::formats::Format::Hosts,
-            FeedFormat::Plain => picket_rules::formats::Format::Plain,
-            FeedFormat::MispWarninglist => picket_rules::formats::Format::MispWarninglist,
-            FeedFormat::Suricata => picket_rules::formats::Format::Suricata,
-        }
+        to_rules_format(self.format)
     }
 
     pub fn rules_domains_as(&self) -> picket_rules::formats::DomainsAs {

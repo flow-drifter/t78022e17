@@ -48,6 +48,44 @@ impl Detection {
     pub fn is_ambiguous(&self) -> bool {
         matches!(self.outcome, DetectOutcome::Ambiguous)
     }
+
+    /// Narrows a content-based detection result to formats supported by the source module.
+    ///
+    /// Empty and unrecognized files stay unchanged; supported detections stay detected;
+    /// unsupported detections become unrecognized; ambiguous candidate lists are intersected with
+    /// `allowed` so a single remaining candidate resolves to `Detected(only)`.
+    pub fn constrain(self, allowed: &[Format]) -> Self {
+        match self.outcome {
+            DetectOutcome::Empty => Self {
+                outcome: DetectOutcome::Empty,
+                candidates: Vec::new(),
+            },
+            DetectOutcome::Unrecognized => unrecognized(),
+            DetectOutcome::Detected(fmt) => {
+                if allowed.contains(&fmt) {
+                    detected(fmt)
+                } else {
+                    unrecognized()
+                }
+            }
+            DetectOutcome::Ambiguous => {
+                let mut kept = Vec::new();
+                for fmt in self.candidates {
+                    if allowed.contains(&fmt) && !kept.contains(&fmt) {
+                        kept.push(fmt);
+                    }
+                }
+                match kept.as_slice() {
+                    [only] => detected(*only),
+                    [] => unrecognized(),
+                    _ => Self {
+                        outcome: DetectOutcome::Ambiguous,
+                        candidates: kept,
+                    },
+                }
+            }
+        }
+    }
 }
 
 fn looks_binary(sample: &[u8]) -> bool {
@@ -631,5 +669,60 @@ mod tests {
             "||good.example.com^",
             "evil[.]example"
         ));
+    }
+
+    #[test]
+    fn constrain_narrows_ambiguous_detection_to_module_formats_without_forcing_empty_or_invalid() {
+        let misp_hostnames = b"# MISP event 11111111-1111-4111-8111-111111111111, converted by picket\n# picket-first-seen: 2025-02-01T10:20:30Z\nc2.evil.example\nbeacon.evil.example\n";
+        let generic = detect_format(misp_hostnames);
+        assert_eq!(generic.outcome, DetectOutcome::Ambiguous);
+        assert_eq!(generic.candidates, vec![Format::Plain, Format::Adblock]);
+
+        // Plain-only module (MISP) resolves hostname-only output to Plain.
+        let misp_only = generic.clone().constrain(&[Format::Plain]);
+        assert_eq!(misp_only.outcome, DetectOutcome::Detected(Format::Plain));
+        assert_eq!(misp_only.candidates, vec![Format::Plain]);
+
+        // Suricata + Plain module (Emerging Threats) also narrows Plain/Adblock ambiguity to Plain.
+        let et_only = generic.clone().constrain(&[Format::Suricata, Format::Plain]);
+        assert_eq!(et_only.outcome, DetectOutcome::Detected(Format::Plain));
+        assert_eq!(et_only.candidates, vec![Format::Plain]);
+
+        // Multi-format HTTP/GitHub source keeps genuine Plain/Adblock ambiguity.
+        let all = [
+            Format::Adblock,
+            Format::Hosts,
+            Format::Plain,
+            Format::Suricata,
+            Format::MispWarninglist,
+        ];
+        let multi = generic.constrain(&all);
+        assert_eq!(multi.outcome, DetectOutcome::Ambiguous);
+        assert_eq!(multi.candidates, vec![Format::Plain, Format::Adblock]);
+
+        // Empty and unrecognized content never become Detected on single-format providers.
+        let empty =
+            detect_format(b"# MISP event 11111111-1111-4111-8111-111111111111, converted by picket\n")
+                .constrain(&[Format::Plain]);
+        assert_eq!(empty.outcome, DetectOutcome::Empty);
+        assert!(empty.candidates.is_empty());
+
+        let html = detect_format(b"<!DOCTYPE html><html>502</html>").constrain(&[Format::Plain]);
+        assert_eq!(html.outcome, DetectOutcome::Unrecognized);
+        assert!(html.candidates.is_empty());
+
+        // A detected format the module does not support becomes Unrecognized.
+        let hosts_on_plain = detect_format(b"0.0.0.0 bad.example\n").constrain(&[Format::Plain]);
+        assert_eq!(hosts_on_plain.outcome, DetectOutcome::Unrecognized);
+        assert!(hosts_on_plain.candidates.is_empty());
+
+        // Ambiguous candidates outside `allowed` are dropped; 2+ remaining stay Ambiguous.
+        let partial = Detection {
+            outcome: DetectOutcome::Ambiguous,
+            candidates: vec![Format::Adblock, Format::Hosts, Format::Plain],
+        }
+        .constrain(&[Format::Hosts, Format::Plain]);
+        assert_eq!(partial.outcome, DetectOutcome::Ambiguous);
+        assert_eq!(partial.candidates, vec![Format::Hosts, Format::Plain]);
     }
 }
