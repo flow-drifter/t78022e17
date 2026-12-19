@@ -61,13 +61,15 @@ interface HistoryRow {
 }
 
 /** One rule of a demo list, as Explain reads it. */
-interface Rule {
+export interface Rule {
   feed: string;
   text: string;
   line: number;
   name: string;
   does: "block" | "allow" | "rewrite";
   cname?: string;
+  recordKind?: "ip" | "regex" | "source" | "browser" | "substring";
+  mispType?: string;
 }
 
 /** Distinct clients and names one alert counts before overflow into `*_other` (matches Core `MAX_DISTINCT`). */
