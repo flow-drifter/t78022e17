@@ -26,13 +26,13 @@ export function Schedule({
   trigger,
   edited,
   onChange,
-}: {
+}: Readonly<{
   label: string;
   value: string;
   trigger?: string;
   edited: boolean;
   onChange: (cron: string, trigger: string) => void;
-}) {
+}>) {
   // Keep a hand-written expression editable even when it matches a shortcut.
   const [manual, setManual] = useState<string>();
   const cron = value.trim();

@@ -154,6 +154,7 @@ export function valuesOf(p: Partial<ProfileDef> | undefined, overrides: readonly
   const br = { ...d.block_response, ...p?.block_response };
   const by = { ...d.temporary_allows, ...p?.temporary_allows };
   const ttl = { ...d.ttl, ...p?.ttl };
+  const alertProviders = p?.traffic_alerts?.lookup_providers;
   return {
     id: p?.id ?? "",
     name: p?.name ?? "",
@@ -170,7 +171,7 @@ export function valuesOf(p: Partial<ProfileDef> | undefined, overrides: readonly
     temporary_allows: { self_service: by.self_service ?? false, ips: by.ips ?? false, max_duration: by.max_duration ?? "1d" },
     traffic_alerts: {
       feed_categories: [...(p?.traffic_alerts?.feed_categories ?? d.traffic_alerts.feed_categories ?? ["security"])],
-      lookup_providers: p?.traffic_alerts?.lookup_providers === undefined ? null : p.traffic_alerts.lookup_providers === null ? null : [...p.traffic_alerts.lookup_providers],
+      lookup_providers: alertProviders === null || alertProviders === undefined ? null : [...alertProviders],
     },
     forward_zones: [...(p?.forward_zones ?? [])],
     private_reverse: p?.private_reverse ?? d.private_reverse,
@@ -397,7 +398,11 @@ export function defaultOf(path: string, inherited: ProfileValues = INHERITED_DEF
 export function valueWords(path: string, v: ProfileValues): string {
   const value = valueAt(v, path);
   const say = SAY[path];
-  if (path === "traffic_alerts.lookup_providers") return value === null ? "every security lookup provider" : (value as string[]).length ? (value as string[]).map(escapeControl).join(", ") : "none";
+  if (path === "traffic_alerts.lookup_providers") {
+    if (value === null) return "every security lookup provider";
+    const providers = value as string[];
+    return providers.length ? providers.map(escapeControl).join(", ") : "none";
+  }
   if (path === "forward_zones") return (value as string[]).length ? (value as string[]).map(escapeControl).join(", ") : "no forward zone";
   if (value === null || value === undefined) return "—";
   if (say) return say(value as never);
@@ -491,7 +496,12 @@ export function soundValues(v: ProfileValues, saved?: Partial<ProfileDef>): Prof
     if (limit.ok(valueAt(out, path))) continue;
     savedValues ??= valuesOf(saved);
     const kept = valueAt(savedValues, path);
-    out = withValue(out, path, limit.ok(kept) ? kept : valueAt((defaults ??= valuesOf(undefined)), path));
+    if (limit.ok(kept)) {
+      out = withValue(out, path, kept);
+    } else {
+      defaults ??= valuesOf(undefined);
+      out = withValue(out, path, valueAt(defaults, path));
+    }
   }
   return out;
 }
@@ -608,11 +618,12 @@ export function trialChoices(v: Lists & Pick<ProfileValues, "lookup_providers">,
     .map((bundle) => {
       const id = bundle.id ?? "";
       const scopes = syncScopesNaming(id, v, providers);
-      const blocked = v.block.includes(id)
-        ? "already blocks for this profile"
-        : scopes.length > 0
-          ? `in the scope of the before-answering lookup ${scopes.map(escapeControl).join(", ")}`
-          : null;
+      let blocked: string | null = null;
+      if (v.block.includes(id)) {
+        blocked = "already blocks for this profile";
+      } else if (scopes.length > 0) {
+        blocked = `in the scope of the before-answering lookup ${scopes.map(escapeControl).join(", ")}`;
+      }
       return { bundle, blocked };
     });
 }

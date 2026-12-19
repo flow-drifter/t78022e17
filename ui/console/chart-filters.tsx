@@ -9,7 +9,7 @@ export function toggle(values: string[], id: string) {
 }
 export function ChartFilters({
   label, items, selected, onChange, className, children, summary,
-}: {
+}: Readonly<{
   label: string;
   summary?: ReactNode;
   items: readonly { id: string; colour?: string }[];
@@ -17,7 +17,7 @@ export function ChartFilters({
   onChange: (next: string[]) => void;
   className: string;
   children: (id: string) => ReactNode;
-}) {
+}>) {
   // The empty filter shows every category. Its first click isolates one series.
   return (
     <fieldset className={className} aria-label={label}>
@@ -43,7 +43,7 @@ function chartUnitLabel(total: number, lookup: boolean) {
   return total === 1 ? "query" : "queries";
 }
 
-export function ChartTotal({ total, visible, lookup = false }: { total: number; visible: number; lookup?: boolean }) {
+export function ChartTotal({ total, visible, lookup = false }: Readonly<{ total: number; visible: number; lookup?: boolean }>) {
   return (
     <small className="chart-total">
       {visible !== total && fmt(visible) + " of "}
@@ -61,12 +61,12 @@ const verdicts = [
 
 export function DecisionFilters({
   decisions, selected, onChange, layout = "toolbar",
-}: {
+}: Readonly<{
   decisions: string[];
   selected: string[];
   onChange: (next: string[]) => void;
   layout?: "toolbar" | "dashboard" | "panel" | "lookup";
-}) {
+}>) {
   const toolbar = layout === "toolbar";
   const lookup = layout === "lookup";
   const visible = selected.length ? decisions.filter((d) => selected.includes(d)).length : decisions.length;

@@ -189,7 +189,7 @@ export function LiveSecretsPage({
   );
 }
 
-function CreateSecretPanel({ go, dismiss }: { go: Go; dismiss: () => void }) {
+function CreateSecretPanel({ go, dismiss }: Readonly<{ go: Go; dismiss: () => void }>) {
   const { notify } = useLiveSession();
   const secretsQuery = useSecrets();
   const saveSecret = useSaveSecret();
@@ -300,10 +300,10 @@ function CreateSecretPanel({ go, dismiss }: { go: Go; dismiss: () => void }) {
 function SecretSettingsTab({
   secret,
   usedByControllers,
-}: {
+}: Readonly<{
   secret: SecretView;
   usedByControllers: boolean;
-}) {
+}>) {
   const { notify } = useLiveSession();
   const saveSecret = useSaveSecret();
   const isMissingPlaceholder = !secret.source;
@@ -571,13 +571,13 @@ export function LiveSecretInspector({
   setTab,
   go,
   dismiss,
-}: {
+}: Readonly<{
   secretName: string;
   tab: string;
   setTab: SelectTab;
   go: Go;
   dismiss: () => void;
-}) {
+}>) {
   const { notify } = useLiveSession();
   const secretsQuery = useSecrets();
   const refsQuery = useReferences("secret", secretName, secretName !== CREATE_ID);

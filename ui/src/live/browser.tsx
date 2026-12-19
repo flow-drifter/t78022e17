@@ -22,7 +22,7 @@ const BROWSER_META: readonly { browser: BrowserKind; name: string; packageType: 
   { browser: "firefox", name: "Firefox", packageType: "Unsigned XPI" },
 ];
 
-function ExtensionInstallInstructions({ browser, sha256 }: { browser: BrowserKind; sha256: string }) {
+function ExtensionInstallInstructions({ browser, sha256 }: Readonly<{ browser: BrowserKind; sha256: string }>) {
   return (
     <details name="install">
       <summary>
@@ -53,13 +53,13 @@ function ExtensionBuildRow({
   packageType,
   build,
   href,
-}: {
+}: Readonly<{
   browser: BrowserKind;
   name: string;
   packageType: string;
   build: BrowserExtensionBuild | undefined;
   href: string | null;
-}) {
+}>) {
   return (
     <div className="extension-build">
       <div>
@@ -82,7 +82,7 @@ function ExtensionBuildRow({
   );
 }
 
-function ExtensionDownloadsSection({ identity, children }: { identity: IdentityInfo | undefined; children: ReactNode }) {
+function ExtensionDownloadsSection({ identity, children }: Readonly<{ identity: IdentityInfo | undefined; children: ReactNode }>) {
   const buildsQuery = useBrowserExtensionBuilds();
 
   const byBrowser = useMemo(() => {
@@ -159,12 +159,12 @@ function ProfileSubscriptions({
   lists,
   identity,
   dns,
-}: {
+}: Readonly<{
   profiles: readonly ProfileDef[];
   lists: readonly BrowserListView[];
   identity: IdentityInfo | undefined;
   dns: ReturnType<typeof encryptedDns>;
-}) {
+}>) {
   const byProfile = useMemo(() => profileListMap(lists), [lists]);
   const [selectedId, setSelectedId] = useState<string>("");
   const [variant, setVariant] = useState<(typeof BROWSER_LIST_VARIANTS)[number]>(BROWSER_LIST_VARIANTS[0]);
@@ -175,7 +175,7 @@ function ProfileSubscriptions({
       : (profiles.find((p) => p.id && byProfile.has(p.id))?.id ?? profiles[0]?.id ?? "");
   const profile = profiles.find((p) => p.id === effectiveId);
 
-  if (!profile || !profile.id) {
+  if (!profile?.id) {
     return <p>Create a profile to get a browser list.</p>;
   }
 
@@ -243,7 +243,7 @@ function ProfileSubscriptions({
   );
 }
 
-export function LiveBrowserPage({ go }: { go: Go }) {
+export function LiveBrowserPage({ go }: Readonly<{ go: Go }>) {
   const { identity } = useLiveSession();
   const profilesQuery = useEntities("profiles");
   const listsQuery = useBrowserLists();

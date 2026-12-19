@@ -27,7 +27,7 @@ export default defineConfig({
         const license = fs.readFileSync(path.resolve("public/Inter-LICENSE.txt"), "utf8");
         const icon = fs.readFileSync(path.resolve("console/favicon.svg")).toString("base64");
         const favicon = `<link rel="icon" type="image/svg+xml" sizes="any" href="data:image/svg+xml;base64,${icon}">`;
-        const doc = `<!doctype html><html lang="en" data-theme="dark"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">${favicon}<title>Picket · DNS console</title><style>/* ${license} */${typeof css.source === "string" ? css.source : new TextDecoder().decode(css.source)}</style></head><body><div id="root"></div><script>${script.code.replace(/<\/script/gi, "<\\/script")}</script></body></html>`;
+        const doc = `<!doctype html><html lang="en" data-theme="dark"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">${favicon}<title>Picket · DNS console</title><style>/* ${license} */${typeof css.source === "string" ? css.source : new TextDecoder().decode(css.source)}</style></head><body><div id="root"></div><script>${script.code.replace(/<\/script/gi, String.raw`<\/script`)}</script></body></html>`;
         this.emitFile({ type: "asset", fileName: "Picket.html", source: doc });
       },
     },

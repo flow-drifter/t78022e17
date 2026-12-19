@@ -98,7 +98,7 @@ function stateToneForFeed(state: ReturnType<typeof feedState>): string {
   return "gray";
 }
 
-function CreateManualFeedPanel({ go }: { go: Go }) {
+function CreateManualFeedPanel({ go }: Readonly<{ go: Go }>) {
   const { notify } = useLiveSession();
   const saveFeed = useSaveEntity("feeds");
   const [name, setName] = useState("");
@@ -230,10 +230,10 @@ function importStatusText(reading: boolean, source: ImportSourceValue): string |
 function ImportFeedPanel({
   feed,
   go,
-}: {
+}: Readonly<{
   feed?: FeedDef & { id: string };
   go: Go;
-}) {
+}>) {
   const { notify } = useLiveSession();
   const settingsQuery = useSettings();
   const importFeed = useImportFeed();
@@ -426,14 +426,14 @@ export function LiveFeedsPage({
   search,
   onSearchChange,
   go,
-}: {
+}: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
   selectRow: (id: string) => void;
   search: string;
   onSearchChange: (next: string) => void;
   go: Go;
-}) {
+}>) {
   const feedsQuery = useEntities("feeds");
   const statusesQuery = useFeedStatuses();
   const [filter, setFilter] = useState<"all" | "provider" | "manual" | "held">("all");
@@ -557,10 +557,10 @@ export function LiveFeedsPage({
 function ActiveMatchKindsSection({
   counts,
   originalSignatures,
-}: {
+}: Readonly<{
   counts: MatchKindCounts;
   originalSignatures: number;
-}) {
+}>) {
   const rows: FactRow[] = [
     { label: "Exact domains", value: fmt(counts.dns_exact) },
     { label: "Domain suffixes", value: fmt(counts.dns_subdomains) },
@@ -793,7 +793,7 @@ function isMissingManualFileError(error: unknown): boolean {
   );
 }
 
-function ManualFileEditorPanel({ feed }: { feed: FeedDef & { id: string } }) {
+function ManualFileEditorPanel({ feed }: Readonly<{ feed: FeedDef & { id: string } }>) {
   const { notify } = useLiveSession();
   const [opened, setOpened] = useState(false);
   const [loadingOpen, setLoadingOpen] = useState(false);
@@ -962,11 +962,11 @@ function FeedEntryRow({
   entry,
   dnsReach,
   ipReach,
-}: {
+}: Readonly<{
   entry: EntryView;
   dnsReach: ReturnType<typeof ruleReach>;
   ipReach: ReturnType<typeof ruleReach>;
-}) {
+}>) {
   const allowName = entry.permanent_allow_eligible ? entry.permanent_allow_name : undefined;
   const reach = entry.rule_type === "ip" ? ipReach : dnsReach;
   return (
@@ -1001,12 +1001,12 @@ function FeedRecordsTab({
   bundles,
   profiles,
   go,
-}: {
+}: Readonly<{
   feed: FeedDef & { id: string };
   bundles: readonly BundleDef[];
   profiles: readonly ProfileDef[];
   go: Go;
-}) {
+}>) {
   const [search, setSearch] = useState("");
   const [ruleType, setRuleType] = useState<"" | "dns" | "ip" | "browser" | "suricata">("");
   const [cursorStack, setCursorStack] = useState<string[]>([]);
@@ -1141,13 +1141,13 @@ export function LiveFeedInspector({
   setTab,
   go,
   dismiss,
-}: {
+}: Readonly<{
   feedId: string;
   tab: string;
   setTab: SelectTab;
   go: Go;
   dismiss: () => void;
-}) {
+}>) {
   const feedsQuery = useEntities("feeds");
   const bundlesQuery = useEntities("bundles");
   const profilesQuery = useEntities("profiles");

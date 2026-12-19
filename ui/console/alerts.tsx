@@ -41,7 +41,7 @@ function overlapExplanation(warning: boolean, hasBundle: boolean, open: boolean)
   return "The allow rule takes precedence in profiles that use both bundles.";
 }
 
-function Overlap({ alert, ctx }: { alert: Data["alerts"][number]; ctx: DetailProps }) {
+function Overlap({ alert, ctx }: Readonly<{ alert: Data["alerts"][number]; ctx: DetailProps }>) {
   const { data, go } = ctx;
   const findings = alert.overlaps ?? [];
   const first = findings[0];
@@ -127,7 +127,7 @@ type AlertDetailsPayload = {
   breaker_open_on_edges?: string[];
 };
 
-export function AlertInspector(props: AlertProps) {
+export function AlertInspector(props: Readonly<AlertProps>) {
   const { alert, ctx } = props;
   const evidence = ctx.demo.evidence(alert.id);
   const hasEvidence = !!(evidence.items.length || evidence.answers.length || evidence.examples.length);
@@ -192,7 +192,7 @@ function AlertHistory({ alert, ctx, evidence }: Readonly<AlertProps & { evidence
   ) {
     const details = alert.details as { protected_at?: string; verified_at?: string } | null;
     const restored = details?.protected_at ?? details?.verified_at;
-    if (restored) events.splice(events.length - 1, 0, { at: restored, change: "repair_verified" });
+    if (restored) events.splice(-1, 0, { at: restored, change: "repair_verified" });
   }
   const { items, start, pager } = useListPage(events, "events", 6);
   const logs = ctx.go.link("diagnostics", edge?.online ? edge.id : "core", alertLogSearch(edge, alert));
@@ -230,8 +230,8 @@ function AlertHistory({ alert, ctx, evidence }: Readonly<AlertProps & { evidence
 }
 
 function RecordedEvidence({ alert, ctx, evidence }: AlertProps & { evidence: Evidence }) {
-  const [index, select] = useState(0);
-  const [checking, check] = useState(false);
+  const [index, setIndex] = useState(0);
+  const [checking, setChecking] = useState(false);
   const { items, answers, examples } = evidence;
   const record = items[index];
   const profile = ctx.data.profiles.find((p) => p.id === record?.profile);
@@ -254,7 +254,7 @@ function RecordedEvidence({ alert, ctx, evidence }: AlertProps & { evidence: Evi
           <>
             {items.length > 1 && (
               <Pagination count={items.length} total={items.length} start={index} pageSize={1}
-                setPage={(i) => { select(i); check(false); }} noun="copies" />
+                setPage={(i) => { setIndex(i); setChecking(false); }} noun="copies" />
             )}
             <div className="evidence-record">
               <div>
@@ -303,7 +303,7 @@ function RecordedEvidence({ alert, ctx, evidence }: AlertProps & { evidence: Evi
             <a className="action secondary" {...ctx.go.link("queries", record.id)}><Globe /> View query</a>
           </ActionHint>
         )}
-        {profile && <CheckLists checking={checking} toggle={() => check(!checking)} />}
+        {profile && <CheckLists checking={checking} toggle={() => setChecking(!checking)} />}
         <ActionHint hint="Download the alert and all retained evidence as a JSON file. Captured DNS replies are included as Base64.">
           <button type="button" className="action secondary" onClick={download}><Download /> Export evidence</button>
         </ActionHint>
@@ -371,7 +371,7 @@ function senderNames(data: Data, onCore?: boolean, edgeIds?: string[]) {
   return names.join(", ");
 }
 
-function LookupAlertSection({ kind, d, data }: { kind: string; d: AlertDetailsPayload; data: Data }) {
+function LookupAlertSection({ kind, d, data }: Readonly<{ kind: string; d: AlertDetailsPayload; data: Data }>) {
   const pausedSenders = senderNames(data, d.paused_on_core, d.paused_on_edges);
   const breakerSenders = senderNames(data, d.breaker_open_on_core, d.breaker_open_on_edges);
   const rows: FactRow[] = [
@@ -397,11 +397,11 @@ function AlertResolutionButton({
   open,
   resolvedByHand,
   onChange,
-}: {
+}: Readonly<{
   open: boolean;
   resolvedByHand: boolean;
   onChange: (action: "resolve" | "reopen") => void;
-}) {
+}>) {
   if (open) {
     return (
       <ActionHint hint="Mark this alert as resolved. It can return if the problem continues.">
@@ -461,12 +461,12 @@ function EdgeActivationFailedSection({
   open,
   edge,
   go,
-}: {
+}: Readonly<{
   details: unknown;
   open: boolean;
   edge?: Data["edges"][number];
   go: DetailProps["go"];
-}) {
+}>) {
   const { reason, rows } = activationFactRows(details);
   const summary = open
     ? "Check the gateway logs for the failed change."
@@ -484,11 +484,11 @@ function DnsRedirectActionSection({
   a,
   d,
   open,
-}: {
+}: Readonly<{
   a: Data["alerts"][number];
   d: AlertDetailsPayload;
   open: boolean;
-}) {
+}>) {
   const familyLabel = d.family === "ipv6" ? "IPv6" : "IPv4";
   const from = d.unprotected_from ?? d.detected_at;
   const until = d.protected_at ?? d.verified_at;
@@ -528,7 +528,7 @@ function DnsRedirectActionSection({
   );
 }
 
-function AlertStepsSection({ steps }: { steps?: string | string[] }) {
+function AlertStepsSection({ steps }: Readonly<{ steps?: string | string[] }>) {
   let list: string[];
   if (Array.isArray(steps)) {
     list = steps.filter((s) => s.trim().length > 0);
@@ -554,12 +554,12 @@ function AlertSpecificSections({
   d,
   ctx,
   edge,
-}: {
+}: Readonly<{
   a: Data["alerts"][number];
   d: AlertDetailsPayload;
   ctx: DetailProps;
   edge?: Data["edges"][number];
-}) {
+}>) {
   const { data, go } = ctx;
   const open = a.state === "open";
   switch (a.kind) {
@@ -619,11 +619,11 @@ function AlertCheckSection({
   a,
   open,
   rejected,
-}: {
+}: Readonly<{
   a: Data["alerts"][number];
   open: boolean;
   rejected?: NonNullable<Data["feeds"][number]["status"]["latest_run"]>;
-}) {
+}>) {
   const parseFacts: FactRow[] = rejected?.parse ? [
     { label: "Feed update", value: `#${rejected.id}` },
     { label: "Unreadable lines", value: fmt(rejected.parse.errors ?? 0) + " of " + fmt(rejected.parse.rule_lines ?? 0) },
@@ -653,10 +653,10 @@ function AlertCheckSection({
 function HeldUpdateSection({
   d,
   held,
-}: {
+}: Readonly<{
   d: AlertDetailsPayload;
   held?: NonNullable<Data["feeds"][number]["status"]["pending_update"]>;
-}) {
+}>) {
   const changes = d.changes ?? (held ? held.changes : []);
   return (
     <Section title={held ? "Review held update" : "Update at time of alert"} action={d.run && <small>Feed update #{d.run}</small>}>
@@ -691,13 +691,13 @@ function AlertCheckOrGuidance({
   held,
   rejected,
   saved,
-}: {
+}: Readonly<{
   a: Data["alerts"][number];
   d: AlertDetailsPayload;
   held?: NonNullable<Data["feeds"][number]["status"]["pending_update"]>;
   rejected?: NonNullable<Data["feeds"][number]["status"]["latest_run"]>;
   saved?: boolean;
-}) {
+}>) {
   const open = a.state === "open";
   if (a.checks) return <AlertCheckSection a={a} open={open} rejected={rejected} />;
   if (a.kind === "feed_held" && d.status === "held") return <HeldUpdateSection d={d} held={held} />;
@@ -756,7 +756,7 @@ function AlertRelatedSection({
   relatedFeeds,
   recorded,
   query,
-}: {
+}: Readonly<{
   a: Data["alerts"][number];
   ctx: DetailProps;
   edge?: Data["edges"][number];
@@ -770,7 +770,7 @@ function AlertRelatedSection({
   relatedFeeds: Data["feeds"];
   recorded?: Data["queries"][number];
   query?: string;
-}) {
+}>) {
   const { data, go } = ctx;
   if (a.overlaps) return <Overlap alert={a} ctx={ctx} />;
   const linkTitles = collectRelatedLinkTitles({ a, lookup, failedProvider, network, device, profile, recorded, relatedFeeds });
@@ -932,7 +932,7 @@ function resolveAlertContext(a: Data["alerts"][number], d: AlertDetailsPayload, 
   };
 }
 
-function AlertOverview({ alert: a, ctx }: AlertProps) {
+function AlertOverview({ alert: a, ctx }: Readonly<AlertProps>) {
   const { data, demo, changed, go } = ctx;
   const d = (a.details ?? {}) as AlertDetailsPayload;
   const crosscheck = a.kind === "crosscheck_paused";

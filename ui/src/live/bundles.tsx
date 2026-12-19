@@ -69,7 +69,9 @@ const PURPOSE_OPTIONS: { value: BundlePurpose; label: string }[] = [
   { value: "ids", label: BUNDLE_PURPOSE.ids?.label ?? "IDS" },
 ];
 
-const MEMBER_RULE_TYPES: readonly ("dns" | "ip" | "browser")[] = ["dns", "ip", "browser"];
+type MemberRuleType = "dns" | "ip" | "browser";
+
+const MEMBER_RULE_TYPES: readonly MemberRuleType[] = ["dns", "ip", "browser"];
 const BUILD_POLL_MS = 3000;
 
 interface BundleBuildAsk {
@@ -209,7 +211,7 @@ function compiledTotalSum(totals: CompiledTotals | undefined): number {
   );
 }
 
-const RULE_TYPE_LABELS: Record<"dns" | "ip" | "browser", string> = {
+const RULE_TYPE_LABELS: Record<MemberRuleType, string> = {
   dns: "DNS",
   ip: "IP",
   browser: "Browser",
@@ -222,7 +224,7 @@ function memberRuleTypesSummary(feed: FeedDef | undefined, member?: Pick<BundleF
   return `${feedFormatLabel(feed.format)} · ${active.join(", ") || "None"}`;
 }
 
-function CreateBundlePanel({ go }: { go: Go }) {
+function CreateBundlePanel({ go }: Readonly<{ go: Go }>) {
   const { notify } = useLiveSession();
   const saveBundle = useSaveEntity("bundles");
   const [name, setName] = useState("");
@@ -304,14 +306,14 @@ export function LiveBundlesPage({
   search,
   onSearchChange,
   go,
-}: {
+}: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
   selectRow: (id: string) => void;
   search: string;
   onSearchChange: (next: string) => void;
   go: Go;
-}) {
+}>) {
   const bundlesQuery = useEntities("bundles");
   const statusesQuery = useBundleStatuses();
   const [purposeFilter, setPurposeFilter] = useState("");
@@ -448,11 +450,11 @@ function BundleCheckName({
   bundleId,
   head,
   feeds,
-}: {
+}: Readonly<{
   bundleId: string;
   head: string | null | undefined;
   feeds: readonly FeedDef[];
-}) {
+}>) {
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -548,7 +550,7 @@ function explainMatchSummary(
   return `No rule in this bundle matches ${escapeControl(checkedName)}.`;
 }
 
-function CompiledTotalsSection({ totals }: { totals: CompiledTotals }) {
+function CompiledTotalsSection({ totals }: Readonly<{ totals: CompiledTotals }>) {
   const rows: FactRow[] = [
     {
       label: "DNS keys",
@@ -568,7 +570,7 @@ function CompiledTotalsSection({ totals }: { totals: CompiledTotals }) {
   );
 }
 
-function BundleVersionsPanel({ bundleId }: { bundleId: string }) {
+function BundleVersionsPanel({ bundleId }: Readonly<{ bundleId: string }>) {
   const versionsQuery = useBundleVersions(bundleId);
   if (versionsQuery.isPending) return <p>Loading build history…</p>;
   if (versionsQuery.error) {
@@ -623,11 +625,11 @@ function BundleSettingsPanel({
   bundle,
   feeds,
   go,
-}: {
+}: Readonly<{
   bundle: BundleDef & { id: string };
   feeds: readonly FeedDef[];
   go: Go;
-}) {
+}>) {
   const { notify } = useLiveSession();
   const saveBundle = useSaveEntity("bundles");
   const deleteBundle = useDeleteEntity("bundles");
@@ -668,13 +670,13 @@ function BundleSettingsPanel({
     });
   }
 
-  function toggleMemberRuleType(feedId: string, rt: "dns" | "ip" | "browser") {
+  function toggleMemberRuleType(feedId: string, rt: MemberRuleType) {
     patchDraft((prev) => {
       const cur = prev.feeds ?? prev.base.feeds ?? [];
       const next = cur.map((m) => {
         if (m.feed !== feedId) return m;
-        const active = new Set<"dns" | "ip" | "browser">(
-          m.rule_types && m.rule_types.length > 0 ? (m.rule_types as ("dns" | "ip" | "browser")[]) : MEMBER_RULE_TYPES,
+        const active = new Set<MemberRuleType>(
+          m.rule_types && m.rule_types.length > 0 ? (m.rule_types as MemberRuleType[]) : MEMBER_RULE_TYPES,
         );
         if (active.has(rt)) active.delete(rt);
         else active.add(rt);
@@ -893,7 +895,7 @@ function BundleOverviewTab({
   bundles,
   profiles,
   go,
-}: {
+}: Readonly<{
   bundle: BundleDef & { id: string };
   detail: BundleDetail | undefined;
   detailError: unknown;
@@ -903,7 +905,7 @@ function BundleOverviewTab({
   bundles: readonly BundleDef[];
   profiles: readonly ProfileDef[];
   go: Go;
-}) {
+}>) {
   const isReference = bundle.purpose === "reference";
   const refFindingsQuery = useSafetyFindingsByReference(isReference);
 
@@ -1081,11 +1083,11 @@ function BundleCoverageTab({
   bundleId,
   detail,
   go,
-}: {
+}: Readonly<{
   bundleId: string;
   detail: BundleDetail | undefined;
   go: Go;
-}) {
+}>) {
   const state = detail?.suricata_rules_state;
   if (detail?.suricata_rules_file && (state?.status === "ready" || state?.written_at)) {
     return <LiveSuricataCoverage bundleId={bundleId} go={go} />;
@@ -1111,13 +1113,13 @@ export function LiveBundleInspector({
   setTab,
   go,
   dismiss,
-}: {
+}: Readonly<{
   bundleId: string;
   tab: string;
   setTab: SelectTab;
   go: Go;
   dismiss: () => void;
-}) {
+}>) {
   const bundlesQuery = useEntities("bundles");
   const feedsQuery = useEntities("feeds");
   const profilesQuery = useEntities("profiles");

@@ -193,7 +193,7 @@ function RecordCellEditor({
   onChangeText,
   onInsertAbove,
   onToggleComment,
-}: {
+}: Readonly<{
   text: string;
   comment?: boolean;
   misp: boolean;
@@ -202,7 +202,7 @@ function RecordCellEditor({
   onChangeText: (next: string) => void;
   onInsertAbove: () => void;
   onToggleComment: (next: boolean) => void;
-}) {
+}>) {
   const inputRef = useRef<HTMLInputElement>(null);
   useEffect(() => {
     inputRef.current?.focus();
@@ -250,7 +250,7 @@ function RecordRow({
   onEdit,
   onUpdate,
   onInsertAbove,
-}: {
+}: Readonly<{
   i: number;
   type: string;
   text: string;
@@ -271,7 +271,7 @@ function RecordRow({
   onEdit: (next?: number) => void;
   onUpdate: (patch: Partial<SourceRow>) => void;
   onInsertAbove: () => void;
-}) {
+}>) {
   const display = escapeControl(text);
   const firstSeen = rule && ctx.demo.firstSeen(rule);
   const domain = rule?.name.replace(/\.$/, "");
@@ -358,7 +358,7 @@ function RecordToolbar({
   onRemoveSelected,
   onClearSelected,
   onInsertTop,
-}: {
+}: Readonly<{
   query: string;
   onQueryChange: (next: string) => void;
   options: string[];
@@ -369,7 +369,7 @@ function RecordToolbar({
   onRemoveSelected: () => void;
   onClearSelected: () => void;
   onInsertTop: () => void;
-}) {
+}>) {
   return (
     <div className="record-tools">
       <ListSearch
@@ -408,7 +408,7 @@ function RecordToolbar({
   );
 }
 
-export function FeedRecords({ feed, ctx, children }: { feed: Feed; ctx: DetailProps; children: ReactNode }) {
+export function FeedRecords({ feed, ctx, children }: Readonly<{ feed: Feed; ctx: DetailProps; children: ReactNode }>) {
   const blockingReach = feed.enabled !== false && feed.modes?.dns?.mode !== "drop"
     ? ruleReach("block", feed.id, ctx.data.dnsBundles, ctx.data.profiles) : undefined;
   const blocking = !!blockingReach?.profiles.length;
@@ -419,10 +419,10 @@ export function FeedRecords({ feed, ctx, children }: { feed: Feed; ctx: DetailPr
     ctx.data.rules.filter((r) => r.feed === feed.id).map((r) => ({ text: r.text })), [file, ctx.data.rules, feed.id]);
   const rules = useMemo(() => new Map(ctx.data.rules.filter((r) => r.feed === feed.id).map((r) => [r.text, r])), [ctx.data.rules, feed.id]);
   const [draft, setDraft] = useState<{ base: SourceRow[]; lines: SourceRow[] }>();
-  const [editing, edit] = useState<number>();
-  const [selected, select] = useState<number[]>([]);
-  const [query, search] = useState("");
-  const [types, filter] = useState<string[]>([]);
+  const [editing, setEditing] = useState<number>();
+  const [selected, setSelected] = useState<number[]>([]);
+  const [query, setQuery] = useState("");
+  const [types, setTypes] = useState<string[]>([]);
   const [offset, setOffset] = useState(0);
   const top = useRef<HTMLDivElement>(null);
   const lines = draft?.lines ?? saved;
@@ -433,20 +433,20 @@ export function FeedRecords({ feed, ctx, children }: { feed: Feed; ctx: DetailPr
   const options = recordTypeOptions(feed, lines, hasComments);
   function changePage(next: number) {
     setOffset(next);
-    edit(undefined);
+    setEditing(undefined);
     top.current?.closest(".tab-body")?.scrollTo(0, 0);
   }
   function changeTypes(next: string[]) {
-    filter(next);
+    setTypes(next);
     changePage(0);
   }
   function change(next: SourceRow[]) {
     setDraft({ base: draft?.base ?? saved, lines: next });
   }
   function insert(i: number) {
-    search("");
-    filter([]);
-    select([]);
+    setQuery("");
+    setTypes([]);
+    setSelected([]);
     changePage(Math.floor(i / limit) * limit);
     const next = lines.slice();
     const existing = next[i];
@@ -454,22 +454,22 @@ export function FeedRecords({ feed, ctx, children }: { feed: Feed; ctx: DetailPr
     if (existing && prefix) next[i] = { ...existing, prefix: "" };
     next.splice(i, 0, { text: "", prefix });
     change(next);
-    edit(i);
+    setEditing(i);
   }
   function remove(indices: number[]) {
     change(lines.filter((_, i) => !indices.includes(i)));
-    select([]);
-    edit(undefined);
+    setSelected([]);
+    setEditing(undefined);
   }
   function cancel() {
     setDraft(undefined);
-    edit(undefined);
-    select([]);
+    setEditing(undefined);
+    setSelected([]);
   }
   function apply() {
     if (!draft || !editable) return;
     if (draft.base.length !== saved.length || draft.base.some((line, i) => saved[i]?.text !== line.text || saved[i].comment !== line.comment))
-      throw Error("This list changed. Cancel and review the latest records first.");
+      throw new Error("This list changed. Cancel and review the latest records first.");
     const active = (list: SourceRow[]) => list.filter((row) => !row.comment)
       .map((row) => misp ? row.text : ruleValue(row.text.trim(), feed.format));
     const values = active(lines);
@@ -484,7 +484,7 @@ export function FeedRecords({ feed, ctx, children }: { feed: Feed; ctx: DetailPr
       return remaining === 0;
     });
     if (parsed.length !== new Set(values).size || duplicate)
-      throw Error("Use one unique rule per row. Remove empty or duplicate rows.");
+      throw new Error("Use one unique rule per row. Remove empty or duplicate rows.");
     ctx.demo.importRules(feed.id, parsed, true, file ? input : undefined);
     cancel();
     ctx.changed("Records updated");
@@ -496,7 +496,7 @@ export function FeedRecords({ feed, ctx, children }: { feed: Feed; ctx: DetailPr
       <RecordToolbar
         query={query}
         onQueryChange={(next) => {
-          search(next);
+          setQuery(next);
           changePage(0);
         }}
         options={options}
@@ -505,7 +505,7 @@ export function FeedRecords({ feed, ctx, children }: { feed: Feed; ctx: DetailPr
         editable={editable}
         selectedCount={selected.length}
         onRemoveSelected={() => remove(selected)}
-        onClearSelected={() => select([])}
+        onClearSelected={() => setSelected([])}
         onInsertTop={() => insert(0)}
       />
       {types.length > 0 && (
@@ -551,7 +551,7 @@ export function FeedRecords({ feed, ctx, children }: { feed: Feed; ctx: DetailPr
             <tr>
               {editable && (
                 <th>
-                  <SelectPage items={rows.map((r) => r.i)} selected={selected} onChange={select} />
+                  <SelectPage items={rows.map((r) => r.i)} selected={selected} onChange={setSelected} />
                 </th>
               )}
               <th>{recordHeading(feed, misp)}</th>
@@ -580,8 +580,8 @@ export function FeedRecords({ feed, ctx, children }: { feed: Feed; ctx: DetailPr
                   blockingReach={blockingReach}
                   active={editing === i}
                   selected={selected.includes(i)}
-                  onToggleSelect={() => select(selected.includes(i) ? selected.filter((n) => n !== i) : [...selected, i])}
-                  onEdit={edit}
+                  onToggleSelect={() => setSelected(selected.includes(i) ? selected.filter((n) => n !== i) : [...selected, i])}
+                  onEdit={setEditing}
                   onUpdate={(patch) => change(lines.with(i, { ...required(line, "record"), ...patch }))}
                   onInsertAbove={() => insert(i)}
                 />
@@ -594,10 +594,10 @@ export function FeedRecords({ feed, ctx, children }: { feed: Feed; ctx: DetailPr
   );
 }
 
-function RecordInfo({ text, source, type, firstSeen, effect, action, retained }: {
+function RecordInfo({ text, source, type, firstSeen, effect, action, retained }: Readonly<{
   effect: string; action: ReactNode; retained?: string;
   text: string; source: string; type: string; firstSeen?: string;
-}) {
+}>) {
   return (
     <div className="record-line">
       <span className="rule-text">{text || "Empty rule"}</span>

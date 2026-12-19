@@ -3,7 +3,7 @@
 // trial results and the trial metric counted from the seeded queries, and one lookup provider.
 // A trial counts from when it starts and never looks back, as in core.
 import type { ConfigChange, LogRecord, ProfileDef } from "../src/api/types";
-import { LISTED, hex, iso, type DemoState } from "./seed";
+import { LISTED, hex, iso, type DemoRequest, type DemoState } from "./seed";
 import { intents } from "./intents";
 import { deviceIdOf } from "./unifi";
 import { profileIntentView } from "../src/test/local-core";
@@ -70,11 +70,11 @@ export function trialStarted(s: DemoState, profile: string, bundle: string) {
 function ruleOf(s: DemoState, bundle: string, name: string): { feed: string; rule: string; line: number } | null {
   const def = s.bundles.find((b) => b.def.id === bundle)?.def;
   if (!def) return null;
-  const feeds = (def.feeds ?? []).map((f) => f.feed);
+  const feeds = new Set((def.feeds ?? []).map((f) => f.feed));
   const listed = LISTED[name];
-  if (listed && feeds.includes(listed.feed)) return listed;
+  if (listed && feeds.has(listed.feed)) return listed;
   const social = SOCIAL[name];
-  return social && feeds.includes(social.feed) ? social : null;
+  return social && feeds.has(social.feed) ? social : null;
 }
 
 /**
@@ -211,7 +211,8 @@ function followTrials(p: Protect, profile: string, before: string[], after: stri
  * Answers what the Protect pages need, or null for anything else. `publish` is what a saved
  * configuration change does next: core names a new configuration for every edge.
  */
-export function protect(s: DemoState, method: string, path: string, seg: string[], q: URLSearchParams, body: unknown, now: number, publish: () => void): Answer | null {
+export function protect(s: DemoState, req: DemoRequest): Answer | null {
+  const { method, path, seg, q, body, now, publish } = req;
   const p = protectOf(s);
   if (method === "GET") {
     if (path === "/trial-results" || (path === "/metrics" && q.get("series") === "trial_would_block")) {

@@ -1115,12 +1115,12 @@ function CollectionEmptyState({
   hasRows,
   zoomed,
   onClear,
-}: {
+}: Readonly<{
   page: List;
   hasRows: boolean;
   zoomed: boolean;
   onClear: () => void;
-}) {
+}>) {
   return (
     <div className="empty">
       <Search />
@@ -1148,7 +1148,7 @@ function CollectionCellContent({
   inlineFeedStatus,
   inlineType,
   inlineGuard,
-}: {
+}: Readonly<{
   i: number;
   r: Row;
   value: Cell;
@@ -1156,7 +1156,7 @@ function CollectionCellContent({
   inlineFeedStatus: boolean;
   inlineType: boolean;
   inlineGuard: boolean;
-}) {
+}>) {
   if (i === 0) {
     return (
       <a {...rowLink(r.id)}>
@@ -1263,7 +1263,7 @@ export function Collection({
   );
   const ids = useMemo(() => filtered.map((r) => r.id), [filtered]);
   const current = ids.indexOf(id || "");
-  const [width, measure] = useState(940);
+  const [width, setWidth] = useState(940);
   const start = computePageStart(current, listPage, effectiveManualPage, ids.length);
   useEffect(() => {
     order(ids);
@@ -1285,7 +1285,7 @@ export function Collection({
   const { visible, min } = computeVisibleColumns(headers, hide, width);
   useEffect(() => {
     const observer = new ResizeObserver(([e]) => {
-      if (e) measure(e.contentRect.width);
+      if (e) setWidth(e.contentRect.width);
     });
     if (frame.current) observer.observe(frame.current);
     return () => observer.disconnect();

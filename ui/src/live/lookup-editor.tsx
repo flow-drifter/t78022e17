@@ -268,7 +268,7 @@ export function buildLookupPayload(id: string, draft: LookupIntentDraft): Lookup
 
 function csvFromUnknown(v: unknown): string {
   if (!Array.isArray(v)) return "";
-  return v.map((x) => String(x)).join(", ");
+  return v.map(String).join(", ");
 }
 
 function parseCsv(raw: string): string[] {
@@ -688,7 +688,7 @@ function HttpConfigEditor({
   onResetStored,
   onHeadersChange,
   onTrustStoreChange,
-}: {
+}: Readonly<{
   draft: LookupIntentDraft;
   effective: Record<string, unknown>;
   groups: UpstreamGroupDef[];
@@ -701,7 +701,7 @@ function HttpConfigEditor({
   onResetStored: (path: readonly string[]) => void;
   onHeadersChange: (headers: HeaderDraft[]) => void;
   onTrustStoreChange: (trustStore: string | null) => void;
-}) {
+}>) {
   const method = asString(readEffectiveValue(draft.stored, effective, ["config", "method"])) || "GET";
   const url = asString(readEffectiveValue(draft.stored, effective, ["config", "url"]));
   const rawHeaders = asRecord(readEffectiveValue(draft.stored, effective, ["config", "headers"]));
@@ -909,12 +909,12 @@ function ScopeBundlePicker({
   selected,
   bundles,
   onChange,
-}: {
+}: Readonly<{
   title: string;
   selected: string[];
   bundles: BundleDef[];
   onChange: (next: string[]) => void;
-}) {
+}>) {
   const available = bundles.filter((b) => b.id && !selected.includes(b.id));
 
   return (
@@ -974,7 +974,7 @@ function DnsLookupSection({
   onResetStored,
   onRulesChange,
   onPresetChange,
-}: {
+}: Readonly<{
   draft: LookupIntentDraft;
   effective: Record<string, unknown>;
   dnsPresets: LookupModuleInfo["presets"];
@@ -986,7 +986,7 @@ function DnsLookupSection({
   onResetStored: (path: readonly string[]) => void;
   onRulesChange: (rules: DnsRuleDraft[]) => void;
   onPresetChange: (next: LookupPresetRef | null, debounce?: boolean) => void;
-}) {
+}>) {
   const [nestedReq, setNestedReq] = useState<Dependency | null>(null);
   const dnsGroups = useMemo(
     () => classifyLiveDnsGroups({ groups, upstreams, proxies }),

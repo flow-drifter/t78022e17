@@ -133,7 +133,7 @@ function strategyLabel(strategy: string | undefined): string {
   return "Fastest";
 }
 
-function UpstreamPathCard({ path }: { path: UpstreamPathHealth }) {
+function UpstreamPathCard({ path }: Readonly<{ path: UpstreamPathHealth }>) {
   const rows: FactRow[] = [
     {
       label: "Status",
@@ -144,12 +144,14 @@ function UpstreamPathCard({ path }: { path: UpstreamPathHealth }) {
     rows.push({ label: "Skipped reason", value: escapeControl(path.skipped_reason) });
   }
   if (path.queries_24h > 0 || path.state === "healthy" || path.state === "errors") {
-    rows.push({ label: "Queries (24h)", value: fmt(path.queries_24h) });
-    rows.push({ label: "Errors (24h)", value: fmt(path.errors_24h) });
-    rows.push({
-      label: "Median response",
-      value: path.median_ms != null ? `${path.median_ms.toFixed(1)} ms` : "—",
-    });
+    rows.push(
+      { label: "Queries (24h)", value: fmt(path.queries_24h) },
+      { label: "Errors (24h)", value: fmt(path.errors_24h) },
+      {
+        label: "Median response",
+        value: path.median_ms != null ? `${path.median_ms.toFixed(1)} ms` : "—",
+      },
+    );
   }
   return (
     <div className="live-subcard">
@@ -163,11 +165,11 @@ function UpstreamHealthSection({
   upstreamId,
   upstream,
   edges,
-}: {
+}: Readonly<{
   upstreamId: string;
   upstream: UpstreamDef;
   edges: EdgeView[];
-}) {
+}>) {
   const [sender, setSender] = useState("core");
   const effectiveSender = sender === "core" || edges.some((e) => e.id === sender) ? sender : "core";
   const healthQuery = useUpstreamHealth(upstreamId, effectiveSender);
@@ -196,7 +198,7 @@ function UpstreamHealthSection({
           <p>{errorMessage(healthQuery.error)}</p>
         </Note>
       )}
-      {health && health.paths.map((p) => <UpstreamPathCard key={`${p.group ?? "direct"}:${p.proxy ?? ""}`} path={p} />)}
+      {health?.paths.map((p) => <UpstreamPathCard key={`${p.group ?? "direct"}:${p.proxy ?? ""}`} path={p} />)}
     </Section>
   );
 }
@@ -297,11 +299,11 @@ function PresetParamControls({
   preset,
   presets,
   onChange,
-}: {
+}: Readonly<{
   preset: PresetRef | null;
   presets: UpstreamPresetInfo[];
   onChange: (next: PresetRef | null) => void;
-}) {
+}>) {
   const paramIdPrefix = useId();
   const presetOptions = [
     { value: "", label: "Custom (no preset)" },
@@ -651,13 +653,13 @@ function UpstreamSettingsForm({
   presets,
   upstreams,
   trustStores,
-}: {
+}: Readonly<{
   upstream: UpstreamDef;
   resolved: ResolvedView;
   presets: UpstreamPresetInfo[];
   upstreams: UpstreamDef[];
   trustStores: TrustStoreDef[];
-}) {
+}>) {
   const { notify } = useLiveSession();
   const saveUpstream = useSaveEntity("upstreams");
   const previewTask = useLatestAsync();
@@ -807,14 +809,14 @@ function NewUpstreamDialog({
   upstreams,
   trustStores,
   onCreated,
-}: {
+}: Readonly<{
   open: boolean;
   onOpenChange: (open: boolean) => void;
   presets: UpstreamPresetInfo[];
   upstreams: UpstreamDef[];
   trustStores: TrustStoreDef[];
   onCreated: (id: string) => void;
-}) {
+}>) {
   const { notify } = useLiveSession();
   const saveUpstream = useSaveEntity("upstreams");
   const previewTask = useLatestAsync();
@@ -1106,13 +1108,13 @@ export function LiveUpstreamInspector({
   setTab,
   go,
   dismiss,
-}: {
+}: Readonly<{
   upstreamId: string;
   tab: string;
   setTab: SelectTab;
   go: Go;
   dismiss: () => void;
-}) {
+}>) {
   const { notify } = useLiveSession();
   const upstreamsQuery = useEntities("upstreams");
   const groupsQuery = useEntities("upstream-groups");
@@ -1301,12 +1303,12 @@ function GroupMemberHealthRow({
   index,
   failover,
   go,
-}: {
+}: Readonly<{
   member: GroupMemberHealth;
   index: number;
   failover: boolean;
   go: Go;
-}) {
+}>) {
   const prefix = failover ? `${index + 1}. ` : "";
   const detailParts: string[] = [healthLabel(member.state, member.errors_24h)];
   if (member.median_ms != null) detailParts.push(`${member.median_ms.toFixed(1)} ms`);
@@ -1327,11 +1329,11 @@ function GroupHealthSection({
   groupId,
   edges,
   go,
-}: {
+}: Readonly<{
   groupId: string;
   edges: EdgeView[];
   go: Go;
-}) {
+}>) {
   const [sender, setSender] = useState("core");
   const effectiveSender = sender === "core" || edges.some((e) => e.id === sender) ? sender : "core";
   const healthQuery = useUpstreamGroupHealth(groupId, effectiveSender);
@@ -1375,12 +1377,14 @@ function GroupHealthSection({
   );
 }
 
+type GroupStrategy = "fastest" | "failover" | "round_robin";
+
 interface GroupDraftState {
   name: string;
   preset: PresetRef | null;
   exclude: string[];
   upstreams: string[];
-  strategy?: "fastest" | "failover" | "round_robin";
+  strategy?: GroupStrategy;
   optimistic?: boolean;
   proxy?: string | null;
 }
@@ -1419,7 +1423,7 @@ function GroupEditorFields({
   coreRequired = false,
   onChange,
   onPresetChange,
-}: {
+}: Readonly<{
   draft: GroupDraftState;
   effective: Record<string, unknown>;
   presetMembers: PresetMemberSummary[];
@@ -1432,7 +1436,7 @@ function GroupEditorFields({
   coreRequired?: boolean;
   onChange: (patch: Partial<GroupDraftState>) => void;
   onPresetChange: (next: PresetRef | null) => void;
-}) {
+}>) {
   const [nestedReq, setNestedReq] = useState<Dependency | null>(null);
   const activePresetMembers = presetMembers.filter((m) => !draft.exclude.includes(m.slot));
   const activePresetIds = activePresetMembers.map((m) => m.id);
@@ -1463,7 +1467,7 @@ function GroupEditorFields({
   }
   const availableToAdd = standaloneUpstreams.filter((u) => u.id && !draft.upstreams.includes(u.id));
   const effStrategyRaw = draft.strategy ?? asString(effective.strategy);
-  const effStrategy: "fastest" | "failover" | "round_robin" =
+  const effStrategy: GroupStrategy =
     effStrategyRaw === "failover" || effStrategyRaw === "round_robin" ? effStrategyRaw : "fastest";
   const effOptimistic = draft.optimistic ?? (effective.optimistic !== false);
   const sourceLabel = draft.preset ? "Preset" : "Picket default";
@@ -1577,7 +1581,7 @@ function GroupEditorFields({
             { value: "failover", label: "Failover (in order)" },
             { value: "round_robin", label: "Round-robin" },
           ]}
-          onChange={(v) => onChange({ strategy: v as "fastest" | "failover" | "round_robin" })}
+          onChange={(v) => onChange({ strategy: v as GroupStrategy })}
         />
       </InheritedField>
 
@@ -1645,7 +1649,7 @@ function GroupSettingsForm({
   proxies,
   encryptedRequired = false,
   coreRequired = false,
-}: {
+}: Readonly<{
   group: UpstreamGroupDef;
   resolved: ResolvedView;
   presets: UpstreamPresetInfo[];
@@ -1653,7 +1657,7 @@ function GroupSettingsForm({
   proxies: ProxyDef[];
   encryptedRequired?: boolean;
   coreRequired?: boolean;
-}) {
+}>) {
   const { notify } = useLiveSession();
   const saveGroup = useSaveEntity("upstream-groups");
   const previewTask = useLatestAsync();
@@ -2208,13 +2212,13 @@ export function LiveUpstreamGroupInspector({
   setTab,
   go,
   dismiss,
-}: {
+}: Readonly<{
   groupId: string;
   tab: string;
   setTab: SelectTab;
   go: Go;
   dismiss: () => void;
-}) {
+}>) {
   const { notify } = useLiveSession();
   const groupsQuery = useEntities("upstream-groups");
   const upstreamsQuery = useEntities("upstreams");

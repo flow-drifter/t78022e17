@@ -56,7 +56,7 @@ export function writeQueryWindow(params: URLSearchParams, period: TimeSpan, zoom
 
 type Props = { range: TimeSpan; apply: (range: TimeSpan) => void };
 
-function CustomRange({ range, apply }: Props) {
+function CustomRange({ range, apply }: Readonly<Props>) {
   const [start, setStart] = useState(() => createEndpointDraft(range.from));
   const [end, setEnd] = useState(() => createEndpointDraft(range.to));
   const resolvedStart = resolveEndpointDraft(start);
@@ -104,7 +104,7 @@ function CustomRange({ range, apply }: Props) {
   );
 }
 
-export function TimePicker({ range, apply }: Props) {
+export function TimePicker({ range, apply }: Readonly<Props>) {
   const [open, setOpen] = useState(false);
   const [editing, setEditing] = useState(false);
   const time = tickTime(range);

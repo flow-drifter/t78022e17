@@ -100,7 +100,7 @@ function runCountsLine(row: RunRow): string {
   return parts.join(" · ");
 }
 
-function SampleList({ title, samples }: { title: string; samples: readonly ErrorSample[] }) {
+function SampleList({ title, samples }: Readonly<{ title: string; samples: readonly ErrorSample[] }>) {
   if (samples.length === 0) return null;
   return (
     <div className="run-detail-block">
@@ -119,7 +119,7 @@ function SampleList({ title, samples }: { title: string; samples: readonly Error
   );
 }
 
-function PolicyDropList({ drops }: { drops: readonly PolicyDrop[] }) {
+function PolicyDropList({ drops }: Readonly<{ drops: readonly PolicyDrop[] }>) {
   if (drops.length === 0) return null;
   return (
     <div className="run-detail-block">
@@ -207,7 +207,7 @@ function ParseDetailsBlock({ parse }: Readonly<{ parse: ParseSummary }>) {
   );
 }
 
-function TypeChangeSummaryList({ changes }: { changes: readonly TypeChange[] }) {
+function TypeChangeSummaryList({ changes }: Readonly<{ changes: readonly TypeChange[] }>) {
   if (changes.length === 0) return null;
   return (
     <ul className="sample-list">
@@ -231,12 +231,12 @@ export function FeedPendingUpdateBanner({
   relatedAlertId,
   go,
   onInspectRun,
-}: {
+}: Readonly<{
   pending: NonNullable<FeedStatus["pending_update"]>;
   relatedAlertId: number | undefined;
   go: Go;
   onInspectRun?: (runId: number) => void;
-}) {
+}>) {
   const gateInfo = pending.gate ? UPDATE_GATE[pending.gate] : undefined;
   const when = pending.since ?? pending.downloaded_at;
   const errorSamples = pending.parse?.error_samples ?? [];
@@ -304,7 +304,7 @@ export function FeedPendingUpdateBanner({
   );
 }
 
-export function DailySummariesSection({ feedId }: { feedId: string }) {
+export function DailySummariesSection({ feedId }: Readonly<{ feedId: string }>) {
   const [days, setDays] = useState(30);
   const from = useMemo(() => isoDayDaysAgo(days), [days]);
   const summariesQuery = useFeedSummaries(feedId, { from });
@@ -497,11 +497,11 @@ export function FeedHistoryTab({
   feedId,
   selectedRunId,
   onSelectRun,
-}: {
+}: Readonly<{
   feedId: string;
   selectedRunId: number | null;
   onSelectRun: (runId: number | null) => void;
-}) {
+}>) {
   const [cursorStack, setCursorStack] = useState<string[]>([]);
   const cursor = cursorStack.at(-1);
   const runsQuery = useFeedRuns(feedId, {

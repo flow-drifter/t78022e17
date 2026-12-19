@@ -110,7 +110,7 @@ function degradedMessage(status: LookupProviderStatus): { severity: "critical" |
   }
 }
 
-function LookupAlertBanner({ status, go }: { status: LookupProviderStatus; go: Go }) {
+function LookupAlertBanner({ status, go }: Readonly<{ status: LookupProviderStatus; go: Go }>) {
   const alerts = status.open_alerts;
   const primaryId = alerts[0]?.id ?? status.open_alert_id;
   if (status.state === "active" && alerts.length === 0) return null;
@@ -156,13 +156,13 @@ function LookupInstancesSection({
   edges,
   onEdgeFlush,
   edgeFlushPending,
-}: {
+}: Readonly<{
   providerId: string;
   instances: LookupInstance[];
   edges: EdgeView[];
   onEdgeFlush: (edgeId: string) => void;
   edgeFlushPending: boolean;
-}) {
+}>) {
   return (
     <Section title="Sender activity">
       {instances.length === 0 ? (
@@ -311,13 +311,13 @@ function CacheFlushSection({
   flushError,
   flushing,
   onFlush,
-}: {
+}: Readonly<{
   status: LookupProviderStatus;
   flushReceipt: LookupFlushed | null;
   flushError: string;
   flushing: boolean;
   onFlush: () => void;
-}) {
+}>) {
   const flushTone = status.flush_state === "confirmed" ? "green" : "amber";
   const flushLabel = status.flush_state === "confirmed" ? "Confirmed" : "Pending confirmation";
   const receiptIndex = flushReceipt
@@ -639,7 +639,7 @@ function LookupSettingsForm({
   bundles,
   secrets,
   trustStores,
-}: {
+}: Readonly<{
   provider: LookupProviderDef;
   resolved: ResolvedView;
   modules: LookupModuleInfo[];
@@ -649,7 +649,7 @@ function LookupSettingsForm({
   bundles: BundleDef[];
   secrets: SecretView[];
   trustStores: TrustStoreDef[];
-}) {
+}>) {
   const { notify } = useLiveSession();
   const saveProvider = useSaveEntity("lookup-providers");
   const preview = useDebouncedLookupPreview();
@@ -773,7 +773,7 @@ function NewLookupProviderDialog({
   secrets,
   trustStores,
   onCreated,
-}: {
+}: Readonly<{
   open: boolean;
   onOpenChange: (open: boolean) => void;
   modules: LookupModuleInfo[];
@@ -784,7 +784,7 @@ function NewLookupProviderDialog({
   secrets: SecretView[];
   trustStores: TrustStoreDef[];
   onCreated: (id: string) => void;
-}) {
+}>) {
   const { notify } = useLiveSession();
   const saveProvider = useSaveEntity("lookup-providers");
   const preview = useDebouncedLookupPreview();
@@ -1078,13 +1078,13 @@ export function LiveLookupInspector({
   setTab,
   go,
   dismiss,
-}: {
+}: Readonly<{
   providerId: string;
   tab: string;
   setTab: SelectTab;
   go: Go;
   dismiss: () => void;
-}) {
+}>) {
   const { notify } = useLiveSession();
   const providersQuery = useEntities("lookup-providers");
   const statusQuery = useLookupProviderStatus(providerId);

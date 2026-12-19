@@ -71,7 +71,7 @@ export function SettingInput(props: ComponentProps<"input"> & { "aria-label": st
   );
 }
 
-export function SettingLabel({ label, help, htmlFor }: { label: string; help?: string; htmlFor?: string }) {
+export function SettingLabel({ label, help, htmlFor }: Readonly<{ label: string; help?: string; htmlFor?: string }>) {
   const { text } = settingCaption(label);
   const caption = htmlFor ? <label htmlFor={htmlFor}>{text}</label> : text;
   if (!help) return caption;
@@ -112,7 +112,7 @@ export function InheritedField({
   reset,
   children,
   inline = false,
-}: {
+}: Readonly<{
   label: string;
   headingIcon?: LucideIcon;
   resetLabel?: string;
@@ -123,7 +123,7 @@ export function InheritedField({
   reset?: () => void;
   children: ReactNode;
   inline?: boolean;
-}) {
+}>) {
   const status = reset ? "Overridden" : source;
   const caption = <SettingLabel label={label} help={help} />;
   const { unit } = settingCaption(label);
@@ -193,7 +193,7 @@ export function Choice({
   inherited,
   edited,
   disabled = false,
-}: {
+}: Readonly<{
   value: string;
   options: readonly ChoiceOption[];
   label: string;
@@ -204,7 +204,7 @@ export function Choice({
   inherited?: ReactNode;
   edited?: boolean;
   disabled?: boolean;
-}) {
+}>) {
   const trigger = useRef<HTMLButtonElement>(null);
   const clearError = useContext(ClearErrorContext);
   const selected = options.find((opt) => opt.value === value)?.label;
@@ -293,14 +293,14 @@ export function Toggle({
   help,
   inline,
   edited,
-}: {
+}: Readonly<{
   value: boolean;
   onChange: (v: boolean) => void;
   label: string;
   help?: string;
   inline?: boolean;
   edited?: boolean;
-}) {
+}>) {
   const id = useId();
   const clearError = useContext(ClearErrorContext);
   const control = (
@@ -355,11 +355,11 @@ export function Panels({
   items,
   tab,
   setTab,
-}: {
+}: Readonly<{
   items: readonly PanelItem[];
   tab: string;
   setTab: SelectTab;
-}) {
+}>) {
   return (
     <Tabs.Root
       className="detail-tabs"
@@ -398,7 +398,7 @@ export function Panels({
   );
 }
 
-export function State({ tone = "gray", attention, children }: { tone?: string; attention?: boolean; children: ReactNode }) {
+export function State({ tone = "gray", attention, children }: Readonly<{ tone?: string; attention?: boolean; children: ReactNode }>) {
   return (
     <span className={"state " + tone}>
       {attention && <AlertIcon severity={tone === "red" ? "critical" : "warning"} size={16} />}
@@ -574,13 +574,13 @@ export function SettingsGroup({
   icon: Icon,
   open,
   children,
-}: {
+}: Readonly<{
   title: string;
   icon: LucideIcon;
   summary?: ReactNode;
   open?: boolean;
   children: ReactNode;
-}) {
+}>) {
   return (
     <details className="section edge-group settings-group" open={open}>
       <summary>
@@ -599,12 +599,12 @@ export function Section({
   icon: Icon,
   action,
   children,
-}: {
+}: Readonly<{
   title: ReactNode;
   icon?: LucideIcon;
   action?: ReactNode;
   children: ReactNode;
-}) {
+}>) {
   return (
     <section className="section">
       <div className="section-title">
@@ -648,12 +648,12 @@ export function Note({
   severity,
   title,
   action,
-}: {
+}: Readonly<{
   children: ReactNode;
   severity?: "warning" | "critical";
   title?: ReactNode;
   action?: ReactNode;
-}) {
+}>) {
   return (
     <div className={severity ? "note " + alertTone[severity] : "note"}>
       {severity ? <AlertIcon severity={severity} size={16} /> : <Info aria-hidden size={16} />}
@@ -688,7 +688,7 @@ export function LinkRow({
   showType,
   meta = showType ? linkType(page) : undefined,
   icon,
-}: {
+}: Readonly<{
   go: Go;
   page: Page;
   id?: string;
@@ -698,7 +698,7 @@ export function LinkRow({
   showType?: boolean;
   meta?: ReactNode;
   icon?: ReactNode;
-}) {
+}>) {
   return (
     <a className="linkrow" {...go.link(page, id, search, undefined, undefined, filters)}>
       {icon}
@@ -709,7 +709,7 @@ export function LinkRow({
   );
 }
 
-export function QuickActions({ children }: { children: ReactNode }) {
+export function QuickActions({ children }: Readonly<{ children: ReactNode }>) {
   return (
     <section className="quick-actions">
       <h3>Quick actions</h3>
@@ -718,7 +718,7 @@ export function QuickActions({ children }: { children: ReactNode }) {
   );
 }
 
-export function UnavailableAction({ reason, children }: { reason: ReactNode; children: ReactNode }) {
+export function UnavailableAction({ reason, children }: Readonly<{ reason: ReactNode; children: ReactNode }>) {
   return (
     <ActionHint hint={reason} disabled>
       <button type="button" className="action secondary" aria-disabled="true">
@@ -779,7 +779,7 @@ function ActionDialogBody({
   error,
   onSubmit,
   children,
-}: {
+}: Readonly<{
   blocked: boolean;
   busy: boolean;
   danger: boolean;
@@ -787,7 +787,7 @@ function ActionDialogBody({
   error: string;
   onSubmit: () => void;
   children: ReactNode;
-}) {
+}>) {
   if (blocked) {
     return <Dialog.Description>Apply or cancel your changes before deleting this record.</Dialog.Description>;
   }
@@ -940,13 +940,13 @@ function InlineEditFooter({
   busy,
   submitDisabled,
   submit,
-}: {
+}: Readonly<{
   footerNote?: ReactNode;
   shownError: string;
   busy: boolean;
   submitDisabled: boolean;
   submit: string;
-}) {
+}>) {
   return (
     <div className="inline-footer">
       {footerNote}
@@ -977,7 +977,7 @@ export function InlineEdit({
   error: externalError,
   footerNote,
   children,
-}: {
+}: Readonly<{
   submit?: string;
   submitDisabled?: boolean;
   unsaved?: boolean;
@@ -987,7 +987,7 @@ export function InlineEdit({
   error?: string;
   footerNote?: ReactNode;
   children: ReactNode;
-}) {
+}>) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const clearError = useCallback(() => setError(""), []);

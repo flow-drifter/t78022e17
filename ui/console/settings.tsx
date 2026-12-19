@@ -162,7 +162,7 @@ function validateDurationEdit(edit: Change) {
   if (edit === null) return;
   const seconds = parseDuration(String(edit));
   if (seconds === null || !Number.isInteger(seconds) || seconds < 60 || seconds > 30 * 86400) {
-    throw Error("Enter an audit repeat interval from 1m to 30d, for example 72h.");
+    throw new Error("Enter an audit repeat interval from 1m to 30d, for example 72h.");
   }
 }
 
@@ -207,14 +207,14 @@ function SafetyFieldRow({
   safety,
   savedSafety,
   onSelect,
-}: {
+}: Readonly<{
   category: keyof SafetySettings;
   label: string;
   references: DetailProps["data"]["bundles"];
   safety: SafetySettings;
   savedSafety: SafetySettings;
   onSelect: (ids: string[]) => void;
-}) {
+}>) {
   const differs = (base: SafetySettings) => {
     const ids = safety[category];
     return ids.length !== base[category].length || ids.some((id) => !base[category].includes(id));
@@ -251,7 +251,7 @@ function SettingFieldControl({
   unavailable,
   createDependency,
   onUpdate,
-}: {
+}: Readonly<{
   sectionId: string;
   field: SectionField;
   value: string;
@@ -260,7 +260,7 @@ function SettingFieldControl({
   unavailable: (group: string, crosscheck: boolean) => string | undefined;
   createDependency: DetailProps["createDependency"];
   onUpdate: (next: Change) => void;
-}) {
+}>) {
   const { label, type, min, max } = field;
   if (type === "toggle") {
     return <Toggle inline label={label} value={value === "true"} onChange={onUpdate} edited={edited} />;
@@ -297,7 +297,7 @@ function SettingFieldControl({
   );
 }
 
-export function SystemSettings({ ctx, section }: { ctx: Omit<DetailProps, "nameDraft">; section?: string }) {
+export function SystemSettings({ ctx, section }: Readonly<{ ctx: Omit<DetailProps, "nameDraft">; section?: string }>) {
   const { data, demo, changed, overridesOnly } = ctx;
   const { settings, stored } = data.settings;
   const [edits, setEdits] = useState<Record<string, Change>>({});
@@ -340,16 +340,16 @@ export function SystemSettings({ ctx, section }: { ctx: Omit<DetailProps, "nameD
     const second = edits["crosscheck.group"] === undefined ? settings.crosscheck?.group : edits["crosscheck.group"];
     // A saved, paused group must not prevent changes to unrelated settings.
     if (enabled && !(pause && second === settings.crosscheck?.group) && !independent.some((g) => g.id === second)) {
-      throw Error("Choose an independent encrypted upstream group for cross-checks.");
+      throw new Error("Choose an independent encrypted upstream group for cross-checks.");
     }
     const audit = edits["dnssec.group"] === undefined
       ? settings.dnssec?.group
       : edits["dnssec.group"] ?? readSettingValue(defaults, "dnssec.group");
     if (audit && !encrypted.some((g) => g.id === audit)) {
-      throw Error("Choose an encrypted group accessible to Core for the DNSSEC audit.");
+      throw new Error("Choose an encrypted group accessible to Core for the DNSSEC audit.");
     }
     if (edits.resolver && !encrypted.some((g) => g.id === edits.resolver)) {
-      throw Error("Choose an encrypted upstream group accessible to Core.");
+      throw new Error("Choose an encrypted upstream group accessible to Core.");
     }
   }
   function apply() {

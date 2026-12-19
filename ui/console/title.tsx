@@ -28,17 +28,17 @@ export function RecordTitle({
   saved,
   ctx,
   children,
-}: {
+}: Readonly<{
   page: List;
   id: string;
   saved: string;
   ctx: DetailProps;
   children: ReactNode;
-}) {
+}>) {
   const rename = renameAction(page, id, ctx);
   const [name, setName] = ctx.nameDraft;
-  const [text, edit] = useState<string>();
-  const [error, warn] = useState("");
+  const [text, setText] = useState<string>();
+  const [error, setError] = useState("");
   const trigger = useRef<HTMLButtonElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const editing = text !== undefined;
@@ -52,8 +52,8 @@ export function RecordTitle({
       </strong>
     );
   function finish(restoreFocus: boolean) {
-    edit(undefined);
-    warn("");
+    setText(undefined);
+    setError("");
     if (restoreFocus) requestAnimationFrame(() => trigger.current?.focus({ preventScroll: true }));
   }
   if (text === undefined)
@@ -64,7 +64,7 @@ export function RecordTitle({
         className="title-rename"
         aria-label={"Rename " + saved}
         title={"Rename " + saved}
-        onClick={() => edit(name)}
+        onClick={() => setText(name)}
       >
         <Pencil aria-hidden size={13} />
         <strong>{children}</strong>
@@ -74,7 +74,7 @@ export function RecordTitle({
     if (!rename || text == null) return;
     const next = text.trim();
     if (!next) {
-      if (enter) warn("Enter a name.");
+      if (enter) setError("Enter a name.");
       else finish(false);
       return;
     }
@@ -82,7 +82,7 @@ export function RecordTitle({
       try {
         rename(next);
       } catch (e) {
-        warn((e as Error).message);
+        setError((e as Error).message);
         return;
       }
       ctx.changed("Renamed to " + next);
@@ -101,8 +101,8 @@ export function RecordTitle({
         onFocus={(e) => e.currentTarget.select()}
         aria-invalid={!!error}
         onChange={(e) => {
-          edit(e.target.value);
-          warn("");
+          setText(e.target.value);
+          setError("");
         }}
         onBlur={() => save(false)}
         onKeyDown={(e) => {

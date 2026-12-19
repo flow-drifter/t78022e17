@@ -145,9 +145,9 @@ try {
   await health.getByText(/Skipped · No IPv4 route/).waitFor();
   await open("groups/cloudflare-security");
   await choose("Health source", "Picket Core");
-  assert.deepEqual(await statuses.allInnerTexts(), Array(5).fill("No data"));
+  assert.deepEqual(await statuses.allInnerTexts(), new Array(5).fill("No data"));
   await choose("Health source", "Offline Cabin gateway");
-  assert.deepEqual(await statuses.allInnerTexts(), Array(5).fill("Offline"));
+  assert.deepEqual(await statuses.allInnerTexts(), new Array(5).fill("Offline"));
   await choose("Health source", "Online Home gateway");
   await open("groups/cloudflare/settings");
   await at("summary").filter({ hasText: "Advanced" }).click();
@@ -155,7 +155,7 @@ try {
   await click("Apply Changes");
   await tab("Overview");
   await health.getByText("Via Outbound proxy").waitFor();
-  assert.deepEqual(await statuses.allInnerTexts(), Array(5).fill("No data"));
+  assert.deepEqual(await statuses.allInnerTexts(), new Array(5).fill("No data"));
   await health.locator(".linkrow").first().click();
   await health.getByText("No recorded queries for this endpoint.").waitFor();
   assert.match(await health.innerText(), /Via Outbound proxy/);
@@ -165,9 +165,9 @@ try {
   await at(".inspector .inline-footer").waitFor({ state: "hidden" });
   await open("groups/cloudflare");
   await health.getByText("Proxy access is disabled.").waitFor();
-  assert.deepEqual(await statuses.allInnerTexts(), Array(5).fill("Skipped"));
+  assert.deepEqual(await statuses.allInnerTexts(), new Array(5).fill("Skipped"));
   await choose("Health source", "Picket Core");
-  assert.deepEqual(await statuses.allInnerTexts(), Array(5).fill("No data"));
+  assert.deepEqual(await statuses.allInnerTexts(), new Array(5).fill("No data"));
   console.log("Gateway, Core and proxied endpoint routes passed");
 
   await open("groups/cloudflare-security/settings");

@@ -274,7 +274,7 @@ function buildBindingChanges({
     return { upsert, delete: del };
   }
 
-  if (!primary || primary.profile !== draftPrimary || primary.state === "controller_changed") {
+  if (primary?.profile !== draftPrimary || primary.state === "controller_changed") {
     upsert.push({
       id: primary?.id ?? null,
       generation,
@@ -320,12 +320,12 @@ function NetworkAssignmentEditor({
   primary,
   existingAdditional,
   profiles,
-}: {
+}: Readonly<{
   network: NetworkView;
   primary: BindingView | undefined;
   existingAdditional: BindingView[];
   profiles: ProfileDef[];
-}) {
+}>) {
   const { notify } = useLiveSession();
   const previewMutation = usePreviewBindings();
   const saveMutation = useSaveBindings();
@@ -546,7 +546,7 @@ interface NetworkPolicyDraft {
   confirmBeforeAnswer: boolean;
 }
 
-function NetworkPolicyEditor({ policyRow }: { policyRow: PolicyRow }) {
+function NetworkPolicyEditor({ policyRow }: Readonly<{ policyRow: PolicyRow }>) {
   const { notify } = useLiveSession();
   const savePolicy = useSaveNetworkPolicy();
   const saved = policyRow.policy;
@@ -796,13 +796,13 @@ export function LiveNetworkInspector({
   setTab,
   go,
   dismiss,
-}: {
+}: Readonly<{
   networkKey: string;
   tab: string;
   setTab: SelectTab;
   go: Go;
   dismiss: () => void;
-}) {
+}>) {
   const { notify } = useLiveSession();
   const parsed = decodeNetworkKey(networkKey);
   const networksQuery = useUnifiNetworks(parsed?.edge);

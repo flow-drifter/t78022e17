@@ -22,7 +22,7 @@ export interface SourceDraft {
 }
 
 function literal(name: string) {
-  return LITERAL_HEADERS.some((h) => h === name.trim().toLowerCase());
+  return (LITERAL_HEADERS as readonly string[]).includes(name.trim().toLowerCase());
 }
 
 function headerMap(rows: Header[]) {
@@ -76,11 +76,11 @@ export function applySource(stored: FeedProviderDef, draft: SourceDraft): FeedPr
 
 export function ProviderSource({
   provider, draft, onChange,
-}: {
+}: Readonly<{
   provider: FeedProviderDef;
   draft: SourceDraft;
   onChange: (next: SourceDraft) => void;
-}) {
+}>) {
   const { module, config } = provider;
   const saved = asRecord(config);
   const secrets = useSecrets();

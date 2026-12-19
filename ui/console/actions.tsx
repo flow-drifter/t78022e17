@@ -1,13 +1,27 @@
 import { required } from "../src/lib/required";
-import { Action, ActionHint, InlineEdit, QuickActions, UnavailableAction, type ActionProps } from "./primitives";
-export { Action, ActionHint, InlineEdit, QuickActions, UnavailableAction };
+import { Action, ActionHint, InlineEdit, UnavailableAction, type ActionProps } from "./primitives";
+export { Action, ActionHint, InlineEdit, QuickActions, UnavailableAction } from "./primitives";
 import { useFeedPolicy } from "./feed-policy";
 import { hasDraft } from "./drafts";
 import { creation, demoId, isArea, providerAllowedFormats, providerFixedFile, providerListsFiles, type Area } from "./catalog";
 import type { Duplicable } from "./layers";
 import { DnsAddresses, ProfilePolicy, useProfilePolicy } from "./profile-policy";
 import { icons } from "./icons";
-import { ArrowUp, ArrowDown, Route, Server, ArrowLeftRight } from "lucide-react";
+import {
+  ArrowUp,
+  ArrowDown,
+  Route,
+  Server,
+  ArrowLeftRight,
+  Upload,
+  Download,
+  ArrowUpRight,
+  Search,
+  FileCheck,
+  FileX,
+  ChevronDown,
+  X,
+} from "lucide-react";
 import { encryptedDns, dotName } from "../src/features/network/edge-dns";
 import { feedCategories, usesReference } from "./safety";
 import { acceptsFeed, formatNames, formatOptions, exampleRule, importedSource, parseList, downloadList } from "./feed-files";
@@ -18,7 +32,6 @@ import { Combobox } from "@base-ui/react/combobox";
 import { Dialog } from "@base-ui/react/dialog";
 import { COLOURS, nextColour, trialChoices, valuesOf, type ProfileColour } from "../src/features/profiles/model";
 import { PROFILE_COLOUR, QUERY_LOG } from "../src/lib/terms";
-import { Upload, Download, ArrowUpRight, Search, FileCheck, FileX, ChevronDown, X } from "lucide-react";
 import {
   isDnsLabel,
   feedCount,
@@ -120,7 +133,7 @@ export function NameField({
         {...editMark(saved !== undefined && name !== saved)}
         required
         maxLength={100}
-        pattern={".*\\S.*"}
+        pattern={String.raw`.*\S.*`}
         value={name}
         onChange={(e) => set(e.target.value)}
       />
@@ -132,11 +145,11 @@ function ProfileColours({
   value,
   choose,
   edited,
-}: {
+}: Readonly<{
   edited: boolean;
   value: ProfileColour;
   choose: (c: ProfileColour) => void;
-}) {
+}>) {
   return (
     <div className="field">
       Colour
@@ -164,13 +177,13 @@ export function DeleteResource({
   reason,
   ctx,
   children,
-}: {
+}: Readonly<{
   page: Area | RecordProps["page"];
   item: { id: string; name: string };
   reason?: ReactNode;
   ctx: DetailProps;
   children?: ReactNode;
-}) {
+}>) {
   const kind = creation[page];
   return (
     <div className="delete-row">
@@ -199,7 +212,7 @@ export function DeleteResource({
   );
 }
 
-export function Duplicate({ page, dirty, link }: { page: Duplicable; dirty: boolean; link: LinkProps }) {
+export function Duplicate({ page, dirty, link }: Readonly<{ page: Duplicable; dirty: boolean; link: LinkProps }>) {
   const kind = page === "groups" ? "group" : creation[page];
   return (
     <div className="delete-row">
@@ -216,7 +229,7 @@ export function Duplicate({ page, dirty, link }: { page: Duplicable; dirty: bool
   );
 }
 
-export function NewProfile({ ctx, cancel }: { ctx: DetailProps; cancel: () => void }) {
+export function NewProfile({ ctx, cancel }: Readonly<{ ctx: DetailProps; cancel: () => void }>) {
   const [draft] = useState<Profile>(() => ({
     upstream_group: ctx.data.upstreamGroups[0]?.id,
     ...(ctx.copyFrom && !("purpose" in ctx.copyFrom || "values" in ctx.copyFrom) ? ctx.copyFrom : undefined),
@@ -255,7 +268,7 @@ function ListInputField({
   error,
   onSelectFile,
   clearFile,
-}: {
+}: Readonly<{
   format: FeedFormat;
   provider: boolean;
   fromFile: boolean;
@@ -267,7 +280,7 @@ function ListInputField({
   error: string;
   onSelectFile: (selected: File) => void;
   clearFile: () => void;
-}) {
+}>) {
   const clearError = useContext(ClearErrorContext);
   const label = listInputLabel(provider, fromFile, format);
   const help = listInputHelp(provider, fromFile, format);
@@ -349,9 +362,9 @@ function ListInputField({
 function useListInput(format: FeedFormat, provider: boolean) {
   const [fromFile, setFromFile] = useState(false);
   const [typed, setTyped] = useState("");
-  const [fileText, write] = useState<string | null>("");
-  const [file, pick] = useState<File>();
-  const [error, report] = useState("");
+  const [fileText, setFileText] = useState<string | null>("");
+  const [file, setFile] = useState<File>();
+  const [error, setError] = useState("");
   useEffect(() => {
     if (!file || file.size > maxListBytes) return;
     let cancelled = false;
@@ -359,21 +372,21 @@ function useListInput(format: FeedFormat, provider: boolean) {
       (bytes) => {
         if (cancelled) return;
         const text = new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
-        if (!text.trim()) report("This file is empty.");
-        else write(text);
+        if (!text.trim()) setError("This file is empty.");
+        else setFileText(text);
       },
       () => {
-        if (!cancelled) report("Could not read this file.");
+        if (!cancelled) setError("Could not read this file.");
       },
     );
     return () => {
       cancelled = true;
     };
-  }, [file, write]);
+  }, [file, setFileText]);
   function clearFile() {
-    pick(undefined);
-    write("");
-    report("");
+    setFile(undefined);
+    setFileText("");
+    setError("");
   }
   function resetInput() {
     clearFile();
@@ -381,9 +394,9 @@ function useListInput(format: FeedFormat, provider: boolean) {
     setTyped("");
   }
   function onSelectFile(selected: File) {
-    write(null);
-    report(selected.size > maxListBytes ? "This file is too large for the offline demo. Choose a file up to 4 MiB." : "");
-    pick(selected);
+    setFileText(null);
+    setError(selected.size > maxListBytes ? "This file is too large for the offline demo. Choose a file up to 4 MiB." : "");
+    setFile(selected);
   }
   const input = (
     <ListInputField
@@ -409,7 +422,7 @@ function exportFormatButtonLabel(format?: FeedFormat) {
   return "List file";
 }
 
-function ExportRules({ feed, ctx }: { feed: Feed; ctx: DetailProps }) {
+function ExportRules({ feed, ctx }: Readonly<{ feed: Feed; ctx: DetailProps }>) {
   const available = ctx.data.rules.filter((r) => r.feed === feed.id).map((r) => r.text);
   const total = feed.idsRules ?? feedCount(feed);
   const partial = !!feed.provider && available.length < total;
@@ -496,7 +509,7 @@ function NewFeedImportSection({
   onSelectProvider,
   onChangeFile,
   onSelectFormat,
-}: {
+}: Readonly<{
   ctx: DetailProps;
   provider: string;
   repository: boolean;
@@ -509,7 +522,7 @@ function NewFeedImportSection({
   onSelectProvider: (v: string) => void;
   onChangeFile: (v: string) => void;
   onSelectFormat: (v: FeedFormat) => void;
-}) {
+}>) {
   const choices = allowedFormats ? formatOptions.filter((o) => allowedFormats.includes(o.value)) : formatOptions;
   return (
     <Section title="Import settings" icon={Download}>
@@ -550,7 +563,7 @@ function FeedTransferSection({
   replace,
   setReplace,
   input,
-}: {
+}: Readonly<{
   feed: Feed;
   ctx: DetailProps;
   provider: string;
@@ -561,7 +574,7 @@ function FeedTransferSection({
   replace: boolean;
   setReplace: (v: boolean) => void;
   input: ReactNode;
-}) {
+}>) {
   return (
     <Section title="Import and export" icon={ArrowLeftRight} action={<small>{feed.idsRules == null ? fmt(feedCount(feed)) + " active" : countLabel(feed.idsRules, "signature")}</small>}>
       <div className="feed-file">
@@ -603,12 +616,12 @@ function FeedTransferSection({
   );
 }
 
-export function FeedSettings({ feed, ctx, cancelNew }: { feed?: Feed; ctx: DetailProps; cancelNew?: () => void }) {
+export function FeedSettings({ feed, ctx, cancelNew }: Readonly<{ feed?: Feed; ctx: DetailProps; cancelNew?: () => void }>) {
   const [name, set] = ctx.nameDraft;
   const id = useDraftId(feed?.id);
-  const [enabled, toggle] = useState(feed?.enabled !== false);
+  const [enabled, setEnabled] = useState(feed?.enabled !== false);
   const [category, setCategory] = useState<Category>(feed?.category ?? "mixed");
-  const [choice, setFormat] = useState<FeedFormat>();
+  const [choice, setChoice] = useState<FeedFormat>();
   const [provider, setProvider] = useState(feed?.provider ?? "");
   const [file, setFile] = useState(feed?.file ?? "");
   const source = ctx.data.providers.find((p) => p.id === provider);
@@ -620,7 +633,7 @@ export function FeedSettings({ feed, ctx, cancelNew }: { feed?: Feed; ctx: Detai
   const resolved = feed?.format ?? detected ?? choice ?? (!provider ? "adblock" : undefined);
   const format = resolved ?? "adblock";
   const { input, resetInput, rules, pendingImport } = useListInput(format, !!provider);
-  const [transfer, show] = useState<"Import" | "Export">();
+  const [transfer, setTransfer] = useState<"Import" | "Export">();
   const [replace, setReplace] = useState(false);
   const handling = useFeedPolicy(feed && ctx.demo.feedSettings(id), format, !!provider);
   const settingsDirty = !feed || handling.dirty || name !== feed.name || enabled !== (feed.enabled !== false) || category !== feed.category;
@@ -632,11 +645,11 @@ export function FeedSettings({ feed, ctx, cancelNew }: { feed?: Feed; ctx: Detai
   }
   function resetTransfer() {
     resetInput();
-    show(undefined);
+    setTransfer(undefined);
     setReplace(false);
   }
   function save() {
-    validateFeedSaveInput({ feed, repository, path, resolved, allowedFormats, pendingImport, importing, rules, openImport: () => show("Import") });
+    validateFeedSaveInput({ feed, repository, path, resolved, allowedFormats, pendingImport, importing, rules, openImport: () => setTransfer("Import") });
     const ruleText = rules ?? "";
     const changes = { name: name.trim(), enabled, category, ...handling.changes() };
     const replaceImport = replace || (!feed && !provider);
@@ -674,7 +687,7 @@ export function FeedSettings({ feed, ctx, cancelNew }: { feed?: Feed; ctx: Detai
           if (!feed) return;
           handling.reset();
           set(feed.name);
-          toggle(feed.enabled !== false);
+          setEnabled(feed.enabled !== false);
           setCategory(feed.category ?? "mixed");
           resetTransfer();
         })
@@ -691,7 +704,7 @@ export function FeedSettings({ feed, ctx, cancelNew }: { feed?: Feed; ctx: Detai
             options={feedCategories.map((c) => ({ value: c, label: <FeedCategory category={c} /> }))}
           />
         </div>
-        <Toggle label="Enabled" edited={!!feed && enabled !== (feed.enabled !== false)} value={enabled} onChange={toggle} />
+        <Toggle label="Enabled" edited={!!feed && enabled !== (feed.enabled !== false)} value={enabled} onChange={setEnabled} />
         {feed && handling.formatFields}
       </NameCard>
       {!feed && (
@@ -708,11 +721,11 @@ export function FeedSettings({ feed, ctx, cancelNew }: { feed?: Feed; ctx: Detai
           onSelectProvider={(v) => {
             if (v === provider || !discardInput()) return;
             setProvider(v);
-            setFormat(undefined);
+            setChoice(undefined);
             setFile("");
           }}
-          onChangeFile={(v) => { setFile(v); setFormat(undefined); }}
-          onSelectFormat={setFormat}
+          onChangeFile={(v) => { setFile(v); setChoice(undefined); }}
+          onSelectFormat={setChoice}
         />
       )}
       {resolved && handling.fields}
@@ -722,7 +735,7 @@ export function FeedSettings({ feed, ctx, cancelNew }: { feed?: Feed; ctx: Detai
           ctx={ctx}
           provider={provider}
           transfer={transfer}
-          show={show}
+          show={setTransfer}
           importing={importing}
           pendingImport={pendingImport}
           replace={replace}
@@ -739,7 +752,7 @@ export function FeedSettings({ feed, ctx, cancelNew }: { feed?: Feed; ctx: Detai
   );
 }
 
-export function NewBundle({ ctx, cancel }: { ctx: DetailProps; cancel: () => void }) {
+export function NewBundle({ ctx, cancel }: Readonly<{ ctx: DetailProps; cancel: () => void }>) {
   const id = useDraftId();
   const copy = ctx.copyFrom && "purpose" in ctx.copyFrom ? ctx.copyFrom : undefined;
   const item = {
@@ -803,7 +816,7 @@ function MembershipSelectionChips({
   limit,
   openRecord,
   onToggleExpand,
-}: {
+}: Readonly<{
   ordered?: boolean;
   summary?: string;
   title: string;
@@ -812,7 +825,7 @@ function MembershipSelectionChips({
   limit: number;
   openRecord?: (id: string) => LinkProps;
   onToggleExpand: () => void;
-}) {
+}>) {
   if (ordered && chosen.length > 1) return `${chosen.length} providers`;
   if (summary !== undefined) return summary;
   const shown = expanded ? chosen : chosen.slice(0, limit);
@@ -866,7 +879,7 @@ export function MembershipChoices({
   showAll,
   summary,
   edited,
-}: {
+}: Readonly<{
   edited?: boolean;
   summary?: string;
   ordered?: boolean;
@@ -876,13 +889,13 @@ export function MembershipChoices({
   options: { id: string; name: string; label?: ReactNode; icon?: ReactNode; meta?: string }[];
   selected: string[];
   select: (ids: string[]) => void;
-}) {
-  const [expanded, expand] = useState(false);
+}>) {
+  const [expanded, setExpanded] = useState(false);
   const byId = new Map(options.map((o) => [o.id, o]));
   const lowerTitle = lowerLabel(title);
   const searchLabel = "Search " + lowerTitle;
   // Put existing selections first when opening, then keep the rows still while picking.
-  const [snapshot, pin] = useState<Set<string>>();
+  const [snapshot, setSnapshot] = useState<Set<string>>();
   const pinned = snapshot ?? new Set(selected);
   const [search, setSearch] = useState("");
   const items = options.map((o) => o.id).sort((a, b) => Number(pinned.has(b)) - Number(pinned.has(a)));
@@ -904,7 +917,7 @@ export function MembershipChoices({
         value={selected}
         onValueChange={select}
         onOpenChange={(open) => {
-          pin(open ? new Set(selected) : undefined);
+          setSnapshot(open ? new Set(selected) : undefined);
           if (!open) setSearch("");
         }}
         inputValue={search}
@@ -924,7 +937,7 @@ export function MembershipChoices({
               expanded={expanded}
               limit={limit}
               openRecord={openRecord}
-              onToggleExpand={() => expand(!expanded)}
+              onToggleExpand={() => setExpanded(!expanded)}
             />{" "}
           </span>
           <Combobox.Trigger {...editMark(edited)} className="multi-trigger" aria-label={title}>
@@ -1005,7 +1018,7 @@ function ProfileIdentityFields({
   cancelNew,
   setDns,
   choose,
-}: {
+}: Readonly<{
   dnsName: string;
   savedDns: string;
   renaming: boolean;
@@ -1015,7 +1028,7 @@ function ProfileIdentityFields({
   cancelNew?: () => void;
   setDns: (v: string) => void;
   choose: (c: ProfileColour) => void;
-}) {
+}>) {
   return (
     <>
       <label className="field">
@@ -1077,7 +1090,7 @@ function BundleMembersSection({
   setSource,
   sourceFeed,
   updateSource,
-}: {
+}: Readonly<{
   ctx: DetailProps;
   purpose: BundlePurpose;
   edgeBundle: boolean;
@@ -1094,7 +1107,7 @@ function BundleMembersSection({
   setSource: (v: string) => void;
   sourceFeed?: Feed;
   updateSource: (patch: Partial<BundleFeed>) => void;
-}) {
+}>) {
   const { data } = ctx;
   const format = sourceFeed?.format;
   const types = ruleTypesForFormat(format);
@@ -1210,7 +1223,7 @@ function ProfileDnsSection({
   originalLog,
   inheritedLog,
   setLog,
-}: {
+}: Readonly<{
   ctx: DetailProps;
   profile: Profile;
   view: ReturnType<DetailProps["demo"]["profileView"]>;
@@ -1222,7 +1235,7 @@ function ProfileDnsSection({
   originalLog: string;
   inheritedLog: string;
   setLog: (v: string) => void;
-}) {
+}>) {
   if (filtered && !log && log === originalLog) return null;
   return (
     <Section title="DNS settings" icon={Server}>
@@ -1274,7 +1287,7 @@ function ProfileRoutingSection({
   setAfter,
   savedBefore,
   savedAfter,
-}: {
+}: Readonly<{
   ctx: DetailProps;
   profile: Profile;
   filtered: boolean;
@@ -1288,7 +1301,7 @@ function ProfileRoutingSection({
   setAfter: (ids: string[]) => void;
   savedBefore: string[];
   savedAfter: string[];
-}) {
+}>) {
   if (filtered && !routingChanged) return null;
   const { data } = ctx;
   return (
@@ -1348,7 +1361,7 @@ function ProfileBundlesSection({
   eligible,
   log,
   inherited,
-}: {
+}: Readonly<{
   ctx: DetailProps;
   profile: Profile;
   filtered: boolean;
@@ -1365,7 +1378,7 @@ function ProfileBundlesSection({
   eligible: (string | undefined)[];
   log: string;
   inherited?: string;
-}) {
+}>) {
   if (filtered && !bundlesChanged) return null;
   function bundleField(
     title: string,
@@ -1412,9 +1425,11 @@ function ProfileBundlesSection({
   );
 }
 
+type MembershipBundle = Pick<Bundle, "id" | "name" | "purpose" | "feeds" | "hot_max_mib">;
+
 function computeMembershipState(params: {
   profile?: Profile;
-  bundle?: Pick<Bundle, "id" | "name" | "purpose" | "feeds" | "hot_max_mib">;
+  bundle?: MembershipBundle;
   name: string;
   original: string;
   purpose: BundlePurpose;
@@ -1523,7 +1538,7 @@ function MembershipIdentityCard({
   setOptions,
   edgeBundle,
   usedByCount,
-}: {
+}: Readonly<{
   filtered: boolean;
   identityChanged: boolean;
   cancelNew?: () => void;
@@ -1531,7 +1546,7 @@ function MembershipIdentityCard({
   name: string;
   set: (v: string) => void;
   profile?: Profile;
-  bundle?: Pick<Bundle, "id" | "name" | "purpose" | "feeds" | "hot_max_mib">;
+  bundle?: MembershipBundle;
   dnsName: string;
   savedDns: string;
   renaming: boolean;
@@ -1547,7 +1562,7 @@ function MembershipIdentityCard({
   setOptions: (opts: Record<string, BundleFeed>) => void;
   edgeBundle: boolean;
   usedByCount: number;
-}) {
+}>) {
   if (filtered && !identityChanged) return null;
   const usedByText = usedByCount === 1 ? "one profile" : `${usedByCount} profiles`;
   return (
@@ -1596,13 +1611,13 @@ function Membership({
   record,
   ctx,
   cancelNew,
-}: {
+}: Readonly<{
   record:
     | { page: "profiles"; item: Profile }
-    | { page: "bundles"; item: Pick<Bundle, "id" | "name" | "purpose" | "feeds" | "hot_max_mib"> };
+    | { page: "bundles"; item: MembershipBundle };
   ctx: DetailProps;
   cancelNew?: () => void;
-}) {
+}>) {
   const { data, demo, changed } = ctx;
   const { item: { id, name: original } } = record;
   const profile = record.page === "profiles" ? record.item : undefined;
@@ -1627,7 +1642,7 @@ function Membership({
     timing: before.includes(provider) ? ("before_answer" as const) : ("after_answer" as const),
   }));
   const originalColour = profile?.colour ?? COLOURS[0];
-  const [colour, choose] = useState(originalColour);
+  const [colour, setColour] = useState(originalColour);
   const view = profile ? demo.profileView(ctx.copyFrom?.id ?? id) : undefined;
   const rules = useProfilePolicy(profile, view?.stored, view?.inherited);
   const dns = encryptedDns(data.settings.settings);
@@ -1637,9 +1652,9 @@ function Membership({
   const inheritedLog = (inherited && QUERY_LOG[inherited]?.label) || "Not set";
   const [name, set] = ctx.nameDraft;
   const savedDns = profile?.dns_name ?? id;
-  const [typedDns, setDns] = useState<string>();
+  const [typedDns, setTypedDns] = useState<string>();
   const initial = profile?.block ?? bundle?.feeds?.flatMap((f) => f.feed ?? []) ?? [];
-  const [selected, select] = useState(initial);
+  const [selected, setSelected] = useState(initial);
   const members = selected.map((feed) => options[feed] ?? bundle?.feeds?.find((m) => m.feed === feed) ?? { feed });
   const current = members.find((m) => m.feed === source) ?? members[0];
   const edgeBundle = purpose === "block" || purpose === "allow";
@@ -1661,7 +1676,7 @@ function Membership({
   const { dnsName, renaming, identityChanged, bundlesChanged, routingChanged, dirty, showOverrides, filtered, overrideCount } = state;
   function saveProfile() {
     if (trials.some((t) => !eligible.includes(t))) {
-      throw Error("A trial bundle is in use by a before-answer lookup. Change the trial or provider scope first.");
+      throw new Error("A trial bundle is in use by a before-answer lookup. Change the trial or provider scope first.");
     }
     const changes = {
       ...rules.changes(),
@@ -1689,7 +1704,7 @@ function Membership({
   function saveBundle() {
     const limit = cap ? Number(cap) : null;
     const extra = { hot_max_mib: limit, feeds: members };
-    if (members.some((m) => m.rule_types?.length === 0)) throw Error("Choose at least one rule type for each source feed.");
+    if (members.some((m) => m.rule_types?.length === 0)) throw new Error("Choose at least one rule type for each source feed.");
     if (cancelNew) {
       demo.createBundle({ id, name: name.trim(), purpose, ...extra });
       changed("Created " + name.trim());
@@ -1718,17 +1733,17 @@ function Membership({
         cancelNew ??
         (() => {
           set(original);
-          setDns(undefined);
+          setTypedDns(undefined);
           setUpstream(profile?.upstream_group ?? "");
           setZones(profile?.forward_zones ?? []);
           setCap(initialCap);
           setOptions({});
           setBefore(savedBefore);
           setAfter(savedAfter);
-          choose(originalColour);
+          setColour(originalColour);
           setLog(originalLog);
           rules.discard();
-          select(initial);
+          setSelected(initial);
           setAllowed(profile?.allow ?? []);
           setTrials(profile?.trial_bundles ?? []);
         })
@@ -1750,11 +1765,11 @@ function Membership({
         dns={dns}
         colour={colour}
         originalColour={originalColour}
-        setDns={setDns}
-        choose={choose}
+        setDns={setTypedDns}
+        choose={setColour}
         purpose={purpose}
         setPurpose={setPurpose}
-        select={select}
+        select={setSelected}
         setCap={setCap}
         setOptions={setOptions}
         edgeBundle={edgeBundle}
@@ -1770,7 +1785,7 @@ function Membership({
           cancelNew={cancelNew}
           initial={initial}
           selected={selected}
-          select={select}
+          select={setSelected}
           allowed={allowed}
           setAllowed={setAllowed}
           trials={trials}
@@ -1788,7 +1803,7 @@ function Membership({
           dirty={dirty}
           cancelNew={cancelNew}
           selected={selected}
-          select={select}
+          select={setSelected}
           capId={capId}
           cap={cap}
           initialCap={initialCap}
@@ -1879,7 +1894,7 @@ function deleteExtraNote(record: RecordProps) {
   return "";
 }
 
-export function Manage({ record, ctx }: { record: RecordProps; ctx: DetailProps }) {
+export function Manage({ record, ctx }: Readonly<{ record: RecordProps; ctx: DetailProps }>) {
   const { page, item } = record;
   const reason = deleteBlockedReason(record, ctx);
   return (
@@ -1894,7 +1909,7 @@ export function Manage({ record, ctx }: { record: RecordProps; ctx: DetailProps 
   );
 }
 
-export function HeldActions({ feed, ctx }: { feed: Feed; ctx: DetailProps }) {
+export function HeldActions({ feed, ctx }: Readonly<{ feed: Feed; ctx: DetailProps }>) {
   const { demo, changed } = ctx;
   return (
     <>

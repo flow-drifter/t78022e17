@@ -25,11 +25,11 @@ export function SelectPage<T extends string | number>({
   items,
   selected,
   onChange,
-}: {
+}: Readonly<{
   items: T[];
   selected: T[];
   onChange: (next: T[]) => void;
-}) {
+}>) {
   const ids = new Set(selected);
   const count = items.filter((id) => ids.has(id)).length;
   return (
@@ -59,13 +59,13 @@ function FilterChoices({
   searchable,
   value,
   onChange,
-}: {
+}: Readonly<{
   kind: FilterKind;
   options: FilterOption[];
   searchable: boolean;
   value: string[];
   onChange: (id: string) => void;
-}) {
+}>) {
   const [search, setSearch] = useState("");
   const term = search.trim().toLowerCase();
   const results = term ? options.filter((o) => o.text.toLowerCase().includes(term)) : options;
@@ -111,14 +111,14 @@ export function FilterPanel({
   selected,
   onChange,
   clear,
-}: {
+}: Readonly<{
   search?: ReactNode;
   groups: FilterGroup[];
   selected: Selections;
   onChange: (kind: FilterKind, id: string) => void;
   clear: () => void;
-}) {
-  const [current, show] = useState(() => groups.find(({ kind }) => selected[kind]?.length)?.kind ?? groups[0]?.kind);
+}>) {
+  const [current, setCurrent] = useState(() => groups.find(({ kind }) => selected[kind]?.length)?.kind ?? groups[0]?.kind);
   return (
     <div className="filter-panel">
       {search}
@@ -128,7 +128,7 @@ export function FilterPanel({
       {groups.length > 1 ? (
         <fieldset className="segments" aria-label="Filter type">
           {groups.map(({ kind }) => (
-            <button key={kind} aria-pressed={current === kind} onClick={() => show(kind)}>
+            <button key={kind} aria-pressed={current === kind} onClick={() => setCurrent(kind)}>
               {groupHeading(kind)}
               {!!selected[kind]?.length && <span>{selected[kind].length}</span>}
             </button>
@@ -210,16 +210,16 @@ export function Pagination({ count, total, start, setPage, noun, action, pageSiz
 // Short inspector lists stay inline. Keep the current page valid when a live
 // update removes the last item on it.
 export function useListPage<T>(rows: T[], noun: string, pageSize: number) {
-  const [offset, setPage] = useState(0);
+  const [offset, setOffset] = useState(0);
   const count = rows.length;
   const start = Math.min(offset, Math.floor(Math.max(0, count - 1) / pageSize) * pageSize);
   const pager = count > pageSize && (
-    <Pagination count={count} total={count} start={start} setPage={setPage} pageSize={pageSize} noun={noun} />
+    <Pagination count={count} total={count} start={start} setPage={setOffset} pageSize={pageSize} noun={noun} />
   );
   return { items: rows.slice(start, start + pageSize), start, pager };
 }
 
-export function RelatedList({ children, noun }: { children: ReactNode; noun: string }) {
+export function RelatedList({ children, noun }: Readonly<{ children: ReactNode; noun: string }>) {
   const { items, pager } = useListPage(Children.toArray(children), noun, 8);
   return <>{items}{pager}</>;
 }

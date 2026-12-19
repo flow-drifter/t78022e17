@@ -14,10 +14,10 @@ function validateQueue(values: Values) {
     String(values.url),
   );
   if (!queue?.[1] || queue[1].length > 80) {
-    throw Error("Use a queue URL like https://sqs.eu-west-1.amazonaws.com/123456789012/lists.");
+    throw new Error("Use a queue URL like https://sqs.eu-west-1.amazonaws.com/123456789012/lists.");
   }
   if (!values.accessSecret && !/^[a-zA-Z0-9]{16,128}$/.test(String(values.access))) {
-    throw Error("Use 16–128 letters or numbers for the access key ID, or choose a secret.");
+    throw new Error("Use 16–128 letters or numbers for the access key ID, or choose a secret.");
   }
 }
 
@@ -27,16 +27,16 @@ function validateProxyEndpoint(address: string) {
   const port = Number(endpoint?.[3]);
   const invalidIpv6Brackets = !!endpoint?.[1] && !endpoint[1].includes(":");
   if (!endpoint || !isIpAddress(host) || invalidIpv6Brackets || port < 1 || port > 65535) {
-    throw Error("Enter an IP address and port, e.g. 192.0.2.10:443 or [2001:db8::1]:443.");
+    throw new Error("Enter an IP address and port, e.g. 192.0.2.10:443 or [2001:db8::1]:443.");
   }
 }
 
 function validateProxy(id: string, values: Values, data: Data) {
   validateProxyEndpoint(String(values.address));
   if (values.core !== "Yes") {
-    if (values.reach === "No gateways") throw Error("Allow Core or at least one gateway to use this proxy.");
+    if (values.reach === "No gateways") throw new Error("Allow Core or at least one gateway to use this proxy.");
     if ([...data.queues, ...data.providers, ...data.lookups].some((r) => r.values.proxy === id)) {
-      throw Error("A queue, feed provider or lookup provider still needs this proxy from Core.");
+      throw new Error("A queue, feed provider or lookup provider still needs this proxy from Core.");
     }
   }
   if (values.access) {
@@ -44,15 +44,15 @@ function validateProxy(id: string, values: Values, data: Data) {
     const tooLong = new TextEncoder().encode(rawAccess).length > 255;
     const badHttpUser = values.protocol !== "SOCKS5" && /[:\p{Cc}]/u.test(rawAccess);
     if (tooLong || badHttpUser) {
-      throw Error("Use a username of at most 255 bytes. HTTP usernames cannot contain colons or control characters.");
+      throw new Error("Use a username of at most 255 bytes. HTTP usernames cannot contain colons or control characters.");
     }
   }
   if (values.certificate) {
     const problem = pemProblem(String(values.certificate), false);
-    if (problem) throw Error(problem);
+    if (problem) throw new Error(problem);
   }
   if (values.serverName && !/^[a-z0-9-]+(?:\.[a-z0-9-]+)*$/i.test(String(values.serverName))) {
-    throw Error("Use a hostname without a port or protocol.");
+    throw new Error("Use a hostname without a port or protocol.");
   }
 }
 
@@ -62,7 +62,7 @@ export function validateConnection(page: Area, id: string, values: Values, data:
     (page === "queues" || page === "providers" || page === "lookups") &&
     !data.proxies.some((p) => p.id === values.proxy && p.values.core === "Yes")
   ) {
-    throw Error("Select a proxy reachable from Core.");
+    throw new Error("Select a proxy reachable from Core.");
   }
   if (page === "queues") validateQueue(values);
   if (page === "proxies") validateProxy(id, values, data);
@@ -74,7 +74,7 @@ export function proxyAllows(v: Values, source: string) {
     : v.reach === "All gateways" || (v.reach === "Selected gateways" && v.reachableEdges?.includes(source));
 }
 
-export function ProxyHealth({ item, ctx }: Props) {
+export function ProxyHealth({ item, ctx }: Readonly<Props>) {
   const { data, demo, go, changed } = ctx;
   const v = item.values;
   const core = proxyAllows(v, "core");
@@ -130,7 +130,7 @@ export function ProxyHealth({ item, ctx }: Props) {
   );
 }
 
-export function QueueHealth({ item, ctx }: Props) {
+export function QueueHealth({ item, ctx }: Readonly<Props>) {
   const { data, demo, go } = ctx;
   const subscribers = data.providers.filter((p) => p.values.trigger === "SQS" && p.values.queue === item.id);
   const polling = subscribers.some((p) => p.values.enabled === "Yes");

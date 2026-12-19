@@ -46,7 +46,7 @@ type ArtContext = {
   palette: readonly [string, string, string];
 };
 
-function DeviceScreen({ ctx, x, y, w, h, r = 2 }: { ctx: ArtContext; x: number; y: number; w: number; h: number; r?: number }) {
+function DeviceScreen({ ctx, x, y, w, h, r = 2 }: Readonly<{ ctx: ArtContext; x: number; y: number; w: number; h: number; r?: number }>) {
   const [a, , c] = ctx.palette;
   return (
     <g>
@@ -67,7 +67,7 @@ function DeviceScreen({ ctx, x, y, w, h, r = 2 }: { ctx: ArtContext; x: number; 
   );
 }
 
-function DeviceBody({ kind, ctx }: { kind: string; ctx: ArtContext }) {
+function DeviceBody({ kind, ctx }: Readonly<{ kind: string; ctx: ArtContext }>) {
   const { metal, front } = ctx;
   if (kind === "Tablet") {
     return <g transform="rotate(9 44 44)"><DeviceScreen ctx={ctx} x={21} y={10} w={46} h={68} r={5} /></g>;
@@ -122,7 +122,7 @@ function DeviceBody({ kind, ctx }: { kind: string; ctx: ArtContext }) {
   return <NetworkOrSensorBody kind={kind} metal={metal} front={front} />;
 }
 
-function NetworkOrSensorBody({ kind, metal, front }: { kind: string; metal: string; front: string }) {
+function NetworkOrSensorBody({ kind, metal, front }: Readonly<{ kind: string; metal: string; front: string }>) {
   if (kind === "Virtual machine") {
     return (
       <>
@@ -182,7 +182,7 @@ function NetworkOrSensorBody({ kind, metal, front }: { kind: string; metal: stri
 
 // Original device thumbnails. Keep the silhouette recognisable at table size and use
 // the same illustration at full size in the inspector.
-export function DeviceArt({ device: d, size = 32 }: { device: DeviceAppearance; size?: number }) {
+export function DeviceArt({ device: d, size = 32 }: Readonly<{ device: DeviceAppearance; size?: number }>) {
   const id = useId().replaceAll(":", "");
   const kind = deviceKind(d);
   const palette = SCREEN_PALETTES[kind] ?? DEFAULT_PALETTE;

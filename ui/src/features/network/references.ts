@@ -218,7 +218,13 @@ export const isPlainUpstream = (u: Pick<UpstreamDef, "protocol"> | undefined) =>
 export function groupTransport(members: string[], upstreams: UpstreamDef[]): "encrypted" | "plain" | "mixed" | "unknown" | "empty" {
   if (members.length === 0) return "empty";
   const by = new Map(upstreams.map((u) => [u.id ?? "", u]));
-  const kinds = new Set(members.map((m) => (by.has(m) ? (isPlainUpstream(by.get(m)) ? "plain" : "encrypted") : "unknown")));
+  const kinds = new Set(
+    members.map((m) => {
+      const upstream = by.get(m);
+      if (!upstream) return "unknown";
+      return isPlainUpstream(upstream) ? "plain" : "encrypted";
+    }),
+  );
   if (kinds.has("plain") && kinds.has("encrypted")) return "mixed";
   if (kinds.has("unknown")) return "unknown";
   return kinds.has("plain") ? "plain" : "encrypted";

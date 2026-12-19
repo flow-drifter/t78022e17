@@ -330,11 +330,11 @@ function ProxyForm({
   existing,
   onSaved,
   onCancel,
-}: {
+}: Readonly<{
   existing?: ProxyDef;
   onSaved: (id: string) => void;
   onCancel: () => void;
-}) {
+}>) {
   const { notify } = useLiveSession();
   const saveProxy = useSaveEntity("proxies");
   const secretsQuery = useSecrets();
@@ -750,13 +750,13 @@ export function LiveProxyInspector({
   setTab,
   go,
   dismiss,
-}: {
+}: Readonly<{
   proxyId: string;
   tab: string;
   setTab: SelectTab;
   go: Go;
   dismiss: () => void;
-}) {
+}>) {
   const { notify } = useLiveSession();
   const proxiesQuery = useEntities("proxies");
   const openAlertsQuery = useOpenAlerts();

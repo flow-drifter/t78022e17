@@ -178,8 +178,18 @@ const RUNNING: Record<string, string> = { "e-home": "0.1.1", "e-office": "0.1.2"
 /** `EdgeStatusView.release_state` (#184), as core derives it from the two releases and the edge's settings. */
 function releaseState(id: string, autoUpdate: boolean): Rec {
   const running = RUNNING[id] ?? OFFERED;
-  const relation = running === OFFERED ? "same" : running > OFFERED ? "edge_newer" : "edge_older";
-  const next = relation === "same" ? "none" : relation === "edge_newer" ? "downgrade" : autoUpdate ? "automatic" : "update";
+  let relation: "same" | "edge_newer" | "edge_older";
+  let next: "none" | "downgrade" | "automatic" | "update";
+  if (running === OFFERED) {
+    relation = "same";
+    next = "none";
+  } else if (running > OFFERED) {
+    relation = "edge_newer";
+    next = "downgrade";
+  } else {
+    relation = "edge_older";
+    next = autoUpdate ? "automatic" : "update";
+  }
   return { core_version: OFFERED, offered: OFFERED, running, relation, next };
 }
 
@@ -435,7 +445,7 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
         return ok({ id: seg[1], entity: null, warnings: [] });
       }
       if ((method === "POST" && seg.length === 1) || (method === "PUT" && seg.length === 2)) {
-        const id = seg[1] ?? String(def.id ?? "");
+        const id = seg[1] ?? (typeof def.id === "string" ? def.id : "");
         if (method === "POST" && n.trustStores.some((x) => x.id === id)) return refuse(409, "conflict", `trust store "${id}" already exists`);
         if (method === "PUT" && !n.trustStores.some((x) => x.id === id)) return refuse(404, "not_found", "no such trust store");
         // Mozilla's roots too unless the store turns them off (#73).
@@ -503,8 +513,7 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
     // Update and Flush: a request the edge has yet to confirm. An older release than the edge
     // runs is installed only when asked for as a downgrade (#184).
     if (method === "POST" && seg[0] === "edges" && seg.length === 3 && (seg[2] === "update" || seg[2] === "flush")) {
-      const e = s.edges.find((x) => x.def.id === seg[1]);
-      if (!e) return refuse(404, "not_found", `no edge "${seg[1]}"`);
+      if (!s.edges.some((x) => x.def.id === seg[1])) return refuse(404, "not_found", `no edge "${seg[1]}"`);
       const kind = seg[2] === "update" ? "install_now" : "flush_dns";
       if (kind === "install_now") {
         const running = RUNNING[seg[1] ?? ""] ?? OFFERED;

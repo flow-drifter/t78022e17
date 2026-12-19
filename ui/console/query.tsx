@@ -64,7 +64,7 @@ function TimingRow({
   scale,
   tone = "",
   wait,
-}: {
+}: Readonly<{
   title: string;
   outcome?: string;
   start: number;
@@ -72,7 +72,7 @@ function TimingRow({
   scale: number;
   tone?: string;
   wait?: number;
-}) {
+}>) {
   const pos = (us: number) => `${(100 * us) / scale}%`;
   return (
     <details className={"timing-row " + tone}>
@@ -94,7 +94,7 @@ function TimingRow({
   );
 }
 
-export function QueryTimeline({ log, lookups }: { log: Log; lookups: { id: string; name: string }[] }) {
+export function QueryTimeline({ log, lookups }: Readonly<{ log: Log; lookups: { id: string; name: string }[] }>) {
   const rawTrace = traceOf(log);
   const spans = rawTrace.spans.map((span) =>
     span.operation === "provider" && span.source ? { ...span, source: lookupId(span.source) } : span,
@@ -109,12 +109,12 @@ export function QueryTimeline({ log, lookups }: { log: Log; lookups: { id: strin
   const total = delivery?.end_us ?? (log.us as { total: number }).total;
   const background = log.async_waterfall?.spans ?? [];
   const asyncTruncated = !!log.async_waterfall?.truncated;
-  const groups = [
+  const groups: readonly [string, readonly string[]][] = [
     ["Request handling", ["admission", "query_filter", "answer_cache"]],
     ["Upstream DNS", ["resolution", "upstream_attempt"]],
     ["Inline lookup providers", ["provider"]],
     ["Reply to client", ["response_checks", "firewall", "reply"]],
-  ] as const;
+  ];
   return (
     <div className="waterfall">
       <section className="section" aria-label="Request waterfall">
@@ -135,7 +135,7 @@ export function QueryTimeline({ log, lookups }: { log: Log; lookups: { id: strin
           <span>Duration</span>
         </div>
         {groups.map(([heading, ops]) => {
-          const rows = spans.filter((s) => ops.some((op) => op === s.operation));
+          const rows = spans.filter((s) => ops.includes(s.operation));
           const send = heading === "Reply to client" && delivery;
           if (!rows.length && !send) return null;
           return (
@@ -225,13 +225,13 @@ export function QueryTimeline({ log, lookups }: { log: Log; lookups: { id: strin
   );
 }
 
-function TemporaryAllow({ log, ctx }: { log: Log; ctx: DetailProps }) {
+function TemporaryAllow({ log, ctx }: Readonly<{ log: Log; ctx: DetailProps }>) {
   const { data, demo, changed } = ctx;
   const [minutes, setMinutes] = useState("15");
   const client = data.clients.find((c) => c.edge === log.edge && c.mac === log.device);
   if (!client || !demo.canGrant(client, log.profile) || !data.edges.some((e) => e.id === log.edge && e.online)) return null;
   const name = log.qname.replace(/\.$/, "");
-  const current = data.allowsFor(client).find((a) => a.target === name && a.profile === log.profile);
+  const current = data.allowsFor(client).some((a) => a.target === name && a.profile === log.profile);
   if (current)
     return (
       <UnavailableAction reason="Manage active temporary allows on the client.">
@@ -270,7 +270,7 @@ function TemporaryAllow({ log, ctx }: { log: Log; ctx: DetailProps }) {
   );
 }
 
-export function CheckLists({ checking, toggle }: { checking: boolean; toggle: () => void }) {
+export function CheckLists({ checking, toggle }: Readonly<{ checking: boolean; toggle: () => void }>) {
   return (
     <ActionHint hint="Show current allow and block matches for this name in the recorded profile. The original decision stays unchanged.">
       <button className="action secondary" aria-pressed={checking} onClick={toggle}>
@@ -553,9 +553,9 @@ export function PermanentRule({ ctx, action, name, log, blockingReach }: Readonl
   );
 }
 
-export function QueryActions({ log, ctx }: { log: Log; ctx: DetailProps }) {
+export function QueryActions({ log, ctx }: Readonly<{ log: Log; ctx: DetailProps }>) {
   const { data, go } = ctx;
-  const [checking, check] = useState(false);
+  const [checking, setChecking] = useState(false);
   const profile = data.profiles.find((p) => p.id === log.profile);
   const name = log.qname.replace(/\.$/, "");
   const action = queryRuleAction(log.decision);
@@ -565,7 +565,7 @@ export function QueryActions({ log, ctx }: { log: Log; ctx: DetailProps }) {
         {log.decision === "block" && <TemporaryAllow log={log} ctx={ctx} />}
         {action && <PermanentRule ctx={ctx} action={action} name={name} log={log} />}
         {profile && (
-          <CheckLists checking={checking} toggle={() => check(!checking)} />
+          <CheckLists checking={checking} toggle={() => setChecking(!checking)} />
         )}
         <ActionHint hint="Filter the query log to this exact name across devices in the selected time range.">
           <a className="action secondary" {...go.link("queries", undefined, "name:" + log.qname)}>
@@ -579,11 +579,11 @@ export function QueryActions({ log, ctx }: { log: Log; ctx: DetailProps }) {
   );
 }
 
-export function CurrentLists({ ctx, profile, log }: {
+export function CurrentLists({ ctx, profile, log }: Readonly<{
   ctx: DetailProps;
   profile: DetailProps["data"]["profiles"][number];
   log: Pick<Log, "qname" | "qtype" | "source_addr">;
-}) {
+}>) {
   const { data, demo } = ctx;
   return (
     <Section title="Current profile lists" action={<ProfileLabel id={profile.id} data={data} />}>

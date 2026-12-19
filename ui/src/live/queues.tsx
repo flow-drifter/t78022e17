@@ -240,11 +240,11 @@ function QueueForm({
   existing,
   onSaved,
   onCancel,
-}: {
+}: Readonly<{
   existing?: SqsQueueDef;
   onSaved: (id: string) => void;
   onCancel: () => void;
-}) {
+}>) {
   const { notify } = useLiveSession();
   const saveQueue = useSaveEntity("sqs-queues");
   const secretsQuery = useSecrets();
@@ -727,13 +727,13 @@ export function LiveQueueInspector({
   setTab,
   go,
   dismiss,
-}: {
+}: Readonly<{
   queueId: string;
   tab: string;
   setTab: SelectTab;
   go: Go;
   dismiss: () => void;
-}) {
+}>) {
   const { notify } = useLiveSession();
   const queuesQuery = useEntities("sqs-queues");
   const statusQuery = useSqsQueueStatus(queueId, queueId !== CREATE_ID);

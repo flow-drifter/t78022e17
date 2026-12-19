@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Check, Copy } from "lucide-react";
 import { escapeControl } from "../src/lib/text";
 
-export function CopyValue({ value, label }: { value: string; label: string }) {
+export function CopyValue({ value, label }: Readonly<{ value: string; label: string }>) {
   const [feedback, setFeedback] = useState<{ value: string; message: string }>();
   const attempt = useRef(0);
 

@@ -9,7 +9,7 @@ import type { Alert, FeedDef, FeedProviderDef } from "../src/api/types";
 import { connections, queueStatus } from "./connections";
 import { initInvestigate, type Rule } from "./investigate";
 import type { FeedStatus, MatchKindCounts, RunRow, TypeCounts } from "../src/api/schema";
-import { baseProviderTotals, capturedStatus, feedTotals, HELD_CHANGE, HELD_ENTRIES, LISTED, latestProviderAccepted, nextProviderRunId, hex, iso, pageByKey, startBuild, type DemoState } from "./seed";
+import { baseProviderTotals, capturedStatus, feedTotals, HELD_CHANGE, HELD_ENTRIES, LISTED, latestProviderAccepted, nextProviderRunId, hex, iso, pageByKey, startBuild, type DemoRequest, type DemoState } from "./seed";
 
 interface Answer {
   status: number;
@@ -249,9 +249,11 @@ export function globMatches(pattern: string, path: string): boolean {
   return !!next[0];
 }
 
+const compareCodeUnits = (a: string, b: string): number => Number(a > b) - Number(a < b);
+
 /** Exclude only the deleted file, even when its name contains a literal star. */
 export function excludeFile(exclude: string[] | undefined, file: string): string[] {
-  const pattern = file.includes("*") ? file.replace(/[\\*]/g, "\\$&") : file;
+  const pattern = file.includes("*") ? file.replace(/[\\*]/g, String.raw`\$&`) : file;
   return [...new Set([...(exclude ?? []), pattern])];
 }
 
@@ -348,7 +350,7 @@ export const feedBlocks = (s: DemoState, feed: string) => s.logs.filter((r) => r
 
 /** core's listing: a folder's folders and files (`delimiter=/`), or a search of every path. */
 function listing(s: DemoState, l: Lists, p: FeedProviderDef, q: URLSearchParams) {
-  const files = [...(l.listing[p.id ?? ""] ?? [])].sort();
+  const files = [...(l.listing[p.id ?? ""] ?? [])].sort(compareCodeUnits);
   const feedOf = (file: string) => s.feeds.find((f) => f.provider === p.id && f.file === file)?.id ?? null;
   const row = (file: string) => ({ file, selected: selects(p, file), feed: feedOf(file) });
   const summary = files.length ? { files: files.length, whole: true } : null;
@@ -438,7 +440,7 @@ export function safetyChecks(s: DemoState, id: string) {
       const feeds = (b.def.feeds ?? []).map((f) => f.feed ?? "");
       const checked = { state: "checked", checked_at: iso(b.builtAt), limit: 2_000_000, pending: null, reason: null, over: null };
       const warn = feeds.filter((f) => warnOn(f).includes("warn-common"));
-      const allow = [...new Set(s.profiles.filter((p) => (p.block ?? []).includes(block)).flatMap((p) => p.allow ?? []))].sort();
+      const allow = [...new Set(s.profiles.filter((p) => (p.block ?? []).includes(block)).flatMap((p) => p.allow ?? []))].sort(compareCodeUnits);
       return [
         ...(warn.length ? [{ ...checked, bundle: block, reference: "warn-common", kind: "warn", feeds: warn, names: 31 }] : []),
         ...allow.map((a) => ({ ...checked, bundle: block, reference: a, kind: "allow", feeds, names: 12 })),
@@ -549,7 +551,8 @@ function manualFeed(s: DemoState, f: FeedDef, now: number) {
   return { status, runs };
 }
 
-export function lists(s: DemoState, method: string, path: string, seg: string[], q: URLSearchParams, body: unknown, now: number, publish: () => void): Answer | null {
+export function lists(s: DemoState, req: DemoRequest): Answer | null {
+  const { method, path, seg, q, body, now, publish } = req;
   const l = listsOf(s);
   // A bundle save may have taken a new feed in: its alert is resolved by then.
   reconcile(s);
@@ -662,7 +665,7 @@ export function lists(s: DemoState, method: string, path: string, seg: string[],
   // An admin ends the held update (API-NEEDS A-7): accept applies exactly the download reviewed.
   if (method === "POST" && seg[0] === "feeds" && seg[2] === "runs" && (seg[4] === "accept" || seg[4] === "discard")) {
     const f = s.feeds.find((x) => x.id === seg[1]);
-    if (!f || f.id !== "hagezi-pro" || seg[3] !== "12") return notFound("update");
+    if (f?.id !== "hagezi-pro" || seg[3] !== "12") return notFound("update");
     const done = s.ended[f.id];
     if (seg[4] === "accept") {
       if (done?.how === "discarded") return { status: 409, body: { error: { code: "conflict", message: "update 12 no longer waits" } } };

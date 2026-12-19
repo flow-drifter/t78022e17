@@ -128,7 +128,7 @@ function applyNumericEdgeSetting(
   const n = Number(raw);
   const unlimited = key === "logging.ssd_spool_max_mib" && (raw === "" || raw === null);
   if (!unlimited && (raw === "" || !Number.isInteger(n) || n < min || n > max)) {
-    throw Error(`${label} must be a whole number from ${min} to ${max}.`);
+    throw new Error(`${label} must be a whole number from ${min} to ${max}.`);
   }
   const [parent, leaf] = key.split(".") as [string, string?];
   const group = leaf ? (root[parent] as Record<string, unknown>) : root;
@@ -211,7 +211,7 @@ function parseControllerPin(raw: string): string {
 function parseControllerPayload(draft: ControllerDraft, hasExisting: boolean): ControllerPayload | undefined {
   if (!hasExisting && !draft.secret && !draft.url.trim()) return undefined;
   const parsedUrl = URL.parse(draft.url.trim());
-  if (!parsedUrl || parsedUrl.protocol !== "https:" || parsedUrl.href !== parsedUrl.origin + "/") {
+  if (parsedUrl?.protocol !== "https:" || parsedUrl.href !== parsedUrl.origin + "/") {
     throw new Error("Console URL must be https://host[:port] with no path, query, or credentials.");
   }
   if (!draft.secret) throw new Error("Select an API key secret for the UniFi controller.");
@@ -253,7 +253,7 @@ function ControllerConnectionFields({
   secretDisabled,
   lastRead,
   missing,
-}: {
+}: Readonly<{
   id: string;
   data: Data;
   ctx: DetailProps;
@@ -265,7 +265,7 @@ function ControllerConnectionFields({
   secretDisabled: boolean;
   lastRead?: NonNullable<NonNullable<Edge["connection"]>["last_read"]> | null;
   missing: string[];
-}) {
+}>) {
   const secretChoices = data.secrets.filter((s) => !s.owner);
   const storeChoices = data.stores.filter((s) => !s.owner);
   const hasControllerInput = Boolean(existingCtl || ctl.url.trim() || ctl.secret);
@@ -407,7 +407,7 @@ function ControllerConnectionFields({
   );
 }
 
-function ConnectToCore({ data }: { data: Data }) {
+function ConnectToCore({ data }: Readonly<{ data: Data }>) {
   return (
     <Section title="Connect to Core" icon={ServerCog}>
       <p>Use this address during setup and verify the fingerprint before trusting Core.</p>
@@ -417,7 +417,7 @@ function ConnectToCore({ data }: { data: Data }) {
   );
 }
 
-export function NewEdge({ ctx, cancel }: { ctx: DetailProps; cancel: () => void }) {
+export function NewEdge({ ctx, cancel }: Readonly<{ ctx: DetailProps; cancel: () => void }>) {
   const { demo, changed, go } = ctx;
   const [name, setName] = useState("");
   const [key, setKey] = useState("");
@@ -425,9 +425,9 @@ export function NewEdge({ ctx, cancel }: { ctx: DetailProps; cancel: () => void 
   const fingerprint = key.trim().replace(/=$/, "");
   const request = pending.find((p) => p.key === fingerprint);
   function add() {
-    if (!name.trim()) throw Error("Enter the edge name.");
+    if (!name.trim()) throw new Error("Enter the edge name.");
     if (!KEY_RE.test(key.trim()))
-      throw Error("Enter SHA256: followed by the 43-character fingerprint printed by picket-edge key.");
+      throw new Error("Enter SHA256: followed by the 43-character fingerprint printed by picket-edge key.");
     const id = demo.addEdge(name.trim(), fingerprint);
     changed("Edge registered");
     go("unifi", id);
@@ -505,12 +505,12 @@ function PendingEdgeChanges({
   nameField,
   connectionChanged,
   controllerFields,
-}: {
+}: Readonly<{
   nameChanged: boolean;
   nameField: ReactNode;
   connectionChanged: boolean;
   controllerFields: ReactNode;
-}) {
+}>) {
   if (!nameChanged && !connectionChanged) return null;
   return (
     <Section title="Pending change" icon={ServerCog}>
@@ -534,7 +534,7 @@ export function EdgeSettings({
   const view = demo.edgeView(edge.id);
   const { stored, inherited } = view;
 
-  const [draft, set] = useState(stored);
+  const [draft, setDraft] = useState(stored);
   // A controller-managed gateway has an independent UniFi alias.
   const [edgeName, setEdgeName] = useState(stored.name ?? "");
   const [name, setName] = edge.gateway ? ([edgeName, setEdgeName] as const) : ctx.nameDraft;
@@ -570,7 +570,7 @@ export function EdgeSettings({
       Reflect.deleteProperty(group, leaf ?? parent);
       if (leaf && !Object.keys(group).length) Reflect.deleteProperty(root, parent);
     } else group[leaf ?? parent] = value;
-    set(next);
+    setDraft(next);
   }
   function save() {
     const next = structuredClone(draft);
@@ -592,7 +592,7 @@ export function EdgeSettings({
       demo.connect(id, controllerPayload);
       setCtl(initialControllerDraft(controllerPayload));
     }
-    set(next);
+    setDraft(next);
     setName(next.name);
     setClear(false);
     setNewKey("");
@@ -663,7 +663,7 @@ export function EdgeSettings({
         cancel={() => {
           device?.cancel();
           setCtl(initialControllerDraft(existingCtl));
-          set(stored);
+          setDraft(stored);
           setName(stored.name ?? "");
           setClear(false);
           setNewKey("");
@@ -750,7 +750,7 @@ export function EdgeSettings({
     </>
   );
 }
-function EdgeActions({ edge, ctx }: Props) {
+function EdgeActions({ edge, ctx }: Readonly<Props>) {
   const edgePolicies = ctx.data.policies.filter((p) => p.edge === edge.id);
   const redirected = edgePolicies.filter((p) => p.redirect);
   const pendingCleanup = edgePolicies.filter((p) => p.nat.some((n) => n.state !== "verified"));
@@ -789,7 +789,7 @@ function EdgeActions({ edge, ctx }: Props) {
     </div>
   );
 }
-export function GuardStatus({ report }: { report: GuardReport }) {
+export function GuardStatus({ report }: Readonly<{ report: GuardReport }>) {
   const attention = report.status === "Not installed" || report.status === "Failed";
   return (
     <State attention={attention} tone={guardTone(report.status)}>
@@ -798,7 +798,7 @@ export function GuardStatus({ report }: { report: GuardReport }) {
   );
 }
 
-function GuardDetails({ edge, ctx }: Props) {
+function GuardDetails({ edge, ctx }: Readonly<Props>) {
   const report = edge.guard;
   const alert = ctx.data.alerts.find((a) => a.edge === edge.id && a.kind === "guard_missing" && a.state === "open");
   if (report.status === "Not installed")
@@ -844,7 +844,7 @@ function GuardDetails({ edge, ctx }: Props) {
   );
 }
 
-function EdgeConnectivity({ edge, ctx }: Props) {
+function EdgeConnectivity({ edge, ctx }: Readonly<Props>) {
   if (edge.online) {
     return (
       <Section title="Picket edge" action={<State tone="green">Online</State>}>
@@ -882,7 +882,7 @@ function EdgeConnectivity({ edge, ctx }: Props) {
   );
 }
 
-export function EdgeDetails({ edge, ctx }: Props) {
+export function EdgeDetails({ edge, ctx }: Readonly<Props>) {
   const networks = ctx.data.networks.filter((n) => n.edge === edge.id);
   const { delay } = edge;
   return (
@@ -925,7 +925,7 @@ export function EdgeDetails({ edge, ctx }: Props) {
     </>
   );
 }
-export function StandaloneGateway({ edge, ctx }: Props) {
+export function StandaloneGateway({ edge, ctx }: Readonly<Props>) {
   return (
     <Panels
       tab={ctx.tab}

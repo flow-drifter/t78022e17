@@ -32,7 +32,7 @@ const ok = (body: unknown): Answer => ({ status: 200, body });
 type Rec = Record<string, unknown>;
 
 /** A lookup provider's managed fields (features/lists/inherit.ts `LOOKUP_LAYERS`): never a layer. */
-const LOOKUP_MANAGED = ["id", "name", "module", "preset", "cache_generation", "last_self_test"];
+const LOOKUP_MANAGED = new Set(["id", "name", "module", "preset", "cache_generation", "last_self_test"]);
 
 /**
  * The preset layer a `dns` draft's reference gives, as core's presets build it (the captured
@@ -83,8 +83,8 @@ function lookupDraft(fixtures: Record<string, unknown>, module: string, body: un
   if (preset === undefined) return null;
   const defaults = (fixtures["POST /lookup-providers/resolve (dns)"] as { body: { inherited: Rec } }).body.inherited;
   const base = module === "dns" ? defaults : { ...defaults, config: { method: "GET" } };
-  const managed = Object.fromEntries(Object.entries(draft).filter(([k]) => LOOKUP_MANAGED.includes(k)));
-  const overrides = Object.fromEntries(Object.entries(draft).filter(([k]) => !LOOKUP_MANAGED.includes(k)));
+  const managed = Object.fromEntries(Object.entries(draft).filter(([k]) => LOOKUP_MANAGED.has(k)));
+  const overrides = Object.fromEntries(Object.entries(draft).filter(([k]) => !LOOKUP_MANAGED.has(k)));
   const { inherited, effective, provenance } = resolveLayers(base, preset, overrides);
   const title = ({ quad9: "Quad9", "cloudflare-security": "Cloudflare Security" } as Record<string, string>)[preset?.id ?? ""] ?? "NextDNS";
   return {
@@ -106,7 +106,7 @@ function settle(s: DemoState, now: number) {
   for (const b of s.bundles) settleBuild(s, b, now);
   for (const e of s.edges) {
     const c = s.config[e.def.id ?? ""];
-    if (c && c.activeAt === null && e.online && now >= c.namedAt + APPLY_MS - PUBLISH_MS) c.activeAt = c.namedAt + APPLY_MS - PUBLISH_MS;
+    if (c?.activeAt === null && e.online && now >= c.namedAt + APPLY_MS - PUBLISH_MS) c.activeAt = c.namedAt + APPLY_MS - PUBLISH_MS;
   }
 }
 
@@ -182,6 +182,13 @@ function edgeView(e: DemoState["edges"][number], s: DemoState) {
   return { ...e.def, logging: { ...e.def.logging, retention_h: demoRetentionH(s) }, status: { conditions: [], edge: e.def.id, last_seen: lastSeenOf(e), online: e.online }, gateway_id: gatewayOf(s, e.def.id) };
 }
 
+function responseRecords(r: LogRecord): string[] {
+  const question = `;${r.qname} IN ${r.qtype}`;
+  if (r.decision === "allow") return [question, `${r.qname} 120 IN A 203.0.113.10`];
+  if (r.decision === "block") return [question, `${r.qname} 10 IN A 0.0.0.0`];
+  return [question];
+}
+
 function detailOf(s: DemoState, r: LogRecord) {
   const listed = LISTED[r.qname];
   const blocked = r.decision === "block" && listed;
@@ -207,7 +214,7 @@ function detailOf(s: DemoState, r: LogRecord) {
       source: r.decision === "allow" ? "answer" : "response",
       incomplete: false,
       wire: null,
-      records: r.decision === "allow" ? [`;${r.qname} IN ${r.qtype}`, `${r.qname} 120 IN A 203.0.113.10`] : r.decision === "block" ? [`;${r.qname} IN ${r.qtype}`, `${r.qname} 10 IN A 0.0.0.0`] : [`;${r.qname} IN ${r.qtype}`],
+      records: responseRecords(r),
       rcode: r.rcode,
       tc: false,
     },
@@ -248,8 +255,15 @@ function top(records: LogRecord[], key: (r: LogRecord) => string | null | undefi
     .map(([k, v]) => ({ key: k, count: v.count, ...(v.bundle ? { bundle: v.bundle } : {}) }));
 }
 
+function decisionStepSeconds(span: number): number {
+  if (span <= 3600) return 60;
+  if (span <= 21_600) return 300;
+  if (span <= 86_400) return 900;
+  return 3600;
+}
+
 function decisionLines(records: LogRecord[], span: number, now: number) {
-  const step = span <= 3600 ? 60 : span <= 21_600 ? 300 : span <= 86_400 ? 900 : 3600;
+  const step = decisionStepSeconds(span);
   const start = Math.floor((now / 1000 - span) / step) * step;
   const buckets = Math.ceil(span / step);
   return {
@@ -265,6 +279,12 @@ function decisionLines(records: LogRecord[], span: number, now: number) {
       return { name: "decisions", labels: { decision: d }, edge: null, points };
     }),
   };
+}
+
+function qnameMatches(name: string, qname: string, match: string): boolean {
+  if (match === "exact") return name === qname;
+  if (match === "suffix") return name === qname || name.endsWith(`.${qname}`);
+  return name.includes(qname);
 }
 
 function matching(s: DemoState, q: URLSearchParams) {
@@ -284,10 +304,7 @@ function matching(s: DemoState, q: URLSearchParams) {
     if (q.get("decision") && r.decision !== q.get("decision")) return false;
     if (q.get("profile") && r.profile !== q.get("profile")) return false;
     if (q.get("bundle") && (r.reason as { bundle?: string } | null)?.bundle !== q.get("bundle")) return false;
-    if (qname) {
-      const n = r.qname.toLowerCase();
-      if (match === "exact" ? n !== qname : match === "suffix" ? n !== qname && !n.endsWith(`.${qname}`) : !n.includes(qname)) return false;
-    }
+    if (qname && !qnameMatches(r.qname.toLowerCase(), qname, match)) return false;
     return true;
   });
 }
@@ -374,6 +391,13 @@ function offlineCutoffOf(edgeEntry: DemoState["edges"][number] | undefined): num
   return lastSeen === null ? -Infinity : Date.parse(lastSeen);
 }
 
+function metricScale(name: string): number {
+  if (name.includes("block")) return 12;
+  if (name.includes("allow")) return 60;
+  if (name.includes("ms") || name.includes("p9") || name.includes("p5")) return 20;
+  return 6;
+}
+
 function metrics(s: DemoState, q: URLSearchParams, range: ResolvedRange) {
   const step = range.stepS;
   const start = range.explicit
@@ -388,7 +412,7 @@ function metrics(s: DemoState, q: URLSearchParams, range: ResolvedRange) {
   const offlineCutoff = offlineCutoffOf(edgeEntry);
   const names = (q.get("series") ?? "").split(",").filter(Boolean);
   const series = names.map((name, k) => {
-    const scale = name.includes("block") ? 12 : name.includes("allow") ? 60 : name.includes("ms") || name.includes("p9") || name.includes("p5") ? 20 : 6;
+    const scale = metricScale(name);
     const points: [number, number | null][] = Array.from({ length: n }, (_, i) => {
       const ts = start + i * step;
       if (offlineCutoff !== null && (ts + step) * 1000 > offlineCutoff) return [ts, null];
@@ -485,11 +509,12 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
 
   if (seg[0] === "unifi") return uniFi(s, method, seg, q, body, now);
 
+  const req = { method, path, seg, q, body, now, publish: () => publishConfig(s, now) };
   // Profiles, trials and the change journal (demo/protect.ts).
-  const protection = protect(s, method, path, seg, q, body, now, () => publishConfig(s, now));
+  const protection = protect(s, req);
   if (protection) return protection;
   // Feed providers, their review and the feeds they add (demo/lists.ts).
-  const listed = lists(s, method, path, seg, q, body, now, () => publishConfig(s, now));
+  const listed = lists(s, req);
   if (listed) return listed;
 
   if (method === "GET") {

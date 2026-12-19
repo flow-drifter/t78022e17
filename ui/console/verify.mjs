@@ -627,7 +627,7 @@ try {
   const firstHeight = async () => (await at(".grid tbody tr").first().boundingBox()).height;
   const normalHeight = await firstHeight();
   await account.click();
-  assert.match(await at(".account-label").innerText(), /Picket v[0-9]+\./);
+  assert.match(await at(".account-label").innerText(), /Picket v\d+\./);
   await density.click();
   assert.equal(await density.getAttribute("aria-checked"), "true");
   assert.ok((await firstHeight()) < normalHeight);

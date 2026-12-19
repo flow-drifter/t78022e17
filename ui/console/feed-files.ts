@@ -101,7 +101,7 @@ export type SourceRow = {
 
 export function sourceRows(source: string, format: FeedFormat) {
   const rows: SourceRow[] = [];
-  const eol = source.match(/\r?\n/)?.[0] ?? "\n";
+  const eol = /\r?\n/.exec(source)?.[0] ?? "\n";
   const header = source.startsWith("\ufeff") ? "\ufeff" : "";
   let prefix = "";
   for (const raw of source.slice(header.length).split(/(?<=\n)/)) {
@@ -111,7 +111,7 @@ export function sourceRows(source: string, format: FeedFormat) {
       continue;
     }
     const indent = raw.indexOf(value);
-    const marker = isComment(value, format) ? value.match(/^.\s*/)?.[0] : undefined;
+    const marker = isComment(value, format) ? /^.\s*/.exec(value)?.[0] : undefined;
     rows.push({
       text: value.slice(marker?.length ?? 0),
       comment: !!marker,
@@ -161,7 +161,7 @@ export function writeSource(rows: SourceRow[], format: FeedFormat, { header, eol
 }
 
 export function appendSource(base: string, extra: string) {
-  const separator = !base || base.endsWith("\n") ? "" : base.match(/\r?\n/)?.[0] ?? "\n";
+  const separator = !base || base.endsWith("\n") ? "" : /\r?\n/.exec(base)?.[0] ?? "\n";
   return base + separator + extra;
 }
 
@@ -210,24 +210,24 @@ function isSingleLineRawEntry(entry: unknown): entry is { raw: string } {
 function parseJsonExportLines(input: string, declaredMispType?: string) {
   const json: unknown = JSON.parse(input);
   if (!json || typeof json !== "object" || !("picket_feed_export" in json) || !("entries" in json)) {
-    throw Error("Choose a valid Picket JSON export.");
+    throw new Error("Choose a valid Picket JSON export.");
   }
   const { picket_feed_export, entries } = json;
   if (picket_feed_export !== 1 || !Array.isArray(entries) || !entries.every(isSingleLineRawEntry)) {
-    throw Error("Choose a valid Picket JSON export.");
+    throw new Error("Choose a valid Picket JSON export.");
   }
   return { lines: entries.map((e) => e.raw), mispType: declaredMispType };
 }
 
 function parseMispWarningListLines(input: string, kind: string) {
-  if (kind !== "misp-export" && kind !== "misp-list") throw Error("Choose a MISP warning list in JSON format.");
+  if (kind !== "misp-export" && kind !== "misp-list") throw new Error("Choose a MISP warning list in JSON format.");
   const json: unknown = JSON.parse(input);
   if (!json || typeof json !== "object" || !("list" in json) || !("type" in json) || typeof json.type !== "string") {
-    throw Error("Choose a MISP warning list in JSON format.");
+    throw new Error("Choose a MISP warning list in JSON format.");
   }
   const { type, list } = json;
   if (!Array.isArray(list) || !list.every((line: unknown): line is string => typeof line === "string" && !/[\r\n]/.test(line))) {
-    throw Error("The warning list must contain single-line strings.");
+    throw new Error("The warning list must contain single-line strings.");
   }
   return { lines: list, mispType: type };
 }
@@ -238,15 +238,15 @@ function extractImportLines(input: string, withoutBom: string, format: FeedForma
   if (kind === "json-export") return parseJsonExportLines(withoutBom, declaredMispType);
   if (format === "misp-warninglist") return parseMispWarningListLines(withoutBom, kind);
   if (kind === "file-export" || kind === "list") return { lines: input.split(/\r?\n/), mispType: undefined };
-  throw Error("Choose a list or a Picket export.");
+  throw new Error("Choose a list or a Picket export.");
 }
 
 function validateMispType(mispType: string | undefined, target: ParseTarget | undefined, replace: boolean) {
   if (!mispType || !MISP_TYPES.has(mispType)) {
-    throw Error("Choose a MISP list of type hostname, string, cidr, substring or regex.");
+    throw new Error("Choose a MISP list of type hostname, string, cidr, substring or regex.");
   }
   if (!replace && target?.mispType && target.mispType !== mispType) {
-    throw Error("Only lists of the same MISP type can be merged.");
+    throw new Error("Only lists of the same MISP type can be merged.");
   }
 }
 
@@ -257,7 +257,7 @@ function collectImportedRules(lines: string[], format: FeedFormat, mispType?: st
     if (!mispType && (!text || isComment(text, format))) continue;
     const value = ruleValue(text, format);
     const rule = value.trim() && parseRule(value, format, mispType);
-    if (!rule) throw Error(`Unsupported ${format} rule on line ${(i + 1)}. No changes made.`);
+    if (!rule) throw new Error(`Unsupported ${format} rule on line ${(i + 1)}. No changes made.`);
     rules.set(value, rule);
   }
   return [...rules.values()];
@@ -267,10 +267,10 @@ export function parseList(input: string, format: FeedFormat, target?: ParseTarge
   const withoutBom = textWithoutBom(input);
   const { kind, declared } = inspectImport(withoutBom);
   const exported = kind === "json-export" || kind === "file-export" || kind === "misp-export";
-  if (target?.provider && !exported) throw Error("Provider feeds require a Picket export.");
-  if (exported && !declared?.format) throw Error("The export is missing its feed format.");
+  if (target?.provider && !exported) throw new Error("Provider feeds require a Picket export.");
+  if (exported && !declared?.format) throw new Error("The export is missing its feed format.");
   const mismatch = importMismatch(declared, { ...target, format: target?.format ?? format });
-  if (mismatch) throw Error(mismatch);
+  if (mismatch) throw new Error(mismatch);
   const { lines, mispType } = extractImportLines(input, withoutBom, format, kind, declared?.misp_type);
   if (format === "misp-warninglist") validateMispType(mispType, target, replace);
   const rules = collectImportedRules(lines, format, mispType);
@@ -278,7 +278,7 @@ export function parseList(input: string, format: FeedFormat, target?: ParseTarge
   if (!rules.length) {
     const isTextImport = kind === "list" || kind === "file-export";
     const commentsOnly = isTextImport && (!target || replace) && importedSource(input, format)?.trim();
-    if (!commentsOnly) throw Error("Include at least one rule.");
+    if (!commentsOnly) throw new Error("Include at least one rule.");
   }
   return rules;
 }
