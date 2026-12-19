@@ -143,3 +143,14 @@ it("retains authentication schemes when clearing and reselecting secrets before 
     config: { ...config, headers: { authorization: config.headers.authorization, "X-Other": "Basic ${secret:new-key}" } },
   }]));
 });
+
+it("keeps the active header input when removing a preceding row", async () => {
+  editProvider("http", { url: "https://lists.example/", headers: { Accept: "text/plain" } });
+  fireEvent.click(await screen.findByRole("button", { name: "Add header" }));
+  const input = screen.getByLabelText("Header 2 name");
+  input.focus();
+  await change("Header 2 name", "X-Key");
+  fireEvent.click(screen.getAllByRole("button", { name: "Remove header" })[0]!);
+  expect(screen.getByLabelText("Header 1 name")).toHaveFocus();
+  expect(screen.getByLabelText("Header 1 name")).toHaveValue("X-Key");
+});

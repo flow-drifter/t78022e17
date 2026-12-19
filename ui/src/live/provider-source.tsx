@@ -6,10 +6,12 @@ import { LITERAL_HEADERS, schemedReference, schemedSecretOf } from "@/lib/secret
 import { ARCHIVE_FORMATS } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { Choice, Note } from "../../console/primitives";
-import { asRecord, asString, omitKey } from "./helpers";
+import { asRecord, asString, generateRuleUuidHex, omitKey } from "./helpers";
 import { buildSecretOptions, buildStoreOptions } from "./references";
 
-type Header = { name: string; value: string; original?: string; authorization?: boolean };
+// Saved rows keep their original name as the ID through edits. A colon cannot occur
+// in an HTTP header name, so new rows have a separate set of keys.
+type Header = { id: string; name: string; value: string; authorization?: boolean };
 type Field = "url" | "owner" | "repo" | "branch" | "token" | "archive" | "suricata_version" | "base_url" | "min_risk_score";
 
 export interface SourceDraft {
@@ -89,7 +91,7 @@ export function ProviderSource({
   const routes = (proxies.data ?? []).filter((p) => p.reachable_from?.core !== false);
   const baseHeaders = draft.headers?.base ?? asRecord(saved.headers);
   const savedHeaders = Object.entries(baseHeaders).map(([name, value]) => ({
-    name, value: asString(value), original: asString(value), authorization: name.toLowerCase() === "authorization",
+    id: name, name, value: asString(value), authorization: name.toLowerCase() === "authorization",
   }));
   const headers = draft.headers?.rows ?? savedHeaders;
   const auth = headers.find((h) => h.authorization);
@@ -192,16 +194,16 @@ export function ProviderSource({
           <div className="field">
             <span>Authorization header secret (optional)</span>
             {credential("Credential secret", auth?.value ?? "", (value) => {
-              if (!auth) changeHeaders([...headers, { name: "Authorization", value, authorization: true }]);
-              else if (!value && auth.original === undefined) changeHeaders(headers.filter((h) => h !== auth));
+              if (!auth) changeHeaders([...headers, { id: ":auth", name: "Authorization", value, authorization: true }]);
+              else if (!value && !Object.hasOwn(baseHeaders, auth.id)) changeHeaders(headers.filter((h) => h !== auth));
               else changeHeaders(headers.map((h) => h === auth ? { ...h, value } : h));
-            }, true, auth?.original)}
+            }, true, auth && baseHeaders[auth.id])}
           </div>
           {headers.map((row, i) => {
             if (row === auth) return null;
             const change = (patch: Partial<Header>) => changeHeaders(headers.map((h) => h === row ? { ...h, ...patch } : h));
             return (
-              <div className="field" key={i}>
+              <div className="field" key={row.id}>
                 <span>Custom header</span>
                 <input aria-label={`Header ${i + 1} name`} value={row.name} placeholder="Header name" onChange={(e) => {
                   const name = e.target.value;
@@ -209,14 +211,14 @@ export function ProviderSource({
                 }} />
                 {literal(row.name)
                   ? <input aria-label={`Header ${i + 1} value`} value={row.value} onChange={(e) => change({ value: e.target.value })} />
-                  : credential(`Header ${i + 1} secret`, row.value, (value) => change({ value }), false, row.original)}
+                  : credential(`Header ${i + 1} secret`, row.value, (value) => change({ value }), false, baseHeaders[row.id])}
                 <button type="button" className="text-link" onClick={() => changeHeaders(headers.filter((h) => h !== row))}>
                   Remove header
                 </button>
               </div>
             );
           })}
-          <button type="button" className="action secondary" onClick={() => changeHeaders([...headers, { name: "", value: "" }])}>
+          <button type="button" className="action secondary" onClick={() => changeHeaders([...headers, { id: `:${generateRuleUuidHex()}`, name: "", value: "" }])}>
             Add header
           </button>
         </>
