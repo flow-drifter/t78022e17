@@ -27,6 +27,7 @@ import { CoverageDetails, IdsIntegration } from "./ids";
 import { SystemStatus } from "./status";
 import { fieldPath, settingIndex, revealSetting, type SettingHit } from "./setting-search";
 import { SystemSettings, settingsSections } from "./settings";
+import { handleFinderInputKey } from "./finder-input";
 import { icons } from "./icons";
 import { Details } from "./details";
 import { Collection, type ListFilters } from "./collections";
@@ -418,16 +419,7 @@ function Finder({
               placeholder={chosen ? "Search " + lowerLabel(pages[chosen.page]) : "Search pages, settings, devices and queries"}
               value={chosen ? object : term}
               onChange={(e) => (chosen ? setObject : setTerm)(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  e.currentTarget.parentElement?.nextElementSibling?.querySelector<HTMLElement>("a,button")?.click();
-                }
-                if (e.key === "ArrowDown") {
-                  e.preventDefault();
-                  e.currentTarget.parentElement?.nextElementSibling?.querySelector<HTMLElement>("a,button")?.focus();
-                }
-              }}
+              onKeyDown={handleFinderInputKey}
             />
             <Dialog.Close className="icon" aria-label="Close search">
               <X />

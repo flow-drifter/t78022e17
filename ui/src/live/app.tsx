@@ -23,6 +23,7 @@ import { useUnifiClients, useUnifiDevices, useUnifiNetworkPolicies, useUnifiNetw
 import type { Alert } from "@/api/types";
 import { escapeControl } from "@/lib/text";
 import { hasDraft, useDiscardPrompt } from "../../console/drafts";
+import { handleFinderInputKey } from "../../console/finder-input";
 import { icons } from "../../console/icons";
 import { AlertIcon, Note } from "../../console/primitives";
 import {
@@ -103,17 +104,6 @@ function moveFinderFocus(e: ReactKeyboardEvent<HTMLElement>, input: HTMLInputEle
   const prev = target.previousElementSibling;
   if (prev?.matches("a,button")) (prev as HTMLElement).focus();
   else input?.focus();
-}
-
-function handleFinderInputKey(e: ReactKeyboardEvent<HTMLInputElement>) {
-  const list = e.currentTarget.parentElement?.nextElementSibling;
-  if (e.key === "Enter") {
-    e.preventDefault();
-    list?.querySelector<HTMLElement>("a,button")?.click();
-  } else if (e.key === "ArrowDown") {
-    e.preventDefault();
-    list?.querySelector<HTMLElement>("a,button")?.focus();
-  }
 }
 
 function LiveFinderRow({
