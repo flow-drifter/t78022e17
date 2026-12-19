@@ -209,38 +209,56 @@ pub(crate) async fn run_retention(c: &common::Core) {
 }
 
 /// #149: a run frees the free pages past the reserve kept for reuse, a whole batch per vacuum
-/// step (one `execute_batch` freed a single page per step), checkpoints the WAL, which truncates
-/// it (its sizes are read on the writer just before and after, so nothing else touches it in
-/// between), and reports what it did.
-#[tokio::test(flavor = "multi_thread")]
+/// step, and truncates the WAL. A live core's background readers can legitimately defer
+/// truncation, so run the job on initialized databases without starting the server.
+#[tokio::test]
 async fn a_run_reclaims_free_pages_down_to_the_reserve_and_shrinks_the_wal() {
-    let c = common::start_core(Some(serde_json::json!({"web": {"tls": "off"}}))).await;
-    common::settled(&c).await;
+    use picket_core::db::{Db, DbOptions};
+    use picket_core::retention::{Retention, RetentionJob};
+    use picket_core::scheduler::{HeavyJob, Step};
+    use std::sync::Arc;
+
+    let (dir, ..) = common::init_dir();
+    let db = Db::open(DbOptions::core(dir.path())).unwrap();
+    let metrics_db = Db::open(DbOptions::metrics(dir.path())).unwrap();
+    let settings = db.read(picket_core::settings::load).await.unwrap();
+    let config = picket_core::config::ConfigStore::new(db.clone(), None, settings);
+    let clock = Arc::new(picket_core::clock::Clock::new());
+    clock.pin(true);
+    let retention = Retention::default();
+    let run = async || {
+        let mut job = RetentionJob::new(
+            db.clone(),
+            metrics_db.clone(),
+            clock.clone(),
+            config.clone(),
+            retention.clone(),
+            Arc::default(),
+            false,
+        );
+        while job.step().await.unwrap() == Step::More {}
+        retention
+            .last_maintenance()
+            .expect("the run reported its maintenance")
+    };
+
     // About 80 MB of rows in one transaction, then gone: free pages, and a WAL that held the
     // whole transaction, past the 64 MiB kept for reuse (without `journal_size_limit` it would
     // keep that size).
-    c.state
-        .db
-        .write(|conn| {
-            conn.execute_batch(
-                "BEGIN;
-                 WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40000)
-                 INSERT INTO config_changes(at, entity, entity_id, diff_json)
-                   SELECT '2000-01-01T00:00:00.000000Z', 'test', 'big', hex(randomblob(1000)) FROM n;
-                 COMMIT;
-                 DELETE FROM config_changes WHERE entity = 'test';",
-            )?;
-            Ok::<_, anyhow::Error>(())
-        })
-        .await
-        .unwrap();
-    run_retention(&c).await;
-    assert_eq!(c.state.scheduler.heavy.stats().failed, 0);
-    let m = c
-        .state
-        .retention
-        .last_maintenance()
-        .expect("the run reported its maintenance");
+    db.write(|conn| {
+        conn.execute_batch(
+            "BEGIN;
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40000)
+             INSERT INTO config_changes(at, entity, entity_id, diff_json)
+               SELECT '2000-01-01T00:00:00.000000Z', 'test', 'big', hex(randomblob(1000)) FROM n;
+             COMMIT;
+             DELETE FROM config_changes WHERE entity = 'test';",
+        )?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .unwrap();
+    let m = run().await;
     assert!(m.freelist_before > 2 * m.reserve + 2_000, "{m:?}");
     assert_eq!(m.freelist_after, m.freelist_before - m.pages_freed, "{m:?}");
     assert!(m.freelist_after <= m.reserve, "down to the reserve: {m:?}");
@@ -262,8 +280,7 @@ async fn a_run_reclaims_free_pages_down_to_the_reserve_and_shrinks_the_wal() {
         (m.wal_bytes_before, m.wal_bytes_after)
     );
     // Nothing more to free: the next run leaves the reserve alone.
-    run_retention(&c).await;
-    let again = c.state.retention.last_maintenance().unwrap();
+    let again = run().await;
     assert_eq!(again.pages_freed, 0, "{again:?}");
 }
 
@@ -324,7 +341,10 @@ async fn the_reserve_keeps_room_for_the_last_days_builds() {
     assert_eq!(gauge("freed"), Some(m.pages_freed as f64 * page));
     assert_eq!(gauge("free_after"), Some(m.freelist_after as f64 * page));
     assert_eq!(gauge("wal_before"), Some(m.wal_bytes_before as f64));
-    assert_eq!(gauge("wal_after"), Some(0.0));
+    // A busy checkpoint leaves the WAL in place. Later writes can grow it again after truncation.
+    let cp = m.checkpoint.expect("checkpointed");
+    let expected = if cp.busy { cp.wal_bytes_before } else { 0 };
+    assert_eq!(gauge("wal_after"), Some(expected as f64));
 }
 
 async fn config_changes_named(c: &common::Core, id: &str) -> i64 {
