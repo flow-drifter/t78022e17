@@ -104,6 +104,10 @@ export type Station = (ClientView | DeviceView) & { id: string; mac: string; nam
 type ProfileSettings = ProfileDef & { dns_name?: string };
 export type Profile = ProfileSettings & { id: string; name: string };
 export const isDnsLabel = (label: string) => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(label);
+export function coreHosts(names: readonly string[] | undefined, zones: readonly string[]): [string, ...string[]] {
+  const [first, ...rest] = (names ?? []).filter(Boolean);
+  return first ? [first, ...rest] : [`picket.${zones[0] ?? "home.arpa"}`];
+}
 export type Net = NetworkView & { id: string; name: string };
 export const defaultGrace = 120;
 const services = schema.components.schemas.Settings.properties;
@@ -1429,6 +1433,7 @@ export function session() {
       regex: special ? source.filter((r) => r.recordKind === "regex").length : undefined,
     };
   }
+  const ca = { zones: ["home.arpa"], version: 1, needsDownload: false };
   return {
     listing,
     detectedFormat,
@@ -1480,7 +1485,7 @@ export function session() {
       fetchDiagnosticPages(api, path, process, q, gaps, records);
       return { records, gaps };
     },
-    ca: { zones: ["home.arpa"], version: 1, needsDownload: false },
+    ca,
     canGrant,
     dependencies,
     lookupUsers,
@@ -1666,7 +1671,7 @@ export function session() {
       const feeds = state.feeds.map(buildFeedView);
       const view = api("/settings") as import("../src/api/schema").SettingsView;
       const origin = new URL(required((sample["/identity"] as IdentityInfo).services.downloads, "download origin"));
-      if (view.settings.web?.names?.[0]) origin.hostname = view.settings.web.names[0];
+      origin.hostname = coreHosts(view.settings.web?.names, ca.zones)[0];
       origin.port = String(view.settings.web?.port);
       const adminUrl = origin.origin;
       origin.port = String(view.settings.downloads?.port);

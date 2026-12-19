@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArchiveArrowUp,
   Download,
@@ -10,7 +10,7 @@ import {
   Terminal,
 } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
-import { download } from "@/api/http";
+import { download, saveBlob } from "@/api/http";
 import {
   RotationAnswerLost,
   StaleRoot,
@@ -24,6 +24,8 @@ import type { ListenerCertState, ListenerCertView, RecoveryOperation, SettingsVi
 import { formatBytes } from "@/lib/format";
 import { isDnsLabel } from "@/lib/ids";
 import { isIpAddress } from "@/lib/ip";
+import { derFingerprint, rootCertificate, type RootCertificate } from "@/lib/pem";
+import { offlineRecoveryCommand } from "@/lib/recovery";
 import { escapeControl } from "@/lib/text";
 import { CopyValue } from "../../console/copy";
 import { FactList, Note, SettingsGroup, State } from "../../console/primitives";
@@ -111,13 +113,11 @@ interface ReviewSnapshot {
 }
 
 function downloadPemLocally(pem: string) {
-  const blob = new Blob([pem], { type: "application/x-pem-file" });
-  const href = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = href;
-  link.download = "picket-lan-ca.pem";
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(href), 1000);
+  saveBlob(new Blob([pem], { type: "application/x-pem-file" }), "picket-lan-ca.pem");
+}
+
+function downloadDerLocally(der: Uint8Array) {
+  saveBlob(new Blob([new Uint8Array(der)], { type: "application/x-x509-ca-cert" }), "picket-lan-ca.crt");
 }
 
 interface ZoneHostImpact {
@@ -180,29 +180,39 @@ function ZoneHostnameWarning({ impact, overwrite = false }: Readonly<{ impact: Z
 }
 
 function LanCaDownloadActions({
-  availablePem,
+  hasAvailablePem,
+  validRoot,
+  readyRoot,
+  rootInvalid,
   pemHref,
   crtHref,
   httpFallback,
   needsDownload,
-  onDownloaded,
+  onDownloadRequested,
 }: Readonly<{
-  availablePem: string;
+  hasAvailablePem: boolean;
+  validRoot: RootCertificate | null;
+  readyRoot: RootCertificate | null;
+  rootInvalid: boolean;
   pemHref: string | null;
   crtHref: string | null;
   httpFallback: string | null;
   needsDownload: boolean;
-  onDownloaded: () => void;
+  onDownloadRequested: () => void;
 }>) {
+  if (rootInvalid) return null;
+
   function renderPemAction() {
-    if (availablePem) {
+    if (validRoot) {
       return (
         <button
           type="button"
-          className={"action " + (needsDownload || !crtHref ? "primary" : "secondary")}
+          className={"action " + (needsDownload ? "primary" : "secondary")}
+          disabled={!readyRoot}
           onClick={() => {
-            downloadPemLocally(availablePem);
-            onDownloaded();
+            if (!readyRoot) return;
+            downloadPemLocally(readyRoot.pem);
+            onDownloadRequested();
           }}
         >
           <Download size={15} />
@@ -210,10 +220,37 @@ function LanCaDownloadActions({
         </button>
       );
     }
-    if (!pemHref) return null;
+    if (hasAvailablePem || !pemHref) return null;
     return (
-      <a className="action secondary" href={pemHref} download="picket-lan-ca.pem" onClick={onDownloaded}>
+      <a className="action secondary" href={pemHref} download="picket-lan-ca.pem" onClick={onDownloadRequested}>
         Download PEM
+      </a>
+    );
+  }
+
+  function renderCrtAction() {
+    if (validRoot) {
+      return (
+        <button
+          type="button"
+          className={"action " + (needsDownload ? "secondary" : "primary")}
+          disabled={!readyRoot}
+          onClick={() => {
+            if (!readyRoot) return;
+            downloadDerLocally(readyRoot.der);
+            onDownloadRequested();
+          }}
+        >
+          <Download size={15} />
+          Download CRT
+        </button>
+      );
+    }
+    if (hasAvailablePem || !crtHref) return null;
+    return (
+      <a className="action primary" href={crtHref} download="picket-lan-ca.crt" onClick={onDownloadRequested}>
+        <Download size={15} />
+        Download CRT
       </a>
     );
   }
@@ -221,19 +258,9 @@ function LanCaDownloadActions({
   return (
     <div className="row">
       {renderPemAction()}
-      {crtHref && (
-        <a
-          className={"action " + (needsDownload && availablePem ? "secondary" : "primary")}
-          href={crtHref}
-          download="picket-lan-ca.crt"
-          onClick={onDownloaded}
-        >
-          <Download size={15} />
-          Download CRT
-        </a>
-      )}
+      {renderCrtAction()}
       {httpFallback && httpFallback !== crtHref && (
-        <a className="action secondary" href={httpFallback} download="picket-lan-ca.crt" onClick={onDownloaded}>
+        <a className="action secondary" href={httpFallback} download="picket-lan-ca.crt" onClick={onDownloadRequested}>
           Download CRT (HTTP)
         </a>
       )}
@@ -244,7 +271,7 @@ function LanCaDownloadActions({
 type RotationErrorOutcome =
   | { kind: "stale_root"; error: StaleRoot }
   | { kind: "stale_settings"; error: StaleSettings }
-  | { kind: "rotated_after_drop"; pem: string | null }
+  | { kind: "rotated_after_drop"; fingerprint: string; pem: string | null }
   | { kind: "message"; message: string; clearReview: boolean };
 
 function classifyRotationError(e: unknown, snapFrom: string): RotationErrorOutcome {
@@ -253,7 +280,7 @@ function classifyRotationError(e: unknown, snapFrom: string): RotationErrorOutco
   if (e instanceof RotationAnswerLost) {
     const nowFp = e.now?.lanca.fingerprint;
     if (nowFp && nowFp !== snapFrom) {
-      return { kind: "rotated_after_drop", pem: e.now.lanca.pem || null };
+      return { kind: "rotated_after_drop", fingerprint: nowFp, pem: e.now.lanca.pem || null };
     }
     const message = nowFp
       ? "Connection dropped before Core's reply arrived, and the current root is unchanged. Review again before retrying."
@@ -293,22 +320,32 @@ function LanCaRootSection({
   clockSynced,
   needsDownload,
   rotatedFrom,
-  availablePem,
+  hasAvailablePem,
+  validRoot,
+  readyRoot,
+  rootError,
+  subtleUnavailable,
   pemHref,
   crtHref,
   httpFallback,
-  onDownloaded,
+  onDownloadRequested,
+  onConfirmDownloaded,
 }: Readonly<{
   view: SettingsView;
   currentFp: string;
   clockSynced: boolean;
   needsDownload: boolean;
   rotatedFrom: string | null;
-  availablePem: string;
+  hasAvailablePem: boolean;
+  validRoot: RootCertificate | null;
+  readyRoot: RootCertificate | null;
+  rootError: string | null;
+  subtleUnavailable: boolean;
   pemHref: string | null;
   crtHref: string | null;
   httpFallback: string | null;
-  onDownloaded: () => void;
+  onDownloadRequested: () => void;
+  onConfirmDownloaded: () => void;
 }>) {
   return (
     <section>
@@ -325,23 +362,49 @@ function LanCaRootSection({
           </p>
         </Note>
       )}
+      {rootError && (
+        <div role="alert">
+          <Note severity="critical" title="Root certificate verification failed">
+            <p>{rootError}</p>
+          </Note>
+        </div>
+      )}
+      {subtleUnavailable && !rootError && (
+        <Note severity="warning" title="Browser fingerprint check unavailable">
+          <p>
+            This browser context cannot compute SHA-256 locally (for example over plain HTTP). Verify the downloaded
+            file against <code>&lt;data-dir&gt;/lanca/ca.crt</code> on Core's host before installing it.
+          </p>
+        </Note>
+      )}
       {needsDownload && (
-        <Note severity="warning" title="Download the replacement root">
+        <Note
+          severity="warning"
+          title="Download the replacement root"
+          action={
+            <button type="button" className="text-link" onClick={onConfirmDownloaded}>
+              I have the root file
+            </button>
+          }
+        >
           <p>
             The LAN CA root was replaced{rotatedFrom ? ` (previous ${rotatedFrom.slice(0, 22)}…)` : ""}. Core has
             already switched its managed HTTPS certificate to the new root, so new HTTPS requests from this browser
-            may fail until you trust it. Use <strong>Download PEM</strong> below to save the replacement root
-            directly from this response before removing the old one.
+            may fail until you trust it. Save the replacement root using <strong>Download PEM</strong> or{" "}
+            <strong>Download CRT</strong> below, then confirm once you have saved the file before removing the old one.
           </p>
         </Note>
       )}
       <LanCaDownloadActions
-        availablePem={availablePem}
+        hasAvailablePem={hasAvailablePem}
+        validRoot={validRoot}
+        readyRoot={readyRoot}
+        rootInvalid={Boolean(rootError)}
         pemHref={pemHref}
         crtHref={crtHref}
         httpFallback={httpFallback}
         needsDownload={needsDownload}
-        onDownloaded={onDownloaded}
+        onDownloadRequested={onDownloadRequested}
       />
       {currentFp && (
         <div className="subscription">
@@ -352,9 +415,10 @@ function LanCaRootSection({
       {view.lanca.created_at && <small>Issued · {timestamp(view.lanca.created_at)}</small>}
       <SettingsGroup title="Device trust" icon={MonitorSmartphone}>
         <p>
-          Compare the downloaded root's SHA-256 fingerprint with the value above before installing it. Add the root
-          to each device's trusted certificates (and any separate browser trust store) before removing a previous
-          root.
+          Before installing the root on any device, compare the downloaded file's SHA-256 fingerprint with the value
+          above over a trusted connection to Core (or verify <code>&lt;data-dir&gt;/lanca/ca.crt</code> on Core's
+          host). Add the root to each device's trusted certificates (and any separate browser trust store) and check
+          connections before removing a previous root.
         </p>
       </SettingsGroup>
     </section>
@@ -413,7 +477,8 @@ function LanCaEditor({ view, go }: Readonly<{ view: SettingsView; go: Go }>) {
   const [reviewSnapshot, setReviewSnapshot] = useState<ReviewSnapshot | null>(null);
   const [needsDownload, setNeedsDownload] = useState(false);
   const [rotatedFrom, setRotatedFrom] = useState<string | null>(null);
-  const [rotatedPem, setRotatedPem] = useState<string | null>(null);
+  const [rotatedRoot, setRotatedRoot] = useState<{ fingerprint: string; pem: string } | null>(null);
+  const [verifiedFp, setVerifiedFp] = useState<{ pem: string; fp: string | null } | null>(null);
   const [error, setError] = useState("");
   const [staleRoot, setStaleRoot] = useState<StaleRoot | null>(null);
   const [staleSettings, setStaleSettings] = useState<StaleSettings | null>(null);
@@ -430,7 +495,35 @@ function LanCaEditor({ view, go }: Readonly<{ view: SettingsView; go: Go }>) {
   const zoneIssue = validateZonesDraft(proposed, view);
   const reviewing = reviewSnapshot !== null;
   const rootDrifted = reviewSnapshot !== null && reviewSnapshot.from !== currentFp;
-  const availablePem = rotatedPem || view.lanca.pem || "";
+  const availablePem = view.lanca.pem || (rotatedRoot?.fingerprint === currentFp ? rotatedRoot.pem : "");
+  const parsedRoot = useMemo(() => (availablePem ? rootCertificate(availablePem) : null), [availablePem]);
+  const validRoot = parsedRoot && "der" in parsedRoot ? parsedRoot : null;
+
+  useEffect(() => {
+    if (!validRoot) return;
+    let active = true;
+    void derFingerprint(validRoot.der).then((fp) => {
+      if (active) setVerifiedFp({ pem: validRoot.pem, fp });
+    });
+    return () => {
+      active = false;
+    };
+  }, [validRoot]);
+
+  const rootChecked = validRoot !== null && verifiedFp?.pem === validRoot.pem;
+  const derivedFp = rootChecked ? verifiedFp.fp : null;
+  const subtleUnavailable = rootChecked && derivedFp === null;
+  const rootParseError = parsedRoot && "why" in parsedRoot ? parsedRoot.why : null;
+  const rootMismatch = Boolean(derivedFp && currentFp && derivedFp !== currentFp);
+  let rootError: string | null = null;
+  if (rootParseError) {
+    rootError = `Could not parse the LAN CA certificate returned by Core (${rootParseError}).`;
+  } else if (rootMismatch) {
+    rootError =
+      "The certificate bytes returned by Core do not match the reported SHA-256 fingerprint. Do not install it; verify <data-dir>/lanca/ca.crt directly on Core's host.";
+  }
+  const readyRoot = rootChecked && !rootMismatch ? validRoot : null;
+  const displayFp = currentFp || derivedFp || "";
   const hostImpact = computeZoneHostImpact(view, currentZones, reviewSnapshot?.proposed ?? proposed, openedLoc);
 
   const rootBase = stripTrailingSlashes(
@@ -465,7 +558,7 @@ function LanCaEditor({ view, go }: Readonly<{ view: SettingsView; go: Go }>) {
         return;
       case "rotated_after_drop":
         setRotatedFrom(from);
-        if (outcome.pem) setRotatedPem(outcome.pem);
+        if (outcome.pem) setRotatedRoot({ fingerprint: outcome.fingerprint, pem: outcome.pem });
         setNeedsDownload(true);
         resetDraft();
         notify("LAN CA root rotated after connection drop — download the new root");
@@ -494,7 +587,9 @@ function LanCaEditor({ view, go }: Readonly<{ view: SettingsView; go: Go }>) {
       });
       const changed = result.lanca.fingerprint !== snap.from;
       setRotatedFrom(changed ? snap.from : null);
-      if (changed && result.lanca.pem) setRotatedPem(result.lanca.pem);
+      if (changed && result.lanca.pem) {
+        setRotatedRoot({ fingerprint: result.lanca.fingerprint, pem: result.lanca.pem });
+      }
       setNeedsDownload(changed);
       setZonesText(null);
       setEditBaseVersion(null);
@@ -509,15 +604,29 @@ function LanCaEditor({ view, go }: Readonly<{ view: SettingsView; go: Go }>) {
     <div className="browser-integration admin-page">
       <LanCaRootSection
         view={view}
-        currentFp={currentFp}
+        currentFp={displayFp}
         clockSynced={clockSynced}
         needsDownload={needsDownload}
         rotatedFrom={rotatedFrom}
-        availablePem={availablePem}
+        hasAvailablePem={Boolean(availablePem)}
+        validRoot={validRoot}
+        readyRoot={readyRoot}
+        rootError={rootError}
+        subtleUnavailable={subtleUnavailable}
         pemHref={pemHref}
         crtHref={crtHref}
         httpFallback={httpFallback}
-        onDownloaded={() => setNeedsDownload(false)}
+        onDownloadRequested={() =>
+          notify(
+            needsDownload
+              ? "Replacement root download requested — confirm once saved"
+              : "Root certificate download requested",
+          )
+        }
+        onConfirmDownloaded={() => {
+          setNeedsDownload(false);
+          notify("Replacement root confirmed");
+        }}
       />
 
       <LanCaGatewaySection edgeDnsName={edgeDnsName} groupedListeners={groupedListeners} go={go} />
@@ -711,13 +820,7 @@ export function LiveBackupPage() {
 
   useEffect(() => () => abortRef.current?.abort(), []);
 
-  const command = container
-    ? `docker stop picket-core
-docker run --rm -v <data-dir>:/var/lib/picket-core -v /path/to/backup.tar.zst:/backup.tar.zst:ro picket-core:<version> recover --data-dir /var/lib/picket-core --archive /backup.tar.zst
-docker start picket-core`
-    : `sudo systemctl stop picket-core
-sudo -u picket-core picket-core recover --data-dir /var/lib/picket-core --archive /path/to/backup.tar.zst
-sudo systemctl start picket-core`;
+  const command = offlineRecoveryCommand(container);
 
   async function startBackupDownload() {
     setDownloadError("");
@@ -731,8 +834,8 @@ sudo systemctl start picket-core`;
         signal: controller.signal,
         onProgress: (received, total) => setProgress({ received, total }),
       });
-      setDownloadStatus("Backup archive downloaded.");
-      notify("Backup archive downloaded");
+      setDownloadStatus("Backup archive ready; check your browser downloads to confirm it saved.");
+      notify("Backup download requested");
     } catch (e) {
       const cancelled =
         controller.signal.aborted ||
@@ -876,6 +979,11 @@ sudo systemctl start picket-core`;
             the archive.
           </p>
           <CopyValue key={container ? "docker" : "systemd"} label="Copy recovery commands" value={command} />
+          <p>
+            Core starts only if <code>recover</code> accepts the archive. If the archive is refused, leave Core
+            stopped, check the error output, and fix the archive or release mismatch before retrying — or start the
+            existing instance explicitly if you decide not to restore.
+          </p>
           <p>
             Check service logs after startup. Recovery replaces the instance identity and LAN CA, preserves the current
             admin password and starts with empty query logs and charts.

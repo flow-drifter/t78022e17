@@ -450,7 +450,7 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
     }
 
     // A zones change: a new root, as core makes one, refused as core refuses.
-    const patch = body as { lanca?: { zones?: string[]; rotate_from?: string } } | undefined;
+    const patch = body as { lanca?: { zones?: string[]; rotate_from?: string }; web?: { names?: string[] | null } } | undefined;
     if (method === "PUT" && path === "/settings" && patch?.lanca) {
       const zones = [...new Set((patch.lanca.zones ?? []).map((z) => z.trim().replace(/\.$/, "").toLowerCase()).filter(Boolean))];
       if (zones.length === 0) return refuse(422, "invalid", "lanca.zones needs at least one zone");
@@ -466,6 +466,12 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
       n.replaced = { fingerprint: n.root.fingerprint, at: now };
       n.root = makeRoot(zones, now, Math.floor(now / 1000));
       return ok(settingsView(s, n, before, now));
+    }
+    if (method === "PUT" && path === "/settings" && patch?.web && Object.hasOwn(patch.web, "names")) {
+      const a = inner(s, method, rawPath, q, body, now);
+      if (a.status !== 200) return a;
+      n.webNames = Array.isArray(patch.web.names) ? patch.web.names.filter((w): w is string => typeof w === "string") : [];
+      return ok(settingsView(s, n, a.body as { settings: Rec; stored: string[] }, now));
     }
 
     // Core stores the name and key and nothing else (#71): every setting inherits from the defaults.
