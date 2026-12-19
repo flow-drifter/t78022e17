@@ -77,12 +77,9 @@ export function parseCoreUrl(raw: string): UrlCheck | { ok: true; url: null } {
   return { ok: true, url: u.href };
 }
 
-/**
- * Core UI's Browser extension page, on the origin of core's UI URL: it lists the builds core
- * serves for its release, with their SHA-256 sums and install steps.
- */
+/** Browser integration lists Core's extension builds, SHA-256 sums and install steps. */
 export function coreExtensionPage(coreUrl: string): string {
-  return new URL('/browser-extension', coreUrl).href;
+  return new URL('/browser', coreUrl).href;
 }
 
 /**

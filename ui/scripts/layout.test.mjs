@@ -7,6 +7,7 @@ import path from "node:path";
 import { after, before, test } from "node:test";
 import { chromium } from "playwright-core";
 import { build, preview } from "vite";
+import { coreExtensionPage, parseEdgeUrl } from "../../browser-extension/src/shared/settings.ts";
 
 const FORBIDDEN_DEMO_MARKERS = [
   "demo-notice",
@@ -197,7 +198,7 @@ async function stableBackground(page, action) {
 }
 
 /** Installs realistic Core HTTP & WebSocket handlers on a Playwright page for testing live ui/dist. */
-async function installLiveCoreStub(page, { startSignedIn = false } = {}) {
+async function installLiveCoreStub(page, { startSignedIn = false, edgeDns = { name: "dns.home.arpa" } } = {}) {
   const state = {
     signedIn: startSignedIn,
     savedTheme: null,
@@ -306,26 +307,6 @@ async function installLiveCoreStub(page, { startSignedIn = false } = {}) {
         services: { downloads: "", root: "", downloads_http: null, metrics: null, edge_api: null },
       });
     }
-    if (apiPath === "/settings" && req.method() === "GET") {
-      return json(200, {
-        version: state.settingsVersion,
-        stored: state.idle === "1h" ? [] : ["web.session_idle"],
-        release_keys: ["RWLayoutKey1"],
-        settings: {
-          web: { port: 8443, tls: "managed", session_idle: state.idle, session_lifetime: "12h", names: ["picket.home.arpa"] },
-          downloads: { port: 8444 },
-          edge_api: { port: 7443 },
-          edge_dns: { name: "dns.home.arpa" },
-          retention: { short_term: "3d", long_term: "60d", raw_downloads_previous: 2 },
-          feeds: { max_download_mib: 256, max_per_provider: 50 },
-          dnssec: { audit: { enabled: true }, group: "cloudflare", dedupe_window: "1d", max_per_minute: 120 },
-          crosscheck: { enabled: false, group: null, dedupe_window: "1d", max_per_minute: 60, negative: true, sinkhole: true },
-          resolver: "system",
-          metrics: { enabled: false, port: 9464, bind: null },
-        },
-        lanca: { zones: ["home.arpa"], fingerprint: "SHA256:layout", pem: "", clock_synced: true, listeners: [] },
-      });
-    }
     if (apiPath === "/settings" && req.method() === "PUT") {
       state.putDatasetHeaders.push(req.headers()["x-picket-dataset"] ?? null);
       const body = req.postDataJSON();
@@ -348,15 +329,17 @@ async function installLiveCoreStub(page, { startSignedIn = false } = {}) {
       }
       if (body?.web?.session_idle) state.idle = body.web.session_idle;
       state.settingsVersion = "v2";
+    }
+    if (apiPath === "/settings" && (req.method() === "GET" || req.method() === "PUT")) {
       return json(200, {
         version: state.settingsVersion,
-        stored: ["web.session_idle"],
+        stored: state.idle === "1h" ? [] : ["web.session_idle"],
         release_keys: ["RWLayoutKey1"],
         settings: {
           web: { port: 8443, tls: "managed", session_idle: state.idle, session_lifetime: "12h", names: ["picket.home.arpa"] },
           downloads: { port: 8444 },
           edge_api: { port: 7443 },
-          edge_dns: { name: "dns.home.arpa" },
+          edge_dns: edgeDns,
           retention: { short_term: "3d", long_term: "60d", raw_downloads_previous: 2 },
           feeds: { max_download_mib: 256, max_per_provider: 50 },
           dnssec: { audit: { enabled: true }, group: "cloudflare", dedupe_window: "1d", max_per_minute: 120 },
@@ -1573,4 +1556,39 @@ test("demo classic scrollbars and floating menus preserve background layout stab
   await page.mouse.wheel(0, 120);
   await page.waitForFunction((prev) => (document.querySelector('[data-test-scroller="1"]')?.scrollTop ?? 0) > prev, scrollAfterMenus);
   assert.deepEqual(errors, []);
+});
+
+test("extension update link survives sign-in and offers an Edge origin separately from the DNS URL", async (t) => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  page.setDefaultTimeout(10_000);
+  const edgeDns = { name: "resolver.home.arpa", doh_port: 443 };
+  await installLiveCoreStub(page, { edgeDns });
+  const destination = coreExtensionPage(liveURL);
+  await page.goto(destination);
+  await page.getByLabel("Password").fill("live-secret");
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await page.getByRole("heading", { name: "Browser integration", level: 1 }).waitFor();
+  assert.equal(page.url(), destination);
+
+  for (const port of [443, 9853, 9443]) {
+    edgeDns.doh_port = port;
+    await page.reload();
+    const origin = port === 443 ? "https://resolver.home.arpa" : `https://resolver.home.arpa:${port}`;
+    const apiUrl = await page.getByText(origin, { exact: true }).innerText();
+    const doh = await page.getByText(origin + "/dns-query", { exact: true }).innerText();
+    assert.deepEqual(parseEdgeUrl(apiUrl), { ok: true, url: origin });
+    assert.equal(parseEdgeUrl(doh).ok, false);
+  }
+
+  edgeDns.name = "";
+  await page.reload();
+  await page.getByText(/Encrypted DNS is off/).waitFor();
+  assert.equal(await page.locator(".extension-address").count(), 0);
+  delete edgeDns.name;
+  await page.reload();
+  await page.getByText("Edge address unavailable").waitFor();
+  assert.equal(await page.locator(".extension-address").count(), 0);
+  await page.goto(liveURL + "/");
+  await page.getByRole("heading", { name: "Overview", level: 1 }).waitFor();
 });

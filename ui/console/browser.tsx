@@ -1,7 +1,8 @@
-import { dohUrl, encryptedDns } from "../src/features/network/edge-dns";
+import { encryptedDns } from "../src/features/network/edge-dns";
 import { useState } from "react";
 import { ChevronDown, Download, ListFilter, Puzzle } from "lucide-react";
 import { extensions } from "virtual:review-data";
+import { EdgeAddresses } from "./edge-addresses";
 import { CopyValue } from "./copy";
 import { BROWSER_LIST_VARIANTS } from "../src/lib/terms";
 import { Choice, Note, profileOptions } from "./shared";
@@ -99,11 +100,7 @@ export function BrowserIntegration({ data }: { data: Data }) {
             </div>
           );
         })}
-        {dns ? <div className="subscription extension-address">
-          <strong>DoH URL</strong>
-          <p>Enter this address in the extension options to use the device’s assigned profile.</p>
-          <CopyValue key={dohUrl(dns)} label="Copy DoH URL" value={dohUrl(dns)} />
-        </div> : <p>Encrypted DNS is off. Set the encrypted DNS hostname in Administration to use the extension.</p>}
+        {dns ? <EdgeAddresses dns={dns} example /> : <p>Encrypted DNS is off in this demo.</p>}
       </section>
       <section>
         <h2>

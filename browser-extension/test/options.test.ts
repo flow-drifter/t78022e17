@@ -36,7 +36,7 @@ describe('setup', () => {
     expect($<HTMLInputElement>('list-base').value).toBe('https://core.home.arpa:8444');
     expect($('update-link-row').hidden).toBe(false);
     expect($('update-none').hidden).toBe(true);
-    expect($<HTMLAnchorElement>('update-link').href).toBe('https://core.home.arpa:8443/browser-extension');
+    expect($<HTMLAnchorElement>('update-link').href).toBe('https://core.home.arpa:8443/browser');
   });
 
   it("asks for core's UI URL to link the updates", async () => {
@@ -57,7 +57,7 @@ describe('setup', () => {
     await vi.waitFor(() => {
       expect($('update-link-row').hidden).toBe(false);
     });
-    expect($<HTMLAnchorElement>('update-link').href).toBe('https://core.home.arpa:8443/browser-extension');
+    expect($<HTMLAnchorElement>('update-link').href).toBe('https://core.home.arpa:8443/browser');
     expect($<HTMLInputElement>('edge-url').value).toBe('');
   });
 
@@ -78,7 +78,7 @@ describe('setup', () => {
       expect($('update-link-row').hidden).toBe(false);
     });
     expect($('update-none').hidden).toBe(true);
-    expect($<HTMLAnchorElement>('update-link').href).toBe('https://core2.home.arpa/browser-extension');
+    expect($<HTMLAnchorElement>('update-link').href).toBe('https://core2.home.arpa/browser');
     await vi.waitFor(() => {
       expect(got.map((r) => r.type)).toContain('testEdge');
     });
