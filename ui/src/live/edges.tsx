@@ -1,16 +1,10 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { useQuery, type UseQueryResult } from "@tanstack/react-query";
+import type { UseQueryResult } from "@tanstack/react-query";
 import { Dialog } from "@base-ui/react/dialog";
 import {
-  AlertTriangle,
   ArrowUpRight,
   ChevronDown,
-  Download,
-  Globe,
-  Layers,
   Plus,
-  Radar,
-  RefreshCw,
   Router,
   ScrollText,
   ServerCog,
@@ -30,13 +24,10 @@ import {
   useEdgeResolved,
   useEdges,
   useEdgeStatus,
-  useFlushEdgeCache,
   usePendingEdges,
   useRegisterEdge,
-  useUpdateEdgeRelease,
 } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
-import { qk } from "@/api/queries/keys";
 import {
   useControllers,
   useControllerStatus,
@@ -47,14 +38,13 @@ import {
   useUnifiWrites,
 } from "@/api/queries/unifi";
 import type {
-  ActivationFailure,
-  AllowGrant,
   ControllerBody,
   ControllerView,
   DnsEndpoint,
   EdgeDef,
   EdgeStatusView,
   EdgeView,
+  ExternalHealthEntry,
   GuardStatus,
   PendingEdge,
   PolicyRow,
@@ -66,8 +56,6 @@ import type {
 } from "@/api/types";
 import {
   KEY_RE,
-  conditionsOf,
-  conditionWords,
   connectionWords,
   deleteEdgePath,
   isControllerGenerationChange,
@@ -76,8 +64,6 @@ import {
   normalizeSha256Pin,
   profileDisplayName,
   readEdgePath,
-  releaseNextWords,
-  releaseOf,
   resolveControllerPin,
   setEdgePath,
   summarizeAdoption,
@@ -88,10 +74,19 @@ import {
   validateEdgeIntField,
   verdictTotal,
 } from "@/features/edges/facts";
+import {
+  GUARD_CHECK_NAME,
+  formatMaxAge,
+  guardDisplay,
+  partitionExternalHealth,
+  summarizeGatewayGuard,
+  unixSecondsToIso,
+  type ConsolidatedGuardSummary,
+} from "@/features/edges/guard";
+import { useReadAgainWhenSilent } from "@/features/network/freshness";
 import { NEW_KEY, keyRefused } from "@/features/unifi/reasons";
 import { filterEdgeDeviceWrites } from "@/features/unifi/writes";
 import { deepEqual } from "@/lib/merge";
-import { displayText, flaggedDomainsOf } from "@/lib/defang";
 import { escapeControl } from "@/lib/text";
 import { DeviceArt, deviceKind } from "../../console/art";
 import { CopyValue } from "../../console/copy";
@@ -107,7 +102,6 @@ import {
   ListSearch,
   Note,
   Panels,
-  QuickActions,
   Section,
   SettingInput,
   State,
@@ -119,7 +113,14 @@ import { CREATE_ID, fmt, lowerLabel, pages, type Go, type LinkProps, type Select
 import { relativeTime, timestamp } from "../../console/time";
 import type { TimeSpan } from "../../console/time-span";
 import { corePortDefaults } from "./defaults";
+import {
+  EdgeConditionsAndAlertsSection,
+  EdgeDnsFlushControls,
+  EdgeOperationalDetailsSection,
+  EdgeStatusAndRolloutSections,
+} from "./edge-status-sections";
 import { LiveEdgeActivity, LiveEdgePerformance } from "./edge-telemetry";
+import { EquipmentTemporaryAccessSection } from "./equipment-temp-access";
 import { NestedCreateDialog } from "./nested-create";
 import { cleanupOwnershipKind, encodeNetworkKey } from "./network-model";
 import { useLiveSession } from "./provider";
@@ -162,30 +163,6 @@ class KeyReplacementRequired extends Error {
   constructor(currentKey: string) {
     super("Confirm replacing the gateway key fingerprint before saving.");
     this.currentKey = currentKey;
-  }
-}
-
-export function guardDisplay(guard: GuardStatus | null | undefined): {
-  label: string;
-  tone: string;
-  attention: boolean;
-} {
-  if (!guard) return { label: "Unknown", tone: "gray", attention: false };
-  switch (guard.state) {
-    case "ok":
-      return {
-        label: guard.mode === "monitor" ? "Monitoring" : "Enforcing",
-        tone: "green",
-        attention: false,
-      };
-    case "repaired":
-      return { label: "Repaired", tone: "amber", attention: false };
-    case "failed":
-      return { label: "Failed", tone: "red", attention: true };
-    case "not_installed":
-      return { label: "Not installed", tone: "amber", attention: true };
-    default:
-      return { label: "Unknown", tone: "gray", attention: false };
   }
 }
 
@@ -291,6 +268,16 @@ export function LiveUnifiPage({
   const devicesQuery = useUnifiDevices();
 
   const edges = useMemo(() => edgesQuery.data ?? [], [edgesQuery.data]);
+  const onlineEdgeFreshness = useMemo(
+    () =>
+      edges.flatMap((e) =>
+        e.id && e.status?.online && e.status.last_seen
+          ? [{ edge: e.id, online: true, last_seen: e.status.last_seen }]
+          : [],
+      ),
+    [edges],
+  );
+  useReadAgainWhenSilent(onlineEdgeFreshness, { refreshList: true });
   const pending = pendingQuery.data ?? [];
   const allDevices = useMemo(() => devicesQuery.data ?? [], [devicesQuery.data]);
   const nonGatewayDevices = useMemo(
@@ -860,86 +847,158 @@ function NewEdgeInspector({ go, dismiss }: Readonly<{ go: Go; dismiss: () => voi
   );
 }
 
-function guardDetailRows(guard: GuardStatus): FactRow[] {
-  const rows: FactRow[] = [];
-  if (guard.mode) rows.push({ label: "Mode", value: escapeControl(guard.mode) });
-  if (guard.version) rows.push({ label: "Version", value: escapeControl(guard.version) });
-  if (guard.checked_at) rows.push({ label: "Last self-test", value: relativeTime(guard.checked_at) });
-  if (guard.repair_count != null) rows.push({ label: "Repairs", value: fmt(guard.repair_count) });
-  if (guard.last_repair_at) rows.push({ label: "Last repair", value: relativeTime(guard.last_repair_at) });
-  if (guard.summary) rows.push({ label: "Summary", value: escapeControl(guard.summary) });
+function buildConsolidatedGuardRows(summary: ConsolidatedGuardSummary): FactRow[] {
+  const rows: FactRow[] = [
+    { label: "Installation check", value: summary.installationEvidence },
+  ];
+  if (summary.reportName) {
+    const extWord = summary.externalStatus ? ` (${escapeControl(summary.externalStatus)})` : "";
+    rows.push({ label: "Health report", value: <><code>{escapeControl(summary.reportName)}</code>{extWord}</> });
+  }
+  if (summary.mode) rows.push({ label: "Mode", value: escapeControl(summary.mode) });
+  if (summary.version) {
+    rows.push({
+      label: "Version",
+      value: summary.externalVersionDiff
+        ? `${escapeControl(summary.version)} (report: ${escapeControl(summary.externalVersionDiff)})`
+        : escapeControl(summary.version),
+    });
+  }
+  if (summary.checkedAtIso) {
+    rows.push({
+      label: "Last self-test",
+      value: (
+        <>
+          {relativeTime(summary.checkedAtIso)} ({timestamp(summary.checkedAtIso)})
+          {summary.maxAgeLabel ? ` · max age ${summary.maxAgeLabel}` : ""}
+        </>
+      ),
+    });
+  }
+  if (summary.repairCount != null) rows.push({ label: "Repairs", value: fmt(summary.repairCount) });
+  if (summary.lastRepairAt) {
+    rows.push({
+      label: "Last repair",
+      value: (
+        <>
+          {relativeTime(summary.lastRepairAt)} ({timestamp(summary.lastRepairAt)})
+        </>
+      ),
+    });
+  }
+  if (summary.summary) rows.push({ label: "Summary", value: escapeControl(summary.summary) });
+  if (summary.externalSummaryDiff) {
+    rows.push({ label: "Drop-in report summary", value: escapeControl(summary.externalSummaryDiff) });
+  }
   return rows;
+}
+
+function findRelatedGuardAlert(
+  edgeId: string,
+  alerts: ReturnType<typeof useOpenAlerts>["data"],
+) {
+  if (!alerts) return undefined;
+  const missing = alerts.find((a) => a.edge === edgeId && a.kind === "guard_missing" && a.state === "open");
+  if (missing) return missing;
+  return alerts.find(
+    (a) =>
+      a.edge === edgeId &&
+      a.state === "open" &&
+      (a.kind === "edge_external_health_failed" || a.kind === "edge_external_health_repaired") &&
+      typeof a.details === "object" &&
+      a.details !== null &&
+      (a.details as Record<string, unknown>).key === GUARD_CHECK_NAME,
+  );
 }
 
 function GuardOverviewSection({
   edgeId,
   online,
   guard,
+  guardExternal,
   go,
 }: Readonly<{
   edgeId: string;
   online: boolean;
   guard: GuardStatus | null | undefined;
+  guardExternal: ExternalHealthEntry | null;
   go: Go;
 }>) {
   const alertsQuery = useOpenAlerts();
-  const guardAlert = alertsQuery.data?.find(
-    (a) => a.edge === edgeId && a.kind === "guard_missing" && a.state === "open",
-  );
-  const badge = guardDisplay(guard);
+  const guardAlert = findRelatedGuardAlert(edgeId, alertsQuery.data);
+  const summary = summarizeGatewayGuard(guard, guardExternal, online);
 
-  if (guard?.state === "not_installed") {
+  if (summary.confirmedNotInstalled) {
     return (
-      <Note
-        severity="warning"
-        title="Picket Guard · Not installed"
+      <Section
+        title="Picket Guard"
         action={
-          guardAlert ? (
-            <a className="text-link" {...go.link("alerts", String(guardAlert.id))}>
-              Open alert <ArrowUpRight size={14} />
-            </a>
-          ) : undefined
+          <State tone={summary.badge.tone} attention={summary.badge.attention}>
+            {summary.badge.label}
+          </State>
         }
       >
-        <p>Picket Guard installation was confirmed absent on this gateway.</p>
-      </Note>
+        <Note
+          severity="warning"
+          title="Picket Guard · Not installed"
+          action={
+            guardAlert ? (
+              <a className="text-link" {...go.link("alerts", String(guardAlert.id))}>
+                Open alert <ArrowUpRight size={14} />
+              </a>
+            ) : undefined
+          }
+        >
+          <p>Picket Guard installation was confirmed absent on this gateway by an independent local host probe.</p>
+          {summary.discrepancyNote && <p>{summary.discrepancyNote}</p>}
+        </Note>
+      </Section>
     );
   }
 
-  const hasDetails = guard != null && (guard.state === "ok" || guard.state === "repaired" || guard.state === "failed");
-  const rows = hasDetails ? guardDetailRows(guard) : [];
-  const failures = hasDetails ? (guard.failures ?? []) : [];
-  const repairedIssues = hasDetails ? (guard.repaired_issues ?? []) : [];
+  const rows = summary.emptyMessage ? [] : buildConsolidatedGuardRows(summary);
 
   return (
     <Section
       title="Picket Guard"
       action={
-        <State tone={badge.tone} attention={badge.attention}>
-          {badge.label}
+        <State tone={summary.badge.tone} attention={summary.badge.attention}>
+          {summary.badge.label}
         </State>
       }
     >
-      {hasDetails ? (
+      {summary.discrepancyNote && (
+        <Note severity="warning" title="Installation probe and report differ">
+          <p>{summary.discrepancyNote}</p>
+        </Note>
+      )}
+      {summary.emptyMessage ? (
+        <p>{summary.emptyMessage}</p>
+      ) : (
         <>
           <FactList rows={rows} />
-          {failures.length > 0 && (
+          {summary.failures.length > 0 && (
             <Note severity="warning" title="Guard self-test failures">
               <ul>
-                {failures.map((f, i) => (
+                {summary.failures.map((f, i) => (
                   <li key={`${i}:${f}`}>{escapeControl(f)}</li>
                 ))}
               </ul>
             </Note>
           )}
-          {repairedIssues.length > 0 && <p>Repaired: {repairedIssues.map(escapeControl).join(", ")}</p>}
+          {summary.repairedIssues.length > 0 && (
+            <p>Repaired: {summary.repairedIssues.map(escapeControl).join(", ")}</p>
+          )}
         </>
-      ) : (
-        <p>
-          {online
-            ? "Guard installation could not be confirmed from the last report."
-            : "Guard status cannot be verified while offline."}
-        </p>
+      )}
+      {guardAlert && (
+        <LinkRow
+          go={go}
+          page="alerts"
+          id={String(guardAlert.id)}
+          label={escapeControl(guardAlert.title || "Open Guard alert")}
+          meta="Alert"
+        />
       )}
     </Section>
   );
@@ -3020,44 +3079,6 @@ function EdgeDeleteRow({
   );
 }
 
-function EdgeActivationFailureSection({ failure, go }: Readonly<{ failure: ActivationFailure; go: Go }>) {
-  const rows: FactRow[] = [];
-  if (failure.component) rows.push({ label: "Component", value: escapeControl(failure.component) });
-  if (failure.id) rows.push({ label: "Resource", value: escapeControl(failure.id) });
-  if (failure.stage) rows.push({ label: "Stage", value: escapeControl(failure.stage) });
-  if (failure.part) rows.push({ label: "Part", value: escapeControl(failure.part) });
-  if (failure.head) rows.push({ label: "Version", value: escapeControl(failure.head.slice(0, 16)) });
-  if (failure.attempts != null) rows.push({ label: "Attempts", value: fmt(failure.attempts) });
-  if (failure.retry_at) rows.push({ label: "Next retry", value: timestamp(failure.retry_at) });
-
-  return (
-    <Section title="Activation failure">
-      {failure.reason && <p>{escapeControl(failure.reason)}</p>}
-      <FactList rows={rows} />
-      {failure.component === "bundle" && failure.id && (
-        <LinkRow
-          go={go}
-          page="bundles"
-          id={failure.id}
-          label={escapeControl(failure.id)}
-          meta="Bundle"
-          icon={<Layers size={16} />}
-        />
-      )}
-      {failure.component === "verdict_set" && failure.id && (
-        <LinkRow
-          go={go}
-          page="lookups"
-          id={failure.id}
-          label={escapeControl(failure.id)}
-          meta="Lookup provider"
-          icon={<Radar size={16} />}
-        />
-      )}
-    </Section>
-  );
-}
-
 function externalHealthTone(status: string | undefined): string {
   if (status === "ok") return "green";
   if (status === "repaired" || status === "stale") return "amber";
@@ -3069,17 +3090,18 @@ function apGuardTone(state: string | undefined): string {
   return "red";
 }
 
-function ExternalHealthSection({ status }: Readonly<{ status: EdgeStatusView }>) {
-  const entries = Array.isArray(status.external_health) ? status.external_health : [];
+function ExternalHealthSection({ entries }: Readonly<{ entries: readonly ExternalHealthEntry[] }>) {
   if (entries.length === 0) return null;
   return (
-    <Section title="Guard health">
+    <Section title="External health checks">
       <FactList
         rows={entries.map((entry): FactRow => {
           const name = entry.name ? escapeControl(entry.name) : "unknown";
           const statusWord = entry.status ? escapeControl(entry.status) : "unknown";
           const version = entry.version ? ` v${escapeControl(entry.version)}` : "";
           const summary = entry.summary ? ` — ${escapeControl(entry.summary)}` : "";
+          const checkedAt = unixSecondsToIso(entry.checked_at_unix);
+          const maxAge = formatMaxAge(entry.max_age_secs);
           return {
             label: name,
             value: (
@@ -3087,6 +3109,12 @@ function ExternalHealthSection({ status }: Readonly<{ status: EdgeStatusView }>)
                 <State tone={externalHealthTone(entry.status)}>{statusWord}</State>
                 {version}
                 {summary}
+                {checkedAt && (
+                  <>
+                    {" · "}checked {relativeTime(checkedAt)}
+                    {maxAge ? ` (max age ${maxAge})` : ""}
+                  </>
+                )}
               </>
             ),
           };
@@ -3114,116 +3142,13 @@ function ApGuardRolloutSection({ status }: Readonly<{ status: EdgeStatusView }>)
               <>
                 <State tone={apGuardTone(result.state)}>{stateWord}</State>
                 {version}
+                {result.at ? <> · {relativeTime(result.at)}</> : null}
                 {error}
               </>
             ),
           };
         })}
       />
-    </Section>
-  );
-}
-
-function EdgeRefusedAllowsSection({ edgeId, go }: Readonly<{ edgeId: string; go: Go }>) {
-  const openAlertsQuery = useOpenAlerts();
-  const flagged = useMemo(() => flaggedDomainsOf(openAlertsQuery.data), [openAlertsQuery.data]);
-  const grantsQuery = useQuery({
-    queryKey: qk.allowGrants({ edge: edgeId, state: "refused" }),
-    queryFn: ({ signal }) =>
-      unwrap(
-        client.GET("/api/ui/v1/allow-grants", {
-          params: { query: { edge: edgeId, state: "refused", limit: 50 } },
-          signal,
-        }),
-      ),
-    retry: false,
-  });
-
-  const hasData = grantsQuery.data !== undefined;
-  const stale = Boolean(grantsQuery.error && hasData);
-  const refused: AllowGrant[] = (grantsQuery.data?.items ?? []).filter(
-    (g) => g.edge === edgeId && g.state === "refused",
-  );
-  const partial = Boolean(grantsQuery.data?.next_cursor);
-
-  if (grantsQuery.error && !hasData) {
-    return (
-      <Section title="Refused temporary allows">
-        <ReadErrorNote
-          title="Could not load refused temporary allows"
-          error={grantsQuery.error}
-          retrying={grantsQuery.isFetching}
-          onRetry={() => void grantsQuery.refetch()}
-        />
-      </Section>
-    );
-  }
-
-  if (grantsQuery.isPending && !hasData) {
-    return (
-      <Section title="Refused temporary allows">
-        <p>Loading refused temporary allows…</p>
-      </Section>
-    );
-  }
-
-  if (!stale && refused.length === 0) return null;
-
-  const countSuffix = partial ? "+" : "";
-  const sectionTitle =
-    refused.length > 0
-      ? `Refused temporary allows (${fmt(refused.length)}${countSuffix})`
-      : "Refused temporary allows";
-
-  return (
-    <Section title={sectionTitle}>
-      {stale && (
-        <ReadErrorNote
-          title="Showing last loaded refused temporary allows"
-          prefix="Could not refresh refused temporary allows: "
-          error={grantsQuery.error}
-          retrying={grantsQuery.isFetching}
-          onRetry={() => void grantsQuery.refetch()}
-        />
-      )}
-      {stale && refused.length === 0 && (
-        <p>No refused temporary allows were listed in the last loaded results.</p>
-      )}
-      {refused.map((g) => {
-        const displayTarget = displayText(g.target, flagged);
-        return (
-          <div key={g.id}>
-            <FactList
-              rows={[
-                { label: "Request", value: escapeControl(g.id) },
-                { label: "Target", value: displayTarget },
-                { label: "Device", value: escapeControl(g.device || g.source_addr) },
-                ...(g.device_id ? [{ label: "Controller device ID", value: escapeControl(g.device_id) }] : []),
-                ...(g.refusal ? [{ label: "Refusal", value: escapeControl(g.refusal) }] : []),
-                { label: "Reported", value: g.reported_at ? timestamp(g.reported_at) : timestamp(g.requested_at) },
-              ]}
-            />
-            {g.alert_id != null && (
-              <LinkRow
-                go={go}
-                page="alerts"
-                id={String(g.alert_id)}
-                label={`Refusal alert #${g.alert_id}`}
-                meta="Alert"
-                icon={<AlertTriangle size={16} />}
-              />
-            )}
-            <LinkRow
-              go={go}
-              page="queries"
-              id={g.record}
-              label={`Blocked query · ${displayTarget}`}
-              meta="Query record"
-              icon={<Globe size={16} />}
-            />
-          </div>
-        );
-      })}
     </Section>
   );
 }
@@ -3307,6 +3232,7 @@ function DeviceProtectionSection({
 
 function EdgeOverviewBody({
   edgeId,
+  displayName,
   online,
   edgeOnline,
   hasReported,
@@ -3322,6 +3248,7 @@ function EdgeOverviewBody({
   go,
 }: Readonly<{
   edgeId: string;
+  displayName: string;
   online: boolean;
   edgeOnline: boolean | undefined;
   hasReported: boolean;
@@ -3336,55 +3263,28 @@ function EdgeOverviewBody({
   profiles: readonly ProfileDef[];
   go: Go;
 }>) {
-  const { notify } = useLiveSession();
-  const flushCache = useFlushEdgeCache();
-  const updateRelease = useUpdateEdgeRelease();
-  const [actionError, setActionError] = useState("");
-  const rel = releaseOf(status);
-  const nextWords = releaseNextWords(rel);
-  const conditions = conditionsOf(status.conditions);
-  let offeredReleaseLabel = "—";
-  if (rel.offered) {
-    offeredReleaseLabel = escapeControl(rel.offered);
-    if (nextWords) offeredReleaseLabel += ` (${nextWords})`;
-  }
+  const openAlerts = useOpenAlerts().data;
+  const { guardExternal, otherExternal } = partitionExternalHealth(status.external_health);
 
   return (
     <>
-      {actionError && (
-        <Note severity="warning" title="Action failed">
-          <p>{actionError}</p>
-        </Note>
-      )}
+      <EdgeStatusAndRolloutSections
+        edgeId={edgeId}
+        online={online}
+        hasReported={hasReported}
+        status={status}
+        openAlerts={openAlerts}
+        go={go}
+      />
 
-      <Section
-        title="Status"
-        action={
-          <a className="text-link" {...go.link("diagnostics", online ? edgeId : "core", online ? "" : edgeId)}>
-            View logs <ArrowUpRight size={14} />
-          </a>
-        }
-      >
-        <FactList
-          rows={[
-            { label: "Gateway ID", value: escapeControl(edgeId) },
-            { label: "Running release", value: rel.running ? escapeControl(rel.running) : "—" },
-            {
-              label: "Offered release",
-              value: offeredReleaseLabel,
-            },
-            { label: "Config", value: status.config ? escapeControl(status.config.slice(0, 16)) : "—" },
-            { label: "Activation", value: status.activation?.state ? escapeControl(status.activation.state) : "—" },
-          ]}
-        />
-      </Section>
-
-      {status.activation?.failure && (
-        <EdgeActivationFailureSection failure={status.activation.failure} go={go} />
-      )}
-
-      <GuardOverviewSection edgeId={edgeId} online={online} guard={status.guard} go={go} />
-      <ExternalHealthSection status={status} />
+      <GuardOverviewSection
+        edgeId={edgeId}
+        online={online}
+        guard={status.guard}
+        guardExternal={guardExternal}
+        go={go}
+      />
+      <ExternalHealthSection entries={otherExternal} />
       <ApGuardRolloutSection status={status} />
       <DnsEndpointsSection endpoints={status.dns_endpoints} />
       {!hasReported && <CoreEnrolmentSection awaitingFirstReport />}
@@ -3418,20 +3318,22 @@ function EdgeOverviewBody({
       />
       <LiveReferences kind="edge" id={edgeId} go={go} />
 
-      {conditions.length > 0 && (
-        <Section title="Open conditions">
-          {conditions.map((c) => {
-            const words = conditionWords(c);
-            return (
-              <Note key={`${c.kind}:${c.key ?? ""}`} severity="warning" title={escapeControl(words.title)}>
-                <p>{escapeControl(words.effect)}</p>
-              </Note>
-            );
-          })}
-        </Section>
-      )}
+      <EdgeConditionsAndAlertsSection
+        edgeId={edgeId}
+        status={status}
+        openAlerts={openAlerts}
+        go={go}
+      />
 
-      <EdgeRefusedAllowsSection edgeId={edgeId} go={go} />
+      <EdgeOperationalDetailsSection online={online} hasReported={hasReported} status={status} />
+
+      <EquipmentTemporaryAccessSection
+        edgeId={edgeId}
+        gatewayLabel={displayName}
+        edgeOnline={edgeOnline}
+        hideWhenEmpty
+        go={go}
+      />
 
       <Section title="Diagnostics">
         <LinkRow
@@ -3445,40 +3347,7 @@ function EdgeOverviewBody({
         />
       </Section>
 
-      <QuickActions>
-        {online && (
-          <button
-            type="button"
-            className="action secondary"
-            disabled={flushCache.isPending}
-            onClick={() => {
-              setActionError("");
-              void flushCache
-                .mutateAsync(edgeId)
-                .then(() => notify("DNS cache flush requested"))
-                .catch((e: unknown) => setActionError(mapWriteError(e).message));
-            }}
-          >
-            <RefreshCw size={14} /> Flush cache
-          </button>
-        )}
-        {online && rel.next === "update" && (
-          <button
-            type="button"
-            className="action primary"
-            disabled={updateRelease.isPending}
-            onClick={() => {
-              setActionError("");
-              void updateRelease
-                .mutateAsync(edgeId)
-                .then(() => notify("Gateway update requested"))
-                .catch((e: unknown) => setActionError(mapWriteError(e).message));
-            }}
-          >
-            <Download size={14} /> Install update
-          </button>
-        )}
-      </QuickActions>
+      <EdgeDnsFlushControls edgeId={edgeId} displayName={displayName} online={online} status={status} />
     </>
   );
 }
@@ -3730,6 +3599,7 @@ function EdgeInspectorOverviewTab({
       {status && (
         <EdgeOverviewBody
           edgeId={edgeId}
+          displayName={displayName}
           online={online}
           edgeOnline={edgeOnline}
           hasReported={hasReported}
@@ -3927,6 +3797,14 @@ function LiveEdgeInspector({
   const edgeOnline = status?.online ?? edge?.status?.online;
   const online = edgeOnline ?? false;
   const lastSeen = status?.last_seen ?? edge?.status?.last_seen ?? null;
+  const freshnessTarget = useMemo(
+    () =>
+      online && lastSeen
+        ? [{ edge: edgeId, online: true, last_seen: lastSeen }]
+        : [],
+    [edgeId, online, lastSeen],
+  );
+  useReadAgainWhenSilent(freshnessTarget, { refreshList: true });
   const conn = connectionWords(edgeOnline, lastSeen);
   const hasReported = Boolean(lastSeen || online || status?.hello);
   const displayName = escapeControl(edge?.name || status?.name || edgeId);
@@ -4270,6 +4148,13 @@ function LiveUnifiDeviceInspector({
         edgeUnifi={edgeUnifi}
         edgeOnline={edgeOnline}
         profiles={profiles}
+      />
+      <EquipmentTemporaryAccessSection
+        edgeId={device.edge}
+        gatewayLabel={gatewayLabel}
+        edgeOnline={edgeOnline}
+        device={device}
+        go={go}
       />
       <Section title="Gateway">
         <LinkRow

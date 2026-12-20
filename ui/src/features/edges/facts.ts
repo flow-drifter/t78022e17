@@ -200,16 +200,51 @@ export function conditionsOf(raw: unknown): Condition[] {
     .filter((c): c is Condition => c !== null);
 }
 
+const UNIFI_ASSIGNMENT_KEYS: Record<string, string> = {
+  missing: "no assignment issued yet",
+  expired: "assignment lease expired",
+  unverifiable: "clock unsynchronised; lease cannot be verified",
+};
+
+const UNIFI_NAT_KEYS: Record<string, string> = {
+  conflict: "conflicts with an existing rule",
+  cleanup_pending: "cleanup pending",
+  failed: "controller update failed",
+  unverified: "read-back did not match",
+  missing: "redirect rule missing",
+  unsupported: "unsupported by controller",
+};
+
+function conditionKeyLabel(kind: string, key: string | null): string | null {
+  if (!key) return null;
+  if (kind === "unifi_assignment" && Object.hasOwn(UNIFI_ASSIGNMENT_KEYS, key)) {
+    return UNIFI_ASSIGNMENT_KEYS[key] ?? key;
+  }
+  if (kind === "unifi_nat" && Object.hasOwn(UNIFI_NAT_KEYS, key)) {
+    return UNIFI_NAT_KEYS[key] ?? key;
+  }
+  return key;
+}
+
 /** A condition as a title and its effect: what it is, on what, and what it means for devices. */
 export function conditionWords(c: Condition): { title: string; effect: string } {
   const t = term(EDGE_CONDITION, c.kind);
-  const title = c.key ? `${t.label}: ${c.key}` : t.label;
+  const keyText = conditionKeyLabel(c.kind, c.key);
+  const title = keyText ? `${t.label}: ${keyText}` : t.label;
   const effect = [t.help, c.detail ? `The edge says: ${c.detail}` : null].filter(Boolean).join(" ");
   return { title, effect: effect || "The edge reports this condition without saying more." };
 }
 
 /** Conditions that stop part of the edge's work rather than degrade it. */
-const CRITICAL = new Set(["upstream_down", "listener_failed", "redirect_missing", "helper_disabled", "fw_catch_all", "fw_layout_unknown"]);
+const CRITICAL = new Set([
+  "upstream_down",
+  "listener_failed",
+  "redirect_missing",
+  "helper_disabled",
+  "fw_catch_all",
+  "fw_layout_unknown",
+  "unifi_assignment",
+]);
 export const conditionTone = (kind: string): "critical" | "attention" => (CRITICAL.has(kind) ? "critical" : "attention");
 
 /**
@@ -254,38 +289,52 @@ export function offeredRelease(s: EdgeStatusView | undefined): string | null {
 }
 
 export type ReleaseNext = EdgeStatusView["release_state"]["next"];
+export type ReleaseRelation = EdgeStatusView["release_state"]["relation"];
 
 /** The release an edge runs against the one core offers it, as the page reads it. */
 export interface Release {
   running: string | null;
   offered: string | null;
-  /** What brings the edge and core back to one release (#184); core decides it, the page does not compare versions. */
+  coreVersion: string | null;
+  relation: ReleaseRelation;
+  /** What brings the edge and core back to one release; core decides it, the page does not compare versions. */
   next: ReleaseNext;
 }
 
 const NEXT: readonly ReleaseNext[] = ["none", "automatic", "update", "downgrade", "updates_disabled"];
+const RELATIONS: readonly ReleaseRelation[] = ["same", "edge_older", "edge_newer", "unknown"];
 
 /**
  * An edge's release state as core reports it (`release_state`). Read defensively: a status
  * without it offers no action, since which of two versions is the newer one is core's to say.
  */
 export function releaseOf(s: EdgeStatusView | undefined): Release {
-  const r = (s as { release_state?: unknown } | undefined)?.release_state as { running?: unknown; offered?: unknown; next?: unknown } | null | undefined;
+  const r = (s as { release_state?: unknown } | undefined)?.release_state as
+    | { running?: unknown; offered?: unknown; core_version?: unknown; relation?: unknown; next?: unknown }
+    | null
+    | undefined;
   const next = NEXT.find((n) => n === r?.next) ?? "none";
-  return { running: text(r?.running) ?? text(s?.hello?.edge_version), offered: text(r?.offered) ?? offeredRelease(s), next };
+  const relation = RELATIONS.find((rel) => rel === r?.relation) ?? "unknown";
+  return {
+    running: text(r?.running) ?? text(s?.hello?.edge_version),
+    offered: text(r?.offered) ?? offeredRelease(s),
+    coreVersion: text(r?.core_version),
+    relation,
+    next,
+  };
 }
 
 /** What happens to the offered release next, beside its version; null when there is nothing to say. */
 export function releaseNextWords(r: Release): string | null {
   switch (r.next) {
     case "automatic":
-      return "the edge installs it by itself";
+      return "the gateway installs it automatically";
     case "update":
-      return "waits for Install update";
+      return "manual update via CLI or Core API";
     case "downgrade":
-      return "older than the release the edge runs; core never downgrades an edge by itself";
+      return "older than the running release; requires an explicit Core downgrade request";
     case "updates_disabled":
-      return "not installed: updates are turned off in the edge's own configuration file (updates_enabled), so a release changes only on the device";
+      return "not installed: updates are turned off in the gateway's own configuration (updates_enabled)";
     default:
       return null;
   }
@@ -297,6 +346,12 @@ export function pendingRequest(s: EdgeStatusView | undefined, kind: string) {
 }
 
 const short = (id: unknown) => (typeof id === "string" ? id.slice(0, 16) : "");
+
+function formatTriesSuffix(raw: unknown): string {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return "";
+  const unit = raw === 1 ? "try" : "tries";
+  return ` after ${raw} ${unit}`;
+}
 
 /** What a version event is about: the configuration, a bundle, or a lookup provider's verdicts. */
 function versionSubject(d: Record<string, unknown>): string {
@@ -324,6 +379,26 @@ export function eventWords(kind: string, detail: unknown): { title: string; text
     case "activation_failed": {
       const step = d.stage ? `, at the step "${detailText(d.stage)}"` : "";
       return { title, text: `Could not apply ${versionSubject(d)}, version ${short(d.head)}${step}: ${detailText(d.reason) ?? "the edge gave no reason"}. Its rollout status shows what it serves now.` };
+    }
+    case "activation_reverted": {
+      const target = short(d.target ?? d.head ?? d.config);
+      const subject = target ? `version ${target}` : versionSubject(d);
+      const reason = detailText(d.reason);
+      const reasonSuffix = reason ? `: ${reason}` : "";
+      return {
+        title,
+        text: `Reverted ${subject}${reasonSuffix}.`,
+      };
+    }
+    case "recovery_unavailable": {
+      const target = short(d.target ?? d.claimed_target);
+      const targetSuffix = target ? ` (target ${target})` : "";
+      const reason = detailText(d.reason) ?? "rollback did not complete";
+      const tries = formatTriesSuffix(d.tries);
+      return {
+        title,
+        text: `Could not restore previous rules${targetSuffix}${tries}: ${reason}.`,
+      };
     }
     case "update_ok":
       return { title, text: d.version ? `Now running ${detailText(d.version)}.` : null };

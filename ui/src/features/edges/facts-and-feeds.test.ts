@@ -92,10 +92,16 @@ describe("edge facts and release wording", () => {
 
     expect(offeredRelease(status)).toBe("1.3.0");
     const rel = releaseOf(status);
-    expect(rel).toEqual({ running: "1.2.0", offered: "1.3.0", next: "update" });
-    expect(releaseNextWords(rel)).toBe("waits for Install update");
-    expect(releaseNextWords({ ...rel, next: "automatic" })).toContain("installs it by itself");
-    expect(releaseNextWords({ ...rel, next: "downgrade" })).toContain("never downgrades");
+    expect(rel).toEqual({
+      running: "1.2.0",
+      offered: "1.3.0",
+      coreVersion: null,
+      relation: "unknown",
+      next: "update",
+    });
+    expect(releaseNextWords(rel)).toContain("CLI or Core API");
+    expect(releaseNextWords({ ...rel, next: "automatic" })).toContain("automatically");
+    expect(releaseNextWords({ ...rel, next: "downgrade" })).toContain("explicit Core downgrade");
     expect(releaseNextWords({ ...rel, next: "updates_disabled" })).toContain("updates_enabled");
     expect(releaseNextWords({ ...rel, next: "none" })).toBeNull();
 

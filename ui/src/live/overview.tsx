@@ -24,8 +24,8 @@ import { humanize } from "@/lib/format";
 import { escapeControl } from "@/lib/text";
 import { ChartFilters, ChartTotal } from "../../console/chart-filters";
 import { ChangeChart, ChartBars, type ChartPart, type ChartPoint } from "../../console/charts";
+import { guardDisplay } from "@/features/edges/guard";
 import { scopedQueriesFilters } from "./edge-telemetry";
-import { guardDisplay } from "./edges";
 import {
   AlertIcon,
   FactList,

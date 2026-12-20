@@ -201,6 +201,7 @@ export type GrantBody = S["GrantBody"];
 export type GrantAnswer = S["GrantAnswer"];
 export type GuardStatus = S["GuardStatus"];
 export type GuardState = S["GuardState"];
+export type ExternalHealthEntry = S["ExternalHealthEntry"];
 export type DnsEndpoint = S["DnsEndpoint"];
 export type UnifiEdgeStatus = S["EdgeStatus"];
 export type NetworkView = S["NetworkView"];

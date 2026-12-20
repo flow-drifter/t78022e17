@@ -131,20 +131,7 @@ export function useFlushEdgeCache() {
   return useMutation({
     mutationFn: (id: string) =>
       unwrap(client.POST("/api/ui/v1/edges/{id}/flush", { params: { path: { id } }, body: {} })),
-    onSettled: (_data, _err, id) => {
-      void qc.invalidateQueries({ queryKey: qk.edgeStatus(id) });
-    },
-  });
-}
-
-export function useUpdateEdgeRelease() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (id: string) =>
-      unwrap(client.POST("/api/ui/v1/edges/{id}/update", { params: { path: { id } }, body: {} })),
-    onSettled: (_data, _err, id) => {
-      void qc.invalidateQueries({ queryKey: qk.edgeStatus(id) });
-    },
+    onSettled: (_data, _err, id) => qc.invalidateQueries({ queryKey: qk.edgeStatus(id) }),
   });
 }
 

@@ -1,4 +1,5 @@
 import { useMemo, useState, type ReactNode } from "react";
+import { ArrowUpRight } from "lucide-react";
 import { useOpenAlerts } from "@/api/queries/alerts";
 import { useEntities } from "@/api/queries/entities";
 import { useMetricsRange } from "@/api/queries/metrics";
@@ -264,6 +265,8 @@ export function LiveRecentQueriesSection({
   paging,
   onRetry,
   onResetRange,
+  go,
+  queryFilters,
 }: Readonly<{
   records: readonly LogRecord[];
   isPending: boolean;
@@ -271,6 +274,8 @@ export function LiveRecentQueriesSection({
   paging: RecentQueriesPaging;
   onRetry: () => void;
   onResetRange?: (next: TimeSpan) => void;
+  go?: Go;
+  queryFilters?: LiveFilters;
 }>) {
   const openAlerts = useOpenAlerts().data;
   const flagged = useMemo(() => flaggedDomainsOf(openAlerts), [openAlerts]);
@@ -295,8 +300,8 @@ export function LiveRecentQueriesSection({
           {records.map((rec) => {
             const { label, tone } = decisionLabelAndTone(rec.decision);
             const metaParts = [rec.qtype, rec.profile ? `profile ${escapeControl(rec.profile)}` : null].filter(Boolean);
-            return (
-              <div className="status-queue-row" key={rec.id}>
+            const rowInner = (
+              <>
                 <div>
                   <strong>{displayText(rec.qname, flagged)}</strong>
                   <div>
@@ -307,6 +312,19 @@ export function LiveRecentQueriesSection({
                   </div>
                 </div>
                 <State tone={tone}>{label}</State>
+              </>
+            );
+            return go ? (
+              <a
+                className="status-queue-row"
+                key={rec.id}
+                {...go.link("queries", rec.id, undefined, undefined, undefined, queryFilters)}
+              >
+                {rowInner}
+              </a>
+            ) : (
+              <div className="status-queue-row" key={rec.id}>
+                {rowInner}
               </div>
             );
           })}
@@ -400,6 +418,7 @@ export function LiveEdgeActivity({
 }>) {
   const gatewayId = edge?.gateway_id ?? null;
   const [clientTraffic, setClientTraffic] = useState(false);
+  const [selectedDecisions, setSelectedDecisions] = useState<string[]>([]);
   const rangeParams = useMemo(() => metricsRangeParams(range), [range]);
   const keepPrevious = Boolean(range.hours);
   const ready = !edgesLoading && !(edgesError && !edge);
@@ -411,6 +430,14 @@ export function LiveEdgeActivity({
       ? { edge: edgeId, exclude_device: gatewayId }
       : { edge: edgeId, device: gatewayId };
   }, [ready, edgeId, gatewayId, clientTraffic]);
+  const queriesFilters = useMemo(() => {
+    if (!scopeFilter) return undefined;
+    const decision = decisionQueryParam(selectedDecisions);
+    return buildQueryWindowFilters(
+      decision ? { ...scopeFilter, decision } : scopeFilter,
+      range,
+    );
+  }, [scopeFilter, selectedDecisions, range]);
 
   const totalsQuery = useLogTotals(scopeFilter ? { ...rangeParams, ...scopeFilter, most: true } : null, {
     keepPrevious,
@@ -472,6 +499,8 @@ export function LiveEdgeActivity({
         totals={totals}
         range={range}
         summaryLabel={clientTraffic ? "Client DNS requests" : "Gateway DNS activity"}
+        selectedDecisions={selectedDecisions}
+        onSelectedChange={setSelectedDecisions}
       />
     );
   }
@@ -495,7 +524,22 @@ export function LiveEdgeActivity({
           </p>
         </Note>
       )}
-      <Section title="DNS activity" action={<small>{rangeLabel(range)}</small>}>
+      <Section
+        title="DNS activity"
+        action={
+          <>
+            <small>{rangeLabel(range)}</small>
+            {queriesFilters && (
+              <>
+                {" · "}
+                <a className="text-link" {...go.link("queries", undefined, undefined, undefined, undefined, queriesFilters)}>
+                  Open in Queries <ArrowUpRight size={14} />
+                </a>
+              </>
+            )}
+          </>
+        }
+      >
         {activityBody}
       </Section>
       <LiveRecentQueriesSection
@@ -510,6 +554,8 @@ export function LiveEdgeActivity({
         }}
         onRetry={() => void logsQuery.refetch()}
         onResetRange={onRangeChange}
+        go={go}
+        queryFilters={queriesFilters}
       />
       {most && <LiveTopDomainsSection requested={most.names} blocked={most.blocked_names} />}
       {profilesUsed.length > 0 && (

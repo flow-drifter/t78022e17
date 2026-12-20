@@ -310,9 +310,11 @@ export function useAllowGrants(
   } = {},
   opts: { enabled?: boolean } = {},
 ) {
-  const queryKey = params.record
-    ? qk.allowGrants({ edge: params.edge ?? "", record: params.record, state: params.state ?? "all" })
-    : ([...qk.tempAllows, "grants", params.edge, params.state ?? "all"] as const);
+  const queryKey = qk.allowGrants(
+    params.record
+      ? { edge: params.edge ?? "", record: params.record, state: params.state ?? "all" }
+      : { edge: params.edge ?? "", state: params.state ?? "all" },
+  );
   return useQuery({
     queryKey,
     queryFn: ({ signal }) =>

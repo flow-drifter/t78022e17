@@ -33,7 +33,7 @@ Live routes use paths, while the separate offline file uses hashes.
 | `/alerts`, `/alerts/$alertId` | Alerts, history, resolution and evidence. A snapshot includes retained copies independently of occurrence count. | Restore evidence checks #1069. Reconcile bulk resolve and replay scope #1060. |
 | `/queries`, `/queries/$recordId` | Queries, timeline download, captured answers and permanent rule actions. | Temporary exceptions #1059, Follow and filters #1060, lookup updates #1050, rule scope #1019. |
 | `/client-devices`, `/client-devices/$id`, `/devices/$id`, `/unifi-devices`, `/unifi-devices/$id` | Clients and UniFi. Device activity, controller writes, assignment and access are separate from gateway performance. | Search #1061, writes #1062, identities and failed reads #1063. |
-| `/new/edge`, `/new/edge/$edgeId` | UniFi registration and pending keys. Initial installation stays in deployment tools. Live Edge settings include automatic updates and an on-demand Install update action. | Verify enrolment, key expiry, replacement and cleanup with #997. Reconcile the manual update action with the CLI-only design. |
+| `/new/edge`, `/new/edge/$edgeId` | UniFi registration and pending keys. Initial installation stays in deployment tools. Live Edge settings include automatic updates; manual upgrades and explicit downgrades stay on the gateway CLI and Core API. | Enrolment, key expiry, replacement, cleanup and update guidance reconciled with #1328. |
 | `/networks`, `/networks/$edgeId/$object` | Networks, default and named assignments, firewall and IPv6 policy. Preview covers one gateway. | Activation and stale state #1062. Verify fresh-inventory deletion and firewall recovery with an Edge. |
 | `/profiles`, `/new/profile`, `/profiles/$profileId` | Profiles, membership, bundles and basic access controls. | Policy and duplication #1058, permits #1059, membership links #1063, ID collision #1064, named endpoints #1068. |
 | `/profiles/$profileId/trials/$bundleId` | Profile trial cards and matching queries replace the dedicated page. | Exercise start, keep, promote, stop, restricted logging and cleanup against Edge traffic. |
@@ -113,10 +113,18 @@ their replacement, API-only role or missing interaction has been verified.
 - The generated schema supplies API metadata. The UI does not need to fetch
   `getOpenApi` at runtime. Bulk alert deletion, configuration history and the
   general simulator were retired. The missing saved-profile check remains #1058.
-- The dashboard uses log totals, metrics, open alerts and queue lists. Check
-  grouped causes without alerts and rollout exceptions before retiring the old
-  attention and rollout views. Per-device detail comes primarily from inventory
-  and Edge status. Verify protection and stale data with #1062 and #1063.
+- The dashboard uses log totals, metrics, open alerts and queue lists. Per-gateway
+  rollout exceptions, held configuration, activation progress, unloaded parts and
+  rollback state are served directly by `getEdgeStatus` (`EdgeStatusView.rollout`
+  and `activation`, matching `apps/picket-core/src/edges/rollout.rs::derive`), so
+  `getRollout` (fleet summary) is API-only in line with omitting a separate
+  per-gateway delivery list (#1226). Manual gateway software installation and
+  explicit Core downgrades (`updateEdge`, `POST /api/ui/v1/edges/{id}/update` with
+  `downgrade: true`) are API/CLI-owned per Decisions 0030 and 0250 and
+  `DEMO-GAPS.md`, while Core keeps the operation intact and the console keeps
+  `auto_update`, `release_state`, request status and update outcomes (#1225).
+  Per-device detail comes primarily from inventory and Edge status. Verify
+  protection and stale data with #1062 and #1063.
 - Provider file listing, probing and batch application replace individual file
   additions. Verify review-only discoveries, skipped files and update details
   against #1066 and #1070. Per-feed summaries and aggregate metrics serve
@@ -154,8 +162,8 @@ their replacement, API-only role or missing interaction has been verified.
 | #996 `settings` | `getSettings`, `putSettings` | — |
 | #996 `sqs-queues` | `listSqsQueues`, `createSqsQueues`, `deleteSqsQueues`, `getSqsQueues`, `putSqsQueues`, `getSqsQueueStatus` | — |
 | #996 `trust-stores` | `listTrustStores`, `createTrustStores`, `deleteTrustStores`, `getTrustStores`, `putTrustStores` | — |
-| #997 `edges` | `listEdges`, `addEdge`, `listPendingEdges`, `deletePendingEdge`, `approvePendingEdge`, `deleteEdge`, `putEdge`, `revokeAllow`, `flushEdge`, `getEdgeResolved`, `getEdgeStatus`, `updateEdge` | `getEdge`, `grantAllow`, `previewEdgeConfig` |
-| #997 `edge-drafts` | — | `resolveEdgeDraft` |
+| #997 `edges` | `listEdges`, `addEdge`, `listPendingEdges`, `deletePendingEdge`, `approvePendingEdge`, `deleteEdge`, `putEdge`, `revokeAllow`, `flushEdge`, `getEdgeResolved`, `getEdgeStatus` | `getEdge`, `grantAllow`, `previewEdgeConfig`, `updateEdge` (API/CLI per Decisions 0030 & 0250) |
+| #997 `edge-drafts` | `resolveEdgeDraft` | — |
 | #997 `unifi` | `listUnifiBindings`, `saveUnifiBindings`, `listUnifiClients`, `listUnifiControllers`, `putUnifiController`, `listUnifiDevices`, `listKnownDevices`, `listUnifiNetworkPolicies`, `putUnifiNetworkPolicy`, `dismissUnifiNatCleanup`, `listUnifiNetworks`, `previewUnifiBindings`, `getUnifiProfileUsage`, `getUnifiStatus`, `listUnifiWrites`, `createUnifiWrite` | `getUnifiController`, `getUnifiIcon` |
 | #998 `devices` | `listDevices` | `getDevice`, `getDeviceProtection` |
 | #998 `profiles` | `listProfiles`, `createProfiles`, `deleteProfiles`, `getProfiles`, `putProfiles`, `getProfileReach`, `getProfileResolved`, `startProfileTrial`, `stopProfileTrial`, `keepProfileTrial`, `promoteProfileTrial` | `getProfileLookupScopes` |
@@ -201,5 +209,5 @@ their replacement, API-only role or missing interaction has been verified.
 | #1005 `jobs` | `getJobs` | — |
 | #1005 `metrics` | `getMetrics` | — |
 | #1005 `queues` | `listQueues` | `getQueue` |
-| #1005 `rollout` | — | `getRollout` |
+| #1005 `rollout` | — | `getRollout` (API-only; per-gateway rollout covered by `getEdgeStatus`) |
 | #1005 `top` | — | `getTop` |

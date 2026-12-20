@@ -1,7 +1,6 @@
 import * as React from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { qk } from "@/api/queries";
-import type { EdgeStatusView } from "@/api/types";
 
 /**
  * Core counts an edge, and its interface report, as current for 90 s after it last heard from it
@@ -9,9 +8,18 @@ import type { EdgeStatusView } from "@/api/types";
  */
 export const CURRENT_FOR_MS = 90_000;
 
-/** Reads an edge's status again. */
-function readAgain(qc: QueryClient, edge: string) {
+export interface EdgeFreshnessInput {
+  edge: string;
+  online: boolean;
+  last_seen?: string | null;
+}
+
+/** Reads an edge's status again, and optionally refreshes the gateway list too. */
+function readAgain(qc: QueryClient, edge: string, refreshList: boolean) {
   void qc.invalidateQueries({ queryKey: qk.edgeStatus(edge) });
+  if (refreshList) {
+    void qc.invalidateQueries({ queryKey: qk.edges, exact: true });
+  }
 }
 
 /**
@@ -25,8 +33,12 @@ function readAgain(qc: QueryClient, edge: string) {
  * than it answered). A last word the browser's clock already calls past is read only then. Never a
  * loop, and one edge's reads do not keep a later edge's moment from being waited for.
  */
-export function useReadAgainWhenSilent(statuses: (EdgeStatusView | undefined)[]) {
+export function useReadAgainWhenSilent(
+  statuses: (EdgeFreshnessInput | undefined)[],
+  opts?: Readonly<{ refreshList?: boolean }>,
+) {
   const qc = useQueryClient();
+  const refreshList = Boolean(opts?.refreshList);
   // When the page first saw each last word, and those read again once already.
   const seen = React.useRef(new Map<string, number>());
   const once = React.useRef(new Set<string>());
@@ -57,12 +69,12 @@ export function useReadAgainWhenSilent(statuses: (EdgeStatusView | undefined)[])
       () => {
         for (const d of due.filter((x) => x.at === next)) {
           (d.last ? done : once).current.add(d.key);
-          readAgain(qc, d.edge);
+          readAgain(qc, d.edge, refreshList);
         }
         setRound((r) => r + 1);
       },
       Math.max(0, next - Date.now()),
     );
     return () => clearTimeout(t);
-  }, [words, qc, round]);
+  }, [words, qc, round, refreshList]);
 }
