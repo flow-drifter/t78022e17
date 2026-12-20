@@ -61,9 +61,32 @@ import {
 import { fmt, type Go, type LinkProps, type LiveFilters, type SelectCopy, type SelectTab } from "../../console/routes";
 import { capitalise, useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
-import { CrossFeedCancellations } from "./alert-cancellations";
 import { LiveAlertEvidence } from "./alert-evidence";
-import { FeedHeldAlertSection } from "./alert-findings";
+import {
+  CrosscheckPausedSection,
+  DnssecBogusDetailsBlock,
+  DnssecUnavailableSection,
+  LanCaListenerAlertSection,
+  ProxyUnreachableSection,
+  TrustStoreExpirySection,
+  UpstreamDisagreesDetailsBlock,
+} from "./alert-dns-trust";
+import {
+  BroadRuleSection,
+  BundleBuildFailedSection,
+  BundleGuardrailSection,
+  EdgeKeyMismatchSection,
+  FeedAddedSection,
+  FeedHeldAlertSection,
+  FeedRedirectAddedSection,
+  FeedRulesDroppedSection,
+  formatZoneDisplay,
+  SafetyCheckIncompleteSection,
+  SafetyFindingSection,
+  TransitionFindingSection,
+  UiAuthFailuresSection,
+  UpstreamInvalidSpikeSection,
+} from "./alert-findings";
 import { shouldSelectLiveRow } from "./helpers";
 import { alertNetworkId, encodeNetworkKey } from "./network-model";
 import { useLiveSession } from "./provider";
@@ -1439,11 +1462,11 @@ function buildSecurityAlertFacts(
   const rows: FactRow[] = [];
   if (queryName && groupedDomain) {
     rows.push(
-      { label: "Query name", value: displayText(queryName, flagged) },
-      { label: "Domain", value: displayText(groupedDomain, flagged) },
+      { label: "Query name", value: formatZoneDisplay(queryName, flagged) },
+      { label: "Domain", value: formatZoneDisplay(groupedDomain, flagged) },
     );
   } else if (queryName) {
-    rows.push({ label: "Domain", value: displayText(queryName, flagged) });
+    rows.push({ label: "Domain", value: formatZoneDisplay(queryName, flagged) });
   }
   rows.push(
     { label: "Occurrences", value: fmt(alert.count) },
@@ -1481,6 +1504,11 @@ function buildReplayFilters(
   return filters;
 }
 
+function normalizeDomainOrRoot(raw: string | undefined): string | undefined {
+  if (raw === ".") return ".";
+  return stripTrailingDots(raw);
+}
+
 function SecurityAlertSection({
   detail,
   edges,
@@ -1505,8 +1533,8 @@ function SecurityAlertSection({
   const { alert } = detail;
   const d = detailsObject(alert.details);
   const edgeId = alert.edge ?? strField(d, "edge");
-  const rawQueryName = stripTrailingDots(strField(d, "name") ?? strField(d, "qname"));
-  const rawDomain = stripTrailingDots(strField(d, "domain") ?? strField(d, "zone"));
+  const rawQueryName = normalizeDomainOrRoot(strField(d, "name") ?? strField(d, "qname"));
+  const rawDomain = normalizeDomainOrRoot(strField(d, "domain") ?? strField(d, "zone"));
   const queryName = rawQueryName ?? rawDomain;
   const groupedDomain =
     rawDomain && rawQueryName && rawDomain.toLowerCase() !== rawQueryName.toLowerCase() ? rawDomain : undefined;
@@ -1527,12 +1555,12 @@ function SecurityAlertSection({
   const replayWindow = buildReplayWindow(alert.first_seen, alert.last_seen, d, coverageState);
   const replayMeta = replayMetaLabel(replayWindow.status);
   const showReplayLinks = replayWindow.status !== "pending";
-  const nameReplayFilters = queryName
-    ? buildReplayFilters(replayWindow, edgeId, { deviceId, sourceAddr, qname: queryName })
+  const replayableQueryName = queryName && queryName !== "." ? queryName : undefined;
+  const nameReplayFilters = replayableQueryName
+    ? buildReplayFilters(replayWindow, edgeId, { deviceId, sourceAddr, qname: replayableQueryName })
     : undefined;
-  const domainReplayFilters = groupedDomain
-    ? buildReplayFilters(replayWindow, edgeId, { qname: groupedDomain })
-    : undefined;
+  const domainReplayFilters =
+    groupedDomain && groupedDomain !== "." ? buildReplayFilters(replayWindow, edgeId, { qname: groupedDomain }) : undefined;
   const clientReplayFilters =
     deviceId || sourceAddr ? buildReplayFilters(replayWindow, edgeId, { deviceId, sourceAddr }) : undefined;
   const rows = buildSecurityAlertFacts(detail, edges, d, edgeId, queryName, groupedDomain, flagged);
@@ -1560,6 +1588,9 @@ function SecurityAlertSection({
         )}
         <ResolutionNote kindInfo={kindInfo} />
       </Section>
+
+      {alert.kind === "dnssec_bogus" && <DnssecBogusDetailsBlock alert={alert} flagged={flagged} go={go} />}
+      {alert.kind === "upstream_disagrees" && <UpstreamDisagreesDetailsBlock alert={alert} flagged={flagged} go={go} />}
 
       <Section title="Investigation links">
         {coverageState.status === "pending" && <p>Checking query log retention…</p>}
@@ -1711,6 +1742,7 @@ function AlertRelatedItems({
         <LinkRow
           go={go}
           page="settings"
+          id="crosscheck"
           label="Independent DNS check settings"
           meta="Settings"
           icon={<ScrollText size={16} />}
@@ -1751,7 +1783,8 @@ function AlertRelatedItems({
         <LinkRow
           go={go}
           page="settings"
-          label="Safety settings"
+          id="safety"
+          label="Safety checks settings"
           meta="Settings"
           icon={<Settings size={16} />}
         />
@@ -1894,6 +1927,54 @@ function AlertKindBody({
       return <ActivationFailureSection alert={a} history={detail.history} edges={edges} go={go} />;
     case "feed_held":
       return <FeedHeldAlertSection alert={a} kindInfo={kindInfo} go={go} />;
+    case "feed_rules_dropped":
+      return <FeedRulesDroppedSection alert={a} kindInfo={kindInfo} flagged={flagged} go={go} />;
+    case "feed_redirect_added":
+      return <FeedRedirectAddedSection alert={a} kindInfo={kindInfo} flagged={flagged} go={go} />;
+    case "broad_allow":
+    case "broad_block":
+      return <BroadRuleSection alert={a} kindInfo={kindInfo} flagged={flagged} go={go} />;
+    case "ui_auth_failures":
+      return <UiAuthFailuresSection alert={a} kindInfo={kindInfo} go={go} />;
+    case "edge_key_mismatch":
+      return <EdgeKeyMismatchSection alert={a} edges={edges} kindInfo={kindInfo} go={go} />;
+    case "upstream_invalid_spike":
+      return <UpstreamInvalidSpikeSection alert={a} edges={edges} kindInfo={kindInfo} go={go} />;
+    case "transition_false_allow":
+    case "transition_false_block":
+      return (
+        <TransitionFindingSection
+          alert={a}
+          edges={edges}
+          kindInfo={kindInfo}
+          keepsEvidence={keepsEvidence}
+          go={go}
+        />
+      );
+    case "feed_added":
+    case "feed_limit_reached":
+      return <FeedAddedSection alert={a} kindInfo={kindInfo} go={go} />;
+    case "bundle_build_failed":
+      return <BundleBuildFailedSection alert={a} kindInfo={kindInfo} go={go} />;
+    case "safety_finding":
+    case "allow_override":
+      return <SafetyFindingSection alert={a} kindInfo={kindInfo} flagged={flagged} go={go} />;
+    case "safety_check_incomplete":
+      return <SafetyCheckIncompleteSection alert={a} kindInfo={kindInfo} go={go} />;
+    case "bundle_guardrail":
+      return <BundleGuardrailSection alert={a} kindInfo={kindInfo} flagged={flagged} go={go} />;
+    case "dnssec_unavailable":
+      return <DnssecUnavailableSection alert={a} kindInfo={kindInfo} go={go} />;
+    case "crosscheck_paused":
+      return <CrosscheckPausedSection alert={a} kindInfo={kindInfo} flagged={flagged} go={go} />;
+    case "proxy_unreachable":
+    case "edge_proxy_unreachable":
+      return <ProxyUnreachableSection alert={a} edges={edges} kindInfo={kindInfo} go={go} />;
+    case "lanca_listener_other_root":
+      return <LanCaListenerAlertSection alert={a} edges={edges} kindInfo={kindInfo} go={go} />;
+    case "trust_store_certificate_expiring":
+    case "trust_store_certificate_expired":
+      return <TrustStoreExpirySection alert={a} kindInfo={kindInfo} go={go} />;
     case "dns_redirect_repaired":
     case "dns_redirect_exposure":
       return (
@@ -1933,18 +2014,8 @@ function AlertKindBody({
           <GenericAlertSummary alert={a} edges={edges} kindInfo={kindInfo} go={go} omitSteps />
         </>
       );
-    case "bundle_guardrail":
-      if (detailsObject(a.details).warning !== "cross_feed_cancellation") {
-        return <GenericAlertSummary alert={a} edges={edges} kindInfo={kindInfo} go={go} />;
-      }
-      return (
-        <>
-          <CrossFeedCancellations key={a.id} alert={a} />
-          <GenericAlertSummary alert={a} edges={edges} kindInfo={kindInfo} go={go} />
-        </>
-      );
     default:
-      if (SECURITY_TRAFFIC_KINDS.has(a.kind) || a.type === "security") {
+      if (SECURITY_TRAFFIC_KINDS.has(a.kind)) {
         return (
           <SecurityAlertSection
             detail={detail}

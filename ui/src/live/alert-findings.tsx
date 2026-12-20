@@ -1,28 +1,187 @@
-import { useState } from "react";
-import { ArrowUpRight, List } from "lucide-react";
+import { useState, type ReactNode } from "react";
+import {
+  ArrowUpRight,
+  FolderGit2,
+  KeyRound,
+  Layers,
+  List,
+  Router,
+  Settings,
+  ShieldAlert,
+} from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
+import type { EntityKind } from "@/api/entities";
+import { useEntities } from "@/api/queries/entities";
 import { useFeedStatus } from "@/api/queries/lists";
-import type { Alert, AlertKindView, FeedStatus } from "@/api/types";
+import type { Alert, AlertKindView, EdgeView, FeedStatus } from "@/api/types";
+import { displayText } from "@/lib/defang";
 import { UPDATE_GATE } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { FactList, LinkRow, Note, QuickActions, Section, type FactRow } from "../../console/primitives";
-import { fmt, type Go } from "../../console/routes";
+import { fmt, type Go, type Page } from "../../console/routes";
+import { timestamp } from "../../console/time";
+import { CrossFeedCancellations } from "./alert-cancellations";
 import { FeedPendingReviewActions, FeedPendingUpdateBanner, TypeChangeSummaryList } from "./feed-history";
 
 type PendingUpdate = NonNullable<FeedStatus["pending_update"]>;
 
-function asRecord(v: unknown): Record<string, unknown> {
+const POLICY_OPTION_LABELS: Record<string, string> = {
+  redirects: "Redirects",
+  client_rules: "Client rules",
+  browser_changes: "Browser changes",
+};
+
+const MAX_DISPLAY_SAMPLES = 10;
+
+export function asRecord(v: unknown): Record<string, unknown> {
   return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
 }
 
-function strVal(obj: Record<string, unknown>, key: string): string | undefined {
+export function strVal(obj: Record<string, unknown>, key: string): string | undefined {
   const v = obj[key];
   return typeof v === "string" && v.trim().length > 0 ? v.trim() : undefined;
 }
 
-function numVal(obj: Record<string, unknown>, key: string): number | undefined {
+export function numVal(obj: Record<string, unknown>, key: string): number | undefined {
   const v = obj[key];
   return typeof v === "number" && Number.isFinite(v) ? v : undefined;
+}
+
+export function boolVal(obj: Record<string, unknown>, key: string): boolean | undefined {
+  const v = obj[key];
+  return typeof v === "boolean" ? v : undefined;
+}
+
+export function strArray(obj: Record<string, unknown>, key: string): string[] {
+  const v = obj[key];
+  return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && x.length > 0) : [];
+}
+
+export function objArray(obj: Record<string, unknown>, key: string): Record<string, unknown>[] {
+  const v = obj[key];
+  return Array.isArray(v)
+    ? v.filter((x): x is Record<string, unknown> => Boolean(x) && typeof x === "object" && !Array.isArray(x))
+    : [];
+}
+
+export function formatZoneDisplay(zone: string | undefined, flagged: ReadonlySet<string>): string | undefined {
+  if (!zone) return undefined;
+  if (zone === ".") return ". (root zone)";
+  return displayText(zone, flagged);
+}
+
+export function formatAlertEdgeName(edges: EdgeView[] | undefined, edgeId: string): string {
+  const edge = edges?.find((e) => e.id === edgeId);
+  return escapeControl(edge?.name || edgeId);
+}
+
+export function VerifiedEntityRow({
+  kind,
+  id,
+  page,
+  meta,
+  tab,
+  fallbackName,
+  icon,
+  go,
+}: Readonly<{
+  kind: EntityKind;
+  id: string;
+  page: Page;
+  meta: string;
+  tab?: Parameters<Go>[3];
+  fallbackName?: string;
+  icon: ReactNode;
+  go: Go;
+}>) {
+  const query = useEntities(kind);
+  const items = query.data as ReadonlyArray<{ id?: string; name?: string }> | undefined;
+  const found = items?.find((item) => item.id === id);
+
+  if (query.isSuccess && !found) {
+    return (
+      <Note title={`${meta} · ${escapeControl(fallbackName || id)}`}>
+        <p>This {meta.toLowerCase()} is no longer present in Picket.</p>
+      </Note>
+    );
+  }
+
+  const label = escapeControl(found?.name || fallbackName || id);
+  return <LinkRow go={go} page={page} id={id} tab={tab} label={label} meta={meta} icon={icon} />;
+}
+
+export function AlertGatewayRow({
+  edgeId,
+  edges,
+  go,
+}: Readonly<{
+  edgeId: string;
+  edges: EdgeView[] | undefined;
+  go: Go;
+}>) {
+  const edge = edges?.find((e) => e.id === edgeId);
+  if (edges !== undefined && !edge) {
+    return (
+      <Note title={`Gateway · ${escapeControl(edgeId)}`}>
+        <p>This gateway has been removed from Picket.</p>
+      </Note>
+    );
+  }
+  return (
+    <LinkRow
+      go={go}
+      page="unifi"
+      id={edgeId}
+      label={formatAlertEdgeName(edges, edgeId)}
+      meta={edge?.status?.online ? "Gateway · Online" : "Gateway · Offline"}
+      icon={<Router size={16} />}
+    />
+  );
+}
+
+export function ResolutionHint({ kindInfo }: Readonly<{ kindInfo: AlertKindView | undefined }>) {
+  if (!kindInfo) return null;
+  if (kindInfo.resolves.how === "by_hand") {
+    return <p>Resolves manually after review. A later matching event can reopen it.</p>;
+  }
+  if (kindInfo.resolves.when) {
+    return <p>Automatic recovery: {escapeControl(kindInfo.resolves.when)}</p>;
+  }
+  return null;
+}
+
+function BoundedSamples({
+  title,
+  items,
+  total,
+  flagged,
+}: Readonly<{
+  title: string;
+  items: readonly string[];
+  total?: number;
+  flagged?: ReadonlySet<string>;
+}>) {
+  if (items.length === 0) return null;
+  const shown = items.slice(0, MAX_DISPLAY_SAMPLES);
+  const effectiveTotal = total !== undefined && total > items.length ? total : items.length;
+  const countLabel =
+    effectiveTotal > shown.length
+      ? `Showing ${fmt(shown.length)} of ${fmt(effectiveTotal)}`
+      : `${fmt(shown.length)} recorded`;
+  return (
+    <div className="run-detail-block">
+      <strong>
+        {title} ({countLabel})
+      </strong>
+      <ul className="sample-list">
+        {shown.map((entry, idx) => (
+          <li key={`${entry}-${idx}`}>
+            <code>{flagged ? displayText(entry, flagged) : escapeControl(entry)}</code>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
 }
 
 function parsePendingUpdate(raw: unknown): PendingUpdate | undefined {
@@ -224,12 +383,914 @@ export function FeedHeldAlertSection({
             .
           </p>
         )}
-        {kindInfo?.resolves.when && <p>Automatic recovery: {escapeControl(kindInfo.resolves.when)}</p>}
+        <ResolutionHint kindInfo={kindInfo} />
       </Section>
 
       {feedId && !feedDeleted && (
         <Section title="Related items">
-          <LinkRow go={go} page="feeds" id={feedId} label={escapeControl(feedLabel || feedId)} meta="Feed" icon={<List size={16} />} />
+          <LinkRow
+            go={go}
+            page="feeds"
+            id={feedId}
+            label={escapeControl(feedLabel || feedId)}
+            meta="Feed"
+            icon={<List size={16} />}
+          />
+        </Section>
+      )}
+    </>
+  );
+}
+
+function policyDropSampleText(sample: Record<string, unknown>, flagged: ReadonlySet<string>): string {
+  const line = numVal(sample, "line") ?? numVal(sample, "line_no");
+  const option = strVal(sample, "option");
+  const raw = strVal(sample, "text") ?? strVal(sample, "rule") ?? strVal(sample, "raw");
+  const parts: string[] = [];
+  if (line !== undefined) parts.push(`Line ${fmt(line)}`);
+  if (option) parts.push(POLICY_OPTION_LABELS[option] ?? escapeControl(option));
+  if (raw) parts.push(displayText(raw, flagged));
+  return parts.join(" · ");
+}
+
+function formatRuleSampleItems(
+  rawSamples: unknown,
+  flagged: ReadonlySet<string>,
+): string[] {
+  if (!Array.isArray(rawSamples)) return [];
+  const out: string[] = [];
+  for (const item of rawSamples) {
+    if (typeof item === "string" && item.length > 0) {
+      out.push(displayText(item, flagged));
+    } else if (item && typeof item === "object" && !Array.isArray(item)) {
+      const formatted = policyDropSampleText(item as Record<string, unknown>, flagged);
+      if (formatted) out.push(formatted);
+    }
+  }
+  return out;
+}
+
+export function FeedRulesDroppedSection({
+  alert,
+  kindInfo,
+  flagged,
+  go,
+}: Readonly<{
+  alert: Alert;
+  kindInfo: AlertKindView | undefined;
+  flagged: ReadonlySet<string>;
+  go: Go;
+}>) {
+  const d = asRecord(alert.details);
+  const feedId = alert.feed ?? strVal(d, "feed");
+  const runId = numVal(d, "run");
+  const byOption = asRecord(d.new_by_option);
+  const optionEntries = Object.entries(byOption).filter(([, v]) => typeof v === "number" && v > 0);
+  const samples = formatRuleSampleItems(d.samples, flagged);
+
+  const facts: FactRow[] = [];
+  if (runId !== undefined) facts.push({ label: "Run", value: `#${fmt(runId)}` });
+  for (const [opt, count] of optionEntries) {
+    facts.push({ label: POLICY_OPTION_LABELS[opt] ?? escapeControl(opt), value: `${fmt(count as number)} dropped` });
+  }
+  if (facts.length === 0) facts.push({ label: "Policy drops", value: "Details not recorded" });
+
+  return (
+    <>
+      <Section
+        title="Rules dropped by feed policy"
+        action={
+          <a className="text-link" {...go.link("diagnostics", "core", feedId ?? "")}>
+            View logs <ArrowUpRight size={14} />
+          </a>
+        }
+      >
+        <FactList rows={facts} />
+        <BoundedSamples title="Dropped rule samples" items={samples} />
+        <p>
+          Review the feed's rule policy in Settings to confirm whether these rules should stay dropped or be enabled.
+        </p>
+        <ResolutionHint kindInfo={kindInfo} />
+      </Section>
+      {(feedId || alert.feed_provider) && (
+        <Section title="Related items">
+          {feedId && (
+            <VerifiedEntityRow kind="feeds" id={feedId} page="feeds" tab="Settings" meta="Feed policy" icon={<List size={16} />} go={go} />
+          )}
+          {alert.feed_provider && (
+            <VerifiedEntityRow
+              kind="feed-providers"
+              id={alert.feed_provider}
+              page="providers"
+              meta="Feed provider"
+              icon={<FolderGit2 size={16} />}
+              go={go}
+            />
+          )}
+        </Section>
+      )}
+    </>
+  );
+}
+
+export function FeedRedirectAddedSection({
+  alert,
+  kindInfo,
+  flagged,
+  go,
+}: Readonly<{
+  alert: Alert;
+  kindInfo: AlertKindView | undefined;
+  flagged: ReadonlySet<string>;
+  go: Go;
+}>) {
+  const d = asRecord(alert.details);
+  const feedId = alert.feed ?? strVal(d, "feed");
+  const runId = numVal(d, "run");
+  const added = numVal(d, "added");
+  const samples = formatRuleSampleItems(d.samples, flagged);
+
+  const facts: FactRow[] = [];
+  if (runId !== undefined) facts.push({ label: "Run", value: `#${fmt(runId)}` });
+  if (added !== undefined) facts.push({ label: "Redirects added", value: fmt(added) });
+  if (facts.length === 0) facts.push({ label: "Redirects", value: "Details not recorded" });
+
+  return (
+    <>
+      <Section
+        title="Redirect rules added to feed"
+        action={
+          <a className="text-link" {...go.link("diagnostics", "core", feedId ?? "")}>
+            View logs <ArrowUpRight size={14} />
+          </a>
+        }
+      >
+        <FactList rows={facts} />
+        <BoundedSamples title="Redirect rule samples" items={samples} total={added} />
+        <p>
+          Verify that the redirected destinations belong to this feed's intended purpose before resolving this alert.
+        </p>
+        <ResolutionHint kindInfo={kindInfo} />
+      </Section>
+      {(feedId || alert.feed_provider) && (
+        <Section title="Related items">
+          {feedId && (
+            <VerifiedEntityRow kind="feeds" id={feedId} page="feeds" meta="Feed" icon={<List size={16} />} go={go} />
+          )}
+          {alert.feed_provider && (
+            <VerifiedEntityRow
+              kind="feed-providers"
+              id={alert.feed_provider}
+              page="providers"
+              meta="Feed provider"
+              icon={<FolderGit2 size={16} />}
+              go={go}
+            />
+          )}
+        </Section>
+      )}
+    </>
+  );
+}
+
+function broadScopeLabel(scope: string | undefined): string | undefined {
+  if (scope === "everyone") return "All devices";
+  if (scope === "selected_audience") return "Selected audience ($client / $ctag)";
+  return scope ? escapeControl(scope) : undefined;
+}
+
+export function BroadRuleSection({
+  alert,
+  kindInfo,
+  flagged,
+  go,
+}: Readonly<{
+  alert: Alert;
+  kindInfo: AlertKindView | undefined;
+  flagged: ReadonlySet<string>;
+  go: Go;
+}>) {
+  const d = asRecord(alert.details);
+  const bundleId = alert.bundle ?? strVal(d, "bundle");
+  const feedId = alert.feed ?? strVal(d, "feed");
+  const scope = broadScopeLabel(strVal(d, "scope"));
+  const rule = strVal(d, "rule");
+  const line = numVal(d, "line");
+  const note = strVal(d, "note");
+  const isAllow = alert.kind === "broad_allow";
+
+  const facts: FactRow[] = [];
+  if (scope) facts.push({ label: "Scope", value: scope });
+  if (rule) facts.push({ label: "Rule", value: <code>{displayText(rule, flagged)}</code> });
+  if (line !== undefined) facts.push({ label: "Line", value: fmt(line) });
+  if (facts.length === 0) {
+    facts.push({ label: "Finding", value: isAllow ? "Broad allow rule" : "Broad block rule" });
+  }
+
+  return (
+    <>
+      <Section
+        title={isAllow ? "Broad allow rule" : "Broad block rule"}
+        action={
+          <a className="text-link" {...go.link("diagnostics", "core", bundleId || feedId || "")}>
+            View logs <ArrowUpRight size={14} />
+          </a>
+        }
+      >
+        <FactList rows={facts} />
+        {note && <p>{escapeControl(note)}</p>}
+        <p>
+          {isAllow
+            ? "Inspect the feed rule and bundle to ensure this allow rule does not bypass intended blocks."
+            : "Inspect the feed rule and bundle to confirm whether blocking this broadly is intentional."}
+        </p>
+        <ResolutionHint kindInfo={kindInfo} />
+      </Section>
+      {(bundleId || feedId) && (
+        <Section title="Related items">
+          {bundleId && (
+            <VerifiedEntityRow kind="bundles" id={bundleId} page="bundles" meta="Bundle" icon={<Layers size={16} />} go={go} />
+          )}
+          {feedId && (
+            <VerifiedEntityRow kind="feeds" id={feedId} page="feeds" meta="Feed" icon={<List size={16} />} go={go} />
+          )}
+        </Section>
+      )}
+    </>
+  );
+}
+
+export function UiAuthFailuresSection({
+  alert,
+  kindInfo,
+  go,
+}: Readonly<{
+  alert: Alert;
+  kindInfo: AlertKindView | undefined;
+  go: Go;
+}>) {
+  const d = asRecord(alert.details);
+  const ip = strVal(d, "ip");
+  const failures = numVal(d, "failures");
+  const windowLabel = strVal(d, "window");
+
+  const facts: FactRow[] = [];
+  if (ip) facts.push({ label: "Source address", value: <code>{escapeControl(ip)}</code> });
+  if (failures !== undefined) facts.push({ label: "Failed attempts", value: fmt(failures) });
+  if (windowLabel) facts.push({ label: "Window", value: escapeControl(windowLabel) });
+  facts.push({ label: "Occurrences", value: fmt(alert.count) });
+
+  return (
+    <>
+      <Section
+        title="Repeated UI sign-in failures"
+        action={
+          <a className="text-link" {...go.link("diagnostics", "core", ip ?? "")}>
+            View logs <ArrowUpRight size={14} />
+          </a>
+        }
+      >
+        <FactList rows={facts} />
+        <p>
+          Confirm whether sign-in attempts from this address were expected, inspect Core logs, and rotate the admin
+          password or review session limits if unauthorized access was attempted.
+        </p>
+        <ResolutionHint kindInfo={kindInfo} />
+      </Section>
+      <Section title="Related items">
+        <LinkRow
+          go={go}
+          page="admin"
+          label="Administration · Password & sessions"
+          meta="Administration"
+          icon={<KeyRound size={16} />}
+        />
+      </Section>
+    </>
+  );
+}
+
+export function EdgeKeyMismatchSection({
+  alert,
+  edges,
+  kindInfo,
+  go,
+}: Readonly<{
+  alert: Alert;
+  edges: EdgeView[] | undefined;
+  kindInfo: AlertKindView | undefined;
+  go: Go;
+}>) {
+  const d = asRecord(alert.details);
+  const edgeId = alert.edge ?? strVal(d, "edge");
+  const claimedName = strVal(d, "claimed_name");
+  const keyFp = strVal(d, "key");
+  const addr = strVal(d, "addr");
+
+  const facts: FactRow[] = [];
+  if (claimedName) facts.push({ label: "Claimed gateway name", value: escapeControl(claimedName) });
+  if (keyFp) facts.push({ label: "Presented key", value: <code>{escapeControl(keyFp)}</code> });
+  if (addr) facts.push({ label: "Source address", value: <code>{escapeControl(addr)}</code> });
+  if (edgeId) facts.push({ label: "Registered gateway", value: formatAlertEdgeName(edges, edgeId) });
+
+  return (
+    <>
+      <Section
+        title="Gateway key mismatch"
+        action={
+          <a className="text-link" {...go.link("diagnostics", "core", edgeId ?? claimedName ?? "")}>
+            View logs <ArrowUpRight size={14} />
+          </a>
+        }
+      >
+        <FactList rows={facts} />
+        <p>
+          Verify whether this gateway was freshly reinstalled or replaced. If not, another host presented a different
+          client key claiming this gateway's name.
+        </p>
+        <ResolutionHint kindInfo={kindInfo} />
+      </Section>
+      {edgeId && (
+        <Section title="Related items">
+          <AlertGatewayRow edgeId={edgeId} edges={edges} go={go} />
+        </Section>
+      )}
+    </>
+  );
+}
+
+export function UpstreamInvalidSpikeSection({
+  alert,
+  edges,
+  kindInfo,
+  go,
+}: Readonly<{
+  alert: Alert;
+  edges: EdgeView[] | undefined;
+  kindInfo: AlertKindView | undefined;
+  go: Go;
+}>) {
+  const d = asRecord(alert.details);
+  const edgeId = alert.edge ?? strVal(d, "edge");
+  const invalid = numVal(d, "invalid");
+  const misses = numVal(d, "misses");
+
+  const facts: FactRow[] = [];
+  if (edgeId) facts.push({ label: "Gateway", value: formatAlertEdgeName(edges, edgeId) });
+  if (invalid !== undefined) facts.push({ label: "Invalid upstream answers", value: fmt(invalid) });
+  if (misses !== undefined) facts.push({ label: "Cache misses", value: fmt(misses) });
+  if (invalid !== undefined && misses !== undefined && misses > 0) {
+    facts.push({ label: "Invalid share", value: `${((invalid / misses) * 100).toFixed(2)}%` });
+  }
+
+  return (
+    <>
+      <Section
+        title="Invalid upstream answers spike"
+        action={
+          <a className="text-link" {...go.link("diagnostics", "core", edgeId ?? "")}>
+            View logs <ArrowUpRight size={14} />
+          </a>
+        }
+      >
+        <FactList rows={facts} />
+        <p>
+          Upstream servers returned malformed or mismatched DNS responses above the 1% threshold. Inspect gateway logs
+          and upstream health to identify the affected server.
+        </p>
+        <ResolutionHint kindInfo={kindInfo} />
+      </Section>
+      <Section title="Related items">
+        {edgeId && <AlertGatewayRow edgeId={edgeId} edges={edges} go={go} />}
+        <LinkRow go={go} page="upstreams" label="Upstreams" meta="Configuration" icon={<Settings size={16} />} />
+      </Section>
+    </>
+  );
+}
+
+function buildTransitionFacts(
+  d: Record<string, unknown>,
+  edgeId: string | undefined,
+  edges: EdgeView[] | undefined,
+  isFalseAllow: boolean,
+): FactRow[] {
+  const countKey = isFalseAllow ? "false_allows" : "false_blocks";
+  const findingCount = numVal(d, countKey);
+  const checked = numVal(d, "checked");
+  const determined = numVal(d, "determined");
+  const indeterminate = numVal(d, "indeterminate");
+  const notKept = numVal(d, "not_kept");
+  const facts: FactRow[] = [];
+  if (edgeId) facts.push({ label: "Gateway", value: formatAlertEdgeName(edges, edgeId) });
+  if (findingCount !== undefined) {
+    facts.push({ label: isFalseAllow ? "False allows" : "False blocks", value: fmt(findingCount) });
+  }
+  if (checked !== undefined) facts.push({ label: "Queries checked", value: fmt(checked) });
+  if (determined !== undefined) facts.push({ label: "Determined", value: fmt(determined) });
+  if (indeterminate !== undefined) facts.push({ label: "Indeterminate", value: fmt(indeterminate) });
+  if (notKept !== undefined && notKept > 0) facts.push({ label: "Not retained in log", value: fmt(notKept) });
+  return facts;
+}
+
+function buildTransitionWindowFacts(d: Record<string, unknown>): FactRow[] {
+  const windowKind = strVal(d, "window_kind");
+  const closeReason = strVal(d, "close_reason");
+  const startedAt = strVal(d, "started_at");
+  const closedAt = strVal(d, "closed_at");
+  const mixedState = boolVal(d, "mixed_state");
+  const facts: FactRow[] = [];
+  if (windowKind) facts.push({ label: "Transition window", value: escapeControl(windowKind) });
+  if (closeReason) facts.push({ label: "Window status", value: escapeControl(closeReason) });
+  if (mixedState) facts.push({ label: "Mixed state", value: "Yes — leftover revisions served during transition" });
+  if (startedAt) facts.push({ label: "Window started", value: timestamp(startedAt) });
+  if (closedAt) facts.push({ label: "Window closed", value: timestamp(closedAt) });
+  return facts;
+}
+
+export function TransitionFindingSection({
+  alert,
+  edges,
+  kindInfo,
+  keepsEvidence,
+  go,
+}: Readonly<{
+  alert: Alert;
+  edges: EdgeView[] | undefined;
+  kindInfo: AlertKindView | undefined;
+  keepsEvidence: boolean;
+  go: Go;
+}>) {
+  const d = asRecord(alert.details);
+  const edgeId = alert.edge ?? strVal(d, "edge");
+  const isFalseAllow = alert.kind === "transition_false_allow";
+  const leftovers = strArray(d, "leftover_revisions");
+  const facts = [...buildTransitionFacts(d, edgeId, edges, isFalseAllow), ...buildTransitionWindowFacts(d)];
+
+  return (
+    <>
+      <Section
+        title={isFalseAllow ? "False allows during activation transition" : "False blocks during activation transition"}
+        action={
+          <a className="text-link" {...go.link("diagnostics", "core", edgeId ?? "")}>
+            View logs <ArrowUpRight size={14} />
+          </a>
+        }
+      >
+        <FactList rows={facts} />
+        <BoundedSamples title="Leftover revisions" items={leftovers} />
+        {keepsEvidence && (
+          <p>Preserved query copies for this transition window are available in the Recorded evidence tab.</p>
+        )}
+        <ResolutionHint kindInfo={kindInfo} />
+      </Section>
+      {edgeId && (
+        <Section title="Related items">
+          <AlertGatewayRow edgeId={edgeId} edges={edges} go={go} />
+        </Section>
+      )}
+    </>
+  );
+}
+
+function buildFeedAddedFacts(
+  d: Record<string, unknown>,
+  isLimitReached: boolean,
+  skippedTotal: number | undefined,
+  sampleLength: number,
+): FactRow[] {
+  const facts: FactRow[] = [];
+  const file = strVal(d, "file");
+  if (file) facts.push({ label: "File", value: <code>{escapeControl(file)}</code> });
+  if (isLimitReached) {
+    const feedsInUse = numVal(d, "feeds");
+    const limit = numVal(d, "limit");
+    if (feedsInUse !== undefined && limit !== undefined) {
+      facts.push({ label: "Feeds in use", value: `${fmt(feedsInUse)} of ${fmt(limit)}` });
+    }
+  }
+  if (skippedTotal !== undefined) {
+    facts.push({ label: "Skipped files (total)", value: fmt(skippedTotal) });
+  }
+  if (sampleLength > 0 && skippedTotal !== undefined && skippedTotal !== sampleLength) {
+    facts.push({ label: "Recorded sample size", value: `${fmt(sampleLength)} of ${fmt(skippedTotal)}` });
+  }
+  return facts;
+}
+
+function feedAddedHeading(isLimitReached: boolean, hasSkipped: boolean): string {
+  if (isLimitReached) return "Feed limit reached";
+  return hasSkipped ? "Provider files skipped at limit" : "New feed added";
+}
+
+function ProviderFilesLinkRow({
+  providerId,
+  hasSkipped,
+  go,
+}: Readonly<{
+  providerId: string;
+  hasSkipped: boolean;
+  go: Go;
+}>) {
+  const query = useEntities("feed-providers");
+  const found = query.data?.find((item) => item.id === providerId);
+  if (query.isSuccess && !found) {
+    return (
+      <Note title={`Feed provider · ${escapeControl(providerId)}`}>
+        <p>This feed provider is no longer present in Picket.</p>
+      </Note>
+    );
+  }
+  const label = escapeControl(found?.name || providerId);
+  return (
+    <>
+      <LinkRow go={go} page="providers" id={providerId} label={label} meta="Feed provider" icon={<FolderGit2 size={16} />} />
+      {hasSkipped && (
+        <LinkRow
+          go={go}
+          page="providers"
+          id={providerId}
+          tab="Files"
+          label={`Review skipped files · ${label}`}
+          meta="Provider · Files"
+          icon={<FolderGit2 size={16} />}
+        />
+      )}
+    </>
+  );
+}
+
+export function FeedAddedSection({
+  alert,
+  kindInfo,
+  go,
+}: Readonly<{
+  alert: Alert;
+  kindInfo: AlertKindView | undefined;
+  go: Go;
+}>) {
+  const d = asRecord(alert.details);
+  const isLimitReached = alert.kind === "feed_limit_reached";
+  const providerId = alert.feed_provider ?? strVal(d, "provider");
+  const feedId = alert.feed ?? strVal(d, "feed");
+  const guidance = strVal(d, "guidance");
+  const skippedFiles = isLimitReached ? strArray(d, "files") : strArray(d, "skipped");
+  const skippedTotal = isLimitReached ? numVal(d, "skipped") : numVal(d, "count");
+  const hasSkipped = skippedTotal !== undefined || skippedFiles.length > 0;
+  const facts = buildFeedAddedFacts(d, isLimitReached, skippedTotal, skippedFiles.length);
+  const sectionTitle = feedAddedHeading(isLimitReached, hasSkipped);
+
+  return (
+    <>
+      <Section
+        title={sectionTitle}
+        action={
+          <a className="text-link" {...go.link("diagnostics", "core", providerId || feedId || "")}>
+            View logs <ArrowUpRight size={14} />
+          </a>
+        }
+      >
+        <FactList rows={facts} />
+        <BoundedSamples title="Skipped files sample" items={skippedFiles} total={skippedTotal} />
+        {guidance && <p>{escapeControl(guidance)}</p>}
+        {hasSkipped && !guidance && (
+          <p>
+            Review skipped files in the provider's Files tab to adjust selection patterns or remove unused feeds.
+          </p>
+        )}
+        <ResolutionHint kindInfo={kindInfo} />
+      </Section>
+      {(feedId || providerId) && (
+        <Section title="Related items">
+          {feedId && (
+            <VerifiedEntityRow kind="feeds" id={feedId} page="feeds" meta="Feed" icon={<List size={16} />} go={go} />
+          )}
+          {providerId && <ProviderFilesLinkRow providerId={providerId} hasSkipped={hasSkipped} go={go} />}
+        </Section>
+      )}
+    </>
+  );
+}
+
+function previousBuildRetentionLabel(previous: string | undefined): string {
+  if (previous === "version") return "Previous published bundle version retained";
+  if (previous === "build") return "Earlier bundle build retained";
+  if (previous === "none") return "No previous build retained (no build has succeeded yet)";
+  return previous ? escapeControl(previous) : "Not recorded";
+}
+
+export function BundleBuildFailedSection({
+  alert,
+  kindInfo,
+  go,
+}: Readonly<{
+  alert: Alert;
+  kindInfo: AlertKindView | undefined;
+  go: Go;
+}>) {
+  const d = asRecord(alert.details);
+  const bundleId = alert.bundle ?? strVal(d, "bundle");
+  const buildError = strVal(d, "error");
+  const previous = strVal(d, "previous");
+
+  const facts: FactRow[] = [
+    { label: "Previous build", value: previousBuildRetentionLabel(previous) },
+  ];
+  if (bundleId) facts.push({ label: "Bundle", value: escapeControl(bundleId) });
+
+  return (
+    <>
+      {buildError && (
+        <Note severity={alert.state === "open" ? "warning" : undefined} title="Recorded build error">
+          <p>{escapeControl(buildError)}</p>
+        </Note>
+      )}
+      <Section
+        title="Bundle build failure"
+        action={
+          <a className="text-link" {...go.link("diagnostics", "core", bundleId ?? "")}>
+            View logs <ArrowUpRight size={14} />
+          </a>
+        }
+      >
+        <FactList rows={facts} />
+        <ResolutionHint kindInfo={kindInfo} />
+      </Section>
+      {bundleId && (
+        <Section title="Related items">
+          <VerifiedEntityRow kind="bundles" id={bundleId} page="bundles" meta="Bundle" icon={<Layers size={16} />} go={go} />
+        </Section>
+      )}
+    </>
+  );
+}
+
+export function SafetyFindingSection({
+  alert,
+  kindInfo,
+  flagged,
+  go,
+}: Readonly<{
+  alert: Alert;
+  kindInfo: AlertKindView | undefined;
+  flagged: ReadonlySet<string>;
+  go: Go;
+}>) {
+  const d = asRecord(alert.details);
+  const isAllowOverride = alert.kind === "allow_override";
+  const byBundle = strVal(d, "by_bundle");
+  const pair = strVal(d, "pair");
+  const feedId = isAllowOverride ? alert.feed ?? strVal(d, "feed") : alert.feed ?? pair;
+  const blockBundleId = isAllowOverride ? alert.bundle ?? pair : alert.bundle;
+  const newCount = numVal(d, "new");
+  const openFindings = numVal(d, "open_findings");
+  const sample = strArray(d, "sample");
+
+  const facts: FactRow[] = [];
+  if (byBundle) {
+    facts.push({ label: isAllowOverride ? "Allow bundle" : "Reference bundle", value: escapeControl(byBundle) });
+  }
+  if (feedId) facts.push({ label: "Affected feed", value: escapeControl(feedId) });
+  if (blockBundleId) facts.push({ label: "Overridden block bundle", value: escapeControl(blockBundleId) });
+  if (newCount !== undefined) facts.push({ label: "New findings", value: fmt(newCount) });
+  if (openFindings !== undefined) facts.push({ label: "Open findings", value: fmt(openFindings) });
+
+  return (
+    <>
+      <Section
+        title={isAllowOverride ? "Allow bundle overrides block rules" : "Safety check finding"}
+        action={
+          <a className="text-link" {...go.link("diagnostics", "core", feedId || byBundle || "")}>
+            View logs <ArrowUpRight size={14} />
+          </a>
+        }
+      >
+        <FactList rows={facts} />
+        <BoundedSamples title="Matching rule samples" items={sample} total={openFindings ?? newCount} flagged={flagged} />
+        <ResolutionHint kindInfo={kindInfo} />
+      </Section>
+      <Section title="Related items">
+        <LinkRow
+          go={go}
+          page="settings"
+          id="safety"
+          label="Safety checks settings"
+          meta="Settings · Safety checks"
+          icon={<ShieldAlert size={16} />}
+        />
+        {feedId && (
+          <VerifiedEntityRow kind="feeds" id={feedId} page="feeds" meta="Feed" icon={<List size={16} />} go={go} />
+        )}
+        {byBundle && (
+          <VerifiedEntityRow
+            kind="bundles"
+            id={byBundle}
+            page="bundles"
+            meta={isAllowOverride ? "Allow bundle" : "Reference bundle"}
+            icon={<Layers size={16} />}
+            go={go}
+          />
+        )}
+        {blockBundleId && blockBundleId !== byBundle && (
+          <VerifiedEntityRow
+            kind="bundles"
+            id={blockBundleId}
+            page="bundles"
+            meta="Block bundle"
+            icon={<Layers size={16} />}
+            go={go}
+          />
+        )}
+      </Section>
+    </>
+  );
+}
+
+function safetyIncompleteReasonLabel(reason: string | undefined): string {
+  if (reason === "reference_too_large") return "Reference bundle exceeded the matcher limit";
+  return reason ? escapeControl(reason) : "Check skipped";
+}
+
+export function SafetyCheckIncompleteSection({
+  alert,
+  kindInfo,
+  go,
+}: Readonly<{
+  alert: Alert;
+  kindInfo: AlertKindView | undefined;
+  go: Go;
+}>) {
+  const d = asRecord(alert.details);
+  const reference = alert.bundle ?? strVal(d, "reference");
+  const reason = strVal(d, "reason");
+  const over = strVal(d, "over");
+  const count = numVal(d, "count");
+  const limit = numVal(d, "limit");
+
+  const facts: FactRow[] = [
+    { label: "Reason", value: safetyIncompleteReasonLabel(reason) },
+  ];
+  if (over) facts.push({ label: "Exceeded", value: escapeControl(over) });
+  if (count !== undefined) facts.push({ label: "Measured count", value: fmt(count) });
+  if (limit !== undefined) facts.push({ label: "Limit", value: fmt(limit) });
+
+  return (
+    <>
+      <Section
+        title="Safety check skipped"
+        action={
+          <a className="text-link" {...go.link("diagnostics", "core", reference ?? "")}>
+            View logs <ArrowUpRight size={14} />
+          </a>
+        }
+      >
+        <FactList rows={facts} />
+        <p>
+          Reduce the reference bundle size or adjust reference bundle assignments in Safety checks settings so safety
+          checks can run completely.
+        </p>
+        <ResolutionHint kindInfo={kindInfo} />
+      </Section>
+      <Section title="Related items">
+        <LinkRow
+          go={go}
+          page="settings"
+          id="safety"
+          label="Safety checks settings"
+          meta="Settings · Safety checks"
+          icon={<ShieldAlert size={16} />}
+        />
+        {reference && (
+          <VerifiedEntityRow
+            kind="bundles"
+            id={reference}
+            page="bundles"
+            meta="Reference bundle"
+            icon={<Layers size={16} />}
+            go={go}
+          />
+        )}
+      </Section>
+    </>
+  );
+}
+
+function crossFeedCancellationFacts(d: Record<string, unknown>, flagged: ReadonlySet<string>): FactRow[] {
+  const rows: FactRow[] = [{ label: "Finding", value: "Cross-feed rule cancellation" }];
+  const rule = strVal(d, "rule");
+  const line = numVal(d, "line");
+  const proven = boolVal(d, "proven");
+  const exhaustive = boolVal(d, "exhaustive");
+  const cancelled = numVal(d, "cancelled");
+  if (rule) rows.push({ label: "Rule", value: <code>{displayText(rule, flagged)}</code> });
+  if (line !== undefined) rows.push({ label: "Line", value: fmt(line) });
+  if (cancelled !== undefined) {
+    rows.push({ label: "Cancelled rules", value: exhaustive === false ? `At least ${fmt(cancelled)}` : fmt(cancelled) });
+  }
+  if (proven !== undefined) {
+    rows.push({ label: "Proof", value: proven ? "Proven" : "Not proven within scan limits" });
+  }
+  return rows;
+}
+
+function publicSuffixGuardrailFacts(d: Record<string, unknown>): FactRow[] {
+  const rows: FactRow[] = [{ label: "Finding", value: "Public suffix rules blocked" }];
+  const section = strVal(d, "section");
+  const suffixes = numVal(d, "suffixes");
+  const rules = numVal(d, "rules");
+  const addedCount = numVal(d, "added_count");
+  if (section) rows.push({ label: "PSL section", value: escapeControl(section) });
+  if (suffixes !== undefined) rows.push({ label: "Blocked suffixes", value: fmt(suffixes) });
+  if (rules !== undefined) rows.push({ label: "Matching rules", value: fmt(rules) });
+  if (addedCount !== undefined && addedCount > 0) rows.push({ label: "Newly added suffixes", value: fmt(addedCount) });
+  return rows;
+}
+
+function buildGuardrailFacts(
+  warning: string | undefined,
+  d: Record<string, unknown>,
+  flagged: ReadonlySet<string>,
+): FactRow[] {
+  if (warning === "cancel_scan_skipped") {
+    const limit = numVal(d, "limit");
+    return [
+      { label: "Check", value: "Cross-feed cancellation scan skipped" },
+      ...(limit !== undefined ? [{ label: "Exception limit", value: fmt(limit) }] : []),
+    ];
+  }
+  if (warning === "cancel_scan_incomplete") {
+    return [{ label: "Check", value: "Cross-feed cancellation scan incomplete" }];
+  }
+  if (warning === "cross_feed_cancellation") return crossFeedCancellationFacts(d, flagged);
+  if (warning === "public_suffix") return publicSuffixGuardrailFacts(d);
+  const rows: FactRow[] = [];
+  if (warning) rows.push({ label: "Warning", value: escapeControl(warning) });
+  const count = numVal(d, "count");
+  const limit = numVal(d, "limit");
+  if (count !== undefined) rows.push({ label: "Measured count", value: fmt(count) });
+  if (limit !== undefined) rows.push({ label: "Limit", value: fmt(limit) });
+  return rows;
+}
+
+export function BundleGuardrailSection({
+  alert,
+  kindInfo,
+  flagged,
+  go,
+}: Readonly<{
+  alert: Alert;
+  kindInfo: AlertKindView | undefined;
+  flagged: ReadonlySet<string>;
+  go: Go;
+}>) {
+  const d = asRecord(alert.details);
+  const warning = strVal(d, "warning");
+  const bundleId = alert.bundle ?? strVal(d, "bundle");
+  const feedId = alert.feed ?? strVal(d, "feed");
+  const reasons = strArray(d, "reasons");
+  const sample = strArray(d, "sample");
+  const preview = strArray(d, "preview");
+  const more = numVal(d, "more");
+  const added = strArray(d, "added");
+  const addedCount = numVal(d, "added_count");
+  const totalSuffixes = numVal(d, "suffixes");
+  const isCrossFeedCancellation = warning === "cross_feed_cancellation";
+  const isPublicSuffix = !isCrossFeedCancellation;
+  const facts = buildGuardrailFacts(warning, d, flagged);
+
+  return (
+    <>
+      {isCrossFeedCancellation && <CrossFeedCancellations key={alert.id} alert={alert} />}
+      <Section
+        title="Bundle guardrail"
+        action={
+          <a className="text-link" {...go.link("diagnostics", "core", bundleId || feedId || "")}>
+            View logs <ArrowUpRight size={14} />
+          </a>
+        }
+      >
+        <FactList rows={facts} />
+        <BoundedSamples title="Scan gaps" items={reasons} />
+        <BoundedSamples title="Cancelled rule samples" items={sample} total={numVal(d, "cancelled")} flagged={flagged} />
+        {isPublicSuffix && (
+          <BoundedSamples title="Public suffix preview" items={preview} total={totalSuffixes} flagged={flagged} />
+        )}
+        {isPublicSuffix && more !== undefined && more > 0 && (
+          <p className="under">
+            {fmt(more)} additional public suffix{more === 1 ? "" : "es"} are not shown in this summary; open the bundle
+            to inspect the full paginated list.
+          </p>
+        )}
+        <BoundedSamples title="Newly added suffixes" items={added} total={addedCount} flagged={flagged} />
+        <ResolutionHint kindInfo={kindInfo} />
+      </Section>
+      {(bundleId || feedId) && (
+        <Section title="Related items">
+          {bundleId && (
+            <VerifiedEntityRow kind="bundles" id={bundleId} page="bundles" meta="Bundle" icon={<Layers size={16} />} go={go} />
+          )}
+          {feedId && (
+            <VerifiedEntityRow kind="feeds" id={feedId} page="feeds" meta="Feed" icon={<List size={16} />} go={go} />
+          )}
         </Section>
       )}
     </>

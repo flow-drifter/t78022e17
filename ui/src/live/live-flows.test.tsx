@@ -902,6 +902,28 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
     mockApi([
       { method: "GET", path: "/alerts", body: { items: allAlerts, next_cursor: null } },
       { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/feed-providers",
+        body: {
+          items: [
+            { id: "misp", name: "misp" },
+            { id: "oisd", name: "oisd" },
+          ],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/feeds",
+        body: {
+          items: [
+            { id: "misp-feed", name: "misp-feed" },
+            { id: "oisd-new", name: "oisd-new" },
+          ],
+          next_cursor: null,
+        },
+      },
       ...allAlerts.map((alert) => ({
         method: "GET" as const,
         path: `/alerts/${alert.id}`,
