@@ -188,10 +188,15 @@ impl Conditions {
         }
     }
 
-    /// Every condition holding now (for `hello` and heartbeats), each `since` dated now less how
-    /// long it has held.
+    /// Every condition holding now, each `since` dated now less how long it has held.
     pub fn snapshot(&self) -> Vec<Condition> {
-        let (now, at) = (Timestamp::now(), Instant::now());
+        self.snapshot_at(Timestamp::now())
+    }
+
+    /// [`Conditions::snapshot`] dated from `now`, the time of the report it goes in (`hello`
+    /// and heartbeats), so a clock stepped while the report is built moves both alike.
+    pub fn snapshot_at(&self, now: Timestamp) -> Vec<Condition> {
+        let at = Instant::now();
         self.map
             .load()
             .values()
@@ -273,13 +278,12 @@ mod tests {
         let (p, _rx) = LogProducer::new("b".into(), Arc::default());
         let c = Conditions::new(p);
         c.set(UNIFI_ASSIGNMENT, Some("unverifiable"), None);
-        let before = Timestamp::now();
-        let since = c.snapshot()[0].since;
-        // Just begun: dated within the moment of the snapshot, whatever the wall clock said
-        // when it was set.
+        // Just begun: dated at the report's time, whatever the wall clock said when it was set.
+        let report = "2030-01-01T00:00:00Z".parse().unwrap();
+        let since = c.snapshot_at(report)[0].since;
         assert!(
-            before.duration_since(since) < jiff::SignedDuration::from_secs(5),
-            "{since} {before}"
+            since <= report && report.duration_since(since) < jiff::SignedDuration::from_secs(5),
+            "{since}"
         );
     }
 

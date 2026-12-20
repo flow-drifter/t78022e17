@@ -69,8 +69,9 @@ pub(crate) fn hello_stamped(edge: &Edge) -> (Hello, ReportStamp) {
     let state = edge.state.get();
     let active = edge.active();
     let (interfaces, stamp) = edge.dns.interfaces.report_stamped();
+    let now = Timestamp::now();
     let hello = Hello {
-        ts: Timestamp::now(),
+        ts: now,
         edge_version: picket_api::release_version().to_owned(),
         arch: sysinfo::arch().to_owned(),
         os: sysinfo::os(),
@@ -83,7 +84,7 @@ pub(crate) fn hello_stamped(edge: &Edge) -> (Hello, ReportStamp) {
         have: have_in(edge, &active, &state),
         boot: edge.boot.clone(),
         starts: state.starts,
-        conditions: edge.conditions.snapshot(),
+        conditions: edge.conditions.snapshot_at(now),
         external_health: edge.external_health.snapshot(),
         applied: state.applied.clone(),
         update: state.update.clone(),
@@ -126,8 +127,9 @@ pub async fn heartbeat(edge: &Edge, helper_cpu: &mut HelperCpu) -> Heartbeat {
     let active = edge.active();
     let status = edge.log_control.status.load();
     let (_, mem_available) = sysinfo::meminfo();
+    let now = Timestamp::now();
     Heartbeat {
-        ts: Timestamp::now(),
+        ts: now,
         boot: edge.boot.clone(),
         up_ms: edge.up_ms(),
         metrics: {
@@ -165,7 +167,7 @@ pub async fn heartbeat(edge: &Edge, helper_cpu: &mut HelperCpu) -> Heartbeat {
         versions: active.versions.as_deref().cloned(),
         ready_version: state.ready_version.clone(),
         have: have_in(edge, &active, &state),
-        conditions: edge.conditions.snapshot(),
+        conditions: edge.conditions.snapshot_at(now),
         external_health: edge.external_health.snapshot(),
         applied: state.applied.clone(),
         update: state.update.clone(),

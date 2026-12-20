@@ -29,7 +29,7 @@
 //!   [`crate::edges::hub::HEARTBEAT_STORE_EVERY`], counted from the arrival of the last stored
 //!   one (not its commit); one arriving sooner only updates the live copy, unless it names a new
 //!   redirect target.
-//! - **Conditions → alerts** (core.md §9): a condition raises its alert once it has held for the
+//! - **Conditions → alerts:** a condition raises its alert once it has held for the
 //!   kind's threshold, counted on core's clock from how long the edge says it has held
 //!   ([`rebase_conditions`]); every hello and stored heartbeat resolves each of the edge's open
 //!   condition alerts its list doesn't carry (whatever the previous report said); while the edge
@@ -1199,11 +1199,22 @@ fn replace_external_health(
 /// measures it against the report's own time (`sent`). The edge's wall clock may be far off
 /// before it synchronises (#1410); only the span between its two readings counts, so an edge
 /// clock behind core's can't make a condition look old enough to skip its delay. A `since`
-/// after `sent` reads as now.
-fn rebase_conditions(list: &mut [Condition], sent: Timestamp, now: Timestamp) {
+/// after `sent` reads as now; none reads earlier than the epoch.
+///
+/// A condition the session's last report (`held`) carried keeps the `since` core gave it then:
+/// dated afresh, it would move by the report's transit time each time, and its open alert with
+/// it.
+fn rebase_conditions(list: &mut [Condition], sent: Timestamp, now: Timestamp, held: &[Condition]) {
     for c in list.iter_mut() {
-        let held = sent.duration_since(c.since).max(jiff::SignedDuration::ZERO);
-        c.since = now.checked_sub(held).unwrap_or(Timestamp::UNIX_EPOCH);
+        if let Some(p) = held.iter().find(|p| p.kind == c.kind && p.key == c.key) {
+            c.since = p.since;
+            continue;
+        }
+        let span = sent.duration_since(c.since).max(jiff::SignedDuration::ZERO);
+        c.since = now
+            .checked_sub(span)
+            .unwrap_or(Timestamp::UNIX_EPOCH)
+            .max(Timestamp::UNIX_EPOCH);
     }
 }
 
@@ -1233,7 +1244,8 @@ pub async fn on_hello(
 ) -> CoreResult<bool> {
     let now = state.clock.now();
     let now_s = crate::util::ts(&now);
-    rebase_conditions(&mut hello.conditions, hello.ts, now);
+    // A new session: what the last one reported may have cleared since.
+    rebase_conditions(&mut hello.conditions, hello.ts, now, &[]);
     hello
         .external_health
         .truncate(picket_api::session::MAX_EXTERNAL_HEALTH);
@@ -1571,7 +1583,11 @@ pub async fn on_heartbeat(
     }
     let now = state.clock.now();
     let now_s = crate::util::ts(&now);
-    rebase_conditions(&mut hb.conditions, hb.ts, now);
+    let hub = state.edges.hub.clone();
+    // The live copy holds what this session reported last (its hello or a heartbeat).
+    let prev = hub.live(&edge.id);
+    rebase_conditions(&mut hb.conditions, hb.ts, now, &prev.conditions);
+    // After the rebase, which reads the edge's own time.
     hb.ts = picket_api::time::clamp_to_now(hb.ts, now);
     hb.external_health
         .truncate(picket_api::session::MAX_EXTERNAL_HEALTH);
@@ -1582,9 +1598,7 @@ pub async fn on_heartbeat(
     // The interface report, when this heartbeat carries one, is merged into its own field: the
     // heartbeat replaces the last one whole, and most say nothing about interfaces.
     let interfaces = take_interfaces(&mut hb.interfaces, now);
-    let hub = state.edges.hub.clone();
     let hb = Arc::new(hb);
-    let prev = hub.live(&edge.id);
     let prev_hb = prev.heartbeat.as_deref();
     let early = super::hub::HeartbeatEarly {
         new_target: names_new_target(prev_hb, &hb),
@@ -3144,6 +3158,50 @@ pub async fn view(state: &SharedState, edge: &str) -> CoreResult<EdgeStatusView>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1410: `since` goes onto core's clock as how long the edge says a condition has held,
+    /// whichever way the edge's clock is off; one the last report carried keeps its `since`.
+    #[test]
+    fn conditions_are_dated_on_cores_clock_by_how_long_they_have_held() {
+        let t = |s: &str| -> Timestamp { s.parse().unwrap() };
+        let cond = |kind: &str, since: Timestamp| Condition {
+            kind: kind.into(),
+            key: Some("k".into()),
+            since,
+            detail: None,
+        };
+        let now = t("2026-06-01T12:00:00Z");
+        let mut list = vec![
+            // Clock ten minutes behind: held 5 s.
+            cond("a", t("2026-06-01T11:49:55Z")),
+            // A `since` after the report's time: just begun.
+            cond("b", t("2026-06-01T11:50:30Z")),
+            // A span past the epoch.
+            cond("c", t("0001-01-01T00:00:00Z")),
+        ];
+        rebase_conditions(&mut list, t("2026-06-01T11:50:00Z"), now, &[]);
+        let since: Vec<Timestamp> = list.iter().map(|c| c.since).collect();
+        assert_eq!(since, [t("2026-06-01T11:59:55Z"), now, Timestamp::UNIX_EPOCH]);
+        // Clock ten minutes ahead: held 5 s.
+        let mut ahead = vec![cond("a", t("2026-06-01T12:09:55Z"))];
+        rebase_conditions(&mut ahead, t("2026-06-01T12:10:00Z"), now, &[]);
+        assert_eq!(ahead[0].since, t("2026-06-01T11:59:55Z"));
+        // Held an hour before the edge reconnected: still an hour on core's clock.
+        let mut long = vec![cond("a", t("2026-06-01T10:50:00Z"))];
+        rebase_conditions(&mut long, t("2026-06-01T11:50:00Z"), now, &[]);
+        assert_eq!(long[0].since, t("2026-06-01T11:00:00Z"));
+        // The next report, a moment later in transit: the `since` core gave it stays; another
+        // key of the kind is new.
+        let mut next = vec![cond("a", t("2026-06-01T11:49:56Z")), {
+            let mut c = cond("a", t("2026-06-01T11:50:00Z"));
+            c.key = Some("other".into());
+            c
+        }];
+        let later = t("2026-06-01T12:00:01.5Z");
+        rebase_conditions(&mut next, t("2026-06-01T11:50:01Z"), later, &list);
+        assert_eq!(next[0].since, t("2026-06-01T11:59:55Z"));
+        assert_eq!(next[1].since, t("2026-06-01T12:00:00.5Z"));
+    }
 
     #[test]
     fn firmware_versions() {

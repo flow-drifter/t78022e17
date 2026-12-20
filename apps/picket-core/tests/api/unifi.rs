@@ -738,7 +738,8 @@ async fn complete_reads_lease_each_edge_its_own_assignment() {
     assert_eq!(alerts["items"], json!([]), "a controller error alone: {alerts}");
     // A complete read core refuses (no networks, where the snapshot has some) raises it at
     // once; a later read failing with a controller error leaves it open, and the next complete
-    // read resolves it. A read core has, or one older than the snapshot, renews nothing.
+    // read (`r0` below) resolves it. A read core has, or one older than the snapshot, renews
+    // nothing.
     let mut empty = read("r2b", Timestamp::now(), true, "Changed");
     empty["site"]["networks"] = json!([]);
     let (st, v) = post_read(&c, &e1, &empty).await;
@@ -768,8 +769,12 @@ async fn complete_reads_lease_each_edge_its_own_assignment() {
     let (_, v) = post_read(&c, &e1, &read("r1", Timestamp::now(), true, "Emma")).await;
     assert_eq!(v["stored"], false, "a read core has is stored once");
     let older = now - jiff::SignedDuration::from_secs(60);
+    let (_, alerts) = get(&c, "/alerts?kind=unifi_read_failed&state=open").await;
+    assert_eq!(alerts["items"].as_array().map(Vec::len), Some(1), "{alerts}");
     let (_, v) = post_read(&c, &e1, &read("r0", older, true, "Emma")).await;
     assert_eq!(v["stored"], false, "an older read never replaces the snapshot");
+    let (_, alerts) = get(&c, "/alerts?kind=unifi_read_failed&state=open").await;
+    assert_eq!(alerts["items"], json!([]), "{alerts}");
     // A read dated ahead of core is refused: it could never be aged.
     let ahead = Timestamp::now() + jiff::SignedDuration::from_hours(48);
     assert_error(
@@ -1377,7 +1382,7 @@ async fn profiles_are_set_through_pickets_groups() {
         "{alerts}"
     );
     // A read that then fails on the controller (still starting after a reboot) neither raises
-    // nor resolves it (#1410): the refusal stays until a complete read is stored.
+    // nor resolves it (#1410): the refusal stays until a complete read arrives.
     let mut refused = read("r3", Timestamp::now(), false, "Emma");
     refused["error"] = json!({"code": "unreachable", "detail": "connection refused"});
     let (st, _) = post_read(&c, &e1, &refused).await;

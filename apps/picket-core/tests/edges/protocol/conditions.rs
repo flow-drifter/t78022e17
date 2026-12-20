@@ -147,6 +147,7 @@ async fn heartbeat_metrics_take_deltas_within_a_boot_and_restart_from_zero() {
 #[tokio::test(flavor = "multi_thread")]
 async fn conditions_raise_after_their_threshold_and_resolve_when_cleared() {
     let c = common::start_core(plain()).await;
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
     let a = FakeEdge::registered(&c, "edge-a").await;
     let now = Timestamp::now();
     let mut h = hello("b1");
@@ -171,7 +172,11 @@ async fn conditions_raise_after_their_threshold_and_resolve_when_cleared() {
     assert!(ra.details["steps"].as_str().unwrap().contains("Policy Table"));
     assert!(!alert_open(&c, &up).await, "upstream_down waits for its 2 min");
 
-    // The heartbeat no longer carries memory_low: resolved; upstream_down has now held 10 min.
+    // A heartbeat carries none: memory_low resolves. Then upstream_down is back, having held
+    // 10 min by this report (core dates a condition anew when the last report lacked it).
+    let hb = heartbeat("b1", Timestamp::now(), 1000, 0);
+    send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    assert!(eventually(|| async { c.state.edges.hub.live(&a.id).conditions.is_empty() }).await);
     let mut hb = heartbeat("b1", Timestamp::now(), 1000, 0);
     hb["conditions"] = json!([{"kind": "upstream_down", "key": "cloudflare", "since": ts(now - jiff::SignedDuration::from_mins(10))}]);
     send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
@@ -1096,6 +1101,12 @@ async fn a_heartbeats_proxy_unreachable_raises_edge_proxy_unreachable_for_its_pr
         "edge_proxy_unreachable waits for its 60 s"
     );
 
+    // It clears, and comes back having held 2 min by the time the next report goes: core
+    // dates it anew (one it still holds keeps the `since` core gave it).
+    let mut clear = heartbeat("b1", Timestamp::now(), 1000, 0);
+    clear["conditions"] = json!([]);
+    send(&mut ws, json!({"type": "heartbeat", "data": clear})).await;
+    assert!(eventually(|| async { c.state.edges.hub.live(&a.id).conditions.is_empty() }).await);
     send(
         &mut ws,
         report(Timestamp::now() - jiff::SignedDuration::from_mins(2)),
@@ -1434,6 +1445,36 @@ async fn a_skewed_edge_clock_never_skips_a_condition_delay() {
     assert!(alert_open(&c, &controller).await, "held 65 s");
     let al = c.state.alerts.get_by_key(&assignment).await.unwrap().unwrap();
     assert_eq!(al.severity, picket_core::alerts::Severity::Critical);
+    // A later heartbeat from a clock now ten minutes ahead, its `since` a moment off by
+    // transit: the open alerts keep theirs, and a new condition is dated by how long it has
+    // held, not by that clock.
+    time.advance(Duration::from_secs(1));
+    let edge_now = time.now() + behind;
+    let mut hb = heartbeat("b1", edge_now, 90_000, 0);
+    let mut list = conds(edge_now, jiff::SignedDuration::from_millis(66_300));
+    list.as_array_mut()
+        .unwrap()
+        .push(json!({"kind": "upstream_down", "key": "cloudflare", "since": ts(edge_now - held)}));
+    hb["conditions"] = list;
+    send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    assert!(
+        eventually(|| async {
+            c.state
+                .edges
+                .hub
+                .live(&a.id)
+                .heartbeat
+                .as_ref()
+                .is_some_and(|h| h.up_ms == 90_000)
+        })
+        .await
+    );
+    let live = c.state.edges.hub.live(&a.id).conditions;
+    let up = live.iter().find(|x| x.kind == "upstream_down").unwrap();
+    assert_eq!(up.since, time.now() - held);
+    let again = c.state.alerts.get_by_key(&assignment).await.unwrap().unwrap();
+    assert_eq!(again.details["since"], al.details["since"]);
+    assert_eq!(again.details, al.details, "nothing to refresh");
 }
 
 /// #1410: `edge_unifi_assignment` waits a minute by default, and a delay set in
