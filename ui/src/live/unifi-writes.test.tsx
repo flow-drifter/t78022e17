@@ -2,6 +2,7 @@ import { QueryClient } from "@tanstack/react-query";
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { applyEvent } from "@/api/events";
+import { reconcileControllerStatus } from "@/api/queries/unifi";
 import type { Alert, UnifiClientView, UnifiDeviceView, UnifiEdgeStatus, WriteView } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply, type Call } from "@/test/mock-api";
@@ -223,7 +224,10 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     expect(screen.getByLabelText("UniFi client alias")).toBeDisabled();
 
     // Once that external write finishes, editing resumes and external inventory changes refresh unsaved drafts.
-    writes = [{ ...otherSessionWrite, state: "verified", verified_at: T2, activation: [{ edge: "e1", active: true }] }, writes[1]!];
+    writes = [
+      { ...otherSessionWrite, state: "verified", verified_read: "r3", verified_at: T2, activation: [{ edge: "e1", active: true }] },
+      writes[1]!,
+    ];
     await qc.invalidateQueries({ queryKey: ["unifi", "writes"] });
     await waitFor(() => expect(screen.getByLabelText("UniFi client alias")).toBeEnabled());
 
@@ -878,5 +882,838 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
       await qc.invalidateQueries({ queryKey: ["unifi", "writes", "e1"] });
       await waitFor(() => expect(intervalFn(query)).toBe(3_000));
     }
+  });
+
+  it("keeps client rename and profile assignment pending across controller readback until verified_read arrives (#1292)", async () => {
+    const mac = "02:00:00:00:00:21";
+    let clientRecord = makeClient({
+      mac,
+      name: "Living room speaker",
+      ips: ["192.0.2.21"],
+      profiles: [],
+      allowed: [],
+    });
+    let edgeStatus = makeEdgeStatus({
+      controller: { ...makeEdgeStatus().controller, url: "https://192.0.2.1" },
+      state: "active",
+    });
+    let writes: WriteView[] = [];
+    let counter = 0;
+
+    const api = mockApi([
+      { method: "GET", path: "/unifi/clients", body: () => [clientRecord] },
+      { method: "GET", path: "/devices", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/edges",
+        body: { items: [{ id: "e1", name: "Home gateway", status: { edge: "e1", online: true, conditions: [] } }], next_cursor: null },
+      },
+      { method: "GET", path: "/unifi/networks", body: [] },
+      { method: "GET", path: "/unifi/status", body: () => ({ edges: [edgeStatus] }) },
+      { method: "GET", path: "/unifi/writes", body: () => writes },
+      {
+        method: "GET",
+        path: "/profiles",
+        body: { items: [{ id: "home", name: "Home" }, { id: "kids", name: "Kids" }], next_cursor: null },
+      },
+      { method: "GET", path: "/temp-allows", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/allow-grants", body: { items: [], next_cursor: null } },
+      {
+        method: "POST",
+        path: "/unifi/writes",
+        body: (c: Call) => {
+          counter += 1;
+          const body = c.body as { edge: string; generation: string; op: WriteView["op"] };
+          const receipt: WriteView = {
+            id: `w-rb-${counter}`,
+            edge: body.edge,
+            generation: body.generation,
+            op: body.op,
+            requested_at: counter === 1 ? T1 : T2,
+            state: "requested",
+            error: null,
+            created: null,
+            reported_at: null,
+            verified_read: null,
+            verified_at: null,
+            activation: [{ edge: body.edge, active: false }],
+          };
+          writes = [receipt, ...writes];
+          return reply(202, receipt);
+        },
+      },
+    ]);
+
+    const { qc } = renderLive("/clients/e1%7Cc1/settings");
+    const renameInput = await screen.findByLabelText("UniFi client alias");
+    const renameSection = screen.getByRole("heading", { name: "UniFi client alias" }).closest("section")!;
+    const profileSection = screen.getByRole("heading", { name: "Client profile assignment" }).closest("section")!;
+    const writesQuery = qc.getQueryCache().find<WriteView[]>({ queryKey: ["unifi", "writes", "e1"] });
+    const intervalFn = writesQuery?.observers[0]?.options.refetchInterval;
+    expect(typeof intervalFn).toBe("function");
+
+    // 1. Client rename enters intermediate controller readback (verified with verified_read=null, active=false).
+    fireEvent.change(renameInput, { target: { value: "Study speaker" } });
+    fireEvent.click(within(renameSection).getByRole("button", { name: "Rename in UniFi" }));
+    expect(await within(renameSection).findByText("Queued for gateway")).toBeInTheDocument();
+
+    const clientGetsBeforeReadback = api.calls.filter((c) => c.method === "GET" && c.path === "/unifi/clients").length;
+    writes = [
+      { ...writes[0]!, state: "verified", reported_at: T1, verified_read: null, verified_at: null, activation: [{ edge: "e1", active: false }] },
+    ];
+    await qc.invalidateQueries({ queryKey: ["unifi", "writes", "e1"] });
+
+    expect(await within(renameSection).findByText("Read back on controller")).toBeInTheDocument();
+    expect(within(renameSection).queryByText("Not active on gateway")).not.toBeInTheDocument();
+    expect(renameInput).toBeDisabled();
+    expect(renameInput).toHaveValue("Study speaker");
+    expect(within(renameSection).queryByRole("button", { name: "Rename in UniFi" })).not.toBeInTheDocument();
+    if (typeof intervalFn === "function" && writesQuery) {
+      expect(intervalFn(writesQuery)).toBe(3_000);
+    }
+    // Inventory refresh must NOT have been burned during intermediate readback.
+    expect(api.calls.filter((c) => c.method === "GET" && c.path === "/unifi/clients").length).toBe(clientGetsBeforeReadback);
+
+    // Complete read r2 arrives -> inventory refreshes now, write becomes active, polling drops to 30 s.
+    clientRecord = makeClient({ mac, name: "Study speaker", ips: ["192.0.2.21"], profiles: [], allowed: [] });
+    edgeStatus = makeEdgeStatus({
+      controller: { ...edgeStatus.controller },
+      last_complete_read: { ...edgeStatus.last_complete_read!, read_id: "r2", observed_at: T1, received_at: T1 },
+      state: "active",
+    });
+    writes = [
+      { ...writes[0]!, state: "verified", verified_read: "r2", verified_at: T1, activation: [{ edge: "e1", active: true }] },
+    ];
+    await qc.invalidateQueries({ queryKey: ["unifi", "writes", "e1"] });
+
+    expect(await within(renameSection).findByText("Active on gateway")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(api.calls.filter((c) => c.method === "GET" && c.path === "/unifi/clients").length).toBeGreaterThan(clientGetsBeforeReadback),
+    );
+    await waitFor(() => expect(screen.getByLabelText("UniFi client alias")).toBeEnabled());
+    expect(screen.getByLabelText("UniFi client alias")).toHaveValue("Study speaker");
+    if (typeof intervalFn === "function" && writesQuery) {
+      expect(intervalFn(writesQuery)).toBe(30_000);
+    }
+
+    // 2. Client profile assignment enters intermediate readback: stays disabled, keeps submitted profile, keeps 3 s polling.
+    await selectChoiceOption(/Default profile/i, "Kids");
+    fireEvent.click(within(profileSection).getByRole("button", { name: "Queue UniFi change" }));
+    expect(await within(profileSection).findByText("Queued for gateway")).toBeInTheDocument();
+
+    const clientGetsBeforeProfileReadback = api.calls.filter((c) => c.method === "GET" && c.path === "/unifi/clients").length;
+    writes = [
+      { ...writes[0]!, state: "verified", reported_at: T2, verified_read: null, verified_at: null, activation: [{ edge: "e1", active: false }] },
+      ...writes.slice(1),
+    ];
+    await qc.invalidateQueries({ queryKey: ["unifi", "writes", "e1"] });
+
+    expect(await within(profileSection).findByText("Read back on controller")).toBeInTheDocument();
+    expect(within(profileSection).queryByText("Not active on gateway")).not.toBeInTheDocument();
+    expect(within(profileSection).getByRole("combobox", { name: /Default profile/i })).toBeDisabled();
+    expect(within(profileSection).getByRole("combobox", { name: /Default profile/i })).toHaveTextContent("Kids");
+    expect(within(profileSection).queryByRole("button", { name: "Queue UniFi change" })).not.toBeInTheDocument();
+    if (typeof intervalFn === "function" && writesQuery) {
+      expect(intervalFn(writesQuery)).toBe(3_000);
+    }
+    expect(api.calls.filter((c) => c.method === "GET" && c.path === "/unifi/clients").length).toBe(clientGetsBeforeProfileReadback);
+
+    // Complete read r3 confirms profile assignment -> refreshes inventory and completes.
+    clientRecord = makeClient({ mac, name: "Study speaker", ips: ["192.0.2.21"], profiles: ["kids"], allowed: [] });
+    writes = [
+      { ...writes[0]!, state: "verified", verified_read: "r3", verified_at: T2, activation: [{ edge: "e1", active: true }] },
+      ...writes.slice(1),
+    ];
+    await qc.invalidateQueries({ queryKey: ["unifi", "writes", "e1"] });
+
+    expect(await within(profileSection).findByText("Active on gateway")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(api.calls.filter((c) => c.method === "GET" && c.path === "/unifi/clients").length).toBeGreaterThan(clientGetsBeforeProfileReadback),
+    );
+    await waitFor(() =>
+      expect(within(profileSection).getByRole("combobox", { name: /Default profile/i })).toBeEnabled(),
+    );
+    if (typeof intervalFn === "function" && writesQuery) {
+      expect(intervalFn(writesQuery)).toBe(30_000);
+    }
+  });
+
+  it("keeps device rename and device profile tags pending across controller readback until verified_read arrives (#1292)", async () => {
+    const mac = "02:00:00:00:00:22";
+    let deviceRecord = makeDevice({
+      mac,
+      name: "Hallway AP",
+      ips: ["192.0.2.22"],
+      profiles: [],
+      allowed: [],
+    });
+    let writes: WriteView[] = [];
+    let counter = 0;
+
+    const api = mockApi([
+      { method: "GET", path: "/unifi/devices", body: () => [deviceRecord] },
+      {
+        method: "GET",
+        path: "/edges",
+        body: { items: [{ id: "e1", name: "Home gateway", status: { edge: "e1", online: true, conditions: [] } }], next_cursor: null },
+      },
+      {
+        method: "GET",
+        path: "/unifi/status",
+        body: () => ({ edges: [makeEdgeStatus({ controller: { ...makeEdgeStatus().controller, url: "https://192.0.2.1" } })] }),
+      },
+      { method: "GET", path: "/unifi/writes", body: () => writes },
+      { method: "GET", path: "/profiles", body: { items: [{ id: "home", name: "Home" }], next_cursor: null } },
+      {
+        method: "POST",
+        path: "/unifi/writes",
+        body: (c: Call) => {
+          counter += 1;
+          const body = c.body as { edge: string; generation: string; op: WriteView["op"] };
+          const receipt: WriteView = {
+            id: `w-dev-${counter}`,
+            edge: body.edge,
+            generation: body.generation,
+            op: body.op,
+            requested_at: counter === 1 ? T1 : T2,
+            state: "requested",
+            error: null,
+            created: null,
+            reported_at: null,
+            verified_read: null,
+            verified_at: null,
+            activation: [{ edge: body.edge, active: false }],
+          };
+          writes = [receipt, ...writes];
+          return reply(202, receipt);
+        },
+      },
+    ]);
+
+    const { qc } = renderLive("/unifi/dev:e1:ap-1");
+    expect(await screen.findByRole("heading", { name: "Hallway AP" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+    const settings = panel("Settings");
+    const renameSection = within(settings).getByRole("heading", { name: "UniFi device name" }).closest("section")!;
+    const profileSection = within(settings).getByRole("heading", { name: "Device profile tags" }).closest("section")!;
+    const writesQuery = qc.getQueryCache().find<WriteView[]>({ queryKey: ["unifi", "writes", "e1"] });
+    const intervalFn = writesQuery?.observers[0]?.options.refetchInterval;
+
+    // 1. Device rename intermediate readback.
+    const nameInput = within(renameSection).getByLabelText("UniFi device name");
+    fireEvent.change(nameInput, { target: { value: "Office AP" } });
+    fireEvent.click(within(renameSection).getByRole("button", { name: "Rename in UniFi" }));
+    expect(await within(renameSection).findByText("Queued for gateway")).toBeInTheDocument();
+
+    const deviceGetsBeforeRenameRb = api.calls.filter((c) => c.method === "GET" && c.path === "/unifi/devices").length;
+    writes = [{ ...writes[0]!, state: "verified", reported_at: T1, verified_read: null, verified_at: null, activation: [{ edge: "e1", active: false }] }];
+    await qc.invalidateQueries({ queryKey: ["unifi", "writes", "e1"] });
+
+    expect(await within(renameSection).findByText("Read back on controller")).toBeInTheDocument();
+    expect(within(renameSection).queryByText("Not active on gateway")).not.toBeInTheDocument();
+    expect(nameInput).toBeDisabled();
+    expect(nameInput).toHaveValue("Office AP");
+    if (typeof intervalFn === "function" && writesQuery) {
+      expect(intervalFn(writesQuery)).toBe(3_000);
+    }
+    expect(api.calls.filter((c) => c.method === "GET" && c.path === "/unifi/devices").length).toBe(deviceGetsBeforeRenameRb);
+
+    deviceRecord = makeDevice({ mac, name: "Office AP", ips: ["192.0.2.22"], profiles: [], allowed: [] });
+    writes = [{ ...writes[0]!, state: "verified", verified_read: "r2", verified_at: T1, activation: [{ edge: "e1", active: true }] }];
+    await qc.invalidateQueries({ queryKey: ["unifi", "writes", "e1"] });
+
+    expect(await within(renameSection).findByText("Active on gateway")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(api.calls.filter((c) => c.method === "GET" && c.path === "/unifi/devices").length).toBeGreaterThan(deviceGetsBeforeRenameRb),
+    );
+    await waitFor(() => expect(within(renameSection).getByLabelText("UniFi device name")).toBeEnabled());
+
+    // 2. Device profile tag intermediate readback.
+    await selectChoiceOption(/Default profile/i, "Home");
+    fireEvent.click(within(profileSection).getByRole("button", { name: "Queue UniFi change" }));
+    expect(await within(profileSection).findByText("Queued for gateway")).toBeInTheDocument();
+
+    const deviceGetsBeforeTagRb = api.calls.filter((c) => c.method === "GET" && c.path === "/unifi/devices").length;
+    writes = [
+      { ...writes[0]!, state: "verified", reported_at: T2, verified_read: null, verified_at: null, activation: [{ edge: "e1", active: false }] },
+      ...writes.slice(1),
+    ];
+    await qc.invalidateQueries({ queryKey: ["unifi", "writes", "e1"] });
+
+    expect(await within(profileSection).findByText("Read back on controller")).toBeInTheDocument();
+    expect(within(profileSection).queryByText("Not active on gateway")).not.toBeInTheDocument();
+    expect(within(profileSection).getByRole("combobox", { name: /Default profile/i })).toBeDisabled();
+    expect(within(profileSection).getByRole("combobox", { name: /Default profile/i })).toHaveTextContent("Home");
+    expect(api.calls.filter((c) => c.method === "GET" && c.path === "/unifi/devices").length).toBe(deviceGetsBeforeTagRb);
+
+    deviceRecord = makeDevice({ mac, name: "Office AP", ips: ["192.0.2.22"], profiles: ["home"], allowed: [] });
+    writes = [
+      { ...writes[0]!, state: "verified", verified_read: "r3", verified_at: T2, activation: [{ edge: "e1", active: true }] },
+      ...writes.slice(1),
+    ];
+    await qc.invalidateQueries({ queryKey: ["unifi", "writes", "e1"] });
+
+    expect(await within(profileSection).findByText("Active on gateway")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(api.calls.filter((c) => c.method === "GET" && c.path === "/unifi/devices").length).toBeGreaterThan(deviceGetsBeforeTagRb),
+    );
+    await waitFor(() =>
+      expect(within(profileSection).getByRole("combobox", { name: /Default profile/i })).toBeEnabled(),
+    );
+    if (typeof intervalFn === "function" && writesQuery) {
+      expect(intervalFn(writesQuery)).toBe(30_000);
+    }
+  });
+
+  it("blocks duplicate left-behind removals during readback and awaiting_activation, and preserves retry if membership reappears (#1292)", async () => {
+    const mac = "02:00:00:00:00:23";
+    const alert: Alert = {
+      id: 19,
+      type: "operational",
+      severity: "warning",
+      kind: "unifi_member_without_client",
+      area: "health",
+      dedupe_key: `unifi_member_without_client:e1:${mac}`,
+      title: "UniFi group member has no client record",
+      details: {
+        edge: "e1",
+        generation: "g1",
+        mac,
+        groups: [{ id: "group-a", name: "Pupils", profile: "kids" }],
+      },
+      edge: "e1",
+      feed_provider: null,
+      feed: null,
+      bundle: null,
+      first_seen: T0,
+      last_seen: T0,
+      count: 1,
+      state: "open",
+      resolved_by_hand: false,
+    };
+
+    let edgeStatus = makeEdgeStatus({
+      controller: { ...makeEdgeStatus().controller, url: "https://192.0.2.1" },
+      state: "active",
+    });
+    let writes: WriteView[] = [];
+
+    const api = mockApi([
+      { method: "GET", path: "/alerts", body: { items: [alert], next_cursor: null } },
+      { method: "GET", path: "/alerts/19", body: { alert, history: [], history_dropped: 0 } },
+      {
+        method: "GET",
+        path: "/edges",
+        body: { items: [{ id: "e1", name: "North gateway", status: { edge: "e1", online: true, conditions: [] } }], next_cursor: null },
+      },
+      { method: "GET", path: "/unifi/status", body: () => ({ edges: [edgeStatus] }) },
+      { method: "GET", path: "/unifi/writes", body: () => writes },
+      {
+        method: "POST",
+        path: "/unifi/writes",
+        body: (c: Call) => {
+          const body = c.body as { edge: string; generation: string; op: WriteView["op"] };
+          const receipt: WriteView = {
+            id: `w-lb-${writes.length + 1}`,
+            edge: body.edge,
+            generation: body.generation,
+            op: body.op,
+            requested_at: T1,
+            state: "requested",
+            error: null,
+            created: null,
+            reported_at: null,
+            verified_read: null,
+            verified_at: null,
+            activation: [{ edge: body.edge, active: false }],
+          };
+          writes = [receipt, ...writes];
+          return reply(202, receipt);
+        },
+      },
+    ]);
+
+    const { qc } = renderLive("/alerts/19");
+    expect(await screen.findByText("Left-behind client memberships")).toBeInTheDocument();
+    const pupilsRow = screen.getByText("Pupils").closest("li")!;
+
+    fireEvent.click(within(pupilsRow).getByRole("button", { name: "Remove from group" }));
+    fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Send to UniFi" }));
+    expect(await within(pupilsRow).findByText("Queued for gateway")).toBeInTheDocument();
+
+    // Intermediate controller readback: stays pending, stays disabled, does NOT burn alert refresh.
+    const alertGetsBeforeReadback = api.calls.filter((c) => c.method === "GET" && c.path === "/alerts/19").length;
+    writes = [{ ...writes[0]!, state: "verified", reported_at: T1, verified_read: null, verified_at: null, activation: [{ edge: "e1", active: false }] }];
+    await qc.invalidateQueries({ queryKey: ["unifi", "writes", "e1"] });
+
+    expect(await within(pupilsRow).findByText("Read back on controller")).toBeInTheDocument();
+    expect(within(pupilsRow).queryByText("Not active on gateway")).not.toBeInTheDocument();
+    expect(within(pupilsRow).getByRole("button", { name: "Remove from group" })).toBeDisabled();
+    expect(api.calls.filter((c) => c.method === "GET" && c.path === "/alerts/19").length).toBe(alertGetsBeforeReadback);
+
+    // Complete read confirms removal while gateway lease is pending -> refreshes alerts and stays blocked.
+    edgeStatus = makeEdgeStatus({ ...edgeStatus, state: "pending" });
+    writes = [{ ...writes[0]!, state: "verified", verified_read: "r2", verified_at: T1, activation: [{ edge: "e1", active: false }] }];
+    await qc.invalidateQueries({ queryKey: ["unifi", "writes", "e1"] });
+
+    expect(await within(pupilsRow).findByText("Awaiting gateway activation")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(api.calls.filter((c) => c.method === "GET" && c.path === "/alerts/19").length).toBeGreaterThan(alertGetsBeforeReadback),
+    );
+    expect(within(pupilsRow).getByRole("button", { name: "Remove from group" })).toBeDisabled();
+
+    // Active on gateway -> stays blocked.
+    edgeStatus = makeEdgeStatus({ ...edgeStatus, state: "active" });
+    writes = [{ ...writes[0]!, activation: [{ edge: "e1", active: true }] }];
+    await qc.invalidateQueries({ queryKey: ["unifi"] });
+    expect(await within(pupilsRow).findByText("Active on gateway")).toBeInTheDocument();
+    expect(within(pupilsRow).getByRole("button", { name: "Remove from group" })).toBeDisabled();
+
+    // Membership later reappears -> Core marks active=false while edge is active -> legitimate retry re-enables.
+    writes = [{ ...writes[0]!, activation: [{ edge: "e1", active: false }] }];
+    await qc.invalidateQueries({ queryKey: ["unifi", "writes", "e1"] });
+    expect(await within(pupilsRow).findByText("Not active on gateway")).toBeInTheDocument();
+    await waitFor(() => expect(within(pupilsRow).getByRole("button", { name: "Remove from group" })).toBeEnabled());
+  });
+
+  it("handles complete read arriving first and recovers cleanly via Retry when post-confirmation inventory refresh fails (#1292)", async () => {
+    const mac = "02:00:00:00:00:24";
+    let clientRecord = makeClient({
+      mac,
+      name: "Family tablet",
+      ips: ["192.0.2.24"],
+      profiles: [],
+      allowed: [],
+    });
+    let writes: WriteView[] = [];
+    let failClientRead = false;
+    let counter = 0;
+
+    mockApi([
+      {
+        method: "GET",
+        path: "/unifi/clients",
+        refuses: true,
+        body: () => {
+          if (failClientRead) {
+            return reply(503, { error: { code: "unavailable", message: "Inventory store temporarily unavailable." } });
+          }
+          return [clientRecord];
+        },
+      },
+      { method: "GET", path: "/devices", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/edges",
+        body: { items: [{ id: "e1", name: "Home gateway", status: { edge: "e1", online: true, conditions: [] } }], next_cursor: null },
+      },
+      { method: "GET", path: "/unifi/networks", body: [] },
+      {
+        method: "GET",
+        path: "/unifi/status",
+        body: () => ({ edges: [makeEdgeStatus({ controller: { ...makeEdgeStatus().controller, url: "https://192.0.2.1" } })] }),
+      },
+      { method: "GET", path: "/unifi/writes", body: () => writes },
+      {
+        method: "GET",
+        path: "/profiles",
+        body: { items: [{ id: "home", name: "Home" }, { id: "kids", name: "Kids" }], next_cursor: null },
+      },
+      { method: "GET", path: "/temp-allows", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/allow-grants", body: { items: [], next_cursor: null } },
+      {
+        method: "POST",
+        path: "/unifi/writes",
+        body: (c: Call) => {
+          counter += 1;
+          const body = c.body as { edge: string; generation: string; op: WriteView["op"] };
+          const isFast = counter === 1;
+          const receipt: WriteView = {
+            id: `w-fast-${counter}`,
+            edge: body.edge,
+            generation: body.generation,
+            op: body.op,
+            requested_at: isFast ? T1 : T2,
+            state: isFast ? "verified" : "requested",
+            error: null,
+            created: null,
+            reported_at: isFast ? T1 : null,
+            verified_read: isFast ? "r2" : null,
+            verified_at: isFast ? T1 : null,
+            activation: [{ edge: body.edge, active: isFast }],
+          };
+          if (isFast) {
+            clientRecord = makeClient({ mac, name: "Fast tablet", ips: ["192.0.2.24"], profiles: [], allowed: [] });
+          }
+          writes = [receipt, ...writes];
+          return reply(202, receipt);
+        },
+      },
+    ]);
+
+    const { qc } = renderLive("/clients/e1%7Cc1/settings");
+    const renameSection = (await screen.findByRole("heading", { name: "UniFi client alias" })).closest("section")!;
+    const profileSection = screen.getByRole("heading", { name: "Client profile assignment" }).closest("section")!;
+
+    // 1. Complete read already confirmed immediately on the receipt -> refreshes inventory at once.
+    fireEvent.change(within(renameSection).getByLabelText("UniFi client alias"), { target: { value: "Fast tablet" } });
+    fireEvent.click(within(renameSection).getByRole("button", { name: "Rename in UniFi" }));
+    expect(await within(renameSection).findByText("Active on gateway")).toBeInTheDocument();
+    await waitFor(() => expect(within(renameSection).getByLabelText("UniFi client alias")).toBeEnabled());
+    expect(within(renameSection).getByLabelText("UniFi client alias")).toHaveValue("Fast tablet");
+
+    // 2. Profile write confirms with verified_read, but inventory refresh fails -> error surfaced, controls stay blocked, Retry recovers.
+    await selectChoiceOption(/Default profile/i, "Kids");
+    fireEvent.click(within(profileSection).getByRole("button", { name: "Queue UniFi change" }));
+    expect(await within(profileSection).findByText("Queued for gateway")).toBeInTheDocument();
+
+    failClientRead = true;
+    writes = [
+      { ...writes[0]!, state: "verified", verified_read: "r3", verified_at: T2, activation: [{ edge: "e1", active: true }] },
+      ...writes.slice(1),
+    ];
+    await qc.invalidateQueries({ queryKey: ["unifi", "writes", "e1"] });
+
+    expect(await within(profileSection).findByText("Could not refresh controller inventory")).toBeInTheDocument();
+    expect(within(profileSection).getByText(/Inventory store temporarily unavailable/i)).toBeInTheDocument();
+    expect(within(profileSection).getByRole("combobox", { name: /Default profile/i })).toBeDisabled();
+
+    // Recover inventory endpoint and click Retry -> error clears and fresh profile is editable.
+    failClientRead = false;
+    clientRecord = makeClient({ mac, name: "Fast tablet", ips: ["192.0.2.24"], profiles: ["kids"], allowed: [] });
+    fireEvent.click(within(profileSection).getByRole("button", { name: "Retry" }));
+
+    await waitFor(() =>
+      expect(within(profileSection).queryByText("Could not refresh controller inventory")).not.toBeInTheDocument(),
+    );
+    await waitFor(() =>
+      expect(within(profileSection).getByRole("combobox", { name: /Default profile/i })).toBeEnabled(),
+    );
+    expect(within(profileSection).getByRole("combobox", { name: /Default profile/i })).toHaveTextContent("Kids");
+  });
+
+  it("reconciles open inventory on controller replacement and external complete reads without moving drafts or looping (#1292, #1328)", async () => {
+    const mac = "02:00:00:00:00:25";
+    let clientRecord = makeClient({
+      mac,
+      generation: "g1",
+      name: "Gen1 tablet",
+      ips: ["192.0.2.25"],
+    });
+    let edgeStatus = makeEdgeStatus({
+      controller: { ...makeEdgeStatus().controller, generation: "g1", url: "https://192.0.2.1" },
+      last_complete_read: { ...makeEdgeStatus().last_complete_read!, read_id: "r1" },
+    });
+    let writes: WriteView[] = [];
+
+    mockApi([
+      { method: "GET", path: "/unifi/clients", body: () => [clientRecord] },
+      { method: "GET", path: "/devices", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/edges",
+        body: { items: [{ id: "e1", name: "Home gateway", status: { edge: "e1", online: true, conditions: [] } }], next_cursor: null },
+      },
+      { method: "GET", path: "/unifi/networks", body: [] },
+      { method: "GET", path: "/unifi/status", body: () => ({ edges: [edgeStatus] }) },
+      { method: "GET", path: "/unifi/writes", body: () => writes },
+      { method: "GET", path: "/profiles", body: { items: [{ id: "home", name: "Home" }], next_cursor: null } },
+      { method: "GET", path: "/temp-allows", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/allow-grants", body: { items: [], next_cursor: null } },
+      {
+        method: "POST",
+        path: "/unifi/writes",
+        body: (c: Call) => {
+          const body = c.body as { edge: string; generation: string; op: WriteView["op"] };
+          const receipt: WriteView = {
+            id: "w-gen1-rb",
+            edge: body.edge,
+            generation: body.generation,
+            op: body.op,
+            requested_at: T1,
+            state: "verified",
+            error: null,
+            created: null,
+            reported_at: T1,
+            verified_read: null,
+            verified_at: null,
+            activation: [{ edge: body.edge, active: false }],
+          };
+          writes = [receipt, ...writes];
+          return reply(202, receipt);
+        },
+      },
+    ]);
+
+    const { qc } = renderLive("/clients/e1%7Cc1/settings");
+    const renameSection = (await screen.findByRole("heading", { name: "UniFi client alias" })).closest("section")!;
+    const renameInput = within(renameSection).getByLabelText("UniFi client alias");
+    const writesQuery = qc.getQueryCache().find<WriteView[]>({ queryKey: ["unifi", "writes", "e1"] });
+    const intervalFn = writesQuery?.observers[0]?.options.refetchInterval;
+
+    // 1. Controller replaced (g1 -> g2) while a write is in intermediate readback:
+    // supersedes write, drops fast polling, refreshes client inventory, and does not carry the g1 draft onto g2.
+    fireEvent.change(renameInput, { target: { value: "Gen1 rename" } });
+    fireEvent.click(within(renameSection).getByRole("button", { name: "Rename in UniFi" }));
+    expect(await within(renameSection).findByText("Read back on controller")).toBeInTheDocument();
+    if (typeof intervalFn === "function" && writesQuery) {
+      expect(intervalFn(writesQuery)).toBe(3_000);
+    }
+
+    clientRecord = makeClient({ mac, generation: "g2", name: "Gen2 tablet", ips: ["192.0.2.25"] });
+    edgeStatus = makeEdgeStatus({
+      controller: { ...edgeStatus.controller, generation: "g2" },
+      last_complete_read: { ...edgeStatus.last_complete_read!, read_id: "r2" },
+    });
+    applyEvent(qc, { type: "edge_status", data: { edge: "e1", event: "heartbeat" } });
+
+    expect(await within(renameSection).findByText("Superseded")).toBeInTheDocument();
+    await waitFor(() => expect(within(renameSection).getByLabelText("UniFi client alias")).toHaveValue("Gen2 tablet"));
+    await waitFor(() => expect(within(renameSection).getByLabelText("UniFi client alias")).toBeEnabled());
+    if (typeof intervalFn === "function" && writesQuery) {
+      expect(intervalFn(writesQuery)).toBe(30_000);
+    }
+
+    // 2. With NO tracked write on g2, user types an unsaved draft and controller is replaced (g2 -> g3):
+    // open inventory reconciles and clears the draft instead of moving it to g3.
+    fireEvent.change(within(renameSection).getByLabelText("UniFi client alias"), { target: { value: "Unsaved g2 draft" } });
+    clientRecord = makeClient({ mac, generation: "g3", name: "Gen3 tablet", ips: ["192.0.2.25"] });
+    edgeStatus = makeEdgeStatus({
+      controller: { ...edgeStatus.controller, generation: "g3" },
+      last_complete_read: { ...edgeStatus.last_complete_read!, read_id: "r3" },
+    });
+    applyEvent(qc, { type: "edge_status", data: { edge: "e1", event: "heartbeat" } });
+
+    expect(await within(renameSection).findByText("Inventory updated")).toBeInTheDocument();
+    await waitFor(() => expect(within(renameSection).getByLabelText("UniFi client alias")).toHaveValue("Gen3 tablet"));
+
+    // 3. External complete read (new read_id r3 -> r4) with NO tracked write refreshes open inspector inventory.
+    clientRecord = makeClient({ mac, generation: "g3", name: "External rename", ips: ["192.0.2.25"] });
+    edgeStatus = makeEdgeStatus({
+      controller: { ...edgeStatus.controller, generation: "g3" },
+      last_complete_read: { ...edgeStatus.last_complete_read!, read_id: "r4" },
+    });
+    applyEvent(qc, { type: "edge_status", data: { edge: "e1", event: "heartbeat" } });
+
+    await waitFor(() => expect(within(renameSection).getByLabelText("UniFi client alias")).toHaveValue("External rename"));
+  });
+
+  it("scopes status-driven inventory reconciliation per edge, handles first-observation stale generation, and skips routine heartbeats (#1328)", () => {
+    const e1Status = makeEdgeStatus({
+      edge: "e1",
+      controller: { ...makeEdgeStatus().controller, edge: "e1", generation: "g1", url: "https://192.0.2.1" },
+      last_complete_read: { ...makeEdgeStatus().last_complete_read!, edge: "e1", read_id: "r1" },
+      assignment: "lease-1",
+      applied: "lease-1",
+    });
+    const e2Status = makeEdgeStatus({
+      edge: "e2",
+      name: "Branch gateway",
+      controller: { ...makeEdgeStatus().controller, edge: "e2", generation: "g-e2-1", url: "https://198.51.100.1" },
+      last_complete_read: { ...makeEdgeStatus().last_complete_read!, edge: "e2", read_id: "r-e2-1" },
+      assignment: "lease-e2-1",
+      applied: "lease-e2-1",
+    });
+
+    const scopedKeysFor = (edge: string) => [
+      ["unifi", "devices", edge],
+      ["unifi", "clients", edge],
+      ["unifi", "networks", edge],
+      ["unifi", "bindings", edge],
+      ["unifi", "network-policies", edge],
+    ];
+    const sharedKeys = [
+      ["unifi", "devices", "all"],
+      ["unifi", "clients", "all"],
+      ["unifi", "networks", "all"],
+      ["unifi", "bindings", "all"],
+      ["unifi", "network-policies", "all"],
+      ["unifi", "profile-usage", "all"],
+      ["unifi", "known-devices"],
+      ["unifi", "controllers"],
+      ["devices", {}],
+      ["alerts", {}],
+    ];
+
+    const seed = (targetQc: QueryClient) => {
+      targetQc.setQueryData(["unifi", "status"], { edges: [e1Status, e2Status] });
+      for (const k of [...scopedKeysFor("e1"), ...scopedKeysFor("e2"), ...sharedKeys]) {
+        targetQc.setQueryData(k, []);
+      }
+    };
+
+    const qc = new QueryClient();
+    seed(qc);
+
+    // First observation with no stale cached generation -> nothing invalidated.
+    reconcileControllerStatus(qc, { edges: [e1Status, e2Status] });
+    for (const k of [["unifi", "status"], ...scopedKeysFor("e1"), ...scopedKeysFor("e2"), ...sharedKeys]) {
+      expect(qc.getQueryState(k)?.isInvalidated).toBe(false);
+    }
+
+    // Routine heartbeat with unchanged generation/read_id/assignment/applied -> nothing invalidated.
+    reconcileControllerStatus(qc, { edges: [e1Status, e2Status] });
+    for (const k of [["unifi", "status"], ...scopedKeysFor("e1"), ...scopedKeysFor("e2"), ...sharedKeys]) {
+      expect(qc.getQueryState(k)?.isInvalidated).toBe(false);
+    }
+
+    // External complete read on e1 (r1 -> r2): invalidates e1 + shared inventory, never status or unrelated e2.
+    reconcileControllerStatus(qc, {
+      edges: [
+        { ...e1Status, last_complete_read: { ...e1Status.last_complete_read!, read_id: "r2" } },
+        e2Status,
+      ],
+    });
+    expect(qc.getQueryState(["unifi", "status"])?.isInvalidated).toBe(false);
+    for (const k of [...scopedKeysFor("e1"), ...sharedKeys]) {
+      expect(qc.getQueryState(k)?.isInvalidated).toBe(true);
+    }
+    for (const k of scopedKeysFor("e2")) {
+      expect(qc.getQueryState(k)?.isInvalidated).toBe(false);
+    }
+
+    // Controller removal for e1 invalidates e1 + shared inventory without touching e2 or status.
+    const qcRemove = new QueryClient();
+    seed(qcRemove);
+    reconcileControllerStatus(qcRemove, { edges: [e1Status, e2Status] });
+    reconcileControllerStatus(qcRemove, { edges: [e2Status] });
+    expect(qcRemove.getQueryState(["unifi", "status"])?.isInvalidated).toBe(false);
+    for (const k of [...scopedKeysFor("e1"), ...sharedKeys]) {
+      expect(qcRemove.getQueryState(k)?.isInvalidated).toBe(true);
+    }
+    for (const k of scopedKeysFor("e2")) {
+      expect(qcRemove.getQueryState(k)?.isInvalidated).toBe(false);
+    }
+
+    // First observation on a fresh QueryClient detects cached devices/clients with a stale generation for e1.
+    const qcFirstStale = new QueryClient();
+    seed(qcFirstStale);
+    qcFirstStale.setQueryData(["unifi", "devices", "e1"], [makeDevice({ edge: "e1", generation: "g1" })]);
+    qcFirstStale.setQueryData(["unifi", "clients", "all"], [makeClient({ edge: "e1", generation: "g1" })]);
+    reconcileControllerStatus(qcFirstStale, {
+      edges: [
+        { ...e1Status, controller: { ...e1Status.controller, generation: "g2" } },
+        e2Status,
+      ],
+    });
+    expect(qcFirstStale.getQueryState(["unifi", "status"])?.isInvalidated).toBe(false);
+    for (const k of [...scopedKeysFor("e1"), ...sharedKeys]) {
+      expect(qcFirstStale.getQueryState(k)?.isInvalidated).toBe(true);
+    }
+    for (const k of scopedKeysFor("e2")) {
+      expect(qcFirstStale.getQueryState(k)?.isInvalidated).toBe(false);
+    }
+  });
+
+  it("does not supersede an active write during intermediate readback, and re-enables editing when genuinely superseded (#1292)", async () => {
+    const mac = "02:00:00:00:00:26";
+    let clientRecord = makeClient({
+      mac,
+      name: "Initial tablet",
+      ips: ["192.0.2.26"],
+      profiles: ["home"],
+      allowed: [],
+    });
+    const activeWrite: WriteView = {
+      id: "w-active-1",
+      edge: "e1",
+      generation: "g1",
+      op: { set_profiles: { kind: "client_group", mac, profile: "home", allowed: [] } },
+      requested_at: T0,
+      state: "verified",
+      error: null,
+      created: null,
+      reported_at: T0,
+      verified_read: "r1",
+      verified_at: T0,
+      activation: [{ edge: "e1", active: true }],
+    };
+    const readbackWrite: WriteView = {
+      id: "w-readback-2",
+      edge: "e1",
+      generation: "g1",
+      op: { set_profiles: { kind: "client_group", mac, profile: "kids", allowed: [] } },
+      requested_at: T1,
+      state: "verified",
+      error: null,
+      created: null,
+      reported_at: T1,
+      verified_read: null,
+      verified_at: null,
+      activation: [{ edge: "e1", active: false }],
+    };
+    let writes: WriteView[] = [readbackWrite, activeWrite];
+
+    mockApi([
+      { method: "GET", path: "/unifi/clients", body: () => [clientRecord] },
+      { method: "GET", path: "/devices", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/edges",
+        body: { items: [{ id: "e1", name: "Home gateway", status: { edge: "e1", online: true, conditions: [] } }], next_cursor: null },
+      },
+      { method: "GET", path: "/unifi/networks", body: [] },
+      {
+        method: "GET",
+        path: "/unifi/status",
+        body: () => ({ edges: [makeEdgeStatus({ controller: { ...makeEdgeStatus().controller, url: "https://192.0.2.1" } })] }),
+      },
+      { method: "GET", path: "/unifi/writes", body: () => writes },
+      {
+        method: "GET",
+        path: "/profiles",
+        body: { items: [{ id: "home", name: "Home" }, { id: "kids", name: "Kids" }], next_cursor: null },
+      },
+      { method: "GET", path: "/temp-allows", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/allow-grants", body: { items: [], next_cursor: null } },
+    ]);
+
+    const { qc } = renderLive("/clients/e1%7Cc1");
+    expect(await screen.findByRole("tab", { name: "Overview" })).toBeInTheDocument();
+    const overview = panel("Overview");
+    // While w-readback-2 is in intermediate readback, w-active-1 stays Active on gateway (NOT Superseded).
+    expect(await within(overview).findByText("Read back on controller")).toBeInTheDocument();
+    expect(within(overview).getByText("Active on gateway")).toBeInTheDocument();
+    expect(within(overview).queryByText("Superseded")).not.toBeInTheDocument();
+
+    // Settings tab also locks controls for the cross-session readback write and shows its target profile.
+    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+    const profileSection = within(panel("Settings")).getByRole("heading", { name: "Client profile assignment" }).closest("section")!;
+    expect(within(profileSection).getByText("Read back on controller")).toBeInTheDocument();
+    expect(within(profileSection).getByRole("combobox", { name: /Default profile/i })).toBeDisabled();
+    expect(within(profileSection).getByRole("combobox", { name: /Default profile/i })).toHaveTextContent("Kids");
+
+    // A newer complete-read-confirmed write supersedes w-readback-2, drops 3 s polling to 30 s, and re-enables editing.
+    const supersedingConfirmed: WriteView = {
+      id: "w-confirmed-3",
+      edge: "e1",
+      generation: "g1",
+      op: { set_profiles: { kind: "client_group", mac, profile: null, allowed: [] } },
+      requested_at: T2,
+      state: "verified",
+      error: null,
+      created: null,
+      reported_at: T2,
+      verified_read: "r3",
+      verified_at: T2,
+      activation: [{ edge: "e1", active: true }],
+    };
+    clientRecord = makeClient({ mac, name: "Initial tablet", ips: ["192.0.2.26"], profiles: [], allowed: [] });
+    writes = [supersedingConfirmed, readbackWrite, activeWrite];
+    await qc.invalidateQueries({ queryKey: ["unifi", "writes", "e1"] });
+    await qc.invalidateQueries({ queryKey: ["unifi", "clients"] });
+
+    await waitFor(() => expect(within(profileSection).getByRole("combobox", { name: /Default profile/i })).toBeEnabled());
+    expect(within(profileSection).getByRole("combobox", { name: /Default profile/i })).toHaveTextContent("Network default");
+
+    const writesQuery = qc.getQueryCache().find<WriteView[]>({ queryKey: ["unifi", "writes", "e1"] });
+    const intervalFn = writesQuery?.observers[0]?.options.refetchInterval;
+    if (typeof intervalFn === "function" && writesQuery) {
+      expect(intervalFn(writesQuery)).toBe(30_000);
+    }
+
+    fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
+    expect(within(panel("Overview")).getAllByText("Superseded")).toHaveLength(2);
+    expect(within(panel("Overview")).getByText("Active on gateway")).toBeInTheDocument();
   });
 });

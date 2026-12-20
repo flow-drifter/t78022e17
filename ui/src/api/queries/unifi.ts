@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient, type Query, type QueryClient } from "@tanstack/react-query";
 import { fetchAllPages } from "@/api/entities";
 import { client, unwrap } from "@/api/http";
 import type {
@@ -10,19 +10,138 @@ import type {
   TempAllowView,
   UnifiEdgeStatus,
   WriteBody,
-  WriteView,
 } from "@/api/types";
+import { hasPendingUnifiWrites } from "@/features/unifi/writes";
 import { grantAllow, revokeAllow } from "./edges";
 import { qk } from "./keys";
 
-function isPendingControllerWrite(write: WriteView): boolean {
-  return write.state === "requested" || write.state === "accepted";
+export interface UnifiStatusView {
+  edges: UnifiEdgeStatus[];
+}
+
+const SCOPED_UNIFI_INVENTORY_KEYS = new Set([
+  "devices",
+  "clients",
+  "networks",
+  "bindings",
+  "network-policies",
+]);
+
+const GLOBAL_UNIFI_INVENTORY_KEYS = new Set([
+  "profile-usage",
+  "known-devices",
+  "controllers",
+]);
+
+const observedControllerStatus = new WeakMap<QueryClient, Map<string, string>>();
+
+/**
+ * Matches UniFi and related inventory queries affected when one or more edges' controller state,
+ * generation, or complete-read snapshot changes. Never matches `["unifi", "status"]` or write lists.
+ */
+export function isUnifiInventoryQueryKey(
+  queryKey: readonly unknown[],
+  edges: ReadonlySet<string>,
+): boolean {
+  const root = queryKey[0];
+  if (root === "devices" || root === "alerts") return true;
+  if (root !== "unifi") return false;
+  const resource = queryKey[1];
+  if (typeof resource !== "string") return false;
+  if (GLOBAL_UNIFI_INVENTORY_KEYS.has(resource)) return true;
+  if (!SCOPED_UNIFI_INVENTORY_KEYS.has(resource)) return false;
+  const scope = queryKey[2];
+  return scope === undefined || scope === "all" || (typeof scope === "string" && edges.has(scope));
+}
+
+function edgeStatusFingerprint(edge: UnifiEdgeStatus): string {
+  const site = edge.site as UnifiEdgeStatus["site"] | undefined;
+  return [
+    edge.controller.generation,
+    edge.last_complete_read?.read_id ?? "",
+    site?.read_id ?? "",
+    edge.assignment ?? "",
+    edge.applied ?? "",
+  ].join("\0");
+}
+
+function isStaleCachedEdgeItem(item: unknown, edge: string, generation: string): boolean {
+  if (!item || typeof item !== "object") return false;
+  const rec = item as { edge?: unknown; generation?: unknown };
+  return rec.edge === edge && typeof rec.generation === "string" && rec.generation !== generation;
+}
+
+function hasStaleCachedInventoryForEdge(qc: QueryClient, edge: string, generation: string): boolean {
+  for (const resource of ["devices", "clients"] as const) {
+    for (const query of qc.getQueryCache().findAll({ queryKey: ["unifi", resource] })) {
+      const scope = query.queryKey[2];
+      if (scope !== undefined && scope !== "all" && scope !== edge) continue;
+      const data = query.state.data;
+      if (Array.isArray(data) && data.some((item) => isStaleCachedEdgeItem(item, edge, generation))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function collectChangedEdges(
+  qc: QueryClient,
+  edges: readonly UnifiEdgeStatus[],
+  prevMap: Map<string, string> | undefined,
+  nextMap: Map<string, string>,
+): Set<string> {
+  const changed = new Set<string>();
+  if (!prevMap) {
+    for (const edge of edges) {
+      if (hasStaleCachedInventoryForEdge(qc, edge.edge, edge.controller.generation)) {
+        changed.add(edge.edge);
+      }
+    }
+    return changed;
+  }
+  for (const [edgeId, fingerprint] of nextMap) {
+    if (prevMap.get(edgeId) !== fingerprint) {
+      changed.add(edgeId);
+    }
+  }
+  for (const edgeId of prevMap.keys()) {
+    if (!nextMap.has(edgeId)) {
+      changed.add(edgeId);
+    }
+  }
+  return changed;
+}
+
+/**
+ * Compares a freshly fetched `/unifi/status` payload against the previous snapshot seen by `qc`
+ * (and, on first observation for an edge, against any already-cached device/client generation)
+ * and cancels + invalidates only the affected edge's and `"all"` inventory queries.
+ */
+export function reconcileControllerStatus(qc: QueryClient, status: UnifiStatusView): void {
+  const nextMap = new Map<string, string>();
+  for (const edge of status.edges) {
+    nextMap.set(edge.edge, edgeStatusFingerprint(edge));
+  }
+  const prevMap = observedControllerStatus.get(qc);
+  const changedEdges = collectChangedEdges(qc, status.edges, prevMap, nextMap);
+  observedControllerStatus.set(qc, nextMap);
+  if (changedEdges.size === 0) return;
+  const filter = { predicate: (q: Query) => isUnifiInventoryQueryKey(q.queryKey, changedEdges) };
+  void qc.cancelQueries(filter, { silent: true });
+  void qc.invalidateQueries(filter);
 }
 
 export function useControllerStatus(refetchInterval = 30_000) {
   return useQuery({
     queryKey: ["unifi", "status"] as const,
-    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/unifi/status", { signal })),
+    queryFn: async ({ signal, client: qc }) => {
+      const status = await unwrap(client.GET("/api/ui/v1/unifi/status", { signal }));
+      if (!signal.aborted) {
+        reconcileControllerStatus(qc, status);
+      }
+      return status;
+    },
     refetchInterval,
   });
 }
@@ -88,13 +207,18 @@ export function useUnifiWrites(
   edge?: string,
   opts: { enabled?: boolean; refetchInterval?: number | false } = {},
 ) {
+  const qc = useQueryClient();
   return useQuery({
     queryKey: ["unifi", "writes", edge ?? "all"] as const,
     queryFn: ({ signal }) =>
       unwrap(client.GET("/api/ui/v1/unifi/writes", { params: { query: edge ? { edge } : {} }, signal })),
     enabled: opts.enabled ?? true,
     refetchInterval:
-      opts.refetchInterval ?? ((query) => (query.state.data?.some(isPendingControllerWrite) ? 3_000 : 30_000)),
+      opts.refetchInterval ??
+      ((query) => {
+        const status = qc.getQueryData<UnifiStatusView>(["unifi", "status"]);
+        return hasPendingUnifiWrites(query.state.data, status?.edges) ? 3_000 : 30_000;
+      }),
   });
 }
 

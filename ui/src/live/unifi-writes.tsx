@@ -1,10 +1,16 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
-import { useControllerStatus, usePostUnifiWrite, useUnifiWrites } from "@/api/queries/unifi";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { useQueryClient, type Query, type QueryClient } from "@tanstack/react-query";
+import {
+  isUnifiInventoryQueryKey,
+  useControllerStatus,
+  usePostUnifiWrite,
+  useUnifiWrites,
+} from "@/api/queries/unifi";
 import type { Alert, EdgeView, ProfileDef, UnifiEdgeStatus, WriteBody, WriteView } from "@/api/types";
 import {
   classifyUnifiWrite,
   describeWriteOp,
+  isWriteConfirmedByCompleteRead,
   MAX_UNIFI_NAME_BYTES,
   MAX_WRITES_LISTED,
   normalizeAllowedProfiles,
@@ -16,6 +22,7 @@ import { escapeControl } from "@/lib/text";
 import { Action, Choice, InlineEdit, Note, Section, SettingInput, State } from "../../console/primitives";
 import { relativeTime } from "../../console/time";
 import { useLiveSession } from "./provider";
+import { ReadErrorNote } from "./read-note";
 import { mapWriteError } from "./write-feedback";
 
 const NONE_PROFILE = "none";
@@ -78,6 +85,53 @@ function reconcileTrackedReceipt(
   };
 }
 
+interface RefreshState {
+  key: string | null;
+  status: "idle" | "refreshing" | "succeeded" | "failed";
+  error: unknown;
+  attempt: number;
+}
+
+const IDLE_REFRESH: RefreshState = { key: null, status: "idle", error: null, attempt: 0 };
+
+function inventoryRefreshFilter(edge: string) {
+  const edges = new Set([edge]);
+  return {
+    predicate: (q: Query) =>
+      (q.queryKey[0] === "unifi" && q.queryKey[1] === "status") ||
+      isUnifiInventoryQueryKey(q.queryKey, edges),
+  };
+}
+
+function findErroredActiveInventoryQuery(qc: QueryClient, edge: string): unknown {
+  const activeQueries = qc.getQueryCache().findAll({ ...inventoryRefreshFilter(edge), type: "active" });
+  const failed = activeQueries.find((q) => q.state.status === "error");
+  if (!failed) return null;
+  return failed.state.error ?? new Error("Failed to refresh controller inventory.");
+}
+
+async function settleActivePromises(queries: readonly Query[]): Promise<void> {
+  for (let pass = 0; pass < 2; pass += 1) {
+    const pending = queries
+      .map((q) => q.promise)
+      .filter((p): p is Promise<unknown> => p !== undefined);
+    if (pending.length === 0) return;
+    await Promise.allSettled(pending);
+  }
+}
+
+async function refreshConfirmedInventory(qc: QueryClient, edge: string): Promise<unknown> {
+  const filter = inventoryRefreshFilter(edge);
+  await qc.cancelQueries(filter, { silent: true });
+  await qc.invalidateQueries({ ...filter, refetchType: "none" });
+  const activeQueries = qc.getQueryCache().findAll({ ...filter, type: "active" });
+  await qc.refetchQueries({ ...filter, type: "active" });
+  await settleActivePromises(activeQueries);
+  const failed = activeQueries.find((q) => q.state.status === "error");
+  if (!failed) return null;
+  return failed.state.error ?? new Error("Failed to refresh controller inventory.");
+}
+
 export function useTrackedWriteReceipt(
   writes: readonly WriteView[] | undefined,
   edgeUnifi?: UnifiEdgeStatus,
@@ -85,7 +139,7 @@ export function useTrackedWriteReceipt(
 ) {
   const qc = useQueryClient();
   const [tracked, setTracked] = useState<TrackedReceipt | null>(null);
-  const invalidatedRef = useRef(new Set<string>());
+  const [refreshState, setRefreshState] = useState<RefreshState>(IDLE_REFRESH);
 
   const current = tracked ? reconcileTrackedReceipt(tracked, writes) : null;
   if (current && current !== tracked) {
@@ -103,17 +157,67 @@ export function useTrackedWriteReceipt(
     return { write, classified, agedOut: current.agedOut };
   }, [current, writes, edgeUnifi, edgeOnline]);
 
+  const confirmed = resolved ? isWriteConfirmedByCompleteRead(resolved.write) : false;
+  const superseded = resolved?.classified.kind === "superseded";
+  const refreshEdge = confirmed && !superseded && resolved ? resolved.write.edge : null;
+  const refreshKey =
+    confirmed && !superseded && resolved?.write.verified_read
+      ? `${resolved.write.id}:${resolved.write.verified_read}`
+      : null;
+
+  let activeRefresh = refreshState;
+  if (refreshKey && refreshState.key !== refreshKey) {
+    activeRefresh = { key: refreshKey, status: "refreshing", error: null, attempt: 1 };
+    setRefreshState(activeRefresh);
+  } else if (!refreshKey && refreshState.key !== null) {
+    activeRefresh = IDLE_REFRESH;
+    setRefreshState(IDLE_REFRESH);
+  }
+
   useEffect(() => {
-    if (resolved?.write.state !== "verified") return;
-    if (invalidatedRef.current.has(resolved.write.id)) return;
-    invalidatedRef.current.add(resolved.write.id);
-    const nonWrites = { queryKey: ["unifi"], predicate: (q: { queryKey: readonly unknown[] }) => q.queryKey[1] !== "writes" };
-    void qc.cancelQueries(nonWrites, { silent: true });
-    void qc.invalidateQueries(nonWrites);
-    void qc.invalidateQueries({ queryKey: ["alerts"] });
-  }, [qc, resolved]);
+    if (!refreshEdge || !activeRefresh.key || activeRefresh.status !== "refreshing") return;
+    let active = true;
+    const key = activeRefresh.key;
+    const attempt = activeRefresh.attempt;
+    void refreshConfirmedInventory(qc, refreshEdge).then((error) => {
+      if (!active) return;
+      setRefreshState((prev) => {
+        if (prev.key !== key || prev.attempt !== attempt) return prev;
+        return error !== null
+          ? { key, status: "failed", error, attempt }
+          : { key, status: "succeeded", error: null, attempt };
+      });
+    });
+    return () => {
+      active = false;
+    };
+  }, [qc, refreshEdge, activeRefresh.key, activeRefresh.status, activeRefresh.attempt]);
+
+  const refreshing = refreshKey !== null && activeRefresh.key === refreshKey && activeRefresh.status === "refreshing";
+  const refreshError =
+    refreshKey !== null && activeRefresh.key === refreshKey && activeRefresh.status === "failed"
+      ? activeRefresh.error
+      : null;
+
+  const retryRefresh = useCallback(() => {
+    setRefreshState((prev) =>
+      prev.key && prev.status === "failed"
+        ? { key: prev.key, status: "refreshing", error: null, attempt: prev.attempt + 1 }
+        : prev,
+    );
+  }, []);
+
+  const reconcileRefreshError = useCallback(() => {
+    if (!refreshEdge || !refreshKey || activeRefresh.key !== refreshKey || activeRefresh.status !== "failed") {
+      return;
+    }
+    if (findErroredActiveInventoryQuery(qc, refreshEdge) === null) {
+      setRefreshState({ key: refreshKey, status: "succeeded", error: null, attempt: activeRefresh.attempt });
+    }
+  }, [qc, refreshEdge, refreshKey, activeRefresh.key, activeRefresh.status, activeRefresh.attempt]);
 
   function record(receipt: WriteView, listSnapshot: readonly WriteView[] | undefined) {
+    setRefreshState(IDLE_REFRESH);
     setTracked({
       initial: receipt,
       lastObserved: receipt,
@@ -123,7 +227,7 @@ export function useTrackedWriteReceipt(
     });
   }
 
-  return { resolved, record };
+  return { resolved, record, refreshing, refreshError, retryRefresh, reconcileRefreshError };
 }
 
 function pickActiveReceipt(
@@ -194,7 +298,7 @@ export function UnifiWriteStatusNote({
     <Note severity={classified.severity} title={escapeControl(opText)}>
       <p>
         <State tone={classified.tone}>{classified.label}</State> · Requested {relativeTime(write.requested_at)}
-        {write.verified_at ? <> · Confirmed {relativeTime(write.verified_at)}</> : null}
+        {write.verified_read && write.verified_at ? <> · Confirmed {relativeTime(write.verified_at)}</> : null}
       </p>
       <p>{escapeControl(classified.detail)}</p>
     </Note>
@@ -245,7 +349,34 @@ function sameStringList(a: readonly string[], b: readonly string[]): boolean {
 }
 
 function isReceiptSuppressing(kind: ClassifiedUnifiWrite["kind"]): boolean {
-  return kind === "queued" || kind === "accepted" || kind === "awaiting_activation" || kind === "active";
+  return (
+    kind === "queued" ||
+    kind === "accepted" ||
+    kind === "readback" ||
+    kind === "awaiting_activation" ||
+    kind === "active"
+  );
+}
+
+function InventoryRefreshErrorNote({
+  error,
+  retrying,
+  onRetry,
+}: Readonly<{
+  error: unknown;
+  retrying: boolean;
+  onRetry: () => void;
+}>) {
+  if (!error) return null;
+  return (
+    <ReadErrorNote
+      title="Could not refresh controller inventory"
+      prefix="The change was confirmed on the controller, but refreshing inventory failed: "
+      error={error}
+      retrying={retrying}
+      onRetry={onRetry}
+    />
+  );
 }
 
 interface ProfileDraft {
@@ -402,12 +533,20 @@ function resolveRenameBaseline(
   return savedName;
 }
 
-function assertWriteReady(guard: WriteGuard, inFlight: boolean, inFlightMessage: string): void {
+function assertWriteReady(
+  guard: WriteGuard,
+  inFlight: boolean,
+  inFlightMessage: string,
+  refreshBlocked = false,
+): void {
   if (guard.blocked && guard.reason) {
     throw new Error(guard.reason);
   }
   if (inFlight) {
     throw new Error(inFlightMessage);
+  }
+  if (refreshBlocked) {
+    throw new Error("Refresh controller inventory before submitting another change.");
   }
 }
 
@@ -415,6 +554,7 @@ function useInventoryChangeSync(opts: {
   sourceKey: string;
   matchesAccepted: boolean;
   hasDraft: boolean;
+  inFlight: boolean;
   acceptedGeneration: string | undefined;
   generation: string;
   changedNotice: string;
@@ -424,15 +564,20 @@ function useInventoryChangeSync(opts: {
 }) {
   const [prevSource, setPrevSource] = useState(opts.sourceKey);
   if (opts.sourceKey === prevSource) return;
+  const prevGeneration = prevSource.slice(0, prevSource.indexOf("|"));
+  const generationChanged = prevGeneration !== opts.generation;
   setPrevSource(opts.sourceKey);
   if (opts.matchesAccepted) {
     opts.onMatched();
     return;
   }
-  if (opts.hasDraft) {
+  if (opts.hasDraft && (generationChanged || !opts.inFlight)) {
     opts.onDraftReset(opts.changedNotice);
   }
-  if (opts.acceptedGeneration && opts.acceptedGeneration !== opts.generation) {
+  if (
+    opts.acceptedGeneration &&
+    (opts.acceptedGeneration !== opts.generation || !opts.inFlight)
+  ) {
     opts.onClearAccepted();
   }
 }
@@ -681,10 +826,18 @@ export function UnifiProfileAssignmentSection({
   const [accepted, setAccepted] = useState<AcceptedProfileTarget | null>(null);
   const [inventoryNotice, setInventoryNotice] = useState("");
 
+  const existingInFlight = useMemo(
+    () => findInFlightProfileWrite(writes, edge, generation, mac, edgeUnifi, edgeOnline),
+    [writes, edge, generation, mac, edgeUnifi, edgeOnline],
+  );
+  const activeReceipt = pickActiveReceipt(tracked.resolved, existingInFlight, writes, edgeUnifi, edgeOnline);
+  const inFlight = Boolean(activeReceipt?.classified.inFlight);
+
   useInventoryChangeSync({
     sourceKey,
     matchesAccepted: isProfileAcceptedMatch(accepted, generation, savedDefault, savedAllowedNorm),
     hasDraft: draft !== null,
+    inFlight,
     acceptedGeneration: accepted?.generation,
     generation,
     changedNotice: "Controller inventory changed; fields were refreshed to the latest values.",
@@ -692,6 +845,7 @@ export function UnifiProfileAssignmentSection({
       setDraft(null);
       setAccepted(null);
       setInventoryNotice("");
+      tracked.reconcileRefreshError();
     },
     onDraftReset: (notice) => {
       setDraft(null);
@@ -700,11 +854,6 @@ export function UnifiProfileAssignmentSection({
     onClearAccepted: () => setAccepted(null),
   });
 
-  const existingInFlight = useMemo(
-    () => findInFlightProfileWrite(writes, edge, generation, mac, edgeUnifi, edgeOnline),
-    [writes, edge, generation, mac, edgeUnifi, edgeOnline],
-  );
-  const activeReceipt = pickActiveReceipt(tracked.resolved, existingInFlight, writes, edgeUnifi, edgeOnline);
   const acceptedActive = isAcceptedReceiptActive(accepted?.generation, generation, tracked.resolved);
 
   const baseline = resolveProfileBaseline(savedDefault, savedAllowedNorm, accepted, acceptedActive, existingInFlight);
@@ -718,14 +867,19 @@ export function UnifiProfileAssignmentSection({
     generation,
     capability: copy.capability,
   });
-  const inFlight = Boolean(activeReceipt?.classified.inFlight);
-  const canEdit = Boolean(mac) && !guard.blocked && !inFlight;
+  const refreshBlocked = tracked.refreshing || Boolean(tracked.refreshError);
+  const canEdit = Boolean(mac) && !guard.blocked && !inFlight && !refreshBlocked;
   const dirty = isProfileDraftDirty(draft, selectedProfile, selectedAllowed, baseline);
   const profileOptions = buildProfileOptions(kind, selectedProfile, profiles);
 
   async function saveProfiles() {
     if (!mac) return;
-    assertWriteReady(guard, inFlight, "A profile change is already waiting on the UniFi controller.");
+    assertWriteReady(
+      guard,
+      inFlight,
+      "A profile change is already waiting on the UniFi controller.",
+      refreshBlocked,
+    );
     const { body, desiredAllowed } = buildProfileWriteBody({
       edge,
       generation,
@@ -786,6 +940,11 @@ export function UnifiProfileAssignmentSection({
           profiles={profiles}
         />
       )}
+      <InventoryRefreshErrorNote
+        error={tracked.refreshError}
+        retrying={tracked.refreshing}
+        onRetry={tracked.retryRefresh}
+      />
       <InlineEdit
         dirty={dirty}
         submitDisabled={!canEdit || postWrite.isPending}
@@ -857,10 +1016,18 @@ export function UnifiRenameSection({
   const [inventoryNotice, setInventoryNotice] = useState("");
   const [fieldError, setFieldError] = useState("");
 
+  const existingInFlight = useMemo(
+    () => findInFlightRenameWrite(writes, kind, edge, generation, mac, edgeUnifi, edgeOnline),
+    [writes, kind, edge, generation, mac, edgeUnifi, edgeOnline],
+  );
+  const activeReceipt = pickActiveReceipt(tracked.resolved, existingInFlight, writes, edgeUnifi, edgeOnline);
+  const inFlight = Boolean(activeReceipt?.classified.inFlight);
+
   useInventoryChangeSync({
     sourceKey,
     matchesAccepted: isRenameAcceptedMatch(accepted, kind, generation, savedName),
     hasDraft: draftName !== null,
+    inFlight,
     acceptedGeneration: accepted?.generation,
     generation,
     changedNotice: "Controller inventory changed; name was refreshed to the latest value.",
@@ -869,6 +1036,7 @@ export function UnifiRenameSection({
       setAccepted(null);
       setInventoryNotice("");
       setFieldError("");
+      tracked.reconcileRefreshError();
     },
     onDraftReset: (notice) => {
       setDraftName(null);
@@ -878,25 +1046,25 @@ export function UnifiRenameSection({
     onClearAccepted: () => setAccepted(null),
   });
 
-  const existingInFlight = useMemo(
-    () => findInFlightRenameWrite(writes, kind, edge, generation, mac, edgeUnifi, edgeOnline),
-    [writes, kind, edge, generation, mac, edgeUnifi, edgeOnline],
-  );
-  const activeReceipt = pickActiveReceipt(tracked.resolved, existingInFlight, writes, edgeUnifi, edgeOnline);
   const acceptedActive = isAcceptedReceiptActive(accepted?.generation, generation, tracked.resolved);
 
   const baselineName = resolveRenameBaseline(savedName, accepted, acceptedActive, existingInFlight);
   const value = draftName ?? baselineName;
   const trimmed = value.trim();
   const guard = checkWriteGuard({ edgeUnifi, statusError, generation });
-  const inFlight = Boolean(activeReceipt?.classified.inFlight);
-  const canEdit = Boolean(mac) && !guard.blocked && !inFlight;
+  const refreshBlocked = tracked.refreshing || Boolean(tracked.refreshError);
+  const canEdit = Boolean(mac) && !guard.blocked && !inFlight && !refreshBlocked;
   const dirty = draftName !== null && trimmed !== baselineName;
 
   async function submitRename() {
     setFieldError("");
     if (!mac) return;
-    assertWriteReady(guard, inFlight, "A rename request is already waiting on the UniFi controller.");
+    assertWriteReady(
+      guard,
+      inFlight,
+      "A rename request is already waiting on the UniFi controller.",
+      refreshBlocked,
+    );
     const validationError = validateUnifiName(trimmed);
     if (validationError) {
       setFieldError(validationError);
@@ -929,6 +1097,11 @@ export function UnifiRenameSection({
       {activeReceipt && (
         <UnifiWriteStatusNote write={activeReceipt.write} classified={activeReceipt.classified} />
       )}
+      <InventoryRefreshErrorNote
+        error={tracked.refreshError}
+        retrying={tracked.refreshing}
+        onRetry={tracked.retryRefresh}
+      />
       <InlineEdit
         dirty={dirty}
         submitDisabled={!canEdit || postWrite.isPending}
@@ -1041,16 +1214,24 @@ function LeftBehindGroupRow({
 
   const activeReceipt = pickActiveReceipt(tracked.resolved, matchingWrite, writes, edgeUnifi, edgeOnline);
 
-  // Block only while a removal for this generation is in flight or currently active (confirmed
-  // absent in the gateway's live snapshot). If a removed membership reappears and the alert
-  // reopens, Core marks the old write inactive so the operator can remove it again.
+  // Block while a removal for this generation is in flight (including controller readback awaiting
+  // a complete read), awaiting gateway activation, or currently active (confirmed absent in the
+  // gateway's live snapshot). If a removed membership reappears and the alert reopens, Core marks
+  // the old confirmed write inactive so the operator can remove it again.
   const alreadyQueuedOrActive =
     activeReceipt?.write.generation === generation &&
-    (activeReceipt.classified.inFlight || activeReceipt.classified.kind === "active");
+    isReceiptSuppressing(activeReceipt.classified.kind);
+  const refreshBlocked = tracked.refreshing || Boolean(tracked.refreshError);
   // Keep <Action> mounted while postWrite is in flight so it can display rejection errors in its dialog.
-  const blocked = !alertOpen || guard.blocked || alreadyQueuedOrActive;
+  const blocked = !alertOpen || guard.blocked || alreadyQueuedOrActive || refreshBlocked;
 
   async function removeMember() {
+    assertWriteReady(
+      guard,
+      Boolean(activeReceipt?.classified.inFlight),
+      "A membership removal is already waiting on the UniFi controller.",
+      refreshBlocked,
+    );
     const listSnapshot = writes;
     try {
       const receipt = await postWrite.mutateAsync({
@@ -1101,6 +1282,11 @@ function LeftBehindGroupRow({
       {activeReceipt && (
         <UnifiWriteStatusNote write={activeReceipt.write} classified={activeReceipt.classified} />
       )}
+      <InventoryRefreshErrorNote
+        error={tracked.refreshError}
+        retrying={tracked.refreshing}
+        onRetry={tracked.retryRefresh}
+      />
     </li>
   );
 }
