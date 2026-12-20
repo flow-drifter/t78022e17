@@ -502,6 +502,7 @@ function DiagnosticsLogRows({
 function DiagnosticsPagerFooter({
   sourceRef,
   gatewayExists,
+  follow,
   rowCount,
   hasNextPage,
   isFetching,
@@ -511,6 +512,7 @@ function DiagnosticsPagerFooter({
 }: Readonly<{
   sourceRef: DiagSourceRef;
   gatewayExists: boolean;
+  follow: boolean;
   rowCount: number;
   hasNextPage: boolean;
   isFetching: boolean;
@@ -525,6 +527,7 @@ function DiagnosticsPagerFooter({
         <div className="log-gap" role="alert">
           <Note severity={nextPageError.severity} title={nextPageError.title}>
             <p>{nextPageError.body}</p>
+            {follow && <p>Live updates pause until this older page is retried.</p>}
             <DiagnosticsErrorActions
               sourceRef={sourceRef}
               gatewayExists={gatewayExists}
@@ -548,6 +551,7 @@ function DiagnosticsPagerFooter({
 function DiagnosticsLogTable({
   sourceRef,
   gatewayExists,
+  follow,
   rows,
   gaps,
   error,
@@ -561,6 +565,7 @@ function DiagnosticsLogTable({
 }: Readonly<{
   sourceRef: DiagSourceRef;
   gatewayExists: boolean;
+  follow: boolean;
   rows: DiagRow[];
   gaps: GapNotice[];
   error: unknown;
@@ -625,6 +630,7 @@ function DiagnosticsLogTable({
       <DiagnosticsPagerFooter
         sourceRef={sourceRef}
         gatewayExists={gatewayExists}
+        follow={follow}
         rowCount={rows.length}
         hasNextPage={hasNextPage}
         isFetching={isFetching}
@@ -819,6 +825,7 @@ function LiveDiagnosticsStream({
     <DiagnosticsLogTable
       sourceRef={sourceRef}
       gatewayExists={gatewayExists}
+      follow={follow}
       rows={rows}
       gaps={gaps}
       error={list.error}
@@ -885,6 +892,7 @@ function asDiagProcess(value: string | undefined): EdgeProcess {
 }
 
 interface ExportFeedbackState {
+  seq: number;
   scopeKey: string;
   phase: "preparing" | "done" | "error";
   received: number;
@@ -895,11 +903,13 @@ interface ExportFeedbackState {
 }
 
 function makeExportState(
+  seq: number,
   scopeKey: string,
   phase: ExportFeedbackState["phase"],
-  extra: Partial<Omit<ExportFeedbackState, "scopeKey" | "phase">> = {},
+  extra: Partial<Omit<ExportFeedbackState, "seq" | "scopeKey" | "phase">> = {},
 ): ExportFeedbackState {
   return {
+    seq,
     scopeKey,
     phase,
     received: extra.received ?? 0,
@@ -953,23 +963,30 @@ function useScopedDiagnosticsExport(scopeKey: string) {
       abortActive();
       const seq = seqRef.current;
       const ctrl = new AbortController();
+      ctrl.signal.addEventListener(
+        "abort",
+        () => {
+          setState((cur) => (cur?.phase === "preparing" && cur.seq === seq ? null : cur));
+        },
+        { once: true },
+      );
       ctrlRef.current = ctrl;
       ctrlScopeRef.current = targetScope;
       activeScopeRef.current = targetScope;
-      setState(makeExportState(targetScope, "preparing"));
+      setState(makeExportState(seq, targetScope, "preparing"));
       const isCurrent = () => seqRef.current === seq && activeScopeRef.current === targetScope;
       try {
         const result = await exportDiagnosticsLogs(sourceRef, from, filter, processName, {
           signal: ctrl.signal,
           onProgress: (received, total) => {
             if (!isCurrent()) return;
-            setState((cur) => (cur?.phase === "preparing" ? { ...cur, received, total } : cur));
+            setState((cur) => (cur?.phase === "preparing" && cur.seq === seq ? { ...cur, received, total } : cur));
           },
         });
         if (!isCurrent() || ctrl.signal.aborted) return;
         clearController();
         setState(
-          makeExportState(targetScope, "done", {
+          makeExportState(seq, targetScope, "done", {
             received: result.bytes,
             total: result.bytes,
             fileName: result.name,
@@ -979,7 +996,7 @@ function useScopedDiagnosticsExport(scopeKey: string) {
       } catch (e) {
         if (isDownloadCancelled(e, ctrl.signal) || !isCurrent()) return;
         clearController();
-        setState(makeExportState(targetScope, "error", { error: errorMessage(e) }));
+        setState(makeExportState(seq, targetScope, "error", { error: errorMessage(e) }));
       }
     },
     [abortActive, clearController],
@@ -1145,7 +1162,6 @@ function exportFromFor(windowKey: DiagWindow, follow: boolean, displayFrom: stri
 function useDebouncedDiagSearch(
   sourceValue: string,
   search: string,
-  filters: LiveFilters | undefined,
   onRouteChange: (patch: { search?: string; filters?: LiveFilters }, replace?: boolean) => void,
 ) {
   const resetKey = `${sourceValue}\0${search}`;
@@ -1161,7 +1177,7 @@ function useDebouncedDiagSearch(
 
   useEffect(() => {
     cancel();
-  }, [resetKey, filters, cancel]);
+  }, [resetKey, cancel]);
 
   useEffect(() => cancel, [cancel]);
 
@@ -1235,7 +1251,7 @@ export function LiveDiagnosticsPage({
   const [follow, setFollow] = useState(false);
   const [displayFrom, setDisplayFrom] = useState<string | undefined>(() => windowStartIso(Date.now(), windowKey));
   const [streamState, setStreamState] = useState<ScopedStreamState | null>(null);
-  const diagSearch = useDebouncedDiagSearch(sourceValue, search, filters, onRouteChange);
+  const diagSearch = useDebouncedDiagSearch(sourceValue, search, onRouteChange);
 
   const committedQuery = search.trim() || undefined;
   const filter = useMemo<DiagnosticsFilter>(
@@ -1264,7 +1280,13 @@ export function LiveDiagnosticsPage({
     const next: LiveFilters = { ...filters };
     if (value === defaultValue) Reflect.deleteProperty(next, key);
     else next[key] = value;
-    onRouteChange({ filters: Object.keys(next).length > 0 ? next : undefined });
+    const nextFilters = Object.keys(next).length > 0 ? next : undefined;
+    if (diagSearch.draftSearch !== search && !diagSearch.queryTooLong) {
+      diagSearch.cancel();
+      onRouteChange({ search: diagSearch.draftSearch, filters: nextFilters });
+      return;
+    }
+    onRouteChange({ filters: nextFilters });
   }
 
   function handleExport() {
@@ -1297,7 +1319,8 @@ export function LiveDiagnosticsPage({
           setStreamState(null);
           const nextRef = parseDiagSourceId(nextValue);
           const nextFilters = nextRef.kind === "core" ? withoutFilterKey(filters, "process") : filters;
-          go("diagnostics", nextValue, search, undefined, undefined, nextFilters);
+          const nextSearch = diagSearch.queryTooLong ? search : diagSearch.draftSearch;
+          go("diagnostics", nextValue, nextSearch, undefined, undefined, nextFilters);
         }}
         onProcessChange={(next) => setFilterKey("process", next, "edge")}
         onWindowChange={(win) => {

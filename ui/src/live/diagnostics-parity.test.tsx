@@ -1,3 +1,4 @@
+import { focusManager } from "@tanstack/react-query";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as http from "@/api/http";
@@ -255,12 +256,13 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
     expect(window.location.search).toBe("");
     expect(screen.queryByRole("combobox", { name: "Gateway process" })).not.toBeInTheDocument();
 
-    // Browser Back restores /diagnostics/edges/core?process=helper cleanly.
-    window.history.pushState(null, "", "/diagnostics/edges/core?process=helper");
+    // Browser Back pops the history entry pushed by the picker and restores /diagnostics/edges/core?process=helper.
     act(() => {
-      window.dispatchEvent(new PopStateEvent("popstate"));
+      window.history.back();
     });
     expect(await screen.findByText("gateway core (helper) line")).toBeInTheDocument();
+    expect(window.location.pathname).toBe("/diagnostics/edges/core");
+    expect(window.location.search).toBe("?process=helper");
     expect(screen.getByRole("combobox", { name: "Log source" })).toHaveTextContent("Core Gateway");
     view1.unmount();
 
@@ -401,17 +403,17 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
           }
           if (cursor === "p2") {
             return {
-              items: [
-                diagRow("r2", "2026-12-19T11:30:00Z", "page 2 in-window row"),
-                diagRow("r-stale", "2026-12-19T10:30:00Z", "page 2 out-of-window row"),
-              ],
+              items: [diagRow("r2", "2026-12-19T11:30:00Z", "page 2 in-window row")],
               next_cursor: "p3",
               gaps: ["dropped"],
             };
           }
           if (cursor === "p3") {
             return {
-              items: [diagRow("r1", "2026-12-19T11:15:00Z", "page 3 after pause")],
+              items: [
+                diagRow("r1", "2026-12-19T11:15:00Z", "page 3 after pause"),
+                diagRow("r-stale", "2026-12-19T10:30:00Z", "page 3 out-of-window row"),
+              ],
               next_cursor: null,
               gaps: [],
             };
@@ -439,21 +441,21 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
     renderLive("/diagnostics/edges/e-home?window=1h");
     expect(await screen.findByText("page 1 newest row")).toBeInTheDocument();
 
-    // Load page 2 (adds r2, r-stale, and "dropped" gap).
+    // Load page 2 (adds r2 and "dropped" gap, with cursor p3).
     fireEvent.click(screen.getByRole("button", { name: "Load more" }));
     expect(await screen.findByText("page 2 in-window row")).toBeInTheDocument();
     expect(screen.getByText("Dropped log entries")).toBeInTheDocument();
 
-    // Turn Follow ON -> merges newest r4 without duplicating r3 and prunes out-of-window r-stale.
+    // Turn Follow ON -> merges newest r4 without duplicating r3 and preserves next_cursor p3.
     fireEvent.click(screen.getByRole("switch", { name: "Follow" }));
     expect(await screen.findByText("live follow newest row")).toBeInTheDocument();
     expect(screen.getAllByText("page 1 newest row")).toHaveLength(1);
-    expect(screen.queryByText("page 2 out-of-window row")).not.toBeInTheDocument();
 
     // Scroll down and pause Follow -> zero refetch, loaded rows, gaps, and scrollTop preserved.
     const scroller = document.querySelector(".grid-scroll") as HTMLDivElement;
     scroller.scrollTop = 240;
     const countBeforePause = edgeRequests.length;
+    const pinnedFrom = edgeRequests.at(-1)?.from;
     fireEvent.click(screen.getByRole("switch", { name: "Follow" }));
     await act(async () => {
       vi.advanceTimersByTime(600);
@@ -462,6 +464,20 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
     expect(scroller.scrollTop).toBe(240);
     expect(screen.getByText("live follow newest row")).toBeInTheDocument();
     expect(screen.getByText("Dropped log entries")).toBeInTheDocument();
+
+    // Load more while paused continues from cursor p3 using the SAME pinned `from` bound.
+    vi.advanceTimersByTime(60_000);
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+    expect(await screen.findByText("page 3 after pause")).toBeInTheDocument();
+    expect(screen.getByText("page 3 out-of-window row")).toBeInTheDocument();
+    expect(edgeRequests.at(-1)?.cursor).toBe("p3");
+    expect(edgeRequests.at(-1)?.from).toBe(pinnedFrom);
+
+    // Resuming Follow prunes out-of-window rows (r-stale) while keeping in-window history.
+    fireEvent.click(screen.getByRole("switch", { name: "Follow" }));
+    await waitFor(() => expect(screen.queryByText("page 3 out-of-window row")).not.toBeInTheDocument());
+    expect(screen.getByText("page 3 after pause")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("switch", { name: "Follow" }));
 
     // Advance time 5 minutes, enter a new search -> fresh `from` recalculated and scrollTop resets to 0.
     const oldFrom = edgeRequests.at(-1)?.from;
@@ -497,7 +513,7 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
 
   it("debounces rapid search input, enforces the 256 Unicode character limit, clarifies module matching, and distinguishes 503 busy (#1177)", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
-    const queriesSent: Array<string | null> = [];
+    const queriesSent: Array<{ q: string | null; severity: string | null }> = [];
     let busy = false;
 
     setupDiagApi([
@@ -506,7 +522,7 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
         method: "GET",
         path: "/diagnostics/core",
         body: (c: Call) => {
-          queriesSent.push(c.query.get("q"));
+          queriesSent.push({ q: c.query.get("q"), severity: c.query.get("severity") });
           return { items: [diagRow("c1", "2026-12-19T12:00:00Z", "matched core")], next_cursor: null, gap: null };
         },
       },
@@ -515,7 +531,7 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
         path: "/diagnostics/edges/e-home",
         refuses: true,
         body: (c: Call) => {
-          queriesSent.push(c.query.get("q"));
+          queriesSent.push({ q: c.query.get("q"), severity: c.query.get("severity") });
           if (busy) {
             return reply(503, { error: { code: "busy", message: "diagnostics are being read from this edge already" } });
           }
@@ -538,21 +554,34 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
     await act(async () => {
       vi.advanceTimersByTime(350);
     });
-    await waitFor(() => expect(queriesSent).toEqual(["timeout"]));
+    await waitFor(() => expect(queriesSent).toEqual([{ q: "timeout", severity: null }]));
+
+    // Changing a filter within the 300ms debounce window commits the typed draft atomically (one request, no drift).
+    queriesSent.length = 0;
+    fireEvent.change(searchInput, { target: { value: "upstream" } });
+    await chooseOption("Minimum severity", "Warn and above");
+    await waitFor(() => expect(queriesSent).toEqual([{ q: "upstream", severity: "warn" }]));
+    await act(async () => {
+      vi.advanceTimersByTime(400);
+    });
+    expect(queriesSent).toEqual([{ q: "upstream", severity: "warn" }]);
+    expect(searchInput).toHaveValue("upstream");
+    await chooseOption("Minimum severity", "All severities");
 
     // Clearing search commits immediately without waiting for debounce (and refetches once stale).
+    queriesSent.length = 0;
     await act(async () => {
       vi.advanceTimersByTime(16_000);
     });
     fireEvent.change(searchInput, { target: { value: "" } });
     expect(window.location.search).toBe("");
-    await waitFor(() => expect(queriesSent).toEqual(["timeout", null]));
+    await waitFor(() => expect(queriesSent).toEqual([{ q: null, severity: null }]));
 
     // 256 Unicode emoji chars (512 UTF-16 code units, 256 Unicode scalar values) is allowed.
     const ok256 = "😀".repeat(256);
     fireEvent.change(searchInput, { target: { value: ok256 } });
     fireEvent.keyDown(searchInput, { key: "Enter" });
-    await waitFor(() => expect(queriesSent.at(-1)).toBe(ok256));
+    await waitFor(() => expect(queriesSent.at(-1)?.q).toBe(ok256));
     expect(screen.queryByText("Search query too long")).not.toBeInTheDocument();
 
     // 257 Unicode chars shows local validation error, sends no fetch, and disables Download.
@@ -588,75 +617,112 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
   });
 
   it("retries a failed diagnostics next page from the pagination footer without discarding loaded rows or gaps (#1178)", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    focusManager.setFocused(true);
     const cursorsRequested: Array<string | null> = [];
     let failPage2 = true;
+    let failPage3 = true;
 
-    setupDiagApi([
-      { method: "GET", path: "/diagnostics/sources", body: [coreSource(), edgeSource("e-home", "Home gateway")] },
-      {
-        method: "GET",
-        path: "/diagnostics/edges/e-home",
-        refuses: true,
-        body: (c: Call) => {
-          const cur = c.query.get("cursor");
-          cursorsRequested.push(cur);
-          if (cur === null) {
-            return {
-              items: [
-                diagRow("r3", "2026-12-19T12:03:00Z", "newest entry"),
-                diagRow("r2", "2026-12-19T12:02:00Z", "second entry"),
-              ],
-              next_cursor: "c2",
-              gaps: ["removed"],
-            };
-          }
-          if (cur === "c2") {
-            if (failPage2) {
-              return reply(500, { error: { code: "internal", message: "page 2 failed" } });
+    try {
+      setupDiagApi([
+        { method: "GET", path: "/diagnostics/sources", body: [coreSource(), edgeSource("e-home", "Home gateway")] },
+        {
+          method: "GET",
+          path: "/diagnostics/edges/e-home",
+          refuses: true,
+          body: (c: Call) => {
+            const cur = c.query.get("cursor");
+            cursorsRequested.push(cur);
+            if (cur === null) {
+              return {
+                items: [
+                  diagRow("r3", "2026-12-19T12:03:00Z", "newest entry"),
+                  diagRow("r2", "2026-12-19T12:02:00Z", "second entry"),
+                ],
+                next_cursor: "c2",
+                gaps: ["removed"],
+              };
             }
-            // Sparse empty page with a restart gap and cursor c3.
-            return { items: [], next_cursor: "c3", gaps: ["restarted"] };
-          }
-          return {
-            items: [diagRow("r1", "2026-12-19T12:01:00Z", "oldest entry")],
-            next_cursor: null,
-            gaps: [],
-          };
+            if (cur === "c2") {
+              if (failPage2) {
+                return reply(500, { error: { code: "internal", message: "page 2 failed" } });
+              }
+              // Sparse empty page with a restart gap and cursor c3.
+              return { items: [], next_cursor: "c3", gaps: ["restarted"] };
+            }
+            if (failPage3) {
+              return reply(500, { error: { code: "internal", message: "page 3 failed" } });
+            }
+            return {
+              items: [diagRow("r1", "2026-12-19T12:01:00Z", "oldest entry")],
+              next_cursor: null,
+              gaps: [],
+            };
+          },
         },
-      },
-    ]);
+      ]);
 
-    renderLive("/diagnostics/edges/e-home");
-    expect(await screen.findByText("newest entry")).toBeInTheDocument();
-    expect(screen.getByText("Retention expiry")).toBeInTheDocument();
+      const view = renderLive("/diagnostics/edges/e-home");
+      expect(await screen.findByText("newest entry")).toBeInTheDocument();
+      expect(screen.getByText("Retention expiry")).toBeInTheDocument();
 
-    // Fail page 2 -> page 1 rows and gaps remain visible, error is in the footer, NOT top banner.
-    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
-    const footer = document.querySelector("footer.live-pager") as HTMLElement;
-    expect(await within(footer).findByText("Could not load older diagnostics")).toBeInTheDocument();
-    expect(screen.getByText("newest entry")).toBeInTheDocument();
-    expect(screen.getByText("second entry")).toBeInTheDocument();
-    expect(screen.getByText("Retention expiry")).toBeInTheDocument();
-    expect(screen.queryByText("Could not load diagnostics")).not.toBeInTheDocument();
+      // Fail page 2 -> page 1 rows and gaps remain visible, error is in the footer, NOT top banner.
+      fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+      const footer = document.querySelector("footer.live-pager") as HTMLElement;
+      expect(await within(footer).findByText("Could not load older diagnostics")).toBeInTheDocument();
+      expect(screen.getByText("newest entry")).toBeInTheDocument();
+      expect(screen.getByText("second entry")).toBeInTheDocument();
+      expect(screen.getByText("Retention expiry")).toBeInTheDocument();
+      expect(screen.queryByText("Could not load diagnostics")).not.toBeInTheDocument();
 
-    // Window focus must not clobber the failed page-2 state.
-    act(() => {
-      window.dispatchEvent(new Event("focus"));
-    });
-    expect(within(footer).getByText("Could not load older diagnostics")).toBeInTheDocument();
+      // TanStack focus refresh (visibility/focusManager) and Follow polling must not clobber failed page 2.
+      cursorsRequested.length = 0;
+      void view.qc.invalidateQueries({ queryKey: ["diagnostics"], refetchType: "none" });
+      act(() => {
+        focusManager.setFocused(false);
+        focusManager.setFocused(true);
+      });
+      fireEvent.click(screen.getByRole("switch", { name: "Follow" }));
+      expect(within(footer).getByText(/Live updates pause until this older page is retried/i)).toBeInTheDocument();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(11_000);
+      });
+      expect(cursorsRequested).toEqual([]);
+      expect(within(footer).getByText("Could not load older diagnostics")).toBeInTheDocument();
 
-    // Retrying from the footer requests exact cursor "c2" (never re-reading page 1).
-    failPage2 = false;
-    cursorsRequested.length = 0;
-    fireEvent.click(within(footer).getByRole("button", { name: "Retry" }));
-    expect(await screen.findByText("Process restarted")).toBeInTheDocument();
-    expect(cursorsRequested).toEqual(["c2"]);
+      // Retrying from the footer requests exact cursor "c2" (never re-reading page 1).
+      failPage2 = false;
+      fireEvent.click(within(footer).getByRole("button", { name: "Retry" }));
+      expect(await screen.findByText("Process restarted")).toBeInTheDocument();
+      expect(cursorsRequested).toEqual(["c2"]);
 
-    // Load page 3 after the sparse page -> ordered [r3, r2, r1] with no duplicates.
-    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
-    expect(await screen.findByText("oldest entry")).toBeInTheDocument();
-    const rowTexts = Array.from(document.querySelectorAll(".log-lines tbody td:last-child")).map((el) => el.textContent);
-    expect(rowTexts).toEqual(["newest entry", "second entry", "oldest entry"]);
+      // Fail page 3 (with 2 pages loaded and Follow active) -> focus + Follow poll also preserve footer Retry.
+      fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+      expect(await within(footer).findByText("Could not load older diagnostics")).toBeInTheDocument();
+      cursorsRequested.length = 0;
+      void view.qc.invalidateQueries({ queryKey: ["diagnostics"], refetchType: "none" });
+      act(() => {
+        focusManager.setFocused(false);
+        focusManager.setFocused(true);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(11_000);
+      });
+      expect(cursorsRequested).toEqual([]);
+      expect(within(footer).getByText("Could not load older diagnostics")).toBeInTheDocument();
+
+      // Retry page 3 from the footer -> requests exact cursor "c3", ordered [r3, r2, r1] with no duplicates.
+      failPage3 = false;
+      fireEvent.click(within(footer).getByRole("button", { name: "Retry" }));
+      expect(await screen.findByText("oldest entry")).toBeInTheDocument();
+      expect(cursorsRequested).toEqual(["c3"]);
+      const rowTexts = Array.from(document.querySelectorAll(".log-lines tbody td:last-child")).map(
+        (el) => el.textContent,
+      );
+      expect(rowTexts).toEqual(["newest entry", "second entry", "oldest entry"]);
+    } finally {
+      focusManager.setFocused(undefined);
+    }
   });
 
   it("cancels obsolete diagnostic exports, restores download feedback and sharing guidance, and recovers from busy export errors (#1179)", async () => {
@@ -703,7 +769,19 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
     expect(screen.queryByText("Could not export logs")).not.toBeInTheDocument();
     expect(screen.queryByText("Preparing diagnostic export")).not.toBeInTheDocument();
 
-    // 3. Switching source mid-export aborts the in-flight download.
+    // 3. Changing a filter mid-export aborts it, and switching back does NOT resurrect a stuck "Preparing" state.
+    await chooseOption("Minimum severity", "Warn and above");
+    fireEvent.click(screen.getByRole("button", { name: "Download logs" }));
+    await screen.findByText("Preparing diagnostic export");
+    const filterAbortSignal = signals.at(-1)!;
+    await chooseOption("Minimum severity", "Error only");
+    await waitFor(() => expect(filterAbortSignal.aborted).toBe(true));
+    expect(screen.queryByText("Preparing diagnostic export")).not.toBeInTheDocument();
+    await chooseOption("Minimum severity", "Warn and above");
+    expect(screen.queryByText("Preparing diagnostic export")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Download logs" })).toBeEnabled();
+
+    // 4. Switching source mid-export aborts the in-flight download.
     fireEvent.click(screen.getByRole("button", { name: "Download logs" }));
     await screen.findByText("Preparing diagnostic export");
     const switchedSignal = signals.at(-1)!;
@@ -711,7 +789,7 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
     await waitFor(() => expect(switchedSignal.aborted).toBe(true));
     expect(screen.queryByText("Could not export logs")).not.toBeInTheDocument();
 
-    // 4. Busy gateway export shows actionable error with Retry download, and retry succeeds.
+    // 5. Busy gateway export shows actionable error with Retry download, and retry succeeds.
     mode = "busy";
     fireEvent.click(screen.getByRole("button", { name: "Download logs" }));
     expect(await screen.findByText("Could not export logs")).toBeInTheDocument();
@@ -719,14 +797,14 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Retry download" }));
     expect(await screen.findByText("Export downloaded")).toBeInTheDocument();
 
-    // 5. Unmounting mid-export aborts the in-flight request.
+    // 6. Unmounting mid-export aborts the in-flight request.
     mode = "hang";
     fireEvent.click(screen.getByRole("button", { name: "Download logs" }));
     await screen.findByText("Preparing diagnostic export");
     const unmountSignal = signals.at(-1)!;
     view.unmount();
     expect(unmountSignal.aborted).toBe(true);
-    expect(downloadSpy.mock.calls.length).toBeGreaterThanOrEqual(5);
+    expect(downloadSpy.mock.calls.length).toBeGreaterThanOrEqual(6);
   });
 
   it("shows normal journal logging calmly without a warning, warns on real fallback/loss/unknown reasons, preserves multiline logs, and clarifies >= severity (#1181)", async () => {

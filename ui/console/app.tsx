@@ -36,6 +36,7 @@ import { Overview } from "./overview";
 import { pages, lowerLabel, session, recent, preset, type TimeSpan, type Data, type Page, type List, type Go, type SelectTab } from "./model";
 import {
   DIAG_EDGE_PREFIX,
+  decodeSegment,
   diagEdgeRouteId,
   hasTable,
   link,
@@ -98,7 +99,7 @@ function readRoute(): Route {
   const create = !!newKind(page) && (first === "new" || third === "duplicate");
   const standalone = page === "admin" || page === "ca";
   const field = routeField(page, standalone, second, third, fourth);
-  const diagEdgeId = page === "diagnostics" && second === "edges" && third ? decodeURIComponent(third) : undefined;
+  const diagEdgeId = page === "diagnostics" && second === "edges" && third ? decodeSegment(third) : undefined;
   let routeId: string | undefined;
   if (!create && !standalone) {
     routeId = diagEdgeId ? diagEdgeRouteId(diagEdgeId) : second;

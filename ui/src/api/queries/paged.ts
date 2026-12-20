@@ -319,7 +319,9 @@ export function usePagedList<P extends ListPage>({
       readAt = Date.now();
       // A failed read of every page is made again: the newest rows alone would clear its error with older ones still unread.
       const failedWhole = query.state.status === "error" && !query.state.fetchMeta?.fetchMore;
-      if (!hasOlderRows(query, prunes) && hasFailedNextPage(query)) return false;
+      // Keep a failed Load more visible for Retry on 1-page and multi-page lists alike;
+      // drop the background refresh instead of overwriting the error or rescheduling in a loop.
+      if (hasFailedNextPage(query)) return true;
       if (!query.state.data || failedWhole || !hasOlderRows(query, prunes)) {
         void qc.refetchQueries({ queryKey: query.queryKey, exact: true });
         return true;

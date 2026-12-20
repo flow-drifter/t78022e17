@@ -319,7 +319,7 @@ const gapReasons = {
 
 export function Diagnostics({ ctx, source = "core", search }: Readonly<{ ctx: Context; source?: string; search: string }>) {
   const { demo, data, go } = ctx;
-  const sourceRef = parseDiagSourceId(source);
+  const sourceRef = useMemo(() => parseDiagSourceId(source), [source]);
   const sourceValue = diagSourceRouteId(sourceRef);
   const edge = sourceRef.kind === "edge" ? data.edges.find((e) => e.id === sourceRef.id) : undefined;
   const [range, setRange] = useState<DiagWindow>("24h");

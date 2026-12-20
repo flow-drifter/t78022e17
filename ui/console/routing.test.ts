@@ -9,6 +9,7 @@ import {
   CREATE_ID,
   LIVE_CREATE_PAGES,
   TIME_SCOPED_PAGES,
+  decodeSegment,
   diagEdgeRouteId,
   livePathOf,
   parseDiagSourceId,
@@ -187,6 +188,8 @@ describe("console routes, links, and icon registry", () => {
       kind: "edge",
       id: "e-home",
     });
+    expect(decodeSegment("%E0")).toBe("%E0");
+    expect(readLiveRoute({ pathname: "/diagnostics/edges/%E0", search: "" }).id).toBe(diagEdgeRouteId("%E0"));
 
     for (const badCreate of ["/new/profiles/extra", "/new/profiles//extra", "/new/alerts", "/new"]) {
       const parsed = readLiveRoute({ pathname: badCreate, search: "" });

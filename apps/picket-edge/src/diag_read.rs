@@ -342,7 +342,10 @@ fn open(dir: &Path, id: FileId) -> OpenFile {
         let Ok(m) = f.metadata() else {
             return OpenFile::Unreadable;
         };
-        if m.is_file() && m.uid() == rustix::process::geteuid().as_raw() && FileId::of(&m) == id {
+        if !m.is_file() || m.uid() != rustix::process::geteuid().as_raw() {
+            return OpenFile::Unreadable;
+        }
+        if FileId::of(&m) == id {
             return OpenFile::Opened(f, entry.number, m.len());
         }
     }
@@ -1617,6 +1620,7 @@ mod tests {
             let mut seen = Vec::new();
             let mut unreadable_pages = 0usize;
             let mut cursor = None;
+            let mut finished = false;
             for _ in 0..20 {
                 let p = page_from(&b, Some(dir), &q(Source::Edge, 1, cursor.as_deref()), SCAN_BYTES).unwrap();
                 assert!(
@@ -1630,10 +1634,13 @@ mod tests {
                 seen.extend(p.items.into_iter().map(|l| l.text));
                 match p.next_cursor {
                     Some(c) => cursor = Some(c),
-                    None => break,
+                    None => {
+                        finished = true;
+                        break;
+                    }
                 }
             }
-            assert!(cursor.is_none() || seen.len() == 6, "paging must terminate");
+            assert!(finished, "paging must terminate cleanly with next_cursor == None");
             assert_eq!(
                 seen,
                 ["mem-newest", "rot4-b", "rot4-a", "rot1-b", "rot1-a", "mem-oldest"]

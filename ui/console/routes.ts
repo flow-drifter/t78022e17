@@ -278,7 +278,7 @@ function readLiveFilters(params: URLSearchParams, skipRangeKeys: boolean): LiveF
   return Object.keys(filters).length > 0 ? filters : undefined;
 }
 
-function decodeSegment(segment: string | undefined): string | undefined {
+export function decodeSegment(segment: string | undefined): string | undefined {
   if (!segment) return undefined;
   try {
     return decodeURIComponent(segment);

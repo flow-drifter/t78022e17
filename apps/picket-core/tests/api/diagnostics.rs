@@ -546,12 +546,12 @@ async fn an_edges_export_pages_through_it_oldest_first_one_at_a_time() {
             &format!("/diagnostics/edges/{}/export", a.id),
         );
         tokio::spawn(async move {
-            let _ = ui.send().await;
+            drop(ui.send().await);
         })
     };
     let stalled_req = recv_type(&mut ws, "diag_request").await.unwrap();
     stalled.abort();
-    let _ = stalled.await;
+    assert!(stalled.await.unwrap_err().is_cancelled());
     // Retry until the server observes the dropped TCP stream and releases both the export slot
     // and the pending diagnostic request slot.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
