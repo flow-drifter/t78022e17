@@ -3873,6 +3873,77 @@ async function verifyQueriesOutOfOrderGrants(
   const settledGrant = grantsAfterRev.items.find((g) => g.id === replacementId);
   assert.equal(settledGrant?.state, "made");
   assert.equal(settledGrant?.allow_state, "revoked");
+
+  // 3. Core refuses a pending grant on a policy change after the gateway made it from an earlier
+  //    object (#1433): once the gateway's `created` arrives, the Query Inspector, `/allow-grants`
+  //    and `/temp-allows` agree the allow is active and the refusal alert is withdrawn; the
+  //    gateway's own config re-check then ends it.
+  await inspector.getByRole("button", { name: "Allow temporarily" }).click();
+  const flightDialog = page.getByRole("dialog");
+  await flightDialog.getByRole("button", { name: "Allow temporarily" }).click();
+  await flightDialog.waitFor({ state: "hidden" });
+  await inspector.getByText("Pending", { exact: true }).waitFor();
+  const flightGrant = (await apiJson(page, "GET", grantsUrl)).items.find((g) => g.state === "requested");
+  assert.ok(flightGrant, "expected the in-flight grant to be pending");
+
+  const profileUrl = `${adminUrl}/api/ui/v1/profiles/e2e-q-prof`;
+  const profile = await apiJson(page, "GET", profileUrl);
+  await apiJson(page, "PUT", profileUrl, {
+    ...profile,
+    temporary_allows: { ...profile.temporary_allows, self_service: false },
+  });
+  await inspector.getByText("Refused", { exact: true }).waitFor();
+  const refused = (await apiJson(page, "GET", grantsUrl)).items.find((g) => g.id === flightGrant.id);
+  assert.equal(refused?.state, "refused");
+  assert.equal(refused?.refusal, "bypass_off");
+  assert.equal(typeof refused?.alert_id, "number");
+  await inspector.getByText(`Refused temporary allow alert #${refused.alert_id}`).waitFor();
+  const refusalAlertsUrl = `${adminUrl}/api/ui/v1/alerts?kind=temporary_allow_refused`;
+  const refusalKey = `temporary_allow_refused:e-queries-e2e:${flightGrant.id}`;
+  assert.ok((await apiJson(page, "GET", refusalAlertsUrl)).items.some((a) => a.dedupe_key === refusalKey));
+
+  const flightMs = Math.max(Date.now(), revokedMs + 1000);
+  const flightExpiresIso = formatMicrosIso(flightMs + 600_000);
+  const flightRecord = (seq, ms, action, via) => ({
+    t: "allow",
+    ts: formatMicrosIso(ms),
+    boot,
+    seq,
+    action,
+    allow_id: flightGrant.id,
+    source_addr: "192.0.2.15",
+    device: "aa:bb:cc:dd:ee:11",
+    kind: "dns",
+    target: "page-001.blocked.example",
+    profile: "e2e-q-prof",
+    expires_at: flightExpiresIso,
+    via,
+  });
+  await postEdgeLogsBatch(edgeUrl, cert, key, [flightRecord(954, flightMs, "created", "core")]);
+  await inspector.getByText("Confirmed and active on the gateway.").waitFor();
+  const made = (await apiJson(page, "GET", grantsUrl)).items.find((g) => g.id === flightGrant.id);
+  assert.equal(made?.state, "made");
+  assert.equal(made?.allow_state, "active");
+  assert.equal(made?.refusal ?? null, null);
+  assert.equal(made?.alert_id ?? null, null);
+  const activeFlight = (await apiJson(page, "GET", activeUrl)).items.find((a) => a.allow_id === flightGrant.id);
+  assert.equal(activeFlight?.state, "active");
+  assert.equal(
+    (await apiJson(page, "GET", refusalAlertsUrl)).items.some((a) => a.dedupe_key === refusalKey),
+    false,
+  );
+  assert.equal(await inspector.getByText(`Refused temporary allow alert #${refused.alert_id}`).count(), 0);
+
+  await postEdgeLogsBatch(edgeUrl, cert, key, [flightRecord(955, flightMs + 1000, "revoked", "config")]);
+  await inspector.getByText("Gateway acknowledged the allow; it has since ended.").waitFor();
+  const ended = (await apiJson(page, "GET", grantsUrl)).items.find((g) => g.id === flightGrant.id);
+  assert.equal(ended?.state, "made");
+  assert.equal(ended?.allow_state, "ended");
+  assert.equal(
+    (await apiJson(page, "GET", activeUrl)).items.some((a) => a.allow_id === flightGrant.id),
+    false,
+  );
+  await apiJson(page, "PUT", profileUrl, profile);
 }
 
 async function verifyQueriesRuleActions(page, { adminUrl, edgeUrl, cert, key, boot, firstBlockRecId }) {

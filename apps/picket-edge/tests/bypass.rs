@@ -761,6 +761,64 @@ async fn core_grants_are_made_once_and_refusals_are_reported() {
     e.r.shutdown().await;
 }
 
+/// A grant made from one object and then dropped by a later one whose profile no longer permits
+/// temporary allows (core refused the grant meanwhile, #1433): the edge does not make it again,
+/// stops reporting it in `applied.grants`, and its re-check after activating that object ends the
+/// allow `via: config`, so the block applies again. Core relies on this when it reconciles the
+/// refused grant to `made` from the gateway's report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_core_grant_dropped_by_a_policy_change_is_revoked_by_the_config_recheck() {
+    let e = env(json!({"self_service": true, "max_duration": "1h"}), None, None).await;
+    let edge = Arc::clone(&e.r.edge);
+    let self_mac =
+        picket_edge::neighbours::format_mac(&picket_edge::testkit::mac("127.0.0.1".parse().unwrap()));
+    let mut cfg = config(
+        &e.up,
+        &e.head,
+        json!({"self_service": true, "max_duration": "1h"}),
+        None,
+    );
+    cfg["granted_allows"] = json!([{"id": "g-000000001433", "source_addr": "127.0.0.1",
+        "target": "blocked.example", "subdomains": false, "block_id": "k3j9q2", "profile": "default",
+        "block_time": now() - 30, "expires_at": now() + 600, "device": self_mac}]);
+    let id = e.core.set_config(&cfg);
+    e.core.changed(&id);
+    assert!(
+        wait_until(T, || edge.state.get().applied.grants.get("g-000000001433")
+            == Some(&"made".to_owned()))
+        .await
+    );
+    assert_eq!(edge.allows.list().len(), 1);
+    let m = udp_q(e.dns(), &Q::new("blocked.example", 1)).await;
+    assert_eq!(m.answers[0].3, vec![93, 184, 216, 34], "the allow is in force");
+
+    // The next object: core refused the grant (no longer listed) and the profile turned
+    // temporary allows off.
+    let mut off = config(&e.up, &e.head, json!({"self_service": false}), None);
+    off["granted_allows"] = json!([]);
+    let id = e.core.set_config(&off);
+    e.core.changed(&id);
+    assert!(
+        wait_until(T, || e.allow_records().iter().any(|r| r["action"] == "revoked"
+            && r["via"] == "config"
+            && r["allow_id"] == "g-000000001433"))
+        .await,
+        "{:#?}",
+        e.allow_records()
+    );
+    assert!(edge.allows.list().is_empty());
+    assert!(wait_until(T, || edge.state.get().applied.grants.is_empty()).await);
+    let blocked = udp_q(e.dns(), &Q::new("blocked.example", 1)).await;
+    assert_eq!(blocked.answers[0].3, vec![0, 0, 0, 0], "blocked again");
+    let created = e
+        .allow_records()
+        .iter()
+        .filter(|r| r["action"] == "created" && r["allow_id"] == "g-000000001433")
+        .count();
+    assert_eq!(created, 1, "made once");
+    e.r.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ip_allows_go_through_the_firewall_and_the_ptr_probe_sees_them() {
     let h = helperkit::start();

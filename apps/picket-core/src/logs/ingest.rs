@@ -1705,8 +1705,15 @@ fn store_one(
                             return Ok(Stored::Old);
                         }
                         if terminal.revoked {
-                            if crate::edges::grants::logged_activation(tx, edge, &a.allow_id, &now)?
-                                .state_changed
+                            if crate::edges::grants::logged_activation(
+                                tx,
+                                &ctx.alerts,
+                                edge,
+                                &a.allow_id,
+                                &now,
+                                &mut fx.alerts,
+                            )?
+                            .state_changed
                             {
                                 fx.allows += 1;
                                 return Ok(Stored::New);
@@ -1733,9 +1740,18 @@ fn store_one(
                         params![edge, a.allow_id, a.source_addr, a.device, kind, a.target, ts, expires, a.profile],
                     )?;
                     // Any activation record (`created` or `changed`) proves the edge made the
-                    // grant, so a `requested` grant leaves the manifest and a pre-delivery cancel
-                    // reconciles to `made` while keeping its pending revocation intact.
-                    if crate::edges::grants::logged_activation(tx, edge, &a.allow_id, &now)?.manifest_changed
+                    // grant, so a `requested` grant leaves the manifest, a pre-delivery cancel
+                    // reconciles to `made` while keeping its pending revocation intact, and a
+                    // grant core refused meanwhile is `made` with its refusal withdrawn.
+                    if crate::edges::grants::logged_activation(
+                        tx,
+                        &ctx.alerts,
+                        edge,
+                        &a.allow_id,
+                        &now,
+                        &mut fx.alerts,
+                    )?
+                    .manifest_changed
                     {
                         fx.revoke_list_changed = true;
                     }
@@ -1770,7 +1786,16 @@ fn store_one(
                         prune_ended_allows_in(tx, edge)?;
                     }
                     let end_action = enum_str(&a.action);
-                    if crate::edges::grants::logged_end(tx, edge, &a.allow_id, &end_action, &ts, &now)? {
+                    if crate::edges::grants::logged_end(
+                        tx,
+                        &ctx.alerts,
+                        edge,
+                        &a.allow_id,
+                        &end_action,
+                        &ts,
+                        &now,
+                        &mut fx.alerts,
+                    )? {
                         fx.revoke_list_changed = true;
                     }
                     // The edge's log shows the allow ended: it leaves the revoke list.
