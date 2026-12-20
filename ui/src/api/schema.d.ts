@@ -572,7 +572,7 @@ export type AllowGrant = {
     allow_state?: GrantAllowState | null;
     block_id?: string | null;
     /**
-     * The device the record named (client name or MAC).
+     * The device's verified MAC address from the blocked query.
      */
     device?: string | null;
     /**

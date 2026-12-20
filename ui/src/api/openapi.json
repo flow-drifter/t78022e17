@@ -1042,7 +1042,7 @@
             ]
           },
           "device": {
-            "description": "The device the record named (client name or MAC).",
+            "description": "The device's verified MAC address from the blocked query.",
             "type": [
               "string",
               "null"

@@ -1,14 +1,17 @@
-//! Temporary allows made from core (UI need A-26; edge.md §12; api.md §4 `granted_allows`).
+//! Temporary allows requested from core (`granted_allows`).
 //!
 //! - **Asked for** (`POST edges/{id}/allows`): lifts the block a query record logged (`record`)
-//!   for `duration_s`, on the record's edge, for the device the record's source address belongs
-//!   to. Core refuses what the edge would refuse or revoke at its next re-check: a record that
-//!   is not a block with a `block_id` (409 `not_a_block`), a profile that is gone (409
-//!   `profile_gone`) or doesn't permit temporary allows (403 `forbidden`: its `temporary_allows.self_service`
-//!   is `false`), a duration over the profile's `temporary_allows.max_duration` (409 `too_long`); a
-//!   duration under [`MIN_DURATION_S`] or another edge's record is 422. One record has one live
-//!   grant: asking again while one waits or is in force answers that one (`created: false`). At
-//!   most [`MAX_WAITING`] grants wait per edge (409 `too_many_grants`).
+//!   for `duration_s`, on the record's edge, for the verified device MAC that made the query. Core
+//!   refuses what the edge would refuse or revoke at its next re-check: a record that is not a
+//!   block with a `block_id` (409 `not_a_block`), a profile that is gone (409 `profile_gone`), a
+//!   gateway with no configured UniFi controller or no active unexpired UniFi assignment (503), a
+//!   query with no verified device MAC, an unauthorised device, or a governing profile that
+//!   doesn't permit temporary allows (403 `forbidden`: `temporary_allows.self_service` is `false`
+//!   or `max_duration` is below [`MIN_DURATION_S`]), or a duration over the governing
+//!   `temporary_allows.max_duration` (409 `too_long`); a duration under [`MIN_DURATION_S`] or
+//!   another edge's record is 422. One record has one live grant: asking again while one waits or
+//!   is in force answers that one (`created: false`). At most [`MAX_WAITING`] grants wait per edge
+//!   (409 `too_many_grants`).
 //! - **Listed** in the edge's `granted_allows` while `requested`, unexpired and not revoked. It
 //!   leaves the list once the edge reports it (`applied.grants`: made, or the code it refused it
 //!   with; or the allow record under the grant's id), expires, or is revoked (the revoke list
@@ -115,7 +118,7 @@ pub struct AllowGrant {
     pub record: String,
     /// The blocked query's source address.
     pub source_addr: String,
-    /// The device the record named (client name or MAC).
+    /// The device's verified MAC address from the blocked query.
     pub device: Option<String>,
     /// The controller's ID of `device` now; null when none lists it. Filled by the API.
     pub device_id: Option<String>,
@@ -771,8 +774,9 @@ pub fn eligibility_for_record(
 }
 
 /// Authorises a new temporary-allow grant against `model` and `inputs` inside the committing
-/// transaction. Fails closed on UniFi-backed edges when device identity (MAC), active assignment,
-/// profile authorisation, or any governing profile's `temporary_allows` policy is missing.
+/// transaction. Fails closed when the gateway has no configured controller or active unexpired
+/// UniFi assignment, or when device identity (verified MAC), profile authorisation, or any
+/// governing profile's `temporary_allows` policy is missing.
 fn authorize_grant_create(
     model: &crate::config::model::Model,
     inputs: &crate::unifi::Inputs,

@@ -1727,7 +1727,7 @@ fn store_one(
                             kind = coalesce(temp_allows.kind, excluded.kind),
                             target = coalesce(temp_allows.target, excluded.target),
                             profile = coalesce(temp_allows.profile, excluded.profile),
-                            expires_at = coalesce(temp_allows.expires_at, excluded.expires_at),
+                            expires_at = coalesce(excluded.expires_at, temp_allows.expires_at),
                             ended_at = coalesce(temp_allows.ended_at, excluded.ended_at),
                             updated_at = excluded.updated_at",
                         params![edge, a.allow_id, a.source_addr, a.device, kind, a.target, expires, ts, a.profile],
