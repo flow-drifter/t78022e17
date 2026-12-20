@@ -87,6 +87,9 @@ export const LIVE_FILTER_KEYS = [
   "bundle",
   "would_block",
   "lookup_provider",
+  "show",
+  "category",
+  "purpose",
 ] as const;
 export type LiveFilterKey = (typeof LIVE_FILTER_KEYS)[number];
 export type LiveFilters = Partial<Record<LiveFilterKey, string>>;

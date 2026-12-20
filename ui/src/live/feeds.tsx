@@ -75,7 +75,7 @@ import {
   type FactRow,
   type PanelItem,
 } from "../../console/primitives";
-import { fmt, type Go, type LinkProps, type SelectTab } from "../../console/routes";
+import { fmt, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import { feedFormatLabel } from "./download-url";
 import {
@@ -578,12 +578,60 @@ function ImportFeedPanel({
   );
 }
 
+type FeedShowFilter = "all" | "provider" | "manual" | "unused" | "attention" | "held";
+type FeedCategoryFilter = "" | Category;
+
+function asFeedShowFilter(value: string | undefined): FeedShowFilter {
+  if (
+    value === "provider" ||
+    value === "manual" ||
+    value === "unused" ||
+    value === "attention" ||
+    value === "held"
+  ) {
+    return value;
+  }
+  return "all";
+}
+
+function asFeedCategoryFilter(value: string | undefined): FeedCategoryFilter {
+  if (value === "security" || value === "privacy" || value === "mixed") return value;
+  return "";
+}
+
+function feedNeedsAttention(feed: FeedDef, status: FeedStatus | undefined): boolean {
+  const st = feedState(feed, status);
+  return st === "failing" || st === "rejected" || st === "held" || st === "retry";
+}
+
+function feedEmptyListMessage(params: {
+  showFilter: FeedShowFilter;
+  statusesPending: boolean;
+  statusesError: unknown;
+  statusesLoaded: boolean;
+  bundlesPending: boolean;
+  bundlesError: unknown;
+  bundlesLoaded: boolean;
+}): string {
+  if ((params.showFilter === "held" || params.showFilter === "attention") && !params.statusesLoaded) {
+    if (params.statusesPending) return "Loading feed statuses…";
+    if (params.statusesError) return "Feed statuses could not be loaded. Retry above to filter by status.";
+  }
+  if (params.showFilter === "unused" && !params.bundlesLoaded) {
+    if (params.bundlesPending) return "Loading bundle membership…";
+    if (params.bundlesError) return "Bundle membership could not be loaded. Retry above to filter unused feeds.";
+  }
+  return "No feeds found.";
+}
+
 export function LiveFeedsPage({
   selectedId,
   rowLink,
   selectRow,
   search,
   onSearchChange,
+  filters,
+  onRouteChange,
   go,
 }: Readonly<{
   selectedId?: string;
@@ -591,34 +639,83 @@ export function LiveFeedsPage({
   selectRow: (id: string) => void;
   search: string;
   onSearchChange: (next: string) => void;
+  filters?: LiveFilters;
+  onRouteChange?: (patch: { search?: string; filters?: LiveFilters }) => void;
   go: Go;
 }>) {
   const feedsQuery = useEntities("feeds");
+  const bundlesQuery = useEntities("bundles");
   const statusesQuery = useFeedStatuses();
   const { notify } = useLiveSession();
-  const [filter, setFilter] = useState<"all" | "provider" | "manual" | "held">("all");
   const [presetOutcome, setPresetOutcome] = useState<PresetInstallOutcome | null>(null);
+  const [localShow, setLocalShow] = useState<FeedShowFilter>("all");
+  const [localCategory, setLocalCategory] = useState<FeedCategoryFilter>("");
+
+  const showFilter = onRouteChange ? asFeedShowFilter(filters?.show) : localShow;
+  const categoryFilter = onRouteChange ? asFeedCategoryFilter(filters?.category) : localCategory;
+
+  function updateFeedFilter(key: "show" | "category", value: string) {
+    if (!onRouteChange) {
+      if (key === "show") setLocalShow(asFeedShowFilter(value));
+      else setLocalCategory(asFeedCategoryFilter(value));
+      return;
+    }
+    const nextFilters: LiveFilters = { ...filters };
+    const cleared = (key === "show" && value === "all") || !value;
+    if (cleared) Reflect.deleteProperty(nextFilters, key);
+    else nextFilters[key] = value;
+    onRouteChange({ filters: Object.keys(nextFilters).length > 0 ? nextFilters : undefined });
+  }
 
   const feeds = feedsQuery.data ?? [];
+  const statusesLoaded = statusesQuery.data !== undefined;
+  const bundlesLoaded = bundlesQuery.data !== undefined;
   const statuses = useMemo(
     () => new Map((statusesQuery.data ?? []).map((s) => [s.feed, s])),
     [statusesQuery.data],
   );
+  const usedFeedIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const b of bundlesQuery.data ?? []) {
+      for (const m of b.feeds ?? []) ids.add(m.feed);
+    }
+    return ids;
+  }, [bundlesQuery.data]);
+
+  const statusBlocked = (showFilter === "held" || showFilter === "attention") && !statusesLoaded;
+  const bundlesBlocked = showFilter === "unused" && !bundlesLoaded;
 
   const needle = search.trim().toLowerCase();
-  const visible = feeds.filter((f) => {
-    const st = f.id ? statuses.get(f.id) : undefined;
-    if (filter === "provider" && !f.provider) return false;
-    if (filter === "manual" && f.provider) return false;
-    if (filter === "held" && st?.pending_update?.status !== "held" && st?.pending_update?.status !== "rejected") {
-      return false;
-    }
-    if (!needle) return true;
-    return (
-      (f.name ?? "").toLowerCase().includes(needle) ||
-      (f.id ?? "").toLowerCase().includes(needle) ||
-      (f.provider ?? "").toLowerCase().includes(needle)
-    );
+  const visible =
+    statusBlocked || bundlesBlocked
+      ? []
+      : feeds.filter((f) => {
+          const id = f.id ?? "";
+          const st = id ? statuses.get(id) : undefined;
+          if (showFilter === "provider" && !f.provider) return false;
+          if (showFilter === "manual" && f.provider) return false;
+          if (showFilter === "unused" && usedFeedIds.has(id)) return false;
+          if (showFilter === "attention" && !feedNeedsAttention(f, st)) return false;
+          if (showFilter === "held" && st?.pending_update?.status !== "held" && st?.pending_update?.status !== "rejected") {
+            return false;
+          }
+          if (categoryFilter && (f.category ?? "mixed") !== categoryFilter) return false;
+          if (!needle) return true;
+          return (
+            (f.name ?? "").toLowerCase().includes(needle) ||
+            id.toLowerCase().includes(needle) ||
+            (f.provider ?? "").toLowerCase().includes(needle)
+          );
+        });
+
+  const emptyMessage = feedEmptyListMessage({
+    showFilter,
+    statusesPending: statusesQuery.isPending,
+    statusesError: statusesQuery.error,
+    statusesLoaded,
+    bundlesPending: bundlesQuery.isPending,
+    bundlesError: bundlesQuery.error,
+    bundlesLoaded,
   });
 
   return (
@@ -635,19 +732,66 @@ export function LiveFeedsPage({
           </Note>
         </div>
       )}
+      {statusesQuery.error && (
+        <div className="log-gap" role="alert">
+          <Note
+            severity="warning"
+            title={
+              statusesLoaded
+                ? "Could not refresh feed statuses — showing last loaded values"
+                : "Could not load feed statuses"
+            }
+            action={
+              <button type="button" className="text-link" onClick={() => void statusesQuery.refetch()}>
+                Retry
+              </button>
+            }
+          >
+            <p>{errorMessage(statusesQuery.error)}</p>
+          </Note>
+        </div>
+      )}
+      {bundlesQuery.error && showFilter === "unused" && (
+        <div className="log-gap" role="alert">
+          <Note
+            severity="warning"
+            title={
+              bundlesLoaded
+                ? "Could not refresh bundle membership — showing last loaded values"
+                : "Could not load bundle membership"
+            }
+            action={
+              <button type="button" className="text-link" onClick={() => void bundlesQuery.refetch()}>
+                Retry
+              </button>
+            }
+          >
+            <p>{errorMessage(bundlesQuery.error)}</p>
+          </Note>
+        </div>
+      )}
       <div className="record-tools">
         <ListSearch label="Search feeds" value={search} onChange={(e) => onSearchChange(e.target.value)} />
         <Choice
           small
           label="Filter feeds"
-          value={filter}
-          onChange={(v) => setFilter(v as "all" | "provider" | "manual" | "held")}
+          value={showFilter}
+          onChange={(v) => updateFeedFilter("show", v)}
           options={[
             { value: "all", label: "All" },
             { value: "provider", label: "Provider" },
             { value: "manual", label: "Manual" },
+            { value: "unused", label: "Unused" },
+            { value: "attention", label: "Needs attention" },
             { value: "held", label: "Held / rejected" },
           ]}
+        />
+        <Choice
+          small
+          label="Filter by category"
+          value={categoryFilter}
+          onChange={(v) => updateFeedFilter("category", v)}
+          options={[{ value: "", label: "All categories" }, ...CATEGORY_OPTIONS]}
         />
         <InstallPresetPanel
           onInstalled={(outcome) => {
@@ -682,7 +826,7 @@ export function LiveFeedsPage({
               const id = f.id ?? "";
               const st = statuses.get(id);
               const state = feedState(f, st);
-              const total = sum(st?.totals);
+              const total = st ? sum(st.totals) : null;
               const sigs = st?.original_signatures ?? 0;
               const updated = st?.last_change;
               return (
@@ -705,8 +849,14 @@ export function LiveFeedsPage({
                   <td className="col-secondary">{f.provider ? escapeControl(f.provider) : "Manual"}</td>
                   <td className="col-secondary">{CATEGORY[f.category ?? "mixed"]?.label ?? escapeControl(f.category ?? "mixed")}</td>
                   <td className="col-secondary">
-                    {fmt(total)}
-                    {sigs > 0 && <small className="muted"> (+{fmt(sigs)} IDS)</small>}
+                    {total !== null ? (
+                      <>
+                        {fmt(total)}
+                        {sigs > 0 && <small className="muted"> (+{fmt(sigs)} IDS)</small>}
+                      </>
+                    ) : (
+                      "—"
+                    )}
                   </td>
                   <td>{updated ? relativeTime(updated, undefined, { inline: true }) : "—"}</td>
                 </tr>
@@ -716,7 +866,7 @@ export function LiveFeedsPage({
         </table>
         {feedsQuery.isPending && <p className="log-empty">Loading feeds…</p>}
         {!feedsQuery.isPending && !feedsQuery.error && visible.length === 0 && (
-          <p className="log-empty">No feeds found.</p>
+          <p className="log-empty">{emptyMessage}</p>
         )}
       </div>
       <footer className="live-pager">
@@ -983,13 +1133,23 @@ function FeedPendingActions({
 function FeedOverviewTab({
   feed,
   status,
+  statusError,
+  onRetryStatus,
   bundles,
+  bundlesPending,
+  bundlesError,
+  onRetryBundles,
   go,
   onInspectRun,
 }: Readonly<{
   feed: FeedDef & { id: string };
   status: FeedStatus | undefined;
-  bundles: readonly BundleDef[];
+  statusError: unknown;
+  onRetryStatus: () => void;
+  bundles: readonly BundleDef[] | undefined;
+  bundlesPending: boolean;
+  bundlesError: unknown;
+  onRetryBundles: () => void;
   go: Go;
   onInspectRun: (runId: number) => void;
 }>) {
@@ -998,7 +1158,7 @@ function FeedOverviewTab({
 
   const state = feedState(feed, status);
   const pending = status?.pending_update;
-  const usedBundles = bundlesOf(feed.id, [...bundles]);
+  const usedBundles = bundles ? bundlesOf(feed.id, [...bundles]) : [];
   const relatedAlert = pending
     ? (openAlertsQuery.data ?? []).find((a) => matchesHeldUpdateAlert(a, feed.id, pending.run))
     : undefined;
@@ -1019,6 +1179,20 @@ function FeedOverviewTab({
         <State tone={stateToneForFeed(state)}>{state ? FEED_STATE[state].label : "—"}</State>
         <span> · {feedFormatLabel(feed.format)}</span>
       </Identity>
+
+      {statusError != null && (
+        <Note
+          severity="warning"
+          title={status ? "Could not refresh feed status" : "Could not load feed status"}
+          action={
+            <button type="button" className="text-link" onClick={onRetryStatus}>
+              Retry
+            </button>
+          }
+        >
+          <p>{errorMessage(statusError)}</p>
+        </Note>
+      )}
 
       {actionError && <Note severity="warning">{actionError}</Note>}
 
@@ -1063,7 +1237,21 @@ function FeedOverviewTab({
       )}
 
       <Section title="Bundles using this feed">
-        {usedBundles.length === 0 ? (
+        {bundlesPending && bundles === undefined ? (
+          <p className="muted">Loading bundle membership…</p>
+        ) : bundlesError != null && bundles === undefined ? (
+          <Note
+            severity="warning"
+            title="Could not load bundle membership"
+            action={
+              <button type="button" className="text-link" onClick={onRetryBundles}>
+                Retry
+              </button>
+            }
+          >
+            <p>{errorMessage(bundlesError)}</p>
+          </Note>
+        ) : usedBundles.length === 0 ? (
           <p className="muted">No bundle uses this feed.</p>
         ) : (
           usedBundles.map((b) => (
@@ -1580,7 +1768,12 @@ export function LiveFeedInspector({
           <FeedOverviewTab
             feed={feed}
             status={statusQuery.data}
-            bundles={bundlesQuery.data ?? []}
+            statusError={statusQuery.error}
+            onRetryStatus={() => void statusQuery.refetch()}
+            bundles={bundlesQuery.data}
+            bundlesPending={bundlesQuery.isPending}
+            bundlesError={bundlesQuery.error}
+            onRetryBundles={() => void bundlesQuery.refetch()}
             go={go}
             onInspectRun={(runId) => {
               setSelectedRun({ feedId: feed.id, runId });

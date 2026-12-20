@@ -52,7 +52,7 @@ import {
   type FactRow,
   type PanelItem,
 } from "../../console/primitives";
-import { bundlePurpose, fmt, type Go, type LinkProps, type SelectTab } from "../../console/routes";
+import { bundlePurpose, fmt, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import {
   BUNDLE_TIER_LABEL,
@@ -149,11 +149,17 @@ function useBundleBuild(bundleId: string) {
   const reqIdRef = useRef(0);
 
   const report = useJobReports(ask?.id ?? null, (j) => j.kind === JOB_KIND.build && j.target === bundleId).at(-1);
-  const detailQuery = useBundleDetail(bundleId, (query) =>
-    ask !== null && ask.answered !== null && !ask.ended && !live && !bundleBuildOver(ask, query.state.data)
-      ? BUILD_POLL_MS
-      : false,
-  );
+  const detailQuery = useBundleDetail(bundleId, (query) => {
+    if (live) return false;
+    if (ask !== null && ask.answered !== null && !ask.ended && !bundleBuildOver(ask, query.state.data)) {
+      return BUILD_POLL_MS;
+    }
+    const suricataStatus = query.state.data?.suricata_rules_state?.status;
+    if (suricataStatus === "building" || suricataStatus === "pending") {
+      return BUILD_POLL_MS;
+    }
+    return false;
+  });
   const detail = detailQuery.data;
   const progress = ask ? evaluateBundleBuild(ask, report, detail) : null;
 
@@ -333,12 +339,27 @@ function CreateBundlePanel({ go }: Readonly<{ go: Go }>) {
   );
 }
 
+function asBundlePurposeFilter(value: string | undefined): "" | BundlePurpose {
+  if (
+    value === "block" ||
+    value === "allow" ||
+    value === "reference" ||
+    value === "lookup_scope" ||
+    value === "ids"
+  ) {
+    return value;
+  }
+  return "";
+}
+
 export function LiveBundlesPage({
   selectedId,
   rowLink,
   selectRow,
   search,
   onSearchChange,
+  filters,
+  onRouteChange,
   go,
 }: Readonly<{
   selectedId?: string;
@@ -346,11 +367,26 @@ export function LiveBundlesPage({
   selectRow: (id: string) => void;
   search: string;
   onSearchChange: (next: string) => void;
+  filters?: LiveFilters;
+  onRouteChange?: (patch: { search?: string; filters?: LiveFilters }) => void;
   go: Go;
 }>) {
   const bundlesQuery = useEntities("bundles");
   const statusesQuery = useBundleStatuses();
-  const [purposeFilter, setPurposeFilter] = useState("");
+  const [localPurpose, setLocalPurpose] = useState<"" | BundlePurpose>("");
+  const purposeFilter = onRouteChange ? asBundlePurposeFilter(filters?.purpose) : localPurpose;
+
+  function setPurposeFilter(next: string) {
+    const normalized = asBundlePurposeFilter(next);
+    if (!onRouteChange) {
+      setLocalPurpose(normalized);
+      return;
+    }
+    const nextFilters: LiveFilters = { ...filters };
+    if (!normalized) Reflect.deleteProperty(nextFilters, "purpose");
+    else nextFilters.purpose = normalized;
+    onRouteChange({ filters: Object.keys(nextFilters).length > 0 ? nextFilters : undefined });
+  }
 
   const bundles = bundlesQuery.data ?? [];
   const statuses = useMemo(
@@ -377,6 +413,25 @@ export function LiveBundlesPage({
                 Retry
               </button>
             </div>
+          </Note>
+        </div>
+      )}
+      {statusesQuery.error && (
+        <div className="log-gap" role="alert">
+          <Note
+            severity="warning"
+            title={
+              statusesQuery.data
+                ? "Could not refresh bundle statuses — showing last loaded values"
+                : "Could not load bundle statuses"
+            }
+            action={
+              <button type="button" className="text-link" onClick={() => void statusesQuery.refetch()}>
+                Retry
+              </button>
+            }
+          >
+            <p>{errorMessage(statusesQuery.error)}</p>
           </Note>
         </div>
       )}
@@ -687,6 +742,7 @@ function BundleVersionsPanel({
                 <button
                   type="button"
                   className="text-link"
+                  disabled={versionsQuery.isFetching}
                   onClick={() =>
                     void (versionsQuery.isFetchNextPageError ? versionsQuery.fetchNextPage() : versionsQuery.refetch())
                   }
@@ -703,7 +759,7 @@ function BundleVersionsPanel({
               <button
                 type="button"
                 className="action secondary"
-                disabled={versionsQuery.isFetchingNextPage}
+                disabled={versionsQuery.isFetching}
                 onClick={() => void versionsQuery.fetchNextPage()}
               >
                 {versionsQuery.isFetchingNextPage ? "Loading more…" : "Load more"}
@@ -1277,7 +1333,15 @@ function BundleOverviewTab({
       <BundleWarningsNote warnings={warnings} onDismiss={onDismissWarnings} />
 
       {detailError != null && (
-        <Note severity="warning" title="Could not load live bundle status">
+        <Note
+          severity="warning"
+          title={detail ? "Could not refresh live bundle status" : "Could not load live bundle status"}
+          action={
+            <button type="button" className="text-link" onClick={() => void build.detailQuery.refetch()}>
+              Retry
+            </button>
+          }
+        >
           <p>{errorMessage(detailError)}</p>
         </Note>
       )}
@@ -1428,15 +1492,70 @@ function BundleOverviewTab({
 function BundleCoverageTab({
   bundleId,
   detail,
+  detailPending,
+  detailError,
+  onRetryDetail,
   go,
 }: Readonly<{
   bundleId: string;
   detail: BundleDetail | undefined;
+  detailPending: boolean;
+  detailError: unknown;
+  onRetryDetail: () => void;
   go: Go;
 }>) {
   const state = detail?.suricata_rules_state;
-  if (detail?.suricata_rules_file && (state?.status === "ready" || state?.written_at)) {
-    return <LiveSuricataCoverage bundleId={bundleId} go={go} />;
+  const hasPublished = Boolean(detail?.suricata_rules_file && (state?.status === "ready" || state?.written_at));
+  if (hasPublished) {
+    const rebuilding = state?.status === "building" || state?.status === "pending";
+    return (
+      <>
+        {detailError != null && (
+          <Note
+            severity="warning"
+            title="Could not refresh Suricata archive status"
+            action={
+              <button type="button" className="text-link" onClick={onRetryDetail}>
+                Retry
+              </button>
+            }
+          >
+            <p>{errorMessage(detailError)}</p>
+          </Note>
+        )}
+        {rebuilding && (
+          <Note title="Rebuilding Suricata archive…">
+            <p>Showing coverage for the previous published archive until the rebuild finishes.</p>
+          </Note>
+        )}
+        <LiveSuricataCoverage bundleId={bundleId} go={go} />
+      </>
+    );
+  }
+  if (detailPending && !detail) {
+    return <p>Loading Suricata archive status…</p>;
+  }
+  if (detailError != null && !detail) {
+    return (
+      <Note
+        severity="warning"
+        title="Could not load Suricata archive status"
+        action={
+          <button type="button" className="text-link" onClick={onRetryDetail}>
+            Retry
+          </button>
+        }
+      >
+        <p>{errorMessage(detailError)}</p>
+      </Note>
+    );
+  }
+  if (state?.status === "building" || state?.status === "pending") {
+    return (
+      <Note title="Building the first archive…">
+        <p>Coverage evidence will appear once the Suricata archive finishes building.</p>
+      </Note>
+    );
   }
   const failed = state?.status === "failed";
   return (
@@ -1532,7 +1651,21 @@ export function LiveBundleInspector({
         ),
       },
       ...(bundle.suricata_rules || detail?.suricata_rules_file
-        ? [{ label: "Coverage" as const, content: <BundleCoverageTab bundleId={bundle.id} detail={detail} go={go} /> }]
+        ? [
+            {
+              label: "Coverage" as const,
+              content: (
+                <BundleCoverageTab
+                  bundleId={bundle.id}
+                  detail={detail}
+                  detailPending={detailQuery.isPending}
+                  detailError={detailQuery.error}
+                  onRetryDetail={() => void detailQuery.refetch()}
+                  go={go}
+                />
+              ),
+            },
+          ]
         : []),
       {
         label: "History",

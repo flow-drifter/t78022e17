@@ -12,16 +12,17 @@ import {
 import { ApiError, errorMessage } from "@/api/errors";
 import type { EntityKind } from "@/api/entities";
 import { useEntities } from "@/api/queries/entities";
-import { useFeedStatus } from "@/api/queries/lists";
+import { useBundleSafetyFindings, useFeedStatus } from "@/api/queries/lists";
 import type { Alert, AlertKindView, BundleDef, EdgeView, FeedStatus, ProfileDef } from "@/api/types";
 import { ruleFor } from "@/features/bundles/rule";
 import { displayText } from "@/lib/defang";
 import { UPDATE_GATE } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { FactList, LinkRow, Note, QuickActions, Section, type FactRow } from "../../console/primitives";
+import { FactList, LinkRow, Note, QuickActions, Section, State, type FactRow } from "../../console/primitives";
 import { fmt, type Go, type Page } from "../../console/routes";
 import { timestamp } from "../../console/time";
 import { CrossFeedCancellations } from "./alert-cancellations";
+import { PublicSuffixGuardrail } from "./alert-public-suffixes";
 import { FeedPendingReviewActions, FeedPendingUpdateBanner, TypeChangeSummaryList } from "./feed-history";
 import {
   LivePermanentRule,
@@ -1067,6 +1068,57 @@ export function BundleBuildFailedSection({
   );
 }
 
+function AffectedBlockBundleRows({
+  byBundle,
+  feedId,
+  excludeBundleId,
+  go,
+}: Readonly<{
+  byBundle: string;
+  feedId: string;
+  excludeBundleId: string | undefined;
+  go: Go;
+}>) {
+  const findingsQuery = useBundleSafetyFindings(byBundle, { feed: feedId, kind: "warn", limit: 100 });
+  const affectedIds = [
+    ...new Set(
+      (findingsQuery.data?.findings.items ?? [])
+        .map((item) => item.bundle)
+        .filter((id): id is string => Boolean(id) && id !== byBundle && id !== excludeBundleId),
+    ),
+  ];
+  const isNotFound = findingsQuery.error instanceof ApiError && findingsQuery.error.status === 404;
+
+  return (
+    <>
+      {findingsQuery.error && !isNotFound && (
+        <Note
+          severity="warning"
+          title="Could not load affected block bundles"
+          action={
+            <button type="button" className="text-link" onClick={() => void findingsQuery.refetch()}>
+              Retry
+            </button>
+          }
+        >
+          <p>{errorMessage(findingsQuery.error)}</p>
+        </Note>
+      )}
+      {affectedIds.map((bundleId) => (
+        <VerifiedEntityRow
+          key={bundleId}
+          kind="bundles"
+          id={bundleId}
+          page="bundles"
+          meta="Affected block bundle"
+          icon={<Layers size={16} />}
+          go={go}
+        />
+      ))}
+    </>
+  );
+}
+
 export function SafetyFindingSection({
   alert,
   kindInfo,
@@ -1088,7 +1140,16 @@ export function SafetyFindingSection({
   const openFindings = numVal(d, "open_findings");
   const sample = strArray(d, "sample");
 
-  const facts: FactRow[] = [];
+  const facts: FactRow[] = [
+    {
+      label: "Finding type",
+      value: (
+        <State tone={isAllowOverride ? "blue" : "amber"}>
+          {isAllowOverride ? "Allow override" : "Warning finding"}
+        </State>
+      ),
+    },
+  ];
   if (byBundle) {
     facts.push({ label: isAllowOverride ? "Allow bundle" : "Reference bundle", value: escapeControl(byBundle) });
   }
@@ -1112,14 +1173,16 @@ export function SafetyFindingSection({
         <ResolutionHint kindInfo={kindInfo} />
       </Section>
       <Section title="Related items">
-        <LinkRow
-          go={go}
-          page="settings"
-          id="safety"
-          label="Safety checks settings"
-          meta="Settings · Safety checks"
-          icon={<ShieldAlert size={16} />}
-        />
+        {!isAllowOverride && (
+          <LinkRow
+            go={go}
+            page="settings"
+            id="safety"
+            label="Safety checks settings"
+            meta="Settings · Safety checks"
+            icon={<ShieldAlert size={16} />}
+          />
+        )}
         {feedId && (
           <VerifiedEntityRow kind="feeds" id={feedId} page="feeds" meta="Feed" icon={<List size={16} />} go={go} />
         )}
@@ -1140,6 +1203,14 @@ export function SafetyFindingSection({
             page="bundles"
             meta="Block bundle"
             icon={<Layers size={16} />}
+            go={go}
+          />
+        )}
+        {!isAllowOverride && byBundle && feedId && (
+          <AffectedBlockBundleRows
+            byBundle={byBundle}
+            feedId={feedId}
+            excludeBundleId={blockBundleId}
             go={go}
           />
         )}
@@ -1315,11 +1386,9 @@ export function BundleGuardrailSection({
   const feedId = alert.feed ?? strVal(d, "feed");
   const reasons = strArray(d, "reasons");
   const sample = strArray(d, "sample");
-  const preview = strArray(d, "preview");
   const more = numVal(d, "more");
   const added = strArray(d, "added");
   const addedCount = numVal(d, "added_count");
-  const totalSuffixes = numVal(d, "suffixes");
   const isCrossFeedCancellation = warning === "cross_feed_cancellation";
   const isPublicSuffix = warning === "public_suffix";
   const facts = buildGuardrailFacts(warning, d, flagged);
@@ -1327,6 +1396,7 @@ export function BundleGuardrailSection({
   return (
     <>
       {isCrossFeedCancellation && <CrossFeedCancellations key={alert.id} alert={alert} />}
+      {isPublicSuffix && <PublicSuffixGuardrail key={alert.id} alert={alert} flagged={flagged} />}
       <Section
         title="Bundle guardrail"
         action={
@@ -1340,13 +1410,10 @@ export function BundleGuardrailSection({
         {!isCrossFeedCancellation && (
           <BoundedSamples title="Dropped pattern samples" items={sample} total={numVal(d, "count")} flagged={flagged} />
         )}
-        {isPublicSuffix && (
-          <BoundedSamples title="Public suffix preview" items={preview} total={totalSuffixes} flagged={flagged} />
-        )}
         {isPublicSuffix && more !== undefined && more > 0 && (
           <p className="under">
-            {fmt(more)} additional public suffix{more === 1 ? "" : "es"} are not shown in this summary; open the bundle
-            to inspect the full paginated list.
+            {fmt(more)} additional public suffix{more === 1 ? "" : "es"} are not shown in this summary; inspect the
+            full paginated list above or open the bundle.
           </p>
         )}
         <BoundedSamples title="Newly added suffixes" items={added} total={addedCount} flagged={flagged} />

@@ -484,6 +484,10 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       } else if (j.kind === JOB_KIND.browserList) {
         inv(qk.browserLists);
         inv(qk.bundleStatus);
+        if (j.phase === "end" && j.target.startsWith("bundle:")) {
+          const bundleId = j.target.slice("bundle:".length);
+          if (bundleId) inv(qk.bundle(bundleId, "status"));
+        }
       }
       inv(["queues"]);
       // Core dropped job reports before this one (its waiting reports were bounded, README §2):

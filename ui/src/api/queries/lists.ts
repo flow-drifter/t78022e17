@@ -344,6 +344,7 @@ export function useBundleSuricataCoverage(
     queryFn: ({ signal }): Promise<SuricataCoveragePage> =>
       unwrap(client.GET("/api/ui/v1/bundles/{id}/suricata-coverage", { params: { path: { id: id ?? "" }, query }, signal })),
     enabled: Boolean(id) && enabled,
+    staleTime: 0,
     retry: false,
   });
 }
