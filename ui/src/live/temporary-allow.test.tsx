@@ -873,12 +873,12 @@ describe("live temporary allows from blocked queries (#1059)", () => {
       renderLive(`/clients/${encodeURIComponent(unifiClientRowId({ edge: "e-off", id: "cli-1", mac: "aa:bb:cc:dd:ee:01" }))}`);
       expect(await screen.findByRole("heading", { name: "Living Room TV" })).toBeInTheDocument();
       expect(await screen.findByText("Temporary allow pending")).toBeInTheDocument();
-      expect(screen.getByRole("button", { name: "Revoke" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Cancel request" })).toBeInTheDocument();
 
       await vi.advanceTimersByTimeAsync(4_500);
 
       await waitFor(() => expect(screen.queryByText("Temporary allow pending")).not.toBeInTheDocument());
-      expect(screen.queryByRole("button", { name: "Revoke" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Cancel request" })).not.toBeInTheDocument();
     } finally {
       vi.useRealTimers();
     }
