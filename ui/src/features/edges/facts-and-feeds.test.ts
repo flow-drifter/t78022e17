@@ -8,23 +8,28 @@ import {
   detailText,
   diagLogWords,
   eventWords,
+  isNatCleanupDismissible,
   KEY_RE,
+  normalizeEdgeKey,
   offeredRelease,
   pendingRequest,
   releaseNextWords,
   releaseOf,
+  summarizeEdgePoliciesForDelete,
   verdictTotal,
 } from "./facts";
 import { bundlesOf, declaredDomainsAs, feedState, FEED_STATE, importMismatch, sum } from "@/features/feeds/state";
 import { MAX_TTL_S, scopeRefusal } from "@/features/lookup-providers/policy";
 import { withValueAt } from "@/features/lists/value";
-import type { BundleDef, EdgeStatusView, FeedStatus, LookupProviderDef, ProfileDef } from "@/api/types";
+import type { BundleDef, EdgeStatusView, FeedStatus, LookupProviderDef, PolicyRow, ProfileDef } from "@/api/types";
 
 describe("edge facts and release wording", () => {
   it("validates edge key fingerprints and formats arbitrary detail payloads", () => {
     expect(KEY_RE.test("SHA256:" + "A".repeat(43))).toBe(true);
     expect(KEY_RE.test("SHA256:" + "A".repeat(43) + "=")).toBe(true);
     expect(KEY_RE.test("SHA256:short")).toBe(false);
+    expect(normalizeEdgeKey(` SHA256:${"A".repeat(43)}= `)).toBe(`SHA256:${"A".repeat(43)}`);
+    expect(normalizeEdgeKey(`SHA256:${"A".repeat(43)}`)).toBe(`SHA256:${"A".repeat(43)}`);
 
     expect(detailText(null)).toBeNull();
     expect(detailText("")).toBeNull();
@@ -105,6 +110,75 @@ describe("edge facts and release wording", () => {
     ];
     expect(verdictTotal(undefined, providers)).toBeNull();
     expect(verdictTotal(profiles, providers)).toBe(4);
+  });
+
+  it("classifies dismissible NAT cleanup markers and summarises policy deletion risks by family", () => {
+    const ownedPending = {
+      state: "cleanup_pending" as const,
+      family: "ipv4" as const,
+      generation: "gen-1",
+      marker: "m-owned",
+      error: { code: "remove_pending", detail: "edge removes it" },
+    };
+    const unproven = {
+      state: "cleanup_pending" as const,
+      family: "ipv6" as const,
+      generation: "gen-1",
+      marker: "m-unproven",
+      error: { code: "unproven", detail: "not found on current controller" },
+    };
+    const oldGen = {
+      state: "cleanup_pending" as const,
+      family: "ipv4" as const,
+      generation: "gen-old",
+      marker: "m-old",
+      error: { code: "remove_pending", detail: "older controller" },
+    };
+    expect(isNatCleanupDismissible({ generation: "gen-1" }, ownedPending)).toBe(false);
+    expect(isNatCleanupDismissible({ generation: "gen-1" }, unproven)).toBe(true);
+    expect(isNatCleanupDismissible({ generation: "gen-1" }, oldGen)).toBe(true);
+    expect(isNatCleanupDismissible({ generation: null }, ownedPending)).toBe(true);
+
+    const policies: PolicyRow[] = [
+      {
+        edge: "e1",
+        network: "lan",
+        name: "Home LAN",
+        generation: "gen-1",
+        policy: { network: "lan", ipv6: "redirect", destination: "enforce" },
+        redirect: true,
+        suspended: null,
+        status: {
+          network: "lan",
+          families: [
+            { family: "ipv4", dns: "redirect" },
+            { family: "ipv6", dns: "missing" },
+          ],
+        },
+        nat: [
+          { state: "verified", family: "ipv4", generation: "gen-1" },
+          { state: "conflict", family: "ipv6", generation: "gen-1", error: { code: "conflict", detail: "admin rule" } },
+          ownedPending,
+          unproven,
+        ],
+        editable: true,
+        off_only: false,
+      },
+    ];
+    const summary = summarizeEdgePoliciesForDelete(policies);
+    expect(summary.redirected).toEqual([
+      {
+        network: "lan",
+        label: "Home LAN",
+        suspended: null,
+        familySummary: "IPV4 verified, IPV6 conflict",
+      },
+    ]);
+    expect(summary.incompleteNat).toHaveLength(1);
+    expect(summary.incompleteNat[0]).toMatchObject({ family: "IPV6", state: "conflict" });
+    expect(summary.cleanupEntries).toHaveLength(2);
+    expect(summary.cleanupEntries.find((c) => c.marker === "m-owned")?.dismissible).toBe(false);
+    expect(summary.cleanupEntries.find((c) => c.marker === "m-unproven")?.dismissible).toBe(true);
   });
 });
 

@@ -16,7 +16,7 @@ import { errorMessage } from "@/api/errors";
 import type { ConnectionState } from "@/api/events";
 import { useAllAlerts, useOpenAlerts } from "@/api/queries/alerts";
 import { useSecrets, useSettings } from "@/api/queries/core";
-import { useEdges } from "@/api/queries/edges";
+import { useEdges, usePendingEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
 import { useSeenDevices } from "@/api/queries/telemetry";
 import {
@@ -1341,6 +1341,8 @@ function LiveAuthenticatedShell({
 
   const openAlertsQuery = useOpenAlerts(undefined, signedIn);
   const activeAlerts = openAlertsQuery.data?.length ?? 0;
+  const pendingEdgesQuery = usePendingEdges(30_000, signedIn);
+  const pendingKeys = pendingEdgesQuery.data?.length ?? 0;
 
   const { page, id, notFound } = route;
   const tab = route.tab ?? "Overview";
@@ -1401,6 +1403,7 @@ function LiveAuthenticatedShell({
       page={page}
       go={go}
       activeAlerts={activeAlerts}
+      pendingKeys={pendingKeys}
       version={identity?.version ?? ""}
       userLabel={userLabel}
       theme={theme}

@@ -766,6 +766,16 @@ export function contractViolations(method: string, path: string, query: URLSearc
   // config/validate.rs `RESERVED_IDS`: the API's own path takes this name (`GET /edges/pending`),
   // so core refuses an edge so named (`422`, issue `reserved_id`).
   if (method === "POST" && found.template === "/edges" && (body as { id?: unknown } | null)?.id === "pending") out.push('POST /edges: 422 reserved_id: "pending" can\'t be used as the id of an edge');
+  // web/api.rs `fp_from_path`: pending-edge approve and delete take the unpadded 43-char base64url key_path, never the `SHA256:` display fingerprint.
+  if (
+    (method === "POST" && found.template === "/edges/pending/{fp}/approve") ||
+    (method === "DELETE" && found.template === "/edges/pending/{fp}")
+  ) {
+    const fp = decodeURIComponent(path.split("/")[3] ?? "");
+    if (!/^[A-Za-z0-9_-]{43}$/.test(fp)) {
+      out.push(`${method} ${found.template}: 400 the key in the path must be key_path (unpadded base64url hash), got ${JSON.stringify(fp)}`);
+    }
+  }
   // A lookup provider's body is its intent (#12, config/live.rs `split`): core stores every key
   // that isn't managed as an override, so a key it doesn't know (a form's own bookkeeping) would
   // stay in the provider's intent for good.

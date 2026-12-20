@@ -1662,6 +1662,28 @@ async fn crud_validation_pending_and_secrets() {
     assert_eq!(pend["items"][0]["key"], fp);
     assert_eq!(pend["items"][0]["claimed_name"], "ucg");
     let path = picket_api::ids::fingerprint_path(&picket_api::ids::parse_fingerprint(&fp).unwrap());
+    assert_eq!(pend["items"][0]["key_path"], path);
+    // The display SHA256:... fingerprint is rejected with 400; routes take key_path.
+    let encoded_display = url::form_urlencoded::byte_serialize(fp.as_bytes()).collect::<String>();
+    let r = ui(
+        &c,
+        reqwest::Method::POST,
+        &format!("/api/ui/v1/edges/pending/{encoded_display}/approve"),
+    )
+    .json(&json!({"name": "ucg"}))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    let r = ui(
+        &c,
+        reqwest::Method::DELETE,
+        &format!("/api/ui/v1/edges/pending/{encoded_display}"),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
     let r = ui(
         &c,
         reqwest::Method::POST,
@@ -1672,6 +1694,53 @@ async fn crud_validation_pending_and_secrets() {
     .await
     .unwrap();
     assert_eq!(r.status(), StatusCode::CREATED, "{}", r.text().await.unwrap());
+    // Approving an already-handled or expired key returns 404.
+    let r = ui(
+        &c,
+        reqwest::Method::POST,
+        &format!("/api/ui/v1/edges/pending/{path}/approve"),
+    )
+    .json(&json!({"name": "ucg"}))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    // Dismissing a pending key by key_path returns 204 and a second dismiss returns 404.
+    let fp2 = picket_api::ids::fingerprint_spki(b"pending edge to dismiss");
+    picket_core::edges::record_pending(
+        &c.state.db,
+        &c.state.clock,
+        &fp2,
+        Some("198.51.100.10".into()),
+        Some("garage".into()),
+    )
+    .await
+    .unwrap();
+    let pend2: Value = get(&c, "/api/ui/v1/edges/pending", Some(&pw))
+        .await
+        .json()
+        .await
+        .unwrap();
+    let path2 = pend2["items"][0]["key_path"].as_str().unwrap().to_string();
+    assert_eq!(pend2["items"][0]["key"], fp2);
+    let r = ui(
+        &c,
+        reqwest::Method::DELETE,
+        &format!("/api/ui/v1/edges/pending/{path2}"),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    let r = ui(
+        &c,
+        reqwest::Method::DELETE,
+        &format!("/api/ui/v1/edges/pending/{path2}"),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
     let pend: Value = get(&c, "/api/ui/v1/edges/pending", Some(&pw))
         .await
         .json()

@@ -1,10 +1,143 @@
-import type { EdgeStatusView, LookupProviderDef, ProfileDef } from "@/api/types";
+import type { EdgeStatusView, LookupProviderDef, PolicyRow, ProfileDef } from "@/api/types";
 import { DIAG_LOG_REASON, EDGE_CONDITION, EDGE_EVENT, SECRETS_UNAVAILABLE_REASON, label, term } from "@/lib/terms";
 
 // What an edge's status says, as the pages word it. Pure, so the wording is tested by itself.
 
 /** A key fingerprint as `picket-edge key` prints it. */
 export const KEY_RE = /^SHA256:[A-Za-z0-9+/]{43}=?$/;
+
+/** Canonicalises a `SHA256:…` fingerprint for equality comparisons, matching Core's `normalize_key`. */
+export function normalizeEdgeKey(key: string): string {
+  return key.trim().replace(/=+$/, "");
+}
+
+export type PolicyNatEntry = PolicyRow["nat"][number];
+
+/**
+ * Whether a `cleanup_pending` NAT marker can be dismissed via `DELETE unifi/network-policies/cleanup/{marker}`.
+ * Matches Core `apps/picket-core/src/unifi/nat.rs::dismiss`: rules still proven owned under the edge's
+ * current controller generation are removed automatically by Picket and return `409 still_owned`.
+ */
+export function isNatCleanupDismissible(policy: Pick<PolicyRow, "generation">, nat: PolicyNatEntry): boolean {
+  if (nat.state !== "cleanup_pending" || !nat.marker) return false;
+  const code = nat.error?.code;
+  if (code === "unproven" || code === "released") return true;
+  return !policy.generation || nat.generation !== policy.generation;
+}
+
+export interface EdgePolicyDeleteSummary {
+  redirected: Array<{
+    network: string;
+    label: string;
+    suspended: string | null;
+    familySummary: string;
+  }>;
+  cleanupEntries: Array<{
+    network: string;
+    networkLabel: string;
+    family: string;
+    marker: string | null;
+    dismissible: boolean;
+    code: string | null;
+    detail: string | null;
+  }>;
+  incompleteNat: Array<{
+    network: string;
+    networkLabel: string;
+    family: string;
+    state: string;
+    detail: string | null;
+  }>;
+}
+
+function familyLabel(family: string | undefined): string {
+  return (family ?? "ipv4").toUpperCase();
+}
+
+function describePolicyFamilies(policy: PolicyRow): string {
+  const parts: string[] = [];
+  const reported = new Map<string, NonNullable<NonNullable<PolicyRow["status"]>["families"]>[number]>();
+  for (const f of policy.status?.families ?? []) {
+    if (f.family) reported.set(f.family, f);
+  }
+  const natByFamily = new Map<string, PolicyNatEntry[]>();
+  for (const n of policy.nat) {
+    if (n.state === "cleanup_pending") continue;
+    const fam = n.family ?? "ipv4";
+    const list = natByFamily.get(fam) ?? [];
+    list.push(n);
+    natByFamily.set(fam, list);
+  }
+  const families = new Set<string>([...reported.keys(), ...natByFamily.keys()]);
+  if (families.size === 0) {
+    if (policy.suspended) return "suspended";
+    return policy.status ? "reported" : "unconfirmed";
+  }
+  for (const fam of [...families].sort((a, b) => a.localeCompare(b))) {
+    const natList = natByFamily.get(fam) ?? [];
+    const natStates = natList.map((n) => n.state);
+    const rep = reported.get(fam);
+    let stateText: string;
+    if (natStates.includes("conflict")) stateText = "conflict";
+    else if (natStates.includes("failed")) stateText = "failed";
+    else if (natStates.includes("unsupported")) stateText = "unsupported";
+    else if (natStates.includes("no_target")) stateText = "waiting for listener target";
+    else if (natStates.includes("missing")) stateText = "redirect missing";
+    else if (natStates.includes("accepted")) stateText = "NAT accepted, unverified";
+    else if (natStates.includes("verified") && rep?.dns === "redirect") stateText = "verified";
+    else if (natStates.includes("verified") && rep?.dns) stateText = `NAT verified, gateway ${rep.dns}`;
+    else if (natStates.includes("verified")) stateText = "NAT verified, gateway unconfirmed";
+    else if (rep?.dns) stateText = rep.dns;
+    else stateText = "unconfirmed";
+    parts.push(`${familyLabel(fam)} ${stateText}`);
+  }
+  if (policy.suspended) parts.push("suspended");
+  return parts.join(", ");
+}
+
+/** Summarises redirect intent, effective per-family status, and incomplete NAT/cleanup work before gateway deletion. */
+export function summarizeEdgePoliciesForDelete(policies: readonly PolicyRow[]): EdgePolicyDeleteSummary {
+  const redirected: EdgePolicyDeleteSummary["redirected"] = [];
+  const cleanupEntries: EdgePolicyDeleteSummary["cleanupEntries"] = [];
+  const incompleteNat: EdgePolicyDeleteSummary["incompleteNat"] = [];
+
+  for (const p of policies) {
+    const networkLabel = p.name || p.network;
+    const hasCustomPolicy =
+      (p.policy.ipv6 !== undefined && p.policy.ipv6 !== "reject") ||
+      (p.policy.destination !== undefined && p.policy.destination !== "off");
+    if (p.redirect || hasCustomPolicy) {
+      redirected.push({
+        network: p.network,
+        label: networkLabel,
+        suspended: p.suspended ?? null,
+        familySummary: describePolicyFamilies(p),
+      });
+    }
+    for (const n of p.nat) {
+      if (n.state === "cleanup_pending") {
+        cleanupEntries.push({
+          network: p.network,
+          networkLabel,
+          family: familyLabel(n.family),
+          marker: n.marker ?? null,
+          dismissible: isNatCleanupDismissible(p, n),
+          code: n.error?.code ?? null,
+          detail: n.error?.detail ?? null,
+        });
+      } else if (n.state && n.state !== "verified") {
+        incompleteNat.push({
+          network: p.network,
+          networkLabel,
+          family: familyLabel(n.family),
+          state: n.state,
+          detail: n.error?.detail || n.error?.code || null,
+        });
+      }
+    }
+  }
+  return { redirected, cleanupEntries, incompleteNat };
+}
 
 /** A condition the edge holds open (`conditions[]`: `{kind, key?, since, detail?}`). */
 export interface Condition {
