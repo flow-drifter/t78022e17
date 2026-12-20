@@ -190,6 +190,27 @@ async fn profile_cleanup_after_bundle_edit(method: Method) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn feed_removal_keeps_only_independently_edited_trial_bundles() {
+    let c = setup().await;
+    let untouched = start(&c, "malware").await["bundle"].as_str().unwrap().to_owned();
+    let edited = start(&c, "malware").await["bundle"].as_str().unwrap().to_owned();
+    let mut b = bundle(&c, &edited).await;
+    b["name"] = json!("Deliberate edit");
+    put_entity(&c, "bundles", &edited, b).await;
+
+    let (st, res) = send(&c, Method::DELETE, "/feeds/malware", None).await;
+    assert_eq!(st, StatusCode::OK, "{res}");
+    assert!(feeds(&bundle(&c, &untouched).await).is_empty());
+    assert!(feeds(&bundle(&c, &edited).await).is_empty());
+    let (st, res) = send(&c, Method::DELETE, "/profiles/kids", None).await;
+    assert_eq!(st, StatusCode::OK, "{res}");
+    assert!(bundle(&c, &untouched).await.is_null());
+    let kept = bundle(&c, &edited).await;
+    assert_eq!(kept["name"], "Deliberate edit");
+    assert!(kept["trial_profile"].is_null());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn profile_put_preserves_another_sessions_trial_edit() {
     profile_cleanup_after_bundle_edit(Method::PUT).await;
 }
