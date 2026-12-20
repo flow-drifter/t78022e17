@@ -558,6 +558,20 @@ export function validateProfile(v: ProfileValues, ctx: CheckContext): Record<str
   return out;
 }
 
+/** Blocked-reply warnings that can apply independently (custom IP firewall note and 890s edge cap). */
+export function profileBlockedWarnings(v: ProfileValues): string[] {
+  const out: string[] = [];
+  if (v.block_response.type === "custom_ip") {
+    out.push(
+      "Blocked answers open no firewall entry. Check that clients can reach the block page locally or through a permanent exception in the network firewall.",
+    );
+  }
+  if ((v.block_response.ttl ?? 0) > 890) {
+    out.push("Edges hold a blocked reply for at most 890 seconds: a longer lifetime is cut to that.");
+  }
+  return out;
+}
+
 /** What is worth a warning in each section (a field's `section`), said there and marked on its card. */
 export function profileWarnings(v: ProfileValues, saved?: ProfileValues): Record<string, string> {
   const out: Record<string, string> = {};
@@ -565,9 +579,8 @@ export function profileWarnings(v: ProfileValues, saved?: ProfileValues): Record
     out.basics = "Clients still configured with the old DoH URL or DoT name will be refused once edges apply this change.";
   if (v.block.length === 0 && !v.lookup_providers.some((a) => a.timing === "before_answer")) out.block = "With no block bundle and no lookup asked before answering, this profile blocks nothing.";
   if (v.trial_bundles.length > 0 && v.query_log !== "all") out.trial = trialCoverage(v.query_log).text;
-  if (v.block_response.type === "custom_ip")
-    out.blocked = "Blocked answers open no firewall entry. Check that clients can reach the block page locally or through a permanent exception in the network firewall.";
-  else if ((v.block_response.ttl ?? 0) > 890) out.blocked = "Edges hold a blocked reply for at most 890 seconds: a longer lifetime is cut to that.";
+  const blocked = profileBlockedWarnings(v);
+  if (blocked.length > 0) out.blocked = blocked.join(" ");
   return out;
 }
 

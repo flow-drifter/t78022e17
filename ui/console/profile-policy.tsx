@@ -5,7 +5,7 @@ import {
   bodyOf,
   inheritIn,
   isSet,
-  profileWarnings,
+  profileBlockedWarnings,
   overridesOf,
   validateProfile,
   valueAt,
@@ -125,7 +125,7 @@ export function ProfilePolicy({
       </label>
     );
   }
-  const warning = profileWarnings(v).blocked;
+  const blockedWarnings = profileBlockedWarnings(v);
   const alerts = v.traffic_alerts;
   const alertProviders = data.lookups;
   const security = alertProviders.filter((p) => p.values.category === "Security").map((p) => p.id);
@@ -160,7 +160,9 @@ export function ProfilePolicy({
                 </>
               )}
               {number("block_response.ttl", "Blocked reply lifetime", 86400)}
-              {warning && <p>{warning}</p>}
+              {blockedWarnings.map((w) => (
+                <p key={w}>{w}</p>
+              ))}
             </>,
           )}
           {field(

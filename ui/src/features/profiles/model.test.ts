@@ -21,6 +21,7 @@ import {
   isSet,
   moved,
   overridesOf,
+  profileBlockedWarnings,
   profileWarnings,
   provenanceOf,
   soundValues,
@@ -287,6 +288,14 @@ describe("what a change does", () => {
     expect(profileWarnings(renamed, saved).basics).toMatch(/old DoH URL or DoT name will be refused/);
     expect(profileWarnings(saved, saved).basics).toBeUndefined();
     expect(profileWarnings(renamed).basics).toBeUndefined();
+    // Blocked-reply warnings are independent: custom_ip with TTL > 890 surfaces both (#1311).
+    const bothBlocked = base({
+      block_response: { type: "custom_ip", ipv4: "192.0.2.5", ipv6: null, ttl: 1200 },
+    });
+    expect(profileBlockedWarnings(bothBlocked)).toHaveLength(2);
+    expect(profileBlockedWarnings(bothBlocked)[0]).toMatch(/open no firewall entry/i);
+    expect(profileBlockedWarnings(bothBlocked)[1]).toMatch(/at most 890 seconds/i);
+    expect(profileWarnings(bothBlocked).blocked).toMatch(/open no firewall entry.*at most 890 seconds/i);
   });
 
   it("keeps the same words while a list is reordered further, and says what the order decides", () => {

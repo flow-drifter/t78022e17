@@ -11,6 +11,7 @@ import type {
   BundleDef,
   FeedDef,
   ForwardZoneDef,
+  Issue,
   LookupProviderDef,
   ProfileDef,
   ProfileUsage,
@@ -68,12 +69,14 @@ import {
   SettingInput,
   SettingLabel,
   State,
+  type Dependency,
 } from "../../console/primitives";
 import { CREATE_ID, fmt, lowerLabel, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { timestamp } from "../../console/time";
 import { rangeLabel, type TimeSpan } from "../../console/time-span";
 import { LiveDecisionSummary, LiveTopDomainsSection, scopedQueriesFilters } from "./edge-telemetry";
 import { shouldSelectLiveRow } from "./helpers";
+import { NestedCreateDialog } from "./nested-create";
 import { encodeNetworkKey } from "./networks";
 import { ProfileCheckName } from "./profile-check";
 import {
@@ -85,6 +88,9 @@ import {
   OrderedBundleField,
   ProfileDnsPolicySections,
   ProfileLookupProvidersField,
+  ResourceReadNote,
+  isResourceConfirmed,
+  type ResourceReadState,
 } from "./profile-policy";
 import { useLiveSession } from "./provider";
 import { ReadErrorNote } from "./read-note";
@@ -728,10 +734,79 @@ function formatZoneOptionMeta(zone: ForwardZoneDef, groupName: string): string {
   return parts.join(" · ");
 }
 
+export interface ProfileSaveNotice {
+  action: "created" | "duplicated" | "saved";
+  warnings: Issue[];
+}
+
+function extractSaveWarnings(outcome: unknown): Issue[] {
+  if (!isPlainObject(outcome) || !Array.isArray(outcome.warnings)) return [];
+  const seen = new Set<string>();
+  const out: Issue[] = [];
+  for (const item of outcome.warnings) {
+    if (!isPlainObject(item)) continue;
+    if (item.severity !== "warning" || typeof item.message !== "string") continue;
+    const message = item.message.trim();
+    if (!message) continue;
+    const key = message.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      severity: "warning",
+      entity: typeof item.entity === "string" ? item.entity : "profile",
+      id: typeof item.id === "string" ? item.id : "",
+      code: typeof item.code === "string" ? item.code : "warning",
+      field: typeof item.field === "string" ? item.field : null,
+      message,
+    });
+  }
+  return out;
+}
+
+function saveNoticeTitle(action: ProfileSaveNotice["action"], count: number): string {
+  const plural = count === 1 ? "warning" : "warnings";
+  if (action === "created") return `Profile created with ${fmt(count)} ${plural}`;
+  if (action === "duplicated") return `Profile duplicated with ${fmt(count)} ${plural}`;
+  return `Profile saved with ${fmt(count)} ${plural}`;
+}
+
+function ProfileSaveWarningsNote({
+  notice,
+  onDismiss,
+}: Readonly<{
+  notice: ProfileSaveNotice;
+  onDismiss: () => void;
+}>) {
+  return (
+    <output className="field" aria-live="polite">
+      <Note
+        severity="warning"
+        title={saveNoticeTitle(notice.action, notice.warnings.length)}
+        action={
+          <button type="button" className="text-link" onClick={onDismiss}>
+            Dismiss
+          </button>
+        }
+      >
+        {notice.warnings.length === 1 ? (
+          <p>{escapeControl(notice.warnings[0]?.message ?? "")}</p>
+        ) : (
+          <ul className="plain-list">
+            {notice.warnings.map((w) => (
+              <li key={`${w.code}:${w.field ?? ""}:${w.message}`}>{escapeControl(w.message)}</li>
+            ))}
+          </ul>
+        )}
+      </Note>
+    </output>
+  );
+}
+
 function ProfileForwardZonesField({
   forwardZones,
   zones,
   groups,
+  zonesStatus,
   zonesPending,
   zonesError,
   onRetryZones,
@@ -742,6 +817,7 @@ function ProfileForwardZonesField({
   forwardZones: readonly string[];
   zones: readonly ForwardZoneDef[];
   groups: readonly UpstreamGroupDef[];
+  zonesStatus?: ResourceReadState;
   zonesPending: boolean;
   zonesError: unknown;
   onRetryZones: () => void;
@@ -749,15 +825,23 @@ function ProfileForwardZonesField({
   onChange: (next: string[]) => void;
   go: Go;
 }>) {
+  const effectiveStatus: ResourceReadState = zonesStatus ?? {
+    pending: zonesPending,
+    fetching: false,
+    hasData: zones.length > 0 || (!zonesPending && !zonesError),
+    error: zonesError,
+    onRetry: onRetryZones,
+  };
+  const confirmed = isResourceConfirmed(effectiveStatus);
   const groupNames = useMemo(
     () => new Map(groups.map((g) => [g.id ?? "", g.name || g.id || ""])),
     [groups],
   );
   const loadedZoneIds = useMemo(() => new Set(zones.map((z) => z.id ?? "")), [zones]);
-  const unavailableSelected =
-    !zonesPending && !zonesError
-      ? Array.from(new Set(forwardZones.filter((zid) => !loadedZoneIds.has(zid))))
-      : [];
+  const missingSelected = useMemo(
+    () => Array.from(new Set(forwardZones.filter((zid) => !loadedZoneIds.has(zid)))),
+    [forwardZones, loadedZoneIds],
+  );
 
   function addZone(zid: string) {
     onChange(forwardZones.includes(zid) ? [...forwardZones] : [...forwardZones, zid]);
@@ -775,21 +859,8 @@ function ProfileForwardZonesField({
           help="Route matching domains and subdomains to their own upstream groups. Forwarded queries bypass block and allow bundles, lookup providers, and response checks."
         />
       </legend>
-      {zonesPending && zones.length === 0 && <p>Loading forward zones…</p>}
-      {Boolean(zonesError) && zones.length === 0 && (
-        <Note
-          severity="warning"
-          title="Could not load forward zones"
-          action={
-            <button type="button" className="text-link" onClick={onRetryZones}>
-              Retry
-            </button>
-          }
-        >
-          <p>{errorMessage(zonesError)}</p>
-        </Note>
-      )}
-      {!zonesPending && !zonesError && zones.length === 0 && (
+      <ResourceReadNote label="forward zones" status={effectiveStatus} />
+      {confirmed && zones.length === 0 && (
         <p>
           No forward zones configured.{" "}
           <a className="text-link" {...go.link("zones", CREATE_ID)}>
@@ -817,12 +888,12 @@ function ProfileForwardZonesField({
           </label>
         );
       })}
-      {unavailableSelected.map((zid) => (
+      {missingSelected.map((zid) => (
         <label key={`missing-${zid}`} className="row">
           <input type="checkbox" checked onChange={() => removeZone(zid)} />
           <span>
             {escapeControl(zid)}
-            <small> · Unavailable</small>
+            {confirmed && <small> · Unavailable</small>}
           </span>
         </label>
       ))}
@@ -1057,17 +1128,22 @@ function ProfileEditorForm({
   duplicateFrom,
   existingProfiles,
   groups,
+  groupsStatus,
   bundles,
+  bundlesStatus,
   zones,
+  zonesStatus,
   zonesPending,
   zonesError,
   onRetryZones,
   providers,
+  providersStatus,
   providersPending,
   providersError,
   onRetryProviders,
   encryptedDnsCtx,
   onDuplicate,
+  onSaveNotice,
   go,
   dismiss,
 }: Readonly<{
@@ -1078,17 +1154,22 @@ function ProfileEditorForm({
   duplicateFrom?: DuplicateSeed;
   existingProfiles: readonly ProfileDef[];
   groups: readonly UpstreamGroupDef[];
+  groupsStatus?: ResourceReadState;
   bundles: readonly BundleDef[];
+  bundlesStatus?: ResourceReadState;
   zones: readonly ForwardZoneDef[];
+  zonesStatus?: ResourceReadState;
   zonesPending: boolean;
   zonesError: unknown;
   onRetryZones: () => void;
   providers: readonly LookupProviderDef[];
+  providersStatus?: ResourceReadState;
   providersPending: boolean;
   providersError: unknown;
   onRetryProviders: () => void;
   encryptedDnsCtx?: ProfileEncryptedDnsContext;
   onDuplicate?: () => void;
+  onSaveNotice?: (profileId: string, notice: ProfileSaveNotice | null) => void;
   go: Go;
   dismiss: () => void;
 }>) {
@@ -1128,6 +1209,8 @@ function ProfileEditorForm({
 
   const [idTouched, setIdTouched] = useState(false);
   const [dnsTouched, setDnsTouched] = useState(false);
+  const [upstreamTouched, setUpstreamTouched] = useState(false);
+  const [groupCreateReq, setGroupCreateReq] = useState<Dependency | null>(null);
   const [draft, setDraft] = useState<ProfileDraft | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [conflict, setConflict] = useState<ProfileConflictState | null>(null);
@@ -1138,13 +1221,13 @@ function ProfileEditorForm({
   const activeValues = useMemo(() => {
     const base = draft?.values ?? initialValues;
     let effectiveUpstream = base.upstream_group;
-    if (draft === null && !effectiveUpstream && isNew) {
-      effectiveUpstream = groups[0]?.id ?? "";
+    if (!effectiveUpstream && isNew && !upstreamTouched && groups[0]?.id) {
+      effectiveUpstream = groups[0].id;
     }
     return effectiveUpstream === base.upstream_group
       ? base
       : { ...base, upstream_group: effectiveUpstream };
-  }, [draft, initialValues, isNew, groups]);
+  }, [draft, initialValues, isNew, upstreamTouched, groups]);
 
   const hasChanges = draft !== null && !deepEqual(activeValues, initialValues);
   const dirty = isNew || hasChanges;
@@ -1242,7 +1325,10 @@ function ProfileEditorForm({
 
     try {
       if (isNew) {
-        await saveProfile.mutateAsync({ body: mineBody });
+        const outcome = await saveProfile.mutateAsync({ body: mineBody });
+        const warnings = extractSaveWarnings(outcome);
+        const action: ProfileSaveNotice["action"] = duplicateFrom ? "duplicated" : "created";
+        onSaveNotice?.(finalId, warnings.length > 0 ? { action, warnings } : null);
         setDraft(null);
         setConflict(null);
         notify(createdMessage);
@@ -1252,11 +1338,13 @@ function ProfileEditorForm({
       if (!forceOverwrite && !baseRevision) {
         throw new Error("Profile revision is unavailable; reload before saving.");
       }
-      await saveProfile.mutateAsync({
+      const outcome = await saveProfile.mutateAsync({
         id: finalId,
         body: mineBody,
         compose: () => composeProfileUpdate(finalId, mineBody, baseRevision, baseStored, forceOverwrite),
       });
+      const warnings = extractSaveWarnings(outcome);
+      onSaveNotice?.(finalId, warnings.length > 0 ? { action: "saved", warnings } : null);
       setDraft(null);
       setConflict(null);
       notify("Profile saved");
@@ -1287,10 +1375,18 @@ function ProfileEditorForm({
     }
   }
 
-  const groupOptions = useMemo(
-    () => groups.map((g) => ({ value: g.id ?? "", label: escapeControl(g.name || g.id || "") })),
-    [groups],
-  );
+  const groupsConfirmed = isResourceConfirmed(groupsStatus);
+  const groupOptions = useMemo(() => {
+    const opts = groups.map((g) => ({ value: g.id ?? "", label: escapeControl(g.name || g.id || "") }));
+    const current = activeValues.upstream_group;
+    if (current && !opts.some((o) => o.value === current)) {
+      opts.push({
+        value: current,
+        label: groupsConfirmed ? `${escapeControl(current)} (unavailable)` : escapeControl(current),
+      });
+    }
+    return opts;
+  }, [groups, activeValues.upstream_group, groupsConfirmed]);
   const blockOptions = useMemo(
     () => bundles.filter((b) => (b.purpose ?? "block") === "block"),
     [bundles],
@@ -1319,6 +1415,7 @@ function ProfileEditorForm({
               ? () => {
                   onReloadResolved();
                   setDraft(null);
+                  setUpstreamTouched(false);
                   setFieldErrors({});
                   setConflict(null);
                   setSaveError("");
@@ -1339,6 +1436,7 @@ function ProfileEditorForm({
             return;
           }
           setDraft(null);
+          setUpstreamTouched(false);
           setFieldErrors({});
           setConflict(null);
           setSaveError("");
@@ -1452,31 +1550,34 @@ function ProfileEditorForm({
         </Section>
 
         <Section title="DNS routing & lookups">
-          {groupOptions.length > 0 && (
-            <div className="field">
-              Upstream group
-              <Choice
-                label="Upstream group"
-                value={activeValues.upstream_group}
-                options={groupOptions}
-                onChange={(v) => updateValues((cur) => ({ ...cur, upstream_group: v }), ["upstream_group"])}
-              />
-              {fieldErrors.upstream_group && (
-                <span className="field-error" role="alert">
-                  {fieldErrors.upstream_group}
-                </span>
-              )}
-            </div>
-          )}
-          {groupOptions.length === 0 && fieldErrors.upstream_group && (
-            <span className="field-error" role="alert">
-              {fieldErrors.upstream_group}
-            </span>
-          )}
+          <div className="field">
+            Upstream group
+            <Choice
+              label="Upstream group"
+              value={activeValues.upstream_group}
+              inherited={activeValues.upstream_group ? undefined : "Choose an upstream group…"}
+              options={groupOptions}
+              create={{ page: "groups", open: setGroupCreateReq }}
+              onChange={(v) => {
+                setUpstreamTouched(true);
+                updateValues((cur) => ({ ...cur, upstream_group: v }), ["upstream_group"]);
+              }}
+            />
+            <ResourceReadNote label="upstream groups" status={groupsStatus} />
+            {groupsConfirmed && groups.length === 0 && (
+              <small>No upstream groups configured yet. Create one from the menu above to save this profile.</small>
+            )}
+            {fieldErrors.upstream_group && (
+              <span className="field-error" role="alert">
+                {fieldErrors.upstream_group}
+              </span>
+            )}
+          </div>
           <ProfileForwardZonesField
             forwardZones={activeValues.forward_zones}
             zones={zones}
             groups={groups}
+            zonesStatus={zonesStatus}
             zonesPending={zonesPending}
             zonesError={zonesError}
             onRetryZones={onRetryZones}
@@ -1490,6 +1591,7 @@ function ProfileEditorForm({
             values={activeValues}
             defaults={defaults}
             providers={providers}
+            providersStatus={providersStatus}
             providersPending={providersPending}
             providersError={providersError}
             onRetryProviders={onRetryProviders}
@@ -1498,6 +1600,7 @@ function ProfileEditorForm({
             proxies={routeProxiesQuery.data}
             edges={routeEdgesQuery.data}
             bundles={bundles}
+            bundlesStatus={bundlesStatus}
             fieldErrors={fieldErrors}
             onChangeAttachments={(next: Attachment[]) => {
               if (next.some((a) => a.timing === "before_answer")) setCheckLookupRoutes(true);
@@ -1514,46 +1617,42 @@ function ProfileEditorForm({
           />
         </Section>
 
-        {(blockOptions.length > 0 ||
-          allowOptions.length > 0 ||
-          activeValues.block.length > 0 ||
-          activeValues.allow.length > 0) && (
-          <Section title="Filtering bundles">
-            {(blockOptions.length > 0 || activeValues.block.length > 0) && (
-              <OrderedBundleField
-                legend="Block bundles"
-                help="Checked in order. The first bundle that blocks or rewrites a name decides the reply."
-                selected={activeValues.block}
-                bundles={blockOptions}
-                blockedIds={activeValues.trial_bundles}
-                blockedNote="On trial"
-                fieldError={fieldErrors.block}
-                onChange={(next) => updateValues((cur) => ({ ...cur, block: next }), ["block"])}
-              />
-            )}
-            {(allowOptions.length > 0 || activeValues.allow.length > 0) && (
-              <OrderedBundleField
-                legend="Allow bundles"
-                help="Checked before block bundles. Any matching allow rule overrides block lists."
-                selected={activeValues.allow}
-                bundles={allowOptions}
-                fieldError={fieldErrors.allow}
-                onChange={(next) => updateValues((cur) => ({ ...cur, allow: next }), ["allow"])}
-              />
-            )}
-          </Section>
-        )}
+        <Section title="Filtering bundles">
+          <OrderedBundleField
+            legend="Block bundles"
+            help="Checked in order. The first bundle that blocks or rewrites a name decides the reply."
+            selected={activeValues.block}
+            bundles={blockOptions}
+            bundlesStatus={bundlesStatus}
+            blockedIds={activeValues.trial_bundles}
+            blockedNote="On trial"
+            fieldError={fieldErrors.block}
+            onChange={(next) => updateValues((cur) => ({ ...cur, block: next }), ["block"])}
+          />
+          <OrderedBundleField
+            legend="Allow bundles"
+            help="Checked before block bundles. Any matching allow rule overrides block lists."
+            selected={activeValues.allow}
+            bundles={allowOptions}
+            bundlesStatus={bundlesStatus}
+            fieldError={fieldErrors.allow}
+            onChange={(next) => updateValues((cur) => ({ ...cur, allow: next }), ["allow"])}
+          />
+        </Section>
 
         <ProfileDnsPolicySections
           values={activeValues}
           defaults={defaults}
           providers={providers}
+          providersStatus={providersStatus}
           fieldErrors={fieldErrors}
           onEdit={editPolicy}
           onReset={resetPolicy}
           onToggleTemporaryAllows={toggleTemporaryAllows}
         />
       </InlineEdit>
+
+      <NestedCreateDialog request={groupCreateReq} onClose={() => setGroupCreateReq(null)} />
 
       {!isNew && profile && encryptedDnsCtx && (
         <ProfileEncryptedDnsSection
@@ -1589,6 +1688,7 @@ function ProfileEditorForm({
           encryptedDnsCtx={encryptedDnsCtx}
           deleteProfile={deleteProfile}
           onDeleted={() => {
+            onSaveNotice?.(initialValues.id, null);
             setDraft(null);
             go("profiles");
             notify("Profile deleted");
@@ -1706,17 +1806,22 @@ function ProfileSettingsTabContent({
   existingProfiles,
   resolvedQuery,
   groups,
+  groupsStatus,
   bundles,
+  bundlesStatus,
   zones,
+  zonesStatus,
   zonesPending,
   zonesError,
   onRetryZones,
   providers,
+  providersStatus,
   providersPending,
   providersError,
   onRetryProviders,
   encryptedDnsCtx,
   onDuplicate,
+  onSaveNotice,
   go,
   dismiss,
 }: Readonly<{
@@ -1725,17 +1830,22 @@ function ProfileSettingsTabContent({
   existingProfiles: readonly ProfileDef[];
   resolvedQuery: ReturnType<typeof useProfileResolved>;
   groups: UpstreamGroupDef[];
+  groupsStatus: ResourceReadState;
   bundles: BundleDef[];
+  bundlesStatus: ResourceReadState;
   zones: ForwardZoneDef[];
+  zonesStatus: ResourceReadState;
   zonesPending: boolean;
   zonesError: unknown;
   onRetryZones: () => void;
   providers: LookupProviderDef[];
+  providersStatus: ResourceReadState;
   providersPending: boolean;
   providersError: unknown;
   onRetryProviders: () => void;
   encryptedDnsCtx: ProfileEncryptedDnsContext;
   onDuplicate: () => void;
+  onSaveNotice?: (profileId: string, notice: ProfileSaveNotice | null) => void;
   go: Go;
   dismiss: () => void;
 }>) {
@@ -1771,17 +1881,22 @@ function ProfileSettingsTabContent({
         isNew={false}
         existingProfiles={existingProfiles}
         groups={groups}
+        groupsStatus={groupsStatus}
         bundles={bundles}
+        bundlesStatus={bundlesStatus}
         zones={zones}
+        zonesStatus={zonesStatus}
         zonesPending={zonesPending}
         zonesError={zonesError}
         onRetryZones={onRetryZones}
         providers={providers}
+        providersStatus={providersStatus}
         providersPending={providersPending}
         providersError={providersError}
         onRetryProviders={onRetryProviders}
         encryptedDnsCtx={encryptedDnsCtx}
         onDuplicate={onDuplicate}
+        onSaveNotice={onSaveNotice}
         go={go}
         dismiss={dismiss}
       />
@@ -2015,30 +2130,40 @@ function ProfileDraftPanel({
   duplicateFrom,
   profiles,
   groups,
+  groupsStatus,
   bundles,
+  bundlesStatus,
   zones,
+  zonesStatus,
   zonesPending,
   zonesError,
   onRetryZones,
   providers,
+  providersStatus,
   providersPending,
   providersError,
   onRetryProviders,
+  onSaveNotice,
   go,
   dismiss,
 }: Readonly<{
   duplicateFrom: DuplicateSeed | null;
   profiles: readonly ProfileDef[];
   groups: readonly UpstreamGroupDef[];
+  groupsStatus: ResourceReadState;
   bundles: readonly BundleDef[];
+  bundlesStatus: ResourceReadState;
   zones: readonly ForwardZoneDef[];
+  zonesStatus: ResourceReadState;
   zonesPending: boolean;
   zonesError: unknown;
   onRetryZones: () => void;
   providers: readonly LookupProviderDef[];
+  providersStatus: ResourceReadState;
   providersPending: boolean;
   providersError: unknown;
   onRetryProviders: () => void;
+  onSaveNotice?: (profileId: string, notice: ProfileSaveNotice | null) => void;
   go: Go;
   dismiss: () => void;
 }>) {
@@ -2062,15 +2187,20 @@ function ProfileDraftPanel({
             duplicateFrom={duplicateFrom ?? undefined}
             existingProfiles={profiles}
             groups={groups}
+            groupsStatus={groupsStatus}
             bundles={bundles}
+            bundlesStatus={bundlesStatus}
             zones={zones}
+            zonesStatus={zonesStatus}
             zonesPending={zonesPending}
             zonesError={zonesError}
             onRetryZones={onRetryZones}
             providers={providers}
+            providersStatus={providersStatus}
             providersPending={providersPending}
             providersError={providersError}
             onRetryProviders={onRetryProviders}
+            onSaveNotice={onSaveNotice}
             go={go}
             dismiss={dismiss}
           />
@@ -2089,6 +2219,8 @@ export function LiveProfileInspector({
   go,
   dismiss,
   guard,
+  saveNotice,
+  onSaveNotice,
 }: Readonly<{
   profileId: string;
   tab: string;
@@ -2098,6 +2230,8 @@ export function LiveProfileInspector({
   go: Go;
   dismiss: () => void;
   guard?: (action: () => void) => void;
+  saveNotice?: ProfileSaveNotice;
+  onSaveNotice?: (profileId: string, notice: ProfileSaveNotice | null) => void;
 }>) {
   const isNew = profileId === CREATE_ID;
   const [duplicateFrom, setDuplicateFrom] = useState<DuplicateSeed | null>(null);
@@ -2121,6 +2255,34 @@ export function LiveProfileInspector({
   const providers = useMemo(() => providersQuery.data ?? [], [providersQuery.data]);
   const retryZones = () => void zonesQuery.refetch();
   const retryProviders = () => void providersQuery.refetch();
+  const groupsStatus: ResourceReadState = {
+    pending: groupsQuery.isPending,
+    fetching: groupsQuery.isFetching,
+    hasData: groupsQuery.data !== undefined,
+    error: groupsQuery.error,
+    onRetry: () => void groupsQuery.refetch(),
+  };
+  const bundlesStatus: ResourceReadState = {
+    pending: bundlesQuery.isPending,
+    fetching: bundlesQuery.isFetching,
+    hasData: bundlesQuery.data !== undefined,
+    error: bundlesQuery.error,
+    onRetry: () => void bundlesQuery.refetch(),
+  };
+  const zonesStatus: ResourceReadState = {
+    pending: zonesQuery.isPending,
+    fetching: zonesQuery.isFetching,
+    hasData: zonesQuery.data !== undefined,
+    error: zonesQuery.error,
+    onRetry: retryZones,
+  };
+  const providersStatus: ResourceReadState = {
+    pending: providersQuery.isPending,
+    fetching: providersQuery.isFetching,
+    hasData: providersQuery.data !== undefined,
+    error: providersQuery.error,
+    onRetry: retryProviders,
+  };
   const encryptedDnsCtx: ProfileEncryptedDnsContext = {
     settings: settingsQuery.data?.settings,
     settingsPending: settingsQuery.isPending,
@@ -2147,15 +2309,20 @@ export function LiveProfileInspector({
         duplicateFrom={duplicateFrom}
         profiles={profiles}
         groups={groups}
+        groupsStatus={groupsStatus}
         bundles={bundles}
+        bundlesStatus={bundlesStatus}
         zones={zones}
+        zonesStatus={zonesStatus}
         zonesPending={zonesQuery.isPending}
         zonesError={zonesQuery.error}
         onRetryZones={retryZones}
         providers={providers}
+        providersStatus={providersStatus}
         providersPending={providersQuery.isPending}
         providersError={providersQuery.error}
         onRetryProviders={retryProviders}
+        onSaveNotice={onSaveNotice}
         go={go}
         dismiss={closeDraft}
       />
@@ -2253,12 +2420,16 @@ export function LiveProfileInspector({
       existingProfiles={profiles}
       resolvedQuery={resolvedQuery}
       groups={groups}
+      groupsStatus={groupsStatus}
       bundles={bundles}
+      bundlesStatus={bundlesStatus}
       zones={zones}
+      zonesStatus={zonesStatus}
       zonesPending={zonesQuery.isPending}
       zonesError={zonesQuery.error}
       onRetryZones={retryZones}
       providers={providers}
+      providersStatus={providersStatus}
       providersPending={providersQuery.isPending}
       providersError={providersQuery.error}
       onRetryProviders={retryProviders}
@@ -2272,6 +2443,7 @@ export function LiveProfileInspector({
           stored: resolvedQuery.data?.stored ?? profile,
         });
       }}
+      onSaveNotice={onSaveNotice}
       go={go}
       dismiss={dismiss}
     />
@@ -2286,6 +2458,12 @@ export function LiveProfileInspector({
         </button>
       </div>
       <div className="panel-body">
+        {saveNotice && saveNotice.warnings.length > 0 && (
+          <ProfileSaveWarningsNote
+            notice={saveNotice}
+            onDismiss={() => onSaveNotice?.(profileId, null)}
+          />
+        )}
         <Panels
           tab={tab}
           setTab={setTab}
