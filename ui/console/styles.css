@@ -4698,6 +4698,9 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
 .enrolment-bar {
   padding: 0 var(--pad) 12px;
 }
+.nested-create-scrim {
+  z-index: 60;
+}
 .nested-create-dialog {
   position: fixed;
   top: 50%;
@@ -4707,6 +4710,10 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
   max-height: calc(100vh - 48px);
   overflow: auto;
   z-index: 60;
+}
+.discard-scrim,
+.discard-dialog {
+  z-index: 80;
 }
 .nested-create-body {
   padding: 16px;

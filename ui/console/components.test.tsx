@@ -1,6 +1,6 @@
 // Component tests for redesigned console views: Browser integration, Backup, LAN CA,
 // System status, TimePicker, draft discard prompts, and revealSetting focus handling.
-import { useState } from "react";
+import { useRef, useState } from "react";
 import "@testing-library/jest-dom/vitest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
@@ -10,6 +10,7 @@ import { Administration, Diagnostics } from "./administration";
 import { BrowserIntegration } from "./browser";
 import { ChartBars, interval as formatInterval, type ChartPoint } from "./charts";
 import { hasDraft, useDiscardPrompt } from "./drafts";
+import { overlayBlocksShortcut } from "./shell";
 import type { DetailProps } from "./inventory";
 import { coreHosts, preset, session, type Data, type Go, type Session, type TimeSpan } from "./model";
 import { EdgePerformance } from "./performance";
@@ -334,6 +335,48 @@ describe("draft guards, TimePicker, and revealSetting accessibility", () => {
     expect(hasDraft()).toBe(false);
     fireEvent.click(screen.getByRole("button", { name: "Leave" }));
     expect(onProceed).toHaveBeenCalledTimes(3);
+  });
+
+  it("scopes hasDraft and useDiscardPrompt to a container so an outer dirty form does not block a clean child", () => {
+    const onProceed = vi.fn();
+    function ScopedHarness() {
+      const childRef = useRef<HTMLDivElement>(null);
+      const [childDirty, setChildDirty] = useState(false);
+      const { guard, dialog } = useDiscardPrompt(childRef);
+      return (
+        <div>
+          <form data-unsaved="">
+            <input aria-label="Parent field" />
+          </form>
+          <div ref={childRef}>
+            <form data-unsaved={childDirty || undefined}>
+              <button type="button" onClick={() => setChildDirty(true)}>
+                Dirty child
+              </button>
+              <button type="button" onClick={() => guard(onProceed)}>
+                Dismiss child
+              </button>
+            </form>
+          </div>
+          {dialog}
+        </div>
+      );
+    }
+
+    render(<ScopedHarness />);
+    expect(hasDraft()).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss child" }));
+    expect(screen.queryByRole("alertdialog", { name: "Discard unsaved changes?" })).not.toBeInTheDocument();
+    expect(onProceed).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Dirty child" }));
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss child" }));
+    const prompt = screen.getByRole("alertdialog", { name: "Discard unsaved changes?" });
+    expect(overlayBlocksShortcut(document.body)).toBe(true);
+    expect(onProceed).toHaveBeenCalledTimes(1);
+    fireEvent.click(within(prompt).getByRole("button", { name: "Discard changes" }));
+    expect(onProceed).toHaveBeenCalledTimes(2);
+    expect(overlayBlocksShortcut(document.body)).toBe(false);
   });
 
   it("lets TimePicker select presets and validates Custom range 1-minute and 72-hour bounds", () => {

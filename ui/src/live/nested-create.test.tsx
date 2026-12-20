@@ -266,6 +266,8 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     await waitFor(() => expect(api.calls.filter((c) => c.method === "POST" && c.path === "/trust-stores")).toHaveLength(2));
 
     fireEvent.click(within(secondChild).getByRole("button", { name: "Close" }));
+    const discardPrompt = await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" });
+    fireEvent.click(within(discardPrompt).getByRole("button", { name: "Discard changes" }));
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create trust store" })).not.toBeInTheDocument());
     await settleDeferred(api, "/trust-stores", () =>
       secondWrite.resolve(reply(422, { error: { code: "invalid", message: "late failure should be ignored" } })),
@@ -562,5 +564,356 @@ describe("nested dependency creation isolates child forms from parent forms", ()
       name: "Corp DoT Updated",
       trust_store: "edit-ca",
     });
+  });
+
+  function clickTopBackdrop() {
+    const backdrops = Array.from(document.querySelectorAll<HTMLElement>(".scrim"));
+    const top = backdrops.at(-1);
+    expect(top).toBeTruthy();
+    if (!top) return;
+    fireEvent.pointerDown(top, { button: 0, pointerType: "mouse" });
+    fireEvent.mouseDown(top, { button: 0 });
+    fireEvent.pointerUp(top, { button: 0, pointerType: "mouse" });
+    fireEvent.mouseUp(top, { button: 0 });
+    fireEvent.click(top);
+  }
+
+  it("protects dirty trust store drafts on Escape, Close, and backdrop while leaving clean dismissal, Cancel, and submit straightforward", async () => {
+    const trustStores: Record<string, unknown>[] = [];
+    const api = mockApi([
+      { method: "GET", path: "/upstreams", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/upstreams/presets", body: [] },
+      listRoute("/trust-stores", trustStores),
+      { method: "GET", path: "/upstream-groups", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
+      {
+        method: "POST",
+        path: "/trust-stores",
+        refuses: true,
+        body: () => reply(422, { error: { code: "invalid", message: "invalid certificate bundle" } }),
+      },
+    ]);
+
+    renderLive("/upstreams");
+    fireEvent.click(await screen.findByRole("button", { name: /New upstream/i }));
+    const parentDialog = await screen.findByRole("dialog", { name: "New upstream" });
+    fireEvent.change(within(parentDialog).getByLabelText("Name"), { target: { value: "Parent DoT" } });
+    const trustTrigger = within(parentDialog).getByRole("combobox", { name: "Trust store" });
+
+    // Clean child form dismisses immediately on Escape, Close, and backdrop even when the parent has edits.
+    await chooseOption("Trust store", "+ Create trust store", parentDialog);
+    const cleanEsc = await screen.findByRole("dialog", { name: "Create trust store" });
+    fireEvent.keyDown(cleanEsc, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create trust store" })).not.toBeInTheDocument());
+    expect(screen.queryByRole("alertdialog", { name: "Discard unsaved changes?" })).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(trustTrigger);
+
+    await chooseOption("Trust store", "+ Create trust store", parentDialog);
+    const cleanClose = await screen.findByRole("dialog", { name: "Create trust store" });
+    fireEvent.click(within(cleanClose).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create trust store" })).not.toBeInTheDocument());
+    expect(screen.queryByRole("alertdialog", { name: "Discard unsaved changes?" })).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(trustTrigger);
+
+    await chooseOption("Trust store", "+ Create trust store", parentDialog);
+    await screen.findByRole("dialog", { name: "Create trust store" });
+    clickTopBackdrop();
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create trust store" })).not.toBeInTheDocument());
+    expect(screen.queryByRole("alertdialog", { name: "Discard unsaved changes?" })).not.toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: "New upstream" })).toBeInTheDocument();
+    expect(document.activeElement).toBe(trustTrigger);
+
+    // Reverting edits back to initial state makes incidental dismissal clean again.
+    await chooseOption("Trust store", "+ Create trust store", parentDialog);
+    const revertedChild = await screen.findByRole("dialog", { name: "Create trust store" });
+    fireEvent.change(within(revertedChild).getByLabelText("Name"), { target: { value: "Temporary CA" } });
+    fireEvent.change(within(revertedChild).getByLabelText("Name"), { target: { value: "" } });
+    fireEvent.keyDown(revertedChild, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create trust store" })).not.toBeInTheDocument());
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(trustTrigger);
+
+    // Dirty child form prompts on Escape, Close, and backdrop, including after a failed save.
+    await chooseOption("Trust store", "+ Create trust store", parentDialog);
+    const dirtyChild = await screen.findByRole("dialog", { name: "Create trust store" });
+    const nameInput = within(dirtyChild).getByLabelText<HTMLInputElement>("Name");
+    nameInput.focus();
+    fireEvent.change(nameInput, { target: { value: "Draft CA" } });
+    fireEvent.change(within(dirtyChild).getByLabelText("Additional CA certificates (PEM)"), {
+      target: { value: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----" },
+    });
+
+    // Trigger a failed server save; child stays dirty and keeps the error.
+    fireEvent.click(within(dirtyChild).getByRole("button", { name: "Create trust store" }));
+    expect(await within(dirtyChild).findByText(/invalid certificate bundle/i)).toBeInTheDocument();
+    expect(api.calls.filter((c) => c.method === "POST" && c.path === "/trust-stores")).toHaveLength(1);
+
+    // 1. Escape -> Keep editing restores focus inside the child and preserves inputs + error.
+    nameInput.focus();
+    fireEvent.keyDown(nameInput, { key: "Escape" });
+    const prompt1 = await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" });
+    fireEvent.click(within(prompt1).getByRole("button", { name: "Keep editing" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+    expect(screen.getByRole("dialog", { name: "Create trust store" })).toBeInTheDocument();
+    expect(within(dirtyChild).getByLabelText<HTMLInputElement>("Name").value).toBe("Draft CA");
+    expect(within(dirtyChild).getByText(/invalid certificate bundle/i)).toBeInTheDocument();
+    expect(dirtyChild.contains(document.activeElement)).toBe(true);
+
+    // 2. Close button -> Escape on discard prompt keeps editing.
+    fireEvent.click(within(dirtyChild).getByRole("button", { name: "Close" }));
+    const prompt2 = await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" });
+    fireEvent.keyDown(prompt2, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+    expect(screen.getByRole("dialog", { name: "Create trust store" })).toBeInTheDocument();
+    expect(within(dirtyChild).getByLabelText<HTMLInputElement>("Name").value).toBe("Draft CA");
+
+    // 3. Backdrop click -> Keep editing keeps child open, then Backdrop -> Discard changes closes child and restores parent focus.
+    clickTopBackdrop();
+    const prompt3 = await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" });
+    fireEvent.click(within(prompt3).getByRole("button", { name: "Keep editing" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+    expect(screen.getByRole("dialog", { name: "Create trust store" })).toBeInTheDocument();
+
+    clickTopBackdrop();
+    const prompt4 = await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" });
+    fireEvent.click(within(prompt4).getByRole("button", { name: "Discard changes" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create trust store" })).not.toBeInTheDocument());
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: "New upstream" })).toBeInTheDocument();
+    expect(within(parentDialog).getByLabelText<HTMLInputElement>("Name").value).toBe("Parent DoT");
+    expect(within(parentDialog).getByRole("combobox", { name: "Trust store" })).toHaveTextContent("Public roots (Mozilla)");
+    expect(document.activeElement).toBe(trustTrigger);
+    expect(api.calls.filter((c) => c.method === "POST" && c.path === "/upstreams")).toHaveLength(0);
+
+    // Explicit Cancel on a dirty child closes directly without prompting and restores parent focus.
+    await chooseOption("Trust store", "+ Create trust store", parentDialog);
+    const cancelDirty = await screen.findByRole("dialog", { name: "Create trust store" });
+    fireEvent.change(within(cancelDirty).getByLabelText("Name"), { target: { value: "Explicit Cancel CA" } });
+    fireEvent.click(within(cancelDirty).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create trust store" })).not.toBeInTheDocument());
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(trustTrigger);
+  });
+
+  it("closes both dialogs and selects the new dependency when an in-flight submit succeeds while the discard prompt is open", async () => {
+    const trustStores: Record<string, unknown>[] = [];
+    const pendingCreate = deferred<unknown>();
+
+    const api = mockApi([
+      { method: "GET", path: "/upstreams", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/upstreams/presets", body: [] },
+      listRoute("/trust-stores", trustStores),
+      { method: "GET", path: "/upstream-groups", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
+      {
+        method: "POST",
+        path: "/trust-stores",
+        body: async (c: Call) => {
+          const body = c.body as Record<string, unknown>;
+          await pendingCreate.promise;
+          trustStores.push(body);
+          return reply(201, { id: body.id, entity: body, warnings: [] });
+        },
+      },
+    ]);
+
+    renderLive("/upstreams");
+    fireEvent.click(await screen.findByRole("button", { name: /New upstream/i }));
+    const parentDialog = await screen.findByRole("dialog", { name: "New upstream" });
+    const trustTrigger = within(parentDialog).getByRole("combobox", { name: "Trust store" });
+
+    await chooseOption("Trust store", "+ Create trust store", parentDialog);
+    const childDialog = await screen.findByRole("dialog", { name: "Create trust store" });
+    fireEvent.change(within(childDialog).getByLabelText("Name"), { target: { value: "Raced CA" } });
+    fireEvent.click(within(childDialog).getByRole("button", { name: "Create trust store" }));
+    await waitFor(() => expect(api.calls.filter((c) => c.method === "POST" && c.path === "/trust-stores")).toHaveLength(1));
+
+    // Open discard prompt while the create request is still in flight, then let the save succeed.
+    fireEvent.keyDown(childDialog, { key: "Escape" });
+    expect(await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" })).toBeInTheDocument();
+
+    await settleDeferred(api, "/trust-stores", () => pendingCreate.resolve(undefined));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create trust store" })).not.toBeInTheDocument());
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    expect(within(parentDialog).getByRole("combobox", { name: "Trust store" })).toHaveTextContent("Raced CA");
+    expect(document.activeElement).toBe(trustTrigger);
+  });
+
+  it("isolates two-level nested proxy dismissal inside a nested upstream group and guards zone group creation", async () => {
+    const groups: Record<string, unknown>[] = [];
+    mockApi([
+      { method: "GET", path: "/lookup-providers", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/lookup-modules", body: [] },
+      listRoute("/upstream-groups", groups),
+      { method: "GET", path: "/upstream-groups/presets", body: [] },
+      { method: "GET", path: "/upstreams", body: { items: [CORP_DOT_UPSTREAM], next_cursor: null } },
+      { method: "GET", path: "/proxies", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/secrets", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/trust-stores", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/forward-zones", body: { items: [], next_cursor: null } },
+    ]);
+
+    renderLive("/lookups");
+    fireEvent.click(await screen.findByRole("button", { name: /New lookup provider/i }));
+    const lookupDialog = await screen.findByRole("dialog", { name: "New lookup provider" });
+    await chooseOption("Module", "HTTP JSON API (http_json)", lookupDialog);
+
+    await chooseOption("DNS group", "+ Create upstream group", lookupDialog);
+    const groupDialog = await screen.findByRole("dialog", { name: "Create upstream group" });
+    fireEvent.change(within(groupDialog).getByLabelText("Name"), { target: { value: "Outer Group" } });
+    await chooseOption("Add upstream", "Corp DoT (DOT · 198.51.100.10:853)", groupDialog);
+
+    // Open a second-level nested proxy dialog inside the nested upstream group dialog.
+    const innerProxyTrigger = within(groupDialog).getByRole("combobox", { name: "Outbound proxy" });
+    await chooseOption("Outbound proxy", "+ Create proxy", groupDialog);
+    const proxyDialog = await screen.findByRole("dialog", { name: "Create proxy" });
+    fireEvent.change(within(proxyDialog).getByLabelText("Name"), { target: { value: "Inner Proxy" } });
+
+    // Escape on inner proxy prompts only for the proxy and leaves the group dialog untouched.
+    fireEvent.keyDown(proxyDialog, { key: "Escape" });
+    const innerPrompt1 = await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" });
+    fireEvent.click(within(innerPrompt1).getByRole("button", { name: "Keep editing" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+    expect(within(proxyDialog).getByLabelText<HTMLInputElement>("Name").value).toBe("Inner Proxy");
+
+    // Backdrop click on inner proxy -> Discard changes closes only Create proxy, leaving Outer Group intact.
+    clickTopBackdrop();
+    const innerPrompt2 = await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" });
+    fireEvent.click(within(innerPrompt2).getByRole("button", { name: "Discard changes" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create proxy" })).not.toBeInTheDocument());
+    expect(screen.getByRole("dialog", { name: "Create upstream group" })).toBeInTheDocument();
+    expect(within(groupDialog).getByLabelText<HTMLInputElement>("Name").value).toBe("Outer Group");
+    expect(document.activeElement).toBe(innerProxyTrigger);
+  });
+
+  it("protects a dirty New upstream group dialog opened from a forward zone draft", async () => {
+    mockApi([
+      { method: "GET", path: "/forward-zones", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/upstream-groups", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/upstream-groups/presets", body: [] },
+      { method: "GET", path: "/upstreams", body: { items: [CORP_DOT_UPSTREAM], next_cursor: null } },
+      { method: "GET", path: "/proxies", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
+    ]);
+
+    renderLive("/new/zones");
+    const zoneInput = await screen.findByLabelText("DNS zone");
+    fireEvent.change(zoneInput, { target: { value: "corp.internal" } });
+
+    await chooseOption("Upstream group", "+ Create upstream group");
+    const groupDialog = await screen.findByRole("dialog", { name: "New upstream group" });
+    fireEvent.change(within(groupDialog).getByLabelText("Name"), { target: { value: "Zone Group" } });
+
+    fireEvent.keyDown(groupDialog, { key: "Escape" });
+    const prompt = await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" });
+    fireEvent.click(within(prompt).getByRole("button", { name: "Keep editing" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+    expect(within(groupDialog).getByLabelText<HTMLInputElement>("Name").value).toBe("Zone Group");
+
+    fireEvent.click(within(groupDialog).getByRole("button", { name: "Close dialog" }));
+    const prompt2 = await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" });
+    fireEvent.click(within(prompt2).getByRole("button", { name: "Discard changes" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "New upstream group" })).not.toBeInTheDocument());
+    expect(screen.getByLabelText<HTMLInputElement>("DNS zone").value).toBe("corp.internal");
+  });
+
+  it("protects dirty nested secret, proxy, and upstream group dialogs and leaves clean or successful flows unprompted", async () => {
+    const secrets: Record<string, unknown>[] = [];
+    const proxies: Record<string, unknown>[] = [];
+    const groups: Record<string, unknown>[] = [];
+
+    mockApi([
+      { method: "GET", path: "/lookup-providers", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/lookup-modules", body: [] },
+      listRoute("/upstream-groups", groups),
+      { method: "GET", path: "/upstream-groups/presets", body: [] },
+      { method: "GET", path: "/upstreams", body: { items: [CORP_DOT_UPSTREAM], next_cursor: null } },
+      listRoute("/proxies", proxies),
+      { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
+      listRoute("/secrets", secrets),
+      { method: "GET", path: "/trust-stores", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/forward-zones", body: { items: [], next_cursor: null } },
+      {
+        method: "PUT",
+        path: /^\/secrets\/[^/]+$/,
+        refuses: true,
+        body: () => reply(500, { error: { code: "internal", message: "secret save failed" } }),
+      },
+      createEntityRoute("/proxies", proxies),
+      createEntityRoute("/upstream-groups", groups),
+    ]);
+
+    renderLive("/lookups");
+    fireEvent.click(await screen.findByRole("button", { name: /New lookup provider/i }));
+    const parentDialog = await screen.findByRole("dialog", { name: "New lookup provider" });
+    fireEvent.change(within(parentDialog).getByLabelText("Name"), { target: { value: "Intel API" } });
+    await chooseOption("Module", "HTTP JSON API (http_json)", parentDialog);
+
+    // 1. Secret flow: dirty + failed save -> Escape prompts -> Keep editing -> Close -> Discard changes.
+    const secretTrigger = within(parentDialog).getByRole("combobox", { name: "Insert secret header" });
+    await chooseOption("Insert secret header", "+ Create secret", parentDialog);
+    const secretDialog = await screen.findByRole("dialog", { name: "Create secret" });
+    fireEvent.change(within(secretDialog).getByLabelText("Display name"), { target: { value: "API Key" } });
+    fireEvent.change(within(secretDialog).getByLabelText("Secret value"), { target: { value: "s3cr3t" } });
+    fireEvent.click(within(secretDialog).getByRole("button", { name: "Create secret" }));
+    expect(await within(secretDialog).findByText(/secret save failed/i)).toBeInTheDocument();
+
+    fireEvent.keyDown(secretDialog, { key: "Escape" });
+    const secretPrompt1 = await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" });
+    fireEvent.click(within(secretPrompt1).getByRole("button", { name: "Keep editing" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+    expect(within(secretDialog).getByLabelText<HTMLInputElement>("Display name").value).toBe("API Key");
+
+    fireEvent.click(within(secretDialog).getByRole("button", { name: "Close" }));
+    const secretPrompt2 = await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" });
+    fireEvent.click(within(secretPrompt2).getByRole("button", { name: "Discard changes" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create secret" })).not.toBeInTheDocument());
+    expect(document.activeElement).toBe(secretTrigger);
+
+    // 2. Proxy flow: dirty -> backdrop prompts -> Discard changes; then clean -> Escape closes directly.
+    const proxyTrigger = within(parentDialog).getByRole("combobox", { name: "Outbound proxy" });
+    await chooseOption("Outbound proxy", "+ Create proxy", parentDialog);
+    const proxyDialog = await screen.findByRole("dialog", { name: "Create proxy" });
+    fireEvent.change(within(proxyDialog).getByLabelText("Name"), { target: { value: "Draft Proxy" } });
+    clickTopBackdrop();
+    const proxyPrompt = await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" });
+    fireEvent.click(within(proxyPrompt).getByRole("button", { name: "Discard changes" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create proxy" })).not.toBeInTheDocument());
+    expect(document.activeElement).toBe(proxyTrigger);
+
+    await chooseOption("Outbound proxy", "+ Create proxy", parentDialog);
+    const cleanProxy = await screen.findByRole("dialog", { name: "Create proxy" });
+    fireEvent.keyDown(cleanProxy, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create proxy" })).not.toBeInTheDocument());
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+
+    // 3. Upstream group flow: clean Escape closes directly; dirty Escape prompts -> Keep editing -> successful submit closes without prompt.
+    const groupTrigger = within(parentDialog).getByRole("combobox", { name: "DNS group" });
+    await chooseOption("DNS group", "+ Create upstream group", parentDialog);
+    const cleanGroup = await screen.findByRole("dialog", { name: "Create upstream group" });
+    fireEvent.keyDown(cleanGroup, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create upstream group" })).not.toBeInTheDocument());
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(groupTrigger);
+
+    await chooseOption("DNS group", "+ Create upstream group", parentDialog);
+    const dirtyGroup = await screen.findByRole("dialog", { name: "Create upstream group" });
+    fireEvent.change(within(dirtyGroup).getByLabelText("Name"), { target: { value: "Lookup DoT" } });
+    await chooseOption("Add upstream", "Corp DoT (DOT · 198.51.100.10:853)", dirtyGroup);
+    fireEvent.keyDown(dirtyGroup, { key: "Escape" });
+    const groupPrompt = await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" });
+    fireEvent.click(within(groupPrompt).getByRole("button", { name: "Keep editing" }));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+    expect(within(dirtyGroup).getByLabelText<HTMLInputElement>("Name").value).toBe("Lookup DoT");
+
+    fireEvent.click(within(dirtyGroup).getByRole("button", { name: "Create upstream group" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create upstream group" })).not.toBeInTheDocument());
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    expect(within(parentDialog).getByRole("combobox", { name: "DNS group" })).toHaveTextContent("Lookup DoT");
+    expect(within(parentDialog).getByLabelText<HTMLInputElement>("Name").value).toBe("Intel API");
+    expect(document.activeElement).toBe(groupTrigger);
   });
 });

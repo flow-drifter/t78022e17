@@ -1,4 +1,4 @@
-import { useId, useMemo, useRef, useState, type ReactNode, type SyntheticEvent } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode, type SyntheticEvent } from "react";
 import { Autocomplete } from "@base-ui/react/autocomplete";
 import { Dialog } from "@base-ui/react/dialog";
 import { ArrowDown, ArrowUp, ChevronDown, Globe, Layers, Plus, Server, X } from "lucide-react";
@@ -57,6 +57,7 @@ import {
   type Dependency,
   type FactRow,
 } from "../../console/primitives";
+import { useDiscardPrompt } from "../../console/drafts";
 import { fmt, lowerLabel, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import {
   classifyLiveDnsGroups,
@@ -1975,8 +1976,18 @@ export function UpstreamGroupCreateForm({
     }
   }
 
+  const dirty =
+    idOverride !== "" ||
+    draft.name !== "" ||
+    draft.preset !== null ||
+    draft.exclude.length > 0 ||
+    draft.upstreams.length > 0 ||
+    draft.strategy !== undefined ||
+    draft.optimistic !== undefined ||
+    draft.proxy !== undefined;
+
   return (
-    <form className={formClassName} noValidate onSubmit={(e) => void handleSubmit(e)}>
+    <form className={formClassName} data-unsaved={dirty || undefined} noValidate onSubmit={(e) => void handleSubmit(e)}>
       <div className="field">
         <label htmlFor={`${fieldPrefix}-name`}>Name</label>
         <input
@@ -2064,30 +2075,79 @@ export function NewUpstreamGroupDialog({
   onOpenChange: (open: boolean) => void;
   onCreated: (id: string) => void;
 }>) {
+  const popupRef = useRef<HTMLDivElement>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const lastFocusedRef = useRef<HTMLElement | null>(null);
+  const discardingRef = useRef(false);
+  const { guard, clear: clearDiscard, dialog: discardDialog } = useDiscardPrompt(bodyRef, {
+    finalFocus: () => {
+      if (discardingRef.current) return false;
+      const last = lastFocusedRef.current;
+      if (last?.isConnected && popupRef.current?.contains(last)) return last;
+      return popupRef.current;
+    },
+  });
+
+  useEffect(() => {
+    if (!open) {
+      discardingRef.current = false;
+      clearDiscard();
+    }
+  }, [open, clearDiscard]);
+
+  function closeNow() {
+    discardingRef.current = true;
+    clearDiscard();
+    onOpenChange(false);
+  }
+
   return (
-    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+    <Dialog.Root
+      open={open}
+      onOpenChange={(next, details) => {
+        if (next) {
+          discardingRef.current = false;
+          onOpenChange(true);
+          return;
+        }
+        if (!guard(closeNow)) {
+          details.cancel();
+        }
+      }}
+    >
       <Dialog.Portal>
-        <Dialog.Backdrop className="scrim" />
-        <Dialog.Popup className="popup editor">
+        <Dialog.Backdrop forceRender className="scrim" />
+        <Dialog.Popup
+          ref={popupRef}
+          className="popup editor"
+          onFocusCapture={(e) => {
+            if (e.target instanceof HTMLElement && popupRef.current?.contains(e.target)) {
+              lastFocusedRef.current = e.target;
+            }
+          }}
+        >
           <div className="editor-head">
             <Dialog.Title>New upstream group</Dialog.Title>
             <Dialog.Close className="icon" aria-label="Close dialog">
               <X />
             </Dialog.Close>
           </div>
-          {open && (
-            <UpstreamGroupCreateForm
-              submitLabel="Create group"
-              footerClassName="editor-footer"
-              onCreated={(id) => {
-                onOpenChange(false);
-                onCreated(id);
-              }}
-              onCancel={() => onOpenChange(false)}
-            />
-          )}
+          <div ref={bodyRef}>
+            {open && (
+              <UpstreamGroupCreateForm
+                submitLabel="Create group"
+                footerClassName="editor-footer"
+                onCreated={(id) => {
+                  closeNow();
+                  onCreated(id);
+                }}
+                onCancel={closeNow}
+              />
+            )}
+          </div>
         </Dialog.Popup>
       </Dialog.Portal>
+      {discardDialog}
     </Dialog.Root>
   );
 }
