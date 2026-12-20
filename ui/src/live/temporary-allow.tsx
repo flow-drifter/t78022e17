@@ -560,9 +560,12 @@ async function submitTempAllowGrant(params: {
         subdomains,
       },
     });
-    qc.setQueryData<AllowGrant[]>(
+    qc.setQueryData<{ items: AllowGrant[]; truncated: boolean }>(
       qk.allowGrants({ edge: detail.edge, record: detail.id, state: "all" }),
-      (prev) => upsertAllowGrant(prev, answer.grant),
+      (prev) => ({
+        items: upsertAllowGrant(prev?.items, answer.grant),
+        truncated: prev?.truncated ?? false,
+      }),
     );
     if (!answer.created) {
       onExistingGrant?.({

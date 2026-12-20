@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient, type Query, type QueryClient } from "@tanstack/react-query";
-import { fetchAllPages } from "@/api/entities";
+import { fetchAllPagesWithMeta } from "@/api/entities";
 import { client, unwrap } from "@/api/http";
 import type {
   AllowGrant,
@@ -283,26 +283,110 @@ export function useUnifiProfileUsage(
   });
 }
 
-export function useTempAllows(params: { state?: "active" | "all" | "recent"; edge?: string; device?: string } = {}) {
+function tempAllowsPageQuery(
+  state: "active" | "all" | "recent" | undefined,
+  edge: string | undefined,
+  device: string | undefined,
+  cursor?: string,
+) {
+  return {
+    cursor,
+    limit: 500,
+    ...(state ? { state } : {}),
+    ...(edge ? { edge } : {}),
+    ...(device ? { device } : {}),
+  };
+}
+
+export function useTempAllowsResult(
+  params: { state?: "active" | "all" | "recent"; edge?: string; device?: string } = {},
+  opts: { enabled?: boolean } = {},
+) {
+  const { state, edge, device } = params;
   return useQuery({
-    queryKey: [...qk.tempAllows, params.state ?? "all", params.edge, params.device] as const,
+    queryKey: [...qk.tempAllows, state ?? "all", edge, device] as const,
     queryFn: ({ signal }) =>
-      fetchAllPages<TempAllowView>((cursor) =>
+      fetchAllPagesWithMeta<TempAllowView>((cursor) =>
         unwrap(
           client.GET("/api/ui/v1/temp-allows", {
-            params: {
-              query: {
-                cursor,
-                limit: 500,
-                ...(params.state ? { state: params.state } : {}),
-                ...(params.edge ? { edge: params.edge } : {}),
-                ...(params.device ? { device: params.device } : {}),
-              },
-            },
+            params: { query: tempAllowsPageQuery(state, edge, device, cursor) },
             signal,
           }),
         ),
       ),
+    enabled: opts.enabled ?? true,
+  });
+}
+
+export function useTempAllows(
+  params: { state?: "active" | "all" | "recent"; edge?: string; device?: string } = {},
+  opts: { enabled?: boolean } = {},
+) {
+  const { state, edge, device } = params;
+  return useQuery({
+    queryKey: [...qk.tempAllows, state ?? "all", edge, device] as const,
+    queryFn: ({ signal }) =>
+      fetchAllPagesWithMeta<TempAllowView>((cursor) =>
+        unwrap(
+          client.GET("/api/ui/v1/temp-allows", {
+            params: { query: tempAllowsPageQuery(state, edge, device, cursor) },
+            signal,
+          }),
+        ),
+      ),
+    select: (result) => result.items,
+    enabled: opts.enabled ?? true,
+  });
+}
+
+function allowGrantsPageQuery(
+  edge: string | undefined,
+  record: string | undefined,
+  state: "requested" | "made" | "refused" | "expired" | "revoked" | undefined,
+  cursor?: string,
+) {
+  return {
+    cursor,
+    limit: 500,
+    ...(edge ? { edge } : {}),
+    ...(record ? { record } : {}),
+    ...(state ? { state } : {}),
+  };
+}
+
+function allowGrantsQueryKey(
+  edge: string | undefined,
+  record: string | undefined,
+  state: "requested" | "made" | "refused" | "expired" | "revoked" | undefined,
+) {
+  return qk.allowGrants(
+    record
+      ? { edge: edge ?? "", record, state: state ?? "all" }
+      : { edge: edge ?? "", state: state ?? "all" },
+  );
+}
+
+export function useAllowGrantsResult(
+  params: {
+    edge?: string;
+    record?: string;
+    state?: "requested" | "made" | "refused" | "expired" | "revoked";
+  } = {},
+  opts: { enabled?: boolean } = {},
+) {
+  const { edge, record, state } = params;
+  return useQuery({
+    queryKey: allowGrantsQueryKey(edge, record, state),
+    queryFn: ({ signal }) =>
+      fetchAllPagesWithMeta<AllowGrant>((cursor) =>
+        unwrap(
+          client.GET("/api/ui/v1/allow-grants", {
+            params: { query: allowGrantsPageQuery(edge, record, state, cursor) },
+            signal,
+          }),
+        ),
+      ),
+    enabled: opts.enabled ?? true,
   });
 }
 
@@ -314,30 +398,19 @@ export function useAllowGrants(
   } = {},
   opts: { enabled?: boolean } = {},
 ) {
-  const queryKey = qk.allowGrants(
-    params.record
-      ? { edge: params.edge ?? "", record: params.record, state: params.state ?? "all" }
-      : { edge: params.edge ?? "", state: params.state ?? "all" },
-  );
+  const { edge, record, state } = params;
   return useQuery({
-    queryKey,
+    queryKey: allowGrantsQueryKey(edge, record, state),
     queryFn: ({ signal }) =>
-      fetchAllPages<AllowGrant>((cursor) =>
+      fetchAllPagesWithMeta<AllowGrant>((cursor) =>
         unwrap(
           client.GET("/api/ui/v1/allow-grants", {
-            params: {
-              query: {
-                cursor,
-                limit: 500,
-                ...(params.edge ? { edge: params.edge } : {}),
-                ...(params.record ? { record: params.record } : {}),
-                ...(params.state ? { state: params.state } : {}),
-              },
-            },
+            params: { query: allowGrantsPageQuery(edge, record, state, cursor) },
             signal,
           }),
         ),
       ),
+    select: (result) => result.items,
     enabled: opts.enabled ?? true,
   });
 }

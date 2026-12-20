@@ -13094,6 +13094,10 @@ export type ListDevicesData = {
          */
         limit?: number;
         /**
+         * Split MAC-identified devices into one row per gateway instead of combining counts across gateways.
+         */
+        per_edge?: boolean;
+        /**
          * Devices whose records in the range name this profile.
          */
         profile?: string;

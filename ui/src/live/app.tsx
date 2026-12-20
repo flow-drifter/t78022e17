@@ -11,7 +11,7 @@ import {
 } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Dialog } from "@base-ui/react/dialog";
-import { ArrowLeft, Search, X } from "lucide-react";
+import { ArrowLeft, MonitorSmartphone, Router, Search, X } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
 import type { ConnectionState } from "@/api/events";
 import { useAlertCounts, useAllAlerts, useAttention } from "@/api/queries/alerts";
@@ -20,6 +20,7 @@ import { useEdges, usePendingEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
 import { useSeenDevices } from "@/api/queries/telemetry";
 import {
+  useKnownDevices,
   useUnifiBindings,
   useUnifiClients,
   useUnifiDevices,
@@ -31,7 +32,7 @@ import { hasDraft, useDiscardPrompt } from "../../console/drafts";
 import { handleFinderInputKey } from "../../console/finder-input";
 import { icons } from "../../console/icons";
 import { ShellOverlayContext, useShellOverlay } from "../../console/overlay-context";
-import { AlertIcon, Note, Toggle } from "../../console/primitives";
+import { AlertIcon, LinkRow, Note, Section, Toggle } from "../../console/primitives";
 import {
   cleanLiveFilters,
   link,
@@ -58,6 +59,7 @@ import { BackupTransferBanner, hasVisibleBackupBanner, useLiveBackupTransferLife
 import { useBackupTransfer } from "./backup-transfer";
 import { LiveBrowserPage } from "./browser";
 import { LiveBundleInspector, LiveBundlesPage } from "./bundles";
+import { resolveCrossInventoryDevice } from "./client-model";
 import { LiveClientInspector, LiveClientsPage } from "./clients";
 import { LiveDiagnosticsPage } from "./diagnostics";
 import { LiveUnifiInspector, LiveUnifiPage } from "./edges";
@@ -87,6 +89,7 @@ import {
 import { LiveQueryInspector } from "./query-inspector";
 import { LiveQueueInspector, LiveQueuesPage } from "./queues";
 import { LiveBackupPage, LiveLanCaPage } from "./recovery";
+import { ReadErrorNote } from "./read-note";
 import { NotFoundPage } from "./resources";
 import { LiveSecretInspector, LiveSecretsPage } from "./secrets";
 import { LiveSettingsPage } from "./settings";
@@ -193,7 +196,7 @@ function LiveFinder({
   const unifiDevicesQuery = useUnifiDevices();
   const unifiClientsQuery = useUnifiClients();
   const seenQuery = useSeenDevices(
-    { q: debouncedTrimmed, limit: 100 },
+    { q: debouncedTrimmed, per_edge: true, limit: 100 },
     { enabled: !chosen && debouncedTrimmed.length > 0, keepPrevious: true },
   );
   const settingsQuery = useSettings();
@@ -482,11 +485,116 @@ function LiveBanners({
   );
 }
 
+function LiveDeviceResolver({
+  deviceId,
+  edgeFilter,
+  range,
+  go,
+  onReplaceTarget,
+}: Readonly<{
+  deviceId: string;
+  edgeFilter?: string;
+  range: TimeSpan;
+  go: Go;
+  onReplaceTarget: (page: "clients" | "unifi", id: string, nextRange?: TimeSpan) => void;
+}>) {
+  const knownQuery = useKnownDevices();
+  const edgesQuery = useEdges();
+
+  const resolution = useMemo(
+    () =>
+      knownQuery.data
+        ? resolveCrossInventoryDevice(deviceId, edgeFilter, knownQuery.data, edgesQuery.data)
+        : null,
+    [deviceId, edgeFilter, knownQuery.data, edgesQuery.data],
+  );
+
+  const uniqueTarget = resolution?.kind === "unique" ? resolution.target : null;
+  const readyToRedirect = Boolean(uniqueTarget && (!uniqueTarget.known.unifi_device || edgesQuery.data !== undefined));
+
+  useEffect(() => {
+    if (!readyToRedirect || !uniqueTarget) return;
+    onReplaceTarget(uniqueTarget.destination.page, uniqueTarget.destination.id, range);
+  }, [readyToRedirect, uniqueTarget, onReplaceTarget, range]);
+
+  if (knownQuery.error) {
+    return (
+      <div className="log-gap">
+        <ReadErrorNote
+          title="Could not resolve device link"
+          error={knownQuery.error}
+          retrying={knownQuery.isFetching}
+          onRetry={() => void knownQuery.refetch()}
+        />
+      </div>
+    );
+  }
+
+  if (knownQuery.isPending || !resolution || readyToRedirect) {
+    return <p className="log-empty">Resolving device…</p>;
+  }
+
+  if (resolution.kind === "ambiguous") {
+    return (
+      <div className="log-gap">
+        <Note severity="warning" title="Multiple gateways list this device ID">
+          <p>
+            Identifier <code>{escapeControl(deviceId)}</code> matches devices on more than one gateway. Choose the
+            gateway you want to inspect.
+          </p>
+        </Note>
+        <Section title="Matching devices">
+          {resolution.candidates.map((c) => (
+            <LinkRow
+              key={`${c.known.edge}:${c.known.id}:${c.known.mac}`}
+              go={go}
+              page={c.destination.page}
+              id={c.destination.id}
+              label={c.destination.label}
+              meta={`${c.destination.meta} · ${c.edgeLabel} · ${escapeControl(c.known.mac)}`}
+              icon={c.destination.page === "clients" ? <MonitorSmartphone size={16} /> : <Router size={16} />}
+            />
+          ))}
+        </Section>
+      </div>
+    );
+  }
+
+  return (
+    <div className="log-gap">
+      <Note severity="warning" title="Device not found">
+        <p>
+          No gateway controller currently lists device <code>{escapeControl(deviceId)}</code>
+          {edgeFilter ? ` on gateway ${escapeControl(edgeFilter)}` : ""}.
+        </p>
+      </Note>
+      <Section title="Browse inventories">
+        <LinkRow
+          go={go}
+          page="clients"
+          label="Open Client Devices"
+          meta="Clients"
+          icon={<MonitorSmartphone size={16} />}
+        />
+        <LinkRow
+          go={go}
+          page="unifi"
+          label="Open UniFi Devices"
+          meta="Gateways and equipment"
+          icon={<Router size={16} />}
+        />
+      </Section>
+    </div>
+  );
+}
+
 function LiveInspectorContent({
   page,
   id,
   tab,
   copy,
+  field,
+  revealSeq,
   filters,
   setTab,
   selectCopy,
@@ -502,6 +610,8 @@ function LiveInspectorContent({
   id: string;
   tab: string;
   copy?: string;
+  field?: string;
+  revealSeq: number;
   filters?: LiveFilters;
   setTab: SelectTab;
   selectCopy: SelectCopy;
@@ -560,6 +670,8 @@ function LiveInspectorContent({
           key={id}
           clientKey={id}
           tab={tab}
+          field={field}
+          revealSeq={revealSeq}
           setTab={setTab}
           range={range}
           onRangeChange={onRangeChange}
@@ -637,6 +749,7 @@ function LivePageContent({
   rowLink,
   selectRow,
   updateRoute,
+  replaceDeviceTarget,
 }: Readonly<{
   route: LiveRoute;
   revealSeq: number;
@@ -650,9 +763,21 @@ function LivePageContent({
   rowLink: (targetPage: Page) => (rowId: string) => LinkProps;
   selectRow: (targetPage: Page) => (rowId: string) => void;
   updateRoute: (patch: { search?: string; filters?: LiveFilters }, replace?: boolean) => void;
+  replaceDeviceTarget: (page: "clients" | "unifi", id: string, nextRange?: TimeSpan) => void;
 }>) {
-  const { page, id, field, search, filters, notFound } = route;
+  const { page, id, deviceResolveId, field, search, filters, notFound } = route;
   if (notFound) return <NotFoundPage path={notFound} go={go} />;
+  if (deviceResolveId) {
+    return (
+      <LiveDeviceResolver
+        deviceId={deviceResolveId}
+        edgeFilter={filters?.edge}
+        range={range}
+        go={go}
+        onReplaceTarget={replaceDeviceTarget}
+      />
+    );
+  }
   const onSearchChange = (next: string) => updateRoute({ search: next });
   switch (page) {
     case "overview":
@@ -1120,6 +1245,24 @@ function useLiveRouter(
     [route, applyCommittedRoute],
   );
 
+  const replaceDeviceTarget = useCallback(
+    (targetPage: "clients" | "unifi", targetId: string, nextRange?: TimeSpan) => {
+      const carried = nextRange && nextRange.hours !== DEFAULT_PRESET_HOURS ? nextRange : undefined;
+      applyCommittedRoute(
+        latestRouteRef.current,
+        {
+          page: targetPage,
+          id: targetId,
+          search: "",
+          ...(carried ? { range: carried } : {}),
+        },
+        true,
+        false,
+      );
+    },
+    [applyCommittedRoute],
+  );
+
   const pauseQueriesFollow = useCallback(() => setQueriesFollow(false), []);
 
   const setQueriesFollowEnabled = useCallback(
@@ -1319,6 +1462,7 @@ function useLiveRouter(
     rowLink,
     selectRow,
     updateRoute,
+    replaceDeviceTarget,
   };
 }
 
@@ -1497,6 +1641,7 @@ function LiveAuthenticatedShell({
     rowLink,
     selectRow,
     updateRoute,
+    replaceDeviceTarget,
   } = useLiveRouter(
     active,
     guardNavigation,
@@ -1588,6 +1733,8 @@ function LiveAuthenticatedShell({
           id={id}
           tab={tab}
           copy={route.copy}
+          field={route.field}
+          revealSeq={revealSeq}
           filters={route.filters}
           setTab={setTab}
           selectCopy={selectCopy}
@@ -1702,6 +1849,7 @@ function LiveAuthenticatedShell({
         rowLink={rowLink}
         selectRow={selectRow}
         updateRoute={updateRoute}
+        replaceDeviceTarget={replaceDeviceTarget}
       />
     </ConsoleShell>
   );

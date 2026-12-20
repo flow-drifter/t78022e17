@@ -249,6 +249,8 @@ export function parseDiagSourceId(raw: string | undefined): DiagSourceRef {
 export interface LiveRoute {
   page: Page;
   id?: string;
+  /** Cross-inventory device lookup (`/devices/<id>`), resolved against Core's known devices. */
+  deviceResolveId?: string;
   search: string;
   filters?: LiveFilters;
   tab?: string;
@@ -364,6 +366,15 @@ export function readLiveRoute(loc: Pick<Location, "pathname" | "search"> = windo
     return { page, id: CREATE_ID, tab: undefined, search, ...routeQueryState(page, params) };
   }
 
+  if (segments.length === 2 && first === "devices" && second) {
+    return {
+      page: "clients",
+      deviceResolveId: second,
+      search,
+      ...routeQueryState("clients", params),
+    };
+  }
+
   if (!Object.hasOwn(pages, first)) {
     const range = parseRangeSearchOptional(params);
     return { page: "overview", search, ...(range ? { range } : {}), notFound: "/" + rawPath };
@@ -422,8 +433,11 @@ function livePathSegments(
   return [page, id, mode, liveFourthSegment(page, mode, field, copy)];
 }
 
-export function livePathOf({ page, id, search, filters, tab, field, copy, range }: LiveRoute): string {
+export function livePathOf({ page, id, deviceResolveId, search, filters, tab, field, copy, range }: LiveRoute): string {
   const query = liveQueryString(page, search, filters, range);
+  if (deviceResolveId) {
+    return `/devices/${encodeURIComponent(deviceResolveId)}` + query;
+  }
   if (id === CREATE_ID && LIVE_CREATE_PAGES.has(page)) {
     return `/new/${encodeURIComponent(page)}` + query;
   }

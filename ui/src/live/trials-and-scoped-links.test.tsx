@@ -773,7 +773,7 @@ describe("scoped Queries links from Overview, Client, and Profile DNS activity (
     const rangeQs = `from=${encodeURIComponent("2026-11-22T00:00:00.000Z")}&to=${encodeURIComponent("2026-11-22T03:00:00.000Z")}`;
 
     // 1. Client with controller ID + edge.
-    const c1Path = `/clients/e-home%7Cdev-tv?${rangeQs}`;
+    const c1Path = `/clients/e-home%7Cdev-tv/activity?${rangeQs}`;
     const c1 = renderLive(c1Path);
     const c1Inspector = await screen.findByRole("complementary", { name: "Details" });
     const c1Dns = (await within(c1Inspector).findByRole("heading", { name: "DNS activity" })).closest("section")!;
@@ -806,7 +806,7 @@ describe("scoped Queries links from Overview, Client, and Profile DNS activity (
     c1.unmount();
 
     // 2. Client without controller ID falls back to source_addr + edge.
-    const c2Path = `/clients/e-office%7Caa%3Abb%3Acc%3Add%3Aee%3A99?${rangeQs}`;
+    const c2Path = `/clients/e-office%7Caa%3Abb%3Acc%3Add%3Aee%3A99/activity?${rangeQs}`;
     const c2 = renderLive(c2Path);
     const c2Inspector = await screen.findByRole("complementary", { name: "Details" });
     const c2Dns = (await within(c2Inspector).findByRole("heading", { name: "DNS activity" })).closest("section")!;
@@ -831,7 +831,7 @@ describe("scoped Queries links from Overview, Client, and Profile DNS activity (
     c2Reloaded.unmount();
 
     // 3. Client with neither controller ID nor IP omits the View in Queries link completely.
-    const c3 = renderLive(`/clients/e-home%7Caa%3Abb%3Acc%3Add%3Aee%3A77?${rangeQs}`);
+    const c3 = renderLive(`/clients/e-home%7Caa%3Abb%3Acc%3Add%3Aee%3A77/activity?${rangeQs}`);
     const c3Inspector = await screen.findByRole("complementary", { name: "Details" });
     expect(await within(c3Inspector).findByText(/Controller ID or source address is not available/i)).toBeInTheDocument();
     expect(within(c3Inspector).queryByRole("link", { name: /View in Queries/i })).toBeNull();

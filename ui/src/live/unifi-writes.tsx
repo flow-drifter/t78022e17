@@ -19,7 +19,7 @@ import {
   type ClassifiedUnifiWrite,
 } from "@/features/unifi/writes";
 import { escapeControl } from "@/lib/text";
-import { Action, Choice, InlineEdit, Note, Section, SettingInput, State } from "../../console/primitives";
+import { Action, Choice, FactList, InlineEdit, Note, Section, SettingInput, State } from "../../console/primitives";
 import { relativeTime } from "../../console/time";
 import { useLiveSession } from "./provider";
 import { ReadErrorNote } from "./read-note";
@@ -132,17 +132,56 @@ async function refreshConfirmedInventory(qc: QueryClient, edge: string): Promise
   return failed.state.error ?? new Error("Failed to refresh controller inventory.");
 }
 
+function shouldAdoptObservedWrite(
+  current: TrackedReceipt | null,
+  observedInFlight: WriteView | undefined,
+  writes: readonly WriteView[] | undefined,
+  edgeUnifi: UnifiEdgeStatus | undefined,
+  edgeOnline: boolean | undefined,
+): boolean {
+  if (!observedInFlight) return false;
+  if (!current) return true;
+  if (current.initial.id === observedInFlight.id) return false;
+  const currentClassified = classifyUnifiWrite(current.lastObserved, writes ?? [], {
+    edgeUnifi,
+    agedOut: current.agedOut,
+    edgeOnline,
+  });
+  return !currentClassified.inFlight;
+}
+
+function resolveRefreshTarget(resolved: ResolvedWriteReceipt | null): { edge: string; key: string } | null {
+  if (!resolved) return null;
+  if (!isWriteConfirmedByCompleteRead(resolved.write)) return null;
+  if (resolved.classified.kind === "superseded") return null;
+  if (!resolved.write.verified_read) return null;
+  return {
+    edge: resolved.write.edge,
+    key: `${resolved.write.id}:${resolved.write.verified_read}`,
+  };
+}
+
 export function useTrackedWriteReceipt(
   writes: readonly WriteView[] | undefined,
   edgeUnifi?: UnifiEdgeStatus,
   edgeOnline?: boolean,
+  observedInFlight?: WriteView,
 ) {
   const qc = useQueryClient();
   const [tracked, setTracked] = useState<TrackedReceipt | null>(null);
   const [refreshState, setRefreshState] = useState<RefreshState>(IDLE_REFRESH);
 
-  const current = tracked ? reconcileTrackedReceipt(tracked, writes) : null;
-  if (current && current !== tracked) {
+  let current = tracked ? reconcileTrackedReceipt(tracked, writes) : null;
+  if (shouldAdoptObservedWrite(current, observedInFlight, writes, edgeUnifi, edgeOnline) && observedInFlight) {
+    current = {
+      initial: observedInFlight,
+      lastObserved: observedInFlight,
+      seenInList: true,
+      lastProcessedList: writes,
+      agedOut: false,
+    };
+  }
+  if (current !== tracked) {
     setTracked(current);
   }
 
@@ -157,13 +196,9 @@ export function useTrackedWriteReceipt(
     return { write, classified, agedOut: current.agedOut };
   }, [current, writes, edgeUnifi, edgeOnline]);
 
-  const confirmed = resolved ? isWriteConfirmedByCompleteRead(resolved.write) : false;
-  const superseded = resolved?.classified.kind === "superseded";
-  const refreshEdge = confirmed && !superseded && resolved ? resolved.write.edge : null;
-  const refreshKey =
-    confirmed && !superseded && resolved?.write.verified_read
-      ? `${resolved.write.id}:${resolved.write.verified_read}`
-      : null;
+  const target = resolveRefreshTarget(resolved);
+  const refreshEdge = target?.edge ?? null;
+  const refreshKey = target?.key ?? null;
 
   let activeRefresh = refreshState;
   if (refreshKey && refreshState.key !== refreshKey) {
@@ -250,20 +285,71 @@ function pickActiveReceipt(
 export interface WriteGuard {
   blocked: boolean;
   reason: string | null;
+  /** Identifies which prerequisite read failed, when a dedicated Retry banner is already shown. */
+  errorSource?: "status" | "writes" | "profiles";
+}
+
+function checkCapabilityGuard(
+  edgeUnifi: UnifiEdgeStatus,
+  capability: "groups" | "tags",
+): WriteGuard | null {
+  const caps = edgeUnifi.last_complete_read?.capabilities;
+  const noun = capability === "tags" ? "device tags" : "client groups";
+  if (!caps) {
+    return {
+      blocked: true,
+      reason: `Controller ${noun} support was not reported on the last complete read. Refresh controller status before making changes.`,
+    };
+  }
+  if (!caps[capability]) {
+    return {
+      blocked: true,
+      reason: `This UniFi controller did not report ${noun} support on its last complete read.`,
+    };
+  }
+  return null;
 }
 
 export function checkWriteGuard(opts: {
   edgeUnifi?: UnifiEdgeStatus;
   statusError?: unknown;
+  writesLoading?: boolean;
+  writesError?: unknown;
+  profilesLoading?: boolean;
+  profilesError?: unknown;
   generation: string;
   capability?: "groups" | "tags";
 }): WriteGuard {
   if (opts.statusError) {
-    return { blocked: true, reason: "Cannot verify controller status right now. Retry before making UniFi changes." };
+    return {
+      blocked: true,
+      reason: "Cannot verify controller status right now. Retry before making UniFi changes.",
+      errorSource: "status",
+    };
+  }
+  if (opts.writesError) {
+    return {
+      blocked: true,
+      reason: "Cannot verify recent UniFi writes right now. Retry before making UniFi changes.",
+      errorSource: "writes",
+    };
+  }
+  if (opts.profilesError) {
+    return {
+      blocked: true,
+      reason: "Cannot verify available profiles right now. Retry before making profile changes.",
+      errorSource: "profiles",
+    };
   }
   const { edgeUnifi } = opts;
   if (!edgeUnifi?.ready) {
     return { blocked: true, reason: "Changes are off until Picket has a recent complete read of this controller." };
+  }
+  if (opts.writesLoading) {
+    return { blocked: true, reason: "Loading recent UniFi writes before enabling changes…" };
+  }
+  if (opts.profilesLoading) {
+    return { blocked: true, reason: "Loading available profiles before enabling changes…" };
   }
   if (edgeUnifi.controller.generation !== opts.generation) {
     return {
@@ -272,14 +358,8 @@ export function checkWriteGuard(opts: {
     };
   }
   if (opts.capability) {
-    const caps = edgeUnifi.last_complete_read?.capabilities;
-    if (caps && !caps[opts.capability]) {
-      const noun = opts.capability === "tags" ? "device tags" : "client groups";
-      return {
-        blocked: true,
-        reason: `This UniFi controller did not report ${noun} support on its last complete read.`,
-      };
-    }
+    const capGuard = checkCapabilityGuard(edgeUnifi, opts.capability);
+    if (capGuard) return capGuard;
   }
   return { blocked: false, reason: null };
 }
@@ -379,6 +459,16 @@ function InventoryRefreshErrorNote({
   );
 }
 
+export interface ClientNetworkInheritanceContext {
+  networkName: string;
+  defaultProfile: string | null;
+  additionalProfiles: readonly string[];
+  loading?: boolean;
+  error?: unknown;
+  retrying?: boolean;
+  onRetry?: () => void;
+}
+
 interface ProfileDraft {
   profile: string;
   allowed: string[];
@@ -461,17 +551,19 @@ function resolveProfileBaseline(
   accepted: AcceptedProfileTarget | null,
   acceptedActive: boolean,
   existingInFlight: WriteView | undefined,
+  refreshingWrite: WriteView | undefined,
 ): { profile: string; allowed: string[] } {
   if (acceptedActive && accepted) {
     return { profile: accepted.profile, allowed: accepted.allowed };
   }
-  if (existingInFlight && "set_profiles" in existingInFlight.op) {
-    const profile = existingInFlight.op.set_profiles.profile ?? "";
+  const activeWrite = existingInFlight ?? refreshingWrite;
+  if (activeWrite && "set_profiles" in activeWrite.op) {
+    const profile = activeWrite.op.set_profiles.profile ?? "";
     return {
       profile,
       allowed: normalizeAllowedProfiles(
-        existingInFlight.op.set_profiles.profile ?? null,
-        existingInFlight.op.set_profiles.allowed ?? [],
+        activeWrite.op.set_profiles.profile ?? null,
+        activeWrite.op.set_profiles.allowed ?? [],
       ),
     };
   }
@@ -525,11 +617,13 @@ function resolveRenameBaseline(
   accepted: AcceptedRenameTarget | null,
   acceptedActive: boolean,
   existingInFlight: WriteView | undefined,
+  refreshingWrite: WriteView | undefined,
 ): string {
   if (acceptedActive && accepted) return accepted.name;
-  if (!existingInFlight) return savedName;
-  if ("rename_device" in existingInFlight.op) return existingInFlight.op.rename_device.name;
-  if ("rename_client" in existingInFlight.op) return existingInFlight.op.rename_client.name;
+  const activeWrite = existingInFlight ?? refreshingWrite;
+  if (!activeWrite) return savedName;
+  if ("rename_device" in activeWrite.op) return activeWrite.op.rename_device.name;
+  if ("rename_client" in activeWrite.op) return activeWrite.op.rename_client.name;
   return savedName;
 }
 
@@ -538,6 +632,7 @@ function assertWriteReady(
   inFlight: boolean,
   inFlightMessage: string,
   refreshBlocked = false,
+  splitSnapshotBlocked = false,
 ): void {
   if (guard.blocked && guard.reason) {
     throw new Error(guard.reason);
@@ -547,6 +642,9 @@ function assertWriteReady(
   }
   if (refreshBlocked) {
     throw new Error("Refresh controller inventory before submitting another change.");
+  }
+  if (splitSnapshotBlocked) {
+    throw new Error("Refresh inventory and profiles before changing assignments.");
   }
 }
 
@@ -646,18 +744,181 @@ function ProfileAssignmentHelp({ kind }: Readonly<{ kind: "client" | "device" }>
   );
 }
 
+function formatProfileDisplayName(profiles: readonly ProfileDef[], id: string | null | undefined): string {
+  if (!id) return "Unassigned";
+  if (id === NONE_PROFILE) return "None";
+  return escapeControl(profiles.find((p) => p.id === id)?.name || id);
+}
+
+function findMissingProfileIds(
+  savedProfiles: readonly string[],
+  savedAllowed: readonly string[],
+  profiles: readonly ProfileDef[],
+  checkEnabled: boolean,
+): string[] {
+  if (!checkEnabled) return [];
+  const known = new Set<string>();
+  for (const p of profiles) {
+    if (p.id) known.add(p.id);
+  }
+  const missing = new Set<string>();
+  for (const id of [...savedProfiles, ...savedAllowed]) {
+    if (id && id !== NONE_PROFILE && !known.has(id)) {
+      missing.add(id);
+    }
+  }
+  return [...missing].sort((a, b) => a.localeCompare(b));
+}
+
+function PrerequisiteReadNotices({
+  statusError,
+  statusRetrying = false,
+  onRetryStatus,
+  writesError,
+  writesRetrying = false,
+  onRetryWrites,
+  profilesError,
+  profilesRetrying = false,
+  onRetryProfiles,
+}: Readonly<{
+  statusError?: unknown;
+  statusRetrying?: boolean;
+  onRetryStatus?: () => void;
+  writesError?: unknown;
+  writesRetrying?: boolean;
+  onRetryWrites?: () => void;
+  profilesError?: unknown;
+  profilesRetrying?: boolean;
+  onRetryProfiles?: () => void;
+}>) {
+  return (
+    <>
+      {Boolean(statusError) && onRetryStatus && (
+        <ReadErrorNote
+          title="Could not verify controller status"
+          prefix="UniFi changes are disabled until controller status can be read: "
+          error={statusError}
+          retrying={statusRetrying}
+          onRetry={onRetryStatus}
+        />
+      )}
+      {Boolean(writesError) && onRetryWrites && (
+        <ReadErrorNote
+          title="Could not read recent UniFi writes"
+          prefix="Changes are disabled until pending write history can be checked: "
+          error={writesError}
+          retrying={writesRetrying}
+          onRetry={onRetryWrites}
+        />
+      )}
+      {Boolean(profilesError) && onRetryProfiles && (
+        <ReadErrorNote
+          title="Could not load profile catalogue"
+          prefix="Profile changes are disabled until available profiles can be read: "
+          error={profilesError}
+          retrying={profilesRetrying}
+          onRetry={onRetryProfiles}
+        />
+      )}
+    </>
+  );
+}
+
+function SplitSnapshotNotice({
+  missingIds,
+  noun,
+  refreshing,
+  onRefresh,
+}: Readonly<{
+  missingIds: readonly string[];
+  noun: string;
+  refreshing: boolean;
+  onRefresh: () => void;
+}>) {
+  if (missingIds.length === 0) return null;
+  return (
+    <Note severity="warning" title="Profile catalogue and controller inventory are out of sync">
+      <p>
+        This {noun} currently references profile{" "}
+        {missingIds.length === 1 ? "ID" : "IDs"} not present in the loaded profile list (
+        {missingIds.map((id) => escapeControl(id)).join(", ")}). Refresh inventory and profiles before saving so
+        unknown memberships are not silently submitted or dropped.
+      </p>
+      <div className="live-banner-actions">
+        <button type="button" className="action secondary" disabled={refreshing} onClick={onRefresh}>
+          {refreshing ? "Refreshing…" : "Refresh inventory and profiles"}
+        </button>
+      </div>
+    </Note>
+  );
+}
+
+function ClientNetworkInheritanceNote({
+  context,
+  profiles,
+  selectedProfile,
+}: Readonly<{
+  context: ClientNetworkInheritanceContext | undefined;
+  profiles: readonly ProfileDef[];
+  selectedProfile: string;
+}>) {
+  if (!context) return null;
+  if (context.error && context.onRetry) {
+    return (
+      <ReadErrorNote
+        title="Could not load inherited network profiles"
+        error={context.error}
+        retrying={Boolean(context.retrying)}
+        onRetry={context.onRetry}
+      />
+    );
+  }
+  if (context.loading) {
+    return <p>Loading inherited network profiles…</p>;
+  }
+  const defaultLabel = formatProfileDisplayName(profiles, context.defaultProfile);
+  const additionalLabel =
+    context.additionalProfiles.length > 0
+      ? context.additionalProfiles.map((id) => formatProfileDisplayName(profiles, id)).join(", ")
+      : "None";
+  const isConflict = selectedProfile === CONFLICT_PROFILE;
+  const directOverride = Boolean(selectedProfile && !isConflict);
+  let inheritanceDetail =
+    "While inheriting Network default, any checked Picket:Allow:* profiles below are added on top of the network’s permitted named profiles. Choosing a direct profile or None replaces both the network default and network additional profiles.";
+  if (isConflict) {
+    inheritanceDetail =
+      "Conflicting direct default groups currently prevent inheriting the network’s default and additional named profiles. Choose one default profile, None, or Network default to resolve.";
+  } else if (directOverride) {
+    inheritanceDetail =
+      "This direct client override replaces the network’s default profile and the network’s additional named profiles. Only the direct default and explicit client Picket:Allow:* permissions below apply.";
+  }
+  return (
+    <Note title={`Inherited from ${escapeControl(context.networkName)}`}>
+      <FactList
+        rows={[
+          { label: "Network default", value: defaultLabel },
+          { label: "Network additional named profiles", value: additionalLabel },
+        ]}
+      />
+      <p>{inheritanceDetail}</p>
+    </Note>
+  );
+}
+
 function WriteGuardAndInventoryNotices({
   guard,
   guardTitle,
   inventoryNotice,
+  hideGuardForErrorNote = false,
 }: Readonly<{
   guard: WriteGuard;
   guardTitle: string;
   inventoryNotice: string;
+  hideGuardForErrorNote?: boolean;
 }>) {
   return (
     <>
-      {guard.blocked && guard.reason && (
+      {guard.blocked && guard.reason && !hideGuardForErrorNote && (
         <Note severity="warning" title={guardTitle}>
           <p>{guard.reason}</p>
         </Note>
@@ -782,6 +1043,16 @@ function ConflictingDefaultProfilesNote({
   );
 }
 
+function hasDedicatedErrorNote(
+  guard: WriteGuard,
+  handlers: { onRetryStatus?: () => void; onRetryWrites?: () => void; onRetryProfiles?: () => void },
+): boolean {
+  if (guard.errorSource === "status") return Boolean(handlers.onRetryStatus);
+  if (guard.errorSource === "writes") return Boolean(handlers.onRetryWrites);
+  if (guard.errorSource === "profiles") return Boolean(handlers.onRetryProfiles);
+  return false;
+}
+
 export function UnifiProfileAssignmentSection({
   kind,
   isGateway = false,
@@ -791,10 +1062,27 @@ export function UnifiProfileAssignmentSection({
   savedProfiles,
   savedAllowed,
   profiles,
+  profilesLoaded = true,
+  profilesLoading = false,
+  profilesError,
+  profilesRetrying = false,
+  onRetryProfiles,
   writes,
+  writesLoading = false,
+  writesError,
+  writesRetrying = false,
+  onRetryWrites,
   edgeUnifi,
   statusError,
+  statusRetrying = false,
+  onRetryStatus,
+  onRefreshInventory,
+  inventoryRefreshing = false,
   edgeOnline,
+  networkContext,
+  overridesOnly = false,
+  onOverrideCountChange,
+  onShowAllSettings,
 }: Readonly<{
   kind: "client" | "device";
   isGateway?: boolean;
@@ -804,14 +1092,31 @@ export function UnifiProfileAssignmentSection({
   savedProfiles: readonly string[];
   savedAllowed: readonly string[];
   profiles: readonly ProfileDef[];
+  profilesLoaded?: boolean;
+  profilesLoading?: boolean;
+  profilesError?: unknown;
+  profilesRetrying?: boolean;
+  onRetryProfiles?: () => void;
   writes: readonly WriteView[] | undefined;
+  writesLoading?: boolean;
+  writesError?: unknown;
+  writesRetrying?: boolean;
+  onRetryWrites?: () => void;
   edgeUnifi?: UnifiEdgeStatus;
   statusError?: unknown;
+  statusRetrying?: boolean;
+  onRetryStatus?: () => void;
+  onRefreshInventory?: () => void;
+  inventoryRefreshing?: boolean;
   edgeOnline?: boolean;
+  networkContext?: ClientNetworkInheritanceContext;
+  overridesOnly?: boolean;
+  onOverrideCountChange?: (count: number) => void;
+  onShowAllSettings?: () => void;
 }>) {
+  const qc = useQueryClient();
   const { notify } = useLiveSession();
   const postWrite = usePostUnifiWrite();
-  const tracked = useTrackedWriteReceipt(writes, edgeUnifi, edgeOnline);
   const copy = PROFILE_COPY[kind];
 
   const hasDefaultConflict = savedProfiles.length > 1;
@@ -830,6 +1135,7 @@ export function UnifiProfileAssignmentSection({
     () => findInFlightProfileWrite(writes, edge, generation, mac, edgeUnifi, edgeOnline),
     [writes, edge, generation, mac, edgeUnifi, edgeOnline],
   );
+  const tracked = useTrackedWriteReceipt(writes, edgeUnifi, edgeOnline, existingInFlight);
   const activeReceipt = pickActiveReceipt(tracked.resolved, existingInFlight, writes, edgeUnifi, edgeOnline);
   const inFlight = Boolean(activeReceipt?.classified.inFlight);
 
@@ -855,22 +1161,57 @@ export function UnifiProfileAssignmentSection({
   });
 
   const acceptedActive = isAcceptedReceiptActive(accepted?.generation, generation, tracked.resolved);
-
-  const baseline = resolveProfileBaseline(savedDefault, savedAllowedNorm, accepted, acceptedActive, existingInFlight);
+  const refreshingWrite = tracked.refreshing || tracked.refreshError ? tracked.resolved?.write : undefined;
+  const baseline = resolveProfileBaseline(
+    savedDefault,
+    savedAllowedNorm,
+    accepted,
+    acceptedActive,
+    existingInFlight,
+    refreshingWrite,
+  );
   const selectedProfile = draft?.profile ?? baseline.profile;
   const selectedAllowedRaw = draft?.allowed ?? baseline.allowed;
   const selectedAllowed = normalizeAllowedProfiles(resolveProfileDefault(selectedProfile), selectedAllowedRaw);
 
+  const missingProfileIds = useMemo(
+    () => findMissingProfileIds(savedProfiles, savedAllowedNorm, profiles, profilesLoaded && !profilesLoading && !profilesError),
+    [savedProfiles, savedAllowedNorm, profiles, profilesLoaded, profilesLoading, profilesError],
+  );
+  const splitSnapshotBlocked = missingProfileIds.length > 0;
+
   const guard = checkWriteGuard({
     edgeUnifi,
     statusError,
+    writesLoading,
+    writesError,
+    profilesLoading,
+    profilesError,
     generation,
     capability: copy.capability,
   });
   const refreshBlocked = tracked.refreshing || Boolean(tracked.refreshError);
-  const canEdit = Boolean(mac) && !guard.blocked && !inFlight && !refreshBlocked;
+  const canEdit = Boolean(mac) && !guard.blocked && !inFlight && !refreshBlocked && !splitSnapshotBlocked;
   const dirty = isProfileDraftDirty(draft, selectedProfile, selectedAllowed, baseline);
   const profileOptions = buildProfileOptions(kind, selectedProfile, profiles);
+
+  const hasDefaultOverride = selectedProfile !== "" || baseline.profile !== "" || hasDefaultConflict;
+  const hasAllowedOverride = selectedAllowed.length > 0 || baseline.allowed.length > 0;
+  const overrideCount = (selectedProfile !== "" ? 1 : 0) + (selectedAllowed.length > 0 ? 1 : 0);
+  const showDefaultField = !overridesOnly || hasDefaultOverride;
+  const showAllowedField = !overridesOnly || hasAllowedOverride;
+  const hideAllOverrideRows = overridesOnly && !showDefaultField && !showAllowedField && !dirty;
+
+  useEffect(() => {
+    onOverrideCountChange?.(overrideCount);
+  }, [overrideCount, onOverrideCountChange]);
+
+  function handleRefreshSync() {
+    if (onRetryProfiles) onRetryProfiles();
+    else void qc.invalidateQueries({ queryKey: ["config", "profiles"] });
+    if (onRefreshInventory) onRefreshInventory();
+    else void qc.invalidateQueries({ queryKey: ["unifi"] });
+  }
 
   async function saveProfiles() {
     if (!mac) return;
@@ -879,6 +1220,7 @@ export function UnifiProfileAssignmentSection({
       inFlight,
       "A profile change is already waiting on the UniFi controller.",
       refreshBlocked,
+      splitSnapshotBlocked,
     );
     const { body, desiredAllowed } = buildProfileWriteBody({
       edge,
@@ -926,13 +1268,38 @@ export function UnifiProfileAssignmentSection({
         collection={copy.collection}
         noneDefaultLabel={copy.noneDefaultLabel}
       />
+      <PrerequisiteReadNotices
+        statusError={statusError}
+        statusRetrying={statusRetrying}
+        onRetryStatus={onRetryStatus}
+        writesError={writesError}
+        writesRetrying={writesRetrying}
+        onRetryWrites={onRetryWrites}
+        profilesError={profilesError}
+        profilesRetrying={profilesRetrying}
+        onRetryProfiles={onRetryProfiles}
+      />
+      <SplitSnapshotNotice
+        missingIds={missingProfileIds}
+        noun={copy.noun}
+        refreshing={profilesRetrying || inventoryRefreshing}
+        onRefresh={handleRefreshSync}
+      />
       <WriteGuardAndInventoryNotices
         guard={guard}
         guardTitle="UniFi writes unavailable"
         inventoryNotice={inventoryNotice}
+        hideGuardForErrorNote={hasDedicatedErrorNote(guard, { onRetryStatus, onRetryWrites, onRetryProfiles })}
       />
       {isGateway && <p>{GATEWAY_OWN_TRAFFIC_NOTE}</p>}
-      <ProfileAssignmentHelp kind={kind} />
+      {!hideAllOverrideRows && <ProfileAssignmentHelp kind={kind} />}
+      {!hideAllOverrideRows && (
+        <ClientNetworkInheritanceNote
+          context={networkContext}
+          profiles={profiles}
+          selectedProfile={selectedProfile}
+        />
+      )}
       {activeReceipt && (
         <UnifiWriteStatusNote
           write={activeReceipt.write}
@@ -945,36 +1312,64 @@ export function UnifiProfileAssignmentSection({
         retrying={tracked.refreshing}
         onRetry={tracked.retryRefresh}
       />
-      <InlineEdit
-        dirty={dirty}
-        submitDisabled={!canEdit || postWrite.isPending}
-        cancel={() => {
-          setDraft(null);
-          setInventoryNotice("");
-        }}
-        apply={saveProfiles}
-        submit="Queue UniFi change"
-      >
-        <fieldset disabled={!canEdit}>
-          <div className="field">
-            Default profile
-            <Choice
-              label="Default profile"
-              value={selectedProfile}
-              options={profileOptions}
-              disabled={!canEdit}
-              onChange={handleDefaultProfileChange}
-            />
-          </div>
-          <ProfileAllowedCheckboxes
-            profiles={profiles}
-            selectedProfile={selectedProfile}
-            selectedAllowed={selectedAllowed}
-            canEdit={canEdit}
-            onChange={handleAllowedChange}
-          />
-        </fieldset>
-      </InlineEdit>
+      {hideAllOverrideRows ? (
+        <Note title="No profile overrides">
+          <p>This client currently inherits all DNS profile settings from its network.</p>
+          {onShowAllSettings && (
+            <div className="live-banner-actions">
+              <button type="button" className="action secondary" onClick={onShowAllSettings}>
+                Show all settings
+              </button>
+            </div>
+          )}
+        </Note>
+      ) : (
+        <InlineEdit
+          dirty={dirty}
+          submitDisabled={!canEdit || postWrite.isPending}
+          cancel={() => {
+            setDraft(null);
+            setInventoryNotice("");
+          }}
+          apply={saveProfiles}
+          submit="Queue UniFi change"
+        >
+          <fieldset disabled={!canEdit}>
+            {showDefaultField && (
+              <div className="field">
+                <div className="row">
+                  <span>Default profile</span>
+                  {kind === "client" && selectedProfile !== "" && canEdit && (
+                    <button
+                      type="button"
+                      className="text-link"
+                      onClick={() => handleDefaultProfileChange("")}
+                    >
+                      Use network default
+                    </button>
+                  )}
+                </div>
+                <Choice
+                  label="Default profile"
+                  value={selectedProfile}
+                  options={profileOptions}
+                  disabled={!canEdit}
+                  onChange={handleDefaultProfileChange}
+                />
+              </div>
+            )}
+            {showAllowedField && (
+              <ProfileAllowedCheckboxes
+                profiles={profiles}
+                selectedProfile={selectedProfile}
+                selectedAllowed={selectedAllowed}
+                canEdit={canEdit}
+                onChange={handleAllowedChange}
+              />
+            )}
+          </fieldset>
+        </InlineEdit>
+      )}
     </Section>
   );
 }
@@ -991,9 +1386,16 @@ export function UnifiRenameSection({
   mac,
   savedName,
   writes,
+  writesLoading = false,
+  writesError,
+  writesRetrying = false,
+  onRetryWrites,
   edgeUnifi,
   statusError,
+  statusRetrying = false,
+  onRetryStatus,
   edgeOnline,
+  hiddenWhenUnedited = false,
 }: Readonly<{
   kind: "client" | "device";
   edge: string;
@@ -1001,13 +1403,19 @@ export function UnifiRenameSection({
   mac: string | null | undefined;
   savedName: string;
   writes: readonly WriteView[] | undefined;
+  writesLoading?: boolean;
+  writesError?: unknown;
+  writesRetrying?: boolean;
+  onRetryWrites?: () => void;
   edgeUnifi?: UnifiEdgeStatus;
   statusError?: unknown;
+  statusRetrying?: boolean;
+  onRetryStatus?: () => void;
   edgeOnline?: boolean;
+  hiddenWhenUnedited?: boolean;
 }>) {
   const { notify } = useLiveSession();
   const postWrite = usePostUnifiWrite();
-  const tracked = useTrackedWriteReceipt(writes, edgeUnifi, edgeOnline);
   const copy = RENAME_COPY[kind];
 
   const sourceKey = `${generation}|${savedName}`;
@@ -1020,6 +1428,7 @@ export function UnifiRenameSection({
     () => findInFlightRenameWrite(writes, kind, edge, generation, mac, edgeUnifi, edgeOnline),
     [writes, kind, edge, generation, mac, edgeUnifi, edgeOnline],
   );
+  const tracked = useTrackedWriteReceipt(writes, edgeUnifi, edgeOnline, existingInFlight);
   const activeReceipt = pickActiveReceipt(tracked.resolved, existingInFlight, writes, edgeUnifi, edgeOnline);
   const inFlight = Boolean(activeReceipt?.classified.inFlight);
 
@@ -1047,14 +1456,24 @@ export function UnifiRenameSection({
   });
 
   const acceptedActive = isAcceptedReceiptActive(accepted?.generation, generation, tracked.resolved);
-
-  const baselineName = resolveRenameBaseline(savedName, accepted, acceptedActive, existingInFlight);
+  const refreshingWrite = tracked.refreshing || tracked.refreshError ? tracked.resolved?.write : undefined;
+  const baselineName = resolveRenameBaseline(savedName, accepted, acceptedActive, existingInFlight, refreshingWrite);
   const value = draftName ?? baselineName;
   const trimmed = value.trim();
-  const guard = checkWriteGuard({ edgeUnifi, statusError, generation });
+  const guard = checkWriteGuard({
+    edgeUnifi,
+    statusError,
+    writesLoading,
+    writesError,
+    generation,
+  });
   const refreshBlocked = tracked.refreshing || Boolean(tracked.refreshError);
   const canEdit = Boolean(mac) && !guard.blocked && !inFlight && !refreshBlocked;
   const dirty = draftName !== null && trimmed !== baselineName;
+
+  if (hiddenWhenUnedited && !dirty && !inFlight && !tracked.refreshError) {
+    return null;
+  }
 
   async function submitRename() {
     setFieldError("");
@@ -1088,10 +1507,19 @@ export function UnifiRenameSection({
 
   return (
     <Section title={copy.label}>
+      <PrerequisiteReadNotices
+        statusError={statusError}
+        statusRetrying={statusRetrying}
+        onRetryStatus={onRetryStatus}
+        writesError={writesError}
+        writesRetrying={writesRetrying}
+        onRetryWrites={onRetryWrites}
+      />
       <WriteGuardAndInventoryNotices
         guard={guard}
         guardTitle="UniFi rename unavailable"
         inventoryNotice={inventoryNotice}
+        hideGuardForErrorNote={hasDedicatedErrorNote(guard, { onRetryStatus, onRetryWrites })}
       />
       <p>{copy.help}</p>
       {activeReceipt && (
@@ -1202,8 +1630,6 @@ function LeftBehindGroupRow({
 }>) {
   const { notify } = useLiveSession();
   const postWrite = usePostUnifiWrite();
-  const tracked = useTrackedWriteReceipt(writes, edgeUnifi, edgeOnline);
-
   const matchingWrite = useMemo(
     () =>
       (writes ?? []).find(
@@ -1211,6 +1637,11 @@ function LeftBehindGroupRow({
       ),
     [writes, generation, edge, mac, group.id],
   );
+  const matchingInFlight =
+    matchingWrite && classifyUnifiWrite(matchingWrite, writes ?? [], { edgeUnifi, edgeOnline }).inFlight
+      ? matchingWrite
+      : undefined;
+  const tracked = useTrackedWriteReceipt(writes, edgeUnifi, edgeOnline, matchingInFlight);
 
   const activeReceipt = pickActiveReceipt(tracked.resolved, matchingWrite, writes, edgeUnifi, edgeOnline);
 
@@ -1306,11 +1737,16 @@ export function UnifiLeftBehindMemberships({
   const edgeLabel = edgeInfo?.name || edgeUnifi?.name || edge;
   const edgeOnline = edgeInfo?.status?.online;
   const alertOpen = alert.state === "open";
+  const onRetryStatus = () => void statusQuery.refetch();
+  const onRetryWrites = () => void writesQuery.refetch();
 
   const guard = checkWriteGuard({
     edgeUnifi,
     statusError: statusQuery.error,
+    writesLoading: writesQuery.isPending,
+    writesError: writesQuery.error,
     generation,
+    capability: "groups",
   });
 
   if (!edge || !generation || !mac) {
@@ -1320,6 +1756,8 @@ export function UnifiLeftBehindMemberships({
       </Section>
     );
   }
+
+  const showGenericGuard = alertOpen && guard.blocked && guard.reason && !hasDedicatedErrorNote(guard, { onRetryStatus, onRetryWrites });
 
   return (
     <Section title="Left-behind client memberships">
@@ -1333,7 +1771,17 @@ export function UnifiLeftBehindMemberships({
           <p>Membership removals are disabled while this alert is resolved.</p>
         </Note>
       )}
-      {alertOpen && guard.blocked && guard.reason && (
+      {alertOpen && (
+        <PrerequisiteReadNotices
+          statusError={statusQuery.error}
+          statusRetrying={statusQuery.isFetching}
+          onRetryStatus={onRetryStatus}
+          writesError={writesQuery.error}
+          writesRetrying={writesQuery.isFetching}
+          onRetryWrites={onRetryWrites}
+        />
+      )}
+      {showGenericGuard && (
         <Note severity="warning" title="UniFi removals unavailable">
           <p>{guard.reason}</p>
         </Note>

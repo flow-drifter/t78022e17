@@ -28145,6 +28145,15 @@
             }
           },
           {
+            "description": "Split MAC-identified devices into one row per gateway instead of combining counts across gateways.",
+            "in": "query",
+            "name": "per_edge",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "description": "Devices whose records in the range name this profile.",
             "in": "query",
             "name": "profile",

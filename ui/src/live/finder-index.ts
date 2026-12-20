@@ -25,7 +25,13 @@ import { deviceKind } from "../../console/art";
 import { pages, type LiveFilters, type Page } from "../../console/routes";
 import { fieldPath } from "../../console/setting-focus";
 import { ADMIN_ACCESS_FIELDS, ADMIN_CORE_BIND_FIELDS, ADMIN_CORE_PORTS } from "./administration";
-import { clientSearchFields, combineClients, type CombinedClientRow } from "./clients";
+import {
+  clientSearchFields,
+  combineClients,
+  describeClientConnection,
+  isKnownUnifiInfrastructureSeen,
+  type CombinedClientRow,
+} from "./client-model";
 import { findGatewayDevice, isPrimaryGatewayDevice } from "./edges";
 import { encodeNetworkKey } from "./network-model";
 import { secretDisplayName } from "./references";
@@ -591,30 +597,23 @@ function disambiguatedDetail(
   return parts.join(" · ");
 }
 
-function isKnownUnifiInfraSeen(d: SeenDevice, devices: readonly UnifiDeviceView[] | undefined): boolean {
-  if (!devices || devices.length === 0) return false;
-  const edge = d.edge || "";
-  const mac = d.mac?.toLowerCase() ?? "";
-  return devices.some(
-    (u) =>
-      (!edge || u.edge === edge) &&
-      ((mac && u.mac?.toLowerCase() === mac) || (Boolean(d.id) && Boolean(u.id) && u.id === d.id)),
-  );
-}
-
 function collectClientFinderResults(data: FinderData, needle: string, term: string): FinderResult[] {
   const edges = data.edges ?? [];
   const edgeNames = new Map(edges.map((e) => [e.id ?? "", e.name || e.id || ""]));
   const netNames = new Map(
     (data.networks ?? []).map((n) => [encodeNetworkKey(n.edge, n.id ?? ""), n.name || n.id || ""]),
   );
-  const filteredSeen = (data.seenDevices ?? []).filter((d) => !isKnownUnifiInfraSeen(d, data.unifiDevices));
-  const combined = combineClients(data.unifiClients ?? [], filteredSeen);
+  const filteredSeen = (data.seenDevices ?? []).filter((d) => !isKnownUnifiInfrastructureSeen(d, data.unifiDevices));
+  const combined = combineClients(data.unifiClients ?? [], filteredSeen, data.unifiDevices);
 
   const ranked: { row: CombinedClientRow; rank: number }[] = [];
   for (const row of combined) {
     if (!row.key) continue;
-    const allFields = clientSearchFields(row, edgeNames, netNames);
+    const connection = describeClientConnection(row, data.unifiDevices, edges);
+    const allFields = clientSearchFields(row, edgeNames, netNames, {
+      profiles: data.profiles,
+      connection,
+    });
     const rank = matchRank(
       [row.client?.id, row.seen?.id, row.mac, row.key, row.seen?.key, ...row.ips, ...(row.seen?.addresses ?? [])],
       [row.name, row.client?.hostname, row.seen?.dhcp_name, row.seen?.ptr],

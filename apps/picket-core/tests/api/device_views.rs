@@ -278,3 +278,120 @@ async fn log_totals_most_profiles_exceeds_default_ten_cap() {
     let profiles = v["most"]["profiles"].as_array().expect("most.profiles array");
     assert_eq!(profiles.len(), 15, "{v}");
 }
+
+/// `GET /devices?per_edge=true` splits a roaming MAC's counts, addresses and controller ID by
+/// gateway while keeping default `GET /devices` aggregate behaviour unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn devices_per_edge_splits_roaming_mac_counts_by_gateway() {
+    const ROAMING: &str = "02:aa:bb:cc:dd:ee";
+    let c = core().await;
+    let e1 = FakeEdge::registered(&c, "e1").await;
+    let e2 = FakeEdge::registered(&c, "e2").await;
+    list_clients(
+        &c,
+        &[(&e1, &[("c-e1-roam", ROAMING)]), (&e2, &[("c-e2-roam", ROAMING)])],
+    )
+    .await;
+
+    let now = Timestamp::now();
+    let older = now - jiff::SignedDuration::from_mins(5);
+    let at = |seq: u64, t: Timestamp, ip: &str, mac: Option<&str>, profile: &str, blocked: bool| {
+        let mut r = q_rec(seq, "roam.example", ip, mac, profile);
+        r["ts"] = json!(ts(t));
+        if blocked {
+            r["decision"] = json!("block");
+        }
+        r
+    };
+
+    // Two queries on e1 (1 blocked, profile kids), three on e2 (0 blocked, profile work) plus an
+    // overlapping private IP without MAC on both gateways.
+    post(
+        &e1,
+        &[
+            at(1, older, "192.0.2.10", Some(ROAMING), "kids", false),
+            at(2, older, "192.0.2.11", Some(ROAMING), "kids", true),
+            at(3, older, "192.0.2.50", None, "kids", false),
+        ],
+    )
+    .await;
+    post(
+        &e2,
+        &[
+            at(1, now, "198.51.100.20", Some(ROAMING), "work", false),
+            at(2, now, "198.51.100.20", Some(ROAMING), "work", false),
+            at(3, now, "198.51.100.21", Some(ROAMING), "work", false),
+            at(4, now, "192.0.2.50", None, "work", true),
+        ],
+    )
+    .await;
+
+    // Default (per_edge omitted / false) preserves aggregate behaviour across gateways.
+    let (st, agg) = get(&c, "/devices").await;
+    assert_eq!(st, StatusCode::OK, "{agg}");
+    let agg_roam: Vec<&Value> = agg["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["key"] == ROAMING)
+        .collect();
+    assert_eq!(agg_roam.len(), 1, "{agg}");
+    assert_eq!(agg_roam[0]["queries"], 5, "{agg}");
+    assert_eq!(agg_roam[0]["blocked"], 1, "{agg}");
+
+    // per_edge=true returns one row per gateway with faithful per-gateway counts, addresses and IDs.
+    let (st, split) = get(&c, "/devices?per_edge=true").await;
+    assert_eq!(st, StatusCode::OK, "{split}");
+    let items = split["items"].as_array().unwrap();
+    let e1_roam = items
+        .iter()
+        .find(|d| d["key"] == ROAMING && d["edge"] == e1.id)
+        .expect("e1 roaming row");
+    let e2_roam = items
+        .iter()
+        .find(|d| d["key"] == ROAMING && d["edge"] == e2.id)
+        .expect("e2 roaming row");
+    assert_eq!(
+        (e1_roam["queries"].as_i64(), e1_roam["blocked"].as_i64()),
+        (Some(2), Some(1))
+    );
+    assert_eq!(e1_roam["id"], "c-e1-roam");
+    let mut e1_addrs: Vec<&str> = e1_roam["addresses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    e1_addrs.sort_unstable();
+    assert_eq!(e1_addrs, vec!["192.0.2.10", "192.0.2.11"]);
+    assert_eq!(
+        (e2_roam["queries"].as_i64(), e2_roam["blocked"].as_i64()),
+        (Some(3), Some(0))
+    );
+    assert_eq!(e2_roam["id"], "c-e2-roam");
+    let mut e2_addrs: Vec<&str> = e2_roam["addresses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    e2_addrs.sort_unstable();
+    assert_eq!(e2_addrs, vec!["198.51.100.20", "198.51.100.21"]);
+
+    // Overlapping private IP rows remain distinct per gateway as well.
+    let ip_rows: Vec<&Value> = items.iter().filter(|d| d["key"] == "192.0.2.50").collect();
+    assert_eq!(ip_rows.len(), 2, "{split}");
+
+    // Profile filtering under per_edge=true only keeps the gateway where that profile was used.
+    let (st, kids_only) = get(&c, "/devices?per_edge=true&profile=kids").await;
+    assert_eq!(st, StatusCode::OK, "{kids_only}");
+    let kids_roam: Vec<&Value> = kids_only["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["key"] == ROAMING)
+        .collect();
+    assert_eq!(kids_roam.len(), 1, "{kids_only}");
+    assert_eq!(kids_roam[0]["edge"], e1.id, "{kids_only}");
+    assert_eq!(kids_roam[0]["queries"], 2, "{kids_only}");
+}

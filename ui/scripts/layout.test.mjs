@@ -330,6 +330,26 @@ function buildDefaultLiveFixtures(populated) {
       feedProviderStatuses: [],
       providerChecks: {},
       diagnostics: [],
+      unifiStatus: { edges: [] },
+      unifiDevices: [],
+      unifiNetworks: [],
+      unifiClients: [],
+      unifiBindings: [],
+      unifiWrites: [],
+      seenDevices: [],
+      tempAllows: [],
+      allowGrants: [],
+      deviceProtection: {},
+      querySummary: {
+        queries: 0,
+        blocked: 0,
+        decisions: [],
+        devices: [],
+        step_s: 300,
+        temporary_allows: [],
+        top: [],
+        top_blocked: [],
+      },
     };
   }
 
@@ -491,7 +511,11 @@ function buildDefaultLiveFixtures(populated) {
         },
       },
     ],
-    profiles: [{ id: "default", name: "Default", upstream_group: "g-cf", forward_zones: ["home-lan"] }],
+    profiles: [
+      { id: "default", name: "Default", upstream_group: "g-cf", forward_zones: ["home-lan"] },
+      { id: "work", name: "Work", upstream_group: "g-cf", forward_zones: ["home-lan"] },
+      { id: "kids", name: "Kids", upstream_group: "g-cf", forward_zones: [] },
+    ],
     upstreams: [
       {
         id: "u-cf",
@@ -524,7 +548,30 @@ function buildDefaultLiveFixtures(populated) {
       },
     ],
     lookupProviders: [{ id: "lp-1", name: "DNSBL Check", module: "dns", category: "malware", enabled: true }],
-    knownDevices: [{ id: "dev-1", edge: "gw-1", mac: "aa:bb:cc:dd:ee:01", name: "Workstation", unifi_device: false }],
+    knownDevices: [
+      { id: "dev-1", edge: "gw-1", mac: "aa:bb:cc:dd:ee:01", name: "Workstation", unifi_device: false },
+      {
+        id: "c-long",
+        edge: "gw-1",
+        mac: "02:00:00:00:00:11",
+        name: "Engineering Architecture Workstation Primary Display",
+        unifi_device: false,
+      },
+      {
+        id: "c-named",
+        edge: "gw-1",
+        mac: "02:00:00:00:00:12",
+        name: "Lab Bench Tablet",
+        unifi_device: false,
+      },
+      {
+        id: "ap-hall",
+        edge: "gw-1",
+        mac: "02:00:00:00:00:aa",
+        name: "Hallway Wireless Access Point U6-Pro",
+        unifi_device: true,
+      },
+    ],
     logs: [logRow],
     logDetails: {
       [LIVE_QUERY_ID]: {
@@ -639,6 +686,272 @@ function buildDefaultLiveFixtures(populated) {
         text: "live admin endpoint ready",
       },
     ],
+    unifiStatus: {
+      edges: [
+        {
+          edge: "gw-1",
+          name: "Workshop Gateway",
+          controller: {
+            edge: "gw-1",
+            generation: "g-1",
+            updated_at: nowMinus90,
+            url: "https://192.0.2.1",
+            api_key_secret: "unifi-layout-key",
+            api_key_set: true,
+            refresh_s: 300,
+            max_age_s: 86400,
+          },
+          ready: true,
+          state: "active",
+          assignment: "asg-layout-1",
+          applied: "asg-layout-1",
+          last_complete_read: {
+            edge: "gw-1",
+            read_id: "r-layout-1",
+            complete: true,
+            started_at: nowMinus10,
+            observed_at: nowMinus8,
+            received_at: nowMinus8,
+            capabilities: { groups: true, tags: true, adoption: true, port_history: true, nat: true },
+          },
+          site: {
+            id: "s-layout-1",
+            name: "default",
+            desc: "Workshop",
+            freshness: "fresh",
+            read_id: "r-layout-1",
+            observed_at: nowMinus8,
+          },
+        },
+      ],
+    },
+    unifiDevices: [
+      {
+        edge: "gw-1",
+        generation: "g-1",
+        id: "gw-dev-1",
+        mac: "02:00:00:00:00:01",
+        name: "Workshop Gateway",
+        model: "UDM-Pro",
+        type: "udm",
+        adoption: "adopted",
+        connected: true,
+        is_gateway: true,
+        last_seen: Math.floor(Date.now() / 1000) - 60,
+        ips: ["192.0.2.1"],
+        profiles: ["default"],
+        allowed: [],
+        effective: [],
+        uplink: {},
+      },
+      {
+        edge: "gw-1",
+        generation: "g-1",
+        id: "ap-hall",
+        mac: "02:00:00:00:00:aa",
+        name: "Hallway Wireless Access Point U6-Pro",
+        model: "U6-Pro",
+        type: "uap",
+        adoption: "adopted",
+        connected: true,
+        is_gateway: false,
+        last_seen: Math.floor(Date.now() / 1000) - 60,
+        ips: ["192.0.2.2"],
+        profiles: [],
+        allowed: [],
+        effective: [],
+        uplink: {},
+      },
+    ],
+    unifiNetworks: [
+      {
+        edge: "gw-1",
+        generation: "g-1",
+        id: "net-lan",
+        name: "Main Workshop Office Network",
+        purpose: "corporate",
+        vlan: 10,
+        subnets: ["192.0.2.1/24"],
+        ipv6_pd: false,
+        enabled: true,
+        bindings: [
+          {
+            id: "b-layout-1",
+            edge: "gw-1",
+            object: "net-lan",
+            profile: "default",
+            additional: false,
+            state: "active",
+            name: "Main Workshop Office Network",
+            name_at_bind: "Main Workshop Office Network",
+            renamed: false,
+            created_at: nowMinus90,
+            updated_at: nowMinus90,
+          },
+        ],
+      },
+    ],
+    unifiBindings: [
+      {
+        id: "b-layout-1",
+        edge: "gw-1",
+        object: "net-lan",
+        profile: "default",
+        additional: false,
+        state: "active",
+        name: "Main Workshop Office Network",
+        name_at_bind: "Main Workshop Office Network",
+        renamed: false,
+        created_at: nowMinus90,
+        updated_at: nowMinus90,
+      },
+    ],
+    unifiClients: [
+      {
+        edge: "gw-1",
+        generation: "g-1",
+        id: "c-long",
+        mac: "02:00:00:00:00:11",
+        name: "Engineering Architecture Workstation Primary Display",
+        hostname: "eng-arch-workstation-01.lan",
+        ips: ["192.0.2.21"],
+        network_id: "net-lan",
+        wired: false,
+        active: true,
+        last_seen: Math.floor(Date.now() / 1000) - 90,
+        profiles: ["work"],
+        allowed: ["kids"],
+        groups: [],
+        uplink: { ap_mac: "02:00:00:00:00:aa", essid: "Workshop-Main-5GHz" },
+        effective: [
+          {
+            edge: "gw-1",
+            assignment: "asg-layout-1",
+            ordinary: { profile: "work", selected: "group_profile", refusal: null },
+            named: { profiles: ["work", "kids"], refusal: null },
+          },
+        ],
+      },
+      {
+        edge: "gw-1",
+        generation: "g-1",
+        id: "c-named",
+        mac: "02:00:00:00:00:12",
+        name: "Lab Bench Tablet",
+        hostname: "lab-tablet-02.lan",
+        ips: ["192.0.2.22"],
+        network_id: "net-lan",
+        wired: true,
+        active: true,
+        last_seen: Math.floor(Date.now() / 1000) - 120,
+        profiles: ["none"],
+        allowed: ["work"],
+        groups: [],
+        uplink: { switch_mac: "02:00:00:00:00:01", port: 4, port_name: "Bench-Port-4" },
+        effective: [
+          {
+            edge: "gw-1",
+            assignment: "asg-layout-1",
+            ordinary: { profile: null, selected: null, refusal: "client_none" },
+            named: { profiles: ["work"], refusal: null },
+          },
+        ],
+      },
+    ],
+    unifiWrites: [],
+    seenDevices: [
+      {
+        id: "c-long",
+        key: "02:00:00:00:00:11",
+        mac: "02:00:00:00:00:11",
+        macs: ["02:00:00:00:00:11"],
+        edge: "gw-1",
+        addresses: ["192.0.2.21"],
+        queries: 38,
+        blocked: 7,
+        profiles: ["work"],
+        last_seen: nowMinus8,
+      },
+      {
+        id: "ap-hall",
+        key: "02:00:00:00:00:aa",
+        mac: "02:00:00:00:00:aa",
+        macs: ["02:00:00:00:00:aa"],
+        edge: "gw-1",
+        addresses: ["192.0.2.2"],
+        queries: 5,
+        blocked: 0,
+        profiles: ["default"],
+        last_seen: nowMinus10,
+      },
+    ],
+    tempAllows: [
+      {
+        allow_id: "ta-layout-1",
+        edge: "gw-1",
+        device: "02:00:00:00:00:11",
+        device_id: "c-long",
+        source_addr: "192.0.2.21",
+        profile: "work",
+        kind: "dns",
+        target: "cdn.analytics.example",
+        state: "active",
+        via: "ui",
+        created_at: nowMinus12,
+        expires_at: nowPlus50,
+      },
+    ],
+    allowGrants: [
+      {
+        id: "gr-layout-1",
+        edge: "gw-1",
+        device: "02:00:00:00:00:11",
+        device_id: "c-long",
+        kind: "dns",
+        target: "docs.analytics.example",
+        subdomains: false,
+        profile: "work",
+        ttl_s: 1800,
+        state: "requested",
+        requested_at: nowMinus8,
+        expires_at: nowPlus50,
+      },
+    ],
+    deviceProtection: {
+      "c-long": {
+        device: "02:00:00:00:00:11",
+        complete: true,
+        observed: [
+          {
+            profile: "work",
+            selected: "group_profile",
+            edge: "gw-1",
+            listener: "lan-dns",
+            queries: 38,
+            last_seen: nowMinus12,
+          },
+        ],
+        range: {
+          from: relativeIso(-1440),
+          to: relativeIso(0),
+          step_s: 300,
+          retained_from: null,
+          clipped: false,
+          complete: true,
+          incomplete_reason: null,
+        },
+      },
+    },
+    querySummary: {
+      queries: 38,
+      blocked: 7,
+      decisions: [],
+      devices: [],
+      step_s: 300,
+      temporary_allows: [],
+      top: [{ name: "docs.example", count: 24 }],
+      top_blocked: [{ name: "tracker.analytics.example", count: 7 }],
+    },
   };
 }
 
@@ -654,6 +967,9 @@ async function installLiveCoreStub(
     idle: "1h",
     settingsVersion: "v1",
     failDiagnostics: false,
+    failUnifiWrites: false,
+    failUnifiClients: false,
+    unifiWritePosts: [],
     sockets: [],
     requests: [],
     putDatasetHeaders: [],
@@ -924,8 +1240,15 @@ async function installLiveCoreStub(
     if (apiPath === "/unifi/known-devices" && req.method() === "GET") {
       return json(200, data.knownDevices);
     }
+    if (apiPath === "/temp-allows" && req.method() === "GET") {
+      const edgeFilter = url.searchParams.get("edge");
+      const items = edgeFilter ? data.tempAllows.filter((a) => a.edge === edgeFilter) : data.tempAllows;
+      return json(200, { items, next_cursor: null });
+    }
     if (apiPath === "/allow-grants" && req.method() === "GET") {
-      return json(200, { items: [], next_cursor: null });
+      const edgeFilter = url.searchParams.get("edge");
+      const items = edgeFilter ? data.allowGrants.filter((g) => g.edge === edgeFilter) : data.allowGrants;
+      return json(200, { items, next_cursor: null });
     }
     if (apiPath === "/edges" && req.method() === "GET") {
       return json(200, { items: data.edges });
@@ -945,29 +1268,62 @@ async function installLiveCoreStub(
         revision: "rev-gw-1",
       });
     }
-    if (
-      (apiPath === "/edges/pending" ||
-        apiPath === "/temp-allows" ||
-        apiPath === "/allow-grants") &&
-      req.method() === "GET"
-    ) {
+    if (apiPath === "/edges/pending" && req.method() === "GET") {
       return json(200, { items: [], next_cursor: null });
     }
+    if (apiPath === "/unifi/devices" && req.method() === "GET") {
+      const edgeFilter = url.searchParams.get("edge");
+      return json(200, edgeFilter ? data.unifiDevices.filter((d) => d.edge === edgeFilter) : data.unifiDevices);
+    }
+    if (apiPath === "/unifi/networks" && req.method() === "GET") {
+      const edgeFilter = url.searchParams.get("edge");
+      return json(200, edgeFilter ? data.unifiNetworks.filter((n) => n.edge === edgeFilter) : data.unifiNetworks);
+    }
+    if (apiPath === "/unifi/clients" && req.method() === "GET") {
+      if (state.failUnifiClients) {
+        return json(503, { error: { code: "unavailable", message: "controller client inventory unavailable" } });
+      }
+      const edgeFilter = url.searchParams.get("edge");
+      return json(200, edgeFilter ? data.unifiClients.filter((c) => c.edge === edgeFilter) : data.unifiClients);
+    }
+    if (apiPath === "/unifi/bindings" && req.method() === "GET") {
+      const edgeFilter = url.searchParams.get("edge");
+      return json(200, edgeFilter ? data.unifiBindings.filter((b) => b.edge === edgeFilter) : data.unifiBindings);
+    }
+    if (apiPath === "/unifi/writes" && req.method() === "GET") {
+      if (state.failUnifiWrites) {
+        return json(503, { error: { code: "unavailable", message: "controller write history unavailable" } });
+      }
+      const edgeFilter = url.searchParams.get("edge");
+      return json(200, edgeFilter ? data.unifiWrites.filter((w) => w.edge === edgeFilter) : data.unifiWrites);
+    }
+    if (apiPath === "/unifi/writes" && req.method() === "POST") {
+      state.unifiWritePosts.push(req.postDataJSON());
+      return json(202, {
+        id: `w-layout-${state.unifiWritePosts.length}`,
+        edge: "gw-1",
+        generation: "g-1",
+        op: req.postDataJSON()?.op ?? {},
+        requested_at: relativeIso(0),
+        state: "requested",
+        error: null,
+        created: null,
+        reported_at: null,
+        verified_read: null,
+        verified_at: null,
+        activation: [{ edge: "gw-1", active: false }],
+      });
+    }
     if (
-      (apiPath === "/unifi/devices" ||
-        apiPath === "/unifi/networks" ||
-        apiPath === "/unifi/clients" ||
-        apiPath === "/unifi/bindings" ||
-        apiPath === "/unifi/network-policies" ||
+      (apiPath === "/unifi/network-policies" ||
         apiPath === "/unifi/profile-usage" ||
-        apiPath === "/unifi/controllers" ||
-        apiPath === "/unifi/writes") &&
+        apiPath === "/unifi/controllers") &&
       req.method() === "GET"
     ) {
       return json(200, []);
     }
     if (apiPath === "/unifi/status" && req.method() === "GET") {
-      return json(200, { edges: [] });
+      return json(200, data.unifiStatus);
     }
     if (apiPath === "/bundles" && req.method() === "GET") {
       return json(200, { items: data.bundles, next_cursor: null });
@@ -1147,7 +1503,44 @@ async function installLiveCoreStub(
       });
     }
     if (apiPath === "/devices" && req.method() === "GET") {
-      return json(200, { items: [], total: 0, complete: true, next_cursor: null });
+      return json(200, {
+        items: data.seenDevices,
+        total: data.seenDevices.length,
+        complete: true,
+        next_cursor: null,
+      });
+    }
+    if (apiPath.startsWith("/devices/") && apiPath.endsWith("/protection") && req.method() === "GET") {
+      const id = decodeURIComponent(apiPath.slice("/devices/".length, -"/protection".length));
+      const view = data.deviceProtection[id] ?? {
+        device: id,
+        complete: true,
+        observed: [],
+        range: {
+          from: url.searchParams.get("from") ?? relativeIso(-1440),
+          to: url.searchParams.get("to") ?? relativeIso(0),
+          step_s: 300,
+          retained_from: null,
+          clipped: false,
+          complete: true,
+          incomplete_reason: null,
+        },
+      };
+      return json(200, view);
+    }
+    if (apiPath === "/query-summary" && req.method() === "GET") {
+      return json(200, {
+        ...data.querySummary,
+        range: {
+          from: url.searchParams.get("from") ?? relativeIso(-1440),
+          to: url.searchParams.get("to") ?? relativeIso(0),
+          step_s: 300,
+          retained_from: null,
+          clipped: false,
+          complete: true,
+          incomplete_reason: null,
+        },
+      });
     }
     if (apiPath === "/diagnostics/sources" && req.method() === "GET") {
       return json(200, [
@@ -1416,7 +1809,69 @@ async function verifyLiveQueryPhoneFlow(page, width, { timeout } = {}) {
   await inspector.waitFor({ state: "detached" });
 }
 
-async function verifyPopulatedLivePhoneViewport(page, width) {
+async function verifyLiveClientPhoneFlow(page, width, { live, timeout } = {}) {
+  const waitOpts = timeout ? { state: "visible", timeout } : { state: "visible" };
+  await page.goto(liveURL + "/clients");
+  await page.getByRole("heading", { name: "Client Devices", level: 1 }).waitFor(waitOpts);
+  const longRow = await assertPopulatedLiveRow(page, {
+    rowText: "Engineering Architecture Workstation Primary Display",
+    statusText: "Online",
+    contextLabel: `live /clients at ${width}px`,
+    timeout,
+  });
+  await page.locator("main.workspace tbody tr", { hasText: "Lab Bench Tablet" }).first().waitFor(waitOpts);
+  assert.equal(
+    await page.locator("main.workspace tbody tr", { hasText: "Hallway Wireless Access Point U6-Pro" }).count(),
+    0,
+    `UniFi AP must stay excluded from /clients at ${width}px`,
+  );
+
+  // Open long-labeled client via touch tap, check Overview, Activity, and Settings tabs.
+  await longRow.locator("a.row-link").tap();
+  const inspector = page.locator("aside.inspector");
+  await inspector.waitFor(waitOpts);
+  await inspector.getByText("eng-arch-workstation-01.lan").first().waitFor(waitOpts);
+  assert.deepEqual(await layoutBoundsViolations(page), [], `live /clients/c-long overview at ${width}px`);
+
+  await inspector.getByRole("tab", { name: "Activity" }).tap();
+  await inspector.getByText("Observed protection history").first().waitFor(waitOpts);
+  assert.deepEqual(await layoutBoundsViolations(page), [], `live /clients/c-long activity at ${width}px`);
+
+  await inspector.getByRole("tab", { name: "Settings" }).tap();
+  const aliasInput = inspector.getByLabel("UniFi client alias");
+  await aliasInput.waitFor(waitOpts);
+  assert.equal(await aliasInput.inputValue(), "Engineering Architecture Workstation Primary Display");
+  assert.deepEqual(await layoutBoundsViolations(page), [], `live /clients/c-long settings at ${width}px`);
+
+  // Edit draft alias, cancel it, and verify no write is sent.
+  await aliasInput.fill("Cancelled Phone Alias Draft");
+  await inspector.getByRole("button", { name: "Cancel" }).tap();
+  assert.equal(await aliasInput.inputValue(), "Engineering Architecture Workstation Primary Display");
+  if (live) {
+    assert.equal(live.unifiWritePosts.length, 0, `cancelling client alias edit must send no write at ${width}px`);
+  }
+
+  // Close inspector, open second client, close, and return to the original client.
+  await inspector.getByRole("button", { name: "Close details" }).tap();
+  await inspector.waitFor({ state: "detached" });
+
+  const namedRow = page.locator("main.workspace tbody tr", { hasText: "Lab Bench Tablet" }).first();
+  await namedRow.locator("a.row-link").tap();
+  await inspector.waitFor(waitOpts);
+  await inspector.getByText("lab-tablet-02.lan").first().waitFor(waitOpts);
+  assert.deepEqual(await layoutBoundsViolations(page), [], `live /clients/c-named overview at ${width}px`);
+  await inspector.getByRole("button", { name: "Close details" }).tap();
+  await inspector.waitFor({ state: "detached" });
+
+  await longRow.locator("a.row-link").tap();
+  await inspector.waitFor(waitOpts);
+  await inspector.getByText("eng-arch-workstation-01.lan").first().waitFor(waitOpts);
+  assert.deepEqual(await layoutBoundsViolations(page), [], `live /clients/c-long return at ${width}px`);
+  await inspector.getByRole("button", { name: "Close details" }).tap();
+  await inspector.waitFor({ state: "detached" });
+}
+
+async function verifyPopulatedLivePhoneViewport(page, width, live) {
   const inspector = page.locator("aside.inspector");
 
   // 1. Overview renders populated alert before opening the mobile drawer via touch tap.
@@ -1432,10 +1887,11 @@ async function verifyPopulatedLivePhoneViewport(page, width) {
   await drawer.getByRole("link", { name: "Feed providers" }).tap();
   await drawer.waitFor({ state: "hidden" });
 
-  // 2–4. Populated Feed providers (with failed check & timestamp), Feeds, and Queries.
+  // 2–5. Populated Feed providers (with failed check & timestamp), Feeds, Queries, and Client Devices.
   await verifyLiveProviderPhoneFlow(page, width, { navigate: false });
   await verifyLiveFeedPhoneFlow(page, width);
   await verifyLiveQueryPhoneFlow(page, width);
+  await verifyLiveClientPhoneFlow(page, width, { live });
 
   // 5. Remaining populated live tables and inspectors require concrete rendered data before measuring.
   for (const [routePath, heading, rowText, statusText, requireTime] of [
@@ -1514,7 +1970,7 @@ test("live ui/dist populated phone layouts and touch controls fit 320px and 390p
     const errors = attachPageErrorListeners(page);
     const live = await installLiveCoreStub(page, { startSignedIn: true, populated: true });
 
-    await verifyPopulatedLivePhoneViewport(page, width);
+    await verifyPopulatedLivePhoneViewport(page, width, live);
 
     assert.ok(live.requests.includes("GET /logs"), `expected GET /logs at ${width}px`);
     assert.ok(live.requests.includes(`GET /logs/${LIVE_QUERY_ID}`), `expected GET /logs/${LIVE_QUERY_ID} at ${width}px`);
@@ -1524,7 +1980,80 @@ test("live ui/dist populated phone layouts and touch controls fit 320px and 390p
     assert.ok(live.requests.includes("GET /feed-providers"), `expected GET /feed-providers at ${width}px`);
     assert.ok(live.requests.includes("GET /feed-provider-status"), `expected GET /feed-provider-status at ${width}px`);
     assert.ok(live.requests.includes("GET /feed-providers/gh-lists/checks"), `expected GET /feed-providers/gh-lists/checks at ${width}px`);
+    assert.ok(live.requests.includes("GET /unifi/clients"), `expected GET /unifi/clients at ${width}px`);
+    assert.ok(live.requests.includes("GET /devices/c-long/protection"), `expected GET /devices/c-long/protection at ${width}px`);
     assert.deepEqual(errors, [], `unexpected errors at ${width}px`);
+  }
+});
+
+test("live ui/dist populated Client Devices phone layouts block writes on failed reads and fit 320px and 390px", async (t) => {
+  for (const width of [320, 390]) {
+    const page = await browser.newPage({ isMobile: true, hasTouch: true, viewport: { width, height: 844 } });
+    t.after(() => page.close());
+    page.setDefaultTimeout(10_000);
+    const errors = attachPageErrorListeners(page);
+    const live = await installLiveCoreStub(page, {
+      startSignedIn: true,
+      populated: true,
+      fixtures: {
+        profiles: [
+          { id: "default", name: "Default", upstream_group: "g-cf", forward_zones: ["home-lan"] },
+          { id: "work", name: "Work & Research Protection Profile", upstream_group: "g-cf", forward_zones: ["home-lan"] },
+          { id: "kids", name: "Kids Restricted Hours", upstream_group: "g-cf", forward_zones: [] },
+        ],
+      },
+    });
+    live.failUnifiWrites = true;
+
+    await page.goto(liveURL + "/clients");
+    await page.getByRole("heading", { name: "Client Devices", level: 1 }).waitFor({ state: "visible" });
+    const longRow = await assertPopulatedLiveRow(page, {
+      rowText: "Engineering Architecture Workstation Primary Display",
+      statusText: "Online",
+      contextLabel: `live /clients with writes error at ${width}px`,
+    });
+    await longRow.locator("a.row-link").tap();
+    const inspector = page.locator("aside.inspector");
+    await inspector.waitFor({ state: "visible" });
+    await inspector.getByRole("tab", { name: "Settings" }).tap();
+    await inspector.getByText("Could not read recent UniFi writes").first().waitFor({ state: "visible" });
+    assert.equal(
+      await inspector.getByLabel("UniFi client alias").isDisabled(),
+      true,
+      `alias edit must stay disabled while writes fail at ${width}px`,
+    );
+    assert.deepEqual(await layoutBoundsViolations(page), [], `live /clients settings writes-error at ${width}px`);
+
+    // Switch to the second client while writes still fail; edits stay disabled and no wrong-client write occurs.
+    await inspector.getByRole("button", { name: "Close details" }).tap();
+    await inspector.waitFor({ state: "detached" });
+    await page.locator("main.workspace tbody tr", { hasText: "Lab Bench Tablet" }).first().locator("a.row-link").tap();
+    await inspector.waitFor({ state: "visible" });
+    await inspector.getByRole("tab", { name: "Settings" }).tap();
+    await inspector.getByText("Could not read recent UniFi writes").first().waitFor({ state: "visible" });
+    assert.equal(
+      await inspector.getByLabel("UniFi client alias").isDisabled(),
+      true,
+      `second client alias edit must stay disabled while writes fail at ${width}px`,
+    );
+    assert.equal(live.unifiWritePosts.length, 0, `failed writes read must never send POST /unifi/writes at ${width}px`);
+
+    // Recover writes read via Retry and verify the control unlocks without sending any write.
+    live.failUnifiWrites = false;
+    await inspector.getByRole("button", { name: "Retry" }).first().tap();
+    await page.waitForFunction(
+      () => {
+        const input = document.querySelector('aside.inspector input[aria-label="UniFi client alias"]');
+        return Boolean(input && !input.hasAttribute("disabled"));
+      },
+      null,
+      { timeout: 10_000 },
+    );
+    assert.equal(live.unifiWritePosts.length, 0, `recovery retry must send no write at ${width}px`);
+    assert.deepEqual(await layoutBoundsViolations(page), [], `live /clients settings recovered at ${width}px`);
+
+    const realErrors = errors.filter((e) => !/status of 503 \(/.test(e));
+    assert.deepEqual(realErrors, [], `unexpected errors during writes failure at ${width}px`);
   }
 });
 
@@ -1630,6 +2159,8 @@ test("layoutBoundsViolations fails on clipped status labels and populated live c
       feedStatuses: [],
       feedProviders: [],
       feedProviderStatuses: [],
+      unifiClients: [],
+      seenDevices: [],
     },
   });
   await assert.rejects(
@@ -1646,6 +2177,11 @@ test("layoutBoundsViolations fails on clipped status labels and populated live c
     () => verifyLiveProviderPhoneFlow(emptyListsPage, 320, { timeout: 500 }),
     /Timeout/,
     "missing provider fixture must fail verifyLiveProviderPhoneFlow",
+  );
+  await assert.rejects(
+    () => verifyLiveClientPhoneFlow(emptyListsPage, 320, { timeout: 500 }),
+    /Timeout/,
+    "missing client fixture must fail verifyLiveClientPhoneFlow",
   );
 
   const missingCheckPage = await browser.newPage({ isMobile: true, hasTouch: true, viewport: { width: 320, height: 844 } });
