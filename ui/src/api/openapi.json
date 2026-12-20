@@ -2374,7 +2374,7 @@
           },
           "trial_profile": {
             "default": null,
-            "description": "The profile whose feed trial created this bundle, otherwise null (read-only). Stop and\npromote delete an unused bundle. Removing the trial by editing or deleting the profile\ndeletes it only if also unchanged since trial start. A retained bundle becomes ordinary.",
+            "description": "The profile whose feed trial created this bundle, otherwise null (read-only). Stop and\npromote delete an unused bundle. Removing the trial by editing or deleting the profile\ndeletes it only if nobody edited it independently. A retained bundle becomes ordinary.",
             "type": [
               "string",
               "null"

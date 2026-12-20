@@ -1217,7 +1217,7 @@ pub struct BundleDef {
     pub system: bool,
     /// The profile whose feed trial created this bundle, otherwise null (read-only). Stop and
     /// promote delete an unused bundle. Removing the trial by editing or deleting the profile
-    /// deletes it only if also unchanged since trial start. A retained bundle becomes ordinary.
+    /// deletes it only if nobody edited it independently. A retained bundle becomes ordinary.
     pub trial_profile: Option<String>,
     /// The generated definition's revision. Private to cleanup and excluded from the hash itself.
     #[serde(skip)]
