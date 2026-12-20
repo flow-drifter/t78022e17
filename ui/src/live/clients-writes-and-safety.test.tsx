@@ -195,7 +195,7 @@ describe("Client writes reconciliation, safety guards, and effective inheritance
           {
             method: "POST",
             path: "/unifi/writes",
-            body: () => reply(202, makeWrite({ id: "w-new", op: { rename_client: { mac: client.mac, name: "Ok" } } })),
+            body: () => reply(202, makeWrite({ id: "w-new", op: { rename_client: { mac: client.mac ?? "", name: "Ok" } } })),
           },
         ],
       }),
@@ -284,11 +284,35 @@ describe("Client writes reconciliation, safety guards, and effective inheritance
 
   it("shows named-only access, network inheritance, conflicts, removed targets, and Overrides only lifecycle (#1257)", async () => {
     const networks: NetworkView[] = [
-      { edge: "e1", generation: "g1", id: "net-lan", name: "Main LAN", purpose: "corporate", enabled: true },
+      { edge: "e1", generation: "g1", id: "net-lan", name: "Main LAN", purpose: "corporate", enabled: true, bindings: [] },
     ];
     const bindings: BindingView[] = [
-      { id: "b1", edge: "e1", object: "net-lan", kind: "network", profile: "home", primary: true },
-      { id: "b2", edge: "e1", object: "net-lan", kind: "network", profile: "work", primary: false },
+      {
+        id: "b1",
+        edge: "e1",
+        object: "net-lan",
+        profile: "home",
+        additional: false,
+        state: "active",
+        name: "Main LAN",
+        name_at_bind: "Main LAN",
+        renamed: false,
+        created_at: T0,
+        updated_at: T0,
+      },
+      {
+        id: "b2",
+        edge: "e1",
+        object: "net-lan",
+        profile: "work",
+        additional: true,
+        state: "active",
+        name: "Main LAN",
+        name_at_bind: "Main LAN",
+        renamed: false,
+        created_at: T0,
+        updated_at: T0,
+      },
     ];
     const namedOnlyClient = makeClient({
       id: "c-named",

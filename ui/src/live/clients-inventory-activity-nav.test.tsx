@@ -411,7 +411,7 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
       uplink: { ap_mac: ap.mac, essid: "Home-5G" },
     });
     const knownDevices: KnownDevice[] = [
-      { id: "c1", edge: "e1", mac: wiredClient.mac, name: "Alias Name", unifi_device: false },
+      { id: "c1", edge: "e1", mac: wiredClient.mac ?? "", name: "Alias Name", unifi_device: false },
       { id: "sw-1", edge: "e1", mac: sw.mac!, name: "Core Switch", unifi_device: true },
       { id: "shared-id", edge: "e1", mac: "02:00:00:00:08:01", name: "Office Shared", unifi_device: false },
       { id: "shared-id", edge: "e2", mac: "02:00:00:00:08:02", name: "Cabin Shared", unifi_device: false },

@@ -375,7 +375,7 @@ function ClientsPageAlerts({
   grantsFetching: boolean;
   onRetryGrants: () => void;
   tempAccessTruncated: boolean;
-  firstPageRange: { clipped?: boolean; retained_from?: string | null } | undefined;
+  firstPageRange: { clipped?: boolean; retained_from?: string | null } | null | undefined;
   firstPageIncomplete: boolean;
 }>) {
   return (
@@ -721,7 +721,6 @@ function ActiveTempAllowCard({
   controllerId,
   profiles,
   flagged,
-  revokePending,
   onRevoke,
   go,
 }: Readonly<{
@@ -731,7 +730,6 @@ function ActiveTempAllowCard({
   controllerId: string | null;
   profiles: readonly ProfileDef[];
   flagged: ReadonlySet<string>;
-  revokePending: boolean;
   onRevoke: () => Promise<void>;
   go: Go;
 }>) {
@@ -784,7 +782,6 @@ function ActiveTempAllowCard({
               title="Revoke temporary allow?"
               submit="Revoke allow"
               danger
-              submitDisabled={revokePending}
               apply={onRevoke}
             >
               <p>
@@ -816,7 +813,6 @@ function GrantCard({
   controllerId,
   profiles,
   flagged,
-  revokePending,
   onRevoke,
   go,
 }: Readonly<{
@@ -827,7 +823,6 @@ function GrantCard({
   controllerId: string | null;
   profiles: readonly ProfileDef[];
   flagged: ReadonlySet<string>;
-  revokePending: boolean;
   onRevoke: () => Promise<void>;
   go: Go;
 }>) {
@@ -891,7 +886,6 @@ function GrantCard({
             title={pending ? "Cancel pending temporary allow request?" : "Revoke temporary allow?"}
             submit={pending ? "Cancel request" : "Revoke allow"}
             danger
-            submitDisabled={revokePending}
             apply={onRevoke}
           >
             <p>
@@ -1041,7 +1035,6 @@ function ClientAllowsSection({
           controllerId={controllerId}
           profiles={profiles}
           flagged={flagged}
-          revokePending={revokeMutation.isPending}
           onRevoke={() => requestRevoke(a.edge, a.allow_id, false)}
           go={go}
         />
@@ -1057,7 +1050,6 @@ function ClientAllowsSection({
           controllerId={controllerId}
           profiles={profiles}
           flagged={flagged}
-          revokePending={revokeMutation.isPending}
           onRevoke={() => requestRevoke(g.edge, g.id, status.kind === "pending")}
           go={go}
         />
@@ -1824,10 +1816,10 @@ function buildNetworkInheritanceContext(opts: {
 }): ClientNetworkInheritanceContext | undefined {
   if (!opts.client.network_id) return undefined;
   const netBindings = (opts.bindings ?? []).filter(
-    (b) => b.edge === opts.client.edge && b.object === opts.client.network_id,
+    (b) => b.edge === opts.client.edge && b.object === opts.client.network_id && b.state === "active",
   );
-  const primary = netBindings.find((b) => b.primary);
-  const additional = netBindings.filter((b) => !b.primary).map((b) => b.profile);
+  const primary = netBindings.find((b) => !b.additional);
+  const additional = netBindings.filter((b) => b.additional).map((b) => b.profile);
   return {
     networkName: opts.network?.name || opts.client.network_id,
     defaultProfile: primary?.profile ?? null,
