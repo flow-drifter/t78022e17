@@ -198,6 +198,7 @@ export function DeviceArt({
   if (thumbnail && thumbnail !== failed && CACHED_THUMBNAIL.test(thumbnail)) {
     return (
       <img
+        key={thumbnail}
         alt=""
         className="device-art"
         width={size}

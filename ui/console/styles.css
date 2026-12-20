@@ -1169,7 +1169,7 @@ input::placeholder {
   color: var(--muted);
 }
 .feed-label,
-.device-label {
+.context-device {
   display: inline-flex;
   align-items: center;
   gap: 6px;

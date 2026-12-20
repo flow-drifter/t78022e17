@@ -301,7 +301,7 @@ gain an identity from this history.
 ## Local device images
 
 Importing images populates Core's authenticated thumbnail API. Client
-Devices, UniFi Devices and the device inspector show a record's cached
+Devices, UniFi Devices and the UniFi device inspector show a record's cached
 thumbnail. Alert and query details show the thumbnail saved with their device
 context, not the device's current one. The console loads images only from
 Core by content hash, never from a controller URL. A device without a cached

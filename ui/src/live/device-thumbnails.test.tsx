@@ -47,8 +47,9 @@ describe("cached UniFi thumbnails", () => {
 
     renderLive("/unifi/dev%3Ae1%3Aap-1");
     const heading = await screen.findByRole("heading", { name: "Hallway AP" });
-    await waitFor(() => expect(document.querySelector(`img[src="${ICONS + DEVICE_HASH}"]`)).toBeInTheDocument());
-    expect(heading).toBeInTheDocument();
+    const identity = heading.closest<HTMLElement>(".identity")!;
+    expect(thumbnailIn(identity)).toHaveAttribute("src", ICONS + DEVICE_HASH);
+    expect(thumbnailIn(identity)).toHaveAttribute("width", "36");
   });
 
   it("shows the thumbnail saved with an alert's device context, not the device's current one", async () => {
