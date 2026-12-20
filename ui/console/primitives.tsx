@@ -1157,7 +1157,11 @@ export function PanelAction({
       }}
     >
       <ActionHint hint={hint}>
-        <Dialog.Trigger disabled={suspended} className={compact ? "text-link" : "action secondary"}>
+        <Dialog.Trigger
+          disabled={suspended}
+          data-unsaved={(active && suspended && unsaved) || undefined}
+          className={compact ? "text-link" : "action secondary"}
+        >
           {icon}
           {label}
         </Dialog.Trigger>

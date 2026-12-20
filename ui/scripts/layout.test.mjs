@@ -2450,7 +2450,10 @@ async function expireProviderSession(page, live) {
   await page.locator(".action-panel").waitFor({ state: "detached" });
 }
 
-test("New provider ignores an old submission that finishes after sign-in", async (t) => {
+test("New provider reports a late save without closing the resumed draft", (t) => lateProviderSave(t, true));
+test("New provider allows retry after a late refusal", (t) => lateProviderSave(t, false));
+
+async function lateProviderSave(t, accepted) {
   const page = await browser.newPage();
   t.after(() => page.close());
   page.setDefaultTimeout(5_000);
@@ -2467,7 +2470,8 @@ test("New provider ignores an old submission that finishes after sign-in", async
     if (route.request().method() !== "POST") return route.fallback();
     posts++;
     await gate.promise;
-    await route.fulfill({ status: 201, json: { warnings: [] } });
+    if (accepted) await route.fulfill({ status: 201, json: { warnings: [] } });
+    else await route.fulfill({ status: 422, json: { error: { code: "invalid", message: "Save refused" } } });
   });
   const sent = page.waitForRequest((r) =>
     r.method() === "POST" && new URL(r.url()).pathname === "/api/ui/v1/feed-providers",
@@ -2477,18 +2481,23 @@ test("New provider ignores an old submission that finishes after sign-in", async
   await expireProviderSession(page, live);
   await page.getByLabel("Password", { exact: true }).fill("test-password");
   await page.getByRole("button", { name: "Sign in" }).click();
+  await parent.getByText("Checking the earlier save", { exact: true }).waitFor();
+  const submit = parent.getByRole("button", { name: "Create provider" });
+  assert.ok(await submit.isDisabled());
   await name.fill("Resumed draft");
   const refreshed = page.waitForResponse((r) =>
     r.request().method() === "GET" && new URL(r.url()).pathname === "/api/ui/v1/feed-providers",
   );
   gate.resolve();
   await refreshed;
+  await parent.getByText(accepted ? "Provider already created" : "Provider save not confirmed", { exact: true }).waitFor();
+  assert.equal(await submit.isDisabled(), accepted);
   await name.press("Escape");
   await page.getByRole("alertdialog").getByRole("button", { name: "Keep editing" }).click();
   assert.equal(await name.inputValue(), "Resumed draft");
   assert.equal(new URL(page.url()).pathname, "/providers");
   assert.equal(posts, 1);
-});
+}
 
 for (const boundary of ["account change", "dataset replacement", "explicit logout"]) {
   test(`New provider forgets the expired draft on ${boundary}`, async (t) => {
@@ -2529,8 +2538,13 @@ for (const boundary of ["account change", "dataset replacement", "explicit logou
         return;
       }
 
+      // Waiting for identity verification must not leave the hidden draft unguarded.
+      await page.getByRole("link", { name: "Overview", exact: true }).click();
+      await page.getByRole("alertdialog").getByRole("button", { name: "Keep editing" }).click();
+      assert.equal(new URL(page.url()).pathname, "/providers");
       await page.getByRole("button", { name: "Account menu" }).click();
       await page.getByRole("menuitem", { name: "Log out" }).click();
+      await page.getByRole("alertdialog").getByRole("button", { name: "Discard changes" }).click();
       await page.getByRole("heading", { name: "Sign in to Picket" }).waitFor();
       assert.ok(live.requests.includes("DELETE /session"));
       gate.resolve();

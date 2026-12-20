@@ -669,6 +669,7 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
 
   const [expiredIdentityRead, setExpiredIdentityRead] = useState<number | null>(null);
   const [interruptedChild, setInterruptedChild] = useState(false);
+  const [interruptedSave, setInterruptedSave] = useState(false);
   const dirty =
     name !== "" ||
     moduleId !== "http" ||
@@ -680,6 +681,7 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
   // parent fields. The cached identity can still describe the previous dataset until
   // the signed-in refresh finishes. A replacement unmounts this panel.
   if (sessionState === "expired" && (dirty || nestedReq || interruptedChild)) {
+    if (saveProvider.isPending && !interruptedSave) setInterruptedSave(true);
     if (expiredIdentityRead !== identityQuery.dataUpdatedAt) setExpiredIdentityRead(identityQuery.dataUpdatedAt);
     if (nestedReq) {
       setInterruptedChild(true);
@@ -721,16 +723,23 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
     }
     const trigger = buildProviderTrigger(undefined, triggerDraft);
     const mark = session.mark();
+    const account = session.view();
+    function sameWorkspace() {
+      if (!session.stillSignedIn(mark)) return false;
+      const current = session.view();
+      return session.isCurrent(mark) || (account && current?.user === account.user && current.provider === account.provider);
+    }
+    setInterruptedSave(false);
 
     try {
       await saveProvider.mutateAsync({
         body: applySource({ id: generatedId, name: trimmedName, module: moduleId, enabled: true, trigger }, source),
       });
-      if (!session.isCurrent(mark)) return;
+      if (!sameWorkspace()) return;
       notify(`Created provider ${trimmedName}`);
       go("providers", generatedId);
     } catch (e) {
-      if (!session.isCurrent(mark)) return;
+      if (!sameWorkspace()) return;
       const feedback = mapWriteError(e);
       if (Object.keys(feedback.fields).length > 0) {
         setFieldErrors(feedback.fields);
@@ -745,7 +754,7 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
       icon={<Plus size={15} />}
       title="New feed provider"
       submit="Create provider"
-      submitDisabled={!name.trim()}
+      submitDisabled={!name.trim() || (interruptedSave && !saveProvider.isError)}
       unsaved={dirty}
       suspended={suspended}
       onOpenChange={(open) => {
@@ -758,9 +767,23 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
         setFieldErrors({});
         setNestedReq(null);
         setInterruptedChild(false);
+        setInterruptedSave(false);
       }}
       apply={handleCreate}
     >
+      {interruptedSave && saveProvider.isPending && (
+        <Note title="Checking the earlier save">Wait for the result before trying again.</Note>
+      )}
+      {interruptedSave && saveProvider.isSuccess && (
+        <Note title="Provider already created">
+          The earlier save succeeded. Close this draft and open the saved provider to make further changes.
+        </Note>
+      )}
+      {interruptedSave && saveProvider.isError && (
+        <Note severity="warning" title="Provider save not confirmed">
+          Check the provider list before trying again.
+        </Note>
+      )}
       {interruptedChild && (
         <Note severity="warning" title="Provider draft restored">
           Your session ended while another form was open. Check for a saved item before creating it again.
