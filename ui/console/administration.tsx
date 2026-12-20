@@ -1,11 +1,19 @@
 import { nextTimeRowIndex, timestamp } from "./time";
-import { escapeControl } from "../src/lib/text";
+import { escapeControl, escapeControlKeepLines } from "../src/lib/text";
 import { hasControlCharacter, PASSWORD_CONTROL_HINT, validateNewPassword } from "../src/lib/password";
 import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Server, Clock, Download, Funnel, FingerprintPattern, KeyRound } from "lucide-react";
 import { coreHosts, corePortDefaults, isDnsLabel } from "./model";
 import { CopyValue } from "./copy";
-import { PROCESSES, SEVERITIES, WINDOWS, WINDOW_SECONDS } from "../src/features/diagnostics/search";
+import {
+  PROCESSES,
+  SEVERITIES,
+  WINDOWS,
+  WINDOW_SECONDS,
+  diagWindowLabel,
+  type DiagWindow,
+} from "../src/features/diagnostics/search";
+import { diagEdgeRouteId, diagSourceRouteId, parseDiagSourceId } from "./routes";
 import { InlineEdit } from "./actions";
 import type { DetailProps } from "./inventory";
 import { saveFile } from "./recovery";
@@ -311,8 +319,10 @@ const gapReasons = {
 
 export function Diagnostics({ ctx, source = "core", search }: Readonly<{ ctx: Context; source?: string; search: string }>) {
   const { demo, data, go } = ctx;
-  const edge = data.edges.find((e) => e.id === source);
-  const [range, setRange] = useState<string>("24h");
+  const sourceRef = parseDiagSourceId(source);
+  const sourceValue = diagSourceRouteId(sourceRef);
+  const edge = sourceRef.kind === "edge" ? data.edges.find((e) => e.id === sourceRef.id) : undefined;
+  const [range, setRange] = useState<DiagWindow>("24h");
   const [term, setTerm] = useState(search);
   const [selected, setSelected] = useState<Selections>({});
   const { severity: levels = [], component: components = [] } = selected;
@@ -324,14 +334,14 @@ export function Diagnostics({ ctx, source = "core", search }: Readonly<{ ctx: Co
     const timer = window.setInterval(() => setNow(Date.now()), 5000);
     return () => window.clearInterval(timer);
   }, [follow]);
-  const offline = source !== "core" && !edge?.online;
+  const offline = sourceRef.kind === "edge" && !edge?.online;
   const { records, gaps } = useMemo(() => {
     if (offline) return { records: [], gaps: [] };
-    const since = now - WINDOW_SECONDS[range as keyof typeof WINDOW_SECONDS] * 1000;
+    const since = range === "all" ? null : now - WINDOW_SECONDS[range] * 1000;
     // Core supplies a module per line. Each gateway process has its own log.
-    const logs = (source === "core" ? ["edge"] : PROCESSES).map((process) => {
-      const { records, gaps } = demo.logs(source, process, since);
-      const component = source === "core" ? "" : capitalise(process);
+    const logs = (sourceRef.kind === "core" ? ["edge"] : PROCESSES).map((process) => {
+      const { records, gaps } = demo.logs(sourceRef, process, since);
+      const component = sourceRef.kind === "core" ? "" : capitalise(process);
       return {
         records: component ? records.map((line) => ({ ...line, target: component })) : records,
         gaps: Array.from(gaps, (reason) => ({ component, reason })),
@@ -341,7 +351,7 @@ export function Diagnostics({ ctx, source = "core", search }: Readonly<{ ctx: Co
       records: logs.flatMap((log) => log.records).sort((a, b) => b.at.localeCompare(a.at)),
       gaps: logs.flatMap((log) => log.gaps),
     };
-  }, [demo, offline, source, now, range]);
+  }, [demo, offline, sourceRef, now, range]);
   const missing = gaps.filter((g) => !g.component || !components.length || components.includes(g.component));
   // Keep a selection visible if its last entry ages out of the time window.
   const targets = edge
@@ -381,19 +391,19 @@ export function Diagnostics({ ctx, source = "core", search }: Readonly<{ ctx: Co
       <div className="log-tools">
         <Choice
           label="Log source"
-          value={source}
+          value={sourceValue}
           options={[
             { value: "core", label: "Picket Core" },
-            ...data.edges.map((e) => ({ value: e.id, label: <GatewayLabel data={data} edge={e.id} /> })),
+            ...data.edges.map((e) => ({ value: diagEdgeRouteId(e.id), label: <GatewayLabel data={data} edge={e.id} /> })),
           ]}
           onChange={(id) => go("diagnostics", id)}
         />
         <Choice
           label="Log range"
           value={range}
-          options={WINDOWS.map((w) => ({ value: w, label: "Last " + w }))}
+          options={WINDOWS.map((w) => ({ value: w, label: diagWindowLabel(w) }))}
           onChange={(r) => {
-            setRange(r);
+            setRange(r as DiagWindow);
             setNow(Date.now());
             setOffset(0);
           }}
@@ -455,7 +465,15 @@ export function Diagnostics({ ctx, source = "core", search }: Readonly<{ ctx: Co
       {offline ? (
         <div className="log-empty">
           Gateway logs are unavailable while disconnected.{" "}
-          <a className="text-link" {...go.link("diagnostics", "core", source)}>
+          {edge && (
+            <>
+              <a className="text-link" {...go.link("unifi", edge.id)}>
+                Open gateway
+              </a>{" "}
+              ·{" "}
+            </>
+          )}
+          <a className="text-link" {...go.link("diagnostics", "core", sourceRef.id)}>
             Search Core logs
           </a>
         </div>
@@ -499,7 +517,7 @@ export function Diagnostics({ ctx, source = "core", search }: Readonly<{ ctx: Co
                   </td>
                   <td className={logTone[l.severity]}>{capitalise(l.severity)}</td>
                   <td>
-                    {escapeControl(l.text)}
+                    {escapeControlKeepLines(l.text)}
                     {l.target && <small>{escapeControl(l.target)}</small>}
                   </td>
                 </tr>

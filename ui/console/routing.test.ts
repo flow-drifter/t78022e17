@@ -5,7 +5,16 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { icons } from "./icons";
 import { pages, preset, session } from "./model";
 import { readQueryWindow, writeQueryWindow } from "./period";
-import { CREATE_ID, LIVE_CREATE_PAGES, TIME_SCOPED_PAGES, livePathOf, readLiveRoute, routeModes } from "./routes";
+import {
+  CREATE_ID,
+  LIVE_CREATE_PAGES,
+  TIME_SCOPED_PAGES,
+  diagEdgeRouteId,
+  livePathOf,
+  parseDiagSourceId,
+  readLiveRoute,
+  routeModes,
+} from "./routes";
 import { presetRange } from "./time-span";
 import { fieldPath, settingIndex } from "./setting-search";
 import { settingsSections } from "./settings";
@@ -159,6 +168,25 @@ describe("console routes, links, and icon registry", () => {
         expect(parsedCreate.range?.hours, page).toBe(6);
       }
     }
+
+    // Diagnostics routes distinguish Core from gateways with legal IDs "core" or "edges" while keeping legacy /diagnostics/<edge> working.
+    expect(livePathOf({ page: "diagnostics", id: "core", search: "" })).toBe("/diagnostics/core");
+    expect(parseDiagSourceId(readLiveRoute({ pathname: "/diagnostics/core", search: "" }).id)).toEqual({
+      kind: "core",
+      id: "core",
+    });
+    for (const edgeId of ["core", "edges", "e-home"]) {
+      const built = livePathOf({ page: "diagnostics", id: diagEdgeRouteId(edgeId), search: "" });
+      expect(built).toBe(`/diagnostics/edges/${edgeId}`);
+      const parsed = readLiveRoute({ pathname: built, search: "" });
+      expect(parsed.page).toBe("diagnostics");
+      expect(parsed.id).toBe(diagEdgeRouteId(edgeId));
+      expect(parseDiagSourceId(parsed.id)).toEqual({ kind: "edge", id: edgeId });
+    }
+    expect(parseDiagSourceId(readLiveRoute({ pathname: "/diagnostics/e-home", search: "" }).id)).toEqual({
+      kind: "edge",
+      id: "e-home",
+    });
 
     for (const badCreate of ["/new/profiles/extra", "/new/profiles//extra", "/new/alerts", "/new"]) {
       const parsed = readLiveRoute({ pathname: badCreate, search: "" });

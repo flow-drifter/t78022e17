@@ -27,7 +27,7 @@ import {
 import { REQUEST_RETIRED, alertKindLabel, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { Action, FactList, LinkRow, Note, QuickActions, Section, State, type FactRow } from "../../console/primitives";
-import { fmt, type Go } from "../../console/routes";
+import { diagEdgeRouteId, fmt, type Go } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import { useLiveSession } from "./provider";
 import { mapWriteError } from "./write-feedback";
@@ -448,7 +448,7 @@ export function EdgeStatusAndRolloutSections({
       <Section
         title="Status"
         action={
-          <a className="text-link" {...go.link("diagnostics", online ? edgeId : "core", online ? "" : edgeId)}>
+          <a className="text-link" {...go.link("diagnostics", online ? diagEdgeRouteId(edgeId) : "core", online ? "" : edgeId)}>
             View logs <ArrowUpRight size={14} />
           </a>
         }

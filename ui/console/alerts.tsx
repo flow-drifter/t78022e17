@@ -29,6 +29,7 @@ import {
   withUniqueKeys,
   type FactRow,
 } from "./shared";
+import { diagEdgeRouteId } from "./routes";
 import type { DetailProps } from "./inventory";
 
 function overlapExplanation(warning: boolean, hasBundle: boolean, open: boolean) {
@@ -195,7 +196,7 @@ function AlertHistory({ alert, ctx, evidence }: Readonly<AlertProps & { evidence
     if (restored) events.splice(-1, 0, { at: restored, change: "repair_verified" });
   }
   const { items, start, pager } = useListPage(events, "events", 6);
-  const logs = ctx.go.link("diagnostics", edge?.online ? edge.id : "core", alertLogSearch(edge, alert));
+  const logs = ctx.go.link("diagnostics", edge?.online ? diagEdgeRouteId(edge.id) : "core", alertLogSearch(edge, alert));
   return (
     <Section title="History" action={<a className="text-link" {...logs}>View logs <ArrowUpRight size={14} /></a>}>
       <FactList rows={[
@@ -447,7 +448,7 @@ function activationFactRows(details: unknown): { reason?: string; rows: FactRow[
 
 function edgeLogAction(edge: Data["edges"][number] | undefined, go: DetailProps["go"]) {
   if (!edge) return undefined;
-  const source = edge.online ? edge.id : "core";
+  const source = edge.online ? diagEdgeRouteId(edge.id) : "core";
   const search = edge.online ? "" : edge.id;
   return (
     <a className="text-link" {...go.link("diagnostics", source, search)}>
@@ -573,7 +574,7 @@ function AlertSpecificSections({
     case "edge_fw_ack_late":
       return (
         <Section title="Firewall delay" action={edge && (
-          <a className="text-link" {...go.link("diagnostics", edge.id, "firewall")}>View logs <ArrowUpRight size={14} /></a>
+          <a className="text-link" {...go.link("diagnostics", diagEdgeRouteId(edge.id), "firewall")}>View logs <ArrowUpRight size={14} /></a>
         )}>
           <p>{d.observed} late confirmations in {(d.window_s ?? 300) / 60} minutes. DNS replied before the firewall confirmed access. Some devices may have had to retry.</p>
           <p>{firewallDelayMessage(open, a.resolved_by_hand)}</p>

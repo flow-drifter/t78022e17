@@ -65,14 +65,15 @@ describe("bounded query log search parameters", () => {
 
 describe("diagnostics URL search parameters", () => {
   it("accepts known severities, processes, and windows while ignoring invalid or prototype keys", () => {
-    expect(parseDiagnosticsSearch({ edge: "e-home", process: "helper", severity: "warn", window: "6h", q: "timeout", follow: "false" })).toEqual({
+    expect(parseDiagnosticsSearch({ edge: "e-home", process: "helper", severity: "warn", window: "all", q: "timeout", follow: "false" })).toEqual({
       edge: "e-home",
       process: "helper",
       severity: "warn",
-      window: "6h",
+      window: "all",
       q: "timeout",
       follow: false,
     });
+    expect(parseDiagnosticsSearch({ window: "72h" }).window).toBe("72h");
     expect(parseDiagnosticsSearch({ process: "constructor", severity: "__proto__", window: "99d", q: "", follow: "true" })).toEqual({
       edge: undefined,
       process: undefined,
@@ -81,7 +82,7 @@ describe("diagnostics URL search parameters", () => {
       q: undefined,
       follow: undefined,
     });
-    expect(WINDOW_SECONDS).toEqual({ "15m": 900, "1h": 3600, "6h": 21600, "24h": 86400 });
+    expect(WINDOW_SECONDS).toEqual({ "15m": 900, "1h": 3600, "6h": 21600, "24h": 86400, "72h": 259200 });
   });
 });
 

@@ -1620,3 +1620,78 @@ describe("Administration demo password form", () => {
     expect(form.repeat().value).toBe("");
   });
 });
+
+describe("demo Diagnostics source identity, All kept range, offline gateway link, and multiline logs (#1175, #1176, #1181)", () => {
+  it("keeps a demo gateway with id 'core' distinct from Picket Core, supports All kept, and preserves multiline log text", async () => {
+    const demo = session();
+    const baseData = demo.read();
+    const coreEdge = { ...baseData.edges[0]!, id: "core", name: "Core Gateway", gatewayId: "gw-core", online: true };
+    const offlineEdge = { ...baseData.edges[0]!, id: "e-down", name: "Down Gateway", gatewayId: "gw-down", online: false };
+    const data: Data = {
+      ...baseData,
+      edges: [coreEdge, offlineEdge],
+      edge: (id: string) => {
+        if (id === "core") return "Core Gateway";
+        if (id === "e-down") return "Down Gateway";
+        return baseData.edge(id);
+      },
+    };
+
+    const logCalls: Array<{ source: Parameters<Session["logs"]>[0]; process: string; since: number | null }> = [];
+    const customDemo = {
+      ...demo,
+      logs(source: Parameters<Session["logs"]>[0], process: string, since: number | null) {
+        logCalls.push({ source, process, since });
+        return {
+          records: [
+            {
+              id: `row-${process}`,
+              at: "2026-12-19T12:00:00Z",
+              severity: "error" as const,
+              target: process === "edge" ? "picket::diag" : "",
+              text: "line 1\nline 2\u0007\nline 3",
+            },
+          ],
+          gaps: new Set<"dropped" | "restarted" | "removed" | "unreadable">(),
+        };
+      },
+    } as Session;
+
+    const navigated: unknown[][] = [];
+    const go = Object.assign((...args: unknown[]) => navigated.push(args), {
+      link: (...args: unknown[]) => ({ href: `#${args.filter(Boolean).join("/")}`, onClick: () => {} }),
+    }) as unknown as Go;
+
+    // 1. Selecting gateway with id "core" via "edge:core" stays distinct from Core.
+    const view1 = render(
+      <Diagnostics ctx={{ demo: customDemo, data, changed: () => {}, go }} source="edge:core" search="" />,
+    );
+    const sourceTrigger = screen.getByRole("combobox", { name: "Log source" });
+    expect(sourceTrigger).toHaveTextContent("Core Gateway");
+    fireEvent.click(sourceTrigger);
+    expect(await screen.findByRole("option", { name: "Picket Core" })).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: /Core Gateway/ })).toBeInTheDocument();
+    fireEvent.keyDown(sourceTrigger, { key: "Escape" });
+
+    expect(logCalls.some((c) => typeof c.source === "object" && c.source.kind === "edge")).toBe(true);
+    // Multiline log text keeps line breaks while escaping control characters (\x07).
+    const cells = Array.from(document.querySelectorAll(".log-lines tbody td:last-child"));
+    expect(cells.some((td) => td.textContent.includes("line 1\nline 2\\x07\nline 3"))).toBe(true);
+
+    // Selecting "All kept" calls demo.logs with since = null.
+    logCalls.length = 0;
+    fireEvent.click(screen.getByRole("combobox", { name: "Log range" }));
+    const allKeptOpt = await screen.findByRole("option", { name: "All kept" });
+    fireEvent.pointerDown(allKeptOpt);
+    fireEvent.pointerUp(allKeptOpt);
+    fireEvent.click(allKeptOpt);
+    expect(logCalls.length).toBeGreaterThan(0);
+    expect(logCalls.every((c) => c.since === null)).toBe(true);
+    view1.unmount();
+
+    // 2. Offline gateway links back to the gateway page as well as Core logs.
+    render(<Diagnostics ctx={{ demo: customDemo, data, changed: () => {}, go }} source="edge:e-down" search="" />);
+    expect(screen.getByRole("link", { name: "Open gateway" })).toHaveAttribute("href", "#unifi/e-down");
+    expect(screen.getByRole("link", { name: "Search Core logs" })).toHaveAttribute("href", "#diagnostics/core/e-down");
+  });
+});

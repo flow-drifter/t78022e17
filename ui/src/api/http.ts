@@ -183,6 +183,8 @@ export interface DownloadOptions {
   signal?: AbortSignal;
   /** What has arrived of the body, and its Content-Length when the response gives one. */
   onProgress?: (received: number, total: number | null) => void;
+  /** Called once the file has been handed to the browser for saving. */
+  onSaved?: (info: { name: string; bytes: number }) => void;
 }
 
 export function isDownloadCancelled(error: unknown, signal?: AbortSignal): boolean {
@@ -194,7 +196,12 @@ export function isDownloadCancelled(error: unknown, signal?: AbortSignal): boole
 }
 
 /** Downloads a response as a file, named from Content-Disposition when core gives one. */
-export async function download(path: string, query?: RequestOptions["query"], fallbackName = "download", opts: DownloadOptions = {}) {
+export async function download(
+  path: string,
+  query?: RequestOptions["query"],
+  fallbackName = "download",
+  opts: DownloadOptions = {},
+): Promise<void> {
   const r = await request<Response>("GET", path, { query, raw: true, signal: opts.signal });
   let blob: Blob;
   try {
@@ -215,6 +222,7 @@ export async function download(path: string, query?: RequestOptions["query"], fa
   const m = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(cd);
   const name = m?.[1] ? decodeURIComponent(m[1]) : fallbackName;
   saveBlob(blob, name);
+  opts.onSaved?.({ name, bytes: blob.size });
 }
 
 /** Arrived body bytes gathered into one Blob part at a time (kept by the browser, off the script's heap). */

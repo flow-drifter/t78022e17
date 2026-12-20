@@ -11,7 +11,7 @@ export const qk = {
   account: ["account"] as const,
   recovery: ["instance-recovery"] as const,
   session: ["session"] as const,
-  diagnostics: (source: string, filter: object) => ["diagnostics", source, filter] as const,
+  diagnostics: (kind: "core" | "edge", id: string, filter: object) => ["diagnostics", kind, id, filter] as const,
   diagSources: ["diagnostics", "sources"] as const,
   logRecord: (id: string) => ["logs", "item", id] as const,
   allowGrants: (filter: object) => ["allow-grants", filter] as const,

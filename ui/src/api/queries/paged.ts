@@ -33,6 +33,9 @@ export const pagesLoaded = (q: { state: { data: unknown } }) => (q.state.data as
 const hasOlderRows = (q: { state: { data: unknown } }, prunes: boolean) =>
   pagesLoaded(q) > 1 || (prunes && (q.state.data as InfiniteData<ListPage> | undefined)?.pages[0]?.joined === true);
 
+const hasFailedNextPage = (q: { state: { status: string; fetchMeta: unknown } }) =>
+  q.state.status === "error" && Boolean((q.state.fetchMeta as { fetchMore?: unknown } | null)?.fetchMore);
+
 /** The shortest time between two reads of a mounted paged list that its events cause (`refreshPagedLists`). */
 export const PAGED_EVENT_GAP_MS = 2_000;
 
@@ -290,8 +293,8 @@ export function usePagedList<P extends ListPage>({
     },
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (p) => p.next_cursor ?? undefined,
-    refetchOnWindowFocus: (query) => !hasOlderRows(query, prunes),
-    refetchInterval: (query) => (!hasOlderRows(query, prunes) && interval) || false,
+    refetchOnWindowFocus: (query) => !hasOlderRows(query, prunes) && !hasFailedNextPage(query),
+    refetchInterval: (query) => (!hasOlderRows(query, prunes) && !hasFailedNextPage(query) && interval) || false,
     meta: { pagedList: true },
   });
   const latest = React.useRef({ fetchPage, rowKey, keep, joinPage, needsFullReconcile });
@@ -316,6 +319,7 @@ export function usePagedList<P extends ListPage>({
       readAt = Date.now();
       // A failed read of every page is made again: the newest rows alone would clear its error with older ones still unread.
       const failedWhole = query.state.status === "error" && !query.state.fetchMeta?.fetchMore;
+      if (!hasOlderRows(query, prunes) && hasFailedNextPage(query)) return false;
       if (!query.state.data || failedWhole || !hasOlderRows(query, prunes)) {
         void qc.refetchQueries({ queryKey: query.queryKey, exact: true });
         return true;

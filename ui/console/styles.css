@@ -4493,8 +4493,8 @@ input[type="number"]::-webkit-outer-spin-button {
 .log-lines tr {cursor:auto}
 .log-lines th:first-child {width:177px}
 .log-lines th:nth-child(2) {width:86px}
-.log-lines td:last-child {white-space:normal;overflow-wrap:anywhere;padding-block:8px;line-height:1.5}
-.log-lines small {display:block;color:var(--muted);font-family:var(--font-mono)}
+.log-lines td:last-child {white-space:pre-wrap;overflow-wrap:anywhere;padding-block:8px;line-height:1.5}
+.log-lines small {display:block;color:var(--muted);font-family:var(--font-mono);white-space:normal}
 .log-gap {display:block;padding:0 var(--pad) 12px}
 .log-empty {padding:14px var(--pad);color:var(--muted)}
 @container workspace (max-width:600px) {

@@ -109,7 +109,16 @@ import {
   type Dependency,
   type FactRow,
 } from "../../console/primitives";
-import { CREATE_ID, fmt, lowerLabel, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
+import {
+  CREATE_ID,
+  diagEdgeRouteId,
+  fmt,
+  lowerLabel,
+  pages,
+  type Go,
+  type LinkProps,
+  type SelectTab,
+} from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import type { TimeSpan } from "../../console/time-span";
 import { corePortDefaults } from "./defaults";
@@ -3339,7 +3348,7 @@ function EdgeOverviewBody({
         <LinkRow
           go={go}
           page="diagnostics"
-          id={online ? edgeId : "core"}
+          id={online ? diagEdgeRouteId(edgeId) : "core"}
           search={online ? "" : edgeId}
           label={online ? "Open gateway logs" : "Search Core logs for this gateway"}
           meta="Diagnostics"

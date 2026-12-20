@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { at } from "../src/test/layers";
 import { type GuardReport, type Data } from "./model";
+import { diagEdgeRouteId } from "./routes";
 import { DeviceArt } from "./art";
 import { Action, QuickActions, NameField, InlineEdit } from "./actions";
 import {
@@ -894,7 +895,7 @@ export function EdgeDetails({ edge, ctx }: Readonly<Props>) {
       )}
       <EdgeConnectivity edge={edge} ctx={ctx} />
       <QuickActions>
-        <a className="action secondary" {...ctx.go.link("diagnostics", edge.id)}>
+        <a className="action secondary" {...ctx.go.link("diagnostics", diagEdgeRouteId(edge.id))}>
           <ScrollText /> Gateway logs
         </a>
         {edge.online && (

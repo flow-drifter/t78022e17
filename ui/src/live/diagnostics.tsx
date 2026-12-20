@@ -1,25 +1,39 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Download } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
-import { client, download, unwrap } from "@/api/http";
+import { client, download, isDownloadCancelled, unwrap } from "@/api/http";
 import { qk } from "@/api/queries/keys";
-import { usePagedList } from "@/api/queries/paged";
+import { refreshPagedLists, usePagedList } from "@/api/queries/paged";
 import type { DiagPage, DiagSource, EdgeDiagPage } from "@/api/types";
 import {
+  MAX_DIAG_QUERY_CHARS,
   PROCESSES,
   SEVERITIES,
   WINDOWS,
   WINDOW_SECONDS,
+  diagWindowLabel,
   type DiagWindow,
   type EdgeProcess,
   type Severity,
 } from "@/features/diagnostics/search";
-import { escapeControl } from "@/lib/text";
+import { diagLogWords } from "@/features/edges/facts";
+import { formatBytes } from "@/lib/format";
+import { escapeControl, escapeControlKeepLines } from "@/lib/text";
 import { Choice, ListSearch, Note, State, Toggle, alertTone, type ChoiceOption } from "../../console/primitives";
-import { fmt, type Go, type LiveFilters } from "../../console/routes";
+import {
+  diagEdgeRouteId,
+  diagSourceRouteId,
+  fmt,
+  parseDiagSourceId,
+  type DiagSourceRef,
+  type Go,
+  type LiveFilters,
+} from "../../console/routes";
 import { capitalise } from "../../console/table";
 import { nextTimeRowIndex, relativeTime, timestamp } from "../../console/time";
+
+const SEARCH_DEBOUNCE_MS = 300;
 
 const LOG_TONE: Record<string, string> = {
   error: alertTone.critical,
@@ -29,11 +43,26 @@ const LOG_TONE: Record<string, string> = {
   trace: "muted",
 };
 
+const SEVERITY_LABELS: Record<Severity, string> = {
+  error: "Error only",
+  warn: "Warn and above",
+  info: "Info and above",
+  debug: "Debug and above",
+  trace: "Trace and above",
+};
+
 interface GapNotice {
   code: string;
   severity?: "warning";
   title: string;
   body: string;
+}
+
+type StreamStatusKind = "idle" | "ok" | "unavailable" | "busy" | "error";
+
+interface ScopedStreamState {
+  scope: string;
+  kind: StreamStatusKind;
 }
 
 function extractGapCode(raw: unknown): string | null {
@@ -104,89 +133,147 @@ function collectPageGaps(pages: readonly (DiagPage | EdgeDiagPage)[] | undefined
   return out;
 }
 
-function formatSourceLabel(s: DiagSource): string {
-  if (s.id === "core") return "Picket Core";
+function formatEdgeSourceLabel(s: DiagSource): string {
   const suffix = s.available ? "" : " (unavailable)";
   return `${escapeControl(s.name || s.id)}${suffix}`;
 }
 
-function sourceOptionsFor(sources: readonly DiagSource[], activeSource: string): ChoiceOption[] {
-  const rows: ChoiceOption[] = sources.map((s) => ({
-    value: s.id,
-    label: formatSourceLabel(s),
-  }));
-  if (!rows.some((r) => r.value === "core")) {
+function sourceOptionsFor(sources: readonly DiagSource[], activeRef: DiagSourceRef): ChoiceOption[] {
+  const rows: ChoiceOption[] = [];
+  let hasCore = false;
+  for (const s of sources) {
+    if (s.kind === "core") {
+      if (!hasCore) {
+        rows.push({ value: "core", label: "Picket Core" });
+        hasCore = true;
+      }
+      continue;
+    }
+    rows.push({ value: diagEdgeRouteId(s.id), label: formatEdgeSourceLabel(s) });
+  }
+  if (!hasCore) {
     rows.unshift({ value: "core", label: "Picket Core" });
   }
-  if (activeSource && !rows.some((r) => r.value === activeSource)) {
-    rows.push({ value: activeSource, label: escapeControl(activeSource) });
+  const activeValue = diagSourceRouteId(activeRef);
+  if (activeRef.kind === "edge" && !rows.some((r) => r.value === activeValue)) {
+    rows.push({ value: activeValue, label: escapeControl(activeRef.id) });
   }
   return rows;
 }
 
-function isUnavailableApiError(error: unknown): boolean {
-  return error instanceof ApiError && (error.status === 503 || error.status === 504);
+function isBusyApiError(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 503 && error.code === "busy";
 }
 
-function unavailableReason(error: unknown): string {
+function isUnavailableApiError(error: unknown): boolean {
+  if (!(error instanceof ApiError)) return false;
+  if (error.status === 504 || error.code === "timed_out") return true;
+  return error.status === 503 && error.code !== "busy";
+}
+
+function diagnosticErrorCopy(error: unknown, nextPage = false): {
+  severity: "warning" | "critical";
+  title: string;
+  body: string;
+} {
+  if (isBusyApiError(error)) {
+    return {
+      severity: "warning",
+      title: "Gateway diagnostics busy",
+      body: "Another diagnostic scan is still running on this gateway. Wait a moment and retry.",
+    };
+  }
   if (error instanceof ApiError) {
     if (error.status === 503 && error.code === "offline") {
-      return "The gateway is disconnected, so its diagnostic logs cannot be read right now.";
-    }
-    if (error.status === 503 && error.code === "busy") {
-      return "Diagnostics are currently busy on this gateway. Retry shortly.";
+      return {
+        severity: "critical",
+        title: "Source unavailable",
+        body: "The gateway is disconnected, so its diagnostic logs cannot be read right now.",
+      };
     }
     if (error.status === 504 || error.code === "timed_out") {
-      return "The gateway did not answer the diagnostic log request in time.";
+      return {
+        severity: "critical",
+        title: "Source unavailable",
+        body: "The gateway did not answer the diagnostic log request in time.",
+      };
     }
   }
-  return errorMessage(error);
+  return {
+    severity: "critical",
+    title: nextPage ? "Could not load older diagnostics" : "Could not load diagnostics",
+    body: errorMessage(error),
+  };
+}
+
+function unicodeCharCount(text: string): number {
+  return Array.from(text).length;
+}
+
+function withoutFilterKey(filters: LiveFilters | undefined, key: keyof LiveFilters): LiveFilters | undefined {
+  if (!filters || !Object.hasOwn(filters, key)) return filters;
+  const next: LiveFilters = { ...filters };
+  Reflect.deleteProperty(next, key);
+  return Object.keys(next).length > 0 ? next : undefined;
 }
 
 function DiagnosticsToolbar({
-  source,
+  sourceRef,
   sources,
-  unavailable,
+  downloadDisabled,
   processName,
   windowKey,
   severity,
   follow,
   term,
-  exporting,
+  queryTooLong,
   onSourceChange,
   onProcessChange,
   onWindowChange,
   onSeverityChange,
   onFollowChange,
   onTermChange,
+  onTermSubmit,
   onExport,
 }: Readonly<{
-  source: string;
+  sourceRef: DiagSourceRef;
   sources: DiagSource[];
-  unavailable: boolean;
+  downloadDisabled: boolean;
   processName: EdgeProcess;
   windowKey: DiagWindow;
   severity: Severity | "all";
   follow: boolean;
   term: string;
-  exporting: boolean;
+  queryTooLong: boolean;
   onSourceChange: (next: string) => void;
   onProcessChange: (next: EdgeProcess) => void;
   onWindowChange: (next: DiagWindow) => void;
   onSeverityChange: (next: Severity | "all") => void;
   onFollowChange: (next: boolean) => void;
   onTermChange: (next: string) => void;
+  onTermSubmit: () => void;
   onExport: () => void;
 }>) {
+  const sourceValue = diagSourceRouteId(sourceRef);
+  const searchPlaceholder =
+    sourceRef.kind === "core" ? "Search messages or modules…" : "Search gateway messages…";
+
+  function handleSearchKeyDown(e: KeyboardEvent<HTMLInputElement>) {
+    if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      onTermSubmit();
+    }
+  }
+
   return (
     <div className="log-tools">
       <Choice
         label="Log source"
-        value={source}
-        options={sourceOptionsFor(sources, source)}
+        value={sourceValue}
+        options={sourceOptionsFor(sources, sourceRef)}
         onChange={onSourceChange}
       />
-      {source !== "core" && (
+      {sourceRef.kind === "edge" && (
         <Choice
           label="Gateway process"
           value={processName}
@@ -197,7 +284,7 @@ function DiagnosticsToolbar({
       <Choice
         label="Log range"
         value={windowKey}
-        options={WINDOWS.map((w) => ({ value: w, label: "Last " + w }))}
+        options={WINDOWS.map((w) => ({ value: w, label: diagWindowLabel(w) }))}
         onChange={(next) => onWindowChange(next as DiagWindow)}
       />
       <Choice
@@ -205,18 +292,25 @@ function DiagnosticsToolbar({
         value={severity}
         options={[
           { value: "all", label: "All severities" },
-          ...SEVERITIES.map((s) => ({ value: s, label: capitalise(s) })),
+          ...SEVERITIES.map((s) => ({ value: s, label: SEVERITY_LABELS[s] })),
         ]}
         onChange={(next) => onSeverityChange(next as Severity | "all")}
       />
       <Toggle label="Follow" value={follow} onChange={onFollowChange} />
-      <ListSearch label="Search logs" value={term} onChange={(e) => onTermChange(e.target.value)} />
+      <ListSearch
+        label="Search logs"
+        value={term}
+        placeholder={searchPlaceholder}
+        aria-invalid={queryTooLong || undefined}
+        onChange={(e) => onTermChange(e.target.value)}
+        onKeyDown={handleSearchKeyDown}
+      />
       <button
         type="button"
         className="tool"
         title="Download logs"
         aria-label="Download logs"
-        disabled={exporting || unavailable}
+        disabled={downloadDisabled}
         onClick={onExport}
       >
         <Download size={16} />
@@ -226,66 +320,73 @@ function DiagnosticsToolbar({
 }
 
 function sourceBadge(
-  source: string,
+  sourceRef: DiagSourceRef,
   selectedSource: DiagSource | undefined,
   sourcesPending: boolean,
   sourcesError: unknown,
-  streamUnavailable: boolean,
+  streamStatus: StreamStatusKind,
 ): { tone: "green" | "amber"; label: string } {
-  if (streamUnavailable) return { tone: "amber", label: "Unavailable" };
-  if (source === "core") return { tone: "green", label: "Available" };
+  if (streamStatus === "unavailable") return { tone: "amber", label: "Unavailable" };
+  if (sourceRef.kind === "core") return { tone: "green", label: "Available" };
   if (selectedSource) {
     return selectedSource.available
       ? { tone: "green", label: "Available" }
       : { tone: "amber", label: "Unavailable" };
   }
   if (sourcesPending) return { tone: "amber", label: "Checking…" };
-  if (sourcesError) return { tone: "amber", label: "Status unknown" };
+  if (sourcesError) {
+    return streamStatus === "ok"
+      ? { tone: "green", label: "Available" }
+      : { tone: "amber", label: "Status unknown" };
+  }
   return { tone: "amber", label: "Unavailable" };
 }
 
-function gatewayStorageNoticeText(diagLog: NonNullable<DiagSource["diag_log"]>): string {
-  let text = "Gateway diagnostic log reported lost entries.";
-  if (diagLog.destination === "journal") {
-    const reasonSuffix = diagLog.reason ? ` (${escapeControl(diagLog.reason)})` : "";
-    text = `Gateway logs are currently writing to the journal instead of SSD${reasonSuffix}.`;
-  }
-  if ((diagLog.lost ?? 0) > 0) {
-    return `${text} ${fmt(diagLog.lost ?? 0)} log lines were lost since start.`;
-  }
-  return text;
+function renderScopeInterval(windowKey: DiagWindow, from: string | undefined) {
+  if (windowKey === "all") return "All kept";
+  if (!from) return `Last ${windowKey}`;
+  return (
+    <>
+      Last {windowKey} (from {timestamp(from)})
+    </>
+  );
 }
 
 function SourceStatusStrip({
-  source,
+  sourceRef,
   selectedSource,
   sourcesPending,
   sourcesError,
-  streamUnavailable,
+  streamStatus,
   windowKey,
   from,
   onRetrySources,
 }: Readonly<{
-  source: string;
+  sourceRef: DiagSourceRef;
   selectedSource: DiagSource | undefined;
   sourcesPending: boolean;
   sourcesError: unknown;
-  streamUnavailable: boolean;
+  streamStatus: StreamStatusKind;
   windowKey: DiagWindow;
-  from: string;
+  from: string | undefined;
   onRetrySources: () => void;
 }>) {
-  const label = source === "core" ? "Picket Core" : escapeControl(selectedSource?.name || source);
-  const badge = sourceBadge(source, selectedSource, sourcesPending, sourcesError, streamUnavailable);
-  const diagLog = selectedSource?.diag_log;
+  const label = sourceRef.kind === "core" ? "Picket Core" : escapeControl(selectedSource?.name || sourceRef.id);
+  const badge = sourceBadge(sourceRef, selectedSource, sourcesPending, sourcesError, streamStatus);
+  const storage = diagLogWords(selectedSource?.diag_log);
 
   return (
     <div className="log-gap">
       <output aria-label="Selected diagnostic scope">
-        <strong>{label}</strong> · <State tone={badge.tone}>{badge.label}</State> · Interval: Last {windowKey} (from{" "}
-        {timestamp(from)})
+        <strong>{label}</strong> · <State tone={badge.tone}>{badge.label}</State> · Interval:{" "}
+        {renderScopeInterval(windowKey, from)}
         {selectedSource?.last_seen && <> · Last seen {relativeTime(selectedSource.last_seen)}</>}
+        {storage && storage.tone !== "attention" && <> · {escapeControl(storage.text)}</>}
       </output>
+      <p className="muted">
+        Exports include up to the last 72 hours of matching entries (max 10 MiB) and may contain local addresses,
+        names, or file paths — review before sharing.
+      </p>
       {sourcesError != null && (
         <Note
           severity="warning"
@@ -299,9 +400,9 @@ function SourceStatusStrip({
           <p>{errorMessage(sourcesError)}</p>
         </Note>
       )}
-      {diagLog && (diagLog.destination === "journal" || (diagLog.lost ?? 0) > 0) && (
+      {storage?.tone === "attention" && (
         <Note severity="warning" title="Gateway diagnostic storage notice">
-          <p>{gatewayStorageNoticeText(diagLog)}</p>
+          <p>{escapeControl(storage.text)}</p>
         </Note>
       )}
     </div>
@@ -323,30 +424,161 @@ function rowTargetOf(row: DiagRow): string | null {
   return null;
 }
 
+function DiagnosticsErrorActions({
+  sourceRef,
+  gatewayExists,
+  retryDisabled,
+  onRetry,
+  go,
+}: Readonly<{
+  sourceRef: DiagSourceRef;
+  gatewayExists: boolean;
+  retryDisabled?: boolean;
+  onRetry: () => void;
+  go: Go;
+}>) {
+  return (
+    <div className="live-banner-actions">
+      <button type="button" className="action secondary" disabled={retryDisabled} onClick={onRetry}>
+        Retry
+      </button>
+      {sourceRef.kind === "edge" && gatewayExists && (
+        <a className="action secondary" {...go.link("unifi", sourceRef.id)}>
+          Open gateway
+        </a>
+      )}
+      {sourceRef.kind === "edge" && (
+        <a className="action secondary" {...go.link("diagnostics", "core", sourceRef.id)}>
+          Search Core logs
+        </a>
+      )}
+    </div>
+  );
+}
+
+function DiagnosticsLogRows({
+  rows,
+  focusedTimeRow,
+  onSelectRow,
+}: Readonly<{
+  rows: DiagRow[];
+  focusedTimeRow: number;
+  onSelectRow: (index: number) => void;
+}>) {
+  return (
+    <tbody>
+      {rows.map((row, rowIndex) => {
+        const target = rowTargetOf(row);
+        return (
+          <tr key={row.id}>
+            <td>
+              {timestamp(row.at, undefined, {
+                tabIndex: rowIndex === focusedTimeRow ? 0 : -1,
+                onFocus: () => onSelectRow(rowIndex),
+                onKeyDown(event) {
+                  const targetIndex = nextTimeRowIndex(event.key, rowIndex, rows.length);
+                  if (targetIndex < 0 || targetIndex === rowIndex) return;
+                  event.preventDefault();
+                  onSelectRow(targetIndex);
+                  const buttons = event.currentTarget
+                    .closest("tbody")
+                    ?.querySelectorAll<HTMLButtonElement>(".time-trigger");
+                  buttons?.[targetIndex]?.focus();
+                },
+              })}
+            </td>
+            <td className={LOG_TONE[row.severity] ?? "muted"}>{capitalise(row.severity)}</td>
+            <td>
+              {escapeControlKeepLines(row.text)}
+              {target && <small>{target}</small>}
+            </td>
+          </tr>
+        );
+      })}
+    </tbody>
+  );
+}
+
+function DiagnosticsPagerFooter({
+  sourceRef,
+  gatewayExists,
+  rowCount,
+  hasNextPage,
+  isFetching,
+  nextPageError,
+  onLoadMore,
+  go,
+}: Readonly<{
+  sourceRef: DiagSourceRef;
+  gatewayExists: boolean;
+  rowCount: number;
+  hasNextPage: boolean;
+  isFetching: boolean;
+  nextPageError: ReturnType<typeof diagnosticErrorCopy> | null;
+  onLoadMore: () => void;
+  go: Go;
+}>) {
+  return (
+    <footer className="live-pager">
+      <output>{pagerSummaryText(rowCount, hasNextPage)}</output>
+      {nextPageError ? (
+        <div className="log-gap" role="alert">
+          <Note severity={nextPageError.severity} title={nextPageError.title}>
+            <p>{nextPageError.body}</p>
+            <DiagnosticsErrorActions
+              sourceRef={sourceRef}
+              gatewayExists={gatewayExists}
+              retryDisabled={isFetching}
+              onRetry={onLoadMore}
+              go={go}
+            />
+          </Note>
+        </div>
+      ) : (
+        hasNextPage && (
+          <button type="button" className="action secondary" disabled={isFetching} onClick={onLoadMore}>
+            {isFetching ? "Loading…" : "Load more"}
+          </button>
+        )
+      )}
+    </footer>
+  );
+}
+
 function DiagnosticsLogTable({
-  source,
+  sourceRef,
+  gatewayExists,
   rows,
   gaps,
   error,
+  isFetchNextPageError,
   isFetching,
   hasNextPage,
+  scrollRef,
   onRetry,
   onLoadMore,
   go,
 }: Readonly<{
-  source: string;
+  sourceRef: DiagSourceRef;
+  gatewayExists: boolean;
   rows: DiagRow[];
   gaps: GapNotice[];
   error: unknown;
+  isFetchNextPageError: boolean;
   isFetching: boolean;
   hasNextPage: boolean;
+  scrollRef: RefObject<HTMLDivElement | null>;
   onRetry: () => void;
   onLoadMore: () => void;
   go: Go;
 }>) {
   const [activeTimeRow, setActiveTimeRow] = useState(0);
   const focusedTimeRow = rows.length > 0 ? Math.min(activeTimeRow, rows.length - 1) : 0;
-  const isSourceUnavailable = isUnavailableApiError(error);
+  const topError = error != null && !isFetchNextPageError ? diagnosticErrorCopy(error, false) : null;
+  const nextPageError = error != null && isFetchNextPageError ? diagnosticErrorCopy(error, true) : null;
+  const emptyMessage = hasNextPage
+    ? "No matches in the newest scanned log slice. Load more to search older logs."
+    : "No matching log entries.";
 
   return (
     <>
@@ -360,28 +592,22 @@ function DiagnosticsLogTable({
         </div>
       )}
 
-      {error != null && (
+      {topError && (
         <div className="log-gap" role="alert">
-          <Note
-            severity="critical"
-            title={isSourceUnavailable ? "Source unavailable" : "Could not load diagnostics"}
-          >
-            <p>{unavailableReason(error)}</p>
-            <div className="live-banner-actions">
-              <button type="button" className="action secondary" onClick={onRetry}>
-                Retry
-              </button>
-              {source !== "core" && (
-                <a className="action secondary" {...go.link("diagnostics", "core", source)}>
-                  Search Core logs
-                </a>
-              )}
-            </div>
+          <Note severity={topError.severity} title={topError.title}>
+            <p>{topError.body}</p>
+            <DiagnosticsErrorActions
+              sourceRef={sourceRef}
+              gatewayExists={gatewayExists}
+              retryDisabled={isFetching}
+              onRetry={onRetry}
+              go={go}
+            />
           </Note>
         </div>
       )}
 
-      <div className="grid-scroll">
+      <div className="grid-scroll" ref={scrollRef}>
         <table aria-label="Diagnostic logs" className="grid log-lines">
           <thead>
             <tr>
@@ -390,82 +616,53 @@ function DiagnosticsLogTable({
               <th scope="col">Message</th>
             </tr>
           </thead>
-          <tbody>
-            {rows.map((row, rowIndex) => {
-              const target = rowTargetOf(row);
-              return (
-                <tr key={row.id}>
-                  <td>
-                    {timestamp(row.at, undefined, {
-                      tabIndex: rowIndex === focusedTimeRow ? 0 : -1,
-                      onFocus: () => setActiveTimeRow(rowIndex),
-                      onKeyDown(event) {
-                        const targetIndex = nextTimeRowIndex(event.key, rowIndex, rows.length);
-                        if (targetIndex < 0 || targetIndex === rowIndex) return;
-                        event.preventDefault();
-                        setActiveTimeRow(targetIndex);
-                        const buttons = event.currentTarget
-                          .closest("tbody")
-                          ?.querySelectorAll<HTMLButtonElement>(".time-trigger");
-                        buttons?.[targetIndex]?.focus();
-                      },
-                    })}
-                  </td>
-                  <td className={LOG_TONE[row.severity] ?? "muted"}>{capitalise(row.severity)}</td>
-                  <td>
-                    {escapeControl(row.text)}
-                    {target && <small>{target}</small>}
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
+          <DiagnosticsLogRows rows={rows} focusedTimeRow={focusedTimeRow} onSelectRow={setActiveTimeRow} />
         </table>
-        {!isFetching && error == null && rows.length === 0 && (
-          <p className="log-empty">
-            {hasNextPage
-              ? "No matches in the newest scanned log slice. Load more to search older logs."
-              : "No matching log entries."}
-          </p>
-        )}
+        {!isFetching && topError == null && rows.length === 0 && <p className="log-empty">{emptyMessage}</p>}
         {isFetching && rows.length === 0 && <p className="log-empty">Loading diagnostic logs…</p>}
       </div>
 
-      <footer className="live-pager">
-        <output>{pagerSummaryText(rows.length, hasNextPage)}</output>
-        {hasNextPage && (
-          <button type="button" className="action secondary" disabled={isFetching} onClick={onLoadMore}>
-            {isFetching ? "Loading…" : "Load more"}
-          </button>
-        )}
-      </footer>
+      <DiagnosticsPagerFooter
+        sourceRef={sourceRef}
+        gatewayExists={gatewayExists}
+        rowCount={rows.length}
+        hasNextPage={hasNextPage}
+        isFetching={isFetching}
+        nextPageError={nextPageError}
+        onLoadMore={onLoadMore}
+        go={go}
+      />
     </>
   );
 }
 
 interface DiagnosticsFilter {
   window: DiagWindow;
-  from: string;
   severity: Severity | undefined;
   q: string | undefined;
   process?: EdgeProcess;
 }
 
+function windowStartIso(nowMs: number, win: DiagWindow): string | undefined {
+  if (win === "all") return undefined;
+  return new Date(nowMs - WINDOW_SECONDS[win] * 1000).toISOString();
+}
+
 function fetchDiagnosticsPage(
-  source: string,
+  sourceRef: DiagSourceRef,
   filter: DiagnosticsFilter,
   processName: EdgeProcess,
-  from: string,
+  from: string | undefined,
   cursor: string | undefined,
   signal: AbortSignal,
 ): Promise<DiagPage | EdgeDiagPage> {
-  if (source === "core") {
+  if (sourceRef.kind === "core") {
     return unwrap(
       client.GET("/api/ui/v1/diagnostics/core", {
         params: {
           query: {
-            from,
             limit: 100,
+            ...(from ? { from } : {}),
             ...(cursor ? { cursor } : {}),
             ...(filter.severity ? { severity: filter.severity } : {}),
             ...(filter.q ? { q: filter.q } : {}),
@@ -478,11 +675,11 @@ function fetchDiagnosticsPage(
   return unwrap(
     client.GET("/api/ui/v1/diagnostics/edges/{id}", {
       params: {
-        path: { id: source },
+        path: { id: sourceRef.id },
         query: {
-          from,
           limit: 100,
           process: processName,
+          ...(from ? { from } : {}),
           ...(cursor ? { cursor } : {}),
           ...(filter.severity ? { severity: filter.severity } : {}),
           ...(filter.q ? { q: filter.q } : {}),
@@ -493,103 +690,186 @@ function fetchDiagnosticsPage(
   );
 }
 
-function LiveDiagnosticsStream({
-  source,
-  filter,
-  processName,
-  follow,
-  onFollowAdvance,
-  onUnavailableChange,
-  go,
-}: Readonly<{
-  source: string;
-  filter: DiagnosticsFilter;
-  processName: EdgeProcess;
-  follow: boolean;
-  onFollowAdvance: (from: string) => void;
-  onUnavailableChange: (unavailable: boolean) => void;
-  go: Go;
-}>) {
-  const followFromRef = useRef(filter.from);
-  useEffect(() => {
-    followFromRef.current = filter.from;
-  }, [filter.from]);
+function classifyStreamStatus(error: unknown, hasData: boolean): StreamStatusKind {
+  if (isUnavailableApiError(error)) return "unavailable";
+  if (isBusyApiError(error)) return "busy";
+  if (error != null) return "error";
+  if (hasData) return "ok";
+  return "idle";
+}
 
-  const fetchPage = useCallback(
-    (cursor: string | undefined, signal: AbortSignal) => {
-      let from = filter.from;
-      if (follow) {
-        if (cursor === undefined) {
-          from = new Date(Date.now() - WINDOW_SECONDS[filter.window] * 1000).toISOString();
-          followFromRef.current = from;
-          onFollowAdvance(from);
-        } else {
-          from = followFromRef.current;
-        }
-      }
-      return fetchDiagnosticsPage(source, filter, processName, from, cursor, signal);
-    },
-    [source, filter, processName, follow, onFollowAdvance],
-  );
+function initPinnedFrom(
+  pinned: Map<string, string | undefined>,
+  scopeKey: string,
+  win: DiagWindow,
+): string | undefined {
+  if (win === "all") return undefined;
+  if (pinned.has(scopeKey)) return pinned.get(scopeKey);
+  const initialFrom = windowStartIso(Date.now(), win);
+  pinned.set(scopeKey, initialFrom);
+  return initialFrom;
+}
 
-  const keepInWindow = useCallback(() => {
-    const cutoff = Date.now() - WINDOW_SECONDS[filter.window] * 1000;
+function resolvePageFrom(
+  pinned: Map<string, string | undefined>,
+  scopeKey: string,
+  win: DiagWindow,
+  follow: boolean,
+  cursor: string | undefined,
+): { from: string | undefined; updated: boolean } {
+  if (win === "all") return { from: undefined, updated: false };
+  if (cursor !== undefined) return { from: pinned.get(scopeKey), updated: false };
+  const from = follow ? windowStartIso(Date.now(), win) : (pinned.get(scopeKey) ?? windowStartIso(Date.now(), win));
+  pinned.set(scopeKey, from);
+  return { from, updated: true };
+}
+
+function buildKeepInWindow(win: DiagWindow): () => (row: DiagRow) => boolean {
+  return () => {
+    if (win === "all") return () => true;
+    const cutoff = Date.now() - WINDOW_SECONDS[win] * 1000;
     return (row: DiagRow) => {
       const at = Date.parse(row.at);
       return Number.isNaN(at) || at >= cutoff;
     };
-  }, [filter.window]);
+  };
+}
 
-  const queryFilter = useMemo(
-    () => (follow ? { ...filter, from: "follow" } : filter),
-    [filter, follow],
+function LiveDiagnosticsStream({
+  sourceRef,
+  gatewayExists,
+  filter,
+  processName,
+  follow,
+  onDisplayFromChange,
+  onStreamStateChange,
+  go,
+}: Readonly<{
+  sourceRef: DiagSourceRef;
+  gatewayExists: boolean;
+  filter: DiagnosticsFilter;
+  processName: EdgeProcess;
+  follow: boolean;
+  onDisplayFromChange: (from: string | undefined) => void;
+  onStreamStateChange: (state: ScopedStreamState | null) => void;
+  go: Go;
+}>) {
+  const qc = useQueryClient();
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const pinnedFromRef = useRef<Map<string, string | undefined>>(new Map());
+  const sourceScope = diagSourceRouteId(sourceRef);
+  const queryKey = useMemo(
+    () => qk.diagnostics(sourceRef.kind, sourceRef.id, filter),
+    [sourceRef.kind, sourceRef.id, filter],
+  );
+  const scopeKey = useMemo(() => JSON.stringify(queryKey), [queryKey]);
+
+  useEffect(() => {
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+    const pinned = pinnedFromRef.current;
+    onDisplayFromChange(initPinnedFrom(pinned, scopeKey, filter.window));
+    return () => {
+      pinned.delete(scopeKey);
+    };
+  }, [scopeKey, filter.window, onDisplayFromChange]);
+
+  const fetchPage = useCallback(
+    (cursor: string | undefined, signal: AbortSignal) => {
+      const { from, updated } = resolvePageFrom(pinnedFromRef.current, scopeKey, filter.window, follow, cursor);
+      if (updated) onDisplayFromChange(from);
+      return fetchDiagnosticsPage(sourceRef, filter, processName, from, cursor, signal);
+    },
+    [sourceRef, filter, processName, follow, scopeKey, onDisplayFromChange],
   );
 
+  const keepInWindow = useMemo(() => buildKeepInWindow(filter.window), [filter.window]);
+
   const list = usePagedList<DiagPage | EdgeDiagPage>({
-    queryKey: qk.diagnostics(source, queryFilter),
+    queryKey,
     fetchPage,
     rowKey: (row) => row.id,
-    keep: follow ? keepInWindow : undefined,
+    keep: follow && filter.window !== "all" ? keepInWindow : undefined,
     interval: follow ? 5_000 : undefined,
   });
 
-  const streamUnavailable = isUnavailableApiError(list.error);
+  const prevFollowRef = useRef(follow);
   useEffect(() => {
-    onUnavailableChange(streamUnavailable);
-  }, [streamUnavailable, onUnavailableChange]);
+    const wasFollowing = prevFollowRef.current;
+    prevFollowRef.current = follow;
+    if (wasFollowing || !follow) return;
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+    refreshPagedLists(qc, { queryKey, exact: true });
+  }, [follow, qc, queryKey]);
+
+  const streamKind = classifyStreamStatus(list.error, list.data !== undefined);
+  useEffect(() => {
+    onStreamStateChange({ scope: sourceScope, kind: streamKind });
+  }, [sourceScope, streamKind, onStreamStateChange]);
+
+  useEffect(() => {
+    return () => {
+      onStreamStateChange(null);
+    };
+  }, [onStreamStateChange]);
 
   const rows = useMemo(() => list.data?.pages.flatMap((p) => p.items) ?? [], [list.data]);
   const gaps = useMemo(() => collectPageGaps(list.data?.pages), [list.data]);
 
   return (
     <DiagnosticsLogTable
-      source={source}
+      sourceRef={sourceRef}
+      gatewayExists={gatewayExists}
       rows={rows}
       gaps={gaps}
       error={list.error}
+      isFetchNextPageError={list.isFetchNextPageError}
       isFetching={list.isFetching}
       hasNextPage={list.hasNextPage}
-      onRetry={() => void list.refetch()}
+      scrollRef={scrollRef}
+      onRetry={() => {
+        if (rows.length === 0) pinnedFromRef.current.delete(scopeKey);
+        void list.refetch();
+      }}
       onLoadMore={() => void list.fetchNextPage()}
       go={go}
     />
   );
 }
 
-async function exportDiagnosticsLogs(source: string, filter: DiagnosticsFilter, processName: EdgeProcess) {
-  if (source === "core") {
+async function exportDiagnosticsLogs(
+  sourceRef: DiagSourceRef,
+  from: string | undefined,
+  filter: DiagnosticsFilter,
+  processName: EdgeProcess,
+  opts: { signal: AbortSignal; onProgress: (received: number, total: number | null) => void },
+): Promise<{ name: string; bytes: number }> {
+  const fallbackName =
+    sourceRef.kind === "core"
+      ? "picket-core-logs.txt"
+      : `picket-${sourceRef.id}-${processName}-logs.txt`;
+  let saved: { name: string; bytes: number } = { name: fallbackName, bytes: 0 };
+  const downloadOpts = {
+    ...opts,
+    onSaved: (info: { name: string; bytes: number }) => {
+      saved = info;
+    },
+  };
+  if (sourceRef.kind === "core") {
     await download(
       "/diagnostics/core/export",
-      { from: filter.from, severity: filter.severity, q: filter.q },
-      "picket-core-logs.txt",
+      { from, severity: filter.severity, q: filter.q },
+      fallbackName,
+      downloadOpts,
     );
-    return;
+    return saved;
   }
   await download(
-    `/diagnostics/edges/${encodeURIComponent(source)}/export`,
-    { from: filter.from, process: processName, severity: filter.severity, q: filter.q },
-    `picket-${source}-${processName}-logs.txt`,
+    `/diagnostics/edges/${encodeURIComponent(sourceRef.id)}/export`,
+    { from, process: processName, severity: filter.severity, q: filter.q },
+    fallbackName,
+    downloadOpts,
   );
+  return saved;
 }
 
 function asDiagWindow(value: string | undefined): DiagWindow {
@@ -604,50 +884,316 @@ function asDiagProcess(value: string | undefined): EdgeProcess {
   return PROCESSES.includes(value as EdgeProcess) ? (value as EdgeProcess) : "edge";
 }
 
-function windowStartIso(nowMs: number, win: DiagWindow): string {
-  return new Date(nowMs - WINDOW_SECONDS[win] * 1000).toISOString();
+interface ExportFeedbackState {
+  scopeKey: string;
+  phase: "preparing" | "done" | "error";
+  received: number;
+  total: number | null;
+  fileName: string;
+  bytes: number;
+  error: string;
 }
 
-function nextAnchorAfterFollow(followFrom: string | null, win: DiagWindow): number | null {
-  if (!followFrom) return null;
-  const parsed = Date.parse(followFrom);
-  return Number.isNaN(parsed) ? null : parsed + WINDOW_SECONDS[win] * 1000;
-}
-
-function useScopedDiagnosticsExport(source: string) {
-  const [state, setState] = useState<{ source: string; exporting: boolean; error: string } | null>(null);
-  const seqRef = useRef(0);
-  const activeSource = useRef(source);
-  useEffect(() => {
-    activeSource.current = source;
-  }, [source]);
-
-  const reset = useCallback(() => {
-    seqRef.current += 1;
-    setState(null);
-  }, []);
-
-  const run = useCallback(async (targetSource: string, filter: DiagnosticsFilter, processName: EdgeProcess) => {
-    const seq = ++seqRef.current;
-    setState({ source: targetSource, exporting: true, error: "" });
-    try {
-      await exportDiagnosticsLogs(targetSource, filter, processName);
-      if (seqRef.current === seq && activeSource.current === targetSource) {
-        setState({ source: targetSource, exporting: false, error: "" });
-      }
-    } catch (e) {
-      if (seqRef.current === seq && activeSource.current === targetSource) {
-        setState({ source: targetSource, exporting: false, error: errorMessage(e) });
-      }
-    }
-  }, []);
-
+function makeExportState(
+  scopeKey: string,
+  phase: ExportFeedbackState["phase"],
+  extra: Partial<Omit<ExportFeedbackState, "scopeKey" | "phase">> = {},
+): ExportFeedbackState {
   return {
-    exporting: state?.source === source && state.exporting,
-    exportError: state?.source === source ? state.error : "",
-    reset,
+    scopeKey,
+    phase,
+    received: extra.received ?? 0,
+    total: extra.total ?? null,
+    fileName: extra.fileName ?? "",
+    bytes: extra.bytes ?? 0,
+    error: extra.error ?? "",
+  };
+}
+
+function useScopedDiagnosticsExport(scopeKey: string) {
+  const [state, setState] = useState<ExportFeedbackState | null>(null);
+  const seqRef = useRef(0);
+  const ctrlRef = useRef<AbortController | null>(null);
+  const ctrlScopeRef = useRef<string | null>(null);
+  const activeScopeRef = useRef(scopeKey);
+
+  const clearController = useCallback(() => {
+    ctrlRef.current = null;
+    ctrlScopeRef.current = null;
+  }, []);
+
+  const abortActive = useCallback(() => {
+    seqRef.current += 1;
+    ctrlRef.current?.abort();
+    clearController();
+  }, [clearController]);
+
+  useEffect(() => {
+    activeScopeRef.current = scopeKey;
+    if (ctrlScopeRef.current !== null && ctrlScopeRef.current !== scopeKey) {
+      abortActive();
+    }
+  }, [scopeKey, abortActive]);
+
+  useEffect(() => abortActive, [abortActive]);
+
+  const cancel = useCallback(() => {
+    abortActive();
+    setState(null);
+  }, [abortActive]);
+
+  const run = useCallback(
+    async (
+      targetScope: string,
+      sourceRef: DiagSourceRef,
+      from: string | undefined,
+      filter: DiagnosticsFilter,
+      processName: EdgeProcess,
+    ) => {
+      abortActive();
+      const seq = seqRef.current;
+      const ctrl = new AbortController();
+      ctrlRef.current = ctrl;
+      ctrlScopeRef.current = targetScope;
+      activeScopeRef.current = targetScope;
+      setState(makeExportState(targetScope, "preparing"));
+      const isCurrent = () => seqRef.current === seq && activeScopeRef.current === targetScope;
+      try {
+        const result = await exportDiagnosticsLogs(sourceRef, from, filter, processName, {
+          signal: ctrl.signal,
+          onProgress: (received, total) => {
+            if (!isCurrent()) return;
+            setState((cur) => (cur?.phase === "preparing" ? { ...cur, received, total } : cur));
+          },
+        });
+        if (!isCurrent() || ctrl.signal.aborted) return;
+        clearController();
+        setState(
+          makeExportState(targetScope, "done", {
+            received: result.bytes,
+            total: result.bytes,
+            fileName: result.name,
+            bytes: result.bytes,
+          }),
+        );
+      } catch (e) {
+        if (isDownloadCancelled(e, ctrl.signal) || !isCurrent()) return;
+        clearController();
+        setState(makeExportState(targetScope, "error", { error: errorMessage(e) }));
+      }
+    },
+    [abortActive, clearController],
+  );
+
+  const scoped = state?.scopeKey === scopeKey ? state : null;
+  return {
+    exporting: scoped?.phase === "preparing",
+    feedback: scoped,
+    cancel,
     run,
   };
+}
+
+function formatExportProgress(received: number, total: number | null): string {
+  if (received <= 0) return "";
+  if (total) return ` (${formatBytes(received)} / ${formatBytes(total)})`;
+  return ` (${formatBytes(received)})`;
+}
+
+function ExportFeedbackBanner({
+  feedback,
+  onCancel,
+  onRetry,
+}: Readonly<{
+  feedback: ExportFeedbackState | null;
+  onCancel: () => void;
+  onRetry: () => void;
+}>) {
+  if (!feedback) return null;
+  if (feedback.phase === "preparing") {
+    const progress = formatExportProgress(feedback.received, feedback.total);
+    return (
+      <div className="log-gap">
+        <Note title="Preparing diagnostic export">
+          <output aria-live="polite">
+            Collecting matching log entries{progress}…
+          </output>
+          <div className="live-banner-actions">
+            <button type="button" className="action secondary" onClick={onCancel}>
+              Cancel download
+            </button>
+          </div>
+        </Note>
+      </div>
+    );
+  }
+  if (feedback.phase === "done") {
+    return (
+      <div className="log-gap">
+        <Note title="Export downloaded">
+          <output aria-live="polite">
+            Saved {escapeControl(feedback.fileName)} ({formatBytes(feedback.bytes)}). Review exported entries for local
+            addresses, names, or paths before sharing.
+          </output>
+        </Note>
+      </div>
+    );
+  }
+  return (
+    <div className="log-gap" role="alert">
+      <Note severity="warning" title="Could not export logs">
+        <p>{feedback.error}</p>
+        <div className="live-banner-actions">
+          <button type="button" className="action secondary" onClick={onRetry}>
+            Retry download
+          </button>
+        </div>
+      </Note>
+    </div>
+  );
+}
+
+function SourceAvailabilityNotices({
+  sourceRef,
+  queryTooLong,
+  overLimitCount,
+  sourceMissing,
+  sourceOffline,
+  awaitingSourceState,
+  onRetrySources,
+  go,
+}: Readonly<{
+  sourceRef: DiagSourceRef;
+  queryTooLong: boolean;
+  overLimitCount: number;
+  sourceMissing: boolean;
+  sourceOffline: boolean;
+  awaitingSourceState: boolean;
+  onRetrySources: () => void;
+  go: Go;
+}>) {
+  return (
+    <>
+      {queryTooLong && (
+        <div className="log-gap" role="alert">
+          <Note severity="warning" title="Search query too long">
+            <p>
+              Diagnostic search queries are limited to {MAX_DIAG_QUERY_CHARS} characters (currently {overLimitCount}).
+              Shorten the search text to read or export logs.
+            </p>
+          </Note>
+        </div>
+      )}
+
+      {sourceMissing && (
+        <output className="log-gap">
+          <Note severity="warning" title="Gateway not found">
+            <p>
+              No gateway with ID <code>{escapeControl(sourceRef.id)}</code> exists in Core&apos;s diagnostic sources.
+            </p>
+            <div className="live-banner-actions">
+              <button type="button" className="action secondary" onClick={onRetrySources}>
+                Retry
+              </button>
+              <a className="action secondary" {...go.link("diagnostics", "core", sourceRef.id)}>
+                Search Core logs
+              </a>
+            </div>
+          </Note>
+        </output>
+      )}
+
+      {sourceOffline && (
+        <output className="log-gap">
+          <Note severity="warning" title="Source unavailable">
+            <p>
+              Gateway logs are unavailable while disconnected. The selected source and interval remain visible so you
+              can retry once it reconnects or inspect Core logs instead.
+            </p>
+            <div className="live-banner-actions">
+              <button type="button" className="action secondary" onClick={onRetrySources}>
+                Check availability
+              </button>
+              <a className="action secondary" {...go.link("unifi", sourceRef.id)}>
+                Open gateway
+              </a>
+              <a className="action secondary" {...go.link("diagnostics", "core", sourceRef.id)}>
+                Search Core logs
+              </a>
+            </div>
+          </Note>
+        </output>
+      )}
+
+      {!sourceOffline && !sourceMissing && awaitingSourceState && (
+        <p className="log-empty">Loading diagnostic sources…</p>
+      )}
+    </>
+  );
+}
+
+function exportScopeKeyFor(sourceValue: string, filter: DiagnosticsFilter): string {
+  return JSON.stringify([sourceValue, filter.window, filter.severity ?? "", filter.q ?? "", filter.process ?? ""]);
+}
+
+function exportFromFor(windowKey: DiagWindow, follow: boolean, displayFrom: string | undefined): string | undefined {
+  if (windowKey === "all") return undefined;
+  if (follow) return windowStartIso(Date.now(), windowKey);
+  return displayFrom ?? windowStartIso(Date.now(), windowKey);
+}
+
+function useDebouncedDiagSearch(
+  sourceValue: string,
+  search: string,
+  filters: LiveFilters | undefined,
+  onRouteChange: (patch: { search?: string; filters?: LiveFilters }, replace?: boolean) => void,
+) {
+  const resetKey = `${sourceValue}\0${search}`;
+  const [draftState, setDraftState] = useState<{ key: string; value: string } | null>(null);
+  const draftSearch = draftState?.key === resetKey ? draftState.value : search;
+  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const cancel = useCallback(() => {
+    if (debounceRef.current === null) return;
+    clearTimeout(debounceRef.current);
+    debounceRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    cancel();
+  }, [resetKey, filters, cancel]);
+
+  useEffect(() => cancel, [cancel]);
+
+  const draftChars = unicodeCharCount(draftSearch.trim());
+  const committedChars = unicodeCharCount(search.trim());
+  const queryTooLong = draftChars > MAX_DIAG_QUERY_CHARS || committedChars > MAX_DIAG_QUERY_CHARS;
+  const overLimitCount = Math.max(draftChars, committedChars);
+
+  const onChange = useCallback(
+    (next: string) => {
+      setDraftState({ key: resetKey, value: next });
+      cancel();
+      if (unicodeCharCount(next.trim()) > MAX_DIAG_QUERY_CHARS) return;
+      if (next === "") {
+        onRouteChange({ search: "" });
+        return;
+      }
+      debounceRef.current = setTimeout(() => {
+        debounceRef.current = null;
+        onRouteChange({ search: next });
+      }, SEARCH_DEBOUNCE_MS);
+    },
+    [resetKey, cancel, onRouteChange],
+  );
+
+  const onSubmit = useCallback(() => {
+    cancel();
+    if (unicodeCharCount(draftSearch.trim()) > MAX_DIAG_QUERY_CHARS) return;
+    if (draftSearch !== search) onRouteChange({ search: draftSearch });
+  }, [cancel, draftSearch, search, onRouteChange]);
+
+  return { draftSearch, queryTooLong, overLimitCount, cancel, onChange, onSubmit };
 }
 
 export function LiveDiagnosticsPage({
@@ -660,30 +1206,59 @@ export function LiveDiagnosticsPage({
   source?: string;
   search: string;
   filters?: LiveFilters;
-  onRouteChange: (patch: { search?: string; filters?: LiveFilters }) => void;
+  onRouteChange: (patch: { search?: string; filters?: LiveFilters }, replace?: boolean) => void;
   go: Go;
 }>) {
+  const sourceRef = useMemo(() => parseDiagSourceId(source), [source]);
+  const sourceValue = diagSourceRouteId(sourceRef);
   const sourcesQuery = useQuery({
     queryKey: qk.diagSources,
     queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/diagnostics/sources", { signal })),
   });
   const sources = sourcesQuery.data ?? [];
-  const selectedSource = sources.find((s) => s.id === source);
-  const sourceOffline = source !== "core" && selectedSource !== undefined && !selectedSource.available;
-  const awaitingSourceState = source !== "core" && sourcesQuery.isPending && selectedSource === undefined;
+  const selectedSource = sources.find((s) => s.kind === sourceRef.kind && s.id === sourceRef.id);
+  const isEdge = sourceRef.kind === "edge";
+  const awaitingSourceState = isEdge && sourcesQuery.isPending && selectedSource === undefined;
+  const sourceMissing = isEdge && sourcesQuery.isSuccess && selectedSource === undefined;
+  const sourceOffline = isEdge && selectedSource !== undefined && !selectedSource.available;
+
+  // Strip gateway-only `process` parameter whenever viewing Core diagnostics.
+  useEffect(() => {
+    if (sourceRef.kind === "core" && filters?.process) {
+      onRouteChange({ filters: withoutFilterKey(filters, "process") }, true);
+    }
+  }, [sourceRef.kind, filters, onRouteChange]);
 
   const windowKey = asDiagWindow(filters?.window);
   const severity = asDiagSeverity(filters?.severity);
   const processName = asDiagProcess(filters?.process);
-  const [anchorMs, setAnchorMs] = useState(() => Date.now());
-  const windowFrom = useMemo(() => windowStartIso(anchorMs, windowKey), [anchorMs, windowKey]);
   const [follow, setFollow] = useState(false);
-  const [followFrom, setFollowFrom] = useState<string | null>(null);
-  const [streamUnavailable, setStreamUnavailable] = useState(false);
-  const diagExport = useScopedDiagnosticsExport(source);
+  const [displayFrom, setDisplayFrom] = useState<string | undefined>(() => windowStartIso(Date.now(), windowKey));
+  const [streamState, setStreamState] = useState<ScopedStreamState | null>(null);
+  const diagSearch = useDebouncedDiagSearch(sourceValue, search, filters, onRouteChange);
 
-  const unavailable = sourceOffline || streamUnavailable;
-  const effectiveFrom = follow && followFrom ? followFrom : windowFrom;
+  const committedQuery = search.trim() || undefined;
+  const filter = useMemo<DiagnosticsFilter>(
+    () => ({
+      window: windowKey,
+      severity: severity === "all" ? undefined : severity,
+      q: committedQuery,
+      ...(sourceRef.kind === "edge" ? { process: processName } : {}),
+    }),
+    [windowKey, severity, committedQuery, sourceRef.kind, processName],
+  );
+
+  const exportScopeKey = useMemo(() => exportScopeKeyFor(sourceValue, filter), [sourceValue, filter]);
+  const diagExport = useScopedDiagnosticsExport(exportScopeKey);
+
+  const streamStatus: StreamStatusKind = streamState?.scope === sourceValue ? streamState.kind : "idle";
+  const downloadDisabled =
+    diagExport.exporting ||
+    sourceOffline ||
+    sourceMissing ||
+    awaitingSourceState ||
+    streamStatus === "unavailable" ||
+    diagSearch.queryTooLong;
 
   function setFilterKey(key: "window" | "severity" | "process", value: string, defaultValue: string) {
     const next: LiveFilters = { ...filters };
@@ -692,113 +1267,87 @@ export function LiveDiagnosticsPage({
     onRouteChange({ filters: Object.keys(next).length > 0 ? next : undefined });
   }
 
-  const filter = useMemo<DiagnosticsFilter>(
-    () => ({
-      window: windowKey,
-      from: windowFrom,
-      severity: severity === "all" ? undefined : severity,
-      q: search.trim() || undefined,
-      ...(source !== "core" ? { process: processName } : {}),
-    }),
-    [windowKey, windowFrom, severity, search, source, processName],
-  );
-
   function handleExport() {
-    const exportFrom = follow ? windowStartIso(Date.now(), windowKey) : windowFrom;
-    void diagExport.run(source, { ...filter, from: exportFrom }, processName);
+    if (diagSearch.queryTooLong) return;
+    diagSearch.cancel();
+    const activeSearch = diagSearch.draftSearch;
+    if (activeSearch !== search) onRouteChange({ search: activeSearch });
+    const exportFilter: DiagnosticsFilter = { ...filter, q: activeSearch.trim() || undefined };
+    const exportFrom = exportFromFor(windowKey, follow, displayFrom);
+    void diagExport.run(exportScopeKeyFor(sourceValue, exportFilter), sourceRef, exportFrom, exportFilter, processName);
   }
 
-  function handleFollowChange(next: boolean) {
-    if (next) {
-      const now = Date.now();
-      setAnchorMs(now);
-      setFollowFrom(windowStartIso(now, windowKey));
-    } else {
-      const frozen = nextAnchorAfterFollow(followFrom, windowKey);
-      if (frozen !== null) setAnchorMs(frozen);
-      setFollowFrom(null);
-    }
-    setFollow(next);
-  }
+  const canStream = !sourceOffline && !sourceMissing && !awaitingSourceState && !diagSearch.queryTooLong;
 
   return (
     <>
       <DiagnosticsToolbar
-        source={source}
+        sourceRef={sourceRef}
         sources={sources}
-        unavailable={unavailable}
+        downloadDisabled={downloadDisabled}
         processName={processName}
         windowKey={windowKey}
         severity={severity}
         follow={follow}
-        term={search}
-        exporting={diagExport.exporting}
-        onSourceChange={(next) => {
-          diagExport.reset();
-          setStreamUnavailable(false);
-          go("diagnostics", next, search, undefined, undefined, filters);
+        term={diagSearch.draftSearch}
+        queryTooLong={diagSearch.queryTooLong}
+        onSourceChange={(nextValue) => {
+          diagSearch.cancel();
+          diagExport.cancel();
+          setStreamState(null);
+          const nextRef = parseDiagSourceId(nextValue);
+          const nextFilters = nextRef.kind === "core" ? withoutFilterKey(filters, "process") : filters;
+          go("diagnostics", nextValue, search, undefined, undefined, nextFilters);
         }}
         onProcessChange={(next) => setFilterKey("process", next, "edge")}
         onWindowChange={(win) => {
-          const now = Date.now();
-          setAnchorMs(now);
-          setFollowFrom(follow ? windowStartIso(now, win) : null);
+          setDisplayFrom(windowStartIso(Date.now(), win));
           setFilterKey("window", win, "24h");
         }}
         onSeverityChange={(next) => setFilterKey("severity", next, "all")}
-        onFollowChange={handleFollowChange}
-        onTermChange={(next) => onRouteChange({ search: next })}
+        onFollowChange={setFollow}
+        onTermChange={diagSearch.onChange}
+        onTermSubmit={diagSearch.onSubmit}
         onExport={handleExport}
       />
 
       <SourceStatusStrip
-        source={source}
+        sourceRef={sourceRef}
         selectedSource={selectedSource}
         sourcesPending={sourcesQuery.isPending}
         sourcesError={sourcesQuery.error}
-        streamUnavailable={streamUnavailable}
+        streamStatus={streamStatus}
         windowKey={windowKey}
-        from={effectiveFrom}
+        from={displayFrom}
         onRetrySources={() => void sourcesQuery.refetch()}
       />
 
-      {diagExport.exportError && (
-        <div className="log-gap" role="alert">
-          <Note severity="warning" title="Could not export logs">
-            <p>{diagExport.exportError}</p>
-          </Note>
-        </div>
-      )}
+      <ExportFeedbackBanner
+        feedback={diagExport.feedback}
+        onCancel={diagExport.cancel}
+        onRetry={handleExport}
+      />
 
-      {sourceOffline && (
-        <output className="log-gap">
-          <Note severity="warning" title="Source unavailable">
-            <p>
-              Gateway logs are unavailable while disconnected. The selected source and interval remain visible so you
-              can retry once it reconnects or inspect Core logs instead.
-            </p>
-            <div className="live-banner-actions">
-              <button type="button" className="action secondary" onClick={() => void sourcesQuery.refetch()}>
-                Check availability
-              </button>
-              <a className="action secondary" {...go.link("diagnostics", "core", source)}>
-                Search Core logs
-              </a>
-            </div>
-          </Note>
-        </output>
-      )}
+      <SourceAvailabilityNotices
+        sourceRef={sourceRef}
+        queryTooLong={diagSearch.queryTooLong}
+        overLimitCount={diagSearch.overLimitCount}
+        sourceMissing={sourceMissing}
+        sourceOffline={sourceOffline}
+        awaitingSourceState={awaitingSourceState}
+        onRetrySources={() => void sourcesQuery.refetch()}
+        go={go}
+      />
 
-      {!sourceOffline && awaitingSourceState && <p className="log-empty">Loading diagnostic sources…</p>}
-
-      {!sourceOffline && !awaitingSourceState && (
+      {canStream && (
         <LiveDiagnosticsStream
-          source={source}
+          sourceRef={sourceRef}
+          gatewayExists={selectedSource !== undefined}
           filter={filter}
           processName={processName}
           follow={follow}
-          onFollowAdvance={setFollowFrom}
-          onUnavailableChange={setStreamUnavailable}
+          onDisplayFromChange={setDisplayFrom}
+          onStreamStateChange={setStreamState}
           go={go}
         />
       )}

@@ -12,7 +12,7 @@ import schema from "../src/api/openapi.json";
 import fixtures from "virtual:review-data";
 import { uniFi, mac, gatewayOf, ids as networkIds } from "../demo/unifi";
 import { creation, demoId, entry, initialCatalog, ruleId, specs, trustStore, type Area, type Entry } from "./catalog";
-import { names, queryTime, severityRank, windowTime } from "./routes";
+import { names, parseDiagSourceId, queryTime, severityRank, windowTime, type DiagSourceRef } from "./routes";
 export {
   age,
   countLabel,
@@ -1474,15 +1474,22 @@ export function session() {
       if (!SQS_QUEUES.some((q) => q.id === item.id && q.queue_url === item.values.url)) return;
       return api("/sqs-queues/" + item.id + "/status") as import("../src/api/schema").QueueStatus;
     },
-    logs(source: string, process: string, since: number) {
+    logs(source: string | DiagSourceRef, process: string, since: number | null) {
+      const ref = typeof source === "string" ? parseDiagSourceId(source) : source;
       // Office has only the last 12 hours of helper logs in this example.
       const cutoff = now - 12 * 3600000;
-      const expired = source === "e-office" && process === "helper" && since < cutoff;
-      const q = new URLSearchParams({ process, from: new Date(expired ? cutoff : since).toISOString() });
-      const path = source === "core" ? "/diagnostics/core" : "/diagnostics/edges/" + source;
+      const expired =
+        ref.kind === "edge" && ref.id === "e-office" && process === "helper" && (since === null || since < cutoff);
+      const q = new URLSearchParams({ process });
+      if (expired) {
+        q.set("from", new Date(cutoff).toISOString());
+      } else if (since !== null) {
+        q.set("from", new Date(since).toISOString());
+      }
+      const path = ref.kind === "core" ? "/diagnostics/core" : "/diagnostics/edges/" + encodeURIComponent(ref.id);
       const records: DiagRecord[] = [];
-      if (source === "e-home" && process === "edge") {
-        appendFirewallDiagnosticLogs(records, firewallReports, since, process);
+      if (ref.kind === "edge" && ref.id === "e-home" && process === "edge") {
+        appendFirewallDiagnosticLogs(records, firewallReports, since ?? 0, process);
       }
       const gaps = new Set<EdgeDiagGap>();
       if (expired) gaps.add("removed");

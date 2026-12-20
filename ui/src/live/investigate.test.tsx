@@ -1261,7 +1261,7 @@ describe("live diagnostics retention expiry, gaps on empty searches, and unavail
     expect(screen.getByText("Dropped log entries")).toBeInTheDocument();
     expect(screen.getByText("Process restarted")).toBeInTheDocument();
     expect(screen.getByText("Gateway diagnostic storage notice")).toBeInTheDocument();
-    expect(screen.getByText(/4 log lines were lost/i)).toBeInTheDocument();
+    expect(screen.getByText(/the SSD is low on space.*4 lines lost/i)).toBeInTheDocument();
   });
 
   it("keeps source and selected interval visible when a gateway source is unavailable", async () => {

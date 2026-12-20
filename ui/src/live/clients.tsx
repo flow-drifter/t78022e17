@@ -1129,6 +1129,22 @@ export function LiveClientInspector({
       </Section>
 
       <Section title="Effective protection">
+        {client && !effectiveForEdge(client) && (
+          <Note
+            severity="warning"
+            title="No assignment"
+            action={
+              <a className="text-link" {...go.link("diagnostics", "core", client.edge)}>
+                View logs <ArrowUpRight size={14} />
+              </a>
+            }
+          >
+            <p>
+              Core has not issued a DNS assignment for the gateway. Picket cannot confirm which profiles apply to this
+              device.
+            </p>
+          </Note>
+        )}
         <FactList
           rows={[
             { label: "Default profile", value: effectiveSummary(client, profiles) },
