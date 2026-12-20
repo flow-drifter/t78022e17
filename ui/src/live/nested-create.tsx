@@ -3,15 +3,17 @@ import { Dialog } from "@base-ui/react/dialog";
 import { X } from "lucide-react";
 import { useSaveSecret, useSecrets } from "@/api/queries/core";
 import { useSaveEntity } from "@/api/queries/entities";
-import type { TrustStoreDef } from "@/api/types";
+import type { Issue, TrustStoreDef } from "@/api/types";
 import { isSlug, slugFromName } from "@/lib/ids";
 import { pemProblem } from "@/lib/pem";
 import { SECRET_NAME } from "@/lib/secret-refs";
+import { escapeControl } from "@/lib/text";
 import { Note, SettingLabel, Toggle, type Dependency } from "../../console/primitives";
 import { useScopedDiscardDialog } from "../../console/drafts";
 import { useShellOverlay } from "../../console/overlay-context";
 import { useLiveSession } from "./provider";
 import { ProxyForm } from "./proxies";
+import { PemFileImportButton, TrustStoreSaveWarningsNote, appendPemText, trustStoreSaveWarnings } from "./trust-stores";
 import { UpstreamGroupCreateForm } from "./upstreams";
 import { mapWriteError } from "./write-feedback";
 
@@ -134,10 +136,12 @@ function NestedSecretForm({
 
 function NestedTrustStoreForm({
   isActive,
+  onSelect,
   onCreated,
   onCancel,
 }: Readonly<{
   isActive: () => boolean;
+  onSelect: (id: string) => void;
   onCreated: (id: string) => void;
   onCancel: () => void;
 }>) {
@@ -151,6 +155,7 @@ function NestedTrustStoreForm({
   const [pem, setPem] = useState("");
   const [error, setError] = useState("");
   const dirty = name !== "" || id !== "" || !mozillaRoots || pem !== "";
+  const [createdNotice, setCreatedNotice] = useState<{ id: string; name: string; warnings: Issue[] } | null>(null);
 
   async function onSubmit(e: SyntheticEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -180,8 +185,15 @@ function NestedTrustStoreForm({
         mozilla_roots: mozillaRoots,
         pem,
       };
-      await saveStore.mutateAsync({ body });
+      const outcome = await saveStore.mutateAsync({ body });
       if (!isActive()) return;
+      const warnings = trustStoreSaveWarnings(outcome, trimmedId);
+      if (warnings.length > 0) {
+        onSelect(trimmedId);
+        notify("Trust store created with certificate warnings");
+        setCreatedNotice({ id: trimmedId, name: trimmedName, warnings });
+        return;
+      }
       notify("Trust store created");
       onCreated(trimmedId);
     } catch (err) {
@@ -190,6 +202,25 @@ function NestedTrustStoreForm({
     } finally {
       submittingRef.current = false;
     }
+  }
+
+  if (createdNotice) {
+    return (
+      <div className="nested-create-form">
+        <TrustStoreSaveWarningsNote
+          title="Trust store created with certificate warnings"
+          lead={`"${escapeControl(createdNotice.name)}" was created and selected for this form. Core reported ${
+            createdNotice.warnings.length === 1 ? "a certificate warning" : "certificate warnings"
+          }:`}
+          warnings={createdNotice.warnings}
+        />
+        <div className="live-conflict-actions">
+          <button type="button" className="action primary" onClick={onCancel}>
+            Done
+          </button>
+        </div>
+      </div>
+    );
   }
 
   return (
@@ -232,11 +263,26 @@ function NestedTrustStoreForm({
         <Toggle label="Include Mozilla roots" value={mozillaRoots} onChange={setMozillaRoots} />
       </div>
       <div className="field">
-        <SettingLabel label="Additional CA certificates (PEM)" help="Paste one or more -----BEGIN CERTIFICATE----- blocks." />
+        <div className="row">
+          <SettingLabel
+            label="Additional CA certificates (PEM)"
+            help="Paste one or more -----BEGIN CERTIFICATE----- blocks."
+          />
+          <PemFileImportButton
+            onStart={() => setError("")}
+            onImport={(text) => {
+              if (isActive()) setPem((prev) => appendPemText(prev, text));
+            }}
+            onError={(err) => {
+              if (isActive()) setError(mapWriteError(err).message);
+            }}
+          />
+        </div>
         <textarea
           aria-label="Additional CA certificates (PEM)"
           rows={6}
           spellCheck={false}
+          placeholder="-----BEGIN CERTIFICATE-----"
           value={pem}
           onChange={(e) => setPem(e.target.value)}
         />
@@ -294,6 +340,11 @@ function NestedCreateDialogContent({
     return activeRequestRef.current === request;
   }
 
+  function selectCreated(createdId: string) {
+    if (!isActive()) return;
+    request.select(createdId);
+  }
+
   function finish(createdId?: string) {
     if (!isActive()) return;
     activeRequestRef.current = null;
@@ -337,7 +388,12 @@ function NestedCreateDialogContent({
               <NestedSecretForm isActive={isActive} onCreated={(id) => finish(id)} onCancel={() => finish()} />
             )}
             {request.page === "stores" && (
-              <NestedTrustStoreForm isActive={isActive} onCreated={(id) => finish(id)} onCancel={() => finish()} />
+              <NestedTrustStoreForm
+                isActive={isActive}
+                onSelect={selectCreated}
+                onCreated={(id) => finish(id)}
+                onCancel={() => finish()}
+              />
             )}
             {request.page === "proxies" && (
               <ProxyForm

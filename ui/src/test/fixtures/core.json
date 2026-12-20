@@ -3871,6 +3871,7 @@
   "/settings": {
     "lanca": {
       "clock_synced": true,
+      "web_tls": "managed",
       "created_at": "2026-11-23T08:00:00.000000Z",
       "pem": "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n",
       "download": "/lanca/ca.crt",

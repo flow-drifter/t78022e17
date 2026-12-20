@@ -653,7 +653,8 @@ async fn rotate_owned(
         return Err(CoreError::Invalid("settings are a JSON object".into()));
     };
     obj.remove("lanca.zones");
-    if zones_changed || !same_zones(&state.settings().lanca.zones, &zones) {
+    let current_settings_zones = super::normalize_zones(&state.settings().lanca.zones).unwrap_or_default();
+    if zones_changed || current_settings_zones != zones {
         match obj.get_mut("lanca").and_then(Value::as_object_mut) {
             Some(l) => {
                 l.insert("zones".into(), serde_json::json!(zones));
@@ -902,6 +903,21 @@ pub struct LancaView {
     /// Whether core's wall clock is synchronised: a rotation is refused (503) until it is, and so
     /// is every listener certificate request.
     pub clock_synced: bool,
+    /// The administration web listener's active TLS mode for this running process (`managed`,
+    /// `file`, or `off`). Saved `web.tls` changes take effect only on the next restart.
+    pub web_tls: crate::settings::WebTls,
+}
+
+fn running_web_tls(state: &AppState, settings: &crate::settings::Settings) -> crate::settings::WebTls {
+    if state.web_cert.get().is_some() {
+        crate::settings::WebTls::Managed
+    } else if state.web_file_names.get().is_some() {
+        crate::settings::WebTls::File
+    } else if state.services.get().is_some_and(|svc| !svc.tls) {
+        crate::settings::WebTls::Off
+    } else {
+        settings.web.tls
+    }
 }
 
 /// The view (above).
@@ -924,13 +940,14 @@ pub async fn view(state: &SharedState) -> CoreResult<LancaView> {
         .await?;
     let model = state.config.model().await?;
     Ok(LancaView {
-        zones: ca.zones().to_vec(),
+        zones: super::effective_zones(&ca, &model.settings),
         fingerprint: fp,
         created_at,
         download: "/lanca/ca.crt".into(),
         pem: ca.cert_pem.clone(),
         listeners: listener_certs(&model, state),
         clock_synced: state.clock.synced(),
+        web_tls: running_web_tls(state, &model.settings),
     })
 }
 

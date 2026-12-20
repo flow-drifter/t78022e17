@@ -10282,6 +10282,10 @@
             "description": "The current root's certificate, PEM: the page that rotates the root takes the new one from\nthe answer to its change, the administration port serving no download.",
             "type": "string"
           },
+          "web_tls": {
+            "$ref": "#/components/schemas/WebTls",
+            "description": "The administration web listener's active TLS mode for this running process (`managed`,\n`file`, or `off`). Saved `web.tls` changes take effect only on the next restart."
+          },
           "zones": {
             "description": "`lanca.zones`: the zones the current root signs names under.",
             "items": {
@@ -10296,7 +10300,8 @@
           "download",
           "pem",
           "listeners",
-          "clock_synced"
+          "clock_synced",
+          "web_tls"
         ],
         "type": "object"
       },

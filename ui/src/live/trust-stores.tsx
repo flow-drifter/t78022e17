@@ -1,10 +1,11 @@
-import { useMemo, useState, type ChangeEvent } from "react";
+import { useEffect, useMemo, useState, type ChangeEvent, type ReactNode } from "react";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Plus, ShieldCheck, Upload, X } from "lucide-react";
 import { StaleEntity, errorMessage } from "@/api/errors";
 import { useOpenAlerts } from "@/api/queries/alerts";
 import { useReferences } from "@/api/queries/core";
 import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entities";
-import type { Alert, CertificateSummary, TrustStoreDef } from "@/api/types";
+import type { Alert, CertificateSummary, Issue, Outcome, TrustStoreDef } from "@/api/types";
 import { isSlug, slugFromName } from "@/lib/ids";
 import { pemProblem } from "@/lib/pem";
 import { escapeControl } from "@/lib/text";
@@ -37,31 +38,146 @@ import { mapWriteError } from "./write-feedback";
 
 const EXPIRY_WARN_MS = 30 * 86_400 * 1000;
 
-function certExpiryState(cert: CertificateSummary, nowMs: number): { label: string; tone: string } {
-  const afterMs = Date.parse(cert.not_after);
-  const beforeMs = Date.parse(cert.not_before);
-  if (!Number.isFinite(afterMs)) return { label: "Unknown", tone: "gray" };
-  if (afterMs <= nowMs) return { label: "Expired", tone: "red" };
-  if (Number.isFinite(beforeMs) && beforeMs > nowMs) return { label: "Not yet valid", tone: "amber" };
-  if (afterMs - nowMs <= EXPIRY_WARN_MS) return { label: "Expiring soon", tone: "amber" };
-  return { label: "Valid", tone: "green" };
+export type CertHealthKind = "expired" | "expiring" | "not_yet_valid" | "unknown" | "valid";
+
+export interface CertHealthBadge {
+  kind: CertHealthKind;
+  label: string;
+  tone: "red" | "amber" | "green" | "gray";
 }
 
-function storeSummaryBadge(store: TrustStoreDef, alerts: readonly Alert[], nowMs: number): { label: string; tone: string } {
-  const certs = store.certificates ?? [];
-  if (alerts.length > 0 || certs.some((c) => Date.parse(c.not_after) <= nowMs)) {
-    const expired = certs.some((c) => Date.parse(c.not_after) <= nowMs);
-    return { label: expired ? "Expired cert" : "Expiring soon", tone: expired ? "red" : "amber" };
+interface TrustStoreSaveNotice {
+  storeId: string;
+  action: "created" | "saved";
+  warnings: Issue[];
+}
+
+// Handoff for creation warnings across the CREATE_ID -> storeId inspector remount, scoped per QueryClient.
+const pendingCreateNotices = new WeakMap<QueryClient, TrustStoreSaveNotice>();
+
+export function appendPemText(current: string, imported: string): string {
+  return current.trim() ? `${current.trimEnd()}\n${imported}` : imported;
+}
+
+export function trustStoreSaveWarnings(outcome: Outcome | undefined, storeId: string): Issue[] {
+  return (outcome?.warnings ?? []).filter(
+    (w) =>
+      w.severity === "warning" &&
+      w.message.trim().length > 0 &&
+      (!w.entity || w.entity === "trust_store") &&
+      (!w.id || w.id === storeId),
+  );
+}
+
+export function TrustStoreSaveWarningsNote({
+  title,
+  lead,
+  warnings,
+  action,
+}: Readonly<{
+  title: string;
+  lead?: string;
+  warnings: readonly Issue[];
+  action?: ReactNode;
+}>) {
+  if (warnings.length === 0) return null;
+  return (
+    <div role="status" aria-live="polite">
+      <Note severity="warning" title={title} action={action}>
+        {lead && <p>{lead}</p>}
+        {warnings.map((w, idx) => (
+          <p key={`${w.code}:${w.field ?? ""}:${idx}`}>{escapeControl(w.message)}</p>
+        ))}
+      </Note>
+    </div>
+  );
+}
+
+function trustStoreMatchesSearch(store: TrustStoreDef, needle: string): boolean {
+  if (!needle) return true;
+  if (store.name.toLowerCase().includes(needle) || store.id.toLowerCase().includes(needle)) {
+    return true;
   }
-  if (certs.some((c) => Date.parse(c.not_after) - nowMs <= EXPIRY_WARN_MS)) {
+  return (store.certificates ?? []).some(
+    (c) => typeof c.subject === "string" && c.subject.toLowerCase().includes(needle),
+  );
+}
+
+function alertMatchesCert(alert: Alert, cert: CertificateSummary): boolean {
+  const subject = alertDetailString(alert, "subject");
+  const notAfter = alertDetailString(alert, "not_after");
+  if (subject === undefined && notAfter === undefined) return false;
+  if (subject !== undefined && subject !== cert.subject) return false;
+  if (notAfter !== undefined && notAfter !== cert.not_after) return false;
+  return true;
+}
+
+export function certExpiryState(
+  cert: CertificateSummary,
+  nowMs: number,
+  alerts: readonly Alert[] = [],
+): CertHealthBadge {
+  const afterMs = Date.parse(cert.not_after);
+  const beforeMs = Date.parse(cert.not_before);
+  const matching = alerts.filter((a) => alertMatchesCert(a, cert));
+  if (
+    (Number.isFinite(afterMs) && afterMs <= nowMs) ||
+    matching.some((a) => a.kind === "trust_store_certificate_expired")
+  ) {
+    return { kind: "expired", label: "Expired", tone: "red" };
+  }
+  if (!Number.isFinite(afterMs)) {
+    if (matching.some((a) => a.kind === "trust_store_certificate_expiring")) {
+      return { kind: "expiring", label: "Expiring soon", tone: "amber" };
+    }
+    return { kind: "unknown", label: "Unknown", tone: "gray" };
+  }
+  if (Number.isFinite(beforeMs) && beforeMs > nowMs) {
+    return { kind: "not_yet_valid", label: "Not yet valid", tone: "amber" };
+  }
+  if (
+    afterMs - nowMs <= EXPIRY_WARN_MS ||
+    matching.some((a) => a.kind === "trust_store_certificate_expiring")
+  ) {
+    return { kind: "expiring", label: "Expiring soon", tone: "amber" };
+  }
+  return { kind: "valid", label: "Valid", tone: "green" };
+}
+
+export function storeSummaryBadge(
+  store: TrustStoreDef,
+  alerts: readonly Alert[],
+  nowMs: number,
+): { label: string; tone: "red" | "amber" | "green" | "gray" } {
+  const certs = store.certificates ?? [];
+  const states = certs.map((c) => certExpiryState(c, nowMs, alerts));
+  const hasExpired =
+    alerts.some((a) => a.kind === "trust_store_certificate_expired") ||
+    states.some((s) => s.kind === "expired");
+  if (hasExpired) {
+    return { label: "Expired cert", tone: "red" };
+  }
+  const hasExpiring =
+    alerts.some((a) => a.kind === "trust_store_certificate_expiring") ||
+    states.some((s) => s.kind === "expiring");
+  if (hasExpiring) {
     return { label: "Expiring soon", tone: "amber" };
   }
-  if (certs.length === 0) return { label: store.mozilla_roots ? "Mozilla only" : "Empty", tone: "gray" };
+  if (states.some((s) => s.kind === "not_yet_valid")) {
+    return { label: "Not yet valid", tone: "amber" };
+  }
+  if (states.some((s) => s.kind === "unknown")) {
+    return { label: "Unknown", tone: "gray" };
+  }
+  if (certs.length === 0) {
+    return { label: store.mozilla_roots !== false ? "Mozilla only" : "Empty", tone: "gray" };
+  }
   return { label: `${certs.length} ${certs.length === 1 ? "cert" : "certs"}`, tone: "green" };
 }
 
 function alertsForTrustStore(alerts: readonly Alert[], storeId: string): Alert[] {
   return alerts.filter((a) => {
+    if (a.state !== "open") return false;
     if (a.kind !== "trust_store_certificate_expiring" && a.kind !== "trust_store_certificate_expired") {
       return false;
     }
@@ -94,9 +210,7 @@ export function LiveTrustStoresPage({
   const stores = useMemo(() => {
     const items = storesQuery.data ?? [];
     if (!needle) return items;
-    return items.filter(
-      (s) => s.name.toLowerCase().includes(needle) || s.id.toLowerCase().includes(needle),
-    );
+    return items.filter((s) => trustStoreMatchesSearch(s, needle));
   }, [storesQuery.data, needle]);
   const openAlerts = openAlertsQuery.data ?? [];
 
@@ -105,7 +219,7 @@ export function LiveTrustStoresPage({
       <div className="list-toolbar">
         <ListSearch
           label="Filter trust stores"
-          placeholder="Filter trust stores by name or ID"
+          placeholder="Filter trust stores by name, ID, or certificate subject"
           value={search}
           onChange={(e) => onSearchChange(e.target.value)}
         />
@@ -153,7 +267,7 @@ export function LiveTrustStoresPage({
                       <span>{escapeControl(s.name || s.id)}</span>
                     </a>
                   </td>
-                  <td>{s.mozilla_roots ? "Included" : "Custom only"}</td>
+                  <td>{s.mozilla_roots !== false ? "Included" : "Custom only"}</td>
                   <td>
                     <State tone={badge.tone}>{badge.label}</State>
                   </td>
@@ -192,15 +306,52 @@ function draftFromTrustStore(store?: TrustStoreDef): TrustStoreDraft {
   };
 }
 
+function trustStoreSavedToast(isNew: boolean, hasWarnings: boolean): string {
+  const action = isNew ? "created" : "saved";
+  return hasWarnings ? `Trust store ${action} with certificate warnings` : `Trust store ${action}`;
+}
+
+export function PemFileImportButton({
+  onImport,
+  onError,
+  onStart,
+}: Readonly<{
+  onImport: (text: string) => void;
+  onError: (err: unknown) => void;
+  onStart?: () => void;
+}>) {
+  async function handleChange(e: ChangeEvent<HTMLInputElement>) {
+    const input = e.currentTarget;
+    const file = input.files?.[0];
+    if (!file) return;
+    onStart?.();
+    try {
+      onImport(await file.text());
+    } catch (err) {
+      onError(err);
+    } finally {
+      input.value = "";
+    }
+  }
+  return (
+    <label className="text-link upload-label">
+      <Upload size={14} /> Import PEM
+      <input type="file" accept=".pem,.crt,.cer,text/plain" hidden onChange={(e) => void handleChange(e)} />
+    </label>
+  );
+}
+
 function TrustStoreForm({
   existing,
   usedByUniFi,
+  onSaveStart,
   onSaved,
   onCancel,
 }: Readonly<{
   existing?: TrustStoreDef;
   usedByUniFi: boolean;
-  onSaved: (id: string) => void;
+  onSaveStart?: () => void;
+  onSaved: (id: string, warnings: Issue[]) => void;
   onCancel: () => void;
 }>) {
   const { notify } = useLiveSession();
@@ -240,16 +391,8 @@ function TrustStoreForm({
     }
   }
 
-  async function onUploadFile(e: ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const text = await file.text();
-    const nextPem = pem.trim() ? `${pem.trimEnd()}\n${text}` : text;
-    patchDraft({ pem: nextPem });
-    e.target.value = "";
-  }
-
   async function applySave(overwrite: boolean) {
+    onSaveStart?.();
     setSaveError("");
     setFieldErrors({});
     setStaleEntity(null);
@@ -271,15 +414,16 @@ function TrustStoreForm({
       pem,
     };
     try {
-      await saveStore.mutateAsync({
+      const outcome = await saveStore.mutateAsync({
         id: existing?.id,
         body,
         base: overwrite ? undefined : baseStore,
       });
+      const warnings = trustStoreSaveWarnings(outcome, trimmedId);
       setEdits(null);
       setEditBase(undefined);
-      notify(isNew ? "Trust store created" : "Trust store saved");
-      onSaved(trimmedId);
+      notify(trustStoreSavedToast(isNew, warnings.length > 0));
+      onSaved(trimmedId, warnings);
     } catch (e) {
       const mapped = mapWriteError(e);
       if (Object.keys(mapped.fields).length > 0) setFieldErrors(mapped.fields);
@@ -365,10 +509,11 @@ function TrustStoreForm({
             label="Additional CA certificates (PEM)"
             help="Paste one or more PEM certificate blocks. Core validates each certificate and computes summaries on save."
           />
-          <label className="text-link upload-label">
-            <Upload size={14} /> Import PEM
-            <input type="file" accept=".pem,.crt,.cer,text/plain" hidden onChange={(e) => void onUploadFile(e)} />
-          </label>
+          <PemFileImportButton
+            onStart={() => setSaveError("")}
+            onImport={(text) => patchDraft({ pem: appendPemText(pem, text) })}
+            onError={(err) => setSaveError(errorMessage(err))}
+          />
         </div>
         <textarea
           aria-label="Additional CA certificates (PEM)"
@@ -397,6 +542,13 @@ function TrustStoreForm({
   );
 }
 
+function trustStoreSaveWarningLead(action: "created" | "saved", count: number): string {
+  const noun = count === 1 ? "a certificate warning:" : "certificate warnings:";
+  return action === "created"
+    ? `The trust store was created, but Core reported ${noun}`
+    : `Your changes were saved, but Core reported ${noun}`;
+}
+
 export function LiveTrustStoreInspector({
   storeId,
   tab,
@@ -411,11 +563,23 @@ export function LiveTrustStoreInspector({
   dismiss: () => void;
 }>) {
   const { notify } = useLiveSession();
+  const qc = useQueryClient();
   const storesQuery = useEntities("trust-stores");
   const openAlertsQuery = useOpenAlerts();
   const refsQuery = useReferences("trust_store", storeId, storeId !== CREATE_ID);
   const deleteStore = useDeleteEntity("trust-stores");
   const [nowMs] = useState(() => Date.now());
+  const [saveNotice, setSaveNotice] = useState<TrustStoreSaveNotice | null>(() => {
+    if (storeId === CREATE_ID) return null;
+    const pending = pendingCreateNotices.get(qc);
+    return pending?.storeId === storeId ? pending : null;
+  });
+
+  useEffect(() => {
+    if (storeId !== CREATE_ID && pendingCreateNotices.get(qc)?.storeId === storeId) {
+      pendingCreateNotices.delete(qc);
+    }
+  }, [qc, storeId]);
 
   if (storeId === CREATE_ID) {
     return (
@@ -430,7 +594,14 @@ export function LiveTrustStoreInspector({
           <div className="tab-body">
             <TrustStoreForm
               usedByUniFi={false}
-              onSaved={(id) => go("stores", id)}
+              onSaved={(id, warnings) => {
+                if (warnings.length > 0) {
+                  pendingCreateNotices.set(qc, { storeId: id, action: "created", warnings });
+                } else {
+                  pendingCreateNotices.delete(qc);
+                }
+                go("stores", id);
+              }}
               onCancel={dismiss}
             />
           </div>
@@ -447,6 +618,10 @@ export function LiveTrustStoreInspector({
 
   async function handleDelete() {
     await deleteStore.mutateAsync(storeId);
+    setSaveNotice(null);
+    if (pendingCreateNotices.get(qc)?.storeId === storeId) {
+      pendingCreateNotices.delete(qc);
+    }
     notify("Trust store deleted");
     go("stores");
   }
@@ -474,24 +649,45 @@ export function LiveTrustStoreInspector({
     }
 
     const certs = store.certificates ?? [];
+    const summaryBadge = storeSummaryBadge(store, matchingAlerts, nowMs);
+    const activeTab = tab === "Settings" ? "Settings" : "Overview";
+    const saveWarningsBanner = saveNotice ? (
+      <TrustStoreSaveWarningsNote
+        title={
+          saveNotice.action === "created"
+            ? "Trust store created with certificate warnings"
+            : "Trust store saved with certificate warnings"
+        }
+        lead={trustStoreSaveWarningLead(saveNotice.action, saveNotice.warnings.length)}
+        warnings={saveNotice.warnings}
+        action={
+          <button type="button" className="text-link" onClick={() => setSaveNotice(null)}>
+            Dismiss
+          </button>
+        }
+      />
+    ) : null;
     const overview = (
       <>
         <Identity icon={<ShieldCheck size={22} />} title={escapeControl(store.name || store.id)}>
-          <span>{store.mozilla_roots ? "Mozilla roots + custom" : "Custom roots only"}</span>
+          <State tone={summaryBadge.tone}>{summaryBadge.label}</State>
+          <span> · {store.mozilla_roots !== false ? "Mozilla roots + custom" : "Custom roots only"}</span>
         </Identity>
+
+        {activeTab === "Overview" && saveWarningsBanner}
 
         <ResourceAlertsSection alerts={matchingAlerts} go={go} title="Certificate alerts" />
 
         <Section title={`Certificates (${certs.length})`}>
           {certs.length === 0 ? (
             <p>
-              {store.mozilla_roots
+              {store.mozilla_roots !== false
                 ? "No custom certificates; trusts Mozilla's root bundle."
                 : "No custom certificates configured."}
             </p>
           ) : (
             certs.map((cert, idx) => {
-              const badge = certExpiryState(cert, nowMs);
+              const badge = certExpiryState(cert, nowMs, matchingAlerts);
               return (
                 <div key={`${cert.subject}:${cert.not_after}:${idx}`} className="cert-card">
                   <div className="admin-line">
@@ -534,13 +730,19 @@ export function LiveTrustStoreInspector({
           {
             label: "Settings",
             content: (
-              <TrustStoreForm
-                key={store.id}
-                existing={store}
-                usedByUniFi={usedByUniFi}
-                onSaved={() => undefined}
-                onCancel={dismiss}
-              />
+              <>
+                {activeTab === "Settings" && saveWarningsBanner}
+                <TrustStoreForm
+                  key={store.id}
+                  existing={store}
+                  usedByUniFi={usedByUniFi}
+                  onSaveStart={() => setSaveNotice(null)}
+                  onSaved={(id, warnings) =>
+                    setSaveNotice(warnings.length > 0 ? { storeId: id, action: "saved", warnings } : null)
+                  }
+                  onCancel={dismiss}
+                />
+              </>
             ),
           },
         ]}

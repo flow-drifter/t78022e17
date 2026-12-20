@@ -66,6 +66,7 @@ function baseSettingsView(overrides: Record<string, unknown> = {}) {
       download: "/lanca/ca.crt",
       pem: ROOT_1.pem,
       clock_synced: true,
+      web_tls: "managed",
       listeners: [
         { edge_id: "e-1", edge_name: "Home gateway", listener: "doh", state: "current", root: ROOT_1.fp },
         { edge_id: "e-1", edge_name: "Home gateway", listener: "dot", state: "other_root", root: "SHA256:oldroot" },

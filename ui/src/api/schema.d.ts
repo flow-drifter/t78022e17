@@ -5240,6 +5240,11 @@ export type LancaView = {
      */
     pem: string;
     /**
+     * The administration web listener's active TLS mode for this running process (`managed`,
+     * `file`, or `off`). Saved `web.tls` changes take effect only on the next restart.
+     */
+    web_tls: WebTls;
+    /**
      * `lanca.zones`: the zones the current root signs names under.
      */
     zones: Array<string>;

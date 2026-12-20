@@ -619,6 +619,7 @@ function LivePageContent({
   queriesFollowing,
   onPauseQueriesFollow,
   onRangeChange,
+  onPendingRootChange,
   go,
   rowLink,
   selectRow,
@@ -631,6 +632,7 @@ function LivePageContent({
   queriesFollowing: boolean;
   onPauseQueriesFollow: () => void;
   onRangeChange: (next: TimeSpan) => void;
+  onPendingRootChange: (pending: boolean) => void;
   go: Go;
   rowLink: (targetPage: Page) => (rowId: string) => LinkProps;
   selectRow: (targetPage: Page) => (rowId: string) => void;
@@ -649,7 +651,7 @@ function LivePageContent({
     case "settings":
       return <LiveSettingsPage section={id} field={field} revealSeq={revealSeq} go={go} />;
     case "ca":
-      return <LiveLanCaPage go={go} />;
+      return <LiveLanCaPage go={go} onPendingRootChange={onPendingRootChange} />;
     case "backup":
       return <LiveBackupPage />;
     case "queries":
@@ -941,9 +943,13 @@ function syncHistoryUrl(nextPath: string, replace: boolean) {
   history[replace ? "replaceState" : "pushState"]({ picketIndex: liveHistoryIndex }, "", nextPath);
 }
 
+const LEAVE_PENDING_ROOT_CONFIRM =
+  "Leave without confirming you saved the replacement LAN CA root? Devices need the new root to trust certificates, and under managed HTTPS this browser may not reconnect until you trust it.";
+
 function handleLivePopState(
   event: PopStateEvent,
   current: LiveRoute,
+  hasPendingRoot: () => boolean,
   onCommit: (next: LiveRoute) => void,
 ) {
   const previousIndex = navigationIndex(event.state);
@@ -951,7 +957,9 @@ function handleLivePopState(
   if (nextIndex === liveHistoryIndex) return;
   if (previousIndex === undefined) history.replaceState({ picketIndex: nextIndex }, "");
   const next = readLiveRoute();
-  if (leavesLiveEditor(current, next) && hasDraft() && !window.confirm("Discard unsaved changes?")) {
+  const blocksRoot = current.page === "ca" && next.page !== "ca" && hasPendingRoot() && !window.confirm(LEAVE_PENDING_ROOT_CONFIRM);
+  const blocksDraft = !blocksRoot && leavesLiveEditor(current, next) && hasDraft() && !window.confirm("Discard unsaved changes?");
+  if (blocksRoot || blocksDraft) {
     history.go(liveHistoryIndex - nextIndex);
     return;
   }
@@ -963,7 +971,8 @@ const PRESET_REFRESH_MS = 30_000;
 
 function useLiveRouter(
   active: boolean,
-  guard: (fn: () => void) => void,
+  guard: (fn: () => void, nextPage?: Page) => void,
+  hasPendingRoot: () => boolean,
   onClearDiscard: () => void,
   onClearManageMode: () => void,
   onCloseMenus: () => void,
@@ -1081,7 +1090,7 @@ function useLiveRouter(
   }, [queriesFollowing, queriesFallbackSpan, applyCommittedRoute]);
 
   function navigate(next: LiveRoute, replace = false, reveal = false) {
-    if (leavesLiveEditor(route, next)) guard(() => commitRoute(next, replace, reveal));
+    if (leavesLiveEditor(route, next)) guard(() => commitRoute(next, replace, reveal), next.page);
     else commitRoute(next, replace, reveal);
   }
 
@@ -1199,7 +1208,7 @@ function useLiveRouter(
         true,
       );
       requestAnimationFrame(() => opener?.focus({ preventScroll: true }));
-    });
+    }, page);
   }
 
   const rowLink = (targetPage: Page) => (rowId: string) => {
@@ -1234,7 +1243,7 @@ function useLiveRouter(
         }
         return;
       }
-      handleLivePopState(event, route, (next) => {
+      handleLivePopState(event, route, hasPendingRoot, (next) => {
         onClearDiscard();
         setQueriesFollow(false);
         if (shouldResetManageMode(page, next.page)) onClearManageMode();
@@ -1254,7 +1263,7 @@ function useLiveRouter(
       });
     };
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (hasDraft()) e.preventDefault();
+      if (hasDraft() || hasPendingRoot()) e.preventDefault();
     };
     window.addEventListener("popstate", onPop);
     window.addEventListener("beforeunload", onBeforeUnload);
@@ -1262,7 +1271,16 @@ function useLiveRouter(
       window.removeEventListener("popstate", onPop);
       window.removeEventListener("beforeunload", onBeforeUnload);
     };
-  }, [active, page, route, queriesFallbackSpan, onClearDiscard, onClearManageMode, syncRangeForRoute]);
+  }, [
+    active,
+    page,
+    route,
+    queriesFallbackSpan,
+    hasPendingRoot,
+    onClearDiscard,
+    onClearManageMode,
+    syncRangeForRoute,
+  ]);
 
   return {
     route,
@@ -1418,8 +1436,29 @@ function LiveAuthenticatedShell({
   const [manageMode, setManageMode] = useState<"labels" | "icons" | "hidden">();
   const [dismissedHttpWarning, setDismissedHttpWarning] = useState(false);
   const panel = useRef<HTMLElement>(null);
+  const pendingRootRef = useRef(false);
+  const [pendingRootAction, setPendingRootAction] = useState<() => void>();
   const { guard, clear: clearDiscard, dialog } = useDiscardPrompt();
   const clearManageMode = useCallback(() => setManageMode(undefined), []);
+  const onPendingRootChange = useCallback((pending: boolean) => {
+    pendingRootRef.current = pending;
+    if (!pending) setPendingRootAction(undefined);
+  }, []);
+  const hasPendingRoot = useCallback(() => pendingRootRef.current, []);
+  const clearGuards = useCallback(() => {
+    clearDiscard();
+    setPendingRootAction(undefined);
+  }, [clearDiscard]);
+  const guardNavigation = useCallback(
+    (proceed: () => void, nextPage?: Page) => {
+      if (pendingRootRef.current && nextPage !== "ca") {
+        setPendingRootAction(() => () => guard(proceed));
+        return;
+      }
+      guard(proceed);
+    },
+    [guard],
+  );
 
   const {
     route,
@@ -1441,8 +1480,9 @@ function LiveAuthenticatedShell({
     updateRoute,
   } = useLiveRouter(
     active,
-    guard,
-    clearDiscard,
+    guardNavigation,
+    hasPendingRoot,
+    clearGuards,
     clearManageMode,
     () => {
       setFinder(false);
@@ -1544,7 +1584,7 @@ function LiveAuthenticatedShell({
       onMobileNavChange={setMobileNav}
       manageMode={manageMode}
       onManageModeChange={setManageMode}
-      onLogOut={() => guard(() => void signOut())}
+      onLogOut={() => guardNavigation(() => void signOut())}
       logOutDisabled={signOutPending}
       onSubmitCapture={clearToast}
       inspectorRef={panel}
@@ -1564,6 +1604,35 @@ function LiveAuthenticatedShell({
       overlays={
         <>
           {dialog}
+          <Dialog.Root
+            open={Boolean(pendingRootAction)}
+            onOpenChange={(open) => !open && setPendingRootAction(undefined)}
+          >
+            <Dialog.Portal>
+              <Dialog.Backdrop className="scrim" />
+              <Dialog.Popup className="popup editor">
+                <Dialog.Title>Leave without confirming the replacement root?</Dialog.Title>
+                <Dialog.Description>
+                  Save the replacement LAN CA root and choose “I have the root file” before leaving. Under managed
+                  HTTPS, new requests may fail until this browser trusts the new root.
+                </Dialog.Description>
+                <div className="editor-footer">
+                  <Dialog.Close className="secondary action">Stay on LAN CA</Dialog.Close>
+                  <button
+                    type="button"
+                    className="primary action destructive"
+                    onClick={() => {
+                      const next = pendingRootAction;
+                      setPendingRootAction(undefined);
+                      next?.();
+                    }}
+                  >
+                    Leave without confirming
+                  </button>
+                </div>
+              </Dialog.Popup>
+            </Dialog.Portal>
+          </Dialog.Root>
           {finder && <LiveFinder go={go} close={closeFinder} openAlerts={openAlertsQuery.data} />}
         </>
       }
@@ -1590,6 +1659,7 @@ function LiveAuthenticatedShell({
         queriesFollowing={queriesFollowing}
         onPauseQueriesFollow={pauseQueriesFollow}
         onRangeChange={setRange}
+        onPendingRootChange={onPendingRootChange}
         go={go}
         rowLink={rowLink}
         selectRow={selectRow}

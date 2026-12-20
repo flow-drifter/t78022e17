@@ -286,23 +286,48 @@ export function SettingsConflictBanner({
   warnings,
   onReload,
   onOverwrite,
+  onRetryRefresh,
+  retrying = false,
+  refreshError,
 }: Readonly<{
   conflict: StaleSettings;
   saving: boolean;
   warnings?: ReactNode;
   onReload: () => void;
   onOverwrite: () => void;
+  onRetryRefresh?: () => void;
+  retrying?: boolean;
+  refreshError?: unknown;
 }>) {
+  const missingCurrent = conflict.current === null && Boolean(onRetryRefresh);
   return (
     <div role="alert">
       <Note severity="warning" title="Settings changed elsewhere">
         <p>{conflict.message}</p>
-        {warnings}
+        {missingCurrent && (
+          <p>
+            Current settings could not be refreshed from Core, so the values shown may be out of date. Your edits are
+            kept until current data loads.
+            {refreshError != null ? ` (${errorMessage(refreshError)})` : ""}
+          </p>
+        )}
+        {!missingCurrent && warnings}
         <div className="live-conflict-actions">
-          <button type="button" className="action secondary" onClick={onReload}>
-            Reload settings
-          </button>
-          <button type="button" className="action primary" disabled={saving} onClick={onOverwrite}>
+          {missingCurrent ? (
+            <button type="button" className="action secondary" disabled={retrying} onClick={onRetryRefresh}>
+              {retrying ? "Retrying…" : "Retry refresh"}
+            </button>
+          ) : (
+            <button type="button" className="action secondary" onClick={onReload}>
+              Reload settings
+            </button>
+          )}
+          <button
+            type="button"
+            className="action primary"
+            disabled={saving || missingCurrent}
+            onClick={onOverwrite}
+          >
             Save mine over it
           </button>
         </div>
