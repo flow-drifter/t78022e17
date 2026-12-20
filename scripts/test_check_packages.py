@@ -258,6 +258,12 @@ class CheckPackagesTests(unittest.TestCase):
         res = self._run_helper(f"{cmd} 0.1.1 picket-edge-helper.service picket-edge.service")
         self.assertEqual(res.returncode, 0, res.stderr)
 
+    def test_quiet_init_hides_stdout_and_preserves_errors(self) -> None:
+        result = self._run_helper("""quiet_init sh -c 'echo private; echo failed >&2; exit 7'""")
+        self.assertEqual(result.returncode, 7)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(result.stderr, "failed\n")
+
     def test_read_first_line_direct_when_readable_and_elevated_otherwise(self) -> None:
         pw_file = self.root / "initial-password"
         pw_file.write_text("secret-pass-1\nsecond-line\n", encoding="utf-8")

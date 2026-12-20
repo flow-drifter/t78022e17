@@ -1210,7 +1210,7 @@ contents() {
 	read -r web_port download_port edge_port <<EOF
 $ports
 EOF
-	check "core init on an empty data directory" "$work/root/usr/bin/picket-core" init --data-dir "$data" \
+	check "core init on an empty data directory" quiet_init "$work/root/usr/bin/picket-core" init --data-dir "$data" \
 		--web-port "$web_port" --downloads-port "$download_port" --edge-port "$edge_port"
 	"$work/root/usr/bin/picket-core" run --data-dir "$data" > "$work/core.log" 2>&1 &
 	core_pid=$!
@@ -1855,6 +1855,9 @@ registered_releases() {
 	EOF
 }
 
+# Core prints the initial password on stdout. The checks read it from the file.
+quiet_init() { "$@" >/dev/null; }
+
 # The local resolver, as a transient unit, so both stages and the edge reach the same one.
 e2_upstream() {
 	systemctl is-active --quiet picket-e2-upstream.service && return 0
@@ -2179,7 +2182,7 @@ edge_install_dns() {
 	read -r core_web_port core_download_port core_edge_port <<EOF
 $ports
 EOF
-	check "local core init for edge DNS check" "$core_bin" init --data-dir "$work/core-data" \
+	check "local core init for edge DNS check" quiet_init "$core_bin" init --data-dir "$work/core-data" \
 		--web-port "$core_web_port" --downloads-port "$core_download_port" --edge-port "$core_edge_port"
 	"$core_bin" run --data-dir "$work/core-data" > "$work/core.log" 2>&1 &
 	edge_core_pid=$!
@@ -3007,7 +3010,7 @@ core_container() {
 	read -r web_port download_port edge_port <<EOF
 $ports
 EOF
-	check "init Core in container on empty data directory" \
+	check "init Core in container on empty data directory" quiet_init \
 		docker run --rm --network host -v "$data:/var/lib/picket-core" "$container_image" \
 			init --data-dir /var/lib/picket-core \
 			--web-port "$web_port" --downloads-port "$download_port" --edge-port "$edge_port"
