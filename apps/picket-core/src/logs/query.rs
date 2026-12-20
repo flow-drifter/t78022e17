@@ -1881,6 +1881,8 @@ pub struct DeviceFilter {
     pub profile: Option<String>,
     /// Records of this edge only.
     pub edge: Option<String>,
+    /// Split MAC-identified devices into one row per gateway instead of combining counts across gateways.
+    pub per_edge: bool,
     pub from: Option<Timestamp>,
     pub to: Option<Timestamp>,
 }
@@ -1925,14 +1927,15 @@ fn device_clause(f: &DeviceFilter) -> (String, Vec<String>) {
 }
 
 /// The buckets of the devices with a record in `hours` that names `profile`: `(None, mac)` for
-/// MAC-identified devices and `(Some(edge_id), client_ip)` for address-keyed rows so overlapping
-/// private IPs across gateways stay distinct.
+/// MAC-identified devices when `per_edge` is false, and `(Some(edge_id), key)` when `per_edge` is
+/// true or for address-keyed rows so overlapping private IPs across gateways stay distinct.
 fn keys_with_profile(
     store: &LogStore,
     hours: &[Timestamp],
     clause: &str,
     mut args: Vec<String>,
     profile: &str,
+    per_edge: bool,
 ) -> Result<HashSet<(Option<String>, String)>> {
     args.push(profile.to_owned());
     let mut keys = HashSet::new();
@@ -1955,7 +1958,14 @@ fn keys_with_profile(
         })?;
         for row in rows {
             let (edge, Some(key)) = row? else { continue };
-            let bucket = (if is_mac(&key) { None } else { Some(edge) }, key);
+            let bucket = (
+                if !per_edge && is_mac(&key) {
+                    None
+                } else {
+                    Some(edge)
+                },
+                key,
+            );
             keys.insert(bucket);
         }
     }
@@ -2057,12 +2067,19 @@ pub fn devices(store: &LogStore, f: &DeviceFilter) -> Result<(Vec<Device>, bool)
     // A profile filter keeps the devices with a record naming it (any record of theirs counts).
     let with_profile = match &f.profile {
         None => None,
-        Some(p) => Some(keys_with_profile(store, &hours, &clause, args.clone(), p)?),
+        Some(p) => Some(keys_with_profile(
+            store,
+            &hours,
+            &clause,
+            args.clone(),
+            p,
+            f.per_edge,
+        )?),
     };
     let mut complete = true;
-    // Key MAC-identified devices by MAC alone (`edge = None`), and address-keyed rows (`device IS
-    // NULL`) by `(Some(edge), client_ip)` so overlapping private IPs across different gateways
-    // stay distinct.
+    // Key MAC-identified devices by MAC alone (`edge = None`) by default, or by `(Some(edge), mac)`
+    // when `per_edge` is set; address-keyed rows (`device IS NULL`) always key by
+    // `(Some(edge), client_ip)` so overlapping private IPs across different gateways stay distinct.
     let mut seen: HashMap<(Option<String>, String), Seen> = HashMap::new();
     let mut hints = AddressMacs::default();
     for hour in hours.into_iter().rev() {
@@ -2092,7 +2109,11 @@ pub fn devices(store: &LogStore, f: &DeviceFilter) -> Result<(Vec<Device>, bool)
         for row in rows {
             let (Some(key), s) = row? else { continue };
             let bucket = (
-                if is_mac(&key) { None } else { Some(s.edge.clone()) },
+                if !f.per_edge && is_mac(&key) {
+                    None
+                } else {
+                    Some(s.edge.clone())
+                },
                 key.clone(),
             );
             if with_profile.as_ref().is_some_and(|k| !k.contains(&bucket)) {

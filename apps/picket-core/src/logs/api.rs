@@ -248,6 +248,8 @@ pub struct DeviceQuery {
     pub profile: Option<String>,
     /// Records of this edge only.
     pub edge: Option<String>,
+    /// Split MAC-identified devices into one row per gateway instead of combining counts across gateways.
+    pub per_edge: Option<bool>,
     #[schemars(length(min = 1))]
     pub cursor: Option<String>,
     /// Items per page (default 1000, 1 to 1000; else 400).
@@ -287,6 +289,7 @@ async fn devices(
         q: q.q.clone(),
         profile: q.profile.clone(),
         edge: q.edge.clone().filter(|e| e != "all"),
+        per_edge: q.per_edge.unwrap_or(false),
         from: range.map(|r| r.from),
         to: range.map(|r| r.to),
     };
