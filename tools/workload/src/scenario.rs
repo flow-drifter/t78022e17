@@ -1330,8 +1330,6 @@ async fn configure(inst: &Instance) -> Result<()> {
     prof["upstream_group"] = json!("bench");
     prof["allow"] = json!(["allow-common", "bench-allow"]);
     prof["block"] = json!(["block-common", "bench-block"]);
-    // The firewall helper isn't part of this harness (#156 owns reply-side firewall costs).
-    prof["firewall"]["add_entries"] = json!(false);
     a.send(reqwest::Method::PUT, "/profiles/default", &prof).await?;
     for e in &inst.edges {
         // The per-client admission limit (100 q/s by default) would make the saturate phase
