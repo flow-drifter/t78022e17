@@ -4,6 +4,7 @@ import { ApiError } from "../errors";
 import { client, request, unwrap } from "../http";
 import { ordered, stampOrder } from "../order";
 import { fetchAllPages } from "../entities";
+import type { ExportSize } from "../schema";
 import type {
   ApplyFilesRequest,
   BundleDetail,
@@ -119,6 +120,16 @@ export function useFeedEntries(id: string | undefined, query: QueryParams<"listF
     queryFn: ({ signal }) =>
       unwrap(client.GET("/api/ui/v1/feeds/{id}/entries", { params: { path: { id: id ?? "" }, query }, signal })),
     enabled: Boolean(id) && enabled,
+  });
+}
+
+export function useFeedExportSize(id: string | undefined, enabled = true) {
+  return useQuery({
+    queryKey: qk.feed(id ?? "", "export-size"),
+    queryFn: ({ signal }): Promise<ExportSize> =>
+      unwrap(client.GET("/api/ui/v1/feeds/{id}/export-size", { params: { path: { id: id ?? "" } }, signal })),
+    enabled: Boolean(id) && enabled,
+    retry: false,
   });
 }
 

@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowRight,
@@ -6,6 +6,7 @@ import {
   List,
   Pencil,
   Plus,
+  RefreshCw,
   Upload,
   X,
 } from "lucide-react";
@@ -15,25 +16,32 @@ import { useOpenAlerts } from "@/api/queries/alerts";
 import { useSettings } from "@/api/queries/core";
 import { useEntities, useSaveEntity } from "@/api/queries/entities";
 import {
+  useAcceptFeedRun,
+  useCheckProviderNow,
+  useDiscardFeedRun,
   useFeedEntries,
+  useFeedExportSize,
   useFeedFile,
   useFeedStatus,
   useFeedStatuses,
   useImportFeed,
   type ImportFeedQuery,
 } from "@/api/queries/lists";
-import type { Category, FeedFormat } from "@/api/schema";
+import type { Category, ExportSize, FeedFormat } from "@/api/schema";
 import type {
+  Alert,
   BundleDef,
   EntryView,
   FeedDef,
   FeedStatus,
   MatchKindCounts,
+  PendingUpdate,
   ProfileDef,
 } from "@/api/types";
 import { ruleReach } from "@/features/bundles/rule";
 import { bundlesOf, feedState, FEED_STATE, importMismatch, sum } from "@/features/feeds/state";
 import { FEED_FORMATS } from "@/lib/feed-formats";
+import { formatBytes } from "@/lib/format";
 import { generateEntityId } from "@/lib/ids";
 import {
   DEFAULT_DOWNLOAD_MIB,
@@ -63,6 +71,7 @@ import {
   Section,
   State,
   Toggle,
+  UnavailableAction,
   type FactRow,
   type PanelItem,
 } from "../../console/primitives";
@@ -72,7 +81,6 @@ import { feedFormatLabel } from "./download-url";
 import {
   DailySummariesSection,
   FeedHistoryTab,
-  FeedPendingReviewActions,
   FeedPendingUpdateBanner,
 } from "./feed-history";
 import { FeedSettingsTab } from "./feed-settings";
@@ -797,6 +805,181 @@ function buildFeedDetailRows(feed: FeedDef & { id: string }, status: FeedStatus 
   ];
 }
 
+function matchesHeldUpdateAlert(alert: Alert, feedId: string, pendingRun: number): boolean {
+  if (alert.kind !== "feed_held" || alert.feed !== feedId) return false;
+  if (!alert.details || typeof alert.details !== "object" || Array.isArray(alert.details)) return true;
+  const details = alert.details as Record<string, unknown>;
+  if (typeof details.run === "number") return details.run === pendingRun;
+  const nested = details.pending_update;
+  if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+    const nestedRun = (nested as Record<string, unknown>).run;
+    if (typeof nestedRun === "number") return nestedRun === pendingRun;
+  }
+  return true;
+}
+
+function acceptInFlightReason(accept: string | null | undefined): string | null {
+  if (accept === "running") return "Accepted update is applying now.";
+  if (accept === "queued") return "Accepted update is queued behind the current job.";
+  return null;
+}
+
+function FeedPendingActions({
+  feed,
+  status,
+  pending,
+  onActionError,
+}: Readonly<{
+  feed: FeedDef & { id: string };
+  status: FeedStatus | undefined;
+  pending: PendingUpdate;
+  onActionError: (message: string | null) => void;
+}>) {
+  const { notify } = useLiveSession();
+  const acceptRun = useAcceptFeedRun();
+  const discardRun = useDiscardFeedRun();
+  const checkProvider = useCheckProviderNow();
+  const [pinnedAccept, setPinnedAccept] = useState<{ run: number; blob: string } | null>(null);
+  const [pinnedDiscard, setPinnedDiscard] = useState<number | null>(null);
+
+  const inFlightReason = acceptInFlightReason(pending.accept);
+  const canAccept = pending.actions.includes("accept") && Boolean(pending.blob);
+  const canDiscard = pending.actions.includes("discard");
+  const canCheckNow = pending.actions.includes("check_now") && Boolean(feed.provider);
+  const acceptTarget = pinnedAccept ?? (pending.blob ? { run: pending.run, blob: pending.blob } : null);
+  const discardTarget = pinnedDiscard ?? pending.run;
+  const acceptSuperseded = pinnedAccept !== null && pinnedAccept.run !== pending.run;
+  const discardSuperseded = pinnedDiscard !== null && pinnedDiscard !== pending.run;
+
+  async function handleAccept() {
+    if (!acceptTarget) return;
+    onActionError(null);
+    try {
+      const outcome = await acceptRun.mutateAsync({
+        id: feed.id,
+        run: acceptTarget.run,
+        blob: acceptTarget.blob,
+      });
+      const msg = acceptOutcomeMessage(outcome);
+      if (msg.error) {
+        onActionError(msg.error);
+        throw new Error(msg.error);
+      }
+      if (msg.notice) notify(msg.notice);
+    } catch (e) {
+      const message = mapWriteError(e).message;
+      onActionError(message);
+      throw new Error(message, { cause: e });
+    }
+  }
+
+  async function handleDiscard() {
+    onActionError(null);
+    try {
+      await discardRun.mutateAsync({ id: feed.id, run: discardTarget });
+      notify("Pending update discarded");
+    } catch (e) {
+      const message = mapWriteError(e).message;
+      onActionError(message);
+      throw new Error(message, { cause: e });
+    }
+  }
+
+  async function handleCheckProvider() {
+    if (!feed.provider) return;
+    onActionError(null);
+    try {
+      await checkProvider.mutateAsync(feed.provider);
+      notify(`Check requested for ${feed.provider}`);
+    } catch (e) {
+      onActionError(mapWriteError(e).message);
+    }
+  }
+
+  const checkDisabledReason =
+    feed.enabled === false
+      ? "Enable this feed in Settings before checking its provider."
+      : status?.paused_until
+        ? `Provider checks are paused until ${escapeControl(status.paused_until)}.`
+        : undefined;
+
+  return (
+    <>
+      {canAccept &&
+        (inFlightReason ? (
+          <UnavailableAction reason={inFlightReason}>
+            <Check size={15} /> Accept update
+          </UnavailableAction>
+        ) : (
+          <Action
+            label="Accept update"
+            title="Accept held update?"
+            submit="Accept update"
+            icon={<Check size={15} />}
+            onOpenChange={(open) => {
+              setPinnedAccept(open && pending.blob ? { run: pending.run, blob: pending.blob } : null);
+              if (!open) onActionError(null);
+            }}
+            apply={handleAccept}
+          >
+            <p>
+              Apply run #{acceptTarget?.run ?? pending.run} as the active version of{" "}
+              {escapeControl(feed.name || feed.id)}.
+            </p>
+            {acceptSuperseded && (
+              <Note severity="warning">
+                <p>
+                  A newer pending update (run #{pending.run}) arrived while this confirmation was open. Submitting will
+                  still target run #{pinnedAccept.run} and be refused if superseded.
+                </p>
+              </Note>
+            )}
+          </Action>
+        ))}
+      {canDiscard &&
+        (inFlightReason ? (
+          <UnavailableAction reason={inFlightReason}>Discard update</UnavailableAction>
+        ) : (
+          <Action
+            label="Discard update"
+            title="Discard pending update?"
+            submit="Discard"
+            onOpenChange={(open) => {
+              setPinnedDiscard(open ? pending.run : null);
+              if (!open) onActionError(null);
+            }}
+            apply={handleDiscard}
+          >
+            <p>Discard run #{discardTarget}. The current active entries remain unchanged.</p>
+            {discardSuperseded && (
+              <Note severity="warning">
+                <p>
+                  A newer pending update (run #{pending.run}) arrived while this confirmation was open. Submitting will
+                  still target run #{pinnedDiscard}.
+                </p>
+              </Note>
+            )}
+          </Action>
+        ))}
+      {canCheckNow &&
+        (checkDisabledReason ? (
+          <UnavailableAction reason={checkDisabledReason}>
+            <RefreshCw size={14} /> Check provider now
+          </UnavailableAction>
+        ) : (
+          <button
+            type="button"
+            className="action secondary"
+            disabled={checkProvider.isPending}
+            onClick={() => void handleCheckProvider()}
+          >
+            <RefreshCw size={14} /> {checkProvider.isPending ? "Checking…" : "Check provider now"}
+          </button>
+        ))}
+    </>
+  );
+}
+
 function FeedOverviewTab({
   feed,
   status,
@@ -811,13 +994,23 @@ function FeedOverviewTab({
   onInspectRun: (runId: number) => void;
 }>) {
   const openAlertsQuery = useOpenAlerts();
-  const [actionError, setActionError] = useState("");
+  const [actionErrorState, setActionErrorState] = useState<{ run: number | undefined; message: string } | null>(null);
 
   const state = feedState(feed, status);
   const pending = status?.pending_update;
   const usedBundles = bundlesOf(feed.id, [...bundles]);
-  const relatedAlert = (openAlertsQuery.data ?? []).find((a) => a.feed === feed.id);
+  const relatedAlert = pending
+    ? (openAlertsQuery.data ?? []).find((a) => matchesHeldUpdateAlert(a, feed.id, pending.run))
+    : undefined;
   const isManual = !feed.provider;
+  const actionError =
+    actionErrorState && actionErrorState.run === pending?.run ? actionErrorState.message : "";
+
+  // Refresh feed status while an accepted update is queued or running so it converges without reload.
+  useFeedStatus(feed.id, {
+    enabled: Boolean(pending?.accept),
+    refetchInterval: pending?.accept ? 2000 : false,
+  });
   const detailRows = buildFeedDetailRows(feed, status);
 
   return (
@@ -846,11 +1039,13 @@ function FeedOverviewTab({
 
       <QuickActions>
         {pending && (
-          <FeedPendingReviewActions
-            feedId={feed.id}
-            feedLabel={feed.name || feed.id}
+          <FeedPendingActions
+            feed={feed}
+            status={status}
             pending={pending}
-            onError={setActionError}
+            onActionError={(message) =>
+              setActionErrorState(message ? { run: pending.run, message } : null)
+            }
           />
         )}
         <LiveStartTrial feed={feed} go={go} />
@@ -914,6 +1109,7 @@ function FeedEntryRow({
 }>) {
   const allowName = entry.permanent_allow_eligible ? entry.permanent_allow_name : undefined;
   const reach = entry.rule_type === "ip" ? ipReach : dnsReach;
+  const showLastSeen = Boolean(entry.last_seen_at && entry.last_seen_at !== entry.first_seen_at);
   return (
     <tr>
       <td>
@@ -933,11 +1129,140 @@ function FeedEntryRow({
       <td>
         <span>{escapeControl(entry.source)}</span>
         <div className="under">
-          {relativeTime(entry.first_seen_at)}
-          {entry.expires_at ? <> · expires {timestamp(entry.expires_at)}</> : null}
+          First seen {relativeTime(entry.first_seen_at)}
+          {showLastSeen && <> · last seen {relativeTime(entry.last_seen_at)}</>}
         </div>
+        {entry.dropped_at ? (
+          <div className="under">
+            Left source {timestamp(entry.dropped_at)} ·{" "}
+            {entry.expires_at ? <>expires {timestamp(entry.expires_at)}</> : "kept indefinitely"}
+          </div>
+        ) : entry.expires_at ? (
+          <div className="under">Expires {timestamp(entry.expires_at)}</div>
+        ) : null}
       </td>
     </tr>
+  );
+}
+
+function exportSizeWarning(size: ExportSize | undefined): string | null {
+  if (!size) return null;
+  const fileOver = size.file_bytes > size.file_cap;
+  const jsonOver = size.json_bytes > size.body_cap;
+  if (!fileOver && !jsonOver) return null;
+  const parts: string[] = [];
+  if (fileOver) {
+    parts.push(
+      `estimated list file (${formatBytes(size.file_bytes)}) exceeds Core's ${formatBytes(size.file_cap)} reimport file limit`,
+    );
+  }
+  if (jsonOver) {
+    parts.push(
+      `estimated JSON export (${formatBytes(size.json_bytes)}) exceeds Core's ${formatBytes(size.body_cap)} reimport body limit`,
+    );
+  }
+  return `Large export (${fmt(size.entries)} entries): ${parts.join("; ")}. Exports still download, but reimporting them into Core will be refused unless limits are raised.`;
+}
+
+function useFeedExport(feedId: string) {
+  const [activeKind, setActiveKind] = useState<"file" | "json" | null>(null);
+  const [progress, setProgress] = useState<{ received: number; total: number | null } | null>(null);
+  const [statusMessage, setStatusMessage] = useState("");
+  const [errorState, setErrorState] = useState<{ kind: "file" | "json"; message: string } | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => () => abortRef.current?.abort(), []);
+
+  async function start(asKind: "file" | "json") {
+    if (activeKind !== null) return;
+    setErrorState(null);
+    setStatusMessage("");
+    setProgress({ received: 0, total: null });
+    setActiveKind(asKind);
+    const controller = new AbortController();
+    abortRef.current = controller;
+    try {
+      await download(
+        `/feeds/${encodeURIComponent(feedId)}/export`,
+        { as: asKind },
+        `${feedId}.${asKind === "json" ? "json" : "txt"}`,
+        {
+          signal: controller.signal,
+          onProgress: (received, total) => setProgress({ received, total }),
+        },
+      );
+      setStatusMessage(asKind === "json" ? "JSON export downloaded." : "List export downloaded.");
+    } catch (e) {
+      const cancelled =
+        controller.signal.aborted ||
+        (e instanceof DOMException && e.name === "AbortError") ||
+        (e instanceof ApiError && e.code === "aborted");
+      if (cancelled) {
+        setStatusMessage("Export cancelled.");
+      } else {
+        setErrorState({ kind: asKind, message: mapWriteError(e).message });
+      }
+    } finally {
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setActiveKind(null);
+        setProgress(null);
+      }
+    }
+  }
+
+  function cancel() {
+    abortRef.current?.abort();
+  }
+
+  return { activeKind, progress, statusMessage, errorState, start, cancel };
+}
+
+function SuricataRecordsNotice({
+  effectiveRuleType,
+  extractedCount,
+  originalCount,
+  onSelectType,
+}: Readonly<{
+  effectiveRuleType: "" | "dns" | "ip" | "browser" | "suricata";
+  extractedCount: number;
+  originalCount: number;
+  onSelectType: (next: "" | "suricata") => void;
+}>) {
+  if (originalCount === 0) return null;
+  if (effectiveRuleType === "suricata") {
+    return (
+      <Note
+        title={`Showing original Suricata signatures (${fmt(originalCount)})`}
+        action={
+          extractedCount > 0 ? (
+            <button type="button" className="text-link" onClick={() => onSelectType("")}>
+              View extracted rules ({fmt(extractedCount)})
+            </button>
+          ) : undefined
+        }
+      >
+        <p>
+          Original Suricata signatures are stored separately from extracted DNS and IP entries so signatures are not
+          counted twice.
+        </p>
+      </Note>
+    );
+  }
+  return (
+    <Note
+      title={`${fmt(originalCount)} original Suricata ${originalCount === 1 ? "signature is" : "signatures are"} stored separately`}
+      action={
+        <button type="button" className="text-link" onClick={() => onSelectType("suricata")}>
+          View original signatures
+        </button>
+      }
+    >
+      <p>
+        Extracted rules and original signatures are stored independently. Switch to Original Suricata signatures to
+        inspect payload-only and full IDS rules.
+      </p>
+    </Note>
   );
 }
 
@@ -963,16 +1288,25 @@ function FeedRecordsTab({
   go: Go;
 }>) {
   const [search, setSearch] = useState("");
-  const [ruleType, setRuleType] = useState<"" | "dns" | "ip" | "browser" | "suricata">("");
-  const [cursorStack, setCursorStack] = useState<string[]>([]);
-  const [exportError, setExportError] = useState("");
+  const [pickedRuleType, setPickedRuleType] = useState<"" | "dns" | "ip" | "browser" | "suricata" | null>(null);
+  const [cursorState, setCursorState] = useState<{ key: string; stack: string[] }>({ key: "", stack: [] });
   const [viewMode, setViewMode] = useState<"records" | "lines">("records");
+
+  const isSuricata = feed.format === "suricata";
+  const extractedCount = sum(status?.totals);
+  const originalCount = status?.original_signatures ?? 0;
+  const autoRuleType: "" | "suricata" =
+    isSuricata && status && extractedCount === 0 && originalCount > 0 ? "suricata" : "";
+  const ruleType = pickedRuleType ?? autoRuleType;
 
   const isLineEditableManual = !feed.provider && feed.format !== "misp-warninglist";
   const effectiveViewMode = isLineEditableManual ? viewMode : "records";
 
-  const cursor = cursorStack.at(-1);
   const trimmed = search.trim();
+  const pageKey = `${feed.id}\0${ruleType}\0${trimmed}`;
+  const cursorStack = cursorState.key === pageKey ? cursorState.stack : [];
+  const cursor = cursorStack.at(-1);
+
   const entriesQuery = useFeedEntries(
     feed.id,
     {
@@ -983,22 +1317,18 @@ function FeedRecordsTab({
     },
     effectiveViewMode === "records",
   );
+  const exportSizeQuery = useFeedExportSize(feed.id);
+  const exporter = useFeedExport(feed.id);
 
   const dnsReach = useMemo(() => blockingReachForRuleType(feed, bundles, profiles, "dns"), [feed, bundles, profiles]);
   const ipReach = useMemo(() => blockingReachForRuleType(feed, bundles, profiles, "ip"), [feed, bundles, profiles]);
   const items = entriesQuery.data?.items ?? [];
+  const sizeWarning = exportSizeWarning(exportSizeQuery.data);
+  const exportBusy = exporter.activeKind !== null;
 
-  async function handleExport(asKind: "file" | "json") {
-    setExportError("");
-    try {
-      await download(
-        `/feeds/${encodeURIComponent(feed.id)}/export`,
-        { as: asKind },
-        `${feed.id}.${asKind === "json" ? "json" : "txt"}`,
-      );
-    } catch (e) {
-      setExportError(errorMessage(e));
-    }
+  function selectRuleType(next: "" | "dns" | "ip" | "browser" | "suricata") {
+    setPickedRuleType(next);
+    setCursorState({ key: `${feed.id}\0${next}\0${trimmed}`, stack: [] });
   }
 
   return (
@@ -1009,7 +1339,7 @@ function FeedRecordsTab({
           value={search}
           onChange={(e) => {
             setSearch(e.target.value);
-            setCursorStack([]);
+            setCursorState({ key: `${feed.id}\0${ruleType}\0${e.target.value.trim()}`, stack: [] });
           }}
         />
         {effectiveViewMode === "records" && (
@@ -1017,16 +1347,13 @@ function FeedRecordsTab({
             small
             label="Record type"
             value={ruleType}
-            onChange={(v) => {
-              setRuleType(v as "" | "dns" | "ip" | "browser" | "suricata");
-              setCursorStack([]);
-            }}
+            onChange={(v) => selectRuleType(v as "" | "dns" | "ip" | "browser" | "suricata")}
             options={[
-              { value: "", label: "All types" },
+              { value: "", label: isSuricata ? "All extracted rules" : "All types" },
               { value: "dns", label: RULE_TYPE.dns?.label ?? "DNS" },
               { value: "ip", label: RULE_TYPE.ip?.label ?? "IP" },
               { value: "browser", label: RULE_TYPE.browser?.label ?? "Browser" },
-              ...(feed.format === "suricata" ? [{ value: "suricata", label: "Suricata signatures" }] : []),
+              ...(isSuricata ? [{ value: "suricata", label: "Original Suricata signatures" }] : []),
             ]}
           />
         )}
@@ -1041,11 +1368,21 @@ function FeedRecordsTab({
         )}
         {!feed.provider && <ManualFileEditorPanel feed={feed} status={status} onSaved={onSaved} />}
         <ImportFeedPanel feed={feed} go={go} />
-        <button type="button" className="action secondary" onClick={() => void handleExport("file")}>
-          <Download size={14} /> Export list
+        <button
+          type="button"
+          className="action secondary"
+          disabled={exportBusy}
+          onClick={() => void exporter.start("file")}
+        >
+          <Download size={14} /> {exporter.activeKind === "file" ? "Exporting list…" : "Export list"}
         </button>
-        <button type="button" className="action secondary" onClick={() => void handleExport("json")}>
-          <Download size={14} /> Export JSON
+        <button
+          type="button"
+          className="action secondary"
+          disabled={exportBusy}
+          onClick={() => void exporter.start("json")}
+        >
+          <Download size={14} /> {exporter.activeKind === "json" ? "Exporting JSON…" : "Export JSON"}
         </button>
       </div>
 
@@ -1063,14 +1400,73 @@ function FeedRecordsTab({
           <p>MISP warning lists are stored as JSON. Use <strong>Edit file</strong> to edit the JSON source.</p>
         </Note>
       )}
-      {exportError && <Note severity="warning">{exportError}</Note>}
+      {sizeWarning && (
+        <Note severity="warning" title="Export exceeds reimport limits">
+          <p>{sizeWarning}</p>
+        </Note>
+      )}
+      {exportBusy && (
+        <Note
+          title={`Exporting ${exporter.activeKind === "json" ? "JSON" : "list"}…`}
+          action={
+            <button type="button" className="text-link" onClick={exporter.cancel}>
+              Cancel export
+            </button>
+          }
+        >
+          <p>
+            {exporter.progress
+              ? exporter.progress.total !== null
+                ? `Downloaded ${formatBytes(exporter.progress.received)} of ${formatBytes(exporter.progress.total)}.`
+                : `Downloaded ${formatBytes(exporter.progress.received)}.`
+              : "Preparing export…"}
+          </p>
+        </Note>
+      )}
+      {!exportBusy && exporter.statusMessage && <Note>{exporter.statusMessage}</Note>}
+      {exporter.errorState && (
+        <Note
+          severity="warning"
+          title="Export failed"
+          action={
+            <button
+              type="button"
+              className="text-link"
+              onClick={() => {
+                const failedKind = exporter.errorState?.kind;
+                if (failedKind) void exporter.start(failedKind);
+              }}
+            >
+              Retry export
+            </button>
+          }
+        >
+          <p>{exporter.errorState.message}</p>
+        </Note>
+      )}
 
       {effectiveViewMode === "lines" ? (
         <ManualLinesEditor key={feed.id} feed={feed} status={status} search={search} onSaved={onSaved} />
       ) : (
         <>
+          {isSuricata && (
+            <SuricataRecordsNotice
+              effectiveRuleType={ruleType}
+              extractedCount={extractedCount}
+              originalCount={originalCount}
+              onSelectType={selectRuleType}
+            />
+          )}
           {entriesQuery.error && (
-            <Note severity="warning" title="Could not load records">
+            <Note
+              severity="warning"
+              title="Could not load records"
+              action={
+                <button type="button" className="text-link" onClick={() => void entriesQuery.refetch()}>
+                  Retry
+                </button>
+              }
+            >
               <p>{errorMessage(entriesQuery.error)}</p>
             </Note>
           )}
@@ -1081,7 +1477,7 @@ function FeedRecordsTab({
                 <tr>
                   <th>Rule</th>
                   <th>Type · Effect</th>
-                  <th>Source · First seen</th>
+                  <th>Source · Retention</th>
                 </tr>
               </thead>
               <tbody>
@@ -1108,7 +1504,7 @@ function FeedRecordsTab({
                 className="icon"
                 aria-label="Previous records page"
                 disabled={cursorStack.length === 0}
-                onClick={() => setCursorStack((prev) => prev.slice(0, -1))}
+                onClick={() => setCursorState({ key: pageKey, stack: cursorStack.slice(0, -1) })}
               >
                 <ArrowLeft size={15} />
               </button>
@@ -1119,7 +1515,7 @@ function FeedRecordsTab({
                 disabled={!entriesQuery.data?.next_cursor}
                 onClick={() => {
                   const nextCursor = entriesQuery.data?.next_cursor;
-                  if (nextCursor) setCursorStack((prev) => [...prev, nextCursor]);
+                  if (nextCursor) setCursorState({ key: pageKey, stack: [...cursorStack, nextCursor] });
                 }}
               >
                 <ArrowRight size={15} />

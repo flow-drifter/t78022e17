@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
+import { qk } from "@/api/queries/keys";
 import type { FeedDef, FeedStatus, ResolvedView, RunDetail, RunRow } from "@/api/types";
 import { parseCoreDuration } from "@/lib/duration";
 import { makeQueryClient } from "@/lib/query-client";
@@ -1630,5 +1631,457 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
       expect(btn).toHaveAttribute("aria-disabled", "true");
     });
     bundleView.unmount();
+  });
+
+  it("discovers Suricata original signatures on first open, separates mixed extracted/original views, and resets cursors (#1277)", async () => {
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/feeds",
+        body: {
+          items: [
+            { id: "sig-only", name: "Payload Only IDS", format: "suricata", category: "security", enabled: true },
+            { id: "sig-mixed", name: "Mixed IDS", format: "suricata", category: "security", enabled: true },
+            { id: "sig-empty", name: "Empty IDS", format: "suricata", category: "security", enabled: true },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/feed-status", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/feeds/sig-only/status",
+        body: baseFeedStatus({
+          feed: "sig-only",
+          name: "Payload Only IDS",
+          totals: { dns: 0, ip: 0, browser: 0 },
+          original_signatures: 1,
+        }),
+      },
+      {
+        method: "GET",
+        path: "/feeds/sig-only/entries",
+        body: (call: Call) => {
+          if (call.query.get("rule_type") === "suricata") {
+            return {
+              items: [
+                {
+                  id: 101,
+                  key: "1:2000001",
+                  raw: 'alert http any any -> any any (content:"payload"; sid:2000001;)',
+                  rule_type: "suricata",
+                  kind: "original_signature",
+                  effect: "alert",
+                  source: "downloaded",
+                  first_run: 1,
+                  first_seen_at: "2026-12-19T10:00:00Z",
+                  last_seen_at: "2026-12-19T10:00:00Z",
+                  flags: 0,
+                  permanent_allow_eligible: false,
+                },
+              ],
+              next_cursor: null,
+            };
+          }
+          return { items: [], next_cursor: null };
+        },
+      },
+      {
+        method: "GET",
+        path: "/feeds/sig-mixed/status",
+        body: baseFeedStatus({
+          feed: "sig-mixed",
+          name: "Mixed IDS",
+          totals: { dns: 2, ip: 0, browser: 0 },
+          original_signatures: 1,
+        }),
+      },
+      {
+        method: "GET",
+        path: "/feeds/sig-mixed/entries",
+        body: (call: Call) => {
+          if (call.query.get("rule_type") === "suricata") {
+            return {
+              items: [
+                {
+                  id: 201,
+                  key: "1:2000002",
+                  raw: 'alert tls any any -> any any (tls.sni; content:"c2.example"; sid:2000002;)',
+                  rule_type: "suricata",
+                  kind: "original_signature",
+                  effect: "alert",
+                  source: "downloaded",
+                  first_run: 1,
+                  first_seen_at: "2026-12-19T10:00:00Z",
+                  last_seen_at: "2026-12-19T10:00:00Z",
+                  flags: 0,
+                  permanent_allow_eligible: false,
+                },
+              ],
+              next_cursor: null,
+            };
+          }
+          if (call.query.get("cursor") === "ext-p2") {
+            return {
+              items: [
+                {
+                  id: 12,
+                  key: "dns:b.example",
+                  raw: "b.example",
+                  rule_type: "dns",
+                  kind: "dns_exact",
+                  effect: "block",
+                  source: "downloaded",
+                  first_run: 1,
+                  first_seen_at: "2026-12-19T10:00:00Z",
+                  last_seen_at: "2026-12-19T10:00:00Z",
+                  flags: 0,
+                  permanent_allow_eligible: false,
+                },
+              ],
+              next_cursor: null,
+            };
+          }
+          return {
+            items: [
+              {
+                id: 11,
+                key: "dns:a.example",
+                raw: "a.example",
+                rule_type: "dns",
+                kind: "dns_exact",
+                effect: "block",
+                source: "downloaded",
+                first_run: 1,
+                first_seen_at: "2026-12-19T10:00:00Z",
+                last_seen_at: "2026-12-19T10:00:00Z",
+                flags: 0,
+                permanent_allow_eligible: false,
+              },
+            ],
+            next_cursor: "ext-p2",
+          };
+        },
+      },
+      {
+        method: "GET",
+        path: "/feeds/sig-empty/status",
+        body: baseFeedStatus({
+          feed: "sig-empty",
+          name: "Empty IDS",
+          totals: { dns: 0, ip: 0, browser: 0 },
+          original_signatures: 0,
+        }),
+      },
+      { method: "GET", path: "/feeds/sig-empty/entries", body: { items: [], next_cursor: null } },
+      { method: "GET", path: /^\/feeds\/[^/]+\/export-size$/, body: { entries: 1, file_bytes: 100, file_cap: 1000000, json_bytes: 200, body_cap: 32000000 } },
+      { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
+    ]);
+
+    // 1. Payload-only Suricata feed defaults straight to original signatures.
+    const onlyView = renderLive("/feeds/sig-only/records");
+    expect(await screen.findByText(/sid:2000001/)).toBeInTheDocument();
+    expect(screen.queryByText("No matching records.")).not.toBeInTheDocument();
+    onlyView.unmount();
+
+    // 2. Mixed Suricata feed surfaces extracted page 1 -> page 2, then switches to originals without carrying extracted cursor.
+    const mixedView = renderLive("/feeds/sig-mixed/records");
+    expect(await screen.findByText("a.example")).toBeInTheDocument();
+    expect(screen.getByText(/1 original Suricata signature is stored separately/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Next records page" }));
+    expect(await screen.findByText("b.example")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "View original signatures" }));
+    expect(await screen.findByText(/sid:2000002/)).toBeInTheDocument();
+    const suriCall = api.calls.find(
+      (c) => c.method === "GET" && c.path === "/feeds/sig-mixed/entries" && c.query.get("rule_type") === "suricata",
+    );
+    expect(suriCall?.query.get("cursor")).toBeNull();
+    mixedView.unmount();
+
+    // 3. Genuinely empty Suricata feed shows No matching records.
+    const emptyView = renderLive("/feeds/sig-empty/records");
+    expect(await screen.findByText("No matching records.")).toBeInTheDocument();
+    emptyView.unmount();
+  });
+
+  it("displays expiring and indefinite retained records, warns on large export sizes, and supports cancellable/retryable exports (#1305)", async () => {
+    let exportMode: "hang" | "429" | "ok" = "hang";
+    const origFetch = globalThis.fetch;
+
+    mockApi([
+      {
+        method: "GET",
+        path: "/feeds",
+        body: {
+          items: [{ id: "agg-feed", name: "Aggregate Feed", format: "adblock", category: "privacy", enabled: true }],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/feed-status", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/feeds/agg-feed/status", body: baseFeedStatus({ feed: "agg-feed", name: "Aggregate Feed" }) },
+      {
+        method: "GET",
+        path: "/feeds/agg-feed/export-size",
+        body: {
+          entries: 250000,
+          file_bytes: 12 * 1024 * 1024,
+          file_cap: 8 * 1024 * 1024,
+          json_bytes: 50 * 1024 * 1024,
+          body_cap: 256 * 1024 * 1024,
+        },
+      },
+      {
+        method: "GET",
+        path: "/feeds/agg-feed/entries",
+        body: {
+          items: [
+            {
+              id: 1,
+              key: "dns:expiring.example",
+              raw: "||expiring.example^",
+              rule_type: "dns",
+              kind: "dns_subdomains",
+              effect: "block",
+              source: "downloaded",
+              first_run: 1,
+              first_seen_at: "2026-12-01T10:00:00Z",
+              last_seen_at: "2026-12-10T10:00:00Z",
+              dropped_at: "2026-12-11T10:00:00Z",
+              expires_at: "2026-12-25T10:00:00Z",
+              flags: 0,
+              permanent_allow_eligible: false,
+            },
+            {
+              id: 2,
+              key: "dns:forever.example",
+              raw: "||forever.example^",
+              rule_type: "dns",
+              kind: "dns_subdomains",
+              effect: "block",
+              source: "downloaded",
+              first_run: 1,
+              first_seen_at: "2026-12-01T10:00:00Z",
+              last_seen_at: "2026-12-10T10:00:00Z",
+              dropped_at: "2026-12-12T10:00:00Z",
+              expires_at: null,
+              flags: 0,
+              permanent_allow_eligible: false,
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/feeds/agg-feed/export",
+        refuses: true,
+        body: () => {
+          if (exportMode === "429") {
+            return reply(429, { error: { code: "rate_limited", message: "another export is already running" } });
+          }
+          if (exportMode === "hang") {
+            return new Promise(() => {
+              // Stays pending until aborted by Cancel export.
+            });
+          }
+          return "||expiring.example^\n||forever.example^\n";
+        },
+      },
+      { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
+    ]);
+
+    // Intercept abort signal on hanging /export request so AbortController rejects promptly in JSDOM.
+    const mockedFetch = globalThis.fetch;
+    globalThis.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : new Request(input, init);
+      if (req.url.includes("/feeds/agg-feed/export?") && exportMode === "429") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ error: { code: "rate_limited", message: "another export is already running" } }),
+            { status: 429, headers: { "Content-Type": "application/json", "Retry-After": "15" } },
+          ),
+        );
+      }
+      if (req.url.includes("/feeds/agg-feed/export?") && exportMode === "hang") {
+        return new Promise<Response>((_resolve, reject) => {
+          const onAbort = () => reject(new DOMException("The operation was aborted.", "AbortError"));
+          if (req.signal.aborted) {
+            onAbort();
+            return;
+          }
+          req.signal.addEventListener("abort", onAbort, { once: true });
+        });
+      }
+      return mockedFetch(input, init);
+    };
+
+    try {
+      renderLive("/feeds/agg-feed/records");
+
+      // 1. Both expiring and indefinite retained entries show when they left the source.
+      expect(await screen.findByText("||expiring.example^")).toBeInTheDocument();
+      expect(screen.getAllByText(/Left source/i)).toHaveLength(2);
+      expect(screen.getByText(/kept indefinitely/i)).toBeInTheDocument();
+      expect(await screen.findByText(/Export exceeds reimport limits/i)).toBeInTheDocument();
+
+      // 2. Starting an export disables both buttons and supports cancellation.
+      fireEvent.click(screen.getByRole("button", { name: "Export list" }));
+      expect(await screen.findByRole("button", { name: "Cancel export" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Exporting list…" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Export JSON" })).toBeDisabled();
+
+      fireEvent.click(screen.getByRole("button", { name: "Cancel export" }));
+      expect(await screen.findByText("Export cancelled.")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Export list" })).toBeEnabled();
+
+      // 3. 429 busy response surfaces retry-after and recovers on Retry export.
+      exportMode = "429";
+      fireEvent.click(screen.getByRole("button", { name: "Export JSON" }));
+      expect(await screen.findByText(/another export is already running/i)).toBeInTheDocument();
+      expect(screen.getByText(/Try again in 15\s*s/i)).toBeInTheDocument();
+
+      exportMode = "ok";
+      const createUrlOrig = URL.createObjectURL;
+      const revokeUrlOrig = URL.revokeObjectURL;
+      URL.createObjectURL = () => "blob:test-export";
+      URL.revokeObjectURL = () => undefined;
+      try {
+        fireEvent.click(screen.getByRole("button", { name: "Retry export" }));
+        expect(await screen.findByText("JSON export downloaded.")).toBeInTheDocument();
+      } finally {
+        URL.createObjectURL = createUrlOrig;
+        URL.revokeObjectURL = revokeUrlOrig;
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("links only matching feed_held alert, pins accept/discard target across newer runs, and respects in-flight accept and actions (#1301)", async () => {
+    let pending: Record<string, unknown> | null = {
+      run: 42,
+      status: "held",
+      gate: "change_limit",
+      blob: "blob-42",
+      actions: ["accept", "discard", "check_now"],
+      changes: [],
+      next: { kind: "wait", explanation: "Waiting for confirmation" },
+      regate_queued: false,
+      accept: null,
+    };
+
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/feeds",
+        body: {
+          items: [
+            {
+              id: "prov-held",
+              name: "Held Feed",
+              provider: "prov-a",
+              file: "list.txt",
+              format: "adblock",
+              category: "security",
+              enabled: true,
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/feed-status", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/feeds/prov-held/status",
+        body: () =>
+          baseFeedStatus({
+            feed: "prov-held",
+            name: "Held Feed",
+            pending_update: pending as FeedStatus["pending_update"],
+          }),
+      },
+      {
+        method: "GET",
+        path: "/alerts",
+        body: {
+          items: [
+            { id: 10, kind: "feed_down", area: "health", state: "open", severity: "warning", title: "Feed down", feed: "prov-held", count: 1, first_seen: "2026-12-19T09:00:00Z", last_seen: "2026-12-19T09:00:00Z", details: {} },
+            { id: 11, kind: "feed_held", area: "lists", state: "open", severity: "warning", title: "Old held run", feed: "prov-held", count: 1, first_seen: "2026-12-19T09:30:00Z", last_seen: "2026-12-19T09:30:00Z", details: { run: 40 } },
+            { id: 12, kind: "feed_held", area: "lists", state: "open", severity: "warning", title: "Run 42 held", feed: "prov-held", count: 1, first_seen: "2026-12-19T10:00:00Z", last_seen: "2026-12-19T10:00:00Z", details: { run: 42 } },
+          ],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "POST",
+        path: "/feeds/prov-held/runs/42/accept",
+        refuses: true,
+        body: () => reply(409, { error: { code: "superseded", message: "run #42 was superseded by run #43" } }),
+      },
+      { method: "POST", path: "/feed-providers/prov-a/check", body: { accepted: true } },
+      { method: "GET", path: "/feeds/prov-held/summaries", body: [] },
+      { method: "GET", path: "/feeds/prov-held/entries", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
+    ]);
+
+    const { qc } = renderLive("/feeds/prov-held");
+
+    // 1. Alert link targets ONLY alert #12 (feed_held matching run 42), ignoring feed_down (#10) and run #40 (#11).
+    const alertLink = await screen.findByRole("link", { name: "View alert" });
+    expect(alertLink.getAttribute("href")).toContain("/alerts/12");
+
+    // 2. Open Accept confirmation for run 42, then newer run 43 arrives before submit.
+    fireEvent.click(screen.getByRole("button", { name: "Accept update" }));
+    expect(await screen.findByText(/Apply run #42/i)).toBeInTheDocument();
+
+    pending = {
+      ...pending,
+      run: 43,
+      blob: "blob-43",
+    };
+    await act(async () => {
+      await qc.invalidateQueries({ queryKey: qk.feed("prov-held", "status") });
+    });
+
+    expect(await screen.findByText(/A newer pending update \(run #43\) arrived/i)).toBeInTheDocument();
+    fireEvent.click(screen.getAllByRole("button", { name: "Accept update" }).at(-1)!);
+
+    await waitFor(() => {
+      const acceptCall = api.calls.find((c) => c.method === "POST" && c.path === "/feeds/prov-held/runs/42/accept");
+      expect(acceptCall?.body).toEqual({ blob: "blob-42" });
+    });
+    expect(api.calls.some((c) => c.path.includes("/runs/43/accept"))).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+
+    // 3. When accept is queued/running and discard is omitted from actions, Accept is disabled and Check provider now works.
+    pending = {
+      run: 43,
+      status: "held",
+      gate: "change_limit",
+      blob: "blob-43",
+      actions: ["accept", "check_now"],
+      changes: [],
+      next: { kind: "wait", explanation: "Applying" },
+      regate_queued: false,
+      accept: "queued",
+    };
+    await act(async () => {
+      await qc.invalidateQueries({ queryKey: qk.feed("prov-held", "status") });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Accept update" })).toHaveAttribute("aria-disabled", "true");
+    });
+    expect(screen.queryByRole("button", { name: "Discard update" })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Check provider now" }));
+    await waitFor(() => {
+      expect(api.calls.some((c) => c.method === "POST" && c.path === "/feed-providers/prov-a/check")).toBe(true);
+    });
   });
 });

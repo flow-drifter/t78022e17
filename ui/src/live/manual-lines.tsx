@@ -121,8 +121,8 @@ export function ManualSaveOutcomeBanner({
       {samples.length > 0 && (
         <ul>
           {samples.slice(0, 5).map((sample) => (
-            <li key={`${sample.line}:${sample.reason}`}>
-              Line {sample.line}: {escapeControl(sample.reason)} (<code>{escapeControl(sample.text)}</code>)
+            <li key={`${sample.line_no}:${sample.reason}`}>
+              Line {sample.line_no}: {escapeControl(sample.reason)} (<code>{escapeControl(sample.text)}</code>)
             </li>
           ))}
         </ul>

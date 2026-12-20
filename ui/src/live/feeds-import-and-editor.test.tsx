@@ -732,7 +732,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
 
   it("reconciles open manual file changes via feed_run, reconnect, and dataset replacement, and tracks accepted/rejected save outcomes (#1299)", async () => {
     const core = manualCore("manual-block", { content: "||original.example^\n" });
-    const rejectedSamples = [{ line: 2, reason: "invalid rule syntax", text: "bad:::rule" }];
+    const rejectedSamples = [{ line_no: 2, reason: "invalid rule syntax", text: "bad:::rule" }];
 
     mockApi([
       {
