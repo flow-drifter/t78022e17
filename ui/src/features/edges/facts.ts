@@ -254,38 +254,52 @@ export function offeredRelease(s: EdgeStatusView | undefined): string | null {
 }
 
 export type ReleaseNext = EdgeStatusView["release_state"]["next"];
+export type ReleaseRelation = EdgeStatusView["release_state"]["relation"];
 
 /** The release an edge runs against the one core offers it, as the page reads it. */
 export interface Release {
   running: string | null;
   offered: string | null;
-  /** What brings the edge and core back to one release (#184); core decides it, the page does not compare versions. */
+  coreVersion: string | null;
+  relation: ReleaseRelation;
+  /** What brings the edge and core back to one release; core decides it, the page does not compare versions. */
   next: ReleaseNext;
 }
 
 const NEXT: readonly ReleaseNext[] = ["none", "automatic", "update", "downgrade", "updates_disabled"];
+const RELATIONS: readonly ReleaseRelation[] = ["same", "edge_older", "edge_newer", "unknown"];
 
 /**
  * An edge's release state as core reports it (`release_state`). Read defensively: a status
  * without it offers no action, since which of two versions is the newer one is core's to say.
  */
 export function releaseOf(s: EdgeStatusView | undefined): Release {
-  const r = (s as { release_state?: unknown } | undefined)?.release_state as { running?: unknown; offered?: unknown; next?: unknown } | null | undefined;
+  const r = (s as { release_state?: unknown } | undefined)?.release_state as
+    | { running?: unknown; offered?: unknown; core_version?: unknown; relation?: unknown; next?: unknown }
+    | null
+    | undefined;
   const next = NEXT.find((n) => n === r?.next) ?? "none";
-  return { running: text(r?.running) ?? text(s?.hello?.edge_version), offered: text(r?.offered) ?? offeredRelease(s), next };
+  const relation = RELATIONS.find((rel) => rel === r?.relation) ?? "unknown";
+  return {
+    running: text(r?.running) ?? text(s?.hello?.edge_version),
+    offered: text(r?.offered) ?? offeredRelease(s),
+    coreVersion: text(r?.core_version),
+    relation,
+    next,
+  };
 }
 
 /** What happens to the offered release next, beside its version; null when there is nothing to say. */
 export function releaseNextWords(r: Release): string | null {
   switch (r.next) {
     case "automatic":
-      return "the edge installs it by itself";
+      return "the gateway installs it automatically";
     case "update":
-      return "waits for Install update";
+      return "manual update via CLI or Core API";
     case "downgrade":
-      return "older than the release the edge runs; core never downgrades an edge by itself";
+      return "older than the running release; requires an explicit Core downgrade request";
     case "updates_disabled":
-      return "not installed: updates are turned off in the edge's own configuration file (updates_enabled), so a release changes only on the device";
+      return "not installed: updates are turned off in the gateway's own configuration (updates_enabled)";
     default:
       return null;
   }

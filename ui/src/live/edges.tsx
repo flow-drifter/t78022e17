@@ -5,11 +5,8 @@ import {
   AlertTriangle,
   ArrowUpRight,
   ChevronDown,
-  Download,
   Globe,
-  Layers,
   Plus,
-  Radar,
   RefreshCw,
   Router,
   ScrollText,
@@ -33,7 +30,6 @@ import {
   useFlushEdgeCache,
   usePendingEdges,
   useRegisterEdge,
-  useUpdateEdgeRelease,
 } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
@@ -47,7 +43,6 @@ import {
   useUnifiWrites,
 } from "@/api/queries/unifi";
 import type {
-  ActivationFailure,
   AllowGrant,
   ControllerBody,
   ControllerView,
@@ -76,8 +71,6 @@ import {
   normalizeSha256Pin,
   profileDisplayName,
   readEdgePath,
-  releaseNextWords,
-  releaseOf,
   resolveControllerPin,
   setEdgePath,
   summarizeAdoption,
@@ -119,6 +112,7 @@ import { CREATE_ID, fmt, lowerLabel, pages, type Go, type LinkProps, type Select
 import { relativeTime, timestamp } from "../../console/time";
 import type { TimeSpan } from "../../console/time-span";
 import { corePortDefaults } from "./defaults";
+import { EdgeStatusAndRolloutSections } from "./edge-status-sections";
 import { LiveEdgeActivity, LiveEdgePerformance } from "./edge-telemetry";
 import { NestedCreateDialog } from "./nested-create";
 import { cleanupOwnershipKind, encodeNetworkKey } from "./network-model";
@@ -3020,44 +3014,6 @@ function EdgeDeleteRow({
   );
 }
 
-function EdgeActivationFailureSection({ failure, go }: Readonly<{ failure: ActivationFailure; go: Go }>) {
-  const rows: FactRow[] = [];
-  if (failure.component) rows.push({ label: "Component", value: escapeControl(failure.component) });
-  if (failure.id) rows.push({ label: "Resource", value: escapeControl(failure.id) });
-  if (failure.stage) rows.push({ label: "Stage", value: escapeControl(failure.stage) });
-  if (failure.part) rows.push({ label: "Part", value: escapeControl(failure.part) });
-  if (failure.head) rows.push({ label: "Version", value: escapeControl(failure.head.slice(0, 16)) });
-  if (failure.attempts != null) rows.push({ label: "Attempts", value: fmt(failure.attempts) });
-  if (failure.retry_at) rows.push({ label: "Next retry", value: timestamp(failure.retry_at) });
-
-  return (
-    <Section title="Activation failure">
-      {failure.reason && <p>{escapeControl(failure.reason)}</p>}
-      <FactList rows={rows} />
-      {failure.component === "bundle" && failure.id && (
-        <LinkRow
-          go={go}
-          page="bundles"
-          id={failure.id}
-          label={escapeControl(failure.id)}
-          meta="Bundle"
-          icon={<Layers size={16} />}
-        />
-      )}
-      {failure.component === "verdict_set" && failure.id && (
-        <LinkRow
-          go={go}
-          page="lookups"
-          id={failure.id}
-          label={escapeControl(failure.id)}
-          meta="Lookup provider"
-          icon={<Radar size={16} />}
-        />
-      )}
-    </Section>
-  );
-}
-
 function externalHealthTone(status: string | undefined): string {
   if (status === "ok") return "green";
   if (status === "repaired" || status === "stale") return "amber";
@@ -3337,17 +3293,10 @@ function EdgeOverviewBody({
   go: Go;
 }>) {
   const { notify } = useLiveSession();
+  const openAlerts = useOpenAlerts().data;
   const flushCache = useFlushEdgeCache();
-  const updateRelease = useUpdateEdgeRelease();
   const [actionError, setActionError] = useState("");
-  const rel = releaseOf(status);
-  const nextWords = releaseNextWords(rel);
   const conditions = conditionsOf(status.conditions);
-  let offeredReleaseLabel = "—";
-  if (rel.offered) {
-    offeredReleaseLabel = escapeControl(rel.offered);
-    if (nextWords) offeredReleaseLabel += ` (${nextWords})`;
-  }
 
   return (
     <>
@@ -3357,31 +3306,14 @@ function EdgeOverviewBody({
         </Note>
       )}
 
-      <Section
-        title="Status"
-        action={
-          <a className="text-link" {...go.link("diagnostics", online ? edgeId : "core", online ? "" : edgeId)}>
-            View logs <ArrowUpRight size={14} />
-          </a>
-        }
-      >
-        <FactList
-          rows={[
-            { label: "Gateway ID", value: escapeControl(edgeId) },
-            { label: "Running release", value: rel.running ? escapeControl(rel.running) : "—" },
-            {
-              label: "Offered release",
-              value: offeredReleaseLabel,
-            },
-            { label: "Config", value: status.config ? escapeControl(status.config.slice(0, 16)) : "—" },
-            { label: "Activation", value: status.activation?.state ? escapeControl(status.activation.state) : "—" },
-          ]}
-        />
-      </Section>
-
-      {status.activation?.failure && (
-        <EdgeActivationFailureSection failure={status.activation.failure} go={go} />
-      )}
+      <EdgeStatusAndRolloutSections
+        edgeId={edgeId}
+        online={online}
+        hasReported={hasReported}
+        status={status}
+        openAlerts={openAlerts}
+        go={go}
+      />
 
       <GuardOverviewSection edgeId={edgeId} online={online} guard={status.guard} go={go} />
       <ExternalHealthSection status={status} />
@@ -3460,22 +3392,6 @@ function EdgeOverviewBody({
             }}
           >
             <RefreshCw size={14} /> Flush cache
-          </button>
-        )}
-        {online && rel.next === "update" && (
-          <button
-            type="button"
-            className="action primary"
-            disabled={updateRelease.isPending}
-            onClick={() => {
-              setActionError("");
-              void updateRelease
-                .mutateAsync(edgeId)
-                .then(() => notify("Gateway update requested"))
-                .catch((e: unknown) => setActionError(mapWriteError(e).message));
-            }}
-          >
-            <Download size={14} /> Install update
           </button>
         )}
       </QuickActions>
