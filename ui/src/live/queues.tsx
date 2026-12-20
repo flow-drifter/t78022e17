@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, type SyntheticEvent, useMemo, useRef, useState } from "react";
 import { Inbox, Plus, X } from "lucide-react";
 import { StaleEntity, errorMessage } from "@/api/errors";
 import { useOpenAlerts } from "@/api/queries/alerts";
@@ -419,26 +419,22 @@ function queueProxyWarning(
 
 export function QueueForm({
   existing,
+  formClassName,
+  isActive,
   onSaved,
   onCancel,
-  isActive = true,
-  onDirtyChange,
 }: Readonly<{
   existing?: SqsQueueDef;
+  formClassName?: string;
+  isActive?: () => boolean;
   onSaved: (id: string) => void;
   onCancel: () => void;
-  isActive?: boolean;
-  onDirtyChange?: (dirty: boolean) => void;
 }>) {
   const { notify } = useLiveSession();
   const saveQueue = useSaveEntity("sqs-queues");
   const secretsQuery = useSecrets();
   const proxiesQuery = useEntities("proxies");
-
-  const isActiveRef = useRef(isActive);
-  useEffect(() => {
-    isActiveRef.current = isActive;
-  }, [isActive]);
+  const submittingRef = useRef(false);
 
   const isNew = !existing;
   const savedDraft = useMemo(() => draftFromQueue(existing), [existing]);
@@ -455,17 +451,15 @@ export function QueueForm({
   const initial = useMemo(() => draftFromQueue(baseQueue), [baseQueue]);
 
   const dirty = isNew
-    ? JSON.stringify(draft) !== JSON.stringify(savedDraft)
+    ? edits !== null && JSON.stringify(draft) !== JSON.stringify(savedDraft)
     : edits !== null && JSON.stringify(draft) !== JSON.stringify(initial);
 
-  useEffect(() => {
-    onDirtyChange?.(dirty);
-  }, [dirty, onDirtyChange]);
+  const stillActive = () => (isActive ? isActive() : true);
 
   const proxiesState = dependencyReadState(proxiesQuery);
   const secretsState = dependencyReadState(secretsQuery);
-  const proxiesConfirmed = proxiesState === "ready";
-  const secretsConfirmed = secretsState === "ready";
+  const proxiesConfirmed = proxiesState === "ready" && !proxiesQuery.isFetching;
+  const secretsConfirmed = secretsState === "ready" && !secretsQuery.isFetching;
 
   const proxies = useMemo(() => proxiesQuery.data ?? [], [proxiesQuery.data]);
   const secretNames = useMemo(
@@ -500,19 +494,21 @@ export function QueueForm({
     setSaveError("");
     setFieldErrors({});
     setStaleEntity(null);
-    const next = { ...draft, ...nextPatch };
-    const nextJson = JSON.stringify(next);
-    if (!isNew && (nextJson === JSON.stringify(savedDraft) || (edits !== null && nextJson === JSON.stringify(initial)))) {
-      setEdits(null);
-      setEditBase(undefined);
-    } else {
-      if (edits === null && existing) setEditBase(existing);
-      setEdits(next);
-    }
+    setEdits((prev) => {
+      const current = prev ?? savedDraft;
+      const next = { ...current, ...nextPatch };
+      const nextJson = JSON.stringify(next);
+      if (!isNew && (nextJson === JSON.stringify(savedDraft) || (prev !== null && nextJson === JSON.stringify(initial)))) {
+        setEditBase(undefined);
+        return null;
+      }
+      if (prev === null && existing) setEditBase(existing);
+      return next;
+    });
   }
 
   async function applySave(overwrite: boolean) {
-    if (saveQueue.isPending) return;
+    if (submittingRef.current || saveQueue.isPending) return;
     setSaveError("");
     setFieldErrors({});
     setStaleEntity(null);
@@ -525,29 +521,39 @@ export function QueueForm({
     });
     if (!built.body) {
       if (built.fieldErrors) setFieldErrors(built.fieldErrors);
-      throw new Error(built.error ?? "Check the highlighted fields.");
+      setSaveError(built.error ?? "Check the highlighted fields.");
+      return;
     }
+    submittingRef.current = true;
     try {
       await saveQueue.mutateAsync({
         id: existing?.id,
         body: built.body,
         base: overwrite ? undefined : baseQueue,
       });
-      if (!isActiveRef.current) return;
+      if (!stillActive()) return;
       setEdits(null);
       setEditBase(undefined);
       notify(isNew ? "SQS queue created" : "SQS queue saved");
       onSaved(built.body.id);
     } catch (e) {
-      if (!isActiveRef.current) return;
+      if (!stillActive()) return;
       const mapped = mapWriteError(e);
       if (Object.keys(mapped.fields).length > 0) setFieldErrors(mapped.fields);
       if (mapped.staleEntity) {
         setStaleEntity(mapped.staleEntity as StaleEntity<SqsQueueDef>);
         return;
       }
-      throw new Error(mapped.message, { cause: e });
+      setSaveError(mapped.message);
+    } finally {
+      submittingRef.current = false;
     }
+  }
+
+  function handleNestedSubmit(e: SyntheticEvent<HTMLFormElement>) {
+    e.preventDefault();
+    e.stopPropagation();
+    void applySave(false);
   }
 
   const resetForm = () => {
@@ -557,6 +563,193 @@ export function QueueForm({
     setSaveError("");
     setStaleEntity(null);
   };
+
+  const fields = (
+    <>
+      <DependencyReadNotice
+        state={secretsState}
+        noun="secrets"
+        error={secretsQuery.error}
+        onRetry={() => void secretsQuery.refetch()}
+      />
+      <DependencyReadNotice
+        state={proxiesState}
+        noun="proxies"
+        error={proxiesQuery.error}
+        onRetry={() => void proxiesQuery.refetch()}
+      />
+      <label className="field">
+        <span>Name</span>
+        <input
+          aria-label="Name"
+          required
+          value={draft.name}
+          {...editMark(!isNew && draft.name !== initial.name)}
+          onChange={(e) => {
+            const nextName = e.target.value;
+            patchDraft({
+              name: nextName,
+              ...(isNew && !idEdited ? { id: slugFromName(nextName) } : {}),
+            });
+          }}
+        />
+      </label>
+      {isNew && (
+        <label className="field">
+          <span>ID</span>
+          <input
+            aria-label="ID"
+            required
+            spellCheck={false}
+            value={draft.id}
+            placeholder="partner-events"
+            onChange={(e) => {
+              setIdEdited(true);
+              patchDraft({ id: e.target.value });
+            }}
+          />
+        </label>
+      )}
+      <div className="field">
+        <SettingLabel
+          label="Queue URL"
+          help="Amazon SQS queue URL (https://sqs.<region>.amazonaws.com/<12-digit-account>/<queue>)."
+        />
+        <input
+          aria-label="Queue URL"
+          type="url"
+          required
+          spellCheck={false}
+          placeholder="https://sqs.eu-west-1.amazonaws.com/123456789012/lists"
+          value={draft.queueUrl}
+          {...editMark(!isNew && draft.queueUrl !== initial.queueUrl)}
+          onChange={(e) => patchDraft({ queueUrl: e.target.value })}
+        />
+        {fieldErrors.queue_url && (
+          <span className="field-error" role="alert">
+            {fieldErrors.queue_url}
+          </span>
+        )}
+      </div>
+      <div className="field">
+        <SettingLabel label="Access key ID source" />
+        <Choice
+          label="Access key ID source"
+          value={draft.accessMode}
+          edited={!isNew && draft.accessMode !== initial.accessMode}
+          options={[
+            { value: "plain", label: "Plain access key ID" },
+            { value: "secret", label: "Stored secret" },
+          ]}
+          onChange={(v) => {
+            if (v === "plain" || v === "secret") patchDraft({ accessMode: v });
+          }}
+        />
+      </div>
+      {draft.accessMode === "plain" ? (
+        <label className="field">
+          <span>Access key ID</span>
+          <input
+            aria-label="Access key ID"
+            required
+            spellCheck={false}
+            value={draft.accessKeyPlain}
+            {...editMark(
+              !isNew && (draft.accessMode !== initial.accessMode || draft.accessKeyPlain !== initial.accessKeyPlain),
+            )}
+            onChange={(e) => patchDraft({ accessKeyPlain: e.target.value })}
+          />
+          {fieldErrors.access_key_id && (
+            <span className="field-error" role="alert">
+              {fieldErrors.access_key_id}
+            </span>
+          )}
+        </label>
+      ) : (
+        <div className="field">
+          <SettingLabel label="Access key ID secret" />
+          <Choice
+            label="Access key ID secret"
+            value={draft.accessKeySecret}
+            edited={
+              !isNew &&
+              (draft.accessMode !== initial.accessMode || draft.accessKeySecret !== initial.accessKeySecret)
+            }
+            options={secretOptions}
+            create={{ page: "secrets", open: setNestedReq }}
+            onChange={(accessKeySecret) => patchDraft({ accessKeySecret })}
+          />
+          {(fieldErrors.access_key_id || accessSecretMissing) && (
+            <span className="field-error" role="alert">
+              {fieldErrors.access_key_id ?? "Referenced secret was deleted. Select or create a secret."}
+            </span>
+          )}
+        </div>
+      )}
+      <div className="field">
+        <SettingLabel label="Secret access key" help="Stored secret holding the AWS secret access key." />
+        <Choice
+          label="Secret access key"
+          value={draft.secretKeySecret}
+          edited={!isNew && draft.secretKeySecret !== initial.secretKeySecret}
+          options={secretOptions}
+          create={{ page: "secrets", open: setNestedReq }}
+          onChange={(secretKeySecret) => patchDraft({ secretKeySecret })}
+        />
+        {(fieldErrors.secret_access_key || secretKeyMissing) && (
+          <span className="field-error" role="alert">
+            {fieldErrors.secret_access_key ?? "Referenced secret was deleted. Select or create a secret."}
+          </span>
+        )}
+      </div>
+      <div className="field">
+        <SettingLabel
+          label="Proxy"
+          help="Optional Core-reachable proxy for SQS API traffic (no direct fallback). Gateway-only proxies cannot be used."
+        />
+        <Choice
+          label="Proxy"
+          value={draft.proxy}
+          edited={!isNew && draft.proxy !== initial.proxy}
+          options={proxyOptions}
+          unavailable={proxyUnavailableReason}
+          create={{ page: "proxies", coreRequired: true, open: setNestedReq }}
+          onChange={(proxy) => patchDraft({ proxy })}
+        />
+        {(fieldErrors.proxy || proxyIssue) && (
+          <span className="field-error" role="alert">
+            {fieldErrors.proxy ?? proxyIssue}
+          </span>
+        )}
+      </div>
+    </>
+  );
+
+  if (formClassName) {
+    return (
+      <>
+        <form className={formClassName} data-unsaved={dirty || undefined} noValidate onSubmit={handleNestedSubmit}>
+          {saveError && (
+            <div role="alert">
+              <Note severity="critical" title="Could not create SQS queue">
+                <p>{saveError}</p>
+              </Note>
+            </div>
+          )}
+          {fields}
+          <div className="live-conflict-actions">
+            <button type="button" className="action secondary" onClick={onCancel}>
+              Cancel
+            </button>
+            <button type="submit" className="action primary" disabled={saveQueue.isPending}>
+              {saveQueue.isPending ? "Creating…" : "Create SQS queue"}
+            </button>
+          </div>
+        </form>
+        <NestedCreateDialog request={nestedReq} onClose={() => setNestedReq(null)} />
+      </>
+    );
+  }
 
   return (
     <>
@@ -574,167 +767,12 @@ export function QueueForm({
               message={staleEntity.message}
               busy={saveQueue.isPending}
               onReload={resetForm}
-              onOverwrite={() => void applySave(true).catch((err: unknown) => setSaveError(errorMessage(err)))}
+              onOverwrite={() => void applySave(true)}
             />
           )
         }
       >
-        <DependencyReadNotice
-          state={secretsState}
-          noun="secrets"
-          error={secretsQuery.error}
-          onRetry={() => void secretsQuery.refetch()}
-        />
-        <DependencyReadNotice
-          state={proxiesState}
-          noun="proxies"
-          error={proxiesQuery.error}
-          onRetry={() => void proxiesQuery.refetch()}
-        />
-        <label className="field">
-          <span>Name</span>
-          <input
-            aria-label="Name"
-            required
-            value={draft.name}
-            {...editMark(!isNew && draft.name !== initial.name)}
-            onChange={(e) => {
-              const nextName = e.target.value;
-              patchDraft({
-                name: nextName,
-                ...(isNew && !idEdited ? { id: slugFromName(nextName) } : {}),
-              });
-            }}
-          />
-        </label>
-        {isNew && (
-          <label className="field">
-            <span>ID</span>
-            <input
-              aria-label="ID"
-              required
-              spellCheck={false}
-              value={draft.id}
-              placeholder="partner-events"
-              onChange={(e) => {
-                setIdEdited(true);
-                patchDraft({ id: e.target.value });
-              }}
-            />
-          </label>
-        )}
-        <div className="field">
-          <SettingLabel
-            label="Queue URL"
-            help="Amazon SQS queue URL (https://sqs.<region>.amazonaws.com/<12-digit-account>/<queue>)."
-          />
-          <input
-            aria-label="Queue URL"
-            type="url"
-            required
-            spellCheck={false}
-            placeholder="https://sqs.eu-west-1.amazonaws.com/123456789012/lists"
-            value={draft.queueUrl}
-            {...editMark(!isNew && draft.queueUrl !== initial.queueUrl)}
-            onChange={(e) => patchDraft({ queueUrl: e.target.value })}
-          />
-          {fieldErrors.queue_url && (
-            <span className="field-error" role="alert">
-              {fieldErrors.queue_url}
-            </span>
-          )}
-        </div>
-        <div className="field">
-          <SettingLabel label="Access key ID source" />
-          <Choice
-            label="Access key ID source"
-            value={draft.accessMode}
-            edited={!isNew && draft.accessMode !== initial.accessMode}
-            options={[
-              { value: "plain", label: "Plain access key ID" },
-              { value: "secret", label: "Stored secret" },
-            ]}
-            onChange={(v) => {
-              if (v === "plain" || v === "secret") patchDraft({ accessMode: v });
-            }}
-          />
-        </div>
-        {draft.accessMode === "plain" ? (
-          <label className="field">
-            <span>Access key ID</span>
-            <input
-              aria-label="Access key ID"
-              required
-              spellCheck={false}
-              value={draft.accessKeyPlain}
-              {...editMark(
-                !isNew && (draft.accessMode !== initial.accessMode || draft.accessKeyPlain !== initial.accessKeyPlain),
-              )}
-              onChange={(e) => patchDraft({ accessKeyPlain: e.target.value })}
-            />
-            {fieldErrors.access_key_id && (
-              <span className="field-error" role="alert">
-                {fieldErrors.access_key_id}
-              </span>
-            )}
-          </label>
-        ) : (
-          <div className="field">
-            <SettingLabel label="Access key ID secret" />
-            <Choice
-              label="Access key ID secret"
-              value={draft.accessKeySecret}
-              edited={
-                !isNew &&
-                (draft.accessMode !== initial.accessMode || draft.accessKeySecret !== initial.accessKeySecret)
-              }
-              options={secretOptions}
-              create={{ page: "secrets", open: setNestedReq }}
-              onChange={(accessKeySecret) => patchDraft({ accessKeySecret })}
-            />
-            {(fieldErrors.access_key_id || accessSecretMissing) && (
-              <span className="field-error" role="alert">
-                {fieldErrors.access_key_id ?? "Referenced secret was deleted. Select or create a secret."}
-              </span>
-            )}
-          </div>
-        )}
-        <div className="field">
-          <SettingLabel label="Secret access key" help="Stored secret holding the AWS secret access key." />
-          <Choice
-            label="Secret access key"
-            value={draft.secretKeySecret}
-            edited={!isNew && draft.secretKeySecret !== initial.secretKeySecret}
-            options={secretOptions}
-            create={{ page: "secrets", open: setNestedReq }}
-            onChange={(secretKeySecret) => patchDraft({ secretKeySecret })}
-          />
-          {(fieldErrors.secret_access_key || secretKeyMissing) && (
-            <span className="field-error" role="alert">
-              {fieldErrors.secret_access_key ?? "Referenced secret was deleted. Select or create a secret."}
-            </span>
-          )}
-        </div>
-        <div className="field">
-          <SettingLabel
-            label="Proxy"
-            help="Optional Core-reachable proxy for SQS API traffic (no direct fallback). Gateway-only proxies cannot be used."
-          />
-          <Choice
-            label="Proxy"
-            value={draft.proxy}
-            edited={!isNew && draft.proxy !== initial.proxy}
-            options={proxyOptions}
-            unavailable={proxyUnavailableReason}
-            create={{ page: "proxies", coreRequired: true, open: setNestedReq }}
-            onChange={(proxy) => patchDraft({ proxy })}
-          />
-          {(fieldErrors.proxy || proxyIssue) && (
-            <span className="field-error" role="alert">
-              {fieldErrors.proxy ?? proxyIssue}
-            </span>
-          )}
-        </div>
+        {fields}
       </InlineEdit>
       <NestedCreateDialog request={nestedReq} onClose={() => setNestedReq(null)} />
     </>

@@ -676,7 +676,7 @@ function ProviderRouteSection({
   onOpenNested?: (request: Dependency) => void;
 }>) {
   const proxies = proxiesQuery.data ?? [];
-  const proxiesConfirmed = proxiesQuery.isSuccess && !proxiesQuery.isError;
+  const proxiesConfirmed = proxiesQuery.isSuccess && !proxiesQuery.isFetching;
   const selectedProxyDef = proxy ? proxies.find((p) => p.id === proxy) : undefined;
   const proxyOptions = buildProviderProxyOptions(proxies, proxy, proxiesConfirmed);
 
@@ -800,7 +800,7 @@ export function ProviderSource({
   const secrets = useSecrets();
   const proxies = useEntities("proxies");
   const stores = useEntities("trust-stores");
-  const secretsConfirmed = secrets.isSuccess && !secrets.isError;
+  const secretsConfirmed = secrets.isSuccess && !secrets.isFetching;
   const proxy = draft.proxy ?? provider.proxy ?? "";
   const trust = draft.trust_store ?? provider.trust_store ?? "";
 

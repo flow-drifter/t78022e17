@@ -69,6 +69,7 @@ import {
   State,
   Toggle,
   UnavailableAction,
+  type Dependency,
   type PanelItem,
 } from "../../console/primitives";
 import { fmt, queryTime, type Go, type LinkProps, type SelectTab } from "../../console/routes";
@@ -86,6 +87,7 @@ import {
   type IntentConflict,
 } from "./intent-conflict";
 import { useLiveSession } from "./provider";
+import { NestedCreateDialog } from "./nested-create";
 import { archiveRefusalLabel, ProviderCheckHistorySection } from "./provider-checks";
 import {
   initialDiscoveryReviewState,
@@ -588,10 +590,11 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
   const [source, setSource] = useState<SourceDraft>({});
   const [triggerDraft, setTriggerDraft] = useState<TriggerDraft>({});
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+  const [nestedReq, setNestedReq] = useState<Dependency | null>(null);
 
   const modules = modulesQuery.data ?? [];
   const queues = queuesQuery.data ?? [];
-  const proxiesConfirmed = proxiesQuery.isSuccess && !proxiesQuery.isError;
+  const proxiesConfirmed = proxiesQuery.isSuccess && !proxiesQuery.isFetching;
 
   async function handleCreate() {
     const trimmedName = name.trim();
@@ -641,6 +644,10 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
         setSource({});
         setTriggerDraft({});
         setFieldErrors({});
+        setNestedReq(null);
+      }}
+      onOpenChange={(open) => {
+        if (!open) setNestedReq(null);
       }}
       apply={handleCreate}
     >
@@ -688,6 +695,7 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
         provider={{ module: moduleId }}
         draft={source}
         fieldErrors={fieldErrors}
+        onOpenNested={setNestedReq}
         onChange={(next) => {
           setSource(next);
           setFieldErrors({});
@@ -697,6 +705,7 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
         saved={undefined}
         draft={triggerDraft}
         queues={queues}
+        onOpenNested={setNestedReq}
         onChange={(next) => {
           setTriggerDraft(next);
           setFieldErrors({});
@@ -704,6 +713,7 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
         fieldErrors={fieldErrors}
         showKindSwitchNotice={false}
       />
+      <NestedCreateDialog request={nestedReq} onClose={() => setNestedReq(null)} />
     </PanelAction>
   );
 }
@@ -2473,6 +2483,7 @@ function ProviderSettingsForm({
   const proxiesQuery = useEntities("proxies");
   const storesQuery = useEntities("trust-stores");
   const secretsQuery = useSecrets();
+  const [nestedReq, setNestedReq] = useState<Dependency | null>(null);
 
   const liveEffective = useMemo(
     () => ({ ...provider, ...asProviderDef(resolved.effective, provider) }),
@@ -2488,10 +2499,10 @@ function ProviderSettingsForm({
   const detached = Boolean(draft.detached);
   const triggerInherited = Boolean(activeProvider.preset && !detached && activeStored.trigger === undefined);
   const canResetTriggerToPreset = Boolean(activeProvider.preset && !detached && !triggerInherited);
-  const proxiesConfirmed = proxiesQuery.isSuccess && !proxiesQuery.isError;
-  const secretsConfirmed = secretsQuery.isSuccess && !secretsQuery.isError;
-  const storesConfirmed = storesQuery.isSuccess && !storesQuery.isError;
-  const queuesConfirmed = queuesQuery.isSuccess && !queuesQuery.isError;
+  const proxiesConfirmed = proxiesQuery.isSuccess && !proxiesQuery.isFetching;
+  const secretsConfirmed = secretsQuery.isSuccess && !secretsQuery.isFetching;
+  const storesConfirmed = storesQuery.isSuccess && !storesQuery.isFetching;
+  const queuesConfirmed = queuesQuery.isSuccess && !queuesQuery.isFetching;
 
   const name = draft.name ?? activeProvider.name ?? "";
   const enabled = draft.enabled ?? activeProvider.enabled !== false;
@@ -2629,69 +2640,74 @@ function ProviderSettingsForm({
   }
 
   return (
-    <InlineEdit
-      dirty={dirty}
-      error={saveError}
-      cancel={resetForm}
-      apply={() => handleSave(null)}
-      footerNote={
-        conflict && (
-          <EntityConflictBanner
-            title={conflict.count > 1 ? "Feed provider changed again elsewhere" : "Feed provider changed elsewhere"}
-            message={formatConflictMessage("provider", conflict.fields, conflict.count)}
-            busy={saveProvider.isPending}
-            onReload={handleReload}
-            onOverwrite={() =>
-              void handleSave(conflict).catch((err: unknown) => patchSettings({ saveError: errorMessage(err) }))
-            }
-          />
-        )
-      }
-    >
-      <ProviderPresetSection
-        provider={activeProvider}
-        detached={detached}
-        deps={{
-          presetProblem: resolved.preset_problem,
-          secrets: secretsQuery.data ?? [],
-          secretsConfirmed,
-          proxies: proxiesQuery.data ?? [],
-          proxiesConfirmed,
-          stores: storesQuery.data ?? [],
-          storesConfirmed,
-          queues: queuesQuery.data ?? [],
-          queuesConfirmed,
-        }}
-        onDetach={() => updateDraft((d) => ({ ...d, detached: true }))}
-        onKeepPreset={() => updateDraft((d) => ({ ...d, detached: false }))}
-      />
-      <label className="field">
-        <span>Name</span>
-        <input value={name} maxLength={100} onChange={(e) => updateDraft((d) => ({ ...d, name: e.target.value }))} />
-      </label>
-      <Toggle label="Enabled" value={enabled} onChange={(v) => updateDraft((d) => ({ ...d, enabled: v }))} />
-      <ProviderSource
-        provider={activeProvider}
-        draft={draft.source ?? {}}
-        fieldErrors={serverErrors}
-        inheritance={{
-          presetId: presetIdOf(activeProvider.preset),
-          storedConfig: asRecord(activeStored.config),
-          inheritedConfig: asRecord(liveInherited.config),
-          provenance: resolved.provenance,
-          detached,
-        }}
-        onChange={(source) => updateDraft((d) => ({ ...d, source }))}
-      />
-      <ProviderTriggerEditor
-        saved={activeProvider.trigger}
-        draft={draft.trigger ?? {}}
-        queues={queuesQuery.data ?? []}
-        onChange={(trigger) => updateDraft((d) => ({ ...d, trigger }))}
-        fieldErrors={triggerFieldErrors}
-        canResetToPreset={canResetTriggerToPreset}
-      />
-    </InlineEdit>
+    <>
+      <InlineEdit
+        dirty={dirty}
+        error={saveError}
+        cancel={resetForm}
+        apply={() => handleSave(null)}
+        footerNote={
+          conflict && (
+            <EntityConflictBanner
+              title={conflict.count > 1 ? "Feed provider changed again elsewhere" : "Feed provider changed elsewhere"}
+              message={formatConflictMessage("provider", conflict.fields, conflict.count)}
+              busy={saveProvider.isPending}
+              onReload={handleReload}
+              onOverwrite={() =>
+                void handleSave(conflict).catch((err: unknown) => patchSettings({ saveError: errorMessage(err) }))
+              }
+            />
+          )
+        }
+      >
+        <ProviderPresetSection
+          provider={activeProvider}
+          detached={detached}
+          deps={{
+            presetProblem: resolved.preset_problem,
+            secrets: secretsQuery.data ?? [],
+            secretsConfirmed,
+            proxies: proxiesQuery.data ?? [],
+            proxiesConfirmed,
+            stores: storesQuery.data ?? [],
+            storesConfirmed,
+            queues: queuesQuery.data ?? [],
+            queuesConfirmed,
+          }}
+          onDetach={() => updateDraft((d) => ({ ...d, detached: true }))}
+          onKeepPreset={() => updateDraft((d) => ({ ...d, detached: false }))}
+        />
+        <label className="field">
+          <span>Name</span>
+          <input value={name} maxLength={100} onChange={(e) => updateDraft((d) => ({ ...d, name: e.target.value }))} />
+        </label>
+        <Toggle label="Enabled" value={enabled} onChange={(v) => updateDraft((d) => ({ ...d, enabled: v }))} />
+        <ProviderSource
+          provider={activeProvider}
+          draft={draft.source ?? {}}
+          fieldErrors={serverErrors}
+          onOpenNested={setNestedReq}
+          inheritance={{
+            presetId: presetIdOf(activeProvider.preset),
+            storedConfig: asRecord(activeStored.config),
+            inheritedConfig: asRecord(liveInherited.config),
+            provenance: resolved.provenance,
+            detached,
+          }}
+          onChange={(source) => updateDraft((d) => ({ ...d, source }))}
+        />
+        <ProviderTriggerEditor
+          saved={activeProvider.trigger}
+          draft={draft.trigger ?? {}}
+          queues={queuesQuery.data ?? []}
+          onOpenNested={setNestedReq}
+          onChange={(trigger) => updateDraft((d) => ({ ...d, trigger }))}
+          fieldErrors={triggerFieldErrors}
+          canResetToPreset={canResetTriggerToPreset}
+        />
+      </InlineEdit>
+      <NestedCreateDialog request={nestedReq} onClose={() => setNestedReq(null)} />
+    </>
   );
 }
 
