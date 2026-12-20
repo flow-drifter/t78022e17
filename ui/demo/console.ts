@@ -8,11 +8,11 @@ import wave from "../src/test/fixtures/w5.json" with { type: "json" };
 import kinds from "../src/test/fixtures/alert-kinds.json" with { type: "json" };
 import { packagedBuilds, placeholderBuilds } from "./extension.ts";
 
-// Both the profile editor and the settings simulator read schema defaults.
+// The settings simulator reads schema defaults; profiles read theirs from virtual:schema-defaults.
 function reviewSchemas() {
   const all: Record<string, unknown> = api.components.schemas;
   const schemas: Record<string, unknown> = {};
-  const needed = new Set(["ProfileDef", "Settings"]);
+  const needed = new Set(["Settings"]);
   function collect(value: unknown) {
     if (!value || typeof value !== "object") return;
     for (const [key, child] of Object.entries(value)) {

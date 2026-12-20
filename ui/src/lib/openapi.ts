@@ -1,5 +1,5 @@
-// The OpenAPI document core serves (api.md §7), bundled at build time: entity forms are
-// rendered from its component schemas, and tooltips use its field descriptions (core.md §12).
+// The whole OpenAPI document core serves, for tests. The live build refuses it (vite.config.ts) and
+// reads field defaults from the part `ui/build/schema-defaults.ts` takes from it.
 import doc from "@/api/openapi.json";
 import { deref, type SchemaObject, type SchemaRoot } from "./schema";
 

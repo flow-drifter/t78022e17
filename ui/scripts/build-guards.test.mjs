@@ -10,11 +10,18 @@ function buildLive(input) {
   return build({ logLevel: "silent", build: { write: false, rolldownOptions: { input } } });
 }
 
-test("the live graph accepts shared components and rejects test and development helpers", async () => {
+test("the live graph accepts shared components and rejects test and development helpers and the whole OpenAPI document", async () => {
   await buildLive("console/primitives.tsx");
   for (const input of ["src/test/events.ts", "dev/core-proxy.ts"]) {
     await assert.rejects(buildLive(input), (error) =>
       error.message.includes("Non-production module leaked") && error.message.includes(input),
+    );
+  }
+  // The whole OpenAPI document is for generation and tests; the console reads defaults from virtual:schema-defaults.
+  await buildLive("src/lib/provenance.ts");
+  for (const input of ["src/lib/openapi.ts", "src/api/openapi.json?raw"]) {
+    await assert.rejects(buildLive(input), (error) =>
+      error.message.includes("Non-production module leaked") && error.message.includes("src/api/openapi.json"),
     );
   }
 });

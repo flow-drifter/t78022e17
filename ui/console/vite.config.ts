@@ -2,12 +2,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
+import { schemaDefaults } from "../build/schema-defaults.ts";
 import { consoleFixtures } from "../demo/console.ts";
 
 export default defineConfig({
   resolve: { alias: { "@": path.resolve("src") } },
   plugins: [
     react(),
+    schemaDefaults,
     consoleFixtures,
     {
       name: "review-html",

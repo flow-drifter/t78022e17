@@ -1,6 +1,6 @@
 {
   "extends": "../tsconfig.node.json",
-  "include": ["./**/*.tsx", "./**/*.ts"],
+  "include": ["./**/*.tsx", "./**/*.ts", "../src/lib/schema-defaults.d.ts"],
   "compilerOptions": {
     "types": ["vite/client", "node"],
     "paths": { "@/*": ["../src/*"] },
