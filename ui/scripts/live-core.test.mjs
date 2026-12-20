@@ -5409,3 +5409,82 @@ test("populated Client Devices exercises inventory, Activity, related links, wri
   const unexpectedErrors = errors.filter((e) => !/status of 401 \(/.test(e));
   assert.deepEqual(unexpectedErrors, [], `Unexpected console/page errors: ${JSON.stringify(unexpectedErrors)}`);
 });
+
+test("LAN CA rotation keeps the verified replacement available until acknowledged", async (t) => {
+  const { core, browser } = await startTestEnvironment(t, "live-core-root-");
+  const page = await browser.newPage({ ignoreHTTPSErrors: true });
+  page.setDefaultTimeout(10_000);
+  await page.goto(core.adminUrl);
+  await completeFirstRunLogin(page, core, "root-test-only");
+  const readSettings = () => apiJson(page, "GET", core.adminUrl + "/api/ui/v1/settings");
+  const before = await readSettings();
+  await page.goto(core.adminUrl + "/ca");
+  await page.getByText(before.lanca.fingerprint, { exact: true }).waitFor();
+  await page.getByLabel("Permitted zones").fill("branch.test, home.arpa");
+  await page.getByRole("button", { name: "Review zone rotation" }).click();
+  await page.getByRole("button", { name: "Replace root" }).click();
+  const reminder = page.getByText("Download the replacement root", { exact: true });
+  await reminder.waitFor();
+  const after = await readSettings();
+  assert.notEqual(after.lanca.fingerprint, before.lanca.fingerprint);
+  await page.getByText(after.lanca.fingerprint, { exact: true }).waitFor();
+  const download = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Download PEM" }).click();
+  const file = await download;
+  const certificate = new crypto.X509Certificate(await readFile(await file.path()));
+  const fingerprint = "SHA256:" + crypto.createHash("sha256").update(certificate.raw).digest("hex");
+  assert.equal(fingerprint, after.lanca.fingerprint);
+  assert.ok(await reminder.isVisible());
+  await page.getByRole("button", { name: "Account menu" }).click();
+  await page.getByRole("menuitem", { name: /Log out/i }).click();
+  await page.getByRole("button", { name: "Stay on LAN CA" }).click();
+  await page.getByRole("button", { name: "I have the root file" }).click();
+  await reminder.waitFor({ state: "hidden" });
+  await page.reload();
+  await page.getByText(fingerprint, { exact: true }).waitFor();
+  assert.equal(await page.getByLabel("Permitted zones").inputValue(), "branch.test, home.arpa");
+});
+
+test("inactive assignments block profile deletion until removed after controller replacement", async (t) => {
+  const { core, browser } = await startTestEnvironment(t, "live-core-bindings-", { env: { PICKET_CLOCK_SYNCED: "1" } });
+  const page = await browser.newPage({ ignoreHTTPSErrors: true });
+  page.setDefaultTimeout(10_000);
+  await page.goto(core.adminUrl);
+  await completeFirstRunLogin(page, core, "cleanup-test-only");
+  const api = (method, route, body) => apiJson(page, method, core.adminUrl + "/api/ui/v1" + route, body);
+  await api("POST", "/profiles", { id: "extra", name: "Extra profile" });
+  const edge = await createSyntheticTestEdge(t, page, core, "Cleanup Gateway");
+  await api("PUT", "/secrets/controller-test", { value: "synthetic-test-key" });
+  const controller = (url) => api("PUT", "/unifi/controllers/" + edge.id, { url, api_key_secret: "controller-test" });
+  const { generation } = await controller("https://192.0.2.1");
+  await edge.postInventory(buildClientsE2eInventory({
+    readId: "cleanup-1", generation, observedAt: edge.isoMicros(Date.now() - 1000), laptopName: "Laptop", laptopGroups: [],
+  }));
+  for (const profile of ["default", "extra"]) {
+    const change = { upsert: [{ edge: edge.id, generation, object: "net-lan", profile, additional: profile === "extra" }] };
+    const preview = await api("POST", "/unifi/preview", change);
+    await api("POST", "/unifi/bindings?token=" + encodeURIComponent(preview.edges[0].token), change);
+  }
+  const replacement = await controller("https://192.0.2.2");
+  assert.notEqual(replacement.generation, generation);
+  assert.deepEqual(await api("GET", "/unifi/networks"), []);
+  const profileUrl = core.adminUrl + "/profiles/extra/settings";
+  await page.goto(profileUrl);
+  const remove = page.getByRole("button", { name: "Delete profile", exact: true });
+  await remove.click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByText("Assigned to networks", { exact: true }).waitFor();
+  assert.ok(await dialog.getByRole("button", { name: "Delete profile" }).isDisabled());
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await page.goto(core.adminUrl + "/networks/" + encodeURIComponent(edge.id + ":net-lan") + "/settings");
+  await page.getByRole("button", { name: "Preview removal" }).click();
+  await page.getByRole("button", { name: "Remove assignments" }).click();
+  await page.getByText("Inactive network assignments removed").waitFor();
+  assert.deepEqual(await api("GET", "/unifi/bindings"), []);
+  await page.goto(profileUrl);
+  await remove.click();
+  const deleted = page.waitForResponse((r) => r.request().method() === "DELETE" && pathnameOf(r.url()) === "/api/ui/v1/profiles/extra");
+  await dialog.getByRole("button", { name: "Delete profile" }).click();
+  assert.ok((await deleted).ok());
+  assert.equal((await api("GET", "/profiles")).items.some((profile) => profile.id === "extra"), false);
+});
