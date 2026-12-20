@@ -65,6 +65,7 @@ pub mod sysinfo;
 pub mod systemd;
 #[cfg(feature = "testkit")]
 pub mod testkit;
+pub mod timesync;
 pub mod tls;
 pub mod unifi;
 pub mod update;

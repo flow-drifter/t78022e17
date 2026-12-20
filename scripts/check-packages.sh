@@ -1458,7 +1458,7 @@ edge_tarball() {
 }
 
 # The units install writes.
-EDGE_UNITS="picket-edge-accounts.service picket-edge-helper.service picket-edge.service picket-edge-update.service picket-edge-update.path"
+EDGE_UNITS="picket-edge-accounts.service picket-edge-helper.service picket-edge.service picket-edge-update.service picket-edge-update.path picket-edge-timesync.path picket-edge-timesync.service"
 
 edge_preflight() {
 	for id in 880 881; do
@@ -1533,6 +1533,8 @@ edge_install() {
 	# shellcheck disable=SC2086 # the unit list
 	check "units pass systemd-analyze verify" sh -c "cd /etc/systemd/system && $SUDO systemd-analyze verify --man=no $EDGE_UNITS > '$work/verify' 2>&1; s=\$?; cat '$work/verify' >&2; [ \$s -eq 0 ] && [ ! -s '$work/verify' ]"
 	check "helper, edge and update path active" wait_active 60 picket-edge-helper.service picket-edge.service picket-edge-update.path
+	check "clock sync request path active" wait_active 10 picket-edge-timesync.path
+	check "a clock sync request runs one restart check, and one made within 15 s is dropped" timesync_request
 	edge_pid=$(systemctl show -P MainPID picket-edge.service)
 	stamp_before=$(edge_stamp)
 	check "a second install succeeds" as_root "$rel/picket-edge-update" install
@@ -1542,6 +1544,33 @@ edge_install() {
 		edge_install_dns
 	fi
 }
+
+# The request picket-edge makes (as picket) when a default route comes up with the clock
+# unsynchronised starts the root oneshot, which removes it, restarts systemd-timesyncd only if its
+# flag is absent, and stays active for 15 s. A second request in that time is dropped.
+timesync_request() (
+	unit=picket-edge-timesync.service
+	request=/run/picket/timesync-restart
+	state() { systemctl is-active "$unit" || true; }
+	# The edge may have asked at its start (an unsynchronised runner): let that run end.
+	i=0
+	while [ "$(state)" = activating ] && [ "$i" -lt 30 ]; do i=$((i + 1)); sleep 1; done
+	[ "$(state)" != activating ] || return 1
+	since=$(date '+%Y-%m-%d %H:%M:%S')
+	sleep 1
+	as_root runuser -u picket -- touch "$request" || return 1
+	i=0
+	while { [ "$(state)" != activating ] || [ -e "$request" ]; } && [ "$i" -lt 10 ]; do i=$((i + 1)); sleep 1; done
+	[ "$(state)" = activating ] && [ ! -e "$request" ] || { say "the request didn't start $unit"; return 1; }
+	as_root runuser -u picket -- touch "$request" || return 1
+	i=0
+	while [ "$(state)" = activating ] && [ "$i" -lt 30 ]; do i=$((i + 1)); sleep 1; done
+	[ "$(state)" != activating ] || return 1
+	[ ! -e "$request" ] || { say "the request made within 15 s wasn't dropped"; return 1; }
+	runs=$(as_root journalctl --no-pager -u "$unit" --since "$since" -o cat |
+		grep -c -e 'restarting systemd-timesyncd' -e 'leaving systemd-timesyncd alone' || true)
+	[ "$runs" = 1 ] || { say "$unit checked the clock $runs times, not once"; return 1; }
+)
 
 # Check both the initial installation and a streamed update, including the directory.
 installed_release() (

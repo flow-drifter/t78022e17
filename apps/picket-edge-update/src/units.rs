@@ -12,10 +12,13 @@ pub const ACCOUNTS: &str = "picket-edge-accounts.service";
 pub const EDGE: &str = "picket-edge.service";
 pub const HELPER: &str = "picket-edge-helper.service";
 pub const UPDATE_PATH: &str = "picket-edge-update.path";
+/// picket-edge's requests for a systemd-timesyncd restart start the root oneshot.
+pub const TIMESYNC_PATH: &str = "picket-edge-timesync.path";
+pub const TIMESYNC_SERVICE: &str = "picket-edge-timesync.service";
 /// The updater's own service: nothing here ever starts, stops or restarts it.
 pub const UPDATE_SERVICE: &str = "picket-edge-update.service";
 
-const TEMPLATES: [(&str, &str); 5] = [
+const TEMPLATES: [(&str, &str); 7] = [
     (
         ACCOUNTS,
         include_str!("../../../packaging/edge/picket-edge-accounts.service"),
@@ -24,6 +27,14 @@ const TEMPLATES: [(&str, &str); 5] = [
     (
         HELPER,
         include_str!("../../../packaging/edge/picket-edge-helper.service"),
+    ),
+    (
+        TIMESYNC_PATH,
+        include_str!("../../../packaging/edge/picket-edge-timesync.path"),
+    ),
+    (
+        TIMESYNC_SERVICE,
+        include_str!("../../../packaging/edge/picket-edge-timesync.service"),
     ),
     (
         UPDATE_PATH,
@@ -290,12 +301,22 @@ mod tests {
         let units = render(&settings(Some("/volume1/.picket")));
         assert_eq!(
             units.keys().map(String::as_str).collect::<Vec<_>>(),
-            [ACCOUNTS, HELPER, UPDATE_PATH, UPDATE_SERVICE, EDGE]
+            [
+                ACCOUNTS,
+                HELPER,
+                TIMESYNC_PATH,
+                TIMESYNC_SERVICE,
+                UPDATE_PATH,
+                UPDATE_SERVICE,
+                EDGE
+            ]
         );
         for (name, text) in &units {
             assert!(!text.contains("{{"), "{name}: {text}");
+            // The clock sync units touch only /run.
             assert!(
-                text.contains("RequiresMountsFor=/data/picket /data/picket/var"),
+                [TIMESYNC_PATH, TIMESYNC_SERVICE].contains(&name.as_str())
+                    || text.contains("RequiresMountsFor=/data/picket /data/picket/var"),
                 "{name}"
             );
             assert!(is_release_unit_name(name));
@@ -410,6 +431,53 @@ mod tests {
                 .lines()
                 .any(|l| l == "ExecStart=/usr/bin/systemd-sysusers /data/picket/etc/sysusers.conf")
         );
+        assert_eq!(
+            section_entries(units[TIMESYNC_PATH].as_bytes(), "Path"),
+            [
+                (
+                    "PathExists".to_string(),
+                    "/run/picket/timesync-restart".to_string()
+                ),
+                ("Unit".to_string(), TIMESYNC_SERVICE.to_string()),
+            ]
+        );
+        assert!(has_install_section(units[TIMESYNC_PATH].as_bytes()));
+        // Root, but no Picket code runs as root: one fixed restart, only while timesyncd's flag
+        // is absent, at most once per 15 s; the capabilities limited to removing the request.
+        let timesync = section_entries(units[TIMESYNC_SERVICE].as_bytes(), "Service");
+        let values = |k: &str| {
+            timesync
+                .iter()
+                .filter(|(key, _)| key == k)
+                .map(|(_, v)| v.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert!(values("User").is_empty() && !has_install_section(units[TIMESYNC_SERVICE].as_bytes()));
+        assert!(!units[TIMESYNC_SERVICE].contains("/data/picket"));
+        assert_eq!(values("Type"), ["oneshot"]);
+        let starts = values("ExecStart");
+        assert_eq!(starts.len(), 3, "{starts:?}");
+        assert_eq!(starts[0], "/bin/rm -f /run/picket/timesync-restart");
+        assert!(starts[1].starts_with("-/bin/sh -c 'if [ -e /run/systemd/timesync/synchronized ]; then"));
+        assert!(
+            starts[1].ends_with("exec /bin/systemctl --no-block try-restart systemd-timesyncd.service; fi'")
+        );
+        assert_eq!(starts[1].matches("systemctl").count(), 1);
+        assert_eq!(starts[2], "/bin/sleep 15");
+        assert_eq!(
+            values("ExecStopPost"),
+            ["/bin/rm -f /run/picket/timesync-restart"]
+        );
+        assert_eq!(values("CapabilityBoundingSet"), ["CAP_DAC_OVERRIDE"]);
+        assert!(values("AmbientCapabilities").is_empty());
+        for (k, v) in [
+            ("NoNewPrivileges", "yes"),
+            ("PrivateNetwork", "yes"),
+            ("RestrictAddressFamilies", "AF_UNIX"),
+            ("ProtectSystem", "full"),
+        ] {
+            assert_eq!(values(k), [v], "{k}");
+        }
         assert!(!has_install_section(units[ACCOUNTS].as_bytes()));
         assert!(!has_install_section(units[UPDATE_SERVICE].as_bytes()));
         assert!(has_install_section(units[UPDATE_PATH].as_bytes()));
@@ -483,7 +551,7 @@ mod tests {
     #[test]
     fn units_output_checks() {
         let good = serde_json::to_vec(&units_output(&settings(None))).unwrap();
-        assert_eq!(parse_units_output(&good).unwrap().len(), 5);
+        assert_eq!(parse_units_output(&good).unwrap().len(), 7);
         let cases: [(&str, &str); 7] = [
             (r#"{"format": 2, "units": {}}"#, "unknown units format"),
             (

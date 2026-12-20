@@ -699,6 +699,13 @@ fn spawn_background_tasks(
     sup.spawn("storage", Kind::Background, move || Arc::clone(&s).run());
     let c = Arc::clone(&edge.clock);
     sup.spawn("clock", Kind::Background, move || Arc::clone(&c).run());
+    if !edge.clock.pinned() {
+        let c = Arc::clone(&edge.clock);
+        let rd = edge.runtime_dir.clone();
+        sup.spawn("timesync", Kind::Background, move || {
+            crate::timesync::run(Arc::clone(&c), rd.clone())
+        });
+    }
     let ifs = Arc::clone(&edge.dns.interfaces);
     sup.spawn("dns-interfaces", Kind::Background, move || Arc::clone(&ifs).run());
     if watch_neighbours {
