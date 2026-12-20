@@ -4636,6 +4636,15 @@ async fn apply_preserves_existing_feed_template_and_skips_probe_when_source_unav
         .cloned()
         .expect("custom file entry preserved");
     assert_eq!(custom_entry["feed"], template);
+    // The apply answers once its change is committed. The feeds load the new feed's definition
+    // in their own task when they act on that configuration generation
+    // (docs/decisions/0004-controlled-time-and-completion-signals.md).
+    let generation = *c.state.config.subscribe().borrow();
+    common::wait::Signals::of(&c.state)
+        .until("the feeds to load the applied configuration", || async {
+            c.state.feeds.config_seen().get() >= generation
+        })
+        .await;
     assert!(c.state.feeds.def("tpl-lists-new").is_some());
     let bundle_feeds = get_json(&c, "/bundles/block-common").await["feeds"]
         .as_array()
