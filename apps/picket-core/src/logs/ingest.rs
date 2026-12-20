@@ -1680,16 +1680,40 @@ fn store_one(
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
-            // Delivery is at-least-once: a record older than the one applied changes nothing.
-            if let Some((Some(u), _)) = &existing
-                && u.as_str() > ts.as_str()
-            {
+            // Once an allow has ended, no duplicate end or late create/change mutates or revives it.
+            if matches!(existing, Some((_, Some(_)))) {
                 return Ok(Stored::Old);
             }
             let kind = enum_str(&a.kind);
             let expires = a.expires_at.map(|t| crate::util::ts(&t));
+            let now = ctx.clock.now_ts();
             match a.action {
                 AllowAction::Created | AllowAction::Changed => {
+                    // Delivery is at-least-once: a record older than the one applied changes nothing.
+                    if let Some((Some(u), _)) = &existing
+                        && u.as_str() > ts.as_str()
+                    {
+                        return Ok(Stored::Old);
+                    }
+                    // If `temp_allows` no longer holds the row because an earlier end or
+                    // acknowledged revoke aged out of retention (or was pruned), never insert a
+                    // fresh active row; still record activation on a pre-delivery cancelled grant.
+                    if existing.is_none()
+                        && let Some(terminal) = crate::edges::grants::terminal_state(tx, edge, &a.allow_id)?
+                    {
+                        if terminal.ended {
+                            return Ok(Stored::Old);
+                        }
+                        if terminal.revoked {
+                            if crate::edges::grants::logged_activation(tx, edge, &a.allow_id, &now)?
+                                .state_changed
+                            {
+                                fx.allows += 1;
+                                return Ok(Stored::New);
+                            }
+                            return Ok(Stored::Old);
+                        }
+                    }
                     if existing.is_none() {
                         // Active capacity per edge matches the edge's active-allow cap; ended
                         // historical rows are bounded separately below so revoking and replacing an
@@ -1708,14 +1732,21 @@ fn store_one(
                             updated_at = excluded.updated_at",
                         params![edge, a.allow_id, a.source_addr, a.device, kind, a.target, ts, expires, a.profile],
                     )?;
-                    // A grant core asked for (A-26): made, so its edge's object stops listing it.
-                    if a.action == AllowAction::Created
-                        && crate::edges::grants::logged(tx, edge, &a.allow_id, &ctx.clock.now_ts())?
+                    // Any activation record (`created` or `changed`) proves the edge made the
+                    // grant, so a `requested` grant leaves the manifest and a pre-delivery cancel
+                    // reconciles to `made` while keeping its pending revocation intact.
+                    if crate::edges::grants::logged_activation(tx, edge, &a.allow_id, &now)?.manifest_changed
                     {
                         fx.revoke_list_changed = true;
                     }
                 }
                 AllowAction::Revoked | AllowAction::Expired => {
+                    if existing.is_none()
+                        && crate::edges::grants::terminal_state(tx, edge, &a.allow_id)?
+                            .is_some_and(|t| t.ended)
+                    {
+                        return Ok(Stored::Old);
+                    }
                     let was_active = matches!(existing, Some((_, None)));
                     let newly_ended = existing.is_none() || was_active;
                     tx.execute(
@@ -1738,8 +1769,12 @@ fn store_one(
                     if newly_ended {
                         prune_ended_allows_in(tx, edge)?;
                     }
+                    let end_action = enum_str(&a.action);
+                    if crate::edges::grants::logged_end(tx, edge, &a.allow_id, &end_action, &ts, &now)? {
+                        fx.revoke_list_changed = true;
+                    }
                     // The edge's log shows the allow ended: it leaves the revoke list.
-                    if crate::edges::requests::refresh_revoke_list(tx, edge, &ctx.clock.now_ts())? {
+                    if crate::edges::requests::refresh_revoke_list(tx, edge, &now)? {
                         fx.revoke_list_changed = true;
                     }
                 }

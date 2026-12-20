@@ -14,12 +14,16 @@
 //!   (409 `too_many_grants`).
 //! - **Listed** in the edge's `granted_allows` while `requested`, unexpired and not revoked. It
 //!   leaves the list once the edge reports it (`applied.grants`: made, or the code it refused it
-//!   with; or the allow record under the grant's id), expires, or is revoked (the revoke list
+//!   with; or an allow record under the grant's id), expires, or is revoked (the revoke list
 //!   then carries its id, in case the edge made it meanwhile). A revoke is stored on the grant
-//!   ([`revoked`], `state` and `revoked_at`): the revoke's `temp_allows` row goes with
-//!   temporary-allow retention, and the grant must not come back when it does. Its id is the
-//!   allow's id, so the edge never makes it twice and `GET temp-allows` lists the allow once the
-//!   edge logs it.
+//!   ([`revoked`], `state` and `revoked_at`), and a gateway-reported end is stored in `ended_at`
+//!   and `end_action`: the `temp_allows` row goes with temporary-allow retention or ended-row
+//!   pruning, and the grant must not come back or appear active when it does. If the edge reports
+//!   that it activated a grant that was cancelled before delivery (`applied.grants: made` or an
+//!   allow record), the grant transitions from `revoked` to `made` while keeping `revoked_at`, so
+//!   `GET allow-grants` reports `allow_state: revoke_pending` (then `revoked`) matching
+//!   `GET temp-allows`. Its id is the allow's id, so the edge never makes it twice and
+//!   `GET temp-allows` lists the allow once the edge logs it.
 //! - **Read** with `GET allow-grants` (`requested`, `made`, `refused`, `expired`, `revoked`).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -176,10 +180,10 @@ pub struct GrantQuery {
 const COLUMNS: &str =
     "g.edge_id, g.grant_id, g.record_id, g.client, g.device, g.target, g.subdomains, g.block_id,
     g.profile, g.requested_at, g.expires_at, g.state, g.refusal, g.reported_at, a.id,
-    g.revoked_at, t.expires_at, t.ended_at, t.revoke_requested_at, t.revoke_acked_at";
+    g.revoked_at, g.ended_at, g.end_action, t.expires_at, t.ended_at, t.revoke_requested_at, t.revoke_acked_at";
 
-/// SQL: the grant is listed in its edge's config object at `?now` (module docs). A revoked one
-/// is `revoked` ([`revoked`]).
+/// SQL: the grant is listed in its edge's config object at `?now` (module docs). A revoked or
+/// ended grant leaves `requested` immediately (`revoked()`, `logged_end()`).
 const LISTED_SQL: &str = "g.state = 'requested' AND g.expires_at > ?now";
 
 /// Effective expiry of a `made` grant: the gateway's latest reported `temp_allows.expires_at`,
@@ -201,16 +205,23 @@ fn row(r: &rusqlite::Row<'_>, now: &str) -> rusqlite::Result<AllowGrant> {
         _ => GrantState::Requested,
     };
     let grant_revoked_at: Option<String> = r.get(15)?;
-    let temp_expires_at: Option<String> = r.get(16)?;
-    let ended_at: Option<String> = r.get(17)?;
-    let revoke_requested_at: Option<String> = r.get(18)?;
-    let revoke_acked_at: Option<String> = r.get(19)?;
+    let grant_ended_at: Option<String> = r.get(16)?;
+    let grant_end_action: Option<String> = r.get(17)?;
+    let temp_expires_at: Option<String> = r.get(18)?;
+    let temp_ended_at: Option<String> = r.get(19)?;
+    let revoke_requested_at: Option<String> = r.get(20)?;
+    let revoke_acked_at: Option<String> = r.get(21)?;
+    let ended_at = temp_ended_at.or(grant_ended_at);
     let (allow_state, allow_expires_at) = if state == GrantState::Made {
         let effective_expires = effective_expires(&expires_at, temp_expires_at.as_deref());
         let derived = if let Some(ended) = ended_at.as_deref() {
             if revoke_requested_at.is_some() || grant_revoked_at.is_some() {
                 GrantAllowState::Revoked
-            } else if ended >= effective_expires {
+            } else if match grant_end_action.as_deref() {
+                Some("expired") => true,
+                Some(_) => false,
+                None => ended >= effective_expires,
+            } {
                 GrantAllowState::Expired
             } else {
                 GrantAllowState::Ended
@@ -361,6 +372,7 @@ pub async fn create(state: &AppState, edge: &str, body: GrantBody) -> CoreResult
                          LEFT JOIN temp_allows t ON t.edge_id = g.edge_id AND t.allow_id = g.grant_id
                          WHERE g.edge_id = ?1 AND g.record_id = ?2
                            AND g.revoked_at IS NULL
+                           AND g.ended_at IS NULL
                            AND t.revoke_requested_at IS NULL
                            AND t.ended_at IS NULL
                            AND (
@@ -551,8 +563,9 @@ struct AckGrantMeta {
 }
 
 /// What an edge reported of its grants (`applied.grants`): each still `requested` becomes
-/// `made` or `refused`. Refusals raise a `temporary_allow_refused` alert linked via `alert_id`.
-/// True when any changed (the config object no longer lists it).
+/// `made` or `refused`, and a `revoked` grant reported `made` (cancelled before delivery while
+/// the gateway activated it in flight) becomes `made` while preserving `revoked_at`. Refusals
+/// raise a `temporary_allow_refused` alert linked via `alert_id`. True when any grant changed.
 pub fn ack(
     tx: &Transaction<'_>,
     alerts: &Alerts,
@@ -566,8 +579,8 @@ pub fn ack(
     for (id, what) in reported.iter().take(MAX_GRANTED_ALLOWS) {
         let n = if what == GRANT_MADE {
             tx.execute(
-                "UPDATE edge_grants SET state = 'made', reported_at = ?3
-                 WHERE edge_id = ?1 AND grant_id = ?2 AND state = 'requested'",
+                "UPDATE edge_grants SET state = 'made', reported_at = coalesce(reported_at, ?3)
+                 WHERE edge_id = ?1 AND grant_id = ?2 AND state IN ('requested', 'revoked')",
                 params![edge, id, now],
             )?
         } else {
@@ -1176,14 +1189,107 @@ pub fn revoked(tx: &Transaction<'_>, edge: &str, allow_id: &str, now: &str) -> r
     )? > 0)
 }
 
-/// The edge logged allow `allow_id`: a grant of that id still `requested` is `made`. True when
-/// one was.
-pub fn logged(tx: &Transaction<'_>, edge: &str, allow_id: &str, now: &str) -> rusqlite::Result<bool> {
-    Ok(tx.execute(
-        "UPDATE edge_grants SET state = 'made', reported_at = ?3
-         WHERE edge_id = ?1 AND grant_id = ?2 AND state = 'requested'",
+/// Durable terminal markers stored on `edge_grants` so `temp_allows` retention or pruning
+/// never allows a late record to revive an ended or already-revoked grant.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GrantTerminal {
+    pub revoked: bool,
+    pub ended: bool,
+}
+
+/// Returns durable terminal markers for `(edge, allow_id)` when a matching grant exists.
+pub(crate) fn terminal_state(
+    tx: &Transaction<'_>,
+    edge: &str,
+    allow_id: &str,
+) -> rusqlite::Result<Option<GrantTerminal>> {
+    tx.query_row(
+        "SELECT revoked_at IS NOT NULL, ended_at IS NOT NULL
+         FROM edge_grants WHERE edge_id = ?1 AND grant_id = ?2",
+        params![edge, allow_id],
+        |r| {
+            Ok(GrantTerminal {
+                revoked: r.get(0)?,
+                ended: r.get(1)?,
+            })
+        },
+    )
+    .optional()
+}
+
+/// Result of reconciling a grant row with an allow record from the gateway.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LoggedOutcome {
+    /// True when the grant left `requested` so `manifest.requests.granted_allows` must update.
+    pub manifest_changed: bool,
+    /// True when the grant's stored state transitioned to `made`.
+    pub state_changed: bool,
+}
+
+/// The edge logged allow `allow_id` (`created` or `changed`): a grant of that id still
+/// `requested` or `revoked` (cancelled before delivery while the gateway activated it in flight)
+/// becomes `made`, preserving `revoked_at` and any earlier `reported_at`.
+pub(crate) fn logged_activation(
+    tx: &Transaction<'_>,
+    edge: &str,
+    allow_id: &str,
+    now: &str,
+) -> rusqlite::Result<LoggedOutcome> {
+    let was_requested: bool = tx
+        .query_row(
+            "SELECT state = 'requested' FROM edge_grants WHERE edge_id = ?1 AND grant_id = ?2",
+            params![edge, allow_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(false);
+    let updated = tx.execute(
+        "UPDATE edge_grants SET state = 'made', reported_at = coalesce(reported_at, ?3)
+         WHERE edge_id = ?1 AND grant_id = ?2 AND state IN ('requested', 'revoked')",
         params![edge, allow_id, now],
-    )? > 0)
+    )?;
+    Ok(LoggedOutcome {
+        manifest_changed: was_requested && updated > 0,
+        state_changed: updated > 0,
+    })
+}
+
+/// The edge logged a terminal end (`revoked` or `expired`) for `allow_id`: records `ended_at` and
+/// `end_action` on any non-refused grant of that id and transitions `requested` or `revoked` to
+/// `made` so the manifest stops listing it and `GET allow-grants` reflects the terminal state even
+/// after `temp_allows` retention or pruning. True when the grant left `requested` so
+/// `manifest.requests.granted_allows` must update.
+pub(crate) fn logged_end(
+    tx: &Transaction<'_>,
+    edge: &str,
+    allow_id: &str,
+    end_action: &str,
+    ended_at: &str,
+    now: &str,
+) -> rusqlite::Result<bool> {
+    let prev: Option<String> = tx
+        .query_row(
+            "SELECT state FROM edge_grants WHERE edge_id = ?1 AND grant_id = ?2",
+            params![edge, allow_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(prev) = prev else {
+        return Ok(false);
+    };
+    if prev == "refused" {
+        return Ok(false);
+    }
+    let updated = tx.execute(
+        "UPDATE edge_grants
+         SET state = 'made',
+             reported_at = coalesce(reported_at, ?3),
+             ended_at = coalesce(ended_at, ?4),
+             end_action = coalesce(end_action, ?5)
+         WHERE edge_id = ?1 AND grant_id = ?2 AND state IN ('requested', 'revoked', 'made')",
+        params![edge, allow_id, now, ended_at, end_action],
+    )?;
+    Ok(prev == "requested" && updated > 0)
 }
 
 /// `GET allow-grants`: newest first.
@@ -1216,7 +1322,7 @@ pub fn list(
             more = true;
             break;
         }
-        out.push((r.get(20)?, g));
+        out.push((r.get(22)?, g));
     }
     let next = more.then(|| out.last().map(|(k, _)| k.clone())).flatten();
     Ok((out.into_iter().map(|(_, g)| g).collect(), next))

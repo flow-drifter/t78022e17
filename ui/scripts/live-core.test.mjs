@@ -3759,7 +3759,123 @@ async function verifyQueriesTrialAndLateEvents(page, { core, edgeUrl, events, ce
   }
 }
 
-async function verifyQueriesRuleActions(page, adminUrl, firstBlockRecId) {
+async function verifyQueriesOutOfOrderGrants(
+  page,
+  { adminUrl, edgeUrl, cert, key, boot, firstBlockRecId, pendingGrantId },
+) {
+  const inspector = page.locator(".inspector");
+  const grantsUrl = `${adminUrl}/api/ui/v1/allow-grants?edge=e-queries-e2e&record=${encodeURIComponent(firstBlockRecId)}`;
+  const activeUrl = `${adminUrl}/api/ui/v1/temp-allows?state=active&edge=e-queries-e2e`;
+
+  // 1. Early `expired` record without prior `created` reconciles the pending grant out of
+  //    `requested` and re-enables creating a clean replacement grant.
+  const expMs = Date.now();
+  await postEdgeLogsBatch(edgeUrl, cert, key, [
+    {
+      t: "allow",
+      ts: formatMicrosIso(expMs),
+      boot,
+      seq: 951,
+      action: "expired",
+      allow_id: pendingGrantId,
+      source_addr: "192.0.2.15",
+      device: "aa:bb:cc:dd:ee:11",
+      kind: "dns",
+      target: "page-001.blocked.example",
+      profile: "e2e-q-prof",
+      expires_at: formatMicrosIso(expMs),
+      via: "expiry",
+    },
+  ]);
+  await inspector.getByText("Gateway acknowledged the allow; it has since expired.").waitFor();
+  const afterExp = await apiJson(page, "GET", grantsUrl);
+  const expGrant = afterExp.items.find((g) => g.id === pendingGrantId);
+  assert.equal(expGrant?.state, "made");
+  assert.equal(expGrant?.allow_state, "expired");
+
+  // 2. Clean replacement grant, cancelled before delivery, then raced with a late `created`
+  //    record: Query Inspector and `/temp-allows` agree on `revoke_pending`, then settle on end.
+  await inspector.getByRole("button", { name: "Allow temporarily" }).click();
+  const allowDialog = page.getByRole("dialog");
+  await allowDialog.getByRole("button", { name: "Allow temporarily" }).click();
+  await allowDialog.waitFor({ state: "hidden" });
+  await inspector.getByText("Pending", { exact: true }).waitFor();
+
+  const afterRep = await apiJson(page, "GET", grantsUrl);
+  const pendingGrants = afterRep.items.filter((g) => g.state === "requested");
+  assert.equal(pendingGrants.length, 1);
+  const replacementId = pendingGrants[0].id;
+  assert.notEqual(replacementId, pendingGrantId);
+
+  await inspector.getByRole("button", { name: "Revoke", exact: true }).click();
+  const revokeDialog = page.getByRole("dialog");
+  await revokeDialog.getByRole("button", { name: "Cancel request", exact: true }).click();
+  await revokeDialog.waitFor({ state: "hidden" });
+  await inspector.getByText("Revoked before the gateway activated the allow.").waitFor();
+
+  const createdMs = Math.max(Date.now(), expMs + 1000);
+  const laterIso = formatMicrosIso(createdMs + 600_000);
+  await postEdgeLogsBatch(edgeUrl, cert, key, [
+    {
+      t: "allow",
+      ts: formatMicrosIso(createdMs),
+      boot,
+      seq: 952,
+      action: "created",
+      allow_id: replacementId,
+      source_addr: "192.0.2.15",
+      device: "aa:bb:cc:dd:ee:11",
+      kind: "dns",
+      target: "page-001.blocked.example",
+      profile: "e2e-q-prof",
+      expires_at: laterIso,
+      via: "core",
+    },
+  ]);
+  await inspector.getByText("Acknowledged · Revoke pending").waitFor();
+  await inspector
+    .getByText("Gateway acknowledged the allow; revocation was requested and awaits gateway confirmation.")
+    .waitFor();
+  const activeDuringRace = await apiJson(page, "GET", activeUrl);
+  const raceAllow = activeDuringRace.items.find((a) => a.allow_id === replacementId);
+  assert.equal(raceAllow?.state, "active");
+  assert.equal(raceAllow?.revoke_pending, true);
+  const grantsDuringRace = await apiJson(page, "GET", grantsUrl);
+  const raceGrant = grantsDuringRace.items.find((g) => g.id === replacementId);
+  assert.equal(raceGrant?.state, "made");
+  assert.equal(raceGrant?.allow_state, "revoke_pending");
+
+  const revokedMs = createdMs + 1000;
+  await postEdgeLogsBatch(edgeUrl, cert, key, [
+    {
+      t: "allow",
+      ts: formatMicrosIso(revokedMs),
+      boot,
+      seq: 953,
+      action: "revoked",
+      allow_id: replacementId,
+      source_addr: "192.0.2.15",
+      device: "aa:bb:cc:dd:ee:11",
+      kind: "dns",
+      target: "page-001.blocked.example",
+      profile: "e2e-q-prof",
+      expires_at: laterIso,
+      via: "core",
+    },
+  ]);
+  await inspector.getByText("Gateway acknowledged the allow and later confirmed its revocation.").waitFor();
+  const activeAfterRev = await apiJson(page, "GET", activeUrl);
+  assert.equal(
+    activeAfterRev.items.some((a) => a.allow_id === replacementId),
+    false,
+  );
+  const grantsAfterRev = await apiJson(page, "GET", grantsUrl);
+  const settledGrant = grantsAfterRev.items.find((g) => g.id === replacementId);
+  assert.equal(settledGrant?.state, "made");
+  assert.equal(settledGrant?.allow_state, "revoked");
+}
+
+async function verifyQueriesRuleActions(page, { adminUrl, edgeUrl, cert, key, boot, firstBlockRecId }) {
   await page.getByRole("tab", { name: "Overview" }).click();
   await page.locator(".inspector").getByRole("button", { name: "Block", exact: true }).click();
   await page.getByRole("dialog").getByRole("button", { name: "Add block rule" }).click();
@@ -3782,7 +3898,17 @@ async function verifyQueriesRuleActions(page, adminUrl, firstBlockRecId) {
     "GET",
     `${adminUrl}/api/ui/v1/allow-grants?edge=e-queries-e2e&record=${encodeURIComponent(firstBlockRecId)}`,
   );
-  assert.ok(grants.items.some((g) => g.record === firstBlockRecId && g.state === "requested"));
+  const pendingGrant = grants.items.find((g) => g.record === firstBlockRecId && g.state === "requested");
+  assert.ok(pendingGrant, "expected newly requested grant");
+  await verifyQueriesOutOfOrderGrants(page, {
+    adminUrl,
+    edgeUrl,
+    cert,
+    key,
+    boot,
+    firstBlockRecId,
+    pendingGrantId: pendingGrant.id,
+  });
 
   await page.locator(".inspector").getByRole("button", { name: "Allow permanently", exact: true }).click();
   await page.getByRole("dialog").getByRole("button", { name: "Add allow rule" }).click();
@@ -3862,7 +3988,14 @@ test("populated live Queries verifies filters, totals, export, paging, zoom, dee
     fromIso,
     toIso,
   });
-  await verifyQueriesRuleActions(page, core.adminUrl, batch.firstBlockRecId);
+  await verifyQueriesRuleActions(page, {
+    adminUrl: core.adminUrl,
+    edgeUrl,
+    cert,
+    key,
+    boot,
+    firstBlockRecId: batch.firstBlockRecId,
+  });
 
   assert.deepEqual(status401, ["GET /api/ui/v1/session"]);
   assert.deepEqual(badStatuses, []);

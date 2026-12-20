@@ -868,3 +868,886 @@ async fn events_notify_offline_grant_expiry_extended_expiry_policy_refusal_and_a
         "edge view must clear alert_id after alert deletion"
     );
 }
+
+/// Issue #1422 (case 1): when a gateway reports `expired`, `revoked`, or `changed` for a
+/// `requested` grant without a prior `created` record or `applied.grants` heartbeat, Core
+/// reconciles the grant out of `requested`, removes it from `manifest.requests.granted_allows`,
+/// allows a clean single replacement grant after an end, stays idempotent across duplicate/delayed
+/// reports and heartbeats, and preserves policy refusals for still-pending grants.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unlogged_grant_end_or_change_reconciles_manifest_state_and_replacement() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = common::logs::Setup::new_at(None, &time).await;
+    s.c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    let c = &s.c;
+    let edge = s.edge.id.clone();
+
+    let set_p1 = |self_service: bool| async move {
+        common::bundles::put_entity(
+            c,
+            "profiles",
+            "p1",
+            json!({
+                "id": "p1", "name": "Home", "block": ["b1"],
+                "ttl": {"min": 30, "max": 120},
+                "temporary_allows": {"self_service": self_service, "ips": true, "max_duration": "3d"}
+            }),
+        )
+        .await;
+    };
+    set_p1(true).await;
+    common::unifi::assign(c, &s.edge, "p1", &[]).await;
+
+    let at = time.now() - jiff::SignedDuration::from_secs(1);
+    let mut blocks = Vec::new();
+    for (seq, name) in [
+        (1, "unlogged-exp.example"),
+        (2, "unlogged-rev.example"),
+        (3, "unlogged-chg.example"),
+        (4, "still-pending.example"),
+    ] {
+        let mut b = s.block("b1", seq, at, name, name);
+        b["mac"] = json!(common::unifi::CLIENT);
+        b["device"] = json!(common::unifi::CLIENT);
+        b["network"] = json!("lan");
+        b["reason"]["block_id"] = json!(format!("blk-{seq}"));
+        blocks.push(b);
+    }
+    s.post(blocks).await;
+    let (_, logs) = get(c, "/logs?limit=10").await;
+    let id_of = |qname: &str| {
+        logs["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["qname"] == qname)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let post_grant = |record: &str, duration_s: u64| {
+        let edge_id = edge.clone();
+        let record = record.to_owned();
+        async move {
+            let (st, v) = common::unifi::send_ui(
+                c,
+                reqwest::Method::POST,
+                &format!("/edges/{edge_id}/allows"),
+                Some(json!({"record": record, "duration_s": duration_s})),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{v}");
+            v
+        }
+    };
+    let manifest_grant_ids = || async {
+        let cur = c.state.edges.publisher.current(&edge).unwrap().id.clone();
+        let body: String = s
+            .scalar_core(&format!(
+                "SELECT body_json FROM edge_manifests WHERE manifest_id = '{cur}'"
+            ))
+            .await;
+        let m: Value = serde_json::from_str(&body).unwrap();
+        m["requests"]["granted_allows"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .map(|g| g["id"].as_str().unwrap().to_string())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+    let record_grants = |rec: &str| {
+        let enc = rec.replace(':', "%3A");
+        let edge_id = edge.clone();
+        async move {
+            let (st, v) = get(c, &format!("/allow-grants?edge={edge_id}&record={enc}")).await;
+            assert_eq!(st, StatusCode::OK, "{v}");
+            v["items"].as_array().unwrap().clone()
+        }
+    };
+    let allow_log = |seq: u64, at_ts: Timestamp, action: &str, id: &str, target: &str, expires: Timestamp| {
+        json!({
+            "t": "allow", "ts": ts(at_ts), "boot": "b1", "seq": seq,
+            "action": action, "allow_id": id,
+            "source_addr": "192.0.2.20", "device": common::unifi::CLIENT,
+            "kind": "dns", "target": target, "profile": "p1",
+            "expires_at": ts(expires), "via": "expiry"
+        })
+    };
+
+    // 1a. Early `expired` record without prior `created` or `applied.grants`.
+    let rec_exp = id_of("unlogged-exp.example");
+    let v1 = post_grant(&rec_exp, 600).await;
+    assert_eq!(v1["created"], true, "{v1}");
+    let g_exp = v1["grant"]["id"].as_str().unwrap().to_string();
+    until("g_exp listed in manifest", || async {
+        manifest_grant_ids().await.contains(&g_exp)
+    })
+    .await;
+
+    let t_short_exp = time.now() + jiff::SignedDuration::from_secs(60);
+    time.advance(Duration::from_secs(60));
+    s.post(vec![allow_log(
+        10,
+        time.now(),
+        "expired",
+        &g_exp,
+        "unlogged-exp.example",
+        t_short_exp,
+    )])
+    .await;
+
+    until("g_exp removed from manifest granted_allows", || async {
+        !manifest_grant_ids().await.contains(&g_exp)
+    })
+    .await;
+    let rows = record_grants(&rec_exp).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["id"], g_exp);
+    assert_eq!(rows[0]["state"], "made", "{rows:?}");
+    assert_eq!(rows[0]["allow_state"], "expired", "{rows:?}");
+    assert_eq!(rows[0]["allow_expires_at"], json!(ts(t_short_exp)));
+    assert!(rows[0]["reported_at"].is_string(), "{rows:?}");
+
+    let (_, active) = get(c, "/temp-allows?state=active").await;
+    assert!(
+        active["items"].as_array().unwrap().is_empty(),
+        "expired grant must not be active: {active}"
+    );
+    let (_, recent) = get(c, "/temp-allows?state=recent").await;
+    assert!(
+        recent["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["allow_id"] == g_exp && a["state"] == "ended"),
+        "{recent}"
+    );
+
+    // Revoking an already-ended grant is rejected with 409 Conflict.
+    let (st, _) = common::unifi::send_ui(
+        c,
+        reqwest::Method::POST,
+        &format!("/edges/{edge}/allows/{g_exp}/revoke"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // Duplicate `expired`, delayed older `created`, same-ts `created`, and delayed heartbeats
+    // (both `made` and a conflicting refusal) are idempotent and never revive or refuse `g_exp`.
+    let created_ts = time.now() - jiff::SignedDuration::from_secs(55);
+    s.post(vec![
+        allow_log(
+            11,
+            time.now(),
+            "expired",
+            &g_exp,
+            "unlogged-exp.example",
+            t_short_exp,
+        ),
+        allow_log(
+            12,
+            created_ts,
+            "created",
+            &g_exp,
+            "unlogged-exp.example",
+            time.now() + jiff::SignedDuration::from_secs(540),
+        ),
+        allow_log(
+            13,
+            time.now(),
+            "created",
+            &g_exp,
+            "unlogged-exp.example",
+            time.now() + jiff::SignedDuration::from_secs(540),
+        ),
+    ])
+    .await;
+    let (mut ws, _) = s.edge.session(hello("b1")).await;
+    let mut hb = heartbeat("b1", time.now(), 3000, 0);
+    hb["applied"] = json!({"grants": {g_exp.clone(): "made"}});
+    send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    until("hb processed into edge_status", || async {
+        let applied: String = s
+            .scalar_core(&format!(
+                "SELECT coalesce(applied_json, '') FROM edge_status WHERE edge_id = '{edge}'"
+            ))
+            .await;
+        applied.contains(&format!("\"{g_exp}\":\"made\""))
+    })
+    .await;
+    let mut hb2 = heartbeat("b1", time.now(), 6000, 0);
+    hb2["applied"] = json!({"grants": {g_exp.clone(): "limit"}});
+    send(&mut ws, json!({"type": "heartbeat", "data": hb2})).await;
+    until("hb2 processed into edge_status", || async {
+        let applied: String = s
+            .scalar_core(&format!(
+                "SELECT coalesce(applied_json, '') FROM edge_status WHERE edge_id = '{edge}'"
+            ))
+            .await;
+        applied.contains(&format!("\"{g_exp}\":\"limit\""))
+    })
+    .await;
+
+    let rows_after = record_grants(&rec_exp).await;
+    assert_eq!(rows_after[0]["state"], "made", "{rows_after:?}");
+    assert_eq!(rows_after[0]["allow_state"], "expired", "{rows_after:?}");
+    assert_eq!(rows_after[0]["allow_expires_at"], json!(ts(t_short_exp)));
+    assert!(rows_after[0]["refusal"].is_null(), "{rows_after:?}");
+    assert!(rows_after[0]["alert_id"].is_null(), "{rows_after:?}");
+    let (_, active_after) = get(c, "/temp-allows?state=active").await;
+    assert!(
+        active_after["items"].as_array().unwrap().is_empty(),
+        "delayed created must never revive ended allow: {active_after}"
+    );
+
+    // Repeating POST creates a single clean replacement grant; manifest lists ONLY the new one.
+    let v_rep = post_grant(&rec_exp, 600).await;
+    assert_eq!(v_rep["created"], true, "{v_rep}");
+    let g_exp_rep = v_rep["grant"]["id"].as_str().unwrap().to_string();
+    assert_ne!(g_exp_rep, g_exp);
+    until("only replacement grant listed", || async {
+        manifest_grant_ids().await == vec![g_exp_rep.clone()]
+    })
+    .await;
+    let (_, req_only) = get(c, &format!("/allow-grants?edge={edge}&state=requested")).await;
+    let req_ids: Vec<&str> = req_only["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(req_ids, vec![g_exp_rep.as_str()], "{req_only}");
+
+    // 1b. Early `revoked` record (gateway config/CLI revoke without operator revoke) without
+    //     prior `created` transitions `requested` -> `made` (`allow_state: ended`), drops from
+    //     manifest, and lets a clean replacement grant list alone.
+    let rec_rev = id_of("unlogged-rev.example");
+    let g_rev = post_grant(&rec_rev, 600).await["grant"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    until("g_rev listed in manifest", || async {
+        manifest_grant_ids().await.contains(&g_rev)
+    })
+    .await;
+    let t_rev_exp = time.now() + jiff::SignedDuration::from_secs(600);
+    time.advance(Duration::from_secs(10));
+    let mut rev_log = allow_log(
+        20,
+        time.now(),
+        "revoked",
+        &g_rev,
+        "unlogged-rev.example",
+        t_rev_exp,
+    );
+    rev_log["via"] = json!("config");
+    s.post(vec![rev_log]).await;
+
+    until("g_rev removed from manifest granted_allows", || async {
+        !manifest_grant_ids().await.contains(&g_rev)
+    })
+    .await;
+    let rev_rows = record_grants(&rec_rev).await;
+    assert_eq!(rev_rows.len(), 1, "{rev_rows:?}");
+    assert_eq!(rev_rows[0]["state"], "made", "{rev_rows:?}");
+    assert_eq!(rev_rows[0]["allow_state"], "ended", "{rev_rows:?}");
+
+    let g_rev_rep = post_grant(&rec_rev, 600).await["grant"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(g_rev_rep, g_rev);
+    until("replacement for g_rev listed without g_rev", || async {
+        let ids = manifest_grant_ids().await;
+        ids.contains(&g_rev_rep) && !ids.contains(&g_rev) && !ids.contains(&g_exp)
+    })
+    .await;
+
+    // 1c. `changed` record without prior `created` transitions `requested` -> `made` (`active`),
+    //     drops from manifest, and dedupes repeat POST requests; a subsequent terminal `revoked`
+    //     record with a slightly earlier timestamp (backward wall-clock step) still ends it.
+    let rec_chg = id_of("unlogged-chg.example");
+    let g_chg = post_grant(&rec_chg, 300).await["grant"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    until("g_chg listed in manifest", || async {
+        manifest_grant_ids().await.contains(&g_chg)
+    })
+    .await;
+    let t_chg_exp = time.now() + jiff::SignedDuration::from_mins(15);
+    time.advance(Duration::from_secs(5));
+    let chg_ts = time.now();
+    s.post(vec![allow_log(
+        30,
+        chg_ts,
+        "changed",
+        &g_chg,
+        "unlogged-chg.example",
+        t_chg_exp,
+    )])
+    .await;
+
+    until("g_chg removed from manifest granted_allows", || async {
+        !manifest_grant_ids().await.contains(&g_chg)
+    })
+    .await;
+    let chg_rows = record_grants(&rec_chg).await;
+    assert_eq!(chg_rows[0]["state"], "made", "{chg_rows:?}");
+    assert_eq!(chg_rows[0]["allow_state"], "active", "{chg_rows:?}");
+    assert_eq!(chg_rows[0]["allow_expires_at"], json!(ts(t_chg_exp)));
+    let chg_repeat = post_grant(&rec_chg, 300).await;
+    assert_eq!(chg_repeat["created"], false, "{chg_repeat}");
+    assert_eq!(chg_repeat["grant"]["id"], g_chg);
+
+    let mut skewed_end = allow_log(
+        31,
+        chg_ts - jiff::SignedDuration::from_secs(2),
+        "revoked",
+        &g_chg,
+        "unlogged-chg.example",
+        t_chg_exp,
+    );
+    skewed_end["via"] = json!("config");
+    s.post(vec![skewed_end]).await;
+    let chg_ended = record_grants(&rec_chg).await;
+    assert_eq!(chg_ended[0]["state"], "made", "{chg_ended:?}");
+    assert_eq!(chg_ended[0]["allow_state"], "ended", "{chg_ended:?}");
+
+    // 1d. Policy change (`self_service: false`) still refuses genuinely pending grants
+    //     (`still-pending`, `g_exp_rep`, `g_rev_rep`) while leaving already-reconciled `made`
+    //     grants (`g_exp`, `g_rev`, `g_chg`) untouched.
+    let rec_pend = id_of("still-pending.example");
+    let g_pend = post_grant(&rec_pend, 600).await["grant"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    set_p1(false).await;
+    let pend_rows = record_grants(&rec_pend).await;
+    assert_eq!(pend_rows[0]["id"], g_pend, "{pend_rows:?}");
+    assert_eq!(pend_rows[0]["state"], "refused", "{pend_rows:?}");
+    assert_eq!(pend_rows[0]["refusal"], "bypass_off", "{pend_rows:?}");
+    assert!(pend_rows[0]["alert_id"].is_i64(), "{pend_rows:?}");
+    assert_eq!(
+        record_grants(&rec_exp)
+            .await
+            .iter()
+            .find(|g| g["id"] == g_exp)
+            .unwrap()["state"],
+        "made"
+    );
+    assert_eq!(
+        record_grants(&rec_rev)
+            .await
+            .iter()
+            .find(|g| g["id"] == g_rev)
+            .unwrap()["state"],
+        "made"
+    );
+    assert_eq!(record_grants(&rec_chg).await[0]["state"], "made");
+    drop(ws);
+}
+
+/// Issue #1422 (case 2): cancelling a pending grant before delivery does not treat cancellation
+/// alone as proof of activation, but when the gateway reports activation in flight (`created`,
+/// `changed`, `revoked`, or `applied.grants: made`), `GET /allow-grants` and `GET /temp-allows`
+/// agree on `revoke_pending` (or `revoked` once acknowledged/ended) while preserving revoke
+/// delivery, never reissuing the cancelled grant, and keeping terminal state intact past
+/// `temp_allows` retention.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_before_delivery_race_reconciles_views_preserves_revoke_and_survives_retention() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = common::logs::Setup::new_at(None, &time).await;
+    s.c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    let c = &s.c;
+    let edge = s.edge.id.clone();
+
+    let r = common::bundles::ui(c, reqwest::Method::PUT, "/settings")
+        .json(&json!({"retention": {"short_term": "1d"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
+    common::bundles::put_entity(
+        c,
+        "profiles",
+        "p1",
+        json!({
+            "id": "p1", "name": "Home", "block": ["b1"],
+            "ttl": {"min": 30, "max": 120},
+            "temporary_allows": {"self_service": true, "ips": true, "max_duration": "3d"}
+        }),
+    )
+    .await;
+    common::unifi::assign(c, &s.edge, "p1", &[]).await;
+
+    let at = time.now() - jiff::SignedDuration::from_secs(1);
+    let mut blocks = Vec::new();
+    for (seq, name) in [
+        (1, "cancel-race-log.example"),
+        (2, "cancel-race-hb.example"),
+        (3, "cancel-ack-then-created.example"),
+        (4, "cancel-never-activated.example"),
+        (5, "early-end-retention.example"),
+        (6, "early-exp-retention.example"),
+        (7, "cancel-end-only.example"),
+    ] {
+        let mut b = s.block("b1", seq, at, name, name);
+        b["mac"] = json!(common::unifi::CLIENT);
+        b["device"] = json!(common::unifi::CLIENT);
+        b["network"] = json!("lan");
+        b["reason"]["block_id"] = json!(format!("blk-{seq}"));
+        blocks.push(b);
+    }
+    s.post(blocks).await;
+    let (_, logs) = get(c, "/logs?limit=10").await;
+    let id_of = |qname: &str| {
+        logs["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["qname"] == qname)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let post_grant = |record: &str, duration_s: u64| {
+        let edge_id = edge.clone();
+        let record = record.to_owned();
+        async move {
+            let (st, v) = common::unifi::send_ui(
+                c,
+                reqwest::Method::POST,
+                &format!("/edges/{edge_id}/allows"),
+                Some(json!({"record": record, "duration_s": duration_s})),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{v}");
+            v
+        }
+    };
+    let revoke_grant = |gid: &str| {
+        let edge_id = edge.clone();
+        let gid = gid.to_owned();
+        async move {
+            let (st, v) = common::unifi::send_ui(
+                c,
+                reqwest::Method::POST,
+                &format!("/edges/{edge_id}/allows/{gid}/revoke"),
+                Some(json!({})),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{v}");
+            v["request_id"].as_str().unwrap().to_string()
+        }
+    };
+    let grant_of = |gid: &str| {
+        let edge_id = edge.clone();
+        let gid = gid.to_owned();
+        async move {
+            let (st, v) = get(c, &format!("/allow-grants?edge={edge_id}")).await;
+            assert_eq!(st, StatusCode::OK, "{v}");
+            v["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|g| g["id"] == gid.as_str())
+                .cloned()
+                .unwrap()
+        }
+    };
+    let manifest = || async {
+        let cur = c.state.edges.publisher.current(&edge).unwrap().id.clone();
+        let body: String = s
+            .scalar_core(&format!(
+                "SELECT body_json FROM edge_manifests WHERE manifest_id = '{cur}'"
+            ))
+            .await;
+        serde_json::from_str::<Value>(&body).unwrap()
+    };
+    let allow_log = |seq: u64, at_ts: Timestamp, action: &str, id: &str, target: &str, expires: Timestamp| {
+        json!({
+            "t": "allow", "ts": ts(at_ts), "boot": "b1", "seq": seq,
+            "action": action, "allow_id": id,
+            "source_addr": "192.0.2.20", "device": common::unifi::CLIENT,
+            "kind": "dns", "target": target, "profile": "p1",
+            "expires_at": ts(expires), "via": "core"
+        })
+    };
+
+    // 2a. Cancel-before-delivery raced with late `AllowAction::Created`.
+    let rec_log = id_of("cancel-race-log.example");
+    let g_log = post_grant(&rec_log, 3 * 24 * 3600).await["grant"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _rid_log = revoke_grant(&g_log).await;
+
+    // Before any gateway report, cancellation alone is NOT proof of activation.
+    let before_race = grant_of(&g_log).await;
+    assert_eq!(before_race["state"], "revoked", "{before_race}");
+    assert!(before_race["allow_state"].is_null(), "{before_race}");
+    let (_, ta_before) = get(c, "/temp-allows?state=all").await;
+    assert!(ta_before["items"].as_array().unwrap().is_empty(), "{ta_before}");
+
+    // Late `Created` arrives from a gateway that activated `g_log` before receiving the revoke list.
+    let exp_log = time.now() + jiff::SignedDuration::from_hours(72);
+    s.post(vec![allow_log(
+        10,
+        time.now(),
+        "created",
+        &g_log,
+        "cancel-race-log.example",
+        exp_log,
+    )])
+    .await;
+
+    let (_, ta_active) = get(c, &format!("/temp-allows?state=active&edge={edge}")).await;
+    let active_item = ta_active["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["allow_id"] == g_log)
+        .expect("late created allow is active with revoke_pending");
+    assert_eq!(active_item["state"], "active", "{active_item}");
+    assert_eq!(active_item["revoke_pending"], true, "{active_item}");
+
+    let after_race = grant_of(&g_log).await;
+    assert_eq!(after_race["state"], "made", "{after_race}");
+    assert_eq!(after_race["allow_state"], "revoke_pending", "{after_race}");
+    assert_eq!(after_race["allow_expires_at"], json!(ts(exp_log)));
+    assert!(after_race["reported_at"].is_string(), "{after_race}");
+
+    // Manifest keeps `g_log` off `granted_allows` and STILL on `revoked_allows`.
+    until("g_log on revoked_allows and off granted_allows", || async {
+        let m = manifest().await;
+        let granted = m["requests"]["granted_allows"].as_array();
+        let revoked = m["requests"]["revoked_allows"]["allows"].as_array();
+        granted.is_none_or(|a| !a.iter().any(|g| g["id"] == g_log))
+            && revoked.is_some_and(|a| a.iter().any(|id| id == &json!(g_log)))
+    })
+    .await;
+
+    // A clean replacement grant for the same record succeeds while `g_log` awaits revoke.
+    let rep_ans = post_grant(&rec_log, 600).await;
+    assert_eq!(rep_ans["created"], true, "{rep_ans}");
+    let g_log_rep = rep_ans["grant"]["id"].as_str().unwrap().to_string();
+    assert_ne!(g_log_rep, g_log);
+    until("replacement listed alongside revoke of g_log", || async {
+        let m = manifest().await;
+        let granted: Vec<&str> = m["requests"]["granted_allows"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|g| g["id"].as_str()).collect())
+            .unwrap_or_default();
+        let revoked = m["requests"]["revoked_allows"]["allows"].as_array();
+        granted == vec![g_log_rep.as_str()] && revoked.is_some_and(|a| a.iter().any(|id| id == &json!(g_log)))
+    })
+    .await;
+
+    // Gateway then logs `AllowAction::Revoked` for `g_log` -> settled as `made` + `revoked`,
+    // removed from `active` and `revoked_allows`.
+    time.advance(Duration::from_secs(5));
+    s.post(vec![allow_log(
+        11,
+        time.now(),
+        "revoked",
+        &g_log,
+        "cancel-race-log.example",
+        exp_log,
+    )])
+    .await;
+    until("g_log removed from revoked_allows after end log", || async {
+        let m = manifest().await;
+        m["requests"]["revoked_allows"]["allows"]
+            .as_array()
+            .is_none_or(|a| !a.iter().any(|id| id == &json!(g_log)))
+    })
+    .await;
+    let settled_log = grant_of(&g_log).await;
+    assert_eq!(settled_log["state"], "made", "{settled_log}");
+    assert_eq!(settled_log["allow_state"], "revoked", "{settled_log}");
+    let (_, ta_active_after) = get(c, &format!("/temp-allows?state=active&edge={edge}")).await;
+    assert!(
+        !ta_active_after["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["allow_id"] == g_log),
+        "{ta_active_after}"
+    );
+
+    // 2b. Cancel-before-delivery raced with heartbeat `applied.grants: { id: "made" }` (no log
+    //     yet), plus a separate cancelled grant that receives a heartbeat refusal (must stay
+    //     `revoked` with no refusal alert).
+    let rec_hb = id_of("cancel-race-hb.example");
+    let g_hb = post_grant(&rec_hb, 3 * 24 * 3600).await["grant"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let rid_hb = revoke_grant(&g_hb).await;
+
+    let rec_never = id_of("cancel-never-activated.example");
+    let g_never = post_grant(&rec_never, 600).await["grant"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let rid_both = revoke_grant(&g_never).await;
+    assert_ne!(rid_hb, rid_both);
+
+    let (mut ws, _) = s.edge.session(hello("b1")).await;
+    let mut hb = heartbeat("b1", time.now(), 3000, 0);
+    hb["applied"] = json!({"grants": {g_hb.clone(): "made", g_never.clone(): "limit"}});
+    send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+
+    until("g_hb reconciled via heartbeat applied.grants", || async {
+        grant_of(&g_hb).await["state"] == "made"
+    })
+    .await;
+    let hb_row = grant_of(&g_hb).await;
+    assert_eq!(hb_row["allow_state"], "revoke_pending", "{hb_row}");
+    let never_row = grant_of(&g_never).await;
+    assert_eq!(never_row["state"], "revoked", "{never_row}");
+    assert!(never_row["allow_state"].is_null(), "{never_row}");
+    assert!(never_row["alert_id"].is_null(), "{never_row}");
+
+    // Acknowledge the revoke list containing both `g_hb` and `g_never`:
+    // `g_hb` settles to `made` + `revoked`; `g_never` stays `revoked` + `null`.
+    let mut hb_ack = heartbeat("b1", time.now(), 6000, 0);
+    hb_ack["applied"] = json!({"revoked_allows": rid_both});
+    send(&mut ws, json!({"type": "heartbeat", "data": hb_ack})).await;
+    until("g_hb revoke acknowledged", || async {
+        grant_of(&g_hb).await["allow_state"] == "revoked"
+    })
+    .await;
+    let never_acked = grant_of(&g_never).await;
+    assert_eq!(never_acked["state"], "revoked", "{never_acked}");
+    assert!(never_acked["allow_state"].is_null(), "{never_acked}");
+
+    // 2c. Cancel-before-delivery where `applied.revoked_allows` ack arrives BEFORE a delayed
+    //     `AllowAction::Created` log: stays out of `active`, settles to `made` + `revoked`.
+    let rec_ack_first = id_of("cancel-ack-then-created.example");
+    let g_ack_first = post_grant(&rec_ack_first, 3 * 24 * 3600).await["grant"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let rid_ack_first = revoke_grant(&g_ack_first).await;
+    let mut hb_ack2 = heartbeat("b1", time.now(), 9000, 0);
+    hb_ack2["applied"] = json!({"revoked_allows": rid_ack_first});
+    send(&mut ws, json!({"type": "heartbeat", "data": hb_ack2})).await;
+    until("rid_ack_first cleared from manifest", || async {
+        let m = manifest().await;
+        m["requests"]["revoked_allows"]["allows"]
+            .as_array()
+            .is_none_or(|a| !a.iter().any(|id| id == &json!(g_ack_first)))
+    })
+    .await;
+
+    let exp_ack_first = time.now() + jiff::SignedDuration::from_hours(72);
+    s.post(vec![allow_log(
+        20,
+        time.now(),
+        "created",
+        &g_ack_first,
+        "cancel-ack-then-created.example",
+        exp_ack_first,
+    )])
+    .await;
+    let ack_first_row = grant_of(&g_ack_first).await;
+    assert_eq!(ack_first_row["state"], "made", "{ack_first_row}");
+    assert_eq!(ack_first_row["allow_state"], "revoked", "{ack_first_row}");
+    let (_, ta_active_ack_first) = get(c, &format!("/temp-allows?state=active&edge={edge}")).await;
+    assert!(
+        !ta_active_ack_first["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["allow_id"] == g_ack_first),
+        "{ta_active_ack_first}"
+    );
+    let (_, ta_recent_ack_first) = get(c, &format!("/temp-allows?state=recent&edge={edge}")).await;
+    assert!(
+        ta_recent_ack_first["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["allow_id"] == g_ack_first && a["state"] == "revoked" && a["revoke_pending"] == false),
+        "{ta_recent_ack_first}"
+    );
+
+    // 2c-ii. Cancel-before-delivery where `created` was lost and only `AllowAction::Revoked`
+    //        arrives: reconciles grant to `made` + `revoked` and clears `revoked_allows`.
+    let rec_end_only = id_of("cancel-end-only.example");
+    let g_end_only = post_grant(&rec_end_only, 600).await["grant"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _rid_end_only = revoke_grant(&g_end_only).await;
+    assert_eq!(grant_of(&g_end_only).await["state"], "revoked");
+    let exp_end_only = time.now() + jiff::SignedDuration::from_mins(10);
+    s.post(vec![allow_log(
+        25,
+        time.now(),
+        "revoked",
+        &g_end_only,
+        "cancel-end-only.example",
+        exp_end_only,
+    )])
+    .await;
+    until("g_end_only cleared from revoked_allows", || async {
+        let m = manifest().await;
+        m["requests"]["revoked_allows"]["allows"]
+            .as_array()
+            .is_none_or(|a| !a.iter().any(|id| id == &json!(g_end_only)))
+    })
+    .await;
+    let end_only_row = grant_of(&g_end_only).await;
+    assert_eq!(end_only_row["state"], "made", "{end_only_row}");
+    assert_eq!(end_only_row["allow_state"], "revoked", "{end_only_row}");
+
+    // 2d. Early-ended (`revoked` via config, no operator revoke) and shortened-then-`expired`
+    //     3-day grants + cancelled-then-revoked 3-day grants survive `temp_allows` retention (1d)
+    //     without resurrecting as `active` or re-entering `granted_allows`, reject `revoke` with
+    //     409, and reject super-late duplicate `created` records.
+    let rec_ret = id_of("early-end-retention.example");
+    let g_ret = post_grant(&rec_ret, 3 * 24 * 3600).await["grant"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let exp_ret = time.now() + jiff::SignedDuration::from_hours(72);
+    time.advance(Duration::from_secs(10));
+    let mut ret_end = allow_log(
+        30,
+        time.now(),
+        "revoked",
+        &g_ret,
+        "early-end-retention.example",
+        exp_ret,
+    );
+    ret_end["via"] = json!("config");
+    s.post(vec![ret_end]).await;
+    assert_eq!(grant_of(&g_ret).await["allow_state"], "ended");
+
+    let rec_ret_exp = id_of("early-exp-retention.example");
+    let g_ret_exp = post_grant(&rec_ret_exp, 3 * 24 * 3600).await["grant"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let short_exp_ret = time.now() + jiff::SignedDuration::from_secs(60);
+    time.advance(Duration::from_secs(60));
+    let mut ret_exp_log = allow_log(
+        31,
+        time.now(),
+        "expired",
+        &g_ret_exp,
+        "early-exp-retention.example",
+        short_exp_ret,
+    );
+    ret_exp_log["via"] = json!("expiry");
+    s.post(vec![ret_exp_log]).await;
+    assert_eq!(grant_of(&g_ret_exp).await["allow_state"], "expired");
+
+    drop(ws);
+    time.step_wall(jiff::SignedDuration::from_hours(25));
+    common::logs::run_retention(c).await;
+    assert_eq!(
+        s.scalar_core::<i64>("SELECT count(*) FROM temp_allows").await,
+        0,
+        "all ended/acked temp_allows rows must expire past 1d retention"
+    );
+
+    // None of the ended/revoked 3-day grants resurrects as `active` or returns to `granted_allows`.
+    assert_eq!(grant_of(&g_ret).await["state"], "made");
+    assert_eq!(grant_of(&g_ret).await["allow_state"], "ended");
+    assert_eq!(grant_of(&g_ret_exp).await["state"], "made");
+    assert_eq!(grant_of(&g_ret_exp).await["allow_state"], "expired");
+    assert_eq!(grant_of(&g_log).await["state"], "made");
+    assert_eq!(grant_of(&g_log).await["allow_state"], "revoked");
+    assert_eq!(grant_of(&g_hb).await["state"], "made");
+    assert_eq!(grant_of(&g_hb).await["allow_state"], "revoked");
+    assert_eq!(grant_of(&g_ack_first).await["state"], "made");
+    assert_eq!(grant_of(&g_ack_first).await["allow_state"], "revoked");
+
+    // Trigger a manifest re-render past `temp_allows` retention: none of the ended/revoked grants
+    // re-enters `granted_allows` or `revoked_allows`.
+    let before_manifest_id = c.state.edges.publisher.current(&edge).unwrap().id.clone();
+    common::bundles::put_entity(
+        c,
+        "profiles",
+        "p1",
+        json!({
+            "id": "p1", "name": "Home", "block": ["b1"],
+            "ttl": {"min": 30, "max": 120},
+            "temporary_allows": {"self_service": true, "ips": true, "max_duration": "2d"}
+        }),
+    )
+    .await;
+    until("manifest re-rendered past retention", || async {
+        c.state.edges.publisher.current(&edge).unwrap().id != before_manifest_id
+    })
+    .await;
+    let m_after = manifest().await;
+    assert!(
+        m_after["requests"]["granted_allows"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "ended/revoked grants must never re-enter granted_allows after retention: {m_after}"
+    );
+    assert!(
+        m_after["requests"]["revoked_allows"]["allows"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "acked/ended grants must stay off revoked_allows after retention: {m_after}"
+    );
+
+    // Revoking `g_ret` or `g_ret_exp` after `temp_allows` retention still refuses with 409.
+    for ended_id in [&g_ret, &g_ret_exp] {
+        let (st, _) = common::unifi::send_ui(
+            c,
+            reqwest::Method::POST,
+            &format!("/edges/{edge}/allows/{ended_id}/revoke"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{ended_id}");
+    }
+
+    // Super-late duplicate `created` after retention must not revive `g_ret`, `g_ret_exp`, or
+    // `g_log` in `active`.
+    s.post(vec![
+        allow_log(
+            32,
+            time.now(),
+            "created",
+            &g_ret,
+            "early-end-retention.example",
+            exp_ret,
+        ),
+        allow_log(
+            33,
+            time.now(),
+            "created",
+            &g_ret_exp,
+            "early-exp-retention.example",
+            short_exp_ret,
+        ),
+        allow_log(
+            34,
+            time.now(),
+            "created",
+            &g_log,
+            "cancel-race-log.example",
+            exp_log,
+        ),
+    ])
+    .await;
+    let (_, ta_post_ret) = get(c, &format!("/temp-allows?state=active&edge={edge}")).await;
+    assert!(
+        ta_post_ret["items"].as_array().unwrap().is_empty(),
+        "super-late created after retention must never revive ended/revoked grants: {ta_post_ret}"
+    );
+}
