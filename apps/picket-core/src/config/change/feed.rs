@@ -15,7 +15,7 @@ use anyhow::Result;
 use rusqlite::{Transaction, params};
 use serde_json::Value;
 
-use super::{Cascade, Decode, Handler, SetOff, invalid, object, unresolved};
+use super::{Cascade, Decode, Handler, SetOff, bundle_revision, invalid, object, unresolved};
 use crate::config::feed_live;
 use crate::config::model::{EntityKind, FeedDef, Model};
 use crate::config::store::write_feed;
@@ -99,14 +99,20 @@ impl Handler for Feed {
             excluded_by = Some(p.clone());
         }
         m.feeds.remove(id);
-        // feeds.md §1: deleting a feed that bundles take removes it from them (the UI asks
-        // first, naming them).
+        // Removing a feed also removes it from every bundle. Advance the cleanup baseline
+        // only for an untouched trial, so this cascade cannot erase an independent edit.
         for (bid, b) in &mut m.bundles {
-            let had = b.feeds.len();
-            b.feeds.retain(|f| f.feed != id);
-            if b.feeds.len() != had {
-                cascade.rewritten.push((EntityKind::Bundle, bid.clone()));
+            if !b.feeds.iter().any(|f| f.feed == id) {
+                continue;
             }
+            let untouched = b
+                .trial_start_revision
+                .is_some_and(|start| start == bundle_revision(b));
+            b.feeds.retain(|f| f.feed != id);
+            if untouched {
+                b.trial_start_revision = Some(bundle_revision(b));
+            }
+            cascade.rewritten.push((EntityKind::Bundle, bid.clone()));
         }
         if let Some(p) = excluded_by {
             cascade.rewritten.push((EntityKind::FeedProvider, p));
