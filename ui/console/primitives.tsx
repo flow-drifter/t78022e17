@@ -181,6 +181,7 @@ export type Dependency = {
   trigger: React.RefObject<HTMLButtonElement | null>;
   unifi?: boolean;
   coreRequired?: boolean;
+  edgesRequired?: boolean;
   encrypted?: boolean;
   lookup?: boolean;
   independent?: boolean;
