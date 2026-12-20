@@ -1672,7 +1672,8 @@ test("light first paint avoids dark flash when startup JS is delayed, saved dark
   assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), "rgb(255, 255, 255)");
 
   await reloadHold.release();
-  await page.getByRole("heading", { name: "Overview" }).waitFor();
+  // First-run setup was only skipped in memory for this session, so reload returns to setup while still applying Dark.
+  await page.getByRole("heading", { name: "Set administrator password" }).waitFor();
   await page.locator('html[data-theme="dark"]').waitFor();
   assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), "rgb(16, 18, 22)");
 
