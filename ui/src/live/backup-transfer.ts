@@ -68,30 +68,30 @@ export function getBackupTransferSnapshot(): BackupTransferSnapshot {
   return snapshot;
 }
 
+const INTERRUPTED_BACKUP_MESSAGE =
+  "The backup transfer was interrupted before it finished. No file was saved; try again.";
+
+function formatNoSpaceMessage(rawMessage: string): string {
+  const detail = rawMessage.trim();
+  if (!detail || detail === "HTTP 507") {
+    return "Core does not have enough free disk space on the data volume to snapshot the database.";
+  }
+  const sentence = detail.charAt(0).toUpperCase() + detail.slice(1);
+  return sentence.endsWith(".") ? sentence : `${sentence}.`;
+}
+
+function describeApiBackupError(error: ApiError): string {
+  if (error.status === 409) {
+    return "Another instance backup is already in progress. Wait for it to finish and try again.";
+  }
+  if (error.status === 507) return formatNoSpaceMessage(error.message);
+  if (error.code === "aborted") return INTERRUPTED_BACKUP_MESSAGE;
+  return error.message;
+}
+
 export function describeBackupError(error: unknown): string {
-  if (error instanceof ApiError) {
-    if (error.status === 409) {
-      return "Another instance backup is already in progress. Wait for it to finish and try again.";
-    }
-    if (error.status === 507) {
-      const detail = error.message.trim();
-      if (detail && detail !== "HTTP 507") {
-        const sentence = detail.charAt(0).toUpperCase() + detail.slice(1);
-        return sentence.endsWith(".") ? sentence : `${sentence}.`;
-      }
-      return "Core does not have enough free disk space on the data volume to snapshot the database.";
-    }
-    if (error.code === "interrupted") {
-      return error.message;
-    }
-    if (error.code === "aborted") {
-      return "The backup transfer was interrupted before it finished. No file was saved; try again.";
-    }
-    return error.message;
-  }
-  if (error instanceof DOMException && error.name === "AbortError") {
-    return "The backup transfer was interrupted before it finished. No file was saved; try again.";
-  }
+  if (error instanceof ApiError) return describeApiBackupError(error);
+  if (error instanceof DOMException && error.name === "AbortError") return INTERRUPTED_BACKUP_MESSAGE;
   return errorMessage(error);
 }
 

@@ -152,23 +152,25 @@ function buildCurrentOperationRows(op: RecoveryOperation): FactRow[] {
     { key: "source", label: "Type", value: operationTypeLabel(op) },
   ];
   if (op.backup) {
-    rows.push({
-      key: "backup",
-      label: "Backup source",
-      value: (
-        <>
-          <code>{escapeControl(op.backup.instance_id)}</code> · Core {escapeControl(op.backup.core_version)} · taken{" "}
-          {timestamp(op.backup.created_at, undefined, { inline: true })}
-        </>
-      ),
-    });
-    rows.push({
-      key: "contents",
-      label: "Backup contents",
-      value: `${formatNumber(op.backup.files)} files (${formatBytes(op.backup.bytes)})${
-        op.archive_bytes > 0 ? ` · ${formatBytes(op.archive_bytes)} archive` : ""
-      }`,
-    });
+    rows.push(
+      {
+        key: "backup",
+        label: "Backup source",
+        value: (
+          <>
+            <code>{escapeControl(op.backup.instance_id)}</code> · Core {escapeControl(op.backup.core_version)} · taken{" "}
+            {timestamp(op.backup.created_at, undefined, { inline: true })}
+          </>
+        ),
+      },
+      {
+        key: "contents",
+        label: "Backup contents",
+        value: `${formatNumber(op.backup.files)} files (${formatBytes(op.backup.bytes)})${
+          op.archive_bytes > 0 ? ` · ${formatBytes(op.archive_bytes)} archive` : ""
+        }`,
+      },
+    );
     if (op.backup.fingerprint) {
       rows.push({
         key: "fingerprint",
@@ -598,8 +600,8 @@ function OfflineRecoverySection({
               <>
                 After installing the candidate, Core confirms startup only once its listeners bind and the database
                 writer answers. If the first start fails before confirming, Core exits <code>1</code> (never{" "}
-                <code>78</code>). Inspect the service logs (
-                <code>{container ? "docker logs picket-core" : "journalctl -u picket-core"}</code>). The next
+                <code>78</code>). Inspect the service logs:{" "}
+                <code>{container ? "docker logs picket-core" : "journalctl -u picket-core"}</code>. The next
                 compatible start automatically rolls back to the previous instance and keeps the failed copy under{" "}
                 <code>recovery/failed/&lt;op&gt;</code> for 7 days. Completed restores keep{" "}
                 <code>recovery/previous/&lt;op&gt;</code> for 7 days (72 hours for automatic release upgrades).

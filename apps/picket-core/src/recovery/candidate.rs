@@ -163,96 +163,7 @@ fn validate_in(
     index_rows(&c, index_path, limits.entries)?;
 
     // 4. The instance and its keys.
-    let marker: crate::instance::Marker =
-        serde_json::from_slice(&fs::read(data.join(crate::instance::MARKER))?).map_err(|e| {
-            invalid(format!(
-                "the backup's marker is unreadable: {}",
-                super::json_error(&e)
-            ))
-        })?;
-    if marker.format < 1
-        || !archive::valid_instance_id(&marker.instance_id)
-        || marker.instance_id != manifest.instance_id
-    {
-        return Err(invalid(
-            "the backup's marker doesn't name the instance its manifest names",
-        ));
-    }
-    if !archive::valid_timestamp(&marker.created_at) {
-        return Err(invalid("the backup's marker has an invalid created_at timestamp"));
-    }
-    if let Some(why) = crate::instance::unsupported_release(&marker.confirmed_release) {
-        return Err(invalid(format!("the backup's {why}")));
-    }
-    let identity =
-        crate::identity::Identity::load(&data.join(crate::identity::IDENTITY_DIR)).map_err(|e| {
-            invalid(format!(
-                "the backup's identity is unusable: {}",
-                super::summarize_error(&e)
-            ))
-        })?;
-    if identity.fingerprint != manifest.fingerprint {
-        return Err(invalid("the backup's identity isn't the one its manifest names"));
-    }
-    let lanca = crate::lanca::LanCa::load(&data.join(crate::lanca::LANCA_DIR)).map_err(|e| {
-        invalid(format!(
-            "the backup's LAN CA is unusable: {}",
-            super::summarize_error(&e)
-        ))
-    })?;
-    let roots: Vec<String> = {
-        let mut st = c.prepare("SELECT fingerprint FROM lanca_roots")?;
-        st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
-    };
-    if lanca.fingerprint() != manifest.lanca_fingerprint {
-        return Err(invalid("the backup's LAN CA isn't the one its manifest names"));
-    }
-    if !roots.is_empty() && roots != [lanca.fingerprint()] {
-        return Err(invalid(
-            "the backup's LAN CA files aren't the root its database holds",
-        ));
-    }
-    let key = crate::config::SecretsKey::load(&data).map_err(|e| {
-        invalid(format!(
-            "the backup's secrets.key is unusable: {}",
-            super::summarize_error(&e)
-        ))
-    })?;
-    {
-        // Bound both kinds of secret before reading the blob. Both tables require value_enc,
-        // so a NULL value here means it exceeded the limit including sealing overhead.
-        let max = i64::try_from(crate::config::secrets::MAX_SECRET_LEN + 1 + 24 + 16).unwrap_or(i64::MAX);
-        let mut st = c.prepare(
-            "SELECT NULL, name, CASE WHEN length(value_enc) <= ?1 THEN value_enc END FROM secrets
-             UNION ALL
-             SELECT provider_id, name, CASE WHEN length(value_enc) <= ?1 THEN value_enc END FROM provider_secrets",
-        )?;
-        let mut rows = st.query([max])?;
-        while let Some(r) = rows.next()? {
-            let provider: Option<String> = r.get(0)?;
-            let name: String = r.get(1)?;
-            let label = || match &provider {
-                Some(id) => format!("provider {} secret {}", diagnostic_id(id), diagnostic_id(&name)),
-                None => format!("secret {}", diagnostic_id(&name)),
-            };
-            let Some(stored) = r.get::<_, Option<Vec<u8>>>(2)? else {
-                return Err(invalid(format!(
-                    "the backup's {} is larger than core stores one",
-                    label()
-                )));
-            };
-            match &provider {
-                Some(id) => crate::config::secrets::open_provider(key.as_ref(), id, &name, &stored),
-                None => crate::config::secrets::open(key.as_ref(), &name, &stored),
-            }
-            .map_err(|_| {
-                invalid(format!(
-                    "the backup's {} doesn't open with its secrets.key",
-                    label()
-                ))
-            })?;
-        }
-    }
+    check_instance_and_keys(&data, &c, &manifest)?;
 
     // 5. The configuration.
     let model = crate::config::store::load_selected(&c, None, modules).map_err(|e| {
@@ -476,6 +387,98 @@ fn plain_names(c: &Connection, entries: u64) -> Result<(), Refusal> {
                 diagnostic_id(&f.file)
             )));
         }
+    }
+    Ok(())
+}
+
+fn check_instance_and_keys(data: &Path, c: &Connection, manifest: &Manifest) -> Result<(), Refusal> {
+    let marker: crate::instance::Marker =
+        serde_json::from_slice(&fs::read(data.join(crate::instance::MARKER))?).map_err(|e| {
+            invalid(format!(
+                "the backup's marker is unreadable: {}",
+                super::json_error(&e)
+            ))
+        })?;
+    if marker.format < 1
+        || !archive::valid_instance_id(&marker.instance_id)
+        || marker.instance_id != manifest.instance_id
+    {
+        return Err(invalid(
+            "the backup's marker doesn't name the instance its manifest names",
+        ));
+    }
+    if !archive::valid_timestamp(&marker.created_at) {
+        return Err(invalid("the backup's marker has an invalid created_at timestamp"));
+    }
+    if let Some(why) = crate::instance::unsupported_release(&marker.confirmed_release) {
+        return Err(invalid(format!("the backup's {why}")));
+    }
+    let identity =
+        crate::identity::Identity::load(&data.join(crate::identity::IDENTITY_DIR)).map_err(|e| {
+            invalid(format!(
+                "the backup's identity is unusable: {}",
+                super::summarize_error(&e)
+            ))
+        })?;
+    if identity.fingerprint != manifest.fingerprint {
+        return Err(invalid("the backup's identity isn't the one its manifest names"));
+    }
+    let lanca = crate::lanca::LanCa::load(&data.join(crate::lanca::LANCA_DIR)).map_err(|e| {
+        invalid(format!(
+            "the backup's LAN CA is unusable: {}",
+            super::summarize_error(&e)
+        ))
+    })?;
+    let roots: Vec<String> = {
+        let mut st = c.prepare("SELECT fingerprint FROM lanca_roots")?;
+        st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+    };
+    if lanca.fingerprint() != manifest.lanca_fingerprint {
+        return Err(invalid("the backup's LAN CA isn't the one its manifest names"));
+    }
+    if !roots.is_empty() && roots != [lanca.fingerprint()] {
+        return Err(invalid(
+            "the backup's LAN CA files aren't the root its database holds",
+        ));
+    }
+    let key = crate::config::SecretsKey::load(data).map_err(|e| {
+        invalid(format!(
+            "the backup's secrets.key is unusable: {}",
+            super::summarize_error(&e)
+        ))
+    })?;
+    // Bound both kinds of secret before reading the blob. Both tables require value_enc,
+    // so a NULL value here means it exceeded the limit including sealing overhead.
+    let max = i64::try_from(crate::config::secrets::MAX_SECRET_LEN + 1 + 24 + 16).unwrap_or(i64::MAX);
+    let mut st = c.prepare(
+        "SELECT NULL, name, CASE WHEN length(value_enc) <= ?1 THEN value_enc END FROM secrets
+         UNION ALL
+         SELECT provider_id, name, CASE WHEN length(value_enc) <= ?1 THEN value_enc END FROM provider_secrets",
+    )?;
+    let mut rows = st.query([max])?;
+    while let Some(r) = rows.next()? {
+        let provider: Option<String> = r.get(0)?;
+        let name: String = r.get(1)?;
+        let label = || match &provider {
+            Some(id) => format!("provider {} secret {}", diagnostic_id(id), diagnostic_id(&name)),
+            None => format!("secret {}", diagnostic_id(&name)),
+        };
+        let Some(stored) = r.get::<_, Option<Vec<u8>>>(2)? else {
+            return Err(invalid(format!(
+                "the backup's {} is larger than core stores one",
+                label()
+            )));
+        };
+        match &provider {
+            Some(id) => crate::config::secrets::open_provider(key.as_ref(), id, &name, &stored),
+            None => crate::config::secrets::open(key.as_ref(), &name, &stored),
+        }
+        .map_err(|_| {
+            invalid(format!(
+                "the backup's {} doesn't open with its secrets.key",
+                label()
+            ))
+        })?;
     }
     Ok(())
 }

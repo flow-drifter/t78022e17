@@ -2686,11 +2686,11 @@ async function verifyCleanSignOut(page, wrongPassword, validPassword) {
   await page.getByRole("heading", { name: "Sign in to Picket" }).waitFor();
   assert.equal(await page.getByText("Sign-out failed").count(), 0);
 
-  await page.getByLabel("Password").fill(wrongPassword);
+  await page.getByLabel("Password", { exact: true }).fill(wrongPassword);
   await page.getByRole("button", { name: "Sign in" }).click();
   await page.getByText("The password is wrong.").waitFor();
 
-  await page.getByLabel("Password").fill(validPassword);
+  await page.getByLabel("Password", { exact: true }).fill(validPassword);
   await page.getByRole("button", { name: "Sign in" }).click();
   await page.getByRole("heading", { name: "Overview" }).waitFor();
 }
@@ -2801,7 +2801,7 @@ test("downloads a live backup archive, recovers offline with preserved admin pas
   const staleSignOutTab = await staleContext.newPage();
   staleSignOutTab.setDefaultTimeout(20_000);
   await staleSignOutTab.goto(adminUrl + "/");
-  await staleSignOutTab.getByLabel("Password").fill(pwCurrent);
+  await staleSignOutTab.getByLabel("Password", { exact: true }).fill(pwCurrent);
   await staleSignOutTab.getByRole("button", { name: "Sign in" }).click();
   await staleSignOutTab.getByRole("heading", { name: "Overview" }).waitFor();
 
@@ -2841,11 +2841,11 @@ test("downloads a live backup archive, recovers offline with preserved admin pas
 
   // 5. Open tab observes session expiry after recovery, rejects the pre-backup password, and accepts pwCurrent.
   await openTab.getByRole("heading", { name: "Session expired" }).waitFor();
-  await openTab.getByLabel("Password").fill(pwBefore);
+  await openTab.getByLabel("Password", { exact: true }).fill(pwBefore);
   await openTab.getByRole("button", { name: "Sign in" }).click();
   await openTab.getByText("The password is wrong.").waitFor();
 
-  await openTab.getByLabel("Password").fill(pwCurrent);
+  await openTab.getByLabel("Password", { exact: true }).fill(pwCurrent);
   await openTab.getByRole("button", { name: "Sign in" }).click();
   await openTab.getByRole("heading", { name: "Session expired" }).waitFor({ state: "detached" });
 
@@ -2921,7 +2921,7 @@ test("downloads a live backup archive, recovers offline with preserved admin pas
 
   // 7. Check clean sign-out separately on both the stale-dataset tab (exempt from 409 dataset_replaced) and the reloaded tab.
   await staleSignOutTab.getByRole("heading", { name: "Session expired" }).waitFor();
-  await staleSignOutTab.getByLabel("Password").fill(pwCurrent);
+  await staleSignOutTab.getByLabel("Password", { exact: true }).fill(pwCurrent);
   await staleSignOutTab.getByRole("button", { name: "Sign in" }).click();
   await staleSignOutTab.getByText("Core data replaced").waitFor();
   const staleSignOut = staleSignOutTab.waitForResponse(
