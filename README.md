@@ -105,16 +105,16 @@ rules, including for IPv6. Check every published port if using a container.
 | Monitoring collectors (9464, disabled by default) | Metrics only |
 | Picket edges (7443) | Mutually authenticated edge API |
 
-Core also needs outbound DoT (TCP 853) and DoH (TCP 443) to the members of the upstream groups it
-queries itself: its resolver, DNSSEC validation, the cross-check and `dns` lookup providers. Behind
-a UniFi gateway running a Picket edge, the edge blocks that traffic as soon as it connects to the
-controller. Create Core's `ALLOW` rule in UniFi first (`docs/unifi-controller.md`, "First
-connection").
-
 These are the default ports. Set bind addresses and ports in Administration → Core ports and binds (and metrics under Settings → Metrics endpoint),
 then restart Core. Give each service a distinct port and update client URLs
 when changing a port. With a certificate from files, check that it covers the
 host in the generated download or metrics URL.
+
+Core also needs outbound DoT (TCP 853) and DoH (TCP 443) to the members of the upstream groups it
+queries itself: its resolver, DNSSEC validation, the cross-check and lookup providers. Behind a
+UniFi gateway running a Picket edge, the edge blocks that traffic as soon as it connects to the
+controller. Create Core's `ALLOW` rule in UniFi first (`docs/unifi-controller.md`, "First
+connection").
 
 For local recovery, check the host firewall before broadening the bind
 addresses. Stop Core and run `picket-core reset-listeners --data-dir /path/to/data`.
