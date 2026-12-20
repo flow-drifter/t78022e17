@@ -132,7 +132,7 @@ function TimingRow({
   origin = 0,
   tone = "",
   wait,
-}: {
+}: Readonly<{
   title: string;
   outcome?: string;
   start: number;
@@ -141,7 +141,7 @@ function TimingRow({
   origin?: number;
   tone?: string;
   wait?: number;
-}) {
+}>) {
   const safeScale = Math.max(1, scale);
   const pos = (us: number) => `${Math.min(100, Math.max(0, (100 * (us - origin)) / safeScale))}%`;
   const widthOf = (us: number) => `${Math.min(100, Math.max(0, (100 * us) / safeScale))}%`;
@@ -169,10 +169,10 @@ function TimingRow({
 function LiveQueryTimeline({
   detail,
   providerNames,
-}: {
+}: Readonly<{
   detail: LogDetail;
   providerNames: ReadonlyMap<string, string>;
-}) {
+}>) {
   const trace = detail.trace ?? null;
   const asyncWf = detail.async_waterfall ?? null;
   const total = totalDurationUs(detail);
@@ -201,12 +201,12 @@ function LiveQueryTimeline({
     saveBlob(blob, `picket-timeline-${detail.id}.json`);
   }
 
-  const groups = [
+  const groups: readonly [string, readonly string[]][] = [
     ["Request handling", ["admission", "query_filter", "answer_cache"]],
     ["Upstream DNS", ["resolution", "upstream_attempt"]],
     ["Inline lookup providers", ["provider"]],
     ["Reply to client", ["response_checks", "firewall", "reply"]],
-  ] as const;
+  ];
   const knownOps = new Set<string>(groups.flatMap(([, ops]) => [...ops]));
   const otherSpans = trace ? trace.spans.filter((s) => !knownOps.has(s.operation)) : [];
 
@@ -240,7 +240,7 @@ function LiveQueryTimeline({
               <span>Duration</span>
             </div>
             {groups.map(([heading, ops]) => {
-              const rows = trace.spans.filter((s) => ops.some((op) => op === s.operation));
+              const rows = trace.spans.filter((s) => ops.includes(s.operation));
               const send = heading === "Reply to client" ? trace.delivery : null;
               const delivery = send ? deliveryPresentation(send.outcome) : null;
               if (rows.length === 0 && !send) return null;
@@ -384,13 +384,13 @@ function DecodedMessageSection({
   records,
   flagged,
   note,
-}: {
+}: Readonly<{
   title: string;
   message: DecodedMessage | null | undefined;
   records: readonly string[];
   flagged: ReadonlySet<string>;
   note?: string;
-}) {
+}>) {
   const show = (t: string) => displayText(t, flagged);
   const rrKey = (rr: DecodedMessage["answer"][number]) => `${rr.name}|${rr.type}|${rr.ttl}|${rr.data}`;
   const answers = message ? keyedEntries(message.answer, rrKey) : [];
@@ -462,7 +462,7 @@ function BundleHeadExplain({
   clientMac,
   sourceAddr,
   tags,
-}: {
+}: Readonly<{
   bundleId: string;
   name: string;
   recordedHead: string | null | undefined;
@@ -470,7 +470,7 @@ function BundleHeadExplain({
   clientMac: string | null | undefined;
   sourceAddr: string;
   tags: string | null | undefined;
-}) {
+}>) {
   const [mode, setMode] = useState<"idle" | "recorded" | "current">("idle");
   const headParam = mode === "recorded" ? (recordedHead ?? undefined) : undefined;
 
@@ -554,7 +554,7 @@ function formatOutcome(outcome: unknown): string {
   return displayValue(outcome);
 }
 
-function ExplainResultView({ data }: { data: Explanation }) {
+function ExplainResultView({ data }: Readonly<{ data: Explanation }>) {
   const rep = data.represents;
   const repLabel =
     rep.kind === "head"
@@ -586,10 +586,10 @@ function ExplainResultView({ data }: { data: Explanation }) {
 function DnssecQuerySection({
   answerId,
   flagged,
-}: {
+}: Readonly<{
   answerId: string | null | undefined;
   flagged: ReadonlySet<string>;
-}) {
+}>) {
   const [expanded, setExpanded] = useState<{ answerId: string; id: number } | null>(null);
   const expandedId = answerId && expanded?.answerId === answerId ? expanded.id : null;
 
@@ -888,13 +888,13 @@ function QueryChecksSection({
   knownProviders,
   flagged,
   go,
-}: {
+}: Readonly<{
   detail: LogDetail;
   providerNames: ReadonlyMap<string, string>;
   knownProviders: ReadonlySet<string>;
   flagged: ReadonlySet<string>;
   go: Go;
-}) {
+}>) {
   const checkRows: FactRow[] = [];
   if (detail.wire_check) checkRows.push({ label: "Wire check", value: escapeControl(detail.wire_check) });
   if (detail.cold_check) checkRows.push({ label: "Cold lookup check", value: escapeControl(detail.cold_check) });
@@ -969,11 +969,11 @@ function ExpiredQueryNotice({
   recordId,
   coverage,
   go,
-}: {
+}: Readonly<{
   recordId: string;
   coverage: Coverage | undefined;
   go: Go;
-}) {
+}>) {
   const retained = coverage?.query_logs.retained_from;
   return (
     <div className="tab-body">

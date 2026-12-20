@@ -68,17 +68,20 @@ function skipValue(s: string, i: number): number {
   if (c === '"') return skipString(s, i);
   if (c === "{" || c === "[") {
     let depth = 0;
-    for (let j = i; j < s.length; j++) {
+    let j = i;
+    while (j < s.length) {
       const d = s[j];
       if (d === '"') {
         j = skipString(s, j);
         if (j < 0) return -1;
-        j--;
-      } else if (d === "{" || d === "[") depth++;
+        continue;
+      }
+      if (d === "{" || d === "[") depth++;
       else if (d === "}" || d === "]") {
         depth--;
         if (depth === 0) return j + 1;
       }
+      j++;
     }
     return -1;
   }

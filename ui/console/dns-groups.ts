@@ -61,9 +61,9 @@ export function validateDnsGroups(data: Routes, settings: Settings) {
   const { groups, servers, encrypted, lookupProblem } = dnsGroups(data);
   for (const group of groups) {
     const problem = forwardingGroupProblem(group.upstreams, servers);
-    if (problem) throw Error("Check " + group.name + ". The group " + problem.replace(/^it /, "") + ".");
+    if (problem) throw new Error("Check " + group.name + ". The group " + problem.replace(/^it /, "") + ".");
     if (group.proxy && groupTransport(group.upstreams, servers) === "plain")
-      throw Error(group.name + " requires encrypted upstreams to use a proxy.");
+      throw new Error(group.name + " requires encrypted upstreams to use a proxy.");
   }
   // Provider overlap pauses cross-checks. Invalid transports and unreachable proxies still reject the edit.
   for (const [group, name] of [
@@ -72,9 +72,9 @@ export function validateDnsGroups(data: Routes, settings: Settings) {
     [settings.crosscheck?.group, "Independent DNS check"],
   ] as const)
     if (group && !encrypted.some((g) => g.id === group))
-      throw Error(name + " requires an encrypted upstream group reachable from Core.");
+      throw new Error(name + " requires an encrypted upstream group reachable from Core.");
   for (const provider of data.lookups) {
     const problem = lookupProblem(provider.values);
-    if (problem) throw Error(provider.name + " lookup provider. " + problem);
+    if (problem) throw new Error(provider.name + " lookup provider. " + problem);
   }
 }

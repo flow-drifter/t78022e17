@@ -321,7 +321,7 @@ function keyedHistoryItems(entries: readonly AlertDetail["history"][number][]) {
   });
 }
 
-function ResolutionNote({ kindInfo }: { kindInfo: AlertKindView | undefined }) {
+function ResolutionNote({ kindInfo }: Readonly<{ kindInfo: AlertKindView | undefined }>) {
   if (!kindInfo) return null;
   if (kindInfo.resolves.how === "by_hand") {
     return <p>Resolves manually after review. A later matching event can reopen it.</p>;
@@ -338,13 +338,13 @@ function AlertHistoryPanel({
   keepsEvidence,
   onSelectEvidenceRecord,
   go,
-}: {
+}: Readonly<{
   detail: AlertDetail;
   edges: EdgeView[] | undefined;
   keepsEvidence: boolean;
   onSelectEvidenceRecord: (recordId: string) => void;
   go: Go;
-}) {
+}>) {
   const { alert, history, history_dropped } = detail;
   const edge = edges?.find((e) => e.id === alert.edge);
   const reversed = useMemo(() => keyedHistoryItems([...history].reverse()), [history]);
@@ -418,11 +418,11 @@ function ActivationFailureSection({
   alert,
   edges,
   go,
-}: {
+}: Readonly<{
   alert: Alert;
   edges: EdgeView[] | undefined;
   go: Go;
-}) {
+}>) {
   const d = parseActivationDetails(alert.details);
   const edgeId = alert.edge ?? d.edge;
   const edge = edges?.find((e) => e.id === edgeId);
@@ -1308,11 +1308,11 @@ function AlertStateAction({
   alert,
   busy,
   onAction,
-}: {
+}: Readonly<{
   alert: Alert;
   busy: boolean;
   onAction: (kind: "resolve" | "reopen", id: number) => void;
-}) {
+}>) {
   if (alert.state === "open") {
     return (
       <ActionHint hint="Mark this alert as resolved. It can return if the cause continues.">
@@ -1452,7 +1452,7 @@ function AlertInspectorBody({
   tab,
   setTab,
   go,
-}: {
+}: Readonly<{
   validId: boolean;
   detail: AlertDetail | undefined;
   isPending: boolean;
@@ -1471,7 +1471,7 @@ function AlertInspectorBody({
   tab: string;
   setTab: SelectTab;
   go: Go;
-}) {
+}>) {
   if (!validId) {
     return (
       <div className="tab-body">
@@ -1623,13 +1623,13 @@ export function LiveAlertInspector({
   setTab,
   go,
   dismiss,
-}: {
+}: Readonly<{
   alertId: string;
   tab: string;
   setTab: SelectTab;
   go: Go;
   dismiss: () => void;
-}) {
+}>) {
   const { notify } = useLiveSession();
   const edgesQuery = useEdges();
   const kindsQuery = useAlertKinds();
@@ -1743,7 +1743,10 @@ function matchesAlertSearch(alert: Alert, needle: string): boolean {
     .some((v) => v.toLowerCase().includes(rawNeedle));
 }
 
-function asAlertState(value: string | undefined): "all" | "open" | "resolved" {
+type AlertStateFilter = "all" | "open" | "resolved";
+type AlertAreaFilter = "all" | "health" | "lists" | "traffic";
+
+function asAlertState(value: string | undefined): AlertStateFilter {
   if (value === "open" || value === "resolved") return value;
   return "all";
 }
@@ -1753,7 +1756,7 @@ function asAlertSeverityFilter(value: string | undefined): "all" | AlertSeverity
   return "all";
 }
 
-function asAlertAreaFilter(value: string | undefined): "all" | "health" | "lists" | "traffic" {
+function asAlertAreaFilter(value: string | undefined): AlertAreaFilter {
   if (value === "health" || value === "lists" || value === "traffic") return value;
   return "all";
 }
@@ -1767,16 +1770,16 @@ function AlertsFilterBar({
   onSeverityChange,
   onAreaChange,
   onSearchChange,
-}: {
-  stateFilter: "all" | "open" | "resolved";
+}: Readonly<{
+  stateFilter: AlertStateFilter;
   severityFilter: "all" | AlertSeverity;
-  areaFilter: "all" | "health" | "lists" | "traffic";
+  areaFilter: AlertAreaFilter;
   search: string;
-  onStateChange: (v: "all" | "open" | "resolved") => void;
+  onStateChange: (v: AlertStateFilter) => void;
   onSeverityChange: (v: "all" | AlertSeverity) => void;
-  onAreaChange: (v: "all" | "health" | "lists" | "traffic") => void;
+  onAreaChange: (v: AlertAreaFilter) => void;
   onSearchChange: (v: string) => void;
-}) {
+}>) {
   return (
     <div className="log-tools">
       <Choice
@@ -1787,7 +1790,7 @@ function AlertsFilterBar({
           { value: "open", label: "Open" },
           { value: "resolved", label: "Resolved" },
         ]}
-        onChange={(v) => onStateChange(v as "all" | "open" | "resolved")}
+        onChange={(v) => onStateChange(v as AlertStateFilter)}
       />
       <Choice
         label="Alert severity"
@@ -1809,7 +1812,7 @@ function AlertsFilterBar({
           { value: "lists", label: "Lists" },
           { value: "traffic", label: "Traffic" },
         ]}
-        onChange={(v) => onAreaChange(v as "all" | "health" | "lists" | "traffic")}
+        onChange={(v) => onAreaChange(v as AlertAreaFilter)}
       />
       <ListSearch label="Filter loaded alerts" value={search} onChange={(e) => onSearchChange(e.target.value)} />
     </div>
@@ -1819,10 +1822,10 @@ function AlertsFilterBar({
 function AlertCountsBar({
   counts,
   stateFilter,
-}: {
+}: Readonly<{
   counts: AlertCounts | undefined;
-  stateFilter: "all" | "open" | "resolved";
-}) {
+  stateFilter: AlertStateFilter;
+}>) {
   if (!counts) return null;
   const crit = counts.by_severity.critical ?? 0;
   const warn = counts.by_severity.warning ?? 0;

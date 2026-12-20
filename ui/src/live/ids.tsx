@@ -80,11 +80,11 @@ function CoverageTableRows({
   items,
   knownFeeds,
   go,
-}: {
+}: Readonly<{
   items: readonly SuricataCoverageItem[];
   knownFeeds: ReadonlySet<string>;
   go: Go;
-}) {
+}>) {
   return (
     <>
       {items.map((item) => {
@@ -122,12 +122,12 @@ function CoveragePager({
   cursorStackLength,
   onPrev,
   onNext,
-}: {
+}: Readonly<{
   page: SuricataCoveragePage;
   cursorStackLength: number;
   onPrev: () => void;
   onNext: () => void;
-}) {
+}>) {
   const start = cursorStackLength * COVERAGE_PAGE_LIMIT + (page.items.length > 0 ? 1 : 0);
   const end = cursorStackLength * COVERAGE_PAGE_LIMIT + page.items.length;
   return (
@@ -150,7 +150,7 @@ function CoveragePager({
   );
 }
 
-export function LiveSuricataCoverage({ bundleId, go }: { bundleId: string; go: Go }) {
+export function LiveSuricataCoverage({ bundleId, go }: Readonly<{ bundleId: string; go: Go }>) {
   const bundlesQuery = useEntities("bundles");
   const feedsQuery = useEntities("feeds");
   const [kind, setKind] = useState<"" | "omitted" | "narrowed">("");
@@ -309,13 +309,13 @@ function GeneratedArchiveSection({
   onToggleSuricata,
   busy,
   go,
-}: {
+}: Readonly<{
   bundle: BundleDef;
   detail: BundleDetail | undefined;
   onToggleSuricata: (enabled: boolean) => void;
   busy: boolean;
   go: Go;
-}) {
+}>) {
   const { identity } = useLiveSession();
   const bundleId = bundle.id ?? "";
   const enabled = Boolean(bundle.suricata_rules);
@@ -400,7 +400,7 @@ function GeneratedArchiveSection({
   );
 }
 
-export function LiveIdsPage({ selectedId, go }: { selectedId?: string; go: Go }) {
+export function LiveIdsPage({ selectedId, go }: Readonly<{ selectedId?: string; go: Go }>) {
   const { identity, notify } = useLiveSession();
   const bundlesQuery = useEntities("bundles");
   const statusesQuery = useBundleStatuses();

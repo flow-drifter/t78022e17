@@ -171,7 +171,7 @@ try {
   const report = await exportQueries();
   assert.deepEqual(report.filters, { trial: [{ profile: "default", bundle: "block-social-trial" }] });
   assert.equal(report.queries.length, hits);
-  assert.equal(Date.parse(report.range.to) - Date.parse(report.range.from), 24 * 3600_000);
+  assert.equal(Date.parse(report.range.to) - Date.parse(report.range.from), 24 * 3_600_000);
   for (const log of report.queries) {
     assert.ok(report.range.from <= log.ts && log.ts < report.range.to);
     assert.ok(Array.isArray(log.answers));
@@ -293,7 +293,7 @@ try {
   await tab("Settings");
   await click("Import");
   await choose("Mode", "Replace");
-  const hidden = "\\u{202e}\\u{200b}\\x01";
+  const hidden = String.raw`\u{202e}\u{200b}\x01`;
   const raw = "! Header\u202e\u200b\x01\r\n\r\n   ||new.example^  \r\n! Keep me\n||other.example^\n\n! End";
   await click("File");
   assert.doesNotMatch(await at(".inspector").innerText(), /4 MiB/);

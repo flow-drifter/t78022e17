@@ -267,7 +267,7 @@ try {
       await page.keyboard.press("Tab");
       const onInactive = await page
         .locator('.time-picker .option[aria-pressed="false"]')
-        .evaluateAll((els) => els.some((el) => document.activeElement === el));
+        .evaluateAll((els) => els.includes(document.activeElement));
       if (onInactive) break;
     }
     const timeOptions = await page.locator(".time-picker .option").evaluateAll((els) =>
@@ -458,7 +458,7 @@ try {
       .replaceAll("Download timed out after 30 seconds.", "Timeout\u202e\u0085")
       .replaceAll(packet.toString("base64"), "invalid-base64!"));
     await page.goto(file.href + "#stores/home-ca");
-    assert.equal(await panel.locator(".certificate-row bdi").first().innerText(), "Home\\u{202e}\\u{200b} CA");
+    assert.equal(await panel.locator(".certificate-row bdi").first().innerText(), String.raw`Home\u{202e}\u{200b} CA`);
     await page.goto(file.href + "#alerts/102/evidence");
     await panel.getByText("malware-c2[.]example[.]org", { exact: true }).first().waitFor();
     const download = page.waitForEvent("download");
@@ -467,9 +467,9 @@ try {
     assert.equal(raw.evidence.items[0].response, "invalid-base64!");
     await page.goto(file.href + "#providers/partner-threats");
     await panel.locator("summary").filter({ hasText: "Previous checks" }).click();
-    assert.equal(await panel.getByText("Timeout\\u{202e}\\x85", { exact: true }).count(), 3);
+    assert.equal(await panel.getByText(String.raw`Timeout\u{202e}\x85`, { exact: true }).count(), 3);
     await page.goto(file.href + "#providers/hagezi/files");
-    const path = "examples/community\\u{202e}\\u{200b}.rules";
+    const path = String.raw`examples/community\u{202e}\u{200b}.rules`;
     await field("Select " + path).check();
     await button("File actions (1 selected)").click();
     await button("Create feeds").click();

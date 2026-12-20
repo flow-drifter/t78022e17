@@ -193,7 +193,7 @@ try {
   await core.locator("summary").click();
   const filter = core.getByRole("group", { name: "Filter resource usage" });
   const values = async () => core.locator(".edge-metric .section-title time").evaluateAll((labels) =>
-    labels.map((label) => parseFloat(label.textContent.replaceAll(",", ""))));
+    labels.map((label) => Number.parseFloat(label.textContent.replaceAll(",", ""))));
   const totals = await values();
   assert.equal(totals.length, 3);
   assert.ok(totals.every((n) => n > 0));

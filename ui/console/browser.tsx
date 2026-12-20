@@ -8,8 +8,8 @@ import { BROWSER_LIST_VARIANTS } from "../src/lib/terms";
 import { Choice, Note, profileOptions } from "./shared";
 import type { Data } from "./model";
 
-function BrowserLists({ data }: { data: Data }) {
-  const [selected, select] = useState(() => data.profiles.find((p) => data.browserLists(p))?.id);
+function BrowserLists({ data }: Readonly<{ data: Data }>) {
+  const [selected, setSelected] = useState(() => data.profiles.find((p) => data.browserLists(p))?.id);
   const [variant, setVariant] = useState<(typeof BROWSER_LIST_VARIANTS)[number]>(BROWSER_LIST_VARIANTS[0]);
   const profile = data.profiles.find((p) => p.id === selected) ?? data.profiles[0];
   if (!profile) return <p>Create a profile to get a browser list.</p>;
@@ -17,7 +17,7 @@ function BrowserLists({ data }: { data: Data }) {
   return (
     <>
       <div className="browser-controls">
-        <Choice label="Profile" value={profile.id} options={profileOptions(data)} onChange={select} />
+        <Choice label="Profile" value={profile.id} options={profileOptions(data)} onChange={setSelected} />
         {lists && (
           <fieldset className="segments" aria-label="Browser list">
             {BROWSER_LIST_VARIANTS.map((v) => (
@@ -40,7 +40,7 @@ function BrowserLists({ data }: { data: Data }) {
   );
 }
 
-export function BrowserIntegration({ data }: { data: Data }) {
+export function BrowserIntegration({ data }: Readonly<{ data: Data }>) {
   const dns = encryptedDns(data.settings.settings);
   return (
     <div className="browser-integration">

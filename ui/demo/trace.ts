@@ -35,8 +35,10 @@ function answerSteps(r: LogRecord, first: number): Step[] {
   if (!u.cached) {
     const outcome = u.cause ?? "answer";
     const parent = first + steps.length;
-    steps.push(step("resolution", u.ms * 1000, outcome, { source: u.group, beside: true }));
-    steps.push(step("upstream_attempt", u.ms * 1000, outcome, { parent, source: u.upstream ?? "cloudflare--dot-v4a", role: "primary" }));
+    steps.push(
+      step("resolution", u.ms * 1000, outcome, { source: u.group, beside: true }),
+      step("upstream_attempt", u.ms * 1000, outcome, { parent, source: u.upstream ?? "cloudflare--dot-v4a", role: "primary" }),
+    );
   }
   if (r.decision === "allow") steps.push(step("response_checks", 5, "pass"), step("firewall", 4, "allowed"));
   return steps;

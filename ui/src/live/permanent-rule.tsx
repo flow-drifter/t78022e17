@@ -469,11 +469,11 @@ function RuleReachSummary({
   action,
   reach,
   uncovered,
-}: {
+}: Readonly<{
   action: Action;
   reach: RuleReach;
   uncovered: RuleReach["profiles"];
-}) {
+}>) {
   const block = action === "block";
   return (
     <>
@@ -582,12 +582,12 @@ function ReachChangedNotice({
   fallbackChoice,
   overriddenReason,
   onPin,
-}: {
+}: Readonly<{
   activeChoice: ManualRuleDestination | undefined;
   fallbackChoice: ManualRuleDestination | undefined;
   overriddenReason: string | null;
   onPin: (choice: ManualRuleDestination) => void;
-}) {
+}>) {
   let actionControl = undefined;
   if (activeChoice) {
     actionControl = (
@@ -621,13 +621,13 @@ function DestinationPicker({
   choosing,
   onStartChoosing,
   onSelect,
-}: {
+}: Readonly<{
   activeChoice: ManualRuleDestination;
   choices: readonly ManualRuleDestination[];
   choosing: boolean;
   onStartChoosing: () => void;
   onSelect: (choice: ManualRuleDestination) => void;
-}) {
+}>) {
   return (
     <div className="rule-destination">
       <span>Save to</span>
@@ -799,7 +799,7 @@ function PermanentRuleDialogBody({
   choosing,
   onStartChoosing,
   onPin,
-}: {
+}: Readonly<{
   cleanName: string;
   ruleType: PermanentRuleType;
   line: string;
@@ -814,7 +814,7 @@ function PermanentRuleDialogBody({
   choosing: boolean;
   onStartChoosing: () => void;
   onPin: (choice: ManualRuleDestination) => void;
-}) {
+}>) {
   const ready = !rewriteState.checking && !rewriteState.error;
   return (
     <>
@@ -878,7 +878,7 @@ export function LivePermanentRule({
   log,
   blockingReach,
   expiresAt,
-}: {
+}: Readonly<{
   action: Action;
   name: string;
   literalRule?: string;
@@ -886,7 +886,7 @@ export function LivePermanentRule({
   blockingReach?: RuleReach;
   /** Optional expiry timestamp of a temporary allow being promoted, revalidated before write. */
   expiresAt?: string | null;
-}) {
+}>) {
   const { notify } = useLiveSession();
   const qc = useQueryClient();
   const feedsQuery = useEntities("feeds");

@@ -77,12 +77,12 @@ function RefList({
   items,
   emptyText,
   go,
-}: {
+}: Readonly<{
   title: string;
   items: readonly RefItem[];
   emptyText: string;
   go: Go;
-}) {
+}>) {
   return (
     <Section title={title}>
       {items.length === 0 ? (
@@ -116,13 +116,13 @@ export function LiveReferences({
   go,
   showUses = true,
   emptyUsedBy = "Not referenced by any saved resource.",
-}: {
+}: Readonly<{
   kind: RefEntityKind;
   id: string;
   go: Go;
   showUses?: boolean;
   emptyUsedBy?: string;
-}) {
+}>) {
   const query = useReferences(kind, id);
   if (query.isPending) {
     return (
@@ -173,11 +173,11 @@ export function ResourceAlertsSection({
   alerts,
   go,
   title = "Operational alerts",
-}: {
+}: Readonly<{
   alerts: readonly Alert[];
   go: Go;
   title?: string;
-}) {
+}>) {
   if (alerts.length === 0) return null;
   return (
     <Section title={title}>
@@ -295,7 +295,7 @@ export function LiveDeleteSection({
   referencesError,
   disabledReason,
   onDelete,
-}: {
+}: Readonly<{
   noun: string;
   name: string;
   references: References | undefined;
@@ -303,7 +303,7 @@ export function LiveDeleteSection({
   referencesError?: boolean;
   disabledReason?: string;
   onDelete: () => Promise<void>;
-}) {
+}>) {
   const [confirming, setConfirming] = useState(false);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");

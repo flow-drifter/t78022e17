@@ -6,11 +6,11 @@ export function ActionHint({
   hint,
   children,
   disabled = false,
-}: {
+}: Readonly<{
   hint: ReactNode;
   children: ReactElement;
   disabled?: boolean;
-}) {
+}>) {
   const description = useId();
   if (!hint) return children;
   if (disabled) return <TouchHint hint={hint}>{children}</TouchHint>;

@@ -9,9 +9,10 @@ try {
   const base = new URL("../../target/console/Picket.html", import.meta.url).href;
   const at = (selector) => page.locator(selector);
   const show = (route) => page.goto(base + "#" + route);
-  async function openTab(target, options = { button: "middle" }) {
+  async function openTab(target, options) {
+    const clickOptions = options ?? { button: "middle" };
     const original = page.url();
-    const [tab] = await Promise.all([page.context().waitForEvent("page"), target.click(options)]);
+    const [tab] = await Promise.all([page.context().waitForEvent("page"), target.click(clickOptions)]);
     await tab.locator(".workspace").waitFor();
     assert.equal(page.url(), original);
     return tab;

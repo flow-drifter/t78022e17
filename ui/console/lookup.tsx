@@ -41,7 +41,7 @@ export function validateHeader(v: Values) {
     (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(String(v.header)) ||
       /^(host|content-length|transfer-encoding|connection|upgrade|te)$/i.test(String(v.header)))
   )
-    throw Error("Choose a valid HTTP header that the client does not set.");
+    throw new Error("Choose a valid HTTP header that the client does not set.");
 }
 export function normalizeLookupRules(rules: DnsRule[]): DnsRule[] {
   const next = rules.map((rule) => {
@@ -68,19 +68,19 @@ function isValidConditionValue(key: Condition, value: string) {
 
 function validateLookupRule(rule: DnsRule, index: number) {
   const prefix = `Rule ${index + 1} — `;
-  if (!Object.keys(rule.when).length) throw Error(prefix + "Add a condition.");
+  if (!Object.keys(rule.when).length) throw new Error(prefix + "Add a condition.");
   for (const key of keys) {
     const value = rule.when[key];
     if (value !== undefined && !isValidConditionValue(key, value)) {
-      throw Error(prefix + "Check “" + conditions[key][0] + "”.");
+      throw new Error(prefix + "Check “" + conditions[key][0] + "”.");
     }
   }
 }
 
 export function validateLookup(data: Data, v: Values, rules: DnsRule[]): DnsRule[] {
   const problem = dnsGroups(data).lookupProblem(v);
-  if (problem) throw Error(problem);
-  if (v.test && !domain(String(v.test))) throw Error("Enter a valid self-test name.");
+  if (problem) throw new Error(problem);
+  if (v.test && !domain(String(v.test))) throw new Error("Enter a valid self-test name.");
   if (v.module === "http_json") {
     validateHeader(v);
     return rules;
@@ -114,8 +114,8 @@ function ruleSummary({ when }: DnsRule) {
   return parts.join(" · ") || "New rule";
 }
 
-export function VerdictRules({ rules, change }: { rules: DnsRule[]; change: (rules: DnsRule[]) => void }) {
-  const [active, edit] = useState<string>();
+export function VerdictRules({ rules, change }: Readonly<{ rules: DnsRule[]; change: (rules: DnsRule[]) => void }>) {
+  const [active, setActive] = useState<string>();
   return (
     <div className="verdict-rules">
       <p>First match wins. Each condition must match. Separate multiple values with commas.</p>
@@ -139,7 +139,7 @@ export function VerdictRules({ rules, change }: { rules: DnsRule[]; change: (rul
                 aria-label={editing ? `Finish editing rule ${i + 1}` : `Edit rule ${i + 1}, ${summary}, ${rule.verdict}`}
                 aria-expanded={editing}
                 aria-controls={editing ? "rule-" + rule.id : undefined}
-                onClick={() => edit(editing ? undefined : rule.id)}
+                onClick={() => setActive(editing ? undefined : rule.id)}
               >
                 {editing ? <Check size={14} /> : <Pencil size={14} />}
                 <span title={editing ? undefined : summary}>
@@ -211,7 +211,7 @@ export function VerdictRules({ rules, change }: { rules: DnsRule[]; change: (rul
                   className="text-link red"
                   onClick={() => {
                     change(rules.filter((_, n) => n !== i));
-                    edit(undefined);
+                    setActive(undefined);
                   }}
                 >
                   Remove rule
@@ -227,7 +227,7 @@ export function VerdictRules({ rules, change }: { rules: DnsRule[]; change: (rul
           className="text-link"
           onClick={() => {
             const id = ruleId();
-            edit(id);
+            setActive(id);
             change([...rules, { id, verdict: "block", when: {} }]);
           }}
         >
@@ -278,7 +278,7 @@ function lookupRangeAction(resetZoom: (() => void) | undefined, range: DetailPro
   return undefined;
 }
 
-export function LookupOverview({ item, ctx }: { item: Entry; ctx: DetailProps }) {
+export function LookupOverview({ item, ctx }: Readonly<{ item: Entry; ctx: DetailProps }>) {
   const { id } = item;
   const { range, go, data } = ctx;
   // A background verdict can differ from the answer the client already received.
@@ -328,7 +328,7 @@ export function LookupOverview({ item, ctx }: { item: Entry; ctx: DetailProps })
   );
 }
 
-function LookupActions({ item, ctx }: { item: Entry; ctx: DetailProps }) {
+function LookupActions({ item, ctx }: Readonly<{ item: Entry; ctx: DetailProps }>) {
   const { data, demo, changed } = ctx;
   const [scope, setScope] = useState("");
   const { last, flush } = demo.lookupStatus.get(item.id) ?? {};

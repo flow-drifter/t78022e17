@@ -451,7 +451,7 @@ function useSignOut(sessionState: SessionState, notify: (message: string) => voi
   );
 }
 
-function LiveSessionInner({ children }: { children: ReactNode }) {
+function LiveSessionInner({ children }: Readonly<{ children: ReactNode }>) {
   const sessionState = useSyncExternalStore(
     (cb) => session.subscribe(cb),
     () => session.get(),
@@ -538,7 +538,7 @@ function LiveSessionInner({ children }: { children: ReactNode }) {
   return <LiveSessionContext.Provider value={value}>{children}</LiveSessionContext.Provider>;
 }
 
-export function LiveProvider({ queryClient, children }: { queryClient?: QueryClient; children: ReactNode }) {
+export function LiveProvider({ queryClient, children }: Readonly<{ queryClient?: QueryClient; children: ReactNode }>) {
   const [defaultClient] = useState(() => queryClient ?? makeQueryClient());
   const qc = queryClient ?? defaultClient;
   return (

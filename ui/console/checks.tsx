@@ -9,9 +9,9 @@ import { useListPage } from "./table";
 
 const checksPerPage = 5;
 
-function HistoryList<T extends { id: number }>({ rows, noun, render }: {
+function HistoryList<T extends { id: number }>({ rows, noun, render }: Readonly<{
   rows: T[]; noun: string; render: (row: T) => ReactNode;
-}) {
+}>) {
   const { items, pager } = useListPage(rows, noun, checksPerPage);
   return <div className="check-history">
     <ol>
@@ -46,7 +46,7 @@ function checkOutcomeLabel(last: CheckView | undefined, failed: boolean, failure
   return failed ? failure : "Successful";
 }
 
-export function FeedHistory({ demo, feed }: { demo: Session; feed: Feed }) {
+export function FeedHistory({ demo, feed }: Readonly<{ demo: Session; feed: Feed }>) {
   const rows = demo.feedUpdates(feed);
   if (!rows.length) return null;
   return <SettingsGroup title="Recent updates" summary={relativeTime(rows[0]?.updated_at, undefined, { inline: true })} icon={RotateCcwClock}>
@@ -65,14 +65,14 @@ export function FeedHistory({ demo, feed }: { demo: Session; feed: Feed }) {
   </SettingsGroup>;
 }
 
-export function CheckResults({ rows, facts = [], title, failure = "Failed", details, children }: {
+export function CheckResults({ rows, facts = [], title, failure = "Failed", details, children }: Readonly<{
   rows: CheckView[];
   facts?: readonly FactRow[];
   title?: string;
   failure?: string;
   details?: ReactNode;
   children?: ReactNode;
-}) {
+}>) {
   const [last, ...older] = rows;
   const failed = last?.ok === false;
   const lastSuccess = older.find((row) => row.ok);

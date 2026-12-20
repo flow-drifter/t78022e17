@@ -63,10 +63,10 @@ function trialUnavailableReason(
 export function LiveStartTrial({
   feed,
   go,
-}: {
+}: Readonly<{
   feed: FeedDef & { id: string };
   go: Go;
-}) {
+}>) {
   const { notify } = useLiveSession();
   const profilesQuery = useEntities("profiles");
   const bundlesQuery = useEntities("bundles");
@@ -187,7 +187,7 @@ function TrialActionControls({
   revisionLoading,
   onReloadRevision,
   onDone,
-}: {
+}: Readonly<{
   profile: ProfileDef & { id: string };
   bundle: BundleDef & { id: string };
   bundles: readonly BundleDef[];
@@ -197,7 +197,7 @@ function TrialActionControls({
   revisionLoading: boolean;
   onReloadRevision: () => void;
   onDone?: (outcome: TrialOutcome) => void;
-}) {
+}>) {
   const { notify } = useLiveSession();
   const promoteTrial = usePromoteProfileTrial();
   const keepTrial = useKeepProfileTrial();
@@ -354,13 +354,13 @@ export function LiveBundleTrialCard({
   bundles,
   profiles,
   onDone,
-}: {
+}: Readonly<{
   profile: ProfileDef & { id: string };
   bundle: BundleDef & { id: string };
   bundles: readonly BundleDef[];
   profiles: readonly ProfileDef[];
   onDone?: (outcome: TrialOutcome) => void;
-}) {
+}>) {
   const [window, setWindow] = useState<"1h" | "6h" | "24h" | "72h">("24h");
   const resultsQuery = useTrialResults(profile.id, bundle.id, window);
   const resolvedQuery = useProfileResolvedRevision(profile.id, true);

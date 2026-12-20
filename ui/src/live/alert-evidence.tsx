@@ -707,7 +707,7 @@ function EvidenceCurrentFeedCheck({
   );
 }
 
-function CaptureRuleSection({ rule }: { rule: EvidenceRule }) {
+function CaptureRuleSection({ rule }: Readonly<{ rule: EvidenceRule }>) {
   const rows: FactRow[] = [
     // Never defang capture rules: show exact domain / IPs with control escaping only.
     { label: "Domain scope", value: <code className="rule">{escapeControl(rule.domain)}</code> },
@@ -1156,7 +1156,7 @@ function EvidenceCopyDetails({
   );
 }
 
-function WireExamplesSection({ examples }: { examples: readonly WireExample[] }) {
+function WireExamplesSection({ examples }: Readonly<{ examples: readonly WireExample[] }>) {
   const [decodeError, setDecodeError] = useState("");
   if (examples.length === 0) return null;
 
@@ -1208,11 +1208,11 @@ function EvidenceBreakdownSection({
   counts,
   incomplete,
   flagged,
-}: {
+}: Readonly<{
   counts: EvidenceView["counts"];
   incomplete: boolean;
   flagged: ReadonlySet<string>;
-}) {
+}>) {
   const byName = Object.entries(counts.name ?? {}).sort((a, b) => b[1] - a[1]);
   const byClient = Object.entries(counts.client ?? {}).sort((a, b) => b[1] - a[1]);
   if (byName.length === 0 && byClient.length === 0 && !incomplete) return null;
@@ -1322,14 +1322,14 @@ export function LiveAlertEvidence({
   selectedRecordId,
   onSelectRecord,
   go,
-}: {
+}: Readonly<{
   alert: Alert;
   keepsEvidence: boolean | undefined;
   flagged: ReadonlySet<string>;
   selectedRecordId: string | null;
   onSelectRecord: (recordId: string | null) => void;
   go: Go;
-}) {
+}>) {
   const qc = useQueryClient();
   const [deleted, setDeleted] = useState(false);
   const [exporting, setExporting] = useState(false);

@@ -12,8 +12,6 @@ import {
   Router,
   ScrollText,
   ServerCog,
-  ShieldAlert,
-  Trash2,
   X,
 } from "lucide-react";
 import { ApiError, StaleEntity, errorMessage } from "@/api/errors";
@@ -185,10 +183,10 @@ function CoreEnrolmentSection({ title = "Connect to Core" }: Readonly<{ title?: 
 function PendingKeysBanner({
   pending,
   onOpenNew,
-}: {
+}: Readonly<{
   pending: PendingEdge[];
   onOpenNew: () => void;
-}) {
+}>) {
   if (pending.length === 0) return null;
   return (
     <div className="log-gap">
@@ -433,11 +431,11 @@ function PendingKeyRow({
   item,
   onApproved,
   onDismissed,
-}: {
+}: Readonly<{
   item: PendingEdge;
   onApproved: (id?: string) => void;
   onDismissed: () => void;
-}) {
+}>) {
   const approve = useApprovePendingEdge();
   const dismiss = useDismissPendingEdge();
   const [name, setName] = useState(item.claimed_name || "");
@@ -501,7 +499,7 @@ function PendingKeyRow({
   );
 }
 
-function NewEdgeInspector({ go, dismiss }: { go: Go; dismiss: () => void }) {
+function NewEdgeInspector({ go, dismiss }: Readonly<{ go: Go; dismiss: () => void }>) {
   const { notify } = useLiveSession();
   const pendingQuery = usePendingEdges(15_000);
   const register = useRegisterEdge();
@@ -715,7 +713,7 @@ function GuardOverviewSection({
   );
 }
 
-function DnsEndpointsSection({ endpoints }: { endpoints: DnsEndpoint[] | undefined }) {
+function DnsEndpointsSection({ endpoints }: Readonly<{ endpoints: DnsEndpoint[] | undefined }>) {
   if (!endpoints || endpoints.length === 0) return null;
   return (
     <Section title="DNS endpoints">
@@ -739,10 +737,10 @@ function DnsEndpointsSection({ endpoints }: { endpoints: DnsEndpoint[] | undefin
 function EdgeControllerSummarySection({
   unifiStatus,
   controller,
-}: {
+}: Readonly<{
   unifiStatus: UnifiEdgeStatus | undefined;
   controller: ControllerView | undefined;
-}) {
+}>) {
   if (!controller && !unifiStatus?.controller) {
     return (
       <Section title="UniFi controller">
@@ -820,12 +818,12 @@ function EdgeSettingsForm({
   resolved,
   onReloadResolved,
   onSaved,
-}: {
+}: Readonly<{
   edge: EdgeView;
   resolved: ResolvedView;
   onReloadResolved: () => void;
   onSaved: () => void;
-}) {
+}>) {
   const edgeId = edge.id ?? "";
   const loadedStored = useMemo(() => (isPlainObject(resolved.stored) ? resolved.stored : {}), [resolved.stored]);
   const loadedRevision = resolved.revision ?? null;
@@ -1270,12 +1268,12 @@ function EdgeDeleteRow({
   policies,
   unifiStatus,
   go,
-}: {
+}: Readonly<{
   edgeId: string;
   policies: PolicyRow[];
   unifiStatus: UnifiEdgeStatus | undefined;
   go: Go;
-}) {
+}>) {
   const { notify } = useLiveSession();
   const deleteEdge = useDeleteEdge();
   const dismissCleanup = useDismissNatCleanup();
@@ -1378,7 +1376,7 @@ function EdgeDeleteRow({
   );
 }
 
-function EdgeActivationFailureSection({ failure, go }: { failure: ActivationFailure; go: Go }) {
+function EdgeActivationFailureSection({ failure, go }: Readonly<{ failure: ActivationFailure; go: Go }>) {
   const rows: FactRow[] = [];
   if (failure.component) rows.push({ label: "Component", value: escapeControl(failure.component) });
   if (failure.id) rows.push({ label: "Resource", value: escapeControl(failure.id) });
@@ -1633,7 +1631,7 @@ function EdgeOverviewBody({
   allEdgeWrites,
   profiles,
   go,
-}: {
+}: Readonly<{
   edgeId: string;
   online: boolean;
   edgeOnline: boolean | undefined;
@@ -1645,7 +1643,7 @@ function EdgeOverviewBody({
   allEdgeWrites: readonly WriteView[];
   profiles: readonly ProfileDef[];
   go: Go;
-}) {
+}>) {
   const { notify } = useLiveSession();
   const flushCache = useFlushEdgeCache();
   const updateRelease = useUpdateEdgeRelease();
@@ -1782,7 +1780,7 @@ function LiveEdgeInspector({
   onRangeChange,
   go,
   dismiss,
-}: {
+}: Readonly<{
   edgeId: string;
   tab: string;
   setTab: SelectTab;
@@ -1790,7 +1788,7 @@ function LiveEdgeInspector({
   onRangeChange: (next: TimeSpan) => void;
   go: Go;
   dismiss: () => void;
-}) {
+}>) {
   const { notify } = useLiveSession();
   const edgesQuery = useEdges();
   const statusQuery = useEdgeStatus(edgeId);
@@ -1991,14 +1989,14 @@ function LiveUnifiDeviceInspector({
   setTab,
   go,
   dismiss,
-}: {
+}: Readonly<{
   edgeId: string;
   deviceId: string;
   tab: string;
   setTab: SelectTab;
   go: Go;
   dismiss: () => void;
-}) {
+}>) {
   const devicesQuery = useUnifiDevices(edgeId);
   const edgesQuery = useEdges();
   const unifiStatusQuery = useControllerStatus();
@@ -2196,7 +2194,7 @@ export function LiveUnifiInspector({
   onRangeChange,
   go,
   dismiss,
-}: {
+}: Readonly<{
   id: string;
   tab: string;
   setTab: SelectTab;
@@ -2204,7 +2202,7 @@ export function LiveUnifiInspector({
   onRangeChange: (next: TimeSpan) => void;
   go: Go;
   dismiss: () => void;
-}) {
+}>) {
   if (id === CREATE_ID) return <NewEdgeInspector go={go} dismiss={dismiss} />;
   const dev = decodeUnifiDeviceId(id);
   if (dev) {
@@ -2232,4 +2230,4 @@ export function LiveUnifiInspector({
   );
 }
 
-export { ShieldAlert, Trash2 };
+export { ShieldAlert, Trash2 } from "lucide-react";

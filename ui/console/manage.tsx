@@ -62,14 +62,14 @@ function PresetFields({
   edited,
   select,
   children,
-}: {
+}: Readonly<{
   page: Area;
   values: Values;
   source?: ReactNode;
   edited: boolean;
   select: (id?: string) => void;
   children: ReactNode;
-}) {
+}>) {
   const presets = presetsFor(page, values);
   if (!source && !presets.length) return null;
   return (
@@ -154,12 +154,12 @@ export function PatternRows({
   rows,
   saved,
   change,
-}: {
+}: Readonly<{
   field: Field;
   rows: string[];
   saved?: string[];
   change: (rows: string[]) => void;
-}) {
+}>) {
   const list = useRef<HTMLFieldSetElement>(null);
   const [keyed, setKeyed] = useState<KeyedRowState>(() => createKeyedRows(rows));
   const synced = reconcileKeyedRows(keyed, rows);
@@ -288,47 +288,46 @@ function validateHttpJsonLookup(draft: Values) {
   const template = String(draft.url).trim();
   const url = URL.parse(template);
   if (
-    !url ||
-    url.protocol !== "https:" ||
+    url?.protocol !== "https:" ||
     url.username ||
     url.password ||
     !/^https:\/\/[^/?#{}]+[/?][^#]*\{domain\}/.test(template)
   ) {
-    throw Error("Enter an HTTPS URL with {domain} in the path or query.");
+    throw new Error("Enter an HTTPS URL with {domain} in the path or query.");
   }
   const verdictPath = String(draft.path ?? "").trim();
-  if (!verdictPath.startsWith("$")) throw Error("Start the verdict path with $.");
-  if (![draft.block, draft.clean].some((v) => String(v ?? "").trim())) throw Error("Enter a Block if or Clean if condition.");
+  if (!verdictPath.startsWith("$")) throw new Error("Start the verdict path with $.");
+  if (![draft.block, draft.clean].some((v) => String(v ?? "").trim())) throw new Error("Enter a Block if or Clean if condition.");
 }
 
 function validateFieldFormat(field: Field, value: unknown, data: DetailProps["data"]) {
   if (field.key === "operator" && !providerName.test(String(value).trim().toLowerCase())) {
-    throw Error("Use 1 to 64 letters, digits, dots, underscores or hyphens for DNS provider.");
+    throw new Error("Use 1 to 64 letters, digits, dots, underscores or hyphens for DNS provider.");
   }
   if (field.key === "blockTTL" || field.key === "cleanTTL") {
     const seconds = parseDuration(String(value));
     if (seconds === null || !Number.isInteger(seconds) || seconds > MAX_TTL_S) {
-      throw Error(field.label + " must be a whole number of seconds from 0s to 30d, e.g. 6h.");
+      throw new Error(field.label + " must be a whole number of seconds from 0s to 30d, e.g. 6h.");
     }
   }
   if ((field.key === "schedule" || field.key === "cron") && !parseCron(String(value))) {
-    throw Error("Enter a valid five-field UTC schedule.");
+    throw new Error("Enter a valid five-field UTC schedule.");
   }
   if (field.ref && value && ![value].flat().every((k) => data[required(field.ref, "reference")].some((r) => r.id === k))) {
-    throw Error("Select an existing " + field.label + ".");
+    throw new Error("Select an existing " + field.label + ".");
   }
 }
 
 function validatePatternField(field: Field, value: Values[string] | undefined, values: Values) {
   const rows = Array.isArray(value) ? value.map((v) => v.trim()).filter(Boolean) : [];
-  if (!field.optional && !rows.length) throw Error("Add at least one file pattern.");
+  if (!field.optional && !rows.length) throw new Error("Add at least one file pattern.");
   values[field.key] = [...new Set(rows)];
 }
 
 function isMissingRequiredValue(field: Field, value: Values[string] | undefined) {
   if (field.type === "toggle" || field.optional) return false;
   if (Array.isArray(value)) return !value.length;
-  return !value || !value.trim();
+  return !value?.trim();
 }
 
 function validateCatalogFieldValue(params: {
@@ -350,7 +349,7 @@ function validateCatalogFieldValue(params: {
     return;
   }
   if (field.key === "members" && includedCount && !value?.length) return;
-  if (isMissingRequiredValue(field, value)) throw Error("Enter a value for " + field.label + ".");
+  if (isMissingRequiredValue(field, value)) throw new Error("Enter a value for " + field.label + ".");
   validateFieldFormat(field, value, data);
   if (typeof value === "string" && Object.hasOwn(own, field.key)) {
     if (field.key === "branch" && !value.trim()) delete values.branch;
@@ -435,11 +434,11 @@ function validateDnsRoutingSave(params: {
     : proposed;
   validateDnsGroups(routes, data.settings.settings);
   if (dependency?.lookup && !dnsGroups(routes).lookup.some((g) => g.id === id)) {
-    throw Error("Choose a group reachable from Core with up to eight upstreams.");
+    throw new Error("Choose a group reachable from Core with up to eight upstreams.");
   }
   if (dependency?.encrypted) {
     const reason = dnsGroups(routes).unavailable(id, dependency.independent);
-    if (reason) throw Error(reason + ". Choose an encrypted group reachable from Core.");
+    if (reason) throw new Error(reason + ". Choose an encrypted group reachable from Core.");
   }
 }
 
@@ -487,14 +486,14 @@ function OperatorFieldControl({
   edited,
   data,
   change,
-}: {
+}: Readonly<{
   f: Field;
   fieldId: string;
   value: string;
   edited: boolean;
   data: DetailProps["data"];
   change: (v: string) => void;
-}) {
+}>) {
   // Provider names belong to the upstreams using them. Only presets survive their last use.
   const names = new Set(presetOperators);
   for (const { values } of data.upstreams) {
@@ -584,7 +583,7 @@ function ReferenceFieldControl({
   lookupGroups,
   ctx,
   change,
-}: {
+}: Readonly<{
   f: Field;
   page: Area;
   showLabel: boolean;
@@ -598,7 +597,7 @@ function ReferenceFieldControl({
   lookupGroups?: ReturnType<typeof dnsGroups>;
   ctx: DetailProps;
   change: (v: string | string[]) => void;
-}) {
+}>) {
   const { data, go } = ctx;
   const ref = f.type === "bundles" ? "bundles" : f.ref;
   const create = buildDependencyCreate(f, page, coreProxy, ctx.createDependency);
@@ -656,14 +655,14 @@ function TextFieldControl({
   value,
   edited,
   change,
-}: {
+}: Readonly<{
   f: Field;
   fieldId: string;
   showLabel: boolean;
   value: string;
   edited: boolean;
   change: (v: string) => void;
-}) {
+}>) {
   const inputType = f.type === "secret" ? "password" : (f.type ?? "text");
   const autoComplete = f.type === "secret" ? "new-password" : "off";
   return (
@@ -707,13 +706,13 @@ function SourceToggleField({
   initial,
   update,
   children,
-}: {
+}: Readonly<{
   f: Field;
   draft: Values;
   initial: Values;
   update: (key: string, value?: string | string[]) => void;
   children: ReactNode;
-}) {
+}>) {
   const clearError = useContext(ClearErrorContext);
   const key = "accessSecret";
   const stored = f.key === key;
@@ -786,7 +785,7 @@ function PresetOptionsSection({
   different,
   update,
   renderControl,
-}: {
+}: Readonly<{
   page: Area;
   own: Values;
   item?: Entry;
@@ -795,7 +794,7 @@ function PresetOptionsSection({
   different: (key: string) => boolean;
   update: (key: string, value?: string | string[]) => void;
   renderControl: (f: Field) => ReactNode;
-}) {
+}>) {
   return (
     <PresetFields
       page={page}
@@ -853,14 +852,14 @@ function FieldSectionGroup({
   draft,
   filtered,
   renderField,
-}: {
+}: Readonly<{
   page: Area;
   title: keyof typeof fieldSections;
   group: Field[];
   draft: Values;
   filtered: boolean;
   renderField: (f: Field) => ReactNode;
-}) {
+}>) {
   if (!group.length) return null;
   return (
     <SettingsGroup
@@ -909,10 +908,10 @@ function validateCatalogPageSave(params: {
   dependency?: Dependency;
 }) {
   const { page, id, name, problem, draft, own, baseline, definitions, includedCount, customRules, presetRules, data, dependency } = params;
-  if (problem) throw Error(problem);
-  if (page === "upstreams" && !isIpAddress(String(draft.ip))) throw Error("Enter an IPv4 or IPv6 address.");
+  if (problem) throw new Error(problem);
+  if (page === "upstreams" && !isIpAddress(String(draft.ip))) throw new Error("Enter an IPv4 or IPv6 address.");
   if (page === "zones" && data.zones.some((z) => z.id !== id && z.values.zone === draft.zone)) {
-    throw Error("That domain already has a forward zone.");
+    throw new Error("That domain already has a forward zone.");
   }
   if (page === "lookups" && draft.module === "http_json") validateHttpJsonLookup(draft);
   const values = { ...own };
@@ -924,7 +923,7 @@ function validateCatalogPageSave(params: {
   }
   if (page === "providers") validateProviderSave(values, draft);
   const rules = validateLookupSave(page, data, { ...baseline, ...values }, customRules, presetRules);
-  if (dependency?.coreRequired && draft.core !== "Yes") throw Error("This proxy must be reachable from Core.");
+  if (dependency?.coreRequired && draft.core !== "Yes") throw new Error("This proxy must be reachable from Core.");
   validateDnsRoutingSave({ page, id, name, draft, data, dependency });
   validateConnection(page, id, values, data);
   delete values.value;
@@ -950,7 +949,7 @@ function CatalogConfigurationSection({
   update,
   renderControl,
   renderField,
-}: {
+}: Readonly<{
   page: Area;
   own: Values;
   draft: Values;
@@ -969,7 +968,7 @@ function CatalogConfigurationSection({
   update: (key: string, value?: string | string[]) => void;
   renderControl: (f: Field) => ReactNode;
   renderField: (f: Field) => ReactNode;
-}) {
+}>) {
   if (filtered && !configuration.length && !showServers) return null;
   const secretRotated = Boolean(String(draft.value ?? "").trim());
   return (
@@ -1043,7 +1042,7 @@ function CatalogNameSection({
   setName,
   fields,
   renderControl,
-}: {
+}: Readonly<{
   page: Area;
   kind?: string;
   filtered: boolean;
@@ -1052,7 +1051,7 @@ function CatalogNameSection({
   setName: (v: string) => void;
   fields: Field[];
   renderControl: (f: Field) => ReactNode;
-}) {
+}>) {
   if (!kind) return null;
   if (filtered && (!item || name === item.name)) return null;
   return (
@@ -1149,9 +1148,9 @@ export function CatalogEditor({
   // Only copy explicit settings. Resolved fields must still follow the preset.
   const copy = ctx.copyFrom && "intent" in ctx.copyFrom ? ctx.copyFrom : undefined;
   const initial = item?.intent ?? item?.values ?? copy?.intent ?? specs[page].defaults;
-  const [own, set] = useState<Values>(initial);
+  const [own, setOwn] = useState<Values>(initial);
   const [initialRules] = useState(() => item?.rules ?? copy?.rules?.map((rule) => ({ ...rule, id: ruleId() })));
-  const [customRules, setRules] = useState(initialRules);
+  const [customRules, setCustomRules] = useState(initialRules);
   const { baseline, sources, problem, members, rules: presetRules } = demo.layer(page, own, id);
   const draft = { ...baseline, ...own };
   const view = computeCatalogViewState({
@@ -1169,7 +1168,7 @@ export function CatalogEditor({
   useEffect(() => onDirty?.(dirty), [dirty, onDirty]);
   const scopedBundles = computeScopedBundles(page, id, data);
   function update(key: string, value?: string | string[]) {
-    set(applyCatalogFieldUpdate(page, own, baseline, key, value));
+    setOwn(applyCatalogFieldUpdate(page, own, baseline, key, value));
   }
   function save() {
     const { values, rules } = validateCatalogPageSave({
@@ -1184,8 +1183,8 @@ export function CatalogEditor({
       !item,
       !!String(draft.value ?? "").trim(),
     );
-    set(values);
-    if (isDns && rules !== customRules) setRules(rules);
+    setOwn(values);
+    if (isDns && rules !== customRules) setCustomRules(rules);
     setName(title);
     changed(item ? "Changes saved" : "Created " + title);
     if (dependency) dependency.select(id);
@@ -1228,7 +1227,7 @@ export function CatalogEditor({
           edited={edited || (feed && !!item && different("cron"))}
           onChange={(cron, trigger) => {
             if (!feed) change(cron);
-            else if (trigger === "Cron") set({ ...own, trigger, cron });
+            else if (trigger === "Cron") setOwn({ ...own, trigger, cron });
             else change(trigger);
           }}
         />
@@ -1301,8 +1300,8 @@ export function CatalogEditor({
         cancel={
           cancelNew ??
           (() => {
-            set(initial);
-            setRules(item?.rules);
+            setOwn(initial);
+            setCustomRules(item?.rules);
             setName(item?.name ?? "");
           })
         }
@@ -1339,9 +1338,9 @@ export function CatalogEditor({
               label="Order and conditions"
               source={sources.rules}
               baseline={`${presetRules.length} rules`}
-              reset={customRules ? () => setRules(undefined) : undefined}
+              reset={customRules ? () => setCustomRules(undefined) : undefined}
             >
-              <VerdictRules key={String(draft.preset)} rules={customRules ?? presetRules} change={setRules} />
+              <VerdictRules key={String(draft.preset)} rules={customRules ?? presetRules} change={setCustomRules} />
             </InheritedField>
           </SettingsGroup>
         )}
@@ -1377,7 +1376,7 @@ function linkedProfilesForCatalog(page: Area, itemId: string, profiles: DetailPr
   return [];
 }
 
-function CatalogOverview({ page, item, ctx }: Props) {
+function CatalogOverview({ page, item, ctx }: Readonly<Props>) {
   const { data, go } = ctx;
   if (page === "queues") return <QueueHealth item={item} ctx={ctx} />;
   if (page === "providers") return <ProviderOverview key={item.id} item={item} ctx={ctx} />;
@@ -1459,7 +1458,7 @@ function CatalogOverview({ page, item, ctx }: Props) {
   );
 }
 
-export function CatalogDetails(props: Props) {
+export function CatalogDetails(props: Readonly<Props>) {
   const { page, item, ctx } = props;
   const { data, go } = ctx;
   const [editing, setEditing] = useState(false);

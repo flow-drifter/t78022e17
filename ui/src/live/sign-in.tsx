@@ -285,7 +285,7 @@ function FirstRunPasswordField({
   rejectControlPaste,
   onPasteRejected,
   onChange,
-}: {
+}: Readonly<{
   inputRef?: RefObject<HTMLInputElement | null>;
   label: string;
   autoComplete: string;
@@ -294,7 +294,7 @@ function FirstRunPasswordField({
   rejectControlPaste?: boolean;
   onPasteRejected?: () => void;
   onChange: (value: string) => void;
-}) {
+}>) {
   return (
     <label className="field">
       <span>{label}</span>
@@ -319,7 +319,7 @@ function FirstRunPasswordField({
   );
 }
 
-export function FirstRunSetup({ onSkip }: { onSkip: () => void }) {
+export function FirstRunSetup({ onSkip }: Readonly<{ onSkip: () => void }>) {
   const qc = useQueryClient();
   const { notify, signOut, signOutPending } = useLiveSession();
   const currentRef = useRef<HTMLInputElement>(null);

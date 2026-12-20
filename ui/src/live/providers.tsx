@@ -448,8 +448,10 @@ function InstallPresetPanel() {
   );
 }
 
+type ProviderTriggerKind = "dynamic" | "cron" | "sqs";
+
 function buildProviderTrigger(
-  kind: "dynamic" | "cron" | "sqs",
+  kind: ProviderTriggerKind,
   cronExpr: string,
   sqsQueue: string,
 ): FeedProviderDef["trigger"] {
@@ -458,7 +460,7 @@ function buildProviderTrigger(
   return { kind: "dynamic" };
 }
 
-function CreateProviderPanel({ go }: { go: Go }) {
+function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
   const { notify } = useLiveSession();
   const modulesQuery = useDownloadModules();
   const queuesQuery = useEntities("sqs-queues");
@@ -467,7 +469,7 @@ function CreateProviderPanel({ go }: { go: Go }) {
   const [name, setName] = useState("");
   const [moduleId, setModuleId] = useState("http");
   const [source, setSource] = useState<SourceDraft>({});
-  const [triggerKind, setTriggerKind] = useState<"dynamic" | "cron" | "sqs">("dynamic");
+  const [triggerKind, setTriggerKind] = useState<ProviderTriggerKind>("dynamic");
   const [cronExpr, setCronExpr] = useState("0 * * * *");
   const [sqsQueue, setSqsQueue] = useState("");
 
@@ -544,7 +546,7 @@ function CreateProviderPanel({ go }: { go: Go }) {
             { value: "cron", label: CHECK_TRIGGER.cron?.label ?? "On a schedule" },
             { value: "sqs", label: CHECK_TRIGGER.sqs?.label ?? "SQS queue" },
           ]}
-          onChange={(v) => setTriggerKind(v as "dynamic" | "cron" | "sqs")}
+          onChange={(v) => setTriggerKind(v as ProviderTriggerKind)}
         />
       </div>
       {triggerKind === "cron" && (
@@ -576,14 +578,14 @@ export function LiveProvidersPage({
   search,
   onSearchChange,
   go,
-}: {
+}: Readonly<{
   selectedId?: string;
   rowLink: (id: string) => LinkProps;
   selectRow: (id: string) => void;
   search: string;
   onSearchChange: (next: string) => void;
   go: Go;
-}) {
+}>) {
   const providersQuery = useEntities("feed-providers");
   const statusesQuery = useProviderStatuses();
   const [stateFilter, setStateFilter] = useState<"all" | "enabled" | "disabled">("all");
@@ -789,13 +791,13 @@ function ProviderOverviewTab({
   check,
   go,
   onOpenFiles,
-}: {
+}: Readonly<{
   provider: FeedProviderDef & { id: string };
   status: ProviderStatus | undefined;
   check: ReturnType<typeof useProviderCheck>;
   go: Go;
   onOpenFiles: () => void;
-}) {
+}>) {
   const checksQuery = useProviderChecks(provider.id);
   const feedsQuery = useEntities("feeds");
 
@@ -1003,7 +1005,7 @@ function ProviderFilesBatchPanel({
   busy,
   onClear,
   onApply,
-}: {
+}: Readonly<{
   chosen: readonly ProviderFile[];
   feeds: readonly FeedDef[];
   bundles: readonly BundleDef[];
@@ -1018,7 +1020,7 @@ function ProviderFilesBatchPanel({
   busy: boolean;
   onClear: () => void;
   onApply: () => void;
-}) {
+}>) {
   const removable = chosen.filter((f) => Boolean(f.feed));
   const canRemove = removable.length === chosen.length && removable.length > 0;
   const effectiveAction: FileBatchAction = action === "remove" && !canRemove ? "add" : action;
@@ -1145,10 +1147,10 @@ function buildApplyFilesBody(
 function ProviderSkippedFilesSection({
   providerId,
   statusSkipped,
-}: {
+}: Readonly<{
   providerId: string;
   statusSkipped: SkippedCounts;
-}) {
+}>) {
   const [cursorStack, setCursorStack] = useState<string[]>([]);
   const cursor = cursorStack.at(-1);
   const skippedQuery = useProviderSkipped(providerId, {
@@ -1227,7 +1229,7 @@ function ProviderFilesTab({
   listsFiles,
   formatOptions,
   go,
-}: {
+}: Readonly<{
   provider: FeedProviderDef & { id: string };
   status: ProviderStatus | undefined;
   feeds: readonly FeedDef[];
@@ -1235,7 +1237,7 @@ function ProviderFilesTab({
   listsFiles: boolean;
   formatOptions: readonly { value: string; label: string }[];
   go: Go;
-}) {
+}>) {
   const { notify } = useLiveSession();
   const [search, setSearch] = useState("");
   const [cursorStack, setCursorStack] = useState<string[]>([]);
@@ -1540,12 +1542,12 @@ interface ProviderSettingsDraft {
   source?: SourceDraft;
   name?: string;
   enabled?: boolean;
-  triggerKind?: "dynamic" | "cron" | "sqs";
+  triggerKind?: ProviderTriggerKind;
   cronExpr?: string;
   sqsQueue?: string;
 }
 
-function ProviderSettingsTab({ provider, go }: { provider: FeedProviderDef & { id: string }; go: Go }) {
+function ProviderSettingsTab({ provider, go }: Readonly<{ provider: FeedProviderDef & { id: string }; go: Go }>) {
   const { notify } = useLiveSession();
   const modifyProvider = useModifyEntity("feed-providers");
   const deleteProvider = useDeleteEntity("feed-providers");
@@ -1622,7 +1624,7 @@ function ProviderSettingsTab({ provider, go }: { provider: FeedProviderDef & { i
               { value: "cron", label: CHECK_TRIGGER.cron?.label ?? "On a schedule" },
               { value: "sqs", label: CHECK_TRIGGER.sqs?.label ?? "SQS queue" },
             ]}
-            onChange={(v) => setDraft((d) => ({ ...d, triggerKind: v as "dynamic" | "cron" | "sqs" }))}
+            onChange={(v) => setDraft((d) => ({ ...d, triggerKind: v as ProviderTriggerKind }))}
           />
         </div>
         {triggerKind === "cron" && (
@@ -1673,13 +1675,13 @@ export function LiveProviderInspector({
   setTab,
   go,
   dismiss,
-}: {
+}: Readonly<{
   providerId: string;
   tab: string;
   setTab: SelectTab;
   go: Go;
   dismiss: () => void;
-}) {
+}>) {
   const providersQuery = useEntities("feed-providers");
   const feedsQuery = useEntities("feeds");
   const bundlesQuery = useEntities("bundles");

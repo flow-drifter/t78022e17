@@ -1,7 +1,7 @@
 import { dohUrl, edgeOrigin, type EncryptedDns } from "../src/features/network/edge-dns";
 import { CopyValue } from "./copy";
 
-export function EdgeAddresses({ dns, example = false }: { dns: EncryptedDns; example?: boolean }) {
+export function EdgeAddresses({ dns, example = false }: Readonly<{ dns: EncryptedDns; example?: boolean }>) {
   const origin = edgeOrigin(dns);
   const url = dohUrl(dns);
   return (

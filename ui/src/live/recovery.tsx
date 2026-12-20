@@ -767,7 +767,7 @@ function LanCaEditor({ view, go }: Readonly<{ view: SettingsView; go: Go }>) {
   );
 }
 
-export function LiveLanCaPage({ go }: { go: Go }) {
+export function LiveLanCaPage({ go }: Readonly<{ go: Go }>) {
   const settingsQuery = useSettings({
     refetchInterval: (view) => (view?.lanca.clock_synced === false ? 5_000 : false),
   });

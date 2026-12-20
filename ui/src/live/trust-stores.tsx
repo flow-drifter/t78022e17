@@ -197,12 +197,12 @@ function TrustStoreForm({
   usedByUniFi,
   onSaved,
   onCancel,
-}: {
+}: Readonly<{
   existing?: TrustStoreDef;
   usedByUniFi: boolean;
   onSaved: (id: string) => void;
   onCancel: () => void;
-}) {
+}>) {
   const { notify } = useLiveSession();
   const saveStore = useSaveEntity("trust-stores");
   const isNew = !existing;
@@ -403,13 +403,13 @@ export function LiveTrustStoreInspector({
   setTab,
   go,
   dismiss,
-}: {
+}: Readonly<{
   storeId: string;
   tab: string;
   setTab: SelectTab;
   go: Go;
   dismiss: () => void;
-}) {
+}>) {
   const { notify } = useLiveSession();
   const storesQuery = useEntities("trust-stores");
   const openAlertsQuery = useOpenAlerts();

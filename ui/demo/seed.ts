@@ -85,6 +85,16 @@ export interface DemoBundle {
   active: Record<string, string>;
 }
 
+export interface DemoRequest {
+  method: string;
+  path: string;
+  seg: string[];
+  q: URLSearchParams;
+  body: unknown;
+  now: number;
+  publish: () => void;
+}
+
 export interface DemoState {
   startedAt: number;
   fixtures: Fixtures;
@@ -217,9 +227,11 @@ function mulberry32(seed: number) {
 export function hex(seed: string, len = 64): string {
   let h = 2166136261;
   let out = "";
-  for (let i = 0; out.length < len; i++) {
+  let i = 0;
+  while (out.length < len) {
     for (const c of `${seed}:${i}`) h = Math.imul(h ^ c.charCodeAt(0), 16777619);
     out += (h >>> 0).toString(16).padStart(8, "0");
+    i++;
   }
   return out.slice(0, len);
 }
@@ -619,7 +631,7 @@ export function seed(fixtures: Fixtures, now = Date.now(), consoleIcon?: string)
   const edgeT = items<EdgeView>("/edges")[0];
   const profileT = items<ProfileDef>("/profiles")[0];
   const feedT = items<FeedDef>("/feeds").find((f) => f.id === "manual-block") ?? items<FeedDef>("/feeds")[0];
-  if (!edgeT || !profileT || !feedT) throw Error("Incomplete demo fixtures");
+  if (!edgeT || !profileT || !feedT) throw new Error("Incomplete demo fixtures");
   const bundleDefs = items<BundleDef>("/bundles");
 
   const edges = [

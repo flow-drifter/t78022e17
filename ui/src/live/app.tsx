@@ -366,13 +366,13 @@ function LiveBanners({
   skippedInitialPassword,
   dismissedHttpWarning,
   onDismissHttpWarning,
-}: {
+}: Readonly<{
   page: Page;
   go: Go;
   skippedInitialPassword: boolean;
   dismissedHttpWarning: boolean;
   onDismissHttpWarning: () => void;
-}) {
+}>) {
   const { account, accountQuery, identity, themeError, clearThemeError, coreUpdated } = useLiveSession();
 
   const plainHttp = !dismissedHttpWarning && Boolean(identity?.plain_http);
@@ -470,7 +470,7 @@ function LiveInspectorContent({
   onRangeChange,
   go,
   dismiss,
-}: {
+}: Readonly<{
   page: Page;
   id: string;
   tab: string;
@@ -480,7 +480,7 @@ function LiveInspectorContent({
   onRangeChange: (next: TimeSpan) => void;
   go: Go;
   dismiss: () => void;
-}) {
+}>) {
   switch (page) {
     case "queries":
       return (
@@ -1257,7 +1257,7 @@ function useRevealLiveSetting(
   }, [active, inspecting, notify, panel, revealSeq, route.field, route.id, route.page, route.tab]);
 }
 
-function ConnectionStatusBadge({ connection }: { connection: ConnectionState }) {
+function ConnectionStatusBadge({ connection }: Readonly<{ connection: ConnectionState }>) {
   if (connection === "open") return null;
   const dotClass = connection === "connecting" ? "dot amber" : "dot red";
   const label = connection === "connecting" ? "Connecting…" : "Reconnecting…";
@@ -1272,10 +1272,10 @@ function ConnectionStatusBadge({ connection }: { connection: ConnectionState }) 
 function LiveAuthenticatedShell({
   active,
   skippedInitialPassword,
-}: {
+}: Readonly<{
   active: boolean;
   skippedInitialPassword: boolean;
-}) {
+}>) {
   const {
     signedIn,
     sessionView,
@@ -1460,13 +1460,13 @@ function BootstrapErrorFrame({
   onRetry,
   onSignOut,
   signOutPending,
-}: {
+}: Readonly<{
   title: string;
   error: unknown;
   onRetry: () => void;
   onSignOut?: () => void;
   signOutPending?: boolean;
-}) {
+}>) {
   return (
     <SignedOutFrame title={title}>
       <p>{errorMessage(error)}</p>
@@ -1649,7 +1649,7 @@ function LiveWorkspace() {
   );
 }
 
-export function LiveApp({ queryClient }: { queryClient?: QueryClient }) {
+export function LiveApp({ queryClient }: Readonly<{ queryClient?: QueryClient }>) {
   return (
     <LiveProvider queryClient={queryClient}>
       <LiveWorkspace />

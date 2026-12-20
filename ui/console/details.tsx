@@ -52,8 +52,10 @@ import {
   Activity,
   decisionColours,
   AlertLink,
+  DeviceLabel,
   FeedIdentity,
   FeedLink,
+  GatewayLabel,
   ChangeChart,
   SettingsGroup,
   Choice,
@@ -69,9 +71,9 @@ import {
   QueryList,
   Section,
   State,
+  UnknownDevice,
 } from "./shared";
 import { DeviceDetails, NetworkDetails, StationList, TopDomains, type DetailProps } from "./inventory";
-import { DeviceLabel, GatewayLabel, UnknownDevice } from "./shared";
 
 export function profileRole(p: Profile, id: string) {
   if (p.trial_bundles?.includes(id)) return "Trial";
@@ -142,7 +144,7 @@ function checkName({ demo, data }: DetailProps, profile: Profile, input: string)
   return formatCheckDecision(result, explanations, data);
 }
 
-function ProfileCheck({ p, ctx }: { p: Profile; ctx: DetailProps }) {
+function ProfileCheck({ p, ctx }: Readonly<{ p: Profile; ctx: DetailProps }>) {
   return (
     <Section title="Check a name">
       <DomainCheck run={(name) => checkName(ctx, p, name)}
@@ -150,7 +152,7 @@ function ProfileCheck({ p, ctx }: { p: Profile; ctx: DetailProps }) {
     </Section>
   );
 }
-function DomainCheck({ run, pending }: { run: (name: string) => [string, string]; pending: boolean }) {
+function DomainCheck({ run, pending }: Readonly<{ run: (name: string) => [string, string]; pending: boolean }>) {
   const [result, setResult] = useState<[string, string]>();
   const output = useRef<HTMLOutputElement>(null);
   useLayoutEffect(() => {
@@ -193,10 +195,10 @@ function DomainCheck({ run, pending }: { run: (name: string) => [string, string]
   );
 }
 
-function StartTrial({ feed, ctx }: { feed: Feed; ctx: DetailProps }) {
+function StartTrial({ feed, ctx }: Readonly<{ feed: Feed; ctx: DetailProps }>) {
   const { data } = ctx;
-  const [id, select] = useState("");
-  const profile = data.profiles.find((p) => p.id === id);
+  const [id, setId] = useState("");
+  const hasProfile = data.profiles.some((p) => p.id === id);
   function unavailable(id: string) {
     const p = data.profiles.find((p) => p.id === id);
     if ((p?.trial_bundles?.length ?? 0) >= trialLimit) return "Trial limit reached";
@@ -206,9 +208,9 @@ function StartTrial({ feed, ctx }: { feed: Feed; ctx: DetailProps }) {
   return (
     <PanelAction label="Start trial" icon={<FlaskConical />} title="Start trial" submit="Start trial"
       hint="See what this feed would block without changing DNS replies."
-      onOpen={() => select("")} submitDisabled={!profile || !!unavailable(id)}
+      onOpen={() => setId("")} submitDisabled={!hasProfile || !!unavailable(id)}
       apply={() => {
-        if (hasDraft()) throw Error("Apply or cancel your changes first.");
+        if (hasDraft()) throw new Error("Apply or cancel your changes first.");
         ctx.demo.startTrial(id, feed.id);
         ctx.changed("Trial started");
         ctx.openTrial(id);
@@ -216,7 +218,7 @@ function StartTrial({ feed, ctx }: { feed: Feed; ctx: DetailProps }) {
       <div className="section-title"><h3>{feed.name}</h3></div>
       <div className="field">
         <span>Profile</span>
-        <Choice label="Profile" value={id} options={profileOptions(data)} inherited="Select a profile" unavailable={unavailable} onChange={select} />
+        <Choice label="Profile" value={id} options={profileOptions(data)} inherited="Select a profile" unavailable={unavailable} onChange={setId} />
       </div>
       <p>Picket records what this feed would block, even when query logging is off. Blocking stays the same.</p>
     </PanelAction>
@@ -229,9 +231,9 @@ function trialRangeNote(started: number, range: DetailProps["range"]) {
   return "";
 }
 
-function TrialSummary({ p, ctx, logs }: { p: Profile; ctx: DetailProps; logs: Log[] }) {
-  const [selected, select] = useState("");
-  const [destination, choose] = useState("");
+function TrialSummary({ p, ctx, logs }: Readonly<{ p: Profile; ctx: DetailProps; logs: Log[] }>) {
+  const [selected, setSelected] = useState("");
+  const [destination, setDestination] = useState("");
   const bundles = (p.trial_bundles ?? []).flatMap((id) => ctx.data.bundles.filter((b) => b.id === id));
   const bundle = bundles.find((b) => b.id === selected) ?? bundles.at(-1);
   if (!bundle) return null;
@@ -245,9 +247,9 @@ function TrialSummary({ p, ctx, logs }: { p: Profile; ctx: DetailProps; logs: Lo
   const clients = new Set(matches.map((l) => l.edge + "/" + (l.device ?? l.source_addr)));
   const domains = new Set(matches.map((l) => l.qname));
   function finish(enforce: boolean) {
-    if (hasDraft()) throw Error("Apply or cancel your profile changes first.");
+    if (hasDraft()) throw new Error("Apply or cancel your profile changes first.");
     const next = enforce ? enforceTrial(p, id) : stopTrial(p, id);
-    if (!next) throw Error("This trial has ended.");
+    if (!next) throw new Error("This trial has ended.");
     ctx.demo.editProfile(p.id, { trial_bundles: next.trial_bundles, ...(enforce && { block: next.block }) });
     ctx.changed(enforce ? "Now enforcing " + name : "Stopped trial of " + name);
   }
@@ -262,7 +264,7 @@ function TrialSummary({ p, ctx, logs }: { p: Profile; ctx: DetailProps; logs: Lo
   return (
     <Section title="Bundle trial" action={<small>{rangeLabel(ctx.range)}</small>}>
       {bundles.length === 1 ? <strong>{name}</strong> : (
-        <Choice label="Trial bundle" value={id} onChange={select} options={bundles.map((b) => ({ value: b.id, label: b.name }))} />
+        <Choice label="Trial bundle" value={id} onChange={setSelected} options={bundles.map((b) => ({ value: b.id, label: b.name }))} />
       )}
       {started !== undefined && <p>Started {timestamp(started)}{trialRangeNote(started, ctx.range)}</p>}
       <div className="trial-stats">
@@ -275,21 +277,21 @@ function TrialSummary({ p, ctx, logs }: { p: Profile; ctx: DetailProps; logs: Lo
           View matches <ArrowUpRight size={14} />
         </a>
         {bundle.trial_profile === p.id && targets.length ? (
-          <PanelAction label="Enforce" title="Enforce trial" submit="Enforce" onOpen={() => choose("")}
+          <PanelAction label="Enforce" title="Enforce trial" submit="Enforce" onOpen={() => setDestination("")}
             apply={() => {
               if (!destination) {
                 finish(true);
                 return;
               }
-              if (hasDraft()) throw Error("Apply or cancel your profile changes first.");
-              if (!target) throw Error("Choose a block bundle.");
+              if (hasDraft()) throw new Error("Apply or cancel your profile changes first.");
+              if (!target) throw new Error("Choose a block bundle.");
               ctx.demo.promoteTrial(p.id, id, destination);
               ctx.changed("Added trial feeds to " + target.name);
             }}>
             <div className="section-title"><h3>{name}</h3></div>
             <div className="field">
               <span>Block bundle</span>
-              <Choice label="Block bundle" value={destination} onChange={choose}
+              <Choice label="Block bundle" value={destination} onChange={setDestination}
                 options={[{ value: "", label: "Keep as a separate bundle" }, ...targets.map((b) => ({ value: b.id, label: b.name }))]} />
             </div>
             {promoteDetails}
@@ -306,7 +308,7 @@ function TrialSummary({ p, ctx, logs }: { p: Profile; ctx: DetailProps; logs: Lo
   );
 }
 
-export function ProfileDetails({ p, ctx }: { p: Profile; ctx: DetailProps }) {
+export function ProfileDetails({ p, ctx }: Readonly<{ p: Profile; ctx: DetailProps }>) {
   const { data, go, range, tab, setTab } = ctx;
   const clients = data.clients.filter((d) => policy(d)?.profile === p.id);
   const networks = data.networks.filter((n) => mainBinding(n)?.profile === p.id);
@@ -315,51 +317,49 @@ export function ProfileDetails({ p, ctx }: { p: Profile; ctx: DetailProps }) {
     range,
   );
   return (
-    <>
-      <Panels
-        tab={tab}
-        setTab={setTab}
-        items={[
-          {
-            label: "Overview",
-            content: <>
-              <Section title="Recorded activity" action={<small>{rangeLabel(range)}</small>}>
-                <Activity logs={logs} range={range} />
-              </Section>
-              <TrialSummary p={p} ctx={ctx} logs={logs} />
-              <Section title="Recent queries">
-                <QueryList data={data} logs={logs} go={go} scope={"profile:" + p.id} />
-              </Section>
-              <TopDomains logs={logs} data={data} />
-              <ProfileCheck key={p.id} p={p} ctx={ctx} />
-            </>,
-          },
-          {
-            label: "Assignments",
-            content: <>
-              <Section title="Network defaults">
-                <RelatedList noun="networks">
-                  {networks.map((n) => (
-                    <LinkRow key={n.id} id={n.id} page="networks" go={go} icon={<icons.networks />} label={n.name} />
-                  ))}
-                </RelatedList>
-                {!networks.length && <p>No network uses this default.</p>}
-              </Section>
-              <Section title="Client Devices">
-                <StationList list={clients} go={go} />
-              </Section>
-              <Section title="UniFi Devices">
-                <StationList list={data.managed.filter((d) => policy(d)?.profile === p.id)} go={go} />
-              </Section>
-            </>,
-          },
-          { label: "Settings", content: <Manage key={p.trial_bundles?.join("/")} record={{ page: "profiles", item: p }} ctx={ctx} /> },
-        ]}
-      />
-    </>
+    <Panels
+      tab={tab}
+      setTab={setTab}
+      items={[
+        {
+          label: "Overview",
+          content: <>
+            <Section title="Recorded activity" action={<small>{rangeLabel(range)}</small>}>
+              <Activity logs={logs} range={range} />
+            </Section>
+            <TrialSummary p={p} ctx={ctx} logs={logs} />
+            <Section title="Recent queries">
+              <QueryList data={data} logs={logs} go={go} scope={"profile:" + p.id} />
+            </Section>
+            <TopDomains logs={logs} data={data} />
+            <ProfileCheck key={p.id} p={p} ctx={ctx} />
+          </>,
+        },
+        {
+          label: "Assignments",
+          content: <>
+            <Section title="Network defaults">
+              <RelatedList noun="networks">
+                {networks.map((n) => (
+                  <LinkRow key={n.id} id={n.id} page="networks" go={go} icon={<icons.networks />} label={n.name} />
+                ))}
+              </RelatedList>
+              {!networks.length && <p>No network uses this default.</p>}
+            </Section>
+            <Section title="Client Devices">
+              <StationList list={clients} go={go} />
+            </Section>
+            <Section title="UniFi Devices">
+              <StationList list={data.managed.filter((d) => policy(d)?.profile === p.id)} go={go} />
+            </Section>
+          </>,
+        },
+        { label: "Settings", content: <Manage key={p.trial_bundles?.join("/")} record={{ page: "profiles", item: p }} ctx={ctx} /> },
+      ]}
+    />
   );
 }
-function Trend({ f }: { f: Feed }) {
+function Trend({ f }: Readonly<{ f: Feed }>) {
   const [days, setDays] = useState(30);
   const series = history(f.id, feedCount(f), days);
   const start = series[0], middle = series[Math.floor(days / 2)], end = series.at(-1);
@@ -394,8 +394,8 @@ function Trend({ f }: { f: Feed }) {
 }
 // Only the DNS total is in the feed API. Keep this proposed breakdown in the
 // presentation layer so illustrative counts never affect activity or totals.
-function DnsBreakdown({ count, regex = Math.floor(count * 0.002), collapsible = false }: { count: number; regex?: number; collapsible?: boolean }) {
-  const [open, toggle] = useState(false);
+function DnsBreakdown({ count, regex = Math.floor(count * 0.002), collapsible = false }: Readonly<{ count: number; regex?: number; collapsible?: boolean }>) {
+  const [open, setOpen] = useState(false);
   const suffix = Math.min(count - regex, Math.floor(count * 0.236));
   const wild = Math.min(count - regex - suffix, Math.floor(count * 0.014));
   const groups = [
@@ -425,7 +425,7 @@ function DnsBreakdown({ count, regex = Math.floor(count * 0.002), collapsible = 
   if (!collapsible) return breakdown;
   return (
     <>
-      <button className="text-link" aria-expanded={open} onClick={() => toggle(!open)}>
+      <button className="text-link" aria-expanded={open} onClick={() => setOpen(!open)}>
         <ListFilter />
         {open ? "Hide" : "Show"} rule breakdown
       </button>
@@ -446,7 +446,7 @@ function idsModeDescription(mode: Feed["idsMode"]) {
   return "Bundles publish the latest original signatures in a separate .rules file.";
 }
 
-export function FeedDetails({ f, ctx }: { f: Feed; ctx: DetailProps }) {
+export function FeedDetails({ f, ctx }: Readonly<{ f: Feed; ctx: DetailProps }>) {
   const { go, data } = ctx;
   const s = f.status,
     pending = s.pending_update;
@@ -476,19 +476,17 @@ export function FeedDetails({ f, ctx }: { f: Feed; ctx: DetailProps }) {
                 </Note>
               )}
               {pending && (
-                <>
-                  <Note
-                    severity="warning"
-                    title={<>Update held · {relativeTime(pending.since)}</>}
-                    action={<AlertLink alert={heldAlert} go={go} />}
-                  >
-                    <p>
-                      {pending.gate === "change_ratio"
-                        ? "This update exceeds the change limit. The previous version is still in use."
-                        : escapeControl(pending.reason ?? "")}
-                    </p>
-                  </Note>
-                </>
+                <Note
+                  severity="warning"
+                  title={<>Update held · {relativeTime(pending.since)}</>}
+                  action={<AlertLink alert={heldAlert} go={go} />}
+                >
+                  <p>
+                    {pending.gate === "change_ratio"
+                      ? "This update exceeds the change limit. The previous version is still in use."
+                      : escapeControl(pending.reason ?? "")}
+                  </p>
+                </Note>
               )}
               {(canTrial || pending) && <QuickActions>
                 {pending && <HeldActions feed={f} ctx={ctx} />}
@@ -589,7 +587,7 @@ export function formatBundleCheckResult(
   return ["Match", matchedSource(source, "Matched a rule in this bundle.")];
 }
 
-function BundleCheck({ b, ctx }: { b: Bundle; ctx: DetailProps }) {
+function BundleCheck({ b, ctx }: Readonly<{ b: Bundle; ctx: DetailProps }>) {
   function run(input: string): [string, string] {
     const name = validateDomainInput(input);
     if (!name) return ["Invalid name", INVALID_DOMAIN_MESSAGE];
@@ -610,7 +608,7 @@ export function buildState({ build, behind }: Bundle) {
   return { label: "Built", tone: "green" };
 }
 
-function BundleBuildSummary({ b }: { b: Bundle }) {
+function BundleBuildSummary({ b }: Readonly<{ b: Bundle }>) {
   if (edgeBuild(b)) {
     return (
       <>
@@ -649,7 +647,7 @@ function BundleBuildSummary({ b }: { b: Bundle }) {
   return <p>This bundle has no DNS memory allocation on an edge.</p>;
 }
 
-function BundleUsageSection({ b, sources, used, ctx }: { b: Bundle; sources: Feed[]; used: Profile[]; ctx: DetailProps }) {
+function BundleUsageSection({ b, sources, used, ctx }: Readonly<{ b: Bundle; sources: Feed[]; used: Profile[]; ctx: DetailProps }>) {
   const { go, data } = ctx;
   if (b.purpose === "reference") {
     return (
@@ -686,7 +684,7 @@ function BundleUsageSection({ b, sources, used, ctx }: { b: Bundle; sources: Fee
   );
 }
 
-export function BundleDetails({ b, ctx }: { b: Bundle; ctx: DetailProps }) {
+export function BundleDetails({ b, ctx }: Readonly<{ b: Bundle; ctx: DetailProps }>) {
   const { go, data } = ctx;
   const status = buildState(b);
   const used = data.profiles.filter((p) => profileBundles(p).includes(b.id));
@@ -781,7 +779,7 @@ function dnssecOutcomeTone(outcome: string) {
   return "muted";
 }
 
-function Record({ l, ctx }: { l: Log; ctx: DetailProps }) {
+function Record({ l, ctx }: Readonly<{ l: Log; ctx: DetailProps }>) {
   const { data, go } = ctx;
   const device = data.stationFor(l);
   const alert = data.alerts.find((a) => a.state === "open" && (a.details as { record?: string } | null)?.record === l.id);
@@ -881,7 +879,7 @@ function Record({ l, ctx }: { l: Log; ctx: DetailProps }) {
     />
   );
 }
-export function Details({ page, id, ctx }: { page: List; id: string; ctx: DetailProps }) {
+export function Details({ page, id, ctx }: Readonly<{ page: List; id: string; ctx: DetailProps }>) {
   const { data } = ctx;
   if (isArea(page)) return <CatalogDetails page={page} item={required(data[page].find((r) => r.id === id), "selected record")} ctx={ctx} />;
   switch (page) {

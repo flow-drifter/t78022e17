@@ -28,11 +28,11 @@ function NestedSecretForm({
   isActive,
   onCreated,
   onCancel,
-}: {
+}: Readonly<{
   isActive: () => boolean;
   onCreated: (name: string) => void;
   onCancel: () => void;
-}) {
+}>) {
   const { notify } = useLiveSession();
   const secretsQuery = useSecrets();
   const saveSecret = useSaveSecret();
@@ -144,11 +144,11 @@ function NestedTrustStoreForm({
   isActive,
   onCreated,
   onCancel,
-}: {
+}: Readonly<{
   isActive: () => boolean;
   onCreated: (id: string) => void;
   onCancel: () => void;
-}) {
+}>) {
   const { notify } = useLiveSession();
   const saveStore = useSaveEntity("trust-stores");
   const submittingRef = useRef(false);
@@ -265,12 +265,12 @@ function NestedProxyForm({
   isActive,
   onCreated,
   onCancel,
-}: {
+}: Readonly<{
   coreRequired?: boolean;
   isActive: () => boolean;
   onCreated: (id: string) => void;
   onCancel: () => void;
-}) {
+}>) {
   const { notify } = useLiveSession();
   const saveProxy = useSaveEntity("proxies");
   const submittingRef = useRef(false);
@@ -496,10 +496,10 @@ function NestedCreateDialogContent({
 export function NestedCreateDialog({
   request,
   onClose,
-}: {
+}: Readonly<{
   request: Dependency | null;
   onClose: () => void;
-}) {
+}>) {
   if (!request) return null;
   return <NestedCreateDialogContent request={request} onClose={onClose} />;
 }

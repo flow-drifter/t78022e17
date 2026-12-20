@@ -69,7 +69,7 @@ function fileStatusTone(state: string) {
   return "muted";
 }
 
-export function ProviderOverview(props: Props) {
+export function ProviderOverview(props: Readonly<Props>) {
   const {
     item,
     ctx: { demo, changed, data, go },
@@ -138,7 +138,7 @@ function FileSelectionPanel({
   error,
   onClearSelection,
   onApply,
-}: {
+}: Readonly<{
   paths: string[];
   hidden: number;
   action: FileActionKind;
@@ -160,7 +160,7 @@ function FileSelectionPanel({
   error: string;
   onClearSelection: () => void;
   onApply: () => void;
-}) {
+}>) {
   const actionOptions = [
     { value: "add", label: "Add to bundle or create feeds" },
     ...(!affected.length ? [{ value: "ignore", label: "Ignore" }] : []),
@@ -240,15 +240,15 @@ export function ProviderFiles(props: Props & { editing: boolean }) {
     item,
     ctx: { demo, data, changed, go },
   } = props;
-  const [q, search] = useState("");
-  const [status, filter] = useState<string[]>([]);
-  const [offset, set] = useState(0);
-  const [paths, select] = useState<string[]>([]);
-  const [expanded, expand] = useState(false);
-  const [action, choose] = useState<FileActionKind>("add");
+  const [q, setQ] = useState("");
+  const [status, setStatus] = useState<string[]>([]);
+  const [offset, setOffset] = useState(0);
+  const [paths, setPaths] = useState<string[]>([]);
+  const [expanded, setExpanded] = useState(false);
+  const [action, setAction] = useState<FileActionKind>("add");
   const [formats, setFormats] = useState(new Map<string, FeedFormat>());
-  const [target, assign] = useState("");
-  const [error, fail] = useState("");
+  const [target, setTarget] = useState("");
+  const [error, setError] = useState("");
   const rows = listing(props);
   const found = rows.filter(
     (r) => (!status.length || status.includes(r.state)) && r.path.toLowerCase().includes(q.trim().toLowerCase()),
@@ -271,21 +271,21 @@ export function ProviderFiles(props: Props & { editing: boolean }) {
   const hidden = paths.length - visible.filter((r) => paths.includes(r.path)).length;
   function selectFiles(next: string[]) {
     const files = rows.filter((r) => next.includes(r.path));
-    select(next);
+    setPaths(next);
     setFormats(new Map([...formats].filter(([path]) => next.includes(path))));
-    if (!files.length || bundles.some((b) => b.id === target && !eligible(files, b.purpose))) assign("");
+    if (!files.length || bundles.some((b) => b.id === target && !eligible(files, b.purpose))) setTarget("");
     if (!files.length || files.some((r) => (action === "remove" && !r.feed) || (action === "ignore" && r.state === "In use")))
-      choose("add");
-    expand(false);
-    fail("");
+      setAction("add");
+    setExpanded(false);
+    setError("");
   }
   function page(n: number) {
-    set(n);
-    expand(false);
+    setOffset(n);
+    setExpanded(false);
     document.querySelector('.tab-body[data-panel="Files"]')?.scrollTo(0, 0);
   }
   function filters(next: string[]) {
-    filter(next);
+    setStatus(next);
     page(0);
   }
   function apply() {
@@ -294,7 +294,7 @@ export function ProviderFiles(props: Props & { editing: boolean }) {
       changed(`${paths.length} file${paths.length === 1 ? "" : "s"} updated`);
       selectFiles([]);
     } catch (e) {
-      fail((e as Error).message);
+      setError((e as Error).message);
     }
   }
   return (
@@ -305,7 +305,7 @@ export function ProviderFiles(props: Props & { editing: boolean }) {
           placeholder={paths.length ? "Search files" : "Search files or folders"}
           value={q}
           onChange={(e) => {
-            search(e.target.value);
+            setQ(e.target.value);
             page(0);
           }}
         />
@@ -315,7 +315,7 @@ export function ProviderFiles(props: Props & { editing: boolean }) {
             title="File actions"
             aria-label={`File actions (${paths.length} selected)`}
             aria-expanded={expanded}
-            onClick={() => expand(!expanded)}
+            onClick={() => setExpanded(!expanded)}
           >
             {paths.length} selected <ChevronDown />
           </button>
@@ -336,8 +336,8 @@ export function ProviderFiles(props: Props & { editing: boolean }) {
             hidden={hidden}
             action={action}
             onChooseAction={(next) => {
-              choose(next);
-              fail("");
+              setAction(next);
+              setError("");
             }}
             affected={affected}
             canRemove={canRemove}
@@ -349,12 +349,12 @@ export function ProviderFiles(props: Props & { editing: boolean }) {
             allowedFormats={providerAllowedFormats(item.values)}
             onFormatChange={(path, value) => {
               setFormats(new Map(formats).set(path, value));
-              if (!acceptsFeed(bundles.find((b) => b.id === target)?.purpose, value)) assign("");
-              fail("");
+              if (!acceptsFeed(bundles.find((b) => b.id === target)?.purpose, value)) setTarget("");
+              setError("");
             }}
             bundles={bundles}
             target={target}
-            onAssign={assign}
+            onAssign={setTarget}
             usedCount={used.length}
             editing={props.editing}
             error={error}

@@ -104,12 +104,22 @@ export function mockApi(routes: Route[] = []) {
     }
     const call: Call = { method: req.method, path, query: url.searchParams, headers: req.headers, body };
     calls.push(call);
-    const refused = url.pathname.startsWith(PREFIX) ? contractViolations(req.method, path, url.searchParams, body, lookup, text ? type : undefined) : [];
-    const respond = (status: number, b: unknown, headers: Record<string, string> = {}) =>
-      new Response(status === 204 ? null : typeof b === "string" ? b : JSON.stringify(b), {
+    const contentType = text ? type : undefined;
+    const refused = url.pathname.startsWith(PREFIX) ? contractViolations(req.method, path, url.searchParams, body, lookup, contentType) : [];
+    const respond = (status: number, b: unknown, headers: Record<string, string> = {}) => {
+      let responseBody: string | null;
+      if (status === 204) {
+        responseBody = null;
+      } else if (typeof b === "string") {
+        responseBody = b;
+      } else {
+        responseBody = JSON.stringify(b);
+      }
+      return new Response(responseBody, {
         status,
         headers: { "content-type": typeof b === "string" ? "text/plain" : "application/json", ...headers },
       });
+    };
     for (const r of routes) {
       if (r.method && r.method !== req.method) continue;
       if (typeof r.path === "string" ? r.path !== path : !r.path.test(path)) continue;

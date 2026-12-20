@@ -4,33 +4,15 @@ import { escapeControl } from "../src/lib/text";
 import { required } from "../demo/required";
 import { SQS_QUEUES } from "../demo/connections";
 import { defaultSafety, sampleOverlaps, usesReference, type SafetySettings, type Overlap } from "./safety";
-import type { DiagPage, DiagRecord, EdgeDiagGap, EdgeDiagPage, FeedFormat } from "../src/api/schema";
 import { acceptsFeed, appendSource, ruleValue, sourceRows, writeSource, parseList, type ImportedRule } from "./feed-files";
 import { groupServers, layerFor } from "./layers";
 import { isProfileId } from "../src/lib/ids";
 import { lookupsOf as sampleLookups } from "../demo/trace";
-import type { AsyncWaterfall, Explanation, Chart, IdentityInfo, JobsView } from "../src/api/schema";
 import schema from "../src/api/openapi.json";
 import fixtures from "virtual:review-data";
 import { uniFi, mac, gatewayOf, ids as networkIds } from "../demo/unifi";
 import { creation, demoId, entry, initialCatalog, ruleId, specs, trustStore, type Area, type Entry } from "./catalog";
-import {
-  age,
-  countLabel,
-  fmt,
-  lowerLabel,
-  memory,
-  names,
-  pages,
-  queryTime,
-  severityRank,
-  windowTime,
-  type Go,
-  type LinkProps,
-  type List,
-  type Page,
-  type SelectTab,
-} from "./routes";
+import { names, queryTime, severityRank, windowTime } from "./routes";
 export {
   age,
   countLabel,
@@ -47,7 +29,7 @@ export {
   type List,
   type Page,
   type SelectTab,
-};
+} from "./routes";
 import { feedRuns, includesDns, queryLogged, recordManualRun, recordProviderImport, seed, LISTED, SEEDED_ENTRIES, hex, startBuild, type DemoBundle } from "../demo/seed";
 import { demoRetentionH } from "../demo/system";
 import { trialStarted, wouldBlocks } from "../demo/protect";
@@ -73,13 +55,23 @@ import type {
   ProfileDef,
 } from "../src/api/types";
 import type {
+  AsyncWaterfall,
+  Chart,
+  DiagPage,
+  DiagRecord,
+  EdgeDiagGap,
+  EdgeDiagPage,
   EvidenceView,
+  Explanation,
   FeedDef,
+  FeedFormat,
   FeedProviderDef,
   FeedDefPage,
   BundleDefPage,
   ClientView,
   DeviceView,
+  IdentityInfo,
+  JobsView,
   NetworkView,
   StatusView,
   PolicyRow,
@@ -276,7 +268,7 @@ function createDemoIdsFixtures() {
     id: "local-ids",
     rules: parseList([
       'alert dns any any -> any any (dns.query; content:"malware.example"; endswith; sid:10001;)',
-      'alert dns any any -> any any (dns.query; pcre:"/^tracker[0-9]+\\.example$/"; sid:10002;)',
+      String.raw`alert dns any any -> any any (dns.query; pcre:"/^tracker[0-9]+\.example$/"; sid:10002;)`,
       'alert ip any any -> 192.0.2.0/24 any (sid:10003;)',
       'alert http any any -> any any (http.uri; content:"/sample"; sid:10004;)',
     ].join("\n"), "suricata"),
@@ -777,7 +769,7 @@ function validateCorePortCollisions(
     const changed = patch[key]?.port;
     const port = changed === undefined ? current[key]?.port : changed ?? corePortDefaults[key];
     if (typeof port !== "number") continue;
-    if (listening.has(port)) throw Error(`Core port ${port} is already in use by another service.`);
+    if (listening.has(port)) throw new Error(`Core port ${port} is already in use by another service.`);
     listening.add(port);
   }
 }
@@ -971,7 +963,7 @@ export function session() {
   let sequence = 0;
   // Match the JSON request boundary. A reset removes the key from stored intent.
   function profileBody(profile: ProfileSettings) {
-    if ((profile.trial_bundles?.length ?? 0) > trialLimit) throw Error("A profile can have up to 64 trials.");
+    if ((profile.trial_bundles?.length ?? 0) > trialLimit) throw new Error("A profile can have up to 64 trials.");
     return Object.fromEntries(Object.entries<unknown>(profile).filter(([, value]) => value !== undefined));
   }
   function emptyChart(range: TimeSpan): Chart {
@@ -1173,7 +1165,7 @@ export function session() {
     if (limit == null) return;
     const remaining = Math.max(0, limit - feedFiles(id).length);
     if (count > remaining)
-      throw Error(
+      throw new Error(
         `This selection needs ${count} new feed${count === 1 ? "" : "s"}. ` +
           `${remaining} of ${limit} slots remain. Review Settings → Feed limits.`,
       );
@@ -1307,9 +1299,9 @@ export function session() {
   // Pickers show only names. Check both the editor and inline renames against the same list.
   function checkName(page: keyof typeof creation, name: string, current?: string) {
     const label = name.trim().toLowerCase();
-    if (!label) throw Error("Enter a name.");
+    if (!label) throw new Error("Enter a name.");
     if (namedRecords(page).some((r) => r.id !== current && r.name?.trim().toLowerCase() === label))
-      throw Error("That name already exists. Choose another name.");
+      throw new Error("That name already exists. Choose another name.");
   }
   function canGrant(client: Station, profile: string | null | undefined) {
     const enabled = (id?: string | null) => state.profiles.some((p) => p.id === id && p.temporary_allows?.self_service);
@@ -1335,18 +1327,18 @@ export function session() {
     bundle?: string,
   ) {
     if ([...omit].some((pattern) => pattern.includes("*") && paths.some((file) => globMatches(pattern, file)))) {
-      throw Error("Change the matching exclusion in File selection first.");
+      throw new Error("Change the matching exclusion in File selection first.");
     }
     const newFiles = paths.filter((path) => !selected.some((f) => f.file === path));
     checkFeedLimit(provider.id, newFiles.length);
     const additions = newFiles.map((file) => {
       const format = detectedFormat(provider, file) ?? formats.get(file);
-      if (!format) throw Error("Choose a format for " + escapeControl(file) + ".");
+      if (!format) throw new Error("Choose a format for " + escapeControl(file) + ".");
       return { file, format };
     });
     const target = bundle ? state.bundles.find((b) => b.def.id === bundle) : undefined;
     if (bundle && (!target || [...selected, ...additions].some((f) => !acceptsFeed(target.def.purpose, f.format)))) {
-      throw Error("Choose a compatible bundle.");
+      throw new Error("Choose a compatible bundle.");
     }
     const ids = selected.map((f) => required(f.id, "feed ID"));
     for (const { file, format } of additions) {
@@ -1372,7 +1364,7 @@ export function session() {
   function reconcileFeedAlerts(at: number) {
     for (const [provider, id] of reviews) {
       const alert = state.alerts.find((a) => a.id === id);
-      if (!alert || alert.state !== "open") continue;
+      if (alert?.state !== "open") continue;
       const count = unassigned(provider).length;
       if (count) {
         alert.title = `${catalog.providers.find((p) => p.id === provider)?.name} · ${count} new feed${count === 1 ? "" : "s"} to review`;
@@ -1449,7 +1441,7 @@ export function session() {
     },
     updateFiles(id: string, paths: string[], action: "add" | "ignore" | "remove", formats: Map<string, FeedFormat>, bundle?: string) {
       const provider = catalog.providers.find((p) => p.id === id);
-      if (!provider) throw Error("The provider no longer exists.");
+      if (!provider) throw new Error("The provider no longer exists.");
       const selected = feedFiles(id).filter((f) => f.file && paths.includes(f.file));
       if (action === "remove") {
         for (const f of selected) this.remove("feeds", required(f.id, "feed ID"));
@@ -1459,7 +1451,7 @@ export function session() {
       if (action === "add") addProviderFiles(provider, paths, selected, patterns, omit, formats, bundle);
       if (action === "ignore") {
         if (selected.some((f) => state.bundles.some((b) => b.def.feeds?.some((m) => m.feed === f.id)))) {
-          throw Error("Remove feeds in use separately so you can review their bundles.");
+          throw new Error("Remove feeds in use separately so you can review their bundles.");
         }
         for (const file of paths) omit.add(file);
         for (const f of selected) f.enabled = false;
@@ -1597,9 +1589,9 @@ export function session() {
     // Simulate the edge accepting an exact-name grant. Preserve the recorded block.
     grant(log: Log, minutes: number) {
       const client = (request("clients") as Station[]).find((c) => c.edge === log.edge && c.mac === log.device);
-      if (!client || !canGrant(client, log.profile)) throw Error("Temporary allows are off for this device.");
+      if (!client || !canGrant(client, log.profile)) throw new Error("Temporary allows are off for this device.");
       if (!Number.isInteger(minutes) || minutes < 1 || minutes > MAX_ALLOW_HOURS * 60)
-        throw Error(`Choose a duration between one minute and ${MAX_ALLOW_HOURS} hours.`);
+        throw new Error(`Choose a duration between one minute and ${MAX_ALLOW_HOURS} hours.`);
       const created = Date.now();
       investigation.allows.push({
         edge: log.edge,
@@ -1886,7 +1878,7 @@ export function session() {
       return pendingEdges;
     },
     addEdge(name: string, key: string) {
-      if (state.edges.some((e) => e.def.key?.replace(/=$/, "") === key)) throw Error("This key is already registered.");
+      if (state.edges.some((e) => e.def.key?.replace(/=$/, "") === key)) throw new Error("This key is already registered.");
       checkName("unifi", name);
       const id = demoId();
       const intent = { id, name, key };
@@ -1906,7 +1898,7 @@ export function session() {
     },
     removeEdge(id: string) {
       const proxy = catalog.proxies.find((p) => p.values.reachableEdges?.includes(id));
-      if (proxy) throw Error("Remove this gateway from " + proxy.name + " before deleting it.");
+      if (proxy) throw new Error("Remove this gateway from " + proxy.name + " before deleting it.");
       // Forget this controller's inventory and bindings, keeping the query history.
       state.edges = state.edges.filter((e) => e.def.id !== id);
       Reflect.deleteProperty(state.unifi.controllers, id);
@@ -1932,9 +1924,9 @@ export function session() {
       checkName("feeds", required(f.name, "feed name"));
       const file = f.provider ? f.file?.trim() : null;
       if (f.provider) {
-        if (!file) throw Error("Enter a provider file.");
+        if (!file) throw new Error("Enter a provider file.");
         if (feedFiles(f.provider).some((feed) => feed.file === file)) {
-          throw Error("Another feed already uses this provider file.");
+          throw new Error("Another feed already uses this provider file.");
         }
         checkFeedLimit(f.provider, 1);
       }
@@ -1946,7 +1938,7 @@ export function session() {
     startTrial(profile: string, feed: string) {
       const p = required(state.profiles.find((p) => p.id === profile), "profile");
       const f = required(state.feeds.find((f) => f.id === feed), "feed");
-      if (f.enabled === false || !acceptsFeed("block", f.format)) throw Error("Choose an enabled feed for a block bundle.");
+      if (f.enabled === false || !acceptsFeed("block", f.format)) throw new Error("Choose an enabled feed for a block bundle.");
       const trials = p.trial_bundles ?? [];
       const id = "trial-" + demoId();
       const base = required(f.name, "feed name").trim();
@@ -1963,10 +1955,10 @@ export function session() {
       const source = required(state.bundles.find((b) => b.def.id === bundle), "trial bundle").def;
       const target = required(state.bundles.find((b) => b.def.id === into), "block bundle");
       if (!p.trial_bundles?.includes(bundle) || !p.block?.includes(into) || target.def.trial_profile || target.def.purpose !== "block")
-        throw Error("Check the trial and destination bundle.");
+        throw new Error("Check the trial and destination bundle.");
       const feeds = target.def.feeds ?? [];
       const added = source.feeds?.filter((m) => !feeds.some((f) => f.feed === m.feed)) ?? [];
-      if (!added.length) throw Error("This bundle already includes the trial feeds.");
+      if (!added.length) throw new Error("This bundle already includes the trial feeds.");
       this.editProfile(profile, { trial_bundles: p.trial_bundles.filter((id) => id !== bundle) });
       target.def.feeds = [...feeds, ...added];
       startBuild(state, target, Date.now());
@@ -2060,8 +2052,8 @@ export function session() {
         refreshChecks();
         return;
       }
-      if (usesReference(safety, id)) throw Error("Remove this reference bundle from Settings → Safety checks first.");
-      if (lookupUsers(id).length) throw Error("Remove this bundle from lookup provider scope first.");
+      if (usesReference(safety, id)) throw new Error("Remove this reference bundle from Settings → Safety checks first.");
+      if (lookupUsers(id).length) throw new Error("Remove this bundle from lookup provider scope first.");
       // The offline API only supplies PUT for bundles.
       const b = state.bundles.find((b) => b.def.id === id);
       if (!b || b.def.system || bundleInUse(id))
@@ -2076,7 +2068,7 @@ export function session() {
     },
     importRules(feed: string, rules: ImportedRule[], replace: boolean, source?: string) {
       const { provider, format } = required(state.feeds.find((f) => f.id === feed), "feed");
-      if (provider && replace) throw Error("Provider feeds only support merging.");
+      if (provider && replace) throw new Error("Provider feeds only support merging.");
       const previous = investigation.rules.filter((r) => r.feed === feed);
       const known = new Set(previous.map((r) => r.text));
       const entries = replace ? rules : rules.filter((r) => !known.has(r.text));

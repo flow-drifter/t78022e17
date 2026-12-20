@@ -79,7 +79,7 @@ export interface DetailProps {
   demo: Session;
   changed: (label: string) => void;
 }
-export function Connection({ d }: { d: Station }) {
+export function Connection({ d }: Readonly<{ d: Station }>) {
   if (d.uplink?.essid) {
     return (
       <span className="connection">
@@ -117,12 +117,12 @@ export function AccessStatus({
   missing = false,
   inTable = false,
   hasProfiles = false,
-}: {
+}: Readonly<{
   refusal?: string | null;
   missing?: boolean;
   inTable?: boolean;
   hasProfiles?: boolean;
-}) {
+}>) {
   if (!refusal && !missing) return hasProfiles ? null : <span className="muted">—</span>;
   const label = accessLabel(refusal, missing);
   if (isPolicyRefusal(refusal)) return <State>{hasProfiles ? "Named only" : label}</State>;
@@ -141,7 +141,7 @@ function DeviceProfile({ d, data, go }: { d: Station; data: Data; go?: Go }) {
   const p = policy(d);
   return p?.profile ? <ProfileLabel id={p.profile} data={data} go={go} /> : <AccessStatus refusal={p?.refusal} />;
 }
-function NamedProfiles({ d, data, go }: { d: Station; data: Data; go?: Go }) {
+function NamedProfiles({ d, data, go }: Readonly<{ d: Station; data: Data; go?: Go }>) {
   const named = d.effective[0]?.named;
   if (!named?.profiles.length) return <AccessStatus refusal={named?.refusal} />;
   return <ProfileList data={data} ids={named.profiles} label="Named DoH / DoT profiles" go={go} />;
@@ -170,13 +170,13 @@ function sameProfiles(a: string[], b: string[]) {
   return a.length === b.length && a.every((id) => b.includes(id));
 }
 
-function AdditionalProfiles({ data, profile, saved, selected, select }: {
+function AdditionalProfiles({ data, profile, saved, selected, select }: Readonly<{
   data: Data;
   profile: string;
   saved: string[];
   selected: string[];
   select: (ids: string[]) => void;
-}) {
+}>) {
   return (
     <MembershipChoices
       title="Additional profiles"
@@ -256,7 +256,7 @@ function DeviceDefaultProfileSection({
   dns,
   profileNotice,
   refusesDefault,
-}: {
+}: Readonly<{
   network?: Net;
   filtered: boolean;
   profile: string;
@@ -268,7 +268,7 @@ function DeviceDefaultProfileSection({
   dns: ReactNode;
   profileNotice: ReactNode;
   refusesDefault: boolean;
-}) {
+}>) {
   if (!network) {
     return (
       <Section title="Default profile" icon={icons.profiles}>
@@ -316,7 +316,7 @@ function DeviceAccessBody({
   hasExtras,
   extrasChanged,
   additional,
-}: {
+}: Readonly<{
   d: Station;
   ctx: DetailProps;
   network?: Net;
@@ -336,7 +336,7 @@ function DeviceAccessBody({
   hasExtras: boolean;
   extrasChanged: boolean;
   additional: ReactNode;
-}) {
+}>) {
   const { data } = ctx;
   const overrideCount = Number(Boolean(profile)) + Number(hasExtras);
   const showExtras = hasExtras || extrasChanged;
@@ -382,7 +382,7 @@ function DeviceAccessBody({
   );
 }
 
-function DeviceAccess({ d, ctx, edge }: { d: Station; ctx: DetailProps; edge?: Data["edges"][number] }) {
+function DeviceAccess({ d, ctx, edge }: Readonly<{ d: Station; ctx: DetailProps; edge?: Data["edges"][number] }>) {
   const { data, changed, demo } = ctx;
   const [name, setName] = ctx.nameDraft;
   const conflict = d.profiles.length > 1;
@@ -500,7 +500,7 @@ function DeviceAccess({ d, ctx, edge }: { d: Station; ctx: DetailProps; edge?: D
     </InlineEdit>
   );
 }
-export function TopDomains({ logs, data }: { logs: Log[]; data: Data }) {
+export function TopDomains({ logs, data }: Readonly<{ logs: Log[]; data: Data }>) {
   const [blocked, setBlocked] = useState(false);
   const matching = blocked ? logs.filter((l) => l.decision === "block") : logs;
   const top = [...groupBy(matching, (l) => l.qname)]
@@ -519,7 +519,7 @@ export function TopDomains({ logs, data }: { logs: Log[]; data: Data }) {
   );
 }
 
-function InventoryNotice({ ctx, edge }: { ctx: DetailProps; edge: string }) {
+function InventoryNotice({ ctx, edge }: Readonly<{ ctx: DetailProps; edge: string }>) {
   const gateway = ctx.data.edges.find((e) => e.id === edge);
   const site = gateway?.connection?.site;
   if (!gateway?.online || !site || site.freshness === "fresh") return null;
@@ -539,7 +539,7 @@ function assignedByLabel(refusal: string | null | undefined, selected: string | 
   return "—";
 }
 
-function DeviceAssignmentNotice({ d, p, ctx }: { d: Station; p: ReturnType<typeof policy>; ctx: DetailProps }) {
+function DeviceAssignmentNotice({ d, p, ctx }: Readonly<{ d: Station; p: ReturnType<typeof policy>; ctx: DetailProps }>) {
   const { data, go, setTab } = ctx;
   const refusal = p?.refusal;
   if (!p) {
@@ -573,7 +573,7 @@ function DeviceAssignmentNotice({ d, p, ctx }: { d: Station; p: ReturnType<typeo
   );
 }
 
-function DeviceAllowsSection({ d, allows, ctx }: { d: Station; allows: ReturnType<Data["allowsFor"]>; ctx: DetailProps }) {
+function DeviceAllowsSection({ d, allows, ctx }: Readonly<{ d: Station; allows: ReturnType<Data["allowsFor"]>; ctx: DetailProps }>) {
   const { data, go } = ctx;
   if (!allows.length) return null;
   return (
@@ -628,14 +628,14 @@ function DeviceProtectionSection({
   inheritedProfiles,
   gatewayEdge,
   ctx,
-}: {
+}: Readonly<{
   d: Station;
   p: NonNullable<ReturnType<typeof policy>>;
   net?: Net;
   inheritedProfiles: ReturnType<typeof networkProfiles>;
   gatewayEdge?: Data["edges"][number];
   ctx: DetailProps;
-}) {
+}>) {
   const { data, go } = ctx;
   const refusal = p.refusal;
   const assignmentRow = refusal === "network_unassigned"
@@ -697,13 +697,13 @@ function DeviceConnectionSection({
   parent,
   gatewayEdge,
   ctx,
-}: {
+}: Readonly<{
   d: Station;
   net?: Net;
   parent?: Station;
   gatewayEdge?: Data["edges"][number];
   ctx: DetailProps;
-}) {
+}>) {
   const { data, go } = ctx;
   const rows = [
     { label: "IP address", value: d.ips?.join(", ") },
@@ -735,7 +735,7 @@ function DeviceConnectionSection({
   );
 }
 
-export function DeviceDetails({ d, ctx }: { d: Station; ctx: DetailProps }) {
+export function DeviceDetails({ d, ctx }: Readonly<{ d: Station; ctx: DetailProps }>) {
   const { go, tab, setTab, range, data } = ctx;
   const net = data.networkOf(d),
     parent = data.parent(d);
@@ -760,79 +760,77 @@ export function DeviceDetails({ d, ctx }: { d: Station; ctx: DetailProps }) {
     </Section>
   );
   return (
-    <>
-      <Panels
-        tab={tab}
-        setTab={setTab}
-        items={[
-          {
-            label: "Overview",
-            content: <>
-              <Identity icon={<DeviceArt device={d} size={66} />} title={deviceKind(d)}>
-                <State tone={online(d) ? "green" : "gray"}>{online(d) ? "Online" : "Offline"}</State>
-              </Identity>
-              <InventoryNotice ctx={ctx} edge={d.edge} />
-              {!gatewayEdge && !data.active(d.edge) && (
-                <OfflineNotice edge={d.edge} ctx={ctx}>
-                  {p ? "The gateway hasn't confirmed this assignment." : "The gateway hasn’t reported its current status."} UniFi inventory may be out of date.
-                </OfflineNotice>
-              )}
-              {gatewayEdge && <EdgeDetails edge={gatewayEdge} ctx={ctx} />}
-              <DeviceAssignmentNotice d={d} p={p} ctx={ctx} />
-              {pending && (
-                <Note title="Assignment pending">
-                  Waiting for {data.edge(d.edge)} to confirm <ProfileLabel data={data} id={pending.id} />. Effective protection shows the last confirmed profile.
-                </Note>
-              )}
-              {request && (
-                <Note title={request.refusal ? "Temporary allow refused" : "Temporary allow pending"} severity={request.refusal ? "warning" : undefined}
-                  action={<AlertLink alert={data.alerts.find((a) => a.id === request.alertId)} go={go} />}>
-                  {data.display(request.name)} · {request.refusal ?? "Waiting for gateway confirmation. Access hasn’t been granted yet."}
-                </Note>
-              )}
-              <DeviceAllowsSection d={d} allows={allows} ctx={ctx} />
-              {p && <DeviceProtectionSection d={d} p={p} net={net} inheritedProfiles={inheritedProfiles} gatewayEdge={gatewayEdge} ctx={ctx} />}
-              <DeviceConnectionSection d={d} net={net} parent={parent} gatewayEdge={gatewayEdge} ctx={ctx} />
-              {peers.length > 0 && (
-                <Section title="Connected devices">
-                  <StationList list={peers} go={go} />
-                </Section>
-              )}
-            </>,
-          },
-          {
-            label: "Activity",
-            content: <>
-              {gatewayEdge && (
-                <fieldset className="segments traffic-scope" aria-label="DNS traffic">
-                  <button aria-pressed={!clients} onClick={() => setClients(false)}>Gateway’s own</button>
-                  <button aria-pressed={clients} onClick={() => setClients(true)}>Client requests</button>
-                </fieldset>
-              )}
-              {activity}
-              <Section title="Recent queries">
-                <QueryList data={data} go={go} logs={logs} scope={(served ? "served:" : "device:") + d.id} />
+    <Panels
+      tab={tab}
+      setTab={setTab}
+      items={[
+        {
+          label: "Overview",
+          content: <>
+            <Identity icon={<DeviceArt device={d} size={66} />} title={deviceKind(d)}>
+              <State tone={online(d) ? "green" : "gray"}>{online(d) ? "Online" : "Offline"}</State>
+            </Identity>
+            <InventoryNotice ctx={ctx} edge={d.edge} />
+            {!gatewayEdge && !data.active(d.edge) && (
+              <OfflineNotice edge={d.edge} ctx={ctx}>
+                {p ? "The gateway hasn't confirmed this assignment." : "The gateway hasn’t reported its current status."} UniFi inventory may be out of date.
+              </OfflineNotice>
+            )}
+            {gatewayEdge && <EdgeDetails edge={gatewayEdge} ctx={ctx} />}
+            <DeviceAssignmentNotice d={d} p={p} ctx={ctx} />
+            {pending && (
+              <Note title="Assignment pending">
+                Waiting for {data.edge(d.edge)} to confirm <ProfileLabel data={data} id={pending.id} />. Effective protection shows the last confirmed profile.
+              </Note>
+            )}
+            {request && (
+              <Note title={request.refusal ? "Temporary allow refused" : "Temporary allow pending"} severity={request.refusal ? "warning" : undefined}
+                action={<AlertLink alert={data.alerts.find((a) => a.id === request.alertId)} go={go} />}>
+                {data.display(request.name)} · {request.refusal ?? "Waiting for gateway confirmation. Access hasn’t been granted yet."}
+              </Note>
+            )}
+            <DeviceAllowsSection d={d} allows={allows} ctx={ctx} />
+            {p && <DeviceProtectionSection d={d} p={p} net={net} inheritedProfiles={inheritedProfiles} gatewayEdge={gatewayEdge} ctx={ctx} />}
+            <DeviceConnectionSection d={d} net={net} parent={parent} gatewayEdge={gatewayEdge} ctx={ctx} />
+            {peers.length > 0 && (
+              <Section title="Connected devices">
+                <StationList list={peers} go={go} />
               </Section>
-              <TopDomains logs={logs} data={data} />
-              {used.length > 0 && (
-                <Section title="Profiles used" action={<small>Queries</small>}>
-                  <dl className="facts">
-                    {used.map(([id, requests]) => (
-                      <div key={id}>
-                        <dt><ProfileLabel id={id} data={data} go={go} /></dt>
-                        <dd>{requests.length}</dd>
-                      </div>
-                    ))}
-                  </dl>
-                </Section>
-              )}
-            </>,
-          },
-          ...(gatewayEdge ? [{ label: "Performance" as const, content: <EdgePerformance edge={gatewayEdge} demo={ctx.demo} range={range} /> }] : []),
-          { label: "Settings", content: <DeviceAccess key={`${d.edge}:${d.mac}:${d.generation}`} d={d} ctx={ctx} edge={gatewayEdge} /> },
-        ]}
-      />
-    </>
+            )}
+          </>,
+        },
+        {
+          label: "Activity",
+          content: <>
+            {gatewayEdge && (
+              <fieldset className="segments traffic-scope" aria-label="DNS traffic">
+                <button aria-pressed={!clients} onClick={() => setClients(false)}>Gateway’s own</button>
+                <button aria-pressed={clients} onClick={() => setClients(true)}>Client requests</button>
+              </fieldset>
+            )}
+            {activity}
+            <Section title="Recent queries">
+              <QueryList data={data} go={go} logs={logs} scope={(served ? "served:" : "device:") + d.id} />
+            </Section>
+            <TopDomains logs={logs} data={data} />
+            {used.length > 0 && (
+              <Section title="Profiles used" action={<small>Queries</small>}>
+                <dl className="facts">
+                  {used.map(([id, requests]) => (
+                    <div key={id}>
+                      <dt><ProfileLabel id={id} data={data} go={go} /></dt>
+                      <dd>{requests.length}</dd>
+                    </div>
+                  ))}
+                </dl>
+              </Section>
+            )}
+          </>,
+        },
+        ...(gatewayEdge ? [{ label: "Performance" as const, content: <EdgePerformance edge={gatewayEdge} demo={ctx.demo} range={range} /> }] : []),
+        { label: "Settings", content: <DeviceAccess key={`${d.edge}:${d.mac}:${d.generation}`} d={d} ctx={ctx} edge={gatewayEdge} /> },
+      ]}
+    />
   );
 }
 export function StationList({ list, go }: { list: Station[]; go: Go }) {
@@ -895,13 +893,13 @@ function NetworkPreviewSection({
   current,
   value,
   data,
-}: {
+}: Readonly<{
   n: Net;
   preview: ReturnType<Session["preview"]>;
   current: string;
   value: string;
   data: Data;
-}) {
+}>) {
   return (
     <Section title={`Affected items · ${preview.changes.length}`} icon={icons.clients}>
       {preview.changes.map((c) => {
@@ -939,11 +937,11 @@ function NetworkPolicySection({
   draft,
   savedPolicy,
   setDraft,
-}: {
+}: Readonly<{
   draft: DemoPolicy;
   savedPolicy: NetworkPolicy;
   setDraft: (next: DemoPolicy) => void;
-}) {
+}>) {
   return (
     <Section title="Network policy" icon={BrickWallShield}>
       <div className="field">
@@ -979,11 +977,11 @@ function FirewallAdvancedSection({
   destination,
   firewall,
   configure,
-}: {
+}: Readonly<{
   destination: DemoPolicy["destination"];
   firewall: Required<NetworkFirewallFields>;
   configure: (changes: NetworkFirewallFields) => void;
-}) {
+}>) {
   const enforceSection = destination === "enforce" && (
     <>
       <Toggle label="Confirm access before answering"
@@ -1021,7 +1019,7 @@ function FirewallAdvancedSection({
   );
 }
 
-function NetworkAccess({ n, ctx, rule }: { n: Net; ctx: DetailProps; rule?: Data["policies"][number] }) {
+function NetworkAccess({ n, ctx, rule }: Readonly<{ n: Net; ctx: DetailProps; rule?: Data["policies"][number] }>) {
   const { data, demo, changed } = ctx;
   const [draft, setDraft] = useState<DemoPolicy | undefined>(rule?.policy);
   const firewall = policyFirewall(draft);
@@ -1038,7 +1036,7 @@ function NetworkAccess({ n, ctx, rule }: { n: Net; ctx: DetailProps; rule?: Data
     n.bindings.find((b) => !b.additional && (b.state === "active" || b.state === "controller_changed"))?.profile || "";
   const saved = n.bindings.filter((b) => b.additional && (b.state === "active" || b.state === "controller_changed"))
     .map((b) => b.profile);
-  const [value, set] = useState(current);
+  const [value, setValue] = useState(current);
   const [allowed, setAllowed] = useState(saved);
   const extras = allowed.filter((id) => id !== value);
   const [preview, setPreview] = useState<ReturnType<Session["preview"]>>();
@@ -1050,7 +1048,7 @@ function NetworkAccess({ n, ctx, rule }: { n: Net; ctx: DetailProps; rule?: Data
       const unchanged = profile === current && sameProfiles(next, saved);
       setPreview(unchanged ? undefined : demo.preview(n, profile, next));
       setStalePreview(false);
-      set(profile);
+      setValue(profile);
       setAllowed(selected);
       setError("");
     } catch (e) {
@@ -1079,7 +1077,7 @@ function NetworkAccess({ n, ctx, rule }: { n: Net; ctx: DetailProps; rule?: Data
       unsaved={!!preview || stalePreview || !!policyChanged}
       submit={paused ? "Confirm settings" : "Apply Changes"}
       cancel={() => {
-        set(current);
+        setValue(current);
         setAllowed(saved);
         setPreview(undefined);
         setStalePreview(false);
@@ -1168,7 +1166,7 @@ function networkDefaultProfileValue(primary: string | undefined, paused: boolean
   return paused ? "Paused" : "Unmanaged";
 }
 
-export function NetworkDetails({ n, ctx }: { n: Net; ctx: DetailProps }) {
+export function NetworkDetails({ n, ctx }: Readonly<{ n: Net; ctx: DetailProps }>) {
   const { data, go, tab, setTab } = ctx;
   const rule = data.policies.find((p) => p.network === n.id && p.edge === n.edge);
   const primary = mainBinding(n)?.profile;
@@ -1181,73 +1179,71 @@ export function NetworkDetails({ n, ctx }: { n: Net; ctx: DetailProps }) {
     (a.details as { network?: string } | null)?.network === n.id);
   const devices = data.clients.filter((d) => d.edge === n.edge && asClient(d).network_id === n.id);
   return (
-    <>
-      <Panels
-        tab={tab}
-        setTab={setTab}
-        items={[
-          {
-            label: "Overview",
-            content: <>
-              <Identity icon={<div className="emblem"><Network /></div>} title={`VLAN ${n.vlan}`}>
-                {data.edge(n.edge)}
-              </Identity>
-              <InventoryNotice ctx={ctx} edge={n.edge} />
-              {!gateway?.online && (
-                <OfflineNotice edge={n.edge} ctx={ctx}>
-                  {pending ? "Assignment pending. Showing the last reported settings until the gateway reconnects."
-                    : "Network status was last reported before disconnection."}
-                </OfflineNotice>
-              )}
-              {paused && (
-                <Note
-                  severity="warning"
-                  title="Controller changed"
-                  action={
-                    <a className="text-link" {...setTab.link("Settings")}>
-                      Review settings
-                    </a>
-                  }
-                >
-                  Network assignments or policies are paused.
-                </Note>
-              )}
-              {pending && gateway.online && (
-                <Note title="Assignment pending" severity="warning">The gateway has yet to confirm the latest assignments.</Note>
-              )}
-              {alerts.map((alert) => (
-                <Note key={alert.id} title="Network alert" severity={alert.severity === "info" ? undefined : alert.severity}
-                  action={<AlertLink alert={alert} go={go} />}>
-                  {alert.name}
-                </Note>
-              ))}
-              <Section title="Network status">
-                <FactList
-                  rows={[
-                    { label: "Default profile", value: networkDefaultProfileValue(primary, paused, data, go) },
-                    {
-                      label: "Additional profiles",
-                      value: (
-                        <ProfileList
-                          data={data}
-                          go={go}
-                          ids={additional.map((b) => b.profile)}
-                          label="Additional profiles"
-                        />
-                      ),
-                    },
-                    { label: "Subnet", value: n.subnets?.join(", ") },
-                  ]}
-                />
-              </Section>
-              <Section title={`Client devices · ${devices.length}`}>
-                <StationList go={go} list={devices} />
-              </Section>
-            </>,
-          },
-          { label: "Settings", content: <NetworkAccess key={`${n.edge}:${n.id}:${n.generation}`} n={n} ctx={ctx} rule={rule} /> },
-        ]}
-      />
-    </>
+    <Panels
+      tab={tab}
+      setTab={setTab}
+      items={[
+        {
+          label: "Overview",
+          content: <>
+            <Identity icon={<div className="emblem"><Network /></div>} title={`VLAN ${n.vlan}`}>
+              {data.edge(n.edge)}
+            </Identity>
+            <InventoryNotice ctx={ctx} edge={n.edge} />
+            {!gateway?.online && (
+              <OfflineNotice edge={n.edge} ctx={ctx}>
+                {pending ? "Assignment pending. Showing the last reported settings until the gateway reconnects."
+                  : "Network status was last reported before disconnection."}
+              </OfflineNotice>
+            )}
+            {paused && (
+              <Note
+                severity="warning"
+                title="Controller changed"
+                action={
+                  <a className="text-link" {...setTab.link("Settings")}>
+                    Review settings
+                  </a>
+                }
+              >
+                Network assignments or policies are paused.
+              </Note>
+            )}
+            {pending && gateway.online && (
+              <Note title="Assignment pending" severity="warning">The gateway has yet to confirm the latest assignments.</Note>
+            )}
+            {alerts.map((alert) => (
+              <Note key={alert.id} title="Network alert" severity={alert.severity === "info" ? undefined : alert.severity}
+                action={<AlertLink alert={alert} go={go} />}>
+                {alert.name}
+              </Note>
+            ))}
+            <Section title="Network status">
+              <FactList
+                rows={[
+                  { label: "Default profile", value: networkDefaultProfileValue(primary, paused, data, go) },
+                  {
+                    label: "Additional profiles",
+                    value: (
+                      <ProfileList
+                        data={data}
+                        go={go}
+                        ids={additional.map((b) => b.profile)}
+                        label="Additional profiles"
+                      />
+                    ),
+                  },
+                  { label: "Subnet", value: n.subnets?.join(", ") },
+                ]}
+              />
+            </Section>
+            <Section title={`Client devices · ${devices.length}`}>
+              <StationList go={go} list={devices} />
+            </Section>
+          </>,
+        },
+        { label: "Settings", content: <NetworkAccess key={`${n.edge}:${n.id}:${n.generation}`} n={n} ctx={ctx} rule={rule} /> },
+      ]}
+    />
   );
 }

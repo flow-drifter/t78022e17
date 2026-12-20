@@ -37,11 +37,11 @@ function rotateButtonLabel(review: boolean, changedZones: boolean) {
   return changedZones ? "Review changes" : "Rotate root";
 }
 
-export function LanCA({ ctx }: { ctx: Pick<DetailProps, "demo" | "data" | "changed" | "go"> }) {
+export function LanCA({ ctx }: Readonly<{ ctx: Pick<DetailProps, "demo" | "data" | "changed" | "go"> }>) {
   const { demo, data, changed, go } = ctx;
   const ca = demo.ca;
   const [zones, setZones] = useState(ca.zones.join(", "));
-  const [review, confirm] = useState(false);
+  const [review, setReview] = useState(false);
   const [needsDownload, setNeedsDownload] = useState(ca.needsDownload);
   const [hash, setHash] = useState("");
   const bytes = `Picket preview root ${ca.version} for ${ca.zones.join(", ")}. Sample only.`;
@@ -159,7 +159,7 @@ export function LanCA({ ctx }: { ctx: Pick<DetailProps, "demo" | "data" | "chang
             value={zones}
             onChange={(e) => {
               setZones(e.target.value);
-              confirm(false);
+              setReview(false);
             }}
           />
         </label>
@@ -178,7 +178,7 @@ export function LanCA({ ctx }: { ctx: Pick<DetailProps, "demo" | "data" | "chang
               className="action"
               onClick={() => {
                 setZones(ca.zones.join(", "));
-                confirm(false);
+                setReview(false);
               }}
             >
               Cancel
@@ -189,7 +189,7 @@ export function LanCA({ ctx }: { ctx: Pick<DetailProps, "demo" | "data" | "chang
             disabled={!!issue}
             onClick={() => {
               if (!review) {
-                confirm(true);
+                setReview(true);
                 return;
               }
               ca.version++;
@@ -198,7 +198,7 @@ export function LanCA({ ctx }: { ctx: Pick<DetailProps, "demo" | "data" | "chang
               setNeedsDownload(true);
               setZones(ca.zones.join(", "));
               setHash("");
-              confirm(false);
+              setReview(false);
               changed("Demo root replaced");
               document.querySelector(".admin-page")?.scrollTo(0, 0);
             }}
@@ -211,7 +211,7 @@ export function LanCA({ ctx }: { ctx: Pick<DetailProps, "demo" | "data" | "chang
   );
 }
 
-export function Backup({ data }: { data: Data }) {
+export function Backup({ data }: Readonly<{ data: Data }>) {
   const [container, setContainer] = useState(false);
   const [requested, setRequested] = useState(false);
   const command = offlineRecoveryCommand(container);

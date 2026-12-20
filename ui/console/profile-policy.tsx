@@ -49,7 +49,7 @@ export function useProfilePolicy(profile?: ProfileDef, stored?: ProfileDef, inhe
   function changes() {
     const errors = validateProfile(v, { creating: false, existingIds: [] });
     const issue = Object.entries(errors).find(([key]) => key.startsWith("ttl.") || key.startsWith("block_response."));
-    if (issue) throw Error((issue[0].startsWith("ttl.") ? "Answer lifetime. " : "Blocked reply. ") + issue[1]);
+    if (issue) throw new Error((issue[0].startsWith("ttl.") ? "Answer lifetime. " : "Blocked reply. ") + issue[1]);
     const saved = bodyOf(v, profile);
     const block = saved.block_response;
     const enabled = saved.temporary_allows?.self_service;
@@ -71,11 +71,11 @@ export function ProfilePolicy({
   policy,
   data,
   filtered,
-}: {
+}: Readonly<{
   policy: ReturnType<typeof useProfilePolicy>;
   data: Data;
   filtered: boolean;
-}) {
+}>) {
   const { v, defaults, edit, changed, reset } = policy;
   const show = (key: string) => !filtered || isSet(key, v) || changed(key);
   function field(key: string, label: string, help: string, baseline: string, input: ReactNode, inline = false) {
@@ -244,7 +244,7 @@ export function ProfilePolicy({
   );
 }
 
-export function DnsAddresses({ data, name }: { data: Data; name: string }) {
+export function DnsAddresses({ data, name }: Readonly<{ data: Data; name: string }>) {
   const dns = encryptedDns(data.settings.settings);
   return (
     <SettingsGroup title="Encrypted DNS" icon={LockKeyhole}>

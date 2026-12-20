@@ -50,14 +50,14 @@ function PasswordFieldRow({
   value,
   onPasteRejected,
   onChange,
-}: {
+}: Readonly<{
   fieldKey: PasswordFieldKey;
   label: string;
   autoComplete: string;
   value: string;
   onPasteRejected: () => void;
   onChange: (value: string) => void;
-}) {
+}>) {
   return (
     <label className="field">
       {label}
@@ -258,13 +258,13 @@ export function SettingsConflictBanner({
   warnings,
   onReload,
   onOverwrite,
-}: {
+}: Readonly<{
   conflict: StaleSettings;
   saving: boolean;
   warnings?: ReactNode;
   onReload: () => void;
   onOverwrite: () => void;
-}) {
+}>) {
   return (
     <div role="alert">
       <Note severity="warning" title="Settings changed elsewhere">
@@ -299,12 +299,12 @@ function SessionLimitFieldRow({
   fieldError,
   onReset,
   onChange,
-}: {
+}: Readonly<{
   spec: LimitFieldSpec;
   fieldError: string | undefined;
   onReset: () => void;
   onChange: (value: string) => void;
-}) {
+}>) {
   const canReset = !spec.isReset && (spec.isStored || spec.isDirty);
   return (
     <div>
@@ -335,11 +335,11 @@ function sessionWouldExpireNow(
   draftLifetime: string | null | undefined,
   lifetimeInputVal: string,
 ): { warn: boolean; minutes: number } {
-  if (!createdAt || draftLifetime === null) return { warn: false, minutes: NaN };
+  if (!createdAt || draftLifetime === null) return { warn: false, minutes: Number.NaN };
   const createdMs = Date.parse(createdAt);
   const proposed = Number(lifetimeInputVal);
   if (!Number.isFinite(createdMs) || !Number.isFinite(proposed) || proposed <= 0) {
-    return { warn: false, minutes: NaN };
+    return { warn: false, minutes: Number.NaN };
   }
   const elapsedMin = Math.max(0, (checkedAt - createdMs) / 60_000);
   return { warn: elapsedMin > proposed, minutes: proposed };
@@ -379,11 +379,11 @@ function SessionLimitsEditor({
   view,
   refreshError,
   onRetryRefresh,
-}: {
+}: Readonly<{
   view: SettingsView;
   refreshError: unknown;
   onRetryRefresh: () => void;
-}) {
+}>) {
   const { notify, sessionView } = useLiveSession();
   const saveSettings = useSaveSettings();
   // `null` stages a reset to Core's default; a string stages a minute override.
@@ -680,11 +680,11 @@ function RecoveryGuidanceNote({
   title,
   note = "If Core cannot bind or you are locked out after changing listener ports or TLS, recover offline on the host with",
   children,
-}: {
+}: Readonly<{
   title: string;
   note?: string;
   children: ReactNode;
-}) {
+}>) {
   return (
     <Note severity="warning" title={title}>
       {children}
@@ -875,7 +875,7 @@ function buildAccessSettingsPatch(
   return patch;
 }
 
-function AccessEditor({ view }: { view: SettingsView }) {
+function AccessEditor({ view }: Readonly<{ view: SettingsView }>) {
   const { notify } = useLiveSession();
   const saveSettings = useSaveSettings();
   const {
@@ -1231,7 +1231,7 @@ function buildPortWarnings({
   );
 }
 
-function CorePortsEditor({ view }: { view: SettingsView }) {
+function CorePortsEditor({ view }: Readonly<{ view: SettingsView }>) {
   const { notify } = useLiveSession();
   const saveSettings = useSaveSettings();
   const {

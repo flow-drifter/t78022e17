@@ -23,7 +23,7 @@ const BROWSERS = [
 /** The placeholders' version: the demo core's (`/identity`). */
 const PLACEHOLDER_VERSION = "0.1.0-demo";
 /** An empty ZIP archive: an end-of-central-directory record and nothing else. */
-const EMPTY_ZIP = Buffer.from([0x50, 0x4b, 0x05, 0x06, ...Array<number>(18).fill(0)]);
+const EMPTY_ZIP = Buffer.from([0x50, 0x4b, 0x05, 0x06, ...new Array<number>(18).fill(0)]);
 
 function build(browser: string, version: string, file: string, body: Buffer): DemoBuild {
   const sha256 = createHash("sha256").update(body).digest("hex");

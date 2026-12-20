@@ -12,10 +12,10 @@ function omittedCount(report: NonNullable<Bundle["coverage"]>) {
   return report.omitted.reduce((total, group) => total + group.rules.length, 0);
 }
 
-export function CoverageDetails({ id, ctx }: { id?: string; ctx: DetailProps }) {
+export function CoverageDetails({ id, ctx }: Readonly<{ id?: string; ctx: DetailProps }>) {
   const { data, go } = ctx;
   const [mode, setMode] = useState<"All" | "Omitted" | "Reduced">("All");
-  const [query, search] = useState("");
+  const [query, setQuery] = useState("");
   const [start, setStart] = useState(0);
   const top = useRef<HTMLDivElement>(null);
   const bundle = data.bundles.find((b) => b.id === id);
@@ -53,7 +53,7 @@ export function CoverageDetails({ id, ctx }: { id?: string; ctx: DetailProps }) 
           label="Search coverage"
           placeholder="Search rules, feeds or reasons"
           value={query}
-          onChange={(e) => { search(e.target.value); changePage(0); }}
+          onChange={(e) => { setQuery(e.target.value); changePage(0); }}
         />
       </div>
       <DataTable label="Suricata coverage" className="records" count={rows.length} total={all.length}

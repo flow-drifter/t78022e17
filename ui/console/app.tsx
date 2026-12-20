@@ -41,7 +41,7 @@ import { DeviceLabel, ProfileLabel, FeedIcon, AlertIcon, Toggle } from "./shared
 import { Administration, Diagnostics } from "./administration";
 import "./styles.css";
 
-const activityPages: Page[] = ["overview", "clients", "unifi", "profiles", "queries", "lookups", "health"];
+const activityPages = new Set<Page>(["overview", "clients", "unifi", "profiles", "queries", "lookups", "health"]);
 const modes = routeModes;
 type Route = {
   page: Page;
@@ -118,7 +118,7 @@ function pathOf(route: Route, period: TimeSpan, zoom?: TimeSpan) {
     for (const value of selected) params.append(kind, value);
   }
   if (listPage && listPage > 1) params.set("page", String(listPage));
-  if (page === "queries" || (!create && (zoom || period.hours !== 24) && activityPages.includes(page))) {
+  if (page === "queries" || (!create && (zoom || period.hours !== 24) && activityPages.has(page))) {
     writeQueryWindow(params, period, zoom);
   }
   const mode = tab && tabPaths.get(tab);
@@ -380,11 +380,11 @@ function Finder({
   const input = useRef<HTMLInputElement>(null);
   const [term, setTerm] = useState("");
   const settings = useMemo(() => settingIndex(data), [data]);
-  const [chosen, choose] = useState<SettingHit>();
+  const [chosen, setChosen] = useState<SettingHit>();
   const [object, setObject] = useState("");
   const results = collectFinderResults({ data, settings, range, chosen, object, term });
   function selectSetting(hit?: SettingHit) {
-    choose(hit);
+    setChosen(hit);
     setObject("");
     input.current?.focus();
     input.current?.parentElement?.nextElementSibling?.scrollTo(0, 0);
@@ -482,7 +482,7 @@ function useConsoleTheme(signedOut: boolean) {
   return { theme, choice, saveTheme };
 }
 
-function SignedOutScreen({ onSignIn }: { onSignIn: () => void }) {
+function SignedOutScreen({ onSignIn }: Readonly<{ onSignIn: () => void }>) {
   const buttonRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     buttonRef.current?.focus();
@@ -586,7 +586,7 @@ function WorkspacePageContent({
   navigate,
   route,
   setIds,
-}: {
+}: Readonly<{
   page: Page;
   id?: string;
   search: string;
@@ -606,7 +606,7 @@ function WorkspacePageContent({
   navigate: (next: Route, replace?: boolean) => void;
   route: Route;
   setIds: (ids: string[]) => void;
-}) {
+}>) {
   const { data, demo, go } = ctx;
   switch (page) {
     case "settings":
@@ -765,7 +765,7 @@ function resolveRouteView(route: Route, data: Data) {
 }
 
 function initialQueryWindow(page: Page) {
-  return activityPages.includes(page) ? readQueryWindow() : { period: preset(24) };
+  return activityPages.has(page) ? readQueryWindow() : { period: preset(24) };
 }
 
 function inspectorKeyFor(page: Page, id: string | undefined, from: string | undefined, reset: number, data: Data) {
@@ -774,19 +774,19 @@ function inspectorKeyFor(page: Page, id: string | undefined, from: string | unde
 }
 
 function App() {
-  const healthSource = useState("e-home");
+  const [healthSource, setHealthSource] = useState("e-home");
   const [finder, setFinder] = useState(false);
   const [mobileNav, setMobileNav] = useState(false);
-  const [searchRun, startSearch] = useState(0);
+  const [searchRun, setSearchRun] = useState(0);
   const [signedOut, setSignedOut] = useState(false);
   const [demo, setDemo] = useState(session);
-  const [data, refresh] = useState(() => demo.read());
+  const [data, setData] = useState(() => demo.read());
   useEffect(() => {
     // A check pending in this snapshot may have finished before the effect runs.
     const next = demo.nextChange(data.readAt);
     if (next === undefined) return;
     const delay = next - Date.now();
-    const timer = setTimeout(() => refresh(demo.read()), delay > 0 ? delay + 50 : 0);
+    const timer = setTimeout(() => setData(demo.read()), delay > 0 ? delay + 50 : 0);
     return () => clearTimeout(timer);
   }, [demo, data]);
   const [route, setRoute] = useState<Route>(() => initialConsoleRoute(data));
@@ -820,7 +820,7 @@ function App() {
     history.replaceState({ picketIndex: historyIndex.current }, "");
   }, []);
   useLayoutEffect(() => {
-    if (activityPages.includes(page) && window.self === window.top && location.hash !== currentPath)
+    if (activityPages.has(page) && window.self === window.top && location.hash !== currentPath)
       history.replaceState(history.state, "", currentPath);
   }, [page, currentPath]);
   const range = zoom ?? period;
@@ -834,7 +834,7 @@ function App() {
     const timer = setInterval(() => {
       const end = demo.followQuery();
       setWindow(({ period: currentPeriod }) => ({ period: preset(currentPeriod.hours ?? 24, end) }));
-      refresh(demo.read());
+      setData(demo.read());
     }, 3000);
     return () => clearInterval(timer);
   }, [demo, follow, following]);
@@ -845,16 +845,16 @@ function App() {
   const setTab: SelectTab = Object.assign((nextTab: string) => navigate(tabRoute(nextTab), true), {
     link: (nextTab: string) => routeLink(tabRoute(nextTab), true),
   });
-  const [reset, resetPanel] = useState(0);
-  const [toast, say] = useState("");
+  const [reset, setReset] = useState(0);
+  const [toast, setToast] = useState("");
   const [ids, setIds] = useState<string[]>([]);
   const panel = useRef<HTMLElement>(null);
   const active = data.alerts.filter((a) => a.state === "open").length;
   const index = ids.indexOf(id || "");
-  const showClock = activityPages.includes(page);
+  const showClock = activityPages.has(page);
 
   const { guard, clear: clearDiscard, dialog } = useDiscardPrompt();
-  const [dependency, createDependency] = useState<Dependency>();
+  const [dependency, setDependency] = useState<Dependency>();
   const pendingRoot = page === "ca" && demo.ca.needsDownload;
   function leavesEditor(next: Route) {
     return (
@@ -877,12 +877,12 @@ function App() {
   }
   function commitRoute(next: Route, replace: boolean, freshSearch: boolean) {
     if (pendingRoot && next.page !== "ca" && !confirmLeavingRoot()) return;
-    if (freshSearch) startSearch((n) => n + 1);
+    if (freshSearch) setSearchRun((n) => n + 1);
     if (shouldResetManageMode(page, next.page)) setManageMode(undefined);
     let target = queryWindow(next);
     if (target.period !== period) {
       setWindow(target);
-      say("Showing the last 72 hours to include this query.");
+      setToast("Showing the last 72 hours to include this query.");
     } else if (next.page === "health" && page !== "health" && period.hours !== undefined && !zoom) {
       target = { period: preset(period.hours, Date.now()) };
       setWindow(target);
@@ -922,8 +922,8 @@ function App() {
     },
   );
   function changed(label: string) {
-    refresh(demo.read());
-    say(label);
+    setData(demo.read());
+    setToast(label);
   }
   function panelOpener() {
     if (coverage) return document.querySelector<HTMLElement>(".suricata-download .note-heading a");
@@ -1003,11 +1003,11 @@ function App() {
       }
       clearDiscard();
       historyIndex.current = nextIndex;
-      if (activityPages.includes(next.page) && !next.create) {
+      if (activityPages.has(next.page) && !next.create) {
         setFollow(false);
         setWindow(readQueryWindow());
       }
-      createDependency(undefined);
+      setDependency(undefined);
       if (shouldResetManageMode(routeRef.current.page, next.page)) setManageMode(undefined);
       routeRef.current = next;
       setRoute(next);
@@ -1041,7 +1041,7 @@ function App() {
     );
     const root = activeBody() ?? document.querySelector(".system-settings,.admin-page");
     if (!root || !hit || !revealSetting(root, hit.field, hit.focus)) {
-      say("This setting is unavailable for the current configuration.");
+      setToast("This setting is unavailable for the current configuration.");
     }
   });
   useEffect(() => {
@@ -1051,7 +1051,7 @@ function App() {
   }, [page, id, tab, route.field, route.overrides, signedOut, searchRun]);
   useEffect(() => {
     if (!toast) return;
-    const t = setTimeout(() => say(""), 3000);
+    const t = setTimeout(() => setToast(""), 3000);
     return () => clearTimeout(t);
   }, [toast]);
   useEffect(() => {
@@ -1073,13 +1073,13 @@ function App() {
   });
   if (signedOut) return <SignedOutScreen onSignIn={() => setSignedOut(false)} />;
 
-  const ctx = {
+  const ctx: Omit<DetailProps, "nameDraft"> = {
     openTrial(profile: string) {
       setWindow({ period: preset(period.hours ?? 24, Date.now() + 1) });
       go("profiles", profile);
     },
-    healthSource,
-    createDependency,
+    healthSource: [healthSource, setHealthSource],
+    createDependency: setDependency,
     data,
     go,
     range,
@@ -1113,7 +1113,7 @@ function App() {
       manageMode={manageMode}
       onManageModeChange={setManageMode}
       onLogOut={() => guard(() => setSignedOut(true))}
-      onSubmitCapture={() => say("")}
+      onSubmitCapture={() => setToast("")}
       inspectorRef={panel}
       toast={toast}
       topExtras={
@@ -1132,10 +1132,10 @@ function App() {
               setFollow(false);
               const next = session();
               setDemo(next);
-              refresh(next.read());
-              resetPanel((v) => v + 1);
+              setData(next.read());
+              setReset((v) => v + 1);
               setTab("Overview");
-              say("Demo data restored");
+              setToast("Demo data restored");
             })
           }
         >
@@ -1160,7 +1160,7 @@ function App() {
       }
       overlays={
         <>
-          {dependency && <DependencyPanel request={dependency} context={ctx} close={() => createDependency(undefined)} />}
+          {dependency && <DependencyPanel request={dependency} context={ctx} close={() => setDependency(undefined)} />}
           {dialog}
           {finder && (
             <Finder
@@ -1223,12 +1223,12 @@ function App() {
 }
 createRoot(required(document.getElementById("root"), "root element")).render(<App />);
 
-function DependencyPanel({ request, context, close }: {
+function DependencyPanel({ request, context, close }: Readonly<{
   request: Dependency;
   context: Omit<DetailProps, "nameDraft">;
   close: () => void;
-}) {
-  const [child, createDependency] = useState<Dependency>();
+}>) {
+  const [child, setChild] = useState<Dependency>();
   const panel = useRef<HTMLDivElement>(null);
   const title = "New " + required(newKind(request.page), "resource type");
   function dismiss() {
@@ -1241,7 +1241,7 @@ function DependencyPanel({ request, context, close }: {
           <InspectorContent
             page={request.page}
             createTitle={title}
-            context={{ ...context, createDependency, copyFrom: undefined, overridesOnly: false }}
+            context={{ ...context, createDependency: setChild, copyFrom: undefined, overridesOnly: false }}
             heading=""
             dismiss={dismiss}
             cancelNew={close}
@@ -1249,7 +1249,7 @@ function DependencyPanel({ request, context, close }: {
           />
         </Dialog.Popup>
       </Dialog.Portal>
-      {child && <DependencyPanel request={child} context={context} close={() => createDependency(undefined)} />}
+      {child && <DependencyPanel request={child} context={context} close={() => setChild(undefined)} />}
     </Dialog.Root>
   );
 }
@@ -1266,14 +1266,14 @@ function InspectorHeading({
   createTitle,
   heading,
   ctx,
-}: {
+}: Readonly<{
   page: List | "ids";
   id?: string;
   create: boolean;
   createTitle: string;
   heading: string;
   ctx: DetailProps;
-}) {
+}>) {
   if (page === "ids") return <strong>{heading}</strong>;
   if (create) return <strong>{createTitle}</strong>;
   return (
@@ -1291,7 +1291,7 @@ function InspectorBody({
   dependency,
   cancelNew,
   dismiss,
-}: {
+}: Readonly<{
   page: List | "ids";
   id?: string;
   create: boolean;
@@ -1299,7 +1299,7 @@ function InspectorBody({
   dependency?: Dependency;
   cancelNew?: () => void;
   dismiss: () => void;
-}) {
+}>) {
   if (page === "ids") return <CoverageDetails key={id} id={id} ctx={ctx} />;
   if (!create) return <Details page={page} id={required(id, "record ID")} ctx={ctx} />;
   if (page === "unifi") return <NewEdge ctx={ctx} cancel={dismiss} />;
@@ -1318,7 +1318,7 @@ function InspectorContent({
   createTitle,
   context,
   dismiss,
-}: {
+}: Readonly<{
   cancelNew?: () => void;
   dependency?: Dependency;
   page: List | "ids";
@@ -1327,11 +1327,12 @@ function InspectorContent({
   createTitle: string;
   context: Omit<DetailProps, "nameDraft">;
   dismiss: () => void;
-}) {
+}>) {
   const create = !!createTitle;
+  const [nameDraft, setNameDraft] = useState(initialInspectorName(create, context.copyFrom, heading));
   const ctx: DetailProps = {
     ...context,
-    nameDraft: useState(initialInspectorName(create, context.copyFrom, heading)),
+    nameDraft: [nameDraft, setNameDraft],
   };
   const isTabBody = create || page === "ids" || (page === "upstreams" && ctx.data.upstreams.some((u) => u.id === id && u.owner));
   return (

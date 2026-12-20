@@ -60,7 +60,7 @@ try {
   const currentId = () => new URL(page.url()).hash.split("/")[1];
   const save = async (label = "Apply Changes") => {
     await btn(label);
-    if (await at(".inline-footer [role=alert]").count()) throw Error(await at(".inline-footer [role=alert]").innerText());
+    if (await at(".inline-footer [role=alert]").count()) throw new Error(await at(".inline-footer [role=alert]").innerText());
     await at(".inline-footer").waitFor({ state: "hidden" });
     if ((label.startsWith("Create ") && label !== "Create profile") || label === "Add edge" || label === "Approve edge") {
       assert.match(currentId(), uuid, label);
@@ -583,7 +583,7 @@ try {
     .evaluate((button) => {
       const cell = button.parentElement;
       const style = getComputedStyle(cell);
-      return button.offsetWidth + parseFloat(style.paddingLeft) + parseFloat(style.paddingRight) <= cell.clientWidth;
+      return button.offsetWidth + Number.parseFloat(style.paddingLeft) + Number.parseFloat(style.paddingRight) <= cell.clientWidth;
     });
   assert.ok(fitsCell, "The record edit button must fit without a trailing ellipsis");
   await pager.getByLabel("Next page").click();

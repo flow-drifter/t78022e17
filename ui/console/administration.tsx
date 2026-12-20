@@ -23,21 +23,21 @@ export const corePorts = [
 
 export const accessFields = ["HTTPS certificate", "Core hostnames", "Encrypted DNS hostname"] as const;
 
-function Access({ ctx }: { ctx: Context }) {
+function Access({ ctx }: Readonly<{ ctx: Context }>) {
   const { web, edge_dns } = ctx.data.settings.settings;
   const saved = {
     tls: web?.tls ?? "managed", names: web?.names?.join(", ") ?? "",
     cert: web?.cert_file ?? "", key: web?.key_file ?? "",
     dns: edge_dns?.name ?? "",
   };
-  const [draft, set] = useState<Partial<typeof saved>>({});
+  const [draft, setDraft] = useState<Partial<typeof saved>>({});
   const values = { ...saved, ...draft };
   const files = values.tls === "file";
   const zones = ctx.demo.ca.zones;
   function host(raw: string) {
     const name = raw.trim().toLowerCase().replace(/\.$/, "");
     if (name.length > 253 || !name.split(".").every(isDnsLabel) || !zones.some((z) => name.endsWith("." + z)))
-      throw Error("Use a hostname under a permitted LAN CA zone (" + zones.join(", ") + ").");
+      throw new Error("Use a hostname under a permitted LAN CA zone (" + zones.join(", ") + ").");
     return name;
   }
   function apply() {
@@ -45,9 +45,9 @@ function Access({ ctx }: { ctx: Context }) {
     const dns = values.dns.trim() ? host(values.dns) : "";
     const hosts = coreHosts(names, zones);
     if (dns && (zones.includes(dns) || hosts.some((name) => name === dns || name.slice(name.indexOf(".") + 1) === dns)))
-      throw Error("Choose a separate DNS hostname whose wildcard certificate cannot cover Core.");
+      throw new Error("Choose a separate DNS hostname whose wildcard certificate cannot cover Core.");
     if (files && (!values.cert.trim() || !values.key.trim() || values.cert.trim() === values.key.trim()))
-      throw Error("Enter separate certificate and private key file paths on Core.");
+      throw new Error("Enter separate certificate and private key file paths on Core.");
     const webPatch = {
       ...(values.names !== saved.names && { names }),
       ...(values.tls !== saved.tls && { tls: values.tls }),
@@ -59,7 +59,7 @@ function Access({ ctx }: { ctx: Context }) {
       ...(Object.keys(webPatch).length && { web: webPatch }),
       ...(values.dns !== saved.dns && { edge_dns: { name: dns } }),
     }, ctx.data.safety);
-    set({});
+    setDraft({});
     ctx.changed("Changes saved");
   }
   function input(key: Exclude<keyof typeof saved, "tls">, label: string, help: string, placeholder: string) {
@@ -67,18 +67,18 @@ function Access({ ctx }: { ctx: Context }) {
       <SettingLabel label={label} help={help} />
       <input aria-label={label} value={values[key]} placeholder={placeholder} spellCheck={false}
         required={key === "cert" || key === "key"} {...editMark(values[key] !== saved[key])}
-        onChange={(e) => set({ ...draft, [key]: e.target.value })} />
+        onChange={(e) => setDraft({ ...draft, [key]: e.target.value })} />
     </div>;
   }
   const dirty = (Object.keys(draft) as (keyof typeof saved)[]).some((k) =>
     (files || (k !== "cert" && k !== "key")) && values[k] !== saved[k]);
   return <section className="access-fields">
     <h2><Server size={16} />HTTPS and DNS</h2>
-    <InlineEdit dirty={dirty} cancel={() => set({})} apply={apply}>
+    <InlineEdit dirty={dirty} cancel={() => setDraft({})} apply={apply}>
       <div className="field">
         <SettingLabel label={accessFields[0]} help="Core uses this certificate for administration, downloads and HTTPS metrics. Certificate changes take effect after restart." />
         <Choice label={accessFields[0]} value={values.tls} options={[{ value: "managed", label: "Managed by LAN CA" }, { value: "file", label: "Certificate files on Core" }]}
-          onChange={(tls) => set({ ...draft, tls: tls === "file" ? "file" : "managed" })} />
+          onChange={(tls) => setDraft({ ...draft, tls: tls === "file" ? "file" : "managed" })} />
       </div>
       {files && <>
         {input("cert", "Certificate file", "Path to the PEM certificate chain on Core.", "/etc/picket/cert.pem")}
@@ -97,7 +97,7 @@ function Access({ ctx }: { ctx: Context }) {
   </section>;
 }
 
-function CorePorts({ ctx }: { ctx: Context }) {
+function CorePorts({ ctx }: Readonly<{ ctx: Context }>) {
   const { settings } = ctx.data.settings;
   const [draft, setDraft] = useState<Record<string, string>>({});
   const current = (key: typeof corePorts[number][0]) => String(settings[key]?.port);
@@ -152,18 +152,18 @@ function CorePorts({ ctx }: { ctx: Context }) {
   );
 }
 
-export function Administration({ ctx }: { ctx: Context }) {
+export function Administration({ ctx }: Readonly<{ ctx: Context }>) {
   const { data, demo, changed } = ctx;
   const [fields, setFields] = useState(blank);
   const [pasteError, setPasteError] = useState("");
   const { idle, lifetime, changedAt } = demo.access;
   const [minutes, setMinutes] = useState({ idle: String(idle), lifetime: String(lifetime) });
   function changePassword() {
-    if (!fields.current) throw Error("Enter the current password.");
-    if (fields.password !== fields.repeat) throw Error("The new passwords don’t match.");
-    if (fields.password === fields.current) throw Error("Choose a different password.");
+    if (!fields.current) throw new Error("Enter the current password.");
+    if (fields.password !== fields.repeat) throw new Error("The new passwords don’t match.");
+    if (fields.password === fields.current) throw new Error("Choose a different password.");
     const problem = validateNewPassword(fields.password);
-    if (problem) throw Error(problem);
+    if (problem) throw new Error(problem);
     setFields(blank);
     demo.access.changedAt = Date.now();
     changed("Password change simulated");
@@ -224,7 +224,7 @@ export function Administration({ ctx }: { ctx: Context }) {
           dirty={minutes.idle !== String(idle) || minutes.lifetime !== String(lifetime)}
           cancel={() => setMinutes({ idle: String(idle), lifetime: String(lifetime) })}
           apply={() => {
-            if (+minutes.lifetime < +minutes.idle) throw Error("Maximum session length must cover the idle timeout.");
+            if (+minutes.lifetime < +minutes.idle) throw new Error("Maximum session length must cover the idle timeout.");
             demo.access.idle = +minutes.idle;
             demo.access.lifetime = +minutes.lifetime;
             setMinutes({ idle: String(+minutes.idle), lifetime: String(+minutes.lifetime) });
@@ -307,7 +307,7 @@ const gapReasons = {
   unreadable: "The gateway could not read a diagnostic file.",
 };
 
-export function Diagnostics({ ctx, source = "core", search }: { ctx: Context; source?: string; search: string }) {
+export function Diagnostics({ ctx, source = "core", search }: Readonly<{ ctx: Context; source?: string; search: string }>) {
   const { demo, data, go } = ctx;
   const edge = data.edges.find((e) => e.id === source);
   const [range, setRange] = useState<string>("24h");

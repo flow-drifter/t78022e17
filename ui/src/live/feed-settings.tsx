@@ -681,7 +681,7 @@ function GateInputField({
   error,
   onChange,
   onReset,
-}: {
+}: Readonly<{
   id: string;
   spec: GateSpec;
   layers: FeedPolicyLayers;
@@ -689,7 +689,7 @@ function GateInputField({
   error?: string;
   onChange: (value: string) => void;
   onReset: () => void;
-}) {
+}>) {
   const eff = formatGateValue(spec.kind, layers.effective.update_gates?.[spec.key]);
   const inherited = formatGateValue(spec.kind, layers.inherited.update_gates?.[spec.key]);
   const value = resolveFieldValue(draftValue, eff, inherited);
@@ -746,7 +746,7 @@ function FeedModesGroup({
   open,
   onClearField,
   onUpdateModes,
-}: {
+}: Readonly<{
   idPrefix: string;
   applicableModes: readonly FeedModeKey[];
   layers: FeedPolicyLayers;
@@ -755,7 +755,7 @@ function FeedModesGroup({
   open: boolean | undefined;
   onClearField: (path: string) => void;
   onUpdateModes: (updater: (prev: FeedSettingsDraft["modes"]) => FeedSettingsDraft["modes"]) => void;
-}) {
+}>) {
   const activeModeSummary = applicableModes
     .filter((key) => {
       const inherited = modeSpecValue(layers.inherited.modes?.[key], key === "browser" ? "drop" : "replace");
@@ -862,11 +862,11 @@ function FeedSettingsForm({
   feed,
   status,
   layers,
-}: {
+}: Readonly<{
   feed: FeedDef & { id: string };
   status: FeedStatus | undefined;
   layers: FeedPolicyLayers;
-}) {
+}>) {
   const idPrefix = useId();
   const { notify } = useLiveSession();
   const modifyFeed = useModifyEntity("feeds");
@@ -1135,12 +1135,12 @@ export function FeedSettingsTab({
   status,
   active,
   go,
-}: {
+}: Readonly<{
   feed: FeedDef & { id: string };
   status: FeedStatus | undefined;
   active: boolean;
   go: Go;
-}) {
+}>) {
   const { notify } = useLiveSession();
   const resolvedQuery = useFeedResolved(feed.id, active);
   const deleteFeed = useDeleteEntity("feeds");

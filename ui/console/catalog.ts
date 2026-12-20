@@ -1,17 +1,22 @@
 import { SECURITY_GROUP } from "../src/test/net-model";
 import { required } from "../demo/required";
-import type { CertificateSummary } from "../src/api/schema";
 import { SQS_QUEUES } from "../demo/connections";
 import { HOME_CA_PEM } from "../demo/home-ca";
 import { readCertificates } from "./certificates";
 // Form definitions for the offline review. These drafts never leave the browser.
-import type { FeedProviderDef, UpstreamGroupDef, LookupModuleInfoList, LookupProviderDef } from "../src/api/schema";
+import type {
+  CertificateSummary,
+  FeedProviderDef,
+  UpstreamGroupDef,
+  LookupModuleInfoList,
+  LookupProviderDef,
+} from "../src/api/schema";
 
 import { PROTOCOLS } from "../src/features/proxies/proxy-endpoint";
 import fixtures from "virtual:review-data";
 
-import { catalogPages, creation, isArea, newKind, type Area } from "./routes";
-export { catalogPages, creation, isArea, newKind, type Area };
+import type { Area } from "./routes";
+export { catalogPages, creation, isArea, newKind, type Area } from "./routes";
 export const lookupModules = fixtures["/lookup-modules"] as LookupModuleInfoList;
 export type Values = Record<string, string | string[]> & { pattern?: string[]; omit?: string[] };
 // The offline demo can be served over HTTP, where randomUUID is unavailable.

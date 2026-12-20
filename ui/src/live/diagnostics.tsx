@@ -160,7 +160,7 @@ function DiagnosticsToolbar({
   onFollowChange,
   onTermChange,
   onExport,
-}: {
+}: Readonly<{
   source: string;
   sources: DiagSource[];
   unavailable: boolean;
@@ -177,7 +177,7 @@ function DiagnosticsToolbar({
   onFollowChange: (next: boolean) => void;
   onTermChange: (next: string) => void;
   onExport: () => void;
-}) {
+}>) {
   return (
     <div className="log-tools">
       <Choice
@@ -265,7 +265,7 @@ function SourceStatusStrip({
   windowKey,
   from,
   onRetrySources,
-}: {
+}: Readonly<{
   source: string;
   selectedSource: DiagSource | undefined;
   sourcesPending: boolean;
@@ -274,7 +274,7 @@ function SourceStatusStrip({
   windowKey: DiagWindow;
   from: string;
   onRetrySources: () => void;
-}) {
+}>) {
   const label = source === "core" ? "Picket Core" : escapeControl(selectedSource?.name || source);
   const badge = sourceBadge(source, selectedSource, sourcesPending, sourcesError, streamUnavailable);
   const diagLog = selectedSource?.diag_log;
@@ -333,7 +333,7 @@ function DiagnosticsLogTable({
   onRetry,
   onLoadMore,
   go,
-}: {
+}: Readonly<{
   source: string;
   rows: DiagRow[];
   gaps: GapNotice[];
@@ -343,7 +343,7 @@ function DiagnosticsLogTable({
   onRetry: () => void;
   onLoadMore: () => void;
   go: Go;
-}) {
+}>) {
   const [activeTimeRow, setActiveTimeRow] = useState(0);
   const focusedTimeRow = rows.length > 0 ? Math.min(activeTimeRow, rows.length - 1) : 0;
   const isSourceUnavailable = isUnavailableApiError(error);
@@ -501,7 +501,7 @@ function LiveDiagnosticsStream({
   onFollowAdvance,
   onUnavailableChange,
   go,
-}: {
+}: Readonly<{
   source: string;
   filter: DiagnosticsFilter;
   processName: EdgeProcess;
@@ -509,7 +509,7 @@ function LiveDiagnosticsStream({
   onFollowAdvance: (from: string) => void;
   onUnavailableChange: (unavailable: boolean) => void;
   go: Go;
-}) {
+}>) {
   const followFromRef = useRef(filter.from);
   useEffect(() => {
     followFromRef.current = filter.from;

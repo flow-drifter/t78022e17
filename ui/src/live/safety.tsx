@@ -49,13 +49,13 @@ function CategoryReferenceSelector({
   selected,
   disabled,
   onToggle,
-}: {
+}: Readonly<{
   category: FeedCategory;
   references: readonly BundleDef[];
   selected: readonly string[];
   disabled?: boolean;
   onToggle: (bundleId: string) => void;
-}) {
+}>) {
   const label = CATEGORY[category]?.label ?? category;
   return (
     <fieldset className="inherited-field" aria-label={label} disabled={disabled}>
@@ -89,7 +89,7 @@ function CategoryReferenceSelector({
   );
 }
 
-export function LiveSafetySettingsSection({ go }: { go: Go }) {
+export function LiveSafetySettingsSection({ go }: Readonly<{ go: Go }>) {
   const { notify } = useLiveSession();
   const settingsQuery = useSettings();
   const bundlesQuery = useEntities("bundles");
@@ -298,7 +298,7 @@ function checkStateTone(state: string): string {
   return "blue";
 }
 
-function SafetyCheckRow({ check }: { check: SafetyCheck }) {
+function SafetyCheckRow({ check }: Readonly<{ check: SafetyCheck }>) {
   const stateLabel = SAFETY_CHECK_STATE[check.state]?.label ?? escapeControl(check.state);
   const pendingReason = check.pending ? SAFETY_CHECK_PENDING[check.pending]?.label : null;
   const overLabel = check.over ? SAFETY_CHECK_OVER[check.over]?.label ?? check.over : null;
@@ -322,7 +322,7 @@ function SafetyCheckRow({ check }: { check: SafetyCheck }) {
   );
 }
 
-function SafetyFindingRow({ finding, go }: { finding: SafetyFinding; go: Go }) {
+function SafetyFindingRow({ finding, go }: Readonly<{ finding: SafetyFinding; go: Go }>) {
   const kindLabel = SAFETY_FINDING[finding.kind]?.label ?? escapeControl(finding.kind);
   return (
     <tr>
@@ -351,11 +351,11 @@ export function LiveBundleSafetySection({
   bundle,
   detail,
   go,
-}: {
+}: Readonly<{
   bundle: BundleDef;
   detail: BundleDetail | undefined;
   go: Go;
-}) {
+}>) {
   const bundleId = bundle.id ?? "";
   const [cursorStack, setCursorStack] = useState<string[]>([]);
   const cursor = cursorStack.at(-1);

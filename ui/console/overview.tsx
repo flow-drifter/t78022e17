@@ -55,8 +55,8 @@ function recordChanges(data: Data, range: TimeSpan) {
   return points;
 }
 
-export function Overview({ data, go, range }: { data: Data; go: Go; range: TimeSpan }) {
-  const [selected, select] = useState<string[]>([]);
+export function Overview({ data, go, range }: Readonly<{ data: Data; go: Go; range: TimeSpan }>) {
+  const [selected, setSelected] = useState<string[]>([]);
   const logs = recent(data.queries, range);
   const visible = selected.length ? logs.filter((log) => selected.includes(names[log.decision] ?? log.decision)) : logs;
   const scope = selected.length ? "decisions:" + selected.join(",") : "";
@@ -80,7 +80,7 @@ export function Overview({ data, go, range }: { data: Data; go: Go; range: TimeS
             range={range}
             size="large"
             figures={
-              <DecisionFilters layout="dashboard" decisions={logs.map((log) => names[log.decision] ?? log.decision)} selected={selected} onChange={select} />
+              <DecisionFilters layout="dashboard" decisions={logs.map((log) => names[log.decision] ?? log.decision)} selected={selected} onChange={setSelected} />
             }
           />
         </Section>

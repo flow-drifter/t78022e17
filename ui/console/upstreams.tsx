@@ -101,7 +101,7 @@ function sourceFor(ctx: DetailProps) {
 
 type Props = { item: Entry; ctx: DetailProps };
 
-export function EndpointHealth({ item, ctx }: Props) {
+export function EndpointHealth({ item, ctx }: Readonly<Props>) {
   const { picker, routeFor } = sourceFor(ctx);
   const groups = ctx.data.groups.filter((g) => g.id === item.owner || g.values.members?.includes(item.id));
   const routes = new Set(groups.map((g) => g.values.proxy || ""));
@@ -129,7 +129,7 @@ function standalone(v: Values, upstreams: Entry[]) {
   return (v.members as string[]).flatMap((id) => upstreams.filter((s) => !s.owner && s.id === id));
 }
 
-export function ServerList({ item, ctx }: Props) {
+export function ServerList({ item, ctx }: Readonly<Props>) {
   const servers = ctx.data.upstreams;
   const ordered = [...servers.filter((s) => s.owner === item.id), ...standalone(item.values, servers)];
   const failover = item.values.strategy === "Failover";
@@ -146,9 +146,9 @@ export function ServerList({ item, ctx }: Props) {
   </Section>;
 }
 
-export function Failover({ preset, values, upstreams, change }: {
+export function Failover({ preset, values, upstreams, change }: Readonly<{
   preset: string[]; values: Values; upstreams: Entry[]; change: (ids: string[]) => void;
-}) {
+}>) {
   const servers = standalone(values, upstreams);
   if (values.strategy !== "Failover" || preset.length + servers.length < 2) return null;
   return <SettingsGroup title="Failover order" icon={ListOrdered} summary={`${preset.length + servers.length} servers`}>

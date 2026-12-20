@@ -40,7 +40,7 @@ export function useApplyTheme(theme: Theme) {
   }, [theme]);
 }
 
-export function SignedOutFrame({ title, children }: { title: string; children: ReactNode }) {
+export function SignedOutFrame({ title, children }: Readonly<{ title: string; children: ReactNode }>) {
   return (
     <main className="console signed-out">
       <section>
@@ -51,6 +51,8 @@ export function SignedOutFrame({ title, children }: { title: string; children: R
     </main>
   );
 }
+
+type ManageMode = "labels" | "icons" | "hidden" | undefined;
 
 export interface ConsoleShellProps {
   page: Page;
@@ -67,8 +69,8 @@ export interface ConsoleShellProps {
   onOpenFinder: () => void;
   mobileNav: boolean;
   onMobileNavChange: (open: boolean) => void;
-  manageMode: "labels" | "icons" | "hidden" | undefined;
-  onManageModeChange: (mode: "labels" | "icons" | "hidden" | undefined) => void;
+  manageMode: ManageMode;
+  onManageModeChange: (mode: ManageMode) => void;
   onLogOut: () => void;
   logOutDisabled?: boolean;
   topExtras?: ReactNode;
@@ -91,7 +93,7 @@ function themeTitle(choice: Theme | null, active: Theme): string {
   return "Auto · " + (active === "dark" ? "Dark" : "Light");
 }
 
-function ThemeIcon({ choice }: { choice: Theme | null }) {
+function ThemeIcon({ choice }: Readonly<{ choice: Theme | null }>) {
   if (choice === "light") return <Sun />;
   if (choice === "dark") return <Moon />;
   return <Contrast />;
@@ -133,11 +135,11 @@ function ThemeMenu({
   theme,
   themeChoice,
   onThemeChange,
-}: {
+}: Readonly<{
   theme: Theme;
   themeChoice: Theme | null;
   onThemeChange: (next: Theme | null) => void;
-}) {
+}>) {
   return (
     <Menu.Root modal={false}>
       <Menu.Trigger className="icon" aria-label="Switch theme" title={themeTitle(themeChoice, theme)}>
@@ -182,7 +184,7 @@ function AccountMenu({
   accountMenuExtras,
   logOutDisabled,
   onLogOut,
-}: {
+}: Readonly<{
   userLabel: string;
   version: string;
   compact: boolean;
@@ -191,7 +193,7 @@ function AccountMenu({
   accountMenuExtras?: ReactNode;
   logOutDisabled?: boolean;
   onLogOut: () => void;
-}) {
+}>) {
   const initial = (userLabel.trim()[0] ?? "A").toUpperCase();
   return (
     <Menu.Root modal={false}>
@@ -229,7 +231,7 @@ function AccountMenu({
   );
 }
 
-function PhoneSections({ entries, page, go }: { entries: [string, Page[]][]; page: Page; go: Go }) {
+function PhoneSections({ entries, page, go }: Readonly<{ entries: [string, Page[]][]; page: Page; go: Go }>) {
   return (
     <>
       {entries.map(([group, items]) => (
@@ -255,12 +257,12 @@ function NavGroups({
   page,
   activeAlerts,
   go,
-}: {
+}: Readonly<{
   entries: [string, Page[]][];
   page: Page;
   activeAlerts: number;
   go: Go;
-}) {
+}>) {
   return (
     <>
       {entries.map(([name, items]) => (
@@ -308,12 +310,12 @@ function MobileNavDialog({
   onOpenChange,
   page,
   go,
-}: {
+}: Readonly<{
   open: boolean;
   onOpenChange: (open: boolean) => void;
   page: Page;
   go: Go;
-}) {
+}>) {
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Trigger className={"nav-more" + (!phoneLinks.includes(page) ? " current" : "")}>
@@ -343,14 +345,14 @@ function ManageSidebar({
   page,
   activeAlerts,
   go,
-}: {
+}: Readonly<{
   manageNav: RefObject<HTMLElement | null>;
-  manageMode: "labels" | "icons" | "hidden" | undefined;
-  onManageModeChange: (mode: "labels" | "icons" | "hidden" | undefined) => void;
+  manageMode: ManageMode;
+  onManageModeChange: (mode: ManageMode) => void;
   page: Page;
   activeAlerts: number;
   go: Go;
-}) {
+}>) {
   return (
     <nav ref={manageNav} id="management" aria-label="Manage" className={"manage-nav " + (manageMode ?? "labels")}>
       <div className="manage-heading">
@@ -410,7 +412,7 @@ export function ConsoleShell({
   workspaceKey,
   children,
   overlays,
-}: ConsoleShellProps) {
+}: Readonly<ConsoleShellProps>) {
   const inManagement = isManagement(page);
   const showManage = manageMode ? manageMode !== "hidden" : inManagement;
   const [rail, setRail] = useShellRail();

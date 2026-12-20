@@ -75,7 +75,7 @@ try {
   assert.match(await p.getByRole("button", { name: "Time range" }).innerText(), /Last hour/);
   // Opening a Last hour link over a minute after its end still restores preset mode and keeps Follow at 1h.
   const staleEnd = Date.now() - 5 * 60_000;
-  const staleFrom = staleEnd - 3600_000;
+  const staleFrom = staleEnd - 3_600_000;
   await open(`queries?from=${encodeURIComponent(new Date(staleFrom).toISOString())}&to=${encodeURIComponent(new Date(staleEnd).toISOString())}&window=1h`);
   assert.match(await p.getByRole("button", { name: "Time range" }).innerText(), /Last hour/);
   await field("Follow").click();
@@ -84,7 +84,7 @@ try {
   await field("Follow").click();
   // An explicit custom 1-hour interval (without window=1h) stays Custom even when ending now.
   const customEnd = Date.now();
-  const customFrom = customEnd - 3600_000;
+  const customFrom = customEnd - 3_600_000;
   await open(`queries?from=${encodeURIComponent(new Date(customFrom).toISOString())}&to=${encodeURIComponent(new Date(customEnd).toISOString())}`);
   assert.match(await p.getByRole("button", { name: "Time range" }).innerText(), /Custom/);
   console.log("Activity period restored");

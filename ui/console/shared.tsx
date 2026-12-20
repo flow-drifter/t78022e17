@@ -22,32 +22,14 @@ import {
   Shuffle,
 } from "lucide-react";
 import {
-  AlertIcon,
-  Choice,
-  ClearErrorContext,
-  FactList,
   Identity,
-  InheritedField,
   LinkRow,
   ListSearch,
-  MultiCheck,
   Note,
-  Panels,
   Pop,
   Section,
-  SettingInput,
-  SettingLabel,
-  SettingsGroup,
   State,
-  Toggle,
-  alertColour,
-  alertTone,
-  editMark,
-  settingCaption,
   type ChoiceOption,
-  type Dependency,
-  type FactRow,
-  type PanelItem,
 } from "./primitives";
 export {
   AlertIcon,
@@ -76,7 +58,7 @@ export {
   type Dependency,
   type FactRow,
   type PanelItem,
-};
+} from "./primitives";
 import {
   buckets,
   tickTime,
@@ -138,7 +120,7 @@ export function OverrideFilter({
   );
 }
 
-export function EmptyOverrides({ showAll }: { showAll: () => void }) {
+export function EmptyOverrides({ showAll }: Readonly<{ showAll: () => void }>) {
   return (
     <Note>
       No overrides.{" "}
@@ -151,7 +133,7 @@ export function EmptyOverrides({ showAll }: { showAll: () => void }) {
 
 type InventoryDevice = Data["unifi"][number];
 
-export function DeviceLabel({ device, detail, go }: { device: InventoryDevice; detail?: ReactNode; go?: Go }) {
+export function DeviceLabel({ device, detail, go }: Readonly<{ device: InventoryDevice; detail?: ReactNode; go?: Go }>) {
   const standalone = "standalone" in device;
   const connected = standalone ? device.standalone.online : online(device);
   const status = connected ? "Online" : "Offline";
@@ -173,7 +155,7 @@ export function DeviceLabel({ device, detail, go }: { device: InventoryDevice; d
     </a>
   );
 }
-export function UnknownDevice({ address }: { address?: string }) {
+export function UnknownDevice({ address }: Readonly<{ address?: string }>) {
   return (
     <span className="device-label unidentified">
       <Monitor size={19} />
@@ -278,7 +260,7 @@ export function ProfileList({
 export function profileOptions(data: Data): ChoiceOption[] {
   return data.profiles.map((p) => ({ value: p.id, label: <ProfileLabel data={data} id={p.id} /> }));
 }
-export function ProfileLabel({ data, id, go }: { data: Data; id?: string | null; go?: Go }) {
+export function ProfileLabel({ data, id, go }: Readonly<{ data: Data; id?: string | null; go?: Go }>) {
   const p = data.profiles.find((x) => x.id === id);
   if (!p) return <span className="muted">—</span>;
   const chip = <span className={"profile " + (p.colour ?? "")}>{p.name}</span>;
@@ -297,13 +279,13 @@ export function TestResult({
   passed,
   outcome = passed ? "Passed" : "Failed",
   children,
-}: {
+}: Readonly<{
   target: string;
   at: string;
   passed: boolean;
   outcome?: string;
   children: ReactNode;
-}) {
+}>) {
   return (
     <Section title="Last test · Demo" action={<span className={passed ? "green" : "red"}>{outcome}</span>}>
       <p>{target} · {timestamp(at)}</p>
@@ -337,7 +319,7 @@ const categories = {
 } as const;
 export const categoryName = (category: Feed["category"]) => categories[category ?? "mixed"].label;
 
-function FeedGlyph({ category = "mixed", source }: { category: Feed["category"]; source?: "Provider" | "Manual" }) {
+function FeedGlyph({ category = "mixed", source }: Readonly<{ category: Feed["category"]; source?: "Provider" | "Manual" }>) {
   if (category === "mixed" && !source) return <Shuffle size={18} style={{ strokeWidth: 2.5 }} aria-hidden />;
   const { symbol } = categories[category];
   return (
@@ -358,7 +340,7 @@ function FeedGlyph({ category = "mixed", source }: { category: Feed["category"];
     </svg>
   );
 }
-export function FeedIcon({ feed, large = false }: { feed: Feed; large?: boolean }) {
+export function FeedIcon({ feed, large = false }: Readonly<{ feed: Feed; large?: boolean }>) {
   const source = feed.provider ? "Provider" : "Manual";
   const { label } = categories[feed.category ?? "mixed"];
   const description = source + " feed · " + label;
@@ -369,7 +351,7 @@ export function FeedIcon({ feed, large = false }: { feed: Feed; large?: boolean 
   );
 }
 
-export function FeedIdentity({ feed, total, go }: { feed: Feed; total: number; go: Go }) {
+export function FeedIdentity({ feed, total, go }: Readonly<{ feed: Feed; total: number; go: Go }>) {
   const { provider } = feed;
   return (
     <Identity icon={<FeedIcon feed={feed} large />} title={`${fmt(total)} active ${total === 1 ? "record" : "records"}`}>
@@ -383,7 +365,7 @@ export function FeedIdentity({ feed, total, go }: { feed: Feed; total: number; g
   );
 }
 
-export function FeedCategory({ category = "mixed" }: { category: Feed["category"] }) {
+export function FeedCategory({ category = "mixed" }: Readonly<{ category: Feed["category"] }>) {
   const { label } = categories[category];
   return (
     <span className="feed-label">
@@ -393,7 +375,7 @@ export function FeedCategory({ category = "mixed" }: { category: Feed["category"
   );
 }
 
-export function FeedLink({ feed, go, showType }: { feed: Feed; go: Go; showType?: boolean }) {
+export function FeedLink({ feed, go, showType }: Readonly<{ feed: Feed; go: Go; showType?: boolean }>) {
   return <LinkRow go={go} showType={showType} page="feeds" id={feed.id} label={feed.name} icon={<FeedIcon feed={feed} />} />;
 }
 
@@ -405,7 +387,7 @@ export function AlertLink({ alert, go }: { alert?: Alert; go: Go }) {
   ) : null;
 }
 
-export function OfflineNotice({ edge, ctx, children }: { edge: string; ctx: { data: Data; go: Go }; children: ReactNode }) {
+export function OfflineNotice({ edge, ctx, children }: Readonly<{ edge: string; ctx: { data: Data; go: Go }; children: ReactNode }>) {
   const alert = ctx.data.alerts.find((a) => a.kind === "edge_offline" && a.edge === edge && a.state === "open");
   return (
     <Note severity="critical" title="Gateway offline" action={<AlertLink alert={alert} go={ctx.go} />}>
@@ -416,7 +398,7 @@ export function OfflineNotice({ edge, ctx, children }: { edge: string; ctx: { da
 
 export { decisionColours };
 export const decisionTone = (l: Log) => decisionColours[names[l.decision] ?? ""] ?? "gray";
-export function Outcome({ l }: { l: Log }) {
+export function Outcome({ l }: Readonly<{ l: Log }>) {
   return <State tone={decisionTone(l)}>{names[l.decision] || l.decision}</State>;
 }
 
@@ -473,12 +455,12 @@ function ActivityHeader({
   visibleCount,
   selected,
   onSelect,
-}: {
+}: Readonly<{
   props: ActivityProps;
   visibleCount: number;
   selected: string[];
   onSelect: (next: string[]) => void;
-}) {
+}>) {
   if (props.size === "large") return <>{props.figures}</>;
   const lookup = props.size === "lookup";
   const source = props.logs;
@@ -510,7 +492,7 @@ function ActivityHeader({
 
 export function Activity(props: ActivityProps) {
   const { logs: source, range, size } = props;
-  const [selected, select] = useState<string[]>([]);
+  const [selected, setSelected] = useState<string[]>([]);
   const lookup = size === "lookup";
   const logs = selected.length ? source.filter((row) => selected.includes(activityOutcome(row.decision, lookup))) : source;
   const mini = size === "mini";
@@ -553,13 +535,13 @@ export function Activity(props: ActivityProps) {
   }
   return (
     <div className={"activity" + (size === "large" ? " large" : "")}>
-      <ActivityHeader props={props} visibleCount={logs.length} selected={selected} onSelect={select} />
+      <ActivityHeader props={props} visibleCount={logs.length} selected={selected} onSelect={setSelected} />
       {bars}
       {ticks}
     </div>
   );
 }
-export function QueryList({ data, logs, go, scope }: { data: Data; logs: Log[]; go: Go; scope?: string }) {
+export function QueryList({ data, logs, go, scope }: Readonly<{ data: Data; logs: Log[]; go: Go; scope?: string }>) {
   return (
     <>
       {logs.slice(0, 6).map((l) => (
