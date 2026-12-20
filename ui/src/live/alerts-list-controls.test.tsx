@@ -142,7 +142,7 @@ describe("Alerts list controls, type filter, search, and filter-preserving delet
       expect(replaceSpy).toHaveBeenCalledWith(expect.anything(), "", expect.stringContaining("/alerts?"));
       // /alerts/41 is completely removed from browser history; Back and Forward never return to it.
       expect(historyStack.some((entry) => entry.includes("/alerts/41"))).toBe(false);
-      expect(historyStack.length).toBe(2);
+      expect(historyStack).toHaveLength(2);
 
       // Step Back to entry 0 and Forward to entry 1 via popstate: both keep filtered /alerts without alert 41.
       origReplace(null, "", historyStack[0]);

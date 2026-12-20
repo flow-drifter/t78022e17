@@ -257,9 +257,10 @@ export function eligibleLiveManualFeeds(
   action: Action,
   log?: PermanentRuleLogContext,
   blockingReach?: RuleReach,
-  ruleType: PermanentRuleType = "dns",
-  suggestedFeed?: string,
+  options?: Readonly<{ ruleType?: PermanentRuleType; suggestedFeed?: string }>,
 ): ManualRuleDestination[] {
+  const ruleType = options?.ruleType ?? "dns";
+  const suggestedFeed = options?.suggestedFeed;
   const policyBundles = bundles.filter((b) => (b.purpose ?? "block") === "block" || b.purpose === "allow");
   const out: ManualRuleDestination[] = [];
 
@@ -310,8 +311,7 @@ export function resolveLivePermanentRuleDestinations(opts: {
     opts.action,
     opts.log,
     opts.blockingReach,
-    ruleType,
-    opts.suggestedFeed,
+    { ruleType, suggestedFeed: opts.suggestedFeed },
   );
   if (opts.action !== "block" || ruleType !== "dns" || !opts.log?.profile || !opts.explanations) {
     return { choices: all, overridden: [], rewrite: null };
@@ -1097,8 +1097,7 @@ export function LivePermanentRule({
     action,
     log,
     blockingReach,
-    ruleType,
-    suggestedFeed,
+    { ruleType, suggestedFeed },
   );
   const targetProfile = log?.profile ? profiles.find((p) => p.id === log.profile) : undefined;
   const explainKey = makeRewriteExplainKey(cleanName, targetProfile, log);

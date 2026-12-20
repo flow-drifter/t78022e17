@@ -95,7 +95,7 @@ export function VerifiedEntityRow({
   id: string;
   page: Page;
   meta: string;
-  tab?: Parameters<Go>[3];
+  tab?: NonNullable<Parameters<Go>[3]>;
   fallbackName?: string;
   icon: ReactNode;
   go: Go;
