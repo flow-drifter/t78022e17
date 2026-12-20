@@ -3,9 +3,9 @@ import { makeQueryClient } from "@/lib/query-client";
 import type { Route } from "@/test/mock-api";
 import { LiveApp } from "./app";
 
-export function renderLive(path: string) {
+export function renderLive(path: string, opts?: { retry?: boolean }) {
   window.history.replaceState(null, "", path);
-  const qc = makeQueryClient({ retry: false });
+  const qc = makeQueryClient({ retry: opts?.retry ?? false });
   return { qc, ...render(<LiveApp queryClient={qc} />) };
 }
 

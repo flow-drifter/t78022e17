@@ -84,6 +84,7 @@ import { LiveProxiesPage, LiveProxyInspector } from "./proxies";
 import {
   buildQueryWindowFilters,
   FOLLOW_TICK_MS,
+  isFollowRefreshInFlight,
   LiveQueriesPage,
   readLiveQueryWindow,
   snapToSecond,
@@ -1165,6 +1166,7 @@ function useLiveRouter(
   onClearManageMode: () => void,
   onCloseMenus: () => void,
 ) {
+  const qc = useQueryClient();
   const [route, setRoute] = useState<LiveRoute>(() => readLiveRoute());
   const [revealSeq, setRevealSeq] = useState(() => (route.field ? 1 : 0));
   const latestRouteRef = useRef(route);
@@ -1274,12 +1276,14 @@ function useLiveRouter(
     applyCommittedRoute(route, next, replace, reveal);
   }
 
-  // Advance [from, to) via replaceState every 3s while Follow is active on live Queries.
+  // Advance [from, to) via replaceState every 3s while Follow is active on live Queries,
+  // skipping ticks while the previous refresh or manual Retry is still in flight.
   useEffect(() => {
     if (!queriesFollowing) return;
     const timer = window.setInterval(() => {
       const cur = latestRouteRef.current;
       if (cur.page !== "queries" || cur.id || cur.notFound) return;
+      if (isFollowRefreshInFlight(qc)) return;
       const win = readLiveQueryWindow(cur.filters, queriesFallbackSpan);
       const hours = win.period.hours ?? win.presetHours ?? DEFAULT_PRESET_HOURS;
       const nextSpan = presetRange(hours, snapToSecond(Date.now()));
@@ -1287,7 +1291,7 @@ function useLiveRouter(
       applyCommittedRoute(cur, { ...cur, filters: nextFilters }, true, false);
     }, FOLLOW_TICK_MS);
     return () => window.clearInterval(timer);
-  }, [queriesFollowing, queriesFallbackSpan, applyCommittedRoute]);
+  }, [queriesFollowing, queriesFallbackSpan, applyCommittedRoute, qc]);
 
   function guardRoute(next: LiveRoute, proceed: () => void) {
     if (leavesLiveEditor(route, next)) guard(proceed, next.page);

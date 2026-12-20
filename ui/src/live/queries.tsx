@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery, type QueryClient } from "@tanstack/react-query";
 import { Download, Funnel, Globe, X } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import { client, saveBlob, unwrap } from "@/api/http";
@@ -78,6 +78,14 @@ interface FollowSnapshot {
   activeSpan: TimeSpan;
   rows: LogRecord[];
   totals: LogTotals | null;
+}
+
+interface FollowFailure {
+  sessionKey: string;
+  listScopeKey: string;
+  totalsScopeKey: string;
+  logsError: unknown;
+  totalsError: unknown;
 }
 
 interface PartialExportNotice {
@@ -1040,6 +1048,7 @@ function QueriesNotices({
     from: string;
     to: string;
     detail: string;
+    retrying: boolean;
     onRetry: () => void;
   } | null;
   lookupProvider: string;
@@ -1063,7 +1072,7 @@ function QueriesNotices({
             severity="warning"
             title="Follow refresh failed — showing stale results"
             action={
-              <button type="button" className="text-link" onClick={staleFollow.onRetry}>
+              <button type="button" className="text-link" disabled={staleFollow.retrying} onClick={staleFollow.onRetry}>
                 Retry
               </button>
             }
@@ -1196,7 +1205,7 @@ function buildPopoverFilterPatch(params: {
 }
 
 function snapshotScopeMatches(
-  snap: FollowSnapshot,
+  snap: Pick<FollowSnapshot, "sessionKey" | "listScopeKey" | "totalsScopeKey">,
   sessionKey: string,
   listScopeKey: string,
   totalsScopeKey: string,
@@ -1207,6 +1216,44 @@ function snapshotScopeMatches(
     snap.listScopeKey === listScopeKey &&
     snap.totalsScopeKey === totalsScopeKey
   );
+}
+
+function nextFollowFailure(params: {
+  current: FollowFailure | null;
+  following: boolean;
+  compatible: FollowSnapshot | null;
+  isFetchNextPageError: boolean;
+  sessionKey: string;
+  listScopeKey: string;
+  totalsScopeKey: string;
+  logsError: unknown;
+  totalsError: unknown;
+}): FollowFailure | null | undefined {
+  if (!params.following || !params.compatible || params.isFetchNextPageError) {
+    return params.current === null ? undefined : null;
+  }
+  if (params.logsError || params.totalsError) {
+    const same =
+      params.current !== null &&
+      snapshotScopeMatches(params.current, params.sessionKey, params.listScopeKey, params.totalsScopeKey) &&
+      params.current.logsError === params.logsError &&
+      params.current.totalsError === params.totalsError;
+    if (same) return undefined;
+    return {
+      sessionKey: params.sessionKey,
+      listScopeKey: params.listScopeKey,
+      totalsScopeKey: params.totalsScopeKey,
+      logsError: params.logsError,
+      totalsError: params.totalsError,
+    };
+  }
+  if (
+    params.current !== null &&
+    !snapshotScopeMatches(params.current, params.sessionKey, params.listScopeKey, params.totalsScopeKey)
+  ) {
+    return null;
+  }
+  return undefined;
 }
 
 function nextFollowSnapshot(params: {
@@ -1255,13 +1302,21 @@ function nextFollowSnapshot(params: {
   };
 }
 
+export function isFollowRefreshInFlight(qc: QueryClient): boolean {
+  return (
+    qc.isFetching({ queryKey: qk.logsListPrefix, type: "active" }) > 0 ||
+    qc.isFetching({ queryKey: qk.logTotalsPrefix, type: "active" }) > 0
+  );
+}
+
 function buildStaleFollowNotice(params: {
   snapshot: FollowSnapshot | null;
   logsError: unknown;
   totalsError: unknown;
+  retrying: boolean;
   onRefetchLogs: () => void;
   onRefetchTotals: () => void;
-}): { from: string; to: string; detail: string; onRetry: () => void } | null {
+}): { from: string; to: string; detail: string; retrying: boolean; onRetry: () => void } | null {
   if (!params.snapshot) return null;
   const parts: string[] = [];
   if (params.logsError) parts.push(`Queries: ${errorMessage(params.logsError)}`);
@@ -1270,6 +1325,7 @@ function buildStaleFollowNotice(params: {
     from: params.snapshot.from,
     to: params.snapshot.to,
     detail: parts.join(" · "),
+    retrying: params.retrying,
     onRetry: () => {
       if (params.logsError) params.onRefetchLogs();
       if (params.totalsError) params.onRefetchTotals();
@@ -1931,16 +1987,19 @@ function useQueryFollowView(params: {
   activeSpan: TimeSpan;
   logsPlaceholder: boolean;
   logsError: unknown;
+  logsFetching: boolean;
   isFetchNextPageError: boolean;
   hasLogsData: boolean;
   liveRows: LogRecord[];
   totalsPlaceholder: boolean;
   totalsError: unknown;
+  totalsFetching: boolean;
   totalsData: LogTotals | undefined;
   onRefetchLogs: () => void;
   onRefetchTotals: () => void;
 }) {
   const [followSnapshot, setFollowSnapshot] = useState<FollowSnapshot | null>(null);
+  const [followFailure, setFollowFailure] = useState<FollowFailure | null>(null);
   const snapshotUpdate = nextFollowSnapshot({
     current: followSnapshot,
     sessionKey: params.sessionKey,
@@ -1961,23 +2020,40 @@ function useQueryFollowView(params: {
   if (snapshotUpdate !== undefined) {
     setFollowSnapshot(snapshotUpdate);
   }
+  const effectiveSnapshot = snapshotUpdate !== undefined ? snapshotUpdate : followSnapshot;
 
   const compatible =
     params.following &&
-    followSnapshot !== null &&
-    snapshotScopeMatches(followSnapshot, params.sessionKey, params.listScopeKey, params.totalsScopeKey) &&
-    (followSnapshot.from !== params.from || followSnapshot.to !== params.to)
-      ? followSnapshot
+    params.validBounds &&
+    effectiveSnapshot !== null &&
+    snapshotScopeMatches(effectiveSnapshot, params.sessionKey, params.listScopeKey, params.totalsScopeKey) &&
+    (effectiveSnapshot.from !== params.from || effectiveSnapshot.to !== params.to)
+      ? effectiveSnapshot
       : null;
 
-  const usingFollowFallback = Boolean(
-    compatible && !params.isFetchNextPageError && (Boolean(params.logsError) || Boolean(params.totalsError)),
-  );
+  const failureUpdate = nextFollowFailure({
+    current: followFailure,
+    following: params.following,
+    compatible,
+    isFetchNextPageError: params.isFetchNextPageError,
+    sessionKey: params.sessionKey,
+    listScopeKey: params.listScopeKey,
+    totalsScopeKey: params.totalsScopeKey,
+    logsError: params.logsError,
+    totalsError: params.totalsError,
+  });
+  if (failureUpdate !== undefined) {
+    setFollowFailure(failureUpdate);
+  }
+  const effectiveFailure = failureUpdate !== undefined ? failureUpdate : followFailure;
+
+  const usingFollowFallback = Boolean(compatible && !params.isFetchNextPageError && effectiveFailure !== null);
   const fallbackView = usingFollowFallback ? compatible : null;
   const staleFollowNotice = buildStaleFollowNotice({
     snapshot: fallbackView,
-    logsError: params.logsError,
-    totalsError: params.totalsError,
+    logsError: effectiveFailure?.logsError,
+    totalsError: effectiveFailure?.totalsError,
+    retrying: params.logsFetching || params.totalsFetching,
     onRefetchLogs: params.onRefetchLogs,
     onRefetchTotals: params.onRefetchTotals,
   });
@@ -2102,6 +2178,10 @@ export function LiveQueriesPage({
   const followPlaceholder = following && Boolean(sessionKey);
   const queryEnabled = validBounds && Boolean(sessionKey);
 
+  // Disable per-tick retries while Follow advances every 3s so transient failures surface immediately
+  // instead of being cancelled by the next tick before exponential retry backoff settles.
+  const followRetryOption = following ? { retry: false as const } : {};
+
   const logsQuery = useInfiniteQuery({
     queryKey: qk.logs(listFilter),
     queryFn: ({ pageParam, signal }) =>
@@ -2115,6 +2195,7 @@ export function LiveQueriesPage({
     getNextPageParam: (last) => last.next_cursor ?? undefined,
     placeholderData: (prev, prevQuery) => followPlaceholderValue(followPlaceholder, listScopeKey, prev, prevQuery),
     enabled: queryEnabled,
+    ...followRetryOption,
   });
 
   // Fetch totals without `decision` so all five decision counts stay visible while toggling decisions.
@@ -2129,6 +2210,7 @@ export function LiveQueriesPage({
       ),
     placeholderData: (prev, prevQuery) => followPlaceholderValue(followPlaceholder, totalsScopeKey, prev, prevQuery),
     enabled: queryEnabled,
+    ...followRetryOption,
   });
 
   const flagged = useMemo(() => flaggedDomainsOf(openAlertsQuery.data), [openAlertsQuery.data]);
@@ -2148,14 +2230,16 @@ export function LiveQueriesPage({
     activeSpan,
     logsPlaceholder: logsQuery.isPlaceholderData,
     logsError: logsQuery.error,
+    logsFetching: logsQuery.isFetching,
     isFetchNextPageError: logsQuery.isFetchNextPageError,
     hasLogsData: Boolean(logsQuery.data),
     liveRows,
     totalsPlaceholder: totalsQuery.isPlaceholderData,
     totalsError: totalsQuery.error,
+    totalsFetching: totalsQuery.isFetching,
     totalsData: totalsQuery.data,
-    onRefetchLogs: () => void logsQuery.refetch(),
-    onRefetchTotals: () => void totalsQuery.refetch(),
+    onRefetchLogs: () => void logsQuery.refetch({ cancelRefetch: false }),
+    onRefetchTotals: () => void totalsQuery.refetch({ cancelRefetch: false }),
   });
 
   const { exporting, exportError, exportNotice, dismissExportNotice, startExport } = useQueryExport({
