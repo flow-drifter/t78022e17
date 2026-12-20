@@ -4,7 +4,8 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
-import { access, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import net from "node:net";
 import path from "node:path";
 import test from "node:test";
 import tls from "node:tls";
@@ -23,10 +24,31 @@ function pathnameOf(url) {
   }
 }
 
-async function initCore(dataDir) {
+async function reserveFreePorts(count) {
+  const servers = [];
+  try {
+    for (let i = 0; i < count; i++) {
+      const srv = net.createServer();
+      await new Promise((resolve, reject) => {
+        srv.once("error", reject);
+        srv.listen(0, "127.0.0.1", resolve);
+      });
+      servers.push(srv);
+    }
+    return servers.map((srv) => {
+      const addr = srv.address();
+      assert.ok(addr && typeof addr === "object" && typeof addr.port === "number", "expected bound ephemeral port");
+      return addr.port;
+    });
+  } finally {
+    await Promise.all(servers.map((srv) => new Promise((resolve) => srv.close(() => resolve()))));
+  }
+}
+
+async function initCore(dataDir, extraArgs = []) {
   try {
     // Discard init output so the generated initial admin password and runtime paths stay out of buffers and logs.
-    execFileSync(CORE_BIN, ["init", "--data-dir", dataDir, "--web-addresses", "127.0.0.1"], {
+    execFileSync(CORE_BIN, ["init", "--data-dir", dataDir, "--web-addresses", "127.0.0.1", ...extraArgs], {
       stdio: "ignore",
     });
   } catch (err) {
@@ -39,8 +61,21 @@ async function initCore(dataDir) {
   return { initialPassword, initPasswordPath };
 }
 
-async function launchCore(dataDir) {
-  const child = spawn(CORE_BIN, ["run", "--any-port", "--data-dir", dataDir], {
+function runOfflineRecover(dataDir, archivePath) {
+  try {
+    // Discard output so archive metadata, local paths, and keys never enter buffers or CI logs.
+    execFileSync(CORE_BIN, ["recover", "--data-dir", dataDir, "--archive", archivePath], {
+      stdio: "ignore",
+    });
+  } catch (err) {
+    const status = err && typeof err === "object" && "status" in err ? err.status : "unknown";
+    throw new Error(`picket-core recover failed (status ${status})`);
+  }
+}
+
+async function launchCore(dataDir, { anyPort = true } = {}) {
+  const args = ["run", ...(anyPort ? ["--any-port"] : []), "--data-dir", dataDir];
+  const child = spawn(CORE_BIN, args, {
     stdio: ["ignore", "pipe", "pipe"],
     env: { ...process.env, RUST_LOG: "info" },
   });
@@ -114,9 +149,14 @@ async function launchCore(dataDir) {
   };
 }
 
-async function startCore(dataDir) {
-  const { initialPassword, initPasswordPath } = await initCore(dataDir);
-  let instance = await launchCore(dataDir);
+async function startCore(dataDir, { fixedPorts = false } = {}) {
+  const initArgs = [];
+  if (fixedPorts) {
+    const [webPort, downloadsPort, edgePort] = await reserveFreePorts(3);
+    initArgs.push("--web-port", String(webPort), "--downloads-port", String(downloadsPort), "--edge-port", String(edgePort));
+  }
+  const { initialPassword, initPasswordPath } = await initCore(dataDir, initArgs);
+  let instance = await launchCore(dataDir, { anyPort: !fixedPorts });
   return {
     dataDir,
     initialPassword,
@@ -132,7 +172,7 @@ async function startCore(dataDir) {
     },
     restart: async () => {
       await instance.stop();
-      instance = await launchCore(dataDir);
+      instance = await launchCore(dataDir, { anyPort: !fixedPorts });
       return instance.adminUrl;
     },
   };
@@ -2614,4 +2654,289 @@ test("live gateway lifecycle: pending keys, manual registration, first report, a
   edgeSession = await exerciseLiveEdgeSessionAndFlush(page, core.adminUrl, edgePort, approvedEdgeId, approveId);
   await exerciseGatewaySettingsAndKeyRotation(page, core.adminUrl, approvedEdgeId, approveId, rotatedId);
   await exerciseControllerAndSafeDelete(page, core.adminUrl, edgePort, approvedEdgeId, rotatedId);
+});
+
+async function changePasswordInAdmin(page, adminUrl, currentPassword, nextPassword) {
+  await page.goto(adminUrl + "/admin");
+  await page.getByRole("heading", { name: "Administration" }).waitFor();
+  await page.getByLabel("Current password", { exact: true }).fill(currentPassword);
+  await page.getByLabel("New password", { exact: true }).fill(nextPassword);
+  await page.getByLabel("Confirm new password", { exact: true }).fill(nextPassword);
+  const changed = page.waitForResponse(
+    (res) =>
+      res.request().method() === "POST" &&
+      pathnameOf(res.url()) === "/api/ui/v1/account/password" &&
+      res.status() === 204,
+  );
+  await page.getByRole("button", { name: "Change password" }).click();
+  await changed;
+  await page.getByText("Password changed").waitFor();
+}
+
+async function verifyCleanSignOut(page, wrongPassword, validPassword) {
+  const signedOut = page.waitForResponse(
+    (res) =>
+      res.request().method() === "DELETE" &&
+      pathnameOf(res.url()) === "/api/ui/v1/session" &&
+      res.status() === 204,
+  );
+  await page.getByRole("button", { name: "Account menu" }).click();
+  await page.getByRole("menuitem", { name: "Log out" }).click();
+  await signedOut;
+  await page.getByRole("heading", { name: "Sign in to Picket" }).waitFor();
+  assert.equal(await page.getByText("Sign-out failed").count(), 0);
+
+  await page.getByLabel("Password", { exact: true }).fill(wrongPassword);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await page.getByText("The password is wrong.").waitFor();
+
+  await page.getByLabel("Password", { exact: true }).fill(validPassword);
+  await page.getByRole("button", { name: "Sign in" }).click();
+  await page.getByRole("heading", { name: "Overview" }).waitFor();
+}
+
+test("downloads a live backup archive, recovers offline with preserved admin password, blocks stale drafts before identity refresh, and checks clean sign-out (#1201)", async (t) => {
+  await access(CORE_BIN);
+  await mkdir(TMP_BASE, { recursive: true });
+  const workDir = await mkdtemp(path.join(TMP_BASE, "live-core-backup-e2e-"));
+  const dataDir = path.join(workDir, "data");
+  const archiveDir = path.join(workDir, "archives");
+  await mkdir(dataDir, { recursive: true });
+  await mkdir(archiveDir, { recursive: true });
+
+  let core = null;
+  let browser = null;
+  t.after(async () => {
+    try {
+      if (browser) await browser.close();
+    } finally {
+      try {
+        if (core) await core.stop();
+      } finally {
+        await rm(workDir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  core = await startCore(dataDir, { fixedPorts: true });
+  const adminUrl = core.adminUrl;
+  browser = await chromium.launch();
+
+  const context = await browser.newContext({
+    ignoreHTTPSErrors: true,
+    colorScheme: "light",
+    acceptDownloads: true,
+  });
+  const openTab = await context.newPage();
+  openTab.setDefaultTimeout(20_000);
+
+  const pageErrors = [];
+  openTab.on("pageerror", (error) => pageErrors.push(error.message));
+
+  // 1. First-run login with synthetic password and seed synthetic state captured by the backup.
+  const pwBefore = "synthetic-before-1!";
+  const pwCurrent = "synthetic-after-2!";
+  await openTab.goto(adminUrl + "/");
+  await completeFirstRunLogin(openTab, core, pwBefore);
+
+  const identityBefore = await apiJson(openTab, "GET", adminUrl + "/api/ui/v1/identity");
+  const datasetBefore = identityBefore.dataset;
+  assert.ok(typeof datasetBefore === "string" && datasetBefore.length > 0, "expected initial dataset id");
+
+  await apiJson(openTab, "POST", adminUrl + "/api/ui/v1/feeds", {
+    id: "backup-feed",
+    name: "Backup synthetic feed",
+    format: "plain",
+  });
+  const seedFeedRes = await openTab.request.put(adminUrl + "/api/ui/v1/feeds/backup-feed/file", {
+    headers: { "X-Picket-UI": "1", "Content-Type": "text/plain" },
+    data: "restored.example\n",
+  });
+  assert.equal(seedFeedRes.status(), 200);
+  const seedFeed = await seedFeedRes.json();
+  assert.ok(typeof seedFeed?.version === "string" && seedFeed.version.length > 0, "expected manual feed version");
+
+  await openTab.goto(adminUrl + "/admin");
+  await openTab.getByRole("heading", { name: "Administration" }).waitFor();
+  const idleInput = openTab.getByRole("spinbutton", { name: "Idle timeout (minutes)" });
+  await idleInput.waitFor();
+  await idleInput.fill("45");
+  await openTab.getByRole("button", { name: "Apply Changes" }).click();
+  await openTab.getByText("Changes saved").waitFor();
+
+  // 2. Download the backup archive through the live console /backup flow and save it to an isolated temp path.
+  await openTab.goto(adminUrl + "/backup");
+  await openTab.getByRole("heading", { name: "Backup and recovery" }).waitFor();
+  await openTab.getByText("Archive is unencrypted").waitFor();
+
+  const [download] = await Promise.all([
+    openTab.waitForEvent("download"),
+    openTab.getByRole("button", { name: "Download backup" }).click(),
+  ]);
+  assert.match(download.suggestedFilename(), /^picket-backup-.*\.tar\.zst$/);
+  const archivePath = path.join(archiveDir, "downloaded-backup.tar.zst");
+  await download.saveAs(archivePath);
+  const archiveInfo = await stat(archivePath);
+  assert.ok(archiveInfo.size > 0, "downloaded backup archive should be non-empty");
+  await openTab.getByText("Backup archive received; check your browser downloads to confirm it saved.").waitFor();
+
+  // 3. Mutate state after the backup and rotate the admin password so recovery must rewind data while keeping pwCurrent.
+  await apiJson(openTab, "POST", adminUrl + "/api/ui/v1/feeds", {
+    id: "after-backup-feed",
+    name: "Post-backup synthetic feed",
+    format: "plain",
+  });
+  const overwriteFeedRes = await openTab.request.put(
+    `${adminUrl}/api/ui/v1/feeds/backup-feed/file?base_version=${encodeURIComponent(seedFeed.version)}`,
+    {
+      headers: { "X-Picket-UI": "1", "Content-Type": "text/plain" },
+      data: "post-backup-overwrite.example\n",
+    },
+  );
+  assert.equal(overwriteFeedRes.status(), 200);
+  await changePasswordInAdmin(openTab, adminUrl, pwBefore, pwCurrent);
+
+  // Open a separate context holding datasetBefore to check clean sign-out on a stale-dataset tab separately.
+  const staleContext = await browser.newContext({ ignoreHTTPSErrors: true, colorScheme: "light" });
+  const staleSignOutTab = await staleContext.newPage();
+  staleSignOutTab.setDefaultTimeout(20_000);
+  await staleSignOutTab.goto(adminUrl + "/");
+  await staleSignOutTab.getByLabel("Password", { exact: true }).fill(pwCurrent);
+  await staleSignOutTab.getByRole("button", { name: "Sign in" }).click();
+  await staleSignOutTab.getByRole("heading", { name: "Overview" }).waitFor();
+
+  // Leave an unsaved draft open on openTab (still carrying datasetBefore) before stopping Core for recovery.
+  await openTab.goto(adminUrl + "/admin");
+  await openTab.getByRole("heading", { name: "Administration" }).waitFor();
+  assert.equal(await openTab.getByRole("spinbutton", { name: "Idle timeout (minutes)" }).inputValue(), "45");
+  await openTab.getByRole("spinbutton", { name: "Idle timeout (minutes)" }).fill("75");
+
+  // Hold GET /identity on openTab across recovery + re-sign-in so the stale write arrives before identity refreshes.
+  let holdIdentityRefresh = true;
+  let releaseIdentityRefresh = null;
+  await openTab.route("**/api/ui/v1/identity", async (route) => {
+    if (holdIdentityRefresh) {
+      await new Promise((resolve) => {
+        const prev = releaseIdentityRefresh;
+        releaseIdentityRefresh = () => {
+          prev?.();
+          resolve();
+        };
+      });
+    }
+    try {
+      await route.continue();
+    } catch {
+      // Ignore if the tab already reloaded before the held identity request resumed.
+    }
+  });
+
+  // 4. Stop Core, recover offline from the exact browser-downloaded archive, and restart Core on the same ports.
+  await core.stop();
+  core = null;
+  runOfflineRecover(dataDir, archivePath);
+  const restarted = await launchCore(dataDir, { anyPort: false });
+  core = restarted;
+  assert.equal(restarted.adminUrl, adminUrl, "restarted Core must rebind the same admin origin");
+
+  // 5. Open tab observes session expiry after recovery, rejects the pre-backup password, and accepts pwCurrent.
+  await openTab.getByRole("heading", { name: "Session expired" }).waitFor();
+  await openTab.getByLabel("Password", { exact: true }).fill(pwBefore);
+  await openTab.getByRole("button", { name: "Sign in" }).click();
+  await openTab.getByText("The password is wrong.").waitFor();
+
+  await openTab.getByLabel("Password", { exact: true }).fill(pwCurrent);
+  await openTab.getByRole("button", { name: "Sign in" }).click();
+  await openTab.getByRole("heading", { name: "Session expired" }).waitFor({ state: "detached" });
+
+  // Stale draft survived expiry, and GET /identity is still held; submitting must be refused with 409 dataset_replaced.
+  assert.equal(await openTab.getByRole("spinbutton", { name: "Idle timeout (minutes)" }).inputValue(), "75");
+  const refusedWritePromise = openTab.waitForResponse(
+    (res) => res.request().method() === "PUT" && pathnameOf(res.url()) === "/api/ui/v1/settings",
+  );
+  await openTab.getByRole("button", { name: "Apply Changes" }).click();
+  const refusedWrite = await refusedWritePromise;
+  assert.equal(refusedWrite.status(), 409);
+  assert.equal(refusedWrite.request().headers()["x-picket-dataset"], datasetBefore);
+  const refusedBody = await refusedWrite.json();
+  assert.equal(refusedBody?.error?.code, "dataset_replaced");
+
+  // Even before identity refresh finishes, the user sees both the write refusal and the reload banner.
+  await openTab.getByText("Core data replaced").waitFor();
+  await openTab.getByRole("button", { name: "Reload page" }).waitFor();
+  await openTab.getByText(/Core's data was replaced by a recovery\. Reload the page to continue making changes\./i).waitFor();
+
+  // Release GET /identity and follow the Reload page path to recover the tab onto the new dataset.
+  holdIdentityRefresh = false;
+  releaseIdentityRefresh?.();
+  await openTab.unroute("**/api/ui/v1/identity");
+  await Promise.all([
+    openTab.waitForEvent("load"),
+    openTab.getByRole("button", { name: "Reload page" }).click(),
+  ]);
+  await openTab.getByRole("heading", { name: "Administration" }).waitFor();
+  assert.equal(await openTab.getByText("Core data replaced").count(), 0);
+
+  // 6. Verify restored state, uncorrupted settings, recovery history, and working writes on the new dataset.
+  const identityAfter = await apiJson(openTab, "GET", adminUrl + "/api/ui/v1/identity");
+  const datasetAfter = identityAfter.dataset;
+  assert.ok(typeof datasetAfter === "string" && datasetAfter.length > 0, "expected recovered dataset id");
+  assert.notEqual(datasetAfter, datasetBefore, "recovery must issue a new dataset id");
+
+  assert.equal(
+    await openTab.getByRole("spinbutton", { name: "Idle timeout (minutes)" }).inputValue(),
+    "45",
+    "stale draft must not have overwritten recovered settings",
+  );
+
+  const restoredFeed = await apiJson(openTab, "GET", adminUrl + "/api/ui/v1/feeds/backup-feed/file");
+  assert.equal(restoredFeed.content, "restored.example\n");
+  const goneFeedRes = await openTab.request.get(adminUrl + "/api/ui/v1/feeds/after-backup-feed");
+  assert.equal(goneFeedRes.status(), 404, "post-backup feed should be removed after recovery");
+
+  // Check recovery history on /backup shows the completed offline CLI recovery.
+  await openTab.goto(adminUrl + "/backup");
+  await openTab.getByRole("heading", { name: "Backup and recovery" }).waitFor();
+  await openTab.getByText("Offline archive recovery").first().waitFor();
+  await openTab.getByText("Completed", { exact: true }).first().waitFor();
+  await openTab.getByText("Restored instance confirmed at startup.").first().waitFor();
+  await openTab.getByText(datasetAfter).first().waitFor();
+  assert.equal(
+    await openTab.getByText("No recoveries or automatic upgrades have run on this data directory yet.").count(),
+    0,
+  );
+
+  // Fresh write after reload carries datasetAfter and succeeds.
+  await openTab.goto(adminUrl + "/admin");
+  await openTab.getByRole("heading", { name: "Administration" }).waitFor();
+  await openTab.getByRole("spinbutton", { name: "Idle timeout (minutes)" }).fill("50");
+  const freshWritePromise = openTab.waitForResponse(
+    (res) => res.request().method() === "PUT" && pathnameOf(res.url()) === "/api/ui/v1/settings",
+  );
+  await openTab.getByRole("button", { name: "Apply Changes" }).click();
+  const freshWrite = await freshWritePromise;
+  assert.equal(freshWrite.status(), 200);
+  assert.equal(freshWrite.request().headers()["x-picket-dataset"], datasetAfter);
+  await openTab.getByText("Changes saved").waitFor();
+
+  // 7. Check clean sign-out separately on both the stale-dataset tab (exempt from 409 dataset_replaced) and the reloaded tab.
+  await staleSignOutTab.getByRole("heading", { name: "Session expired" }).waitFor();
+  await staleSignOutTab.getByLabel("Password", { exact: true }).fill(pwCurrent);
+  await staleSignOutTab.getByRole("button", { name: "Sign in" }).click();
+  await staleSignOutTab.getByText("Core data replaced").waitFor();
+  const staleSignOut = staleSignOutTab.waitForResponse(
+    (res) =>
+      res.request().method() === "DELETE" &&
+      pathnameOf(res.url()) === "/api/ui/v1/session" &&
+      res.status() === 204,
+  );
+  await staleSignOutTab.getByRole("button", { name: "Account menu" }).click();
+  await staleSignOutTab.getByRole("menuitem", { name: "Log out" }).click();
+  await staleSignOut;
+  await staleSignOutTab.getByRole("heading", { name: "Sign in to Picket" }).waitFor();
+  assert.equal(await staleSignOutTab.getByText("Sign-out failed").count(), 0);
+  await staleContext.close();
+
+  await verifyCleanSignOut(openTab, pwBefore, pwCurrent);
+  assert.deepEqual(pageErrors, []);
 });

@@ -203,7 +203,10 @@ export async function download(path: string, query?: RequestOptions["query"], fa
     if (isDownloadCancelled(e, opts.signal)) {
       throw new ApiError(0, "aborted", "The download was cancelled.");
     }
-    throw new ApiError(0, "interrupted", "The download stream was interrupted before finishing.");
+    if (e instanceof ApiError && e.code === "interrupted") {
+      throw e;
+    }
+    throw downloadInterrupted(false);
   }
   if (opts.signal?.aborted) {
     throw new ApiError(0, "aborted", "The download was cancelled.");
@@ -216,15 +219,32 @@ export async function download(path: string, query?: RequestOptions["query"], fa
 
 /** Arrived body bytes gathered into one Blob part at a time (kept by the browser, off the script's heap). */
 const GATHER_BYTES = 8 * 1024 * 1024;
-/** Progress is reported at most once per this many bytes, and at the end. */
+/** Progress is reported at least once per this many bytes (or after the first chunk / interval), and at the end. */
 const PROGRESS_BYTES = 1024 * 1024;
+const PROGRESS_INTERVAL_MS = 150;
 
 const cancelled = () => new DOMException("The download was cancelled.", "AbortError");
+
+const downloadInterrupted = (truncated: boolean) =>
+  new ApiError(
+    0,
+    "interrupted",
+    truncated
+      ? "The download ended early before all bytes arrived. No file was saved; try again."
+      : "The download was interrupted before it finished. No file was saved; try again.",
+  );
 
 function responseContentLength(r: Response): number | null {
   if (!r.headers.has("content-length")) return null;
   const length = Number(r.headers.get("content-length") ?? "");
   return Number.isSafeInteger(length) && length >= 0 ? length : null;
+}
+
+function shouldReportProgress(received: number, reported: number, lastReportedAt: number, now: number): boolean {
+  return (
+    received > 0 &&
+    (reported === 0 || received - reported >= PROGRESS_BYTES || now - lastReportedAt >= PROGRESS_INTERVAL_MS)
+  );
 }
 
 async function readStreamParts(
@@ -237,6 +257,7 @@ async function readStreamParts(
   let pendingBytes = 0;
   let received = 0;
   let reported = 0;
+  let lastReportedAt = Date.now();
   onProgress?.(0, total);
   for (;;) {
     const { done, value } = await reader.read();
@@ -251,8 +272,10 @@ async function readStreamParts(
       pending = [];
       pendingBytes = 0;
     }
-    if (received - reported >= PROGRESS_BYTES) {
+    const now = Date.now();
+    if (shouldReportProgress(received, reported, lastReportedAt, now)) {
       reported = received;
+      lastReportedAt = now;
       onProgress?.(received, total);
     }
   }
@@ -267,14 +290,16 @@ async function readStreamParts(
  */
 async function readBlob(r: Response, { signal, onProgress }: DownloadOptions): Promise<Blob> {
   const type = r.headers.get("content-type") ?? "";
+  const total = responseContentLength(r);
+  const hasContentEncoding = Boolean(r.headers.get("content-encoding"));
   if (signal?.aborted) throw cancelled();
   if (!r.body) {
     const blob = await r.blob();
     if (signal?.aborted) throw cancelled();
-    onProgress?.(blob.size, blob.size);
+    if (!hasContentEncoding && total !== null && blob.size < total) throw downloadInterrupted(true);
+    onProgress?.(blob.size, total);
     return blob;
   }
-  const total = responseContentLength(r);
   const reader = r.body.getReader();
   const stop = () => void reader.cancel().catch(() => undefined);
   if (signal?.aborted) stop();
@@ -284,9 +309,15 @@ async function readBlob(r: Response, { signal, onProgress }: DownloadOptions): P
     result = await readStreamParts(reader, total, { signal, onProgress });
   } finally {
     signal?.removeEventListener("abort", stop);
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore if the stream was cancelled mid-read.
+    }
   }
-  if (!r.headers.get("content-encoding") && total !== null && result.received < total) {
-    throw new Error("The download ended before all bytes arrived.");
+  if (signal?.aborted) throw cancelled();
+  if (!hasContentEncoding && total !== null && result.received < total) {
+    throw downloadInterrupted(true);
   }
   onProgress?.(result.received, total);
   return new Blob(result.parts, { type });

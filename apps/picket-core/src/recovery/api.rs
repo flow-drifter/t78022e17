@@ -18,19 +18,25 @@ pub const MEDIA: &[&str] = &["application/zstd", "application/octet-stream"];
 
 const BACKUP_BUSY: &str = "another backup is being downloaded; wait for it to finish";
 
-fn no_room(what: &str, margin: u64) -> ApiError {
-    ApiError::new(
-        StatusCode::INSUFFICIENT_STORAGE,
-        "no_room",
-        format!(
-            "the data disk has too little free space for the {what} (at least {} MiB must stay free besides it)",
-            margin >> 20
-        ),
-    )
-}
-
 fn other(e: anyhow::Error) -> ApiError {
     ApiError::from(CoreError::Other(e))
+}
+
+/// Builds a safe, bounded download filename for `Content-Disposition`: keeps up to 16 safe ASCII
+/// identifier characters so an edited or non-ASCII marker id cannot inject header syntax or split
+/// UTF-8 boundaries.
+fn backup_filename(instance_id: &str, now: &picket_api::time::Timestamp) -> String {
+    let short: String = instance_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(16)
+        .collect();
+    let id = if short.is_empty() {
+        "instance"
+    } else {
+        short.as_str()
+    };
+    format!("picket-backup-{id}-{}.tar.zst", now.strftime("%Y%m%d-%H%M%S"))
 }
 
 /// `GET instance/backup`: a backup of the instance, streamed as it is written (module docs of
@@ -45,16 +51,18 @@ pub async fn get_backup(
         .begin_backup()
         .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "busy", BACKUP_BUSY))?;
     // The snapshot holds what the database and its write-ahead log hold together.
-    let mut db_bytes = 0u64;
-    for f in ["core.db", "core.db-wal"] {
-        db_bytes += tokio::fs::metadata(s.data_dir.join(f))
-            .await
-            .map_or(0, |m| m.len());
-    }
-    let margin = super::margin_for(db_bytes, s.recovery.margins());
-    if !super::has_room(&s.data_dir, db_bytes, margin) {
-        return Err(no_room("backup's snapshot", margin));
-    }
+    let dir = s.data_dir.clone();
+    let margins = s.recovery.margins();
+    tokio::task::spawn_blocking(move || super::check_snapshot_room(&dir, margins))
+        .await
+        .map_err(|e| other(anyhow::anyhow!("the backup's space check stopped: {e}")))?
+        .map_err(|room| {
+            ApiError::new(
+                StatusCode::INSUFFICIENT_STORAGE,
+                "no_room",
+                room.shortage_message(),
+            )
+        })?;
     let origin = super::backup::Origin {
         data_dir: s.data_dir.clone(),
         store_root: s.entries.registry().root().to_path_buf(),
@@ -74,11 +82,7 @@ pub async fn get_backup(
     let snap = snap
         .map_err(|e| other(anyhow::anyhow!("the backup's snapshot stopped: {e}")))?
         .map_err(other)?;
-    let name = format!(
-        "picket-backup-{}-{}.tar.zst",
-        picket_api::ids::short_id(&s.marker.instance_id),
-        s.clock.now().strftime("%Y%m%d-%H%M%S")
-    );
+    let name = backup_filename(&s.marker.instance_id, &s.clock.now());
     let body = stream(snap, slot, s.recovery.stream_idle());
     Ok((
         [
@@ -211,4 +215,43 @@ pub async fn get_recovery(
         recent: st.recent,
         dataset: s.recovery.dataset.clone(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backup_filename_keeps_valid_short_id_and_sanitizes_untrusted_values() {
+        let now = crate::util::parse_ts("2026-12-20T01:02:03.000000Z").unwrap();
+        assert_eq!(
+            backup_filename("0123456789abcdef9999999999999999", &now),
+            "picket-backup-0123456789abcdef-20261220-010203.tar.zst"
+        );
+        // Header injection, path traversal, quotes and control characters are stripped and bounded.
+        let crafted = backup_filename("bad\"\r\nX-Injected: 1/../../etc/passwd", &now);
+        assert_eq!(crafted, "picket-backup-badX-Injected1et-20261220-010203.tar.zst");
+        assert!(
+            !crafted
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '"' | '/' | '\\'))
+        );
+        // Multi-byte UTF-8 straddling byte 16 never panics or leaks unbounded input.
+        let unicode = format!("a{}", "é".repeat(40));
+        assert_eq!(
+            backup_filename(&unicode, &now),
+            "picket-backup-a-20261220-010203.tar.zst"
+        );
+        // All non-ASCII / punctuation falls back cleanly.
+        assert_eq!(
+            backup_filename("ééé\"/\r\n", &now),
+            "picket-backup-instance-20261220-010203.tar.zst"
+        );
+        // Long ASCII ids are capped to 16 chars.
+        let long = "a".repeat(10_000);
+        assert_eq!(
+            backup_filename(&long, &now),
+            format!("picket-backup-{}-20261220-010203.tar.zst", "a".repeat(16))
+        );
+    }
 }

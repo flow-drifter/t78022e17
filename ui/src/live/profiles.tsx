@@ -155,7 +155,7 @@ function mapProfileSaveFailure(e: unknown): {
   fields?: Record<string, string>;
   message: string;
 } {
-  if (e instanceof StaleEntity || (e instanceof ApiError && e.status === 409)) {
+  if (e instanceof StaleEntity || (e instanceof ApiError && e.status === 409 && e.code !== "dataset_replaced")) {
     const message = errorMessage(e);
     return { conflict: message, message };
   }

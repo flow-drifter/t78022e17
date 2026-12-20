@@ -1,37 +1,31 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
-  ArchiveArrowUp,
   Download,
   FingerprintPattern,
   Globe,
-  History,
   MonitorSmartphone,
   Router,
-  Terminal,
 } from "lucide-react";
-import { ApiError, errorMessage } from "@/api/errors";
+import { errorMessage } from "@/api/errors";
 import { lancaEventOf, useUiEvent } from "@/api/events";
-import { download, saveBlob } from "@/api/http";
+import { saveBlob } from "@/api/http";
 import {
   RotationAnswerLost,
   StaleRoot,
   StaleSettings,
   isCoreUnavailable,
-  useInstanceRecovery,
   useRotateLanca,
   useSettings,
 } from "@/api/queries/core";
 import { qk } from "@/api/queries/keys";
-import type { ListenerCertState, ListenerCertView, RecoveryOperation, SettingsView } from "@/api/types";
-import { formatBytes } from "@/lib/format";
+import type { ListenerCertState, ListenerCertView, SettingsView } from "@/api/types";
 import { isDnsLabel } from "@/lib/ids";
 import { isIpAddress } from "@/lib/ip";
 import { derFingerprint, rootCertificate, type RootCertificate } from "@/lib/pem";
-import { offlineRecoveryCommand } from "@/lib/recovery";
 import { escapeControl } from "@/lib/text";
 import { CopyValue } from "../../console/copy";
-import { FactList, Note, SettingsGroup, State } from "../../console/primitives";
+import { Note, SettingsGroup, State } from "../../console/primitives";
 import type { Go } from "../../console/routes";
 import { timestamp } from "../../console/time";
 import { SettingsConflictBanner, computeNextConsoleOrigin, normalizeBrowserHost } from "./administration";
@@ -1521,206 +1515,4 @@ export function LiveLanCaPage({
   );
 }
 
-function phaseTone(phase: RecoveryOperation["phase"]): string {
-  if (phase === "completed") return "green";
-  if (phase === "failed" || phase === "rejected") return "red";
-  return "amber";
-}
-
-function describeBackupError(error: unknown): string {
-  if (error instanceof DOMException && error.name === "AbortError") return "Backup download cancelled.";
-  if (error instanceof ApiError) {
-    if (error.status === 409) return "Another instance backup is already in progress. Wait for it to finish and try again.";
-    if (error.status === 507) return "Core does not have enough free disk space on the data volume to snapshot the database.";
-    return error.message;
-  }
-  return errorMessage(error);
-}
-
-export function LiveBackupPage() {
-  const { notify } = useLiveSession();
-  const recoveryQuery = useInstanceRecovery({
-    refetchInterval: (data) => (data?.current ? 5_000 : false),
-  });
-  const [container, setContainer] = useState(false);
-  const [downloading, setDownloading] = useState(false);
-  const [progress, setProgress] = useState<{ received: number; total: number | null } | null>(null);
-  const [downloadStatus, setDownloadStatus] = useState("");
-  const [downloadError, setDownloadError] = useState("");
-  const abortRef = useRef<AbortController | null>(null);
-
-  useEffect(() => () => abortRef.current?.abort(), []);
-
-  const command = offlineRecoveryCommand(container);
-
-  async function startBackupDownload() {
-    setDownloadError("");
-    setDownloadStatus("");
-    setProgress({ received: 0, total: null });
-    setDownloading(true);
-    const controller = new AbortController();
-    abortRef.current = controller;
-    try {
-      await download("/instance/backup", undefined, "picket-backup.tar.zst", {
-        signal: controller.signal,
-        onProgress: (received, total) => setProgress({ received, total }),
-      });
-      setDownloadStatus("Backup archive ready; check your browser downloads to confirm it saved.");
-      notify("Backup download requested");
-    } catch (e) {
-      const cancelled =
-        controller.signal.aborted ||
-        (e instanceof DOMException && e.name === "AbortError") ||
-        (e instanceof ApiError && e.code === "aborted");
-      if (cancelled) {
-        setDownloadStatus("Backup download cancelled.");
-      } else {
-        setDownloadError(describeBackupError(e));
-      }
-    } finally {
-      abortRef.current = null;
-      setDownloading(false);
-      setProgress(null);
-      void recoveryQuery.refetch();
-    }
-  }
-
-  const recovery = recoveryQuery.data;
-  const recent = recovery?.recent ?? [];
-
-  return (
-    <div className="live-scroll admin-scroll">
-      <div className="browser-integration admin-page">
-        <section>
-          <h2>
-            <ArchiveArrowUp size={16} />
-            Instance backup
-          </h2>
-          <p>
-            Downloads a compressed <code>.tar.zst</code> snapshot of Core's database, instance identity, LAN CA,
-            configuration and encrypted secrets. Keep the archive as private as Core's data directory.
-          </p>
-          <div className="row">
-            <button
-              type="button"
-              className="action primary"
-              disabled={downloading}
-              onClick={() => void startBackupDownload()}
-            >
-              <Download size={15} />
-              {downloading ? "Downloading backup…" : "Download backup"}
-            </button>
-            {downloading && (
-              <button
-                type="button"
-                className="action secondary"
-                onClick={() => abortRef.current?.abort()}
-              >
-                Cancel
-              </button>
-            )}
-          </div>
-          {progress && (
-            <output>
-              Received {formatBytes(progress.received)}
-              {progress.total != null ? ` of ${formatBytes(progress.total)}` : ""}…
-            </output>
-          )}
-          {downloadStatus && !downloading && <output>{downloadStatus}</output>}
-          {downloadError && (
-            <div role="alert">
-              <Note severity="critical" title="Backup download failed">
-                <p>{downloadError}</p>
-              </Note>
-            </div>
-          )}
-        </section>
-
-        <section>
-          <h2>
-            <History size={16} />
-            Recovery history
-          </h2>
-          {recoveryQuery.isPending && !recovery && <p>Loading recovery history…</p>}
-          {recoveryQuery.isError && !recovery && (
-            <Note
-              severity="warning"
-              title="Could not load recovery history"
-              action={
-                <button type="button" className="text-link" onClick={() => void recoveryQuery.refetch()}>
-                  Retry
-                </button>
-              }
-            >
-              <p>{errorMessage(recoveryQuery.error)}</p>
-            </Note>
-          )}
-          {recovery && (
-            <>
-              <FactList
-                rows={[
-                  { label: "Active dataset", value: recovery.dataset ? escapeControl(recovery.dataset) : "—" },
-                  {
-                    label: "Active recovery",
-                    value: recovery.current ? escapeControl(recovery.current.phase) : "None",
-                  },
-                ]}
-              />
-              {recent.length === 0 ? (
-                <p>No offline recoveries have run on this data directory yet.</p>
-              ) : (
-                <div className="recovery-history-list">
-                  {recent.map((op) => (
-                    <div key={op.id} className="admin-line">
-                      <div>
-                        <strong>{escapeControl(op.source)}</strong> · {timestamp(op.finished_at ?? op.updated_at)}
-                        {op.error && <p>{escapeControl(op.error)}</p>}
-                        {op.previous_kept_until && (
-                          <small>Previous state kept until {timestamp(op.previous_kept_until)}</small>
-                        )}
-                      </div>
-                      <State tone={phaseTone(op.phase)}>{escapeControl(op.phase)}</State>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </>
-          )}
-        </section>
-
-        <section>
-          <h2>
-            <Terminal size={16} />
-            Offline recovery
-          </h2>
-          <p>
-            Restore using a Core release with the same database schema version. On a fresh host, run{" "}
-            <code>picket-core init</code> first. If a listener binding blocks startup after restoring, run{" "}
-            <code>picket-core reset-listeners --data-dir &lt;data-dir&gt;</code>.
-          </p>
-          <fieldset className="segments" aria-label="Installation">
-            {(["Systemd", "Docker"] as const).map((name, i) => (
-              <button key={name} type="button" aria-pressed={container === (i === 1)} onClick={() => setContainer(i === 1)}>
-                {name}
-              </button>
-            ))}
-          </fieldset>
-          <p>
-            Replace the example paths{container ? " and image version" : ""}. The service user must be able to read
-            the archive.
-          </p>
-          <CopyValue key={container ? "docker" : "systemd"} label="Copy recovery commands" value={command} />
-          <p>
-            Core starts only if <code>recover</code> accepts the archive. If the archive is refused, leave Core
-            stopped, check the error output, and fix the archive or release mismatch before retrying — or start the
-            existing instance explicitly if you decide not to restore.
-          </p>
-          <p>
-            Check service logs after startup. Recovery replaces the instance identity and LAN CA, preserves the current
-            admin password and starts with empty query logs and charts.
-          </p>
-        </section>
-      </div>
-    </div>
-  );
-}
+export { LiveBackupPage } from "./backup";

@@ -23,10 +23,9 @@ use anyhow::Context;
 use rusqlite::{Connection, OpenFlags, params};
 
 use super::archive::{self, Kind, Limits, Manifest, Refusal, Unpacked, diagnostic_id};
-use crate::util::sanitize_for_message;
 
 fn invalid(m: impl Into<String>) -> Refusal {
-    Refusal::Invalid(m.into())
+    Refusal::Invalid(super::bound_diagnostic(&m.into()))
 }
 
 /// Unpacks `archive_path` into `out` and checks it (module docs); the manifest of an acceptable
@@ -141,7 +140,10 @@ fn validate_in(
     // The schema first: the integrity check evaluates its CHECK and index expressions, which must
     // be this release's and not the uploader's.
     same_schema(&c).map_err(|e| match e {
-        Refusal::Other(e) => invalid(format!("the backup's core.db is damaged: {e:#}")),
+        Refusal::Other(e) => invalid(format!(
+            "the backup's core.db is damaged: {}",
+            super::summarize_error(&e)
+        )),
         e => e,
     })?;
     let check: Vec<String> = {
@@ -161,80 +163,15 @@ fn validate_in(
     index_rows(&c, index_path, limits.entries)?;
 
     // 4. The instance and its keys.
-    let marker: crate::instance::Marker =
-        serde_json::from_slice(&fs::read(data.join(crate::instance::MARKER))?)
-            .map_err(|e| invalid(format!("the backup's marker is unreadable: {e}")))?;
-    if marker.format < 1 || marker.instance_id.is_empty() || marker.instance_id != manifest.instance_id {
-        return Err(invalid(
-            "the backup's marker doesn't name the instance its manifest names",
-        ));
-    }
-    if let Some(why) = crate::instance::unsupported_release(&marker.confirmed_release) {
-        return Err(invalid(format!(
-            "the backup's {}",
-            sanitize_for_message(&why, 512)
-        )));
-    }
-    let identity = crate::identity::Identity::load(&data.join(crate::identity::IDENTITY_DIR))
-        .map_err(|e| invalid(format!("the backup's identity is unusable: {e:#}")))?;
-    if identity.fingerprint != manifest.fingerprint {
-        return Err(invalid("the backup's identity isn't the one its manifest names"));
-    }
-    let lanca = crate::lanca::LanCa::load(&data.join(crate::lanca::LANCA_DIR))
-        .map_err(|e| invalid(format!("the backup's LAN CA is unusable: {e:#}")))?;
-    let roots: Vec<String> = {
-        let mut st = c.prepare("SELECT fingerprint FROM lanca_roots")?;
-        st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
-    };
-    if lanca.fingerprint() != manifest.lanca_fingerprint {
-        return Err(invalid("the backup's LAN CA isn't the one its manifest names"));
-    }
-    if !roots.is_empty() && roots != [lanca.fingerprint()] {
-        return Err(invalid(
-            "the backup's LAN CA files aren't the root its database holds",
-        ));
-    }
-    let key = crate::config::SecretsKey::load(&data)
-        .map_err(|e| invalid(format!("the backup's secrets.key is unusable: {e:#}")))?;
-    {
-        // Bound both kinds of secret before reading the blob. Both tables require value_enc,
-        // so a NULL value here means it exceeded the limit including sealing overhead.
-        let max = i64::try_from(crate::config::secrets::MAX_SECRET_LEN + 1 + 24 + 16).unwrap_or(i64::MAX);
-        let mut st = c.prepare(
-            "SELECT NULL, name, CASE WHEN length(value_enc) <= ?1 THEN value_enc END FROM secrets
-             UNION ALL
-             SELECT provider_id, name, CASE WHEN length(value_enc) <= ?1 THEN value_enc END FROM provider_secrets",
-        )?;
-        let mut rows = st.query([max])?;
-        while let Some(r) = rows.next()? {
-            let provider: Option<String> = r.get(0)?;
-            let name: String = r.get(1)?;
-            let label = || match &provider {
-                Some(id) => format!("provider {} secret {}", diagnostic_id(id), diagnostic_id(&name)),
-                None => format!("secret {}", diagnostic_id(&name)),
-            };
-            let Some(stored) = r.get::<_, Option<Vec<u8>>>(2)? else {
-                return Err(invalid(format!(
-                    "the backup's {} is larger than core stores one",
-                    label()
-                )));
-            };
-            match &provider {
-                Some(id) => crate::config::secrets::open_provider(key.as_ref(), id, &name, &stored),
-                None => crate::config::secrets::open(key.as_ref(), &name, &stored),
-            }
-            .map_err(|_| {
-                invalid(format!(
-                    "the backup's {} doesn't open with its secrets.key",
-                    label()
-                ))
-            })?;
-        }
-    }
+    check_instance_and_keys(&data, &c, &manifest)?;
 
     // 5. The configuration.
-    let model = crate::config::store::load_selected(&c, None, modules)
-        .map_err(|e| invalid(format!("the backup's configuration doesn't load: {e:#}")))?;
+    let model = crate::config::store::load_selected(&c, None, modules).map_err(|e| {
+        invalid(format!(
+            "the backup's configuration doesn't load: {}",
+            super::summarize_error(&e)
+        ))
+    })?;
     let problems: Vec<String> = crate::config::validate::model_issues(&model, crate::clock::host_now())
         .into_iter()
         .filter(|i| {
@@ -243,13 +180,22 @@ fn validate_in(
         })
         .take(10)
         .map(|i| {
-            // The validator's explanation can itself name a module or referenced entity.
-            format!(
-                "{} {}: {}",
-                i.entity,
-                diagnostic_id(&i.id),
-                sanitize_for_message(&i.message, 512)
-            )
+            // Avoid echoing raw provider config values on `bad_config`; bound `unknown_*` messages.
+            if i.code == "bad_config" {
+                format!(
+                    "{} {}: invalid {}",
+                    i.entity,
+                    diagnostic_id(&i.id),
+                    i.field.as_deref().unwrap_or("configuration")
+                )
+            } else {
+                format!(
+                    "{} {}: {}",
+                    i.entity,
+                    diagnostic_id(&i.id),
+                    super::bound_diagnostic_with_limit(&i.message, 160)
+                )
+            }
         })
         .collect();
     if !problems.is_empty() {
@@ -327,7 +273,8 @@ fn index_rows(c: &Connection, index_path: &Path, entries: u64) -> Result<(), Ref
          LIMIT 1",
     )? {
         return Err(invalid(format!(
-            "the backup holds blob {b} only in its gzip form"
+            "the backup holds blob {} only in its gzip form",
+            diagnostic_id(&b)
         )));
     }
     if let Some(f) = first(
@@ -344,7 +291,8 @@ fn index_rows(c: &Connection, index_path: &Path, entries: u64) -> Result<(), Ref
          WHERE st.damaged IS NULL AND (f.rel IS NULL OR f.size != s.bytes OR f.blake3 != s.blake3) LIMIT 1",
     )? {
         return Err(invalid(format!(
-            "the backup lacks feed segment {s}, or holds another file under its name"
+            "the backup lacks feed segment {}, or holds another file under its name",
+            diagnostic_id(&s)
         )));
     }
     if let Some(f) = first(
@@ -375,8 +323,7 @@ fn index_rows(c: &Connection, index_path: &Path, entries: u64) -> Result<(), Ref
         )?;
         while let Some(r) = rows.next()? {
             let dir: i64 = r.get(0)?;
-            let files = key_set_files(&r.get::<_, String>(1)?, &mut left)
-                .map_err(|e| invalid(format!("a bundle_store row of the backup is unreadable: {e}")))?;
+            let files = key_set_files(&r.get::<_, String>(1)?, &mut left)?;
             for f in files {
                 let got: Option<(i64, Vec<u8>)> = look
                     .query_row(params![dir, f.file], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -433,8 +380,7 @@ fn plain_names(c: &Connection, entries: u64) -> Result<(), Refusal> {
     let mut left = entries;
     while let Some(r) = rows.next()? {
         let dir: i64 = r.get(0)?;
-        let files = key_set_files(&r.get::<_, String>(1)?, &mut left)
-            .map_err(|e| invalid(format!("a bundle_store row of the backup is unreadable: {e}")))?;
+        let files = key_set_files(&r.get::<_, String>(1)?, &mut left)?;
         if let Some(f) = files.iter().find(|f| !archive::plain_name(&f.file)) {
             return Err(invalid(format!(
                 "the backup's key set {dir} names a file \"{}\", which isn't a plain file name",
@@ -445,11 +391,106 @@ fn plain_names(c: &Connection, entries: u64) -> Result<(), Refusal> {
     Ok(())
 }
 
+fn check_instance_and_keys(data: &Path, c: &Connection, manifest: &Manifest) -> Result<(), Refusal> {
+    let marker: crate::instance::Marker =
+        serde_json::from_slice(&fs::read(data.join(crate::instance::MARKER))?).map_err(|e| {
+            invalid(format!(
+                "the backup's marker is unreadable: {}",
+                super::json_error(&e)
+            ))
+        })?;
+    if marker.format < 1
+        || !archive::valid_instance_id(&marker.instance_id)
+        || marker.instance_id != manifest.instance_id
+    {
+        return Err(invalid(
+            "the backup's marker doesn't name the instance its manifest names",
+        ));
+    }
+    if !archive::valid_timestamp(&marker.created_at) {
+        return Err(invalid("the backup's marker has an invalid created_at timestamp"));
+    }
+    if let Some(why) = crate::instance::unsupported_release(&marker.confirmed_release) {
+        return Err(invalid(format!("the backup's {why}")));
+    }
+    let identity =
+        crate::identity::Identity::load(&data.join(crate::identity::IDENTITY_DIR)).map_err(|e| {
+            invalid(format!(
+                "the backup's identity is unusable: {}",
+                super::summarize_error(&e)
+            ))
+        })?;
+    if identity.fingerprint != manifest.fingerprint {
+        return Err(invalid("the backup's identity isn't the one its manifest names"));
+    }
+    let lanca = crate::lanca::LanCa::load(&data.join(crate::lanca::LANCA_DIR)).map_err(|e| {
+        invalid(format!(
+            "the backup's LAN CA is unusable: {}",
+            super::summarize_error(&e)
+        ))
+    })?;
+    let roots: Vec<String> = {
+        let mut st = c.prepare("SELECT fingerprint FROM lanca_roots")?;
+        st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?
+    };
+    if lanca.fingerprint() != manifest.lanca_fingerprint {
+        return Err(invalid("the backup's LAN CA isn't the one its manifest names"));
+    }
+    if !roots.is_empty() && roots != [lanca.fingerprint()] {
+        return Err(invalid(
+            "the backup's LAN CA files aren't the root its database holds",
+        ));
+    }
+    let key = crate::config::SecretsKey::load(data).map_err(|e| {
+        invalid(format!(
+            "the backup's secrets.key is unusable: {}",
+            super::summarize_error(&e)
+        ))
+    })?;
+    // Bound both kinds of secret before reading the blob. Both tables require value_enc,
+    // so a NULL value here means it exceeded the limit including sealing overhead.
+    let max = i64::try_from(crate::config::secrets::MAX_SECRET_LEN + 1 + 24 + 16).unwrap_or(i64::MAX);
+    let mut st = c.prepare(
+        "SELECT NULL, name, CASE WHEN length(value_enc) <= ?1 THEN value_enc END FROM secrets
+         UNION ALL
+         SELECT provider_id, name, CASE WHEN length(value_enc) <= ?1 THEN value_enc END FROM provider_secrets",
+    )?;
+    let mut rows = st.query([max])?;
+    while let Some(r) = rows.next()? {
+        let provider: Option<String> = r.get(0)?;
+        let name: String = r.get(1)?;
+        let label = || match &provider {
+            Some(id) => format!("provider {} secret {}", diagnostic_id(id), diagnostic_id(&name)),
+            None => format!("secret {}", diagnostic_id(&name)),
+        };
+        let Some(stored) = r.get::<_, Option<Vec<u8>>>(2)? else {
+            return Err(invalid(format!(
+                "the backup's {} is larger than core stores one",
+                label()
+            )));
+        };
+        match &provider {
+            Some(id) => crate::config::secrets::open_provider(key.as_ref(), id, &name, &stored),
+            None => crate::config::secrets::open(key.as_ref(), &name, &stored),
+        }
+        .map_err(|_| {
+            invalid(format!(
+                "the backup's {} doesn't open with its secrets.key",
+                label()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
 /// A `bundle_store` row's file list, refused once it holds more than `left` files (`left` then
 /// counts down by those it holds).
-fn key_set_files(json: &str, left: &mut u64) -> serde_json::Result<Vec<crate::store::keys::FileRow>> {
+fn key_set_files(json: &str, left: &mut u64) -> Result<Vec<crate::store::keys::FileRow>, Refusal> {
     use serde::de::{DeserializeSeed, Error, SeqAccess, Visitor};
-    struct Bounded<'a>(&'a mut u64);
+    struct Bounded<'a> {
+        left: &'a mut u64,
+        too_many: &'a mut bool,
+    }
     impl<'de> DeserializeSeed<'de> for Bounded<'_> {
         type Value = Vec<crate::store::keys::FileRow>;
         fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
@@ -464,21 +505,41 @@ fn key_set_files(json: &str, left: &mut u64) -> serde_json::Result<Vec<crate::st
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
             let mut files = Vec::new();
             while let Some(f) = seq.next_element()? {
-                if *self.0 == 0 {
+                if *self.left == 0 {
+                    *self.too_many = true;
                     return Err(A::Error::custom(
                         "it names more key-set files than the backup holds",
                     ));
                 }
-                *self.0 -= 1;
+                *self.left -= 1;
                 files.push(f);
             }
             Ok(files)
         }
     }
+    let mut too_many = false;
     let mut de = serde_json::Deserializer::from_str(json);
-    let files = Bounded(left).deserialize(&mut de)?;
-    de.end()?;
-    Ok(files)
+    let parsed = Bounded {
+        left,
+        too_many: &mut too_many,
+    }
+    .deserialize(&mut de)
+    .and_then(|files| {
+        de.end()?;
+        Ok(files)
+    });
+    parsed.map_err(|e| {
+        if too_many {
+            invalid(
+                "a bundle_store row of the backup is unreadable: it names more key-set files than the backup holds",
+            )
+        } else {
+            invalid(format!(
+                "a bundle_store row of the backup is unreadable: {}",
+                super::json_error(&e)
+            ))
+        }
+    })
 }
 
 impl From<rusqlite::Error> for Refusal {

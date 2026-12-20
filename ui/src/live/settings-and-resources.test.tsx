@@ -677,7 +677,7 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
     renderLive("/backup");
     await screen.findByRole("heading", { name: "Backup and recovery" });
     expect(await screen.findByText("ds-1")).toBeInTheDocument();
-    expect(screen.getByText("completed")).toBeInTheDocument();
+    expect(screen.getByText("Completed")).toBeInTheDocument();
 
     // Recovery examples chain stop && recover && start and document refused-archive next steps.
     expect(screen.getByText(/sudo systemctl stop picket-core && \\/)).toBeInTheDocument();

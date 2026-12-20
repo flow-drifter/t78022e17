@@ -43,15 +43,15 @@ dependency policy allows no C code beyond aws-lc-rs and SQLite. The stream holds
 | `data/feeds/<dir>/<file>` | Every segment of an undamaged feed store, as `feed_segments` names it. |
 | `data/bundles/<dir>/<file>` | Every file of an undamaged key set, as `bundle_store` names it. |
 
-A backup leaves out the query logs, `metrics.db`, the browser lists (rebuilt at start), `tmp/`,
-`staging/`, `recovery/` and `initial-password`. The snapshot holds empty the tables that follow
-the logs or `metrics.db` (`recovery::backup::CLEARED`): progress through partitions by row id,
-analysis waiting on records, transition windows, metric increments, `edge_events` and
-`browser_lists`. The positions in the logs that kept rows hold are reset too
-(`recovery::backup::RESET`): an alert's evidence backfill, and a running tier dry run, which starts
-again. Kept, they would point into partitions that a recovered instance doesn't have, or into a
-new partition with the same hour's name. A recovered instance starts with empty logs and
-metrics, as a new instance does.
+A backup leaves out the query logs, `metrics.db`, the generated browser and Suricata lists
+(rebuilt at start), `tmp/`, `staging/`, `recovery/` and `initial-password`. The snapshot holds
+empty the tables that follow the logs or `metrics.db` (`recovery::backup::CLEARED`): progress
+through partitions by row id, analysis waiting on records, transition windows, metric increments,
+`edge_events`, `browser_lists`, `suricata_lists`, `suricata_build_state` and `suricata_coverage`.
+The positions in the logs that kept rows hold are reset too (`recovery::backup::RESET`): an
+alert's evidence backfill, and a running tier dry run, which starts again. Kept, they would point
+into partitions that a recovered instance doesn't have, or into a new partition with the same
+hour's name. A recovered instance starts with empty logs and metrics, as a new instance does.
 
 **Sensitive.** A backup holds `secrets.key` beside the secrets it opens, core's identity key and
 the LAN CA's key. It is as sensitive as the data directory. Core never keeps a copy: the archive is
@@ -162,7 +162,7 @@ What the instance being replaced knows better than the backup:
   account keeps the backup's.
 - **Browser sessions** live in memory only (decision record 0009), so none survives the restart.
 - **The edges' own state**, for every edge that both have with the same id and key:
-  - `edge_status`, `edge_keys` and `edge_boots`: what the edge last reported;
+  - `edge_status`, `edge_external_health`, `edge_keys` and `edge_boots`: what the edge last reported;
   - `edge_requests`: pending commands such as an Update, a flush, or a revoke of a temporary allow;
   - `temp_allows` and `edge_grants`.
 

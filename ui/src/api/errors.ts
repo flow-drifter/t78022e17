@@ -1,5 +1,6 @@
 import type { components } from "./schema";
 import { isNotBuiltEndpoint, isNotBuiltSeries, unknownSeriesOf } from "./availability";
+import { noteDatasetReplaced } from "./dataset";
 import { noteUnauthenticated, type SessionMark } from "./session";
 
 export type Issue = components["schemas"]["Issue"];
@@ -113,6 +114,20 @@ export function apiPath(url: string | undefined): string | undefined {
   }
 }
 
+type RawErrorBody = { code?: unknown; message?: unknown; issues?: unknown; details?: unknown };
+
+function parseBodyError(status: number, err: RawErrorBody) {
+  const code = typeof err.code === "string" ? err.code : "error";
+  const message =
+    typeof err.message === "string" && err.message ? err.message : (STATUS_TEXT[status] ?? `HTTP ${status}`);
+  const issues = Array.isArray(err.issues) ? (err.issues as Issue[]) : [];
+  const details =
+    err.details && typeof err.details === "object" && !Array.isArray(err.details)
+      ? (err.details as Record<string, unknown>)
+      : null;
+  return { code, message, issues, details };
+}
+
 /**
  * Maps a failed response (status and parsed body, if any) to an ApiError. `mark` is the session
  * cookie the request was sent with (api/session.ts `session.mark`), so a 401 about a cookie the
@@ -123,18 +138,13 @@ export function apiPath(url: string | undefined): string | undefined {
 export function toApiError(response: Response, body: unknown, path: string | undefined = apiPath(response.url), mark?: SessionMark | null): ApiError {
   const status = response.status;
   const retry = parseRetryAfter(response);
-  const err = (body as { error?: { code?: unknown; message?: unknown; issues?: unknown; details?: unknown } } | null)?.error;
+  const err = (body as { error?: RawErrorBody } | null)?.error;
   if (err && typeof err === "object") {
-    const code = typeof err.code === "string" ? err.code : "error";
-    const message =
-      typeof err.message === "string" && err.message ? err.message : (STATUS_TEXT[status] ?? `HTTP ${status}`);
-    const issues = Array.isArray(err.issues) ? (err.issues as Issue[]) : [];
-    const details =
-      err.details && typeof err.details === "object" && !Array.isArray(err.details)
-        ? (err.details as Record<string, unknown>)
-        : null;
+    const { code, message, issues, details } = parseBodyError(status, err);
     // A missing or ended session: the shell asks for the password over the page (api/session.ts).
     if (status === 401 && mark !== null) noteUnauthenticated(code, mark);
+    // An instance recovery replaced core's data: alert the shell even before GET /identity refreshes.
+    if (status === 409 && code === "dataset_replaced") noteDatasetReplaced();
     return new ApiError(status, code, message, issues, retry, path, details);
   }
   return new ApiError(status, `http_${status}`, STATUS_TEXT[status] ?? `HTTP ${status}`, [], retry, path);

@@ -3,8 +3,9 @@
 //! **A backup** ([`backup`]) is a file the admin downloads (`GET instance/backup`) or the offline
 //! `picket-core backup` writes: a `.tar.zst` archive ([`archive`]) of a consistent snapshot of
 //! `core.db` and the files its rows name (blobs, feed segments, key-set files), with the marker,
-//! core's identity, the LAN CA and `secrets.key`. Query logs, `metrics.db` and the browser lists
-//! are left out, and the snapshot's rows that follow the logs are cleared ([`backup::CLEARED`]).
+//! core's identity, the LAN CA and `secrets.key`. Query logs, `metrics.db` and the generated
+//! browser and Suricata lists are left out, and the snapshot's rows that follow the logs are
+//! cleared ([`backup::CLEARED`]).
 //!
 //! **A recovery** replaces the instance with a backup's while core is stopped, so nothing of the
 //! old instance's in-process work can outlive it:
@@ -126,6 +127,82 @@ pub struct BackupInfo {
     pub fingerprint: String,
     pub files: u64,
     pub bytes: u64,
+}
+
+impl BackupInfo {
+    /// Summarizes a validated manifest with bounded, single-line safe display fields.
+    pub fn from_manifest(m: &archive::Manifest) -> Self {
+        Self {
+            created_at: archive::diagnostic_id(&m.created_at),
+            core_version: archive::diagnostic_id(&m.core_version),
+            instance_id: archive::diagnostic_id(&m.instance_id),
+            fingerprint: archive::diagnostic_id(&m.fingerprint),
+            files: m.entries,
+            bytes: m.bytes,
+        }
+    }
+}
+
+/// Maximum UTF-8 byte budget for a single recovery diagnostic message before adding `...`.
+pub(crate) const MAX_DIAGNOSTIC_BYTES: usize = 512;
+
+/// Formats a recovery diagnostic as a single bounded line: control characters and Unicode line
+/// separators are escaped, and the message is truncated at a character boundary without splitting
+/// an escape sequence.
+pub(crate) fn bound_diagnostic(msg: &str) -> String {
+    bound_diagnostic_with_limit(msg, MAX_DIAGNOSTIC_BYTES)
+}
+
+pub(crate) fn bound_diagnostic_with_limit(msg: &str, max_bytes: usize) -> String {
+    let mut out = String::new();
+    for ch in msg.chars() {
+        let start = out.len();
+        if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+            out.extend(ch.escape_debug());
+        } else {
+            out.push(ch);
+        }
+        if out.len() > max_bytes {
+            out.truncate(start);
+            out.push_str("...");
+            break;
+        }
+    }
+    out
+}
+
+/// Concise, single-line summary of a `serde_json::Error` that preserves location and schema
+/// context without echoing raw untrusted values or secret material.
+pub(super) fn json_error(e: &serde_json::Error) -> String {
+    use serde_json::error::Category;
+    match e.classify() {
+        Category::Syntax => format!("invalid JSON syntax at line {}, column {}", e.line(), e.column()),
+        Category::Eof => format!(
+            "unexpected end of JSON at line {}, column {}",
+            e.line(),
+            e.column()
+        ),
+        Category::Io => "cannot read JSON".to_string(),
+        Category::Data => {
+            let raw = e.to_string();
+            if raw.starts_with("missing field ")
+                || raw.starts_with("duplicate field ")
+                || raw.starts_with("invalid length ")
+            {
+                bound_diagnostic_with_limit(&raw, 160)
+            } else {
+                format!("invalid JSON value at line {}, column {}", e.line(), e.column())
+            }
+        }
+    }
+}
+
+/// Summarizes an error chain for recovery refusals without echoing raw JSON payloads.
+pub(super) fn summarize_error(e: &anyhow::Error) -> String {
+    if let Some(je) = e.chain().find_map(|c| c.downcast_ref::<serde_json::Error>()) {
+        return json_error(je);
+    }
+    bound_diagnostic_with_limit(&format!("{e:#}"), 256)
 }
 
 /// The step an install or a rollback is at ([`install`]): each is recorded before it starts, so
@@ -396,7 +473,7 @@ pub fn at_start(data_dir: &Path) -> Result<AtStart, ExitError> {
                     Err(e) if op.step.is_none() && op.phase != Phase::Starting => {
                         // Nothing was moved yet: the current state stays as it was.
                         tracing::error!(operation = %op.id, error = %format!("{e:#}"), "the backup can't be installed");
-                        op.error = Some(format!("the backup can't be installed: {e:#}"));
+                        op.error = Some(bound_diagnostic(&format!("the backup can't be installed: {e:#}")));
                         op.set(Phase::Failed);
                         #[expect(
                             clippy::let_underscore_must_use,
@@ -408,9 +485,9 @@ pub fn at_start(data_dir: &Path) -> Result<AtStart, ExitError> {
                         // The live state is (partly) parked and a step keeps failing: core goes
                         // back to the parked state now rather than retry it at every start.
                         tracing::error!(operation = %op.id, error = %format!("{e:#}"), "the backup can't be installed; going back to the state before it");
-                        op.error = Some(format!(
+                        op.error = Some(bound_diagnostic(&format!(
                             "the backup can't be installed, so core went back to the state it had before: {e:#}"
-                        ));
+                        )));
                         if op.step == Some(Step::Place) {
                             // What was placed goes to `failed/`, then the parked state returns.
                             op.set(Phase::Starting);
@@ -433,9 +510,9 @@ pub fn at_start(data_dir: &Path) -> Result<AtStart, ExitError> {
                         "core stopped before the recovered instance had started".to_string()
                     });
                     tracing::error!(operation = %op.id, error = %why, "the recovered instance didn't start; rolling back");
-                    op.error = Some(format!(
+                    op.error = Some(bound_diagnostic(&format!(
                         "the recovered instance didn't start, so core went back to the state it had before: {why}"
-                    ));
+                    )));
                 }
                 install::roll_back(data_dir, &mut op, &mut persist).map_err(fail)?;
             }
@@ -572,7 +649,7 @@ pub fn start_failed(data_dir: &Path, at: &AtStart, e: ExitError) -> ExitError {
     let note = || -> Result<()> {
         let mut st = read_state(data_dir)?;
         if let Some(op) = st.current.as_mut().filter(|o| o.id == id) {
-            op.error = Some(e.message.clone());
+            op.error = Some(bound_diagnostic(&e.message));
             op.updated_at = host_now_ts();
         }
         write_state(data_dir, &st)
@@ -611,12 +688,63 @@ pub struct Runtime {
 pub const DISK_MARGIN: u64 = 512 * 1024 * 1024;
 /// The least it leaves.
 pub const DISK_MARGIN_FLOOR: u64 = 64 * 1024 * 1024;
+/// Default `(floor, cap)` headroom margins for recovery snapshot and unpack operations.
+pub const DEFAULT_MARGINS: (u64, u64) = (DISK_MARGIN_FLOOR, DISK_MARGIN);
 /// How long a backup or diagnostics download may take no chunk before it is ended.
 pub const STREAM_IDLE: Duration = Duration::from_secs(60);
 
 /// The free space a job writing `bytes` leaves besides them: its own size within (floor, cap).
 pub fn margin_for(bytes: u64, (floor, cap): (u64, u64)) -> u64 {
     bytes.clamp(floor, cap.max(floor))
+}
+
+/// Data-volume free-space requirement for taking a backup snapshot under `recovery/work/`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnapshotRoom {
+    /// Combined bytes of `core.db` and `core.db-wal` copied on the data volume.
+    pub db_bytes: u64,
+    /// Free-space margin that must stay available on the data volume besides the snapshot copy.
+    pub margin: u64,
+}
+
+impl SnapshotRoom {
+    /// Total free bytes required on the data volume (`db_bytes + margin`, saturating).
+    #[cfg(test)]
+    pub fn required_bytes(self) -> u64 {
+        self.db_bytes.saturating_add(self.margin)
+    }
+
+    /// Actionable message naming the data-volume snapshot need and required free margin.
+    pub fn shortage_message(self) -> String {
+        format!(
+            "the data volume has too little free space for the backup's snapshot (needs {} MiB for core.db and WAL plus at least {} MiB free margin)",
+            self.db_bytes.div_ceil(1 << 20),
+            self.margin.div_ceil(1 << 20),
+        )
+    }
+}
+
+/// Measures the snapshot headroom needed on `data_dir` for `core.db` and `core.db-wal`.
+pub fn snapshot_room(data_dir: &Path, margins: (u64, u64)) -> SnapshotRoom {
+    let mut db_bytes = 0u64;
+    for f in ["core.db", "core.db-wal"] {
+        db_bytes = db_bytes.saturating_add(fs::metadata(data_dir.join(f)).map_or(0, |m| m.len()));
+    }
+    SnapshotRoom {
+        db_bytes,
+        margin: margin_for(db_bytes, margins),
+    }
+}
+
+/// Checks that the data volume holding `data_dir` has room for a backup snapshot (`core.db` and
+/// `core.db-wal`) plus its margin (`margins`), returning [`SnapshotRoom`] on shortage.
+pub fn check_snapshot_room(data_dir: &Path, margins: (u64, u64)) -> std::result::Result<(), SnapshotRoom> {
+    let room = snapshot_room(data_dir, margins);
+    if has_room(data_dir, room.db_bytes, room.margin) {
+        Ok(())
+    } else {
+        Err(room)
+    }
 }
 
 /// A job slot ([`Runtime::begin_backup`]); dropping it frees the slot.
@@ -1393,5 +1521,187 @@ mod tests {
         at_start(d.path()).unwrap();
         assert!(!work_dir(d.path()).exists());
         assert!(!candidate_dir(d.path(), "r-gone").exists());
+    }
+
+    #[test]
+    fn bound_diagnostic_escapes_controls_and_respects_unicode_boundaries() {
+        let raw = format!("line1\nline2\r\t\u{1b}[31m\u{2028}\u{2029}{}", "é".repeat(400));
+        let bounded = bound_diagnostic(&raw);
+        assert_eq!(bounded.lines().count(), 1, "{bounded}");
+        assert!(
+            !bounded
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')),
+            "{bounded}"
+        );
+        assert!(bounded.ends_with("..."), "{bounded}");
+        assert!(bounded.len() <= MAX_DIAGNOSTIC_BYTES + 3, "{bounded}");
+        // Multi-byte 4-byte emoji and escape sequences straddling the exact boundary never split.
+        let emoji = format!("a{}", "🦀".repeat(5));
+        assert_eq!(bound_diagnostic_with_limit(&emoji, 6), "a🦀...");
+        let esc = "abc\u{1b}z";
+        assert_eq!(bound_diagnostic_with_limit(esc, 5), "abc...");
+        // Normal already-escaped single-line message within limit stays verbatim.
+        let normal = "the backup's secret admin\\n... doesn't open with its secrets.key";
+        assert_eq!(bound_diagnostic(normal), normal);
+    }
+
+    #[test]
+    fn json_error_hides_raw_values_while_keeping_missing_fields_and_location() {
+        #[derive(Debug, Deserialize)]
+        #[expect(dead_code, reason = "test schema for serde_json error classification")]
+        struct Sample {
+            format: String,
+            count: u32,
+        }
+        let secret = "SYNTHETIC-SECRET-TOKEN\nLINE2";
+        let wrong_type = serde_json::json!({ "format": "ok", "count": secret }).to_string();
+        let err = serde_json::from_str::<Sample>(&wrong_type).unwrap_err();
+        let msg = json_error(&err);
+        assert!(!msg.contains("SYNTHETIC-SECRET-TOKEN"), "{msg}");
+        assert!(msg.contains("line 1"), "{msg}");
+        assert_eq!(msg.lines().count(), 1, "{msg}");
+
+        let missing = serde_json::from_str::<Sample>(r#"{"format":"ok"}"#).unwrap_err();
+        let msg = json_error(&missing);
+        assert!(msg.contains("missing field `count`"), "{msg}");
+
+        let syntax = serde_json::from_str::<Sample>("{bad").unwrap_err();
+        let msg = json_error(&syntax);
+        assert!(msg.contains("invalid JSON syntax at line 1"), "{msg}");
+    }
+
+    #[test]
+    fn snapshot_room_counts_core_db_and_wal_with_margin() {
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("core.db"), vec![0u8; 3 * (1 << 20)]).unwrap();
+        fs::write(d.path().join("core.db-wal"), vec![0u8; 2 * (1 << 20)]).unwrap();
+        let room = snapshot_room(d.path(), DEFAULT_MARGINS);
+        assert_eq!(room.db_bytes, 5 * (1 << 20));
+        assert_eq!(room.margin, DISK_MARGIN_FLOOR);
+        assert_eq!(room.required_bytes(), 5 * (1 << 20) + DISK_MARGIN_FLOOR);
+        check_snapshot_room(d.path(), (1, 1)).unwrap();
+        let short = check_snapshot_room(d.path(), (u64::MAX / 4, u64::MAX / 4)).unwrap_err();
+        let msg = short.shortage_message();
+        assert!(msg.contains("data volume"), "{msg}");
+        assert!(msg.contains("core.db and WAL"), "{msg}");
+        assert!(msg.contains("free margin"), "{msg}");
+    }
+
+    #[test]
+    fn edge_external_health_is_carried_for_matching_edges_cleared_when_removed_and_rolls_back() {
+        type ExtRow = (
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            i64,
+            Option<i64>,
+        );
+        let ext_rows = |db: &Path| -> Vec<ExtRow> {
+            let c = rusqlite::Connection::open(db).unwrap();
+            let mut st = c
+                .prepare(
+                    "SELECT edge_id, name, status, version, summary, checked_at_unix, max_age_secs
+                     FROM edge_external_health
+                     ORDER BY edge_id, name",
+                )
+                .unwrap();
+            st.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+        };
+
+        let d = tempfile::tempdir().unwrap();
+        let id = accepted(d.path());
+        let live_db = d.path().join("core.db");
+        let cand_db = candidate_dir(d.path(), &id).join(archive::DATA).join("core.db");
+
+        // Current live instance:
+        // - e1 (matching key k1): updated guard report, AP guard entry removed since backup.
+        // - e2 (replacement key k2-live): newer report that must NOT transfer to backup's k2-old.
+        // - e3 (matching key k3): cleared all external health entries since backup.
+        exec(
+            &live_db,
+            "INSERT INTO edges(id, name, key_sha256, settings_json, created_at) VALUES
+                ('e1', 'gw1', 'k1', '{}', 'now'),
+                ('e2', 'gw2', 'k2-live', '{}', 'now'),
+                ('e3', 'gw3', 'k3', '{}', 'now');
+             INSERT INTO edge_status(edge_id, last_seen, heartbeat_at) VALUES
+                ('e1', '2026-12-20T00:10:00.000000Z', '2026-12-20T00:10:00.000000Z'),
+                ('e2', '2026-12-20T00:10:00.000000Z', '2026-12-20T00:10:00.000000Z'),
+                ('e3', '2026-12-20T00:10:00.000000Z', '2026-12-20T00:10:00.000000Z');
+             INSERT INTO edge_external_health
+                (edge_id, name, status, version, summary, checked_at_unix, max_age_secs) VALUES
+                ('e1', 'picket-unifi-guard', 'ok', '0.2.0', 'newer report', 1700000900, 900),
+                ('e2', 'picket-unifi-guard', 'ok', '0.2.0', 'live key report', 1700000950, 900);",
+        );
+
+        // Older backup candidate:
+        // - e1 (same key k1): older guard report + stale AP guard entry.
+        // - e2 (old key k2-old): old guard report, must stay untouched.
+        // - e3 (same key k3): stale guard entry that must be cleared on carry.
+        exec(
+            &cand_db,
+            "INSERT INTO edges(id, name, key_sha256, settings_json, created_at) VALUES
+                ('e1', 'gw1', 'k1', '{}', 'now'),
+                ('e2', 'gw2', 'k2-old', '{}', 'now'),
+                ('e3', 'gw3', 'k3', '{}', 'now');
+             INSERT INTO edge_status(edge_id, last_seen, heartbeat_at) VALUES
+                ('e1', '2026-12-20T00:01:00.000000Z', '2026-12-20T00:01:00.000000Z'),
+                ('e2', '2026-12-20T00:01:00.000000Z', '2026-12-20T00:01:00.000000Z'),
+                ('e3', '2026-12-20T00:01:00.000000Z', '2026-12-20T00:01:00.000000Z');
+             INSERT INTO edge_external_health
+                (edge_id, name, status, version, summary, checked_at_unix, max_age_secs) VALUES
+                ('e1', 'picket-unifi-guard', 'ok', '0.1.0', 'older report', 1700000000, 1800),
+                ('e1', 'picket-unifi-guard-ap-020000000053', 'ok', '0.1.0', 'stale ap', 1700000005, 1800),
+                ('e2', 'picket-unifi-guard', 'ok', '0.1.0', 'backup key report', 1700000010, 1800),
+                ('e3', 'picket-unifi-guard', 'ok', '0.1.0', 'cleared later', 1700000020, 1800);",
+        );
+
+        let before_rollback = ext_rows(&live_db);
+        let at = at_start(d.path()).unwrap();
+        assert_eq!(at.unconfirmed.as_deref(), Some(id.as_str()));
+
+        assert_eq!(
+            ext_rows(&live_db),
+            vec![
+                (
+                    "e1".into(),
+                    "picket-unifi-guard".into(),
+                    "ok".into(),
+                    Some("0.2.0".into()),
+                    Some("newer report".into()),
+                    1700000900,
+                    Some(900),
+                ),
+                (
+                    "e2".into(),
+                    "picket-unifi-guard".into(),
+                    "ok".into(),
+                    Some("0.1.0".into()),
+                    Some("backup key report".into()),
+                    1700000010,
+                    Some(1800),
+                ),
+            ]
+        );
+
+        // Rolling back an unconfirmed start restores the pre-recovery external health rows intact.
+        start_failed(d.path(), &at, ExitError::config("startup failed"));
+        at_start(d.path()).unwrap();
+        assert_eq!(ext_rows(&live_db), before_rollback);
     }
 }

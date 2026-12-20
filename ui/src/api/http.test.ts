@@ -1,6 +1,7 @@
-import { describe, expect, expectTypeOf, it } from "vitest";
+import { describe, expect, expectTypeOf, it, vi } from "vitest";
+import { captureDownloads } from "@/test/downloads";
 import { mockApi } from "@/test/mock-api";
-import { client, request, unwrap } from "./http";
+import { client, download, request, unwrap } from "./http";
 import type { HistoryEntry, IdentityInfo } from "./schema";
 import { ApiError, errorMessage, isNotAvailable } from "./errors";
 import { registerNotBuilt } from "@/test/registry";
@@ -153,5 +154,128 @@ describe("error mapping", () => {
     expect(isNotAvailable(series)).toBe(true);
     expect(isNotAvailable(missing)).toBe(false);
     expect(isNotAvailable(served)).toBe(false);
+  });
+});
+
+describe("download stream handling", () => {
+  it("reports progress on delayed chunks and saves the complete archive once done", async () => {
+    const saved = captureDownloads();
+    const { fetchMock } = mockApi();
+    let streamController: ReadableStreamDefaultController<Uint8Array<ArrayBuffer>> | null = null;
+    const body = new ReadableStream<Uint8Array<ArrayBuffer>>({
+      start(controller) {
+        streamController = controller;
+      },
+    });
+    fetchMock.mockResolvedValueOnce(
+      new Response(body, {
+        status: 200,
+        headers: {
+          "content-type": "application/zstd",
+          "content-disposition": 'attachment; filename="picket-backup-inst-1.tar.zst"',
+          "content-length": "8",
+        },
+      }),
+    );
+
+    const updates: Array<[number, number | null]> = [];
+    const pending = download("/instance/backup", undefined, "fallback.tar.zst", {
+      onProgress: (received, total) => updates.push([received, total]),
+    });
+
+    await vi.waitFor(() => expect(streamController).not.toBeNull());
+    streamController!.enqueue(new Uint8Array([1, 2, 3, 4]));
+    await vi.waitFor(() => expect(updates).toContainEqual([4, 8]));
+    expect(saved).toHaveLength(0);
+
+    streamController!.enqueue(new Uint8Array([5, 6, 7, 8]));
+    streamController!.close();
+    await pending;
+
+    expect(updates.at(-1)).toEqual([8, 8]);
+    expect(saved).toHaveLength(1);
+    expect(saved[0]?.name).toBe("picket-backup-inst-1.tar.zst");
+    expect(saved[0]?.blob.size).toBe(8);
+  });
+
+  it("rejects mid-stream errors with interrupted and never saves a partial file", async () => {
+    const saved = captureDownloads();
+    const { fetchMock } = mockApi();
+    const broken = new ReadableStream<Uint8Array<ArrayBuffer>>({
+      start(controller) {
+        controller.enqueue(new Uint8Array([1, 2, 3]));
+        controller.error(new TypeError("terminated"));
+      },
+    });
+    fetchMock.mockResolvedValueOnce(
+      new Response(broken, {
+        status: 200,
+        headers: { "content-type": "application/zstd" },
+      }),
+    );
+
+    const err: unknown = await download("/instance/backup", undefined, "backup.tar.zst").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    if (err instanceof ApiError) {
+      expect(err.code).toBe("interrupted");
+      expect(err.message).toMatch(/interrupted before it finished/i);
+    }
+    expect(saved).toHaveLength(0);
+  });
+
+  it("rejects truncated responses shorter than Content-Length without saving", async () => {
+    const saved = captureDownloads();
+    const { fetchMock } = mockApi();
+    const truncated = new ReadableStream<Uint8Array<ArrayBuffer>>({
+      start(controller) {
+        controller.enqueue(new Uint8Array([1, 2, 3, 4]));
+        controller.close();
+      },
+    });
+    fetchMock.mockResolvedValueOnce(
+      new Response(truncated, {
+        status: 200,
+        headers: {
+          "content-type": "application/zstd",
+          "content-length": "10",
+        },
+      }),
+    );
+
+    const err: unknown = await download("/instance/backup", undefined, "backup.tar.zst").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    if (err instanceof ApiError) {
+      expect(err.code).toBe("interrupted");
+      expect(err.message).toMatch(/ended early/i);
+    }
+    expect(saved).toHaveLength(0);
+  });
+
+  it("throws aborted ApiError and saves nothing when explicitly cancelled mid-stream", async () => {
+    const saved = captureDownloads();
+    const { fetchMock } = mockApi();
+    let streamController: ReadableStreamDefaultController<Uint8Array<ArrayBuffer>> | null = null;
+    const slow = new ReadableStream<Uint8Array<ArrayBuffer>>({
+      start(controller) {
+        streamController = controller;
+      },
+    });
+    fetchMock.mockResolvedValueOnce(
+      new Response(slow, {
+        status: 200,
+        headers: { "content-type": "application/zstd" },
+      }),
+    );
+
+    const abort = new AbortController();
+    const pending = download("/instance/backup", undefined, "backup.tar.zst", { signal: abort.signal });
+    await vi.waitFor(() => expect(streamController).not.toBeNull());
+    streamController!.enqueue(new Uint8Array([1, 2]));
+    abort.abort();
+
+    const err: unknown = await pending.catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    if (err instanceof ApiError) expect(err.code).toBe("aborted");
+    expect(saved).toHaveLength(0);
   });
 });

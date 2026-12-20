@@ -23,8 +23,8 @@ use super::ensure_private_dir;
 
 /// Tables the snapshot holds empty: they follow the query logs and `metrics.db`, which a backup
 /// leaves out (progress through hourly partitions by rowid, analysis waiting on records, metric
-/// increments for `metrics.db`), and the browser lists, rebuilt at start. A recovered instance
-/// starts with empty logs and metrics, as a new one does.
+/// increments for `metrics.db`), and the generated browser and Suricata lists, rebuilt at start. A
+/// recovered instance starts with empty logs and metrics, as a new one does.
 pub const CLEARED: &[&str] = &[
     "log_progress",
     "retro_progress",
@@ -57,7 +57,7 @@ const RESET: &[&str] = &[
 pub const EXCLUDED: &[&str] = &[
     "query logs (logs/) and the progress of the work that reads them",
     "metrics (metrics.db)",
-    "browser lists (lists/), rebuilt at start",
+    "generated browser and Suricata lists (lists/), rebuilt at start",
     "temporary and staged files (tmp/, staging/) and earlier recoveries (recovery/)",
     "the first admin password file (initial-password)",
 ];
@@ -435,5 +435,23 @@ mod tests {
         let e = linkable(&sized, &limits(at)).unwrap_err();
         assert!(e.to_string().contains(&format!("at least {at} files")), "{e:#}");
         linkable(&sized, &limits(at + 1)).unwrap();
+    }
+
+    #[test]
+    fn excluded_manifest_describes_browser_and_suricata_outputs() {
+        for table in [
+            "browser_lists",
+            "suricata_lists",
+            "suricata_build_state",
+            "suricata_coverage",
+        ] {
+            assert!(CLEARED.contains(&table), "CLEARED must include {table}");
+        }
+        assert!(
+            EXCLUDED.iter().any(|line| {
+                line.contains("browser") && line.contains("Suricata") && line.contains("lists/")
+            }),
+            "EXCLUDED should describe both browser and Suricata generated outputs under lists/: {EXCLUDED:?}"
+        );
     }
 }

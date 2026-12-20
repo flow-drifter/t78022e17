@@ -598,23 +598,46 @@ fn reset_listeners(data_dir: &Path) -> Result<(), ExitError> {
     Ok(())
 }
 
-fn backup(data_dir: &Path, output: &Path) -> Result<(), ExitError> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let (_lock, _) = lock_offline(data_dir)?;
-    // core.db alone: a backup leaves metrics.db out. Its check may use the output's directory
-    // for recovery stand-ins when neither usual workspace can take them.
-    let output_dir = output
+fn output_parent(output: &Path) -> &Path {
+    output
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."))
-        .to_path_buf();
-    crate::db::schema::check_core_using(data_dir, &[output_dir])?;
+}
+
+fn backup(data_dir: &Path, output: &Path) -> Result<(), ExitError> {
+    backup_with_margins(data_dir, output, crate::recovery::DEFAULT_MARGINS)
+}
+
+fn backup_with_margins(data_dir: &Path, output: &Path, margins: (u64, u64)) -> Result<(), ExitError> {
+    let (_lock, _) = lock_offline(data_dir)?;
+    // core.db alone: a backup leaves metrics.db out. Its check may use the output's directory
+    // for recovery stand-ins when neither usual workspace can take them.
+    crate::db::schema::check_core_using(data_dir, &[output_parent(output).to_path_buf()])?;
+    crate::recovery::check_snapshot_room(data_dir, margins)
+        .map_err(|room| ExitError::failed(format!("cannot take the backup: {}", room.shortage_message())))?;
     let snap = crate::recovery::backup::snapshot(&crate::recovery::backup::Origin {
         data_dir: data_dir.to_path_buf(),
         store_root: data_dir.to_path_buf(),
         core: None,
     })
     .map_err(|e| ExitError::failed(format!("cannot take the backup: {e:#}")))?;
+    let n = write_backup_output(output, |w| snap.write(w))?;
+    println!(
+        "Wrote {} ({} MiB): instance {}, {} files. It holds core's keys and secrets.key: keep it as private as the data directory.",
+        output.display(),
+        n >> 20,
+        crate::recovery::archive::diagnostic_id(&snap.manifest.instance_id),
+        snap.manifest.entries
+    );
+    Ok(())
+}
+
+fn write_backup_output(
+    output: &Path,
+    write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> anyhow::Result<u64>,
+) -> Result<u64, ExitError> {
+    use std::os::unix::fs::OpenOptionsExt;
     let f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -623,28 +646,15 @@ fn backup(data_dir: &Path, output: &Path) -> Result<(), ExitError> {
         .map_err(|e| ExitError::failed(format!("cannot create {}: {e}", output.display())))?;
     let written = (|| -> anyhow::Result<u64> {
         let mut w = std::io::BufWriter::with_capacity(256 * 1024, f);
-        let n = snap.write(&mut w)?;
+        let n = write(&mut w)?;
         let f = w.into_inner().map_err(std::io::IntoInnerError::into_error)?;
         f.sync_all()?;
         // The file's name too, before success is reported.
-        let parent = output
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        crate::util::fsync_dir(parent)?;
+        crate::util::fsync_dir(output_parent(output))?;
         Ok(n)
     })();
     match written {
-        Ok(n) => {
-            println!(
-                "Wrote {} ({} MiB): instance {}, {} files. It holds core's keys and secrets.key: keep it as private as the data directory.",
-                output.display(),
-                n >> 20,
-                snap.manifest.instance_id,
-                snap.manifest.entries
-            );
-            Ok(())
-        }
+        Ok(n) => Ok(n),
         Err(e) => {
             #[expect(
                 clippy::let_underscore_must_use,
@@ -678,7 +688,7 @@ fn recover(data_dir: &Path, archive: &Path, modules: &crate::modules::Catalogues
     let received_at = crate::clock::host_now_ts();
     let id = crate::recovery::new_id();
     let out = crate::recovery::candidate_dir(data_dir, &id);
-    let margins = (crate::recovery::DISK_MARGIN_FLOOR, crate::recovery::DISK_MARGIN);
+    let margins = crate::recovery::DEFAULT_MARGINS;
     let mut room = |more: u64| -> Result<(), crate::recovery::archive::Refusal> {
         let m = crate::recovery::margin_for(more, margins);
         if crate::recovery::has_room(data_dir, more, m) {
@@ -691,20 +701,13 @@ fn recover(data_dir: &Path, archive: &Path, modules: &crate::modules::Catalogues
     let (mut op, accepted) = match r {
         Ok(m) => {
             let mut op = crate::recovery::Operation::new(id, "cli", crate::recovery::Phase::Accepted, size);
-            op.backup = Some(crate::recovery::BackupInfo {
-                created_at: m.created_at,
-                core_version: m.core_version,
-                instance_id: m.instance_id,
-                fingerprint: m.fingerprint,
-                files: m.entries,
-                bytes: m.bytes,
-            });
+            op.backup = Some(crate::recovery::BackupInfo::from_manifest(&m));
             op.accepted_at = Some(op.updated_at.clone());
             (op, true)
         }
         Err(e) => {
             let mut op = crate::recovery::Operation::new(id, "cli", crate::recovery::Phase::Rejected, size);
-            op.error = Some(e.to_string());
+            op.error = Some(crate::recovery::bound_diagnostic(&e.to_string()));
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "best-effort removal of a refused candidate"
@@ -723,8 +726,14 @@ fn recover(data_dir: &Path, archive: &Path, modules: &crate::modules::Catalogues
         println!(
             "Accepted the backup of instance {} taken {}. The next start of core installs it \
              (systemctl start picket-core, or picket-core run) and keeps the state it replaces for 7 days.",
-            op.backup.as_ref().map_or("?", |b| b.instance_id.as_str()),
-            op.backup.as_ref().map_or("?", |b| b.created_at.as_str()),
+            op.backup.as_ref().map_or_else(
+                || "?".to_string(),
+                |b| crate::recovery::archive::diagnostic_id(&b.instance_id)
+            ),
+            op.backup.as_ref().map_or_else(
+                || "?".to_string(),
+                |b| crate::recovery::archive::diagnostic_id(&b.created_at)
+            ),
         );
         Ok(())
     } else {
@@ -848,5 +857,71 @@ mod tests {
             crate::config::shared::load_refs(&conn)
                 .unwrap_or_else(|e| panic!("reset-listeners should recover {key}: {e}"));
         }
+    }
+
+    #[test]
+    fn offline_backup_checks_data_volume_headroom_and_preserves_instance() {
+        let data = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let init = crate::instance::init(&crate::instance::InitOptions {
+            data_dir: data.path().to_path_buf(),
+            ..Default::default()
+        })
+        .unwrap();
+        let output = dest.path().join("backup.tar.zst");
+
+        // Insufficient room on the data volume fails before creating the output or leaving work dirs.
+        let err = backup_with_margins(data.path(), &output, (u64::MAX / 4, u64::MAX / 4)).unwrap_err();
+        assert_eq!(err.code, 1);
+        assert!(err.message.contains("data volume"), "{}", err.message);
+        assert!(err.message.contains("free margin"), "{}", err.message);
+        assert!(!err.message.contains("cannot write"), "{}", err.message);
+        assert!(
+            !output.exists(),
+            "output file must not be created on headroom shortage"
+        );
+        assert!(
+            !crate::recovery::work_dir(data.path()).exists(),
+            "snapshot work dir must not be created when headroom check fails"
+        );
+        assert_eq!(
+            crate::instance::require_marker(data.path()).unwrap().instance_id,
+            init.marker.instance_id
+        );
+
+        // With room available, backing up to a separate destination directory succeeds and enforces create_new.
+        backup_with_margins(data.path(), &output, crate::recovery::DEFAULT_MARGINS).unwrap();
+        assert!(output.is_file());
+        let saved = std::fs::read(&output).unwrap();
+        let second = backup_with_margins(data.path(), &output, crate::recovery::DEFAULT_MARGINS).unwrap_err();
+        assert!(second.message.contains("cannot create"), "{}", second.message);
+        assert_eq!(
+            std::fs::read(&output).unwrap(),
+            saved,
+            "existing output file must stay untouched"
+        );
+    }
+
+    #[test]
+    fn offline_backup_output_write_failure_cleans_up_partial_file() {
+        let dest = tempfile::tempdir().unwrap();
+        let output = dest.path().join("partial.tar.zst");
+        let err = write_backup_output(&output, |w| {
+            w.write_all(b"partial-archive-bytes")?;
+            w.flush()?;
+            anyhow::bail!("simulated output storage full")
+        })
+        .unwrap_err();
+        assert_eq!(err.code, 1);
+        assert!(err.message.contains("cannot write"), "{}", err.message);
+        assert!(
+            err.message.contains("simulated output storage full"),
+            "{}",
+            err.message
+        );
+        assert!(
+            !output.exists(),
+            "partial output file must be removed after a write failure"
+        );
     }
 }

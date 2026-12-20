@@ -53,6 +53,7 @@ pub const ITEMS: &[&str] = &[
 /// instances have, with the same id and key.
 pub const EDGE_TABLES: &[&str] = &[
     "edge_status",
+    "edge_external_health",
     "edge_keys",
     "edge_boots",
     "edge_requests",

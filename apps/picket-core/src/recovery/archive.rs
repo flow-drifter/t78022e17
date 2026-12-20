@@ -683,12 +683,12 @@ pub enum Refusal {
 }
 
 fn invalid(m: impl Into<String>) -> Refusal {
-    Refusal::Invalid(m.into())
+    Refusal::Invalid(super::bound_diagnostic(&m.into()))
 }
 
 /// Unvalidated identifiers can contain arbitrary text. Keep at most 128 escaped bytes
 /// plus the ellipsis, without splitting a character or escape in stderr or recovery history.
-pub(super) fn diagnostic_id(id: &str) -> String {
+pub(crate) fn diagnostic_id(id: &str) -> String {
     let mut text = String::new();
     for ch in id.chars() {
         let start = text.len();
@@ -700,6 +700,27 @@ pub(super) fn diagnostic_id(id: &str) -> String {
         }
     }
     text
+}
+
+/// True when `s` matches the 32 lowercase hex digits `instance::init` writes for `instance_id`.
+pub(super) fn valid_instance_id(s: &str) -> bool {
+    lower_hex(s, 32)
+}
+
+/// True when `s` matches Core's canonical microsecond UTC RFC 3339 timestamp (`util::ts`).
+pub(super) fn valid_timestamp(s: &str) -> bool {
+    s.len() == 27 && crate::util::parse_ts(s).is_some_and(|t| crate::util::ts(&t) == s)
+}
+
+/// True when `s` matches Core's `X.Y.Z` numeric release version format.
+pub(super) fn valid_core_version(s: &str) -> bool {
+    s.len() <= 64 && picket_api::update::compare_versions(s, "0.0.0").is_some()
+}
+
+/// True when `s` matches Core's canonical `SHA256:<unpadded base64>` identity fingerprint.
+pub(super) fn valid_identity_fingerprint(s: &str) -> bool {
+    picket_api::ids::parse_fingerprint(s)
+        .is_some_and(|hash| picket_api::ids::fingerprint_from_hash(&hash) == s)
 }
 
 impl From<io::Error> for Refusal {
@@ -1179,8 +1200,12 @@ fn gz_refusal(name: &str, e: &io::Error, cap: u64) -> Refusal {
 }
 
 fn check_manifest(body: &[u8], limits: &Limits) -> Result<Manifest, Refusal> {
-    let m: Manifest = serde_json::from_slice(body)
-        .map_err(|e| invalid(format!("the backup's manifest is unreadable: {e}")))?;
+    let m: Manifest = serde_json::from_slice(body).map_err(|e| {
+        invalid(format!(
+            "the backup's manifest is unreadable: {}",
+            super::json_error(&e)
+        ))
+    })?;
     if m.format != FORMAT {
         return Err(invalid(
             "not a picket-core backup (its manifest names another format)",
@@ -1204,6 +1229,25 @@ fn check_manifest(body: &[u8], limits: &Limits) -> Result<Manifest, Refusal> {
             picket_api::release_version(),
             crate::db::schema::CORE.version
         )));
+    }
+    if !valid_core_version(&m.core_version) {
+        return Err(invalid("the backup's manifest has an invalid core_version"));
+    }
+    if !valid_instance_id(&m.instance_id) {
+        return Err(invalid("the backup's manifest has an invalid instance_id"));
+    }
+    if !valid_timestamp(&m.created_at) {
+        return Err(invalid(
+            "the backup's manifest has an invalid created_at timestamp",
+        ));
+    }
+    if !valid_identity_fingerprint(&m.fingerprint) {
+        return Err(invalid(
+            "the backup's manifest has an invalid identity fingerprint",
+        ));
+    }
+    if !picket_api::ids::is_cert_fingerprint(&m.lanca_fingerprint) {
+        return Err(invalid("the backup's manifest has an invalid LAN CA fingerprint"));
     }
     if m.bytes > limits.unpacked || m.entries >= limits.entries {
         return Err(invalid(format!(
@@ -1242,7 +1286,12 @@ mod tests {
         Manifest {
             format: FORMAT.into(),
             format_version: FORMAT_VERSION,
+            created_at: "2026-01-01T00:00:00.000000Z".into(),
+            core_version: picket_api::release_version().into(),
             core_schema: crate::db::schema::CORE.version,
+            instance_id: "0123456789abcdef0123456789abcdef".into(),
+            fingerprint: picket_api::ids::fingerprint_from_hash(&[0xab; 32]),
+            lanca_fingerprint: format!("SHA256:{}", "cd".repeat(32)),
             entries: sources.len() as u64,
             bytes: sources.iter().map(|s| s.size).sum(),
             files: REQUIRED
@@ -1726,5 +1775,97 @@ mod tests {
             "{r:?}"
         );
         assert!(!dest.join("data/core.db").exists());
+    }
+
+    #[test]
+    fn manifest_metadata_formats_and_json_errors_are_validated_and_bounded() {
+        let src = tempfile::tempdir().unwrap();
+        let l = Limits::default();
+        let reg = TYPE_REGULAR;
+        let base = manifest(&[]);
+
+        // Malformed manifest JSON with a long raw value must not echo that value or span lines.
+        let secret_like = format!("SYNTHETIC-RAW-VALUE\n{}", "é".repeat(512));
+        let bad_json = serde_json::json!({
+            "format": FORMAT,
+            "format_version": secret_like,
+        })
+        .to_string();
+        let msg = refusal(src.path(), &[(MANIFEST, bad_json.as_bytes(), reg)], &l);
+        assert!(msg.contains("manifest is unreadable"), "{msg}");
+        assert!(!msg.contains("SYNTHETIC-RAW-VALUE"), "{msg}");
+        assert_eq!(msg.lines().count(), 1, "{msg}");
+        assert!(msg.len() <= super::super::MAX_DIAGNOSTIC_BYTES + 3, "{msg}");
+
+        // Invalid metadata fields in manifest.json are refused before unpacking any files.
+        type Case = (&'static str, fn(&mut Manifest), &'static str);
+        let bad_cases: [Case; 10] = [
+            (
+                "short instance_id",
+                |m| m.instance_id = "i-short".into(),
+                "invalid instance_id",
+            ),
+            (
+                "uppercase instance_id",
+                |m| m.instance_id = "0123456789ABCDEF0123456789abcdef".into(),
+                "invalid instance_id",
+            ),
+            (
+                "control-char instance_id",
+                |m| m.instance_id = format!("0123456789abcdef\n{}", "a".repeat(64)),
+                "invalid instance_id",
+            ),
+            (
+                "non-micros created_at",
+                |m| m.created_at = "2026-01-01T00:00:00Z".into(),
+                "invalid created_at",
+            ),
+            (
+                "offset created_at",
+                |m| m.created_at = "2026-01-01T00:00:00.000000+00:00".into(),
+                "invalid created_at",
+            ),
+            (
+                "long fractional created_at",
+                |m| m.created_at = format!("2026-01-01T00:00:00.{}Z", "0".repeat(200)),
+                "invalid created_at",
+            ),
+            (
+                "invalid core_version",
+                |m| m.core_version = "0.1.0\nbad".into(),
+                "invalid core_version",
+            ),
+            (
+                "invalid fingerprint",
+                |m| m.fingerprint = "SHA256:not-valid".into(),
+                "invalid identity fingerprint",
+            ),
+            (
+                "padded fingerprint",
+                |m| m.fingerprint = format!("{}=", m.fingerprint),
+                "invalid identity fingerprint",
+            ),
+            (
+                "invalid lanca_fingerprint",
+                |m| m.lanca_fingerprint = "SHA256:ZZZZ".into(),
+                "invalid LAN CA fingerprint",
+            ),
+        ];
+        for (label, mutate, want) in bad_cases {
+            let mut m = base.clone();
+            m.entries = 1;
+            m.bytes = 2;
+            mutate(&mut m);
+            let mj = serde_json::to_vec(&m).unwrap();
+            let p = archive_of(src.path(), &[(MANIFEST, &mj, reg), ("data/core.db", b"db", reg)]);
+            let dest = src.path().join(format!("m-{}", crate::util::random_hex(4)));
+            let err = match unpack(&p, &dest, &l, &mut no_room(), &mut |_| Ok(())) {
+                Err(Refusal::Invalid(msg)) => msg,
+                other => panic!("{label}: expected Invalid, got {other:?}"),
+            };
+            assert!(err.contains(want), "{label}: {err}");
+            assert_eq!(err.lines().count(), 1, "{label}: {err}");
+            assert!(!dest.join("data/core.db").exists(), "{label}: nothing unpacked");
+        }
     }
 }

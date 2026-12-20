@@ -222,7 +222,11 @@ export function Backup({ data }: Readonly<{ data: Data }>) {
           <ArchiveArrowUp />
           Instance backup
         </h2>
-        <p>A core backup contains the instance identity, LAN CA, configuration and secrets. Store it securely.</p>
+        <p>
+          This offline demo exports an inert JSON summary sample only. A real Core <code>.tar.zst</code> backup is
+          unencrypted and carries <code>secrets.key</code>, Core's identity key, and the LAN CA private key; encrypt it
+          at rest (for example with <code>age</code>).
+        </p>
         <button
           className="action primary"
           onClick={() => {
@@ -273,8 +277,10 @@ export function Backup({ data }: Readonly<{ data: Data }>) {
           instance explicitly if you decide not to restore.
         </p>
         <p>
-          Check the service logs after startup. Recovery replaces the instance identity and LAN CA, keeps the current admin
-          password and starts with empty query logs and charts.
+          Check the service logs after startup; if the first start fails before confirming, Core exits 1 and the next
+          compatible start automatically rolls back to the previous instance. Recovery replaces the instance identity
+          and LAN CA, keeps the current admin password and matching gateway state, and starts with empty query logs and
+          charts.
         </p>
       </section>
     </div>
