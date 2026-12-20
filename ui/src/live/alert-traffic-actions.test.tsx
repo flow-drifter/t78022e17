@@ -204,9 +204,11 @@ describe("Scoped allow/block actions and missing evidence explanations (#1205)",
 
     // All three missing-evidence explanations are rendered distinctly.
     expect(await screen.findByText("Query logging did not retain evidence")).toBeInTheDocument();
+    expect(screen.getByText(/There are no query copies for these answers/)).toBeInTheDocument();
+    expect(screen.queryByText(/some matching answers may still have copies/i)).not.toBeInTheDocument();
     expect(screen.getByText("Answers without retained query records")).toBeInTheDocument();
     expect(screen.getByText("Original query interval expired")).toBeInTheDocument();
-    // Access to any actual retained copies stays available.
+    // The evidence tab remains available even when the alert has no copies.
     expect(screen.getByRole("link", { name: /Recorded evidence/i })).toBeInTheDocument();
 
     // Unrecorded traffic without a profile still offers Block domain using active manual feeds and warns about missing profile context.

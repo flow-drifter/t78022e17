@@ -1963,18 +1963,23 @@ function SecurityEvidenceRetentionNotes({
   unrecordedAnswers: number | undefined;
   keepsEvidence: boolean;
 }>) {
+  // Core groups answers without a query record in a separate alert. A device
+  // alert can have copies even when the profile logged only problem queries.
+  const unrecorded = unrecordedAnswers != null && unrecordedAnswers > 0;
   return (
     <>
       {alertKind === "category_answered" && evidenceRetained === false && (
-        <Note title="Query logging did not retain evidence">
+        <Note title={unrecorded ? "Query logging did not retain evidence" : "Query evidence may be incomplete"}>
           <p>
-            Core reported that no query evidence is retained for this alert because the alerting profile's Query log
-            setting does not record real answers (separate from query log expiration).
-            {keepsEvidence ? " Any copies already preserved for this alert remain accessible in Recorded evidence." : ""}
+            {unrecorded
+              ? "There are no query copies for these answers."
+              : "Some matching answers may still have copies."}
+            {!unrecorded && keepsEvidence && " Check Recorded evidence for available copies."}
+            {" "}To record all future queries, set Query log to All queries on the relevant profile.
           </p>
         </Note>
       )}
-      {unrecordedAnswers != null && unrecordedAnswers > 0 && (
+      {unrecorded && (
         <Note title="Answers without retained query records">
           <p>
             {fmt(unrecordedAnswers)} matching {unrecordedAnswers === 1 ? "answer had" : "answers had"} no retained
@@ -2062,7 +2067,7 @@ function buildAttributionRows(entry: ProviderAttributionEntry): FactRow[] {
     rows.push({ label: "Unrecorded answers", value: fmt(entry.unrecordedAnswers) });
   }
   if (entry.evidenceRetained !== undefined) {
-    rows.push({ label: "Evidence retained", value: entry.evidenceRetained ? "Yes" : "No" });
+    rows.push({ label: "Full query logging", value: entry.evidenceRetained ? "Yes" : "Unconfirmed" });
   }
   return rows;
 }

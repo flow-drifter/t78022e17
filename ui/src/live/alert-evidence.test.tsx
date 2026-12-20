@@ -83,6 +83,60 @@ afterEach(() => {
 });
 
 describe("live alert evidence current feed checks and retained context (#1069)", () => {
+  it.each([0, 1])("shows incomplete logging separately from the retained copy count (%i)", async (total) => {
+    const alert = {
+      id: 201,
+      edge: "e-home",
+      kind: "category_answered",
+      title: "Answer flagged by a lookup provider",
+      type: "security",
+      area: "traffic",
+      severity: "warning",
+      state: "open",
+      first_seen: "2026-12-18T13:41:54Z",
+      last_seen: "2026-12-18T13:41:54Z",
+      count: 1,
+      details: {
+        by: "provider",
+        edge: "e-home",
+        device: "02:11:22:33:44:55",
+        record: "partial",
+        provider: "watch",
+        name: "late.example",
+        profile: "kids",
+        evidence_retained: false,
+        unrecorded_answers: 0,
+      },
+    };
+    const copy = makeEvidenceCopy({ id: "partial", qname: "late.example", decision: "rewrite", reason: null });
+    mockApi([
+      { method: "GET", path: "/alerts", body: { items: [alert], next_cursor: null } },
+      { method: "GET", path: "/alerts/201", body: { alert, history: [], history_dropped: 0 } },
+      { method: "GET", path: "/alerts/201/evidence/partial", body: { item: copy, answers: [] } },
+      { method: "GET", path: "/lookup-providers", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/alerts/201/evidence",
+        body: { items: total ? [copy] : [], total, next_cursor: null, answers: [], incomplete: false, examples: [], counts: {} },
+      },
+    ]);
+
+    renderLive("/alerts/201");
+    expect(await screen.findByText("Query evidence may be incomplete")).toBeInTheDocument();
+    expect(screen.getByText(/some matching answers may still have copies/i)).toBeInTheDocument();
+    expect(factValue(document.body, "Full query logging")).toBe("Unconfirmed");
+    expect(screen.queryByText("Evidence retained")).not.toBeInTheDocument();
+    expect(screen.queryByText("Answers without retained query records")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("link", { name: "Recorded evidence" }));
+    if (total === 0) {
+      expect(await screen.findByText("No evidence copies are retained for this alert.")).toBeInTheDocument();
+      return;
+    }
+    expect(await screen.findByText("Retained copies (loaded 1 of 1)")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /late.*example/i })).toHaveAttribute("href", expect.stringContaining("partial"));
+    expect(screen.queryByText("No evidence copies are retained for this alert.")).not.toBeInTheDocument();
+  });
+
   it("checks current feeds after log expiry, shows retained assignment/rule/feed context, keeps current result separate, and leaves export read-only and identical", async () => {
     const exportedBlobs: string[] = [];
     vi.spyOn(URL, "createObjectURL").mockImplementation((obj: Blob | MediaSource) => {
