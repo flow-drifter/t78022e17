@@ -2753,6 +2753,8 @@ test("downloads a live backup archive, recovers offline with preserved admin pas
     data: "restored.example\n",
   });
   assert.equal(seedFeedRes.status(), 200);
+  const seedFeed = await seedFeedRes.json();
+  assert.ok(typeof seedFeed?.version === "string" && seedFeed.version.length > 0, "expected manual feed version");
 
   await openTab.goto(adminUrl + "/admin");
   await openTab.getByRole("heading", { name: "Administration" }).waitFor();
@@ -2784,10 +2786,13 @@ test("downloads a live backup archive, recovers offline with preserved admin pas
     name: "Post-backup synthetic feed",
     format: "plain",
   });
-  const overwriteFeedRes = await openTab.request.put(adminUrl + "/api/ui/v1/feeds/backup-feed/file", {
-    headers: { "X-Picket-UI": "1", "Content-Type": "text/plain" },
-    data: "post-backup-overwrite.example\n",
-  });
+  const overwriteFeedRes = await openTab.request.put(
+    `${adminUrl}/api/ui/v1/feeds/backup-feed/file?base_version=${encodeURIComponent(seedFeed.version)}`,
+    {
+      headers: { "X-Picket-UI": "1", "Content-Type": "text/plain" },
+      data: "post-backup-overwrite.example\n",
+    },
+  );
   assert.equal(overwriteFeedRes.status(), 200);
   await changePasswordInAdmin(openTab, adminUrl, pwBefore, pwCurrent);
 
