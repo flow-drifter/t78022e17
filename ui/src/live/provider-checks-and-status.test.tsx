@@ -307,6 +307,11 @@ describe("provider background checks, unread/incomplete status, SQS details, and
     const retryButtons = screen.getAllByRole("button", { name: "Retry" });
     for (const btn of retryButtons) fireEvent.click(btn);
 
+    await waitFor(() => {
+      const row = within(table).getByText("SQS Feed Source").closest("tr")!;
+      expect(within(row).getByText("Enabled")).toBeInTheDocument();
+      expect(within(table).queryByText("Status unavailable")).not.toBeInTheDocument();
+    });
     expect(await screen.findByText("Partial file listing")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
     const panel = inspectorPanel();

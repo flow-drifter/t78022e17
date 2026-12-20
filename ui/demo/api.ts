@@ -502,16 +502,6 @@ function withEffects(s: DemoState, path: string, before: { config: DemoState["co
   return { ...a, body: { ...(a.body as object), effects } };
 }
 
-/**
- * The UI events core has sent by `now` that the demo has not yet (demo/plugin.ts sends them on the
- * events socket): a `bundle_version` for each build that ended, so a page showing the bundle
- * reads it again.
- */
-export function uiEvents(s: DemoState, now = Date.now()): components["schemas"]["UiEventFrame"][] {
-  settle(s, now);
-  return s.builtSince.splice(0).map((b) => ({ type: "bundle_version", data: { bundle: b.def.id ?? "", head: b.head, published: true, stats: bundleStatus(s, b, now, false).stats } }));
-}
-
 function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams, body: unknown, now: number): Answer {
   settle(s, now);
   const path = rawPath.replace(/\/$/, "") || "/";

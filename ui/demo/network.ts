@@ -382,14 +382,6 @@ function lancaView(s: DemoState, n: Network, now: number, name: string | undefin
   };
 }
 
-/** The demo's root as core serves it outside the UI API (`/lanca/ca.pem`, `/lanca/ca.crt`), or null for another path. */
-export function rootFile(s: DemoState, path: string): { type: string; body: string | Buffer } | null {
-  const n = network(s);
-  if (path === "/lanca/ca.pem") return { type: "application/x-pem-file", body: n.root.pem };
-  if (path === "/lanca/ca.crt") return { type: "application/x-x509-ca-cert", body: Buffer.from(n.root.pem.replace(/-----[A-Z ]+-----|\s+/g, ""), "base64") };
-  return null;
-}
-
 /**
  * The demo's API with the Network area: `inner` answers everything this does not. A Network
  * change is a configuration change: `publish` has core name a new configuration for every edge.

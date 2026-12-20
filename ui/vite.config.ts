@@ -1,6 +1,6 @@
 /// <reference types="vitest/config" />
 import path from "node:path";
-import { defineConfig, type Plugin } from "vite";
+import { defineConfig, normalizePath, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import { consoleFixtures, consoleTestFixtures } from "./demo/console.ts";
 import { coreProxy, coreTarget } from "./dev/core-proxy.ts";
@@ -21,13 +21,17 @@ const liveIsolation: Plugin = {
   name: "live-isolation",
   enforce: "post",
   buildEnd() {
+    const root = normalizePath(import.meta.dirname);
     for (const id of this.getModuleIds()) {
+      const file = normalizePath(id);
       if (
+        file.startsWith(root + "/src/test/") ||
+        file.startsWith(root + "/dev/") ||
         /\/demo\/|\/console\/(model|catalog)\.ts$|\/console\/app\.tsx$|\/test\/fixtures\/|virtual:review-data/.test(
-          id,
+          file,
         )
       ) {
-        this.error("Demo-only module leaked into the live Core bundle: " + id);
+        this.error("Non-production module leaked into the live Core bundle: " + id);
       }
     }
   },

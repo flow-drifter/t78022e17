@@ -300,10 +300,10 @@ gain an identity from this history.
 
 ## Local device images
 
-The UI uses generic icons until Core has matching thumbnails. A missing
-image has no effect on policy. Browsers request images only from the
-authenticated Picket UI. The edge sends artwork hints with inventory and
-never fetches an image while processing a query.
+The current console uses generic icons even when Core has matching thumbnails
+(#1388). Importing images populates Core's authenticated thumbnail API.
+A missing image has no effect on policy. The edge sends artwork hints with
+inventory and never fetches an image while processing a query.
 
 `DATA/unifi-icons` is separate from Core's instance backups and is excluded
 from backup archives. After restoring a backup onto a fresh host, repopulate
@@ -351,10 +351,10 @@ Name your own files by what they replace: `model/<model>.png`,
 up to 256 KiB and 1024 pixels per side, strips metadata and creates PNG
 files up to 129 pixels per side.
 
-On the next complete read, a client shows the first of these that was
-imported: its uploaded icon, its UniFi product icon, the fingerprint an
-operator chose, the detected fingerprint. An adopted UniFi device shows its
-model's icon.
+On the next complete read, Core chooses the first available client image
+in this order. It tries the uploaded icon, the UniFi product icon, the
+fingerprint an operator chose and finally the detected fingerprint.
+For an adopted UniFi device, Core uses its model's icon.
 
 Core saves the content hash for historical queries and alerts. Keep earlier
 images in the private cache with the database for as long as those alerts

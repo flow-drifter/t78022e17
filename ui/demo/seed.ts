@@ -110,8 +110,6 @@ export interface DemoState {
   providerTotals: Map<string, TypeCounts>;
   /** How an admin ended a feed's held update: accepted or discarded, when, and its run id. */
   ended: Record<string, { how: "accepted" | "discarded"; at: number; run: number }>;
-  /** Bundles whose build ended since demo/api.ts `uiEvents` last reported them, oldest first. */
-  builtSince: DemoBundle[];
   devices: SeenDevice[];
   logs: LogRecord[];
   /** Unfiltered generated query traffic used for live Follow replay before query_log admission. */
@@ -427,7 +425,6 @@ export function settleBuild(s: DemoState, b: DemoBundle, now: number) {
     b.runs = n.runs;
     b.builtAt = n.builtAt;
     b.suricataPending = false;
-    s.builtSince.push(b);
   }
   if (now >= n.publishedAt) {
     for (const e of s.edges) b.named[e.def.id ?? ""] = n.head;
@@ -626,7 +623,7 @@ function listedQueries(
   return { logs, traffic };
 }
 
-export function seed(fixtures: Fixtures, now = Date.now(), consoleIcon?: string): DemoState {
+export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
   const items = <T>(path: string) => (fixtures[path] as { items: T[] }).items;
   const edgeT = items<EdgeView>("/edges")[0];
   const profileT = items<ProfileDef>("/profiles")[0];
@@ -720,7 +717,7 @@ export function seed(fixtures: Fixtures, now = Date.now(), consoleIcon?: string)
     if (queryAdmitted(profileLogLevel(prof), record, lookupsOf(record))) logs.push(record);
   }
   // The other clients and devices the controllers list.
-  const unifi = seedUniFi(devices, now, consoleIcon);
+  const unifi = seedUniFi(devices, now);
   for (const [n, d] of unifi.stations.entries()) {
     if (devices.some((x) => x.key === d.mac)) continue;
     const lastSeen = (d.last_seen ?? 0) * 1000;
@@ -782,7 +779,7 @@ export function seed(fixtures: Fixtures, now = Date.now(), consoleIcon?: string)
   // The offline edge missed the last change: core names it, the edge has not applied it.
   config["e-cabin"] = { id: hex("config:1"), namedAt: now - 2 * HOUR, activeAt: null };
 
-  const state: DemoState = { startedAt: now, fixtures, unifi, edges, profiles, bundles, feeds, ended: {}, manualRuns: new Map(), providerRuns: new Map(), providerTotals: new Map(), builtSince: [], devices, logs, traffic, alerts, config, configSeq: 1, extension: placeholderBuilds };
+  const state: DemoState = { startedAt: now, fixtures, unifi, edges, profiles, bundles, feeds, ended: {}, manualRuns: new Map(), providerRuns: new Map(), providerTotals: new Map(), devices, logs, traffic, alerts, config, configSeq: 1, extension: placeholderBuilds };
   attachLogWatcher(state);
   const { rules } = initInvestigate(state, now);
   // The first manual runs must predate both the kids’ bundle and the trial build.

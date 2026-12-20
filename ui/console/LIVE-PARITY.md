@@ -1,159 +1,207 @@
 # Live console parity audit
 
-**Open · #1006 / #932 · 19 December 2026.** Compared the last pre-replacement tree
-(`471eb437`) with `6811b958`. Of the 26 main destinations opened against a fresh
-Core, 25 rendered a live page and Forward zones rendered a placeholder. A page
-opening says nothing about whether all its actions persist. The release restriction
-stays in place until the outstanding checks below are complete.
-
-## Progress since the audit
-
-The tables below record the findings at `6811b958`. Follow the linked issues
-for current status. By `b07f5ea0`, Forward zones had a live editor (#1057)
-and the layout tests rejected placeholders on all 26 routes. The embedded
-Core test saves a zone assignment, reloads the profile and verifies that
-**Check a name** identifies the expected upstream group (#1058). This checks
-the saved policy preview. Testing DNS traffic through an Edge remains part of #1006.
-
-Other changes include live feed imports and run details (#1065, #1070),
-UniFi write confirmation and activation status (#1062), and separate
-extension and DNS addresses (#1012, #1031).
+**Open under #1006 and #932. Release restrictions remain in force.** Compared
+`471eb4370319457de74721f588f1333dad999d33` (before #1009) and the earlier
+`6811b958` audit with `2beab71fa77c4295199d7bfbbbd0dde81af14449` on 20 December 2026.
+The 11 groups #1326–#1336 are closed. Their 155 items and the closed #932
+checklists are history, not proof of live deployment.
 
 ## Former screens
 
-This covers all 53 `page()` entries in the old `ui/src/routes`. The four redirects
-for singular trial, query log, upstream groups and forward zones follow the same
-dispositions as their destinations. These are feature mappings, not URL aliases.
-Live routes use paths, while the separate offline file uses hashes.
+The 53 literal `page()` calls in the baseline route modules comprise 47
+replacements, the shared device destination restored in #1261, and five
+consolidations or retirements (trial detail, Check, DNSSEC, safety and history).
+These are feature mappings. The live console uses paths and the offline file uses
+hashes. Older bookmarks are not guaranteed to work.
 
-| Previous routes | Live destination at the audit revision | Follow-up work |
+| Previous routes | Live destination and scope | Evidence in ui/src/live or scope decision |
 | --- | --- | --- |
-| `/`, `/system`, `/system/queues` | Overview and System status (`/health`). DNS activity, record changes, devices, alerts, resources and queue trends replace the detailed job dashboard. SQS configuration is separate. | Check long windows, absent samples and cutoffs with #1021. |
-| `/system/diagnostics` | Diagnostics by Core or Edge. Search, follow and export remain. | Edge retention boundaries in #1050. |
-| `/alerts`, `/alerts/$alertId` | Alerts, history, resolution and evidence. A snapshot includes retained copies independently of occurrence count. | Restore evidence checks #1069. Reconcile bulk resolve and replay scope #1060. |
-| `/queries`, `/queries/$recordId` | Queries, timeline download, captured answers and permanent rule actions. | Temporary exceptions #1059, Follow and filters #1060, lookup updates #1050, rule scope #1019. |
-| `/client-devices`, `/client-devices/$id`, `/devices/$id`, `/unifi-devices`, `/unifi-devices/$id` | Clients and UniFi. Device activity, controller writes, assignment and access are separate from gateway performance. | Search #1061, writes #1062, identities and failed reads #1063. |
-| `/new/edge`, `/new/edge/$edgeId` | UniFi registration and pending keys. Initial installation stays in deployment tools. Live Edge settings include automatic updates; manual upgrades and explicit downgrades stay on the gateway CLI and Core API. | Enrolment, key expiry, replacement, cleanup and update guidance reconciled with #1328. |
-| `/networks`, `/networks/$edgeId/$object` | Networks, default and named assignments, firewall and IPv6 policy. Preview covers one gateway. | Activation and stale state #1062. Verify fresh-inventory deletion and firewall recovery with an Edge. |
-| `/profiles`, `/new/profile`, `/profiles/$profileId` | Profiles, membership, bundles and basic access controls. | Policy and duplication #1058, permits #1059, membership links #1063, ID collision #1064, named endpoints #1068. |
-| `/profiles/$profileId/trials/$bundleId` | Profile trial cards and matching queries replace the dedicated page. | Exercise start, keep, promote, stop, restricted logging and cleanup against Edge traffic. |
-| `/check` | Bundle checks exist. Saved-profile checks are missing. Draft simulation, arbitrary responses and live lookups were retired. | #1058 and #1019. |
-| `/browser-extension` | Browser integration (`/browser`), profiles, downloads and lists. IDS integration (`/ids`) adds archive coverage. | Extension input #1012 and update destination #1031. Packaging verified below. |
-| `/feed-providers`, `/new/feed-provider`, `/feed-providers/$providerId` | Providers, presets, check history, discovery, format selection and file application. Changes to patterns are prospective. | Connection edits #1066 and simulator file ownership #1017. |
-| `/feeds`, `/new/feed`, `/feeds/$feedId` | Feeds, records, file editing, import, export, runs and held updates. | File selection and first edit #1065, update gates and rejection detail #1070. Demo counts, imports and schema #1016, #1018, #1033. |
-| `/bundles`, `/new/bundle`, `/bundles/$bundleId` | Bundles, source types, rebuilds, match checks and findings. Per-gateway delivery and revision comparison retired. | Check effective rule precedence #1019 and rebuild totals #1016. |
-| `/dnssec`, `/safety-checks`, `/history` | Standalone reports and configuration history retired. Use Alerts, Queries, bundle findings and Settings. | Verify alert links and incomplete checks against real findings. |
-| `/lookup-providers`, `/new/lookup-provider`, `/lookup-providers/$providerId` | Lookups, draft resolution, provider tests and cache flush. | Restore per-profile ordering #1058. Verify refusal, recovery and lookup trace #1050. |
-| `/upstreams`, `/upstreams/$upstreamId`, `/new/upstream`, `/upstream-groups/$groupId`, `/new/upstream-group` | Upstreams and Groups, presets, routes and health. | DNS group eligibility and draft handling #1067, identity #1020. |
-| `/forward-zones/$zoneId`, `/new/forward-zone` | Settings and Upstreams read existing zones for references. No live editor. | #1057. |
-| `/settings`, `/lan-ca` | Settings, Administration, LAN CA and Backup. Account theme lives in the header. | Exact field navigation #1061, DNS #1067, CA and recovery #1011. |
-| `/proxies`, `/sqs-queues`, `/secrets`, `/trust-stores`, `/trust-stores/$storeId`, `/new/trust-store` | Proxies, Queues, Secrets and Stores. Editors and nested creation share saved resources. | Check cancellation, dependency rejection and parent draft preservation against Core for every picker. |
+| `/`, `/system`, `/system/queues` | Overview and System status (/health) show traffic, attention including work without alerts, jobs and queues. The detailed retries dashboard is retired. | #1330, telemetry.test.tsx |
+| `/system/diagnostics` | Diagnostics with Core and Edge scopes, follow, search and export. | #1330, diagnostics-parity.test.tsx |
+| `/alerts`, `/alerts/$alertId` | Alerts with individual actions, replay, retained copies, current list checks and snapshot export. | #1332, alert-evidence.test.tsx |
+| `/queries`, `/queries/$recordId` | Queries with filters, Follow, lookup traces, timeline export and temporary and permanent rules. | #1331, queries-investigation.test.tsx |
+| `/client-devices`, `/client-devices/$id`, `/devices/$id`, `/unifi-devices`, `/unifi-devices/$id` | Client Devices and UniFi Devices. The shared device link resolves known devices across inventories and respects gateway scope. Cached thumbnails are missing (#1388). | #1329, clients-inventory-activity-nav.test.tsx |
+| `/new/edge`, `/new/edge/$edgeId` | UniFi registration, pending keys and setup details. Deployment tools handle initial installation. | #1328, edges-settings-controller.test.tsx |
+| `/networks`, `/networks/$edgeId/$object` | Networks with per-gateway previews, assignments and firewall controls. Multi-gateway editing is retired. | #1329, networks-edits-previews.test.tsx |
+| `/profiles`, `/new/profile`, `/profiles/$profileId` | Profiles with DNS controls, routing, membership, named endpoints, duplication and trials. | #1334, profile-routing-and-warnings.test.tsx |
+| `/profiles/$profileId/trials/$bundleId` | Consolidated into profile trial cards and matching Queries. | #1334, profile-trials-and-overview.test.tsx |
+| `/check` | Consolidated into saved-profile and bundle name checks. The general simulator, draft comparisons and live lookups are retired. | #1058, profile-safety-and-check.test.tsx |
+| `/browser-extension` | Browser integration (/browser) has downloads and subscriptions. IDS integration (/ids) reports archive coverage. | #1336, publication-and-filters-parity.test.tsx |
+| `/feed-providers`, `/new/feed-provider`, `/feed-providers/$providerId` | Feed providers with presets, triggers, connection edits, check history, discovery, probing and file selection. | #1335, provider-discoveries-and-drafts.test.tsx |
+| `/feeds`, `/new/feed`, `/feeds/$feedId` | Feeds with manual files, import and export, update gates, held runs and rejection details. | #1336, feeds-import-and-editor.test.tsx |
+| `/bundles`, `/new/bundle`, `/bundles/$bundleId` | Bundles with checks, builds, findings, guardrail detail and version paging. Per-gateway delivery lists and revision comparisons are retired. | #1336, bundles-parity.test.tsx |
+| `/dnssec`, `/safety-checks`, `/history` | Three standalone destinations retired. Use Alerts, Queries, bundle findings and Settings. Configuration change history has no replacement page. | DEMO-GAPS §1, alert-findings.test.tsx |
+| `/lookup-providers`, `/new/lookup-provider`, `/lookup-providers/$providerId` | Lookup providers, draft resolution, tests, cache flush and effective profile scopes. | #1333, network-lookups.test.tsx |
+| `/upstreams`, `/upstreams/$upstreamId`, `/new/upstream`, `/upstream-groups/$groupId`, `/new/upstream-group` | Upstreams and Groups with presets, draft resolution, health and route checks. | #1333, dns-groups.test.tsx |
+| `/forward-zones/$zoneId`, `/new/forward-zone` | Forward zones (/zones) with creation, editing, deletion and profile assignment. | #1057, zones.test.tsx |
+| `/settings`, `/lan-ca` | Settings, Administration, LAN CA and Backup and recovery. Theme is in the header. | #1326, #1327, administration.test.tsx |
+| `/proxies`, `/sqs-queues`, `/secrets`, `/trust-stores`, `/trust-stores/$storeId`, `/new/trust-store` | Proxies, SQS queues, Secrets and Trust stores with shared resource creation. | #1326, #1327, #1335, nested-create.test.tsx |
 
-The product decisions in [DEMO-GAPS](DEMO-GAPS.md) and [DEMO-REVIEW](DEMO-REVIEW.md)
-describe the intended scope. Their localhost links require the [historical tree and separate install](DEMO-REVIEW.md#how-to-read-this-review) (#1023).
-The [test inventory](TEST-INVENTORY.md) maps 133 baseline files. A mapped or
-partially retired test is not evidence of a completed live interaction.
+The four baseline `moved()` redirects were `/profiles/$profileId/trial/$bundleId`
+to plural trials, `/query-log` to Queries, and both `/upstream-groups` and
+`/forward-zones` to Upstreams. Today the last two features have their own
+`/groups` and `/zones` destinations. `console/routing.test.ts` verifies the
+unknown-tab fallback, prototype keys and the distinction between a real ID
+`new` and `/new/<page>` for unifi, profiles, zones, secrets, stores, proxies
+and queues. Other create dialogs do not imply a creation URL.
 
-## Verification
+[DEMO-GAPS](DEMO-GAPS.md) and [DEMO-REVIEW](DEMO-REVIEW.md) record the
+earlier comparison and agreed cuts. Use their archived instructions for
+historical links. The [test inventory](TEST-INVENTORY.md) tracks replacement
+assertions separately from these feature mappings.
 
-- A clean install passed type checking, lint, the live build, offline build, offline
-  link checks, 912 unit/integration tests and 13 browser layout tests. Layout checks
-  use a stub for Core traffic. The live bundle emitted a size warning.
-- The embedded Chromium test used a fresh Core database. It covered first login,
-  password setup, theme and session persistence, error feedback, WebSocket
-  refresh, diagnostics, navigation, missing assets, unknown routes and logout.
-  The old feed assertion expected a placeholder. Its replacement opens the API-created
-  feed, saves a second rule from the browser and finds it again after reload.
-- Core's generated OpenAPI matched the tracked document and regenerating TypeScript
-  left no changes. The old routes, TanStack Router dependency,
-  CodeMirror, Recharts and Tailwind were removed. The live entry uses
-  `src/live`, and Vite rejects simulator imports. Browser checks cover CSP, external
-  assets, font licensing and the absence of demo markers. Both npm audits passed.
-  Still tracked dependency overrides are #675, #676, #215 and #527.
-- #1032 passed a clean build and a build with stale extension outputs. Their live
-  assets were byte-identical. With freshly packaged extensions, the running Core
-  listing matched the UI links, filenames, versions and SHA-256 values. The
-  ZIP and XPI bytes matched the packaged files and the sizes reported by Core.
-  The HTTP warning is covered by the stubbed browser integration test.
-- All six modules from #1034 were present in Cobertura. The coverage workflow now checks
-  every eligible console source before uploading the report. Other review work includes navigation #1013, overrides #1014,
-  accessibility #1015, deterministic checks #1022, IME #1024, contrast #1025 and
-  #1039, and remaining minor analysis findings #1036.
+## Findings and outstanding checks
 
-## Transferred findings and exit checks
+- **Incorrect guidance, medium priority.** #738 item 101 survives in narrower form
+  after #1205. Core can copy some answers even when `evidence_retained` is false
+  (decision 0042 and `lookups/answered.rs`). #1389 distinguishes partial logging,
+  answers with no record and a confirmed empty evidence list.
+- **Missing visual feature, low priority.** The old inventory and saved context
+  used authenticated thumbnail hashes. Live `clients.tsx` and `edges.tsx` pass
+  labels and models to `DeviceArt`. Core still serves images. No agreed removal
+  was found. Track display and fallback coverage in #1388.
+- **Build and coverage gaps, medium priority.** At the audited revision a
+  synthetic report with all 60 console files and none of the 81 eligible
+  `src/live` files passed. Imports of `src/test/events.ts` and
+  `dev/core-proxy.ts` also passed the production guard. No actual leak was
+  observed. This audit extends both guards and selects UI CI for changes to
+  the extension URL helper and Core CSP read by the layout suite.
+- **Scope.** The baseline had profile duplication, now covered by the embedded
+  Core test. Duplication of bundles, providers, upstreams and groups is a demo
+  feature. Feed names save through Settings (`feed-settings.tsx`). This does
+  not establish inline title editing or its Escape and IME behavior.
+- **Open separately.** Keep #1364 (dataset replacement), #1366 (temporary
+  allow scope), #1367 (infrastructure classification), #1381 (concurrent trial
+  cleanup), #1383 (profile link overflow) and #1385 (first build after ID reuse)
+  visible in their respective journeys. #1337–#1340 are independent improvements.
 
-- #738 simulator tests cover controller replacement, rejection of disconnection,
-  listener ports, offline redirect status, network preview, clearing policy, undo
-  and long write histories. Multi-gateway edits were intentionally retired. Live
-  write expiry and activation still need #1062. Disabled metrics port validation
-  is tested. Recheck the remaining address validation, restart notice derivation
-  and alert guidance against Core. The public download override was retired.
-- #935 has manual file writes and run history. Verify timestamps, totals and
-  rejected updates after each edit, including #1065, #1070 and #1033. For #959, the live
-  Finder explicitly prevents default Enter submission. Verify with a dirty parent.
-- Before closing #1006, exercise remaining nested edits, quick actions, rejection,
-  retry and reload in a real deployment. Include actual controller changes, Edge
-  activation, DNS traffic, external providers and recovery. Record the terminal
-  state of each action or an explicit retirement. Keep #932 open until then.
+### Transferred checks
 
-## API inventory at `6811b958`
+| #738 items | Evidence and disposition |
+| --- | --- |
+| 19, 110, 112, 117 | `unifi-writes.test.tsx` checks the gateway's own traffic, more than 200 newer writes, reversals, remounts and status refresh after save. Readback and activation are separate. |
+| 101, 132, 133 | See #1389 above. `queries-alerts-scope.test.tsx` checks retained, clipped and expired replay windows, gateway, device and name or domain on the relevant links. |
+| 102, 119 | Public downloads override retired. The console derives download addresses from the Core hostname and ports. |
+| 107, 114, 118, 131 | Disabled metrics port zero is covered by `demo/system.test.ts` and `console/core-edge-alignment.test.tsx`. `administration.test.tsx` checks listener validation and derives the 13 restart fields from OpenAPI. `lib/ip-and-duration.test.ts` covers address forms. |
+| 103, 115, 121, 123–127, 129 | `demo/unifi.test.ts` covers removal of disconnect, controller replacement, assignments, listener ports, network preview, undo and offline redirects. Multi-gateway preview was explicitly dropped in favor of one network on one gateway. |
 
-The baseline had 167 paths and 214 operations. The audited schema has 179 paths
-and 226 operations. All baseline method and path pairs remain. A plus marks a new
-operation. The table groups OpenAPI operation IDs by the owning work package.
+#935 manual file versions, timestamps, rejection details and refreshed totals
+are covered across the live feed suites and embedded save/reload journey.
+For #959, dirty-parent Enter and cancelled discard still need the shared
+interaction checks.
 
-The middle column identifies request sites in the live build, shared entity
-operations and separate transports such as WebSocket events, imports and downloads.
-A client method alone does not prove an editor is reachable. The last column lists
-operations without a confirmed direct live caller. Keep these under #1006 until
-their replacement, API-only role or missing interaction has been verified.
+### What the checks establish
 
-### Disposition of indirect or absent calls
+- Clean dependency install and TypeScript API regeneration left the tracked
+  declarations unchanged. Both npm lockfile audits reported zero advisories.
+  TanStack Router, CodeMirror, Recharts and Tailwind are absent from the UI
+  lockfile. Retained overrides have separate owners (#675, #676, #215, #527).
+  Core's schema equality test in `web/openapi.rs` is separate from generating
+  types from the checked-in document.
+- [UI checks on #1380](https://github.com/flow-drifter/t78022e17/actions/runs/50590790018)
+  used the same UI and Core trees as the audit revision. Lint, type checking,
+  builds, both unit shards, 24 layout checks and 14 offline verification
+  scripts passed. The layout suite reads Core's CSP, checks external JS, CSS,
+  fonts and Inter license presence, scans for demo markers and rejects demo
+  API or WebSocket traffic. The standalone build embeds the font license.
+  The retired demo middleware's socket and body parsing have no current demo
+  transport. Simulator tests check build settlement and supersession. Core
+  browser tests observe the real bundle event and fail when it is missing.
+- [Twelve embedded Core tests](https://github.com/flow-drifter/t78022e17/actions/runs/50590790018/job/156104174286)
+  used isolated databases and Chromium. They exercised sign-in, expiry,
+  password reset, throttling, settings, manual feed save and bundle refresh,
+  profiles and zones, backup and offline recovery, gateway lifecycle, queries,
+  alerts and exports, Client Devices, browser subscriptions and Suricata archive
+  publication. Synthetic gateway reports and controller state stop short of
+  verifying actual deployment.
+- **Ordinary warm rebuild failed.** An isolated Cargo harness with Core's
+  unchanged `build.rs` produced an empty asset table before and after adding
+  `ui/dist/index.html`. Touching the build script produced one entry matching
+  the file. The embedded CI job explicitly touches the script and checks the
+  served index. That workaround does not prove automatic rediscovery. Build
+  the UI first on a clean checkout.
+- [Package lifecycle on #1356](https://github.com/flow-drifter/t78022e17/actions/runs/50564184714)
+  exercised Debian installation and reboot and the Core container on both
+  architectures. `scripts/check-packages.sh` checks the installed Brave ZIP
+  and unsigned Firefox XPI against build outputs, the authenticated listing,
+  download bytes, sizes, hashes and boundaries. Package metadata installs the
+  archives. The test no longer places them manually. The earlier #1032 staged
+  test alone did not cover installation. Decision 0012 still applies.
 
-- The generated schema supplies API metadata. The UI does not need to fetch
-  `getOpenApi` at runtime. Bulk alert deletion, configuration history and the
-  general simulator were retired. The missing saved-profile check remains #1058.
-- The dashboard uses log totals, metrics, open alerts and queue lists. Per-gateway
-  rollout exceptions, held configuration, activation progress, unloaded parts and
-  rollback state are served directly by `getEdgeStatus` (`EdgeStatusView.rollout`
-  and `activation`, matching `apps/picket-core/src/edges/rollout.rs::derive`), so
-  `getRollout` (fleet summary) is API-only in line with omitting a separate
-  per-gateway delivery list (#1226). Manual gateway software installation and
-  explicit Core downgrades (`updateEdge`, `POST /api/ui/v1/edges/{id}/update` with
-  `downgrade: true`) are API/CLI-owned per Decisions 0030 and 0250 and
-  `DEMO-GAPS.md`, while Core keeps the operation intact and the console keeps
-  `auto_update`, `release_state`, request status and update outcomes (#1225).
-  Per-device detail comes primarily from inventory and Edge status. Verify
-  protection and stale data with #1062 and #1063.
-- Provider file listing, probing and batch application replace individual file
-  additions. Verify review-only discoveries, skipped files and update details
-  against #1066 and #1070. Per-feed summaries and aggregate metrics serve
-  different screens. Public suffix drill-downs still need an explicit
-  disposition.
-- Scheduling backtests (`backtestFeedProvider`), provider activity bucket
-  charts (`getFeedProviderActivity`), standalone learned-schedule views
-  (`getFeedSchedule`) and per-feed check lists (`listFeedChecks`) are
-  **API-only (UI retired)** alongside the legacy provider Activity and Advanced
-  tabs (`ui/console/TEST-INVENTORY.md` retires `backtest-fields.test.tsx` and
-  `backtest-runs.test.tsx`; OpenAPI query bounds stay covered by
-  `ui/src/api/limits.test.ts`). The redesigned console keeps provider-level
-  check history (`listFeedProviderChecks`) distinct on Provider Overview,
-  shows saved feed runs (`listFeedRuns`) and daily summaries (`getFeedSummaries`)
-  on Feeds, and surfaces trigger options, UTC run previews, saved check
-  outcomes and next check times without restoring the legacy Advanced planning
-  tab (#1278).
-- Profile routing, zone writes, temporary grants and profile name checks are
-  known gaps (#1057–#1059). For each remaining draft resolver, compare defaults
-  and rejected edits against Core before treating the resolver as API-only.
+### Still required before closure
 
-| Package and group | Request code identified | Check disposition |
+**Phase 2, shared interaction checks.** Recheck keyboard entry and return,
+skip navigation, native row links, history, filters, direct links, creation,
+coverage and Finder with cancelled discard. Include draft preservation across
+failed and successful saves, nested dialogs, tab changes, dismissal and history.
+Check IME and WebKit Enter 229 in both consoles. At this revision the live
+Finder matches profiles by name and ID, networks by name and ID, and zones
+by zone, ID or group ID. Verify custom DNS names, renamed groups, subnets,
+integration aliases, defanged input outside Alerts, applicable settings and
+exact focus. Complete populated 320 and 390 pixel checks in both themes,
+including keyboard, touch, contrast, charts and inline names. See #1006 for
+the full matrix.
+
+**Phase 4, integrated deployment.** Keep release restrictions until verified.
+Exercise real gateway enrolment, drift, controller readback, replacement,
+capabilities, roaming, network activation and firewall cleanup. Check DNS
+routing, independent check pause and recovery, cache flush acknowledgements,
+grant expiry after gateway changes, trial traffic with restricted logging and
+cleanup. Verify actual external providers, SQS, secret outages, listener
+restart and recovery, certificate renewal, offline diagnostics and interrupted
+restore. Install both browser packages in their target browsers, exercise
+temporary access against a gateway and ingest the published IDS archive on a
+sensor. Record failures, retry and reload outcomes for remaining nested
+editors and quick actions. A simulated save or a successful package job
+cannot establish these outcomes.
+
+## API inventory at `2beab71f`
+
+Compared OpenAPI method, path and operation ID. All 167 paths and 214 operations
+at `471eb437` remain. The `6811b958` audit had 179 paths and 226 operations.
+The current 182 paths and 229 operations add bundle cancellations, batched SQS
+status and batched lookup status since that audit. A plus marks each of the
+15 additions since the baseline.
+
+The middle column identifies 195 operations with live request paths. This
+includes the WebSocket, imports, downloads and dynamic CRUD. It measures
+request wiring, not every save outcome. The last column covers 34 operations
+with no direct live caller identified, including the thumbnail gap.
+
+- `src/api/entities.ts` and `src/api/queries/entities.ts` expand list, create,
+  update and delete across 11 kinds. Bundles, proxies, queues, stores and
+  zones use individual GETs for conflict checks. Profiles, feeds, both provider
+  kinds, upstreams and groups instead read resolved intent before writing
+  (decision 0220). A generic GET or an unused hook alone is insufficient.
+- The schema is a build input. Inventory, known devices, protection and
+  controller lists replace single reads. Per-gateway status includes rollout
+  and activation. Raw configuration previews and fleet rollout remain API
+  tools. Manual release installation and explicit downgrade use the CLI or
+  API (#1225, decisions 0030 and 0250).
+- Saved-profile checks use the saved policy and bundle explanations.
+  The general preview, draft profile simulator, configuration history,
+  bulk alert operations, individual DNSSEC result page, detailed queue retries
+  and busiest-client dashboard were retired. Query totals, scoped logs,
+  protection and metrics serve the remaining activity views. Overview and
+  navigation use attention data including pending work without alerts.
+- Provider discovery and review use per-provider reads, alerts and batch
+  file application. URL and single-file shortcuts have no separate live
+  calls. Feed and provider draft resolvers, cross-feed daily summaries and
+  raw policy-drop lists remain API tools. The UI shows per-feed summaries,
+  run details and dropped-rule examples. Public suffix drill-downs now use
+  both paged endpoints in `alert-public-suffixes.tsx`.
+- #1278 keeps scheduling backtests, provider activity buckets, standalone
+  learned schedules and per-feed check lists API-only. Provider check
+  history, triggers, UTC previews, next checks and feed runs remain visible.
+
+| Package and group | Live request path identified | Indirect, API-only, retired or tracked above |
 | --- | --- | --- |
 | #993 `account` | + `getAccount`, `changePassword`, + `putAccountPreferences` | — |
 | #993 `events` | `uiEvents` | — |
 | #993 `openapi.json` | — | `getOpenApi` |
 | #993 `session` | `signOut`, `getSession`, `signIn` | — |
 | #995 `references` | `getReferences` | — |
-| #996 `config` | — | `getConfigIssues` |
+| #996 `config` | `getConfigIssues` | — |
 | #996 `identity` | `getIdentity` | — |
 | #996 `instance` | `downloadBackup`, `getRecovery` | — |
 | #996 `lanca` | + `rotateLanca` | — |
@@ -161,53 +209,55 @@ their replacement, API-only role or missing interaction has been verified.
 | #996 `secrets` | `listSecrets`, `deleteSecret`, `putSecret` | — |
 | #996 `settings` | `getSettings`, `putSettings` | — |
 | #996 `sqs-queues` | `listSqsQueues`, `createSqsQueues`, `deleteSqsQueues`, `getSqsQueues`, `putSqsQueues`, `getSqsQueueStatus` | — |
+| #996 `sqs-queue-status` | + `listSqsQueueStatus` | — |
 | #996 `trust-stores` | `listTrustStores`, `createTrustStores`, `deleteTrustStores`, `getTrustStores`, `putTrustStores` | — |
-| #997 `edges` | `listEdges`, `addEdge`, `listPendingEdges`, `deletePendingEdge`, `approvePendingEdge`, `deleteEdge`, `putEdge`, `revokeAllow`, `flushEdge`, `getEdgeResolved`, `getEdgeStatus` | `getEdge`, `grantAllow`, `previewEdgeConfig`, `updateEdge` (API/CLI per Decisions 0030 & 0250) |
+| #997 `edges` | `listEdges`, `addEdge`, `listPendingEdges`, `deletePendingEdge`, `approvePendingEdge`, `deleteEdge`, `putEdge`, `revokeAllow`, `flushEdge`, `getEdgeResolved`, `getEdgeStatus`, `grantAllow` | `getEdge`, `previewEdgeConfig`, `updateEdge` |
 | #997 `edge-drafts` | `resolveEdgeDraft` | — |
 | #997 `unifi` | `listUnifiBindings`, `saveUnifiBindings`, `listUnifiClients`, `listUnifiControllers`, `putUnifiController`, `listUnifiDevices`, `listKnownDevices`, `listUnifiNetworkPolicies`, `putUnifiNetworkPolicy`, `dismissUnifiNatCleanup`, `listUnifiNetworks`, `previewUnifiBindings`, `getUnifiProfileUsage`, `getUnifiStatus`, `listUnifiWrites`, `createUnifiWrite` | `getUnifiController`, `getUnifiIcon` |
-| #998 `devices` | `listDevices` | `getDevice`, `getDeviceProtection` |
-| #998 `profiles` | `listProfiles`, `createProfiles`, `deleteProfiles`, `getProfiles`, `putProfiles`, `getProfileReach`, `getProfileResolved`, `startProfileTrial`, `stopProfileTrial`, `keepProfileTrial`, `promoteProfileTrial` | `getProfileLookupScopes` |
+| #998 `devices` | `listDevices`, `getDeviceProtection` | `getDevice` |
+| #998 `profiles` | `listProfiles`, `createProfiles`, `deleteProfiles`, `putProfiles`, `getProfileReach`, `getProfileResolved`, `startProfileTrial`, `stopProfileTrial`, `keepProfileTrial`, `promoteProfileTrial`, `getProfileLookupScopes` | `getProfiles` |
 | #998 `profile-drafts` | — | `resolveProfileDraft` |
 | #998 `allow-grants` | `listAllowGrants` | — |
 | #998 `temp-allows` | `listTempAllows` | — |
-| #999 `dnssec` | `getDnssecQueue`, `listDnssecResults`, `getDnssecResult` | — |
-| #999 `upstreams` | `listUpstreams`, `createUpstreams`, `deleteUpstreams`, `getUpstreams`, `putUpstreams`, + `getUpstreamHealth`, `getUpstreamResolved` | — |
+| #999 `dnssec` | `getDnssecQueue`, `listDnssecResults` | `getDnssecResult` |
+| #999 `upstreams` | `listUpstreams`, `createUpstreams`, `deleteUpstreams`, `putUpstreams`, + `getUpstreamHealth`, `getUpstreamResolved` | `getUpstreams` |
 | #999 `upstream-drafts` | `resolveUpstreamDraft` | — |
-| #999 `upstream-groups` | `listUpstreamGroups`, `createUpstreamGroups`, `deleteUpstreamGroups`, `getUpstreamGroups`, `putUpstreamGroups`, + `getUpstreamGroupHealth`, `getUpstreamGroupResolved` | — |
+| #999 `upstream-groups` | `listUpstreamGroups`, `createUpstreamGroups`, `deleteUpstreamGroups`, `putUpstreamGroups`, + `getUpstreamGroupHealth`, `getUpstreamGroupResolved` | `getUpstreamGroups` |
 | #999 `upstream-group-drafts` | `resolveUpstreamGroupDraft` | — |
 | #999 `upstream-group-presets` | `listUpstreamGroupPresets` | — |
 | #999 `upstream-presets` | `listUpstreamPresets` | — |
-| #999 `forward-zones` | `listForwardZones` | `createForwardZones`, `deleteForwardZones`, `getForwardZones`, `putForwardZones` |
+| #999 `forward-zones` | `listForwardZones`, `createForwardZones`, `deleteForwardZones`, `getForwardZones`, `putForwardZones` | — |
 | #1000 `lookup-modules` | `listLookupModules`, `resolveLookupProviderDraft` | — |
-| #1000 `lookup-providers` | `listLookupProviders`, `createLookupProviders`, `deleteLookupProviders`, `getLookupProviders`, `putLookupProviders`, `flushLookupProvider`, `getLookupProviderResolved`, `getLookupProviderStatus`, `testLookupProvider` | — |
-| #1001 `feeds` | `listFeeds`, `createFeeds`, `importNewFeed`, `deleteFeeds`, `getFeeds`, `putFeeds`, `listFeedEntries`, `exportFeed`, `getFeedFile`, `putFeedFile`, `appendFeedLines`, `importIntoFeed`, `getFeedResolved`, `listFeedRuns`, `acceptFeedRun`, `discardFeedRun`, `getFeedStatus`, + `getFeedSummaries` | `listFeedChecks`, `getFeedExportSize`, `listFeedPolicyDrops`, `getFeedRun`, `getFeedSchedule` |
-| #1001 `feed-providers` | `listFeedProviders`, `createFeedProviders`, `deleteFeedProviders`, `getFeedProviders`, `putFeedProviders`, `checkFeedProviderNow`, `listFeedProviderChecks`, + `applyFeedProviderFiles`, + `probeFeedProviderFiles`, `listFeedProviderListing`, `getFeedProviderResolved`, `getFeedProviderStatus`, `getFeedProviderDiscoveries`, `reviewFeedProviderDiscoveries`, `listFeedProviderSkipped` | `getFeedProviderActivity` (API-only), `backtestFeedProvider` (API-only), `addFeedProviderFile` |
+| #1000 `lookup-providers` | `listLookupProviders`, `createLookupProviders`, `deleteLookupProviders`, `putLookupProviders`, `flushLookupProvider`, `getLookupProviderResolved`, `getLookupProviderStatus`, `testLookupProvider` | `getLookupProviders` |
+| #1000 `lookup-provider-status` | + `listLookupProviderStatus` | — |
+| #1001 `feeds` | `listFeeds`, `createFeeds`, `importNewFeed`, `deleteFeeds`, `putFeeds`, `listFeedEntries`, `exportFeed`, `getFeedFile`, `putFeedFile`, `appendFeedLines`, `importIntoFeed`, `getFeedResolved`, `listFeedRuns`, `acceptFeedRun`, `discardFeedRun`, `getFeedStatus`, + `getFeedSummaries`, `getFeedExportSize`, `getFeedRun` | `getFeeds`, `listFeedChecks`, `listFeedPolicyDrops`, `getFeedSchedule` |
+| #1001 `feed-providers` | `listFeedProviders`, `createFeedProviders`, `deleteFeedProviders`, `putFeedProviders`, `checkFeedProviderNow`, `listFeedProviderChecks`, + `applyFeedProviderFiles`, + `probeFeedProviderFiles`, `listFeedProviderListing`, `getFeedProviderResolved`, `getFeedProviderStatus`, `getFeedProviderDiscoveries`, `reviewFeedProviderDiscoveries`, `listFeedProviderSkipped` | `getFeedProviders`, `getFeedProviderActivity`, `backtestFeedProvider`, `addFeedProviderFile` |
 | #1001 `feed-providers-add-url` | — | `addFeedByUrl` |
-| #1001 `feed-providers-review` | `listFeedReview` | — |
+| #1001 `feed-providers-review` | — | `listFeedReview` |
 | #1001 `feed-provider-status` | `listFeedProviderStatus` | — |
 | #1001 `feed-presets` | `listFeedPresets`, `installFeedPreset` | — |
-| #1001 `feed-formats` | — | `listFeedFormats` |
+| #1001 `feed-formats` | `listFeedFormats` | — |
 | #1001 `feed-drafts` | — | `resolveFeedDraft` |
 | #1001 `feed-status` | `listFeedStatus` | — |
 | #1001 `feed-summaries` | — | + `listFeedSummaries` |
 | #1001 `download-modules` | `listDownloadModules` | `resolveFeedProviderDraft` |
-| #1002 `bundles` | `listBundles`, `createBundles`, `deleteBundles`, `getBundles`, `putBundles`, `buildBundleNow`, `explainBundle`, `listBundleSafetyFindings`, `getBundleStatus`, + `listBundleSuricataCoverage`, `listBundleVersions` | `listBundlePublicSuffixes`, `listBundlePublicSuffixRules` |
+| #1002 `bundles` | `listBundles`, `createBundles`, `deleteBundles`, `getBundles`, `putBundles`, `buildBundleNow`, `explainBundle`, `listBundleSafetyFindings`, `getBundleStatus`, + `listBundleSuricataCoverage`, `listBundleVersions`, `listBundlePublicSuffixes`, `listBundlePublicSuffixRules`, + `listBundleCancellations` | — |
 | #1002 `bundle-status` | `listBundleStatus` | — |
 | #1002 `preview` | — | `previewQuery` |
 | #1002 `safety-findings` | `listSafetyFindingsByReference` | — |
 | #1002 `trial-results` | `getTrialResults` | — |
 | #1003 `browser-extension` | `listBrowserExtensionBuilds` | — |
 | #1003 `browser-lists` | `listBrowserLists` | — |
-| #1004 `alerts` | `listAlerts`, `getAlertCounts`, `resolveAlerts`, `deleteAlert`, `getAlert`, `getAlertEvidence`, + `exportAlertEvidence`, `getAlertEvidenceCopy`, `reopenAlert`, `resolveAlert` | `deleteAlerts` |
+| #1004 `alerts` | `listAlerts`, `getAlertCounts`, `deleteAlert`, `getAlert`, `getAlertEvidence`, + `exportAlertEvidence`, `getAlertEvidenceCopy`, `reopenAlert`, `resolveAlert` | `resolveAlerts`, `deleteAlerts` |
 | #1004 `alert-kinds` | `listAlertKinds` | — |
 | #1004 `diagnostics` | `getCoreDiagnostics`, `exportCoreDiagnostics`, `getEdgeDiagnostics`, `exportEdgeDiagnostics`, `listDiagnosticSources` | — |
 | #1004 `logs` | `searchLogs`, `getLogTotals`, `getLogRecord` | — |
 | #1004 `query-summary` | — | `getQuerySummary` |
-| #1005 `attention` | — | `getAttention` |
+| #1005 `attention` | `getAttention` | — |
 | #1005 `config-changes` | — | `listConfigChanges` |
 | #1005 `coverage` | `getCoverage` | — |
 | #1005 `jobs` | `getJobs` | — |
 | #1005 `metrics` | `getMetrics` | — |
 | #1005 `queues` | `listQueues` | `getQueue` |
-| #1005 `rollout` | — | `getRollout` (API-only; per-gateway rollout covered by `getEdgeStatus`) |
+| #1005 `rollout` | — | `getRollout` |
 | #1005 `top` | — | `getTop` |

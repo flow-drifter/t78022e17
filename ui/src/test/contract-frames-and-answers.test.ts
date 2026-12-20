@@ -44,6 +44,17 @@ describe("the contract models core's events and answers (unit)", () => {
     expect(takeViolations()).toEqual([expect.stringMatching(/answers this request 409 lanca_root_changed/)]);
   });
 
+  it("distinguishes lookup self-test reload from missing, invalid and busy providers", () => {
+    const refusals = (status: number, code: string) =>
+      refusalViolations("POST", "/lookup-providers/q9/test", status, { error: { code, message: "" } });
+    expect(refusals(404, "not_found")).toEqual([]);
+    expect(refusals(409, "conflict")).toEqual([]);
+    expect(refusals(422, "invalid")).toEqual([]);
+    expect(refusals(503, "busy")).toEqual([]);
+    expect(refusals(503, "unavailable")).toEqual([expect.stringMatching(/503 has code busy/)]);
+    expect(refusalViolations("POST", "/lookup-providers/q9/test", 503, "Service Unavailable")).toEqual([]);
+  });
+
   it("accepts core's middleware refusals on every change, before the handler's own", () => {
     const replaced = { error: { code: "dataset_replaced", message: "an instance recovery replaced the data this page read; reload it and make the change again" } };
     const starting = { error: { code: "starting", message: "core is finishing an instance recovery; try again in a moment" } };

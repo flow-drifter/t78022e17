@@ -222,6 +222,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 Build the UI before compiling Core so the binary embeds the current assets.
+If you already compiled Core without `ui/dist`, run `touch apps/picket-core/build.rs`
+after the UI build and before rebuilding Core, as the embedded UI job does.
+Cargo otherwise keeps the placeholder on that first rebuild.
 
 No `unsafe` code: `unsafe_code = "forbid"` applies workspace-wide.
 

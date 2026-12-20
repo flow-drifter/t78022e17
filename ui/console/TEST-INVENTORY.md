@@ -3,7 +3,45 @@
 Baseline comparison: `git diff --name-status 471eb437 a03af8c8 -- ui/src ui/scripts/layout.test.mjs`.
 Commit `ed73878d` matches `471eb437` identically across all 133 baseline files (0 diffs in `ui/src/**/*.test.*` and `ui/scripts/layout.test.mjs`) and adds the 14 standalone demo browser checks (`ui/console/verify*.mjs`).
 
-## Summary
+## Current disposition at `2beab71f` (#1006)
+
+Sections 1–4 preserve the historical #994 mapping, including its original issue
+numbers and deferrals. Use the table here for current status. A path comparison
+with `471eb437` found 168 test files in the original scope. Of these, 35 were
+unchanged by #1009. The 133 changed paths and their D/M statuses match section 3
+exactly. The inventory guard checks the 1,441 indexed definitions and replacement
+paths. It cannot establish behavioral equivalence.
+
+The 83 rows marked partial and 68 marked deferred overlap in 58 files. The
+following groups account for all 93 distinct files. Counts refer to section 3
+rows by former directory. Suite names below are relative to `ui/src/live`
+unless otherwise marked. A replacement suite covers the named behavior only.
+The [live audit](LIVE-PARITY.md) separates isolated Core tests, browser checks
+with stubs and remaining integration work.
+
+| Former areas | Files | Replacement evidence and limits |
+| --- | ---: | --- |
+| api, components, lib | 10 | `src/api/events-invalidation.test.tsx`, `src/api/limits.test.ts`, `nested-create.test.tsx`, `console/theme.test.ts` and `console/routing.test.ts` cover refresh, bounds, resource creation, contrast and routes. Legacy schema controls, manually chosen creation IDs and the previous shell are retired. Failed refetch and dismissal across all editors remain shared checks. |
+| alerts, safety-checks | 6 | `alert-findings.test.tsx` compares the 92-kind fixture with OpenAPI. `alerts-evidence-parity.test.tsx`, `alert-traffic-actions.test.tsx` and the embedded alert journey cover copies, links and writes. Use Alerts and bundle findings instead of the old safety report. Partial logging is covered separately by #1389. |
+| attention, overview, queues, status | 6 | `telemetry.test.tsx` covers work without alerts, watched conditions, queue history and job invalidation. `src/api/jobs-order.test.tsx` covers ordering and missed reports. The popover, detailed retry dashboard and chart wall were retired. |
+| bundles, check | 4 | `bundles-parity.test.tsx`, `check-and-build-status.test.tsx` and `profile-safety-and-check.test.tsx` cover conflict handling, build progress and checks. The embedded test observes a real bundle event. The general simulator was retired. |
+| devices, edges, unifi | 7 | `clients-inventory-activity-nav.test.tsx`, `unifi-writes.test.tsx`, `edges-settings-controller.test.tsx` and `queries-alerts-scope.test.tsx` cover identity, access, cleanup, activation and historical links. The thumbnail test has no live equivalent (#1388). Real controller drift and readback remain unverified. |
+| diagnostics, dnssec, queries | 8 | `diagnostics-parity.test.tsx`, `queries-investigation.test.tsx`, `query-inspector-parity.test.tsx` and `permanent-rule-precedence.test.tsx` cover paging, timing, lookup traces, DNSSEC and rule scope. Standalone DNSSEC results were retired. |
+| feed-providers, presets | 8 | `provider-checks-and-status.test.tsx` distinguishes unavailable status from health. This audit restores the recovered-row assertion after Retry. Also see `provider-discoveries-and-drafts.test.tsx`, `provider-files-and-exclusions.test.tsx` and `provider-source-and-presets.test.tsx`. Presets moved into editors. Advanced schedule planning remains API-only (#1278). |
+| feeds | 18 | `feeds-import-and-editor.test.tsx` covers file choice, stale reads on reopen, version conflict, reconnect, inline lines and comments. `feeds-policy-and-history.test.tsx` covers rejection and run selection. `src/api/events-coalesced.test.tsx` covers bursts. The embedded test saves and reloads a manual rule. External provider timing remains unverified. |
+| lan-ca, settings | 8 | `administration.test.tsx` derives restart paths from OpenAPI. `auth.test.tsx`, `settings-and-resources.test.tsx`, `backup-recovery.test.tsx` and `lanca-rotation.test.tsx` cover sessions, downloads, lost responses, conflicts and retry. The separate public downloads override was retired. Host restart and trust renewal remain integrated checks. |
+| lookup-providers, upstreams | 3 | The old self-test reload case concerned a provider reloading during Test now. `network-lookups.test.tsx` checks 409, Retry and success. This audit restores refusal-code checks in `src/test/contract-frames-and-answers.test.ts`. `dns-groups.test.tsx` checks protocol changes and preset detach. See #1364 for dataset replacement. |
+| profiles, temporary-allows | 5 | `profile-trials-and-overview.test.tsx`, `profile-links-and-access.test.tsx` and `temporary-allow.test.tsx` cover membership, trial actions, expiry and pending or refused grants. Use Queries for trial detail. Physical grant acknowledgement and trial capture remain integrated checks. |
+| proxies, secrets, sqs-queues, trust-stores | 5 | `nested-create.test.tsx`, `secrets-and-trust-stores.test.tsx`, `queues.test.tsx` and `trust-stores.test.tsx` cover dependency creation and validation. External secret, proxy and queue failures still need integrated verification. |
+| pages | 5 | `publication-and-filters-parity.test.tsx` and the package checks cover metadata and both downloads. Browser installation is outstanding. Feed rename moved to Settings. Inline interaction remains under #1006. See `telemetry.test.tsx` and `ui/scripts/live-core.test.mjs` for metrics and mixed workflows. |
+
+The layout rows in section 1 are separate from the section 3 partial counts.
+`ui/scripts/layout.test.mjs` now includes populated Client Devices at both
+phone widths and threshold lines in both themes. The earlier empty-state
+checks alone do not cover populated networks, secrets or DNSSEC. Keep the
+remaining cross-application interaction matrix in #1006 open.
+
+## Historical summary
 
 - **Removed test files (`D`):** 130
 - **Modified test files (`M`):** 3 (`ui/scripts/layout.test.mjs`, `ui/src/lib/misc.test.ts`, `ui/src/lib/provenance.test.ts`)

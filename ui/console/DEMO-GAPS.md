@@ -1,5 +1,8 @@
 # What is still missing from the new Picket demo?
 
+This is a historical demo comparison. For live replacements, agreed retirements,
+verification evidence and remaining checks, see [Live console parity](LIVE-PARITY.md).
+
 19 December 2026 · [Detailed page comparison](DEMO-REVIEW.md) · [Run the console](README.md)
 
 Links in the tables refer to the previous demo at revision `ed73878d`. This pass checked the old route registry, nested editors, dialogs, tests and demo data against the new console. It covers what a person can see and do. Live service integration is a separate question.
