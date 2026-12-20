@@ -58,13 +58,21 @@ export function declaredDomainsAs(declared: Pick<DeclaredSettings, "format" | "f
 }
 
 /**
- * Why core would refuse an export for this feed (feeds/transfer.rs `same_format`), from what the
- * export declares: the format its entries were read in, and that format's effective options. An
- * export without `domains_as` and one that says `exact` are the same to a plain feed. Null when
- * they read alike, or when the export does not say its format (core decides).
+ * Why core would refuse an export for this feed (feeds/transfer.rs `same_format` and
+ * `mixed_format_settings`), from what the export declares: mixed format settings, the format its
+ * entries were read in, that format's effective options, and MISP list type when known. An export
+ * without `domains_as` and one that says `exact` are the same to a plain feed. Null when they
+ * read alike, or when the export does not say its format (core decides).
  */
-export function importMismatch(declared: Pick<DeclaredSettings, "format" | "format_options"> | null | undefined, feed: Pick<FeedDef, "format" | "format_options">): string | null {
-  if (!declared?.format) return null;
+export function importMismatch(
+  declared: Pick<DeclaredSettings, "format" | "format_options" | "misp_type" | "mixed_format_settings"> | null | undefined,
+  feed?: Pick<FeedDef, "format" | "format_options">,
+  currentMispType?: string | null,
+): string | null {
+  if (declared?.mixed_format_settings) {
+    return "This export contains entries accepted under mixed format or domain-matching settings and cannot be imported as a single format.";
+  }
+  if (!feed || !declared?.format) return null;
   const ours = feed.format ?? "adblock";
   if (declared.format !== ours) return `The export's entries were read as ${declared.format} and this feed reads ${ours}: replacing and merging need the same format.`;
   const options = declared.format_options;
@@ -72,5 +80,8 @@ export function importMismatch(declared: Pick<DeclaredSettings, "format" | "form
   if (strict !== (feed.format_options?.strict_hostnames ?? false)) return "The export and feed use different strict hostname settings.";
   const [a, b] = [declaredDomainsAs(declared), effectiveOptions(feed).domains_as];
   if (a !== b) return `The export's names match ${a ?? ""} and this feed's ${b ?? ""} (format_options.domains_as): replacing and merging need the same.`;
+  if (ours === "misp-warninglist" && currentMispType && declared.misp_type && declared.misp_type !== currentMispType) {
+    return `This MISP warninglist has type ${declared.misp_type} and this feed holds ${currentMispType}: replacing and merging need the same MISP list type.`;
+  }
   return null;
 }

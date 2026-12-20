@@ -1,17 +1,20 @@
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { ArrowUpRight, Layers, Plus, RefreshCw, Search, Trash2, X } from "lucide-react";
-import { errorMessage } from "@/api/errors";
+import { ArrowUpRight, Layers, Plus, RefreshCw, Search, X } from "lucide-react";
+import { getEntity } from "@/api/entities";
+import { errorMessage, StaleEntity } from "@/api/errors";
 import { JOB_KIND, useConnection, useJobReports, type JobReport } from "@/api/events";
 import { client, unwrap } from "@/api/http";
 import { readOrder } from "@/api/order";
+import { useReferences } from "@/api/queries/core";
 import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
 import {
   useBuildBundleNow,
   useBundleDetail,
   useBundleStatuses,
-  useBundleVersions,
+  useFeedFormats,
+  useInfiniteBundleVersions,
   useSafetyFindingsByReference,
 } from "@/api/queries/lists";
 import type { BundlePurpose } from "@/api/schema";
@@ -23,15 +26,16 @@ import type {
   CompiledTotals,
   Explanation,
   FeedDef,
+  FormatInfo,
+  Issue,
   ProfileDef,
 } from "@/api/types";
 import { validateBundleCheckInput } from "@/features/check/preview";
-import { formatSeconds } from "@/lib/format";
+import { formatBytes, formatSeconds } from "@/lib/format";
 import { generateEntityId } from "@/lib/ids";
 import { BUNDLE_PURPOSE, BUILD_STATE, failedBuildEffect } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import {
-  Action,
   ActionHint,
   Choice,
   FactList,
@@ -50,12 +54,33 @@ import {
   type FactRow,
   type PanelItem,
 } from "../../console/primitives";
-import { bundlePurpose, fmt, type Go, type LinkProps, type SelectTab } from "../../console/routes";
+import { bundlePurpose, fmt, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
+import {
+  BUNDLE_TIER_LABEL,
+  BUNDLE_TIER_OPTIONS,
+  classifyBundleCheck,
+  computeBundleStorage,
+  findBundleConflictFields,
+  formatBundleVersionLabel,
+  formatDryRunSummary,
+  formatStorageLine,
+  formatVersionStats,
+  memberTier,
+  mergeBundleEdits,
+  clearCreatedBundleWarnings,
+  peekCreatedBundleWarnings,
+  purposeHasEdgeVersions,
+  sameBundleFeeds,
+  storeCreatedBundleWarnings,
+  type BundleTier,
+} from "./bundle-helpers";
 import { bundleAcceptsFormat, feedFormatLabel } from "./download-url";
 import { LiveSuricataCoverage } from "./ids";
-import { effectiveMemberRuleTypes } from "./permanent-rule";
+import { formatConflictMessage, isIntentChangedError } from "./intent-conflict";
+import { availableFeedRuleTypes, effectiveMemberRuleTypes } from "./permanent-rule";
 import { useLiveSession } from "./provider";
+import { EntityConflictBanner, LiveDeleteSection } from "./references";
 import { shouldSelectLiveRow } from "./resources";
 import { LiveBundleSafetySection } from "./safety";
 import { LiveBundleTrialCard } from "./trials";
@@ -71,8 +96,8 @@ const PURPOSE_OPTIONS: { value: BundlePurpose; label: string }[] = [
 
 type MemberRuleType = "dns" | "ip" | "browser";
 
-const MEMBER_RULE_TYPES: readonly MemberRuleType[] = ["dns", "ip", "browser"];
 const BUILD_POLL_MS = 3000;
+const MAX_SURICATA_BG_POLLS = 40;
 
 interface BundleBuildAsk {
   id: number;
@@ -125,13 +150,37 @@ function useBundleBuild(bundleId: string) {
   const [ask, setAsk] = useState<BundleBuildAsk | null>(null);
   const [error, setError] = useState("");
   const reqIdRef = useRef(0);
+  const suricataPollTrackerRef = useRef<{ bundleId: string; count: number; lastUpdatedAt: number } | null>(null);
 
   const report = useJobReports(ask?.id ?? null, (j) => j.kind === JOB_KIND.build && j.target === bundleId).at(-1);
-  const detailQuery = useBundleDetail(bundleId, (query) =>
-    ask !== null && ask.answered !== null && !ask.ended && !live && !bundleBuildOver(ask, query.state.data)
-      ? BUILD_POLL_MS
-      : false,
-  );
+  const detailQuery = useBundleDetail(bundleId, (query) => {
+    if (live) {
+      suricataPollTrackerRef.current = null;
+      return false;
+    }
+    if (ask !== null && ask.answered !== null && !ask.ended && !bundleBuildOver(ask, query.state.data)) {
+      return BUILD_POLL_MS;
+    }
+    const suricataStatus = query.state.data?.suricata_rules_state?.status;
+    if (suricataStatus === "building" || suricataStatus === "pending") {
+      const updatedAt = query.state.dataUpdatedAt;
+      if (suricataPollTrackerRef.current?.bundleId !== bundleId) {
+        suricataPollTrackerRef.current = { bundleId, count: 0, lastUpdatedAt: updatedAt };
+      } else if (updatedAt !== suricataPollTrackerRef.current.lastUpdatedAt) {
+        suricataPollTrackerRef.current = {
+          bundleId,
+          count: suricataPollTrackerRef.current.count + 1,
+          lastUpdatedAt: updatedAt,
+        };
+      }
+      if (suricataPollTrackerRef.current.count >= MAX_SURICATA_BG_POLLS) {
+        return false;
+      }
+      return BUILD_POLL_MS;
+    }
+    suricataPollTrackerRef.current = null;
+    return false;
+  });
   const detail = detailQuery.data;
   const progress = ask ? evaluateBundleBuild(ask, report, detail) : null;
 
@@ -150,6 +199,7 @@ function useBundleBuild(bundleId: string) {
 
   async function requestBuild() {
     const reqId = ++reqIdRef.current;
+    suricataPollTrackerRef.current = null;
     setError("");
     setAsk({ id: reqId, answered: null, attempt: null });
     try {
@@ -217,11 +267,42 @@ const RULE_TYPE_LABELS: Record<MemberRuleType, string> = {
   browser: "Browser",
 };
 
-function memberRuleTypesSummary(feed: FeedDef | undefined, member?: Pick<BundleFeed, "rule_types">): string {
+function memberRuleTypesSummary(
+  feed: FeedDef | undefined,
+  member?: Pick<BundleFeed, "rule_types" | "tier">,
+  purpose?: BundlePurpose,
+  formats?: readonly FormatInfo[],
+): string {
   if (!feed) return "—";
-  const active: string[] = effectiveMemberRuleTypes(feed, member).map((rt) => RULE_TYPE_LABELS[rt]);
-  if (feed.format === "suricata" && feed.modes?.suricata?.mode !== "drop") active.push("Suricata");
-  return `${feedFormatLabel(feed.format)} · ${active.join(", ") || "None"}`;
+  const parts: string[] = [feedFormatLabel(feed.format)];
+  if (purpose === "ids") {
+    parts.push(feed.modes?.suricata?.mode === "drop" ? "Suricata (dropped)" : "Suricata");
+  } else {
+    const active: string[] = effectiveMemberRuleTypes(feed, member, purpose, formats).map((rt) => RULE_TYPE_LABELS[rt]);
+    if (feed.format === "suricata" && feed.modes?.suricata?.mode !== "drop") active.push("Suricata");
+    parts.push(active.join(", ") || "No effective rules");
+  }
+  if ((purpose ?? "block") === "block" && member) {
+    parts.push(BUNDLE_TIER_LABEL[memberTier(member)]);
+  }
+  if (feed.enabled === false) {
+    parts.push("Disabled");
+  }
+  return parts.join(" · ");
+}
+
+function warningCountSuffix(count: number): string {
+  if (count <= 0) return "";
+  const noun = count === 1 ? "warning" : "warnings";
+  return ` (${fmt(count)} ${noun})`;
+}
+
+function emptyVersionsText(purpose: BundlePurpose | undefined, hasEdgeVersions: boolean): string {
+  if (hasEdgeVersions) return "No published builds recorded yet.";
+  if (purpose === "reference") {
+    return "Reference bundles are used for safety checks and do not publish edge versions.";
+  }
+  return "IDS bundles publish Suricata rules files rather than edge versions.";
 }
 
 function CreateBundlePanel({ go }: Readonly<{ go: Go }>) {
@@ -230,7 +311,6 @@ function CreateBundlePanel({ go }: Readonly<{ go: Go }>) {
   const [generatedId, setGeneratedId] = useState(generateEntityId);
   const [name, setName] = useState("");
   const [purpose, setPurpose] = useState<BundlePurpose>("block");
-  const [description, setDescription] = useState("");
   const [suricataRules, setSuricataRules] = useState(false);
 
   const supportsSuricata = purpose === "block" || purpose === "allow";
@@ -239,17 +319,18 @@ function CreateBundlePanel({ go }: Readonly<{ go: Go }>) {
     const trimmedName = name.trim();
     if (!trimmedName) throw new Error("Enter a bundle name.");
     try {
-      await saveBundle.mutateAsync({
+      const outcome = await saveBundle.mutateAsync({
         body: {
           id: generatedId,
           name: trimmedName,
           purpose,
-          ...(description.trim() ? { description: description.trim() } : {}),
           ...(supportsSuricata ? { suricata_rules: suricataRules } : {}),
           feeds: [],
         },
       });
-      notify(`Bundle ${trimmedName} created`);
+      const warnings = outcome.warnings.filter((w) => w.severity === "warning");
+      storeCreatedBundleWarnings(generatedId, warnings);
+      notify(`Bundle ${trimmedName} created${warningCountSuffix(warnings.length)}`);
       go("bundles", generatedId);
     } catch (e) {
       throw new Error(mapWriteError(e).message, { cause: e });
@@ -267,14 +348,13 @@ function CreateBundlePanel({ go }: Readonly<{ go: Go }>) {
         setGeneratedId(generateEntityId());
         setName("");
         setPurpose("block");
-        setDescription("");
         setSuricataRules(false);
       }}
       apply={handleCreate}
     >
       <label className="field">
         <span>Name</span>
-        <input value={name} maxLength={100} onChange={(e) => setName(e.target.value)} placeholder="My block bundle" />
+        <input value={name} maxLength={128} onChange={(e) => setName(e.target.value)} placeholder="My block bundle" />
       </label>
       <div className="field">
         <span>Purpose</span>
@@ -285,20 +365,24 @@ function CreateBundlePanel({ go }: Readonly<{ go: Go }>) {
           onChange={(v) => setPurpose(v as BundlePurpose)}
         />
       </div>
-      <label className="field">
-        <span>Description</span>
-        <input
-          value={description}
-          maxLength={500}
-          onChange={(e) => setDescription(e.target.value)}
-          placeholder="Optional description"
-        />
-      </label>
       {supportsSuricata && (
         <Toggle label="Generate Suricata rules archive" value={suricataRules} onChange={setSuricataRules} />
       )}
     </PanelAction>
   );
+}
+
+function asBundlePurposeFilter(value: string | undefined): "" | BundlePurpose {
+  if (
+    value === "block" ||
+    value === "allow" ||
+    value === "reference" ||
+    value === "lookup_scope" ||
+    value === "ids"
+  ) {
+    return value;
+  }
+  return "";
 }
 
 export function LiveBundlesPage({
@@ -307,6 +391,8 @@ export function LiveBundlesPage({
   selectRow,
   search,
   onSearchChange,
+  filters,
+  onRouteChange,
   go,
 }: Readonly<{
   selectedId?: string;
@@ -314,11 +400,26 @@ export function LiveBundlesPage({
   selectRow: (id: string) => void;
   search: string;
   onSearchChange: (next: string) => void;
+  filters?: LiveFilters;
+  onRouteChange?: (patch: { search?: string; filters?: LiveFilters }) => void;
   go: Go;
 }>) {
   const bundlesQuery = useEntities("bundles");
   const statusesQuery = useBundleStatuses();
-  const [purposeFilter, setPurposeFilter] = useState("");
+  const [localPurpose, setLocalPurpose] = useState<"" | BundlePurpose>("");
+  const purposeFilter = onRouteChange ? asBundlePurposeFilter(filters?.purpose) : localPurpose;
+
+  function setPurposeFilter(next: string) {
+    const normalized = asBundlePurposeFilter(next);
+    if (!onRouteChange) {
+      setLocalPurpose(normalized);
+      return;
+    }
+    const nextFilters: LiveFilters = { ...filters };
+    if (!normalized) Reflect.deleteProperty(nextFilters, "purpose");
+    else nextFilters.purpose = normalized;
+    onRouteChange({ filters: Object.keys(nextFilters).length > 0 ? nextFilters : undefined });
+  }
 
   const bundles = bundlesQuery.data ?? [];
   const statuses = useMemo(
@@ -345,6 +446,25 @@ export function LiveBundlesPage({
                 Retry
               </button>
             </div>
+          </Note>
+        </div>
+      )}
+      {statusesQuery.error && (
+        <div className="log-gap" role="alert">
+          <Note
+            severity="warning"
+            title={
+              statusesQuery.data
+                ? "Could not refresh bundle statuses — showing last loaded values"
+                : "Could not load bundle statuses"
+            }
+            action={
+              <button type="button" className="text-link" onClick={() => void statusesQuery.refetch()}>
+                Retry
+              </button>
+            }
+          >
+            <p>{errorMessage(statusesQuery.error)}</p>
           </Note>
         </div>
       )}
@@ -424,36 +544,14 @@ function explainBuiltMessage(built: Explanation["built"]): string | null {
   return null;
 }
 
-function outcomeDisplay(outcome: unknown): { label: string; tone: string } {
-  if (typeof outcome === "string") {
-    switch (outcome) {
-      case "block":
-        return { label: "Blocked", tone: "red" };
-      case "allow":
-        return { label: "Allowed", tone: "green" };
-      case "exception":
-        return { label: "Exception (passed over)", tone: "blue" };
-      case "rewrite":
-        return { label: "Rewritten", tone: "amber" };
-      case "in_scope":
-        return { label: "In scope", tone: "green" };
-      default:
-        return { label: "No match", tone: "gray" };
-    }
-  }
-  if (outcome && typeof outcome === "object") {
-    if ("rewrite" in outcome) return { label: "Rewritten", tone: "amber" };
-    if ("host_mapping" in outcome) return { label: "Host mapping", tone: "amber" };
-  }
-  return { label: "No match", tone: "gray" };
-}
-
 function BundleCheckName({
   bundleId,
+  purpose,
   head,
   feeds,
 }: Readonly<{
   bundleId: string;
+  purpose: BundlePurpose;
   head: string | null | undefined;
   feeds: readonly FeedDef[];
 }>) {
@@ -498,7 +596,8 @@ function BundleCheckName({
   const builtNotice = result ? explainBuiltMessage(result.built) : null;
   const decisive = result?.matches.find((m) => m.role === "decisive");
   const matchedFeed = decisive ? feeds.find((f) => f.id === decisive.feed) : undefined;
-  const badge = result ? outcomeDisplay(result.outcome) : null;
+  const badge = result ? classifyBundleCheck(result.outcome, purpose) : null;
+  const extraMatches = result ? result.matches.filter((m) => m !== decisive) : [];
 
   return (
     <SettingsGroup title="Check a name" icon={Search}>
@@ -526,8 +625,24 @@ function BundleCheckName({
         {error && <Note severity="warning">{error}</Note>}
         {result && badge && (
           <>
-            <State tone={badge.tone}>{badge.label}</State>{" "}
-            {explainMatchSummary(decisive, matchedFeed, result.matches.length, checked?.name ?? "")}
+            <State tone={badge.tone}>{badge.label}</State>
+            {badge.detail && <span> · {badge.detail}</span>}{" "}
+            {explainMatchSummary(decisive, matchedFeed, result.matches.length, checked?.name ?? "", purpose)}
+            {extraMatches.length > 0 && (
+              <ul className="sample-list">
+                {extraMatches.slice(0, 5).map((m, idx) => {
+                  const feedName = feeds.find((f) => f.id === m.feed)?.name || m.feed;
+                  return (
+                    <li key={`${m.feed}:${m.rule}:${idx}`}>
+                      <span>
+                        {escapeControl(feedName)} ({escapeControl(formatExplainRole(m.role))}):{" "}
+                        <code>{escapeControl(m.rule)}</code>
+                      </span>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
             {builtNotice && <p>{builtNotice}</p>}
           </>
         )}
@@ -536,14 +651,25 @@ function BundleCheckName({
   );
 }
 
+function formatExplainRole(role: unknown): string {
+  if (typeof role === "string") return role;
+  if (role && typeof role === "object") {
+    const first = Object.keys(role)[0];
+    if (first) return first;
+  }
+  return "matched";
+}
+
 function explainMatchSummary(
   decisive: { feed: string; rule: string } | undefined,
   matchedFeed: FeedDef | undefined,
   matchCount: number,
   checkedName: string,
+  purpose: BundlePurpose,
 ): string {
   if (decisive) {
-    return `Decisive rule from ${escapeControl(matchedFeed?.name || decisive.feed)} (${escapeControl(decisive.rule)}).`;
+    const lead = purpose === "reference" ? "Matched reference rule from" : "Decisive rule from";
+    return `${lead} ${escapeControl(matchedFeed?.name || decisive.feed)} (${escapeControl(decisive.rule)}).`;
   }
   if (matchCount > 0) {
     const noun = matchCount === 1 ? "rule matched" : "rules matched";
@@ -572,119 +698,341 @@ function CompiledTotalsSection({ totals }: Readonly<{ totals: CompiledTotals }>)
   );
 }
 
-function BundleVersionsPanel({ bundleId }: Readonly<{ bundleId: string }>) {
-  const versionsQuery = useBundleVersions(bundleId);
-  if (versionsQuery.isPending) return <p>Loading build history…</p>;
-  if (versionsQuery.error) {
-    return (
-      <Note severity="warning" title="Could not load build history">
-        <p>{errorMessage(versionsQuery.error)}</p>
-      </Note>
-    );
-  }
-  const versions = versionsQuery.data.items;
-  if (versions.length === 0) return <p className="muted">No published builds recorded yet.</p>;
+function BundleVersionsPanel({
+  bundleId,
+  purpose,
+  status,
+}: Readonly<{
+  bundleId: string;
+  purpose: BundlePurpose | undefined;
+  status: Pick<BundleStatus, "status" | "error" | "failed_at" | "head"> | undefined;
+}>) {
+  const versionsQuery = useInfiniteBundleVersions(bundleId);
+  const versions = (versionsQuery.data?.pages ?? []).flatMap((p) => p.items);
+  const hasCurrent = status ? Boolean(status.head) : versions.some((v) => v.current);
+  const hasEdgeVersions = purposeHasEdgeVersions(purpose);
+
   return (
-    <Section title="Published builds">
-      <div className="check-history">
-        <ol>
-          {versions.map((v) => (
-            <li key={v.head} className="row">
-              <code>
-                {escapeControl(v.head.slice(0, 16))}
-                {v.current ? " (current)" : ""}
-              </code>
-              <span>{v.published_at ? timestamp(v.published_at) : "—"}</span>
-            </li>
-          ))}
-        </ol>
-      </div>
-    </Section>
+    <>
+      {(status?.status === "failed" || status?.failed_at) && (
+        <Note severity="warning" title="Last build failed">
+          <p>
+            {status.failed_at ? <>Failed {timestamp(status.failed_at)}. </> : null}
+            {status.error ? escapeControl(status.error) : "The most recent build did not publish a new version."}
+          </p>
+        </Note>
+      )}
+      {versionsQuery.isPending && versions.length === 0 && <p>Loading build history…</p>}
+      {versionsQuery.error && versions.length === 0 && (
+        <Note
+          severity="warning"
+          title="Could not load build history"
+          action={
+            <button type="button" className="text-link" onClick={() => void versionsQuery.refetch()}>
+              Retry
+            </button>
+          }
+        >
+          <p>{errorMessage(versionsQuery.error)}</p>
+        </Note>
+      )}
+      {!versionsQuery.isPending && !versionsQuery.error && versions.length === 0 && (
+        <p className="muted">{emptyVersionsText(purpose, hasEdgeVersions)}</p>
+      )}
+      {versions.length > 0 && (
+        <Section title="Published builds">
+          {hasEdgeVersions && !hasCurrent && (
+            <Note title="No active head">
+              <p>Retained versions are listed below, but none is currently published as the active bundle head.</p>
+            </Note>
+          )}
+          <div className="check-history">
+            <ol>
+              {versions.map((v) => {
+                const statsText = formatVersionStats(v.stats);
+                return (
+                  <li key={v.head}>
+                    <div className="row">
+                      <code>
+                        {escapeControl(v.head.slice(0, 16))}
+                        {v.current ? " (current)" : ""}
+                      </code>
+                      <span>{v.published_at ? timestamp(v.published_at) : "—"}</span>
+                    </div>
+                    {(statsText || v.last_used_at) && (
+                      <div className="under">
+                        {statsText}
+                        {statsText && v.last_used_at ? " · " : null}
+                        {v.last_used_at ? <>Last used {timestamp(v.last_used_at)}</> : null}
+                      </div>
+                    )}
+                  </li>
+                );
+              })}
+            </ol>
+          </div>
+          {versionsQuery.error && (
+            <Note
+              severity="warning"
+              title="Could not load more build history"
+              action={
+                <button
+                  type="button"
+                  className="text-link"
+                  disabled={versionsQuery.isFetching}
+                  onClick={() => {
+                    if (versionsQuery.isFetchNextPageError) void versionsQuery.fetchNextPage();
+                    else void versionsQuery.refetch();
+                  }}
+                >
+                  Retry
+                </button>
+              }
+            >
+              <p>{errorMessage(versionsQuery.error)}</p>
+            </Note>
+          )}
+          {versionsQuery.hasNextPage && (
+            <div className="live-banner-actions">
+              <button
+                type="button"
+                className="action secondary"
+                disabled={versionsQuery.isFetching}
+                onClick={() => void versionsQuery.fetchNextPage()}
+              >
+                {versionsQuery.isFetchingNextPage ? "Loading more…" : "Load more"}
+              </button>
+            </div>
+          )}
+        </Section>
+      )}
+    </>
   );
 }
 
 interface BundleSettingsDraft {
   base: BundleDef & { id: string };
   name?: string;
-  description?: string;
   hotMaxMib?: string;
   suricataRules?: boolean;
   feeds?: BundleFeed[];
+  rememberedMembers: Record<string, BundleFeed>;
 }
 
-function sameBundleFeeds(a: readonly BundleFeed[], b: readonly BundleFeed[]): boolean {
-  if (a.length !== b.length) return false;
-  return a.every((m, idx) => {
-    const o = b[idx];
-    if (!o || m.feed !== o.feed) return false;
-    const ra = m.rule_types ? [...m.rule_types].toSorted((x, y) => x.localeCompare(y)).join(",") : "";
-    const rb = o.rule_types ? [...o.rule_types].toSorted((x, y) => x.localeCompare(y)).join(",") : "";
-    return ra === rb;
-  });
+interface BundleConflictState {
+  current: BundleDef & { id: string };
+  fields: string[];
+  count: number;
+}
+
+function BundleMemberRow({
+  feed,
+  member,
+  purpose,
+  formats,
+  supportsMemoryCap,
+  onToggleMember,
+  onToggleRuleType,
+  onTierChange,
+}: Readonly<{
+  feed: FeedDef & { id: string };
+  member: BundleFeed | undefined;
+  purpose: BundlePurpose | undefined;
+  formats?: readonly FormatInfo[];
+  supportsMemoryCap: boolean;
+  onToggleMember: () => void;
+  onToggleRuleType: (rt: MemberRuleType) => void;
+  onTierChange: (tier: BundleTier) => void;
+}>) {
+  const fid = feed.id;
+  const availableTypes = availableFeedRuleTypes(feed, purpose, formats);
+  const selectedTypes = member?.rule_types ?? availableTypes;
+  const effectiveTypes = member ? effectiveMemberRuleTypes(feed, member, purpose, formats) : [];
+  const isDisabled = feed.enabled === false;
+  const emptyEffective = Boolean(member && purpose !== "ids" && effectiveTypes.length === 0);
+
+  return (
+    <div className="inherited-field">
+      <label className="row">
+        <input type="checkbox" checked={Boolean(member)} onChange={onToggleMember} />
+        <span>
+          {escapeControl(feed.name || fid)}{" "}
+          {isDisabled && <State tone="gray">Disabled</State>}{" "}
+          <small className="muted">({memberRuleTypesSummary(feed, member, purpose, formats)})</small>
+        </span>
+      </label>
+      {member && isDisabled && (
+        <small className="muted">This feed is disabled; its entries are omitted until re-enabled.</small>
+      )}
+      {member && purpose !== "ids" && availableTypes.length > 0 && (
+        <div className="chips">
+          {availableTypes.map((rt) => (
+            <label key={rt} className="row">
+              <input
+                type="checkbox"
+                checked={selectedTypes.includes(rt)}
+                onChange={() => onToggleRuleType(rt)}
+                aria-label={`${feed.name || fid}: ${rt}`}
+              />
+              <span>{RULE_TYPE_LABELS[rt]}</span>
+            </label>
+          ))}
+        </div>
+      )}
+      {emptyEffective && (
+        <small role="alert">
+          No effective rules from this feed will enter this bundle (check feed storage modes or selected rule types).
+        </small>
+      )}
+      {member && supportsMemoryCap && (
+        <div className="field">
+          <Choice
+            small
+            label={`${feed.name || fid}: storage tier`}
+            value={memberTier(member)}
+            options={BUNDLE_TIER_OPTIONS}
+            onChange={(val) => onTierChange(val as BundleTier)}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function BundleWarningsNote({
+  warnings,
+  onDismiss,
+}: Readonly<{
+  warnings: readonly Issue[];
+  onDismiss: () => void;
+}>) {
+  if (warnings.length === 0) return null;
+  return (
+    <Note
+      severity="warning"
+      title={warnings.length === 1 ? "Saved with 1 warning" : `Saved with ${fmt(warnings.length)} warnings`}
+      action={
+        <button type="button" className="text-link" onClick={onDismiss}>
+          Dismiss
+        </button>
+      }
+    >
+      <ul>
+        {warnings.map((w, idx) => (
+          <li key={`${w.code}:${w.field ?? ""}:${idx}`}>{escapeControl(w.message)}</li>
+        ))}
+      </ul>
+    </Note>
+  );
 }
 
 function BundleSettingsPanel({
   bundle,
   feeds,
+  formats,
+  feedsError,
+  onRetryFeeds,
+  warnings,
+  onWarnings,
   go,
 }: Readonly<{
   bundle: BundleDef & { id: string };
   feeds: readonly FeedDef[];
+  formats?: readonly FormatInfo[];
+  feedsError: unknown;
+  onRetryFeeds: () => void;
+  warnings: readonly Issue[];
+  onWarnings: (next: Issue[]) => void;
   go: Go;
 }>) {
+  const qc = useQueryClient();
   const { notify } = useLiveSession();
   const saveBundle = useSaveEntity("bundles");
   const deleteBundle = useDeleteEntity("bundles");
+  const refsQuery = useReferences("bundle", bundle.id);
 
   const [draft, setDraft] = useState<BundleSettingsDraft | null>(null);
+  const [conflict, setConflict] = useState<BundleConflictState | null>(null);
+  const [saveError, setSaveError] = useState("");
   const base = draft?.base ?? bundle;
   const savedFeeds = base.feeds ?? [];
 
   const name = draft?.name ?? base.name ?? "";
-  const description = draft?.description ?? base.description ?? "";
   const hotMaxMib = draft?.hotMaxMib ?? (base.hot_max_mib == null ? "" : String(base.hot_max_mib));
   const suricataRules = draft?.suricataRules ?? Boolean(base.suricata_rules);
   const currentFeeds = draft?.feeds ?? savedFeeds;
 
-  const externallyChanged = Boolean(draft && bundle.revision && draft.base.revision && bundle.revision !== draft.base.revision);
+  const externallyChanged = Boolean(
+    draft && !conflict && bundle.revision && draft.base.revision && bundle.revision !== draft.base.revision,
+  );
   const dirty =
     draft !== null &&
     (name.trim() !== (base.name ?? "").trim() ||
-      description.trim() !== (base.description ?? "").trim() ||
       hotMaxMib !== (base.hot_max_mib == null ? "" : String(base.hot_max_mib)) ||
       suricataRules !== Boolean(base.suricata_rules) ||
       !sameBundleFeeds(currentFeeds, savedFeeds));
 
-  const compatibleFeeds = feeds.filter((f) => f.id && bundleAcceptsFormat(bundle.purpose, f.format ?? "adblock"));
+  const compatibleFeeds = feeds.filter(
+    (f): f is FeedDef & { id: string } => Boolean(f.id && bundleAcceptsFormat(bundle.purpose, f.format ?? "adblock")),
+  );
   const supportsSuricata = (bundle.purpose ?? "block") === "block" || bundle.purpose === "allow";
   const supportsMemoryCap = (bundle.purpose ?? "block") === "block";
 
+  function resetDraft() {
+    setDraft(null);
+    setConflict(null);
+    setSaveError("");
+  }
+
   function patchDraft(update: (prev: BundleSettingsDraft) => BundleSettingsDraft) {
-    setDraft((prev) => update(prev ?? { base: bundle }));
+    setSaveError("");
+    setDraft((prev) =>
+      update(
+        prev ?? {
+          base: bundle,
+          rememberedMembers: Object.fromEntries(
+            (bundle.feeds ?? [])
+              .filter((m): m is BundleFeed & { feed: string } => Boolean(m.feed))
+              .map((m) => [m.feed, { ...m }]),
+          ),
+        },
+      ),
+    );
   }
 
   function toggleMember(feedId: string) {
     patchDraft((prev) => {
       const cur = prev.feeds ?? prev.base.feeds ?? [];
-      const exists = cur.some((m) => m.feed === feedId);
-      const next = exists ? cur.filter((m) => m.feed !== feedId) : [...cur, { feed: feedId }];
-      return { ...prev, feeds: next };
+      const existing = cur.find((m) => m.feed === feedId);
+      if (existing) {
+        return {
+          ...prev,
+          rememberedMembers: { ...prev.rememberedMembers, [feedId]: { ...existing } },
+          feeds: cur.filter((m) => m.feed !== feedId),
+        };
+      }
+      const restored = prev.rememberedMembers[feedId];
+      return {
+        ...prev,
+        feeds: [...cur, restored ? { ...restored } : { feed: feedId }],
+      };
     });
   }
 
-  function toggleMemberRuleType(feedId: string, rt: MemberRuleType) {
+  function toggleMemberRuleType(feed: FeedDef & { id: string }, rt: MemberRuleType) {
+    const available = availableFeedRuleTypes(feed, bundle.purpose, formats);
     patchDraft((prev) => {
       const cur = prev.feeds ?? prev.base.feeds ?? [];
       const next = cur.map((m) => {
-        if (m.feed !== feedId) return m;
+        if (m.feed !== feed.id) return m;
         const active = new Set<MemberRuleType>(
-          m.rule_types && m.rule_types.length > 0 ? (m.rule_types as MemberRuleType[]) : MEMBER_RULE_TYPES,
+          m.rule_types && m.rule_types.length > 0 ? (m.rule_types as MemberRuleType[]) : available,
         );
         if (active.has(rt)) active.delete(rt);
         else active.add(rt);
-        const list = MEMBER_RULE_TYPES.filter((x) => active.has(x));
+        const list = available.filter((x) => active.has(x));
         if (list.length === 0) return m;
-        if (list.length === MEMBER_RULE_TYPES.length) {
+        if (list.length === available.length) {
           const nextMember: BundleFeed = { ...m };
           delete nextMember.rule_types;
           return nextMember;
@@ -695,25 +1043,58 @@ function BundleSettingsPanel({
     });
   }
 
-  async function handleSave() {
+  function setMemberTier(feedId: string, tier: BundleTier) {
+    patchDraft((prev) => {
+      const cur = prev.feeds ?? prev.base.feeds ?? [];
+      const next = cur.map((m) => (m.feed === feedId ? { ...m, tier } : m));
+      return { ...prev, feeds: next };
+    });
+  }
+
+  function buildDraftBody(targetBase: BundleDef & { id: string }): BundleDef {
     const trimmedCap = hotMaxMib.trim();
     const parsedCap = trimmedCap === "" ? null : Number(trimmedCap);
     if (parsedCap !== null && (!Number.isInteger(parsedCap) || parsedCap < 1 || parsedCap > 65536)) {
       throw new Error("Memory cap must be a whole number between 1 and 65536 MiB.");
     }
-    const next: BundleDef = {
-      ...base,
+    return {
+      ...targetBase,
       name: name.trim(),
-      description: description.trim(),
       ...(supportsMemoryCap ? { hot_max_mib: parsedCap } : {}),
       ...(supportsSuricata ? { suricata_rules: suricataRules } : {}),
       feeds: currentFeeds,
     };
+  }
+
+  async function saveWithBase(reviewedConflict: BundleConflictState | null) {
+    setSaveError("");
+    const mine = buildDraftBody(base);
+    const effectiveBase = reviewedConflict ? reviewedConflict.current : base;
+    const body = reviewedConflict
+      ? mergeBundleEdits(base, mine, reviewedConflict.current, supportsMemoryCap, supportsSuricata)
+      : mine;
     try {
-      await saveBundle.mutateAsync({ id: bundle.id, body: next, base });
-      setDraft(null);
-      notify("Bundle saved");
+      const outcome = await saveBundle.mutateAsync({ id: bundle.id, body, base: effectiveBase });
+      resetDraft();
+      const warnIssues = outcome.warnings.filter((w) => w.severity === "warning");
+      onWarnings(warnIssues);
+      notify(`Bundle saved${warningCountSuffix(warnIssues.length)}`);
     } catch (e) {
+      if (e instanceof StaleEntity || isIntentChangedError(e)) {
+        const latestRaw =
+          e instanceof StaleEntity && e.current && typeof e.current === "object"
+            ? (e.current as BundleDef)
+            : await getEntity("bundles", bundle.id).catch(() => bundle);
+        const latest: BundleDef & { id: string } = { ...latestRaw, id: bundle.id };
+        const fields = findBundleConflictFields(effectiveBase, body, latest, supportsMemoryCap, supportsSuricata);
+        setConflict((prev) => ({
+          current: latest,
+          fields,
+          count: (prev?.count ?? 0) + 1,
+        }));
+        void qc.invalidateQueries({ queryKey: qk.config("bundles") });
+        return;
+      }
       throw new Error(mapWriteError(e).message, { cause: e });
     }
   }
@@ -728,33 +1109,81 @@ function BundleSettingsPanel({
     }
   }
 
+  const effectiveConflict =
+    conflict ??
+    (externallyChanged
+      ? {
+          current: bundle,
+          fields: findBundleConflictFields(base, buildSafePreview(base, name, hotMaxMib, suricataRules, currentFeeds, supportsMemoryCap, supportsSuricata), bundle, supportsMemoryCap, supportsSuricata),
+          count: 1,
+        }
+      : null);
+
+  let memberFeedsContent: ReactNode;
+  if (feedsError != null) {
+    memberFeedsContent = (
+      <Note
+        severity="warning"
+        title="Could not load feeds"
+        action={
+          <button type="button" className="text-link" onClick={onRetryFeeds}>
+            Retry
+          </button>
+        }
+      >
+        <p>{errorMessage(feedsError)}. Retry loading feeds before changing bundle membership.</p>
+      </Note>
+    );
+  } else if (compatibleFeeds.length === 0) {
+    memberFeedsContent = <p className="muted">No compatible feeds available.</p>;
+  } else {
+    memberFeedsContent = compatibleFeeds.map((f) => {
+      const member = currentFeeds.find((m) => m.feed === f.id);
+      return (
+        <BundleMemberRow
+          key={f.id}
+          feed={f}
+          member={member}
+          purpose={bundle.purpose}
+          formats={formats}
+          supportsMemoryCap={supportsMemoryCap}
+          onToggleMember={() => toggleMember(f.id)}
+          onToggleRuleType={(rt) => toggleMemberRuleType(f, rt)}
+          onTierChange={(tier) => setMemberTier(f.id, tier)}
+        />
+      );
+    });
+  }
+
   return (
     <>
-      {externallyChanged && (
-        <Note
-          severity="warning"
-          title="Bundle changed elsewhere"
-          action={
-            <button type="button" className="text-link" onClick={() => setDraft(null)}>
-              Reload latest
-            </button>
-          }
-        >
-          <p>Another edit updated this bundle while you were editing. Saving now will check the revision and refuse overwriting it.</p>
-        </Note>
-      )}
-      <InlineEdit dirty={dirty} cancel={() => setDraft(null)} apply={handleSave}>
+      <BundleWarningsNote warnings={warnings} onDismiss={() => onWarnings([])} />
+      <InlineEdit
+        dirty={dirty}
+        submitDisabled={Boolean(effectiveConflict)}
+        error={saveError}
+        cancel={resetDraft}
+        apply={() => saveWithBase(null)}
+        footerNote={
+          effectiveConflict && (
+            <EntityConflictBanner
+              title={effectiveConflict.count > 1 ? "Bundle changed again elsewhere" : "Bundle changed elsewhere"}
+              message={formatConflictMessage("bundle", effectiveConflict.fields, effectiveConflict.count)}
+              busy={saveBundle.isPending}
+              onReload={() => {
+                resetDraft();
+                void qc.invalidateQueries({ queryKey: qk.config("bundles") });
+              }}
+              onOverwrite={() =>
+                void saveWithBase(effectiveConflict).catch((err: unknown) => setSaveError(errorMessage(err)))
+              }
+            />
+          )
+        }
+      >
         <label className="field">
           <span>Name</span>
-          <input value={name} maxLength={100} onChange={(e) => patchDraft((d) => ({ ...d, name: e.target.value }))} />
-        </label>
-        <label className="field">
-          <span>Description</span>
-          <input
-            value={description}
-            maxLength={500}
-            onChange={(e) => patchDraft((d) => ({ ...d, description: e.target.value }))}
-          />
+          <input value={name} maxLength={128} onChange={(e) => patchDraft((d) => ({ ...d, name: e.target.value }))} />
         </label>
         {supportsMemoryCap && (
           <label className="field">
@@ -768,6 +1197,10 @@ function BundleSettingsPanel({
               placeholder="No cap"
               onChange={(e) => patchDraft((d) => ({ ...d, hotMaxMib: e.target.value }))}
             />
+            <small>
+              Governs <strong>Auto</strong> feeds. Feeds set to <strong>Hot</strong> (default) always stay in memory,
+              and <strong>Cold</strong> feeds always stay on disk.
+            </small>
           </label>
         )}
         {supportsSuricata && (
@@ -777,65 +1210,41 @@ function BundleSettingsPanel({
             onChange={(v) => patchDraft((d) => ({ ...d, suricataRules: v }))}
           />
         )}
-        <Section title="Member feeds">
-          {compatibleFeeds.length === 0 ? (
-            <p className="muted">No compatible feeds available.</p>
-          ) : (
-            compatibleFeeds.map((f) => {
-              const fid = f.id ?? "";
-              const member = currentFeeds.find((m) => m.feed === fid);
-              const selectedTypes = member?.rule_types ?? MEMBER_RULE_TYPES;
-              return (
-                <div key={fid} className="inherited-field">
-                  <label className="row">
-                    <input type="checkbox" checked={Boolean(member)} onChange={() => toggleMember(fid)} />
-                    <span>
-                      {escapeControl(f.name || fid)}{" "}
-                      <small className="muted">({memberRuleTypesSummary(f, member)})</small>
-                    </span>
-                  </label>
-                  {member && bundle.purpose !== "ids" && (
-                    <div className="chips">
-                      {MEMBER_RULE_TYPES.map((rt) => (
-                        <label key={rt} className="row">
-                          <input
-                            type="checkbox"
-                            checked={selectedTypes.includes(rt)}
-                            onChange={() => toggleMemberRuleType(fid, rt)}
-                            aria-label={`${f.name || fid}: ${rt}`}
-                          />
-                          <span>{RULE_TYPE_LABELS[rt]}</span>
-                        </label>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              );
-            })
-          )}
-        </Section>
+        <Section title="Member feeds">{memberFeedsContent}</Section>
       </InlineEdit>
 
-      {!bundle.system && (
-        <QuickActions>
-          <Action
-            label="Delete bundle"
-            title="Delete this bundle?"
-            submit="Delete bundle"
-            danger
-            deletesRecord
-            icon={<Trash2 size={15} />}
-            apply={handleDelete}
-          >
-            <p>
-              Delete {escapeControl(bundle.name || bundle.id)}. Reference bundles selected in global safety settings
-              cannot be deleted until removed from Safety settings.
-            </p>
-          </Action>
-        </QuickActions>
-      )}
+      <LiveDeleteSection
+        noun="bundle"
+        name={bundle.name || bundle.id}
+        references={refsQuery.data}
+        referencesPending={refsQuery.isPending}
+        referencesError={refsQuery.isError && !refsQuery.data}
+        onRetryReferences={() => void refsQuery.refetch()}
+        disabledReason={bundle.system ? "Built-in system bundles cannot be deleted." : undefined}
+        onDelete={handleDelete}
+      />
     </>
   );
+}
+
+function buildSafePreview(
+  base: BundleDef,
+  name: string,
+  hotMaxMib: string,
+  suricataRules: boolean,
+  feeds: BundleFeed[],
+  supportsMemoryCap: boolean,
+  supportsSuricata: boolean,
+): BundleDef {
+  const trimmedCap = hotMaxMib.trim();
+  const parsedCap = trimmedCap === "" ? null : Number(trimmedCap);
+  return {
+    ...base,
+    name: name.trim(),
+    ...(supportsMemoryCap ? { hot_max_mib: Number.isFinite(parsedCap) ? parsedCap : null } : {}),
+    ...(supportsSuricata ? { suricata_rules: suricataRules } : {}),
+    feeds,
+  };
 }
 
 function BundleBuildStatusNote({
@@ -887,6 +1296,54 @@ function BundleBuildStatusNote({
   );
 }
 
+function buildBundleDetailRows(
+  bundle: BundleDef & { id: string },
+  effectiveStatus: BundleStatus | undefined,
+  storage: ReturnType<typeof computeBundleStorage>,
+  isBlock: boolean,
+): FactRow[] {
+  const rows: FactRow[] = [
+    { label: "ID", value: escapeControl(bundle.id) },
+    { label: "Feeds", value: fmt(bundle.feeds?.length ?? 0) },
+    { label: "Version", value: formatBundleVersionLabel(bundle.purpose, effectiveStatus?.head) },
+    { label: "Last built", value: effectiveStatus?.built_at ? relativeTime(effectiveStatus.built_at) : "—" },
+  ];
+  if (effectiveStatus?.failed_at) {
+    rows.push({ label: "Last failed", value: timestamp(effectiveStatus.failed_at) });
+  }
+  if (storage?.hasShards) {
+    rows.push({ label: "Memory per gateway", value: formatBytes(storage.totalMemBytes) });
+  }
+  if (isBlock && storage) {
+    rows.push({ label: "Storage breakdown", value: formatStorageLine(storage) });
+  }
+  if (isBlock) {
+    rows.push({
+      label: "Memory cap",
+      value: bundle.hot_max_mib != null ? `${fmt(bundle.hot_max_mib)} MiB` : "No cap",
+    });
+  }
+  if (bundle.revision) {
+    rows.push({ label: "Revision", value: escapeControl(bundle.revision.slice(0, 16)) });
+  }
+  return rows;
+}
+
+function shouldShowSuricataLink(
+  bundle: BundleDef,
+  detail: BundleDetail | undefined,
+  isBlock: boolean,
+): boolean {
+  return Boolean(
+    bundle.suricata_rules ||
+      detail?.suricata_rules_file ||
+      detail?.rules_file ||
+      bundle.purpose === "ids" ||
+      isBlock ||
+      bundle.purpose === "allow",
+  );
+}
+
 function BundleOverviewTab({
   bundle,
   detail,
@@ -894,8 +1351,11 @@ function BundleOverviewTab({
   status,
   build,
   feeds,
+  formats,
   bundles,
   profiles,
+  warnings,
+  onDismissWarnings,
   go,
 }: Readonly<{
   bundle: BundleDef & { id: string };
@@ -904,16 +1364,21 @@ function BundleOverviewTab({
   status: BundleStatus | undefined;
   build: ReturnType<typeof useBundleBuild>;
   feeds: readonly FeedDef[];
+  formats?: readonly FormatInfo[];
   bundles: readonly BundleDef[];
   profiles: readonly ProfileDef[];
+  warnings: readonly Issue[];
+  onDismissWarnings: () => void;
   go: Go;
 }>) {
   const isReference = bundle.purpose === "reference";
+  const isBlock = (bundle.purpose ?? "block") === "block";
   const refFindingsQuery = useSafetyFindingsByReference(isReference);
 
   const effectiveStatus = detail ?? status;
   const badge = bundleBuildBadge(effectiveStatus, build.progress);
-  const headVersion = effectiveStatus?.head ? escapeControl(effectiveStatus.head.slice(0, 16)) : "—";
+  const storage = computeBundleStorage(detail);
+  const dryRunInfo = detail?.dry_run ? formatDryRunSummary(detail.dry_run) : null;
   const behindFeeds = effectiveStatus?.behind_feeds ?? [];
   const memberFeeds = (bundle.feeds ?? [])
     .filter((m): m is typeof m & { feed: string } => Boolean(m.feed))
@@ -926,12 +1391,8 @@ function BundleOverviewTab({
   );
   const refSummary = isReference ? (refFindingsQuery.data ?? []).find((r) => r.bundle === bundle.id) : undefined;
   const showLastBuildError = Boolean(effectiveStatus?.error) && build.progress?.state !== "failed";
-
-  const showSuricataLink =
-    bundle.suricata_rules ||
-    Boolean(detail?.suricata_rules_file) ||
-    Boolean(detail?.rules_file) ||
-    bundle.purpose === "ids";
+  const showSuricataLink = shouldShowSuricataLink(bundle, detail, isBlock);
+  const detailRows = buildBundleDetailRows(bundle, effectiveStatus, storage, isBlock);
 
   return (
     <>
@@ -941,8 +1402,18 @@ function BundleOverviewTab({
         {effectiveStatus?.built_at && <span> · {relativeTime(effectiveStatus.built_at)}</span>}
       </Identity>
 
+      <BundleWarningsNote warnings={warnings} onDismiss={onDismissWarnings} />
+
       {detailError != null && (
-        <Note severity="warning" title="Could not load live bundle status">
+        <Note
+          severity="warning"
+          title={detail ? "Could not refresh live bundle status" : "Could not load live bundle status"}
+          action={
+            <button type="button" className="text-link" onClick={() => void build.detailQuery.refetch()}>
+              Retry
+            </button>
+          }
+        >
           <p>{errorMessage(detailError)}</p>
         </Note>
       )}
@@ -967,8 +1438,17 @@ function BundleOverviewTab({
 
       {showLastBuildError && effectiveStatus?.error && (
         <Note severity="warning" title="Last build error">
-          <p>{escapeControl(effectiveStatus.error)}</p>
+          <p>
+            {effectiveStatus.failed_at ? <>Failed {timestamp(effectiveStatus.failed_at)}: </> : null}
+            {escapeControl(effectiveStatus.error)}
+          </p>
           {detail && <p>{failedBuildEffect(detail.previous)}</p>}
+        </Note>
+      )}
+
+      {dryRunInfo && (
+        <Note severity={dryRunInfo.tone === "red" ? "warning" : undefined} title={dryRunInfo.title}>
+          <p>{dryRunInfo.body}</p>
         </Note>
       )}
 
@@ -980,18 +1460,10 @@ function BundleOverviewTab({
 
       {/* Keep "Bundle details" and "Version" fact row intact for live-core E2E verification. */}
       <Section title="Bundle details">
-        <FactList
-          rows={[
-            { label: "ID", value: escapeControl(bundle.id) },
-            { label: "Feeds", value: fmt(bundle.feeds?.length ?? 0) },
-            { label: "Version", value: headVersion },
-            { label: "Last built", value: effectiveStatus?.built_at ? relativeTime(effectiveStatus.built_at) : "—" },
-            ...(bundle.revision ? [{ label: "Revision", value: escapeControl(bundle.revision.slice(0, 16)) }] : []),
-          ]}
-        />
+        <FactList rows={detailRows} />
         {showSuricataLink && (
           <a className="text-link" {...go.link("ids", bundle.id)}>
-            Suricata downloads <ArrowUpRight size={14} />
+            IDS integration <ArrowUpRight size={14} />
           </a>
         )}
       </Section>
@@ -1033,7 +1505,14 @@ function BundleOverviewTab({
         />
       ))}
 
-      {bundle.purpose !== "ids" && <BundleCheckName bundleId={bundle.id} head={effectiveStatus?.head} feeds={feeds} />}
+      {bundle.purpose !== "ids" && (
+        <BundleCheckName
+          bundleId={bundle.id}
+          purpose={bundle.purpose ?? "block"}
+          head={effectiveStatus?.head}
+          feeds={feeds}
+        />
+      )}
 
       <Section title="Member feeds">
         {memberFeeds.length === 0 ? (
@@ -1046,7 +1525,7 @@ function BundleOverviewTab({
               page="feeds"
               id={member.feed}
               label={escapeControl(feed?.name || member.feed)}
-              meta={memberRuleTypesSummary(feed, member)}
+              meta={memberRuleTypesSummary(feed, member, bundle.purpose, formats)}
             />
           ))
         )}
@@ -1085,15 +1564,70 @@ function BundleOverviewTab({
 function BundleCoverageTab({
   bundleId,
   detail,
+  detailPending,
+  detailError,
+  onRetryDetail,
   go,
 }: Readonly<{
   bundleId: string;
   detail: BundleDetail | undefined;
+  detailPending: boolean;
+  detailError: unknown;
+  onRetryDetail: () => void;
   go: Go;
 }>) {
   const state = detail?.suricata_rules_state;
-  if (detail?.suricata_rules_file && (state?.status === "ready" || state?.written_at)) {
-    return <LiveSuricataCoverage bundleId={bundleId} go={go} />;
+  const hasPublished = Boolean(detail?.suricata_rules_file && (state?.status === "ready" || state?.written_at));
+  if (hasPublished) {
+    const rebuilding = state?.status === "building" || state?.status === "pending";
+    return (
+      <>
+        {detailError != null && (
+          <Note
+            severity="warning"
+            title="Could not refresh Suricata archive status"
+            action={
+              <button type="button" className="text-link" onClick={onRetryDetail}>
+                Retry
+              </button>
+            }
+          >
+            <p>{errorMessage(detailError)}</p>
+          </Note>
+        )}
+        {rebuilding && (
+          <Note title="Rebuilding Suricata archive…">
+            <p>Showing coverage for the previous published archive until the rebuild finishes.</p>
+          </Note>
+        )}
+        <LiveSuricataCoverage bundleId={bundleId} knownRevision={state?.revision ?? null} go={go} />
+      </>
+    );
+  }
+  if (detailPending && !detail) {
+    return <p>Loading Suricata archive status…</p>;
+  }
+  if (detailError != null && !detail) {
+    return (
+      <Note
+        severity="warning"
+        title="Could not load Suricata archive status"
+        action={
+          <button type="button" className="text-link" onClick={onRetryDetail}>
+            Retry
+          </button>
+        }
+      >
+        <p>{errorMessage(detailError)}</p>
+      </Note>
+    );
+  }
+  if (state?.status === "building" || state?.status === "pending") {
+    return (
+      <Note title="Building the first archive…">
+        <p>Coverage evidence will appear once the Suricata archive finishes building.</p>
+      </Note>
+    );
   }
   const failed = state?.status === "failed";
   return (
@@ -1125,6 +1659,7 @@ export function LiveBundleInspector({
 }>) {
   const bundlesQuery = useEntities("bundles");
   const feedsQuery = useEntities("feeds");
+  const formatsQuery = useFeedFormats();
   const profilesQuery = useEntities("profiles");
   const statusesQuery = useBundleStatuses();
   const build = useBundleBuild(bundleId);
@@ -1134,6 +1669,14 @@ export function LiveBundleInspector({
   const bundle = bundles.find((b): b is BundleDef & { id: string } => b.id === bundleId);
   const status = statusesQuery.data?.find((s) => s.bundle === bundleId);
   const detail = detailQuery.data;
+  const [warningsState, setWarningsState] = useState<{ bundleId: string; items: Issue[] } | null>(null);
+  const activeWarnings =
+    warningsState?.bundleId === bundleId ? warningsState.items : peekCreatedBundleWarnings(bundleId);
+
+  function setBundleWarnings(targetId: string, items: Issue[]) {
+    clearCreatedBundleWarnings(targetId);
+    setWarningsState({ bundleId: targetId, items });
+  }
 
   function renderContent() {
     if (bundlesQuery.isPending) return <div className="tab-body"><p data-settings-loading="true">Loading bundle…</p></div>;
@@ -1172,19 +1715,51 @@ export function LiveBundleInspector({
             status={status}
             build={build}
             feeds={feedsQuery.data ?? []}
+            formats={formatsQuery.data}
             bundles={bundles}
             profiles={profilesQuery.data ?? []}
+            warnings={activeWarnings}
+            onDismissWarnings={() => setBundleWarnings(bundle.id, [])}
             go={go}
           />
         ),
       },
       ...(bundle.suricata_rules || detail?.suricata_rules_file
-        ? [{ label: "Coverage" as const, content: <BundleCoverageTab bundleId={bundle.id} detail={detail} go={go} /> }]
+        ? [
+            {
+              label: "Coverage" as const,
+              content: (
+                <BundleCoverageTab
+                  bundleId={bundle.id}
+                  detail={detail}
+                  detailPending={detailQuery.isPending}
+                  detailError={detailQuery.error}
+                  onRetryDetail={() => void detailQuery.refetch()}
+                  go={go}
+                />
+              ),
+            },
+          ]
         : []),
-      { label: "History", content: <BundleVersionsPanel bundleId={bundle.id} /> },
+      {
+        label: "History",
+        content: <BundleVersionsPanel bundleId={bundle.id} purpose={bundle.purpose} status={detail ?? status} />,
+      },
       {
         label: "Settings",
-        content: <BundleSettingsPanel key={bundle.id} bundle={bundle} feeds={feedsQuery.data ?? []} go={go} />,
+        content: (
+          <BundleSettingsPanel
+            key={bundle.id}
+            bundle={bundle}
+            feeds={feedsQuery.data ?? []}
+            formats={formatsQuery.data}
+            feedsError={feedsQuery.error}
+            onRetryFeeds={() => void feedsQuery.refetch()}
+            warnings={activeWarnings}
+            onWarnings={(items) => setBundleWarnings(bundle.id, items)}
+            go={go}
+          />
+        ),
       },
     ];
 

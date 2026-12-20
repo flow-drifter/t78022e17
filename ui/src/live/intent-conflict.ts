@@ -437,8 +437,18 @@ const PROVIDER_FIELD_LABELS: Record<string, string> = {
   "config.min_risk_score": "Minimum risk score",
 };
 
-function describeConflictField(kind: "feed" | "provider", path: string): string {
-  const table = kind === "feed" ? FEED_FIELD_LABELS : PROVIDER_FIELD_LABELS;
+const BUNDLE_FIELD_LABELS: Record<string, string> = {
+  name: "Name",
+  purpose: "Purpose",
+  feeds: "Member feeds",
+  hot_max_mib: "Memory cap",
+  suricata_rules: "Suricata rules archive",
+};
+
+function describeConflictField(kind: "feed" | "provider" | "bundle", path: string): string {
+  let table = PROVIDER_FIELD_LABELS;
+  if (kind === "feed") table = FEED_FIELD_LABELS;
+  else if (kind === "bundle") table = BUNDLE_FIELD_LABELS;
   if (table[path]) return table[path];
   if (kind === "provider" && path.startsWith("config.headers.")) {
     const header = path.slice("config.headers.".length).replaceAll("~1", ".").replaceAll("~0", "~");
@@ -448,11 +458,13 @@ function describeConflictField(kind: "feed" | "provider", path: string): string 
 }
 
 export function formatConflictMessage(
-  kind: "feed" | "provider",
+  kind: "feed" | "provider" | "bundle",
   fields: readonly string[],
   count: number,
 ): string {
-  const noun = kind === "feed" ? "feed" : "feed provider";
+  let noun = "feed provider";
+  if (kind === "feed") noun = "feed";
+  else if (kind === "bundle") noun = "bundle";
   const labels = [...new Set(fields.map((f) => describeConflictField(kind, f)))];
   const subject = labels.length > 0 ? ` (${labels.join(", ")})` : "";
   if (count > 1) {

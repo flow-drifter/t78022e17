@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
+import { qk } from "@/api/queries/keys";
 import type { FeedDef, FeedStatus, ResolvedView, RunDetail, RunRow } from "@/api/types";
 import { parseCoreDuration } from "@/lib/duration";
 import { makeQueryClient } from "@/lib/query-client";
@@ -497,6 +498,7 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
       },
       { method: "GET", path: "/feeds/suricata-ids/summaries", body: [] },
       { method: "GET", path: "/feeds/suricata-ids/entries", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/references", body: { uses: [], used_by: [] } },
       { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
       { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
       {
@@ -1297,5 +1299,792 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
     fireEvent.click(checkBtn);
     expect(screen.getByRole("tooltip")).toHaveTextContent("Enable this provider in Settings to check it.");
     expect(api.calls.some((c) => c.method === "POST" && c.path === "/feed-providers/gh-paused/check")).toBe(false);
+  });
+
+  it("edits feed format and rule_policy with Core applicability, per-field reset, module restrictions, and inline 422 errors (#1298)", async () => {
+    let stored: FeedDef = {
+      id: "adblock-policy",
+      name: "Adblock Policy",
+      format: "adblock",
+      category: "privacy",
+      enabled: true,
+      rule_policy: { redirects: "keep" },
+      update_gates: { max_parse_error_ratio: 0.1 },
+    };
+    const effectiveOf = (s: FeedDef): FeedDef => ({
+      ...s,
+      format_options: { strict_hostnames: false, ...s.format_options },
+      rule_policy: { redirects: "drop", client_rules: "drop", browser_changes: "drop", ...s.rule_policy },
+      update_gates: { ...CORE_UPDATE_GATE_DEFAULTS, ...s.update_gates },
+      modes: {
+        dns: s.modes?.dns ?? { ...CORE_MODE_DEFAULTS.dns },
+        ip: s.modes?.ip ?? { ...CORE_MODE_DEFAULTS.ip },
+        browser: s.modes?.browser ?? { ...CORE_MODE_DEFAULTS.browser },
+        suricata: s.modes?.suricata ?? { ...CORE_MODE_DEFAULTS.suricata },
+      },
+    });
+    let rejectNext = false;
+
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/feeds",
+        body: () => ({ items: [effectiveOf(stored)], next_cursor: null }),
+      },
+      { method: "GET", path: "/feed-status", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/feed-formats",
+        body: [
+          { format: "adblock", produces: ["dns", "ip", "browser"], options: ["strict_hostnames"], policy_options: ["redirects", "client_rules", "browser_changes"], original_signatures: false },
+          { format: "hosts", produces: ["dns"], options: ["strict_hostnames"], policy_options: ["redirects"], original_signatures: false },
+          { format: "plain", produces: ["dns", "ip"], options: ["domains_as", "strict_hostnames"], policy_options: [], original_signatures: false },
+          { format: "suricata", produces: ["dns", "ip"], options: ["strict_hostnames"], policy_options: [], original_signatures: true },
+          { format: "misp-warninglist", produces: ["dns", "ip"], options: ["strict_hostnames"], policy_options: [], original_signatures: false },
+        ],
+      },
+      {
+        method: "GET",
+        path: "/feeds/adblock-policy/status",
+        body: baseFeedStatus({
+          feed: "adblock-policy",
+          name: "Adblock Policy",
+          manual: true,
+          provider: null,
+          file: null,
+          applicable: {
+            "format_options.domains_as": { applies: false, reason: "plain only" },
+            "modes.dns": { applies: true },
+            "modes.ip": { applies: true },
+            "modes.browser": { applies: true },
+            "rule_policy.redirects": { applies: true },
+            "rule_policy.client_rules": { applies: true },
+            "rule_policy.browser_changes": { applies: false, reason: "Browser rules are currently dropped" },
+          },
+        }),
+      },
+      {
+        method: "GET",
+        path: "/feeds/adblock-policy/resolved",
+        body: () => makeResolvedView(stored, effectiveOf(stored)),
+      },
+      { method: "GET", path: "/references", body: { uses: [], used_by: [] } },
+      { method: "GET", path: "/feeds/adblock-policy/summaries", body: [] },
+      { method: "GET", path: "/feeds/adblock-policy/entries", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
+      {
+        method: "PUT",
+        path: "/feeds/adblock-policy",
+        refuses: true,
+        body: (call: Call) => {
+          if (rejectNext) {
+            rejectNext = false;
+            return reply(422, {
+              error: {
+                code: "validation",
+                message: "Validation failed",
+                issues: [
+                  { severity: "error", entity: "feed", id: "adblock-policy", field: "name", message: "Feed name already in use" },
+                  { severity: "error", entity: "feed", id: "adblock-policy", field: "rule_policy.client_rules", message: "Not allowed" },
+                ],
+              },
+            });
+          }
+          stored = call.body as FeedDef;
+          return effectiveOf(stored);
+        },
+      },
+    ]);
+
+    renderLive("/feeds/adblock-policy/settings");
+
+    // Rule policy group surfaces redirects, client_rules, and applicability reason for browser_changes.
+    fireEvent.click(await screen.findByText("Rule policy"));
+    expect(await screen.findByText(/Browser rules are currently dropped/i)).toBeInTheDocument();
+
+    // Edit client_rules to Keep, reset redirects (stored override -> omitted key), and trigger 422 inline field errors.
+    fireEvent.click(screen.getByRole("combobox", { name: "Client-specific rules" }));
+    const keepOpt = await screen.findByRole("option", { name: "Keep" });
+    fireEvent.pointerDown(keepOpt);
+    fireEvent.mouseUp(keepOpt);
+    fireEvent.click(keepOpt);
+
+    fireEvent.click(screen.getByRole("button", { name: "Reset Redirects to default" }));
+
+    rejectNext = true;
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText("Feed name already in use")).toBeInTheDocument();
+    expect(screen.getByText("Not allowed")).toBeInTheDocument();
+
+    // Retry save succeeds: omits reset redirects key, saves client_rules, preserves unrelated update_gates override.
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => {
+      const puts = api.calls.filter((c) => c.method === "PUT" && c.path === "/feeds/adblock-policy");
+      expect(puts).toHaveLength(2);
+      const body = puts[1]?.body as Record<string, unknown>;
+      expect(body.rule_policy).toEqual({ client_rules: "keep" });
+      expect(body.update_gates).toEqual({ max_parse_error_ratio: 0.1 });
+    });
+
+    // Switch format from adblock -> hosts and verify format change is persisted.
+    fireEvent.click(screen.getByRole("combobox", { name: "Format" }));
+    const hostsOpt = await screen.findByRole("option", { name: "Hosts" });
+    fireEvent.pointerDown(hostsOpt);
+    fireEvent.mouseUp(hostsOpt);
+    fireEvent.click(hostsOpt);
+    expect(screen.getByText(/re-parses the feed's current source/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => {
+      const puts = api.calls.filter((c) => c.method === "PUT" && c.path === "/feeds/adblock-policy");
+      expect(puts).toHaveLength(3);
+      expect((puts[2]?.body as Record<string, unknown>).format).toBe("hosts");
+    });
+  });
+
+  it("shows feed delete cascade preview with bundles/profiles/provider exclusion and enforces LiveDeleteSection on providers and bundles (#1302)", async () => {
+    let feedRefsFail = true;
+    let bundleRefs: { uses: unknown[]; used_by: { kind: string; id: string; name?: string; field?: string; role: string; exists: boolean }[] } = {
+      uses: [],
+      used_by: [],
+    };
+    let bundleDeleteConflict = true;
+
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/feeds",
+        body: {
+          items: [
+            {
+              id: "prov-feed",
+              name: "Provider Feed",
+              provider: "prov-1",
+              file: "lists/ads.txt",
+              format: "adblock",
+              category: "privacy",
+              enabled: true,
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/feed-status", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/feeds/prov-feed/status", body: baseFeedStatus({ feed: "prov-feed", name: "Provider Feed", file: "lists/ads.txt" }) },
+      {
+        method: "GET",
+        path: "/feeds/prov-feed/resolved",
+        body: makeResolvedView(
+          { id: "prov-feed", name: "Provider Feed", provider: "prov-1", file: "lists/ads.txt", format: "adblock", category: "privacy", enabled: true },
+          { id: "prov-feed", name: "Provider Feed", provider: "prov-1", file: "lists/ads.txt", format: "adblock", category: "privacy", enabled: true },
+        ),
+      },
+      {
+        method: "GET",
+        path: "/references",
+        refuses: true,
+        body: (call: Call) => {
+          const kind = call.query.get("kind");
+          const id = call.query.get("id");
+          if (kind === "feed" && id === "prov-feed") {
+            if (feedRefsFail) return reply(503, { error: { code: "unavailable", message: "refs unavailable" } });
+            return {
+              uses: [],
+              used_by: [{ kind: "bundle", id: "blk-1", name: "Main Block", role: "member", exists: true }],
+            };
+          }
+          if (kind === "feed_provider" && id === "prov-1") {
+            return {
+              uses: [],
+              used_by: [{ kind: "feed", id: "prov-feed", name: "Provider Feed", role: "provider", exists: true }],
+            };
+          }
+          if (kind === "bundle" && id === "blk-1") {
+            return bundleRefs;
+          }
+          return { uses: [], used_by: [] };
+        },
+      },
+      { method: "DELETE", path: "/feeds/prov-feed", body: {} },
+      {
+        method: "GET",
+        path: "/feed-providers",
+        body: {
+          items: [
+            {
+              id: "prov-1",
+              name: "Used Provider",
+              module: "http",
+              enabled: true,
+              config: { url: "https://lists.example/a.txt" },
+              files: [],
+              exclude: [],
+              trigger: { kind: "dynamic" },
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/feed-providers/prov-1/resolved",
+        body: {
+          stored: { id: "prov-1", name: "Used Provider", module: "http", enabled: true, config: { url: "https://lists.example/a.txt" }, files: [], exclude: [], trigger: { kind: "dynamic" } },
+          effective: { id: "prov-1", name: "Used Provider", module: "http", enabled: true, config: { url: "https://lists.example/a.txt" }, files: [], exclude: [], trigger: { kind: "dynamic" } },
+          inherited: {},
+          sources: {},
+          applies: {},
+        },
+      },
+      { method: "GET", path: "/feed-providers/prov-1/status", body: { provider: "prov-1", name: "Used Provider", enabled: true, checking: false, failures_24h: 0 } },
+      { method: "GET", path: "/feed-providers/prov-1/discoveries", body: { pending: [] } },
+      {
+        method: "GET",
+        path: "/bundles",
+        body: {
+          items: [{ id: "blk-1", name: "Main Block", purpose: "block", feeds: [{ feed: "prov-feed" }] }],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/bundle-status", body: [] },
+      { method: "GET", path: "/bundles/blk-1/status", body: { id: "blk-1", name: "Main Block", purpose: "block", status: "ok", feeds: [], dry_run: false } },
+      { method: "GET", path: "/bundles/blk-1/versions", body: { items: [], next_cursor: null } },
+      {
+        method: "DELETE",
+        path: "/bundles/blk-1",
+        refuses: true,
+        body: () => {
+          if (bundleDeleteConflict) {
+            bundleDeleteConflict = false;
+            bundleRefs = {
+              uses: [],
+              used_by: [{ kind: "settings", id: "settings", field: "safety.category_defaults", role: "reference", exists: true }],
+            };
+            return reply(409, { error: { code: "in_use", message: "bundle is now referenced by safety settings" } });
+          }
+          return {};
+        },
+      },
+      {
+        method: "GET",
+        path: "/profiles",
+        body: {
+          items: [{ id: "default", name: "Default", block: ["blk-1"], allow: [] }],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/download-modules", body: [{ id: "http", lists_files: false, needs_secret: false }] },
+      { method: "GET", path: "/feed-formats", body: [] },
+      { method: "GET", path: "/feeds/prov-feed/summaries", body: [] },
+      { method: "GET", path: "/feeds/prov-feed/entries", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/sqs-queues", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/secrets", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/trust-stores", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/proxies", body: { items: [], next_cursor: null } },
+    ]);
+
+    // 1. Feed delete: unread refs block delete with Retry; retry loads cascade preview; cancel keeps feed; confirm deletes.
+    const feedView = renderLive("/feeds/prov-feed/settings");
+    expect(await screen.findByText("Could not check affected bundles")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Delete feed" })).toHaveAttribute("aria-disabled", "true");
+
+    feedRefsFail = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Delete feed" })).not.toHaveAttribute("aria-disabled");
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Delete feed" }));
+    expect(await screen.findByText(/Main Block/)).toBeInTheDocument();
+    expect(screen.getByText(/Affects 1 profile/i)).toBeInTheDocument();
+    expect(screen.getByText(/lists\/ads\.txt/)).toBeInTheDocument();
+
+    // Cancel keeps the feed.
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(api.calls.some((c) => c.method === "DELETE" && c.path === "/feeds/prov-feed")).toBe(false);
+
+    // Confirm deletes and reports cascade.
+    fireEvent.click(screen.getByRole("button", { name: "Delete feed" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Delete feed" }).at(-1)!);
+    await waitFor(() => {
+      expect(api.calls.some((c) => c.method === "DELETE" && c.path === "/feeds/prov-feed")).toBe(true);
+    });
+    feedView.unmount();
+
+    // 2. Provider delete is blocked when referenced by a feed.
+    const provView = renderLive("/providers/prov-1/settings");
+    const delProvBtn = await screen.findByRole("button", { name: "Delete provider" });
+    await waitFor(() => expect(delProvBtn).toHaveAttribute("aria-disabled", "true"));
+    act(() => delProvBtn.focus());
+    expect(screen.getByRole("tooltip")).toHaveTextContent(/In use by Feed "Provider Feed"/i);
+    provView.unmount();
+
+    // 3. Bundle delete when a reference is added right before submit (409) refreshes references and disables delete.
+    const bundleView = renderLive("/bundles/blk-1/settings");
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Delete bundle" })).not.toHaveAttribute("aria-disabled");
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Delete bundle" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm delete" }));
+
+    expect(await screen.findByText(/bundle is now referenced by safety settings/i)).toBeInTheDocument();
+    await waitFor(() => {
+      const btn = screen.getByRole("button", { name: "Delete bundle" });
+      expect(btn).toHaveAttribute("aria-disabled", "true");
+    });
+    bundleView.unmount();
+  });
+
+  it("discovers Suricata original signatures on first open, separates mixed extracted/original views, and resets cursors (#1277)", async () => {
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/feeds",
+        body: {
+          items: [
+            { id: "sig-only", name: "Payload Only IDS", format: "suricata", category: "security", enabled: true },
+            { id: "sig-mixed", name: "Mixed IDS", format: "suricata", category: "security", enabled: true },
+            { id: "sig-empty", name: "Empty IDS", format: "suricata", category: "security", enabled: true },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/feed-status", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/feeds/sig-only/status",
+        body: baseFeedStatus({
+          feed: "sig-only",
+          name: "Payload Only IDS",
+          totals: { dns: 0, ip: 0, browser: 0 },
+          original_signatures: 1,
+        }),
+      },
+      {
+        method: "GET",
+        path: "/feeds/sig-only/entries",
+        body: (call: Call) => {
+          if (call.query.get("rule_type") === "suricata") {
+            return {
+              items: [
+                {
+                  id: 101,
+                  key: "1:2000001",
+                  raw: 'alert http any any -> any any (content:"payload"; sid:2000001;)',
+                  rule_type: "suricata",
+                  kind: "original_signature",
+                  effect: "alert",
+                  source: "downloaded",
+                  first_run: 1,
+                  first_seen_at: "2026-12-19T10:00:00Z",
+                  last_seen_at: "2026-12-19T10:00:00Z",
+                  flags: 0,
+                  permanent_allow_eligible: false,
+                },
+              ],
+              next_cursor: null,
+            };
+          }
+          return { items: [], next_cursor: null };
+        },
+      },
+      {
+        method: "GET",
+        path: "/feeds/sig-mixed/status",
+        body: baseFeedStatus({
+          feed: "sig-mixed",
+          name: "Mixed IDS",
+          totals: { dns: 2, ip: 0, browser: 0 },
+          original_signatures: 1,
+        }),
+      },
+      {
+        method: "GET",
+        path: "/feeds/sig-mixed/entries",
+        body: (call: Call) => {
+          if (call.query.get("rule_type") === "suricata") {
+            return {
+              items: [
+                {
+                  id: 201,
+                  key: "1:2000002",
+                  raw: 'alert tls any any -> any any (tls.sni; content:"c2.example"; sid:2000002;)',
+                  rule_type: "suricata",
+                  kind: "original_signature",
+                  effect: "alert",
+                  source: "downloaded",
+                  first_run: 1,
+                  first_seen_at: "2026-12-19T10:00:00Z",
+                  last_seen_at: "2026-12-19T10:00:00Z",
+                  flags: 0,
+                  permanent_allow_eligible: false,
+                },
+              ],
+              next_cursor: null,
+            };
+          }
+          if (call.query.get("cursor") === "ext-p2") {
+            return {
+              items: [
+                {
+                  id: 12,
+                  key: "dns:b.example",
+                  raw: "b.example",
+                  rule_type: "dns",
+                  kind: "dns_exact",
+                  effect: "block",
+                  source: "downloaded",
+                  first_run: 1,
+                  first_seen_at: "2026-12-19T10:00:00Z",
+                  last_seen_at: "2026-12-19T10:00:00Z",
+                  flags: 0,
+                  permanent_allow_eligible: false,
+                },
+              ],
+              next_cursor: null,
+            };
+          }
+          return {
+            items: [
+              {
+                id: 11,
+                key: "dns:a.example",
+                raw: "a.example",
+                rule_type: "dns",
+                kind: "dns_exact",
+                effect: "block",
+                source: "downloaded",
+                first_run: 1,
+                first_seen_at: "2026-12-19T10:00:00Z",
+                last_seen_at: "2026-12-19T10:00:00Z",
+                flags: 0,
+                permanent_allow_eligible: false,
+              },
+            ],
+            next_cursor: "ext-p2",
+          };
+        },
+      },
+      {
+        method: "GET",
+        path: "/feeds/sig-empty/status",
+        body: baseFeedStatus({
+          feed: "sig-empty",
+          name: "Empty IDS",
+          totals: { dns: 0, ip: 0, browser: 0 },
+          original_signatures: 0,
+        }),
+      },
+      { method: "GET", path: "/feeds/sig-empty/entries", body: { items: [], next_cursor: null } },
+      { method: "GET", path: /^\/feeds\/[^/]+\/export-size$/, body: { entries: 1, file_bytes: 100, file_cap: 1000000, json_bytes: 200, body_cap: 32000000 } },
+      { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
+    ]);
+
+    // 1. Payload-only Suricata feed defaults straight to original signatures.
+    const onlyView = renderLive("/feeds/sig-only/records");
+    expect(await screen.findByText(/sid:2000001/)).toBeInTheDocument();
+    expect(screen.queryByText("No matching records.")).not.toBeInTheDocument();
+    onlyView.unmount();
+
+    // 2. Mixed Suricata feed surfaces extracted page 1 -> page 2, then switches to originals without carrying extracted cursor.
+    const mixedView = renderLive("/feeds/sig-mixed/records");
+    expect(await screen.findByText("a.example")).toBeInTheDocument();
+    expect(screen.getByText(/1 original Suricata signature is stored separately/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Next records page" }));
+    expect(await screen.findByText("b.example")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "View original signatures" }));
+    expect(await screen.findByText(/sid:2000002/)).toBeInTheDocument();
+    const suriCall = api.calls.find(
+      (c) => c.method === "GET" && c.path === "/feeds/sig-mixed/entries" && c.query.get("rule_type") === "suricata",
+    );
+    expect(suriCall?.query.get("cursor")).toBeNull();
+    mixedView.unmount();
+
+    // 3. Genuinely empty Suricata feed shows No matching records.
+    const emptyView = renderLive("/feeds/sig-empty/records");
+    expect(await screen.findByText("No matching records.")).toBeInTheDocument();
+    emptyView.unmount();
+  });
+
+  it("displays expiring and indefinite retained records, warns on large export sizes, and supports cancellable/retryable exports (#1305)", async () => {
+    let exportMode: "hang" | "429" | "ok" = "hang";
+    const origFetch = globalThis.fetch;
+
+    mockApi([
+      {
+        method: "GET",
+        path: "/feeds",
+        body: {
+          items: [{ id: "agg-feed", name: "Aggregate Feed", format: "adblock", category: "privacy", enabled: true }],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/feed-status", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/feeds/agg-feed/status", body: baseFeedStatus({ feed: "agg-feed", name: "Aggregate Feed" }) },
+      {
+        method: "GET",
+        path: "/feeds/agg-feed/export-size",
+        body: {
+          entries: 250000,
+          file_bytes: 12 * 1024 * 1024,
+          file_cap: 8 * 1024 * 1024,
+          json_bytes: 50 * 1024 * 1024,
+          body_cap: 256 * 1024 * 1024,
+        },
+      },
+      {
+        method: "GET",
+        path: "/feeds/agg-feed/entries",
+        body: {
+          items: [
+            {
+              id: 1,
+              key: "dns:expiring.example",
+              raw: "||expiring.example^",
+              rule_type: "dns",
+              kind: "dns_subdomains",
+              effect: "block",
+              source: "downloaded",
+              first_run: 1,
+              first_seen_at: "2026-12-01T10:00:00Z",
+              last_seen_at: "2026-12-10T10:00:00Z",
+              dropped_at: "2026-12-11T10:00:00Z",
+              expires_at: "2026-12-25T10:00:00Z",
+              flags: 0,
+              permanent_allow_eligible: false,
+            },
+            {
+              id: 2,
+              key: "dns:forever.example",
+              raw: "||forever.example^",
+              rule_type: "dns",
+              kind: "dns_subdomains",
+              effect: "block",
+              source: "downloaded",
+              first_run: 1,
+              first_seen_at: "2026-12-01T10:00:00Z",
+              last_seen_at: "2026-12-10T10:00:00Z",
+              dropped_at: "2026-12-12T10:00:00Z",
+              expires_at: null,
+              flags: 0,
+              permanent_allow_eligible: false,
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/feeds/agg-feed/export",
+        refuses: true,
+        body: () => {
+          if (exportMode === "429") {
+            return reply(429, { error: { code: "rate_limited", message: "another export is already running" } });
+          }
+          if (exportMode === "hang") {
+            return new Promise(() => {
+              // Stays pending until aborted by Cancel export.
+            });
+          }
+          return "||expiring.example^\n||forever.example^\n";
+        },
+      },
+      { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
+    ]);
+
+    // Intercept abort signal on hanging /export request so AbortController rejects promptly in JSDOM.
+    const mockedFetch = globalThis.fetch;
+    globalThis.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+      const req = input instanceof Request ? input : new Request(input, init);
+      if (req.url.includes("/feeds/agg-feed/export?") && exportMode === "429") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ error: { code: "rate_limited", message: "another export is already running" } }),
+            { status: 429, headers: { "Content-Type": "application/json", "Retry-After": "15" } },
+          ),
+        );
+      }
+      if (req.url.includes("/feeds/agg-feed/export?") && exportMode === "hang") {
+        return new Promise<Response>((_resolve, reject) => {
+          const onAbort = () => reject(new DOMException("The operation was aborted.", "AbortError"));
+          if (req.signal.aborted) {
+            onAbort();
+            return;
+          }
+          req.signal.addEventListener("abort", onAbort, { once: true });
+        });
+      }
+      return mockedFetch(input, init);
+    };
+
+    try {
+      renderLive("/feeds/agg-feed/records");
+
+      // 1. Both expiring and indefinite retained entries show when they left the source.
+      expect(await screen.findByText("||expiring.example^")).toBeInTheDocument();
+      expect(screen.getAllByText(/Left source/i)).toHaveLength(2);
+      expect(screen.getByText(/kept indefinitely/i)).toBeInTheDocument();
+      expect(await screen.findByText(/Export exceeds reimport limits/i)).toBeInTheDocument();
+
+      // 2. Starting an export disables both buttons and supports cancellation.
+      fireEvent.click(screen.getByRole("button", { name: "Export list" }));
+      expect(await screen.findByRole("button", { name: "Cancel export" })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Exporting list…" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Export JSON" })).toBeDisabled();
+
+      fireEvent.click(screen.getByRole("button", { name: "Cancel export" }));
+      expect(await screen.findByText("Export cancelled.")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Export list" })).toBeEnabled();
+
+      // 3. 429 busy response surfaces retry-after and recovers on Retry export.
+      exportMode = "429";
+      fireEvent.click(screen.getByRole("button", { name: "Export JSON" }));
+      expect(await screen.findByText(/another export is already running/i)).toBeInTheDocument();
+      expect(screen.getByText(/Try again in 15\s*s/i)).toBeInTheDocument();
+
+      exportMode = "ok";
+      const createUrlOrig = URL.createObjectURL;
+      const revokeUrlOrig = URL.revokeObjectURL;
+      URL.createObjectURL = () => "blob:test-export";
+      URL.revokeObjectURL = () => undefined;
+      try {
+        fireEvent.click(screen.getByRole("button", { name: "Retry export" }));
+        expect(await screen.findByText("JSON export downloaded.")).toBeInTheDocument();
+      } finally {
+        URL.createObjectURL = createUrlOrig;
+        URL.revokeObjectURL = revokeUrlOrig;
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("links only matching feed_held alert, pins accept/discard target across newer runs, and respects in-flight accept and actions (#1301)", async () => {
+    let pending: Record<string, unknown> | null = {
+      run: 42,
+      status: "held",
+      gate: "change_limit",
+      blob: "blob-42",
+      actions: ["accept", "discard", "check_now"],
+      changes: [],
+      next: { kind: "wait", explanation: "Waiting for confirmation" },
+      regate_queued: false,
+      accept: null,
+    };
+
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/feeds",
+        body: {
+          items: [
+            {
+              id: "prov-held",
+              name: "Held Feed",
+              provider: "prov-a",
+              file: "list.txt",
+              format: "adblock",
+              category: "security",
+              enabled: true,
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/feed-status", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/feeds/prov-held/status",
+        body: () =>
+          baseFeedStatus({
+            feed: "prov-held",
+            name: "Held Feed",
+            pending_update: pending as FeedStatus["pending_update"],
+          }),
+      },
+      {
+        method: "GET",
+        path: "/alerts",
+        body: {
+          items: [
+            { id: 10, kind: "feed_down", area: "health", state: "open", severity: "warning", title: "Feed down", feed: "prov-held", count: 1, first_seen: "2026-12-19T09:00:00Z", last_seen: "2026-12-19T09:00:00Z", details: {} },
+            { id: 11, kind: "feed_held", area: "lists", state: "open", severity: "warning", title: "Old held run", feed: "prov-held", count: 1, first_seen: "2026-12-19T09:30:00Z", last_seen: "2026-12-19T09:30:00Z", details: { run: 40 } },
+            { id: 12, kind: "feed_held", area: "lists", state: "open", severity: "warning", title: "Run 42 held", feed: "prov-held", count: 1, first_seen: "2026-12-19T10:00:00Z", last_seen: "2026-12-19T10:00:00Z", details: { run: 42 } },
+          ],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "POST",
+        path: "/feeds/prov-held/runs/42/accept",
+        refuses: true,
+        body: () => reply(409, { error: { code: "superseded", message: "run #42 was superseded by run #43" } }),
+      },
+      { method: "POST", path: "/feed-providers/prov-a/check", body: { accepted: true } },
+      { method: "GET", path: "/feeds/prov-held/summaries", body: [] },
+      { method: "GET", path: "/feeds/prov-held/entries", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
+    ]);
+
+    const { qc } = renderLive("/feeds/prov-held");
+
+    // 1. Alert link targets ONLY alert #12 (feed_held matching run 42), ignoring feed_down (#10) and run #40 (#11).
+    const alertLink = await screen.findByRole("link", { name: "View alert" });
+    expect(alertLink.getAttribute("href")).toContain("/alerts/12");
+
+    // 2. Open Accept confirmation for run 42, then newer run 43 arrives before submit.
+    fireEvent.click(screen.getByRole("button", { name: "Accept update" }));
+    expect(await screen.findByText(/Apply run #42/i)).toBeInTheDocument();
+
+    pending = {
+      ...pending,
+      run: 43,
+      blob: "blob-43",
+    };
+    await act(async () => {
+      await qc.invalidateQueries({ queryKey: qk.feed("prov-held", "status") });
+    });
+
+    expect(await screen.findByText(/A newer pending update \(run #43\) arrived/i)).toBeInTheDocument();
+    fireEvent.click(screen.getAllByRole("button", { name: "Accept update" }).at(-1)!);
+
+    await waitFor(() => {
+      const acceptCall = api.calls.find((c) => c.method === "POST" && c.path === "/feeds/prov-held/runs/42/accept");
+      expect(acceptCall?.body).toEqual({ blob: "blob-42" });
+    });
+    expect(api.calls.some((c) => c.path.includes("/runs/43/accept"))).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+
+    // 3. When accept is queued/running and discard is omitted from actions, Accept is disabled and Check provider now works.
+    pending = {
+      run: 43,
+      status: "held",
+      gate: "change_limit",
+      blob: "blob-43",
+      actions: ["accept", "check_now"],
+      changes: [],
+      next: { kind: "wait", explanation: "Applying" },
+      regate_queued: false,
+      accept: "queued",
+    };
+    await act(async () => {
+      await qc.invalidateQueries({ queryKey: qk.feed("prov-held", "status") });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Accept update" })).toHaveAttribute("aria-disabled", "true");
+    });
+    expect(screen.queryByRole("button", { name: "Discard update" })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Check provider now" }));
+    await waitFor(() => {
+      expect(api.calls.some((c) => c.method === "POST" && c.path === "/feed-providers/prov-a/check")).toBe(true);
+    });
   });
 });

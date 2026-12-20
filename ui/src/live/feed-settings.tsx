@@ -1,20 +1,23 @@
 import { useId, useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { ListFilter, ShieldCheck, Trash2 } from "lucide-react";
+import { ListFilter, ShieldAlert, ShieldCheck, Trash2 } from "lucide-react";
 import { errorMessage } from "@/api/errors";
-import { useDeleteEntity, useSaveEntity } from "@/api/queries/entities";
+import { useReferences } from "@/api/queries/core";
+import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
-import { useFeedResolved } from "@/api/queries/lists";
-import type { Category, DomainsAs, FeedFormat, Mode } from "@/api/schema";
+import { useDownloadModules, useFeedFormats, useFeedResolved } from "@/api/queries/lists";
+import type { Category, DomainsAs, FeedFormat, Mode, PolicyOption, RulePolicy } from "@/api/schema";
 import type {
   FeedDef,
   FeedStatus,
+  FormatInfo,
   FormatOptions,
   Modes,
   ModeSpec,
   ResolvedView,
   UpdateGates,
 } from "@/api/types";
+import { FEED_FORMATS, formatsNote, moduleFormats } from "@/lib/feed-formats";
 import { CATEGORY, DOMAINS_AS, FEED_MODE, RULE_TYPE } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { parseCoreDuration } from "@/lib/duration";
@@ -30,9 +33,11 @@ import {
   SettingLabel,
   SettingsGroup,
   Toggle,
+  UnavailableAction,
   editMark,
 } from "../../console/primitives";
-import { type Go } from "../../console/routes";
+import { fmt, type Go } from "../../console/routes";
+import { feedFormatLabel } from "./download-url";
 import {
   composeFeedSettingsSave,
   fetchFeedResolved,
@@ -52,6 +57,7 @@ export const RESET_FIELD = Symbol("reset-feed-field");
 export type FieldDraft<T> = T | typeof RESET_FIELD;
 
 export type FeedModeKey = "dns" | "ip" | "browser" | "suricata";
+export type RulePolicyKey = "redirects" | "client_rules" | "browser_changes";
 export type GateKey = keyof UpdateGates;
 type GateKind = "percent" | "nullable_percent" | "int" | "nullable_int" | "duration";
 
@@ -182,6 +188,43 @@ const MODE_SHORT_LABELS: Record<FeedModeKey, string> = {
   suricata: "IDS",
 };
 
+interface RulePolicySpec {
+  key: RulePolicyKey;
+  governs: "dns" | "browser";
+  label: string;
+  help: string;
+}
+
+const RULE_POLICY_SPECS: readonly RulePolicySpec[] = [
+  {
+    key: "redirects",
+    governs: "dns",
+    label: "Redirects",
+    help: "Hosts lines mapping a name to an address and $dnsrewrite rules that return records. Keep lets this feed answer names with addresses no upstream sent; Drop ignores those rules.",
+  },
+  {
+    key: "client_rules",
+    governs: "dns",
+    label: "Client-specific rules",
+    help: "Rules with $client or $ctag modifiers that apply differently per client. Keep applies per-client rules; Drop ignores them.",
+  },
+  {
+    key: "browser_changes",
+    governs: "browser",
+    label: "Browser scriptlets and changes",
+    help: "Browser rules that inject scripts or CSS (##+js, #$#, :style()), modify requests/responses ($redirect, $csp, $removeparam), or add browser exceptions. Has no effect while Browser rules are Not stored.",
+  },
+];
+
+const POLICY_OPTIONS: { value: PolicyOption; label: string }[] = [
+  { value: "keep", label: "Keep" },
+  { value: "drop", label: "Drop" },
+];
+
+const POLICY_LABEL: Record<PolicyOption, string> = {
+  keep: "Keep",
+  drop: "Drop",
+};
 export function ratioToPercentString(ratio: number | null | undefined): string {
   if (ratio == null || !Number.isFinite(ratio)) return "";
   return String(Number((ratio * 100).toFixed(8)));
@@ -234,8 +277,10 @@ export interface FeedSettingsDraft {
   name?: string;
   enabled?: boolean;
   category?: Category;
+  format?: FeedFormat;
   domainsAs?: FieldDraft<DomainsAs>;
   strictHostnames?: FieldDraft<boolean>;
+  rulePolicy?: Partial<Record<RulePolicyKey, FieldDraft<PolicyOption>>>;
   gates?: Partial<Record<GateKey, FieldDraft<string>>>;
   modes?: Partial<Record<FeedModeKey, FieldDraft<{ mode: Mode; expire_after: string }>>>;
 }
@@ -248,8 +293,10 @@ export interface FeedPolicyLayers {
 
 export interface FeedSettingsValidationOptions {
   format: FeedFormat | undefined;
+  savedFormat?: FeedFormat;
   isManual: boolean;
   applicable?: FeedStatus["applicable"];
+  formatInfo?: FormatInfo;
 }
 
 export function resolveFeedLayers(view: ResolvedView): FeedPolicyLayers {
@@ -260,14 +307,31 @@ export function resolveFeedLayers(view: ResolvedView): FeedPolicyLayers {
   };
 }
 
+function savedApplicableFor(
+  format: FeedFormat | undefined,
+  savedFormat: FeedFormat | undefined,
+  applicable: FeedStatus["applicable"] | undefined,
+): FeedStatus["applicable"] | undefined {
+  if (!applicable) return undefined;
+  if (savedFormat !== undefined && format !== savedFormat) return undefined;
+  return applicable;
+}
+
 export function applicableModesForFeed(
   format: FeedFormat | undefined,
   applicable: FeedStatus["applicable"] | undefined,
+  formatInfo?: FormatInfo,
+  savedFormat?: FeedFormat,
 ): FeedModeKey[] {
+  const savedApp = savedApplicableFor(format, savedFormat, applicable);
   const check = (key: FeedModeKey, fallback: boolean): boolean => {
     const path = `modes.${key}`;
-    if (applicable && Object.hasOwn(applicable, path)) {
-      return Boolean(applicable[path]?.applies);
+    if (savedApp && Object.hasOwn(savedApp, path)) {
+      return Boolean(savedApp[path]?.applies);
+    }
+    if (formatInfo) {
+      if (key === "suricata") return formatInfo.original_signatures;
+      return formatInfo.produces.includes(key);
     }
     return fallback;
   };
@@ -282,16 +346,89 @@ export function applicableModesForFeed(
 export function domainsAsApplies(
   format: FeedFormat | undefined,
   applicable: FeedStatus["applicable"] | undefined,
+  formatInfo?: FormatInfo,
+  savedFormat?: FeedFormat,
 ): boolean {
-  if (applicable && Object.hasOwn(applicable, "format_options.domains_as")) {
-    return Boolean(applicable["format_options.domains_as"]?.applies);
+  const savedApp = savedApplicableFor(format, savedFormat, applicable);
+  if (savedApp && Object.hasOwn(savedApp, "format_options.domains_as")) {
+    return Boolean(savedApp["format_options.domains_as"]?.applies);
+  }
+  if (formatInfo) {
+    return formatInfo.options.includes("domains_as");
   }
   return format === "plain";
 }
 
+function formatSupportsPolicy(
+  format: FeedFormat | undefined,
+  key: RulePolicyKey,
+  formatInfo?: FormatInfo,
+): boolean {
+  if (formatInfo) return formatInfo.policy_options.includes(key);
+  if (format === "adblock") return true;
+  if (format === "hosts") return key === "redirects";
+  return false;
+}
+
+export interface PolicyApplicability {
+  spec: RulePolicySpec;
+  applies: boolean;
+  reason?: string;
+}
+
+function resolvePolicyApplicability(
+  spec: RulePolicySpec,
+  format: FeedFormat | undefined,
+  savedApp: FeedStatus["applicable"] | undefined,
+  modeChanged: boolean,
+  formatInfo: FormatInfo | undefined,
+  governingMode: Mode,
+): PolicyApplicability | null {
+  const path = `rule_policy.${spec.key}`;
+  if (!formatSupportsPolicy(format, spec.key, formatInfo)) {
+    return savedApp && !modeChanged && savedApp[path]?.applies ? { spec, applies: true } : null;
+  }
+  if (savedApp && !modeChanged && Object.hasOwn(savedApp, path)) {
+    const entry = savedApp[path];
+    return { spec, applies: Boolean(entry?.applies), reason: entry?.reason ?? undefined };
+  }
+  if (governingMode === "drop") {
+    const ruleName = spec.governs === "browser" ? "browser" : "DNS";
+    return { spec, applies: false, reason: `The feed drops its ${ruleName} rules` };
+  }
+  return { spec, applies: true };
+}
+
+export function policyApplicabilityForFeed(
+  format: FeedFormat | undefined,
+  layers: FeedPolicyLayers,
+  draft: FeedSettingsDraft,
+  options: FeedSettingsValidationOptions,
+): PolicyApplicability[] {
+  const savedApp = savedApplicableFor(format, options.savedFormat, options.applicable);
+  const modeOf = (key: "dns" | "browser"): Mode => {
+    const inherited = modeSpecValue(layers.inherited.modes?.[key], key === "browser" ? "drop" : "replace");
+    const eff = modeSpecValue(layers.effective.modes?.[key], inherited.mode);
+    return resolveFieldValue(draft.modes?.[key], eff, inherited).mode;
+  };
+  const out: PolicyApplicability[] = [];
+  for (const spec of RULE_POLICY_SPECS) {
+    const entry = resolvePolicyApplicability(
+      spec,
+      format,
+      savedApp,
+      draft.modes?.[spec.governs] !== undefined,
+      options.formatInfo,
+      modeOf(spec.governs),
+    );
+    if (entry) out.push(entry);
+  }
+  return out;
+}
+
 function isStoredOverride(
   stored: FeedDef,
-  section: "format_options" | "update_gates" | "modes",
+  section: "format_options" | "rule_policy" | "update_gates" | "modes",
   key: string,
 ): boolean {
   const container = stored[section];
@@ -402,7 +539,7 @@ function validateModeExpiries(
   options: FeedSettingsValidationOptions,
   errors: Record<string, string>,
 ) {
-  for (const key of applicableModesForFeed(options.format, options.applicable)) {
+  for (const key of applicableModesForFeed(options.format, options.applicable, options.formatInfo, options.savedFormat)) {
     const inherited = modeSpecValue(layers.inherited.modes?.[key], key === "browser" ? "drop" : "replace");
     const eff = modeSpecValue(layers.effective.modes?.[key], inherited.mode);
     const current = resolveFieldValue(draft.modes?.[key], eff, inherited);
@@ -438,16 +575,40 @@ function applyFormatOptionsDraft(
   stored: FormatOptions | undefined,
   draft: FeedSettingsDraft,
   allowDomainsAs: boolean,
+  formatChanged: boolean,
 ): FormatOptions | undefined {
-  if (draft.domainsAs === undefined && draft.strictHostnames === undefined) return stored;
+  const stripDomainsAs = formatChanged && !allowDomainsAs && stored?.domains_as !== undefined;
+  if (draft.domainsAs === undefined && draft.strictHostnames === undefined && !stripDomainsAs) return stored;
   let next: FormatOptions = { ...stored };
-  if (allowDomainsAs) {
+  if (stripDomainsAs) {
+    next = omitKey(next, "domains_as");
+  } else if (allowDomainsAs) {
     if (draft.domainsAs === RESET_FIELD) next = omitKey(next, "domains_as");
     else if (draft.domainsAs !== undefined) next.domains_as = draft.domainsAs;
   }
   if (draft.strictHostnames === RESET_FIELD) next = omitKey(next, "strict_hostnames");
   else if (draft.strictHostnames !== undefined) next.strict_hostnames = draft.strictHostnames;
   return pruneEmpty(next);
+}
+
+function applyRulePolicyDraft(
+  stored: RulePolicy | undefined,
+  draftPolicy: FeedSettingsDraft["rulePolicy"],
+): RulePolicy | undefined {
+  if (!draftPolicy || Object.keys(draftPolicy).length === 0) return stored;
+  let next: RulePolicy = { ...stored };
+  let touched = false;
+  for (const spec of RULE_POLICY_SPECS) {
+    const val = draftPolicy[spec.key];
+    if (val === undefined) continue;
+    touched = true;
+    if (val === RESET_FIELD) {
+      next = omitKey(next, spec.key);
+    } else {
+      next = { ...next, [spec.key]: val };
+    }
+  }
+  return touched ? pruneEmpty(next) : stored;
 }
 
 function parseGatePayloadValue(kind: GateKind, raw: string): number | string | null | undefined {
@@ -522,6 +683,16 @@ function applyModesDraft(
   return touched ? pruneEmpty(next) : stored;
 }
 
+function updateOptionalSection<K extends "format_options" | "rule_policy" | "update_gates" | "modes">(
+  target: FeedDef,
+  key: K,
+  prevValue: FeedDef[K],
+  nextValue: FeedDef[K],
+): FeedDef {
+  if (nextValue === prevValue) return target;
+  return nextValue === undefined ? omitKey(target, key) : { ...target, [key]: nextValue };
+}
+
 /**
  * Applies only the fields edited or reset in `draft` onto `stored`, preserving all untouched
  * stored overrides (including `rule_policy`, explicit `null` overrides, and untouched gates/modes)
@@ -536,28 +707,44 @@ export function applyFeedSettingsDraft(
   if (draft.name !== undefined) next.name = draft.name.trim();
   if (draft.enabled !== undefined) next.enabled = draft.enabled;
   if (draft.category !== undefined) next.category = draft.category;
+  const formatChanged = draft.format !== undefined && draft.format !== stored.format;
+  if (draft.format !== undefined) next.format = draft.format;
 
-  const allowDomainsAs = domainsAsApplies(options.format, options.applicable);
-  const nextFormatOptions = applyFormatOptionsDraft(stored.format_options, draft, allowDomainsAs);
-  if (nextFormatOptions !== stored.format_options) {
-    next =
-      nextFormatOptions === undefined
-        ? omitKey(next, "format_options")
-        : { ...next, format_options: nextFormatOptions };
-  }
+  const effectiveFormat = draft.format ?? options.format;
+  const allowDomainsAs = domainsAsApplies(effectiveFormat, options.applicable, options.formatInfo, options.savedFormat);
+  const nextFormatOptions = applyFormatOptionsDraft(stored.format_options, draft, allowDomainsAs, formatChanged);
+  next = updateOptionalSection(next, "format_options", stored.format_options, nextFormatOptions);
+
+  const nextRulePolicy = applyRulePolicyDraft(stored.rule_policy, draft.rulePolicy);
+  next = updateOptionalSection(next, "rule_policy", stored.rule_policy, nextRulePolicy);
 
   const nextGates = applyUpdateGatesDraft(stored.update_gates, draft.gates, options.isManual);
-  if (nextGates !== stored.update_gates) {
-    next = nextGates === undefined ? omitKey(next, "update_gates") : { ...next, update_gates: nextGates };
-  }
+  next = updateOptionalSection(next, "update_gates", stored.update_gates, nextGates);
 
-  const modeKeys = applicableModesForFeed(options.format, options.applicable);
+  const modeKeys = applicableModesForFeed(effectiveFormat, options.applicable, options.formatInfo, options.savedFormat);
   const nextModes = applyModesDraft(stored.modes, draft.modes, modeKeys);
-  if (nextModes !== stored.modes) {
-    next = nextModes === undefined ? omitKey(next, "modes") : { ...next, modes: nextModes };
-  }
+  next = updateOptionalSection(next, "modes", stored.modes, nextModes);
 
   return next;
+}
+
+function defaultPolicyAction(key: RulePolicyKey, isManual: boolean): PolicyOption {
+  if (key === "browser_changes") return "keep";
+  return isManual ? "keep" : "drop";
+}
+
+function isRulePolicyDirty(
+  layers: FeedPolicyLayers,
+  draft: FeedSettingsDraft,
+  options: FeedSettingsValidationOptions,
+): boolean {
+  return RULE_POLICY_SPECS.some((spec) => {
+    const fallback = defaultPolicyAction(spec.key, options.isManual);
+    const inherited = layers.inherited.rule_policy?.[spec.key] ?? fallback;
+    const eff = layers.effective.rule_policy?.[spec.key] ?? inherited;
+    const storedOverride = isStoredOverride(layers.stored, "rule_policy", spec.key);
+    return isFieldEdited(draft.rulePolicy?.[spec.key], storedOverride, (v) => v === eff);
+  });
 }
 
 function isFormatOptionsDirty(
@@ -568,7 +755,7 @@ function isFormatOptionsDirty(
   const inheritedDomainsAs = layers.inherited.format_options?.domains_as ?? "exact";
   const effDomainsAs = layers.effective.format_options?.domains_as ?? inheritedDomainsAs;
   if (
-    domainsAsApplies(options.format, options.applicable) &&
+    domainsAsApplies(options.format, options.applicable, options.formatInfo, options.savedFormat) &&
     isFieldEdited(draft.domainsAs, isStoredOverride(layers.stored, "format_options", "domains_as"), (v) => v === effDomainsAs)
   ) {
     return true;
@@ -599,7 +786,7 @@ function isModesDirty(
   draft: FeedSettingsDraft,
   options: FeedSettingsValidationOptions,
 ): boolean {
-  return applicableModesForFeed(options.format, options.applicable).some((key) => {
+  return applicableModesForFeed(options.format, options.applicable, options.formatInfo, options.savedFormat).some((key) => {
     const inherited = modeSpecValue(layers.inherited.modes?.[key], key === "browser" ? "drop" : "replace");
     const eff = modeSpecValue(layers.effective.modes?.[key], inherited.mode);
     const storedOverride = isStoredOverride(layers.stored, "modes", key);
@@ -616,9 +803,11 @@ export function isFeedSettingsDirty(
   if (draft.name !== undefined && draft.name.trim() !== (feed.name ?? "").trim()) return true;
   if (draft.enabled !== undefined && draft.enabled !== (feed.enabled !== false)) return true;
   if (draft.category !== undefined && draft.category !== (feed.category ?? "mixed")) return true;
+  if (draft.format !== undefined && draft.format !== feed.format) return true;
   const specs = options.isManual ? MANUAL_GATE_SPECS : GATE_SPECS;
   return (
     isFormatOptionsDirty(layers, draft, options) ||
+    isRulePolicyDirty(layers, draft, options) ||
     isGatesDirty(layers, draft, specs) ||
     isModesDirty(layers, draft, options)
   );
@@ -829,6 +1018,109 @@ function FeedModesGroup({
   );
 }
 
+function FeedRulePolicyGroup({
+  policies,
+  isManual,
+  layers,
+  draftPolicy,
+  fieldErrors,
+  open,
+  onClearField,
+  onUpdatePolicy,
+}: Readonly<{
+  policies: readonly PolicyApplicability[];
+  isManual: boolean;
+  layers: FeedPolicyLayers;
+  draftPolicy: FeedSettingsDraft["rulePolicy"];
+  fieldErrors: Record<string, string>;
+  open: boolean | undefined;
+  onClearField: (path: string) => void;
+  onUpdatePolicy: (updater: (prev: FeedSettingsDraft["rulePolicy"]) => FeedSettingsDraft["rulePolicy"]) => void;
+}>) {
+  if (policies.length === 0) return null;
+  const summaryParts = policies
+    .filter((p) => p.applies)
+    .map(({ spec }) => {
+      const fallback = defaultPolicyAction(spec.key, isManual);
+      const inherited = layers.inherited.rule_policy?.[spec.key] ?? fallback;
+      const eff = layers.effective.rule_policy?.[spec.key] ?? inherited;
+      const val = resolveFieldValue(draftPolicy?.[spec.key], eff, inherited);
+      return `${spec.label}: ${POLICY_LABEL[val]}`;
+    });
+
+  return (
+    <SettingsGroup
+      title="Rule policy"
+      icon={ShieldAlert}
+      summary={summaryParts.join(" · ") || "No active policies"}
+      open={open}
+    >
+      {fieldErrors.rule_policy && (
+        <Note severity="warning">
+          <p>{fieldErrors.rule_policy}</p>
+        </Note>
+      )}
+      {policies.map(({ spec, applies, reason }) => {
+        const fallback = defaultPolicyAction(spec.key, isManual);
+        const inherited = layers.inherited.rule_policy?.[spec.key] ?? fallback;
+        const eff = layers.effective.rule_policy?.[spec.key] ?? inherited;
+        const draftVal = draftPolicy?.[spec.key];
+        const value = resolveFieldValue(draftVal, eff, inherited);
+        const storedOverride = isStoredOverride(layers.stored, "rule_policy", spec.key);
+        const edited = isFieldEdited(draftVal, storedOverride, (v) => v === eff);
+        const overridden = fieldIsOverridden(draftVal, storedOverride, edited);
+
+        if (!applies) {
+          return (
+            <div key={spec.key} className="field">
+              <span>{spec.label}</span>
+              <small>{reason ?? "Does not apply with the current rule handling settings."}</small>
+            </div>
+          );
+        }
+
+        return (
+          <InheritedField
+            key={spec.key}
+            label={spec.label}
+            help={spec.help}
+            baseline={POLICY_LABEL[inherited]}
+            reset={
+              overridden
+                ? () => {
+                    onClearField(`rule_policy.${spec.key}`);
+                    onUpdatePolicy((prev) =>
+                      storedOverride ? { ...prev, [spec.key]: RESET_FIELD } : omitKey({ ...prev }, spec.key),
+                    );
+                  }
+                : undefined
+            }
+          >
+            <div className="field">
+              <Choice
+                label={spec.label}
+                value={value}
+                edited={edited}
+                options={POLICY_OPTIONS}
+                onChange={(nextVal) => {
+                  onClearField(`rule_policy.${spec.key}`);
+                  const action = nextVal as PolicyOption;
+                  onUpdatePolicy((prev) =>
+                    !storedOverride && action === eff
+                      ? omitKey({ ...prev }, spec.key)
+                      : { ...prev, [spec.key]: action },
+                  );
+                }}
+              />
+              <FieldError message={fieldErrors[`rule_policy.${spec.key}`]} />
+            </div>
+          </InheritedField>
+        );
+      })}
+    </SettingsGroup>
+  );
+}
+
 function FeedSettingsForm({
   feed,
   status,
@@ -844,6 +1136,9 @@ function FeedSettingsForm({
   const qc = useQueryClient();
   const { notify } = useLiveSession();
   const saveFeed = useSaveEntity("feeds");
+  const formatsQuery = useFeedFormats();
+  const providersQuery = useEntities("feed-providers", { enabled: Boolean(feed.provider) });
+  const modulesQuery = useDownloadModules({ enabled: Boolean(feed.provider) });
   const liveLayers = useMemo(() => resolveFeedLayers(resolved), [resolved]);
   const [editSnapshot, setEditSnapshot] = useState<{
     base: IntentBaseline<FeedDef>;
@@ -858,9 +1153,34 @@ function FeedSettingsForm({
   const layers = editSnapshot?.layers ?? liveLayers;
   const activeFeed = editSnapshot?.feed ?? feed;
   const isManual = !activeFeed.provider;
+  const activeFormat = draft.format ?? activeFeed.format;
+  const activeFormatInfo = useMemo(
+    () => formatsQuery.data?.find((f) => f.format === activeFormat),
+    [formatsQuery.data, activeFormat],
+  );
+  const providerMod = useMemo(() => {
+    if (!activeFeed.provider) return undefined;
+    const prov = providersQuery.data?.find((p) => p.id === activeFeed.provider);
+    if (!prov?.module) return undefined;
+    return modulesQuery.data?.find((m) => m.id === prov.module);
+  }, [activeFeed.provider, providersQuery.data, modulesQuery.data]);
+  const allowedFormats = useMemo(() => {
+    const list = activeFeed.provider ? moduleFormats(providerMod) : FEED_FORMATS;
+    const withCurrent =
+      activeFeed.format && !list.includes(activeFeed.format) ? [activeFeed.format, ...list] : list;
+    return withCurrent.map((value) => ({ value, label: feedFormatLabel(value) }));
+  }, [activeFeed.provider, activeFeed.format, providerMod]);
+  const moduleFormatHint = activeFeed.provider ? formatsNote(providerMod) : null;
+
   const validationOptions = useMemo<FeedSettingsValidationOptions>(
-    () => ({ format: activeFeed.format, isManual, applicable: status?.applicable }),
-    [activeFeed.format, isManual, status?.applicable],
+    () => ({
+      format: activeFormat,
+      savedFormat: activeFeed.format,
+      isManual,
+      applicable: status?.applicable,
+      formatInfo: activeFormatInfo,
+    }),
+    [activeFormat, activeFeed.format, isManual, status?.applicable, activeFormatInfo],
   );
 
   const clientErrors = useMemo(
@@ -874,10 +1194,14 @@ function FeedSettingsForm({
     [activeFeed, layers, draft, validationOptions],
   );
 
-  const showDomainsAs = domainsAsApplies(activeFeed.format, status?.applicable);
+  const showDomainsAs = domainsAsApplies(activeFormat, status?.applicable, activeFormatInfo, activeFeed.format);
   const applicableModes = useMemo(
-    () => applicableModesForFeed(activeFeed.format, status?.applicable),
-    [activeFeed.format, status?.applicable],
+    () => applicableModesForFeed(activeFormat, status?.applicable, activeFormatInfo, activeFeed.format),
+    [activeFormat, status?.applicable, activeFormatInfo, activeFeed.format],
+  );
+  const policyEntries = useMemo(
+    () => policyApplicabilityForFeed(activeFormat, layers, draft, validationOptions),
+    [activeFormat, layers, draft, validationOptions],
   );
   const gates = isManual ? MANUAL_GATE_SPECS : GATE_SPECS;
 
@@ -921,9 +1245,10 @@ function FeedSettingsForm({
 
   function clearServerField(path: string) {
     setServerErrors((prev) => {
-      if (!Object.hasOwn(prev, path) && !Object.hasOwn(prev, "update_gates")) return prev;
+      const parent = path.includes(".") ? path.split(".", 1)[0] : "";
+      if (!Object.hasOwn(prev, path) && (!parent || !Object.hasOwn(prev, parent))) return prev;
       let next = omitKey(prev, path);
-      if (path.startsWith("update_gates.")) next = omitKey(next, "update_gates");
+      if (parent) next = omitKey(next, parent);
       return next;
     });
   }
@@ -952,6 +1277,7 @@ function FeedSettingsForm({
 
   const gateErrorPresent = Object.keys(fieldErrors).some((k) => k === "update_gates" || k.startsWith("update_gates."));
   const modeErrorPresent = Object.keys(fieldErrors).some((k) => k.startsWith("modes."));
+  const policyErrorPresent = Object.keys(fieldErrors).some((k) => k === "rule_policy" || k.startsWith("rule_policy."));
 
   const parseErrSummary = gateStringFor(GATE_SPEC_BY_KEY.max_parse_error_ratio, layers, draft) || "—";
   const changeRatioSummary = gateStringFor(GATE_SPEC_BY_KEY.max_change_ratio, layers, draft) || "—";
@@ -1050,8 +1376,12 @@ function FeedSettingsForm({
             value={name}
             maxLength={100}
             {...editMark(draft.name !== undefined && draft.name.trim() !== (activeFeed.name ?? "").trim())}
-            onChange={(e) => updateDraft((d) => ({ ...d, name: e.target.value }))}
+            onChange={(e) => {
+              clearServerField("name");
+              updateDraft((d) => ({ ...d, name: e.target.value }));
+            }}
           />
+          <FieldError message={fieldErrors.name} />
         </label>
         <Toggle
           label="Enabled"
@@ -1066,8 +1396,31 @@ function FeedSettingsForm({
             value={category}
             edited={draft.category !== undefined && draft.category !== (activeFeed.category ?? "mixed")}
             options={CATEGORY_OPTIONS}
-            onChange={(v) => updateDraft((d) => ({ ...d, category: v as Category }))}
+            onChange={(v) => {
+              clearServerField("category");
+              updateDraft((d) => ({ ...d, category: v as Category }));
+            }}
           />
+          <FieldError message={fieldErrors.category} />
+        </div>
+        <div className="field">
+          <span>Format</span>
+          <Choice
+            label="Format"
+            value={activeFormat ?? "adblock"}
+            edited={draft.format !== undefined && draft.format !== activeFeed.format}
+            options={allowedFormats}
+            onChange={(v) => {
+              clearServerField("format");
+              const nextFmt = v as FeedFormat;
+              updateDraft((d) => (nextFmt === activeFeed.format ? omitKey(d, "format") : { ...d, format: nextFmt }));
+            }}
+          />
+          {moduleFormatHint && <small>{moduleFormatHint}</small>}
+          {draft.format !== undefined && draft.format !== activeFeed.format && (
+            <small>Changing the format re-parses the feed&apos;s current source under the new parser.</small>
+          )}
+          <FieldError message={fieldErrors.format} />
         </div>
       </Section>
 
@@ -1138,6 +1491,17 @@ function FeedSettingsForm({
         </InheritedField>
       </Section>
 
+      <FeedRulePolicyGroup
+        policies={policyEntries}
+        isManual={isManual}
+        layers={layers}
+        draftPolicy={draft.rulePolicy}
+        fieldErrors={fieldErrors}
+        open={policyErrorPresent ? true : undefined}
+        onClearField={clearServerField}
+        onUpdatePolicy={(updater) => updateDraft((d) => ({ ...d, rulePolicy: updater(d.rulePolicy) }))}
+      />
+
       <SettingsGroup
         title="Update thresholds"
         icon={ShieldCheck}
@@ -1185,6 +1549,130 @@ function FeedSettingsForm({
   );
 }
 
+function FeedDeleteSection({
+  feed,
+  active,
+  go,
+}: Readonly<{
+  feed: FeedDef & { id: string };
+  active: boolean;
+  go: Go;
+}>) {
+  const { notify } = useLiveSession();
+  const deleteFeed = useDeleteEntity("feeds");
+  const refsQuery = useReferences("feed", active ? feed.id : undefined);
+  const profilesQuery = useEntities("profiles", { enabled: active });
+
+  if (feed.system) {
+    return (
+      <Section title="Delete">
+        <UnavailableAction reason="Built-in system feeds cannot be deleted.">
+          <Trash2 size={14} /> Delete feed
+        </UnavailableAction>
+      </Section>
+    );
+  }
+
+  const affectedBundles = (refsQuery.data?.used_by ?? []).filter((u) => u.kind === "bundle");
+  const affectedBundleIds = new Set(affectedBundles.map((b) => b.id));
+  const affectedProfiles = (profilesQuery.data ?? []).filter((p) => {
+    const ids = [...(p.block ?? []), ...(p.allow ?? [])];
+    return ids.some((bid) => affectedBundleIds.has(bid));
+  });
+  const refsPending = refsQuery.isPending;
+  const refsError = refsQuery.isError && !refsQuery.data;
+
+  async function handleDelete() {
+    try {
+      await deleteFeed.mutateAsync(feed.id);
+      const parts: string[] = [`Deleted ${feed.name || feed.id}`];
+      if (affectedBundles.length > 0) {
+        parts.push(
+          `removed from ${fmt(affectedBundles.length)} ${affectedBundles.length === 1 ? "bundle" : "bundles"}`,
+        );
+      }
+      if (affectedProfiles.length > 0) {
+        parts.push(
+          `${fmt(affectedProfiles.length)} ${affectedProfiles.length === 1 ? "profile" : "profiles"} affected`,
+        );
+      }
+      if (feed.provider) {
+        parts.push("file excluded from provider");
+      }
+      notify(parts.join("; "));
+      go("feeds");
+    } catch (e) {
+      throw new Error(mapWriteError(e).message, { cause: e });
+    }
+  }
+
+  if (refsError) {
+    return (
+      <Section title="Delete">
+        <Note
+          severity="warning"
+          title="Could not check affected bundles"
+          action={
+            <button type="button" className="text-link" onClick={() => void refsQuery.refetch()}>
+              Retry
+            </button>
+          }
+        >
+          <p>{errorMessage(refsQuery.error)}</p>
+        </Note>
+        <UnavailableAction reason="Could not check references. Retry loading references before deleting.">
+          <Trash2 size={14} /> Delete feed
+        </UnavailableAction>
+      </Section>
+    );
+  }
+
+  if (refsPending) {
+    return (
+      <Section title="Delete">
+        <UnavailableAction reason="Checking affected bundles…">
+          <Trash2 size={14} /> Delete feed
+        </UnavailableAction>
+      </Section>
+    );
+  }
+
+  const bundleNames = affectedBundles.map((b) => escapeControl(b.name || b.id)).join(", ");
+  const bundleNoun = affectedBundles.length === 1 ? "bundle" : "bundles";
+  const profileNoun = affectedProfiles.length === 1 ? "profile" : "profiles";
+  const profileSuffix = profilesQuery.data ? ` Affects ${fmt(affectedProfiles.length)} ${profileNoun}.` : "";
+
+  return (
+    <QuickActions>
+      <Action
+        label="Delete feed"
+        title="Delete this feed?"
+        submit="Delete feed"
+        danger
+        deletesRecord
+        icon={<Trash2 size={15} />}
+        apply={handleDelete}
+      >
+        <p>Delete {escapeControl(feed.name || feed.id)}.</p>
+        {feed.provider && (
+          <p>
+            This provider feed&apos;s file{" "}
+            {feed.file ? <code>{escapeControl(feed.file)}</code> : "entry"} will be added to the provider&apos;s exclude
+            list so future checks do not re-add it automatically.
+          </p>
+        )}
+        {affectedBundles.length > 0 ? (
+          <p>
+            It will be removed from {fmt(affectedBundles.length)} {bundleNoun}: {bundleNames}.{profileSuffix}
+          </p>
+        ) : (
+          <p>Not used by any bundle.</p>
+        )}
+      </Action>
+    </QuickActions>
+  );
+}
+
 export function FeedSettingsTab({
   feed,
   status,
@@ -1196,19 +1684,7 @@ export function FeedSettingsTab({
   active: boolean;
   go: Go;
 }>) {
-  const { notify } = useLiveSession();
   const resolvedQuery = useFeedResolved(feed.id, active);
-  const deleteFeed = useDeleteEntity("feeds");
-
-  async function handleDelete() {
-    try {
-      await deleteFeed.mutateAsync(feed.id);
-      notify(`Deleted ${feed.name || feed.id}`);
-      go("feeds");
-    } catch (e) {
-      throw new Error(mapWriteError(e).message, { cause: e });
-    }
-  }
 
   return (
     <>
@@ -1234,22 +1710,7 @@ export function FeedSettingsTab({
           onReload={() => resolvedQuery.refetch()}
         />
       )}
-
-      {!feed.system && (
-        <QuickActions>
-          <Action
-            label="Delete feed"
-            title="Delete this feed?"
-            submit="Delete feed"
-            danger
-            deletesRecord
-            icon={<Trash2 size={15} />}
-            apply={handleDelete}
-          >
-            <p>Delete {escapeControl(feed.name || feed.id)}.</p>
-          </Action>
-        </QuickActions>
-      )}
+      <FeedDeleteSection feed={feed} active={active} go={go} />
     </>
   );
 }

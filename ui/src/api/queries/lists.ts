@@ -1,9 +1,17 @@
 // Feeds, feed providers, bundles, browser lists, trials and reference bundles. (Lists area.)
-import { useMutation, useQuery, useQueryClient, type Query, type QueryClient } from "@tanstack/react-query";
+import {
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+  type Query,
+  type QueryClient,
+} from "@tanstack/react-query";
 import { ApiError } from "../errors";
 import { client, request, unwrap } from "../http";
 import { ordered, stampOrder } from "../order";
 import { fetchAllPages } from "../entities";
+import type { ExportSize } from "../schema";
 import type {
   ApplyFilesRequest,
   BundleDetail,
@@ -56,20 +64,26 @@ export function useFeedStatusesRead() {
   });
 }
 
-export function useFeedStatus(id: string | undefined) {
+export function useFeedStatus(id: string | undefined, opts?: { enabled?: boolean; refetchInterval?: number | false }) {
   return useQuery({
     queryKey: qk.feed(id ?? "", "status"),
     queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/feeds/{id}/status", { params: { path: { id: id ?? "" } }, signal })),
-    enabled: Boolean(id),
+    enabled: Boolean(id) && (opts?.enabled ?? true),
+    refetchInterval: opts?.refetchInterval ?? false,
   });
 }
 
-export function useFeedRuns(id: string | undefined, query?: QueryParams<"listFeedRuns">) {
+export function useFeedRuns(
+  id: string | undefined,
+  query?: QueryParams<"listFeedRuns">,
+  opts?: { enabled?: boolean; refetchInterval?: number | false },
+) {
   return useQuery({
     queryKey: [...qk.feed(id ?? "", "runs"), query] as const,
     queryFn: ({ signal }) =>
       unwrap(client.GET("/api/ui/v1/feeds/{id}/runs", { params: { path: { id: id ?? "" }, query }, signal })),
-    enabled: Boolean(id),
+    enabled: Boolean(id) && (opts?.enabled ?? true),
+    refetchInterval: opts?.refetchInterval ?? false,
   });
 }
 
@@ -113,6 +127,16 @@ export function useFeedEntries(id: string | undefined, query: QueryParams<"listF
     queryFn: ({ signal }) =>
       unwrap(client.GET("/api/ui/v1/feeds/{id}/entries", { params: { path: { id: id ?? "" }, query }, signal })),
     enabled: Boolean(id) && enabled,
+  });
+}
+
+export function useFeedExportSize(id: string | undefined, enabled = true) {
+  return useQuery({
+    queryKey: qk.feed(id ?? "", "export-size"),
+    queryFn: ({ signal }): Promise<ExportSize> =>
+      unwrap(client.GET("/api/ui/v1/feeds/{id}/export-size", { params: { path: { id: id ?? "" } }, signal })),
+    enabled: Boolean(id) && enabled,
+    retry: false,
   });
 }
 
@@ -271,12 +295,20 @@ export function useBundleDetail(
   });
 }
 
-export function useBundleVersions(id: string | undefined, enabled = true) {
-  return useQuery({
-    queryKey: qk.bundle(id ?? "", "versions"),
-    queryFn: ({ signal }) =>
-      unwrap(client.GET("/api/ui/v1/bundles/{id}/versions", { params: { path: { id: id ?? "" }, query: { limit: 30 } }, signal })),
+export function useInfiniteBundleVersions(id: string | undefined, enabled = true) {
+  return useInfiniteQuery({
+    queryKey: [...qk.bundle(id ?? "", "versions"), "paged"] as const,
+    queryFn: ({ pageParam, signal }) =>
+      unwrap(
+        client.GET("/api/ui/v1/bundles/{id}/versions", {
+          params: { path: { id: id ?? "" }, query: { cursor: pageParam, limit: 30 } },
+          signal,
+        }),
+      ),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (last) => last.next_cursor ?? undefined,
     enabled: Boolean(id) && enabled,
+    retry: false,
   });
 }
 
@@ -303,6 +335,7 @@ export function useBundleSuricataCoverage(
     queryFn: ({ signal }): Promise<SuricataCoveragePage> =>
       unwrap(client.GET("/api/ui/v1/bundles/{id}/suricata-coverage", { params: { path: { id: id ?? "" }, query }, signal })),
     enabled: Boolean(id) && enabled,
+    staleTime: 0,
     retry: false,
   });
 }

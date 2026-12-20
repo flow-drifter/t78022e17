@@ -214,8 +214,15 @@ export function ResourceAlertsSection({
   );
 }
 
+function formatRefUser(u: RefItem): string {
+  if (u.kind === "settings") {
+    return u.field ? `Settings (${escapeControl(u.field)})` : "Settings";
+  }
+  return `${refKindLabel(u.kind)} "${escapeControl(u.name || u.id)}"`;
+}
+
 function summarizeUsers(usedBy: readonly RefItem[]): string {
-  const labels = usedBy.slice(0, 3).map((u) => `${refKindLabel(u.kind)} "${u.name || u.id}"`);
+  const labels = usedBy.slice(0, 3).map(formatRefUser);
   const extra = usedBy.length > 3 ? ` and ${usedBy.length - 3} more` : "";
   return `In use by ${labels.join(", ")}${extra}. Update or remove those references first.`;
 }
@@ -564,7 +571,7 @@ export function LiveDeleteSection({
       <UnavailableDeleteAction
         noun={noun}
         reason={blockReason}
-        showRetry={Boolean(referencesError && !referencesPending)}
+        showRetry={Boolean(referencesError && !referencesPending && !disabledReason)}
         onRetry={onRetryReferences}
       />
     );

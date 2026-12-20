@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { ArrowLeft, ArrowRight, ArrowUpRight, ShieldAlert } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import {
@@ -10,7 +10,7 @@ import {
 import { useOpenAlerts } from "@/api/queries/alerts";
 import { useEntities } from "@/api/queries/entities";
 import { useBundleSafetyFindings, useSafetyFindingsByReference } from "@/api/queries/lists";
-import type { BundleDef, BundleDetail, SafetyCheck, SafetyChecksSettings, SafetyFinding } from "@/api/types";
+import type { BundleDef, BundleDetail, FeedDef, SafetyCheck, SafetyChecksSettings, SafetyFinding } from "@/api/types";
 import {
   CATEGORY,
   SAFETY_CHECK_OVER,
@@ -539,18 +539,100 @@ function checkStateTone(state: string): string {
   return "blue";
 }
 
-function SafetyCheckRow({ check }: Readonly<{ check: SafetyCheck }>) {
+function safetyAlertMeta(kind: string): string {
+  if (kind === "safety_finding") return "Warning finding";
+  if (kind === "allow_override") return "Allow override";
+  return escapeControl(kind);
+}
+
+function BundleEntityRef({
+  id,
+  bundlesById,
+  bundlesLoaded,
+  go,
+}: Readonly<{
+  id: string;
+  bundlesById: ReadonlyMap<string, BundleDef>;
+  bundlesLoaded: boolean;
+  go: Go;
+}>) {
+  const found = bundlesById.get(id);
+  if (found) {
+    return (
+      <a className="text-link" {...go.link("bundles", id)}>
+        {escapeControl(found.name || id)}
+      </a>
+    );
+  }
+  if (bundlesLoaded) {
+    return (
+      <span>
+        {escapeControl(id)} <small className="muted">(deleted bundle)</small>
+      </span>
+    );
+  }
+  return <span>{escapeControl(id)}</span>;
+}
+
+function FeedEntityRef({
+  id,
+  feedsById,
+  feedsLoaded,
+  go,
+}: Readonly<{
+  id: string;
+  feedsById: ReadonlyMap<string, FeedDef>;
+  feedsLoaded: boolean;
+  go: Go;
+}>) {
+  const found = feedsById.get(id);
+  if (found) {
+    return (
+      <a className="text-link" {...go.link("feeds", id, undefined, "Records")}>
+        {escapeControl(found.name || id)}
+      </a>
+    );
+  }
+  if (feedsLoaded) {
+    return (
+      <span>
+        {escapeControl(id)} <small className="muted">(deleted feed)</small>
+      </span>
+    );
+  }
+  return <span>{escapeControl(id)}</span>;
+}
+
+function SafetyCheckRow({
+  check,
+  bundlesById,
+  bundlesLoaded,
+  go,
+}: Readonly<{
+  check: SafetyCheck;
+  bundlesById: ReadonlyMap<string, BundleDef>;
+  bundlesLoaded: boolean;
+  go: Go;
+}>) {
   const stateLabel = SAFETY_CHECK_STATE[check.state]?.label ?? escapeControl(check.state);
   const pendingReason = check.pending ? SAFETY_CHECK_PENDING[check.pending]?.label : null;
   const overLabel = check.over ? SAFETY_CHECK_OVER[check.over]?.label ?? check.over : null;
-  let targetName = "Unassigned feeds";
-  if (!check.unassigned && check.bundle) {
-    targetName = escapeControl(check.bundle);
-  }
+  const isAllow = check.kind === "allow";
   return (
     <div className="row">
       <span>
-        <strong>{targetName}</strong> against <strong>{escapeControl(check.reference)}</strong>{" "}
+        <State tone={isAllow ? "blue" : "amber"}>{isAllow ? "Allow override" : "Warning check"}</State>{" "}
+        {check.unassigned || !check.bundle ? (
+          <strong>Unassigned feeds</strong>
+        ) : (
+          <strong>
+            <BundleEntityRef id={check.bundle} bundlesById={bundlesById} bundlesLoaded={bundlesLoaded} go={go} />
+          </strong>
+        )}{" "}
+        against{" "}
+        <strong>
+          <BundleEntityRef id={check.reference} bundlesById={bundlesById} bundlesLoaded={bundlesLoaded} go={go} />
+        </strong>{" "}
         <State tone={checkStateTone(check.state)}>{stateLabel}</State>
       </span>
       <small>
@@ -563,8 +645,30 @@ function SafetyCheckRow({ check }: Readonly<{ check: SafetyCheck }>) {
   );
 }
 
-function SafetyFindingRow({ finding, go }: Readonly<{ finding: SafetyFinding; go: Go }>) {
-  const kindLabel = SAFETY_FINDING[finding.kind]?.label ?? escapeControl(finding.kind);
+function SafetyFindingRow({
+  finding,
+  currentBundleId,
+  bundlesById,
+  bundlesLoaded,
+  feedsById,
+  feedsLoaded,
+  go,
+}: Readonly<{
+  finding: SafetyFinding;
+  currentBundleId: string;
+  bundlesById: ReadonlyMap<string, BundleDef>;
+  bundlesLoaded: boolean;
+  feedsById: ReadonlyMap<string, FeedDef>;
+  feedsLoaded: boolean;
+  go: Go;
+}>) {
+  const isAllow = finding.kind === "allow";
+  const kindLabel =
+    isAllow
+      ? (SAFETY_FINDING.allow?.label ?? "Allow override")
+      : (SAFETY_FINDING[finding.kind]?.label ?? "Reference warning");
+  const showOtherBlockBundle = Boolean(finding.bundle && finding.bundle !== currentBundleId);
+  const showByBundle = Boolean(finding.by_bundle && finding.by_bundle !== currentBundleId);
   return (
     <tr>
       <td>
@@ -573,16 +677,41 @@ function SafetyFindingRow({ finding, go }: Readonly<{ finding: SafetyFinding; go
       </td>
       <td>
         {finding.feed ? (
-          <a className="text-link" {...go.link("feeds", finding.feed, undefined, "Records")}>
-            {escapeControl(finding.feed)}
-          </a>
+          <FeedEntityRef id={finding.feed} feedsById={feedsById} feedsLoaded={feedsLoaded} go={go} />
         ) : (
           "—"
         )}
+        {showOtherBlockBundle && finding.bundle && (
+          <div className="under">
+            In{" "}
+            <BundleEntityRef
+              id={finding.bundle}
+              bundlesById={bundlesById}
+              bundlesLoaded={bundlesLoaded}
+              go={go}
+            />
+          </div>
+        )}
       </td>
       <td>
-        <span>{kindLabel}</span>
-        {finding.by_feed && <small> · {escapeControl(finding.by_feed)}</small>}
+        <State tone={isAllow ? "blue" : "amber"}>{kindLabel}</State>
+        {showByBundle && finding.by_bundle && (
+          <div className="under">
+            {isAllow ? "Overridden by " : "Matched in "}
+            <BundleEntityRef
+              id={finding.by_bundle}
+              bundlesById={bundlesById}
+              bundlesLoaded={bundlesLoaded}
+              go={go}
+            />
+          </div>
+        )}
+        {finding.by_feed && (
+          <div className="under">
+            Feed{" "}
+            <FeedEntityRef id={finding.by_feed} feedsById={feedsById} feedsLoaded={feedsLoaded} go={go} />
+          </div>
+        )}
       </td>
     </tr>
   );
@@ -601,7 +730,19 @@ export function LiveBundleSafetySection({
   const [cursorStack, setCursorStack] = useState<string[]>([]);
   const cursor = cursorStack.at(-1);
   const findingsQuery = useBundleSafetyFindings(bundleId, { limit: 25, ...(cursor ? { cursor } : {}) });
+  const bundlesQuery = useEntities("bundles");
+  const feedsQuery = useEntities("feeds");
   const openAlertsQuery = useOpenAlerts();
+
+  const bundlesById = useMemo(
+    () => new Map((bundlesQuery.data ?? []).filter((b): b is BundleDef & { id: string } => Boolean(b.id)).map((b) => [b.id, b])),
+    [bundlesQuery.data],
+  );
+  const feedsById = useMemo(
+    () => new Map((feedsQuery.data ?? []).filter((f): f is FeedDef & { id: string } => Boolean(f.id)).map((f) => [f.id, f])),
+    [feedsQuery.data],
+  );
+
   const checks = detail?.safety_checks ?? [];
   const findings = findingsQuery.data;
   const incompleteAlert = (openAlertsQuery.data ?? []).find(
@@ -642,13 +783,27 @@ export function LiveBundleSafetySection({
       ) : (
         <div className="check-history">
           {checks.map((c) => (
-            <SafetyCheckRow key={`${c.bundle ?? "unassigned"}:${c.reference}:${c.kind}`} check={c} />
+            <SafetyCheckRow
+              key={`${c.bundle ?? "unassigned"}:${c.reference}:${c.kind}`}
+              check={c}
+              bundlesById={bundlesById}
+              bundlesLoaded={bundlesQuery.isSuccess}
+              go={go}
+            />
           ))}
         </div>
       )}
 
       {findingsQuery.error && (
-        <Note severity="warning" title="Could not load safety findings">
+        <Note
+          severity="warning"
+          title="Could not load safety findings"
+          action={
+            <button type="button" className="text-link" onClick={() => void findingsQuery.refetch()}>
+              Retry
+            </button>
+          }
+        >
           <p>{errorMessage(findingsQuery.error)}</p>
         </Note>
       )}
@@ -662,7 +817,7 @@ export function LiveBundleSafetySection({
               page="alerts"
               id={String(alert.id)}
               label={escapeControl(alert.title)}
-              meta={alert.kind === "safety_finding" ? "Safety finding" : escapeControl(alert.kind)}
+              meta={safetyAlertMeta(alert.kind)}
             />
           ))}
         </div>
@@ -673,7 +828,7 @@ export function LiveBundleSafetySection({
           <FactList
             rows={[
               { label: "Total findings", value: fmt(findings.counts.warn + findings.counts.allow) },
-              { label: "Reference overlaps", value: fmt(findings.counts.warn) },
+              { label: "Warning findings", value: fmt(findings.counts.warn) },
               { label: "Allow overrides", value: fmt(findings.counts.allow) },
             ]}
           />
@@ -682,13 +837,22 @@ export function LiveBundleSafetySection({
               <thead>
                 <tr>
                   <th>Name and rule</th>
-                  <th>Source feed</th>
+                  <th>Source</th>
                   <th>Match</th>
                 </tr>
               </thead>
               <tbody>
                 {findings.findings.items.map((f) => (
-                  <SafetyFindingRow key={f.id} finding={f} go={go} />
+                  <SafetyFindingRow
+                    key={f.id}
+                    finding={f}
+                    currentBundleId={bundleId}
+                    bundlesById={bundlesById}
+                    bundlesLoaded={bundlesQuery.isSuccess}
+                    feedsById={feedsById}
+                    feedsLoaded={feedsQuery.isSuccess}
+                    go={go}
+                  />
                 ))}
               </tbody>
             </table>

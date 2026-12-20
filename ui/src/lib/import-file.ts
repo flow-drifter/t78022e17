@@ -1,16 +1,15 @@
-// What Import… reads (feeds.md §4, core.md §2), without holding a large file in
-// React state: a chosen file is inspected from its head once, refused before it is read when core
-// couldn't take it, and its request body built once on submit, as a Blob of bounded parts (api.md
-// §7: a body may be up to 32 times the download cap).
+// What Import… reads, without holding a large file in React state: a chosen file is inspected from
+// its head once, refused before it is read when core couldn't take it, and its request body built
+// once on submit, as a Blob of bounded parts (a body may be up to 32 times the download cap).
 import { formatBytes, formatNumber } from "./format";
 import { utf8Length } from "./text";
 
 /** How much of a file's start is read to tell what it is. */
 export const HEAD_BYTES = 256 * 1024;
 
-/** `feeds.max_download_mib`'s default (core.md §5), the cap taken when the settings can't be read. */
+/** `feeds.max_download_mib`'s default, the cap taken when the settings can't be read. */
 export const DEFAULT_DOWNLOAD_MIB = 256;
-/** An import body may be up to this many times the download size cap after decompression (api.md §7). */
+/** An import body may be up to this many times the download size cap after decompression. */
 export const BODY_FACTOR = 32;
 
 /** The download size cap in bytes, and whether it was read from the settings (else core's default). */
@@ -31,6 +30,7 @@ export interface DeclaredSettings {
   rule_policy?: unknown;
   category?: string;
   misp_type?: string;
+  mixed_format_settings?: boolean;
 }
 
 export interface ImportInfo {
@@ -147,9 +147,9 @@ function kindOfKeys(keys: string[]): "json-export" | "misp-export" | "misp-list"
 
 /**
  * The top-level keys of a JSON object read as it streams, chunk by chunk (no string of the file
- * is built): what a file whose head didn't hold its whole top level declares past it. Only what
- * tells the kind is kept (the first key, and whether `picket_feed` and `list` appear), however
- * many keys the file has.
+ * is built): what a file whose head didn't hold its whole top level declares past it. Keeps the
+ * kind keys (`first`, `picket_feed`, `list`) plus bounded raw values (up to `VALUE_MAX`) for
+ * `feed`, `picket_feed`, and `type` so late metadata is respected without buffering large lists.
  */
 export class TopLevelKeys {
   /** The first top-level key (undefined before it). */
@@ -163,19 +163,60 @@ export class TopLevelKeys {
   /** The raw text of the top-level key being read; null when not reading one or past 256 chars. */
   private key: string | null = null;
   private keyLen = 0;
+  private captureKey: "feed" | "picket_feed" | "type" | null = null;
+  private captureStage: "colon" | "ws" | "value" | null = null;
+  private captureBuf = "";
+  private readonly captured = new Map<string, string>();
+
+  private appendCapture(c: string): void {
+    if (this.captureBuf.length + c.length > VALUE_MAX) {
+      this.captureKey = null;
+      this.captureStage = null;
+      this.captureBuf = "";
+      return;
+    }
+    this.captureBuf += c;
+  }
+
+  private finishCapture(): void {
+    if (this.captureKey !== null && this.captureBuf.length > 0) {
+      this.captured.set(this.captureKey, this.captureBuf);
+    }
+    this.captureKey = null;
+    this.captureStage = null;
+    this.captureBuf = "";
+  }
+
+  private cancelCapture(): void {
+    this.captureKey = null;
+    this.captureStage = null;
+    this.captureBuf = "";
+  }
 
   push(chunk: string): void {
     for (let i = 0; i < chunk.length; i++) {
       const c = chunk.charAt(i);
       if (this.inString) {
+        if (this.captureStage === "value") this.appendCapture(c);
         if (this.escaped) this.escaped = false;
         else if (c === "\\") this.escaped = true;
         else if (c === '"') {
           this.inString = false;
+          if (this.captureStage === "value" && this.depth === 1) {
+            this.finishCapture();
+            continue;
+          }
           if (this.key !== null) {
             try {
               const parsed: unknown = JSON.parse(`"${this.key}"`);
-              if (typeof parsed === "string") this.take(parsed);
+              if (typeof parsed === "string") {
+                this.take(parsed);
+                if (parsed === "feed" || parsed === "picket_feed" || parsed === "type") {
+                  this.captureKey = parsed;
+                  this.captureStage = "colon";
+                  this.captureBuf = "";
+                }
+              }
             } catch {
               // Not a key core would read either.
             }
@@ -190,6 +231,56 @@ export class TopLevelKeys {
         }
         continue;
       }
+
+      if (this.captureStage === "colon") {
+        if (isWs(c)) continue;
+        if (c === ":") {
+          this.captureStage = "ws";
+          continue;
+        }
+        this.cancelCapture();
+      } else if (this.captureStage === "ws") {
+        if (isWs(c)) continue;
+        this.captureStage = "value";
+        this.captureBuf = "";
+        this.appendCapture(c);
+        if (c === '"') {
+          this.inString = true;
+          continue;
+        }
+        if (c === "{" || c === "[") {
+          this.depth++;
+          this.expectKey = false;
+          continue;
+        }
+        if (c === "}" || c === "]" || c === ",") {
+          this.cancelCapture();
+        } else {
+          continue;
+        }
+      } else if (this.captureStage === "value") {
+        if (this.depth === 1 && (isWs(c) || c === "," || c === "}")) {
+          this.finishCapture();
+        } else {
+          this.appendCapture(c);
+          if (c === '"') {
+            this.inString = true;
+            continue;
+          }
+          if (c === "{" || c === "[") {
+            this.depth++;
+            this.expectKey = false;
+            continue;
+          }
+          if (c === "}" || c === "]") {
+            this.depth--;
+            if (this.depth === 1) this.finishCapture();
+            continue;
+          }
+          continue;
+        }
+      }
+
       if (c === '"') {
         this.inString = true;
         if (this.depth === 1 && this.expectKey) {
@@ -218,10 +309,44 @@ export class TopLevelKeys {
     return kindOfKeys(this.keys);
   }
 
+  /** Declared settings captured from `feed`, `picket_feed`, and top-level MISP `type`. */
+  declared(): DeclaredSettings | null {
+    const kind = this.kind();
+    const topType = parseString(this.captured.get("type"));
+    if (kind === "json-export") {
+      return settingsFrom(parseObject(this.captured.get("feed")));
+    }
+    if (kind === "misp-export") {
+      const s = settingsFrom(parseObject(this.captured.get("picket_feed")));
+      return {
+        ...s,
+        format: "misp-warninglist",
+        ...(topType && !s?.misp_type ? { misp_type: topType } : {}),
+      };
+    }
+    if (kind === "misp-list") {
+      return {
+        format: "misp-warninglist",
+        ...(topType ? { misp_type: topType } : {}),
+      };
+    }
+    return null;
+  }
+
   private take(key: string): void {
     if (this.first === undefined) this.first = key;
     else if (key === "picket_feed") this.picketFeed = true;
     else if (key === "list") this.list = true;
+  }
+}
+
+function parseString(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  try {
+    const v = JSON.parse(raw) as unknown;
+    return typeof v === "string" ? v : undefined;
+  } catch {
+    return undefined;
   }
 }
 
@@ -247,6 +372,7 @@ function settingsFrom(o: Record<string, unknown> | null): DeclaredSettings | nul
     rule_policy: o.rule_policy,
     category: str(o.category),
     misp_type: str(o.misp_type),
+    ...(o.mixed_format_settings === true ? { mixed_format_settings: true } : {}),
   };
 }
 
@@ -372,7 +498,9 @@ export class HeaderReader {
     else if (v === null) return;
     else if (k === "feed") this.out.id = v;
     else if (k === "name" || k === "provider" || k === "format" || k === "category") this.out[k] = v;
-    else if (k === "format_options" || k === "rule_policy") {
+    else if (k === "mixed_format_settings") {
+      if (v === "true") this.out.mixed_format_settings = true;
+    } else if (k === "format_options" || k === "rule_policy") {
       try {
         this.out[k] = JSON.parse(v);
       } catch {
@@ -390,22 +518,37 @@ export function readHeader(s: string): DeclaredSettings | null {
   return r.result();
 }
 
-/** What an import's head says it is (feeds.md §4: an export of either form, or a plain list file). */
+function inspectJsonImport(
+  json: NonNullable<ReturnType<typeof topLevelKeys>>,
+  whole: boolean,
+): ImportInfo {
+  const kind = kindOfKeys(json.keys);
+  const topType = parseString(json.values.get("type"));
+  if (kind === "json-export") {
+    const feedObj = parseObject(json.values.get("feed"));
+    const partial = !whole && !json.closed && !json.values.has("feed") ? true : undefined;
+    return { kind, declared: settingsFrom(feedObj), partial };
+  }
+  const partial = !whole && !json.closed ? true : undefined;
+  if (kind === "misp-export") {
+    const s = settingsFrom(parseObject(json.values.get("picket_feed")));
+    const declared: DeclaredSettings = { ...s, format: "misp-warninglist" };
+    if (topType && !s?.misp_type) declared.misp_type = topType;
+    return { kind, declared, partial };
+  }
+  if (kind === "misp-list") {
+    const declared: DeclaredSettings = { format: "misp-warninglist" };
+    if (topType) declared.misp_type = topType;
+    return { kind, declared, partial };
+  }
+  return { kind, declared: null, partial };
+}
+
+/** What an import's head says it is (an export of either form, a MISP warninglist, or a plain list file). */
 export function inspectImport(text: string, whole = true): ImportInfo {
   const head = textWithoutBom(text);
   const json = topLevelKeys(head);
-  if (json) {
-    const kind = kindOfKeys(json.keys);
-    // A JSON export is one by its first key; any other object may hold more keys past the head.
-    const partial = !whole && !json.closed && kind !== "json-export" ? true : undefined;
-    if (kind === "json-export") return { kind, declared: settingsFrom(parseObject(json.values.get("feed"))) };
-    if (kind === "misp-export") {
-      const s = settingsFrom(parseObject(json.values.get("picket_feed")));
-      return { kind, declared: { ...s, format: "misp-warninglist" }, partial };
-    }
-    if (kind === "misp-list") return { kind, declared: { format: "misp-warninglist" }, partial };
-    return { kind, declared: null, partial };
-  }
+  if (json) return inspectJsonImport(json, whole);
   // A line-format file: its header as far as the head goes; past it, the body build reads on.
   const r = new HeaderReader();
   r.push(head);
@@ -494,39 +637,53 @@ export function hasSource(s: ImportSourceValue): boolean {
   return s.file !== null ? s.info !== null : s.text.length > 0;
 }
 
-/**
- * The import body (api.md §7), which core tells apart by its media type alone: a JSON export as
- * it is (`application/json`, first key `picket_feed_export`, no BOM), anything else as the file
- * itself (a file export, a MISP list or a plain list: a chosen file as `application/octet-stream`,
- * pasted text as `text/plain`; core drops a BOM and reads UTF-8); and the kind it was sent as.
- * Nothing is copied or escaped. When the head didn't settle the kind (`partial`), the text is
- * read on first (a JSON object's top-level keys, or a line-format file's header as core reads
- * it), so what past the head makes it an export decides the kind as it does for core
- * (feeds.md §4), and the import's query never sends a setting such a file declares.
- */
-export async function importBody(src: ImportSourceValue): Promise<{ body: Blob; kind: ImportKind }> {
-  const info = src.info ?? inspectImport(src.text.slice(0, HEAD_BYTES), src.text.length <= HEAD_BYTES);
+async function resolvePartialMeta(
+  info: ImportInfo,
+  feedChunks: (push: (chunk: string) => void) => Promise<void> | void,
+): Promise<{ kind: ImportKind; declared: DeclaredSettings | null }> {
+  if (!info.partial) return { kind: info.kind, declared: info.declared };
   const lineFormat = info.kind === "list" || info.kind === "file-export";
-  const keys = info.partial && !lineFormat ? new TopLevelKeys() : null;
-  const header = info.partial && lineFormat ? new HeaderReader() : null;
-  const sink = keys ?? header;
-  const onText = sink ? (t: string) => sink.push(t) : undefined;
-  const kindNow = (): ImportKind => {
-    if (keys) return keys.kind();
-    if (!header) return info.kind;
+  if (lineFormat) {
+    const header = new HeaderReader();
+    await feedChunks((t) => header.push(t));
     header.end();
-    return header.result() ? "file-export" : "list";
-  };
+    const h = header.result();
+    return h ? { kind: "file-export", declared: h } : { kind: "list", declared: null };
+  }
+  const keys = new TopLevelKeys();
+  await feedChunks((t) => keys.push(t));
+  return { kind: keys.kind(), declared: keys.declared() ?? info.declared };
+}
+
+/**
+ * The import body, which core tells apart by its media type alone: a JSON export as it is
+ * (`application/json`, first key `picket_feed_export`, no BOM), anything else as the file itself
+ * (a file export, a MISP list or a plain list: a chosen file as `application/octet-stream`, pasted
+ * text as `text/plain`; core drops a BOM and reads UTF-8); and the resolved kind and declared
+ * settings. When the head didn't settle the kind or metadata (`partial`), the text is read on
+ * first so settings declared past `HEAD_BYTES` are preserved and never overridden by query defaults.
+ */
+export async function importBody(
+  src: ImportSourceValue,
+): Promise<{ body: Blob; kind: ImportKind; declared: DeclaredSettings | null }> {
+  const info = src.info ?? inspectImport(src.text.slice(0, HEAD_BYTES), src.text.length <= HEAD_BYTES);
   if (src.file) {
-    if (onText) for await (const chunk of decoded(src.file)) onText(chunk);
-    const kind = onText ? kindNow() : info.kind;
-    if (kind === "json-export") return { body: await withoutBom(src.file), kind };
-    return { body: src.file.slice(0, src.file.size, "application/octet-stream"), kind };
+    const file = src.file;
+    const { kind, declared } = await resolvePartialMeta(info, async (push) => {
+      for await (const chunk of decoded(file)) push(chunk);
+    });
+    if (kind === "json-export") return { body: await withoutBom(file), kind, declared };
+    return { body: file.slice(0, file.size, "application/octet-stream"), kind, declared };
   }
   const text = textWithoutBom(src.text);
-  if (onText) for (const chunk of slices(text)) onText(chunk);
-  const kind = onText ? kindNow() : info.kind;
-  return { body: new Blob([text], { type: kind === "json-export" ? "application/json" : "text/plain;charset=utf-8" }), kind };
+  const { kind, declared } = await resolvePartialMeta(info, (push) => {
+    for (const chunk of slices(text)) push(chunk);
+  });
+  return {
+    body: new Blob([text], { type: kind === "json-export" ? "application/json" : "text/plain;charset=utf-8" }),
+    kind,
+    declared,
+  };
 }
 
 async function startsWithBom(file: Blob): Promise<boolean> {

@@ -8,12 +8,11 @@ import {
   Plus,
   RefreshCw,
   ScanSearch,
-  Trash2,
   X,
 } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import { nextOrder, readOrder } from "@/api/order";
-import { useSecrets } from "@/api/queries/core";
+import { useReferences, useSecrets } from "@/api/queries/core";
 import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
 import {
@@ -53,7 +52,6 @@ import { generateEntityId } from "@/lib/ids";
 import { CHECK_TRIGGER } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import {
-  Action,
   ActionHint,
   Choice,
   FactList,
@@ -72,7 +70,7 @@ import {
   type Dependency,
   type PanelItem,
 } from "../../console/primitives";
-import { fmt, queryTime, type Go, type LinkProps, type SelectTab } from "../../console/routes";
+import { fmt, queryTime, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import { bundleAcceptsFormat, feedFormatLabel } from "./download-url";
 import {
@@ -118,7 +116,7 @@ import {
 } from "./provider-trigger";
 import { asRecord } from "./helpers";
 import { describeQueueActivity } from "./queue-activity";
-import { EntityConflictBanner, RetryNote } from "./references";
+import { EntityConflictBanner, LiveDeleteSection, RetryNote } from "./references";
 import { shouldSelectLiveRow } from "./resources";
 import { mapWriteError } from "./write-feedback";
 
@@ -808,12 +806,21 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
   );
 }
 
+type ProviderStateFilter = "all" | "enabled" | "disabled" | "review";
+
+function asProviderStateFilter(value: string | undefined): ProviderStateFilter {
+  if (value === "enabled" || value === "disabled" || value === "review") return value;
+  return "all";
+}
+
 export function LiveProvidersPage({
   selectedId,
   rowLink,
   selectRow,
   search,
   onSearchChange,
+  filters,
+  onRouteChange,
   go,
 }: Readonly<{
   selectedId?: string;
@@ -821,15 +828,30 @@ export function LiveProvidersPage({
   selectRow: (id: string) => void;
   search: string;
   onSearchChange: (next: string) => void;
+  filters?: LiveFilters;
+  onRouteChange?: (patch: { search?: string; filters?: LiveFilters }) => void;
   go: Go;
 }>) {
   const providersQuery = useEntities("feed-providers");
   const statusesQuery = useProviderStatuses();
   const { notify } = useLiveSession();
-  const [stateFilter, setStateFilter] = useState<"all" | "enabled" | "disabled" | "review">("all");
   const [presetOutcome, setPresetOutcome] = useState<PresetInstallOutcome | null>(null);
+  const [localStateFilter, setLocalStateFilter] = useState<ProviderStateFilter>("all");
+  const stateFilter = onRouteChange ? asProviderStateFilter(filters?.state) : localStateFilter;
+
+  function setStateFilter(next: ProviderStateFilter) {
+    if (!onRouteChange) {
+      setLocalStateFilter(next);
+      return;
+    }
+    const nextFilters: LiveFilters = { ...filters };
+    if (next === "all") Reflect.deleteProperty(nextFilters, "state");
+    else nextFilters.state = next;
+    onRouteChange({ filters: Object.keys(nextFilters).length > 0 ? nextFilters : undefined });
+  }
 
   const providers = providersQuery.data ?? [];
+  const statusesLoaded = statusesQuery.data !== undefined;
   const listStatusState = statusReadState(statusesQuery.isPending, statusesQuery.isError);
   const statuses = useMemo(
     () => new Map((statusesQuery.data ?? []).map((s) => [s.provider, s])),
@@ -839,19 +861,29 @@ export function LiveProvidersPage({
     (sum, p) => sum + (statuses.get(p.id ?? "")?.pending_review ?? 0),
     0,
   );
+  const reviewBlocked = stateFilter === "review" && !statusesLoaded;
 
   const needle = search.trim().toLowerCase();
-  const visible = providers.filter((p) => {
-    if (stateFilter === "enabled" && p.enabled === false) return false;
-    if (stateFilter === "disabled" && p.enabled !== false) return false;
-    if (stateFilter === "review" && (statuses.get(p.id ?? "")?.pending_review ?? 0) === 0) return false;
-    if (!needle) return true;
-    return (
-      (p.name ?? "").toLowerCase().includes(needle) ||
-      (p.id ?? "").toLowerCase().includes(needle) ||
-      (p.module ?? "").toLowerCase().includes(needle)
-    );
-  });
+  const visible = reviewBlocked
+    ? []
+    : providers.filter((p) => {
+        if (stateFilter === "enabled" && p.enabled === false) return false;
+        if (stateFilter === "disabled" && p.enabled !== false) return false;
+        if (stateFilter === "review" && (statuses.get(p.id ?? "")?.pending_review ?? 0) === 0) return false;
+        if (!needle) return true;
+        return (
+          (p.name ?? "").toLowerCase().includes(needle) ||
+          (p.id ?? "").toLowerCase().includes(needle) ||
+          (p.module ?? "").toLowerCase().includes(needle)
+        );
+      });
+
+  let emptyMessage = "No feed providers configured.";
+  if (reviewBlocked) {
+    emptyMessage = statusesQuery.isPending
+      ? "Loading provider statuses…"
+      : "Provider statuses could not be loaded. Retry above to filter by review state.";
+  }
 
   return (
     <>
@@ -965,7 +997,7 @@ export function LiveProvidersPage({
         </table>
         {providersQuery.isPending && <p className="log-empty">Loading feed providers…</p>}
         {!providersQuery.isPending && !providersQuery.error && visible.length === 0 && (
-          <p className="log-empty">No feed providers configured.</p>
+          <p className="log-empty">{emptyMessage}</p>
         )}
       </div>
       <footer className="live-pager">
@@ -1488,15 +1520,26 @@ function RemoveActiveFeedsConfirm({
   confirmed: boolean;
   onConfirmedChange: (next: boolean) => void;
 }>) {
+  const profilesQuery = useEntities("profiles", { enabled: affectedBundles.length > 0 });
+  const affectedBundleIds = new Set(affectedBundles.map((b) => b.id).filter((id): id is string => Boolean(id)));
+  const affectedProfiles = (profilesQuery.data ?? []).filter((p) => {
+    const ids = [...(p.block ?? []), ...(p.allow ?? [])];
+    return ids.some((bid) => affectedBundleIds.has(bid));
+  });
   const names = removable
     .map((f) => {
       const found = feeds.find((item) => item.id === f.feed);
       return escapeControl(found?.name || f.feed || f.file);
     })
     .join(", ");
+  const profileNoun = affectedProfiles.length === 1 ? "profile" : "profiles";
+  const profileSuffix =
+    affectedBundles.length > 0 && profilesQuery.data
+      ? ` Affects ${fmt(affectedProfiles.length)} ${profileNoun}.`
+      : "";
   const bundleSuffix =
     affectedBundles.length > 0
-      ? ` Affected bundles: ${affectedBundles.map((b) => escapeControl(b.name || b.id || "")).join(", ")}.`
+      ? ` Affected bundles: ${affectedBundles.map((b) => escapeControl(b.name || b.id || "")).join(", ")}.${profileSuffix}`
       : "";
   const feedNoun = removable.length === 1 ? "feed" : "feeds";
   const filePronoun = removable.length === 1 ? "its file" : "their files";
@@ -2901,6 +2944,7 @@ function ProviderSettingsTab({
   const { notify } = useLiveSession();
   const resolvedQuery = useProviderResolved(provider.id);
   const deleteProvider = useDeleteEntity("feed-providers");
+  const refsQuery = useReferences("feed_provider", provider.id);
 
   async function handleDelete() {
     try {
@@ -2940,21 +2984,16 @@ function ProviderSettingsTab({
         />
       )}
 
-      {!provider.system && (
-        <QuickActions>
-          <Action
-            label="Delete provider"
-            title="Delete this provider?"
-            submit="Delete provider"
-            danger
-            deletesRecord
-            icon={<Trash2 size={15} />}
-            apply={handleDelete}
-          >
-            <p>Delete {escapeControl(provider.name || provider.id)}.</p>
-          </Action>
-        </QuickActions>
-      )}
+      <LiveDeleteSection
+        noun="provider"
+        name={provider.name || provider.id}
+        references={refsQuery.data}
+        referencesPending={refsQuery.isPending}
+        referencesError={refsQuery.isError && !refsQuery.data}
+        onRetryReferences={() => void refsQuery.refetch()}
+        disabledReason={provider.system ? "Built-in system providers cannot be deleted." : undefined}
+        onDelete={handleDelete}
+      />
     </>
   );
 }

@@ -1,7 +1,11 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, ArrowRight, ArrowUpRight, Info } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
+import { JOB_KIND, useConnection, useJobReports } from "@/api/events";
+import { nextOrder, readOrder } from "@/api/order";
 import { useEntities, useModifyEntity } from "@/api/queries/entities";
+import { qk } from "@/api/queries/keys";
 import { useBundleDetail, useBundleStatuses, useBundleSuricataCoverage } from "@/api/queries/lists";
 import type { BundleDef, BundleDetail, SuricataCoverageItem, SuricataCoveragePage } from "@/api/types";
 import { BUNDLE_PURPOSE } from "@/lib/terms";
@@ -10,13 +14,15 @@ import { CopyValue } from "../../console/copy";
 import { icons } from "../../console/icons";
 import { Choice, ListSearch, Note, Pop, State, Toggle } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
-import { resolveListDownloadUrl } from "./download-url";
+import { resolveListDownloadUrl, unavailableDownloadsMessage } from "./download-url";
 import { useLiveSession } from "./provider";
 import { mapWriteError } from "./write-feedback";
 
 const COVERAGE_PAGE_LIMIT = 50;
+const SURICATA_POLL_MS = 3000;
+const MAX_SURICATA_POLLS = 40;
 
-const COVERAGE_REASON_LABELS: Record<string, { label: string; detail: string }> = {
+export const COVERAGE_REASON_LABELS: Record<string, { label: string; detail: string }> = {
   regex: {
     label: "Regex",
     detail: "Suricata’s generated domain datasets cannot match regular expressions.",
@@ -120,11 +126,13 @@ function CoverageTableRows({
 function CoveragePager({
   page,
   cursorStackLength,
+  busy,
   onPrev,
   onNext,
 }: Readonly<{
   page: SuricataCoveragePage;
   cursorStackLength: number;
+  busy: boolean;
   onPrev: () => void;
   onNext: () => void;
 }>) {
@@ -138,10 +146,22 @@ function CoveragePager({
           {page.totals.filtered_total === 1 ? "rule" : "rules"}
         </small>
         <div className="pager">
-          <button type="button" className="icon" aria-label="Previous page" disabled={cursorStackLength === 0} onClick={onPrev}>
+          <button
+            type="button"
+            className="icon"
+            aria-label="Previous page"
+            disabled={cursorStackLength === 0 || busy}
+            onClick={onPrev}
+          >
             <ArrowLeft size={15} />
           </button>
-          <button type="button" className="icon" aria-label="Next page" disabled={!page.next_cursor} onClick={onNext}>
+          <button
+            type="button"
+            className="icon"
+            aria-label="Next page"
+            disabled={!page.next_cursor || busy}
+            onClick={onNext}
+          >
             <ArrowRight size={15} />
           </button>
         </div>
@@ -150,14 +170,30 @@ function CoveragePager({
   );
 }
 
-export function LiveSuricataCoverage({ bundleId, go }: Readonly<{ bundleId: string; go: Go }>) {
+export function LiveSuricataCoverage({
+  bundleId,
+  knownRevision,
+  go,
+}: Readonly<{ bundleId: string; knownRevision?: string | null; go: Go }>) {
+  const qc = useQueryClient();
   const bundlesQuery = useEntities("bundles");
   const feedsQuery = useEntities("feeds");
+  const detailQuery = useBundleDetail(knownRevision === undefined ? bundleId : undefined);
   const [kind, setKind] = useState<"" | "omitted" | "narrowed">("");
   const [search, setSearch] = useState("");
   const [cursorStack, setCursorStack] = useState<string[]>([]);
   const [pinnedRevision, setPinnedRevision] = useState<string | undefined>(undefined);
   const [lastTotals, setLastTotals] = useState<SuricataCoveragePage["totals"] | null>(null);
+
+  const liveRevision = knownRevision ?? detailQuery.data?.suricata_rules_state?.revision ?? null;
+  const prevRevisionRef = useRef<string | null>(liveRevision);
+  useEffect(() => {
+    const prev = prevRevisionRef.current;
+    prevRevisionRef.current = liveRevision;
+    if (prev && liveRevision && prev !== liveRevision && !pinnedRevision) {
+      void qc.invalidateQueries({ queryKey: qk.bundle(bundleId, "suricata-coverage") });
+    }
+  }, [bundleId, liveRevision, pinnedRevision, qc]);
 
   const cursor = cursorStack.at(-1);
   const trimmed = search.trim();
@@ -180,10 +216,21 @@ export function LiveSuricataCoverage({ bundleId, go }: Readonly<{ bundleId: stri
     coverageQuery.error instanceof ApiError && coverageQuery.error.status === 410;
 
   function resetPagination(nextKind: "" | "omitted" | "narrowed", nextSearch: string) {
+    if (staleRevision) {
+      qc.removeQueries({ queryKey: qk.bundle(bundleId, "suricata-coverage") });
+    }
     setKind(nextKind);
     setSearch(nextSearch);
     setCursorStack([]);
     setPinnedRevision(undefined);
+  }
+
+  function handleLoadLatest() {
+    qc.removeQueries({ queryKey: qk.bundle(bundleId, "suricata-coverage") });
+    void qc.invalidateQueries({ queryKey: qk.bundle(bundleId, "status") });
+    setCursorStack([]);
+    setPinnedRevision(undefined);
+    setLastTotals(null);
   }
 
   return (
@@ -200,14 +247,7 @@ export function LiveSuricataCoverage({ bundleId, go }: Readonly<{ bundleId: stri
           severity="warning"
           title="Archive rebuilt"
           action={
-            <button
-              type="button"
-              className="text-link"
-              onClick={() => {
-                setCursorStack([]);
-                setPinnedRevision(undefined);
-              }}
-            >
+            <button type="button" className="text-link" onClick={handleLoadLatest}>
               Load latest
             </button>
           }
@@ -217,7 +257,15 @@ export function LiveSuricataCoverage({ bundleId, go }: Readonly<{ bundleId: stri
       )}
 
       {coverageQuery.error && !staleRevision && (
-        <Note severity="warning" title="Coverage details unavailable">
+        <Note
+          severity="warning"
+          title="Coverage details unavailable"
+          action={
+            <button type="button" className="text-link" onClick={() => void coverageQuery.refetch()}>
+              Retry
+            </button>
+          }
+        >
           <p>{errorMessage(coverageQuery.error)}</p>
         </Note>
       )}
@@ -281,6 +329,7 @@ export function LiveSuricataCoverage({ bundleId, go }: Readonly<{ bundleId: stri
           <CoveragePager
             page={page}
             cursorStackLength={cursorStack.length}
+            busy={coverageQuery.isFetching}
             onPrev={() => setCursorStack((prev) => prev.slice(0, -1))}
             onNext={() => {
               if (!page.next_cursor) return;
@@ -296,22 +345,69 @@ export function LiveSuricataCoverage({ bundleId, go }: Readonly<{ bundleId: stri
   );
 }
 
-function suricataStateBadge(state: string | undefined): { label: string; tone: string } {
+interface SuricataBuildWatch {
+  bundleId: string;
+  enabledAt: number;
+  priorRevision: string | null;
+  priorWrittenAt: string | null;
+  sawPending: boolean;
+}
+
+function isSuricataStatusPending(status: string | undefined): boolean {
+  return status === "building" || status === "pending";
+}
+
+function suricataStateBadge(
+  state: string | undefined,
+  hasPublishedArchive: boolean,
+  awaitingBuild: boolean,
+): { label: string; tone: string } {
+  const inProgress = isSuricataStatusPending(state) || (awaitingBuild && state !== "ready" && state !== "failed");
+  if (inProgress) {
+    return hasPublishedArchive
+      ? { label: "Rebuilding archive…", tone: "blue" }
+      : { label: "Building the first archive…", tone: "blue" };
+  }
   if (state === "ready") return { label: "Archive ready", tone: "green" };
-  if (state === "building" || state === "pending") return { label: "Building the first archive…", tone: "blue" };
-  if (state === "failed") return { label: "Archive build failed", tone: "red" };
+  if (state === "failed") {
+    return hasPublishedArchive
+      ? { label: "Latest rebuild failed", tone: "amber" }
+      : { label: "Archive build failed", tone: "red" };
+  }
   return { label: "Not built", tone: "gray" };
+}
+
+function hasSuricataWatchSettled(
+  watch: SuricataBuildWatch,
+  detail: BundleDetail | undefined,
+  reportPhase: string | undefined,
+): boolean {
+  if (!detail || readOrder(detail) <= watch.enabledAt) return false;
+  const st = detail.suricata_rules_state;
+  const status = st?.status;
+  if (isSuricataStatusPending(status)) return false;
+  if (status !== "ready" && status !== "failed") return false;
+  if (watch.sawPending || reportPhase === "end") return true;
+  if ((st?.revision ?? null) !== watch.priorRevision) return true;
+  if ((st?.written_at ?? null) !== watch.priorWrittenAt) return true;
+  return !watch.priorWrittenAt;
 }
 
 function GeneratedArchiveSection({
   bundle,
   detail,
+  detailPending,
+  detailError,
+  awaitingBuild,
   onToggleSuricata,
   busy,
   go,
 }: Readonly<{
   bundle: BundleDef;
   detail: BundleDetail | undefined;
+  detailPending: boolean;
+  detailError: unknown;
+  awaitingBuild: boolean;
   onToggleSuricata: (enabled: boolean) => void;
   busy: boolean;
   go: Go;
@@ -332,10 +428,14 @@ function GeneratedArchiveSection({
       ? "Suppress matching Picket alerts without affecting other IDS rules."
       : "Raise alerts for matching traffic in Suricata 8.0.7 or later.";
 
-  const badge = suricataStateBadge(buildState?.status);
+  const inProgress =
+    isSuricataStatusPending(buildState?.status) ||
+    (awaitingBuild && buildState?.status !== "ready" && buildState?.status !== "failed");
+  const badge = suricataStateBadge(buildState?.status, hasPublishedArchive, awaitingBuild);
 
   return (
     <div className="suricata-download">
+      <strong>Generated rules archive</strong>
       <Toggle
         label="Generate rules from domains and IPs"
         help="Publish a ruleset and its datasets for Suricata 8.0.7 or later. Only supported domain and IP matches are included. Original signatures are published separately."
@@ -345,18 +445,33 @@ function GeneratedArchiveSection({
         }}
       />
       <p>{suricataHelp}</p>
-      {enabled && buildState && (
+      {enabled && detailPending && !detail && <p>Loading Suricata archive status…</p>}
+      {enabled && (buildState || awaitingBuild) && !(detailError && !detail) && (
         <output className={"status-text " + badge.tone}>
           <State tone={badge.tone}>{badge.label}</State>
         </output>
       )}
+      {enabled && inProgress && hasPublishedArchive && (
+        <p>Rebuilding the archive in the background. The previous published archive stays available until the new build finishes.</p>
+      )}
       {enabled && buildState?.error && (
         <Note severity="warning" title="Latest archive build failed">
           <p>{escapeControl(buildState.error)}</p>
+          {hasPublishedArchive && (
+            <p>The previous published archive below stays available until a new build succeeds.</p>
+          )}
         </Note>
       )}
       {enabled && coverageQuery.error && (
-        <Note severity="warning" title="Could not load coverage summary">
+        <Note
+          severity="warning"
+          title="Could not load coverage summary"
+          action={
+            <button type="button" className="text-link" onClick={() => void coverageQuery.refetch()}>
+              Retry
+            </button>
+          }
+        >
           <p>{errorMessage(coverageQuery.error)}</p>
         </Note>
       )}
@@ -394,18 +509,64 @@ function GeneratedArchiveSection({
         </div>
       )}
       {enabled && hasPublishedArchive && !archiveUrl && (
-        <p>Core’s downloads URL is not configured yet. Configure downloads in Administration to copy archive links.</p>
+        <p>{unavailableDownloadsMessage("copy Suricata archive links")}</p>
       )}
     </div>
   );
 }
 
+function OriginalSignaturesSection({
+  detail,
+  detailPending,
+  detailError,
+  supportsGenerated,
+  rulesUrl,
+}: Readonly<{
+  detail: BundleDetail | undefined;
+  detailPending: boolean;
+  detailError: unknown;
+  supportsGenerated: boolean;
+  rulesUrl: string | null;
+}>) {
+  if (detailPending && !detail) {
+    return supportsGenerated ? null : <p>Loading original Suricata signatures…</p>;
+  }
+  if (detailError && !detail) return null;
+  if (rulesUrl) {
+    return (
+      <div className="suricata-download subscription">
+        <strong>Original Suricata signatures (.rules)</strong>
+        <p>
+          Published separately from generated archives: rules supplied directly by this bundle’s Suricata feeds
+          {detail ? ` (${fmt(detail.compiled_totals.suricata_signatures)} active)` : ""}.
+        </p>
+        <CopyValue key={rulesUrl} value={rulesUrl} label="Copy Suricata rules URL" />
+      </div>
+    );
+  }
+  if (detail?.rules_file) {
+    return (
+      <div className="suricata-download">
+        <strong>Original Suricata signatures (.rules)</strong>
+        <p>{unavailableDownloadsMessage("copy original Suricata rules links")}</p>
+      </div>
+    );
+  }
+  if (!supportsGenerated) {
+    return <p>No original Suricata signatures are published for this IDS bundle yet.</p>;
+  }
+  return null;
+}
+
 export function LiveIdsPage({ selectedId, go }: Readonly<{ selectedId?: string; go: Go }>) {
   const { identity, notify } = useLiveSession();
+  const live = useConnection() === "open";
   const bundlesQuery = useEntities("bundles");
   const statusesQuery = useBundleStatuses();
   const modifyBundle = useModifyEntity("bundles");
   const [toggleError, setToggleError] = useState("");
+  const [buildWatch, setBuildWatch] = useState<SuricataBuildWatch | null>(null);
+  const pollTrackerRef = useRef<{ bundleId: string; count: number; lastUpdatedAt: number } | null>(null);
 
   const statusesById = new Map((statusesQuery.data ?? []).map((s) => [s.bundle, s]));
   const eligible = (bundlesQuery.data ?? []).filter((b) => {
@@ -416,14 +577,71 @@ export function LiveIdsPage({ selectedId, go }: Readonly<{ selectedId?: string; 
   });
 
   const selected = selectedId ? eligible.find((b) => b.id === selectedId) : eligible[0];
-  const detailQuery = useBundleDetail(selected?.id);
+  const activeWatch = buildWatch && selected?.id && buildWatch.bundleId === selected.id ? buildWatch : null;
+  const suricataReport = useJobReports(
+    activeWatch?.enabledAt ?? null,
+    (j) => j.kind === JOB_KIND.suricataList && j.target === selected?.id,
+  ).at(-1);
+
+  const detailQuery = useBundleDetail(selected?.id, (query) => {
+    if (live || !selected?.id || !selected.suricata_rules) {
+      pollTrackerRef.current = null;
+      return false;
+    }
+    const st = query.state.data?.suricata_rules_state?.status;
+    const wantsPoll =
+      isSuricataStatusPending(st) ||
+      Boolean(activeWatch && !hasSuricataWatchSettled(activeWatch, query.state.data, suricataReport?.phase));
+    if (!wantsPoll) {
+      pollTrackerRef.current = null;
+      return false;
+    }
+    const updatedAt = query.state.dataUpdatedAt;
+    if (pollTrackerRef.current?.bundleId !== selected.id) {
+      pollTrackerRef.current = { bundleId: selected.id, count: 0, lastUpdatedAt: updatedAt };
+    } else if (updatedAt !== pollTrackerRef.current.lastUpdatedAt) {
+      pollTrackerRef.current = {
+        bundleId: selected.id,
+        count: pollTrackerRef.current.count + 1,
+        lastUpdatedAt: updatedAt,
+      };
+    }
+    if (pollTrackerRef.current.count >= MAX_SURICATA_POLLS) {
+      return false;
+    }
+    return SURICATA_POLL_MS;
+  });
   const detail = detailQuery.data;
+
+  if (activeWatch && detail) {
+    if (!activeWatch.sawPending && isSuricataStatusPending(detail.suricata_rules_state?.status)) {
+      setBuildWatch({ ...activeWatch, sawPending: true });
+    } else if (hasSuricataWatchSettled(activeWatch, detail, suricataReport?.phase)) {
+      setBuildWatch(null);
+    }
+  }
+
   const rulesUrl = resolveListDownloadUrl(identity, detail?.rules_file);
-  const supportsGenerated = selected && (selected.purpose === "block" || selected.purpose === "allow" || !selected.purpose);
+  const supportsGenerated = Boolean(
+    selected && (selected.purpose === "block" || selected.purpose === "allow" || !selected.purpose),
+  );
 
   async function handleToggleSuricata(enabled: boolean) {
     if (!selected?.id) return;
     setToggleError("");
+    pollTrackerRef.current = null;
+    const enabledAt = nextOrder();
+    if (enabled) {
+      setBuildWatch({
+        bundleId: selected.id,
+        enabledAt,
+        priorRevision: detail?.suricata_rules_state?.revision ?? null,
+        priorWrittenAt: detail?.suricata_rules_state?.written_at ?? null,
+        sawPending: false,
+      });
+    } else {
+      setBuildWatch(null);
+    }
     try {
       await modifyBundle.mutateAsync({
         id: selected.id,
@@ -431,6 +649,7 @@ export function LiveIdsPage({ selectedId, go }: Readonly<{ selectedId?: string; 
       });
       notify(enabled ? "Suricata archive enabled" : "Suricata archive disabled");
     } catch (e) {
+      setBuildWatch(null);
       setToggleError(mapWriteError(e).message);
     }
   }
@@ -443,8 +662,29 @@ export function LiveIdsPage({ selectedId, go }: Readonly<{ selectedId?: string; 
             <icons.ids /> Suricata rules
           </h2>
           {bundlesQuery.error && (
-            <Note severity="critical" title="Could not load bundles">
+            <Note
+              severity="critical"
+              title={bundlesQuery.data ? "Could not refresh bundles" : "Could not load bundles"}
+              action={
+                <button type="button" className="text-link" onClick={() => void bundlesQuery.refetch()}>
+                  Retry
+                </button>
+              }
+            >
               <p>{errorMessage(bundlesQuery.error)}</p>
+            </Note>
+          )}
+          {statusesQuery.error && (
+            <Note
+              severity="warning"
+              title="Could not load bundle statuses"
+              action={
+                <button type="button" className="text-link" onClick={() => void statusesQuery.refetch()}>
+                  Retry
+                </button>
+              }
+            >
+              <p>{errorMessage(statusesQuery.error)}</p>
             </Note>
           )}
           {toggleError && (
@@ -453,12 +693,20 @@ export function LiveIdsPage({ selectedId, go }: Readonly<{ selectedId?: string; 
             </Note>
           )}
           {detailQuery.error && (
-            <Note severity="warning" title="Could not load bundle details">
+            <Note
+              severity="warning"
+              title={detail ? "Could not refresh bundle details" : "Could not load bundle details"}
+              action={
+                <button type="button" className="text-link" onClick={() => void detailQuery.refetch()}>
+                  Retry
+                </button>
+              }
+            >
               <p>{errorMessage(detailQuery.error)}</p>
             </Note>
           )}
           {bundlesQuery.isPending && <p>Loading bundles…</p>}
-          {!bundlesQuery.isPending && eligible.length > 0 && (
+          {bundlesQuery.data && eligible.length > 0 && (
             <>
               <div className="browser-controls">
                 <Choice
@@ -469,38 +717,38 @@ export function LiveIdsPage({ selectedId, go }: Readonly<{ selectedId?: string; 
                     value: b.id ?? "",
                     label: `${escapeControl(b.name || b.id || "")} · ${BUNDLE_PURPOSE[b.purpose ?? "block"]?.label ?? (b.purpose ?? "Block")}`,
                   }))}
-                  onChange={(next) => go("ids", next)}
+                  onChange={(next) => {
+                    setBuildWatch(null);
+                    setToggleError("");
+                    go("ids", next);
+                  }}
                 />
               </div>
               {selected && supportsGenerated && (
                 <GeneratedArchiveSection
                   bundle={selected}
                   detail={detail}
+                  detailPending={detailQuery.isPending}
+                  detailError={detailQuery.error}
+                  awaitingBuild={Boolean(activeWatch)}
                   onToggleSuricata={(enabled) => void handleToggleSuricata(enabled)}
                   busy={modifyBundle.isPending}
                   go={go}
                 />
               )}
-              {selected && rulesUrl && (
-                <div className="suricata-download subscription">
-                  <strong>Original signatures</strong>
-                  <p>
-                    Rules supplied directly by this bundle’s Suricata feeds
-                    {detail ? ` (${fmt(detail.compiled_totals.suricata_signatures)} active)` : ""}.
-                  </p>
-                  <CopyValue key={rulesUrl} value={rulesUrl} label="Copy Suricata rules URL" />
-                </div>
-              )}
-              {selected && detail?.rules_file && !rulesUrl && (
-                <p>Core’s downloads URL is not configured yet. Configure downloads in Administration to copy rules links.</p>
-              )}
-              {selected && !supportsGenerated && !detail?.rules_file && (
-                <p>No original Suricata signatures are published for this IDS bundle yet.</p>
+              {selected && (
+                <OriginalSignaturesSection
+                  detail={detail}
+                  detailPending={detailQuery.isPending}
+                  detailError={detailQuery.error}
+                  supportsGenerated={supportsGenerated}
+                  rulesUrl={rulesUrl}
+                />
               )}
               {!selected && <p>This bundle is unavailable. Select another bundle.</p>}
             </>
           )}
-          {!bundlesQuery.isPending && eligible.length === 0 && (
+          {bundlesQuery.data && eligible.length === 0 && (
             <p>Create a Block or Allow bundle, or add a Suricata feed to an IDS bundle.</p>
           )}
         </section>

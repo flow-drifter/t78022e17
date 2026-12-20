@@ -65,6 +65,15 @@ export function shouldWarnHttpDownloads(
 }
 
 /**
+ * Guidance when Core did not supply a downloads origin for this console session.
+ * Core derives the address from its running downloads listener and request Host unless
+ * `downloads.public_url` is set via Core's settings API (Administration has no public URL field).
+ */
+export function unavailableDownloadsMessage(purpose: string): string {
+  return `Core could not determine a downloads address for this console session. Reopen the console using a reachable hostname or IP, or set downloads.public_url via Core’s settings API to ${purpose}.`;
+}
+
+/**
  * Mirrors Core's bundle-purpose vs feed-format compatibility rules.
  */
 export function bundleAcceptsFormat(purpose: string | null | undefined, format: string | null | undefined): boolean {

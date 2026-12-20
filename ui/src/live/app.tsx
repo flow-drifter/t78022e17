@@ -762,6 +762,8 @@ function LivePageContent({
           selectRow={selectRow("bundles")}
           search={search}
           onSearchChange={onSearchChange}
+          filters={filters}
+          onRouteChange={updateRoute}
           go={go}
         />
       );
@@ -773,6 +775,8 @@ function LivePageContent({
           selectRow={selectRow("feeds")}
           search={search}
           onSearchChange={onSearchChange}
+          filters={filters}
+          onRouteChange={updateRoute}
           go={go}
         />
       );
@@ -784,6 +788,8 @@ function LivePageContent({
           selectRow={selectRow("providers")}
           search={search}
           onSearchChange={onSearchChange}
+          filters={filters}
+          onRouteChange={updateRoute}
           go={go}
         />
       );

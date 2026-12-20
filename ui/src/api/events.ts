@@ -364,7 +364,7 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       // A build that changes a bundle's public suffixes or cross-feed cancellations updates its
       // grouped warning: an open full list (live/alert-cancellations.tsx) reads the current
       // membership too.
-      inv(["bundlePublicSuffixes"]);
+      invPaged(["bundlePublicSuffixes"]);
       invPaged(["bundleCancellations"]);
       inv(qk.review);
       inv(qk.providerStatus);
@@ -484,6 +484,10 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       } else if (j.kind === JOB_KIND.browserList) {
         inv(qk.browserLists);
         inv(qk.bundleStatus);
+        if (j.phase === "end" && j.target.startsWith("bundle:")) {
+          const bundleId = j.target.slice("bundle:".length);
+          if (bundleId) inv(qk.bundle(bundleId, "status"));
+        }
       }
       inv(["queues"]);
       // Core dropped job reports before this one (its waiting reports were bounded, README §2):
@@ -527,7 +531,7 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       inv(["bundles"]);
       // A build can change a suffix's rules, or a cancelling rule's count, without an alert
       // event (#49): the built bundle's.
-      inv(["bundlePublicSuffixes"]);
+      invPaged(["bundlePublicSuffixes"]);
       const bundle = (ev.data as { bundle?: string } | null)?.bundle;
       invPaged(bundle ? ["bundleCancellations", bundle] : ["bundleCancellations"]);
       inv(qk.browserLists);

@@ -238,6 +238,11 @@ export function refreshConfig(qc: ReturnType<typeof useQueryClient>, kind?: Enti
     void qc.invalidateQueries({ queryKey: ["sqs-queues"] });
     invalidateProviders(qc);
   }
+  // Deleting a feed cascades into affected bundles (removing it) and its provider (excluding its file).
+  if (kind === "feeds") {
+    void qc.invalidateQueries({ queryKey: qk.config("bundles") });
+    void qc.invalidateQueries({ queryKey: qk.config("feed-providers") });
+  }
   if (!kind || kind === "trust-stores") {
     void qc.invalidateQueries({ queryKey: ["unifi"] });
   }

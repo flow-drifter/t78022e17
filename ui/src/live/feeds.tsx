@@ -1,11 +1,13 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowRight,
+  Check,
   Download,
-  FileCode2,
   List,
+  Pencil,
   Plus,
+  RefreshCw,
   Upload,
   X,
 } from "lucide-react";
@@ -15,29 +17,37 @@ import { useOpenAlerts } from "@/api/queries/alerts";
 import { useSettings } from "@/api/queries/core";
 import { useEntities, useSaveEntity } from "@/api/queries/entities";
 import {
+  useAcceptFeedRun,
+  useCheckProviderNow,
+  useDiscardFeedRun,
   useFeedEntries,
+  useFeedExportSize,
   useFeedFile,
+  useFeedFormats,
   useFeedStatus,
   useFeedStatuses,
   useImportFeed,
-  useSaveFeedFile,
   type ImportFeedQuery,
 } from "@/api/queries/lists";
-import type { Category, FeedFormat } from "@/api/schema";
+import type { Category, ExportSize, FeedFormat, PolicyOption } from "@/api/schema";
 import type {
+  Alert,
   BundleDef,
   EntryView,
   FeedDef,
   FeedStatus,
   MatchKindCounts,
+  PendingUpdate,
   ProfileDef,
 } from "@/api/types";
 import { ruleReach } from "@/features/bundles/rule";
-import { bundlesOf, feedState, FEED_STATE, sum } from "@/features/feeds/state";
+import { bundlesOf, feedState, FEED_STATE, importMismatch, sum } from "@/features/feeds/state";
 import { FEED_FORMATS } from "@/lib/feed-formats";
+import { formatBytes } from "@/lib/format";
 import { generateEntityId } from "@/lib/ids";
 import {
   DEFAULT_DOWNLOAD_MIB,
+  declaresSettings,
   EMPTY_SOURCE,
   HEAD_BYTES,
   hasSource,
@@ -51,6 +61,7 @@ import {
 import { CATEGORY, DOMAINS_AS, RULE_TYPE } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import {
+  Action,
   Choice,
   FactList,
   Identity,
@@ -63,19 +74,22 @@ import {
   Section,
   State,
   Toggle,
+  UnavailableAction,
   type FactRow,
   type PanelItem,
 } from "../../console/primitives";
-import { fmt, type Go, type LinkProps, type SelectTab } from "../../console/routes";
+import { fmt, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import { feedFormatLabel } from "./download-url";
 import {
+  acceptOutcomeMessage,
   DailySummariesSection,
   FeedHistoryTab,
-  FeedPendingReviewActions,
   FeedPendingUpdateBanner,
 } from "./feed-history";
 import { FeedSettingsTab } from "./feed-settings";
+import type { TrackedManualSave } from "./manual-file";
+import { ManualFileEditorPanel, ManualLinesEditor, ManualSaveOutcomeBanner } from "./manual-lines";
 import { bundleTakesFeedRuleType, LivePermanentRule, type PermanentRuleType } from "./permanent-rule";
 import { useLiveSession } from "./provider";
 import {
@@ -198,18 +212,48 @@ function CreateManualFeedPanel({ go }: Readonly<{ go: Go }>) {
   );
 }
 
-function buildImportQuery(
+function defaultPolicyOptionsForFormat(format: FeedFormat): readonly string[] {
+  if (format === "adblock") return ["redirects", "client_rules", "browser_changes"];
+  if (format === "hosts") return ["redirects"];
+  return [];
+}
+
+interface ImportQueryOptions {
+  generatedId: string;
+  name: string;
+  format: FeedFormat;
+  domainsAs?: "exact" | "subdomains";
+  strictHostnames?: boolean;
+  redirects?: PolicyOption;
+  clientRules?: PolicyOption;
+  browserChanges?: PolicyOption;
+  policyOptions?: readonly string[];
+  category: Category;
+  categoryTouched?: boolean;
+  replace: boolean;
+  baseVersion?: string;
+}
+
+function applyBareListQueryFields(
+  query: Record<string, string | boolean | undefined>,
+  opts: ImportQueryOptions,
+) {
+  query.format = opts.format;
+  if (opts.format === "plain" && opts.domainsAs) query.domains_as = opts.domainsAs;
+  if (opts.strictHostnames) query.strict_hostnames = true;
+  const supportedPolicies = opts.policyOptions ?? defaultPolicyOptionsForFormat(opts.format);
+  if (supportedPolicies.includes("redirects") && opts.redirects === "drop") query.redirects = "drop";
+  if (supportedPolicies.includes("client_rules") && opts.clientRules === "drop") query.client_rules = "drop";
+  if (supportedPolicies.includes("browser_changes") && opts.browserChanges === "drop") {
+    query.browser_changes = "drop";
+  }
+}
+
+export function buildImportQuery(
   feed: (FeedDef & { id: string }) | undefined,
   kind: ReturnType<typeof inspectImport>["kind"],
   declared: ReturnType<typeof inspectImport>["declared"] | undefined,
-  opts: {
-    generatedId: string;
-    name: string;
-    format: FeedFormat;
-    category: Category;
-    replace: boolean;
-    baseVersion?: string;
-  },
+  opts: ImportQueryOptions,
 ): ImportFeedQuery {
   if (feed) {
     return {
@@ -218,23 +262,151 @@ function buildImportQuery(
     };
   }
   const trimmedName = opts.name.trim();
+  const declares = declaresSettings(kind);
   const isExport = kind === "json-export" || kind === "misp-export" || kind === "file-export";
-  const isExportOrMisp = isExport || kind === "misp-list";
+  const isBareList = !declares && kind !== "misp-list";
   const hasExplicitId = isExport || Boolean(declared?.id?.trim());
-  return {
-    ...(trimmedName ? { name: trimmedName } : {}),
-    ...(!hasExplicitId ? { id: opts.generatedId } : {}),
-    ...(!isExportOrMisp && !declared?.format ? { format: opts.format } : {}),
-    ...(!declared?.category ? { category: opts.category } : {}),
-  };
+  const sendFormat = isBareList && !declared?.format;
+  const sendCategory = !declared?.category && (!declares || Boolean(opts.categoryTouched));
+  const query: Record<string, string | boolean | undefined> = {};
+  if (trimmedName) query.name = trimmedName;
+  if (!hasExplicitId) query.id = opts.generatedId;
+  if (sendFormat) applyBareListQueryFields(query, opts);
+  if (sendCategory) query.category = opts.category;
+  return query;
 }
 
 function importStatusText(reading: boolean, source: ImportSourceValue): string | null {
   if (reading) return "Reading file…";
   if (!source.info) return null;
   const label = escapeControl(KIND_LABEL[source.info.kind]);
-  if (source.file) return `Detected input: ${label} (${escapeControl(source.file.name)})`;
-  return `Detected input: ${label}`;
+  const suffix = source.info.partial ? " (full metadata will be checked on import)" : "";
+  if (source.file) return `Detected input: ${label} (${escapeControl(source.file.name)})${suffix}`;
+  return `Detected input: ${label}${suffix}`;
+}
+
+const IMPORT_POLICY_CHOICES = [
+  { value: "keep", label: "Keep" },
+  { value: "drop", label: "Drop" },
+];
+
+function BareListImportOptions({
+  format,
+  onFormatChange,
+  domainsAs,
+  onDomainsAsChange,
+  strictHostnames,
+  onStrictHostnamesChange,
+  supportedPolicyOptions,
+  redirects,
+  onRedirectsChange,
+  clientRules,
+  onClientRulesChange,
+  browserChanges,
+  onBrowserChangesChange,
+}: Readonly<{
+  format: FeedFormat;
+  onFormatChange: (next: FeedFormat) => void;
+  domainsAs: "exact" | "subdomains";
+  onDomainsAsChange: (next: "exact" | "subdomains") => void;
+  strictHostnames: boolean;
+  onStrictHostnamesChange: (next: boolean) => void;
+  supportedPolicyOptions: readonly string[];
+  redirects: PolicyOption;
+  onRedirectsChange: (next: PolicyOption) => void;
+  clientRules: PolicyOption;
+  onClientRulesChange: (next: PolicyOption) => void;
+  browserChanges: PolicyOption;
+  onBrowserChangesChange: (next: PolicyOption) => void;
+}>) {
+  return (
+    <>
+      <div className="field">
+        <span>Format (for plain list files)</span>
+        <Choice
+          label="Import format"
+          value={format}
+          options={FORMAT_OPTIONS}
+          onChange={(v) => onFormatChange(v as FeedFormat)}
+        />
+      </div>
+      {format === "plain" && (
+        <div className="field">
+          <span>Domain matching</span>
+          <Choice
+            label="Import domain matching"
+            value={domainsAs}
+            options={[
+              { value: "exact", label: DOMAINS_AS.exact?.label ?? "The name itself" },
+              { value: "subdomains", label: DOMAINS_AS.subdomains?.label ?? "The name and its subdomains" },
+            ]}
+            onChange={(v) => onDomainsAsChange(v as "exact" | "subdomains")}
+          />
+        </div>
+      )}
+      <Toggle
+        label="Strict hostnames"
+        help="Require valid IDNA2008 hostname literals when parsing entries."
+        value={strictHostnames}
+        onChange={onStrictHostnamesChange}
+      />
+      {supportedPolicyOptions.includes("redirects") && (
+        <div className="field">
+          <span>Redirects</span>
+          <Choice
+            label="Import redirects policy"
+            value={redirects}
+            options={IMPORT_POLICY_CHOICES}
+            onChange={(v) => onRedirectsChange(v as PolicyOption)}
+          />
+        </div>
+      )}
+      {supportedPolicyOptions.includes("client_rules") && (
+        <div className="field">
+          <span>Client-specific rules</span>
+          <Choice
+            label="Import client-specific rules policy"
+            value={clientRules}
+            options={IMPORT_POLICY_CHOICES}
+            onChange={(v) => onClientRulesChange(v as PolicyOption)}
+          />
+        </div>
+      )}
+      {supportedPolicyOptions.includes("browser_changes") && (
+        <div className="field">
+          <span>Browser scriptlets and changes</span>
+          <Choice
+            label="Import browser changes policy"
+            value={browserChanges}
+            options={IMPORT_POLICY_CHOICES}
+            onChange={(v) => onBrowserChangesChange(v as PolicyOption)}
+          />
+        </div>
+      )}
+    </>
+  );
+}
+
+function resolveCurrentMispType(
+  feed: FeedDef | undefined,
+  runMispType: string | null | undefined,
+  currentFileContent: string | undefined,
+): string | undefined {
+  if (feed?.format !== "misp-warninglist") return undefined;
+  if (runMispType) return runMispType;
+  if (!currentFileContent) return undefined;
+  return inspectImport(currentFileContent.slice(0, HEAD_BYTES), currentFileContent.length <= HEAD_BYTES).declared?.misp_type;
+}
+
+function importPanelVisibility(feed: FeedDef | undefined, info: ImportSourceValue["info"]) {
+  if (feed) return { showBareListOptions: false, showCategoryChoice: false };
+  if (!info) return { showBareListOptions: true, showCategoryChoice: true };
+  const declares = declaresSettings(info.kind);
+  const isMisp = info.kind === "misp-export" || info.kind === "misp-list";
+  return {
+    showBareListOptions: !declares && !isMisp,
+    showCategoryChoice: !declares && !info.declared?.category,
+  };
 }
 
 function ImportFeedPanel({
@@ -246,14 +418,25 @@ function ImportFeedPanel({
 }>) {
   const { notify } = useLiveSession();
   const settingsQuery = useSettings();
+  const formatsQuery = useFeedFormats();
   const importFeed = useImportFeed();
   const [opened, setOpened] = useState(false);
-  const fileQuery = useFeedFile(feed?.id, opened && Boolean(feed && !feed.provider));
+  const isManualExisting = Boolean(feed && !feed.provider);
+  const fileQuery = useFeedFile(feed?.id, opened && isManualExisting);
+  const mispStatusQuery = useFeedStatus(feed?.format === "misp-warninglist" ? feed.id : undefined, {
+    enabled: opened && feed?.format === "misp-warninglist",
+  });
 
   const [generatedId, setGeneratedId] = useState(generateEntityId);
   const [name, setName] = useState("");
   const [format, setFormat] = useState<FeedFormat>(feed?.format ?? "adblock");
+  const [domainsAs, setDomainsAs] = useState<"exact" | "subdomains">("exact");
+  const [strictHostnames, setStrictHostnames] = useState(false);
+  const [redirects, setRedirects] = useState<PolicyOption>("keep");
+  const [clientRules, setClientRules] = useState<PolicyOption>("keep");
+  const [browserChanges, setBrowserChanges] = useState<PolicyOption>("keep");
   const [category, setCategory] = useState<Category>(feed?.category ?? "mixed");
+  const [categoryTouched, setCategoryTouched] = useState(false);
   const [replace, setReplace] = useState(false);
   const [source, setSource] = useState<ImportSourceValue>(EMPTY_SOURCE);
   const [reading, setReading] = useState(false);
@@ -263,8 +446,25 @@ function ImportFeedPanel({
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const maxMib = settingsQuery.data?.settings.feeds?.max_download_mib ?? DEFAULT_DOWNLOAD_MIB;
-  const cap = { bytes: maxMib * MIB, fromSettings: Boolean(settingsQuery.data) };
-  const loadingBaseVersion = Boolean(feed && !feed.provider) && fileQuery.isFetching;
+  const cap = useMemo(() => ({ bytes: maxMib * MIB, fromSettings: Boolean(settingsQuery.data) }), [maxMib, settingsQuery.data]);
+  const loadingBaseVersion = isManualExisting && (fileQuery.isPending || fileQuery.isFetching);
+  const fileNotFound = fileQuery.error instanceof ApiError && fileQuery.error.status === 404;
+  const fileReadError = isManualExisting && Boolean(fileQuery.error) && !fileNotFound && !fileQuery.isSuccess;
+
+  const runMispType = mispStatusQuery.data?.latest_run?.parse?.misp_type;
+  const currentFileContent = fileQuery.data?.content;
+  const currentMispType = useMemo(
+    () => resolveCurrentMispType(feed, runMispType, currentFileContent),
+    [feed, runMispType, currentFileContent],
+  );
+
+  const previewMismatch = useMemo(
+    () => (source.info ? importMismatch(source.info.declared, feed, currentMispType) : null),
+    [source.info, feed, currentMispType],
+  );
+  const { showBareListOptions, showCategoryChoice } = importPanelVisibility(feed, source.info);
+  const selectedFormatInfo = formatsQuery.data?.find((f) => f.format === format);
+  const supportedPolicyOptions = selectedFormatInfo?.policy_options ?? defaultPolicyOptionsForFormat(format);
 
   function invalidateSource() {
     choiceRef.current += 1;
@@ -310,47 +510,86 @@ function ImportFeedPanel({
   }
 
   function handleTextChange(text: string) {
-    choiceRef.current += 1;
+    const token = ++choiceRef.current;
     setReading(false);
     setFileError("");
     if (fileInputRef.current) fileInputRef.current.value = "";
-    setSource(
-      text
-        ? { file: null, text, info: inspectImport(text.slice(0, HEAD_BYTES), text.length <= HEAD_BYTES) }
-        : EMPTY_SOURCE,
-    );
+    if (!text) {
+      setSource(EMPTY_SOURCE);
+      return;
+    }
+    const next: ImportSourceValue = {
+      file: null,
+      text,
+      info: inspectImport(text.slice(0, HEAD_BYTES), text.length <= HEAD_BYTES),
+    };
+    setSource(next);
+    void importSizeProblem(next, cap)
+      .then((sizeProblem) => {
+        if (choiceRef.current === token && sizeProblem) {
+          setFileError(sizeProblem);
+        }
+      })
+      .catch(() => {});
   }
 
   async function handleImport() {
+    if (fileReadError) {
+      throw new Error("Retry loading the current file version before importing.");
+    }
     if (reading || loadingBaseVersion || fileError || !hasSource(source)) {
       throw new Error("Choose a file or paste rules to import.");
+    }
+    if (previewMismatch) {
+      throw new Error(previewMismatch);
     }
     setSubmitting(true);
     try {
       const sizeProblem = await importSizeProblem(source, cap);
       if (sizeProblem) throw new Error(sizeProblem);
 
-      const { body, kind } = await importBody(source);
-      const query = buildImportQuery(feed, kind, source.info?.declared, {
+      const { body, kind, declared } = await importBody(source);
+      const fullMismatch = importMismatch(declared, feed, currentMispType);
+      if (fullMismatch) throw new Error(fullMismatch);
+
+      const query = buildImportQuery(feed, kind, declared, {
         generatedId,
         name,
         format,
+        domainsAs,
+        strictHostnames,
+        redirects,
+        clientRules,
+        browserChanges,
+        policyOptions: supportedPolicyOptions,
         category,
+        categoryTouched,
         replace,
-        baseVersion: !feed?.provider && fileQuery.isSuccess ? fileQuery.data.version : undefined,
+        baseVersion: isManualExisting && fileQuery.isSuccess ? fileQuery.data.version : undefined,
       });
 
       const result = await importFeed.mutateAsync({ id: feed?.id, body, query });
       notify(`Imported into ${result.feed}`);
       if (!feed) go("feeds", result.feed);
     } catch (e) {
+      if (isManualExisting && e instanceof ApiError && e.status === 409) {
+        void fileQuery.refetch();
+      }
       throw new Error(mapWriteError(e).message, { cause: e });
     } finally {
       setSubmitting(false);
     }
   }
 
-  const ready = hasSource(source) && !reading && !loadingBaseVersion && !fileError && !submitting && !importFeed.isPending;
+  const ready =
+    hasSource(source) &&
+    !reading &&
+    !loadingBaseVersion &&
+    !fileReadError &&
+    !fileError &&
+    !previewMismatch &&
+    !submitting &&
+    !importFeed.isPending;
 
   return (
     <PanelAction
@@ -366,41 +605,88 @@ function ImportFeedPanel({
           setGeneratedId(generateEntityId());
           setName("");
           setFormat(feed?.format ?? "adblock");
+          setDomainsAs("exact");
+          setStrictHostnames(false);
+          setRedirects("keep");
+          setClientRules("keep");
+          setBrowserChanges("keep");
           setCategory(feed?.category ?? "mixed");
+          setCategoryTouched(false);
           setReplace(false);
-          if (feed && !feed.provider) void fileQuery.refetch();
+          if (isManualExisting) void fileQuery.refetch();
         }
       }}
       apply={handleImport}
     >
       <p>Maximum file size: {fmt(maxMib)} MiB (up to 32× for Picket JSON exports).</p>
+      {fileReadError && (
+        <Note
+          severity="warning"
+          title="Could not check current file version"
+          action={
+            <button type="button" className="text-link" onClick={() => void fileQuery.refetch()}>
+              Retry
+            </button>
+          }
+        >
+          <p>{errorMessage(fileQuery.error)}</p>
+        </Note>
+      )}
       {!feed && (
         <>
           <label className="field">
-            <span>Feed name (optional for Picket/MISP exports)</span>
+            <span>
+              {source.info?.declared?.id
+                ? `Feed name (optional; export declares "${escapeControl(source.info.declared.name || source.info.declared.id)}")`
+                : "Feed name (optional for Picket exports)"}
+            </span>
             <input value={name} maxLength={100} onChange={(e) => setName(e.target.value)} placeholder="Imported list" />
           </label>
-          <div className="field">
-            <span>Format (for plain list files)</span>
-            <Choice
-              label="Import format"
-              value={format}
-              options={FORMAT_OPTIONS}
-              onChange={(v) => setFormat(v as FeedFormat)}
+          {showBareListOptions && (
+            <BareListImportOptions
+              format={format}
+              onFormatChange={setFormat}
+              domainsAs={domainsAs}
+              onDomainsAsChange={setDomainsAs}
+              strictHostnames={strictHostnames}
+              onStrictHostnamesChange={setStrictHostnames}
+              supportedPolicyOptions={supportedPolicyOptions}
+              redirects={redirects}
+              onRedirectsChange={setRedirects}
+              clientRules={clientRules}
+              onClientRulesChange={setClientRules}
+              browserChanges={browserChanges}
+              onBrowserChangesChange={setBrowserChanges}
             />
-          </div>
-          <div className="field">
-            <span>Category</span>
-            <Choice
-              label="Import category"
-              value={category}
-              options={CATEGORY_OPTIONS}
-              onChange={(v) => setCategory(v as Category)}
-            />
-          </div>
+          )}
+          {showCategoryChoice && (
+            <div className="field">
+              <span>Category</span>
+              <Choice
+                label="Import category"
+                value={category}
+                options={CATEGORY_OPTIONS}
+                onChange={(v) => {
+                  setCategory(v as Category);
+                  setCategoryTouched(true);
+                }}
+              />
+            </div>
+          )}
         </>
       )}
-      {feed && !feed.provider && <Toggle label="Replace existing entries" value={replace} onChange={setReplace} />}
+      {isManualExisting && (
+        <>
+          <Toggle label="Replace existing entries" value={replace} onChange={setReplace} />
+          {replace && (
+            <Note severity="warning">
+              <p>
+                Replacing overwrites every existing rule and comment in {escapeControl(feed?.name || feed?.id || "")}.
+              </p>
+            </Note>
+          )}
+        </>
+      )}
       <label className="field">
         <span>Choose file</span>
         <input
@@ -424,12 +710,62 @@ function ImportFeedPanel({
           placeholder="||example.org^"
         />
       </label>
-      {fileError && <Note severity="warning">{fileError}</Note>}
+      {(fileError || previewMismatch) && (
+        <Note severity="warning">
+          <p>{fileError || previewMismatch}</p>
+        </Note>
+      )}
       <small>
         <output>{importStatusText(reading, source)}</output>
       </small>
     </PanelAction>
   );
+}
+
+type FeedShowFilter = "all" | "provider" | "manual" | "unused" | "attention" | "held";
+type FeedCategoryFilter = "" | Category;
+
+function asFeedShowFilter(value: string | undefined): FeedShowFilter {
+  if (
+    value === "provider" ||
+    value === "manual" ||
+    value === "unused" ||
+    value === "attention" ||
+    value === "held"
+  ) {
+    return value;
+  }
+  return "all";
+}
+
+function asFeedCategoryFilter(value: string | undefined): FeedCategoryFilter {
+  if (value === "security" || value === "privacy" || value === "mixed") return value;
+  return "";
+}
+
+function feedNeedsAttention(feed: FeedDef, status: FeedStatus | undefined): boolean {
+  const st = feedState(feed, status);
+  return st === "failing" || st === "rejected" || st === "held" || st === "retry";
+}
+
+function feedEmptyListMessage(params: {
+  showFilter: FeedShowFilter;
+  statusesPending: boolean;
+  statusesError: unknown;
+  statusesLoaded: boolean;
+  bundlesPending: boolean;
+  bundlesError: unknown;
+  bundlesLoaded: boolean;
+}): string {
+  if ((params.showFilter === "held" || params.showFilter === "attention") && !params.statusesLoaded) {
+    if (params.statusesPending) return "Loading feed statuses…";
+    if (params.statusesError) return "Feed statuses could not be loaded. Retry above to filter by status.";
+  }
+  if (params.showFilter === "unused" && !params.bundlesLoaded) {
+    if (params.bundlesPending) return "Loading bundle membership…";
+    if (params.bundlesError) return "Bundle membership could not be loaded. Retry above to filter unused feeds.";
+  }
+  return "No feeds found.";
 }
 
 export function LiveFeedsPage({
@@ -438,6 +774,8 @@ export function LiveFeedsPage({
   selectRow,
   search,
   onSearchChange,
+  filters,
+  onRouteChange,
   go,
 }: Readonly<{
   selectedId?: string;
@@ -445,34 +783,88 @@ export function LiveFeedsPage({
   selectRow: (id: string) => void;
   search: string;
   onSearchChange: (next: string) => void;
+  filters?: LiveFilters;
+  onRouteChange?: (patch: { search?: string; filters?: LiveFilters }) => void;
   go: Go;
 }>) {
   const feedsQuery = useEntities("feeds");
+  const bundlesQuery = useEntities("bundles");
   const statusesQuery = useFeedStatuses();
   const { notify } = useLiveSession();
-  const [filter, setFilter] = useState<"all" | "provider" | "manual" | "held">("all");
   const [presetOutcome, setPresetOutcome] = useState<PresetInstallOutcome | null>(null);
+  const [localShow, setLocalShow] = useState<FeedShowFilter>("all");
+  const [localCategory, setLocalCategory] = useState<FeedCategoryFilter>("");
+
+  const showFilter = onRouteChange ? asFeedShowFilter(filters?.show) : localShow;
+  const categoryFilter = onRouteChange ? asFeedCategoryFilter(filters?.category) : localCategory;
+
+  function updateFeedFilter(key: "show" | "category", value: string) {
+    if (!onRouteChange) {
+      if (key === "show") setLocalShow(asFeedShowFilter(value));
+      else setLocalCategory(asFeedCategoryFilter(value));
+      return;
+    }
+    const nextShow = key === "show" ? asFeedShowFilter(value) : showFilter;
+    const nextCategory = key === "category" ? asFeedCategoryFilter(value) : categoryFilter;
+    const nextFilters: LiveFilters = { ...filters };
+    if (nextShow === "all") Reflect.deleteProperty(nextFilters, "show");
+    else nextFilters.show = nextShow;
+    if (!nextCategory) Reflect.deleteProperty(nextFilters, "category");
+    else nextFilters.category = nextCategory;
+    onRouteChange({ filters: Object.keys(nextFilters).length > 0 ? nextFilters : undefined });
+  }
 
   const feeds = feedsQuery.data ?? [];
+  const statusesLoaded = statusesQuery.data !== undefined;
+  const bundlesLoaded = bundlesQuery.data !== undefined;
   const statuses = useMemo(
     () => new Map((statusesQuery.data ?? []).map((s) => [s.feed, s])),
     [statusesQuery.data],
   );
+  const usedFeedIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const b of bundlesQuery.data ?? []) {
+      for (const m of b.feeds ?? []) {
+        if (m.feed) ids.add(m.feed);
+      }
+    }
+    return ids;
+  }, [bundlesQuery.data]);
+
+  const statusBlocked = (showFilter === "held" || showFilter === "attention") && !statusesLoaded;
+  const bundlesBlocked = showFilter === "unused" && !bundlesLoaded;
 
   const needle = search.trim().toLowerCase();
-  const visible = feeds.filter((f) => {
-    const st = f.id ? statuses.get(f.id) : undefined;
-    if (filter === "provider" && !f.provider) return false;
-    if (filter === "manual" && f.provider) return false;
-    if (filter === "held" && st?.pending_update?.status !== "held" && st?.pending_update?.status !== "rejected") {
-      return false;
-    }
-    if (!needle) return true;
-    return (
-      (f.name ?? "").toLowerCase().includes(needle) ||
-      (f.id ?? "").toLowerCase().includes(needle) ||
-      (f.provider ?? "").toLowerCase().includes(needle)
-    );
+  const visible =
+    statusBlocked || bundlesBlocked
+      ? []
+      : feeds.filter((f) => {
+          const id = f.id ?? "";
+          const st = id ? statuses.get(id) : undefined;
+          if (showFilter === "provider" && !f.provider) return false;
+          if (showFilter === "manual" && f.provider) return false;
+          if (showFilter === "unused" && usedFeedIds.has(id)) return false;
+          if (showFilter === "attention" && !feedNeedsAttention(f, st)) return false;
+          if (showFilter === "held" && st?.pending_update?.status !== "held" && st?.pending_update?.status !== "rejected") {
+            return false;
+          }
+          if (categoryFilter && (f.category ?? "mixed") !== categoryFilter) return false;
+          if (!needle) return true;
+          return (
+            (f.name ?? "").toLowerCase().includes(needle) ||
+            id.toLowerCase().includes(needle) ||
+            (f.provider ?? "").toLowerCase().includes(needle)
+          );
+        });
+
+  const emptyMessage = feedEmptyListMessage({
+    showFilter,
+    statusesPending: statusesQuery.isPending,
+    statusesError: statusesQuery.error,
+    statusesLoaded,
+    bundlesPending: bundlesQuery.isPending,
+    bundlesError: bundlesQuery.error,
+    bundlesLoaded,
   });
 
   return (
@@ -489,19 +881,66 @@ export function LiveFeedsPage({
           </Note>
         </div>
       )}
+      {statusesQuery.error && (
+        <div className="log-gap" role="alert">
+          <Note
+            severity="warning"
+            title={
+              statusesLoaded
+                ? "Could not refresh feed statuses — showing last loaded values"
+                : "Could not load feed statuses"
+            }
+            action={
+              <button type="button" className="text-link" onClick={() => void statusesQuery.refetch()}>
+                Retry
+              </button>
+            }
+          >
+            <p>{errorMessage(statusesQuery.error)}</p>
+          </Note>
+        </div>
+      )}
+      {bundlesQuery.error && showFilter === "unused" && (
+        <div className="log-gap" role="alert">
+          <Note
+            severity="warning"
+            title={
+              bundlesLoaded
+                ? "Could not refresh bundle membership — showing last loaded values"
+                : "Could not load bundle membership"
+            }
+            action={
+              <button type="button" className="text-link" onClick={() => void bundlesQuery.refetch()}>
+                Retry
+              </button>
+            }
+          >
+            <p>{errorMessage(bundlesQuery.error)}</p>
+          </Note>
+        </div>
+      )}
       <div className="record-tools">
         <ListSearch label="Search feeds" value={search} onChange={(e) => onSearchChange(e.target.value)} />
         <Choice
           small
           label="Filter feeds"
-          value={filter}
-          onChange={(v) => setFilter(v as "all" | "provider" | "manual" | "held")}
+          value={showFilter}
+          onChange={(v) => updateFeedFilter("show", v)}
           options={[
             { value: "all", label: "All" },
             { value: "provider", label: "Provider" },
             { value: "manual", label: "Manual" },
+            { value: "unused", label: "Unused" },
+            { value: "attention", label: "Needs attention" },
             { value: "held", label: "Held / rejected" },
           ]}
+        />
+        <Choice
+          small
+          label="Filter by category"
+          value={categoryFilter}
+          onChange={(v) => updateFeedFilter("category", v)}
+          options={[{ value: "", label: "All categories" }, ...CATEGORY_OPTIONS]}
         />
         <InstallPresetPanel
           onInstalled={(outcome) => {
@@ -536,7 +975,7 @@ export function LiveFeedsPage({
               const id = f.id ?? "";
               const st = statuses.get(id);
               const state = feedState(f, st);
-              const total = sum(st?.totals);
+              const total = st ? sum(st.totals) : null;
               const sigs = st?.original_signatures ?? 0;
               const updated = st?.last_change;
               return (
@@ -559,8 +998,14 @@ export function LiveFeedsPage({
                   <td className="col-secondary">{f.provider ? escapeControl(f.provider) : "Manual"}</td>
                   <td className="col-secondary">{CATEGORY[f.category ?? "mixed"]?.label ?? escapeControl(f.category ?? "mixed")}</td>
                   <td className="col-secondary">
-                    {fmt(total)}
-                    {sigs > 0 && <small className="muted"> (+{fmt(sigs)} IDS)</small>}
+                    {total !== null ? (
+                      <>
+                        {fmt(total)}
+                        {sigs > 0 && <small className="muted"> (+{fmt(sigs)} IDS)</small>}
+                      </>
+                    ) : (
+                      "—"
+                    )}
                   </td>
                   <td>{updated ? relativeTime(updated, undefined, { inline: true }) : "—"}</td>
                 </tr>
@@ -570,7 +1015,7 @@ export function LiveFeedsPage({
         </table>
         {feedsQuery.isPending && <p className="log-empty">Loading feeds…</p>}
         {!feedsQuery.isPending && !feedsQuery.error && visible.length === 0 && (
-          <p className="log-empty">No feeds found.</p>
+          <p className="log-empty">{emptyMessage}</p>
         )}
       </div>
       <footer className="live-pager">
@@ -659,27 +1104,291 @@ function buildFeedDetailRows(feed: FeedDef & { id: string }, status: FeedStatus 
   ];
 }
 
+function matchesHeldUpdateAlert(alert: Alert, feedId: string, pendingRun: number): boolean {
+  if (alert.kind !== "feed_held" || alert.feed !== feedId) return false;
+  if (!alert.details || typeof alert.details !== "object" || Array.isArray(alert.details)) return false;
+  const details = alert.details as Record<string, unknown>;
+  if (typeof details.run === "number") return details.run === pendingRun;
+  const nested = details.pending_update;
+  if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+    const nestedRun = (nested as Record<string, unknown>).run;
+    if (typeof nestedRun === "number") return nestedRun === pendingRun;
+  }
+  return false;
+}
+
+function acceptInFlightReason(accept: string | null | undefined): string | null {
+  if (accept === "running") return "Accepted update is applying now.";
+  if (accept === "queued") return "Accepted update is queued behind the current job.";
+  return null;
+}
+
+function checkProviderDisabledReason(feed: FeedDef, status: FeedStatus | undefined): string | undefined {
+  if (feed.enabled === false) {
+    return "Enable this feed in Settings before checking its provider.";
+  }
+  if (status?.paused_until) {
+    return `Provider checks are paused until ${escapeControl(status.paused_until)}.`;
+  }
+  return undefined;
+}
+
+function PendingCheckProviderControl({
+  disabledReason,
+  pending,
+  onCheck,
+}: Readonly<{
+  disabledReason: string | undefined;
+  pending: boolean;
+  onCheck: () => void;
+}>) {
+  if (disabledReason) {
+    return (
+      <UnavailableAction reason={disabledReason}>
+        <RefreshCw size={14} /> Check provider now
+      </UnavailableAction>
+    );
+  }
+  return (
+    <button type="button" className="action secondary" disabled={pending} onClick={onCheck}>
+      <RefreshCw size={14} /> {pending ? "Checking…" : "Check provider now"}
+    </button>
+  );
+}
+
+function FeedPendingActions({
+  feed,
+  status,
+  pending,
+  onActionError,
+}: Readonly<{
+  feed: FeedDef & { id: string };
+  status: FeedStatus | undefined;
+  pending: PendingUpdate;
+  onActionError: (message: string | null) => void;
+}>) {
+  const { notify } = useLiveSession();
+  const acceptRun = useAcceptFeedRun();
+  const discardRun = useDiscardFeedRun();
+  const checkProvider = useCheckProviderNow();
+  const [pinnedAccept, setPinnedAccept] = useState<{ run: number; blob: string } | null>(null);
+  const [pinnedDiscard, setPinnedDiscard] = useState<number | null>(null);
+
+  const inFlightReason = acceptInFlightReason(pending.accept);
+  const canAccept = pending.actions.includes("accept") && Boolean(pending.blob);
+  const canDiscard = pending.actions.includes("discard");
+  const canCheckNow = pending.actions.includes("check_now") && Boolean(feed.provider);
+  const acceptTarget = pinnedAccept ?? (pending.blob ? { run: pending.run, blob: pending.blob } : null);
+  const discardTarget = pinnedDiscard ?? pending.run;
+  const acceptSuperseded = pinnedAccept !== null && pinnedAccept.run !== pending.run;
+  const discardSuperseded = pinnedDiscard !== null && pinnedDiscard !== pending.run;
+
+  async function handleAccept() {
+    if (!acceptTarget) return;
+    onActionError(null);
+    try {
+      const outcome = await acceptRun.mutateAsync({
+        id: feed.id,
+        run: acceptTarget.run,
+        blob: acceptTarget.blob,
+      });
+      const msg = acceptOutcomeMessage(outcome);
+      if (msg.error) {
+        onActionError(msg.error);
+        throw new Error(msg.error);
+      }
+      if (msg.notice) notify(msg.notice);
+    } catch (e) {
+      const message = mapWriteError(e).message;
+      onActionError(message);
+      throw new Error(message, { cause: e });
+    }
+  }
+
+  async function handleDiscard() {
+    onActionError(null);
+    try {
+      await discardRun.mutateAsync({ id: feed.id, run: discardTarget });
+      notify("Pending update discarded");
+    } catch (e) {
+      const message = mapWriteError(e).message;
+      onActionError(message);
+      throw new Error(message, { cause: e });
+    }
+  }
+
+  async function handleCheckProvider() {
+    if (!feed.provider) return;
+    onActionError(null);
+    try {
+      await checkProvider.mutateAsync(feed.provider);
+      notify(`Check requested for ${feed.provider}`);
+    } catch (e) {
+      onActionError(mapWriteError(e).message);
+    }
+  }
+
+  const checkDisabledReason = checkProviderDisabledReason(feed, status);
+
+  return (
+    <>
+      {canAccept &&
+        (inFlightReason ? (
+          <UnavailableAction reason={inFlightReason}>
+            <Check size={15} /> Accept update
+          </UnavailableAction>
+        ) : (
+          <Action
+            label="Accept update"
+            title="Accept held update?"
+            submit="Accept update"
+            icon={<Check size={15} />}
+            onOpenChange={(open) => {
+              setPinnedAccept(open && pending.blob ? { run: pending.run, blob: pending.blob } : null);
+              if (!open) onActionError(null);
+            }}
+            apply={handleAccept}
+          >
+            <p>
+              Apply run #{acceptTarget?.run ?? pending.run} as the active version of{" "}
+              {escapeControl(feed.name || feed.id)}.
+            </p>
+            {acceptSuperseded && (
+              <Note severity="warning">
+                <p>
+                  A newer pending update (run #{pending.run}) arrived while this confirmation was open. Submitting will
+                  still target run #{pinnedAccept.run} and be refused if superseded.
+                </p>
+              </Note>
+            )}
+          </Action>
+        ))}
+      {canDiscard &&
+        (inFlightReason ? (
+          <UnavailableAction reason={inFlightReason}>Discard update</UnavailableAction>
+        ) : (
+          <Action
+            label="Discard update"
+            title="Discard pending update?"
+            submit="Discard"
+            onOpenChange={(open) => {
+              setPinnedDiscard(open ? pending.run : null);
+              if (!open) onActionError(null);
+            }}
+            apply={handleDiscard}
+          >
+            <p>Discard run #{discardTarget}. The current active entries remain unchanged.</p>
+            {discardSuperseded && (
+              <Note severity="warning">
+                <p>
+                  A newer pending update (run #{pending.run}) arrived while this confirmation was open. Submitting will
+                  still target run #{pinnedDiscard}.
+                </p>
+              </Note>
+            )}
+          </Action>
+        ))}
+      {canCheckNow && (
+        <PendingCheckProviderControl
+          disabledReason={checkDisabledReason}
+          pending={checkProvider.isPending}
+          onCheck={() => void handleCheckProvider()}
+        />
+      )}
+    </>
+  );
+}
+
+function FeedUsedBundlesSection({
+  bundles,
+  usedBundles,
+  bundlesPending,
+  bundlesError,
+  onRetryBundles,
+  go,
+}: Readonly<{
+  bundles: readonly BundleDef[] | undefined;
+  usedBundles: readonly BundleDef[];
+  bundlesPending: boolean;
+  bundlesError: unknown;
+  onRetryBundles: () => void;
+  go: Go;
+}>) {
+  let body;
+  if (bundlesPending && bundles === undefined) {
+    body = <p className="muted">Loading bundle membership…</p>;
+  } else if (bundlesError != null && bundles === undefined) {
+    body = (
+      <Note
+        severity="warning"
+        title="Could not load bundle membership"
+        action={
+          <button type="button" className="text-link" onClick={onRetryBundles}>
+            Retry
+          </button>
+        }
+      >
+        <p>{errorMessage(bundlesError)}</p>
+      </Note>
+    );
+  } else if (usedBundles.length === 0) {
+    body = <p className="muted">No bundle uses this feed.</p>;
+  } else {
+    body = usedBundles.map((b) => (
+      <LinkRow
+        key={b.id}
+        go={go}
+        page="bundles"
+        id={b.id ?? ""}
+        label={escapeControl(b.name || b.id || "")}
+        meta={b.trial_profile ? "Trial" : (b.purpose ?? "block")}
+      />
+    ));
+  }
+  return <Section title="Bundles using this feed">{body}</Section>;
+}
+
 function FeedOverviewTab({
   feed,
   status,
+  statusError,
+  onRetryStatus,
   bundles,
+  bundlesPending,
+  bundlesError,
+  onRetryBundles,
   go,
   onInspectRun,
 }: Readonly<{
   feed: FeedDef & { id: string };
   status: FeedStatus | undefined;
-  bundles: readonly BundleDef[];
+  statusError: unknown;
+  onRetryStatus: () => void;
+  bundles: readonly BundleDef[] | undefined;
+  bundlesPending: boolean;
+  bundlesError: unknown;
+  onRetryBundles: () => void;
   go: Go;
   onInspectRun: (runId: number) => void;
 }>) {
   const openAlertsQuery = useOpenAlerts();
-  const [actionError, setActionError] = useState("");
+  const [actionErrorState, setActionErrorState] = useState<{ run: number | undefined; message: string } | null>(null);
 
   const state = feedState(feed, status);
   const pending = status?.pending_update;
-  const usedBundles = bundlesOf(feed.id, [...bundles]);
-  const relatedAlert = (openAlertsQuery.data ?? []).find((a) => a.feed === feed.id);
+  const usedBundles = bundles ? bundlesOf(feed.id, [...bundles]) : [];
+  const relatedAlert = pending
+    ? (openAlertsQuery.data ?? []).find((a) => matchesHeldUpdateAlert(a, feed.id, pending.run))
+    : undefined;
   const isManual = !feed.provider;
+  const actionError =
+    actionErrorState && actionErrorState.run === pending?.run ? actionErrorState.message : "";
+
+  // Refresh feed status while an accepted update is queued or running so it converges without reload.
+  useFeedStatus(feed.id, {
+    enabled: Boolean(pending?.accept),
+    refetchInterval: pending?.accept ? 2000 : false,
+  });
   const detailRows = buildFeedDetailRows(feed, status);
 
   return (
@@ -688,6 +1397,20 @@ function FeedOverviewTab({
         <State tone={stateToneForFeed(state)}>{state ? FEED_STATE[state].label : "—"}</State>
         <span> · {feedFormatLabel(feed.format)}</span>
       </Identity>
+
+      {statusError != null && (
+        <Note
+          severity="warning"
+          title={status ? "Could not refresh feed status" : "Could not load feed status"}
+          action={
+            <button type="button" className="text-link" onClick={onRetryStatus}>
+              Retry
+            </button>
+          }
+        >
+          <p>{errorMessage(statusError)}</p>
+        </Note>
+      )}
 
       {actionError && <Note severity="warning">{actionError}</Note>}
 
@@ -708,11 +1431,13 @@ function FeedOverviewTab({
 
       <QuickActions>
         {pending && (
-          <FeedPendingReviewActions
-            feedId={feed.id}
-            feedLabel={feed.name || feed.id}
+          <FeedPendingActions
+            feed={feed}
+            status={status}
             pending={pending}
-            onError={setActionError}
+            onActionError={(message) =>
+              setActionErrorState(message ? { run: pending.run, message } : null)
+            }
           />
         )}
         <LiveStartTrial feed={feed} go={go} />
@@ -729,190 +1454,17 @@ function FeedOverviewTab({
         <ActiveMatchKindsSection counts={status.active_by_kind} originalSignatures={status.original_signatures} />
       )}
 
-      <Section title="Bundles using this feed">
-        {usedBundles.length === 0 ? (
-          <p className="muted">No bundle uses this feed.</p>
-        ) : (
-          usedBundles.map((b) => (
-            <LinkRow
-              key={b.id}
-              go={go}
-              page="bundles"
-              id={b.id ?? ""}
-              label={escapeControl(b.name || b.id || "")}
-              meta={b.trial_profile ? "Trial" : (b.purpose ?? "block")}
-            />
-          ))
-        )}
-      </Section>
+      <FeedUsedBundlesSection
+        bundles={bundles}
+        usedBundles={usedBundles}
+        bundlesPending={bundlesPending}
+        bundlesError={bundlesError}
+        onRetryBundles={onRetryBundles}
+        go={go}
+      />
 
       <DailySummariesSection feedId={feed.id} />
     </>
-  );
-}
-
-interface EditorSnapshot {
-  content: string;
-  version: string | undefined;
-}
-
-function isMissingManualFileError(error: unknown): boolean {
-  return (
-    error instanceof ApiError &&
-    error.status === 404 &&
-    error.code === "not_found" &&
-    error.message === "the feed has no file yet"
-  );
-}
-
-function ManualFileEditorPanel({ feed }: Readonly<{ feed: FeedDef & { id: string } }>) {
-  const { notify } = useLiveSession();
-  const [opened, setOpened] = useState(false);
-  const [loadingOpen, setLoadingOpen] = useState(false);
-  const fileQuery = useFeedFile(feed.id, opened && !feed.provider);
-  const saveFile = useSaveFeedFile();
-  const settingsQuery = useSettings();
-  const [snapshot, setSnapshot] = useState<EditorSnapshot | null>(null);
-  const [draft, setDraft] = useState<string | null>(null);
-  const openRef = useRef(0);
-
-  const isNewFile = isMissingManualFileError(fileQuery.error);
-  const loadError = fileQuery.error && !isNewFile ? fileQuery.error : null;
-
-  function loadFile() {
-    const token = ++openRef.current;
-    setLoadingOpen(true);
-    void fileQuery.refetch().finally(() => {
-      if (openRef.current === token) setLoadingOpen(false);
-    });
-  }
-
-  // Capture the loaded content and version once per open session after the open refetch settles
-  // so background refreshes cannot swap `baseVersion` underneath an operator's draft, while
-  // treating Core's expected 404 on a new manual feed as an empty initial file and recovering if
-  // an automatic refetch succeeds after an initial load error.
-  if (opened && !snapshot && !loadingOpen && !fileQuery.isFetching && !loadError) {
-    if (isNewFile) {
-      setSnapshot({ content: "", version: undefined });
-    } else if (fileQuery.isSuccess) {
-      setSnapshot({
-        content: fileQuery.data.content,
-        version: fileQuery.data.version,
-      });
-    }
-  }
-
-  const maxMib = settingsQuery.data?.settings.feeds?.max_download_mib ?? DEFAULT_DOWNLOAD_MIB;
-  const loaded = snapshot !== null;
-  const effectiveText = draft ?? snapshot?.content ?? "";
-  const externallyChanged = Boolean(
-    snapshot &&
-      !loadingOpen &&
-      ((fileQuery.isSuccess && fileQuery.data.version !== snapshot.version) ||
-        (isNewFile && snapshot.version !== undefined)),
-  );
-
-  async function handleSave() {
-    if (!snapshot) throw new Error("Wait for the file to finish loading before saving.");
-    const byteLen = new TextEncoder().encode(effectiveText).byteLength;
-    if (byteLen > maxMib * MIB) {
-      throw new Error(`File exceeds Core's ${maxMib} MiB limit.`);
-    }
-    try {
-      await saveFile.mutateAsync({
-        id: feed.id,
-        content: effectiveText,
-        baseVersion: snapshot.version,
-      });
-      setSnapshot(null);
-      setDraft(null);
-      notify("Feed file saved");
-    } catch (e) {
-      throw new Error(mapWriteError(e).message, { cause: e });
-    }
-  }
-
-  return (
-    <PanelAction
-      label="Edit file"
-      icon={<FileCode2 size={15} />}
-      title={`Edit ${escapeControl(feed.name || feed.id)}`}
-      submit="Save file"
-      submitDisabled={!loaded || loadingOpen || Boolean(loadError) || saveFile.isPending}
-      onOpenChange={(nextOpen) => {
-        setOpened(nextOpen);
-        setSnapshot(null);
-        setDraft(null);
-        if (nextOpen) {
-          loadFile();
-        } else {
-          openRef.current += 1;
-          setLoadingOpen(false);
-        }
-      }}
-      apply={handleSave}
-    >
-      {(loadingOpen || fileQuery.isFetching) && !loaded && <p>Loading file…</p>}
-      {!loadingOpen && loadError && (
-        <Note
-          severity="warning"
-          title="Could not load file"
-          action={
-            <button
-              type="button"
-              className="text-link"
-              onClick={() => {
-                if (snapshot) void fileQuery.refetch();
-                else loadFile();
-              }}
-            >
-              Retry
-            </button>
-          }
-        >
-          <p>{errorMessage(loadError)}</p>
-        </Note>
-      )}
-      {externallyChanged && (
-        <Note
-          severity="warning"
-          title="File changed elsewhere"
-          action={
-            <button
-              type="button"
-              className="text-link"
-              onClick={() => {
-                if (fileQuery.isSuccess) {
-                  setSnapshot({
-                    content: fileQuery.data.content,
-                    version: fileQuery.data.version,
-                  });
-                  setDraft(null);
-                } else if (isNewFile) {
-                  setSnapshot({ content: "", version: undefined });
-                  setDraft(null);
-                }
-              }}
-            >
-              Load latest
-            </button>
-          }
-        >
-          <p>Another edit saved a newer version of this file. Saving now will be refused to protect it.</p>
-        </Note>
-      )}
-      <p>Maximum size: {fmt(maxMib)} MiB. Saves check the file version to avoid overwriting concurrent edits.</p>
-      <label className="field">
-        <span>Rules</span>
-        <textarea
-          rows={14}
-          aria-label="Manual feed rules"
-          disabled={!loaded || loadingOpen || Boolean(loadError)}
-          value={effectiveText}
-          onChange={(e) => setDraft(e.target.value)}
-        />
-      </label>
-    </PanelAction>
   );
 }
 
@@ -930,6 +1482,21 @@ function blockingReachForRuleType(
   return ruleReach("block", feed.id, effectiveBundles, [...profiles]);
 }
 
+function FeedEntryRetention({ entry }: Readonly<{ entry: EntryView }>) {
+  if (entry.dropped_at) {
+    return (
+      <div className="under">
+        Left source {timestamp(entry.dropped_at)} ·{" "}
+        {entry.expires_at ? <>expires {timestamp(entry.expires_at)}</> : "kept indefinitely"}
+      </div>
+    );
+  }
+  if (entry.expires_at) {
+    return <div className="under">Expires {timestamp(entry.expires_at)}</div>;
+  }
+  return null;
+}
+
 function FeedEntryRow({
   entry,
   dnsReach,
@@ -941,6 +1508,7 @@ function FeedEntryRow({
 }>) {
   const allowName = entry.permanent_allow_eligible ? entry.permanent_allow_name : undefined;
   const reach = entry.rule_type === "ip" ? ipReach : dnsReach;
+  const showLastSeen = Boolean(entry.last_seen_at && entry.last_seen_at !== entry.first_seen_at);
   return (
     <tr>
       <td>
@@ -960,53 +1528,290 @@ function FeedEntryRow({
       <td>
         <span>{escapeControl(entry.source)}</span>
         <div className="under">
-          {relativeTime(entry.first_seen_at)}
-          {entry.expires_at ? <> · expires {timestamp(entry.expires_at)}</> : null}
+          First seen {relativeTime(entry.first_seen_at)}
+          {showLastSeen && <> · last seen {relativeTime(entry.last_seen_at)}</>}
         </div>
+        <FeedEntryRetention entry={entry} />
       </td>
     </tr>
   );
 }
 
+function exportSizeWarning(size: ExportSize | undefined): string | null {
+  if (!size) return null;
+  const fileOver = size.file_bytes > size.file_cap;
+  const jsonOver = size.json_bytes > size.body_cap;
+  if (!fileOver && !jsonOver) return null;
+  const parts: string[] = [];
+  if (fileOver) {
+    parts.push(
+      `estimated list file (${formatBytes(size.file_bytes)}) exceeds Core's ${formatBytes(size.file_cap)} reimport file limit`,
+    );
+  }
+  if (jsonOver) {
+    parts.push(
+      `estimated JSON export (${formatBytes(size.json_bytes)}) exceeds Core's ${formatBytes(size.body_cap)} reimport body limit`,
+    );
+  }
+  return `Large export (${fmt(size.entries)} entries): ${parts.join("; ")}. Exports still download, but reimporting them into Core will be refused unless limits are raised.`;
+}
+
+function useFeedExport(feedId: string) {
+  const [activeKind, setActiveKind] = useState<"file" | "json" | null>(null);
+  const [progress, setProgress] = useState<{ received: number; total: number | null } | null>(null);
+  const [statusMessage, setStatusMessage] = useState("");
+  const [errorState, setErrorState] = useState<{ kind: "file" | "json"; message: string } | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => () => abortRef.current?.abort(), []);
+
+  async function start(asKind: "file" | "json") {
+    if (activeKind !== null) return;
+    setErrorState(null);
+    setStatusMessage("");
+    setProgress({ received: 0, total: null });
+    setActiveKind(asKind);
+    const controller = new AbortController();
+    abortRef.current = controller;
+    try {
+      await download(
+        `/feeds/${encodeURIComponent(feedId)}/export`,
+        { as: asKind },
+        `${feedId}.${asKind === "json" ? "json" : "txt"}`,
+        {
+          signal: controller.signal,
+          onProgress: (received, total) => setProgress({ received, total }),
+        },
+      );
+      setStatusMessage(asKind === "json" ? "JSON export downloaded." : "List export downloaded.");
+    } catch (e) {
+      const cancelled =
+        controller.signal.aborted ||
+        (e instanceof DOMException && e.name === "AbortError") ||
+        (e instanceof ApiError && e.code === "aborted");
+      if (cancelled) {
+        setStatusMessage("Export cancelled.");
+      } else {
+        setErrorState({ kind: asKind, message: mapWriteError(e).message });
+      }
+    } finally {
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setActiveKind(null);
+        setProgress(null);
+      }
+    }
+  }
+
+  function cancel() {
+    abortRef.current?.abort();
+  }
+
+  return { activeKind, progress, statusMessage, errorState, start, cancel };
+}
+
+type FeedRecordRuleType = "" | "dns" | "ip" | "browser" | "suricata";
+
+function exportProgressMessage(progress: { received: number; total: number | null } | null): string {
+  if (!progress) return "Preparing export…";
+  if (progress.total !== null) {
+    return `Downloaded ${formatBytes(progress.received)} of ${formatBytes(progress.total)}.`;
+  }
+  return `Downloaded ${formatBytes(progress.received)}.`;
+}
+
+function FeedExportStatusBanners({
+  sizeWarning,
+  exporter,
+}: Readonly<{
+  sizeWarning: string | null;
+  exporter: ReturnType<typeof useFeedExport>;
+}>) {
+  const exportBusy = exporter.activeKind !== null;
+  return (
+    <>
+      {sizeWarning && (
+        <Note severity="warning" title="Export exceeds reimport limits">
+          <p>{sizeWarning}</p>
+        </Note>
+      )}
+      {exportBusy && (
+        <Note
+          title={`Exporting ${exporter.activeKind === "json" ? "JSON" : "list"}…`}
+          action={
+            <button type="button" className="text-link" onClick={exporter.cancel}>
+              Cancel export
+            </button>
+          }
+        >
+          <p>{exportProgressMessage(exporter.progress)}</p>
+        </Note>
+      )}
+      {!exportBusy && exporter.statusMessage && <Note>{exporter.statusMessage}</Note>}
+      {exporter.errorState && (
+        <Note
+          severity="warning"
+          title="Export failed"
+          action={
+            <button
+              type="button"
+              className="text-link"
+              onClick={() => {
+                const failedKind = exporter.errorState?.kind;
+                if (failedKind) void exporter.start(failedKind);
+              }}
+            >
+              Retry export
+            </button>
+          }
+        >
+          <p>{exporter.errorState.message}</p>
+        </Note>
+      )}
+    </>
+  );
+}
+
+function SuricataRecordsNotice({
+  effectiveRuleType,
+  extractedCount,
+  originalCount,
+  onSelectType,
+}: Readonly<{
+  effectiveRuleType: FeedRecordRuleType;
+  extractedCount: number;
+  originalCount: number;
+  onSelectType: (next: "" | "suricata") => void;
+}>) {
+  if (originalCount === 0) return null;
+  if (effectiveRuleType === "suricata") {
+    return (
+      <Note
+        title={`Showing original Suricata signatures (${fmt(originalCount)})`}
+        action={
+          extractedCount > 0 ? (
+            <button type="button" className="text-link" onClick={() => onSelectType("")}>
+              View extracted rules ({fmt(extractedCount)})
+            </button>
+          ) : undefined
+        }
+      >
+        <p>
+          Original Suricata signatures are stored separately from extracted DNS and IP entries so signatures are not
+          counted twice.
+        </p>
+      </Note>
+    );
+  }
+  return (
+    <Note
+      title={`${fmt(originalCount)} original Suricata ${originalCount === 1 ? "signature is" : "signatures are"} stored separately`}
+      action={
+        <button type="button" className="text-link" onClick={() => onSelectType("suricata")}>
+          View original signatures
+        </button>
+      }
+    >
+      <p>
+        Extracted rules and original signatures are stored independently. Switch to Original Suricata signatures to
+        inspect payload-only and full IDS rules.
+      </p>
+    </Note>
+  );
+}
+
+function feedRecordTypeOptions(isSuricata: boolean) {
+  return [
+    { value: "", label: isSuricata ? "All extracted rules" : "All types" },
+    { value: "dns", label: RULE_TYPE.dns?.label ?? "DNS" },
+    { value: "ip", label: RULE_TYPE.ip?.label ?? "IP" },
+    { value: "browser", label: RULE_TYPE.browser?.label ?? "Browser" },
+    ...(isSuricata ? [{ value: "suricata", label: "Original Suricata signatures" }] : []),
+  ];
+}
+
+function defaultFeedRecordRuleType(
+  isSuricata: boolean,
+  status: FeedStatus | undefined,
+  extractedCount: number,
+  originalCount: number,
+): "" | "suricata" {
+  return isSuricata && status && extractedCount === 0 && originalCount > 0 ? "suricata" : "";
+}
+
 function FeedRecordsTab({
+  active,
   feed,
+  status,
   bundles,
   profiles,
+  trackedSave,
+  onSaved,
+  onClearSaved,
+  onInspectRun,
   go,
 }: Readonly<{
+  active: boolean;
   feed: FeedDef & { id: string };
+  status: FeedStatus | undefined;
   bundles: readonly BundleDef[];
   profiles: readonly ProfileDef[];
+  trackedSave: TrackedManualSave | null;
+  onSaved: (saved: TrackedManualSave) => void;
+  onClearSaved: () => void;
+  onInspectRun: (runId: number) => void;
   go: Go;
 }>) {
   const [search, setSearch] = useState("");
-  const [ruleType, setRuleType] = useState<"" | "dns" | "ip" | "browser" | "suricata">("");
-  const [cursorStack, setCursorStack] = useState<string[]>([]);
-  const [exportError, setExportError] = useState("");
+  const [pickedRuleType, setPickedRuleType] = useState<FeedRecordRuleType | null>(null);
+  const [cursorState, setCursorState] = useState<{ key: string; stack: string[] }>({ key: "", stack: [] });
+  const [viewMode, setViewMode] = useState<"records" | "lines">("records");
+  const [linesDirty, setLinesDirty] = useState(false);
 
-  const cursor = cursorStack.at(-1);
+  const isSuricata = feed.format === "suricata";
+  const extractedCount = sum(status?.totals);
+  const originalCount = status?.original_signatures ?? 0;
+  const ruleType = pickedRuleType ?? defaultFeedRecordRuleType(isSuricata, status, extractedCount, originalCount);
+
+  const isLineEditableManual = !feed.provider && feed.format !== "misp-warninglist";
+  const effectiveViewMode = isLineEditableManual ? viewMode : "records";
+
   const trimmed = search.trim();
-  const entriesQuery = useFeedEntries(feed.id, {
-    ...(trimmed ? { q: trimmed } : {}),
-    ...(ruleType ? { rule_type: ruleType } : {}),
-    ...(cursor ? { cursor } : {}),
-    limit: ENTRIES_PAGE_LIMIT,
-  });
+  const pageKey = `${feed.id}\0${ruleType}\0${trimmed}`;
+  const cursorStack = cursorState.key === pageKey ? cursorState.stack : [];
+  const cursor = cursorStack.at(-1);
+
+  const entriesQuery = useFeedEntries(
+    feed.id,
+    {
+      ...(trimmed ? { q: trimmed } : {}),
+      ...(ruleType ? { rule_type: ruleType } : {}),
+      ...(cursor ? { cursor } : {}),
+      limit: ENTRIES_PAGE_LIMIT,
+    },
+    active && effectiveViewMode === "records",
+  );
+  const exportSizeQuery = useFeedExportSize(feed.id, active);
+  const exporter = useFeedExport(feed.id);
 
   const dnsReach = useMemo(() => blockingReachForRuleType(feed, bundles, profiles, "dns"), [feed, bundles, profiles]);
   const ipReach = useMemo(() => blockingReachForRuleType(feed, bundles, profiles, "ip"), [feed, bundles, profiles]);
   const items = entriesQuery.data?.items ?? [];
+  const sizeWarning = exportSizeWarning(exportSizeQuery.data);
+  const exportBusy = exporter.activeKind !== null;
 
-  async function handleExport(asKind: "file" | "json") {
-    setExportError("");
-    try {
-      await download(
-        `/feeds/${encodeURIComponent(feed.id)}/export`,
-        { as: asKind },
-        `${feed.id}.${asKind === "json" ? "json" : "txt"}`,
-      );
-    } catch (e) {
-      setExportError(errorMessage(e));
+  function selectRuleType(next: FeedRecordRuleType) {
+    setPickedRuleType(next);
+    setCursorState({ key: `${feed.id}\0${next}\0${trimmed}`, stack: [] });
+  }
+
+  function handleToggleViewMode() {
+    if (effectiveViewMode === "lines") {
+      if (linesDirty && !window.confirm("Discard unsaved inline line edits?")) return;
+      setLinesDirty(false);
+      setViewMode("records");
+    } else {
+      setViewMode("lines");
     }
   }
 
@@ -1018,90 +1823,144 @@ function FeedRecordsTab({
           value={search}
           onChange={(e) => {
             setSearch(e.target.value);
-            setCursorStack([]);
+            setCursorState({ key: `${feed.id}\0${ruleType}\0${e.target.value.trim()}`, stack: [] });
           }}
         />
-        <Choice
-          small
-          label="Record type"
-          value={ruleType}
-          onChange={(v) => {
-            setRuleType(v as "" | "dns" | "ip" | "browser" | "suricata");
-            setCursorStack([]);
-          }}
-          options={[
-            { value: "", label: "All types" },
-            { value: "dns", label: RULE_TYPE.dns?.label ?? "DNS" },
-            { value: "ip", label: RULE_TYPE.ip?.label ?? "IP" },
-            { value: "browser", label: RULE_TYPE.browser?.label ?? "Browser" },
-            ...(feed.format === "suricata" ? [{ value: "suricata", label: "Suricata signatures" }] : []),
-          ]}
-        />
-        {!feed.provider && <ManualFileEditorPanel feed={feed} />}
+        {effectiveViewMode === "records" && (
+          <Choice
+            small
+            label="Record type"
+            value={ruleType}
+            onChange={(v) => selectRuleType(v as FeedRecordRuleType)}
+            options={feedRecordTypeOptions(isSuricata)}
+          />
+        )}
+        {isLineEditableManual && (
+          <button type="button" className="action secondary" onClick={handleToggleViewMode}>
+            <Pencil size={14} /> {effectiveViewMode === "lines" ? "Accepted records" : "Edit rules & comments"}
+          </button>
+        )}
+        {!feed.provider && <ManualFileEditorPanel feed={feed} status={status} onSaved={onSaved} />}
         <ImportFeedPanel feed={feed} go={go} />
-        <button type="button" className="action secondary" onClick={() => void handleExport("file")}>
-          <Download size={14} /> Export list
+        <button
+          type="button"
+          className="action secondary"
+          disabled={exportBusy}
+          onClick={() => void exporter.start("file")}
+        >
+          <Download size={14} /> {exporter.activeKind === "file" ? "Exporting list…" : "Export list"}
         </button>
-        <button type="button" className="action secondary" onClick={() => void handleExport("json")}>
-          <Download size={14} /> Export JSON
+        <button
+          type="button"
+          className="action secondary"
+          disabled={exportBusy}
+          onClick={() => void exporter.start("json")}
+        >
+          <Download size={14} /> {exporter.activeKind === "json" ? "Exporting JSON…" : "Export JSON"}
         </button>
       </div>
 
-      {exportError && <Note severity="warning">{exportError}</Note>}
-      {entriesQuery.error && (
-        <Note severity="warning" title="Could not load records">
-          <p>{errorMessage(entriesQuery.error)}</p>
+      {!feed.provider && (
+        <ManualSaveOutcomeBanner
+          feedId={feed.id}
+          tracked={trackedSave}
+          status={status}
+          onClear={onClearSaved}
+          onInspectRun={onInspectRun}
+        />
+      )}
+      {!feed.provider && feed.format === "misp-warninglist" && (
+        <Note>
+          <p>MISP warning lists are stored as JSON. Use <strong>Edit file</strong> to edit the JSON source.</p>
         </Note>
       )}
+      <FeedExportStatusBanners sizeWarning={sizeWarning} exporter={exporter} />
 
-      <div className="grid-scroll">
-        <table aria-label="Feed records" className="grid records">
-          <thead>
-            <tr>
-              <th>Rule</th>
-              <th>Type · Effect</th>
-              <th>Source · First seen</th>
-            </tr>
-          </thead>
-          <tbody>
-            {items.map((entry) => (
-              <FeedEntryRow
-                key={`${entry.rule_type}:${entry.id}:${entry.key}`}
-                entry={entry}
-                dnsReach={dnsReach}
-                ipReach={ipReach}
-              />
-            ))}
-          </tbody>
-        </table>
-        {entriesQuery.isPending && <p className="log-empty">Loading records…</p>}
-        {!entriesQuery.isPending && items.length === 0 && <p className="log-empty">No matching records.</p>}
-      </div>
+      {effectiveViewMode === "lines" ? (
+        <ManualLinesEditor
+          key={feed.id}
+          feed={feed}
+          status={status}
+          search={search}
+          onSaved={onSaved}
+          onDirtyChange={setLinesDirty}
+        />
+      ) : (
+        <>
+          {isSuricata && (
+            <SuricataRecordsNotice
+              effectiveRuleType={ruleType}
+              extractedCount={extractedCount}
+              originalCount={originalCount}
+              onSelectType={selectRuleType}
+            />
+          )}
+          {entriesQuery.error && (
+            <Note
+              severity="warning"
+              title="Could not load records"
+              action={
+                <button type="button" className="text-link" onClick={() => void entriesQuery.refetch()}>
+                  Retry
+                </button>
+              }
+            >
+              <p>{errorMessage(entriesQuery.error)}</p>
+            </Note>
+          )}
 
-      {(cursorStack.length > 0 || entriesQuery.data?.next_cursor) && (
-        <div className="pager">
-          <button
-            type="button"
-            className="icon"
-            aria-label="Previous records page"
-            disabled={cursorStack.length === 0}
-            onClick={() => setCursorStack((prev) => prev.slice(0, -1))}
-          >
-            <ArrowLeft size={15} />
-          </button>
-          <button
-            type="button"
-            className="icon"
-            aria-label="Next records page"
-            disabled={!entriesQuery.data?.next_cursor}
-            onClick={() => {
-              const nextCursor = entriesQuery.data?.next_cursor;
-              if (nextCursor) setCursorStack((prev) => [...prev, nextCursor]);
-            }}
-          >
-            <ArrowRight size={15} />
-          </button>
-        </div>
+          <div className="grid-scroll">
+            <table aria-label="Feed records" className="grid records">
+              <thead>
+                <tr>
+                  <th>Rule</th>
+                  <th>Type · Effect</th>
+                  <th>Source · Retention</th>
+                </tr>
+              </thead>
+              <tbody>
+                {items.map((entry) => (
+                  <FeedEntryRow
+                    key={`${entry.rule_type}:${entry.id}:${entry.key}`}
+                    entry={entry}
+                    dnsReach={dnsReach}
+                    ipReach={ipReach}
+                  />
+                ))}
+              </tbody>
+            </table>
+            {entriesQuery.isPending && <p className="log-empty">Loading records…</p>}
+            {!entriesQuery.isPending && !entriesQuery.error && items.length === 0 && (
+              <p className="log-empty">No matching records.</p>
+            )}
+          </div>
+
+          {(cursorStack.length > 0 || entriesQuery.data?.next_cursor) && (
+            <div className="pager">
+              <button
+                type="button"
+                className="icon"
+                aria-label="Previous records page"
+                disabled={cursorStack.length === 0}
+                onClick={() => setCursorState({ key: pageKey, stack: cursorStack.slice(0, -1) })}
+              >
+                <ArrowLeft size={15} />
+              </button>
+              <button
+                type="button"
+                className="icon"
+                aria-label="Next records page"
+                disabled={!entriesQuery.data?.next_cursor}
+                onClick={() => {
+                  const nextCursor = entriesQuery.data?.next_cursor;
+                  if (nextCursor) setCursorState({ key: pageKey, stack: [...cursorStack, nextCursor] });
+                }}
+              >
+                <ArrowRight size={15} />
+              </button>
+            </div>
+          )}
+        </>
       )}
     </div>
   );
@@ -1125,9 +1984,11 @@ export function LiveFeedInspector({
   const profilesQuery = useEntities("profiles");
   const statusQuery = useFeedStatus(feedId);
   const [selectedRun, setSelectedRun] = useState<{ feedId: string; runId: number } | null>(null);
+  const [trackedSave, setTrackedSave] = useState<{ feedId: string; save: TrackedManualSave } | null>(null);
 
   const feed = feedsQuery.data?.find((f): f is FeedDef & { id: string } => f.id === feedId);
   const selectedRunId = selectedRun?.feedId === feedId ? selectedRun.runId : null;
+  const activeTrackedSave = trackedSave?.feedId === feedId ? trackedSave.save : null;
 
   function renderContent() {
     if (feedsQuery.isPending) return <div className="tab-body"><p data-settings-loading="true">Loading feed…</p></div>;
@@ -1157,7 +2018,12 @@ export function LiveFeedInspector({
           <FeedOverviewTab
             feed={feed}
             status={statusQuery.data}
-            bundles={bundlesQuery.data ?? []}
+            statusError={statusQuery.error}
+            onRetryStatus={() => void statusQuery.refetch()}
+            bundles={bundlesQuery.data}
+            bundlesPending={bundlesQuery.isPending}
+            bundlesError={bundlesQuery.error}
+            onRetryBundles={() => void bundlesQuery.refetch()}
             go={go}
             onInspectRun={(runId) => {
               setSelectedRun({ feedId: feed.id, runId });
@@ -1170,9 +2036,18 @@ export function LiveFeedInspector({
         label: "Records",
         content: (
           <FeedRecordsTab
+            active={tab === "Records"}
             feed={feed}
+            status={statusQuery.data}
             bundles={bundlesQuery.data ?? []}
             profiles={profilesQuery.data ?? []}
+            trackedSave={activeTrackedSave}
+            onSaved={(save) => setTrackedSave({ feedId: feed.id, save })}
+            onClearSaved={() => setTrackedSave(null)}
+            onInspectRun={(runId) => {
+              setSelectedRun({ feedId: feed.id, runId });
+              setTab("History");
+            }}
             go={go}
           />
         ),

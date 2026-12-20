@@ -6,16 +6,23 @@ import { useEntities } from "@/api/queries/entities";
 import { useBrowserExtensionBuilds, useBrowserLists } from "@/api/queries/lists";
 import type { BrowserExtensionBuild, BrowserListView, IdentityInfo, ProfileDef } from "@/api/types";
 import { dohUrl, encryptedDns } from "@/features/network/edge-dns";
+import { formatBytes } from "@/lib/format";
 import { BROWSER_LIST_NOTE, BROWSER_LIST_VARIANTS } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { EdgeAddresses } from "../../console/edge-addresses";
 import { CopyValue } from "../../console/copy";
 import { Choice, Note } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
-import { resolveExtensionDownloadUrl, resolveListDownloadUrl, shouldWarnHttpDownloads } from "./download-url";
+import {
+  resolveExtensionDownloadUrl,
+  resolveListDownloadUrl,
+  shouldWarnHttpDownloads,
+  unavailableDownloadsMessage,
+} from "./download-url";
 import { useLiveSession } from "./provider";
 
 type BrowserKind = "brave" | "firefox";
+type BrowserListVariant = (typeof BROWSER_LIST_VARIANTS)[number];
 
 const BROWSER_META: readonly { browser: BrowserKind; name: string; packageType: string }[] = [
   { browser: "brave", name: "Brave", packageType: "ZIP" },
@@ -60,22 +67,28 @@ function ExtensionBuildRow({
   build: BrowserExtensionBuild | undefined;
   href: string | null;
 }>) {
+  const metaText = build
+    ? `v${escapeControl(build.version)} · ${packageType} · ${formatBytes(build.size)}`
+    : null;
   return (
     <div className="extension-build">
       <div>
         <strong>{name}</strong>
-        {build && href ? (
+        {build && href && (
           <>
-            <small>
-              v{escapeControl(build.version)} · {packageType}
-            </small>
+            <small>{metaText}</small>
             <a className="text-link" download={build.file} href={href} aria-label={"Download for " + name}>
               <Download /> Download
             </a>
           </>
-        ) : (
-          <small>Build unavailable</small>
         )}
+        {build && !href && (
+          <>
+            <small>{metaText}</small>
+            <small>Downloads address unavailable</small>
+          </>
+        )}
+        {!build && <small>Build unavailable</small>}
       </div>
       {build && href && <ExtensionInstallInstructions browser={browser} sha256={build.sha256} />}
     </div>
@@ -98,7 +111,10 @@ function ExtensionDownloadsSection({ identity, children }: Readonly<{ identity: 
     const href = build ? resolveExtensionDownloadUrl(identity, build.path) : null;
     return { ...meta, build, href };
   });
+  const hasBuildsData = buildsQuery.data !== undefined;
+  const hasAnyBuild = rows.some((r) => r.build !== undefined);
   const hasAnyDownload = rows.some((r) => r.href !== null);
+  const missingDownloadsUrl = hasAnyBuild && !hasAnyDownload;
   const warnHttp = hasAnyDownload && shouldWarnHttpDownloads(identity);
 
   return (
@@ -108,7 +124,15 @@ function ExtensionDownloadsSection({ identity, children }: Readonly<{ identity: 
       </h2>
       <p>Shows why a page was blocked and lets you request temporary access. Browser lists work without it.</p>
       {buildsQuery.error && (
-        <Note severity="warning" title="Could not load extension builds">
+        <Note
+          severity="warning"
+          title={hasBuildsData ? "Could not refresh extension builds" : "Could not load extension builds"}
+          action={
+            <button type="button" className="text-link" onClick={() => void buildsQuery.refetch()}>
+              Retry
+            </button>
+          }
+        >
           <p>{errorMessage(buildsQuery.error)}</p>
         </Note>
       )}
@@ -117,17 +141,22 @@ function ExtensionDownloadsSection({ identity, children }: Readonly<{ identity: 
           Someone could change both the extension and its checksum over HTTP. Reopen Picket over HTTPS before downloading.
         </Note>
       )}
-      {rows.map((row) => (
-        <ExtensionBuildRow
-          key={row.browser}
-          browser={row.browser}
-          name={row.name}
-          packageType={row.packageType}
-          build={row.build}
-          href={row.href}
-        />
-      ))}
-      {!hasAnyDownload && !buildsQuery.isPending && !buildsQuery.error && (
+      {buildsQuery.isPending && !hasBuildsData && <p>Loading extension builds…</p>}
+      {hasBuildsData &&
+        rows.map((row) => (
+          <ExtensionBuildRow
+            key={row.browser}
+            browser={row.browser}
+            name={row.name}
+            packageType={row.packageType}
+            build={row.build}
+            href={row.href}
+          />
+        ))}
+      {hasBuildsData && missingDownloadsUrl && (
+        <p>{unavailableDownloadsMessage("download packaged extension builds")}</p>
+      )}
+      {hasBuildsData && !hasAnyBuild && (
         <p>No packaged browser extension downloads are currently published by this Core instance.</p>
       )}
       {children}
@@ -154,20 +183,76 @@ function browserListRuleCount(list: BrowserListView | undefined): number | null 
   return typeof count === "number" ? count : null;
 }
 
+function ProfileSubscriptionOutput({
+  lists,
+  listsPending,
+  listsError,
+  profileLists,
+  chosen,
+  url,
+  variant,
+}: Readonly<{
+  lists: readonly BrowserListView[] | undefined;
+  listsPending: boolean;
+  listsError: unknown;
+  profileLists: Partial<Record<"not_covered_by_dns" | "all", BrowserListView>> | undefined;
+  chosen: BrowserListView | undefined;
+  url: string | null;
+  variant: BrowserListVariant;
+}>) {
+  if (listsPending && lists === undefined) {
+    return <p>Loading browser lists…</p>;
+  }
+  if (lists === undefined) {
+    return listsError ? (
+      <p>Browser list availability could not be verified while the list read failed.</p>
+    ) : null;
+  }
+  if (url) {
+    const count = browserListRuleCount(chosen);
+    return (
+      <div className="subscription">
+        <p>
+          {variant.who} {BROWSER_LIST_NOTE}
+          {count !== null && ` (${fmt(count)} ${count === 1 ? "rule" : "rules"})`}
+        </p>
+        <CopyValue key={url} value={url} label="Copy subscription URL" />
+      </div>
+    );
+  }
+  if (chosen) {
+    return <p>{unavailableDownloadsMessage("copy subscription links")}</p>;
+  }
+  if (profileLists) {
+    return <p>This list variant is not currently published for this profile.</p>;
+  }
+  return <p>This profile’s allow and block bundles contain no browser rules.</p>;
+}
+
 function ProfileSubscriptions({
   profiles,
   lists,
+  listsPending,
+  listsError,
+  selectedId,
+  onSelectProfile,
+  variant,
+  onSelectVariant,
   identity,
   dns,
 }: Readonly<{
   profiles: readonly ProfileDef[];
-  lists: readonly BrowserListView[];
+  lists: readonly BrowserListView[] | undefined;
+  listsPending: boolean;
+  listsError: unknown;
+  selectedId: string;
+  onSelectProfile: (id: string) => void;
+  variant: BrowserListVariant;
+  onSelectVariant: (variant: BrowserListVariant) => void;
   identity: IdentityInfo | undefined;
   dns: ReturnType<typeof encryptedDns>;
 }>) {
   const byProfile = useMemo(() => profileListMap(lists), [lists]);
-  const [selectedId, setSelectedId] = useState<string>("");
-  const [variant, setVariant] = useState<(typeof BROWSER_LIST_VARIANTS)[number]>(BROWSER_LIST_VARIANTS[0]);
 
   const effectiveId =
     selectedId && profiles.some((p) => p.id === selectedId)
@@ -179,18 +264,10 @@ function ProfileSubscriptions({
     return <p>Create a profile to get a browser list.</p>;
   }
 
-  const profileLists = byProfile.get(profile.id);
+  const profileLists = lists !== undefined ? byProfile.get(profile.id) : undefined;
   const chosen = profileLists?.[variant.kind];
   const url = resolveListDownloadUrl(identity, chosen?.url);
-  const count = browserListRuleCount(chosen);
   const profileDnsName = profile.dns_name || profile.id;
-  let unavailableMessage = "This profile’s allow and block bundles contain no browser rules.";
-  if (chosen) {
-    unavailableMessage =
-      "Core’s downloads URL is not configured yet. Configure downloads in Administration to copy subscription links.";
-  } else if (profileLists) {
-    unavailableMessage = "This list variant is not currently published for this profile.";
-  }
 
   return (
     <>
@@ -199,7 +276,7 @@ function ProfileSubscriptions({
           label="Profile"
           value={profile.id}
           options={profiles.map((p) => ({ value: p.id ?? "", label: escapeControl(p.name || p.id || "") }))}
-          onChange={setSelectedId}
+          onChange={onSelectProfile}
         />
         {profileLists && (
           <fieldset className="segments" aria-label="Browser list">
@@ -208,7 +285,7 @@ function ProfileSubscriptions({
                 type="button"
                 key={v.kind}
                 aria-pressed={variant.kind === v.kind}
-                onClick={() => setVariant(v)}
+                onClick={() => onSelectVariant(v)}
                 title={v.name}
               >
                 {v.kind === "all" ? "Full" : "DNS-pruned"}
@@ -217,17 +294,15 @@ function ProfileSubscriptions({
           </fieldset>
         )}
       </div>
-      {url ? (
-        <div className="subscription">
-          <p>
-            {variant.who} {BROWSER_LIST_NOTE}
-            {count !== null && ` (${fmt(count)} ${count === 1 ? "rule" : "rules"})`}
-          </p>
-          <CopyValue key={url} value={url} label="Copy subscription URL" />
-        </div>
-      ) : (
-        <p>{unavailableMessage}</p>
-      )}
+      <ProfileSubscriptionOutput
+        lists={lists}
+        listsPending={listsPending}
+        listsError={listsError}
+        profileLists={profileLists}
+        chosen={chosen}
+        url={url}
+        variant={variant}
+      />
       {dns && (
         <div className="subscription extension-address">
           <strong>Profile DoH URL</strong>
@@ -248,29 +323,36 @@ export function LiveBrowserPage({ go }: Readonly<{ go: Go }>) {
   const profilesQuery = useEntities("profiles");
   const listsQuery = useBrowserLists();
   const settingsQuery = useSettings();
-  const settings = settingsQuery.isError ? undefined : settingsQuery.data?.settings;
-  const dns = encryptedDns(settings);
+  const [selectedProfileId, setSelectedProfileId] = useState("");
+  const [variant, setVariant] = useState<BrowserListVariant>(BROWSER_LIST_VARIANTS[0]);
 
-  let listsContent: ReactNode = null;
-  if (profilesQuery.isPending || listsQuery.isPending) {
-    listsContent = <p>Loading browser lists…</p>;
-  } else if (!profilesQuery.error || profilesQuery.data) {
-    listsContent = (
-      <ProfileSubscriptions
-        profiles={profilesQuery.data}
-        lists={listsQuery.data ?? []}
-        identity={identity}
-        dns={dns}
-      />
-    );
-  }
+  const settings = settingsQuery.data?.settings;
+  const dns = encryptedDns(settings);
+  const hasSettings = settings !== undefined;
 
   return (
     <div className="live-scroll">
       <div className="browser-integration">
         <ExtensionDownloadsSection identity={identity}>
-          {settingsQuery.isPending && <p>Loading Edge address…</p>}
-          {!settingsQuery.isPending && settings?.edge_dns?.name == null && (
+          {settingsQuery.isPending && !hasSettings && <p>Loading Edge address…</p>}
+          {settingsQuery.error && (
+            <Note
+              severity="warning"
+              title={hasSettings ? "Could not refresh encrypted DNS settings" : "Edge address unavailable"}
+              action={
+                <button type="button" className="text-link" onClick={() => void settingsQuery.refetch()}>
+                  Retry
+                </button>
+              }
+            >
+              <p>
+                {hasSettings
+                  ? `Showing last loaded DNS addresses. ${errorMessage(settingsQuery.error)}`
+                  : `Could not read encrypted DNS settings from Core. ${errorMessage(settingsQuery.error)}`}
+              </p>
+            </Note>
+          )}
+          {!settingsQuery.isPending && !settingsQuery.error && hasSettings && settings.edge_dns?.name == null && (
             <Note severity="warning" title="Edge address unavailable">
               <p>Could not read encrypted DNS settings from Core.</p>
             </Note>
@@ -288,26 +370,46 @@ export function LiveBrowserPage({ go }: Readonly<{ go: Go }>) {
             <ListFilter /> Browser lists
           </h2>
           {profilesQuery.error && (
-            <Note severity="warning" title="Could not load profiles">
-              <p>{errorMessage(profilesQuery.error)}</p>
-              <div className="live-banner-actions">
-                <button type="button" className="action secondary" onClick={() => void profilesQuery.refetch()}>
+            <Note
+              severity="warning"
+              title={profilesQuery.data ? "Could not refresh profiles" : "Could not load profiles"}
+              action={
+                <button type="button" className="text-link" onClick={() => void profilesQuery.refetch()}>
                   Retry
                 </button>
-              </div>
+              }
+            >
+              <p>{errorMessage(profilesQuery.error)}</p>
             </Note>
           )}
           {listsQuery.error && (
-            <Note severity="warning" title="Could not load browser lists">
-              <p>{errorMessage(listsQuery.error)}</p>
-              <div className="live-banner-actions">
-                <button type="button" className="action secondary" onClick={() => void listsQuery.refetch()}>
+            <Note
+              severity="warning"
+              title={listsQuery.data ? "Could not refresh browser lists" : "Could not load browser lists"}
+              action={
+                <button type="button" className="text-link" onClick={() => void listsQuery.refetch()}>
                   Retry
                 </button>
-              </div>
+              }
+            >
+              <p>{errorMessage(listsQuery.error)}</p>
             </Note>
           )}
-          {listsContent}
+          {profilesQuery.isPending && <p>Loading profiles…</p>}
+          {profilesQuery.data && (
+            <ProfileSubscriptions
+              profiles={profilesQuery.data}
+              lists={listsQuery.data}
+              listsPending={listsQuery.isPending}
+              listsError={listsQuery.error}
+              selectedId={selectedProfileId}
+              onSelectProfile={setSelectedProfileId}
+              variant={variant}
+              onSelectVariant={setVariant}
+              identity={identity}
+              dns={dns}
+            />
+          )}
         </section>
       </div>
     </div>

@@ -7,6 +7,7 @@ import { client, unwrap } from "@/api/http";
 import { useEntities } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
 import { useAppendFeedLines, useFeedFile, useFeedStatuses } from "@/api/queries/lists";
+import type { BundlePurpose } from "@/api/schema";
 import type { BundleDef, BundleFeed, Explanation, FeedDef, LogRecord, ProfileDef } from "@/api/types";
 import { ruleFor, ruleReach, ruleSafe, type Action, type RuleReach } from "@/features/bundles/rule";
 import { hostMappingRewrites, outcomeName } from "@/features/check/preview";
@@ -54,21 +55,56 @@ export function ruleTypeForTarget(target: string): PermanentRuleType {
   return octets.every((n) => n >= 0 && n <= 255) ? "ip" : "dns";
 }
 
+export type FeedMemberRuleType = "dns" | "ip" | "browser";
+
 /**
- * Effective rule types a bundle takes from a feed, combining the feed's storage modes with the
- * bundle member's optional `rule_types` restriction (matching Core `compiler/spec.rs`).
+ * Rule types a feed can actually supply to a bundle of `purpose`, combining Core's format
+ * `produces` metadata (with a fallback only while formats load), the feed's effective storage
+ * modes (`browser` defaults to `drop` in Core unless explicitly enabled), and the bundle purpose
+ * (`lookup_scope` is DNS-only, `reference` has no browser rules, `ids` uses original signatures).
+ */
+export function availableFeedRuleTypes(
+  feed: FeedDef | undefined,
+  purpose?: BundlePurpose,
+  formats?: readonly { format: string; produces?: readonly string[] }[],
+): FeedMemberRuleType[] {
+  if (purpose === "ids") return [];
+  const format = feed?.format ?? "adblock";
+  const formatInfo = formats?.find((f) => f.format === format);
+  const produces = formatInfo?.produces;
+  const formatProducesDns = produces ? produces.includes("dns") : true;
+  const formatProducesIp = produces ? produces.includes("ip") : format !== "hosts";
+  const formatProducesBrowser = produces ? produces.includes("browser") : format === "adblock";
+
+  const out: FeedMemberRuleType[] = [];
+  if (formatProducesDns && feed?.modes?.dns?.mode !== "drop") {
+    out.push("dns");
+  }
+  if (purpose !== "lookup_scope" && formatProducesIp && feed?.modes?.ip?.mode !== "drop") {
+    out.push("ip");
+  }
+  const browserMode = feed?.modes?.browser?.mode;
+  const browserEnabled = browserMode === "replace" || browserMode === "aggregate";
+  if (purpose !== "lookup_scope" && purpose !== "reference" && formatProducesBrowser && browserEnabled) {
+    out.push("browser");
+  }
+  return out;
+}
+
+/**
+ * Effective rule types a bundle takes from a feed, combining format capabilities, the feed's
+ * storage modes, bundle purpose, and the bundle member's optional `rule_types` restriction.
  */
 export function effectiveMemberRuleTypes(
   feed: FeedDef | undefined,
   member?: Pick<BundleFeed, "rule_types">,
-): ("dns" | "ip" | "browser")[] {
-  const feedActive: ("dns" | "ip" | "browser")[] = [];
-  if (feed?.modes?.dns?.mode !== "drop") feedActive.push("dns");
-  if (feed?.modes?.ip?.mode !== "drop") feedActive.push("ip");
-  if (feed?.modes?.browser?.mode !== "drop") feedActive.push("browser");
+  purpose?: BundlePurpose,
+  formats?: readonly { format: string; produces?: readonly string[] }[],
+): FeedMemberRuleType[] {
+  const available = availableFeedRuleTypes(feed, purpose, formats);
   const allowed = member?.rule_types;
-  if (!allowed || allowed.length === 0) return feedActive;
-  return feedActive.filter((rt) => allowed.includes(rt));
+  if (!allowed || allowed.length === 0) return available;
+  return available.filter((rt) => allowed.includes(rt));
 }
 
 export function bundleTakesFeedRuleType(
@@ -79,7 +115,7 @@ export function bundleTakesFeedRuleType(
 ): boolean {
   const member = (bundle.feeds ?? []).find((f) => f.feed === feedId);
   if (!member) return false;
-  return effectiveMemberRuleTypes(feed, member).includes(ruleType);
+  return effectiveMemberRuleTypes(feed, member, bundle.purpose).includes(ruleType);
 }
 
 export interface PermanentRuleTargetChoice {

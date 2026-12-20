@@ -3,10 +3,14 @@
 // save on a new manual feed with expected 404, real load errors, and 409 version conflicts).
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { resync } from "@/api/events";
 import { qk } from "@/api/queries/keys";
 import { makeQueryClient } from "@/lib/query-client";
+import { feedRunFrame } from "@/test/events";
 import fixtures from "@/test/fixtures/core.json";
+import { manualCore } from "@/test/manual-core";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
+import { socket } from "@/test/sockets";
 import { LiveApp } from "./app";
 
 function renderLive(path: string) {
@@ -583,5 +587,500 @@ describe("live manual file editor for new feeds, load errors, and version confli
     const lastPut = api.calls.filter((c) => c.method === "PUT" && c.path === "/feeds/manual-conflict/file").at(-1);
     expect(lastPut?.query.get("base_version")).toBe("ver-remote-2");
     expect(lastPut?.body).toBe("||remote-second.example^\n||merged.example^\n");
+  });
+
+  it("blocks upload on failed version read with Retry, allows empty 404 manual feed, warns on replace, and validates mismatches (#1297)", async () => {
+    let fileMode: "500" | "404" | "ok" | "conflict" = "500";
+    const api = mockApi([
+      ...manualFeedRoutes("manual-imp", "Manual imp"),
+      {
+        method: "GET",
+        path: "/feeds/manual-imp/file",
+        body: () => {
+          if (fileMode === "500") return reply(500, { error: { code: "internal", message: "disk busy" } });
+          if (fileMode === "404") return reply(404, { error: { code: "not_found", message: 'feed "manual-imp" has no file yet' } });
+          if (fileMode === "conflict") {
+            return { content: "||v2.example^\n", version: "ver-2", saved_at: "2026-12-19T12:01:00Z", size: 14 };
+          }
+          return { content: "||v1.example^\n", version: "ver-1", saved_at: "2026-12-19T12:00:00Z", size: 14 };
+        },
+      },
+      {
+        method: "POST",
+        path: "/feeds/manual-imp/import",
+        refuses: true,
+        body: (call: Call) => {
+          if (fileMode === "conflict" && call.query.get("base_version") !== "ver-2") {
+            return reply(409, { error: { code: "conflict", message: "file changed elsewhere" } });
+          }
+          return { feed: "manual-imp", created: false, mode: call.query.get("mode") ?? "merge", added: 1, removed: 0, unchanged: 0, errors: 0 };
+        },
+      },
+    ]);
+
+    renderLive("/feeds/manual-imp/records");
+    fireEvent.click(await screen.findByRole("button", { name: "Import" }));
+
+    // 1. Failed version read blocks Import and offers Retry.
+    expect(await screen.findByText("Could not check current file version")).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Import content"), { target: { value: "||a.example^\n" } });
+    expect(submitImportButton()).toBeDisabled();
+
+    // 2. Retry succeeds with 404 (brand-new empty manual feed): allows import without base_version and warns on replace.
+    fileMode = "404";
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(submitImportButton()).toBeEnabled());
+
+    fireEvent.click(screen.getByRole("switch", { name: "Replace existing entries" }));
+    expect(screen.getByText(/Replacing overwrites every existing rule and comment in Manual imp/i)).toBeInTheDocument();
+
+    // Format mismatch in export is blocked before upload.
+    const wrongFormatExport = JSON.stringify({
+      picket_feed_export: 1,
+      feed: { id: "other", format: "hosts", category: "mixed" },
+      entries: [{ raw: "0.0.0.0 bad.example" }],
+    });
+    fireEvent.change(screen.getByLabelText("Import content"), { target: { value: wrongFormatExport } });
+    expect(submitImportButton()).toBeDisabled();
+
+    // Mixed-format export is also blocked before upload.
+    const mixedExport = "# picket-feed-export: 1\n# feed: other\n# format: adblock\n# mixed_format_settings: true\n||a.example^\n";
+    fireEvent.change(screen.getByLabelText("Import content"), { target: { value: mixedExport } });
+    expect(submitImportButton()).toBeDisabled();
+
+    // Valid content submits without base_version for the 404 empty feed.
+    fireEvent.change(screen.getByLabelText("Import content"), { target: { value: "||fresh.example^\n" } });
+    await waitFor(() => expect(submitImportButton()).toBeEnabled());
+    fireEvent.click(submitImportButton());
+    await waitFor(() => {
+      const imp = api.calls.find((c) => c.method === "POST" && c.path === "/feeds/manual-imp/import");
+      expect(imp?.query.get("mode")).toBe("replace");
+      expect(imp?.query.get("base_version")).toBeNull();
+    });
+
+    // 3. Reopen with existing version, hit 409 conflict, verify refetch refreshes to ver-2 and second submit succeeds.
+    fileMode = "ok";
+    fireEvent.click(await screen.findByRole("button", { name: "Import" }));
+    fireEvent.change(await screen.findByLabelText("Import content"), { target: { value: "||next.example^\n" } });
+    await waitFor(() => expect(submitImportButton()).toBeEnabled());
+
+    fileMode = "conflict";
+    fireEvent.click(submitImportButton());
+    expect(await screen.findByText(/file changed elsewhere/i)).toBeInTheDocument();
+
+    await waitFor(() => {
+      const fileGets = api.calls.filter((c) => c.method === "GET" && c.path === "/feeds/manual-imp/file");
+      expect(fileGets.length).toBeGreaterThanOrEqual(4);
+    });
+    fireEvent.click(submitImportButton());
+    await waitFor(() => {
+      const imps = api.calls.filter((c) => c.method === "POST" && c.path === "/feeds/manual-imp/import");
+      expect(imps.at(-1)?.query.get("base_version")).toBe("ver-2");
+    });
+  });
+
+  it("omits default category when MISP metadata appears past 256 KiB and sends plain-list options for bare lists (#1297)", async () => {
+    const { api, fileInput } = await openNewFeedImport("late-misp-feed");
+
+    // 1. Late MISP picket_feed beyond HEAD_BYTES: query must omit default category=mixed.
+    const padList = Array.from({ length: 12000 }, (_, i) => `item-${String(i).padStart(5, "0")}.example.com`);
+    const lateMisp = JSON.stringify({
+      name: "Late MISP",
+      type: "hostname",
+      list: padList,
+      picket_feed: { id: "late-misp-feed", name: "Late MISP", format: "misp-warninglist", category: "security" },
+    });
+    const lateFile = new File([lateMisp], "late-misp.json", { type: "application/json" });
+    fireEvent.change(fileInput, { target: { files: [lateFile] } });
+    await waitFor(() => expect(submitImportButton()).toBeEnabled());
+    fireEvent.click(submitImportButton());
+
+    await waitFor(() => {
+      const call = api.calls.find((c) => c.method === "POST" && c.path === "/feeds/import");
+      expect(call).toBeDefined();
+      expect(call?.query.get("category")).toBeNull();
+      expect(call?.query.get("format")).toBeNull();
+      expect(call?.query.get("id")).toBeNull();
+    });
+
+    // 2. Bare plain list passes domains_as=subdomains and strict_hostnames=true.
+    fireEvent.click(await screen.findByRole("button", { name: "Import feed" }));
+    fireEvent.change(await screen.findByLabelText("Import content"), { target: { value: "example.org\n" } });
+    fireEvent.click(screen.getByRole("combobox", { name: "Import format" }));
+    const plainOpt = await screen.findByRole("option", { name: "Plain domains" });
+    fireEvent.pointerDown(plainOpt);
+    fireEvent.mouseUp(plainOpt);
+    fireEvent.click(plainOpt);
+
+    fireEvent.click(await screen.findByRole("combobox", { name: "Import domain matching" }));
+    const subOpt = await screen.findByRole("option", { name: /subdomains/i });
+    fireEvent.pointerDown(subOpt);
+    fireEvent.mouseUp(subOpt);
+    fireEvent.click(subOpt);
+
+    fireEvent.click(screen.getByRole("switch", { name: "Strict hostnames" }));
+    fireEvent.click(submitImportButton());
+
+    await waitFor(() => {
+      const calls = api.calls.filter((c) => c.method === "POST" && c.path === "/feeds/import");
+      expect(calls).toHaveLength(2);
+      expect(calls[1]?.query.get("format")).toBe("plain");
+      expect(calls[1]?.query.get("domains_as")).toBe("subdomains");
+      expect(calls[1]?.query.get("strict_hostnames")).toBe("true");
+    });
+  });
+
+  it("reconciles open manual file changes via feed_run, reconnect, and dataset replacement, and tracks accepted/rejected save outcomes (#1299)", async () => {
+    const core = manualCore("manual-block", { content: "||original.example^\n" });
+    const rejectedSamples = [{ line_no: 2, reason: "invalid rule syntax", text: "bad:::rule" }];
+
+    mockApi([
+      {
+        method: "GET",
+        path: "/feeds",
+        body: {
+          items: [{ id: "manual-block", name: "Manual block", format: "adblock", category: "mixed", enabled: true }],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/feed-status", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/feeds/manual-block/entries", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/feeds/manual-block/summaries", body: [] },
+      {
+        method: "GET",
+        path: /^\/feeds\/manual-block\/runs\/\d+$/,
+        body: (call: Call) => {
+          const id = Number(call.path.split("/").at(-1));
+          const row = core.st.runs.find((r) => r.id === id) ?? core.st.runs[0];
+          return {
+            policy_drops: [],
+            run: {
+              ...row,
+              parse: { error_samples: rejectedSamples, errors: 1, lines: 2, kept: 0 },
+            },
+          };
+        },
+      },
+      { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
+      ...core.routes,
+    ]);
+
+    const { qc } = renderLive("/feeds/manual-block/records");
+    fireEvent.click(await screen.findByRole("button", { name: "Edit file" }));
+
+    const textarea = await screen.findByLabelText<HTMLTextAreaElement>("Manual feed rules");
+    await waitFor(() => expect(textarea.value).toBe("||original.example^\n"));
+    const readsAfterOpen = core.st.fileReads;
+
+    // 1. Unrelated feed_run event must NOT redownload the open manual file or show conflict.
+    fireEvent.change(textarea, { target: { value: "||my-local-draft.example^\n" } });
+    act(() => socket().emit(feedRunFrame([{ feed: "other-feed", run: 99 }])));
+    await flushMicrotasks();
+    expect(core.st.fileReads).toBe(readsAfterOpen);
+    expect(screen.queryByText("File changed elsewhere")).not.toBeInTheDocument();
+
+    // 2. Concurrent write by another session triggers feed_run -> warns immediately without redownloading yet.
+    const otherVer = core.save("||remote-edit.example^\n");
+    const otherRun = core.finishRun(otherVer);
+    act(() => socket().emit({ type: "feed_run", data: core.event(otherRun) }));
+
+    expect(await screen.findByText("File changed elsewhere")).toBeInTheDocument();
+    expect(textarea.value).toBe("||my-local-draft.example^\n");
+    expect(core.st.fileReads).toBe(readsAfterOpen);
+
+    // Explicit Load latest fetches the latest content and clears the warning.
+    fireEvent.click(screen.getByRole("button", { name: "Load latest" }));
+    await waitFor(() => {
+      expect(textarea.value).toBe("||remote-edit.example^\n");
+      expect(screen.queryByText("File changed elsewhere")).not.toBeInTheDocument();
+    });
+
+    // 3. Dataset replacement flags recovery without discarding the draft.
+    fireEvent.change(textarea, { target: { value: "||draft-before-recovery.example^\n" } });
+    core.replace("||backup.example^\n", "2026-11-20T08:00:00.000000Z");
+    act(() => resync(qc, true));
+    expect(await screen.findByText("Core data was replaced")).toBeInTheDocument();
+    expect(textarea.value).toBe("||draft-before-recovery.example^\n");
+
+    fireEvent.click(screen.getByRole("button", { name: "Load latest" }));
+    await waitFor(() => expect(textarea.value).toBe("||backup.example^\n"));
+
+    // 4. Save valid rules -> shows processing state, then accepted outcome when matching run finishes.
+    fireEvent.change(textarea, { target: { value: "||backup.example^\n||added.example^\n" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save file" }));
+    expect(await screen.findByText("File saved — processing rules…")).toBeInTheDocument();
+
+    const acceptedRun = core.finishRun(core.st.version, {
+      status: "accepted",
+      added: { dns: 1, ip: 0, browser: 0 },
+      removed: { dns: 0, ip: 0, browser: 0 },
+      total: { dns: 2, ip: 0, browser: 0 },
+    });
+    act(() => socket().emit({ type: "feed_run", data: core.event(acceptedRun) }));
+    expect(await screen.findByText("Saved file accepted")).toBeInTheDocument();
+
+    // 5. Save invalid rules rejected for parse errors -> distinguishes stored text from rejected run & shows samples.
+    fireEvent.click(screen.getByRole("button", { name: "Edit file" }));
+    const textarea2 = await screen.findByLabelText<HTMLTextAreaElement>("Manual feed rules");
+    await waitFor(() => expect(textarea2.value).toBe("||backup.example^\n||added.example^\n"));
+    fireEvent.change(textarea2, { target: { value: "||backup.example^\nbad:::rule\n" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save file" }));
+    expect(await screen.findByText("File saved — processing rules…")).toBeInTheDocument();
+
+    const rejectedRun = core.finishRun(core.st.version, {
+      status: "rejected",
+      gate: "parse_errors",
+      error: "too many unreadable lines",
+    });
+    act(() => socket().emit({ type: "feed_run", data: core.event(rejectedRun) }));
+    expect(await screen.findByText("Saved file rejected — active entries unchanged")).toBeInTheDocument();
+    expect(await screen.findByText(/invalid rule syntax/i)).toBeInTheDocument();
+  });
+
+  it("keeps a loaded manual file editable after a failed background read and supports saving against original version (success and real 409) (#1299)", async () => {
+    let failGet = false;
+    let remote = { content: "||v1.example^\n", version: "ver-1", saved_at: "2026-12-19T12:00:00Z" };
+
+    const api = mockApi([
+      ...manualFeedRoutes("manual-bg", "Manual bg"),
+      {
+        method: "GET",
+        path: "/feeds/manual-bg/file",
+        refuses: true,
+        body: () => {
+          if (failGet) return reply(503, { error: { code: "unavailable", message: "storage timeout" } });
+          return { ...remote, size: remote.content.length };
+        },
+      },
+      {
+        method: "PUT",
+        path: "/feeds/manual-bg/file",
+        refuses: true,
+        body: (call: Call) => {
+          if (call.query.get("base_version") !== remote.version) {
+            return reply(409, {
+              error: { code: "conflict", message: `the file changed (version ${remote.version}); reload it and save again` },
+            });
+          }
+          const next = typeof call.body === "string" ? call.body : "";
+          remote = { content: next, version: "ver-2", saved_at: "2026-12-19T12:05:00Z" };
+          return { version: remote.version, saved_at: remote.saved_at, changed: true };
+        },
+      },
+      { method: "GET", path: "/feeds/manual-bg/runs", body: { items: [], next_cursor: null } },
+    ]);
+
+    const { qc } = renderLive("/feeds/manual-bg/records");
+    fireEvent.click(await screen.findByRole("button", { name: "Edit file" }));
+    const textarea = await screen.findByLabelText<HTMLTextAreaElement>("Manual feed rules");
+    await waitFor(() => expect(textarea.value).toBe("||v1.example^\n"));
+
+    // Edit draft, then fail a background refetch of the file.
+    fireEvent.change(textarea, { target: { value: "||v1.example^\n||saved-after-bg-fail.example^\n" } });
+    failGet = true;
+    await act(async () => {
+      await qc.invalidateQueries({ queryKey: qk.manualFile("manual-bg") });
+    });
+
+    // Warning appears, but textarea and Save stay enabled with the draft preserved.
+    expect(await screen.findByText("Could not refresh file")).toBeInTheDocument();
+    expect(textarea).toBeEnabled();
+    expect(textarea.value).toBe("||v1.example^\n||saved-after-bg-fail.example^\n");
+    expect(screen.getByRole("button", { name: "Save file" })).toBeEnabled();
+
+    // 1. Save against original ver-1 succeeds while Core still holds ver-1.
+    fireEvent.click(screen.getByRole("button", { name: "Save file" }));
+    expect(await screen.findByText("Feed file saved")).toBeInTheDocument();
+    const firstPut = api.calls.find((c) => c.method === "PUT" && c.path === "/feeds/manual-bg/file");
+    expect(firstPut?.query.get("base_version")).toBe("ver-1");
+
+    // 2. Reopen on ver-2, fail background read, another writer moves Core to ver-3 -> real 409 conflict.
+    failGet = false;
+    fireEvent.click(screen.getByRole("button", { name: "Edit file" }));
+    const textarea2 = await screen.findByLabelText<HTMLTextAreaElement>("Manual feed rules");
+    await waitFor(() => expect(textarea2.value).toBe("||v1.example^\n||saved-after-bg-fail.example^\n"));
+
+    fireEvent.change(textarea2, { target: { value: "||conflict-draft.example^\n" } });
+    failGet = true;
+    await act(async () => {
+      await qc.invalidateQueries({ queryKey: qk.manualFile("manual-bg") });
+    });
+    expect(await screen.findByText("Could not refresh file")).toBeInTheDocument();
+
+    remote = { content: "||someone-else.example^\n", version: "ver-3", saved_at: "2026-12-19T12:10:00Z" };
+    fireEvent.click(screen.getByRole("button", { name: "Save file" }));
+    expect(await screen.findByText(/the file changed \(version ver-3\)/i)).toBeInTheDocument();
+    expect(textarea2.value).toBe("||conflict-draft.example^\n");
+
+    // Once Core recovers, Load latest loads ver-3 cleanly.
+    failGet = false;
+    fireEvent.click(screen.getByRole("button", { name: "Load latest" }));
+    await waitFor(() => expect(textarea2.value).toBe("||someone-else.example^\n"));
+  });
+
+  it("supports inline editing of manual rules and comments preserving repeated lines and layout, labels MISP JSON, and keeps provider feeds read-only (#1321)", async () => {
+    const initialText = "! Header comment\n\n||dup.example^\n||dup.example^\n||keep.example^\n";
+    const core = manualCore("manual-lines", { content: initialText });
+
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/feeds",
+        body: {
+          items: [
+            { id: "manual-lines", name: "Manual lines", format: "adblock", category: "mixed", enabled: true },
+            { id: "manual-misp", name: "Manual MISP", format: "misp-warninglist", category: "security", enabled: true },
+            { id: "prov-ro", name: "Provider RO", provider: "gh", file: "list.txt", format: "adblock", category: "privacy", enabled: true },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/feed-status", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/feeds/manual-lines/entries", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/feeds/manual-lines/summaries", body: [] },
+      { method: "GET", path: "/feeds/manual-misp/status", body: { ...(fixtures["/feeds/manual-block/status"] as object), feed: "manual-misp" } },
+      { method: "GET", path: "/feeds/manual-misp/entries", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/feeds/manual-misp/file", body: { content: '{"type":"hostname","list":["example.com"]}', version: "m1", saved_at: "2026-12-19T12:00:00Z", size: 42 } },
+      { method: "GET", path: "/feeds/manual-misp/summaries", body: [] },
+      { method: "GET", path: "/feeds/prov-ro/status", body: { ...(fixtures["/feeds/manual-block/status"] as object), feed: "prov-ro", manual: false, provider: "gh" } },
+      { method: "GET", path: "/feeds/prov-ro/entries", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/feeds/prov-ro/summaries", body: [] },
+      { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
+      ...core.routes,
+    ]);
+
+    // 1. Line-based manual feed: edit repeated line #3, comment out line #2, add comment, cancel, then save.
+    const manualView = renderLive("/feeds/manual-lines/records");
+    fireEvent.click(await screen.findByRole("button", { name: "Edit rules & comments" }));
+
+    expect(await screen.findByText("! Header comment")).toBeInTheDocument();
+    expect(screen.getAllByText("||dup.example^")).toHaveLength(2);
+
+    // Edit ONLY the second repeated line (physical file line 4; line 2 is blank) and comment out line 3.
+    fireEvent.click(screen.getByRole("button", { name: "Edit line 4" }));
+    fireEvent.change(screen.getByLabelText("Line 4 text"), { target: { value: "||second-only.example^" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply line" }));
+
+    // Switching back to Accepted records while dirty asks for confirmation before discarding.
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValueOnce(false);
+    fireEvent.click(screen.getByRole("button", { name: "Accepted records" }));
+    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("table", { name: "Manual source lines" })).toBeInTheDocument();
+    confirmSpy.mockRestore();
+
+    // Discard restores both repeated lines without calling PUT.
+    fireEvent.click(screen.getByRole("button", { name: "Discard changes" }));
+    expect(screen.getAllByText("||dup.example^")).toHaveLength(2);
+    expect(api.calls.some((c) => c.method === "PUT" && c.path === "/feeds/manual-lines/file")).toBe(false);
+
+    // Re-apply edits, comment out line 3, add a new comment line, and save.
+    fireEvent.click(screen.getByRole("button", { name: "Comment out line 3" }));
+    fireEvent.click(screen.getByRole("button", { name: "Edit line 4" }));
+    fireEvent.change(screen.getByLabelText("Line 4 text"), { target: { value: "||second-only.example^" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply line" }));
+
+    fireEvent.change(screen.getByLabelText("New rule or comment"), { target: { value: "Added note" } });
+    fireEvent.click(screen.getByRole("checkbox", { name: "Add as comment" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add line" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+
+    await waitFor(() => {
+      const put = api.calls.find((c) => c.method === "PUT" && c.path === "/feeds/manual-lines/file");
+      expect(put).toBeDefined();
+      expect(put?.body).toBe("! Header comment\n\n! ||dup.example^\n||second-only.example^\n||keep.example^\n! Added note\n");
+    });
+    manualView.unmount();
+
+    // 2. MISP warninglist manual feed: no line editor, clear JSON note and JSON textarea label.
+    const mispView = renderLive("/feeds/manual-misp/records");
+    expect(await screen.findByText(/MISP warning lists are stored as JSON/i)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Edit rules & comments" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Edit file" }));
+    expect(await screen.findByLabelText("MISP warning list JSON")).toBeInTheDocument();
+    mispView.unmount();
+
+    // 3. Provider feed: completely read-only (no Edit file, no Edit rules & comments).
+    const provView = renderLive("/feeds/prov-ro/records");
+    await screen.findByRole("table", { name: "Feed records" });
+    expect(screen.queryByRole("button", { name: "Edit file" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Edit rules & comments" })).not.toBeInTheDocument();
+    provView.unmount();
+  });
+
+  it("separates appended lines when a manual file lacks a trailing newline and handles 409 conflicts with Load latest (#1321)", async () => {
+    const core = manualCore("manual-notrail", { content: "||first.example^" });
+
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/feeds",
+        body: {
+          items: [{ id: "manual-notrail", name: "No Trailing NL", format: "adblock", category: "mixed", enabled: true }],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/feed-status", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/feeds/manual-notrail/entries", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/feeds/manual-notrail/summaries", body: [] },
+      { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
+      ...core.routes,
+    ]);
+
+    renderLive("/feeds/manual-notrail/records");
+    fireEvent.click(await screen.findByRole("button", { name: "Edit rules & comments" }));
+    expect(await screen.findByText("||first.example^")).toBeInTheDocument();
+
+    // 1. Append a rule to a file lacking a trailing newline -> must separate lines with \n, never merge into one rule!
+    fireEvent.change(screen.getByLabelText("New rule or comment"), { target: { value: "||second.example^" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add line" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+
+    await waitFor(() => {
+      const put = api.calls.find((c) => c.method === "PUT" && c.path === "/feeds/manual-notrail/file");
+      expect(put?.body).toBe("||first.example^\n||second.example^\n");
+    });
+
+    // Own save must NOT trigger a false "File changed elsewhere" conflict banner.
+    expect(screen.queryByText("File changed elsewhere")).not.toBeInTheDocument();
+
+    // 2. Concurrent remote write causes 409 on next inline save -> shows conflict, preserves draft, and Load latest reloads.
+    core.save("||remote-latest.example^\n");
+    fireEvent.change(screen.getByLabelText("New rule or comment"), { target: { value: "||local-conflict.example^" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add line" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+
+    expect(await screen.findByText("File changed elsewhere")).toBeInTheDocument();
+    expect(screen.getByText("||local-conflict.example^")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Load latest" }));
+    expect(await screen.findByText("||remote-latest.example^")).toBeInTheDocument();
+    expect(screen.queryByText("File changed elsewhere")).not.toBeInTheDocument();
+  });
+
+  it("sends bare-list rule policy options (redirects, client_rules, browser_changes) on adblock import (#1297)", async () => {
+    const { api, textarea } = await openNewFeedImport("bare-policy");
+
+    fireEvent.change(textarea, { target: { value: "||example.org^\n" } });
+    expect(await screen.findByText(/Detected input: a plain list file/i)).toBeInTheDocument();
+
+    for (const label of ["Import redirects policy", "Import client-specific rules policy", "Import browser changes policy"]) {
+      fireEvent.click(screen.getByRole("combobox", { name: label }));
+      const dropOpt = await screen.findByRole("option", { name: "Drop" });
+      fireEvent.pointerDown(dropOpt);
+      fireEvent.mouseUp(dropOpt);
+      fireEvent.click(dropOpt);
+    }
+
+    fireEvent.click(submitImportButton());
+    await waitFor(() => {
+      const post = api.calls.find((c) => c.method === "POST" && c.path === "/feeds/import");
+      expect(post?.query.get("format")).toBe("adblock");
+      expect(post?.query.get("redirects")).toBe("drop");
+      expect(post?.query.get("client_rules")).toBe("drop");
+      expect(post?.query.get("browser_changes")).toBe("drop");
+    });
   });
 });
