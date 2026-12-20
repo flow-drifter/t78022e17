@@ -281,9 +281,11 @@ fn read_guard_tables() -> anyhow::Result<(String, String)> {
 
 /// What `dns-bypass on` adds when the Picket egress guard's rules are in the gateway's firewall:
 /// its Layer 1 chain hooked into `*raw OUTPUT` and dropping (enforce mode; monitor mode only logs),
-/// or the exemption from its Layer 2 SNAT backstop in `*nat POSTROUTING`. Either stops what the
-/// gateway's own resolver forwards, so the bypass helps only clients that ask an outside resolver.
-/// The guard shares no code with the helper: its rules are how the helper knows it is there.
+/// or the exemption from its Layer 2 SNAT backstop in `*nat POSTROUTING`, hooked once the backstop
+/// is enabled, even before its SNAT rules are provisioned in UniFi. Either can stop what the
+/// gateway's own resolver forwards, so the bypass may help only clients that ask an outside
+/// resolver. The guard shares no code with the helper: its rules are how the helper knows it is
+/// there.
 fn guard_warning(raw: &str, nat: &str) -> Option<String> {
     let jumps = |text: &str, chain: &str, target: &str| {
         text.lines().any(|line| {
@@ -296,18 +298,19 @@ fn guard_warning(raw: &str, nat: &str) -> Option<String> {
         layers.push("Layer 1: PICKET-EGRESS in *raw OUTPUT, enforcing");
     }
     if jumps(nat, "POSTROUTING", "PICKET-EGRESS-NAT") {
-        layers.push("Layer 2: the PicketGuard SNAT backstop");
+        layers.push("Layer 2: PICKET-EGRESS-NAT in *nat POSTROUTING, its SNAT backstop's exemption");
     }
     if layers.is_empty() {
         return None;
     }
     Some(format!(
-        "warning: the Picket egress guard is active ({}). It also blocks what the gateway's own \
-         resolver forwards, so clients that use the gateway for DNS still get no answers; clients \
+        "warning: the Picket egress guard is active ({}). It can also block what the gateway's own \
+         resolver forwards, so clients that use the gateway for DNS may still get no answers; clients \
          that query an outside resolver directly do. Until the edge is back, give clients an \
          outside resolver (the network's DHCP DNS server in UniFi), or lift the guard: \
-         systemctl stop picket-unifi-guard-check.timer picket-unifi-guard-check.service \
-         picket-unifi-guard-watch.service, then /data/picket-unifi-guard/picket-unifi-guard \
+         systemctl disable --now picket-unifi-guard.service picket-unifi-guard-check.timer \
+         picket-unifi-guard-watch.service and systemctl stop picket-unifi-guard-check.service, \
+         then /data/picket-unifi-guard/picket-unifi-guard \
          unprovision-unifi and /data/picket-unifi-guard/picket-unifi-guard remove (its README's \
          Picket's local DNS recovery section says how to restore it).",
         layers.join("; ")
@@ -535,6 +538,11 @@ mod tests {
         let both = guard_warning(raw, nat).expect("both layers");
         assert!(both.contains("Layer 1") && both.contains("Layer 2"), "{both}");
         assert!(both.contains("unprovision-unifi"), "{both}");
+        // Disabled, not only stopped: a reboot would put the guard back.
+        assert!(
+            both.contains("systemctl disable --now picket-unifi-guard.service"),
+            "{both}"
+        );
         let l1 = guard_warning(raw, "*nat\nCOMMIT\n").expect("layer 1");
         assert!(l1.contains("Layer 1") && !l1.contains("Layer 2"), "{l1}");
         let l2 = guard_warning(none, nat).expect("layer 2");

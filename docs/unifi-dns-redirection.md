@@ -222,8 +222,8 @@ unconfirmed update trial, the edge also mirrors its tracked and released NAT rul
   it exists to block. `dns-bypass on` warns when it finds the guard's hooks in the firewall
   (Layer 1 only in enforce mode; monitor mode only logs). Until the edge is back, give clients an
   outside resolver (the network's DHCP DNS server), or lift the guard as its README's "Picket's
-  local DNS recovery" section describes, stopping its check timer and watch service first so
-  they don't put it back.
+  local DNS recovery" section describes, disabling its units first so neither its check timer
+  nor a reboot puts it back.
 - **Taking a network's profile away.** The intents go; the rules stay listed for removal and show as
   `cleanup_pending` on their network's row (a row of their own when the network is gone from
   the read) until the edge reads the removal back. Core sets `dns_cleanup_pending` in the edge's
