@@ -21,7 +21,6 @@ function makeDetail(overrides: Partial<AlertDetail["alert"]>): AlertDetail {
     dedupe_key: `${overrides.kind ?? "ui_auth_failures"}:test`,
     kind: "ui_auth_failures",
     title: "Test alert",
-    summary: "Summary",
     severity: "warning",
     type: "security",
     area: "health",

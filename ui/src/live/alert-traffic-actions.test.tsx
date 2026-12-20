@@ -19,7 +19,6 @@ function makeTrafficDetail(overrides: Partial<AlertDetail["alert"]>): AlertDetai
     dedupe_key: `${overrides.kind ?? "category_answered"}:test`,
     kind: "category_answered",
     title: "Device got an answer for sub.malware.example",
-    summary: "Answer matched security lookup provider.",
     severity: "critical",
     type: "security",
     area: "traffic",
@@ -95,7 +94,25 @@ describe("Scoped allow/block actions and missing evidence explanations (#1205)",
       { method: "GET", path: "/bundles", body: { items: SHARED_BUNDLES, next_cursor: null } },
       { method: "GET", path: "/profiles", body: { items: SHARED_PROFILES, next_cursor: null } },
       { method: "GET", path: "/feeds/custom-block/file", body: { content: "||other.example^\n", version: "v1" } },
-      { method: "POST", path: "/feeds/custom-block/file/lines", body: { saved_at: "2026-12-19T10:10:00Z", version: "v2" } },
+      {
+        method: "GET",
+        path: "/bundles/b-block/explain",
+        body: {
+          bundle: "b-block",
+          name: "malware.example",
+          outcome: "none",
+          step: null,
+          built: "same",
+          feed_runs: {},
+          represents: { kind: "current_feeds", head: null, built_at: null },
+          matches: [],
+        },
+      },
+      {
+        method: "POST",
+        path: "/feeds/custom-block/file/lines",
+        body: { saved_at: "2026-12-19T10:10:00Z", version: "v2", changed: true },
+      },
       {
         method: "GET",
         path: "/edges",
@@ -111,8 +128,14 @@ describe("Scoped allow/block actions and missing evidence explanations (#1205)",
     // Profile link is exposed cleanly.
     expect(await screen.findByRole("link", { name: /Kids Profile.*Profile/i })).toHaveAttribute("href", "/profiles/kids");
 
-    // Open block dialog -> suggested feed "Custom Security Block" and grouped domain line are selected by default.
-    fireEvent.click(await screen.findByRole("button", { name: /Block domain/i }));
+    // Open block dialog once rewrite precedence check settles -> suggested feed "Custom Security Block" and grouped domain line are selected by default.
+    let blockBtn!: HTMLElement;
+    await waitFor(() => {
+      const btn = screen.getByRole("button", { name: /Block domain/i });
+      expect(btn).toHaveAttribute("aria-haspopup", "dialog");
+      blockBtn = btn;
+    });
+    fireEvent.click(blockBtn);
     expect(await screen.findByText("Custom Security Block")).toBeInTheDocument();
     expect(screen.getByText("||malware.example^")).toBeInTheDocument();
     expect(screen.getByText("Main Block")).toBeInTheDocument();

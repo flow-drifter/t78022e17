@@ -21,7 +21,6 @@ function makeAlertDetail(
       dedupe_key: "edge_offline:e-home",
       kind: "edge_offline",
       title: "Gateway offline",
-      summary: "Home gateway stopped reporting.",
       severity: "warning",
       type: "operational",
       area: "health",

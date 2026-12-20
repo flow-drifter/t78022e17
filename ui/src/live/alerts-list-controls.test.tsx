@@ -20,7 +20,6 @@ function makeAlert(overrides: Partial<Alert> & { id: number }): Alert {
     dedupe_key: `k:${overrides.id}`,
     kind: "edge_offline",
     title: `Alert ${overrides.id}`,
-    summary: "Summary",
     severity: "warning",
     type: "operational",
     area: "health",
@@ -347,7 +346,7 @@ describe("Exact open-alert totals in navigation, Overview, and Alerts (#1210)", 
     expect(await screen.findByRole("link", { name: /Alerts, open count unavailable/i })).toBeInTheDocument();
     // Overview reports unavailable status instead of "No open alerts".
     expect(await screen.findByText("Status unavailable")).toBeInTheDocument();
-    expect(screen.getByText("Could not load attention status")).toBeInTheDocument();
+    expect(screen.getByText("Could not load attention summary")).toBeInTheDocument();
     expect(screen.queryByText(/No open alerts/i)).not.toBeInTheDocument();
 
     // Alerts page distinguishes unavailable counts from zero with Retry.
