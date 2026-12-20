@@ -289,6 +289,11 @@ pub struct DeviceQuery {
     pub edge: Option<String>,
     /// Split MAC-identified devices into one row per gateway instead of combining counts across gateways.
     pub per_edge: Option<bool>,
+    /// Client devices only: leave out the records of the gateways, switches and access points
+    /// the edges' UniFi controllers list, each on the edge whose controller lists it, before
+    /// counting, paging and combining across gateways. A device known only by its address is
+    /// always kept. `inventory_complete` says whether every inventory needed was read.
+    pub clients_only: Option<bool>,
     #[schemars(length(min = 1))]
     pub cursor: Option<String>,
     /// Items per page (default 1000, 1 to 1000; else 400).
@@ -323,16 +328,42 @@ async fn devices(
         }
         None => (None, None),
     };
+    let clients_only = q.clients_only.unwrap_or(false);
+    let equipment = if clients_only {
+        let state = s.clone();
+        let equipment =
+            s.db.read(move |c| {
+                let known = crate::unifi::known_devices_in(&state, c)?;
+                let controllers = crate::unifi::store::controllers(c)?;
+                Ok::<_, crate::error::CoreError>(query::Equipment {
+                    macs: known.equipment().cloned().collect(),
+                    unread: controllers
+                        .into_iter()
+                        .map(|c| c.edge)
+                        .filter(|e| !known.has_inventory(e))
+                        .collect(),
+                })
+            })
+            .await?;
+        Some(equipment)
+    } else {
+        None
+    };
     let f = query::DeviceFilter {
         mac: None,
         q: q.q.clone(),
         profile: q.profile.clone(),
         edge: q.edge.clone().filter(|e| e != "all"),
         per_edge: q.per_edge.unwrap_or(false),
+        equipment,
         from: range.map(|r| r.from),
         to: range.map(|r| r.to),
     };
-    let (items, complete) = tokio::task::spawn_blocking(move || query::devices(&store, &f))
+    let query::DeviceScan {
+        items,
+        complete,
+        inventory_complete,
+    } = tokio::task::spawn_blocking(move || query::devices(&store, &f))
         .await
         .map_err(|e| ApiError::from(anyhow::anyhow!("devices task: {e}")))?
         .map_err(map_err)?;
@@ -353,6 +384,7 @@ async fn devices(
         items: page,
         total,
         complete,
+        inventory_complete: clients_only.then_some(inventory_complete),
         range: used,
     }))
 }

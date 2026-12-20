@@ -395,3 +395,203 @@ async fn devices_per_edge_splits_roaming_mac_counts_by_gateway() {
     assert_eq!(kids_roam[0]["edge"], e1.id, "{kids_only}");
     assert_eq!(kids_roam[0]["queries"], 2, "{kids_only}");
 }
+
+/// Posts `edge`'s complete read listing these clients and UniFi devices, each as (ID, MAC); a
+/// device with an empty ID has none.
+async fn list_inventory(
+    c: &common::Core,
+    edge: &FakeEdge,
+    clients: &[(&str, &str)],
+    devices: &[(&str, &str)],
+) {
+    let at = picket_api::time::format_micros(&c.state.clock.now());
+    let clients: Vec<Value> = clients
+        .iter()
+        .map(|(id, mac)| json!({"id": id, "mac": mac, "name": format!("name of {id}")}))
+        .collect();
+    let devices: Vec<Value> = devices
+        .iter()
+        .map(|(id, mac)| {
+            let mut d = json!({"mac": mac, "name": format!("device {mac}"), "type": "uap",
+                               "adoption": "adopted", "connected": true});
+            if !id.is_empty() {
+                d["id"] = json!(id);
+            }
+            d
+        })
+        .collect();
+    let read = json!({
+        "read_id": format!("inventory-{}", edge.id), "started_at": at, "observed_at": at, "clock_synced": true,
+        "complete": true, "capabilities": {"groups": true, "tags": true, "adoption": true},
+        "site": {"id": "s1", "name": "default", "desc": "Home", "networks": [], "clients": clients,
+                 "devices": devices, "groups": [], "tags": []}
+    });
+    let (st, v) = common::unifi::post_read(c, edge, &read).await;
+    assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
+}
+
+/// Every page of `path` (which has a query string), following `next_cursor`: the items as
+/// (edge, key, queries), and each page's `total` and `inventory_complete`.
+async fn all_pages(c: &common::Core, path: &str) -> (Vec<(String, String, i64)>, Vec<(u64, Value)>) {
+    let (mut items, mut pages) = (Vec::new(), Vec::new());
+    let mut cursor: Option<String> = None;
+    loop {
+        let url = match &cursor {
+            Some(k) => format!("{path}&cursor={k}"),
+            None => path.to_owned(),
+        };
+        let (st, v) = get(c, &url).await;
+        assert_eq!(st, StatusCode::OK, "{url}: {v}");
+        let page = v["items"].as_array().unwrap();
+        for d in page {
+            let edge = d["edge"].as_str().unwrap_or_default().to_owned();
+            items.push((
+                edge,
+                d["key"].as_str().unwrap().to_owned(),
+                d["queries"].as_i64().unwrap(),
+            ));
+        }
+        pages.push((v["total"].as_u64().unwrap(), v["inventory_complete"].clone()));
+        match v["next_cursor"].as_str() {
+            Some(k) => {
+                assert!(!page.is_empty(), "{url}: an empty page before the end: {v}");
+                cursor = Some(k.to_owned());
+            }
+            None => return (items, pages),
+        }
+    }
+}
+
+/// `GET devices?clients_only=true` leaves out the records of the UniFi equipment each edge's
+/// controller lists, on that edge only, before it counts, pages and combines across gateways:
+/// pages are full while clients remain, traversal is stable with no client missing or repeated,
+/// and `total` counts clients alone. An address-only device is kept, even at equipment's
+/// address. An edge whose controller hasn't been read makes the inventory incomplete. Without
+/// the filter the list is as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clients_only_leaves_out_equipment_before_counting_and_paging() {
+    const AP: &str = "02:00:00:00:0a:01";
+    const SWITCH: &str = "02:00:00:00:0a:02";
+    const LAPTOP: &str = "02:00:00:00:0c:01";
+    const PHONE: &str = "02:00:00:00:0c:02";
+    const TABLET: &str = "02:00:00:00:0c:03";
+    let c = core().await;
+    let e1 = FakeEdge::registered(&c, "e1").await;
+    let e2 = FakeEdge::registered(&c, "e2").await;
+    let e3 = FakeEdge::registered(&c, "e3").await;
+    for e in [&e1, &e2, &e3] {
+        common::unifi::connect(&c, &e.id).await;
+    }
+    // e1 lists the AP (with an ID) and the switch (without one); e2 lists the AP's MAC as a
+    // client of its own network; e3's controller isn't read.
+    list_inventory(&c, &e1, &[("c-laptop", LAPTOP)], &[("ap-1", AP), ("", SWITCH)]).await;
+    list_inventory(&c, &e2, &[("c-ap-mac", AP)], &[]).await;
+
+    let base = Timestamp::now() - jiff::SignedDuration::from_mins(30);
+    let rec = |seq: u64, min: i64, ip: &str, mac: Option<&str>, profile: &str| {
+        let mut r = q_rec(seq, "x.example", ip, mac, profile);
+        r["ts"] = json!(ts(base + jiff::SignedDuration::from_mins(min)));
+        r
+    };
+    // Newest first, equipment and clients interleave: equipment first, so an unfiltered first
+    // page of one would hold only equipment.
+    post(
+        &e1,
+        &[
+            rec(1, 1, "192.0.2.10", Some(LAPTOP), "kids"),
+            rec(2, 2, "192.0.2.3", Some(SWITCH), "kids"),
+            rec(3, 3, "192.0.2.2", None, "kids"),
+            rec(4, 4, "192.0.2.11", Some(PHONE), "adults"),
+            rec(5, 5, "192.0.2.3", Some(SWITCH), "kids"),
+            rec(6, 6, "192.0.2.2", Some(AP), "kids"),
+            rec(7, 7, "192.0.2.2", Some(AP), "kids"),
+        ],
+    )
+    .await;
+    post(
+        &e2,
+        &[
+            rec(1, 8, "198.51.100.5", Some(AP), "kids"),
+            rec(2, 9, "198.51.100.6", Some(TABLET), "kids"),
+        ],
+    )
+    .await;
+    post(&e3, &[rec(1, 0, "203.0.113.9", Some(TABLET), "adults")]).await;
+
+    let key = |e: &FakeEdge, k: &str, n: i64| (e.id.clone(), k.to_owned(), n);
+    // Unfiltered: as before, equipment included and no inventory_complete.
+    let (all, pages) = all_pages(&c, "/devices?per_edge=true&limit=2").await;
+    assert_eq!(all.len(), 8, "{all:?}");
+    assert!(pages.iter().all(|p| p == &(8, Value::Null)), "{pages:?}");
+
+    // Client devices, one page of one at a time: every client once, in the order of the
+    // unpaged list, each page full and the total exact on every page.
+    let clients = [
+        key(&e2, TABLET, 1),
+        key(&e2, AP, 1),
+        key(&e1, PHONE, 1),
+        key(&e1, "192.0.2.2", 1),
+        key(&e1, LAPTOP, 1),
+        key(&e3, TABLET, 1),
+    ];
+    let (one_by_one, pages) = all_pages(&c, "/devices?per_edge=true&clients_only=true&limit=1").await;
+    assert_eq!(one_by_one, clients, "{pages:?}");
+    // e3 has records by MAC and its controller hasn't been read.
+    assert!(pages.iter().all(|p| p == &(6, json!(false))), "{pages:?}");
+    let (unpaged, _) = all_pages(&c, "/devices?per_edge=true&clients_only=true").await;
+    assert_eq!(unpaged, one_by_one);
+    let (by_two, _) = all_pages(&c, "/devices?per_edge=true&clients_only=true&limit=4").await;
+    assert_eq!(by_two, one_by_one);
+
+    // One edge whose inventory is read: complete.
+    let path = format!("/devices?per_edge=true&clients_only=true&edge={}", e1.id);
+    let (e1_only, pages) = all_pages(&c, &path).await;
+    assert_eq!(
+        e1_only,
+        [key(&e1, PHONE, 1), key(&e1, "192.0.2.2", 1), key(&e1, LAPTOP, 1)]
+    );
+    assert_eq!(pages, [(3, json!(true))]);
+
+    // Combined across gateways, equipment's records are left out by the edge that lists it: the
+    // AP's MAC keeps e2's one record, the tablet both edges'.
+    let (_, v) = get(&c, "/devices?clients_only=true").await;
+    let combined: Vec<(&str, i64)> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| (d["key"].as_str().unwrap(), d["queries"].as_i64().unwrap()))
+        .collect();
+    assert_eq!(
+        combined,
+        [(TABLET, 2), (AP, 1), (PHONE, 1), ("192.0.2.2", 1), (LAPTOP, 1)],
+        "{v}"
+    );
+    assert_eq!(
+        (&v["total"], &v["inventory_complete"]),
+        (&json!(5), &json!(false)),
+        "{v}"
+    );
+
+    // With the profile, search and time filters: kids, on a MAC with "0c:0" (the AP's MAC on
+    // e2 and the address-only device, whose hint is the AP's MAC, don't match), between minutes 1
+    // and 10.
+    let from = ts(base + jiff::SignedDuration::from_mins(1));
+    let to = ts(base + jiff::SignedDuration::from_mins(10));
+    let (filtered, pages) = all_pages(
+        &c,
+        &format!("/devices?per_edge=true&clients_only=true&profile=kids&q=0c:0&from={from}&to={to}&limit=1"),
+    )
+    .await;
+    assert_eq!(filtered, [key(&e2, TABLET, 1), key(&e1, LAPTOP, 1)]);
+    // e3's tablet is outside the range: nothing listed is unread.
+    assert!(pages.iter().all(|p| p == &(2, json!(true))), "{pages:?}");
+
+    // Once e3's controller is read, the inventory is complete.
+    list_inventory(&c, &e3, &[], &[]).await;
+    let (_, v) = get(&c, "/devices?per_edge=true&clients_only=true").await;
+    assert_eq!(
+        (&v["total"], &v["inventory_complete"]),
+        (&json!(6), &json!(true)),
+        "{v}"
+    );
+}

@@ -214,9 +214,11 @@ pub struct Schema {
 /// gateway's own refusal, so a gateway report that it made the allow in flight reconciles only
 /// the former (#1433).
 /// Version 81: `ui_account.compact_rows` saves the account's Compact rows table density (#1339).
+/// Version 82: `temp_allows.subdomains` keeps the scope of a DNS allow as the gateway reported
+/// it, so `GET temp-allows` gives it without the grant (#1366).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 81,
+    version: 82,
     sql: CORE_SQL,
 };
 
@@ -1494,6 +1496,9 @@ CREATE TABLE temp_allows (
     device TEXT,
     kind TEXT,
     target TEXT,
+    -- A `dns` allow's scope as the gateway last reported it: 1 for the target and its
+    -- subdomains, 0 for the target only; null for an `ip` allow, or a record that didn't say.
+    subdomains INTEGER,
     -- The profile whose block a `dns` allow lifts; null for an `ip` allow, which has none.
     profile TEXT,
     created_at TEXT,

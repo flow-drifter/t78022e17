@@ -2170,8 +2170,39 @@ pub struct DeviceFilter {
     pub edge: Option<String>,
     /// Split MAC-identified devices into one row per gateway instead of combining counts across gateways.
     pub per_edge: bool,
+    /// Client devices only: leave out the records of this UniFi equipment.
+    pub equipment: Option<Equipment>,
     pub from: Option<Timestamp>,
     pub to: Option<Timestamp>,
+}
+
+/// The UniFi equipment (gateways, switches and access points) the edges' controllers list, which
+/// `GET devices?clients_only=true` leaves out.
+#[derive(Clone, Debug, Default)]
+pub struct Equipment {
+    /// Each one's (edge, MAC), the MAC lowercase. Equipment is matched on the edge whose
+    /// controller lists it: the same MAC behind another gateway is that network's device.
+    pub macs: HashSet<(String, String)>,
+    /// Edges with a controller whose inventory core hasn't read yet: their equipment can't be
+    /// told from their clients.
+    pub unread: HashSet<String>,
+}
+
+impl Equipment {
+    fn lists(&self, edge: &str, key: &str) -> bool {
+        is_mac(key) && self.macs.contains(&(edge.to_owned(), key.to_ascii_lowercase()))
+    }
+}
+
+/// What [`devices`] found.
+#[derive(Debug)]
+pub struct DeviceScan {
+    pub items: Vec<Device>,
+    /// False when the scan stopped at its bound ([`MAX_DEVICES`]).
+    pub complete: bool,
+    /// With [`DeviceFilter::equipment`]: false when a listed device has records by MAC on an
+    /// edge whose inventory core hasn't read, so it may be equipment. Else true.
+    pub inventory_complete: bool,
 }
 
 #[derive(Clone, Debug, Serialize, JsonSchema)]
@@ -2182,6 +2213,10 @@ pub struct DeviceList {
     pub total: u64,
     /// False when the scan stopped at its bound (5,000 devices): `total` is then at least.
     pub complete: bool,
+    /// With `clients_only`: false when an edge with a UniFi controller whose inventory core hasn't
+    /// read yet has records of a listed device by MAC, so that device may be equipment and `total`
+    /// may count it. Null without `clients_only`.
+    pub inventory_complete: Option<bool>,
     /// The range read, when one was asked for.
     pub range: Option<crate::web::range::RangeUsed>,
 }
@@ -2223,6 +2258,7 @@ fn keys_with_profile(
     mut args: Vec<String>,
     profile: &str,
     per_edge: bool,
+    equipment: Option<&Equipment>,
 ) -> Result<HashSet<(Option<String>, String)>> {
     args.push(profile.to_owned());
     let mut keys = HashSet::new();
@@ -2245,6 +2281,9 @@ fn keys_with_profile(
         })?;
         for row in rows {
             let (edge, Some(key)) = row? else { continue };
+            if equipment.is_some_and(|e| e.lists(&edge, &key)) {
+                continue;
+            }
             let bucket = (
                 if !per_edge && is_mac(&key) {
                     None
@@ -2278,6 +2317,8 @@ struct Seen {
     last_addr: Option<String>,
     queries: i64,
     blocked: i64,
+    /// Records by MAC on an edge whose inventory core hasn't read ([`Equipment::unread`]).
+    unread: bool,
 }
 
 impl Seen {
@@ -2345,7 +2386,7 @@ impl AddressMacs {
 /// knows for each: its key, or for an address-keyed device the MAC last logged at its address by
 /// its edge (an address on another edge is another network). That one is a hint and never the
 /// device's `mac`: the address may be shared or reused.
-pub fn devices(store: &LogStore, f: &DeviceFilter) -> Result<(Vec<Device>, bool)> {
+pub fn devices(store: &LogStore, f: &DeviceFilter) -> Result<DeviceScan> {
     let hours: Vec<Timestamp> = match (f.from, f.to) {
         (Some(a), Some(b)) => partitions_between(store, a, b)?,
         _ => store.list()?.into_iter().map(|(h, _)| h).collect(),
@@ -2361,6 +2402,7 @@ pub fn devices(store: &LogStore, f: &DeviceFilter) -> Result<(Vec<Device>, bool)
             args.clone(),
             p,
             f.per_edge,
+            f.equipment.as_ref(),
         )?),
     };
     let mut complete = true;
@@ -2407,31 +2449,44 @@ pub fn devices(store: &LogStore, f: &DeviceFilter) -> Result<(Vec<Device>, bool)
                 continue;
             }
             hints.note(&key, &s);
+            // Equipment's records are left out by the edge they came from, before they are
+            // combined across edges or counted against the bound.
+            let unread = match &f.equipment {
+                Some(e) if e.lists(&s.edge, &key) => continue,
+                Some(e) => is_mac(&key) && e.unread.contains(&s.edge),
+                None => false,
+            };
             if !seen.contains_key(&bucket) && seen.len() >= MAX_DEVICES {
                 complete = false;
                 continue;
             }
-            seen.entry(bucket).or_default().add(s);
+            let entry = seen.entry(bucket).or_default();
+            entry.unread |= unread;
+            entry.add(s);
         }
     }
-    let mut items: Vec<Device> = seen
+    let mut items: Vec<(bool, Device)> = seen
         .into_iter()
-        .map(|((_, key), s)| s.into_device(key, &hints))
+        .map(|((_, key), s)| (s.unread, s.into_device(key, &hints)))
         .collect();
     if let Some(q) = f.q.as_deref().map(str::to_lowercase).filter(|q| !q.is_empty()) {
-        items.retain(|d| {
+        items.retain(|(_, d)| {
             d.key.to_lowercase().contains(&q)
                 || d.addresses.iter().any(|a| a.contains(&q))
                 || d.macs.iter().any(|m| m.contains(&q))
         });
     }
-    items.sort_by(|a, b| {
+    items.sort_by(|(_, a), (_, b)| {
         b.last_seen
             .cmp(&a.last_seen)
             .then(a.key.cmp(&b.key))
             .then(a.edge.cmp(&b.edge))
     });
-    Ok((items, complete))
+    Ok(DeviceScan {
+        inventory_complete: !items.iter().any(|(unread, _)| *unread),
+        items: items.into_iter().map(|(_, d)| d).collect(),
+        complete,
+    })
 }
 
 /// The device with this MAC, from every record the log keeps, or `edge`'s: without counts or addresses when
@@ -2442,7 +2497,7 @@ pub fn device(store: &LogStore, mac: &str, edge: Option<String>) -> Result<Devic
         edge,
         ..Default::default()
     };
-    let (mut items, _) = devices(store, &f)?;
+    let mut items = devices(store, &f)?.items;
     Ok(items
         .pop()
         .unwrap_or_else(|| Seen::default().into_device(mac.to_owned(), &AddressMacs::default())))
@@ -3911,7 +3966,9 @@ mod totals_tests {
                 params![t1, t2],
             )
             .unwrap();
-        let (all, complete) = devices(&store, &DeviceFilter::default()).unwrap();
+        let DeviceScan {
+            items: all, complete, ..
+        } = devices(&store, &DeviceFilter::default()).unwrap();
         assert!(complete);
         assert_eq!(
             all.len(),
@@ -3926,16 +3983,75 @@ mod totals_tests {
         assert_eq!(all[1].blocked, 0);
 
         // Filtering by profile only returns the gateway whose IP used that profile.
-        let (kids, _) = devices(
+        let kids = devices(
             &store,
             &DeviceFilter {
                 profile: Some("kids".into()),
                 ..DeviceFilter::default()
             },
         )
-        .unwrap();
+        .unwrap()
+        .items;
         assert_eq!(kids.len(), 1, "profile filter must stay edge-isolated: {kids:?}");
         assert_eq!(kids[0].edge.as_deref(), Some("edge-a"));
+    }
+
+    /// With `equipment`, equipment's records don't count against the scan's bound: the bound
+    /// holds as many clients as without equipment, and a scan of more clients than it holds says
+    /// it is incomplete.
+    #[test]
+    fn clients_only_scan_bounds_clients_alone() {
+        let d = tempfile::tempdir().unwrap();
+        let store = LogStore::new(d.path());
+        let now = hour_start(&Timestamp::now());
+        let p = store.open(&now, true).unwrap().unwrap();
+        let mac = |kind: u32, n: usize| {
+            format!(
+                "02:{kind:02x}:00:{:02x}:{:02x}:{:02x}",
+                n >> 16,
+                (n >> 8) & 0xff,
+                n & 0xff
+            )
+        };
+        let insert = |seq: usize, device: &str| {
+            let t = crate::util::ts(&(now + SignedDuration::from_secs(i64::try_from(seq % 3000).unwrap())));
+            p.conn
+                .execute(
+                    "INSERT INTO events(edge_id, boot, seq, ts, client_ip, device, qname, decision)
+                     VALUES ('e1', 'b1', ?1, ?2, '192.0.2.1', ?3, 'a.example', 'allow')",
+                    params![seq, t, device],
+                )
+                .unwrap();
+        };
+        p.conn.execute_batch("BEGIN").unwrap();
+        let mut seq = 0;
+        let mut equipment = Equipment::default();
+        for n in 0..10 {
+            seq += 1;
+            insert(seq, &mac(0xee, n));
+            equipment.macs.insert(("e1".to_owned(), mac(0xee, n)));
+        }
+        for n in 0..MAX_DEVICES {
+            seq += 1;
+            insert(seq, &mac(0xcc, n));
+        }
+        p.conn.execute_batch("COMMIT").unwrap();
+        let clients_only = DeviceFilter {
+            equipment: Some(equipment),
+            ..DeviceFilter::default()
+        };
+        let scan = devices(&store, &clients_only).unwrap();
+        assert!(scan.complete && scan.inventory_complete);
+        assert_eq!(scan.items.len(), MAX_DEVICES);
+        assert!(scan.items.iter().all(|d| d.key.starts_with("02:cc:")));
+        // Unfiltered, equipment takes its share of the bound.
+        assert!(!devices(&store, &DeviceFilter::default()).unwrap().complete);
+        // One client more than the bound holds.
+        seq += 1;
+        insert(seq, &mac(0xcc, MAX_DEVICES));
+        let scan = devices(&store, &clients_only).unwrap();
+        assert!(!scan.complete);
+        assert_eq!(scan.items.len(), MAX_DEVICES);
     }
 
     #[test]

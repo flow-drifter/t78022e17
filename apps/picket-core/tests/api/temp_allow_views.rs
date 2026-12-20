@@ -140,6 +140,82 @@ async fn a_devices_allows_say_the_profile_they_hold_under() {
     assert_eq!(st, StatusCode::BAD_REQUEST);
 }
 
+/// `GET temp-allows` gives a DNS allow's scope as the gateway's records state it, with no grant
+/// behind it (an allow the extension made): a later change of scope replaces it, a record that
+/// doesn't state one or arrives late keeps it, and an end that is the first record stored brings
+/// it. An IP allow has no scope, and a DNS allow whose records never stated one says so (null).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dns_allows_scope_is_the_one_its_gateway_reported() {
+    let c = core().await;
+    let edge = FakeEdge::registered(&c, "e1").await;
+    let later = Timestamp::now() + jiff::SignedDuration::from_hours(1);
+    let base = Timestamp::now() - jiff::SignedDuration::from_mins(10);
+    let at = |mins: i64| ts(base + jiff::SignedDuration::from_mins(mins));
+    let rec = |seq: u64, mins: i64, id: &str, action: &str, subdomains: Option<bool>| {
+        let mut a = allow_rec(seq, id, DAD_PC, "192.168.1.150", action, later);
+        a["ts"] = json!(at(mins));
+        if let Some(s) = subdomains {
+            a["subdomains"] = json!(s);
+        }
+        a
+    };
+    let mut ip = rec(1, 0, "a-ip", "created", None);
+    ip["kind"] = json!("ip");
+    ip["target"] = json!("203.0.113.77");
+    post(
+        &edge,
+        &[
+            rec(2, 0, "a-exact", "created", Some(false)),
+            rec(3, 0, "a-wide", "created", Some(true)),
+            rec(4, 0, "a-widened", "created", Some(false)),
+            rec(5, 2, "a-widened", "changed", Some(true)),
+            // Late: older than the change already applied.
+            rec(6, 1, "a-widened", "changed", Some(false)),
+            // States no scope: keeps the one reported.
+            rec(7, 3, "a-wide", "changed", None),
+            rec(8, 0, "a-ended", "revoked", Some(true)),
+            rec(9, 0, "a-unstated", "created", None),
+            ip,
+        ],
+    )
+    .await;
+    let (st, v) = get(&c, "/temp-allows").await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let mut seen: Vec<(&str, &Value)> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| (a["allow_id"].as_str().unwrap(), &a["subdomains"]))
+        .collect();
+    seen.sort_by_key(|a| a.0);
+    assert_eq!(
+        seen,
+        [
+            ("a-ended", &json!(true)),
+            ("a-exact", &json!(false)),
+            ("a-ip", &Value::Null),
+            ("a-unstated", &Value::Null),
+            ("a-wide", &json!(true)),
+            ("a-widened", &json!(true)),
+        ],
+        "{v}"
+    );
+    // The end of an allow keeps its scope, whether or not its record states one.
+    post(&edge, &[rec(10, 4, "a-wide", "expired", None)]).await;
+    let (_, v) = get(&c, "/temp-allows?state=recent").await;
+    let wide = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["allow_id"] == "a-wide")
+        .unwrap_or_else(|| panic!("{v}"));
+    assert_eq!(
+        (&wide["state"], &wide["subdomains"]),
+        (&json!("ended"), &json!(true)),
+        "{v}"
+    );
+}
+
 /// Review Q3 (core.md §12 views per device and per profile; temporary allows are per edge,
 /// api.md §5 `allow`): a profile's view lists the allows of its devices on the edges they were
 /// seen on; the same address on another edge (another network) is another device, so its allow
