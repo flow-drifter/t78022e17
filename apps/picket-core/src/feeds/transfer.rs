@@ -1535,11 +1535,21 @@ fn provider_import_refusal(
     source_gen: Option<i64>,
     binding: &super::store::ImportBinding,
     size: u64,
-) -> rusqlite::Result<Option<SaveError>> {
+) -> anyhow::Result<Option<SaveError>> {
     if !super::store::source_current(c, feed, source_gen)? || !reads_as(c, feed, binding)? {
         return Ok(Some(SaveError::Conflict {
             current:
                 "the feed was deleted, created again or edited while the import was read; import it again"
+                    .into(),
+        }));
+    }
+    if binding.format == FeedFormat::Suricata
+        && crate::config::store::load_feed(c, feed)?
+            .is_none_or(|d| !d.is_manual() && d.modes.suricata.mode == Mode::Replace)
+    {
+        return Ok(Some(SaveError::Conflict {
+            current:
+                "the feed's modes.suricata changed to replace while the import was read; switch modes.suricata to aggregate to merge originals, or to drop to ignore them"
                     .into(),
         }));
     }
@@ -1624,7 +1634,7 @@ async fn merge_provider(
         .db
         .read(move |c| {
             let tx = c.unchecked_transaction()?;
-            Ok::<_, anyhow::Error>(provider_import_refusal(&tx, &lookup_feed, source_gen, &b2, size)?)
+            provider_import_refusal(&tx, &lookup_feed, source_gen, &b2, size)
         })
         .await?;
     if let Some(why) = refused {
@@ -1993,7 +2003,13 @@ mod tests {
             },
         };
         let check = |tx: &rusqlite::Transaction<'_>, misp_type: Option<&str>, format: FeedFormat| {
-            crate::feeds::ingest::import_binding_refusal(tx, &import(misp_type), format, &options)
+            crate::feeds::ingest::import_binding_refusal(
+                tx,
+                &import(misp_type),
+                format,
+                &options,
+                Mode::Replace,
+            )
         };
         let misp = FeedFormat::MispWarninglist;
         let refused = |r: rusqlite::Result<Option<&'static str>>, says: &str| {

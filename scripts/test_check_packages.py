@@ -3,13 +3,18 @@
 
 from __future__ import annotations
 
+import hashlib
+import http.server
 import json
 import os
 import pathlib
 import re
+import socketserver
 import subprocess
 import tempfile
+import threading
 import unittest
+import zipfile
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 CHECK_PACKAGES = REPO_ROOT / "scripts" / "check-packages.sh"
@@ -597,6 +602,304 @@ sign_in "https://127.0.0.1:8443" "{pw_file}"
         zig_jobs = [job for job, body in steps if "ZIG_VERSION" in body]
         self.assertCountEqual(zigbuild_jobs, ["assemble", "edge-arm64"])
         self.assertCountEqual(zig_jobs, ["assemble", "edge-arm64"])
+
+    def _make_extension_archive(
+        self,
+        dest: pathlib.Path,
+        manifest: dict[str, object],
+        extra_entries: dict[str, bytes] | None = None,
+    ) -> bytes:
+        with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("manifest.json", json.dumps(manifest))
+            zf.writestr("background.js", "console.log('ok');\n")
+            for name, payload in (extra_entries or {}).items():
+                zf.writestr(name, payload)
+        data = dest.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        dest.with_name(f"{dest.name}.sha256").write_text(f"{digest}  {dest.name}\n", encoding="utf-8")
+        return data
+
+    def _build_fake_core_deb(
+        self,
+        name: str,
+        ext_files: dict[str, tuple[bytes, int]],
+    ) -> pathlib.Path:
+        tree = self.root / f"deb-tree-{name}"
+        (tree / "DEBIAN").mkdir(parents=True)
+        (tree / "DEBIAN" / "control").write_text(
+            "Package: picket-core\nVersion: 0.1.0-1\nArchitecture: all\n"
+            "Maintainer: Picket <picket@localhost>\nDescription: test deb\n",
+            encoding="utf-8",
+        )
+        ext_dir = tree / "usr" / "share" / "picket-core" / "browser-extension"
+        ext_dir.mkdir(parents=True)
+        for fname, (payload, mode) in ext_files.items():
+            p = ext_dir / fname
+            p.write_bytes(payload)
+            p.chmod(mode)
+        deb = self.root / f"{name}.deb"
+        subprocess.run(["dpkg-deb", "--build", "--root-owner-group", str(tree), str(deb)], check=True)
+        return deb
+
+    def test_verify_deb_browser_extensions_checks_contents_bytes_modes_and_decision_0012(self) -> None:
+        ext_dir = self.root / "ext-out"
+        ext_dir.mkdir()
+        brave_name = "picket-browser-extension-0.1.0-brave.zip"
+        firefox_name = "picket-browser-extension-0.1.0-firefox.xpi"
+        brave_manifest = {
+            "manifest_version": 3,
+            "version": "0.1.0",
+            "key": "TESTKEY",
+            "background": {"service_worker": "background.js"},
+        }
+        firefox_manifest = {
+            "manifest_version": 3,
+            "version": "0.1.0",
+            "background": {"scripts": ["background.js"]},
+            "browser_specific_settings": {
+                "gecko": {
+                    "id": "picket-browser-extension@picket.home.arpa",
+                    "strict_min_version": "128.0",
+                }
+            },
+        }
+        brave_bytes = self._make_extension_archive(ext_dir / brave_name, brave_manifest)
+        firefox_bytes = self._make_extension_archive(ext_dir / firefox_name, firefox_manifest)
+
+        good_deb = self._build_fake_core_deb(
+            "good",
+            {brave_name: (brave_bytes, 0o644), firefox_name: (firefox_bytes, 0o644)},
+        )
+        ok = self._run_helper(f'verify_deb_browser_extensions "{good_deb}" 0.1.0 "{ext_dir}"')
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+
+        # Packaging a .sha256 sidecar into the .deb must fail.
+        with_sidecar = self._build_fake_core_deb(
+            "sidecar",
+            {
+                brave_name: (brave_bytes, 0o644),
+                firefox_name: (firefox_bytes, 0o644),
+                f"{firefox_name}.sha256": (b"deadbeef\n", 0o644),
+            },
+        )
+        res = self._run_helper(f'verify_deb_browser_extensions "{with_sidecar}" 0.1.0 "{ext_dir}"')
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("unexpected browser-extension entries", res.stderr)
+
+        # Wrong file mode must fail.
+        bad_mode = self._build_fake_core_deb(
+            "mode",
+            {brave_name: (brave_bytes, 0o755), firefox_name: (firefox_bytes, 0o644)},
+        )
+        res = self._run_helper(f'verify_deb_browser_extensions "{bad_mode}" 0.1.0 "{ext_dir}"')
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("expected -rw-r--r--", res.stderr)
+
+        # Bytes mismatching build output must fail.
+        tampered = self._build_fake_core_deb(
+            "tampered",
+            {brave_name: (brave_bytes, 0o644), firefox_name: (firefox_bytes + b"x", 0o644)},
+        )
+        res = self._run_helper(f'verify_deb_browser_extensions "{tampered}" 0.1.0 "{ext_dir}"')
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("bytes differ", res.stderr)
+
+        # Decision 0012: signed Firefox XPI (META-INF/) must fail.
+        signed_ext_dir = self.root / "ext-signed"
+        signed_ext_dir.mkdir()
+        signed_brave = self._make_extension_archive(signed_ext_dir / brave_name, brave_manifest)
+        signed_xpi = self._make_extension_archive(
+            signed_ext_dir / firefox_name,
+            firefox_manifest,
+            extra_entries={"META-INF/mozilla.rsa": b"sig"},
+        )
+        signed_deb = self._build_fake_core_deb(
+            "signed",
+            {brave_name: (signed_brave, 0o644), firefox_name: (signed_xpi, 0o644)},
+        )
+        res = self._run_helper(f'verify_deb_browser_extensions "{signed_deb}" 0.1.0 "{signed_ext_dir}"')
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("unsigned XPI without META-INF/", res.stderr)
+
+        # Decision 0012: update_url in Firefox manifest must fail.
+        upd_ext_dir = self.root / "ext-upd"
+        upd_ext_dir.mkdir()
+        upd_brave = self._make_extension_archive(upd_ext_dir / brave_name, brave_manifest)
+        upd_manifest = {
+            **firefox_manifest,
+            "browser_specific_settings": {
+                "gecko": {
+                    "id": "picket-browser-extension@picket.home.arpa",
+                    "strict_min_version": "128.0",
+                    "update_url": "https://example.invalid/updates.json",
+                }
+            },
+        }
+        upd_xpi = self._make_extension_archive(upd_ext_dir / firefox_name, upd_manifest)
+        upd_deb = self._build_fake_core_deb(
+            "upd",
+            {brave_name: (upd_brave, 0o644), firefox_name: (upd_xpi, 0o644)},
+        )
+        res = self._run_helper(f'verify_deb_browser_extensions "{upd_deb}" 0.1.0 "{upd_ext_dir}"')
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("update_url", res.stderr)
+
+    def test_verify_served_browser_extensions_checks_listing_downloads_headers_and_boundaries(self) -> None:
+        ext_dir = self.root / "served-ext"
+        ext_dir.mkdir()
+        brave_name = "picket-browser-extension-0.1.0-brave.zip"
+        firefox_name = "picket-browser-extension-0.1.0-firefox.xpi"
+        brave_bytes = b"PK\x03\x04fake-brave-zip-content"
+        firefox_bytes = b"PK\x03\x04fake-firefox-xpi-content"
+        for fname, payload in ((brave_name, brave_bytes), (firefox_name, firefox_bytes)):
+            (ext_dir / fname).write_bytes(payload)
+            digest = hashlib.sha256(payload).hexdigest()
+            (ext_dir / f"{fname}.sha256").write_text(f"{digest}  {fname}\n", encoding="utf-8")
+
+        state: dict[str, object] = {"corrupt_xpi": False, "leak_on_admin": False}
+
+        class AdminHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                if self.path == "/api/ui/v1/browser-extension":
+                    if "picket-session=ok" not in self.headers.get("Cookie", ""):
+                        self.send_response(401)
+                        self.end_headers()
+                        return
+                    items = [
+                        {
+                            "browser": "brave",
+                            "version": "0.1.0",
+                            "file": brave_name,
+                            "path": f"/browser-extension/{brave_name}",
+                            "size": len(brave_bytes),
+                            "sha256": hashlib.sha256(brave_bytes).hexdigest(),
+                        },
+                        {
+                            "browser": "firefox",
+                            "version": "0.1.0",
+                            "file": firefox_name,
+                            "path": f"/browser-extension/{firefox_name}",
+                            "size": len(firefox_bytes),
+                            "sha256": hashlib.sha256(firefox_bytes).hexdigest(),
+                        },
+                    ]
+                    body = json.dumps({"items": items}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if state["leak_on_admin"] and self.path.startswith("/browser-extension/"):
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"leaked")
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        class DownloadsHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                pass
+
+            def do_GET(self) -> None:
+                files = {
+                    f"/browser-extension/{brave_name}": (brave_bytes, "application/zip", brave_name),
+                    f"/browser-extension/{firefox_name}": (
+                        firefox_bytes[:-1] + b"X" if state["corrupt_xpi"] else firefox_bytes,
+                        "application/x-xpinstall",
+                        firefox_name,
+                    ),
+                }
+                entry = files.get(self.path)
+                if entry is None:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                payload, ct, fname = entry
+                self.send_response(200)
+                self.send_header("Content-Type", ct)
+                self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        class ReusableTCPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            daemon_threads = True
+
+        admin_srv = ReusableTCPServer(("127.0.0.1", 0), AdminHandler)
+        dl_srv = ReusableTCPServer(("127.0.0.1", 0), DownloadsHandler)
+        self.addCleanup(admin_srv.server_close)
+        self.addCleanup(dl_srv.server_close)
+        for srv in (admin_srv, dl_srv):
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            self.addCleanup(srv.shutdown)
+
+        cookies = self.root / "cookies"
+        cookies.write_text("# Netscape HTTP Cookie File\n127.0.0.1\tFALSE\t/\tFALSE\t0\tpicket-session\tok\n", encoding="utf-8")
+        # Plain curl wrapper translating https:// -> http:// for the local test servers.
+        http_curl = self.root / "http-curl.sh"
+        http_curl.write_text(
+            "#!/bin/sh\nset -eu\n"
+            "args=''\nfor a; do shift; case \"$a\" in https://*) a=\"http://${a#https://}\" ;; esac; set -- \"$@\" \"$a\"; done\n"
+            "exec curl --noproxy '*' \"$@\"\n",
+            encoding="utf-8",
+        )
+        http_curl.chmod(0o755)
+        work = self.root / "work-ext"
+        work.mkdir()
+        admin_base = f"https://127.0.0.1:{admin_srv.server_address[1]}"
+        dl_base = f"https://127.0.0.1:{dl_srv.server_address[1]}"
+        snippet = (
+            f'work="{work}"\n'
+            "core_tls() { return 0; }\n"
+            f'verify_served_browser_extensions "{admin_base}" "{dl_base}" "{cookies}" "{ext_dir}" 0.1.0 "{http_curl}"\n'
+        )
+        ok = self._run_helper(snippet)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+
+        state["corrupt_xpi"] = True
+        bad_bytes = self._run_helper(snippet)
+        self.assertNotEqual(bad_bytes.returncode, 0)
+        self.assertIn("sha256=", bad_bytes.stderr)
+
+        state["corrupt_xpi"] = False
+        state["leak_on_admin"] = True
+        leaked = self._run_helper(snippet)
+        self.assertNotEqual(leaked.returncode, 0)
+        self.assertIn("admin port GET", leaked.stderr)
+
+    def test_clean_install_browser_extension_packaging_contract(self) -> None:
+        script_text = CHECK_PACKAGES.read_text(encoding="utf-8")
+        self.assertIsNone(
+            re.search(
+                r"^\s*(?:as_root\s+)?(?:install|cp)\s[^\n]*/usr/share/picket-core/browser-extension",
+                script_text,
+                re.MULTILINE,
+            ),
+            "check-packages.sh must not manually place files into /usr/share/picket-core/browser-extension",
+        )
+        cargo_toml = (REPO_ROOT / "apps" / "picket-core" / "Cargo.toml").read_text(encoding="utf-8")
+        self.assertIn(
+            '["../../browser-extension/dist/picket-browser-extension-*-brave.zip", "usr/share/picket-core/browser-extension/", "644"]',
+            cargo_toml,
+        )
+        self.assertIn(
+            '["../../browser-extension/dist/picket-browser-extension-*-firefox.xpi", "usr/share/picket-core/browser-extension/", "644"]',
+            cargo_toml,
+        )
+        workflow_text = PACKAGES_WORKFLOW.read_text(encoding="utf-8")
+        self.assertNotIn("!packaging/docker/**", workflow_text)
+        self.assertIn("browser-extension/package.json", workflow_text)
+        self.assertIn("browser-extension/package-lock.json", workflow_text)
+        self.assertIn("'browser-extension/scripts/**'", workflow_text)
+        steps = extract_workflow_run_steps(workflow_text)
+        container_jobs = [job for job, body in steps if "check-packages.sh core-container" in body]
+        self.assertCountEqual(container_jobs, ["core", "edge-arm64"])
 
 
 if __name__ == "__main__":

@@ -1231,7 +1231,11 @@ pub async fn statuses(cx: &BuildCx) -> anyhow::Result<Vec<BundleStatus>> {
                 regex_patterns,
                 rich_rules: stat_u64("rich_rules"),
                 ip_runs: stat_u64("ip_runs"),
-                browser_rules: browser_counts.get(&d.id).copied().unwrap_or(0),
+                browser_rules: if s.has_browser_list() {
+                    browser_counts.get(&d.id).copied().unwrap_or(0)
+                } else {
+                    0
+                },
                 suricata_signatures: bundle_sig_counts.get(&d.id).copied().unwrap_or(0),
             };
             BundleStatus {

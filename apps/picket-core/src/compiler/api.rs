@@ -465,7 +465,7 @@ async fn warnings(
         .bundles
         .get(&id)
         .ok_or_else(|| ApiError::not_found("no such bundle"))?;
-    let alerts = s
+    let mut alerts = s
         .alerts
         .list(
             crate::alerts::AlertFilter {
@@ -496,10 +496,36 @@ async fn warnings(
         SafetyFindingKind::Allow => "allow",
     });
     let feed = q.feed.clone();
-    let (rows, counts) = s
+    let (rows, counts, linked_alerts) = s
         .db
         .read(move |c| {
             let col = if by { "by_bundle_id" } else { "bundle_id" };
+            let mut key_st = c.prepare(&format!(
+                "SELECT DISTINCT kind, by_bundle_id, feed_id, bundle_id
+                 FROM warnings WHERE {col} = ?1 AND status = 'open'"
+            ))?;
+            let mut dedupe_keys: Vec<String> = Vec::new();
+            for r in key_st.query_map([&b], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            })? {
+                let (k, by_bundle, feed_id, bundle_id) = r?;
+                let pair = match k.as_str() {
+                    "warn" => feed_id.as_deref(),
+                    "allow" => bundle_id.as_deref(),
+                    _ => None,
+                };
+                if let (Some(by_bundle), Some(pair)) = (by_bundle.as_deref(), pair)
+                    && let Some(key) = super::warn::alert_dedupe_key(&k, by_bundle, pair)
+                {
+                    dedupe_keys.push(key);
+                }
+            }
+            let linked_alerts = crate::alerts::open_by_dedupe_keys(c, &dedupe_keys)?;
             let mut counts = SafetyFindingCounts {
                 warn: 0,
                 allow: 0,
@@ -544,9 +570,17 @@ async fn warnings(
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok::<_, anyhow::Error>((v, counts))
+            Ok::<_, anyhow::Error>((v, counts, linked_alerts))
         })
         .await?;
+    let mut seen_ids: std::collections::HashSet<i64> = alerts.iter().map(|a| a.id).collect();
+    for alert in linked_alerts {
+        if seen_ids.insert(alert.id) {
+            alerts.push(alert);
+        }
+    }
+    alerts.sort_by(|a, b| b.last_seen.cmp(&a.last_seen).then_with(|| b.id.cmp(&a.id)));
+    alerts.truncate(500);
     let more = rows.len() > limit;
     let items: Vec<SafetyFinding> = rows.into_iter().take(limit).collect();
     let next_cursor = more

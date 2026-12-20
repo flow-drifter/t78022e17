@@ -2046,6 +2046,35 @@ async fn suricata_original_signatures_modes_and_coverage_api() {
     assert_eq!(nitems[0]["feed_id"], "cov-f");
     assert!(nitems[0]["narrowing_exception"].is_string(), "{narrowed}");
 
+    // Search matches displayed reason labels (full and partial) with accurate filtered_total.
+    let (code, by_exact_label) = get(&c, "/bundles/cov-b/suricata-coverage?q=Exact%20only").await;
+    assert_eq!(code, 200, "{by_exact_label}");
+    assert_eq!(by_exact_label["totals"]["filtered_total"], 1, "{by_exact_label}");
+    assert_eq!(
+        by_exact_label["items"][0]["reason"], "descendant_exception",
+        "{by_exact_label}"
+    );
+    let (code, by_wildcard_label) = get(&c, "/bundles/cov-b/suricata-coverage?q=Wildcard%20pattern").await;
+    assert_eq!(code, 200, "{by_wildcard_label}");
+    assert_eq!(
+        by_wildcard_label["totals"]["filtered_total"], 1,
+        "{by_wildcard_label}"
+    );
+    assert_eq!(
+        by_wildcard_label["items"][0]["reason"], "wildcard_pattern",
+        "{by_wildcard_label}"
+    );
+    let (code, by_partial_label) = get(&c, "/bundles/cov-b/suricata-coverage?q=exact").await;
+    assert_eq!(code, 200, "{by_partial_label}");
+    assert_eq!(
+        by_partial_label["totals"]["filtered_total"], 1,
+        "{by_partial_label}"
+    );
+    assert_eq!(
+        by_partial_label["items"][0]["reason"], "descendant_exception",
+        "{by_partial_label}"
+    );
+
     // Empty cursor -> 400; stale revision -> 410 version_not_retained.
     let (code, _) = get(&c, "/bundles/cov-b/suricata-coverage?cursor=").await;
     assert_eq!(code, 400);
@@ -2191,4 +2220,66 @@ async fn suricata_original_signatures_modes_and_coverage_api() {
         "switching bundle purpose must not report stale ready status: {switched_st}"
     );
     assert!(switched_st["suricata_rules_state"]["revision"].is_null());
+}
+
+/// `compiled_totals.browser_rules` drops immediately to 0 when a bundle no longer takes browser
+/// rules, even before the debounced `browser_lists` cleanup removes its old row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn browser_rules_total_is_gated_on_current_browser_list_eligibility() {
+    let c = core().await;
+    manual_feed(
+        &c,
+        "bf",
+        json!({
+            "format": "adblock",
+            "modes": {
+                "dns": {"mode": "replace"},
+                "ip": {"mode": "replace"},
+                "browser": {"mode": "replace"}
+            }
+        }),
+    )
+    .await;
+    put_entity(
+        &c,
+        "bundles",
+        "bb",
+        json!({
+            "id": "bb",
+            "name": "Browser Bundle",
+            "purpose": "block",
+            "feeds": [{"feed": "bf"}]
+        }),
+    )
+    .await;
+    save(&c, "bf", "||blocked.example^\nexample.com##.ad\n").await;
+    build(&c, "bb").await.unwrap();
+    picket_core::lists::build_bundle_list(&c.state, "bb")
+        .await
+        .unwrap();
+
+    let (_, st_before) = get(&c, "/bundles/bb/status").await;
+    assert_eq!(st_before["browser_list"], "/lists/bb.txt", "{st_before}");
+    assert_eq!(st_before["compiled_totals"]["browser_rules"], 1, "{st_before}");
+
+    // Restrict the bundle member to DNS-only: browser_list becomes null and browser_rules must
+    // drop to 0 immediately without waiting for the debounced browser_lists prune.
+    put_entity(
+        &c,
+        "bundles",
+        "bb",
+        json!({
+            "id": "bb",
+            "name": "Browser Bundle",
+            "purpose": "block",
+            "feeds": [{"feed": "bf", "rule_types": ["dns"]}]
+        }),
+    )
+    .await;
+    let (_, st_after) = get(&c, "/bundles/bb/status").await;
+    assert!(st_after["browser_list"].is_null(), "{st_after}");
+    assert_eq!(
+        st_after["compiled_totals"]["browser_rules"], 0,
+        "stale browser_lists row must not report non-zero browser_rules when bundle drops browser rules: {st_after}"
+    );
 }

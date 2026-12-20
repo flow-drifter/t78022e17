@@ -12,6 +12,8 @@
 #                                             systemd-nspawn container on the host's kernel:
 #                                             RequiresMountsFor, picket-edge-accounts, boot ordering, serving,
 #                                             edge DNS filtering, and host diagnostic checks (root)
+#   scripts/check-packages.sh core-container  C container: build and run the Core Docker image from
+#                                             the .deb and verify clean-install browser extensions
 #   scripts/check-packages.sh edge-install    D: the edge release on a host set up as a UniFi gateway (root)
 #   scripts/check-packages.sh edge-update     E1: signed updates, refusal, rollback, interruption (root)
 #   scripts/check-packages.sh core-offline    E2: an enrolled edge filtering; core updated while the
@@ -236,7 +238,7 @@ assemble() {
 		mkdir -p "$out/next/deb" "$out/next/edge"
 	fi
 	check "UI built (ui/dist)" sh -c 'cd ui && npm ci --ignore-scripts --no-audit --no-fund && npm run build'
-	check "browser extension packaged" sh -c 'cd browser-extension && npm ci --ignore-scripts --no-audit --no-fund && npm run package'
+	check "browser extension packaged" package_browser_extension "$v"
 	# Core after the UI, so the release binary embeds this ui/dist.
 	if [ -n "${PICKET_CONSUMER_MANIFEST:-}" ]; then
 		check "composed core and edge built with embedded UI" cargo_release_build \
@@ -308,6 +310,15 @@ assemble() {
 	(cd "$out" && find $dirs -type f | LC_ALL=C sort | xargs sha256sum) > "$out/MANIFEST.sha256"
 	record "manifest of SHA-256s (MANIFEST.sha256)" pass
 	say "artifacts of $(git rev-parse --short HEAD) in $out"
+}
+
+package_browser_extension() { # version
+	pbe_version=$1
+	(
+		cd "$root/browser-extension" &&
+			npm ci --ignore-scripts --no-audit --no-fund &&
+			PICKET_VERSION="$pbe_version" npm run package
+	)
 }
 
 # The release keys the binaries are built to trust, read as the build reads them
@@ -756,6 +767,8 @@ stamp_next() (
 		}
 	done
 	deb_start=$(date +%s%N)
+	# Reuses the already-packaged extension archives in browser-extension/dist/ (version $v)
+	# so browser-extension/dist/ stays untouched for assemble's copy to $out/extension/.
 	CARGO_TARGET_DIR="$staging" cargo deb -p picket-core --no-build --locked \
 		--deb-version "$1-1" --strip --no-dbgsym --no-separate-debug-symbols --no-compress-debug-symbols -o "$out/next/deb/" || return 1
 	deb_done=$(date +%s%N)
@@ -809,6 +822,288 @@ deb_file() {
 # A mode and owner in `dpkg-deb -c` output: "<mode> root/root (or 0/0) ... ./<path>".
 has_entry() { # listing, mode, path
 	grep -Eq "^$2 (root/root|0/0) .* \./$3\$" "$1"
+}
+
+# Verify that a picket-core .deb packages only the exact Brave .zip and unsigned Firefox .xpi
+# archives (matching build outputs and docs/decisions/0012-unsigned-firefox-extension.md) under
+# /usr/share/picket-core/browser-extension/ as 0644 root:root, with no .sha256 sidecars or extras.
+verify_deb_browser_extensions() { # deb, version, ext_dir
+	vdb_deb=$1
+	vdb_version=$2
+	vdb_ext_dir=$3
+	python3 -I - "$vdb_deb" "$vdb_version" "$vdb_ext_dir" <<'EOF'
+import hashlib
+import json
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+deb_path, version, ext_dir_str = sys.argv[1:4]
+ext_dir = pathlib.Path(ext_dir_str)
+m_ver = re.match(r"^(\d{1,9}(?:\.\d{1,9}){0,3})", version)
+if not m_ver:
+    raise SystemExit(f"invalid release version for browser extension manifest: {version}")
+manifest_ver = m_ver.group(1)
+
+expected_files = (
+    f"picket-browser-extension-{version}-brave.zip",
+    f"picket-browser-extension-{version}-firefox.xpi",
+)
+expected_bytes = {}
+for fname in expected_files:
+    archive = ext_dir / fname
+    sidecar = ext_dir / f"{fname}.sha256"
+    if not archive.is_file():
+        raise SystemExit(f"missing extension archive in build output: {archive}")
+    if not sidecar.is_file():
+        raise SystemExit(f"missing extension sha256 sidecar: {sidecar}")
+    data = archive.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    expected_sidecar = f"{digest}  {fname}\n"
+    actual_sidecar = sidecar.read_text(encoding="utf-8")
+    if actual_sidecar != expected_sidecar:
+        raise SystemExit(f"{sidecar}: expected {expected_sidecar!r}, got {actual_sidecar!r}")
+    expected_bytes[fname] = data
+
+listing = subprocess.check_output(["dpkg-deb", "-c", deb_path], text=True)
+prefix = "./usr/share/picket-core/browser-extension/"
+found = {}
+for line in listing.splitlines():
+    parts = line.split()
+    if len(parts) < 6:
+        continue
+    mode, owner, path = parts[0], parts[1], parts[-1]
+    if not path.startswith(prefix) or path == prefix:
+        continue
+    rel = path[len(prefix) :]
+    if mode.startswith("d"):
+        raise SystemExit(f"unexpected subdirectory in .deb browser-extension dir: {path}")
+    if mode != "-rw-r--r--":
+        raise SystemExit(f"{path}: mode {mode}, expected -rw-r--r--")
+    if owner not in ("root/root", "0/0"):
+        raise SystemExit(f"{path}: owner {owner}, expected root/root")
+    found[rel] = line
+
+if sorted(found.keys()) != sorted(expected_files):
+    raise SystemExit(
+        f"unexpected browser-extension entries in {deb_path}: {sorted(found.keys())!r}, "
+        f"expected {sorted(expected_files)!r}"
+    )
+
+with tempfile.TemporaryDirectory() as tmp:
+    subprocess.check_call(["dpkg-deb", "-x", deb_path, tmp])
+    pkg_dir = pathlib.Path(tmp) / "usr/share/picket-core/browser-extension"
+    for fname in expected_files:
+        packaged = pkg_dir / fname
+        if not packaged.is_file() or packaged.is_symlink():
+            raise SystemExit(f"packaged extension is not a regular file: {packaged}")
+        pkg_bytes = packaged.read_bytes()
+        if pkg_bytes != expected_bytes[fname]:
+            raise SystemExit(f"packaged {fname} bytes differ from {ext_dir / fname}")
+        with zipfile.ZipFile(packaged) as zf:
+            bad = zf.testzip()
+            if bad is not None:
+                raise SystemExit(f"{fname}: corrupt zip entry {bad}")
+            names = zf.namelist()
+            if "manifest.json" not in names:
+                raise SystemExit(f"{fname}: missing manifest.json")
+            manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+            if manifest.get("manifest_version") != 3:
+                raise SystemExit(f"{fname}: manifest_version={manifest.get('manifest_version')!r}")
+            if manifest.get("version") != manifest_ver:
+                raise SystemExit(
+                    f"{fname}: manifest version={manifest.get('version')!r}, expected {manifest_ver!r}"
+                )
+            if fname.endswith("-firefox.xpi"):
+                # Decision 0012: Firefox XPI is unsigned (no META-INF/), stable gecko ID, no update_url.
+                sig_entries = [n for n in names if n.startswith("META-INF/")]
+                if sig_entries:
+                    raise SystemExit(f"{fname}: expected unsigned XPI without META-INF/, found {sig_entries!r}")
+                if manifest.get("background", {}).get("scripts") != ["background.js"]:
+                    raise SystemExit(f"{fname}: unexpected background={manifest.get('background')!r}")
+                gecko = manifest.get("browser_specific_settings", {}).get("gecko", {})
+                if gecko.get("id") != "picket-browser-extension@picket.home.arpa":
+                    raise SystemExit(f"{fname}: unexpected gecko.id={gecko.get('id')!r}")
+                if gecko.get("strict_min_version") != "128.0":
+                    raise SystemExit(f"{fname}: unexpected gecko.strict_min_version={gecko.get('strict_min_version')!r}")
+                if "update_url" in gecko:
+                    raise SystemExit(f"{fname}: unexpected gecko.update_url={gecko.get('update_url')!r}")
+            else:
+                if manifest.get("background", {}).get("service_worker") != "background.js":
+                    raise SystemExit(f"{fname}: unexpected background={manifest.get('background')!r}")
+                if not manifest.get("key"):
+                    raise SystemExit(f"{fname}: missing Chromium manifest key")
+EOF
+}
+
+verify_installed_browser_extension_files_py() {
+	cat <<'EOF'
+import os
+import pathlib
+import stat
+import sys
+
+install_dir = pathlib.Path(sys.argv[1])
+version = sys.argv[2]
+ext_dir = pathlib.Path(sys.argv[3])
+expected = [
+    f"picket-browser-extension-{version}-brave.zip",
+    f"picket-browser-extension-{version}-firefox.xpi",
+]
+if not install_dir.is_dir():
+    raise SystemExit(f"missing browser extension directory: {install_dir}")
+actual = sorted(os.listdir(install_dir))
+if actual != expected:
+    raise SystemExit(f"{install_dir}: found {actual!r}, expected {expected!r}")
+for fname in expected:
+    p = install_dir / fname
+    st = os.lstat(p)
+    if not stat.S_ISREG(st.st_mode):
+        raise SystemExit(f"{p}: not a regular file")
+    mode = stat.S_IMODE(st.st_mode)
+    if mode != 0o644:
+        raise SystemExit(f"{p}: mode {oct(mode)}, expected 0o644")
+    if (st.st_uid, st.st_gid) != (0, 0):
+        raise SystemExit(f"{p}: owner {st.st_uid}:{st.st_gid}, expected 0:0")
+    ref = ext_dir / fname
+    if p.read_bytes() != ref.read_bytes():
+        raise SystemExit(f"{p}: content differs from {ref}")
+EOF
+}
+
+verify_installed_browser_extension_files() { # dir, version, ext_dir
+	vib_dir=$1
+	vib_version=$2
+	vib_ext_dir=$3
+	verify_installed_browser_extension_files_py | python3 -I - "$vib_dir" "$vib_version" "$vib_ext_dir"
+}
+
+verify_served_browser_extensions_py() {
+	cat <<'EOF'
+import hashlib
+import json
+import pathlib
+import subprocess
+import sys
+import tempfile
+
+curl_cmd, admin_base, downloads_base, cookies, ext_dir_str, version = sys.argv[1:7]
+ext_dir = pathlib.Path(ext_dir_str)
+
+specs = [
+    ("brave", f"picket-browser-extension-{version}-brave.zip", "application/zip"),
+    ("firefox", f"picket-browser-extension-{version}-firefox.xpi", "application/x-xpinstall"),
+]
+expected_items = []
+expected_files = {}
+for browser, fname, content_type in specs:
+    path = ext_dir / fname
+    sidecar = ext_dir / f"{fname}.sha256"
+    if not path.is_file():
+        raise SystemExit(f"missing build output: {path}")
+    data = path.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    if sidecar.is_file():
+        want_sidecar = f"{digest}  {fname}\n"
+        got_sidecar = sidecar.read_text(encoding="utf-8")
+        if got_sidecar != want_sidecar:
+            raise SystemExit(f"{sidecar}: expected {want_sidecar!r}, got {got_sidecar!r}")
+    expected_items.append(
+        {
+            "browser": browser,
+            "version": version,
+            "file": fname,
+            "path": f"/browser-extension/{fname}",
+            "size": len(data),
+            "sha256": digest,
+        }
+    )
+    expected_files[fname] = (data, digest, content_type)
+
+
+def fetch(url, cookie_file=None):
+    with tempfile.TemporaryDirectory() as tmp:
+        hdr_path = pathlib.Path(tmp) / "headers"
+        body_path = pathlib.Path(tmp) / "body"
+        cmd = [curl_cmd, "-sS", "--max-time", "20", "-D", str(hdr_path), "-o", str(body_path), "-w", "%{http_code}"]
+        if cookie_file is not None:
+            cmd.extend(["-b", cookie_file])
+        cmd.append(url)
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            raise SystemExit(f"request to {url} failed (exit {res.returncode}): {res.stderr.strip()}")
+        status = int(res.stdout.strip())
+        raw_hdrs = hdr_path.read_text(encoding="latin-1")
+        blocks = [b for b in raw_hdrs.replace("\r\n", "\n").split("\n\n") if b.strip()]
+        headers = {}
+        if blocks:
+            for line in blocks[-1].splitlines()[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+        return status, headers, body_path.read_bytes()
+
+
+st, _, _ = fetch(f"{admin_base}/api/ui/v1/browser-extension")
+if st != 401:
+    raise SystemExit(f"unauthenticated GET /api/ui/v1/browser-extension returned {st}, expected 401")
+
+st, _, body = fetch(f"{admin_base}/api/ui/v1/browser-extension", cookie_file=cookies)
+if st != 200:
+    raise SystemExit(f"authenticated GET /api/ui/v1/browser-extension returned {st}, expected 200")
+listed = json.loads(body.decode("utf-8"))
+if listed != {"items": expected_items}:
+    raise SystemExit(f"unexpected /api/ui/v1/browser-extension payload:\n  got:      {listed!r}\n  expected: {{'items': {expected_items!r}}}")
+
+for item in expected_items:
+    fname = item["file"]
+    want_bytes, want_sha, want_ct = expected_files[fname]
+    url = f"{downloads_base}{item['path']}"
+    st, hdrs, dl_bytes = fetch(url)
+    if st != 200:
+        raise SystemExit(f"GET {url} returned {st}, expected 200")
+    got_ct = hdrs.get("content-type", "")
+    if not got_ct.lower().startswith(want_ct):
+        raise SystemExit(f"GET {url}: Content-Type={got_ct!r}, expected prefix {want_ct!r}")
+    if hdrs.get("content-length") != str(len(want_bytes)):
+        raise SystemExit(f"GET {url}: Content-Length={hdrs.get('content-length')!r}, expected {len(want_bytes)}")
+    if f'filename="{fname}"' not in hdrs.get("content-disposition", ""):
+        raise SystemExit(f"GET {url}: unexpected Content-Disposition={hdrs.get('content-disposition')!r}")
+    if len(dl_bytes) != len(want_bytes):
+        raise SystemExit(f"GET {url}: downloaded {len(dl_bytes)} bytes, expected {len(want_bytes)}")
+    got_sha = hashlib.sha256(dl_bytes).hexdigest()
+    if got_sha != want_sha:
+        raise SystemExit(f"GET {url}: sha256={got_sha}, expected {want_sha}")
+    if dl_bytes != want_bytes:
+        raise SystemExit(f"GET {url}: downloaded bytes differ from {ext_dir / fname}")
+
+    st_admin, _, _ = fetch(f"{admin_base}{item['path']}", cookie_file=cookies)
+    if st_admin != 404:
+        raise SystemExit(f"admin port GET {item['path']} returned {st_admin}, expected 404")
+
+for bad_path in (
+    f"/browser-extension/{expected_items[1]['file']}.sha256",
+    "/browser-extension/missing.xpi",
+):
+    st_bad, _, _ = fetch(f"{downloads_base}{bad_path}")
+    if st_bad != 404:
+        raise SystemExit(f"downloads port GET {bad_path} returned {st_bad}, expected 404")
+EOF
+}
+
+verify_served_browser_extensions() { # admin_base, downloads_base, cookies, ext_dir, version [, curl_cmd]
+	vbe_admin=$1
+	vbe_downloads=$2
+	vbe_cookies=$3
+	vbe_ext_dir=$4
+	vbe_version=$5
+	vbe_curl=${6:-$root/scripts/core-curl.sh}
+	core_tls || return 1
+	verify_served_browser_extensions_py |
+		PICKET_CORE_TLS="$work/core-tls" python3 -I - "$vbe_curl" "$vbe_admin" "$vbe_downloads" "$vbe_cookies" "$vbe_ext_dir" "$vbe_version"
 }
 
 contents() {
@@ -868,7 +1163,8 @@ contents() {
 			[ -f \"\$d/manifest.json\" ] &&
 			[ -f \"\$d/manifest.json.minisig\" ]"
 	fi
-	check "extension archives match their .sha256" sh -c "cd '$out/extension' && sha256sum --check --strict --quiet ./*.sha256"
+	check "core .deb bundles unsigned Firefox .xpi and Brave .zip matching build outputs" \
+		verify_deb_browser_extensions "$deb" "$v" "$out/extension"
 
 	# The release binary must serve this UI, not the placeholder (which also answers 200).
 	data="$work/data"
@@ -1060,6 +1356,7 @@ core_lifecycle() {
 	require_disposable
 	check_manifest
 	deb=$(deb_file)
+	v=$(build_version)
 	work=$(mktemp -d)
 	evidence_units="picket-core.service picket-core-init.service"
 	evidence_paths="/var/lib/picket-core"
@@ -1078,14 +1375,10 @@ core_lifecycle() {
 	check "both units enabled for boot" sh -c "systemctl is-enabled --quiet picket-core.service && systemctl is-enabled --quiet picket-core-init.service"
 	check "sign in with the first password" sign_in https://127.0.0.1:8443 /var/lib/picket-core/initial-password
 	check "the installed core serves the assembled UI" same_body https://127.0.0.1:8443/ "$out/ui/dist/index.html"
-	# The extension builds core serves (the release pipeline will put them in the .deb; until then
-	# they are placed where the package will put them).
-	as_root install -d -m 0755 /usr/share/picket-core/browser-extension
-	as_root install -m 0644 "$out"/extension/*.zip "$out"/extension/*.xpi /usr/share/picket-core/browser-extension/
-	as_root systemctl restart picket-core.service
-	check "core back after placing the extension builds" wait_core 60
-	xpi=$(basename "$(ls "$out"/extension/*.xpi)")
-	check "GET /browser-extension/$xpi is the packaged build" same_body "https://127.0.0.1:8444/browser-extension/$xpi" "$out/extension/$xpi"
+	check "clean install placed browser extension builds under /usr/share/picket-core/browser-extension" \
+		verify_installed_browser_extension_files /usr/share/picket-core/browser-extension "$v" "$out/extension"
+	check "clean install lists and serves both browser extension builds" \
+		verify_served_browser_extensions https://127.0.0.1:8443 https://127.0.0.1:8444 "$work/cookies" "$out/extension" "$v"
 
 	identity=$(as_root /usr/bin/picket-core identity --data-dir /var/lib/picket-core)
 	check "core identity readable" test -n "$identity"
@@ -1103,6 +1396,9 @@ core_lifecycle() {
 
 	check "remove" apt_deb remove picket-core
 	check "remove: binary gone, data kept" sh -c "[ ! -e /usr/bin/picket-core ] && $SUDO test -f /var/lib/picket-core/.picket-core-instance"
+	check "remove: browser extension builds removed with package" sh -c "
+		[ ! -e '/usr/share/picket-core/browser-extension/picket-browser-extension-$v-brave.zip' ] &&
+		[ ! -e '/usr/share/picket-core/browser-extension/picket-browser-extension-$v-firefox.xpi' ]"
 	check "purge" apt_deb purge picket-core
 	check "purge: data directory kept (postrm)" as_root test -f /var/lib/picket-core/.picket-core-instance
 	check "install again over the kept data" apt_deb install "$deb"
@@ -1110,6 +1406,11 @@ core_lifecycle() {
 	check "reinstall over kept data: same identity and password" sh -c "
 		[ \"\$($SUDO /usr/bin/picket-core identity --data-dir /var/lib/picket-core)\" = '$identity' ] &&
 		[ \"\$($SUDO sha256sum /var/lib/picket-core/initial-password | cut -d' ' -f1)\" = '$pw_sum' ]"
+	check "reinstall over kept data: browser extension builds restored" \
+		verify_installed_browser_extension_files /usr/share/picket-core/browser-extension "$v" "$out/extension"
+	check "reinstall over kept data: sign in with initial password" sign_in https://127.0.0.1:8443 /var/lib/picket-core/initial-password
+	check "reinstall over kept data: lists and serves both browser extension builds" \
+		verify_served_browser_extensions https://127.0.0.1:8443 https://127.0.0.1:8444 "$work/cookies" "$out/extension" "$v"
 }
 
 # --- D: edge install -----------------------------------------------------------------------------
@@ -1859,7 +2160,7 @@ assemble_edge() {
 	esac
 	command -v minisign >/dev/null || die "assemble-edge needs minisign (apt-get install minisign)"
 	rm -rf "$out"
-	mkdir -p "$out/deb" "$out/edge" "$out/edge-dbgsym" "$out/unifi-guard" "$out/unifi-guard-dbgsym" "$out/ui"
+	mkdir -p "$out/deb" "$out/edge" "$out/edge-dbgsym" "$out/unifi-guard" "$out/unifi-guard-dbgsym" "$out/extension" "$out/ui"
 	export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}"
 	tdir=$CARGO_TARGET_DIR/release
 	epoch=$(git log -1 --format=%ct)
@@ -1870,6 +2171,7 @@ assemble_edge() {
 	export PICKET_RELEASE_PUB
 	unset PICKET_RELEASE_PUB_FILE
 	check "UI built (ui/dist)" sh -c 'cd ui && npm ci --ignore-scripts --no-audit --no-fund && npm run build'
+	check "browser extension packaged" package_browser_extension "$v"
 	# One cargo invocation per binary so feature unification never compiles core's features into
 	# the edge binaries or picket-edge's `envelope`/unicode features into picket-edge-helper. Core
 	# (with embedded UI) and its .deb are for the DNS and reboot checks.
@@ -1890,6 +2192,9 @@ assemble_edge() {
 	check "guard release $v (aarch64) signed with the run's key" sign_guard_release "$v" "$out/edge"
 	check "build and sign the other architecture" cross_releases "$v"
 	check "bundle both signed releases in core $v" bundle_releases "$v" "$(deb_file)" "$out/edge"
+	cp browser-extension/dist/*.zip browser-extension/dist/*.xpi browser-extension/dist/*.sha256 "$out/extension/"
+	check "core .deb ($arch) bundles unsigned Firefox .xpi and Brave .zip matching build outputs" \
+		verify_deb_browser_extensions "$(deb_file)" "$v" "$out/extension"
 	check "edge release $v ($arch) signature verifies" verify_edge_signature "$out/edge/picket-edge-$v-$arch.tar.gz" "$v" "$arch" "$PICKET_RELEASE_PUB"
 	rm -rf "$keydir"
 	cp -R ui/dist "$out/ui/dist"
@@ -1906,7 +2211,7 @@ assemble_edge() {
 		printf 'node\t%s\n' "$(node -v)"
 		printf 'built_at\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 	} > "$out/BUILD-INFO.tsv"
-	(cd "$out" && find deb edge edge-dbgsym test unifi-guard unifi-guard-dbgsym ui -type f | LC_ALL=C sort | xargs sha256sum) > "$out/MANIFEST.sha256"
+	(cd "$out" && find deb edge edge-dbgsym test unifi-guard unifi-guard-dbgsym extension ui -type f | LC_ALL=C sort | xargs sha256sum) > "$out/MANIFEST.sha256"
 	record "manifest of SHA-256s (MANIFEST.sha256)" pass
 	say "edge and core artifacts ($arch) of $(git rev-parse --short HEAD) in $out"
 }
@@ -2146,6 +2451,10 @@ prepare_reboot_rootfs() {
 	printf 'd /run/systemd/timesync\nf /run/systemd/timesync/synchronized\n' |
 		as_root tee "$rootfs/etc/tmpfiles.d/test-clock.conf" >/dev/null || return 1
 	as_root cp -R "$out/ui/dist" "$rootfs/root/picket-check/ui-dist" || return 1
+	as_root cp -R "$out/extension" "$rootfs/root/picket-check/extension" || return 1
+	verify_installed_browser_extension_files_py | as_root tee "$rootfs/root/picket-check/verify-installed-browser-extensions.py" >/dev/null || return 1
+	verify_served_browser_extensions_py | as_root tee "$rootfs/root/picket-check/verify-browser-extensions.py" >/dev/null || return 1
+	as_root chmod 0755 "$rootfs/root/picket-check/verify-installed-browser-extensions.py" "$rootfs/root/picket-check/verify-browser-extensions.py" || return 1
 	as_root install -m 0755 "$root/scripts/package-transitions.py" "$rootfs/root/picket-check/package-transitions.py" || return 1
 	as_root install -m 0755 "$root/scripts/core-curl.sh" "$rootfs/root/picket-check/core-curl.sh" || return 1
 	# package-transitions.py with the guest core's address, session, LAN CA root, certificate name and
@@ -2448,6 +2757,12 @@ core_reboot() {
 	identity=$(guest_run /usr/bin/picket-core identity --data-dir /var/lib/picket-core)
 	pw_sum=$(guest_run /bin/sh -c 'sha256sum /var/lib/picket-core/initial-password | cut -d" " -f1')
 	check "boot 1: sign in to core" guest_sign_in
+	check "boot 1: clean install placed browser extension builds under /usr/share/picket-core/browser-extension" \
+		guest_run python3 -I /root/picket-check/verify-installed-browser-extensions.py \
+			/usr/share/picket-core/browser-extension "$v" /root/picket-check/extension
+	check "boot 1: core lists and serves both browser extension builds" \
+		guest_run python3 -I /root/picket-check/verify-browser-extensions.py \
+			"$guest_curl" https://127.0.0.1:8443 https://127.0.0.1:8444 /run/picket-cookies /root/picket-check/extension "$v"
 	edge_port=$(guest_run /root/picket-check/e2 edge-port) || die "guest core edge port"
 	check "boot 1: install edge release" \
 		guest_run "/root/picket-check/edge-rel/picket-edge-$v-$arch/picket-edge-update" install
@@ -2514,6 +2829,9 @@ core_reboot() {
 		$guest_curl -sSf --max-time 20 'https://127.0.0.1:8443/$asset' | cmp -s - '/root/picket-check/ui-dist/$asset'
 		[ \"\$($guest_curl -sS -o /dev/null -w '%{http_code}' https://127.0.0.1:8443/assets/missing-0000.js)\" = 404 ]
 		$guest_curl -sSf -b /run/picket-cookies https://127.0.0.1:8443/api/ui/v1/openapi.json | grep -q '\"openapi\"'"
+	check "boot 2: core lists and serves both browser extension builds after reboot" \
+		guest_run python3 -I /root/picket-check/verify-browser-extensions.py \
+			"$guest_curl" https://127.0.0.1:8443 https://127.0.0.1:8444 /run/picket-cookies /root/picket-check/extension "$v"
 	check "boot 2: edge reports ready_version $v after reboot" guest_wait_edge_ready "$v" 60
 	check "boot 2: edge answers known allowed and blocked queries after reboot" guest_run /bin/sh -c "
 		set -eu
@@ -2525,6 +2843,112 @@ core_reboot() {
 		{ rc=0; grep -Fqx 'blocked.e2.picket.example.org' '$E2_UPSTREAM_LOG' || rc=\$?; [ \"\$rc\" -eq 1 ]; }"
 	check "boot 2: host journalctl --directory reads a known guest log entry and both boots" verify_reboot_journal_read
 	check "boot 2: clean poweroff" poweroff_reboot_guest
+}
+
+# --- C container: Core Docker image clean install and browser extensions -------------------------
+
+wait_container_core() { # container_name, url, seconds
+	wc_name=$1
+	wc_url=$2
+	wc_secs=$3
+	i=0
+	while [ "$i" -lt "$wc_secs" ]; do
+		running=$(docker inspect -f '{{.State.Running}}' "$wc_name" 2>/dev/null || echo false)
+		if [ "$running" != true ]; then
+			say "container $wc_name exited before becoming healthy"
+			docker logs "$wc_name" >&2 || true
+			return 1
+		fi
+		if core_curl -fs -o /dev/null --max-time 5 "$wc_url" 2>/dev/null; then
+			return 0
+		fi
+		i=$((i + 1))
+		sleep 1
+	done
+	core_curl -fsS -o /dev/null --max-time 5 "$wc_url"
+}
+
+verify_container_browser_extension_files() { # image, version
+	vcbe_image=$1
+	vcbe_version=$2
+	# shellcheck disable=SC2016 # expanded inside the container shell
+	docker run --rm --entrypoint /bin/sh "$vcbe_image" -c '
+		set -eu
+		v=$1
+		d=/usr/share/picket-core/browser-extension
+		[ -d "$d" ]
+		got=$(find "$d" -mindepth 1 -maxdepth 1 -printf "%f\n" | LC_ALL=C sort)
+		exp=$(printf "%s\n%s" "picket-browser-extension-$v-brave.zip" "picket-browser-extension-$v-firefox.xpi")
+		[ "$got" = "$exp" ]
+		for f in "picket-browser-extension-$v-brave.zip" "picket-browser-extension-$v-firefox.xpi"; do
+			[ -f "$d/$f" ] && [ ! -L "$d/$f" ]
+			[ "$(stat -c "%a %u:%g" "$d/$f")" = "644 0:0" ]
+		done
+	' sh "$vcbe_version"
+}
+
+# shellcheck disable=SC2329 # run by the EXIT trap
+collect_container_evidence() {
+	status=${1:-$?}
+	write_summary || true
+	[ "$status" -ne 0 ] || return 0
+	ev="$out/evidence/$stage"
+	mkdir -p "$ev" || return 0
+	if [ -n "${container_name:-}" ]; then
+		docker logs "$container_name" > "$ev/docker-logs.txt" 2>&1 || true
+		docker inspect "$container_name" > "$ev/docker-inspect.json" 2>&1 || true
+	fi
+	say "evidence in $ev"
+}
+
+# shellcheck disable=SC2329 # run by the EXIT trap
+cleanup_core_container() {
+	[ -z "${container_name:-}" ] || docker rm -f "$container_name" >/dev/null 2>&1 || true
+	[ -z "${container_image:-}" ] || docker image rm -f "$container_image" >/dev/null 2>&1 || true
+	[ -z "${work:-}" ] || as_root rm -rf "$work" 2>/dev/null || rm -rf "$work" 2>/dev/null || true
+}
+
+core_container() {
+	check_manifest
+	command -v docker >/dev/null || die "core-container needs docker"
+	deb=$(deb_file)
+	v=$(build_version)
+	work=$(mktemp -d)
+	chmod 0755 "$work"
+	container_image="picket-core-check-$arch:$$"
+	container_name="picket-core-check-$arch-$$"
+	trap 'rc=$?; collect_container_evidence "$rc" || true; cleanup_core_container' EXIT
+
+	mkdir -p "$work/context"
+	cp "$root/packaging/docker/Dockerfile" "$root/packaging/docker/picket-core-container" "$work/context/"
+	cp "$deb" "$work/context/picket-core.deb"
+	check "build Core Docker image from assembled .deb ($arch)" docker build --tag "$container_image" "$work/context"
+	check "Core Docker image contains only packaged browser extension builds (0644 root:root)" \
+		verify_container_browser_extension_files "$container_image" "$v"
+
+	data="$work/data"
+	core_data="$data"
+	as_root install -d -o 7443 -g 7443 -m 0750 "$data"
+	ports=$(free_core_ports) || die "select Core ports"
+	read -r web_port download_port edge_port <<EOF
+$ports
+EOF
+	check "init Core in container on empty data directory" \
+		docker run --rm --network host -v "$data:/var/lib/picket-core" "$container_image" \
+			init --data-dir /var/lib/picket-core \
+			--web-port "$web_port" --downloads-port "$download_port" --edge-port "$edge_port"
+	check "start hardened Core container" \
+		docker run -d --name "$container_name" --network host -v "$data:/var/lib/picket-core" \
+			--read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
+			"$container_image"
+	base="https://127.0.0.1:$web_port"
+	downloads="https://127.0.0.1:$download_port"
+	check "container Core answers on /healthz" wait_container_core "$container_name" "$base/healthz" 60
+	check "sign in to container Core" sign_in "$base" "$data/initial-password"
+	check "container Core serves the assembled UI" same_body "$base/" "$out/ui/dist/index.html"
+	check "container Core lists and serves both browser extension builds" \
+		verify_served_browser_extensions "$base" "$downloads" "$work/cookies" "$out/extension" "$v"
+	check "container Core stops cleanly" docker stop "$container_name"
 }
 
 # --- Pending stages -------------------------------------------------------------------------------
@@ -2549,6 +2973,7 @@ assemble-edge) assemble_edge ;;
 contents) contents ;;
 core-lifecycle) core_lifecycle ;;
 core-reboot) core_reboot ;;
+core-container) core_container ;;
 edge-install) edge_install ;;
 edge-update) edge_update ;;
 core-offline) core_offline ;;

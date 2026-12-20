@@ -1,10 +1,9 @@
-//! The browser extension downloads (browser-extension.md §1; build-and-test.md §3).
+//! The browser extension downloads served directly from Core.
 //!
-//! The core package carries the CI-built extension under `/usr/share/picket-core/browser-extension/`
-//! (build-and-test.md §3: "the edge release tarballs and extension builds are under
-//! `/usr/share/picket-core/`"; the release pipeline adds them to the `.deb` beside the edge
-//! release): `picket-browser-extension-<version>-brave.zip` and
-//! `picket-browser-extension-<version>-firefox.xpi`. Nothing leaves the network: core serves
+//! `apps/picket-core/Cargo.toml` packages the extension archives into the `picket-core` `.deb`
+//! under `/usr/share/picket-core/browser-extension/`: `picket-browser-extension-<version>-brave.zip`
+//! and the unsigned `picket-browser-extension-<version>-firefox.xpi`
+//! (`docs/decisions/0012-unsigned-firefox-extension.md`). Nothing leaves the network: core serves
 //! exactly those files.
 //!
 //! - **Builds** ([`Builds`]): the directory is read once, on first use, on a blocking thread
