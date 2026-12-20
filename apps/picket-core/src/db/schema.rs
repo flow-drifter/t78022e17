@@ -213,9 +213,10 @@ pub struct Schema {
 /// Version 80: `edge_grants.refused_by` tells core's policy refusal of a waiting grant from the
 /// gateway's own refusal, so a gateway report that it made the allow in flight reconciles only
 /// the former (#1433).
+/// Version 81: `ui_account.compact_rows` saves the account's Compact rows table density (#1339).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 80,
+    version: 81,
     sql: CORE_SQL,
 };
 
@@ -623,7 +624,8 @@ CREATE TABLE ui_account (
     password_argon2id TEXT NOT NULL,
     changed_at TEXT NOT NULL,
     initial_password INTEGER NOT NULL DEFAULT 0 CHECK (initial_password IN (0, 1)),
-    theme TEXT CHECK (theme IS NULL OR theme IN ('light', 'dark'))
+    theme TEXT CHECK (theme IS NULL OR theme IN ('light', 'dark')),
+    compact_rows INTEGER NOT NULL DEFAULT 0 CHECK (compact_rows IN (0, 1))
 ) STRICT;
 
 CREATE TABLE edges (

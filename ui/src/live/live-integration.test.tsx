@@ -286,6 +286,7 @@ describe("live Administration password policy, validation, refusals, and initial
           initial_password: initialPassword,
           password_changed_at: initialPassword ? null : "2026-11-24T03:00:00Z",
           theme: null,
+          compact_rows: false,
         }),
       },
       {

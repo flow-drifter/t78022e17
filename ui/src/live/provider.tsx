@@ -32,7 +32,7 @@ import {
   type SessionState,
   type SessionView,
 } from "@/api/session";
-import type { AccountView, IdentityInfo } from "@/api/types";
+import type { AccountPreferences, AccountView, IdentityInfo } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
 import { useApplyTheme, useBrowserDark, type Theme } from "../../console/shell";
 import { formatRetryAfter } from "./write-feedback";
@@ -73,6 +73,11 @@ export interface LiveSessionContextValue {
   themeSaving: boolean;
   themeError: string | null;
   clearThemeError: () => void;
+  /** The signed-in account's saved table density; `false` (normal) when unset or signed out. */
+  compactRows: boolean;
+  setCompactRows: (next: boolean) => Promise<void>;
+  compactRowsError: string | null;
+  clearCompactRowsError: () => void;
   coreUpdated: string | null;
   datasetReplaced: boolean;
   incompleteSignOut: string | null;
@@ -109,15 +114,6 @@ export function clearProtectedCache(qc: QueryClient) {
   qc.clear();
 }
 
-function resolveThemeChoice(
-  signedIn: boolean,
-  optimisticTheme: Theme | null | undefined,
-  serverTheme: Theme | null,
-): Theme | null {
-  if (!signedIn) return null;
-  return optimisticTheme !== undefined ? optimisticTheme : serverTheme;
-}
-
 function resolveEffectiveTheme(signedIn: boolean, themeChoice: Theme | null, browserDark: boolean): Theme {
   if (signedIn && themeChoice) return themeChoice;
   return browserDark ? "dark" : "light";
@@ -143,17 +139,57 @@ function accountMatchesIdentity(
   return data.user === activeIdentity.user && data.provider === activeIdentity.provider ? data : undefined;
 }
 
-function useAccountTheme(
+/**
+ * One saved account preference: the choice shown at once while its `PUT account/preferences`
+ * runs, falling back to the saved value when it fails. Choices and errors are kept per account,
+ * so a save that ends after an account switch never shows on the other account.
+ */
+function useSavedPreference<T>(
+  signedIn: boolean,
+  accountKey: string | null,
+  savedValue: T,
+  body: (next: T) => AccountPreferences,
+  what: string,
+) {
+  const { mutateAsync: save, isPending: saving } = useSaveAccountPreferences();
+  const [optimistic, setOptimistic] = useState<{ key: string; value: T } | null>(null);
+  const [errorEntry, setErrorEntry] = useState<{ key: string; message: string } | null>(null);
+  const value = accountKey !== null && optimistic?.key === accountKey ? optimistic.value : savedValue;
+  const error = accountKey !== null && errorEntry?.key === accountKey ? errorEntry.message : null;
+
+  const req = useRef(0);
+  const set = useCallback(
+    async (next: T) => {
+      if (!signedIn || accountKey === null) return;
+      const reqId = ++req.current;
+      setErrorEntry(null);
+      setOptimistic({ key: accountKey, value: next });
+      try {
+        await save(body(next));
+        if (req.current === reqId) setOptimistic(null);
+      } catch (e) {
+        if (req.current !== reqId) return;
+        setOptimistic(null);
+        setErrorEntry({ key: accountKey, message: `Could not save ${what} preference: ${errorMessage(e)}` });
+      }
+    },
+    [signedIn, accountKey, save, body, what],
+  );
+  const clearError = useCallback(() => setErrorEntry(null), []);
+  return useMemo(() => ({ value, set, saving, error, clearError }), [value, set, saving, error, clearError]);
+}
+
+const themeBody = (theme: Theme | null): AccountPreferences => ({ theme });
+const compactBody = (compact_rows: boolean): AccountPreferences => ({ compact_rows });
+
+function useAccountPreferences(
   signedIn: boolean,
   activeIdentity: Pick<SessionView, "provider" | "user"> | null,
   accountQuery: ReturnType<typeof useAccount>,
 ) {
   const qc = useQueryClient();
-  const savePreferences = useSaveAccountPreferences();
   const accountKey = signedIn && activeIdentity ? `${activeIdentity.provider}:${activeIdentity.user}` : null;
   const previousAccountKey = useRef<string | null>(accountKey);
-  const [optimisticEntry, setOptimisticEntry] = useState<{ key: string; theme: Theme | null } | null>(null);
-  const [themeErrorEntry, setThemeErrorEntry] = useState<{ key: string; message: string } | null>(null);
 
   useEffect(() => {
     const prev = previousAccountKey.current;
@@ -162,56 +198,32 @@ function useAccountTheme(
     syncAccountQueryOnSwitch(qc, prev, accountKey);
   }, [accountKey, qc]);
 
-  const optimisticTheme =
-    accountKey !== null && optimisticEntry?.key === accountKey ? optimisticEntry.theme : undefined;
-  const themeError =
-    accountKey !== null && themeErrorEntry?.key === accountKey ? themeErrorEntry.message : null;
-
   const account = accountMatchesIdentity(signedIn, activeIdentity, accountQuery.data);
-  const serverTheme: Theme | null = account?.theme ?? null;
-  const themeChoice = resolveThemeChoice(signedIn, optimisticTheme, serverTheme);
+  const themePref = useSavedPreference<Theme | null>(signedIn, accountKey, account?.theme ?? null, themeBody, "theme");
+  const compactPref = useSavedPreference(signedIn, accountKey, account?.compact_rows ?? false, compactBody, "Compact rows");
+
+  const themeChoice = signedIn ? themePref.value : null;
   const browserDark = useBrowserDark();
   const theme = resolveEffectiveTheme(signedIn, themeChoice, browserDark);
   useApplyTheme(theme);
+  // Signed out, or before the account loads, tables keep normal density.
+  const compactRows = signedIn && compactPref.value;
 
-  const themeReq = useRef(0);
-  const setTheme = useCallback(
-    async (next: Theme | null) => {
-      if (!signedIn || accountKey === null) return;
-      const reqId = ++themeReq.current;
-      setThemeErrorEntry(null);
-      setOptimisticEntry({ key: accountKey, theme: next });
-      try {
-        await savePreferences.mutateAsync({ theme: next });
-        if (themeReq.current === reqId) {
-          setOptimisticEntry(null);
-          setThemeErrorEntry(null);
-        }
-      } catch (e) {
-        if (themeReq.current !== reqId) return;
-        setOptimisticEntry(null);
-        setThemeErrorEntry({
-          key: accountKey,
-          message: `Could not save theme preference: ${errorMessage(e)}`,
-        });
-      }
-    },
-    [signedIn, accountKey, savePreferences],
-  );
-
-  const clearThemeError = useCallback(() => setThemeErrorEntry(null), []);
-  const themeSaving = savePreferences.isPending;
   return useMemo(
     () => ({
       account,
       theme,
       themeChoice,
-      setTheme,
-      themeSaving,
-      themeError,
-      clearThemeError,
+      setTheme: themePref.set,
+      themeSaving: themePref.saving,
+      themeError: themePref.error,
+      clearThemeError: themePref.clearError,
+      compactRows,
+      setCompactRows: compactPref.set,
+      compactRowsError: compactPref.error,
+      clearCompactRowsError: compactPref.clearError,
     }),
-    [account, theme, themeChoice, setTheme, themeSaving, themeError, clearThemeError],
+    [account, theme, themeChoice, themePref, compactRows, compactPref],
   );
 }
 
@@ -569,7 +581,7 @@ function LiveSessionInner({ children }: Readonly<{ children: ReactNode }>) {
     return () => clearTimeout(timer);
   }, [toast]);
 
-  const themeState = useAccountTheme(signedIn, activeIdentity, accountQuery);
+  const prefs = useAccountPreferences(signedIn, activeIdentity, accountQuery);
   const identity = signedIn ? identityQuery.data : undefined;
   const { coreUpdated, datasetReplaced } = useIdentityTracking(signedIn, identity);
   const signOutState = useSignOut(sessionState, notify);
@@ -581,17 +593,21 @@ function LiveSessionInner({ children }: Readonly<{ children: ReactNode }>) {
       signedIn,
       sessionView,
       sessionQuery,
-      account: themeState.account,
+      account: prefs.account,
       accountQuery,
       identity,
       identityQuery,
       connection,
-      theme: themeState.theme,
-      themeChoice: themeState.themeChoice,
-      setTheme: themeState.setTheme,
-      themeSaving: themeState.themeSaving,
-      themeError: themeState.themeError,
-      clearThemeError: themeState.clearThemeError,
+      theme: prefs.theme,
+      themeChoice: prefs.themeChoice,
+      setTheme: prefs.setTheme,
+      themeSaving: prefs.themeSaving,
+      themeError: prefs.themeError,
+      clearThemeError: prefs.clearThemeError,
+      compactRows: prefs.compactRows,
+      setCompactRows: prefs.setCompactRows,
+      compactRowsError: prefs.compactRowsError,
+      clearCompactRowsError: prefs.clearCompactRowsError,
       coreUpdated,
       datasetReplaced,
       incompleteSignOut,
@@ -606,7 +622,7 @@ function LiveSessionInner({ children }: Readonly<{ children: ReactNode }>) {
       signedIn,
       sessionView,
       sessionQuery,
-      themeState,
+      prefs,
       accountQuery,
       identity,
       identityQuery,

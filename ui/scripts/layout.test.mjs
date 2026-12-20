@@ -1030,17 +1030,20 @@ async function installLiveCoreStub(
         initial_password: false,
         password_changed_at: "2026-11-24T01:00:00Z",
         theme: state.savedTheme,
+        compact_rows: state.compactRows ?? false,
       });
     }
     if (apiPath === "/account/preferences" && req.method() === "PUT") {
       const body = req.postDataJSON();
-      state.savedTheme = body.theme ?? null;
+      if ("theme" in body) state.savedTheme = body.theme;
+      if ("compact_rows" in body) state.compactRows = body.compact_rows;
       return json(200, {
         user: state.user,
         provider: "local",
         initial_password: false,
         password_changed_at: "2026-11-24T01:00:00Z",
         theme: state.savedTheme,
+        compact_rows: state.compactRows ?? false,
       });
     }
     if (apiPath === "/identity") {

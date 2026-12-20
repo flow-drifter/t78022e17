@@ -136,6 +136,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
           initial_password: initialPassword,
           password_changed_at: "2026-11-24T01:00:00Z",
           theme: null,
+          compact_rows: false,
         }),
       },
       {
@@ -371,6 +372,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
                 initial_password: initialPassword,
                 password_changed_at: "2026-11-24T01:00:00Z",
                 theme: null,
+                compact_rows: false,
               },
       },
     ]);
@@ -436,6 +438,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
           initial_password: true,
           password_changed_at: "2026-11-24T01:00:00Z",
           theme: null,
+          compact_rows: false,
         },
       },
     ]);
@@ -519,6 +522,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
           initial_password: false,
           password_changed_at: "2026-11-24T01:00:00Z",
           theme: currentUser ? themes[currentUser] : null,
+          compact_rows: false,
         }),
       },
       {
@@ -533,6 +537,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
             initial_password: false,
             password_changed_at: "2026-11-24T01:00:00Z",
             theme: next,
+            compact_rows: false,
           };
         },
       },
@@ -590,6 +595,178 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
     expect(themes.operator).toBeNull();
   });
 
+  it("saves Compact rows per account, restores it on reload, keeps theme and sidebar, reverts a failed save, and never leaks across accounts", async () => {
+    installMatchMedia(false);
+    type User = "admin" | "operator";
+    let currentUser: User | null = "admin";
+    let nextUser: User = "admin";
+    const saved: Record<User, { theme: "light" | "dark" | null; compact_rows: boolean }> = {
+      admin: { theme: "dark", compact_rows: false },
+      operator: { theme: null, compact_rows: true },
+    };
+    let failSave = false;
+    let hold = false;
+    let release: (() => void) | null = null;
+    const releaseHeld = () => {
+      const r = release;
+      release = null;
+      r?.();
+    };
+    const view = (user: User) => ({
+      user,
+      provider: "local",
+      initial_password: false,
+      password_changed_at: "2026-11-24T01:00:00Z",
+      ...saved[user],
+    });
+    const sessionFor = (user: User) => ({
+      user,
+      provider: "local",
+      created_at: "2026-11-24T01:00:00Z",
+      expires_at: "2026-11-24T13:00:00Z",
+      idle_timeout_s: 3600,
+      id: `sess-${user}`,
+    });
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/session",
+        refuses: true,
+        body: () =>
+          currentUser
+            ? sessionFor(currentUser)
+            : reply(401, { error: { code: "unauthenticated", message: "sign in first" } }),
+      },
+      {
+        method: "POST",
+        path: "/session",
+        body: () => {
+          currentUser = nextUser;
+          return sessionFor(nextUser);
+        },
+      },
+      {
+        method: "DELETE",
+        path: "/session",
+        status: 204,
+        body: () => {
+          currentUser = null;
+          return undefined;
+        },
+      },
+      { method: "GET", path: "/account", body: () => view(currentUser ?? "admin") },
+      {
+        method: "PUT",
+        path: "/account/preferences",
+        refuses: true,
+        body: async (c: Call) => {
+          const user = currentUser ?? "admin";
+          if (failSave) return reply(503, { error: { code: "unavailable", message: "core is busy" } });
+          if (hold) {
+            hold = false;
+            await new Promise<void>((resolve) => (release = resolve));
+          }
+          Object.assign(saved[user], c.body);
+          return view(user);
+        },
+      },
+    ]);
+    const shell = () => document.querySelector(".console");
+    const openAccountMenu = () => {
+      if (!screen.queryByRole("menuitem", { name: "Log out" })) {
+        fireEvent.click(screen.getByRole("button", { name: "Account menu" }));
+      }
+    };
+    const compactItem = async () => {
+      openAccountMenu();
+      return screen.findByRole("menuitemcheckbox", { name: "Compact rows" });
+    };
+    const expectCompact = async (on: boolean) => {
+      await waitFor(() => expect(shell()?.classList.contains("compact")).toBe(on));
+      expect((await compactItem()).getAttribute("aria-checked")).toBe(String(on));
+    };
+    const signOut = async () => {
+      openAccountMenu();
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Log out" }));
+      await screen.findByRole("heading", { name: "Sign in to Picket" });
+    };
+    const signIn = async (user: User) => {
+      nextUser = user;
+      fireEvent.change(screen.getByLabelText("Password"), { target: { value: `${user}-pass` } });
+      fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+      await screen.findByRole("heading", { name: "Overview" });
+    };
+    const preferencePuts = () => api.calls.filter((c) => c.method === "PUT" && c.path === "/account/preferences");
+
+    // Unset (false) keeps normal density; the admin's saved theme applies.
+    const first = renderLive("/");
+    await screen.findByRole("heading", { name: "Overview" });
+    await waitFor(() => expect(document.documentElement.dataset.theme).toBe("dark"));
+    await expectCompact(false);
+
+    // Open and collapse the Manage sidebar, then turn Compact rows on: only compact_rows is sent.
+    fireEvent.click(screen.getByRole("button", { name: "Manage" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Collapse Manage" }));
+    expect(document.getElementById("management")?.classList.contains("icons")).toBe(true);
+    fireEvent.click(await compactItem());
+    await expectCompact(true);
+    await waitFor(() => expect(saved.admin.compact_rows).toBe(true));
+    expect(preferencePuts().map((c) => c.body)).toEqual([{ compact_rows: true }]);
+    expect(saved.admin.theme).toBe("dark");
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(document.getElementById("management")?.classList.contains("icons")).toBe(true);
+
+    // A reload restores it from Core.
+    first.unmount();
+    renderLive("/");
+    await screen.findByRole("heading", { name: "Overview" });
+    await expectCompact(true);
+
+    // A failed save reports it, and the switch and the table go back to the saved choice.
+    failSave = true;
+    fireEvent.click(await compactItem());
+    expect(await screen.findByText("Compact rows preference not saved")).toBeInTheDocument();
+    expect(screen.getByText(/Could not save Compact rows preference: core is busy/)).toBeInTheDocument();
+    await expectCompact(true);
+    expect(saved.admin.compact_rows).toBe(true);
+    failSave = false;
+    fireEvent.click(within(screen.getByText("Compact rows preference not saved").closest(".live-banners")!).getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByText("Compact rows preference not saved")).not.toBeInTheDocument();
+
+    // Turning it off is saved too, still without touching the theme.
+    fireEvent.click(await compactItem());
+    await expectCompact(false);
+    await waitFor(() => expect(saved.admin.compact_rows).toBe(false));
+    expect(saved.admin.theme).toBe("dark");
+
+    // A save still running when the admin signs out never reaches the operator's account: it ends
+    // while signed out, and the operator's own saved choice (on) still loads.
+    hold = true;
+    fireEvent.click(await compactItem());
+    await expectCompact(true);
+    await waitFor(() => expect(release).not.toBeNull());
+    await signOut();
+    await act(async () => releaseHeld());
+    await signIn("operator");
+    await expectCompact(true);
+    expect(saved.admin.compact_rows).toBe(true);
+
+    // Nor does an operator save still running at the next switch (turning it off) show for the
+    // admin, whose saved choice is on; the operator's save still lands on the operator's account.
+    hold = true;
+    fireEvent.click(await compactItem());
+    await expectCompact(false);
+    await waitFor(() => expect(release).not.toBeNull());
+    await signOut();
+    await signIn("admin");
+    await expectCompact(true);
+    await act(async () => releaseHeld());
+    await expectCompact(true);
+    expect(saved.operator.compact_rows).toBe(false);
+    expect(saved.operator.theme).toBeNull();
+    expect(document.documentElement.dataset.theme).toBe("dark");
+  });
+
   it("gates the workspace until GET /identity succeeds, records X-Picket-Dataset, and fetches GET /account only once", async () => {
     resetPageDataset();
     let failIdentity = true;
@@ -619,6 +796,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
           initial_password: false,
           password_changed_at: "2026-11-24T01:00:00Z",
           theme: "dark",
+          compact_rows: false,
         },
       },
     ]);
@@ -688,6 +866,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
           initial_password: initialPassword,
           password_changed_at: "2026-11-24T01:00:00Z",
           theme: null,
+          compact_rows: false,
         }),
       },
       {
@@ -1267,6 +1446,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
           initial_password: initialPassword,
           password_changed_at: "2026-11-24T01:00:00Z",
           theme: null,
+          compact_rows: false,
         }),
       },
       {
@@ -1482,6 +1662,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
                 initial_password: initialPassword,
                 password_changed_at: "2026-11-24T02:00:00Z",
                 theme: null,
+                compact_rows: false,
               },
       },
       {
@@ -1561,6 +1742,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
           initial_password: true,
           password_changed_at: null,
           theme: null,
+          compact_rows: false,
         },
       },
       {
@@ -1875,6 +2057,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
           initial_password: false,
           password_changed_at: "2026-11-24T01:00:00Z",
           theme: null,
+          compact_rows: false,
         }),
       },
       {

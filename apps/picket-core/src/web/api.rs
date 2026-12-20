@@ -1353,6 +1353,8 @@ pub struct AccountView {
     pub provider: String,
     /// Saved UI theme override (`light` or `dark`), or `null` to follow the browser.
     pub theme: Option<super::auth::UiTheme>,
+    /// Whether tables show Compact rows; `false`, the default, is normal density.
+    pub compact_rows: bool,
     /// True while the account still uses the generated initial password from `picket-core init`.
     pub initial_password: bool,
     /// When the local password was last set (RFC 3339), if stored by core.
@@ -1393,13 +1395,25 @@ impl<'de> Deserialize<'de> for ThemeChoice {
     }
 }
 
-/// Request body for `PUT account/preferences`.
+/// Request body for `PUT account/preferences`: the preferences to change, at least one. A field
+/// left out keeps its saved value, so saving one preference never overwrites another.
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-#[schemars(transform = super::openapi::sent_always)]
 pub struct AccountPreferences {
     /// Theme override (`light` or `dark`), or `null` to follow the browser.
-    pub theme: ThemeChoice,
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "ThemeChoice")]
+    pub theme: Option<ThemeChoice>,
+    /// Whether tables show Compact rows.
+    #[serde(default, deserialize_with = "present")]
+    #[schemars(with = "bool")]
+    pub compact_rows: Option<bool>,
+}
+
+/// A field present in the body: only a missing field leaves its preference alone. A `theme` of
+/// `null` clears the theme; `compact_rows` refuses `null`.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
 }
 
 fn account_view(who: &session::Authenticated, rec: super::auth::AccountRecord) -> AccountView {
@@ -1407,6 +1421,7 @@ fn account_view(who: &session::Authenticated, rec: super::auth::AccountRecord) -
         user: who.identity.subject.clone(),
         provider: who.identity.provider.as_str().to_string(),
         theme: rec.theme,
+        compact_rows: rec.compact_rows,
         initial_password: rec.initial_password,
         password_changed_at: (!rec.changed_at.is_empty()).then_some(rec.changed_at),
     }
@@ -1439,7 +1454,16 @@ async fn put_account_preferences(
             "sign in first",
         ));
     };
-    let rec = s.auth.set_theme(&who.identity, body.theme.0).await?;
+    if body.theme.is_none() && body.compact_rows.is_none() {
+        return Err(ApiError::unprocessable(
+            "name at least one preference: theme or compact_rows",
+        ));
+    }
+    let change = super::auth::PreferenceChange {
+        theme: body.theme.map(|t| t.0),
+        compact_rows: body.compact_rows,
+    };
+    let rec = s.auth.set_preferences(&who.identity, change).await?;
     Ok(Json(account_view(&who, rec)))
 }
 

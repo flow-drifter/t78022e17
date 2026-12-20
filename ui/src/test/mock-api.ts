@@ -470,7 +470,7 @@ export function mockApi(routes: Route[] = []) {
       return respond(200, { user: "admin", provider: "local", created_at: "2026-11-24T01:00:00.000000Z", expires_at: "2026-11-24T13:00:00.000000Z", idle_timeout_s: 3600, id: "c2Vzc2lvbi1BLWlkLTAwMQ" });
     }
     if (req.method === "GET" && path === "/account") {
-      return respond(200, { user: "admin", provider: "local", initial_password: false, password_changed_at: "2026-11-24T01:00:00.000000Z", theme: null });
+      return respond(200, { user: "admin", provider: "local", initial_password: false, password_changed_at: "2026-11-24T01:00:00.000000Z", theme: null, compact_rows: false });
     }
     return respond(404, NO_ENDPOINT);
   });
