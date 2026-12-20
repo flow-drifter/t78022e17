@@ -23,7 +23,8 @@
 //!   transaction).
 //! - **Review:** each new feed is marked (`feed_state.added_pending`) in the same transaction,
 //!   and [`announce`] raises its `feed_added` (and the provider's "skipped past the cap" alert)
-//!   and clears the mark in one transaction, so a crash between the two loses no alert.
+//!   and clears the mark in one transaction, so a crash between the two loses no alert. A
+//!   `feed_added` dropped at an alert cap keeps its mark: the next [`announce`] raises it again.
 //!   [`resolve_reviewed`] resolves `feed_added` once the feed joins a bundle, is disabled or is
 //!   deleted.
 
@@ -708,7 +709,7 @@ pub fn retry_capacity_in(
 }
 
 /// Raises `feed_added` for each feed marked new and the provider alerts for files skipped past
-/// the cap, clearing the marks in the same transaction.
+/// the cap, clearing the mark of each feed whose alert was raised in the same transaction.
 pub async fn announce(state: &SharedState) {
     let alerts = state.alerts.clone();
     let r = state
@@ -739,7 +740,12 @@ pub async fn announce(state: &SharedState) {
                     Some(p) => spec.feed_provider(p.clone()),
                     None => spec,
                 };
-                alerts.raise_in(&tx, &spec, &mut ch)?;
+                // Dropped at an alert cap: the mark stays, so a later pass announces the feed
+                // once there is room. Every new `feed_added` of this pass meets the same caps, so
+                // the rest wait too, each counted as dropped once per pass, not once per feed.
+                if alerts.raise_in(&tx, &spec, &mut ch)?.is_none() {
+                    break;
+                }
                 tx.execute("UPDATE feed_state SET added_pending = 0 WHERE feed_id = ?1", [feed])?;
             }
             // Files skipped past the cap: one alert per provider, resolved once none are.

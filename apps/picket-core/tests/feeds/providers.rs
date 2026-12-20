@@ -2816,6 +2816,205 @@ async fn keeping_a_discovered_feed_before_announce_leaves_no_open_alert() {
     );
 }
 
+/// Adds resolved alerts of `kind` until that kind (`kind_cap`) or the whole table (`total_cap`)
+/// is at the alert engine's cap, so the next new alert counted against it is dropped.
+async fn fill_alerts(c: &Core, kind: &'static str, kind_cap: bool) {
+    let now = c.state.alerts.now_ts();
+    c.state
+        .db
+        .write(move |db| {
+            let have: i64 = if kind_cap {
+                db.query_row("SELECT count(*) FROM alerts WHERE kind = ?1", [kind], |r| {
+                    r.get(0)
+                })?
+            } else {
+                db.query_row("SELECT count(*) FROM alerts", [], |r| r.get(0))?
+            };
+            let cap = if kind_cap {
+                picket_core::alerts::MAX_PER_KIND
+            } else {
+                picket_core::alerts::MAX_TOTAL
+            };
+            db.execute(
+                "WITH RECURSIVE i(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM i WHERE n < ?2)
+                 INSERT INTO alerts(type, severity, kind, dedupe_key, title, details_json, first_seen,
+                     last_seen, count, state, resolved_at)
+                 SELECT 'operational', 'info', ?1, 'filler:' || n, 'filler', '{}', ?3, ?3, 1, 'resolved', ?3
+                 FROM i",
+                rusqlite::params![kind, cap - have, now],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+}
+
+async fn drop_filler_alerts(c: &Core) {
+    c.state
+        .db
+        .write(|db| {
+            db.execute("DELETE FROM alerts WHERE dedupe_key LIKE 'filler:%'", [])?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+}
+
+/// Waits until the feeds have reloaded the configuration as it is now (the reload announces new
+/// feeds), and the provider is free.
+async fn reloaded(c: &Core) {
+    let generation = *c.state.config.subscribe().borrow();
+    wait_until("the feeds' reload", || async {
+        c.state.feeds.config_seen().get() >= generation
+    })
+    .await;
+    settle(c, "hz").await;
+}
+
+async fn pending(c: &Core, feed: &str) -> bool {
+    q_i64(c, "SELECT added_pending FROM feed_state WHERE feed_id = ?1", feed).await == 1
+}
+
+async fn listed_for_review(c: &Core) -> Vec<String> {
+    let mut v: Vec<String> = get_json(c, "/feed-providers-review")
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["feed"].as_str().map(String::from))
+        .collect();
+    v.sort();
+    v
+}
+
+async fn alert_count(c: &Core, key: &str) -> i64 {
+    c.state.alerts.get_by_key(key).await.unwrap().unwrap().count
+}
+
+/// #1451: a new feed whose `feed_added` is dropped at the per-kind alert cap keeps waiting and
+/// is announced, once, by the first pass with room; a pass at the cap counts one drop, not one
+/// per waiting feed. A feed announced before stays as it was; one reviewed or deleted while
+/// waiting is never announced.
+#[tokio::test(flavor = "multi_thread")]
+async fn new_feed_dropped_at_the_kind_cap_is_announced_once_there_is_room() {
+    let (srv, repo) = github::fake().await;
+    let now = Timestamp::now();
+    {
+        let mut r = repo.lock().unwrap();
+        r.set(1, &[("a.txt", "||a.example^\n")]);
+        r.commits = vec![commit(&picket_api::time::format_secs(&now), false)];
+    }
+    let c = core_with(Some(&srv), None).await;
+    let (st, v) = post(
+        &c,
+        "/feed-providers",
+        json!({"id": "hz", "name": "HZ", "module": "github", "config": {"owner": "o", "repo": "r"},
+               "files": [{"match": "*.txt", "feed": {"format": "adblock"}}]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    wait_until("the first feed's feed_added", || async {
+        alert_state(&c, "feed_added:hz-a").await.as_deref() == Some("open")
+    })
+    .await;
+    reloaded(&c).await;
+
+    fill_alerts(&c, "feed_added", true).await;
+    {
+        let mut r = repo.lock().unwrap();
+        r.set(
+            2,
+            &[
+                ("a.txt", "||a.example^\n"),
+                ("b.txt", "||b.example^\n"),
+                ("c.txt", "||c.example^\n"),
+                ("d.txt", "||d.example^\n"),
+            ],
+        );
+    }
+    check_provider(&c, "hz").await;
+    wait_until("the new feeds", || async { feed_ids(&c).len() == 4 }).await;
+    reloaded(&c).await;
+    for f in ["hz-b", "hz-c", "hz-d"] {
+        assert!(pending(&c, f).await, "{f} waits for room");
+        assert_eq!(alert_state(&c, &format!("feed_added:{f}")).await, None);
+    }
+    assert_eq!(listed_for_review(&c).await, ["hz-a"]);
+
+    // A pass still at the cap: three feeds wait, one drop is counted.
+    let dropped = c.state.alerts.dropped();
+    picket_core::feeds::select::announce(&c.state).await;
+    assert_eq!(c.state.alerts.dropped(), dropped + 1);
+    assert!(pending(&c, "hz-b").await);
+
+    // Reviewed and deleted while waiting.
+    let (st, v) = post(
+        &c,
+        "/feed-providers/hz/discoveries/review",
+        json!({"feeds": ["hz-c"], "action": "keep"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let (st, v) = post(
+        &c,
+        "/feed-providers/hz/discoveries/review",
+        json!({"feeds": ["hz-d"], "action": "delete"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(v["results"][0]["ok"], true, "{v}");
+    reloaded(&c).await;
+    assert!(pending(&c, "hz-b").await);
+
+    drop_filler_alerts(&c).await;
+    let dropped = c.state.alerts.dropped();
+    picket_core::feeds::select::announce(&c.state).await;
+    assert_eq!(alert_state(&c, "feed_added:hz-b").await.as_deref(), Some("open"));
+    assert!(!pending(&c, "hz-b").await);
+    assert_eq!(alert_state(&c, "feed_added:hz-c").await, None);
+    assert_eq!(alert_state(&c, "feed_added:hz-d").await, None);
+    assert_eq!(listed_for_review(&c).await, ["hz-a", "hz-b"]);
+    // Announced once: later passes raise nothing again.
+    picket_core::feeds::select::announce(&c.state).await;
+    assert_eq!(alert_count(&c, "feed_added:hz-a").await, 1);
+    assert_eq!(alert_count(&c, "feed_added:hz-b").await, 1);
+    assert_eq!(c.state.alerts.dropped(), dropped);
+}
+
+/// #1451: the same at the cap on all alerts.
+#[tokio::test(flavor = "multi_thread")]
+async fn new_feed_dropped_at_the_total_cap_is_announced_once_there_is_room() {
+    let (srv, repo) = github::fake().await;
+    let now = Timestamp::now();
+    {
+        let mut r = repo.lock().unwrap();
+        r.set(1, &[("a.txt", "||a.example^\n")]);
+        r.commits = vec![commit(&picket_api::time::format_secs(&now), false)];
+    }
+    let c = core_with(Some(&srv), None).await;
+    fill_alerts(&c, "filler", false).await;
+    let (st, v) = post(
+        &c,
+        "/feed-providers",
+        json!({"id": "hz", "name": "HZ", "module": "github", "config": {"owner": "o", "repo": "r"},
+               "files": [{"match": "*.txt", "feed": {"format": "adblock"}}]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    wait_until("the new feed", || async { feed_ids(&c).len() == 1 }).await;
+    reloaded(&c).await;
+    assert!(pending(&c, "hz-a").await);
+    assert_eq!(alert_state(&c, "feed_added:hz-a").await, None);
+    assert_eq!(listed_for_review(&c).await, Vec::<String>::new());
+
+    drop_filler_alerts(&c).await;
+    picket_core::feeds::select::announce(&c.state).await;
+    assert!(!pending(&c, "hz-a").await);
+    assert_eq!(listed_for_review(&c).await, ["hz-a"]);
+    picket_core::feeds::select::announce(&c.state).await;
+    assert_eq!(alert_count(&c, "feed_added:hz-a").await, 1);
+}
+
 /// A-14: a provider's activity counts its checks once per provider check and its feeds' updates
 /// in buckets over the range, and shades the spans it was not created or off.
 #[tokio::test(flavor = "multi_thread")]
