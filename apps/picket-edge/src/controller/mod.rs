@@ -9,8 +9,9 @@
 //!   by default), on core's `controller_refresh` request, on a webhook hint ([`webhook`]), and
 //!   shortly after the neighbour table shows a MAC the last read didn't know, or an IPv4 address
 //!   for a known MAC that the last read didn't give it (a move, or an address reused); an IPv6
-//!   address the read didn't give a known MAC, or a DNS refusal a newer read may lift, asks at
-//!   most once a minute ([`hints::V6_EVERY`], [`hints::REFUSAL_EVERY`]). Hints are coalesced:
+//!   address the read didn't give a known MAC asks at most once a minute ([`hints::V6_EVERY`]);
+//!   a DNS refusal a newer read may lift first after a minute, then backing off to `refresh_s`
+//!   while the same sources stay refused ([`hints::Refusals`]). Hints are coalesced:
 //!   a read starts no sooner than [`Timing::coalesce`] after the hint and [`Timing::min_gap`]
 //!   after the last read. A failed read is retried after about ten seconds,
 //!   backing off to `refresh_s`; a MAC still unresolved after a read is retried once.
@@ -54,7 +55,7 @@ pub mod write;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::Write as _;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
@@ -103,8 +104,9 @@ pub struct Controller {
     /// `applied.controller_writes`.
     requests_known: AtomicBool,
     hinted: AtomicBool,
-    /// The DNS path refused a source that a newer read may place ([`Self::note_unresolved`]).
-    unresolved: AtomicBool,
+    /// The DNS path refused a source that a newer read may place: the last one's key, `0` for
+    /// none ([`Self::note_unresolved`]).
+    unresolved: AtomicU64,
     wake: Notify,
 }
 
@@ -152,10 +154,12 @@ impl Controller {
     }
 
     /// The DNS path refused a source that a newer read may place: an unknown network, or a
-    /// device whose adoption is pending or unreported. Sets a flag the worker paces
-    /// ([`hints::REFUSAL_EVERY`]); no lock, no allocation, and one atomic read while it is set.
-    pub fn note_unresolved(&self) {
-        if !self.unresolved.load(Relaxed) && !self.unresolved.swap(true, Relaxed) {
+    /// device whose adoption is pending or unreported. `key` names the source and reason; the
+    /// worker paces the reads these ask for ([`hints::Refusals`]) and collects one key at a time,
+    /// the last noted. No lock, no allocation, and one atomic read while the same key waits.
+    pub fn note_unresolved(&self, key: u64) {
+        let key = key.max(1);
+        if self.unresolved.load(Relaxed) != key && self.unresolved.swap(key, Relaxed) == 0 {
             self.wake.notify_one();
         }
     }
@@ -641,6 +645,7 @@ impl Worker {
         self.last = None;
         self.last_at = None;
         self.topology.clear();
+        self.refusals = hints::Refusals::default();
         let c = ControllerClient::new(&cfg, key)?;
         self.client = Some(Arc::new(c));
         self.built = Some((cfg, hash));
@@ -692,7 +697,7 @@ impl Worker {
         }
         if !connected {
             self.set_condition(None);
-            self.edge.controller.unresolved.store(false, Relaxed);
+            self.edge.controller.unresolved.store(0, Relaxed);
             // Core keeps every rule Picket created and shows what is left to clean up; this
             // edge only reports, with every heartbeat, the creates core may not have heard of.
             self.nat_untracked.clear();
@@ -722,7 +727,18 @@ impl Worker {
             self.nat_seen = None;
             return;
         }
-        if self.edge.controller.unresolved.swap(false, Relaxed) && self.refusals.refusal(Instant::now()) {
+        let held = self.edge.assignment.held();
+        self.refusals
+            .assignment(held.as_ref().map(|h| h.lease.id.as_str()));
+        let refused = self.edge.controller.unresolved.swap(0, Relaxed);
+        if refused != 0
+            && let Some((cfg, _)) = &self.built
+            && self.refusals.refusal(
+                Instant::now(),
+                refused,
+                Duration::from_secs(u64::from(cfg.refresh_s)).max(self.t.min_refresh),
+            )
+        {
             self.soon();
         }
         // A core (re)connect: read again so core has a current inventory.
@@ -1884,6 +1900,7 @@ impl Worker {
         let read_start = Instant::now();
         self.last_read = Some(read_start);
         self.v6.on_read(read_start);
+        self.refusals.on_read(read_start);
         let read_id = picket_api::ids::new_id64();
         let started_boot = crate::assignment::Now::read().boot;
         let clock_synced = self.edge.clock.synced();

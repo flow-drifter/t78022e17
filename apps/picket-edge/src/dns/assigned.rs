@@ -635,10 +635,10 @@ fn resolve_arrived_with_slot(
                     if !s.local {
                         edge.dns.interfaces.ask_refresh();
                     }
-                    edge.controller.note_unresolved();
+                    edge.controller.note_unresolved(refused_key(r, &out.key));
                 }
                 Refusal::PendingAdoption | Refusal::AdoptionUnknown => {
-                    edge.controller.note_unresolved();
+                    edge.controller.note_unresolved(refused_key(r, &out.key));
                 }
                 _ => {}
             }
@@ -646,6 +646,16 @@ fn resolve_arrived_with_slot(
     }
     out.held = Some(held);
     out
+}
+
+/// What the controller worker tells refused sources apart by: the source and the reason, hashed
+/// (nothing allocated).
+fn refused_key(r: Refusal, key: &DeviceKey) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::hash::DefaultHasher::new();
+    r.hash(&mut h);
+    key.hash(&mut h);
+    h.finish()
 }
 
 /// Raises `unifi_assignment_conflict` for `m` once (the key is built on the stack: a device
