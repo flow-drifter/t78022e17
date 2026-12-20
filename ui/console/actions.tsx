@@ -1164,7 +1164,7 @@ function BundleMembersSection({
                 Source feed
                 <Choice
                   label="Source feed"
-                  value={current.feed ?? ""}
+                  value={current.feed}
                   options={selected.map((id) => {
                     const f = required(data.feeds.find((f) => f.id === id), "source feed");
                     return {
@@ -1658,7 +1658,7 @@ function Membership({
   const [name, set] = ctx.nameDraft;
   const savedDns = profile?.dns_name ?? id;
   const [typedDns, setTypedDns] = useState<string>();
-  const initial = profile?.block ?? bundle?.feeds?.flatMap((f) => f.feed ?? []) ?? [];
+  const initial = profile?.block ?? bundle?.feeds?.map((f) => f.feed) ?? [];
   const [selected, setSelected] = useState(initial);
   const members = selected.map((feed) => options[feed] ?? bundle?.feeds?.find((m) => m.feed === feed) ?? { feed });
   const current = members.find((m) => m.feed === source) ?? members[0];

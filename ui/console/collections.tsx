@@ -515,7 +515,7 @@ function bundlesTable(data: Data): Table {
       return {
         id: b.id,
         search: [b.name, b.id, b.purpose, ...(b.feeds ?? []).map((f) => f.feed)].join(" "),
-        values: { feed: (b.feeds ?? []).map((f) => f.feed ?? "") },
+        values: { feed: (b.feeds ?? []).map((f) => f.feed) },
         tags: [edge || b.purpose === "ids" ? purpose(b.purpose) : "Other"],
         cells: [
           b.trial_profile ? cell(b.name, <span className="trial-name">

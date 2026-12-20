@@ -503,8 +503,10 @@ pub struct UpstreamDef {
     /// certificates, beside Mozilla's roots unless the store turns those off); null = the public
     /// roots (Mozilla's list).
     pub trust_store: Option<String>,
-    /// Who runs the service (`cloudflare`, `quad9`, …); required for DoT and DoH. Keeps the
-    /// cross-check resolver independent; edges log it with the answers it gives.
+    /// Who runs the service (`cloudflare`, `quad9`, `lan`, …); required for every upstream,
+    /// whatever its protocol (`udp` and `tcp` too). One built from a preset inherits its preset's
+    /// unless it sets its own, so only a custom upstream must name it. Keeps the cross-check
+    /// resolver independent; edges log it with the answers it gives.
     pub operator: Option<String>,
     /// Addresses it answers with when it blocks a name (its block page), at most 16: the
     /// cross-check treats an answer holding one like a sinkhole answer. Its preset
@@ -1181,15 +1183,17 @@ impl Tier {
     }
 }
 
+/// One feed a bundle takes. `feed` is required and an unknown field is refused, so a misspelt
+/// `rule_types` or `tier` can't silently select every rule type or the default tier.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(default)]
+#[serde(deny_unknown_fields)]
 pub struct BundleFeed {
     pub feed: String,
     /// The feed's rule types the bundle takes; null = every type the feed stores.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule_types: Option<Vec<RuleType>>,
     /// Block bundles only: `hot` (default), `cold` or `auto`.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(extend("x-picket" = {"applies_when": {"purpose": ["block"]}}))]
     pub tier: Option<Tier>,
 }
