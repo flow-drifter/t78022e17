@@ -700,7 +700,7 @@ function buildQueryContextFacts(
     rows.push({
       label: "Device context at query time",
       value: (
-        <span className="device-label">
+        <span className="context-device">
           <DeviceArt device={{ name: detail.device_context.name ?? "" }} thumbnail={detail.device_context.icon} size={20} />
           {formatQueryDeviceContext(detail.device_context)}
         </span>

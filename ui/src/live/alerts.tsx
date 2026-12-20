@@ -1926,7 +1926,7 @@ function buildSecurityAlertFacts(
     rows.push({
       label: "Device context at first alert",
       value: (
-        <span className="device-label">
+        <span className="context-device">
           <DeviceArt device={{ name: detail.device_context.name ?? "" }} thumbnail={detail.device_context.icon} size={20} />
           {formatDeviceContextLine(detail.device_context)}
         </span>
