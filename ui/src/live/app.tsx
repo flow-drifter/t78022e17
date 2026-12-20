@@ -1725,9 +1725,7 @@ function LiveAuthenticatedShell({
   );
 
   const openCountsQuery = useAlertCounts("open", { enabled: signedIn });
-  let activeAlerts: number | null | undefined;
-  if (openCountsQuery.data) activeAlerts = openCountsQuery.data.total;
-  else if (openCountsQuery.isError) activeAlerts = null;
+  const activeAlerts = openCountsQuery.isLoadingError ? null : openCountsQuery.data?.total;
   const pendingEdgesQuery = usePendingEdges(30_000, signedIn);
   const pendingKeys = pendingEdgesQuery.data?.length ?? 0;
   const attentionQuery = useAttention({ enabled: signedIn, refetchInterval: 30_000 });
