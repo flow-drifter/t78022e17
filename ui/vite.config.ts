@@ -24,7 +24,7 @@ const liveIsolation: Plugin = {
   buildEnd() {
     const root = normalizePath(import.meta.dirname);
     for (const id of this.getModuleIds()) {
-      const file = normalizePath(id);
+      const file = normalizePath(id).split("?", 1)[0] ?? "";
       if (
         file.startsWith(root + "/src/test/") ||
         file.startsWith(root + "/dev/") ||

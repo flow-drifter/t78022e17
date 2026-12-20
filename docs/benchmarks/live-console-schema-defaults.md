@@ -25,8 +25,8 @@ The script is 715,477 bytes (24.6%) smaller, 136,217 bytes (17.8%) gzipped and 9
 
 ## Offline console
 
-`npm run build:console` already replaced the document with the `ProfileDef` and `Settings`
-schemas for its simulated screens; those stay, and the profile model now also brings the defaults
-module. `Picket.html` grows from 1,539,911 to 1,544,795 bytes (gzip 496,765 to 497,963, Brotli
-409,590 to 410,239). The live build also succeeds with no network (`unshare -rn`): the defaults
+`npm run build:console` replaced the document with the `ProfileDef` and `Settings` schemas for
+its simulated screens. Profiles now read the defaults module, so it keeps only `Settings`.
+`Picket.html` goes from 1,539,911 to 1,538,209 bytes (gzip 496,765 to 495,984, Brotli 409,590 to
+408,926). The live build also succeeds with no network (`unshare -rn`): the defaults
 come from the committed document.

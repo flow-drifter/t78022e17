@@ -19,9 +19,11 @@ test("the live graph accepts shared components and rejects test and development 
   }
   // The whole OpenAPI document is for generation and tests; the console reads defaults from virtual:schema-defaults.
   await buildLive("src/lib/provenance.ts");
-  await assert.rejects(buildLive("src/lib/openapi.ts"), (error) =>
-    error.message.includes("Non-production module leaked") && error.message.includes("src/api/openapi.json"),
-  );
+  for (const input of ["src/lib/openapi.ts", "src/api/openapi.json?raw"]) {
+    await assert.rejects(buildLive(input), (error) =>
+      error.message.includes("Non-production module leaked") && error.message.includes("src/api/openapi.json"),
+    );
+  }
 });
 
 test("coverage must include the console, live entry point, shared modules and screens", (t) => {

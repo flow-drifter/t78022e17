@@ -29,6 +29,8 @@ describe("a field's default, from core's document", () => {
     }
     for (const c of components) check(c, { $ref: `#/components/schemas/${c}` }, []);
     expect(fields).toBeGreaterThan(100);
+    // Only the keywords defaults are read from: no descriptions, item schemas or extensions.
+    expect(JSON.stringify(built)).not.toMatch(/"(description|items|x-picket[\w-]*)":/);
   });
 
   it("refuses a component the build leaves out, so a new one fails a test", () => {
