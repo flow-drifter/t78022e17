@@ -95,8 +95,8 @@ pub struct SaveOpts {
     /// that read and this save is lost.
     pub base_revision: Option<[u8; 16]>,
     /// Bundles (`web::trials`): take `trial_profile` from the body instead of keeping the stored
-    /// value, so trial start and end persist and journal ownership changes together. Public bundle
-    /// routes leave this `false`.
+    /// value, so trial start persists and journals ownership together. Public bundle routes leave
+    /// this `false`.
     pub set_trial_profile: bool,
     /// Multi-step atomic batch edits (`feeds::api::apply_provider_files`): skip running
     /// `retry_capacity_in` on intermediate feed deletions so another provider cannot take a freed
@@ -215,11 +215,13 @@ impl Decode {
     }
 }
 
-/// Other entities a change edits beside its own.
+/// Other entities a change edits or deletes beside its own.
 #[derive(Default)]
 pub(crate) struct Cascade {
     /// Entities the change edited in the model, in order: written and journaled with it.
     pub rewritten: Vec<(EntityKind, String)>,
+    /// Entities the change removed from the model, in order: deleted and journaled with it.
+    pub deleted: Vec<(EntityKind, String)>,
 }
 
 /// The feeds a feed provider's save selected ([`Handler::after_journal`]).
@@ -278,6 +280,10 @@ pub(crate) trait Handler {
 
     /// Removes the entity from the model, with what goes with it.
     fn remove(m: &mut Model, id: &str, cascade: &mut Cascade);
+
+    /// Updates or retires other entities in `after` whose ownership depends on `id`. Runs after
+    /// [`Self::store`] or [`Self::remove`] and before validation.
+    fn cascade(_before: &Model, _after: &mut Model, _id: &str, _cascade: &mut Cascade) {}
 
     /// Writes the entity's rows.
     fn write(tx: &Transaction<'_>, m: &Model, id: &str) -> Result<()>;
@@ -668,6 +674,7 @@ fn apply_kind<H: Handler>(
             save::<H>(&mut after, body, &mut cx)?
         }
     };
+    H::cascade(&before, &mut after, &id, &mut cascade);
 
     validate_change::<H>(tx, now, &before, &after, &id, saves)?;
 
@@ -684,6 +691,10 @@ fn apply_kind<H: Handler>(
     }
     for (k, other) in &cascade.rewritten {
         write(tx, *k, &after, other)?;
+        journal_diff(tx, now, actor, &before, &after, *k, other)?;
+    }
+    for (k, other) in &cascade.deleted {
+        delete_rows(tx, now, *k, other)?;
         journal_diff(tx, now, actor, &before, &after, *k, other)?;
     }
     journal_diff(tx, now, actor, &before, &after, kind, &id)?;
