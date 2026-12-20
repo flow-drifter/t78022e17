@@ -12,6 +12,7 @@ import type {
   ForwardZoneDef,
   LookupProviderDef,
   ProfileDef,
+  ProfileLookupScopes,
   UpstreamGroupDef,
 } from "@/api/types";
 import {
@@ -65,7 +66,23 @@ export interface AnswerCheckResult {
 function buildLookupScopes(
   profile: ProfileDef,
   providers: readonly LookupProviderDef[],
+  lookupScopes?: ProfileLookupScopes,
 ): LookupScope[] {
+  if (lookupScopes) {
+    return lookupScopes.items
+      .filter((item) => item.timing === "before_answer" && Boolean(item.provider))
+      .map((item) => {
+        if (!item.exists || !item.effective_scope) {
+          return { provider: item.provider, skips: [], onlyIn: [], missing: true };
+        }
+        return {
+          provider: item.provider,
+          skips: item.effective_scope.exclude_bundles,
+          onlyIn: item.effective_scope.include_all_of.map((group) => group.bundles),
+          qtypes: item.effective_scope.qtypes,
+        };
+      });
+  }
   return (profile.lookup_providers ?? [])
     .filter((a) => (a.timing ?? "before_answer") === "before_answer" && Boolean(a.provider))
     .map((a) => {
@@ -134,6 +151,15 @@ function unknownLookupsDetail(preview: Preview, providers: readonly LookupProvid
   return `Scope bundles for before-answer lookup ${noun} ${unknown.join(", ")} could not be checked; a real query may still be blocked by them.`;
 }
 
+function missingLookupsDetail(preview: Preview, providers: readonly LookupProviderDef[]): string | undefined {
+  const missing = preview.steps
+    .filter((s) => s.step === "lookup" && s.result === "skipped" && s.note?.includes("does not exist"))
+    .map((s) => escapeControl(providers.find((p) => p.id === s.id)?.name || s.id));
+  if (missing.length === 0) return undefined;
+  const noun = missing.length === 1 ? "provider" : "providers";
+  return `Before-answer lookup ${noun} ${missing.join(", ")} could not be found in Core and will not be asked.`;
+}
+
 function collectDecisionNotes(
   preview: Preview,
   bundles: readonly BundleDef[],
@@ -144,6 +170,8 @@ function collectDecisionNotes(
   if (asked) notes.push(asked);
   const unknownLookups = unknownLookupsDetail(preview, providers);
   if (unknownLookups) notes.push(unknownLookups);
+  const missingLookups = missingLookupsDetail(preview, providers);
+  if (missingLookups) notes.push(missingLookups);
   for (const caveat of preview.could_change) {
     if (
       caveat.includes("private-range address") ||
@@ -260,14 +288,30 @@ export function prerequisiteError(params: {
   zonesError: unknown;
   providersPending: boolean;
   providersError: unknown;
+  lookupScopesPending?: boolean;
+  lookupScopesError?: unknown;
 }): string | null {
-  const { profile, zonesPending, zonesError, providersPending, providersError } = params;
+  const {
+    profile,
+    zonesPending,
+    zonesError,
+    providersPending,
+    providersError,
+    lookupScopesPending,
+    lookupScopesError,
+  } = params;
   const hasZones = (profile.forward_zones?.length ?? 0) > 0;
   if (hasZones && zonesError) return `Could not load forward zones: ${errorMessage(zonesError)}`;
   if (hasZones && zonesPending) return "Forward zones are still loading. Try again in a moment.";
   const hasBeforeLookups = (profile.lookup_providers ?? []).some(
     (a) => (a.timing ?? "before_answer") === "before_answer" && Boolean(a.provider),
   );
+  if (hasBeforeLookups && lookupScopesError) {
+    return `Could not load effective lookup scopes: ${errorMessage(lookupScopesError)}`;
+  }
+  if (hasBeforeLookups && lookupScopesPending) {
+    return "Effective lookup scopes are still loading. Try again in a moment.";
+  }
   if (hasBeforeLookups && providersError) return `Could not load lookup providers: ${errorMessage(providersError)}`;
   if (hasBeforeLookups && providersPending) return "Lookup providers are still loading. Try again in a moment.";
   return null;
@@ -357,6 +401,7 @@ export function profileCheckScope(
   zones: readonly ForwardZoneDef[],
   bundles: readonly BundleDef[],
   providers: readonly LookupProviderDef[],
+  lookupScopes?: ProfileLookupScopes,
 ): ProfileCheckScope {
   const zoneIds = new Set((profile.forward_zones ?? []).filter(Boolean));
   const groupIds = new Set(
@@ -369,7 +414,7 @@ export function profileCheckScope(
       .filter((a) => (a.timing ?? "before_answer") === "before_answer" && Boolean(a.provider))
       .map((a) => a.provider ?? ""),
   );
-  const lookups = buildLookupScopes(profile, providers);
+  const lookups = buildLookupScopes(profile, providers, lookupScopes);
   const scopeBundleIds = lookups.flatMap((l) => [...l.skips, ...l.onlyIn.flat()]);
   const bundleIds = new Set(bundlesToExplain(profile, scopeBundleIds));
   const feedIds = collectScopedFeedIds(bundles, bundleIds);
@@ -379,6 +424,7 @@ export function profileCheckScope(
 export interface ProfileSnapshotRevisions {
   bundles?: readonly BundleDef[];
   feeds?: readonly FeedDef[];
+  lookupScopes?: ProfileLookupScopes;
 }
 
 export function projectScopedBundles(bundles: readonly BundleDef[], bundleIds: ReadonlySet<string>) {
@@ -422,7 +468,8 @@ export function profileCheckSnapshot(
   revisions: ProfileSnapshotRevisions = {},
 ): string {
   const bundles = revisions.bundles ?? [];
-  const scope = profileCheckScope(profile, zones, bundles, providers);
+  const lookupScopes = revisions.lookupScopes;
+  const scope = profileCheckScope(profile, zones, bundles, providers, lookupScopes);
   const relevantZones = zones
     .filter((z) => Boolean(z.id && scope.zoneIds.has(z.id)))
     .toSorted((a, b) => (a.id ?? "").localeCompare(b.id ?? ""))
@@ -444,6 +491,7 @@ export function profileCheckSnapshot(
     trial_bundles: profile.trial_bundles ?? [],
     lookup_providers: profile.lookup_providers ?? [],
     block_response: profile.block_response ?? null,
+    lookup_scopes: lookupScopes?.items ?? null,
     private_reverse: profile.private_reverse ?? null,
     response_checks: profile.response_checks ?? null,
     zones: relevantZones,
@@ -635,13 +683,14 @@ export async function evaluateProfileCurrentFeeds(params: {
   bundles: readonly BundleDef[];
   feeds: readonly FeedDef[];
   providers: readonly LookupProviderDef[];
+  lookupScopes?: ProfileLookupScopes;
   signal: AbortSignal;
   isCurrent: () => boolean;
   ctx?: ExplainContext;
 }): Promise<ProfileCurrentCheckResult | null> {
-  const { name, profile, zones, groups, bundles, feeds, providers, signal, isCurrent, ctx } = params;
+  const { name, profile, zones, groups, bundles, feeds, providers, lookupScopes, signal, isCurrent, ctx } = params;
   const qtype = ctx?.qtype?.trim() || "A";
-  const lookups = buildLookupScopes(profile, providers);
+  const lookups = buildLookupScopes(profile, providers, lookupScopes);
 
   const quick = previewFromLists(
     { name, profile, forwardZones: [...zones], explanations: {}, qtype },
@@ -829,6 +878,10 @@ export function ProfileCheckName({
   providers,
   providersPending,
   providersError,
+  lookupScopes,
+  lookupScopesPending,
+  lookupScopesError,
+  onRetryLookupScopes,
 }: Readonly<{
   profile: ProfileDef;
   zones: readonly ForwardZoneDef[];
@@ -840,6 +893,10 @@ export function ProfileCheckName({
   providers: readonly LookupProviderDef[];
   providersPending: boolean;
   providersError: unknown;
+  lookupScopes?: ProfileLookupScopes;
+  lookupScopesPending?: boolean;
+  lookupScopesError?: unknown;
+  onRetryLookupScopes?: () => void;
 }>) {
   const [input, setInput] = useState("");
   const runner = useAsyncCheckRunner<{
@@ -849,8 +906,8 @@ export function ProfileCheckName({
   }>();
 
   const savedSnapshot = useMemo(
-    () => profileCheckSnapshot(profile, zones, groups, providers, { bundles, feeds }),
-    [profile, zones, groups, providers, bundles, feeds],
+    () => profileCheckSnapshot(profile, zones, groups, providers, { bundles, feeds, lookupScopes }),
+    [profile, zones, groups, providers, bundles, feeds, lookupScopes],
   );
 
   async function runCheck(e: React.SyntheticEvent<HTMLFormElement>) {
@@ -867,6 +924,8 @@ export function ProfileCheckName({
       zonesError,
       providersPending,
       providersError,
+      lookupScopesPending,
+      lookupScopesError,
     });
     if (prereq) {
       runner.reset();
@@ -883,6 +942,7 @@ export function ProfileCheckName({
         bundles,
         feeds,
         providers,
+        lookupScopes,
         signal,
         isCurrent,
         ctx: { qtype: "A" },
@@ -899,7 +959,7 @@ export function ProfileCheckName({
 
   return (
     <Section title="Check a name" icon={Search}>
-      <p>Check how this saved profile handles a domain name using its forward zones and current bundle lists.</p>
+      <p>Check how this saved profile handles a domain name using its forward zones, saved lookup scopes, and current bundle lists.</p>
       <form className="profile-check" onSubmit={(e) => void runCheck(e)}>
         <input
           aria-label="Domain name"
@@ -918,7 +978,20 @@ export function ProfileCheckName({
         </button>
       </form>
       <output className="check-result">
-        {runner.error && <Note severity="warning">{runner.error}</Note>}
+        {runner.error && (
+          <Note
+            severity="warning"
+            action={
+              Boolean(lookupScopesError) && onRetryLookupScopes ? (
+                <button type="button" className="text-link" onClick={onRetryLookupScopes}>
+                  Retry
+                </button>
+              ) : undefined
+            }
+          >
+            {runner.error}
+          </Note>
+        )}
         {active && (
           <>
             <State tone={active.tone}>{active.label}</State> {active.reason}

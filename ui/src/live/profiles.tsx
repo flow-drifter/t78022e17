@@ -5,6 +5,7 @@ import { client, unwrap } from "@/api/http";
 import { useSettings } from "@/api/queries/core";
 import { useEdges } from "@/api/queries/edges";
 import { useDeleteEntity, useEntities, useProfileResolved, useSaveEntity } from "@/api/queries/entities";
+import { useProfileLookupScopes } from "@/api/queries/lookups";
 import { useLogTotals, useProfileReach } from "@/api/queries/telemetry";
 import { useControllerStatus, useKnownDevices, useUnifiProfileUsage } from "@/api/queries/unifi";
 import type {
@@ -88,12 +89,14 @@ import {
   type ProfileEncryptedDnsContext,
 } from "./profile-encrypted-dns";
 import {
+  EffectiveLookupScopeSummary,
   OrderedBundleField,
   ProfileDnsPolicySections,
   ProfileLookupProvidersField,
   ProfileTrialBundlesField,
   ResourceReadNote,
   isResourceConfirmed,
+  type ProfileLookupScopesContext,
   type ResourceReadState,
 } from "./profile-policy";
 import { useLiveSession } from "./provider";
@@ -1258,6 +1261,7 @@ function ProfileEditorForm({
   zonesStatus,
   providers,
   providersStatus,
+  lookupScopesCtx,
   encryptedDnsCtx,
   onDuplicate,
   onSaveNotice,
@@ -1278,6 +1282,7 @@ function ProfileEditorForm({
   zonesStatus: ResourceReadState;
   providers: readonly LookupProviderDef[];
   providersStatus: ResourceReadState;
+  lookupScopesCtx?: ProfileLookupScopesContext;
   encryptedDnsCtx?: ProfileEncryptedDnsContext;
   onDuplicate?: () => void;
   onSaveNotice?: (profileId: string, notice: ProfileSaveNotice | null) => void;
@@ -1707,9 +1712,12 @@ function ProfileEditorForm({
           />
           <ProfileLookupProvidersField
             values={activeValues}
+            savedAttachments={isNew ? undefined : initialValues.lookup_providers}
             defaults={defaults}
             providers={providers}
             providersStatus={providersStatus}
+            lookupScopesCtx={isNew ? undefined : lookupScopesCtx}
+            profiles={existingProfiles}
             groups={groups}
             upstreams={routeUpstreamsQuery.data}
             proxies={routeProxiesQuery.data}
@@ -2113,6 +2121,7 @@ function ProfileSettingsTabContent({
   zonesStatus,
   providers,
   providersStatus,
+  lookupScopesCtx,
   encryptedDnsCtx,
   onDuplicate,
   onSaveNotice,
@@ -2131,6 +2140,7 @@ function ProfileSettingsTabContent({
   zonesStatus: ResourceReadState;
   providers: LookupProviderDef[];
   providersStatus: ResourceReadState;
+  lookupScopesCtx: ProfileLookupScopesContext;
   encryptedDnsCtx: ProfileEncryptedDnsContext;
   onDuplicate: () => void;
   onSaveNotice?: (profileId: string, notice: ProfileSaveNotice | null) => void;
@@ -2176,6 +2186,7 @@ function ProfileSettingsTabContent({
         zonesStatus={zonesStatus}
         providers={providers}
         providersStatus={providersStatus}
+        lookupScopesCtx={lookupScopesCtx}
         encryptedDnsCtx={encryptedDnsCtx}
         onDuplicate={onDuplicate}
         onSaveNotice={onSaveNotice}
@@ -2232,31 +2243,75 @@ function ProfileForwardZonesSection({
 function ProfileLookupProvidersSection({
   attachments,
   providers,
+  bundles,
+  profiles,
+  lookupScopesCtx,
   go,
 }: Readonly<{
   attachments: readonly NonNullable<ProfileDef["lookup_providers"]>[number][];
   providers: readonly LookupProviderDef[];
+  bundles: readonly BundleDef[];
+  profiles: readonly ProfileDef[];
+  lookupScopesCtx: ProfileLookupScopesContext;
   go: Go;
 }>) {
   if (attachments.length === 0) return null;
   const byId = new Map(providers.map((p) => [p.id ?? "", p]));
+  const scopeByProvider = new Map(
+    (lookupScopesCtx.data?.items ?? []).map((item) => [item.provider, item]),
+  );
   return (
     <Section title="Lookup providers">
+      {Boolean(lookupScopesCtx.error) && (
+        <Note
+          severity="warning"
+          title="Could not load effective lookup scopes"
+          action={
+            <button type="button" className="text-link" onClick={lookupScopesCtx.onRetry}>
+              Retry
+            </button>
+          }
+        >
+          <p>{errorMessage(lookupScopesCtx.error)}</p>
+        </Note>
+      )}
+      {lookupScopesCtx.isPending && !lookupScopesCtx.data && <p>Loading effective lookup scopes…</p>}
       {attachments.map((a, idx) => {
         const pid = a.provider ?? "";
         if (!pid) return null;
         const provider = byId.get(pid);
+        const scopeItem = scopeByProvider.get(pid);
         const phase = termLabel(LOOKUP_TIMING, a.timing ?? "before_answer");
+        const missing = scopeItem?.exists === false;
         return (
-          <LinkRow
-            key={`${pid}:${idx}`}
-            go={go}
-            page="lookups"
-            id={pid}
-            label={escapeControl(provider?.name || pid)}
-            meta={`${idx + 1} · ${phase}`}
-            icon={<Radar size={16} />}
-          />
+          <div key={`${pid}:${idx}`} className="live-subcard">
+            {missing ? (
+              <div className="provider-order">
+                <span>
+                  <Radar size={16} /> <strong>{escapeControl(provider?.name || pid)}</strong>
+                  <small> · {idx + 1} · {phase} · Missing</small>
+                </span>
+              </div>
+            ) : (
+              <LinkRow
+                go={go}
+                page="lookups"
+                id={pid}
+                label={escapeControl(provider?.name || pid)}
+                meta={`${idx + 1} · ${phase}`}
+                icon={<Radar size={16} />}
+              />
+            )}
+            {scopeItem && (
+              <EffectiveLookupScopeSummary
+                item={scopeItem}
+                provider={provider}
+                bundles={bundles}
+                profiles={profiles}
+                go={go}
+              />
+            )}
+          </div>
         );
       })}
     </Section>
@@ -2435,6 +2490,7 @@ function ProfileOverviewPanel({
   providers,
   providersPending,
   providersError,
+  lookupScopesCtx,
   encryptedDnsCtx,
   range,
   onRangeChange,
@@ -2455,6 +2511,7 @@ function ProfileOverviewPanel({
   providers: readonly LookupProviderDef[];
   providersPending: boolean;
   providersError: unknown;
+  lookupScopesCtx: ProfileLookupScopesContext;
   encryptedDnsCtx: ProfileEncryptedDnsContext;
   range: TimeSpan;
   onRangeChange: (next: TimeSpan) => void;
@@ -2540,6 +2597,10 @@ function ProfileOverviewPanel({
         providers={providers}
         providersPending={providersPending}
         providersError={providersError}
+        lookupScopes={lookupScopesCtx.data}
+        lookupScopesPending={lookupScopesCtx.isPending}
+        lookupScopesError={lookupScopesCtx.error}
+        onRetryLookupScopes={lookupScopesCtx.onRetry}
       />
       <ProfileForwardZonesSection
         zoneIds={profile.forward_zones ?? []}
@@ -2551,6 +2612,9 @@ function ProfileOverviewPanel({
       <ProfileLookupProvidersSection
         attachments={profile.lookup_providers ?? []}
         providers={providers}
+        bundles={bundles}
+        profiles={profiles}
+        lookupScopesCtx={lookupScopesCtx}
         go={go}
       />
       <ProfileActivitySection key={`activity:${profileId}`} profileId={profileId} range={range} onRangeChange={onRangeChange} go={go} />
@@ -2672,6 +2736,14 @@ export function LiveProfileInspector({
 
   const profiles = useMemo(() => profilesQuery.data ?? [], [profilesQuery.data]);
   const profile = isNew ? undefined : profiles.find((p) => p.id === profileId);
+  const hasLookupAttachments = (profile?.lookup_providers?.length ?? 0) > 0;
+  const lookupScopesQuery = useProfileLookupScopes(isNew ? undefined : profileId, !isNew && hasLookupAttachments);
+  const lookupScopesCtx: ProfileLookupScopesContext = {
+    data: lookupScopesQuery.data,
+    isPending: hasLookupAttachments && lookupScopesQuery.isPending,
+    error: hasLookupAttachments ? lookupScopesQuery.error : null,
+    onRetry: () => void lookupScopesQuery.refetch(),
+  };
   const usage = isNew ? undefined : usageQuery.data?.find((u) => u.profile === profileId);
   const groups = useMemo(() => groupsQuery.data ?? [], [groupsQuery.data]);
   const bundles = useMemo(() => bundlesQuery.data ?? [], [bundlesQuery.data]);
@@ -2827,6 +2899,7 @@ export function LiveProfileInspector({
       providers={providers}
       providersPending={providersQuery.isPending}
       providersError={providersQuery.error}
+      lookupScopesCtx={lookupScopesCtx}
       encryptedDnsCtx={encryptedDnsCtx}
       range={range}
       onRangeChange={onRangeChange}
@@ -2848,6 +2921,7 @@ export function LiveProfileInspector({
       zonesStatus={zonesStatus}
       providers={providers}
       providersStatus={providersStatus}
+      lookupScopesCtx={lookupScopesCtx}
       encryptedDnsCtx={encryptedDnsCtx}
       onDuplicate={() => {
         const effective = isPlainObject(resolvedQuery.data?.effective)

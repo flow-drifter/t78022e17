@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   BundleDef,
@@ -1165,5 +1165,289 @@ describe("live profile creation routes and legal ID 'new' (#1064)", () => {
     expect(await within(inspector).findByText("New profile", { selector: "strong" })).toBeInTheDocument();
     expect(within(inspector).getByLabelText<HTMLInputElement>("Profile ID").value).toBe("");
     reloadedCreate.unmount();
+  });
+});
+
+describe("effective profile lookup scopes (#1188)", () => {
+  it("renders Core effective scopes, shared-profile warnings, missing providers, retry recovery, local Check a name, draft distinction, and attachment preservation", async () => {
+    let scopesFail = true;
+    let providerExtraExclude = false;
+    const savedPutBodies: Record<string, unknown>[] = [];
+
+    const bundles = [
+      { id: "b-prov-inc", name: "Provider Include", purpose: "lookup_scope" },
+      { id: "b-prof-inc", name: "Work Include", purpose: "lookup_scope" },
+      { id: "b-prov-exc", name: "Provider Skip", purpose: "lookup_scope" },
+      { id: "b-prof-exc", name: "Work Skip", purpose: "lookup_scope" },
+      { id: "b-new-exc", name: "Extra Provider Skip", purpose: "lookup_scope" },
+    ];
+    const providers = [
+      {
+        id: "prov-shared",
+        name: "Shared Intel",
+        module: "http_json",
+        category: "security",
+        scope: {
+          include_bundles: ["b-prov-inc"],
+          exclude_bundles: ["b-prov-exc"],
+          qtypes: ["A", "AAAA"],
+        },
+      },
+    ];
+    const workProfile = {
+      id: "work",
+      name: "Work",
+      colour: "teal",
+      upstream_group: "cloudflare",
+      allow: [],
+      block: [],
+      forward_zones: [],
+      lookup_providers: [
+        {
+          provider: "prov-shared",
+          timing: "before_answer",
+          include_bundles: ["b-prof-inc"],
+          exclude_bundles: ["b-prof-exc"],
+        },
+        {
+          provider: "prov-missing",
+          timing: "before_answer",
+          include_bundles: [],
+          exclude_bundles: [],
+        },
+      ],
+    };
+    const guestProfile = {
+      id: "guest",
+      name: "Guest",
+      colour: "orange",
+      upstream_group: "cloudflare",
+      allow: [],
+      block: [],
+      forward_zones: [],
+      lookup_providers: [
+        {
+          provider: "prov-shared",
+          timing: "after_answer",
+          include_bundles: [],
+          exclude_bundles: [],
+        },
+      ],
+    };
+
+    const api = mockApi([
+      { method: "GET", path: "/profiles", pure: true, body: () => ({ items: [workProfile, guestProfile], next_cursor: null }) },
+      {
+        method: "GET",
+        path: "/profiles/work/resolved",
+        pure: true,
+        body: () => ({
+          stored: workProfile,
+          inherited: {
+            query_log: "full",
+            block_response: "zero_ip",
+            ttl: { min: 0, max: 86400 },
+            response_checks: "all",
+            private_reverse: "nxdomain",
+            before_answer_budget_ms: 150,
+            traffic_alerts: { lookup_providers: "all_security" },
+          },
+          effective: workProfile,
+          provenance: {},
+          layers: [],
+          revision: "rev-w1",
+        }),
+      },
+      {
+        method: "PUT",
+        path: "/profiles/work",
+        body: (c: Call) => {
+          const body = c.body as Record<string, unknown>;
+          savedPutBodies.push(body);
+          return { id: "work", entity: body, warnings: [] };
+        },
+      },
+      { method: "GET", path: "/lookup-providers", pure: true, body: { items: providers, next_cursor: null } },
+      { method: "GET", path: "/bundles", pure: true, body: { items: bundles, next_cursor: null } },
+      { method: "GET", path: "/feeds", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/forward-zones", pure: true, body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/upstream-groups",
+        pure: true,
+        body: { items: [{ id: "cloudflare", name: "Cloudflare", upstreams: [], strategy: "fastest", optimistic: true, exclude: [], members: [] }], next_cursor: null },
+      },
+      { method: "GET", path: "/upstreams", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/proxies", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/edges", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/unifi/profiles/work/usage", pure: true, body: [] },
+      { method: "GET", path: "/unifi/profiles/guest/usage", pure: true, body: [] },
+      {
+        method: "GET",
+        path: "/profiles/work/lookup-scopes",
+        refuses: true,
+        body: () => {
+          if (scopesFail) {
+            return reply(503, { error: { code: "unavailable", message: "scope resolver busy" } });
+          }
+          return {
+            profile: "work",
+            items: [
+              {
+                provider: "prov-shared",
+                timing: "before_answer",
+                exists: true,
+                shared_profiles: ["guest"],
+                attachment_include_bundles: ["b-prof-inc"],
+                attachment_exclude_bundles: ["b-prof-exc"],
+                effective_scope: {
+                  exclude_bundles: providerExtraExclude ? ["b-prov-exc", "b-new-exc", "b-prof-exc"] : ["b-prov-exc", "b-prof-exc"],
+                  include_all_of: [
+                    { from: "provider", bundles: ["b-prov-inc"] },
+                    { from: "attachment", bundles: ["b-prof-inc"] },
+                  ],
+                  qtypes: ["A", "AAAA"],
+                },
+              },
+              {
+                provider: "prov-missing",
+                timing: "before_answer",
+                exists: false,
+                shared_profiles: [],
+                attachment_include_bundles: [],
+                attachment_exclude_bundles: [],
+                effective_scope: null,
+              },
+            ],
+          };
+        },
+      },
+      {
+        method: "GET",
+        path: "/profiles/guest/lookup-scopes",
+        pure: true,
+        body: {
+          profile: "guest",
+          items: [
+            {
+              provider: "prov-shared",
+              timing: "after_answer",
+              exists: true,
+              shared_profiles: ["work"],
+              attachment_include_bundles: [],
+              attachment_exclude_bundles: [],
+              effective_scope: {
+                exclude_bundles: ["b-prov-exc"],
+                include_all_of: [{ from: "provider", bundles: ["b-prov-inc"] }],
+                qtypes: ["A", "AAAA"],
+              },
+            },
+          ],
+        },
+      },
+      {
+        method: "GET",
+        path: /^\/bundles\/[^/]+\/explain$/,
+        pure: true,
+        body: (c: Call) => {
+          const bid = c.path.split("/")[2] ?? "";
+          const name = c.query.get("name") ?? "";
+          // test.example is in both include lists, not in b-prov-exc/b-prof-exc, but IS in b-new-exc!
+          const hit =
+            name === "test.example" &&
+            (bid === "b-prov-inc" || bid === "b-prof-inc" || bid === "b-new-exc");
+          return {
+            bundle: bid,
+            name,
+            qtype: "A",
+            outcome: hit ? { block: { reason: "matched" } } : "none",
+            built: "matches",
+            matches: hit ? [{ feed: "f1", rule: name, role: "decisive", kind: "domain" }] : [],
+          };
+        },
+      },
+    ]);
+
+    const { qc } = renderLive("/profiles/work");
+    const inspector = await screen.findByRole("complementary", { name: "Details" });
+    const overviewPanel = await within(inspector).findByRole("tabpanel", { name: "Overview" });
+
+    // 1. Failed /lookup-scopes read shows warning with Retry in Overview and blocks Check a name with Retry.
+    expect(await within(overviewPanel).findByText("Could not load effective lookup scopes")).toBeInTheDocument();
+    const domainInput = within(overviewPanel).getByLabelText("Domain name");
+    fireEvent.change(domainInput, { target: { value: "test.example" } });
+    fireEvent.click(within(overviewPanel).getByRole("button", { name: "Check" }));
+    expect(await within(overviewPanel).findByText(/Could not load effective lookup scopes: scope resolver busy/i)).toBeInTheDocument();
+
+    // 2. Retry succeeds: Overview displays Core's combined include/exclude, source attribution, shared-profile link, and missing provider warning.
+    scopesFail = false;
+    fireEvent.click(within(overviewPanel).getAllByRole("button", { name: "Retry" })[0]!);
+    expect(await within(overviewPanel).findByText(/Must match both — Provider scope: Provider Include and This profile: Work Include/i)).toBeInTheDocument();
+    expect(within(overviewPanel).getByText(/Provider Skip \(provider\), Work Skip \(profile\)/i)).toBeInTheDocument();
+    expect(within(overviewPanel).getByRole("link", { name: "Guest" })).toHaveAttribute("href", "/profiles/guest");
+    expect(within(overviewPanel).getByText(/Changing provider-wide scope affects those shared profiles too/i)).toBeInTheDocument();
+    expect(within(overviewPanel).getByText("Lookup provider missing")).toBeInTheDocument();
+    expect(within(overviewPanel).queryByRole("link", { name: /prov-missing/i })).not.toBeInTheDocument();
+
+    // 3. Check a name uses Core's effective scope locally without contacting external lookup endpoints.
+    fireEvent.click(within(overviewPanel).getByRole("button", { name: "Check" }));
+    expect(await within(overviewPanel).findByText(/Before-answer lookup provider Shared Intel will also be asked/i)).toBeInTheDocument();
+    expect(within(overviewPanel).getByText(/prov-missing could not be found in Core and will not be asked/i)).toBeInTheDocument();
+    expect(api.calls.some((c) => c.path.includes("/test"))).toBe(false);
+
+    // 4. Updating the shared provider's scope on Core invalidates the stale check result and excludes test.example.
+    providerExtraExclude = true;
+    await act(async () => {
+      await qc.invalidateQueries({ queryKey: ["profiles", "work", "lookup-scopes"] });
+    });
+    expect(await within(overviewPanel).findByText(/Extra Provider Skip \(provider\)/i)).toBeInTheDocument();
+    // Stale check result cleared automatically when Core effective scope changed!
+    expect(within(overviewPanel).queryByText(/Before-answer lookup provider Shared Intel will also be asked/i)).not.toBeInTheDocument();
+    fireEvent.click(within(overviewPanel).getByRole("button", { name: "Check" }));
+    await waitFor(() =>
+      expect(within(overviewPanel).getByText(/No blocking rule matched in this profile's saved lists/i)).toBeInTheDocument(),
+    );
+    expect(within(overviewPanel).queryByText(/Shared Intel will also be asked/i)).not.toBeInTheDocument();
+
+    // 5. Settings tab shows persisted Core effective scope, warns when draft edits diverge, and preserves attachment scopes across unrelated edits.
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Settings" }));
+    const settingsPanel = await within(inspector).findByRole("tabpanel", { name: "Settings" });
+    const nameInput = await within(settingsPanel).findByLabelText("Profile name");
+    expect(within(settingsPanel).getByText(/Must match both — Provider scope: Provider Include and This profile: Work Include/i)).toBeInTheDocument();
+    expect(within(settingsPanel).queryByText("Unsaved scope changes")).not.toBeInTheDocument();
+
+    // Edit attachment scope -> shows Unsaved scope changes warning distinguishing saved Core scope from draft.
+    const includeToggle = within(settingsPanel).getByLabelText("Shared Intel include only bundles: Work Include");
+    fireEvent.click(includeToggle);
+    expect(await within(settingsPanel).findByText("Unsaved scope changes")).toBeInTheDocument();
+
+    // Revert attachment edit and make an unrelated rename -> saved include/exclude bundles are preserved on PUT.
+    fireEvent.click(includeToggle);
+    expect(within(settingsPanel).queryByText("Unsaved scope changes")).not.toBeInTheDocument();
+    fireEvent.change(nameInput, { target: { value: "Work Renamed" } });
+    fireEvent.click(within(settingsPanel).getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(savedPutBodies).toHaveLength(1));
+    expect(savedPutBodies[0]).toMatchObject({
+      name: "Work Renamed",
+      lookup_providers: [
+        {
+          provider: "prov-shared",
+          timing: "before_answer",
+          include_bundles: ["b-prof-inc"],
+          exclude_bundles: ["b-prof-exc"],
+        },
+        {
+          provider: "prov-missing",
+          timing: "before_answer",
+        },
+      ],
+    });
+
+    // 6. Navigate to Guest profile via shared-profile link: shows inherited provider-only scope and links back to Work.
+    fireEvent.click(within(settingsPanel).getByRole("link", { name: "Guest" }));
+    const guestOverview = await within(inspector).findByRole("tabpanel", { name: "Overview" });
+    expect(await within(guestOverview).findByText("Provider scope: Provider Include")).toBeInTheDocument();
+    expect(within(guestOverview).getByText("Provider Skip (provider)")).toBeInTheDocument();
+    expect(within(guestOverview).getByRole("link", { name: "Work" })).toHaveAttribute("href", "/profiles/work");
   });
 });
