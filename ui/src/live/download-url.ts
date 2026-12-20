@@ -70,7 +70,10 @@ export function shouldWarnHttpDownloads(
  * `downloads.public_url` is set via Core's settings API (Administration has no public URL field).
  */
 export function unavailableDownloadsMessage(purpose: string): string {
-  return `Core could not determine a downloads address for this console session. Reopen the console using a reachable hostname or IP, or set downloads.public_url via Core’s settings API to ${purpose}.`;
+  return (
+    `Core could not determine a downloads address. To ${purpose}, reopen the console using a reachable hostname or IP, or set downloads.public_url via Core’s settings API. ` +
+    "A reverse proxy must forward a Host that Core accepts. An unrecognized public Host gets HTTP 403."
+  );
 }
 
 /**

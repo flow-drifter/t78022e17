@@ -361,6 +361,8 @@ describe("Browser integration error/size states and browser_list invalidation (#
     downloadsUrl = undefined;
     renderLive("/browser");
     expect(await screen.findByText("Downloads address unavailable")).toBeInTheDocument();
+    expect(await screen.findByText(/download packaged extension builds/i)).toHaveTextContent(/reverse proxy.*Host.*Core accepts.*403/i);
+    expect(await screen.findByText(/copy subscription links/i)).toHaveTextContent(/reverse proxy.*Host.*Core accepts.*403/i);
     expect(screen.getAllByText(/downloads\.public_url/i).length).toBeGreaterThanOrEqual(1);
     expect(screen.queryByText(/Configure downloads in Administration/i)).not.toBeInTheDocument();
     // And verify settings refresh failure would preserve DNS addresses (tested directly by verifying initial render succeeded)
@@ -472,6 +474,8 @@ describe("Suricata archive publication tracking, rebuild preservation, and cover
     expect(screen.queryByText("Building the first archive…")).not.toBeInTheDocument();
     expect(screen.getByText(/Original Suricata signatures \(\.rules\)/)).toBeInTheDocument();
     // Missing downloads URL mentions downloads.public_url via API, never Administration
+    expect(await screen.findByText(/copy Suricata archive links/i)).toHaveTextContent(/reverse proxy.*Host.*Core accepts.*403/i);
+    expect(await screen.findByText(/copy original Suricata rules links/i)).toHaveTextContent(/reverse proxy.*Host.*Core accepts.*403/i);
     expect(screen.getAllByText(/downloads\.public_url/i).length).toBeGreaterThanOrEqual(2);
     expect(screen.queryByText(/Configure downloads in Administration/i)).not.toBeInTheDocument();
 
