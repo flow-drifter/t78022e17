@@ -137,7 +137,7 @@ describe("live Forward zones and profile routing (#1057)", () => {
     expect(await screen.findByText("corp.internal")).toBeInTheDocument();
 
     // Click New forward zone -> /new/zones; invalid uppercase zone & missing group are caught inline.
-    fireEvent.click(screen.getByRole("button", { name: /New forward zone/i }));
+    fireEvent.click(screen.getByRole("link", { name: /New forward zone/i }));
     await waitFor(() => expect(window.location.pathname).toBe("/new/zones"));
 
     const zoneInput = await screen.findByLabelText("DNS zone");
@@ -719,7 +719,7 @@ describe("live Forward zones #1333 parity (group preservation, reachability, war
     await waitFor(() => expect(zones[0]?.group).toBe("g-cf"));
 
     // Creating a new forward zone with Core warnings preserves the warning banner across inspector remount.
-    fireEvent.click(screen.getByRole("button", { name: /New forward zone/i }));
+    fireEvent.click(screen.getByRole("link", { name: /New forward zone/i }));
     await waitFor(() => expect(window.location.pathname).toBe("/new/zones"));
     fireEvent.change(await screen.findByLabelText("DNS zone"), { target: { value: "warn.internal" } });
     await pickChoice("Upstream group", "Cloudflare");
@@ -820,7 +820,7 @@ describe("live Forward zones #1333 parity (group preservation, reachability, war
     fireEvent.click(unusedCombo);
 
     // 3. Start nested group creation in /new/zones, switch to /zones/unused-zone before POST settles: late response does not mutate newer draft.
-    fireEvent.click(screen.getByRole("button", { name: /New forward zone/i }));
+    fireEvent.click(screen.getByRole("link", { name: /New forward zone/i }));
     await waitFor(() => expect(window.location.pathname).toBe("/new/zones"));
     await pickChoice("Upstream group", /\+ Create upstream group/i);
     const dialog = await screen.findByRole("dialog", { name: "Create upstream group" });

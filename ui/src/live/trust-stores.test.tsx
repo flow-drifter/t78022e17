@@ -455,7 +455,7 @@ describe("trust store save warnings and validation separation", () => {
     ]);
 
     renderLive("/stores");
-    fireEvent.click(await screen.findByRole("button", { name: /New trust store/i }));
+    fireEvent.click(await screen.findByRole("link", { name: /New trust store/i }));
 
     // 1. Client-side invalid PEM on creation shows a validation error and never creates the store.
     fireEvent.change(await screen.findByLabelText("Name"), { target: { value: "Branch CA" } });

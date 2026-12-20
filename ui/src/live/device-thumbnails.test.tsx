@@ -1,5 +1,6 @@
-// Cached UniFi thumbnails on current inventory rows and on saved alert device context (#1388).
-import { screen, waitFor, within } from "@testing-library/react";
+// Cached UniFi thumbnails on current inventory rows, inspector headers and saved alert device context
+// (#1388, #1404).
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { mockApi } from "@/test/mock-api";
 import { makeClient, makeClientRoutes, makeDevice, renderLive } from "./clients-test-fixtures";
@@ -8,6 +9,7 @@ const ICONS = "/api/ui/v1/unifi/icons/";
 const CLIENT_HASH = "1".repeat(64);
 const DEVICE_HASH = "2".repeat(64);
 const SAVED_HASH = "3".repeat(64);
+const GATEWAY_HASH = "4".repeat(64);
 
 function thumbnailIn(el: HTMLElement) {
   return el.querySelector("img.device-art");
@@ -50,6 +52,75 @@ describe("cached UniFi thumbnails", () => {
     const identity = heading.closest<HTMLElement>(".identity")!;
     expect(thumbnailIn(identity)).toHaveAttribute("src", ICONS + DEVICE_HASH);
     expect(thumbnailIn(identity)).toHaveAttribute("width", "36");
+  });
+
+  it("shows the client's cached thumbnail in the Client Devices inspector header, and the generic glyph otherwise", async () => {
+    mockApi(
+      makeClientRoutes({
+        clients: () => [
+          makeClient({ id: "c1", mac: "02:00:00:00:10:01", name: "Studio Mac", icon: CLIENT_HASH }),
+          makeClient({ id: "c2", mac: "02:00:00:00:10:02", name: "Guest Phone", icon: "https://controller.example/phone.png" }),
+        ],
+      }),
+    );
+    const cached = renderLive("/clients/e1%7Cc1");
+    const identity = (await screen.findByRole("heading", { name: "Studio Mac" })).closest<HTMLElement>(".identity")!;
+    const img = thumbnailIn(identity)!;
+    expect(img).toHaveAttribute("src", ICONS + CLIENT_HASH);
+    expect(img).toHaveAttribute("alt", "");
+    expect(img).toHaveAttribute("referrerpolicy", "no-referrer");
+    // A thumbnail that fails to load falls back to the same glyph as a client without one.
+    fireEvent.error(img);
+    expect(identity.querySelector("img")).toBeNull();
+    expect(identity.querySelector("svg.lucide-monitor-smartphone")).toBeInTheDocument();
+    cached.unmount();
+
+    renderLive("/clients/e1%7Cc2");
+    const external = (await screen.findByRole("heading", { name: "Guest Phone" })).closest<HTMLElement>(".identity")!;
+    expect(external.querySelector("img")).toBeNull();
+    expect(external.querySelector("svg.lucide-monitor-smartphone")).toBeInTheDocument();
+    expect(document.querySelector('img[src^="http"], img[src^="//"]')).toBeNull();
+  });
+
+  it("shows a primary gateway's cached thumbnail on its UniFi Devices row and inspector, and the router glyph otherwise", async () => {
+    const routes = (icon: string | null) =>
+      makeClientRoutes({
+        edges: [
+          { id: "e1", name: "Office gateway", gateway_id: "gw-1", online: true },
+          { id: "e2", name: "Lab gateway", gateway_id: "gw-2", online: true },
+        ],
+        unifiDevices: () => [
+          makeDevice({ id: "gw-1", mac: "02:00:00:00:00:01", name: "Office UDM", model: "UDM-Pro", type: "udm", is_gateway: true, icon }),
+          makeDevice({ edge: "e2", id: "gw-2", mac: "02:00:00:00:00:09", name: "Lab UDM", model: "UDM", type: "udm", is_gateway: true, icon: null }),
+        ],
+        extra: [{ method: "GET", path: "/edges/e1/status", body: { edge: "e1", online: true, conditions: [] } }],
+      });
+
+    mockApi(routes(GATEWAY_HASH));
+    const list = renderLive("/unifi");
+    const office = await screen.findByRole("link", { name: "Office gateway" });
+    await waitFor(() => expect(thumbnailIn(office)).toHaveAttribute("src", ICONS + GATEWAY_HASH));
+    const lab = screen.getByRole("link", { name: "Lab gateway" });
+    expect(lab.querySelector("img")).toBeNull();
+    expect(lab.querySelector("svg.lucide-router")).toBeInTheDocument();
+    // The gateway's own device stays merged into its gateway row.
+    expect(screen.queryByRole("link", { name: "Office UDM" })).toBeNull();
+    list.unmount();
+
+    const inspector = renderLive("/unifi/e1");
+    const identity = (await screen.findByRole("heading", { name: "Office gateway" })).closest<HTMLElement>(".identity")!;
+    await waitFor(() => expect(thumbnailIn(identity)).toHaveAttribute("src", ICONS + GATEWAY_HASH));
+    expect(thumbnailIn(identity)).toHaveAttribute("width", "36");
+    fireEvent.error(thumbnailIn(identity)!);
+    expect(identity.querySelector("img")).toBeNull();
+    expect(identity.querySelector("svg.lucide-router")).toBeInTheDocument();
+    inspector.unmount();
+
+    mockApi(routes("https://controller.example/udm.png"));
+    renderLive("/unifi/e1");
+    const generic = (await screen.findByRole("heading", { name: "Office gateway" })).closest<HTMLElement>(".identity")!;
+    expect(generic.querySelector("svg.lucide-router")).toBeInTheDocument();
+    expect(document.querySelector("img.device-art")).toBeNull();
   });
 
   it("shows the thumbnail saved with an alert's device context, not the device's current one", async () => {

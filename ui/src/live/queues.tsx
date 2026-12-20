@@ -133,10 +133,10 @@ export function LiveQueuesPage({
           value={search}
           onChange={(e) => onSearchChange(e.target.value)}
         />
-        <button type="button" className="action primary" onClick={() => go("queues", CREATE_ID)}>
+        <a className="action primary" {...go.link("queues", CREATE_ID)}>
           <Plus size={15} />
           New SQS queue
-        </button>
+        </a>
       </div>
       {queuesQuery.error && (
         <div className="log-gap" role="alert">

@@ -471,9 +471,9 @@ export function LiveProfilesPage({
           value={search}
           onChange={(e) => onSearchChange(e.target.value)}
         />
-        <button type="button" className="action primary" onClick={() => go("profiles", CREATE_ID)}>
+        <a className="action primary" {...go.link("profiles", CREATE_ID)}>
           <Plus size={15} /> New profile
-        </button>
+        </a>
       </div>
 
       {profilesQuery.error && (

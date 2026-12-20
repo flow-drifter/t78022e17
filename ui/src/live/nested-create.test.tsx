@@ -1363,7 +1363,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     expect(screen.queryByText("Proxy saved with warning")).not.toBeInTheDocument();
 
     // Standalone creation with warnings carries the persistent banner onto the created proxy inspector.
-    fireEvent.click(screen.getByRole("button", { name: /New proxy/i }));
+    fireEvent.click(screen.getByRole("link", { name: /New proxy/i }));
     fireEvent.change(await screen.findByLabelText("Name"), { target: { value: "Warn Proxy" } });
     fireEvent.change(screen.getByLabelText("IP address and port"), { target: { value: "192.0.2.41:443" } });
     fireEvent.click(screen.getByRole("button", { name: "Create proxy" }));
@@ -1849,7 +1849,7 @@ describe("standalone proxy editor lifecycle (#1421)", () => {
     ]);
 
     renderLive("/proxies");
-    fireEvent.click(await screen.findByRole("button", { name: /New proxy/i }));
+    fireEvent.click(await screen.findByRole("link", { name: /New proxy/i }));
     fireEvent.change(await screen.findByLabelText("Name"), { target: { value: "Standalone Late Proxy" } });
     fireEvent.change(screen.getByLabelText("IP address and port"), { target: { value: "192.0.2.88:8443" } });
     fireEvent.click(screen.getByRole("button", { name: "Create proxy" }));
@@ -1878,7 +1878,7 @@ describe("standalone proxy editor lifecycle (#1421)", () => {
     expect(await screen.findByRole("link", { name: "Standalone Late Proxy" })).toBeInTheDocument();
 
     // 2. Leave New proxy for another proxy record before delayed 201 arrives -> stays on Other Proxy.
-    fireEvent.click(screen.getByRole("button", { name: /New proxy/i }));
+    fireEvent.click(screen.getByRole("link", { name: /New proxy/i }));
     fireEvent.change(await screen.findByLabelText("Name"), { target: { value: "Switch Late Proxy" } });
     fireEvent.change(screen.getByLabelText("IP address and port"), { target: { value: "192.0.2.89:8443" } });
     fireEvent.click(screen.getByRole("button", { name: "Create proxy" }));
@@ -1931,7 +1931,7 @@ describe("standalone proxy editor lifecycle (#1421)", () => {
     expect(screen.queryByText(/abandoned edit error/i)).not.toBeInTheDocument();
 
     // 4. Delayed failure after replacing New proxy with a fresh New proxy must not leak errors into the new editor.
-    fireEvent.click(screen.getByRole("button", { name: /New proxy/i }));
+    fireEvent.click(screen.getByRole("link", { name: /New proxy/i }));
     fireEvent.change(await screen.findByLabelText("Name"), { target: { value: "Fail Late Proxy" } });
     fireEvent.change(screen.getByLabelText("IP address and port"), { target: { value: "192.0.2.91:8443" } });
     fireEvent.click(screen.getByRole("button", { name: "Create proxy" }));
@@ -1939,7 +1939,7 @@ describe("standalone proxy editor lifecycle (#1421)", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Close details" }));
     await waitFor(() => expect(screen.queryByRole("complementary", { name: "Details" })).not.toBeInTheDocument());
-    fireEvent.click(screen.getByRole("button", { name: /New proxy/i }));
+    fireEvent.click(screen.getByRole("link", { name: /New proxy/i }));
     const freshName = await screen.findByLabelText<HTMLInputElement>("Name");
     fireEvent.change(freshName, { target: { value: "Ordinary Proxy" } });
     fireEvent.change(screen.getByLabelText("IP address and port"), { target: { value: "192.0.2.92:8443" } });

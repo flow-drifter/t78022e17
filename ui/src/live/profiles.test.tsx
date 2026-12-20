@@ -1045,7 +1045,7 @@ describe("live profile creation routes and legal ID 'new' (#1064)", () => {
     const first = renderLive("/profiles");
     expect(await screen.findByRole("link", { name: /Default/i })).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: /New profile/i }));
+    fireEvent.click(screen.getByRole("link", { name: /New profile/i }));
     await waitFor(() => expect(window.location.pathname).toBe("/new/profiles"));
     let inspector = await screen.findByRole("complementary", { name: "Details" });
     expect(within(inspector).getByText("New profile", { selector: "strong" })).toBeInTheDocument();

@@ -905,7 +905,7 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
 
     // 2. Navigate to /proxies/new, fill parent draft, open nested secret creation, verify draft preserved!
     fireEvent.click(await screen.findByRole("link", { name: "Proxies" }));
-    fireEvent.click(await screen.findByRole("button", { name: "New proxy" }));
+    fireEvent.click(await screen.findByRole("link", { name: "New proxy" }));
 
     const nameInput = await screen.findByLabelText("Name");
     const addrInput = screen.getByLabelText("IP address and port");

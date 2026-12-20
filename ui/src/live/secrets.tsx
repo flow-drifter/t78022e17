@@ -132,10 +132,10 @@ export function LiveSecretsPage({
           value={search}
           onChange={(e) => onSearchChange(e.target.value)}
         />
-        <button type="button" className="action primary" onClick={() => go("secrets", CREATE_ID)}>
+        <a className="action primary" {...go.link("secrets", CREATE_ID)}>
           <Plus size={15} />
           New secret
-        </button>
+        </a>
       </div>
       {secretsQuery.error && (
         <div className="log-gap" role="alert">

@@ -1272,6 +1272,10 @@ async function installLiveCoreStub(
         revision: "rev-gw-1",
       });
     }
+    if (apiPath === "/edge-drafts/resolve" && req.method() === "POST") {
+      const inherited = { auto_update: true, firewall: { ack_wait_ms: 20 } };
+      return json(200, { stored: {}, effective: inherited, inherited });
+    }
     if (apiPath === "/edges/pending" && req.method() === "GET") {
       return json(200, { items: [], next_cursor: null });
     }
@@ -2151,6 +2155,133 @@ test("Import PEM is in the keyboard path for standalone and nested trust stores"
   assert.equal(choosers.length, 4);
   assert.ok(choosers.every((chooser) => !chooser.isMultiple()));
   assert.deepEqual(live.requests.filter((req) => /^(POST|PUT) \/(upstreams|trust-stores)/.test(req)), []);
+});
+
+const NEW_HEADER_LINKS = [
+  ["unifi", "New gateway"],
+  ["profiles", "New profile"],
+  ["zones", "New forward zone"],
+  ["proxies", "New proxy"],
+  ["queues", "New SQS queue"],
+  ["secrets", "New secret"],
+  ["stores", "New trust store"],
+];
+
+test("live New header links open creation routes by click, Enter and new tab, keep Back, and fit the toolbar", async (t) => {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  t.after(() => page.close());
+  page.setDefaultTimeout(10_000);
+  const errors = attachPageErrorListeners(page);
+  await installLiveCoreStub(page, { startSignedIn: true });
+  for (const [slug, name] of NEW_HEADER_LINKS) {
+    const listURL = liveURL + "/" + slug;
+    const createURL = liveURL + "/new/" + slug;
+    for (const width of [1280, 320]) {
+      await page.setViewportSize({ width, height: 800 });
+      await page.goto(listURL);
+      const newLink = link(page, name);
+      await newLink.waitFor();
+      assert.equal(await newLink.getAttribute("href"), "/new/" + slug);
+      const box = await newLink.evaluate((el) => {
+        const css = getComputedStyle(el);
+        return { height: el.getBoundingClientRect().height, minHeight: parseFloat(css.minHeight), cursor: css.cursor, underline: css.textDecorationLine };
+      });
+      // One line at control height, styled like the button it replaces.
+      assert.deepEqual(box, { height: box.minHeight, minHeight: box.minHeight, cursor: "pointer", underline: "none" }, `${name} at ${width}px`);
+      assert.deepEqual(await layoutBoundsViolations(page), [], `live /${slug} at ${width}px`);
+    }
+
+    // New tabs and windows are the browser's: the current page and its URL stay put.
+    for (const click of [{ modifiers: ["ControlOrMeta"] }, { button: "middle" }]) {
+      const opened = page.context().waitForEvent("page");
+      await link(page, name).click(click);
+      const tab = await opened;
+      await tab.waitForURL(createURL);
+      await tab.close();
+      assert.equal(page.url(), listURL, `${name} ${JSON.stringify(click)}`);
+      assert.equal(await page.locator("aside.inspector").count(), 0);
+    }
+
+    await link(page, name).focus();
+    await page.keyboard.press("Enter");
+    await page.waitForURL(createURL);
+    await page.locator("aside.inspector").getByText(name).first().waitFor();
+    await page.goBack();
+    await page.waitForURL(listURL);
+    await page.locator("aside.inspector").waitFor({ state: "detached" });
+  }
+  assert.deepEqual(errors, []);
+
+  function link(p, label) {
+    return p.locator("main.workspace").getByRole("link", { name: label, exact: true });
+  }
+});
+
+// A 1x1 PNG standing in for an image Core cached.
+const CACHED_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==",
+  "base64",
+);
+
+test("live cached thumbnails fit primary gateway rows and inspector headers and load only from Core", async (t) => {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  t.after(() => page.close());
+  page.setDefaultTimeout(10_000);
+  const errors = attachPageErrorListeners(page);
+  const base = buildDefaultLiveFixtures(true);
+  const gatewayHash = "a".repeat(64);
+  const clientHash = "b".repeat(64);
+  await installLiveCoreStub(page, {
+    startSignedIn: true,
+    fixtures: {
+      edges: base.edges.map((e) => (e.id === "gw-1" ? { ...e, gateway_id: "gw-dev-1" } : e)),
+      unifiDevices: base.unifiDevices.map((d) => (d.id === "gw-dev-1" ? { ...d, icon: gatewayHash } : d)),
+      unifiClients: base.unifiClients.map((c) => (c.id === "c-long" ? { ...c, icon: clientHash } : c)),
+    },
+  });
+  const icons = [];
+  await page.route("**/api/ui/v1/unifi/icons/*", (route) => {
+    icons.push(new URL(route.request().url()).pathname);
+    return route.fulfill({ status: 200, contentType: "image/png", body: CACHED_PNG });
+  });
+  const foreign = [];
+  page.on("request", (req) => {
+    if (!req.url().startsWith(liveURL) && !req.url().startsWith("data:")) foreign.push(req.url());
+  });
+  const loaded = (img) => img.evaluate((el) => el.complete && el.naturalWidth > 0);
+
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    await page.goto(liveURL + "/unifi");
+    const row = page.locator("main.workspace").getByRole("link", { name: "Workshop Gateway", exact: true });
+    const rowArt = row.locator("img.device-art");
+    await rowArt.waitFor();
+    await page.waitForFunction((el) => el.complete && el.naturalWidth > 0, await rowArt.elementHandle());
+    assert.deepEqual(await layoutBoundsViolations(page), [], `live /unifi at ${width}px`);
+
+    await row.click();
+    const gatewayArt = page.locator("aside.inspector .identity img.device-art");
+    await gatewayArt.waitFor();
+    assert.ok(await loaded(gatewayArt));
+    assert.equal(await gatewayArt.getAttribute("alt"), "");
+    assert.deepEqual(await layoutBoundsViolations(page), [], `live /unifi/gw-1 at ${width}px`);
+
+    await page.goto(liveURL + "/clients");
+    await page
+      .locator("main.workspace")
+      .getByRole("link", { name: "Engineering Architecture Workstation Primary Display", exact: true })
+      .click();
+    const clientArt = page.locator("aside.inspector .identity img.device-art");
+    await clientArt.waitFor();
+    await page.waitForFunction((el) => el.complete && el.naturalWidth > 0, await clientArt.elementHandle());
+    assert.deepEqual(await layoutBoundsViolations(page), [], `live client inspector at ${width}px`);
+  }
+  assert.deepEqual(
+    [...new Set(icons)].sort(),
+    ["/api/ui/v1/unifi/icons/" + gatewayHash, "/api/ui/v1/unifi/icons/" + clientHash].sort(),
+  );
+  assert.deepEqual(foreign, []);
+  assert.deepEqual(errors, []);
 });
 
 test("live ui/dist populated phone layouts and touch controls fit 320px and 390px viewports", async (t) => {

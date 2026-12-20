@@ -978,7 +978,7 @@ describe("SQS queue dependency failures, gateway-only proxies, and editor valida
     }
 
     renderLiveQueue("/queues");
-    fireEvent.click(await screen.findByRole("button", { name: /New SQS queue/i }));
+    fireEvent.click(await screen.findByRole("link", { name: /New SQS queue/i }));
     await fillQueueDraft("Late Overview Queue", "late-overview");
     fireEvent.click(screen.getByRole("button", { name: "Create SQS queue" }));
     await waitFor(() =>
@@ -1008,7 +1008,7 @@ describe("SQS queue dependency failures, gateway-only proxies, and editor valida
     expect(await screen.findByRole("link", { name: "Late Overview Queue" })).toBeInTheDocument();
 
     // 2. Leave New SQS queue for an existing queue before delayed 201 arrives -> stay on Partner events.
-    fireEvent.click(screen.getByRole("button", { name: /New SQS queue/i }));
+    fireEvent.click(screen.getByRole("link", { name: /New SQS queue/i }));
     await fillQueueDraft("Late Switch Queue", "late-switch");
     fireEvent.click(screen.getByRole("button", { name: "Create SQS queue" }));
     await waitFor(() =>
@@ -1083,7 +1083,7 @@ describe("SQS queue dependency failures, gateway-only proxies, and editor valida
     expect(screen.queryByText(/abandoned queue edit error/i)).not.toBeInTheDocument();
 
     // 4. Delayed failure after replacing New SQS queue with a fresh editor must not leak errors.
-    fireEvent.click(screen.getByRole("button", { name: /New SQS queue/i }));
+    fireEvent.click(screen.getByRole("link", { name: /New SQS queue/i }));
     await fillQueueDraft("Late Fail Queue", "late-fail");
     fireEvent.click(screen.getByRole("button", { name: "Create SQS queue" }));
     await waitFor(() =>
@@ -1092,7 +1092,7 @@ describe("SQS queue dependency failures, gateway-only proxies, and editor valida
 
     fireEvent.click(screen.getByRole("button", { name: "Close details" }));
     await waitFor(() => expect(screen.queryByRole("complementary", { name: "Details" })).not.toBeInTheDocument());
-    fireEvent.click(screen.getByRole("button", { name: /New SQS queue/i }));
+    fireEvent.click(screen.getByRole("link", { name: /New SQS queue/i }));
     await fillQueueDraft("Ordinary Queue", "ordinary");
 
     const getsBefore3 = api.calls.filter((c) => c.method === "GET" && c.path === "/sqs-queues").length;

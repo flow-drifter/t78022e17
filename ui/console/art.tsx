@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useId, useState, type ReactNode } from "react";
 import { API_BASE } from "../src/api/http";
 type DeviceAppearance = { name: string; model?: string | null; is_gateway?: boolean };
 
@@ -187,12 +187,14 @@ const CACHED_THUMBNAIL = /^[a-f0-9]{64}$/;
 
 // Original device thumbnails. Keep the silhouette recognisable at table size and use
 // the same illustration at full size in the inspector. `thumbnail` is the record's cached image
-// hash; without a valid one, or when the image fails to load, the generic illustration stays.
+// hash; without a valid one, or when the image fails to load, `fallback` or else the generic
+// illustration stays.
 export function DeviceArt({
   device: d,
   size = 32,
   thumbnail,
-}: Readonly<{ device: DeviceAppearance; size?: number; thumbnail?: string | null }>) {
+  fallback,
+}: Readonly<{ device: DeviceAppearance; size?: number; thumbnail?: string | null; fallback?: ReactNode }>) {
   const id = useId().replaceAll(":", "");
   const [failed, setFailed] = useState<string>();
   if (thumbnail && thumbnail !== failed && CACHED_THUMBNAIL.test(thumbnail)) {
@@ -211,6 +213,7 @@ export function DeviceArt({
       />
     );
   }
+  if (fallback !== undefined) return fallback;
   const kind = deviceKind(d);
   const palette = SCREEN_PALETTES[kind] ?? DEFAULT_PALETTE;
   const [a, b, c] = palette;

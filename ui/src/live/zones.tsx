@@ -138,10 +138,10 @@ export function LiveForwardZonesPage({
           value={search}
           onChange={(e) => onSearchChange(e.target.value)}
         />
-        <button type="button" className="action primary" onClick={() => go("zones", CREATE_ID)}>
+        <a className="action primary" {...go.link("zones", CREATE_ID)}>
           <Plus size={15} />
           New forward zone
-        </button>
+        </a>
       </div>
       {zonesQuery.error && (
         <div className="log-gap" role="alert">

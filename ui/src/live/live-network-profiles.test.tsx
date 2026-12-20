@@ -390,7 +390,7 @@ describe("live console #997 and #998 flows", () => {
 
     // Navigate to Profiles -> New profile and verify reserved "none" ID is rejected.
     fireEvent.click(screen.getByRole("link", { name: "Profiles" }));
-    fireEvent.click(await screen.findByRole("button", { name: /New profile/i }));
+    fireEvent.click(await screen.findByRole("link", { name: /New profile/i }));
     fireEvent.change(await screen.findByLabelText("Profile name"), { target: { value: "None" } });
     fireEvent.change(screen.getByLabelText("Profile ID"), { target: { value: "none" } });
     fireEvent.click(screen.getByRole("button", { name: "Create profile" }));
@@ -911,7 +911,7 @@ describe("live console #997 and #998 flows", () => {
       await waitFor(() => expect(window.location.pathname).toBe("/unifi"));
 
       // Click "New gateway" -> /new/unifi, register gateway receiving ID "new".
-      fireEvent.click(screen.getByRole("button", { name: /New gateway/i }));
+      fireEvent.click(screen.getByRole("link", { name: /New gateway/i }));
       await waitFor(() => expect(window.location.pathname).toBe("/new/unifi"));
       inspector = await screen.findByRole("complementary", { name: "Details" });
       const registerSection = within(inspector)

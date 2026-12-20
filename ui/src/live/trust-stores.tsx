@@ -226,10 +226,10 @@ export function LiveTrustStoresPage({
           value={search}
           onChange={(e) => onSearchChange(e.target.value)}
         />
-        <button type="button" className="action primary" onClick={() => go("stores", CREATE_ID)}>
+        <a className="action primary" {...go.link("stores", CREATE_ID)}>
           <Plus size={15} />
           New trust store
-        </button>
+        </a>
       </div>
       {storesQuery.error && (
         <div className="log-gap" role="alert">
