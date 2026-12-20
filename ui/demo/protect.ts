@@ -305,8 +305,8 @@ function deleteProfile(s: DemoState, p: Protect, { now, publish }: DemoRequest, 
   s.profiles.splice(i, 1);
   // Its groups and tags go with it.
   for (const d of s.unifi.stations) {
-    d.profiles = d.profiles.filter(p => p !== id);
-    d.allowed = d.allowed.filter(p => p !== id);
+    d.profiles = d.profiles.filter((x) => x !== id);
+    d.allowed = d.allowed.filter((x) => x !== id);
   }
   intents(s, "profiles").delete(id);
   followTrials(p, id, before.trial_bundles ?? [], [], now);
