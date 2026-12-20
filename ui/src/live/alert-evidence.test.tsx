@@ -585,7 +585,7 @@ describe("live alert evidence current feed checks and retained context (#1069)",
 
     // Load page 2 and select Copy 3 (missing profile / refused).
     fireEvent.click(screen.getByRole("button", { name: "Load more copies" }));
-    fireEvent.click(await screen.findByRole("button", { name: /third\[\.\]badcdn\[\.\]example/i }));
+    fireEvent.click(await screen.findByRole("link", { name: /third\[\.\]badcdn\[\.\]example/i }));
     const copy3Section = (await screen.findByRole("heading", { name: /Evidence copy · rec-multi-3/i })).closest(
       "section",
     )!;
@@ -594,13 +594,13 @@ describe("live alert evidence current feed checks and retained context (#1069)",
     expect(screen.getByText(/No profile was applied to this query \(No network profile\)/i)).toBeInTheDocument();
 
     // Select Copy 4 (root name "."): unavailable check explains why without calling explain.
-    fireEvent.click(screen.getByRole("button", { name: /^\s*\.\s*$/ }));
+    fireEvent.click(screen.getByRole("link", { name: /^\s*\.\s*$/ }));
     await screen.findByRole("heading", { name: /Evidence copy · rec-multi-4/i });
     expect(screen.getByText(/The retained name \(\.\) cannot be checked against current feeds/i)).toBeInTheDocument();
     expect(api.calls.filter((c) => c.path.endsWith("/explain"))).toHaveLength(explainCountAfterCopy1);
 
     // Return to Copy 1, simulate Core evicting it, emit WS resync -> shows "Evidence copy no longer retained".
-    fireEvent.click(screen.getByRole("button", { name: /www\[\.\]site\[\.\]example/i }));
+    fireEvent.click(screen.getByRole("link", { name: /www\[\.\]site\[\.\]example/i }));
     await screen.findByRole("heading", { name: /Evidence copy · rec-multi-1/i });
     copy1Evicted = true;
     act(() => {

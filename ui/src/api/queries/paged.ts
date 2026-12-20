@@ -48,7 +48,12 @@ export const NEWEST_PAGES_MAX = 5;
  * after them (a sparse search of an edge's log) say nothing of the loaded rows, which stay; what
  * they say of missing lines goes on the first page.
  */
-export function withNewest<P extends ListPage>(data: ListData<P>, newest: ListData<P>, rowKey: (row: Row<NoInfer<P>>) => string): ListData<P> {
+export function withNewest<P extends ListPage>(
+  data: ListData<P>,
+  newest: ListData<P>,
+  rowKey: (row: Row<NoInfer<P>>) => string,
+  joinPage?: (newestLast: P, overlappedPage: P, restItems: Row<NoInfer<P>>[]) => Partial<P>,
+): ListData<P> {
   const fresh = new Set(newest.pages.flatMap((p) => p.items.map(rowKey)));
   const shared = (r: Row<P>) => fresh.has(rowKey(r));
   const last = newest.pages.at(-1);
@@ -77,11 +82,13 @@ export function withNewest<P extends ListPage>(data: ListData<P>, newest: ListDa
   // They reach the last loaded row: Load more goes on from there.
   if (rest.length === 0 && older.length === 0) return newest;
   const mergedGaps = mergeGaps(page.gaps, last.gaps);
+  const extra = joinPage ? joinPage(last, page, rest) : undefined;
   return {
     pages: [
       ...newest.pages.slice(0, -1),
       {
         ...last,
+        ...extra,
         items: [...last.items, ...rest],
         next_cursor: page.next_cursor,
         gap: page.gap ?? last.gap,
@@ -181,6 +188,25 @@ export function resetPagedLists(qc: QueryClient) {
 /** Whether a query is a `usePagedList`'s. */
 export const isPagedList = (q: { meta?: Record<string, unknown> }) => q.meta?.pagedList === true;
 
+/** Reads remaining fresh pages after `newest` up to `targetPages` to reconcile middle evictions. */
+async function readRemainingPages<P extends ListPage>(
+  newest: ListData<P>,
+  targetPages: number,
+  fetchPage: (cursor: string | undefined, signal: AbortSignal) => Promise<P>,
+  signal: AbortSignal,
+): Promise<ListData<P>> {
+  const pages = [...newest.pages];
+  const pageParams = [...newest.pageParams];
+  let cursor = pages.at(-1)?.next_cursor ?? undefined;
+  while (cursor !== undefined && pages.length < targetPages) {
+    const next = await fetchPage(cursor, signal);
+    pages.push(next);
+    pageParams.push(cursor);
+    cursor = next.next_cursor ?? undefined;
+  }
+  return { pages, pageParams };
+}
+
 /**
  * A list read a page at a time with "Load more", newest rows first, that refreshes by itself: on
  * focus while stale, with `interval` by polling, and on events that add rows (`refreshPagedLists`).
@@ -196,6 +222,8 @@ export function usePagedList<P extends ListPage>({
   rowKey,
   keep,
   interval,
+  joinPage,
+  needsFullReconcile,
 }: {
   queryKey: readonly unknown[];
   fetchPage: (cursor: string | undefined, signal: AbortSignal) => Promise<P>;
@@ -203,6 +231,10 @@ export function usePagedList<P extends ListPage>({
   /** For a time window that moves on: which loaded rows are still in it as a refresh lands. */
   keep?: () => (row: Row<NoInfer<P>>) => boolean;
   interval?: number;
+  /** Merges page-scoped metadata (such as evidence answers) when `withNewest` joins two pages. */
+  joinPage?: (newestLast: P, overlappedPage: P, restItems: Row<NoInfer<P>>[]) => Partial<P>;
+  /** Returns true when middle evictions may have removed rows from older loaded pages. */
+  needsFullReconcile?: (prev: ListData<P>, newest: ListData<P>, joined: ListData<P>) => boolean;
 }) {
   const qc = useQueryClient();
   const hash = hashKey(queryKey);
@@ -222,9 +254,9 @@ export function usePagedList<P extends ListPage>({
     refetchInterval: (query) => (!hasOlderRows(query, prunes) && interval) || false,
     meta: { pagedList: true },
   });
-  const latest = React.useRef({ fetchPage, rowKey, keep });
+  const latest = React.useRef({ fetchPage, rowKey, keep, joinPage, needsFullReconcile });
   React.useEffect(() => {
-    latest.current = { fetchPage, rowKey, keep };
+    latest.current = { fetchPage, rowKey, keep, joinPage, needsFullReconcile };
   });
   // A failed read of the newest rows: the list's error until its data next changes.
   const [failed, setFailed] = React.useState<{ error: Error; data: unknown; at: number }>();
@@ -249,14 +281,18 @@ export function usePagedList<P extends ListPage>({
         return true;
       }
       const before = query.state;
-      const { fetchPage, rowKey, keep } = latest.current;
+      const { fetchPage, rowKey, keep, joinPage, needsFullReconcile } = latest.current;
       const unchanged = () => !ctrl.signal.aborted && find() === query && query.state === before;
       reading = true;
       try {
         const newest = await readNewest(query.state.data, fetchPage, rowKey, ctrl.signal);
         if (!unchanged()) return false;
-        const joined = withNewest(query.state.data, newest, rowKey);
-        qc.setQueryData(query.queryKey, keep ? pruned(joined, keep()) : joined);
+        const joined = withNewest(query.state.data, newest, rowKey, joinPage);
+        const reconciled = needsFullReconcile?.(query.state.data, newest, joined)
+          ? await readRemainingPages(newest, query.state.data.pages.length, fetchPage, ctrl.signal)
+          : joined;
+        if (!unchanged()) return false;
+        qc.setQueryData(query.queryKey, keep ? pruned(reconciled, keep()) : reconciled);
       } catch (e) {
         if (!unchanged()) return false;
         setFailed({ error: e instanceof Error ? e : new Error(String(e)), data: before.data, at: before.dataUpdatedAt });

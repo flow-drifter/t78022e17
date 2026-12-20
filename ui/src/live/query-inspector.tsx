@@ -19,7 +19,6 @@ import { useEntities } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
 import type {
   Coverage,
-  DecodedMessage,
   DnssecResult,
   EdgeView,
   Explanation,
@@ -43,6 +42,7 @@ import {
 } from "../../console/primitives";
 import { fmt, names, type Go, type LiveFilters, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
+import { DecodedMessageSection } from "./dns-message";
 import { LivePermanentRule } from "./permanent-rule";
 import { LiveTemporaryAllow, QueryGrantsSection } from "./temporary-allow";
 
@@ -365,92 +365,6 @@ function LiveQueryTimeline({
         </ActionHint>
       </QuickActions>
     </div>
-  );
-}
-
-function keyedEntries<T>(items: readonly T[], baseKey: (item: T) => string): Array<{ key: string; item: T }> {
-  const counts = new Map<string, number>();
-  return items.map((item) => {
-    const base = baseKey(item);
-    const seen = counts.get(base) ?? 0;
-    counts.set(base, seen + 1);
-    return { key: seen === 0 ? base : `${base}#${seen}`, item };
-  });
-}
-
-function DecodedMessageSection({
-  title,
-  message,
-  records,
-  flagged,
-  note,
-}: Readonly<{
-  title: string;
-  message: DecodedMessage | null | undefined;
-  records: readonly string[];
-  flagged: ReadonlySet<string>;
-  note?: string;
-}>) {
-  const show = (t: string) => displayText(t, flagged);
-  const rrKey = (rr: DecodedMessage["answer"][number]) => `${rr.name}|${rr.type}|${rr.ttl}|${rr.data}`;
-  const answers = message ? keyedEntries(message.answer, rrKey) : [];
-  const authorities = message ? keyedEntries(message.authority, rrKey) : [];
-  const additionals = message ? keyedEntries(message.additional, rrKey) : [];
-  const rawLines = !message ? keyedEntries(records, (line) => line) : [];
-  return (
-    <Section title={title}>
-      {note && <p>{note}</p>}
-      {message && (
-        <>
-          <FactList
-            rows={[
-              { label: "Response code", value: escapeControl(message.rcode) },
-              { label: "Flags", value: message.flags.join(", ") || "—" },
-              ...(message.complete ? [] : [{ label: "Decoded", value: "Incomplete message" }]),
-            ]}
-          />
-          {answers.length > 0 && (
-            <div className="dns-records">
-              {answers.map(({ key, item: rr }) => (
-                <code key={key} className="rule">
-                  {show(rr.name)} {rr.ttl} {escapeControl(rr.type)} {show(rr.data)}
-                </code>
-              ))}
-            </div>
-          )}
-          {authorities.length > 0 && (
-            <details>
-              <summary>Authority records ({fmt(authorities.length)})</summary>
-              {authorities.map(({ key, item: rr }) => (
-                <code key={key} className="rule">
-                  {show(rr.name)} {rr.ttl} {escapeControl(rr.type)} {show(rr.data)}
-                </code>
-              ))}
-            </details>
-          )}
-          {additionals.length > 0 && (
-            <details>
-              <summary>Additional records ({fmt(additionals.length)})</summary>
-              {additionals.map(({ key, item: rr }) => (
-                <code key={key} className="rule">
-                  {show(rr.name)} {rr.ttl} {escapeControl(rr.type)} {show(rr.data)}
-                </code>
-              ))}
-            </details>
-          )}
-        </>
-      )}
-      {!message && rawLines.length > 0 && (
-        <div className="dns-records">
-          {rawLines.map(({ key, item: line }) => (
-            <code key={key} className="rule">
-              {show(line)}
-            </code>
-          ))}
-        </div>
-      )}
-      {!message && records.length === 0 && <p>No DNS records captured.</p>}
-    </Section>
   );
 }
 

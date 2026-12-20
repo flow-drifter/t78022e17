@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQueries, useQuery } from "@tanstack/react-query";
 import {
   ArrowUpRight,
   Check,
@@ -8,6 +8,7 @@ import {
   Globe,
   Layers,
   List,
+  Monitor,
   Network,
   Radar,
   RotateCcw,
@@ -17,13 +18,13 @@ import {
   Settings,
   X,
 } from "lucide-react";
-import { errorMessage } from "@/api/errors";
+import { ApiError, errorMessage } from "@/api/errors";
 import { client, request, unwrap } from "@/api/http";
 import { useAlertKinds, useAlertMutation, useAlerts, useOpenAlerts, type AlertFilter } from "@/api/queries/alerts";
 import { useEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
-import { useUnifiNetworks } from "@/api/queries/unifi";
+import { useKnownDevices, useUnifiNetworks } from "@/api/queries/unifi";
 import type {
   Alert,
   AlertCounts,
@@ -32,6 +33,7 @@ import type {
   AllowGrant,
   Coverage,
   EdgeView,
+  KnownDevice,
 } from "@/api/types";
 import { parseActivationDetails } from "@/lib/activation-details";
 import { displayText, flaggedDomainsOf, unfangDomain } from "@/lib/defang";
@@ -56,13 +58,14 @@ import {
   type FactRow,
   type PanelItem,
 } from "../../console/primitives";
-import { fmt, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
+import { fmt, type Go, type LinkProps, type LiveFilters, type SelectCopy, type SelectTab } from "../../console/routes";
 import { capitalise, useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { LiveAlertEvidence } from "./alert-evidence";
 import { shouldSelectLiveRow } from "./helpers";
 import { alertNetworkId, encodeNetworkKey } from "./network-model";
 import { useLiveSession } from "./provider";
+import { resolveVerifiedDeviceTarget } from "./unifi-identity";
 import { UnifiLeftBehindMemberships } from "./unifi-writes";
 import { mapWriteError } from "./write-feedback";
 
@@ -184,8 +187,13 @@ function alertStateLabel(open: boolean, resolvedByHand: boolean, short = false):
   return short ? "Cleared" : "Cleared automatically";
 }
 
+type ReplayCoverageState =
+  | { status: "pending" }
+  | { status: "error"; error: unknown; retry: () => void }
+  | { status: "ready"; data: Coverage };
+
 interface ReplayWindow {
-  status: "retained" | "partial" | "expired";
+  status: "retained" | "partial" | "expired" | "pending" | "unavailable";
   from?: string;
   to?: string;
   retainedFrom?: string;
@@ -201,21 +209,26 @@ function replayPaddingMs(pointCount: number, rawSpan: number, retentionMs: numbe
   return Math.max(0, Math.min(60_000, Math.floor((retentionMs - rawSpan) / 2)));
 }
 
+function parseTimestampList(values: (string | undefined)[]): number[] {
+  return values
+    .filter((s): s is string => Boolean(s))
+    .map((s) => Date.parse(s))
+    .filter((ms) => !Number.isNaN(ms));
+}
+
 function parseReplayTimestamps(
   firstSeen: string,
   lastSeen: string,
   details: Record<string, unknown>,
 ): number[] {
-  return [
-    firstSeen,
-    lastSeen,
-    strField(details, "answered_at"),
+  // Prefer the recorded answer interval when supplied so retroactive alerts raised days later
+  // do not combine the original answer time with the later detection time.
+  const answerPoints = parseTimestampList([
     strField(details, "first_answered_at"),
-    strField(details, "at"),
-  ]
-    .filter((s): s is string => Boolean(s))
-    .map((s) => Date.parse(s))
-    .filter((ms) => !Number.isNaN(ms));
+    strField(details, "answered_at"),
+  ]);
+  if (answerPoints.length > 0) return answerPoints;
+  return parseTimestampList([firstSeen, lastSeen, strField(details, "at")]);
 }
 
 function resolveReplayFloor(
@@ -236,25 +249,30 @@ function resolveReplayFloor(
 }
 
 function clampReplayWindow(
-  rawStart: number,
-  rawEnd: number,
+  rawStartMs: number,
+  rawEndMs: number,
+  padMs: number,
   retentionMs: number | null,
   floorMs: number | null,
   retainedFrom: string | undefined,
 ): ReplayWindow {
-  let startMs = rawStart;
-  let endMs = rawEnd <= rawStart ? rawStart + 120_000 : rawEnd;
-  if (floorMs !== null && endMs <= floorMs) {
+  // Decide expiry against the actual unpadded interval so padding cannot resurrect expired answers.
+  if (floorMs !== null && rawEndMs < floorMs) {
     return { status: "expired", retainedFrom };
   }
-  let clipped = false;
+  let startMs = rawStartMs - padMs;
+  let endMs = rawEndMs + padMs;
+  if (endMs <= startMs) {
+    endMs = startMs + 120_000;
+  }
+  const clipped =
+    (floorMs !== null && rawStartMs < floorMs) ||
+    (retentionMs !== null && rawEndMs - rawStartMs > retentionMs);
   if (retentionMs !== null && endMs - startMs > retentionMs) {
     startMs = endMs - retentionMs;
-    clipped = true;
   }
   if (floorMs !== null && startMs < floorMs) {
     startMs = floorMs;
-    clipped = true;
   }
   if (endMs <= startMs) {
     endMs = startMs + 120_000;
@@ -271,22 +289,27 @@ function buildReplayWindow(
   firstSeen: string,
   lastSeen: string,
   details: Record<string, unknown>,
-  coverage: Coverage | undefined,
+  coverageState: ReplayCoverageState,
 ): ReplayWindow {
+  if (coverageState.status === "pending") return { status: "pending" };
+  if (coverageState.status === "error") return { status: "unavailable" };
+  const coverage = coverageState.data;
   const nowMs = Date.now();
   const points = parseReplayTimestamps(firstSeen, lastSeen, details);
   const rawStartMs = points.length > 0 ? Math.min(...points) : nowMs - 3_600_000;
   const rawEndMs = points.length > 0 ? Math.max(...points) : nowMs;
-  const retentionS = coverage?.query_logs.retention_s;
+  const retentionS = coverage.query_logs.retention_s;
   const retentionMs = typeof retentionS === "number" && retentionS > 0 ? retentionS * 1000 : null;
   const padMs = replayPaddingMs(points.length, rawEndMs - rawStartMs, retentionMs);
   const { floorMs, retainedFrom } = resolveReplayFloor(coverage, nowMs, retentionMs);
-  return clampReplayWindow(rawStartMs - padMs, rawEndMs + padMs, retentionMs, floorMs, retainedFrom);
+  return clampReplayWindow(rawStartMs, rawEndMs, padMs, retentionMs, floorMs, retainedFrom);
 }
 
 function replayMetaLabel(status: ReplayWindow["status"]): string {
   if (status === "partial") return "Retained part of alert interval";
   if (status === "expired") return "Recent retained queries";
+  if (status === "pending") return "Checking query log retention…";
+  if (status === "unavailable") return "Retention unavailable · scoped query search";
   return "Exact interval replay";
 }
 
@@ -339,19 +362,39 @@ function AlertHistoryPanel({
   detail,
   edges,
   keepsEvidence,
-  onSelectEvidenceRecord,
+  selectCopy,
   go,
 }: Readonly<{
   detail: AlertDetail;
   edges: EdgeView[] | undefined;
   keepsEvidence: boolean;
-  onSelectEvidenceRecord: (recordId: string) => void;
+  selectCopy: SelectCopy;
   go: Go;
 }>) {
   const { alert, history, history_dropped } = detail;
   const edge = edges?.find((e) => e.id === alert.edge);
   const reversed = useMemo(() => keyedHistoryItems([...history].reverse()), [history]);
   const { items, pager } = useListPage(reversed, "events", 8);
+
+  const visibleRecordIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const { entry } of items) {
+      const id = historyRecordId(entry.detail);
+      if (id) ids.add(id);
+    }
+    return [...ids];
+  }, [items]);
+
+  const logChecks = useQueries({
+    queries: visibleRecordIds.map((recordId) => ({
+      queryKey: qk.logRecord(recordId),
+      queryFn: ({ signal }: { signal: AbortSignal }) =>
+        unwrap(client.GET("/api/ui/v1/logs/{id}", { params: { path: { id: recordId } }, signal })),
+      retry: false,
+    })),
+  });
+
+  const logStateById = new Map(visibleRecordIds.map((id, idx) => [id, logChecks[idx]]));
 
   return (
     <Section
@@ -379,6 +422,9 @@ function AlertHistoryPanel({
         <ol>
           {items.map(({ entry, key }) => {
             const recordId = historyRecordId(entry.detail);
+            const check = recordId ? logStateById.get(recordId) : undefined;
+            const logExpired = check?.error instanceof ApiError && check.error.status === 404;
+            const logError = check?.error && !logExpired ? check.error : null;
             return (
               <li key={key} className="row">
                 <div>
@@ -387,20 +433,28 @@ function AlertHistoryPanel({
                     <span>
                       {" "}
                       ·{" "}
-                      <a className="text-link" {...go.link("queries", recordId)}>
-                        View query
-                      </a>
+                      {check?.data && (
+                        <a className="text-link" {...go.link("queries", recordId)}>
+                          View query
+                        </a>
+                      )}
+                      {logExpired && <small>Query expired from log</small>}
+                      {logError && (
+                        <>
+                          <small>Query check failed</small>{" "}
+                          <button type="button" className="text-link" onClick={() => void check?.refetch()}>
+                            Retry
+                          </button>
+                        </>
+                      )}
+                      {!check?.data && !logExpired && !logError && <small>Checking query log…</small>}
                       {keepsEvidence && (
                         <>
                           {" "}
                           ·{" "}
-                          <button
-                            type="button"
-                            className="text-link"
-                            onClick={() => onSelectEvidenceRecord(recordId)}
-                          >
+                          <a className="text-link" {...selectCopy.link(recordId)}>
                             View evidence copy
-                          </button>
+                          </a>
                         </>
                       )}
                     </span>
@@ -687,11 +741,13 @@ function NetworkCleanupFailedSection({ alert }: Readonly<{ alert: Alert }>) {
 function RefusedAllowSection({
   detail,
   edges,
+  knownDevices,
   flagged,
   go,
 }: Readonly<{
   detail: AlertDetail;
   edges: EdgeView[] | undefined;
+  knownDevices: readonly KnownDevice[] | undefined;
   flagged: ReadonlySet<string>;
   go: Go;
 }>) {
@@ -703,7 +759,7 @@ function RefusedAllowSection({
   const recordId = strField(d, "record");
   const deviceMac = strField(d, "device");
   const sourceAddr = strField(d, "source_addr");
-  const targetName = strField(d, "name") ?? strField(d, "target");
+  const targetName = stripTrailingDots(strField(d, "name") ?? strField(d, "target"));
   const refusal = strField(d, "code") ?? strField(d, "refusal");
   const reason = strField(d, "reason");
   const alertReportedAt = strField(d, "reported_at");
@@ -726,6 +782,7 @@ function RefusedAllowSection({
         }),
       ),
     enabled: Boolean(edgeId && grantId),
+    retry: false,
   });
 
   // Correlate strictly by (gateway, device, request) with no cross-gateway fallback.
@@ -741,8 +798,42 @@ function RefusedAllowSection({
 
   const verifiedDeviceId = detail.device_id ?? matchedGrant?.device_id ?? null;
   const verifiedRecordId = matchedGrant?.record ?? recordId;
+  const liveRecordQuery = useQuery({
+    queryKey: qk.logRecord(verifiedRecordId ?? ""),
+    queryFn: ({ signal }) =>
+      unwrap(client.GET("/api/ui/v1/logs/{id}", { params: { path: { id: verifiedRecordId ?? "" } }, signal })),
+    enabled: Boolean(verifiedRecordId),
+    retry: false,
+  });
+  const recordExpired = liveRecordQuery.error instanceof ApiError && liveRecordQuery.error.status === 404;
+  const recordError = liveRecordQuery.error && !recordExpired ? liveRecordQuery.error : null;
+
+  const verifiedDevice = resolveVerifiedDeviceTarget({
+    edgeId,
+    deviceId: verifiedDeviceId,
+    mac: deviceMac,
+    knownDevices,
+    edges,
+  });
+
   const reportedAt = alertReportedAt ?? matchedGrant?.reported_at ?? undefined;
-  const recordMeta = matchedGrant ? "Verified grant query record" : "Recorded alert query ID";
+  const recordMeta = matchedGrant ? "Verified grant query record" : "Verified query record";
+  const scopedNameFilters: LiveFilters | undefined = targetName
+    ? {
+        ...(edgeId ? { edge: edgeId } : {}),
+        ...(verifiedDeviceId ? { device: verifiedDeviceId } : sourceAddr ? { source_addr: sourceAddr } : {}),
+        qname: targetName,
+        match: "suffix",
+      }
+    : undefined;
+  const scopedClientFilters: LiveFilters | undefined =
+    verifiedDeviceId || sourceAddr
+      ? {
+          ...(edgeId ? { edge: edgeId } : {}),
+          ...(verifiedDeviceId ? { device: verifiedDeviceId } : { source_addr: sourceAddr }),
+        }
+      : undefined;
+
   const rows: FactRow[] = [
     ...(edgeId ? [{ label: "Gateway", value: edgeName(edges, edgeId) }] : []),
     ...(grantId ? [{ label: "Request ID", value: escapeControl(grantId) }] : []),
@@ -767,6 +858,19 @@ function RefusedAllowSection({
       >
         {reason && <p>{escapeControl(reason)}</p>}
         <FactList rows={rows} />
+        {grantsQuery.isError && (
+          <Note
+            severity="warning"
+            title="Could not load refused allow grants"
+            action={
+              <button type="button" className="text-link" onClick={() => void grantsQuery.refetch()}>
+                Retry
+              </button>
+            }
+          >
+            <p>{errorMessage(grantsQuery.error)}</p>
+          </Note>
+        )}
       </Section>
       <Section title="Verified links">
         {edgeId && (
@@ -779,7 +883,17 @@ function RefusedAllowSection({
             icon={<Router size={16} />}
           />
         )}
-        {verifiedRecordId && (
+        {verifiedDevice && (
+          <LinkRow
+            go={go}
+            page={verifiedDevice.page}
+            id={verifiedDevice.id}
+            label={escapeControl(verifiedDevice.label)}
+            meta={verifiedDevice.meta}
+            icon={verifiedDevice.page === "clients" ? <Monitor size={16} /> : <Router size={16} />}
+          />
+        )}
+        {verifiedRecordId && liveRecordQuery.data && (
           <LinkRow
             go={go}
             page="queries"
@@ -791,6 +905,56 @@ function RefusedAllowSection({
             }
             meta={recordMeta}
             icon={<Globe size={16} />}
+          />
+        )}
+        {verifiedRecordId && !liveRecordQuery.data && liveRecordQuery.isPending && (
+          <p>Checking whether blocked query {escapeControl(verifiedRecordId)} is still retained…</p>
+        )}
+        {verifiedRecordId && recordExpired && (
+          <Note title="Blocked query expired from query log">
+            <p>
+              Query {escapeControl(verifiedRecordId)} has aged out of the query log. A matching refused grant does not
+              keep the original log row past retention.
+            </p>
+          </Note>
+        )}
+        {verifiedRecordId && recordError && (
+          <Note
+            severity="warning"
+            title="Could not verify blocked query record"
+            action={
+              <button type="button" className="text-link" onClick={() => void liveRecordQuery.refetch()}>
+                Retry
+              </button>
+            }
+          >
+            <p>{errorMessage(recordError)}</p>
+          </Note>
+        )}
+        {targetName && scopedNameFilters && (
+          <LinkRow
+            go={go}
+            page="queries"
+            filters={scopedNameFilters}
+            label={`Recent queries · ${displayText(targetName, flagged)}`}
+            meta="Scoped query search"
+            icon={<Search size={16} />}
+          />
+        )}
+        {scopedClientFilters && (
+          <LinkRow
+            go={go}
+            page="queries"
+            filters={scopedClientFilters}
+            label={
+              verifiedDevice
+                ? `Device queries · ${escapeControl(verifiedDevice.label)}`
+                : verifiedDeviceId
+                  ? `Device queries · ${escapeControl(deviceMac || verifiedDeviceId)}`
+                  : `Address queries · ${escapeControl(sourceAddr ?? "")}`
+            }
+            meta="Scoped query search"
+            icon={<Search size={16} />}
           />
         )}
       </Section>
@@ -1091,20 +1255,22 @@ function buildReplayFilters(
 function SecurityAlertSection({
   detail,
   edges,
+  knownDevices,
   kindInfo,
   keepsEvidence,
-  coverage,
+  coverageState,
   flagged,
-  onOpenEvidence,
+  selectCopy,
   go,
 }: Readonly<{
   detail: AlertDetail;
   edges: EdgeView[] | undefined;
+  knownDevices: readonly KnownDevice[] | undefined;
   kindInfo: AlertKindView | undefined;
   keepsEvidence: boolean;
-  coverage: Coverage | undefined;
+  coverageState: ReplayCoverageState;
   flagged: ReadonlySet<string>;
-  onOpenEvidence: (recordId?: string) => void;
+  selectCopy: SelectCopy;
   go: Go;
 }>) {
   const { alert } = detail;
@@ -1118,11 +1284,31 @@ function SecurityAlertSection({
     rawDomain && rawQueryName && rawDomain.toLowerCase() !== rawQueryName.toLowerCase() ? rawDomain : undefined;
   const recordId = strField(d, "record");
   const sourceAddr = strField(d, "source_addr");
+  const deviceMac = strField(d, "device");
   const deviceId = detail.device_id ?? undefined;
-  const deviceLabel = escapeControl(detail.device_context?.name || strField(d, "device") || deviceId || "");
+  const deviceLabel = escapeControl(detail.device_context?.name || deviceMac || deviceId || "");
   const unrecordedAnswers = numField(d, "unrecorded_answers");
-  const replayWindow = buildReplayWindow(alert.first_seen, alert.last_seen, d, coverage);
+  const verifiedDevice = resolveVerifiedDeviceTarget({
+    edgeId,
+    deviceId,
+    mac: deviceMac,
+    knownDevices,
+    edges,
+  });
+
+  const liveRecordQuery = useQuery({
+    queryKey: qk.logRecord(recordId ?? ""),
+    queryFn: ({ signal }) =>
+      unwrap(client.GET("/api/ui/v1/logs/{id}", { params: { path: { id: recordId ?? "" } }, signal })),
+    enabled: Boolean(recordId),
+    retry: false,
+  });
+  const recordExpired = liveRecordQuery.error instanceof ApiError && liveRecordQuery.error.status === 404;
+  const recordError = liveRecordQuery.error && !recordExpired ? liveRecordQuery.error : null;
+
+  const replayWindow = buildReplayWindow(alert.first_seen, alert.last_seen, d, coverageState);
   const replayMeta = replayMetaLabel(replayWindow.status);
+  const showReplayLinks = replayWindow.status !== "pending";
   const nameReplayFilters = queryName
     ? buildReplayFilters(replayWindow, edgeId, { deviceId, sourceAddr, qname: queryName })
     : undefined;
@@ -1139,9 +1325,9 @@ function SecurityAlertSection({
         title="Security finding"
         action={
           keepsEvidence ? (
-            <button type="button" className="text-link" onClick={() => onOpenEvidence(recordId)}>
+            <a className="text-link" {...selectCopy.link(recordId ?? null)}>
               <FileText size={14} /> Recorded evidence
-            </button>
+            </a>
           ) : undefined
         }
       >
@@ -1158,6 +1344,24 @@ function SecurityAlertSection({
       </Section>
 
       <Section title="Investigation links">
+        {coverageState.status === "pending" && <p>Checking query log retention…</p>}
+        {coverageState.status === "error" && (
+          <Note
+            severity="warning"
+            title="Could not check query log retention"
+            action={
+              <button type="button" className="text-link" onClick={coverageState.retry}>
+                Retry
+              </button>
+            }
+          >
+            <p>
+              {errorMessage(coverageState.error)}. Interval replay bounds are unavailable until retention coverage
+              loads; scoped searches below open recent retained queries
+              {keepsEvidence ? ", and preserved copies remain in Recorded evidence." : "."}
+            </p>
+          </Note>
+        )}
         {replayWindow.status === "expired" && replayWindow.retainedFrom && (
           <Note title="Original query interval expired">
             <p>
@@ -1167,7 +1371,7 @@ function SecurityAlertSection({
             </p>
           </Note>
         )}
-        {recordId && !unrecordedAnswers && (
+        {recordId && liveRecordQuery.data && (
           <LinkRow
             go={go}
             page="queries"
@@ -1177,7 +1381,48 @@ function SecurityAlertSection({
             icon={<Globe size={16} />}
           />
         )}
-        {queryName && nameReplayFilters && (
+        {recordId && !liveRecordQuery.data && liveRecordQuery.isPending && (
+          <p>Checking whether recorded query {escapeControl(recordId)} is still retained…</p>
+        )}
+        {recordId && recordExpired && (
+          <Note title="Recorded query expired from query log">
+            <p>
+              Query {escapeControl(recordId)} has aged out of the query log.
+              {keepsEvidence && (
+                <>
+                  {" "}
+                  <a className="text-link" {...selectCopy.link(recordId)}>
+                    Open preserved copy in Recorded evidence
+                  </a>
+                </>
+              )}
+            </p>
+          </Note>
+        )}
+        {recordId && recordError && (
+          <Note
+            severity="warning"
+            title="Could not verify recorded query"
+            action={
+              <button type="button" className="text-link" onClick={() => void liveRecordQuery.refetch()}>
+                Retry
+              </button>
+            }
+          >
+            <p>
+              {errorMessage(recordError)}
+              {keepsEvidence && (
+                <>
+                  {" "}
+                  <a className="text-link" {...selectCopy.link(recordId)}>
+                    Open preserved copy in Recorded evidence
+                  </a>
+                </>
+              )}
+            </p>
+          </Note>
+        )}
+        {showReplayLinks && queryName && nameReplayFilters && (
           <LinkRow
             go={go}
             page="queries"
@@ -1187,7 +1432,7 @@ function SecurityAlertSection({
             icon={<Search size={16} />}
           />
         )}
-        {groupedDomain && domainReplayFilters && (
+        {showReplayLinks && groupedDomain && domainReplayFilters && (
           <LinkRow
             go={go}
             page="queries"
@@ -1197,7 +1442,7 @@ function SecurityAlertSection({
             icon={<Globe size={16} />}
           />
         )}
-        {clientReplayFilters && (
+        {showReplayLinks && clientReplayFilters && (
           <LinkRow
             go={go}
             page="queries"
@@ -1205,6 +1450,16 @@ function SecurityAlertSection({
             label={deviceId ? `Device queries · ${deviceLabel}` : `Address queries · ${escapeControl(sourceAddr ?? "")}`}
             meta={replayMeta}
             icon={<Search size={16} />}
+          />
+        )}
+        {verifiedDevice && (
+          <LinkRow
+            go={go}
+            page={verifiedDevice.page}
+            id={verifiedDevice.id}
+            label={escapeControl(verifiedDevice.label)}
+            meta={verifiedDevice.meta}
+            icon={verifiedDevice.page === "clients" ? <Monitor size={16} /> : <Router size={16} />}
           />
         )}
         {edgeId && (
@@ -1443,20 +1698,22 @@ function AlertStateAction({
 function AlertKindBody({
   detail,
   edges,
+  knownDevices,
   kindInfo,
   keepsEvidence,
-  coverage,
+  coverageState,
   flagged,
-  onOpenEvidence,
+  selectCopy,
   go,
 }: Readonly<{
   detail: AlertDetail;
   edges: EdgeView[] | undefined;
+  knownDevices: readonly KnownDevice[] | undefined;
   kindInfo: AlertKindView | undefined;
   keepsEvidence: boolean;
-  coverage: Coverage | undefined;
+  coverageState: ReplayCoverageState;
   flagged: ReadonlySet<string>;
-  onOpenEvidence: (recordId?: string) => void;
+  selectCopy: SelectCopy;
   go: Go;
 }>) {
   const a = detail.alert;
@@ -1488,7 +1745,9 @@ function AlertKindBody({
         </>
       );
     case "temporary_allow_refused":
-      return <RefusedAllowSection detail={detail} edges={edges} flagged={flagged} go={go} />;
+      return (
+        <RefusedAllowSection detail={detail} edges={edges} knownDevices={knownDevices} flagged={flagged} go={go} />
+      );
     case "lookup_provider_down":
       return <LookupProviderDownSection alert={a} edges={edges} kindInfo={kindInfo} go={go} />;
     case "edge_fw_ack_late":
@@ -1506,11 +1765,12 @@ function AlertKindBody({
           <SecurityAlertSection
             detail={detail}
             edges={edges}
+            knownDevices={knownDevices}
             kindInfo={kindInfo}
             keepsEvidence={keepsEvidence}
-            coverage={coverage}
+            coverageState={coverageState}
             flagged={flagged}
-            onOpenEvidence={onOpenEvidence}
+            selectCopy={selectCopy}
             go={go}
           />
         );
@@ -1527,14 +1787,15 @@ function AlertInspectorBody({
   error,
   onRetry,
   edges,
+  knownDevices,
   kindInfo,
-  coverage,
+  coverageState,
   flagged,
   actionError,
   busy,
   onAction,
   selectedEvidenceRecord,
-  onSelectEvidenceRecord,
+  selectCopy,
   tab,
   setTab,
   go,
@@ -1546,14 +1807,15 @@ function AlertInspectorBody({
   error: unknown;
   onRetry: () => void;
   edges: EdgeView[] | undefined;
+  knownDevices: readonly KnownDevice[] | undefined;
   kindInfo: AlertKindView | undefined;
-  coverage: Coverage | undefined;
+  coverageState: ReplayCoverageState;
   flagged: ReadonlySet<string>;
   actionError: string;
   busy: boolean;
   onAction: (kind: "resolve" | "reopen" | "delete", id: number) => Promise<void>;
   selectedEvidenceRecord: string | null;
-  onSelectEvidenceRecord: (recordId: string | null) => void;
+  selectCopy: SelectCopy;
   tab: string;
   setTab: SelectTab;
   go: Go;
@@ -1596,11 +1858,6 @@ function AlertInspectorBody({
   const keepsEvidence = kindInfo ? kindInfo.keeps_evidence : FALLBACK_EVIDENCE_KINDS.has(a.kind);
   const showEvidenceTab = keepsEvidence || tab === "Recorded evidence" || selectedEvidenceRecord !== null;
 
-  function openEvidenceFor(recordId?: string) {
-    if (recordId) onSelectEvidenceRecord(recordId);
-    setTab("Recorded evidence");
-  }
-
   const overview = (
     <>
       {isError && (
@@ -1639,11 +1896,12 @@ function AlertInspectorBody({
       <AlertKindBody
         detail={detail}
         edges={edges}
+        knownDevices={knownDevices}
         kindInfo={kindInfo}
         keepsEvidence={keepsEvidence}
-        coverage={coverage}
+        coverageState={coverageState}
         flagged={flagged}
-        onOpenEvidence={openEvidenceFor}
+        selectCopy={selectCopy}
         go={go}
       />
 
@@ -1672,7 +1930,7 @@ function AlertInspectorBody({
       detail={detail}
       edges={edges}
       keepsEvidence={keepsEvidence}
-      onSelectEvidenceRecord={(recId) => openEvidenceFor(recId)}
+      selectCopy={selectCopy}
       go={go}
     />
   );
@@ -1690,7 +1948,7 @@ function AlertInspectorBody({
                 keepsEvidence={kindInfo?.keeps_evidence}
                 flagged={flagged}
                 selectedRecordId={selectedEvidenceRecord}
-                onSelectRecord={onSelectEvidenceRecord}
+                selectCopy={selectCopy}
                 go={go}
               />
             ),
@@ -1706,23 +1964,29 @@ function AlertInspectorBody({
 export function LiveAlertInspector({
   alertId,
   tab,
+  selectedCopy,
+  selectCopy,
   setTab,
   go,
   dismiss,
 }: Readonly<{
   alertId: string;
   tab: string;
+  selectedCopy: string | null;
+  selectCopy: SelectCopy;
   setTab: SelectTab;
   go: Go;
   dismiss: () => void;
 }>) {
   const { notify } = useLiveSession();
   const edgesQuery = useEdges();
+  const knownDevicesQuery = useKnownDevices();
   const kindsQuery = useAlertKinds();
   const openAlertsQuery = useOpenAlerts();
   const coverageQuery = useQuery({
     queryKey: qk.coverage,
     queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/coverage", { signal })),
+    retry: false,
   });
   const numericId = Number(alertId);
   const validId = Number.isSafeInteger(numericId) && numericId > 0;
@@ -1735,7 +1999,6 @@ export function LiveAlertInspector({
   });
 
   const [actionError, setActionError] = useState("");
-  const [selectedEvidenceRecord, setSelectedEvidenceRecord] = useState<string | null>(null);
 
   const resolveMutation = useAlertMutation((id: number) =>
     request("POST", `/alerts/${id}/resolve`, { body: {} }),
@@ -1755,6 +2018,19 @@ export function LiveAlertInspector({
     if (detailAlert) list.push(detailAlert);
     return flaggedDomainsOf(list);
   }, [openAlertsQuery.data, detailAlert]);
+
+  let coverageState: ReplayCoverageState;
+  if (coverageQuery.data) {
+    coverageState = { status: "ready", data: coverageQuery.data };
+  } else if (coverageQuery.isError) {
+    coverageState = {
+      status: "error",
+      error: coverageQuery.error,
+      retry: () => void coverageQuery.refetch(),
+    };
+  } else {
+    coverageState = { status: "pending" };
+  }
 
   async function runAction(kind: "resolve" | "reopen" | "delete", id: number) {
     setActionError("");
@@ -1794,14 +2070,15 @@ export function LiveAlertInspector({
           error={detailQuery.error}
           onRetry={() => void detailQuery.refetch()}
           edges={edgesQuery.data}
+          knownDevices={knownDevicesQuery.data}
           kindInfo={kindInfo}
-          coverage={coverageQuery.data}
+          coverageState={coverageState}
           flagged={flagged}
           actionError={actionError}
           busy={busy}
           onAction={runAction}
-          selectedEvidenceRecord={selectedEvidenceRecord}
-          onSelectEvidenceRecord={setSelectedEvidenceRecord}
+          selectedEvidenceRecord={selectedCopy}
+          selectCopy={selectCopy}
           tab={tab}
           setTab={setTab}
           go={go}

@@ -112,6 +112,7 @@ export type Go = Navigation<
   ]
 >;
 export type SelectTab = Navigation<[tab: string]>;
+export type SelectCopy = Navigation<[recordId: string | null]>;
 
 export const groups: [string, Page[]][] = [
   ["Workspace", ["overview", "queries", "alerts"]],
@@ -226,6 +227,7 @@ export interface LiveRoute {
   filters?: LiveFilters;
   tab?: string;
   field?: string;
+  copy?: string;
   notFound?: string;
   range?: TimeSpan;
 }
@@ -297,7 +299,7 @@ function liveRouteField(
   second?: string,
   third?: string,
   fourth?: string,
-): { id?: string; tab?: string; field?: string } {
+): { id?: string; tab?: string; field?: string; copy?: string } {
   if (LIVE_STANDALONE_FIELD_PAGES.has(page)) {
     return { id: undefined, tab: undefined, field: second };
   }
@@ -308,6 +310,7 @@ function liveRouteField(
     id: second,
     tab: third ? routeModes.get(third) : undefined,
     field: third === "settings" ? fourth : undefined,
+    copy: page === "alerts" && third === "evidence" ? fourth : undefined,
   };
 }
 
@@ -337,12 +340,13 @@ export function readLiveRoute(loc: Pick<Location, "pathname" | "search"> = windo
     return { page: "overview", search, ...(range ? { range } : {}), notFound: "/" + rawPath };
   }
   const page = first as Page;
-  const { id, tab, field } = liveRouteField(page, second, third, fourth);
+  const { id, tab, field, copy } = liveRouteField(page, second, third, fourth);
   return {
     page,
     id,
     tab,
     ...(field ? { field } : {}),
+    ...(copy ? { copy } : {}),
     search,
     ...routeQueryState(page, params),
   };
@@ -367,19 +371,21 @@ function livePathSegments(
   id: string | undefined,
   tab: string | undefined,
   field: string | undefined,
+  copy: string | undefined,
 ): (string | undefined)[] {
   if (LIVE_STANDALONE_FIELD_PAGES.has(page)) return [page, field];
   if (page === "settings") return [page, id, field];
   const mode = tab ? tabPaths.get(tab) : undefined;
-  return [page, id, mode, mode === "settings" ? field : undefined];
+  const fourth = mode === "settings" ? field : page === "alerts" && mode === "evidence" ? copy : undefined;
+  return [page, id, mode, fourth];
 }
 
-export function livePathOf({ page, id, search, filters, tab, field, range }: LiveRoute): string {
+export function livePathOf({ page, id, search, filters, tab, field, copy, range }: LiveRoute): string {
   const query = liveQueryString(page, search, filters, range);
   if (id === CREATE_ID && LIVE_CREATE_PAGES.has(page)) {
     return `/new/${encodeURIComponent(page)}` + query;
   }
-  const parts = livePathSegments(page, id, tab, field)
+  const parts = livePathSegments(page, id, tab, field, copy)
     .filter((s): s is string => Boolean(s))
     .map(encodeURIComponent);
   return "/" + parts.join("/") + query;

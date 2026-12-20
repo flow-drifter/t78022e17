@@ -1,7 +1,7 @@
 import type { operations } from "./schema";
 import { currentPageDataset } from "./dataset";
 import { session } from "./session";
-import { networkError, toApiError } from "./errors";
+import { ApiError, networkError, toApiError } from "./errors";
 
 export const API_BASE = "/api/ui/v1";
 
@@ -185,10 +185,29 @@ export interface DownloadOptions {
   onProgress?: (received: number, total: number | null) => void;
 }
 
+export function isDownloadCancelled(error: unknown, signal?: AbortSignal): boolean {
+  return (
+    Boolean(signal?.aborted) ||
+    (error instanceof DOMException && error.name === "AbortError") ||
+    (error instanceof ApiError && error.code === "aborted")
+  );
+}
+
 /** Downloads a response as a file, named from Content-Disposition when core gives one. */
 export async function download(path: string, query?: RequestOptions["query"], fallbackName = "download", opts: DownloadOptions = {}) {
   const r = await request<Response>("GET", path, { query, raw: true, signal: opts.signal });
-  const blob = await readBlob(r, opts);
+  let blob: Blob;
+  try {
+    blob = await readBlob(r, opts);
+  } catch (e) {
+    if (isDownloadCancelled(e, opts.signal)) {
+      throw new ApiError(0, "aborted", "The download was cancelled.");
+    }
+    throw networkError(e);
+  }
+  if (opts.signal?.aborted) {
+    throw new ApiError(0, "aborted", "The download was cancelled.");
+  }
   const cd = r.headers.get("content-disposition") ?? "";
   const m = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(cd);
   const name = m?.[1] ? decodeURIComponent(m[1]) : fallbackName;
@@ -209,7 +228,13 @@ const cancelled = () => new DOMException("The download was cancelled.", "AbortEr
  */
 async function readBlob(r: Response, { signal, onProgress }: DownloadOptions): Promise<Blob> {
   const type = r.headers.get("content-type") ?? "";
-  if (!r.body) return r.blob();
+  if (signal?.aborted) throw cancelled();
+  if (!r.body) {
+    const blob = await r.blob();
+    if (signal?.aborted) throw cancelled();
+    onProgress?.(blob.size, blob.size);
+    return blob;
+  }
   const length = Number(r.headers.get("content-length") ?? "");
   const total = r.headers.has("content-length") && Number.isSafeInteger(length) && length >= 0 ? length : null;
   const reader = r.body.getReader();

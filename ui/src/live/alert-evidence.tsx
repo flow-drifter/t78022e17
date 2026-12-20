@@ -1,17 +1,19 @@
-import { useCallback, useMemo, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import { ArrowUpRight, Download, FileText, SearchCheck } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
-import { alertsOf, invalidateFresh, useUiEvent } from "@/api/events";
-import { client, download, saveBlob, unwrap } from "@/api/http";
+import { alertsOf, feedRunsOf, invalidateFresh, useUiEvent } from "@/api/events";
+import { client, download, isDownloadCancelled, saveBlob, unwrap } from "@/api/http";
 import { useEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
+import { useBundleStatuses, useFeedStatuses } from "@/api/queries/lists";
 import { refreshPagedLists, usePagedList } from "@/api/queries/paged";
+import { useKnownDevices } from "@/api/queries/unifi";
 import type {
   Alert,
   BundleDef,
-  DecodedMessage,
+  BundleStatus,
   EdgeView,
   EvidenceAnswer,
   EvidenceCopy,
@@ -19,7 +21,9 @@ import type {
   EvidenceRule,
   EvidenceView,
   FeedDef,
+  FeedStatus,
   ForwardZoneDef,
+  KnownDevice,
   LookupProviderDef,
   ProfileDef,
   UpstreamGroupDef,
@@ -34,6 +38,7 @@ import {
 import { asReason, reasonWords, stageText, type Reason } from "@/features/queries/reason";
 import { assignmentReason } from "@/features/unifi/reasons";
 import { displayText } from "@/lib/defang";
+import { formatBytes } from "@/lib/format";
 import { isIpAddress } from "@/lib/ip";
 import { displayValue, escapeControl } from "@/lib/text";
 import {
@@ -46,18 +51,21 @@ import {
   UnavailableAction,
   type FactRow,
 } from "../../console/primitives";
-import { fmt, names, type Go } from "../../console/routes";
+import { fmt, names, type Go, type SelectCopy } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
+import { DecodedDnsMessage, keyedEntries } from "./dns-message";
 import {
   evaluateAnswerValueCurrentFeeds,
   evaluateProfileCurrentFeeds,
   prerequisiteError,
+  profileCheckScope,
   profileCheckSnapshot,
   shouldRunResponseChecks,
   useAsyncCheckRunner,
   type AnswerCheckResult,
   type ProfileCurrentCheckResult,
 } from "./profile-check";
+import { resolveVerifiedDeviceTarget } from "./unifi-identity";
 
 const SELECTION_LABELS: Record<string, string> = {
   network_profile: "Network profile",
@@ -92,7 +100,12 @@ interface CopyCheckSpec {
 }
 
 interface EvidenceCheckOutcome {
-  snapshot: string;
+  profileSnapshot: string;
+  bundlesSnapshot: string | null;
+  feedsSnapshot: string | null;
+  bundleStatusesSnapshot: string | null;
+  feedStatusesSnapshot: string | null;
+  liveChangeSeq: number;
   query: ProfileCurrentCheckResult;
   answer: AnswerCheckResult | null;
   answerSkippedReason: string | null;
@@ -100,20 +113,33 @@ interface EvidenceCheckOutcome {
 
 interface LiveCheckCatalog {
   edges: readonly EdgeView[];
+  knownDevices: readonly KnownDevice[] | undefined;
   profiles: readonly ProfileDef[];
   profilesPending: boolean;
   profilesError: unknown;
   retryProfiles: () => void;
   bundles: readonly BundleDef[];
+  bundlesPending: boolean;
+  bundlesError: unknown;
   feeds: readonly FeedDef[];
+  feedsPending: boolean;
+  feedsError: unknown;
+  bundleStatuses: readonly BundleStatus[];
+  bundleStatusesPending: boolean;
+  bundleStatusesError: unknown;
+  feedStatuses: readonly FeedStatus[];
+  feedStatusesPending: boolean;
+  feedStatusesError: unknown;
   zones: readonly ForwardZoneDef[];
   zonesPending: boolean;
   zonesError: unknown;
   groups: readonly UpstreamGroupDef[];
+  groupsError: unknown;
   providers: readonly LookupProviderDef[];
   providersPending: boolean;
   providersError: unknown;
   retryPrereqs: () => void;
+  retryMetadata: () => void;
 }
 
 interface TriggerAlertContext {
@@ -456,11 +482,18 @@ async function runEvidenceCopyCheck(params: {
   qname: string;
   profile: ProfileDef;
   catalog: LiveCheckCatalog;
-  snapshot: string;
+  snapshots: {
+    profileSnapshot: string;
+    bundlesSnapshot: string | null;
+    feedsSnapshot: string | null;
+    bundleStatusesSnapshot: string | null;
+    feedStatusesSnapshot: string | null;
+    liveChangeSeq: number;
+  };
   signal: AbortSignal;
   isCurrent: () => boolean;
 }): Promise<EvidenceCheckOutcome | null> {
-  const { spec, qname, profile, catalog, snapshot, signal, isCurrent } = params;
+  const { spec, qname, profile, catalog, snapshots, signal, isCurrent } = params;
   const sharedCtx = { client: spec.client, source_addr: spec.sourceAddr, tags: spec.tags };
   const query = await evaluateProfileCurrentFeeds({
     name: qname,
@@ -476,11 +509,11 @@ async function runEvidenceCopyCheck(params: {
   });
   if (!query || !isCurrent()) return null;
   if (!spec.answerTarget) {
-    return { snapshot, query, answer: null, answerSkippedReason: null };
+    return { ...snapshots, query, answer: null, answerSkippedReason: null };
   }
   if (!shouldRunResponseChecks(profile, query.preview.decision)) {
     return {
-      snapshot,
+      ...snapshots,
       query,
       answer: null,
       answerSkippedReason: answerSkipReason(profile, query.preview.decision.kind),
@@ -497,7 +530,7 @@ async function runEvidenceCopyCheck(params: {
     ctx: sharedCtx,
   });
   if (!answer || !isCurrent()) return null;
-  return { snapshot, query, answer, answerSkippedReason: null };
+  return { ...snapshots, query, answer, answerSkippedReason: null };
 }
 
 function EvidenceCheckOutcomeView({
@@ -564,6 +597,15 @@ function EvidenceCheckOutcomeView({
   );
 }
 
+function unavailableMetadataLabels(catalog: LiveCheckCatalog, hasZones: boolean): string[] {
+  const labels: string[] = [];
+  if (catalog.bundlesError) labels.push("bundle definitions");
+  if (catalog.feedsError) labels.push("feed names and metadata");
+  if (hasZones && catalog.groupsError) labels.push("upstream group names");
+  if (catalog.bundleStatusesError || catalog.feedStatusesError) labels.push("live list change status");
+  return labels;
+}
+
 function AvailableCurrentFeedCheck({
   spec,
   qname,
@@ -578,9 +620,42 @@ function AvailableCurrentFeedCheck({
   flagged: ReadonlySet<string>;
 }>) {
   const [open, setOpen] = useState(false);
+  const [liveChangeSeq, setLiveChangeSeq] = useState(0);
   const runner = useAsyncCheckRunner<EvidenceCheckOutcome>();
 
-  const currentSnapshot = useMemo(
+  const scope = useMemo(
+    () => profileCheckScope(profile, catalog.zones, catalog.bundles, catalog.providers),
+    [profile, catalog.zones, catalog.bundles, catalog.providers],
+  );
+
+  useUiEvent((ev) => {
+    if (ev.type === "resync") {
+      setLiveChangeSeq((n) => n + 1);
+      return;
+    }
+    if (ev.type === "bundle_version") {
+      const data = detailsObject(ev.data);
+      const bundleId = strField(data, "bundle");
+      if (bundleId && scope.bundleIds.has(bundleId)) {
+        setLiveChangeSeq((n) => n + 1);
+      }
+      return;
+    }
+    if (ev.type === "feed_run") {
+      const { runs, truncated } = feedRunsOf(ev.data);
+      const affectsScope =
+        truncated ||
+        runs.some((run) => {
+          if (scope.feedIds.size === 0 && scope.bundleIds.size > 0 && catalog.bundlesError) return true;
+          return scope.feedIds.has(run.feed) && (run.status === "accepted" || run.status === "entries_expired");
+        });
+      if (affectsScope) {
+        setLiveChangeSeq((n) => n + 1);
+      }
+    }
+  });
+
+  const currentProfileSnapshot = useMemo(
     () =>
       JSON.stringify({
         key: spec.key,
@@ -595,10 +670,75 @@ function AvailableCurrentFeedCheck({
     [spec, qname, profile, catalog.zones, catalog.groups, catalog.providers],
   );
 
+  // Track each optional metadata source only when loaded, so initial load or retry recovery
+  // does not falsely flag a check as stale when Core's underlying lists did not change.
+  const currentBundlesSnapshot = useMemo(() => {
+    if (catalog.bundlesPending || catalog.bundlesError) return null;
+    return JSON.stringify(
+      catalog.bundles
+        .filter((b) => Boolean(b.id && scope.bundleIds.has(b.id)))
+        .sort((a, b) => (a.id ?? "").localeCompare(b.id ?? ""))
+        .map((b) => [
+          b.id,
+          b.revision ?? null,
+          b.purpose ?? null,
+          (b.feeds ?? []).map((f) => [f.feed, f.rule_types ?? null, f.tier ?? null]),
+        ]),
+    );
+  }, [catalog.bundlesPending, catalog.bundlesError, catalog.bundles, scope.bundleIds]);
+
+  const currentFeedsSnapshot = useMemo(() => {
+    if (catalog.feedsPending || catalog.feedsError) return null;
+    return JSON.stringify(
+      catalog.feeds
+        .filter((f) => Boolean(f.id && scope.feedIds.has(f.id)))
+        .sort((a, b) => (a.id ?? "").localeCompare(b.id ?? ""))
+        .map((f) => [f.id, f.enabled ?? true, f.provider ?? null, f.format ?? null, f.modes ?? null, f.rule_policy ?? null]),
+    );
+  }, [catalog.feedsPending, catalog.feedsError, catalog.feeds, scope.feedIds]);
+
+  const currentBundleStatusesSnapshot = useMemo(() => {
+    if (catalog.bundleStatusesPending || catalog.bundleStatusesError) return null;
+    return JSON.stringify(
+      catalog.bundleStatuses
+        .filter((s) => scope.bundleIds.has(s.bundle))
+        .sort((a, b) => a.bundle.localeCompare(b.bundle))
+        .map((s) => [s.bundle, s.head ?? null, s.status, s.behind_feeds, s.feed_runs]),
+    );
+  }, [catalog.bundleStatusesPending, catalog.bundleStatusesError, catalog.bundleStatuses, scope.bundleIds]);
+
+  const currentFeedStatusesSnapshot = useMemo(() => {
+    if (catalog.feedStatusesPending || catalog.feedStatusesError) return null;
+    return JSON.stringify(
+      catalog.feedStatuses
+        .filter((s) => scope.feedIds.has(s.feed))
+        .sort((a, b) => a.feed.localeCompare(b.feed))
+        .map((s) => [
+          s.feed,
+          s.enabled,
+          s.version ?? null,
+          s.saved_at ?? null,
+          s.last_change ?? null,
+          s.latest_run?.id ?? null,
+          s.latest_run?.status ?? null,
+          s.totals,
+          s.active_by_kind,
+        ]),
+    );
+  }, [catalog.feedStatusesPending, catalog.feedStatusesError, catalog.feedStatuses, scope.feedIds]);
+
   function executeCheck() {
     setOpen(true);
+    const snapshots = {
+      profileSnapshot: currentProfileSnapshot,
+      bundlesSnapshot: currentBundlesSnapshot,
+      feedsSnapshot: currentFeedsSnapshot,
+      bundleStatusesSnapshot: currentBundleStatusesSnapshot,
+      feedStatusesSnapshot: currentFeedStatusesSnapshot,
+      liveChangeSeq,
+    };
     void runner.run((signal, isCurrent) =>
-      runEvidenceCopyCheck({ spec, qname, profile, catalog, snapshot: currentSnapshot, signal, isCurrent }),
+      runEvidenceCopyCheck({ spec, qname, profile, catalog, snapshots, signal, isCurrent }),
     );
   }
 
@@ -609,7 +749,19 @@ function AvailableCurrentFeedCheck({
 
   const profileName = profile.name || profile.id || spec.profileId || "";
   const outcome = runner.data;
-  const isStale = Boolean(outcome && outcome.snapshot !== currentSnapshot);
+  const profileChanged = Boolean(outcome && outcome.profileSnapshot !== currentProfileSnapshot);
+  const diffLoaded = (before: string | null, after: string | null) =>
+    before !== null && after !== null && before !== after;
+  const listsChanged = Boolean(
+    outcome &&
+      !profileChanged &&
+      (outcome.liveChangeSeq !== liveChangeSeq ||
+        diffLoaded(outcome.bundlesSnapshot, currentBundlesSnapshot) ||
+        diffLoaded(outcome.feedsSnapshot, currentFeedsSnapshot) ||
+        diffLoaded(outcome.bundleStatusesSnapshot, currentBundleStatusesSnapshot) ||
+        diffLoaded(outcome.feedStatusesSnapshot, currentFeedStatusesSnapshot)),
+  );
+  const metadataMissing = unavailableMetadataLabels(catalog, (profile.forward_zones?.length ?? 0) > 0);
 
   return (
     <Section
@@ -629,6 +781,22 @@ function AvailableCurrentFeedCheck({
           </button>
         </ActionHint>
       </div>
+      {metadataMissing.length > 0 && (
+        <Note
+          severity="warning"
+          title="Some list metadata is unavailable"
+          action={
+            <button type="button" className="text-link" onClick={catalog.retryMetadata}>
+              Retry
+            </button>
+          }
+        >
+          <p>
+            Could not load {metadataMissing.join(", ")}. You can still run Check current feeds, but display names or
+            live-change detection may be incomplete until metadata loads.
+          </p>
+        </Note>
+      )}
       {open && (
         <>
           <p>
@@ -642,9 +810,14 @@ function AvailableCurrentFeedCheck({
               <p>{runner.error}</p>
             </Note>
           )}
-          {isStale && (
+          {profileChanged && (
             <Note title="Profile configuration changed since this check">
               <p>This profile&apos;s lists or settings changed after the check ran. Run Check current feeds again to refresh.</p>
+            </Note>
+          )}
+          {listsChanged && (
+            <Note title="Referenced lists changed since this check">
+              <p>A bundle or feed used by this profile changed after the check ran. Run Check current feeds again to refresh.</p>
             </Note>
           )}
           {outcome && (
@@ -731,64 +904,6 @@ function CaptureRuleSection({ rule }: Readonly<{ rule: EvidenceRule }>) {
   );
 }
 
-function keyedEntries<T>(items: readonly T[], baseKey: (item: T) => string): Array<{ key: string; item: T }> {
-  const counts = new Map<string, number>();
-  return items.map((item) => {
-    const base = baseKey(item);
-    const seen = counts.get(base) ?? 0;
-    counts.set(base, seen + 1);
-    return { key: seen === 0 ? base : `${base}#${seen}`, item };
-  });
-}
-
-function DecodedDnsBlock({
-  decoded,
-  records,
-  flagged,
-}: Readonly<{
-  decoded: DecodedMessage | null | undefined;
-  records: readonly string[];
-  flagged: ReadonlySet<string>;
-}>) {
-  const show = (t: string) => displayText(t, flagged);
-  if (decoded) {
-    const answers = keyedEntries(decoded.answer, (rr) => `${rr.name}|${rr.type}|${rr.ttl}|${rr.data}`);
-    return (
-      <>
-        <FactList
-          rows={[
-            { label: "Response code", value: escapeControl(decoded.rcode) },
-            { label: "Flags", value: decoded.flags.join(", ") || "—" },
-            ...(decoded.complete ? [] : [{ label: "Decoded", value: "Incomplete message" }]),
-          ]}
-        />
-        {answers.length > 0 && (
-          <div className="dns-records">
-            {answers.map(({ key, item: rr }) => (
-              <code key={key} className="rule">
-                {show(rr.name)} {rr.ttl} {escapeControl(rr.type)} {show(rr.data)}
-              </code>
-            ))}
-          </div>
-        )}
-      </>
-    );
-  }
-  if (records.length > 0) {
-    const lines = keyedEntries(records, (line) => line);
-    return (
-      <div className="dns-records">
-        {lines.map(({ key, item: line }) => (
-          <code key={key} className="rule">
-            {show(line)}
-          </code>
-        ))}
-      </div>
-    );
-  }
-  return null;
-}
-
 function buildReasonFactRows(
   item: EvidenceRecord,
   parsedReason: Reason | null,
@@ -861,23 +976,118 @@ function buildTriggerFeedRows(
   return rows;
 }
 
+function mergeEvidenceAnswers(
+  primary: readonly EvidenceAnswer[],
+  secondary: readonly EvidenceAnswer[],
+): EvidenceAnswer[] {
+  const seen = new Set<string>();
+  const out: EvidenceAnswer[] = [];
+  for (const list of [primary, secondary]) {
+    for (const answer of list) {
+      const key = `${answer.source}:${answer.answer_id}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(answer);
+      }
+    }
+  }
+  return out;
+}
+
+export function joinEvidencePage(
+  newestLast: EvidenceView,
+  overlappedPage: EvidenceView,
+  restItems: EvidenceRecord[],
+): Partial<EvidenceView> {
+  const neededLogIds = new Set(restItems.map((it) => it.answer_id).filter((id): id is string => Boolean(id)));
+  const preservedFromOverlap = overlappedPage.answers.filter(
+    (ans) => ans.source !== "log" || neededLogIds.has(ans.answer_id),
+  );
+  return { answers: mergeEvidenceAnswers(newestLast.answers, preservedFromOverlap) };
+}
+
+export function evidenceNeedsFullReconcile(
+  prev: InfiniteData<EvidenceView, string | undefined>,
+  newest: InfiniteData<EvidenceView, string | undefined>,
+  joined: InfiniteData<EvidenceView, string | undefined>,
+): boolean {
+  const prevFirst = prev.pages[0];
+  const newestFirst = newest.pages[0];
+  if (!prevFirst || !newestFirst) return false;
+
+  const joinedItems = joined.pages.flatMap((p) => p.items);
+  if (joinedItems.length > newestFirst.total) return true;
+  if (newestFirst.total < prevFirst.total) return true;
+
+  const newestItems = newest.pages.flatMap((p) => p.items);
+  if (joinedItems.length <= newestItems.length) return false;
+
+  const prevIds = new Set(prev.pages.flatMap((p) => p.items.map((r) => r.id)));
+  const newestIds = new Set(newestItems.map((r) => r.id));
+  const lastSharedPageIdx = prev.pages.findLastIndex((p) => p.items.some((r) => newestIds.has(r.id)));
+  if (lastSharedPageIdx < 0) return false;
+
+  const overlapPage = prev.pages[lastSharedPageIdx];
+  if (!overlapPage) return false;
+  const lastSharedIdx = overlapPage.items.findLastIndex((r) => newestIds.has(r.id));
+  let removedInPrefix = 0;
+  for (let p = 0; p < lastSharedPageIdx; p++) {
+    const prevPage = prev.pages[p];
+    if (!prevPage) continue;
+    for (const row of prevPage.items) {
+      if (!newestIds.has(row.id)) removedInPrefix++;
+    }
+  }
+  for (let j = 0; j <= lastSharedIdx; j++) {
+    const item = overlapPage.items[j];
+    if (item && !newestIds.has(item.id)) removedInPrefix++;
+  }
+
+  let added = 0;
+  for (const row of newestItems) {
+    if (!prevIds.has(row.id)) added++;
+  }
+
+  const unaccountedEvictions = added - (newestFirst.total - prevFirst.total) - removedInPrefix;
+  return unaccountedEvictions > 0;
+}
+
 function buildCopyFactRows(params: {
   item: EvidenceRecord;
   alert: Alert;
   catalog: LiveCheckCatalog;
   flagged: ReadonlySet<string>;
   responseBytes: number | null;
+  go: Go;
 }): {
   rows: FactRow[];
   reasonSentence: string;
   retroRule: TriggerAlertContext["retroRule"];
 } {
-  const { item, alert, catalog, flagged, responseBytes } = params;
+  const { item, alert, catalog, flagged, responseBytes, go } = params;
   const profilesLoaded = !catalog.profilesPending && !catalog.profilesError;
   const edgeName = catalog.edges.find((e) => e.id === item.edge)?.name || item.edge;
   const parsedReason = asReason(item.reason);
   const words = reasonWords(item.decision, item.reason, item.profile);
   const triggerCtx = extractTriggerAlertContext(alert, item);
+  const recordedClient = item.device || item.source_addr;
+  const verifiedDevice = resolveVerifiedDeviceTarget({
+    edgeId: item.edge,
+    deviceId: item.device_id,
+    mac: item.device,
+    knownDevices: catalog.knownDevices,
+    edges: catalog.edges,
+  });
+  const clientValue = verifiedDevice ? (
+    <>
+      <a className="text-link" {...go.link(verifiedDevice.page, verifiedDevice.id)}>
+        {escapeControl(verifiedDevice.label)}
+      </a>
+      {recordedClient && verifiedDevice.label !== recordedClient ? ` (${escapeControl(recordedClient)})` : ""}
+    </>
+  ) : (
+    escapeControl(recordedClient)
+  );
 
   const rows: FactRow[] = [
     { label: "Domain", value: displayText(item.qname, flagged) },
@@ -901,7 +1111,7 @@ function buildCopyFactRows(params: {
           },
         ]
       : []),
-    { label: "Client", value: escapeControl(item.device || item.source_addr) },
+    { label: "Client", value: clientValue },
     ...(item.device && item.source_addr
       ? [{ label: "Source address", value: escapeControl(item.source_addr) }]
       : []),
@@ -1012,11 +1222,18 @@ function SelectedEvidenceCopy({
   });
 
   const copyGone = copyQuery.error instanceof ApiError && copyQuery.error.status === 404;
+  const copyError = copyQuery.error && !copyGone ? copyQuery.error : null;
   const resolvedCopy = copyGone ? undefined : (copyQuery.data ?? loadedCopy);
+  const showingCachedCopy = Boolean(copyError && !copyQuery.data && loadedCopy);
   const copyItem = resolvedCopy?.item;
   const copyHasLookups = Boolean(copyItem && (copyItem.lookups.length > 0 || asReason(copyItem.reason)?.provider));
   const catalog = useEvidenceCheckCatalog(copyItem?.profile?.trim() || null, copyHasLookups);
   const logExpired = liveLogQuery.error instanceof ApiError && liveLogQuery.error.status === 404;
+  const logError = liveLogQuery.error && !logExpired ? liveLogQuery.error : null;
+  let logStatus: "available" | "expired" | "error" | "pending" = "pending";
+  if (liveLogQuery.data) logStatus = "available";
+  else if (logExpired) logStatus = "expired";
+  else if (logError) logStatus = "error";
 
   return (
     <>
@@ -1037,9 +1254,35 @@ function SelectedEvidenceCopy({
             <p>This preserved evidence copy is no longer stored for the alert.</p>
           </Note>
         )}
-        {!resolvedCopy && copyQuery.error && !copyGone && (
-          <Note severity="warning" title="Could not load evidence copy">
-            <p>{errorMessage(copyQuery.error)}</p>
+        {copyError && !resolvedCopy && (
+          <Note
+            severity="warning"
+            title="Could not load evidence copy"
+            action={
+              <button type="button" className="text-link" onClick={() => void copyQuery.refetch()}>
+                Retry
+              </button>
+            }
+          >
+            <p>{errorMessage(copyError)}</p>
+          </Note>
+        )}
+        {copyError && resolvedCopy && (
+          <Note
+            severity="warning"
+            title="Could not refresh evidence copy"
+            action={
+              <button type="button" className="text-link" onClick={() => void copyQuery.refetch()}>
+                Retry
+              </button>
+            }
+          >
+            <p>
+              {showingCachedCopy
+                ? "Showing cached page data because Core could not load the full evidence copy: "
+                : "Showing previously loaded copy data because refreshing from Core failed: "}
+              {errorMessage(copyError)}
+            </p>
           </Note>
         )}
         {!copyGone && resolvedCopy && (
@@ -1048,8 +1291,9 @@ function SelectedEvidenceCopy({
             copy={resolvedCopy}
             catalog={catalog}
             flagged={flagged}
-            logExpired={logExpired}
-            hasLiveLog={Boolean(liveLogQuery.data)}
+            logStatus={logStatus}
+            logError={logError}
+            onRetryLog={() => void liveLogQuery.refetch()}
             go={go}
           />
         )}
@@ -1072,16 +1316,18 @@ function EvidenceCopyDetails({
   copy,
   catalog,
   flagged,
-  logExpired,
-  hasLiveLog,
+  logStatus,
+  logError,
+  onRetryLog,
   go,
 }: Readonly<{
   alert: Alert;
   copy: EvidenceCopy;
   catalog: LiveCheckCatalog;
   flagged: ReadonlySet<string>;
-  logExpired: boolean;
-  hasLiveLog: boolean;
+  logStatus: "available" | "expired" | "error" | "pending";
+  logError: unknown;
+  onRetryLog: () => void;
   go: Go;
 }>) {
   const { item, answers } = copy;
@@ -1092,11 +1338,12 @@ function EvidenceCopyDetails({
     catalog,
     flagged,
     responseBytes,
+    go,
   });
 
   return (
     <>
-      {logExpired && (
+      {logStatus === "expired" && (
         <Note title="Original query expired from query log">
           <p>
             {responseBytes !== null
@@ -1105,7 +1352,23 @@ function EvidenceCopyDetails({
           </p>
         </Note>
       )}
-      {hasLiveLog && (
+      {logStatus === "error" && (
+        <Note
+          severity="warning"
+          title="Could not check original query log"
+          action={
+            <button type="button" className="text-link" onClick={onRetryLog}>
+              Retry
+            </button>
+          }
+        >
+          <p>
+            Could not verify whether the original query is still in the query log ({errorMessage(logError)}). This
+            preserved evidence copy remains readable below.
+          </p>
+        </Note>
+      )}
+      {logStatus === "available" && (
         <p>
           <a className="text-link" {...go.link("queries", item.id)}>
             Open original query record <ArrowUpRight size={14} />
@@ -1124,7 +1387,7 @@ function EvidenceCopyDetails({
           <code className="rule">{escapeControl(retroRule.rule)}</code>
         </div>
       )}
-      <DecodedDnsBlock decoded={item.response_decoded} records={item.answers} flagged={flagged} />
+      <DecodedDnsMessage message={item.response_decoded} records={item.answers} flagged={flagged} />
       {item.lookups.length > 0 && (
         <details>
           <summary>Lookup verdicts ({fmt(item.lookups.length)})</summary>
@@ -1147,7 +1410,7 @@ function EvidenceCopyDetails({
               <small>
                 {escapeControl(ans.source)} · {escapeControl(ans.answer_id)} ({fmt(decodedBytesSize(ans.wire))} bytes)
               </small>
-              <DecodedDnsBlock decoded={ans.decoded} records={ans.records} flagged={flagged} />
+              <DecodedDnsMessage message={ans.decoded} records={ans.records} flagged={flagged} />
             </div>
           ))}
         </details>
@@ -1156,7 +1419,77 @@ function EvidenceCopyDetails({
   );
 }
 
-function WireExamplesSection({ examples }: Readonly<{ examples: readonly WireExample[] }>) {
+function formatStringList(raw: unknown, formatItem: (value: string) => string): string | null {
+  if (!Array.isArray(raw)) return null;
+  const values = raw
+    .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+    .map(formatItem);
+  return values.length > 0 ? values.join(", ") : "None";
+}
+
+function buildRecordedWireRows(record: unknown, flagged: ReadonlySet<string>): FactRow[] {
+  const rec = detailsObject(record);
+  if (Object.keys(rec).length === 0) {
+    return [{ label: "Gateway recorded", value: "Not captured" }];
+  }
+  const show = (value: string) => displayText(value, flagged);
+  const rows: FactRow[] = [];
+  const qname = strField(rec, "qname");
+  const qtype = strField(rec, "qtype");
+  const decision = strField(rec, "decision");
+  const answerId = strField(rec, "answer_id");
+  const answers = formatStringList(rec.answers, show);
+  const cname = formatStringList(rec.cname, show);
+  const targets = formatStringList(rec.targets, show);
+
+  if (qname) rows.push({ label: "Recorded query", value: qtype ? `${show(qname)} (${escapeControl(qtype)})` : show(qname) });
+  if (decision) rows.push({ label: "Recorded decision", value: names[decision] ?? escapeControl(decision) });
+  if (answerId) rows.push({ label: "Answer ID", value: escapeControl(answerId) });
+  if (answers !== null) rows.push({ label: "Gateway logged answers", value: answers });
+  if (cname !== null) rows.push({ label: "Gateway logged CNAME chain", value: cname });
+  if (targets !== null) rows.push({ label: "Gateway logged targets", value: targets });
+  return rows.length > 0 ? rows : [{ label: "Gateway recorded", value: "No comparable fields recorded" }];
+}
+
+function buildDecodedWireRows(decodedRaw: unknown, flagged: ReadonlySet<string>): { rows: FactRow[]; fallback?: string } {
+  if (decodedRaw == null) {
+    return { rows: [{ label: "Core decoded wire", value: "Not captured" }] };
+  }
+  const obj = detailsObject(decodedRaw);
+  const show = (value: string) => displayText(value, flagged);
+  const rows: FactRow[] = [];
+  if (Object.hasOwn(obj, "error") && obj.error != null) {
+    rows.push({
+      label: "Core decode error",
+      value: typeof obj.error === "string" ? escapeControl(obj.error) : displayValue(obj.error),
+    });
+  }
+  const inner = detailsObject(obj.decoded);
+  if (Object.keys(inner).length > 0) {
+    const addrs = formatStringList(inner.addrs, escapeControl);
+    const hints = formatStringList(inner.hints, escapeControl);
+    const chain = formatStringList(inner.chain, show);
+    const targets = formatStringList(inner.targets, show);
+    if (addrs !== null) rows.push({ label: "Core decoded addresses", value: addrs });
+    if (hints !== null && hints !== "None") rows.push({ label: "Core decoded address hints", value: hints });
+    if (chain !== null) rows.push({ label: "Core decoded CNAME chain", value: chain });
+    if (targets !== null) rows.push({ label: "Core decoded targets", value: targets });
+    if (Array.isArray(inner.records) && inner.records.length === 3 && inner.records.every((n) => typeof n === "number")) {
+      const [ans, auth, add] = inner.records as [number, number, number];
+      rows.push({
+        label: "Core decoded sections",
+        value: `${fmt(ans)} answer · ${fmt(auth)} authority · ${fmt(add)} additional`,
+      });
+    }
+  }
+  if (rows.length > 0) return { rows };
+  return { rows: [], fallback: displayValue(decodedRaw) };
+}
+
+function WireExamplesSection({
+  examples,
+  flagged,
+}: Readonly<{ examples: readonly WireExample[]; flagged: ReadonlySet<string> }>) {
   const [decodeError, setDecodeError] = useState("");
   if (examples.length === 0) return null;
 
@@ -1180,27 +1513,118 @@ function WireExamplesSection({ examples }: Readonly<{ examples: readonly WireExa
           <p>{decodeError}</p>
         </Note>
       )}
-      {examples.map((ex, i) => (
-        <div key={`${ex.kind}:${ex.at}:${i}`}>
-          <FactList
-            rows={[
-              { label: "Kind", value: escapeControl(ex.kind) },
-              { label: "Captured", value: timestamp(ex.at) },
-              {
-                label: "Wire payload",
-                value: ex.wire ? `${fmt(decodedBytesSize(ex.wire))} bytes (base64 preserved)` : "Unavailable",
-              },
-            ]}
-          />
-          {ex.decoded != null && <code className="rule">{displayValue(ex.decoded)}</code>}
-          {ex.wire && (
-            <button type="button" className="text-link" onClick={() => downloadFuzzCase(ex, i)}>
-              <Download size={14} /> Download wire bytes
-            </button>
-          )}
-        </div>
-      ))}
+      {examples.map((ex, i) => {
+        const recordedRows = buildRecordedWireRows(ex.record, flagged);
+        const decodedSide = buildDecodedWireRows(ex.decoded, flagged);
+        return (
+          <div key={`${ex.kind}:${ex.at}:${i}`}>
+            <FactList
+              rows={[
+                { label: "Kind", value: escapeControl(ex.kind) },
+                { label: "Captured", value: timestamp(ex.at) },
+                {
+                  label: "Wire payload",
+                  value: ex.wire ? `${fmt(decodedBytesSize(ex.wire))} bytes (base64 preserved)` : "Unavailable",
+                },
+                ...recordedRows,
+                ...decodedSide.rows,
+              ]}
+            />
+            {decodedSide.fallback && <code className="rule">{decodedSide.fallback}</code>}
+            {ex.wire && (
+              <button type="button" className="text-link" onClick={() => downloadFuzzCase(ex, i)}>
+                <Download size={14} /> Download wire bytes
+              </button>
+            )}
+          </div>
+        );
+      })}
     </Section>
+  );
+}
+
+const BREAKDOWN_PREVIEW_LIMIT = 10;
+
+function sumOverflowBucket(bucket: Record<string, number> | undefined): number {
+  if (!bucket) return 0;
+  let total = 0;
+  for (const value of Object.values(bucket)) {
+    if (typeof value === "number" && Number.isFinite(value) && value > 0) total += value;
+  }
+  return total;
+}
+
+function BreakdownGroup({
+  title,
+  entries,
+  overflowOccurrences,
+  overflowLabel,
+  formatKey,
+  defaultCollapsed,
+}: Readonly<{
+  title: string;
+  entries: readonly [string, number][];
+  overflowOccurrences: number;
+  overflowLabel: string;
+  formatKey: (key: string) => string;
+  defaultCollapsed?: boolean;
+}>) {
+  const [expanded, setExpanded] = useState(false);
+  if (entries.length === 0 && overflowOccurrences <= 0) return null;
+
+  const limited = !expanded && entries.length > BREAKDOWN_PREVIEW_LIMIT;
+  const visibleEntries = limited ? entries.slice(0, BREAKDOWN_PREVIEW_LIMIT) : entries;
+  const rows: FactRow[] = visibleEntries.map(([key, n]) => ({
+    label: formatKey(key),
+    value: fmt(n),
+  }));
+  if (overflowOccurrences > 0) {
+    rows.push({
+      label: overflowLabel,
+      value: `${fmt(overflowOccurrences)} ${overflowOccurrences === 1 ? "occurrence" : "occurrences"}`,
+    });
+  }
+
+  const summaryParts = [
+    entries.length > 0 ? `${fmt(entries.length)} listed` : null,
+    overflowOccurrences > 0 ? `${fmt(overflowOccurrences)} grouped` : null,
+  ].filter(Boolean);
+
+  const body = (
+    <>
+      {entries.length > BREAKDOWN_PREVIEW_LIMIT && (
+        <p>
+          {limited
+            ? `Showing top ${fmt(BREAKDOWN_PREVIEW_LIMIT)} of ${fmt(entries.length)} listed entries.`
+            : `Showing all ${fmt(entries.length)} listed entries.`}{" "}
+          <button type="button" className="text-link" onClick={() => setExpanded((prev) => !prev)}>
+            {limited ? `Show all ${fmt(entries.length)}` : `Show top ${fmt(BREAKDOWN_PREVIEW_LIMIT)}`}
+          </button>
+        </p>
+      )}
+      <FactList rows={rows} />
+    </>
+  );
+
+  if (defaultCollapsed) {
+    return (
+      <details>
+        <summary>
+          {title} ({summaryParts.join(" · ")})
+        </summary>
+        {body}
+      </details>
+    );
+  }
+  return (
+    <div>
+      {summaryParts.length > 0 && (
+        <p>
+          <strong>{title}</strong> · {summaryParts.join(" · ")}
+        </p>
+      )}
+      {body}
+    </div>
   );
 }
 
@@ -1213,42 +1637,45 @@ function EvidenceBreakdownSection({
   incomplete: boolean;
   flagged: ReadonlySet<string>;
 }>) {
-  const byName = Object.entries(counts.name ?? {}).sort((a, b) => b[1] - a[1]);
-  const byClient = Object.entries(counts.client ?? {}).sort((a, b) => b[1] - a[1]);
-  if (byName.length === 0 && byClient.length === 0 && !incomplete) return null;
+  const byName = Object.entries(counts.name ?? {}).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const byClient = Object.entries(counts.client ?? {}).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const nameOther = sumOverflowBucket(counts.name_other);
+  const clientOther = sumOverflowBucket(counts.client_other);
+  const hasOverflow = incomplete || nameOther > 0 || clientOther > 0;
+  if (byName.length === 0 && byClient.length === 0 && !hasOverflow) return null;
 
   return (
     <Section title="Evidence breakdown">
-      {incomplete && (
-        <Note severity="warning" title="Breakdown incomplete">
-          <p>More than 1,000 distinct clients or names matched this alert; counts beyond the cap are grouped.</p>
+      {hasOverflow && (
+        <Note severity="warning" title="Breakdown grouped past Core limit">
+          <p>
+            Additional matching occurrences were grouped under Other after Core reached its per-alert distinct-entry or
+            evidence byte budget. Grouped counts represent occurrences, not distinct names or clients.
+          </p>
         </Note>
       )}
-      {byName.length > 0 && (
-        <FactList
-          rows={byName.slice(0, 10).map(([name, n]) => ({
-            label: displayText(name, flagged),
-            value: fmt(n),
-          }))}
-        />
-      )}
-      {byClient.length > 0 && (
-        <details>
-          <summary>By client ({fmt(byClient.length)})</summary>
-          <FactList
-            rows={byClient.slice(0, 10).map(([clientKey, n]) => ({
-              label: escapeControl(clientKey),
-              value: fmt(n),
-            }))}
-          />
-        </details>
-      )}
+      <BreakdownGroup
+        title="By name"
+        entries={byName}
+        overflowOccurrences={nameOther}
+        overflowLabel="Other names (grouped occurrences)"
+        formatKey={(name) => displayText(name, flagged)}
+      />
+      <BreakdownGroup
+        title="By client"
+        entries={byClient}
+        overflowOccurrences={clientOther}
+        overflowLabel="Other clients (grouped occurrences)"
+        formatKey={(clientKey) => escapeControl(clientKey)}
+        defaultCollapsed
+      />
     </Section>
   );
 }
 
 function useEvidenceCheckCatalog(activeProfileId: string | null, hasCopyLookups: boolean): LiveCheckCatalog {
   const edgesQuery = useEdges();
+  const knownDevicesQuery = useKnownDevices();
   const profilesQuery = useEntities("profiles");
   const bundlesQuery = useEntities("bundles");
   const feedsQuery = useEntities("feeds");
@@ -1258,29 +1685,48 @@ function useEvidenceCheckCatalog(activeProfileId: string | null, hasCopyLookups:
     : undefined;
   const needsZones = Boolean(activeProfile?.forward_zones?.length);
   const needsProviders = Boolean(activeProfile?.lookup_providers?.length || hasCopyLookups);
+  const hasProfile = Boolean(activeProfile);
 
   const zonesQuery = useEntities("forward-zones", { enabled: needsZones });
   const groupsQuery = useEntities("upstream-groups", { enabled: needsZones });
   const providersQuery = useEntities("lookup-providers", { enabled: needsProviders });
+  const bundleStatusesQuery = useBundleStatuses({ enabled: hasProfile });
+  const feedStatusesQuery = useFeedStatuses(undefined, { enabled: hasProfile });
 
   const refetchProfiles = profilesQuery.refetch;
+  const refetchBundles = bundlesQuery.refetch;
+  const refetchFeeds = feedsQuery.refetch;
   const refetchZones = zonesQuery.refetch;
   const refetchGroups = groupsQuery.refetch;
   const refetchProviders = providersQuery.refetch;
+  const refetchBundleStatuses = bundleStatusesQuery.refetch;
+  const refetchFeedStatuses = feedStatusesQuery.refetch;
 
   return useMemo(
     () => ({
       edges: edgesQuery.data ?? [],
+      knownDevices: knownDevicesQuery.data,
       profiles: profilesQuery.data ?? [],
       profilesPending: profilesQuery.isPending,
       profilesError: profilesQuery.error,
       retryProfiles: () => void refetchProfiles(),
       bundles: bundlesQuery.data ?? [],
+      bundlesPending: bundlesQuery.isPending,
+      bundlesError: bundlesQuery.error,
       feeds: feedsQuery.data ?? [],
+      feedsPending: feedsQuery.isPending,
+      feedsError: feedsQuery.error,
+      bundleStatuses: bundleStatusesQuery.data ?? [],
+      bundleStatusesPending: hasProfile && bundleStatusesQuery.isPending,
+      bundleStatusesError: hasProfile ? bundleStatusesQuery.error : null,
+      feedStatuses: feedStatusesQuery.data ?? [],
+      feedStatusesPending: hasProfile && feedStatusesQuery.isPending,
+      feedStatusesError: hasProfile ? feedStatusesQuery.error : null,
       zones: zonesQuery.data ?? [],
       zonesPending: needsZones && zonesQuery.isPending,
       zonesError: needsZones ? zonesQuery.error : null,
       groups: groupsQuery.data ?? [],
+      groupsError: needsZones ? groupsQuery.error : null,
       providers: providersQuery.data ?? [],
       providersPending: needsProviders && providersQuery.isPending,
       providersError: needsProviders ? providersQuery.error : null,
@@ -1289,15 +1735,38 @@ function useEvidenceCheckCatalog(activeProfileId: string | null, hasCopyLookups:
         if (groupsQuery.error) void refetchGroups();
         if (providersQuery.error) void refetchProviders();
       },
+      retryMetadata: () => {
+        if (bundlesQuery.error) void refetchBundles();
+        if (feedsQuery.error) void refetchFeeds();
+        if (needsZones && groupsQuery.error) void refetchGroups();
+        if (hasProfile && bundleStatusesQuery.error) void refetchBundleStatuses();
+        if (hasProfile && feedStatusesQuery.error) void refetchFeedStatuses();
+      },
     }),
     [
       edgesQuery.data,
+      knownDevicesQuery.data,
       profilesQuery.data,
       profilesQuery.isPending,
       profilesQuery.error,
       refetchProfiles,
       bundlesQuery.data,
+      bundlesQuery.isPending,
+      bundlesQuery.error,
+      refetchBundles,
       feedsQuery.data,
+      feedsQuery.isPending,
+      feedsQuery.error,
+      refetchFeeds,
+      bundleStatusesQuery.data,
+      bundleStatusesQuery.isPending,
+      bundleStatusesQuery.error,
+      refetchBundleStatuses,
+      feedStatusesQuery.data,
+      feedStatusesQuery.isPending,
+      feedStatusesQuery.error,
+      refetchFeedStatuses,
+      hasProfile,
       zonesQuery.data,
       zonesQuery.isPending,
       zonesQuery.error,
@@ -1320,21 +1789,32 @@ export function LiveAlertEvidence({
   keepsEvidence,
   flagged,
   selectedRecordId,
-  onSelectRecord,
+  selectCopy,
   go,
 }: Readonly<{
   alert: Alert;
   keepsEvidence: boolean | undefined;
   flagged: ReadonlySet<string>;
   selectedRecordId: string | null;
-  onSelectRecord: (recordId: string | null) => void;
+  selectCopy: SelectCopy;
   go: Go;
 }>) {
   const qc = useQueryClient();
   const [deleted, setDeleted] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [exportProgress, setExportProgress] = useState<{ received: number; total: number | null } | null>(null);
+  const [exportStatus, setExportStatus] = useState("");
   const [exportError, setExportError] = useState("");
   const [dismissedDefault, setDismissedDefault] = useState(false);
+  const [defaultRecordId, setDefaultRecordId] = useState<string | null>(null);
+  const exportAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      exportAbortRef.current?.abort();
+      exportAbortRef.current = null;
+    };
+  }, []);
 
   const fetchPage = useCallback(
     (cursor: string | undefined, signal: AbortSignal) =>
@@ -1347,17 +1827,30 @@ export function LiveAlertEvidence({
     [alert.id],
   );
 
-  // Use usePagedList so concurrent inserts only fetch the newest page and join via withNewest,
-  // avoiding N-page refetch storms while preserving older loaded pages.
+  // Use usePagedList with evidence-specific answer joining and middle-eviction reconciliation.
   const evidenceQuery = usePagedList<EvidenceView>({
     queryKey: qk.alertEvidence(alert.id),
     fetchPage,
     rowKey: (row) => row.id,
+    joinPage: joinEvidencePage,
+    needsFullReconcile: evidenceNeedsFullReconcile,
   });
 
   const pages = useMemo(() => evidenceQuery.data?.pages ?? [], [evidenceQuery.data?.pages]);
   const firstPage = pages[0];
-  const items: EvidenceRecord[] = useMemo(() => pages.flatMap((p) => p.items), [pages]);
+  const items: EvidenceRecord[] = useMemo(() => {
+    const seen = new Set<string>();
+    const out: EvidenceRecord[] = [];
+    for (const p of pages) {
+      for (const row of p.items) {
+        if (!seen.has(row.id)) {
+          seen.add(row.id);
+          out.push(row);
+        }
+      }
+    }
+    return out;
+  }, [pages]);
   const answers: EvidenceAnswer[] = useMemo(() => {
     const seen = new Set<string>();
     const out: EvidenceAnswer[] = [];
@@ -1380,7 +1873,14 @@ export function LiveAlertEvidence({
     return answers.filter((a) => a.source !== "log" || !refIds.has(a.answer_id));
   }, [items, answers]);
 
-  const activeRecordId = selectedRecordId ?? (!dismissedDefault ? (items[0]?.id ?? null) : null);
+  if (selectedRecordId !== null && dismissedDefault) {
+    setDismissedDefault(false);
+  }
+  if (!dismissedDefault && selectedRecordId === null && defaultRecordId === null && items[0]?.id) {
+    setDefaultRecordId(items[0].id);
+  }
+
+  const activeRecordId = selectedRecordId ?? (!dismissedDefault ? (defaultRecordId ?? items[0]?.id ?? null) : null);
   const activeCopyIndex = activeRecordId ? items.findIndex((it) => it.id === activeRecordId) : -1;
   const activeLoadedItem = activeCopyIndex >= 0 ? items[activeCopyIndex] : undefined;
   const loadedCopy: EvidenceCopy | undefined = useMemo(() => {
@@ -1415,33 +1915,74 @@ export function LiveAlertEvidence({
     }
   });
 
-  function selectCopy(recordId: string) {
+  function chooseCopy(recordId: string) {
     setDismissedDefault(false);
-    onSelectRecord(recordId);
+    selectCopy(recordId);
   }
 
   function closeCopy() {
     setDismissedDefault(true);
-    onSelectRecord(null);
+    setDefaultRecordId(null);
+    if (selectedRecordId !== null) selectCopy(null);
   }
 
   function selectAdjacent(delta: -1 | 1) {
     if (activeCopyIndex < 0) return;
     const next = items[activeCopyIndex + delta];
-    if (next) selectCopy(next.id);
+    if (next) chooseCopy(next.id);
+  }
+
+  function describeExportError(error: unknown): string {
+    if (error instanceof ApiError) {
+      if (error.status === 503 || error.code === "busy") {
+        return `Too many evidence exports are running on Core (${errorMessage(error)}). Wait a moment and try again.`;
+      }
+      if (error.status === 0 && error.code === "network") {
+        return "The evidence export stream was interrupted before finishing. No partial file was saved; try again.";
+      }
+    }
+    return errorMessage(error);
   }
 
   async function handleExportSnapshot() {
+    if (exportAbortRef.current) return;
+    const controller = new AbortController();
+    exportAbortRef.current = controller;
     setExportError("");
+    setExportStatus("");
+    setExportProgress({ received: 0, total: null });
     setExporting(true);
     try {
       // Always export the server's atomic point-in-time snapshot; never synthesize partial loaded pages.
-      await download(`/alerts/${alert.id}/evidence/export`, undefined, `picket-alert-${alert.id}-evidence.json`);
+      await download(`/alerts/${alert.id}/evidence/export`, undefined, `picket-alert-${alert.id}-evidence.json`, {
+        signal: controller.signal,
+        onProgress: (received, total) => {
+          if (exportAbortRef.current === controller) {
+            setExportProgress({ received, total });
+          }
+        },
+      });
+      if (exportAbortRef.current === controller && !controller.signal.aborted) {
+        setExportStatus("Evidence snapshot downloaded.");
+      }
     } catch (e) {
-      setExportError(errorMessage(e));
+      if (exportAbortRef.current !== controller) return;
+      if (isDownloadCancelled(e, controller.signal)) {
+        setExportStatus("Evidence export cancelled. No partial file was saved.");
+      } else {
+        setExportError(describeExportError(e));
+      }
     } finally {
-      setExporting(false);
+      if (exportAbortRef.current === controller) {
+        exportAbortRef.current = null;
+        setExporting(false);
+        setExportProgress(null);
+      }
     }
+  }
+
+  function handleCancelExport() {
+    exportAbortRef.current?.abort();
   }
 
   if (deleted) {
@@ -1538,6 +2079,13 @@ export function LiveAlertEvidence({
           </Note>
         </div>
       )}
+      {exportStatus && !exportError && <output>{exportStatus}</output>}
+      {exporting && exportProgress && (
+        <output>
+          Downloading snapshot ({formatBytes(exportProgress.received)}
+          {exportProgress.total != null ? ` of ${formatBytes(exportProgress.total)}` : ""})…
+        </output>
+      )}
 
       <QuickActions>
         <ActionHint hint="Download a consistent Core snapshot of all retained evidence pages and preserved DNS wire bytes as JSON.">
@@ -1550,6 +2098,11 @@ export function LiveAlertEvidence({
             <Download /> {exporting ? "Exporting…" : "Export evidence"}
           </button>
         </ActionHint>
+        {exporting && (
+          <button type="button" className="action secondary" onClick={handleCancelExport}>
+            Cancel export
+          </button>
+        )}
       </QuickActions>
 
       {activeRecordId && (
@@ -1575,14 +2128,13 @@ export function LiveAlertEvidence({
                 return (
                   <li key={item.id} className="row">
                     <div>
-                      <button
-                        type="button"
+                      <a
                         className="text-link"
                         aria-current={isSelected ? "true" : undefined}
-                        onClick={() => selectCopy(item.id)}
+                        {...selectCopy.link(item.id)}
                       >
                         <FileText size={14} /> {displayText(item.qname, flagged)}
-                      </button>{" "}
+                      </a>{" "}
                       <State tone={decisionTone(item.decision)}>
                         {names[item.decision] ?? escapeControl(item.decision)}
                       </State>
@@ -1621,13 +2173,13 @@ export function LiveAlertEvidence({
               <small>
                 {escapeControl(ans.source)} · {escapeControl(ans.answer_id)} ({fmt(decodedBytesSize(ans.wire))} bytes)
               </small>
-              <DecodedDnsBlock decoded={ans.decoded} records={ans.records} flagged={flagged} />
+              <DecodedDnsMessage message={ans.decoded} records={ans.records} flagged={flagged} />
             </div>
           ))}
         </Section>
       )}
 
-      <WireExamplesSection examples={examples} />
+      <WireExamplesSection examples={examples} flagged={flagged} />
 
       {firstPage && (
         <EvidenceBreakdownSection

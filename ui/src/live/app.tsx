@@ -47,6 +47,7 @@ import {
   type LiveFilters,
   type LiveRoute,
   type Page,
+  type SelectCopy,
   type SelectTab,
 } from "../../console/routes";
 import { revealSetting } from "../../console/setting-focus";
@@ -473,8 +474,10 @@ function LiveInspectorContent({
   page,
   id,
   tab,
+  copy,
   filters,
   setTab,
+  selectCopy,
   range,
   onRangeChange,
   go,
@@ -483,8 +486,10 @@ function LiveInspectorContent({
   page: Page;
   id: string;
   tab: string;
+  copy?: string;
   filters?: LiveFilters;
   setTab: SelectTab;
+  selectCopy: SelectCopy;
   range: TimeSpan;
   onRangeChange: (next: TimeSpan) => void;
   go: Go;
@@ -504,7 +509,18 @@ function LiveInspectorContent({
         />
       );
     case "alerts":
-      return <LiveAlertInspector key={id} alertId={id} tab={tab} setTab={setTab} go={go} dismiss={dismiss} />;
+      return (
+        <LiveAlertInspector
+          key={id}
+          alertId={id}
+          tab={tab}
+          selectedCopy={copy ?? null}
+          selectCopy={selectCopy}
+          setTab={setTab}
+          go={go}
+          dismiss={dismiss}
+        />
+      );
     case "unifi":
       return (
         <LiveUnifiInspector
@@ -1085,11 +1101,40 @@ function useLiveRouter(
 
   const setTab: SelectTab = Object.assign(
     (nextTab: string) =>
-      navigate({ ...route, field: undefined, tab: nextTab === "Overview" ? undefined : nextTab }, true),
+      navigate({ ...route, field: undefined, copy: undefined, tab: nextTab === "Overview" ? undefined : nextTab }, true),
     {
       link: (nextTab: string) => {
-        const next = { ...route, field: undefined, tab: nextTab === "Overview" ? undefined : nextTab };
+        const next = {
+          ...route,
+          field: undefined,
+          copy: undefined,
+          tab: nextTab === "Overview" ? undefined : nextTab,
+        };
         return link(livePathOf(next), () => navigate(next, true));
+      },
+    },
+  );
+
+  const selectCopy: SelectCopy = Object.assign(
+    (recordId: string | null) =>
+      navigate(
+        {
+          ...route,
+          field: undefined,
+          tab: "Recorded evidence",
+          copy: recordId ?? undefined,
+        },
+        false,
+      ),
+    {
+      link: (recordId: string | null) => {
+        const next: LiveRoute = {
+          ...route,
+          field: undefined,
+          tab: "Recorded evidence",
+          copy: recordId ?? undefined,
+        };
+        return link(livePathOf(next), () => navigate(next, false));
       },
     },
   );
@@ -1173,6 +1218,7 @@ function useLiveRouter(
     setRange,
     go,
     setTab,
+    selectCopy,
     dismissInspector,
     rowLink,
     selectRow,
@@ -1324,6 +1370,7 @@ function LiveAuthenticatedShell({
     setRange,
     go,
     setTab,
+    selectCopy,
     dismissInspector,
     rowLink,
     selectRow,
@@ -1386,8 +1433,10 @@ function LiveAuthenticatedShell({
           page={page}
           id={id}
           tab={tab}
+          copy={route.copy}
           filters={route.filters}
           setTab={setTab}
+          selectCopy={selectCopy}
           range={range}
           onRangeChange={setRange}
           go={go}

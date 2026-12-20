@@ -4,8 +4,10 @@ import { ApiError, errorMessage } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
 import type {
   BundleDef,
+  BundleStatus,
   Explanation,
   FeedDef,
+  FeedStatus,
   ForwardZoneDef,
   LookupProviderDef,
   ProfileDef,
@@ -321,12 +323,103 @@ async function explainProfileBundles(
   return { explanations, explainErrors, missing };
 }
 
+export interface ProfileCheckScope {
+  zoneIds: ReadonlySet<string>;
+  groupIds: ReadonlySet<string>;
+  providerIds: ReadonlySet<string>;
+  bundleIds: ReadonlySet<string>;
+  feedIds: ReadonlySet<string>;
+}
+
+export function profileCheckScope(
+  profile: ProfileDef,
+  zones: readonly ForwardZoneDef[],
+  bundles: readonly BundleDef[],
+  providers: readonly LookupProviderDef[],
+): ProfileCheckScope {
+  const zoneIds = new Set((profile.forward_zones ?? []).filter(Boolean));
+  const groupIds = new Set<string>();
+  for (const z of zones) {
+    if (z.id && zoneIds.has(z.id) && z.group) groupIds.add(z.group);
+  }
+  const providerIds = new Set<string>();
+  for (const a of profile.lookup_providers ?? []) {
+    if ((a.timing ?? "before_answer") === "before_answer" && a.provider) providerIds.add(a.provider);
+  }
+  const lookups = buildLookupScopes(profile, providers);
+  const scopeBundleIds = lookups.flatMap((l) => [...l.skips, ...l.onlyIn.flat()]);
+  const bundleIds = new Set(bundlesToExplain(profile, scopeBundleIds));
+  const feedIds = new Set<string>();
+  for (const b of bundles) {
+    if (!b.id || !bundleIds.has(b.id)) continue;
+    for (const member of b.feeds ?? []) {
+      if (member.feed) feedIds.add(member.feed);
+    }
+  }
+  return { zoneIds, groupIds, providerIds, bundleIds, feedIds };
+}
+
+export interface ProfileSnapshotRevisions {
+  bundles?: readonly BundleDef[];
+  feeds?: readonly FeedDef[];
+  bundleStatuses?: readonly BundleStatus[];
+  feedStatuses?: readonly FeedStatus[];
+  liveChangeSeq?: number;
+}
+
 export function profileCheckSnapshot(
   profile: ProfileDef,
   zones: readonly ForwardZoneDef[],
   groups: readonly UpstreamGroupDef[],
   providers: readonly LookupProviderDef[],
+  revisions: ProfileSnapshotRevisions = {},
 ): string {
+  const bundles = revisions.bundles ?? [];
+  const scope = profileCheckScope(profile, zones, bundles, providers);
+  const relevantZones = zones
+    .filter((z) => Boolean(z.id && scope.zoneIds.has(z.id)))
+    .sort((a, b) => (a.id ?? "").localeCompare(b.id ?? ""))
+    .map((z) => [z.id, z.zone, z.group]);
+  const relevantGroups = groups
+    .filter((g) => Boolean(g.id && scope.groupIds.has(g.id)))
+    .sort((a, b) => (a.id ?? "").localeCompare(b.id ?? ""))
+    .map((g) => [g.id, g.name]);
+  const relevantProviders = providers
+    .filter((p) => Boolean(p.id && scope.providerIds.has(p.id)))
+    .sort((a, b) => (a.id ?? "").localeCompare(b.id ?? ""))
+    .map((p) => [p.id, p.name, p.scope]);
+  const relevantBundles = bundles
+    .filter((b) => Boolean(b.id && scope.bundleIds.has(b.id)))
+    .sort((a, b) => (a.id ?? "").localeCompare(b.id ?? ""))
+    .map((b) => [
+      b.id,
+      b.revision ?? null,
+      b.purpose ?? null,
+      (b.feeds ?? []).map((f) => [f.feed, f.rule_types ?? null, f.tier ?? null]),
+    ]);
+  const relevantFeeds = (revisions.feeds ?? [])
+    .filter((f) => Boolean(f.id && scope.feedIds.has(f.id)))
+    .sort((a, b) => (a.id ?? "").localeCompare(b.id ?? ""))
+    .map((f) => [f.id, f.enabled ?? true, f.provider ?? null, f.format ?? null, f.modes ?? null, f.rule_policy ?? null]);
+  const relevantBundleStatuses = (revisions.bundleStatuses ?? [])
+    .filter((s) => scope.bundleIds.has(s.bundle))
+    .sort((a, b) => a.bundle.localeCompare(b.bundle))
+    .map((s) => [s.bundle, s.head ?? null, s.status, s.behind_feeds, s.feed_runs]);
+  const relevantFeedStatuses = (revisions.feedStatuses ?? [])
+    .filter((s) => scope.feedIds.has(s.feed))
+    .sort((a, b) => a.feed.localeCompare(b.feed))
+    .map((s) => [
+      s.feed,
+      s.enabled,
+      s.version ?? null,
+      s.saved_at ?? null,
+      s.last_change ?? null,
+      s.latest_run?.id ?? null,
+      s.latest_run?.status ?? null,
+      s.totals,
+      s.active_by_kind,
+    ]);
+
   return JSON.stringify({
     id: profile.id,
     forward_zones: profile.forward_zones ?? [],
@@ -336,9 +429,14 @@ export function profileCheckSnapshot(
     lookup_providers: profile.lookup_providers ?? [],
     private_reverse: profile.private_reverse ?? null,
     response_checks: profile.response_checks ?? null,
-    zones: zones.map((z) => [z.id, z.zone, z.group]),
-    groups: groups.map((g) => [g.id, g.name]),
-    providers: providers.map((p) => [p.id, p.name, p.scope]),
+    zones: relevantZones,
+    groups: relevantGroups,
+    providers: relevantProviders,
+    bundles: relevantBundles,
+    feeds: relevantFeeds,
+    bundleStatuses: relevantBundleStatuses,
+    feedStatuses: relevantFeedStatuses,
+    liveChangeSeq: revisions.liveChangeSeq ?? 0,
   });
 }
 
@@ -619,8 +717,8 @@ export function ProfileCheckName({
   }>();
 
   const savedSnapshot = useMemo(
-    () => profileCheckSnapshot(profile, zones, groups, providers),
-    [profile, zones, groups, providers],
+    () => profileCheckSnapshot(profile, zones, groups, providers, { bundles, feeds }),
+    [profile, zones, groups, providers, bundles, feeds],
   );
 
   async function runCheck(e: React.SyntheticEvent<HTMLFormElement>) {
