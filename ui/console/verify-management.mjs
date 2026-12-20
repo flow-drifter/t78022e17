@@ -296,9 +296,10 @@ try {
     await field("Select this page").check();
     await panel.getByRole("button", { name: "Next page" }).click();
     assert.equal(await field("Select this page").isChecked(), false);
-    await btn("File actions (50 selected)");
+    await field("Select this page").check();
+    await btn("File actions (100 selected)");
     await btn("Create feeds");
-    assert.match(await panel.innerText(), /50 new feeds.*of 50 slots remain/s);
+    assert.match(await panel.innerText(), /100 new feeds.*of 100 slots remain/s);
     await btn("Clear selection");
     await fill("Search files", "");
     await field("Select adblock/pro.txt").check();

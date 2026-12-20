@@ -664,7 +664,7 @@ function buildProviderListings(api: ApiCall) {
     ["examples/domains.txt", undefined],
     ["examples/warninglist.json", "misp-warninglist"],
   ]);
-  for (let i = 1; i <= 54; i++) samples.set("examples/region-" + String(i).padStart(2, "0") + ".txt", "adblock");
+  for (let i = 1; i <= 104; i++) samples.set("examples/region-" + String(i).padStart(2, "0") + ".txt", "adblock");
   const hagezi = new Map(samples);
   for (const path of providerPaths) {
     if (path.endsWith(".txt")) hagezi.set(path, hageziFormatForPath(path));
