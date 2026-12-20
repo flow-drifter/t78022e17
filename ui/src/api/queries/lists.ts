@@ -1,5 +1,12 @@
 // Feeds, feed providers, bundles, browser lists, trials and reference bundles. (Lists area.)
-import { useMutation, useQuery, useQueryClient, type Query, type QueryClient } from "@tanstack/react-query";
+import {
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+  type Query,
+  type QueryClient,
+} from "@tanstack/react-query";
 import { ApiError } from "../errors";
 import { client, request, unwrap } from "../http";
 import { ordered, stampOrder } from "../order";
@@ -294,6 +301,23 @@ export function useBundleVersions(id: string | undefined, enabled = true) {
     queryFn: ({ signal }) =>
       unwrap(client.GET("/api/ui/v1/bundles/{id}/versions", { params: { path: { id: id ?? "" }, query: { limit: 30 } }, signal })),
     enabled: Boolean(id) && enabled,
+  });
+}
+
+export function useInfiniteBundleVersions(id: string | undefined, enabled = true) {
+  return useInfiniteQuery({
+    queryKey: [...qk.bundle(id ?? "", "versions"), "paged"] as const,
+    queryFn: ({ pageParam, signal }) =>
+      unwrap(
+        client.GET("/api/ui/v1/bundles/{id}/versions", {
+          params: { path: { id: id ?? "" }, query: { cursor: pageParam, limit: 30 } },
+          signal,
+        }),
+      ),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (last) => last.next_cursor ?? undefined,
+    enabled: Boolean(id) && enabled,
+    retry: false,
   });
 }
 

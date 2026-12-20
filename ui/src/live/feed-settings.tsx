@@ -1134,7 +1134,7 @@ function FeedSettingsForm({
   const saveFeed = useSaveEntity("feeds");
   const formatsQuery = useFeedFormats();
   const providersQuery = useEntities("feed-providers", { enabled: Boolean(feed.provider) });
-  const modulesQuery = useDownloadModules(Boolean(feed.provider));
+  const modulesQuery = useDownloadModules({ enabled: Boolean(feed.provider) });
   const liveLayers = useMemo(() => resolveFeedLayers(resolved), [resolved]);
   const [editSnapshot, setEditSnapshot] = useState<{
     base: IntentBaseline<FeedDef>;
