@@ -239,6 +239,40 @@ function buildFeedHeldFacts(
   return rows;
 }
 
+function FeedHeldPendingMismatchNotice({
+  runId,
+  livePending,
+  recordedPending,
+}: Readonly<{
+  runId: number | undefined;
+  livePending: PendingUpdate;
+  recordedPending: PendingUpdate | undefined;
+}>) {
+  if (!recordedPending) {
+    return (
+      <Note title="Review on feed page">
+        <p>
+          This alert did not record a pending update snapshot, so inline actions are disabled. Review the live pending
+          update on the feed page.
+        </p>
+      </Note>
+    );
+  }
+  const runDesc = runId !== undefined ? `Run #${fmt(runId)}` : "This recorded update";
+  const sameRunDifferentBlob = runId !== undefined && livePending.run === runId;
+  const currentDesc = sameRunDifferentBlob
+    ? "a different content revision is now pending"
+    : `run #${fmt(livePending.run)} is currently ${escapeControl(livePending.status)}`;
+  return (
+    <Note severity="warning" title="Update superseded">
+      <p>
+        {runDesc} is no longer the pending update on this feed ({currentDesc}). Review the newer update on the feed
+        page so this alert does not act on a different run.
+      </p>
+    </Note>
+  );
+}
+
 function FeedHeldStatusNotice({
   feedId,
   runId,
@@ -290,28 +324,8 @@ function FeedHeldStatusNotice({
   if (matchesLive) return null;
   const livePending = statusQuery.data.pending_update;
   if (livePending) {
-    if (!recordedPending) {
-      return (
-        <Note title="Review on feed page">
-          <p>
-            This alert did not record a pending update snapshot, so inline actions are disabled. Review the live pending
-            update on the feed page.
-          </p>
-        </Note>
-      );
-    }
-    const runDesc = runId !== undefined ? `Run #${fmt(runId)}` : "This recorded update";
-    const sameRunDifferentBlob = runId !== undefined && livePending.run === runId;
-    const currentDesc = sameRunDifferentBlob
-      ? "a different content revision is now pending"
-      : `run #${fmt(livePending.run)} is currently ${escapeControl(livePending.status)}`;
     return (
-      <Note severity="warning" title="Update superseded">
-        <p>
-          {runDesc} is no longer the pending update on this feed ({currentDesc}). Review the newer update on the feed
-          page so this alert does not act on a different run.
-        </p>
-      </Note>
+      <FeedHeldPendingMismatchNotice runId={runId} livePending={livePending} recordedPending={recordedPending} />
     );
   }
   const runDesc = runId !== undefined ? `Run #${fmt(runId)}` : "This recorded update";
