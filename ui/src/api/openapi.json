@@ -10659,6 +10659,28 @@
         ],
         "type": "string"
       },
+      "LogDeliveryEvent": {
+        "description": "Query records whose late reply delivery timing was attached (coalesced, at most one a second).",
+        "properties": {
+          "records": {
+            "description": "Log detail IDs to refresh, at most 128.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          },
+          "truncated": {
+            "description": "More records changed than fit in this event.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "records",
+          "truncated"
+        ],
+        "type": "object"
+      },
       "LogDetail": {
         "description": "`GET logs/{id}`: the record, the reply the client got, the upstream answer, the attribution\nwith roles, each lookup's verdict, reason and detail, the trial would-blocks and the versions.",
         "properties": {
@@ -23722,7 +23744,7 @@
         "type": "object"
       },
       "UiEventFrame": {
-        "description": "One UI WebSocket frame (`/api/ui/v1/events`): `{type, data}`. `alert`, `feed_run`, `temp_allow`, `dnssec`, `dnssec_queued`, `lookup_trace` and `lanca_served` are coalesced (at most one per type a second, carrying what changed since the previous one, bounded); `lagged` comes before the socket closes for a client too slow to keep up.",
+        "description": "One UI WebSocket frame (`/api/ui/v1/events`): `{type, data}`. `alert`, `feed_run`, `temp_allow`, `dnssec`, `dnssec_queued`, `lookup_trace`, `log_delivery` and `lanca_served` are coalesced (at most one per type a second, carrying what changed since the previous one, bounded); `lagged` comes before the socket closes for a client too slow to keep up.",
         "oneOf": [
           {
             "properties": {
@@ -23891,6 +23913,22 @@
               },
               "type": {
                 "const": "lookup_trace",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "data"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "data": {
+                "$ref": "#/components/schemas/LogDeliveryEvent"
+              },
+              "type": {
+                "const": "log_delivery",
                 "type": "string"
               }
             },

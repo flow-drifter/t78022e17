@@ -6,23 +6,27 @@ import {
   Globe,
   Layers,
   Radar,
-  Router,
   SearchCheck,
-  ShieldCheck,
   X,
 } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
 import { client, saveBlob, unwrap } from "@/api/http";
-import { useOpenAlerts } from "@/api/queries/alerts";
+import { useAllAlerts, useOpenAlerts } from "@/api/queries/alerts";
 import { useEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
+import { useKnownDevices, useUnifiClients } from "@/api/queries/unifi";
 import type {
+  Alert,
+  BundleDef,
   Coverage,
-  DnssecResult,
   EdgeView,
   Explanation,
+  FeedDef,
+  KnownDevice,
   LogDetail,
+  ProfileDef,
+  UnifiClientView,
 } from "@/api/types";
 import { asReason, reasonWords } from "@/features/queries/reason";
 import { resolverRaces, rowOutcome, words, type Span } from "@/features/queries/waterfall-outcomes";
@@ -44,6 +48,14 @@ import { fmt, names, type Go, type LiveFilters, type SelectTab } from "../../con
 import { relativeTime, timestamp } from "../../console/time";
 import { DecodedMessageSection } from "./dns-message";
 import { LivePermanentRule } from "./permanent-rule";
+import { QueryCurrentProfileCheck, type QueryCheckCatalog } from "./query-inspector-checks";
+import {
+  DnssecQuerySection,
+  QueryOutcomesSection,
+  QueryRelatedResourcesSection,
+  useQueryDnssecEvidence,
+  verifyAssociatedAlerts,
+} from "./query-inspector-evidence";
 import { LiveTemporaryAllow, QueryGrantsSection, type ExistingGrantFeedback } from "./temporary-allow";
 
 const OPERATIONS: Record<string, string> = {
@@ -166,6 +178,225 @@ function TimingRow({
   );
 }
 
+function formatAsyncQueueNote(queuedUs: number | null | undefined, startUs: number): string {
+  if (queuedUs == null) return "";
+  if (queuedUs < startUs) return `Queued ${formatUs(startUs - queuedUs)} · `;
+  if (startUs < queuedUs) {
+    return `Joined in-flight (started ${formatOffsetUs(startUs)}, joined ${formatOffsetUs(queuedUs)}) · `;
+  }
+  return "";
+}
+
+type AsyncSpan = NonNullable<LogDetail["async_waterfall"]>["spans"][number];
+
+function formatPartialAsyncOffsets(span: AsyncSpan): string {
+  const parts: string[] = [];
+  if (span.queued_us != null) parts.push(`Queued ${formatOffsetUs(span.queued_us)}`);
+  if (span.end_us != null) parts.push(`Finished ${formatOffsetUs(span.end_us)}`);
+  return parts.join(" · ");
+}
+
+function AsyncLookupRow({
+  span,
+  label,
+  origin,
+  scale,
+}: Readonly<{
+  span: AsyncSpan;
+  label: string;
+  origin: number;
+  scale: number;
+}>) {
+  const meta = [
+    words(span.outcome),
+    span.shared ? "shared" : null,
+    span.prior_failures > 0 ? `${fmt(span.prior_failures)} prior failures` : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  if (span.start_us == null || span.end_us == null) {
+    const offsets = formatPartialAsyncOffsets(span);
+    return (
+      <div className="timing-group">
+        <p>
+          <strong>{label}</strong> · {meta}
+        </p>
+        {offsets && <small>{offsets}</small>}
+      </div>
+    );
+  }
+
+  const queueNote = formatAsyncQueueNote(span.queued_us, span.start_us);
+  const wait = span.queued_us != null && span.queued_us < span.start_us ? span.queued_us : undefined;
+  return (
+    <div className="timing-group">
+      <TimingRow
+        title={label}
+        outcome={meta}
+        start={span.start_us}
+        end={span.end_us}
+        wait={wait}
+        origin={origin}
+        scale={scale}
+        tone="async"
+      />
+      <small>
+        {queueNote}Finished {formatOffsetUs(span.end_us)}
+      </small>
+    </div>
+  );
+}
+
+const WATERFALL_GROUPS: readonly [string, readonly string[]][] = [
+  ["Request handling", ["admission", "query_filter", "answer_cache"]],
+  ["Upstream DNS", ["resolution", "upstream_attempt"]],
+  ["Inline lookup providers", ["provider"]],
+  ["Reply to client", ["response_checks", "firewall", "reply"]],
+];
+
+function spanOutcomeText(s: Span, race: ReturnType<typeof resolverRaces> extends Map<number, infer V> ? V | undefined : never): string {
+  const source =
+    (s.operation === "resolution" || s.operation === "answer_cache") && s.source ? escapeControl(s.source) : null;
+  return [source, rowOutcome(s, race)].filter(Boolean).join(" · ");
+}
+
+function RequestWaterfallSection({
+  detail,
+  trace,
+  total,
+  races,
+  providerNames,
+}: Readonly<{
+  detail: LogDetail;
+  trace: LogDetail["trace"] | null;
+  total: number;
+  races: ReturnType<typeof resolverRaces>;
+  providerNames: ReadonlyMap<string, string>;
+}>) {
+  const knownOps = new Set<string>(WATERFALL_GROUPS.flatMap(([, ops]) => [...ops]));
+  const otherSpans = trace ? trace.spans.filter((s) => !knownOps.has(s.operation)) : [];
+
+  return (
+    <section className="section" aria-label="Request waterfall">
+      <fieldset
+        className={"timing-total " + decisionToneFor(detail.decision)}
+        aria-label={names[detail.decision] ?? escapeControl(detail.decision)}
+      >
+        <span>Request duration</span>
+        <strong>{formatUs(total)}</strong>
+      </fieldset>
+      {!trace ? (
+        <p>No request waterfall trace was captured for this query.</p>
+      ) : (
+        <>
+          <div className="timing-axis">
+            <span>Edge request</span>
+            <span>
+              <b>0 µs</b>
+              <b>{formatUs(total)}</b>
+            </span>
+            <span>Duration</span>
+          </div>
+          {WATERFALL_GROUPS.map(([heading, ops]) => {
+            const rows = trace.spans.filter((s) => ops.includes(s.operation));
+            const send = heading === "Reply to client" ? trace.delivery : null;
+            const delivery = send ? deliveryPresentation(send.outcome) : null;
+            if (rows.length === 0 && !send) return null;
+            return (
+              <div key={heading} className="timing-group">
+                <h4>{heading}</h4>
+                {rows.map((s) => (
+                  <TimingRow
+                    key={s.id}
+                    title={spanTitle(s, providerNames)}
+                    outcome={spanOutcomeText(s, races.get(s.id))}
+                    start={s.start_us}
+                    end={s.start_us + s.duration_us}
+                    scale={total}
+                    tone={spanTone(s)}
+                  />
+                ))}
+                {send && delivery && (
+                  <TimingRow
+                    title={delivery.title}
+                    outcome={delivery.outcome}
+                    start={send.start_us}
+                    end={send.end_us}
+                    scale={total}
+                    tone={delivery.tone}
+                  />
+                )}
+              </div>
+            );
+          })}
+          {otherSpans.length > 0 && (
+            <div className="timing-group">
+              <h4>Other</h4>
+              {otherSpans.map((s) => (
+                <TimingRow
+                  key={s.id}
+                  title={spanTitle(s, providerNames)}
+                  outcome={rowOutcome(s, races.get(s.id))}
+                  start={s.start_us}
+                  end={s.start_us + s.duration_us}
+                  scale={total}
+                  tone={spanTone(s)}
+                />
+              ))}
+            </div>
+          )}
+          {trace.truncated && (
+            <Note severity="warning" title="Request trace truncated">
+              <p>This edge request trace reached its span limit and was truncated.</p>
+            </Note>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
+function BackgroundLookupsSection({
+  asyncWf,
+  providerNames,
+}: Readonly<{
+  asyncWf: LogDetail["async_waterfall"] | null;
+  providerNames: ReadonlyMap<string, string>;
+}>) {
+  const asyncSpans = asyncWf?.spans ?? [];
+  const asyncOffsets = asyncSpans.flatMap((s) =>
+    [s.queued_us, s.start_us, s.end_us].filter((v): v is number => v != null),
+  );
+  const asyncOrigin = Math.min(0, ...asyncOffsets);
+  const asyncScale = Math.max(1, ...asyncOffsets.map((v) => v - asyncOrigin));
+
+  return (
+    <Section title="Background lookups" action={<small>Core · Async</small>}>
+      {asyncSpans.length === 0 && !asyncWf?.truncated ? (
+        <p>No asynchronous lookup timings were recorded for this query.</p>
+      ) : (
+        <>
+          {asyncWf?.truncated && (
+            <Note severity="warning" title="Background trace truncated">
+              <p>Core truncated the asynchronous lookup waterfall for this query.</p>
+            </Note>
+          )}
+          {asyncSpans.map((s, idx) => (
+            <AsyncLookupRow
+              key={`${s.provider}:${idx}`}
+              span={s}
+              label={escapeControl(providerNames.get(s.provider) ?? s.provider)}
+              origin={asyncOrigin}
+              scale={asyncScale}
+            />
+          ))}
+        </>
+      )}
+    </Section>
+  );
+}
+
 function LiveQueryTimeline({
   detail,
   providerNames,
@@ -201,161 +432,16 @@ function LiveQueryTimeline({
     saveBlob(blob, `picket-timeline-${detail.id}.json`);
   }
 
-  const groups: readonly [string, readonly string[]][] = [
-    ["Request handling", ["admission", "query_filter", "answer_cache"]],
-    ["Upstream DNS", ["resolution", "upstream_attempt"]],
-    ["Inline lookup providers", ["provider"]],
-    ["Reply to client", ["response_checks", "firewall", "reply"]],
-  ];
-  const knownOps = new Set<string>(groups.flatMap(([, ops]) => [...ops]));
-  const otherSpans = trace ? trace.spans.filter((s) => !knownOps.has(s.operation)) : [];
-
-  const asyncSpans = asyncWf?.spans ?? [];
-  const asyncOrigin = Math.min(0, ...asyncSpans.map((s) => s.start_us ?? 0));
-  const asyncScale = Math.max(
-    1,
-    ...asyncSpans.map((s) => Math.max(s.queued_us ?? 0, s.start_us ?? 0, s.end_us ?? 0) - asyncOrigin),
-  );
-
   return (
     <div className="waterfall">
-      <section className="section" aria-label="Request waterfall">
-        <fieldset
-          className={"timing-total " + decisionToneFor(detail.decision)}
-          aria-label={names[detail.decision] ?? escapeControl(detail.decision)}
-        >
-          <span>Request duration</span>
-          <strong>{formatUs(total)}</strong>
-        </fieldset>
-        {!trace ? (
-          <p>No request waterfall trace was captured for this query.</p>
-        ) : (
-          <>
-            <div className="timing-axis">
-              <span>Edge request</span>
-              <span>
-                <b>0 µs</b>
-                <b>{formatUs(total)}</b>
-              </span>
-              <span>Duration</span>
-            </div>
-            {groups.map(([heading, ops]) => {
-              const rows = trace.spans.filter((s) => ops.includes(s.operation));
-              const send = heading === "Reply to client" ? trace.delivery : null;
-              const delivery = send ? deliveryPresentation(send.outcome) : null;
-              if (rows.length === 0 && !send) return null;
-              return (
-                <div key={heading} className="timing-group">
-                  <h4>{heading}</h4>
-                  {rows.map((s) => (
-                    <TimingRow
-                      key={s.id}
-                      title={spanTitle(s, providerNames)}
-                      outcome={[
-                        (s.operation === "resolution" || s.operation === "answer_cache") && s.source
-                          ? escapeControl(s.source)
-                          : null,
-                        rowOutcome(s, races.get(s.id)),
-                      ]
-                        .filter(Boolean)
-                        .join(" · ")}
-                      start={s.start_us}
-                      end={s.start_us + s.duration_us}
-                      scale={total}
-                      tone={spanTone(s)}
-                    />
-                  ))}
-                  {send && delivery && (
-                    <TimingRow
-                      title={delivery.title}
-                      outcome={delivery.outcome}
-                      start={send.start_us}
-                      end={send.end_us}
-                      scale={total}
-                      tone={delivery.tone}
-                    />
-                  )}
-                </div>
-              );
-            })}
-            {otherSpans.length > 0 && (
-              <div className="timing-group">
-                <h4>Other</h4>
-                {otherSpans.map((s) => (
-                  <TimingRow
-                    key={s.id}
-                    title={spanTitle(s, providerNames)}
-                    outcome={rowOutcome(s, races.get(s.id))}
-                    start={s.start_us}
-                    end={s.start_us + s.duration_us}
-                    scale={total}
-                    tone={spanTone(s)}
-                  />
-                ))}
-              </div>
-            )}
-            {trace.truncated && (
-              <Note severity="warning" title="Request trace truncated">
-                <p>This edge request trace reached its span limit and was truncated.</p>
-              </Note>
-            )}
-          </>
-        )}
-      </section>
-
-      <Section title="Background lookups" action={<small>Core · Async</small>}>
-        {asyncSpans.length === 0 && !asyncWf?.truncated ? (
-          <p>No asynchronous lookup timings were recorded for this query.</p>
-        ) : (
-          <>
-            {asyncWf?.truncated && (
-              <Note severity="warning" title="Background trace truncated">
-                <p>Core truncated the asynchronous lookup waterfall for this query.</p>
-              </Note>
-            )}
-            {asyncSpans.map((s, idx) => {
-              const label = escapeControl(providerNames.get(s.provider) ?? s.provider);
-              const meta = [
-                words(s.outcome),
-                s.shared ? "shared" : null,
-                s.prior_failures > 0 ? `${fmt(s.prior_failures)} prior failures` : null,
-              ]
-                .filter(Boolean)
-                .join(" · ");
-              if (s.queued_us == null || s.start_us == null || s.end_us == null) {
-                return (
-                  <p key={`${s.provider}:${idx}`}>
-                    <strong>{label}</strong> · {meta}
-                  </p>
-                );
-              }
-              let queueNote = "";
-              if (s.queued_us < s.start_us) {
-                queueNote = `Queued ${formatUs(s.start_us - s.queued_us)} · `;
-              } else if (s.start_us < s.queued_us) {
-                queueNote = `Joined in-flight (started ${formatOffsetUs(s.start_us)}, joined ${formatOffsetUs(s.queued_us)}) · `;
-              }
-              return (
-                <div className="timing-group" key={`${s.provider}:${idx}`}>
-                  <TimingRow
-                    title={label}
-                    outcome={meta}
-                    start={s.start_us}
-                    end={s.end_us}
-                    wait={s.queued_us < s.start_us ? s.queued_us : undefined}
-                    origin={asyncOrigin}
-                    scale={asyncScale}
-                    tone="async"
-                  />
-                  <small>
-                    {queueNote}Finished {formatOffsetUs(s.end_us)}
-                  </small>
-                </div>
-              );
-            })}
-          </>
-        )}
-      </Section>
+      <RequestWaterfallSection
+        detail={detail}
+        trace={trace}
+        total={total}
+        races={races}
+        providerNames={providerNames}
+      />
+      <BackgroundLookupsSection asyncWf={asyncWf} providerNames={providerNames} />
 
       <QuickActions>
         <ActionHint hint="Download this query's exact edge trace and asynchronous lookup waterfall as JSON.">
@@ -441,7 +527,7 @@ function BundleHeadExplain({
           className="action secondary"
           onClick={() => setMode(mode === "current" ? "idle" : "current")}
         >
-          <SearchCheck size={15} /> Check current feeds
+          <SearchCheck size={15} /> Check current feeds (deciding bundle)
         </button>
       </div>
       {mode !== "idle" && explainQuery.isPending && <p>Checking bundle {escapeControl(bundleId)}…</p>}
@@ -494,94 +580,6 @@ function ExplainResultView({ data }: Readonly<{ data: Explanation }>) {
         </div>
       ))}
     </div>
-  );
-}
-
-function DnssecQuerySection({
-  answerId,
-  flagged,
-}: Readonly<{
-  answerId: string | null | undefined;
-  flagged: ReadonlySet<string>;
-}>) {
-  const [expanded, setExpanded] = useState<{ answerId: string; id: number } | null>(null);
-  const expandedId = answerId && expanded?.answerId === answerId ? expanded.id : null;
-
-  const listQuery = useQuery({
-    // Key position [1] === "all" ensures live `dnssec` events refresh this lookup.
-    queryKey: [...qk.dnssecResults, "all", "by-answer", answerId ?? ""],
-    queryFn: ({ signal }) =>
-      unwrap(
-        client.GET("/api/ui/v1/dnssec/results", {
-          params: { query: { answer_id: answerId ?? undefined, limit: 10 } },
-          signal,
-        }),
-      ),
-    enabled: Boolean(answerId),
-  });
-
-  const matched: DnssecResult | undefined = useMemo(
-    () => (answerId ? listQuery.data?.items.find((r) => r.answer_id === answerId) : undefined),
-    [answerId, listQuery.data],
-  );
-
-  const detailQuery = useQuery({
-    queryKey: qk.dnssecResult(expandedId ?? 0),
-    queryFn: ({ signal }) =>
-      unwrap(
-        client.GET("/api/ui/v1/dnssec/results/{id}", {
-          params: { path: { id: expandedId ?? 0 } },
-          signal,
-        }),
-      ),
-    enabled: expandedId !== null,
-  });
-
-  if (!answerId) return null;
-
-  const expandedData = detailQuery.data?.answer_id === answerId ? detailQuery.data : undefined;
-  const shown = expandedData ?? matched;
-  return (
-    <Section title="DNSSEC validation">
-      {listQuery.isPending && <p>Checking DNSSEC validation results…</p>}
-      {listQuery.error && <p>Could not load DNSSEC results: {errorMessage(listQuery.error)}</p>}
-      {!listQuery.isPending && !listQuery.error && !shown && (
-        <p>No retained DNSSEC validation result matches answer {escapeControl(answerId)}.</p>
-      )}
-      {shown && (
-        <>
-          <FactList
-            rows={[
-              { label: "Outcome", value: escapeControl(shown.outcome) },
-              { label: "Validated at", value: timestamp(shown.at) },
-              ...(shown.ede != null
-                ? [
-                    {
-                      label: "Extended DNS Error",
-                      value: shown.ede_text
-                        ? `EDE ${shown.ede} (${displayText(shown.ede_text, flagged)})`
-                        : `EDE ${shown.ede}`,
-                    },
-                  ]
-                : []),
-              ...(shown.group ? [{ label: "Validator group", value: escapeControl(shown.group) }] : []),
-              ...(shown.zone ? [{ label: "Zone", value: displayText(shown.zone, flagged) }] : []),
-              ...(shown.proof ? [{ label: "Proof error", value: displayText(shown.proof, flagged) }] : []),
-            ]}
-          />
-          {expandedId === null && (
-            <button
-              type="button"
-              className="text-link"
-              onClick={() => setExpanded({ answerId, id: shown.id })}
-            >
-              Load full validation record <ShieldCheck size={14} />
-            </button>
-          )}
-          {detailQuery.error && <p>{errorMessage(detailQuery.error)}</p>}
-        </>
-      )}
-    </Section>
   );
 }
 
@@ -694,12 +692,14 @@ function QueryContextSection({
   detail,
   edges,
   bundles,
-  go,
+  checkCatalog,
+  flagged,
 }: Readonly<{
   detail: LogDetail;
   edges: readonly { id?: string; name?: string }[] | undefined;
   bundles: readonly { id?: string; name?: string }[] | undefined;
-  go: Go;
+  checkCatalog: QueryCheckCatalog;
+  flagged: ReadonlySet<string>;
 }>) {
   const { context } = detail;
   const edge = edges?.find((e) => e.id === detail.edge);
@@ -770,28 +770,7 @@ function QueryContextSection({
         )}
       </Section>
 
-      <Section title="Related resources">
-        {edge?.id && (
-          <LinkRow
-            go={go}
-            page="unifi"
-            id={edge.id}
-            label={escapeControl(edge.name || edge.id)}
-            meta="Gateway"
-            icon={<Router size={16} />}
-          />
-        )}
-        {decidingBundleId && bundles?.some((b) => b.id === decidingBundleId) && (
-          <LinkRow
-            go={go}
-            page="bundles"
-            id={decidingBundleId}
-            label={escapeControl(bundles.find((b) => b.id === decidingBundleId)?.name || decidingBundleId)}
-            meta="Bundle"
-            icon={<Layers size={16} />}
-          />
-        )}
-      </Section>
+      <QueryCurrentProfileCheck detail={detail} catalog={checkCatalog} flagged={flagged} />
     </>
   );
 }
@@ -1101,8 +1080,17 @@ function QueryOverviewContent({
   routeFilters,
   coverage,
   edges,
+  profiles,
   bundles,
   feeds,
+  unifiClients,
+  unifiClientsPending,
+  unifiClientsError,
+  knownDevices,
+  knownDevicesPending,
+  knownDevicesError,
+  allAlerts,
+  checkCatalog,
   providerNames,
   knownProviders,
   flagged,
@@ -1112,14 +1100,34 @@ function QueryOverviewContent({
   routeFilters?: LiveFilters;
   coverage: Coverage | undefined;
   edges: readonly EdgeView[] | undefined;
-  bundles: readonly { id?: string; name?: string }[] | undefined;
-  feeds: readonly { id?: string; name?: string }[] | undefined;
+  profiles: readonly ProfileDef[] | undefined;
+  bundles: readonly BundleDef[] | undefined;
+  feeds: readonly FeedDef[] | undefined;
+  unifiClients: readonly UnifiClientView[] | undefined;
+  unifiClientsPending: boolean;
+  unifiClientsError: unknown;
+  knownDevices: readonly KnownDevice[] | undefined;
+  knownDevicesPending: boolean;
+  knownDevicesError: unknown;
+  allAlerts: readonly Alert[] | undefined;
+  checkCatalog: QueryCheckCatalog;
   providerNames: ReadonlyMap<string, string>;
   knownProviders: ReadonlySet<string>;
   flagged: ReadonlySet<string>;
   go: Go;
 }>) {
   const [existingGrantFeedback, setExistingGrantFeedback] = useState<ExistingGrantFeedback | null>(null);
+  const dnssecEvidence = useQueryDnssecEvidence(detail);
+  const verifiedAlerts = useMemo(
+    () =>
+      verifyAssociatedAlerts({
+        detail,
+        alerts: allAlerts,
+        exactDnssec: dnssecEvidence.exactResult,
+        latestDnssecResults: dnssecEvidence.latestResults,
+      }),
+    [detail, allAlerts, dnssecEvidence.exactResult, dnssecEvidence.latestResults],
+  );
   const reason = reasonWords(detail.decision, detail.reason, detail.profile);
   const displayQname = displayText(detail.qname, flagged);
   const replyNote = [
@@ -1163,7 +1171,32 @@ function QueryOverviewContent({
         />
       </Section>
 
-      <QueryContextSection detail={detail} edges={edges} bundles={bundles} go={go} />
+      <QueryOutcomesSection detail={detail} />
+
+      <QueryContextSection
+        detail={detail}
+        edges={edges}
+        bundles={bundles}
+        checkCatalog={checkCatalog}
+        flagged={flagged}
+      />
+
+      <QueryRelatedResourcesSection
+        detail={detail}
+        edges={edges}
+        profiles={profiles}
+        bundles={bundles}
+        feeds={feeds}
+        unifiClients={unifiClients}
+        unifiClientsPending={unifiClientsPending}
+        unifiClientsError={unifiClientsError}
+        knownDevices={knownDevices}
+        knownDevicesPending={knownDevicesPending}
+        knownDevicesError={knownDevicesError}
+        verifiedAlerts={verifiedAlerts}
+        flagged={flagged}
+        go={go}
+      />
 
       <DecodedMessageSection
         title="Client reply"
@@ -1192,7 +1225,14 @@ function QueryOverviewContent({
         go={go}
       />
 
-      <DnssecQuerySection answerId={detail.answer_id} flagged={flagged} />
+      <DnssecQuerySection
+        detail={detail}
+        coverage={coverage}
+        evidence={dnssecEvidence}
+        verifiedAlerts={verifiedAlerts}
+        flagged={flagged}
+        go={go}
+      />
 
       <QueryGrantsSection
         detail={detail}
@@ -1211,6 +1251,75 @@ function QueryOverviewContent({
       />
     </>
   );
+}
+
+function useQueryCheckCatalog() {
+  const profilesQuery = useEntities("profiles");
+  const zonesQuery = useEntities("forward-zones");
+  const groupsQuery = useEntities("upstream-groups");
+  const bundlesQuery = useEntities("bundles");
+  const feedsQuery = useEntities("feeds");
+  const lookupsQuery = useEntities("lookup-providers");
+
+  const { data: profiles, isPending: profilesPending, error: profilesError, refetch: refetchProfiles } = profilesQuery;
+  const { data: bundles, isPending: bundlesPending, error: bundlesError, refetch: refetchBundles } = bundlesQuery;
+  const { data: feeds, isPending: feedsPending, error: feedsError, refetch: refetchFeeds } = feedsQuery;
+  const { data: zones, isPending: zonesPending, error: zonesError, refetch: refetchZones } = zonesQuery;
+  const { data: groups } = groupsQuery;
+  const { data: providers, isPending: providersPending, error: providersError, refetch: refetchLookups } = lookupsQuery;
+
+  const checkCatalog = useMemo<QueryCheckCatalog>(
+    () => ({
+      profiles,
+      profilesPending,
+      profilesError,
+      retryProfiles: () => void refetchProfiles(),
+      bundles,
+      bundlesPending,
+      bundlesError,
+      feeds,
+      feedsPending,
+      feedsError,
+      zones,
+      zonesPending,
+      zonesError,
+      groups,
+      providers,
+      providersPending,
+      providersError,
+      retryPrereqs: () => {
+        if (zonesError) void refetchZones();
+        if (providersError) void refetchLookups();
+        if (bundlesError) void refetchBundles();
+        if (feedsError) void refetchFeeds();
+      },
+    }),
+    [
+      profiles,
+      profilesPending,
+      profilesError,
+      refetchProfiles,
+      bundles,
+      bundlesPending,
+      bundlesError,
+      refetchBundles,
+      feeds,
+      feedsPending,
+      feedsError,
+      refetchFeeds,
+      zones,
+      zonesPending,
+      zonesError,
+      refetchZones,
+      groups,
+      providers,
+      providersPending,
+      providersError,
+      refetchLookups,
+    ],
+  );
+
+  return { profiles, bundles, feeds, providers, checkCatalog };
 }
 
 export function LiveQueryInspector({
@@ -1243,19 +1352,21 @@ export function LiveQueryInspector({
     queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/coverage", { signal })),
   });
   const edgesQuery = useEdges();
-  const bundlesQuery = useEntities("bundles");
-  const feedsQuery = useEntities("feeds");
-  const lookupsQuery = useEntities("lookup-providers");
+  const { profiles, bundles, feeds, providers, checkCatalog } = useQueryCheckCatalog();
   const openAlertsQuery = useOpenAlerts();
+  const allAlertsQuery = useAllAlerts();
+  const detailEdge = detailQuery.data?.edge;
+  const unifiClientsQuery = useUnifiClients(detailEdge, { enabled: Boolean(detailEdge) });
+  const knownDevicesQuery = useKnownDevices();
 
   const flagged = useMemo(() => flaggedDomainsOf(openAlertsQuery.data), [openAlertsQuery.data]);
   const providerNames = useMemo(
-    () => new Map((lookupsQuery.data ?? []).map((p) => [p.id ?? "", p.name || p.id || ""])),
-    [lookupsQuery.data],
+    () => new Map((providers ?? []).map((p) => [p.id ?? "", p.name || p.id || ""])),
+    [providers],
   );
   const knownProviders = useMemo(
-    () => new Set((lookupsQuery.data ?? []).map((p) => p.id ?? "").filter(Boolean)),
-    [lookupsQuery.data],
+    () => new Set((providers ?? []).map((p) => p.id ?? "").filter(Boolean)),
+    [providers],
   );
 
   const notFound = detailQuery.error instanceof ApiError && detailQuery.error.status === 404;
@@ -1293,8 +1404,17 @@ export function LiveQueryInspector({
         routeFilters={routeFilters}
         coverage={coverageQuery.data}
         edges={edgesQuery.data}
-        bundles={bundlesQuery.data}
-        feeds={feedsQuery.data}
+        profiles={profiles}
+        bundles={bundles}
+        feeds={feeds}
+        unifiClients={unifiClientsQuery.data}
+        unifiClientsPending={Boolean(detailEdge) && unifiClientsQuery.isPending}
+        unifiClientsError={unifiClientsQuery.error}
+        knownDevices={knownDevicesQuery.data}
+        knownDevicesPending={knownDevicesQuery.isPending}
+        knownDevicesError={knownDevicesQuery.error}
+        allAlerts={allAlertsQuery.data}
+        checkCatalog={checkCatalog}
         providerNames={providerNames}
         knownProviders={knownProviders}
         flagged={flagged}

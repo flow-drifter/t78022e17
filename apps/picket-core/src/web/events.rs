@@ -853,6 +853,15 @@ pub struct LookupTraceEvent {
     pub truncated: bool,
 }
 
+/// Query records whose late reply delivery timing was attached (coalesced, at most one a second).
+#[derive(Default, serde::Serialize, schemars::JsonSchema)]
+pub struct LogDeliveryEvent {
+    /// Log detail IDs to refresh, at most 128.
+    pub records: std::collections::BTreeSet<String>,
+    /// More records changed than fit in this event.
+    pub truncated: bool,
+}
+
 pub(crate) const MAX_TRACE_RECORDS: usize = 128;
 
 /// An `edge_status` event's data: an edge's session or live state changed.
@@ -991,6 +1000,7 @@ pub const FRAME_TYPES: &[(&str, SchemaFn)] = &[
     ("lanca", schema::<crate::lanca::rotation::LancaEvent>),
     ("lanca_served", schema::<LancaServedEvent>),
     ("lookup_trace", schema::<LookupTraceEvent>),
+    ("log_delivery", schema::<LogDeliveryEvent>),
     ("lagged", schema::<LaggedEvent>),
 ];
 
@@ -1012,7 +1022,7 @@ pub fn frame_schema(c: &mut Components) -> serde_json::Value {
         .collect();
     c.define("UiEventFrame", |_| {
         serde_json::json!({
-            "description": "One UI WebSocket frame (`/api/ui/v1/events`): `{type, data}`. `alert`, `feed_run`, `temp_allow`, `dnssec`, `dnssec_queued`, `lookup_trace` and `lanca_served` are coalesced (at most one per type a second, carrying what changed since the previous one, bounded); `lagged` comes before the socket closes for a client too slow to keep up.",
+            "description": "One UI WebSocket frame (`/api/ui/v1/events`): `{type, data}`. `alert`, `feed_run`, `temp_allow`, `dnssec`, `dnssec_queued`, `lookup_trace`, `log_delivery` and `lanca_served` are coalesced (at most one per type a second, carrying what changed since the previous one, bounded); `lagged` comes before the socket closes for a client too slow to keep up.",
             "oneOf": variants
         })
     })
@@ -1037,6 +1047,20 @@ fn note_edge(edges: &mut Vec<String>, truncated: &mut bool, edge: &str) {
         } else {
             *truncated = true;
         }
+    }
+}
+
+fn note_trace_records(
+    records: &mut std::collections::BTreeSet<String>,
+    truncated: &mut bool,
+    incoming: Vec<String>,
+) {
+    for id in incoming {
+        if records.len() == MAX_TRACE_RECORDS && !records.contains(&id) {
+            *truncated = true;
+            break;
+        }
+        records.insert(id);
     }
 }
 
@@ -1070,6 +1094,7 @@ pub struct Coalesced {
     dnssec: std::sync::Mutex<Option<DnssecEvent>>,
     dnssec_queued: std::sync::Mutex<Option<DnssecQueuedEvent>>,
     lookup_trace: std::sync::Mutex<Option<LookupTraceEvent>>,
+    log_delivery: std::sync::Mutex<Option<LogDeliveryEvent>>,
     lanca_served: std::sync::Mutex<Option<LancaServedEvent>>,
     /// Held across a whole take-and-send pass ([`Coalesced::send_waiting`]), so the forwarder
     /// and a flush (tests) are ordered, while notes (on the core.db writer) only ever hold a
@@ -1223,13 +1248,19 @@ impl Coalesced {
         {
             let mut slot = self.lookup_trace.lock().unwrap_or_else(PoisonError::into_inner);
             let event = slot.get_or_insert_with(LookupTraceEvent::default);
-            for id in records {
-                if event.records.len() == MAX_TRACE_RECORDS && !event.records.contains(&id) {
-                    event.truncated = true;
-                    break;
-                }
-                event.records.insert(id);
-            }
+            note_trace_records(&mut event.records, &mut event.truncated, records);
+        }
+        self.wake.notify_one();
+    }
+
+    pub(crate) fn log_delivery(&self, records: Vec<String>) {
+        if records.is_empty() {
+            return;
+        }
+        {
+            let mut slot = self.log_delivery.lock().unwrap_or_else(PoisonError::into_inner);
+            let event = slot.get_or_insert_with(LogDeliveryEvent::default);
+            note_trace_records(&mut event.records, &mut event.truncated, records);
         }
         self.wake.notify_one();
     }
@@ -1247,6 +1278,7 @@ impl Coalesced {
             send_slot(&self.dnssec, events, "dnssec"),
             send_slot(&self.dnssec_queued, events, "dnssec_queued"),
             send_slot(&self.lookup_trace, events, "lookup_trace"),
+            send_slot(&self.log_delivery, events, "log_delivery"),
             send_slot(&self.lanca_served, events, "lanca_served"),
         ];
         sent.contains(&true)
@@ -1607,6 +1639,24 @@ mod tests {
             assert!(c.send_waiting(&events));
             let frame = rx.try_recv().unwrap();
             assert_eq!(frame.kind, "lookup_trace");
+            assert_eq!(frame.data["records"].as_array().unwrap().len(), MAX_TRACE_RECORDS);
+            assert_eq!(frame.data["truncated"], extra == "new");
+        }
+    }
+
+    #[test]
+    fn log_delivery_events_only_truncate_past_the_distinct_record_limit() {
+        let events = crate::state::UiEvents::new();
+        let mut rx = events.subscribe();
+        let c = events.coalesced();
+        c.log_delivery(vec![]);
+        assert!(!c.send_waiting(&events));
+        for extra in ["0", "new"] {
+            c.log_delivery((0..MAX_TRACE_RECORDS).map(|i| i.to_string()).collect());
+            c.log_delivery(vec![extra.to_owned()]);
+            assert!(c.send_waiting(&events));
+            let frame = rx.try_recv().unwrap();
+            assert_eq!(frame.kind, "log_delivery");
             assert_eq!(frame.data["records"].as_array().unwrap().len(), MAX_TRACE_RECORDS);
             assert_eq!(frame.data["truncated"], extra == "new");
         }

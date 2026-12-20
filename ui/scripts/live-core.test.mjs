@@ -4,11 +4,13 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
-import { access, mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import https from "node:https";
 import net from "node:net";
 import path from "node:path";
 import test from "node:test";
 import tls from "node:tls";
+import { gzipSync } from "node:zlib";
 import { chromium } from "playwright-core";
 
 const CORE_BIN = process.env.PICKET_CORE_BIN || path.resolve(import.meta.dirname, "../../target/debug/picket-core");
@@ -2939,4 +2941,829 @@ test("downloads a live backup archive, recovers offline with preserved admin pas
 
   await verifyCleanSignOut(openTab, pwBefore, pwCurrent);
   assert.deepEqual(pageErrors, []);
+});
+
+function postEdgeLogsBatch(edgeUrl, cert, key, records) {
+  const ndjson = records.map((r) => JSON.stringify(r)).join("\n") + "\n";
+  const body = gzipSync(Buffer.from(ndjson, "utf8"));
+  const target = new URL("/v1/logs", edgeUrl);
+  return new Promise((resolve, reject) => {
+    const req = https.request(
+      {
+        hostname: target.hostname,
+        port: target.port,
+        path: target.pathname,
+        method: "POST",
+        cert,
+        key,
+        rejectUnauthorized: false,
+        headers: {
+          "Content-Encoding": "gzip",
+          "Content-Type": "application/x-ndjson",
+          "Content-Length": body.length,
+        },
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf8");
+          if (res.statusCode !== 200) {
+            reject(new Error(`POST /v1/logs failed (${res.statusCode}): ${text}`));
+            return;
+          }
+          resolve(JSON.parse(text));
+        });
+      },
+    );
+    req.on("error", reject);
+    req.write(body);
+    req.end();
+  });
+}
+
+function notifyNameWaiters(waiters, name) {
+  for (let i = waiters.length - 1; i >= 0; i -= 1) {
+    if (waiters[i].name === name) {
+      const [{ resolve }] = waiters.splice(i, 1);
+      resolve();
+    }
+  }
+}
+
+function waitForSeenName(seenNames, waiters, targetName, timeoutMs) {
+  const wanted = targetName.toLowerCase();
+  if (seenNames.has(wanted)) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const entry = { name: wanted, resolve: null };
+    const timer = setTimeout(() => {
+      const idx = waiters.indexOf(entry);
+      if (idx >= 0) waiters.splice(idx, 1);
+      reject(new Error(`Timed out waiting for Core after_answer HTTP lookup for ${wanted}`));
+    }, timeoutMs);
+    entry.resolve = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    waiters.push(entry);
+  });
+}
+
+async function generateLoopbackTlsCert(dir, name) {
+  const caKey = path.join(dir, `${name}-ca.key.pem`);
+  const caCert = path.join(dir, `${name}-ca.cert.pem`);
+  const leafKey = path.join(dir, `${name}-leaf.key.pem`);
+  const leafCsr = path.join(dir, `${name}-leaf.csr.pem`);
+  const leafCert = path.join(dir, `${name}-leaf.cert.pem`);
+  const extFile = path.join(dir, `${name}-leaf.ext`);
+  execFileSync(
+    "openssl",
+    [
+      "req",
+      "-x509",
+      "-newkey",
+      "ec",
+      "-pkeyopt",
+      "ec_paramgen_curve:prime256v1",
+      "-nodes",
+      "-keyout",
+      caKey,
+      "-out",
+      caCert,
+      "-days",
+      "1",
+      "-subj",
+      "/CN=E2E Lookup Test CA",
+      "-addext",
+      "basicConstraints=critical,CA:TRUE",
+      "-addext",
+      "keyUsage=critical,keyCertSign,cRLSign",
+    ],
+    { stdio: "ignore" },
+  );
+  execFileSync(
+    "openssl",
+    [
+      "req",
+      "-newkey",
+      "ec",
+      "-pkeyopt",
+      "ec_paramgen_curve:prime256v1",
+      "-nodes",
+      "-keyout",
+      leafKey,
+      "-out",
+      leafCsr,
+      "-subj",
+      "/CN=127.0.0.1",
+    ],
+    { stdio: "ignore" },
+  );
+  await writeFile(
+    extFile,
+    "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n",
+  );
+  execFileSync(
+    "openssl",
+    ["x509", "-req", "-in", leafCsr, "-CA", caCert, "-CAkey", caKey, "-CAcreateserial", "-out", leafCert, "-days", "1", "-extfile", extFile],
+    { stdio: "ignore" },
+  );
+  const [caCertPem, keyPem, certPem] = await Promise.all([
+    readFile(caCert, "utf8"),
+    readFile(leafKey, "utf8"),
+    readFile(leafCert, "utf8"),
+  ]);
+  return { caCertPem, keyPem, certPem };
+}
+
+// Holds an http_json after_answer lookup response open on 127.0.0.1 until release() (Core allows
+// up to 30 s per HTTP exchange, so deep-link navigation and timeline setup never race a timeout).
+async function startHoldableHttpsLookupResponder(certDir) {
+  const { caCertPem, keyPem, certPem } = await generateLoopbackTlsCert(certDir, "e2e-q-lookup");
+  const state = { released: false, held: [], seenNames: new Set(), waiters: [] };
+  const replyClean = (res) => {
+    if (res.writableEnded) return;
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ risk: 0 }));
+  };
+  const server = https.createServer({ key: keyPem, cert: certPem }, (req, res) => {
+    const pathname = new URL(req.url || "/", "https://127.0.0.1").pathname;
+    const rawDomain = pathname.replace(/^\/lookup\//, "");
+    const domain = decodeURIComponent(rawDomain).toLowerCase();
+    state.seenNames.add(domain);
+    if (state.released) replyClean(res);
+    else state.held.push(res);
+    notifyNameWaiters(state.waiters, domain);
+  });
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+  const addr = server.address();
+  assert.ok(typeof addr === "object" && addr !== null);
+  return {
+    port: addr.port,
+    caCertPem,
+    waitForDomain: (targetName, timeoutMs = 15_000) =>
+      waitForSeenName(state.seenNames, state.waiters, targetName, timeoutMs),
+    release() {
+      state.released = true;
+      for (const res of state.held.splice(0, state.held.length)) replyClean(res);
+    },
+    close() {
+      for (const res of state.held.splice(0, state.held.length)) res.destroy();
+      server.closeAllConnections?.();
+      return new Promise((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+function makeCoreRecordId(tsIso, edge, boot, seq) {
+  return Buffer.from(`${tsIso.slice(0, 13)}\t${edge}\t${boot}\t${seq}`, "utf8").toString("base64url");
+}
+
+function formatMicrosIso(ms) {
+  const iso = new Date(ms).toISOString();
+  return iso.replace(/\.(\d{3})Z$/, ".$1000Z");
+}
+
+function makeSyntheticQueryRecord({
+  tsMs,
+  boot,
+  seq,
+  qname,
+  decision,
+  profile,
+  rcode = "NOERROR",
+  reason = null,
+  refusal = null,
+  answers = [],
+  trials = [],
+  trialOnly = false,
+  trace = null,
+}) {
+  return {
+    t: "q",
+    ts: formatMicrosIso(tsMs),
+    boot,
+    seq,
+    listener: "lan",
+    proto: "udp",
+    source_addr: "192.0.2.15",
+    device: "aa:bb:cc:dd:ee:11",
+    mac: "aa:bb:cc:dd:ee:11",
+    device_key: "mac:aa:bb:cc:dd:ee:11",
+    network: profile ? "net-e2e-q" : null,
+    profile,
+    selected: profile ? "network_profile" : null,
+    refusal,
+    qname,
+    qtype: "A",
+    rcode,
+    decision,
+    reason,
+    answers,
+    us: { total: 800, filter: 40, ...(trace ? { trace } : {}) },
+    versions: { config: "cfg-e2e-1", bundles: {} },
+    trials,
+    trial_only: trialOnly,
+  };
+}
+
+async function ensureDefaultUpstreamGroup(page, adminUrl) {
+  const groupsPage = await apiJson(page, "GET", `${adminUrl}/api/ui/v1/upstream-groups`);
+  if (groupsPage.items[0]?.id) return groupsPage.items[0].id;
+  await apiJson(page, "POST", `${adminUrl}/api/ui/v1/upstream-groups`, {
+    id: "default-cf",
+    name: "Cloudflare Default",
+    preset: { id: "cloudflare", params: { transport: "dot" } },
+  });
+  return "default-cf";
+}
+
+async function setupQueriesUnifiAssignment(page, adminUrl, edgePort, edgeIdentity) {
+  await apiJson(page, "PUT", `${adminUrl}/api/ui/v1/secrets/e2e-q-unifi-key`, {
+    value: "synthetic-unifi-api-key",
+  });
+  const ctl = await apiJson(page, "PUT", `${adminUrl}/api/ui/v1/unifi/controllers/e-queries-e2e`, {
+    url: "https://192.0.2.1",
+    api_key_secret: "e2e-q-unifi-key",
+  });
+  assert.ok(ctl.generation, "Expected controller generation for e-queries-e2e");
+
+  const invNow = new Date().toISOString();
+  const invRes = await postEdgeHttpJson(edgePort, edgeIdentity, "/v1/unifi/inventory", {
+    read_id: "e2e-q-read-1",
+    generation: ctl.generation,
+    started_at: invNow,
+    observed_at: invNow,
+    clock_synced: true,
+    complete: true,
+    capabilities: { groups: true, tags: true, adoption: true },
+    site: {
+      id: "site-e2e-q",
+      name: "default",
+      desc: "E2E Site",
+      networks: [
+        {
+          id: "net-e2e-q",
+          name: "E2E LAN",
+          purpose: "corporate",
+          subnets: ["192.0.2.1/24"],
+          enabled: true,
+        },
+      ],
+      clients: [
+        {
+          id: "client-e2e-q",
+          mac: "aa:bb:cc:dd:ee:11",
+          name: "E2E Client",
+          network_id: "net-e2e-q",
+          ips: ["192.0.2.15"],
+          active: true,
+        },
+      ],
+      devices: [],
+      groups: [],
+      tags: [],
+    },
+  });
+  assert.equal(invRes.status, 200, `Edge inventory upload failed: ${invRes.status} ${invRes.bodyText}`);
+
+  const binding = {
+    edge: "e-queries-e2e",
+    generation: ctl.generation,
+    object: "net-e2e-q",
+    profile: "e2e-q-prof",
+    additional: false,
+  };
+  const preview = await apiJson(page, "POST", `${adminUrl}/api/ui/v1/unifi/preview`, {
+    upsert: [binding],
+  });
+  const token = preview.edges?.[0]?.token;
+  assert.ok(token, "Expected UniFi binding preview token");
+  await apiJson(page, "POST", `${adminUrl}/api/ui/v1/unifi/bindings?token=${encodeURIComponent(token)}`, {
+    upsert: [binding],
+  });
+}
+
+async function setupQueriesE2eFixtures(page, adminUrl, edgePort, edgeIdentity, lookupResponder) {
+  const defaultGroupId = await ensureDefaultUpstreamGroup(page, adminUrl);
+
+  await apiJson(page, "POST", `${adminUrl}/api/ui/v1/feeds`, {
+    id: "e2e-q-allow",
+    name: "E2E Queries Allow",
+    format: "adblock",
+    category: "mixed",
+  });
+  await apiJson(page, "POST", `${adminUrl}/api/ui/v1/feeds`, {
+    id: "e2e-q-block",
+    name: "E2E Queries Block",
+    format: "adblock",
+    category: "privacy",
+  });
+  await apiJson(page, "POST", `${adminUrl}/api/ui/v1/feeds`, {
+    id: "e2e-q-trial",
+    name: "E2E Queries Trial",
+    format: "adblock",
+    category: "privacy",
+  });
+
+  const trialUpload = await page.request.put(`${adminUrl}/api/ui/v1/feeds/e2e-q-trial/file`, {
+    headers: { "X-Picket-UI": "1", "Content-Type": "text/plain; charset=utf-8" },
+    data: "||trial-hit.example^\n",
+  });
+  assert.equal(trialUpload.status(), 200, "Uploading trial feed file should succeed");
+  const trialUploadBody = await trialUpload.json();
+  await waitForAcceptedFeedVersion(page, adminUrl, "e2e-q-trial", trialUploadBody.version);
+
+  await apiJson(page, "POST", `${adminUrl}/api/ui/v1/bundles`, {
+    id: "e2e-q-allow-b",
+    name: "E2E Allow Bundle",
+    purpose: "allow",
+    feeds: [{ feed: "e2e-q-allow" }],
+  });
+  await apiJson(page, "POST", `${adminUrl}/api/ui/v1/bundles`, {
+    id: "e2e-q-block-b",
+    name: "E2E Block Bundle",
+    purpose: "block",
+    feeds: [{ feed: "e2e-q-block" }],
+  });
+  await apiJson(page, "POST", `${adminUrl}/api/ui/v1/bundles`, {
+    id: "e2e-q-trial-b",
+    name: "E2E Trial Bundle",
+    purpose: "block",
+    feeds: [{ feed: "e2e-q-trial" }],
+  });
+  const trialHead = await waitForSettledBundleHead(page, adminUrl, "e2e-q-trial-b", { expectedDnsKeys: 1 });
+
+  await apiJson(page, "POST", `${adminUrl}/api/ui/v1/trust-stores`, {
+    id: "e2e-q-lookup-ca",
+    name: "E2E Local Lookup CA",
+    pem: lookupResponder.caCertPem,
+    mozilla_roots: false,
+  });
+
+  await apiJson(page, "POST", `${adminUrl}/api/ui/v1/lookup-providers`, {
+    id: "e2e-q-lookup",
+    name: "E2E Local HTTP Lookup",
+    module: "http_json",
+    category: "security",
+    trust_store: "e2e-q-lookup-ca",
+    after_answer_timeout_ms: 30000,
+    retries: false,
+    recheck: { enabled: false },
+    scope: { include_bundles: [], exclude_bundles: [], qtypes: ["A", "AAAA"] },
+    config: {
+      url: `https://127.0.0.1:${lookupResponder.port}/lookup/{domain}`,
+      verdict: { path: "$.risk", block_if: ">= 7", clean_if: "< 7" },
+    },
+  });
+
+  await apiJson(page, "POST", `${adminUrl}/api/ui/v1/profiles`, {
+    id: "e2e-q-prof",
+    name: "E2E Queries Profile",
+    dns_name: "e2e-q-prof",
+    colour: "indigo",
+    upstream_group: defaultGroupId,
+    allow: ["e2e-q-allow-b"],
+    block: ["e2e-q-block-b"],
+    forward_zones: [],
+    trial_bundles: ["e2e-q-trial-b"],
+    query_log: "blocked_and_problems",
+    ttl: { min: 15, max: 120 },
+    temporary_allows: { ips: true, max_duration: "1h", self_service: true },
+    lookup_providers: [{ provider: "e2e-q-lookup", timing: "after_answer", include_bundles: [], exclude_bundles: [] }],
+  });
+
+  await apiJson(page, "POST", `${adminUrl}/api/ui/v1/edges`, {
+    id: "e-queries-e2e",
+    name: "E2E Queries Gateway",
+    key: edgeIdentity.fingerprint,
+  });
+  await setupQueriesUnifiAssignment(page, adminUrl, edgePort, edgeIdentity);
+
+  return { trialHead };
+}
+
+function buildQueriesE2eBatch(nowMs, boot, trialHead) {
+  const records = [];
+  for (let i = 1; i <= 105; i += 1) {
+    const num = String(i).padStart(3, "0");
+    const tsMs = i <= 55 ? nowMs - 20 * 60_000 + i * 1000 : nowMs - 6 * 60_000 + (i - 55) * 1000;
+    records.push(
+      makeSyntheticQueryRecord({
+        tsMs,
+        boot,
+        seq: i,
+        qname: `page-${num}.blocked.example`,
+        decision: "block",
+        profile: "e2e-q-prof",
+        reason: {
+          step: 3,
+          bundle: "e2e-q-block-b",
+          kind: "exact",
+          stage: "query",
+          key: `page-${num}.blocked.example`,
+          block_id: `blk-e2e-${num}`,
+        },
+      }),
+    );
+  }
+
+  const firstBlockTsMs = nowMs - 20 * 60_000 + 1000;
+
+  records.push(
+    makeSyntheticQueryRecord({
+      tsMs: nowMs - 4 * 60_000,
+      boot,
+      seq: 200,
+      qname: "allowed-out-of-scope.example",
+      decision: "allow",
+      profile: "e2e-q-prof",
+      reason: { step: 2, bundle: "e2e-q-allow-b", kind: "exact", stage: "query", key: "allowed-out-of-scope.example" },
+      answers: ["198.51.100.19"],
+    }),
+    makeSyntheticQueryRecord({
+      tsMs: nowMs,
+      boot,
+      seq: 203,
+      qname: "trial-hit.example",
+      decision: "allow",
+      profile: "e2e-q-prof",
+      answers: ["198.51.100.22"],
+      trials: [{ bundle: "e2e-q-trial-b", head: trialHead, stage: "query", key: "trial-hit.example" }],
+      trialOnly: true,
+    }),
+    makeSyntheticQueryRecord({
+      tsMs: nowMs - 2 * 3_600_000,
+      boot,
+      seq: 301,
+      qname: "outside-window.example",
+      decision: "block",
+      profile: "e2e-q-prof",
+      reason: { step: 3, bundle: "e2e-q-block-b", kind: "exact", stage: "query", key: "outside-window.example" },
+    }),
+    makeSyntheticQueryRecord({
+      tsMs: nowMs - 10 * 60_000,
+      boot,
+      seq: 302,
+      qname: "refused-out.example",
+      decision: "refused",
+      rcode: "REFUSED",
+      profile: null,
+      refusal: "network_unassigned",
+    }),
+  );
+
+  return {
+    records,
+    firstBlockRecId: makeCoreRecordId(formatMicrosIso(firstBlockTsMs), "e-queries-e2e", boot, 1),
+  };
+}
+
+function buildLateInspectorBatch(nowMs, boot) {
+  const lateTsMs = nowMs - 2 * 60_000;
+  const unrelatedTsMs = lateTsMs - 1000;
+  const baseTrace = {
+    spans: [
+      {
+        id: 0,
+        parent: null,
+        operation: "admission",
+        source: "listener",
+        outcome: "ok",
+        start_us: 0,
+        duration_us: 80,
+      },
+    ],
+    truncated: false,
+  };
+  return {
+    lateTsMs,
+    unrelatedTsMs,
+    lateRecId: makeCoreRecordId(formatMicrosIso(lateTsMs), "e-queries-e2e", boot, 201),
+    records: [
+      makeSyntheticQueryRecord({
+        tsMs: lateTsMs,
+        boot,
+        seq: 201,
+        qname: "late-trace.example",
+        decision: "allow",
+        profile: "e2e-q-prof",
+        answers: ["198.51.100.20"],
+        trace: baseTrace,
+      }),
+      makeSyntheticQueryRecord({
+        tsMs: unrelatedTsMs,
+        boot,
+        seq: 202,
+        qname: "unrelated-other.example",
+        decision: "allow",
+        profile: "e2e-q-prof",
+        answers: ["198.51.100.21"],
+        trace: baseTrace,
+      }),
+    ],
+  };
+}
+
+async function verifyQueriesFilterAndExport(page, filteredUrl) {
+  await page.goto(filteredUrl);
+  await page.getByRole("heading", { name: "Queries" }).waitFor();
+  await page.getByText("Showing 100 queries (more available)").waitFor();
+
+  assert.equal(await page.getByText("outside-window.example").count(), 0);
+  assert.equal(await page.getByText("refused-out.example").count(), 0);
+  assert.equal(await page.getByText("allowed-out-of-scope.example").count(), 0);
+  await page.getByText(/105\s+blocked/i).waitFor();
+
+  const renderedQnames = await page.locator("tbody tr a.row-link span").allInnerTexts();
+  assert.equal(renderedQnames.length, 100);
+
+  const [download] = await Promise.all([
+    page.waitForEvent("download"),
+    page.getByRole("button", { name: "Export matching queries" }).click(),
+  ]);
+  const downloadPath = await download.path();
+  assert.ok(downloadPath, "Export download should produce a local file");
+  const exported = JSON.parse(await readFile(downloadPath, "utf8"));
+  assert.equal(exported.truncated, false);
+  assert.equal(exported.filter.decision, "block");
+  assert.equal(exported.totals.by_decision.block, 105);
+  assert.equal(exported.items.length, 105);
+  assert.ok(exported.items.every((item) => item.decision === "block" && item.profile === "e2e-q-prof"));
+  assert.deepEqual(
+    renderedQnames.map((name) => name.trim()),
+    exported.items.slice(0, 100).map((item) => item.qname),
+    "First 100 rendered table rows should match the exported JSON items in order",
+  );
+  const outOfScope = new Set(["outside-window.example", "refused-out.example", "allowed-out-of-scope.example"]);
+  assert.equal(
+    exported.items.some((item) => outOfScope.has(item.qname)),
+    false,
+    "Exported JSON must exclude out-of-window and out-of-scope records",
+  );
+}
+
+async function verifyQueriesPagingFollowAndZoom(page, filteredUrl, fromIso, toIso) {
+  await page.getByRole("button", { name: "Load more" }).click();
+  await page.getByText("Showing 105 queries").waitFor();
+  assert.equal(await page.locator("tbody tr").count(), 105);
+
+  const followSwitch = page.getByRole("switch", { name: "Follow" });
+  await followSwitch.click();
+  await page.locator('[aria-label="Follow"][aria-checked="true"]').waitFor();
+  await page.locator(".grid-scroll").evaluate((el) => {
+    el.scrollTop = 120;
+    el.dispatchEvent(new Event("scroll", { bubbles: true }));
+  });
+  await page.locator('[aria-label="Follow"][aria-checked="false"]').waitFor();
+
+  await page.goto(filteredUrl);
+  await page.getByText("Showing 100 queries (more available)").waitFor();
+  const chart = page.locator(".bars[data-zoom]").first();
+  const box = await chart.boundingBox();
+  assert.ok(box && box.width > 40, "Volume chart should have non-zero bounding box");
+  await page.mouse.move(box.x + box.width * 0.25, box.y + box.height * 0.5);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width * 0.65, box.y + box.height * 0.5, { steps: 6 });
+  await page.mouse.up();
+  await page.getByRole("button", { name: "Reset zoom" }).waitFor();
+  const zoomedSearch = new URL(page.url()).searchParams;
+  assert.equal(zoomedSearch.get("parentFrom"), fromIso);
+  assert.equal(zoomedSearch.get("parentTo"), toIso);
+  assert.notEqual(zoomedSearch.get("from"), fromIso);
+
+  await page.getByRole("button", { name: "Reset zoom" }).click();
+  await page.waitForFunction(
+    ([wantFrom, wantTo]) => {
+      const sp = new URLSearchParams(window.location.search);
+      return sp.get("from") === wantFrom && sp.get("to") === wantTo && sp.get("parentFrom") === null;
+    },
+    [fromIso, toIso],
+  );
+}
+
+async function waitForTrialLogMatch(page, adminUrl, { fromIso, toIso, profile, bundle, qname, timeoutMs = 15_000 }) {
+  const deadline = Date.now() + timeoutMs;
+  const url =
+    `${adminUrl}/api/ui/v1/logs?from=${encodeURIComponent(fromIso)}&to=${encodeURIComponent(toIso)}` +
+    `&profile=${encodeURIComponent(profile)}&would_block=${encodeURIComponent(bundle)}&limit=10`;
+  while (Date.now() < deadline) {
+    const body = await apiJson(page, "GET", url);
+    if (body.items.some((item) => item.qname === qname)) return;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  assert.fail(`Timed out waiting for trial analysis to index ${qname} under would_block=${bundle}`);
+}
+
+async function verifyQueriesTrialAndLateEvents(page, { core, edgeUrl, events, cert, key, lookupResponder, boot, nowMs, fromIso, toIso }) {
+  await waitForTrialLogMatch(page, core.adminUrl, {
+    fromIso,
+    toIso,
+    profile: "e2e-q-prof",
+    bundle: "e2e-q-trial-b",
+    qname: "trial-hit.example",
+  });
+  await page.goto(
+    `${core.adminUrl}/queries?from=${encodeURIComponent(fromIso)}&to=${encodeURIComponent(toIso)}` +
+      "&profile=e2e-q-prof&would_block=e2e-q-trial-b",
+  );
+  await page.getByText("trial-hit.example").waitFor();
+  assert.equal(await page.getByText("page-001.blocked.example").count(), 0);
+  await page.getByRole("link", { name: /trial-hit\.example/i }).click();
+  await page.locator(".inspector").getByText("Trial bundle matches").waitFor();
+
+  const lateBatch = buildLateInspectorBatch(nowMs, boot);
+  const { lateRecId, lateTsMs, unrelatedTsMs } = lateBatch;
+  await postEdgeLogsBatch(edgeUrl, cert, key, lateBatch.records);
+  await lookupResponder.waitForDomain("late-trace.example");
+
+  const lateRecordPath = `/api/ui/v1/logs/${encodeURIComponent(lateRecId)}`;
+  let lateRecordResponses = 0;
+  const onLateResponse = (res) => {
+    if (res.request().method() === "GET" && new URL(res.url()).pathname === lateRecordPath) {
+      lateRecordResponses += 1;
+    }
+  };
+  page.on("response", onLateResponse);
+  try {
+    await page.goto(`${core.adminUrl}/queries/${encodeURIComponent(lateRecId)}`);
+    await page.locator(".inspector").getByRole("heading", { name: "late-trace.example", exact: true }).waitFor();
+    await page.getByRole("tab", { name: "Timeline" }).click();
+    const lookupGroup = page.locator(".inspector .timing-group").filter({ hasText: "E2E Local HTTP Lookup" });
+    await lookupGroup.waitFor();
+    assert.equal(await page.locator(".inspector").getByText("Answer sent").count(), 0);
+
+    // 1. Release held HTTP lookup -> real Core emits lookup_trace and settles the pending span.
+    const lookupCursor = events.cursor();
+    lookupResponder.release();
+    await events.waitForEvent(
+      (f) => f.type === "lookup_trace" && (f.data?.truncated || f.data?.records?.includes(lateRecId)),
+      { after: lookupCursor, description: "late lookup_trace event for open record" },
+    );
+    await lookupGroup.getByText(/\bclean\b/i).waitFor();
+
+    // 2. With no pending lookup spans left (polling off), an unrelated record's log_delivery must NOT refetch lateRecId.
+    const readsBeforeUnrelated = lateRecordResponses;
+    const unrelatedCursor = events.cursor();
+    await postEdgeLogsBatch(edgeUrl, cert, key, [
+      {
+        t: "delivery",
+        ts: formatMicrosIso(unrelatedTsMs),
+        boot,
+        seq: 901,
+        query_seq: 202,
+        delivery: { start_us: 900, end_us: 1050, outcome: "sent" },
+      },
+    ]);
+    await events.waitForEvent((f) => f.type === "log_delivery", {
+      after: unrelatedCursor,
+      description: "unrelated log_delivery event",
+    });
+    await new Promise((r) => setTimeout(r, 250));
+    assert.equal(
+      lateRecordResponses,
+      readsBeforeUnrelated,
+      "Unrelated log_delivery event must not refetch the open query record",
+    );
+    assert.equal(await page.locator(".inspector").getByText("Answer sent").count(), 0);
+
+    // 3. Delayed delivery for late-trace.example -> real Core emits log_delivery and refreshes the open inspector live.
+    const readsBeforeOwnDelivery = lateRecordResponses;
+    const deliveryCursor = events.cursor();
+    await postEdgeLogsBatch(edgeUrl, cert, key, [
+      {
+        t: "delivery",
+        ts: formatMicrosIso(lateTsMs),
+        boot,
+        seq: 902,
+        query_seq: 201,
+        delivery: { start_us: 920, end_us: 1080, outcome: "sent" },
+      },
+    ]);
+    await events.waitForEvent(
+      (f) => f.type === "log_delivery" && (f.data?.truncated || f.data?.records?.includes(lateRecId)),
+      { after: deliveryCursor, description: "late log_delivery event for open record" },
+    );
+    await page.locator(".inspector").getByText("Answer sent").waitFor();
+    assert.ok(
+      lateRecordResponses > readsBeforeOwnDelivery,
+      "Open query record should refresh via log_delivery for its own record ID",
+    );
+  } finally {
+    page.off("response", onLateResponse);
+  }
+}
+
+async function verifyQueriesRuleActions(page, adminUrl, firstBlockRecId) {
+  await page.getByRole("tab", { name: "Overview" }).click();
+  await page.locator(".inspector").getByRole("button", { name: "Block", exact: true }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Add block rule" }).click();
+  await page.getByText(/Rule added to E2E Queries Block|Rule already present in E2E Queries Block/i).waitFor();
+  const blockFeedText = await (
+    await page.request.get(`${adminUrl}/api/ui/v1/feeds/e2e-q-block/file`, {
+      headers: { "X-Picket-UI": "1" },
+    })
+  ).text();
+  assert.match(blockFeedText, /\|\|late-trace\.example\^/);
+
+  await page.goto(`${adminUrl}/queries/${encodeURIComponent(firstBlockRecId)}`);
+  await page.locator(".inspector").getByRole("heading", { name: "page-001.blocked.example", exact: true }).waitFor();
+
+  await page.locator(".inspector").getByRole("button", { name: "Allow temporarily" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Allow temporarily" }).click();
+  await page.getByText(/Temporary allow queued|Temporary allow requested/i).waitFor();
+  const grants = await apiJson(
+    page,
+    "GET",
+    `${adminUrl}/api/ui/v1/allow-grants?edge=e-queries-e2e&record=${encodeURIComponent(firstBlockRecId)}`,
+  );
+  assert.ok(grants.items.some((g) => g.record === firstBlockRecId && g.state === "requested"));
+
+  await page.locator(".inspector").getByRole("button", { name: "Allow permanently", exact: true }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Add allow rule" }).click();
+  await page.getByText(/Rule added to E2E Queries Allow|Rule already present in E2E Queries Allow/i).waitFor();
+  const allowFeedText = await (
+    await page.request.get(`${adminUrl}/api/ui/v1/feeds/e2e-q-allow/file`, {
+      headers: { "X-Picket-UI": "1" },
+    })
+  ).text();
+  assert.match(allowFeedText, /@@\|\|page-001\.blocked\.example\^/);
+}
+
+// Populated Queries E2E against a real picket-core binary using synthetic mTLS edge log ingestion.
+// Edge/hardware-only checks that remain outside Core-only CI: live picket-edge DNS forwarding,
+// edge-emitted DeliveryRecord capture, edge grant confirmation/revocation ("made"/"active"),
+// picket-fw-helper nftables/fw.servfail enforcement, and live UniFi controller polling/MAC resolution.
+test("populated live Queries verifies filters, totals, export, paging, zoom, deep link, late lookup and delivery updates, trial-only match, and rule actions (#1252)", async (t) => {
+  const { core, browser } = await startTestEnvironment(t, "live-core-queries-e2e-");
+  const lookupResponder = await startHoldableHttpsLookupResponder(core.dataDir);
+  t.after(() => lookupResponder.close());
+
+  const context = await browser.newContext({ ignoreHTTPSErrors: true, acceptDownloads: true, colorScheme: "light" });
+  t.after(() => context.close());
+
+  const page = await context.newPage();
+  page.setDefaultTimeout(15_000);
+  const events = trackUiEvents(page);
+  const errors = [];
+  const status401 = [];
+  const badStatuses = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  page.on("console", (message) => {
+    if (message.type() === "error") errors.push(message.text());
+  });
+  page.on("response", (res) => {
+    const u = new URL(res.url());
+    if (res.status() === 401) {
+      status401.push(`${res.request().method()} ${u.pathname}`);
+    } else if (res.status() >= 400) {
+      badStatuses.push(`${res.status()} ${res.request().method()} ${u.pathname}`);
+    }
+  });
+
+  await page.goto(`${core.adminUrl}/`);
+  await completeFirstRunLogin(page, core, "queries-e2e-pass-1!");
+  await page.waitForFunction(() => !document.querySelector(".live-status"));
+
+  const edgeIdentity = await generateEdgeIdentity(core.dataDir, "e-queries-e2e");
+  const { certPem: cert, keyPem: key } = edgeIdentity;
+  assert.ok(core.edgePort, "Expected Core edge listener port");
+  const edgeUrl = `https://127.0.0.1:${core.edgePort}`;
+  const { trialHead } = await setupQueriesE2eFixtures(page, core.adminUrl, core.edgePort, edgeIdentity, lookupResponder);
+
+  const nowMs = Date.now();
+  const fromIso = new Date(nowMs - 30 * 60_000).toISOString().replace(/\.\d{3}Z$/, "Z");
+  const toIso = new Date(nowMs + 60_000).toISOString().replace(/\.\d{3}Z$/, "Z");
+  const boot = "boot-e2e";
+
+  const batch = buildQueriesE2eBatch(nowMs, boot, trialHead);
+  await postEdgeLogsBatch(edgeUrl, cert, key, batch.records);
+
+  const filteredUrl =
+    `${core.adminUrl}/queries?from=${encodeURIComponent(fromIso)}&to=${encodeURIComponent(toIso)}` +
+    "&profile=e2e-q-prof&decision=block";
+
+  await verifyQueriesFilterAndExport(page, filteredUrl);
+  await verifyQueriesPagingFollowAndZoom(page, filteredUrl, fromIso, toIso);
+  await verifyQueriesTrialAndLateEvents(page, {
+    core,
+    edgeUrl,
+    events,
+    cert,
+    key,
+    lookupResponder,
+    boot,
+    nowMs,
+    fromIso,
+    toIso,
+  });
+  await verifyQueriesRuleActions(page, core.adminUrl, batch.firstBlockRecId);
+
+  assert.deepEqual(status401, ["GET /api/ui/v1/session"]);
+  assert.deepEqual(badStatuses, []);
+  const unexpectedErrors = errors.filter((e) => !/status of 401 \(/.test(e));
+  assert.deepEqual(unexpectedErrors, []);
 });

@@ -289,6 +289,16 @@ export function keptByEvents(key: readonly unknown[]): boolean {
   return EVENT_KEPT.some((prefix) => prefix.every((part, i) => key[i] === part));
 }
 
+function invalidateLogRecordBatch(
+  stale: QueryFilters[],
+  data: { records?: unknown; truncated?: unknown } | null | undefined,
+) {
+  if (!Array.isArray(data?.records)) return;
+  const ids = new Set(data.records.map(String));
+  const truncated = data.truncated === true;
+  stale.push({ queryKey: ["logs", "item"], predicate: (q) => truncated || ids.has(String(q.queryKey[2])) });
+}
+
 /** What each event invalidates, all in one `invalidateFresh` (a query two of its keys match reads once). */
 export function applyEvent(qc: QueryClient, ev: UiEvent) {
   const stale: QueryFilters[] = [];
@@ -304,9 +314,12 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
   switch (ev.type) {
     case "lookup_trace": {
       const data = ev.data as Extract<UiEventFrame, { type: "lookup_trace" }>["data"] | null;
-      if (!Array.isArray(data?.records)) break;
-      const ids = new Set(data.records);
-      stale.push({ queryKey: ["logs", "item"], predicate: (q) => data.truncated || ids.has(String(q.queryKey[2])) });
+      invalidateLogRecordBatch(stale, data);
+      break;
+    }
+    case "log_delivery": {
+      const data = ev.data as Extract<UiEventFrame, { type: "log_delivery" }>["data"] | null;
+      invalidateLogRecordBatch(stale, data);
       break;
     }
     case "alert":

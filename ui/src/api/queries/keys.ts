@@ -40,7 +40,6 @@ export const qk = {
    */
   alertEvidence: (id: number | string) => ["alert-evidence", String(id)] as const,
   alertEvidenceCopy: (id: number | string, record: string) => ["alert-evidence", String(id), "copy", record] as const,
-  dnssecResult: (id: number) => ["dnssec-results", "item", id] as const,
   /** `GET temp-allows` per state, edge and device: `[…, state, edge, device]` (features/temporary-allows). */
   tempAllows: ["temp-allows"] as const,
   /** `GET query-summary`, a device's or a profile's view: `[…, subject, window, edge]` (features/devices/activity.tsx). */

@@ -237,6 +237,7 @@ describe("first-open refresh and kept-fresh event map", () => {
     const frames: UiEvent[] = [
       truncatedAlertFrame(),
       { type: "lookup_trace", data: { records: ["record"], truncated: false } },
+      { type: "log_delivery", data: { records: ["record"], truncated: false } },
       alertFrame([{ id: 7 }]),
       { type: "edge_status", data: { edge: "e1", event: "hello" } },
       { type: "temp_allow", data: { edges: [], edges_truncated: true } },

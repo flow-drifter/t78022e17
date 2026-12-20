@@ -1,0 +1,929 @@
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
+import { openSocket, socket } from "@/test/sockets";
+import { baseQueryRoutes, makeLog, makeTotals, renderLive } from "./queries-test-helpers";
+
+function makeDnssecBogusAlert(params: {
+  id: number;
+  name: string;
+  title: string;
+  at: string;
+  group: string;
+}) {
+  return {
+    id: params.id,
+    kind: "dnssec_bogus",
+    dedupe_key: `dnssec_bogus:${params.name}`,
+    title: params.title,
+    type: "security",
+    area: "traffic",
+    severity: "critical",
+    edge: "e-home",
+    state: "open",
+    count: 1,
+    first_seen: params.at,
+    last_seen: params.at,
+    resolved_by_hand: false,
+    details: {
+      zone: params.name,
+      names: [
+        {
+          name: params.name,
+          qtype: "A",
+          edges: ["e-home"],
+          clients: ["192.0.2.15"],
+          resolved_by: [{ edge: "e-home", client: "192.0.2.15", group: params.group }],
+        },
+      ],
+    },
+  };
+}
+
+function makeDetail(
+  overrides: Partial<Record<string, unknown>> & { id: string; qname: string; decision: string },
+) {
+  const base = makeLog(overrides);
+  return {
+    ...base,
+    ctag: "family",
+    device_id: null,
+    device_context: null,
+    upstream: null,
+    fw: null,
+    us: { total: 950, filter: 45 },
+    context: {
+      profile_selection: { listener: "lan", reason: "network_profile" },
+      policy: {
+        edge_config: "cfg-1122334455667788",
+        edge_config_recorded: "cfg-1122334455667788",
+        bundles: {},
+      },
+      since: { profile_changed: false, bundle_changed: [], complete: true },
+    },
+    response: {
+      incomplete: false,
+      approximate: false,
+      records: [],
+      decoded: null,
+    },
+    answer: null,
+    attribution: null,
+    would_blocks: [],
+    lookups: [],
+    trace: {
+      spans: [
+        {
+          id: 0,
+          parent: null,
+          operation: "admission",
+          source: "listener",
+          outcome: "ok",
+          start_us: 0,
+          duration_us: 80,
+        },
+      ],
+      delivery: null,
+      truncated: false,
+    },
+    async_waterfall: null,
+    ...overrides,
+  };
+}
+
+function inspectorRoutes(detail: Record<string, unknown>, extra: Route[] = []): Route[] {
+  const id = String(detail.id);
+  return baseQueryRoutes(
+    [
+      ...extra,
+      { method: "GET", path: `/logs/${id}`, body: () => detail },
+      { method: "GET", path: "/logs", body: { items: [detail], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/logs/totals",
+        body: (c: Call) => makeTotals(c.query.get("from") ?? "", c.query.get("to") ?? ""),
+      },
+      { method: "GET", path: "/forward-zones", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/upstream-groups", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/feeds",
+        body: {
+          items: [
+            { id: "allow-manual", name: "Manual allow", provider: null, format: "adblock" },
+            { id: "block-manual", name: "Manual block", provider: null, format: "adblock" },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/dnssec/results", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/unifi/clients", body: [] },
+    ],
+    {
+      prependExtra: true,
+      edges: [
+        {
+          id: "e-home",
+          name: "Home gateway",
+          status: { edge: "e-home", online: true, last_seen: "2026-11-24T02:00:00Z", conditions: [] },
+        },
+        {
+          id: "e-office",
+          name: "Office gateway",
+          status: { edge: "e-office", online: true, last_seen: "2026-11-24T02:00:00Z", conditions: [] },
+        },
+      ],
+      profiles: [
+        {
+          id: "family",
+          name: "Family",
+          dns_name: "family",
+          allow: ["allow-vip"],
+          block: ["block-common"],
+          trial_bundles: [],
+          forward_zones: [],
+          lookup_providers: [],
+          response_checks: "all",
+        },
+      ],
+      bundles: [
+        { id: "allow-vip", name: "VIP allow", purpose: "allow", feeds: [{ feed: "allow-manual" }] },
+        { id: "block-common", name: "Block common", purpose: "block", feeds: [{ feed: "block-manual" }] },
+      ],
+    },
+  );
+}
+
+function sendWsFrame(frame: { type: string; data: unknown }) {
+  act(() => {
+    socket().emit(frame);
+  });
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+describe("Query inspector profile-wide current-feed check (#1249)", () => {
+  it("checks allowed queries without a deciding bundle across allow-overriding-block, marks stale on feed_run, and warns on incomplete context", async () => {
+    const recId = "2026112401_e-home_boot1_101";
+    const detail = makeDetail({
+      id: recId,
+      qname: "allowed.example",
+      decision: "allow",
+      reason: null,
+      cname: ["tracker.cname.example"],
+      incomplete: true,
+      answer_missing: true,
+    });
+
+    const api = mockApi(
+      inspectorRoutes(detail, [
+        {
+          method: "GET",
+          path: "/bundles/allow-vip/explain",
+          body: (c: Call) => ({
+            bundle: "allow-vip",
+            name: c.query.get("name"),
+            outcome: c.query.get("name") === "allowed.example" ? "allow" : "no_match",
+            step: "query",
+            built: { status: "same" },
+            feed_runs: { "allow-manual": 1 },
+            represents: { kind: "current_feeds", head: null, built_at: null },
+            matches:
+              c.query.get("name") === "allowed.example"
+                ? [{ feed: "allow-manual", line: 2, role: "decisive", rule: "@@||allowed.example^" }]
+                : [],
+          }),
+        },
+        {
+          method: "GET",
+          path: "/bundles/block-common/explain",
+          body: (c: Call) => ({
+            bundle: "block-common",
+            name: c.query.get("name"),
+            outcome: "block",
+            step: "query",
+            built: { status: "same" },
+            feed_runs: { "block-manual": 4 },
+            represents: { kind: "current_feeds", head: null, built_at: null },
+            matches: [{ feed: "block-manual", line: 9, role: "decisive", rule: "||allowed.example^" }],
+          }),
+        },
+      ]),
+    );
+
+    renderLive(`/queries/${recId}`);
+
+    // No deciding bundle exists, so BundleHeadExplain is absent while profile-wide check is available.
+    expect(await screen.findByText("Current profile lists")).toBeInTheDocument();
+    openSocket();
+    expect(screen.queryByRole("button", { name: /Explain at recorded head/i })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Check current profile lists/i }));
+
+    // Allow bundle overrides block bundle on the query name, while response_checks="all" also checks the retained CNAME target.
+    expect(await screen.findByText(/Matched Manual allow in VIP allow/i)).toBeInTheDocument();
+    expect(screen.getByText("@@||allowed.example^")).toBeInTheDocument();
+    expect(screen.getByText(/Response check · CNAME target tracker\.cname\.example/i)).toBeInTheDocument();
+    expect(screen.getByText("Recorded context incomplete")).toBeInTheDocument();
+
+    // Verify retained request context was forwarded to explain.
+    const explainCall = api.calls.find((c) => c.path === "/bundles/allow-vip/explain");
+    expect(explainCall?.query.get("client")).toBe("aa:bb:cc:dd:ee:01");
+    expect(explainCall?.query.get("source_addr")).toBe("192.0.2.15");
+    expect(explainCall?.query.get("tags")).toBe("family");
+
+    // An unrelated feed_run event must NOT spuriously mark this check stale.
+    sendWsFrame({
+      type: "feed_run",
+      data: {
+        runs: [{ feed: "unrelated-feed", run: 9, kind: "manual", status: "accepted", gate: null, version: "v9", saved_at: null, source_run: null }],
+        runs_truncated: false,
+        stored: 1,
+      },
+    });
+    expect(screen.queryByText("Profile or list contents changed since this check")).not.toBeInTheDocument();
+
+    // A scoped feed_run event for a feed inside this profile's bundles marks the open check stale.
+    sendWsFrame({
+      type: "feed_run",
+      data: {
+        runs: [{ feed: "allow-manual", run: 2, kind: "manual", status: "accepted", gate: null, version: "v2", saved_at: null, source_run: null }],
+        runs_truncated: false,
+        stored: 1,
+      },
+    });
+    expect(await screen.findByText("Profile or list contents changed since this check")).toBeInTheDocument();
+  });
+
+  it("reports removed profiles, unavailable inputs with retry, and failed bundle checks without claiming a clean result", async () => {
+    const removedId = "2026112401_e-home_boot1_102";
+    mockApi(
+      inspectorRoutes(
+        makeDetail({ id: removedId, qname: "gone.example", decision: "allow", profile: "deleted-profile" }),
+      ),
+    );
+    const view1 = renderLive(`/queries/${removedId}`);
+    expect(
+      await screen.findByText(/Profile deleted-profile no longer exists on Core/i),
+    ).toBeInTheDocument();
+    view1.unmount();
+
+    // Failed bundle explain check must show Unknown and incomplete warning — never Allowed.
+    const failedId = "2026112401_e-home_boot1_103";
+    mockApi(
+      inspectorRoutes(
+        makeDetail({ id: failedId, qname: "err.example", decision: "allow", profile: "family" }),
+        [
+          {
+            method: "GET",
+            path: "/bundles/allow-vip/explain",
+            body: {
+              bundle: "allow-vip",
+              name: "err.example",
+              outcome: "no_match",
+              step: "query",
+              built: { status: "same" },
+              feed_runs: {},
+              represents: { kind: "current_feeds", head: null, built_at: null },
+              matches: [],
+            },
+          },
+          {
+            method: "GET",
+            path: "/bundles/block-common/explain",
+            refuses: true,
+            body: () => reply(503, { error: { code: "unavailable", message: "bundle compiler busy" } }),
+          },
+        ],
+      ),
+    );
+    const view2 = renderLive(`/queries/${failedId}`);
+    fireEvent.click(await screen.findByRole("button", { name: /Check current profile lists/i }));
+    expect(await screen.findByText("Incomplete current-profile check")).toBeInTheDocument();
+    expect(screen.getByText(/Result cannot be treated as clean/i)).toBeInTheDocument();
+    expect(screen.getByText("Unknown")).toBeInTheDocument();
+    view2.unmount();
+
+    // Unavailable profile list shows Retry and recovers when retried.
+    let failProfiles = true;
+    const retryId = "2026112401_e-home_boot1_104";
+    mockApi(
+      inspectorRoutes(makeDetail({ id: retryId, qname: "retry.example", decision: "allow" }), [
+        {
+          method: "GET",
+          path: "/profiles",
+          refuses: true,
+          body: () =>
+            failProfiles
+              ? reply(503, { error: { code: "busy", message: "profiles unavailable" } })
+              : {
+                  items: [{ id: "family", name: "Family", dns_name: "family", allow: [], block: [] }],
+                  next_cursor: null,
+                },
+        },
+      ]),
+    );
+    renderLive(`/queries/${retryId}`);
+    const checkSection = (await screen.findByRole("heading", { name: "Current profile lists" })).closest("section")!;
+    expect(await within(checkSection).findByText(/Could not load current profiles/i)).toBeInTheDocument();
+    failProfiles = false;
+    fireEvent.click(within(checkSection).getByRole("button", { name: "Retry" }));
+    expect(
+      await screen.findByRole("button", { name: /Check current profile lists/i }),
+    ).toBeInTheDocument();
+  });
+});
+
+describe("Firewall & upstream outcomes, verified related links, and DNSSEC separation (#1250, #1331)", () => {
+  it("shows firewall SERVFAIL and stale upstream status, verifies links with duplicate gateway client IDs, excludes unrelated alerts, and supports Back", async () => {
+    const recId = "2026112401_e-home_boot1_201";
+    const detail = makeDetail({
+      id: recId,
+      qname: "service.example",
+      decision: "servfail",
+      rcode: "SERVFAIL",
+      device_id: "shared-client-id",
+      mac: "aa:bb:cc:dd:ee:02",
+      device: "aa:bb:cc:dd:ee:02",
+      answer_id: "ans-exact-1",
+      received_at: "2026-11-24T01:30:00Z",
+      reason: { kind: "bundle", bundle: "block-common", stage: "query" },
+      fw: { added: 1, servfail: "helper_error", helper: "nftables table locked" },
+      upstream: {
+        group: "quad9",
+        upstream: "198.51.100.9:853",
+        ms: 27,
+        cached: true,
+        stale: true,
+        cause: "timeout",
+        operator: "quad9",
+      },
+      attribution: {
+        state: "complete",
+        self_check: "ok",
+        self_check_reason: null,
+        unavailable: [],
+        decisive: [1, "block-common"],
+        matches: [
+          { feed: "block-manual", text: "||service.example^", line: 4, format: "adblock", role: "decisive" },
+          { feed: "allow-manual", text: "@@||service.example^", line: 2, format: "adblock", role: "overridden" },
+        ],
+      },
+    });
+
+    mockApi(
+      inspectorRoutes(detail, [
+        {
+          method: "GET",
+          path: "/unifi/clients",
+          body: (c: Call) => {
+            const all = [
+              { id: "shared-client-id", edge: "e-home", name: "Home Apple TV", mac: "aa:bb:cc:dd:ee:02", ips: ["192.0.2.20"], effective: [] },
+              { id: "shared-client-id", edge: "e-office", name: "Office Screen", mac: "aa:bb:cc:dd:ee:99", ips: ["198.51.100.9"], effective: [] },
+            ];
+            const edge = c.query.get("edge");
+            return edge ? all.filter((x) => x.edge === edge) : all;
+          },
+        },
+        {
+          method: "GET",
+          path: "/alerts",
+          body: {
+            items: [
+              {
+                id: 701,
+                kind: "category_blocked",
+                dedupe_key: "cb:verified",
+                title: "Verified query alert",
+                type: "security",
+                area: "traffic",
+                severity: "warning",
+                edge: "e-home",
+                state: "open",
+                count: 1,
+                first_seen: "2026-11-24T01:30:00Z",
+                last_seen: "2026-11-24T01:30:00Z",
+                resolved_by_hand: false,
+                details: { record: recId, name: "service.example" },
+              },
+              {
+                id: 702,
+                kind: "category_blocked",
+                dedupe_key: "cb:unrelated",
+                title: "Unrelated same-name alert",
+                type: "security",
+                area: "traffic",
+                severity: "warning",
+                edge: "e-home",
+                state: "open",
+                count: 1,
+                first_seen: "2026-11-24T01:20:00Z",
+                last_seen: "2026-11-24T01:20:00Z",
+                resolved_by_hand: false,
+                details: { record: "2026112401_e-home_boot1_999", name: "service.example" },
+              },
+              makeDnssecBogusAlert({
+                id: 703,
+                name: "service.example",
+                title: "DNSSEC validation failed for service.example",
+                at: "2026-11-24T01:30:05Z",
+                group: "quad9",
+              }),
+            ],
+            next_cursor: null,
+          },
+        },
+        {
+          method: "GET",
+          path: "/dnssec/results",
+          body: (c: Call) => {
+            if (c.query.get("answer_id") === "ans-exact-1") {
+              return {
+                items: [
+                  {
+                    id: 13,
+                    answer_id: "ans-exact-1",
+                    at: "2026-11-24T01:58:00Z",
+                    received_at: "2026-11-24T01:57:00Z",
+                    name: "service.example",
+                    qtype: "A",
+                    outcome: "secure",
+                    kind: "answer",
+                    zone: "service.example",
+                    group: "quad9",
+                    edges: ["e-home"],
+                    clients: ["192.0.2.15"],
+                    groups: ["quad9"],
+                  },
+                  {
+                    id: 11,
+                    answer_id: "ans-exact-1",
+                    at: "2026-11-24T01:30:05Z",
+                    received_at: "2026-11-24T01:30:00Z",
+                    name: "service.example",
+                    qtype: "A",
+                    outcome: "bogus",
+                    kind: "answer",
+                    ede: 7,
+                    ede_text: "Signature Expired",
+                    zone: "service.example",
+                    proof: "RRSIG expired at 2026-11-24",
+                    group: "quad9",
+                    edges: ["e-home"],
+                    clients: ["192.0.2.15"],
+                    groups: ["quad9"],
+                  },
+                ],
+                next_cursor: null,
+              };
+            }
+            return {
+              items: [
+                {
+                  id: 12,
+                  answer_id: "ans-newer-2",
+                  at: "2026-11-24T01:55:00Z",
+                  name: "service.example",
+                  qtype: "A",
+                  outcome: "secure",
+                  kind: "fallback",
+                  zone: "service.example",
+                  group: "quad9",
+                  edges: ["e-home"],
+                  clients: [],
+                  groups: ["quad9"],
+                },
+                {
+                  id: 11,
+                  answer_id: "ans-exact-1",
+                  received_at: "2026-11-24T01:30:00Z",
+                  at: "2026-11-24T01:30:05Z",
+                  name: "service.example",
+                  qtype: "A",
+                  outcome: "bogus",
+                  kind: "answer",
+                  zone: "service.example",
+                  group: "quad9",
+                  edges: ["e-home"],
+                  clients: ["192.0.2.15"],
+                  groups: ["quad9"],
+                },
+              ],
+              next_cursor: null,
+            };
+          },
+        },
+      ]),
+    );
+
+    renderLive(`/queries/${recId}`);
+
+    // Firewall & upstream outcomes.
+    expect(await screen.findByText("Firewall replaced this answer with SERVFAIL")).toBeInTheDocument();
+    expect(screen.getAllByText(/nftables table locked/i).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText("Cached (stale · timeout)")).toBeInTheDocument();
+
+    // Related resources links: gateway, profile, disambiguated gateway client, bundle, deciding feed, verified alerts only.
+    const related = screen.getByRole("heading", { name: "Related resources" }).closest("section")!;
+    expect(within(related).getByRole("link", { name: /^Home gateway/i })).toHaveAttribute("href", "/unifi/e-home");
+    expect(within(related).getByRole("link", { name: /Family/i })).toHaveAttribute("href", "/profiles/family");
+    const clientLink = within(related).getByRole("link", { name: /Home Apple TV/i });
+    expect(clientLink).toHaveAttribute("href", "/clients/e-home%7Cshared-client-id");
+    expect(within(related).queryByText(/Office Screen/i)).not.toBeInTheDocument();
+    expect(within(related).getByRole("link", { name: /Manual block/i })).toHaveAttribute("href", "/feeds/block-manual");
+    expect(within(related).queryByRole("link", { name: /Manual allow/i })).not.toBeInTheDocument();
+    expect(within(related).getByRole("link", { name: /Verified query alert/i })).toHaveAttribute("href", "/alerts/701");
+    expect(within(related).queryByText(/DNSSEC validation failed for/i)).not.toBeInTheDocument();
+    expect(within(related).queryByText("Unrelated same-name alert")).not.toBeInTheDocument();
+
+    // Exact DNSSEC validation (#11 bogus) is shown separately from newer check (#12 secure), without redundant button.
+    const dnssec = screen.getByRole("heading", { name: "DNSSEC validation" }).closest("section")!;
+    expect(within(dnssec).getByText("Exact validation for this answer")).toBeInTheDocument();
+    expect(within(dnssec).getByText("RRSIG expired at 2026-11-24")).toBeInTheDocument();
+    expect(within(dnssec).getByText(/Separate validation context/i)).toBeInTheDocument();
+    expect(within(dnssec).getByText("secure")).toBeInTheDocument();
+    expect(within(dnssec).getByRole("link", { name: /DNSSEC validation failed for/i })).toHaveAttribute(
+      "href",
+      "/alerts/703",
+    );
+    expect(within(dnssec).queryByRole("button", { name: /Load full validation record/i })).not.toBeInTheDocument();
+
+    // Navigate to related Profile and press browser Back -> returns to the selected query record.
+    const profileLink = within(related).getByRole("link", { name: /Family/i });
+    fireEvent.click(profileLink);
+    await waitFor(() => expect(window.location.pathname).toBe("/profiles/family"));
+    window.history.replaceState({ picketIndex: 0 }, "", `/queries/${recId}`);
+    act(() => {
+      window.dispatchEvent(new PopStateEvent("popstate", { state: { picketIndex: 0 } }));
+    });
+    expect(await screen.findByText("Firewall replaced this answer with SERVFAIL")).toBeInTheDocument();
+  });
+
+  it("distinguishes absent upstream/firewall evidence, handles SERVFAIL without answer_id and expired DNSSEC evidence, and never links wrong-gateway duplicate client IDs", async () => {
+    const servfailId = "2026112401_e-home_boot1_202";
+    mockApi(
+      inspectorRoutes(
+        makeDetail({
+          id: servfailId,
+          qname: "broken-zone.example",
+          decision: "servfail",
+          rcode: "SERVFAIL",
+          answer_id: null,
+          device_id: "only-on-office",
+          fw: null,
+          upstream: null,
+        }),
+        [
+          {
+            method: "GET",
+            path: "/unifi/clients",
+            body: [
+              { id: "only-on-office", edge: "e-office", name: "Wrong Gateway TV", mac: "aa:bb:cc:dd:ee:88", ips: [], effective: [] },
+            ],
+          },
+          {
+            method: "GET",
+            path: "/dnssec/results",
+            body: {
+              items: [
+                {
+                  id: 32,
+                  answer_id: "ans-newer-secure",
+                  at: "2026-11-24T01:40:00Z",
+                  name: "broken-zone.example",
+                  qtype: "A",
+                  outcome: "secure",
+                  kind: "answer",
+                  zone: "broken-zone.example",
+                  group: "cloudflare",
+                  edges: ["e-home"],
+                  clients: [],
+                  groups: ["cloudflare"],
+                },
+                {
+                  id: 31,
+                  answer_id: null,
+                  at: "2026-11-24T01:31:00Z",
+                  name: "broken-zone.example",
+                  qtype: "A",
+                  outcome: "bogus",
+                  kind: "servfail",
+                  zone: "broken-zone.example",
+                  group: "cloudflare",
+                  edges: ["e-home"],
+                  clients: ["192.0.2.15"],
+                  groups: ["cloudflare"],
+                },
+              ],
+              next_cursor: null,
+            },
+          },
+          {
+            method: "GET",
+            path: "/alerts",
+            body: {
+              items: [
+                makeDnssecBogusAlert({
+                  id: 801,
+                  name: "broken-zone.example",
+                  title: "Fallback DNSSEC failure for broken-zone.example",
+                  at: "2026-11-24T01:31:00Z",
+                  group: "cloudflare",
+                }),
+              ],
+              next_cursor: null,
+            },
+          },
+        ],
+      ),
+    );
+
+    const view1 = renderLive(`/queries/${servfailId}`);
+    const outcomes = (await screen.findByRole("heading", { name: "Upstream and firewall" })).closest("section")!;
+    expect(within(outcomes).getByText("Not recorded")).toBeInTheDocument();
+    expect(within(outcomes).getByText(/no firewall refusal recorded/i)).toBeInTheDocument();
+    expect(within(outcomes).queryByText(/Not cached/i)).not.toBeInTheDocument();
+
+    const related = screen.getByRole("heading", { name: "Related resources" }).closest("section")!;
+    expect(within(related).getByText(/Client unavailable on Home gateway/i)).toBeInTheDocument();
+    expect(within(related).queryByRole("link", { name: /Wrong Gateway TV/i })).not.toBeInTheDocument();
+
+    const dnssec = screen.getByRole("heading", { name: "DNSSEC validation" }).closest("section")!;
+    expect(within(dnssec).getByText(/No answer ID was recorded for this query/i)).toBeInTheDocument();
+    expect(within(dnssec).getByText("secure")).toBeInTheDocument();
+    expect(within(dnssec).getByRole("link", { name: /Fallback DNSSEC failure/i })).toHaveAttribute("href", "/alerts/801");
+    view1.unmount();
+
+    // Unrelated bogus result hours later on a SERVFAIL without answer_id must NOT link the alert.
+    const unrelatedSfId = "2026112401_e-home_boot1_204";
+    mockApi(
+      inspectorRoutes(
+        makeDetail({
+          id: unrelatedSfId,
+          ts: "2026-11-24T01:30:00Z",
+          qname: "later-bogus.example",
+          decision: "servfail",
+          rcode: "SERVFAIL",
+          answer_id: null,
+        }),
+        [
+          {
+            method: "GET",
+            path: "/dnssec/results",
+            body: {
+              items: [
+                {
+                  id: 41,
+                  answer_id: null,
+                  at: "2026-11-24T04:30:00Z",
+                  name: "later-bogus.example",
+                  qtype: "A",
+                  outcome: "bogus",
+                  kind: "servfail",
+                  zone: "later-bogus.example",
+                  group: "cloudflare",
+                  edges: ["e-home"],
+                  clients: ["192.0.2.15"],
+                  groups: ["cloudflare"],
+                },
+              ],
+              next_cursor: null,
+            },
+          },
+          {
+            method: "GET",
+            path: "/alerts",
+            body: {
+              items: [
+                makeDnssecBogusAlert({
+                  id: 802,
+                  name: "later-bogus.example",
+                  title: "Unrelated hours-later DNSSEC failure",
+                  at: "2026-11-24T04:30:00Z",
+                  group: "cloudflare",
+                }),
+              ],
+              next_cursor: null,
+            },
+          },
+        ],
+      ),
+    );
+    const viewUnrelated = renderLive(`/queries/${unrelatedSfId}`);
+    const unrelatedDnssec = (await screen.findByRole("heading", { name: "DNSSEC validation" })).closest("section")!;
+    expect(within(unrelatedDnssec).getByText("SERVFAIL validator query")).toBeInTheDocument();
+    expect(within(unrelatedDnssec).queryByText("Unrelated hours-later DNSSEC failure")).not.toBeInTheDocument();
+    viewUnrelated.unmount();
+
+    // When the exact answer validation is already the newest check, "Latest check" says so instead of showing an older one.
+    const newestId = "2026112401_e-home_boot1_205";
+    mockApi(
+      inspectorRoutes(
+        makeDetail({
+          id: newestId,
+          qname: "newest.example",
+          decision: "allow",
+          answer_id: "ans-newest-50",
+        }),
+        [
+          {
+            method: "GET",
+            path: "/dnssec/results",
+            body: (c: Call) =>
+              c.query.get("answer_id") === "ans-newest-50"
+                ? {
+                    items: [
+                      {
+                        id: 50,
+                        answer_id: "ans-newest-50",
+                        at: "2026-11-24T01:45:00Z",
+                        name: "newest.example",
+                        qtype: "A",
+                        outcome: "secure",
+                        kind: "answer",
+                        zone: "newest.example",
+                        edges: ["e-home"],
+                        clients: [],
+                        groups: [],
+                      },
+                    ],
+                    next_cursor: null,
+                  }
+                : {
+                    items: [
+                      {
+                        id: 50,
+                        answer_id: "ans-newest-50",
+                        at: "2026-11-24T01:45:00Z",
+                        name: "newest.example",
+                        qtype: "A",
+                        outcome: "secure",
+                        kind: "answer",
+                        zone: "newest.example",
+                        edges: ["e-home"],
+                        clients: [],
+                        groups: [],
+                      },
+                      {
+                        id: 49,
+                        answer_id: "ans-older-49",
+                        at: "2026-11-24T01:10:00Z",
+                        name: "newest.example",
+                        qtype: "A",
+                        outcome: "bogus",
+                        kind: "answer",
+                        zone: "newest.example",
+                        edges: ["e-home"],
+                        clients: [],
+                        groups: [],
+                      },
+                    ],
+                    next_cursor: null,
+                  },
+          },
+        ],
+      ),
+    );
+    const viewNewest = renderLive(`/queries/${newestId}`);
+    expect(
+      await screen.findByText(/The exact validation above \(#50\) is also the most recent retained check/i),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("#49")).not.toBeInTheDocument();
+    viewNewest.unmount();
+
+    // Expired exact DNSSEC evidence before coverage.dnssec_results.retained_from.
+    const expiredId = "2026112001_e-home_boot1_203";
+    mockApi(
+      inspectorRoutes(
+        makeDetail({
+          id: expiredId,
+          ts: "2026-11-20T01:30:00Z",
+          qname: "old.example",
+          decision: "allow",
+          answer_id: "ans-expired-9",
+        }),
+      ),
+    );
+    renderLive(`/queries/${expiredId}`);
+    expect(
+      await screen.findByText(/Exact DNSSEC validation evidence for answer ans-expired-9 has expired/i),
+    ).toBeInTheDocument();
+  });
+});
+
+describe("Late delivery refresh and partial background lookup timings (#1251)", () => {
+  it("refreshes an already-mounted record without polling when log_delivery arrives, ignores unrelated records, and displays partial cached timings without inventing start_us", async () => {
+    const recA = "2026112401_e-home_boot1_301";
+    const recB = "2026112401_e-home_boot1_302";
+    let hasDelivery = false;
+    let detailReadCount = 0;
+
+    mockApi(
+      inspectorRoutes(
+        makeDetail({ id: recA, qname: "late.example", decision: "allow" }),
+        [
+          {
+            method: "GET",
+            path: `/logs/${recA}`,
+            body: () => {
+              detailReadCount += 1;
+              return makeDetail({
+                id: recA,
+                qname: "late.example",
+                decision: "allow",
+                trace: {
+                  spans: [
+                    {
+                      id: 0,
+                      parent: null,
+                      operation: "admission",
+                      source: "listener",
+                      outcome: "ok",
+                      start_us: 0,
+                      duration_us: 100,
+                    },
+                  ],
+                  delivery: hasDelivery ? { start_us: 960, end_us: 1120, outcome: "sent" } : null,
+                  truncated: false,
+                },
+                async_waterfall: {
+                  spans: [
+                    {
+                      provider: "q9",
+                      outcome: "cached_clean",
+                      queued_us: 0,
+                      start_us: null,
+                      end_us: 5,
+                      shared: false,
+                      prior_failures: 0,
+                    },
+                    {
+                      provider: "joined-p",
+                      outcome: "clean",
+                      queued_us: 200,
+                      start_us: 50,
+                      end_us: 450,
+                      shared: true,
+                      prior_failures: 0,
+                    },
+                  ],
+                  truncated: false,
+                },
+              });
+            },
+          },
+          {
+            method: "GET",
+            path: `/logs/${recB}`,
+            body: makeDetail({ id: recB, qname: "other.example", decision: "allow" }),
+          },
+        ],
+      ),
+    );
+
+    renderLive(`/queries/${recA}`);
+
+    fireEvent.click(await screen.findByRole("tab", { name: "Timeline" }));
+    openSocket();
+    expect(await screen.findByText(/Queued \+0 µs · Finished \+5 µs/i)).toBeInTheDocument();
+    // No invented provider runtime for cached_clean (only joined-p has an async timing-row).
+    expect(screen.getByText(/Joined in-flight/i)).toBeInTheDocument();
+    expect(screen.queryByText("Answer sent")).not.toBeInTheDocument();
+
+    const readsBeforeEvents = detailReadCount;
+
+    // Unrelated record's log_delivery must NOT refresh recA.
+    sendWsFrame({ type: "log_delivery", data: { records: [recB], truncated: false } });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(detailReadCount).toBe(readsBeforeEvents);
+
+    // Delayed delivery for recA refreshes recA cleanly via log_delivery event.
+    hasDelivery = true;
+    sendWsFrame({ type: "log_delivery", data: { records: [recA], truncated: false } });
+    expect(await screen.findByText("Answer sent")).toBeInTheDocument();
+    expect(detailReadCount).toBe(readsBeforeEvents + 1);
+
+    // Existing lookup_trace refresh continues to work for recA.
+    sendWsFrame({ type: "lookup_trace", data: { records: [recA], truncated: false } });
+    await waitFor(() => expect(detailReadCount).toBe(readsBeforeEvents + 2));
+
+    // Switching open record to recB while a log_delivery arrives for recA leaves recB untouched without leaking recA's delivery.
+    window.history.pushState({ picketIndex: 1 }, "", `/queries/${recB}`);
+    act(() => {
+      window.dispatchEvent(new PopStateEvent("popstate", { state: { picketIndex: 1 } }));
+    });
+    expect(await screen.findByRole("heading", { name: "other.example" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("tab", { name: "Timeline" }));
+    expect(screen.queryByText("Answer sent")).not.toBeInTheDocument();
+    sendWsFrame({ type: "log_delivery", data: { records: [recA], truncated: false } });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(screen.queryByText("Answer sent")).not.toBeInTheDocument();
+  });
+});
