@@ -41,19 +41,28 @@ export type AcceptOutcome = {
 };
 
 /**
- * Request body for `PUT account/preferences`.
+ * Request body for `PUT account/preferences`: the preferences to change, at least one. A field
+ * left out keeps its saved value, so saving one preference never overwrites another.
  */
 export type AccountPreferences = {
     /**
+     * Whether tables show Compact rows.
+     */
+    compact_rows?: boolean;
+    /**
      * Theme override (`light` or `dark`), or `null` to follow the browser.
      */
-    theme: ThemeChoice;
+    theme?: ThemeChoice;
 };
 
 /**
  * The signed-in account's details and saved UI preferences.
  */
 export type AccountView = {
+    /**
+     * Whether tables show Compact rows; `false`, the default, is normal density.
+     */
+    compact_rows: boolean;
     /**
      * True while the account still uses the generated initial password from `picket-core init`.
      */

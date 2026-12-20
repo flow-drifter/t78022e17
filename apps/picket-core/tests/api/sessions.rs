@@ -1222,6 +1222,7 @@ async fn account_preferences_first_login_and_password_bounds() {
     assert_eq!(acct["provider"], "local");
     assert_eq!(acct["initial_password"], true);
     assert_eq!(acct["theme"], Value::Null);
+    assert_eq!(acct["compact_rows"], false);
     assert!(acct["password_changed_at"].as_str().is_some());
 
     // Saving theme requires X-Picket-UI and validates values.
@@ -1241,6 +1242,8 @@ async fn account_preferences_first_login_and_password_bounds() {
         (json!({"theme": "auto"}), StatusCode::UNPROCESSABLE_ENTITY),
         (json!({"theme": "blue"}), StatusCode::UNPROCESSABLE_ENTITY),
         (json!({"theme": 123}), StatusCode::UNPROCESSABLE_ENTITY),
+        (json!({"compact_rows": null}), StatusCode::UNPROCESSABLE_ENTITY),
+        (json!({"compact_rows": 1}), StatusCode::UNPROCESSABLE_ENTITY),
         (
             json!({"theme": "dark", "extra": 1}),
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -1276,6 +1279,33 @@ async fn account_preferences_first_login_and_password_bounds() {
         assert_eq!(body["theme"], want);
     }
 
+    // Compact rows saves on its own and keeps the theme; a theme save keeps Compact rows.
+    let put = |body: Value| {
+        client()
+            .put(format!("{base}/api/ui/v1/account/preferences"))
+            .header("cookie", &cookie)
+            .header("X-Picket-UI", "1")
+            .json(&body)
+            .send()
+    };
+    for on in [true, false, true] {
+        let r = put(json!({"compact_rows": on})).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let body: Value = r.json().await.unwrap();
+        assert_eq!(body["compact_rows"], on);
+        assert_eq!(body["theme"], "dark");
+    }
+    let r = put(json!({"theme": null})).await.unwrap();
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["theme"], Value::Null);
+    assert_eq!(body["compact_rows"], true);
+    let r = put(json!({"theme": "dark", "compact_rows": true})).await.unwrap();
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(
+        (&body["theme"], &body["compact_rows"]),
+        (&json!("dark"), &json!(true))
+    );
+
     // Empty, control characters, and >1,024 UTF-8 bytes are rejected; 1,024 bytes and short passwords work.
     let over_utf8 = "é".repeat(513);
     for bad in ["", "a\nb", "a\tb", "a\0b", over_utf8.as_str()] {
@@ -1290,7 +1320,7 @@ async fn account_preferences_first_login_and_password_bounds() {
         assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY, "{bad:?}");
     }
 
-    // Exact 1,024 bytes succeeds, clears initial_password, preserves theme, and signs in.
+    // Exact 1,024 bytes succeeds, clears initial_password, preserves preferences, and signs in.
     let exact_1024 = "p".repeat(picket_core::web::auth::MAX_PASSWORD);
     let r = client()
         .post(format!("{base}/api/ui/v1/account/password"))
@@ -1313,6 +1343,7 @@ async fn account_preferences_first_login_and_password_bounds() {
         .unwrap();
     assert_eq!(acct["initial_password"], false);
     assert_eq!(acct["theme"], "dark");
+    assert_eq!(acct["compact_rows"], true);
 
     // Short 1-character password also succeeds and works for sign-in.
     let r = client()

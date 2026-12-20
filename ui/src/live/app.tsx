@@ -397,7 +397,16 @@ function LiveBanners({
   dismissedHttpWarning: boolean;
   onDismissHttpWarning: () => void;
 }>) {
-  const { account, accountQuery, identity, themeError, clearThemeError, coreUpdated } = useLiveSession();
+  const {
+    account,
+    accountQuery,
+    identity,
+    themeError,
+    clearThemeError,
+    compactRowsError,
+    clearCompactRowsError,
+    coreUpdated,
+  } = useLiveSession();
   const backupTransfer = useBackupTransfer();
 
   const plainHttp = !dismissedHttpWarning && Boolean(identity?.plain_http);
@@ -409,6 +418,7 @@ function LiveBanners({
     showInitialReminder ||
     showBackupBanner ||
     Boolean(themeError) ||
+    Boolean(compactRowsError) ||
     Boolean(accountQuery.error);
 
   if (!hasBanners) return null;
@@ -466,6 +476,21 @@ function LiveBanners({
             }
           >
             <p>{themeError}</p>
+          </Note>
+        </div>
+      )}
+      {compactRowsError && (
+        <div role="alert">
+          <Note
+            severity="warning"
+            title="Compact rows preference not saved"
+            action={
+              <button type="button" className="text-link" onClick={clearCompactRowsError}>
+                Dismiss
+              </button>
+            }
+          >
+            <p>{compactRowsError}</p>
           </Note>
         </div>
       )}
@@ -1654,6 +1679,8 @@ function LiveAuthenticatedShell({
     theme,
     themeChoice,
     setTheme,
+    compactRows,
+    setCompactRows,
     signOutPending,
     signOut,
     toast,
@@ -1668,7 +1695,6 @@ function LiveAuthenticatedShell({
     if (finder) setFinder(false);
     if (mobileNav) setMobileNav(false);
   }
-  const [compact, setCompact] = useState(false);
   const [manageMode, setManageMode] = useState<"labels" | "icons" | "hidden">();
   const [dismissedHttpWarning, setDismissedHttpWarning] = useState(false);
   const panel = useRef<HTMLElement>(null);
@@ -1834,8 +1860,8 @@ function LiveAuthenticatedShell({
       theme={theme}
       themeChoice={themeChoice}
       onThemeChange={(next) => void setTheme(next)}
-      compact={compact}
-      onCompactChange={setCompact}
+      compact={compactRows}
+      onCompactChange={(next) => void setCompactRows(next)}
       selected={inspecting}
       onOpenFinder={() => setFinder(true)}
       mobileNav={mobileNav}

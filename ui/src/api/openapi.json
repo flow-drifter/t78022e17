@@ -119,21 +119,27 @@
       },
       "AccountPreferences": {
         "additionalProperties": false,
-        "description": "Request body for `PUT account/preferences`.",
+        "description": "Request body for `PUT account/preferences`: the preferences to change, at least one. A field\nleft out keeps its saved value, so saving one preference never overwrites another.",
         "properties": {
+          "compact_rows": {
+            "default": null,
+            "description": "Whether tables show Compact rows.",
+            "type": "boolean"
+          },
           "theme": {
             "$ref": "#/components/schemas/ThemeChoice",
             "description": "Theme override (`light` or `dark`), or `null` to follow the browser."
           }
         },
-        "required": [
-          "theme"
-        ],
         "type": "object"
       },
       "AccountView": {
         "description": "The signed-in account's details and saved UI preferences.",
         "properties": {
+          "compact_rows": {
+            "description": "Whether tables show Compact rows; `false`, the default, is normal density.",
+            "type": "boolean"
+          },
           "initial_password": {
             "description": "True while the account still uses the generated initial password from `picket-core init`.",
             "type": "boolean"
@@ -168,6 +174,7 @@
         "required": [
           "user",
           "provider",
+          "compact_rows",
           "initial_password"
         ],
         "type": "object"

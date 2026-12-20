@@ -548,6 +548,29 @@ test("embedded live UI completes first login, short password setup, theme save, 
   await page.getByRole("heading", { name: "Overview" }).waitFor();
   await page.locator('html[data-theme="dark"]').waitFor();
 
+  // 3b. Turn on Compact rows, await its PUT, reload: Core restores it and keeps the saved Dark theme.
+  const compactSaved = page.waitForResponse(
+    (res) =>
+      res.request().method() === "PUT" &&
+      new URL(res.url()).pathname === "/api/ui/v1/account/preferences" &&
+      res.status() === 200,
+  );
+  await page.getByRole("button", { name: "Account menu" }).click();
+  await page.getByRole("menuitemcheckbox", { name: "Compact rows" }).click();
+  await compactSaved;
+  await page.keyboard.press("Escape");
+  await page.locator(".console.compact").waitFor();
+  await page.reload();
+  await page.getByRole("heading", { name: "Overview" }).waitFor();
+  await page.locator(".console.compact").waitFor();
+  await page.locator('html[data-theme="dark"]').waitFor();
+  await page.getByRole("button", { name: "Account menu" }).click();
+  assert.equal(
+    await page.getByRole("menuitemcheckbox", { name: "Compact rows" }).getAttribute("aria-checked"),
+    "true",
+  );
+  await page.keyboard.press("Escape");
+
   // 4. Save real session limit in Administration, reload to verify persistence, test inline validation failure,
   //    and verify an independent Core settings update pushes to the mounted screen over WebSocket without reload.
   await page.goto(core.adminUrl + "/admin");

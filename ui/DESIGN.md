@@ -794,6 +794,14 @@ Components use tokens only — no literal colours.
 - **Density and layout.** 4 px spacing unit; content max width 1600 px; cards for sections,
   tables full-bleed inside cards. The app shell sets the width for collection, detail and create
   pages and their tabs. Limit individual fields and reading text within that shared width.
+- **Saved preferences.** Theme and **Compact rows** (the account menu's table density) are saved
+  per account in core (`PUT account/preferences`, `ui_account`), not per browser: they follow the
+  account to every browser it signs in from and never pass to another account on the same
+  browser. A save sends only the preference it changes, so the others are kept. Unset, the theme
+  follows the browser and tables keep normal density; signed out, both are the defaults. A failed
+  save puts the control back to the saved choice and says so. The offline demo is separate: it
+  keeps its theme in the browser and Compact rows for the visit, and never reads or writes an
+  account's preferences.
 - **Tables at phone width.** One table, no horizontal scroll at 390 px. The identifying column,
   the status column and the row's primary action are always visible; lower-priority fields are
   reached through the row's disclosure or the record's page (§6.12). Filters wrap, and the

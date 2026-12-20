@@ -64,7 +64,10 @@ export function useSaveAccountPreferences() {
     mutationFn: (body: AccountPreferences) =>
       serialised("account-preferences", () => unwrap(client.PUT("/api/ui/v1/account/preferences", { body }))),
     onSuccess: (view: AccountView) => {
-      qc.setQueryData(qk.account, view);
+      // A save that ends after an account switch must not stand in for the account signed in now.
+      const held = qc.getQueryData<AccountView>(qk.account);
+      if (held?.user === view.user && held.provider === view.provider) qc.setQueryData(qk.account, view);
+      else void qc.invalidateQueries({ queryKey: qk.account, exact: true });
     },
   });
 }

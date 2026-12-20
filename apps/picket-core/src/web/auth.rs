@@ -81,6 +81,35 @@ pub struct AccountRecord {
     pub changed_at: String,
     pub initial_password: bool,
     pub theme: Option<UiTheme>,
+    /// Whether the console shows tables with Compact rows (`false` = normal density).
+    pub compact_rows: bool,
+}
+
+/// A change to a local account's UI preferences. A field left `None` keeps its stored value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PreferenceChange {
+    /// `Some(None)` clears the theme override, so the console follows the browser.
+    pub theme: Option<Option<UiTheme>>,
+    pub compact_rows: Option<bool>,
+}
+
+/// Reads an account's stored metadata and preferences, `None` for an unknown name.
+fn read_account(c: &rusqlite::Connection, subject: &str) -> Result<Option<AccountRecord>, CoreError> {
+    let row: Option<(String, i64, Option<String>, i64)> =
+        rusqlite::OptionalExtension::optional(c.query_row(
+            "SELECT changed_at, initial_password, theme, compact_rows FROM ui_account WHERE name = ?1",
+            [subject],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        ))?;
+    let Some((changed_at, initial_password, theme, compact_rows)) = row else {
+        return Ok(None);
+    };
+    Ok(Some(AccountRecord {
+        changed_at,
+        initial_password: initial_password != 0,
+        theme: theme.as_deref().map(UiTheme::from_db).transpose()?,
+        compact_rows: compact_rows != 0,
+    }))
 }
 
 /// Hashes a password with argon2id (the `argon2` crate's defaults: m = 19 MiB, t = 2, p = 1).
@@ -657,58 +686,39 @@ impl AuthState {
         self.inner
             .db
             .read(move |c| {
-                let row: Option<(String, i64, Option<String>)> =
-                    rusqlite::OptionalExtension::optional(c.query_row(
-                        "SELECT changed_at, initial_password, theme FROM ui_account WHERE name = ?1",
-                        [&subject],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                    ))?;
-                let Some((changed_at, initial_password, theme)) = row else {
-                    return Err(CoreError::NotFound(format!("unknown account {subject:?}")));
-                };
-                let theme = theme.as_deref().map(UiTheme::from_db).transpose()?;
-                Ok(AccountRecord {
-                    changed_at,
-                    initial_password: initial_password != 0,
-                    theme,
-                })
+                read_account(c, &subject)?
+                    .ok_or_else(|| CoreError::NotFound(format!("unknown account {subject:?}")))
             })
             .await
     }
 
-    /// Saves or clears (`None` = follow browser) the UI theme preference for a local account.
-    pub async fn set_theme(
+    /// Saves the preferences `change` names for a local account and keeps the others.
+    pub async fn set_preferences(
         &self,
         identity: &Identity,
-        theme: Option<UiTheme>,
+        change: PreferenceChange,
     ) -> Result<AccountRecord, CoreError> {
         let Provider::Local = identity.provider;
         let subject = identity.subject.clone();
-        let theme_value = theme.map(UiTheme::as_str);
+        let set_theme = change.theme.is_some();
+        let theme_value = change.theme.flatten().map(UiTheme::as_str);
+        let compact_rows = change.compact_rows.map(i64::from);
         self.inner
             .db
             .write(move |c| {
                 let tx = c.transaction()?;
                 let changed = tx.execute(
-                    "UPDATE ui_account SET theme = ?1 WHERE name = ?2",
-                    rusqlite::params![theme_value, &subject],
+                    "UPDATE ui_account SET theme = CASE WHEN ?1 THEN ?2 ELSE theme END, \
+                     compact_rows = COALESCE(?3, compact_rows) WHERE name = ?4",
+                    rusqlite::params![set_theme, theme_value, compact_rows, &subject],
                 )?;
                 if changed == 0 {
                     return Err(CoreError::NotFound(format!("unknown account {subject:?}")));
                 }
-                let (changed_at, initial_password, stored_theme): (String, i64, Option<String>) = tx
-                    .query_row(
-                        "SELECT changed_at, initial_password, theme FROM ui_account WHERE name = ?1",
-                        [&subject],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                    )?;
+                let rec = read_account(&tx, &subject)?
+                    .ok_or_else(|| CoreError::NotFound(format!("unknown account {subject:?}")))?;
                 tx.commit()?;
-                let theme = stored_theme.as_deref().map(UiTheme::from_db).transpose()?;
-                Ok(AccountRecord {
-                    changed_at,
-                    initial_password: initial_password != 0,
-                    theme,
-                })
+                Ok(rec)
             })
             .await
     }
@@ -1309,7 +1319,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn account_theme_and_initial_password_state_persist() {
+    async fn account_preferences_and_initial_password_state_persist() {
         let (d, auth) = auth_state("firstpw").await;
         let admin = Identity::local_admin();
         auth.inner
@@ -1327,18 +1337,46 @@ mod tests {
         assert!(rec.initial_password);
         assert_eq!(rec.theme, None);
 
-        let updated = auth.set_theme(&admin, Some(UiTheme::Dark)).await.unwrap();
+        assert!(!rec.compact_rows);
+        let theme = |t| PreferenceChange {
+            theme: Some(t),
+            compact_rows: None,
+        };
+        let compact = |on| PreferenceChange {
+            theme: None,
+            compact_rows: Some(on),
+        };
+
+        let updated = auth
+            .set_preferences(&admin, theme(Some(UiTheme::Dark)))
+            .await
+            .unwrap();
         assert_eq!(updated.theme, Some(UiTheme::Dark));
         assert_eq!(auth.account(&admin).await.unwrap().theme, Some(UiTheme::Dark));
 
-        let updated = auth.set_theme(&admin, Some(UiTheme::Light)).await.unwrap();
+        let updated = auth
+            .set_preferences(&admin, theme(Some(UiTheme::Light)))
+            .await
+            .unwrap();
         assert_eq!(updated.theme, Some(UiTheme::Light));
 
-        let cleared = auth.set_theme(&admin, None).await.unwrap();
+        // Each preference is saved on its own: density keeps the theme, and the theme keeps density.
+        let updated = auth.set_preferences(&admin, compact(true)).await.unwrap();
+        assert!(updated.compact_rows);
+        assert_eq!(updated.theme, Some(UiTheme::Light));
+        let cleared = auth.set_preferences(&admin, theme(None)).await.unwrap();
         assert_eq!(cleared.theme, None);
+        assert!(cleared.compact_rows);
+        let unchanged = auth
+            .set_preferences(&admin, PreferenceChange::default())
+            .await
+            .unwrap();
+        assert_eq!(unchanged, cleared);
 
-        // Changing password clears initial_password while preserving a saved theme.
-        auth.set_theme(&admin, Some(UiTheme::Dark)).await.unwrap();
+        // Changing password clears initial_password while preserving saved preferences.
+        auth.set_preferences(&admin, theme(Some(UiTheme::Dark)))
+            .await
+            .unwrap();
         let ip: IpAddr = "192.0.2.15".parse().unwrap();
         let verified = auth.verify(ip, ADMIN, "firstpw").await.unwrap();
         auth.set_password(d.path(), verified, "ok", LIMITS, None)
@@ -1347,6 +1385,7 @@ mod tests {
         let after = auth.account(&admin).await.unwrap();
         assert!(!after.initial_password);
         assert_eq!(after.theme, Some(UiTheme::Dark));
+        assert!(after.compact_rows);
         assert!(auth.verify(ip, ADMIN, "ok").await.is_ok());
     }
 }
