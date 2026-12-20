@@ -422,7 +422,7 @@ describe("Client writes reconciliation, safety guards, and effective inheritance
     conflictView.unmount();
 
     // 2. Settings shows inherited network default/additional profiles and Overrides only lifecycle.
-    const inhView = renderLive("/clients/e1%7Cc-inherit/settings");
+    const inheritView = renderLive("/clients/e1%7Cc-inherit/settings");
     const settings = await findPanel("Settings");
     expect(await within(settings).findByText("Inherited from Main LAN")).toBeInTheDocument();
     expect(within(settings).getByRole("button", { name: "Overrides only (0)" })).toBeInTheDocument();
@@ -453,7 +453,7 @@ describe("Client writes reconciliation, safety guards, and effective inheritance
     expect(within(settings).getByRole("checkbox", { name: /Kids/i })).toBeChecked();
 
     // Reloading preserves exact override count (1) and filtered rows.
-    inhView.unmount();
+    inheritView.unmount();
     const reloaded = renderLive("/clients/e1%7Cc-inherit/settings");
     const relSettings = await findPanel("Settings");
     expect(await within(relSettings).findByRole("button", { name: "Overrides only (1)" })).toBeInTheDocument();
