@@ -3228,8 +3228,15 @@ async fn reused_bundle_id_clears_guardrail_rows_and_survives_late_retirement() {
     .await;
     let generation = *c.state.config.subscribe().borrow();
     wait_incarnation_built(&c, inc3, generation).await;
-    assert_eq!(get(&c, "/bundles/re1/public-suffixes").await.1["total"], 0);
-    assert_eq!(get(&c, "/bundles/re1/cancellations").await.1["total"], 0);
+    // A build of the new incarnation scanned it and found nothing (#1385).
+    for path in ["/bundles/re1/public-suffixes", "/bundles/re1/cancellations"] {
+        let v = get(&c, path).await.1;
+        assert_eq!(
+            (&v["scanned"], &v["total"]),
+            (&json!(true), &json!(0)),
+            "{path}: {v}"
+        );
+    }
     for k in [&icann_key, &private_key, &cancel] {
         let a = alert_of(&c, k).await;
         assert!(!is_open(&a) && !a.resolved_by_hand, "{k}: {a:?}");
@@ -3332,7 +3339,9 @@ async fn failed_first_build_after_id_reuse_is_not_a_clean_guardrail_scan() {
         .unwrap();
 
     // Delete and create `re2` again in one change, before the old incarnation retires; the
-    // replacement's first build fails before it scans anything.
+    // replacement's first build fails before it scans anything. Idle first: a build the first
+    // definition's config change asked for would take the injected failure.
+    common::wait::idle(&c).await;
     let mut events = c.state.compiler.events();
     c.state.compiler.fail_next_build("re2", "first failure");
     let modules = c.state.config.modules.clone();
@@ -3415,6 +3424,7 @@ async fn failed_first_build_after_id_reuse_is_not_a_clean_guardrail_scan() {
     resolve_by_hand(&c, &private_key).await;
 
     // A failed rebuild keeps the scan of the same incarnation and its warnings.
+    common::wait::idle(&c).await;
     c.state.compiler.fail_next_build("re2", "second failure");
     request(&c);
     assert!(matches!(
