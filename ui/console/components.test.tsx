@@ -1704,7 +1704,7 @@ describe("input method candidate keys", () => {
 
   it.each(["profile", "device"] as const)("leaves a single %s match alone until ordinary Enter", (kind) => {
     const options = Array.from({ length: 7 }, (_, index) => {
-      const id = "entry-" + index;
+      const id = `entry-${index}`;
       return { id, label: id, text: id };
     });
     const change = vi.fn();
