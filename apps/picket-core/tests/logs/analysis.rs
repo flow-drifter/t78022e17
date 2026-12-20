@@ -72,13 +72,14 @@ async fn attribution_roles_self_check_and_block_alerts() {
     .await;
     assert_eq!(st, 200, "{far}");
     assert_eq!(far["items"][0]["id"].as_str(), Some(id.as_str()), "{far}");
+    // As a start it is read, and is after now: a reversed range.
     let (st, none) = get(
         &s.c,
         "/logs?qname=ads.example&match=exact&from=9999-12-31T23:59:00.000Z",
     )
     .await;
-    assert_eq!(st, 200, "{none}");
-    assert_eq!(none["items"].as_array().map(Vec::len), Some(0), "{none}");
+    assert_eq!(st, 400, "{none}");
+    assert_eq!(none["error"]["message"], "from must be before to", "{none}");
     let (st, bad) = get(&s.c, "/logs?qname=ads.example&match=exact&to=2026-11-13T10:22Z").await;
     assert_eq!(st, 400, "{bad}");
     let (st, d) = get(&s.c, &format!("/logs/{id}")).await;
