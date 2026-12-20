@@ -77,11 +77,11 @@ function runOfflineRecover(dataDir, archivePath) {
 
 const ANSI_ESCAPE_RE = new RegExp(`${String.fromCodePoint(27)}\\[[0-9;]*m`, "g");
 
-async function launchCore(dataDir, { anyPort = true } = {}) {
+async function launchCore(dataDir, { anyPort = true, env = {} } = {}) {
   const args = ["run", ...(anyPort ? ["--any-port"] : []), "--data-dir", dataDir];
   const child = spawn(CORE_BIN, args, {
     stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env, RUST_LOG: "info", NO_COLOR: "1" },
+    env: { ...process.env, RUST_LOG: "info", NO_COLOR: "1", ...env },
   });
 
   const { adminUrl, edgeHost, edgePort } = await new Promise((resolve, reject) => {
@@ -158,14 +158,14 @@ async function launchCore(dataDir, { anyPort = true } = {}) {
   };
 }
 
-async function startCore(dataDir, { fixedPorts = false } = {}) {
+async function startCore(dataDir, { fixedPorts = false, env = {} } = {}) {
   const initArgs = [];
   if (fixedPorts) {
     const [webPort, downloadsPort, edgePort] = await reserveFreePorts(3);
     initArgs.push("--web-port", String(webPort), "--downloads-port", String(downloadsPort), "--edge-port", String(edgePort));
   }
   const { initialPassword, initPasswordPath } = await initCore(dataDir, initArgs);
-  let instance = await launchCore(dataDir, { anyPort: !fixedPorts });
+  let instance = await launchCore(dataDir, { anyPort: !fixedPorts, env });
   return {
     dataDir,
     initialPassword,
@@ -185,14 +185,14 @@ async function startCore(dataDir, { fixedPorts = false } = {}) {
     restart: async (beforeStart) => {
       await instance.stop();
       if (beforeStart) await beforeStart();
-      instance = await launchCore(dataDir, { anyPort: !fixedPorts });
+      instance = await launchCore(dataDir, { anyPort: !fixedPorts, env });
       return instance.adminUrl;
     },
   };
 }
 
 // Single cleanup hook so teardown always runs in reverse order: browser -> picket-core -> dataDir.
-async function startTestEnvironment(t, prefix) {
+async function startTestEnvironment(t, prefix, opts = {}) {
   await access(CORE_BIN);
   await mkdir(TMP_BASE, { recursive: true });
   const dataDir = await mkdtemp(path.join(TMP_BASE, prefix));
@@ -209,7 +209,7 @@ async function startTestEnvironment(t, prefix) {
       }
     }
   });
-  core = await startCore(dataDir);
+  core = await startCore(dataDir, opts);
   browser = await chromium.launch();
   return { core, browser };
 }
@@ -4712,4 +4712,695 @@ test("publishes browser subscriptions, Suricata archives, original rules, refres
   assert.deepEqual(badStatuses, []);
   const unexpectedErrors = errors.filter((e) => !/status of 401 \(/.test(e));
   assert.deepEqual(unexpectedErrors, []);
+});
+
+async function waitUntil(description, probe, { timeout = 20_000, interval = 150 } = {}) {
+  const deadline = Date.now() + timeout;
+  let lastErr = null;
+  while (Date.now() < deadline) {
+    try {
+      const value = await probe();
+      if (value) return value;
+    } catch (err) {
+      lastErr = err;
+    }
+    await new Promise((r) => setTimeout(r, interval));
+  }
+  const suffix = lastErr instanceof Error ? ` (${lastErr.message})` : "";
+  throw new Error(`Timed out waiting for ${description}${suffix}`);
+}
+
+function clientEdgeHttpsRequest({ port, ca, cert, key, method, reqPath, body, headers = {} }) {
+  return new Promise((resolve, reject) => {
+    const req = https.request(
+      {
+        host: "127.0.0.1",
+        port,
+        path: reqPath,
+        method,
+        ca,
+        cert,
+        key,
+        servername: "picket-core",
+        minVersion: "TLSv1.3",
+        ALPNProtocols: ["http/1.1"],
+        headers,
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          const buf = Buffer.concat(chunks);
+          let json;
+          try {
+            json = JSON.parse(buf.toString("utf8"));
+          } catch {
+            json = undefined;
+          }
+          resolve({ status: res.statusCode ?? 0, buf, json });
+        });
+      },
+    );
+    req.on("error", reject);
+    if (body !== undefined) req.write(body);
+    req.end();
+  });
+}
+
+function edgeWsConnect({ port, ca, cert, key, reqPath }) {
+  return new Promise((resolve, reject) => {
+    const req = https.request({
+      host: "127.0.0.1",
+      port,
+      path: reqPath,
+      method: "GET",
+      ca,
+      cert,
+      key,
+      servername: "picket-core",
+      minVersion: "TLSv1.3",
+      ALPNProtocols: ["http/1.1"],
+      headers: {
+        connection: "Upgrade",
+        upgrade: "websocket",
+        "sec-websocket-version": "13",
+        "sec-websocket-key": crypto.randomBytes(16).toString("base64"),
+      },
+    });
+    req.on("upgrade", (_res, socket, head) => {
+      const frames = [];
+      const waiters = [];
+      let buf = head;
+      let open = true;
+      const writeFrame = (payload, opcode) => {
+        if (!open) return;
+        const mask = crypto.randomBytes(4);
+        const len = payload.length;
+        const header =
+          len < 126
+            ? Buffer.from([0x80 | opcode, 0x80 | len])
+            : Buffer.from([0x80 | opcode, 0x80 | 126, (len >> 8) & 0xff, len & 0xff]);
+        const masked = Buffer.allocUnsafe(len);
+        for (let i = 0; i < len; i += 1) masked[i] = payload[i] ^ mask[i % 4];
+        try {
+          socket.write(Buffer.concat([header, mask, masked]));
+        } catch {
+          open = false;
+        }
+      };
+      socket.on("error", () => {
+        open = false;
+      });
+      socket.on("data", (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        for (;;) {
+          if (buf.length < 2) return;
+          let len = buf[1] & 0x7f;
+          let off = 2;
+          if (len === 126) {
+            if (buf.length < 4) return;
+            len = buf.readUInt16BE(2);
+            off = 4;
+          } else if (len === 127) {
+            if (buf.length < 10) return;
+            len = Number(buf.readBigUInt64BE(2));
+            off = 10;
+          }
+          if (buf.length < off + len) return;
+          const opcode = buf[0] & 0x0f;
+          const payload = buf.subarray(off, off + len);
+          buf = buf.subarray(off + len);
+          if (opcode === 1) {
+            frames.push(JSON.parse(payload.toString("utf8")));
+            for (const wake of waiters.splice(0)) wake();
+          } else if (opcode === 9) {
+            writeFrame(payload, 0xa);
+          } else if (opcode === 8) {
+            socket.end();
+          }
+        }
+      });
+      socket.on("close", () => {
+        open = false;
+      });
+      resolve({
+        send: (value) => writeFrame(Buffer.from(JSON.stringify(value)), 1),
+        async next(predicate, timeout = 15_000) {
+          const deadline = Date.now() + timeout;
+          for (;;) {
+            const hit = frames.find(predicate);
+            if (hit) return hit;
+            if (Date.now() > deadline || !open) throw new Error(`Timed out waiting for frame on ${reqPath}`);
+            await new Promise((wake) => {
+              waiters.push(wake);
+              setTimeout(wake, 200);
+            });
+          }
+        },
+        close() {
+          if (open) writeFrame(Buffer.alloc(0), 8);
+          open = false;
+          socket.destroy();
+        },
+      });
+    });
+    req.on("response", (res) => reject(new Error(`Edge WebSocket ${reqPath} rejected (${res.statusCode})`)));
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+async function createSyntheticTestEdge(t, page, core, edgeName) {
+  assert.ok(core.edgePort, "picket-core must report its edge listener port");
+  const keyPath = path.join(core.dataDir, `${edgeName}.key`);
+  const certPath = path.join(core.dataDir, `${edgeName}.crt`);
+  execFileSync("openssl", ["genpkey", "-algorithm", "ed25519", "-out", keyPath], { stdio: "ignore" });
+  execFileSync(
+    "openssl",
+    ["req", "-x509", "-new", "-key", keyPath, "-subj", `/CN=${edgeName}`, "-days", "7", "-out", certPath],
+    { stdio: "ignore" },
+  );
+  const key = await readFile(keyPath);
+  const cert = await readFile(certPath);
+  const ca = await readFile(path.join(core.dataDir, "identity", "core.crt"));
+  const spki = crypto.createPublicKey(key).export({ type: "spki", format: "der" });
+  const fp = `SHA256:${crypto.createHash("sha256").update(spki).digest("base64").replace(/=+$/, "")}`;
+  const fpPath = crypto.createHash("sha256").update(spki).digest("base64url");
+
+  const edge = await apiJson(page, "POST", `${core.adminUrl}/api/ui/v1/edges`, { name: edgeName, key: fp });
+  const identity = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/identity`);
+  const tls = { port: core.edgePort, ca, cert, key };
+  const ws = await edgeWsConnect({ ...tls, reqPath: "/v1/session" });
+  const startedAt = Date.now();
+  let lastHave = {};
+  let lastApplied = {};
+  const isoMicros = (ms) => new Date(ms).toISOString().replace(/Z$/, "000Z");
+
+  ws.send({
+    type: "hello",
+    data: {
+      edge_version: identity.version,
+      arch: "x86_64",
+      os: "unifi",
+      kernel: "6.1",
+      boot: "boot-e2e-1",
+      updates_enabled: false,
+      have: lastHave,
+      starts: 0,
+      conditions: [],
+      applied: lastApplied,
+      cert_roots: {},
+    },
+  });
+  await ws.next((f) => f.type === "welcome");
+
+  const sendHeartbeat = (overrides = {}) => {
+    if (overrides.have !== undefined) lastHave = overrides.have;
+    if (overrides.applied !== undefined) lastApplied = overrides.applied;
+    ws.send({
+      type: "heartbeat",
+      data: {
+        ts: isoMicros(Date.now()),
+        boot: "boot-e2e-1",
+        up_ms: Math.max(1, Date.now() - startedAt),
+        metrics: { queries: 4, by_decision: { allow: 3, block: 1 } },
+        have: lastHave,
+        conditions: [],
+        applied: lastApplied,
+        cert_roots: {},
+      },
+    });
+  };
+  const timer = setInterval(() => sendHeartbeat(), 4_000);
+  t.after(() => {
+    clearInterval(timer);
+    ws.close();
+  });
+
+  return {
+    id: edge.id,
+    isoMicros,
+    sendHeartbeat,
+    async fetchManifest() {
+      const res = await clientEdgeHttpsRequest({ ...tls, method: "GET", reqPath: `/objects/configs/${fpPath}.json` });
+      assert.equal(res.status, 200, `manifest fetch failed (${res.status})`);
+      return res.json;
+    },
+    async postInventory(read) {
+      const gz = zlib.gzipSync(Buffer.from(JSON.stringify(read)));
+      const res = await clientEdgeHttpsRequest({
+        ...tls,
+        method: "POST",
+        reqPath: "/v1/unifi/inventory",
+        body: gz,
+        headers: {
+          "content-encoding": "gzip",
+          "content-type": "application/json",
+          "content-length": String(gz.length),
+        },
+      });
+      assert.equal(res.status, 200, `POST /v1/unifi/inventory failed (${res.status}): ${res.buf.toString()}`);
+      assert.equal(res.json?.stored, true, "complete synthetic inventory must be stored");
+      return res.json;
+    },
+    async postLogs(lines) {
+      const gz = zlib.gzipSync(Buffer.from(lines.map((l) => JSON.stringify(l) + "\n").join("")));
+      const res = await clientEdgeHttpsRequest({
+        ...tls,
+        method: "POST",
+        reqPath: "/v1/logs",
+        body: gz,
+        headers: {
+          "content-encoding": "gzip",
+          "content-type": "application/jsonl",
+          "content-length": String(gz.length),
+        },
+      });
+      assert.equal(res.status, 200, `POST /v1/logs failed (${res.status}): ${res.buf.toString()}`);
+      return res.json;
+    },
+  };
+}
+
+function buildClientsE2eInventory({ readId, generation, observedAt, laptopName, laptopGroups }) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const laptopInWork = laptopGroups.includes("g-def-work");
+  const laptopInKids = laptopGroups.includes("g-allow-kids");
+  return {
+    read_id: readId,
+    generation,
+    started_at: observedAt,
+    observed_at: observedAt,
+    clock_synced: true,
+    complete: true,
+    capabilities: { groups: true, tags: true, adoption: true, port_history: true, nat: true },
+    site: {
+      id: "site-e2e-1",
+      name: "default",
+      desc: "Home Lab",
+      networks: [
+        {
+          id: "net-lan",
+          name: "Main Office LAN",
+          purpose: "corporate",
+          vlan: 10,
+          subnets: ["192.0.2.1/24"],
+          ipv6_pd: false,
+          enabled: true,
+        },
+      ],
+      devices: [
+        {
+          id: "dev-gw",
+          mac: "02:aa:bb:cc:00:01",
+          name: "Home Gateway",
+          model: "UDM-Pro",
+          type: "udm",
+          adoption: "adopted",
+          connected: true,
+          is_gateway: true,
+          last_seen: nowSec - 30,
+          ips: ["192.0.2.1"],
+          uplink: {},
+        },
+        {
+          id: "dev-ap",
+          mac: "02:aa:bb:cc:00:02",
+          name: "Hallway AP",
+          model: "U6-Pro",
+          type: "uap",
+          adoption: "adopted",
+          connected: true,
+          is_gateway: false,
+          last_seen: nowSec - 30,
+          ips: ["192.0.2.2"],
+          uplink: {},
+        },
+      ],
+      groups: [
+        { id: "g-none", name: "Picket:Default:none", members: ["02:aa:bb:cc:00:12"] },
+        { id: "g-allow-work", name: "Picket:Allow:work", members: ["02:aa:bb:cc:00:12"] },
+        { id: "g-def-work", name: "Picket:Default:work", members: laptopInWork ? ["02:aa:bb:cc:00:11"] : [] },
+        { id: "g-allow-kids", name: "Picket:Allow:kids", members: laptopInKids ? ["02:aa:bb:cc:00:11"] : [] },
+      ],
+      tags: [],
+      clients: [
+        {
+          id: "c-laptop",
+          mac: "02:aa:bb:cc:00:11",
+          name: laptopName,
+          hostname: "studio-laptop.lan",
+          ips: ["192.0.2.11"],
+          network_id: "net-lan",
+          wired: false,
+          active: true,
+          last_seen: nowSec - 20,
+          groups: laptopGroups,
+          uplink: { ap_mac: "02:aa:bb:cc:00:02", essid: "Studio-WiFi" },
+        },
+        {
+          id: "c-named",
+          mac: "02:aa:bb:cc:00:12",
+          name: "Lab Tablet",
+          hostname: "lab-tablet.lan",
+          ips: ["192.0.2.12"],
+          network_id: "net-lan",
+          wired: true,
+          active: true,
+          last_seen: nowSec - 40,
+          groups: ["g-none", "g-allow-work"],
+          uplink: { switch_mac: "02:aa:bb:cc:00:01", port: 2, port_name: "Lab-Port-2" },
+        },
+      ],
+    },
+  };
+}
+
+test("populated Client Devices exercises inventory, Activity, related links, write reload/readback/activation, named access, and temporary access against real picket-core", async (t) => {
+  const { core, browser } = await startTestEnvironment(t, "live-core-clients-e2e-", {
+    env: { PICKET_CLOCK_SYNCED: "1" },
+  });
+  const context = await browser.newContext({ ignoreHTTPSErrors: true, colorScheme: "light" });
+  const page = await context.newPage();
+  page.setDefaultTimeout(20_000);
+  const errors = [];
+  page.on("pageerror", (err) => errors.push(`pageerror: ${err.message}`));
+  page.on("console", (msg) => {
+    if (msg.type() === "error") errors.push(`console: ${msg.text()}`);
+  });
+
+  await page.goto(`${core.adminUrl}/`);
+  await completeFirstRunLogin(page, core, "clients-e2e-pass!");
+
+  // Seed real profiles, synthetic test edge, controller secret/config, initial inventory, and network binding.
+  await apiJson(page, "POST", `${core.adminUrl}/api/ui/v1/profiles`, { id: "work", name: "Work Profile" });
+  await apiJson(page, "POST", `${core.adminUrl}/api/ui/v1/profiles`, { id: "kids", name: "Kids Profile" });
+  const edge = await createSyntheticTestEdge(t, page, core, "Home Gateway");
+  await apiJson(page, "PUT", `${core.adminUrl}/api/ui/v1/secrets/unifi-e2e-key`, { value: "synthetic-test-key" });
+  const ctrl = await apiJson(page, "PUT", `${core.adminUrl}/api/ui/v1/unifi/controllers/${edge.id}`, {
+    url: "https://192.0.2.1",
+    api_key_secret: "unifi-e2e-key",
+  });
+  const generation = ctrl.generation;
+
+  await edge.postInventory(
+    buildClientsE2eInventory({
+      readId: "r-e2e-1",
+      generation,
+      observedAt: edge.isoMicros(Date.now() - 4_000),
+      laptopName: "Studio Laptop",
+      laptopGroups: [],
+    }),
+  );
+
+  // Bind Main Office LAN -> Default profile using Core's real preview + confirmed apply flow.
+  const bindChange = {
+    upsert: [{ edge: edge.id, generation, object: "net-lan", profile: "default", additional: false }],
+  };
+  const preview = await apiJson(page, "POST", `${core.adminUrl}/api/ui/v1/unifi/preview`, bindChange);
+  const token = preview.edges[0].token;
+  await apiJson(page, "POST", `${core.adminUrl}/api/ui/v1/unifi/bindings?token=${encodeURIComponent(token)}`, bindChange);
+
+  const initialStatus = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/unifi/status`);
+  const expectedAssignmentId = initialStatus.edges.find((item) => item.edge === edge.id)?.assignment;
+  assert.ok(expectedAssignmentId, "binding save must issue a UniFi assignment");
+
+  const initialManifest = await waitUntil("initial UniFi assignment lease", async () => {
+    const m = await edge.fetchManifest();
+    return m?.assignment?.id === expectedAssignmentId ? m : null;
+  });
+  edge.sendHeartbeat({ have: { assignment: initialManifest.assignment } });
+  await waitUntil("initial UniFi status active", async () => {
+    const st = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/unifi/status`);
+    const e = st.edges.find((item) => item.edge === edge.id);
+    return e?.ready && e?.state === "active" && e?.applied === expectedAssignmentId ? e : null;
+  });
+
+  // Post synthetic DNS queries for Studio Laptop and Hallway AP plus an active temporary allow on Studio Laptop.
+  const nowMs = Date.now() - 30_000;
+  const configShort = initialManifest.config.slice(0, 16);
+  const makeQuery = (seq, atMs, device, mac, qname, decision, extra = {}) => ({
+    t: "q",
+    ts: edge.isoMicros(atMs),
+    boot: "boot-e2e-1",
+    seq,
+    listener: "lan-dns",
+    proto: "udp",
+    source_addr: "192.0.2.11",
+    device,
+    mac,
+    network: "net-lan",
+    profile: "default",
+    selected: "network_profile",
+    qname,
+    qtype: "A",
+    do: false,
+    rcode: "NOERROR",
+    decision,
+    reason: null,
+    answers: decision === "allow" ? ["192.0.2.50"] : ["0.0.0.0"],
+    targets: [],
+    truncated: false,
+    cname: [],
+    lookups: [],
+    upstream: null,
+    fw: null,
+    us: { total: 20, filter: 4 },
+    versions: { config: configShort, bundles: {} },
+    ...extra,
+  });
+  await edge.postLogs([
+    makeQuery(1, nowMs, "02:aa:bb:cc:00:11", "02:aa:bb:cc:00:11", "docs.example", "allow"),
+    makeQuery(2, nowMs + 1000, "02:aa:bb:cc:00:11", "02:aa:bb:cc:00:11", "ads.example", "block"),
+    makeQuery(3, nowMs + 2000, "02:aa:bb:cc:00:02", "02:aa:bb:cc:00:02", "ap-check.example", "allow", {
+      source_addr: "192.0.2.2",
+    }),
+    {
+      t: "allow",
+      ts: edge.isoMicros(nowMs + 3000),
+      boot: "boot-e2e-1",
+      seq: 4,
+      action: "created",
+      allow_id: "a-e2e-1",
+      source_addr: "192.0.2.11",
+      device: "02:aa:bb:cc:00:11",
+      profile: "default",
+      kind: "dns",
+      target: "ads.example",
+      expires_at: edge.isoMicros(Date.now() + 3_600_000),
+      via: "extension",
+    },
+  ]);
+
+  await waitUntil("observed client logs and active temp allow", async () => {
+    const devs = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/devices?per_edge=true&window=24h`);
+    const allows = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/temp-allows?state=active`);
+    return devs.items.some((d) => d.id === "c-laptop") && allows.items.some((a) => a.allow_id === "a-e2e-1");
+  });
+
+  // 1. Open /clients: verify Studio Laptop & Lab Tablet appear, Hallway AP is excluded, and named-only access is shown.
+  await page.goto(`${core.adminUrl}/clients`);
+  await page.getByRole("heading", { name: "Client Devices", level: 1 }).waitFor();
+  const laptopRow = page.locator("main.workspace tbody tr", { hasText: "Studio Laptop" }).first();
+  const tabletRow = page.locator("main.workspace tbody tr", { hasText: "Lab Tablet" }).first();
+  await laptopRow.waitFor({ state: "visible" });
+  await tabletRow.waitFor({ state: "visible" });
+  assert.equal(
+    await page.locator("main.workspace tbody tr", { hasText: "Hallway AP" }).count(),
+    0,
+    "Known UniFi AP must stay excluded from Client Devices",
+  );
+  await tabletRow.getByText(/Work Profile/).waitFor({ state: "visible" });
+
+  // Open Lab Tablet to verify named-only access (ordinary DNS refused, named Work Profile permitted).
+  await tabletRow.locator("a.row-link").click();
+  const inspector = page.locator("aside.inspector");
+  await inspector.waitFor({ state: "visible" });
+  await inspector.getByText("Work Profile").first().waitFor({ state: "visible" });
+  await inspector.getByRole("button", { name: "Close details" }).click();
+  await inspector.waitFor({ state: "detached" });
+
+  // 2. Open Studio Laptop: verify Overview, temporary access Queries link + confirmation Cancel/Confirm, Activity, and related links.
+  await laptopRow.locator("a.row-link").click();
+  await inspector.waitFor({ state: "visible" });
+  await inspector.getByText("studio-laptop.lan").first().waitFor({ state: "visible" });
+  await inspector.getByText("ads.example").first().waitFor({ state: "visible" });
+
+  // Follow temporary allow -> Open in Queries, then return.
+  await inspector.getByRole("link", { name: /Open in Queries/i }).first().click();
+  await page.getByRole("heading", { name: "Queries", level: 1 }).waitFor();
+  await page.getByText("ads.example").first().waitFor({ state: "visible" });
+  await page.goBack();
+  await inspector.waitFor({ state: "visible" });
+
+  // Revoke confirmation: Cancel sends nothing; confirming sends revoke and edge ack removes active allow.
+  await inspector.getByRole("button", { name: "Revoke" }).first().click();
+  const dialog = page.getByRole("dialog");
+  await dialog.waitFor({ state: "visible" });
+  await dialog.getByText("ads.example").first().waitFor({ state: "visible" });
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await dialog.waitFor({ state: "hidden" });
+  const stillActive = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/temp-allows?state=active`);
+  assert.equal(stillActive.items.find((a) => a.allow_id === "a-e2e-1")?.revoke_pending ?? false, false);
+
+  await inspector.getByRole("button", { name: "Revoke" }).first().click();
+  await dialog.waitFor({ state: "visible" });
+  await dialog.getByRole("button", { name: "Revoke allow" }).click();
+  await dialog.waitFor({ state: "hidden" });
+  const revokeReqId = await waitUntil("revoke request in edge manifest", async () => {
+    const m = await edge.fetchManifest();
+    return m?.requests?.revoked_allows?.id ?? null;
+  });
+  edge.sendHeartbeat({ applied: { revoked_allows: revokeReqId } });
+  await edge.postLogs([
+    {
+      t: "allow",
+      ts: edge.isoMicros(Date.now()),
+      boot: "boot-e2e-1",
+      seq: 5,
+      action: "revoked",
+      allow_id: "a-e2e-1",
+      source_addr: "192.0.2.11",
+      device: "02:aa:bb:cc:00:11",
+      profile: "default",
+      kind: "dns",
+      target: "ads.example",
+      expires_at: edge.isoMicros(Date.now() + 3_600_000),
+      via: "ui",
+    },
+  ]);
+  await waitUntil("revoked allow removed from active list", async () => {
+    const active = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/temp-allows?state=active`);
+    return !active.items.some((a) => a.allow_id === "a-e2e-1");
+  });
+
+  // Follow Activity tab: verify observed protection history and queried domains from real Core.
+  await inspector.getByRole("tab", { name: "Activity" }).click();
+  await inspector.getByText("Observed protection history").first().waitFor({ state: "visible" });
+  await inspector.getByText("docs.example").first().waitFor({ state: "visible" });
+
+  // Follow related links (Uplink AP and Network) from Overview and return to Studio Laptop.
+  await inspector.getByRole("tab", { name: "Overview" }).click();
+  await inspector.getByRole("link", { name: /Hallway AP/ }).first().click();
+  await page.getByRole("heading", { name: "UniFi Devices", level: 1 }).waitFor();
+  await inspector.getByText("Hallway AP").first().waitFor({ state: "visible" });
+  await page.goBack();
+  await inspector.waitFor({ state: "visible" });
+
+  await inspector.getByRole("link", { name: /Main Office LAN/ }).first().click();
+  await page.getByRole("heading", { name: "Networks", level: 1 }).waitFor();
+  await inspector.getByText("Main Office LAN").first().waitFor({ state: "visible" });
+  await page.goBack();
+  await inspector.waitFor({ state: "visible" });
+
+  // 3. Edit client alias, reload during pending write, verify controller readback then complete-read confirmation.
+  await inspector.getByRole("tab", { name: "Settings" }).click();
+  const aliasInput = inspector.getByLabel("UniFi client alias");
+  await aliasInput.waitFor({ state: "visible" });
+  await aliasInput.fill("Desk Laptop");
+  await inspector.getByRole("button", { name: "Rename in UniFi" }).click();
+  await inspector.getByText("Queued for gateway").first().waitFor({ state: "visible" });
+
+  // Reload page while rename is still queued in Core.
+  await page.reload();
+  await inspector.waitFor({ state: "visible" });
+  await inspector.getByText("Queued for gateway").first().waitFor({ state: "visible" });
+  assert.equal(await inspector.getByLabel("UniFi client alias").inputValue(), "Desk Laptop");
+  assert.equal(await inspector.getByLabel("UniFi client alias").isDisabled(), true);
+
+  const renameWriteId = await waitUntil("rename write in Core", async () => {
+    const ws = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/unifi/writes?edge=${encodeURIComponent(edge.id)}`);
+    return ws.find((w) => "rename_client" in w.op)?.id ?? null;
+  });
+
+  // Step A: Edge reports targeted controller readback ONLY (no complete read yet).
+  edge.sendHeartbeat({
+    applied: {
+      revoked_allows: revokeReqId,
+      controller_writes: { [renameWriteId]: { state: "verified" } },
+    },
+  });
+  await inspector.getByText("Read back on controller").first().waitFor({ state: "visible" });
+  assert.equal(await inspector.getByLabel("UniFi client alias").isDisabled(), true);
+
+  // Step B: Edge posts complete inventory read confirming Desk Laptop -> UI refreshes inventory & unlocks editor.
+  await edge.postInventory(
+    buildClientsE2eInventory({
+      readId: "r-e2e-2",
+      generation,
+      observedAt: edge.isoMicros(Date.now() - 2_000),
+      laptopName: "Desk Laptop",
+      laptopGroups: [],
+    }),
+  );
+  await page.locator("main.workspace tbody tr", { hasText: "Desk Laptop" }).first().waitFor({ state: "visible" });
+  await page.waitForFunction(
+    () => {
+      const input = document.querySelector('aside.inspector input[aria-label="UniFi client alias"]');
+      return Boolean(input && !input.hasAttribute("disabled"));
+    },
+    null,
+    { timeout: 15_000 },
+  );
+
+  // 4. Edit profile assignment (Work Profile + additional Kids Profile), reload while pending,
+  //    then verify readback -> controller confirmation (Awaiting gateway activation) -> gateway activation separately.
+  await inspector.getByRole("combobox", { name: "Default profile" }).click();
+  await page.getByRole("option", { name: "Work Profile" }).click();
+  await inspector.getByRole("checkbox", { name: /Kids Profile/ }).check();
+  await inspector.getByRole("button", { name: "Queue UniFi change" }).click();
+  await inspector.getByText("Queued for gateway").first().waitFor({ state: "visible" });
+
+  await page.reload();
+  await inspector.waitFor({ state: "visible" });
+  await inspector.getByText("Queued for gateway").first().waitFor({ state: "visible" });
+
+  const profileWriteId = await waitUntil("profile write in Core", async () => {
+    const ws = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/unifi/writes?edge=${encodeURIComponent(edge.id)}`);
+    return ws.find((w) => "set_profiles" in w.op)?.id ?? null;
+  });
+
+  // Step A: Edge reports controller readback without complete inventory read yet.
+  edge.sendHeartbeat({
+    applied: {
+      revoked_allows: revokeReqId,
+      controller_writes: {
+        [renameWriteId]: { state: "verified" },
+        [profileWriteId]: { state: "verified" },
+      },
+    },
+  });
+  await inspector.getByText("Read back on controller").first().waitFor({ state: "visible" });
+
+  // Step B: Complete inventory read confirms Work + Kids on controller, while edge still runs the OLD assignment lease.
+  await edge.postInventory(
+    buildClientsE2eInventory({
+      readId: "r-e2e-3",
+      generation,
+      observedAt: edge.isoMicros(Date.now()),
+      laptopName: "Desk Laptop",
+      laptopGroups: ["g-def-work", "g-allow-kids"],
+    }),
+  );
+  const nextManifest = await waitUntil("updated UniFi assignment lease", async () => {
+    const m = await edge.fetchManifest();
+    return m?.assignment?.id && m.assignment.id !== initialManifest.assignment.id ? m : null;
+  });
+  await inspector.getByText("Awaiting gateway activation").first().waitFor({ state: "visible" });
+
+  // Step C: Edge activates the new assignment lease -> UI updates from Awaiting gateway activation to Active on gateway.
+  edge.sendHeartbeat({
+    have: { assignment: nextManifest.assignment },
+    applied: {
+      revoked_allows: revokeReqId,
+      controller_writes: {
+        [renameWriteId]: { state: "verified" },
+        [profileWriteId]: { state: "verified" },
+      },
+    },
+  });
+  await inspector.getByText("Active on gateway").first().waitFor({ state: "visible" });
+
+  const unexpectedErrors = errors.filter((e) => !/status of 401 \(/.test(e));
+  assert.deepEqual(unexpectedErrors, [], `Unexpected console/page errors: ${JSON.stringify(unexpectedErrors)}`);
 });
