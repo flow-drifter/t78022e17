@@ -24,6 +24,13 @@
 //!   `GET allow-grants` reports `allow_state: revoke_pending` (then `revoked`) matching
 //!   `GET temp-allows`. Its id is the allow's id, so the edge never makes it twice and
 //!   `GET temp-allows` lists the allow once the edge logs it.
+//! - **Refused** by the edge (`applied.grants` code, final: the edge acts on a grant once) or by
+//!   core when a profile or UniFi change leaves a waiting grant unpermitted ([`recheck_pending_in`]).
+//!   A gateway may have made the allow from an earlier object before core's refusal reached it;
+//!   once it reports so (`applied.grants: made` or an allow record), a core-refused grant is
+//!   `made` like any other, its refusal and `temporary_allow_refused` alert withdrawn
+//!   ([`gateway_made_core_refused`]). The allow then answers to the edge's own re-check after it
+//!   activates the changed config, as every made allow does.
 //! - **Read** with `GET allow-grants` (`requested`, `made`, `refused`, `expired`, `revoked`).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -522,6 +529,11 @@ struct RefusalMeta<'a> {
     code: &'a str,
 }
 
+/// The `temporary_allow_refused` alert's key for grant `grant_id` of `edge`.
+fn refusal_key(edge: &str, grant_id: &str) -> String {
+    format!("temporary_allow_refused:{edge}:{grant_id}")
+}
+
 fn raise_refusal_alert_in(
     tx: &Transaction<'_>,
     alerts: &Alerts,
@@ -536,7 +548,7 @@ fn raise_refusal_alert_in(
     let spec = RaiseSpec::new(
         "temporary_allow_refused",
         Severity::Warning,
-        format!("temporary_allow_refused:{}:{}", m.edge, m.grant_id),
+        refusal_key(m.edge, m.grant_id),
         format!("Temporary allow refused for {subject} on {}", m.edge_name),
         json!({
             "edge": m.edge,
@@ -564,8 +576,9 @@ struct AckGrantMeta {
 
 /// What an edge reported of its grants (`applied.grants`): each still `requested` becomes
 /// `made` or `refused`, and a `revoked` grant reported `made` (cancelled before delivery while
-/// the gateway activated it in flight) becomes `made` while preserving `revoked_at`. Refusals
-/// raise a `temporary_allow_refused` alert linked via `alert_id`. True when any grant changed.
+/// the gateway activated it in flight) becomes `made` while preserving `revoked_at`, as does a
+/// grant core refused meanwhile ([`gateway_made_core_refused`]). Refusals raise a
+/// `temporary_allow_refused` alert linked via `alert_id`. True when any grant changed.
 pub fn ack(
     tx: &Transaction<'_>,
     alerts: &Alerts,
@@ -582,7 +595,7 @@ pub fn ack(
                 "UPDATE edge_grants SET state = 'made', reported_at = coalesce(reported_at, ?3)
                  WHERE edge_id = ?1 AND grant_id = ?2 AND state IN ('requested', 'revoked')",
                 params![edge, id, now],
-            )?
+            )? + usize::from(gateway_made_core_refused(tx, alerts, edge, id, now, ch)?)
         } else {
             let meta = tx
                 .query_row(
@@ -601,7 +614,7 @@ pub fn ack(
                 )
                 .optional()?;
             let updated = tx.execute(
-                "UPDATE edge_grants SET state = 'refused', refusal = ?3, reported_at = ?4
+                "UPDATE edge_grants SET state = 'refused', refusal = ?3, refused_by = 'edge', reported_at = ?4
                  WHERE edge_id = ?1 AND grant_id = ?2 AND state = 'requested'",
                 params![edge, id, what, now],
             )?;
@@ -1027,7 +1040,7 @@ pub fn recheck_pending_in(
         match evaluate_pending_grant(row, model, &inputs, &mut issued_by_edge, now) {
             PendingDecision::Refuse(code) => {
                 if tx.execute(
-                    "UPDATE edge_grants SET state = 'refused', refusal = ?3, reported_at = ?4
+                    "UPDATE edge_grants SET state = 'refused', refusal = ?3, refused_by = 'core', reported_at = ?4
                      WHERE edge_id = ?1 AND grant_id = ?2 AND state = 'requested'",
                     params![row.edge_id, row.grant_id, code, now_s],
                 )? > 0
@@ -1226,14 +1239,45 @@ pub(crate) struct LoggedOutcome {
     pub state_changed: bool,
 }
 
+/// The gateway reports it made grant `id` (`applied.grants: made` or an allow record) that core
+/// refused on a profile or UniFi change while it waited: the gateway had made it from an earlier
+/// object before the refusal reached it. The allow exists, so the grant is `made` (reported now),
+/// and core's refusal never took effect: its code goes and its `temporary_allow_refused` alert is
+/// deleted, as if core had heard of the allow first. The edge's re-check after it activates the
+/// changed config then governs the allow, as it does every made allow. A grant the edge refused
+/// stays refused. True when the grant changed.
+fn gateway_made_core_refused(
+    tx: &Transaction<'_>,
+    alerts: &Alerts,
+    edge: &str,
+    id: &str,
+    now: &str,
+    ch: &mut Changes,
+) -> rusqlite::Result<bool> {
+    let n = tx.execute(
+        "UPDATE edge_grants SET state = 'made', refusal = NULL, refused_by = NULL, alert_id = NULL,
+            reported_at = ?3
+         WHERE edge_id = ?1 AND grant_id = ?2 AND state = 'refused' AND refused_by = 'core'",
+        params![edge, id, now],
+    )?;
+    if n == 0 {
+        return Ok(false);
+    }
+    alerts.delete_by_key_in(tx, &refusal_key(edge, id), ch)?;
+    Ok(true)
+}
+
 /// The edge logged allow `allow_id` (`created` or `changed`): a grant of that id still
 /// `requested` or `revoked` (cancelled before delivery while the gateway activated it in flight)
-/// becomes `made`, preserving `revoked_at` and any earlier `reported_at`.
+/// becomes `made`, preserving `revoked_at` and any earlier `reported_at`, as does one core
+/// refused meanwhile ([`gateway_made_core_refused`]).
 pub(crate) fn logged_activation(
     tx: &Transaction<'_>,
+    alerts: &Alerts,
     edge: &str,
     allow_id: &str,
     now: &str,
+    ch: &mut Changes,
 ) -> rusqlite::Result<LoggedOutcome> {
     let was_requested: bool = tx
         .query_row(
@@ -1247,7 +1291,7 @@ pub(crate) fn logged_activation(
         "UPDATE edge_grants SET state = 'made', reported_at = coalesce(reported_at, ?3)
          WHERE edge_id = ?1 AND grant_id = ?2 AND state IN ('requested', 'revoked')",
         params![edge, allow_id, now],
-    )?;
+    )? + usize::from(gateway_made_core_refused(tx, alerts, edge, allow_id, now, ch)?);
     Ok(LoggedOutcome {
         manifest_changed: was_requested && updated > 0,
         state_changed: updated > 0,
@@ -1255,17 +1299,24 @@ pub(crate) fn logged_activation(
 }
 
 /// The edge logged a terminal end (`revoked` or `expired`) for `allow_id`: records `ended_at` and
-/// `end_action` on any non-refused grant of that id and transitions `requested` or `revoked` to
-/// `made` so the manifest stops listing it and `GET allow-grants` reflects the terminal state even
-/// after `temp_allows` retention or pruning. True when the grant left `requested` so
+/// `end_action` on any grant of that id the edge did not refuse and transitions `requested`,
+/// `revoked` or core-refused ([`gateway_made_core_refused`]) to `made` so the manifest stops
+/// listing it and `GET allow-grants` reflects the terminal state even after `temp_allows`
+/// retention or pruning. True when the grant left `requested` so
 /// `manifest.requests.granted_allows` must update.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "an end record's fields, and the alerts a withdrawn core refusal deletes"
+)]
 pub(crate) fn logged_end(
     tx: &Transaction<'_>,
+    alerts: &Alerts,
     edge: &str,
     allow_id: &str,
     end_action: &str,
     ended_at: &str,
     now: &str,
+    ch: &mut Changes,
 ) -> rusqlite::Result<bool> {
     let prev: Option<String> = tx
         .query_row(
@@ -1277,7 +1328,7 @@ pub(crate) fn logged_end(
     let Some(prev) = prev else {
         return Ok(false);
     };
-    if prev == "refused" {
+    if prev == "refused" && !gateway_made_core_refused(tx, alerts, edge, allow_id, now, ch)? {
         return Ok(false);
     }
     let updated = tx.execute(

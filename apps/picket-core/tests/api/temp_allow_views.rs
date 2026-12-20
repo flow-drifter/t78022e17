@@ -1751,3 +1751,334 @@ async fn cancel_before_delivery_race_reconciles_views_preserves_revoke_and_survi
         "super-late created after retention must never revive ended/revoked grants: {ta_post_ret}"
     );
 }
+
+/// Issue #1433: core refuses a waiting grant on a policy change (`self_service: false`) after the
+/// gateway made it from an earlier object. Once the gateway reports so (an allow record or
+/// `applied.grants: made`), `GET allow-grants` (the Query Inspector's view) agrees with
+/// `GET temp-allows`: the grant is `made`, its refusal and `temporary_allow_refused` alert are
+/// withdrawn, an operator's cancel stays pending, an end-only report ends it, and the gateway's
+/// own config re-check then ends the allows. A grant the gateway itself refused stays refused,
+/// nothing re-enters `granted_allows`, and duplicate reports and retention change nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn core_refusal_of_a_grant_the_gateway_made_in_flight_reconciles_every_view() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = common::logs::Setup::new_at(None, &time).await;
+    s.c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    let c = &s.c;
+    let edge = s.edge.id.clone();
+
+    let r = common::bundles::ui(c, reqwest::Method::PUT, "/settings")
+        .json(&json!({"retention": {"short_term": "1d"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
+    let set_p1 = |self_service: bool| async move {
+        common::bundles::put_entity(
+            c,
+            "profiles",
+            "p1",
+            json!({
+                "id": "p1", "name": "Home", "block": ["b1"],
+                "ttl": {"min": 30, "max": 120},
+                "temporary_allows": {"self_service": self_service, "ips": true, "max_duration": "3d"}
+            }),
+        )
+        .await;
+    };
+    set_p1(true).await;
+    common::unifi::assign(c, &s.edge, "p1", &[]).await;
+
+    let names = [
+        "flight-created.example",
+        "flight-heartbeat.example",
+        "flight-end-only.example",
+        "flight-cancelled.example",
+        "gateway-refused.example",
+    ];
+    let at = time.now() - jiff::SignedDuration::from_secs(1);
+    let mut blocks = Vec::new();
+    for (seq, name) in (1u64..).zip(names) {
+        let mut b = s.block("b1", seq, at, name, name);
+        b["mac"] = json!(common::unifi::CLIENT);
+        b["device"] = json!(common::unifi::CLIENT);
+        b["network"] = json!("lan");
+        b["reason"]["block_id"] = json!(format!("blk-{seq}"));
+        blocks.push(b);
+    }
+    s.post(blocks).await;
+    let (_, logs) = get(c, "/logs?limit=10").await;
+    let id_of = |qname: &str| {
+        logs["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["qname"] == qname)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let grant_for = |record: String| {
+        let edge_id = edge.clone();
+        async move {
+            let (st, v) = common::unifi::send_ui(
+                c,
+                reqwest::Method::POST,
+                &format!("/edges/{edge_id}/allows"),
+                Some(json!({"record": record, "duration_s": 3 * 24 * 3600})),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{v}");
+            v["grant"]["id"].as_str().unwrap().to_string()
+        }
+    };
+    // The Query Inspector reads a record's grants.
+    let inspected = |gid: &str, name: &str| {
+        let enc = id_of(name).replace(':', "%3A");
+        let gid = gid.to_owned();
+        async move {
+            let (st, v) = get(c, &format!("/allow-grants?record={enc}")).await;
+            assert_eq!(st, StatusCode::OK, "{v}");
+            v["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|g| g["id"] == gid.as_str())
+                .cloned()
+                .unwrap()
+        }
+    };
+    let temp_allow = |gid: &str, state: &str| {
+        let q = format!("/temp-allows?state={state}&edge={edge}");
+        let gid = gid.to_owned();
+        async move {
+            let (st, v) = get(c, &q).await;
+            assert_eq!(st, StatusCode::OK, "{v}");
+            v["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|a| a["allow_id"] == gid.as_str())
+                .cloned()
+        }
+    };
+    let refusal_alerts = || async {
+        let (st, v) = get(c, "/alerts?kind=temporary_allow_refused").await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["dedupe_key"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let manifest = || async {
+        let cur = c.state.edges.publisher.current(&edge).unwrap().id.clone();
+        let body: String = s
+            .scalar_core(&format!(
+                "SELECT body_json FROM edge_manifests WHERE manifest_id = '{cur}'"
+            ))
+            .await;
+        serde_json::from_str::<Value>(&body).unwrap()
+    };
+    let listed = |m: &Value, list: &str, gid: &str| {
+        let arr = if list == "granted_allows" {
+            &m["requests"]["granted_allows"]
+        } else {
+            &m["requests"]["revoked_allows"]["allows"]
+        };
+        arr.as_array()
+            .is_some_and(|a| a.iter().any(|g| g == gid || g["id"] == gid))
+    };
+    let allow_log = |seq: u64, action: &str, via: &str, id: &str, target: &str, expires: Timestamp| {
+        json!({
+            "t": "allow", "ts": ts(time.now()), "boot": "b1", "seq": seq,
+            "action": action, "allow_id": id,
+            "source_addr": "192.0.2.20", "device": common::unifi::CLIENT,
+            "kind": "dns", "target": target, "profile": "p1",
+            "expires_at": ts(expires), "via": via
+        })
+    };
+
+    let [n_a, n_b, n_c, n_d, n_e] = names;
+    let g_a = grant_for(id_of(n_a)).await;
+    let g_b = grant_for(id_of(n_b)).await;
+    let g_c = grant_for(id_of(n_c)).await;
+    let g_d = grant_for(id_of(n_d)).await;
+    let g_e = grant_for(id_of(n_e)).await;
+    until("every grant listed in the manifest (M1)", || async {
+        let m = manifest().await;
+        [&g_a, &g_b, &g_c, &g_d, &g_e]
+            .iter()
+            .all(|g| listed(&m, "granted_allows", g))
+    })
+    .await;
+    let expires = time.now() + jiff::SignedDuration::from_hours(72);
+
+    // Negative: the gateway refuses `g_e` itself (`limit`).
+    let (mut ws, _) = s.edge.session(hello("b1")).await;
+    let mut hb = heartbeat("b1", time.now(), 3000, 0);
+    hb["applied"] = json!({"grants": {g_e.clone(): "limit"}});
+    send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    until("the gateway's refusal of g_e", || async {
+        inspected(&g_e, n_e).await["state"] == "refused"
+    })
+    .await;
+
+    // Core refuses the other four on a policy change and publishes M2 without them.
+    set_p1(false).await;
+    for (g, n) in [(&g_a, n_a), (&g_b, n_b), (&g_c, n_c), (&g_d, n_d)] {
+        let row = inspected(g, n).await;
+        assert_eq!(row["state"], "refused", "{row}");
+        assert_eq!(row["refusal"], "bypass_off", "{row}");
+        assert!(row["alert_id"].is_i64(), "{row}");
+    }
+    let key = |g: &str| format!("temporary_allow_refused:{edge}:{g}");
+    let alerts = refusal_alerts().await;
+    for g in [&g_a, &g_b, &g_c, &g_d, &g_e] {
+        assert!(alerts.contains(&key(g)), "{g}: {alerts:?}");
+    }
+    // An operator cancels `g_d` after the refusal.
+    let (st, v) = common::unifi::send_ui(
+        c,
+        reqwest::Method::POST,
+        &format!("/edges/{edge}/allows/{g_d}/revoke"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    // The gateway's reports from M1 arrive late: `created` for `g_a` and `g_d`, only the config
+    // re-check's end for `g_c`, and `applied.grants: made` for `g_b` (and, out of turn, `g_e`).
+    s.post(vec![
+        allow_log(20, "created", "core", &g_a, n_a, expires),
+        allow_log(21, "created", "core", &g_d, n_d, expires),
+        allow_log(22, "revoked", "config", &g_c, n_c, expires),
+    ])
+    .await;
+    let mut hb = heartbeat("b1", time.now(), 6000, 0);
+    hb["applied"] = json!({"grants": {g_b.clone(): "made", g_e.clone(): "made"}});
+    send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    until("g_b reconciled from applied.grants", || async {
+        inspected(&g_b, n_b).await["state"] == "made"
+    })
+    .await;
+
+    for (g, n, allow_state) in [
+        (&g_a, n_a, "active"),
+        (&g_b, n_b, "active"),
+        (&g_c, n_c, "ended"),
+        (&g_d, n_d, "revoke_pending"),
+    ] {
+        let row = inspected(g, n).await;
+        assert_eq!(row["state"], "made", "{row}");
+        assert_eq!(row["allow_state"], allow_state, "{row}");
+        assert!(row["refusal"].is_null(), "{row}");
+        assert!(row["alert_id"].is_null(), "{row}");
+    }
+    let a_live = temp_allow(&g_a, "active")
+        .await
+        .expect("g_a is active on the gateway");
+    assert_eq!(a_live["state"], "active", "{a_live}");
+    let d_live = temp_allow(&g_d, "active")
+        .await
+        .expect("g_d is active until the revoke lands");
+    assert_eq!(d_live["revoke_pending"], true, "{d_live}");
+    assert!(temp_allow(&g_c, "active").await.is_none());
+    assert!(temp_allow(&g_c, "recent").await.is_some());
+
+    // The gateway's own refusal is final.
+    let e_row = inspected(&g_e, n_e).await;
+    assert_eq!(e_row["state"], "refused", "{e_row}");
+    assert_eq!(e_row["refusal"], "limit", "{e_row}");
+    assert!(e_row["alert_id"].is_i64(), "{e_row}");
+    let alerts = refusal_alerts().await;
+    assert_eq!(
+        alerts,
+        vec![key(&g_e)],
+        "only the gateway's refusal keeps its alert"
+    );
+
+    // No new access: none re-enters `granted_allows`; the cancel stays on the revoke list.
+    until("M3 carries g_d's revoke", || async {
+        listed(&manifest().await, "revoked_allows", &g_d)
+    })
+    .await;
+    let m = manifest().await;
+    for g in [&g_a, &g_b, &g_c, &g_d, &g_e] {
+        assert!(!listed(&m, "granted_allows", g), "{g}: {m}");
+    }
+    for g in [&g_a, &g_b, &g_c] {
+        assert!(!listed(&m, "revoked_allows", g), "{g}: {m}");
+    }
+
+    // The gateway activates M2: its re-check ends `g_a` and `g_b`, and core's revoke ends `g_d`.
+    time.advance(Duration::from_secs(5));
+    s.post(vec![
+        allow_log(23, "revoked", "config", &g_a, n_a, expires),
+        allow_log(24, "revoked", "config", &g_b, n_b, expires),
+        allow_log(25, "revoked", "core", &g_d, n_d, expires),
+        // Duplicates and a late `created` change nothing.
+        allow_log(26, "created", "core", &g_a, n_a, expires),
+        allow_log(27, "revoked", "config", &g_c, n_c, expires),
+    ])
+    .await;
+    for (g, n, allow_state) in [
+        (&g_a, n_a, "ended"),
+        (&g_b, n_b, "ended"),
+        (&g_c, n_c, "ended"),
+        (&g_d, n_d, "revoked"),
+    ] {
+        let row = inspected(g, n).await;
+        assert_eq!(row["state"], "made", "{row}");
+        assert_eq!(row["allow_state"], allow_state, "{row}");
+        assert!(temp_allow(g, "active").await.is_none(), "{g}");
+    }
+    let mut hb = heartbeat("b1", time.now(), 9000, 0);
+    hb["applied"] = json!({"grants": {g_a.clone(): "made", g_e.clone(): "made"}});
+    send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    until("the duplicate heartbeat applied", || async {
+        let applied: String = s
+            .scalar_core(&format!(
+                "SELECT coalesce(applied_json, '') FROM edge_status WHERE edge_id = '{edge}'"
+            ))
+            .await;
+        applied.contains(&format!("\"{g_a}\":\"made\""))
+    })
+    .await;
+
+    // Past `temp_allows` retention, the grants keep their ends, never come back active, and no
+    // refusal alert returns for them.
+    drop(ws);
+    time.step_wall(jiff::SignedDuration::from_hours(25));
+    common::logs::run_retention(c).await;
+    assert_eq!(
+        s.scalar_core::<i64>("SELECT count(*) FROM temp_allows").await,
+        0,
+        "every ended temp_allows row goes with 1d retention"
+    );
+    // A late `created` for an ended grant, and an end record for the grant the gateway refused.
+    s.post(vec![
+        allow_log(28, "created", "core", &g_b, n_b, expires),
+        allow_log(29, "revoked", "config", &g_e, n_e, expires),
+    ])
+    .await;
+    for (g, n, allow_state) in [
+        (&g_a, n_a, "ended"),
+        (&g_b, n_b, "ended"),
+        (&g_c, n_c, "ended"),
+        (&g_d, n_d, "revoked"),
+    ] {
+        let row = inspected(g, n).await;
+        assert_eq!(row["state"], "made", "{row}");
+        assert_eq!(row["allow_state"], allow_state, "{row}");
+        assert!(row["alert_id"].is_null(), "{row}");
+        assert!(temp_allow(g, "active").await.is_none(), "{g}");
+    }
+    let e_row = inspected(&g_e, n_e).await;
+    assert_eq!(e_row["state"], "refused", "{e_row}");
+    assert_eq!(e_row["refusal"], "limit", "{e_row}");
+    assert!(e_row["alert_id"].is_i64(), "{e_row}");
+    assert_eq!(refusal_alerts().await, vec![key(&g_e)]);
+}

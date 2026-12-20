@@ -210,9 +210,12 @@ pub struct Schema {
 /// Version 78: `bundles.trial_start_revision` protects edited trial bundles during profile cleanup.
 /// Version 79: `edge_grants.ended_at` and `edge_grants.end_action` preserve gateway-reported
 /// terminal ends past `temp_allows` retention and ended-row pruning (#1422).
+/// Version 80: `edge_grants.refused_by` tells core's policy refusal of a waiting grant from the
+/// gateway's own refusal, so a gateway report that it made the allow in flight reconciles only
+/// the former (#1433).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 79,
+    version: 80,
     sql: CORE_SQL,
 };
 
@@ -1506,8 +1509,8 @@ CREATE INDEX temp_allows_edge_ended ON temp_allows(edge_id, ended_at, allow_id);
 
 -- Temporary allows core asked an edge to make (UI need A-26, edges::grants): rendered in the
 -- edge's `granted_allows` while `requested` and before `expires_at`. `made` once the edge reports
--- it (`applied.grants`, or the allow record under the grant's id), `refused` with the edge's
--- `refusal` code; a grant core stopped listing is `expired` or `revoked` by the times beside it.
+-- it (`applied.grants`, or the allow record under the grant's id), `refused` with the edge's or
+-- core's `refusal` code (`refused_by`); a grant core stopped listing is `expired` or `revoked` by the times beside it.
 -- `record_id`: the query record whose block it lifts (one live grant per record).
 CREATE TABLE edge_grants (
     edge_id TEXT NOT NULL,
@@ -1526,6 +1529,10 @@ CREATE TABLE edge_grants (
     expires_at TEXT NOT NULL,
     state TEXT NOT NULL,
     refusal TEXT,
+    -- Who refused it: 'edge' (its `applied.grants` code) or 'core' (a profile or UniFi change
+    -- while it waited). A gateway that made a core-refused grant before the refusal reached it
+    -- reports the allow, and the grant becomes `made`; a gateway's refusal is final.
+    refused_by TEXT CHECK (refused_by IN ('core', 'edge')),
     alert_id INTEGER,
     reported_at TEXT,
     -- When it was revoked: kept on the grant, since the revoke's temp_allows row goes with
