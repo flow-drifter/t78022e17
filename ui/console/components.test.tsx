@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import type { Chart } from "../src/api/types";
 import { PASSWORD_CONTROL_HINT } from "../src/lib/password";
-import { buildEdgePerformance, chartIntervals } from "../src/features/status/metrics";
+import { buildCoreResources, buildEdgePerformance, chartIntervals } from "../src/features/status/metrics";
 import { Administration, Diagnostics } from "./administration";
 import { BrowserIntegration } from "./browser";
 import { ChartBars, interval as formatInterval, type ChartPoint } from "./charts";
@@ -19,7 +19,7 @@ import { TimePicker } from "./period";
 import { ListSearch } from "./primitives";
 import { ProviderOverview } from "./providers";
 import { Backup, LanCA } from "./recovery";
-import { EdgePerformanceView } from "./resource-charts";
+import { CorePerformance, EdgePerformanceView } from "./resource-charts";
 import { revealSetting } from "./setting-search";
 import { TestResult } from "./shared";
 import { SystemStatus } from "./status";
@@ -1118,6 +1118,340 @@ describe("chart ranges, status windows, and queue labels", () => {
     for (const header of headers) {
       expect(header).toHaveAttribute("scope", "col");
     }
+  });
+
+  it("renders amber and blue chart thresholds in CorePerformance and EdgePerformanceView and exposes them on keyboard focus", () => {
+    const mib = 1024 * 1024;
+    const gib = 1024 * 1024 * 1024;
+    const b0 = Date.parse("2026-12-19T08:00:00Z");
+    const b1 = Date.parse("2026-12-19T08:15:00Z");
+    const b2 = Date.parse("2026-12-19T08:30:00Z");
+    const range: TimeSpan = { from: b0, to: b2 };
+
+    const coreChart = makeChart(900, b0, b2, [
+      { name: "core_host_cpu_busy_ratio", labels: {}, edge: null, points: [[b0 / 1000, 0.25], [b1 / 1000, 0.3]] },
+      { name: "core_host_cpu_count", labels: {}, edge: null, points: [[b0 / 1000, 4], [b1 / 1000, 4]] },
+      { name: "core_cpu_ms", labels: {}, edge: null, points: [[b0 / 1000, 180_000], [b1 / 1000, 216_000]] },
+      { name: "core_host_mem_size", labels: {}, edge: null, points: [[b0 / 1000, 8192 * mib], [b1 / 1000, 8192 * mib]] },
+      { name: "core_host_mem_available", labels: {}, edge: null, points: [[b0 / 1000, 6192 * mib], [b1 / 1000, 6092 * mib]] },
+      { name: "core_rss", labels: {}, edge: null, points: [[b0 / 1000, 512 * mib], [b1 / 1000, 600 * mib]] },
+      { name: "core_cgroup_mem_limit", labels: {}, edge: null, points: [[b0 / 1000, 1024 * mib], [b1 / 1000, 1024 * mib]] },
+      { name: "core_disk_size", labels: {}, edge: null, points: [[b0 / 1000, 100 * gib], [b1 / 1000, 100 * gib]] },
+      { name: "core_disk_free", labels: {}, edge: null, points: [[b0 / 1000, 50 * gib], [b1 / 1000, 45 * gib]] },
+      { name: "core_disk_used", labels: {}, edge: null, points: [[b0 / 1000, 12 * gib], [b1 / 1000, 14 * gib]] },
+    ]);
+    const coreIntervals = chartIntervals(coreChart, range, { completedOnly: true, now: b2 });
+    const coreSummary = buildCoreResources(coreChart, coreIntervals);
+
+    render(
+      <CorePerformance
+        summary={coreSummary}
+        diskAlert={{
+          kind: "low_disk",
+          freeThresholdBytes: 10 * gib,
+          usedThresholdBytes: 90 * gib,
+          source: "default",
+          delay: null,
+          openAlert: undefined,
+        }}
+        range={range}
+      />,
+    );
+
+    // Default view shows amber low-disk threshold on Host Disk used and omits blue memory limit on Host Memory.
+    const diskSlider = screen.getByRole("slider", { name: "Host Disk used" });
+    const amberThreshold = diskSlider.querySelector<HTMLElement>(".chart-threshold.amber");
+    expect(amberThreshold).not.toBeNull();
+    expect(amberThreshold).toHaveAttribute("title", "Low-disk alert threshold (10.0 GiB free)");
+    expect(amberThreshold?.getAttribute("style")).toMatch(/min\((?:calc\()?100% - 1\.5px\)?, 100%\)/);
+    expect(diskSlider).toHaveAttribute("aria-description", "Low-disk alert threshold (10.0 GiB free)");
+
+    const hostMemSlider = screen.getByRole("slider", { name: "Host Memory" });
+    expect(hostMemSlider.querySelector(".chart-threshold.blue")).toBeNull();
+    expect(hostMemSlider).not.toHaveAttribute("aria-description");
+
+    // Isolating "Picket Core" via the native filter button switches to the blue container memory limit.
+    const coreFilterBtn = screen.getByRole("button", { name: "Picket Core" });
+    expect(coreFilterBtn.tagName).toBe("BUTTON");
+    expect(coreFilterBtn).toHaveAttribute("type", "button");
+    act(() => coreFilterBtn.focus());
+    expect(document.activeElement).toBe(coreFilterBtn);
+    fireEvent.click(coreFilterBtn);
+
+    const coreMemSlider = screen.getByRole("slider", { name: "Picket Core Memory" });
+    const blueThreshold = coreMemSlider.querySelector<HTMLElement>(".chart-threshold.blue");
+    expect(blueThreshold).not.toBeNull();
+    expect(blueThreshold).toHaveAttribute("title", "Container memory limit (1.0 GiB)");
+    expect(coreMemSlider).toHaveAttribute("aria-description", "Container memory limit (1.0 GiB)");
+    expect(screen.getByRole("slider", { name: "Picket Core Disk used" }).querySelector(".chart-threshold")).toBeNull();
+    expect(screen.getByRole("slider", { name: "Picket Core Disk used" })).not.toHaveAttribute("aria-description");
+
+    cleanup();
+
+    // EdgePerformanceView renders the blue container memory limit when isolating "Picket Edge".
+    const edgeId = "e-home";
+    const edgeChart = makeChart(900, b0, b2, [
+      { name: "host_cpu_busy_ratio", labels: {}, edge: edgeId, points: [[b0 / 1000, 0.2], [b1 / 1000, 0.25]] },
+      { name: "host_cpu_count", labels: {}, edge: edgeId, points: [[b0 / 1000, 2], [b1 / 1000, 2]] },
+      { name: "cpu_ms.edge", labels: {}, edge: edgeId, points: [[b0 / 1000, 90_000], [b1 / 1000, 108_000]] },
+      { name: "cpu_ms.helper", labels: {}, edge: edgeId, points: [[b0 / 1000, 18_000], [b1 / 1000, 18_000]] },
+      { name: "host_mem_size", labels: {}, edge: edgeId, points: [[b0 / 1000, 2048 * mib], [b1 / 1000, 2048 * mib]] },
+      { name: "mem_available", labels: {}, edge: edgeId, points: [[b0 / 1000, 1048 * mib], [b1 / 1000, 1000 * mib]] },
+      { name: "rss", labels: {}, edge: edgeId, points: [[b0 / 1000, 256 * mib], [b1 / 1000, 300 * mib]] },
+      { name: "cgroup_mem.helper_rss", labels: {}, edge: edgeId, points: [[b0 / 1000, 32 * mib], [b1 / 1000, 32 * mib]] },
+      { name: "cgroup_mem_limit", labels: {}, edge: edgeId, points: [[b0 / 1000, 512 * mib], [b1 / 1000, 512 * mib]] },
+    ]);
+    const edgePerf = buildEdgePerformance(edgeChart, edgeId, chartIntervals(edgeChart, range, { completedOnly: true, now: b2 }));
+
+    render(
+      <EdgePerformanceView
+        perf={edgePerf}
+        stepS={900}
+        range={range}
+        online
+        hasReported
+        tail={false}
+        onTailChange={() => {}}
+      />,
+    );
+
+    expect(screen.getByRole("slider", { name: "Router Memory" }).querySelector(".chart-threshold.blue")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Picket Edge" }));
+    const edgeMemSlider = screen.getByRole("slider", { name: "Picket Edge Memory" });
+    const edgeBlueThreshold = edgeMemSlider.querySelector<HTMLElement>(".chart-threshold.blue");
+    expect(edgeBlueThreshold).not.toBeNull();
+    expect(edgeBlueThreshold).toHaveAttribute("title", "Container memory limit (512 MiB)");
+    expect(edgeMemSlider).toHaveAttribute("aria-description", "Container memory limit (512 MiB)");
+  });
+
+  it("supports keyboard navigation on ChartBars across focus, arrows, Home, End, Escape, and active threshold description", () => {
+    const b0 = Date.parse("2026-12-19T08:00:00Z");
+    const stepMs = 15 * 60_000;
+    const points: ChartPoint[] = [10, 25, 40, 60].map((val, i) => ({
+      time: b0 + i * stepMs,
+      end: b0 + (i + 1) * stepMs,
+      total: val,
+      parts: [["mint", val, "Used"]],
+    }));
+
+    render(
+      <ChartBars
+        summary="Host Disk used"
+        unit="Disk used (GiB)"
+        points={points}
+        threshold={{ value: 80, label: "Low-disk alert threshold (20 GiB free)", tone: "amber" }}
+      />,
+    );
+
+    const slider = screen.getByRole("slider", { name: "Host Disk used" });
+    expect(slider).toHaveAttribute("aria-description", "Low-disk alert threshold (20 GiB free)");
+    expect(slider.querySelector(".chart-threshold.amber")).not.toBeNull();
+    expect(slider.querySelector(".bucket.marked")).toBeNull();
+    expect(slider.querySelector(".chart-tip")).toBeNull();
+
+    const buckets = () => Array.from(slider.querySelectorAll(".bucket"));
+
+    fireEvent.focus(slider);
+    expect(slider).toHaveAttribute("aria-valuenow", "1");
+    expect(slider.getAttribute("aria-valuetext")).toContain("Disk used (GiB) 10");
+    expect(buckets()[0]).toHaveClass("marked");
+    expect(slider.querySelector(".chart-tip")).toHaveTextContent("Disk used (GiB)10");
+
+    fireEvent.keyDown(slider, { key: "ArrowRight" });
+    expect(slider).toHaveAttribute("aria-valuenow", "2");
+    expect(slider.getAttribute("aria-valuetext")).toContain("Disk used (GiB) 25");
+    expect(buckets()[1]).toHaveClass("marked");
+    expect(slider.querySelector(".chart-tip")).toHaveTextContent("Disk used (GiB)25");
+
+    fireEvent.keyDown(slider, { key: "End" });
+    expect(slider).toHaveAttribute("aria-valuenow", "4");
+    expect(slider.getAttribute("aria-valuetext")).toContain("Disk used (GiB) 60");
+    expect(buckets()[3]).toHaveClass("marked");
+    expect(slider.querySelector(".chart-tip")).toHaveTextContent("Disk used (GiB)60");
+
+    fireEvent.keyDown(slider, { key: "ArrowLeft" });
+    expect(slider).toHaveAttribute("aria-valuenow", "3");
+    expect(slider.getAttribute("aria-valuetext")).toContain("Disk used (GiB) 40");
+    expect(buckets()[2]).toHaveClass("marked");
+    expect(slider.querySelector(".chart-tip")).toHaveTextContent("Disk used (GiB)40");
+
+    fireEvent.keyDown(slider, { key: "Home" });
+    expect(slider).toHaveAttribute("aria-valuenow", "1");
+    expect(slider.getAttribute("aria-valuetext")).toContain("Disk used (GiB) 10");
+    expect(buckets()[0]).toHaveClass("marked");
+
+    fireEvent.keyDown(slider, { key: "Escape" });
+    expect(slider.querySelector(".bucket.marked")).toBeNull();
+    expect(slider.querySelector(".chart-tip")).toBeNull();
+  });
+
+  it("keeps Picket Edge CPU and memory visible across disabled, recovering, zero-reading, and missing-router-total helper scenarios", () => {
+    const mib = 1024 * 1024;
+    const edgeId = "e-home";
+    const stepS = 60;
+    const t0 = Date.parse("2026-12-19T08:00:00Z");
+    const ts = (i: number) => t0 / 1000 + i * stepS;
+
+    // 1. Disabled / absent firewall helper across the entire range.
+    const disabledRange: TimeSpan = { from: t0, to: t0 + 2 * stepS * 1000 };
+    const disabledChart = makeChart(stepS, disabledRange.from, disabledRange.to, [
+      { name: "host_cpu_busy_ratio", labels: {}, edge: edgeId, points: [[ts(0), 0.2], [ts(1), 0.25]] },
+      { name: "host_cpu_count", labels: {}, edge: edgeId, points: [[ts(0), 2], [ts(1), 2]] },
+      { name: "cpu_ms.edge", labels: {}, edge: edgeId, points: [[ts(0), 6_000], [ts(1), 9_600]] },
+      { name: "host_mem_size", labels: {}, edge: edgeId, points: [[ts(0), 2048 * mib], [ts(1), 2048 * mib]] },
+      { name: "mem_available", labels: {}, edge: edgeId, points: [[ts(0), 1048 * mib], [ts(1), 1048 * mib]] },
+      { name: "rss", labels: {}, edge: edgeId, points: [[ts(0), 200 * mib], [ts(1), 240 * mib]] },
+    ]);
+    const disabledPerf = buildEdgePerformance(
+      disabledChart,
+      edgeId,
+      chartIntervals(disabledChart, disabledRange, { completedOnly: true, now: disabledRange.to }),
+    );
+    render(
+      <EdgePerformanceView
+        perf={disabledPerf}
+        stepS={stepS}
+        range={disabledRange}
+        online
+        hasReported
+        tail={false}
+        onTailChange={() => {}}
+      />,
+    );
+
+    const disabledCpu = screen.getByRole("slider", { name: "Router CPU" });
+    const disabledMem = screen.getByRole("slider", { name: "Router Memory" });
+    fireEvent.focus(disabledCpu);
+    expect(disabledCpu.getAttribute("aria-valuetext")).toContain("CPU (%) 20, Picket Edge 5, Other + helper 15, Firewall helper not reported");
+    fireEvent.focus(disabledMem);
+    expect(disabledMem.getAttribute("aria-valuetext")).toContain("Memory (MiB) 1,000, Picket Edge 200, Other + helper 800, Firewall helper not reported");
+
+    const edgeBtn = screen.getByRole("button", { name: "Picket Edge" });
+    const helperBtn = screen.getByRole("button", { name: "Firewall helper" });
+    const otherBtn = screen.getByRole("button", { name: "Other" });
+
+    // Isolating Picket Edge shows Edge CPU and Memory without gaps.
+    fireEvent.click(edgeBtn);
+    expect(screen.getByRole("slider", { name: "Picket Edge CPU" }).querySelectorAll(".bucket.missing")).toHaveLength(0);
+    expect(screen.getByRole("slider", { name: "Picket Edge Memory" }).querySelectorAll(".bucket.missing")).toHaveLength(0);
+
+    // Combined Picket Edge + Firewall helper must NOT treat absent helper as 0.
+    fireEvent.click(helperBtn);
+    expect(screen.getByText("No cpu readings in this time range.")).toBeInTheDocument();
+    expect(screen.getByText("No memory readings in this time range.")).toBeInTheDocument();
+
+    // Helper-only shows no readings.
+    fireEvent.click(edgeBtn);
+    expect(screen.getByText("No cpu readings in this time range.")).toBeInTheDocument();
+    expect(screen.getByText("No memory readings in this time range.")).toBeInTheDocument();
+
+    // Other-only shows no readings.
+    fireEvent.click(helperBtn);
+    fireEvent.click(otherBtn);
+    expect(screen.getByText("No cpu readings in this time range.")).toBeInTheDocument();
+    expect(screen.getByText("No memory readings in this time range.")).toBeInTheDocument();
+
+    // Combined Picket Edge + Other must NOT treat unmeasured Other as 0.
+    fireEvent.click(edgeBtn);
+    expect(screen.getByText("No cpu readings in this time range.")).toBeInTheDocument();
+    expect(screen.getByText("No memory readings in this time range.")).toBeInTheDocument();
+
+    cleanup();
+
+    // 2. Mixed 5-step timeline on BOTH CPU and Memory:
+    //    step 0: helper absent (disabled/unavailable)
+    //    step 1: helper recovered (> 0)
+    //    step 2: helper truly zero (0)
+    //    step 3: router totals missing, Edge valid, helper absent
+    //    step 4: router totals missing, Edge valid, helper valid (> 0)
+    const mixedRange: TimeSpan = { from: t0, to: t0 + 5 * stepS * 1000 };
+    const mixedChart = makeChart(stepS, mixedRange.from, mixedRange.to, [
+      { name: "host_cpu_busy_ratio", labels: {}, edge: edgeId, points: [[ts(0), 0.2], [ts(1), 0.2], [ts(2), 0.2], [ts(3), null], [ts(4), null]] },
+      { name: "host_cpu_count", labels: {}, edge: edgeId, points: [[ts(0), 2], [ts(1), 2], [ts(2), 2], [ts(3), 2], [ts(4), 2]] },
+      { name: "cpu_ms.edge", labels: {}, edge: edgeId, points: [[ts(0), 6_000], [ts(1), 6_000], [ts(2), 6_000], [ts(3), 7_200], [ts(4), 8_400]] },
+      { name: "cpu_ms.helper", labels: {}, edge: edgeId, points: [[ts(0), null], [ts(1), 1_200], [ts(2), 0], [ts(3), null], [ts(4), 2_400]] },
+      { name: "host_mem_size", labels: {}, edge: edgeId, points: [[ts(0), 2048 * mib], [ts(1), 2048 * mib], [ts(2), 2048 * mib], [ts(3), null], [ts(4), null]] },
+      { name: "mem_available", labels: {}, edge: edgeId, points: [[ts(0), 1048 * mib], [ts(1), 1048 * mib], [ts(2), 1048 * mib], [ts(3), null], [ts(4), null]] },
+      { name: "rss", labels: {}, edge: edgeId, points: [[ts(0), 200 * mib], [ts(1), 200 * mib], [ts(2), 200 * mib], [ts(3), 210 * mib], [ts(4), 220 * mib]] },
+      { name: "cgroup_mem.helper_rss", labels: {}, edge: edgeId, points: [[ts(0), null], [ts(1), 20 * mib], [ts(2), 0], [ts(3), null], [ts(4), 30 * mib]] },
+    ]);
+    const mixedPerf = buildEdgePerformance(
+      mixedChart,
+      edgeId,
+      chartIntervals(mixedChart, mixedRange, { completedOnly: true, now: mixedRange.to }),
+    );
+    render(
+      <EdgePerformanceView
+        perf={mixedPerf}
+        stepS={stepS}
+        range={mixedRange}
+        online
+        hasReported
+        tail={false}
+        onTailChange={() => {}}
+      />,
+    );
+
+    const missingFlags = (name: string) =>
+      Array.from(screen.getByRole("slider", { name }).querySelectorAll(".bucket")).map((el) =>
+        el.classList.contains("missing"),
+      );
+
+    // All-selected: steps 0..2 present, steps 3..4 missing (no router total).
+    expect(missingFlags("Router CPU")).toEqual([false, false, false, true, true]);
+    expect(missingFlags("Router Memory")).toEqual([false, false, false, true, true]);
+    const routerCpu = screen.getByRole("slider", { name: "Router CPU" });
+    fireEvent.focus(routerCpu);
+    expect(routerCpu.getAttribute("aria-valuetext")).toContain("Firewall helper not reported");
+    fireEvent.keyDown(routerCpu, { key: "ArrowRight" });
+    expect(routerCpu.getAttribute("aria-valuetext")).toContain("Picket Edge 5, Firewall helper 1, Other 14");
+    expect(routerCpu.getAttribute("aria-valuetext")).not.toContain("Firewall helper not reported");
+    fireEvent.keyDown(routerCpu, { key: "ArrowRight" });
+    expect(routerCpu.getAttribute("aria-valuetext")).toContain("Picket Edge 5, Firewall helper 0, Other 15");
+    expect(routerCpu.getAttribute("aria-valuetext")).not.toContain("Firewall helper not reported");
+    fireEvent.blur(routerCpu);
+
+    const fEdge = screen.getByRole("button", { name: "Picket Edge" });
+    const fHelper = screen.getByRole("button", { name: "Firewall helper" });
+    const fOther = screen.getByRole("button", { name: "Other" });
+
+    // Process-only ["Picket Edge"]: ALL 5 steps visible on BOTH CPU and Memory (including absent-helper and missing-router steps).
+    fireEvent.click(fEdge);
+    expect(missingFlags("Picket Edge CPU")).toEqual([false, false, false, false, false]);
+    expect(missingFlags("Picket Edge Memory")).toEqual([false, false, false, false, false]);
+
+    // Combined ["Picket Edge", "Firewall helper"]: steps 0 & 3 are missing gaps; steps 1, 2 (zero helper), and 4 (missing router total) are present.
+    fireEvent.click(fHelper);
+    expect(missingFlags("Picket Edge + Firewall helper CPU")).toEqual([true, false, false, true, false]);
+    expect(missingFlags("Picket Edge + Firewall helper Memory")).toEqual([true, false, false, true, false]);
+
+    // Helper-only ["Firewall helper"]: steps 0 & 3 missing; step 2 (truly zero) is NOT missing and reads 0.
+    fireEvent.click(fEdge);
+    expect(missingFlags("Firewall helper CPU")).toEqual([true, false, false, true, false]);
+    expect(missingFlags("Firewall helper Memory")).toEqual([true, false, false, true, false]);
+    const helperCpu = screen.getByRole("slider", { name: "Firewall helper CPU" });
+    fireEvent.focus(helperCpu);
+    fireEvent.keyDown(helperCpu, { key: "ArrowRight" });
+    fireEvent.keyDown(helperCpu, { key: "ArrowRight" });
+    expect(helperCpu.getAttribute("aria-valuetext")).toContain("CPU (%) 0");
+    expect(helperCpu.getAttribute("aria-valuetext")).not.toContain("Data unavailable");
+    const helperMem = screen.getByRole("slider", { name: "Firewall helper Memory" });
+    fireEvent.focus(helperMem);
+    fireEvent.keyDown(helperMem, { key: "ArrowRight" });
+    fireEvent.keyDown(helperMem, { key: "ArrowRight" });
+    expect(helperMem.getAttribute("aria-valuetext")).toContain("Memory (MiB) 0");
+    expect(helperMem.getAttribute("aria-valuetext")).not.toContain("Data unavailable");
+
+    // Other-only ["Other"]: steps 0, 3, 4 missing; steps 1 & 2 present.
+    fireEvent.click(fHelper);
+    fireEvent.click(fOther);
+    expect(missingFlags("Other CPU")).toEqual([true, false, false, true, true]);
+    expect(missingFlags("Other Memory")).toEqual([true, false, false, true, true]);
+
+    // Combined ["Other", "Picket Edge"]: steps 0, 3, 4 missing (never fabricates Other); steps 1 & 2 present.
+    fireEvent.click(fEdge);
+    expect(missingFlags("Other + Picket Edge CPU")).toEqual([true, false, false, true, true]);
+    expect(missingFlags("Other + Picket Edge Memory")).toEqual([true, false, false, true, true]);
   });
 });
 

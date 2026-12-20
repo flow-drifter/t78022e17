@@ -353,4 +353,25 @@ describe("console theme palettes (styles.css)", () => {
       expect(css, `missing .${colour} tone rule`).toMatch(new RegExp(`\\.${colour}\\b[^{]*\\{[^}]*--tone:`));
     }
   });
+
+  it("defines every CSS custom property referenced via var() in styles.css", () => {
+    const runtimeVars = new Set(["anchor-width", "available-height", "position"]);
+    const defined = new Set([...strippedCss.matchAll(/--([a-z0-9-]+)\s*:/g)].map((m) => m[1]!));
+    const referenced = new Set([...strippedCss.matchAll(/var\(\s*--([a-z0-9-]+)\b/g)].map((m) => m[1]!));
+    const undefinedVars = [...referenced].filter((name) => !defined.has(name) && !runtimeVars.has(name)).sort();
+    expect(undefinedVars).toEqual([]);
+  });
+
+  it("renders chart threshold rules with defined high-contrast --gold and --blue tokens in both themes", () => {
+    expect(strippedCss).toMatch(/\.chart-threshold\s*\{[^}]*border-top:\s*1\.5px\s+dashed\s+var\(--gold\)/);
+    expect(strippedCss).toMatch(/\.chart-threshold\.blue\s*\{[^}]*border-top-color:\s*var\(--blue\)/);
+    for (const palette of [dark, light]) {
+      for (const token of ["gold", "blue"] as const) {
+        expect(palette[token]).toBeDefined();
+        for (const bg of ["canvas", "surface", "surface2"] as const) {
+          expect(contrast(palette[token]!, palette[bg]!)).toBeGreaterThanOrEqual(4.5);
+        }
+      }
+    }
+  });
 });

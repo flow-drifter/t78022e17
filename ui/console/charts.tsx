@@ -317,6 +317,7 @@ export function ChartBars({
       aria-valuemax={activePoints.length}
       aria-valuenow={(effectiveHover ?? 0) + 1}
       aria-valuetext={valueText}
+      aria-description={showThreshold ? threshold.label : undefined}
       tabIndex={0}
       data-zoom={selectable || undefined}
       onFocus={() => setHover((index) => index ?? 0)}
@@ -367,7 +368,7 @@ export function ChartBars({
       {showThreshold && (
         <div
           className={"chart-threshold " + (threshold.tone ?? "amber")}
-          style={{ bottom: `${Math.min(100, (threshold.value / max) * 100)}%` }}
+          style={{ bottom: `min(calc(100% - 1.5px), ${Math.min(100, (threshold.value / max) * 100)}%)` }}
           title={threshold.label}
           aria-hidden="true"
         />

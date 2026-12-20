@@ -17,6 +17,7 @@ export type ResourcePart = [colour: string, value: number, label: string];
 export interface ResourceReading {
   total: number | null;
   parts: ResourcePart[];
+  measured?: ResourcePart[];
   note?: string;
 }
 
@@ -100,6 +101,17 @@ export interface RecordChangeBucket {
   changes: number | null;
 }
 
+export interface RecordChangesSummary {
+  points: RecordChangeBucket[];
+  totals: {
+    added: number;
+    removed: number;
+  };
+  hasSamples: boolean;
+  hasGaps: boolean;
+  stale: boolean;
+}
+
 export interface ExpectedDeliveryEdge {
   id: string;
   createdAt?: string | null;
@@ -175,6 +187,8 @@ export const OVERVIEW_DNS_SERIES = [
 export const OVERVIEW_FEED_CHANGE_SERIES = [
   "feed_records_added",
   "feed_records_deleted",
+  "core_disk_used",
+  "core_rss",
 ] as const;
 
 const MIB = 1024 * 1024;
@@ -335,11 +349,83 @@ export function filesystemUsedGib(
   return (sizeBytes - freeBytes) / GIB;
 }
 
+function isValidReading(value: number | null): value is number {
+  return value !== null && Number.isFinite(value) && value >= 0;
+}
+
+function isInvalidReading(value: number | null): boolean {
+  return value !== null && (!Number.isFinite(value) || value < 0);
+}
+
+function round2(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+function unsplitResourceReading(rounded: number, hostLabel: "Host" | "Router"): ResourceReading {
+  return {
+    total: rounded / 100,
+    parts: [["sub", rounded / 100, hostLabel]],
+    note: "Breakdown unavailable",
+  };
+}
+
+function edgeResourceUsage(
+  total: number,
+  rounded: number,
+  process: number | null,
+  helper: number | null,
+): ResourceReading {
+  if (isInvalidReading(process) || isInvalidReading(helper)) {
+    return unsplitResourceReading(rounded, "Router");
+  }
+  if (isValidReading(process) && isValidReading(helper)) {
+    if (process + helper > total) return unsplitResourceReading(rounded, "Router");
+    const first = Math.min(Math.round(process * 100), rounded);
+    const second = Math.min(Math.round(helper * 100), rounded - first);
+    const remainder = Math.max(0, rounded - first - second);
+    return {
+      total: rounded / 100,
+      parts: [
+        ["mint", first / 100, "Picket Edge"],
+        ["violet", second / 100, "Firewall helper"],
+        ["blue-fill", remainder / 100, "Other"],
+      ],
+    };
+  }
+  if (isValidReading(process) && helper === null && process <= total) {
+    const first = Math.min(Math.round(process * 100), rounded);
+    const remainder = Math.max(0, rounded - first);
+    return {
+      total: rounded / 100,
+      parts: [
+        ["mint", first / 100, "Picket Edge"],
+        ["sub", remainder / 100, "Other + helper"],
+      ],
+      note: "Firewall helper not reported",
+    };
+  }
+  if (isValidReading(helper) && process === null && helper <= total) {
+    const second = Math.min(Math.round(helper * 100), rounded);
+    const remainder = Math.max(0, rounded - second);
+    return {
+      total: rounded / 100,
+      parts: [
+        ["violet", second / 100, "Firewall helper"],
+        ["sub", remainder / 100, "Unattributed"],
+      ],
+      note: "Picket Edge not reported",
+    };
+  }
+  return unsplitResourceReading(rounded, "Router");
+}
+
 /**
- * Splits a host total into process shares + non-negative `Other` remainder without double counting.
- * - Unknown or negative total -> gap (`total: null`, empty parts).
- * - Absent/negative process sample, or process parts exceeding total -> omit breakdown and return
- *   an unsplit `Host`/`Router` total marked `"Breakdown unavailable"`.
+ * Splits a host/router total into process shares + non-negative remainder without double counting.
+ * - Missing total (`null`) -> gap (`total: null`, empty parts) while preserving any valid process/helper
+ *   readings in `measured` for isolated filters; invalid total (`< 0` or non-finite) -> bare gap.
+ * - Edge readings with an absent (`null`) helper keep Picket Edge visible alongside a grey
+ *   `Other + helper` remainder marked `"Firewall helper not reported"` instead of fabricating zero.
+ * - Invalid readings or parts exceeding the total omit the breakdown as an unsplit `Host`/`Router` total.
  */
 export function resourceUsage(
   scope: "core" | "edge",
@@ -347,30 +433,36 @@ export function resourceUsage(
   process: number | null,
   helper: number | null = null,
 ): ResourceReading {
-  if (total === null || !Number.isFinite(total) || total < 0) {
+  const isCore = scope === "core";
+  if (total === null) {
+    const measured: ResourcePart[] = [];
+    if (isValidReading(process)) {
+      measured.push(["mint", round2(process), isCore ? "Picket Core" : "Picket Edge"]);
+    }
+    if (!isCore && isValidReading(helper)) {
+      measured.push(["violet", round2(helper), "Firewall helper"]);
+    }
+    return measured.length > 0 ? { total: null, parts: [], measured } : { total: null, parts: [] };
+  }
+  if (!Number.isFinite(total) || total < 0) {
     return { total: null, parts: [] };
   }
   const rounded = Math.round(total * 100);
-  const isCore = scope === "core";
-  const processInvalid = process === null || !Number.isFinite(process) || process < 0;
-  const helperInvalid = !isCore && (helper === null || !Number.isFinite(helper) || helper < 0);
-  const sum = (process ?? 0) + (isCore ? 0 : (helper ?? 0));
-  if (processInvalid || helperInvalid || sum > total) {
+  if (isCore) {
+    if (!isValidReading(process) || process > total) {
+      return unsplitResourceReading(rounded, "Host");
+    }
+    const first = Math.min(Math.round(process * 100), rounded);
+    const remainder = Math.max(0, rounded - first);
     return {
       total: rounded / 100,
-      parts: [["sub", rounded / 100, isCore ? "Host" : "Router"]],
-      note: "Breakdown unavailable",
+      parts: [
+        ["mint", first / 100, "Picket Core"],
+        ["blue-fill", remainder / 100, "Other"],
+      ],
     };
   }
-  const first = Math.min(Math.round(process * 100), rounded);
-  const second = isCore ? 0 : Math.min(Math.round((helper ?? 0) * 100), rounded - first);
-  const remainder = Math.max(0, rounded - first - second);
-  const values = isCore ? [first, remainder] : [first, second, remainder];
-  const keys = isCore ? CORE_RESOURCE_KEYS : EDGE_RESOURCE_KEYS;
-  return {
-    total: rounded / 100,
-    parts: keys.map(({ id, bar }, i) => [bar, (values[i] ?? 0) / 100, id]),
-  };
+  return edgeResourceUsage(total, rounded, process, helper);
 }
 
 /** Returns the newest finite non-null reading of `name` whose step falls inside `intervals`. */
@@ -536,10 +628,21 @@ export function buildEdgePerformance(
 
     const busy = value("host_cpu_busy_ratio");
     const cores = value("host_cpu_count");
+    const edgeCpuMs = value("cpu_ms.edge");
+    const helperCpuMs = value("cpu_ms.helper");
     const memTotal = value("host_mem_size");
     const memAvail = value("mem_available");
     const edgeRss = value("rss");
     const helperRss = value("cgroup_mem.helper_rss");
+
+    const edgeCpu =
+      edgeCpuMs !== null && edgeCpuMs < 0
+        ? edgeCpuMs
+        : normalizeProcessCpuPercent(edgeCpuMs, end - time, cores);
+    const helperCpu =
+      helperCpuMs !== null && helperCpuMs < 0
+        ? helperCpuMs
+        : normalizeProcessCpuPercent(helperCpuMs, end - time, cores);
 
     return {
       time,
@@ -549,17 +652,12 @@ export function buildEdgePerformance(
       hitRate,
       noLookups,
       latencyMs,
-      cpu: resourceUsage(
-        "edge",
-        hostCpuPercent(busy),
-        normalizeProcessCpuPercent(value("cpu_ms.edge"), end - time, cores),
-        normalizeProcessCpuPercent(value("cpu_ms.helper"), end - time, cores),
-      ),
+      cpu: resourceUsage("edge", hostCpuPercent(busy), edgeCpu, helperCpu),
       memory: resourceUsage(
         "edge",
         hostUsedMemoryMib(memTotal, memAvail),
-        edgeRss === null || edgeRss < 0 ? null : edgeRss / MIB,
-        helperRss === null || helperRss < 0 ? null : helperRss / MIB,
+        edgeRss === null ? null : edgeRss / MIB,
+        helperRss === null ? null : helperRss / MIB,
       ),
     };
   });
@@ -715,6 +813,81 @@ export function buildOverviewDnsMetrics(
   };
 }
 
+function isStepIntervals(
+  value: readonly StepInterval[] | { from: number; to: number } | undefined,
+): value is readonly StepInterval[] {
+  return Array.isArray(value);
+}
+
+/**
+ * Maps Core's `feed_records_added` and `feed_records_deleted` metrics across all feeds
+ * into aligned Overview buckets, using Core presence (`core_disk_used` or `core_rss`) to
+ * distinguish quiet intervals with zero changes from missing telemetry gaps.
+ */
+export function buildOverviewRecordChangesSummary(
+  chart: Pick<Chart, "step_s" | "series"> & { range?: Partial<Chart["range"]> },
+  intervals: readonly StepInterval[],
+): RecordChangesSummary;
+export function buildOverviewRecordChangesSummary(
+  chart: Pick<Chart, "step_s" | "series"> & { range?: Partial<Chart["range"]> },
+  fallbackRange?: { from: number; to: number },
+  opts?: { completedOnly?: boolean; now?: number },
+): RecordChangesSummary;
+export function buildOverviewRecordChangesSummary(
+  chart: Pick<Chart, "step_s" | "series"> & { range?: Partial<Chart["range"]> },
+  intervalsOrRange?: readonly StepInterval[] | { from: number; to: number },
+  opts: { completedOnly?: boolean; now?: number } = {},
+): RecordChangesSummary {
+  const intervals = isStepIntervals(intervalsOrRange)
+    ? intervalsOrRange
+    : chartIntervals(chart, intervalsOrRange, {
+        completedOnly: opts.completedOnly ?? true,
+        now: opts.now,
+      });
+  const addedMap = sumLinesByStep(chart.series, "feed_records_added");
+  const removedMap = sumLinesByStep(chart.series, "feed_records_deleted");
+  const coreDiskMap = sumLinesByStep(chart.series, "core_disk_used");
+  const coreRssMap = sumLinesByStep(chart.series, "core_rss");
+
+  let rawAddedTotal = 0;
+  let rawRemovedTotal = 0;
+
+  const points: RecordChangeBucket[] = intervals.map(({ time, end }) => {
+    const ts = time / 1000;
+    const rawAdded = addedMap.get(ts) ?? null;
+    const rawRemoved = removedMap.get(ts) ?? null;
+    const coreDisk = coreDiskMap.get(ts) ?? null;
+    const coreRss = coreRssMap.get(ts) ?? null;
+
+    const covered =
+      rawAdded !== null || rawRemoved !== null || coreDisk !== null || coreRss !== null;
+    if (!covered) {
+      return { time, end, added: null, removed: null, changes: null };
+    }
+
+    const rAdded = rawAdded ?? 0;
+    const rRemoved = rawRemoved ?? 0;
+    rawAddedTotal += rAdded;
+    rawRemovedTotal += rRemoved;
+    const added = Math.round(rAdded);
+    const removed = Math.round(rRemoved);
+    return { time, end, added, removed, changes: added + removed };
+  });
+
+  const hasSamples = points.some((p) => p.changes !== null);
+  const hasGaps = points.some((p) => p.changes === null);
+  return {
+    points,
+    totals: {
+      added: Math.round(rawAddedTotal),
+      removed: Math.round(rawRemovedTotal),
+    },
+    hasSamples,
+    hasGaps,
+    stale: hasSamples && points.at(-1)?.changes === null,
+  };
+}
+
 /**
  * Maps Core's `feed_records_added` and `feed_records_deleted` metrics across all feeds
  * into aligned Overview buckets, preserving `null` when Core had no sample for a step.
@@ -724,24 +897,7 @@ export function buildOverviewRecordChanges(
   fallbackRange?: { from: number; to: number },
   opts: { completedOnly?: boolean; now?: number } = {},
 ): RecordChangeBucket[] {
-  const intervals = chartIntervals(chart, fallbackRange, {
-    completedOnly: opts.completedOnly ?? true,
-    now: opts.now,
-  });
-  const addedMap = sumLinesByStep(chart.series, "feed_records_added");
-  const removedMap = sumLinesByStep(chart.series, "feed_records_deleted");
-
-  return intervals.map(({ time, end }) => {
-    const ts = time / 1000;
-    const rawAdded = addedMap.get(ts) ?? null;
-    const rawRemoved = removedMap.get(ts) ?? null;
-    if (rawAdded === null && rawRemoved === null) {
-      return { time, end, added: null, removed: null, changes: null };
-    }
-    const added = Math.round(rawAdded ?? 0);
-    const removed = Math.round(rawRemoved ?? 0);
-    return { time, end, added, removed, changes: added + removed };
-  });
+  return buildOverviewRecordChangesSummary(chart, fallbackRange, opts).points;
 }
 
 function sumStrict(values: readonly (number | null)[]): number | null {
@@ -903,8 +1059,10 @@ function classifyDeliveryGap(
   points: readonly LogDeliveryPoint[],
   last: LogDeliveryPoint | undefined,
   end: number,
+  rangeIncomplete: boolean,
 ): LogDeliverySummary["gap"] {
   if (!last) return "Data unavailable";
+  if (rangeIncomplete) return "Incomplete data";
   if (last.end < end) return "Stale data";
   if (points.some((p) => p.total === null)) return "Incomplete data";
   return undefined;
@@ -915,10 +1073,12 @@ function classifyDeliveryGap(
  * - Sums `log_dropped` (Core ingest) and `logs.dropped` (Edge shipper) across every reported line.
  * - Verifies Core presence (`core_rss` or `core_disk_used`) and each reporting gateway's heartbeat
  *   (`queries`) across its active lifetime in the range, avoiding false gaps before an edge existed
- *   or after deletion while surfacing true dropouts and missing Core samples.
+ *   or after deletion while surfacing true dropouts, missing Core samples, and truncated responses.
  */
 export function summarizeLogDelivery(
-  chart: Pick<Chart, "step_s" | "series">,
+  chart: Pick<Chart, "step_s" | "series"> & {
+    range?: Pick<Chart["range"], "complete" | "incomplete_reason">;
+  },
   intervals: readonly StepInterval[],
   expectedEdges: readonly (string | ExpectedDeliveryEdge)[] = [],
 ): LogDeliverySummary {
@@ -963,7 +1123,7 @@ export function summarizeLogDelivery(
 
   const end = intervals.at(-1)?.end ?? 0;
   const last = points.findLast((p) => p.total !== null);
-  const gap = classifyDeliveryGap(points, last, end);
+  const gap = classifyDeliveryGap(points, last, end, chart.range?.complete === false);
   const lost = gap ? null : sumStrict(points.map((p) => p.total));
   return { points, lines, last, gap, lost, missingEdgeIds };
 }
