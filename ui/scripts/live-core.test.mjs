@@ -4429,3 +4429,279 @@ test("exercises populated alerts, live updates, actions, auto-clear conflict, mu
   const unexpectedErrors = errors.filter((e) => !/status of (401|404|409) \(/.test(e));
   assert.deepEqual(unexpectedErrors, []);
 });
+
+async function waitForSuricataReady(page, adminUrl, bundleId, { notRevision, timeout = 25_000 } = {}) {
+  const deadline = Date.now() + timeout;
+  const statusUrl = `${adminUrl}/api/ui/v1/bundles/${encodeURIComponent(bundleId)}/status`;
+  while (Date.now() < deadline) {
+    const status = await apiJson(page, "GET", statusUrl);
+    const st = status.suricata_rules_state;
+    const rev = st?.revision;
+    if (
+      st?.status === "ready" &&
+      typeof rev === "string" &&
+      rev.length > 0 &&
+      (notRevision === undefined || rev !== notRevision) &&
+      typeof status.suricata_rules_file === "string"
+    ) {
+      return { status, revision: rev };
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  throw new Error(`Timed out waiting for Suricata archive ready on bundle ${bundleId}`);
+}
+
+async function waitForProfileBrowserLists(page, adminUrl, profileId, { timeout = 25_000 } = {}) {
+  const deadline = Date.now() + timeout;
+  const url = `${adminUrl}/api/ui/v1/browser-lists`;
+  while (Date.now() < deadline) {
+    const lists = await apiJson(page, "GET", url);
+    if (
+      Array.isArray(lists) &&
+      lists.some((l) => l.target === profileId && l.kind === "not_covered_by_dns") &&
+      lists.some((l) => l.target === profileId && l.kind === "all")
+    ) {
+      return lists;
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  throw new Error(`Timed out waiting for browser lists of profile ${profileId}`);
+}
+
+async function copyValueText(page, buttonLabel) {
+  const span = page.locator("span", { has: page.getByRole("button", { name: buttonLabel }) });
+  await span.locator("code").waitFor();
+  return (await span.locator("code").innerText()).trim();
+}
+
+test("publishes browser subscriptions, Suricata archives, original rules, refreshed coverage, and safety alert links against real picket-core", async (t) => {
+  const { core, browser } = await startTestEnvironment(t, "live-core-publication-e2e-");
+  const context = await browser.newContext({ ignoreHTTPSErrors: true, colorScheme: "light" });
+  t.after(async () => {
+    await context.close();
+  });
+
+  const page = await context.newPage();
+  page.setDefaultTimeout(20_000);
+
+  const errors = [];
+  const badStatuses = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  page.on("console", (message) => {
+    if (message.type() === "error") errors.push(message.text());
+  });
+  page.on("response", (res) => {
+    if (res.status() >= 400 && res.status() !== 401) {
+      badStatuses.push(`${res.status()} ${res.request().method()} ${pathnameOf(res.url())}`);
+    }
+  });
+
+  await page.goto(`${core.adminUrl}/`);
+  await completeFirstRunLogin(page, core, "short!");
+  await page.waitForFunction(() => !document.querySelector(".live-status"));
+
+  // 1. Seed real manual feeds (Adblock + Suricata + reference), bundles, safety settings, and a profile.
+  await apiJson(page, "POST", `${core.adminUrl}/api/ui/v1/feeds`, {
+    id: "pub-adblock",
+    name: "Pub Adblock",
+    format: "adblock",
+    category: "security",
+    enabled: true,
+    modes: { browser: { mode: "replace" } },
+  });
+  const initialAdblock = [
+    "||ads.example^",
+    "||ads.example/ad.js",
+    "||cdn.example/tracker.js",
+    "||parent.example^",
+    "@@||ok.parent.example^",
+    "/rx[0-9]+\\.example/",
+    "||*wild*.example^",
+  ].join("\n") + "\n";
+  const saveAdblock1 = await page.request.put(`${core.adminUrl}/api/ui/v1/feeds/pub-adblock/file`, {
+    headers: { "X-Picket-UI": "1", "Content-Type": "text/plain" },
+    data: initialAdblock,
+  });
+  assert.equal(saveAdblock1.status(), 200);
+  const adblockV1 = await saveAdblock1.json();
+  await waitForAcceptedFeedVersion(page, core.adminUrl, "pub-adblock", adblockV1.version);
+
+  await apiJson(page, "POST", `${core.adminUrl}/api/ui/v1/feeds`, {
+    id: "pub-suri",
+    name: "Pub Suricata",
+    format: "suricata",
+    category: "security",
+    enabled: true,
+  });
+  const suriSig = 'alert tcp any any -> any any (msg:"Picket E2E signature"; content:"picket-e2e-sig"; sid:9900001; rev:1;)\n';
+  const saveSuri = await page.request.put(`${core.adminUrl}/api/ui/v1/feeds/pub-suri/file`, {
+    headers: { "X-Picket-UI": "1", "Content-Type": "text/plain" },
+    data: suriSig,
+  });
+  assert.equal(saveSuri.status(), 200);
+  const suriV1 = await saveSuri.json();
+  await waitForAcceptedFeedVersion(page, core.adminUrl, "pub-suri", suriV1.version);
+
+  await apiJson(page, "POST", `${core.adminUrl}/api/ui/v1/feeds`, {
+    id: "pub-ref-feed",
+    name: "Pub Ref Feed",
+    format: "plain",
+    category: "mixed",
+    enabled: true,
+  });
+  const saveRef = await page.request.put(`${core.adminUrl}/api/ui/v1/feeds/pub-ref-feed/file`, {
+    headers: { "X-Picket-UI": "1", "Content-Type": "text/plain" },
+    data: "ads.example\n",
+  });
+  assert.equal(saveRef.status(), 200);
+  const refV1 = await saveRef.json();
+  await waitForAcceptedFeedVersion(page, core.adminUrl, "pub-ref-feed", refV1.version);
+
+  await apiJson(page, "POST", `${core.adminUrl}/api/ui/v1/bundles`, {
+    id: "pub-ref",
+    name: "Pub Reference",
+    purpose: "reference",
+    feeds: [{ feed: "pub-ref-feed" }],
+  });
+
+  const currentSettings = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/settings`);
+  await apiJson(
+    page,
+    "PUT",
+    `${core.adminUrl}/api/ui/v1/settings?base_version=${encodeURIComponent(currentSettings.version)}`,
+    { safety_checks: { security: ["pub-ref"], privacy: [], mixed: [] } },
+  );
+
+  await apiJson(page, "POST", `${core.adminUrl}/api/ui/v1/bundles`, {
+    id: "pub-block",
+    name: "Pub Block",
+    purpose: "block",
+    suricata_rules: true,
+    feeds: [{ feed: "pub-adblock" }, { feed: "pub-suri" }],
+  });
+
+  const groupsPage = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/upstream-groups`);
+  let defaultGroupId = groupsPage.items[0]?.id;
+  if (!defaultGroupId) {
+    await apiJson(page, "POST", `${core.adminUrl}/api/ui/v1/upstream-groups`, {
+      id: "pub-cf",
+      name: "Cloudflare Pub",
+      preset: { id: "cloudflare", params: { transport: "dot" } },
+    });
+    defaultGroupId = "pub-cf";
+  }
+
+  await apiJson(page, "POST", `${core.adminUrl}/api/ui/v1/profiles`, {
+    id: "pub-profile",
+    name: "Pub Profile",
+    dns_name: "pub-profile",
+    colour: "teal",
+    upstream_group: defaultGroupId,
+    block: ["pub-block"],
+    allow: [],
+    forward_zones: [],
+    lookup_providers: [],
+    trial_bundles: [],
+    ttl: { min: 15, max: 120 },
+  });
+
+  await waitForSettledBundleHead(page, core.adminUrl, "pub-block");
+  const { revision: rev1 } = await waitForSuricataReady(page, core.adminUrl, "pub-block");
+  await waitForProfileBrowserLists(page, core.adminUrl, "pub-profile");
+
+  // 2. Browser subscriptions: verify DNS-pruned vs Full generation, actual downloads, and reload persistence.
+  await page.goto(`${core.adminUrl}/browser`);
+  await page.getByRole("heading", { name: "Browser lists" }).waitFor();
+  await pickChoice(page, "Profile", "Pub Profile");
+
+  const prunedUrl = await copyValueText(page, "Copy subscription URL");
+  assert.match(prunedUrl, /\/lists\/profiles\/pub-profile\.txt$/);
+  const prunedRes = await page.request.get(prunedUrl);
+  assert.equal(prunedRes.status(), 200);
+  const prunedBody = await prunedRes.text();
+  assert.match(prunedBody, /cdn\.example\/tracker\.js/);
+  assert.doesNotMatch(prunedBody, /ads\.example\/ad\.js/, "DNS-pruned browser list must prune rules covered by DNS");
+
+  await page.getByRole("button", { name: "Full" }).click();
+  const fullUrl = await copyValueText(page, "Copy subscription URL");
+  assert.match(fullUrl, /\/lists\/profiles\/pub-profile-all\.txt$/);
+  const fullRes = await page.request.get(fullUrl);
+  assert.equal(fullRes.status(), 200);
+  const fullBody = await fullRes.text();
+  assert.match(fullBody, /cdn\.example\/tracker\.js/);
+  assert.match(fullBody, /ads\.example\/ad\.js/, "Full browser list must retain DNS-covered browser rules");
+
+  await page.reload();
+  await page.getByRole("heading", { name: "Browser lists" }).waitFor();
+  await pickChoice(page, "Profile", "Pub Profile");
+  const reloadedPrunedUrl = await copyValueText(page, "Copy subscription URL");
+  assert.equal(reloadedPrunedUrl, prunedUrl);
+
+  // 3. Suricata publication: verify generated archive (.tar.gz) AND separate original signatures (.rules).
+  await page.goto(`${core.adminUrl}/ids/pub-block`);
+  await page.getByText("Archive ready").waitFor();
+  const archiveUrl = await copyValueText(page, "Copy Suricata archive URL");
+  const rulesUrl = await copyValueText(page, "Copy Suricata rules URL");
+  assert.match(archiveUrl, /\/lists\/pub-block\.suricata\.tar\.gz$/);
+  assert.match(rulesUrl, /\/lists\/pub-block\.rules$/);
+
+  const archiveRes = await page.request.get(archiveUrl);
+  assert.equal(archiveRes.status(), 200);
+  const archiveBytes = await archiveRes.body();
+  assert.ok(archiveBytes.length > 20, "Generated Suricata archive should be non-empty");
+  assert.equal(archiveBytes[0], 0x1f);
+  assert.equal(archiveBytes[1], 0x8b);
+
+  const rulesRes = await page.request.get(rulesUrl);
+  assert.equal(rulesRes.status(), 200);
+  assert.match(await rulesRes.text(), /sid:9900001/);
+
+  // 4. Suricata coverage: search displayed reason labels ("Exact only" / "Wildcard pattern") and refresh on rebuild.
+  await page.goto(`${core.adminUrl}/ids/pub-block/coverage`);
+  const covTable = page.getByRole("table", { name: "Suricata coverage" });
+  await covTable.getByText("||parent.example^").waitFor();
+
+  const searchInput = page.getByLabel("Search coverage");
+  await searchInput.fill("Exact only");
+  await covTable.getByText("||parent.example^").waitFor();
+  assert.equal(await covTable.getByText("||*wild*.example^").count(), 0);
+
+  await searchInput.fill("Wildcard pattern");
+  await covTable.getByText("||*wild*.example^").waitFor();
+  assert.equal(await covTable.getByText("||parent.example^").count(), 0);
+
+  await searchInput.fill("");
+  await covTable.getByText("||parent.example^").waitFor();
+
+  // Trigger a new feed version and confirm the mounted coverage view updates to the new archive revision.
+  const saveAdblock2 = await page.request.put(
+    `${core.adminUrl}/api/ui/v1/feeds/pub-adblock/file?base_version=${encodeURIComponent(adblockV1.version)}`,
+    {
+      headers: { "X-Picket-UI": "1", "Content-Type": "text/plain" },
+      data: `${initialAdblock}/v2only[0-9]+\\.example/\n`,
+    },
+  );
+  assert.equal(saveAdblock2.status(), 200);
+  const adblockV2 = await saveAdblock2.json();
+  await waitForAcceptedFeedVersion(page, core.adminUrl, "pub-adblock", adblockV2.version);
+  await waitForSuricataReady(page, core.adminUrl, "pub-block", { notRevision: rev1 });
+  await covTable.getByText("/v2only[0-9]+\\.example/").waitFor({ timeout: 20_000 });
+
+  // 5. Safety finding coordination: verify bidirectional links between Bundle Safety checks and Alerts.
+  const safetyAlert = await waitForAlertKind(page, core.adminUrl, "safety_finding", { timeout: 20_000 });
+  assert.equal(safetyAlert.feed, "pub-adblock");
+  await page.goto(`${core.adminUrl}/bundles/pub-block`);
+  const findingsTable = page.getByRole("table", { name: "Safety findings" });
+  await findingsTable.getByText("ads.example").waitFor({ timeout: 20_000 });
+  await findingsTable.getByRole("link", { name: "Pub Reference" }).waitFor();
+
+  await page.locator(".inspector").getByRole("link", { name: new RegExp(safetyAlert.title.slice(0, 24)) }).click();
+  await page.getByText("Safety finding summary").waitFor();
+  await page.locator(".inspector").getByRole("link", { name: /Pub Reference/ }).waitFor();
+  await page.locator(".inspector").getByRole("link", { name: /Pub Adblock/ }).waitFor();
+  await page.locator(".inspector").getByRole("link", { name: /Pub Block/ }).waitFor();
+
+  assert.deepEqual(badStatuses, []);
+  const unexpectedErrors = errors.filter((e) => !/status of 401 \(/.test(e));
+  assert.deepEqual(unexpectedErrors, []);
+});
