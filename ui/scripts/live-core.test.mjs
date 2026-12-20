@@ -4,13 +4,13 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
-import { access, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import https from "node:https";
 import net from "node:net";
 import path from "node:path";
 import test from "node:test";
 import tls from "node:tls";
-import { gzipSync } from "node:zlib";
+import zlib, { gzipSync } from "node:zlib";
 import { chromium } from "playwright-core";
 
 const CORE_BIN = process.env.PICKET_CORE_BIN || path.resolve(import.meta.dirname, "../../target/debug/picket-core");
@@ -75,14 +75,16 @@ function runOfflineRecover(dataDir, archivePath) {
   }
 }
 
+const ANSI_ESCAPE_RE = new RegExp(`${String.fromCodePoint(27)}\\[[0-9;]*m`, "g");
+
 async function launchCore(dataDir, { anyPort = true } = {}) {
   const args = ["run", ...(anyPort ? ["--any-port"] : []), "--data-dir", dataDir];
   const child = spawn(CORE_BIN, args, {
     stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env, RUST_LOG: "info" },
+    env: { ...process.env, RUST_LOG: "info", NO_COLOR: "1" },
   });
 
-  const { adminUrl, edgePort } = await new Promise((resolve, reject) => {
+  const { adminUrl, edgeHost, edgePort } = await new Promise((resolve, reject) => {
     let startupBuf = "";
     const cleanupListeners = () => {
       clearTimeout(timer);
@@ -102,17 +104,21 @@ async function launchCore(dataDir, { anyPort = true } = {}) {
       if (startupBuf.length > MAX_STARTUP_BUFFER) {
         startupBuf = startupBuf.slice(-MAX_STARTUP_BUFFER);
       }
-      const plain = startupBuf.replace(/\u001b\[[0-9;]*m/g, "");
+      const plain = startupBuf.replaceAll(ANSI_ESCAPE_RE, "");
       const m = /admin:\s*(?:\[::\]|0\.0\.0\.0|127\.0\.0\.1|\[::1\]):(\d+)/.exec(plain);
       if (m && /picket-core started/.test(plain)) {
-        const edgeMatch = /\bedge=(?:\[[^\]]+\]|[^:\s]+):(\d+)/.exec(plain);
+        const edgeMatch = /\bedge=(\[[^\]]+\]|[^\s:]+):(\d+)/.exec(plain);
         cleanupListeners();
         // Drain remaining output without retaining or printing runtime logs.
         child.stdout.resume();
         child.stderr.resume();
+        const rawHost = edgeMatch?.[1] ?? "127.0.0.1";
+        const resolvedEdgeHost =
+          rawHost === "[::]" || rawHost === "0.0.0.0" ? "127.0.0.1" : rawHost.replaceAll(/^\[|\]$/g, "");
         resolve({
           adminUrl: `https://127.0.0.1:${m[1]}`,
-          edgePort: edgeMatch ? Number.parseInt(edgeMatch[1], 10) : null,
+          edgeHost: resolvedEdgeHost,
+          edgePort: edgeMatch ? Number.parseInt(edgeMatch[2], 10) : null,
         });
       }
     };
@@ -133,6 +139,7 @@ async function launchCore(dataDir, { anyPort = true } = {}) {
 
   return {
     adminUrl,
+    edgeHost,
     edgePort,
     stop: async () => {
       if (child.exitCode === null && child.signalCode === null) {
@@ -166,14 +173,18 @@ async function startCore(dataDir, { fixedPorts = false } = {}) {
     get adminUrl() {
       return instance.adminUrl;
     },
+    get edgeHost() {
+      return instance.edgeHost;
+    },
     get edgePort() {
       return instance.edgePort;
     },
     stop: async () => {
       await instance.stop();
     },
-    restart: async () => {
+    restart: async (beforeStart) => {
       await instance.stop();
+      if (beforeStart) await beforeStart();
       instance = await launchCore(dataDir, { anyPort: !fixedPorts });
       return instance.adminUrl;
     },
@@ -3765,5 +3776,645 @@ test("populated live Queries verifies filters, totals, export, paging, zoom, dee
   assert.deepEqual(status401, ["GET /api/ui/v1/session"]);
   assert.deepEqual(badStatuses, []);
   const unexpectedErrors = errors.filter((e) => !/status of 401 \(/.test(e));
+  assert.deepEqual(unexpectedErrors, []);
+});
+
+const BLAKE3_IV = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+const BLAKE3_PERM = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+
+function blake3Rotr(x, n) {
+  return ((x >>> n) | (x << (32 - n))) >>> 0;
+}
+
+function blake3G(s, a, b, c, d, x, y) {
+  s[a] = (s[a] + s[b] + x) >>> 0;
+  s[d] = blake3Rotr(s[d] ^ s[a], 16);
+  s[c] = (s[c] + s[d]) >>> 0;
+  s[b] = blake3Rotr(s[b] ^ s[c], 12);
+  s[a] = (s[a] + s[b] + y) >>> 0;
+  s[d] = blake3Rotr(s[d] ^ s[a], 8);
+  s[c] = (s[c] + s[d]) >>> 0;
+  s[b] = blake3Rotr(s[b] ^ s[c], 7);
+}
+
+function blake3Compress(cv, m, len, flags) {
+  const s = [...cv, BLAKE3_IV[0], BLAKE3_IV[1], BLAKE3_IV[2], BLAKE3_IV[3], 0, 0, len, flags];
+  let w = m.slice();
+  for (let r = 0; r < 7; r++) {
+    blake3G(s, 0, 4, 8, 12, w[0], w[1]);
+    blake3G(s, 1, 5, 9, 13, w[2], w[3]);
+    blake3G(s, 2, 6, 10, 14, w[4], w[5]);
+    blake3G(s, 3, 7, 11, 15, w[6], w[7]);
+    blake3G(s, 0, 5, 10, 15, w[8], w[9]);
+    blake3G(s, 1, 6, 11, 12, w[10], w[11]);
+    blake3G(s, 2, 7, 8, 13, w[12], w[13]);
+    blake3G(s, 3, 4, 9, 14, w[14], w[15]);
+    w = BLAKE3_PERM.map((idx) => w[idx]);
+  }
+  return s.slice(0, 8).map((v, idx) => (v ^ s[idx + 8]) >>> 0);
+}
+
+function blake3Hex16(buf) {
+  assert.ok(buf.length <= 1024, "Single-chunk BLAKE3 helper supports inputs up to 1024 bytes");
+  let cv = BLAKE3_IV.slice();
+  const blocks = Math.max(1, Math.ceil(buf.length / 64));
+  for (let i = 0; i < blocks; i++) {
+    const block = Buffer.alloc(64);
+    const part = buf.subarray(i * 64, i * 64 + 64);
+    part.copy(block);
+    const m = Array.from({ length: 16 }, (_, j) => block.readUInt32LE(j * 4));
+    const flags = (i === 0 ? 1 : 0) | (i === blocks - 1 ? 10 : 0);
+    cv = blake3Compress(cv, m, part.length, flags);
+  }
+  const out = Buffer.alloc(32);
+  cv.forEach((v, idx) => out.writeUInt32LE(v, idx * 4));
+  return out.toString("hex").slice(0, 16);
+}
+
+function encodeDnsName(name) {
+  const parts = [];
+  for (const label of name.split(".").filter(Boolean)) {
+    const b = Buffer.from(label, "ascii");
+    parts.push(Buffer.from([b.length]), b);
+  }
+  parts.push(Buffer.from([0]));
+  return Buffer.concat(parts);
+}
+
+function buildDnsAResponseWire(qname, ipv4Octets) {
+  const owner = encodeDnsName(qname);
+  return Buffer.concat([
+    Buffer.from([0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]),
+    owner,
+    Buffer.from([0, 1, 0, 1]),
+    owner,
+    Buffer.from([0, 1, 0, 1, 0, 0, 1, 0, 0, 4]),
+    Buffer.from(ipv4Octets),
+  ]);
+}
+
+function edgeHttpsRequest(opts, body) {
+  return new Promise((resolve, reject) => {
+    const req = https.request(
+      {
+        host: opts.host,
+        port: opts.port,
+        method: opts.method,
+        path: opts.path,
+        headers: opts.headers,
+        key: opts.key,
+        cert: opts.cert,
+        rejectUnauthorized: false,
+        minVersion: "TLSv1.3",
+        ALPNProtocols: ["http/1.1"],
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          const buf = Buffer.concat(chunks);
+          let json = null;
+          try {
+            json = JSON.parse(buf.toString("utf8"));
+          } catch {
+            json = null;
+          }
+          resolve({ status: res.statusCode ?? 0, buf, json });
+        });
+      },
+    );
+    req.on("error", reject);
+    if (body) req.write(body);
+    req.end();
+  });
+}
+
+async function waitForCondition(description, fn, timeout = 25_000) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    const value = await fn().catch(() => null);
+    if (value) return value;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  throw new Error(`Timed out waiting for ${description}`);
+}
+
+async function fetchEdgeVersions(page, core, edge, bundleId, expectedHead) {
+  await waitForCondition(
+    `edge ${edge.id} config naming ${bundleId} head`,
+    async () => {
+      const cfg = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/edges/${encodeURIComponent(edge.id)}/config`);
+      return cfg?.id && cfg.manifest?.bundles?.[bundleId] === expectedHead ? cfg : null;
+    },
+    30_000,
+  );
+  const res = await edgeHttpsRequest({
+    ...edge.opts,
+    host: core.edgeHost,
+    port: core.edgePort,
+    method: "GET",
+    path: `/objects/configs/${edge.fpPath}.json`,
+  });
+  assert.equal(res.status, 200, `Edge manifest fetch failed (${res.status})`);
+  assert.ok(res.json?.config && res.json?.bundles?.[bundleId], "Manifest must include config and bundle head");
+  return {
+    config: res.json.config.slice(0, 16),
+    bundles: { [bundleId]: res.json.bundles[bundleId].slice(0, 16) },
+  };
+}
+
+async function registerFakeEdge(page, core, edgeName, bundleId, expectedHead) {
+  const keyPath = path.join(core.dataDir, `${edgeName}.key`);
+  const certPath = path.join(core.dataDir, `${edgeName}.crt`);
+  execFileSync("openssl", ["genpkey", "-algorithm", "ed25519", "-out", keyPath], { stdio: "ignore" });
+  execFileSync(
+    "openssl",
+    ["req", "-x509", "-new", "-key", keyPath, "-subj", `/CN=${edgeName}`, "-days", "30", "-out", certPath],
+    { stdio: "ignore" },
+  );
+  const keyPem = await readFile(keyPath);
+  const certPem = await readFile(certPath);
+  const spki = crypto.createPublicKey(keyPem).export({ type: "spki", format: "der" });
+  const fp = "SHA256:" + crypto.createHash("sha256").update(spki).digest("base64").replace(/=+$/, "");
+  const fpPath = crypto.createHash("sha256").update(spki).digest("base64url");
+  const edge = await apiJson(page, "POST", `${core.adminUrl}/api/ui/v1/edges`, { name: edgeName, key: fp });
+  const handle = { id: edge.id, fpPath, opts: { key: keyPem, cert: certPem } };
+  const versions = await fetchEdgeVersions(page, core, handle, bundleId, expectedHead);
+  return { ...handle, versions };
+}
+
+async function postEdgeLogs(core, edge, lines) {
+  const gz = zlib.gzipSync(Buffer.from(lines.map((line) => JSON.stringify(line) + "\n").join(""), "utf8"));
+  const res = await edgeHttpsRequest(
+    {
+      host: core.edgeHost,
+      port: core.edgePort,
+      key: edge.opts.key,
+      cert: edge.opts.cert,
+      method: "POST",
+      path: "/v1/logs",
+      headers: {
+        "content-encoding": "gzip",
+        "content-type": "application/jsonl",
+        "content-length": String(gz.length),
+      },
+    },
+    gz,
+  );
+  assert.equal(res.status, 200, `POST /v1/logs failed (${res.status}): ${res.buf.toString("utf8").slice(0, 300)}`);
+}
+
+async function fetchAllEvidencePages(page, adminUrl, alertId) {
+  const pages = [];
+  let cursor = null;
+  let total = 0;
+  for (;;) {
+    const query = cursor ? `?limit=50&cursor=${encodeURIComponent(cursor)}` : "?limit=50";
+    const data = await apiJson(page, "GET", `${adminUrl}/api/ui/v1/alerts/${alertId}/evidence${query}`);
+    pages.push(data);
+    if (pages.length === 1) total = data.total;
+    if (!data.next_cursor) break;
+    cursor = data.next_cursor;
+  }
+  return { pages, items: pages.flatMap((p) => p.items), total };
+}
+
+function verifyDownloadedEvidenceExport(exported, { alertId, expectedCopies, expectedAnswerId }) {
+  assert.ok(exported && typeof exported === "object", "Exported snapshot must be a JSON object");
+  assert.equal(exported.alert?.alert?.id, alertId, "Exported snapshot alert ID must match target alert");
+  assert.equal(exported.evidence?.total, expectedCopies.length, "Exported total must equal all retained copies");
+  assert.ok(Array.isArray(exported.evidence?.items), "Exported evidence.items must be an array");
+  assert.equal(
+    exported.evidence.items.length,
+    expectedCopies.length,
+    "Exported snapshot must include every retained copy including copies beyond page 1",
+  );
+  const exportedIds = new Set(exported.evidence.items.map((it) => it.id));
+  for (const copy of expectedCopies) {
+    assert.ok(exportedIds.has(copy.id), `Exported snapshot missing retained copy ${copy.id}`);
+  }
+  assert.ok(
+    Array.isArray(exported.evidence?.answers) &&
+      exported.evidence.answers.some((ans) => ans.answer_id === expectedAnswerId),
+    "Exported snapshot must preserve the DNS wire answer",
+  );
+}
+
+async function saveManualFeed(page, adminUrl, feedId, content, baseVersion) {
+  const qs = baseVersion ? `?base_version=${encodeURIComponent(baseVersion)}` : "";
+  const res = await page.request.put(`${adminUrl}/api/ui/v1/feeds/${encodeURIComponent(feedId)}/file${qs}`, {
+    headers: { "X-Picket-UI": "1", "Content-Type": "text/plain" },
+    data: content,
+  });
+  assert.equal(res.status(), 200, `PUT /feeds/${feedId}/file failed (${res.status()})`);
+  const saved = await res.json();
+  await waitForAcceptedFeedVersion(page, adminUrl, feedId, saved.version, { timeout: 20_000 });
+  return saved;
+}
+
+async function verifyAutoClearReopenConflict(page, core, { feedId, bundleId, initialVersion, initialHead, cleanRules }) {
+  const broadAlert = await waitForAlertKind(page, core.adminUrl, "broad_block", { timeout: 25_000 });
+  await page.goto(`${core.adminUrl}/alerts/${broadAlert.id}`);
+  await page.locator(".inspector .identity").waitFor();
+  await page.locator(".inspector").getByRole("button", { name: "Resolve" }).waitFor();
+
+  // Remove the broad rule so Core auto-clears the open condition alert (resolved_by_hand = false).
+  await saveManualFeed(page, core.adminUrl, feedId, cleanRules, initialVersion);
+  const cleanHead = await waitForSettledBundleHead(page, core.adminUrl, bundleId, {
+    notHead: initialHead,
+    timeout: 25_000,
+  });
+
+  await waitForCondition(
+    "broad_block alert auto-cleared by Core",
+    async () => {
+      const detail = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/alerts/${broadAlert.id}`);
+      return detail.alert.state === "resolved" && detail.alert.resolved_by_hand === false ? detail.alert : null;
+    },
+    25_000,
+  );
+  await page.locator(".inspector").getByText("Cleared automatically").waitFor({ timeout: 15_000 });
+  await page.locator('.inspector button[aria-disabled="true"]', { hasText: "Reopen" }).waitFor();
+
+  // Core refuses reopening an auto-cleared alert with 409 Conflict.
+  const reopenRes = await page.request.post(`${core.adminUrl}/api/ui/v1/alerts/${broadAlert.id}/reopen`, {
+    headers: { "X-Picket-UI": "1" },
+  });
+  assert.equal(reopenRes.status(), 409, "Reopening an auto-cleared alert must return 409 Conflict");
+  return cleanHead;
+}
+
+async function verifyResolveReopenAndFilterPreservingDelete(page, core, { otherAlert }) {
+  await page.goto(`${core.adminUrl}/alerts?type=security&q=e2e.example`);
+  await page.getByRole("heading", { name: "Alerts" }).waitFor();
+  await page.locator(".grid tbody a.row-link", { hasText: "other-e2e[.]example" }).click();
+  await page.locator(".inspector .identity").waitFor();
+
+  // Resolve -> reload persists resolved state.
+  await page.locator(".inspector").getByRole("button", { name: "Resolve" }).click();
+  await page.locator(".inspector").getByRole("button", { name: "Reopen" }).waitFor();
+  await page.reload();
+  await page.locator(".inspector").getByRole("button", { name: "Reopen" }).waitFor();
+
+  // Reopen -> reload persists open state.
+  await page.locator(".inspector").getByRole("button", { name: "Reopen" }).click();
+  await page.locator(".inspector").getByRole("button", { name: "Resolve" }).waitFor();
+  await page.reload();
+  await page.locator(".inspector").getByRole("button", { name: "Resolve" }).waitFor();
+
+  // Delete preserves ?type=security&q=e2e.example with history replacement (Back/Forward/reload never reopen deleted alert).
+  await page.locator(".inspector").getByRole("button", { name: "Delete" }).click();
+  await page.getByRole("button", { name: "Delete alert" }).click();
+  await page.waitForFunction(() => window.location.pathname === "/alerts");
+  const afterDeleteUrl = new URL(page.url());
+  assert.equal(afterDeleteUrl.searchParams.get("type"), "security");
+  assert.equal(afterDeleteUrl.searchParams.get("q"), "e2e.example");
+  assert.equal(await page.locator(".inspector").count(), 0);
+  await page.locator(".grid tbody a.row-link", { hasText: "malware-e2e[.]example" }).waitFor();
+  assert.equal(await page.locator(".grid tbody a.row-link", { hasText: "other-e2e[.]example" }).count(), 0);
+
+  await page.goBack();
+  assert.notEqual(new URL(page.url()).pathname, `/alerts/${otherAlert.id}`);
+  await page.goForward();
+  assert.equal(new URL(page.url()).pathname, "/alerts");
+  assert.equal(new URL(page.url()).searchParams.get("type"), "security");
+  assert.equal(new URL(page.url()).searchParams.get("q"), "e2e.example");
+  assert.equal(await page.locator(".inspector").count(), 0);
+
+  await page.reload();
+  await page.locator(".grid tbody a.row-link", { hasText: "malware-e2e[.]example" }).waitFor();
+  assert.equal(await page.locator(".inspector").count(), 0);
+
+  const deletedRes = await page.request.get(`${core.adminUrl}/api/ui/v1/alerts/${otherAlert.id}`, {
+    headers: { "X-Picket-UI": "1" },
+  });
+  assert.equal(deletedRes.status(), 404, "Deleted alert must return 404 from Core");
+}
+
+async function expireOlderLogPartition(dataDir, olderHourPrefix) {
+  const logsDir = path.join(dataDir, "logs");
+  const files = await readdir(logsDir);
+  const matching = files.filter((f) => f.startsWith(`${olderHourPrefix}.db`));
+  assert.ok(matching.length > 0, `Expected older log partition ${olderHourPrefix}.db in ${logsDir}`);
+  for (const name of matching) {
+    await rm(path.join(logsDir, name), { force: true });
+  }
+}
+
+async function signInExistingCore(page, adminUrl, password) {
+  await page.goto(`${adminUrl}/`);
+  const signInHeading = page.getByRole("heading", { name: /Sign in to Picket|Session expired/ });
+  const overviewHeading = page.getByRole("heading", { name: "Overview" });
+  await Promise.race([signInHeading.waitFor(), overviewHeading.waitFor()]);
+  if (await signInHeading.isVisible()) {
+    await page.getByLabel("Password", { exact: true }).fill(password);
+    await page.getByRole("button", { name: "Sign in" }).click();
+    await overviewHeading.waitFor();
+  }
+}
+
+async function verifyExpiredCopyCheckAndExport(page, core, { malwareAlertId, olderCopy, allCopies, aid }) {
+  const logRes = await page.request.get(`${core.adminUrl}/api/ui/v1/logs/${encodeURIComponent(olderCopy.id)}`, {
+    headers: { "X-Picket-UI": "1" },
+  });
+  assert.equal(logRes.status(), 404, "Older copy original query log record must be expired (404)");
+
+  // Direct URL selects the page-2 expired copy across reload while page 1 only holds 50 of 55 copies.
+  const directCopyPath = `/alerts/${malwareAlertId}/evidence/${encodeURIComponent(olderCopy.id)}`;
+  await page.goto(`${core.adminUrl}${directCopyPath}`);
+  await page.locator(".inspector").getByText("Original query expired from query log").waitFor({ timeout: 15_000 });
+  await page.locator(".inspector").getByText("50 of 55", { exact: true }).waitFor();
+
+  await page.reload();
+  assert.equal(new URL(page.url()).pathname, directCopyPath);
+  await page.locator(".inspector").getByText("Original query expired from query log").waitFor({ timeout: 15_000 });
+  await page.locator(".inspector").getByText(/192\.0\.2\.77/).first().waitFor();
+
+  // Load page 2 of retained copies in the browser list (50 -> 55).
+  await page.locator(".inspector").getByRole("button", { name: "Load more copies" }).click();
+  await page.locator(".inspector").getByText("55 of 55", { exact: true }).waitFor();
+
+  // Check current feeds evaluates live policy separately from historical evidence.
+  await page.locator(".inspector").getByRole("button", { name: "Check current feeds" }).click();
+  await page.locator(".inspector").getByText(/Blocked/i).first().waitFor();
+  await page.locator(".inspector").getByText(/E2E Alert Block|E2E Security Feed/).first().waitFor();
+
+  // Trigger an actual browser download of the atomic JSON snapshot and compare against all 55 retained copies.
+  const [download] = await Promise.all([
+    page.waitForEvent("download"),
+    page.locator(".inspector").getByRole("button", { name: "Export evidence" }).click(),
+  ]);
+  assert.equal(download.suggestedFilename(), `picket-alert-${malwareAlertId}.json`);
+  const downloadPath = await download.path();
+  assert.ok(downloadPath, "Browser download must write snapshot file to disk");
+  const exported = JSON.parse(await readFile(downloadPath, "utf8"));
+  verifyDownloadedEvidenceExport(exported, { alertId: malwareAlertId, expectedCopies: allCopies, expectedAnswerId: aid });
+  return exported;
+}
+
+async function verifyAlertsAndEvidenceNegativeCases(
+  page,
+  core,
+  { malwareAlertId, edgeId, olderHourPrefix, allCopies, aid, exported },
+) {
+  // Missing alert ID surfaces explicit error instead of misattributed or demo data.
+  await page.goto(`${core.adminUrl}/alerts/999999`);
+  await page.locator(".inspector").getByText(/Could not load alert|not found/i).first().waitFor();
+
+  // Missing copy ID (valid Core base64url record ID absent from alert evidence) surfaces explicit not-retained notice.
+  const missingCopyId = Buffer.from(`${olderHourPrefix}\t${edgeId}\tboot-missing\t99999`, "utf8").toString("base64url");
+  await page.goto(`${core.adminUrl}/alerts/${malwareAlertId}/evidence/${encodeURIComponent(missingCopyId)}`);
+  await page.locator(".inspector").getByText("Evidence copy no longer retained").waitFor();
+  assert.equal(await page.locator(".inspector").getByText("Original query expired from query log").count(), 0);
+
+  // Verifier rejects a truncated export missing page-2 copies (50 vs 55) and a misattributed alert ID.
+  assert.throws(
+    () =>
+      verifyDownloadedEvidenceExport(
+        {
+          ...exported,
+          evidence: { ...exported.evidence, items: exported.evidence.items.slice(0, 50) },
+        },
+        { alertId: malwareAlertId, expectedCopies: allCopies, expectedAnswerId: aid },
+      ),
+    /every retained copy/,
+  );
+  assert.throws(
+    () =>
+      verifyDownloadedEvidenceExport(
+        { ...exported, alert: { ...exported.alert, alert: { ...exported.alert.alert, id: malwareAlertId + 1 } } },
+        { alertId: malwareAlertId, expectedCopies: allCopies, expectedAnswerId: aid },
+      ),
+    /alert ID must match/,
+  );
+}
+
+function buildTrafficLogBatches({ nowMs, profileId, bundleId, versions }) {
+  // Place 3 copies in a closed earlier hour (2h ago) so expiring that partition leaves recent copies intact.
+  const olderHourBaseMs = Math.floor((nowMs - 2 * 3_600_000) / 3_600_000) * 3_600_000 + 60_000;
+  const olderHourPrefix = new Date(olderHourBaseMs).toISOString().slice(0, 13);
+  const recentBaseMs = nowMs - 90_000;
+  const wire = buildDnsAResponseWire("malware-e2e.example", [192, 0, 2, 77]);
+  const aid = blake3Hex16(wire);
+  const wireB64 = wire.toString("base64");
+
+  const makeBlockRecord = (seq, atMs, qname, key) => ({
+    t: "q",
+    ts: formatMicrosIso(atMs),
+    boot: "boot-e2e",
+    seq,
+    listener: "lan-dns",
+    proto: "udp",
+    source_addr: "192.0.2.44",
+    device: "02:aa:bb:cc:dd:44",
+    profile: profileId,
+    qname,
+    qtype: "A",
+    do: false,
+    rcode: "NOERROR",
+    decision: "block",
+    reason: { step: 3, bundle: bundleId, key, kind: "subs", stage: "query" },
+    answers: ["192.0.2.77"],
+    targets: [],
+    truncated: false,
+    cname: [],
+    lookups: [],
+    upstream: null,
+    fw: null,
+    us: { total: 42, filter: 7 },
+    versions,
+    answer_id: aid,
+    response: wireB64,
+  });
+
+  const olderLines = [
+    { t: "answer", ts: formatMicrosIso(olderHourBaseMs), boot: "boot-e2e", seq: 1, id: aid, wire: wireB64 },
+    makeBlockRecord(2, olderHourBaseMs + 1_000, "malware-e2e.example", "malware-e2e.example"),
+    makeBlockRecord(3, olderHourBaseMs + 2_000, "malware-e2e.example", "malware-e2e.example"),
+    makeBlockRecord(4, olderHourBaseMs + 3_000, "malware-e2e.example", "malware-e2e.example"),
+  ];
+  const recentLines = [];
+  for (let i = 0; i < 52; i++) {
+    recentLines.push(makeBlockRecord(5 + i, recentBaseMs + i * 500, "malware-e2e.example", "malware-e2e.example"));
+  }
+  recentLines.push(makeBlockRecord(100, recentBaseMs + 30_000, "other-e2e.example", "other-e2e.example"));
+  return { olderHourPrefix, aid, olderLines, recentLines };
+}
+
+async function ingestTrafficBatchesAndWaitAlerts(page, core, edge, events, batches) {
+  const wsCursor = events.cursor();
+  // Ingest the 3 older-hour copies first so their lower alert_evidence IDs land on page 2 after the 52 newer copies.
+  await postEdgeLogs(core, edge, batches.olderLines);
+
+  await events.waitForEvent(
+    (ev) => ev.type === "alert" && Array.isArray(ev.data?.alerts) && ev.data.alerts.length > 0,
+    { after: wsCursor, timeout: 30_000, description: "live alert WebSocket frame after mTLS log ingest" },
+  );
+
+  const malwareAlert = await waitForCondition(
+    "malware-e2e.example security alert with initial 3 older-hour copies",
+    async () => {
+      const res = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/alerts?type=security&limit=50`);
+      const found = res.items.find((a) => a.title.includes("malware-e2e.example"));
+      if (!found) return null;
+      const ev = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/alerts/${found.id}/evidence?limit=1`);
+      return ev.total === 3 ? found : null;
+    },
+    30_000,
+  );
+
+  await postEdgeLogs(core, edge, batches.recentLines);
+
+  const securityAlerts = await waitForCondition(
+    "both category_blocked security alerts",
+    async () => {
+      const res = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/alerts?type=security&limit=50`);
+      const malware = res.items.find((a) => a.id === malwareAlert.id);
+      const other = res.items.find((a) => a.title.includes("other-e2e.example"));
+      return malware && other ? { malware, other } : null;
+    },
+    30_000,
+  );
+  await waitForCondition(
+    "all 55 retained evidence copies stored",
+    async () => {
+      const ev = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/alerts/${securityAlerts.malware.id}/evidence?limit=1`);
+      return ev.total === 55 ? ev : null;
+    },
+    30_000,
+  );
+  return securityAlerts;
+}
+
+test("exercises populated alerts, live updates, actions, auto-clear conflict, multi-page evidence, log expiry, current-feed checks, export snapshot, and negative assertions against real picket-core", async (t) => {
+  const { core, browser } = await startTestEnvironment(t, "live-core-alerts-e2e-");
+  const context = await browser.newContext({ ignoreHTTPSErrors: true, colorScheme: "light", acceptDownloads: true });
+  const page = await context.newPage();
+  page.setDefaultTimeout(15_000);
+
+  const errors = [];
+  const events = trackUiEvents(page);
+  page.on("pageerror", (error) => errors.push(error.message));
+  page.on("console", (message) => {
+    if (message.type() === "error") errors.push(message.text());
+  });
+
+  const adminPassword = "short!";
+  await page.goto(`${core.adminUrl}/`);
+  await completeFirstRunLogin(page, core, adminPassword);
+
+  // Seed a security feed (initially containing ||com^ to trigger a real auto-resolving broad_block alert),
+  // a block bundle, and a profile alerting on security feeds.
+  const feedId = "e2e-sec-feed";
+  const bundleId = "e2e-alert-block";
+  const profileId = "e2e-alert-profile";
+  const cleanRules = "||malware-e2e.example^\n||other-e2e.example^\n";
+  await apiJson(page, "POST", `${core.adminUrl}/api/ui/v1/feeds`, {
+    id: feedId,
+    name: "E2E Security Feed",
+    category: "security",
+    format: "adblock",
+  });
+  const initialSave = await saveManualFeed(page, core.adminUrl, feedId, `${cleanRules}||com^\n`);
+  await apiJson(page, "POST", `${core.adminUrl}/api/ui/v1/bundles`, {
+    id: bundleId,
+    name: "E2E Alert Block",
+    purpose: "block",
+    feeds: [{ feed: feedId }],
+  });
+  const initialHead = await waitForSettledBundleHead(page, core.adminUrl, bundleId, { timeout: 25_000 });
+  await apiJson(page, "POST", `${core.adminUrl}/api/ui/v1/profiles`, {
+    id: profileId,
+    name: "E2E Alert Profile",
+    block: [bundleId],
+    traffic_alerts: { feed_categories: ["security"] },
+  });
+
+  const edge = await registerFakeEdge(page, core, "e2e-alerts-gw", bundleId, initialHead);
+
+  // 1. Trigger a real auto-resolving condition alert, auto-clear it, and assert real Core 409 on reopen.
+  const cleanHead = await verifyAutoClearReopenConflict(page, core, {
+    feedId,
+    bundleId,
+    initialVersion: initialSave.version,
+    initialHead,
+    cleanRules,
+  });
+  const versions = await fetchEdgeVersions(page, core, edge, bundleId, cleanHead);
+
+  // 2. Open /alerts, verify WS live update renders new traffic alerts in place without reload, and persists across reload.
+  await page.goto(`${core.adminUrl}/alerts`);
+  await page.getByRole("heading", { name: "Alerts" }).waitFor();
+  await page.waitForFunction(() => !document.querySelector(".live-status"));
+  await page.evaluate(() => {
+    window.__liveCoreAlertNoReload = "alerts-sentinel";
+  });
+  let reloaded = false;
+  const onLoad = () => {
+    reloaded = true;
+  };
+  page.on("load", onLoad);
+
+  const batches = buildTrafficLogBatches({ nowMs: Date.now(), profileId, bundleId, versions });
+  const securityAlerts = await ingestTrafficBatchesAndWaitAlerts(page, core, edge, events, batches);
+  const { olderHourPrefix, aid } = batches;
+
+  // Verify live in-place update without page reload (defanged domain title) and exact open-alert count in navigation.
+  await page.locator(".grid tbody a.row-link", { hasText: "malware-e2e[.]example" }).waitFor({ timeout: 15_000 });
+  await page.getByRole("link", { name: "Alerts, 2 open" }).waitFor({ timeout: 15_000 });
+  assert.equal(reloaded, false, "Alert live update must render in place without reloading");
+  assert.equal(await page.evaluate(() => window.__liveCoreAlertNoReload), "alerts-sentinel");
+  page.off("load", onLoad);
+
+  await page.reload();
+  await page.locator(".grid tbody a.row-link", { hasText: "malware-e2e[.]example" }).waitFor();
+  await page.getByRole("link", { name: "Alerts, 2 open" }).waitFor();
+
+  // 3. Exercise resolve, reopen, and filter-preserving delete with history replacement, Back/Forward, and reload.
+  await verifyResolveReopenAndFilterPreservingDelete(page, core, {
+    otherAlert: securityAlerts.other,
+  });
+
+  // 4. Collect all 55 copies across page 1 (50) and page 2 (5), expire the older hour's log partition across restart,
+  //    then verify direct copy URL across reload, expired log notice, current-feed check, and downloaded JSON snapshot.
+  const allEvidence = await fetchAllEvidencePages(page, core.adminUrl, securityAlerts.malware.id);
+  assert.equal(allEvidence.total, 55);
+  assert.equal(allEvidence.pages.length, 2, "55 retained copies at limit=50 must span 2 pages");
+  assert.equal(allEvidence.pages[0].items.length, 50);
+  assert.equal(allEvidence.pages[1].items.length, 5);
+  const olderCopy = allEvidence.pages[1].items.find((it) => it.ts.startsWith(olderHourPrefix));
+  assert.ok(olderCopy, "Expected an older-hour copy on page 2 beyond the initial 50 copies");
+
+  const beforeExpireRes = await page.request.get(
+    `${core.adminUrl}/api/ui/v1/logs/${encodeURIComponent(olderCopy.id)}`,
+    { headers: { "X-Picket-UI": "1" } },
+  );
+  assert.equal(beforeExpireRes.status(), 200, "Older copy must exist in query log before partition expiry");
+
+  // Navigate away from the pre-restart port before stopping Core so WS reconnects do not log ERR_CONNECTION_REFUSED.
+  await page.goto("about:blank");
+  await core.restart(async () => {
+    await expireOlderLogPartition(core.dataDir, olderHourPrefix);
+  });
+  await signInExistingCore(page, core.adminUrl, adminPassword);
+
+  const exported = await verifyExpiredCopyCheckAndExport(page, core, {
+    malwareAlertId: securityAlerts.malware.id,
+    olderCopy,
+    allCopies: allEvidence.items,
+    aid,
+  });
+
+  // 5. Negative assertions for missing alert, missing copy, truncated export, and misattributed alert ID.
+  await verifyAlertsAndEvidenceNegativeCases(page, core, {
+    malwareAlertId: securityAlerts.malware.id,
+    edgeId: edge.id,
+    olderHourPrefix,
+    allCopies: allEvidence.items,
+    aid,
+    exported,
+  });
+
+  const unexpectedErrors = errors.filter((e) => !/status of (401|404|409) \(/.test(e));
   assert.deepEqual(unexpectedErrors, []);
 });
