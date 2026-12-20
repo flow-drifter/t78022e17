@@ -8,6 +8,7 @@
 //! | `GET bundles/{id}/versions` | its versions, newest first (cursor pagination) |
 //! | `GET bundles/{id}/warnings?feed=…&kind=…` | its open guardrail alerts and compile-time warnings, with counts by kind (UI need A-40) |
 //! | `GET bundles/{id}/public-suffixes?feed=…` | every public suffix the bundle blocks below the top level, per feed, with its rules and lines (the full list behind each grouped warning, #49; cursor pagination) |
+//! | `GET bundles/{id}/cancellations?feed=…` | every exception or `$badfilter` rule that cancels rules of other feeds of the bundle, per feed, with its line, count and sample (the full list behind each grouped warning, #1345; cursor pagination) |
 //! | `POST bundles/{id}/build` | build now (heavy lane, P0) |
 //! | `GET bundles/{id}/explain?name=…&qtype=…&source_addr=…&client=…&tags=…` | how the bundle's current rules decide a name or address, with picket-rules' reference matcher |
 //!
@@ -226,6 +227,51 @@ pub struct PublicSuffixes {
     /// Distinct (feed, suffix) pairs in all, over every page.
     pub total: u64,
     pub items: Vec<PublicSuffixView>,
+    /// Pass as `cursor` for the next page; null on the last page.
+    pub next_cursor: Option<String>,
+}
+
+/// `?feed=…&cursor=…&limit=…`
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+pub struct CancellationsQuery {
+    /// Only this feed's cancelling rules.
+    pub feed: Option<String>,
+    /// The `next_cursor` of the previous page.
+    #[schemars(length(min = 1))]
+    pub cursor: Option<String>,
+    /// Items per page (default 100, 1 to 500; else 400).
+    #[schemars(range(min = 1, max = crate::web::api::MAX_LIMIT))]
+    pub limit: Option<usize>,
+}
+
+/// One exception or `$badfilter` rule of a feed that cancels rules of other feeds of the bundle,
+/// or may (the scan couldn't prove it within its limits).
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct CancellerView {
+    /// Names the rule among the bundle's cancelling rules (opaque).
+    pub id: String,
+    pub feed: String,
+    /// Its text and source line, as the feed lists it now; null when the feed no longer does.
+    pub rule: Option<String>,
+    pub line: Option<i64>,
+    /// The rules of other feeds it was found to cancel: all of them when `exhaustive`, else at
+    /// least these; 0 when not `proven`.
+    pub cancelled: u64,
+    /// False when the scan couldn't prove within its limits whether it cancels any: it may.
+    pub proven: bool,
+    /// `cancelled` counts every rule it cancels, not a lower bound.
+    pub exhaustive: bool,
+    /// The first rules found cancelled, each `raw (feed)`, at most 5.
+    pub sample: Vec<String>,
+}
+
+/// The cancelling rules behind a bundle's grouped cross-feed cancellation warnings, ordered by
+/// feed, then most cancelled first.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct Cancellations {
+    /// Cancelling rules in all, over every page.
+    pub total: u64,
+    pub items: Vec<CancellerView>,
     /// Pass as `cursor` for the next page; null on the last page.
     pub next_cursor: Option<String>,
 }
@@ -593,18 +639,27 @@ async fn warnings(
     }))
 }
 
-/// The rule behind a `bundle_psl_hits` row (its stored identity), as its feed lists it now;
-/// `None` for an identity that doesn't parse. A read that fails is an error, not a rule the feed
-/// no longer lists.
-fn psl_rule(src: &impl EntrySource, identity_json: &str) -> crate::entries::Result<Option<PublicSuffixRule>> {
+/// The rule a stored identity names (`bundle_psl_hits`, `bundle_cancellers`), as its feed lists
+/// it now: its text and line, both `None` when the feed no longer lists it; `None` for an
+/// identity that doesn't parse. A read that fails is an error, not a rule the feed no longer
+/// lists.
+fn listed_now(
+    src: &impl EntrySource,
+    identity_json: &str,
+) -> crate::entries::Result<Option<(Option<String>, Option<i64>)>> {
     let Ok(i) = serde_json::from_str::<super::guard::Identity>(identity_json) else {
         return Ok(None);
     };
-    let (rule, line) = match src.identity_at((&i.feed, HEAD), &i.ident())? {
+    Ok(Some(match src.identity_at((&i.feed, HEAD), &i.ident())? {
         Some((raw, line)) => (Some(raw), line),
         None => (None, None),
-    };
-    Ok(Some(PublicSuffixRule { rule, line }))
+    }))
+}
+
+/// The rule behind a `bundle_psl_hits` row (its stored identity), as its feed lists it now
+/// ([`listed_now`]).
+fn psl_rule(src: &impl EntrySource, identity_json: &str) -> crate::entries::Result<Option<PublicSuffixRule>> {
+    Ok(listed_now(src, identity_json)?.map(|(rule, line)| PublicSuffixRule { rule, line }))
 }
 
 /// Up to `limit` of the rules of `bundle`'s (`feed`, `suffix`) after `after` (a rule hash,
@@ -753,6 +808,93 @@ async fn public_suffix_rules(
         s.db.read(move |c| psl_rules(c, &entries, &id, &q.feed, &q.suffix, &after, limit))
             .await?;
     Ok(Json(Page { items, next_cursor }))
+}
+
+/// The cancelling rules behind a bundle's grouped cross-feed cancellation warnings, a page at a
+/// time, ordered by feed, then most cancelled first.
+async fn cancellations(
+    State(s): State<SharedState>,
+    ApiPath(id): ApiPath<String>,
+    ApiQuery(q): ApiQuery<CancellationsQuery>,
+) -> ApiResult<Json<Cancellations>> {
+    let model = s.config.model().await?;
+    if !model.bundles.contains_key(&id) {
+        return Err(ApiError::not_found("no such bundle"));
+    }
+    let limit = crate::web::api::limit_param(
+        q.limit,
+        crate::web::api::DEFAULT_LIMIT,
+        crate::web::api::MAX_LIMIT,
+    )?;
+    // The last row of the previous page: feed, count, rule hash.
+    let after: Option<(String, i64, String)> = match &q.cursor {
+        Some(c) => Some(
+            decode_cursor(c)
+                .and_then(|s| {
+                    let mut p = s.splitn(3, '\n');
+                    let (f, n, h) = (p.next()?, p.next()?.parse().ok()?, p.next()?);
+                    Some((f.to_string(), n, h.to_string()))
+                })
+                .ok_or_else(|| ApiError::bad_request("bad cursor"))?,
+        ),
+        None => None,
+    };
+    let feed = q.feed.clone();
+    let entries = s.entries.clone();
+    let (total, items, next_cursor) = s
+        .db
+        .read(move |c| {
+            let total: i64 = c.query_row(
+                "SELECT count(*) FROM bundle_cancellers WHERE bundle_id = ?1 AND (?2 IS NULL OR feed_id = ?2)",
+                rusqlite::params![id, feed],
+                |r| r.get(0),
+            )?;
+            let (af, an, ah) = match &after {
+                Some((f, n, h)) => (Some(f.as_str()), *n, h.as_str()),
+                None => (None, 0, ""),
+            };
+            let mut st = c.prepare(
+                "SELECT feed_id, rule_hash, identity_json, cancelled, proven, exhaustive, sample_json
+                   FROM bundle_cancellers
+                  WHERE bundle_id = ?1 AND (?2 IS NULL OR feed_id = ?2)
+                    AND (?3 IS NULL OR feed_id > ?3 OR (feed_id = ?3
+                         AND (cancelled < ?4 OR (cancelled = ?4 AND rule_hash > ?5))))
+                  ORDER BY feed_id, cancelled DESC, rule_hash LIMIT ?6",
+            )?;
+            type CancellerRow = (String, String, String, i64, bool, bool, String);
+            let mut rows: Vec<CancellerRow> = st
+                .query_map(rusqlite::params![id, feed, af, an, ah, limit + 1], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            let more = rows.len() > limit;
+            rows.truncate(limit);
+            let next_cursor = more
+                .then(|| rows.last().map(|r| encode_cursor(&format!("{}\n{}\n{}", r.0, r.3, r.1))))
+                .flatten();
+            let src = entries.open(c);
+            let mut items = Vec::with_capacity(rows.len());
+            for (feed, id, ij, cancelled, proven, exhaustive, sample) in rows {
+                let (rule, line) = listed_now(&src, &ij)?.unwrap_or_default();
+                items.push(CancellerView {
+                    id,
+                    feed,
+                    rule,
+                    line,
+                    cancelled: u64::try_from(cancelled).unwrap_or(0),
+                    proven,
+                    exhaustive,
+                    sample: serde_json::from_str(&sample).unwrap_or_default(),
+                });
+            }
+            Ok::<_, anyhow::Error>((total, items, next_cursor))
+        })
+        .await?;
+    Ok(Json(Cancellations {
+        total: u64::try_from(total).unwrap_or(0),
+        items,
+        next_cursor,
+    }))
 }
 
 async fn build_now(
@@ -1111,6 +1253,17 @@ pub fn routes() -> Routes {
             .query::<PublicSuffixRulesQuery>()
             .ok_with(openapi::page::<PublicSuffixRule>),
             public_suffix_rules,
+        )
+        .route(
+            Op::get(
+                "/bundles/{id}/cancellations",
+                "listBundleCancellations",
+                "The exception and $badfilter rules that cancel rules of other feeds of the bundle, by feed and most cancelled first, each with its line, count and a sample of what it cancels (the full list behind its grouped cross_feed_cancellation alerts)",
+                "bundles",
+            )
+            .query::<CancellationsQuery>()
+            .ok::<Cancellations>(),
+            cancellations,
         )
         .route(
             Op::post("/bundles/{id}/build", "buildBundleNow", "Build the bundle now (heavy lane, P0)", "bundles")

@@ -268,6 +268,7 @@ const EVENT_KEPT: readonly (readonly unknown[])[] = [
   qk.dnssecQueue,
   ["bundles"],
   ["bundlePublicSuffixes"],
+  ["bundleCancellations"],
   qk.trialResults,
   qk.browserLists,
   qk.safety_findings_by_reference,
@@ -293,6 +294,12 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
   const inv = (queryKey: readonly unknown[]) => {
     stale.push({ queryKey });
   };
+  // A list read a page at a time with more than one page loaded is only marked changed, as the
+  // alerts are: it reads again when next shown rather than reading every page on each event.
+  const invPaged = (queryKey: readonly unknown[]) => {
+    stale.push({ queryKey, predicate: (q) => pagesLoaded(q) <= 1 });
+    void qc.invalidateQueries({ queryKey, predicate: (q) => pagesLoaded(q) > 1, refetchType: "none" });
+  };
   switch (ev.type) {
     case "lookup_trace": {
       const data = ev.data as Extract<UiEventFrame, { type: "lookup_trace" }>["data"] | null;
@@ -311,9 +318,11 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       // request a page: it is only marked changed, and reads again at its own pace (useAlerts).
       stale.push({ queryKey: ["alerts"], predicate: (q) => pagesLoaded(q) <= 1 });
       void qc.invalidateQueries({ queryKey: ["alerts"], predicate: (q) => pagesLoaded(q) > 1, refetchType: "none" });
-      // A build that changes a bundle's public suffixes updates its grouped warning: an open
-      // full list (features/alerts/findings.tsx) reads the current membership too.
+      // A build that changes a bundle's public suffixes or cross-feed cancellations updates its
+      // grouped warning: an open full list (live/alert-cancellations.tsx) reads the current
+      // membership too.
       inv(["bundlePublicSuffixes"]);
+      invPaged(["bundleCancellations"]);
       inv(qk.review);
       inv(qk.providerStatus);
       inv(qk.feedStatus);
@@ -462,14 +471,18 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       inv(["queues"]);
       break;
     }
-    case "bundle_version":
+    case "bundle_version": {
       inv(["bundles"]);
-      // A build can change a suffix's rules without an alert event (#49).
+      // A build can change a suffix's rules, or a cancelling rule's count, without an alert
+      // event (#49): the built bundle's.
       inv(["bundlePublicSuffixes"]);
+      const bundle = (ev.data as { bundle?: string } | null)?.bundle;
+      invPaged(bundle ? ["bundleCancellations", bundle] : ["bundleCancellations"]);
       inv(qk.browserLists);
       inv(qk.safety_findings_by_reference);
       inv(qk.trialResults);
       break;
+    }
     case "lagged":
       // Core dropped events for us: refetch everything; the socket reconnects.
       invalidateAll(qc);

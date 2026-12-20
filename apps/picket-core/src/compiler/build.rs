@@ -101,7 +101,7 @@ impl Mode {
 }
 
 /// What the build's changed entries touched beyond domain keys.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Touched {
     pub pattern: bool,
     /// An exception pattern was added ([`picket_rules::badfilter::is_pattern_exception`]): the
@@ -109,6 +109,9 @@ pub struct Touched {
     pub pattern_exception: bool,
     pub ip: bool,
     pub browser: bool,
+    /// The member feeds that lost a compiled rule: the cross-feed scan's counts of what they
+    /// held may have dropped.
+    pub removed_from: BTreeSet<String>,
 }
 
 /// The previous version a build continues from.
@@ -1087,6 +1090,9 @@ impl BuildJob {
             }
             if !compiled.contains(&rt) {
                 continue;
+            }
+            if !added && !ctx.touched.removed_from.contains(&m.feed) {
+                ctx.touched.removed_from.insert(m.feed.clone());
             }
             let t = source::touch(kind, key, rt.as_str(), flags, value_json);
             if let Some(k) = t.key {

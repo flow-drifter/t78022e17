@@ -1486,6 +1486,56 @@ export type CacheSettings = {
 };
 
 /**
+ * The cancelling rules behind a bundle's grouped cross-feed cancellation warnings, ordered by
+ * feed, then most cancelled first.
+ */
+export type Cancellations = {
+    items: Array<CancellerView>;
+    /**
+     * Pass as `cursor` for the next page; null on the last page.
+     */
+    next_cursor?: string | null;
+    /**
+     * Cancelling rules in all, over every page.
+     */
+    total: number;
+};
+
+/**
+ * One exception or `$badfilter` rule of a feed that cancels rules of other feeds of the bundle,
+ * or may (the scan couldn't prove it within its limits).
+ */
+export type CancellerView = {
+    /**
+     * The rules of other feeds it was found to cancel: all of them when `exhaustive`, else at
+     * least these; 0 when not `proven`.
+     */
+    cancelled: number;
+    /**
+     * `cancelled` counts every rule it cancels, not a lower bound.
+     */
+    exhaustive: boolean;
+    feed: string;
+    /**
+     * Names the rule among the bundle's cancelling rules (opaque).
+     */
+    id: string;
+    line?: number | null;
+    /**
+     * False when the scan couldn't prove within its limits whether it cancels any: it may.
+     */
+    proven: boolean;
+    /**
+     * Its text and source line, as the feed lists it now; null when the feed no longer does.
+     */
+    rule?: string | null;
+    /**
+     * The first rules found cancelled, each `raw (feed)`, at most 5.
+     */
+    sample: Array<string>;
+};
+
+/**
  * What this controller supports, found at the read (not assumed from a version).
  */
 export type Capabilities = {
@@ -12485,6 +12535,50 @@ export type BuildBundleNowResponses = {
 
 export type BuildBundleNowResponse = BuildBundleNowResponses[keyof BuildBundleNowResponses];
 
+export type ListBundleCancellationsData = {
+    body?: never;
+    path: {
+        id: string;
+    };
+    query?: {
+        /**
+         * The `next_cursor` of the previous page.
+         */
+        cursor?: string;
+        /**
+         * Only this feed's cancelling rules.
+         */
+        feed?: string;
+        /**
+         * Items per page (default 100, 1 to 500; else 400).
+         */
+        limit?: number;
+    };
+    url: '/api/ui/v1/bundles/{id}/cancellations';
+};
+
+export type ListBundleCancellationsErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type ListBundleCancellationsError = ListBundleCancellationsErrors[keyof ListBundleCancellationsErrors];
+
+export type ListBundleCancellationsResponses = {
+    /**
+     * Success
+     */
+    200: Cancellations;
+};
+
+export type ListBundleCancellationsResponse = ListBundleCancellationsResponses[keyof ListBundleCancellationsResponses];
+
 export type ExplainBundleData = {
     body?: never;
     path: {
@@ -21173,6 +21267,8 @@ export interface components {
     BundleVersion: BundleVersion;
     BundleVersionEvent: BundleVersionEvent;
     CacheSettings: CacheSettings;
+    Cancellations: Cancellations;
+    CancellerView: CancellerView;
     Capabilities: Capabilities;
     Category: Category;
     CertificateSummary: CertificateSummary;
@@ -21707,6 +21803,7 @@ export interface operations {
   getBundles: { method: "GET"; data: GetBundlesData; response: GetBundlesResponse };
   putBundles: { method: "PUT"; data: PutBundlesData; response: PutBundlesResponse };
   buildBundleNow: { method: "POST"; data: BuildBundleNowData; response: BuildBundleNowResponse };
+  listBundleCancellations: { method: "GET"; data: ListBundleCancellationsData; response: ListBundleCancellationsResponse };
   explainBundle: { method: "GET"; data: ExplainBundleData; response: ExplainBundleResponse };
   listBundlePublicSuffixes: { method: "GET"; data: ListBundlePublicSuffixesData; response: ListBundlePublicSuffixesResponse };
   listBundlePublicSuffixRules: { method: "GET"; data: ListBundlePublicSuffixRulesData; response: ListBundlePublicSuffixRulesResponse };

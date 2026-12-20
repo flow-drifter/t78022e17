@@ -24,14 +24,23 @@
 //!   the set empties (the feed leaving the bundle, or the bundle's deletion, included). Once
 //!   resolved by hand it stays resolved while the set is unchanged or shrinks, and reopens when a
 //!   suffix the alert hasn't shown enters (one that left and came back included), recording which.
-//! - **`bundle_guardrail`**, each when new: each cross-feed `@@` / `$badfilter` canceller, with
-//!   what it was found to cancel ("at least" that when the scan's candidates were cut), or "may
-//!   cancel" when the bounded scan couldn't prove it
-//!   ([`picket_rules::badfilter::cross_feed_cancellations_within`]); a scan that left something
-//!   unchecked (`cancel_scan_incomplete`, with its reasons); more than 10k patterns or
-//!   host-IP mappings; patterns past the reference's budget or too large to build; rules whose
-//!   `$denyallow` entities didn't fit the cap; a shard that can't split. Per-rule warnings resolve
-//!   when the rule leaves the bundle, aggregate ones when their condition clears.
+//! - **`bundle_guardrail`** for cross-feed cancellations (#1345): one per (bundle, feed) whose
+//!   `@@` / `$badfilter` rules cancel rules of other feeds of the bundle, keyed
+//!   `bundle_guardrail:{bundle}:cross_feed_cancellation:{feed}`. Each such rule is kept in
+//!   `bundle_cancellers` with what it was found to cancel ("at least" that when the scan's
+//!   candidates were cut), or as "may cancel" when the bounded scan couldn't prove it
+//!   ([`picket_rules::badfilter::cross_feed_cancellations_within`]). The alert shows how many
+//!   rules cancel, how many rules they cancel and the first [`CANCEL_PREVIEW`] of them;
+//!   `GET bundles/{id}/cancellations` lists them all. A scan of the whole bundle that checked
+//!   everything replaces the rows; any other scan only adds and updates them, so what it didn't
+//!   check never reads as gone. A row goes when its rule leaves the bundle. The alert follows its
+//!   rows while open and resolves when they empty; resolved by hand, it stays resolved until a
+//!   rule it hasn't shown enters.
+//! - **`bundle_guardrail`**, each when new: a cross-feed scan that left something unchecked
+//!   (`cancel_scan_incomplete`, with its reasons); more than 10k patterns or host-IP mappings;
+//!   patterns past the reference's budget or too large to build; rules whose `$denyallow`
+//!   entities didn't fit the cap; a shard that can't split. Each resolves when its condition
+//!   clears.
 //!
 //! Checks run on the entries a build reads as changed (all of them in a fresh or full build), with
 //! cheap filters first so a 10M-entry feed costs little: a key is a public-suffix candidate only
@@ -42,8 +51,8 @@ use std::sync::{Arc, OnceLock};
 
 use anyhow::Result;
 use picket_rules::badfilter::{
-    CANCELLATION_SAMPLE, CancelKind, CrossFeedReport, ScanLimits, cross_feed_cancellations_within,
-    is_pattern_exception, keyed_equivalent_key,
+    CANCELLATION_SAMPLE, CrossFeedReport, ScanLimits, cross_feed_cancellations_within, is_pattern_exception,
+    keyed_equivalent_key,
 };
 use picket_rules::compile::{has_scoped_audience, is_broad, public_suffix_below_tld_section};
 use picket_rules::name::reverse_dotted;
@@ -171,6 +180,31 @@ pub fn psl_private_key(bundle: &str, feed: &str) -> String {
     format!("bundle_guardrail:{bundle}:public_suffix_private:{feed}")
 }
 
+/// Cancelling rules a grouped cross-feed cancellation warning previews (the full list: the API).
+pub const CANCEL_PREVIEW: usize = 5;
+
+/// Bytes of a previewed rule's text the warning keeps.
+const PREVIEW_RULE_BYTES: usize = 512;
+
+/// The grouped cross-feed cancellation warning of `feed`'s rules in `bundle` (#1345).
+pub fn cancel_key(bundle: &str, feed: &str) -> String {
+    format!("bundle_guardrail:{bundle}:cross_feed_cancellation:{feed}")
+}
+
+/// How much of the bundle a build's cross-feed scan covered.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Coverage {
+    /// No scan: nothing a cancellation depends on changed, so the stored rows stand as they are.
+    #[default]
+    Unchanged,
+    /// A scan that left something unchecked or met only the changed keys: a stored row it didn't
+    /// check stays, its count no longer exact.
+    Partial,
+    /// The whole bundle with everything checked (or nothing that could cancel): the stored rows
+    /// it didn't find go.
+    Whole,
+}
+
 /// What a build found; applied in its commit.
 #[derive(Clone, Debug, Default)]
 pub struct Findings {
@@ -179,6 +213,17 @@ pub struct Findings {
     /// Public-suffix blocks the build read, uncapped (each is one stored row, so the grouped
     /// warnings' counts stay exact).
     pub psl: Vec<PslHit>,
+    /// The cancelling rules the cross-feed scan found (or couldn't check), at most
+    /// [`MAX_CANCELLERS`]: each is one stored row behind its feed's grouped warning.
+    pub cancellers: Vec<Found>,
+    /// Cancelling rules the scan checked against every rule they can cancel and found
+    /// cancelling nothing: their rows go, whether or not the scan was complete.
+    pub cleared: Vec<Identity>,
+    /// Exception patterns that met only the changed keys and found nothing there while rules of
+    /// other feeds left the bundle: what a listed one counted may have left, so it reads unproven.
+    pub unproven: Vec<Identity>,
+    /// How much of the bundle the scan covered.
+    pub cancel_coverage: Coverage,
     /// Aggregate conditions: dedupe key → the alert to raise (`None`: resolve).
     pub conditions: BTreeMap<String, Option<RaiseSpec>>,
 }
@@ -403,7 +448,6 @@ struct Pending {
     count: u64,
     /// Every rule it may cancel was checked so far (among the keys the sweep reads).
     complete: bool,
-    raw: Option<(String, Option<i64>)>,
     sample: Vec<String>,
 }
 
@@ -427,11 +471,10 @@ impl Pending {
         }
         Some(Found {
             ident: Identity::from_row(&self.row),
-            kind: CancelKind::Exception,
             count: self.count,
             proven: self.count > 0,
             exhaustive: self.complete && whole,
-            raw: self.raw,
+            merge: false,
             sample: self.sample,
         })
     }
@@ -461,8 +504,8 @@ struct Sweep {
 /// The rule types whose keyed blocks the sweep of every key reads.
 const SWEEP_TYPES: [RuleType; 2] = [RuleType::Dns, RuleType::Ip];
 
-/// One step of the cross-feed guardrail (bundles.md §2): each `@@` / `$badfilter` rule that
-/// cancels rules of another feed of the bundle raises one `bundle_guardrail`. The first step reads
+/// One step of the cross-feed guardrail: each `@@` / `$badfilter` rule that cancels rules of
+/// another feed of the bundle is listed behind its feed's grouped warning. The first step reads
 /// the cancellers; each later step scans [`CANCELLERS_PER_STEP`] of them against the rules they
 /// can cancel (their keys, the keys above and, with a subdomain flag, below them, every pattern,
 /// and the IP rules when one is an IP rule) within [`SCAN_WORK_PER_STEP`], out of [`SCAN_WORK`]
@@ -482,6 +525,7 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
         if ctx.spec.members.len() < 2 || !ctx.spec.compiles() {
             ctx.findings.condition(skip_key, None);
             ctx.findings.condition(incomplete_key(&bundle), None);
+            ctx.findings.cancel_coverage = Coverage::Whole;
             return Ok(true);
         }
         // Nothing a cancellation depends on changed: the warnings stand as they are.
@@ -509,6 +553,7 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
         match read {
             Err(n) => {
                 // A skipped scan says so in its own warning.
+                ctx.findings.cancel_coverage = Coverage::Partial;
                 ctx.findings.condition(incomplete_key(&bundle), None);
                 ctx.findings.condition(
                     skip_key.clone(),
@@ -531,6 +576,7 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
                 ctx.findings.condition(skip_key, None);
                 if cancellers.is_empty() {
                     ctx.findings.condition(incomplete_key(&bundle), None);
+                    ctx.findings.cancel_coverage = Coverage::Whole;
                     return Ok(true);
                 }
                 let incremental = ctx.mode == super::build::Mode::Incremental;
@@ -584,12 +630,10 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
                         row: r,
                         count: 0,
                         complete: false,
-                        raw: None,
                         sample: Vec::new(),
                     });
                 } else {
-                    let found = Found::unchecked(&r);
-                    push_found(ctx, &bundle, found);
+                    ctx.findings.cancellers.push(Found::unchecked(&r));
                 }
             }
         } else {
@@ -613,9 +657,8 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
             scan.work_left = scan.work_left.saturating_sub(out.spent);
             scan.gaps.extend(out.gaps);
             scan.unscanned.extend(out.unscanned);
-            for f in out.found {
-                push_found(ctx, &bundle, f);
-            }
+            ctx.findings.cancellers.extend(out.found);
+            ctx.findings.cleared.extend(out.cleared);
         }
         if scan.next < scan.cancellers.len() || !scan.unscanned.is_empty() || !scan.pending.is_empty() {
             ctx.cancel = Some(scan);
@@ -631,7 +674,6 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
                 row,
                 count: 0,
                 complete: false,
-                raw: None,
                 sample: Vec::new(),
             }));
         } else {
@@ -754,10 +796,25 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
     // Done: the exception patterns' findings, and whether the scan was complete.
     let whole = scan.covers_all;
     for p in std::mem::take(&mut scan.pending) {
-        if let Some(f) = p.into_found(whole) {
-            push_found(ctx, &bundle, f);
+        let ident = Identity::from_row(&p.row);
+        // Met only the changed keys: added rules can't lower what it was counted to cancel
+        // before, but ones of other feeds that left may have been what it counted.
+        let left = ctx.touched.removed_from.iter().any(|f| *f != ident.feed);
+        match p.into_found(whole) {
+            Some(f) => ctx.findings.cancellers.push(Found {
+                merge: !whole && !left,
+                ..f
+            }),
+            None if whole => ctx.findings.cleared.push(ident),
+            None if left => ctx.findings.unproven.push(ident),
+            None => {}
         }
     }
+    ctx.findings.cancel_coverage = if whole && scan.gaps.is_empty() {
+        Coverage::Whole
+    } else {
+        Coverage::Partial
+    };
     if let Some(spec) = incomplete_condition(&bundle, &scan.gaps, scan.covers_all) {
         ctx.findings.condition(incomplete_key(&bundle), spec);
     }
@@ -792,81 +849,33 @@ fn incomplete_condition(
     ))
 }
 
-/// Raises one canceller's finding.
-fn push_found(ctx: &mut Ctx, bundle: &str, f: Found) {
-    let raw = f.raw;
-    let how = match f.kind {
-        CancelKind::Badfilter => "$badfilter",
-        CancelKind::Exception => "exception",
-        CancelKind::RewriteException => "@@…$dnsrewrite",
-    };
-    let (feed, count) = (&f.ident.feed, f.count);
-    let title = match (f.proven, f.exhaustive) {
-        (true, true) => {
-            format!("An {how} in feed {feed} cancels {count} rule(s) of other feeds in bundle {bundle}")
-        }
-        (true, false) => format!(
-            "An {how} in feed {feed} cancels at least {count} rule(s) of other feeds in bundle {bundle} (the scan couldn't check them all)"
-        ),
-        (false, _) => format!(
-            "An {how} in feed {feed} may cancel rules of other feeds in bundle {bundle} (not proven within the scan's limits)"
-        ),
-    };
-    let mut detail = json!({
-        "warning": "cross_feed_cancellation",
-        "proven": f.proven, "exhaustive": f.exhaustive, "cancelled": count, "sample": f.sample,
-    });
-    // Without its raw text here, the commit looks the rule and line up by identity.
-    if let (Some((rule, line)), Some(d)) = (raw, detail.as_object_mut()) {
-        d.insert("rule".into(), json!(rule));
-        d.insert("line".into(), json!(line));
-    }
-    ctx.findings.push(Finding {
-        kind: "bundle_guardrail",
-        severity: Severity::Warning,
-        dedupe_key: format!("bundle_guardrail:{bundle}:cancel:{}", f.ident.short()),
-        title,
-        identity: f.ident,
-        detail,
-    });
-}
-
-/// What the scan found for one canceller: whether it was found cancelling rules of other feeds
-/// (`proven`; else it may, unchecked), how many (all of them when `exhaustive`, else at least
-/// these), its raw text and line, and a sample of what it cancels.
+/// What the scan found for one cancelling rule: whether it was found cancelling rules of other
+/// feeds (`proven`; else it may, unchecked), how many (all of them when `exhaustive`, else at
+/// least these), and a sample of what it cancels. What an exception pattern that met only the
+/// changed keys found replaces what its row said, as a lower bound, when what it counted before
+/// may have left with them; `merge`: nothing of other feeds left, so its row keeps the larger
+/// count.
 #[derive(Clone, Debug)]
-struct Found {
+pub struct Found {
     ident: Identity,
-    kind: CancelKind,
     count: u64,
     proven: bool,
     exhaustive: bool,
-    raw: Option<(String, Option<i64>)>,
+    merge: bool,
     sample: Vec<String>,
 }
 
 impl Found {
-    /// A canceller the scan didn't check.
+    /// A cancelling rule the scan didn't check.
     fn unchecked(r: &Row) -> Found {
         Found {
             ident: Identity::from_row(r),
-            kind: cancel_kind(&r.rule),
             count: 0,
             proven: false,
             exhaustive: false,
-            raw: None,
+            merge: false,
             sample: Vec::new(),
         }
-    }
-}
-
-fn cancel_kind(r: &Rule) -> CancelKind {
-    if r.is_badfilter() {
-        CancelKind::Badfilter
-    } else if r.is_rewrite() {
-        CancelKind::RewriteException
-    } else {
-        CancelKind::Exception
     }
 }
 
@@ -933,6 +942,8 @@ fn add_related_slice(rows: &mut BTreeMap<OrderKey, Row>, slice: &[Row]) -> bool 
 /// exception patterns (left for their own steps), what it couldn't check, and the work spent.
 struct ChunkOut {
     found: Vec<Found>,
+    /// Keyed and `$badfilter` cancellers checked in full and found cancelling nothing.
+    cleared: Vec<Identity>,
     unscanned: Vec<Row>,
     gaps: BTreeSet<&'static str>,
     spent: u64,
@@ -957,6 +968,7 @@ fn scan_chunk(
         .partition(|r| is_pattern_exception(&r.rule));
     let mut out = ChunkOut {
         found: Vec::new(),
+        cleared: Vec::new(),
         unscanned: pats,
         gaps: BTreeSet::new(),
         spent: 0,
@@ -1080,16 +1092,10 @@ fn scan_chunk(
                 continue;
             }
             reported.insert(&row.order);
-            need_raw.push(row);
             for i in &rep.sample {
                 if let Some(s) = rows.get(*i) {
                     need_raw.push(s);
                 }
-            }
-        }
-        for row in rows.iter().filter(|r| mine.contains(&r.order)) {
-            if cut.contains(&row.order) && !reported.contains(&row.order) {
-                need_raw.push(row);
             }
         }
         let raw_map = resolve_raw_batch(c, view, &need_raw)?;
@@ -1117,20 +1123,23 @@ fn scan_chunk(
                 .collect();
             out.found.push(Found {
                 ident: Identity::from_row(row),
-                kind: rep.kind,
                 count: rep.count,
                 proven: rep.proven,
                 exhaustive: rep.proven && !report.capped && !cut.contains(&row.order),
-                raw: raw_map.get(&(row.feed.clone(), row.entry_id)).cloned().flatten(),
+                merge: false,
                 sample,
             });
         }
-        // Found cancelling nothing among candidates that were cut: it may still.
+        // Found cancelling nothing among candidates that were cut: it may still. Among all of
+        // them (a scan the work cap stopped lists those it didn't reach unproven): it doesn't.
         for row in rows.iter().filter(|r| mine.contains(&r.order)) {
-            if cut.contains(&row.order) && !reported.contains(&row.order) {
-                let mut f = Found::unchecked(row);
-                f.raw = raw_map.get(&(row.feed.clone(), row.entry_id)).cloned().flatten();
-                out.found.push(f);
+            if reported.contains(&row.order) {
+                continue;
+            }
+            if cut.contains(&row.order) {
+                out.found.push(Found::unchecked(row));
+            } else {
+                out.cleared.push(Identity::from_row(row));
             }
         }
     }
@@ -1199,9 +1208,8 @@ fn scan_patterns(
         out.gaps.insert(gap::WORK);
     }
     let complete = out.gaps.is_empty();
-    let mut need_raw: Vec<&Row> = Vec::with_capacity(pats.len());
-    for (i, row) in pats.iter().enumerate() {
-        need_raw.push(row);
+    let mut need_raw: Vec<&Row> = Vec::new();
+    for i in 0..pats.len() {
         if let Some(rep) = report.get(i) {
             for j in &rep.sample {
                 if let Some(s) = rows.get(*j) {
@@ -1230,12 +1238,10 @@ fn scan_patterns(
             ),
             None => (0, Vec::new()),
         };
-        let raw = raw_map.get(&(row.feed.clone(), row.entry_id)).cloned().flatten();
         out.pending.push(Pending {
             row,
             count,
             complete,
-            raw,
             sample,
         });
     }
@@ -1407,6 +1413,7 @@ pub fn apply(
     alerts: &crate::alerts::Alerts,
     bundle: &str,
     members: &[Member],
+    compiled: &[(String, Vec<String>)],
     psl_members: &[(String, Vec<String>)],
     runs: &Runs,
     findings: &Findings,
@@ -1459,12 +1466,13 @@ pub fn apply(
         }
     }
     apply_public_suffix(tx, &src, alerts, bundle, psl_members, runs, &findings.psl, ch)?;
+    apply_cancellations(tx, &src, alerts, bundle, compiled, runs, findings, ch)?;
     // Per-rule alerts whose rule left the bundle; open broad blocks of rules still in it take
     // the severity the policy gives them now (an older release's critical scoped block).
     let open: Vec<(String, String, String, String)> = {
         let mut st = tx.prepare(
             "SELECT dedupe_key, details_json, kind, severity FROM alerts WHERE bundle_id = ?1 AND state = 'open'
-               AND kind IN ('broad_block', 'broad_allow', 'bundle_guardrail')",
+               AND kind IN ('broad_block', 'broad_allow')",
         )?;
         st.query_map([bundle], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<rusqlite::Result<_>>()?
@@ -1524,18 +1532,21 @@ fn entry_present(src: &impl EntrySource, runs: &Runs, ident: &Identity) -> Resul
         .is_some())
 }
 
-/// `bundle_id`'s open alerts whose dedupe key starts with `prefix`: (dedupe key, feed).
+/// `bundle_id`'s open alerts whose dedupe key starts with `prefix`: (dedupe key, feed). With
+/// `by_hand`, also those resolved by hand, whose resolution [`crate::alerts::Alerts::resolve_in`]
+/// clears once their cause is gone, so they can't be reopened.
 fn open_with_prefix(
     tx: &rusqlite::Transaction<'_>,
     bundle: &str,
     prefix: &str,
+    by_hand: bool,
 ) -> rusqlite::Result<Vec<(String, Option<String>)>> {
     let n = i64::try_from(prefix.chars().count()).unwrap_or(i64::MAX);
     let mut st = tx.prepare(
         "SELECT dedupe_key, feed_id FROM alerts WHERE bundle_id = ?1 AND kind = 'bundle_guardrail'
-           AND state = 'open' AND substr(dedupe_key, 1, ?3) = ?2",
+           AND (state = 'open' OR (?4 AND resolved_by_hand = 1)) AND substr(dedupe_key, 1, ?3) = ?2",
     )?;
-    st.query_map(rusqlite::params![bundle, prefix, n], |r| {
+    st.query_map(rusqlite::params![bundle, prefix, n, by_hand], |r| {
         Ok((r.get(0)?, r.get(1)?))
     })?
     .collect()
@@ -1610,7 +1621,7 @@ fn apply_public_suffix(
         }
     }
     for prefix in [psl_key(bundle, ""), psl_private_key(bundle, "")] {
-        for (_, feed) in open_with_prefix(tx, bundle, &prefix)? {
+        for (_, feed) in open_with_prefix(tx, bundle, &prefix, false)? {
             if let Some(f) = feed {
                 feeds.insert(f);
             }
@@ -1733,9 +1744,273 @@ pub fn retire_public_suffix(
 ) -> rusqlite::Result<()> {
     tx.execute("DELETE FROM bundle_psl_hits WHERE bundle_id = ?1", [bundle])?;
     for prefix in [psl_key(bundle, ""), psl_private_key(bundle, "")] {
-        for (key, _) in open_with_prefix(tx, bundle, &prefix)? {
+        for (key, _) in open_with_prefix(tx, bundle, &prefix, false)? {
             alerts.resolve_in(tx, &key, Some(&json!({"bundle_deleted": true})), ch)?;
         }
+    }
+    Ok(())
+}
+
+/// Stores a cancelling rule the scan found, replacing what its row said.
+const CANCELLER_UPSERT: &str = "INSERT INTO bundle_cancellers(bundle_id, feed_id, rule_hash, identity_json,
+       cancelled, proven, exhaustive, sample_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+     ON CONFLICT (bundle_id, feed_id, rule_hash) DO UPDATE SET cancelled = excluded.cancelled,
+       proven = excluded.proven, exhaustive = excluded.exhaustive, sample_json = excluded.sample_json";
+
+/// Adds what a sweep of the changed keys found to a row whose count still holds (no rule of
+/// another feed left): the larger count, as a lower bound, proven once either read proved it.
+const CANCELLER_MERGE: &str = "INSERT INTO bundle_cancellers(bundle_id, feed_id, rule_hash, identity_json,
+       cancelled, proven, exhaustive, sample_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+     ON CONFLICT (bundle_id, feed_id, rule_hash) DO UPDATE SET exhaustive = 0,
+       proven = proven OR excluded.proven, cancelled = max(cancelled, excluded.cancelled),
+       sample_json = CASE WHEN proven = 0 OR sample_json = '[]' THEN excluded.sample_json
+                     ELSE sample_json END";
+
+/// The cross-feed cancellation step of a build's commit (#1345): the cancelling rules the scan
+/// found go into `bundle_cancellers`, replacing every row when the scan covered the whole bundle
+/// ([`Coverage::Whole`]) and adding to them otherwise: a rule the scan didn't check isn't gone,
+/// but its count is no longer exact. Rows of rules it checked in full and found cancelling
+/// nothing, and of rules that left the bundle, go; and each (bundle, feed) pair's grouped warning
+/// is brought in line with its rows ([`cancel_summarise`]). `compiled`: per member feed, the rule types the bundle
+/// compiles from it.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one commit's transaction, entry store, bundle, runs and findings"
+)]
+fn apply_cancellations(
+    tx: &rusqlite::Transaction<'_>,
+    src: &impl EntrySource,
+    alerts: &crate::alerts::Alerts,
+    bundle: &str,
+    compiled: &[(String, Vec<String>)],
+    runs: &Runs,
+    findings: &Findings,
+    ch: &mut Changes,
+) -> Result<()> {
+    let mut feeds: BTreeSet<String> = BTreeSet::new();
+    for i in &findings.cleared {
+        tx.prepare_cached(
+            "DELETE FROM bundle_cancellers WHERE bundle_id = ?1 AND feed_id = ?2 AND rule_hash = ?3",
+        )?
+        .execute(rusqlite::params![bundle, i.feed, i.short()])?;
+        feeds.insert(i.feed.clone());
+    }
+    for i in &findings.unproven {
+        tx.prepare_cached(
+            "UPDATE bundle_cancellers SET proven = 0, cancelled = 0, exhaustive = 0, sample_json = '[]'
+              WHERE bundle_id = ?1 AND feed_id = ?2 AND rule_hash = ?3",
+        )?
+        .execute(rusqlite::params![bundle, i.feed, i.short()])?;
+    }
+    let mut found: HashSet<(String, String)> = HashSet::new();
+    for f in &findings.cancellers {
+        let hash = f.ident.short();
+        let sql = if f.merge {
+            CANCELLER_MERGE
+        } else {
+            CANCELLER_UPSERT
+        };
+        tx.prepare_cached(sql)?.execute(rusqlite::params![
+            bundle,
+            f.ident.feed,
+            hash,
+            serde_json::to_string(&f.ident).unwrap_or_default(),
+            i64::try_from(f.count).unwrap_or(i64::MAX),
+            f.proven,
+            f.exhaustive,
+            serde_json::to_string(&f.sample).unwrap_or_else(|_| "[]".into()),
+        ])?;
+        found.insert((f.ident.feed.clone(), hash));
+    }
+    let rows: Vec<(String, String, String)> = {
+        let mut st = tx.prepare(
+            "SELECT feed_id, rule_hash, identity_json FROM bundle_cancellers WHERE bundle_id = ?1",
+        )?;
+        st.query_map([bundle], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    for (feed, hash, ij) in rows {
+        let checked = found.contains(&(feed.clone(), hash.clone()));
+        let keep = if findings.cancel_coverage == Coverage::Whole {
+            checked
+        } else {
+            // Kept while the bundle still compiles the rule: its feed is a member the bundle
+            // compiles the rule's type from, and the rule is still in the feed.
+            match serde_json::from_str::<Identity>(&ij) {
+                Ok(i) => {
+                    compiled
+                        .iter()
+                        .any(|(f, types)| *f == feed && types.contains(&i.rule_type))
+                        && entry_present(src, runs, &i)?
+                }
+                Err(_) => false,
+            }
+        };
+        if !keep {
+            tx.execute(
+                "DELETE FROM bundle_cancellers WHERE bundle_id = ?1 AND feed_id = ?2 AND rule_hash = ?3",
+                rusqlite::params![bundle, feed, hash],
+            )?;
+        } else if !checked && findings.cancel_coverage == Coverage::Partial {
+            // Kept without this scan checking it: the bundle changed since its count was exact.
+            tx.prepare_cached(
+                "UPDATE bundle_cancellers SET exhaustive = 0
+                  WHERE bundle_id = ?1 AND feed_id = ?2 AND rule_hash = ?3 AND exhaustive = 1",
+            )?
+            .execute(rusqlite::params![bundle, feed, hash])?;
+        }
+        feeds.insert(feed);
+    }
+    for (_, feed) in open_with_prefix(tx, bundle, &cancel_key(bundle, ""), true)? {
+        feeds.extend(feed);
+    }
+    for feed in feeds {
+        cancel_summarise(tx, src, alerts, bundle, &feed, runs, ch)?;
+    }
+    Ok(())
+}
+
+/// Brings one (bundle, feed) grouped cross-feed cancellation warning in line with its rows, as
+/// the public-suffix warnings are ([`psl_summarise_section`]): open, its summary follows them;
+/// resolved by hand, it stays resolved until a rule it hasn't shown enters, which reopens it; no
+/// rows left, it resolves.
+fn cancel_summarise(
+    tx: &rusqlite::Transaction<'_>,
+    src: &impl EntrySource,
+    alerts: &crate::alerts::Alerts,
+    bundle: &str,
+    feed: &str,
+    runs: &Runs,
+    ch: &mut Changes,
+) -> Result<()> {
+    let key = cancel_key(bundle, feed);
+    // identity, cancelled, proven, exhaustive, shown by the alert already; most cancelled first
+    let rows: Vec<(String, i64, bool, bool, bool)> = {
+        let mut st = tx.prepare(
+            "SELECT identity_json, cancelled, proven, exhaustive, alerted FROM bundle_cancellers
+              WHERE bundle_id = ?1 AND feed_id = ?2 ORDER BY cancelled DESC, rule_hash",
+        )?;
+        st.query_map(rusqlite::params![bundle, feed], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?
+    };
+    if rows.is_empty() {
+        alerts.resolve_in(tx, &key, Some(&json!({"cancellers": 0})), ch)?;
+        return Ok(());
+    }
+    let total = rows.len();
+    let unproven = rows.iter().filter(|r| !r.2).count();
+    // Summed over the rules: two rules cancelling one rule make two cancellations.
+    let cancellations = rows.iter().fold(0i64, |n, r| n.saturating_add(r.1));
+    let exhaustive = rows.iter().all(|r| r.2 && r.3);
+    let added = rows.iter().any(|r| !r.4);
+    let mut preview = Vec::new();
+    for (ij, n, proven, exh, _) in rows.iter().take(CANCEL_PREVIEW) {
+        let listed = match serde_json::from_str::<Identity>(ij) {
+            Ok(i) => src.identity_at((&i.feed, read_at(runs, &i.feed)), &i.ident())?,
+            Err(_) => None,
+        };
+        // Bounded, so the details stay within an alert's: a feed's line can be long.
+        let (rule, line) = listed.map_or((None, None), |(r, l)| {
+            (Some(crate::util::sanitize_for_message(&r, PREVIEW_RULE_BYTES)), l)
+        });
+        preview
+            .push(json!({"rule": rule, "line": line, "cancelled": n, "proven": proven, "exhaustive": exh}));
+    }
+    let detail = json!({
+        "warning": "cross_feed_cancellation",
+        "bundle": bundle,
+        "feed": feed,
+        "cancellers": total,
+        "cancellations": cancellations,
+        "exhaustive": exhaustive,
+        "unproven": unproven,
+        "preview": preview,
+        "more": total.saturating_sub(CANCEL_PREVIEW),
+    });
+    let title = cancel_title(bundle, feed, total, unproven, cancellations, exhaustive);
+    let current: Option<(String, String)> = tx
+        .query_row(
+            "SELECT state, details_json FROM alerts WHERE dedupe_key = ?1",
+            [&key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let shown = match current {
+        Some((state, old)) if state == "open" || !added => {
+            if serde_json::from_str::<Value>(&old).ok().as_ref() != Some(&detail) {
+                alerts.update_summary_in(tx, &key, &title, &detail, ch)?;
+            }
+            state == "open"
+        }
+        // New, or resolved and a rule it hasn't shown entered: raised (reopened).
+        _ => {
+            let spec = RaiseSpec::new("bundle_guardrail", Severity::Warning, key.clone(), title, detail)
+                .bundle(bundle.to_string())
+                .feed(feed.to_string());
+            alerts.raise_in(tx, &spec, ch)?.is_some()
+        }
+    };
+    if shown && added {
+        tx.execute(
+            "UPDATE bundle_cancellers SET alerted = 1 WHERE bundle_id = ?1 AND feed_id = ?2 AND alerted = 0",
+            rusqlite::params![bundle, feed],
+        )?;
+    }
+    Ok(())
+}
+
+/// A grouped cross-feed cancellation warning's title: how many of `feed`'s rules cancel rules of
+/// other feeds, how many cancellations they make ("at least" when the count is a lower bound; a
+/// rule two of them cancel counts twice), and how many more may.
+fn cancel_title(
+    bundle: &str,
+    feed: &str,
+    total: usize,
+    unproven: usize,
+    cancellations: i64,
+    exhaustive: bool,
+) -> String {
+    let rules = |n: usize| format!("{n} rule{}", if n == 1 { "" } else { "s" });
+    let proven = total.saturating_sub(unproven);
+    let may = "may cancel rules of other feeds";
+    let why = "not proven within the scan's limits";
+    if proven == 0 {
+        return format!(
+            "{} in feed {feed} {may} in bundle {bundle} ({why})",
+            rules(unproven)
+        );
+    }
+    let count = format!(
+        "{}{cancellations} cancellation{}",
+        if exhaustive { "" } else { "at least " },
+        if cancellations == 1 { "" } else { "s" }
+    );
+    let cancel = if proven == 1 { "cancels" } else { "cancel" };
+    let title = format!(
+        "{} in feed {feed} {cancel} rules of other feeds in bundle {bundle}",
+        rules(proven)
+    );
+    if unproven > 0 {
+        format!("{title} ({count}); {unproven} more {may} ({why})")
+    } else if !exhaustive {
+        format!("{title} ({count}; the scan couldn't check them all)")
+    } else {
+        format!("{title} ({count})")
+    }
+}
+
+/// A deleted bundle's cancelling-rule rows go and its grouped cancellation warnings resolve.
+pub fn retire_cancellations(
+    tx: &rusqlite::Transaction<'_>,
+    alerts: &crate::alerts::Alerts,
+    bundle: &str,
+    ch: &mut Changes,
+) -> rusqlite::Result<()> {
+    tx.execute("DELETE FROM bundle_cancellers WHERE bundle_id = ?1", [bundle])?;
+    for (key, _) in open_with_prefix(tx, bundle, &cancel_key(bundle, ""), true)? {
+        alerts.resolve_in(tx, &key, Some(&json!({"bundle_deleted": true})), ch)?;
     }
     Ok(())
 }
@@ -1847,7 +2122,6 @@ mod tests {
             row: row("@@/^ads\\./", "b"),
             count,
             complete,
-            raw: None,
             sample: Vec::new(),
         };
         assert!(pending(0, true).into_found(true).is_none(), "a complete negative");
@@ -1895,6 +2169,26 @@ mod tests {
         assert!(
             incomplete_condition("b1", &none, false).is_none(),
             "a complete scan of the changed keys only leaves it standing"
+        );
+    }
+
+    #[test]
+    fn the_grouped_cancellation_title_says_how_many_and_when_a_count_is_a_lower_bound() {
+        assert_eq!(
+            cancel_title("b", "f", 1, 0, 1, true),
+            "1 rule in feed f cancels rules of other feeds in bundle b (1 cancellation)"
+        );
+        assert_eq!(
+            cancel_title("b", "f", 3, 0, 40, false),
+            "3 rules in feed f cancel rules of other feeds in bundle b (at least 40 cancellations; the scan couldn't check them all)"
+        );
+        assert_eq!(
+            cancel_title("b", "f", 3, 1, 7, false),
+            "2 rules in feed f cancel rules of other feeds in bundle b (at least 7 cancellations); 1 more may cancel rules of other feeds (not proven within the scan's limits)"
+        );
+        assert_eq!(
+            cancel_title("b", "f", 2, 2, 0, false),
+            "2 rules in feed f may cancel rules of other feeds in bundle b (not proven within the scan's limits)"
         );
     }
 }

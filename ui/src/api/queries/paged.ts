@@ -178,6 +178,43 @@ export function resetPagedLists(qc: QueryClient) {
   void qc.resetQueries({ predicate: isPagedList });
 }
 
+/**
+ * Reads every loaded page of the infinite list under `queryKey` again once it was marked changed
+ * with more than one page loaded (which an event only marks: api/events.ts), at most once per
+ * `gapMs`: during a storm of events each would otherwise send a request for every page. All pages
+ * are read, not the first alone, since a change can be anywhere in the list.
+ */
+export function useLoadedPagesRefresh(queryKey: readonly unknown[], gapMs: number) {
+  const qc = useQueryClient();
+  const hash = hashKey(queryKey);
+  React.useEffect(() => {
+    // Whether a change was marked after the last read of the whole list was sent: by order, not by time.
+    let seq = 0;
+    let marked = 0;
+    let sent = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const read = () => {
+      timer = undefined;
+      const query = qc.getQueryCache().get(hash);
+      if (!query || marked < sent || pagesLoaded(query) <= 1) return;
+      // A read that is out (a next page, or one sent before the change) does not cover it: after it.
+      if (query.state.fetchStatus !== "idle") timer = setTimeout(read, 1_000);
+      else void qc.refetchQueries({ queryKey: query.queryKey, exact: true });
+    };
+    const unsubscribe = qc.getQueryCache().subscribe((e) => {
+      if (e.type !== "updated" || e.query.queryHash !== hash) return;
+      if (e.action.type === "fetch" && !e.action.meta?.fetchMore) sent = ++seq;
+      if (e.action.type !== "invalidate") return;
+      marked = ++seq;
+      if (timer === undefined && pagesLoaded(e.query) > 1) timer = setTimeout(read, Math.max(0, e.query.state.dataUpdatedAt + gapMs - Date.now()));
+    });
+    return () => {
+      unsubscribe();
+      clearTimeout(timer);
+    };
+  }, [qc, hash, gapMs]);
+}
+
 /** Whether a query is a `usePagedList`'s. */
 export const isPagedList = (q: { meta?: Record<string, unknown> }) => q.meta?.pagedList === true;
 

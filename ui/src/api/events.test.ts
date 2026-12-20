@@ -31,13 +31,20 @@ describe("UI WebSocket events (api.md §7)", () => {
     expect(keys()).toEqual(expect.arrayContaining(['["feeds"]', '["feed-providers"]', '["attention"]', '["queues"]']));
     spy.mockClear();
     applyEvent(qc, { type: "alert", data: { alerts: [], alerts_truncated: false, changes: 1 } });
-    // An open public-suffix list follows its grouped warning (#49).
-    expect(keys()).toEqual(expect.arrayContaining(['["alerts"]', '["bundlePublicSuffixes"]', '["attention"]', '["queues"]']));
+    // An open public-suffix or cancelling-rule list follows its grouped warning (#49, #1345).
+    expect(keys()).toEqual(
+      expect.arrayContaining(['["alerts"]', '["bundlePublicSuffixes"]', '["bundleCancellations"]', '["attention"]', '["queues"]']),
+    );
     spy.mockClear();
     applyEvent(qc, { type: "bundle_version", data: { bundle: "b" } });
-    expect(keys()).toEqual(expect.arrayContaining(['["bundles"]', '["bundlePublicSuffixes"]', '["browser-lists"]']));
+    // Only the built bundle's cancelling rules (#1345).
+    expect(keys()).toEqual(
+      expect.arrayContaining(['["bundles"]', '["bundlePublicSuffixes"]', '["bundleCancellations","b"]', '["browser-lists"]']),
+    );
+    expect(keys()).not.toContain('["bundleCancellations"]');
     // Events keep it fresh, so the socket's first open reads it once more.
     expect(keptByEvents(["bundlePublicSuffixes", "b", "f"])).toBe(true);
+    expect(keptByEvents(["bundleCancellations", "b", "f"])).toBe(true);
     // A suffix's further rules (issue 115) sit under the same key, so they follow too.
     expect(keptByEvents(["bundlePublicSuffixes", "b", "f", "rules", "co.uk", "c1"])).toBe(true);
     expect(keptByEvents(["attention"])).toBe(true);

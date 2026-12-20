@@ -110,6 +110,8 @@ export type ProviderFile = S["ProviderFile"];
 export type ProviderStatus = S["ProviderStatus"];
 export type KChoiceRecord = S["KChoiceRecord"];
 export type PublicSuffixItem = S["PublicSuffixView"];
+/** A rule of a feed that cancels rules of other feeds of its bundle (#1345). */
+export type CancellerItem = S["CancellerView"];
 export type PublicSuffixRule = S["PublicSuffixRule"];
 export type RefEntityKind = S["EntityKind"];
 export type RefItem = S["RefItem"];

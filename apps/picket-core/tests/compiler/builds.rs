@@ -2247,30 +2247,13 @@ async fn below_ordered_skips_ip_only_members_and_preserves_member_priority_at_ca
     save(&c, "late-cancel", &late).await;
     build(&c, "cap-cancel").await.unwrap();
 
-    // The cross-feed cancellation alert for `late-cancel` must prove it cancels `early-dns`'s
+    // The cancelling rule listed for `late-cancel` must prove it cancels `early-dns`'s
     // `z-target.sub.example` even though `below` hit the cap.
-    let cancel_details: Vec<String> = c
-        .state
-        .db
-        .read(|db| {
-            let mut st = db.prepare(
-                "SELECT details_json FROM alerts
-                 WHERE bundle_id = 'cap-cancel' AND kind = 'bundle_guardrail' AND state = 'open'
-                   AND dedupe_key LIKE 'bundle_guardrail:cap-cancel:cancel:%'",
-            )?;
-            let rows = st
-                .query_map([], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok::<_, anyhow::Error>(rows)
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        cancel_details.len(),
-        1,
-        "expected 1 cancellation alert: {cancel_details:?}"
-    );
-    let d: Value = serde_json::from_str(&cancel_details[0]).unwrap();
+    let (st, page) = get(&c, "/bundles/cap-cancel/cancellations?feed=late-cancel").await;
+    assert_eq!(st, 200, "{page}");
+    let items = page["items"].as_array().cloned().unwrap_or_default();
+    assert_eq!(items.len(), 1, "expected 1 cancelling rule: {page}");
+    let d = &items[0];
     assert_eq!(
         d["proven"], true,
         "member-priority fallback must prove cross-feed hit: {d}"

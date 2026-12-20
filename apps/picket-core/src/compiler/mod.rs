@@ -710,6 +710,7 @@ pub async fn retire(cx: &BuildCx, bundle: &str, incarnation: Option<i64>) -> any
             let published = crate::store::publish::publish(c, Vec::new(), |tx, swaps| {
                 let mut ch = Changes::default();
                 guard::retire_public_suffix(tx, &alerts, &b, &mut ch)?;
+                guard::retire_cancellations(tx, &alerts, &b, &mut ch)?;
                 alerts.resolve_in(
                     tx,
                     &format!("bundle_build_failed:{b}"),

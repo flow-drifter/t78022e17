@@ -2941,6 +2941,91 @@
         },
         "type": "object"
       },
+      "Cancellations": {
+        "description": "The cancelling rules behind a bundle's grouped cross-feed cancellation warnings, ordered by\nfeed, then most cancelled first.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/CancellerView"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` for the next page; null on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "total": {
+            "description": "Cancelling rules in all, over every page.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total",
+          "items"
+        ],
+        "type": "object"
+      },
+      "CancellerView": {
+        "description": "One exception or `$badfilter` rule of a feed that cancels rules of other feeds of the bundle,\nor may (the scan couldn't prove it within its limits).",
+        "properties": {
+          "cancelled": {
+            "description": "The rules of other feeds it was found to cancel: all of them when `exhaustive`, else at\nleast these; 0 when not `proven`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "exhaustive": {
+            "description": "`cancelled` counts every rule it cancels, not a lower bound.",
+            "type": "boolean"
+          },
+          "feed": {
+            "type": "string"
+          },
+          "id": {
+            "description": "Names the rule among the bundle's cancelling rules (opaque).",
+            "type": "string"
+          },
+          "line": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "proven": {
+            "description": "False when the scan couldn't prove within its limits whether it cancels any: it may.",
+            "type": "boolean"
+          },
+          "rule": {
+            "description": "Its text and source line, as the feed lists it now; null when the feed no longer does.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sample": {
+            "description": "The first rules found cancelled, each `raw (feed)`, at most 5.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "feed",
+          "cancelled",
+          "proven",
+          "exhaustive",
+          "sample"
+        ],
+        "type": "object"
+      },
       "Capabilities": {
         "description": "What this controller supports, found at the read (not assumed from a version).",
         "properties": {
@@ -27112,6 +27197,80 @@
           }
         ],
         "summary": "Build the bundle now (heavy lane, P0)",
+        "tags": [
+          "bundles"
+        ]
+      }
+    },
+    "/api/ui/v1/bundles/{id}/cancellations": {
+      "get": {
+        "operationId": "listBundleCancellations",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "The `next_cursor` of the previous page.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only this feed's cancelling rules.",
+            "in": "query",
+            "name": "feed",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Items per page (default 100, 1 to 500; else 400).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "maximum": 500,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Cancellations"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "The exception and $badfilter rules that cancel rules of other feeds of the bundle, by feed and most cancelled first, each with its line, count and a sample of what it cancels (the full list behind its grouped cross_feed_cancellation alerts)",
         "tags": [
           "bundles"
         ]
