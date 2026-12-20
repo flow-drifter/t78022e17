@@ -382,14 +382,15 @@ export function readLiveRoute(loc: Pick<Location, "pathname" | "search"> = windo
     return { page: "overview", search, ...(range ? { range } : {}), notFound: "/" + rawPath };
   }
   const page = first as Page;
-  const { id, tab, field, copy } = liveRouteField(page, second, third, fourth);
+  const { id, tab, field, copy: pathCopy } = liveRouteField(page, second, third, fourth);
   const closed = page === "alerts" && tab === "Recorded evidence" && params.get("copy") === "none";
+  const copy = pathCopy ?? (closed ? null : undefined);
   return {
     page,
     id,
     tab,
     ...(field ? { field } : {}),
-    ...(copy ? { copy } : closed ? { copy: null } : {}),
+    ...(copy !== undefined ? { copy } : {}),
     search,
     ...routeQueryState(page, params),
   };
