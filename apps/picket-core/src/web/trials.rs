@@ -145,7 +145,7 @@ fn no_trial(profile: &str, bundle: &str) -> CoreError {
 async fn run(
     state: &SharedState,
     profile: String,
-    opts: SaveOpts,
+    mut opts: SaveOpts,
     expected_bundle_rev: Option<[u8; 16]>,
     actor: Actor,
     action: Action,
@@ -206,8 +206,9 @@ async fn run(
                     if !trial.contains(bundle) {
                         return Err(no_trial(&profile, bundle));
                     }
+                    let current = before.bundles.get(bundle).map(bundle_revision);
                     if let Some(want) = expected_bundle_rev
-                        && before.bundles.get(bundle).map(bundle_revision) != Some(want)
+                        && current != Some(want)
                     {
                         return Err(CoreError::ConflictCode(
                             "bundle_changed",
@@ -216,6 +217,7 @@ async fn run(
                             ),
                         ));
                     }
+                    opts.trial_end_revision = current;
                     trial.retain(|b| b != bundle);
                     bundle.clone()
                 }

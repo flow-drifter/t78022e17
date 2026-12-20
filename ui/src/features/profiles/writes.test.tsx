@@ -4,7 +4,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { act, renderHook, waitFor } from "@testing-library/react";
-import { StaleEntity, useSaveEntity } from "@/api/queries";
+import { StaleEntity, useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries";
 import type { ProfileDef } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
 import { enforceTrial } from "./model";
@@ -28,6 +28,31 @@ function holdFirst(fetchMock: (req: Request) => Promise<Response>, match: (req: 
 }
 
 describe("writes to one profile", () => {
+  it.each(["PUT", "DELETE"])("refreshes trial bundle ownership after profile %s", async (method) => {
+    const c = core(undefined, [
+      {
+        method: "GET",
+        path: "/bundles",
+        body: () => {
+          const profile = c.profile("kids") as ProfileDef | undefined;
+          const owner = profile?.trial_bundles?.includes("block-new") ? "kids" : null;
+          return { items: [{ id: "block-new", trial_profile: owner }], next_cursor: null };
+        },
+      },
+    ]);
+    const qc = makeQueryClient({ retry: false });
+    const { result } = renderHook(
+      () => ({ bundles: useEntities("bundles"), save: useSaveEntity("profiles"), remove: useDeleteEntity("profiles") }),
+      { wrapper: ({ children }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider> },
+    );
+    await waitFor(() => expect(result.current.bundles.data?.[0]?.trial_profile).toBe("kids"), T);
+    await act(async () => {
+      if (method === "DELETE") await result.current.remove.mutateAsync("kids");
+      else await result.current.save.mutateAsync({ id: "kids", body: { ...c.profile("kids"), trial_bundles: [] } });
+    });
+    await waitFor(() => expect(result.current.bundles.data?.[0]?.trial_profile).toBeNull(), T);
+  });
+
   it("runs Enforce after a form save still in flight, and refuses it rather than undo the save", async () => {
     const c = core();
     const hold = holdFirst(c.fetchMock, (req) => req.method === "PUT" && new URL(req.url).pathname.endsWith("/profiles/kids"));

@@ -1215,10 +1215,14 @@ pub struct BundleDef {
     pub suricata_rules: bool,
     /// System bundles can be edited but not deleted (read-only).
     pub system: bool,
-    /// The profile whose feed trial created this bundle (`POST profiles/{id}/trials`), null for
-    /// any other. When that trial ends, the bundle is deleted unless something else names it; kept,
-    /// or still named elsewhere, it becomes an ordinary bundle (read-only).
+    /// The profile whose feed trial created this bundle, otherwise null (read-only). Stop and
+    /// promote delete an unused bundle. Removing the trial by editing or deleting the profile
+    /// deletes it only if also unchanged since trial start. A retained bundle becomes ordinary.
     pub trial_profile: Option<String>,
+    /// The generated definition's revision. Private to cleanup and excluded from the hash itself.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub trial_start_revision: Option<[u8; 16]>,
     /// Content revision of this bundle definition (32 lowercase hex digits): pass as
     /// `base_revision` to `PUT bundles/{id}` or as `bundle_revision` to trial end operations so a
     /// write is refused (`409`) if the bundle changed since it was read (read-only; ignored on
@@ -1240,6 +1244,7 @@ impl Default for BundleDef {
             suricata_rules: false,
             system: false,
             trial_profile: None,
+            trial_start_revision: None,
             revision: None,
         }
     }

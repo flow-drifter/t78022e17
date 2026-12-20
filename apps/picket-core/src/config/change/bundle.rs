@@ -62,8 +62,12 @@ impl Handler for Bundle {
 
     fn store(m: &mut Model, id: &str, mut b: BundleDef, cx: &mut Decode) -> CoreResult<()> {
         b.system = system::is_system(Self::KIND, id);
-        if !cx.opts.set_trial_profile {
-            b.trial_profile = m.bundles.get(id).and_then(|old| old.trial_profile.clone());
+        if cx.opts.set_trial_profile {
+            b.trial_start_revision = b.trial_profile.as_ref().map(|_| revision(&b));
+        } else {
+            let old = m.bundles.get(id);
+            b.trial_profile = old.and_then(|b| b.trial_profile.clone());
+            b.trial_start_revision = old.and_then(|b| b.trial_start_revision);
         }
         m.bundles.insert(id.into(), b);
         Ok(())
