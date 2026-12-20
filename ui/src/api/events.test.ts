@@ -21,6 +21,10 @@ describe("UI WebSocket events (api.md §7)", () => {
     const spy = vi.spyOn(qc, "invalidateQueries");
     const keys = () => spy.mock.calls.map((c) => JSON.stringify((c[0] as { queryKey?: unknown } | undefined)?.queryKey ?? null));
     applyEvent(qc, { type: "edge_status", data: { edge: "e1", event: "heartbeat" } });
+    expect(keys()).toEqual(expect.arrayContaining(['["edges"]', '["edges","e1","status"]']));
+    expect(keys()).not.toContain('["attention"]');
+    spy.mockClear();
+    applyEvent(qc, { type: "edge_status", data: { edge: "e1", event: "session_ended" } });
     expect(keys()).toEqual(expect.arrayContaining(['["edges"]', '["edges","e1","status"]', '["attention"]']));
     spy.mockClear();
     applyEvent(qc, feedRunFrame([{ feed: "f", run: 1 }]));

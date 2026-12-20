@@ -227,4 +227,49 @@ describe("LiveSettingsPage configuration issues banner", () => {
     expect(await screen.findByText("Configuration issues")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /Gateway gw-1/ })).toHaveAttribute("href", "/unifi/gw-1");
   });
+
+  it("links bare dnssec and safety_checks settings issues and caps long lists", async () => {
+    const items = [
+      {
+        severity: "warning",
+        entity: "settings",
+        id: "dnssec",
+        field: "group",
+        code: "bad_setting",
+        message: "DNSSEC group missing",
+      },
+      {
+        severity: "warning",
+        entity: "settings",
+        id: "safety_checks.security",
+        field: null,
+        code: "bad_setting",
+        message: "Reference bundle missing",
+      },
+      ...Array.from({ length: 26 }, (_, idx) => ({
+        severity: "warning",
+        entity: "feed",
+        id: `feed-${idx + 1}`,
+        field: null,
+        code: "feed_warn",
+        message: `Feed warning ${idx + 1}`,
+      })),
+    ];
+    mockApi([
+      { method: "GET", path: "/settings", pure: true, body: () => baseSettingsView() },
+      { method: "GET", path: "/config/issues", pure: true, body: { items, next_cursor: null } },
+    ]);
+
+    renderLive("/settings");
+    const heading = await screen.findByText("Configuration issues");
+    const note = heading.closest(".note") as HTMLElement;
+    expect(within(note).getByRole("link", { name: /Settings dnssec/ })).toHaveAttribute("href", "/settings/dnssec");
+    expect(within(note).getByRole("link", { name: /Settings safety_checks\.security/ })).toHaveAttribute(
+      "href",
+      "/settings/safety",
+    );
+    expect(document.getElementById("settings-safety")).not.toBeNull();
+    expect(within(note).getAllByRole("listitem")).toHaveLength(25);
+    expect(within(note).getByText("Showing 25 of 28 issues.")).toBeInTheDocument();
+  });
 });

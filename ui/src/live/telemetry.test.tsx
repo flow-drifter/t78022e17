@@ -1585,7 +1585,17 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
                 secrets_empty: 0,
                 clock_synced: true,
               },
-              watched: [],
+              watched: [
+                {
+                  key: "edge_offline:gw-1:alt",
+                  alert_kind: "edge_offline",
+                  edge: "gw-1",
+                  condition_key: "alt",
+                  since: "2026-12-19T11:58:00Z",
+                  alert_after_s: 90,
+                  alert_at: "2026-12-19T12:00:00Z",
+                },
+              ],
               counts: {
                 total: 25000,
                 by_area: { traffic: 0, lists: 4, health: 24996 },
@@ -1670,6 +1680,8 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     );
     expect(screen.getByRole("link", { name: /Gateway gw-1 is offline \(×3\)/i })).toHaveAttribute("href", "/alerts/101");
     expect(screen.getByText("Showing 6 of 7 grouped causes.")).toBeInTheDocument();
+    // Watched condition with a distinct condition_key on the same gateway/kind remains visible.
+    expect(screen.getByRole("link", { name: /Gateway offline · gw-1/i })).toHaveAttribute("href", "/unifi/gw-1");
     view2.unmount();
 
     // 3. Recovery after resolution returns to clean empty state.

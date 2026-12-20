@@ -288,10 +288,16 @@ describe("first-open refresh and kept-fresh event map", () => {
     // First socket open refreshes attention once more because qk.attention is in EVENT_KEPT.
     expect(await openAfterReads(qc, [attentionReads])).toEqual([1]);
 
-    // WS alert, edge_status, and feed_run events each refresh active attention queries.
+    // Routine gateway heartbeats must not trigger heavy /attention reads.
+    const beforeHeartbeat = attentionReads();
+    act(() => socket().emit({ type: "edge_status", data: { edge: "e1", event: "heartbeat" } }));
+    await waitFor(() => expect(qc.isFetching()).toBe(0), T);
+    expect(attentionReads()).toBe(beforeHeartbeat);
+
+    // WS alert, edge lifecycle (hello/session_ended), and feed_run events refresh active attention queries.
     for (const frame of [
       alertFrame([{ id: 1, kind: "lookup_provider_auth_failed" }]),
-      { type: "edge_status", data: { edge: "e1", event: "heartbeat" } },
+      { type: "edge_status", data: { edge: "e1", event: "hello" } },
       feedRunFrame([{ feed: "f1", run: 1 }]),
     ]) {
       const before = attentionReads();

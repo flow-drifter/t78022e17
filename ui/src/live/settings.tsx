@@ -1357,7 +1357,9 @@ function SettingsEditor({
       </InlineEdit>
       <NestedCreateDialog request={nestedReq} onClose={() => setNestedReq(null)} />
       <DnssecActivityCard />
-      <LiveSafetySettingsSection go={go} />
+      <div id="settings-safety">
+        <LiveSafetySettingsSection go={go} />
+      </div>
     </div>
   );
 }
@@ -1396,13 +1398,15 @@ const ISSUE_ENTITY_LABEL: Partial<Record<string, string>> = {
   settings: "Settings",
 };
 
+const MAX_CONFIG_ISSUES = 25;
+
 function settingsIssueDestination(id: string): { page: Page; id?: string } | null {
   if (id === "crosscheck" || id.startsWith("crosscheck.")) return { page: "settings", id: "crosscheck" };
   if (id === "resolver" || id.startsWith("resolver.")) return { page: "settings", id: "resolver" };
-  if (id.startsWith("retention.")) return { page: "settings", id: "retention" };
-  if (id.startsWith("feeds.")) return { page: "settings", id: "feeds" };
-  if (id.startsWith("dnssec.")) return { page: "settings", id: "dnssec" };
-  if (id.startsWith("metrics.")) return { page: "settings", id: "metrics" };
+  if (id === "retention" || id.startsWith("retention.")) return { page: "settings", id: "retention" };
+  if (id === "feeds" || id.startsWith("feeds.")) return { page: "settings", id: "feeds" };
+  if (id === "dnssec" || id.startsWith("dnssec.")) return { page: "settings", id: "dnssec" };
+  if (id === "metrics" || id.startsWith("metrics.")) return { page: "settings", id: "metrics" };
   if (id === "safety_checks" || id.startsWith("safety_checks.")) return { page: "settings", id: "safety" };
   if (
     id.startsWith("web.") ||
@@ -1477,7 +1481,7 @@ function ConfigIssuesBanner({
       <p>{formatIssueSummary(errorCount, warningCount)}</p>
       {query.error && <p>Could not refresh configuration issues: {errorMessage(query.error)}</p>}
       <ul>
-        {sorted.map((issue, idx) => {
+        {sorted.slice(0, MAX_CONFIG_ISSUES).map((issue, idx) => {
           const dest = issueDestination(issue);
           const entityLabel = ISSUE_ENTITY_LABEL[issue.entity] ?? escapeControl(issue.entity);
           const idText = issue.id ? escapeControl(issue.id) : "";
@@ -1501,6 +1505,11 @@ function ConfigIssuesBanner({
           );
         })}
       </ul>
+      {sorted.length > MAX_CONFIG_ISSUES && (
+        <p className="muted">
+          Showing {fmt(MAX_CONFIG_ISSUES)} of {fmt(sorted.length)} issues.
+        </p>
+      )}
     </Note>
   );
 }

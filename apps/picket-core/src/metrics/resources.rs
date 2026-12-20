@@ -364,6 +364,12 @@ fn sync_host_swap_gauges(
 pub async fn write(state: &AppState, base: &CpuBase) {
     let dir = state.data_dir.clone();
     let Ok(s) = tokio::task::spawn_blocking(move || sample(&dir)).await else {
+        base.observe_cpu_ms(None);
+        state.metrics.cpu_ratio("", None);
+        state
+            .metrics
+            .counters
+            .remove_gauge("core_host_cpu_busy_ratio", &super::labels("", &[]));
         let ts = state.clock.now().as_millisecond();
         let boot = state.metrics.core_boot.clone();
         let up = picket_api::duration::as_millis_i64(state.metrics.started.elapsed());

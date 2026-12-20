@@ -40,7 +40,6 @@ import { rangeLabel, tickTime, type TimeSpan } from "../../console/time-span";
 import { useLiveSession } from "./provider";
 import { ClippedRangeNote, RangeErrorNote } from "./time-range";
 
-const ATTENTION_REFRESH_MS = 30_000;
 const MAX_ATTENTION_GROUPS = 6;
 const MAX_WATCHED_CONDITIONS = 4;
 const MAX_GATEWAY_PREVIEW = 6;
@@ -293,7 +292,7 @@ function attentionGroupTitle(group: AlertGroup, flagged: ReadonlySet<string>): s
 }
 
 function NeedsAttentionCard({ go }: Readonly<{ go: Go }>) {
-  const attentionQuery = useAttention({ refetchInterval: ATTENTION_REFRESH_MS });
+  const attentionQuery = useAttention();
   const alertKindsQuery = useAlertKinds();
   const attention = attentionQuery.data;
 
@@ -310,12 +309,7 @@ function NeedsAttentionCard({ go }: Readonly<{ go: Go }>) {
     }
     return map;
   }, [alertKindsQuery.data]);
-  const watched = useMemo<WatchedCondition[]>(() => {
-    const items = attention?.watched;
-    if (!items?.length) return [];
-    const openCauses = new Set(groups.map((g) => `${g.kind}:${g.alert.edge ?? ""}`));
-    return items.filter((w) => !openCauses.has(`${w.alert_kind}:${w.edge}`));
-  }, [attention, groups]);
+  const watched: WatchedCondition[] = attention?.watched ?? [];
 
   const totalOpen = attention?.counts.total ?? 0;
   const alertLinkLabel = totalOpen === 1 ? "View 1 alert" : `View all ${fmt(totalOpen)} alerts`;
@@ -511,9 +505,12 @@ function RecordChangesCard({
       <Section
         title="Record changes"
         action={
-          <a className="text-link" {...go.link("feeds")}>
-            All feeds <ArrowUpRight />
-          </a>
+          <span className="row" style={{ gap: 10 }}>
+            <small>{rangeLabel(range)}</small>
+            <a className="text-link" {...go.link("feeds")}>
+              All feeds <ArrowUpRight />
+            </a>
+          </span>
         }
       >
         {body}

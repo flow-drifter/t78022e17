@@ -1069,7 +1069,7 @@ export function LiveClientInspector({
         <ClientStateBadge client={client} />
       </Identity>
 
-      <ClippedRangeNote range={firstPage?.range} />
+      <ClippedRangeNote range={firstPage?.range} hideIncomplete />
 
       {Boolean(clientsQuery.error) && (
         <ReadErrorNote

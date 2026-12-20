@@ -329,12 +329,15 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       break;
     case "edge_status": {
       inv(qk.edges);
-      inv(qk.attention);
       inv(["unifi", "status"]);
       inv(["lookup-providers"]);
       inv(["upstreams"]);
       inv(["upstream-groups"]);
       inv(qk.diagSources);
+      const edgeEvent = field(ev.data, "event");
+      if (edgeEvent === "hello" || edgeEvent === "session_ended") {
+        inv(qk.attention);
+      }
       const edge = field(ev.data, "edge");
       // The LAN CA view's listeners follow `lanca_served`, which core also sends when a session
       // starts or ends (#160): nothing of the settings is read for an edge's status.
