@@ -2894,7 +2894,7 @@ async fn alert_count(c: &Core, key: &str) -> i64 {
 /// #1451: a new feed whose `feed_added` is dropped at the per-kind alert cap keeps waiting and
 /// is announced, once, by the first pass with room; a pass at the cap counts one drop, not one
 /// per waiting feed. A feed announced before stays as it was; one reviewed or deleted while
-/// waiting is never announced.
+/// waiting is never announced, even when it is on and in no bundle again by then.
 #[tokio::test(flavor = "multi_thread")]
 async fn new_feed_dropped_at_the_kind_cap_is_announced_once_there_is_room() {
     let (srv, repo) = github::fake().await;
@@ -2913,8 +2913,8 @@ async fn new_feed_dropped_at_the_kind_cap_is_announced_once_there_is_room() {
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "{v}");
-    wait_until("the first feed's feed_added", || async {
-        alert_state(&c, "feed_added:hz-a").await.as_deref() == Some("open")
+    wait_until("the first feed's feed_added and run", || async {
+        alert_state(&c, "feed_added:hz-a").await.as_deref() == Some("open") && runs(&c, "hz-a").await >= 1
     })
     .await;
     reloaded(&c).await;
@@ -2929,40 +2929,40 @@ async fn new_feed_dropped_at_the_kind_cap_is_announced_once_there_is_room() {
                 ("b.txt", "||b.example^\n"),
                 ("c.txt", "||c.example^\n"),
                 ("d.txt", "||d.example^\n"),
+                ("e.txt", "||e.example^\n"),
             ],
         );
     }
     check_provider(&c, "hz").await;
-    wait_until("the new feeds", || async { feed_ids(&c).len() == 4 }).await;
+    wait_until("the new feeds", || async { feed_ids(&c).len() == 5 }).await;
     reloaded(&c).await;
-    for f in ["hz-b", "hz-c", "hz-d"] {
+    for f in ["hz-b", "hz-c", "hz-d", "hz-e"] {
         assert!(pending(&c, f).await, "{f} waits for room");
         assert_eq!(alert_state(&c, &format!("feed_added:{f}")).await, None);
     }
     assert_eq!(listed_for_review(&c).await, ["hz-a"]);
 
-    // A pass still at the cap: three feeds wait, one drop is counted.
+    // A pass still at the cap: four feeds wait, one drop is counted.
     let dropped = c.state.alerts.dropped();
     picket_core::feeds::select::announce(&c.state).await;
     assert_eq!(c.state.alerts.dropped(), dropped + 1);
     assert!(pending(&c, "hz-b").await);
 
-    // Reviewed and deleted while waiting.
-    let (st, v) = post(
-        &c,
-        "/feed-providers/hz/discoveries/review",
-        json!({"feeds": ["hz-c"], "action": "keep"}),
-    )
-    .await;
+    // Reviewed and deleted while waiting; one disabled by its review is turned on again.
+    for (feed, action) in [("hz-c", "keep"), ("hz-d", "delete"), ("hz-e", "disable")] {
+        let (st, v) = post(
+            &c,
+            "/feed-providers/hz/discoveries/review",
+            json!({"feeds": [feed], "action": action}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["results"][0]["ok"], true, "{v}");
+    }
+    let mut f = get_json(&c, "/feeds/hz-e").await;
+    f["enabled"] = json!(true);
+    let (st, v) = put(&c, "/feeds/hz-e", f).await;
     assert_eq!(st, StatusCode::OK, "{v}");
-    let (st, v) = post(
-        &c,
-        "/feed-providers/hz/discoveries/review",
-        json!({"feeds": ["hz-d"], "action": "delete"}),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "{v}");
-    assert_eq!(v["results"][0]["ok"], true, "{v}");
     reloaded(&c).await;
     assert!(pending(&c, "hz-b").await);
 
@@ -2973,6 +2973,7 @@ async fn new_feed_dropped_at_the_kind_cap_is_announced_once_there_is_room() {
     assert!(!pending(&c, "hz-b").await);
     assert_eq!(alert_state(&c, "feed_added:hz-c").await, None);
     assert_eq!(alert_state(&c, "feed_added:hz-d").await, None);
+    assert_eq!(alert_state(&c, "feed_added:hz-e").await, None);
     assert_eq!(listed_for_review(&c).await, ["hz-a", "hz-b"]);
     // Announced once: later passes raise nothing again.
     picket_core::feeds::select::announce(&c.state).await;

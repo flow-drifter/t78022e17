@@ -364,7 +364,8 @@ pub struct Reviewed {
     pub results: Vec<ReviewResult>,
 }
 
-/// Records the review of `feed` and, for `keep`, resolves its `feed_added`.
+/// Records the review of `feed`, clears its mark for a `feed_added` still to raise (a feed waiting
+/// at an alert cap needs none once reviewed) and, for `keep`, resolves its `feed_added`.
 async fn mark(s: &SharedState, feed: &str, action: &'static str) -> anyhow::Result<()> {
     let alerts = s.alerts.clone();
     let clock = s.clock.clone();
@@ -376,7 +377,7 @@ async fn mark(s: &SharedState, feed: &str, action: &'static str) -> anyhow::Resu
                 "UPDATE feed_state
                  SET reviewed_at = ?2,
                      review_action = ?3,
-                     added_pending = CASE WHEN ?3 = 'keep' THEN 0 ELSE added_pending END
+                     added_pending = 0
                  WHERE feed_id = ?1",
                 params![feed, clock.now_ts(), action],
             )?;
