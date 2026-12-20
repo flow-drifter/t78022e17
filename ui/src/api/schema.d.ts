@@ -5405,6 +5405,20 @@ export type Location = 'unknown' | 'stale' | 'observed';
 export type LogDecision = 'allow' | 'block' | 'rewrite' | 'refused' | 'servfail';
 
 /**
+ * Query records whose late reply delivery timing was attached (coalesced, at most one a second).
+ */
+export type LogDeliveryEvent = {
+    /**
+     * Log detail IDs to refresh, at most 128.
+     */
+    records: Array<string>;
+    /**
+     * More records changed than fit in this event.
+     */
+    truncated: boolean;
+};
+
+/**
  * `GET logs/{id}`: the record, the reply the client got, the upstream answer, the attribution
  * with roles, each lookup's verdict, reason and detail, the trial would-blocks and the versions.
  */
@@ -10771,7 +10785,7 @@ export type TypeCounts = {
 };
 
 /**
- * One UI WebSocket frame (`/api/ui/v1/events`): `{type, data}`. `alert`, `feed_run`, `temp_allow`, `dnssec`, `dnssec_queued`, `lookup_trace` and `lanca_served` are coalesced (at most one per type a second, carrying what changed since the previous one, bounded); `lagged` comes before the socket closes for a client too slow to keep up.
+ * One UI WebSocket frame (`/api/ui/v1/events`): `{type, data}`. `alert`, `feed_run`, `temp_allow`, `dnssec`, `dnssec_queued`, `lookup_trace`, `log_delivery` and `lanca_served` are coalesced (at most one per type a second, carrying what changed since the previous one, bounded); `lagged` comes before the socket closes for a client too slow to keep up.
  */
 export type UiEventFrame = {
     data: AlertEvent;
@@ -10806,6 +10820,9 @@ export type UiEventFrame = {
 } | {
     data: LookupTraceEvent;
     type: 'lookup_trace';
+} | {
+    data: LogDeliveryEvent;
+    type: 'log_delivery';
 } | {
     data: LaggedEvent;
     type: 'lagged';
@@ -21474,6 +21491,7 @@ export interface components {
     ListsSettings: ListsSettings;
     Location: Location;
     LogDecision: LogDecision;
+    LogDeliveryEvent: LogDeliveryEvent;
     LogDetail: LogDetail;
     LogPage: LogPage;
     LogRecord: LogRecord;
