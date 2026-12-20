@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type SyntheticEvent } from "react";
 import { Dialog } from "@base-ui/react/dialog";
 import { ArrowUpRight, Eraser, FlaskConical, Globe, Plus, Radar, X } from "lucide-react";
-import { errorMessage } from "@/api/errors";
+import { ApiError, StaleEntity, errorMessage } from "@/api/errors";
+import { client, unwrap } from "@/api/http";
 import { useOpenAlerts } from "@/api/queries/alerts";
-import { useSecrets } from "@/api/queries/core";
+import { useReferences, useSecrets } from "@/api/queries/core";
 import { useEdges } from "@/api/queries/edges";
 import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entities";
 import {
@@ -36,10 +37,10 @@ import type {
 } from "@/api/types";
 import { asReason, reasonWords } from "@/features/queries/reason";
 import { displayText, flaggedDomainsOf } from "@/lib/defang";
+import { deepEqual } from "@/lib/merge";
 import { escapeControl } from "@/lib/text";
 import { useShellOverlay } from "../../console/overlay-context";
 import {
-  Action,
   FactList,
   Identity,
   InlineEdit,
@@ -54,12 +55,14 @@ import {
 } from "../../console/primitives";
 import { fmt, lowerLabel, names, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
+import { isLookupProviderSync } from "./dns-groups";
 import {
   asRecord,
   asString,
   liveListCount,
   lookupStateLabel,
   lookupStateTone,
+  omitKey,
   shouldSelectLiveRow,
   slugify,
   useLatestAsync,
@@ -80,8 +83,44 @@ import {
   type LookupPresetRef,
 } from "./lookup-editor";
 import { useLiveSession } from "./provider";
-import { InspectorErrorState } from "./references";
+import { EntityConflictBanner, InspectorErrorState, LiveDeleteSection, LiveReferences } from "./references";
 import { mapWriteError } from "./write-feedback";
+
+const pendingCreateWarnings = new Map<string, string[]>();
+
+function comparableLookupStored(raw: unknown): Record<string, unknown> {
+  // Exclude volatile server-managed fields updated asynchronously by self-tests or cache flushes.
+  return omitKey(omitKey(asRecord(raw), "last_self_test"), "cache_generation");
+}
+
+function SavedWarningsNote({
+  warnings,
+  onDismiss,
+}: Readonly<{
+  warnings: readonly string[];
+  onDismiss: () => void;
+}>) {
+  if (warnings.length === 0) return null;
+  return (
+    <div role="status">
+      <Note
+        severity="warning"
+        title="Saved with warnings"
+        action={
+          <button type="button" className="text-link" onClick={onDismiss}>
+            Dismiss
+          </button>
+        }
+      >
+        <ul>
+          {warnings.map((w) => (
+            <li key={w}>{w}</li>
+          ))}
+        </ul>
+      </Note>
+    </div>
+  );
+}
 
 function degradedMessage(status: LookupProviderStatus): { severity: "critical" | "warning"; title: string; body: ReactNode } {
   const retryPart = status.retry_at ? <> Next retry at {timestamp(status.retry_at)}.</> : null;
@@ -273,6 +312,7 @@ function SelfTestSection({
   status,
   lastResult,
   testError,
+  testReloading,
   testing,
   onTest,
 }: Readonly<{
@@ -280,6 +320,7 @@ function SelfTestSection({
   status: LookupProviderStatus;
   lastResult: SelfTestView | null;
   testError: string;
+  testReloading: boolean;
   testing: boolean;
   onTest: () => void;
 }>) {
@@ -302,7 +343,17 @@ function SelfTestSection({
         </QuickActions>
       )}
       {testError && (
-        <Note severity="warning" title="Self-test failed">
+        <Note
+          severity="warning"
+          title={testReloading ? "Provider is reloading" : "Self-test failed"}
+          action={
+            testReloading ? (
+              <button type="button" className="text-link" disabled={testing} onClick={onTest}>
+                Retry test
+              </button>
+            ) : undefined
+          }
+        >
           <p>{testError}</p>
         </Note>
       )}
@@ -701,6 +752,9 @@ function toChoiceState(query: {
 function LookupSettingsForm({
   provider,
   resolved,
+  onReloadResolved,
+  savedWarnings,
+  onSavedWarnings,
   modules,
   modulesState,
   groups,
@@ -708,12 +762,17 @@ function LookupSettingsForm({
   upstreams,
   proxies,
   proxiesState,
+  edges,
+  requireEdges,
   bundles,
   secrets,
   trustStores,
 }: Readonly<{
   provider: LookupProviderDef;
   resolved: ResolvedView;
+  onReloadResolved: () => void;
+  savedWarnings: readonly string[];
+  onSavedWarnings: (warnings: string[]) => void;
   modules: LookupModuleInfo[];
   modulesState?: LookupChoiceQueryState;
   groups: UpstreamGroupDef[];
@@ -721,6 +780,8 @@ function LookupSettingsForm({
   upstreams: UpstreamDef[];
   proxies: ProxyDef[];
   proxiesState?: LookupChoiceQueryState;
+  edges: EdgeView[];
+  requireEdges: boolean;
   bundles: BundleDef[];
   secrets: SecretView[];
   trustStores: TrustStoreDef[];
@@ -730,6 +791,8 @@ function LookupSettingsForm({
   const preview = useDebouncedLookupPreview();
   const initialDraft = useMemo(() => lookupIntentFromResolved(provider, resolved), [provider, resolved]);
   const [draftOverride, setDraftOverride] = useState<LookupIntentDraft | null>(null);
+  const [editBaseStored, setEditBaseStored] = useState<Record<string, unknown> | null>(null);
+  const [staleEntity, setStaleEntity] = useState<StaleEntity<ResolvedView> | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [saveError, setSaveError] = useState("");
   const draft = draftOverride ?? initialDraft;
@@ -738,42 +801,88 @@ function LookupSettingsForm({
   const presetProblem = activeView.preset_problem ?? undefined;
   const dirty = draftOverride !== null;
   const dnsPresets = modules.find((m) => m.id === "dns")?.presets ?? [];
+  const providerId = provider.id ?? "";
 
-  function mutateDraft(updater: (cur: LookupIntentDraft) => LookupIntentDraft) {
-    setDraftOverride((prev) => updater(prev ?? initialDraft));
+  function beginEditIfNeeded() {
+    if (draftOverride === null) {
+      setEditBaseStored(comparableLookupStored(resolved.stored));
+    }
+    setStaleEntity(null);
     setFieldErrors({});
     setSaveError("");
+  }
+
+  function mutateDraft(updater: (cur: LookupIntentDraft) => LookupIntentDraft) {
+    beginEditIfNeeded();
+    setDraftOverride((prev) => updater(prev ?? initialDraft));
   }
 
   function handlePresetChange(nextPreset: LookupPresetRef | null, debounce = false) {
+    beginEditIfNeeded();
     const next = applyPresetToIntent(draft, nextPreset);
     setDraftOverride(next);
-    setFieldErrors({});
-    setSaveError("");
-    preview.schedule(next.module, buildLookupPayload(provider.id ?? "", next), debounce ? 150 : 0);
+    preview.schedule(next.module, buildLookupPayload(providerId, next), debounce ? 150 : 0);
   }
 
-  async function handleSave() {
+  function resetDraft() {
+    preview.cancel(true);
+    setDraftOverride(null);
+    setEditBaseStored(null);
+    setStaleEntity(null);
+    setFieldErrors({});
+    setSaveError("");
+  }
+
+  async function handleSave(overwrite = false) {
     setSaveError("");
     setFieldErrors({});
-    const validation = validateLookupDraft(draft, { effective, presets: dnsPresets });
+    setStaleEntity(null);
+    const validation = validateLookupDraft(draft, {
+      effective,
+      presets: dnsPresets,
+      groups,
+      upstreams,
+      proxies,
+      edges,
+      requireEdges,
+      groupsError: Boolean(groupsState?.isError),
+      proxiesError: Boolean(proxiesState?.isError),
+    });
     if (validation) {
       setFieldErrors(validation.fields);
       setSaveError(validation.message);
       throw new Error(validation.message);
     }
+    const baseSnapshot = editBaseStored ?? comparableLookupStored(resolved.stored);
     try {
-      const body = buildLookupPayload(provider.id ?? "", draft);
-      await saveProvider.mutateAsync({
-        id: provider.id ?? "",
+      const body = buildLookupPayload(providerId, draft);
+      const outcome = await saveProvider.mutateAsync({
+        id: providerId,
         body,
         flags: draft.clearCachedOnSave ? { clear_cached_verdicts: true } : undefined,
+        check: overwrite
+          ? undefined
+          : async () => {
+              const fresh = await unwrap(
+                client.GET("/api/ui/v1/lookup-providers/{id}/resolved", {
+                  params: { path: { id: providerId } },
+                }),
+              );
+              if (!deepEqual(comparableLookupStored(fresh.stored), baseSnapshot)) {
+                throw new StaleEntity(fresh);
+              }
+            },
       });
-      preview.cancel(true);
-      setDraftOverride(null);
-      notify("Lookup provider saved");
+      const warnings = outcome.warnings.map((w) => w.message).filter(Boolean);
+      onSavedWarnings(warnings);
+      resetDraft();
+      notify(warnings.length > 0 ? "Lookup provider saved with warnings" : "Lookup provider saved");
     } catch (e) {
       const mapped = mapWriteError(e);
+      if (mapped.staleEntity) {
+        setStaleEntity(mapped.staleEntity as StaleEntity<ResolvedView>);
+        return;
+      }
       const nextFields = mapLookupWriteErrors(mapped, draft.module, activeHeadersForErrorMap(draft, effective));
       if (Object.keys(nextFields).length > 0) setFieldErrors(nextFields);
       setSaveError(mapped.message);
@@ -786,14 +895,24 @@ function LookupSettingsForm({
       noValidate
       dirty={dirty}
       error={saveError}
-      cancel={() => {
-        preview.cancel(true);
-        setDraftOverride(null);
-        setFieldErrors({});
-        setSaveError("");
-      }}
-      apply={handleSave}
+      cancel={resetDraft}
+      apply={() => handleSave(false)}
+      footerNote={
+        staleEntity && (
+          <EntityConflictBanner
+            title="Lookup provider changed elsewhere"
+            message={staleEntity.message}
+            busy={saveProvider.isPending}
+            onReload={() => {
+              resetDraft();
+              onReloadResolved();
+            }}
+            onOverwrite={() => void handleSave(true).catch((err: unknown) => setSaveError(errorMessage(err)))}
+          />
+        )
+      }
     >
+      <SavedWarningsNote warnings={savedWarnings} onDismiss={() => onSavedWarnings([])} />
       <div className="field">
         <label htmlFor="lookup-name">Name</label>
         <input
@@ -827,6 +946,8 @@ function LookupSettingsForm({
         upstreams={upstreams}
         proxies={proxies}
         proxiesState={proxiesState}
+        edges={edges}
+        requireEdges={requireEdges}
         bundles={bundles}
         secrets={secrets}
         trustStores={trustStores}
@@ -835,11 +956,10 @@ function LookupSettingsForm({
         onPresetChange={handlePresetChange}
         onSetStored={(path, value) => mutateDraft((cur) => ({ ...cur, stored: setNested(cur.stored, path, value) }))}
         onResetStored={(path) => {
+          beginEditIfNeeded();
           const next = resetIntentPath(draft, path);
           setDraftOverride(next);
-          setFieldErrors({});
-          setSaveError("");
-          preview.schedule(next.module, buildLookupPayload(provider.id ?? "", next));
+          preview.schedule(next.module, buildLookupPayload(providerId, next));
         }}
         onPatchDraft={(patch) => mutateDraft((cur) => ({ ...cur, ...patch }))}
         onTrustStoreChange={(trustStore) => mutateDraft((cur) => ({ ...cur, trustStore }))}
@@ -940,15 +1060,28 @@ function NewLookupProviderDialog({
       setError("Resolve default settings from Core before creating this provider.");
       return;
     }
-    const validation = validateLookupDraft(draft, { effective, presets: dnsPresets });
+    const validation = validateLookupDraft(draft, {
+      effective,
+      presets: dnsPresets,
+      groups,
+      upstreams,
+      proxies,
+      requireEdges: false,
+      groupsError: Boolean(groupsState?.isError),
+      proxiesError: Boolean(proxiesState?.isError),
+    });
     if (validation) {
       setFieldErrors(validation.fields);
       setError(validation.message);
       return;
     }
     try {
-      await saveProvider.mutateAsync({ body: buildLookupPayload(computedId, draft) });
-      notify("Lookup provider created");
+      const outcome = await saveProvider.mutateAsync({ body: buildLookupPayload(computedId, draft) });
+      const warnings = outcome.warnings.map((w) => w.message).filter(Boolean);
+      if (warnings.length > 0) {
+        pendingCreateWarnings.set(computedId, warnings);
+      }
+      notify(warnings.length > 0 ? "Lookup provider created with warnings" : "Lookup provider created");
       resetForm();
       onOpenChange(false);
       onCreated(computedId);
@@ -1229,10 +1362,12 @@ export function LiveLookupInspector({
   const providersQuery = useEntities("lookup-providers");
   const statusQuery = useLookupProviderStatus(providerId);
   const resolvedQuery = useLookupProviderResolved(providerId);
+  const refsQuery = useReferences("lookup_provider", providerId);
   const modulesQuery = useLookupModules();
   const groupsQuery = useEntities("upstream-groups");
   const upstreamsQuery = useEntities("upstreams");
   const proxiesQuery = useEntities("proxies");
+  const profilesQuery = useEntities("profiles");
   const bundlesQuery = useEntities("bundles");
   const secretsQuery = useSecrets();
   const trustStoresQuery = useEntities("trust-stores");
@@ -1244,8 +1379,14 @@ export function LiveLookupInspector({
 
   const [lastTest, setLastTest] = useState<SelfTestView | null>(null);
   const [testError, setTestError] = useState("");
+  const [testReloading, setTestReloading] = useState(false);
   const [flushReceipt, setFlushReceipt] = useState<LookupFlushed | null>(null);
   const [flushError, setFlushError] = useState("");
+  const [savedWarnings, setSavedWarnings] = useState<string[]>(() => {
+    const initial = pendingCreateWarnings.get(providerId) ?? [];
+    pendingCreateWarnings.delete(providerId);
+    return initial;
+  });
 
   const provider = providersQuery.data?.find((p) => p.id === providerId);
   const providerNames = useMemo(
@@ -1253,14 +1394,18 @@ export function LiveLookupInspector({
     [providersQuery.data],
   );
   const status = statusQuery.data;
+  const edges = edgesQuery.data ?? [];
+  const requireEdges = isLookupProviderSync(providerId, profilesQuery.data ?? []) && edges.length > 0;
 
   async function handleTestNow() {
     setTestError("");
+    setTestReloading(false);
     try {
       const res = await testMutation.mutateAsync(providerId);
       setLastTest(res);
       notify(`Self-test finished: ${res.result}`);
     } catch (e) {
+      setTestReloading(e instanceof ApiError && e.status === 409);
       setTestError(errorMessage(e));
     }
   }
@@ -1320,6 +1465,7 @@ export function LiveLookupInspector({
             </>
           )}
         </Identity>
+        <SavedWarningsNote warnings={savedWarnings} onDismiss={() => setSavedWarnings([])} />
         {statusQuery.error && (
           <Note
             severity="warning"
@@ -1341,6 +1487,7 @@ export function LiveLookupInspector({
               status={status}
               lastResult={lastTest}
               testError={testError}
+              testReloading={testReloading}
               testing={testMutation.isPending}
               onTest={() => void handleTestNow()}
             />
@@ -1354,29 +1501,34 @@ export function LiveLookupInspector({
             <LookupInstancesSection
               providerId={providerId}
               instances={status.instances}
-              edges={edgesQuery.data ?? []}
+              edges={edges}
               onEdgeFlush={(edgeId) => void handleEdgeFlush(edgeId)}
               edgeFlushPending={edgeFlushMutation.isPending}
             />
           </>
         )}
         <RecentVerdictsSection providerId={providerId} providerNames={providerNames} go={go} />
-        <div className="delete-row">
-          <Action
-            danger
-            deletesRecord
-            label="Delete provider"
-            title="Delete this lookup provider?"
-            submit="Delete provider"
-            apply={async () => {
-              await deleteProvider.mutateAsync(providerId);
-              go("lookups");
-              notify("Lookup provider deleted");
-            }}
-          >
-            <p>{escapeControl(provider.name || providerId)}</p>
-          </Action>
-        </div>
+        <LiveReferences
+          kind="lookup_provider"
+          id={providerId}
+          go={go}
+          emptyUsedBy="Not attached to any saved profile."
+        />
+        <LiveDeleteSection
+          noun="lookup provider"
+          name={provider.name || providerId}
+          references={refsQuery.data}
+          referencesPending={refsQuery.isPending}
+          referencesError={refsQuery.isError}
+          onRetryReferences={() => {
+            void refsQuery.refetch();
+          }}
+          onDelete={async () => {
+            await deleteProvider.mutateAsync(providerId);
+            go("lookups");
+            notify("Lookup provider deleted");
+          }}
+        />
       </>
     );
 
@@ -1384,6 +1536,12 @@ export function LiveLookupInspector({
       <LookupSettingsForm
         provider={provider}
         resolved={resolvedQuery.data}
+        onReloadResolved={() => {
+          void resolvedQuery.refetch();
+          void providersQuery.refetch();
+        }}
+        savedWarnings={savedWarnings}
+        onSavedWarnings={setSavedWarnings}
         modules={modulesQuery.data ?? []}
         modulesState={toChoiceState(modulesQuery)}
         groups={groupsQuery.data ?? []}
@@ -1391,6 +1549,8 @@ export function LiveLookupInspector({
         upstreams={upstreamsQuery.data ?? []}
         proxies={proxiesQuery.data ?? []}
         proxiesState={toChoiceState(proxiesQuery)}
+        edges={edges}
+        requireEdges={requireEdges}
         bundles={bundlesQuery.data ?? []}
         secrets={secretsQuery.data ?? []}
         trustStores={trustStoresQuery.data ?? []}

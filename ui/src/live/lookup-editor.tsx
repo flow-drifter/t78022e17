@@ -2,6 +2,7 @@ import { useContext, useMemo, useState } from "react";
 import { ArrowDown, ArrowUp, Plus, Trash2, X } from "lucide-react";
 import type {
   BundleDef,
+  EdgeView,
   LookupModuleInfo,
   LookupProviderDef,
   ProxyDef,
@@ -25,7 +26,14 @@ import {
   editMark,
   type Dependency,
 } from "../../console/primitives";
-import { classifyLiveDnsGroups, isProxyReachableFromCore } from "./dns-groups";
+import {
+  PLAIN_DNS_LOOKUP_WARNING,
+  classifyLiveDnsGroups,
+  encryptedGroupUnavailableReason,
+  isPlainDnsGroup,
+  lookupGroupUnavailableReason,
+  proxyReachabilityProblem,
+} from "./dns-groups";
 import { asRecord, asString, generateRuleUuidHex, omitKey } from "./helpers";
 import { NestedCreateDialog } from "./nested-create";
 import { secretDisplayName } from "./references";
@@ -508,6 +516,13 @@ export interface LookupValidationResult {
 export interface ValidateLookupOptions {
   effective?: Record<string, unknown>;
   presets?: readonly LookupPresetInfo[];
+  groups?: readonly UpstreamGroupDef[];
+  upstreams?: readonly UpstreamDef[];
+  proxies?: readonly ProxyDef[];
+  edges?: readonly EdgeView[];
+  requireEdges?: boolean;
+  groupsError?: boolean;
+  proxiesError?: boolean;
 }
 
 function displayBadToken(token: string): string {
@@ -654,12 +669,12 @@ function validateHttpHeaderRows(
 function validateDnsDraft(
   draft: LookupIntentDraft,
   effective: Record<string, unknown>,
-  presets: readonly LookupPresetInfo[] | undefined,
+  options: ValidateLookupOptions,
   fields: Record<string, string>,
   summaries: string[],
 ) {
   if (draft.preset) {
-    validatePresetParams(draft.preset, presets, fields, summaries);
+    validatePresetParams(draft.preset, options.presets, fields, summaries);
   }
   const serversRaw = readEffectiveValue(draft.stored, effective, ["config", "servers"]);
   const hasExplicitList = Array.isArray(serversRaw) && serversRaw.length > 0;
@@ -670,6 +685,21 @@ function validateDnsDraft(
     const msg = "Choose an upstream group for this DNS lookup provider.";
     addFieldError(fields, "config.servers.group", msg);
     summaries.push(msg);
+  } else if (groupId && !options.groupsError && options.groups !== undefined) {
+    const group = options.groups.find((g) => g.id === groupId);
+    if (!group) {
+      const msg = `Upstream group “${escapeControl(groupId)}” does not exist.`;
+      addFieldError(fields, "config.servers.group", msg);
+      summaries.push(msg);
+    } else if (!options.proxiesError && options.upstreams !== undefined && options.proxies !== undefined) {
+      const reachReq = { core: true, edges: options.requireEdges ? (options.edges ?? []) : [] };
+      const problem = lookupGroupUnavailableReason(group, options.upstreams, options.proxies, reachReq);
+      if (problem) {
+        const msg = `${problem}. Choose a valid upstream group for this lookup provider.`;
+        addFieldError(fields, "config.servers.group", msg);
+        summaries.push(msg);
+      }
+    }
   }
   if (draft.rulesDraft !== undefined) {
     draft.rulesDraft.forEach((rule, index) => {
@@ -685,6 +715,7 @@ function validateDnsDraft(
 function validateHttpDraft(
   draft: LookupIntentDraft,
   effective: Record<string, unknown>,
+  options: ValidateLookupOptions,
   fields: Record<string, string>,
   summaries: string[],
 ) {
@@ -710,6 +741,41 @@ function validateHttpDraft(
     const msg = "Set a block condition, a clean condition, or both.";
     addFieldError(fields, "config.verdict", msg);
     summaries.push(msg);
+  }
+
+  const reachReq = { core: true, edges: options.requireEdges ? (options.edges ?? []) : [] };
+  const proxy = asString(readEffectiveValue(draft.stored, effective, ["proxy"]));
+  const dnsGroup = asString(readEffectiveValue(draft.stored, effective, ["dns_group"]));
+  if (proxy) {
+    if (!options.proxiesError && options.proxies !== undefined) {
+      const proxyErr = proxyReachabilityProblem(proxy, options.proxies, reachReq);
+      if (proxyErr) {
+        const msg = `${proxyErr}. Choose or configure a proxy reachable from the required senders.`;
+        addFieldError(fields, "proxy", msg);
+        summaries.push(msg);
+      }
+    }
+  } else if (
+    dnsGroup &&
+    !options.groupsError &&
+    !options.proxiesError &&
+    options.groups !== undefined &&
+    options.upstreams !== undefined &&
+    options.proxies !== undefined
+  ) {
+    const group = options.groups.find((g) => g.id === dnsGroup);
+    if (!group) {
+      const msg = `Direct DNS group “${escapeControl(dnsGroup)}” does not exist.`;
+      addFieldError(fields, "dns_group", msg);
+      summaries.push(msg);
+    } else {
+      const problem = encryptedGroupUnavailableReason(group, options.upstreams, options.proxies, reachReq);
+      if (problem) {
+        const msg = `${problem}. Choose an encrypted upstream group reachable from the required senders.`;
+        addFieldError(fields, "dns_group", msg);
+        summaries.push(msg);
+      }
+    }
   }
 }
 
@@ -797,9 +863,9 @@ export function validateLookupDraft(
     summaries.push(msg);
   }
   if (draft.module === "dns") {
-    validateDnsDraft(draft, effective, options.presets, fields, summaries);
+    validateDnsDraft(draft, effective, options, fields, summaries);
   } else {
-    validateHttpDraft(draft, effective, fields, summaries);
+    validateHttpDraft(draft, effective, options, fields, summaries);
   }
   validatePolicyDraft(draft, effective, fields, summaries);
 
@@ -1411,6 +1477,8 @@ function HttpConfigEditor({
   upstreams,
   proxies,
   proxiesState,
+  edges,
+  requireEdges,
   secrets,
   trustStores,
   fieldErrors,
@@ -1426,6 +1494,8 @@ function HttpConfigEditor({
   upstreams: UpstreamDef[];
   proxies: ProxyDef[];
   proxiesState?: LookupChoiceQueryState;
+  edges: EdgeView[];
+  requireEdges: boolean;
   secrets: SecretView[];
   trustStores: TrustStoreDef[];
   fieldErrors: Record<string, string>;
@@ -1453,11 +1523,21 @@ function HttpConfigEditor({
 
   const [nestedReq, setNestedReq] = useState<Dependency | null>(null);
   const dnsGroups = useMemo(
-    () => classifyLiveDnsGroups({ groups, upstreams, proxies }),
-    [groups, upstreams, proxies],
+    () => classifyLiveDnsGroups({ groups, upstreams, proxies, edges }),
+    [groups, upstreams, proxies, edges],
   );
   const groupsError = Boolean(groupsState?.isError);
   const proxiesError = Boolean(proxiesState?.isError);
+  const reachReq = useMemo(
+    () => ({ core: true, edges: requireEdges ? edges : [] }),
+    [requireEdges, edges],
+  );
+  const selectedProxyProblem =
+    proxy && !proxiesError ? proxyReachabilityProblem(proxy, proxies, reachReq) : null;
+  const selectedDirectGroupProblem =
+    !proxy && dnsGroup && !groupsError && !proxiesError
+      ? dnsGroups.unavailable(dnsGroup, { requireEdges })
+      : undefined;
   const groupOptions = useMemo(
     () => buildGroupSelectOptions(groups, dnsGroup, "Use Core DNS default", groupsError),
     [groups, dnsGroup, groupsError],
@@ -1589,15 +1669,34 @@ function HttpConfigEditor({
           unavailable={(id) => {
             if (!id || id === "$create") return undefined;
             if (proxiesError && id === proxy) return undefined;
-            return !isProxyReachableFromCore(id, proxies) ? "Proxy unavailable to Core" : undefined;
+            return proxyReachabilityProblem(id, proxies, reachReq) ?? undefined;
           }}
-          create={{ page: "proxies", open: setNestedReq, coreRequired: true }}
+          create={{ page: "proxies", open: setNestedReq, coreRequired: true, edgesRequired: requireEdges }}
           onChange={(v) => onSetStored(["proxy"], v || null)}
         />
       </InheritedField>
+      {requireEdges && (
+        <p className="hint">
+          Attached before answering: every registered gateway runs this provider, so any proxy must be reachable from
+          Core and all gateways.
+        </p>
+      )}
+      {selectedProxyProblem && !fieldErrors.proxy && (
+        <Note severity="warning" title="Proxy unreachable for this route">
+          <p>{selectedProxyProblem}. Select or create a proxy reachable from the required senders, or update its access on Proxies.</p>
+        </Note>
+      )}
       {fieldErrors.proxy && <span className="field-error" role="alert">{fieldErrors.proxy}</span>}
 
       <ChoiceLoadErrorNote title="Could not load upstream groups" state={groupsState} />
+      {proxy && (
+        <Note title="Direct DNS group is inactive while using a proxy">
+          <p>
+            The outbound proxy resolves the provider’s hostname. Any saved direct DNS group is unused while a proxy is
+            selected, and will be preserved if you switch back to a direct connection.
+          </p>
+        </Note>
+      )}
       <InheritedField
         inline
         label="DNS group for direct connections"
@@ -1610,13 +1709,18 @@ function HttpConfigEditor({
           options={groupOptions}
           unavailable={(id) => {
             if (!id || id === "$create") return undefined;
-            if (groupsError && id === dnsGroup) return undefined;
-            return dnsGroups.unavailable(id);
+            if (proxy || (groupsError && id === dnsGroup)) return undefined;
+            return dnsGroups.unavailable(id, { requireEdges });
           }}
-          create={{ page: "groups", open: setNestedReq, encrypted: true }}
+          create={{ page: "groups", open: setNestedReq, encrypted: true, coreRequired: true, edgesRequired: requireEdges }}
           onChange={(v) => onSetStored(["dns_group"], v || null)}
         />
       </InheritedField>
+      {selectedDirectGroupProblem && !fieldErrors.dns_group && (
+        <Note severity="warning" title="Direct DNS group unavailable for this route">
+          <p>{selectedDirectGroupProblem}. Choose an encrypted upstream group reachable from the required senders.</p>
+        </Note>
+      )}
       {fieldErrors.dns_group && <span className="field-error" role="alert">{fieldErrors.dns_group}</span>}
 
       <div className="field">
@@ -1848,6 +1952,8 @@ function DnsLookupSection({
   groupsState,
   upstreams,
   proxies,
+  edges,
+  requireEdges,
   fieldErrors,
   onSetStored,
   onResetStored,
@@ -1863,6 +1969,8 @@ function DnsLookupSection({
   groupsState?: LookupChoiceQueryState;
   upstreams: UpstreamDef[];
   proxies: ProxyDef[];
+  edges: EdgeView[];
+  requireEdges: boolean;
   fieldErrors: Record<string, string>;
   onSetStored: (path: readonly string[], value: unknown) => void;
   onResetStored: (path: readonly string[]) => void;
@@ -1871,14 +1979,16 @@ function DnsLookupSection({
 }>) {
   const [nestedReq, setNestedReq] = useState<Dependency | null>(null);
   const dnsGroups = useMemo(
-    () => classifyLiveDnsGroups({ groups, upstreams, proxies }),
-    [groups, upstreams, proxies],
+    () => classifyLiveDnsGroups({ groups, upstreams, proxies, edges }),
+    [groups, upstreams, proxies, edges],
   );
   const serversRaw = readEffectiveValue(draft.stored, effective, ["config", "servers"]);
   const hasExplicitServerList = Array.isArray(serversRaw);
   const dnsGroupId = hasExplicitServerList
     ? ""
     : asString(asRecord(serversRaw).group) || asString(readEffectiveValue(draft.stored, effective, ["config", "group"]));
+  const selectedGroup = useMemo(() => groups.find((g) => g.id === dnsGroupId), [groups, dnsGroupId]);
+  const showPlainDnsWarning = Boolean(selectedGroup && !selectedGroup.proxy && isPlainDnsGroup(selectedGroup, upstreams));
   const qtype = asString(readEffectiveValue(draft.stored, effective, ["config", "qtype"])) || "A";
   const rules = draft.rulesDraft ?? parseDnsRules(readEffectiveValue(draft.stored, effective, ["config", "rules"]));
   const presetId = draft.preset?.id ?? "";
@@ -1888,6 +1998,8 @@ function DnsLookupSection({
     fieldErrors.config && !/\b(?:rules|ede)\b/i.test(fieldErrors.config) ? fieldErrors.config : undefined;
 
   const groupsError = Boolean(groupsState?.isError);
+  const selectedGroupProblem =
+    dnsGroupId && !groupsError ? dnsGroups.lookupUnavailable(dnsGroupId, { requireEdges }) : undefined;
   const emptyGroupLabel = hasExplicitServerList
     ? `Keep explicit server list (${serversRaw.length} servers)`
     : "Select an upstream group…";
@@ -1953,14 +2065,30 @@ function DnsLookupSection({
             unavailable={(id) => {
               if (!id || id === "$create") return undefined;
               if (groupsError && id === dnsGroupId) return undefined;
-              return dnsGroups.lookupUnavailable(id);
+              return dnsGroups.lookupUnavailable(id, { requireEdges });
             }}
-            create={{ page: "groups", open: setNestedReq, lookup: true }}
+            create={{ page: "groups", open: setNestedReq, lookup: true, coreRequired: true, edgesRequired: requireEdges }}
             onChange={(groupId) => {
               if (groupId) onSetStored(["config", "servers"], { group: groupId });
               else onResetStored(["config", "servers"]);
             }}
           />
+          {requireEdges && (
+            <p className="hint">
+              Attached before answering: every registered gateway queries this group, so any proxy on the group must be
+              reachable from Core and all gateways.
+            </p>
+          )}
+          {showPlainDnsWarning && (
+            <Note severity="warning" title="Plain DNS lookup group">
+              <p>{PLAIN_DNS_LOOKUP_WARNING}</p>
+            </Note>
+          )}
+          {selectedGroupProblem && !serversError && (
+            <Note severity="warning" title="Upstream group unavailable for this route">
+              <p>{selectedGroupProblem}. Choose or create an upstream group reachable from the required senders.</p>
+            </Note>
+          )}
           {serversError && <span className="field-error" role="alert">{serversError}</span>}
         </div>
         <NestedCreateDialog request={nestedReq} onClose={() => setNestedReq(null)} />
@@ -2390,6 +2518,8 @@ export function LookupFormFields({
   upstreams,
   proxies,
   proxiesState,
+  edges = [],
+  requireEdges = false,
   bundles,
   secrets,
   trustStores,
@@ -2417,6 +2547,8 @@ export function LookupFormFields({
   upstreams: UpstreamDef[];
   proxies: ProxyDef[];
   proxiesState?: LookupChoiceQueryState;
+  edges?: EdgeView[];
+  requireEdges?: boolean;
   bundles: BundleDef[];
   secrets: SecretView[];
   trustStores: TrustStoreDef[];
@@ -2479,6 +2611,8 @@ export function LookupFormFields({
           groupsState={groupsState}
           upstreams={upstreams}
           proxies={proxies}
+          edges={edges}
+          requireEdges={requireEdges}
           fieldErrors={fieldErrors}
           onSetStored={onSetStored}
           onResetStored={onResetStored}
@@ -2494,6 +2628,8 @@ export function LookupFormFields({
           upstreams={upstreams}
           proxies={proxies}
           proxiesState={proxiesState}
+          edges={edges}
+          requireEdges={requireEdges}
           secrets={secrets}
           trustStores={trustStores}
           fieldErrors={fieldErrors}

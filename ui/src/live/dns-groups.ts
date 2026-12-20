@@ -2,7 +2,6 @@ import type {
   EdgeView,
   ForwardZoneDef,
   LookupProviderDef,
-  LookupTiming,
   ProfileDef,
   ProxyDef,
   Settings,
@@ -359,7 +358,7 @@ export function lookupProviderRouteProblem(
     upstreams: readonly UpstreamDef[];
     proxies: readonly ProxyDef[];
     edges: readonly EdgeView[];
-    timing: LookupTiming;
+    timing: "before_answer" | "after_answer";
   },
 ): string | null {
   const { groups, upstreams, proxies, edges, timing } = context;

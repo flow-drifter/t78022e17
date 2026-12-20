@@ -92,10 +92,24 @@ function RefList({
           const page = KIND_PAGE[item.kind];
           const Icon = icons[page];
           const label = escapeControl(item.name || item.id);
+          const key = `${item.kind}:${item.id}:${item.field}:${item.role}`;
+          if (!item.exists) {
+            return (
+              <div
+                key={key}
+                className="row"
+                style={{ gap: 9, padding: "5px 0", minHeight: 34, fontSize: "12.5px" }}
+              >
+                <Icon size={16} aria-hidden />
+                <span style={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>{label}</span>
+                <small style={{ flex: "none", textAlign: "right" }}>{refRowMeta(item)}</small>
+              </div>
+            );
+          }
           const targetId = item.kind === "settings" ? undefined : item.id;
           return (
             <LinkRow
-              key={`${item.kind}:${item.id}:${item.field}:${item.role}`}
+              key={key}
               go={go}
               page={page}
               id={targetId}
@@ -293,6 +307,7 @@ export function LiveDeleteSection({
   references,
   referencesPending,
   referencesError,
+  onRetryReferences,
   disabledReason,
   onDelete,
 }: Readonly<{
@@ -301,6 +316,7 @@ export function LiveDeleteSection({
   references: References | undefined;
   referencesPending?: boolean;
   referencesError?: boolean;
+  onRetryReferences?: () => void;
   disabledReason?: string;
   onDelete: () => Promise<void>;
 }>) {
@@ -309,9 +325,11 @@ export function LiveDeleteSection({
   const [error, setError] = useState("");
   const usedBy = references?.used_by ?? [];
   let unresolvedReason: string | undefined;
-  if (referencesError) {
+  if (referencesPending) {
+    unresolvedReason = "Checking references…";
+  } else if (referencesError) {
     unresolvedReason = "Could not check references. Retry loading references before deleting.";
-  } else if (references === undefined && referencesPending !== false) {
+  } else if (references === undefined) {
     unresolvedReason = "Checking references…";
   }
   const blockReason = disabledReason ?? unresolvedReason ?? (usedBy.length > 0 ? summarizeUsers(usedBy) : undefined);
@@ -324,6 +342,7 @@ export function LiveDeleteSection({
     } catch (e) {
       setError(mapWriteError(e).message);
       setConfirming(false);
+      onRetryReferences?.();
     } finally {
       setPending(false);
     }
@@ -331,11 +350,22 @@ export function LiveDeleteSection({
 
   function renderDeleteControl() {
     if (blockReason) {
-      return (
+      const unavailable = (
         <UnavailableAction reason={blockReason}>
           <Trash2 size={14} /> Delete {noun}
         </UnavailableAction>
       );
+      if (referencesError && !referencesPending && onRetryReferences) {
+        return (
+          <div className="live-conflict-actions">
+            {unavailable}
+            <button type="button" className="action secondary" onClick={onRetryReferences}>
+              Retry
+            </button>
+          </div>
+        );
+      }
+      return unavailable;
     }
     if (confirming) {
       return (

@@ -3,6 +3,7 @@ import { ArrowUpRight, Copy, MonitorSmartphone, Network, Plus, Route, ShieldChec
 import { ApiError, StaleEntity, errorMessage } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
 import { useSettings } from "@/api/queries/core";
+import { useEdges } from "@/api/queries/edges";
 import { useDeleteEntity, useEntities, useProfileResolved, useSaveEntity } from "@/api/queries/entities";
 import { useLogTotals, useProfileReach } from "@/api/queries/telemetry";
 import { useUnifiProfileUsage } from "@/api/queries/unifi";
@@ -159,8 +160,19 @@ function mapProfileSaveFailure(e: unknown): {
     return { conflict: message, message };
   }
   const fb = mapWriteError(e);
+  const fields: Record<string, string> = { ...fb.fields };
+  for (const issue of fb.issues ?? []) {
+    if (issue.severity !== "error") continue;
+    if (issue.entity === "lookup_provider" && (issue.field === "proxy" || issue.field === "config.servers")) {
+      fields.lookup_providers = fields.lookup_providers
+        ? `${fields.lookup_providers} ${issue.message}`
+        : issue.message;
+    } else if (issue.entity === "upstream_group" && issue.field === "proxy" && !fields.upstream_group && !fields.lookup_providers) {
+      fields.lookup_providers = issue.message;
+    }
+  }
   return {
-    fields: Object.keys(fb.fields).length > 0 ? fb.fields : undefined,
+    fields: Object.keys(fields).length > 0 ? fields : undefined,
     message: fb.message,
   };
 }
@@ -847,6 +859,15 @@ function ProfileEditorForm({
   const { notify } = useLiveSession();
   const saveProfile = useSaveEntity("profiles");
   const deleteProfile = useDeleteEntity("profiles");
+  const hasBeforeAnswerLookup = useMemo(
+    () => (profile?.lookup_providers ?? []).some((a) => a.timing === "before_answer"),
+    [profile?.lookup_providers],
+  );
+  const [checkLookupRoutes, setCheckLookupRoutes] = useState(hasBeforeAnswerLookup);
+  const routeCheckEnabled = hasBeforeAnswerLookup || checkLookupRoutes;
+  const routeUpstreamsQuery = useEntities("upstreams", { enabled: routeCheckEnabled });
+  const routeProxiesQuery = useEntities("proxies", { enabled: routeCheckEnabled });
+  const routeEdgesQuery = useEdges();
 
   const effectiveSource = useMemo<Partial<ProfileDef> | undefined>(
     () => (isPlainObject(resolved?.effective) ? resolved.effective : profile),
@@ -1213,16 +1234,21 @@ function ProfileEditorForm({
             providersPending={providersPending}
             providersError={providersError}
             onRetryProviders={onRetryProviders}
+            groups={groups}
+            upstreams={routeUpstreamsQuery.data}
+            proxies={routeProxiesQuery.data}
+            edges={routeEdgesQuery.data}
             bundles={bundles}
             fieldErrors={fieldErrors}
-            onChangeAttachments={(next: Attachment[]) =>
+            onChangeAttachments={(next: Attachment[]) => {
+              if (next.some((a) => a.timing === "before_answer")) setCheckLookupRoutes(true);
               updateValues((cur) => ({ ...cur, lookup_providers: next }), [
                 "lookup_providers",
                 "lookup_providers.include_bundles",
                 "lookup_providers.exclude_bundles",
                 "trial_bundles",
-              ])
-            }
+              ]);
+            }}
             onEditBudget={(next) => editPolicy("before_answer_budget_ms", next)}
             onResetBudget={() => resetPolicy("before_answer_budget_ms")}
             go={go}
