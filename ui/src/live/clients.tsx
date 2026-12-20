@@ -51,6 +51,7 @@ import {
   LiveDecisionSummary,
   LiveRecentQueriesSection,
   LiveTopDomainsSection,
+  scopedQueriesFilters,
 } from "./edge-telemetry";
 import { encodeNetworkKey } from "./networks";
 import { LivePermanentRule } from "./permanent-rule";
@@ -714,9 +715,9 @@ function resolveClientLogFilter(
   row: CombinedClientRow,
 ): { device: string; edge?: string } | { source_addr: string; edge?: string } | null {
   const edge = row.edge !== "unknown" ? row.edge : undefined;
-  const controllerId = row.client?.id ?? row.seen?.id ?? null;
+  const controllerId = row.client?.id?.trim() || row.seen?.id?.trim() || null;
   if (controllerId) return edge ? { device: controllerId, edge } : { device: controllerId };
-  const addr = row.ips[0];
+  const addr = row.ips.find((ip) => ip.trim().length > 0)?.trim() ?? null;
   if (addr) return edge ? { source_addr: addr, edge } : { source_addr: addr };
   return null;
 }
@@ -725,14 +726,21 @@ function ClientDnsActivitySection({
   row,
   range,
   onRangeChange,
+  go,
 }: Readonly<{
   row: CombinedClientRow;
   range: TimeSpan;
   onRangeChange: (next: TimeSpan) => void;
+  go: Go;
 }>) {
+  const [selectedDecisions, setSelectedDecisions] = useState<string[]>([]);
   const rangeParams = useMemo(() => metricsRangeParams(range), [range]);
   const keepPrevious = Boolean(range.hours);
   const logFilter = useMemo(() => resolveClientLogFilter(row), [row]);
+  const queriesFilters = useMemo(
+    () => (logFilter ? scopedQueriesFilters(range, selectedDecisions, logFilter) : undefined),
+    [logFilter, range, selectedDecisions],
+  );
   const totalsFilter: LogTotalsFilter | null = logFilter ? { ...rangeParams, ...logFilter, most: true } : null;
   const logsFilter: LogsPageFilter | null = logFilter ? { ...rangeParams, ...logFilter } : null;
   const totalsQuery = useLogTotals(totalsFilter, { keepPrevious });
@@ -755,12 +763,34 @@ function ClientDnsActivitySection({
       />
     );
   } else if (!totalsQuery.isPending) {
-    summaryBody = <LiveDecisionSummary totals={totalsQuery.data} range={range} summaryLabel="Device DNS activity" />;
+    summaryBody = (
+      <LiveDecisionSummary
+        totals={totalsQuery.data}
+        range={range}
+        summaryLabel="Device DNS activity"
+        selectedDecisions={selectedDecisions}
+        onSelectedChange={setSelectedDecisions}
+      />
+    );
   }
 
   return (
     <>
-      <Section title="DNS activity" action={<small>{rangeLabel(range)}</small>}>
+      <Section
+        title="DNS activity"
+        action={
+          logFilter ? (
+            <a
+              className="text-link"
+              {...go.link("queries", undefined, undefined, undefined, undefined, queriesFilters)}
+            >
+              View in Queries <ArrowUpRight size={14} />
+            </a>
+          ) : (
+            <small>{rangeLabel(range)}</small>
+          )
+        }
+      >
         {summaryBody}
       </Section>
       {logFilter && (
@@ -1133,7 +1163,7 @@ export function LiveClientInspector({
         }}
         go={go}
       />
-      <ClientDnsActivitySection row={row} range={range} onRangeChange={onRangeChange} />
+      <ClientDnsActivitySection key={clientKey} row={row} range={range} onRangeChange={onRangeChange} go={go} />
       <ClientRelatedSection row={row} client={client} go={go} />
     </>
   );

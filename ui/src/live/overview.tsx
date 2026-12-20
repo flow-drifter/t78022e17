@@ -22,6 +22,7 @@ import { displayText, flaggedDomainsOf } from "@/lib/defang";
 import { escapeControl } from "@/lib/text";
 import { ChartFilters, ChartTotal } from "../../console/chart-filters";
 import { ChangeChart, ChartBars, type ChartPart, type ChartPoint } from "../../console/charts";
+import { scopedQueriesFilters } from "./edge-telemetry";
 import { guardDisplay } from "./edges";
 import {
   AlertIcon,
@@ -85,12 +86,15 @@ function visibleDnsTotal(summary: OverviewDnsSummary, selected: readonly string[
 function DnsActivityCard({
   range,
   onRangeChange,
+  go,
 }: Readonly<{
   range: TimeSpan;
   onRangeChange: (next: TimeSpan) => void;
+  go: Go;
 }>) {
   const [selected, setSelected] = useState<string[]>([]);
   const rangeParams = useMemo(() => metricsRangeParams(range), [range]);
+  const queriesFilters = useMemo(() => scopedQueriesFilters(range, selected), [range, selected]);
   const metricsQuery = useMetricsRange(OVERVIEW_DNS_SERIES, rangeParams, "all", {
     keepPrevious: Boolean(range.hours),
   });
@@ -176,7 +180,11 @@ function DnsActivityCard({
             DNS activity {summary && <ChartTotal total={summary.totals.total} visible={visible} />}
           </>
         }
-        action={<small>{rangeLabel(range)}</small>}
+        action={
+          <a className="text-link" {...go.link("queries", undefined, undefined, undefined, undefined, queriesFilters)}>
+            View in Queries <ArrowUpRight size={14} />
+          </a>
+        }
       >
         {body}
       </Section>
@@ -627,7 +635,7 @@ export function LiveOverview({
   return (
     <div className="live-scroll">
       <div className="dashboard">
-        <DnsActivityCard range={range} onRangeChange={onRangeChange} />
+        <DnsActivityCard range={range} onRangeChange={onRangeChange} go={go} />
         <NeedsAttentionCard go={go} />
         <RecordChangesCard range={range} onRangeChange={onRangeChange} />
       </div>

@@ -44,7 +44,7 @@ import {
 import { fmt, names, type Go, type LiveFilters, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import { LivePermanentRule } from "./permanent-rule";
-import { LiveTemporaryAllow, QueryGrantsSection } from "./temporary-allow";
+import { LiveTemporaryAllow, QueryGrantsSection, type ExistingGrantFeedback } from "./temporary-allow";
 
 const OPERATIONS: Record<string, string> = {
   admission: "Admission and profile",
@@ -882,14 +882,115 @@ function QueryContextSection({
   );
 }
 
+function formatTrialMatchRole(role: string, by: string | null | undefined): string | null {
+  if (role && by) return `${escapeControl(role)} (by ${escapeControl(by)})`;
+  if (role) return escapeControl(role);
+  if (by) return `by ${escapeControl(by)}`;
+  return null;
+}
+
+function TrialBundleMatchesSection({
+  wouldBlocks,
+  bundles,
+  feeds,
+  flagged,
+  go,
+}: Readonly<{
+  wouldBlocks: LogDetail["would_blocks"];
+  bundles: readonly { id?: string; name?: string }[] | undefined;
+  feeds: readonly { id?: string; name?: string }[] | undefined;
+  flagged: ReadonlySet<string>;
+  go: Go;
+}>) {
+  const feedNames = useMemo(
+    () => new Map((feeds ?? []).map((f) => [f.id ?? "", f.name || f.id || ""])),
+    [feeds],
+  );
+  if (wouldBlocks.length === 0) return null;
+
+  return (
+    <Section title="Trial bundle matches">
+      <p>
+        Historical trial evidence recorded at query time. These matches did not block the reply and may differ from
+        current rules.
+      </p>
+      {wouldBlocks.map((wb, wbIdx) => {
+        const existingBundle = bundles?.find((b) => b.id === wb.bundle);
+        const bundleLabel = escapeControl(existingBundle?.name || wb.bundle);
+        const contextRows: FactRow[] = [];
+        if (wb.stage) contextRows.push({ label: "Stage", value: escapeControl(wb.stage) });
+        if (wb.key) contextRows.push({ label: "Matched key", value: displayText(wb.key, flagged) });
+        if (wb.status) contextRows.push({ label: "Check status", value: escapeControl(wb.status) });
+        if (wb.head) {
+          contextRows.push({ label: "Recorded head", value: <code>{escapeControl(wb.head.slice(0, 12))}</code> });
+        }
+
+        return (
+          <div key={`${wb.bundle}:${wb.head}:${wbIdx}`} className="live-card">
+            {existingBundle ? (
+              <LinkRow
+                go={go}
+                page="bundles"
+                id={wb.bundle}
+                label={bundleLabel}
+                meta="Bundle"
+                icon={<Layers size={16} />}
+              />
+            ) : (
+              <p>
+                <strong>{bundleLabel}</strong>
+                {bundles !== undefined && " · Historical bundle (no longer exists)"}
+              </p>
+            )}
+            {contextRows.length > 0 && <FactList rows={contextRows} />}
+            {wb.matches.length > 0 ? (
+              <details open>
+                <summary>Matched trial rules ({fmt(wb.matches.length)})</summary>
+                {wb.matches.map((m, idx) => {
+                  const feedName = escapeControl(feedNames.get(m.feed) || m.feed);
+                  const meta = [
+                    feedName,
+                    m.line != null ? `line ${fmt(m.line)}` : null,
+                    formatTrialMatchRole(m.role, m.by),
+                    m.stage ? escapeControl(m.stage) : null,
+                    m.rule_type ? escapeControl(m.rule_type) : null,
+                    m.value ? displayText(m.value, flagged) : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ");
+                  return (
+                    <div key={`${m.feed}:${m.entry ?? "none"}:${m.line ?? "none"}:${idx}`}>
+                      <small>{meta}</small>
+                      <code className="rule">{escapeControl(m.text)}</code>
+                    </div>
+                  );
+                })}
+              </details>
+            ) : (
+              <p>
+                Detailed matched rules are unavailable for this historical trial check
+                {wb.status ? ` (${escapeControl(wb.status)})` : ""}. Current rules may differ.
+              </p>
+            )}
+          </div>
+        );
+      })}
+    </Section>
+  );
+}
+
 function QueryChecksSection({
   detail,
+  bundles,
+  feeds,
   providerNames,
   knownProviders,
   flagged,
   go,
 }: Readonly<{
   detail: LogDetail;
+  bundles: readonly { id?: string; name?: string }[] | undefined;
+  feeds: readonly { id?: string; name?: string }[] | undefined;
   providerNames: ReadonlyMap<string, string>;
   knownProviders: ReadonlySet<string>;
   flagged: ReadonlySet<string>;
@@ -914,18 +1015,13 @@ function QueryChecksSection({
           <FactList rows={checkRows} />
         </Section>
       )}
-      {detail.would_blocks.length > 0 && (
-        <Section title="Trial bundle matches">
-          <FactList
-            rows={detail.would_blocks.map((wb) => ({
-              label: escapeControl(wb.bundle),
-              value: [wb.stage ? escapeControl(wb.stage) : null, escapeControl(wb.head.slice(0, 12))]
-                .filter(Boolean)
-                .join(" · "),
-            }))}
-          />
-        </Section>
-      )}
+      <TrialBundleMatchesSection
+        wouldBlocks={detail.would_blocks}
+        bundles={bundles}
+        feeds={feeds}
+        flagged={flagged}
+        go={go}
+      />
       {detail.lookups.length > 0 && (
         <Section title="Lookup providers">
           {detail.lookups.map((l, i) => {
@@ -1045,10 +1141,12 @@ function QueryQuickActions({
   detail,
   edges,
   flagged,
+  onExistingGrant,
 }: Readonly<{
   detail: LogDetail;
   edges: readonly EdgeView[] | undefined;
   flagged: ReadonlySet<string>;
+  onExistingGrant: (feedback: ExistingGrantFeedback | null) => void;
 }>) {
   const action = queryPermanentAction(detail.decision);
   const showTemporary = detail.decision === "block";
@@ -1056,7 +1154,14 @@ function QueryQuickActions({
   if (!showTemporary && !showPermanent) return null;
   return (
     <QuickActions>
-      {showTemporary && <LiveTemporaryAllow detail={detail} edges={edges} flagged={flagged} />}
+      {showTemporary && (
+        <LiveTemporaryAllow
+          detail={detail}
+          edges={edges}
+          flagged={flagged}
+          onExistingGrant={onExistingGrant}
+        />
+      )}
       {showPermanent && action && (
         <LivePermanentRule
           key={detail.id}
@@ -1083,6 +1188,7 @@ function QueryOverviewContent({
   coverage,
   edges,
   bundles,
+  feeds,
   providerNames,
   knownProviders,
   flagged,
@@ -1093,11 +1199,13 @@ function QueryOverviewContent({
   coverage: Coverage | undefined;
   edges: readonly EdgeView[] | undefined;
   bundles: readonly { id?: string; name?: string }[] | undefined;
+  feeds: readonly { id?: string; name?: string }[] | undefined;
   providerNames: ReadonlyMap<string, string>;
   knownProviders: ReadonlySet<string>;
   flagged: ReadonlySet<string>;
   go: Go;
 }>) {
+  const [existingGrantFeedback, setExistingGrantFeedback] = useState<ExistingGrantFeedback | null>(null);
   const reason = reasonWords(detail.decision, detail.reason, detail.profile);
   const displayQname = displayText(detail.qname, flagged);
   const replyNote = [
@@ -1162,6 +1270,8 @@ function QueryOverviewContent({
 
       <QueryChecksSection
         detail={detail}
+        bundles={bundles}
+        feeds={feeds}
         providerNames={providerNames}
         knownProviders={knownProviders}
         flagged={flagged}
@@ -1170,9 +1280,21 @@ function QueryOverviewContent({
 
       <DnssecQuerySection answerId={detail.answer_id} flagged={flagged} />
 
-      <QueryGrantsSection detail={detail} edges={edges} flagged={flagged} go={go} />
+      <QueryGrantsSection
+        detail={detail}
+        edges={edges}
+        flagged={flagged}
+        go={go}
+        existingFeedback={existingGrantFeedback}
+        onDismissExistingFeedback={() => setExistingGrantFeedback(null)}
+      />
 
-      <QueryQuickActions detail={detail} edges={edges} flagged={flagged} />
+      <QueryQuickActions
+        detail={detail}
+        edges={edges}
+        flagged={flagged}
+        onExistingGrant={setExistingGrantFeedback}
+      />
     </>
   );
 }
@@ -1208,6 +1330,7 @@ export function LiveQueryInspector({
   });
   const edgesQuery = useEdges();
   const bundlesQuery = useEntities("bundles");
+  const feedsQuery = useEntities("feeds");
   const lookupsQuery = useEntities("lookup-providers");
   const openAlertsQuery = useOpenAlerts();
 
@@ -1257,6 +1380,7 @@ export function LiveQueryInspector({
         coverage={coverageQuery.data}
         edges={edgesQuery.data}
         bundles={bundlesQuery.data}
+        feeds={feedsQuery.data}
         providerNames={providerNames}
         knownProviders={knownProviders}
         flagged={flagged}

@@ -1024,6 +1024,7 @@ function BundleOverviewTab({
           bundle={bundle}
           bundles={bundles}
           profiles={profiles}
+          go={go}
           onDone={(outcome) => {
             if (outcome.deleted) go("bundles");
           }}

@@ -16,9 +16,10 @@ import { ChartFilters, ChartTotal, decisionColours } from "../../console/chart-f
 import { ChartBars, type ChartPart, type ChartPoint } from "../../console/charts";
 import { FactList, LinkRow, Note, Section, State } from "../../console/primitives";
 import { EdgePerformanceView } from "../../console/resource-charts";
-import { fmt, names, type Go } from "../../console/routes";
+import { fmt, names, type Go, type LiveFilters } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import { rangeLabel, tickTime, type TimeSpan } from "../../console/time-span";
+import { buildQueryWindowFilters } from "./queries";
 import { ClippedRangeNote, RangeErrorNote } from "./time-range";
 
 const DECISION_ORDER = [
@@ -117,16 +118,48 @@ function classifyLogTotalsRetention(
   return "full";
 }
 
+export function decisionQueryParam(selectedLabels: readonly string[]): string | undefined {
+  if (selectedLabels.length === 0) return undefined;
+  const chosen = new Set(selectedLabels);
+  const values = DECISION_ORDER.filter((item) => chosen.has(item.label)).map((item) => item.key);
+  if (values.length === 0 || values.length === DECISION_ORDER.length) return undefined;
+  return values.join(",");
+}
+
+export function scopedQueriesFilters(
+  range: TimeSpan,
+  selectedDecisionLabels: readonly string[],
+  scope?: LiveFilters,
+): LiveFilters | undefined {
+  const decision = decisionQueryParam(selectedDecisionLabels);
+  return buildQueryWindowFilters(
+    {
+      ...scope,
+      ...(decision ? { decision } : {}),
+    },
+    range,
+  );
+}
+
 export function LiveDecisionSummary({
   totals,
   range,
   summaryLabel,
+  selectedDecisions,
+  onSelectedChange,
 }: Readonly<{
   totals: Pick<LogTotalsView, "total" | "by_decision" | "over_time" | "step_s" | "complete" | "from" | "to">;
   range: TimeSpan;
   summaryLabel: string;
+  selectedDecisions?: readonly string[];
+  onSelectedChange?: (next: string[]) => void;
 }>) {
-  const [selected, setSelected] = useState<string[]>([]);
+  const [internalSelected, setInternalSelected] = useState<string[]>([]);
+  const selected = useMemo(
+    () => (selectedDecisions ? [...selectedDecisions] : internalSelected),
+    [selectedDecisions, internalSelected],
+  );
+  const setSelected = onSelectedChange ?? setInternalSelected;
   const retentionState = useMemo(() => classifyLogTotalsRetention(totals, range), [totals, range]);
   const countsByLabel = useMemo(() => {
     const out = new Map<string, number>();

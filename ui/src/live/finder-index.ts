@@ -22,7 +22,7 @@ import type {
 import { displayText, flaggedDomainsOf, unfangDomain } from "@/lib/defang";
 import { escapeControl } from "@/lib/text";
 import { deviceKind } from "../../console/art";
-import { pages, type Page } from "../../console/routes";
+import { pages, type LiveFilters, type Page } from "../../console/routes";
 import { fieldPath } from "../../console/setting-focus";
 import { ADMIN_ACCESS_FIELDS, ADMIN_CORE_PORTS } from "./administration";
 import { clientSearchFields, combineClients, type CombinedClientRow } from "./clients";
@@ -54,6 +54,7 @@ export interface FinderResult {
   name: string;
   id?: string;
   search?: string;
+  filters?: LiveFilters;
   tab?: "Settings";
   field?: string;
   detail: string;
@@ -967,5 +968,15 @@ export function buildFinderResults(term: string, data: FinderData): FinderResult
     collectProxyFinderResults(data.proxies, needle, trimmed),
     collectNamedFinderResults(data.queues, "queues", "SQS queue", needle, trimmed),
   ];
-  return groups.flat();
+  const unfanged = unfangDomain(trimmed);
+  const shown = displayText(unfanged, flaggedDomainsOf(data.alerts));
+  return [
+    ...groups.flat(),
+    {
+      page: "queries",
+      name: `Search Queries for "${shown}"`,
+      filters: { qname: unfanged },
+      detail: "Queries",
+    },
+  ];
 }

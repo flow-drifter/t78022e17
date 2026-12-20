@@ -1,5 +1,5 @@
 import { useMemo, useState, type ReactNode } from "react";
-import { Copy, MonitorSmartphone, Network, Plus, Route, ShieldCheck, Radar, X } from "lucide-react";
+import { ArrowUpRight, Copy, MonitorSmartphone, Network, Plus, Route, ShieldCheck, Radar, X } from "lucide-react";
 import { ApiError, StaleEntity, errorMessage } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
 import { useSettings } from "@/api/queries/core";
@@ -69,7 +69,7 @@ import {
 } from "../../console/primitives";
 import { CREATE_ID, fmt, lowerLabel, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { rangeLabel, type TimeSpan } from "../../console/time-span";
-import { LiveDecisionSummary, LiveTopDomainsSection } from "./edge-telemetry";
+import { LiveDecisionSummary, LiveTopDomainsSection, scopedQueriesFilters } from "./edge-telemetry";
 import { shouldSelectLiveRow } from "./helpers";
 import { encodeNetworkKey } from "./networks";
 import { ProfileCheckName } from "./profile-check";
@@ -1311,12 +1311,19 @@ function ProfileActivitySection({
   profileId,
   range,
   onRangeChange,
+  go,
 }: Readonly<{
   profileId: string;
   range: TimeSpan;
   onRangeChange: (next: TimeSpan) => void;
+  go: Go;
 }>) {
+  const [selectedDecisions, setSelectedDecisions] = useState<string[]>([]);
   const rangeParams = useMemo(() => metricsRangeParams(range), [range]);
+  const queriesFilters = useMemo(
+    () => scopedQueriesFilters(range, selectedDecisions, { profile: profileId }),
+    [range, selectedDecisions, profileId],
+  );
   const keepPrevious = Boolean(range.hours);
   const reachQuery = useProfileReach(profileId, rangeParams, undefined, { keepPrevious });
   const totalsQuery = useLogTotals({ ...rangeParams, profile: profileId, most: true }, { keepPrevious });
@@ -1336,7 +1343,15 @@ function ProfileActivitySection({
   } else if (totalsQuery.isPending || !totals) {
     activityContent = <p>Loading profile DNS activity…</p>;
   } else {
-    activityContent = <LiveDecisionSummary totals={totals} range={range} summaryLabel="Profile DNS activity" />;
+    activityContent = (
+      <LiveDecisionSummary
+        totals={totals}
+        range={range}
+        summaryLabel="Profile DNS activity"
+        selectedDecisions={selectedDecisions}
+        onSelectedChange={setSelectedDecisions}
+      />
+    );
   }
 
   return (
@@ -1370,7 +1385,17 @@ function ProfileActivitySection({
           </Note>
         )}
       </Section>
-      <Section title="DNS activity" action={<small>{rangeLabel(range)}</small>}>
+      <Section
+        title="DNS activity"
+        action={
+          <a
+            className="text-link"
+            {...go.link("queries", undefined, undefined, undefined, undefined, queriesFilters)}
+          >
+            View in Queries <ArrowUpRight size={14} />
+          </a>
+        }
+      >
         {activityContent}
       </Section>
       {totals?.most && (
@@ -1539,10 +1564,12 @@ function ProfileActiveTrials({
   profile,
   bundles,
   profiles,
+  go,
 }: Readonly<{
   profile: ProfileDef;
   bundles: readonly BundleDef[];
   profiles: readonly ProfileDef[];
+  go: Go;
 }>) {
   const trialIds = profile.trial_bundles ?? [];
   if (!profile.id || trialIds.length === 0) return null;
@@ -1560,6 +1587,7 @@ function ProfileActiveTrials({
           bundle={bundle}
           bundles={bundles}
           profiles={profiles}
+          go={go}
         />
       ))}
     </>
@@ -1671,8 +1699,8 @@ function ProfileOverviewPanel({
         providers={providers}
         go={go}
       />
-      <ProfileActivitySection profileId={profileId} range={range} onRangeChange={onRangeChange} />
-      <ProfileActiveTrials profile={profile} bundles={bundles} profiles={profiles} />
+      <ProfileActivitySection key={`activity:${profileId}`} profileId={profileId} range={range} onRangeChange={onRangeChange} go={go} />
+      <ProfileActiveTrials profile={profile} bundles={bundles} profiles={profiles} go={go} />
     </>
   );
 }
