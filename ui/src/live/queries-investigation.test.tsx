@@ -309,6 +309,508 @@ describe("Queries pagination retry and transient Follow coherence (#1243)", () =
       expect(screen.queryByText("Follow refresh failed — showing stale results")).not.toBeInTheDocument(),
     );
   });
+
+  it("surfaces Follow 5xx and connection failures promptly under production retries, recovers automatically and via Retry, and drops stale data on scope change (#1426)", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.setSystemTime(Date.parse("2026-11-24T02:00:00Z"));
+
+    type LogsMode =
+      | "ok0"
+      | "fail-503"
+      | "fail-conn"
+      | "ok-retry-logs"
+      | "ok-retry-totals"
+      | "ok-retry-both"
+      | "ok-unmatched"
+      | "ok-auto"
+      | "block-503";
+    type TotalsMode = "ok0" | "fail-503" | "fail-conn" | "ok-99" | "ok-21" | "ok-33" | "ok-15" | "ok-42";
+    let logsMode: LogsMode = "ok0";
+    let totalsMode: TotalsMode = "ok0";
+    let logCalls = 0;
+    let totalCalls = 0;
+
+    mockApi(
+      baseRoutes([
+        {
+          method: "GET",
+          path: "/logs",
+          body: (c: Call) => {
+            logCalls += 1;
+            if (c.query.get("decision") === "block" && logsMode === "block-503") {
+              return reply(503, { error: { code: "unavailable", message: "blocked scope failed" } });
+            }
+            if (logsMode === "fail-503") {
+              return reply(503, { error: { code: "unavailable", message: "rows service unavailable" } });
+            }
+            if (logsMode === "fail-conn") {
+              throw new TypeError("Failed to fetch rows");
+            }
+            if (logsMode === "ok-retry-logs") {
+              return { items: [makeLog({ id: "q-rl", qname: "retry-logs.example", decision: "allow" })], next_cursor: null };
+            }
+            if (logsMode === "ok-retry-totals") {
+              return { items: [makeLog({ id: "q-rt", qname: "retry-totals.example", decision: "allow" })], next_cursor: null };
+            }
+            if (logsMode === "ok-retry-both") {
+              return { items: [makeLog({ id: "q-rb", qname: "retry-both.example", decision: "allow" })], next_cursor: null };
+            }
+            if (logsMode === "ok-unmatched") {
+              return { items: [makeLog({ id: "q-u", qname: "unmatched-tick.example", decision: "allow" })], next_cursor: null };
+            }
+            if (logsMode === "ok-auto") {
+              return { items: [makeLog({ id: "q-a", qname: "auto-recovered.example", decision: "allow" })], next_cursor: null };
+            }
+            return { items: [makeLog({ id: "q-0", qname: "stable-t0.example", decision: "allow" })], next_cursor: null };
+          },
+        },
+        {
+          method: "GET",
+          path: "/logs/totals",
+          body: (c: Call) => {
+            totalCalls += 1;
+            const from = c.query.get("from") ?? "2026-11-24T01:00:00Z";
+            const to = c.query.get("to") ?? "2026-11-24T02:00:00Z";
+            if (totalsMode === "fail-503") {
+              return reply(503, { error: { code: "unavailable", message: "totals service unavailable" } });
+            }
+            if (totalsMode === "fail-conn") {
+              throw new TypeError("Failed to fetch totals");
+            }
+            const countsByMode: Record<Exclude<TotalsMode, "fail-503" | "fail-conn">, { allow: number; block: number }> = {
+              ok0: { allow: 5, block: 2 },
+              "ok-99": { allow: 99, block: 0 },
+              "ok-21": { allow: 21, block: 0 },
+              "ok-33": { allow: 33, block: 0 },
+              "ok-15": { allow: 15, block: 0 },
+              "ok-42": { allow: 42, block: 0 },
+            };
+            const counts = countsByMode[totalsMode];
+            return makeTotals(from, to, { ...counts, refused: 0, servfail: 0, rewrite: 0 });
+          },
+        },
+      ]),
+    );
+
+    const { qc } = renderLive("/queries?window=1h&from=2026-11-24T01:00:00Z&to=2026-11-24T02:00:00Z", { retry: true });
+    expect(await screen.findByText("stable-t0.example")).toBeInTheDocument();
+    const chartTotal = () => document.querySelector(".chart-total");
+    await waitFor(() => expect(chartTotal()).toHaveTextContent("7"));
+
+    const followSwitch = screen.getByRole("switch", { name: "Follow" });
+    fireEvent.click(followSwitch);
+    expect(followSwitch).toHaveAttribute("aria-checked", "true");
+    // Let any initial snap-to-now fetch settle before injecting errors (avoids flakiness on slow hosts).
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await waitFor(() => expect(qc.isFetching()).toBe(0));
+
+    const settledParams = new URLSearchParams(window.location.search);
+    const expectedFromIso = new Date(settledParams.get("from") ?? "").toISOString();
+    const expectedToIso = new Date(settledParams.get("to") ?? "").toISOString();
+
+    // 1. Both endpoints fail with 503 across multiple ticks: stale banner surfaces immediately with exact t0 bounds and 1 request/endpoint/tick.
+    logsMode = "fail-503";
+    totalsMode = "fail-503";
+    const logsBeforeTick1 = logCalls;
+    const totalsBeforeTick1 = totalCalls;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_000);
+    });
+    const staleTitle = await screen.findByText("Follow refresh failed — showing stale results");
+    const staleAlert = staleTitle.closest('[role="alert"]') as HTMLElement;
+    expect(staleAlert).toHaveTextContent(/rows service unavailable/i);
+    expect(staleAlert).toHaveTextContent(/totals service unavailable/i);
+    expect(staleAlert).toHaveTextContent(/Showing last successful results for/i);
+    const boundIsos = Array.from(staleAlert.querySelectorAll("time"), (el) => el.getAttribute("datetime"));
+    expect(boundIsos).toEqual([expectedFromIso, expectedToIso]);
+    expect(screen.getByText("stable-t0.example")).toBeInTheDocument();
+    expect(chartTotal()).toHaveTextContent("7");
+    expect(logCalls - logsBeforeTick1).toBe(1);
+    expect(totalCalls - totalsBeforeTick1).toBe(1);
+
+    // Tick 2 still failing 503: stays on coherent t0 results & bounds without background retry buildup.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_000);
+    });
+    expect(screen.getByText("Follow refresh failed — showing stale results")).toBeInTheDocument();
+    expect(screen.getByText("stable-t0.example")).toBeInTheDocument();
+    expect(chartTotal()).toHaveTextContent("7");
+    expect(logCalls - logsBeforeTick1).toBe(2);
+    expect(totalCalls - totalsBeforeTick1).toBe(2);
+
+    // Manual Retry when BOTH endpoints failed refetches both and recovers immediately.
+    logsMode = "ok-retry-both";
+    totalsMode = "ok-33";
+    const logsBeforeBothRetry = logCalls;
+    const totalsBeforeBothRetry = totalCalls;
+    fireEvent.click(within(staleAlert).getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("retry-both.example")).toBeInTheDocument();
+    await waitFor(() => expect(chartTotal()).toHaveTextContent("33"));
+    expect(screen.queryByText("Follow refresh failed — showing stale results")).not.toBeInTheDocument();
+    expect(logCalls - logsBeforeBothRetry).toBe(1);
+    expect(totalCalls - totalsBeforeBothRetry).toBe(1);
+
+    // 2. Rows-only 503 while totals return 99: keep coherent snapshot (33), then manual Retry recovers rows only.
+    logsMode = "fail-503";
+    totalsMode = "ok-99";
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_000);
+    });
+    const rowsOnlyAlert = (await screen.findByText("Follow refresh failed — showing stale results")).closest(
+      '[role="alert"]',
+    ) as HTMLElement;
+    expect(screen.getByText("retry-both.example")).toBeInTheDocument();
+    expect(chartTotal()).toHaveTextContent("33");
+    expect(chartTotal()).not.toHaveTextContent("99");
+
+    logsMode = "ok-retry-logs";
+    const totalsBeforeRowsRetry = totalCalls;
+    fireEvent.click(within(rowsOnlyAlert).getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("retry-logs.example")).toBeInTheDocument();
+    await waitFor(() => expect(chartTotal()).toHaveTextContent("99"));
+    expect(screen.queryByText("Follow refresh failed — showing stale results")).not.toBeInTheDocument();
+    expect(totalCalls).toBe(totalsBeforeRowsRetry);
+
+    // 3. Totals-only 503 while rows return retry-totals.example: keep coherent pair, then manual Retry recovers totals only.
+    logsMode = "ok-retry-totals";
+    totalsMode = "fail-503";
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_000);
+    });
+    const totalsOnlyAlert = (await screen.findByText("Follow refresh failed — showing stale results")).closest(
+      '[role="alert"]',
+    ) as HTMLElement;
+    expect(totalsOnlyAlert).toHaveTextContent(/totals service unavailable/i);
+    expect(screen.getByText("retry-logs.example")).toBeInTheDocument();
+    expect(screen.queryByText("retry-totals.example")).not.toBeInTheDocument();
+    expect(chartTotal()).toHaveTextContent("99");
+
+    totalsMode = "ok-21";
+    const logsBeforeTotalsRetry = logCalls;
+    fireEvent.click(within(totalsOnlyAlert).getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("retry-totals.example")).toBeInTheDocument();
+    await waitFor(() => expect(chartTotal()).toHaveTextContent("21"));
+    expect(screen.queryByText("Follow refresh failed — showing stale results")).not.toBeInTheDocument();
+    expect(logCalls).toBe(logsBeforeTotalsRetry);
+
+    // 4. Totals-only connection error while rows return unmatched-tick.example: keep coherent pair, then automatic recovery on next tick.
+    const totalsBeforeConn = totalCalls;
+    logsMode = "ok-unmatched";
+    totalsMode = "fail-conn";
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_000);
+    });
+    const connAlert = (await screen.findByText("Follow refresh failed — showing stale results")).closest(
+      '[role="alert"]',
+    ) as HTMLElement;
+    expect(connAlert).toHaveTextContent(/Totals:/i);
+    expect(screen.getByText("retry-totals.example")).toBeInTheDocument();
+    expect(screen.queryByText("unmatched-tick.example")).not.toBeInTheDocument();
+    expect(chartTotal()).toHaveTextContent("21");
+    expect(totalCalls - totalsBeforeConn).toBe(1);
+
+    logsMode = "ok-auto";
+    totalsMode = "ok-15";
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_000);
+    });
+    expect(await screen.findByText("auto-recovered.example")).toBeInTheDocument();
+    await waitFor(() => expect(chartTotal()).toHaveTextContent("15"));
+    expect(screen.queryByText("Follow refresh failed — showing stale results")).not.toBeInTheDocument();
+
+    // 5. Rows-only connection error, then changing filter scope must drop stale results immediately.
+    logsMode = "fail-conn";
+    totalsMode = "ok-42";
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_000);
+    });
+    expect(await screen.findByText("Follow refresh failed — showing stale results")).toBeInTheDocument();
+    expect(screen.getByText("auto-recovered.example")).toBeInTheDocument();
+    expect(chartTotal()).toHaveTextContent("15");
+
+    logsMode = "block-503";
+    fireEvent.click(screen.getByRole("button", { name: /blocked/i }));
+    expect(await screen.findByText(/blocked scope failed/i)).toBeInTheDocument();
+    expect(screen.queryByText("Follow refresh failed — showing stale results")).not.toBeInTheDocument();
+    expect(screen.queryByText("auto-recovered.example")).not.toBeInTheDocument();
+  });
+
+  it("preserves ordinary production retries outside Follow (initial load and after turning Follow off) without retrying 4xx (#1426)", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.setSystemTime(Date.parse("2026-11-24T02:00:00Z"));
+
+    let logAttempts = 0;
+    let totalAttempts = 0;
+    let mode: "initial" | "after-follow-off" | "client-400" = "initial";
+    let afterOffAttempts = 0;
+
+    mockApi(
+      baseRoutes([
+        {
+          method: "GET",
+          path: "/logs",
+          body: (c: Call) => {
+            logAttempts += 1;
+            if (mode === "client-400" && c.query.get("decision")?.includes("block")) {
+              return reply(400, { error: { code: "invalid", message: "bad filter" } });
+            }
+            if (mode === "after-follow-off" && c.query.get("decision") === "allow") {
+              afterOffAttempts += 1;
+              if (afterOffAttempts <= 2) {
+                return reply(503, { error: { code: "unavailable", message: "transient after pause" } });
+              }
+              return {
+                items: [makeLog({ id: "q-after", qname: "retried-after-pause.example", decision: "allow" })],
+                next_cursor: null,
+              };
+            }
+            if (mode === "initial") {
+              if (logAttempts === 1) {
+                return reply(503, { error: { code: "unavailable", message: "transient 503" } });
+              }
+              if (logAttempts === 2) {
+                throw new TypeError("connection reset");
+              }
+            }
+            return {
+              items: [makeLog({ id: "q-ok", qname: "retried-outside-follow.example", decision: "allow" })],
+              next_cursor: null,
+            };
+          },
+        },
+        {
+          method: "GET",
+          path: "/logs/totals",
+          body: (c: Call) => {
+            totalAttempts += 1;
+            const from = c.query.get("from") ?? "2026-11-24T01:00:00Z";
+            const to = c.query.get("to") ?? "2026-11-24T02:00:00Z";
+            if (mode === "initial") {
+              if (totalAttempts === 1) {
+                return reply(503, { error: { code: "unavailable", message: "transient totals 503" } });
+              }
+              if (totalAttempts === 2) {
+                throw new TypeError("totals connection reset");
+              }
+            }
+            return makeTotals(from, to, { allow: 11, block: 0, refused: 0, servfail: 0, rewrite: 0 });
+          },
+        },
+      ]),
+    );
+
+    const { qc } = renderLive("/queries?window=1h&from=2026-11-24T01:00:00Z&to=2026-11-24T02:00:00Z", { retry: true });
+
+    // Advance past 1s + 2s default exponential retry delays while Follow is OFF.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+
+    expect(await screen.findByText("retried-outside-follow.example")).toBeInTheDocument();
+    const chartTotal = () => document.querySelector(".chart-total");
+    await waitFor(() => expect(chartTotal()).toHaveTextContent("11"));
+    expect(logAttempts).toBe(3);
+    expect(totalAttempts).toBe(3);
+
+    // Toggle Follow ON then OFF -> ordinary 5xx retries are restored once Follow is off.
+    const followSwitch = screen.getByRole("switch", { name: "Follow" });
+    fireEvent.click(followSwitch);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await waitFor(() => expect(qc.isFetching()).toBe(0));
+    fireEvent.click(followSwitch);
+    expect(followSwitch).toHaveAttribute("aria-checked", "false");
+
+    mode = "after-follow-off";
+    fireEvent.click(screen.getByRole("button", { name: /allowed/i }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_000);
+    });
+    expect(await screen.findByText("retried-after-pause.example")).toBeInTheDocument();
+    expect(afterOffAttempts).toBe(3);
+
+    // 4xx outside Follow must still NOT retry (makeQueryClient policy preserved).
+    mode = "client-400";
+    const before400 = logAttempts;
+    fireEvent.click(screen.getByRole("button", { name: /blocked/i }));
+    expect(await screen.findByText(/bad filter/i)).toBeInTheDocument();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_500);
+    });
+    expect(logAttempts - before400).toBe(1);
+  });
+
+  it("avoids overlapping Follow refreshes during slow ticks or manual Retry and keeps stale results coherent until both settle (#1426)", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.setSystemTime(Date.parse("2026-11-24T02:00:00Z"));
+
+    let phase: "ok0" | "fail1" | "slow2" | "fail-both" | "slow-retry" = "ok0";
+    let slowLogCalls = 0;
+    let slowTotalCalls = 0;
+    let retryLogCalls = 0;
+    let retryTotalCalls = 0;
+    const heldLogs = deferred<unknown>();
+    const heldTotals = deferred<unknown>();
+    const heldRetryLogs = deferred<unknown>();
+    const heldRetryTotals = deferred<unknown>();
+
+    mockApi(
+      baseRoutes([
+        {
+          method: "GET",
+          path: "/logs",
+          body: () => {
+            if (phase === "fail1" || phase === "fail-both") {
+              return reply(503, { error: { code: "unavailable", message: "tick rows failed" } });
+            }
+            if (phase === "slow2") {
+              slowLogCalls += 1;
+              return heldLogs.promise;
+            }
+            if (phase === "slow-retry") {
+              retryLogCalls += 1;
+              return heldRetryLogs.promise;
+            }
+            return { items: [makeLog({ id: "q-s0", qname: "stable-t0.example", decision: "allow" })], next_cursor: null };
+          },
+        },
+        {
+          method: "GET",
+          path: "/logs/totals",
+          body: (c: Call) => {
+            const from = c.query.get("from") ?? "2026-11-24T01:00:00Z";
+            const to = c.query.get("to") ?? "2026-11-24T02:00:00Z";
+            if (phase === "fail-both") {
+              return reply(503, { error: { code: "unavailable", message: "tick totals failed" } });
+            }
+            if (phase === "fail1") {
+              return makeTotals(from, to, { allow: 99, block: 0, refused: 0, servfail: 0, rewrite: 0 });
+            }
+            if (phase === "slow2") {
+              slowTotalCalls += 1;
+              return heldTotals.promise;
+            }
+            if (phase === "slow-retry") {
+              retryTotalCalls += 1;
+              return heldRetryTotals.promise;
+            }
+            return makeTotals(from, to, { allow: 5, block: 2, refused: 0, servfail: 0, rewrite: 0 });
+          },
+        },
+      ]),
+    );
+
+    const { qc } = renderLive("/queries?window=1h&from=2026-11-24T01:00:00Z&to=2026-11-24T02:00:00Z", { retry: true });
+    expect(await screen.findByText("stable-t0.example")).toBeInTheDocument();
+    const chartTotal = () => document.querySelector(".chart-total");
+    await waitFor(() => expect(chartTotal()).toHaveTextContent("7"));
+
+    fireEvent.click(screen.getByRole("switch", { name: "Follow" }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await waitFor(() => expect(qc.isFetching()).toBe(0));
+
+    // Tick 1 fails rows while totals return 99 -> stale banner + t0 snapshot shown.
+    phase = "fail1";
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_000);
+    });
+    expect(await screen.findByText("Follow refresh failed — showing stale results")).toBeInTheDocument();
+    expect(chartTotal()).toHaveTextContent("7");
+
+    // Tick 2 starts slow requests: stale snapshot & banner stay intact (no blanking or 99 flash) and Retry is disabled while fetching.
+    phase = "slow2";
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_000);
+    });
+    expect(slowLogCalls).toBe(1);
+    expect(slowTotalCalls).toBe(1);
+    const staleAlert = screen.getByText("Follow refresh failed — showing stale results").closest('[role="alert"]') as HTMLElement;
+    expect(within(staleAlert).getByRole("button", { name: "Retry" })).toBeDisabled();
+    expect(screen.getByText("stable-t0.example")).toBeInTheDocument();
+    expect(chartTotal()).toHaveTextContent("7");
+
+    // Even after totals settle and TanStack delivers the 88 result, UI keeps coherent t0 totals (7) until logs settle too.
+    const slowParams = new URLSearchParams(window.location.search);
+    await act(async () => {
+      heldTotals.resolve(
+        makeTotals(
+          slowParams.get("from") ?? "2026-11-24T01:00:06Z",
+          slowParams.get("to") ?? "2026-11-24T02:00:06Z",
+          { allow: 88, block: 0, refused: 0, servfail: 0, rewrite: 0 },
+        ),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await waitFor(() => {
+      const activeTotals = qc.getQueryCache().findAll({ queryKey: ["logs", "totals"], type: "active" });
+      expect(activeTotals[0]?.state.status).toBe("success");
+    });
+    expect(screen.getByText("stable-t0.example")).toBeInTheDocument();
+    expect(chartTotal()).toHaveTextContent("7");
+
+    // Another 3s tick fires while logs are still in flight -> must NOT fire overlapping requests.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_000);
+    });
+    expect(slowLogCalls).toBe(1);
+    expect(slowTotalCalls).toBe(1);
+
+    // When logs finally settle, UI recovers atomically to slow2 rows and totals.
+    await act(async () => {
+      heldLogs.resolve({ items: [makeLog({ id: "q-s2", qname: "slow-recovered.example", decision: "allow" })], next_cursor: null });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(await screen.findByText("slow-recovered.example")).toBeInTheDocument();
+    await waitFor(() => expect(chartTotal()).toHaveTextContent("88"));
+    expect(screen.queryByText("Follow refresh failed — showing stale results")).not.toBeInTheDocument();
+
+    // A Follow tick must also wait while a manual Retry is in flight (zero overlapping calls).
+    phase = "fail-both";
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_000);
+    });
+    const retryAlert = (await screen.findByText("Follow refresh failed — showing stale results")).closest(
+      '[role="alert"]',
+    ) as HTMLElement;
+    phase = "slow-retry";
+    fireEvent.click(within(retryAlert).getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(retryLogCalls).toBe(1));
+    await waitFor(() => expect(retryTotalCalls).toBe(1));
+    expect(within(retryAlert).getByRole("button", { name: "Retry" })).toBeDisabled();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_000);
+    });
+    expect(retryLogCalls).toBe(1);
+    expect(retryTotalCalls).toBe(1);
+
+    const retryParams = new URLSearchParams(window.location.search);
+    await act(async () => {
+      heldRetryLogs.resolve({ items: [makeLog({ id: "q-sr", qname: "retry-settled.example", decision: "allow" })], next_cursor: null });
+      heldRetryTotals.resolve(
+        makeTotals(
+          retryParams.get("from") ?? "2026-11-24T01:00:12Z",
+          retryParams.get("to") ?? "2026-11-24T02:00:12Z",
+          { allow: 64, block: 0, refused: 0, servfail: 0, rewrite: 0 },
+        ),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(await screen.findByText("retry-settled.example")).toBeInTheDocument();
+    await waitFor(() => expect(chartTotal()).toHaveTextContent("64"));
+    expect(screen.queryByText("Follow refresh failed — showing stale results")).not.toBeInTheDocument();
+  });
 });
 
 describe("Queries export cancellation, partial reporting, and click-time stability (#1244)", () => {

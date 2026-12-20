@@ -52,7 +52,9 @@ export const qk = {
     ["metrics", "range", series.join(","), from, to, edge] as const,
   coverage: ["coverage"] as const,
   queues: (from: string, to: string) => ["queues", from, to] as const,
+  logTotalsPrefix: ["logs", "totals"] as const,
   logTotals: (filter: object) => ["logs", "totals", filter] as const,
+  logsListPrefix: ["logs", "list"] as const,
   logs: (filter: object) => ["logs", "list", filter] as const,
   devices: (filter: object) => ["devices", filter] as const,
   deviceProtection: (id: string, from: string, to: string, edge = "all") =>
