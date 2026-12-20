@@ -152,11 +152,11 @@ picket-api = { workspace = true, features = ["testkit"] }
 # build.rs validates packaging/firmware.json before compiling it in
 serde_json.workspace = true
 
-# cargo-deb (build-and-test.md §3, core.md §13): the binary, both units (enabled; the service is
-# started), the postinst that creates the user and /var/lib/picket-core, and /usr/share/picket-core/.
+# cargo-deb: the binary, both units (enabled; the service is started), the postinst that creates
+# the user and /var/lib/picket-core, and /usr/share/picket-core/ (including the packaged Brave .zip
+# and unsigned Firefox .xpi under browser-extension/, per docs/decisions/0012-unsigned-firefox-extension.md).
 # scripts/bundle-edge-releases.sh adds both signed architectures to the package
 # under /usr/share/picket-core/edge/<version>/ before the artifact is checksummed.
-# The release pipeline also packages the browser extension builds separately.
 [package.metadata.deb]
 name = "picket-core"
 maintainer = "Picket <picket@localhost>"
@@ -178,6 +178,8 @@ assets = [
     ["target/release/picket-core", "usr/bin/", "755"],
     ["../../packaging/core/README.md", "usr/share/picket-core/README.md", "644"],
     ["../../packaging/firmware.json", "usr/share/picket-core/firmware.json", "644"],
+    ["../../browser-extension/dist/picket-browser-extension-*-brave.zip", "usr/share/picket-core/browser-extension/", "644"],
+    ["../../browser-extension/dist/picket-browser-extension-*-firefox.xpi", "usr/share/picket-core/browser-extension/", "644"],
 ]
 systemd-units = [
     { unit-name = "picket-core-init", unit-scripts = "../../packaging/core/", enable = true, start = false },

@@ -5,7 +5,8 @@ name: packages
 # (trixie) systemd-nspawn container on the host's Ubuntu kernel covering RequiresMountsFor,
 # picket-edge-accounts, boot ordering, serving, edge DNS filtering and host diagnostic checks (C), and
 # the edge release installed (D) and updated with a test signing key (E1) on both x86_64 and arm64
-# (ubuntu-24.04-arm, which also runs C reboot on Debian 13 arm64). A repackages copies as the next
+# (ubuntu-24.04-arm, which also runs C reboot on Debian 13 arm64 and C container on both
+# architectures). A repackages copies as the next
 # patch version, with both edge releases signed by a key made for the run and compiled into every
 # binary: on a separate runner an enrolled edge filters DNS while core is updated with the edge
 # offline, through the operator's edge update, and while core is rolled back (E2). Every later job
@@ -26,6 +27,9 @@ on:
       - 'packaging/**'
       - 'build-support/**'
       - apps/picket-core/Cargo.toml
+      - browser-extension/package.json
+      - browser-extension/package-lock.json
+      - 'browser-extension/scripts/**'
       - apps/picket-unifi-guard/Cargo.toml
       - apps/picket-unifi-guard/egress.example.json
       - apps/picket-unifi-guard/egress.ap.example.json
@@ -44,9 +48,6 @@ on:
       - scripts/test_download_packages.py
       - scripts/core-curl.sh
       - .github/workflows/packages.yml
-      - '!packaging/docker/**'
-      # The provider runner's image is built and tested here, not by ci's container job.
-      - 'packaging/docker/provider-run/**'
       - scripts/check-image.sh
       - '!**/*.md'
   schedule:
@@ -271,6 +272,9 @@ jobs:
       - name: C reboot. Real reboot in a Debian 13 (trixie) container
         run: scripts/check-packages.sh core-reboot
 
+      - name: C container. Core Docker image clean install and browser extensions
+        run: scripts/check-packages.sh core-container
+
       - name: Keep the evidence
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -445,6 +449,9 @@ jobs:
 
       - name: C reboot (arm64). Real reboot in a Debian 13 (trixie) container
         run: scripts/check-packages.sh core-reboot
+
+      - name: C container (arm64). Core Docker image clean install and browser extensions
+        run: scripts/check-packages.sh core-container
 
       # Test builds, like the x86_64 `packages`: they trust only the run's key.
       - name: Upload the edge and UniFi guard releases and debug symbols
