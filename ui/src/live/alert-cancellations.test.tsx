@@ -91,10 +91,10 @@ describe("grouped cross-feed cancellation alerts (#1345)", () => {
         refuses: true,
         body: (c: Call) => {
           reads.push(c);
-          if (c.query.get("cursor") !== "page-2") return { total: 3, items: items.slice(0, 2), next_cursor: "page-2" };
+          if (c.query.get("cursor") !== "page-2") return { total: 3, items: items.slice(0, 2), next_cursor: "page-2", scanned: true };
           return failNext
             ? reply(503, { error: { code: "unavailable", message: "core busy" } })
-            : { total: 3, items: items.slice(2), next_cursor: null };
+            : { total: 3, items: items.slice(2), next_cursor: null, scanned: true };
         },
       },
     ]);
@@ -133,7 +133,12 @@ describe("grouped cross-feed cancellation alerts (#1345)", () => {
           body: (c: Call) => {
             reads.push(c);
             const page2 = c.query.get("cursor") === "page-2";
-            return { total: rows.length, items: page2 ? rows.slice(2) : rows.slice(0, 2), next_cursor: page2 ? null : "page-2" };
+            return {
+              total: rows.length,
+              items: page2 ? rows.slice(2) : rows.slice(0, 2),
+              next_cursor: page2 ? null : "page-2",
+              scanned: true,
+            };
           },
         },
       ]);
@@ -159,5 +164,39 @@ describe("grouped cross-feed cancellation alerts (#1345)", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("says no build of a bundle created again has completed rather than that no cancelling rules are left (#1385)", async () => {
+    let scanned = false;
+    mockApi([
+      {
+        method: "GET",
+        path: "/bundles/b1/cancellations",
+        body: () => ({ total: 0, items: [], next_cursor: null, scanned }),
+      },
+    ]);
+    const qc = makeQueryClient({ retry: false });
+    const view = render(
+      <QueryClientProvider client={qc}>
+        <CrossFeedCancellations alert={{ ...ALERT, state: "resolved" }} />
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByText(/has completed since it was created/)).toBeInTheDocument();
+    expect(screen.getByText("Cancelling rules")).toBeInTheDocument();
+    expect(screen.queryByText("Cancelling rules (0)")).not.toBeInTheDocument();
+    expect(screen.queryByText("No cancelling rules are left.")).not.toBeInTheDocument();
+
+    // Once a build of it has scanned it, an empty list is a clean scan.
+    view.unmount();
+    scanned = true;
+    qc.clear();
+    render(
+      <QueryClientProvider client={qc}>
+        <CrossFeedCancellations alert={ALERT} />
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByText("No cancelling rules are left.")).toBeInTheDocument();
+    expect(screen.getByText("Cancelling rules (0)")).toBeInTheDocument();
+    expect(screen.queryByText(/has completed since it was created/)).not.toBeInTheDocument();
   });
 });

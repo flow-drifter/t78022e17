@@ -655,6 +655,14 @@ pub async fn fail(cx: &BuildCx, bundle: &str, error: &str, incarnation: Option<i
             let mut ch = Changes::default();
             // A bundle deleted meanwhile raises nothing: its retirement follows.
             if let Some(previous) = previous {
+                // No build of the bundle as defined now has completed, so no scan of it raised
+                // its public-suffix or cancellation warnings: any under its id are a deleted
+                // bundle's, whose retirement skips this row (the id was reused before it
+                // retired). They resolve, and can't be reopened, rather than read as current.
+                if previous == store::Previous::None {
+                    guard::retire_public_suffix(&tx, &alerts, &b, &mut ch)?;
+                    guard::retire_cancellations(&tx, &alerts, &b, &mut ch)?;
+                }
                 let title = match previous {
                     store::Previous::Version | store::Previous::Build => {
                         format!("Bundle {b} failed to build; the previous build is retained")

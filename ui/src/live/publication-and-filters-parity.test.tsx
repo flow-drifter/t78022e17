@@ -663,6 +663,7 @@ describe("Guardrail public suffix drill-down and safety alert/check coordination
             return {
               total: 2,
               next_cursor: null,
+              scanned: true,
               items: [
                 {
                   feed: "f-noisy",
@@ -678,6 +679,7 @@ describe("Guardrail public suffix drill-down and safety alert/check coordination
           return {
             total: 2,
             next_cursor: "s2",
+            scanned: true,
             items: [
               {
                 feed: "f-noisy",

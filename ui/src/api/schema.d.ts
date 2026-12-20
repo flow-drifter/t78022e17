@@ -1510,6 +1510,12 @@ export type Cancellations = {
      */
     next_cursor?: string | null;
     /**
+     * False when no build of the bundle as defined now has completed (none yet, or only
+     * failed ones since it was created): the list is empty because nothing scanned it, not
+     * because a scan found nothing.
+     */
+    scanned: boolean;
+    /**
      * Cancelling rules in all, over every page.
      */
     total: number;
@@ -8285,6 +8291,12 @@ export type PublicSuffixes = {
      * Pass as `cursor` for the next page; null on the last page.
      */
     next_cursor?: string | null;
+    /**
+     * False when no build of the bundle as defined now has completed (none yet, or only
+     * failed ones since it was created): the list is empty because nothing scanned it, not
+     * because a scan found nothing.
+     */
+    scanned: boolean;
     /**
      * Distinct (feed, suffix) pairs in all, over every page.
      */
