@@ -61,8 +61,16 @@ export function useAccount(opts: { enabled?: boolean } = {}) {
 export function useSaveAccountPreferences() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (body: AccountPreferences) =>
-      serialised("account-preferences", () => unwrap(client.PUT("/api/ui/v1/account/preferences", { body }))),
+    mutationFn: (body: AccountPreferences) => {
+      // A save still queued behind another when the page signs out or another account signs in
+      // is dropped: sent now, it would carry the next session's cookie to the next account.
+      const mark = session.mark();
+      return serialised("account-preferences", () =>
+        session.isCurrent(mark)
+          ? unwrap(client.PUT("/api/ui/v1/account/preferences", { body }))
+          : Promise.reject(new ApiError(0, "session_changed", "The session changed before this preference was saved.")),
+      );
+    },
     onSuccess: (view: AccountView) => {
       // A save that ends after an account switch must not stand in for the account signed in now.
       const held = qc.getQueryData<AccountView>(qk.account);

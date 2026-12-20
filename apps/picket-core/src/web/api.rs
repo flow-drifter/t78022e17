@@ -1361,7 +1361,7 @@ pub struct AccountView {
     pub password_changed_at: Option<String>,
 }
 
-/// Required nullable theme field for `PUT account/preferences` (`light`, `dark`, or `null`).
+/// The `theme` of `PUT account/preferences`: `light`, `dark`, or `null` to follow the browser.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema)]
 #[schemars(transparent)]
 pub struct ThemeChoice(pub Option<super::auth::UiTheme>);
@@ -1399,6 +1399,7 @@ impl<'de> Deserialize<'de> for ThemeChoice {
 /// left out keeps its saved value, so saving one preference never overwrites another.
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+#[schemars(transform = preference_fields, extend("minProperties" = 1))]
 pub struct AccountPreferences {
     /// Theme override (`light` or `dark`), or `null` to follow the browser.
     #[serde(default, deserialize_with = "present")]
@@ -1408,6 +1409,18 @@ pub struct AccountPreferences {
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "bool")]
     pub compact_rows: Option<bool>,
+}
+
+/// A left-out field keeps its preference: it has no default value to send.
+fn preference_fields(schema: &mut schemars::Schema) {
+    let props = schema
+        .get_mut("properties")
+        .and_then(serde_json::Value::as_object_mut);
+    for prop in props.into_iter().flat_map(|p| p.values_mut()) {
+        if let Some(prop) = prop.as_object_mut() {
+            prop.remove("default");
+        }
+    }
 }
 
 /// A field present in the body: only a missing field leaves its preference alone. A `theme` of
@@ -2048,7 +2061,7 @@ pub fn routes() -> Routes {
             Op::get(
                 "/account",
                 "getAccount",
-                "The signed-in account's details, first-run initial-password status, and saved UI theme preference",
+                "The signed-in account's details, first-run initial-password status, and saved UI preferences (theme, Compact rows)",
                 "account",
             )
             .ok::<AccountView>(),
@@ -2058,11 +2071,15 @@ pub fn routes() -> Routes {
             Op::put(
                 "/account/preferences",
                 "putAccountPreferences",
-                "Save or clear the signed-in account's UI theme preference (null follows the browser)",
+                "Save the signed-in account's UI preferences named in the body (theme: null follows the browser); the others are kept",
                 "account",
             )
             .body::<AccountPreferences>()
-            .ok::<AccountView>(),
+            .ok::<AccountView>()
+            .err(
+                "422",
+                "`invalid`: the body names no preference, or a value core doesn't take; nothing was saved.",
+            ),
             put_account_preferences,
         )
         .route_with(

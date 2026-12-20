@@ -120,9 +120,9 @@
       "AccountPreferences": {
         "additionalProperties": false,
         "description": "Request body for `PUT account/preferences`: the preferences to change, at least one. A field\nleft out keeps its saved value, so saving one preference never overwrites another.",
+        "minProperties": 1,
         "properties": {
           "compact_rows": {
-            "default": null,
             "description": "Whether tables show Compact rows.",
             "type": "boolean"
           },
@@ -23403,7 +23403,7 @@
             "type": "null"
           }
         ],
-        "description": "Required nullable theme field for `PUT account/preferences` (`light`, `dark`, or `null`)."
+        "description": "The `theme` of `PUT account/preferences`: `light`, `dark`, or `null` to follow the browser."
       },
       "Tier": {
         "enum": [
@@ -25914,7 +25914,7 @@
             "description": "Error"
           }
         },
-        "summary": "The signed-in account's details, first-run initial-password status, and saved UI theme preference",
+        "summary": "The signed-in account's details, first-run initial-password status, and saved UI preferences (theme, Compact rows)",
         "tags": [
           "account"
         ]
@@ -26073,6 +26073,16 @@
           "409": {
             "$ref": "#/components/responses/DatasetReplaced"
           },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "`invalid`: the body names no preference, or a value core doesn't take; nothing was saved."
+          },
           "503": {
             "$ref": "#/components/responses/Starting"
           },
@@ -26097,7 +26107,7 @@
             "ui": []
           }
         ],
-        "summary": "Save or clear the signed-in account's UI theme preference (null follows the browser)",
+        "summary": "Save the signed-in account's UI preferences named in the body (theme: null follows the browser); the others are kept",
         "tags": [
           "account"
         ]

@@ -141,8 +141,9 @@ function accountMatchesIdentity(
 
 /**
  * One saved account preference: the choice shown at once while its `PUT account/preferences`
- * runs, falling back to the saved value when it fails. Choices and errors are kept per account,
- * so a save that ends after an account switch never shows on the other account.
+ * runs, falling back to the saved value when it fails. Each sign-in starts clean, so a choice, an
+ * error or a late save from another session (another account's, or the same account's before)
+ * never shows.
  */
 function useSavedPreference<T>(
   signedIn: boolean,
@@ -152,30 +153,38 @@ function useSavedPreference<T>(
   what: string,
 ) {
   const { mutateAsync: save, isPending: saving } = useSaveAccountPreferences();
-  const [optimistic, setOptimistic] = useState<{ key: string; value: T } | null>(null);
-  const [errorEntry, setErrorEntry] = useState<{ key: string; message: string } | null>(null);
-  const value = accountKey !== null && optimistic?.key === accountKey ? optimistic.value : savedValue;
-  const error = accountKey !== null && errorEntry?.key === accountKey ? errorEntry.message : null;
-
+  const [optimistic, setOptimistic] = useState<{ value: T } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [scope, setScope] = useState(accountKey);
+  if (scope !== accountKey) {
+    setScope(accountKey);
+    setOptimistic(null);
+    setError(null);
+  }
   const req = useRef(0);
+  useEffect(() => {
+    req.current++;
+  }, [accountKey]);
+
   const set = useCallback(
     async (next: T) => {
       if (!signedIn || accountKey === null) return;
       const reqId = ++req.current;
-      setErrorEntry(null);
-      setOptimistic({ key: accountKey, value: next });
+      setError(null);
+      setOptimistic({ value: next });
       try {
         await save(body(next));
         if (req.current === reqId) setOptimistic(null);
       } catch (e) {
         if (req.current !== reqId) return;
         setOptimistic(null);
-        setErrorEntry({ key: accountKey, message: `Could not save ${what} preference: ${errorMessage(e)}` });
+        setError(`Could not save ${what} preference: ${errorMessage(e)}`);
       }
     },
     [signedIn, accountKey, save, body, what],
   );
-  const clearError = useCallback(() => setErrorEntry(null), []);
+  const clearError = useCallback(() => setError(null), []);
+  const value = optimistic ? optimistic.value : savedValue;
   return useMemo(() => ({ value, set, saving, error, clearError }), [value, set, saving, error, clearError]);
 }
 
@@ -223,7 +232,19 @@ function useAccountPreferences(
       compactRowsError: compactPref.error,
       clearCompactRowsError: compactPref.clearError,
     }),
-    [account, theme, themeChoice, themePref, compactRows, compactPref],
+    [
+      account,
+      theme,
+      themeChoice,
+      themePref.set,
+      themePref.saving,
+      themePref.error,
+      themePref.clearError,
+      compactRows,
+      compactPref.set,
+      compactPref.error,
+      compactPref.clearError,
+    ],
   );
 }
 

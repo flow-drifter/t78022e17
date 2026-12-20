@@ -677,6 +677,11 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
         fireEvent.click(screen.getByRole("button", { name: "Account menu" }));
       }
     };
+    const closeAccountMenu = () => {
+      if (screen.queryByRole("menuitem", { name: "Log out" })) {
+        fireEvent.click(screen.getByRole("button", { name: "Account menu" }));
+      }
+    };
     const compactItem = async () => {
       openAccountMenu();
       return screen.findByRole("menuitemcheckbox", { name: "Compact rows" });
@@ -739,32 +744,62 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
     await waitFor(() => expect(saved.admin.compact_rows).toBe(false));
     expect(saved.admin.theme).toBe("dark");
 
-    // A save still running when the admin signs out never reaches the operator's account: it ends
-    // while signed out, and the operator's own saved choice (on) still loads.
-    hold = true;
+    // A theme save sends only the theme and keeps Compact rows.
     fireEvent.click(await compactItem());
     await expectCompact(true);
-    await waitFor(() => expect(release).not.toBeNull());
-    await signOut();
-    await act(async () => releaseHeld());
-    await signIn("operator");
+    await waitFor(() => expect(saved.admin.compact_rows).toBe(true));
+    closeAccountMenu();
+    fireEvent.click(screen.getByRole("button", { name: "Switch theme" }));
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: "Light" }));
+    await waitFor(() => expect(saved.admin.theme).toBe("light"));
+    expect(preferencePuts().at(-1)?.body).toEqual({ theme: "light" });
     await expectCompact(true);
     expect(saved.admin.compact_rows).toBe(true);
 
-    // Nor does an operator save still running at the next switch (turning it off) show for the
-    // admin, whose saved choice is on; the operator's save still lands on the operator's account.
+    // A failed save's warning doesn't come back on the next sign-in, even as the same account.
+    failSave = true;
+    fireEvent.click(await compactItem());
+    expect(await screen.findByText("Compact rows preference not saved")).toBeInTheDocument();
+    failSave = false;
+    await signOut();
+    await signIn("admin");
+    await expectCompact(true);
+    expect(screen.queryByText("Compact rows preference not saved")).not.toBeInTheDocument();
+
+    // A save still running when the admin signs out (turning it off) never reaches the operator,
+    // whose saved choice is on: neither the admin's choice nor the admin's answer shows there.
     hold = true;
     fireEvent.click(await compactItem());
     await expectCompact(false);
     await waitFor(() => expect(release).not.toBeNull());
     await signOut();
-    await signIn("admin");
-    await expectCompact(true);
     await act(async () => releaseHeld());
+    await signIn("operator");
     await expectCompact(true);
+    expect(saved.admin.compact_rows).toBe(false);
+
+    // A save queued behind a running one when the operator signs out is dropped, not sent for the
+    // admin who signs in next; the running one still lands on the operator's account.
+    hold = true;
+    fireEvent.click(await compactItem());
+    await waitFor(() => expect(release).not.toBeNull());
+    fireEvent.click(await compactItem());
+    await expectCompact(true);
+    await signOut();
+    await signIn("admin");
+    await expectCompact(false);
+    const sent = preferencePuts().length;
+    await act(async () => {
+      releaseHeld();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(preferencePuts()).toHaveLength(sent);
     expect(saved.operator.compact_rows).toBe(false);
+    expect(saved.admin.compact_rows).toBe(false);
+    await expectCompact(false);
+    expect(screen.queryByText("Compact rows preference not saved")).not.toBeInTheDocument();
     expect(saved.operator.theme).toBeNull();
-    expect(document.documentElement.dataset.theme).toBe("dark");
+    expect(document.documentElement.dataset.theme).toBe("light");
   });
 
   it("gates the workspace until GET /identity succeeds, records X-Picket-Dataset, and fetches GET /account only once", async () => {
