@@ -258,8 +258,8 @@ Skipped here, each for a reason outside this harness:
 - **The download stage**: core downloads feeds only over HTTPS with the Mozilla roots, so a
   local feed server would need a publicly trusted certificate; the `save` stage stands in for
   download and parse.
-- **The firewall path**: the profile's `firewall.add_entries` is off and no helper runs; the
-  helper and its reply-side costs are #156's.
+- **The firewall path.** The workload has no network policies and runs no helper, so it
+  measures neither the cost of adding firewall entries nor the helper's reply-side costs.
 - **Learned scheduling against polling**: depends on the feed-scheduling stream's learner
   being in place to compare against.
 - **Browser-list pruning**: depends on the browser-list stream's pruning work landing first.
