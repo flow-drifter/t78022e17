@@ -760,4 +760,76 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     const facts = within(screen.getByText("Network details").closest("section") as HTMLElement);
     expect(facts.getByText("Waiting")).toBeInTheDocument();
   });
+
+  it("waits for bindings before enabling assignment edits and never silently deletes orphaned additional bindings", async () => {
+    let releaseBindings!: (value: unknown) => void;
+    const bindingsPromise = new Promise((resolve) => {
+      releaseBindings = resolve;
+    });
+    const api = mockApi(
+      baseNetworkRoutes({
+        bindings: () => bindingsPromise,
+        extra: [
+          {
+            method: "POST",
+            path: "/unifi/preview",
+            body: () => ({
+              bindings: [],
+              edges: [
+                {
+                  edge: "e1",
+                  read_id: "r1",
+                  token: "e1:lan:tok-orphan",
+                  before: null,
+                  after: "l1",
+                  changes: [],
+                  truncated: false,
+                },
+              ],
+            }),
+          },
+        ],
+      }),
+    );
+
+    renderLive("/networks/e1%3Alan/settings");
+    // While bindings are pending, editor must show loading instead of an editable Unmanaged form.
+    expect(await screen.findByText("Loading network assignments…")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Preview changes" })).not.toBeInTheDocument();
+
+    // Resolve bindings with an orphaned additional binding and no primary.
+    releaseBindings([
+      {
+        id: "b-orphan",
+        edge: "e1",
+        object: "lan",
+        profile: "kids",
+        additional: true,
+        name: "Home LAN",
+        name_at_bind: "Home LAN",
+        renamed: false,
+        state: "needs_network_profile",
+        created_at: "2026-12-19T00:00:00Z",
+        updated_at: "2026-12-19T00:00:00Z",
+      },
+    ]);
+
+    const orphanCheckbox = await screen.findByRole("checkbox", { name: /Kids Strict/i });
+    expect(orphanCheckbox).toBeChecked();
+    expect(document.querySelector("[data-unsaved]")).toBeNull();
+    expect(screen.getByRole("button", { name: "Preview changes" })).toBeDisabled();
+
+    // Explicitly unchecking the orphaned binding marks unsaved and previews deleting only b-orphan.
+    fireEvent.click(orphanCheckbox);
+    expect(document.querySelector("[data-unsaved]")).not.toBeNull();
+    const previewBtn = screen.getByRole("button", { name: "Preview changes" });
+    expect(previewBtn).toBeEnabled();
+    fireEvent.click(previewBtn);
+    expect(await screen.findByText(/Preview ready/i)).toBeInTheDocument();
+    const previewCall = api.calls.find((c) => c.method === "POST" && c.path === "/unifi/preview");
+    expect(previewCall?.body).toMatchObject({
+      upsert: [],
+      delete: ["b-orphan"],
+    });
+  });
 });

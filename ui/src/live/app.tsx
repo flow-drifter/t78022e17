@@ -19,7 +19,13 @@ import { useSecrets, useSettings } from "@/api/queries/core";
 import { useEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
 import { useSeenDevices } from "@/api/queries/telemetry";
-import { useUnifiClients, useUnifiDevices, useUnifiNetworkPolicies, useUnifiNetworks } from "@/api/queries/unifi";
+import {
+  useUnifiBindings,
+  useUnifiClients,
+  useUnifiDevices,
+  useUnifiNetworkPolicies,
+  useUnifiNetworks,
+} from "@/api/queries/unifi";
 import type { Alert } from "@/api/types";
 import { escapeControl } from "@/lib/text";
 import { hasDraft, useDiscardPrompt } from "../../console/drafts";
@@ -190,6 +196,7 @@ function LiveFinder({
   const settingsQuery = useSettings();
   const profilesQuery = useEntities("profiles");
   const networksQuery = useUnifiNetworks();
+  const networkBindingsQuery = useUnifiBindings();
   const networkPoliciesQuery = useUnifiNetworkPolicies();
   const bundlesQuery = useEntities("bundles");
   const upstreamsQuery = useEntities("upstreams");
@@ -216,6 +223,7 @@ function LiveFinder({
             settings: settingsQuery.data,
             profiles: profilesQuery.data,
             networks: networksQuery.data,
+            networkBindings: networkBindingsQuery.data,
             networkPolicies: networkPoliciesQuery.data,
             bundles: bundlesQuery.data,
             feeds: feedsQuery.data,
@@ -241,6 +249,7 @@ function LiveFinder({
       settingsQuery.data,
       profilesQuery.data,
       networksQuery.data,
+      networkBindingsQuery.data,
       networkPoliciesQuery.data,
       bundlesQuery.data,
       feedsQuery.data,

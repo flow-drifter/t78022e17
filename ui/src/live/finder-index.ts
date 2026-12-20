@@ -1,5 +1,6 @@
 import type {
   Alert,
+  BindingView,
   BundleDef,
   EdgeView,
   FeedDef,
@@ -26,7 +27,7 @@ import { fieldPath } from "../../console/setting-focus";
 import { ADMIN_ACCESS_FIELDS, ADMIN_CORE_PORTS } from "./administration";
 import { clientSearchFields, combineClients, type CombinedClientRow } from "./clients";
 import { findGatewayDevice, isPrimaryGatewayDevice } from "./edges";
-import { encodeNetworkKey } from "./networks";
+import { encodeNetworkKey } from "./network-model";
 import { secretDisplayName } from "./references";
 import { LIVE_SETTINGS_FIELDS } from "./settings";
 import { unifiClientKey, unifiClientRowId, unifiDeviceKey, unifiDeviceRowId } from "./unifi-identity";
@@ -69,6 +70,7 @@ export interface FinderData {
   seenMore?: boolean;
   profiles?: ProfileDef[];
   networks?: NetworkView[];
+  networkBindings?: BindingView[];
   networkPolicies?: PolicyRow[];
   bundles?: BundleDef[];
   feeds?: FeedDef[];
@@ -434,17 +436,20 @@ function networkSettingVisible(field: string, policyRow: PolicyRow | undefined):
 function addNetworkSettingHits(
   map: Map<string, LiveSettingHit>,
   networks: readonly NetworkView[],
+  networkBindings: readonly BindingView[],
   networkPolicies: readonly PolicyRow[],
   edgeNames: ReadonlyMap<string, string>,
 ): void {
   const policyByNet = new Map(networkPolicies.map((p) => [encodeNetworkKey(p.edge, p.network), p]));
+  const boundNetworks = new Set(networkBindings.map((b) => encodeNetworkKey(b.edge, b.object)));
   for (const network of networks) {
     if (!network.id) continue;
     const key = encodeNetworkKey(network.edge, network.id);
     const policyRow = policyByNet.get(key);
     const assignable = network.enabled && network.purpose !== "wan";
+    const hasBindings = boundNetworks.has(key);
     const specs = NETWORK_SETTINGS.filter((spec) =>
-      spec.field === "Default profile" ? assignable : networkSettingVisible(spec.field, policyRow),
+      spec.field === "Default profile" ? assignable || hasBindings : networkSettingVisible(spec.field, policyRow),
     );
     addResourceSpecs(map, specs, {
       id: key,
@@ -505,7 +510,7 @@ function buildResourceSettingHits(data: FinderData): LiveSettingHit[] {
 
   addFeedSettingHits(map, data.feeds ?? []);
   addProfileSettingHits(map, data.profiles ?? []);
-  addNetworkSettingHits(map, data.networks ?? [], data.networkPolicies ?? [], edgeNames);
+  addNetworkSettingHits(map, data.networks ?? [], data.networkBindings ?? [], data.networkPolicies ?? [], edgeNames);
   addEdgeSettingHits(map, edges);
   addClientSettingHits(map, data.unifiClients ?? [], edgeNames);
   addUnifiDeviceSettingHits(map, data.unifiDevices ?? [], edges, edgeNames);

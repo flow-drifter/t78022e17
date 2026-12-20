@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import {
   AlertTriangle,
   ArrowUpRight,
@@ -100,7 +100,7 @@ import type { TimeSpan } from "../../console/time-span";
 import { corePortDefaults } from "./defaults";
 import { LiveEdgeActivity, LiveEdgePerformance } from "./edge-telemetry";
 import { NestedCreateDialog } from "./nested-create";
-import { encodeNetworkKey } from "./networks";
+import { cleanupOwnershipKind, encodeNetworkKey } from "./network-model";
 import { useLiveSession } from "./provider";
 import { shouldSelectLiveRow } from "./helpers";
 import { ReadErrorNote } from "./read-note";
@@ -1268,14 +1268,11 @@ interface NatCleanupEntry {
   networkId: string;
   network: string;
   family: string;
+  state: "cleanup_pending";
   marker?: string | null;
   ruleKey: string;
   ruleDescription?: string | null;
   error?: { code?: string; detail?: string } | null;
-}
-
-function isManuallyDismissibleCleanup(error: { code?: string } | null | undefined): boolean {
-  return error?.code === "unproven" || error?.code === "released";
 }
 
 function NatCleanupRow({
@@ -1290,9 +1287,10 @@ function NatCleanupRow({
   onDismiss: (marker: string) => Promise<void>;
 }>) {
   const [dialogOpen, setDialogOpen] = useState(false);
-  const manualCleanup = isManuallyDismissibleCleanup(item.error);
+  const ownership = cleanupOwnershipKind(item);
+  const manualCleanup = ownership === "manual_dismissible" || ownership === "manual_unmarked";
   const marker = item.marker && item.marker.length > 0 ? item.marker : undefined;
-  const canDismiss = Boolean(marker) && manualCleanup;
+  const canDismiss = ownership === "manual_dismissible";
   const networkLabel = escapeControl(item.network);
   const detailText = item.error?.detail ? escapeControl(item.error.detail) : null;
 
@@ -1355,7 +1353,6 @@ function EdgeDeleteRow({
   go: Go;
 }>) {
   const { notify } = useLiveSession();
-  const qc = useQueryClient();
   const deleteEdge = useDeleteEdge();
   const dismissCleanup = useDismissNatCleanup();
 
@@ -1367,6 +1364,7 @@ function EdgeDeleteRow({
         networkId: p.network,
         network: p.name || p.network,
         family: (n.family ?? "ipv4").toUpperCase(),
+        state: "cleanup_pending" as const,
         marker: n.marker,
         ruleKey: n.key ?? "",
         ruleDescription: n.rule_description,
@@ -1385,7 +1383,6 @@ function EdgeDeleteRow({
       await dismissCleanup.mutateAsync(marker);
       notify("NAT cleanup record dismissed");
     } catch (e) {
-      void qc.invalidateQueries({ queryKey: ["unifi", "network-policies"] });
       if (e instanceof ApiError && e.status === 409 && e.code === "still_owned") {
         throw new Error(
           "Picket now owns this rule again under the current controller and will remove it automatically.",

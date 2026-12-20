@@ -61,7 +61,7 @@ import { capitalise, useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { LiveAlertEvidence } from "./alert-evidence";
 import { shouldSelectLiveRow } from "./helpers";
-import { encodeNetworkKey } from "./networks";
+import { alertNetworkId, encodeNetworkKey } from "./network-model";
 import { useLiveSession } from "./provider";
 import { UnifiLeftBehindMemberships } from "./unifi-writes";
 import { mapWriteError } from "./write-feedback";
@@ -554,11 +554,6 @@ function AlertStepsSection({ steps }: Readonly<{ steps?: string | string[] }>) {
   );
 }
 
-function networkIdOf(details: unknown): string | undefined {
-  const raw = detailsObject(details).network;
-  return typeof raw === "string" && raw.trim().length > 0 ? raw : undefined;
-}
-
 function formatFamilyLabel(family: string | undefined): string | undefined {
   if (family === "ipv6") return "IPv6";
   if (family === "ipv4") return "IPv4";
@@ -618,7 +613,7 @@ function DnsRedirectAlertSection({ alert }: Readonly<{ alert: Alert }>) {
   const d = asAlertDetails(alert.details);
   const open = alert.state === "open";
   const familyLabel = d.family === "ipv6" ? "IPv6" : "IPv4";
-  const networkId = networkIdOf(alert.details);
+  const networkId = alertNetworkId(alert.details);
   const from = d.unprotected_from ?? d.detected_at;
   const until = d.protected_at ?? d.verified_at;
   const deltaMs = from && until ? Date.parse(until) - Date.parse(from) : Number.NaN;
@@ -669,7 +664,7 @@ function DnsRedirectAlertSection({ alert }: Readonly<{ alert: Alert }>) {
 function NetworkCleanupFailedSection({ alert }: Readonly<{ alert: Alert }>) {
   const d = asAlertDetails(alert.details);
   const open = alert.state === "open";
-  const networkId = networkIdOf(alert.details);
+  const networkId = alertNetworkId(alert.details);
   const familyLabel = formatFamilyLabel(d.family);
   const rows: FactRow[] = [
     ...(networkId
@@ -1250,7 +1245,7 @@ function AlertRelatedItems({
   isCrosscheckPaused: boolean;
   go: Go;
 }>) {
-  const networkId = networkIdOf(alert.details);
+  const networkId = alertNetworkId(alert.details);
   const hasNetwork = Boolean(alert.edge && networkId);
   const hasRelated = Boolean(
     alert.edge ||
@@ -1356,7 +1351,7 @@ function GenericAlertSummary({
   const lastError = typeof d.last_error === "string" && d.last_error.length > 0 ? d.last_error : undefined;
   const lookupProviderId = lookupProviderIdOf(alert, d);
   const isCrosscheckPaused = alert.kind === "crosscheck_paused";
-  const networkId = networkIdOf(alert.details);
+  const networkId = alertNetworkId(alert.details);
   const rows: FactRow[] = [
     { label: "Kind", value: escapeControl(kindInfo?.title || alert.kind) },
     { label: "Area", value: capitalise(alert.area) },

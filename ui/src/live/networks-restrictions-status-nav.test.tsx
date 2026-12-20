@@ -801,4 +801,95 @@ describe("live Networks restrictions, cleanup, verification, global grace refere
     expect(await related.findByRole("link", { name: /Reception Desk/i })).toHaveAttribute("href", "/clients/e1%7Ccli-1");
     expect(related.getByRole("link", { name: /IPv4 DNS exposure/i })).toHaveAttribute("href", "/alerts/88");
   });
+
+  it("never treats failed network reads as absent inventory, requires IPv6 reject proof, and surfaces expired gateway leases", async () => {
+    // 1) When /unifi/networks fails while bindings/policies load, active assignments must NOT be offered for cleanup.
+    mockApi(
+      baseRoutes({
+        networks: () => reply(500, { code: "internal", message: "Inventory store unavailable" }),
+        bindings: () => [
+          {
+            id: "b-live",
+            edge: "e1",
+            object: "lan-live",
+            profile: "p-home",
+            additional: false,
+            name: "Live LAN",
+            name_at_bind: "Live LAN",
+            renamed: false,
+            state: "active",
+            created_at: "2026-12-19T00:00:00Z",
+            updated_at: "2026-12-19T00:00:00Z",
+          },
+        ],
+        policies: () => [
+          {
+            edge: "e1",
+            network: "lan-live",
+            name: "Live LAN",
+            generation: "g1",
+            policy: {
+              network: "lan-live",
+              ipv6: "reject",
+              destination: "off",
+              add_entries: true,
+              granularity: "per_device",
+              on_full: "reply_anyway",
+              confirm_before_answer: false,
+            },
+            redirect: true,
+            status: {
+              network: "lan-live",
+              generation: "g1",
+              redirect: true,
+              ipv6: "reject",
+              destination: "off",
+              interface: "br0",
+              // IPv6 family erroneously reports "redirect" instead of "reject" — must NOT verify as green.
+              families: [
+                { family: "ipv4", dns: "redirect", destination: "off" },
+                { family: "ipv6", dns: "redirect", destination: "off" },
+              ],
+            },
+            status_at: "2026-12-19T06:00:00Z",
+            nat: [{ key: "e1:lan-live:v4", family: "ipv4", state: "verified" }],
+            editable: true,
+            off_only: false,
+          },
+        ],
+        status: () => ({
+          edges: [
+            {
+              edge: "e1",
+              name: "Alpha Gateway",
+              controller: { edge: "e1", url: "https://192.168.1.1", generation: "g1" },
+              ready: true,
+              state: "expired",
+            },
+          ],
+        }),
+      }),
+    );
+
+    const view = renderLive("/networks");
+    expect(await screen.findByText("Live LAN")).toBeInTheDocument();
+    // Table must NOT show "Not in inventory" when networks failed to load.
+    expect(screen.queryByText("Not in inventory")).not.toBeInTheDocument();
+    // Expired gateway lease and unverified IPv6 reject must both surface in table.
+    expect(screen.getByText("Assignment expired")).toBeInTheDocument();
+    expect(screen.getByText("IPv6 unverified")).toBeInTheDocument();
+
+    // Open inspector: Overview must show Inventory unavailable + ReadErrorNote + expired lease warning, NOT absent notice.
+    fireEvent.click(screen.getByRole("link", { name: /Live LAN/i }));
+    expect(await screen.findByText("Inventory unavailable")).toBeInTheDocument();
+    expect(screen.getByText("Gateway assignment lease expired")).toBeInTheDocument();
+    expect(screen.queryByText("Not in current UniFi inventory")).not.toBeInTheDocument();
+
+    // Settings must show ReadErrorNote and MUST NOT render InactiveBindingCleanupEditor ("Remove assignments").
+    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+    expect(await screen.findByText("Could not load network inventory")).toBeInTheDocument();
+    expect(screen.queryByText("Inactive network assignments")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Remove assignments" })).not.toBeInTheDocument();
+    view.unmount();
+  });
 });

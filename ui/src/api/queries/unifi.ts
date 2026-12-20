@@ -40,16 +40,12 @@ export function useControllers() {
   });
 }
 
-export function useUnifiNetworks(
-  edge?: string,
-  opts: { enabled?: boolean; refetchInterval?: number | false } = {},
-) {
+export function useUnifiNetworks(edge?: string, opts: { refetchInterval?: number | false } = {}) {
   return useQuery({
     queryKey: ["unifi", "networks", edge ?? "all"] as const,
     queryFn: ({ signal }) =>
       unwrap(client.GET("/api/ui/v1/unifi/networks", { params: { query: edge ? { edge } : {} }, signal })),
-    enabled: opts.enabled ?? true,
-    refetchInterval: opts.refetchInterval ?? 30_000,
+    refetchInterval: opts.refetchInterval ?? false,
   });
 }
 
@@ -70,29 +66,21 @@ export function useUnifiClients(edge?: string, opts: { enabled?: boolean } = {})
   });
 }
 
-export function useUnifiBindings(
-  edge?: string,
-  opts: { enabled?: boolean; refetchInterval?: number | false } = {},
-) {
+export function useUnifiBindings(edge?: string, opts: { refetchInterval?: number | false } = {}) {
   return useQuery({
     queryKey: ["unifi", "bindings", edge ?? "all"] as const,
     queryFn: ({ signal }) =>
       unwrap(client.GET("/api/ui/v1/unifi/bindings", { params: { query: edge ? { edge } : {} }, signal })),
-    enabled: opts.enabled ?? true,
-    refetchInterval: opts.refetchInterval ?? 30_000,
+    refetchInterval: opts.refetchInterval ?? false,
   });
 }
 
-export function useUnifiNetworkPolicies(
-  edge?: string,
-  opts: { enabled?: boolean; refetchInterval?: number | false } = {},
-) {
+export function useUnifiNetworkPolicies(edge?: string, opts: { refetchInterval?: number | false } = {}) {
   return useQuery({
     queryKey: ["unifi", "network-policies", edge ?? "all"] as const,
     queryFn: ({ signal }) =>
       unwrap(client.GET("/api/ui/v1/unifi/network-policies", { params: { query: edge ? { edge } : {} }, signal })),
-    enabled: opts.enabled ?? true,
-    refetchInterval: opts.refetchInterval ?? 30_000,
+    refetchInterval: opts.refetchInterval ?? false,
   });
 }
 

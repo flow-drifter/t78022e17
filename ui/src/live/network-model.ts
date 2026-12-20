@@ -37,6 +37,7 @@ export interface UnifiedNetworkRow {
   renamed: boolean;
   originalName: string | null;
   network: NetworkView | undefined;
+  networkAbsent: boolean;
   policyRow: PolicyRow | undefined;
   primary: BindingView | undefined;
   additional: BindingView[];
@@ -110,12 +111,26 @@ export function isDefaultNetworkPolicy(policy: NetworkPolicy | undefined): boole
   );
 }
 
-export function isManuallyDismissibleCleanup(nat: NatRuleView): boolean {
-  return (
-    nat.state === "cleanup_pending" &&
-    Boolean(nat.marker) &&
-    (nat.error?.code === "unproven" || nat.error?.code === "released")
-  );
+export type CleanupOwnershipKind = "manual_dismissible" | "manual_unmarked" | "automatic";
+
+export function cleanupOwnershipKind(
+  nat: Pick<NatRuleView, "state" | "marker" | "error">,
+): CleanupOwnershipKind | null {
+  if (nat.state !== "cleanup_pending") return null;
+  if (nat.error?.code === "unproven" || nat.error?.code === "released") {
+    return nat.marker && nat.marker.length > 0 ? "manual_dismissible" : "manual_unmarked";
+  }
+  return "automatic";
+}
+
+export function isManuallyDismissibleCleanup(nat: Pick<NatRuleView, "state" | "marker" | "error">): boolean {
+  return cleanupOwnershipKind(nat) === "manual_dismissible";
+}
+
+export function alertNetworkId(details: unknown): string | undefined {
+  if (!details || typeof details !== "object" || Array.isArray(details)) return undefined;
+  const network = (details as Record<string, unknown>).network;
+  return typeof network === "string" && network.trim().length > 0 ? network : undefined;
 }
 
 export function bindingStateLabel(state: BindingView["state"]): string {
@@ -192,7 +207,9 @@ export function assignmentStatusBadge(
   const hasActiveBinding = primary?.state === "active" || additional.some((b) => b.state === "active");
   if (!hasActiveBinding) return null;
   if (edgeUnifi?.waiting) return { label: "Waiting", tone: "amber" };
+  if (edgeUnifi?.state === "expired") return { label: "Assignment expired", tone: "red" };
   if (edgeUnifi?.state === "pending") return { label: "Pending activation", tone: "amber" };
+  if (edgeUnifi?.state === "missing") return { label: "Not pushed", tone: "amber" };
   return null;
 }
 
@@ -240,8 +257,7 @@ function checkHelperVerification(
   const missingHelperFamilies: ("ipv4" | "ipv6")[] = [];
   if (!status) {
     if (policyRow.redirect) {
-      missingHelperFamilies.push("ipv4");
-      if (effectiveIpv6 === "redirect") missingHelperFamilies.push("ipv6");
+      missingHelperFamilies.push("ipv4", "ipv6");
     }
     return {
       missingHelperFamilies,
@@ -280,12 +296,23 @@ function checkHelperVerification(
         if (v6 && (v6.dns === "missing" || v6.dns === "unavailable")) {
           helperFailed = true;
           helperIssue ??= v6.dns_reason ?? `IPv6 DNS helper verification is ${dnsStateLabel(v6.dns).toLowerCase()}.`;
+        } else if (v6) {
+          helperIssue ??= v6.dns_reason ?? `IPv6 DNS is ${dnsStateLabel(v6.dns).toLowerCase()} instead of redirected.`;
+        } else {
+          helperIssue ??= "Gateway helper did not report IPv6 DNS redirect status.";
         }
       }
-    } else if (v6 && (v6.dns === "missing" || v6.dns === "unavailable")) {
+    } else if (!v6 || v6.dns !== "reject") {
       missingHelperFamilies.push("ipv6");
-      helperFailed = true;
-      helperIssue ??= v6.dns_reason ?? `IPv6 DNS rejection could not be verified (${dnsStateLabel(v6.dns).toLowerCase()}).`;
+      if (v6 && (v6.dns === "missing" || v6.dns === "unavailable")) {
+        helperFailed = true;
+        helperIssue ??= v6.dns_reason ?? `IPv6 DNS rejection could not be verified (${dnsStateLabel(v6.dns).toLowerCase()}).`;
+      } else if (v6) {
+        helperIssue ??=
+          v6.dns_reason ?? `IPv6 DNS is ${dnsStateLabel(v6.dns).toLowerCase()} instead of rejected at the gateway.`;
+      } else {
+        helperIssue ??= "Gateway helper did not report IPv6 DNS rejection status.";
+      }
     }
   }
 
@@ -470,13 +497,14 @@ export function networkProtectionSummary(
 
 export function buildUnifiedNetworkRows(params: {
   networks: readonly NetworkView[];
+  networksLoaded: boolean;
   bindings: readonly BindingView[];
   policies: readonly PolicyRow[];
   edgeNames: ReadonlyMap<string, string>;
   edgesLoaded: boolean;
   edgeStatusMap: ReadonlyMap<string, UnifiEdgeStatus>;
 }): UnifiedNetworkRow[] {
-  const { networks, bindings, policies, edgeNames, edgesLoaded, edgeStatusMap } = params;
+  const { networks, networksLoaded, bindings, policies, edgeNames, edgesLoaded, edgeStatusMap } = params;
   const networkMap = new Map<string, NetworkView>();
   for (const n of networks) {
     if (!n.id) continue;
@@ -523,6 +551,7 @@ export function buildUnifiedNetworkRows(params: {
       renamed: Boolean(renamedBinding),
       originalName: renamedBinding?.name_at_bind ?? null,
       network,
+      networkAbsent: networksLoaded && !network,
       policyRow,
       primary,
       additional,
@@ -539,11 +568,19 @@ export function networkRowNeedsAttention(
   row: UnifiedNetworkRow,
   protection: NetworkProtectionSummary,
 ): boolean {
-  if (!row.network || row.gatewayRemoved) return true;
+  if (row.networkAbsent || row.gatewayRemoved) return true;
   if (row.primary && row.primary.state !== "active") return true;
   if (row.additional.some((b) => b.state !== "active")) return true;
   if (row.policyRow?.suspended) return true;
-  if (row.edgeUnifi && (!row.edgeUnifi.ready || Boolean(row.edgeUnifi.waiting))) return true;
+  const hasActiveBinding = row.primary?.state === "active" || row.additional.some((b) => b.state === "active");
+  if (
+    row.edgeUnifi &&
+    (!row.edgeUnifi.ready ||
+      Boolean(row.edgeUnifi.waiting) ||
+      (hasActiveBinding && (row.edgeUnifi.state === "expired" || row.edgeUnifi.state === "missing")))
+  ) {
+    return true;
+  }
   return protection.needsAttention;
 }
 
@@ -563,7 +600,7 @@ export function networkSearchTokens(
     row.gatewayLabel,
     row.edge,
     row.gatewayRemoved ? "removed gateway" : null,
-    !row.network ? "missing inventory cleanup" : null,
+    row.networkAbsent ? "missing inventory cleanup" : null,
     row.primary?.profile,
     row.primary ? profileDisplayName(profiles, row.primary.profile) : "Unmanaged",
     statusBadge?.label,

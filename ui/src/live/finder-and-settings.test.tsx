@@ -866,6 +866,23 @@ describe("live setting navigation, focus, collapsed sections, drafts, deep links
         { edge: "e1", generation: "g1", id: "lan-monitor", name: "LAN Monitor", enabled: true, bindings: [] },
         { edge: "e1", generation: "g1", id: "lan-enforce", name: "LAN Enforce", enabled: true, bindings: [] },
         { edge: "e1", generation: "g1", id: "lan-confirm", name: "LAN Confirm", enabled: true, bindings: [] },
+        { edge: "e1", generation: "g1", id: "lan-disabled-bound", name: "Disabled Bound", enabled: false, bindings: [] },
+        { edge: "e1", generation: "g1", id: "lan-disabled-empty", name: "Disabled Empty", enabled: false, bindings: [] },
+      ],
+      networkBindings: [
+        {
+          id: "b-dis",
+          edge: "e1",
+          object: "lan-disabled-bound",
+          profile: "p1",
+          additional: false,
+          name: "Disabled Bound",
+          name_at_bind: "Disabled Bound",
+          renamed: false,
+          state: "object_disabled",
+          created_at: "2026-12-19T00:00:00Z",
+          updated_at: "2026-12-19T00:00:00Z",
+        },
       ],
       networkPolicies: [
         {
@@ -977,6 +994,11 @@ describe("live setting navigation, focus, collapsed sections, drafts, deep links
       (h) => h.name === "When set is full",
     );
     expect(fullHit?.setting?.targets?.map((t) => t.name)).toEqual(["LAN Enforce"]);
+    const defaultProfileHit = buildFinderResults("Default profile", networkFixtures).find(
+      (h) => h.name === "Default profile" && h.page === "networks",
+    );
+    expect(defaultProfileHit?.setting?.targets?.map((t) => t.name)).toContain("Disabled Bound");
+    expect(defaultProfileHit?.setting?.targets?.map((t) => t.name)).not.toContain("Disabled Empty");
   });
 
   it("keeps every indexed live setting label aligned with its owning component source", () => {

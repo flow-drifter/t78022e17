@@ -66,9 +66,11 @@ import { relativeTime, timestamp } from "../../console/time";
 import { liveListCount, shouldSelectLiveRow } from "./helpers";
 import {
   additionalBindingsOf,
+  alertNetworkId,
   assignmentStatusBadge,
   bindingStateLabel,
   buildUnifiedNetworkRows,
+  cleanupOwnershipKind,
   compareUnifiedNetworkRows,
   decodeNetworkKey,
   destinationStateLabel,
@@ -78,7 +80,6 @@ import {
   formatFirewallSummary,
   formatIpv6Policy,
   isDefaultNetworkPolicy,
-  isManuallyDismissibleCleanup,
   isRoutedNetworkPurpose,
   natStateLabel,
   networkProtectionSummary,
@@ -161,13 +162,6 @@ function bindingChangesFingerprint(
   return JSON.stringify({ generation, saved, del, upsert });
 }
 
-function alertNetworkId(alert: Alert): string | null {
-  const details = alert.details;
-  if (!details || typeof details !== "object" || Array.isArray(details)) return null;
-  const network = (details as Record<string, unknown>).network;
-  return typeof network === "string" && network.length > 0 ? network : null;
-}
-
 function SortableHeader({
   column,
   label,
@@ -240,7 +234,7 @@ function NetworksTableRow({
                 <State tone="gray">Renamed</State>
               </>
             )}
-            {!row.network && (
+            {(row.gatewayRemoved || row.networkAbsent) && (
               <>
                 {" "}
                 <State tone="amber">{row.gatewayRemoved ? "Gateway removed" : "Not in inventory"}</State>
@@ -298,9 +292,9 @@ export function LiveNetworksPage({
   filters?: LiveFilters;
   onRouteChange?: (patch: { search?: string; filters?: LiveFilters }) => void;
 }>) {
-  const networksQuery = useUnifiNetworks();
-  const bindingsQuery = useUnifiBindings();
-  const policiesQuery = useUnifiNetworkPolicies();
+  const networksQuery = useUnifiNetworks(undefined, { refetchInterval: 30_000 });
+  const bindingsQuery = useUnifiBindings(undefined, { refetchInterval: 30_000 });
+  const policiesQuery = useUnifiNetworkPolicies(undefined, { refetchInterval: 30_000 });
   const statusQuery = useControllerStatus();
   const edgesQuery = useEdges();
   const profilesQuery = useEntities("profiles");
@@ -357,13 +351,14 @@ export function LiveNetworksPage({
     () =>
       buildUnifiedNetworkRows({
         networks,
+        networksLoaded: networksQuery.data !== undefined,
         bindings,
         policies,
         edgeNames,
         edgesLoaded: edgesQuery.data !== undefined,
         edgeStatusMap,
       }),
-    [networks, bindings, policies, edgeNames, edgesQuery.data, edgeStatusMap],
+    [networks, networksQuery.data, bindings, policies, edgeNames, edgesQuery.data, edgeStatusMap],
   );
 
   const protections = useMemo(() => {
@@ -599,8 +594,12 @@ function buildBindingChanges({
   const del: string[] = [];
 
   if (!draftPrimary) {
-    // Unmanaged: delete all additional bindings first, then the primary binding.
-    for (const b of existingAdditional) del.push(b.id);
+    // Delete only additional bindings the user explicitly cleared (e.g., switching to Unmanaged or unchecking
+    // orphaned additional profiles), plus the primary binding if one existed.
+    const desiredSet = new Set(draftAdditional);
+    for (const b of existingAdditional) {
+      if (!desiredSet.has(b.profile)) del.push(b.id);
+    }
     if (primary) del.push(primary.id);
     return { upsert, delete: del };
   }
@@ -648,11 +647,13 @@ function buildBindingChanges({
 
 function NetworkAssignmentImpactHelp({
   draftPrimary,
+  draftAdditional,
   primary,
   existingAdditional,
   profiles,
 }: Readonly<{
   draftPrimary: string;
+  draftAdditional: readonly string[];
   primary: BindingView | undefined;
   existingAdditional: readonly BindingView[];
   profiles: readonly ProfileDef[];
@@ -680,6 +681,19 @@ function NetworkAssignmentImpactHelp({
     );
   }
   if (!draftPrimary) {
+    const removedOrphans = existingAdditional
+      .filter((b) => !draftAdditional.includes(b.profile))
+      .map((b) => profileDisplayName(profiles, b.profile));
+    if (removedOrphans.length > 0) {
+      return (
+        <Note severity="warning" title="Removing additional profile assignments">
+          <p>
+            Removes {removedOrphans.length === 1 ? "additional profile" : "additional profiles"}{" "}
+            <strong>{removedOrphans.join(", ")}</strong> from this network.
+          </p>
+        </Note>
+      );
+    }
     return (
       <p>
         No network profile is assigned. Clients relying on this network may lose DNS resolution where gateway zone
@@ -1202,7 +1216,8 @@ function NetworkAssignmentEditor({
           .map((p) => ({ value: p.id as string, label: p.name || (p.id as string) })),
       ];
 
-  const canSelectUnmanagedToClear = upsertsBlocked && (Boolean(primary) || existingAdditional.length > 0);
+  const canSelectUnmanagedToClear = upsertsBlocked && Boolean(primary);
+  const canClearOrphanedAdditional = !draftPrimary && existingAdditional.length > 0;
   const choiceDisabled = upsertsBlocked && !canSelectUnmanagedToClear;
 
   const previewButtonLabel = isPreviewing
@@ -1311,10 +1326,45 @@ function NetworkAssignmentEditor({
 
         <NetworkAssignmentImpactHelp
           draftPrimary={draftPrimary}
+          draftAdditional={draftAdditional}
           primary={primary}
           existingAdditional={existingAdditional}
           profiles={profiles}
         />
+
+        {canClearOrphanedAdditional && (
+          <fieldset className="field">
+            <legend>Saved additional profiles (inactive without default profile)</legend>
+            <p>
+              These additional profiles are inactive until a default profile is assigned. Uncheck any profile to remove
+              it, or select a default profile above.
+            </p>
+            {existingAdditional.map((b) => {
+              const checked = draftAdditional.includes(b.profile);
+              return (
+                <label key={b.id} className="row">
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={(e) => {
+                      setDraft({
+                        primary: "",
+                        additional: e.target.checked
+                          ? [...draftAdditional, b.profile]
+                          : draftAdditional.filter((x) => x !== b.profile),
+                      });
+                      invalidatePreview();
+                    }}
+                  />
+                  <span>
+                    {profileDisplayName(profiles, b.profile)}{" "}
+                    <State tone="amber">{bindingStateLabel(b.state)}</State>
+                  </span>
+                </label>
+              );
+            })}
+          </fieldset>
+        )}
 
         {draftPrimary && !upsertsBlocked && (
           <fieldset className="field">
@@ -1883,8 +1933,10 @@ function NatRuleCard({
   dismissPending: boolean;
   onDismiss: (marker: string) => Promise<void>;
 }>) {
-  const manualDismiss = isManuallyDismissibleCleanup(rule);
-  const autoCleanup = rule.state === "cleanup_pending" && !manualDismiss;
+  const cleanupKind = cleanupOwnershipKind(rule);
+  const manualDismiss = cleanupKind === "manual_dismissible";
+  const manualUnmarked = cleanupKind === "manual_unmarked";
+  const autoCleanup = cleanupKind === "automatic";
   const rows: FactRow[] = [
     { label: "Family", value: (rule.family ?? "ipv4").toUpperCase() },
     { label: "Controller state", value: natStateLabel(rule.state) },
@@ -1925,6 +1977,13 @@ function NatRuleCard({
         <p>
           <State tone="amber">Removing automatically</State> Picket still owns this rule on the controller and will
           remove it automatically; manual dismissal is unavailable while owned.
+        </p>
+      )}
+      {manualUnmarked && (
+        <p>
+          <State tone="amber">Manual cleanup</State> Core cannot prove ownership of this rule on the current controller,
+          and no cleanup marker is recorded for manual dismissal here. Remove the rule directly in UniFi if it is still
+          present.
         </p>
       )}
       {manualDismiss && rule.marker && (
@@ -2088,9 +2147,9 @@ export function LiveNetworkInspector({
 }>) {
   const { notify } = useLiveSession();
   const parsed = decodeNetworkKey(networkKey);
-  const networksQuery = useUnifiNetworks();
-  const bindingsQuery = useUnifiBindings();
-  const policiesQuery = useUnifiNetworkPolicies();
+  const networksQuery = useUnifiNetworks(undefined, { refetchInterval: 30_000 });
+  const bindingsQuery = useUnifiBindings(undefined, { refetchInterval: 30_000 });
+  const policiesQuery = useUnifiNetworkPolicies(undefined, { refetchInterval: 30_000 });
   const statusQuery = useControllerStatus();
   const edgesQuery = useEdges();
   const profilesQuery = useEntities("profiles");
@@ -2123,7 +2182,7 @@ export function LiveNetworkInspector({
   const networkAlerts =
     parsedEdge && parsedNetworkId
       ? (openAlertsQuery.data ?? []).filter(
-          (a) => a.edge === parsedEdge && alertNetworkId(a) === parsedNetworkId,
+          (a) => a.edge === parsedEdge && alertNetworkId(a.details) === parsedNetworkId,
         )
       : [];
 
@@ -2366,19 +2425,30 @@ export function LiveNetworkInspector({
     { label: "DNS expiry grace (global)", value: graceFactValue },
   ];
 
+  const networksLoaded = networksQuery.data !== undefined;
+  const bindingsLoaded = bindingsQuery.data !== undefined;
+  const networkAbsent = networksLoaded && !network;
   const generationForCleanup = edgeUnifi?.controller.generation ?? policyRow?.generation ?? "";
+
+  const identityState: ReactNode = network ? (
+    <>
+      <State tone={network.enabled ? "green" : "gray"}>{network.enabled ? "Enabled" : "Disabled"}</State>
+      {network.vlan != null && <> · VLAN {network.vlan}</>}
+    </>
+  ) : gatewayRemoved ? (
+    <State tone="amber">Gateway removed</State>
+  ) : networkAbsent ? (
+    <State tone="amber">Not in current inventory</State>
+  ) : networksQuery.isPending ? (
+    <State tone="gray">Loading inventory…</State>
+  ) : (
+    <State tone="red">Inventory unavailable</State>
+  );
 
   const overview = (
     <>
       <Identity icon={<Network size={22} />} title={title}>
-        {network ? (
-          <>
-            <State tone={network.enabled ? "green" : "gray"}>{network.enabled ? "Enabled" : "Disabled"}</State>
-            {network.vlan != null && <> · VLAN {network.vlan}</>}
-          </>
-        ) : (
-          <State tone="amber">{gatewayRemoved ? "Gateway removed" : "Not in current inventory"}</State>
-        )}
+        {identityState}
       </Identity>
 
       {Boolean(networksQuery.error) && (
@@ -2409,7 +2479,7 @@ export function LiveNetworkInspector({
         />
       )}
 
-      {!network && (
+      {(gatewayRemoved || networkAbsent) && (
         <Note severity="warning" title={gatewayRemoved ? "Gateway removed" : "Not in current UniFi inventory"}>
           <p>
             {gatewayRemoved
@@ -2490,9 +2560,24 @@ export function LiveNetworkInspector({
         </Note>
       )}
 
+      {!waiting && edgeUnifi?.state === "expired" && hasActiveBindings && (
+        <Note severity="critical" title="Gateway assignment lease expired">
+          <p>
+            This gateway’s UniFi assignment lease has expired. Clients inheriting this network are refused DNS until a
+            fresh assignment is activated on the gateway.
+          </p>
+        </Note>
+      )}
+
       {!waiting && edgeUnifi?.state === "pending" && hasActiveBindings && (
         <Note title="Assignment awaiting gateway activation">
           <p>Saved assignments have been issued by Core and are not yet confirmed active on this gateway.</p>
+        </Note>
+      )}
+
+      {!waiting && edgeUnifi?.state === "missing" && hasActiveBindings && (
+        <Note severity="warning" title="Assignment not pushed to gateway">
+          <p>Core has saved assignments for this network, but no active assignment has been pushed to this gateway yet.</p>
         </Note>
       )}
 
@@ -2531,13 +2616,17 @@ export function LiveNetworkInspector({
 
   const settings = (
     <>
-      {bindingsQuery.error && !bindingsQuery.data ? (
+      {bindingsQuery.error && !bindingsLoaded ? (
         <ReadErrorNote
           title="Could not load network assignments"
           error={bindingsQuery.error}
           retrying={bindingsQuery.isFetching}
           onRetry={() => void bindingsQuery.refetch()}
         />
+      ) : !bindingsLoaded ? (
+        <Section title="Network profile assignment">
+          <p data-settings-loading="true">Loading network assignments…</p>
+        </Section>
       ) : network ? (
         <NetworkAssignmentEditor
           key={`assign:${network.edge}:${network.id ?? ""}:${network.generation}`}
@@ -2550,6 +2639,17 @@ export function LiveNetworkInspector({
           profilesFetching={profilesQuery.isFetching}
           onRetryProfiles={() => void profilesQuery.refetch()}
         />
+      ) : networksQuery.error && !networksLoaded ? (
+        <ReadErrorNote
+          title="Could not load network inventory"
+          error={networksQuery.error}
+          retrying={networksQuery.isFetching}
+          onRetry={() => void networksQuery.refetch()}
+        />
+      ) : !networksLoaded ? (
+        <Section title="Network profile assignment">
+          <p data-settings-loading="true">Loading network inventory…</p>
+        </Section>
       ) : (
         <InactiveBindingCleanupEditor
           key={`cleanup:${parsed.edge}:${parsed.networkId}:${generationForCleanup}`}
