@@ -119,6 +119,11 @@ describe("BrowserIntegration, Backup, LanCA, and SystemStatus components", () =>
       vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
 
       render(<Backup data={data} />);
+      expect(screen.getByText(/inert JSON summary sample only/i)).toBeInTheDocument();
+      expect(screen.getByText(/unencrypted and carries/i)).toBeInTheDocument();
+      expect(screen.getByText("secrets.key")).toBeInTheDocument();
+      expect(screen.getByText("age")).toBeInTheDocument();
+      expect(screen.getByText(/automatically rolls back to the previous instance/i)).toBeInTheDocument();
       const systemdCmd = document.querySelector("pre")?.textContent ?? "";
       expect(systemdCmd).toMatch(/sudo systemctl stop picket-core && \\/);
       expect(systemdCmd).toMatch(/picket-core recover .* && \\\nsudo systemctl start picket-core/);

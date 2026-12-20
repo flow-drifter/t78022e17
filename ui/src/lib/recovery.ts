@@ -1,8 +1,10 @@
 /**
- * Offline recovery commands for systemd and Docker installs.
- * Chains stop, recover, and start with `&&` so Core starts only when `recover` accepts the archive;
+ * Offline backup and recovery commands for systemd and Docker installs.
+ * Recovery chains stop, recover, and start with `&&` so Core starts only when `recover` accepts the archive;
  * a refused archive leaves Core stopped so the operator can inspect the error first.
  */
+export const OFFLINE_BACKUP_COMMAND = "picket-core backup --data-dir <data-dir> --output <file>";
+
 export function offlineRecoveryCommand(container: boolean): string {
   return container
     ? String.raw`docker stop picket-core && \

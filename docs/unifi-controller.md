@@ -305,6 +305,12 @@ image has no effect on policy. Browsers request images only from the
 authenticated Picket UI. The edge sends artwork hints with inventory and
 never fetches an image while processing a query.
 
+`DATA/unifi-icons` is separate from Core's instance backups and is excluded
+from backup archives. After restoring a backup onto a fresh host, repopulate
+it with `scripts/unifi-icons.py` (or restore your own copy of `unifi-icons/`
+if you need earlier cached artwork for historical alerts, owned by the
+`picket-core` service user or container UID/GID `7443:7443`).
+
 Run the optional importer as the Core service user with `uv` (using the
 locked `Pillow` dependency in `pyproject.toml` / `uv.lock`). Create Core's
 `unifi-icons` directory by running it once. Use Core's data directory in place

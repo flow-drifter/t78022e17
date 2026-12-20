@@ -55,6 +55,8 @@ import { revealSetting } from "../../console/setting-focus";
 import { ConsoleShell, overlayBlocksShortcut, SignedOutFrame } from "../../console/shell";
 import { LiveAdministration } from "./administration";
 import { LiveAlertInspector, LiveAlertsPage } from "./alerts";
+import { BackupTransferBanner, hasVisibleBackupBanner, useLiveBackupTransferLifecycle } from "./backup";
+import { useBackupTransfer } from "./backup-transfer";
 import { LiveBrowserPage } from "./browser";
 import { LiveBundleInspector, LiveBundlesPage } from "./bundles";
 import { LiveClientInspector, LiveClientsPage } from "./clients";
@@ -392,13 +394,16 @@ function LiveBanners({
   onDismissHttpWarning: () => void;
 }>) {
   const { account, accountQuery, identity, themeError, clearThemeError, coreUpdated } = useLiveSession();
+  const backupTransfer = useBackupTransfer();
 
   const plainHttp = !dismissedHttpWarning && Boolean(identity?.plain_http);
   const showInitialReminder = Boolean(account?.initial_password && skippedInitialPassword && page !== "admin");
+  const showBackupBanner = hasVisibleBackupBanner(page, backupTransfer);
   const hasBanners =
     plainHttp ||
     Boolean(coreUpdated) ||
     showInitialReminder ||
+    showBackupBanner ||
     Boolean(themeError) ||
     Boolean(accountQuery.error);
 
@@ -406,6 +411,7 @@ function LiveBanners({
 
   return (
     <div className="live-banners">
+      <BackupTransferBanner page={page} go={go} />
       {coreUpdated && (
         <div aria-live="polite">
           <Note title={`Picket Core updated to v${escapeControl(coreUpdated)}`}>
@@ -1540,6 +1546,7 @@ function LiveAuthenticatedShell({
 
   useLiveShortcuts(active, inspecting, () => setFinder(true), dismissInspector);
   useRevealLiveSetting(active, route, inspecting, revealSeq, panel, notify);
+  useLiveBackupTransferLifecycle(page);
 
   const userLabel = sessionView?.user
     ? sessionView.user.charAt(0).toUpperCase() + sessionView.user.slice(1)
