@@ -74,6 +74,7 @@ describe("live shell, connection state, title, open-alert count, and finder", ()
       {
         method: "GET",
         path: "/alerts",
+        pure: true,
         body: () => ({ items: openAlerts, next_cursor: null }),
       },
       {

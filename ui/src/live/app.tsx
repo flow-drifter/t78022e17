@@ -14,7 +14,7 @@ import { Dialog } from "@base-ui/react/dialog";
 import { ArrowLeft, Search, X } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
 import type { ConnectionState } from "@/api/events";
-import { useAllAlerts, useAttention, useOpenAlerts } from "@/api/queries/alerts";
+import { useAlertCounts, useAllAlerts, useAttention } from "@/api/queries/alerts";
 import { useSecrets, useSettings } from "@/api/queries/core";
 import { useEdges, usePendingEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
@@ -26,7 +26,6 @@ import {
   useUnifiNetworkPolicies,
   useUnifiNetworks,
 } from "@/api/queries/unifi";
-import type { Alert } from "@/api/types";
 import { escapeControl } from "@/lib/text";
 import { hasDraft, useDiscardPrompt } from "../../console/drafts";
 import { handleFinderInputKey } from "../../console/finder-input";
@@ -173,8 +172,7 @@ function LiveFinderRow({
 function LiveFinder({
   go,
   close,
-  openAlerts,
-}: Readonly<{ go: Go; close: () => void; openAlerts: Alert[] | undefined }>) {
+}: Readonly<{ go: Go; close: () => void }>) {
   const input = useRef<HTMLInputElement>(null);
   const navigating = useRef(false);
   const [term, setTerm] = useState("");
@@ -214,7 +212,7 @@ function LiveFinder({
   const secretsQuery = useSecrets();
   const storesQuery = useEntities("trust-stores");
   const queuesQuery = useEntities("sqs-queues");
-  const alerts = alertsQuery.data ?? openAlerts;
+  const alerts = alertsQuery.data;
   const results = useMemo(
     () =>
       chosen
@@ -1496,8 +1494,10 @@ function LiveAuthenticatedShell({
     },
   );
 
-  const openAlertsQuery = useOpenAlerts(undefined, signedIn);
-  const activeAlerts = openAlertsQuery.data?.length ?? 0;
+  const openCountsQuery = useAlertCounts("open", { enabled: signedIn });
+  let activeAlerts: number | null | undefined;
+  if (openCountsQuery.data) activeAlerts = openCountsQuery.data.total;
+  else if (openCountsQuery.isError) activeAlerts = null;
   const pendingEdgesQuery = usePendingEdges(30_000, signedIn);
   const pendingKeys = pendingEdgesQuery.data?.length ?? 0;
   const attentionQuery = useAttention({ enabled: signedIn, refetchInterval: 30_000 });
@@ -1640,7 +1640,7 @@ function LiveAuthenticatedShell({
               </Dialog.Popup>
             </Dialog.Portal>
           </Dialog.Root>
-          {finder && <LiveFinder go={go} close={closeFinder} openAlerts={openAlertsQuery.data} />}
+          {finder && <LiveFinder go={go} close={closeFinder} />}
         </>
       }
     >

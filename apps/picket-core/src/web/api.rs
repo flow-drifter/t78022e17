@@ -1682,14 +1682,7 @@ async fn list_alerts(
     let limit = page.limit()?;
     let after = match page.after()? {
         Some(c) => {
-            let (ls, id) = c
-                .rsplit_once('|')
-                .ok_or_else(|| ApiError::bad_request("bad cursor"))?;
-            Some((
-                ls.to_string(),
-                id.parse::<i64>()
-                    .map_err(|_| ApiError::bad_request("bad cursor"))?,
-            ))
+            Some(crate::alerts::AlertCursor::parse(&c).ok_or_else(|| ApiError::bad_request("bad cursor"))?)
         }
         None => None,
     };
@@ -1698,7 +1691,7 @@ async fn list_alerts(
         items.truncate(limit);
         items
             .last()
-            .map(|a| encode_cursor(&format!("{}|{}", a.last_seen, a.id)))
+            .map(|a| encode_cursor(&crate::alerts::AlertCursor::of(a).encode()))
     } else {
         None
     };
@@ -2299,7 +2292,12 @@ pub fn routes() -> Routes {
             metrics_chart,
         )
         .route(
-            Op::get("/alerts", "listAlerts", "Alerts, newest seen first; with from and to, those whose first_seen..last_seen overlaps the range", "alerts")
+            Op::get(
+                "/alerts",
+                "listAlerts",
+                "Alerts, open first then by severity (critical, warning, info) and newest seen; with from and to, those whose first_seen..last_seen overlaps the range",
+                "alerts",
+            )
                 .query::<AlertQuery>()
                 .ok::<RangedPage<Alert>>(),
             list_alerts,

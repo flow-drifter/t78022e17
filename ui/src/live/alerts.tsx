@@ -20,7 +20,14 @@ import {
 } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
 import { client, request, unwrap } from "@/api/http";
-import { useAlertKinds, useAlertMutation, useAlerts, useOpenAlerts, type AlertFilter } from "@/api/queries/alerts";
+import {
+  useAlertCounts,
+  useAlertKinds,
+  useAlertMutation,
+  useAlerts,
+  useOpenAlertsPreview,
+  type AlertFilter,
+} from "@/api/queries/alerts";
 import { useEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
@@ -2280,7 +2287,7 @@ export function LiveAlertInspector({
   const edgesQuery = useEdges();
   const knownDevicesQuery = useKnownDevices();
   const kindsQuery = useAlertKinds();
-  const openAlertsQuery = useOpenAlerts();
+  const openAlertsQuery = useOpenAlertsPreview(100);
   const coverageQuery = useQuery({
     queryKey: qk.coverage,
     queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/coverage", { signal })),
@@ -2312,10 +2319,10 @@ export function LiveAlertInspector({
   const detailAlert = detailQuery.data?.alert;
   const kindInfo = detailAlert ? kindsQuery.data?.find((k) => k.kind === detailAlert.kind) : undefined;
   const flagged = useMemo(() => {
-    const list: Alert[] = [...(openAlertsQuery.data ?? [])];
+    const list: Alert[] = [...(openAlertsQuery.data?.items ?? [])];
     if (detailAlert) list.push(detailAlert);
     return flaggedDomainsOf(list);
-  }, [openAlertsQuery.data, detailAlert]);
+  }, [openAlertsQuery.data?.items, detailAlert]);
 
   let coverageState: ReplayCoverageState;
   if (coverageQuery.data) {
@@ -2341,7 +2348,7 @@ export function LiveAlertInspector({
         notify("Alert reopened");
       } else {
         await deleteMutation.mutateAsync(id);
-        go("alerts");
+        dismiss();
         notify("Alert deleted");
       }
     } catch (e) {
@@ -2386,29 +2393,43 @@ export function LiveAlertInspector({
   );
 }
 
-function matchesAlertSearch(alert: Alert, needle: string): boolean {
+function matchesAlertSearch(
+  alert: Alert,
+  needle: string,
+  kindTitle: string | undefined,
+  gatewayName: string | undefined,
+): boolean {
   if (!needle) return true;
   const rawNeedle = unfangDomain(needle);
   return [
     String(alert.id),
     alert.title,
     alert.kind,
+    kindTitle,
     alert.edge,
+    gatewayName,
     alert.bundle,
     alert.feed,
     alert.feed_provider,
     alert.area,
     alert.severity,
+    alert.type,
   ]
     .filter((v): v is string => typeof v === "string")
     .some((v) => v.toLowerCase().includes(rawNeedle));
 }
 
 type AlertStateFilter = "all" | "open" | "resolved";
+type AlertTypeFilter = "all" | "security" | "operational";
 type AlertAreaFilter = "all" | "health" | "lists" | "traffic";
 
 function asAlertState(value: string | undefined): AlertStateFilter {
   if (value === "open" || value === "resolved") return value;
+  return "all";
+}
+
+function asAlertTypeFilter(value: string | undefined): AlertTypeFilter {
+  if (value === "security" || value === "operational") return value;
   return "all";
 }
 
@@ -2424,19 +2445,23 @@ function asAlertAreaFilter(value: string | undefined): AlertAreaFilter {
 
 function AlertsFilterBar({
   stateFilter,
+  typeFilter,
   severityFilter,
   areaFilter,
   search,
   onStateChange,
+  onTypeChange,
   onSeverityChange,
   onAreaChange,
   onSearchChange,
 }: Readonly<{
   stateFilter: AlertStateFilter;
+  typeFilter: AlertTypeFilter;
   severityFilter: "all" | AlertSeverity;
   areaFilter: AlertAreaFilter;
   search: string;
   onStateChange: (v: AlertStateFilter) => void;
+  onTypeChange: (v: AlertTypeFilter) => void;
   onSeverityChange: (v: "all" | AlertSeverity) => void;
   onAreaChange: (v: AlertAreaFilter) => void;
   onSearchChange: (v: string) => void;
@@ -2452,6 +2477,16 @@ function AlertsFilterBar({
           { value: "resolved", label: "Resolved" },
         ]}
         onChange={(v) => onStateChange(v as AlertStateFilter)}
+      />
+      <Choice
+        label="Alert type"
+        value={typeFilter}
+        options={[
+          { value: "all", label: "All types" },
+          { value: "security", label: "Security" },
+          { value: "operational", label: "Operational" },
+        ]}
+        onChange={(v) => onTypeChange(v as AlertTypeFilter)}
       />
       <Choice
         label="Alert severity"
@@ -2482,12 +2517,35 @@ function AlertsFilterBar({
 
 function AlertCountsBar({
   counts,
+  isError,
+  error,
+  onRetry,
   stateFilter,
 }: Readonly<{
   counts: AlertCounts | undefined;
+  isError: boolean;
+  error: unknown;
+  onRetry: () => void;
   stateFilter: AlertStateFilter;
 }>) {
-  if (!counts) return null;
+  if (!counts) {
+    if (!isError) return null;
+    return (
+      <div className="log-gap">
+        <Note
+          severity="warning"
+          title="Exact alert counts unavailable"
+          action={
+            <button type="button" className="text-link" onClick={onRetry}>
+              Retry
+            </button>
+          }
+        >
+          <p>{errorMessage(error)}</p>
+        </Note>
+      </div>
+    );
+  }
   const crit = counts.by_severity.critical ?? 0;
   const warn = counts.by_severity.warning ?? 0;
   const info = counts.by_severity.info ?? 0;
@@ -2501,6 +2559,110 @@ function AlertCountsBar({
         {fmt(info)} info)
       </output>
     </div>
+  );
+}
+
+function alertListEmptyMessage(loadedCount: number, hasSearch: boolean, hasNextPage: boolean): string {
+  if (loadedCount === 0) return "No alerts.";
+  if (!hasSearch) return "No alerts.";
+  if (hasNextPage) {
+    return `No matching alerts in the ${fmt(loadedCount)} loaded alerts — load more to search older alerts.`;
+  }
+  return `No matching alerts in the ${fmt(loadedCount)} loaded alerts.`;
+}
+
+function alertListPagerSummary(
+  visibleCount: number,
+  loadedCount: number,
+  hasSearch: boolean,
+  hasNextPage: boolean,
+): string {
+  if (hasSearch) {
+    const suffix = hasNextPage ? " (load more to search further alerts)" : "";
+    return `Showing ${fmt(visibleCount)} of ${fmt(loadedCount)} loaded alerts${suffix}`;
+  }
+  const noun = visibleCount === 1 ? "alert" : "alerts";
+  const suffix = hasNextPage ? " (more available)" : "";
+  return `Showing ${fmt(visibleCount)} ${noun}${suffix}`;
+}
+
+function buildAlertFilter(
+  stateFilter: AlertStateFilter,
+  typeFilter: AlertTypeFilter,
+  severityFilter: "all" | AlertSeverity,
+  areaFilter: AlertAreaFilter,
+): AlertFilter {
+  const out: AlertFilter = {};
+  if (stateFilter !== "all") out.state = stateFilter;
+  if (typeFilter !== "all") out.type = typeFilter;
+  if (severityFilter !== "all") out.severity = severityFilter;
+  if (areaFilter !== "all") out.area = areaFilter;
+  return out;
+}
+
+function nextAlertFilters(
+  filters: LiveFilters | undefined,
+  key: "state" | "type" | "severity" | "area",
+  value: string,
+): LiveFilters | undefined {
+  const next: LiveFilters = { ...filters };
+  if (value === "all") Reflect.deleteProperty(next, key);
+  else next[key] = value;
+  return Object.keys(next).length > 0 ? next : undefined;
+}
+
+function indexKindTitles(kinds: readonly AlertKindView[] | undefined): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const k of kinds ?? []) map.set(k.kind, k.title);
+  return map;
+}
+
+function indexEdgeNames(edges: readonly EdgeView[] | undefined): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const e of edges ?? []) {
+    if (e.id && e.name) map.set(e.id, e.name);
+  }
+  return map;
+}
+
+function AlertListRow({
+  alert,
+  selected,
+  flagged,
+  edges,
+  rowLink,
+  selectRow,
+}: Readonly<{
+  alert: Alert;
+  selected: boolean;
+  flagged: ReadonlySet<string>;
+  edges: readonly EdgeView[] | undefined;
+  rowLink: (id: string) => LinkProps;
+  selectRow: (id: string) => void;
+}>) {
+  const sev = asSeverity(alert.severity);
+  const id = String(alert.id);
+  const open = alert.state === "open";
+  return (
+    <tr
+      aria-selected={selected || undefined}
+      onClick={(event) => {
+        if (shouldSelectLiveRow(event)) selectRow(id);
+      }}
+    >
+      <td>
+        <a className="row-link" {...rowLink(id)}>
+          <AlertIcon severity={sev} state={alert.state} size={16} />
+          <span>{displayText(alert.title, flagged)}</span>
+        </a>
+      </td>
+      <td>
+        <State tone={open ? "amber" : "green"}>{alertStateLabel(open, alert.resolved_by_hand, true)}</State>
+      </td>
+      <td className="col-secondary">{fmt(alert.count)}</td>
+      <td className="col-secondary">{edgeName(edges, alert.edge)}</td>
+      <td>{relativeTime(alert.last_seen, undefined, { inline: true })}</td>
+    </tr>
   );
 }
 
@@ -2520,68 +2682,70 @@ export function LiveAlertsPage({
   onRouteChange: (patch: { search?: string; filters?: LiveFilters }) => void;
 }>) {
   const stateFilter = asAlertState(filters?.state);
+  const typeFilter = asAlertTypeFilter(filters?.type);
   const severityFilter = asAlertSeverityFilter(filters?.severity);
   const areaFilter = asAlertAreaFilter(filters?.area);
 
-  function setFilterKey(key: "state" | "severity" | "area", value: string) {
-    const next: LiveFilters = { ...filters };
-    if (value === "all") Reflect.deleteProperty(next, key);
-    else next[key] = value;
-    onRouteChange({ filters: Object.keys(next).length > 0 ? next : undefined });
+  function setFilterKey(key: "state" | "type" | "severity" | "area", value: string) {
+    onRouteChange({ filters: nextAlertFilters(filters, key, value) });
   }
 
   const filter = useMemo<AlertFilter>(
-    () => ({
-      ...(stateFilter !== "all" ? { state: stateFilter } : {}),
-      ...(severityFilter !== "all" ? { severity: severityFilter } : {}),
-      ...(areaFilter !== "all" ? { area: areaFilter } : {}),
-    }),
-    [stateFilter, severityFilter, areaFilter],
+    () => buildAlertFilter(stateFilter, typeFilter, severityFilter, areaFilter),
+    [stateFilter, typeFilter, severityFilter, areaFilter],
   );
 
   const alertsQuery = useAlerts(filter);
-  const openAlertsQuery = useOpenAlerts();
+  const openAlertsQuery = useOpenAlertsPreview(100);
   const edgesQuery = useEdges();
+  const kindsQuery = useAlertKinds();
   const countsState = stateFilter === "all" ? undefined : stateFilter;
-  const countsQuery = useQuery({
-    queryKey: [...qk.alertCounts, countsState ?? "all"],
-    queryFn: ({ signal }) =>
-      unwrap(
-        client.GET("/api/ui/v1/alerts/counts", {
-          params: { query: countsState ? { state: countsState } : {} },
-          signal,
-        }),
-      ),
-    retry: false,
-  });
+  const countsQuery = useAlertCounts(countsState);
 
   const allItems = useMemo(() => alertsQuery.data?.pages.flatMap((p) => p.items) ?? [], [alertsQuery.data]);
+  const kindTitleByKind = useMemo(() => indexKindTitles(kindsQuery.data), [kindsQuery.data]);
+  const edgeNameById = useMemo(() => indexEdgeNames(edgesQuery.data), [edgesQuery.data]);
   // Keep flagged domains from open alerts even when the list is filtered to another area/state.
   const flagged = useMemo(
-    () => flaggedDomainsOf([...(openAlertsQuery.data ?? []), ...allItems]),
-    [openAlertsQuery.data, allItems],
+    () => flaggedDomainsOf([...(openAlertsQuery.data?.items ?? []), ...allItems]),
+    [openAlertsQuery.data?.items, allItems],
   );
   const needle = search.trim().toLowerCase();
-  const visible = useMemo(() => allItems.filter((a) => matchesAlertSearch(a, needle)), [allItems, needle]);
+  const visible = useMemo(
+    () =>
+      allItems.filter((a) =>
+        matchesAlertSearch(a, needle, kindTitleByKind.get(a.kind), a.edge ? edgeNameById.get(a.edge) : undefined),
+      ),
+    [allItems, needle, kindTitleByKind, edgeNameById],
+  );
 
-  const emptyMessage = allItems.length > 0 ? "No matching alerts in loaded pages." : "No alerts.";
-  const pagerSuffix = alertsQuery.hasNextPage ? " (more available)" : "";
-  const alertNoun = visible.length === 1 ? "alert" : "alerts";
+  const hasSearch = needle.length > 0;
+  const emptyMessage = alertListEmptyMessage(allItems.length, hasSearch, alertsQuery.hasNextPage);
+  const pagerSummary = alertListPagerSummary(visible.length, allItems.length, hasSearch, alertsQuery.hasNextPage);
+  const showEmpty = !alertsQuery.isPending && !alertsQuery.error && visible.length === 0;
 
   return (
     <>
       <AlertsFilterBar
         stateFilter={stateFilter}
+        typeFilter={typeFilter}
         severityFilter={severityFilter}
         areaFilter={areaFilter}
         search={search}
         onStateChange={(v) => setFilterKey("state", v)}
+        onTypeChange={(v) => setFilterKey("type", v)}
         onSeverityChange={(v) => setFilterKey("severity", v)}
         onAreaChange={(v) => setFilterKey("area", v)}
         onSearchChange={(next) => onRouteChange({ search: next })}
       />
 
-      <AlertCountsBar counts={countsQuery.data} stateFilter={stateFilter} />
+      <AlertCountsBar
+        counts={countsQuery.data}
+        isError={countsQuery.isError}
+        error={countsQuery.error}
+        onRetry={() => void countsQuery.refetch()}
+        stateFilter={stateFilter}
+      />
 
       {alertsQuery.error && (
         <div className="log-gap" role="alert">
@@ -2608,47 +2772,25 @@ export function LiveAlertsPage({
             </tr>
           </thead>
           <tbody>
-            {visible.map((a) => {
-              const sev = asSeverity(a.severity);
-              const id = String(a.id);
-              return (
-                <tr
-                  key={a.id}
-                  aria-selected={selectedId === id || undefined}
-                  onClick={(event) => {
-                    if (shouldSelectLiveRow(event)) selectRow(id);
-                  }}
-                >
-                  <td>
-                    <a className="row-link" {...rowLink(id)}>
-                      <AlertIcon severity={sev} state={a.state} size={16} />
-                      <span>{displayText(a.title, flagged)}</span>
-                    </a>
-                  </td>
-                  <td>
-                    <State tone={a.state === "open" ? "amber" : "green"}>
-                      {alertStateLabel(a.state === "open", a.resolved_by_hand, true)}
-                    </State>
-                  </td>
-                  <td className="col-secondary">{fmt(a.count)}</td>
-                  <td className="col-secondary">{edgeName(edgesQuery.data, a.edge)}</td>
-                  <td>{relativeTime(a.last_seen, undefined, { inline: true })}</td>
-                </tr>
-              );
-            })}
+            {visible.map((a) => (
+              <AlertListRow
+                key={a.id}
+                alert={a}
+                selected={selectedId === String(a.id)}
+                flagged={flagged}
+                edges={edgesQuery.data}
+                rowLink={rowLink}
+                selectRow={selectRow}
+              />
+            ))}
           </tbody>
         </table>
-        {!alertsQuery.isPending && !alertsQuery.error && visible.length === 0 && (
-          <p className="log-empty">{emptyMessage}</p>
-        )}
+        {showEmpty && <p className="log-empty">{emptyMessage}</p>}
         {alertsQuery.isPending && <p className="log-empty">Loading alerts…</p>}
       </div>
 
       <footer className="live-pager">
-        <output>
-          Showing {fmt(visible.length)} {alertNoun}
-          {pagerSuffix}
-        </output>
+        <output>{pagerSummary}</output>
         <div className="live-banner-actions">
           {alertsQuery.hasNextPage && (
             <button
