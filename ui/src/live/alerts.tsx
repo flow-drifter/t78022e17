@@ -83,6 +83,8 @@ import {
   formatZoneDisplay,
   SafetyCheckIncompleteSection,
   SafetyFindingSection,
+  TrafficAlertPolicyActions,
+  TrafficAlertRelatedPolicyLinks,
   TransitionFindingSection,
   UiAuthFailuresSection,
   UpstreamInvalidSpikeSection,
@@ -1509,6 +1511,40 @@ function normalizeDomainOrRoot(raw: string | undefined): string | undefined {
   return stripTrailingDots(raw);
 }
 
+function SecurityEvidenceRetentionNotes({
+  alertKind,
+  evidenceRetained,
+  unrecordedAnswers,
+  keepsEvidence,
+}: Readonly<{
+  alertKind: string;
+  evidenceRetained: boolean | undefined;
+  unrecordedAnswers: number | undefined;
+  keepsEvidence: boolean;
+}>) {
+  return (
+    <>
+      {alertKind === "category_answered" && evidenceRetained === false && (
+        <Note title="Query logging did not retain evidence">
+          <p>
+            Core reported that no query evidence is retained for this alert because the alerting profile's Query log
+            setting does not record real answers (separate from query log expiration).
+            {keepsEvidence ? " Any copies already preserved for this alert remain accessible in Recorded evidence." : ""}
+          </p>
+        </Note>
+      )}
+      {unrecordedAnswers != null && unrecordedAnswers > 0 && (
+        <Note title="Answers without retained query records">
+          <p>
+            {fmt(unrecordedAnswers)} matching {unrecordedAnswers === 1 ? "answer had" : "answers had"} no retained
+            query record at match time, so no specific client query record is linked for those occurrences.
+          </p>
+        </Note>
+      )}
+    </>
+  );
+}
+
 function SecurityAlertSection({
   detail,
   edges,
@@ -1544,6 +1580,7 @@ function SecurityAlertSection({
   const deviceId = detail.device_id ?? undefined;
   const deviceLabel = escapeControl(detail.device_context?.name || deviceMac || deviceId || "");
   const unrecordedAnswers = numField(d, "unrecorded_answers");
+  const evidenceRetained = typeof d.evidence_retained === "boolean" ? d.evidence_retained : undefined;
   const verifiedDevice = resolveVerifiedDeviceTarget({
     edgeId,
     deviceId,
@@ -1578,16 +1615,21 @@ function SecurityAlertSection({
         }
       >
         <FactList rows={rows} />
-        {unrecordedAnswers != null && unrecordedAnswers > 0 && (
-          <Note title="Answers without retained query records">
-            <p>
-              {fmt(unrecordedAnswers)} matching {unrecordedAnswers === 1 ? "answer had" : "answers had"} no retained
-              query record at match time, so no specific client query record is linked for those occurrences.
-            </p>
-          </Note>
-        )}
+        <SecurityEvidenceRetentionNotes
+          alertKind={alert.kind}
+          evidenceRetained={evidenceRetained}
+          unrecordedAnswers={unrecordedAnswers}
+          keepsEvidence={keepsEvidence}
+        />
         <ResolutionNote kindInfo={kindInfo} />
       </Section>
+
+      <TrafficAlertPolicyActions
+        alert={alert}
+        exactName={rawQueryName}
+        groupedDomain={rawDomain}
+        flagged={flagged}
+      />
 
       {alert.kind === "dnssec_bogus" && <DnssecBogusDetailsBlock alert={alert} flagged={flagged} go={go} />}
       {alert.kind === "upstream_disagrees" && <UpstreamDisagreesDetailsBlock alert={alert} flagged={flagged} go={go} />}
@@ -1673,6 +1715,7 @@ function SecurityAlertSection({
           />
         )}
         {edgeId && <GatewayRelatedRow edgeId={edgeId} edges={edges} showOnline go={go} />}
+        <TrafficAlertRelatedPolicyLinks alert={alert} go={go} />
         {alert.bundle && (
           <LinkRow
             go={go}

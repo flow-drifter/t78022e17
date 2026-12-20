@@ -13,7 +13,8 @@ import { ApiError, errorMessage } from "@/api/errors";
 import type { EntityKind } from "@/api/entities";
 import { useEntities } from "@/api/queries/entities";
 import { useFeedStatus } from "@/api/queries/lists";
-import type { Alert, AlertKindView, EdgeView, FeedStatus } from "@/api/types";
+import type { Alert, AlertKindView, BundleDef, EdgeView, FeedDef, FeedStatus, ProfileDef } from "@/api/types";
+import { ruleFor, ruleReach, type RuleReach } from "@/features/bundles/rule";
 import { displayText } from "@/lib/defang";
 import { UPDATE_GATE } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
@@ -22,6 +23,13 @@ import { fmt, type Go, type Page } from "../../console/routes";
 import { timestamp } from "../../console/time";
 import { CrossFeedCancellations } from "./alert-cancellations";
 import { FeedPendingReviewActions, FeedPendingUpdateBanner, TypeChangeSummaryList } from "./feed-history";
+import {
+  bundleTakesFeedRuleType,
+  LivePermanentRule,
+  ruleTypeForTarget,
+  type PermanentRuleLogContext,
+  type PermanentRuleTargetChoice,
+} from "./permanent-rule";
 
 type PendingUpdate = NonNullable<FeedStatus["pending_update"]>;
 
@@ -1293,6 +1301,192 @@ export function BundleGuardrailSection({
           )}
         </Section>
       )}
+    </>
+  );
+}
+
+function buildTrafficTargetChoices(
+  action: "block" | "allow",
+  exactName: string | undefined,
+  groupedDomain: string | undefined,
+  suggestedLine: string | undefined,
+  flagged: ReadonlySet<string>,
+): PermanentRuleTargetChoice[] | undefined {
+  if (!exactName || !groupedDomain || exactName.toLowerCase() === groupedDomain.toLowerCase()) return undefined;
+  const domainMatchesSuggested =
+    Boolean(suggestedLine) && suggestedLine?.trim().toLowerCase() === ruleFor(action, groupedDomain).toLowerCase();
+  const exactChoice: PermanentRuleTargetChoice = {
+    name: exactName,
+    label: `Exact name · ${displayText(exactName, flagged)}`,
+  };
+  const domainChoice: PermanentRuleTargetChoice = {
+    name: groupedDomain,
+    label: `Domain · ${displayText(groupedDomain, flagged)}`,
+    ...(domainMatchesSuggested ? { literalRule: suggestedLine } : {}),
+  };
+  if (action === "block" && domainMatchesSuggested) return [domainChoice, exactChoice];
+  return [exactChoice, domainChoice];
+}
+
+function combinedBlockingReach(
+  feedIds: readonly string[],
+  feeds: readonly FeedDef[],
+  bundles: readonly BundleDef[],
+  profiles: readonly ProfileDef[],
+  target: string,
+): RuleReach | undefined {
+  if (feedIds.length === 0) return undefined;
+  const rt = ruleTypeForTarget(target);
+  const bundleMap = new Map<string, BundleDef>();
+  const profileMap = new Map<string, RuleReach["profiles"][number]>();
+  for (const feedId of feedIds) {
+    const feed = feeds.find((f) => f.id === feedId);
+    const effective = bundles.filter(
+      (b) => ((b.purpose ?? "block") === "block" || b.purpose === "allow") && bundleTakesFeedRuleType(b, feed, feedId, rt),
+    );
+    const reach = ruleReach("block", feedId, effective, [...profiles]);
+    for (const b of reach.bundles) {
+      if (b.id) bundleMap.set(b.id, b);
+    }
+    for (const entry of reach.profiles) {
+      if (entry.profile.id) profileMap.set(entry.profile.id, entry);
+    }
+  }
+  if (bundleMap.size === 0 && profileMap.size === 0) return undefined;
+  return { bundles: [...bundleMap.values()], profiles: [...profileMap.values()], elsewhere: [] };
+}
+
+function resolveSuggestedLiteral(
+  isAnswered: boolean,
+  suggestedLine: string | undefined,
+  targetChoices: readonly PermanentRuleTargetChoice[] | undefined,
+  defaultName: string,
+): string | undefined {
+  if (targetChoices?.[0]?.literalRule) return targetChoices[0].literalRule;
+  if (!isAnswered || !suggestedLine) return undefined;
+  return suggestedLine.trim().toLowerCase() === ruleFor("block", defaultName).toLowerCase() ? suggestedLine : undefined;
+}
+
+function buildTrafficLogContext(
+  alert: Alert,
+  d: Record<string, unknown>,
+  isBlocked: boolean,
+): PermanentRuleLogContext | undefined {
+  const profileId = strVal(d, "profile");
+  if (!profileId) return undefined;
+  const qtype = strVal(d, "qtype");
+  const sourceAddr = strVal(d, "source_addr");
+  const deviceMac = strVal(d, "device");
+  return {
+    profile: profileId,
+    decision: isBlocked ? "block" : (strVal(d, "decision") ?? "allow"),
+    ...(isBlocked && alert.bundle ? { reason: { bundle: alert.bundle } } : {}),
+    ...(qtype ? { qtype } : {}),
+    ...(sourceAddr ? { source_addr: sourceAddr } : {}),
+    ...(deviceMac ? { device: deviceMac } : {}),
+  };
+}
+
+export function TrafficAlertPolicyActions({
+  alert,
+  exactName,
+  groupedDomain,
+  flagged,
+}: Readonly<{
+  alert: Alert;
+  exactName: string | undefined;
+  groupedDomain: string | undefined;
+  flagged: ReadonlySet<string>;
+}>) {
+  const isAnswered = alert.kind === "category_answered";
+  const isBlocked = alert.kind === "category_blocked";
+  const feedsQuery = useEntities("feeds", { enabled: isBlocked });
+  const bundlesQuery = useEntities("bundles", { enabled: isBlocked });
+  const profilesQuery = useEntities("profiles", { enabled: isBlocked });
+
+  if (!isAnswered && !isBlocked) return null;
+
+  const d = asRecord(alert.details);
+  const addBlock = asRecord(d.add_to_manual_block);
+  const suggestedFeed = isAnswered ? strVal(addBlock, "feed") : undefined;
+  const suggestedLine = isAnswered ? strVal(addBlock, "line") : undefined;
+  const action: "block" | "allow" = isAnswered ? "block" : "allow";
+  const targetChoices = buildTrafficTargetChoices(action, exactName, groupedDomain, suggestedLine, flagged);
+  const defaultName = targetChoices?.[0]?.name ?? exactName ?? groupedDomain;
+  if (!defaultName || defaultName === ".") return null;
+
+  const defaultLiteral = resolveSuggestedLiteral(isAnswered, suggestedLine, targetChoices, defaultName);
+  const log = buildTrafficLogContext(alert, d, isBlocked);
+  const blockingFeedIds = isBlocked
+    ? [...new Set([alert.feed, ...strArray(d, "feeds")].filter((id): id is string => Boolean(id)))]
+    : [];
+  const blockingReach =
+    isBlocked && !log
+      ? combinedBlockingReach(
+          blockingFeedIds,
+          feedsQuery.data ?? [],
+          bundlesQuery.data ?? [],
+          profilesQuery.data ?? [],
+          defaultName,
+        )
+      : undefined;
+  const contextNote = log
+    ? undefined
+    : "No specific profile was recorded on this alert. Review the affected bundles and profiles below before saving.";
+
+  return (
+    <QuickActions>
+      <LivePermanentRule
+        action={action}
+        name={defaultName}
+        literalRule={defaultLiteral}
+        targetChoices={targetChoices}
+        suggestedFeed={suggestedFeed}
+        showUnavailable
+        buttonLabel={isAnswered ? "Block domain" : "Allow permanently"}
+        contextNote={contextNote}
+        log={log}
+        blockingReach={blockingReach}
+      />
+    </QuickActions>
+  );
+}
+
+export function TrafficAlertRelatedPolicyLinks({
+  alert,
+  go,
+}: Readonly<{
+  alert: Alert;
+  go: Go;
+}>) {
+  const d = asRecord(alert.details);
+  const profileId = strVal(d, "profile");
+  const feedIds = [...new Set([alert.feed, ...strArray(d, "feeds")].filter((id): id is string => Boolean(id)))];
+
+  if (!profileId && feedIds.length === 0) return null;
+  return (
+    <>
+      {profileId && (
+        <VerifiedEntityRow
+          kind="profiles"
+          id={profileId}
+          page="profiles"
+          meta="Profile"
+          icon={<Layers size={16} />}
+          go={go}
+        />
+      )}
+      {feedIds.map((feedId) => (
+        <VerifiedEntityRow
+          key={feedId}
+          kind="feeds"
+          id={feedId}
+          page="feeds"
+          meta="Feed"
+          icon={<List size={16} />}
+          go={go}
+        />
+      ))}
     </>
   );
 }

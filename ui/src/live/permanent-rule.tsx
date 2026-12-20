@@ -6,7 +6,7 @@ import { ApiError, errorMessage } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
 import { useEntities } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
-import { useAppendFeedLines } from "@/api/queries/lists";
+import { useAppendFeedLines, useFeedFile } from "@/api/queries/lists";
 import type { BundleDef, BundleFeed, Explanation, FeedDef, LogRecord, ProfileDef } from "@/api/types";
 import { ruleFor, ruleReach, ruleSafe, type Action, type RuleReach } from "@/features/bundles/rule";
 import { outcomeName } from "@/features/check/preview";
@@ -82,7 +82,14 @@ export function bundleTakesFeedRuleType(
   return effectiveMemberRuleTypes(feed, member).includes(ruleType);
 }
 
-function preferredFeedRank(feedId: string, action: Action): number {
+export interface PermanentRuleTargetChoice {
+  name: string;
+  label: string;
+  literalRule?: string;
+}
+
+function preferredFeedRank(feedId: string, action: Action, suggestedFeed?: string): number {
+  if (suggestedFeed && feedId === suggestedFeed) return -1;
   if (feedId === `manual-${action}`) return 0;
   if (feedId === "manual-block") return 1;
   return 2;
@@ -155,7 +162,11 @@ function destinationMatchesContext(
     );
     return { matches: true, uncovered };
   }
-  return { matches: true, uncovered: [] };
+  const hasEffectiveReach =
+    reach.profiles.length > 0 ||
+    (action === "allow" &&
+      reach.elsewhere.some(({ bundle, profiles: bp }) => (bundle.purpose ?? "block") === "block" && bp.length > 0));
+  return { matches: hasEffectiveReach, uncovered: [] };
 }
 
 function hostMappingRewrites(
@@ -247,6 +258,7 @@ export function eligibleLiveManualFeeds(
   log?: PermanentRuleLogContext,
   blockingReach?: RuleReach,
   ruleType: PermanentRuleType = "dns",
+  suggestedFeed?: string,
 ): ManualRuleDestination[] {
   const policyBundles = bundles.filter((b) => (b.purpose ?? "block") === "block" || b.purpose === "allow");
   const out: ManualRuleDestination[] = [];
@@ -266,7 +278,7 @@ export function eligibleLiveManualFeeds(
       feed: feed as FeedDef & { id: string },
       reach,
       uncovered: check.uncovered,
-      preferred: preferredFeedRank(feedId, action),
+      preferred: preferredFeedRank(feedId, action, suggestedFeed),
       effectiveBundles: ids.bundleIds,
       effectiveProfiles: ids.profileIds,
     });
@@ -288,6 +300,7 @@ export function resolveLivePermanentRuleDestinations(opts: {
   blockingReach?: RuleReach;
   ruleType?: PermanentRuleType;
   explanations?: Readonly<Record<string, Explanation | undefined>>;
+  suggestedFeed?: string;
 }): LivePermanentRuleResolution {
   const ruleType = opts.ruleType ?? "dns";
   const all = eligibleLiveManualFeeds(
@@ -298,6 +311,7 @@ export function resolveLivePermanentRuleDestinations(opts: {
     opts.log,
     opts.blockingReach,
     ruleType,
+    opts.suggestedFeed,
   );
   if (opts.action !== "block" || ruleType !== "dns" || !opts.log?.profile || !opts.explanations) {
     return { choices: all, overridden: [], rewrite: null };
@@ -549,8 +563,9 @@ function isIsoExpiredNow(iso: string | null | undefined): boolean {
   return isIsoExpired(iso, Date.now());
 }
 
-function permanentRuleLabel(block: boolean, hasLog: boolean): string {
-  if (!hasLog) return "Allow permanently…";
+function permanentRuleLabel(block: boolean, hasLog: boolean, buttonLabel?: string): string {
+  if (buttonLabel) return buttonLabel;
+  if (!hasLog) return block ? "Block…" : "Allow permanently…";
   return block ? "Block" : "Allow permanently";
 }
 
@@ -560,6 +575,8 @@ function unavailableRuleReason(opts: {
   checkingRewrite: boolean;
   explainError: string | null;
   block: boolean;
+  hasLog: boolean;
+  suggestedFeed?: string;
   rewrite: ActiveLiveRewrite | null;
   overriddenCount: number;
 }): string {
@@ -568,7 +585,91 @@ function unavailableRuleReason(opts: {
   if (opts.checkingRewrite) return "Checking active rewrite rules…";
   if (opts.explainError) return opts.explainError;
   if (opts.block && opts.rewrite && opts.overriddenCount > 0) return rewriteBlockedReason(opts.rewrite);
+  if (!opts.hasLog) {
+    return opts.suggestedFeed
+      ? `No compatible enabled manual Adblock feed (including ${escapeControl(opts.suggestedFeed)}) is attached to an active profile.`
+      : "No compatible enabled manual Adblock feed is attached to an active profile.";
+  }
   return "No compatible enabled manual Adblock feed covers this profile.";
+}
+
+function feedFileContainsRule(content: string | undefined, line: string): boolean {
+  if (!content) return false;
+  const needle = line.trim().toLowerCase();
+  if (!needle) return false;
+  return content.split(/\r?\n/).some((row) => row.trim().toLowerCase() === needle);
+}
+
+function ExistingRuleNotice({
+  activeChoice,
+  line,
+  checking,
+  exists,
+  error,
+  onRetry,
+}: Readonly<{
+  activeChoice: ManualRuleDestination | undefined;
+  line: string;
+  checking: boolean;
+  exists: boolean;
+  error: unknown;
+  onRetry: () => void;
+}>) {
+  if (!activeChoice) return null;
+  if (checking) {
+    return (
+      <p role="status" aria-live="polite">
+        Checking existing rules in {escapeControl(activeChoice.feed.name || activeChoice.feed.id)}…
+      </p>
+    );
+  }
+  if (error) {
+    return (
+      <Note
+        severity="warning"
+        title="Could not check existing feed rules"
+        action={
+          <button type="button" className="text-link" onClick={onRetry}>
+            Retry
+          </button>
+        }
+      >
+        <p>{errorMessage(error)}</p>
+      </Note>
+    );
+  }
+  if (!exists) return null;
+  return (
+    <Note title="Rule already in this feed">
+      <p>
+        <code>{escapeControl(line)}</code> is already present in{" "}
+        {escapeControl(activeChoice.feed.name || activeChoice.feed.id)}.
+      </p>
+    </Note>
+  );
+}
+
+function TargetScopePicker({
+  choices,
+  selectedName,
+  onSelect,
+}: Readonly<{
+  choices: readonly PermanentRuleTargetChoice[] | undefined;
+  selectedName: string;
+  onSelect: (name: string) => void;
+}>) {
+  if (!choices || choices.length < 2) return null;
+  return (
+    <div className="rule-destination">
+      <span>Rule scope</span>
+      <Choice
+        label="Rule scope"
+        value={selectedName}
+        onChange={onSelect}
+        options={choices.map((c) => ({ value: c.name, label: c.label }))}
+      />
+    </div>
+  );
 }
 
 function aggregateExpireAfter(choice: ManualRuleDestination | undefined, ruleType: PermanentRuleType): string | undefined {
@@ -720,6 +821,7 @@ async function submitPermanentRule(opts: {
   reachChanged: boolean;
   checkingRewrite: boolean;
   explainError: string | null;
+  ruleAlreadyExists: boolean;
   action: Action;
   ruleType: PermanentRuleType;
   cleanName: string;
@@ -741,6 +843,9 @@ async function submitPermanentRule(opts: {
   }
   if (opts.explainError) {
     throw new Error(opts.explainError);
+  }
+  if (opts.ruleAlreadyExists) {
+    throw new Error("This rule is already present in the selected feed.");
   }
   if (!opts.reviewed || !opts.activeChoice || opts.reachChanged) {
     throw new Error(
@@ -784,16 +889,28 @@ interface DialogRewriteState {
   overriddenReason: string | null;
 }
 
+interface ExistingRuleState {
+  checking: boolean;
+  exists: boolean;
+  error: unknown;
+  onRetry: () => void;
+}
+
 function PermanentRuleDialogBody({
   cleanName,
   ruleType,
   line,
   action,
+  contextNote,
+  targetChoices,
+  selectedTargetName,
+  onSelectTargetName,
   expiresAt,
   sourceExpired,
   feedExpire,
   reachChanged,
   rewriteState,
+  existingState,
   activeChoice,
   choices,
   choosing,
@@ -804,11 +921,16 @@ function PermanentRuleDialogBody({
   ruleType: PermanentRuleType;
   line: string;
   action: Action;
+  contextNote?: string;
+  targetChoices?: readonly PermanentRuleTargetChoice[];
+  selectedTargetName: string;
+  onSelectTargetName: (name: string) => void;
   expiresAt: string | null | undefined;
   sourceExpired: boolean;
   feedExpire: string | undefined;
   reachChanged: boolean;
   rewriteState: DialogRewriteState;
+  existingState: ExistingRuleState;
   activeChoice: ManualRuleDestination | undefined;
   choices: readonly ManualRuleDestination[];
   choosing: boolean;
@@ -823,6 +945,8 @@ function PermanentRuleDialogBody({
         <small>{ruleType === "ip" ? "IPv4 address" : "Includes subdomains"} · Permanent (no expiry)</small>
         <code className="rule">{escapeControl(line)}</code>
       </div>
+      <TargetScopePicker choices={targetChoices} selectedName={selectedTargetName} onSelect={onSelectTargetName} />
+      {contextNote && <p>{contextNote}</p>}
       {expiresAt && (
         <p>
           {sourceExpired
@@ -863,6 +987,14 @@ function PermanentRuleDialogBody({
             onStartChoosing={onStartChoosing}
             onSelect={onPin}
           />
+          <ExistingRuleNotice
+            activeChoice={activeChoice}
+            line={line}
+            checking={existingState.checking}
+            exists={existingState.exists}
+            error={existingState.error}
+            onRetry={existingState.onRetry}
+          />
           <RuleReachSummary action={action} reach={activeChoice.reach} uncovered={activeChoice.uncovered} />
           {rewriteState.active && rewriteState.overriddenCount > 0 && <p>{rewriteHintText(rewriteState.active)}</p>}
         </>
@@ -871,10 +1003,48 @@ function PermanentRuleDialogBody({
   );
 }
 
+function resolveRuleTarget(
+  name: string,
+  literalRule: string | undefined,
+  targetChoices: readonly PermanentRuleTargetChoice[] | undefined,
+  selectedTarget: string | null,
+  action: Action,
+) {
+  const chosen = selectedTarget ? targetChoices?.find((c) => c.name === selectedTarget) : undefined;
+  const activeTarget = chosen ?? targetChoices?.[0];
+  const effectiveRawName = activeTarget?.name ?? name;
+  const cleanName = effectiveRawName.replace(/\.$/, "");
+  const safe = ruleSafe(cleanName);
+  const ruleType = ruleTypeForTarget(cleanName);
+  const effectiveLiteral = activeTarget ? activeTarget.literalRule : literalRule;
+  const line = effectiveLiteral || ruleFor(action, cleanName);
+  return { effectiveRawName, cleanName, safe, ruleType, line };
+}
+
+function useExistingFeedRuleCheck(
+  feedId: string | undefined,
+  line: string,
+  opened: boolean,
+): ExistingRuleState {
+  const feedFileQuery = useFeedFile(feedId, opened && Boolean(feedId));
+  const fileNotCreated = feedFileQuery.error instanceof ApiError && feedFileQuery.error.status === 404;
+  return {
+    checking: opened && Boolean(feedId) && feedFileQuery.isPending,
+    exists: opened && feedFileQuery.isSuccess && feedFileContainsRule(feedFileQuery.data.content, line),
+    error: feedFileQuery.error && !fileNotCreated ? feedFileQuery.error : null,
+    onRetry: () => void feedFileQuery.refetch(),
+  };
+}
+
 export function LivePermanentRule({
   action,
   name,
   literalRule,
+  targetChoices,
+  suggestedFeed,
+  showUnavailable,
+  buttonLabel,
+  contextNote,
   log,
   blockingReach,
   expiresAt,
@@ -882,6 +1052,11 @@ export function LivePermanentRule({
   action: Action;
   name: string;
   literalRule?: string;
+  targetChoices?: readonly PermanentRuleTargetChoice[];
+  suggestedFeed?: string;
+  showUnavailable?: boolean;
+  buttonLabel?: string;
+  contextNote?: string;
   log?: PermanentRuleLogContext;
   blockingReach?: RuleReach;
   /** Optional expiry timestamp of a temporary allow being promoted, revalidated before write. */
@@ -894,23 +1069,37 @@ export function LivePermanentRule({
   const profilesQuery = useEntities("profiles");
   const appendLines = useAppendFeedLines();
 
+  const [opened, setOpened] = useState(false);
   const [choosing, setChoosing] = useState(false);
   const [reviewed, setReviewed] = useState<ReviewedSnapshot | null>(null);
+  const [selectedTarget, setSelectedTarget] = useState<string | null>(null);
 
-  const cleanName = name.replace(/\.$/, "");
-  const safe = ruleSafe(cleanName);
-  const ruleType = ruleTypeForTarget(cleanName);
-  const line = literalRule || ruleFor(action, cleanName);
+  const { effectiveRawName, cleanName, safe, ruleType, line } = resolveRuleTarget(
+    name,
+    literalRule,
+    targetChoices,
+    selectedTarget,
+    action,
+  );
   const block = action === "block";
   const actionCopy = block
     ? { icon: <ShieldBan />, title: "New block rule", submit: "Add block rule" }
     : { icon: <ShieldCheck />, title: "New allow rule", submit: "Add allow rule" };
-  const label = permanentRuleLabel(block, Boolean(log));
+  const label = permanentRuleLabel(block, Boolean(log), buttonLabel);
 
   const feeds = feedsQuery.data ?? [];
   const bundles = bundlesQuery.data ?? [];
   const profiles = profilesQuery.data ?? [];
-  const rawChoices = eligibleLiveManualFeeds(feeds, bundles, profiles, action, log, blockingReach, ruleType);
+  const rawChoices = eligibleLiveManualFeeds(
+    feeds,
+    bundles,
+    profiles,
+    action,
+    log,
+    blockingReach,
+    ruleType,
+    suggestedFeed,
+  );
   const targetProfile = log?.profile ? profiles.find((p) => p.id === log.profile) : undefined;
   const explainKey = makeRewriteExplainKey(cleanName, targetProfile, log);
   const needsRewriteCheck =
@@ -922,7 +1111,7 @@ export function LivePermanentRule({
     Boolean(explainKey.bundles);
   const { checkingRewrite, explainError, explanations } = useRewritePrecedence(explainKey, bundles, needsRewriteCheck);
 
-  const { choices, overridden, rewrite } =
+  const resolved =
     checkingRewrite || explainError !== null
       ? { choices: [] as ManualRuleDestination[], overridden: [] as ManualRuleDestination[], rewrite: null }
       : resolveLivePermanentRuleDestinations({
@@ -934,11 +1123,14 @@ export function LivePermanentRule({
           blockingReach,
           ruleType,
           explanations,
+          suggestedFeed,
         });
+  const { choices, overridden, rewrite } = resolved;
 
   // When a confirmation panel is open, pin the reviewed destination rather than silently switching
   // to another feed if background refreshes invalidate the chosen one.
   const activeChoice = reviewed ? choices.find((c) => c.feed.id === reviewed.feedId) : choices[0];
+  const existingState = useExistingFeedRuleCheck(activeChoice?.feed.id, line, opened);
   const reachChanged = hasReachChanged(reviewed, activeChoice);
   const loading = feedsQuery.isPending || bundlesQuery.isPending || profilesQuery.isPending;
   const overriddenReason =
@@ -946,8 +1138,9 @@ export function LivePermanentRule({
       ? rewriteOverriddenChoiceReason(rewrite, reviewed.feedName)
       : null;
 
-  if (!safe || (!reviewed && (checkingRewrite || explainError !== null || !activeChoice))) {
-    if (!log) return null;
+  const unavailable = !safe || (!reviewed && (checkingRewrite || explainError !== null || !activeChoice));
+  if (unavailable) {
+    if (!log && !showUnavailable) return null;
     return (
       <UnavailableAction
         reason={unavailableRuleReason({
@@ -956,6 +1149,8 @@ export function LivePermanentRule({
           checkingRewrite,
           explainError,
           block,
+          hasLog: Boolean(log),
+          suggestedFeed,
           rewrite,
           overriddenCount: overridden.length,
         })}
@@ -972,25 +1167,35 @@ export function LivePermanentRule({
   const feedExpire = aggregateExpireAfter(activeChoice, ruleType);
   const targetDesc = ruleType === "ip" ? "IP address" : "name and its subdomains";
   const submitDisabled =
-    checkingRewrite || explainError !== null || !activeChoice || reachChanged || sourceExpired || appendLines.isPending;
+    checkingRewrite ||
+    explainError !== null ||
+    existingState.exists ||
+    !activeChoice ||
+    reachChanged ||
+    sourceExpired ||
+    appendLines.isPending;
 
   return (
     <PanelAction
       label={label}
       hint={`Review a rule to ${action} this ${targetDesc} and see which profiles it affects.`}
-      compact={!log}
-      icon={log ? actionCopy.icon : undefined}
+      compact={!log && !showUnavailable}
+      icon={log || showUnavailable ? actionCopy.icon : undefined}
       title={actionCopy.title}
       submit={actionCopy.submit}
       submitDisabled={submitDisabled}
       onOpen={() => {
+        setOpened(true);
         setChoosing(false);
+        setSelectedTarget(null);
         pinChoice(choices[0]);
       }}
       onOpenChange={(open) => {
+        setOpened(open);
         if (!open) {
           setChoosing(false);
           setReviewed(null);
+          setSelectedTarget(null);
         }
       }}
       apply={() =>
@@ -1003,6 +1208,7 @@ export function LivePermanentRule({
           reachChanged,
           checkingRewrite,
           explainError,
+          ruleAlreadyExists: existingState.exists,
           action,
           ruleType,
           cleanName,
@@ -1020,6 +1226,10 @@ export function LivePermanentRule({
         ruleType={ruleType}
         line={line}
         action={action}
+        contextNote={contextNote}
+        targetChoices={targetChoices}
+        selectedTargetName={effectiveRawName}
+        onSelectTargetName={setSelectedTarget}
         expiresAt={expiresAt}
         sourceExpired={sourceExpired}
         feedExpire={feedExpire}
@@ -1031,6 +1241,7 @@ export function LivePermanentRule({
           overriddenCount: overridden.length,
           overriddenReason,
         }}
+        existingState={existingState}
         activeChoice={activeChoice}
         choices={choices}
         choosing={choosing}
