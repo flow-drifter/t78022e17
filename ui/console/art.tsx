@@ -1,4 +1,5 @@
-import { useId } from "react";
+import { useId, useState } from "react";
+import { API_BASE } from "../src/api/http";
 type DeviceAppearance = { name: string; model?: string | null; is_gateway?: boolean };
 
 export function Brand() {
@@ -180,10 +181,35 @@ function NetworkOrSensorBody({ kind, metal, front }: Readonly<{ kind: string; me
   );
 }
 
+// Only the content hash of an image Core cached selects a thumbnail. The controller may report an
+// external image URL; the page never loads one.
+const CACHED_THUMBNAIL = /^[a-f0-9]{64}$/;
+
 // Original device thumbnails. Keep the silhouette recognisable at table size and use
-// the same illustration at full size in the inspector.
-export function DeviceArt({ device: d, size = 32 }: Readonly<{ device: DeviceAppearance; size?: number }>) {
+// the same illustration at full size in the inspector. `thumbnail` is the record's cached image
+// hash; without a valid one, or when the image fails to load, the generic illustration stays.
+export function DeviceArt({
+  device: d,
+  size = 32,
+  thumbnail,
+}: Readonly<{ device: DeviceAppearance; size?: number; thumbnail?: string | null }>) {
   const id = useId().replaceAll(":", "");
+  const [failed, setFailed] = useState<string>();
+  if (thumbnail && thumbnail !== failed && CACHED_THUMBNAIL.test(thumbnail)) {
+    return (
+      <img
+        alt=""
+        className="device-art"
+        width={size}
+        height={size}
+        loading="lazy"
+        decoding="async"
+        referrerPolicy="no-referrer"
+        src={`${API_BASE}/unifi/icons/${thumbnail}`}
+        onError={() => setFailed(thumbnail)}
+      />
+    );
+  }
   const kind = deviceKind(d);
   const palette = SCREEN_PALETTES[kind] ?? DEFAULT_PALETTE;
   const [a, b, c] = palette;

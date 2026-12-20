@@ -32,6 +32,7 @@ import { asReason, reasonWords } from "@/features/queries/reason";
 import { resolverRaces, rowOutcome, words, type Span } from "@/features/queries/waterfall-outcomes";
 import { displayText, flaggedDomainsOf } from "@/lib/defang";
 import { displayValue, escapeControl } from "@/lib/text";
+import { DeviceArt } from "../../console/art";
 import {
   ActionHint,
   FactList,
@@ -698,7 +699,12 @@ function buildQueryContextFacts(
   if (detail.device_context) {
     rows.push({
       label: "Device context at query time",
-      value: formatQueryDeviceContext(detail.device_context),
+      value: (
+        <span className="device-label">
+          <DeviceArt device={{ name: detail.device_context.name ?? "" }} thumbnail={detail.device_context.icon} size={20} />
+          {formatQueryDeviceContext(detail.device_context)}
+        </span>
+      ),
     });
   }
   const edgeCfg = context.policy.edge_config ?? context.policy.edge_config_recorded;

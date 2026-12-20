@@ -226,7 +226,7 @@ function ClientsTableRow({
     >
       <td>
         <a className="row-link" {...rowLink(row.rowId)}>
-          <DeviceArt device={{ name: row.name }} size={20} />
+          <DeviceArt device={{ name: row.name }} thumbnail={row.client?.icon} size={20} />
           <span>{escapeControl(row.name)}</span>
         </a>
       </td>

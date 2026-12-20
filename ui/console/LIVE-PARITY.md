@@ -20,7 +20,7 @@ hashes. Older bookmarks are not guaranteed to work.
 | `/system/diagnostics` | Diagnostics with Core and Edge scopes, follow, search and export. | #1330, diagnostics-parity.test.tsx |
 | `/alerts`, `/alerts/$alertId` | Alerts with individual actions, replay, retained copies, current list checks and snapshot export. | #1332, alert-evidence.test.tsx |
 | `/queries`, `/queries/$recordId` | Queries with filters, Follow, lookup traces, timeline export and temporary and permanent rules. | #1331, queries-investigation.test.tsx |
-| `/client-devices`, `/client-devices/$id`, `/devices/$id`, `/unifi-devices`, `/unifi-devices/$id` | Client Devices and UniFi Devices. The shared device link resolves known devices across inventories and respects gateway scope. Cached thumbnails are missing (#1388). | #1329, clients-inventory-activity-nav.test.tsx |
+| `/client-devices`, `/client-devices/$id`, `/devices/$id`, `/unifi-devices`, `/unifi-devices/$id` | Client Devices and UniFi Devices. The shared device link resolves known devices across inventories and respects gateway scope. Rows, the UniFi device inspector and saved device context show cached thumbnails (#1388). | #1329, clients-inventory-activity-nav.test.tsx, device-thumbnails.test.tsx |
 | `/new/edge`, `/new/edge/$edgeId` | UniFi registration, pending keys and setup details. Deployment tools handle initial installation. | #1328, edges-settings-controller.test.tsx |
 | `/networks`, `/networks/$edgeId/$object` | Networks with per-gateway previews, assignments and firewall controls. Multi-gateway editing is retired. | #1329, networks-edits-previews.test.tsx |
 | `/profiles`, `/new/profile`, `/profiles/$profileId` | Profiles with DNS controls, routing, membership, named endpoints, duplication and trials. | #1334, profile-routing-and-warnings.test.tsx |
@@ -60,7 +60,9 @@ assertions separately from these feature mappings.
 - **Missing visual feature, low priority.** The old inventory and saved context
   used authenticated thumbnail hashes. Client Devices passes a name to
   `DeviceArt`. UniFi Devices also passes the model and gateway flag. Core still
-  serves images. No agreed removal was found. Track display and fallback coverage in #1388.
+  serves images. No agreed removal was found. After the audit, the fix for #1388
+  restored them with generic fallback, covered by `console/art.test.tsx` and
+  `device-thumbnails.test.tsx`.
 - **Build and coverage gaps, medium priority.** At the audited revision a
   synthetic report with all 60 console files and no `src/live` files passed.
   The updated check requires all 154 eligible `src` files too. That includes

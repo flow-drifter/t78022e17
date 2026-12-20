@@ -300,9 +300,13 @@ gain an identity from this history.
 
 ## Local device images
 
-The current console uses generic icons even when Core has matching thumbnails
-(#1388). Importing images populates Core's authenticated thumbnail API.
-A missing image has no effect on policy. The edge sends artwork hints with
+Importing images populates Core's authenticated thumbnail API. Client
+Devices, UniFi Devices and the device inspector show a record's cached
+thumbnail. Alert and query details show the thumbnail saved with their device
+context, not the device's current one. The console loads images only from
+Core by content hash, never from a controller URL. A device without a cached
+image, or whose image fails to load, keeps the generic artwork. A missing
+image has no effect on policy. The edge sends artwork hints with
 inventory and never fetches an image while processing a query.
 
 `DATA/unifi-icons` is separate from Core's instance backups and is excluded
