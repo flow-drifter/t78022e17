@@ -93,7 +93,7 @@ export function TrustStoreSaveWarningsNote({
   );
 }
 
-export function trustStoreMatchesSearch(store: TrustStoreDef, needle: string): boolean {
+function trustStoreMatchesSearch(store: TrustStoreDef, needle: string): boolean {
   if (!needle) return true;
   if (store.name.toLowerCase().includes(needle) || store.id.toLowerCase().includes(needle)) {
     return true;
@@ -525,6 +525,13 @@ function TrustStoreForm({
   );
 }
 
+function trustStoreSaveWarningLead(action: "created" | "saved", count: number): string {
+  const noun = count === 1 ? "a certificate warning:" : "certificate warnings:";
+  return action === "created"
+    ? `The trust store was created, but Core reported ${noun}`
+    : `Your changes were saved, but Core reported ${noun}`;
+}
+
 export function LiveTrustStoreInspector({
   storeId,
   tab,
@@ -634,15 +641,7 @@ export function LiveTrustStoreInspector({
             ? "Trust store created with certificate warnings"
             : "Trust store saved with certificate warnings"
         }
-        lead={
-          saveNotice.action === "created"
-            ? saveNotice.warnings.length === 1
-              ? "The trust store was created, but Core reported a certificate warning:"
-              : "The trust store was created, but Core reported certificate warnings:"
-            : saveNotice.warnings.length === 1
-              ? "Your changes were saved, but Core reported a certificate warning:"
-              : "Your changes were saved, but Core reported certificate warnings:"
-        }
+        lead={trustStoreSaveWarningLead(saveNotice.action, saveNotice.warnings.length)}
         warnings={saveNotice.warnings}
         action={
           <button type="button" className="text-link" onClick={() => setSaveNotice(null)}>

@@ -617,4 +617,95 @@ describe("live LAN CA root rotation guards, zone order consistency, and conflict
     expect(within(settingsConflict).getByText("Encrypted DNS hostname will change immediately")).toBeInTheDocument();
     expect(screen.getByLabelText<HTMLInputElement>("Permitted zones").value).toBe("corp.lan");
   });
+
+  it("handles a dropped rotation when follow-up read also fails, avoids false external-rotation alert on late own WS event, guards navigation, and auto-recovers on background refresh", async () => {
+    const ws = installMockWebSocket();
+    let activeRoot = ROOT_1;
+    let settingsFail = false;
+
+    mockApi([
+      { method: "GET", path: "/identity", pure: true, body: () => baseIdentity({ lanca_fingerprint: activeRoot.fp }) },
+      {
+        method: "GET",
+        path: "/settings",
+        pure: true,
+        body: () => {
+          if (settingsFail) {
+            return reply(503, { error: { code: "unavailable", message: "TLS trust pending" } });
+          }
+          const v = baseSettingsView();
+          v.lanca.fingerprint = activeRoot.fp;
+          v.lanca.pem = activeRoot.pem;
+          return v;
+        },
+      },
+      {
+        method: "POST",
+        path: "/lanca/rotate",
+        body: () => {
+          activeRoot = ROOT_2;
+          settingsFail = true;
+          return reply(502, { error: { code: "bad_gateway", message: "connection dropped" } });
+        },
+      },
+    ]);
+
+    const { qc } = renderLive("/ca");
+    await screen.findByText(ROOT_1.fp);
+
+    fireEvent.click(screen.getByRole("button", { name: "Rotate root" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Replace root" }));
+
+    // Dropped reply + failed follow-up read: warns cached CA details are unconfirmed, hides downloads, and guards leaving.
+    expect(await screen.findByText("LAN CA details may be out of date")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Download PEM" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("link", { name: "Settings" }));
+    expect(await screen.findByText("Leave without confirming the replacement root?")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Stay on LAN CA" }));
+
+    // Late lanca WS event for our own rotation does NOT trigger "replaced in another session",
+    // and once Core becomes reachable again, background refetch resolves into the verified replacement download.
+    settingsFail = false;
+    act(() => {
+      ws.send("lanca", { event: "rotated", root: ROOT_2.fp, previous: ROOT_1.fp, current: ROOT_2.fp });
+    });
+    expect(screen.queryByText("LAN CA root replaced in another session")).not.toBeInTheDocument();
+    await act(async () => {
+      await qc.invalidateQueries({ queryKey: ["settings"] });
+    });
+    expect(await screen.findByText("Download the replacement root")).toBeInTheDocument();
+    expect(await screen.findByText(ROOT_2.fp)).toBeInTheDocument();
+    expect(screen.queryByText("LAN CA details may be out of date")).not.toBeInTheDocument();
+    ws.restore();
+  });
+
+  it("follows the running listener scheme rather than restart-pending saved web.tls", async () => {
+    mockApi([
+      {
+        method: "GET",
+        path: "/identity",
+        pure: true,
+        // Running Core is still serving HTTPS even though settings.web.tls was saved as "off" awaiting restart.
+        body: () => baseIdentity({ plain_http: false }),
+      },
+      {
+        method: "GET",
+        path: "/settings",
+        pure: true,
+        body: () => {
+          const v = baseSettingsView({ stored: ["web.tls"] });
+          v.settings.web.tls = "off";
+          return v;
+        },
+      },
+    ]);
+
+    renderLive("/ca");
+    await screen.findByText(ROOT_1.fp);
+    fireEvent.click(screen.getByRole("button", { name: "Rotate root" }));
+    expect(await screen.findByText(/immediately reissue its managed HTTPS certificate/i)).toBeInTheDocument();
+    expect(
+      screen.getAllByText(/plain HTTP was saved but does not take effect until Core restarts/i).length,
+    ).toBeGreaterThanOrEqual(1);
+  });
 });

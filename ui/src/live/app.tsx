@@ -1163,7 +1163,7 @@ function useLiveRouter(
         true,
       );
       requestAnimationFrame(() => opener?.focus({ preventScroll: true }));
-    });
+    }, page);
   }
 
   const rowLink = (targetPage: Page) => (rowId: string) => {
