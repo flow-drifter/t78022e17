@@ -972,7 +972,7 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
   );
   await page.getByRole("button", { name: "Apply Changes" }).click();
   await saveRes;
-  await page.getByText("Profile saved").waitFor();
+  await page.getByText("Profile saved", { exact: true }).waitFor();
 
   // 5. Reload /profiles/work and verify persisted policy, forward-zone assignment, and bidirectional navigation.
   await page.goto(core.adminUrl + "/profiles/work");
@@ -1073,7 +1073,7 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
   await page.getByRole("button", { name: /Duplicate profile/i }).click();
   assert.equal(await page.getByLabel("Profile ID").inputValue(), "work-copy");
   await page.getByRole("button", { name: "Create profile" }).click();
-  await page.getByText("Profile duplicated").waitFor();
+  await page.getByText("Profile duplicated", { exact: true }).waitFor();
   await page.waitForURL(/\/profiles\/work-copy$/);
   await page.reload();
   const dupResolved = await apiJson(page, "GET", core.adminUrl + "/api/ui/v1/profiles/work-copy/resolved");
@@ -1131,7 +1131,7 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
   );
   await page.getByRole("button", { name: "Apply Changes" }).click();
   await swapSaveRes;
-  await page.getByText("Profile saved").waitFor();
+  await page.getByText("Profile saved", { exact: true }).waitFor();
 
   const pausedSettings = await apiJson(page, "GET", core.adminUrl + "/api/ui/v1/settings");
   assert.equal(pausedSettings.crosscheck_paused, true);
