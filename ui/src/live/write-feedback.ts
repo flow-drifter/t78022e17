@@ -40,6 +40,11 @@ function extractWriteFields(error: ApiError): Record<string, string> {
   return out;
 }
 
+/** Recovery invalidates the whole page. Only local conflicts can be retried against newer data. */
+export function isResourceConflict(error: unknown): boolean {
+  return error instanceof ApiError && error.status === 409 && error.code !== "dataset_replaced";
+}
+
 function mapApiWriteError(error: ApiError): WriteFeedback {
   if (error.status === 409 && error.code === "dataset_replaced") {
     return {

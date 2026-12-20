@@ -5640,3 +5640,66 @@ test("provider archive membership survives a replaced held update during alert r
   assert.equal((await status()).last_change, original);
   assert.equal((await listing()).items.find((f) => f.file === "test.txt")?.feed, feed);
 });
+
+test("dataset recovery takes precedence over stale gateway, controller, lookup and trial edits", async (t) => {
+  const { core, browser } = await startTestEnvironment(t, "live-recovery-conflicts-");
+  const page = await browser.newPage({ ignoreHTTPSErrors: true });
+  page.setDefaultTimeout(15_000);
+  const base = core.adminUrl + "/api/ui/v1";
+  const seed = (path, data) => apiJson(page, "POST", base + path, data);
+  const button = (name, parent = page) => parent.getByRole("button", { name, exact: true });
+  await page.goto(core.adminUrl);
+  await completeFirstRunLogin(page, core, "test-recovery");
+  await seed("/edges", { id: "gate", name: "Lab gateway", key: "SHA256:" + crypto.randomBytes(32).toString("base64").replace(/=+$/, "") });
+  await apiJson(page, "PUT", base + "/secrets/probe-key", { value: "test-value" });
+  await seed("/lookup-providers", {
+    id: "probe", name: "Local probe", module: "http_json", category: "security",
+    config: {
+      self_test: { name: "probe.example", expect: "block", cron: "0 */6 * * *" },
+      url: "https://127.0.0.1:1/lookup/{domain}",
+      verdict: { path: "$.risk", block_if: ">= 7", clean_if: "< 7" },
+    },
+  });
+  await seed("/profiles", { id: "probe", name: "Probe client" });
+  await seed("/feeds", { id: "probe", name: "Sample feed", format: "adblock", category: "privacy" });
+
+  // Simulate a tab holding the previous dataset ID. Core supplies the actual refusal.
+  await page.route("**/api/ui/v1/**", (route) => {
+    const req = route.request();
+    return req.method() === "GET" ? route.continue()
+      : route.continue({ headers: { ...req.headers(), "x-picket-dataset": "previous-dataset" } });
+  });
+  async function expectReload(trigger) {
+    const refused = page.waitForResponse((r) => r.status() === 409);
+    await trigger.click();
+    assert.equal((await (await refused).json()).error.code, "dataset_replaced");
+    await page.getByText("Core data replaced", { exact: true }).waitFor();
+    await page.getByText(/Core's data was replaced by a recovery/).first().waitFor();
+    assert.equal(await button("Save mine over it").count(), 0);
+    assert.equal(await page.getByText("Provider is reloading", { exact: true }).count(), 0);
+  }
+
+  await page.goto(core.adminUrl + "/unifi/gate/settings");
+  await page.getByLabel("Gateway name", { exact: true }).fill("Another name");
+  await expectReload(button("Apply Changes"));
+  await page.reload();
+  await page.getByLabel("Console URL", { exact: true }).fill("https://127.0.0.1:1");
+  await pickChoice(page, "API key secret name", /probe-key/);
+  await page.getByLabel("Certificate SHA-256 pin", { exact: true }).fill("a".repeat(64));
+  await expectReload(button("Save controller"));
+
+  await page.goto(core.adminUrl + "/lookups/probe");
+  await expectReload(button("Test now"));
+  await page.goto(core.adminUrl + "/feeds/probe");
+  await button("Start trial").click();
+  await pickChoice(page, "Profile", "Probe client");
+  const start = button("Start trial", page.getByRole("dialog"));
+  await start.click({ trial: true });
+  let revisionReads = 0;
+  page.on("request", (r) => {
+    if (pathnameOf(r.url()).endsWith("/profiles/probe/resolved")) revisionReads++;
+  });
+  await expectReload(start);
+  // Mutation settlement refreshes the profile once. A resource-conflict retry would refresh it again.
+  assert.equal(revisionReads, 1);
+});

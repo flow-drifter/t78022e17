@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type SyntheticEvent } from "react";
 import { Dialog } from "@base-ui/react/dialog";
 import { ArrowUpRight, Eraser, FlaskConical, Globe, Plus, Radar, X } from "lucide-react";
-import { ApiError, StaleEntity, errorMessage } from "@/api/errors";
+import { StaleEntity, errorMessage } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
 import { useOpenAlerts } from "@/api/queries/alerts";
 import { useReferences, useSecrets } from "@/api/queries/core";
@@ -98,7 +98,7 @@ import {
   SavedWarningsNote,
   outcomeWarningMessages,
 } from "./references";
-import { mapWriteError } from "./write-feedback";
+import { isResourceConflict, mapWriteError } from "./write-feedback";
 
 const pendingCreateWarnings = new Map<string, string[]>();
 
@@ -1772,8 +1772,8 @@ export function LiveLookupInspector({
       setLastTest(res);
       notify(`Self-test finished: ${res.result}`);
     } catch (e) {
-      setTestReloading(e instanceof ApiError && e.status === 409);
-      setTestError(errorMessage(e));
+      setTestReloading(isResourceConflict(e));
+      setTestError(mapWriteError(e).message);
     }
   }
 
