@@ -256,7 +256,7 @@ describe("live alert evidence current feed checks and retained context (#1069)",
     ]);
 
     renderLive("/alerts/501");
-    await screen.findByText(/Tablet was blocked from malware\[\.\]example/);
+    await screen.findByRole("heading", { name: /Tablet was blocked from malware\[\.\]example/ });
     fireEvent.click(screen.getByRole("tab", { name: "Recorded evidence" }));
 
     // Expired log notice appears and no broken link to the expired query record is shown.
@@ -536,7 +536,7 @@ describe("live alert evidence current feed checks and retained context (#1069)",
 
     renderLive("/alerts/502");
     openSocket();
-    await screen.findByText(/Kids console got an answer/i);
+    await screen.findByRole("heading", { name: /Kids console got an answer/i });
     fireEvent.click(screen.getByRole("tab", { name: "Recorded evidence" }));
 
     // Copy 1 (trigger copy): shows retained retro-match feed, value, rule, and assignment.
@@ -553,6 +553,7 @@ describe("live alert evidence current feed checks and retained context (#1069)",
     expect(within(copy1Section).getByText("||tracker.badcdn.example^")).toBeInTheDocument();
 
     // Check current feeds on Copy 1: checks query name www.site.example first (Allowed), then CNAME answer target tracker.badcdn.example (Blocked).
+    const callsBeforeCheck = api.calls.length;
     fireEvent.click(screen.getByRole("button", { name: /Check current feeds/i }));
     const checkSection1 = screen.getByRole("heading", { name: "Current feeds check" }).closest("section")!;
     expect(
@@ -561,7 +562,7 @@ describe("live alert evidence current feed checks and retained context (#1069)",
       }),
     ).toBeInTheDocument();
     expect(within(checkSection1).getByText(/Published bundle builds may differ until rebuilt/i)).toBeInTheDocument();
-    const explainCalls = api.calls.filter((c) => c.path === "/bundles/block-sec/explain");
+    const explainCalls = api.calls.slice(callsBeforeCheck).filter((c) => c.path === "/bundles/block-sec/explain");
     expect(explainCalls.map((c) => [c.query.get("name"), c.query.get("qtype")])).toEqual([
       ["www.site.example", "A"],
       ["tracker.badcdn.example", "CNAME"],
@@ -897,7 +898,7 @@ describe("live alert evidence current feed checks and retained context (#1069)",
 
     // 1. Copy A: query name matches forward zone z-lab -> Forwarded, skips answer check (0 explain calls).
     const first = renderLive("/alerts/503");
-    await screen.findByText(/Tablet was blocked from cdn-hop\[\.\]example/i);
+    await screen.findByRole("heading", { name: /Tablet was blocked from cdn-hop\[\.\]example/i });
     fireEvent.click(screen.getByRole("tab", { name: "Recorded evidence" }));
     expect(await screen.findByRole("link", { name: /Open original query record/i })).toBeInTheDocument();
 
@@ -960,7 +961,7 @@ describe("live alert evidence current feed checks and retained context (#1069)",
 
     // 4. wire_mismatch with 0 copies has no noisy "Current feed check unavailable" notice.
     const second = renderLive("/alerts/504");
-    await screen.findByText(/Edge e-home: core decode disagreed/i);
+    await screen.findByRole("heading", { name: /Edge e-home: core decode disagreed/i });
     fireEvent.click(screen.getByRole("tab", { name: "Recorded evidence" }));
     expect(await screen.findByText("Evidence summary")).toBeInTheDocument();
     expect(screen.queryByText("Current feed check unavailable")).not.toBeInTheDocument();
@@ -968,7 +969,7 @@ describe("live alert evidence current feed checks and retained context (#1069)",
 
     // 5. Security alert with 0 copies shows concise unavailable explanation (no fabricated alert-level check).
     renderLive("/alerts/505");
-    await screen.findByText(/Tablet was blocked from budget\[\.\]example/i);
+    await screen.findByRole("heading", { name: /Tablet was blocked from budget\[\.\]example/i });
     fireEvent.click(screen.getByRole("tab", { name: "Recorded evidence" }));
     expect(await screen.findByText("Current feed check unavailable")).toBeInTheDocument();
     expect(
@@ -1106,7 +1107,7 @@ describe("live alert evidence current feed checks and retained context (#1069)",
     ]);
 
     const { qc, unmount } = renderLive("/alerts/506");
-    await screen.findByText(/Tablet was blocked from race\[\.\]example/i);
+    await screen.findByRole("heading", { name: /Tablet was blocked from race\[\.\]example/i });
     fireEvent.click(screen.getByRole("tab", { name: "Recorded evidence" }));
 
     // 1. Profiles load error -> Retry refetches /profiles.

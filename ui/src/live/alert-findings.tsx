@@ -892,10 +892,12 @@ function feedAddedHeading(isLimitReached: boolean, hasSkipped: boolean): string 
 
 function ProviderFilesLinkRow({
   providerId,
+  isFeedAdded,
   hasSkipped,
   go,
 }: Readonly<{
   providerId: string;
+  isFeedAdded: boolean;
   hasSkipped: boolean;
   go: Go;
 }>) {
@@ -909,17 +911,20 @@ function ProviderFilesLinkRow({
     );
   }
   const label = escapeControl(found?.name || providerId);
+  const showFilesLink = isFeedAdded || hasSkipped;
+  const filesLabel = hasSkipped ? `Review skipped files · ${label}` : "Review discovered feeds";
+  const filesMeta = hasSkipped ? "Provider · Files" : "Provider Files";
   return (
     <>
       <LinkRow go={go} page="providers" id={providerId} label={label} meta="Feed provider" icon={<FolderGit2 size={16} />} />
-      {hasSkipped && (
+      {showFilesLink && (
         <LinkRow
           go={go}
           page="providers"
           id={providerId}
           tab="Files"
-          label={`Review skipped files · ${label}`}
-          meta="Provider · Files"
+          label={filesLabel}
+          meta={filesMeta}
           icon={<FolderGit2 size={16} />}
         />
       )}
@@ -972,7 +977,14 @@ export function FeedAddedSection({
           {feedId && (
             <VerifiedEntityRow kind="feeds" id={feedId} page="feeds" meta="Feed" icon={<List size={16} />} go={go} />
           )}
-          {providerId && <ProviderFilesLinkRow providerId={providerId} hasSkipped={hasSkipped} go={go} />}
+          {providerId && (
+            <ProviderFilesLinkRow
+              providerId={providerId}
+              isFeedAdded={alert.kind === "feed_added"}
+              hasSkipped={hasSkipped}
+              go={go}
+            />
+          )}
         </Section>
       )}
     </>
