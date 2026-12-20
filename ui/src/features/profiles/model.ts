@@ -72,8 +72,9 @@ export function withoutSystem(v: unknown): unknown {
 
 /** A setting both sides changed, in words: what saving the draft's value replaces. */
 export function replacedLine(path: string, mine: ProfileValues, theirs: ProfileValues): string {
+  const leaf = Object.hasOwn(LEAF, path) ? LEAF[path as keyof typeof LEAF] : undefined;
   const f = fieldOf(path);
-  const label = f ? FIELDS[f].label : path;
+  const label = leaf?.label ?? (f ? FIELDS[f].label : path);
   // Their side as core stores it: a value set there, or (a Reset made there) the value it inherits.
   const inherited = overrideKey(path) !== null && !isSet(path, theirs);
   const there = `${valueWords(path, theirs)}, ${inherited ? "which it inherits since a reset elsewhere" : "set elsewhere"}`;
@@ -396,6 +397,9 @@ export function defaultOf(path: string, inherited: ProfileValues = INHERITED_DEF
 
 /** A setting's value in words, for a collapsed section's "Changed from default" list. */
 export function valueWords(path: string, v: ProfileValues): string {
+  if (Object.hasOwn(LEAF, path)) {
+    return LEAF[path as keyof typeof LEAF].say(v);
+  }
   const value = valueAt(v, path);
   const say = SAY[path];
   if (path === "traffic_alerts.lookup_providers") {
@@ -404,6 +408,14 @@ export function valueWords(path: string, v: ProfileValues): string {
     return providers.length ? providers.map(escapeControl).join(", ") : "none";
   }
   if (path === "forward_zones") return (value as string[]).length ? (value as string[]).map(escapeControl).join(", ") : "no forward zone";
+  if (path === "block" || path === "allow" || path === "trial_bundles") {
+    const ids = value as string[];
+    return ids.length ? ids.map(escapeControl).join(", ") : "none";
+  }
+  if (path === "lookup_providers") {
+    const list = value as ProfileValues["lookup_providers"];
+    return list.length ? list.map((a) => escapeControl(a.provider)).join(", ") : "none";
+  }
   if (value === null || value === undefined) return "—";
   if (say) return say(value as never);
   return typeof value === "string" || typeof value === "number" || typeof value === "boolean" ? String(value) : JSON.stringify(value);

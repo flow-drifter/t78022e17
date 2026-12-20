@@ -24,7 +24,7 @@
 // A bundle whose Explain could not be read makes everything after it unknown: the decision is
 // then "unknown", never a guess.
 import type { BuiltMatch, Explanation, ForwardZoneDef, ProfileDef } from "@/api/types";
-import { isIpAddress } from "@/lib/ip";
+import { isIpAddress, isIpv4Address, isIpv6Address } from "@/lib/ip";
 
 export type StepKind = "special_name" | "forward_zone" | "allow_bundle" | "block_bundle" | "trial_bundle" | "lookup";
 
@@ -153,14 +153,37 @@ export function outcomeName(outcome: unknown): string {
 }
 
 /**
+ * Whether a `host_mapping` outcome rewrites the reply rather than blocking: Core and Edge only
+ * rewrite a hosts mapping when the profile's `block_response` is `null_ip` and the mapped IPs
+ * contain an address matching the requested query family (`A` -> IPv4, `AAAA` -> IPv6).
+ */
+export function hostMappingRewrites(
+  outcome: unknown,
+  qtype: string | null | undefined = "A",
+  blockResponseType = "null_ip",
+): boolean {
+  if (blockResponseType !== "null_ip" || !outcome || typeof outcome !== "object") return false;
+  const ips = (outcome as { host_mapping?: unknown }).host_mapping;
+  if (!Array.isArray(ips)) return false;
+  const qt = (qtype || "A").toUpperCase();
+  if (qt === "A") return ips.some((ip) => typeof ip === "string" && isIpv4Address(ip));
+  if (qt === "AAAA") return ips.some((ip) => typeof ip === "string" && isIpv6Address(ip));
+  return false;
+}
+
+/**
  * Whether a rewrite or a host mapping answers with records. A `$dnsrewrite` that returns only an
  * error code, or NOERROR with nothing, is a refusal: core counts it as a block (logs/record.rs
  * `answered`), and so does a trial.
  */
-export function answersWithRecords(outcome: unknown): boolean {
+export function answersWithRecords(
+  outcome: unknown,
+  qtype: string | null | undefined = "A",
+  blockResponseType = "null_ip",
+): boolean {
   if (!outcome || typeof outcome !== "object") return false;
   const o = outcome as { host_mapping?: unknown; rewrite?: { cname?: unknown; rcode?: unknown; records?: unknown } };
-  if (Array.isArray(o.host_mapping)) return o.host_mapping.length > 0;
+  if (Array.isArray(o.host_mapping)) return hostMappingRewrites(outcome, qtype, blockResponseType);
   if (!o.rewrite || typeof o.rewrite !== "object") return false;
   if (typeof o.rewrite.cname === "string") return true;
   return Array.isArray(o.rewrite.records) && o.rewrite.records.length > 0;
@@ -274,11 +297,17 @@ export function previewFromLists(input: PreviewInput, lookups: LookupScope[] = [
       continue;
     }
     const o = outcomeName(e.outcome);
+    const blockResponseType = profile.block_response?.type ?? "null_ip";
     if (o === "block") {
       decision = { kind: "block", bundle: b };
       steps.push(bundleStep("block_bundle", b, "decides"));
-    } else if (o === "rewrite" || o === "host_mapping") {
-      decision = { kind: "replace", bundle: b, records: answersWithRecords(e.outcome) };
+    } else if (o === "host_mapping") {
+      decision = hostMappingRewrites(e.outcome, input.qtype, blockResponseType)
+        ? { kind: "replace", bundle: b, records: true }
+        : { kind: "block", bundle: b };
+      steps.push(bundleStep("block_bundle", b, "decides"));
+    } else if (o === "rewrite") {
+      decision = { kind: "replace", bundle: b, records: answersWithRecords(e.outcome, input.qtype, blockResponseType) };
       steps.push(bundleStep("block_bundle", b, "decides"));
     } else if (o === "exception") {
       exception ??= b;

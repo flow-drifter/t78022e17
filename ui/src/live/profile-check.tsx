@@ -144,7 +144,8 @@ function collectDecisionNotes(
   for (const caveat of preview.could_change) {
     if (
       caveat.includes("private-range address") ||
-      caveat.includes("checks every answer")
+      caveat.includes("checks every answer") ||
+      caveat.includes("verdict it already gave")
     ) {
       notes.push(caveat);
     }
@@ -204,13 +205,19 @@ function formatProfileDecision(params: {
         reason: decisiveMatchReason(decision.bundle, explanations, bundles, feeds),
         notes,
       };
-    case "replace":
+    case "replace": {
+      const trialHits = decision.records
+        ? steps
+            .filter((s) => s.step === "trial_bundle" && s.result === "would_block")
+            .map((s) => `${bundleName(s.id)} is on trial and would record a match for this rewritten answer.`)
+        : [];
       return {
         label: decision.records ? "Rewritten" : "Refused",
         tone: decision.records ? "amber" : "red",
         reason: decisiveMatchReason(decision.bundle, explanations, bundles, feeds),
-        notes,
+        notes: [...trialHits, ...notes],
       };
+    }
     case "unknown": {
       const err = explainErrors[decision.bundle];
       return {
@@ -433,6 +440,7 @@ export function profileCheckSnapshot(
     block: profile.block ?? [],
     trial_bundles: profile.trial_bundles ?? [],
     lookup_providers: profile.lookup_providers ?? [],
+    block_response: profile.block_response ?? null,
     private_reverse: profile.private_reverse ?? null,
     response_checks: profile.response_checks ?? null,
     zones: relevantZones,

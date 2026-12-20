@@ -496,6 +496,7 @@ function LiveInspectorContent({
   onRangeChange,
   go,
   dismiss,
+  guard,
 }: Readonly<{
   page: Page;
   id: string;
@@ -508,6 +509,7 @@ function LiveInspectorContent({
   onRangeChange: (next: TimeSpan) => void;
   go: Go;
   dismiss: () => void;
+  guard: (action: () => void) => void;
 }>) {
   switch (page) {
     case "queries":
@@ -574,6 +576,7 @@ function LiveInspectorContent({
           onRangeChange={onRangeChange}
           go={go}
           dismiss={dismiss}
+          guard={guard}
         />
       );
     case "bundles":
@@ -1567,6 +1570,7 @@ function LiveAuthenticatedShell({
           onRangeChange={setRange}
           go={go}
           dismiss={dismissInspector}
+          guard={guard}
         />
       </aside>
     ) : null;

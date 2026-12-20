@@ -9,7 +9,7 @@ import { qk } from "@/api/queries/keys";
 import { useAppendFeedLines } from "@/api/queries/lists";
 import type { BundleDef, BundleFeed, Explanation, FeedDef, LogRecord, ProfileDef } from "@/api/types";
 import { ruleFor, ruleReach, ruleSafe, type Action, type RuleReach } from "@/features/bundles/rule";
-import { outcomeName } from "@/features/check/preview";
+import { hostMappingRewrites, outcomeName } from "@/features/check/preview";
 import { escapeControl } from "@/lib/text";
 import { Choice, FactList, Note, PanelAction, UnavailableAction } from "../../console/primitives";
 import { timestamp } from "../../console/time";
@@ -158,20 +158,6 @@ function destinationMatchesContext(
   return { matches: true, uncovered: [] };
 }
 
-function hostMappingRewrites(
-  blockResponseType: string,
-  qtype: string | null | undefined,
-  outcome: unknown,
-): boolean {
-  if (blockResponseType !== "null_ip" || !outcome || typeof outcome !== "object") return false;
-  const ips = (outcome as { host_mapping?: unknown }).host_mapping;
-  if (!Array.isArray(ips)) return false;
-  const qt = (qtype || "A").toUpperCase();
-  if (qt === "A") return ips.some((ip) => typeof ip === "string" && !ip.includes(":"));
-  if (qt === "AAAA") return ips.some((ip) => typeof ip === "string" && ip.includes(":"));
-  return false;
-}
-
 function activeRewriteKind(
   blockResponseType: string,
   qtype: string | null | undefined,
@@ -179,7 +165,7 @@ function activeRewriteKind(
 ): "rewrite" | "host_mapping" | null {
   const kind = outcomeName(outcome);
   if (kind === "rewrite") return "rewrite";
-  if (kind === "host_mapping" && hostMappingRewrites(blockResponseType, qtype, outcome)) {
+  if (kind === "host_mapping" && hostMappingRewrites(outcome, qtype, blockResponseType)) {
     return "host_mapping";
   }
   return null;

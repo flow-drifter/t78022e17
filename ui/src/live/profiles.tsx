@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowUpRight, Copy, MonitorSmartphone, Network, Plus, Route, ShieldCheck, Radar, X } from "lucide-react";
 import { ApiError, StaleEntity, errorMessage } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
@@ -18,7 +18,7 @@ import type {
   UpstreamGroupDef,
 } from "@/api/types";
 import { encryptedDns } from "@/features/network/edge-dns";
-import { mergeIntents } from "@/features/lists/inherit";
+import { mergeIntents, overlapsOf, sameJson } from "@/features/lists/inherit";
 import { withValueAt } from "@/features/lists/value";
 import {
   COLOURS,
@@ -30,6 +30,7 @@ import {
   nextColour,
   overridesOf,
   profileWarnings,
+  replacedLine,
   validateProfile,
   valuesOf,
   withOverride,
@@ -150,16 +151,70 @@ function normalizeProfileForSubmit(
   };
 }
 
-function mapProfileSaveFailure(e: unknown): {
-  conflict?: string;
+interface ProfileConflictState {
+  message: string;
+  overlapLines: string[];
+  hasCurrent: boolean;
+}
+
+function formatConflictOverlaps(
+  current: ResolvedView,
+  baseStored: unknown,
+  mineBody: ProfileDef,
+  mineValues: ProfileValues,
+): string[] {
+  if (!isPlainObject(current.stored)) return [];
+  const currentStored = withoutSystem(current.stored);
+  const paths = overlapsOf(baseStored, mineBody, currentStored, PROFILE_LAYERS);
+  if (paths.length === 0) return [];
+  const theirsEffective = isPlainObject(current.effective)
+    ? (current.effective as Partial<ProfileDef>)
+    : (currentStored as Partial<ProfileDef>);
+  const theirsValues = valuesOf(theirsEffective, overridesOf(currentStored));
+  return paths.map((path) => replacedLine(path, mineValues, theirsValues));
+}
+
+function mapProfileSaveFailure(
+  e: unknown,
+  ctx: {
+    isNew: boolean;
+    baseStored: unknown;
+    mineBody: ProfileDef;
+    mineValues: ProfileValues;
+  },
+): {
+  conflict?: ProfileConflictState;
   fields?: Record<string, string>;
   message: string;
 } {
-  if (e instanceof StaleEntity || (e instanceof ApiError && e.status === 409 && e.code !== "dataset_replaced")) {
-    const message = errorMessage(e);
-    return { conflict: message, message };
-  }
   const fb = mapWriteError(e);
+  if (fb.datasetReplaced) {
+    return { message: fb.message };
+  }
+  if (ctx.isNew && e instanceof ApiError && e.status === 409) {
+    return {
+      fields: { id: fb.message },
+      message: fb.message,
+    };
+  }
+  if (e instanceof StaleEntity) {
+    const current = e.current as ResolvedView | undefined;
+    const overlapLines = current
+      ? formatConflictOverlaps(current, ctx.baseStored, ctx.mineBody, ctx.mineValues)
+      : [];
+    const message = errorMessage(e);
+    return {
+      conflict: { message, overlapLines, hasCurrent: Boolean(current && isPlainObject(current.stored)) },
+      message,
+    };
+  }
+  if (!ctx.isNew && e instanceof ApiError && e.status === 409 && e.code === "intent_changed") {
+    const message = fb.message;
+    return {
+      conflict: { message, overlapLines: [], hasCurrent: false },
+      message,
+    };
+  }
   const fields: Record<string, string> = { ...fb.fields };
   for (const issue of fb.issues ?? []) {
     if (issue.severity !== "error") continue;
@@ -642,7 +697,7 @@ async function composeProfileUpdate(
   const currentRevision = current.revision ?? null;
   if (
     !forceOverwrite &&
-    (!currentRevision || currentRevision !== baseRevision || !deepEqual(currentStored, baseStored))
+    (!currentRevision || currentRevision !== baseRevision || !sameJson(currentStored, baseStored))
   ) {
     throw new StaleEntity(current);
   }
@@ -813,6 +868,187 @@ function buildInitialValues(params: {
   return valuesOf(effectiveSource, overridesOf(loadedStored));
 }
 
+function describeBindingState(state: string): string | null {
+  switch (state) {
+    case "controller_changed":
+      return "controller replaced";
+    case "no_snapshot":
+      return "no inventory read";
+    case "object_missing":
+      return "network missing";
+    case "object_disabled":
+      return "network disabled";
+    case "needs_network_profile":
+      return "needs network default";
+    default:
+      return null;
+  }
+}
+
+function ProfileDeleteAction({
+  profileId,
+  profileName,
+  encryptedDnsCtx,
+  deleteProfile,
+  onDeleted,
+}: Readonly<{
+  profileId: string;
+  profileName: string;
+  encryptedDnsCtx?: ProfileEncryptedDnsContext;
+  deleteProfile: ReturnType<typeof useDeleteEntity>;
+  onDeleted: () => void;
+}>) {
+  const usage = encryptedDnsCtx?.usage;
+  const usagePending = encryptedDnsCtx?.usagePending ?? false;
+  const usageFetching = encryptedDnsCtx?.usageFetching ?? false;
+  const usageHasData = encryptedDnsCtx?.usageHasData ?? Boolean(usage);
+  const usageError = encryptedDnsCtx?.usageError;
+  const onRetryUsage = encryptedDnsCtx?.onRetryUsage;
+  const bindings = usage?.bindings ?? [];
+  const membersCount = usage?.members.length ?? 0;
+  const objectsCount = usage?.objects.length ?? 0;
+  const safeId = escapeControl(profileId);
+  const safeName = escapeControl(profileName || profileId);
+
+  const loadingUsage = usagePending && !usageHasData;
+  const usageFailed = Boolean(usageError);
+  const blockedByBindings = usageHasData && bindings.length > 0;
+  const submitDisabled = loadingUsage || usageFailed || blockedByBindings;
+
+  return (
+    <div className="delete-row">
+      <Action
+        danger
+        deletesRecord
+        submitDisabled={submitDisabled}
+        label="Delete profile"
+        title="Delete this profile?"
+        submit="Delete profile"
+        apply={async () => {
+          try {
+            await deleteProfile.mutateAsync(profileId);
+            onDeleted();
+          } catch (e) {
+            onRetryUsage?.();
+            throw new Error(mapWriteError(e).message, { cause: e });
+          }
+        }}
+      >
+        {loadingUsage && (
+          <p>Checking network bindings for <strong>{safeName}</strong> before deletion…</p>
+        )}
+        {usageFailed && !usageHasData && (
+          <ReadErrorNote
+            title="Could not check network bindings"
+            prefix="Delete is disabled until network dependencies can be checked. "
+            error={usageError}
+            retrying={usageFetching}
+            onRetry={() => onRetryUsage?.()}
+          />
+        )}
+        {usageFailed && usageHasData && (
+          <ReadErrorNote
+            title="Could not refresh network bindings"
+            prefix="Showing last loaded bindings; retry before deleting this profile. "
+            error={usageError}
+            retrying={usageFetching}
+            onRetry={() => onRetryUsage?.()}
+          />
+        )}
+        {blockedByBindings && (
+          <Note severity="warning" title="Assigned to networks">
+            <p>
+              <strong>{safeName}</strong> cannot be deleted while{" "}
+              {bindings.length === 1 ? "this network binding" : `these ${fmt(bindings.length)} network bindings`}{" "}
+              still reference it. Change or remove them in Networks first:
+            </p>
+            <ul className="plain-list">
+              {bindings.map((b) => {
+                const label = escapeControl(b.name || b.name_at_bind || b.object);
+                const role = b.additional ? "Additional" : "Default";
+                const inactive = b.state === "active" ? null : describeBindingState(b.state);
+                return (
+                  <li key={`${b.edge}:${b.object}:${b.additional ? "add" : "def"}`}>
+                    <strong>{label}</strong> ({escapeControl(b.edge)} · {role}
+                    {inactive ? ` · ${inactive}` : ""})
+                  </li>
+                );
+              })}
+            </ul>
+          </Note>
+        )}
+        {!loadingUsage && !usageFailed && !blockedByBindings && (
+          <>
+            <p>
+              Delete <strong>{safeName}</strong> permanently? This cannot be undone.
+            </p>
+            <p>
+              Core will queue removal of managed UniFi client groups and device tags (
+              <code>Picket:Default:{safeId}</code> and <code>Picket:Allow:{safeId}</code>) on connected controllers
+              {objectsCount > 0 ? ` (${fmt(objectsCount)} controller ${objectsCount === 1 ? "object" : "objects"})` : ""}
+              {membersCount > 0
+                ? `, removing this profile assignment from ${fmt(membersCount)} ${membersCount === 1 ? "client/device" : "clients/devices"}`
+                : ""}
+              .
+            </p>
+          </>
+        )}
+      </Action>
+    </div>
+  );
+}
+
+function ProfileConflictBanner({
+  conflict,
+  overwriting,
+  onReload,
+  onOverwrite,
+}: Readonly<{
+  conflict: ProfileConflictState;
+  overwriting: boolean;
+  onReload?: () => void;
+  onOverwrite: () => void;
+}>) {
+  return (
+    <Note severity="warning" title="Profile changed elsewhere">
+      <p>{conflict.message}</p>
+      {conflict.overlapLines.length > 0 && (
+        <>
+          <p>Saving yours over it will replace these overlapping settings:</p>
+          <ul className="plain-list">
+            {conflict.overlapLines.map((line) => (
+              <li key={line}>{line}</li>
+            ))}
+          </ul>
+        </>
+      )}
+      {conflict.hasCurrent && conflict.overlapLines.length === 0 && (
+        <p>Your edits do not overlap with what changed elsewhere; saving yours over it will keep the unrelated changes.</p>
+      )}
+      <div className="live-banner-actions">
+        {onReload && (
+          <button
+            type="button"
+            className="action secondary"
+            disabled={overwriting}
+            onClick={onReload}
+          >
+            Reload
+          </button>
+        )}
+        <button
+          type="button"
+          className="action primary"
+          disabled={overwriting}
+          onClick={onOverwrite}
+        >
+          {overwriting ? "Saving…" : "Save mine over it"}
+        </button>
+      </div>
+    </Note>
+  );
+}
+
 function ProfileEditorForm({
   profile,
   resolved,
@@ -894,7 +1130,10 @@ function ProfileEditorForm({
   const [dnsTouched, setDnsTouched] = useState(false);
   const [draft, setDraft] = useState<ProfileDraft | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
-  const [conflict, setConflict] = useState<string | null>(null);
+  const [conflict, setConflict] = useState<ProfileConflictState | null>(null);
+  const [saveError, setSaveError] = useState("");
+  const [overwriting, setOverwriting] = useState(false);
+  const overwritePendingRef = useRef(false);
 
   const activeValues = useMemo(() => {
     const base = draft?.values ?? initialValues;
@@ -930,6 +1169,7 @@ function ProfileEditorForm({
 
   function updateValues(updater: (cur: ProfileValues) => ProfileValues, clearKeys: readonly string[] = []) {
     if (clearKeys.length > 0) clearErrorsFor(clearKeys);
+    if (saveError) setSaveError("");
     setDraft((prev) => {
       const base: ProfileDraft = prev ?? {
         baseRevision: loadedRevision,
@@ -978,7 +1218,8 @@ function ProfileEditorForm({
 
   async function submit(forceOverwrite = false) {
     setFieldErrors({});
-    setConflict(null);
+    setSaveError("");
+    if (!forceOverwrite) setConflict(null);
     const normalized = normalizeProfileForSubmit(activeValues, initialValues, isNew);
     const finalId = normalized.id;
 
@@ -1003,6 +1244,7 @@ function ProfileEditorForm({
       if (isNew) {
         await saveProfile.mutateAsync({ body: mineBody });
         setDraft(null);
+        setConflict(null);
         notify(createdMessage);
         go("profiles", finalId);
         return;
@@ -1016,12 +1258,32 @@ function ProfileEditorForm({
         compose: () => composeProfileUpdate(finalId, mineBody, baseRevision, baseStored, forceOverwrite),
       });
       setDraft(null);
+      setConflict(null);
       notify("Profile saved");
     } catch (e) {
-      const failure = mapProfileSaveFailure(e);
+      const failure = mapProfileSaveFailure(e, {
+        isNew,
+        baseStored,
+        mineBody,
+        mineValues: normalized,
+      });
       if (failure.conflict) setConflict(failure.conflict);
       if (failure.fields) setFieldErrors(failure.fields);
       throw new Error(failure.message, { cause: e });
+    }
+  }
+
+  async function handleOverwrite() {
+    if (overwritePendingRef.current) return;
+    overwritePendingRef.current = true;
+    setOverwriting(true);
+    try {
+      await submit(true);
+    } catch (e) {
+      setSaveError(errorMessage(e));
+    } finally {
+      overwritePendingRef.current = false;
+      setOverwriting(false);
     }
   }
 
@@ -1049,32 +1311,28 @@ function ProfileEditorForm({
   return (
     <>
       {conflict && (
-        <Note severity="warning" title="Profile changed elsewhere">
-          <p>{conflict}</p>
-          <div className="live-banner-actions">
-            {onReloadResolved && (
-              <button
-                type="button"
-                className="action secondary"
-                onClick={() => {
+        <ProfileConflictBanner
+          conflict={conflict}
+          overwriting={overwriting}
+          onReload={
+            onReloadResolved
+              ? () => {
                   onReloadResolved();
                   setDraft(null);
                   setFieldErrors({});
                   setConflict(null);
-                }}
-              >
-                Reload
-              </button>
-            )}
-            <button type="button" className="action primary" onClick={() => void submit(true)}>
-              Save mine over it
-            </button>
-          </div>
-        </Note>
+                  setSaveError("");
+                }
+              : undefined
+          }
+          onOverwrite={() => void handleOverwrite()}
+        />
       )}
       <InlineEdit
         dirty={dirty}
         unsaved={hasChanges}
+        submitDisabled={overwriting}
+        error={saveError}
         cancel={() => {
           if (isNew) {
             dismiss();
@@ -1083,6 +1341,7 @@ function ProfileEditorForm({
           setDraft(null);
           setFieldErrors({});
           setConflict(null);
+          setSaveError("");
         }}
         apply={() => submit(false)}
         submit={isNew ? "Create profile" : "Apply Changes"}
@@ -1324,28 +1583,17 @@ function ProfileEditorForm({
       )}
 
       {!isNew && profile && !profile.system && (
-        <div className="delete-row">
-          <Action
-            danger
-            label="Delete profile"
-            title="Delete this profile?"
-            submit="Delete profile"
-            apply={async () => {
-              try {
-                await deleteProfile.mutateAsync(initialValues.id);
-                go("profiles");
-                notify("Profile deleted");
-              } catch (e) {
-                throw new Error(mapWriteError(e).message, { cause: e });
-              }
-            }}
-          >
-            <p>
-              Delete <strong>{escapeControl(initialValues.name || initialValues.id)}</strong>? Core refuses deletion while any
-              network binding still references this profile.
-            </p>
-          </Action>
-        </div>
+        <ProfileDeleteAction
+          profileId={initialValues.id}
+          profileName={initialValues.name}
+          encryptedDnsCtx={encryptedDnsCtx}
+          deleteProfile={deleteProfile}
+          onDeleted={() => {
+            setDraft(null);
+            go("profiles");
+            notify("Profile deleted");
+          }}
+        />
       )}
     </>
   );
@@ -1491,42 +1739,53 @@ function ProfileSettingsTabContent({
   go: Go;
   dismiss: () => void;
 }>) {
-  if (resolvedQuery.isPending) return <p data-settings-loading="true">Loading profile settings…</p>;
-  if (resolvedQuery.error) {
+  if (resolvedQuery.isPending) {
+    return <p data-settings-loading="true">Loading profile settings…</p>;
+  }
+  if (resolvedQuery.error && !resolvedQuery.data) {
     return (
-      <Note severity="critical" title="Could not load profile settings">
-        <p>{errorMessage(resolvedQuery.error)}</p>
-        <div className="live-banner-actions">
-          <button type="button" className="action secondary" onClick={() => void resolvedQuery.refetch()}>
-            Retry
-          </button>
-        </div>
-      </Note>
+      <ReadErrorNote
+        title="Could not load profile settings"
+        error={resolvedQuery.error}
+        retrying={resolvedQuery.isFetching}
+        onRetry={() => void resolvedQuery.refetch()}
+      />
     );
   }
   return (
-    <ProfileEditorForm
-      key={profile.id ?? profileId}
-      profile={profile}
-      resolved={resolvedQuery.data}
-      onReloadResolved={() => void resolvedQuery.refetch()}
-      isNew={false}
-      existingProfiles={existingProfiles}
-      groups={groups}
-      bundles={bundles}
-      zones={zones}
-      zonesPending={zonesPending}
-      zonesError={zonesError}
-      onRetryZones={onRetryZones}
-      providers={providers}
-      providersPending={providersPending}
-      providersError={providersError}
-      onRetryProviders={onRetryProviders}
-      encryptedDnsCtx={encryptedDnsCtx}
-      onDuplicate={onDuplicate}
-      go={go}
-      dismiss={dismiss}
-    />
+    <>
+      {Boolean(resolvedQuery.error) && (
+        <ReadErrorNote
+          title="Could not refresh profile settings"
+          prefix="Showing last loaded settings. "
+          error={resolvedQuery.error}
+          retrying={resolvedQuery.isFetching}
+          onRetry={() => void resolvedQuery.refetch()}
+        />
+      )}
+      <ProfileEditorForm
+        key={profile.id ?? profileId}
+        profile={profile}
+        resolved={resolvedQuery.data}
+        onReloadResolved={() => void resolvedQuery.refetch()}
+        isNew={false}
+        existingProfiles={existingProfiles}
+        groups={groups}
+        bundles={bundles}
+        zones={zones}
+        zonesPending={zonesPending}
+        zonesError={zonesError}
+        onRetryZones={onRetryZones}
+        providers={providers}
+        providersPending={providersPending}
+        providersError={providersError}
+        onRetryProviders={onRetryProviders}
+        encryptedDnsCtx={encryptedDnsCtx}
+        onDuplicate={onDuplicate}
+        go={go}
+        dismiss={dismiss}
+      />
+    </>
   );
 }
 
@@ -1829,6 +2088,7 @@ export function LiveProfileInspector({
   onRangeChange,
   go,
   dismiss,
+  guard,
 }: Readonly<{
   profileId: string;
   tab: string;
@@ -1837,6 +2097,7 @@ export function LiveProfileInspector({
   onRangeChange: (next: TimeSpan) => void;
   go: Go;
   dismiss: () => void;
+  guard?: (action: () => void) => void;
 }>) {
   const isNew = profileId === CREATE_ID;
   const [duplicateFrom, setDuplicateFrom] = useState<DuplicateSeed | null>(null);
@@ -1867,12 +2128,20 @@ export function LiveProfileInspector({
     onRetrySettings: () => void settingsQuery.refetch(),
     usage,
     usagePending: usageQuery.isPending,
+    usageFetching: usageQuery.isFetching,
+    usageHasData: usageQuery.data !== undefined,
     usageError: usageQuery.error,
     onRetryUsage: () => void usageQuery.refetch(),
   };
 
   if (isNew || duplicateFrom) {
-    const closeDraft = duplicateFrom ? () => setDuplicateFrom(null) : dismiss;
+    const closeDraft = duplicateFrom
+      ? () => {
+          const close = () => setDuplicateFrom(null);
+          if (guard) guard(close);
+          else close();
+        }
+      : dismiss;
     return (
       <ProfileDraftPanel
         duplicateFrom={duplicateFrom}

@@ -16,6 +16,8 @@ export interface ProfileEncryptedDnsContext {
   onRetrySettings: () => void;
   usage: ProfileUsage | undefined;
   usagePending: boolean;
+  usageFetching?: boolean;
+  usageHasData?: boolean;
   usageError: unknown;
   onRetryUsage: () => void;
 }
