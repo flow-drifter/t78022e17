@@ -32,7 +32,7 @@ import { useEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
 import { useFlushLookupProvider, useLookupProviderStatus } from "@/api/queries/lookups";
-import { useKnownDevices, useUnifiNetworks } from "@/api/queries/unifi";
+import { useControllerStatus, useKnownDevices, useUnifiNetworks } from "@/api/queries/unifi";
 import type {
   Alert,
   AlertCounts,
@@ -2892,6 +2892,8 @@ export function LiveAlertInspector({
 }>) {
   const { notify } = useLiveSession();
   const edgesQuery = useEdges();
+  // Recorded evidence stays fixed, but its verified device links follow current inventory.
+  useControllerStatus();
   const knownDevicesQuery = useKnownDevices();
   const kindsQuery = useAlertKinds();
   const openAlertsQuery = useOpenAlertsPreview(100);

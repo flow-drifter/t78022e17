@@ -157,6 +157,151 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     vi.restoreAllMocks();
   });
 
+  it("keeps both drafts through failed refreshes and requires a fresh preview after retry (#1423)", async () => {
+    const routes = baseNetworkRoutes({
+      bindings: () => [makeBinding({ id: "b1", profile: "home" })],
+      extra: [{
+        method: "POST",
+        path: "/unifi/preview",
+        body: { bindings: [], edges: [{ edge: "e1", token: "e1:lan:token", changes: [] }] },
+      }],
+    });
+    mockApi(routes);
+    const { qc } = renderLive("/networks/e1%3Alan/settings");
+    const panel = within(await screen.findByRole("tabpanel", { name: "Settings" }));
+    await panel.findByText("Home Safe");
+    await selectChoice("Default profile", "Kids Strict");
+    await selectChoice("Destination firewall", "Monitor");
+    fireEvent.click(panel.getByRole("button", { name: "Preview changes" }));
+    await panel.findByText(/Preview ready/);
+
+    routes.unshift({
+      method: "GET",
+      path: /^\/(profiles|unifi\/(networks|bindings|network-policies))$/,
+      status: 503,
+      body: { error: { code: "unavailable", message: "Unavailable" } },
+    });
+    await qc.invalidateQueries({ queryKey: ["config", "profiles"] });
+    await panel.findByText("Showing last loaded profiles");
+    expect(panel.getByRole("button", { name: "Preview changes" })).toBeDisabled();
+    expect(panel.getByRole("button", { name: "Apply assignment" })).toBeDisabled();
+    expect(panel.getByRole("button", { name: "Save policy" })).toBeEnabled();
+
+    await qc.invalidateQueries({ queryKey: ["unifi"] });
+    await waitFor(() => expect(panel.getAllByRole("button", { name: "Retry" })).toHaveLength(4));
+    expect(panel.getByRole("combobox", { name: "Default profile" })).toHaveTextContent("Kids Strict");
+    expect(panel.getByRole("combobox", { name: "Destination firewall" })).toHaveTextContent("Monitor");
+    expect(document.querySelectorAll("[data-unsaved]")).toHaveLength(2);
+    expect(panel.getByRole("button", { name: "Save policy" })).toBeDisabled();
+    expect(panel.getByRole("button", { name: "Preview changes" })).toBeDisabled();
+    expect(panel.getByRole("button", { name: "Apply assignment" })).toBeDisabled();
+
+    routes.shift();
+    for (const button of panel.getAllByRole("button", { name: "Retry" })) fireEvent.click(button);
+    await waitFor(() => expect(panel.queryByRole("button", { name: /Retry/ })).not.toBeInTheDocument());
+    expect(panel.getByRole("combobox", { name: "Default profile" })).toHaveTextContent("Kids Strict");
+    expect(panel.getByRole("combobox", { name: "Destination firewall" })).toHaveTextContent("Monitor");
+    expect(panel.getByRole("button", { name: "Save policy" })).toBeEnabled();
+    expect(panel.queryByText(/Preview ready/)).not.toBeInTheDocument();
+    expect(panel.getByRole("button", { name: "Apply assignment" })).toBeDisabled();
+    fireEvent.click(panel.getByRole("button", { name: "Preview changes" }));
+    await panel.findByText(/Preview ready/);
+    expect(panel.getByRole("button", { name: "Apply assignment" })).toBeEnabled();
+  });
+
+  it("only reports missing related profiles after a successful read (#1423)", async () => {
+    let failed = true;
+    mockApi(baseNetworkRoutes({
+      bindings: () => [
+        makeBinding({ id: "b1", profile: "home" }),
+        makeBinding({ id: "b2", profile: "kids", additional: true }),
+      ],
+      profiles: () => failed
+        ? reply(503, { error: { code: "unavailable", message: "Unavailable" } })
+        : { items: [], next_cursor: null },
+    }));
+    renderLive("/networks/e1%3Alan");
+    const panel = within(await screen.findByRole("tabpanel", { name: "Overview" }));
+    await panel.findByText("Could not load profiles");
+    expect(panel.getByText("Related").closest("section")).toHaveTextContent(/profiles unavailable/i);
+    expect(panel.queryByText(/no longer present in Core/)).not.toBeInTheDocument();
+    failed = false;
+    fireEvent.click(panel.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(panel.getAllByText(/no longer present in Core/)).toHaveLength(2));
+  });
+
+  it("can remove just a missing additional profile and reconfirm the default after a refresh failure", async () => {
+    const routes = baseNetworkRoutes({
+      bindings: () => [
+        makeBinding({ id: "b1", profile: "home", state: "controller_changed" }),
+        makeBinding({ id: "b2", profile: "gone", state: "controller_changed", additional: true }),
+      ],
+      extra: [{
+        method: "POST",
+        path: "/unifi/preview",
+        body: { bindings: [], edges: [{ edge: "e1", token: "e1:lan:token", changes: [] }] },
+      }],
+    });
+    const api = mockApi(routes);
+    const { qc } = renderLive("/networks/e1%3Alan");
+    const overview = within(await screen.findByRole("tabpanel", { name: "Overview" }));
+    await overview.findByText(/no longer present in Core/);
+    routes.unshift({ method: "GET", path: "/profiles", status: 503, body: { error: { code: "unavailable", message: "Unavailable" } } });
+    await qc.invalidateQueries({ queryKey: ["config", "profiles"] });
+    await overview.findByText("Showing last loaded profiles");
+    expect(overview.getByRole("link", { name: /Home Safe/ })).toHaveAttribute("href", "/profiles/home");
+    expect(overview.queryByText(/no longer present in Core/)).not.toBeInTheDocument();
+    routes.shift();
+    fireEvent.click(overview.getByRole("button", { name: "Retry" }));
+    await overview.findByText(/no longer present in Core/);
+    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+    expect(screen.getByRole("button", { name: "Preview confirmation" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("checkbox", { name: "gone (missing profile)" }));
+    fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
+    await screen.findByText(/Preview ready/);
+    expect(api.calls.find((c) => c.path === "/unifi/preview")?.body).toEqual({
+      upsert: [expect.objectContaining({ id: "b1", profile: "home", additional: false })],
+      delete: ["b2"],
+    });
+  });
+
+  it.each(["missing", "unavailable"])("waits for profiles and allows explicit removal when %s (#1423)", async (state) => {
+    const profiles = deferred<unknown>();
+    const api = mockApi(baseNetworkRoutes({
+      bindings: () => [
+        makeBinding({ id: "b1", profile: "home", state: "controller_changed" }),
+        makeBinding({ id: "b2", profile: "kids", additional: true }),
+      ],
+      profiles: () => profiles.promise,
+      extra: [{
+        method: "POST",
+        path: "/unifi/preview",
+        body: { bindings: [], edges: [{ edge: "e1", token: "e1:lan:token", changes: [] }] },
+      }],
+    }));
+    renderLive("/networks/e1%3Alan/settings");
+    const combo = await screen.findByRole("combobox", { name: "Default profile" });
+    expect(combo).toBeDisabled();
+    expect(combo).not.toHaveTextContent("missing profile");
+    expect(screen.getByText("Loading profiles…")).toBeInTheDocument();
+    if (state === "missing") {
+      profiles.resolve({ items: [], next_cursor: null });
+      await waitFor(() => expect(combo).toHaveTextContent("home (missing profile)"));
+    } else {
+      profiles.resolve(reply(503, { error: { code: "unavailable", message: "Unavailable" } }));
+      await screen.findByText("Could not load profiles");
+      expect(combo).not.toHaveTextContent("missing profile");
+    }
+    expect(screen.getByRole("button", { name: /Preview/ })).toBeDisabled();
+    await selectChoice("Default profile", "Unmanaged (no network profile)");
+    fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
+    await screen.findByText(/Preview ready/);
+    expect(api.calls.find((c) => c.path === "/unifi/preview")?.body).toEqual({
+      upsert: [],
+      delete: ["b2", "b1"],
+    });
+  });
+
   it("sends typed global firewall scope, hides inapplicable controls, and displays existing global policies (#1167)", async () => {
     let savedPolicy: Record<string, unknown> = {
       network: "lan",
