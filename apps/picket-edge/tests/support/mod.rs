@@ -132,6 +132,8 @@ pub struct MockState {
     pub heartbeats: Vec<Heartbeat>,
     pub logs: Vec<serde_json::Value>,
     pub log_batches: usize,
+    /// Total `POST /v1/logs` attempts received (including non-200 responses).
+    pub log_attempts: usize,
     /// The edge's manifest (`configs/<fp>.json`); `None` → 404.
     pub config: Option<Vec<u8>>,
     /// The configs and secrets envelopes manifests name, by id (`configs/<fp>/<id>.json`,
@@ -141,6 +143,10 @@ pub struct MockState {
     pub config_id: Option<String>,
     /// Answer 403 to config fetches.
     pub forbid_config: bool,
+    /// Answer 503 with Retry-After to config manifest fetches (`/objects/configs/<fp>.json`).
+    pub config_unavailable: bool,
+    /// Override HTTP status returned for `GET /v1/session` instead of upgrading (e.g. 503 or 403).
+    pub session_status: Option<u16>,
     /// Each config fetch's `If-None-Match` header.
     pub fetches: Vec<Option<String>>,
     config_steps: Option<mpsc::UnboundedSender<ConfigFetch>>,
@@ -478,6 +484,21 @@ fn resp(status: u16, body: impl Into<Bytes>) -> Response<Body> {
         .unwrap()
 }
 
+fn registration_status_resp(status: u16) -> Response<Body> {
+    if status == 503 {
+        Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::RETRY_AFTER, "5")
+            .body(Full::new(Bytes::from_static(
+                br#"{"error":{"code":"unavailable","message":"the edge's registration can't be checked now; retry later"}}"#,
+            )))
+            .unwrap()
+    } else {
+        resp(status, "")
+    }
+}
+
 fn manifest_response(cfg: Vec<u8>, inm: Option<&str>) -> Response<Body> {
     let id = picket_api::ids::object_id(&cfg);
     let unchanged = inm == Some(&id);
@@ -501,6 +522,9 @@ async fn handle(
 ) -> Result<Response<Body>, std::convert::Infallible> {
     let path = req.uri().path().to_owned();
     if path == "/v1/session" {
+        if let Some(code) = st.lock().unwrap().session_status {
+            return Ok(registration_status_resp(code));
+        }
         let key = req
             .headers()
             .get("sec-websocket-key")
@@ -540,13 +564,14 @@ async fn handle(
         }
         let (code, steps) = {
             let mut s = st.lock().unwrap();
+            s.log_attempts += 1;
             (
                 s.log_script.pop_front().unwrap_or(s.log_default),
                 s.log_steps.clone(),
             )
         };
         if code != 200 {
-            return Ok(resp(code, ""));
+            return Ok(registration_status_resp(code));
         }
         let mut parsed = Vec::new();
         let mut max = 0;
@@ -606,11 +631,17 @@ async fn handle(
                     Some(steps) => (Some(steps), None),
                     None => {
                         s.fetches.push(inm.clone());
-                        (None, Some((s.forbid_config, s.config.clone())))
+                        (
+                            None,
+                            Some((s.forbid_config, s.config_unavailable, s.config.clone())),
+                        )
                     }
                 }
             };
-            if let Some((forbidden, config)) = ungated {
+            if let Some((forbidden, unavailable, config)) = ungated {
+                if unavailable {
+                    return Ok(registration_status_resp(503));
+                }
                 if forbidden {
                     return Ok(resp(403, ""));
                 }
@@ -631,6 +662,9 @@ async fn handle(
             }
             let mut s = st.lock().unwrap();
             s.fetches.push(inm.clone());
+            if s.config_unavailable {
+                return Ok(registration_status_resp(503));
+            }
             if s.forbid_config {
                 return Ok(resp(403, ""));
             }

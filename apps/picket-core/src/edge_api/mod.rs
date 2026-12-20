@@ -307,10 +307,10 @@ impl PinnedRegistration {
 }
 
 /// Refuses a request whose key is no longer registered for its edge (a key replaced or an edge
-/// deleted while the connection was open; api.md §1), and hands the handler the registration the
-/// request was pinned to ([`PinnedRegistration`]). When that can't be told (the registry doesn't
-/// vouch for the key and core.db can't be read), a CSR is asked to retry (`503` with
-/// `Retry-After`, [`api::registration_unknown`]); every other request is refused as before.
+/// deleted while the connection was open), and hands the handler the registration the request was
+/// pinned to ([`PinnedRegistration`]). When that can't be told (the registry doesn't vouch for the
+/// key and core.db can't be read, or not in time for a CSR), the request is asked to retry (`503`
+/// with `Retry-After`, [`api::registration_unknown`]).
 async fn still_pinned(
     axum::extract::State(state): axum::extract::State<SharedState>,
     mut req: axum::extract::Request,
@@ -347,8 +347,8 @@ async fn still_pinned(
     };
     match pin {
         Pin::Held => {}
-        Pin::Unknown if csr => return api::registration_unknown(),
-        Pin::Gone | Pin::Unknown => return StatusCode::FORBIDDEN.into_response(),
+        Pin::Unknown => return api::registration_unknown(),
+        Pin::Gone => return StatusCode::FORBIDDEN.into_response(),
     }
     req.extensions_mut().insert(registration);
     next.run(req).await
