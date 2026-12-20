@@ -36,7 +36,7 @@ export interface QueueHealthRow {
   waitingReason: WaitingReason | null;
   statusLabel: string;
   /** What to check for the waiting reason, when its term has one. */
-  statusHelp: string | null;
+  statusHelp: string | undefined;
   ready: number;
   delayed: number;
   inFlight: number;
@@ -163,7 +163,7 @@ export function summarizeBackgroundQueues(
     const statusLabel = waitingReason
       ? label(QUEUE_WAIT, waitingReason)
       : label(QUEUE_STATE, row.status.state);
-    const statusHelp = waitingReason ? (term(QUEUE_WAIT, waitingReason).help ?? null) : null;
+    const statusHelp = term(QUEUE_WAIT, waitingReason).help;
 
     const droppedByReason: [string, string, number][] = Object.entries(row.dropped.by_reason)
       .filter(([, count]) => count > 0)

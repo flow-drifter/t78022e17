@@ -118,7 +118,7 @@ describe("summarizeBackgroundQueues", () => {
     expect(lookupRow.needsIntervention).toBe(true);
     expect(lookupRow.interventionReasons).toEqual(["4 dropped after retries"]);
     // Only the DNSSEC wait carries help: every other row, waiting or not, has none.
-    expect(summary.rows.filter((r) => r.id !== "dnssec").map((r) => r.statusHelp)).toEqual([null, null, null, null]);
+    expect(summary.rows.filter((r) => r.id !== "dnssec").map((r) => r.statusHelp)).toEqual([undefined, undefined, undefined, undefined]);
 
     // The DNSSEC wait names the edge policies that block Core's DoT/DoH and the setup guide.
     const dnssecHelp = summary.rows.find((r) => r.id === "dnssec")!.statusHelp;
