@@ -1936,6 +1936,164 @@ function EvidenceRefreshError({
   );
 }
 
+function EvidenceSummarySection({
+  count,
+  retainedTotal,
+  loadedCount,
+  answersCount,
+  hasAnyEvidence,
+  keepsEvidence,
+  showNoCopyCheckNotice,
+}: Readonly<{
+  count: number;
+  retainedTotal: number;
+  loadedCount: number;
+  answersCount: number;
+  hasAnyEvidence: boolean;
+  keepsEvidence: boolean | undefined;
+  showNoCopyCheckNotice: boolean;
+}>) {
+  return (
+    <Section title="Evidence summary">
+      <FactList
+        rows={[
+          { label: "Total occurrences", value: fmt(count) },
+          { label: "Retained copies", value: fmt(retainedTotal) },
+          { label: "Loaded copies", value: `${fmt(loadedCount)} of ${fmt(retainedTotal)}` },
+          ...(answersCount > 0 ? [{ label: "Preserved upstream answers", value: fmt(answersCount) }] : []),
+        ]}
+      />
+      {count > retainedTotal && (
+        <p>
+          Total occurrences ({fmt(count)}) is tracked separately from retained evidence copies ({fmt(retainedTotal)}).
+        </p>
+      )}
+      {!hasAnyEvidence && (
+        <p>
+          {keepsEvidence === false
+            ? "This alert kind does not retain query evidence copies."
+            : "No evidence copies are retained for this alert."}
+        </p>
+      )}
+      {showNoCopyCheckNotice && (
+        <Note title="Current feed check unavailable">
+          <p>No retained query copy is available to check against current feeds for this alert.</p>
+        </Note>
+      )}
+    </Section>
+  );
+}
+
+function EvidenceExportControls({
+  exporting,
+  exportProgress,
+  exportStatus,
+  exportError,
+  onStartExport,
+  onCancelExport,
+}: Readonly<{
+  exporting: boolean;
+  exportProgress: { received: number; total: number | null } | null;
+  exportStatus: string;
+  exportError: string;
+  onStartExport: () => void;
+  onCancelExport: () => void;
+}>) {
+  return (
+    <>
+      {exportError && (
+        <div role="alert">
+          <Note severity="warning" title="Could not export evidence snapshot">
+            <p>{exportError}</p>
+          </Note>
+        </div>
+      )}
+      {exportStatus && !exportError && <output>{exportStatus}</output>}
+      {exporting && exportProgress && (
+        <output>
+          Downloading snapshot ({formatBytes(exportProgress.received)}
+          {exportProgress.total != null ? ` of ${formatBytes(exportProgress.total)}` : ""})…
+        </output>
+      )}
+      <QuickActions>
+        <ActionHint hint="Download a consistent Core snapshot of all retained evidence pages and preserved DNS wire bytes as JSON.">
+          <button type="button" className="action secondary" disabled={exporting} onClick={onStartExport}>
+            <Download /> {exporting ? "Exporting…" : "Export evidence"}
+          </button>
+        </ActionHint>
+        {exporting && (
+          <button type="button" className="action secondary" onClick={onCancelExport}>
+            Cancel export
+          </button>
+        )}
+      </QuickActions>
+    </>
+  );
+}
+
+function RetainedCopiesListSection({
+  items,
+  retainedTotal,
+  activeRecordId,
+  flagged,
+  selectCopy,
+  hasNextPage,
+  isFetching,
+  onLoadMore,
+}: Readonly<{
+  items: readonly EvidenceRecord[];
+  retainedTotal: number;
+  activeRecordId: string | null;
+  flagged: ReadonlySet<string>;
+  selectCopy: SelectCopy;
+  hasNextPage: boolean;
+  isFetching: boolean;
+  onLoadMore: () => void;
+}>) {
+  if (items.length === 0) return null;
+  return (
+    <Section title={`Retained copies (loaded ${fmt(items.length)} of ${fmt(retainedTotal)})`}>
+      <div className="check-history">
+        <ol>
+          {items.map((item) => {
+            const isSelected = item.id === activeRecordId;
+            return (
+              <li key={item.id} className="row">
+                <div>
+                  <a
+                    className="text-link"
+                    aria-current={isSelected ? "true" : undefined}
+                    {...selectCopy.link(item.id)}
+                  >
+                    <FileText size={14} /> {displayText(item.qname, flagged)}
+                  </a>{" "}
+                  <State tone={decisionTone(item.decision)}>
+                    {names[item.decision] ?? escapeControl(item.decision)}
+                  </State>
+                  <small>
+                    {" "}
+                    · {escapeControl(item.qtype)} · {escapeControl(item.device || item.source_addr)}
+                    {item.profile ? ` · ${escapeControl(item.profile)}` : ""}
+                    {item.response ? " · DNS wire preserved" : ""}
+                  </small>
+                </div>
+                <span>{relativeTime(item.ts)}</span>
+              </li>
+            );
+          })}
+        </ol>
+      </div>
+      {hasNextPage && (
+        <div className="live-banner-actions">
+          <button type="button" className="action secondary" disabled={isFetching} onClick={onLoadMore}>
+            {isFetching ? "Loading…" : "Load more copies"}
+          </button>
+        </div>
+      )}
+    </Section>
+  );
+}
+
 export function LiveAlertEvidence({
   alert,
   keepsEvidence,
@@ -2070,67 +2228,24 @@ export function LiveAlertEvidence({
         />
       )}
 
-      <Section title="Evidence summary">
-        <FactList
-          rows={[
-            { label: "Total occurrences", value: fmt(alert.count) },
-            { label: "Retained copies", value: fmt(retainedTotal) },
-            { label: "Loaded copies", value: `${fmt(items.length)} of ${fmt(retainedTotal)}` },
-            ...(answers.length > 0 ? [{ label: "Preserved upstream answers", value: fmt(answers.length) }] : []),
-          ]}
-        />
-        {alert.count > retainedTotal && (
-          <p>
-            Total occurrences ({fmt(alert.count)}) is tracked separately from retained evidence copies (
-            {fmt(retainedTotal)}).
-          </p>
-        )}
-        {!hasAnyEvidence && (
-          <p>
-            {keepsEvidence === false
-              ? "This alert kind does not retain query evidence copies."
-              : "No evidence copies are retained for this alert."}
-          </p>
-        )}
-        {showNoCopyCheckNotice && (
-          <Note title="Current feed check unavailable">
-            <p>No retained query copy is available to check against current feeds for this alert.</p>
-          </Note>
-        )}
-      </Section>
+      <EvidenceSummarySection
+        count={alert.count}
+        retainedTotal={retainedTotal}
+        loadedCount={items.length}
+        answersCount={answers.length}
+        hasAnyEvidence={hasAnyEvidence}
+        keepsEvidence={keepsEvidence}
+        showNoCopyCheckNotice={showNoCopyCheckNotice}
+      />
 
-      {exportError && (
-        <div role="alert">
-          <Note severity="warning" title="Could not export evidence snapshot">
-            <p>{exportError}</p>
-          </Note>
-        </div>
-      )}
-      {exportStatus && !exportError && <output>{exportStatus}</output>}
-      {exporting && exportProgress && (
-        <output>
-          Downloading snapshot ({formatBytes(exportProgress.received)}
-          {exportProgress.total != null ? ` of ${formatBytes(exportProgress.total)}` : ""})…
-        </output>
-      )}
-
-      <QuickActions>
-        <ActionHint hint="Download a consistent Core snapshot of all retained evidence pages and preserved DNS wire bytes as JSON.">
-          <button
-            type="button"
-            className="action secondary"
-            disabled={exporting}
-            onClick={() => void handleExportSnapshot()}
-          >
-            <Download /> {exporting ? "Exporting…" : "Export evidence"}
-          </button>
-        </ActionHint>
-        {exporting && (
-          <button type="button" className="action secondary" onClick={handleCancelExport}>
-            Cancel export
-          </button>
-        )}
-      </QuickActions>
+      <EvidenceExportControls
+        exporting={exporting}
+        exportProgress={exportProgress}
+        exportStatus={exportStatus}
+        exportError={exportError}
+        onStartExport={() => void handleExportSnapshot()}
+        onCancelExport={handleCancelExport}
+      />
 
       {activeRecordId && (
         <SelectedEvidenceCopy
@@ -2146,52 +2261,16 @@ export function LiveAlertEvidence({
         />
       )}
 
-      {items.length > 0 && (
-        <Section title={`Retained copies (loaded ${fmt(items.length)} of ${fmt(retainedTotal)})`}>
-          <div className="check-history">
-            <ol>
-              {items.map((item) => {
-                const isSelected = item.id === activeRecordId;
-                return (
-                  <li key={item.id} className="row">
-                    <div>
-                      <a
-                        className="text-link"
-                        aria-current={isSelected ? "true" : undefined}
-                        {...selectCopy.link(item.id)}
-                      >
-                        <FileText size={14} /> {displayText(item.qname, flagged)}
-                      </a>{" "}
-                      <State tone={decisionTone(item.decision)}>
-                        {names[item.decision] ?? escapeControl(item.decision)}
-                      </State>
-                      <small>
-                        {" "}
-                        · {escapeControl(item.qtype)} · {escapeControl(item.device || item.source_addr)}
-                        {item.profile ? ` · ${escapeControl(item.profile)}` : ""}
-                        {item.response ? " · DNS wire preserved" : ""}
-                      </small>
-                    </div>
-                    <span>{relativeTime(item.ts)}</span>
-                  </li>
-                );
-              })}
-            </ol>
-          </div>
-          {evidenceQuery.hasNextPage && (
-            <div className="live-banner-actions">
-              <button
-                type="button"
-                className="action secondary"
-                disabled={evidenceQuery.isFetching}
-                onClick={() => void evidenceQuery.fetchNextPage()}
-              >
-                {evidenceQuery.isFetching ? "Loading…" : "Load more copies"}
-              </button>
-            </div>
-          )}
-        </Section>
-      )}
+      <RetainedCopiesListSection
+        items={items}
+        retainedTotal={retainedTotal}
+        activeRecordId={activeRecordId}
+        flagged={flagged}
+        selectCopy={selectCopy}
+        hasNextPage={evidenceQuery.hasNextPage}
+        isFetching={evidenceQuery.isFetching}
+        onLoadMore={() => void evidenceQuery.fetchNextPage()}
+      />
 
       {unreferencedAnswers.length > 0 && (
         <Section title={`Validation and cross-check answers (${fmt(unreferencedAnswers.length)})`}>
