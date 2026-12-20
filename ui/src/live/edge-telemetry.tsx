@@ -418,6 +418,7 @@ export function LiveEdgeActivity({
 }>) {
   const gatewayId = edge?.gateway_id ?? null;
   const [clientTraffic, setClientTraffic] = useState(false);
+  const [selectedDecisions, setSelectedDecisions] = useState<string[]>([]);
   const rangeParams = useMemo(() => metricsRangeParams(range), [range]);
   const keepPrevious = Boolean(range.hours);
   const ready = !edgesLoading && !(edgesError && !edge);
@@ -429,10 +430,14 @@ export function LiveEdgeActivity({
       ? { edge: edgeId, exclude_device: gatewayId }
       : { edge: edgeId, device: gatewayId };
   }, [ready, edgeId, gatewayId, clientTraffic]);
-  const queriesFilters = useMemo(
-    () => (scopeFilter ? buildQueryWindowFilters(scopeFilter, range) : undefined),
-    [scopeFilter, range],
-  );
+  const queriesFilters = useMemo(() => {
+    if (!scopeFilter) return undefined;
+    const decision = decisionQueryParam(selectedDecisions);
+    return buildQueryWindowFilters(
+      decision ? { ...scopeFilter, decision } : scopeFilter,
+      range,
+    );
+  }, [scopeFilter, selectedDecisions, range]);
 
   const totalsQuery = useLogTotals(scopeFilter ? { ...rangeParams, ...scopeFilter, most: true } : null, {
     keepPrevious,
@@ -494,6 +499,8 @@ export function LiveEdgeActivity({
         totals={totals}
         range={range}
         summaryLabel={clientTraffic ? "Client DNS requests" : "Gateway DNS activity"}
+        selectedDecisions={selectedDecisions}
+        onSelectedChange={setSelectedDecisions}
       />
     );
   }

@@ -135,17 +135,6 @@ export function useFlushEdgeCache() {
   });
 }
 
-export function useUpdateEdgeRelease() {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (id: string) =>
-      unwrap(client.POST("/api/ui/v1/edges/{id}/update", { params: { path: { id } }, body: {} })),
-    onSettled: (_data, _err, id) => {
-      void qc.invalidateQueries({ queryKey: qk.edgeStatus(id) });
-    },
-  });
-}
-
 /**
  * Any mutation that changes edges; invalidates the edge views, also when it failed: a save
  * refused because the edge changed elsewhere (`saveEdge`) is followed by what it is now, and a

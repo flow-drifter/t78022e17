@@ -46,16 +46,34 @@ describe("gateway Guard consolidation (#1230)", () => {
     expect(summary.installationEvidence).toContain("Confirmed installed");
   });
 
-  it("never establishes absence from a missing, stale, or invalid report alone and preserves probe/report differences", () => {
+  it("never establishes absence from a missing, stale, or invalid report alone and keeps badge aligned with guardDisplay", () => {
+    const staleGuard = { state: "unknown" as const, installed: true, repaired_issues: [], failures: [] };
     const staleInstalled = summarizeGatewayGuard(
-      { state: "unknown", installed: true, repaired_issues: [], failures: [] },
+      staleGuard,
       { name: GUARD_CHECK_NAME, status: "stale", checked_at_unix: 1797700000, max_age_secs: 900 },
       true,
     );
     expect(staleInstalled.confirmedNotInstalled).toBe(false);
-    expect(staleInstalled.badge.label).not.toBe("Not installed");
+    expect(staleInstalled.badge).toEqual(guardDisplay(staleGuard));
+    expect(staleInstalled.badge.label).toBe("Unknown");
     expect(staleInstalled.discrepancyNote).toContain("stale");
     expect(staleInstalled.discrepancyNote).toContain("does not mean Guard is uninstalled");
+
+    const unknownWithOkExternal = summarizeGatewayGuard(
+      staleGuard,
+      { name: GUARD_CHECK_NAME, status: "ok", version: "0.4.0", checked_at_unix: 1797728400, max_age_secs: 900 },
+      true,
+    );
+    expect(unknownWithOkExternal.badge).toEqual(guardDisplay(staleGuard));
+    expect(unknownWithOkExternal.discrepancyNote).toContain("status is unknown");
+    expect(unknownWithOkExternal.discrepancyNote).toContain('reports "ok"');
+
+    const externalOnly = summarizeGatewayGuard(
+      null,
+      { name: GUARD_CHECK_NAME, status: "failed", summary: "unit stopped", checked_at_unix: 1797728400 },
+      true,
+    );
+    expect(externalOnly.badge).toEqual({ label: "Failed", tone: "red", attention: true });
 
     const missingBoth = summarizeGatewayGuard(null, null, true);
     expect(missingBoth.confirmedNotInstalled).toBe(false);

@@ -1,6 +1,7 @@
 import type { Alert, EdgeStatusView } from "@/api/types";
 import { FW_SERVFAIL, REQUEST_RETIRED, ROLLOUT_REASON, SECRET_DELIVERY, label, term } from "@/lib/terms";
 import { releaseNextWords, releaseOf, type Condition, type Release } from "./facts";
+import { GUARD_CHECK_NAME } from "./guard";
 
 type EdgeRequest = EdgeStatusView["requests"][number];
 type RolloutItem = NonNullable<EdgeStatusView["rollout"]["config"]>;
@@ -55,6 +56,7 @@ export interface RolloutExceptionItem {
   published: string;
   applied: string | null;
   mixed: boolean;
+  reason: string | null;
   reasonLabel: string | null;
   reasonHelp: string | null;
   detail: string | null;
@@ -152,7 +154,7 @@ function describeReleaseNextSteps(
       unsupportedRelease: false,
       guidanceTitle: "Manual upgrade via CLI or Core API",
       guidanceDetail:
-        "Automatic updates are off for this gateway. Run `picket-edge update --install` on the gateway, send an update request through the Core API, or enable Automatic updates in Settings.",
+        "Automatic updates are off for this gateway. Run `picket-edge update` on the gateway, send an update request through the Core API, or enable Automatic updates in Settings.",
     };
   }
   if (rel.next === "updates_disabled") {
@@ -280,7 +282,7 @@ function addNotLoadedEntriesFromVersions(
   const notLoaded = asRecord(asRecord(versions)?.not_loaded);
   if (!notLoaded) return;
   const groups: ReadonlyArray<readonly [string, string, unknown]> = [
-    ["bundle", "Bundle", notLoaded.bundles],
+    ["bundle", "Bundle", notLoaded.cold],
     ["verdict_set", "Lookup verdicts", notLoaded.verdict_sets],
   ];
   for (const [component, prefix, raw] of groups) {
@@ -341,6 +343,7 @@ function mapRolloutItem(item: RolloutItem): RolloutExceptionItem {
     published: shortId(item.published),
     applied: item.applied ? shortId(item.applied) : null,
     mixed: item.mixed,
+    reason: item.reason ?? null,
     reasonLabel: reasonTerm?.label ?? null,
     reasonHelp: reasonTerm?.help ?? null,
     detail: item.detail ?? null,
@@ -413,7 +416,7 @@ function parseRecoveryRecord(
   return { reason, tries, target: target ? shortId(target) : null, at, alertId };
 }
 
-/** Finds recorded recovery-unavailable evidence (reason and tries) from open alerts or recent gateway events. */
+/** Finds active recovery-unavailable state from Core's open alert (resolved automatically by Core upon recovery). */
 export function findRecoveryUnavailable(
   status: EdgeStatusLike,
   openAlerts: readonly Alert[] | undefined,
@@ -421,14 +424,21 @@ export function findRecoveryUnavailable(
   const openAlert = openAlerts?.find(
     (a) => a.edge === status.edge && a.kind === "recovery_unavailable" && a.state === "open",
   );
-  if (openAlert) {
-    return parseRecoveryRecord(asRecord(openAlert.details), openAlert.last_seen || openAlert.first_seen || null, openAlert.id);
-  }
-  const event = (status.events ?? []).find((e) => e.kind === "recovery_unavailable");
-  if (event) {
-    return parseRecoveryRecord(asRecord(event.detail), event.at, null);
-  }
-  return null;
+  if (!openAlert) return null;
+  return parseRecoveryRecord(
+    asRecord(openAlert.details),
+    openAlert.last_seen || openAlert.first_seen || null,
+    openAlert.id,
+  );
+}
+
+function resolveRevertingSubject(activation: EdgeStatusView["activation"] | undefined): string {
+  const failure = activation?.failure;
+  if (failure?.component === "bundle" && failure.id) return `bundle ${failure.id}`;
+  if (failure?.component === "verdict_set" && failure.id) return `lookup verdicts for ${failure.id}`;
+  if (failure?.component === "firewall") return "firewall configuration";
+  if (activation?.target) return `configuration ${shortId(activation.target)}`;
+  return "the partially applied configuration";
 }
 
 function describeReverting(
@@ -436,18 +446,27 @@ function describeReverting(
   exceptions: readonly RolloutExceptionItem[],
 ): { subject: string; reason: string | null } | null {
   const isReverting =
-    status.activation?.state === "reverting" || exceptions.some((item) => item.reasonLabel === ROLLOUT_REASON.reverting?.label);
+    status.activation?.state === "reverting" || exceptions.some((item) => item.reason === "reverting");
   if (!isReverting) return null;
-  const failure = status.activation?.failure;
-  let subject = "the partially applied configuration";
-  if (failure?.component === "bundle" && failure.id) subject = `bundle ${failure.id}`;
-  else if (failure?.component === "verdict_set" && failure.id) subject = `lookup verdicts for ${failure.id}`;
-  else if (failure?.component === "firewall") subject = "firewall configuration";
-  else if (status.activation?.target) subject = `configuration ${shortId(status.activation.target)}`;
   return {
-    subject,
-    reason: failure?.reason ?? exceptions.find((item) => item.detail)?.detail ?? null,
+    subject: resolveRevertingSubject(status.activation),
+    reason: status.activation?.failure?.reason ?? exceptions.find((item) => item.detail)?.detail ?? null,
   };
+}
+
+function formatConfigHeld(held: EdgeStatusView["config_held"] | undefined): EdgeRolloutSummary["configHeld"] {
+  if (!held) return null;
+  return {
+    reason: held.reason,
+    reasonLabel: HELD_REASON_LABELS[held.reason] ?? held.reason.replaceAll("_", " "),
+    message: held.message,
+  };
+}
+
+function extractActivationSteps(activation: EdgeStatusView["activation"] | undefined): { done: number; total: number } | null {
+  const steps = activation?.steps;
+  if (!steps || steps.done === undefined || steps.total === undefined) return null;
+  return { done: steps.done, total: steps.total };
 }
 
 function resolveActiveConfigId(status: EdgeStatusLike): string | null {
@@ -466,6 +485,21 @@ function collectRawRolloutItems(rollout: EdgeStatusView["rollout"] | undefined):
   return items;
 }
 
+function rolloutHasProblems(parts: {
+  configHeld: EdgeRolloutSummary["configHeld"];
+  configMismatch: boolean;
+  exceptionsCount: number;
+  notLoadedCount: number;
+  dependencyGapsCount: number;
+  recoveryUnavailable: RecoveryUnavailableSummary | null;
+  revertingDetail: { subject: string; reason: string | null } | null;
+  activationState: string | null;
+}): boolean {
+  if (parts.configHeld || parts.configMismatch || parts.recoveryUnavailable || parts.revertingDetail) return true;
+  if (parts.exceptionsCount > 0 || parts.notLoadedCount > 0 || parts.dependencyGapsCount > 0) return true;
+  return parts.activationState !== null && parts.activationState !== "applied";
+}
+
 /** Builds a complete configuration, activation, rollout exception, and rollback summary for a gateway (#1226). */
 export function summarizeEdgeRollout(
   status: EdgeStatusLike,
@@ -477,29 +511,23 @@ export function summarizeEdgeRollout(
   const servedConfig = status.config ? shortId(status.config) : null;
   const activeConfig = resolveActiveConfigId(status);
   const configMismatch = Boolean(servedConfig && activeConfig && servedConfig !== activeConfig);
-  const configHeld = status.config_held
-    ? {
-        reason: status.config_held.reason,
-        reasonLabel: HELD_REASON_LABELS[status.config_held.reason] ?? status.config_held.reason.replaceAll("_", " "),
-        message: status.config_held.message,
-      }
-    : null;
+  const configHeld = formatConfigHeld(status.config_held);
   const activationState = status.activation?.state ?? null;
   const notLoaded = collectNotLoadedParts(status);
   const activeBundles = extractActiveBundles(status.versions);
   const dependencyGaps = collectDependencyGaps(status);
   const recoveryUnavailable = findRecoveryUnavailable(status, openAlerts);
   const revertingDetail = describeReverting(status, exceptions);
-  const hasProblems =
-    Boolean(configHeld) ||
-    configMismatch ||
-    exceptions.length > 0 ||
-    notLoaded.length > 0 ||
-    dependencyGaps.length > 0 ||
-    Boolean(recoveryUnavailable) ||
-    Boolean(revertingDetail) ||
-    (activationState !== null && activationState !== "applied");
-  const isHealthy = hasReported && status.online && !hasProblems;
+  const hasProblems = rolloutHasProblems({
+    configHeld,
+    configMismatch,
+    exceptionsCount: exceptions.length,
+    notLoadedCount: notLoaded.length,
+    dependencyGapsCount: dependencyGaps.length,
+    recoveryUnavailable,
+    revertingDetail,
+    activationState,
+  });
 
   return {
     hasReported,
@@ -511,12 +539,7 @@ export function summarizeEdgeRollout(
     activationState,
     activationLabel: activationState ? (ACTIVATION_STATE_LABELS[activationState] ?? activationState) : null,
     activationTarget: status.activation?.target ? shortId(status.activation.target) : null,
-    activationSteps:
-      status.activation?.steps &&
-      status.activation.steps.done !== undefined &&
-      status.activation.steps.total !== undefined
-        ? { done: status.activation.steps.done, total: status.activation.steps.total }
-        : null,
+    activationSteps: extractActivationSteps(status.activation),
     revertingDetail,
     notLoaded,
     activeBundles,
@@ -525,7 +548,7 @@ export function summarizeEdgeRollout(
     allItems,
     dependencyGaps,
     recoveryUnavailable,
-    isHealthy,
+    isHealthy: hasReported && status.online && !hasProblems,
   };
 }
 
@@ -643,6 +666,15 @@ function parseSpoolStats(
   return { bytes: bytes ?? 0, oldestTs, dropped };
 }
 
+function statsRequireAttention(
+  firewall: HeartbeatOperationalStats["firewall"],
+  spool: HeartbeatOperationalStats["spool"],
+): boolean {
+  if (firewall?.sets.some((s) => s.fillPercent !== null && s.fillPercent >= 80)) return true;
+  if ((firewall?.ackLate ?? 0) > 0 || (firewall?.servfails.length ?? 0) > 0) return true;
+  return (spool?.bytes ?? 0) > 0 || (spool?.dropped.length ?? 0) > 0;
+}
+
 /** Extracts DNS cache, firewall set capacity/rejections, and log spool backlog defensively from `status.heartbeat` (#1227). */
 export function extractHeartbeatOperationalStats(heartbeat: unknown): HeartbeatOperationalStats | null {
   const hb = asRecord(heartbeat);
@@ -652,15 +684,7 @@ export function extractHeartbeatOperationalStats(heartbeat: unknown): HeartbeatO
   const firewall = parseFirewallStats(asRecord(hb.fw), metrics);
   const spool = parseSpoolStats(asRecord(hb.spool), asRecord(hb.logs));
   if (!cache && !firewall && !spool) return null;
-
-  const setHigh = firewall?.sets.some((s) => s.fillPercent !== null && s.fillPercent >= 80) ?? false;
-  const hasAttention =
-    setHigh ||
-    (firewall?.ackLate ?? 0) > 0 ||
-    (firewall?.servfails.length ?? 0) > 0 ||
-    (spool?.bytes ?? 0) > 0 ||
-    (spool?.dropped.length ?? 0) > 0;
-  return { cache, firewall, spool, hasAttention };
+  return { cache, firewall, spool, hasAttention: statsRequireAttention(firewall, spool) };
 }
 
 export function formatBytesCompact(bytes: number): string {
@@ -671,17 +695,11 @@ export function formatBytesCompact(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
 }
 
-function alertMatchesConditionKey(alert: Alert, key: string): boolean {
-  const details = asRecord(alert.details);
-  if (details) {
-    for (const field of ["key", "group", "listener", "proxy", "bundle", "kind", "mac", "code"]) {
-      if (details[field] === key) return true;
-    }
-  }
-  return alert.title.includes(key);
+function alertDetailKey(alert: Alert): string | null {
+  return nonEmptyString(asRecord(alert.details)?.key);
 }
 
-/** Finds an open recorded Core alert corresponding to a live gateway condition, without conflating the two sources. */
+/** Finds an open recorded Core alert corresponding to a live gateway condition, requiring an exact key match for keyed conditions. */
 export function findMatchingConditionAlert(
   edgeId: string,
   condition: Condition,
@@ -693,15 +711,21 @@ export function findMatchingConditionAlert(
     (a) => a.edge === edgeId && a.state === "open" && a.kind === targetKind,
   );
   if (candidates.length === 0) return null;
-  const condKey = condition.key;
-  if (condKey) {
-    const exact = candidates.find((a) => alertMatchesConditionKey(a, condKey));
-    if (exact) return exact;
+  if (condition.key) {
+    return candidates.find((a) => alertDetailKey(a) === condition.key) ?? null;
   }
-  return candidates.length === 1 ? (candidates[0] ?? null) : null;
+  return candidates.find((a) => alertDetailKey(a) === null) ?? candidates[0] ?? null;
 }
 
-/** Collects open alerts for this gateway that are not already linked directly to an open condition. */
+function isAlertShownInDedicatedSection(alert: Alert): boolean {
+  if (alert.kind === "recovery_unavailable" || alert.kind === "guard_missing") return true;
+  if (alert.kind === "edge_external_health_failed" || alert.kind === "edge_external_health_repaired") {
+    return alertDetailKey(alert) === GUARD_CHECK_NAME;
+  }
+  return false;
+}
+
+/** Collects open alerts for this gateway that are not already linked directly to an open condition, rollout, or Guard section. */
 export function collectUnlinkedEdgeAlerts(
   edgeId: string,
   conditions: readonly Condition[],
@@ -713,5 +737,11 @@ export function collectUnlinkedEdgeAlerts(
     const match = findMatchingConditionAlert(edgeId, c, openAlerts);
     if (match) linkedIds.add(match.id);
   }
-  return openAlerts.filter((a) => a.edge === edgeId && a.state === "open" && !linkedIds.has(a.id));
+  return openAlerts.filter(
+    (a) =>
+      a.edge === edgeId &&
+      a.state === "open" &&
+      !linkedIds.has(a.id) &&
+      !isAlertShownInDedicatedSection(a),
+  );
 }

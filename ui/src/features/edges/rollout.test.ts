@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import type { Alert, EdgeStatusView } from "@/api/types";
-import { summarizeEdgeRollout, summarizeReleaseGuidance } from "./rollout";
+import {
+  collectUnlinkedEdgeAlerts,
+  findMatchingConditionAlert,
+  summarizeEdgeRollout,
+  summarizeReleaseGuidance,
+} from "./rollout";
 
 const T0 = "2026-12-20T01:00:00Z";
 const T1 = "2026-12-20T01:05:00Z";
@@ -99,7 +104,8 @@ describe("gateway release guidance (#1225)", () => {
       "e1",
     );
     expect(upgrade.nextText).toContain("CLI or Core API");
-    expect(upgrade.guidanceDetail).toContain("picket-edge update --install");
+    expect(upgrade.guidanceDetail).toContain("picket-edge update");
+    expect(upgrade.guidanceDetail).not.toContain("--install");
     expect(upgrade.guidanceDetail).not.toContain("Install update");
 
     const downgrade = summarizeReleaseGuidance(
@@ -228,7 +234,7 @@ describe("gateway held configuration, rollout exceptions, partial activation, an
         versions: {
           config: "cfg-old-000000000001",
           bundles: { ads: "head-ads-old" },
-          not_loaded: { bundles: ["ads"], verdict_sets: ["threat-lp"] },
+          not_loaded: { cold: ["ads", "cold-extra"], verdict_sets: ["threat-lp"] },
         },
       }),
       true,
@@ -238,6 +244,7 @@ describe("gateway held configuration, rollout exceptions, partial activation, an
     expect(heldAndMissing.configHeld?.reasonLabel).toBe("Memory budget exceeded");
     expect(heldAndMissing.notLoaded.map((p) => `${p.component}:${p.id}`)).toEqual([
       "bundle:ads",
+      "bundle:cold-extra",
       "verdict_set:threat-lp",
     ]);
     expect(heldAndMissing.dependencyGaps.map((g) => g.kind)).toEqual([
@@ -338,5 +345,129 @@ describe("gateway held configuration, rollout exceptions, partial activation, an
       at: T1,
       alertId: 42,
     });
+
+    // Once Core's recovery_unavailable alert resolves, old historical events do not revive the critical warning.
+    const afterRecovery = summarizeEdgeRollout(
+      makeEdgeStatus({
+        events: [
+          {
+            at: T1,
+            kind: "recovery_unavailable",
+            detail: { target: "man-failed-00000099", reason: "previous snapshot corrupt", tries: 3 },
+          },
+        ],
+      }),
+      true,
+      [],
+    );
+    expect(afterRecovery.recoveryUnavailable).toBeNull();
+    expect(afterRecovery.isHealthy).toBe(true);
+  });
+
+  it("matches keyed conditions strictly by details.key and excludes dedicated recovery/Guard alerts from unlinked alerts", () => {
+    const alerts: Alert[] = [
+      {
+        id: 10,
+        type: "operational",
+        severity: "critical",
+        kind: "edge_unifi_assignment",
+        area: "health",
+        dedupe_key: "edge_unifi_assignment:e1:other",
+        title: "Home gateway assignment expired elsewhere",
+        details: { key: "other_reason" },
+        edge: "e1",
+        feed_provider: null,
+        feed: null,
+        bundle: null,
+        first_seen: T0,
+        last_seen: T1,
+        count: 1,
+        state: "open",
+        resolved_by_hand: false,
+      },
+      {
+        id: 11,
+        type: "operational",
+        severity: "warning",
+        kind: "recovery_unavailable",
+        area: "health",
+        dedupe_key: "recovery_unavailable:e1",
+        title: "Recovery unavailable",
+        details: { edge: "e1" },
+        edge: "e1",
+        feed_provider: null,
+        feed: null,
+        bundle: null,
+        first_seen: T0,
+        last_seen: T1,
+        count: 1,
+        state: "open",
+        resolved_by_hand: false,
+      },
+      {
+        id: 12,
+        type: "operational",
+        severity: "warning",
+        kind: "guard_missing",
+        area: "health",
+        dedupe_key: "guard_missing:e1",
+        title: "Guard missing",
+        details: {},
+        edge: "e1",
+        feed_provider: null,
+        feed: null,
+        bundle: null,
+        first_seen: T0,
+        last_seen: T1,
+        count: 1,
+        state: "open",
+        resolved_by_hand: false,
+      },
+      {
+        id: 13,
+        type: "operational",
+        severity: "warning",
+        kind: "edge_external_health_failed",
+        area: "health",
+        dedupe_key: "edge_external_health_failed:e1:picket-unifi-guard",
+        title: "picket-unifi-guard failed",
+        details: { key: "picket-unifi-guard" },
+        edge: "e1",
+        feed_provider: null,
+        feed: null,
+        bundle: null,
+        first_seen: T0,
+        last_seen: T1,
+        count: 1,
+        state: "open",
+        resolved_by_hand: false,
+      },
+      {
+        id: 14,
+        type: "operational",
+        severity: "warning",
+        kind: "edge_external_health_failed",
+        area: "health",
+        dedupe_key: "edge_external_health_failed:e1:picket-unifi-guard-ap-020000000011",
+        title: "picket-unifi-guard-ap-020000000011 failed",
+        details: { key: "picket-unifi-guard-ap-020000000011" },
+        edge: "e1",
+        feed_provider: null,
+        feed: null,
+        bundle: null,
+        first_seen: T0,
+        last_seen: T1,
+        count: 1,
+        state: "open",
+        resolved_by_hand: false,
+      },
+    ];
+
+    const cond = { kind: "unifi_assignment", key: "expired", since: T0, detail: null };
+    const mismatch = findMatchingConditionAlert("e1", cond, alerts);
+    expect(mismatch).toBeNull();
+
+    const unlinked = collectUnlinkedEdgeAlerts("e1", [cond], alerts);
+    expect(unlinked.map((a) => a.id)).toEqual([10, 14]);
   });
 });

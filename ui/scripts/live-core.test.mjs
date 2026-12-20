@@ -2230,60 +2230,30 @@ async function pollUntil(fn, { timeout = 15_000, interval = 150, desc = "conditi
   throw lastErr ?? new Error(`Timed out waiting for ${desc}`);
 }
 
-test("live gateway lifecycle: pending keys, manual registration, first report, activation recovery, flush ack, settings/conflicts/key replace, controller replace, failed-read recovery, and safe deletion (#1231)", async (t) => {
-  const { core, browser } = await startTestEnvironment(t, "live-core-gateway-e2e-");
-  const idDir = await mkdtemp(path.join(TMP_BASE, "live-core-edge-ids-"));
-  let edgeSession = null;
-  t.after(async () => {
-    if (edgeSession) edgeSession.close();
-    await rm(idDir, { recursive: true, force: true });
-  });
-
-  const context = await browser.newContext({ ignoreHTTPSErrors: true, colorScheme: "light" });
-  const page = await context.newPage();
-  page.setDefaultTimeout(15_000);
-
-  await page.goto(`${core.adminUrl}/`);
-  await completeFirstRunLogin(page, core, "gateway-e2e-pass!");
-  await page.waitForFunction(() => !document.querySelector(".live-status"));
-
-  const identityRes = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/identity`);
-  const edgePort =
-    core.edgePort ??
-    (identityRes.services?.edge_api ? Number.parseInt(new URL(identityRes.services.edge_api).port, 10) : null);
-  assert.ok(edgePort && edgePort > 0, "Expected live Core edge API port");
-
-  // 1. Pending key discovery -> dismissal AND approval (exercising real key_path encoding against Core).
-  const dismissId = await generateEdgeIdentity(idDir, "dismiss-gw");
-  const approveId = await generateEdgeIdentity(idDir, "approve-gw");
-  const manualId = await generateEdgeIdentity(idDir, "manual-gw");
-  const rotatedId = await generateEdgeIdentity(idDir, "rotated-gw");
-
+async function exercisePendingGatewayKeys(page, adminUrl, edgePort, dismissId, approveId) {
   await probeEdgePending(edgePort, dismissId);
   await probeEdgePending(edgePort, approveId);
   await pollUntil(
     async () => {
-      const p = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/edges/pending`);
+      const p = await apiJson(page, "GET", `${adminUrl}/api/ui/v1/edges/pending`);
       return Array.isArray(p.items) && p.items.length >= 2 ? p.items : null;
     },
     { desc: "two pending gateway keys recorded by Core" },
   );
 
-  await page.goto(`${core.adminUrl}/unifi`);
+  await page.goto(`${adminUrl}/unifi`);
   await page.getByRole("heading", { name: "UniFi Devices" }).waitFor();
   await page.getByText(/2 pending gateway keys awaiting approval/i).waitFor();
   await page.getByRole("button", { name: "Review keys" }).click();
   await page.getByText(dismissId.fingerprint).waitFor();
   await page.getByText(approveId.fingerprint).waitFor();
 
-  // Dismiss first pending key and verify Core removes it.
   const dismissCard = page.locator(".live-card", { hasText: dismissId.fingerprint });
   await dismissCard.getByRole("button", { name: "Dismiss" }).click();
   await page.getByText("Pending key dismissed").waitFor();
-  const pendingAfterDismiss = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/edges/pending`);
+  const pendingAfterDismiss = await apiJson(page, "GET", `${adminUrl}/api/ui/v1/edges/pending`);
   assert.equal(pendingAfterDismiss.items.length, 1, "Dismissed pending key must be removed on Core");
 
-  // Approve second pending key -> navigates to registered gateway showing Never connected + enrolment guide.
   const approveCard = page.locator(".live-card", { hasText: approveId.fingerprint });
   await approveCard.getByLabel(`Name for ${approveId.fingerprint}`).fill("Live Approved Gateway");
   await approveCard.getByRole("button", { name: "Approve gateway" }).click();
@@ -2291,8 +2261,10 @@ test("live gateway lifecycle: pending keys, manual registration, first report, a
   await page.getByText("Connect to Core").waitFor();
   const approvedEdgeId = new URL(page.url()).pathname.split("/")[2];
   assert.ok(approvedEdgeId && approvedEdgeId !== "__new__", "Approve should navigate to created gateway ID");
+  return approvedEdgeId;
+}
 
-  // 2. Manual registration: invalid ack_wait rejected inline, untouched defaults omitted, persisted across reload.
+async function exerciseManualGatewayRegistration(page, adminUrl, manualId, approvedEdgeId) {
   await page.getByLabel("Close details").click();
   await page.getByRole("button", { name: "New gateway" }).click();
   await page.getByRole("textbox", { name: "Gateway name", exact: true }).fill("Manual Gateway");
@@ -2305,17 +2277,18 @@ test("live gateway lifecycle: pending keys, manual registration, first report, a
   await page.getByText("Gateway registered").waitFor();
   const manualEdgeId = new URL(page.url()).pathname.split("/")[2];
   assert.ok(manualEdgeId && manualEdgeId !== approvedEdgeId);
-  const manualResolved = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/edges/${manualEdgeId}/resolved`);
+  const manualResolved = await apiJson(page, "GET", `${adminUrl}/api/ui/v1/edges/${manualEdgeId}/resolved`);
   assert.equal(manualResolved.stored?.firewall, undefined, "Untouched defaults must not be written on manual create");
   await page.reload();
   await page.locator(".inspector .identity h2", { hasText: "Manual Gateway" }).waitFor();
+}
 
-  // 3. Real mTLS edge session (first report) -> enrolment hides -> held/retrying activation & recovery -> DNS flush confirmation & ack.
-  await page.goto(`${core.adminUrl}/unifi/${approvedEdgeId}`);
+async function exerciseLiveEdgeSessionAndFlush(page, adminUrl, edgePort, approvedEdgeId, approveId) {
+  await page.goto(`${adminUrl}/unifi/${approvedEdgeId}`);
   await page.getByText("Connect to Core").waitFor();
 
   const bootId = "e2e-boot-0001";
-  edgeSession = await connectEdgeSession(edgePort, approveId, {
+  const edgeSession = await connectEdgeSession(edgePort, approveId, {
     edge_version: "0.9.0",
     arch: "x86_64",
     os: "linux",
@@ -2330,10 +2303,9 @@ test("live gateway lifecycle: pending keys, manual registration, first report, a
   await page.locator(".inspector .identity").getByText("Online", { exact: true }).waitFor();
   assert.equal(await page.getByText("Connect to Core").count(), 0, "Enrolment section must hide after first report");
 
-  // Report failed/retrying activation over the live edge session -> visible in browser -> report applied -> recovers.
   const servedStatus = await pollUntil(
     async () => {
-      const s = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/edges/${approvedEdgeId}/status`);
+      const s = await apiJson(page, "GET", `${adminUrl}/api/ui/v1/edges/${approvedEdgeId}/status`);
       return s.config ? s : null;
     },
     { desc: "Core published initial config for approved gateway" },
@@ -2354,7 +2326,7 @@ test("live gateway lifecycle: pending keys, manual registration, first report, a
   });
   await pollUntil(
     async () => {
-      const s = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/edges/${approvedEdgeId}/status`);
+      const s = await apiJson(page, "GET", `${adminUrl}/api/ui/v1/edges/${approvedEdgeId}/status`);
       return s.activation?.state === "retrying" ? s : null;
     },
     { desc: "retrying activation state recorded by Core" },
@@ -2375,20 +2347,21 @@ test("live gateway lifecycle: pending keys, manual registration, first report, a
   });
   await pollUntil(
     async () => {
-      const s = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/edges/${approvedEdgeId}/status`);
+      const s = await apiJson(page, "GET", `${adminUrl}/api/ui/v1/edges/${approvedEdgeId}/status`);
       return s.activation?.state === "applied" ? s : null;
     },
     { desc: "recovered applied activation state" },
   );
   await page.reload();
+  await page.getByText("Applied", { exact: true }).first().waitFor();
   assert.equal(await page.getByText("memory budget exceeded").count(), 0, "Recovered activation must clear failure note");
 
-  // DNS cache flush: cancel writes nothing, confirm queues flush (persisted across reload), edge heartbeat acknowledges it.
   await page.getByRole("button", { name: "Flush cache" }).click();
   const flushDialog = page.getByRole("dialog");
   await flushDialog.getByText(/Recorded queries and lookup provider caches are unchanged/i).waitFor();
   await flushDialog.getByRole("button", { name: "Cancel" }).click();
-  const statusAfterCancel = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/edges/${approvedEdgeId}/status`);
+  await flushDialog.waitFor({ state: "detached" });
+  const statusAfterCancel = await apiJson(page, "GET", `${adminUrl}/api/ui/v1/edges/${approvedEdgeId}/status`);
   assert.equal(
     statusAfterCancel.requests.some((r) => r.kind === "flush_dns"),
     false,
@@ -2402,7 +2375,7 @@ test("live gateway lifecycle: pending keys, manual registration, first report, a
   await page.getByText("DNS cache flush pending").waitFor();
   assert.equal(await page.getByRole("button", { name: /Flush cache pending/ }).isDisabled(), true);
 
-  const pendingStatus = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/edges/${approvedEdgeId}/status`);
+  const pendingStatus = await apiJson(page, "GET", `${adminUrl}/api/ui/v1/edges/${approvedEdgeId}/status`);
   const flushReq = pendingStatus.requests.find((r) => r.kind === "flush_dns" && r.pending);
   assert.ok(flushReq?.request_id, "Core must record pending flush_dns request_id");
 
@@ -2419,7 +2392,7 @@ test("live gateway lifecycle: pending keys, manual registration, first report, a
   });
   await pollUntil(
     async () => {
-      const s = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/edges/${approvedEdgeId}/status`);
+      const s = await apiJson(page, "GET", `${adminUrl}/api/ui/v1/edges/${approvedEdgeId}/status`);
       return s.requests.some((r) => r.request_id === flushReq.request_id && r.state === "applied");
     },
     { desc: "Core recorded flush_dns acknowledgement" },
@@ -2427,9 +2400,11 @@ test("live gateway lifecycle: pending keys, manual registration, first report, a
   await page.reload();
   await page.getByText("Acknowledged", { exact: true }).waitFor();
   assert.equal(await page.getByRole("button", { name: "Flush cache" }).isEnabled(), true);
+  return edgeSession;
+}
 
-  // 4. Settings persistence, 409 conflict handling, key replacement confirmation, and failed-read recovery.
-  await page.goto(`${core.adminUrl}/unifi/${approvedEdgeId}/settings`);
+async function exerciseGatewaySettingsAndKeyRotation(page, adminUrl, approvedEdgeId, approveId, rotatedId) {
+  await page.goto(`${adminUrl}/unifi/${approvedEdgeId}/settings`);
   const ackInput = page.getByRole("textbox", { name: "Firewall acknowledgement wait (ms)", exact: true });
   await ackInput.waitFor();
   await ackInput.fill("250");
@@ -2438,14 +2413,13 @@ test("live gateway lifecycle: pending keys, manual registration, first report, a
   await page.reload();
   assert.equal(await page.getByRole("textbox", { name: "Firewall acknowledgement wait (ms)", exact: true }).inputValue(), "250");
 
-  // External concurrent edit triggers 409 conflict banner; Reload adopts Core's latest state without overwriting.
   await page.getByRole("textbox", { name: "Gateway name", exact: true }).fill("Stale Browser Name");
-  const curResolved = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/edges/${approvedEdgeId}/resolved`);
+  const curResolved = await apiJson(page, "GET", `${adminUrl}/api/ui/v1/edges/${approvedEdgeId}/resolved`);
   const externalBody = { ...curResolved.stored, name: "External Updated Gateway" };
   await apiJson(
     page,
     "PUT",
-    `${core.adminUrl}/api/ui/v1/edges/${approvedEdgeId}?revision=${encodeURIComponent(curResolved.revision)}`,
+    `${adminUrl}/api/ui/v1/edges/${approvedEdgeId}?revision=${encodeURIComponent(curResolved.revision)}`,
     externalBody,
   );
   await page.getByRole("button", { name: "Apply Changes" }).click();
@@ -2455,13 +2429,13 @@ test("live gateway lifecycle: pending keys, manual registration, first report, a
     () => document.querySelector('input[aria-label="Gateway name"]')?.value === "External Updated Gateway",
   );
 
-  // Key replacement confirmation: Cancel leaves key unchanged; confirm replaces key and persists across reload.
   await page.getByRole("textbox", { name: "Key fingerprint", exact: true }).fill(rotatedId.fingerprint);
   await page.getByRole("button", { name: "Apply Changes" }).click();
   const keyDialog = page.getByRole("dialog");
   await keyDialog.getByText("Replace gateway key fingerprint?").waitFor();
   await keyDialog.getByRole("button", { name: "Cancel" }).click();
-  const afterKeyCancel = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/edges/${approvedEdgeId}/resolved`);
+  await keyDialog.waitFor({ state: "detached" });
+  const afterKeyCancel = await apiJson(page, "GET", `${adminUrl}/api/ui/v1/edges/${approvedEdgeId}/resolved`);
   assert.equal(afterKeyCancel.effective.key, approveId.fingerprint, "Cancelling key replacement must not change key");
 
   await page.getByRole("button", { name: "Apply Changes" }).click();
@@ -2470,7 +2444,6 @@ test("live gateway lifecycle: pending keys, manual registration, first report, a
   await page.reload();
   assert.equal(await page.getByRole("textbox", { name: "Key fingerprint", exact: true }).inputValue(), rotatedId.fingerprint);
 
-  // Failed read recovery: 503 on resolved blocks unsafe writes and recovers cleanly on Retry.
   let failResolved = true;
   await page.route(`**/api/ui/v1/edges/${approvedEdgeId}/resolved`, async (route) => {
     if (failResolved && route.request().method() === "GET") {
@@ -2483,7 +2456,7 @@ test("live gateway lifecycle: pending keys, manual registration, first report, a
     }
     await route.continue();
   });
-  await page.goto(`${core.adminUrl}/unifi/${approvedEdgeId}/settings`);
+  await page.goto(`${adminUrl}/unifi/${approvedEdgeId}/settings`);
   await page.getByText("Could not load gateway settings").waitFor();
   assert.equal(
     await page.getByRole("textbox", { name: "Gateway name", exact: true }).count(),
@@ -2494,9 +2467,10 @@ test("live gateway lifecycle: pending keys, manual registration, first report, a
   await page.getByRole("button", { name: "Retry" }).first().click();
   await page.getByRole("textbox", { name: "Gateway name", exact: true }).waitFor();
   await page.unroute(`**/api/ui/v1/edges/${approvedEdgeId}/resolved`);
+}
 
-  // 5. Controller configuration, replacement confirmation, live inventory seed, active redirect warning, and safe deletion.
-  await apiJson(page, "PUT", `${core.adminUrl}/api/ui/v1/secrets/e2e-unifi-key`, {
+async function exerciseControllerAndSafeDelete(page, adminUrl, edgePort, approvedEdgeId, rotatedId) {
+  await apiJson(page, "PUT", `${adminUrl}/api/ui/v1/secrets/e2e-unifi-key`, {
     value: "synthetic-unifi-api-key-value",
   });
   await page.reload();
@@ -2513,14 +2487,14 @@ test("live gateway lifecycle: pending keys, manual registration, first report, a
   await page.reload();
   assert.equal(await page.getByRole("textbox", { name: "Console URL", exact: true }).inputValue(), "https://198.51.100.20");
 
-  // Change controller URL -> replacement confirmation dialog -> Cancel writes nothing -> confirm replaces controller.
   await page.getByRole("textbox", { name: "Console URL", exact: true }).fill("https://198.51.100.21");
   await page.getByRole("textbox", { name: "Certificate SHA-256 pin" }).fill(pinB);
   await ctlSection.getByRole("button", { name: "Save controller" }).click();
   const ctlDialog = page.getByRole("dialog");
   await ctlDialog.getByText(/Replace UniFi controller/i).waitFor();
   await ctlDialog.getByRole("button", { name: "Cancel" }).click();
-  const ctlsAfterCancel = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/unifi/controllers`);
+  await ctlDialog.waitFor({ state: "detached" });
+  const ctlsAfterCancel = await apiJson(page, "GET", `${adminUrl}/api/ui/v1/unifi/controllers`);
   assert.equal(
     ctlsAfterCancel.find((c) => c.edge === approvedEdgeId)?.url,
     "https://198.51.100.20",
@@ -2532,8 +2506,7 @@ test("live gateway lifecycle: pending keys, manual registration, first report, a
   await page.reload();
   assert.equal(await page.getByRole("textbox", { name: "Console URL", exact: true }).inputValue(), "https://198.51.100.21");
 
-  // Post a complete inventory read using the rotated gateway key and set an active network policy so Delete warns accurately.
-  const ctlsAfterReplace = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/unifi/controllers`);
+  const ctlsAfterReplace = await apiJson(page, "GET", `${adminUrl}/api/ui/v1/unifi/controllers`);
   const activeCtl = ctlsAfterReplace.find((c) => c.edge === approvedEdgeId);
   assert.ok(activeCtl?.generation, "Expected new controller generation");
   const invNow = new Date().toISOString();
@@ -2569,14 +2542,13 @@ test("live gateway lifecycle: pending keys, manual registration, first report, a
   });
   assert.equal(invRes.status, 200, `Edge inventory upload failed: ${invRes.status} ${invRes.bodyText}`);
 
-  await apiJson(page, "PUT", `${core.adminUrl}/api/ui/v1/unifi/network-policies`, {
+  await apiJson(page, "PUT", `${adminUrl}/api/ui/v1/unifi/network-policies`, {
     edge: approvedEdgeId,
     generation: activeCtl.generation,
     policy: { network: "net-lan-1", destination: "monitor", add_entries: true, ipv6: "reject" },
   });
   await page.reload();
 
-  // Deletion safety: unsaved edits block delete, Cancel writes nothing, Confirm deletes gateway from Core.
   await page.getByRole("textbox", { name: "Gateway name", exact: true }).fill("Unsaved Before Delete");
   await page.getByRole("button", { name: "Delete gateway" }).click();
   const blockedDialog = page.getByRole("dialog");
@@ -2595,7 +2567,7 @@ test("live gateway lifecycle: pending keys, manual registration, first report, a
   await delDialog.getByText(/Active DNS redirects & policies/i).waitFor();
   await delDialog.getByRole("button", { name: "Cancel" }).click();
   await delDialog.waitFor({ state: "detached" });
-  const stillExists = await page.request.get(`${core.adminUrl}/api/ui/v1/edges/${approvedEdgeId}/status`, {
+  const stillExists = await page.request.get(`${adminUrl}/api/ui/v1/edges/${approvedEdgeId}/status`, {
     headers: { "X-Picket-UI": "1" },
   });
   assert.equal(stillExists.status(), 200, "Cancelling delete must keep gateway on Core");
@@ -2603,8 +2575,43 @@ test("live gateway lifecycle: pending keys, manual registration, first report, a
   await settingsPanel.getByRole("button", { name: "Delete gateway" }).click();
   await page.getByRole("dialog").getByRole("button", { name: "Delete gateway" }).click();
   await page.getByText("Gateway deleted").waitFor();
-  const goneRes = await page.request.get(`${core.adminUrl}/api/ui/v1/edges/${approvedEdgeId}/status`, {
+  const goneRes = await page.request.get(`${adminUrl}/api/ui/v1/edges/${approvedEdgeId}/status`, {
     headers: { "X-Picket-UI": "1" },
   });
   assert.equal(goneRes.status(), 404, "Confirmed delete must remove gateway from Core");
+}
+
+test("live gateway lifecycle: pending keys, manual registration, first report, activation recovery, flush ack, settings/conflicts/key replace, controller replace, failed-read recovery, and safe deletion (#1231)", async (t) => {
+  const { core, browser } = await startTestEnvironment(t, "live-core-gateway-e2e-");
+  const idDir = await mkdtemp(path.join(TMP_BASE, "live-core-edge-ids-"));
+  let edgeSession = null;
+  t.after(async () => {
+    if (edgeSession) edgeSession.close();
+    await rm(idDir, { recursive: true, force: true });
+  });
+
+  const context = await browser.newContext({ ignoreHTTPSErrors: true, colorScheme: "light" });
+  const page = await context.newPage();
+  page.setDefaultTimeout(15_000);
+
+  await page.goto(`${core.adminUrl}/`);
+  await completeFirstRunLogin(page, core, "gateway-e2e-pass!");
+  await page.waitForFunction(() => !document.querySelector(".live-status"));
+
+  const identityRes = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/identity`);
+  const edgePort =
+    core.edgePort ??
+    (identityRes.services?.edge_api ? Number.parseInt(new URL(identityRes.services.edge_api).port, 10) : null);
+  assert.ok(edgePort && edgePort > 0, "Expected live Core edge API port");
+
+  const dismissId = await generateEdgeIdentity(idDir, "dismiss-gw");
+  const approveId = await generateEdgeIdentity(idDir, "approve-gw");
+  const manualId = await generateEdgeIdentity(idDir, "manual-gw");
+  const rotatedId = await generateEdgeIdentity(idDir, "rotated-gw");
+
+  const approvedEdgeId = await exercisePendingGatewayKeys(page, core.adminUrl, edgePort, dismissId, approveId);
+  await exerciseManualGatewayRegistration(page, core.adminUrl, manualId, approvedEdgeId);
+  edgeSession = await exerciseLiveEdgeSessionAndFlush(page, core.adminUrl, edgePort, approvedEdgeId, approveId);
+  await exerciseGatewaySettingsAndKeyRotation(page, core.adminUrl, approvedEdgeId, approveId, rotatedId);
+  await exerciseControllerAndSafeDelete(page, core.adminUrl, edgePort, approvedEdgeId, rotatedId);
 });

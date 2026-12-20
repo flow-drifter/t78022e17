@@ -166,8 +166,6 @@ class KeyReplacementRequired extends Error {
   }
 }
 
-export { guardDisplay };
-
 function connectionBadgeTone(tone: string): string {
   if (tone === "ok") return "green";
   if (tone === "critical") return "red";
@@ -907,10 +905,9 @@ function findRelatedGuardAlert(
       a.edge === edgeId &&
       a.state === "open" &&
       (a.kind === "edge_external_health_failed" || a.kind === "edge_external_health_repaired") &&
-      (a.title.includes(GUARD_CHECK_NAME) ||
-        (typeof a.details === "object" &&
-          a.details !== null &&
-          (a.details as Record<string, unknown>).key === GUARD_CHECK_NAME)),
+      typeof a.details === "object" &&
+      a.details !== null &&
+      (a.details as Record<string, unknown>).key === GUARD_CHECK_NAME,
   );
 }
 

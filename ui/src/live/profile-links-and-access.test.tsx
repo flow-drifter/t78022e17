@@ -604,13 +604,16 @@ describe("profile member links and unknown-vs-empty access states (#1063)", () =
 
     // Clear grants to confirmed empty, then fail both refreshes to verify stale-empty vs confirmed-empty.
     grantsMode = "empty";
-    await qc.invalidateQueries({ queryKey: ["temp-allows"] });
+    await qc.invalidateQueries({ queryKey: ["allow-grants"] });
     expect(await screen.findByText("No active temporary allows or recent grants.")).toBeInTheDocument();
 
     // 6. Failed refresh on both queries when last loaded was empty marks results stale, not confirmed empty.
     allowsMode = "fail";
     grantsMode = "fail";
-    await qc.invalidateQueries({ queryKey: ["temp-allows"] });
+    await Promise.all([
+      qc.invalidateQueries({ queryKey: ["temp-allows"] }),
+      qc.invalidateQueries({ queryKey: ["allow-grants"] }),
+    ]);
     expect(await screen.findByText("Showing last loaded active temporary allows")).toBeInTheDocument();
     expect(await screen.findByText("Showing last loaded temporary allow grants")).toBeInTheDocument();
     expect(
@@ -767,20 +770,20 @@ describe("profile member links and unknown-vs-empty access states (#1063)", () =
     );
     cliView.unmount();
 
-    // 4. Gateway refused temporary allows keep stale items on failed refresh and recover on Retry.
+    // 4. Gateway temporary allow grants keep stale items on failed refresh and recover on Retry.
     const edgeView = renderLive("/unifi/e1");
     expect(await screen.findByText("denied.example")).toBeInTheDocument();
     edgeGrantsMode = "fail";
     await edgeView.qc.invalidateQueries({ queryKey: ["allow-grants"] });
-    expect(await screen.findByText("Showing last loaded refused temporary allows")).toBeInTheDocument();
+    expect(await screen.findByText("Showing last loaded temporary allow grants")).toBeInTheDocument();
     expect(screen.getByText("denied.example")).toBeInTheDocument();
     edgeGrantsMode = "empty";
     const staleRefusedNote = screen
-      .getByText("Showing last loaded refused temporary allows")
+      .getByText("Showing last loaded temporary allow grants")
       .closest<HTMLElement>(".note")!;
     fireEvent.click(within(staleRefusedNote).getByRole("button", { name: "Retry" }));
     await waitFor(() =>
-      expect(screen.queryByText("Showing last loaded refused temporary allows")).not.toBeInTheDocument(),
+      expect(screen.queryByText("Showing last loaded temporary allow grants")).not.toBeInTheDocument(),
     );
     expect(screen.queryByText("denied.example")).not.toBeInTheDocument();
     edgeView.unmount();

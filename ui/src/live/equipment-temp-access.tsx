@@ -13,6 +13,8 @@ import { ReadErrorNote } from "./read-note";
 import { describeGrantState, type GrantStateDescription } from "./temporary-allow";
 import { mapWriteError } from "./write-feedback";
 
+const MAX_VISIBLE_GRANTS = 50;
+
 interface AccessDeviceIdentity {
   edge: string;
   device?: string | null;
@@ -24,24 +26,20 @@ function normalizeMac(value: string | null | undefined): string {
   return (value ?? "").trim().toLowerCase();
 }
 
+function matchesDeviceText(itemDevice: string, device: UnifiDeviceView, devMac: string): boolean {
+  if (!itemDevice) return false;
+  if (devMac && normalizeMac(itemDevice) === devMac) return true;
+  return itemDevice === device.id || Boolean(device.name && itemDevice === device.name);
+}
+
 /** Matches a temporary allow or grant to a specific UniFi equipment device on the same gateway. */
 export function matchesUnifiDevice(item: AccessDeviceIdentity, device: UnifiDeviceView): boolean {
   if (item.edge !== device.edge) return false;
-  if (item.device_id && device.id) {
-    return item.device_id === device.id;
-  }
+  if (item.device_id && device.id) return item.device_id === device.id;
   const devMac = normalizeMac(device.mac);
   const itemDevice = (item.device ?? "").trim();
-  if (itemDevice && devMac && normalizeMac(itemDevice) === devMac) {
-    return true;
-  }
-  if (itemDevice && (itemDevice === device.id || (device.name && itemDevice === device.name))) {
-    return true;
-  }
-  if (!item.device_id && !itemDevice && item.source_addr) {
-    return (device.ips ?? []).includes(item.source_addr);
-  }
-  if (!item.device_id && item.source_addr && !devMac) {
+  if (matchesDeviceText(itemDevice, device, devMac)) return true;
+  if (!item.device_id && item.source_addr && (!itemDevice || !devMac)) {
     return (device.ips ?? []).includes(item.source_addr);
   }
   return false;
@@ -215,6 +213,86 @@ function GrantCard({
   );
 }
 
+function TemporaryAccessReadErrors({
+  allowsError,
+  allowsHasData,
+  allowsFetching,
+  onRetryAllows,
+  grantsError,
+  grantsHasData,
+  grantsFetching,
+  onRetryGrants,
+}: Readonly<{
+  allowsError: unknown;
+  allowsHasData: boolean;
+  allowsFetching: boolean;
+  onRetryAllows: () => void;
+  grantsError: unknown;
+  grantsHasData: boolean;
+  grantsFetching: boolean;
+  onRetryGrants: () => void;
+}>) {
+  return (
+    <>
+      {Boolean(allowsError) && (
+        <ReadErrorNote
+          title={
+            allowsHasData
+              ? "Showing last loaded active temporary allows"
+              : "Could not load active temporary allows"
+          }
+          prefix={allowsHasData ? "Could not refresh active temporary allows: " : undefined}
+          error={allowsError}
+          retrying={allowsFetching}
+          onRetry={onRetryAllows}
+        />
+      )}
+      {Boolean(grantsError) && (
+        <ReadErrorNote
+          title={
+            grantsHasData
+              ? "Showing last loaded temporary allow grants"
+              : "Could not load temporary allow grants"
+          }
+          prefix={grantsHasData ? "Could not refresh temporary allow grants: " : undefined}
+          error={grantsError}
+          retrying={grantsFetching}
+          onRetry={onRetryGrants}
+        />
+      )}
+    </>
+  );
+}
+
+function loadingMessage(allowsLoading: boolean, grantsLoading: boolean): string | null {
+  if (allowsLoading && grantsLoading) return "Loading temporary access…";
+  if (allowsLoading) return "Loading active temporary allows…";
+  if (grantsLoading) return "Loading temporary allow grants…";
+  return null;
+}
+
+function filterVisibleGrants(
+  rawGrants: readonly AllowGrant[] | undefined,
+  edgeId: string,
+  device: UnifiDeviceView | undefined,
+  edgeOffline: boolean,
+  asOfMs: number,
+  activeAllowIds: ReadonlySet<string>,
+): Array<{ grant: AllowGrant; status: GrantStateDescription }> {
+  const raw = (rawGrants ?? []).filter((g) => g.edge === edgeId);
+  const scoped = device ? raw.filter((g) => matchesUnifiDevice(g, device)) : raw;
+  const out: Array<{ grant: AllowGrant; status: GrantStateDescription }> = [];
+  for (const g of scoped) {
+    const status = describeGrantState(g, edgeOffline, asOfMs);
+    const keep =
+      status.kind === "refused" ||
+      status.kind === "pending" ||
+      ((status.kind === "acknowledged" || status.kind === "revoke_pending") && !activeAllowIds.has(g.id));
+    if (keep) out.push({ grant: g, status });
+  }
+  return out;
+}
+
 /**
  * Displays active temporary allows, pending requests, and refusals for a gateway or UniFi equipment device,
  * keeping gateway and device identity together and reusing the shared grant status model.
@@ -251,18 +329,12 @@ export function EquipmentTemporaryAccessSection({
   const asOfMs = Math.max(grantsQuery.dataUpdatedAt, allowsQuery.dataUpdatedAt);
   const edgeOffline = edgeOnline === false;
 
-  const visibleGrants = useMemo(() => {
-    const raw = (grantsQuery.data ?? []).filter((g) => g.edge === edgeId);
-    const scoped = device ? raw.filter((g) => matchesUnifiDevice(g, device)) : raw;
-    return scoped.flatMap((g) => {
-      const status = describeGrantState(g, edgeOffline, asOfMs);
-      if (status.kind === "refused" || status.kind === "pending") return [{ grant: g, status }];
-      if ((status.kind === "acknowledged" || status.kind === "revoke_pending") && !activeAllowIds.has(g.id)) {
-        return [{ grant: g, status }];
-      }
-      return [];
-    });
-  }, [grantsQuery.data, edgeId, device, edgeOffline, asOfMs, activeAllowIds]);
+  const visibleGrants = useMemo(
+    () => filterVisibleGrants(grantsQuery.data, edgeId, device, edgeOffline, asOfMs, activeAllowIds),
+    [grantsQuery.data, edgeId, device, edgeOffline, asOfMs, activeAllowIds],
+  );
+  const shownGrants = visibleGrants.slice(0, MAX_VISIBLE_GRANTS);
+  const hiddenGrantCount = visibleGrants.length - shownGrants.length;
 
   const allowsHasData = allowsQuery.data !== undefined;
   const grantsHasData = grantsQuery.data !== undefined;
@@ -278,6 +350,8 @@ export function EquipmentTemporaryAccessSection({
 
   const gatewayIdentity = formatGatewayIdentity(gatewayLabel, edgeId);
   const sectionTitle = totalVisible > 0 ? `Temporary access (${fmt(totalVisible)})` : "Temporary access";
+  const loadingText = loadingMessage(allowsLoading, grantsLoading);
+  const bothLoadedAndEmpty = totalVisible === 0 && allowsHasData && grantsHasData;
 
   function requestRevoke(allowId: string, pendingGrant = false) {
     setRevokeError("");
@@ -287,11 +361,6 @@ export function EquipmentTemporaryAccessSection({
       .catch((e: unknown) => setRevokeError(mapWriteError(e).message));
   }
 
-  let loadingText: string | null = null;
-  if (allowsLoading && grantsLoading) loadingText = "Loading temporary access…";
-  else if (allowsLoading) loadingText = "Loading active temporary allows…";
-  else if (grantsLoading) loadingText = "Loading temporary allow grants…";
-
   return (
     <Section title={sectionTitle}>
       {revokeError && (
@@ -299,37 +368,19 @@ export function EquipmentTemporaryAccessSection({
           <p>{revokeError}</p>
         </Note>
       )}
-      {Boolean(allowsQuery.error) && (
-        <ReadErrorNote
-          title={
-            allowsHasData
-              ? "Showing last loaded active temporary allows"
-              : "Could not load active temporary allows"
-          }
-          prefix={allowsHasData ? "Could not refresh active temporary allows: " : undefined}
-          error={allowsQuery.error}
-          retrying={allowsQuery.isFetching}
-          onRetry={() => void allowsQuery.refetch()}
-        />
-      )}
-      {Boolean(grantsQuery.error) && (
-        <ReadErrorNote
-          title={
-            grantsHasData
-              ? "Showing last loaded temporary allow grants"
-              : "Could not load temporary allow grants"
-          }
-          prefix={grantsHasData ? "Could not refresh temporary allow grants: " : undefined}
-          error={grantsQuery.error}
-          retrying={grantsQuery.isFetching}
-          onRetry={() => void grantsQuery.refetch()}
-        />
-      )}
+      <TemporaryAccessReadErrors
+        allowsError={allowsQuery.error}
+        allowsHasData={allowsHasData}
+        allowsFetching={allowsQuery.isFetching}
+        onRetryAllows={() => void allowsQuery.refetch()}
+        grantsError={grantsQuery.error}
+        grantsHasData={grantsHasData}
+        grantsFetching={grantsQuery.isFetching}
+        onRetryGrants={() => void grantsQuery.refetch()}
+      />
       {loadingText && <p>{loadingText}</p>}
-      {totalVisible === 0 && allowsHasData && grantsHasData && !anyError && (
-        <p>No active temporary allows or pending/refused requests.</p>
-      )}
-      {totalVisible === 0 && allowsHasData && grantsHasData && anyStale && (
+      {bothLoadedAndEmpty && !anyError && <p>No active temporary allows or pending/refused requests.</p>}
+      {bothLoadedAndEmpty && anyStale && (
         <p>No active temporary allows or recent grants were listed in the last loaded results.</p>
       )}
       {allows.map((allow) => (
@@ -343,7 +394,7 @@ export function EquipmentTemporaryAccessSection({
           onRevoke={() => requestRevoke(allow.allow_id)}
         />
       ))}
-      {visibleGrants.map(({ grant, status }) => (
+      {shownGrants.map(({ grant, status }) => (
         <GrantCard
           key={grant.id}
           grant={grant}
@@ -356,6 +407,14 @@ export function EquipmentTemporaryAccessSection({
           go={go}
         />
       ))}
+      {hiddenGrantCount > 0 && (
+        <p>
+          <small>
+            Showing the first {fmt(MAX_VISIBLE_GRANTS)} pending or refused requests ({fmt(hiddenGrantCount)} more not
+            shown). Open Queries or Alerts to inspect older entries.
+          </small>
+        </p>
+      )}
     </Section>
   );
 }

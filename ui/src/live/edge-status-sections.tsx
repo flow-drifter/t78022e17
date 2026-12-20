@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useState } from "react";
 import { AlertTriangle, ArrowUpRight, Layers, Radar, RefreshCw } from "lucide-react";
 import { useFlushEdgeCache } from "@/api/queries/edges";
 import type { ActivationFailure, Alert, EdgeStatusView } from "@/api/types";
@@ -64,15 +64,19 @@ function formatRunningRelease(guidance: ReleaseGuidance, hasReported: boolean): 
   return hasReported ? "—" : "Not reported yet";
 }
 
+function formatServedConfig(rollout: EdgeRolloutSummary): string {
+  if (!rollout.servedConfig) return "—";
+  const base = escapeControl(rollout.servedConfig);
+  return rollout.servedRevision == null ? base : `${base} (rev ${fmt(rollout.servedRevision)})`;
+}
+
 function buildStatusRows(
   edgeId: string,
   guidance: ReleaseGuidance,
   rollout: EdgeRolloutSummary,
 ): FactRow[] {
   const runningValue = formatRunningRelease(guidance, rollout.hasReported);
-  const servedValue = rollout.servedConfig
-    ? `${escapeControl(rollout.servedConfig)}${rollout.servedRevision != null ? ` (rev ${fmt(rollout.servedRevision)})` : ""}`
-    : "—";
+  const servedValue = formatServedConfig(rollout);
   let activeValue = "—";
   if (rollout.activeConfig) {
     activeValue = rollout.configMismatch
@@ -116,7 +120,17 @@ function buildStatusRows(
   return rows;
 }
 
-function ReleaseNotes({
+function ReleaseGuidanceNote({ guidance }: Readonly<{ guidance: ReleaseGuidance }>) {
+  if (!guidance.guidanceTitle || !guidance.guidanceDetail) return null;
+  const severity = guidance.unsupportedRelease || guidance.release.next === "downgrade" ? "warning" : undefined;
+  return (
+    <Note severity={severity} title={guidance.guidanceTitle}>
+      <p>{guidance.guidanceDetail}</p>
+    </Note>
+  );
+}
+
+function InstallRequestNote({
   guidance,
   online,
 }: Readonly<{
@@ -124,45 +138,61 @@ function ReleaseNotes({
   online: boolean;
 }>) {
   const req = guidance.installRequest;
+  if (!req) return null;
+  if (req.pending || req.state === "pending") {
+    const versionSuffix = req.version ? ` to ${escapeControl(req.version)}` : "";
+    const waitCopy = online
+      ? " Waiting for the gateway to acknowledge and stage the release."
+      : " The gateway is offline and will check the request when it reconnects.";
+    return (
+      <Note title="Gateway update request pending">
+        <p>
+          Update{versionSuffix} requested {relativeTime(req.requested_at)}.{waitCopy}
+        </p>
+      </Note>
+    );
+  }
+  if (req.state === "retired") {
+    const versionSuffix = req.version ? ` for ${escapeControl(req.version)}` : "";
+    const reasonSuffix = guidance.retiredInstallReason ? ` ${guidance.retiredInstallReason}.` : "";
+    return (
+      <Note severity="warning" title="Gateway update request retired">
+        <p>
+          The update request{versionSuffix} stopped applying
+          {req.retired_at ? <> ({relativeTime(req.retired_at)})</> : null}.{reasonSuffix}
+        </p>
+      </Note>
+    );
+  }
+  return null;
+}
+
+function FailedUpdateNote({ guidance }: Readonly<{ guidance: ReleaseGuidance }>) {
   const failedUpdate = guidance.lastUpdate?.outcome === "failed" ? guidance.lastUpdate : null;
+  if (!failedUpdate) return null;
+  const stageSuffix = failedUpdate.stage ? ` at stage “${escapeControl(failedUpdate.stage)}”` : "";
+  return (
+    <Note severity="warning" title="Last software update failed">
+      <p>
+        Version {escapeControl(failedUpdate.version || "unknown")} failed{stageSuffix}
+        {failedUpdate.at ? <> ({timestamp(failedUpdate.at)})</> : null}. The gateway kept its previous release.
+      </p>
+    </Note>
+  );
+}
+
+function ReleaseNotes({
+  guidance,
+  online,
+}: Readonly<{
+  guidance: ReleaseGuidance;
+  online: boolean;
+}>) {
   return (
     <>
-      {guidance.guidanceTitle && guidance.guidanceDetail && (
-        <Note
-          severity={guidance.unsupportedRelease || guidance.release.next === "downgrade" ? "warning" : undefined}
-          title={guidance.guidanceTitle}
-        >
-          <p>{guidance.guidanceDetail}</p>
-        </Note>
-      )}
-      {req && (req.pending || req.state === "pending") && (
-        <Note title="Gateway update request pending">
-          <p>
-            Update{req.version ? ` to ${escapeControl(req.version)}` : ""} requested {relativeTime(req.requested_at)}.
-            {online
-              ? " Waiting for the gateway to acknowledge and stage the release."
-              : " The gateway is offline and will check the request when it reconnects."}
-          </p>
-        </Note>
-      )}
-      {req && req.state === "retired" && (
-        <Note severity="warning" title="Gateway update request retired">
-          <p>
-            The update request{req.version ? ` for ${escapeControl(req.version)}` : ""} stopped applying
-            {req.retired_at ? <> ({relativeTime(req.retired_at)})</> : null}.
-            {guidance.retiredInstallReason ? ` ${guidance.retiredInstallReason}.` : ""}
-          </p>
-        </Note>
-      )}
-      {failedUpdate && (
-        <Note severity="warning" title="Last software update failed">
-          <p>
-            Version {escapeControl(failedUpdate.version || "unknown")} failed
-            {failedUpdate.stage ? ` at stage “${escapeControl(failedUpdate.stage)}”` : ""}
-            {failedUpdate.at ? <> ({timestamp(failedUpdate.at)})</> : null}. The gateway kept its previous release.
-          </p>
-        </Note>
-      )}
+      <ReleaseGuidanceNote guidance={guidance} />
+      <InstallRequestNote guidance={guidance} online={online} />
+      <FailedUpdateNote guidance={guidance} />
     </>
   );
 }
@@ -246,6 +276,83 @@ function EdgeActivationFailureNote({ failure, go }: Readonly<{ failure: Activati
   );
 }
 
+function ConfigHeldNote({ rollout }: Readonly<{ rollout: EdgeRolloutSummary }>) {
+  if (!rollout.configHeld) return null;
+  const servedCopy = rollout.servedConfig
+    ? `Core continues serving configuration ${escapeControl(rollout.servedConfig)}`
+    : "No earlier configuration is served yet";
+  const activeCopy = rollout.activeConfig ? `; gateway active version is ${escapeControl(rollout.activeConfig)}.` : ".";
+  return (
+    <Note severity="warning" title={`Newer configuration held back · ${rollout.configHeld.reasonLabel}`}>
+      <p>{escapeControl(rollout.configHeld.message)}</p>
+      <p>
+        {servedCopy}
+        {activeCopy}
+      </p>
+    </Note>
+  );
+}
+
+function RecoveryUnavailableNote({
+  recovery,
+  go,
+}: Readonly<{
+  recovery: NonNullable<EdgeRolloutSummary["recoveryUnavailable"]>;
+  go: Go;
+}>) {
+  const targetSuffix = recovery.target ? ` (${escapeControl(recovery.target)})` : "";
+  const reasonSuffix = recovery.reason ? ` Reason: ${escapeControl(recovery.reason)}.` : "";
+  const triesSuffix = recovery.tries == null ? "" : ` Recorded attempts: ${fmt(recovery.tries)}.`;
+  const alertAction =
+    recovery.alertId == null ? undefined : (
+      <a className="text-link" {...go.link("alerts", String(recovery.alertId))}>
+        Open alert <ArrowUpRight size={14} />
+      </a>
+    );
+  return (
+    <Note severity="critical" title="Recovery unavailable" action={alertAction}>
+      <p>
+        The gateway could not restore its previous rules after a failed activation{targetSuffix}.{reasonSuffix}
+        {triesSuffix}
+      </p>
+    </Note>
+  );
+}
+
+function NotLoadedNote({ rollout }: Readonly<{ rollout: EdgeRolloutSummary }>) {
+  if (rollout.notLoaded.length === 0) return null;
+  const intro =
+    rollout.activationState === "applied"
+      ? "The gateway reports the configuration applied, but these on-disk parts are not loaded:"
+      : "These parts named by the running configuration are not loaded:";
+  return (
+    <Note severity="warning" title="Parts not loaded on gateway">
+      <p>{intro}</p>
+      <ul>
+        {rollout.notLoaded.map((entry) => (
+          <li key={`${entry.component}:${entry.id}`}>{escapeControl(entry.label)}</li>
+        ))}
+      </ul>
+    </Note>
+  );
+}
+
+function DependencyGapsNote({ gaps }: Readonly<{ gaps: EdgeRolloutSummary["dependencyGaps"] }>) {
+  if (gaps.length === 0) return null;
+  return (
+    <Note severity="warning" title="Missing or unavailable dependencies">
+      <ul>
+        {gaps.map((gap) => (
+          <li key={gap.kind}>
+            <strong>{escapeControl(gap.label)}</strong>
+            {gap.items.length > 0 ? `: ${gap.items.map(escapeControl).join(", ")}` : ""} — {escapeControl(gap.detail)}
+          </li>
+        ))}
+      </ul>
+    </Note>
+  );
+}
+
 function RolloutAlertsAndExceptions({
   rollout,
   go,
@@ -255,17 +362,7 @@ function RolloutAlertsAndExceptions({
 }>) {
   return (
     <>
-      {rollout.configHeld && (
-        <Note severity="warning" title={`Newer configuration held back · ${rollout.configHeld.reasonLabel}`}>
-          <p>{escapeControl(rollout.configHeld.message)}</p>
-          <p>
-            {rollout.servedConfig
-              ? `Core continues serving configuration ${escapeControl(rollout.servedConfig)}`
-              : "No earlier configuration is served yet"}
-            {rollout.activeConfig ? `; gateway active version is ${escapeControl(rollout.activeConfig)}.` : "."}
-          </p>
-        </Note>
-      )}
+      <ConfigHeldNote rollout={rollout} />
       {rollout.revertingDetail && (
         <Note severity="warning" title="Reverting failed activation">
           <p>
@@ -275,54 +372,9 @@ function RolloutAlertsAndExceptions({
           </p>
         </Note>
       )}
-      {rollout.recoveryUnavailable && (
-        <Note
-          severity="critical"
-          title="Recovery unavailable"
-          action={
-            rollout.recoveryUnavailable.alertId != null ? (
-              <a className="text-link" {...go.link("alerts", String(rollout.recoveryUnavailable.alertId))}>
-                Open alert <ArrowUpRight size={14} />
-              </a>
-            ) : undefined
-          }
-        >
-          <p>
-            The gateway could not restore its previous rules after a failed activation
-            {rollout.recoveryUnavailable.target ? ` (${escapeControl(rollout.recoveryUnavailable.target)})` : ""}.
-            {rollout.recoveryUnavailable.reason ? ` Reason: ${escapeControl(rollout.recoveryUnavailable.reason)}.` : ""}
-            {rollout.recoveryUnavailable.tries != null
-              ? ` Recorded attempts: ${fmt(rollout.recoveryUnavailable.tries)}.`
-              : ""}
-          </p>
-        </Note>
-      )}
-      {rollout.notLoaded.length > 0 && (
-        <Note severity="warning" title="Parts not loaded on gateway">
-          <p>
-            {rollout.activationState === "applied"
-              ? "The gateway reports the configuration applied, but these on-disk parts are not loaded:"
-              : "These parts named by the running configuration are not loaded:"}
-          </p>
-          <ul>
-            {rollout.notLoaded.map((entry) => (
-              <li key={`${entry.component}:${entry.id}`}>{escapeControl(entry.label)}</li>
-            ))}
-          </ul>
-        </Note>
-      )}
-      {rollout.dependencyGaps.length > 0 && (
-        <Note severity="warning" title="Missing or unavailable dependencies">
-          <ul>
-            {rollout.dependencyGaps.map((gap) => (
-              <li key={gap.kind}>
-                <strong>{escapeControl(gap.label)}</strong>
-                {gap.items.length > 0 ? `: ${gap.items.map(escapeControl).join(", ")}` : ""} — {escapeControl(gap.detail)}
-              </li>
-            ))}
-          </ul>
-        </Note>
-      )}
+      {rollout.recoveryUnavailable && <RecoveryUnavailableNote recovery={rollout.recoveryUnavailable} go={go} />}
+      <NotLoadedNote rollout={rollout} />
+      <DependencyGapsNote gaps={rollout.dependencyGaps} />
       <RolloutExceptionList items={rollout.exceptions} />
     </>
   );
@@ -611,6 +663,80 @@ export function EdgeConditionsAndAlertsSection({
   );
 }
 
+function buildTimingRows(
+  online: boolean,
+  status: EdgeStatusView,
+  diagLog: ReturnType<typeof diagLogWords>,
+): FactRow[] {
+  const rows: FactRow[] = [];
+  const offlineAt = online ? null : (status.offline_since ?? status.last_seen ?? null);
+  if (offlineAt) {
+    rows.push({
+      label: "Offline since",
+      value: (
+        <>
+          {timestamp(offlineAt)} ({relativeTime(offlineAt)})
+        </>
+      ),
+    });
+  }
+  if (typeof status.alert_after_s === "number" && status.alert_after_s > 0) {
+    rows.push({ label: "Offline alert threshold", value: formatAlertDelay(status.alert_after_s) });
+  }
+  if (diagLog) {
+    rows.push({
+      label: "Diagnostic log storage",
+      value: <State tone={diagLogBadgeTone(diagLog.tone)}>{diagLog.text}</State>,
+    });
+  }
+  return rows;
+}
+
+function RecentGatewayEvents({
+  events,
+}: Readonly<{
+  events: NonNullable<EdgeStatusView["events"]>;
+}>) {
+  const [visibleEventCount, setVisibleEventCount] = useState(EVENTS_PAGE_SIZE);
+  if (events.length === 0) return null;
+  const shownEvents = events.slice(0, visibleEventCount);
+  const remainingEvents = events.length - shownEvents.length;
+  return (
+    <details>
+      <summary>Recent gateway events ({fmt(events.length)})</summary>
+      <div className="status-queues">
+        {shownEvents.map((ev, idx) => {
+          const words = eventWords(ev.kind, ev.detail);
+          return (
+            <div className="status-queue-row" key={`${ev.at}:${ev.kind}:${idx}`}>
+              <div>
+                <strong>{escapeControl(words.title)}</strong>
+                {words.text && (
+                  <div>
+                    <small>{escapeControl(words.text)}</small>
+                  </div>
+                )}
+              </div>
+              <small>{relativeTime(ev.at)}</small>
+            </div>
+          );
+        })}
+      </div>
+      {remainingEvents > 0 && (
+        <div className="live-banner-actions">
+          <button
+            type="button"
+            className="action secondary"
+            onClick={() => setVisibleEventCount((n) => n + EVENTS_PAGE_SIZE)}
+          >
+            Show more events ({fmt(remainingEvents)} remaining)
+          </button>
+        </div>
+      )}
+    </details>
+  );
+}
+
 /**
  * Shows offline/alert timing, diagnostic log storage status, heartbeat operational stats
  * (cache, firewall capacity/rejections, log spool backlog), and paginated recent events (#1227).
@@ -624,38 +750,12 @@ export function EdgeOperationalDetailsSection({
   hasReported: boolean;
   status: EdgeStatusView;
 }>) {
-  const [visibleEventCount, setVisibleEventCount] = useState(EVENTS_PAGE_SIZE);
   const diagLog = diagLogWords(status.diag_log);
   const stats = extractHeartbeatOperationalStats(status.heartbeat);
   const events = Array.isArray(status.events) ? status.events : [];
-  const alertAfterS = typeof status.alert_after_s === "number" && status.alert_after_s > 0 ? status.alert_after_s : null;
-
-  const timingRows: FactRow[] = [];
-  if (!online && (status.offline_since || status.last_seen)) {
-    const offlineAt = status.offline_since || status.last_seen;
-    if (offlineAt) {
-      timingRows.push({
-        label: "Offline since",
-        value: (
-          <>
-            {timestamp(offlineAt)} ({relativeTime(offlineAt)})
-          </>
-        ),
-      });
-    }
-  }
-  if (alertAfterS !== null) {
-    timingRows.push({ label: "Offline alert threshold", value: formatAlertDelay(alertAfterS) });
-  }
-  if (diagLog) {
-    timingRows.push({
-      label: "Diagnostic log storage",
-      value: <State tone={diagLogBadgeTone(diagLog.tone)}>{diagLog.text}</State>,
-    });
-  }
 
   const operationalRows: FactRow[] = [
-    ...timingRows,
+    ...buildTimingRows(online, status, diagLog),
     ...(stats?.cache ? buildCacheRows(stats.cache) : []),
     ...(stats?.firewall ? buildFirewallRows(stats.firewall) : []),
     ...(stats?.spool ? buildSpoolRows(stats.spool) : []),
@@ -665,8 +765,6 @@ export function EdgeOperationalDetailsSection({
   if (!hasDetails && !hasReported) return null;
 
   const autoOpenDetails = Boolean(!online || diagLog?.tone === "attention" || stats?.hasAttention);
-  const shownEvents = events.slice(0, visibleEventCount);
-  const remainingEvents = events.length - shownEvents.length;
 
   return (
     <Section title="Operational details">
@@ -683,39 +781,63 @@ export function EdgeOperationalDetailsSection({
       ) : (
         <p>No operational counters reported in the latest heartbeat.</p>
       )}
-      {events.length > 0 && (
-        <details>
-          <summary>Recent gateway events ({fmt(events.length)})</summary>
-          <div className="status-queues">
-            {shownEvents.map((ev, idx) => {
-              const words = eventWords(ev.kind, ev.detail);
-              return (
-                <div className="status-queue-row" key={`${ev.at}:${ev.kind}:${idx}`}>
-                  <div>
-                    <strong>{escapeControl(words.title)}</strong>
-                    {words.text && (
-                      <div>
-                        <small>{escapeControl(words.text)}</small>
-                      </div>
-                    )}
-                  </div>
-                  <small>{relativeTime(ev.at)}</small>
-                </div>
-              );
-            })}
-          </div>
-          {remainingEvents > 0 && (
-            <div className="live-banner-actions">
-              <button
-                type="button"
-                className="action secondary"
-                onClick={() => setVisibleEventCount((n) => n + EVENTS_PAGE_SIZE)}
-              >
-                Show more events ({fmt(remainingEvents)} remaining)
-              </button>
-            </div>
-          )}
-        </details>
+      <RecentGatewayEvents events={events} />
+    </Section>
+  );
+}
+
+function DnsFlushStatusSection({
+  latestFlush,
+  isPending,
+  online,
+  displayName,
+}: Readonly<{
+  latestFlush: NonNullable<ReturnType<typeof latestRequestOfKind>>;
+  isPending: boolean;
+  online: boolean;
+  displayName: string;
+}>) {
+  if (!isPending && latestFlush.state !== "applied" && latestFlush.state !== "retired") return null;
+  const retiredReason =
+    latestFlush.state === "retired" && latestFlush.retired_reason
+      ? label(REQUEST_RETIRED, latestFlush.retired_reason)
+      : null;
+
+  return (
+    <Section title="DNS answer cache">
+      {isPending && (
+        <Note title="DNS cache flush pending">
+          <p>
+            Flush requested {relativeTime(latestFlush.requested_at)} ({timestamp(latestFlush.requested_at)}).
+            {online
+              ? ` Waiting for ${displayName} to acknowledge clearing its DNS answer cache.`
+              : ` ${displayName} is offline; Core keeps this flush queued until the gateway reconnects and acknowledges it.`}
+          </p>
+        </Note>
+      )}
+      {!isPending && latestFlush.state === "applied" && (
+        <FactList
+          rows={[
+            {
+              label: "Last cache flush",
+              value: (
+                <>
+                  <State tone="green">Acknowledged</State> · requested {relativeTime(latestFlush.requested_at)} (
+                  {timestamp(latestFlush.requested_at)})
+                </>
+              ),
+            },
+          ]}
+        />
+      )}
+      {!isPending && latestFlush.state === "retired" && (
+        <Note severity="warning" title="DNS cache flush request retired">
+          <p>
+            The flush requested {relativeTime(latestFlush.requested_at)} stopped applying before the gateway ran it
+            {latestFlush.retired_at ? <> ({relativeTime(latestFlush.retired_at)})</> : null}.
+            {retiredReason ? ` ${retiredReason}.` : ""}
+          </p>
+        </Note>
       )}
     </Section>
   );
@@ -738,70 +860,31 @@ export function EdgeDnsFlushControls({
 }>) {
   const { notify } = useLiveSession();
   const flushCache = useFlushEdgeCache();
-  const flushingRef = useRef(false);
 
-  const pendingFlush = pendingRequest(status, "flush_dns");
+  const pendingFlush = Array.isArray(status.requests) ? pendingRequest(status, "flush_dns") : undefined;
   const latestFlush = latestRequestOfKind(status.requests, "flush_dns");
   const isPending = Boolean(pendingFlush || latestFlush?.state === "pending");
   const gatewayTarget = displayName !== escapeControl(edgeId) ? `${displayName} (${escapeControl(edgeId)})` : displayName;
 
   async function submitFlush() {
-    if (flushingRef.current || isPending) return;
-    flushingRef.current = true;
+    if (isPending) return;
     try {
       await flushCache.mutateAsync(edgeId);
       notify(`DNS cache flush requested for ${displayName}`);
     } catch (e: unknown) {
       throw new Error(mapWriteError(e).message, { cause: e });
-    } finally {
-      flushingRef.current = false;
     }
   }
 
-  const retiredReason =
-    latestFlush?.state === "retired" && latestFlush.retired_reason
-      ? label(REQUEST_RETIRED, latestFlush.retired_reason)
-      : null;
-
   return (
     <>
-      {latestFlush && (isPending || latestFlush.state === "applied" || latestFlush.state === "retired") && (
-        <Section title="DNS answer cache">
-          {isPending && (
-            <Note title="DNS cache flush pending">
-              <p>
-                Flush requested {relativeTime(latestFlush.requested_at)} ({timestamp(latestFlush.requested_at)}).
-                {online
-                  ? ` Waiting for ${displayName} to acknowledge clearing its DNS answer cache.`
-                  : ` ${displayName} is offline; Core keeps this flush queued until the gateway reconnects and acknowledges it.`}
-              </p>
-            </Note>
-          )}
-          {!isPending && latestFlush.state === "applied" && (
-            <FactList
-              rows={[
-                {
-                  label: "Last cache flush",
-                  value: (
-                    <>
-                      <State tone="green">Acknowledged</State> · requested {relativeTime(latestFlush.requested_at)} (
-                      {timestamp(latestFlush.requested_at)})
-                    </>
-                  ),
-                },
-              ]}
-            />
-          )}
-          {!isPending && latestFlush.state === "retired" && (
-            <Note severity="warning" title="DNS cache flush request retired">
-              <p>
-                The flush requested {relativeTime(latestFlush.requested_at)} stopped applying before the gateway ran it
-                {latestFlush.retired_at ? <> ({relativeTime(latestFlush.retired_at)})</> : null}.
-                {retiredReason ? ` ${retiredReason}.` : ""}
-              </p>
-            </Note>
-          )}
-        </Section>
+      {latestFlush && (
+        <DnsFlushStatusSection
+          latestFlush={latestFlush}
+          isPending={isPending}
+          online={online}
+          displayName={displayName}
+        />
       )}
 
       <QuickActions>

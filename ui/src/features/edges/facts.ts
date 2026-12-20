@@ -342,11 +342,16 @@ export function releaseNextWords(r: Release): string | null {
 
 /** A request of this kind the edge has not confirmed yet. */
 export function pendingRequest(s: EdgeStatusView | undefined, kind: string) {
-  if (!s || !Array.isArray(s.requests)) return undefined;
-  return s.requests.find((r) => r.kind === kind && r.pending);
+  return s?.requests.find((r) => r.kind === kind && r.pending);
 }
 
 const short = (id: unknown) => (typeof id === "string" ? id.slice(0, 16) : "");
+
+function formatTriesSuffix(raw: unknown): string {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return "";
+  const unit = raw === 1 ? "try" : "tries";
+  return ` after ${raw} ${unit}`;
+}
 
 /** What a version event is about: the configuration, a bundle, or a lookup provider's verdicts. */
 function versionSubject(d: Record<string, unknown>): string {
@@ -386,7 +391,7 @@ export function eventWords(kind: string, detail: unknown): { title: string; text
     case "recovery_unavailable": {
       const target = short(d.target ?? d.claimed_target);
       const reason = detailText(d.reason) ?? "rollback did not complete";
-      const tries = typeof d.tries === "number" && Number.isFinite(d.tries) ? ` after ${d.tries} ${d.tries === 1 ? "try" : "tries"}` : "";
+      const tries = formatTriesSuffix(d.tries);
       return {
         title,
         text: `Could not restore previous rules${target ? ` (target ${target})` : ""}${tries}: ${reason}.`,

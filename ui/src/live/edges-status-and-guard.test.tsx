@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Alert, AllowGrant, EdgeStatusView, TempAllowView, UnifiDeviceView } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply, type Route } from "@/test/mock-api";
+import { openSocket, socket } from "@/test/sockets";
 import { LiveApp } from "./app";
 
 const T0 = "2026-12-20T01:00:00Z";
@@ -155,7 +156,7 @@ function makeGatewayRoutes(opts: GatewayHarnessOpts): Route[] {
   ];
 }
 
-describe("PR 2 · gateway updates, rollout exceptions, critical conditions, flush tracking, Activity links, Guard consolidation, equipment access, and 90s freshness", () => {
+describe("gateway updates, rollout exceptions, critical conditions, flush tracking, Activity links, Guard consolidation, equipment access, and 90s freshness", () => {
   it("shows CLI/Core downgrade guidance without Install update button, plus held config, reverting, recovery_unavailable, unloaded parts, and dependency gaps (#1225, #1226)", async () => {
     let status = makeEdgeStatus({
       config_held: { reason: "over_budget", message: "Bundle memory exceeds 64 MiB budget" },
@@ -450,6 +451,14 @@ describe("PR 2 · gateway updates, rollout exceptions, critical conditions, flus
     expect(gwRowLink.getAttribute("href")).toContain("/queries/rec-gw-1");
     expect(gwRowLink.getAttribute("href")).toContain("device=gw-1");
 
+    // Clicking a decision filter carries decision= into Open in Queries and recent query links.
+    const decisionGroup = screen.getByRole("group", { name: "Filter by decision" });
+    fireEvent.click(within(decisionGroup).getByRole("button", { name: /Blocked/i }));
+    const filteredLink = screen.getByRole("link", { name: /Open in Queries/i });
+    expect(filteredLink.getAttribute("href")).toContain("decision=block");
+    expect(screen.getByRole("link", { name: /gw-self\.example/i }).getAttribute("href")).toContain("decision=block");
+    fireEvent.click(within(decisionGroup).getByRole("button", { name: /Blocked/i }));
+
     // Switch to Client requests scope -> exclude_device=gw-1 and clicking expired record opens Queries cleanly.
     fireEvent.click(screen.getByRole("button", { name: "Client requests" }));
     const cliRowLink = await screen.findByRole("link", { name: /client-app\.example/i });
@@ -500,10 +509,22 @@ describe("PR 2 · gateway updates, rollout exceptions, critical conditions, flus
         "02:00:00:00:00:22": { state: "failed", version: "0.3.9", at: T0, error: "ssh unreachable" },
       },
     });
-    mockApi(makeGatewayRoutes({ status: () => status }));
+    const apGuardAlert = makeAlert({
+      id: 211,
+      kind: "edge_external_health_failed",
+      title: "picket-unifi-guard-ap-020000000011 failed",
+      details: { key: "picket-unifi-guard-ap-020000000011" },
+    });
+    mockApi(makeGatewayRoutes({ status: () => status, alerts: () => [apGuardAlert] }));
 
     const view = renderLive("/unifi/e1");
-    expect(await screen.findByRole("heading", { name: "Picket Guard" })).toBeInTheDocument();
+    const guardHeading = await screen.findByRole("heading", { name: "Picket Guard" });
+    const guardSection = guardHeading.closest("section");
+    expect(guardSection).not.toBeNull();
+    // AP Guard alert must NOT be linked as the gateway's own Guard alert; it remains in Recorded open alerts.
+    expect(within(guardSection as HTMLElement).queryByRole("link", { name: /Open alert/i })).toBeNull();
+    expect(screen.getByText("Recorded open alerts (1)")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /picket-unifi-guard-ap-020000000011/i })).toHaveAttribute("href", "/alerts/211");
     // No duplicate "Guard health" section for picket-unifi-guard; independent checks are separate.
     expect(screen.queryByRole("heading", { name: "Guard health" })).toBeNull();
     expect(screen.getByRole("heading", { name: "External health checks" })).toBeInTheDocument();
@@ -650,32 +671,39 @@ describe("PR 2 · gateway updates, rollout exceptions, critical conditions, flus
     });
   });
 
-  it("expires Online to Offline at Core's 90s threshold without manual reload or events and recovers on a fresh report (#1328 check #4)", async () => {
+  it("expires Online to Offline at Core's 90s threshold without manual reload or events and recovers on a fresh edge_status event (#1328 check #4)", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const heard1 = new Date(Date.now() - 5_000).toISOString();
     let status = makeEdgeStatus({ online: true, last_seen: heard1 });
 
     mockApi(makeGatewayRoutes({ status: () => status }));
 
-    const { qc } = renderLive("/unifi/e1");
+    renderLive("/unifi/e1");
+    openSocket();
     await waitFor(() => {
       expect(screen.getAllByText("Online").length).toBeGreaterThanOrEqual(2);
     });
 
-    // Disconnect immediately after heartbeat with NO WebSocket events; Core marks offline once >90s elapses.
-    status = makeEdgeStatus({ online: false, last_seen: heard1, offline_since: new Date(Date.now() + 85_000).toISOString() });
+    // Before 90s elapses (65s since heard1), gateway must still appear Online.
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(87_000);
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(screen.getAllByText("Online").length).toBeGreaterThanOrEqual(2);
+
+    // Disconnect immediately after heartbeat with NO WebSocket events; Core marks offline once >90s elapses.
+    status = makeEdgeStatus({ online: false, last_seen: heard1, offline_since: new Date(Date.now() + 25_000).toISOString() });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
     });
     await waitFor(() => {
       expect(screen.getAllByText("Offline").length).toBeGreaterThanOrEqual(2);
     });
 
-    // Fresh report arrives -> recovers cleanly back to Online.
+    // Fresh report arrives over WebSocket edge_status event -> recovers cleanly back to Online.
     const heard2 = new Date(Date.now()).toISOString();
     status = makeEdgeStatus({ online: true, last_seen: heard2, offline_since: null });
-    await act(async () => {
-      await qc.invalidateQueries({ queryKey: ["edges"] });
+    act(() => {
+      socket().emit({ type: "edge_status", data: { edge: "e1", event: "heartbeat" } });
     });
     await waitFor(() => {
       expect(screen.getAllByText("Online").length).toBeGreaterThanOrEqual(2);
