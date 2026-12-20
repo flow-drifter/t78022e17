@@ -684,16 +684,17 @@ export function LiveClientsPage({
   const isFiltered = Boolean(trimmed) || hasActiveClientFilters(filters);
   const hasNextObservedPage = searchOffPage ? seenSearchQuery.hasNextPage : seenQuery.hasNextPage;
   const unifiDevicesLoaded = unifiDevicesQuery.data !== undefined;
-  const searchFirstPage = searchOffPage ? seenSearchQuery.data?.pages[0] : undefined;
+  const loadedPages = [...(seenQuery.data?.pages ?? []), ...(searchOffPage ? (seenSearchQuery.data?.pages ?? []) : [])];
+  const scanComplete = loadedPages.every((p) => p.complete);
   // False when a gateway's UniFi inventory is unread: Core could not leave out its equipment.
-  const inventoryComplete = [firstPage, searchFirstPage].every((p) => p?.inventory_complete !== false);
+  const inventoryComplete = loadedPages.every((p) => p.inventory_complete !== false);
 
   const { activeCount, activeBound } = computeClientActiveSummary({
     allRows: rows,
     visibleRows: visibleContexts.map((c) => c.row),
     isFiltered,
     firstPageTotal: firstPage?.total,
-    firstPageComplete: firstPage?.complete ?? true,
+    scanComplete,
     hasNextPage: hasNextObservedPage,
     inventoryComplete,
   });
@@ -705,7 +706,7 @@ export function LiveClientsPage({
     seenError,
     seenHasData: firstPage !== undefined,
   });
-  const totalComplete = !hasNextObservedPage && (firstPage?.complete ?? true) && !seenError && !clientsQuery.error;
+  const totalComplete = !hasNextObservedPage && scanComplete && !seenError && !clientsQuery.error;
 
   function toggleSort(column: ClientSortColumn) {
     setSort((prev) =>
@@ -754,7 +755,7 @@ export function LiveClientsPage({
         onRetryGrants={() => void grantsQuery.refetch()}
         tempAccessTruncated={tempAccessTruncated}
         firstPageRange={firstPage?.range}
-        firstPageIncomplete={Boolean(firstPage && !firstPage.complete)}
+        firstPageIncomplete={!scanComplete}
       />
 
       <div className="grid-scroll">
@@ -1925,7 +1926,7 @@ function useResolvedClient(
   const clientsQuery = useUnifiClients(edgeScope);
   const unifiDevicesQuery = useUnifiDevices(edgeScope);
   const seenQuery = useSeenDevicesPages(
-    { ...rangeParams, per_edge: true },
+    { ...rangeParams, per_edge: true, clients_only: true },
     { limit: 1000, keepPrevious },
   );
 
@@ -1934,8 +1935,8 @@ function useResolvedClient(
     [seenQuery.data],
   );
   const baseRows = useMemo(
-    () => combineClients(clientsQuery.data ?? [], baseSeenItems, unifiDevicesQuery.data),
-    [clientsQuery.data, baseSeenItems, unifiDevicesQuery.data],
+    () => combineClients(clientsQuery.data ?? [], baseSeenItems),
+    [clientsQuery.data, baseSeenItems],
   );
   const baseRow = findCombinedClient(baseRows, clientKey, parsed);
   const seenRangeExpired = isRangeNotRetained(seenQuery.error);
@@ -1943,16 +1944,16 @@ function useResolvedClient(
 
   const needRangeLookup = !baseRow && baseReady && !seenQuery.error && seenQuery.hasNextPage;
   const seenRangeLookup = useSeenDevices(
-    { ...rangeParams, per_edge: true, q: lookupKey, ...edgeParam, limit: 1000 },
+    { ...rangeParams, per_edge: true, clients_only: true, q: lookupKey, ...edgeParam, limit: 1000 },
     { enabled: needRangeLookup },
   );
   const rangeItems = needRangeLookup ? seenRangeLookup.data?.items : undefined;
   const rangeRows = useMemo(
     () =>
       rangeItems
-        ? combineClients(clientsQuery.data ?? [], mergeSeenDevices(baseSeenItems, rangeItems), unifiDevicesQuery.data)
+        ? combineClients(clientsQuery.data ?? [], mergeSeenDevices(baseSeenItems, rangeItems))
         : baseRows,
-    [rangeItems, clientsQuery.data, baseSeenItems, unifiDevicesQuery.data, baseRows],
+    [rangeItems, clientsQuery.data, baseSeenItems, baseRows],
   );
   const rangeRow = findCombinedClient(rangeRows, clientKey, parsed);
 
@@ -1960,20 +1961,16 @@ function useResolvedClient(
   const needRetentionLookup =
     !rangeRow && baseReady && (!seenQuery.error || seenRangeExpired) && rangeSettled;
   const seenRetentionLookup = useSeenDevices(
-    { per_edge: true, q: lookupKey, ...edgeParam, limit: 1000 },
+    { per_edge: true, clients_only: true, q: lookupKey, ...edgeParam, limit: 1000 },
     { enabled: needRetentionLookup },
   );
   const retentionItems = needRetentionLookup ? seenRetentionLookup.data?.items : undefined;
   const rows = useMemo(
     () =>
       retentionItems
-        ? combineClients(
-            clientsQuery.data ?? [],
-            mergeSeenDevices(baseSeenItems, rangeItems ?? [], retentionItems),
-            unifiDevicesQuery.data,
-          )
+        ? combineClients(clientsQuery.data ?? [], mergeSeenDevices(baseSeenItems, rangeItems ?? [], retentionItems))
         : rangeRows,
-    [retentionItems, clientsQuery.data, baseSeenItems, rangeItems, unifiDevicesQuery.data, rangeRows],
+    [retentionItems, clientsQuery.data, baseSeenItems, rangeItems, rangeRows],
   );
 
   const row = findCombinedClient(rows, clientKey, parsed);

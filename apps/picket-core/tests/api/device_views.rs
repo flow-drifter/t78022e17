@@ -505,6 +505,8 @@ async fn clients_only_leaves_out_equipment_before_counting_and_paging() {
             rec(5, 5, "192.0.2.3", Some(SWITCH), "kids"),
             rec(6, 6, "192.0.2.2", Some(AP), "kids"),
             rec(7, 7, "192.0.2.2", Some(AP), "kids"),
+            // The only record naming `guests`: equipment's.
+            rec(8, 7, "192.0.2.2", Some(AP), "guests"),
         ],
     )
     .await;
@@ -572,9 +574,24 @@ async fn clients_only_leaves_out_equipment_before_counting_and_paging() {
         "{v}"
     );
 
+    // Equipment's records give no hint either: the address-only device at the AP's address has
+    // none, and a search for the AP's MAC finds e2's client alone.
+    let (_, v) = get(&c, &format!("/devices?per_edge=true&clients_only=true&q={AP}")).await;
+    let found: Vec<(&str, &str)> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| (d["edge"].as_str().unwrap(), d["key"].as_str().unwrap()))
+        .collect();
+    assert_eq!(found, [(e2.id.as_str(), AP)], "{v}");
+    // Nor do they put a device under a profile: only equipment's records name `guests`.
+    let (_, v) = get(&c, "/devices?clients_only=true&profile=guests").await;
+    assert_eq!((&v["items"], &v["total"]), (&json!([]), &json!(0)), "{v}");
+    let (_, v) = get(&c, "/devices?profile=guests").await;
+    assert_eq!(v["items"][0]["key"], AP, "{v}");
+
     // With the profile, search and time filters: kids, on a MAC with "0c:0" (the AP's MAC on
-    // e2 and the address-only device, whose hint is the AP's MAC, don't match), between minutes 1
-    // and 10.
+    // e2 and the address-only device don't match), between minutes 1 and 10.
     let from = ts(base + jiff::SignedDuration::from_mins(1));
     let to = ts(base + jiff::SignedDuration::from_mins(10));
     let (filtered, pages) = all_pages(

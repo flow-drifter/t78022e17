@@ -2448,14 +2448,14 @@ pub fn devices(store: &LogStore, f: &DeviceFilter) -> Result<DeviceScan> {
             if with_profile.as_ref().is_some_and(|k| !k.contains(&bucket)) {
                 continue;
             }
-            hints.note(&key, &s);
-            // Equipment's records are left out by the edge they came from, before they are
-            // combined across edges or counted against the bound.
+            // Equipment's records are left out by the edge they came from, before they give
+            // address hints, are combined across edges or are counted against the bound.
             let unread = match &f.equipment {
                 Some(e) if e.lists(&s.edge, &key) => continue,
                 Some(e) => is_mac(&key) && e.unread.contains(&s.edge),
                 None => false,
             };
+            hints.note(&key, &s);
             if !seen.contains_key(&bucket) && seen.len() >= MAX_DEVICES {
                 complete = false;
                 continue;
