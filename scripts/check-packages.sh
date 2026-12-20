@@ -1566,7 +1566,7 @@ timesync_request() (
 	as_root runuser -u picket -- touch "$request" || return 1
 	i=0
 	while { [ "$(state)" != activating ] || present; } && [ "$i" -lt 10 ]; do i=$((i + 1)); sleep 1; done
-	[ "$(state)" = activating ] && ! present || { say "the request didn't start $unit"; return 1; }
+	if [ "$(state)" != activating ] || present; then say "the request didn't start $unit"; return 1; fi
 	as_root runuser -u picket -- touch "$request" || return 1
 	settle 30 || return 1
 	[ "$(state)" = inactive ] || { say "$unit ended $(state)"; return 1; }
