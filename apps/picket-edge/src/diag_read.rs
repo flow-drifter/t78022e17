@@ -342,7 +342,7 @@ fn open(dir: &Path, id: FileId) -> OpenFile {
         let Ok(m) = f.metadata() else {
             return OpenFile::Unreadable;
         };
-        if m.is_file() && FileId::of(&m) == id {
+        if m.is_file() && m.uid() == rustix::process::geteuid().as_raw() && FileId::of(&m) == id {
             return OpenFile::Opened(f, entry.number, m.len());
         }
     }
@@ -400,7 +400,7 @@ impl<'a> Files<'a> {
     /// The files from `pos` (newest when `None`), and whether `pos` named a file that's gone.
     fn new(dir: Option<&'a Path>, pos: Option<FilePos>, budget: u64) -> (Self, bool) {
         let mut files = Self {
-            dir: dir.filter(|d| crate::diag_log::check_dir(d).is_ok()),
+            dir: None,
             file: None,
             buf: Vec::new(),
             buf_start: 0,
@@ -413,39 +413,83 @@ impl<'a> Files<'a> {
             reached_first_rotated: false,
             unreadable: false,
         };
-        let Some(dir) = files.dir else {
+        if pos == Some(FilePos::Done) {
+            return (files, false);
+        }
+        let Some(d) = dir else {
             // The SSD isn't passing now: a cursor keeps its place in the files for when it is.
             if let Some(p @ FilePos::At(..)) = pos {
                 files.pos = p;
+                files.started = p;
             }
             return (files, false);
         };
+        match crate::diag_log::check_dir(d) {
+            Ok(()) => files.dir = Some(d),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return (files, matches!(pos, Some(FilePos::At(..))));
+            }
+            Err(_) => {
+                files.unreadable = true;
+                return (files, false);
+            }
+        }
         let mut removed = false;
-        let start = match pos {
-            None => match listing(dir) {
-                Ok(entries) => entries.first().map(|entry| (entry.id, None)),
-                Err(_) => {
-                    files.unreadable = true;
-                    None
-                }
+        match pos {
+            None => match listing(d) {
+                Ok(entries) => files.open_from(d, &entries, 0, None),
+                Err(_) => files.unreadable = true,
             },
-            Some(FilePos::At(id, off)) => Some((id, Some(off))),
-            Some(FilePos::Done) => None,
-        };
-        if let Some((id, off)) = start {
-            match open(dir, id) {
+            Some(FilePos::At(id, off)) => match open(d, id) {
                 OpenFile::Opened(f, num, len) => {
-                    let off = off.unwrap_or(len).min(len);
+                    let off = off.min(len);
                     files.file = Some((f, id, num));
                     files.buf_start = off;
                     files.pos = FilePos::At(id, off);
-                    files.started = files.pos;
                 }
-                OpenFile::Missing => removed = off.is_some(),
-                OpenFile::Unreadable => files.unreadable = true,
+                OpenFile::Missing => removed = true,
+                OpenFile::Unreadable => {
+                    files.unreadable = true;
+                    if let Ok(entries) = listing(d)
+                        && let Some(i) = entries.iter().position(|e| e.id == id)
+                    {
+                        files.open_from(d, &entries, i + 1, None);
+                    }
+                }
+            },
+            Some(FilePos::Done) => {}
+        }
+        files.started = files.pos;
+        (files, removed)
+    }
+
+    /// Opens the newest readable file at or after `start` in `entries`, continuing past
+    /// unreadable rotations while keeping the unreadable gap flag set.
+    fn open_from(
+        &mut self,
+        dir: &Path,
+        entries: &[Entry],
+        start: usize,
+        prev_stamp: Option<Option<Timestamp>>,
+    ) {
+        for entry in entries.get(start..).unwrap_or_default() {
+            match open(dir, entry.id) {
+                OpenFile::Opened(f, num, len) => {
+                    self.file = Some((f, entry.id, num));
+                    self.buf_start = len;
+                    self.pos = FilePos::At(entry.id, len);
+                    return;
+                }
+                OpenFile::Unreadable => {
+                    self.unreadable = true;
+                }
+                OpenFile::Missing => {
+                    if let Some(stamp) = prev_stamp {
+                        self.removed_after.get_or_insert(stamp);
+                    }
+                }
             }
         }
-        (files, removed)
     }
 
     /// Where the unread lines end, for the next cursor.
@@ -563,9 +607,10 @@ impl<'a> Files<'a> {
 
     /// Moves to the file older than `id`, closing this one.
     fn next_file(&mut self, id: FileId) {
+        let finished = self.buf_start == 0;
         let prev = self.file.take();
         let prev_num = prev.as_ref().and_then(|(_, _, n)| *n);
-        if prev_num == Some(1) {
+        if finished && prev_num == Some(1) {
             self.reached_first_rotated = true;
         }
         let prev_stamp = prev
@@ -584,24 +629,12 @@ impl<'a> Files<'a> {
         let Some(pos) = list.iter().position(|f| f.id == id) else {
             // If `edge.log.1` was already read to byte 0 and pruned right before `next_file`,
             // no older rotated file ever existed.
-            if !list.is_empty() && prev_num != Some(1) {
+            if !list.is_empty() && !(finished && prev_num == Some(1)) {
                 self.removed_after = Some(prev_stamp);
             }
             return;
         };
-        if let Some(next) = list.get(pos + 1).map(|entry| entry.id) {
-            match open(dir, next) {
-                OpenFile::Opened(f, num, len) => {
-                    self.file = Some((f, next, num));
-                    self.buf_start = len;
-                    self.pos = FilePos::At(next, len);
-                }
-                OpenFile::Missing => {
-                    self.removed_after = Some(prev_stamp);
-                }
-                OpenFile::Unreadable => self.unreadable = true,
-            }
-        }
+        self.open_from(dir, &list, pos + 1, Some(prev_stamp));
     }
 
     /// Report expiry on the page that exhausted the files. If we read the first
@@ -1554,5 +1587,188 @@ mod tests {
             assert_eq!(p.gaps, [Gap::Unreadable]);
         }
         fs::set_permissions(&p_unreadable, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    #[test]
+    fn unreadable_newest_intermediate_and_cursor_rotations_continue_to_older_readable_files() {
+        let d = log_dir();
+        let dir = d.path();
+        let p1 = dir.join("edge.log.1");
+        let p2 = dir.join("edge.log.2");
+        let p3 = dir.join("edge.log.3");
+        let p4 = dir.join("edge.log.4");
+        let p_cur = dir.join(FILE);
+        append(&p1, &[(1, " INFO rot1-a"), (2, " INFO rot1-b")]);
+        append(&p2, &[(3, " INFO rot2-hidden")]);
+        append(&p3, &[(4, " INFO rot3-hidden")]);
+        append(&p4, &[(5, " INFO rot4-a"), (6, " INFO rot4-b")]);
+        append(&p_cur, &[(7, " INFO cur-hidden")]);
+
+        let b = Buffer::new(BUFFER_BYTES);
+        b.push_with(|| ts("2026-12-10T10:00:00Z"), b" WARN mem-oldest");
+        b.push_with(|| ts("2026-12-10T10:00:08Z"), b" WARN mem-newest");
+
+        fs::set_permissions(&p_cur, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(&p3, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(&p2, fs::Permissions::from_mode(0o000)).unwrap();
+        if File::open(&p_cur).is_err() {
+            // Page with limit=1 to exercise cursor progress across unreadable newest and
+            // consecutive unreadable intermediate rotations without loops, duplicates or false Removed.
+            let mut seen = Vec::new();
+            let mut unreadable_pages = 0usize;
+            let mut cursor = None;
+            for _ in 0..20 {
+                let p = page_from(&b, Some(dir), &q(Source::Edge, 1, cursor.as_deref()), SCAN_BYTES).unwrap();
+                assert!(
+                    !p.gaps.contains(&Gap::Removed),
+                    "must not report false Removed when rotations are unreadable: {:?}",
+                    p.gaps
+                );
+                if p.gaps.contains(&Gap::Unreadable) {
+                    unreadable_pages += 1;
+                }
+                seen.extend(p.items.into_iter().map(|l| l.text));
+                match p.next_cursor {
+                    Some(c) => cursor = Some(c),
+                    None => break,
+                }
+            }
+            assert!(cursor.is_none() || seen.len() == 6, "paging must terminate");
+            assert_eq!(
+                seen,
+                ["mem-newest", "rot4-b", "rot4-a", "rot1-b", "rot1-a", "mem-oldest"]
+            );
+            assert_eq!(
+                unreadable_pages, 2,
+                "unreadable gap reported once for skipped newest and once for skipped intermediate run"
+            );
+
+            // An active cursor whose file becomes unreadable continues into older readable rotations.
+            let first = page_from(&b, Some(dir), &q(Source::Edge, 2, None), SCAN_BYTES).unwrap();
+            assert_eq!(texts(&first), ["mem-newest", "rot4-b"]);
+            assert_eq!(first.gaps, [Gap::Unreadable]);
+            fs::set_permissions(&p4, fs::Permissions::from_mode(0o000)).unwrap();
+            let second = page_from(
+                &b,
+                Some(dir),
+                &q(Source::Edge, 10, first.next_cursor.as_deref()),
+                SCAN_BYTES,
+            )
+            .unwrap();
+            assert_eq!(second.gaps, [Gap::Unreadable]);
+            assert_eq!(texts(&second), ["rot1-b", "rot1-a", "mem-oldest"]);
+            assert!(second.next_cursor.is_none());
+            fs::set_permissions(&p4, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        for p in [&p_cur, &p3, &p2] {
+            fs::set_permissions(p, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+
+    #[test]
+    fn unreadable_rotation_preserves_recorded_removal_marker_for_older_pruned_history() {
+        use crate::diag_log::{FileLog, Limits};
+        let d = log_dir();
+        let dir = d.path();
+        let b = Buffer::new(BUFFER_BYTES);
+        let at = |sec: u32| ts(&format!("2026-12-10T10:00:{sec:02}Z"));
+
+        // Prune edge.log.1 so a persisted removal marker is recorded.
+        append(&dir.join("edge.log.1"), &[(1, " INFO pruned")]);
+        let limits = Limits {
+            max_total: 1,
+            ..Limits::default()
+        };
+        FileLog::with_space(limits, |_| Some((u64::MAX, 0)))
+            .write(dir, b" INFO kept", at(10), true)
+            .unwrap();
+        assert!(!dir.join("edge.log.1").exists());
+
+        // Add a readable older rotation and an unreadable newer rotation.
+        let p_old = dir.join("edge.log.2");
+        let p_bad = dir.join(FILE);
+        append(&p_old, &[(5, " INFO older-readable")]);
+        fs::set_permissions(&p_bad, fs::Permissions::from_mode(0o000)).unwrap();
+        if File::open(&p_bad).is_err() {
+            let p = page_from(&b, Some(dir), &q(Source::Edge, 10, None), SCAN_BYTES).unwrap();
+            assert_eq!(texts(&p), ["older-readable"]);
+            assert_eq!(p.gaps, [Gap::Unreadable, Gap::Removed]);
+            assert!(p.next_cursor.is_none());
+        }
+        fs::set_permissions(&p_bad, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    #[test]
+    fn refused_directory_reports_unreadable_while_missing_or_unconfigured_dir_stays_clean() {
+        let b = Buffer::new(BUFFER_BYTES);
+        b.push_with(|| ts("2026-12-10T10:00:01Z"), b" WARN buf-1");
+        b.push_with(|| ts("2026-12-10T10:00:02Z"), b" WARN buf-2");
+
+        // 1. Unconfigured / failing SSD (`None`): buffer stays readable, no gap.
+        let p = page_from(&b, None, &q(Source::Edge, 10, None), SCAN_BYTES).unwrap();
+        assert_eq!(texts(&p), ["buf-2", "buf-1"]);
+        assert!(p.gaps.is_empty());
+
+        // 2. Directory not yet created on a fresh SSD (`NotFound`): clean on page 1,
+        //    and `Removed` (not `Unreadable`) if an active file cursor's directory vanished.
+        let parent = tempfile::tempdir().unwrap();
+        let not_yet = parent.path().join("logs-not-created");
+        let p = page_from(&b, Some(&not_yet), &q(Source::Edge, 10, None), SCAN_BYTES).unwrap();
+        assert_eq!(texts(&p), ["buf-2", "buf-1"]);
+        assert!(p.gaps.is_empty());
+
+        let existing = log_dir();
+        append(
+            &existing.path().join(FILE),
+            &[(3, " INFO on-disk"), (4, " INFO newest")],
+        );
+        let p_file = page_from(&b, Some(existing.path()), &q(Source::Edge, 1, None), SCAN_BYTES).unwrap();
+        assert_eq!(texts(&p_file), ["newest"]);
+        let p_gone = page_from(
+            &b,
+            Some(&not_yet),
+            &q(Source::Edge, 10, p_file.next_cursor.as_deref()),
+            SCAN_BYTES,
+        )
+        .unwrap();
+        assert_eq!(p_gone.gaps, [Gap::Removed]);
+        assert_eq!(texts(&p_gone), ["buf-2", "buf-1"]);
+
+        // 3. Refused existing directories (loose mode, symlink, regular file) report `Unreadable`
+        //    once without reading any file inside and keep in-memory buffer paging working.
+        let loose = tempfile::tempdir().unwrap();
+        fs::set_permissions(loose.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        append(&loose.path().join(FILE), &[(9, " INFO secret-in-loose-dir")]);
+
+        let link_target = log_dir();
+        append(&link_target.path().join(FILE), &[(9, " INFO secret-in-symlink")]);
+        let symlink_path = parent.path().join("logs-symlink");
+        std::os::unix::fs::symlink(link_target.path(), &symlink_path).unwrap();
+
+        let file_as_dir = parent.path().join("logs-file");
+        fs::write(&file_as_dir, b"not a dir").unwrap();
+
+        for refused in [loose.path(), symlink_path.as_path(), file_as_dir.as_path()] {
+            let p1 = page_from(&b, Some(refused), &q(Source::Edge, 1, None), SCAN_BYTES).unwrap();
+            assert_eq!(
+                texts(&p1),
+                ["buf-2"],
+                "refused dir {refused:?} must not read disk files"
+            );
+            assert_eq!(
+                p1.gaps,
+                [Gap::Unreadable],
+                "refused dir {refused:?} must report Unreadable"
+            );
+            let c1 = p1.next_cursor.expect("buffer has a second line");
+            let p2 = page_from(&b, Some(refused), &q(Source::Edge, 10, Some(&c1)), SCAN_BYTES).unwrap();
+            assert_eq!(texts(&p2), ["buf-1"]);
+            assert!(
+                p2.gaps.is_empty(),
+                "buffer continuation page after refused dir must not duplicate Unreadable: {:?}",
+                p2.gaps
+            );
+            assert!(p2.next_cursor.is_none());
+        }
     }
 }
