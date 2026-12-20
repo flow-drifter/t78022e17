@@ -793,9 +793,35 @@ describe("Guardrail public suffix drill-down and safety alert/check coordination
           items: [
             { id: "warn-common", name: "Common warninglist", purpose: "reference", feeds: [] },
             { id: "block-a", name: "Primary Block", purpose: "block", feeds: [{ feed: "f-sec" }] },
+            { id: "block-ip-only", name: "IP-Only Block", purpose: "block", feeds: [{ feed: "f-sec", rule_types: ["ip"] }] },
             { id: "block-unrelated", name: "Unrelated Block", purpose: "block", feeds: [{ feed: "f-other" }] },
           ],
           next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/bundles/warn-common/safety-findings",
+        body: {
+          counts: { warn: 1, allow: 0, complete: true },
+          alerts: [],
+          findings: {
+            items: [
+              {
+                id: 1,
+                kind: "warn",
+                value: "bank.example",
+                raw: "||bank.example^",
+                feed: "f-sec",
+                bundle: "block-a",
+                by_bundle: "warn-common",
+                status: "open",
+                first_seen: "2026-12-19T03:00:00Z",
+                last_seen: "2026-12-19T04:00:00Z",
+              },
+            ],
+            next_cursor: null,
+          },
         },
       },
       {
@@ -911,7 +937,9 @@ describe("Guardrail public suffix drill-down and safety alert/check coordination
     expect(await screen.findByRole("link", { name: /Common warninglist/ })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /Security Feed/ })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /Primary Block/ })).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /IP-Only Block/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /Unrelated Block/ })).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Safety settings/ }).getAttribute("href")).toBe("/settings/safety");
 
     // Navigate from alert to Primary Block -> see resolved names, warn vs allow badges, and deleted-bundle context
     fireEvent.click(screen.getByRole("link", { name: /Primary Block/ }));
@@ -923,6 +951,59 @@ describe("Guardrail public suffix drill-down and safety alert/check coordination
     expect(within(table).getByText(/\(deleted bundle\)/)).toBeInTheDocument();
     expect(within(table).getAllByRole("link", { name: "Security Feed" }).length).toBeGreaterThanOrEqual(1);
     expect(within(table).getByRole("link", { name: "Common warninglist" })).toBeInTheDocument();
+  });
+
+  it("renders allow_override alert with Allow override badge, deleted entity context, and omits Safety settings link (#1336 #4/#6)", async () => {
+    mockApi([
+      { method: "GET", path: "/identity", pure: true, body: BASE_IDENTITY },
+      { method: "GET", path: "/alerts/kinds", body: [] },
+      { method: "GET", path: "/alerts", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/alerts/counts", body: { total: 1, by_severity: { info: 1 } } },
+      { method: "GET", path: "/edges", body: [] },
+      { method: "GET", path: "/unifi/devices", body: [] },
+      { method: "GET", path: "/coverage", body: { query_logs: { retention_s: 86400 } } },
+      {
+        method: "GET",
+        path: "/bundles",
+        body: {
+          items: [{ id: "block-live", name: "Live Block", purpose: "block", feeds: [] }],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/feeds", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/alerts/78",
+        body: {
+          alert: {
+            id: 78,
+            kind: "allow_override",
+            area: "lists",
+            type: "operational",
+            severity: "info",
+            state: "open",
+            resolved_by_hand: false,
+            title: "Allow bundle deleted-allow overrides names blocked by block-live",
+            bundle: "block-live",
+            feed: null,
+            count: 1,
+            first_seen: "2026-12-19T03:00:00Z",
+            last_seen: "2026-12-19T04:00:00Z",
+            details: { by_bundle: "deleted-allow", open_findings: 3, new: 1, sample: ["allowed.example"] },
+          },
+          history: [],
+          history_dropped: 0,
+        },
+      },
+    ]);
+
+    renderLive("/alerts/78");
+    expect(await screen.findByText("Allow override summary")).toBeInTheDocument();
+    expect(screen.getByText("Allow override")).toBeInTheDocument();
+    expect(await screen.findByRole("link", { name: /Live Block/ })).toBeInTheDocument();
+    expect(screen.getByText("deleted-allow")).toBeInTheDocument();
+    expect(screen.getByText(/\(deleted bundle\)/)).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /Safety settings/ })).not.toBeInTheDocument();
   });
 });
 
@@ -1069,5 +1150,55 @@ describe("Unread status states and URL-persisted filters on Feeds, Bundles, and 
     expect(window.location.search).toContain("state=disabled");
     expect(within(screen.getByRole("table", { name: "Feed providers" })).getByText("Paused Provider")).toBeInTheDocument();
     expect(within(screen.getByRole("table", { name: "Feed providers" })).queryByText("Active Provider")).not.toBeInTheDocument();
+  });
+
+  it("blocks provider deletion on failed references with Retry recovery and blocks built-in system providers (#1302)", async () => {
+    let failRefs = true;
+    mockApi([
+      { method: "GET", path: "/identity", pure: true, body: BASE_IDENTITY },
+      {
+        method: "GET",
+        path: "/feed-providers",
+        body: {
+          items: [
+            { id: "prov-del", name: "Deletable Provider", module: "http", enabled: true },
+            { id: "prov-sys", name: "Built-in Provider", module: "http", enabled: true, system: true },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/feed-provider-status", body: { items: [], next_cursor: null } },
+      { method: "GET", path: /^\/feed-providers\/[^/]+\/status$/, body: { provider: "prov-del", busy: false, pending_review: 0 } },
+      {
+        method: "GET",
+        path: /^\/feed-providers\/[^/]+\/resolved$/,
+        body: { effective: {}, inherited: {}, sources: {}, stored: {}, baseline: {} },
+      },
+      { method: "GET", path: "/feeds", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/references",
+        refuses: true,
+        body: () =>
+          failRefs
+            ? reply(503, { error: { code: "unavailable", message: "references store busy" } })
+            : { uses: [], used_by: [] },
+      },
+    ]);
+
+    renderLive("/providers/prov-del/settings");
+    const retryBtn = await screen.findByRole("button", { name: "Retry" });
+    expect(screen.getByRole("button", { name: "Delete provider" })).toHaveAttribute("aria-disabled", "true");
+
+    failRefs = false;
+    fireEvent.click(retryBtn);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Delete provider" })).not.toHaveAttribute("aria-disabled", "true");
+    });
+
+    cleanup();
+    renderLive("/providers/prov-sys/settings");
+    expect(await screen.findByRole("button", { name: "Delete provider" })).toHaveAttribute("aria-disabled", "true");
+    expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
   });
 });

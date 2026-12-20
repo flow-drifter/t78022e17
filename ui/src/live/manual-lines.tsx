@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Check, FileCode2, MessageSquare, Pencil, Plus, Trash2 } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
 import { useSettings } from "@/api/queries/core";
@@ -317,7 +317,7 @@ function ManualLineRow({
   onToggleComment,
   onRemove,
 }: Readonly<LineRowItemProps>) {
-  const lineNumber = index + 1;
+  const lineNumber = row.lineNo ?? index + 1;
   if (isEditing) {
     return (
       <tr>
@@ -408,11 +408,13 @@ export function ManualLinesEditor({
   status,
   search,
   onSaved,
+  onDirtyChange,
 }: Readonly<{
   feed: FeedDef & { id: string };
   status: FeedStatus | undefined;
   search: string;
   onSaved?: (saved: TrackedManualSave) => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }>) {
   const { notify } = useLiveSession();
   const saveFile = useSaveFeedFile();
@@ -435,6 +437,11 @@ export function ManualLinesEditor({
   const tooLarge = byteSize > MAX_INLINE_FILE_BYTES || parsed.rows.length > MAX_INLINE_ROWS;
   const rows = editedRows ?? parsed.rows;
   const dirty = editedRows !== null;
+
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+    return () => onDirtyChange?.(false);
+  }, [dirty, onDirtyChange]);
 
   const needle = search.trim().toLowerCase();
   const visibleEntries = useMemo(
@@ -541,7 +548,7 @@ export function ManualLinesEditor({
   }
 
   return (
-    <div className="manual-lines-editor">
+    <div className="manual-lines-editor" data-unsaved={dirty || undefined}>
       {session.backgroundLoadError && (
         <Note
           severity="warning"

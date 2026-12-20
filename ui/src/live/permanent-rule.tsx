@@ -56,32 +56,34 @@ export function ruleTypeForTarget(target: string): PermanentRuleType {
 }
 
 /**
- * Rule types a feed can actually supply to a bundle of `purpose`, combining format capabilities,
- * the feed's storage modes (omitting `drop`), and the bundle purpose (`lookup_scope` is DNS-only,
- * `reference` has no browser rules, `ids` uses original Suricata signatures).
+ * Rule types a feed can actually supply to a bundle of `purpose`, combining Core's format
+ * `produces` metadata (with a fallback only while formats load), the feed's effective storage
+ * modes (`browser` defaults to `drop` in Core unless explicitly enabled), and the bundle purpose
+ * (`lookup_scope` is DNS-only, `reference` has no browser rules, `ids` uses original signatures).
  */
 export function availableFeedRuleTypes(
   feed: FeedDef | undefined,
   purpose?: BundlePurpose,
+  formats?: readonly { format: string; produces?: readonly string[] }[],
 ): ("dns" | "ip" | "browser")[] {
   if (purpose === "ids") return [];
   const format = feed?.format ?? "adblock";
-  const formatProducesIp = format !== "hosts";
-  const formatProducesBrowser = format === "adblock";
+  const formatInfo = formats?.find((f) => f.format === format);
+  const produces = formatInfo?.produces;
+  const formatProducesDns = produces ? produces.includes("dns") : true;
+  const formatProducesIp = produces ? produces.includes("ip") : format !== "hosts";
+  const formatProducesBrowser = produces ? produces.includes("browser") : format === "adblock";
 
   const out: ("dns" | "ip" | "browser")[] = [];
-  if (feed?.modes?.dns?.mode !== "drop") {
+  if (formatProducesDns && feed?.modes?.dns?.mode !== "drop") {
     out.push("dns");
   }
   if (purpose !== "lookup_scope" && formatProducesIp && feed?.modes?.ip?.mode !== "drop") {
     out.push("ip");
   }
-  if (
-    purpose !== "lookup_scope" &&
-    purpose !== "reference" &&
-    formatProducesBrowser &&
-    feed?.modes?.browser?.mode !== "drop"
-  ) {
+  const browserMode = feed?.modes?.browser?.mode;
+  const browserEnabled = browserMode === "replace" || browserMode === "aggregate";
+  if (purpose !== "lookup_scope" && purpose !== "reference" && formatProducesBrowser && browserEnabled) {
     out.push("browser");
   }
   return out;
@@ -95,8 +97,9 @@ export function effectiveMemberRuleTypes(
   feed: FeedDef | undefined,
   member?: Pick<BundleFeed, "rule_types">,
   purpose?: BundlePurpose,
+  formats?: readonly { format: string; produces?: readonly string[] }[],
 ): ("dns" | "ip" | "browser")[] {
-  const available = availableFeedRuleTypes(feed, purpose);
+  const available = availableFeedRuleTypes(feed, purpose, formats);
   const allowed = member?.rule_types;
   if (!allowed || allowed.length === 0) return available;
   return available.filter((rt) => allowed.includes(rt));

@@ -111,6 +111,8 @@ describe("bundles parity (#1322, #1323, #1324, #1336 checklists #1/#5)", () => {
     expect(nameInput.maxLength).toBe(128);
     expect(screen.queryByLabelText("Description")).not.toBeInTheDocument();
     expect(screen.getByText(/Governs/i)).toBeInTheDocument();
+    // Inherited Core default for modes.browser is drop, so Browser checkbox is hidden until enabled.
+    expect(screen.queryByLabelText("Ads Feed: browser")).not.toBeInTheDocument();
 
     // Uncheck f-ads, then recheck it: cold tier and dns-only rule_types must be restored.
     const adsCheck = screen.getAllByRole<HTMLInputElement>("checkbox", { name: /Ads Feed/i })[0]!;
@@ -216,12 +218,19 @@ describe("bundles parity (#1322, #1323, #1324, #1336 checklists #1/#5)", () => {
     expect(screen.getByText(/This feed is disabled/i)).toBeInTheDocument();
     expect(screen.getByText(/No effective rules from this feed will enter this bundle/i)).toBeInTheDocument();
 
-    // Edit Name -> 1st conflict keeps draft -> Save mine over it hits 2nd conflict -> 2nd reviewed save succeeds with Core warning!
+    // Cancel reverts a draft Name edit cleanly without sending PUT.
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Temporary Draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.getByLabelText<HTMLInputElement>("Name").value).toBe("Lookup Scope");
+    expect(api.calls.filter((c) => c.method === "PUT" && c.path === "/bundles/scope-1")).toHaveLength(0);
+
+    // Edit Name -> 1st conflict keeps draft & disables Apply Changes -> Save mine over it hits 2nd conflict -> 2nd reviewed save succeeds with Core warning!
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Renamed Scope" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
 
     expect(await screen.findByText("Bundle changed elsewhere")).toBeInTheDocument();
     expect(screen.getByLabelText<HTMLInputElement>("Name").value).toBe("Renamed Scope");
+    expect(screen.getByRole("button", { name: "Apply Changes" })).toBeDisabled();
 
     fireEvent.click(screen.getByRole("button", { name: "Save mine over it" }));
     expect(await screen.findByText("Bundle changed again elsewhere")).toBeInTheDocument();
@@ -229,7 +238,9 @@ describe("bundles parity (#1322, #1323, #1324, #1336 checklists #1/#5)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save mine over it" }));
     expect(await screen.findByText("Lookup scopes evaluate DNS rules only.")).toBeInTheDocument();
 
-    const lastPut = api.calls.filter((c) => c.method === "PUT" && c.path === "/bundles/scope-1").at(-1);
+    const puts = api.calls.filter((c) => c.method === "PUT" && c.path === "/bundles/scope-1");
+    expect(puts.map((c) => c.query.get("base_revision"))).toEqual(["rev-1", "rev-2", "rev-3"]);
+    const lastPut = puts.at(-1);
     // Remote unrelated feed removal on rev-3 was preserved while keeping our Name edit!
     expect((lastPut?.body as BundleDef).name).toBe("Renamed Scope");
     expect((lastPut?.body as BundleDef).feeds).toEqual([{ feed: "f-adblock" }]);
@@ -304,14 +315,21 @@ describe("bundles parity (#1322, #1323, #1324, #1336 checklists #1/#5)", () => {
     expect(await screen.findByText("Match")).toBeInTheDocument();
     expect(screen.queryByText("Blocked")).not.toBeInTheDocument();
     expect(screen.getByText(/Matched reference rule from MISP Common/i)).toBeInTheDocument();
+
+    // Reference miss renders "No match" (not "Allowed").
+    explainResponse = { outcome: "none", built: "matches", matches: [] };
+    fireEvent.change(screen.getByLabelText("Domain name"), { target: { value: "unlisted.example" } });
+    fireEvent.click(screen.getByRole("button", { name: "Check" }));
+    expect(await screen.findByText("No match")).toBeInTheDocument();
+    expect(screen.queryByText("Allowed")).not.toBeInTheDocument();
     refView.unmount();
 
-    // 2. Block bundle: refusal rewrite -> Refused; record rewrite -> Rewritten; host_mapping -> Host mapping.
+    // 2. Block bundle: Core sends numeric rcode and [rrtype, value] record tuples.
     const blkView = renderLive("/bundles/blk-check");
     fireEvent.click(await screen.findByText("Check a name"));
 
     explainResponse = {
-      outcome: { rewrite: { rcode: "REFUSED", records: [] } },
+      outcome: { rewrite: { rcode: 5 } },
       built: "differs",
       matches: [{ feed: "f-blk", rule: "||refused.example^$dnsrewrite=REFUSED", role: "decisive" }],
     };
@@ -320,6 +338,36 @@ describe("bundles parity (#1322, #1323, #1324, #1336 checklists #1/#5)", () => {
     expect(await screen.findByText("Refused")).toBeInTheDocument();
     expect(screen.getByText(/· REFUSED/)).toBeInTheDocument();
     expect(screen.getByText(/The published build differs/i)).toBeInTheDocument();
+
+    explainResponse = {
+      outcome: { rewrite: { rcode: 3 } },
+      built: "matches",
+      matches: [{ feed: "f-blk", rule: "||nx.example^$dnsrewrite=NXDOMAIN", role: "decisive" }],
+    };
+    fireEvent.change(screen.getByLabelText("Domain name"), { target: { value: "nx.example" } });
+    fireEvent.click(screen.getByRole("button", { name: "Check" }));
+    expect(await screen.findByText("Refused")).toBeInTheDocument();
+    expect(screen.getByText(/· NXDOMAIN/)).toBeInTheDocument();
+
+    explainResponse = {
+      outcome: { rewrite: { records: [] } },
+      built: "matches",
+      matches: [{ feed: "f-blk", rule: "||nodata.example^$dnsrewrite=NOERROR", role: "decisive" }],
+    };
+    fireEvent.change(screen.getByLabelText("Domain name"), { target: { value: "nodata.example" } });
+    fireEvent.click(screen.getByRole("button", { name: "Check" }));
+    expect(await screen.findByText("Refused")).toBeInTheDocument();
+    expect(screen.getByText(/· NOERROR \(NODATA\)/)).toBeInTheDocument();
+
+    explainResponse = {
+      outcome: { rewrite: { records: [[1, { ip: "192.0.2.1" }]] } },
+      built: "matches",
+      matches: [{ feed: "f-blk", rule: "||addr.example^$dnsrewrite=NOERROR;A;192.0.2.1", role: "decisive" }],
+    };
+    fireEvent.change(screen.getByLabelText("Domain name"), { target: { value: "addr.example" } });
+    fireEvent.click(screen.getByRole("button", { name: "Check" }));
+    expect(await screen.findByText("Rewritten")).toBeInTheDocument();
+    expect(screen.getByText(/· A 192\.0\.2\.1/)).toBeInTheDocument();
 
     explainResponse = {
       outcome: { rewrite: { cname: "safe.example" } },
@@ -433,5 +481,54 @@ describe("bundles parity (#1322, #1323, #1324, #1336 checklists #1/#5)", () => {
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByText("head-31-olderver")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Load more" })).not.toBeInTheDocument();
+  });
+
+  it("blocks bundle deletion on failed references with Retry recovery and blocks built-in system bundles (#1302)", async () => {
+    let failRefs = true;
+    mockApi([
+      {
+        method: "GET",
+        path: "/bundles",
+        body: {
+          items: [
+            { id: "blk-del", name: "Deletable Block", purpose: "block", feeds: [] },
+            { id: "blk-sys", name: "System Block", purpose: "block", system: true, feeds: [] },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/bundle-status", body: [] },
+      { method: "GET", path: /^\/bundles\/[^/]+\/status$/, body: baseBundleDetail() },
+      { method: "GET", path: /^\/bundles\/[^/]+\/versions$/, body: { items: [], next_cursor: null } },
+      { method: "GET", path: /^\/bundles\/[^/]+\/safety-findings$/, body: { counts: { warn: 0, allow: 0 }, alerts: [], items: [], next_cursor: null } },
+      { method: "GET", path: "/feeds", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/references",
+        refuses: true,
+        body: () =>
+          failRefs
+            ? reply(503, { error: { code: "unavailable", message: "references store busy" } })
+            : { uses: [], used_by: [] },
+      },
+    ]);
+
+    const delView = renderLive("/bundles/blk-del/settings");
+    const retryBtn = await screen.findByRole("button", { name: "Retry" });
+    expect(screen.getByRole("button", { name: "Delete bundle" })).toHaveAttribute("aria-disabled", "true");
+
+    failRefs = false;
+    fireEvent.click(retryBtn);
+    await waitFor(() => {
+      expect(screen.getByRole("button", { name: "Delete bundle" })).not.toHaveAttribute("aria-disabled", "true");
+    });
+    delView.unmount();
+
+    const sysView = renderLive("/bundles/blk-sys/settings");
+    expect(await screen.findByLabelText("Name")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Delete bundle" })).toHaveAttribute("aria-disabled", "true");
+    expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+    sysView.unmount();
   });
 });

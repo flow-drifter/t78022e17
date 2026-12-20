@@ -295,15 +295,6 @@ export function useBundleDetail(
   });
 }
 
-export function useBundleVersions(id: string | undefined, enabled = true) {
-  return useQuery({
-    queryKey: qk.bundle(id ?? "", "versions"),
-    queryFn: ({ signal }) =>
-      unwrap(client.GET("/api/ui/v1/bundles/{id}/versions", { params: { path: { id: id ?? "" }, query: { limit: 30 } }, signal })),
-    enabled: Boolean(id) && enabled,
-  });
-}
-
 export function useInfiniteBundleVersions(id: string | undefined, enabled = true) {
   return useInfiniteQuery({
     queryKey: [...qk.bundle(id ?? "", "versions"), "paged"] as const,

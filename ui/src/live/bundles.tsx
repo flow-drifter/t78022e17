@@ -13,6 +13,7 @@ import {
   useBuildBundleNow,
   useBundleDetail,
   useBundleStatuses,
+  useFeedFormats,
   useInfiniteBundleVersions,
   useSafetyFindingsByReference,
 } from "@/api/queries/lists";
@@ -25,6 +26,7 @@ import type {
   CompiledTotals,
   Explanation,
   FeedDef,
+  FormatInfo,
   Issue,
   ProfileDef,
 } from "@/api/types";
@@ -95,6 +97,7 @@ const PURPOSE_OPTIONS: { value: BundlePurpose; label: string }[] = [
 type MemberRuleType = "dns" | "ip" | "browser";
 
 const BUILD_POLL_MS = 3000;
+const MAX_SURICATA_BG_POLLS = 40;
 
 interface BundleBuildAsk {
   id: number;
@@ -147,17 +150,35 @@ function useBundleBuild(bundleId: string) {
   const [ask, setAsk] = useState<BundleBuildAsk | null>(null);
   const [error, setError] = useState("");
   const reqIdRef = useRef(0);
+  const suricataPollTrackerRef = useRef<{ bundleId: string; count: number; lastUpdatedAt: number } | null>(null);
 
   const report = useJobReports(ask?.id ?? null, (j) => j.kind === JOB_KIND.build && j.target === bundleId).at(-1);
   const detailQuery = useBundleDetail(bundleId, (query) => {
-    if (live) return false;
+    if (live) {
+      suricataPollTrackerRef.current = null;
+      return false;
+    }
     if (ask !== null && ask.answered !== null && !ask.ended && !bundleBuildOver(ask, query.state.data)) {
       return BUILD_POLL_MS;
     }
     const suricataStatus = query.state.data?.suricata_rules_state?.status;
     if (suricataStatus === "building" || suricataStatus === "pending") {
+      const updatedAt = query.state.dataUpdatedAt;
+      if (!suricataPollTrackerRef.current || suricataPollTrackerRef.current.bundleId !== bundleId) {
+        suricataPollTrackerRef.current = { bundleId, count: 0, lastUpdatedAt: updatedAt };
+      } else if (updatedAt !== suricataPollTrackerRef.current.lastUpdatedAt) {
+        suricataPollTrackerRef.current = {
+          bundleId,
+          count: suricataPollTrackerRef.current.count + 1,
+          lastUpdatedAt: updatedAt,
+        };
+      }
+      if (suricataPollTrackerRef.current.count >= MAX_SURICATA_BG_POLLS) {
+        return false;
+      }
       return BUILD_POLL_MS;
     }
+    suricataPollTrackerRef.current = null;
     return false;
   });
   const detail = detailQuery.data;
@@ -178,6 +199,7 @@ function useBundleBuild(bundleId: string) {
 
   async function requestBuild() {
     const reqId = ++reqIdRef.current;
+    suricataPollTrackerRef.current = null;
     setError("");
     setAsk({ id: reqId, answered: null, attempt: null });
     try {
@@ -249,13 +271,14 @@ function memberRuleTypesSummary(
   feed: FeedDef | undefined,
   member?: Pick<BundleFeed, "rule_types" | "tier">,
   purpose?: BundlePurpose,
+  formats?: readonly FormatInfo[],
 ): string {
   if (!feed) return "—";
   const parts: string[] = [feedFormatLabel(feed.format)];
   if (purpose === "ids") {
     parts.push(feed.modes?.suricata?.mode === "drop" ? "Suricata (dropped)" : "Suricata");
   } else {
-    const active: string[] = effectiveMemberRuleTypes(feed, member, purpose).map((rt) => RULE_TYPE_LABELS[rt]);
+    const active: string[] = effectiveMemberRuleTypes(feed, member, purpose, formats).map((rt) => RULE_TYPE_LABELS[rt]);
     if (feed.format === "suricata" && feed.modes?.suricata?.mode !== "drop") active.push("Suricata");
     parts.push(active.join(", ") || "No effective rules");
   }
@@ -676,7 +699,7 @@ function BundleVersionsPanel({
 }>) {
   const versionsQuery = useInfiniteBundleVersions(bundleId);
   const versions = (versionsQuery.data?.pages ?? []).flatMap((p) => p.items);
-  const hasCurrent = versions.some((v) => v.current);
+  const hasCurrent = status ? Boolean(status.head) : versions.some((v) => v.current);
   const hasEdgeVersions = purposeHasEdgeVersions(purpose);
 
   return (
@@ -801,6 +824,7 @@ function BundleMemberRow({
   feed,
   member,
   purpose,
+  formats,
   supportsMemoryCap,
   onToggleMember,
   onToggleRuleType,
@@ -809,15 +833,16 @@ function BundleMemberRow({
   feed: FeedDef & { id: string };
   member: BundleFeed | undefined;
   purpose: BundlePurpose | undefined;
+  formats?: readonly FormatInfo[];
   supportsMemoryCap: boolean;
   onToggleMember: () => void;
   onToggleRuleType: (rt: MemberRuleType) => void;
   onTierChange: (tier: BundleTier) => void;
 }>) {
   const fid = feed.id;
-  const availableTypes = availableFeedRuleTypes(feed, purpose);
+  const availableTypes = availableFeedRuleTypes(feed, purpose, formats);
   const selectedTypes = member?.rule_types ?? availableTypes;
-  const effectiveTypes = member ? effectiveMemberRuleTypes(feed, member, purpose) : [];
+  const effectiveTypes = member ? effectiveMemberRuleTypes(feed, member, purpose, formats) : [];
   const isDisabled = feed.enabled === false;
   const emptyEffective = Boolean(member && purpose !== "ids" && effectiveTypes.length === 0);
 
@@ -828,7 +853,7 @@ function BundleMemberRow({
         <span>
           {escapeControl(feed.name || fid)}{" "}
           {isDisabled && <State tone="gray">Disabled</State>}{" "}
-          <small className="muted">({memberRuleTypesSummary(feed, member, purpose)})</small>
+          <small className="muted">({memberRuleTypesSummary(feed, member, purpose, formats)})</small>
         </span>
       </label>
       {member && isDisabled && (
@@ -899,6 +924,7 @@ function BundleWarningsNote({
 function BundleSettingsPanel({
   bundle,
   feeds,
+  formats,
   feedsError,
   onRetryFeeds,
   warnings,
@@ -907,6 +933,7 @@ function BundleSettingsPanel({
 }: Readonly<{
   bundle: BundleDef & { id: string };
   feeds: readonly FeedDef[];
+  formats?: readonly FormatInfo[];
   feedsError: unknown;
   onRetryFeeds: () => void;
   warnings: readonly Issue[];
@@ -988,7 +1015,7 @@ function BundleSettingsPanel({
   }
 
   function toggleMemberRuleType(feed: FeedDef & { id: string }, rt: MemberRuleType) {
-    const available = availableFeedRuleTypes(feed, bundle.purpose);
+    const available = availableFeedRuleTypes(feed, bundle.purpose, formats);
     patchDraft((prev) => {
       const cur = prev.feeds ?? prev.base.feeds ?? [];
       const next = cur.map((m) => {
@@ -1096,6 +1123,7 @@ function BundleSettingsPanel({
       <BundleWarningsNote warnings={warnings} onDismiss={() => onWarnings([])} />
       <InlineEdit
         dirty={dirty}
+        submitDisabled={Boolean(effectiveConflict)}
         error={saveError}
         cancel={resetDraft}
         apply={() => saveWithBase(null)}
@@ -1169,6 +1197,7 @@ function BundleSettingsPanel({
                   feed={f}
                   member={member}
                   purpose={bundle.purpose}
+                  formats={formats}
                   supportsMemoryCap={supportsMemoryCap}
                   onToggleMember={() => toggleMember(f.id)}
                   onToggleRuleType={(rt) => toggleMemberRuleType(f, rt)}
@@ -1270,6 +1299,7 @@ function BundleOverviewTab({
   status,
   build,
   feeds,
+  formats,
   bundles,
   profiles,
   warnings,
@@ -1282,6 +1312,7 @@ function BundleOverviewTab({
   status: BundleStatus | undefined;
   build: ReturnType<typeof useBundleBuild>;
   feeds: readonly FeedDef[];
+  formats?: readonly FormatInfo[];
   bundles: readonly BundleDef[];
   profiles: readonly ProfileDef[];
   warnings: readonly Issue[];
@@ -1463,7 +1494,7 @@ function BundleOverviewTab({
               page="feeds"
               id={member.feed}
               label={escapeControl(feed?.name || member.feed)}
-              meta={memberRuleTypesSummary(feed, member, bundle.purpose)}
+              meta={memberRuleTypesSummary(feed, member, bundle.purpose, formats)}
             />
           ))
         )}
@@ -1538,7 +1569,7 @@ function BundleCoverageTab({
             <p>Showing coverage for the previous published archive until the rebuild finishes.</p>
           </Note>
         )}
-        <LiveSuricataCoverage bundleId={bundleId} go={go} />
+        <LiveSuricataCoverage bundleId={bundleId} knownRevision={state?.revision ?? null} go={go} />
       </>
     );
   }
@@ -1597,6 +1628,7 @@ export function LiveBundleInspector({
 }>) {
   const bundlesQuery = useEntities("bundles");
   const feedsQuery = useEntities("feeds");
+  const formatsQuery = useFeedFormats();
   const profilesQuery = useEntities("profiles");
   const statusesQuery = useBundleStatuses();
   const build = useBundleBuild(bundleId);
@@ -1652,6 +1684,7 @@ export function LiveBundleInspector({
             status={status}
             build={build}
             feeds={feedsQuery.data ?? []}
+            formats={formatsQuery.data}
             bundles={bundles}
             profiles={profilesQuery.data ?? []}
             warnings={activeWarnings}
@@ -1688,6 +1721,7 @@ export function LiveBundleInspector({
             key={bundle.id}
             bundle={bundle}
             feeds={feedsQuery.data ?? []}
+            formats={formatsQuery.data}
             feedsError={feedsQuery.error}
             onRetryFeeds={() => void feedsQuery.refetch()}
             warnings={activeWarnings}

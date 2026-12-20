@@ -154,29 +154,103 @@ export interface BundleCheckDisplay {
   detail?: string;
 }
 
+const DNS_RCODE_NAMES: Record<number, string> = {
+  0: "NOERROR",
+  1: "FORMERR",
+  2: "SERVFAIL",
+  3: "NXDOMAIN",
+  4: "NOTIMP",
+  5: "REFUSED",
+};
+
+const DNS_RRTYPE_NAMES: Record<number, string> = {
+  1: "A",
+  5: "CNAME",
+  12: "PTR",
+  15: "MX",
+  16: "TXT",
+  28: "AAAA",
+  33: "SRV",
+  64: "SVCB",
+  65: "HTTPS",
+};
+
+function formatDnsRcode(raw: unknown): string {
+  if (typeof raw === "number" && Number.isInteger(raw)) {
+    return DNS_RCODE_NAMES[raw] ?? `RCODE ${raw}`;
+  }
+  if (typeof raw === "string" && raw) return escapeControl(raw);
+  return "";
+}
+
+function scalarText(raw: unknown): string {
+  if (typeof raw === "number" && Number.isFinite(raw)) return String(raw);
+  if (typeof raw === "string") return escapeControl(raw);
+  return "";
+}
+
+function formatRewriteValue(val: unknown): string {
+  if (typeof val === "string") return escapeControl(val);
+  if (!val || typeof val !== "object" || Array.isArray(val)) return "";
+  const v = val as Record<string, unknown>;
+  if (typeof v.ip === "string") return escapeControl(v.ip);
+  if (typeof v.text === "string") return escapeControl(v.text);
+  if (typeof v.ptr === "string") return escapeControl(v.ptr);
+  if (v.mx && typeof v.mx === "object") {
+    const mx = v.mx as { preference?: unknown; exchange?: unknown };
+    return [scalarText(mx.preference), scalarText(mx.exchange)].filter(Boolean).join(" ");
+  }
+  if (v.srv && typeof v.srv === "object") {
+    const srv = v.srv as { priority?: unknown; weight?: unknown; port?: unknown; target?: unknown };
+    return [
+      scalarText(srv.priority),
+      scalarText(srv.weight),
+      scalarText(srv.port),
+      scalarText(srv.target),
+    ]
+      .filter(Boolean)
+      .join(" ");
+  }
+  if (v.svcb && typeof v.svcb === "object") {
+    const svcb = v.svcb as { priority?: unknown; target?: unknown; params?: unknown };
+    const params = Array.isArray(svcb.params)
+      ? svcb.params
+          .filter((p): p is [string, string] => Array.isArray(p) && typeof p[0] === "string" && typeof p[1] === "string")
+          .map(([k, pv]) => `${escapeControl(k)}=${escapeControl(pv)}`)
+          .join(" ")
+      : "";
+    return [scalarText(svcb.priority), scalarText(svcb.target), params].filter(Boolean).join(" ");
+  }
+  return "";
+}
+
+function formatRewriteRecord(rec: unknown): string {
+  // Core serializes RewriteAnswer::Records(Vec<(u16, RewriteValue)>) as [rrtype, RewriteValue].
+  if (Array.isArray(rec) && rec.length >= 2) {
+    const rrtypeNum = typeof rec[0] === "number" ? rec[0] : undefined;
+    const typeName = rrtypeNum !== undefined ? (DNS_RRTYPE_NAMES[rrtypeNum] ?? `TYPE${rrtypeNum}`) : "";
+    const text = formatRewriteValue(rec[1]);
+    if (typeName && text) return `${typeName} ${text}`;
+    return text || typeName;
+  }
+  if (typeof rec === "string") return escapeControl(rec);
+  return "";
+}
+
 function formatRewriteParts(rewrite: Record<string, unknown>): string {
   const parts: string[] = [];
-  if (typeof rewrite.rcode === "string" && rewrite.rcode) {
-    parts.push(escapeControl(rewrite.rcode));
-  }
+  const rcode = formatDnsRcode(rewrite.rcode);
+  if (rcode) parts.push(rcode);
   if (typeof rewrite.cname === "string" && rewrite.cname) {
     parts.push(`CNAME ${escapeControl(rewrite.cname)}`);
   }
-  if (Array.isArray(rewrite.records) && rewrite.records.length > 0) {
-    const rendered = rewrite.records
-      .map((rec) => {
-        if (typeof rec === "string") return escapeControl(rec);
-        if (rec && typeof rec === "object") {
-          const r = rec as Record<string, unknown>;
-          const type = typeof r.type === "string" ? r.type : typeof r.rrtype === "string" ? r.rrtype : "";
-          const value = typeof r.value === "string" ? r.value : typeof r.rdata === "string" ? r.rdata : "";
-          if (type && value) return `${escapeControl(type)} ${escapeControl(value)}`;
-          if (value) return escapeControl(value);
-        }
-        return "";
-      })
-      .filter(Boolean);
-    if (rendered.length > 0) parts.push(rendered.join(", "));
+  if (Array.isArray(rewrite.records)) {
+    if (rewrite.records.length > 0) {
+      const rendered = rewrite.records.map(formatRewriteRecord).filter(Boolean);
+      if (rendered.length > 0) parts.push(rendered.join(", "));
+    } else if (parts.length === 0) {
+      parts.push("NOERROR (NODATA)");
+    }
   }
   return parts.join(" · ");
 }

@@ -4474,6 +4474,14 @@ async function copyValueText(page, buttonLabel) {
   return (await span.locator("code").innerText()).trim();
 }
 
+async function fetchLocalDownload(page, advertisedUrl) {
+  const parsed = new URL(advertisedUrl);
+  assert.ok(parsed.hostname.length > 0, `Download URL must include a hostname: ${advertisedUrl}`);
+  assert.ok(parsed.port.length > 0, `Download URL must include a port: ${advertisedUrl}`);
+  const localUrl = `${parsed.protocol}//127.0.0.1:${parsed.port}${parsed.pathname}${parsed.search}`;
+  return page.request.get(localUrl);
+}
+
 test("publishes browser subscriptions, Suricata archives, original rules, refreshed coverage, and safety alert links against real picket-core", async (t) => {
   const { core, browser } = await startTestEnvironment(t, "live-core-publication-e2e-");
   const context = await browser.newContext({ ignoreHTTPSErrors: true, colorScheme: "light" });
@@ -4616,7 +4624,7 @@ test("publishes browser subscriptions, Suricata archives, original rules, refres
 
   const prunedUrl = await copyValueText(page, "Copy subscription URL");
   assert.match(prunedUrl, /\/lists\/profiles\/pub-profile\.txt$/);
-  const prunedRes = await page.request.get(prunedUrl);
+  const prunedRes = await fetchLocalDownload(page, prunedUrl);
   assert.equal(prunedRes.status(), 200);
   const prunedBody = await prunedRes.text();
   assert.match(prunedBody, /cdn\.example\/tracker\.js/);
@@ -4625,7 +4633,7 @@ test("publishes browser subscriptions, Suricata archives, original rules, refres
   await page.getByRole("button", { name: "Full" }).click();
   const fullUrl = await copyValueText(page, "Copy subscription URL");
   assert.match(fullUrl, /\/lists\/profiles\/pub-profile-all\.txt$/);
-  const fullRes = await page.request.get(fullUrl);
+  const fullRes = await fetchLocalDownload(page, fullUrl);
   assert.equal(fullRes.status(), 200);
   const fullBody = await fullRes.text();
   assert.match(fullBody, /cdn\.example\/tracker\.js/);
@@ -4645,14 +4653,14 @@ test("publishes browser subscriptions, Suricata archives, original rules, refres
   assert.match(archiveUrl, /\/lists\/pub-block\.suricata\.tar\.gz$/);
   assert.match(rulesUrl, /\/lists\/pub-block\.rules$/);
 
-  const archiveRes = await page.request.get(archiveUrl);
+  const archiveRes = await fetchLocalDownload(page, archiveUrl);
   assert.equal(archiveRes.status(), 200);
   const archiveBytes = await archiveRes.body();
   assert.ok(archiveBytes.length > 20, "Generated Suricata archive should be non-empty");
   assert.equal(archiveBytes[0], 0x1f);
   assert.equal(archiveBytes[1], 0x8b);
 
-  const rulesRes = await page.request.get(rulesUrl);
+  const rulesRes = await fetchLocalDownload(page, rulesUrl);
   assert.equal(rulesRes.status(), 200);
   assert.match(await rulesRes.text(), /sid:9900001/);
 
@@ -4692,7 +4700,7 @@ test("publishes browser subscriptions, Suricata archives, original rules, refres
   assert.equal(safetyAlert.feed, "pub-adblock");
   await page.goto(`${core.adminUrl}/bundles/pub-block`);
   const findingsTable = page.getByRole("table", { name: "Safety findings" });
-  await findingsTable.getByText("ads.example").waitFor({ timeout: 20_000 });
+  await findingsTable.getByText("ads.example", { exact: true }).waitFor({ timeout: 20_000 });
   await findingsTable.getByRole("link", { name: "Pub Reference" }).waitFor();
 
   await page.locator(".inspector").getByRole("link", { name: new RegExp(safetyAlert.title.slice(0, 24)) }).click();

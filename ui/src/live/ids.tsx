@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, ArrowRight, ArrowUpRight, Info } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
@@ -20,6 +20,7 @@ import { mapWriteError } from "./write-feedback";
 
 const COVERAGE_PAGE_LIMIT = 50;
 const SURICATA_POLL_MS = 3000;
+const MAX_SURICATA_POLLS = 40;
 
 export const COVERAGE_REASON_LABELS: Record<string, { label: string; detail: string }> = {
   regex: {
@@ -169,15 +170,30 @@ function CoveragePager({
   );
 }
 
-export function LiveSuricataCoverage({ bundleId, go }: Readonly<{ bundleId: string; go: Go }>) {
+export function LiveSuricataCoverage({
+  bundleId,
+  knownRevision,
+  go,
+}: Readonly<{ bundleId: string; knownRevision?: string | null; go: Go }>) {
   const qc = useQueryClient();
   const bundlesQuery = useEntities("bundles");
   const feedsQuery = useEntities("feeds");
+  const detailQuery = useBundleDetail(knownRevision === undefined ? bundleId : undefined);
   const [kind, setKind] = useState<"" | "omitted" | "narrowed">("");
   const [search, setSearch] = useState("");
   const [cursorStack, setCursorStack] = useState<string[]>([]);
   const [pinnedRevision, setPinnedRevision] = useState<string | undefined>(undefined);
   const [lastTotals, setLastTotals] = useState<SuricataCoveragePage["totals"] | null>(null);
+
+  const liveRevision = knownRevision ?? detailQuery.data?.suricata_rules_state?.revision ?? null;
+  const prevRevisionRef = useRef<string | null>(liveRevision);
+  useEffect(() => {
+    const prev = prevRevisionRef.current;
+    prevRevisionRef.current = liveRevision;
+    if (prev && liveRevision && prev !== liveRevision && !pinnedRevision) {
+      void qc.invalidateQueries({ queryKey: qk.bundle(bundleId, "suricata-coverage") });
+    }
+  }, [bundleId, liveRevision, pinnedRevision, qc]);
 
   const cursor = cursorStack.at(-1);
   const trimmed = search.trim();
@@ -550,6 +566,7 @@ export function LiveIdsPage({ selectedId, go }: Readonly<{ selectedId?: string; 
   const modifyBundle = useModifyEntity("bundles");
   const [toggleError, setToggleError] = useState("");
   const [buildWatch, setBuildWatch] = useState<SuricataBuildWatch | null>(null);
+  const pollTrackerRef = useRef<{ bundleId: string; count: number; lastUpdatedAt: number } | null>(null);
 
   const statusesById = new Map((statusesQuery.data ?? []).map((s) => [s.bundle, s]));
   const eligible = (bundlesQuery.data ?? []).filter((b) => {
@@ -567,13 +584,32 @@ export function LiveIdsPage({ selectedId, go }: Readonly<{ selectedId?: string; 
   ).at(-1);
 
   const detailQuery = useBundleDetail(selected?.id, (query) => {
-    if (live || !selected?.suricata_rules) return false;
-    const st = query.state.data?.suricata_rules_state?.status;
-    if (isSuricataStatusPending(st)) return SURICATA_POLL_MS;
-    if (activeWatch && !hasSuricataWatchSettled(activeWatch, query.state.data, suricataReport?.phase)) {
-      return SURICATA_POLL_MS;
+    if (live || !selected?.id || !selected.suricata_rules) {
+      pollTrackerRef.current = null;
+      return false;
     }
-    return false;
+    const st = query.state.data?.suricata_rules_state?.status;
+    const wantsPoll =
+      isSuricataStatusPending(st) ||
+      Boolean(activeWatch && !hasSuricataWatchSettled(activeWatch, query.state.data, suricataReport?.phase));
+    if (!wantsPoll) {
+      pollTrackerRef.current = null;
+      return false;
+    }
+    const updatedAt = query.state.dataUpdatedAt;
+    if (!pollTrackerRef.current || pollTrackerRef.current.bundleId !== selected.id) {
+      pollTrackerRef.current = { bundleId: selected.id, count: 0, lastUpdatedAt: updatedAt };
+    } else if (updatedAt !== pollTrackerRef.current.lastUpdatedAt) {
+      pollTrackerRef.current = {
+        bundleId: selected.id,
+        count: pollTrackerRef.current.count + 1,
+        lastUpdatedAt: updatedAt,
+      };
+    }
+    if (pollTrackerRef.current.count >= MAX_SURICATA_POLLS) {
+      return false;
+    }
+    return SURICATA_POLL_MS;
   });
   const detail = detailQuery.data;
 
@@ -593,6 +629,7 @@ export function LiveIdsPage({ selectedId, go }: Readonly<{ selectedId?: string; 
   async function handleToggleSuricata(enabled: boolean) {
     if (!selected?.id) return;
     setToggleError("");
+    pollTrackerRef.current = null;
     const enabledAt = nextOrder();
     if (enabled) {
       setBuildWatch({

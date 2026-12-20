@@ -18,6 +18,7 @@ export type SourceRow = {
   prefix?: string;
   indent?: string;
   tail?: string;
+  lineNo?: number;
 };
 
 export function isFeedComment(text: string, format: FeedFormat): boolean {
@@ -30,10 +31,12 @@ export function sourceRows(source: string, format: FeedFormat) {
   const eol = /\r?\n/.exec(source)?.[0] ?? "\n";
   const header = source.startsWith("\ufeff") ? "\ufeff" : "";
   let prefix = "";
+  let lineNo = 1;
   for (const raw of source.slice(header.length).split(/(?<=\n)/)) {
     const value = raw.trim();
     if (!value) {
       prefix += raw;
+      if (raw.endsWith("\n")) lineNo += 1;
       continue;
     }
     const indent = raw.indexOf(value);
@@ -45,8 +48,10 @@ export function sourceRows(source: string, format: FeedFormat) {
       prefix,
       indent: raw.slice(0, indent),
       tail: raw.slice(indent + value.length),
+      lineNo,
     });
     prefix = "";
+    if (raw.endsWith("\n")) lineNo += 1;
   }
   return { rows, header, eol, footer: prefix };
 }
@@ -60,11 +65,17 @@ export function writeSource(
   return (
     header +
     rows
-      .map((r) => {
+      .map((r, i) => {
         // An Adblock comment beginning with another # would become a cosmetic rule.
         const original = r.marker && isFeedComment(r.marker + r.text, format) ? r.marker : marker;
         const start = r.comment ? original : "";
-        return (r.prefix ?? "") + (r.indent ?? "") + start + r.text + (r.tail ?? eol);
+        let tail = r.tail ?? eol;
+        // Any row followed by another row (or trailing footer text) must terminate its line so
+        // appending or reordering after a file lacking a trailing newline never merges two rules.
+        if (i < rows.length - 1 && !tail.endsWith("\n")) {
+          tail += eol;
+        }
+        return (r.prefix ?? "") + (r.indent ?? "") + start + r.text + tail;
       })
       .join("") +
     footer

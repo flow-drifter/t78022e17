@@ -958,20 +958,27 @@ describe("live manual file editor for new feeds, load errors, and version confli
     expect(await screen.findByText("! Header comment")).toBeInTheDocument();
     expect(screen.getAllByText("||dup.example^")).toHaveLength(2);
 
-    // Edit ONLY the second repeated line (line 3) and comment out the first (line 2).
-    fireEvent.click(screen.getByRole("button", { name: "Edit line 3" }));
-    fireEvent.change(screen.getByLabelText("Line 3 text"), { target: { value: "||second-only.example^" } });
+    // Edit ONLY the second repeated line (physical file line 4; line 2 is blank) and comment out line 3.
+    fireEvent.click(screen.getByRole("button", { name: "Edit line 4" }));
+    fireEvent.change(screen.getByLabelText("Line 4 text"), { target: { value: "||second-only.example^" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply line" }));
+
+    // Switching back to Accepted records while dirty asks for confirmation before discarding.
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValueOnce(false);
+    fireEvent.click(screen.getByRole("button", { name: "Accepted records" }));
+    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("table", { name: "Manual source lines" })).toBeInTheDocument();
+    confirmSpy.mockRestore();
 
     // Discard restores both repeated lines without calling PUT.
     fireEvent.click(screen.getByRole("button", { name: "Discard changes" }));
     expect(screen.getAllByText("||dup.example^")).toHaveLength(2);
     expect(api.calls.some((c) => c.method === "PUT" && c.path === "/feeds/manual-lines/file")).toBe(false);
 
-    // Re-apply edits, comment out line 2, add a new comment line, and save.
-    fireEvent.click(screen.getByRole("button", { name: "Comment out line 2" }));
-    fireEvent.click(screen.getByRole("button", { name: "Edit line 3" }));
-    fireEvent.change(screen.getByLabelText("Line 3 text"), { target: { value: "||second-only.example^" } });
+    // Re-apply edits, comment out line 3, add a new comment line, and save.
+    fireEvent.click(screen.getByRole("button", { name: "Comment out line 3" }));
+    fireEvent.click(screen.getByRole("button", { name: "Edit line 4" }));
+    fireEvent.change(screen.getByLabelText("Line 4 text"), { target: { value: "||second-only.example^" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply line" }));
 
     fireEvent.change(screen.getByLabelText("New rule or comment"), { target: { value: "Added note" } });
@@ -1000,5 +1007,80 @@ describe("live manual file editor for new feeds, load errors, and version confli
     expect(screen.queryByRole("button", { name: "Edit file" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Edit rules & comments" })).not.toBeInTheDocument();
     provView.unmount();
+  });
+
+  it("separates appended lines when a manual file lacks a trailing newline and handles 409 conflicts with Load latest (#1321)", async () => {
+    const core = manualCore("manual-notrail", { content: "||first.example^" });
+
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/feeds",
+        body: {
+          items: [{ id: "manual-notrail", name: "No Trailing NL", format: "adblock", category: "mixed", enabled: true }],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/feed-status", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/feeds/manual-notrail/entries", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/feeds/manual-notrail/summaries", body: [] },
+      { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
+      ...core.routes,
+    ]);
+
+    renderLive("/feeds/manual-notrail/records");
+    fireEvent.click(await screen.findByRole("button", { name: "Edit rules & comments" }));
+    expect(await screen.findByText("||first.example^")).toBeInTheDocument();
+
+    // 1. Append a rule to a file lacking a trailing newline -> must separate lines with \n, never merge into one rule!
+    fireEvent.change(screen.getByLabelText("New rule or comment"), { target: { value: "||second.example^" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add line" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+
+    await waitFor(() => {
+      const put = api.calls.find((c) => c.method === "PUT" && c.path === "/feeds/manual-notrail/file");
+      expect(put?.body).toBe("||first.example^\n||second.example^\n");
+    });
+
+    // Own save must NOT trigger a false "File changed elsewhere" conflict banner.
+    expect(screen.queryByText("File changed elsewhere")).not.toBeInTheDocument();
+
+    // 2. Concurrent remote write causes 409 on next inline save -> shows conflict, preserves draft, and Load latest reloads.
+    core.save("||remote-latest.example^\n");
+    fireEvent.change(screen.getByLabelText("New rule or comment"), { target: { value: "||local-conflict.example^" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add line" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+
+    expect(await screen.findByText("File changed elsewhere")).toBeInTheDocument();
+    expect(screen.getByText("||local-conflict.example^")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Load latest" }));
+    expect(await screen.findByText("||remote-latest.example^")).toBeInTheDocument();
+    expect(screen.queryByText("File changed elsewhere")).not.toBeInTheDocument();
+  });
+
+  it("sends bare-list rule policy options (redirects, client_rules, browser_changes) on adblock import (#1297)", async () => {
+    const { api, textarea } = await openNewFeedImport("bare-policy");
+
+    fireEvent.change(textarea, { target: { value: "||example.org^\n" } });
+    expect(await screen.findByText(/Detected input: a plain list file/i)).toBeInTheDocument();
+
+    for (const label of ["Import redirects policy", "Import client-specific rules policy", "Import browser changes policy"]) {
+      fireEvent.click(screen.getByRole("combobox", { name: label }));
+      const dropOpt = await screen.findByRole("option", { name: "Drop" });
+      fireEvent.pointerDown(dropOpt);
+      fireEvent.mouseUp(dropOpt);
+      fireEvent.click(dropOpt);
+    }
+
+    fireEvent.click(submitImportButton());
+    await waitFor(() => {
+      const post = api.calls.find((c) => c.method === "POST" && c.path === "/feeds/import");
+      expect(post?.query.get("format")).toBe("adblock");
+      expect(post?.query.get("redirects")).toBe("drop");
+      expect(post?.query.get("client_rules")).toBe("drop");
+      expect(post?.query.get("browser_changes")).toBe("drop");
+    });
   });
 });

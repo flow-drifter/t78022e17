@@ -4,6 +4,7 @@ import { useState, type ReactNode } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
 import { ApiError, errorMessage } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
+import { ALERT_PAGES_GAP_MS, useLoadedPagesRefresh } from "@/api/queries";
 import { useEntities } from "@/api/queries/entities";
 import type { PslSection, PublicSuffixRule, PublicSuffixView } from "@/api/schema";
 import type { Alert } from "@/api/types";
@@ -38,20 +39,22 @@ function strList(obj: Record<string, unknown>, key: string): string[] {
 
 export function isPublicSuffixGuardrail(alert: Alert): boolean {
   if (alert.kind !== "bundle_guardrail") return false;
-  const warning = strVal(asDetails(alert.details), "warning");
-  return warning === "public_suffix" || warning === "public_suffix_private";
+  return strVal(asDetails(alert.details), "warning") === "public_suffix";
 }
 
 function resolvePslSection(d: Record<string, unknown>): PslSection {
-  if (d.section === "private" || d.warning === "public_suffix_private") return "private";
-  return "icann";
+  return d.section === "private" ? "private" : "icann";
 }
 
-function RuleEntry({ rule, index }: Readonly<{ rule: PublicSuffixRule; index: number }>) {
+function RuleEntry({
+  rule,
+  index,
+  flagged,
+}: Readonly<{ rule: PublicSuffixRule; index: number; flagged: ReadonlySet<string> }>) {
   return (
     <div key={`${rule.line ?? "none"}:${rule.rule ?? "gone"}:${index}`}>
       {rule.line != null && <span className="sample-meta">Line {fmt(rule.line)} · </span>}
-      <code>{rule.rule == null ? "No longer in the feed" : escapeControl(rule.rule)}</code>
+      <code>{rule.rule == null ? "No longer in the feed" : displayText(rule.rule, flagged)}</code>
     </div>
   );
 }
@@ -63,6 +66,7 @@ function PublicSuffixMoreRules({
   initialCursor,
   initialCount,
   totalRules,
+  flagged,
 }: Readonly<{
   bundleId: string;
   feedId: string;
@@ -70,9 +74,12 @@ function PublicSuffixMoreRules({
   initialCursor: string;
   initialCount: number;
   totalRules: number;
+  flagged: ReadonlySet<string>;
 }>) {
+  const queryKey = ["bundlePublicSuffixes", bundleId, feedId, "rules", suffix, initialCursor] as const;
+  useLoadedPagesRefresh(queryKey, ALERT_PAGES_GAP_MS);
   const rulesQuery = useInfiniteQuery({
-    queryKey: ["bundlePublicSuffixes", bundleId, feedId, "rules", suffix, initialCursor],
+    queryKey,
     queryFn: ({ pageParam, signal }) =>
       unwrap(
         client.GET("/api/ui/v1/bundles/{id}/public-suffixes/rules", {
@@ -96,7 +103,7 @@ function PublicSuffixMoreRules({
   return (
     <div className="suffix-extra-rules">
       {extra.map((r, i) => (
-        <RuleEntry key={`${r.line ?? "none"}:${r.rule ?? "gone"}:${i}`} rule={r} index={i} />
+        <RuleEntry key={`${r.line ?? "none"}:${r.rule ?? "gone"}:${i}`} rule={r} index={i} flagged={flagged} />
       ))}
       {rulesQuery.isPending && <small className="muted">Loading remaining rules…</small>}
       {rulesQuery.error && (
@@ -164,7 +171,7 @@ function PublicSuffixRow({
         </span>
       </div>
       {item.rules.map((r, i) => (
-        <RuleEntry key={`${r.line ?? "none"}:${r.rule ?? "gone"}:${i}`} rule={r} index={i} />
+        <RuleEntry key={`${r.line ?? "none"}:${r.rule ?? "gone"}:${i}`} rule={r} index={i} flagged={flagged} />
       ))}
       {item.rules_cursor && !expanded && (
         <div className="live-banner-actions">
@@ -181,6 +188,7 @@ function PublicSuffixRow({
           initialCursor={item.rules_cursor}
           initialCount={item.rules.length}
           totalRules={item.rule_count}
+          flagged={flagged}
         />
       )}
     </li>
@@ -223,8 +231,10 @@ export function PublicSuffixGuardrail({
   const bundleLabel = entityDisplayLabel(bundleId, bundleObj ? bundleObj.name || bundleId : undefined, bundlesQuery.isSuccess, "bundle");
   const feedLabel = entityDisplayLabel(feedId, feedObj ? feedObj.name || feedId : undefined, feedsQuery.isSuccess, "feed");
 
+  const suffixesQueryKey = ["bundlePublicSuffixes", bundleId, feedId, section] as const;
+  useLoadedPagesRefresh(suffixesQueryKey, ALERT_PAGES_GAP_MS);
   const suffixesQuery = useInfiniteQuery({
-    queryKey: ["bundlePublicSuffixes", bundleId, feedId, section],
+    queryKey: suffixesQueryKey,
     queryFn: ({ pageParam, signal }) =>
       unwrap(
         client.GET("/api/ui/v1/bundles/{id}/public-suffixes", {

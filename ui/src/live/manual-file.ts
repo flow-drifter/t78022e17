@@ -29,6 +29,15 @@ export function isMissingManualFileError(error: unknown): boolean {
   );
 }
 
+function timeOrder(a: string, b: string): number {
+  const ta = Date.parse(a);
+  const tb = Date.parse(b);
+  if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) {
+    return ta - tb;
+  }
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 function statusHasFileMeta(status: FeedStatus | undefined): boolean {
   return Boolean(status && (status.version !== undefined || status.saved_at !== undefined));
 }
@@ -225,6 +234,14 @@ export function useManualFileSession(
 
   const applySavedSnapshot = useCallback(
     (content: string, result: SaveResult) => {
+      // Keep the manual-file query cache in sync with our own save so cachedChanged does not
+      // briefly flag our own save as an external change before the invalidation refetch lands.
+      qc.setQueryData(qk.manualFile(feedId), (prev: Record<string, unknown> | undefined) => ({
+        ...(prev ?? {}),
+        content,
+        version: result.version,
+        saved_at: result.saved_at,
+      }));
       setSnapshot({
         content,
         version: result.version,
@@ -235,7 +252,7 @@ export function useManualFileSession(
       setRemoteChanged(false);
       setDatasetReplaced(false);
     },
-    [status?.saved_at, status?.version],
+    [feedId, qc, status?.saved_at, status?.version],
   );
 
   const markConflict = useCallback(() => {
@@ -366,12 +383,14 @@ export function useManualSaveOutcome(
       detail: detailQuery.data,
     };
   }
-  const newerFileInStatus =
+  const newerFileInStatus = Boolean(
     statusHasFileMeta(status) &&
-    status &&
-    ((status.version && status.version !== tracked.version) ||
-      (status.saved_at && status.saved_at !== tracked.savedAt));
-  if (newerFileInStatus && !status.busy && !status.manual_retry_at && runsQuery.isSuccess) {
+      status &&
+      status.saved_at &&
+      timeOrder(status.saved_at, tracked.savedAt) > 0 &&
+      (status.version !== tracked.version || status.saved_at !== tracked.savedAt),
+  );
+  if (newerFileInStatus && status && !status.busy && !status.manual_retry_at && runsQuery.isSuccess) {
     return { phase: "superseded" };
   }
   if (status?.manual_retry_at && !status.busy) {
