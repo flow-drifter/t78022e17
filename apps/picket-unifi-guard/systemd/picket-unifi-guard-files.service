@@ -16,4 +16,4 @@ MemorySwapMax=0
 TasksMax=64
 
 [Install]
-WantedBy=multi-user.target mesh-mode.target
+WantedBy=multi-user.target

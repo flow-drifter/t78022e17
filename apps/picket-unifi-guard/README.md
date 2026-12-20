@@ -212,6 +212,19 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
      injections; installs only `picket-unifi-guard-files.service` (wired into both
      `multi-user.target` and `mesh-mode.target`, ordered `Before=bt.service ...`),
      `picket-unifi-guard-check.service`, and `picket-unifi-guard-check.timer`.
+   - `install --role ap` enables `picket-unifi-guard-files.service` and
+     `picket-unifi-guard-check.timer` without starting either: on an AP up for more than
+     `OnBootSec=` a started timer would run its overdue check before the Bluetooth block files
+     exist, and report them as repaired drift. Activate it by hand in this order (`picket-edge`
+     does the same when it deploys):
+
+     ```sh
+     systemctl restart picket-unifi-guard-files.service
+     /data/picket-unifi-guard/picket-unifi-guard check --repair
+     systemctl start picket-unifi-guard-check.timer
+     ```
+
+     The first check may fail (and report it); start the timer anyway, so later checks run.
    - Enforces a tested-model allowlist (`UX` / `systemid=a667` via `/proc/ubnthal/system.info`;
      override only explicitly with `--allow-untested-model`). When bundled with `picket-core`,
      `picket-core` and `picket-edge` automatically deploy and update AP guard on adopted tested

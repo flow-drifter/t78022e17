@@ -901,28 +901,9 @@ fn write_status_files_full(
         )
     };
 
-    let (status, summary) = if !failures.is_empty() {
-        (
-            "failed".to_string(),
-            failures
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "egress guard check failed".to_string()),
-        )
-    } else if repaired {
-        (
-            "repaired".to_string(),
-            format!(
-                "egress guard repaired {} drift issue(s) and passed verification",
-                repaired_issues.len()
-            ),
-        )
-    } else {
-        (
-            "ok".to_string(),
-            format!("egress guard check passed (mode={})", mode.as_str()),
-        )
-    };
+    // Outside tests this writer records only startup failures, whose summary is the failure itself
+    // on either role, so it never needs the AP wording.
+    let (status, summary) = health_status_summary(Role::Gateway, mode, repaired, repaired_issues, failures);
 
     let verdict = evaluate_console_health(&status, mode, edge.as_ref());
 
@@ -1030,8 +1011,42 @@ pub fn write_startup_failure_status(path: Option<&Path>, write_public: bool, mod
     }
 }
 
+/// The report's `status` and its one-line `summary`. An AP runs no egress guard and its `mode`
+/// does not apply, so its summaries say so in the AP's own terms.
+fn health_status_summary(
+    role: Role,
+    mode: Mode,
+    repaired: bool,
+    repaired_issues: &[String],
+    failures: &[String],
+) -> (String, String) {
+    let guard = match role {
+        Role::Gateway => "egress guard",
+        Role::Ap => "AP guard",
+    };
+    let (status, summary) = if let Some(first) = failures.first() {
+        ("failed", first.clone())
+    } else if repaired {
+        (
+            "repaired",
+            format!(
+                "{guard} repaired {} drift issue(s) and passed verification",
+                repaired_issues.len()
+            ),
+        )
+    } else {
+        let scope = match role {
+            Role::Gateway => format!("mode={}", mode.as_str()),
+            Role::Ap => "role=ap".to_string(),
+        };
+        ("ok", format!("{guard} check passed ({scope})"))
+    };
+    (status.to_string(), summary)
+}
+
 struct HealthStatusInput<'a> {
     name: &'a str,
+    role: Role,
     status_path: Option<&'a Path>,
     mode: Mode,
     repaired: bool,
@@ -1045,6 +1060,7 @@ struct HealthStatusInput<'a> {
 fn build_health_status_report(input: HealthStatusInput<'_>) -> (HealthStatusReport, PublicHealthStatus) {
     let HealthStatusInput {
         name,
+        role,
         status_path,
         mode,
         repaired,
@@ -1068,28 +1084,7 @@ fn build_health_status_report(input: HealthStatusInput<'_>) -> (HealthStatusRepo
         )
     };
 
-    let (status, summary) = if !failures.is_empty() {
-        (
-            "failed".to_string(),
-            failures
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "egress guard check failed".to_string()),
-        )
-    } else if repaired {
-        (
-            "repaired".to_string(),
-            format!(
-                "egress guard repaired {} drift issue(s) and passed verification",
-                repaired_issues.len()
-            ),
-        )
-    } else {
-        (
-            "ok".to_string(),
-            format!("egress guard check passed (mode={})", mode.as_str()),
-        )
-    };
+    let (status, summary) = health_status_summary(role, mode, repaired, repaired_issues, failures);
 
     let verdict = evaluate_console_health(&status, mode, edge.as_ref());
     let report = HealthStatusReport {
@@ -1211,6 +1206,7 @@ fn persist_status_best_effort(
         .unwrap_or(HEALTH_CHECK_NAME);
     let (report, public_report) = build_health_status_report(HealthStatusInput {
         name: report_name,
+        role: cfg.role,
         status_path,
         mode: cfg.mode,
         repaired,
@@ -3256,6 +3252,7 @@ default via fe80::1 dev eth4 table 201 proto ra metric 1024
         };
         let (report, _) = build_health_status_report(HealthStatusInput {
             name: "picket-unifi-guard-ap-020000000001",
+            role: Role::Ap,
             status_path: None,
             mode: Mode::Enforce,
             repaired: false,
@@ -3265,6 +3262,7 @@ default via fe80::1 dev eth4 table 201 proto ra metric 1024
             edge: None,
             picket_ui_url: None,
         });
+        assert_eq!(report.summary, "AP guard check passed (role=ap)");
         push_health_report(&hr_cfg, &report).unwrap();
         let req = handle.join().unwrap();
         assert!(req.starts_with("POST /ap-guard/report HTTP/1.1\r\n"));
@@ -3274,5 +3272,40 @@ default via fe80::1 dev eth4 table 201 proto ra metric 1024
         );
         assert!(req.contains(r#""name":"picket-unifi-guard-ap-020000000001""#));
         assert!(req.contains(r#""guard_version":"#));
+    }
+
+    #[test]
+    fn health_summaries_name_the_role_that_ran_the_check() {
+        let issues = ["files: restored".to_string()];
+        let summary = |role, repaired, failures: &[String]| {
+            health_status_summary(role, Mode::Enforce, repaired, &issues, failures)
+        };
+        assert_eq!(
+            summary(Role::Gateway, false, &[]),
+            ("ok".into(), "egress guard check passed (mode=enforce)".into())
+        );
+        assert_eq!(
+            summary(Role::Gateway, true, &[]),
+            (
+                "repaired".into(),
+                "egress guard repaired 1 drift issue(s) and passed verification".into()
+            )
+        );
+        assert_eq!(
+            summary(Role::Ap, false, &[]),
+            ("ok".into(), "AP guard check passed (role=ap)".into())
+        );
+        assert_eq!(
+            summary(Role::Ap, true, &[]),
+            (
+                "repaired".into(),
+                "AP guard repaired 1 drift issue(s) and passed verification".into()
+            )
+        );
+        let failures = ["bluetooth block missing".to_string()];
+        assert_eq!(
+            summary(Role::Ap, true, &failures),
+            ("failed".into(), "bluetooth block missing".into())
+        );
     }
 }
