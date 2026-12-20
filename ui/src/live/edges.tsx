@@ -80,8 +80,10 @@ import {
   releaseOf,
   resolveControllerPin,
   setEdgePath,
+  summarizeAdoption,
   summarizeDeviceProtection,
   summarizeEdgePoliciesForDelete,
+  type EdgePolicyDeleteSummary,
   unavailableCapabilities,
   validateEdgeIntField,
   verdictTotal,
@@ -1028,6 +1030,156 @@ function ControllerReadFeedbackNotes({
   );
 }
 
+function controllerFreshnessTone(freshness: string): "green" | "amber" | "red" {
+  if (freshness === "expired") return "red";
+  if (freshness === "stale" || freshness === "missing") return "amber";
+  return "green";
+}
+
+function buildAssignmentRows(unifiStatus: UnifiEdgeStatus): FactRow[] {
+  const appliedMatches = Boolean(unifiStatus.assignment && unifiStatus.applied === unifiStatus.assignment);
+  const rows: FactRow[] = [
+    { label: "Assignment state", value: escapeControl(unifiStatus.state) },
+    {
+      label: "Issued assignment",
+      value: unifiStatus.assignment ? <code>{escapeControl(unifiStatus.assignment)}</code> : "None",
+    },
+    {
+      label: "Applied assignment",
+      value: unifiStatus.applied ? (
+        <>
+          <code>{escapeControl(unifiStatus.applied)}</code>
+          {unifiStatus.assignment && !appliedMatches && <> (awaiting activation)</>}
+        </>
+      ) : (
+        "None"
+      ),
+    },
+  ];
+  if (unifiStatus.applied_at) {
+    rows.push({
+      label: "Applied at",
+      value: (
+        <>
+          {timestamp(unifiStatus.applied_at)} ({relativeTime(unifiStatus.applied_at)})
+        </>
+      ),
+    });
+  }
+  if (unifiStatus.lease_expires_at) {
+    rows.push({
+      label: "Assignment lease",
+      value: (
+        <>
+          {timestamp(unifiStatus.lease_expires_at)} ({relativeTime(unifiStatus.lease_expires_at)})
+        </>
+      ),
+    });
+  } else if (unifiStatus.state === "expired") {
+    rows.push({ label: "Assignment lease", value: "Expired (gateway refuses DNS)" });
+  }
+  return rows;
+}
+
+function buildControllerSummaryRows(
+  controller: ControllerView | undefined,
+  unifiStatus: UnifiEdgeStatus | undefined,
+): FactRow[] {
+  const rows: FactRow[] = [];
+  const consoleUrl = controller?.url ?? unifiStatus?.controller.url;
+  if (consoleUrl) rows.push({ label: "Console URL", value: <code>{escapeControl(consoleUrl)}</code> });
+  if (unifiStatus?.site.name) {
+    const desc =
+      unifiStatus.site.desc && unifiStatus.site.desc !== unifiStatus.site.name
+        ? ` (${escapeControl(unifiStatus.site.desc)})`
+        : "";
+    rows.push({ label: "Site", value: `${escapeControl(unifiStatus.site.name)}${desc}` });
+  }
+  if (!unifiStatus) return rows;
+
+  const freshness = unifiStatus.site.freshness;
+  rows.push(
+    {
+      label: "Site data freshness",
+      value: (
+        <>
+          <State tone={controllerFreshnessTone(freshness)}>{escapeControl(freshness)}</State>
+          {unifiStatus.site.observed_at && <> · observed {relativeTime(unifiStatus.site.observed_at)}</>}
+        </>
+      ),
+    },
+    {
+      label: "Last complete read",
+      value: unifiStatus.last_complete_read?.observed_at ? (
+        <>
+          {timestamp(unifiStatus.last_complete_read.observed_at)} (
+          {relativeTime(unifiStatus.last_complete_read.observed_at)})
+          {unifiStatus.last_complete_read.version && <> · UniFi {escapeControl(unifiStatus.last_complete_read.version)}</>}
+        </>
+      ) : (
+        "None yet"
+      ),
+    },
+  );
+  if (unifiStatus.last_read && !unifiStatus.last_read.error && unifiStatus.last_read.complete) {
+    rows.push({
+      label: "Latest read",
+      value: (
+        <>
+          <State tone="green">Complete</State> · {relativeTime(unifiStatus.last_read.observed_at)}
+        </>
+      ),
+    });
+  }
+  rows.push(...buildAssignmentRows(unifiStatus));
+  return rows;
+}
+
+function ControllerSummaryUnavailable({
+  controllersQuery,
+  unifiStatusQuery,
+}: Readonly<{
+  controllersQuery: UseQueryResult<ControllerView[]>;
+  unifiStatusQuery: UseQueryResult<{ edges: UnifiEdgeStatus[] }>;
+}>) {
+  const ctlError = controllersQuery.error;
+  const statusError = unifiStatusQuery.error;
+  if (controllersQuery.isPending || unifiStatusQuery.isPending) {
+    return (
+      <Section title="UniFi controller">
+        <p>Loading UniFi controller status…</p>
+      </Section>
+    );
+  }
+  if (ctlError || statusError) {
+    return (
+      <Section title="UniFi controller">
+        {ctlError && (
+          <ReadErrorNote
+            title="Could not load UniFi controller configuration"
+            error={ctlError}
+            retrying={controllersQuery.isFetching}
+            onRetry={() => void controllersQuery.refetch()}
+          />
+        )}
+        {statusError && (
+          <ReadErrorNote
+            title="Could not load UniFi controller status"
+            error={statusError}
+            retrying={unifiStatusQuery.isFetching}
+            onRetry={() => void unifiStatusQuery.refetch()}
+          />
+        )}
+      </Section>
+    );
+  }
+  return (
+    <Section title="UniFi controller">
+      <p>No UniFi controller configured. Configure one in Settings to sync networks and devices.</p>
+    </Section>
+  );
+}
+
 function EdgeControllerSummarySection({
   unifiStatus,
   controller,
@@ -1043,130 +1195,19 @@ function EdgeControllerSummarySection({
   profiles: readonly ProfileDef[];
   go: Go;
 }>) {
-  const ctlLoading = controllersQuery.isPending;
-  const statusLoading = unifiStatusQuery.isPending;
-  const ctlError = controllersQuery.error;
-  const statusError = unifiStatusQuery.error;
   if (!controller && !unifiStatus?.controller) {
-    if (ctlLoading || statusLoading) {
-      return (
-        <Section title="UniFi controller">
-          <p>Loading UniFi controller status…</p>
-        </Section>
-      );
-    }
-    if (ctlError || statusError) {
-      return (
-        <Section title="UniFi controller">
-          {ctlError && (
-            <ReadErrorNote
-              title="Could not load UniFi controller configuration"
-              error={ctlError}
-              retrying={controllersQuery.isFetching}
-              onRetry={() => void controllersQuery.refetch()}
-            />
-          )}
-          {statusError && (
-            <ReadErrorNote
-              title="Could not load UniFi controller status"
-              error={statusError}
-              retrying={unifiStatusQuery.isFetching}
-              onRetry={() => void unifiStatusQuery.refetch()}
-            />
-          )}
-        </Section>
-      );
-    }
     return (
-      <Section title="UniFi controller">
-        <p>No UniFi controller configured. Configure one in Settings to sync networks and devices.</p>
-      </Section>
+      <ControllerSummaryUnavailable
+        controllersQuery={controllersQuery}
+        unifiStatusQuery={unifiStatusQuery}
+      />
     );
   }
-  const rows: FactRow[] = [];
-  const consoleUrl = controller?.url ?? unifiStatus?.controller.url;
-  if (consoleUrl) rows.push({ label: "Console URL", value: <code>{escapeControl(consoleUrl)}</code> });
-  if (unifiStatus?.site.name) {
-    const desc = unifiStatus.site.desc && unifiStatus.site.desc !== unifiStatus.site.name ? ` (${escapeControl(unifiStatus.site.desc)})` : "";
-    rows.push({ label: "Site", value: `${escapeControl(unifiStatus.site.name)}${desc}` });
-  }
-  if (unifiStatus) {
-    const freshness = unifiStatus.site.freshness;
-    let freshnessTone = "green";
-    if (freshness === "expired") freshnessTone = "red";
-    else if (freshness === "stale" || freshness === "missing") freshnessTone = "amber";
-    rows.push({
-      label: "Site data freshness",
-      value: (
-        <>
-          <State tone={freshnessTone}>{escapeControl(freshness)}</State>
-          {unifiStatus.site.observed_at && <> · observed {relativeTime(unifiStatus.site.observed_at)}</>}
-        </>
-      ),
-    });
-    rows.push({
-      label: "Last complete read",
-      value: unifiStatus.last_complete_read?.observed_at ? (
-        <>
-          {timestamp(unifiStatus.last_complete_read.observed_at)} (
-          {relativeTime(unifiStatus.last_complete_read.observed_at)})
-          {unifiStatus.last_complete_read.version && <> · UniFi {escapeControl(unifiStatus.last_complete_read.version)}</>}
-        </>
-      ) : (
-        "None yet"
-      ),
-    });
-    if (unifiStatus.last_read && !unifiStatus.last_read.error && unifiStatus.last_read.complete) {
-      rows.push({
-        label: "Latest read",
-        value: (
-          <>
-            <State tone="green">Complete</State> · {relativeTime(unifiStatus.last_read.observed_at)}
-          </>
-        ),
-      });
-    }
-    rows.push({ label: "Assignment state", value: escapeControl(unifiStatus.state) });
-    rows.push({
-      label: "Issued assignment",
-      value: unifiStatus.assignment ? <code>{escapeControl(unifiStatus.assignment)}</code> : "None",
-    });
-    const appliedMatches = Boolean(unifiStatus.assignment && unifiStatus.applied === unifiStatus.assignment);
-    rows.push({
-      label: "Applied assignment",
-      value: unifiStatus.applied ? (
-        <>
-          <code>{escapeControl(unifiStatus.applied)}</code>
-          {unifiStatus.assignment && !appliedMatches && <> (awaiting activation)</>}
-        </>
-      ) : (
-        "None"
-      ),
-    });
-    if (unifiStatus.applied_at) {
-      rows.push({
-        label: "Applied at",
-        value: (
-          <>
-            {timestamp(unifiStatus.applied_at)} ({relativeTime(unifiStatus.applied_at)})
-          </>
-        ),
-      });
-    }
-    if (unifiStatus.lease_expires_at) {
-      rows.push({
-        label: "Assignment lease",
-        value: (
-          <>
-            {timestamp(unifiStatus.lease_expires_at)} ({relativeTime(unifiStatus.lease_expires_at)})
-          </>
-        ),
-      });
-    } else if (unifiStatus.state === "expired") {
-      rows.push({ label: "Assignment lease", value: "Expired (gateway refuses DNS)" });
-    }
-  }
+  const ctlError = controllersQuery.error;
+  const statusError = unifiStatusQuery.error;
+  const rows = buildControllerSummaryRows(controller, unifiStatus);
   const waiting = unifiStatus?.waiting ?? null;
+  const hasStatusData = unifiStatusQuery.data !== undefined;
   return (
     <Section title="UniFi controller">
       {ctlError && (
@@ -1180,12 +1221,8 @@ function EdgeControllerSummarySection({
       )}
       {statusError && (
         <ReadErrorNote
-          title={
-            unifiStatusQuery.data !== undefined
-              ? "Showing last loaded UniFi controller status"
-              : "Could not load UniFi controller status"
-          }
-          prefix={unifiStatusQuery.data !== undefined ? "Could not refresh UniFi controller status: " : ""}
+          title={hasStatusData ? "Showing last loaded UniFi controller status" : "Could not load UniFi controller status"}
+          prefix={hasStatusData ? "Could not refresh UniFi controller status: " : ""}
           error={statusError}
           retrying={unifiStatusQuery.isFetching}
           onRetry={() => void unifiStatusQuery.refetch()}
@@ -1215,6 +1252,36 @@ function EdgeControllerSummarySection({
       )}
       <ControllerReadFeedbackNotes unifiStatus={unifiStatus} controller={controller} go={go} />
     </Section>
+  );
+}
+
+function ConflictBanner({
+  title,
+  message,
+  busy,
+  reloading,
+  onReload,
+  onOverwrite,
+}: Readonly<{
+  title: string;
+  message: string;
+  busy: boolean;
+  reloading: boolean;
+  onReload: () => void;
+  onOverwrite: () => void;
+}>) {
+  return (
+    <Note severity="warning" title={title}>
+      <p>{message}</p>
+      <div className="live-banner-actions">
+        <button type="button" className="action secondary" disabled={busy} onClick={onReload}>
+          {reloading ? "Reloading…" : "Reload"}
+        </button>
+        <button type="button" className="action primary" disabled={busy} onClick={onOverwrite}>
+          Save mine over it
+        </button>
+      </div>
+    </Note>
   );
 }
 
@@ -1698,6 +1765,33 @@ function EdgeSettingsForm({
     };
   }
 
+  function handleSaveError(e: unknown, forceOverwrite: boolean, newKey: string) {
+    if (e instanceof KeyReplacementRequired) {
+      setConflictLatestKey(e.currentKey);
+      setKeyConfirm({
+        forceOverwrite,
+        oldKey: e.currentKey,
+        newKey,
+        gatewayLabel: escapeControl(initName || edgeId),
+      });
+      return;
+    }
+    setKeyConfirm(null);
+    if (e instanceof StaleEntity || (e instanceof ApiError && e.status === 409)) {
+      const msg = errorMessage(e);
+      if (e instanceof StaleEntity) {
+        const latestKey = resolvedKeyOf(e.current);
+        if (latestKey) setConflictLatestKey(latestKey);
+      }
+      setConflict(msg);
+      setSaveError(msg);
+      return;
+    }
+    const fb = mapWriteError(e);
+    if (Object.keys(fb.fields).length > 0) setFieldErrors(fb.fields);
+    setSaveError(fb.message);
+  }
+
   async function executeSave(forceOverwrite: boolean, confirmedFromKey: string | null) {
     if (savingRef.current || reloading) return;
     setFieldErrors({});
@@ -1711,9 +1805,6 @@ function EdgeSettingsForm({
       return;
     }
     const baseRevision = draft?.baseRevision ?? loadedRevision;
-    const baseStored = draft?.baseStored ?? loadedStored;
-    const baseOverrides = draft?.baseOverrides ?? initOverrides;
-    const draftOverrides = draft?.overrides ?? initOverrides;
     if (!forceOverwrite && !baseRevision) {
       setSaveError("Gateway revision is unavailable; reload before saving.");
       setKeyConfirm(null);
@@ -1727,9 +1818,9 @@ function EdgeSettingsForm({
         trimmedKey: validated.key,
         validatedValues: validated.values,
         baseRevision,
-        baseStored,
-        baseOverrides,
-        draftOverrides,
+        baseStored: draft?.baseStored ?? loadedStored,
+        baseOverrides: draft?.baseOverrides ?? initOverrides,
+        draftOverrides: draft?.overrides ?? initOverrides,
         forceOverwrite,
         confirmedFromKey,
       });
@@ -1740,30 +1831,7 @@ function EdgeSettingsForm({
       setKeyConfirm(null);
       onSaved();
     } catch (e) {
-      if (e instanceof KeyReplacementRequired) {
-        setConflictLatestKey(e.currentKey);
-        setKeyConfirm({
-          forceOverwrite,
-          oldKey: e.currentKey,
-          newKey: validated.key,
-          gatewayLabel: escapeControl(initName || edgeId),
-        });
-        return;
-      }
-      setKeyConfirm(null);
-      if (e instanceof StaleEntity || (e instanceof ApiError && e.status === 409)) {
-        const msg = errorMessage(e);
-        if (e instanceof StaleEntity) {
-          const latestKey = resolvedKeyOf(e.current);
-          if (latestKey) setConflictLatestKey(latestKey);
-        }
-        setConflict(msg);
-        setSaveError(msg);
-        return;
-      }
-      const fb = mapWriteError(e);
-      if (Object.keys(fb.fields).length > 0) setFieldErrors(fb.fields);
-      setSaveError(fb.message);
+      handleSaveError(e, forceOverwrite, validated.key);
     } finally {
       savingRef.current = false;
       setSaving(false);
@@ -1886,27 +1954,14 @@ function EdgeSettingsForm({
         />
       )}
       {conflict && (
-        <Note severity="warning" title="Gateway changed elsewhere">
-          <p>{conflict}</p>
-          <div className="live-banner-actions">
-            <button
-              type="button"
-              className="action secondary"
-              disabled={busy}
-              onClick={() => void handleReload()}
-            >
-              {reloading ? "Reloading…" : "Reload"}
-            </button>
-            <button
-              type="button"
-              className="action primary"
-              disabled={busy}
-              onClick={() => void requestSave(true)}
-            >
-              Save mine over it
-            </button>
-          </div>
-        </Note>
+        <ConflictBanner
+          title="Gateway changed elsewhere"
+          message={conflict}
+          busy={busy}
+          reloading={reloading}
+          onReload={() => void handleReload()}
+          onOverwrite={() => void requestSave(true)}
+        />
       )}
       <InlineEdit
         dirty={dirty}
@@ -2078,6 +2133,145 @@ function parseControllerOrigin(raw: string): string | null {
   }
 }
 
+async function prepareControllerOverwrite(
+  edgeId: string,
+  body: ControllerBody,
+  confirmedBaseline: ControllerView | null,
+): Promise<{ submitBody: ControllerBody; revision: string }> {
+  const latestList = await unwrap(client.GET("/api/ui/v1/unifi/controllers"));
+  const latest = latestList.find((c) => c.edge === edgeId);
+  if (!latest) return { submitBody: body, revision: "new" };
+  const changesGen = isControllerGenerationChange(
+    {
+      url: body.url,
+      api_key_secret: body.api_key_secret,
+      trust_store: body.trust_store ?? null,
+      pin_sha256: body.pin_sha256 ?? null,
+    },
+    latest,
+  );
+  const alreadyConfirmed =
+    confirmedBaseline?.generation === latest.generation &&
+    confirmedBaseline.updated_at === latest.updated_at;
+  if (changesGen && !alreadyConfirmed) {
+    throw new ControllerReplacementRequired(latest);
+  }
+  return {
+    submitBody: {
+      ...body,
+      refresh_s: latest.refresh_s,
+      max_age_s: latest.max_age_s,
+    },
+    revision: `${latest.generation}@${latest.updated_at}`,
+  };
+}
+
+function buildControllerTrustOptions(
+  stores: ReadonlyArray<{ id: string; name?: string | null }> | undefined,
+  storesLoaded: boolean,
+  trustStore: string,
+): { options: Array<{ value: string; label: string }>; savedStoreMissing: boolean } {
+  const loaded = (stores ?? []).map((s) => ({
+    value: s.id,
+    label: escapeControl(s.name || s.id),
+  }));
+  const isCustomOrMissing = Boolean(trustStore && !loaded.some((o) => o.value === trustStore));
+  const savedStoreMissing = storesLoaded && isCustomOrMissing;
+  const options = [{ value: "", label: "Public roots / leaf pin" }];
+  if (isCustomOrMissing) {
+    options.push({
+      value: trustStore,
+      label: savedStoreMissing ? `${escapeControl(trustStore)} (unavailable)` : escapeControl(trustStore),
+    });
+  }
+  options.push(...loaded);
+  return { options, savedStoreMissing };
+}
+
+function buildControllerSecretOptions(
+  secrets: ReadonlyArray<{ name: string; label?: string | null }> | undefined,
+  secretName: string,
+): Array<{ value: string; label: string }> {
+  const secretOptions = (secrets ?? []).map((s) => ({
+    value: s.name,
+    label: escapeControl(secretDisplayName(s)),
+  }));
+  if (secretName && !secretOptions.some((o) => o.value === secretName)) {
+    return [{ value: secretName, label: escapeControl(secretName) }, ...secretOptions];
+  }
+  return [{ value: "", label: "Select secret…" }, ...secretOptions];
+}
+
+function ControllerReplaceDialog({
+  replaceConfirm,
+  saving,
+  onClose,
+  onConfirm,
+}: Readonly<{
+  replaceConfirm: ControllerReplaceConfirmState | null;
+  saving: boolean;
+  onClose: () => void;
+  onConfirm: (state: ControllerReplaceConfirmState) => void;
+}>) {
+  return (
+    <Dialog.Root
+      open={replaceConfirm !== null}
+      onOpenChange={(open) => {
+        if (!open && !saving) onClose();
+      }}
+    >
+      <Dialog.Portal>
+        <Dialog.Backdrop className="scrim" />
+        <Dialog.Popup className="popup editor">
+          <div className="editor-head">
+            <Dialog.Title>Replace UniFi controller?</Dialog.Title>
+            <Dialog.Close className="icon" aria-label="Close dialog" disabled={saving}>
+              <X />
+            </Dialog.Close>
+          </div>
+          {replaceConfirm && (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onConfirm(replaceConfirm);
+              }}
+            >
+              <p>
+                Changing the console URL, API key secret, or certificate trust starts a new controller generation. Core
+                clears prior controller reads and suspends existing network assignments and policies until you confirm
+                them again in Networks after the first complete read.
+              </p>
+              <FactList
+                rows={[
+                  { label: "Current console URL", value: <code>{escapeControl(replaceConfirm.baseline.url)}</code> },
+                  { label: "Proposed console URL", value: <code>{escapeControl(replaceConfirm.body.url)}</code> },
+                  {
+                    label: "API key secret",
+                    value: `${escapeControl(replaceConfirm.baseline.api_key_secret)} → ${escapeControl(replaceConfirm.body.api_key_secret)}`,
+                  },
+                  {
+                    label: "Certificate trust",
+                    value: `${escapeControl(formatControllerTrustLabel(replaceConfirm.baseline.trust_store, replaceConfirm.baseline.pin_sha256))} → ${escapeControl(formatControllerTrustLabel(replaceConfirm.body.trust_store, replaceConfirm.body.pin_sha256))}`,
+                  },
+                ]}
+              />
+              <div className="editor-footer">
+                <Dialog.Close className="secondary action" disabled={saving}>
+                  Cancel
+                </Dialog.Close>
+                <button type="submit" className="primary action destructive" disabled={saving}>
+                  Replace controller
+                </button>
+              </div>
+            </form>
+          )}
+        </Dialog.Popup>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}
+
 function ControllerSettingsForm({
   edgeId,
   controller,
@@ -2244,6 +2438,24 @@ function ControllerSettingsForm({
     return { ok: true, body };
   }
 
+  function handleControllerSaveError(e: unknown, forceOverwrite: boolean, body: ControllerBody) {
+    if (e instanceof ControllerReplacementRequired) {
+      setConflictLatest(e.currentController);
+      setReplaceConfirm({ forceOverwrite, baseline: e.currentController, body });
+      return;
+    }
+    setReplaceConfirm(null);
+    if (e instanceof ApiError && e.status === 409) {
+      const msg = errorMessage(e);
+      setConflict(msg);
+      setSaveError(msg);
+      return;
+    }
+    const fb = mapWriteError(e);
+    if (Object.keys(fb.fields).length > 0) setFieldErrors(fb.fields);
+    setSaveError(fb.message);
+  }
+
   async function executeSave(
     forceOverwrite: boolean,
     confirmedBaseline: ControllerView | null,
@@ -2268,61 +2480,14 @@ function ControllerSettingsForm({
     savingRef.current = true;
     setSaving(true);
     try {
-      let revision: string | undefined = baseRevision;
-      let submitBody: ControllerBody = body;
-      if (forceOverwrite) {
-        const latestList = await unwrap(client.GET("/api/ui/v1/unifi/controllers"));
-        const latest = latestList.find((c) => c.edge === edgeId);
-        if (
-          latest &&
-          isControllerGenerationChange(
-            {
-              url: body.url,
-              api_key_secret: body.api_key_secret,
-              trust_store: body.trust_store ?? null,
-              pin_sha256: body.pin_sha256 ?? null,
-            },
-            latest,
-          ) &&
-          (!confirmedBaseline ||
-            confirmedBaseline.generation !== latest.generation ||
-            confirmedBaseline.updated_at !== latest.updated_at)
-        ) {
-          throw new ControllerReplacementRequired(latest);
-        }
-        if (latest) {
-          submitBody = {
-            ...body,
-            refresh_s: latest.refresh_s,
-            max_age_s: latest.max_age_s,
-          };
-        }
-        const latestRevision = latest ? `${latest.generation}@${latest.updated_at}` : "new";
-        revision = latestRevision;
-      }
-      await saveController.mutateAsync({ edge: edgeId, body: submitBody, revision });
+      const prepared = forceOverwrite
+        ? await prepareControllerOverwrite(edgeId, body, confirmedBaseline)
+        : { submitBody: body, revision: baseRevision };
+      await saveController.mutateAsync({ edge: edgeId, body: prepared.submitBody, revision: prepared.revision });
       resetDraft();
       onSaved();
     } catch (e) {
-      if (e instanceof ControllerReplacementRequired) {
-        setConflictLatest(e.currentController);
-        setReplaceConfirm({
-          forceOverwrite,
-          baseline: e.currentController,
-          body,
-        });
-        return;
-      }
-      setReplaceConfirm(null);
-      if (e instanceof ApiError && e.status === 409) {
-        const msg = errorMessage(e);
-        setConflict(msg);
-        setSaveError(msg);
-        return;
-      }
-      const fb = mapWriteError(e);
-      if (Object.keys(fb.fields).length > 0) setFieldErrors(fb.fields);
-      setSaveError(fb.message);
+      handleControllerSaveError(e, forceOverwrite, body);
     } finally {
       savingRef.current = false;
       setSaving(false);
@@ -2376,35 +2541,12 @@ function ControllerSettingsForm({
     }
   }
 
-  const secretOptions = (secretsQuery.data ?? []).map((s) => ({
-    value: s.name,
-    label: escapeControl(secretDisplayName(s)),
-  }));
-  const choiceSecretOptions =
-    secretName && !secretOptions.some((o) => o.value === secretName)
-      ? [{ value: secretName, label: escapeControl(secretName) }, ...secretOptions]
-      : [{ value: "", label: "Select secret…" }, ...secretOptions];
-  const loadedStoreOptions = (storesQuery.data ?? []).map((s) => ({
-    value: s.id,
-    label: escapeControl(s.name || s.id),
-  }));
-  const savedStoreMissing = Boolean(
-    storesQuery.isSuccess && trustStore && !loadedStoreOptions.some((o) => o.value === trustStore),
+  const choiceSecretOptions = buildControllerSecretOptions(secretsQuery.data, secretName);
+  const { options: storeOptions, savedStoreMissing } = buildControllerTrustOptions(
+    storesQuery.data,
+    storesQuery.isSuccess,
+    trustStore,
   );
-  const storeOptions = [
-    { value: "", label: "Public roots / leaf pin" },
-    ...(trustStore && !loadedStoreOptions.some((o) => o.value === trustStore)
-      ? [
-          {
-            value: trustStore,
-            label: savedStoreMissing
-              ? `${escapeControl(trustStore)} (unavailable)`
-              : escapeControl(trustStore),
-          },
-        ]
-      : []),
-    ...loadedStoreOptions,
-  ];
   const busy = saving || reloading;
   const hasCustomTimings = Boolean(controller && (controller.refresh_s !== 300 || controller.max_age_s !== 86400));
 
@@ -2433,27 +2575,14 @@ function ControllerSettingsForm({
         </Note>
       )}
       {conflict && (
-        <Note severity="warning" title="Controller changed elsewhere">
-          <p>{conflict}</p>
-          <div className="live-banner-actions">
-            <button
-              type="button"
-              className="action secondary"
-              disabled={busy}
-              onClick={() => void handleReload()}
-            >
-              {reloading ? "Reloading…" : "Reload"}
-            </button>
-            <button
-              type="button"
-              className="action primary"
-              disabled={busy}
-              onClick={() => void requestSave(true)}
-            >
-              Save mine over it
-            </button>
-          </div>
-        </Note>
+        <ConflictBanner
+          title="Controller changed elsewhere"
+          message={conflict}
+          busy={busy}
+          reloading={reloading}
+          onReload={() => void handleReload()}
+          onOverwrite={() => void requestSave(true)}
+        />
       )}
       <InlineEdit
         dirty={dirty}
@@ -2520,7 +2649,7 @@ function ControllerSettingsForm({
           )}
         </div>
         <label className="field">
-          Certificate SHA-256 pin
+          <span>Certificate SHA-256 pin</span>
           <textarea
             aria-label="Certificate SHA-256 pin"
             rows={3}
@@ -2544,61 +2673,12 @@ function ControllerSettingsForm({
             : "Refresh interval and assignment expiry use Core system defaults."}
         </p>
       </InlineEdit>
-      <Dialog.Root
-        open={replaceConfirm !== null}
-        onOpenChange={(open) => {
-          if (!open && !saving) setReplaceConfirm(null);
-        }}
-      >
-        <Dialog.Portal>
-          <Dialog.Backdrop className="scrim" />
-          <Dialog.Popup className="popup editor">
-            <div className="editor-head">
-              <Dialog.Title>Replace UniFi controller?</Dialog.Title>
-              <Dialog.Close className="icon" aria-label="Close dialog" disabled={saving}>
-                <X />
-              </Dialog.Close>
-            </div>
-            {replaceConfirm && (
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  void executeSave(replaceConfirm.forceOverwrite, replaceConfirm.baseline, replaceConfirm.body);
-                }}
-              >
-                <p>
-                  Changing the console URL, API key secret, or certificate trust starts a new controller generation.
-                  Core clears prior controller reads and suspends existing network assignments and policies until you
-                  confirm them again in Networks after the first complete read.
-                </p>
-                <FactList
-                  rows={[
-                    { label: "Current console URL", value: <code>{escapeControl(replaceConfirm.baseline.url)}</code> },
-                    { label: "Proposed console URL", value: <code>{escapeControl(replaceConfirm.body.url)}</code> },
-                    {
-                      label: "API key secret",
-                      value: `${escapeControl(replaceConfirm.baseline.api_key_secret)} → ${escapeControl(replaceConfirm.body.api_key_secret)}`,
-                    },
-                    {
-                      label: "Certificate trust",
-                      value: `${escapeControl(formatControllerTrustLabel(replaceConfirm.baseline.trust_store, replaceConfirm.baseline.pin_sha256))} → ${escapeControl(formatControllerTrustLabel(replaceConfirm.body.trust_store, replaceConfirm.body.pin_sha256))}`,
-                    },
-                  ]}
-                />
-                <div className="editor-footer">
-                  <Dialog.Close className="secondary action" disabled={saving}>
-                    Cancel
-                  </Dialog.Close>
-                  <button type="submit" className="primary action destructive" disabled={saving}>
-                    Replace controller
-                  </button>
-                </div>
-              </form>
-            )}
-          </Dialog.Popup>
-        </Dialog.Portal>
-      </Dialog.Root>
+      <ControllerReplaceDialog
+        replaceConfirm={replaceConfirm}
+        saving={saving}
+        onClose={() => setReplaceConfirm(null)}
+        onConfirm={(state) => void executeSave(state.forceOverwrite, state.baseline, state.body)}
+      />
       <NestedCreateDialog request={nestedReq} onClose={() => setNestedReq(null)} />
     </Section>
   );
@@ -2629,11 +2709,19 @@ function NatCleanupRow({
 }>) {
   const [dialogOpen, setDialogOpen] = useState(false);
   const ownership = cleanupOwnershipKind(item);
-  const manualCleanup = ownership === "manual_dismissible" || ownership === "manual_unmarked" || item.dismissible;
-  const marker = item.marker && item.marker.length > 0 ? item.marker : undefined;
-  const canDismiss = ownership === "manual_dismissible" || (Boolean(marker) && item.dismissible);
+  const manualCleanup = ownership !== "automatic" || item.dismissible;
+  const marker = item.marker || undefined;
+  const canDismiss = Boolean(marker) && (ownership === "manual_dismissible" || item.dismissible);
   const networkLabel = escapeControl(item.network);
   const detailText = item.error?.detail ? escapeControl(item.error.detail) : null;
+  let statusParagraph: string;
+  if (manualCleanup) {
+    statusParagraph = detailText ?? "Picket cannot verify or remove this rule automatically on the current controller.";
+  } else {
+    statusParagraph = detailText
+      ? `Picket still owns this rule and will remove it automatically. ${detailText}`
+      : "Picket still owns this rule and will remove it automatically.";
+  }
 
   return (
     <div className="live-card">
@@ -2650,14 +2738,7 @@ function NatCleanupRow({
         </span>
         <State tone="amber">{manualCleanup ? "Manual cleanup" : "Removing automatically"}</State>
       </div>
-      {manualCleanup ? (
-        <p>{detailText ?? "Picket cannot verify or remove this rule automatically on the current controller."}</p>
-      ) : (
-        <p>
-          Picket still owns this rule and will remove it automatically.
-          {detailText ? ` ${detailText}` : ""}
-        </p>
-      )}
+      <p>{statusParagraph}</p>
       {marker && (canDismiss || dialogOpen) && (
         <Action
           label="Dismiss cleanup record"
@@ -2680,6 +2761,87 @@ function NatCleanupRow({
       )}
     </div>
   );
+}
+
+function formatDeleteRedirects(
+  policiesQuery: UseQueryResult<PolicyRow[]>,
+  summary: EdgePolicyDeleteSummary | null,
+): ReactNode {
+  if (!summary) {
+    return policiesQuery.error ? "Unknown (could not load network policies)" : "Loading redirect status…";
+  }
+  const stale = Boolean(policiesQuery.error);
+  if (summary.redirected.length === 0) {
+    return stale ? "None in last loaded read (refresh failed)" : "None";
+  }
+  const items = summary.redirected
+    .map((r) => `${escapeControl(r.label)} (${escapeControl(r.familySummary)})`)
+    .join("; ");
+  return stale ? `${items} (stale — last loaded)` : items;
+}
+
+function formatDeleteCleanup(
+  policiesQuery: UseQueryResult<PolicyRow[]>,
+  summary: EdgePolicyDeleteSummary | null,
+): ReactNode {
+  if (!summary) {
+    return policiesQuery.error ? "Unknown (could not load cleanup status)" : "Loading cleanup status…";
+  }
+  const stale = Boolean(policiesQuery.error);
+  if (summary.cleanupEntries.length === 0 && summary.incompleteNat.length === 0) {
+    return stale ? "No pending NAT cleanup in last loaded read (refresh failed)" : "No pending NAT cleanup";
+  }
+  const parts = [
+    ...summary.cleanupEntries.map((c) => {
+      const detail = c.code ? ` · ${escapeControl(c.code)}` : "";
+      return `${escapeControl(c.networkLabel)} (${c.family} cleanup pending${detail})`;
+    }),
+    ...summary.incompleteNat.map((n) => `${escapeControl(n.networkLabel)} (${n.family} ${escapeControl(n.state)})`),
+  ];
+  const text = parts.join("; ");
+  return stale ? `${text} (stale — last loaded)` : text;
+}
+
+function formatMissingLease(
+  stale: boolean,
+  controllersQuery: UseQueryResult<ControllerView[]>,
+  controller: ControllerView | undefined,
+): string {
+  if (controllersQuery.data === undefined) {
+    return controllersQuery.error ? "Unknown (could not load UniFi controller)" : "Loading controller status…";
+  }
+  if (controller) {
+    return stale ? "Unknown (refresh failed)" : "No active lease (awaiting complete controller read)";
+  }
+  return stale ? "No active lease in last loaded read (refresh failed)" : "No active lease";
+}
+
+function formatDeleteLease(
+  unifiStatusQuery: UseQueryResult<{ edges: UnifiEdgeStatus[] }>,
+  controllersQuery: UseQueryResult<ControllerView[]>,
+  unifiStatus: UnifiEdgeStatus | undefined,
+  controller: ControllerView | undefined,
+): ReactNode {
+  if (unifiStatusQuery.data === undefined) {
+    return unifiStatusQuery.error ? "Unknown (could not load UniFi status)" : "Loading lease status…";
+  }
+  const stale = Boolean(unifiStatusQuery.error);
+  const leaseDeadline = unifiStatus?.lease_expires_at ?? null;
+  if (leaseDeadline) {
+    return (
+      <>
+        {timestamp(leaseDeadline)} ({relativeTime(leaseDeadline)})
+        {stale ? " · stale — last loaded" : ""}
+      </>
+    );
+  }
+  if (unifiStatus?.state === "expired") {
+    return stale ? "Expired in last loaded read (refresh failed)" : "Expired (gateway refuses DNS)";
+  }
+  if (!unifiStatus) {
+    return formatMissingLease(stale, controllersQuery, controller);
+  }
+  return stale ? "No active lease in last loaded read (refresh failed)" : "No active lease";
 }
 
 function EdgeDeleteRow({
@@ -2726,78 +2888,13 @@ function EdgeDeleteRow({
       ),
     [policiesQuery.data],
   );
-  const unifiStatusKnown = unifiStatusQuery.data !== undefined;
-  const unifiStatusStale = Boolean(unifiStatusQuery.error && unifiStatusKnown);
   const unifiStatus = unifiStatusQuery.data?.edges.find((e) => e.edge === edgeId);
-  const controllerKnown = controllersQuery.data !== undefined;
   const controller = controllersQuery.data?.find((c) => c.edge === edgeId);
-  const leaseDeadline = unifiStatus?.lease_expires_at ?? null;
 
-  const cleanupEntries = policiesSummary?.cleanupEntries ?? [];
-  const incompleteNat = policiesSummary?.incompleteNat ?? [];
   const redirected = policiesSummary?.redirected ?? [];
-
-  let redirectsValue: ReactNode;
-  if (policiesQuery.isPending && !policiesKnown) {
-    redirectsValue = "Loading redirect status…";
-  } else if (policiesQuery.error && !policiesKnown) {
-    redirectsValue = "Unknown (could not load network policies)";
-  } else if (redirected.length > 0) {
-    const items = redirected
-      .map((r) => `${escapeControl(r.label)} (${escapeControl(r.familySummary)})`)
-      .join("; ");
-    redirectsValue = policiesStale ? `${items} (stale — last loaded)` : items;
-  } else {
-    redirectsValue = policiesStale ? "None in last loaded read (refresh failed)" : "None";
-  }
-
-  let cleanupValue: ReactNode;
-  if (policiesQuery.isPending && !policiesKnown) {
-    cleanupValue = "Loading cleanup status…";
-  } else if (policiesQuery.error && !policiesKnown) {
-    cleanupValue = "Unknown (could not load cleanup status)";
-  } else if (cleanupEntries.length > 0 || incompleteNat.length > 0) {
-    const parts: string[] = [];
-    for (const c of cleanupEntries) {
-      const detail = c.code ? ` · ${escapeControl(c.code)}` : "";
-      parts.push(`${escapeControl(c.networkLabel)} (${c.family} cleanup pending${detail})`);
-    }
-    for (const n of incompleteNat) {
-      parts.push(`${escapeControl(n.networkLabel)} (${n.family} ${escapeControl(n.state)})`);
-    }
-    const summaryText = parts.join("; ");
-    cleanupValue = policiesStale ? `${summaryText} (stale — last loaded)` : summaryText;
-  } else {
-    cleanupValue = policiesStale ? "No pending NAT cleanup in last loaded read (refresh failed)" : "No pending NAT cleanup";
-  }
-
-  let leaseValue: ReactNode;
-  if (unifiStatusQuery.isPending && !unifiStatusKnown) {
-    leaseValue = "Loading lease status…";
-  } else if (unifiStatusQuery.error && !unifiStatusKnown) {
-    leaseValue = "Unknown (could not load UniFi status)";
-  } else if (leaseDeadline) {
-    leaseValue = (
-      <>
-        {timestamp(leaseDeadline)} ({relativeTime(leaseDeadline)})
-        {unifiStatusStale ? " · stale — last loaded" : ""}
-      </>
-    );
-  } else if (unifiStatus?.state === "expired") {
-    leaseValue = unifiStatusStale
-      ? "Expired in last loaded read (refresh failed)"
-      : "Expired (gateway refuses DNS)";
-  } else if (!unifiStatus && !controllerKnown) {
-    leaseValue = controllersQuery.error
-      ? "Unknown (could not load UniFi controller)"
-      : "Loading controller status…";
-  } else if (!unifiStatus && controller) {
-    leaseValue = unifiStatusStale
-      ? "Unknown (refresh failed)"
-      : "No active lease (awaiting complete controller read)";
-  } else {
-    leaseValue = unifiStatusStale ? "No active lease in last loaded read (refresh failed)" : "No active lease";
-  }
+  const redirectsValue = formatDeleteRedirects(policiesQuery, policiesSummary);
+  const cleanupValue = formatDeleteCleanup(policiesQuery, policiesSummary);
+  const leaseValue = formatDeleteLease(unifiStatusQuery, controllersQuery, unifiStatus, controller);
 
   const hasUncertainDeleteStatus =
     policiesQuery.isPending ||
@@ -3386,6 +3483,402 @@ function EdgeOverviewBody({
   );
 }
 
+function InspectorShell({
+  title,
+  dismiss,
+  children,
+}: Readonly<{
+  title: string;
+  dismiss: () => void;
+  children: ReactNode;
+}>) {
+  return (
+    <>
+      <div className="panel-head">
+        <strong>{title}</strong>
+        <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
+          <X />
+        </button>
+      </div>
+      <div className="panel-body">{children}</div>
+    </>
+  );
+}
+
+function EdgeGatewaySettingsSlot({
+  edgeId,
+  edge,
+  edgesQuery,
+  resolvedQuery,
+  onReloadResolved,
+  onSaved,
+}: Readonly<{
+  edgeId: string;
+  edge: EdgeView | undefined;
+  edgesQuery: UseQueryResult<EdgeView[]>;
+  resolvedQuery: UseQueryResult<ResolvedView>;
+  onReloadResolved: () => Promise<void>;
+  onSaved: () => void;
+}>) {
+  if (!edge) {
+    if (edgesQuery.isPending || (!edgesQuery.error && !resolvedQuery.error)) {
+      return <p data-settings-loading="true">Loading gateway settings…</p>;
+    }
+    if (edgesQuery.error) {
+      return (
+        <ReadErrorNote
+          severity="critical"
+          title="Could not load gateways"
+          error={edgesQuery.error}
+          retrying={edgesQuery.isFetching}
+          onRetry={() => void edgesQuery.refetch()}
+        />
+      );
+    }
+    return (
+      <ReadErrorNote
+        severity="critical"
+        title="Could not load gateway settings"
+        error={resolvedQuery.error}
+        retrying={resolvedQuery.isFetching}
+        onRetry={() => void resolvedQuery.refetch()}
+      />
+    );
+  }
+  if (resolvedQuery.isPending) {
+    return <p data-settings-loading="true">Loading gateway settings…</p>;
+  }
+  if (resolvedQuery.error && resolvedQuery.data === undefined) {
+    return (
+      <ReadErrorNote
+        severity="critical"
+        title="Could not load gateway settings"
+        error={resolvedQuery.error}
+        retrying={resolvedQuery.isFetching}
+        onRetry={() => void resolvedQuery.refetch()}
+      />
+    );
+  }
+  return (
+    <EdgeSettingsForm
+      key={`edge:${edgeId}`}
+      edge={edge}
+      resolved={resolvedQuery.data}
+      staleError={resolvedQuery.error}
+      retryingResolved={resolvedQuery.isFetching}
+      onReloadResolved={onReloadResolved}
+      onSaved={onSaved}
+    />
+  );
+}
+
+function EdgeControllerSettingsSlot({
+  edgeId,
+  controller,
+  unifiStatus,
+  controllersQuery,
+  onReloadControllers,
+  onSaved,
+  go,
+}: Readonly<{
+  edgeId: string;
+  controller: ControllerView | undefined;
+  unifiStatus: UnifiEdgeStatus | undefined;
+  controllersQuery: UseQueryResult<ControllerView[]>;
+  onReloadControllers: () => Promise<void>;
+  onSaved: () => void;
+  go: Go;
+}>) {
+  if (controllersQuery.isPending) {
+    return (
+      <Section title="UniFi controller">
+        <p data-settings-loading="true">Loading UniFi controller…</p>
+      </Section>
+    );
+  }
+  if (controllersQuery.error && controllersQuery.data === undefined) {
+    return (
+      <Section title="UniFi controller">
+        <ReadErrorNote
+          title="Could not load UniFi controller"
+          error={controllersQuery.error}
+          retrying={controllersQuery.isFetching}
+          onRetry={() => void controllersQuery.refetch()}
+        />
+      </Section>
+    );
+  }
+  return (
+    <ControllerSettingsForm
+      key={`controller:${edgeId}`}
+      edgeId={edgeId}
+      controller={controller}
+      unifiStatus={unifiStatus}
+      staleError={controllersQuery.error}
+      retryingControllers={controllersQuery.isFetching}
+      onReloadControllers={onReloadControllers}
+      onSaved={onSaved}
+      go={go}
+    />
+  );
+}
+
+function useSyncMissingEdge(
+  edgeId: string,
+  edge: EdgeView | undefined,
+  confirmedMissing: boolean,
+  edgesQuery: UseQueryResult<EdgeView[]>,
+  statusQuery: UseQueryResult<EdgeStatusView>,
+  resolvedQuery: UseQueryResult<ResolvedView>,
+) {
+  const missingSyncRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!edgesQuery.isSuccess || edge || confirmedMissing) {
+      missingSyncRef.current = null;
+      return;
+    }
+    if (!statusQuery.isSuccess && !resolvedQuery.isSuccess) return;
+    const syncKey = `${edgeId}:${edgesQuery.dataUpdatedAt}:${statusQuery.dataUpdatedAt}:${resolvedQuery.dataUpdatedAt}`;
+    if (missingSyncRef.current === syncKey) return;
+    missingSyncRef.current = syncKey;
+    void edgesQuery.refetch();
+    void statusQuery.refetch();
+    void resolvedQuery.refetch();
+  }, [edgeId, edge, confirmedMissing, edgesQuery, statusQuery, resolvedQuery]);
+}
+
+function EdgeInspectorOverviewTab({
+  edgeId,
+  displayName,
+  conn,
+  online,
+  edgeOnline,
+  hasReported,
+  edge,
+  status,
+  unifiStatus,
+  controller,
+  edgesQuery,
+  statusQuery,
+  devicesQuery,
+  controllersQuery,
+  unifiStatusQuery,
+  gatewayDevice,
+  gatewayWrites,
+  allEdgeWrites,
+  profiles,
+  go,
+}: Readonly<{
+  edgeId: string;
+  displayName: string;
+  conn: ReturnType<typeof connectionWords>;
+  online: boolean;
+  edgeOnline: boolean | undefined;
+  hasReported: boolean;
+  edge: EdgeView | undefined;
+  status: EdgeStatusView | undefined;
+  unifiStatus: UnifiEdgeStatus | undefined;
+  controller: ControllerView | undefined;
+  edgesQuery: UseQueryResult<EdgeView[]>;
+  statusQuery: UseQueryResult<EdgeStatusView>;
+  devicesQuery: UseQueryResult<UnifiDeviceView[]>;
+  controllersQuery: UseQueryResult<ControllerView[]>;
+  unifiStatusQuery: UseQueryResult<{ edges: UnifiEdgeStatus[] }>;
+  gatewayDevice: UnifiDeviceView | undefined;
+  gatewayWrites: readonly WriteView[];
+  allEdgeWrites: readonly WriteView[];
+  profiles: readonly ProfileDef[];
+  go: Go;
+}>) {
+  const hasDevices = devicesQuery.data !== undefined;
+  return (
+    <>
+      <Identity icon={<Router size={22} />} title={displayName}>
+        <State tone={connectionBadgeTone(conn.tone)}>{conn.word}</State>
+        {status?.last_seen && <> · {relativeTime(status.last_seen)}</>}
+      </Identity>
+      {edgesQuery.error && (
+        <ReadErrorNote
+          severity={edge ? "warning" : "critical"}
+          title={edge ? "Showing last loaded gateway details" : "Could not load gateways"}
+          prefix={edge ? "Could not refresh gateways: " : ""}
+          error={edgesQuery.error}
+          retrying={edgesQuery.isFetching}
+          onRetry={() => void edgesQuery.refetch()}
+        />
+      )}
+      {statusQuery.error && (
+        <ReadErrorNote
+          severity={status ? "warning" : "critical"}
+          title={status ? "Showing last loaded gateway status" : "Could not load gateway status"}
+          prefix={status ? "Could not refresh gateway status: " : ""}
+          error={statusQuery.error}
+          retrying={statusQuery.isFetching}
+          onRetry={() => void statusQuery.refetch()}
+        />
+      )}
+      {devicesQuery.error && (
+        <ReadErrorNote
+          title={hasDevices ? "Showing last loaded UniFi device inventory" : "Could not load UniFi device inventory"}
+          prefix={hasDevices ? "Could not refresh UniFi devices: " : ""}
+          error={devicesQuery.error}
+          retrying={devicesQuery.isFetching}
+          onRetry={() => void devicesQuery.refetch()}
+        />
+      )}
+      {statusQuery.isPending && !status && <p>Loading gateway status…</p>}
+      {status && (
+        <EdgeOverviewBody
+          edgeId={edgeId}
+          online={online}
+          edgeOnline={edgeOnline}
+          hasReported={hasReported}
+          status={status}
+          unifiStatus={unifiStatus}
+          controller={controller}
+          controllersQuery={controllersQuery}
+          unifiStatusQuery={unifiStatusQuery}
+          gatewayDevice={gatewayDevice}
+          gatewayWrites={gatewayWrites}
+          allEdgeWrites={allEdgeWrites}
+          profiles={profiles}
+          go={go}
+        />
+      )}
+    </>
+  );
+}
+
+function EdgeInspectorSettingsTab({
+  edgeId,
+  edge,
+  edgeOnline,
+  controller,
+  unifiStatus,
+  gatewayDevice,
+  profiles,
+  allEdgeWrites,
+  edgesQuery,
+  resolvedQuery,
+  devicesQuery,
+  controllersQuery,
+  unifiStatusQuery,
+  policiesQuery,
+  writesQuery,
+  onReloadResolved,
+  onReloadControllers,
+  notify,
+  go,
+}: Readonly<{
+  edgeId: string;
+  edge: EdgeView | undefined;
+  edgeOnline: boolean | undefined;
+  controller: ControllerView | undefined;
+  unifiStatus: UnifiEdgeStatus | undefined;
+  gatewayDevice: UnifiDeviceView | undefined;
+  profiles: readonly ProfileDef[];
+  allEdgeWrites: readonly WriteView[];
+  edgesQuery: UseQueryResult<EdgeView[]>;
+  resolvedQuery: UseQueryResult<ResolvedView>;
+  devicesQuery: UseQueryResult<UnifiDeviceView[]>;
+  controllersQuery: UseQueryResult<ControllerView[]>;
+  unifiStatusQuery: UseQueryResult<{ edges: UnifiEdgeStatus[] }>;
+  policiesQuery: UseQueryResult<PolicyRow[]>;
+  writesQuery: UseQueryResult<WriteView[]>;
+  onReloadResolved: () => Promise<void>;
+  onReloadControllers: () => Promise<void>;
+  notify: (msg: string) => void;
+  go: Go;
+}>) {
+  const gatewayScopeKey = gatewayDevice ? `${gatewayDevice.edge}:${gatewayDevice.mac ?? gatewayDevice.id ?? ""}` : "";
+  const gatewayWritesLoading = unifiStatusQuery.isPending || writesQuery.isPending;
+  const hasDevices = devicesQuery.data !== undefined;
+  return (
+    <div data-settings-loading={gatewayWritesLoading ? "true" : undefined}>
+      {edge && edgesQuery.error && (
+        <ReadErrorNote
+          title="Showing last loaded gateway details"
+          prefix="Could not refresh gateways: "
+          error={edgesQuery.error}
+          retrying={edgesQuery.isFetching}
+          onRetry={() => void edgesQuery.refetch()}
+        />
+      )}
+      <EdgeGatewaySettingsSlot
+        edgeId={edgeId}
+        edge={edge}
+        edgesQuery={edgesQuery}
+        resolvedQuery={resolvedQuery}
+        onReloadResolved={onReloadResolved}
+        onSaved={() => notify("Gateway settings saved")}
+      />
+      {edge && devicesQuery.error && (
+        <Section title="UniFi device settings">
+          <ReadErrorNote
+            title={hasDevices ? "Showing last loaded UniFi device inventory" : "Could not load UniFi device inventory"}
+            prefix={hasDevices ? "Could not refresh UniFi devices: " : ""}
+            error={devicesQuery.error}
+            retrying={devicesQuery.isFetching}
+            onRetry={() => void devicesQuery.refetch()}
+          />
+        </Section>
+      )}
+      {edge && gatewayDevice && (
+        <>
+          <UnifiProfileAssignmentSection
+            key={`gw-profiles:${gatewayScopeKey}`}
+            kind="device"
+            isGateway
+            edge={gatewayDevice.edge}
+            generation={gatewayDevice.generation}
+            mac={gatewayDevice.mac}
+            savedProfiles={gatewayDevice.profiles}
+            savedAllowed={gatewayDevice.allowed}
+            profiles={profiles}
+            writes={allEdgeWrites}
+            edgeUnifi={unifiStatus}
+            statusError={unifiStatusQuery.error}
+            edgeOnline={edgeOnline}
+          />
+          <UnifiRenameSection
+            key={`gw-rename:${gatewayScopeKey}`}
+            kind="device"
+            edge={gatewayDevice.edge}
+            generation={gatewayDevice.generation}
+            mac={gatewayDevice.mac}
+            savedName={gatewayDevice.name ?? ""}
+            writes={allEdgeWrites}
+            edgeUnifi={unifiStatus}
+            statusError={unifiStatusQuery.error}
+            edgeOnline={edgeOnline}
+          />
+        </>
+      )}
+      {edge && (
+        <EdgeControllerSettingsSlot
+          edgeId={edgeId}
+          controller={controller}
+          unifiStatus={unifiStatus}
+          controllersQuery={controllersQuery}
+          onReloadControllers={onReloadControllers}
+          onSaved={() => notify("UniFi controller saved")}
+          go={go}
+        />
+      )}
+      {edge && (
+        <EdgeDeleteRow
+          edgeId={edgeId}
+          edgeOnline={edgeOnline}
+          policiesQuery={policiesQuery}
+          unifiStatusQuery={unifiStatusQuery}
+          controllersQuery={controllersQuery}
+          go={go}
+        />
+      )}
+    </div>
+  );
+}
+
 function LiveEdgeInspector({
   edgeId,
   tab,
@@ -3431,65 +3924,44 @@ function LiveEdgeInspector({
     () => filterEdgeDeviceWrites(allEdgeWrites, edgeId, gatewayDevice?.mac),
     [allEdgeWrites, edgeId, gatewayDevice?.mac],
   );
-  const conn = connectionWords(status?.online ?? edge?.status?.online, status?.last_seen ?? edge?.status?.last_seen);
   const edgeOnline = status?.online ?? edge?.status?.online;
   const online = edgeOnline ?? false;
   const lastSeen = status?.last_seen ?? edge?.status?.last_seen ?? null;
+  const conn = connectionWords(edgeOnline, lastSeen);
   const hasReported = Boolean(lastSeen || online || status?.hello);
   const displayName = escapeControl(edge?.name || status?.name || edgeId);
 
   const confirmedMissing = isNotFoundError(statusQuery.error) || isNotFoundError(resolvedQuery.error);
-  const missingSyncRef = useRef<string | null>(null);
-  useEffect(() => {
-    if (!edgesQuery.isSuccess || edge || confirmedMissing) {
-      missingSyncRef.current = null;
-      return;
-    }
-    if (!statusQuery.isSuccess && !resolvedQuery.isSuccess) return;
-    const syncKey = `${edgeId}:${edgesQuery.dataUpdatedAt}:${statusQuery.dataUpdatedAt}:${resolvedQuery.dataUpdatedAt}`;
-    if (missingSyncRef.current === syncKey) return;
-    missingSyncRef.current = syncKey;
-    void edgesQuery.refetch();
-    void statusQuery.refetch();
-    void resolvedQuery.refetch();
-  }, [edgeId, edge, confirmedMissing, edgesQuery, statusQuery, resolvedQuery]);
+  useSyncMissingEdge(edgeId, edge, confirmedMissing, edgesQuery, statusQuery, resolvedQuery);
 
   if (confirmedMissing) {
     return (
-      <>
-        <div className="panel-head">
-          <strong>Gateway not found</strong>
-          <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
-            <X />
-          </button>
+      <InspectorShell title="Gateway not found" dismiss={dismiss}>
+        <div className="tab-body">
+          <Note severity="warning" title="Gateway not found">
+            <p>
+              Gateway <code>{escapeControl(edgeId)}</code> is not registered on Core. It may have been deleted in
+              another session.
+            </p>
+            <div className="live-banner-actions">
+              <a className="action secondary" {...go.link("unifi")}>
+                Back to UniFi Devices
+              </a>
+              <button
+                type="button"
+                className="action secondary"
+                onClick={() => {
+                  void edgesQuery.refetch();
+                  void statusQuery.refetch();
+                  void resolvedQuery.refetch();
+                }}
+              >
+                Retry
+              </button>
+            </div>
+          </Note>
         </div>
-        <div className="panel-body">
-          <div className="tab-body">
-            <Note severity="warning" title="Gateway not found">
-              <p>
-                Gateway <code>{escapeControl(edgeId)}</code> is not registered on Core. It may have been deleted in
-                another session.
-              </p>
-              <div className="live-banner-actions">
-                <a className="action secondary" {...go.link("unifi")}>
-                  Back to UniFi Devices
-                </a>
-                <button
-                  type="button"
-                  className="action secondary"
-                  onClick={() => {
-                    void edgesQuery.refetch();
-                    void statusQuery.refetch();
-                    void resolvedQuery.refetch();
-                  }}
-                >
-                  Retry
-                </button>
-              </div>
-            </Note>
-          </div>
-        </div>
-      </>
+      </InspectorShell>
     );
   }
 
@@ -3503,275 +3975,174 @@ function LiveEdgeInspector({
     if (result.error) throw result.error;
   }
 
-  const overview = (
-    <>
-      <Identity icon={<Router size={22} />} title={displayName}>
-        <State tone={connectionBadgeTone(conn.tone)}>{conn.word}</State>
-        {status?.last_seen && <> · {relativeTime(status.last_seen)}</>}
-      </Identity>
-      {edgesQuery.error && (
-        <ReadErrorNote
-          severity={edge ? "warning" : "critical"}
-          title={edge ? "Showing last loaded gateway details" : "Could not load gateways"}
-          prefix={edge ? "Could not refresh gateways: " : ""}
-          error={edgesQuery.error}
-          retrying={edgesQuery.isFetching}
-          onRetry={() => void edgesQuery.refetch()}
-        />
-      )}
-      {statusQuery.error && (
-        <ReadErrorNote
-          severity={status ? "warning" : "critical"}
-          title={status ? "Showing last loaded gateway status" : "Could not load gateway status"}
-          prefix={status ? "Could not refresh gateway status: " : ""}
-          error={statusQuery.error}
-          retrying={statusQuery.isFetching}
-          onRetry={() => void statusQuery.refetch()}
-        />
-      )}
-      {devicesQuery.error && (
+  return (
+    <InspectorShell title={displayName} dismiss={dismiss}>
+      <Panels
+        tab={tab}
+        setTab={setTab}
+        items={[
+          {
+            label: "Overview",
+            content: (
+              <EdgeInspectorOverviewTab
+                edgeId={edgeId}
+                displayName={displayName}
+                conn={conn}
+                online={online}
+                edgeOnline={edgeOnline}
+                hasReported={hasReported}
+                edge={edge}
+                status={status}
+                unifiStatus={unifiStatus}
+                controller={controller}
+                edgesQuery={edgesQuery}
+                statusQuery={statusQuery}
+                devicesQuery={devicesQuery}
+                controllersQuery={controllersQuery}
+                unifiStatusQuery={unifiStatusQuery}
+                gatewayDevice={gatewayDevice}
+                gatewayWrites={gatewayWrites}
+                allEdgeWrites={allEdgeWrites}
+                profiles={profiles}
+                go={go}
+              />
+            ),
+          },
+          {
+            label: "Activity",
+            content: (
+              <LiveEdgeActivity
+                edgeId={edgeId}
+                edge={edge}
+                edgesLoading={edgesQuery.isPending}
+                edgesError={edgesQuery.error}
+                onRetryEdges={() => void edgesQuery.refetch()}
+                range={range}
+                onRangeChange={onRangeChange}
+                go={go}
+              />
+            ),
+          },
+          {
+            label: "Performance",
+            content: (
+              <LiveEdgePerformance
+                edgeId={edgeId}
+                online={online}
+                lastSeen={lastSeen}
+                hasReported={hasReported}
+                range={range}
+                onRangeChange={onRangeChange}
+              />
+            ),
+          },
+          {
+            label: "Settings",
+            content: (
+              <EdgeInspectorSettingsTab
+                edgeId={edgeId}
+                edge={edge}
+                edgeOnline={edgeOnline}
+                controller={controller}
+                unifiStatus={unifiStatus}
+                gatewayDevice={gatewayDevice}
+                profiles={profiles}
+                allEdgeWrites={allEdgeWrites}
+                edgesQuery={edgesQuery}
+                resolvedQuery={resolvedQuery}
+                devicesQuery={devicesQuery}
+                controllersQuery={controllersQuery}
+                unifiStatusQuery={unifiStatusQuery}
+                policiesQuery={policiesQuery}
+                writesQuery={writesQuery}
+                onReloadResolved={reloadResolvedAndEdge}
+                onReloadControllers={reloadControllers}
+                notify={notify}
+                go={go}
+              />
+            ),
+          },
+        ]}
+      />
+    </InspectorShell>
+  );
+}
+
+function UnifiDeviceSettingsTab({
+  device,
+  isGateway,
+  profiles,
+  allEdgeWrites,
+  edgeUnifi,
+  edgeOnline,
+  loading,
+  unifiStatusQuery,
+}: Readonly<{
+  device: UnifiDeviceView;
+  isGateway: boolean;
+  profiles: readonly ProfileDef[];
+  allEdgeWrites: readonly WriteView[];
+  edgeUnifi: UnifiEdgeStatus | undefined;
+  edgeOnline: boolean | undefined;
+  loading: boolean;
+  unifiStatusQuery: UseQueryResult<{ edges: UnifiEdgeStatus[] }>;
+}>) {
+  const deviceScopeKey = `${device.edge}:${device.mac ?? device.id ?? ""}`;
+  return (
+    <div data-settings-loading={loading ? "true" : undefined}>
+      {Boolean(unifiStatusQuery.error) && (
         <ReadErrorNote
           title={
-            devicesQuery.data !== undefined
-              ? "Showing last loaded UniFi device inventory"
-              : "Could not load UniFi device inventory"
+            unifiStatusQuery.data !== undefined
+              ? "Showing last loaded gateway controller status"
+              : "Could not load gateway controller status"
           }
-          prefix={devicesQuery.data !== undefined ? "Could not refresh UniFi devices: " : ""}
-          error={devicesQuery.error}
-          retrying={devicesQuery.isFetching}
-          onRetry={() => void devicesQuery.refetch()}
+          prefix={unifiStatusQuery.data !== undefined ? "Could not refresh controller status: " : ""}
+          error={unifiStatusQuery.error}
+          retrying={unifiStatusQuery.isFetching}
+          onRetry={() => void unifiStatusQuery.refetch()}
         />
       )}
-      {statusQuery.isPending && !status && <p>Loading gateway status…</p>}
-      {status && (
-        <EdgeOverviewBody
-          edgeId={edgeId}
-          online={online}
-          edgeOnline={edgeOnline}
-          hasReported={hasReported}
-          status={status}
-          unifiStatus={unifiStatus}
-          controller={controller}
-          controllersQuery={controllersQuery}
-          unifiStatusQuery={unifiStatusQuery}
-          gatewayDevice={gatewayDevice}
-          gatewayWrites={gatewayWrites}
-          allEdgeWrites={allEdgeWrites}
-          profiles={profiles}
-          go={go}
-        />
+      {device.adoption !== "adopted" && (
+        <Note
+          severity="warning"
+          title={device.adoption === "pending" ? "Pending adoption" : "Adoption unverified"}
+        >
+          <p>
+            {device.adoption === "pending"
+              ? "This equipment is pending adoption in UniFi. Picket refuses DNS for it until adoption completes."
+              : "UniFi did not confirm this equipment’s adoption state. Picket refuses DNS until adoption is verified."}
+          </p>
+        </Note>
       )}
-    </>
-  );
-
-  let gatewaySettingsContent: ReactNode;
-  if (!edge) {
-    if (edgesQuery.isPending || (!edgesQuery.error && !resolvedQuery.error)) {
-      gatewaySettingsContent = <p data-settings-loading="true">Loading gateway settings…</p>;
-    } else if (edgesQuery.error) {
-      gatewaySettingsContent = (
-        <ReadErrorNote
-          severity="critical"
-          title="Could not load gateways"
-          error={edgesQuery.error}
-          retrying={edgesQuery.isFetching}
-          onRetry={() => void edgesQuery.refetch()}
-        />
-      );
-    } else {
-      gatewaySettingsContent = (
-        <ReadErrorNote
-          severity="critical"
-          title="Could not load gateway settings"
-          error={resolvedQuery.error}
-          retrying={resolvedQuery.isFetching}
-          onRetry={() => void resolvedQuery.refetch()}
-        />
-      );
-    }
-  } else if (resolvedQuery.isPending) {
-    gatewaySettingsContent = <p data-settings-loading="true">Loading gateway settings…</p>;
-  } else if (resolvedQuery.error && resolvedQuery.data === undefined) {
-    gatewaySettingsContent = (
-      <ReadErrorNote
-        severity="critical"
-        title="Could not load gateway settings"
-        error={resolvedQuery.error}
-        retrying={resolvedQuery.isFetching}
-        onRetry={() => void resolvedQuery.refetch()}
+      <UnifiProfileAssignmentSection
+        key={`dev-profiles:${deviceScopeKey}`}
+        kind="device"
+        isGateway={isGateway}
+        edge={device.edge}
+        generation={device.generation}
+        mac={device.mac}
+        savedProfiles={device.profiles}
+        savedAllowed={device.allowed}
+        profiles={profiles}
+        writes={allEdgeWrites}
+        edgeUnifi={edgeUnifi}
+        statusError={unifiStatusQuery.error}
+        edgeOnline={edgeOnline}
       />
-    );
-  } else {
-    gatewaySettingsContent = (
-      <EdgeSettingsForm
-        key={`edge:${edgeId}`}
-        edge={edge}
-        resolved={resolvedQuery.data}
-        staleError={resolvedQuery.error}
-        retryingResolved={resolvedQuery.isFetching}
-        onReloadResolved={reloadResolvedAndEdge}
-        onSaved={() => notify("Gateway settings saved")}
+      <UnifiRenameSection
+        key={`dev-rename:${deviceScopeKey}`}
+        kind="device"
+        edge={device.edge}
+        generation={device.generation}
+        mac={device.mac}
+        savedName={device.name ?? ""}
+        writes={allEdgeWrites}
+        edgeUnifi={edgeUnifi}
+        statusError={unifiStatusQuery.error}
+        edgeOnline={edgeOnline}
       />
-    );
-  }
-
-  let controllerSettingsContent: ReactNode = null;
-  if (edge) {
-    if (controllersQuery.isPending) {
-      controllerSettingsContent = (
-        <Section title="UniFi controller">
-          <p data-settings-loading="true">Loading UniFi controller…</p>
-        </Section>
-      );
-    } else if (controllersQuery.error && controllersQuery.data === undefined) {
-      controllerSettingsContent = (
-        <Section title="UniFi controller">
-          <ReadErrorNote
-            title="Could not load UniFi controller"
-            error={controllersQuery.error}
-            retrying={controllersQuery.isFetching}
-            onRetry={() => void controllersQuery.refetch()}
-          />
-        </Section>
-      );
-    } else {
-      controllerSettingsContent = (
-        <ControllerSettingsForm
-          key={`controller:${edgeId}`}
-          edgeId={edgeId}
-          controller={controller}
-          unifiStatus={unifiStatus}
-          staleError={controllersQuery.error}
-          retryingControllers={controllersQuery.isFetching}
-          onReloadControllers={reloadControllers}
-          onSaved={() => notify("UniFi controller saved")}
-          go={go}
-        />
-      );
-    }
-  }
-
-  const gatewayScopeKey = gatewayDevice ? `${gatewayDevice.edge}:${gatewayDevice.mac ?? gatewayDevice.id ?? ""}` : "";
-  const gatewayWritesLoading = unifiStatusQuery.isPending || writesQuery.isPending;
-  const settings = (
-    <div data-settings-loading={gatewayWritesLoading ? "true" : undefined}>
-      {edge && edgesQuery.error && (
-        <ReadErrorNote
-          title="Showing last loaded gateway details"
-          prefix="Could not refresh gateways: "
-          error={edgesQuery.error}
-          retrying={edgesQuery.isFetching}
-          onRetry={() => void edgesQuery.refetch()}
-        />
-      )}
-      {gatewaySettingsContent}
-      {edge && devicesQuery.error && (
-        <Section title="UniFi device settings">
-          <ReadErrorNote
-            title={
-              devicesQuery.data !== undefined
-                ? "Showing last loaded UniFi device inventory"
-                : "Could not load UniFi device inventory"
-            }
-            prefix={devicesQuery.data !== undefined ? "Could not refresh UniFi devices: " : ""}
-            error={devicesQuery.error}
-            retrying={devicesQuery.isFetching}
-            onRetry={() => void devicesQuery.refetch()}
-          />
-        </Section>
-      )}
-      {edge && gatewayDevice && (
-        <>
-          <UnifiProfileAssignmentSection
-            key={`gw-profiles:${gatewayScopeKey}`}
-            kind="device"
-            isGateway
-            edge={gatewayDevice.edge}
-            generation={gatewayDevice.generation}
-            mac={gatewayDevice.mac}
-            savedProfiles={gatewayDevice.profiles}
-            savedAllowed={gatewayDevice.allowed}
-            profiles={profiles}
-            writes={allEdgeWrites}
-            edgeUnifi={unifiStatus}
-            statusError={unifiStatusQuery.error}
-            edgeOnline={edgeOnline}
-          />
-          <UnifiRenameSection
-            key={`gw-rename:${gatewayScopeKey}`}
-            kind="device"
-            edge={gatewayDevice.edge}
-            generation={gatewayDevice.generation}
-            mac={gatewayDevice.mac}
-            savedName={gatewayDevice.name ?? ""}
-            writes={allEdgeWrites}
-            edgeUnifi={unifiStatus}
-            statusError={unifiStatusQuery.error}
-            edgeOnline={edgeOnline}
-          />
-        </>
-      )}
-      {controllerSettingsContent}
-      {edge && (
-        <EdgeDeleteRow
-          edgeId={edgeId}
-          edgeOnline={edgeOnline}
-          policiesQuery={policiesQuery}
-          unifiStatusQuery={unifiStatusQuery}
-          controllersQuery={controllersQuery}
-          go={go}
-        />
-      )}
     </div>
-  );
-
-  return (
-    <>
-      <div className="panel-head">
-        <strong>{displayName}</strong>
-        <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
-          <X />
-        </button>
-      </div>
-      <div className="panel-body">
-        <Panels
-          tab={tab}
-          setTab={setTab}
-          items={[
-            { label: "Overview", content: overview },
-            {
-              label: "Activity",
-              content: (
-                <LiveEdgeActivity
-                  edgeId={edgeId}
-                  edge={edge}
-                  edgesLoading={edgesQuery.isPending}
-                  edgesError={edgesQuery.error}
-                  onRetryEdges={() => void edgesQuery.refetch()}
-                  range={range}
-                  onRangeChange={onRangeChange}
-                  go={go}
-                />
-              ),
-            },
-            {
-              label: "Performance",
-              content: (
-                <LiveEdgePerformance
-                  edgeId={edgeId}
-                  online={online}
-                  lastSeen={lastSeen}
-                  hasReported={hasReported}
-                  range={range}
-                  onRangeChange={onRangeChange}
-                />
-              ),
-            },
-            { label: "Settings", content: settings },
-          ]}
-        />
-      </div>
-    </>
   );
 }
 
@@ -3814,74 +4185,44 @@ function LiveUnifiDeviceInspector({
 
   if (devicesQuery.isPending) {
     return (
-      <>
-        <div className="panel-head">
-          <strong>{title}</strong>
-          <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
-            <X />
-          </button>
+      <InspectorShell title={title} dismiss={dismiss}>
+        <div className="tab-body">
+          <p data-settings-loading="true">Loading UniFi device…</p>
         </div>
-        <div className="panel-body">
-          <div className="tab-body">
-            <p data-settings-loading="true">Loading UniFi device…</p>
-          </div>
-        </div>
-      </>
+      </InspectorShell>
     );
   }
 
   if (!device && devicesQuery.error) {
     return (
-      <>
-        <div className="panel-head">
-          <strong>Device unavailable</strong>
-          <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
-            <X />
-          </button>
+      <InspectorShell title="Device unavailable" dismiss={dismiss}>
+        <div className="tab-body">
+          <ReadErrorNote
+            title="Could not load UniFi device"
+            error={devicesQuery.error}
+            retrying={devicesQuery.isFetching}
+            onRetry={() => void devicesQuery.refetch()}
+          />
         </div>
-        <div className="panel-body">
-          <div className="tab-body">
-            <ReadErrorNote
-              title="Could not load UniFi device"
-              error={devicesQuery.error}
-              retrying={devicesQuery.isFetching}
-              onRetry={() => void devicesQuery.refetch()}
-            />
-          </div>
-        </div>
-      </>
+      </InspectorShell>
     );
   }
 
   if (!device) {
     return (
-      <>
-        <div className="panel-head">
-          <strong>Device not found</strong>
-          <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
-            <X />
-          </button>
+      <InspectorShell title="Device not found" dismiss={dismiss}>
+        <div className="tab-body">
+          <Note severity="warning" title="UniFi device not found">
+            <p>This device is not present in the latest UniFi inventory.</p>
+          </Note>
         </div>
-        <div className="panel-body">
-          <div className="tab-body">
-            <Note severity="warning" title="UniFi device not found">
-              <p>This device is not present in the latest UniFi inventory.</p>
-            </Note>
-          </div>
-        </div>
-      </>
+      </InspectorShell>
     );
   }
 
   const isGateway = Boolean(edgeRecord?.gateway_id && device.id === edgeRecord.gateway_id);
   const gatewayLabel = escapeControl(edgeRecord?.name || edgeUnifi?.name || device.edge);
-  const adoptionTone = device.adoption === "adopted" ? "green" : "amber";
-  const adoptionLabel =
-    device.adoption === "adopted"
-      ? "Adopted"
-      : device.adoption === "pending"
-        ? "Pending adoption"
-        : "Adoption unverified";
+  const { adoptionTone, adoptionLabel } = summarizeAdoption(device.adoption);
   const overview = (
     <>
       <Identity
@@ -3943,84 +4284,31 @@ function LiveUnifiDeviceInspector({
     </>
   );
 
-  const deviceScopeKey = `${device.edge}:${device.mac ?? device.id ?? ""}`;
   const deviceSettingsLoading = edgesQuery.isPending || unifiStatusQuery.isPending || writesQuery.isPending;
   const settings = (
-    <div data-settings-loading={deviceSettingsLoading ? "true" : undefined}>
-      {Boolean(unifiStatusQuery.error) && (
-        <ReadErrorNote
-          title={
-            unifiStatusQuery.data !== undefined
-              ? "Showing last loaded gateway controller status"
-              : "Could not load gateway controller status"
-          }
-          prefix={unifiStatusQuery.data !== undefined ? "Could not refresh controller status: " : ""}
-          error={unifiStatusQuery.error}
-          retrying={unifiStatusQuery.isFetching}
-          onRetry={() => void unifiStatusQuery.refetch()}
-        />
-      )}
-      {device.adoption !== "adopted" && (
-        <Note
-          severity="warning"
-          title={device.adoption === "pending" ? "Pending adoption" : "Adoption unverified"}
-        >
-          <p>
-            {device.adoption === "pending"
-              ? "This equipment is pending adoption in UniFi. Picket refuses DNS for it until adoption completes."
-              : "UniFi did not confirm this equipment’s adoption state. Picket refuses DNS until adoption is verified."}
-          </p>
-        </Note>
-      )}
-      <UnifiProfileAssignmentSection
-        key={`dev-profiles:${deviceScopeKey}`}
-        kind="device"
-        isGateway={isGateway}
-        edge={device.edge}
-        generation={device.generation}
-        mac={device.mac}
-        savedProfiles={device.profiles}
-        savedAllowed={device.allowed}
-        profiles={profiles}
-        writes={allEdgeWrites}
-        edgeUnifi={edgeUnifi}
-        statusError={unifiStatusQuery.error}
-        edgeOnline={edgeOnline}
-      />
-      <UnifiRenameSection
-        key={`dev-rename:${deviceScopeKey}`}
-        kind="device"
-        edge={device.edge}
-        generation={device.generation}
-        mac={device.mac}
-        savedName={device.name ?? ""}
-        writes={allEdgeWrites}
-        edgeUnifi={edgeUnifi}
-        statusError={unifiStatusQuery.error}
-        edgeOnline={edgeOnline}
-      />
-    </div>
+    <UnifiDeviceSettingsTab
+      device={device}
+      isGateway={isGateway}
+      profiles={profiles}
+      allEdgeWrites={allEdgeWrites}
+      edgeUnifi={edgeUnifi}
+      edgeOnline={edgeOnline}
+      loading={deviceSettingsLoading}
+      unifiStatusQuery={unifiStatusQuery}
+    />
   );
 
   return (
-    <>
-      <div className="panel-head">
-        <strong>{title}</strong>
-        <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
-          <X />
-        </button>
-      </div>
-      <div className="panel-body">
-        <Panels
-          tab={tab}
-          setTab={setTab}
-          items={[
-            { label: "Overview", content: overview },
-            { label: "Settings", content: settings },
-          ]}
-        />
-      </div>
-    </>
+    <InspectorShell title={title} dismiss={dismiss}>
+      <Panels
+        tab={tab}
+        setTab={setTab}
+        items={[
+          { label: "Overview", content: overview },
+          { label: "Settings", content: settings },
+        ]}
+      />
+    </InspectorShell>
   );
 }
 

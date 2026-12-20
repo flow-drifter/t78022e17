@@ -19,7 +19,11 @@ export const KEY_RE = /^SHA256:[A-Za-z0-9+/]{43}=?$/;
 
 /** Canonicalises a `SHA256:…` fingerprint for equality comparisons, matching Core's `normalize_key`. */
 export function normalizeEdgeKey(key: string): string {
-  return key.trim().replace(/=+$/, "");
+  let trimmed = key.trim();
+  while (trimmed.endsWith("=")) {
+    trimmed = trimmed.slice(0, -1);
+  }
+  return trimmed;
 }
 
 export type PolicyNatEntry = PolicyRow["nat"][number];
@@ -65,43 +69,51 @@ function familyLabel(family: string | undefined): string {
   return (family ?? "ipv4").toUpperCase();
 }
 
+const NAT_STATE_LABELS: ReadonlyArray<readonly [string, string]> = [
+  ["conflict", "conflict"],
+  ["failed", "failed"],
+  ["unsupported", "unsupported"],
+  ["no_target", "waiting for listener target"],
+  ["missing", "redirect missing"],
+  ["accepted", "NAT accepted, unverified"],
+];
+
+function describeFamilyState(natStates: ReadonlySet<string>, reportedDns: string | undefined): string {
+  for (const [state, text] of NAT_STATE_LABELS) {
+    if (natStates.has(state)) return text;
+  }
+  if (natStates.has("verified")) {
+    if (reportedDns === "redirect") return "verified";
+    return reportedDns ? `NAT verified, gateway ${reportedDns}` : "NAT verified, gateway unconfirmed";
+  }
+  return reportedDns || "unconfirmed";
+}
+
 function describePolicyFamilies(policy: PolicyRow): string {
-  const parts: string[] = [];
   const reported = new Map<string, NonNullable<NonNullable<PolicyRow["status"]>["families"]>[number]>();
   for (const f of policy.status?.families ?? []) {
     if (f.family) reported.set(f.family, f);
   }
-  const natByFamily = new Map<string, PolicyNatEntry[]>();
+  const natStatesByFamily = new Map<string, Set<string>>();
   for (const n of policy.nat) {
-    if (n.state === "cleanup_pending") continue;
+    if (!n.state || n.state === "cleanup_pending") continue;
     const fam = n.family ?? "ipv4";
-    const list = natByFamily.get(fam) ?? [];
-    list.push(n);
-    natByFamily.set(fam, list);
+    const set = natStatesByFamily.get(fam) ?? new Set<string>();
+    set.add(n.state);
+    natStatesByFamily.set(fam, set);
   }
-  const families = new Set<string>([...reported.keys(), ...natByFamily.keys()]);
+  const families = new Set<string>([...reported.keys(), ...natStatesByFamily.keys()]);
   if (families.size === 0) {
     if (policy.suspended) return "suspended";
     return policy.status ? "reported" : "unconfirmed";
   }
-  for (const fam of [...families].sort((a, b) => a.localeCompare(b))) {
-    const natList = natByFamily.get(fam) ?? [];
-    const natStates = natList.map((n) => n.state);
-    const rep = reported.get(fam);
-    let stateText: string;
-    if (natStates.includes("conflict")) stateText = "conflict";
-    else if (natStates.includes("failed")) stateText = "failed";
-    else if (natStates.includes("unsupported")) stateText = "unsupported";
-    else if (natStates.includes("no_target")) stateText = "waiting for listener target";
-    else if (natStates.includes("missing")) stateText = "redirect missing";
-    else if (natStates.includes("accepted")) stateText = "NAT accepted, unverified";
-    else if (natStates.includes("verified") && rep?.dns === "redirect") stateText = "verified";
-    else if (natStates.includes("verified") && rep?.dns) stateText = `NAT verified, gateway ${rep.dns}`;
-    else if (natStates.includes("verified")) stateText = "NAT verified, gateway unconfirmed";
-    else if (rep?.dns) stateText = rep.dns;
-    else stateText = "unconfirmed";
-    parts.push(`${familyLabel(fam)} ${stateText}`);
-  }
+  const parts = [...families]
+    .sort((a, b) => a.localeCompare(b))
+    .map((fam) => {
+      const natStates = natStatesByFamily.get(fam) ?? new Set<string>();
+      const stateText = describeFamilyState(natStates, reported.get(fam)?.dns);
+      return `${familyLabel(fam)} ${stateText}`;
+    });
   if (policy.suspended) parts.push("suspended");
   return parts.join(", ");
 }
@@ -537,12 +549,15 @@ export function unavailableCapabilities(caps: UnifiCapabilities | null | undefin
   return missing;
 }
 
+export type AdoptionState = "adopted" | "pending" | "unknown";
+export type ProtectionStatusTone = "green" | "amber" | "red" | "gray";
+
 export interface DeviceProtectionSummary {
-  adoptionState: "adopted" | "pending" | "unknown";
+  adoptionState: AdoptionState;
   adoptionLabel: string;
   adoptionTone: "green" | "amber";
   statusLabel: string;
-  statusTone: "green" | "amber" | "red" | "gray";
+  statusTone: ProtectionStatusTone;
   isActiveOnGateway: boolean;
   ordinaryLabel: string;
   ordinarySource: string | null;
@@ -554,6 +569,118 @@ export interface DeviceProtectionSummary {
 /** Resolves profile IDs into readable profile names when available. */
 export function profileDisplayName(profileId: string, profiles: readonly ProfileDef[]): string {
   return profiles.find((p) => p.id === profileId)?.name || profileId;
+}
+
+export function summarizeAdoption(adoption: UnifiDeviceView["adoption"]): {
+  adoptionState: AdoptionState;
+  adoptionLabel: string;
+  adoptionTone: "green" | "amber";
+} {
+  if (adoption === "adopted") {
+    return { adoptionState: "adopted", adoptionLabel: "Adopted", adoptionTone: "green" };
+  }
+  if (adoption === "pending") {
+    return { adoptionState: "pending", adoptionLabel: "Pending adoption", adoptionTone: "amber" };
+  }
+  return { adoptionState: "unknown", adoptionLabel: "Adoption unverified", adoptionTone: "amber" };
+}
+
+function formatHeldWarning(
+  held: NonNullable<UnifiEdgeStatus["waiting"]>,
+  profiles: readonly ProfileDef[],
+): { title: string; detail: string } {
+  const heldProfiles = held.profiles.map((id) => profileDisplayName(id, profiles));
+  const profileSuffix = heldProfiles.length > 0 ? ` Affected profiles: ${heldProfiles.join(", ")}.` : "";
+  const untilText = held.previous_until
+    ? ` The gateway keeps its previous assignment until ${queryTime(held.previous_until)}.`
+    : " Core is serving the current assignment; DNS for held profiles is refused until the gateway activates the new configuration.";
+  return {
+    title: "Assignment held back",
+    detail: `${held.reason}.${profileSuffix}${untilText}`,
+  };
+}
+
+function collectEdgeProtectionWarnings(opts: Readonly<{
+  edgeUnifi: UnifiEdgeStatus;
+  genMismatch: boolean;
+  issuedId: string | null;
+  appliedMismatch: boolean;
+  edgeOnline: boolean | undefined;
+  profiles: readonly ProfileDef[];
+}>): Array<{ title: string; detail: string }> {
+  const { edgeUnifi, genMismatch, issuedId, appliedMismatch, edgeOnline, profiles } = opts;
+  const warnings: Array<{ title: string; detail: string }> = [];
+  if (genMismatch) {
+    warnings.push({
+      title: "Controller replaced",
+      detail: "This equipment record comes from a previous controller generation. Wait for a fresh complete read.",
+    });
+  }
+  if (edgeUnifi.waiting) {
+    warnings.push(formatHeldWarning(edgeUnifi.waiting, profiles));
+  }
+  const isExpired = edgeUnifi.state === "expired" || edgeUnifi.site.freshness === "expired";
+  const isMissing = edgeUnifi.state === "missing" || edgeUnifi.site.freshness === "missing";
+  if (isExpired) {
+    warnings.push({
+      title: "Assignment lease expired",
+      detail: "The gateway’s UniFi assignment lease has expired and it refuses DNS until a fresh complete read is applied.",
+    });
+  } else if (isMissing) {
+    warnings.push({
+      title: "No active assignment",
+      detail: "No verified controller assignment is active on the gateway yet.",
+    });
+  } else if (edgeUnifi.state === "pending" || appliedMismatch) {
+    const offlinePart = edgeOnline === false ? " The gateway is currently offline and will apply it after reconnecting." : "";
+    warnings.push({
+      title: "Not yet active on gateway",
+      detail: `Core issued assignment ${issuedId ?? "pending"}, but the gateway last applied ${edgeUnifi.applied ?? "none"}.${offlinePart}`,
+    });
+  }
+  if (edgeUnifi.site.freshness === "stale") {
+    warnings.push({
+      title: "Site inventory is stale",
+      detail: "The controller has not completed a fresh read within its expected refresh window.",
+    });
+  }
+  if (edgeOnline === false) {
+    warnings.push({
+      title: "Gateway offline",
+      detail: "Showing the last reported assignment status; new assignments and writes will apply after the gateway reconnects.",
+    });
+  }
+  return warnings;
+}
+
+function resolveEdgeProtectionStatus(opts: Readonly<{
+  edgeUnifi: UnifiEdgeStatus;
+  genMismatch: boolean;
+  adoptionState: AdoptionState;
+  adoptionLabel: string;
+  appliedMismatch: boolean;
+  edgeOnline: boolean | undefined;
+}>): { statusLabel: string; statusTone: ProtectionStatusTone; isActiveOnGateway: boolean } {
+  const { edgeUnifi, genMismatch, adoptionState, adoptionLabel, appliedMismatch, edgeOnline } = opts;
+  if (edgeUnifi.state === "expired" || edgeUnifi.site.freshness === "expired") {
+    return { statusLabel: "Expired", statusTone: "red", isActiveOnGateway: false };
+  }
+  if (genMismatch) return { statusLabel: "Inventory outdated", statusTone: "amber", isActiveOnGateway: false };
+  if (adoptionState !== "adopted") return { statusLabel: adoptionLabel, statusTone: "amber", isActiveOnGateway: false };
+  if (edgeUnifi.waiting) return { statusLabel: "Held", statusTone: "amber", isActiveOnGateway: false };
+  if (edgeUnifi.state === "missing" || edgeUnifi.site.freshness === "missing") {
+    return { statusLabel: "No assignment", statusTone: "amber", isActiveOnGateway: false };
+  }
+  if (edgeUnifi.state === "pending" || appliedMismatch) {
+    return { statusLabel: "Pending activation", statusTone: "amber", isActiveOnGateway: false };
+  }
+  if (edgeUnifi.site.freshness === "stale") {
+    return { statusLabel: "Stale", statusTone: "amber", isActiveOnGateway: true };
+  }
+  if (edgeOnline === false) {
+    return { statusLabel: "Offline (last active)", statusTone: "gray", isActiveOnGateway: false };
+  }
+  return { statusLabel: "Active on gateway", statusTone: "green", isActiveOnGateway: true };
 }
 
 /**
@@ -570,17 +697,7 @@ export function summarizeDeviceProtection(opts: Readonly<{
   profiles: readonly ProfileDef[];
 }>): DeviceProtectionSummary {
   const { device, edgeUnifi, edgeOnline, statusLoading, statusError, profiles } = opts;
-  const adoptionState: "adopted" | "pending" | "unknown" =
-    device.adoption === "adopted" ? "adopted" : device.adoption === "pending" ? "pending" : "unknown";
-  let adoptionLabel = "Adoption unverified";
-  let adoptionTone: "green" | "amber" = "amber";
-  if (adoptionState === "adopted") {
-    adoptionLabel = "Adopted";
-    adoptionTone = "green";
-  } else if (adoptionState === "pending") {
-    adoptionLabel = "Pending adoption";
-    adoptionTone = "amber";
-  }
+  const { adoptionState, adoptionLabel, adoptionTone } = summarizeAdoption(device.adoption);
 
   const eff = device.effective.find((e) => e.edge === device.edge) ?? device.effective[0];
   let ordinaryLabel = "Unassigned";
@@ -609,109 +726,41 @@ export function summarizeDeviceProtection(opts: Readonly<{
   }
 
   let statusLabel: string;
-  let statusTone: "green" | "amber" | "red" | "gray";
+  let statusTone: ProtectionStatusTone;
   let isActiveOnGateway = false;
 
-  if (statusLoading && !edgeUnifi) {
+  if (edgeUnifi) {
+    const genMismatch = edgeUnifi.controller.generation !== device.generation;
+    const issuedId = eff?.assignment || edgeUnifi.assignment || null;
+    const appliedMismatch = Boolean(issuedId && edgeUnifi.applied !== issuedId);
+    warnings.push(
+      ...collectEdgeProtectionWarnings({ edgeUnifi, genMismatch, issuedId, appliedMismatch, edgeOnline, profiles }),
+    );
+    ({ statusLabel, statusTone, isActiveOnGateway } = resolveEdgeProtectionStatus({
+      edgeUnifi,
+      genMismatch,
+      adoptionState,
+      adoptionLabel,
+      appliedMismatch,
+      edgeOnline,
+    }));
+  } else if (statusLoading) {
     statusLabel = "Checking assignment";
     statusTone = "gray";
-  } else if (statusError && !edgeUnifi) {
+  } else if (statusError) {
     statusLabel = "Status unavailable";
     statusTone = "amber";
     warnings.push({
       title: "Assignment status unavailable",
       detail: "Could not load gateway assignment status; showing issued controller inventory only.",
     });
-  } else if (!edgeUnifi) {
+  } else {
     statusLabel = "Unverified";
     statusTone = "amber";
     warnings.push({
       title: "No controller status",
       detail: "Gateway controller status is unavailable; cannot confirm whether this assignment is active.",
     });
-  } else {
-    const genMismatch = edgeUnifi.controller.generation !== device.generation;
-    const held = edgeUnifi.waiting;
-    const issuedId = eff?.assignment || edgeUnifi.assignment || null;
-    const appliedMismatch = Boolean(issuedId && edgeUnifi.applied !== issuedId);
-
-    if (genMismatch) {
-      warnings.push({
-        title: "Controller replaced",
-        detail: "This equipment record comes from a previous controller generation. Wait for a fresh complete read.",
-      });
-    }
-    if (held) {
-      const heldProfiles = held.profiles.map((id) => profileDisplayName(id, profiles));
-      const profileSuffix = heldProfiles.length > 0 ? ` Affected profiles: ${heldProfiles.join(", ")}.` : "";
-      const untilText = held.previous_until
-        ? ` The gateway keeps its previous assignment until ${queryTime(held.previous_until)}.`
-        : " Core is serving the current assignment; DNS for held profiles is refused until the gateway activates the new configuration.";
-      warnings.push({
-        title: "Assignment held back",
-        detail: `${held.reason}.${profileSuffix}${untilText}`,
-      });
-    }
-    if (edgeUnifi.state === "expired" || edgeUnifi.site.freshness === "expired") {
-      warnings.push({
-        title: "Assignment lease expired",
-        detail: "The gateway’s UniFi assignment lease has expired and it refuses DNS until a fresh complete read is applied.",
-      });
-    } else if (edgeUnifi.state === "missing" || edgeUnifi.site.freshness === "missing") {
-      warnings.push({
-        title: "No active assignment",
-        detail: "No verified controller assignment is active on the gateway yet.",
-      });
-    } else if (edgeUnifi.state === "pending" || appliedMismatch) {
-      const offlinePart = edgeOnline === false ? " The gateway is currently offline and will apply it after reconnecting." : "";
-      warnings.push({
-        title: "Not yet active on gateway",
-        detail: `Core issued assignment ${issuedId ?? "pending"}, but the gateway last applied ${edgeUnifi.applied ?? "none"}.${offlinePart}`,
-      });
-    }
-    if (edgeUnifi.site.freshness === "stale") {
-      warnings.push({
-        title: "Site inventory is stale",
-        detail: "The controller has not completed a fresh read within its expected refresh window.",
-      });
-    }
-    if (edgeOnline === false) {
-      warnings.push({
-        title: "Gateway offline",
-        detail: "Showing the last reported assignment status; new assignments and writes will apply after the gateway reconnects.",
-      });
-    }
-
-    if (edgeUnifi.state === "expired" || edgeUnifi.site.freshness === "expired") {
-      statusLabel = "Expired";
-      statusTone = "red";
-    } else if (genMismatch) {
-      statusLabel = "Inventory outdated";
-      statusTone = "amber";
-    } else if (adoptionState !== "adopted") {
-      statusLabel = adoptionLabel;
-      statusTone = "amber";
-    } else if (held) {
-      statusLabel = "Held";
-      statusTone = "amber";
-    } else if (edgeUnifi.state === "missing" || edgeUnifi.site.freshness === "missing") {
-      statusLabel = "No assignment";
-      statusTone = "amber";
-    } else if (edgeUnifi.state === "pending" || appliedMismatch) {
-      statusLabel = "Pending activation";
-      statusTone = "amber";
-    } else if (edgeUnifi.site.freshness === "stale") {
-      statusLabel = "Stale";
-      statusTone = "amber";
-      isActiveOnGateway = true;
-    } else if (edgeOnline === false) {
-      statusLabel = "Offline (last active)";
-      statusTone = "gray";
-    } else {
-      statusLabel = "Active on gateway";
-      statusTone = "green";
-      isActiveOnGateway = true;
-    }
   }
 
   return {

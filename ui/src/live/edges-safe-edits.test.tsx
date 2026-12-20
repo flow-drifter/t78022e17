@@ -787,10 +787,12 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     // Close dialog and check Pending NAT cleanup section: only unproven marker has Dismiss button.
     fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
     const cleanupSection = screen.getByRole("heading", { name: "Pending NAT cleanup" }).closest("section") as HTMLElement;
-    expect(within(cleanupSection).getByText("Managed by gateway")).toBeInTheDocument();
-    const dismissButtons = within(cleanupSection).getAllByRole("button", { name: "Dismiss" });
+    expect(within(cleanupSection).getByText("Removing automatically")).toBeInTheDocument();
+    const dismissButtons = within(cleanupSection).getAllByRole("button", { name: "Dismiss cleanup record" });
     expect(dismissButtons).toHaveLength(1);
     fireEvent.click(dismissButtons[0]!);
+    const dismissDialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dismissDialog).getByRole("button", { name: "Dismiss record" }));
     await waitFor(() => expect(dismissedMarkers).toEqual(["m-unproven"]));
 
     // Seed dependent caches so we verify useDeleteEdge invalidates them while keeping historical logs.

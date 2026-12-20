@@ -279,7 +279,9 @@ function NavGroups({
             } else if (p === "unifi" && pendingKeys > 0) {
               label = `${pages[p]}, ${pendingKeys} pending ${pendingKeys === 1 ? "key" : "keys"}`;
             }
-            const count = p === "alerts" ? activeAlerts : p === "unifi" ? pendingKeys : 0;
+            let count = 0;
+            if (p === "alerts") count = activeAlerts;
+            else if (p === "unifi") count = pendingKeys;
             return (
               <a
                 className={phoneLinks.includes(p) ? "navlink" : "navlink overflow-link"}

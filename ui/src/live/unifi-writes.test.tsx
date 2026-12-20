@@ -108,6 +108,56 @@ function makeDevice(overrides: Partial<UnifiDeviceView> = {}): UnifiDeviceView {
   };
 }
 
+function makeWriteReceipt(
+  id: string,
+  body: { edge: string; generation: string; op: WriteView["op"] },
+  overrides: Partial<WriteView> = {},
+): WriteView {
+  return {
+    id,
+    edge: body.edge,
+    generation: body.generation,
+    op: body.op,
+    requested_at: T1,
+    state: "requested",
+    error: null,
+    created: null,
+    reported_at: null,
+    verified_read: null,
+    verified_at: null,
+    activation: [{ edge: body.edge, active: false }],
+    ...overrides,
+  };
+}
+
+function makeClientBaseRoutes(opts: {
+  getClients: () => unknown;
+  getEdgeStatus: () => UnifiEdgeStatus;
+  getWrites: () => WriteView[];
+  profiles?: Array<{ id: string; name: string }>;
+  refusesClients?: boolean;
+}) {
+  const profiles = opts.profiles ?? [
+    { id: "home", name: "Home" },
+    { id: "kids", name: "Kids" },
+  ];
+  return [
+    { method: "GET" as const, path: "/unifi/clients", ...(opts.refusesClients ? { refuses: true as const } : {}), body: opts.getClients },
+    { method: "GET" as const, path: "/devices", body: { items: [], next_cursor: null } },
+    {
+      method: "GET" as const,
+      path: "/edges",
+      body: { items: [{ id: "e1", name: "Home gateway", status: { edge: "e1", online: true, conditions: [] } }], next_cursor: null },
+    },
+    { method: "GET" as const, path: "/unifi/networks", body: [] },
+    { method: "GET" as const, path: "/unifi/status", body: () => ({ edges: [opts.getEdgeStatus()] }) },
+    { method: "GET" as const, path: "/unifi/writes", body: opts.getWrites },
+    { method: "GET" as const, path: "/profiles", body: { items: profiles, next_cursor: null } },
+    { method: "GET" as const, path: "/temp-allows", body: { items: [], next_cursor: null } },
+    { method: "GET" as const, path: "/allow-grants", body: { items: [], next_cursor: null } },
+  ];
+}
+
 async function selectChoiceOption(label: RegExp, optionName: string) {
   const combo = await screen.findByRole("combobox", { name: label });
   fireEvent.click(combo);
@@ -901,43 +951,18 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     let counter = 0;
 
     const api = mockApi([
-      { method: "GET", path: "/unifi/clients", body: () => [clientRecord] },
-      { method: "GET", path: "/devices", body: { items: [], next_cursor: null } },
-      {
-        method: "GET",
-        path: "/edges",
-        body: { items: [{ id: "e1", name: "Home gateway", status: { edge: "e1", online: true, conditions: [] } }], next_cursor: null },
-      },
-      { method: "GET", path: "/unifi/networks", body: [] },
-      { method: "GET", path: "/unifi/status", body: () => ({ edges: [edgeStatus] }) },
-      { method: "GET", path: "/unifi/writes", body: () => writes },
-      {
-        method: "GET",
-        path: "/profiles",
-        body: { items: [{ id: "home", name: "Home" }, { id: "kids", name: "Kids" }], next_cursor: null },
-      },
-      { method: "GET", path: "/temp-allows", body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/allow-grants", body: { items: [], next_cursor: null } },
+      ...makeClientBaseRoutes({
+        getClients: () => [clientRecord],
+        getEdgeStatus: () => edgeStatus,
+        getWrites: () => writes,
+      }),
       {
         method: "POST",
         path: "/unifi/writes",
         body: (c: Call) => {
           counter += 1;
           const body = c.body as { edge: string; generation: string; op: WriteView["op"] };
-          const receipt: WriteView = {
-            id: `w-rb-${counter}`,
-            edge: body.edge,
-            generation: body.generation,
-            op: body.op,
-            requested_at: counter === 1 ? T1 : T2,
-            state: "requested",
-            error: null,
-            created: null,
-            reported_at: null,
-            verified_read: null,
-            verified_at: null,
-            activation: [{ edge: body.edge, active: false }],
-          };
+          const receipt = makeWriteReceipt(`w-rb-${counter}`, body, { requested_at: counter === 1 ? T1 : T2 });
           writes = [receipt, ...writes];
           return reply(202, receipt);
         },
@@ -972,7 +997,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
       expect(intervalFn(writesQuery)).toBe(3_000);
     }
     // Inventory refresh must NOT have been burned during intermediate readback.
-    expect(api.calls.filter((c) => c.method === "GET" && c.path === "/unifi/clients").length).toBe(clientGetsBeforeReadback);
+    expect(api.calls.filter((c) => c.method === "GET" && c.path === "/unifi/clients")).toHaveLength(clientGetsBeforeReadback);
 
     // Complete read r2 arrives -> inventory refreshes now, write becomes active, polling drops to 30 s.
     clientRecord = makeClient({ mac, name: "Study speaker", ips: ["192.0.2.21"], profiles: [], allowed: [] });
@@ -1016,7 +1041,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     if (typeof intervalFn === "function" && writesQuery) {
       expect(intervalFn(writesQuery)).toBe(3_000);
     }
-    expect(api.calls.filter((c) => c.method === "GET" && c.path === "/unifi/clients").length).toBe(clientGetsBeforeProfileReadback);
+    expect(api.calls.filter((c) => c.method === "GET" && c.path === "/unifi/clients")).toHaveLength(clientGetsBeforeProfileReadback);
 
     // Complete read r3 confirms profile assignment -> refreshes inventory and completes.
     clientRecord = makeClient({ mac, name: "Study speaker", ips: ["192.0.2.21"], profiles: ["kids"], allowed: [] });
@@ -1070,20 +1095,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
         body: (c: Call) => {
           counter += 1;
           const body = c.body as { edge: string; generation: string; op: WriteView["op"] };
-          const receipt: WriteView = {
-            id: `w-dev-${counter}`,
-            edge: body.edge,
-            generation: body.generation,
-            op: body.op,
-            requested_at: counter === 1 ? T1 : T2,
-            state: "requested",
-            error: null,
-            created: null,
-            reported_at: null,
-            verified_read: null,
-            verified_at: null,
-            activation: [{ edge: body.edge, active: false }],
-          };
+          const receipt = makeWriteReceipt(`w-dev-${counter}`, body, { requested_at: counter === 1 ? T1 : T2 });
           writes = [receipt, ...writes];
           return reply(202, receipt);
         },
@@ -1116,7 +1128,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     if (typeof intervalFn === "function" && writesQuery) {
       expect(intervalFn(writesQuery)).toBe(3_000);
     }
-    expect(api.calls.filter((c) => c.method === "GET" && c.path === "/unifi/devices").length).toBe(deviceGetsBeforeRenameRb);
+    expect(api.calls.filter((c) => c.method === "GET" && c.path === "/unifi/devices")).toHaveLength(deviceGetsBeforeRenameRb);
 
     deviceRecord = makeDevice({ mac, name: "Office AP", ips: ["192.0.2.22"], profiles: [], allowed: [] });
     writes = [{ ...writes[0]!, state: "verified", verified_read: "r2", verified_at: T1, activation: [{ edge: "e1", active: true }] }];
@@ -1144,7 +1156,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     expect(within(profileSection).queryByText("Not active on gateway")).not.toBeInTheDocument();
     expect(within(profileSection).getByRole("combobox", { name: /Default profile/i })).toBeDisabled();
     expect(within(profileSection).getByRole("combobox", { name: /Default profile/i })).toHaveTextContent("Home");
-    expect(api.calls.filter((c) => c.method === "GET" && c.path === "/unifi/devices").length).toBe(deviceGetsBeforeTagRb);
+    expect(api.calls.filter((c) => c.method === "GET" && c.path === "/unifi/devices")).toHaveLength(deviceGetsBeforeTagRb);
 
     deviceRecord = makeDevice({ mac, name: "Office AP", ips: ["192.0.2.22"], profiles: ["home"], allowed: [] });
     writes = [
@@ -1213,20 +1225,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
         path: "/unifi/writes",
         body: (c: Call) => {
           const body = c.body as { edge: string; generation: string; op: WriteView["op"] };
-          const receipt: WriteView = {
-            id: `w-lb-${writes.length + 1}`,
-            edge: body.edge,
-            generation: body.generation,
-            op: body.op,
-            requested_at: T1,
-            state: "requested",
-            error: null,
-            created: null,
-            reported_at: null,
-            verified_read: null,
-            verified_at: null,
-            activation: [{ edge: body.edge, active: false }],
-          };
+          const receipt = makeWriteReceipt(`w-lb-${writes.length + 1}`, body);
           writes = [receipt, ...writes];
           return reply(202, receipt);
         },
@@ -1249,7 +1248,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     expect(await within(pupilsRow).findByText("Read back on controller")).toBeInTheDocument();
     expect(within(pupilsRow).queryByText("Not active on gateway")).not.toBeInTheDocument();
     expect(within(pupilsRow).getByRole("button", { name: "Remove from group" })).toBeDisabled();
-    expect(api.calls.filter((c) => c.method === "GET" && c.path === "/alerts/19").length).toBe(alertGetsBeforeReadback);
+    expect(api.calls.filter((c) => c.method === "GET" && c.path === "/alerts/19")).toHaveLength(alertGetsBeforeReadback);
 
     // Complete read confirms removal while gateway lease is pending -> refreshes alerts and stays blocked.
     edgeStatus = makeEdgeStatus({ ...edgeStatus, state: "pending" });
@@ -1289,38 +1288,17 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     let failClientRead = false;
     let counter = 0;
 
+    const defaultStatus = makeEdgeStatus({ controller: { ...makeEdgeStatus().controller, url: "https://192.0.2.1" } });
     mockApi([
-      {
-        method: "GET",
-        path: "/unifi/clients",
-        refuses: true,
-        body: () => {
-          if (failClientRead) {
-            return reply(503, { error: { code: "unavailable", message: "Inventory store temporarily unavailable." } });
-          }
-          return [clientRecord];
-        },
-      },
-      { method: "GET", path: "/devices", body: { items: [], next_cursor: null } },
-      {
-        method: "GET",
-        path: "/edges",
-        body: { items: [{ id: "e1", name: "Home gateway", status: { edge: "e1", online: true, conditions: [] } }], next_cursor: null },
-      },
-      { method: "GET", path: "/unifi/networks", body: [] },
-      {
-        method: "GET",
-        path: "/unifi/status",
-        body: () => ({ edges: [makeEdgeStatus({ controller: { ...makeEdgeStatus().controller, url: "https://192.0.2.1" } })] }),
-      },
-      { method: "GET", path: "/unifi/writes", body: () => writes },
-      {
-        method: "GET",
-        path: "/profiles",
-        body: { items: [{ id: "home", name: "Home" }, { id: "kids", name: "Kids" }], next_cursor: null },
-      },
-      { method: "GET", path: "/temp-allows", body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/allow-grants", body: { items: [], next_cursor: null } },
+      ...makeClientBaseRoutes({
+        refusesClients: true,
+        getClients: () =>
+          failClientRead
+            ? reply(503, { error: { code: "unavailable", message: "Inventory store temporarily unavailable." } })
+            : [clientRecord],
+        getEdgeStatus: () => defaultStatus,
+        getWrites: () => writes,
+      }),
       {
         method: "POST",
         path: "/unifi/writes",
@@ -1328,20 +1306,14 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
           counter += 1;
           const body = c.body as { edge: string; generation: string; op: WriteView["op"] };
           const isFast = counter === 1;
-          const receipt: WriteView = {
-            id: `w-fast-${counter}`,
-            edge: body.edge,
-            generation: body.generation,
-            op: body.op,
+          const receipt = makeWriteReceipt(`w-fast-${counter}`, body, {
             requested_at: isFast ? T1 : T2,
             state: isFast ? "verified" : "requested",
-            error: null,
-            created: null,
             reported_at: isFast ? T1 : null,
             verified_read: isFast ? "r2" : null,
             verified_at: isFast ? T1 : null,
             activation: [{ edge: body.edge, active: isFast }],
-          };
+          });
           if (isFast) {
             clientRecord = makeClient({ mac, name: "Fast tablet", ips: ["192.0.2.24"], profiles: [], allowed: [] });
           }
@@ -1407,38 +1379,18 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     let writes: WriteView[] = [];
 
     mockApi([
-      { method: "GET", path: "/unifi/clients", body: () => [clientRecord] },
-      { method: "GET", path: "/devices", body: { items: [], next_cursor: null } },
-      {
-        method: "GET",
-        path: "/edges",
-        body: { items: [{ id: "e1", name: "Home gateway", status: { edge: "e1", online: true, conditions: [] } }], next_cursor: null },
-      },
-      { method: "GET", path: "/unifi/networks", body: [] },
-      { method: "GET", path: "/unifi/status", body: () => ({ edges: [edgeStatus] }) },
-      { method: "GET", path: "/unifi/writes", body: () => writes },
-      { method: "GET", path: "/profiles", body: { items: [{ id: "home", name: "Home" }], next_cursor: null } },
-      { method: "GET", path: "/temp-allows", body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/allow-grants", body: { items: [], next_cursor: null } },
+      ...makeClientBaseRoutes({
+        getClients: () => [clientRecord],
+        getEdgeStatus: () => edgeStatus,
+        getWrites: () => writes,
+        profiles: [{ id: "home", name: "Home" }],
+      }),
       {
         method: "POST",
         path: "/unifi/writes",
         body: (c: Call) => {
           const body = c.body as { edge: string; generation: string; op: WriteView["op"] };
-          const receipt: WriteView = {
-            id: "w-gen1-rb",
-            edge: body.edge,
-            generation: body.generation,
-            op: body.op,
-            requested_at: T1,
-            state: "verified",
-            error: null,
-            created: null,
-            reported_at: T1,
-            verified_read: null,
-            verified_at: null,
-            activation: [{ edge: body.edge, active: false }],
-          };
+          const receipt = makeWriteReceipt("w-gen1-rb", body, { state: "verified", reported_at: T1 });
           writes = [receipt, ...writes];
           return reply(202, receipt);
         },
@@ -1644,29 +1596,14 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     };
     let writes: WriteView[] = [readbackWrite, activeWrite];
 
-    mockApi([
-      { method: "GET", path: "/unifi/clients", body: () => [clientRecord] },
-      { method: "GET", path: "/devices", body: { items: [], next_cursor: null } },
-      {
-        method: "GET",
-        path: "/edges",
-        body: { items: [{ id: "e1", name: "Home gateway", status: { edge: "e1", online: true, conditions: [] } }], next_cursor: null },
-      },
-      { method: "GET", path: "/unifi/networks", body: [] },
-      {
-        method: "GET",
-        path: "/unifi/status",
-        body: () => ({ edges: [makeEdgeStatus({ controller: { ...makeEdgeStatus().controller, url: "https://192.0.2.1" } })] }),
-      },
-      { method: "GET", path: "/unifi/writes", body: () => writes },
-      {
-        method: "GET",
-        path: "/profiles",
-        body: { items: [{ id: "home", name: "Home" }, { id: "kids", name: "Kids" }], next_cursor: null },
-      },
-      { method: "GET", path: "/temp-allows", body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/allow-grants", body: { items: [], next_cursor: null } },
-    ]);
+    const defaultStatus = makeEdgeStatus({ controller: { ...makeEdgeStatus().controller, url: "https://192.0.2.1" } });
+    mockApi(
+      makeClientBaseRoutes({
+        getClients: () => [clientRecord],
+        getEdgeStatus: () => defaultStatus,
+        getWrites: () => writes,
+      }),
+    );
 
     const { qc } = renderLive("/clients/e1%7Cc1");
     expect(await screen.findByRole("tab", { name: "Overview" })).toBeInTheDocument();

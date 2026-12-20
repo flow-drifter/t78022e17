@@ -149,6 +149,59 @@ function makeUnifiEdgeStatus(overrides: Partial<UnifiEdgeStatus> = {}): UnifiEdg
   };
 }
 
+function makeEdgeSettingsRoutes(opts: {
+  getStored: () => Record<string, unknown>;
+  getRev: () => string;
+  inherited: Record<string, unknown>;
+  retentionH?: number;
+  onPut: (body: Record<string, unknown>) => void;
+}) {
+  return [
+    {
+      method: "GET" as const,
+      path: "/edges",
+      pure: true as const,
+      body: () => ({
+        items: [
+          {
+            id: "e1",
+            name: String(opts.getStored().name),
+            key: FP_A,
+            status: { edge: "e1", online: true, last_seen: T0, conditions: [] },
+          },
+        ],
+        next_cursor: null,
+      }),
+    },
+    {
+      method: "GET" as const,
+      path: "/edges/e1/status",
+      pure: true as const,
+      body: { edge: "e1", name: "Home gateway", online: true, last_seen: T0, conditions: [], requests: [], events: [] },
+    },
+    {
+      method: "GET" as const,
+      path: "/edges/e1/resolved",
+      pure: true as const,
+      body: () => ({
+        stored: opts.getStored(),
+        inherited: opts.inherited,
+        effective: mergeEffective(opts.getStored(), opts.inherited, opts.retentionH),
+        revision: opts.getRev(),
+      }),
+    },
+    {
+      method: "PUT" as const,
+      path: "/edges/e1",
+      refuses: true as const,
+      body: (c: Call) => {
+        opts.onPut(c.body as Record<string, unknown>);
+        return { ok: true };
+      },
+    },
+  ];
+}
+
 describe("PR 1 · gateway settings inheritance, firewall wait defaults, controller replacement/PEM, and equipment protection (#1217, #1218, #1224, #1293)", () => {
   it("exposes all 17 inheritable gateway settings with reset, optional SSD cap clear, read-only retention, verdict memory impact, and Finder focus (#1217)", async () => {
     let rev = "rev-1";
@@ -170,51 +223,17 @@ describe("PR 1 · gateway settings inheritance, firewall wait defaults, controll
     ];
 
     mockApi([
-      {
-        method: "GET",
-        path: "/edges",
-        pure: true,
-        body: () => ({
-          items: [
-            {
-              id: "e1",
-              name: String(stored.name),
-              key: FP_A,
-              status: { edge: "e1", online: true, last_seen: T0, conditions: [] },
-            },
-          ],
-          next_cursor: null,
-        }),
-      },
-      {
-        method: "GET",
-        path: "/edges/e1/status",
-        pure: true,
-        body: { edge: "e1", name: "Home gateway", online: true, last_seen: T0, conditions: [], requests: [], events: [] },
-      },
-      {
-        method: "GET",
-        path: "/edges/e1/resolved",
-        pure: true,
-        body: () => ({
-          stored,
-          inherited: BASE_INHERITED,
-          effective: mergeEffective(stored, BASE_INHERITED, 72),
-          revision: rev,
-        }),
-      },
-      {
-        method: "PUT",
-        path: "/edges/e1",
-        refuses: true,
-        body: (c: Call) => {
-          const body = c.body as Record<string, unknown>;
+      ...makeEdgeSettingsRoutes({
+        getStored: () => stored,
+        getRev: () => rev,
+        inherited: BASE_INHERITED,
+        retentionH: 72,
+        onPut: (body) => {
           sentBodies.push(structuredClone(body));
           stored = structuredClone(body);
           rev = `rev-${sentBodies.length + 1}`;
-          return { ok: true };
         },
-      },
+      }),
       { method: "GET", path: "/profiles", pure: true, body: { items: profiles, next_cursor: null } },
       {
         method: "GET",
@@ -326,51 +345,16 @@ describe("PR 1 · gateway settings inheritance, firewall wait defaults, controll
         },
       },
       { method: "GET", path: "/edges/pending", pure: true, body: { items: [], next_cursor: null } },
-      {
-        method: "GET",
-        path: "/edges",
-        pure: true,
-        body: () => ({
-          items: [
-            {
-              id: "e1",
-              name: String(storedEdge.name),
-              key: FP_A,
-              status: { edge: "e1", online: true, last_seen: T0, conditions: [] },
-            },
-          ],
-          next_cursor: null,
-        }),
-      },
-      {
-        method: "GET",
-        path: "/edges/e1/status",
-        pure: true,
-        body: { edge: "e1", name: "Home gateway", online: true, last_seen: T0, conditions: [], requests: [], events: [] },
-      },
-      {
-        method: "GET",
-        path: "/edges/e1/resolved",
-        pure: true,
-        body: () => ({
-          stored: storedEdge,
-          inherited: customInherited,
-          effective: mergeEffective(storedEdge, customInherited),
-          revision: rev,
-        }),
-      },
-      {
-        method: "PUT",
-        path: "/edges/e1",
-        refuses: true,
-        body: (c: Call) => {
-          const body = c.body as Record<string, unknown>;
+      ...makeEdgeSettingsRoutes({
+        getStored: () => storedEdge,
+        getRev: () => rev,
+        inherited: customInherited,
+        onPut: (body) => {
           putBodies.push(structuredClone(body));
           storedEdge = structuredClone(body);
           rev = `rev-${putBodies.length + 1}`;
-          return { ok: true };
         },
-      },
+      }),
       { method: "GET", path: "/unifi/controllers", pure: true, body: [] },
       { method: "GET", path: "/unifi/status", pure: true, body: { edges: [] } },
       { method: "GET", path: "/unifi/devices", pure: true, body: [] },
