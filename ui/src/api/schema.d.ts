@@ -6563,7 +6563,7 @@ export type NetworkPolicy = {
      */
     destination?: FwMode;
     /**
-     * Requesting-device (`per_device`) or shared (`whole_network`) destination firewall scope.
+     * Requesting-device (`per_device`) or gateway-wide (`global`) destination firewall scope.
      */
     granularity?: FwGranularity;
     /**

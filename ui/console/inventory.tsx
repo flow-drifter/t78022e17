@@ -240,7 +240,9 @@ function buildDeviceProfileNotice(params: {
 }
 
 function deviceDefaultHelp(inherited: string | undefined, refusesDefault: boolean) {
-  if (!inherited) return "UniFi handles this network’s DNS. These permissions apply only to requests reaching Picket.";
+  if (!inherited) {
+    return "This network has no default profile. Clients relying on it may lose DNS resolution where gateway zone firewall policies block non-Picket DNS unless a direct profile or an explicit UniFi exception applies; client settings apply only to requests reaching Picket.";
+  }
   return refusesDefault ? noDefault : defaultHelp;
 }
 
@@ -860,7 +862,9 @@ function policyFirewall(p?: NetworkPolicy): Required<NetworkFirewallFields> {
 }
 
 function networkProfileHelp(value: string) {
-  if (!value) return "UniFi handles DNS on this network.";
+  if (!value) {
+    return "No network profile is assigned. Clients relying on this network may lose DNS resolution where gateway zone firewall policies block non-Picket DNS, until a profile or an explicit UniFi exception is in place.";
+  }
   if (value === NO_DEFAULT) return noDefault;
   return "Clients that inherit this profile use it for DNS, DoH and DoT. They can also request it by name.";
 }
@@ -1132,7 +1136,11 @@ function NetworkAccess({ n, ctx, rule }: Readonly<{ n: Net; ctx: DetailProps; ru
           onChange={(v) => change(v, allowed)}
         />
         {!value && current ? (
-          <Note severity="warning">Unmanaged removes all network profiles and returns DNS to UniFi.</Note>
+          <Note severity="warning">
+            Removes this network’s default profile{saved.length > 0 ? " and additional profiles" : ""} along with
+            managed DNS redirection. Clients relying on this network may lose DNS resolution where gateway zone firewall
+            policies block non-Picket DNS, until a profile or an explicit UniFi exception is in place.
+          </Note>
         ) : (
           <p>{networkProfileHelp(value)}</p>
         )}

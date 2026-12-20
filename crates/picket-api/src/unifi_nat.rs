@@ -106,7 +106,7 @@ pub struct NetworkPolicy {
     /// Admit destination firewall entries from DNS answers on this network.
     #[serde(default = "default_add_entries")]
     pub add_entries: bool,
-    /// Requesting-device (`per_device`) or shared (`whole_network`) destination firewall scope.
+    /// Requesting-device (`per_device`) or gateway-wide (`global`) destination firewall scope.
     #[serde(default)]
     pub granularity: FwGranularity,
     /// Behaviour when the destination firewall set is full (`reply_anyway` or `servfail`).

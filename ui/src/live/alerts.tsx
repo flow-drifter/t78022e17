@@ -8,6 +8,7 @@ import {
   Globe,
   Layers,
   List,
+  Network,
   Radar,
   RotateCcw,
   Router,
@@ -22,6 +23,7 @@ import { useAlertKinds, useAlertMutation, useAlerts, useOpenAlerts, type AlertFi
 import { useEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
+import { useUnifiNetworks } from "@/api/queries/unifi";
 import type {
   Alert,
   AlertCounts,
@@ -59,6 +61,7 @@ import { capitalise, useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { LiveAlertEvidence } from "./alert-evidence";
 import { shouldSelectLiveRow } from "./helpers";
+import { alertNetworkId, encodeNetworkKey } from "./network-model";
 import { useLiveSession } from "./provider";
 import { UnifiLeftBehindMemberships } from "./unifi-writes";
 import { mapWriteError } from "./write-feedback";
@@ -551,10 +554,66 @@ function AlertStepsSection({ steps }: Readonly<{ steps?: string | string[] }>) {
   );
 }
 
+function formatFamilyLabel(family: string | undefined): string | undefined {
+  if (family === "ipv6") return "IPv6";
+  if (family === "ipv4") return "IPv4";
+  return family ? escapeControl(family) : undefined;
+}
+
+function resolveNetworkLabel(
+  networks: readonly { edge: string; id?: string | null; name?: string | null }[] | undefined,
+  edgeId: string,
+  networkId: string,
+): string {
+  const matched = networks?.find((n) => n.edge === edgeId && n.id === networkId);
+  const rawName = matched?.name;
+  return escapeControl(rawName && rawName.trim().length > 0 ? rawName : networkId);
+}
+
+function ResolvedNetworkName({ edgeId, networkId }: Readonly<{ edgeId: string; networkId: string }>) {
+  const networksQuery = useUnifiNetworks();
+  return <>{resolveNetworkLabel(networksQuery.data, edgeId, networkId)}</>;
+}
+
+function AlertNetworkName({
+  edgeId,
+  networkId,
+}: Readonly<{
+  edgeId: string | null | undefined;
+  networkId: string;
+}>) {
+  if (!edgeId) return <>{escapeControl(networkId)}</>;
+  return <ResolvedNetworkName edgeId={edgeId} networkId={networkId} />;
+}
+
+function AlertNetworkLinkRow({
+  edgeId,
+  networkId,
+  go,
+}: Readonly<{
+  edgeId: string;
+  networkId: string;
+  go: Go;
+}>) {
+  const networksQuery = useUnifiNetworks();
+  const label = resolveNetworkLabel(networksQuery.data, edgeId, networkId);
+  return (
+    <LinkRow
+      go={go}
+      page="networks"
+      id={encodeNetworkKey(edgeId, networkId)}
+      label={label}
+      meta="Network"
+      icon={<Network size={16} />}
+    />
+  );
+}
+
 function DnsRedirectAlertSection({ alert }: Readonly<{ alert: Alert }>) {
   const d = asAlertDetails(alert.details);
   const open = alert.state === "open";
   const familyLabel = d.family === "ipv6" ? "IPv6" : "IPv4";
+  const networkId = alertNetworkId(alert.details);
   const from = d.unprotected_from ?? d.detected_at;
   const until = d.protected_at ?? d.verified_at;
   const deltaMs = from && until ? Date.parse(until) - Date.parse(from) : Number.NaN;
@@ -566,7 +625,9 @@ function DnsRedirectAlertSection({ alert }: Readonly<{ alert: Alert }>) {
     Boolean(d.unprotected_from);
   const rows: FactRow[] = [
     { label: "Family", value: familyLabel },
-    ...(d.network ? [{ label: "Network", value: escapeControl(d.network) }] : []),
+    ...(networkId
+      ? [{ label: "Network", value: <AlertNetworkName edgeId={alert.edge} networkId={networkId} /> }]
+      : []),
     ...(from ? [{ label: exposure ? "Protection lost" : "Detection time", value: timestamp(from) }] : []),
     ...(until ? [{ label: exposure ? "Protection restored" : "Verification time", value: timestamp(until) }] : []),
   ];
@@ -594,6 +655,29 @@ function DnsRedirectAlertSection({ alert }: Readonly<{ alert: Alert }>) {
             <FactList rows={rows} />
           </>
         )}
+      </Section>
+      <AlertStepsSection steps={d.steps} />
+    </>
+  );
+}
+
+function NetworkCleanupFailedSection({ alert }: Readonly<{ alert: Alert }>) {
+  const d = asAlertDetails(alert.details);
+  const open = alert.state === "open";
+  const networkId = alertNetworkId(alert.details);
+  const familyLabel = formatFamilyLabel(d.family);
+  const rows: FactRow[] = [
+    ...(networkId
+      ? [{ label: "Network", value: <AlertNetworkName edgeId={alert.edge} networkId={networkId} /> }]
+      : []),
+    ...(familyLabel ? [{ label: "Family", value: familyLabel }] : []),
+  ];
+  return (
+    <>
+      <Section title="Network cleanup">
+        {d.reason && <p>{escapeControl(d.reason)}</p>}
+        {rows.length > 0 && <FactList rows={rows} />}
+        {open && <p>Verify the gateway’s UniFi write permissions. Picket will retry cleanup automatically.</p>}
       </Section>
       <AlertStepsSection steps={d.steps} />
     </>
@@ -1161,8 +1245,11 @@ function AlertRelatedItems({
   isCrosscheckPaused: boolean;
   go: Go;
 }>) {
+  const networkId = alertNetworkId(alert.details);
+  const hasNetwork = Boolean(alert.edge && networkId);
   const hasRelated = Boolean(
     alert.edge ||
+      hasNetwork ||
       alert.bundle ||
       lookupProviderId ||
       isCrosscheckPaused ||
@@ -1183,6 +1270,7 @@ function AlertRelatedItems({
           icon={<Router size={16} />}
         />
       )}
+      {alert.edge && networkId && <AlertNetworkLinkRow edgeId={alert.edge} networkId={networkId} go={go} />}
       {alert.bundle && (
         <LinkRow
           go={go}
@@ -1263,6 +1351,7 @@ function GenericAlertSummary({
   const lastError = typeof d.last_error === "string" && d.last_error.length > 0 ? d.last_error : undefined;
   const lookupProviderId = lookupProviderIdOf(alert, d);
   const isCrosscheckPaused = alert.kind === "crosscheck_paused";
+  const networkId = alertNetworkId(alert.details);
   const rows: FactRow[] = [
     { label: "Kind", value: escapeControl(kindInfo?.title || alert.kind) },
     { label: "Area", value: capitalise(alert.area) },
@@ -1271,6 +1360,9 @@ function GenericAlertSummary({
     { label: "Last seen", value: relativeTime(alert.last_seen) },
   ];
   if (alert.edge) rows.push({ label: "Gateway", value: edgeName(edges, alert.edge) });
+  if (!omitSteps && networkId) {
+    rows.push({ label: "Network", value: <AlertNetworkName edgeId={alert.edge} networkId={networkId} /> });
+  }
   if (alert.bundle) rows.push({ label: "Bundle", value: escapeControl(alert.bundle) });
   if (alert.feed) rows.push({ label: "Feed", value: escapeControl(alert.feed) });
 
@@ -1368,8 +1460,6 @@ function AlertKindBody({
   go: Go;
 }>) {
   const a = detail.alert;
-  const d = asAlertDetails(a.details);
-  const open = a.state === "open";
   switch (a.kind) {
     case "edge_activation_failed":
       return <ActivationFailureSection alert={a} edges={edges} go={go} />;
@@ -1384,11 +1474,7 @@ function AlertKindBody({
     case "network_cleanup_failed":
       return (
         <>
-          <Section title="Network cleanup">
-            {d.reason && <p>{escapeControl(d.reason)}</p>}
-            {open && <p>Verify the gateway’s UniFi write permissions. Picket will retry cleanup automatically.</p>}
-          </Section>
-          <AlertStepsSection steps={d.steps} />
+          <NetworkCleanupFailedSection alert={a} />
           <GenericAlertSummary alert={a} edges={edges} kindInfo={kindInfo} go={go} omitSteps />
         </>
       );

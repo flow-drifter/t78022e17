@@ -13,6 +13,7 @@ export const SETTING_DEFAULTS: Record<string, string | boolean> = {
   "retention.long_term": "60d",
   "feeds.max_download_mib": "256",
   "feeds.max_per_provider": "50",
+  "firewall.grace_s": "120",
   "dnssec.audit.enabled": true,
   "dnssec.group": "cloudflare",
   "dnssec.dedupe_window": "24h",

@@ -1,5 +1,5 @@
 import { useLayoutEffect, useState, type ReactNode } from "react";
-import { ArrowUpRight, ChartNoAxesCombined, Database, FileCheck, Filter, Globe, Radar, ShieldCheck } from "lucide-react";
+import { ArrowUpRight, ChartNoAxesCombined, Database, FileCheck, Filter, Globe, Network, Radar, ShieldCheck } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import { useOpenAlerts } from "@/api/queries/alerts";
 import { StaleSettings, useSaveSettings, useSettings } from "@/api/queries/core";
@@ -76,6 +76,13 @@ export const LIVE_SETTINGS_FIELDS: readonly LiveSettingFieldMeta[] = [
     path: "feeds.max_per_provider",
     label: "Feeds per provider",
     aliases: "feed provider limit",
+  },
+  {
+    section: "firewall",
+    sectionTitle: "Destination firewall",
+    path: "firewall.grace_s",
+    label: "Grace after DNS expiry (seconds)",
+    aliases: "network firewall grace dns expiry global",
   },
   {
     section: "dnssec",
@@ -175,6 +182,8 @@ function readSettingValue(view: SettingsView, path: string): string | boolean {
       return String(s.feeds?.max_download_mib ?? 256);
     case "feeds.max_per_provider":
       return String(s.feeds?.max_per_provider ?? 50);
+    case "firewall.grace_s":
+      return String(s.firewall?.grace_s ?? 120);
     case "dnssec.audit.enabled":
       return s.dnssec?.audit?.enabled ?? true;
     case "dnssec.group":
@@ -259,6 +268,7 @@ function validateMetricsPort(
 const INTEGER_SETTING_PATHS = new Set([
   "feeds.max_download_mib",
   "feeds.max_per_provider",
+  "firewall.grace_s",
   "dnssec.max_per_minute",
   "metrics.port",
 ]);
@@ -285,6 +295,19 @@ function applyDedupeEdit(patch: Record<string, unknown>, errors: Record<string, 
 
 function applyIntegerEdit(patch: Record<string, unknown>, errors: Record<string, string>, path: string, edit: string) {
   const trimmed = edit.trim();
+  if (path === "firewall.grace_s") {
+    if (!/^\d+$/.test(trimmed)) {
+      errors[path] = "Enter a whole number between 0 and 86,400 seconds.";
+      return;
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > 86_400) {
+      errors[path] = "Grace after DNS expiry must be between 0 and 86,400 seconds.";
+      return;
+    }
+    setNestedPath(patch, path, parsed);
+    return;
+  }
   const parsed = Number(trimmed);
   if (!trimmed || !Number.isInteger(parsed)) {
     errors[path] = "Enter a whole number.";
@@ -563,6 +586,43 @@ function FeedLimitsSection({ ctx }: Readonly<{ ctx: SettingsFormCtx }>) {
             />
           </InheritedField>
           <SettingFieldError message={ctx.fieldErrors["feeds.max_per_provider"]} />
+        </div>
+      )}
+    </section>
+  );
+}
+
+function FirewallSettingsSection({ ctx }: Readonly<{ ctx: SettingsFormCtx }>) {
+  if (!ctx.showSection(["firewall.grace_s"])) return null;
+  return (
+    <section id="settings-firewall">
+      <h2>
+        <Network size={16} aria-hidden />
+        Destination firewall
+      </h2>
+      {ctx.showField("firewall.grace_s") && (
+        <div>
+          <InheritedField
+            inline
+            label="Grace after DNS expiry (seconds)"
+            description="Keep addresses admitted from DNS answers allowed for this many extra seconds after the answer's TTL expires. Set 0 for no extra time."
+            help="Applies across all gateways and networks (0 to 86,400 seconds)."
+            baseline="120"
+            reset={ctx.resetAction("firewall.grace_s")}
+          >
+            <SettingInput
+              aria-label="Grace after DNS expiry (seconds)"
+              type="number"
+              min={0}
+              max={86400}
+              required={ctx.edits["firewall.grace_s"] !== null}
+              placeholder={ctx.edits["firewall.grace_s"] === null ? "Picket default" : undefined}
+              value={String(ctx.currentValue("firewall.grace_s"))}
+              {...editMark(ctx.isDirty("firewall.grace_s"))}
+              onChange={(e) => ctx.updateField("firewall.grace_s", e.target.value)}
+            />
+          </InheritedField>
+          <SettingFieldError message={ctx.fieldErrors["firewall.grace_s"]} />
         </div>
       )}
     </section>
@@ -1231,6 +1291,7 @@ function SettingsEditor({
 
         <RetentionSettingsSection ctx={ctx} />
         <FeedLimitsSection ctx={ctx} />
+        <FirewallSettingsSection ctx={ctx} />
         <DnssecSettingsSection
           ctx={ctx}
           groupOptions={allGroupOptions}

@@ -100,6 +100,7 @@ import type { TimeSpan } from "../../console/time-span";
 import { corePortDefaults } from "./defaults";
 import { LiveEdgeActivity, LiveEdgePerformance } from "./edge-telemetry";
 import { NestedCreateDialog } from "./nested-create";
+import { cleanupOwnershipKind, encodeNetworkKey } from "./network-model";
 import { useLiveSession } from "./provider";
 import { shouldSelectLiveRow } from "./helpers";
 import { ReadErrorNote } from "./read-note";
@@ -1263,6 +1264,83 @@ function ControllerSettingsForm({
   );
 }
 
+interface NatCleanupEntry {
+  networkId: string;
+  network: string;
+  family: string;
+  state: "cleanup_pending";
+  marker?: string | null;
+  ruleKey: string;
+  ruleDescription?: string | null;
+  error?: { code?: string; detail?: string } | null;
+}
+
+function NatCleanupRow({
+  edgeId,
+  item,
+  go,
+  onDismiss,
+}: Readonly<{
+  edgeId: string;
+  item: NatCleanupEntry;
+  go: Go;
+  onDismiss: (marker: string) => Promise<void>;
+}>) {
+  const [dialogOpen, setDialogOpen] = useState(false);
+  const ownership = cleanupOwnershipKind(item);
+  const manualCleanup = ownership === "manual_dismissible" || ownership === "manual_unmarked";
+  const marker = item.marker && item.marker.length > 0 ? item.marker : undefined;
+  const canDismiss = ownership === "manual_dismissible";
+  const networkLabel = escapeControl(item.network);
+  const detailText = item.error?.detail ? escapeControl(item.error.detail) : null;
+
+  return (
+    <div className="live-card">
+      <div className="row">
+        <span>
+          {item.networkId ? (
+            <a className="text-link" {...go.link("networks", encodeNetworkKey(edgeId, item.networkId))}>
+              {networkLabel}
+            </a>
+          ) : (
+            networkLabel
+          )}{" "}
+          ({item.family})
+        </span>
+        <State tone="amber">{manualCleanup ? "Manual cleanup" : "Removing automatically"}</State>
+      </div>
+      {manualCleanup ? (
+        <p>{detailText ?? "Picket cannot verify or remove this rule automatically on the current controller."}</p>
+      ) : (
+        <p>
+          Picket still owns this rule and will remove it automatically.
+          {detailText ? ` ${detailText}` : ""}
+        </p>
+      )}
+      {marker && (canDismiss || dialogOpen) && (
+        <Action
+          label="Dismiss cleanup record"
+          title="Dismiss NAT cleanup record?"
+          submit="Dismiss record"
+          onOpenChange={setDialogOpen}
+          apply={() => onDismiss(marker)}
+        >
+          <p>
+            Remove the {item.family} DNS redirect rule for <strong>{networkLabel}</strong> in UniFi if it is still
+            present.
+          </p>
+          <p>Dismissing clears Core’s cleanup record; it does not modify rules on the UniFi controller.</p>
+          {item.ruleDescription && (
+            <p>
+              Rule: <code>{escapeControl(item.ruleDescription)}</code>
+            </p>
+          )}
+        </Action>
+      )}
+    </div>
+  );
+}
+
 function EdgeDeleteRow({
   edgeId,
   policies,
@@ -1279,100 +1357,106 @@ function EdgeDeleteRow({
   const dismissCleanup = useDismissNatCleanup();
 
   const redirected = policies.filter((p) => p.redirect);
-  const cleanupEntries = policies.flatMap((p) =>
+  const cleanupEntries: NatCleanupEntry[] = policies.flatMap((p) =>
     p.nat
       .filter((n) => n.state === "cleanup_pending")
-      .map((n) => ({ network: p.name || p.network, family: n.family, marker: n.marker, error: n.error })),
+      .map((n) => ({
+        networkId: p.network,
+        network: p.name || p.network,
+        family: (n.family ?? "ipv4").toUpperCase(),
+        state: "cleanup_pending" as const,
+        marker: n.marker,
+        ruleKey: n.key ?? "",
+        ruleDescription: n.rule_description,
+        error: n.error,
+      })),
   );
   const leaseDeadline = unifiStatus?.lease_expires_at ?? null;
-  const [dismissError, setDismissError] = useState("");
   const cleanupRuleNoun = cleanupEntries.length === 1 ? "rule" : "rules";
   const cleanupSummary =
     cleanupEntries.length > 0
       ? `${fmt(cleanupEntries.length)} pending NAT cleanup ${cleanupRuleNoun}`
       : "No pending NAT cleanup";
 
+  async function handleDismissCleanup(marker: string) {
+    try {
+      await dismissCleanup.mutateAsync(marker);
+      notify("NAT cleanup record dismissed");
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 409 && e.code === "still_owned") {
+        throw new Error(
+          "Picket now owns this rule again under the current controller and will remove it automatically.",
+          { cause: e },
+        );
+      }
+      throw new Error(mapWriteError(e).message, { cause: e });
+    }
+  }
+
   return (
-    <div className="delete-row">
+    <>
       {cleanupEntries.length > 0 && (
         <Section title="Pending NAT cleanup">
-          {dismissError && (
-            <Note severity="warning" title="Could not dismiss cleanup record">
-              <p>{dismissError}</p>
-            </Note>
-          )}
           {cleanupEntries.map((item) => (
-            <div key={`${item.network}:${item.family}:${item.marker ?? ""}`} className="row">
-              <span>
-                {escapeControl(item.network)} ({(item.family ?? "ipv4").toUpperCase()})
-                {item.error?.detail ? ` · ${escapeControl(item.error.detail)}` : ""}
-              </span>
-              {item.marker && (
-                <button
-                  type="button"
-                  className="text-link"
-                  disabled={dismissCleanup.isPending}
-                  onClick={() => {
-                    setDismissError("");
-                    void dismissCleanup
-                      .mutateAsync(item.marker as string)
-                      .then(() => notify("NAT cleanup record dismissed"))
-                      .catch((e: unknown) => setDismissError(mapWriteError(e).message));
-                  }}
-                >
-                  Dismiss
-                </button>
-              )}
-            </div>
+            <NatCleanupRow
+              key={`${item.networkId}:${item.family}:${item.marker ?? item.ruleKey}`}
+              edgeId={edgeId}
+              item={item}
+              go={go}
+              onDismiss={handleDismissCleanup}
+            />
           ))}
         </Section>
       )}
-      <Action
-        danger
-        label="Delete gateway"
-        title="Delete this gateway?"
-        submit="Delete gateway"
-        apply={async () => {
-          try {
-            await deleteEdge.mutateAsync(edgeId);
-            go("unifi");
-            notify("Gateway deleted");
-          } catch (e) {
-            throw new Error(mapWriteError(e).message, { cause: e });
-          }
-        }}
-      >
-        <p>Core will forget the gateway and its controller inventory. Recorded queries remain in the log.</p>
-        <FactList
-          rows={[
-            {
-              label: "Active DNS redirects",
-              value: redirected.length > 0 ? redirected.map((p) => escapeControl(p.name || p.network)).join(", ") : "None",
-            },
-            {
-              label: "Cleanup status",
-              value: cleanupSummary,
-            },
-            {
-              label: "Assignment lease deadline",
-              value: leaseDeadline ? (
-                <>
-                  {timestamp(leaseDeadline)} ({relativeTime(leaseDeadline)})
-                </>
-              ) : (
-                "No active lease"
-              ),
-            },
-          ]}
-        />
-        {redirected.length > 0 && (
-          <p>
-            Remove or unmanage redirects before removing the gateway. A running gateway refuses DNS once its assignment
-            lease expires.
-          </p>
-        )}
-      </Action>
-    </div>
+      <div className="delete-row">
+        <Action
+          danger
+          label="Delete gateway"
+          title="Delete this gateway?"
+          submit="Delete gateway"
+          apply={async () => {
+            try {
+              await deleteEdge.mutateAsync(edgeId);
+              go("unifi");
+              notify("Gateway deleted");
+            } catch (e) {
+              throw new Error(mapWriteError(e).message, { cause: e });
+            }
+          }}
+        >
+          <p>Core will forget the gateway and its controller inventory. Recorded queries remain in the log.</p>
+          <FactList
+            rows={[
+              {
+                label: "Active DNS redirects",
+                value:
+                  redirected.length > 0 ? redirected.map((p) => escapeControl(p.name || p.network)).join(", ") : "None",
+              },
+              {
+                label: "Cleanup status",
+                value: cleanupSummary,
+              },
+              {
+                label: "Assignment lease deadline",
+                value: leaseDeadline ? (
+                  <>
+                    {timestamp(leaseDeadline)} ({relativeTime(leaseDeadline)})
+                  </>
+                ) : (
+                  "No active lease"
+                ),
+              },
+            ]}
+          />
+          {redirected.length > 0 && (
+            <p>
+              Remove or unmanage redirects before removing the gateway. A running gateway refuses DNS once its
+              assignment lease expires.
+            </p>
+          )}
+        </Action>
+      </div>
+    </>
   );
 }
 
