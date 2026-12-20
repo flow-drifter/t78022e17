@@ -906,6 +906,7 @@ async fn lookup_provider_status_batch_endpoint_and_flush_request_id() {
     })
     .to_string();
     let ts_db = now_s.clone();
+    let ts_future = picket_api::time::format_micros(&(now + SignedDuration::from_secs(3600)));
     let gen_db = alpha_gen.clone();
     c.state
         .db
@@ -916,8 +917,8 @@ async fn lookup_provider_status_batch_endpoint_and_flush_request_id() {
             )?;
             db.execute(
                 "INSERT INTO lookup_queue(provider_id, name, reason, first_seen, next_at, context_json)
-                 VALUES ('p_alpha', 'q.example', 'after_answer', ?1, ?1, '{}')",
-                [&ts_db],
+                 VALUES ('p_alpha', 'q.example', 'after_answer', ?1, ?2, '{}')",
+                rusqlite::params![&ts_db, &ts_future],
             )?;
             db.execute(
                 "INSERT INTO lookup_verdicts(provider_id, name, verdict, obtained_at, generation, source)

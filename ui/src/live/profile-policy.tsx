@@ -1,5 +1,6 @@
 import { Fragment, useMemo, type ReactNode } from "react";
 import { ArrowDown, ArrowUp, Trash2 } from "lucide-react";
+import { errorMessage } from "@/api/errors";
 import type {
   BundleDef,
   EdgeView,
