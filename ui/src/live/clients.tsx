@@ -387,8 +387,8 @@ function ClientsListFooter({
   summary: string;
   activePager: {
     hasNextPage: boolean;
-    isFetching: boolean;
-    isFetchingNextPage: boolean;
+    loading: boolean;
+    loadingMore: boolean;
     onLoadMore: () => void;
   };
 }>) {
@@ -399,10 +399,10 @@ function ClientsListFooter({
         <button
           type="button"
           className="action secondary"
-          disabled={activePager.isFetching}
+          disabled={activePager.loading}
           onClick={activePager.onLoadMore}
         >
-          {activePager.isFetchingNextPage ? "Loading more…" : "Load more devices"}
+          {activePager.loadingMore ? "Loading more…" : "Load more devices"}
         </button>
       )}
     </footer>
@@ -809,14 +809,14 @@ export function LiveClientsPage({
           searchOffPage && seenSearchQuery.hasNextPage
             ? {
                 hasNextPage: seenSearchQuery.hasNextPage,
-                isFetching: seenSearchQuery.isFetching,
-                isFetchingNextPage: seenSearchQuery.isFetchingNextPage,
+                loading: seenSearchQuery.isFetching,
+                loadingMore: seenSearchQuery.isFetchingNextPage,
                 onLoadMore: () => void seenSearchQuery.fetchNextPage(),
               }
             : {
                 hasNextPage: seenQuery.hasNextPage,
-                isFetching: seenQuery.isFetching,
-                isFetchingNextPage: seenQuery.isFetchingNextPage,
+                loading: seenQuery.isFetching,
+                loadingMore: seenQuery.isFetchingNextPage,
                 onLoadMore: () => void seenQuery.fetchNextPage(),
               }
         }
@@ -1212,6 +1212,38 @@ function ClientAllowsSection({
   );
 }
 
+function appendControllerClientFacts(
+  facts: FactRow[],
+  currentIps: readonly string[],
+  connection: ReturnType<typeof describeClientConnection>,
+): void {
+  const connText = connection.connectionDetail
+    ? `${connection.connectionLabel} · ${connection.connectionDetail}`
+    : connection.connectionLabel;
+  facts.push({ label: "Connection", value: connText });
+  if (connection.uplinkLabel && !connection.uplinkTarget) {
+    facts.push({ label: "Uplink", value: connection.uplinkLabel });
+  }
+  facts.push({
+    label: "Current addresses",
+    value: currentIps.length > 0 ? currentIps.join(", ") : "None reported",
+  });
+}
+
+function appendObservedAddressFact(facts: FactRow[], row: CombinedClientRow): void {
+  const hasDistinctObserved =
+    row.observedIps.length > 0 &&
+    (!row.client || row.observedIps.some((ip) => !row.currentIps.includes(ip)));
+  if (hasDistinctObserved) {
+    facts.push({
+      label: row.client ? "Observed addresses (logs)" : "Observed addresses",
+      value: row.observedIps.join(", "),
+    });
+  } else if (!row.client) {
+    facts.push({ label: "Addresses", value: "—" });
+  }
+}
+
 function buildClientFacts(
   row: CombinedClientRow,
   connection: ReturnType<typeof describeClientConnection>,
@@ -1223,30 +1255,8 @@ function buildClientFacts(
     facts.push({ label: "Hostname", value: escapeControl(client.hostname) });
   }
   if (row.mac) facts.push({ label: "MAC", value: <code>{escapeControl(row.mac)}</code> });
-  if (client) {
-    const connText = connection.connectionDetail
-      ? `${connection.connectionLabel} · ${connection.connectionDetail}`
-      : connection.connectionLabel;
-    facts.push({ label: "Connection", value: connText });
-    if (connection.uplinkLabel && !connection.uplinkTarget) {
-      facts.push({ label: "Uplink", value: connection.uplinkLabel });
-    }
-    facts.push({
-      label: "Current addresses",
-      value: row.currentIps.length > 0 ? row.currentIps.join(", ") : "None reported",
-    });
-  }
-  const hasDistinctObserved =
-    row.observedIps.length > 0 &&
-    (!client || row.observedIps.some((ip) => !row.currentIps.includes(ip)));
-  if (hasDistinctObserved) {
-    facts.push({
-      label: client ? "Observed addresses (logs)" : "Observed addresses",
-      value: row.observedIps.join(", "),
-    });
-  } else if (!client) {
-    facts.push({ label: "Addresses", value: "—" });
-  }
+  if (client) appendControllerClientFacts(facts, row.currentIps, connection);
+  appendObservedAddressFact(facts, row);
   if (client?.oui) facts.push({ label: "Vendor", value: escapeControl(client.oui) });
   if (client) {
     facts.push({

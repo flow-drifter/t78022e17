@@ -82,7 +82,7 @@ describe("Client writes reconciliation, safety guards, and effective inheritance
     await first.qc.invalidateQueries({ queryKey: ["unifi", "writes"] });
     expect(await within(settings).findByText("Read back on controller")).toBeInTheDocument();
     expect(aliasInput).toBeDisabled();
-    expect(api.calls.filter((c) => c.method === "GET" && c.path === "/unifi/clients").length).toBe(clientReadsBefore);
+    expect(api.calls.filter((c) => c.method === "GET" && c.path === "/unifi/clients")).toHaveLength(clientReadsBefore);
 
     // Seed a cached inventory entry for e2 in the same QueryClient to prove e1's refresh leaves e2 untouched.
     first.qc.setQueryData(["unifi", "clients", "e2"], [c2]);
@@ -138,7 +138,7 @@ describe("Client writes reconciliation, safety guards, and effective inheritance
     ];
     await first.qc.invalidateQueries({ queryKey: ["unifi", "writes"] });
     expect(await within(settings).findByText("Group rejected.")).toBeInTheDocument();
-    expect(api.calls.filter((c) => c.method === "GET" && c.path === "/unifi/clients").length).toBe(readsBeforeReject);
+    expect(api.calls.filter((c) => c.method === "GET" && c.path === "/unifi/clients")).toHaveLength(readsBeforeReject);
 
     // Remounting with already-confirmed historical receipts does NOT trigger repeated client inventory refreshes.
     first.unmount();
@@ -147,7 +147,7 @@ describe("Client writes reconciliation, safety guards, and effective inheritance
     const secondSettings = await findPanel("Settings");
     expect(await within(secondSettings).findByLabelText("UniFi client alias")).toHaveValue("Studio Laptop");
     await waitFor(() =>
-      expect(api.calls.filter((c) => c.method === "GET" && c.path === "/unifi/clients").length).toBe(
+      expect(api.calls.filter((c) => c.method === "GET" && c.path === "/unifi/clients")).toHaveLength(
         readsAtRemount + 2,
       ),
     );

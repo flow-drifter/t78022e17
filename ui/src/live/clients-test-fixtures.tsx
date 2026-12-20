@@ -25,7 +25,7 @@ export function renderLive(path: string) {
   return { qc, ...render(<LiveApp queryClient={qc} />) };
 }
 
-export async function findPanel(name: "Overview" | "Activity" | "Settings"): Promise<HTMLElement> {
+export function findPanel(name: "Overview" | "Activity" | "Settings"): Promise<HTMLElement> {
   return waitFor(() => {
     const el = document.querySelector(`[data-panel="${name}"]`);
     if (!(el instanceof HTMLElement)) throw new Error(`Missing panel ${name}`);

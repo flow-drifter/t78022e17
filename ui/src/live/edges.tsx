@@ -33,7 +33,6 @@ import {
   useControllers,
   useControllerStatus,
   useDismissNatCleanup,
-  useKnownDevices,
   useSaveController,
   useUnifiClients,
   useUnifiDevices,

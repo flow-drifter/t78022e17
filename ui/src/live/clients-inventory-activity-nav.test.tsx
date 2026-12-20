@@ -326,7 +326,7 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     await waitFor(() =>
       expect(api.calls.some((c) => c.path === "/logs/totals" && c.query.get("source_addr") === "192.0.2.91")).toBe(true),
     );
-    expect(api.calls.filter((c) => c.path.endsWith("/protection")).length).toBe(protCallsBefore);
+    expect(api.calls.filter((c) => c.path.endsWith("/protection"))).toHaveLength(protCallsBefore);
     logOnlyView.unmount();
   });
 
