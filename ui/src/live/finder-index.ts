@@ -324,7 +324,9 @@ const ALL_SYSTEM_DESCRIPTORS: readonly SettingDescriptor[] = [
       section: f.section,
       name: f.label,
       field: f.label,
-      ...(f.path === "crosscheck.group" ? { fallback: "Cross-check unsigned answers" } : {}),
+      ...(f.path.startsWith("crosscheck.") && f.path !== "crosscheck.enabled"
+        ? { fallback: "Cross-check unsigned answers" }
+        : {}),
       aliases: `${f.sectionTitle} ${f.path} ${f.aliases}`,
       detail: `Settings · ${f.sectionTitle}`,
     }),

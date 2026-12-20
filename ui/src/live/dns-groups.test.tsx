@@ -431,7 +431,7 @@ describe("live #1067 cross-check selection preservation and pause recovery", () 
     expect(screen.queryByRole("button", { name: "Apply Changes" })).not.toBeInTheDocument();
   });
 
-  it("keeps a deliberate replacement across a toggle round trip and clears stored group when saved off", async () => {
+  it("keeps a deliberate replacement across a toggle round trip and preserves stored group when saved off", async () => {
     const scenario = makeCrosscheckScenario();
 
     renderLive("/settings");
@@ -446,12 +446,12 @@ describe("live #1067 cross-check selection preservation and pause recovery", () 
     expect(await screen.findByText("Changes saved")).toBeInTheDocument();
     expect(scenario.putSettingsBodies.at(-1)).toEqual({ crosscheck: { group: "nextdns" } });
 
-    // Turning cross-checks off and saving clears stored group as well.
+    // Turning cross-checks off and saving preserves the stored group rather than wiping it.
     fireEvent.click(screen.getByRole("switch", { name: "Cross-check unsigned answers" }));
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     await waitFor(() => expect(scenario.state().crosscheckEnabled).toBe(false));
-    expect(scenario.state().crosscheckGroup).toBeNull();
-    expect(scenario.putSettingsBodies.at(-1)).toEqual({ crosscheck: { enabled: null, group: null } });
+    expect(scenario.state().crosscheckGroup).toBe("nextdns");
+    expect(scenario.putSettingsBodies.at(-1)).toEqual({ crosscheck: { enabled: null } });
 
     // From saved-disabled state, turning on, picking a group, then turning off without saving returns clean.
     const disabledToggle = screen.getByRole("switch", { name: "Cross-check unsigned answers" });

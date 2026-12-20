@@ -1153,7 +1153,7 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
 
     // Reloading adopts Core's newer value (360) and clears the conflict.
     fireEvent.click(within(alertBox).getByRole("button", { name: "Reload settings" }));
-    expect(screen.queryByText("Settings changed elsewhere")).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByText("Settings changed elsewhere")).not.toBeInTheDocument());
     expect(graceInput.value).toBe("360");
 
     // A second conflict can be resolved explicitly with "Save mine over it".

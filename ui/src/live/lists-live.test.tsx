@@ -951,7 +951,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
         path: "/settings",
         body: {
           version: "sv2",
-          stored: ["safety_checks"],
+          stored: ["safety_checks.privacy"],
           release_keys: ["RWKey1"],
           settings: {
             safety_checks: { security: ["warn-common"], privacy: ["warn-common"], mixed: [] },
@@ -1017,7 +1017,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     await waitFor(() => {
       const put = api.calls.find((c) => c.method === "PUT" && c.path === "/settings");
       expect(put?.body).toEqual({
-        safety_checks: { security: ["warn-common"], privacy: ["warn-common"], mixed: [] },
+        safety_checks: { privacy: ["warn-common"] },
       });
     });
   });

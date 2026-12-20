@@ -1,8 +1,15 @@
 import { useLayoutEffect, useState, type ReactNode } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { ArrowUpRight, ChartNoAxesCombined, Database, FileCheck, Filter, Globe, Network, Radar, ShieldCheck } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import { useOpenAlerts } from "@/api/queries/alerts";
-import { StaleSettings, useConfigIssues, useSaveSettings, useSettings } from "@/api/queries/core";
+import {
+  StaleSettings,
+  useConfigIssues,
+  useOnSettingsVersionAdvance,
+  useSaveSettings,
+  useSettings,
+} from "@/api/queries/core";
 import { useEntities } from "@/api/queries/entities";
 import {
   useDnssecQueue,
@@ -15,7 +22,8 @@ import type {
   Issue,
   SettingsView,
 } from "@/api/types";
-import { parseDuration } from "@/lib/format";
+import { formatExactDuration, parseCoreDuration, parseRetentionDuration } from "@/lib/duration";
+import { validateBindAddress } from "@/lib/ip";
 import { escapeControl } from "@/lib/text";
 import { CopyValue } from "../../console/copy";
 import { SETTING_DEFAULTS, corePortDefaults } from "./defaults";
@@ -34,11 +42,17 @@ import {
 } from "../../console/primitives";
 import { countLabel, fmt, type Go, type Page } from "../../console/routes";
 import { relativeTime } from "../../console/time";
-import { SettingsConflictBanner } from "./administration";
+import { SettingsConflictBanner, useSettingsConflictReload } from "./administration";
 import { classifyLiveDnsGroups } from "./dns-groups";
 import { NestedCreateDialog } from "./nested-create";
 import { useLiveSession } from "./provider";
-import { LiveSafetySettingsSection } from "./safety";
+import {
+  computePendingRestartSummary,
+  recordSavedRestartGuidance,
+  settingRequiresRestart,
+  useRecordedRestartGuidance,
+} from "./restart-guidance";
+import { LiveSafetySettingsSection, countSafetyOverrides, type SafetyDraft } from "./safety";
 import { mapWriteError } from "./write-feedback";
 
 export interface LiveSettingFieldMeta {
@@ -128,6 +142,34 @@ export const LIVE_SETTINGS_FIELDS: readonly LiveSettingFieldMeta[] = [
     aliases: "crosscheck group",
   },
   {
+    section: "crosscheck",
+    sectionTitle: "Independent DNS check",
+    path: "crosscheck.negative",
+    label: "Check negative answers",
+    aliases: "crosscheck independent dns nxdomain nodata negative",
+  },
+  {
+    section: "crosscheck",
+    sectionTitle: "Independent DNS check",
+    path: "crosscheck.sinkhole",
+    label: "Check sinkhole answers",
+    aliases: "crosscheck independent dns sinkhole block page",
+  },
+  {
+    section: "crosscheck",
+    sectionTitle: "Independent DNS check",
+    path: "crosscheck.dedupe_window",
+    label: "Cross-check repeat interval",
+    aliases: "crosscheck independent dns dedupe window repeat interval",
+  },
+  {
+    section: "crosscheck",
+    sectionTitle: "Independent DNS check",
+    path: "crosscheck.max_per_minute",
+    label: "Cross-checks per minute",
+    aliases: "crosscheck independent dns rate limit",
+  },
+  {
     section: "resolver",
     sectionTitle: "Core DNS",
     path: "resolver",
@@ -148,7 +190,22 @@ export const LIVE_SETTINGS_FIELDS: readonly LiveSettingFieldMeta[] = [
     label: "Metrics port",
     aliases: "prometheus port 9464",
   },
+  {
+    section: "metrics",
+    sectionTitle: "Metrics endpoint",
+    path: "metrics.bind",
+    label: "Metrics bind address",
+    aliases: "prometheus metrics bind address listener",
+  },
 ];
+
+const CROSSCHECK_SUB_FIELDS = [
+  "crosscheck.group",
+  "crosscheck.negative",
+  "crosscheck.sinkhole",
+  "crosscheck.dedupe_window",
+  "crosscheck.max_per_minute",
+] as const;
 
 type EditValue = string | boolean | null;
 
@@ -158,9 +215,20 @@ const SYSTEM_RESOLVER_SENTINEL = "$system";
 
 function formatRetentionInput(duration: string | undefined, fallback: string): string {
   const raw = duration ?? fallback;
-  const secs = parseDuration(raw);
-  if (secs !== null && secs > 0 && secs % 86400 === 0) {
-    return `${secs / 86400}d`;
+  const secs = parseCoreDuration(raw);
+  if (secs !== null && secs > 0) {
+    if (secs % 86_400 === 0) return `${secs / 86_400}d`;
+    return formatExactDuration(secs);
+  }
+  return raw;
+}
+
+function formatDedupeInput(duration: string | undefined, fallback: string): string {
+  const raw = duration ?? fallback;
+  const secs = parseCoreDuration(raw);
+  if (secs !== null && secs > 0) {
+    if (secs % 3600 === 0) return `${secs / 3600}h`;
+    return formatExactDuration(secs);
   }
   return raw;
 }
@@ -189,34 +257,33 @@ function readSettingValue(view: SettingsView, path: string): string | boolean {
       return s.dnssec?.audit?.enabled ?? true;
     case "dnssec.group":
       return s.dnssec?.group ?? "cloudflare";
-    case "dnssec.dedupe_window": {
-      const raw = s.dnssec?.dedupe_window ?? "1d";
-      const secs = parseDuration(raw);
-      return secs && secs % 3600 === 0 ? `${secs / 3600}h` : raw;
-    }
+    case "dnssec.dedupe_window":
+      return formatDedupeInput(s.dnssec?.dedupe_window, "24h");
     case "dnssec.max_per_minute":
       return String(s.dnssec?.max_per_minute ?? 120);
     case "crosscheck.enabled":
       return s.crosscheck?.enabled ?? false;
     case "crosscheck.group":
       return s.crosscheck?.group ?? "";
+    case "crosscheck.negative":
+      return s.crosscheck?.negative ?? true;
+    case "crosscheck.sinkhole":
+      return s.crosscheck?.sinkhole ?? true;
+    case "crosscheck.dedupe_window":
+      return formatDedupeInput(s.crosscheck?.dedupe_window, "24h");
+    case "crosscheck.max_per_minute":
+      return String(s.crosscheck?.max_per_minute ?? 60);
     case "resolver":
       return s.resolver && typeof s.resolver === "object" ? s.resolver.group : SYSTEM_RESOLVER_SENTINEL;
     case "metrics.enabled":
       return s.metrics?.enabled ?? false;
     case "metrics.port":
       return String(s.metrics?.port ?? corePortDefaults.metrics);
+    case "metrics.bind":
+      return s.metrics?.bind ?? "";
     default:
       return "";
   }
-}
-
-function normalizeDurationOrDays(raw: string): string | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  if (/^\d+$/.test(trimmed)) return `${Number(trimmed)}d`;
-  const secs = parseDuration(trimmed);
-  return secs !== null && secs > 0 ? trimmed : null;
 }
 
 function setNestedPath(target: Record<string, unknown>, path: string, value: unknown) {
@@ -266,57 +333,63 @@ function validateMetricsPort(
   return null;
 }
 
-const INTEGER_SETTING_PATHS = new Set([
-  "feeds.max_download_mib",
-  "feeds.max_per_provider",
-  "firewall.grace_s",
-  "dnssec.max_per_minute",
-  "metrics.port",
-]);
+const INTEGER_SETTING_BOUNDS: Record<string, { min: number; max: number; label: string }> = {
+  "feeds.max_download_mib": { min: 1, max: 4096, label: "Maximum download (MiB)" },
+  "feeds.max_per_provider": { min: 1, max: 1000, label: "Feeds per provider" },
+  "firewall.grace_s": { min: 0, max: 86_400, label: "Grace after DNS expiry" },
+  "dnssec.max_per_minute": { min: 1, max: 100_000, label: "Checks per minute" },
+  "crosscheck.max_per_minute": { min: 1, max: 100_000, label: "Cross-checks per minute" },
+  "metrics.port": { min: 0, max: 65_535, label: "Metrics port" },
+};
 
 function applyRetentionEdit(patch: Record<string, unknown>, errors: Record<string, string>, path: string, edit: string) {
-  const normalized = normalizeDurationOrDays(edit);
-  const secs = normalized ? parseDuration(normalized) : null;
-  if (!normalized || secs === null || secs < 3600 || secs > 366 * 86_400) {
-    errors[path] = "Enter a duration between 1h and 366d (for example 72h, 3d, or 60d).";
+  const parsed = parseRetentionDuration(edit);
+  if (!parsed || parsed.seconds < 3600 || parsed.seconds > 366 * 86_400) {
+    errors[path] = "Enter a Core duration between 1h and 366d (for example 72h, 3d, or 1d12h), or whole days.";
     return;
   }
-  setNestedPath(patch, path, normalized);
+  setNestedPath(patch, path, parsed.normalized);
 }
 
 function applyDedupeEdit(patch: Record<string, unknown>, errors: Record<string, string>, path: string, edit: string) {
   const text = edit.trim();
-  const secs = parseDuration(text);
+  const secs = parseCoreDuration(text);
   if (secs === null || secs < 60 || secs > 30 * 86_400) {
-    errors[path] = "Enter a duration between 1m and 30d (for example 24h).";
+    errors[path] = "Enter a Core duration between 1m and 30d (for example 24h or 1h30m).";
     return;
   }
   setNestedPath(patch, path, text);
 }
 
 function applyIntegerEdit(patch: Record<string, unknown>, errors: Record<string, string>, path: string, edit: string) {
+  const bounds = INTEGER_SETTING_BOUNDS[path];
+  if (!bounds) return;
   const trimmed = edit.trim();
-  if (path === "firewall.grace_s") {
-    if (!/^\d+$/.test(trimmed)) {
-      errors[path] = "Enter a whole number between 0 and 86,400 seconds.";
-      return;
-    }
-    const parsed = Number(trimmed);
-    if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > 86_400) {
-      errors[path] = "Grace after DNS expiry must be between 0 and 86,400 seconds.";
-      return;
-    }
-    setNestedPath(patch, path, parsed);
+  if (!/^\d+$/.test(trimmed)) {
+    errors[path] =
+      path === "firewall.grace_s"
+        ? "Enter a whole number between 0 and 86,400 seconds."
+        : `Enter a whole number between ${bounds.min} and ${bounds.max}.`;
     return;
   }
   const parsed = Number(trimmed);
-  if (!trimmed || !Number.isInteger(parsed)) {
-    errors[path] = "Enter a whole number.";
-  } else if (path === "metrics.port" && (parsed < 0 || parsed > 65535)) {
-    errors[path] = "Metrics port must be between 0 and 65535.";
-  } else {
-    setNestedPath(patch, path, parsed);
+  if (!Number.isSafeInteger(parsed) || parsed < bounds.min || parsed > bounds.max) {
+    errors[path] =
+      path === "firewall.grace_s"
+        ? "Grace after DNS expiry must be between 0 and 86,400 seconds."
+        : `${bounds.label} must be between ${bounds.min} and ${bounds.max}.`;
+    return;
   }
+  setNestedPath(patch, path, parsed);
+}
+
+function applyBindEdit(patch: Record<string, unknown>, errors: Record<string, string>, path: string, edit: string) {
+  const res = validateBindAddress(edit);
+  if (!res.ok) {
+    errors[path] = res.error;
+    return;
+  }
+  setNestedPath(patch, path, res.value);
 }
 
 function applySettingEdit(patch: Record<string, unknown>, errors: Record<string, string>, path: string, edit: EditValue) {
@@ -326,9 +399,11 @@ function applySettingEdit(patch: Record<string, unknown>, errors: Record<string,
   }
   if (path === "retention.short_term" || path === "retention.long_term") {
     applyRetentionEdit(patch, errors, path, String(edit));
-  } else if (path === "dnssec.dedupe_window") {
+  } else if (path === "dnssec.dedupe_window" || path === "crosscheck.dedupe_window") {
     applyDedupeEdit(patch, errors, path, String(edit));
-  } else if (INTEGER_SETTING_PATHS.has(path)) {
+  } else if (path === "metrics.bind") {
+    applyBindEdit(patch, errors, path, String(edit));
+  } else if (Object.hasOwn(INTEGER_SETTING_BOUNDS, path)) {
     applyIntegerEdit(patch, errors, path, String(edit));
   } else {
     setNestedPath(patch, path, edit);
@@ -437,11 +512,6 @@ function buildSettingsPatch(
 
   for (const [path, edit] of Object.entries(edits)) {
     applySettingEdit(patch, errors, path, edit);
-  }
-  const crosscheckEnabled = Boolean(resolveEffectiveSetting(view, edits, "crosscheck.enabled"));
-  const crosscheckPatch = patch.crosscheck;
-  if (!crosscheckEnabled && crosscheckPatch && typeof crosscheckPatch === "object" && !Array.isArray(crosscheckPatch)) {
-    (crosscheckPatch as Record<string, unknown>).group = null;
   }
   return { patch, errors };
 }
@@ -781,7 +851,19 @@ function CrosscheckPausedBanner({
   );
 }
 
-function DnssecActivityCard() {
+function renderCrosscheckState(enabled: boolean, paused: boolean): ReactNode {
+  if (!enabled) return <State tone="gray">Off</State>;
+  if (paused) return <State tone="amber">Paused (overlap)</State>;
+  return <State tone="green">Ready</State>;
+}
+
+function DnssecActivityCard({
+  crosscheckEnabled,
+  crosscheckPaused,
+}: Readonly<{
+  crosscheckEnabled: boolean;
+  crosscheckPaused: boolean;
+}>) {
   const [outcome, setOutcome] = useState<DnssecOutcomeFilter>("all");
   const queueQuery = useDnssecQueue();
   const resultsQuery = useRecentDnssecResults(outcome, 15);
@@ -801,7 +883,7 @@ function DnssecActivityCard() {
             { label: "Independent check queue", value: fmt(q.crosscheck_depth) },
             {
               label: "Independent checks",
-              value: q.crosscheck_paused ? <State tone="amber">Paused (overlap)</State> : "Ready",
+              value: renderCrosscheckState(crosscheckEnabled, q.crosscheck_paused || crosscheckPaused),
             },
           ]}
         />
@@ -867,8 +949,128 @@ function DnssecActivityCard() {
   );
 }
 
+function CrosscheckOptionFields({
+  ctx,
+  crosscheckGroup,
+  crosscheckOptions,
+  unavailable,
+  onCreateGroup,
+}: Readonly<{
+  ctx: SettingsFormCtx;
+  crosscheckGroup: string;
+  crosscheckOptions: { value: string; label: string }[];
+  unavailable: (id: string) => string | undefined;
+  onCreateGroup: (req: Dependency) => void;
+}>) {
+  return (
+    <>
+      {ctx.showField("crosscheck.group") && (
+        <div>
+          <InheritedField
+            inline
+            label="Independent upstream group"
+            description="Choose an encrypted group independent of every device forwarding path."
+            reset={ctx.resetAction("crosscheck.group")}
+          >
+            <Choice
+              label="Independent upstream group"
+              inherited="Select a group"
+              value={crosscheckGroup}
+              edited={ctx.isDirty("crosscheck.group")}
+              options={crosscheckOptions}
+              unavailable={unavailable}
+              create={{ page: "groups", open: onCreateGroup, encrypted: true, independent: true }}
+              onChange={(v) => ctx.updateField("crosscheck.group", v)}
+            />
+          </InheritedField>
+          <SettingFieldError message={ctx.fieldErrors["crosscheck.group"]} />
+        </div>
+      )}
+      {ctx.showField("crosscheck.negative") && (
+        <InheritedField
+          inline
+          label="Check negative answers"
+          help="Cross-check unsigned NXDOMAIN and NODATA replies with the independent group."
+          baseline="Enabled"
+          reset={ctx.resetAction("crosscheck.negative")}
+        >
+          <Toggle
+            label="Check negative answers"
+            value={Boolean(ctx.effectiveValue("crosscheck.negative"))}
+            edited={ctx.isDirty("crosscheck.negative")}
+            onChange={(v) => ctx.updateField("crosscheck.negative", v)}
+          />
+        </InheritedField>
+      )}
+      {ctx.showField("crosscheck.sinkhole") && (
+        <InheritedField
+          inline
+          label="Check sinkhole answers"
+          help="Cross-check unsigned replies that point to an unspecified or sinkhole address."
+          baseline="Enabled"
+          reset={ctx.resetAction("crosscheck.sinkhole")}
+        >
+          <Toggle
+            label="Check sinkhole answers"
+            value={Boolean(ctx.effectiveValue("crosscheck.sinkhole"))}
+            edited={ctx.isDirty("crosscheck.sinkhole")}
+            onChange={(v) => ctx.updateField("crosscheck.sinkhole", v)}
+          />
+        </InheritedField>
+      )}
+      {ctx.showField("crosscheck.dedupe_window") && (
+        <div>
+          <InheritedField
+            inline
+            label="Cross-check repeat interval"
+            help="How long Core reuses an independent check for the same name (1m to 30d, default 24h)."
+            baseline="24h"
+            reset={ctx.resetAction("crosscheck.dedupe_window")}
+          >
+            <SettingInput
+              aria-label="Cross-check repeat interval"
+              spellCheck={false}
+              required={ctx.edits["crosscheck.dedupe_window"] !== null}
+              placeholder={ctx.edits["crosscheck.dedupe_window"] === null ? "Picket default (24h)" : "24h"}
+              value={String(ctx.currentValue("crosscheck.dedupe_window"))}
+              {...editMark(ctx.isDirty("crosscheck.dedupe_window"))}
+              onChange={(e) => ctx.updateField("crosscheck.dedupe_window", e.target.value)}
+            />
+          </InheritedField>
+          <SettingFieldError message={ctx.fieldErrors["crosscheck.dedupe_window"]} />
+        </div>
+      )}
+      {ctx.showField("crosscheck.max_per_minute") && (
+        <div>
+          <InheritedField
+            inline
+            label="Cross-checks per minute"
+            help="Maximum independent DNS cross-checks per minute (1 to 100000)."
+            baseline="60"
+            reset={ctx.resetAction("crosscheck.max_per_minute")}
+          >
+            <SettingInput
+              aria-label="Cross-checks per minute"
+              type="number"
+              min={1}
+              max={100000}
+              required={ctx.edits["crosscheck.max_per_minute"] !== null}
+              placeholder={ctx.edits["crosscheck.max_per_minute"] === null ? "Picket default" : undefined}
+              value={String(ctx.currentValue("crosscheck.max_per_minute"))}
+              {...editMark(ctx.isDirty("crosscheck.max_per_minute"))}
+              onChange={(e) => ctx.updateField("crosscheck.max_per_minute", e.target.value)}
+            />
+          </InheritedField>
+          <SettingFieldError message={ctx.fieldErrors["crosscheck.max_per_minute"]} />
+        </div>
+      )}
+    </>
+  );
+}
+
 function CrosscheckSettingsSection({
   ctx,
+  overridesOnly,
   crosscheckEnabled,
   savedCrosscheckEnabled,
   crosscheckGroup,
@@ -881,6 +1083,7 @@ function CrosscheckSettingsSection({
   go,
 }: Readonly<{
   ctx: SettingsFormCtx;
+  overridesOnly: boolean;
   crosscheckEnabled: boolean;
   savedCrosscheckEnabled: boolean;
   crosscheckGroup: string;
@@ -892,8 +1095,10 @@ function CrosscheckSettingsSection({
   pausedAlert: { id: number; title: string } | undefined;
   go: Go;
 }>) {
-  if (!ctx.showSection(["crosscheck.enabled", "crosscheck.group"])) return null;
-  const showGroup = crosscheckEnabled && ctx.showField("crosscheck.group");
+  if (!ctx.showSection(["crosscheck.enabled", ...CROSSCHECK_SUB_FIELDS])) return null;
+  const showOptions = crosscheckEnabled || overridesOnly;
+  const hasHiddenStored =
+    !showOptions && CROSSCHECK_SUB_FIELDS.some((p) => ctx.isOverridden(p) || ctx.isDirty(p));
   return (
     <section id="settings-crosscheck">
       <h2>
@@ -918,10 +1123,10 @@ function CrosscheckSettingsSection({
             onChange={(v) => {
               if (!v) {
                 const changes: Array<[string, EditValue | undefined]> = [
-                  ["crosscheck.enabled", ctx.stored.has("crosscheck.enabled") ? null : false],
+                  ["crosscheck.enabled", savedCrosscheckEnabled && ctx.stored.has("crosscheck.enabled") ? null : false],
                 ];
-                if (!savedCrosscheckEnabled) {
-                  changes.push(["crosscheck.group", undefined]);
+                if (!savedCrosscheckEnabled && !overridesOnly) {
+                  for (const sub of CROSSCHECK_SUB_FIELDS) changes.push([sub, undefined]);
                 }
                 ctx.updateFields(changes);
               } else {
@@ -931,27 +1136,20 @@ function CrosscheckSettingsSection({
           />
         </InheritedField>
       )}
-      {showGroup && (
-        <div>
-          <InheritedField
-            inline
-            label="Independent upstream group"
-            description="Choose an encrypted group independent of every device forwarding path."
-            reset={ctx.resetAction("crosscheck.group")}
-          >
-            <Choice
-              label="Independent upstream group"
-              inherited="Select a group"
-              value={crosscheckGroup}
-              edited={ctx.isDirty("crosscheck.group")}
-              options={crosscheckOptions}
-              unavailable={unavailable}
-              create={{ page: "groups", open: onCreateGroup, encrypted: true, independent: true }}
-              onChange={(v) => ctx.updateField("crosscheck.group", v)}
-            />
-          </InheritedField>
-          <SettingFieldError message={ctx.fieldErrors["crosscheck.group"]} />
-        </div>
+      {hasHiddenStored && (
+        <p className="muted">
+          Stored independent check options are preserved while off. Re-enable or switch to Overrides only to edit or
+          reset them.
+        </p>
+      )}
+      {showOptions && (
+        <CrosscheckOptionFields
+          ctx={ctx}
+          crosscheckGroup={crosscheckGroup}
+          crosscheckOptions={crosscheckOptions}
+          unavailable={unavailable}
+          onCreateGroup={onCreateGroup}
+        />
       )}
     </section>
   );
@@ -961,20 +1159,27 @@ function MetricsSettingsSection({
   ctx,
   metricsEnabled,
   metricsUrl,
+  pendingRestart,
   restartWarning,
 }: Readonly<{
   ctx: SettingsFormCtx;
   metricsEnabled: boolean;
   metricsUrl: string | null | undefined;
+  pendingRestart: boolean;
   restartWarning: ReactNode;
 }>) {
-  if (!ctx.showSection(["metrics.enabled", "metrics.port"])) return null;
+  if (!ctx.showSection(["metrics.enabled", "metrics.port", "metrics.bind"])) return null;
   return (
     <section id="settings-metrics">
       <h2>
         <ChartNoAxesCombined size={16} aria-hidden />
         Metrics endpoint
       </h2>
+      {pendingRestart && (
+        <Note severity="warning" title="Restart Core to apply metrics changes">
+          <p>Saved metrics listener settings are not active yet. Restart Core to apply them.</p>
+        </Note>
+      )}
       {ctx.showField("metrics.enabled") && (
         <InheritedField
           inline
@@ -1018,6 +1223,27 @@ function MetricsSettingsSection({
           <SettingFieldError message={ctx.fieldErrors["metrics.port"]} />
         </div>
       )}
+      {ctx.showField("metrics.bind") && (
+        <div>
+          <InheritedField
+            inline
+            label="Metrics bind address"
+            help="Single unicast IP on Core to bind metrics to. Leave blank to bind on all addresses. Applies after Core restarts."
+            baseline="All addresses"
+            reset={ctx.resetAction("metrics.bind")}
+          >
+            <SettingInput
+              aria-label="Metrics bind address"
+              spellCheck={false}
+              placeholder="All addresses"
+              value={String(ctx.currentValue("metrics.bind"))}
+              {...editMark(ctx.isDirty("metrics.bind"))}
+              onChange={(e) => ctx.updateField("metrics.bind", e.target.value)}
+            />
+          </InheritedField>
+          <SettingFieldError message={ctx.fieldErrors["metrics.bind"]} />
+        </div>
+      )}
       {metricsUrl && (
         <div className="subscription">
           <small>Running metrics endpoint</small>
@@ -1052,8 +1278,10 @@ function SettingsEditor({
   revealSeq?: number;
   go: Go;
 }>) {
+  const qc = useQueryClient();
   const { identity, notify } = useLiveSession();
   const saveSettings = useSaveSettings();
+  const recordedRestart = useRecordedRestartGuidance(identity?.started_at);
   const groupsQuery = useEntities("upstream-groups");
   const upstreamsQuery = useEntities("upstreams");
   const proxiesQuery = useEntities("proxies");
@@ -1068,9 +1296,16 @@ function SettingsEditor({
   const [saveError, setSaveError] = useState("");
   const [conflict, setConflict] = useState<StaleSettings | null>(null);
   const [nestedReq, setNestedReq] = useState<Dependency | null>(null);
+  const [safetyDraft, setSafetyDraft] = useState<SafetyDraft>({});
+
+  useOnSettingsVersionAdvance((prev, next) => {
+    setEditBaseVersion((cur) => (cur === prev ? next : cur));
+  });
 
   useLayoutEffect(() => {
-    if (section && !field) document.getElementById(`settings-${section}`)?.scrollIntoView({ block: "start" });
+    if (!section || field) return;
+    const el = document.getElementById(`settings-${section}`);
+    if (el && typeof el.scrollIntoView === "function") el.scrollIntoView({ block: "start" });
   }, [section, field]);
 
   const stored = new Set(view.stored);
@@ -1116,21 +1351,32 @@ function SettingsEditor({
   const nextMetricsPort = Number(String(effectiveValue("metrics.port")).trim());
   const metricsPortEffectiveChanged =
     isDirty("metrics.port") && (!Number.isInteger(nextMetricsPort) || nextMetricsPort !== savedMetricsPort);
+  const savedMetricsBind = view.settings.metrics?.bind ?? "";
+  const nextMetricsBind = String(effectiveValue("metrics.bind")).trim();
+  const metricsBindEffectiveChanged = isDirty("metrics.bind") && nextMetricsBind !== savedMetricsBind;
   const metricsChanged =
     metricsEnabled !== savedMetricsEnabled ||
-    ((savedMetricsEnabled || metricsEnabled) && metricsPortEffectiveChanged);
+    ((savedMetricsEnabled || metricsEnabled) && (metricsPortEffectiveChanged || metricsBindEffectiveChanged));
+  const pendingRestart = computePendingRestartSummary(view, identity, recordedRestart);
 
-  const overrideCount = LIVE_SETTINGS_FIELDS.filter(
-    (f) => (f.path !== "crosscheck.group" || crosscheckEnabled) && isOverridden(f.path),
-  ).length;
+  const safetyDirty = Object.keys(safetyDraft).length > 0;
+  const overrideCount =
+    LIVE_SETTINGS_FIELDS.filter((f) => isOverridden(f.path)).length + countSafetyOverrides(safetyDraft, stored);
   const dirty = Object.keys(edits).some((k) => isDirty(k));
 
-  function clearEdits() {
+  function clearEditState() {
     setEdits({});
     setEditBaseVersion(null);
     setFieldErrors({});
     setSaveError("");
     setConflict(null);
+  }
+
+  const conflictReload = useSettingsConflictReload(clearEditState);
+
+  function clearEdits() {
+    conflictReload.clearReloadError();
+    clearEditState();
   }
 
   function clearError(path: string) {
@@ -1140,6 +1386,7 @@ function SettingsEditor({
   }
 
   function updateFields(changes: ReadonlyArray<[string, EditValue | undefined]>) {
+    conflictReload.clearReloadError();
     setConflict(null);
     setSaveError("");
     for (const [path] of changes) clearError(path);
@@ -1183,7 +1430,7 @@ function SettingsEditor({
 
   const restartWarning = metricsChanged ? (
     <Note severity="warning" title="Restart required for metrics changes">
-      <p>Enabling, disabling or changing the metrics port takes effect after Core restarts.</p>
+      <p>Enabling, disabling or changing the metrics port or bind address takes effect after Core restarts.</p>
     </Note>
   ) : null;
 
@@ -1199,19 +1446,27 @@ function SettingsEditor({
       setFieldErrors(errors);
       throw new Error(Object.values(errors)[0] ?? "Check the highlighted settings.");
     }
+    const restartPaths = (["metrics.enabled", "metrics.port", "metrics.bind"] as const).filter(
+      (path) => isDirty(path) && settingRequiresRestart(path, savedMetricsEnabled, metricsEnabled),
+    );
     setFieldErrors({});
+    conflictReload.clearReloadError();
     setConflict(null);
     try {
       await saveSettings.mutateAsync({
         patch,
         baseVersion: overwrite ? undefined : (editBaseVersion ?? view.version),
       });
+      if (restartPaths.length > 0) {
+        recordSavedRestartGuidance(qc, identity?.started_at, { restartPaths });
+      }
       clearEdits();
       notify(metricsChanged ? "Changes saved · restart Core to apply metrics changes" : "Changes saved");
     } catch (e) {
       const mapped = mapWriteError(e);
       if (Object.keys(mapped.fields).length > 0) setFieldErrors(mapped.fields);
       if (mapped.staleSettings) {
+        conflictReload.clearReloadError();
         setConflict(mapped.staleSettings);
         return;
       }
@@ -1272,14 +1527,16 @@ function SettingsEditor({
             <SettingsConflictBanner
               conflict={conflict}
               saving={saveSettings.isPending}
+              reloading={conflictReload.reloading}
+              reloadError={conflictReload.reloadError}
               warnings={restartWarning}
-              onReload={clearEdits}
+              onReload={() => void conflictReload.reloadSettings()}
               onOverwrite={handleOverwrite}
             />
           )
         }
       >
-        {overridesOnly && overrideCount === 0 && !dirty && (
+        {overridesOnly && overrideCount === 0 && !dirty && !safetyDirty && (
           <Note title="All settings are using Core defaults">
             <p>No overrides are currently stored.</p>
             <div className="live-banner-actions">
@@ -1301,6 +1558,7 @@ function SettingsEditor({
         />
         <CrosscheckSettingsSection
           ctx={ctx}
+          overridesOnly={overridesOnly}
           crosscheckEnabled={crosscheckEnabled}
           savedCrosscheckEnabled={savedCrosscheckEnabled}
           crosscheckGroup={crosscheckGroup}
@@ -1352,14 +1610,16 @@ function SettingsEditor({
           ctx={ctx}
           metricsEnabled={metricsEnabled}
           metricsUrl={identity?.services.metrics}
+          pendingRestart={pendingRestart.metricsPending}
           restartWarning={restartWarning}
         />
       </InlineEdit>
       <NestedCreateDialog request={nestedReq} onClose={() => setNestedReq(null)} />
-      <DnssecActivityCard />
-      <div id="settings-safety">
-        <LiveSafetySettingsSection go={go} />
-      </div>
+      <DnssecActivityCard
+        crosscheckEnabled={savedCrosscheckEnabled}
+        crosscheckPaused={view.crosscheck_paused}
+      />
+      <LiveSafetySettingsSection go={go} overridesOnly={overridesOnly} onDraftChange={setSafetyDraft} />
     </div>
   );
 }
