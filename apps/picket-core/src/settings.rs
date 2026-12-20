@@ -451,7 +451,7 @@ impl Default for FeedsSettings {
     fn default() -> Self {
         Self {
             max_download_mib: 256,
-            max_per_provider: 50,
+            max_per_provider: 100,
         }
     }
 }

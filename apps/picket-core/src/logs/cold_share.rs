@@ -45,7 +45,7 @@ pub const WINDOW: jiff::SignedDuration = jiff::SignedDuration::from_hours(24);
 /// How often the share is checked.
 pub const EVERY: Duration = Duration::from_secs(3600);
 /// Most feeds one bundle's details list (README §2 Bounded; a bundle has far fewer).
-const MAX_FEEDS: i64 = 1_000;
+const MAX_FEEDS: i64 = 2_000;
 
 /// "Is this a cold block": `reason.cold` true, read only from valid JSON.
 const COLD: &str = "(CASE WHEN json_valid(e.reason_json) THEN json_extract(e.reason_json, '$.cold') END) = 1";

@@ -102,10 +102,11 @@ pub fn max_entities(kind: EntityKind) -> usize {
         EntityKind::Edge => MAX_ENTITIES,
         EntityKind::Proxy | EntityKind::Profile | EntityKind::UpstreamGroup => 256,
         EntityKind::Upstream | EntityKind::Bundle | EntityKind::Secret => 512,
-        EntityKind::ForwardZone | EntityKind::Feed => 1024,
-        // 256, plus one per feed (1,024): an `http` provider is one URL, so each feed of its
+        EntityKind::ForwardZone => 1024,
+        EntityKind::Feed => 2048,
+        // 256, plus one per feed (2,048): an `http` provider is one URL, so each feed of its
         // own URL takes a provider of its own.
-        EntityKind::FeedProvider => 1280,
+        EntityKind::FeedProvider => 2304,
         EntityKind::LookupProvider | EntityKind::SqsQueue => 64,
         EntityKind::TrustStore => super::trust::MAX_STORES,
         EntityKind::Settings => 1,
