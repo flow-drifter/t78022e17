@@ -148,6 +148,20 @@ fn as_count(n: usize) -> u64 {
     u64::try_from(n).unwrap_or(u64::MAX)
 }
 
+fn merge_waiting_reason(current: &mut Option<WaitingReason>, candidate: WaitingReason) {
+    let rank = |reason: WaitingReason| match reason {
+        WaitingReason::InvalidCredentials => 5,
+        WaitingReason::CircuitOpen => 4,
+        WaitingReason::UpstreamUnreachable => 3,
+        WaitingReason::RateLimited => 2,
+        WaitingReason::ProviderBusy => 1,
+        _ => 0,
+    };
+    if current.is_none_or(|existing| rank(candidate) > rank(existing)) {
+        *current = Some(candidate);
+    }
+}
+
 async fn rows(s: &AppState, table: &'static str) -> anyhow::Result<Counts> {
     let lookup = table == "lookup_queue";
     let now = if lookup { s.lookups.now() } else { s.clock.now() };
@@ -230,7 +244,7 @@ async fn rows(s: &AppState, table: &'static str) -> anyhow::Result<Counts> {
             None
         };
         if let Some(reason) = held {
-            out.waiting = Some(reason);
+            merge_waiting_reason(&mut out.waiting, reason);
             out.delayed += total;
         } else {
             out.ready += ready;
@@ -246,7 +260,7 @@ async fn rows(s: &AppState, table: &'static str) -> anyhow::Result<Counts> {
             out.next_retry = Some(t);
         }
         if offline {
-            out.waiting = Some(WaitingReason::UpstreamUnreachable);
+            merge_waiting_reason(&mut out.waiting, WaitingReason::UpstreamUnreachable);
         }
     }
     if out.waiting.is_none() && out.retries > 0 {
@@ -339,4 +353,29 @@ pub async fn drops(
             Ok(table)
         })
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_waiting_reason_preserves_higher_severity_across_providers() {
+        let mut waiting = None;
+        merge_waiting_reason(&mut waiting, WaitingReason::InvalidCredentials);
+        merge_waiting_reason(&mut waiting, WaitingReason::RateLimited);
+        merge_waiting_reason(&mut waiting, WaitingReason::ProviderBusy);
+        merge_waiting_reason(&mut waiting, WaitingReason::CircuitOpen);
+        merge_waiting_reason(&mut waiting, WaitingReason::UpstreamUnreachable);
+        assert_eq!(waiting, Some(WaitingReason::InvalidCredentials));
+
+        let mut reverse = None;
+        merge_waiting_reason(&mut reverse, WaitingReason::ProviderBusy);
+        merge_waiting_reason(&mut reverse, WaitingReason::RateLimited);
+        assert_eq!(reverse, Some(WaitingReason::RateLimited));
+        merge_waiting_reason(&mut reverse, WaitingReason::CircuitOpen);
+        assert_eq!(reverse, Some(WaitingReason::CircuitOpen));
+        merge_waiting_reason(&mut reverse, WaitingReason::InvalidCredentials);
+        assert_eq!(reverse, Some(WaitingReason::InvalidCredentials));
+    }
 }

@@ -395,15 +395,69 @@ fn in_window_hists(
     st.query_map(params![id, from_ms, to_ms], hist_row)?.collect()
 }
 
-/// The time a heartbeat value at `ts` covers: from the previous sample of the same boot, or
-/// from the process start for a boot's first sample.
+fn next_sample_after(c: &Connection, edge: &str, to_ms: i64) -> rusqlite::Result<Option<(i64, String, i64)>> {
+    c.prepare_cached(
+        "SELECT ts, boot, up_ms FROM samples WHERE edge_id = ?1 AND ts > ?2 ORDER BY ts ASC LIMIT 1",
+    )?
+    .query_row(params![edge, to_ms], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+    .optional()
+}
+
+fn next_point_after(c: &Connection, id: i64, to_ms: i64) -> rusqlite::Result<Option<(i64, f64)>> {
+    c.prepare_cached("SELECT ts, value FROM points WHERE series_id = ?1 AND ts > ?2 ORDER BY ts ASC LIMIT 1")?
+        .query_row(params![id, to_ms], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()
+}
+
+/// The time a sample value at `ts` covers: from the previous strictly earlier sample of the same
+/// boot, or from the process start for a boot's first sample.
 fn covered(samples: &[(i64, String, i64)], ts: i64) -> Option<(i64, String)> {
     let i = samples.binary_search_by_key(&ts, |s| s.0).ok()?;
     let (_, boot, up) = &samples[i];
-    match samples[..i].iter().rev().find(|s| s.1 == *boot) {
+    match samples[..i].iter().rev().find(|s| s.1 == *boot && s.0 < ts) {
         Some(prev) => Some((prev.0, boot.clone())),
         None => Some((ts - up, boot.clone())),
     }
+}
+
+fn is_core_cpu_series(name: &str) -> bool {
+    matches!(name, "core_host_cpu_busy_ratio" | "core_cpu_ms")
+}
+
+/// Spans for Core's paired host and process CPU series (`core_host_cpu_busy_ratio` and
+/// `core_cpu_ms`). Both are written in the same transaction as Core's `samples` row, so
+/// aggregating them over identical `[prev_sample_ts, ts]` spans gives comparable step coverage.
+fn core_cpu_spans(c: &Connection, kind: Kind, id: i64, grid: Grid) -> rusqlite::Result<Vec<Span>> {
+    let from = grid.start_ms;
+    let to = grid.end_ms();
+    let mut smp = samples(c, "", from, to)?;
+    if let Some(after) = next_sample_after(c, "", to)? {
+        smp.push(after);
+    }
+    let mut pts = in_window_points(c, id, from, to)?;
+    if let Some(after) = next_point_after(c, id, to)? {
+        pts.push(after);
+    }
+    let mut spans = Vec::new();
+    for (ts, v) in pts {
+        let Some((start, _)) = covered(&smp, ts) else {
+            continue;
+        };
+        if ts > to && start >= to {
+            continue;
+        }
+        let add = match kind {
+            Kind::CoreGauge => Add::Gauge(v),
+            Kind::CoreCounter => Add::Count(v.max(0.0)),
+            _ => continue,
+        };
+        spans.push(Span {
+            from_ms: start,
+            to_ms: ts,
+            add,
+        });
+    }
+    Ok(spans)
 }
 
 /// The spans one heartbeat series of one edge adds. A running total's count is its difference
@@ -678,6 +732,17 @@ pub fn chart_span(
                             for (k, a) in t.iter_mut().enumerate() {
                                 *a += h.bucket(k) as f64;
                             }
+                        }
+                    }
+                    Kind::CoreCounter | Kind::CoreGauge if is_core_cpu_series(&req.name) => {
+                        let mut acc = Acc::new(grid.n);
+                        for sp in core_cpu_spans(c, kind, *id, grid)? {
+                            acc.add(&grid, &sp);
+                        }
+                        if kind == Kind::CoreCounter {
+                            sum_into(&mut values, &acc.counts);
+                        } else {
+                            sum_into(&mut values, &acc.gauge_values());
                         }
                     }
                     Kind::CoreCounter | Kind::CoreGauge => {
@@ -1063,5 +1128,282 @@ mod tests {
         assert_eq!(s, vec![(0, 0.25), (1, 0.5), (2, 0.25)]);
         assert!(g.spread(5000, 6000).is_empty());
         assert_eq!(g.spread(-1000, 1000), vec![(0, 0.5)]);
+    }
+
+    fn core_series(c: &Connection, name: &str) -> i64 {
+        c.execute("INSERT INTO series(name, labels_json) VALUES (?1, '{}')", [name])
+            .unwrap();
+        c.last_insert_rowid()
+    }
+
+    #[test]
+    fn core_host_and_process_cpu_aggregate_over_matching_intervals() {
+        let (_d, c) = metrics_db();
+        let host_id = core_series(&c, "core_host_cpu_busy_ratio");
+        let proc_id = core_series(&c, "core_cpu_ms");
+        let rss_id = core_series(&c, "core_rss");
+
+        // Three 5-minute (300 s) steps on a 2-core host:
+        // Step 0: early burst (first 30 s at 100% host / 60_000 ms Core = 100% of 2 cores),
+        //         remaining 9 intervals at 1% host / 0 ms Core.
+        // Step 1: late burst (first 9 intervals at 2% host / 0 ms Core, last 30 s at 52% host / 30_000 ms Core).
+        // Step 2: steady 20% host / 12_000 ms Core per 30 s, with RSS changing from 100 -> 250 MiB.
+        let step_ms = 300_000i64;
+        let start_ms = 1_800_000_000_000i64;
+        let end_ms = start_ms + 3 * step_ms;
+        let boot_start = start_ms - 60_000;
+
+        // Baseline sample at start_ms (boot b1).
+        c.execute(
+            "INSERT INTO samples(edge_id, ts, boot, up_ms) VALUES ('', ?1, 'b1', ?2)",
+            rusqlite::params![start_ms, start_ms - boot_start],
+        )
+        .unwrap();
+
+        for idx in 1..=30i64 {
+            let ts = start_ms + idx * 30_000;
+            let (host_busy, proc_ms, rss) = match idx {
+                1 => (1.0, 60_000.0, 100.0),
+                2..=10 => (0.01, 0.0, 110.0),
+                11..=19 => (0.02, 0.0, 120.0),
+                20 => (0.52, 30_000.0, 130.0),
+                21..=29 => (0.20, 12_000.0, 150.0),
+                _ => (0.20, 12_000.0, 250.0),
+            };
+            c.execute(
+                "INSERT INTO samples(edge_id, ts, boot, up_ms) VALUES ('', ?1, 'b1', ?2)",
+                rusqlite::params![ts, ts - boot_start],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO points(series_id, ts, value) VALUES (?1, ?2, ?3)",
+                rusqlite::params![host_id, ts, host_busy],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO points(series_id, ts, value) VALUES (?1, ?2, ?3)",
+                rusqlite::params![proc_id, ts, proc_ms],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO points(series_id, ts, value) VALUES (?1, ?2, ?3)",
+                rusqlite::params![rss_id, ts, rss],
+            )
+            .unwrap();
+        }
+
+        let span = ChartSpan {
+            start_ms,
+            step_s: 300,
+            n: 3,
+        };
+        let used = crate::web::range::RangeUsed::new(
+            crate::web::range::Range {
+                from: jiff::Timestamp::from_millisecond(start_ms).unwrap(),
+                to: jiff::Timestamp::from_millisecond(end_ms).unwrap(),
+            },
+            None,
+            false,
+        )
+        .step(300);
+        let chart = chart_span(
+            &c,
+            &[
+                "core_host_cpu_busy_ratio".into(),
+                "core_cpu_ms".into(),
+                "core_rss".into(),
+            ],
+            span,
+            &EdgeSel::All,
+            used,
+        )
+        .unwrap();
+
+        let line = |name: &str| -> Vec<Option<f64>> {
+            chart
+                .series
+                .iter()
+                .find(|l| l.name == name)
+                .unwrap()
+                .points
+                .iter()
+                .map(|p| p.1)
+                .collect()
+        };
+        let host = line("core_host_cpu_busy_ratio");
+        let proc = line("core_cpu_ms");
+        let rss = line("core_rss");
+
+        // Step 0: mean((1.0 + 9*0.01)/10) = 0.109, NOT the trailing 0.01; proc = 60_000 ms (10% of 2 cores).
+        assert!(
+            (host[0].unwrap() - 0.109).abs() < 1e-9,
+            "step 0 host {:?}",
+            host[0]
+        );
+        assert!(
+            (proc[0].unwrap() - 60_000.0).abs() < 1e-6,
+            "step 0 proc {:?}",
+            proc[0]
+        );
+        assert!(
+            proc[0].unwrap() / (step_ms as f64 * 2.0) <= host[0].unwrap(),
+            "process CPU share must not exceed averaged host CPU on early burst"
+        );
+
+        // Step 1: mean((9*0.02 + 0.52)/10) = 0.070, NOT the trailing 0.52; proc = 30_000 ms (5% of 2 cores).
+        assert!(
+            (host[1].unwrap() - 0.070).abs() < 1e-9,
+            "step 1 host {:?}",
+            host[1]
+        );
+        assert!(
+            (proc[1].unwrap() - 30_000.0).abs() < 1e-6,
+            "step 1 proc {:?}",
+            proc[1]
+        );
+
+        // Step 2: steady 0.20 host, 120_000 ms proc (20% of 2 cores).
+        assert!(
+            (host[2].unwrap() - 0.20).abs() < 1e-9,
+            "step 2 host {:?}",
+            host[2]
+        );
+        assert!(
+            (proc[2].unwrap() - 120_000.0).abs() < 1e-6,
+            "step 2 proc {:?}",
+            proc[2]
+        );
+
+        // Unrelated point-in-time CoreGauge (core_rss) keeps its last sample in each step.
+        assert_eq!(
+            rss[2],
+            Some(150.0),
+            "step 2 keeps last in-step sample before exclusive end"
+        );
+    }
+
+    #[test]
+    fn core_cpu_handles_boundary_straddles_missing_samples_and_restarts() {
+        let (_d, c) = metrics_db();
+        let host_id = core_series(&c, "core_host_cpu_busy_ratio");
+        let proc_id = core_series(&c, "core_cpu_ms");
+
+        let step_ms = 60_000i64;
+        let start_ms = 1_800_000_000_000i64;
+        // Two 60 s steps: [start, start+60s), [start+60s, start+120s).
+        // Samples straddle both left and right edges, with a missing core_cpu_ms sample and a restart:
+        // - b1 at start-10s (baseline)
+        // - b1 at start+20s: span [start-10s, start+20s] (30s, 20s inside step 0) -> host=0.60, proc=30_000
+        // - b1 at start+50s: span [start+20s, start+50s] (30s, inside step 0) -> host=0.30, proc MISSING (None)
+        // - b2 (restart!) at start+70s (up_ms=0): tick 0 baseline, no CPU points
+        // - b2 at start+100s (up_ms=30s): span [start+70s, start+100s] (30s, inside step 1) -> host=0.40, proc=15_000
+        // - b2 at start+130s (up_ms=60s, AFTER end_ms): span [start+100s, start+130s] (20s inside step 1) -> host=0.10, proc=9_000
+        let rows = [
+            (start_ms - 10_000, "b1", 10_000, None, None),
+            (start_ms + 20_000, "b1", 40_000, Some(0.60), Some(30_000.0)),
+            (start_ms + 50_000, "b1", 70_000, Some(0.30), None),
+            (start_ms + 70_000, "b2", 0, None, None),
+            (start_ms + 100_000, "b2", 30_000, Some(0.40), Some(15_000.0)),
+            (start_ms + 130_000, "b2", 60_000, Some(0.10), Some(9_000.0)),
+        ];
+        for (ts, boot, up, host, proc) in rows {
+            c.execute(
+                "INSERT INTO samples(edge_id, ts, boot, up_ms) VALUES ('', ?1, ?2, ?3)",
+                rusqlite::params![ts, boot, up],
+            )
+            .unwrap();
+            if let Some(h) = host {
+                c.execute(
+                    "INSERT INTO points(series_id, ts, value) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![host_id, ts, h],
+                )
+                .unwrap();
+            }
+            if let Some(p) = proc {
+                c.execute(
+                    "INSERT INTO points(series_id, ts, value) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![proc_id, ts, p],
+                )
+                .unwrap();
+            }
+        }
+
+        let span = ChartSpan {
+            start_ms,
+            step_s: 60,
+            n: 2,
+        };
+        let used = crate::web::range::RangeUsed::new(
+            crate::web::range::Range {
+                from: jiff::Timestamp::from_millisecond(start_ms).unwrap(),
+                to: jiff::Timestamp::from_millisecond(start_ms + 2 * step_ms).unwrap(),
+            },
+            None,
+            false,
+        )
+        .step(60);
+        let chart = chart_span(
+            &c,
+            &["core_host_cpu_busy_ratio".into(), "core_cpu_ms".into()],
+            span,
+            &EdgeSel::All,
+            used,
+        )
+        .unwrap();
+
+        let host = &chart.series[0].points;
+        let proc = &chart.series[1].points;
+
+        // Step 0: host weighted mean = (0.60*20s + 0.30*30s) / 50s = 0.42; proc = 30_000 * (20/30) = 20_000.
+        assert!(
+            (host[0].1.unwrap() - 0.42).abs() < 1e-9,
+            "step 0 host {:?}",
+            host[0]
+        );
+        assert!(
+            (proc[0].1.unwrap() - 20_000.0).abs() < 1e-6,
+            "step 0 proc {:?}",
+            proc[0]
+        );
+
+        // Step 1: tick 0 of b2 creates no span; b2 spans [70s, 100s] (30s) and [100s, 130s] (20s in step 1).
+        // host = (0.40*30s + 0.10*20s) / 50s = 0.28; proc = 15_000 + 9_000 * (20/30) = 21_000.
+        assert!(
+            (host[1].1.unwrap() - 0.28).abs() < 1e-9,
+            "step 1 host {:?}",
+            host[1]
+        );
+        assert!(
+            (proc[1].1.unwrap() - 21_000.0).abs() < 1e-6,
+            "step 1 proc {:?}",
+            proc[1]
+        );
+
+        // A step covering only [50s, 70s) where no CPU sample ends inside or spans it must remain
+        // None, never fabricated 0.0.
+        let used_only = crate::web::range::RangeUsed::new(
+            crate::web::range::Range {
+                from: jiff::Timestamp::from_millisecond(start_ms + 50_000).unwrap(),
+                to: jiff::Timestamp::from_millisecond(start_ms + 70_000).unwrap(),
+            },
+            None,
+            false,
+        )
+        .step(20);
+        let gap_span = ChartSpan {
+            start_ms: start_ms + 50_000,
+            step_s: 20,
+            n: 1,
+        };
+        let gap_chart = chart_span(
+            &c,
+            &["core_host_cpu_busy_ratio".into(), "core_cpu_ms".into()],
+            gap_span,
+            &EdgeSel::All,
+            used_only,
+        )
+        .unwrap();
+        assert_eq!(gap_chart.series[0].points[0].1, None);
+        assert_eq!(gap_chart.series[1].points[0].1, None);
     }
 }

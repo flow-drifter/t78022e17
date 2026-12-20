@@ -303,6 +303,19 @@ pub struct CpuBase {
     swap_seen: [std::sync::atomic::AtomicBool; 5],
 }
 
+impl CpuBase {
+    fn observe_cpu_ms(&self, sample: Option<u64>) -> Option<u64> {
+        let mut g = self.cpu_ms.lock().unwrap_or_else(PoisonError::into_inner);
+        match sample {
+            Some(now_ms) => g.replace(now_ms).map(|prev| now_ms.saturating_sub(prev)),
+            None => {
+                *g = None;
+                None
+            }
+        }
+    }
+}
+
 /// Appends present host swap gauges to `gauges` and removes any previously-published swap gauge
 /// from `counters` when it becomes unavailable (`None`), so Prometheus stops exporting stale
 /// values after a collection failure or `swapoff`.
@@ -346,13 +359,31 @@ fn sync_host_swap_gauges(
     }
 }
 
-/// Writes one sample's gauges, the CPU time used since the previous one, the lanes' depths and
-/// the job durations since the previous sample.
+/// Writes one sample's presence row, gauges, CPU time used since the previous sample, lane depths
+/// and job durations.
 pub async fn write(state: &AppState, base: &CpuBase) {
     let dir = state.data_dir.clone();
     let Ok(s) = tokio::task::spawn_blocking(move || sample(&dir)).await else {
+        let ts = state.clock.now().as_millisecond();
+        let boot = state.metrics.core_boot.clone();
+        let up = picket_api::duration::as_millis_i64(state.metrics.started.elapsed());
+        if let Err(e) = super::store::write_core_sample(
+            &state.metrics_db,
+            &state.metrics.series,
+            ts,
+            boot,
+            up,
+            Vec::new(),
+        )
+        .await
+        {
+            tracing::warn!(error = %e, "cannot store core's metrics sample");
+        }
         return;
     };
+    let sample_ts = state.clock.now().as_millisecond();
+    let boot = state.metrics.core_boot.clone();
+    let up = picket_api::duration::as_millis_i64(state.metrics.started.elapsed());
     let l = |extra: &[(&str, &str)]| super::labels("", extra);
     let mut gauges: Vec<(String, super::Labels, f64)> =
         vec![("core_disk_used".into(), l(&[]), s.disk_used as f64)];
@@ -425,6 +456,11 @@ pub async fn write(state: &AppState, base: &CpuBase) {
     sync_host_swap_gauges(&s.host, base, &state.metrics.counters, &mut gauges);
     if let Some(r) = state.metrics.cpu_ratio("", Some(&s.host)) {
         gauges.push(("core_host_cpu_busy_ratio".into(), l(&[]), r));
+    } else {
+        state
+            .metrics
+            .counters
+            .remove_gauge("core_host_cpu_busy_ratio", &l(&[]));
     }
     for (name, bytes) in &s.db {
         gauges.push(("db_bytes".into(), l(&[("db", name)]), *bytes as f64));
@@ -432,27 +468,27 @@ pub async fn write(state: &AppState, base: &CpuBase) {
     for (part, bytes) in STORE_PARTS.iter().zip(s.store) {
         gauges.push(("store_bytes".into(), l(&[("part", part)]), bytes as f64));
     }
-    state
-        .metrics
-        .gauges(&state.metrics_db, &state.clock, gauges)
-        .await;
-    if let Some(now) = s.cpu_ms {
-        let prev = base.cpu_ms.lock().ok().and_then(|mut g| g.replace(now));
-        if let Some(prev) = prev {
-            let used = now.saturating_sub(prev);
-            state
-                .metrics
-                .count(
-                    &state.metrics_db,
-                    vec![(
-                        "core_cpu_ms".into(),
-                        l(&[]),
-                        state.clock.now().as_millisecond(),
-                        used as f64,
-                    )],
-                )
-                .await;
-        }
+    for (name, labels, value) in &gauges {
+        state.metrics.counters.set_gauge(name, labels.clone(), *value);
+    }
+    let cpu_delta = base.observe_cpu_ms(s.cpu_ms);
+    let mut points = gauges;
+    if let Some(used) = cpu_delta {
+        let used = used as f64;
+        state.metrics.counters.add("core_cpu_ms", l(&[]), used);
+        points.push(("core_cpu_ms".into(), l(&[]), used));
+    }
+    if let Err(e) = super::store::write_core_sample(
+        &state.metrics_db,
+        &state.metrics.series,
+        sample_ts,
+        boot,
+        up,
+        points,
+    )
+    .await
+    {
+        tracing::warn!(error = %e, "cannot store core's metrics sample");
     }
     let jobs = state.metrics.jobs.take();
     if !jobs.is_empty() {
@@ -650,5 +686,27 @@ mod tests {
         assert_eq!(get("core_host_swap_size", Some("zram")), Some(0.0));
         assert_eq!(get("core_host_swap_used", Some("zram")), Some(0.0));
         assert_eq!(get("core_host_zram_mem_used", None), None);
+    }
+
+    #[test]
+    fn cpu_base_clears_on_unavailable_sample_and_reseeds_on_recovery() {
+        let base = CpuBase::default();
+        assert_eq!(
+            base.observe_cpu_ms(Some(1_000)),
+            None,
+            "first sample seeds baseline"
+        );
+        assert_eq!(base.observe_cpu_ms(Some(1_500)), Some(500));
+        assert_eq!(
+            base.observe_cpu_ms(None),
+            None,
+            "unavailable sample clears baseline"
+        );
+        assert_eq!(
+            base.observe_cpu_ms(Some(9_000)),
+            None,
+            "first sample after outage reseeds without lumping missing intervals"
+        );
+        assert_eq!(base.observe_cpu_ms(Some(9_250)), Some(250));
     }
 }
