@@ -356,12 +356,21 @@ check timer, and `unifi-core.service` are not restarted automatically during `in
 `picket-edge-helper dns-bypass on`, the local recovery when the edge is down
 (`docs/unifi-dns-redirection.md`), does not restore DNS through the gateway while this guard is
 active. Queries to the gateway reach UniFi's own resolver, and the guard blocks what it forwards:
-Layer 1 drops it in `*raw OUTPUT`, and Layer 2's SNAT exemption covers only Picket's user and
-DHCP, whatever Layer 1's mode. The guard keeps no exception for it, since a gateway resolver
-forwarding to any upstream is the egress it exists to block; `dns-bypass on` warns when it finds
-the guard's hooks. Until the edge is back, give clients an outside resolver (the network's DHCP
-DNS server), or lift the guard as below (`unprovision-unifi`, then `remove`) and provision it again
-afterwards.
+Layer 1 drops it in `*raw OUTPUT` (in enforce mode), and Layer 2's SNAT exemption covers only
+Picket's user and DHCP, whatever Layer 1's mode. The guard keeps no exception for it, since a
+gateway resolver forwarding to any upstream is the egress it exists to block; `dns-bypass on`
+warns when it finds the guard's hooks. Until the edge is back, give clients an outside resolver
+(the network's DHCP DNS server), or lift the guard. Stop the check timer and watch service first,
+or `check --repair` puts it back within 10 minutes:
+
+```sh
+systemctl stop picket-unifi-guard-check.timer picket-unifi-guard-check.service picket-unifi-guard-watch.service
+/data/picket-unifi-guard/picket-unifi-guard unprovision-unifi
+/data/picket-unifi-guard/picket-unifi-guard remove
+```
+
+Once the edge is back (and `dns-bypass off`), provision the guard again as in steps 3 and 4 of
+Installing on a UniFi OS Gateway; step 3 also starts the timer and watch service again.
 
 ## Rollback / Removal
 

@@ -3,7 +3,7 @@ use std::io::{BufRead, BufReader};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -85,27 +85,43 @@ pub fn is_default_route_added(line: &str) -> bool {
 /// systemd-timesyncd's flag, present once it has synchronised the clock since boot.
 const TIMESYNCD_FLAG: &str = "/run/systemd/timesync/synchronized";
 
-/// Restarts systemd-timesyncd when the clock isn't synchronised yet. After a failed request (sent
-/// at boot before the WAN's default route existed, say) timesyncd sleeps its poll interval, about
-/// a minute, and a new route doesn't wake it; restarting it with the route up synchronises within
-/// a second. Picket's edge serves DNS from its saved UniFi assignment only once the clock is
+/// The least time between two restarts of systemd-timesyncd, longer than systemd's default
+/// start-limit window (5 starts in 10 s), so route churn can never leave timesyncd failed.
+const TIMESYNC_KICK_COOLDOWN: Duration = Duration::from_secs(15);
+
+/// Restarts systemd-timesyncd when the clock isn't synchronised yet, at most once per
+/// [`TIMESYNC_KICK_COOLDOWN`] (`last`: the previous restart). After a failed request (sent at boot
+/// before the WAN's default route existed, say) timesyncd sleeps its poll interval, about a
+/// minute, and a new route doesn't wake it; restarting it with the route up synchronises within a
+/// second. Picket's edge serves DNS from its saved UniFi assignment only once the clock is
 /// synchronised, so this shortens how long it refuses clients after a reboot.
-fn kick_timesync_with(synchronised: impl FnOnce() -> bool, restart: impl FnOnce() -> Result<()>) {
-    if synchronised() {
+fn kick_timesync_with(
+    last: &mut Option<Instant>,
+    now: Instant,
+    synchronised: impl FnOnce() -> bool,
+    restart: impl FnOnce() -> Result<()>,
+) {
+    if last.is_some_and(|at| now.saturating_duration_since(at) < TIMESYNC_KICK_COOLDOWN) || synchronised() {
         return;
     }
+    *last = Some(now);
     match restart() {
-        Ok(()) => println!("Default route up with the clock unsynchronised: restarted systemd-timesyncd."),
+        Ok(()) => println!("Default route up with the clock unsynchronised: restarting systemd-timesyncd."),
         Err(err) => eprintln!("WARNING: watch failed restarting systemd-timesyncd: {err:#}"),
     }
 }
 
-fn kick_timesync() {
+/// [`kick_timesync_with`] on this host. `--no-block` queues the restart, so the monitor's reader
+/// never waits on systemd.
+fn kick_timesync(last: &Mutex<Option<Instant>>) {
+    let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
     kick_timesync_with(
+        &mut last,
+        Instant::now(),
         || matches!(Path::new(TIMESYNCD_FLAG).try_exists(), Ok(true)),
         || {
             let status = Command::new("systemctl")
-                .args(["try-restart", "systemd-timesyncd.service"])
+                .args(["--no-block", "try-restart", "systemd-timesyncd.service"])
                 .stdin(Stdio::null())
                 .status()
                 .context("failed spawning systemctl")?;
@@ -464,7 +480,8 @@ fn spawn_stderr_monitor(stderr: std::process::ChildStderr, tx: mpsc::SyncSender<
     Ok(())
 }
 
-fn spawn_ip_monitor() -> Result<(ChildGuard, mpsc::Receiver<WatchEvent>)> {
+/// `kicks`: when systemd-timesyncd was last restarted, kept across monitor restarts.
+fn spawn_ip_monitor(kicks: Arc<Mutex<Option<Instant>>>) -> Result<(ChildGuard, mpsc::Receiver<WatchEvent>)> {
     let child = Command::new("ip")
         .args(["-4", "monitor", "address", "route"])
         .stdin(Stdio::null())
@@ -490,6 +507,10 @@ fn spawn_ip_monitor() -> Result<(ChildGuard, mpsc::Receiver<WatchEvent>)> {
     let _handle = thread::Builder::new()
         .name("ip-monitor".to_string())
         .spawn(move || {
+            // A default route that came up before the monitor started.
+            if has_default_route() {
+                kick_timesync(&kicks);
+            }
             let reader = BufReader::new(stdout);
             for line in reader.lines() {
                 match line {
@@ -499,7 +520,7 @@ fn spawn_ip_monitor() -> Result<(ChildGuard, mpsc::Receiver<WatchEvent>)> {
                             Err(mpsc::TrySendError::Disconnected(_)) => break,
                         }
                     }
-                    Ok(text) if is_default_route_added(&text) => kick_timesync(),
+                    Ok(text) if is_default_route_added(&text) => kick_timesync(&kicks),
                     Ok(_) => {}
                     Err(_) => break,
                 }
@@ -521,6 +542,7 @@ pub fn run_watch(config_path: &Path, state_path: &Path, debounce: Duration) -> R
         group_missing_for: None,
     };
     let mut last_synced_local: Option<BTreeSet<Ipv4Addr>> = None;
+    let timesync_kicks = Arc::new(Mutex::new(None));
 
     println!(
         "Watching IPv4 address and default route changes (debounce={}s) for config {}.",
@@ -529,12 +551,8 @@ pub fn run_watch(config_path: &Path, state_path: &Path, debounce: Duration) -> R
     );
 
     loop {
-        match spawn_ip_monitor() {
+        match spawn_ip_monitor(Arc::clone(&timesync_kicks)) {
             Ok((child_guard, rx)) => {
-                // A default route that came up before the monitor started.
-                if has_default_route() {
-                    kick_timesync();
-                }
                 run_watch_stream(&rx, &mut backend, &mut last_synced_local, timing);
                 drop(child_guard);
                 eprintln!(
@@ -580,19 +598,38 @@ mod tests {
     }
 
     #[test]
-    fn timesyncd_restarts_only_while_the_clock_is_unsynchronised() {
+    fn timesyncd_restarts_only_while_unsynchronised_and_at_most_every_cooldown() {
+        let t0 = Instant::now();
+        let mut last = None;
         let mut restarts = 0;
-        kick_timesync_with(|| true, || panic!("synchronised: no restart"));
+        kick_timesync_with(&mut last, t0, || true, || panic!("synchronised: no restart"));
+        assert_eq!(last, None);
+        for secs in [0, 1, 14] {
+            kick_timesync_with(
+                &mut last,
+                t0 + Duration::from_secs(secs),
+                || false,
+                || {
+                    restarts += 1;
+                    Ok(())
+                },
+            );
+        }
+        assert_eq!(restarts, 1, "one restart within the cooldown");
         kick_timesync_with(
+            &mut last,
+            t0 + TIMESYNC_KICK_COOLDOWN,
             || false,
             || {
                 restarts += 1;
                 Ok(())
             },
         );
-        assert_eq!(restarts, 1);
-        // A failed restart is reported, not fatal.
-        kick_timesync_with(|| false, || Err(anyhow::anyhow!("no systemd")));
+        assert_eq!(restarts, 2);
+        // A failed restart is reported, not fatal, and still counts for the cooldown.
+        let later = t0 + TIMESYNC_KICK_COOLDOWN * 2;
+        kick_timesync_with(&mut last, later, || false, || Err(anyhow::anyhow!("no systemd")));
+        assert_eq!(last, Some(later));
     }
 
     #[test]

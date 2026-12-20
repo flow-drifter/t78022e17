@@ -499,8 +499,9 @@ async fn admit(state: &SharedState, unknown: &UnknownKeys, cert: &[u8], addr: So
     }
 }
 
-/// Answers every request on an unapproved key's connection with a bare 403 and no body, for at
-/// most [`HANDSHAKE_TIMEOUT`]; HTTP/1.1 closes after the first answer.
+/// Answers the first request on an unapproved key's connection with a bare 403 and no body, then
+/// closes, within [`HANDSHAKE_TIMEOUT`]. Only HTTP/1.1, which the edge speaks: an HTTP/2 client
+/// could otherwise keep the connection for more requests.
 async fn refuse_unapproved<S>(io: S, shutdown: &tokio_util::sync::CancellationToken)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
@@ -508,10 +509,7 @@ where
     let svc = hyper::service::service_fn(|_req: hyper::Request<hyper::body::Incoming>| async {
         Ok::<_, std::convert::Infallible>(StatusCode::FORBIDDEN.into_response())
     });
-    let mut builder = crate::web::conn_builder(&crate::web::ServeLimits {
-        h2_streams: 1,
-        ..crate::web::ServeLimits::default()
-    });
+    let mut builder = crate::web::conn_builder(&crate::web::ServeLimits::default()).http1_only();
     builder.http1().keep_alive(false);
     let conn = builder.serve_connection(TokioIo::new(io), svc);
     tokio::select! {

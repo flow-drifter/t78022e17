@@ -219,10 +219,11 @@ unconfirmed update trial, the edge also mirrors its tracked and released NAT rul
   what it forwards (Layer 1 drops it in `*raw OUTPUT`; Layer 2's SNAT backstop exempts only
   Picket's user and DHCP). Clients that query an outside resolver directly do get answers. The
   guard keeps no exception for this: a gateway resolver forwarding to any upstream is the egress
-  it exists to block. `dns-bypass on` warns when it finds the guard's hooks in the firewall. Until
-  the edge is back, give clients an outside resolver (the network's DHCP DNS server), or lift the
-  guard as its README's Rollback / Removal section describes (`unprovision-unifi`, then
-  `remove`) and provision it again afterwards.
+  it exists to block. `dns-bypass on` warns when it finds the guard's hooks in the firewall
+  (Layer 1 only in enforce mode; monitor mode only logs). Until the edge is back, give clients an
+  outside resolver (the network's DHCP DNS server), or lift the guard as its README's "Picket's
+  local DNS recovery" section describes, stopping its check timer and watch service first so
+  they don't put it back.
 - **Taking a network's profile away.** The intents go; the rules stay listed for removal and show as
   `cleanup_pending` on their network's row (a row of their own when the network is gone from
   the read) until the edge reads the removal back. Core sets `dns_cleanup_pending` in the edge's

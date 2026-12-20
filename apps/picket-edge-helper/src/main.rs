@@ -280,10 +280,10 @@ fn read_guard_tables() -> anyhow::Result<(String, String)> {
 }
 
 /// What `dns-bypass on` adds when the Picket egress guard's rules are in the gateway's firewall:
-/// its Layer 1 chain hooked into `*raw OUTPUT`, or the exemption from its Layer 2 SNAT backstop in
-/// `*nat POSTROUTING`. Either stops what the gateway's own resolver forwards, so the bypass helps
-/// only clients that ask an outside resolver. The guard shares no code with the helper: its rules
-/// are how the helper knows it is there.
+/// its Layer 1 chain hooked into `*raw OUTPUT` and dropping (enforce mode; monitor mode only logs),
+/// or the exemption from its Layer 2 SNAT backstop in `*nat POSTROUTING`. Either stops what the
+/// gateway's own resolver forwards, so the bypass helps only clients that ask an outside resolver.
+/// The guard shares no code with the helper: its rules are how the helper knows it is there.
 fn guard_warning(raw: &str, nat: &str) -> Option<String> {
     let jumps = |text: &str, chain: &str, target: &str| {
         text.lines().any(|line| {
@@ -292,8 +292,8 @@ fn guard_warning(raw: &str, nat: &str) -> Option<String> {
         })
     };
     let mut layers = Vec::new();
-    if jumps(raw, "OUTPUT", "PICKET-EGRESS") {
-        layers.push("Layer 1: PICKET-EGRESS in *raw OUTPUT");
+    if jumps(raw, "OUTPUT", "PICKET-EGRESS") && jumps(raw, "PICKET-EGRESS", "DROP") {
+        layers.push("Layer 1: PICKET-EGRESS in *raw OUTPUT, enforcing");
     }
     if jumps(nat, "POSTROUTING", "PICKET-EGRESS-NAT") {
         layers.push("Layer 2: the PicketGuard SNAT backstop");
@@ -306,7 +306,10 @@ fn guard_warning(raw: &str, nat: &str) -> Option<String> {
          resolver forwards, so clients that use the gateway for DNS still get no answers; clients \
          that query an outside resolver directly do. Until the edge is back, give clients an \
          outside resolver (the network's DHCP DNS server in UniFi), or lift the guard: \
-         picket-unifi-guard unprovision-unifi, then picket-unifi-guard remove.",
+         systemctl stop picket-unifi-guard-check.timer picket-unifi-guard-check.service \
+         picket-unifi-guard-watch.service, then /data/picket-unifi-guard/picket-unifi-guard \
+         unprovision-unifi and /data/picket-unifi-guard/picket-unifi-guard remove (its README's \
+         Picket's local DNS recovery section says how to restore it).",
         layers.join("; ")
     ))
 }
@@ -520,7 +523,11 @@ mod tests {
 
     #[test]
     fn dns_bypass_warns_when_the_egress_guard_blocks_the_gateways_resolver() {
-        let raw = "*raw\n:OUTPUT ACCEPT [0:0]\n:PICKET-EGRESS - [0:0]\n-A OUTPUT -j PICKET-EGRESS\nCOMMIT\n";
+        let raw = "*raw\n:OUTPUT ACCEPT [0:0]\n:PICKET-EGRESS - [0:0]\n-A OUTPUT -j PICKET-EGRESS\n\
+                   -A PICKET-EGRESS -j PICKET-EGRESS-BASE\n-A PICKET-EGRESS -j DROP\nCOMMIT\n";
+        // Monitor mode logs and accepts instead of dropping: the gateway's resolver isn't blocked.
+        let monitor = "*raw\n:PICKET-EGRESS - [0:0]\n-A OUTPUT -j PICKET-EGRESS\n\
+                       -A PICKET-EGRESS -j LOG --log-prefix \"PICKET-EGRESS-MON: \"\n-A PICKET-EGRESS -j ACCEPT\nCOMMIT\n";
         let nat = "*nat\n:POSTROUTING ACCEPT [0:0]\n-A POSTROUTING -j PICKET-EGRESS-NAT\n\
                    -A POSTROUTING -j UBIOS_POSTROUTING_USER_HOOK\nCOMMIT\n";
         let none = "*raw\n:OUTPUT ACCEPT [0:0]\nCOMMIT\n";
@@ -532,6 +539,10 @@ mod tests {
         assert!(l1.contains("Layer 1") && !l1.contains("Layer 2"), "{l1}");
         let l2 = guard_warning(none, nat).expect("layer 2");
         assert!(!l2.contains("Layer 1") && l2.contains("Layer 2"), "{l2}");
+
+        assert_eq!(guard_warning(monitor, "*nat\nCOMMIT\n"), None);
+        let monitor_l2 = guard_warning(monitor, nat).expect("layer 2 whatever layer 1's mode");
+        assert!(!monitor_l2.contains("Layer 1"), "{monitor_l2}");
 
         // No guard; a chain only declared, or a lookalike target, isn't its hook.
         assert_eq!(guard_warning(none, "*nat\nCOMMIT\n"), None);

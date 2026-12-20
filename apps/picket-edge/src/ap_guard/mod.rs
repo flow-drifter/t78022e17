@@ -76,6 +76,15 @@ const KEYSCAN_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_SSH_OUTPUT: u64 = 64 << 10;
 /// Grace period after deployment before a missing AP health report is treated as a repair trigger.
 const MISSING_REPORT_GRACE_SECS: i64 = 180;
+/// The deploy's restart of the AP's files unit ([`deploy_ap_over_ssh`] step 3). A failure exits 1
+/// with systemctl's reason and, when the unit has an invocation, the last lines that run logged.
+const RESTART_FILES_UNIT: &str = "u=picket-unifi-guard-files.service; \
+    if ! err=$(systemctl restart \"$u\" 2>&1); then \
+      echo \"$u failed: $(printf '%s\\n' \"$err\" | head -n 1)\" >&2; \
+      inv=$(systemctl show -p InvocationID --value \"$u\" 2>/dev/null || true); \
+      if [ -n \"$inv\" ]; then journalctl -n 3 --no-pager -o cat _SYSTEMD_INVOCATION_ID=\"$inv\" >&2 || true; fi; \
+      exit 1; \
+    fi";
 /// Minimum cooldown between health-driven repair redeploys so a blocked report push or stamped
 /// version difference never loops every 60 seconds.
 const HEALTH_REDEPLOY_COOLDOWN_SECS: i64 = 15 * 60;
@@ -1441,10 +1450,7 @@ async fn deploy_ap_over_ssh(
          mv -f \"$tmp\" /data/picket-unifi-guard/egress.json; \
          trap - EXIT; \
          /data/picket-unifi-guard/picket-unifi-guard --config /data/picket-unifi-guard/egress.json install --role ap; \
-         systemctl restart picket-unifi-guard-files.service 2>/dev/null || \
-           {{ echo 'picket-unifi-guard-files.service failed:' >&2; \
-              journalctl -n 3 --no-pager -o cat _SYSTEMD_INVOCATION_ID=$(systemctl show -p InvocationID \
-                --value picket-unifi-guard-files.service) >&2; exit 1; }}; \
+         {RESTART_FILES_UNIT}; \
          /data/picket-unifi-guard/picket-unifi-guard --config /data/picket-unifi-guard/egress.json check --repair || true"
     );
     run_ssh_command(target.ip, alias, auth, known_hosts, &install_cmd, ap_config_json)
@@ -2447,6 +2453,69 @@ mod tests {
         assert!(decide(&stale));
         assert_eq!(reports_other_version(&rec, Some(&stale), "0.1.1"), None);
         assert_eq!(reports_other_version(&rec, None, "0.1.1"), None);
+    }
+
+    /// Runs the deploy's files-unit restart, then a marker, under `sh -e` with stand-ins for
+    /// `systemctl` and `journalctl` that keep the unit's state in a file, as systemd does: a
+    /// restart runs the unit again whatever its state, failed included.
+    fn restart_files_unit(dir: &Path, start_ok: bool, invocation: &str) -> std::process::Output {
+        let state = dir.join("state");
+        std::fs::write(&state, "failed\n").unwrap();
+        let systemctl = format!(
+            "#!/bin/sh\n\
+             case \"$1\" in\n\
+             restart) if [ \"$START_OK\" = 1 ]; then echo active > {state}; exit 0; fi\n\
+               echo failed > {state}\n\
+               echo \"Job for $2 failed because the control process exited with error code.\" >&2\n\
+               echo 'See \"systemctl status\" for details.' >&2; exit 1 ;;\n\
+             show) echo \"$INVOCATION\" ;;\n\
+             esac\n",
+            state = state.display()
+        );
+        let journalctl = "#!/bin/sh\n\
+             for a; do [ \"$a\" = \"_SYSTEMD_INVOCATION_ID=$INVOCATION\" ] && echo 'ERROR: binary missing'; done\n\
+             exit 0\n";
+        for (name, body) in [("systemctl", systemctl.as_str()), ("journalctl", journalctl)] {
+            let path = dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        }
+        std::process::Command::new("sh")
+            .args(["-ec", &format!("{RESTART_FILES_UNIT}; echo deploy continues")])
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+            .env("START_OK", if start_ok { "1" } else { "0" })
+            .env("INVOCATION", invocation)
+            .output()
+            .unwrap()
+    }
+
+    #[test]
+    fn deploy_restarts_a_failed_files_unit_and_fails_when_it_fails_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = || std::fs::read_to_string(dir.path().join("state")).unwrap();
+
+        // A unit failed at an earlier boot: the restart makes it active and the deploy goes on.
+        let out = restart_files_unit(dir.path(), true, "inv-2");
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "deploy continues\n");
+        assert_eq!(state(), "active\n");
+
+        // It fails again: the deploy stops with systemctl's reason and what that run logged.
+        let out = restart_files_unit(dir.path(), false, "inv-2");
+        assert!(!out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            err,
+            "picket-unifi-guard-files.service failed: Job for picket-unifi-guard-files.service \
+             failed because the control process exited with error code.\nERROR: binary missing\n"
+        );
+        assert_eq!(state(), "failed\n");
+
+        // No invocation to read: only systemctl's reason.
+        let out = restart_files_unit(dir.path(), false, "");
+        assert!(!out.status.success());
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("ERROR"), "{out:?}");
     }
 
     #[test]
