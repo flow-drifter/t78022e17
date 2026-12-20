@@ -1,4 +1,5 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { onlineManager } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as http from "@/api/http";
 import { session } from "@/api/session";
@@ -810,6 +811,260 @@ describe("Queries pagination retry and transient Follow coherence (#1243)", () =
     expect(await screen.findByText("retry-settled.example")).toBeInTheDocument();
     await waitFor(() => expect(chartTotal()).toHaveTextContent("64"));
     expect(screen.queryByText("Follow refresh failed — showing stale results")).not.toBeInTheDocument();
+  });
+});
+
+describe("Queries Follow while the browser is offline (#1436)", () => {
+  afterEach(() => {
+    onlineManager.setOnline(true);
+  });
+
+  function setupOfflineFollow() {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.setSystemTime(Date.parse("2026-11-24T02:00:00Z"));
+    const state = {
+      rows: "verified.example",
+      allow: 40,
+      heldTotals: null as ReturnType<typeof deferred<unknown>> | null,
+      logCalls: 0,
+      totalCalls: 0,
+      inFlight: { logs: 0, totals: 0 },
+      overlaps: 0,
+    };
+    const track = async (endpoint: "logs" | "totals", answer: () => unknown) => {
+      state.inFlight[endpoint] += 1;
+      if (state.inFlight[endpoint] > 1) state.overlaps += 1;
+      try {
+        return await answer();
+      } finally {
+        state.inFlight[endpoint] -= 1;
+      }
+    };
+    mockApi(
+      baseRoutes([
+        {
+          method: "GET",
+          path: "/logs",
+          body: () => {
+            state.logCalls += 1;
+            return track("logs", () => ({
+              items: [makeLog({ id: `q-${state.rows}`, qname: state.rows, decision: "allow" })],
+              next_cursor: null,
+            }));
+          },
+        },
+        {
+          method: "GET",
+          path: "/logs/totals",
+          body: (c: Call) => {
+            state.totalCalls += 1;
+            const totals = makeTotals(c.query.get("from") ?? "", c.query.get("to") ?? "", {
+              allow: state.allow,
+              block: 2,
+              refused: 0,
+              servfail: 0,
+              rewrite: 0,
+            });
+            const held = state.heldTotals;
+            return track("totals", () => (held ? held.promise.then(() => totals) : totals));
+          },
+        },
+      ]),
+    );
+    return state;
+  }
+
+  async function startFollow(retry: boolean) {
+    const { qc } = renderLive("/queries?window=1h&from=2026-11-24T01:00:00Z&to=2026-11-24T02:00:00Z", { retry });
+    expect(await screen.findByText("verified.example")).toBeInTheDocument();
+    await waitFor(() => expect(document.querySelector(".chart-total")).toHaveTextContent("42"));
+    const followSwitch = screen.getByRole("switch", { name: "Follow" });
+    fireEvent.click(followSwitch);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await waitFor(() => expect(qc.isFetching()).toBe(0));
+    return { qc, followSwitch };
+  }
+
+  const offlineTitle = "Follow cannot refresh offline — showing stale results";
+  const chartTotal = () => document.querySelector(".chart-total");
+
+  const urlTo = () => new URLSearchParams(window.location.search).get("to");
+
+  /** Goes offline for three Follow ticks and returns the window's end after the first and the last. */
+  async function goOfflineForThreeTicks() {
+    act(() => {
+      onlineManager.setOnline(false);
+    });
+    const ends: (string | null)[] = [];
+    for (let tick = 0; tick < 3; tick += 1) {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3_000);
+      });
+      ends.push(urlTo());
+    }
+    return { first: ends[0], last: ends[2] };
+  }
+
+  it("keeps the last verified rows, totals and bounds marked offline, resumes one request per endpoint and clears only after both succeed", async () => {
+    const state = setupOfflineFollow();
+    await startFollow(true);
+    const verified = new URLSearchParams(window.location.search);
+    const verifiedFrom = new Date(verified.get("from") ?? "").toISOString();
+    const verifiedTo = new Date(verified.get("to") ?? "").toISOString();
+    const before = { logs: state.logCalls, totals: state.totalCalls };
+
+    const ends = await goOfflineForThreeTicks();
+    const alert = (await screen.findByText(offlineTitle)).closest('[role="alert"]') as HTMLElement;
+    expect(alert).toHaveTextContent(/back online/i);
+    expect(Array.from(alert.querySelectorAll("time"), (el) => el.getAttribute("datetime"))).toEqual([
+      verifiedFrom,
+      verifiedTo,
+    ]);
+    expect(within(alert).getByRole("button", { name: "Retry" })).toBeDisabled();
+    expect(screen.getByText("verified.example")).toBeInTheDocument();
+    expect(chartTotal()).toHaveTextContent("42");
+    expect(state.logCalls).toBe(before.logs);
+    expect(state.totalCalls).toBe(before.totals);
+    // Follow stops advancing after the first paused tick instead of moving the window every 3 seconds.
+    expect(ends.first).not.toBe(verified.get("to"));
+    expect(ends.last).toBe(ends.first);
+
+    // Reconnect while totals are slow: new rows alone must not replace the verified pair.
+    state.rows = "reconnected.example";
+    state.allow = 60;
+    state.heldTotals = deferred<unknown>();
+    const held = state.heldTotals;
+    act(() => {
+      onlineManager.setOnline(true);
+    });
+    await waitFor(() => expect(state.totalCalls).toBe(before.totals + 1));
+    expect(state.logCalls).toBe(before.logs + 1);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(6_000);
+    });
+    expect(screen.getByText(offlineTitle)).toBeInTheDocument();
+    expect(screen.getByText("verified.example")).toBeInTheDocument();
+    expect(screen.queryByText("reconnected.example")).not.toBeInTheDocument();
+    expect(chartTotal()).toHaveTextContent("42");
+    expect(state.logCalls).toBe(before.logs + 1);
+    expect(state.totalCalls).toBe(before.totals + 1);
+
+    state.heldTotals = null;
+    await act(async () => {
+      held.resolve(undefined);
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(await screen.findByText("reconnected.example")).toBeInTheDocument();
+    await waitFor(() => expect(chartTotal()).toHaveTextContent("62"));
+    expect(screen.queryByText(offlineTitle)).not.toBeInTheDocument();
+    expect(state.overlaps).toBe(0);
+  });
+
+  it("never reuses an offline snapshot across a scope or session change", async () => {
+    setupOfflineFollow();
+    await startFollow(true);
+
+    await goOfflineForThreeTicks();
+    expect(await screen.findByText(offlineTitle)).toBeInTheDocument();
+    // The decision filter changes the list scope only; the paused totals read must not show the old totals either.
+    const blockedToggle = screen.getByRole("button", { name: /blocked/i });
+    fireEvent.click(blockedToggle);
+    await waitFor(() => expect(screen.queryByText(offlineTitle)).not.toBeInTheDocument());
+    expect(screen.queryByText("verified.example")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Showing last successful results/i)).not.toBeInTheDocument();
+    expect(chartTotal()).not.toHaveTextContent("42");
+    // Returning to the original scope while still offline does not bring the dropped results back.
+    fireEvent.click(screen.getByRole("button", { name: /blocked/i }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(screen.queryByText("verified.example")).not.toBeInTheDocument();
+    expect(chartTotal()).not.toHaveTextContent("42");
+    expect(screen.queryByText(offlineTitle)).not.toBeInTheDocument();
+
+    act(() => {
+      onlineManager.setOnline(true);
+    });
+    expect(await screen.findByText("verified.example")).toBeInTheDocument();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_000);
+    });
+
+    await goOfflineForThreeTicks();
+    expect(await screen.findByText(offlineTitle)).toBeInTheDocument();
+    act(() => {
+      session.set("expired");
+    });
+    await waitFor(() => expect(screen.queryByText(offlineTitle)).not.toBeInTheDocument());
+    expect(screen.queryByText("verified.example")).not.toBeInTheDocument();
+  });
+
+  it("marks the verified window when its own refetch pauses offline and resumes it once on reconnect", async () => {
+    const state = setupOfflineFollow();
+    const { qc } = await startFollow(true);
+    const verified = new URLSearchParams(window.location.search);
+    const before = { logs: state.logCalls, totals: state.totalCalls };
+
+    act(() => {
+      onlineManager.setOnline(false);
+    });
+    // An event or focus refetch of the verified window pauses instead of failing.
+    act(() => {
+      void qc.invalidateQueries({ queryKey: ["logs"] });
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(9_000);
+    });
+    const alert = (await screen.findByText(offlineTitle)).closest('[role="alert"]') as HTMLElement;
+    expect(Array.from(alert.querySelectorAll("time"), (el) => el.getAttribute("datetime"))).toEqual([
+      new Date(verified.get("from") ?? "").toISOString(),
+      new Date(verified.get("to") ?? "").toISOString(),
+    ]);
+    expect(screen.getByText("verified.example")).toBeInTheDocument();
+    expect(chartTotal()).toHaveTextContent("42");
+    expect(urlTo()).toBe(verified.get("to"));
+    expect(state.logCalls).toBe(before.logs);
+
+    state.rows = "refetched.example";
+    act(() => {
+      onlineManager.setOnline(true);
+    });
+    expect(await screen.findByText("refetched.example")).toBeInTheDocument();
+    expect(screen.queryByText(offlineTitle)).not.toBeInTheDocument();
+    expect(state.logCalls).toBe(before.logs + 1);
+    expect(state.totalCalls).toBe(before.totals + 1);
+    expect(state.overlaps).toBe(0);
+  });
+
+  it("leaves offline reads outside Follow to the ordinary retry and reconnect behaviour", async () => {
+    const state = setupOfflineFollow();
+    const { followSwitch } = await startFollow(true);
+    fireEvent.click(followSwitch);
+    expect(followSwitch).toHaveAttribute("aria-checked", "false");
+    const before = { logs: state.logCalls, totals: state.totalCalls };
+    const url = window.location.search;
+
+    await goOfflineForThreeTicks();
+    expect(window.location.search).toBe(url);
+    expect(screen.queryByText(offlineTitle)).not.toBeInTheDocument();
+    expect(screen.getByText("verified.example")).toBeInTheDocument();
+
+    state.rows = "manual.example";
+    fireEvent.click(screen.getByRole("button", { name: /blocked/i }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_000);
+    });
+    expect(state.logCalls).toBe(before.logs);
+    expect(screen.queryByText(offlineTitle)).not.toBeInTheDocument();
+
+    act(() => {
+      onlineManager.setOnline(true);
+    });
+    expect(await screen.findByText("manual.example")).toBeInTheDocument();
+    expect(state.logCalls).toBe(before.logs + 1);
+    expect(state.overlaps).toBe(0);
   });
 });
 

@@ -86,6 +86,8 @@ interface FollowFailure {
   totalsScopeKey: string;
   logsError: unknown;
   totalsError: unknown;
+  /** A read paused before sending because the browser is offline. */
+  offline: boolean;
 }
 
 interface PartialExportNotice {
@@ -1048,6 +1050,7 @@ function QueriesNotices({
     from: string;
     to: string;
     detail: string;
+    offline: boolean;
     retrying: boolean;
     onRetry: () => void;
   } | null;
@@ -1070,7 +1073,11 @@ function QueriesNotices({
         <div className="log-gap" role="alert">
           <Note
             severity="warning"
-            title="Follow refresh failed — showing stale results"
+            title={
+              staleFollow.offline
+                ? "Follow cannot refresh offline — showing stale results"
+                : "Follow refresh failed — showing stale results"
+            }
             action={
               <button type="button" className="text-link" disabled={staleFollow.retrying} onClick={staleFollow.onRetry}>
                 Retry
@@ -1228,16 +1235,18 @@ function nextFollowFailure(params: {
   totalsScopeKey: string;
   logsError: unknown;
   totalsError: unknown;
+  paused: boolean;
 }): FollowFailure | null | undefined {
   if (!params.following || !params.compatible || params.isFetchNextPageError) {
     return params.current === null ? undefined : null;
   }
-  if (params.logsError || params.totalsError) {
+  if (params.logsError || params.totalsError || params.paused) {
     const same =
       params.current !== null &&
       snapshotScopeMatches(params.current, params.sessionKey, params.listScopeKey, params.totalsScopeKey) &&
       params.current.logsError === params.logsError &&
-      params.current.totalsError === params.totalsError;
+      params.current.totalsError === params.totalsError &&
+      params.current.offline === params.paused;
     if (same) return undefined;
     return {
       sessionKey: params.sessionKey,
@@ -1245,6 +1254,7 @@ function nextFollowFailure(params: {
       totalsScopeKey: params.totalsScopeKey,
       logsError: params.logsError,
       totalsError: params.totalsError,
+      offline: params.paused,
     };
   }
   if (
@@ -1302,29 +1312,32 @@ function nextFollowSnapshot(params: {
   };
 }
 
+/** Whether a Follow read is fetching, or paused before sending while the browser is offline. */
 export function isFollowRefreshInFlight(qc: QueryClient): boolean {
-  return (
-    qc.isFetching({ queryKey: qk.logsListPrefix, type: "active" }) > 0 ||
-    qc.isFetching({ queryKey: qk.logTotalsPrefix, type: "active" }) > 0
-  );
+  const pending = (queryKey: readonly unknown[]) =>
+    qc.getQueryCache().findAll({ queryKey, type: "active", predicate: (q) => q.state.fetchStatus !== "idle" }).length > 0;
+  return pending(qk.logsListPrefix) || pending(qk.logTotalsPrefix);
 }
 
 function buildStaleFollowNotice(params: {
   snapshot: FollowSnapshot | null;
   logsError: unknown;
   totalsError: unknown;
+  offline: boolean;
   retrying: boolean;
   onRefetchLogs: () => void;
   onRefetchTotals: () => void;
-}): { from: string; to: string; detail: string; retrying: boolean; onRetry: () => void } | null {
+}): { from: string; to: string; detail: string; offline: boolean; retrying: boolean; onRetry: () => void } | null {
   if (!params.snapshot) return null;
   const parts: string[] = [];
   if (params.logsError) parts.push(`Queries: ${errorMessage(params.logsError)}`);
   if (params.totalsError) parts.push(`Totals: ${errorMessage(params.totalsError)}`);
+  if (params.offline) parts.push("Follow resumes when the browser is back online.");
   return {
     from: params.snapshot.from,
     to: params.snapshot.to,
     detail: parts.join(" · "),
+    offline: params.offline,
     retrying: params.retrying,
     onRetry: () => {
       if (params.logsError) params.onRefetchLogs();
@@ -1977,6 +1990,8 @@ function pauseFollowOnScroll(following: boolean, scrollTop: number, onPauseFollo
 }
 
 function useQueryFollowView(params: {
+  followSnapshot: FollowSnapshot | null;
+  setFollowSnapshot: (snapshot: FollowSnapshot | null) => void;
   following: boolean;
   sessionKey: string;
   validBounds: boolean;
@@ -1988,6 +2003,8 @@ function useQueryFollowView(params: {
   logsPlaceholder: boolean;
   logsError: unknown;
   logsFetching: boolean;
+  /** Either read is paused before sending because the browser is offline. */
+  paused: boolean;
   isFetchNextPageError: boolean;
   hasLogsData: boolean;
   liveRows: LogRecord[];
@@ -1998,7 +2015,7 @@ function useQueryFollowView(params: {
   onRefetchLogs: () => void;
   onRefetchTotals: () => void;
 }) {
-  const [followSnapshot, setFollowSnapshot] = useState<FollowSnapshot | null>(null);
+  const { followSnapshot, setFollowSnapshot } = params;
   const [followFailure, setFollowFailure] = useState<FollowFailure | null>(null);
   const snapshotUpdate = nextFollowSnapshot({
     current: followSnapshot,
@@ -2027,7 +2044,8 @@ function useQueryFollowView(params: {
     params.validBounds &&
     effectiveSnapshot !== null &&
     snapshotScopeMatches(effectiveSnapshot, params.sessionKey, params.listScopeKey, params.totalsScopeKey) &&
-    (effectiveSnapshot.from !== params.from || effectiveSnapshot.to !== params.to)
+    // A paused refetch of the verified window (e.g. on focus) cannot confirm it is still current either.
+    (effectiveSnapshot.from !== params.from || effectiveSnapshot.to !== params.to || params.paused)
       ? effectiveSnapshot
       : null;
 
@@ -2041,6 +2059,7 @@ function useQueryFollowView(params: {
     totalsScopeKey: params.totalsScopeKey,
     logsError: params.logsError,
     totalsError: params.totalsError,
+    paused: params.paused,
   });
   if (failureUpdate !== undefined) {
     setFollowFailure(failureUpdate);
@@ -2053,7 +2072,8 @@ function useQueryFollowView(params: {
     snapshot: fallbackView,
     logsError: effectiveFailure?.logsError,
     totalsError: effectiveFailure?.totalsError,
-    retrying: params.logsFetching || params.totalsFetching,
+    offline: effectiveFailure?.offline ?? false,
+    retrying: params.logsFetching || params.totalsFetching || params.paused,
     onRefetchLogs: params.onRefetchLogs,
     onRefetchTotals: params.onRefetchTotals,
   });
@@ -2175,7 +2195,13 @@ export function LiveQueriesPage({
 
   const listScopeKey = useMemo(() => nonTimeFilterSignature(listFilter), [listFilter]);
   const totalsScopeKey = useMemo(() => nonTimeFilterSignature(scopeFilter), [scopeFilter]);
-  const followPlaceholder = following && Boolean(sessionKey);
+  const [followSnapshot, setFollowSnapshot] = useState<FollowSnapshot | null>(null);
+  // Keep the previous window's results only while they are the verified snapshot for this session and
+  // scope, so a pending or paused read never shows another scope's or session's results unmarked.
+  const followPlaceholder =
+    following &&
+    followSnapshot !== null &&
+    snapshotScopeMatches(followSnapshot, sessionKey, listScopeKey, totalsScopeKey);
   const queryEnabled = validBounds && Boolean(sessionKey);
 
   // Disable per-tick retries while Follow advances every 3s so transient failures surface immediately
@@ -2220,6 +2246,8 @@ export function LiveQueriesPage({
   );
 
   const { usingFollowFallback, rows, displayedSpan, displayedTotals, staleFollowNotice } = useQueryFollowView({
+    followSnapshot,
+    setFollowSnapshot,
     following,
     sessionKey,
     validBounds,
@@ -2231,6 +2259,7 @@ export function LiveQueriesPage({
     logsPlaceholder: logsQuery.isPlaceholderData,
     logsError: logsQuery.error,
     logsFetching: logsQuery.isFetching,
+    paused: logsQuery.isPaused || totalsQuery.isPaused,
     isFetchNextPageError: logsQuery.isFetchNextPageError,
     hasLogsData: Boolean(logsQuery.data),
     liveRows,
