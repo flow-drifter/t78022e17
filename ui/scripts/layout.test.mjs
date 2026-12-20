@@ -3732,6 +3732,29 @@ test("provider Files keeps selections across pages and tabs after a failed save"
 });
 
 for (const app of ["live", "demo"]) {
+  test(`${app} keyboard users can skip navigation without changing the route`, async (t) => {
+    for (const width of [1280, 320]) {
+      const page = await browser.newPage({ viewport: { width, height: 720 } });
+      t.after(() => page.close());
+      page.setDefaultTimeout(5_000);
+      if (app === "live") await installLiveCoreStub(page, { startSignedIn: true });
+      await page.goto(app === "live" ? liveURL + "/profiles?q=work" : demoURL + "#profiles?q=work");
+      await page.locator("main.workspace h1").waitFor();
+      const before = page.url();
+      const entries = await page.evaluate(() => history.length);
+      await page.keyboard.press("Tab");
+      const skip = page.getByRole("button", { name: "Skip to content" });
+      assert.ok(await skip.count(), "Skip to content is available");
+      assert.ok(await skip.evaluate((el) => el === document.activeElement && el.getBoundingClientRect().top >= 0));
+      await page.keyboard.press("Enter");
+      assert.ok(await page.locator("main.workspace:focus").count());
+      await page.keyboard.press("Tab");
+      assert.ok(await page.locator("main.workspace :focus").count());
+      assert.equal(page.url(), before);
+      assert.equal(await page.evaluate(() => history.length), entries);
+    }
+  });
+
   test(`${app} Finder keeps candidate keys in the search input`, async (t) => {
     const page = await browser.newPage();
     t.after(() => page.close());

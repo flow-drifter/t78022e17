@@ -386,6 +386,20 @@ img.device-art {
   isolation: isolate;
   position: relative;
 }
+.skip-navigation {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 5;
+  background: var(--surface);
+  padding: 8px 12px;
+}
+.skip-navigation:not(:focus) {
+  transform: translateY(calc(-100% - 8px));
+}
+.workspace:focus-visible {
+  outline-offset: -2px;
+}
 .top {
   grid-column: 1/-1;
   background: var(--surface);

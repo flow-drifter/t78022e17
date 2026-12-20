@@ -481,6 +481,7 @@ export function ConsoleShell({
   const showManage = manageMode ? manageMode !== "hidden" : inManagement;
   const [rail, setRail] = useShellRail();
   const manageNav = useRef<HTMLElement>(null);
+  const workspace = useRef<HTMLElement>(null);
   useLayoutEffect(() => {
     if (showManage) manageNav.current?.querySelector('[aria-current="page"]')?.scrollIntoView({ block: "nearest" });
   }, [page, showManage, manageMode]);
@@ -489,6 +490,9 @@ export function ConsoleShell({
 
   return (
     <div onSubmitCapture={onSubmitCapture} className={shellClass}>
+      <button type="button" className="skip-navigation" onClick={() => workspace.current?.focus()}>
+        Skip to content
+      </button>
       <header className="top">
         <a className="brand" {...go.link("overview")}>
           <Brand />
@@ -561,6 +565,8 @@ export function ConsoleShell({
       )}
       <main
         className="workspace"
+        ref={workspace}
+        tabIndex={-1}
         key={workspaceKey ?? page}
         onFocusCapture={(e) => redirectInspectorFocus(e, inspectorRef?.current)}
       >
