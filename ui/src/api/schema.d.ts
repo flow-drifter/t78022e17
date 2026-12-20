@@ -14062,7 +14062,7 @@ export type GrantAllowErrors = {
      */
     401: Error;
     /**
-     * The record's profile doesn't permit temporary allows (temporary_allows.self_service is false)
+     * The blocked query has no verified device MAC address, the device is no longer authorised for the profile, or a governing profile doesn't permit temporary allows (temporary_allows.self_service is false or max_duration is below 60 seconds).
      */
     403: Error;
     /**
@@ -14070,7 +14070,7 @@ export type GrantAllowErrors = {
      */
     409: Error;
     /**
-     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
+     * The gateway has no configured UniFi controller, or its UniFi assignment is unavailable or expired. `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
      */
     503: Error;
     /**

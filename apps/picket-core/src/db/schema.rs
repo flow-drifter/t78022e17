@@ -205,9 +205,11 @@ pub struct Schema {
 /// `sqs_retry_at` on `feed_provider_state`) (#1051).
 /// Version 76: `bundle_cancellers` keeps the cancelling rules behind each (bundle, feed) grouped
 /// cross-feed cancellation warning (#1345).
+/// Version 77: `edge_grants.network` preserves the blocked query's recorded UniFi network id so
+/// pending grant rechecks retain network context when inventory lacks the client (#1289).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 76,
+    version: 77,
     sql: CORE_SQL,
 };
 
@@ -1511,6 +1513,7 @@ CREATE TABLE edge_grants (
     client TEXT NOT NULL,
     link INTEGER,
     device TEXT,
+    network TEXT,
     target TEXT NOT NULL,
     subdomains INTEGER NOT NULL,
     block_id TEXT,

@@ -179,6 +179,14 @@ const COLUMNS: &str =
 /// is `revoked` ([`revoked`]).
 const LISTED_SQL: &str = "g.state = 'requested' AND g.expires_at > ?now";
 
+/// Effective expiry of a `made` grant: the gateway's latest reported `temp_allows.expires_at`,
+/// falling back to `edge_grants.expires_at` before an allow record arrives.
+const EFFECTIVE_EXPIRES_SQL: &str = "coalesce(t.expires_at, g.expires_at)";
+
+fn effective_expires<'a>(grant_expires: &'a str, temp_expires: Option<&'a str>) -> &'a str {
+    temp_expires.unwrap_or(grant_expires)
+}
+
 fn row(r: &rusqlite::Row<'_>, now: &str) -> rusqlite::Result<AllowGrant> {
     let stored: String = r.get(11)?;
     let expires_at: String = r.get(10)?;
@@ -195,7 +203,7 @@ fn row(r: &rusqlite::Row<'_>, now: &str) -> rusqlite::Result<AllowGrant> {
     let revoke_requested_at: Option<String> = r.get(18)?;
     let revoke_acked_at: Option<String> = r.get(19)?;
     let (allow_state, allow_expires_at) = if state == GrantState::Made {
-        let effective_expires = temp_expires_at.as_deref().unwrap_or(&expires_at);
+        let effective_expires = effective_expires(&expires_at, temp_expires_at.as_deref());
         let derived = if let Some(ended) = ended_at.as_deref() {
             if revoke_requested_at.is_some() || grant_revoked_at.is_some() {
                 GrantAllowState::Revoked
@@ -340,14 +348,24 @@ pub async fn create(state: &AppState, edge: &str, body: GrantBody) -> CoreResult
             let raw = crate::unifi::store::load_inputs_from(&tx)?;
             let inputs = crate::unifi::inputs_from_raw(raw, now);
             authorize_grant_create(&model, &inputs, &edge_s, &rec, duration_s)?;
-            // One live grant per record: waiting, or made and not yet expired.
+            // One live grant per record: waiting, or made and not yet expired under its effective
+            // expiry (matching `row()`).
             let live: Option<String> = tx
                 .query_row(
-                    "SELECT g.grant_id FROM edge_grants g WHERE g.edge_id = ?1 AND g.record_id = ?2
-                       AND g.state IN ('requested', 'made') AND g.revoked_at IS NULL AND g.expires_at > ?3
-                       AND NOT EXISTS (SELECT 1 FROM temp_allows t WHERE t.edge_id = g.edge_id
-                         AND t.allow_id = g.grant_id AND (t.revoke_requested_at IS NOT NULL OR t.ended_at IS NOT NULL))
-                     ORDER BY g.requested_at DESC LIMIT 1",
+                    &format!(
+                        "SELECT g.grant_id
+                         FROM edge_grants g
+                         LEFT JOIN temp_allows t ON t.edge_id = g.edge_id AND t.allow_id = g.grant_id
+                         WHERE g.edge_id = ?1 AND g.record_id = ?2
+                           AND g.revoked_at IS NULL
+                           AND t.revoke_requested_at IS NULL
+                           AND t.ended_at IS NULL
+                           AND (
+                             (g.state = 'requested' AND g.expires_at > ?3)
+                             OR (g.state = 'made' AND {EFFECTIVE_EXPIRES_SQL} > ?3)
+                           )
+                         ORDER BY g.requested_at DESC, g.grant_id DESC LIMIT 1"
+                    ),
                     params![edge_s, record, now_s],
                     |r| r.get(0),
                 )
@@ -392,11 +410,11 @@ pub async fn create(state: &AppState, edge: &str, body: GrantBody) -> CoreResult
                 }
                 id = new_grant_id();
             }
-            let device = rec.mac.as_deref().or(rec.device.as_deref());
+            let device = rec.mac.as_deref().filter(|m| picket_api::unifi::is_mac(m));
             tx.execute(
-                "INSERT INTO edge_grants(edge_id, grant_id, record_id, client, link, device, target, subdomains, block_id,
+                "INSERT INTO edge_grants(edge_id, grant_id, record_id, client, link, device, network, target, subdomains, block_id,
                     profile, block_time, requested_at, expires_at, state)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'requested')",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 'requested')",
                 params![
                     edge_s,
                     id,
@@ -404,6 +422,7 @@ pub async fn create(state: &AppState, edge: &str, body: GrantBody) -> CoreResult
                     rec.client_ip,
                     rec.link.map(i64::from),
                     device,
+                    rec.network,
                     rec.qname,
                     body.subdomains,
                     block_id,
@@ -631,41 +650,50 @@ fn evaluate_grant_policy(
             "the record names no profile".into(),
         ));
     };
+    if !model.profiles.contains_key(profile_id) {
+        return Err(CoreError::ConflictCode(
+            "profile_gone",
+            format!("profile {profile_id:?} no longer exists"),
+        ));
+    }
+    if !inputs.controllers.contains_key(edge) {
+        return Err(CoreError::Unavailable(
+            "the gateway has no configured UniFi controller; temporary allows require an active UniFi assignment"
+                .into(),
+        ));
+    }
+    let issued = model
+        .edges
+        .get(edge)
+        .and_then(|edge_def| crate::unifi::issue(inputs, model, edge_def))
+        .filter(|i| i.lease.expires_at > inputs.now.as_second())
+        .ok_or_else(|| {
+            CoreError::Unavailable(
+                "the gateway's UniFi assignment is unavailable or expired; refresh the controller before granting temporary allows"
+                    .into(),
+            )
+        })?;
+    let Some(mac) = rec.mac.as_deref().filter(|m| picket_api::unifi::is_mac(m)) else {
+        return Err(CoreError::Forbidden(
+            "the blocked query has no verified device MAC address".into(),
+        ));
+    };
+    let (extra, authorised) = governing_profiles_for(
+        &issued.assignment,
+        inputs.snapshots.get(edge).map(|s| s.inventory.as_ref()),
+        mac,
+        rec.network.as_deref(),
+        Some(rec.client_ip.as_str()),
+        profile_id,
+    );
+    if !authorised {
+        return Err(CoreError::Forbidden(format!(
+            "device {mac:?} is no longer authorised for profile {profile_id:?}"
+        )));
+    }
     let mut governing: BTreeSet<String> = BTreeSet::new();
     governing.insert(profile_id.to_owned());
-    if inputs.controllers.contains_key(edge) {
-        let Some(mac) = rec.mac.as_deref() else {
-            return Err(CoreError::Forbidden(
-                "the blocked query has no verified device MAC address under this gateway's UniFi controller"
-                    .into(),
-            ));
-        };
-        let issued = model
-            .edges
-            .get(edge)
-            .and_then(|edge_def| crate::unifi::issue(inputs, model, edge_def))
-            .filter(|i| i.lease.expires_at > inputs.now.as_second())
-            .ok_or_else(|| {
-                CoreError::Unavailable(
-                    "the gateway's UniFi assignment is unavailable or expired; refresh the controller before granting temporary allows"
-                        .into(),
-                )
-            })?;
-        let (extra, authorised) = governing_profiles_for(
-            &issued.assignment,
-            inputs.snapshots.get(edge).map(|s| s.inventory.as_ref()),
-            mac,
-            rec.network.as_deref(),
-            Some(rec.client_ip.as_str()),
-            profile_id,
-        );
-        if !authorised {
-            return Err(CoreError::Forbidden(format!(
-                "device {mac:?} is no longer authorised for profile {profile_id:?}"
-            )));
-        }
-        governing.extend(extra);
-    }
+    governing.extend(extra);
     let mut min_max = BYPASS_MAX_DURATION_S;
     let mut limiting_profile = profile_id.to_owned();
     let mut limiting_profile_name = model
@@ -688,7 +716,7 @@ fn evaluate_grant_policy(
         };
         let temporary_allows = &p.edge.temporary_allows;
         let max_s = temporary_allows.max_duration.as_secs().min(BYPASS_MAX_DURATION_S);
-        if !temporary_allows.self_service || max_s == 0 {
+        if !temporary_allows.self_service || max_s < MIN_DURATION_S {
             return Err(CoreError::Forbidden(format!(
                 "profile {gid:?} doesn't permit temporary allows: the edge would \
                  revoke the allow at its next check"
@@ -868,6 +896,7 @@ struct PendingGrantRow {
     grant_id: String,
     device: Option<String>,
     client_ip: String,
+    network: Option<String>,
     profile: Option<String>,
     expires_at: String,
 }
@@ -887,39 +916,39 @@ fn evaluate_pending_grant(
     let Some(profile_id) = row.profile.as_deref() else {
         return PendingDecision::Refuse("profile_gone");
     };
+    if !model.profiles.contains_key(profile_id) {
+        return PendingDecision::Refuse("profile_gone");
+    }
+    let issued = issued_by_edge
+        .entry(row.edge_id.clone())
+        .or_insert_with(|| {
+            model
+                .edges
+                .get(&row.edge_id)
+                .and_then(|def| crate::unifi::issue(inputs, model, def))
+                .filter(|i| i.lease.expires_at > now.as_second())
+        })
+        .as_ref();
+    let Some(issued) = issued else {
+        return PendingDecision::Refuse("bypass_off");
+    };
+    let Some(mac) = row.device.as_deref().filter(|m| picket_api::unifi::is_mac(m)) else {
+        return PendingDecision::Refuse("unknown_device");
+    };
+    let (extra, authorised) = governing_profiles_for(
+        &issued.assignment,
+        inputs.snapshots.get(&row.edge_id).map(|s| s.inventory.as_ref()),
+        mac,
+        row.network.as_deref(),
+        Some(row.client_ip.as_str()),
+        profile_id,
+    );
+    if !authorised {
+        return PendingDecision::Refuse("bypass_off");
+    }
     let mut governing: BTreeSet<String> = BTreeSet::new();
     governing.insert(profile_id.to_owned());
-
-    if inputs.controllers.contains_key(&row.edge_id) {
-        let Some(mac) = row.device.as_deref() else {
-            return PendingDecision::Refuse("unknown_device");
-        };
-        let issued = issued_by_edge
-            .entry(row.edge_id.clone())
-            .or_insert_with(|| {
-                model
-                    .edges
-                    .get(&row.edge_id)
-                    .and_then(|def| crate::unifi::issue(inputs, model, def))
-                    .filter(|i| i.lease.expires_at > now.as_second())
-            })
-            .as_ref();
-        let Some(issued) = issued else {
-            return PendingDecision::Refuse("bypass_off");
-        };
-        let (extra, authorised) = governing_profiles_for(
-            &issued.assignment,
-            inputs.snapshots.get(&row.edge_id).map(|s| s.inventory.as_ref()),
-            mac,
-            None,
-            Some(row.client_ip.as_str()),
-            profile_id,
-        );
-        if !authorised {
-            return PendingDecision::Refuse("bypass_off");
-        }
-        governing.extend(extra);
-    }
+    governing.extend(extra);
 
     let mut min_max = BYPASS_MAX_DURATION_S;
     for gid in &governing {
@@ -928,7 +957,7 @@ fn evaluate_pending_grant(
         };
         let ta = &p.edge.temporary_allows;
         let max_s = ta.max_duration.as_secs().min(BYPASS_MAX_DURATION_S);
-        if !ta.self_service || max_s == 0 {
+        if !ta.self_service || max_s < MIN_DURATION_S {
             return PendingDecision::Refuse("bypass_off");
         }
         min_max = min_max.min(max_s);
@@ -952,7 +981,7 @@ pub fn recheck_pending_in(
     let now_s = crate::util::ts(&now);
     let pending: Vec<PendingGrantRow> = {
         let mut st = tx.prepare(
-            "SELECT edge_id, grant_id, device, client, profile, expires_at
+            "SELECT edge_id, grant_id, device, client, network, profile, expires_at
              FROM edge_grants
              WHERE state = 'requested' AND expires_at > ?1",
         )?;
@@ -962,8 +991,9 @@ pub fn recheck_pending_in(
                 grant_id: r.get(1)?,
                 device: r.get(2)?,
                 client_ip: r.get(3)?,
-                profile: r.get(4)?,
-                expires_at: r.get(5)?,
+                network: r.get(4)?,
+                profile: r.get(5)?,
+                expires_at: r.get(6)?,
             })
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?

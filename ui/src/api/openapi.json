@@ -29737,7 +29737,7 @@
                 }
               }
             },
-            "description": "The record's profile doesn't permit temporary allows (temporary_allows.self_service is false)"
+            "description": "The blocked query has no verified device MAC address, the device is no longer authorised for the profile, or a governing profile doesn't permit temporary allows (temporary_allows.self_service is false or max_duration is below 60 seconds)."
           },
           "409": {
             "content": {
@@ -29750,7 +29750,14 @@
             "description": "`not_a_block`: the record is not a block with a block id; `profile_gone`: its profile no longer exists; `too_long`: over the profile's temporary_allows.max_duration; `too_many_grants`: as many grants as an edge's object carries already wait. Nothing was asked for. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "503": {
-            "$ref": "#/components/responses/Starting"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "The gateway has no configured UniFi controller, or its UniFi assignment is unavailable or expired. `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment."
           },
           "default": {
             "content": {
