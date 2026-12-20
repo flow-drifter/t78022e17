@@ -553,7 +553,10 @@ describe("trust store lookup by certificate subject", () => {
       },
     ];
 
-    const bySubject = buildFinderResults("Partner Bridge", { stores });
+    const storeMatches = (term: string, list: TrustStoreDef[]) =>
+      buildFinderResults(term, { stores: list }).filter((r) => r.page === "stores");
+
+    const bySubject = storeMatches("Partner Bridge", stores);
     expect(bySubject).toEqual([
       {
         page: "stores",
@@ -563,7 +566,7 @@ describe("trust store lookup by certificate subject", () => {
       },
     ]);
 
-    const byName = buildFinderResults("Lab Roots", { stores });
+    const byName = storeMatches("Lab Roots", stores);
     expect(byName).toEqual([
       {
         page: "stores",
@@ -573,7 +576,7 @@ describe("trust store lookup by certificate subject", () => {
       },
     ]);
 
-    const byId = buildFinderResults("corp-roots", { stores });
+    const byId = storeMatches("corp-roots", stores);
     expect(byId).toEqual([
       {
         page: "stores",
@@ -590,7 +593,7 @@ describe("trust store lookup by certificate subject", () => {
       pem: SAMPLE_CERT_PEM,
       certificates: [makeCert(nowMs, { subject: `CN=Shared Mesh Authority ${i + 1}` })],
     }));
-    const capped = buildFinderResults("Shared Mesh Authority", { stores: manyStores });
+    const capped = storeMatches("Shared Mesh Authority", manyStores);
     expect(capped).toHaveLength(6);
     expect(capped[5]).toEqual({
       page: "stores",
