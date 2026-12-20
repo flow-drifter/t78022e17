@@ -359,41 +359,7 @@ fn sync_host_swap_gauges(
     }
 }
 
-/// Writes one sample's presence row, gauges, CPU time used since the previous sample, lane depths
-/// and job durations.
-pub async fn write(state: &AppState, base: &CpuBase) {
-    let dir = state.data_dir.clone();
-    let Ok(s) = tokio::task::spawn_blocking(move || sample(&dir)).await else {
-        base.observe_cpu_ms(None);
-        state.metrics.cpu_ratio("", None);
-        state
-            .metrics
-            .counters
-            .remove_gauge("core_host_cpu_busy_ratio", &super::labels("", &[]));
-        let ts = state.clock.now().as_millisecond();
-        let boot = state.metrics.core_boot.clone();
-        let up = picket_api::duration::as_millis_i64(state.metrics.started.elapsed());
-        if let Err(e) = super::store::write_core_sample(
-            &state.metrics_db,
-            &state.metrics.series,
-            ts,
-            boot,
-            up,
-            Vec::new(),
-        )
-        .await
-        {
-            tracing::warn!(error = %e, "cannot store core's metrics sample");
-        }
-        return;
-    };
-    let sample_ts = state.clock.now().as_millisecond();
-    let boot = state.metrics.core_boot.clone();
-    let up = picket_api::duration::as_millis_i64(state.metrics.started.elapsed());
-    let l = |extra: &[(&str, &str)]| super::labels("", extra);
-    let mut gauges: Vec<(String, super::Labels, f64)> =
-        vec![("core_disk_used".into(), l(&[]), s.disk_used as f64)];
-    gauges.extend(crate::queues::registry::gauges(state).await);
+async fn record_lane_drops(state: &AppState, base: &CpuBase) {
     let totals = [
         state.scheduler.light.dropped(),
         state.scheduler.heavy.stats().dropped,
@@ -440,6 +406,79 @@ pub async fn write(state: &AppState, base: &CpuBase) {
             state.metrics.counters.add(&name, labels, value);
         }
     }
+}
+
+async fn flush_upstream_metrics(state: &AppState) {
+    let upstreams = state.metrics.upstreams.take();
+    if upstreams.is_empty() {
+        return;
+    }
+    let ts = state.clock.now().as_millisecond();
+    let mut counts = Vec::new();
+    let mut hists = Vec::new();
+    for (key, mut delta) in upstreams {
+        let lbl = super::labels("", &[("upstream", &key)]);
+        if delta.queries > 0 {
+            counts.push((
+                "core_upstream_queries".to_string(),
+                lbl.clone(),
+                ts,
+                delta.queries as f64,
+            ));
+        }
+        if delta.errors > 0 {
+            counts.push((
+                "core_upstream_errors".to_string(),
+                lbl.clone(),
+                ts,
+                delta.errors as f64,
+            ));
+        }
+        if delta.rtt_ms.count > 0 {
+            delta.rtt_ms.trim();
+            hists.push(("core_upstream_rtt_ms".to_string(), lbl, ts, delta.rtt_ms));
+        }
+    }
+    state.metrics.count(&state.metrics_db, counts).await;
+    state.metrics.histograms(&state.metrics_db, hists).await;
+}
+
+/// Writes one sample's presence row, gauges, CPU time used since the previous sample, lane depths
+/// and job durations.
+pub async fn write(state: &AppState, base: &CpuBase) {
+    let dir = state.data_dir.clone();
+    let Ok(s) = tokio::task::spawn_blocking(move || sample(&dir)).await else {
+        base.observe_cpu_ms(None);
+        state.metrics.cpu_ratio("", None);
+        state
+            .metrics
+            .counters
+            .remove_gauge("core_host_cpu_busy_ratio", &super::labels("", &[]));
+        let ts = state.clock.now().as_millisecond();
+        let boot = state.metrics.core_boot.clone();
+        let up = picket_api::duration::as_millis_i64(state.metrics.started.elapsed());
+        if let Err(e) = super::store::write_core_sample(
+            &state.metrics_db,
+            &state.metrics.series,
+            ts,
+            boot,
+            up,
+            Vec::new(),
+        )
+        .await
+        {
+            tracing::warn!(error = %e, "cannot store core's metrics sample");
+        }
+        return;
+    };
+    let sample_ts = state.clock.now().as_millisecond();
+    let boot = state.metrics.core_boot.clone();
+    let up = picket_api::duration::as_millis_i64(state.metrics.started.elapsed());
+    let l = |extra: &[(&str, &str)]| super::labels("", extra);
+    let mut gauges: Vec<(String, super::Labels, f64)> =
+        vec![("core_disk_used".into(), l(&[]), s.disk_used as f64)];
+    gauges.extend(crate::queues::registry::gauges(state).await);
+    record_lane_drops(state, base).await;
     if let Some(r) = s.rss {
         gauges.push(("core_rss".into(), l(&[]), r as f64));
     }
@@ -511,37 +550,7 @@ pub async fn write(state: &AppState, base: &CpuBase) {
             tracing::warn!(error = %e, "cannot store job durations");
         }
     }
-    let upstreams = state.metrics.upstreams.take();
-    if !upstreams.is_empty() {
-        let ts = state.clock.now().as_millisecond();
-        let mut counts = Vec::new();
-        let mut hists = Vec::new();
-        for (key, mut delta) in upstreams {
-            let lbl = l(&[("upstream", &key)]);
-            if delta.queries > 0 {
-                counts.push((
-                    "core_upstream_queries".to_string(),
-                    lbl.clone(),
-                    ts,
-                    delta.queries as f64,
-                ));
-            }
-            if delta.errors > 0 {
-                counts.push((
-                    "core_upstream_errors".to_string(),
-                    lbl.clone(),
-                    ts,
-                    delta.errors as f64,
-                ));
-            }
-            if delta.rtt_ms.count > 0 {
-                delta.rtt_ms.trim();
-                hists.push(("core_upstream_rtt_ms".to_string(), lbl, ts, delta.rtt_ms));
-            }
-        }
-        state.metrics.count(&state.metrics_db, counts).await;
-        state.metrics.histograms(&state.metrics_db, hists).await;
-    }
+    flush_upstream_metrics(state).await;
 }
 
 #[cfg(test)]

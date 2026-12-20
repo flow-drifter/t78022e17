@@ -1164,11 +1164,11 @@ describe("chart ranges, status windows, and queue labels", () => {
     expect(amberThreshold).not.toBeNull();
     expect(amberThreshold).toHaveAttribute("title", "Low-disk alert threshold (10.0 GiB free)");
     expect(amberThreshold?.getAttribute("style")).toMatch(/min\((?:calc\()?100% - 1\.5px\)?, 100%\)/);
-    expect(diskSlider).toHaveAttribute("aria-description", "Low-disk alert threshold (10.0 GiB free)");
+    expect(diskSlider).toHaveAccessibleDescription("Low-disk alert threshold (10.0 GiB free)");
 
     const hostMemSlider = screen.getByRole("slider", { name: "Host Memory" });
     expect(hostMemSlider.querySelector(".chart-threshold.blue")).toBeNull();
-    expect(hostMemSlider).not.toHaveAttribute("aria-description");
+    expect(hostMemSlider).not.toHaveAttribute("aria-describedby");
 
     // Isolating "Picket Core" via the native filter button switches to the blue container memory limit.
     const coreFilterBtn = screen.getByRole("button", { name: "Picket Core" });
@@ -1182,9 +1182,9 @@ describe("chart ranges, status windows, and queue labels", () => {
     const blueThreshold = coreMemSlider.querySelector<HTMLElement>(".chart-threshold.blue");
     expect(blueThreshold).not.toBeNull();
     expect(blueThreshold).toHaveAttribute("title", "Container memory limit (1.0 GiB)");
-    expect(coreMemSlider).toHaveAttribute("aria-description", "Container memory limit (1.0 GiB)");
+    expect(coreMemSlider).toHaveAccessibleDescription("Container memory limit (1.0 GiB)");
     expect(screen.getByRole("slider", { name: "Picket Core Disk used" }).querySelector(".chart-threshold")).toBeNull();
-    expect(screen.getByRole("slider", { name: "Picket Core Disk used" })).not.toHaveAttribute("aria-description");
+    expect(screen.getByRole("slider", { name: "Picket Core Disk used" })).not.toHaveAttribute("aria-describedby");
 
     cleanup();
 
@@ -1221,7 +1221,7 @@ describe("chart ranges, status windows, and queue labels", () => {
     const edgeBlueThreshold = edgeMemSlider.querySelector<HTMLElement>(".chart-threshold.blue");
     expect(edgeBlueThreshold).not.toBeNull();
     expect(edgeBlueThreshold).toHaveAttribute("title", "Container memory limit (512 MiB)");
-    expect(edgeMemSlider).toHaveAttribute("aria-description", "Container memory limit (512 MiB)");
+    expect(edgeMemSlider).toHaveAccessibleDescription("Container memory limit (512 MiB)");
   });
 
   it("supports keyboard navigation on ChartBars across focus, arrows, Home, End, Escape, and active threshold description", () => {
@@ -1244,7 +1244,7 @@ describe("chart ranges, status windows, and queue labels", () => {
     );
 
     const slider = screen.getByRole("slider", { name: "Host Disk used" });
-    expect(slider).toHaveAttribute("aria-description", "Low-disk alert threshold (20 GiB free)");
+    expect(slider).toHaveAccessibleDescription("Low-disk alert threshold (20 GiB free)");
     expect(slider.querySelector(".chart-threshold.amber")).not.toBeNull();
     expect(slider.querySelector(".bucket.marked")).toBeNull();
     expect(slider.querySelector(".chart-tip")).toBeNull();

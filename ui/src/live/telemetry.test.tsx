@@ -41,6 +41,40 @@ function makeQueueRow(id: string, name: string, overrides: Record<string, unknow
   };
 }
 
+function makeOverviewRoutes(opts: {
+  metrics: (c: Call) => unknown;
+  from: string;
+  to: string;
+  stepS?: number;
+  edges?: unknown[];
+  extra?: NonNullable<Parameters<typeof mockApi>[0]>;
+}): NonNullable<Parameters<typeof mockApi>[0]> {
+  const stepS = opts.stepS ?? 300;
+  return [
+    { method: "GET", path: "/metrics", body: opts.metrics },
+    { method: "GET", path: "/devices", body: { items: [], total: 0, complete: true, next_cursor: null } },
+    { method: "GET", path: "/unifi/clients", body: [] },
+    { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
+    {
+      method: "GET",
+      path: "/logs/totals",
+      body: {
+        total: 0,
+        by_decision: { allow: 0, block: 0, refused: 0, rewrite: 0, servfail: 0 },
+        complete: true,
+        from: opts.from,
+        to: opts.to,
+        over_time: [],
+        step_s: stepS,
+        most: { names: [], blocked_names: [], devices: [], profiles: [] },
+      },
+    },
+    { method: "GET", path: "/alerts", body: { items: [], next_cursor: null } },
+    { method: "GET", path: "/edges", body: { items: opts.edges ?? [], next_cursor: null } },
+    ...(opts.extra ?? []),
+  ];
+}
+
 describe("live Core telemetry: Overview, System status, Gateway Activity/Performance, Clients & Profiles", () => {
   afterEach(() => {
     vi.useRealTimers();
@@ -1184,36 +1218,18 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     const t1 = Math.floor(Date.parse("2026-12-19T12:00:00Z") / 1000);
 
     // 1. Fresh Core with no telemetry series at all: neutral empty states, no fake zeros, no Incomplete data.
-    mockApi([
-      {
-        method: "GET",
-        path: "/metrics",
-        body: (c: Call) => ({
+    mockApi(
+      makeOverviewRoutes({
+        from: "2026-12-18T12:14:20Z",
+        to: "2026-12-19T12:14:20Z",
+        stepS: 900,
+        metrics: (c) => ({
           step_s: 900,
           range: makeChartRange(c.query.get("from")!, c.query.get("to")!, 900),
           series: [],
         }),
-      },
-      { method: "GET", path: "/devices", body: { items: [], total: 0, complete: true, next_cursor: null } },
-      { method: "GET", path: "/unifi/clients", body: [] },
-      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
-      {
-        method: "GET",
-        path: "/logs/totals",
-        body: {
-          total: 0,
-          by_decision: { allow: 0, block: 0, refused: 0, rewrite: 0, servfail: 0 },
-          complete: true,
-          from: "2026-12-18T12:14:20Z",
-          to: "2026-12-19T12:14:20Z",
-          over_time: [],
-          step_s: 900,
-          most: { names: [], blocked_names: [], devices: [], profiles: [] },
-        },
-      },
-      { method: "GET", path: "/alerts", body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
-    ]);
+      }),
+    );
 
     const firstRender = renderLive("/?window=72h");
     expect(await screen.findByText("No DNS telemetry in this time range.")).toBeInTheDocument();
@@ -1224,11 +1240,12 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
 
     // 2. Quiet covered Overview: zero queries + Core presence with no feed runs -> zero totals, no Incomplete data,
     // and right-edge tick displays the actual last completed boundary (12:00), never "Now".
-    mockApi([
-      {
-        method: "GET",
-        path: "/metrics",
-        body: (c: Call) => {
+    mockApi(
+      makeOverviewRoutes({
+        from: "2026-12-16T12:14:20Z",
+        to: "2026-12-19T12:14:20Z",
+        stepS: 900,
+        metrics: (c) => {
           const requested = (c.query.get("series") ?? "").split(",");
           const range = makeChartRange(c.query.get("from")!, c.query.get("to")!, 900);
           if (requested.includes("queries")) {
@@ -1247,27 +1264,8 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
             series: [{ name: "core_disk_used", labels: {}, edge: null, points: [[t0, 4096], [t1, 4096]] }],
           };
         },
-      },
-      { method: "GET", path: "/devices", body: { items: [], total: 0, complete: true, next_cursor: null } },
-      { method: "GET", path: "/unifi/clients", body: [] },
-      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
-      {
-        method: "GET",
-        path: "/logs/totals",
-        body: {
-          total: 0,
-          by_decision: { allow: 0, block: 0, refused: 0, rewrite: 0, servfail: 0 },
-          complete: true,
-          from: "2026-12-16T12:14:20Z",
-          to: "2026-12-19T12:14:20Z",
-          over_time: [],
-          step_s: 900,
-          most: { names: [], blocked_names: [], devices: [], profiles: [] },
-        },
-      },
-      { method: "GET", path: "/alerts", body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
-    ]);
+      }),
+    );
 
     renderLive("/?window=72h");
     expect(await screen.findByText("No queries recorded")).toBeInTheDocument();
@@ -1436,41 +1434,25 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
       status: { edge: `gw-${idx + 1}`, online: true, last_seen: new Date().toISOString(), conditions: [] },
     }));
 
-    mockApi([
-      {
-        method: "GET",
-        path: "/metrics",
-        body: (c: Call) => ({
+    mockApi(
+      makeOverviewRoutes({
+        from: new Date(t0 * 1000).toISOString(),
+        to: new Date((t0 + 300) * 1000).toISOString(),
+        edges,
+        metrics: (c) => ({
           step_s: 300,
           range: makeChartRange(c.query.get("from")!, c.query.get("to")!, 300),
           series: [{ name: "core_disk_used", labels: {}, edge: null, points: [[t0, 4096]] }],
         }),
-      },
-      { method: "GET", path: "/devices", body: { items: [], total: 0, complete: true, next_cursor: null } },
-      { method: "GET", path: "/unifi/clients", body: [] },
-      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
-      {
-        method: "GET",
-        path: "/logs/totals",
-        body: {
-          total: 0,
-          by_decision: { allow: 0, block: 0, refused: 0, rewrite: 0, servfail: 0 },
-          complete: true,
-          from: new Date(t0 * 1000).toISOString(),
-          to: new Date((t0 + 300) * 1000).toISOString(),
-          over_time: [],
-          step_s: 300,
-          most: { names: [], blocked_names: [], devices: [], profiles: [] },
-        },
-      },
-      { method: "GET", path: "/alerts", body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/edges", body: { items: edges, next_cursor: null } },
-      { method: "GET", path: "/feeds", body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/feed-status", body: [] },
-      { method: "GET", path: "/edges/pending", body: [] },
-      { method: "GET", path: "/unifi/devices", body: [] },
-      { method: "GET", path: "/unifi/controller", body: null },
-    ]);
+        extra: [
+          { method: "GET", path: "/feeds", body: { items: [], next_cursor: null } },
+          { method: "GET", path: "/feed-status", body: [] },
+          { method: "GET", path: "/edges/pending", body: [] },
+          { method: "GET", path: "/unifi/devices", body: [] },
+          { method: "GET", path: "/unifi/controller", body: null },
+        ],
+      }),
+    );
 
     renderLive("/");
     const allFeeds = await screen.findByRole("link", { name: /All feeds/i });
@@ -1626,34 +1608,15 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
         path: "/alert-kinds",
         body: [{ kind: "edge_offline", title: "Gateway offline", area: "health", default_severity: "critical", default_delay_s: 90, effective_delay_s: 90 }],
       },
-      {
-        method: "GET",
-        path: "/metrics",
-        body: (c: Call) => ({
+      ...makeOverviewRoutes({
+        from: new Date(t0 * 1000).toISOString(),
+        to: new Date((t0 + 300) * 1000).toISOString(),
+        metrics: (c) => ({
           step_s: 300,
           range: makeChartRange(c.query.get("from")!, c.query.get("to")!, 300),
           series: [{ name: "core_disk_used", labels: {}, edge: null, points: [[t0, 4096]] }],
         }),
-      },
-      { method: "GET", path: "/devices", body: { items: [], total: 0, complete: true, next_cursor: null } },
-      { method: "GET", path: "/unifi/clients", body: [] },
-      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
-      {
-        method: "GET",
-        path: "/logs/totals",
-        body: {
-          total: 0,
-          by_decision: { allow: 0, block: 0, refused: 0, rewrite: 0, servfail: 0 },
-          complete: true,
-          from: new Date(t0 * 1000).toISOString(),
-          to: new Date((t0 + 300) * 1000).toISOString(),
-          over_time: [],
-          step_s: 300,
-          most: { names: [], blocked_names: [], devices: [], profiles: [] },
-        },
-      },
-      { method: "GET", path: "/alerts", body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
+      }),
     ]);
 
     // 1. Waiting work + watched conditions with 0 open alerts.
@@ -1666,7 +1629,7 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     expect(screen.getByText("Pending alerts")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /Gateway offline · e-home/i })).toHaveAttribute("href", "/unifi/e-home");
     // Sidebar nav badges reflect pending work without open alerts.
-    expect(screen.getByRole("link", { name: /UniFi Devices, 2 needing attention/i })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "UniFi Devices, 2 pending keys" })).toBeInTheDocument();
     view1.unmount();
 
     // 2. Grouped causes (>6 groups), per-provider feed_added linking to Files tab, exact 25,000 total + partial warning.

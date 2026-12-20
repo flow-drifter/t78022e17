@@ -172,7 +172,8 @@ export function mockApi(routes: Route[] = []) {
       const by_area: Record<string, number> = { traffic: 0, lists: 0, health: 0 };
       const by_severity: Record<string, number> = { info: 0, warning: 0, critical: 0 };
       const by_kind: Record<string, number> = {};
-      const rankOf = (s?: string) => (s === "critical" ? 2 : s === "warning" ? 1 : 0);
+      const severityRank: Record<string, number> = { critical: 2, warning: 1 };
+      const rankOf = (s?: string) => severityRank[s ?? ""] ?? 0;
       const groups = new Map<string, { key: string; kind: string; area: string; severity: string; count: number; since: string; alert: MockAlert }>();
       for (const a of open) {
         if (a.area) by_area[a.area] = (by_area[a.area] ?? 0) + 1;

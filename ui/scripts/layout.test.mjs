@@ -2513,10 +2513,16 @@ test("live ui/dist renders both amber and blue chart threshold lines in both the
     assert.ok(amber.width >= 1, `amber border-top-width (${amber.width}) in ${theme} theme`);
     assert.equal(amber.color, amber.expectedColor, `amber border colour must resolve --gold in ${theme} theme`);
 
+    const readDescribedBy = async (locator) =>
+      locator.evaluate((el) => {
+        const id = el.getAttribute("aria-describedby");
+        return id ? document.getElementById(id)?.textContent ?? "" : "";
+      });
+
     // Keyboard access to Disk used chart measurements and active threshold description.
     const diskSlider = page.getByRole("slider", { name: "Host Disk used" });
     await diskSlider.focus();
-    assert.match(await diskSlider.getAttribute("aria-description"), /Low-disk alert threshold/);
+    assert.match(await readDescribedBy(diskSlider), /Low-disk alert threshold/);
     const firstValue = await diskSlider.getAttribute("aria-valuetext");
     await page.keyboard.press("ArrowRight");
     const secondValue = await diskSlider.getAttribute("aria-valuetext");
@@ -2538,7 +2544,7 @@ test("live ui/dist renders both amber and blue chart threshold lines in both the
 
     const memSlider = page.getByRole("slider", { name: "Picket Core Memory" });
     await memSlider.focus();
-    assert.match(await memSlider.getAttribute("aria-description"), /Container memory limit/);
+    assert.match(await readDescribedBy(memSlider), /Container memory limit/);
     await page.keyboard.press("Escape");
 
     // Reset filter back to all for the next theme pass.

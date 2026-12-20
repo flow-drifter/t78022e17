@@ -581,6 +581,25 @@ export function buildCoreResources(
   };
 }
 
+function emptyEdgeDnsPoint(time: number, end: number): EdgeDnsPoint {
+  return {
+    time,
+    end,
+    hits: null,
+    misses: null,
+    hitRate: null,
+    noLookups: false,
+    latencyMs: null,
+    cpu: { total: null, parts: [] },
+    memory: { total: null, parts: [] },
+  };
+}
+
+function edgeProcessCpuPercent(rawMs: number | null, spanMs: number, cores: number | null): number | null {
+  if (rawMs !== null && rawMs < 0) return rawMs;
+  return normalizeProcessCpuPercent(rawMs, spanMs, cores);
+}
+
 /** Computes aligned gateway DNS cache hit rate, latency, CPU, and memory (with container limit). */
 export function buildEdgePerformance(
   chart: Pick<Chart, "step_s" | "series" | "boundaries"> & { range?: Partial<Chart["range"]> },
@@ -599,17 +618,7 @@ export function buildEdgePerformance(
   const points: EdgeDnsPoint[] = intervals.map(({ time, end }) => {
     // Only admit intervals completed by the gateway's last report; partial trailing buckets stay gaps.
     if (lastSeenCutoff !== null && end > lastSeenCutoff) {
-      return {
-        time,
-        end,
-        hits: null,
-        misses: null,
-        hitRate: null,
-        noLookups: false,
-        latencyMs: null,
-        cpu: { total: null, parts: [] },
-        memory: { total: null, parts: [] },
-      };
+      return emptyEdgeDnsPoint(time, end);
     }
 
     const value = (name: string) => lines.get(name)?.get(time / 1000) ?? null;
@@ -635,14 +644,8 @@ export function buildEdgePerformance(
     const edgeRss = value("rss");
     const helperRss = value("cgroup_mem.helper_rss");
 
-    const edgeCpu =
-      edgeCpuMs !== null && edgeCpuMs < 0
-        ? edgeCpuMs
-        : normalizeProcessCpuPercent(edgeCpuMs, end - time, cores);
-    const helperCpu =
-      helperCpuMs !== null && helperCpuMs < 0
-        ? helperCpuMs
-        : normalizeProcessCpuPercent(helperCpuMs, end - time, cores);
+    const edgeCpu = edgeProcessCpuPercent(edgeCpuMs, end - time, cores);
+    const helperCpu = edgeProcessCpuPercent(helperCpuMs, end - time, cores);
 
     return {
       time,
