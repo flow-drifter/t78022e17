@@ -77,6 +77,8 @@ pub struct Rec {
     pub trials: Vec<picket_api::logs::TrialMatch>,
     /// The referenced answer's wire, when the partition holds it.
     pub answer_wire: Option<Vec<u8>>,
+    /// True when the partition row holds an edge request trace (`trace_json`).
+    pub has_trace: bool,
 }
 
 /// The `events` columns read, with the default for a partition that lacks one.
@@ -171,8 +173,15 @@ pub fn select_sql_from(p: &Partition, table: &str) -> String {
     } else {
         "a.wire"
     };
+    let has_trace = if p.has_column(table, "trace_json") {
+        "(e.trace_json IS NOT NULL AND e.trace_json != '')"
+    } else if p.has_column(table, "timings_json") {
+        "(e.timings_json IS NOT NULL AND json_valid(e.timings_json) AND json_extract(e.timings_json, '$.trace') IS NOT NULL)"
+    } else {
+        "0"
+    };
     format!(
-        "SELECT e.rowid, {}, v.versions_json, v.blake3, {wire} FROM \"{table}\" e {vs} {ans}",
+        "SELECT e.rowid, {}, v.versions_json, v.blake3, {wire}, {has_trace} FROM \"{table}\" e {vs} {ans}",
         cols.join(", ")
     )
 }
@@ -264,6 +273,7 @@ pub fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Rec> {
         versions_json: r.get::<_, Option<String>>(53)?.unwrap_or_default(),
         versions_blake3: r.get::<_, Option<String>>(54)?.unwrap_or_default(),
         answer_wire: r.get(55)?,
+        has_trace: r.get::<_, Option<i64>>(56)?.unwrap_or(0) != 0,
     })
 }
 

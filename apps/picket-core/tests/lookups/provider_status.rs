@@ -460,6 +460,7 @@ async fn flush_confirmation_auth_alerts_scopes_scores_and_log_filter() {
     assert_eq!(st_edge_pending["flush_state"], "pending", "{st_edge_pending}");
     assert_eq!(st_edge_pending["flush_history"][0]["scope"], "edge");
     assert_eq!(st_edge_pending["flush_history"][0]["edge"], edge.id);
+    assert_eq!(st_edge_pending["flush_history"][0]["request_id"], req_id);
     assert_eq!(st_edge_pending["flush_history"][0]["confirmed"], json!(false));
 
     c.state.edges.hub.update_live(&edge.id, |live| {
@@ -763,4 +764,458 @@ async fn lookup_provider_log_filter_returns_per_provider_verdicts() {
     assert_eq!(st, StatusCode::OK, "{detail}");
     assert!(detail.get("provider_lookups").is_none(), "{detail}");
     assert_eq!(detail["lookups"].as_array().unwrap().len(), 2, "{detail}");
+}
+
+/// `GET /lookup-provider-status` summarizes provider health, self-test, alerts, queue, edge
+/// sender counts/offline distinction, and flush state in one batched paginated call without
+/// per-provider status requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lookup_provider_status_batch_endpoint_and_flush_request_id() {
+    use common::edge::FakeEdge;
+    use jiff::SignedDuration;
+    use std::sync::Arc;
+
+    let c = core().await;
+    for id in ["p_alpha", "p_beta"] {
+        let r = ui(&c, Method::POST, "/lookup-providers")
+            .json(&http_json(id))
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    }
+    let r = ui(&c, Method::PUT, "/profiles/default")
+        .json(&json!({
+            "id": "default",
+            "name": "Default",
+            "lookup_providers": [
+                {"provider": "p_alpha", "timing": "before_answer"},
+                {"provider": "p_beta", "timing": "after_answer"}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+
+    runtime_loaded(&c, |m| {
+        m.lookup_providers.contains_key("p_alpha") && m.lookup_providers.contains_key("p_beta")
+    })
+    .await;
+
+    let edge = FakeEdge::registered(&c, "edge-batch").await;
+    let now = c.state.clock.now();
+    let now_s = picket_api::time::format_micros(&now);
+    let alpha_gen = c.state.config.model().await.unwrap().lookup_providers["p_alpha"]
+        .cache_generation
+        .clone();
+
+    c.state.edges.hub.update_live(&edge.id, |live| {
+        live.last_seen = Some(now);
+        live.last_seen_mono = None;
+        live.heartbeat_at = Some(now);
+        live.heartbeat = Some(Arc::new(picket_api::session::Heartbeat {
+            boot: "b1".into(),
+            ts: now,
+            metrics: picket_api::session::Metrics {
+                lookups: [(
+                    "p_alpha".to_owned(),
+                    picket_api::session::LookupMetrics {
+                        calls: 42,
+                        errors: 3,
+                        state: picket_api::session::LookupClientState::RateLimited,
+                        retry_after_s: Some(45),
+                        cache_generation: Some(alpha_gen.clone()),
+                        ..Default::default()
+                    },
+                )]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+    });
+
+    // Seed self-test, queue, verdict, and open alert rows in core.db.
+    let self_test_json = json!({
+        "at": now_s,
+        "trigger": "manual",
+        "name": "check.example",
+        "expect": "block",
+        "result": "pass",
+        "verdict": "block"
+    })
+    .to_string();
+    let ts_db = now_s.clone();
+    let gen_db = alpha_gen.clone();
+    c.state
+        .db
+        .write(move |db| {
+            db.execute(
+                "UPDATE lookup_providers SET last_self_test_json = ?1 WHERE id = 'p_alpha'",
+                [&self_test_json],
+            )?;
+            db.execute(
+                "INSERT INTO lookup_queue(provider_id, name, reason, first_seen, next_at, context_json)
+                 VALUES ('p_alpha', 'q.example', 'after_answer', ?1, ?1, '{}')",
+                [&ts_db],
+            )?;
+            db.execute(
+                "INSERT INTO lookup_verdicts(provider_id, name, verdict, obtained_at, generation, source)
+                 VALUES ('p_alpha', 'v.example', 'clean', ?1, ?2, 'core')",
+                rusqlite::params![&ts_db, &gen_db],
+            )?;
+            db.execute(
+                "INSERT INTO alerts(type, severity, kind, dedupe_key, title, details_json, first_seen, last_seen, count, state)
+                 VALUES ('operational', 'warning', 'lookup_self_test_failed', 'lookup_self_test_failed:p_alpha',
+                         'Self-test failed', '{}', ?1, ?1, 1, 'open')",
+                [&ts_db],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+
+    // First page (limit=1) returns p_alpha with next_cursor.
+    let (st, page1) = get(&c, "/lookup-provider-status?limit=1").await;
+    assert_eq!(st, StatusCode::OK, "{page1}");
+    let items1 = page1["items"].as_array().unwrap();
+    assert_eq!(items1.len(), 1, "{page1}");
+    let alpha = &items1[0];
+    assert_eq!(alpha["provider"], "p_alpha");
+    assert_eq!(alpha["state"], "rate_limited");
+    assert!(alpha["retry_at"].is_string(), "{alpha}");
+    assert_eq!(alpha["edge_calls"], 42);
+    assert_eq!(alpha["edge_errors"], 3);
+    assert_eq!(alpha["queue"], 1);
+    assert_eq!(alpha["verdicts"], 1);
+    assert_eq!(alpha["open_alert_count"], 1);
+    assert!(alpha["open_alert_id"].is_i64(), "{alpha}");
+    assert_eq!(alpha["last_self_test"]["result"], "pass");
+    assert_eq!(alpha["online_edges"], 1);
+    assert_eq!(alpha["offline_edges"], 0);
+    assert_eq!(alpha["sync_attached"], json!(true));
+    assert_eq!(alpha["flush_state"], "confirmed");
+    let cursor = page1["next_cursor"].as_str().expect("next_cursor expected");
+
+    // Second page returns p_beta with null next_cursor.
+    let (st, page2) = get(&c, &format!("/lookup-provider-status?limit=1&cursor={cursor}")).await;
+    assert_eq!(st, StatusCode::OK, "{page2}");
+    let items2 = page2["items"].as_array().unwrap();
+    assert_eq!(items2.len(), 1, "{page2}");
+    assert_eq!(items2[0]["provider"], "p_beta");
+    assert_eq!(items2[0]["state"], "active");
+    assert_eq!(items2[0]["sync_attached"], json!(false));
+    assert_eq!(items2[0]["online_edges"], 0);
+    assert_eq!(items2[0]["offline_edges"], 0);
+    assert!(page2["next_cursor"].is_null(), "{page2}");
+
+    // Bad cursor returns 400.
+    let (st, _) = get(&c, "/lookup-provider-status?cursor=%%%").await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Individual edge flush marks both detailed status and batch summary pending with request_id.
+    let r = ui(&c, Method::POST, &format!("/edges/{}/flush", edge.id))
+        .json(&json!({"provider": "p_alpha"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
+    let flush_resp: Value = r.json().await.unwrap();
+    let req_id = flush_resp["request_id"].as_str().unwrap().to_string();
+
+    let (_, detail_pending) = get(&c, "/lookup-providers/p_alpha/status").await;
+    assert_eq!(detail_pending["flush_state"], "pending", "{detail_pending}");
+    assert_eq!(detail_pending["flush_history"][0]["request_id"], req_id);
+    assert_eq!(detail_pending["flush_history"][0]["confirmed"], json!(false));
+
+    let (_, batch_pending) = get(&c, "/lookup-provider-status").await;
+    let alpha_pending = batch_pending["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["provider"] == "p_alpha")
+        .unwrap();
+    assert_eq!(alpha_pending["flush_state"], "pending", "{alpha_pending}");
+
+    // Edge acknowledges flush -> both status endpoints report confirmed.
+    c.state.edges.hub.update_live(&edge.id, |live| {
+        live.applied
+            .flush_lookups
+            .insert("p_alpha".to_owned(), req_id.clone());
+    });
+    let (_, detail_done) = get(&c, "/lookup-providers/p_alpha/status").await;
+    assert_eq!(detail_done["flush_state"], "confirmed", "{detail_done}");
+    assert_eq!(detail_done["flush_history"][0]["request_id"], req_id);
+    assert_eq!(detail_done["flush_history"][0]["confirmed"], json!(true));
+
+    // Age the edge's heartbeat past the 90s offline threshold -> online_edges=0, offline_edges=1.
+    let stale_ts = now - SignedDuration::from_secs(120);
+    c.state.edges.hub.update_live(&edge.id, |live| {
+        live.last_seen = Some(stale_ts);
+        live.last_seen_mono = None;
+        live.heartbeat_at = Some(stale_ts);
+        if let Some(hb) = &live.heartbeat {
+            let mut aged = (**hb).clone();
+            aged.ts = stale_ts;
+            live.heartbeat = Some(Arc::new(aged));
+        }
+    });
+    let (_, batch_offline) = get(&c, "/lookup-provider-status").await;
+    let alpha_offline = batch_offline["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["provider"] == "p_alpha")
+        .unwrap();
+    assert_eq!(alpha_offline["online_edges"], 0, "{alpha_offline}");
+    assert_eq!(alpha_offline["offline_edges"], 1, "{alpha_offline}");
+    assert_eq!(alpha_offline["sync_attached"], json!(true), "{alpha_offline}");
+    assert_eq!(alpha_offline["flush_state"], "confirmed", "{alpha_offline}");
+}
+
+/// `GET /logs` and `GET /logs/totals` distinguish inline, recorded background, and no-lookup
+/// queries across providers (including deleted providers, late trace results, missing traces,
+/// pagination, and post-expiry behavior without fabricating verdicts from `lookup_verdicts`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lookup_timing_and_background_trace_filtering_in_logs_and_totals() {
+    use common::edge::FakeEdge;
+    use jiff::SignedDuration;
+
+    let c = core().await;
+    for id in ["prov_inline", "prov_bg", "prov_deleted"] {
+        let r = ui(&c, Method::POST, "/lookup-providers")
+            .json(&http_json(id))
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    }
+    runtime_loaded(&c, |m| m.lookup_providers.contains_key("prov_deleted")).await;
+
+    let edge = FakeEdge::registered(&c, "edge-trace").await;
+    let base = c.state.clock.now();
+    let ts_at =
+        |offset_s: i64| picket_api::time::format_micros(&(base - SignedDuration::from_secs(offset_s)));
+
+    let bg_gen = c.state.config.model().await.unwrap().lookup_providers["prov_bg"]
+        .cache_generation
+        .clone();
+    let del_gen = c.state.config.model().await.unwrap().lookup_providers["prov_deleted"]
+        .cache_generation
+        .clone();
+    let inline_gen = "00000000000000i1";
+
+    let trace_blob = json!({
+        "truncated": false,
+        "spans": [
+            {"id": 0, "operation": "provider", "source": "prov_inline", "outcome": "clean", "start_us": 100, "duration_us": 300}
+        ]
+    });
+
+    let make_traced = |seq: u64, offset_s: i64, name: &str| {
+        let mut q = common::edge::query("b1", seq, &ts_at(offset_s), name, None);
+        q["profile"] = json!("default");
+        q["us"] = json!({"total": 1200, "trace": trace_blob});
+        q
+    };
+
+    // 1. Inline-only (traced).
+    let mut q1 = make_traced(1, 60, "inline-only.example");
+    q1["lookups"] = json!([
+        {"provider": "prov_inline", "verdict": "clean", "cached": false, "gen": inline_gen, "ms": 5, "timed_out": false, "retry": false}
+    ]);
+
+    // 2. Background-only (traced), checked by prov_bg (initially pending, then block) and prov_deleted.
+    let q2 = make_traced(2, 50, "bg-only.example");
+
+    // 3. Mixed inline + background (traced): prov_inline inline, prov_bg cached_clean background.
+    let mut q3 = make_traced(3, 40, "mixed.example");
+    q3["lookups"] = json!([
+        {"provider": "prov_inline", "verdict": "clean", "cached": true, "gen": inline_gen, "ms": 1, "timed_out": false, "retry": false}
+    ]);
+
+    // 4. Traced with zero lookups.
+    let q4 = make_traced(4, 30, "traced-none.example");
+
+    // 5. Untraced (no trace captured) with zero inline lookups.
+    let mut q5 = common::edge::query("b1", 5, &ts_at(20), "untraced-none.example", None);
+    q5["profile"] = json!("default");
+
+    // 6. Traced query whose background trace later expires (cache still holds a verdict, must NOT fabricate).
+    let q6 = make_traced(6, 10, "bg-expired.example");
+
+    let resp = edge.post_logs(&[q1, q2, q3, q4, q5, q6]).await;
+    assert_eq!(resp.status(), StatusCode::OK, "{}", resp.text().await.unwrap());
+
+    // Seed background waterfall rows in core.db.
+    let ts2 = ts_at(50);
+    let ts3 = ts_at(40);
+    let ts6 = ts_at(10);
+    let bg_gen_db = bg_gen.clone();
+    let del_gen_db = del_gen.clone();
+    let edge_id_db = edge.id.clone();
+    c.state
+        .db
+        .write(move |db| {
+            // q2: prov_bg queued (pending), prov_deleted immediate cached_clean.
+            db.execute(
+                "INSERT INTO lookup_queue(provider_id, name, reason, first_seen, next_at, context_json, trace_key)
+                 VALUES ('prov_bg', 'bg-only.example', 'after_answer', ?1, ?1,
+                         '{\"need\":{\"kind\":\"after_answer\",\"due_at\":\"\"},\"version\":1,\"trace_through\":0}', 'work-q2')",
+                [&ts2],
+            )?;
+            db.execute(
+                "INSERT INTO lookup_trace_queries(edge, boot, seq, provider, query_ts, clock_id, queued_us, work, generation, version, shared, immediate)
+                 VALUES (?1, 'b1', 2, 'prov_bg', ?2, 'ep1', 100, 'work-q2', ?3, 1, 0, NULL)",
+                rusqlite::params![&edge_id_db, &ts2, &bg_gen_db],
+            )?;
+            db.execute(
+                "INSERT INTO lookup_trace_queries(edge, boot, seq, provider, query_ts, clock_id, queued_us, work, generation, version, shared, immediate)
+                 VALUES (?1, 'b1', 2, 'prov_deleted', ?2, 'ep1', 110, NULL, ?3, 0, 0, 'cached_clean')",
+                rusqlite::params![&edge_id_db, &ts2, &del_gen_db],
+            )?;
+            // q3: prov_bg immediate cached_clean.
+            db.execute(
+                "INSERT INTO lookup_trace_queries(edge, boot, seq, provider, query_ts, clock_id, queued_us, work, generation, version, shared, immediate)
+                 VALUES (?1, 'b1', 3, 'prov_bg', ?2, 'ep1', 200, NULL, ?3, 0, 0, 'cached_clean')",
+                rusqlite::params![&edge_id_db, &ts3, &bg_gen_db],
+            )?;
+            // q6: recorded verdict in lookup_verdicts cache, but NO lookup_trace_queries (simulating post-expiry).
+            db.execute(
+                "INSERT INTO lookup_verdicts(provider_id, name, verdict, obtained_at, generation, source)
+                 VALUES ('prov_bg', 'bg-expired.example', 'block', ?1, ?2, 'core')",
+                rusqlite::params![&ts6, &bg_gen_db],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+
+    // Delete prov_deleted; historical background trace must remain queryable by its ID.
+    let r = ui(&c, Method::DELETE, "/lookup-providers/prov_deleted")
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+
+    let names_of = |page: &Value| -> Vec<String> {
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["qname"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // 1. Background-only provider filter returns q3 and q2 (q2 still pending before terminal write).
+    let (st, bg_logs) = get(&c, "/logs?lookup_provider=prov_bg").await;
+    assert_eq!(st, StatusCode::OK, "{bg_logs}");
+    assert_eq!(names_of(&bg_logs), vec!["mixed.example", "bg-only.example"]);
+    let q2_row = &bg_logs["items"][1];
+    assert_eq!(q2_row["has_trace"], json!(true));
+    assert_eq!(q2_row["has_background_lookups"], json!(true));
+    assert!(q2_row.get("has_inline_lookups").is_none());
+    assert_eq!(q2_row["provider_async_lookups"][0]["outcome"], "pending");
+    let q3_row = &bg_logs["items"][0];
+    assert_eq!(q3_row["has_inline_lookups"], json!(true));
+    assert_eq!(q3_row["has_background_lookups"], json!(true));
+    assert_eq!(q3_row["provider_async_lookups"][0]["outcome"], "cached_clean");
+
+    let (st, bg_totals) = get(&c, "/logs/totals?lookup_provider=prov_bg").await;
+    assert_eq!(st, StatusCode::OK, "{bg_totals}");
+    assert_eq!(bg_totals["total"], 2);
+    assert_eq!(bg_totals["traced"], 2);
+
+    // 2. Late trace completion updates q2 from pending -> block without changing query decision.
+    let ts2_done = ts_at(45);
+    let bg_gen_done = bg_gen.clone();
+    c.state
+        .db
+        .write(move |db| {
+            db.execute(
+                "INSERT INTO lookup_trace_results(work, generation, after_version, through_version, clock_id, start_us, end_us, settled_us, attempts, outcome, joined, recorded_at)
+                 VALUES ('work-q2', ?1, 0, 1, 'ep1', 150, 900, 920, 1, 'block', 0, ?2)",
+                rusqlite::params![&bg_gen_done, &ts2_done],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+
+    let (st, bg_logs_after) = get(&c, "/logs?lookup_provider=prov_bg&lookup_timing=background").await;
+    assert_eq!(st, StatusCode::OK, "{bg_logs_after}");
+    assert_eq!(names_of(&bg_logs_after), vec!["mixed.example", "bg-only.example"]);
+    assert_eq!(bg_logs_after["items"][1]["decision"], "allow");
+    assert_eq!(
+        bg_logs_after["items"][1]["provider_async_lookups"][0]["outcome"],
+        "block"
+    );
+    assert_eq!(
+        bg_logs_after["items"][1]["provider_async_lookups"][0]["prior_failures"],
+        1
+    );
+
+    // 3. Provider + inline returns 0 for prov_bg, and q3 + q1 for prov_inline.
+    let (st, bg_inline) = get(&c, "/logs?lookup_provider=prov_bg&lookup_timing=inline").await;
+    assert_eq!(st, StatusCode::OK, "{bg_inline}");
+    assert!(names_of(&bg_inline).is_empty());
+    let (_, bg_inline_tot) = get(&c, "/logs/totals?lookup_provider=prov_bg&lookup_timing=inline").await;
+    assert_eq!(bg_inline_tot["total"], 0);
+
+    let (st, in_logs) = get(&c, "/logs?lookup_timing=inline").await;
+    assert_eq!(st, StatusCode::OK, "{in_logs}");
+    assert_eq!(names_of(&in_logs), vec!["mixed.example", "inline-only.example"]);
+    let (_, in_tot) = get(&c, "/logs/totals?lookup_timing=inline").await;
+    assert_eq!(in_tot["total"], 2);
+    assert_eq!(in_tot["traced"], 2);
+
+    // 4. Deleted provider remains searchable via its recorded background trace.
+    let (st, del_logs) = get(&c, "/logs?lookup_provider=prov_deleted").await;
+    assert_eq!(st, StatusCode::OK, "{del_logs}");
+    assert_eq!(names_of(&del_logs), vec!["bg-only.example"]);
+    assert_eq!(
+        del_logs["items"][0]["provider_async_lookups"][0]["outcome"],
+        "cached_clean"
+    );
+
+    // 5. lookup_timing=none returns q6 (expired trace), q5 (untraced), and q4 (traced-none);
+    //    totals.traced=2 distinguishes traced absence (q4, q6) from missing trace (q5).
+    let (st, none_logs) = get(&c, "/logs?lookup_timing=none").await;
+    assert_eq!(st, StatusCode::OK, "{none_logs}");
+    assert_eq!(
+        names_of(&none_logs),
+        vec![
+            "bg-expired.example",
+            "untraced-none.example",
+            "traced-none.example"
+        ]
+    );
+    assert_eq!(none_logs["items"][0]["has_trace"], json!(true));
+    assert!(none_logs["items"][1].get("has_trace").is_none());
+    assert_eq!(none_logs["items"][2]["has_trace"], json!(true));
+    let (_, none_tot) = get(&c, "/logs/totals?lookup_timing=none").await;
+    assert_eq!(none_tot["total"], 3, "{none_tot}");
+    assert_eq!(none_tot["traced"], 2, "{none_tot}");
+
+    // 6. Cursor pagination under lookup_timing=background returns every page without drops.
+    let (st, p1) = get(&c, "/logs?lookup_timing=background&limit=1").await;
+    assert_eq!(st, StatusCode::OK, "{p1}");
+    assert_eq!(names_of(&p1), vec!["mixed.example"]);
+    let cur = p1["next_cursor"].as_str().expect("cursor expected");
+    let (st, p2) = get(
+        &c,
+        &format!("/logs?lookup_timing=background&limit=1&cursor={cur}"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{p2}");
+    assert_eq!(names_of(&p2), vec!["bg-only.example"]);
+    assert!(p2["next_cursor"].is_null(), "{p2}");
+
+    // 7. Invalid lookup_timing returns 400 on both /logs and /logs/totals.
+    let (st, _) = get(&c, "/logs?lookup_timing=invalid").await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    let (st, _) = get(&c, "/logs/totals?lookup_timing=invalid").await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
 }

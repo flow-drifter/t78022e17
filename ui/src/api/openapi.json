@@ -7102,6 +7102,18 @@
             "description": "The client's OPT, when it sent one (`{udp, pad}`)."
           },
           "fw": true,
+          "has_background_lookups": {
+            "description": "True when at least one recorded background lookup trace (`after_answer`) is linked to this\nquery.",
+            "type": "boolean"
+          },
+          "has_inline_lookups": {
+            "description": "True when at least one inline lookup (`before_answer`) ran or decided this query.",
+            "type": "boolean"
+          },
+          "has_trace": {
+            "description": "True when the edge retained a request trace for this query. Background lookup activity is\nonly linked to queries that kept a trace.",
+            "type": "boolean"
+          },
           "id": {
             "description": "The record's id in this API (its hour, edge, boot and seq).",
             "type": "string"
@@ -7143,6 +7155,13 @@
           "proto": {
             "description": "`udp`, `tcp`, `dot` or `doh`.",
             "type": "string"
+          },
+          "provider_async_lookups": {
+            "description": "Recorded background lookup spans for the `lookup_provider` filter on `GET logs`; omitted\notherwise and when no background lookup trace exists for that provider on this record.",
+            "items": {
+              "$ref": "#/components/schemas/AsyncLookup"
+            },
+            "type": "array"
           },
           "provider_lookups": {
             "description": "Recorded lookup results for the `lookup_provider` filter on `GET logs`; omitted otherwise\nand when the record has no lookup entry for that provider.",
@@ -10823,6 +10842,18 @@
             "type": "string"
           },
           "fw": true,
+          "has_background_lookups": {
+            "description": "True when at least one recorded background lookup trace (`after_answer`) is linked to this\nquery.",
+            "type": "boolean"
+          },
+          "has_inline_lookups": {
+            "description": "True when at least one inline lookup (`before_answer`) ran or decided this query.",
+            "type": "boolean"
+          },
+          "has_trace": {
+            "description": "True when the edge retained a request trace for this query. Background lookup activity is\nonly linked to queries that kept a trace.",
+            "type": "boolean"
+          },
           "id": {
             "description": "The record's id in this API (its hour, edge, boot and seq).",
             "type": "string"
@@ -10863,6 +10894,13 @@
           "proto": {
             "description": "`udp`, `tcp`, `dot` or `doh`.",
             "type": "string"
+          },
+          "provider_async_lookups": {
+            "description": "Recorded background lookup spans for the `lookup_provider` filter on `GET logs`; omitted\notherwise and when no background lookup trace exists for that provider on this record.",
+            "items": {
+              "$ref": "#/components/schemas/AsyncLookup"
+            },
+            "type": "array"
           },
           "provider_lookups": {
             "description": "Recorded lookup results for the `lookup_provider` filter on `GET logs`; omitted otherwise\nand when the record has no lookup entry for that provider.",
@@ -11127,6 +11165,18 @@
             "type": "string"
           },
           "fw": true,
+          "has_background_lookups": {
+            "description": "True when at least one recorded background lookup trace (`after_answer`) is linked to this\nquery.",
+            "type": "boolean"
+          },
+          "has_inline_lookups": {
+            "description": "True when at least one inline lookup (`before_answer`) ran or decided this query.",
+            "type": "boolean"
+          },
+          "has_trace": {
+            "description": "True when the edge retained a request trace for this query. Background lookup activity is\nonly linked to queries that kept a trace.",
+            "type": "boolean"
+          },
           "id": {
             "description": "The record's id in this API (its hour, edge, boot and seq).",
             "type": "string"
@@ -11161,6 +11211,13 @@
           "proto": {
             "description": "`udp`, `tcp`, `dot` or `doh`.",
             "type": "string"
+          },
+          "provider_async_lookups": {
+            "description": "Recorded background lookup spans for the `lookup_provider` filter on `GET logs`; omitted\notherwise and when no background lookup trace exists for that provider on this record.",
+            "items": {
+              "$ref": "#/components/schemas/AsyncLookup"
+            },
+            "type": "array"
           },
           "provider_lookups": {
             "description": "Recorded lookup results for the `lookup_provider` filter on `GET logs`; omitted otherwise\nand when the record has no lookup entry for that provider.",
@@ -11326,6 +11383,13 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "traced": {
+            "default": 0,
+            "description": "Matched records that retained an edge request trace (`has_trace`). Helps distinguish a\ntraced absence of lookups from queries without trace evidence.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
@@ -11468,6 +11532,13 @@
           "id": {
             "format": "int64",
             "type": "integer"
+          },
+          "request_id": {
+            "description": "The `RequestMade.request_id` returned by `POST edges/{id}/flush` for per-gateway clears;\nnull for `all`-target flushes.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "requested_at": {
             "type": "string"
@@ -12141,6 +12212,178 @@
           "flush_history",
           "limits",
           "instances"
+        ],
+        "type": "object"
+      },
+      "LookupProviderStatusSummary": {
+        "description": "Compact health and runtime summary for one lookup provider (`GET lookup-provider-status`).",
+        "properties": {
+          "blocks": {
+            "description": "Active block verdicts kept for alerts.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "breaker": {
+            "description": "`closed` or `open`.",
+            "type": "string"
+          },
+          "calls": {
+            "description": "Core's calls since it started.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "core_active": {
+            "description": "Whether Core currently holds a live client for this provider.",
+            "type": "boolean"
+          },
+          "edge_calls": {
+            "description": "Sum of calls reported by edge instances running this provider.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "edge_errors": {
+            "description": "Sum of errors reported by edge instances running this provider.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "error_rate": {
+            "description": "Errors (timeouts included) per call on Core, since core started.",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "errors": {
+            "description": "Calls that ended in an error on Core, timeouts included.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "flush_state": {
+            "$ref": "#/components/schemas/LookupFlushState",
+            "description": "Whether all recorded flushes and running instances have confirmed the latest cache state."
+          },
+          "last_self_test": true,
+          "latency_ms": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LookupLatency"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "module": {
+            "type": "string"
+          },
+          "offline_edges": {
+            "description": "Number of offline gateways whose last heartbeat reports this provider.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "online_edges": {
+            "description": "Number of online gateways whose last heartbeat reports this provider.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "open_alert_count": {
+            "description": "Number of currently open operational alerts for this provider.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "open_alert_id": {
+            "description": "The first open operational alert for this provider, if any.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "paused_until": {
+            "description": "Paused after a rejection until about this time, as core last saw it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provider": {
+            "type": "string"
+          },
+          "queue": {
+            "description": "Items currently in `lookup_queue`.",
+            "format": "int64",
+            "type": "integer"
+          },
+          "retry_at": {
+            "description": "When the earliest active backoff/probe window expires, if degraded.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/LookupClientState",
+            "description": "Overall provider health across Core and online edges: `active`, `rate_limited`, `refused`,\n`breaker_open`, or `invalid_credentials`."
+          },
+          "sync_attached": {
+            "description": "Whether any profile currently attaches this provider synchronously (`before_answer`).",
+            "type": "boolean"
+          },
+          "verdicts": {
+            "description": "Live verdicts kept on Core.",
+            "format": "int64",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "provider",
+          "module",
+          "state",
+          "breaker",
+          "calls",
+          "errors",
+          "edge_calls",
+          "edge_errors",
+          "queue",
+          "verdicts",
+          "blocks",
+          "open_alert_count",
+          "flush_state",
+          "core_active",
+          "online_edges",
+          "offline_edges",
+          "sync_attached"
+        ],
+        "type": "object"
+      },
+      "LookupProviderStatusSummaryPage": {
+        "description": "A page of LookupProviderStatusSummary items (cursor pagination).",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/LookupProviderStatusSummary"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` for the next page; null on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
         ],
         "type": "object"
       },
@@ -34537,11 +34780,25 @@
             }
           },
           {
-            "description": "Records decided by or checked against this lookup provider.",
+            "description": "Records decided by or checked against this lookup provider (inline or background trace).",
             "in": "query",
             "name": "lookup_provider",
             "required": false,
             "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Filter by recorded lookup timing: `inline` (`before_answer`), `background` (recorded\n`after_answer` trace), or `none` (no recorded inline or background lookup).",
+            "in": "query",
+            "name": "lookup_timing",
+            "required": false,
+            "schema": {
+              "enum": [
+                "inline",
+                "background",
+                "none"
+              ],
               "type": "string"
             }
           },
@@ -34695,11 +34952,25 @@
             }
           },
           {
-            "description": "Records decided by or checked against this lookup provider.",
+            "description": "Records decided by or checked against this lookup provider (inline or background trace).",
             "in": "query",
             "name": "lookup_provider",
             "required": false,
             "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Filter by recorded lookup timing: `inline`, `background`, or `none`.",
+            "in": "query",
+            "name": "lookup_timing",
+            "required": false,
+            "schema": {
+              "enum": [
+                "inline",
+                "background",
+                "none"
+              ],
               "type": "string"
             }
           },
@@ -34952,6 +35223,63 @@
           }
         ],
         "summary": "The view of a draft provider of the module (its managed fields and overrides only; the path names the module): what it stores, inherits and runs with; changes nothing",
+        "tags": [
+          "lookups"
+        ]
+      }
+    },
+    "/api/ui/v1/lookup-provider-status": {
+      "get": {
+        "operationId": "listLookupProviderStatus",
+        "parameters": [
+          {
+            "description": "The `next_cursor` of the previous page.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Items per page (default 100, 1 to 500; else 400).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "maximum": 500,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LookupProviderStatusSummaryPage"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Health, self-test, pause, queue, latency and sender summary for every lookup provider",
         "tags": [
           "lookups"
         ]

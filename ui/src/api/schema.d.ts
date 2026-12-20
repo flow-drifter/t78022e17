@@ -3577,6 +3577,20 @@ export type EvidenceRecord = {
     edns?: unknown;
     fw?: unknown;
     /**
+     * True when at least one recorded background lookup trace (`after_answer`) is linked to this
+     * query.
+     */
+    has_background_lookups?: boolean;
+    /**
+     * True when at least one inline lookup (`before_answer`) ran or decided this query.
+     */
+    has_inline_lookups?: boolean;
+    /**
+     * True when the edge retained a request trace for this query. Background lookup activity is
+     * only linked to queries that kept a trace.
+     */
+    has_trace?: boolean;
+    /**
      * The record's id in this API (its hour, edge, boot and seq).
      */
     id: string;
@@ -3602,6 +3616,11 @@ export type EvidenceRecord = {
      * `udp`, `tcp`, `dot` or `doh`.
      */
     proto: string;
+    /**
+     * Recorded background lookup spans for the `lookup_provider` filter on `GET logs`; omitted
+     * otherwise and when no background lookup trace exists for that provider on this record.
+     */
+    provider_async_lookups?: Array<AsyncLookup>;
     /**
      * Recorded lookup results for the `lookup_provider` filter on `GET logs`; omitted otherwise
      * and when the record has no lookup entry for that provider.
@@ -5488,6 +5507,20 @@ export type LogDetail = {
     edge: string;
     fw?: unknown;
     /**
+     * True when at least one recorded background lookup trace (`after_answer`) is linked to this
+     * query.
+     */
+    has_background_lookups?: boolean;
+    /**
+     * True when at least one inline lookup (`before_answer`) ran or decided this query.
+     */
+    has_inline_lookups?: boolean;
+    /**
+     * True when the edge retained a request trace for this query. Background lookup activity is
+     * only linked to queries that kept a trace.
+     */
+    has_trace?: boolean;
+    /**
      * The record's id in this API (its hour, edge, boot and seq).
      */
     id: string;
@@ -5510,6 +5543,11 @@ export type LogDetail = {
      * `udp`, `tcp`, `dot` or `doh`.
      */
     proto: string;
+    /**
+     * Recorded background lookup spans for the `lookup_provider` filter on `GET logs`; omitted
+     * otherwise and when no background lookup trace exists for that provider on this record.
+     */
+    provider_async_lookups?: Array<AsyncLookup>;
     /**
      * Recorded lookup results for the `lookup_provider` filter on `GET logs`; omitted otherwise
      * and when the record has no lookup entry for that provider.
@@ -5642,6 +5680,20 @@ export type LogRecord = {
     edge: string;
     fw?: unknown;
     /**
+     * True when at least one recorded background lookup trace (`after_answer`) is linked to this
+     * query.
+     */
+    has_background_lookups?: boolean;
+    /**
+     * True when at least one inline lookup (`before_answer`) ran or decided this query.
+     */
+    has_inline_lookups?: boolean;
+    /**
+     * True when the edge retained a request trace for this query. Background lookup activity is
+     * only linked to queries that kept a trace.
+     */
+    has_trace?: boolean;
+    /**
      * The record's id in this API (its hour, edge, boot and seq).
      */
     id: string;
@@ -5663,6 +5715,11 @@ export type LogRecord = {
      * `udp`, `tcp`, `dot` or `doh`.
      */
     proto: string;
+    /**
+     * Recorded background lookup spans for the `lookup_provider` filter on `GET logs`; omitted
+     * otherwise and when no background lookup trace exists for that provider on this record.
+     */
+    provider_async_lookups?: Array<AsyncLookup>;
     /**
      * Recorded lookup results for the `lookup_provider` filter on `GET logs`; omitted otherwise
      * and when the record has no lookup entry for that provider.
@@ -5751,6 +5808,11 @@ export type LogTotals = {
     step_s: number;
     to: string;
     total: number;
+    /**
+     * Matched records that retained an edge request trace (`has_trace`). Helps distinguish a
+     * traced absence of lookups from queries without trace evidence.
+     */
+    traced?: number;
 };
 
 export type LoggingConfig = {
@@ -5821,6 +5883,11 @@ export type LookupFlushRecord = {
     confirmed_at?: string | null;
     edge?: string | null;
     id: number;
+    /**
+     * The `RequestMade.request_id` returned by `POST edges/{id}/flush` for per-gateway clears;
+     * null for `all`-target flushes.
+     */
+    request_id?: string | null;
     requested_at: string;
     /**
      * `all` (Core and every edge) or `edge` (one edge's RAM tier).
@@ -6155,6 +6222,104 @@ export type LookupProviderStatus = {
      * Live verdicts, tombstones and Blocks kept for alerts.
      */
     verdicts: number;
+};
+
+/**
+ * Compact health and runtime summary for one lookup provider (`GET lookup-provider-status`).
+ */
+export type LookupProviderStatusSummary = {
+    /**
+     * Active block verdicts kept for alerts.
+     */
+    blocks: number;
+    /**
+     * `closed` or `open`.
+     */
+    breaker: string;
+    /**
+     * Core's calls since it started.
+     */
+    calls: number;
+    /**
+     * Whether Core currently holds a live client for this provider.
+     */
+    core_active: boolean;
+    /**
+     * Sum of calls reported by edge instances running this provider.
+     */
+    edge_calls: number;
+    /**
+     * Sum of errors reported by edge instances running this provider.
+     */
+    edge_errors: number;
+    /**
+     * Errors (timeouts included) per call on Core, since core started.
+     */
+    error_rate?: number | null;
+    /**
+     * Calls that ended in an error on Core, timeouts included.
+     */
+    errors: number;
+    /**
+     * Whether all recorded flushes and running instances have confirmed the latest cache state.
+     */
+    flush_state: LookupFlushState;
+    last_self_test?: unknown;
+    latency_ms?: LookupLatency | null;
+    module: string;
+    /**
+     * Number of offline gateways whose last heartbeat reports this provider.
+     */
+    offline_edges: number;
+    /**
+     * Number of online gateways whose last heartbeat reports this provider.
+     */
+    online_edges: number;
+    /**
+     * Number of currently open operational alerts for this provider.
+     */
+    open_alert_count: number;
+    /**
+     * The first open operational alert for this provider, if any.
+     */
+    open_alert_id?: number | null;
+    /**
+     * Paused after a rejection until about this time, as core last saw it.
+     */
+    paused_until?: string | null;
+    provider: string;
+    /**
+     * Items currently in `lookup_queue`.
+     */
+    queue: number;
+    /**
+     * When the earliest active backoff/probe window expires, if degraded.
+     */
+    retry_at?: string | null;
+    /**
+     * Overall provider health across Core and online edges: `active`, `rate_limited`, `refused`,
+     * `breaker_open`, or `invalid_credentials`.
+     */
+    state: LookupClientState;
+    /**
+     * Whether any profile currently attaches this provider synchronously (`before_answer`).
+     */
+    sync_attached: boolean;
+    /**
+     * Live verdicts kept on Core.
+     */
+    verdicts: number;
+};
+
+/**
+ * A page of LookupProviderStatusSummary items (cursor pagination).
+ */
+export type LookupProviderStatusSummaryPage = {
+    items: Array<LookupProviderStatusSummary>;
+    /**
+     * Pass as `cursor` for the next page; null on the last page.
+     */
+    next_cursor: string | null;
 };
 
 export type LookupScope = {
@@ -16989,9 +17154,14 @@ export type SearchLogsData = {
          */
         limit?: number;
         /**
-         * Records decided by or checked against this lookup provider.
+         * Records decided by or checked against this lookup provider (inline or background trace).
          */
         lookup_provider?: string;
+        /**
+         * Filter by recorded lookup timing: `inline` (`before_answer`), `background` (recorded
+         * `after_answer` trace), or `none` (no recorded inline or background lookup).
+         */
+        lookup_timing?: 'inline' | 'background' | 'none';
         /**
          * How qname matches: exact, suffix (default: the name and every name below it) or
          * substring.
@@ -17074,9 +17244,13 @@ export type GetLogTotalsData = {
          */
         from?: string;
         /**
-         * Records decided by or checked against this lookup provider.
+         * Records decided by or checked against this lookup provider (inline or background trace).
          */
         lookup_provider?: string;
+        /**
+         * Filter by recorded lookup timing: `inline`, `background`, or `none`.
+         */
+        lookup_timing?: 'inline' | 'background' | 'none';
         /**
          * How qname matches: exact, suffix (default) or substring.
          */
@@ -17236,6 +17410,44 @@ export type ResolveLookupProviderDraftResponses = {
 };
 
 export type ResolveLookupProviderDraftResponse = ResolveLookupProviderDraftResponses[keyof ResolveLookupProviderDraftResponses];
+
+export type ListLookupProviderStatusData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * The `next_cursor` of the previous page.
+         */
+        cursor?: string;
+        /**
+         * Items per page (default 100, 1 to 500; else 400).
+         */
+        limit?: number;
+    };
+    url: '/api/ui/v1/lookup-provider-status';
+};
+
+export type ListLookupProviderStatusErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type ListLookupProviderStatusError = ListLookupProviderStatusErrors[keyof ListLookupProviderStatusErrors];
+
+export type ListLookupProviderStatusResponses = {
+    /**
+     * Success
+     */
+    200: LookupProviderStatusSummaryPage;
+};
+
+export type ListLookupProviderStatusResponse = ListLookupProviderStatusResponses[keyof ListLookupProviderStatusResponses];
 
 export type ListLookupProvidersData = {
     body?: never;
@@ -21572,6 +21784,8 @@ export interface components {
     LookupProviderDefPage: LookupProviderDefPage;
     LookupProviderDraft: LookupProviderDraft;
     LookupProviderStatus: LookupProviderStatus;
+    LookupProviderStatusSummary: LookupProviderStatusSummary;
+    LookupProviderStatusSummaryPage: LookupProviderStatusSummaryPage;
     LookupScope: LookupScope;
     LookupScopeItem: LookupScopeItem;
     LookupTiming: LookupTiming;
@@ -21991,6 +22205,7 @@ export interface operations {
   getLogRecord: { method: "GET"; data: GetLogRecordData; response: GetLogRecordResponse };
   listLookupModules: { method: "GET"; data: ListLookupModulesData; response: ListLookupModulesResponse };
   resolveLookupProviderDraft: { method: "POST"; data: ResolveLookupProviderDraftData; response: ResolveLookupProviderDraftResponse };
+  listLookupProviderStatus: { method: "GET"; data: ListLookupProviderStatusData; response: ListLookupProviderStatusResponse };
   listLookupProviders: { method: "GET"; data: ListLookupProvidersData; response: ListLookupProvidersResponse };
   createLookupProviders: { method: "POST"; data: CreateLookupProvidersData; response: CreateLookupProvidersResponse };
   deleteLookupProviders: { method: "DELETE"; data: DeleteLookupProvidersData; response: DeleteLookupProvidersResponse };

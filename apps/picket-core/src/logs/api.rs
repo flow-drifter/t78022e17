@@ -144,11 +144,37 @@ async fn search(
     resolve_device_filters(&s, &mut q).await?;
     let store = s.logs.writer().store().clone();
     let retention = s.settings().retention.short_term.as_duration();
-    let clock = s.clock.clone();
-    let page = tokio::task::spawn_blocking(move || query::search(&store, &q, retention, clock.now()))
-        .await
-        .map_err(|e| ApiError::from(anyhow::anyhow!("search task: {e}")))?
-        .map_err(map_err)?;
+    let now = s.clock.now();
+    let bg = if q.lookup_provider.is_some() || q.lookup_timing.is_some() {
+        let q_bg = q.clone();
+        s.db.read(move |c| query::load_bg_traces(c, &q_bg, retention, now))
+            .await
+            .map_err(map_err)?
+    } else {
+        None
+    };
+    let lp = q
+        .lookup_provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let mut page =
+        tokio::task::spawn_blocking(move || query::search_with_bg(&store, &q, retention, now, bg.as_ref()))
+            .await
+            .map_err(|e| ApiError::from(anyhow::anyhow!("search task: {e}")))?
+            .map_err(map_err)?;
+    if page.items.iter().any(|r| r.has_trace) {
+        let mut items = std::mem::take(&mut page.items);
+        items =
+            s.db.read(move |c| {
+                query::enrich_page_async_lookups(c, &mut items, lp.as_deref())?;
+                Ok::<_, anyhow::Error>(items)
+            })
+            .await
+            .map_err(map_err)?;
+        page.items = items;
+    }
     Ok(Json(page))
 }
 
@@ -161,12 +187,22 @@ async fn totals(
     let most = q.most.unwrap_or(false);
     let mut q: query::LogQuery = q.into();
     resolve_device_filters(&s, &mut q).await?;
-    let clock = s.clock.clone();
+    let now = s.clock.now();
+    let bg = if q.lookup_provider.is_some() || q.lookup_timing.is_some() {
+        let q_bg = q.clone();
+        s.db.read(move |c| query::load_bg_traces(c, &q_bg, retention, now))
+            .await
+            .map_err(map_err)?
+    } else {
+        None
+    };
     let edge = q.edge.clone();
-    let mut t = tokio::task::spawn_blocking(move || query::totals(&store, &q, most, retention, clock.now()))
-        .await
-        .map_err(|e| ApiError::from(anyhow::anyhow!("totals task: {e}")))?
-        .map_err(map_err)?;
+    let mut t = tokio::task::spawn_blocking(move || {
+        query::totals_with_bg(&store, &q, most, retention, now, bg.as_ref())
+    })
+    .await
+    .map_err(|e| ApiError::from(anyhow::anyhow!("totals task: {e}")))?
+    .map_err(map_err)?;
     if let Some(m) = &mut t.most {
         set_device_ids(&s, edge.as_deref(), &mut m.devices).await?;
     }
