@@ -610,7 +610,9 @@ export function useEventStream(enabled = true): ConnectionState {
   // answer doesn't keep the sign-out hidden.
   React.useEffect(() => {
     const detach = session.setConfirmer(() => confirmSession());
-    const off = session.onConfirmedView((view) => qc.setQueryData(qk.session, view));
+    const off = session.onConfirmedView((view) => {
+      if (session.get() === "ok") qc.setQueryData(qk.session, view);
+    });
     return () => {
       off();
       detach();

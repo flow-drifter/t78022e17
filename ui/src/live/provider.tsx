@@ -3,6 +3,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -23,7 +24,6 @@ import {
   useSessionDetails,
 } from "@/api/queries/core";
 import {
-  OutcomeUnknown,
   SKIPPED,
   session,
   signOutWarning,
@@ -37,8 +37,18 @@ import { makeQueryClient } from "@/lib/query-client";
 import { useApplyTheme, useBrowserDark, type Theme } from "../../console/shell";
 import { formatRetryAfter } from "./write-feedback";
 
-/** Deadline for DELETE /session before treating logout outcome as unknown. */
+/** Deadline for DELETE /session before treating logout outcome as unconfirmed. */
 const SIGN_OUT_TIMEOUT_MS = 10_000;
+
+const COOKIE_OVERFLOW_RECOVERY =
+  "Clear this site's cookies in your browser before signing in again. Clearing cookies alone does not end sessions on Core: to end any that remain, sign in and change the admin password, or restart Core.";
+
+class SignOutUnconfirmedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SignOutUnconfirmedError";
+  }
+}
 
 export interface SignOutFailure {
   message: string;
@@ -86,9 +96,17 @@ export function useLiveSession(): LiveSessionContextValue {
 }
 
 function resetRootLocation() {
-  if (typeof window !== "undefined" && window.location.pathname !== "/") {
+  if (
+    typeof window !== "undefined" &&
+    (window.location.pathname !== "/" || window.location.search !== "" || window.location.hash !== "")
+  ) {
     window.history.replaceState(window.history.state, "", "/");
   }
+}
+
+export function clearProtectedCache(qc: QueryClient) {
+  void qc.cancelQueries();
+  qc.clear();
 }
 
 function resolveThemeChoice(
@@ -235,12 +253,13 @@ interface SignOutHandlers {
 function finishLocalSignOut(qc: QueryClient, setFailure: (failure: SignOutFailure | null) => void) {
   setFailure(null);
   session.set("signed_out");
-  qc.clear();
+  clearProtectedCache(qc);
   resetRootLocation();
 }
 
 function refreshSwitchedSession(qc: QueryClient, notify: (message: string) => void) {
   notify("Another tab already signed in to a different session.");
+  void session.confirm();
   void qc.invalidateQueries({ queryKey: qk.session });
   void qc.invalidateQueries({ queryKey: qk.account });
 }
@@ -254,8 +273,7 @@ async function handleUnconfirmedSignOut(
   setFailure(null);
   const confirmed = await session.confirm();
   if (confirmed === "ended") {
-    qc.clear();
-    resetRootLocation();
+    finishLocalSignOut(qc, setFailure);
     return;
   }
   if (confirmed === "ok") {
@@ -276,6 +294,10 @@ async function handleUnconfirmedSignOut(
   });
 }
 
+function isCookieOverflowError(err: ApiError): boolean {
+  return err.status === 400 && err.code === "bad_request" && /too many session cookies/i.test(err.message);
+}
+
 async function handleSignOutApiError(
   err: ApiError,
   targetId: string | null,
@@ -284,25 +306,20 @@ async function handleSignOutApiError(
   handlers: SignOutHandlers,
 ) {
   const { qc, notify, setFailure } = handlers;
-  if (err.status === 400) {
+  if (isCookieOverflowError(err)) {
+    const base = err.message.replace(/\.$/, "");
     if (named) {
-      const base = err.message.replace(/\.$/, "");
+      const noEnded = /nothing was signed out/i.test(base) ? "" : " No sessions were ended.";
       setFailure({
-        message: `${base}. No sessions were ended. Clear this site's cookies in your browser to finish signing out.`,
+        message: `${base}.${noEnded} ${COOKIE_OVERFLOW_RECOVERY}`,
         retryAfter: null,
         sessionId: targetId,
         mark,
       });
       return;
     }
-    signOutWarning.set(err.message);
+    signOutWarning.set(`${base}. ${COOKIE_OVERFLOW_RECOVERY}`);
     finishLocalSignOut(qc, setFailure);
-    return;
-  }
-  if (err.status === 401 && (err.code === "unauthenticated" || err.code === "session_expired")) {
-    setFailure(null);
-    session.set("signed_out");
-    qc.clear();
     return;
   }
   if (err.status === 409 && err.code === "session_mismatch") {
@@ -327,26 +344,29 @@ function isSignOutFailureCurrent(failure: SignOutFailure | null, sessionState: S
 
 async function sendSignOutRequest(namedSessionId?: string): Promise<void> {
   const abort = new AbortController();
-  const req = request<Response>("DELETE", "/session", {
-    query: namedSessionId ? { session: namedSessionId } : undefined,
-    notesSession: false,
-    raw: true,
-    signal: abort.signal,
-  });
-  const res = await withDeadline(
+  const req = (async () => {
+    const res = await request<Response>("DELETE", "/session", {
+      query: namedSessionId ? { session: namedSessionId } : undefined,
+      notesSession: false,
+      raw: true,
+      signal: abort.signal,
+    });
+    if (res.status !== 204) {
+      await res.text().catch(() => undefined);
+      throw new SignOutUnconfirmedError(
+        "Sign-out returned an unexpected response. Core may still consider this browser signed in.",
+      );
+    }
+  })();
+  await withDeadline(
     req,
     SIGN_OUT_TIMEOUT_MS,
     () =>
-      new OutcomeUnknown(
+      new SignOutUnconfirmedError(
         "Sign-out did not get an answer in time. Core may still consider this browser signed in.",
       ),
     () => abort.abort(),
   );
-  if (res.status !== 204) {
-    throw new OutcomeUnknown(
-      "Sign-out returned an unexpected response. Core may still consider this browser signed in.",
-    );
-  }
 }
 
 interface SignOutRetryTarget {
@@ -371,12 +391,11 @@ async function handleSignOutError(
     await handleSignOutApiError(error, targetId, mark, named, handlers);
     return;
   }
-  const failureMark = error instanceof OutcomeUnknown ? session.mark() : mark;
   handlers.setFailure({
     message: errorMessage(error),
     retryAfter: null,
     sessionId: targetId,
-    mark: failureMark,
+    mark,
   });
 }
 
@@ -452,6 +471,7 @@ function useSignOut(sessionState: SessionState, notify: (message: string) => voi
 }
 
 function LiveSessionInner({ children }: Readonly<{ children: ReactNode }>) {
+  const qc = useQueryClient();
   const sessionState = useSyncExternalStore(
     (cb) => session.subscribe(cb),
     () => session.get(),
@@ -468,6 +488,38 @@ function LiveSessionInner({ children }: Readonly<{ children: ReactNode }>) {
   const sessionView = rawSessionView ?? null;
   const signedIn = sessionState === "ok" && sessionQuery.data !== undefined;
   const activeIdentity = sessionView ?? sessionQuery.data ?? null;
+  const currentSessionId = activeIdentity?.id ?? null;
+
+  const prevSessionIdRef = useRef<string | null>(null);
+  const needsProtectedRefreshRef = useRef(false);
+
+  useLayoutEffect(() => {
+    if (sessionState === "signed_out") {
+      prevSessionIdRef.current = null;
+      needsProtectedRefreshRef.current = true;
+      clearProtectedCache(qc);
+    }
+  }, [sessionState, qc]);
+
+  useEffect(() => {
+    if (sessionState !== "ok") {
+      needsProtectedRefreshRef.current = true;
+      return;
+    }
+    if (currentSessionId === null) return;
+    const prevId = prevSessionIdRef.current;
+    prevSessionIdRef.current = currentSessionId;
+    const replacedSession = prevId !== null && prevId !== currentSessionId;
+    if (needsProtectedRefreshRef.current || replacedSession) {
+      needsProtectedRefreshRef.current = false;
+      const nonSession = { predicate: (q: { queryKey: readonly unknown[] }) => q.queryKey[0] !== qk.session[0] };
+      if (prevId !== null) {
+        void qc.cancelQueries(nonSession, { silent: true }).then(() => qc.invalidateQueries(nonSession));
+      } else {
+        void qc.invalidateQueries(nonSession);
+      }
+    }
+  }, [sessionState, currentSessionId, qc]);
 
   const connection = useEventStream(signedIn);
   const accountQuery = useAccount({ enabled: signedIn });

@@ -240,6 +240,8 @@ export const session = {
   stillSignedIn: (mark: SessionMark): boolean => mark.ends === ends,
   /** Moves on whenever `isCurrent` may answer otherwise or the state changes, for `useSyncExternalStore`. */
   generation: (): number => version,
+  /** Whether `confirm()` will ask Core about the session rather than treating an explicit sign-out as settled. */
+  canConfirm: (): boolean => state === "ok" || lockedThrough !== null,
   /** The session view core last told of for the cookie held now, if any. */
   view: (): SessionView | null => current,
   /**
@@ -310,6 +312,10 @@ export const session = {
     check = mine;
     mine.outcome = runChecks(mine, ask);
     return mine.outcome;
+  },
+  /** Awaits an already-started confirmation check without scheduling a second request, or starts one. */
+  confirmPending(): Promise<Confirmed> {
+    return check ? check.outcome : session.confirm();
   },
   /** Tests: signed in, nothing known; a change or check still out changes nothing. */
   reset() {
