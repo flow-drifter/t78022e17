@@ -20561,8 +20561,13 @@
             ]
           },
           "source": {
-            "description": "The source that provides it (`local`: core's own store); empty for a name an edge needs\nthat no source lists now (its source can't be reached, or nothing provides it).",
+            "description": "The source that provides it (`local`: core's own store); empty for a referenced name that\nno source lists now (its source can't be reached, or nothing provides it).",
             "type": "string"
+          },
+          "source_unavailable": {
+            "default": false,
+            "description": "True when no listed source returned this name and at least one secret source could not be\nread, so absence is not confirmed and creating a local shadow is unsafe.",
+            "type": "boolean"
           },
           "updated_at": {
             "description": "When the value was last set, where the source knows it.",

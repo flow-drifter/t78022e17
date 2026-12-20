@@ -199,10 +199,11 @@ impl Sources {
         v
     }
 
-    /// Every secret, each from the first source that provides it, by name. A source that can't
-    /// list is left out with a warning: what the others provide still shows.
-    pub async fn list(&self) -> CoreResult<Vec<SecretEntry>> {
+    /// Every secret, each from the first source that provides it, by name, along with whether any
+    /// external source failed to list. Core's own store failing returns an error.
+    pub async fn list_with_status(&self) -> CoreResult<(Vec<SecretEntry>, bool)> {
         let mut out: BTreeMap<String, SecretEntry> = BTreeMap::new();
+        let mut external_unavailable = false;
         for (i, s) in self.all().into_iter().enumerate() {
             match s.list().await {
                 Ok(entries) => {
@@ -213,11 +214,18 @@ impl Sources {
                 // Core's own store failing is core's failure.
                 Err(e) if i == 0 => return Err(e),
                 Err(e) => {
-                    tracing::warn!(source = s.id(), error = %e, "a secret source can't list its secrets")
+                    external_unavailable = true;
+                    tracing::warn!(source = s.id(), error = %e, "a secret source can't list its secrets");
                 }
             }
         }
-        Ok(out.into_values().collect())
+        Ok((out.into_values().collect(), external_unavailable))
+    }
+
+    /// Every secret, each from the first source that provides it, by name. A source that can't
+    /// list is left out with a warning: what the others provide still shows.
+    pub async fn list(&self) -> CoreResult<Vec<SecretEntry>> {
+        Ok(self.list_with_status().await?.0)
     }
 
     /// Secrets provided by external (non-local) sources only. Returns immediately without touching
@@ -243,14 +251,20 @@ impl Sources {
         Ok(out.into_values().collect())
     }
 
-    /// The source that provides `name` now, if any.
-    pub async fn provider(&self, name: &str) -> CoreResult<Option<(String, bool)>> {
-        Ok(self
-            .list()
-            .await?
+    /// The source that provides `name` now, if any, along with whether any external source failed
+    /// to list.
+    pub async fn provider_with_status(&self, name: &str) -> CoreResult<(Option<(String, bool)>, bool)> {
+        let (entries, external_unavailable) = self.list_with_status().await?;
+        let found = entries
             .into_iter()
             .find(|e| e.name == name)
-            .map(|e| (e.source, e.writable)))
+            .map(|e| (e.source, e.writable));
+        Ok((found, external_unavailable))
+    }
+
+    /// The source that provides `name` now, if any.
+    pub async fn provider(&self, name: &str) -> CoreResult<Option<(String, bool)>> {
+        Ok(self.provider_with_status(name).await?.0)
     }
 
     /// Reads `names` through the sources in order: a name one source lacks goes to the next. A

@@ -441,6 +441,22 @@ async fn secret_display_names_preserve_references_and_external_names_stay_source
     let (st, _) = get(&c, "/references?kind=secret&id=totally_unused_nope").await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 
+    // Core-only missing secret referenced by priv-lookup is surfaced in GET /secrets with
+    // confirmed absence (source: "", source_unavailable: false) even with no published gateway.
+    let (st, list_with_missing) = get(&c, "/secrets").await;
+    assert_eq!(st, StatusCode::OK, "{list_with_missing}");
+    let missing_item = list_with_missing["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "missing_tok")
+        .expect("Core-only missing secret should be surfaced in GET /secrets");
+    assert_eq!(missing_item["source"], json!(""));
+    assert_eq!(missing_item["has_value"], json!(false));
+    assert_eq!(missing_item["writable"], json!(false));
+    assert_eq!(missing_item["source_unavailable"], json!(false));
+    assert_eq!(missing_item["edges"], json!([]));
+
     // 6. External secret keeps its source-defined display name, cannot be renamed/overwritten/
     // deleted via Core, and works with UniFi controllers + /references.
     let ext_item = list_after["items"]
@@ -591,6 +607,127 @@ async fn secret_display_names_preserve_references_and_external_names_stay_source
     .await;
     assert_eq!(st, StatusCode::CONFLICT, "{gone_err}");
     assert_eq!(gone_err["error"]["code"], "secret_changed", "{gone_err}");
+}
+
+/// Core-only missing secrets surface in `GET /secrets` as confirmed-absent when all sources answer,
+/// flip to `source_unavailable: true` when an external source fails to list, and refuse local
+/// shadow creation (`503`) while external sources are unavailable without blocking rotation of
+/// already-local secrets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unavailable_external_secret_source_marks_unlisted_secrets_and_blocks_shadow_creation() {
+    use std::sync::atomic::Ordering;
+
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    let edge = FakeEdge::registered(&c, "gateway-ext").await;
+
+    let ext = Arc::new(ReadOnly {
+        id: "vault".into(),
+        ..Default::default()
+    });
+    ext.values
+        .lock()
+        .unwrap()
+        .insert("ext_key".into(), ("vault-v1".into(), "vault-rev-1".into()));
+    c.state.config.secret_sources().add(ext.clone());
+
+    // Create one local secret, one UniFi controller referencing ext_key, and one Core-only lookup
+    // provider referencing missing_core_tok.
+    let (st, _) = send(
+        &c,
+        Method::PUT,
+        "/secrets/local_tok?create_only=true",
+        json!({"value": "local-v1"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = send(
+        &c,
+        Method::PUT,
+        &format!("/unifi/controllers/{}", edge.id),
+        json!({"url": "https://192.0.2.1", "api_key_secret": "ext_key"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, lp_out) = send(
+        &c,
+        Method::POST,
+        "/lookup-providers",
+        json!({
+            "id": "core-only-lp",
+            "name": "Core Only LP",
+            "module": "http_json",
+            "config": {
+                "url": "https://api.example/check/{domain}",
+                "headers": {"Authorization": "Bearer ${secret:missing_core_tok}"},
+                "verdict": {"path": "$.risk", "block_if": ">= 7"}
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{lp_out}");
+
+    // While the external source is healthy: missing_core_tok is confirmed absent; ext_key is vault.
+    let (st, healthy_list) = get(&c, "/secrets").await;
+    assert_eq!(st, StatusCode::OK, "{healthy_list}");
+    let items = healthy_list["items"].as_array().unwrap();
+    let missing = items.iter().find(|s| s["name"] == "missing_core_tok").unwrap();
+    assert_eq!(missing["source"], json!(""));
+    assert_eq!(missing["source_unavailable"], json!(false));
+    let ext_row = items.iter().find(|s| s["name"] == "ext_key").unwrap();
+    assert_eq!(ext_row["source"], json!("vault"));
+    assert_eq!(ext_row["source_unavailable"], json!(false));
+
+    // Take the external source down: unlisted secrets become source_unavailable: true, creating
+    // them locally returns 503, and rotating an existing local secret still succeeds.
+    ext.fail.store(true, Ordering::SeqCst);
+    let (st, degraded_list) = get(&c, "/secrets").await;
+    assert_eq!(st, StatusCode::OK, "{degraded_list}");
+    let degraded = degraded_list["items"].as_array().unwrap();
+    for name in ["ext_key", "missing_core_tok"] {
+        let row = degraded.iter().find(|s| s["name"] == name).unwrap();
+        assert_eq!(row["source"], json!(""), "{name}: {row}");
+        assert_eq!(row["source_unavailable"], json!(true), "{name}: {row}");
+        let (put_st, put_err) = send(
+            &c,
+            Method::PUT,
+            &format!("/secrets/{name}?create_only=true"),
+            json!({"value": "shadow-attempt"}),
+        )
+        .await;
+        assert_eq!(put_st, StatusCode::SERVICE_UNAVAILABLE, "{name}: {put_err}");
+    }
+    let (rot_st, rot_body) = send(
+        &c,
+        Method::PUT,
+        "/secrets/local_tok",
+        json!({"value": "local-v2"}),
+    )
+    .await;
+    assert_eq!(rot_st, StatusCode::OK, "{rot_body}");
+
+    // Bring the external source back: ext_key resumes vault, missing_core_tok is confirmed absent
+    // and can be created locally with create_only=true.
+    ext.fail.store(false, Ordering::SeqCst);
+    let (st, recovered_list) = get(&c, "/secrets").await;
+    assert_eq!(st, StatusCode::OK, "{recovered_list}");
+    let rec = recovered_list["items"].as_array().unwrap();
+    assert_eq!(
+        rec.iter().find(|s| s["name"] == "ext_key").unwrap()["source"],
+        json!("vault")
+    );
+    assert_eq!(
+        rec.iter().find(|s| s["name"] == "missing_core_tok").unwrap()["source_unavailable"],
+        json!(false)
+    );
+    let (create_st, created) = send(
+        &c,
+        Method::PUT,
+        "/secrets/missing_core_tok?create_only=true",
+        json!({"value": "newly-created"}),
+    )
+    .await;
+    assert_eq!(create_st, StatusCode::OK, "{created}");
+    assert_eq!(created["has_value"], json!(true));
 }
 
 /// `GET /identity` reports the running enrolment (`edge_api`) and downloads URLs derived from
