@@ -929,7 +929,8 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
 
     // 2. Existing gateway with unavailable controllers shows error (not blank create form) while gateway settings work.
     mockApi(routes);
-    const { qc } = renderLive("/unifi/e1/settings");
+    const e1View = renderLive("/unifi/e1/settings");
+    const { qc } = e1View;
     const gwName = await screen.findByLabelText("Gateway name");
     expect(gwName).toHaveValue("Home gateway");
     expect(await screen.findByText("Could not load UniFi controller")).toBeInTheDocument();
@@ -969,5 +970,53 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     await qc.invalidateQueries({ queryKey: ["edges"] });
     expect(await within(inspector).findByText(/is not registered on Core/i)).toBeInTheDocument();
     expect(within(inspector).queryByRole("button", { name: "Delete gateway" })).not.toBeInTheDocument();
+    e1View.unmount();
+
+    // 4. Opening a newly registered gateway whose /edges list is momentarily stale refetches instead of falsely showing Gateway not found.
+    let staleEdgeReads = 0;
+    const newEdgeRecord = {
+      id: "e-fresh",
+      name: "Newly added gateway",
+      key: FP_A,
+      status: { edge: "e-fresh", online: true, last_seen: T0, conditions: [] },
+    };
+    mockApi([
+      {
+        method: "GET",
+        path: "/edges",
+        body: () => {
+          staleEdgeReads += 1;
+          return { items: staleEdgeReads === 1 ? [] : [newEdgeRecord], next_cursor: null };
+        },
+      },
+      { method: "GET", path: "/edges/pending", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/unifi/devices", pure: true, body: [] },
+      {
+        method: "GET",
+        path: "/edges/e-fresh/status",
+        pure: true,
+        body: { edge: "e-fresh", name: "Newly added gateway", online: true, last_seen: T0, conditions: [], requests: [], events: [] },
+      },
+      {
+        method: "GET",
+        path: "/edges/e-fresh/resolved",
+        pure: true,
+        body: {
+          stored: { id: "e-fresh", name: "Newly added gateway", key: FP_A },
+          effective: { id: "e-fresh", name: "Newly added gateway", key: FP_A, auto_update: true, firewall: { ack_wait_ms: 20 } },
+          inherited: { auto_update: true, firewall: { ack_wait_ms: 20 } },
+          revision: "rev-fresh",
+        },
+      },
+      { method: "GET", path: "/unifi/controllers", pure: true, body: [] },
+      { method: "GET", path: "/unifi/status", pure: true, body: { edges: [] } },
+      { method: "GET", path: "/unifi/network-policies", pure: true, body: [] },
+      { method: "GET", path: "/unifi/writes", pure: true, body: [] },
+    ]);
+    const freshView = renderLive("/unifi/e-fresh/settings");
+    const freshGwName = await screen.findByLabelText("Gateway name");
+    expect(freshGwName).toHaveValue("Newly added gateway");
+    expect(staleEdgeReads).toBeGreaterThanOrEqual(2);
+    freshView.unmount();
   });
 });

@@ -73,6 +73,7 @@ import {
   isControllerGenerationChange,
   isNatCleanupDismissible,
   normalizeEdgeKey,
+  normalizeSha256Pin,
   profileDisplayName,
   readEdgePath,
   releaseNextWords,
@@ -150,9 +151,6 @@ function resolvedKeyOf(view: unknown): string | null {
   if (!isPlainObject(view)) return null;
   if (isPlainObject(view.effective) && typeof view.effective.key === "string" && view.effective.key) {
     return view.effective.key;
-  }
-  if (isPlainObject(view.stored) && typeof view.stored.key === "string" && view.stored.key) {
-    return view.stored.key;
   }
   return null;
 }
@@ -333,8 +331,9 @@ export function LiveUnifiPage({
       nonGatewayDevices.filter((d) => {
         if (!needle) return true;
         const label = d.name || d.model || d.mac || d.id || "";
-        const adoptionWord =
-          d.adoption === "pending" ? "pending adoption" : d.adoption === "unknown" ? "adoption unverified" : "adopted";
+        let adoptionWord = "adoption unverified";
+        if (d.adoption === "adopted") adoptionWord = "adopted";
+        else if (d.adoption === "pending") adoptionWord = "pending adoption";
         return [
           d.name,
           d.id,
@@ -566,10 +565,6 @@ function PendingKeyRow({
       setErr("Enter a gateway name before approving.");
       return;
     }
-    if (!item.key_path) {
-      setErr("Pending key path is missing; reload pending keys before approving.");
-      return;
-    }
     busyRef.current = true;
     try {
       const outcome = await approve.mutateAsync({ fp: item.key_path, name: trimmed });
@@ -589,10 +584,6 @@ function PendingKeyRow({
   async function handleDismiss() {
     if (busyRef.current) return;
     setErr("");
-    if (!item.key_path) {
-      setErr("Pending key path is missing; reload pending keys before dismissing.");
-      return;
-    }
     busyRef.current = true;
     try {
       await dismiss.mutateAsync(item.key_path);
@@ -762,7 +753,7 @@ function NewEdgeInspector({ go, dismiss }: Readonly<{ go: Go; dismiss: () => voi
                   </p>
                   {pending.map((item) => (
                     <PendingKeyRow
-                      key={item.key_path || item.key}
+                      key={item.key_path}
                       item={item}
                       onApproved={(id) => {
                         setExpiredNotice(null);
@@ -1544,6 +1535,14 @@ function EdgeSettingsForm({
   const [saving, setSaving] = useState(false);
   const [reloading, setReloading] = useState(false);
   const [keyConfirm, setKeyConfirm] = useState<KeyReplaceConfirmState | null>(null);
+  const [openGroups, setOpenGroups] = useState<Record<string, boolean>>(() => {
+    const initial: Record<string, boolean> = {};
+    for (const group of EDGE_SETTING_GROUPS) {
+      initial[group.title] =
+        Boolean(group.defaultOpen) || group.settings.some((s) => initOverrides[s.path] !== undefined);
+    }
+    return initial;
+  });
   const savingRef = useRef(false);
 
   function ensureDraft(prev: EdgeDraft | null): EdgeDraft {
@@ -1928,14 +1927,19 @@ function EdgeSettingsForm({
           {fieldErrors.key && <span className="field-error">{fieldErrors.key}</span>}
         </label>
         {EDGE_SETTING_GROUPS.map((group) => {
-          const groupHasOverrideOrError = group.settings.some(
-            (s) => currentOverrides[s.path] !== undefined || Boolean(fieldErrors[s.path]),
-          );
+          const groupHasError = group.settings.some((s) => Boolean(fieldErrors[s.path]));
+          const isOpen = Boolean(openGroups[group.title]) || groupHasError;
           return (
             <details
               key={group.title}
               className="section edge-group"
-              open={Boolean(group.defaultOpen) || groupHasOverrideOrError}
+              open={isOpen}
+              onToggle={(e) => {
+                const nextOpen = e.currentTarget.open;
+                setOpenGroups((prev) =>
+                  prev[group.title] === nextOpen ? prev : { ...prev, [group.title]: nextOpen },
+                );
+              }}
             >
               <summary>
                 {group.title}
@@ -2051,6 +2055,15 @@ class ControllerReplacementRequired extends Error {
   }
 }
 
+function formatControllerTrustLabel(
+  trustStore: string | null | undefined,
+  pinSha256: string | null | undefined,
+): string {
+  if (trustStore) return trustStore;
+  if (pinSha256) return `SHA-256 pin (${pinSha256.slice(0, 12)}…)`;
+  return "Public roots";
+}
+
 function parseControllerOrigin(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
@@ -2155,7 +2168,12 @@ function ControllerSettingsForm({
   }, [pinInput]);
 
   const activePemPreview = pemPreview?.raw === pinInput ? pemPreview : null;
-  const normalizedPreviewPin = activePemPreview?.pin ?? (pinInput.trim().includes("-----BEGIN") ? null : pinInput.trim().toLowerCase() || null);
+  const trimmedPin = pinInput.trim();
+  const isPemInput = trimmedPin.includes("-----BEGIN");
+  const pemDigestPending = isPemInput && activePemPreview === null;
+  const normalizedPreviewPin = isPemInput
+    ? (activePemPreview?.pin ?? null)
+    : (normalizeSha256Pin(trimmedPin) ?? (trimmedPin.toLowerCase() || null));
 
   const dirty =
     draft !== null &&
@@ -2166,6 +2184,7 @@ function ControllerSettingsForm({
 
   const isGenerationEdit = Boolean(
     controller &&
+      !pemDigestPending &&
       isControllerGenerationChange(
         {
           url: parseControllerOrigin(url) ?? url.trim(),
@@ -2279,7 +2298,7 @@ function ControllerSettingsForm({
           };
         }
         const latestRevision = latest ? `${latest.generation}@${latest.updated_at}` : "new";
-        revision = latestRevision !== baseRevision ? latestRevision : undefined;
+        revision = latestRevision;
       }
       await saveController.mutateAsync({ edge: edgeId, body: submitBody, revision });
       resetDraft();
@@ -2493,8 +2512,9 @@ function ControllerSettingsForm({
           {savedStoreMissing && (
             <Note severity="warning" title="Saved trust store unavailable">
               <p>
-                Trust store <code>{escapeControl(trustStore)}</code> is not available in the current trust store list.
-                It stays referenced on unrelated edits until you select another trust store or switch to a leaf pin.
+                Trust store <code>{escapeControl(trustStore)}</code> is not in the current trust store list. It stays
+                visible here; saving changes to this controller requires selecting an available trust store or switching
+                to Public roots / leaf pin.
               </p>
             </Note>
           )}
@@ -2562,7 +2582,7 @@ function ControllerSettingsForm({
                     },
                     {
                       label: "Certificate trust",
-                      value: `${escapeControl(replaceConfirm.baseline.trust_store || (replaceConfirm.baseline.pin_sha256 ? "SHA-256 pin" : "Public roots"))} → ${escapeControl(replaceConfirm.body.trust_store || (replaceConfirm.body.pin_sha256 ? "SHA-256 pin" : "Public roots"))}`,
+                      value: `${escapeControl(formatControllerTrustLabel(replaceConfirm.baseline.trust_store, replaceConfirm.baseline.pin_sha256))} → ${escapeControl(formatControllerTrustLabel(replaceConfirm.body.trust_store, replaceConfirm.body.pin_sha256))}`,
                     },
                   ]}
                 />
@@ -2880,7 +2900,7 @@ function EdgeDeleteRow({
           )}
           <FactList
             rows={[
-              { label: "Active DNS redirects", value: redirectsValue },
+              { label: "Active DNS redirects & policies", value: redirectsValue },
               { label: "Cleanup and NAT status", value: cleanupValue },
               { label: "Assignment lease deadline", value: leaseValue },
             ]}
@@ -3418,10 +3438,21 @@ function LiveEdgeInspector({
   const hasReported = Boolean(lastSeen || online || status?.hello);
   const displayName = escapeControl(edge?.name || status?.name || edgeId);
 
-  const confirmedMissing =
-    isNotFoundError(statusQuery.error) ||
-    isNotFoundError(resolvedQuery.error) ||
-    (edgesQuery.isSuccess && !edge);
+  const confirmedMissing = isNotFoundError(statusQuery.error) || isNotFoundError(resolvedQuery.error);
+  const missingSyncRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!edgesQuery.isSuccess || edge || confirmedMissing) {
+      missingSyncRef.current = null;
+      return;
+    }
+    if (!statusQuery.isSuccess && !resolvedQuery.isSuccess) return;
+    const syncKey = `${edgeId}:${edgesQuery.dataUpdatedAt}:${statusQuery.dataUpdatedAt}:${resolvedQuery.dataUpdatedAt}`;
+    if (missingSyncRef.current === syncKey) return;
+    missingSyncRef.current = syncKey;
+    void edgesQuery.refetch();
+    void statusQuery.refetch();
+    void resolvedQuery.refetch();
+  }, [edgeId, edge, confirmedMissing, edgesQuery, statusQuery, resolvedQuery]);
 
   if (confirmedMissing) {
     return (
@@ -3535,9 +3566,9 @@ function LiveEdgeInspector({
 
   let gatewaySettingsContent: ReactNode;
   if (!edge) {
-    if (edgesQuery.isPending) {
+    if (edgesQuery.isPending || (!edgesQuery.error && !resolvedQuery.error)) {
       gatewaySettingsContent = <p data-settings-loading="true">Loading gateway settings…</p>;
-    } else {
+    } else if (edgesQuery.error) {
       gatewaySettingsContent = (
         <ReadErrorNote
           severity="critical"
@@ -3545,6 +3576,16 @@ function LiveEdgeInspector({
           error={edgesQuery.error}
           retrying={edgesQuery.isFetching}
           onRetry={() => void edgesQuery.refetch()}
+        />
+      );
+    } else {
+      gatewaySettingsContent = (
+        <ReadErrorNote
+          severity="critical"
+          title="Could not load gateway settings"
+          error={resolvedQuery.error}
+          retrying={resolvedQuery.isFetching}
+          onRetry={() => void resolvedQuery.refetch()}
         />
       );
     }

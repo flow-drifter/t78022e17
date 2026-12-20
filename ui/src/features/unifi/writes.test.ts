@@ -264,6 +264,22 @@ describe("UniFi write classification and validation", () => {
       },
     });
     expect(hasPendingUnifiWrites([newerReadback], [muchLaterEdge])).toBe(false);
+
+    // Offline gateways stop 3 s fast polling immediately, and stalled reads stop once the client observation cap elapses even if no newer server timestamp arrives.
+    expect(hasPendingUnifiWrites([newerReadback], [activeEdge], { offlineEdges: new Set(["e1"]) })).toBe(false);
+    const seenAt = Date.parse(T1);
+    expect(
+      hasPendingUnifiWrites([newerReadback], [activeEdge], {
+        observedSince: new Map([["w2", seenAt]]),
+        nowMs: seenAt + 14 * 60_000,
+      }),
+    ).toBe(true);
+    expect(
+      hasPendingUnifiWrites([newerReadback], [activeEdge], {
+        observedSince: new Map([["w2", seenAt]]),
+        nowMs: seenAt + 15 * 60_000,
+      }),
+    ).toBe(false);
   });
 
   it("derives not-active state from current Core status without in-memory history (#738 112) and handles aged-out 200+ writes (#738 110)", () => {

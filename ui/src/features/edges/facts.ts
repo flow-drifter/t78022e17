@@ -10,6 +10,7 @@ import type {
 import { assignmentReason } from "@/features/unifi/reasons";
 import { derFingerprint, pemProblem, rootCertificate } from "@/lib/pem";
 import { DIAG_LOG_REASON, EDGE_CONDITION, EDGE_EVENT, SECRETS_UNAVAILABLE_REASON, label, term } from "@/lib/terms";
+import { queryTime } from "../../../console/routes";
 
 // What an edge's status says, as the pages word it. Pure, so the wording is tested by itself.
 
@@ -445,6 +446,16 @@ export function normalizeSha256Pin(raw: string): string | null {
   return PIN_HEX_RE.test(stripped) ? stripped : null;
 }
 
+function controllerPemError(problem: string): string {
+  if (problem.includes("not a certificate")) {
+    return problem.replace("A trust store holds certificates only: never paste a key here.", "Paste a PEM certificate only: never paste a private key here.");
+  }
+  if (problem.includes("64 KiB")) {
+    return "A pasted PEM certificate must be at most 64 KiB.";
+  }
+  return problem;
+}
+
 /**
  * Parses a UniFi controller certificate pin from either a 64-hex SHA-256 fingerprint or a single PEM certificate.
  * Never returns raw PEM text as a pin; rejects multi-certificate bundles, private keys, and undecodable certificates.
@@ -457,12 +468,13 @@ export async function resolveControllerPin(
 
   if (trimmed.includes("-----BEGIN")) {
     const problem = pemProblem(trimmed, false);
-    if (problem) return { ok: false, error: problem };
+    if (problem) return { ok: false, error: controllerPemError(problem) };
     const cert = rootCertificate(trimmed);
     if ("why" in cert) {
+      const reason = cert.why.replace(/^the answer /, "the pasted PEM ");
       return {
         ok: false,
-        error: `Paste a single PEM certificate: ${cert.why}.`,
+        error: `Paste a single PEM certificate: ${reason}.`,
       };
     }
     if (cert.der[0] !== 0x30) {
@@ -633,7 +645,7 @@ export function summarizeDeviceProtection(opts: Readonly<{
       const heldProfiles = held.profiles.map((id) => profileDisplayName(id, profiles));
       const profileSuffix = heldProfiles.length > 0 ? ` Affected profiles: ${heldProfiles.join(", ")}.` : "";
       const untilText = held.previous_until
-        ? ` The gateway keeps its previous assignment until ${held.previous_until}.`
+        ? ` The gateway keeps its previous assignment until ${queryTime(held.previous_until)}.`
         : " Core is serving the current assignment; DNS for held profiles is refused until the gateway activates the new configuration.";
       warnings.push({
         title: "Assignment held back",

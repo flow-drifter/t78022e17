@@ -5,13 +5,15 @@ import type {
   AllowGrant,
   BindingChanges,
   ControllerBody,
+  EdgeView,
   GrantBody,
   NetworkPolicyBody,
   TempAllowView,
   UnifiEdgeStatus,
   WriteBody,
+  WriteView,
 } from "@/api/types";
-import { hasPendingUnifiWrites } from "@/features/unifi/writes";
+import { hasPendingUnifiWrites, isWritePendingCompleteRead } from "@/features/unifi/writes";
 import { grantAllow, revokeAllow } from "./edges";
 import { qk } from "./keys";
 
@@ -34,6 +36,30 @@ const GLOBAL_UNIFI_INVENTORY_KEYS = new Set([
 ]);
 
 const observedControllerStatus = new WeakMap<QueryClient, Map<string, string>>();
+const observedUnconfirmedWrites = new WeakMap<QueryClient, Map<string, number>>();
+
+function trackUnconfirmedWrites(
+  qc: QueryClient,
+  writes: readonly WriteView[] | undefined,
+  nowMs: number,
+): Map<string, number> {
+  let seen = observedUnconfirmedWrites.get(qc);
+  if (!seen) {
+    seen = new Map<string, number>();
+    observedUnconfirmedWrites.set(qc, seen);
+  }
+  const activeIds = new Set<string>();
+  for (const w of writes ?? []) {
+    if (w.state === "accepted" || isWritePendingCompleteRead(w)) {
+      activeIds.add(w.id);
+      if (!seen.has(w.id)) seen.set(w.id, nowMs);
+    }
+  }
+  for (const id of seen.keys()) {
+    if (!activeIds.has(id)) seen.delete(id);
+  }
+  return seen;
+}
 
 /**
  * Matches UniFi and related inventory queries affected when one or more edges' controller state,
@@ -217,7 +243,16 @@ export function useUnifiWrites(
       opts.refetchInterval ??
       ((query) => {
         const status = qc.getQueryData<UnifiStatusView>(["unifi", "status"]);
-        return hasPendingUnifiWrites(query.state.data, status?.edges) ? 3_000 : 30_000;
+        const edgeList = qc.getQueryData<EdgeView[]>(qk.edges);
+        const offlineEdges = new Set<string>();
+        for (const e of edgeList ?? []) {
+          if (e.id && e.status?.online === false) offlineEdges.add(e.id);
+        }
+        const nowMs = Date.now();
+        const observedSince = trackUnconfirmedWrites(qc, query.state.data, nowMs);
+        return hasPendingUnifiWrites(query.state.data, status?.edges, { offlineEdges, observedSince, nowMs })
+          ? 3_000
+          : 30_000;
       }),
   });
 }

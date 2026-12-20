@@ -189,27 +189,41 @@ function latestEdgeServerTimeMs(
   return latest;
 }
 
+function writePollBoundMs(edgeUnifi: UnifiEdgeStatus | undefined): number {
+  return Math.max(WRITE_POLL_MAX_AGE_MS, (edgeUnifi?.controller.refresh_s ?? 0) * 2_000);
+}
+
 function isUnconfirmedWritePastPollBound(
   write: WriteView,
   edgeUnifi: UnifiEdgeStatus | undefined,
   writes: readonly WriteView[],
+  opts?: Readonly<{ observedSince?: ReadonlyMap<string, number>; nowMs?: number }>,
 ): boolean {
+  const boundMs = writePollBoundMs(edgeUnifi);
+  const firstObservedMs = opts?.observedSince?.get(write.id);
+  if (firstObservedMs !== undefined && opts?.nowMs !== undefined && opts.nowMs - firstObservedMs >= boundMs) {
+    return true;
+  }
   const writeAtMs = parseOptionalTimeMs(write.reported_at ?? write.requested_at);
   if (!Number.isFinite(writeAtMs)) return false;
   const latestServerMs = latestEdgeServerTimeMs(write.edge, edgeUnifi, writes);
   if (!Number.isFinite(latestServerMs)) return false;
-  const boundMs = Math.max(WRITE_POLL_MAX_AGE_MS, (edgeUnifi?.controller.refresh_s ?? 0) * 2_000);
   return latestServerMs - writeAtMs >= boundMs;
 }
 
 /**
  * True while any controller write still needs fast 3 s polling: requested, accepted, or
- * read back on the controller without a confirming complete read yet, excluding superseded writes,
- * older controller generations, and long-unconfirmed writes past the server-clock poll bound.
+ * read back on the controller without a confirming complete read yet, excluding offline gateways,
+ * superseded writes, older controller generations, and long-unconfirmed writes past the poll bound.
  */
 export function hasPendingUnifiWrites(
   writes: readonly WriteView[] | undefined,
   edges?: readonly UnifiEdgeStatus[],
+  opts?: Readonly<{
+    offlineEdges?: ReadonlySet<string>;
+    observedSince?: ReadonlyMap<string, number>;
+    nowMs?: number;
+  }>,
 ): boolean {
   if (!writes || writes.length === 0) return false;
   const edgeMap = new Map<string, UnifiEdgeStatus>();
@@ -217,10 +231,11 @@ export function hasPendingUnifiWrites(
     edgeMap.set(e.edge, e);
   }
   for (const write of writes) {
+    if (opts?.offlineEdges?.has(write.edge)) continue;
     const edgeUnifi = edgeMap.get(write.edge);
     if (!isUnifiWritePending(write, writes, { edgeUnifi })) continue;
     if (write.state === "requested") return true;
-    if (!isUnconfirmedWritePastPollBound(write, edgeUnifi, writes)) return true;
+    if (!isUnconfirmedWritePastPollBound(write, edgeUnifi, writes, opts)) return true;
   }
   return false;
 }
