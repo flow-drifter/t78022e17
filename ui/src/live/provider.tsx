@@ -11,7 +11,7 @@ import {
   type ReactNode,
 } from "react";
 import { QueryClientProvider, useQueryClient, type QueryClient } from "@tanstack/react-query";
-import { notePageDataset } from "@/api/dataset";
+import { isDatasetReplaced, notePageDataset, subscribeDatasetReplaced } from "@/api/dataset";
 import { ApiError, errorMessage } from "@/api/errors";
 import { resync, useEventStream, type ConnectionState } from "@/api/events";
 import { request } from "@/api/http";
@@ -221,10 +221,17 @@ function useIdentityTracking(signedIn: boolean, identity: IdentityInfo | undefin
   if (identity && baseline === null) {
     setBaseline({ version: identity.version, dataset: identity.dataset || null });
   }
+  const reportedDatasetReplaced = useSyncExternalStore(
+    subscribeDatasetReplaced,
+    isDatasetReplaced,
+    () => false,
+  );
   const coreUpdated =
     signedIn && identity && baseline && identity.version !== baseline.version ? identity.version : null;
   const datasetReplaced = Boolean(
-    signedIn && identity && baseline?.dataset && identity.dataset && identity.dataset !== baseline.dataset,
+    signedIn &&
+      (reportedDatasetReplaced ||
+        (identity && baseline?.dataset && identity.dataset && identity.dataset !== baseline.dataset)),
   );
   const resyncedDataset = useRef<string | null>(null);
   useEffect(() => {

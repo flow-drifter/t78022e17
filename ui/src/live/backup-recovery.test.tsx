@@ -820,4 +820,80 @@ describe("LiveBackupPage persistent transfers, failure recovery, and lifecycle s
     expect(saved).toHaveLength(0);
     expect(screen.getByRole("button", { name: "Download backup" })).toBeDisabled();
   });
+
+  it("shows the Core data replaced banner immediately when a write returns 409 dataset_replaced before GET /identity refreshes", async () => {
+    const api = mockApi([
+      { method: "GET", path: "/identity", pure: true, body: () => baseIdentity({ dataset: "ds-live-1" }) },
+      {
+        method: "GET",
+        path: "/settings",
+        pure: true,
+        body: () => ({
+          version: "v1",
+          stored: [],
+          read_only: [],
+          release_keys: [],
+          lanca: {
+            fingerprint: "SHA256:lanca",
+            zones: ["home.arpa"],
+            created_at: "2026-12-01T00:00:00Z",
+            download: "/lanca/ca.crt",
+            pem: "",
+            clock_synced: true,
+            listeners: [],
+          },
+          settings: {
+            web: {
+              port: 8443,
+              tls: "managed",
+              names: ["picket.home.arpa"],
+              addresses: [],
+              bind: null,
+              cert_file: null,
+              key_file: null,
+              session_idle: "45m",
+              session_lifetime: "12h",
+            },
+            downloads: { port: 8444, bind: null, http_port: null, public_url: null },
+            edge_api: { port: 7443, bind: null },
+            edge_dns: { name: "dns.home.arpa", port: 5335, dot_port: 853, doh_port: 9853 },
+            lanca: { zones: ["home.arpa"] },
+            retention: { short_term: "3d", long_term: "60d", raw_downloads_previous: 2 },
+            feeds: { max_download_mib: 256, max_per_provider: 50 },
+            dnssec: { audit: { enabled: true }, group: "cloudflare", dedupe_window: "1d", max_per_minute: 120 },
+            crosscheck: { enabled: false, group: null, dedupe_window: "1d", max_per_minute: 60, negative: true, sinkhole: true },
+            resolver: "system",
+            metrics: { enabled: false, port: 9464, bind: null },
+          },
+        }),
+      },
+      {
+        method: "PUT",
+        path: "/settings",
+        refuses: true,
+        body: () =>
+          reply(409, {
+            error: {
+              code: "dataset_replaced",
+              message: "an instance recovery replaced the data this page read; reload it and make the change again",
+            },
+          }),
+      },
+    ]);
+
+    renderLive("/admin");
+    const idleInput = await screen.findByRole("spinbutton", { name: "Idle timeout (minutes)" });
+    expect(screen.queryByText("Core data replaced")).not.toBeInTheDocument();
+
+    fireEvent.change(idleInput, { target: { value: "75" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+
+    expect(await screen.findByText("Core data replaced")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Reload page" })).toBeInTheDocument();
+    expect(
+      screen.getByText(/Core's data was replaced by a recovery\. Reload the page to continue making changes\./i),
+    ).toBeInTheDocument();
+    const putCall = api.calls.find((c) => c.method === "PUT" && c.path === "/settings");
+    expect(putCall?.headers.get("X-Picket-Dataset")).toBe("ds-live-1");
+  });
 });

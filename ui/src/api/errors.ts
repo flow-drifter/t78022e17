@@ -1,5 +1,6 @@
 import type { components } from "./schema";
 import { isNotBuiltEndpoint, isNotBuiltSeries, unknownSeriesOf } from "./availability";
+import { noteDatasetReplaced } from "./dataset";
 import { noteUnauthenticated, type SessionMark } from "./session";
 
 export type Issue = components["schemas"]["Issue"];
@@ -135,6 +136,8 @@ export function toApiError(response: Response, body: unknown, path: string | und
         : null;
     // A missing or ended session: the shell asks for the password over the page (api/session.ts).
     if (status === 401 && mark !== null) noteUnauthenticated(code, mark);
+    // An instance recovery replaced core's data: alert the shell even before GET /identity refreshes.
+    if (status === 409 && code === "dataset_replaced") noteDatasetReplaced();
     return new ApiError(status, code, message, issues, retry, path, details);
   }
   return new ApiError(status, `http_${status}`, STATUS_TEXT[status] ?? `HTTP ${status}`, [], retry, path);
