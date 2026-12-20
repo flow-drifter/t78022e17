@@ -55,6 +55,8 @@ export const qk = {
   logTotals: (filter: object) => ["logs", "totals", filter] as const,
   logs: (filter: object) => ["logs", "list", filter] as const,
   devices: (filter: object) => ["devices", filter] as const,
+  deviceProtection: (id: string, from: string, to: string, edge = "all") =>
+    ["devices", id, "protection", from, to, edge] as const,
   unifiClients: ["unifi", "clients"] as const,
   profileReach: (id: string, from: string, to: string, edge = "all") =>
     ["profiles", id, "reach", from, to, edge] as const,

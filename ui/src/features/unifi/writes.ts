@@ -207,8 +207,7 @@ function isUnconfirmedWritePastPollBound(
   const writeAtMs = parseOptionalTimeMs(write.reported_at ?? write.requested_at);
   if (!Number.isFinite(writeAtMs)) return false;
   const latestServerMs = latestEdgeServerTimeMs(write.edge, edgeUnifi, writes);
-  if (!Number.isFinite(latestServerMs)) return false;
-  return latestServerMs - writeAtMs >= boundMs;
+  return Number.isFinite(latestServerMs) && latestServerMs - writeAtMs >= boundMs;
 }
 
 /**
@@ -234,8 +233,9 @@ export function hasPendingUnifiWrites(
     if (opts?.offlineEdges?.has(write.edge)) continue;
     const edgeUnifi = edgeMap.get(write.edge);
     if (!isUnifiWritePending(write, writes, { edgeUnifi })) continue;
-    if (write.state === "requested") return true;
-    if (!isUnconfirmedWritePastPollBound(write, edgeUnifi, writes, opts)) return true;
+    if (write.state === "requested" || !isUnconfirmedWritePastPollBound(write, edgeUnifi, writes, opts)) {
+      return true;
+    }
   }
   return false;
 }

@@ -93,6 +93,30 @@ export function useSeenDevicesPages(
   });
 }
 
+/** Observed protection history for one controller-identified device (`GET /api/ui/v1/devices/{id}/protection`). */
+export function useDeviceProtection(
+  id: string | undefined,
+  range: MetricsTimeRange,
+  edge?: string,
+  opts: { enabled?: boolean; keepPrevious?: boolean } = {},
+) {
+  return useQuery({
+    queryKey: qk.deviceProtection(id ?? "", range.from, range.to, edge),
+    queryFn: ({ signal }) =>
+      unwrap(
+        client.GET("/api/ui/v1/devices/{id}/protection", {
+          params: {
+            path: { id: id ?? "" },
+            query: { from: range.from, to: range.to, ...(edge ? { edge } : {}) },
+          },
+          signal,
+        }),
+      ),
+    enabled: (opts.enabled ?? true) && Boolean(id),
+    placeholderData: opts.keepPrevious ? keepPreviousData : undefined,
+  });
+}
+
 /** Devices reached by a profile in `[from, to)` (`GET /api/ui/v1/profiles/{id}/reach`). */
 export function useProfileReach(
   id: string | undefined,

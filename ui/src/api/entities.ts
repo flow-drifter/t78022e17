@@ -67,17 +67,35 @@ export const entityId = (e: EntityTypes[EntityKind]): string => e.id ?? "";
 /** Most pages fetched for one list (500 items each): bounded. */
 const MAX_PAGES = 40;
 
-/** Every item of a cursor-paginated list. */
-export async function fetchAllPages<T>(fetchPage: (cursor?: string) => Promise<Page<T>>): Promise<T[]> {
-  const out: T[] = [];
+export interface AllPagesResult<T> {
+  items: T[];
+  /** True when the list still had a next_cursor after reaching MAX_PAGES. */
+  truncated: boolean;
+}
+
+/** Every item of a cursor-paginated list up to MAX_PAGES, plus whether pagination stopped early. */
+export async function fetchAllPagesWithMeta<T>(
+  fetchPage: (cursor?: string) => Promise<Page<T>>,
+): Promise<AllPagesResult<T>> {
+  const items: T[] = [];
   let cursor: string | undefined;
+  let truncated = false;
   for (let i = 0; i < MAX_PAGES; i++) {
     const page = await fetchPage(cursor);
-    out.push(...page.items);
+    items.push(...page.items);
     if (!page.next_cursor) break;
+    if (i === MAX_PAGES - 1) {
+      truncated = true;
+      break;
+    }
     cursor = page.next_cursor;
   }
-  return out;
+  return { items, truncated };
+}
+
+/** Every item of a cursor-paginated list. */
+export async function fetchAllPages<T>(fetchPage: (cursor?: string) => Promise<Page<T>>): Promise<T[]> {
+  return (await fetchAllPagesWithMeta(fetchPage)).items;
 }
 
 export async function listEntities<K extends EntityKind>(kind: K, signal?: AbortSignal): Promise<EntityTypes[K][]> {

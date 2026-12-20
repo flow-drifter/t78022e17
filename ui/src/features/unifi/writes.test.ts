@@ -11,6 +11,7 @@ import {
   isWritePendingCompleteRead,
   MAX_UNIFI_NAME_BYTES,
   validateUnifiName,
+  WRITE_POLL_MAX_AGE_MS,
 } from "./writes";
 
 const T0 = "2026-12-19T10:00:00Z";
@@ -324,6 +325,18 @@ describe("UniFi write classification and validation", () => {
       label: "Outside recent history",
       inFlight: false,
     });
+
+    // Bounded fast-polling checks: polls on readback, stops on offline gateway or past poll bound.
+    const readbackOnly = makeWrite({ id: "w-rb", op, state: "verified", verified_read: null, reported_at: T0 });
+    expect(hasPendingUnifiWrites([readbackOnly], [makeEdgeStatus()])).toBe(true);
+    expect(hasPendingUnifiWrites([readbackOnly], [makeEdgeStatus()], { offlineEdges: new Set(["e1"]) })).toBe(false);
+    const t0Ms = Date.parse(T0);
+    expect(
+      hasPendingUnifiWrites([readbackOnly], [makeEdgeStatus()], {
+        observedSince: new Map([["w-rb", t0Ms]]),
+        nowMs: t0Ms + WRITE_POLL_MAX_AGE_MS,
+      }),
+    ).toBe(false);
   });
 
   it("keeps write filtering and supersession scoped to one gateway and aspect", () => {
