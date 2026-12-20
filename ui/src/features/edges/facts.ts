@@ -342,7 +342,8 @@ export function releaseNextWords(r: Release): string | null {
 
 /** A request of this kind the edge has not confirmed yet. */
 export function pendingRequest(s: EdgeStatusView | undefined, kind: string) {
-  return s?.requests.find((r) => r.kind === kind && r.pending);
+  if (!s || !Array.isArray(s.requests)) return undefined;
+  return s.requests.find((r) => r.kind === kind && r.pending);
 }
 
 const short = (id: unknown) => (typeof id === "string" ? id.slice(0, 16) : "");

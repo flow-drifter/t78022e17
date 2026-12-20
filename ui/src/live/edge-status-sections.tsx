@@ -1,5 +1,6 @@
-import { useState } from "react";
-import { AlertTriangle, ArrowUpRight, Layers, Radar } from "lucide-react";
+import { useRef, useState } from "react";
+import { AlertTriangle, ArrowUpRight, Layers, Radar, RefreshCw } from "lucide-react";
+import { useFlushEdgeCache } from "@/api/queries/edges";
 import type { ActivationFailure, Alert, EdgeStatusView } from "@/api/types";
 import {
   conditionsOf,
@@ -7,12 +8,14 @@ import {
   conditionWords,
   diagLogWords,
   eventWords,
+  pendingRequest,
 } from "@/features/edges/facts";
 import {
   collectUnlinkedEdgeAlerts,
   extractHeartbeatOperationalStats,
   findMatchingConditionAlert,
   formatBytesCompact,
+  latestRequestOfKind,
   summarizeEdgeRollout,
   summarizeReleaseGuidance,
   type ActiveBundleSummary,
@@ -21,11 +24,13 @@ import {
   type ReleaseGuidance,
   type RolloutExceptionItem,
 } from "@/features/edges/rollout";
-import { alertKindLabel } from "@/lib/terms";
+import { REQUEST_RETIRED, alertKindLabel, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { FactList, LinkRow, Note, Section, State, type FactRow } from "../../console/primitives";
+import { Action, FactList, LinkRow, Note, QuickActions, Section, State, type FactRow } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
+import { useLiveSession } from "./provider";
+import { mapWriteError } from "./write-feedback";
 
 function rolloutItemTone(state: RolloutExceptionItem["state"], mixed: boolean): string {
   if (state === "failed") return "red";
@@ -713,5 +718,114 @@ export function EdgeOperationalDetailsSection({
         </details>
       )}
     </Section>
+  );
+}
+
+/**
+ * Confirmed DNS answer cache flush action with `status.requests` lifecycle tracking
+ * (pending across reload/offline, acknowledged, retired, failure & retry, and duplicate-request prevention) (#1228).
+ */
+export function EdgeDnsFlushControls({
+  edgeId,
+  displayName,
+  online,
+  status,
+}: Readonly<{
+  edgeId: string;
+  displayName: string;
+  online: boolean;
+  status: EdgeStatusView;
+}>) {
+  const { notify } = useLiveSession();
+  const flushCache = useFlushEdgeCache();
+  const flushingRef = useRef(false);
+
+  const pendingFlush = pendingRequest(status, "flush_dns");
+  const latestFlush = latestRequestOfKind(status.requests, "flush_dns");
+  const isPending = Boolean(pendingFlush || latestFlush?.state === "pending");
+  const gatewayTarget = displayName !== escapeControl(edgeId) ? `${displayName} (${escapeControl(edgeId)})` : displayName;
+
+  async function submitFlush() {
+    if (flushingRef.current || isPending) return;
+    flushingRef.current = true;
+    try {
+      await flushCache.mutateAsync(edgeId);
+      notify(`DNS cache flush requested for ${displayName}`);
+    } catch (e: unknown) {
+      throw new Error(mapWriteError(e).message, { cause: e });
+    } finally {
+      flushingRef.current = false;
+    }
+  }
+
+  const retiredReason =
+    latestFlush?.state === "retired" && latestFlush.retired_reason
+      ? label(REQUEST_RETIRED, latestFlush.retired_reason)
+      : null;
+
+  return (
+    <>
+      {latestFlush && (isPending || latestFlush.state === "applied" || latestFlush.state === "retired") && (
+        <Section title="DNS answer cache">
+          {isPending && (
+            <Note title="DNS cache flush pending">
+              <p>
+                Flush requested {relativeTime(latestFlush.requested_at)} ({timestamp(latestFlush.requested_at)}).
+                {online
+                  ? ` Waiting for ${displayName} to acknowledge clearing its DNS answer cache.`
+                  : ` ${displayName} is offline; Core keeps this flush queued until the gateway reconnects and acknowledges it.`}
+              </p>
+            </Note>
+          )}
+          {!isPending && latestFlush.state === "applied" && (
+            <FactList
+              rows={[
+                {
+                  label: "Last cache flush",
+                  value: (
+                    <>
+                      <State tone="green">Acknowledged</State> · requested {relativeTime(latestFlush.requested_at)} (
+                      {timestamp(latestFlush.requested_at)})
+                    </>
+                  ),
+                },
+              ]}
+            />
+          )}
+          {!isPending && latestFlush.state === "retired" && (
+            <Note severity="warning" title="DNS cache flush request retired">
+              <p>
+                The flush requested {relativeTime(latestFlush.requested_at)} stopped applying before the gateway ran it
+                {latestFlush.retired_at ? <> ({relativeTime(latestFlush.retired_at)})</> : null}.
+                {retiredReason ? ` ${retiredReason}.` : ""}
+              </p>
+            </Note>
+          )}
+        </Section>
+      )}
+
+      <QuickActions>
+        {isPending && (
+          <button type="button" className="action secondary" disabled>
+            <RefreshCw size={14} /> Flush cache pending
+          </button>
+        )}
+        {!isPending && online && (
+          <Action
+            icon={<RefreshCw size={14} />}
+            label="Flush cache"
+            title="Flush the DNS answer cache?"
+            submit="Flush cache"
+            apply={submitFlush}
+          >
+            <p>
+              <strong>{gatewayTarget}</strong> will clear its local DNS answer cache and fetch fresh answers on the next
+              request.
+            </p>
+            <p>Recorded queries and lookup provider caches are unchanged.</p>
+          </Action>
+        )}
+      </QuickActions>
+    </>
   );
 }
