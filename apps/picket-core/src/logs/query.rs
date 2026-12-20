@@ -311,8 +311,7 @@ fn parse_decisions(raw: Option<&str>) -> Result<Vec<LogDecision>> {
 }
 
 /// Lookup timing filter accepted by query-log search and totals endpoints.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogLookupTiming {
     /// Queries with at least one recorded inline lookup (`before_answer`).
     Inline,
@@ -413,14 +412,11 @@ impl BgTraceIndex {
     }
 }
 
-fn trace_present_sql(p: &super::partition::Partition) -> &'static str {
-    if p.has_column("events", "trace_json") {
-        "(e.trace_json IS NOT NULL AND e.trace_json != '')"
-    } else if p.has_column("events", "timings_json") {
-        "(e.timings_json IS NOT NULL AND json_valid(e.timings_json) AND json_extract(e.timings_json, '$.trace') IS NOT NULL)"
-    } else {
-        "0"
-    }
+fn has_bg_trace_row(core: &Connection, edge: &str, boot: &str, seq: i64) -> Result<bool> {
+    let mut st = core.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM lookup_trace_queries WHERE edge = ?1 AND boot = ?2 AND seq = ?3)",
+    )?;
+    Ok(st.query_row(params![edge, boot, seq], |r| r.get(0))?)
 }
 
 /// Loads matching background lookup trace keys from `core.db` for `q`, grouped by partition hour.
@@ -646,7 +642,7 @@ impl Filters {
             return true;
         }
         let bg_keys = bg.and_then(|idx| idx.keys_for(hour));
-        let trace_sql = trace_present_sql(p);
+        let trace_sql = record::trace_present_sql(p, "events");
         let inline_sql = match &self.lookup_provider {
             Some(lp) => {
                 args.push(Box::new(lp.clone()));
@@ -714,7 +710,6 @@ pub struct LogTotals {
     pub total: u64,
     /// Matched records that retained an edge request trace (`has_trace`). Helps distinguish a
     /// traced absence of lookups from queries without trace evidence.
-    #[serde(default)]
     pub traced: u64,
     /// Every decision is present.
     pub by_decision: BTreeMap<String, u64>,
@@ -805,17 +800,12 @@ const _: () = assert!(TOTALS_MAX_PARTITIONS == 74);
 /// [`TOTALS_MAX_PARTITIONS`] partitions of the range.
 pub fn totals(
     store: &LogStore,
-    core: Option<&Connection>,
     q: &LogQuery,
     most: bool,
     retention: std::time::Duration,
     now: Timestamp,
 ) -> Result<LogTotals> {
-    let bg = match core {
-        Some(c) => load_bg_traces(c, q, retention, now)?,
-        None => None,
-    };
-    totals_with_bg(store, q, most, retention, now, bg.as_ref())
+    totals_with_bg(store, q, most, retention, now, None)
 }
 
 /// [`totals`] using a pre-loaded background trace index so callers do not hold a `core.db` reader
@@ -858,7 +848,7 @@ pub fn totals_with_bg(
         let Some((clause, args)) = f.clause(&p, &hour, bg) else {
             continue;
         };
-        let trace_sql = trace_present_sql(&p);
+        let trace_sql = record::trace_present_sql(&p, "events");
         let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
         let mut st = p.conn.prepare(&format!(
             "SELECT e.decision, count(*), sum(CASE WHEN {trace_sql} THEN 1 ELSE 0 END), CAST(strftime('%s', substr(e.ts, 1, 19)) AS INTEGER) / {step_s} AS step
@@ -994,21 +984,11 @@ pub(crate) fn partitions_between(store: &LogStore, from: Timestamp, to: Timestam
 /// `GET logs`: the records matching `q`, newest first, a page at a time.
 pub fn search(
     store: &LogStore,
-    core: Option<&Connection>,
     q: &LogQuery,
     retention: std::time::Duration,
     now: Timestamp,
 ) -> Result<LogPage> {
-    let bg = match core {
-        Some(c) => load_bg_traces(c, q, retention, now)?,
-        None => None,
-    };
-    let mut page = search_with_bg(store, q, retention, now, bg.as_ref())?;
-    if let Some(c) = core {
-        let lp = short("lookup_provider", &q.lookup_provider, 128)?;
-        enrich_page_async_lookups(c, &mut page.items, lp.as_deref())?;
-    }
-    Ok(page)
+    search_with_bg(store, q, retention, now, None)
 }
 
 /// [`search`] using a pre-loaded background trace index so callers do not hold a `core.db` reader
@@ -1894,10 +1874,12 @@ pub fn detail(
     } else {
         None
     };
-    record.has_trace = trace.is_some();
+    record.has_trace = r.has_trace;
     record.has_inline_lookups =
         !lookups.is_empty() || r.reason.as_ref().is_some_and(|x| x.provider.is_some());
-    record.has_background_lookups = async_waterfall.as_ref().is_some_and(|w| !w.spans.is_empty());
+    record.has_background_lookups = r.has_trace
+        && (async_waterfall.as_ref().is_some_and(|w| !w.spans.is_empty())
+            || has_bg_trace_row(core, &edge, &boot, seq)?);
     Ok(Some(LogDetail {
         async_waterfall,
         record,
@@ -3755,26 +3737,25 @@ mod totals_tests {
             ..LogQuery::default()
         };
         let oldest = now - SignedDuration::from_hours(crate::util::sat_i64(hours));
-        let t = totals(&store, None, &q(oldest, end), false, retention, end).unwrap();
+        let t = totals(&store, &q(oldest, end), false, retention, end).unwrap();
         assert!(!t.complete);
         assert_eq!(t.total, u64::try_from(TOTALS_MAX_PARTITIONS).unwrap());
         assert_eq!(t.by_decision["block"], t.total);
         let first = now - SignedDuration::from_hours(crate::util::sat_i64(TOTALS_MAX_PARTITIONS - 1));
         assert_eq!(t.from, crate::util::ts(&first), "where counting began");
         // Within the bound: whole.
-        let t = totals(&store, None, &q(first, end), false, retention, end).unwrap();
+        let t = totals(&store, &q(first, end), false, retention, end).unwrap();
         assert!(t.complete);
         assert_eq!(t.total, u64::try_from(TOTALS_MAX_PARTITIONS).unwrap());
         assert_eq!(t.from, crate::util::ts(&first));
         // Half-open: a record at `to` is not counted, nor listed.
         let at = now + SignedDuration::from_mins(1);
-        let t = totals(&store, None, &q(now, at), false, retention, end).unwrap();
+        let t = totals(&store, &q(now, at), false, retention, end).unwrap();
         assert_eq!(t.total, 0);
-        let page = search(&store, None, &q(now, at), retention, end).unwrap();
+        let page = search(&store, &q(now, at), retention, end).unwrap();
         assert!(page.items.is_empty());
         let t = totals(
             &store,
-            None,
             &q(now, at + SignedDuration::from_micros(1)),
             false,
             retention,
@@ -3859,11 +3840,11 @@ mod totals_tests {
             ..LogQuery::default()
         };
 
-        let page = search(&store, None, &q("block,servfail,block"), retention, end).unwrap();
+        let page = search(&store, &q("block,servfail,block"), retention, end).unwrap();
         let seqs: Vec<i64> = page.items.iter().map(|r| r.seq).collect();
         assert_eq!(seqs, vec![5, 2]);
 
-        let t = totals(&store, None, &q("block,servfail"), false, retention, end).unwrap();
+        let t = totals(&store, &q("block,servfail"), false, retention, end).unwrap();
         assert_eq!(t.total, 2);
         assert_eq!(t.by_decision["block"], 1);
         assert_eq!(t.by_decision["servfail"], 1);
@@ -3871,11 +3852,11 @@ mod totals_tests {
 
         for bad in ["", "nope", "block,", ",block", "block,,servfail", "block,maybe"] {
             assert!(
-                search(&store, None, &q(bad), retention, end).is_err(),
+                search(&store, &q(bad), retention, end).is_err(),
                 "search should refuse decision={bad:?}"
             );
             assert!(
-                totals(&store, None, &q(bad), false, retention, end).is_err(),
+                totals(&store, &q(bad), false, retention, end).is_err(),
                 "totals should refuse decision={bad:?}"
             );
         }

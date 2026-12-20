@@ -11385,7 +11385,6 @@
             "type": "integer"
           },
           "traced": {
-            "default": 0,
             "description": "Matched records that retained an edge request trace (`has_trace`). Helps distinguish a\ntraced absence of lookups from queries without trace evidence.",
             "format": "uint64",
             "minimum": 0,
@@ -11394,6 +11393,7 @@
         },
         "required": [
           "total",
+          "traced",
           "by_decision",
           "complete",
           "from",
@@ -12459,6 +12459,13 @@
           "provider": {
             "type": "string"
           },
+          "provider_exclude_bundles": {
+            "description": "Provider-wide exclude bundles from the provider's own scope.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "shared_profiles": {
             "description": "Other profiles that also attach this provider (excluding the queried profile).",
             "items": {
@@ -12475,6 +12482,7 @@
           "timing",
           "exists",
           "shared_profiles",
+          "provider_exclude_bundles",
           "attachment_include_bundles",
           "attachment_exclude_bundles"
         ],

@@ -69,19 +69,29 @@ describe("an event during a first read in flight reads again after it", () => {
     }
   });
 
-  it("refreshes only the named details unless the trace batch overflowed, plus lookup-filtered logs and provider activity", () => {
+  it("refreshes only the named details unless the trace batch overflowed, plus background-affected lookup logs and provider activity", () => {
     const qc = new QueryClient();
     const unfilteredList = qk.logs({ from: "2026-12-19T00:00:00Z", to: "2026-12-19T01:00:00Z" });
+    const inlineList = qk.logs({ from: "2026-12-19T00:00:00Z", to: "2026-12-19T01:00:00Z", lookup_timing: "inline" });
     const filteredList = qk.logs({ from: "2026-12-19T00:00:00Z", to: "2026-12-19T01:00:00Z", lookup_timing: "background" });
     const filteredTotals = qk.logTotals({ from: "2026-12-19T00:00:00Z", to: "2026-12-19T01:00:00Z", lookup_provider: "p1" });
     const providerLogs = qk.lookupProviderLogs("p1");
-    const keys = [qk.logRecord("a"), qk.logRecord("b"), ["logs", "list"], unfilteredList, filteredList, filteredTotals, providerLogs] as const;
+    const keys = [
+      qk.logRecord("a"),
+      qk.logRecord("b"),
+      ["logs", "list"],
+      unfilteredList,
+      inlineList,
+      filteredList,
+      filteredTotals,
+      providerLogs,
+    ] as const;
     keys.forEach((key) => qc.setQueryData(key, { trace: {}, async_waterfall: null }));
     const stale = () => keys.map((key) => qc.getQueryState(key)?.isInvalidated);
     applyEvent(qc, { type: "lookup_trace", data: { records: ["a"], truncated: false } });
-    expect(stale()).toEqual([true, false, false, false, true, true, true]);
+    expect(stale()).toEqual([true, false, false, false, false, true, true, true]);
     applyEvent(qc, { type: "lookup_trace", data: { records: ["a"], truncated: true } });
-    expect(stale()).toEqual([true, true, false, false, true, true, true]);
+    expect(stale()).toEqual([true, true, false, false, false, true, true, true]);
   });
 
   it("an inactive query's read in flight (a fetchQuery's) isn't cancelled: its caller gets it, and the query is then marked stale, unread (unit; fix-95e V1)", async () => {

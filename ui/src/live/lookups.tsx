@@ -176,7 +176,6 @@ function LookupAlertBanner({ status, go }: Readonly<{ status: LookupProviderStat
 interface EdgeFlushOp {
   status: "requested" | "error";
   requestId?: string;
-  requestedAt?: string;
   error?: string;
 }
 
@@ -1798,7 +1797,6 @@ export function LiveLookupInspector({
         [edgeId]: {
           status: "requested",
           requestId: res.request_id,
-          requestedAt: new Date().toISOString(),
         },
       }));
       notify(`Cache flush requested on ${edgeDisplayName(edgeId, edges, edgesLoaded)}`);

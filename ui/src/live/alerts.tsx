@@ -31,7 +31,7 @@ import {
 import { useEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
-import { useFlushLookupProvider } from "@/api/queries/lookups";
+import { useFlushLookupProvider, useLookupProviderStatus } from "@/api/queries/lookups";
 import { useKnownDevices, useUnifiNetworks } from "@/api/queries/unifi";
 import type {
   Alert,
@@ -80,7 +80,7 @@ import {
 } from "../../console/routes";
 import { capitalise, useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
-import { LiveAlertEvidence } from "./alert-evidence";
+import { formatSafeLookupDetail, LiveAlertEvidence } from "./alert-evidence";
 import {
   CrosscheckPausedSection,
   DnssecBogusDetailsBlock,
@@ -1252,42 +1252,10 @@ function lookupInstanceStateLabel(state: string): string {
   }
 }
 
-function formatSafeLookupDetail(raw: unknown): string | undefined {
-  if (raw === null || raw === undefined) return undefined;
-  if (typeof raw === "string") {
-    const trimmed = raw.trim();
-    return trimmed ? escapeControl(trimmed) : undefined;
-  }
-  if (typeof raw === "number" || typeof raw === "boolean") return String(raw);
-  try {
-    const json = JSON.stringify(raw);
-    return json ? escapeControl(json) : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 function useVerifiedLookupProvider(providerId: string | undefined) {
   const providersQuery = useEntities("lookup-providers", { enabled: Boolean(providerId) });
   const knownProvider = providerId ? providersQuery.data?.find((p) => p.id === providerId) : undefined;
-  const loaded = providersQuery.data !== undefined;
-  const deleted = Boolean(providerId && loaded && !providersQuery.error && !knownProvider);
-  return { providersQuery, knownProvider, loaded, deleted };
-}
-
-function useLiveLookupStatus(providerId: string | undefined, enabled: boolean) {
-  return useQuery({
-    queryKey: qk.lookupProviderStatus(providerId ?? ""),
-    queryFn: ({ signal }): Promise<LookupProviderStatus> =>
-      unwrap(
-        client.GET("/api/ui/v1/lookup-providers/{id}/status", {
-          params: { path: { id: providerId ?? "" } },
-          signal,
-        }),
-      ),
-    enabled: Boolean(providerId && enabled),
-    retry: false,
-  });
+  return { providersQuery, knownProvider };
 }
 
 function VerifiedLookupProviderSection({
@@ -1467,7 +1435,7 @@ function LookupProviderDownSection({
   const d = detailsObject(alert.details);
   const providerId = strField(d, "provider") ?? strField(d, "lookup");
   const { providersQuery, knownProvider } = useVerifiedLookupProvider(providerId);
-  const statusQuery = useLiveLookupStatus(providerId, Boolean(knownProvider));
+  const statusQuery = useLookupProviderStatus(providerId, undefined, Boolean(knownProvider));
   const rows = buildLookupOutageRows(d, providerId, knownProvider, edges);
 
   return (
@@ -1524,7 +1492,7 @@ function LookupProviderAuthFailedSection({
   const failedOnEdges = strArrayField(d, "failed_on_edges");
   const hasCoreFlag = typeof d.failed_on_core === "boolean";
   const { providersQuery, knownProvider } = useVerifiedLookupProvider(providerId);
-  const statusQuery = useLiveLookupStatus(providerId, Boolean(knownProvider));
+  const statusQuery = useLookupProviderStatus(providerId, undefined, Boolean(knownProvider));
 
   const rows: FactRow[] = [];
   if (providerId) {
@@ -1608,7 +1576,6 @@ function buildSelfTestAlertRows(
 }
 
 function renderSelfTestFlushControl(params: {
-  alertState: Alert["state"];
   hasFlushOffer: boolean;
   flushLabel: string;
   providerId: string | undefined;
@@ -1620,7 +1587,6 @@ function renderSelfTestFlushControl(params: {
   onFlush: () => Promise<void>;
 }) {
   const {
-    alertState,
     hasFlushOffer,
     flushLabel,
     providerId,
@@ -1637,13 +1603,6 @@ function renderSelfTestFlushControl(params: {
         Core did not offer a cached-verdict flush for this failure (for example, a call error or timeout rather than a
         wrong verdict).
       </p>
-    );
-  }
-  if (alertState === "resolved") {
-    return (
-      <UnavailableAction reason="This alert is already resolved. Flush cached verdicts from the lookup provider page if still needed.">
-        {flushLabel}
-      </UnavailableAction>
     );
   }
   if (providersPending) {
@@ -1699,7 +1658,7 @@ function LookupSelfTestFailedSection({
   const flushLabel = strField(flushObj, "label") ?? "Flush cached verdicts";
 
   const { providersQuery, knownProvider } = useVerifiedLookupProvider(providerId);
-  const statusQuery = useLiveLookupStatus(providerId, Boolean(knownProvider));
+  const statusQuery = useLookupProviderStatus(providerId, undefined, Boolean(knownProvider));
   const flushMutation = useFlushLookupProvider();
   const [flushReceipt, setFlushReceipt] = useState<LookupFlushed | null>(null);
   const [flushError, setFlushError] = useState("");
@@ -1743,7 +1702,6 @@ function LookupSelfTestFailedSection({
       <Section title="Recovery action">
         <QuickActions>
           {renderSelfTestFlushControl({
-            alertState: alert.state,
             hasFlushOffer,
             flushLabel,
             providerId,
@@ -2038,7 +1996,8 @@ interface ProviderAttributionEntry {
   cached?: boolean;
   obtainedAt?: string;
   blockSource?: string;
-  answers?: string[];
+  answers?: number;
+  unrecordedAnswers?: number;
   evidenceRetained?: boolean;
 }
 
@@ -2063,7 +2022,6 @@ function parseProviderAttribution(kind: string, d: Record<string, unknown>): Pro
   if (kind === "category_answered" && strField(d, "by") === "provider") {
     const provider = strField(d, "provider");
     if (!provider) return [];
-    const answers = strArrayField(d, "answers");
     return [
       {
         provider,
@@ -2073,12 +2031,34 @@ function parseProviderAttribution(kind: string, d: Record<string, unknown>): Pro
         detail: formatSafeLookupDetail(d.detail),
         obtainedAt: strField(d, "obtained_at"),
         blockSource: strField(d, "block_source"),
-        answers: answers.length > 0 ? answers : undefined,
+        answers: numField(d, "answers"),
+        unrecordedAnswers: numField(d, "unrecorded_answers"),
         evidenceRetained: typeof d.evidence_retained === "boolean" ? d.evidence_retained : undefined,
       },
     ];
   }
   return [];
+}
+
+function buildAttributionRows(entry: ProviderAttributionEntry): FactRow[] {
+  const rows: FactRow[] = [];
+  if (entry.category) rows.push({ label: "Category", value: escapeControl(entry.category) });
+  if (entry.score !== undefined) rows.push({ label: "Score", value: String(entry.score) });
+  if (entry.reason) rows.push({ label: "Reason", value: escapeControl(entry.reason) });
+  if (entry.detail) rows.push({ label: "Detail", value: entry.detail });
+  if (entry.cached !== undefined) {
+    rows.push({ label: "Verdict source", value: entry.cached ? "Cached verdict" : "Live lookup" });
+  }
+  if (entry.obtainedAt) rows.push({ label: "Verdict obtained", value: timestamp(entry.obtainedAt) });
+  if (entry.blockSource) rows.push({ label: "Block source", value: escapeControl(entry.blockSource) });
+  if (entry.answers !== undefined) rows.push({ label: "Matching answers", value: fmt(entry.answers) });
+  if (entry.unrecordedAnswers !== undefined && entry.unrecordedAnswers > 0) {
+    rows.push({ label: "Unrecorded answers", value: fmt(entry.unrecordedAnswers) });
+  }
+  if (entry.evidenceRetained !== undefined) {
+    rows.push({ label: "Evidence retained", value: entry.evidenceRetained ? "Yes" : "No" });
+  }
+  return rows;
 }
 
 function renderProviderAttributionHeader(
@@ -2139,22 +2119,7 @@ function SecurityProviderAttributionSection({
         </Note>
       )}
       {entries.map((entry, idx) => {
-        const rows: FactRow[] = [];
-        if (entry.category) rows.push({ label: "Category", value: escapeControl(entry.category) });
-        if (entry.score !== undefined) rows.push({ label: "Score", value: String(entry.score) });
-        if (entry.reason) rows.push({ label: "Reason", value: escapeControl(entry.reason) });
-        if (entry.detail) rows.push({ label: "Detail", value: entry.detail });
-        if (entry.cached !== undefined) {
-          rows.push({ label: "Verdict source", value: entry.cached ? "Cached verdict" : "Live lookup" });
-        }
-        if (entry.obtainedAt) rows.push({ label: "Verdict obtained", value: timestamp(entry.obtainedAt) });
-        if (entry.blockSource) rows.push({ label: "Block source", value: escapeControl(entry.blockSource) });
-        if (entry.answers && entry.answers.length > 0) {
-          rows.push({ label: "Answers", value: entry.answers.map(escapeControl).join(", ") });
-        }
-        if (entry.evidenceRetained !== undefined) {
-          rows.push({ label: "Evidence retained", value: entry.evidenceRetained ? "Yes" : "No" });
-        }
+        const rows = buildAttributionRows(entry);
         return (
           <div key={`${entry.provider}:${idx}`} className="live-subcard">
             {renderProviderAttributionHeader(entry, providersQuery.data, providersQuery.error, go)}

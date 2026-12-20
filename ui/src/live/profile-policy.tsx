@@ -536,13 +536,12 @@ function formatEffectiveInclude(
 
 function formatEffectiveExclude(
   item: LookupScopeItem,
-  provider: LookupProviderDef | undefined,
   bundleNames: ReadonlyMap<string, string>,
 ): string {
   const excluded = item.effective_scope?.exclude_bundles ?? [];
   if (excluded.length === 0) return "None";
   const attSet = new Set(item.attachment_exclude_bundles);
-  const provSet = new Set(provider?.scope?.exclude_bundles ?? []);
+  const provSet = new Set(item.provider_exclude_bundles);
   return excluded
     .map((bid) => {
       const name = bundleDisplayName(bid, bundleNames);
@@ -578,14 +577,12 @@ function renderSharedProfilesValue(
 
 export function EffectiveLookupScopeSummary({
   item,
-  provider,
   bundles,
   profiles,
   isDirtyAttachment,
   go,
 }: Readonly<{
   item: LookupScopeItem;
-  provider: LookupProviderDef | undefined;
   bundles: readonly BundleDef[];
   profiles: readonly ProfileDef[];
   isDirtyAttachment?: boolean;
@@ -614,7 +611,7 @@ export function EffectiveLookupScopeSummary({
 
   const rows: FactRow[] = [
     { label: "Effective include", value: formatEffectiveInclude(item, bundleNames) },
-    { label: "Effective exclude", value: formatEffectiveExclude(item, provider, bundleNames) },
+    { label: "Effective exclude", value: formatEffectiveExclude(item, bundleNames) },
     { label: "Query types", value: qtypesText },
   ];
   if (item.shared_profiles.length > 0) {
@@ -750,7 +747,6 @@ function LookupAttachmentRow({
       {scopeItem && (
         <EffectiveLookupScopeSummary
           item={scopeItem}
-          provider={provider}
           bundles={bundles}
           profiles={profiles ?? []}
           isDirtyAttachment={isDirtyAttachment}

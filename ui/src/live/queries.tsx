@@ -1438,7 +1438,7 @@ function formatRowLookupTag(r: LogRecord, showUntraced: boolean): string | null 
   if (inline && bg) return "Inline + background lookup";
   if (inline) return "Inline lookup";
   if (bg) return "Background lookup";
-  if (showUntraced && r.has_trace === false) return "Untraced";
+  if (showUntraced && !r.has_trace) return "Untraced";
   return null;
 }
 

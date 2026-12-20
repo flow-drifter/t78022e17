@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   ArrowUpRight,
@@ -1518,7 +1518,7 @@ export function LiveQueryInspector({
     }
 
     const detail = detailQuery.data;
-    const providersLoaded = lookupsQuery.data !== undefined && !lookupsQuery.error;
+    const providersLoaded = providers !== undefined && !checkCatalog.providersError;
     const overview = (
       <QueryOverviewContent
         detail={detail}

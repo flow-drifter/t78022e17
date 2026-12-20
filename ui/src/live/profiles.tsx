@@ -2305,7 +2305,6 @@ function ProfileLookupProvidersSection({
             {scopeItem && (
               <EffectiveLookupScopeSummary
                 item={scopeItem}
-                provider={provider}
                 bundles={bundles}
                 profiles={profiles}
                 go={go}

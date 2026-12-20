@@ -776,20 +776,65 @@ async fn lookup_provider_status_batch_endpoint_and_flush_request_id() {
     use std::sync::Arc;
 
     let c = core().await;
-    for id in ["p_alpha", "p_beta"] {
+    let r = ui(&c, Method::POST, "/bundles")
+        .json(&json!({"id": "b-allow", "name": "Allow bundle", "purpose": "allow", "feeds": []}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    let mut alpha_def = http_json("p_alpha");
+    alpha_def["scope"] = json!({"exclude_bundles": ["b-allow"]});
+    for (id, body) in [("p_alpha", alpha_def), ("p_beta", http_json("p_beta"))] {
         let r = ui(&c, Method::POST, "/lookup-providers")
-            .json(&http_json(id))
+            .json(&body)
             .send()
             .await
             .unwrap();
         assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+        let _ = id;
     }
+    let r = ui(&c, Method::POST, "/lookup-providers")
+        .json(&json!({
+            "id": "p_quad9",
+            "name": "Quad9 preset",
+            "module": "dns",
+            "preset": {"id": "quad9", "params": {}},
+            "config": {"servers": {"group": "cloudflare"}}
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    let (st, lp_list) = get(&c, "/lookup-providers").await;
+    assert_eq!(st, StatusCode::OK, "{lp_list}");
+    let q9_item = lp_list["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "p_quad9")
+        .expect("preset provider in GET /lookup-providers");
+    let q9_rule_ids: Vec<&str> = q9_item["config"]["rules"]
+        .as_array()
+        .expect("effective preset rules in GET /lookup-providers")
+        .iter()
+        .filter_map(|r| r["id"].as_str())
+        .collect();
+    assert!(
+        q9_rule_ids.contains(&"d0a90000000040008000000000000001"),
+        "GET /lookup-providers must include effective preset rule IDs: {q9_rule_ids:?}"
+    );
+    let r = ui(&c, Method::DELETE, "/lookup-providers/p_quad9")
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+
     let r = ui(&c, Method::PUT, "/profiles/default")
         .json(&json!({
             "id": "default",
             "name": "Default",
             "lookup_providers": [
-                {"provider": "p_alpha", "timing": "before_answer"},
+                {"provider": "p_alpha", "timing": "before_answer", "exclude_bundles": ["b-allow"]},
                 {"provider": "p_beta", "timing": "after_answer"}
             ]
         }))
@@ -797,6 +842,19 @@ async fn lookup_provider_status_batch_endpoint_and_flush_request_id() {
         .await
         .unwrap();
     assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+
+    let (st, scopes) = get(&c, "/profiles/default/lookup-scopes").await;
+    assert_eq!(st, StatusCode::OK, "{scopes}");
+    assert_eq!(
+        scopes["items"][0]["provider_exclude_bundles"],
+        json!(["b-allow"]),
+        "{scopes}"
+    );
+    assert_eq!(
+        scopes["items"][0]["attachment_exclude_bundles"],
+        json!(["b-allow"]),
+        "{scopes}"
+    );
 
     runtime_loaded(&c, |m| {
         m.lookup_providers.contains_key("p_alpha") && m.lookup_providers.contains_key("p_beta")
@@ -869,7 +927,13 @@ async fn lookup_provider_status_batch_endpoint_and_flush_request_id() {
             db.execute(
                 "INSERT INTO alerts(type, severity, kind, dedupe_key, title, details_json, first_seen, last_seen, count, state)
                  VALUES ('operational', 'warning', 'lookup_self_test_failed', 'lookup_self_test_failed:p_alpha',
-                         'Self-test failed', '{}', ?1, ?1, 1, 'open')",
+                         'Self-test failed', '{}', ?1, ?1, 1, 'open'),
+                        ('operational', 'warning', 'lookup_provider_down', 'lookup_provider_down:p_alpha',
+                         'Provider down', '{}', ?1, ?1, 1, 'open'),
+                        ('operational', 'warning', 'lookup_provider_auth_failed', 'lookup_provider_auth_failed:p_alpha',
+                         'Auth failed', '{}', ?1, ?1, 1, 'open'),
+                        ('operational', 'warning', 'lookup_provider_down', 'lookup_provider_down:p_other',
+                         'Other provider down', '{}', ?1, ?1, 1, 'open')",
                 [&ts_db],
             )?;
             Ok::<_, anyhow::Error>(())
@@ -885,12 +949,13 @@ async fn lookup_provider_status_batch_endpoint_and_flush_request_id() {
     let alpha = &items1[0];
     assert_eq!(alpha["provider"], "p_alpha");
     assert_eq!(alpha["state"], "rate_limited");
-    assert!(alpha["retry_at"].is_string(), "{alpha}");
+    let expected_retry = picket_api::time::format_micros(&(now + SignedDuration::from_secs(45)));
+    assert_eq!(alpha["retry_at"], json!(expected_retry), "{alpha}");
     assert_eq!(alpha["edge_calls"], 42);
     assert_eq!(alpha["edge_errors"], 3);
     assert_eq!(alpha["queue"], 1);
     assert_eq!(alpha["verdicts"], 1);
-    assert_eq!(alpha["open_alert_count"], 1);
+    assert_eq!(alpha["open_alert_count"], 3, "{alpha}");
     assert!(alpha["open_alert_id"].is_i64(), "{alpha}");
     assert_eq!(alpha["last_self_test"]["result"], "pass");
     assert_eq!(alpha["online_edges"], 1);
@@ -899,13 +964,17 @@ async fn lookup_provider_status_batch_endpoint_and_flush_request_id() {
     assert_eq!(alpha["flush_state"], "confirmed");
     let cursor = page1["next_cursor"].as_str().expect("next_cursor expected");
 
-    // Second page returns p_beta with null next_cursor.
+    // Second page returns p_beta with null next_cursor and no leaked alerts from p_alpha / p_other.
     let (st, page2) = get(&c, &format!("/lookup-provider-status?limit=1&cursor={cursor}")).await;
     assert_eq!(st, StatusCode::OK, "{page2}");
     let items2 = page2["items"].as_array().unwrap();
     assert_eq!(items2.len(), 1, "{page2}");
     assert_eq!(items2[0]["provider"], "p_beta");
     assert_eq!(items2[0]["state"], "active");
+    assert_eq!(items2[0]["open_alert_count"], 0, "{page2}");
+    assert!(items2[0]["open_alert_id"].is_null(), "{page2}");
+    assert!(items2[0]["retry_at"].is_null(), "{page2}");
+    assert!(items2[0]["paused_until"].is_null(), "{page2}");
     assert_eq!(items2[0]["sync_attached"], json!(false));
     assert_eq!(items2[0]["online_edges"], 0);
     assert_eq!(items2[0]["offline_edges"], 0);
@@ -1046,13 +1115,22 @@ async fn lookup_timing_and_background_trace_filtering_in_logs_and_totals() {
     // 6. Traced query whose background trace later expires (cache still holds a verdict, must NOT fabricate).
     let q6 = make_traced(6, 10, "bg-expired.example");
 
-    let resp = edge.post_logs(&[q1, q2, q3, q4, q5, q6]).await;
+    // 7. Untraced query that nevertheless has a stale lookup_trace_queries row: trace gating must exclude it.
+    let mut q7 = common::edge::query("b1", 7, &ts_at(5), "untraced-with-row.example", None);
+    q7["profile"] = json!("default");
+
+    // 8. Background-traced query in the previous hour partition to exercise hour bucketing.
+    let q8 = make_traced(8, 3700, "prev-hour-bg.example");
+
+    let resp = edge.post_logs(&[q1, q2, q3, q4, q5, q6, q7, q8]).await;
     assert_eq!(resp.status(), StatusCode::OK, "{}", resp.text().await.unwrap());
 
     // Seed background waterfall rows in core.db.
     let ts2 = ts_at(50);
     let ts3 = ts_at(40);
     let ts6 = ts_at(10);
+    let ts7 = ts_at(5);
+    let ts8 = ts_at(3700);
     let bg_gen_db = bg_gen.clone();
     let del_gen_db = del_gen.clone();
     let edge_id_db = edge.id.clone();
@@ -1088,6 +1166,18 @@ async fn lookup_timing_and_background_trace_filtering_in_logs_and_totals() {
                  VALUES ('prov_bg', 'bg-expired.example', 'block', ?1, ?2, 'core')",
                 rusqlite::params![&ts6, &bg_gen_db],
             )?;
+            // q7: untraced query with a lookup_trace_queries row — trace gating must keep it out of background matches.
+            db.execute(
+                "INSERT INTO lookup_trace_queries(edge, boot, seq, provider, query_ts, clock_id, queued_us, work, generation, version, shared, immediate)
+                 VALUES (?1, 'b1', 7, 'prov_bg', ?2, 'ep1', 250, NULL, ?3, 0, 0, 'cached_clean')",
+                rusqlite::params![&edge_id_db, &ts7, &bg_gen_db],
+            )?;
+            // q8: background trace in the previous hour partition.
+            db.execute(
+                "INSERT INTO lookup_trace_queries(edge, boot, seq, provider, query_ts, clock_id, queued_us, work, generation, version, shared, immediate)
+                 VALUES (?1, 'b1', 8, 'prov_bg', ?2, 'ep1', 300, NULL, ?3, 0, 0, 'cached_clean')",
+                rusqlite::params![&edge_id_db, &ts8, &bg_gen_db],
+            )?;
             Ok::<_, anyhow::Error>(())
         })
         .await
@@ -1109,10 +1199,13 @@ async fn lookup_timing_and_background_trace_filtering_in_logs_and_totals() {
             .collect()
     };
 
-    // 1. Background-only provider filter returns q3 and q2 (q2 still pending before terminal write).
+    // 1. Background-only provider filter returns q3, q2, and previous-hour q8 (excluding untraced q7).
     let (st, bg_logs) = get(&c, "/logs?lookup_provider=prov_bg").await;
     assert_eq!(st, StatusCode::OK, "{bg_logs}");
-    assert_eq!(names_of(&bg_logs), vec!["mixed.example", "bg-only.example"]);
+    assert_eq!(
+        names_of(&bg_logs),
+        vec!["mixed.example", "bg-only.example", "prev-hour-bg.example"]
+    );
     let q2_row = &bg_logs["items"][1];
     assert_eq!(q2_row["has_trace"], json!(true));
     assert_eq!(q2_row["has_background_lookups"], json!(true));
@@ -1122,11 +1215,51 @@ async fn lookup_timing_and_background_trace_filtering_in_logs_and_totals() {
     assert_eq!(q3_row["has_inline_lookups"], json!(true));
     assert_eq!(q3_row["has_background_lookups"], json!(true));
     assert_eq!(q3_row["provider_async_lookups"][0]["outcome"], "cached_clean");
+    let q8_row = &bg_logs["items"][2];
+    assert_eq!(q8_row["has_trace"], json!(true));
+    assert_eq!(q8_row["has_background_lookups"], json!(true));
 
     let (st, bg_totals) = get(&c, "/logs/totals?lookup_provider=prov_bg").await;
     assert_eq!(st, StatusCode::OK, "{bg_totals}");
-    assert_eq!(bg_totals["total"], 2);
-    assert_eq!(bg_totals["traced"], 2);
+    assert_eq!(bg_totals["total"], 3);
+    assert_eq!(bg_totals["traced"], 3);
+
+    // Unfiltered /logs populates has_background_lookups on traced background rows and leaves untraced q7 unset.
+    let (st, all_logs) = get(&c, "/logs").await;
+    assert_eq!(st, StatusCode::OK, "{all_logs}");
+    let row_by_qname = |name: &str| {
+        all_logs["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["qname"] == name)
+            .unwrap_or_else(|| panic!("missing row {name}: {all_logs}"))
+    };
+    assert_eq!(
+        row_by_qname("bg-only.example")["has_background_lookups"],
+        json!(true)
+    );
+    assert_eq!(
+        row_by_qname("prev-hour-bg.example")["has_background_lookups"],
+        json!(true)
+    );
+    assert!(
+        row_by_qname("untraced-with-row.example")
+            .get("has_background_lookups")
+            .is_none()
+    );
+    assert!(
+        row_by_qname("inline-only.example")
+            .get("has_background_lookups")
+            .is_none()
+    );
+
+    // Detail endpoint agrees with list on has_trace and has_background_lookups.
+    let q2_id = q2_row["id"].as_str().unwrap();
+    let (st, q2_detail) = get(&c, &format!("/logs/{q2_id}")).await;
+    assert_eq!(st, StatusCode::OK, "{q2_detail}");
+    assert_eq!(q2_detail["has_trace"], json!(true), "{q2_detail}");
+    assert_eq!(q2_detail["has_background_lookups"], json!(true), "{q2_detail}");
 
     // 2. Late trace completion updates q2 from pending -> block without changing query decision.
     let ts2_done = ts_at(45);
@@ -1146,7 +1279,10 @@ async fn lookup_timing_and_background_trace_filtering_in_logs_and_totals() {
 
     let (st, bg_logs_after) = get(&c, "/logs?lookup_provider=prov_bg&lookup_timing=background").await;
     assert_eq!(st, StatusCode::OK, "{bg_logs_after}");
-    assert_eq!(names_of(&bg_logs_after), vec!["mixed.example", "bg-only.example"]);
+    assert_eq!(
+        names_of(&bg_logs_after),
+        vec!["mixed.example", "bg-only.example", "prev-hour-bg.example"]
+    );
     assert_eq!(bg_logs_after["items"][1]["decision"], "allow");
     assert_eq!(
         bg_logs_after["items"][1]["provider_async_lookups"][0]["outcome"],
@@ -1156,6 +1292,25 @@ async fn lookup_timing_and_background_trace_filtering_in_logs_and_totals() {
         bg_logs_after["items"][1]["provider_async_lookups"][0]["prior_failures"],
         1
     );
+
+    // Provider + lookup_timing=none matches queries that had neither inline nor background lookup for that provider,
+    // and list + totals agree.
+    let (st, bg_none) = get(&c, "/logs?lookup_provider=prov_bg&lookup_timing=none").await;
+    assert_eq!(st, StatusCode::OK, "{bg_none}");
+    assert_eq!(
+        names_of(&bg_none),
+        vec![
+            "untraced-with-row.example",
+            "bg-expired.example",
+            "untraced-none.example",
+            "traced-none.example",
+            "inline-only.example"
+        ]
+    );
+    let (st, bg_none_tot) = get(&c, "/logs/totals?lookup_provider=prov_bg&lookup_timing=none").await;
+    assert_eq!(st, StatusCode::OK, "{bg_none_tot}");
+    assert_eq!(bg_none_tot["total"], 5, "{bg_none_tot}");
+    assert_eq!(bg_none_tot["traced"], 3, "{bg_none_tot}");
 
     // 3. Provider + inline returns 0 for prov_bg, and q3 + q1 for prov_inline.
     let (st, bg_inline) = get(&c, "/logs?lookup_provider=prov_bg&lookup_timing=inline").await;
@@ -1180,26 +1335,28 @@ async fn lookup_timing_and_background_trace_filtering_in_logs_and_totals() {
         "cached_clean"
     );
 
-    // 5. lookup_timing=none returns q6 (expired trace), q5 (untraced), and q4 (traced-none);
-    //    totals.traced=2 distinguishes traced absence (q4, q6) from missing trace (q5).
+    // 5. lookup_timing=none returns q7 (untraced with stale row), q6 (expired trace), q5 (untraced), and q4 (traced-none);
+    //    totals.traced=2 distinguishes traced absence (q4, q6) from missing traces (q5, q7).
     let (st, none_logs) = get(&c, "/logs?lookup_timing=none").await;
     assert_eq!(st, StatusCode::OK, "{none_logs}");
     assert_eq!(
         names_of(&none_logs),
         vec![
+            "untraced-with-row.example",
             "bg-expired.example",
             "untraced-none.example",
             "traced-none.example"
         ]
     );
-    assert_eq!(none_logs["items"][0]["has_trace"], json!(true));
-    assert!(none_logs["items"][1].get("has_trace").is_none());
-    assert_eq!(none_logs["items"][2]["has_trace"], json!(true));
+    assert!(none_logs["items"][0].get("has_trace").is_none());
+    assert_eq!(none_logs["items"][1]["has_trace"], json!(true));
+    assert!(none_logs["items"][2].get("has_trace").is_none());
+    assert_eq!(none_logs["items"][3]["has_trace"], json!(true));
     let (_, none_tot) = get(&c, "/logs/totals?lookup_timing=none").await;
-    assert_eq!(none_tot["total"], 3, "{none_tot}");
+    assert_eq!(none_tot["total"], 4, "{none_tot}");
     assert_eq!(none_tot["traced"], 2, "{none_tot}");
 
-    // 6. Cursor pagination under lookup_timing=background returns every page without drops.
+    // 6. Cursor pagination under lookup_timing=background returns every page across hours without drops.
     let (st, p1) = get(&c, "/logs?lookup_timing=background&limit=1").await;
     assert_eq!(st, StatusCode::OK, "{p1}");
     assert_eq!(names_of(&p1), vec!["mixed.example"]);
@@ -1211,7 +1368,15 @@ async fn lookup_timing_and_background_trace_filtering_in_logs_and_totals() {
     .await;
     assert_eq!(st, StatusCode::OK, "{p2}");
     assert_eq!(names_of(&p2), vec!["bg-only.example"]);
-    assert!(p2["next_cursor"].is_null(), "{p2}");
+    let cur2 = p2["next_cursor"].as_str().expect("second cursor expected");
+    let (st, p3) = get(
+        &c,
+        &format!("/logs?lookup_timing=background&limit=1&cursor={cur2}"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{p3}");
+    assert_eq!(names_of(&p3), vec!["prev-hour-bg.example"]);
+    assert!(p3["next_cursor"].is_null(), "{p3}");
 
     // 7. Invalid lookup_timing returns 400 on both /logs and /logs/totals.
     let (st, _) = get(&c, "/logs?lookup_timing=invalid").await;

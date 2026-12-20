@@ -1298,6 +1298,7 @@ describe("effective profile lookup scopes (#1188)", () => {
                 timing: "before_answer",
                 exists: true,
                 shared_profiles: ["guest"],
+                provider_exclude_bundles: providerExtraExclude ? ["b-prov-exc", "b-new-exc"] : ["b-prov-exc"],
                 attachment_include_bundles: ["b-prof-inc"],
                 attachment_exclude_bundles: ["b-prof-exc"],
                 effective_scope: {
@@ -1314,6 +1315,7 @@ describe("effective profile lookup scopes (#1188)", () => {
                 timing: "before_answer",
                 exists: false,
                 shared_profiles: [],
+                provider_exclude_bundles: [],
                 attachment_include_bundles: [],
                 attachment_exclude_bundles: [],
                 effective_scope: null,
@@ -1334,6 +1336,7 @@ describe("effective profile lookup scopes (#1188)", () => {
               timing: "after_answer",
               exists: true,
               shared_profiles: ["work"],
+              provider_exclude_bundles: ["b-prov-exc"],
               attachment_include_bundles: [],
               attachment_exclude_bundles: [],
               effective_scope: {

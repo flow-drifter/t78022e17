@@ -151,9 +151,13 @@ function unknownLookupsDetail(preview: Preview, providers: readonly LookupProvid
   return `Scope bundles for before-answer lookup ${noun} ${unknown.join(", ")} could not be checked; a real query may still be blocked by them.`;
 }
 
-function missingLookupsDetail(preview: Preview, providers: readonly LookupProviderDef[]): string | undefined {
+function missingLookupsDetail(
+  preview: Preview,
+  providers: readonly LookupProviderDef[],
+  missingLookupIds: ReadonlySet<string>,
+): string | undefined {
   const missing = preview.steps
-    .filter((s) => s.step === "lookup" && s.result === "skipped" && s.note?.includes("does not exist"))
+    .filter((s) => s.step === "lookup" && s.result === "skipped" && missingLookupIds.has(s.id))
     .map((s) => escapeControl(providers.find((p) => p.id === s.id)?.name || s.id));
   if (missing.length === 0) return undefined;
   const noun = missing.length === 1 ? "provider" : "providers";
@@ -164,13 +168,14 @@ function collectDecisionNotes(
   preview: Preview,
   bundles: readonly BundleDef[],
   providers: readonly LookupProviderDef[],
+  missingLookupIds: ReadonlySet<string>,
 ): string[] {
   const notes: string[] = [];
   const asked = askedLookupsDetail(preview, providers);
   if (asked) notes.push(asked);
   const unknownLookups = unknownLookupsDetail(preview, providers);
   if (unknownLookups) notes.push(unknownLookups);
-  const missingLookups = missingLookupsDetail(preview, providers);
+  const missingLookups = missingLookupsDetail(preview, providers, missingLookupIds);
   if (missingLookups) notes.push(missingLookups);
   for (const caveat of preview.could_change) {
     if (
@@ -196,10 +201,11 @@ function formatProfileDecision(params: {
   bundles: readonly BundleDef[];
   feeds: readonly FeedDef[];
   providers: readonly LookupProviderDef[];
+  missingLookupIds: ReadonlySet<string>;
 }): FormattedProfileDecision {
-  const { name, preview, explanations, explainErrors, zones, groups, bundles, feeds, providers } = params;
+  const { name, preview, explanations, explainErrors, zones, groups, bundles, feeds, providers, missingLookupIds } = params;
   const bundleName = (id: string) => escapeControl(bundles.find((b) => b.id === id)?.name || id);
-  const notes = collectDecisionNotes(preview, bundles, providers);
+  const notes = collectDecisionNotes(preview, bundles, providers, missingLookupIds);
   const { decision, steps } = preview;
 
   switch (decision.kind) {
@@ -691,6 +697,7 @@ export async function evaluateProfileCurrentFeeds(params: {
   const { name, profile, zones, groups, bundles, feeds, providers, lookupScopes, signal, isCurrent, ctx } = params;
   const qtype = ctx?.qtype?.trim() || "A";
   const lookups = buildLookupScopes(profile, providers, lookupScopes);
+  const missingLookupIds = new Set(lookups.filter((l) => l.missing).map((l) => l.provider));
 
   const quick = previewFromLists(
     { name, profile, forwardZones: [...zones], explanations: {}, qtype },
@@ -707,6 +714,7 @@ export async function evaluateProfileCurrentFeeds(params: {
       bundles,
       feeds,
       providers,
+      missingLookupIds,
     });
     return { name, preview: quick, explanations: {}, explainErrors: {}, missing: [], formatted };
   }
@@ -737,6 +745,7 @@ export async function evaluateProfileCurrentFeeds(params: {
     bundles,
     feeds,
     providers,
+    missingLookupIds,
   });
   return {
     name,
@@ -863,6 +872,7 @@ export async function evaluateAnswerValueCurrentFeeds(params: {
     bundles,
     feeds,
     providers: [],
+    missingLookupIds: new Set(),
   });
   return { target, qtype, steps, explainErrors: explained.explainErrors, formatted };
 }

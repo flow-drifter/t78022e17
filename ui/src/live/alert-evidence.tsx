@@ -801,13 +801,18 @@ function renderVerifiedEvidenceProvider(
   return escapeControl(providerId);
 }
 
-function formatEvidenceLookupDetail(raw: unknown): string | null {
-  if (!raw || typeof raw !== "object") return null;
+export function formatSafeLookupDetail(raw: unknown): string | undefined {
+  if (raw === null || raw === undefined) return undefined;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    return trimmed ? escapeControl(trimmed) : undefined;
+  }
+  if (typeof raw === "number" || typeof raw === "boolean") return String(raw);
   try {
     const json = JSON.stringify(raw);
-    return json && json !== "{}" ? escapeControl(json) : null;
+    return json && json !== "{}" ? escapeControl(json) : undefined;
   } catch {
-    return null;
+    return undefined;
   }
 }
 
@@ -1302,7 +1307,7 @@ function EvidenceCopyDetails({
             if (l.timed_out) flags.push("timed out");
             if (l.retry) flags.push("retry");
             if (l.rejected) flags.push("rejected");
-            const detailText = formatEvidenceLookupDetail(l.detail);
+            const detailText = formatSafeLookupDetail(l.detail);
             return (
               <p key={`${l.provider}:${i}`}>
                 <strong>{renderVerifiedEvidenceProvider(l.provider, catalog, go)}</strong> · {escapeControl(l.verdict)}{" "}

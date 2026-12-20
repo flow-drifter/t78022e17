@@ -5812,7 +5812,7 @@ export type LogTotals = {
      * Matched records that retained an edge request trace (`has_trace`). Helps distinguish a
      * traced absence of lookups from queries without trace evidence.
      */
-    traced?: number;
+    traced: number;
 };
 
 export type LoggingConfig = {
@@ -6358,6 +6358,10 @@ export type LookupScopeItem = {
      */
     exists: boolean;
     provider: string;
+    /**
+     * Provider-wide exclude bundles from the provider's own scope.
+     */
+    provider_exclude_bundles: Array<string>;
     /**
      * Other profiles that also attach this provider (excluding the queried profile).
      */

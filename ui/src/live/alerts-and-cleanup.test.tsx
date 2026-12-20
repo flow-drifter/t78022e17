@@ -615,7 +615,7 @@ describe("lookup alerts, recovery actions, and provider attribution (#1189)", ()
     ];
   }
 
-  it("renders lookup_self_test_failed with confirmed flush when offered, unavailable flush on resolved/deleted/no-offer alerts, and separated live status", async () => {
+  it("renders lookup_self_test_failed with confirmed flush when offered (including resolved alerts), unavailable flush on deleted/no-offer alerts, and separated live status", async () => {
     let flushCalls = 0;
     const providers = [
       { id: "prov-live", name: "Quad9 Intel", module: "http_json", category: "security", config: {} },
@@ -730,7 +730,7 @@ describe("lookup alerts, recovery actions, and provider attribution (#1189)", ()
     expect(screen.queryByRole("button", { name: "Flush cached verdicts" })).not.toBeInTheDocument();
     view2.unmount();
 
-    // 3. Resolved alert disables flush cleanly even when details.flush was recorded at alert time.
+    // 3. Resolved alert still offers confirmed flush when Core retains details.flush and the provider exists.
     const resolvedAlert = lookupAlert({
       id: 603,
       state: "resolved",
@@ -742,15 +742,30 @@ describe("lookup alerts, recovery actions, and provider attribution (#1189)", ()
         flush: { action: "lookup-providers/prov-live/flush", label: "Flush cached verdicts" },
       },
     });
-    mockApi(
+    const apiResolved = mockApi(
       alertDetailRoute(resolvedAlert, [
         { method: "GET", path: "/lookup-providers", pure: true, body: { items: providers, next_cursor: null } },
         { method: "GET", path: "/lookup-providers/prov-live/status", pure: true, body: liveStatus },
+        {
+          method: "POST",
+          path: "/lookup-providers/prov-live/flush",
+          body: { provider: "prov-live", cache_generation: "gen-3", confirmed: true, pending_edges: [] },
+        },
       ]),
     );
     const view3 = renderLive("/alerts/603");
-    const resolvedFlushBtn = await screen.findByRole("button", { name: "Flush cached verdicts" });
-    expect(resolvedFlushBtn).toHaveAttribute("aria-disabled", "true");
+    expect(await screen.findByRole("link", { name: /Quad9 Intel.*Lookup provider/i })).toHaveAttribute(
+      "href",
+      "/lookups/prov-live",
+    );
+    const resolvedFlushBtn = screen.getByRole("button", { name: "Flush cached verdicts" });
+    expect(resolvedFlushBtn).not.toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(resolvedFlushBtn);
+    const resolvedDialog = await screen.findByRole("dialog");
+    fireEvent.click(within(resolvedDialog).getByRole("button", { name: "Flush cached verdicts" }));
+    await waitFor(() =>
+      expect(apiResolved.calls.filter((c) => c.method === "POST" && c.path === "/lookup-providers/prov-live/flush")).toHaveLength(1),
+    );
     view3.unmount();
 
     // 4. Deleted provider disables flush, shows safe deleted notice, and skips guaranteed-404 /status fetch.
@@ -1102,7 +1117,8 @@ describe("lookup alerts, recovery actions, and provider attribution (#1189)", ()
         detail: "classified malicious",
         obtained_at: "2026-12-19T05:00:30Z",
         block_source: "after_answer",
-        answers: ["198.51.100.42"],
+        answers: 3,
+        unrecorded_answers: 0,
         evidence_retained: true,
       },
     });
@@ -1115,7 +1131,8 @@ describe("lookup alerts, recovery actions, and provider attribution (#1189)", ()
     expect(await screen.findByRole("heading", { name: "Lookup provider attribution" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /Provider Alpha.*Lookup provider/i })).toHaveAttribute("href", "/lookups/prov-a");
     expect(screen.getByText("after-answer block verdict")).toBeInTheDocument();
-    expect(screen.getByText("198.51.100.42")).toBeInTheDocument();
+    expect(screen.getByText("Matching answers")).toBeInTheDocument();
+    expect(screen.getByText("3")).toBeInTheDocument();
     expect(screen.getByText("after_answer")).toBeInTheDocument();
     v2.unmount();
 

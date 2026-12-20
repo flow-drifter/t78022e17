@@ -42,7 +42,7 @@ export function useLookupProvidersStatus(refetchInterval?: number, enabled = tru
   });
 }
 
-export function useLookupProviderStatus(id: string | undefined, refetchInterval?: number) {
+export function useLookupProviderStatus(id: string | undefined, refetchInterval?: number, enabled = true) {
   return useQuery({
     queryKey: qk.lookupProviderStatus(id ?? ""),
     queryFn: ({ signal }): Promise<LookupProviderStatus> =>
@@ -52,7 +52,7 @@ export function useLookupProviderStatus(id: string | undefined, refetchInterval?
           signal,
         }),
       ),
-    enabled: Boolean(id),
+    enabled: Boolean(id && enabled),
     refetchInterval,
   });
 }

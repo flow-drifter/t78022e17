@@ -143,6 +143,15 @@ pub fn select_sql(p: &Partition) -> String {
     select_sql_from(p, "events")
 }
 
+/// SQL predicate for whether a log partition row retained a request trace (`trace_json`).
+pub(crate) fn trace_present_sql(p: &Partition, table: &str) -> &'static str {
+    if p.has_column(table, "trace_json") {
+        "(e.trace_json IS NOT NULL AND e.trace_json != '')"
+    } else {
+        "0"
+    }
+}
+
 /// [`select_sql`] over `table`: `events`, or the transition replay's
 /// [`super::partition::TRANSITION_ONLY`], whose rows carry their answer's wire inline (and fall
 /// back to the partition's `answers` when a batch didn't carry it). Every caller but the replay
@@ -173,13 +182,7 @@ pub fn select_sql_from(p: &Partition, table: &str) -> String {
     } else {
         "a.wire"
     };
-    let has_trace = if p.has_column(table, "trace_json") {
-        "(e.trace_json IS NOT NULL AND e.trace_json != '')"
-    } else if p.has_column(table, "timings_json") {
-        "(e.timings_json IS NOT NULL AND json_valid(e.timings_json) AND json_extract(e.timings_json, '$.trace') IS NOT NULL)"
-    } else {
-        "0"
-    };
+    let has_trace = trace_present_sql(p, table);
     format!(
         "SELECT e.rowid, {}, v.versions_json, v.blake3, {wire}, {has_trace} FROM \"{table}\" e {vs} {ans}",
         cols.join(", ")
