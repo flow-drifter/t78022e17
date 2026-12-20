@@ -59,6 +59,7 @@ import {
 import { fmt, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
 import { capitalise, useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
+import { CrossFeedCancellations } from "./alert-cancellations";
 import { LiveAlertEvidence } from "./alert-evidence";
 import { shouldSelectLiveRow } from "./helpers";
 import { alertNetworkId, encodeNetworkKey } from "./network-model";
@@ -1509,6 +1510,16 @@ function AlertKindBody({
         <>
           <UnifiLeftBehindMemberships key={a.id} alert={a} edges={edges} />
           <GenericAlertSummary alert={a} edges={edges} kindInfo={kindInfo} go={go} omitSteps />
+        </>
+      );
+    case "bundle_guardrail":
+      if (detailsObject(a.details).warning !== "cross_feed_cancellation") {
+        return <GenericAlertSummary alert={a} edges={edges} kindInfo={kindInfo} go={go} />;
+      }
+      return (
+        <>
+          <CrossFeedCancellations key={a.id} alert={a} />
+          <GenericAlertSummary alert={a} edges={edges} kindInfo={kindInfo} go={go} />
         </>
       );
     default:

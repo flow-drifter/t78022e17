@@ -268,6 +268,7 @@ const EVENT_KEPT: readonly (readonly unknown[])[] = [
   qk.dnssecQueue,
   ["bundles"],
   ["bundlePublicSuffixes"],
+  ["bundleCancellations"],
   qk.trialResults,
   qk.browserLists,
   qk.safety_findings_by_reference,
@@ -311,9 +312,11 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       // request a page: it is only marked changed, and reads again at its own pace (useAlerts).
       stale.push({ queryKey: ["alerts"], predicate: (q) => pagesLoaded(q) <= 1 });
       void qc.invalidateQueries({ queryKey: ["alerts"], predicate: (q) => pagesLoaded(q) > 1, refetchType: "none" });
-      // A build that changes a bundle's public suffixes updates its grouped warning: an open
-      // full list (features/alerts/findings.tsx) reads the current membership too.
+      // A build that changes a bundle's public suffixes or cross-feed cancellations updates its
+      // grouped warning: an open full list (live/alert-cancellations.tsx) reads the current
+      // membership too.
       inv(["bundlePublicSuffixes"]);
+      inv(["bundleCancellations"]);
       inv(qk.review);
       inv(qk.providerStatus);
       inv(qk.feedStatus);
@@ -464,8 +467,10 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
     }
     case "bundle_version":
       inv(["bundles"]);
-      // A build can change a suffix's rules without an alert event (#49).
+      // A build can change a suffix's rules, or a cancelling rule's count, without an alert
+      // event (#49).
       inv(["bundlePublicSuffixes"]);
+      inv(["bundleCancellations"]);
       inv(qk.browserLists);
       inv(qk.safety_findings_by_reference);
       inv(qk.trialResults);

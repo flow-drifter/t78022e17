@@ -203,9 +203,11 @@ pub struct Schema {
 /// into `DownloadModule::receives_sqs_messages` (`feed_provider_sqs_messages`,
 /// `feed_provider_sqs_message_attributes`, and `nudge_seq`, `sqs_overflow_seq`, `sqs_failures`,
 /// `sqs_retry_at` on `feed_provider_state`) (#1051).
+/// Version 76: `bundle_cancellers` keeps the cancelling rules behind each (bundle, feed) grouped
+/// cross-feed cancellation warning (#1345).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 75,
+    version: 76,
     sql: CORE_SQL,
 };
 
@@ -2430,6 +2432,28 @@ CREATE TABLE bundle_psl_hits (
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX bundle_psl_hits_suffix ON bundle_psl_hits(bundle_id, feed_id, icann, suffix);
 
+-- bundle_cancellers (compiler::guard, #1345): the exception and `$badfilter` rules of each
+-- (bundle, feed) the cross-feed scan found cancelling rules of other feeds of the bundle, or
+-- couldn't check, behind that pair's grouped `cross_feed_cancellation` warning. cancelled: the
+-- rules found cancelled, all of them when exhaustive, else at least these (0 when not proven: it
+-- may cancel some); sample_json: the first of them as `raw (feed)` strings, at most 5. A scan of
+-- the whole bundle that checked everything replaces the bundle's rows; another adds and updates
+-- them. A row goes when its rule leaves the bundle (or the feed, or the bundle, goes). alerted:
+-- the warning has shown this rule; a row not alerted reopens a warning resolved by hand.
+CREATE TABLE bundle_cancellers (
+    bundle_id TEXT NOT NULL,
+    feed_id TEXT NOT NULL,
+    rule_hash TEXT NOT NULL,
+    identity_json TEXT NOT NULL,
+    cancelled INTEGER NOT NULL,
+    proven INTEGER NOT NULL,
+    exhaustive INTEGER NOT NULL,
+    sample_json TEXT NOT NULL,
+    alerted INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (bundle_id, feed_id, rule_hash)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX bundle_cancellers_cancelled ON bundle_cancellers(bundle_id, feed_id, cancelled DESC, rule_hash);
+
 -- preset_pending (feeds::presets, #76): a preset install whose feeds a listing adds later (for
 -- example a GitHub or Emerging Threats provider whose files exist only once it has listed them).
 -- One row per (provider_id, preset_id), so multiple presets sharing one provider track their own
@@ -2890,6 +2914,7 @@ mod tests {
         "browser_lists",
         "bundle_build_blobs",
         "bundle_builds",
+        "bundle_cancellers",
         "bundle_feeds",
         "bundle_ip_shards",
         "bundle_key_hits",

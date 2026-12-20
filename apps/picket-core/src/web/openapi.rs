@@ -1249,6 +1249,7 @@ mod tests {
             "/api/ui/v1/bundles/{id}/versions",
             "/api/ui/v1/bundles/{id}/safety-findings",
             "/api/ui/v1/bundles/{id}/public-suffixes",
+            "/api/ui/v1/bundles/{id}/cancellations",
             "/api/ui/v1/bundles/{id}/build",
             "/api/ui/v1/bundles/{id}/explain",
             "/api/ui/v1/browser-lists",

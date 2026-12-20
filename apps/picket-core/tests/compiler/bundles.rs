@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 
 use common::bundles::*;
 use common::{Core, start_core};
+use picket_core::compiler::guard::cancel_key;
 use reqwest::Method;
 use serde_json::{Value, json};
 
@@ -1123,9 +1124,9 @@ async fn open_alerts(c: &Core, kind: &str, bundle: &str) -> Vec<picket_core::ale
         .unwrap()
 }
 
-/// Compile alerts (build-and-test.md §5 "Compile alerts"; bundles.md §2): `broad_block` once per
-/// rule (resolved when it leaves), the public-suffix guardrail, a cross-feed cancellation (one
-/// warning per canceller), and a recorded FireHOL level 1 file raising none.
+/// Compile alerts: `broad_block` once per rule (resolved when it leaves), the public-suffix
+/// guardrail, a cross-feed cancellation (one warning per cancelling feed), and a recorded FireHOL
+/// level 1 file raising none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn guardrails_raise_once_and_resolve() {
     let c = core().await;
@@ -1160,9 +1161,12 @@ async fn guardrails_raise_once_and_resolve() {
         .iter()
         .filter(|a| a.details["warning"] == "cross_feed_cancellation")
         .collect();
-    assert_eq!(cancel.len(), 1, "one warning per canceller");
-    assert_eq!(cancel[0].details["proven"], true);
-    assert_eq!(cancel[0].details["rule"], "@@||ads.example^");
+    assert_eq!(cancel.len(), 1, "one warning per cancelling feed");
+    assert_eq!(cancel[0].dedupe_key, cancel_key("gb1", "gb"));
+    assert_eq!(cancel[0].details["cancellers"], 1, "{}", cancel[0].details);
+    assert_eq!(cancel[0].details["cancelled"], 1);
+    assert_eq!(cancel[0].details["exhaustive"], true);
+    assert_eq!(cancel[0].details["preview"][0]["rule"], "@@||ads.example^");
     // A rebuild with the rules still there raises nothing new (count stays 1).
     save(
         &c,
@@ -1203,13 +1207,16 @@ async fn guardrails_raise_once_and_resolve() {
     assert!(open_alerts(&c, "broad_block", "fhb").await.is_empty());
 }
 
-/// The open cross-feed cancellation warnings of `bundle`, by rule.
-async fn cancellations(c: &Core, bundle: &str) -> BTreeMap<String, picket_core::alerts::Alert> {
-    open_alerts(c, "bundle_guardrail", bundle)
-        .await
-        .into_iter()
-        .filter(|a| a.details["warning"] == "cross_feed_cancellation")
-        .map(|a| (a.details["rule"].as_str().unwrap_or_default().to_string(), a))
+/// The cancelling rules behind `bundle`'s grouped cross-feed cancellation warnings, by rule.
+async fn cancellations(c: &Core, bundle: &str) -> BTreeMap<String, Value> {
+    let (st, page) = get(c, &format!("/bundles/{bundle}/cancellations?limit=500")).await;
+    assert_eq!(st, 200, "{page}");
+    assert!(page["next_cursor"].is_null(), "{page}");
+    page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| (i["rule"].as_str().unwrap_or_default().to_string(), i.clone()))
         .collect()
 }
 
@@ -1245,8 +1252,8 @@ async fn the_scan_after_a_skipped_one_meets_every_key() {
     assert_eq!(state, "resolved");
     let found = cancellations(&c, "sk1").await;
     let w = &found[r"@@/^zz1\.example$/"];
-    assert_eq!(w.details["cancelled"], 1, "{}", w.details);
-    assert_eq!(w.details["exhaustive"], true, "{}", w.details);
+    assert_eq!(w["cancelled"], 1, "{w}");
+    assert_eq!(w["exhaustive"], true, "{w}");
 }
 
 /// #87: an exception pattern meets every keyed block it may cancel, not a sample of the changed
@@ -1271,7 +1278,7 @@ async fn exception_patterns_meet_every_key_of_other_feeds() {
     save(&c, "pb", "@@/^zz1\\.example$/\n").await;
     build(&c, "pk1").await.unwrap();
     let found = cancellations(&c, "pk1").await;
-    let w = &found["@@/^zz1\\.example$/"].details;
+    let w = &found["@@/^zz1\\.example$/"];
     assert_eq!(w["proven"], true, "{w}");
     assert_eq!(w["exhaustive"], true, "{w}");
     assert_eq!(w["cancelled"], 1, "{w}");
@@ -1290,23 +1297,25 @@ async fn exception_patterns_meet_every_key_of_other_feeds() {
     build(&c, "pk1").await.unwrap();
     let found = cancellations(&c, "pk1").await;
     assert_eq!(found.len(), 3, "{:?}", found.keys());
-    let w = &found["@@/^k0007\\.example$/"].details;
+    let w = &found["@@/^k0007\\.example$/"];
     assert_eq!(
         (w["proven"].clone(), w["cancelled"].clone()),
         (json!(true), json!(1)),
         "{w}"
     );
     assert_eq!(w["sample"], json!(["||k0007.example^ (pa)"]));
-    assert_eq!(found["@@||k0011.example^|"].details["cancelled"], 1);
+    assert_eq!(found["@@||k0011.example^|"]["cancelled"], 1);
 
     // The same inputs moved to another chunk, with an exception pattern added so the scan runs
-    // again: the standing warnings stay, raised once, and the new one is found.
+    // again: the standing warning stays, raised once, and the new one is found.
     save(&c, "pb", &format!("{pats}@@/^k0013\\.example$/\n{keyed}")).await;
     build(&c, "pk1").await.unwrap();
     let found = cancellations(&c, "pk1").await;
     assert_eq!(found.len(), 4, "{:?}", found.keys());
-    assert!(found.values().all(|a| a.count == 1), "{found:?}");
-    let w = &found["@@/^k0013\\.example$/"].details;
+    let a = alert_of(&c, &cancel_key("pk1", "pb")).await;
+    assert_eq!((is_open(&a), a.count), (true, 1), "{a:?}");
+    assert_eq!(a.details["cancellers"], 4, "{}", a.details);
+    let w = &found["@@/^k0013\\.example$/"];
     assert_eq!(
         (w["exhaustive"].clone(), w["cancelled"].clone()),
         (json!(true), json!(1)),
@@ -1340,9 +1349,11 @@ async fn a_cut_scan_says_so_and_resolves_when_complete() {
     build(&c, "qk1").await.unwrap();
     let found = cancellations(&c, "qk1").await;
     let w = &found["@@||example.org^"];
-    assert_eq!(w.details["proven"], true);
-    assert_eq!(w.details["exhaustive"], false, "{}", w.details);
-    assert!(w.title.contains("at least"), "{}", w.title);
+    assert_eq!(w["proven"], true);
+    assert_eq!(w["exhaustive"], false, "{w}");
+    let a = alert_of(&c, &cancel_key("qk1", "qb")).await;
+    assert!(a.title.contains("at least"), "{}", a.title);
+    assert_eq!(a.details["exhaustive"], false, "{}", a.details);
     let (state, d) = alert(&c, "bundle_guardrail:qk1:cancel_scan_incomplete")
         .await
         .expect("an incomplete scan warns");
@@ -1352,6 +1363,7 @@ async fn a_cut_scan_says_so_and_resolves_when_complete() {
     save(&c, "qb", "@@||elsewhere.test^\n").await;
     build(&c, "qk1").await.unwrap();
     assert!(cancellations(&c, "qk1").await.is_empty());
+    assert!(!is_open(&alert_of(&c, &cancel_key("qk1", "qb")).await));
     let (state, _) = alert(&c, "bundle_guardrail:qk1:cancel_scan_incomplete")
         .await
         .unwrap();
@@ -1362,8 +1374,8 @@ async fn a_cut_scan_says_so_and_resolves_when_complete() {
     build(&c, "qk1").await.unwrap();
     let found = cancellations(&c, "qk1").await;
     let w = &found["||example.org^$badfilter"];
-    assert_eq!(w.details["exhaustive"], true, "{}", w.details);
-    assert_eq!(w.details["cancelled"], 1, "{}", w.details);
+    assert_eq!(w["exhaustive"], true, "{w}");
+    assert_eq!(w["cancelled"], 1, "{w}");
     let (state, _) = alert(&c, "bundle_guardrail:qk1:cancel_scan_incomplete")
         .await
         .unwrap();
@@ -2376,6 +2388,154 @@ async fn public_suffix_warnings_are_grouped_per_bundle_and_feed() {
         !is_open(&alert_of(&c, &psl_key("p2", "pa")).await)
     })
     .await;
+}
+
+/// #1345: the rules of a feed that cancel rules of other feeds raise one warning per (bundle,
+/// feed) with the counts and a preview, most cancelled first, the full list behind it paginated;
+/// its summary follows the rules while open; a hand resolve holds until a cancelling rule it
+/// hasn't shown enters; and a complete scan finding none left resolves it, though the rules that
+/// cancelled stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancellations_are_grouped_per_bundle_and_feed() {
+    let c = core().await;
+    manual_feed(&c, "ca", json!({})).await;
+    manual_feed(&c, "cb", json!({})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "c1",
+        json!({"id": "c1", "name": "c1", "feeds": [{"feed": "ca"}, {"feed": "cb"}]}),
+    )
+    .await;
+    let blocks =
+        "||x.example.org^\n||y.example.org^\n||a1.example^\n||a2.example^\n||a3.example^\n||b1.example^\n";
+    save(&c, "ca", blocks).await;
+    save(
+        &c,
+        "cb",
+        "@@||example.org^\n@@||a1.example^\n@@||a2.example^\n@@||a3.example^\n||b1.example^$badfilter\n",
+    )
+    .await;
+    build(&c, "c1").await.unwrap();
+
+    let open: Vec<_> = open_alerts(&c, "bundle_guardrail", "c1")
+        .await
+        .into_iter()
+        .filter(|a| a.details["warning"] == "cross_feed_cancellation")
+        .collect();
+    assert_eq!(open.len(), 1, "one warning for the feed, none per rule: {open:?}");
+    let a = &open[0];
+    assert_eq!(a.dedupe_key, cancel_key("c1", "cb"));
+    assert_eq!(a.feed.as_deref(), Some("cb"));
+    assert_eq!(
+        a.title,
+        "5 rules in feed cb cancel 6 rules of other feeds in bundle c1"
+    );
+    let d = &a.details;
+    assert_eq!(
+        (
+            d["cancellers"].clone(),
+            d["cancelled"].clone(),
+            d["unproven"].clone()
+        ),
+        (json!(5), json!(6), json!(0)),
+        "{d}"
+    );
+    assert_eq!(d["exhaustive"], true);
+    assert_eq!(d["preview"].as_array().unwrap().len(), 5, "{d}");
+    assert_eq!(
+        d["preview"][0]["rule"], "@@||example.org^",
+        "most cancelled first: {d}"
+    );
+    assert_eq!(d["preview"][0]["cancelled"], 2);
+    assert_eq!(d["more"], 0);
+    let count = a.count;
+
+    // The full list, a page at a time, with each rule's line, count and sample.
+    let (st, page) = get(&c, "/bundles/c1/cancellations?feed=cb&limit=2").await;
+    assert_eq!(st, 200, "{page}");
+    assert_eq!(page["total"], 5);
+    let first = &page["items"][0];
+    assert_eq!(first["rule"], "@@||example.org^", "{page}");
+    assert_eq!(first["line"], 1);
+    assert_eq!(
+        (first["cancelled"].clone(), first["proven"].clone()),
+        (json!(2), json!(true))
+    );
+    let mut sample: Vec<&str> = first["sample"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s.as_str().unwrap())
+        .collect();
+    sample.sort_unstable();
+    assert_eq!(sample, ["||x.example.org^ (ca)", "||y.example.org^ (ca)"]);
+    let mut rules: Vec<String> = Vec::new();
+    let mut page = page;
+    loop {
+        let items = page["items"].as_array().unwrap();
+        assert!(items.len() <= 2, "{page}");
+        rules.extend(items.iter().map(|i| i["rule"].as_str().unwrap().to_string()));
+        let Some(cursor) = page["next_cursor"].as_str() else {
+            break;
+        };
+        page = get(
+            &c,
+            &format!("/bundles/c1/cancellations?feed=cb&limit=2&cursor={cursor}"),
+        )
+        .await
+        .1;
+    }
+    rules.sort_unstable();
+    assert_eq!(
+        rules,
+        [
+            "@@||a1.example^",
+            "@@||a2.example^",
+            "@@||a3.example^",
+            "@@||example.org^",
+            "||b1.example^$badfilter"
+        ]
+    );
+    assert_eq!(get(&c, "/bundles/c1/cancellations?feed=ca").await.1["total"], 0);
+    assert_eq!(get(&c, "/bundles/nope/cancellations").await.0, 404);
+    assert_eq!(get(&c, "/bundles/c1/cancellations?cursor=bad").await.0, 400);
+
+    // A cancelling rule leaves: the summary follows, no new occurrence.
+    let fewer = "@@||example.org^\n@@||a1.example^\n@@||a2.example^\n||b1.example^$badfilter\n";
+    save(&c, "cb", fewer).await;
+    build(&c, "c1").await.unwrap();
+    let a = alert_of(&c, &cancel_key("c1", "cb")).await;
+    assert!(is_open(&a));
+    assert_eq!(
+        (a.details["cancellers"].clone(), a.details["cancelled"].clone()),
+        (json!(4), json!(5))
+    );
+    assert_eq!(a.count, count, "a summary update isn't an occurrence");
+
+    // Resolved by hand: a rebuild with the same cancelling rules leaves it resolved.
+    resolve_by_hand(&c, &cancel_key("c1", "cb")).await;
+    save(&c, "ca", &format!("{blocks}||other.example^\n")).await;
+    build(&c, "c1").await.unwrap();
+    assert!(
+        !is_open(&alert_of(&c, &cancel_key("c1", "cb")).await),
+        "nothing new: stays resolved"
+    );
+
+    // A cancelling rule it hasn't shown reopens it.
+    save(&c, "ca", &format!("{blocks}||a4.example^\n")).await;
+    save(&c, "cb", &format!("{fewer}@@||a4.example^\n")).await;
+    build(&c, "c1").await.unwrap();
+    let a = alert_of(&c, &cancel_key("c1", "cb")).await;
+    assert!(is_open(&a), "a rule it hadn't shown reopens it");
+    assert_eq!(a.details["cancellers"], 5, "{}", a.details);
+
+    // The rules they cancelled leave while the cancelling rules stay: a complete scan finds no
+    // cancellation left and resolves it.
+    save(&c, "ca", "||other.example^\n").await;
+    build(&c, "c1").await.unwrap();
+    assert!(!is_open(&alert_of(&c, &cancel_key("c1", "cb")).await));
+    assert!(cancellations(&c, "c1").await.is_empty());
 }
 
 /// Issue 115: a suffix named by many rules lists only the first few of them in the suffix page,

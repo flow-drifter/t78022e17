@@ -1,0 +1,94 @@
+// The cancelling rules behind a grouped cross-feed cancellation warning (#1345): every exception
+// or $badfilter rule of the alert's feed that cancels rules of other feeds of its bundle, with its
+// line, its count and a sample of what it cancels, read a page at a time from
+// `GET bundles/{id}/cancellations`.
+import type { ReactNode } from "react";
+import { useInfiniteQuery } from "@tanstack/react-query";
+import { errorMessage } from "@/api/errors";
+import { client, unwrap } from "@/api/http";
+import type { Alert, CancellerItem } from "@/api/types";
+import { escapeControl } from "@/lib/text";
+import { Note, Section } from "../../console/primitives";
+import { fmt } from "../../console/routes";
+
+/** Cancelling rules one page reads. */
+const CANCELLERS_PAGE = 50;
+
+/** What the scan found one rule to cancel: a count, a lower bound when it couldn't check every rule, or unproven. */
+export function cancelledLabel(item: Pick<CancellerItem, "cancelled" | "proven" | "exhaustive">): string {
+  if (!item.proven) return "May cancel rules of other feeds (not proven within the scan's limits)";
+  const rules = `${fmt(item.cancelled)} rule${item.cancelled === 1 ? "" : "s"}`;
+  return item.exhaustive ? `Cancels ${rules}` : `Cancels at least ${rules}`;
+}
+
+export function CrossFeedCancellations({ alert }: Readonly<{ alert: Alert }>) {
+  const bundle = alert.bundle ?? "";
+  const feed = alert.feed ?? "";
+  const query = useInfiniteQuery({
+    queryKey: ["bundleCancellations", bundle, feed],
+    queryFn: ({ pageParam, signal }) =>
+      unwrap(
+        client.GET("/api/ui/v1/bundles/{id}/cancellations", {
+          params: { path: { id: bundle }, query: { feed, cursor: pageParam, limit: CANCELLERS_PAGE } },
+          signal,
+        }),
+      ),
+    initialPageParam: undefined as string | undefined,
+    getNextPageParam: (last) => last.next_cursor ?? undefined,
+    enabled: Boolean(bundle && feed),
+  });
+  const items = query.data?.pages.flatMap((p) => p.items) ?? [];
+  const total = query.data?.pages[0]?.total;
+  let body: ReactNode;
+  if (query.error) {
+    body = (
+      <Note severity="warning" title="Cancelling rules unavailable">
+        <p>{escapeControl(errorMessage(query.error))}</p>
+      </Note>
+    );
+  } else if (query.isPending) {
+    body = <p>Loading…</p>;
+  } else if (items.length === 0) {
+    body = <p>No cancelling rules are left.</p>;
+  } else {
+    body = (
+      <ul className="sample-list">
+        {items.map((item) => (
+          <li key={item.id}>
+            <span className="sample-meta">
+              {item.line != null && <>Line {fmt(item.line)} · </>}
+              {cancelledLabel(item)}
+            </span>
+            <code>{item.rule == null ? "No longer in the feed" : escapeControl(item.rule)}</code>
+            {item.sample.length > 0 && <span className="sample-meta">For example</span>}
+            {item.sample.map((s) => (
+              <code key={s}>{escapeControl(s)}</code>
+            ))}
+          </li>
+        ))}
+      </ul>
+    );
+  }
+
+  return (
+    <Section title={total === undefined ? "Cancelling rules" : `Cancelling rules (${fmt(total)})`}>
+      <p>
+        Exceptions and <code>$badfilter</code> rules in feed <strong>{escapeControl(feed)}</strong> undo rules that
+        other feeds of bundle <strong>{escapeControl(bundle)}</strong> add.
+      </p>
+      {body}
+      {query.hasNextPage && (
+        <div className="live-banner-actions">
+          <button
+            type="button"
+            className="action secondary"
+            disabled={query.isFetchingNextPage}
+            onClick={() => void query.fetchNextPage()}
+          >
+            {query.isFetchingNextPage ? "Loading…" : "Load more"}
+          </button>
+        </div>
+      )}
+    </Section>
+  );
+}
