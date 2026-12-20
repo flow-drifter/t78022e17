@@ -24,8 +24,9 @@ of that object, including other applications.
    this integration starting first.
 2. If Picket Core runs on a host behind this gateway, create its DoH/DoT bypass in UniFi now,
    before you connect. Connecting with write authority immediately arms `PicketEdge:DNS-Ext:*`
-   and `PicketEdge:DNS-App:*`, which reject Core's direct DoT and DoH to its upstreams (DNSSEC
-   validation, the cross-check and `dns` lookup providers). See
+   and `PicketEdge:DNS-App:*`, which reject Core's direct DoT and DoH to the upstream groups it
+   queries itself (such as its resolver, DNSSEC validation, the cross-check and lookup providers).
+   See
    [Administrator DoH/DoT bypass rules](unifi-dns-redirection.md#administrator-dohdot-bypass-rules).
    The same section covers routing those groups through an outbound proxy instead.
 3. Create an API key with an account that administers Network, and save it in
