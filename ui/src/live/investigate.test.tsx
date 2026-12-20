@@ -1057,7 +1057,7 @@ describe("live alert evidence, snapshot export, defanging, replay, and correlati
 
     // 2. lookup_provider_down renders per-sender pause & retry times and verified link to /lookups/q9 (and back to alert #202).
     const second = renderLive("/alerts/202");
-    expect(await screen.findByText("Sender status")).toBeInTheDocument();
+    expect(await screen.findByText("Current live sender status")).toBeInTheDocument();
     expect(screen.getByText(/Picket Core/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("link", { name: /Quad9 Threat/i }));
     expect(await screen.findByRole("link", { name: /Open alert/i })).toHaveAttribute(
