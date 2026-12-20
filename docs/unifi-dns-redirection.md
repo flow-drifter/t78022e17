@@ -63,6 +63,38 @@ zone-wide or per-network `Block All` catch-all policy (so `Enforce` mode's `PURE
 stays valid even with DPI policies present). Plain port-53 traffic on redirected networks is still
 intercepted in `nat PREROUTING` before filter policies run.
 
+Picket never creates these rules itself: the gateway cannot reliably tell which source address is
+Core's behind NAT, containers, proxies or dual-stack hosts, and opening its own fail-closed boundary
+is the administrator's decision.
+
+**Core behind the gateway.** Core queries the DoT and DoH members of the upstream groups it uses
+itself: its resolver's group (`resolver`, unless it is `system`), `dnssec.group`, `crosscheck.group`,
+the server groups of `dns` lookup providers, and the `dns_group` of HTTP lookup providers. If none
+of them goes through an outbound proxy, add one rule before you
+[connect the controller](unifi-controller.md#first-connection), for example:
+
+| Field | Value |
+| --- | --- |
+| Action | `ALLOW` |
+| Source zone and address | Core's zone, `<core-ip>` (Core's IPv4 and IPv6 addresses, whichever it uses) |
+| Destination zone and address | `External`, the IP addresses of those DoT and DoH members, for example `192.0.2.53` and `2001:db8::53` |
+| Protocol and port | TCP `853` for DoT members, TCP `443` for DoH members |
+| IP version | IPv4, IPv6 or both, matching the addresses above |
+| Position | Above any enabled `Block All` catch-all in Core's `<Zone> → External` ordering |
+
+An `ALLOW` already above any catch-all when the edge connects stays above Picket's policies, which
+are inserted directly above the catch-all, or appended after it when there is none. A rule created
+afterwards is added below them and has no effect until you move it up. After the first complete
+read, check that the rule sits above `PicketEdge:DNS-Ext:<Zone>` and `PicketEdge:DNS-App:<Zone>`
+for Core's zone. Keep the source to Core's addresses and the destinations to those members: add a
+rule or widen it when you add a member, and remove it when Core no longer needs it. On a network
+with a profile and `ipv6 = reject`, IPv6 DoT also depends on `unifi_dot_managed` (see `ipv6`
+above).
+
+Alternatively, route those groups through an outbound proxy reachable from Core
+(`docs/decisions/0210-outbound-proxies.md`, "Upstream groups"). Core then connects only to the
+proxy, so scope any `ALLOW` rule to the proxy's address and port instead of the members.
+
 ## Before assigning a profile
 
 An administrator's own rule on the network's port 53 is a conflict: Picket writes nothing until it

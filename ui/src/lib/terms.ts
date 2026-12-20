@@ -27,7 +27,10 @@ export const QUEUE_WAIT = {
   rate_limited: { label: "Provider rate limited" },
   circuit_open: { label: "Provider circuit open" },
   invalid_credentials: { label: "Invalid credentials" },
-  upstream_unreachable: { label: "Waiting for a reachable upstream" },
+  upstream_unreachable: {
+    label: "Waiting for a reachable upstream",
+    help: "DNSSEC checks wait until Core reaches a DoT or DoH member of its DNSSEC upstream group. If Core runs behind a UniFi gateway with a Picket edge, the edge's PicketEdge:DNS-Ext:* and PicketEdge:DNS-App:* policies reject that traffic unless an administrator ALLOW rule for Core sits above them (docs/unifi-controller.md).",
+  },
   clock_unsynchronised: { label: "Clock not synchronised" },
   scheduled: { label: "Scheduled" },
   retry_backoff: { label: "Waiting to retry" },

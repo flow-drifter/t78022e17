@@ -2656,6 +2656,11 @@ function ControllerSettingsForm({
         Controller credentials stay in Secrets; enter only the secret reference, origin URL and certificate trust fields
         here. Single-site controllers only.
       </p>
+      <p>
+        If Core runs on a host behind this gateway, add a UniFi ALLOW rule for Core’s DoT and DoH upstreams before you
+        connect. Connecting arms the edge’s PicketEdge:DNS-Ext:* and PicketEdge:DNS-App:* policies, which otherwise
+        block them (<code>docs/unifi-controller.md</code>, “First connection”).
+      </p>
       {Boolean(staleError) && (
         <ReadErrorNote
           title="Showing last loaded UniFi controller settings"

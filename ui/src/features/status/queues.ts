@@ -1,6 +1,6 @@
 import type { components } from "@/api/schema";
 import type { Chart, JobsView } from "@/api/types";
-import { label, QUEUE_DROP, QUEUE_STATE, QUEUE_WAIT } from "@/lib/terms";
+import { label, QUEUE_DROP, QUEUE_STATE, QUEUE_WAIT, term } from "@/lib/terms";
 import type { AlertSummaryRef } from "./catalogue";
 import type { StepInterval } from "./metrics";
 
@@ -35,6 +35,8 @@ export interface QueueHealthRow {
   state: QueueRow["status"]["state"];
   waitingReason: WaitingReason | null;
   statusLabel: string;
+  /** What to check for the waiting reason, when its term has one. */
+  statusHelp: string | null;
   ready: number;
   delayed: number;
   inFlight: number;
@@ -161,6 +163,7 @@ export function summarizeBackgroundQueues(
     const statusLabel = waitingReason
       ? label(QUEUE_WAIT, waitingReason)
       : label(QUEUE_STATE, row.status.state);
+    const statusHelp = waitingReason ? (term(QUEUE_WAIT, waitingReason).help ?? null) : null;
 
     const droppedByReason: [string, string, number][] = Object.entries(row.dropped.by_reason)
       .filter(([, count]) => count > 0)
@@ -222,6 +225,7 @@ export function summarizeBackgroundQueues(
       state: row.status.state,
       waitingReason,
       statusLabel,
+      statusHelp,
       ready: row.ready,
       delayed: row.delayed,
       inFlight: row.in_flight,

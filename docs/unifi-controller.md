@@ -22,7 +22,13 @@ of that object, including other applications.
 1. Give the edge a route to the console HTTPS address and a way to resolve its
    hostname while local DNS is unavailable. Avoid a resolver that depends on
    this integration starting first.
-2. Create an API key with an account that administers Network, and save it in
+2. If Picket Core runs on a host behind this gateway, create its DoH/DoT bypass in UniFi now,
+   before you connect. Connecting with write authority immediately arms `PicketEdge:DNS-Ext:*`
+   and `PicketEdge:DNS-App:*`, which reject Core's direct DoT and DoH to its upstreams (DNSSEC
+   validation, the cross-check and `dns` lookup providers). See
+   [Administrator DoH/DoT bypass rules](unifi-dns-redirection.md#administrator-dohdot-bypass-rules).
+   The same section covers routing those groups through an outbound proxy instead.
+3. Create an API key with an account that administers Network, and save it in
    Picket’s secret store. After its name and key, adding an edge asks for the console URL and
    this API key; the same form is on the **UniFi** tab of the gateway's page afterwards. There is
    no site to choose: the edge reads the controller's one site.
@@ -31,15 +37,15 @@ of that object, including other applications.
    A view-only key is refused like a wrong one: the edge reports the condition
    `unifi_controller` (`forbidden`) and reads nothing until the key's account can
    administer Network, or you save another key.
-3. Verify the console certificate. Use a trust store for a private CA or a
+4. Verify the console certificate. Use a trust store for a private CA or a
    SHA-256 fingerprint for a specific certificate. Check the fingerprint
    independently. After certificate replacement, verify the new fingerprint
    before updating it.
-4. Confirm the reported site, controller status, permissions and last
+5. Confirm the reported site, controller status, permissions and last
    successful read on the **UniFi** tab of the gateway's page, which opens after the first
    complete read. Expect DNS to be refused until a valid assignment grants access. Plan this
    change with local management access available.
-5. In **Networks**, select the edge, assign an ordinary DNS profile and
+6. In **Networks**, select the edge, assign an ordinary DNS profile and
    preview the effect before saving. Add named profiles only where needed.
    As soon as the edge connects with write authority, Picket arms zone-wide UniFi firewall policies
    blocking direct Gateway `:53`, external `:53`/`:853`, and DPI DoH/DoT across every non-Gateway,
@@ -47,11 +53,11 @@ of that object, including other applications.
    until assigned a profile. If only some of a network's clients should use DNS, give the network a
    profile that blocks everything and those clients their own in **Client Devices**. Do the same in
    **UniFi Devices** for infrastructure, including the gateway: it has no DNS until it has a
-   profile. If Picket Core itself runs on a LAN host behind this gateway and uses direct DoT/DoH
-   (for DNSSEC validation, cross-check, or `dns` lookup providers), add a UniFi `ALLOW` Firewall
-   Policy for Core's host ordered above Picket's `PicketEdge:DNS-Ext:*` and `PicketEdge:DNS-App:*`
-   policies (and assign Core's network or host a profile if it uses the system resolver).
-6. Compare the offered revision with the revision the edge reports as applied.
+   profile. If Picket Core runs on a host behind this gateway, check that its bypass from step 2
+   sits above Picket's `PicketEdge:DNS-Ext:*` and `PicketEdge:DNS-App:*` policies in Core's
+   `<Zone> → External` ordering, and assign Core's network or host a profile if Core uses the
+   system resolver.
+7. Compare the offered revision with the revision the edge reports as applied.
    An accepted write still needs a matching controller read and activation on
    the edge. Check the applied revision again after a reconnect.
 

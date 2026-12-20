@@ -215,6 +215,11 @@ export function QueueRowsList({ rows }: Readonly<{ rows: QueueHealthRow[] }>) {
                 <QueueCountsSummary row={row} />
               </small>
             </div>
+            {row.statusHelp && (
+              <div>
+                <small>{row.statusHelp}</small>
+              </div>
+            )}
           </div>
           <State tone={queueTone(row)} attention={row.needsIntervention}>
             {row.statusLabel}

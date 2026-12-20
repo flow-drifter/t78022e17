@@ -1620,7 +1620,7 @@ pub async fn unavailable_check(state: &SharedState) -> anyhow::Result<()> {
         "DNSSEC validation is stalled: candidates wait and none is validated",
         json!({
             "waiting": waiting,
-            "hint": "Validation fetches chains from core through the upstream group dnssec.group, over DNS over TLS or DNS over HTTPS. Check that the group holds DoT or DoH upstreams only, that core's host can reach them (core's queries pass the gateway's forward rules like any other host's), and that each member's certificate verifies against its trust store or the public roots.",
+            "hint": "Validation fetches chains from core through the upstream group dnssec.group, over DNS over TLS or DNS over HTTPS. Check that the group holds DoT or DoH upstreams only, that core's host can reach them (core's queries pass the gateway's forward rules like any other host's), and that each member's certificate verifies against its trust store or the public roots. If core runs behind a UniFi gateway with a Picket edge, the edge's PicketEdge:DNS-Ext:* and PicketEdge:DNS-App:* policies reject this DoT and DoH unless an administrator ALLOW rule for core's address sits above them; see docs/unifi-controller.md.",
             "group": group,
             "members": members,
         }),
