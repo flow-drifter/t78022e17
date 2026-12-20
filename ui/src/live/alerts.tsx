@@ -135,14 +135,80 @@ function logsLinkArgs(edge: EdgeView | undefined, alert: Alert, fallbackEdgeId?:
   return ["diagnostics", "core", alert.feed_provider || alert.feed || alert.bundle || ""];
 }
 
+function detailRecord(detail: unknown): Record<string, unknown> | undefined {
+  return detail && typeof detail === "object" && !Array.isArray(detail)
+    ? (detail as Record<string, unknown>)
+    : undefined;
+}
+
 function isResolvedByHand(detail: unknown): boolean {
-  return Boolean(detail && typeof detail === "object" && "by" in detail && detail.by === "hand");
+  return detailRecord(detail)?.by === "hand";
+}
+
+function isResolvedByEdgeDeleted(detail: unknown): boolean {
+  return detailRecord(detail)?.edge_deleted === true;
+}
+
+function latestResolvedByEdgeDeleted(history: readonly AlertDetail["history"][number][]): boolean {
+  for (let i = history.length - 1; i >= 0; i--) {
+    const entry = history[i];
+    if (entry?.change === "resolved") {
+      return isResolvedByEdgeDeleted(entry.detail);
+    }
+  }
+  return false;
 }
 
 function historyRecordId(detail: unknown): string | undefined {
-  if (!detail || typeof detail !== "object" || !("record" in detail)) return undefined;
-  const r = (detail as { record?: unknown }).record;
+  const r = detailRecord(detail)?.record;
   return typeof r === "string" && r.length > 0 ? r : undefined;
+}
+
+function formatSeverityName(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const clean = escapeControl(raw.trim());
+  return clean.length > 0 ? capitalise(clean) : undefined;
+}
+
+function reclassifiedHistoryLabel(detail: unknown): string {
+  const rec = detailRecord(detail);
+  const from = formatSeverityName(rec?.from);
+  const to = formatSeverityName(rec?.to);
+  if (from && to) return `Severity changed from ${from} to ${to}`;
+  if (to) return `Severity changed to ${to}`;
+  if (from) return `Severity changed from ${from}`;
+  return "Severity changed";
+}
+
+function historyObservedTime(detail: unknown): string | undefined {
+  const raw = detailRecord(detail)?.time;
+  return typeof raw === "string" && raw.trim().length > 0 ? raw.trim() : undefined;
+}
+
+const RESOLVED_FLAG_NOTES: ReadonlyArray<readonly [string, string]> = [
+  ["edge_deleted", "Deleting the gateway cleared this alert automatically."],
+  ["bundle_deleted", "Deleting the bundle cleared this alert automatically."],
+  ["rule_left_bundle", "The rule was removed from this bundle."],
+  ["gone", "The referenced target was removed."],
+  ["unused", "The referenced item is no longer in use."],
+  ["fits", "The compiled output now fits within limits."],
+];
+
+function resolvedHistoryNote(detail: unknown): string | undefined {
+  const rec = detailRecord(detail);
+  if (!rec || rec.by === "hand") return undefined;
+  for (const [flag, message] of RESOLVED_FLAG_NOTES) {
+    if (rec[flag] === true) return message;
+  }
+  if (typeof rec.discarded === "number") return `Pending run #${fmt(rec.discarded)} was discarded.`;
+  if (rec.open_findings === 0) return "No open findings remain.";
+  if (rec.suffixes === 0) return "No affected suffixes remain.";
+  if (typeof rec.by === "string" && rec.by.trim().length > 0) {
+    return rec.by === "complete_read"
+      ? "Cleared after a complete UniFi inventory refresh."
+      : `Cleared by ${escapeControl(rec.by.trim())}.`;
+  }
+  return undefined;
 }
 
 function historyEntryLabel(entry: AlertDetail["history"][number]): string {
@@ -157,9 +223,29 @@ function historyEntryLabel(entry: AlertDetail["history"][number]): string {
       return "Alert opened";
     case "repeated":
       return "Detected again";
+    case "reclassified":
+      return reclassifiedHistoryLabel(entry.detail);
+    case "condition_appeared":
+      return "Condition appeared on gateway";
+    case "condition_cleared":
+      return "Condition cleared on gateway";
     default:
       return escapeControl(entry.change);
   }
+}
+
+function historyEntryNote(entry: AlertDetail["history"][number]): string | undefined {
+  if (entry.change === "resolved") return resolvedHistoryNote(entry.detail);
+  if (entry.change === "condition_cleared") {
+    return "Gateway reported the condition cleared; alert resolution follows snapshots.";
+  }
+  if (entry.change === "reclassified") {
+    const rec = detailRecord(entry.detail);
+    if (!formatSeverityName(rec?.from) && !formatSeverityName(rec?.to)) {
+      return "Prior and new severity were not recorded.";
+    }
+  }
+  return undefined;
 }
 
 function activationResourceLabel(
@@ -173,13 +259,13 @@ function activationResourceLabel(
   return undefined;
 }
 
-function activationSummaryText(open: boolean, resolvedByHand: boolean): string {
+function activationSummaryText(open: boolean, resolvedByHand: boolean, clearedByEdgeDeleted: boolean): string {
   if (open) {
     return "Check the gateway diagnostics for the failed activation. This alert resolves automatically once the gateway confirms activation.";
   }
-  return resolvedByHand
-    ? "Resolved manually."
-    : "The gateway confirmed activation and Core resolved this alert automatically.";
+  if (resolvedByHand) return "Resolved manually.";
+  if (clearedByEdgeDeleted) return "Deleting the gateway cleared this alert automatically.";
+  return "The gateway confirmed activation and Core resolved this alert automatically.";
 }
 
 function alertStateLabel(open: boolean, resolvedByHand: boolean, short = false): string {
@@ -367,6 +453,105 @@ function ResolutionNote({ kindInfo }: Readonly<{ kindInfo: AlertKindView | undef
   return null;
 }
 
+function HistoryRecordLinks({
+  recordId,
+  check,
+  keepsEvidence,
+  selectCopy,
+  go,
+}: Readonly<{
+  recordId: string;
+  check: { isSuccess?: boolean; error?: unknown; refetch: () => Promise<unknown> } | undefined;
+  keepsEvidence: boolean;
+  selectCopy: SelectCopy;
+  go: Go;
+}>) {
+  const logExpired = check?.error instanceof ApiError && check.error.status === 404;
+  const logError = check?.error && !logExpired ? check.error : null;
+  return (
+    <span>
+      {" "}
+      ·{" "}
+      {check?.isSuccess && (
+        <a className="text-link" {...go.link("queries", recordId)}>
+          View query
+        </a>
+      )}
+      {logExpired && <small>Query expired from log</small>}
+      {logError && (
+        <>
+          <small>Query check failed</small>{" "}
+          <button type="button" className="text-link" onClick={() => void check?.refetch()}>
+            Retry
+          </button>
+        </>
+      )}
+      {!check?.isSuccess && !logExpired && !logError && <small>Checking query log…</small>}
+      {keepsEvidence && (
+        <>
+          {" "}
+          ·{" "}
+          <a className="text-link" {...selectCopy.link(recordId)}>
+            View evidence copy
+          </a>
+        </>
+      )}
+    </span>
+  );
+}
+
+function HistoryConditionObserved({ observedAt }: Readonly<{ observedAt: string | undefined }>) {
+  if (!observedAt) return <>Observed time not recorded</>;
+  const valid = Number.isFinite(new Date(observedAt).getTime());
+  return <>Observed {valid ? timestamp(observedAt) : escapeControl(observedAt)}</>;
+}
+
+function HistoryRow({
+  entry,
+  check,
+  keepsEvidence,
+  selectCopy,
+  go,
+}: Readonly<{
+  entry: AlertDetail["history"][number];
+  check: { isSuccess?: boolean; error?: unknown; refetch: () => Promise<unknown> } | undefined;
+  keepsEvidence: boolean;
+  selectCopy: SelectCopy;
+  go: Go;
+}>) {
+  const recordId = historyRecordId(entry.detail);
+  const isCondition = entry.change === "condition_appeared" || entry.change === "condition_cleared";
+  const observedAt = isCondition ? historyObservedTime(entry.detail) : undefined;
+  const note = historyEntryNote(entry);
+
+  return (
+    <li className="row">
+      <div>
+        <span>{historyEntryLabel(entry)}</span>
+        {recordId && (
+          <HistoryRecordLinks
+            recordId={recordId}
+            check={check}
+            keepsEvidence={keepsEvidence}
+            selectCopy={selectCopy}
+            go={go}
+          />
+        )}
+        {(isCondition || note) && (
+          <div>
+            <small>
+              {isCondition && <HistoryConditionObserved observedAt={observedAt} />}
+              {isCondition && note ? " · " : null}
+              {note}
+            </small>
+          </div>
+        )}
+      </div>
+      {isCondition ? <span>Ingested {relativeTime(entry.at)}</span> : relativeTime(entry.at)}
+    </li>
+  );
+}
+
 function AlertHistoryPanel({
   detail,
   edges,
@@ -431,46 +616,15 @@ function AlertHistoryPanel({
         <ol>
           {items.map(({ entry, key }) => {
             const recordId = historyRecordId(entry.detail);
-            const check = recordId ? logStateById.get(recordId) : undefined;
-            const logExpired = check?.error instanceof ApiError && check.error.status === 404;
-            const logError = check?.error && !logExpired ? check.error : null;
             return (
-              <li key={key} className="row">
-                <div>
-                  <span>{historyEntryLabel(entry)}</span>
-                  {recordId && (
-                    <span>
-                      {" "}
-                      ·{" "}
-                      {check?.isSuccess && (
-                        <a className="text-link" {...go.link("queries", recordId)}>
-                          View query
-                        </a>
-                      )}
-                      {logExpired && <small>Query expired from log</small>}
-                      {logError && (
-                        <>
-                          <small>Query check failed</small>{" "}
-                          <button type="button" className="text-link" onClick={() => void check?.refetch()}>
-                            Retry
-                          </button>
-                        </>
-                      )}
-                      {!check?.isSuccess && !logExpired && !logError && <small>Checking query log…</small>}
-                      {keepsEvidence && (
-                        <>
-                          {" "}
-                          ·{" "}
-                          <a className="text-link" {...selectCopy.link(recordId)}>
-                            View evidence copy
-                          </a>
-                        </>
-                      )}
-                    </span>
-                  )}
-                </div>
-                {relativeTime(entry.at)}
-              </li>
+              <HistoryRow
+                key={key}
+                entry={entry}
+                check={recordId ? logStateById.get(recordId) : undefined}
+                keepsEvidence={keepsEvidence}
+                selectCopy={selectCopy}
+                go={go}
+              />
             );
           })}
         </ol>
@@ -480,12 +634,50 @@ function AlertHistoryPanel({
   );
 }
 
+function gatewayRowMeta(showOnline: boolean, online: boolean | undefined): string {
+  if (!showOnline) return "Gateway";
+  return online ? "Gateway · Online" : "Gateway · Offline";
+}
+
+function GatewayRelatedRow({
+  edgeId,
+  edges,
+  showOnline = false,
+  go,
+}: Readonly<{
+  edgeId: string;
+  edges: EdgeView[] | undefined;
+  showOnline?: boolean;
+  go: Go;
+}>) {
+  const edge = edges?.find((e) => e.id === edgeId);
+  if (edges !== undefined && !edge) {
+    return (
+      <Note title={`Gateway · ${escapeControl(edgeId)}`}>
+        <p>This gateway has been removed from Picket.</p>
+      </Note>
+    );
+  }
+  return (
+    <LinkRow
+      go={go}
+      page="unifi"
+      id={edgeId}
+      label={edgeName(edges, edgeId)}
+      meta={gatewayRowMeta(showOnline, edge?.status?.online)}
+      icon={<Router size={16} />}
+    />
+  );
+}
+
 function ActivationFailureSection({
   alert,
+  history,
   edges,
   go,
 }: Readonly<{
   alert: Alert;
+  history: readonly AlertDetail["history"][number][];
   edges: EdgeView[] | undefined;
   go: Go;
 }>) {
@@ -501,6 +693,7 @@ function ActivationFailureSection({
   const resourceLabel = activationResourceLabel(bundleId, lookupId, configId);
   const facts = buildActivationFacts(d.stage, d.part, resourceLabel, version, edgeId, edges);
   const edgeOnline = Boolean(edge?.status?.online && edgeId);
+  const clearedByEdgeDeleted = !open && !alert.resolved_by_hand && latestResolvedByEdgeDeleted(history);
 
   return (
     <>
@@ -514,19 +707,10 @@ function ActivationFailureSection({
       >
         {d.reason && <p>{escapeControl(d.reason)}</p>}
         <FactList rows={facts} />
-        <p>{activationSummaryText(open, alert.resolved_by_hand)}</p>
+        <p>{activationSummaryText(open, alert.resolved_by_hand, clearedByEdgeDeleted)}</p>
       </Section>
       <Section title="Affected resources">
-        {edgeId && (
-          <LinkRow
-            go={go}
-            page="unifi"
-            id={edgeId}
-            label={edgeName(edges, edgeId)}
-            meta={edge?.status?.online ? "Gateway · Online" : "Gateway · Offline"}
-            icon={<Router size={16} />}
-          />
-        )}
+        {edgeId && <GatewayRelatedRow edgeId={edgeId} edges={edges} showOnline go={go} />}
         {bundleId && (
           <LinkRow
             go={go}
@@ -1320,7 +1504,6 @@ function SecurityAlertSection({
   const { alert } = detail;
   const d = detailsObject(alert.details);
   const edgeId = alert.edge ?? strField(d, "edge");
-  const edge = edges?.find((e) => e.id === edgeId);
   const rawQueryName = stripTrailingDots(strField(d, "name") ?? strField(d, "qname"));
   const rawDomain = stripTrailingDots(strField(d, "domain") ?? strField(d, "zone"));
   const queryName = rawQueryName ?? rawDomain;
@@ -1457,16 +1640,7 @@ function SecurityAlertSection({
             icon={verifiedDevice.page === "clients" ? <Monitor size={16} /> : <Router size={16} />}
           />
         )}
-        {edgeId && (
-          <LinkRow
-            go={go}
-            page="unifi"
-            id={edgeId}
-            label={edgeName(edges, edgeId)}
-            meta={edge?.status?.online ? "Gateway · Online" : "Gateway · Offline"}
-            icon={<Router size={16} />}
-          />
-        )}
+        {edgeId && <GatewayRelatedRow edgeId={edgeId} edges={edges} showOnline go={go} />}
         {alert.bundle && (
           <LinkRow
             go={go}
@@ -1510,16 +1684,7 @@ function AlertRelatedItems({
   if (!hasRelated) return null;
   return (
     <Section title="Related items">
-      {alert.edge && (
-        <LinkRow
-          go={go}
-          page="unifi"
-          id={alert.edge}
-          label={edgeName(edges, alert.edge)}
-          meta="Gateway"
-          icon={<Router size={16} />}
-        />
-      )}
+      {alert.edge && <GatewayRelatedRow edgeId={alert.edge} edges={edges} go={go} />}
       {alert.edge && networkId && <AlertNetworkLinkRow edgeId={alert.edge} networkId={networkId} go={go} />}
       {alert.bundle && (
         <LinkRow
@@ -1725,7 +1890,7 @@ function AlertKindBody({
   const a = detail.alert;
   switch (a.kind) {
     case "edge_activation_failed":
-      return <ActivationFailureSection alert={a} edges={edges} go={go} />;
+      return <ActivationFailureSection alert={a} history={detail.history} edges={edges} go={go} />;
     case "dns_redirect_repaired":
     case "dns_redirect_exposure":
       return (
