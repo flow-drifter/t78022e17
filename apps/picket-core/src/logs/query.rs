@@ -521,19 +521,10 @@ impl Filters {
                     .ok_or_else(|| bad("lookup_timing: inline, background or none"))?,
             ),
         };
-        // Half-open `[from, to)`: an explicit range must not be empty or reversed, and one that
-        // ends at or before the oldest record kept has nothing to read (decision 0070, A-1).
         let from = time("from", &q.from)?;
-        let to = time("to", &q.to)?.unwrap_or(now);
-        if from.is_some_and(|from| to <= from) {
-            return Err(bad("from must be before to"));
-        }
-        if to <= oldest {
-            return Err(anyhow::Error::new(RangeNotRetained(oldest)));
-        }
-        Ok(Self {
+        let f = Self {
             from: from.unwrap_or(oldest).max(oldest),
-            to,
+            to: time("to", &q.to)?.unwrap_or(now),
             edge: short("edge", &q.edge, 256)?.filter(|e| e != "all"),
             source_addr: short("source_addr", &q.source_addr, 64)?,
             device,
@@ -546,7 +537,16 @@ impl Filters {
             would_block: short("would_block", &q.would_block, 128)?,
             lookup_provider: short("lookup_provider", &q.lookup_provider, 128)?,
             lookup_timing,
-        })
+        };
+        // Half-open `[from, to)`: an explicit range must not be empty or reversed, and one that
+        // ends at or before the oldest record kept has nothing to read (decision 0070, A-1).
+        if from.is_some_and(|from| f.to <= from) {
+            return Err(bad("from must be before to"));
+        }
+        if f.to <= oldest {
+            return Err(anyhow::Error::new(RangeNotRetained(oldest)));
+        }
+        Ok(f)
     }
 
     /// The `WHERE` clause of these filters on partition `p` and its arguments; `None` when no
@@ -3829,6 +3829,13 @@ mod totals_tests {
         not_retained(&q(Some(oldest - mins(30)), Some(oldest - mins(5))));
         not_retained(&q(Some(oldest - mins(30)), Some(oldest)));
         not_retained(&q(None, Some(oldest)));
+        // A bad filter is refused first.
+        let bad_filter = LogQuery {
+            qname: Some("a".repeat(300)),
+            ..q(Some(oldest - mins(30)), Some(oldest))
+        };
+        let e = totals(&store, &bad_filter, false, retention, end).unwrap_err();
+        assert!(e.downcast_ref::<BadQuery>().is_some(), "{e}");
         // Reversed or empty: refused, whether before the window or in it.
         for (from, to) in [
             (Some(oldest - mins(5)), Some(oldest - mins(30))),

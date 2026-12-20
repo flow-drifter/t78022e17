@@ -1067,20 +1067,35 @@ async fn log_ranges_wholly_before_retention_are_not_retained() {
     );
     let s = common::logs::Setup::new_at(Some(json!({"retention": {"short_term": "1h"}})), &time).await;
     let mins = |m: i64| jiff::SignedDuration::from_mins(m);
+    // A record logged while it was kept, then aged out of the hour kept (only the wall clock
+    // moves, so the session stays signed in).
+    let start = time.now() - mins(50);
+    s.post(vec![s.q("b-r", 1, start, "old.example", "allow", Value::Null)])
+        .await;
+    s.drain().await;
+    assert_eq!(s.part::<i64>(start, "SELECT count(*) FROM events"), 1);
+    time.step_wall(mins(30));
     let now = time.now();
-    let start = now - mins(80);
     let oldest = now - mins(60);
-    s.post(vec![
-        s.q("b-r", 1, start, "old.example", "allow", Value::Null),
-        s.q("b-r", 2, now - mins(1), "new.example", "allow", Value::Null),
-    ])
+    s.post(vec![s.q(
+        "b-r",
+        2,
+        now - mins(1),
+        "new.example",
+        "allow",
+        Value::Null,
+    )])
     .await;
     s.drain().await;
     let at = |v: &Value| picket_core::util::parse_ts(v.as_str().unwrap()).unwrap();
     let range =
         |from: jiff::Timestamp, to: jiff::Timestamp| format!("from={}&to={}", enc(&ts(from)), enc(&ts(to)));
     for r in [
-        range(start - mins(10), start + mins(20)),
+        range(start - mins(10), start + mins(10)),
+        format!(
+            "{}&lookup_timing=background",
+            range(start - mins(10), start + mins(10))
+        ),
         range(start - mins(10), oldest),
         format!("to={}", enc(&ts(oldest))),
     ] {
@@ -1093,8 +1108,9 @@ async fn log_ranges_wholly_before_retention_are_not_retained() {
     }
     for r in [
         range(now - mins(5), now - mins(30)),
-        range(start + mins(20), start - mins(10)),
+        range(oldest - mins(10), start - mins(10)),
         range(now - mins(5), now - mins(5)),
+        range(oldest - mins(5), oldest - mins(5)),
     ] {
         for path in ["/logs", "/logs/totals"] {
             let (st, e) = get(&s.c, &format!("{path}?{r}")).await;
