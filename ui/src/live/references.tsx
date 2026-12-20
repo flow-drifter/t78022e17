@@ -224,26 +224,43 @@ export function EntityConflictBanner({
   title,
   message,
   busy,
+  reloading = false,
+  reloadError,
+  refreshFailed = false,
+  refreshError,
   onReload,
   onOverwrite,
 }: Readonly<{
   title: string;
   message: string;
   busy: boolean;
+  reloading?: boolean;
+  reloadError?: string;
+  refreshFailed?: boolean;
+  refreshError?: unknown;
   onReload: () => void;
-  onOverwrite: () => void;
+  onOverwrite?: () => void;
 }>) {
   return (
     <div role="alert">
       <Note severity="warning" title={title}>
         <p>{message}</p>
+        {refreshFailed && (
+          <p>
+            Could not refresh the latest state automatically
+            {refreshError ? `: ${errorMessage(refreshError)}` : "."} Reload before saving to review current values.
+          </p>
+        )}
+        {reloadError && <p className="field-error">Could not reload: {reloadError}</p>}
         <div className="live-conflict-actions">
-          <button type="button" className="action secondary" onClick={onReload}>
-            Reload
+          <button type="button" className="action secondary" disabled={reloading} onClick={onReload}>
+            {reloading ? "Reloading…" : "Reload"}
           </button>
-          <button type="button" className="action primary" disabled={busy} onClick={onOverwrite}>
-            Save mine over it
-          </button>
+          {onOverwrite && (
+            <button type="button" className="action primary" disabled={busy || reloading} onClick={onOverwrite}>
+              Save mine over it
+            </button>
+          )}
         </div>
       </Note>
     </div>
@@ -320,13 +337,18 @@ export function InspectorErrorState({
   );
 }
 
+/** Core marks unlisted missing-secret placeholders with an empty `source` string. */
+export function isSelectableSecret(secret: { source?: string }): boolean {
+  return secret.source !== "";
+}
+
 export function buildSecretOptions(
   secrets: readonly SecretView[] | undefined,
   referencedNames: readonly string[],
   emptyLabel: string,
   confirmed = true,
 ): { value: string; label: string }[] {
-  const known = secrets ?? [];
+  const known = (secrets ?? []).filter(isSelectableSecret);
   const missing = referencedNames.filter(
     (name, idx, arr) => Boolean(name) && arr.indexOf(name) === idx && !known.some((s) => s.name === name),
   );

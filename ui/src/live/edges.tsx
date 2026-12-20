@@ -2265,15 +2265,18 @@ function buildControllerTrustOptions(
 }
 
 function buildControllerSecretOptions(
-  secrets: ReadonlyArray<{ name: string; label?: string | null }> | undefined,
+  secrets: ReadonlyArray<{ name: string; display_name?: string | null; source?: string }> | undefined,
   secretName: string,
 ): Array<{ value: string; label: string }> {
-  const secretOptions = (secrets ?? []).map((s) => ({
-    value: s.name,
-    label: escapeControl(secretDisplayName(s)),
-  }));
+  const secretOptions = (secrets ?? [])
+    .filter((s) => s.source !== "")
+    .map((s) => ({
+      value: s.name,
+      label: escapeControl(secretDisplayName(s)),
+    }));
   if (secretName && !secretOptions.some((o) => o.value === secretName)) {
-    return [{ value: secretName, label: escapeControl(secretName) }, ...secretOptions];
+    const label = secrets === undefined ? escapeControl(secretName) : `${escapeControl(secretName)} (missing)`;
+    return [{ value: secretName, label }, ...secretOptions];
   }
   return [{ value: "", label: "Select secret…" }, ...secretOptions];
 }

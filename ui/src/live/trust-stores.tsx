@@ -3,7 +3,7 @@ import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Plus, ShieldCheck, Upload, X } from "lucide-react";
 import { StaleEntity, errorMessage } from "@/api/errors";
 import { useOpenAlerts } from "@/api/queries/alerts";
-import { useReferences } from "@/api/queries/core";
+import { reloadAfterConflict, useReferences } from "@/api/queries/core";
 import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entities";
 import type { Alert, CertificateSummary, Issue, Outcome, TrustStoreDef } from "@/api/types";
 import { isSlug, slugFromName } from "@/lib/ids";
@@ -341,15 +341,80 @@ export function PemFileImportButton({
   );
 }
 
+interface TrustStoreUniFiImpact {
+  controllers: readonly string[];
+  pending: boolean;
+  error: unknown;
+}
+
+function TrustStoreUniFiImpactNote({
+  impact,
+  onRetry,
+}: Readonly<{
+  impact: TrustStoreUniFiImpact;
+  onRetry?: () => void;
+}>) {
+  if (impact.controllers.length > 0) {
+    const count = impact.controllers.length;
+    const summary =
+      count === 1
+        ? `gateway ${escapeControl(impact.controllers[0] ?? "")}`
+        : `${count} gateways (${impact.controllers.map((c) => escapeControl(c)).join(", ")})`;
+    return (
+      <Note severity="warning" title="UniFi controller generation will renew">
+        <p>
+          Changing this trust store's certificates or Mozilla roots starts a new UniFi controller generation for{" "}
+          {summary}.
+        </p>
+      </Note>
+    );
+  }
+  if (impact.pending) {
+    return (
+      <Note severity="warning" title="Checking UniFi controller usage">
+        <p>
+          Controller impact is still loading. Changing this trust store's certificates or Mozilla roots starts a new
+          UniFi controller generation for every gateway trusting it.
+        </p>
+      </Note>
+    );
+  }
+  if (impact.error != null) {
+    return (
+      <Note
+        severity="warning"
+        title="Could not check UniFi controller usage"
+        action={
+          onRetry ? (
+            <button type="button" className="text-link" onClick={onRetry}>
+              Retry
+            </button>
+          ) : undefined
+        }
+      >
+        <p>
+          {errorMessage(impact.error)} Changing this trust store's certificates or Mozilla roots starts a new UniFi
+          controller generation if any gateway trusts it.
+        </p>
+      </Note>
+    );
+  }
+  return null;
+}
+
 function TrustStoreForm({
   existing,
-  usedByUniFi,
+  unifiImpact,
+  onRetryUsage,
+  onReloadStores,
   onSaveStart,
   onSaved,
   onCancel,
 }: Readonly<{
   existing?: TrustStoreDef;
-  usedByUniFi: boolean;
+  unifiImpact: TrustStoreUniFiImpact;
+  onRetryUsage?: () => void;
+  onReloadStores?: () => Promise<{ isError: boolean; status: string; error: unknown; data: unknown }>;
   onSaveStart?: () => void;
   onSaved: (id: string, warnings: Issue[]) => void;
   onCancel: () => void;
@@ -363,6 +428,8 @@ function TrustStoreForm({
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [saveError, setSaveError] = useState("");
   const [staleEntity, setStaleEntity] = useState<StaleEntity<TrustStoreDef> | null>(null);
+  const [reloading, setReloading] = useState(false);
+  const [reloadError, setReloadError] = useState("");
 
   const savedDraft = draftFromTrustStore(existing);
   const draft = edits ?? savedDraft;
@@ -379,6 +446,7 @@ function TrustStoreForm({
   function patchDraft(patch: Partial<TrustStoreDraft>) {
     setSaveError("");
     setStaleEntity(null);
+    setReloadError("");
     const next = { ...draft, ...patch };
     const matches = (other: TrustStoreDraft) =>
       next.name === other.name && next.mozillaRoots === other.mozillaRoots && next.pem === other.pem;
@@ -396,6 +464,7 @@ function TrustStoreForm({
     setSaveError("");
     setFieldErrors({});
     setStaleEntity(null);
+    setReloadError("");
     const trimmedName = name.trim();
     const trimmedId = (existing?.id ?? id).trim();
     if (!trimmedName) throw new Error("Enter a trust store name.");
@@ -441,7 +510,24 @@ function TrustStoreForm({
     setFieldErrors({});
     setSaveError("");
     setStaleEntity(null);
+    setReloadError("");
   };
+
+  async function handleReloadConflict() {
+    if (!onReloadStores) {
+      resetForm();
+      return;
+    }
+    setReloading(true);
+    setReloadError("");
+    try {
+      const res = await reloadAfterConflict(onReloadStores);
+      if (res.ok) resetForm();
+      else setReloadError(errorMessage(res.error));
+    } finally {
+      setReloading(false);
+    }
+  }
 
   return (
     <InlineEdit
@@ -456,7 +542,9 @@ function TrustStoreForm({
             title="Trust store changed elsewhere"
             message={staleEntity.message}
             busy={saveStore.isPending}
-            onReload={resetForm}
+            reloading={reloading}
+            reloadError={reloadError}
+            onReload={() => void handleReloadConflict()}
             onOverwrite={() => void applySave(true).catch((err: unknown) => setSaveError(errorMessage(err)))}
           />
         )
@@ -530,14 +618,7 @@ function TrustStoreForm({
           </span>
         )}
       </div>
-      {usedByUniFi && trustChanged && (
-        <Note severity="warning" title="UniFi controller generation will renew">
-          <p>
-            Changing this trust store's certificates or Mozilla roots starts a new UniFi controller generation for
-            every gateway trusting it.
-          </p>
-        </Note>
-      )}
+      {trustChanged && <TrustStoreUniFiImpactNote impact={unifiImpact} onRetry={onRetryUsage} />}
     </InlineEdit>
   );
 }
@@ -593,7 +674,7 @@ export function LiveTrustStoreInspector({
         <div className="panel-body">
           <div className="tab-body">
             <TrustStoreForm
-              usedByUniFi={false}
+              unifiImpact={{ controllers: [], pending: false, error: null }}
               onSaved={(id, warnings) => {
                 if (warnings.length > 0) {
                   pendingCreateNotices.set(qc, { storeId: id, action: "created", warnings });
@@ -612,9 +693,14 @@ export function LiveTrustStoreInspector({
 
   const store = storesQuery.data?.find((s) => s.id === storeId);
   const matchingAlerts = alertsForTrustStore(openAlertsQuery.data ?? [], storeId);
-  const usedByUniFi = (refsQuery.data?.used_by ?? []).some(
-    (u) => u.kind === "edge" && u.field === "unifi.trust_store",
-  );
+  const unifiControllers = (refsQuery.data?.used_by ?? [])
+    .filter((u) => u.kind === "edge" && u.field === "unifi.trust_store")
+    .map((u) => u.name || u.id);
+  const unifiImpact: TrustStoreUniFiImpact = {
+    controllers: unifiControllers,
+    pending: refsQuery.isPending && !refsQuery.data,
+    error: refsQuery.isError && !refsQuery.data ? refsQuery.error : null,
+  };
 
   async function handleDelete() {
     await deleteStore.mutateAsync(storeId);
@@ -735,7 +821,9 @@ export function LiveTrustStoreInspector({
                 <TrustStoreForm
                   key={store.id}
                   existing={store}
-                  usedByUniFi={usedByUniFi}
+                  unifiImpact={unifiImpact}
+                  onRetryUsage={() => void refsQuery.refetch()}
+                  onReloadStores={() => storesQuery.refetch()}
                   onSaveStart={() => setSaveNotice(null)}
                   onSaved={(id, warnings) =>
                     setSaveNotice(warnings.length > 0 ? { storeId: id, action: "saved", warnings } : null)

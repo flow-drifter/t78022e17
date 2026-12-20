@@ -186,6 +186,7 @@ describe("first-open refresh and kept-fresh event map", () => {
       qk.entity("feeds", "manual-block"),
       qk.entity("profiles", "kids"),
       qk.edges,
+      qk.secrets,
       qk.edgeStatus("e1"),
       qk.edgeConfig("e1"),
       ["unifi", "status"],

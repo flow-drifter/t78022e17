@@ -1504,7 +1504,9 @@ function HttpHeadersEditor({
           label="Insert secret header"
           inherited="Insert secret reference…"
           value=""
-          options={secrets.map((s) => ({ value: s.name, label: escapeControl(secretDisplayName(s)) }))}
+          options={secrets
+            .filter((s) => s.source !== "")
+            .map((s) => ({ value: s.name, label: escapeControl(secretDisplayName(s)) }))}
           create={{ page: "secrets", open: onOpenNested }}
           onChange={(secretName) => {
             if (!secretName) return;
