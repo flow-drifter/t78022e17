@@ -488,9 +488,17 @@ export function ConsoleShell({
 
   const shellClass = ["console", rail ? "rail" : "", compact ? "compact" : "", selected ? "inspecting" : ""].join(" ");
 
+  function skipNavigation() {
+    const main = workspace.current;
+    if (!main) return;
+    const panel = inspectorRef?.current;
+    const target = panel && getComputedStyle(main).visibility === "hidden" ? panel : main;
+    target.focus();
+  }
+
   return (
     <div onSubmitCapture={onSubmitCapture} className={shellClass}>
-      <button type="button" className="skip-navigation" onClick={() => workspace.current?.focus()}>
+      <button type="button" className="skip-navigation" onClick={skipNavigation}>
         Skip to content
       </button>
       <header className="top">

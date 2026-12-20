@@ -3755,6 +3755,36 @@ for (const app of ["live", "demo"]) {
     }
   });
 
+  test(`${app} Skip to content on a detail link reaches the visible pane`, async (t) => {
+    for (const width of [1280, 320]) {
+      const page = await browser.newPage({ viewport: { width, height: 720 } });
+      t.after(() => page.close());
+      page.setDefaultTimeout(5_000);
+      if (app === "live") await installLiveCoreStub(page, { startSignedIn: true });
+      const url = app === "live" ? liveURL + "/profiles/default/settings" : demoURL + "#profiles/default/settings";
+      await page.goto(url);
+      const panel = page.locator("aside.inspector");
+      const name = panel.getByLabel("Profile name", { exact: true });
+      if (app === "live") await name.waitFor();
+      else await panel.getByText("Profile settings", { exact: true }).first().waitFor();
+      await page.keyboard.press("Tab");
+      const skip = page.getByRole("button", { name: "Skip to content" });
+      assert.ok(await skip.evaluate((el) => el === document.activeElement), "first Tab reaches Skip to content");
+      await page.keyboard.press("Enter");
+      const pane = width === 320 ? panel : page.locator("main.workspace");
+      assert.ok(await pane.evaluate((el) => el === document.activeElement), "skip focuses the visible pane");
+      await page.keyboard.press("Tab");
+      assert.ok(await page.locator("main.workspace :focus, aside.inspector :focus").count());
+      if (app === "live" && width === 320) {
+        await name.fill("Unsaved profile name");
+        await skip.press("Enter");
+        assert.ok(await panel.evaluate((el) => el === document.activeElement));
+        assert.equal(await name.inputValue(), "Unsaved profile name");
+      }
+      assert.equal(page.url(), url);
+    }
+  });
+
   test(`${app} Finder keeps candidate keys in the search input`, async (t) => {
     const page = await browser.newPage();
     t.after(() => page.close());
