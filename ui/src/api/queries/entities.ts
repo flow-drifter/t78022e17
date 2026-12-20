@@ -263,6 +263,8 @@ export function refreshConfig(qc: ReturnType<typeof useQueryClient>, kind?: Enti
   if (!kind || kind === "profiles") {
     void qc.invalidateQueries({ queryKey: ["devices"] });
     void qc.invalidateQueries({ queryKey: ["logs", "item"] });
+    void qc.invalidateQueries({ queryKey: ["allow-grants"] });
+    void qc.invalidateQueries({ queryKey: [...qk.tempAllows, "grants"] });
   }
   // Saving a preset upstream group creates or updates its owned member upstreams on Core.
   if (kind === "upstream-groups") {

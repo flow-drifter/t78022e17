@@ -58,7 +58,7 @@ import { LivePermanentRule } from "./permanent-rule";
 import { useLiveSession } from "./provider";
 import { shouldSelectLiveRow } from "./helpers";
 import { ReadErrorNote } from "./read-note";
-import { describeGrantState } from "./temporary-allow";
+import { describeGrantState, useGrantExpiryNow } from "./temporary-allow";
 import { ClippedRangeNote, RangeErrorNote } from "./time-range";
 import {
   decodeClientKey,
@@ -1071,6 +1071,15 @@ export function LiveClientInspector({
     () => (row ? (grantsQuery.data ?? []).filter((g) => matchesDeviceGrant(row, g)) : []),
     [grantsQuery.data, row],
   );
+  const allowAsOfMs = useGrantExpiryNow(
+    deviceGrants,
+    Math.max(grantsQuery.dataUpdatedAt, allowsQuery.dataUpdatedAt),
+    () => {
+      void grantsQuery.refetch();
+      void allowsQuery.refetch();
+    },
+    deviceAllows.map((a) => a.expires_at),
+  );
   const edgeWrites = useMemo(
     () => (resolvedEdge ? (writesQuery.data ?? []).filter((w) => w.edge === resolvedEdge) : []),
     [writesQuery.data, resolvedEdge],
@@ -1148,7 +1157,7 @@ export function LiveClientInspector({
       <ClientAllowsSection
         allows={deviceAllows}
         grants={deviceGrants}
-        asOfMs={Math.max(grantsQuery.dataUpdatedAt, allowsQuery.dataUpdatedAt)}
+        asOfMs={allowAsOfMs}
         edgeOffline={edgeOffline}
         allowsState={{
           isPending: allowsQuery.isPending,

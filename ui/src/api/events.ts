@@ -178,6 +178,33 @@ export function resync(qc: QueryClient, replaced = false) {
 export const isReplaced = (ev: UiEvent) => ev.type === "resync" && (ev.data as { replaced?: unknown } | null)?.replaced === true;
 
 /**
+ * Whether a `temp_allow` event concerns an `["allow-grants", params]` query: matches when the
+ * query's edge is listed, or when the event is truncated or has no edge filter.
+ */
+export function allowGrantsChanged(key: readonly unknown[], ev: Partial<TempAllowEvent>): boolean {
+  const params = key[1];
+  const edge = params && typeof params === "object" ? (params as { edge?: unknown }).edge : undefined;
+  if (typeof edge !== "string" || edge.length === 0 || ev.edges_truncated !== false || !Array.isArray(ev.edges)) {
+    return true;
+  }
+  return ev.edges.includes(edge);
+}
+
+/**
+ * Whether a `temp_allow` event can alter an open query detail's live `temporary_allow`
+ * eligibility preview (`["logs", "item", id]`): only blocked records on an affected edge (or when
+ * event edges are truncated / record data isn't cached yet).
+ */
+export function logRecordTempAllowChanged(data: unknown, ev: Partial<TempAllowEvent>): boolean {
+  if (ev.edges_truncated !== false || !Array.isArray(ev.edges)) return true;
+  if (!data || typeof data !== "object") return true;
+  const rec = data as { edge?: unknown; decision?: unknown };
+  if (typeof rec.edge !== "string") return true;
+  if (typeof rec.decision === "string" && rec.decision !== "block") return false;
+  return ev.edges.includes(rec.edge);
+}
+
+/**
  * Whether a `temp_allow` event (coalesced: the edges whose allows changed since the previous one)
  * concerns a device's temporary-allows list (qk.tempAllows: `[…, state, edge, device]`): when the
  * event names its edge, or names only some of the edges.
@@ -333,6 +360,7 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       inv(qk.config("feed-providers"));
       inv(["lookup-providers"]);
       inv(["allow-grants"]);
+      inv([...qk.tempAllows, "grants"]);
       inv(qk.settings);
       inv(qk.attention);
       inv(["queues"]);
@@ -373,10 +401,11 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
     case "temp_allow": {
       // Allows changed on these edges (ingested from their logs, a revoke requested or
       // acknowledged, a reported expiry passed): the lists that show them read again, and the
-      // device and profile views, which list their allows (core's TempAllowEvent says so).
+      // device, profile, and open blocked-query views refresh their grants and eligibility.
       const d = (ev.data ?? {}) as Partial<TempAllowEvent>;
       stale.push({ queryKey: qk.tempAllows, predicate: (q) => tempAllowsChanged(q.queryKey, d) });
-      inv(["allow-grants"]);
+      stale.push({ queryKey: ["allow-grants"], predicate: (q) => allowGrantsChanged(q.queryKey, d) });
+      stale.push({ queryKey: ["logs", "item"], predicate: (q) => logRecordTempAllowChanged(q.state.data, d) });
       inv(qk.querySummary);
       break;
     }
