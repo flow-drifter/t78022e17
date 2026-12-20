@@ -24,7 +24,7 @@
 //! - **Review:** each new feed is marked (`feed_state.added_pending`) in the same transaction,
 //!   and [`announce`] raises its `feed_added` (and the provider's "skipped past the cap" alert)
 //!   and clears the mark in one transaction, so a crash between the two loses no alert. A
-//!   `feed_added` dropped at an alert cap keeps its mark: the next [`announce`] raises it again.
+//!   `feed_added` dropped at an alert cap keeps its mark: the next [`announce`] tries again.
 //!   [`resolve_reviewed`] resolves `feed_added` once the feed joins a bundle, is disabled or is
 //!   deleted.
 
@@ -742,7 +742,7 @@ pub async fn announce(state: &SharedState) {
                 };
                 // Dropped at an alert cap: the mark stays, so a later pass announces the feed
                 // once there is room. Every new `feed_added` of this pass meets the same caps, so
-                // the rest wait too, each counted as dropped once per pass, not once per feed.
+                // the rest wait too: a pass counts one drop, not one per waiting feed.
                 if alerts.raise_in(&tx, &spec, &mut ch)?.is_none() {
                     break;
                 }
