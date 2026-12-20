@@ -2125,7 +2125,7 @@ test("Import PEM is in the keyboard path for standalone and nested trust stores"
   page.on("filechooser", (chooser) => choosers.push(chooser));
   for (const nested of [false, true]) {
     await page.goto(liveURL + (nested ? "/upstreams" : "/stores"));
-    await page.getByRole("button", { name: nested ? "New upstream" : "New trust store" }).click();
+    await page.getByRole(nested ? "button" : "link", { name: nested ? "New upstream" : "New trust store" }).click();
     const parent = page.getByRole("dialog", { name: "New upstream" });
     if (nested) {
       await parent.getByLabel("Name", { exact: true }).fill("Unsaved upstream");
