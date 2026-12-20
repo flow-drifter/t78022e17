@@ -688,6 +688,7 @@ async fn bundle_cold_share_follows_the_last_24_hours_of_blocks() {
         a.details["feeds"],
         json!([{"feed": "f-cold", "cold_blocks": 2, "share": 0.02}])
     );
+    assert_eq!(a.details["more_feeds"], 0);
     assert_eq!(a.details["unattributed_cold_blocks"], 1);
     assert!(
         c.state

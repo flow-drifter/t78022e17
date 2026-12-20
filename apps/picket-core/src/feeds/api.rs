@@ -3737,10 +3737,12 @@ async fn review_queue(State(s): State<SharedState>) -> ApiResult<Json<Vec<Review
         .read(|c| {
             let mut st = c.prepare(
                 "SELECT a.feed_id, f.name, f.provider_id, f.file, a.id, a.first_seen FROM alerts a JOIN feeds f ON f.id = a.feed_id
-                 WHERE a.kind = 'feed_added' AND a.state = 'open' ORDER BY a.first_seen, a.id LIMIT 1000",
+                 WHERE a.kind = 'feed_added' AND a.state = 'open' ORDER BY a.first_seen, a.id LIMIT ?1",
             )?;
+            // One open `feed_added` per existing feed, so the feed limit holds them all.
+            let max = crate::config::validate::max_entities(crate::config::EntityKind::Feed);
             let v = st
-                .query_map([], |r| {
+                .query_map([max], |r| {
                     Ok(ReviewItem {
                         feed: r.get(0)?,
                         name: r.get(1)?,

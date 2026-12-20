@@ -44,8 +44,12 @@ pub const SHARE_LIMIT: f64 = 0.01;
 pub const WINDOW: jiff::SignedDuration = jiff::SignedDuration::from_hours(24);
 /// How often the share is checked.
 pub const EVERY: Duration = Duration::from_secs(3600);
-/// Most feeds one bundle's details list (README §2 Bounded; a bundle has far fewer).
-const MAX_FEEDS: i64 = 2_000;
+/// Most feeds tallied for one bundle in one partition, those with the most cold blocks: every
+/// feed at the feed limit.
+const MAX_FEEDS: usize = crate::config::validate::max_entities(crate::config::EntityKind::Feed);
+/// Most feeds one bundle's details list, those with the most cold blocks first; `more_feeds`
+/// counts the rest. A hundred entries stay far below the alert engine's 64 KiB details bound.
+pub const LISTED_FEEDS: usize = 100;
 
 /// "Is this a cold block": `reason.cold` true, read only from valid JSON.
 const COLD: &str = "(CASE WHEN json_valid(e.reason_json) THEN json_extract(e.reason_json, '$.cold') END) = 1";
@@ -99,7 +103,7 @@ pub fn tally_partition(
                SELECT DISTINCT e.edge_id, e.boot, e.seq, json_extract(m.value, '$.feed') AS f
                FROM events e, attribution a, {DECISIVE}
                WHERE {window} AND {COLD} AND {decisive})
-             WHERE f IS NOT NULL GROUP BY f LIMIT ?4"
+             WHERE f IS NOT NULL GROUP BY f ORDER BY count(*) DESC, f LIMIT ?4"
         ))?;
         let rows = st.query_map(params![b, from, to, MAX_FEEDS], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
@@ -120,7 +124,8 @@ pub fn tally_partition(
     Ok(())
 }
 
-/// The details of a bundle's alert: the counts, the share, and each deciding feed's share.
+/// The details of a bundle's alert: the counts, the share, and the share of the
+/// [`LISTED_FEEDS`] deciding feeds with the most cold blocks.
 pub fn details(bundle: &str, t: &Tally) -> serde_json::Value {
     let share = |n: i64| {
         if t.blocks > 0 {
@@ -138,7 +143,8 @@ pub fn details(bundle: &str, t: &Tally) -> serde_json::Value {
         "cold_blocks": t.cold,
         "share": share(t.cold),
         "limit": SHARE_LIMIT,
-        "feeds": feeds.iter().map(|(f, n)| json!({"feed": f, "cold_blocks": n, "share": share(**n)})).collect::<Vec<_>>(),
+        "feeds": feeds.iter().take(LISTED_FEEDS).map(|(f, n)| json!({"feed": f, "cold_blocks": n, "share": share(**n)})).collect::<Vec<_>>(),
+        "more_feeds": feeds.len().saturating_sub(LISTED_FEEDS),
         "unattributed_cold_blocks": (t.cold - t.attributed).max(0),
     })
 }
@@ -386,4 +392,35 @@ pub fn schedule(state: SharedState) -> tokio::task::JoinHandle<()> {
             heavy.submit(Priority::P3, Box::new(ColdShareJob::new(st.clone())));
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn details_list_the_feeds_with_the_most_cold_blocks() {
+        // Every feed at the feed limit, with the longest ids and counts there are; the later the
+        // id, the more cold blocks, so the list's order is not the ids'.
+        let feeds = MAX_FEEDS;
+        let mut t = Tally {
+            blocks: i64::MAX,
+            cold: i64::MAX,
+            attributed: i64::MAX,
+            ..Tally::default()
+        };
+        for i in 0..feeds {
+            t.feeds.insert(format!("{i:0>64}"), i64::MAX - (feeds - i) as i64);
+        }
+        let d = details("b", &t);
+        assert!(d.to_string().len() < 64 * 1024, "{} bytes", d.to_string().len());
+        let listed = d["feeds"].as_array().unwrap();
+        assert_eq!(listed.len(), LISTED_FEEDS);
+        assert_eq!(listed[0]["feed"], format!("{:0>64}", feeds - 1));
+        assert_eq!(
+            listed[LISTED_FEEDS - 1]["feed"],
+            format!("{:0>64}", feeds - LISTED_FEEDS)
+        );
+        assert_eq!(d["more_feeds"], feeds - LISTED_FEEDS);
+    }
 }
