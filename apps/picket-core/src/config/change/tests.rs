@@ -884,3 +884,157 @@ fn profile_edit_and_delete_clean_up_generated_trial_bundles_atomically() {
     assert_eq!(diff_of(&c, "tb-other")["op"], "delete");
     assert_eq!(diff_of(&c, "tb-other")["before"]["trial_profile"], "other");
 }
+
+#[test]
+fn bundle_delete_recreate_and_trial_cleanup_clear_guardrail_rows() {
+    let (_dir, mut c) = db();
+    let set_trial = SaveOpts {
+        set_trial_profile: true,
+        ..SaveOpts::default()
+    };
+    ok(
+        &mut c,
+        EntityKind::Feed,
+        Op::Create(json!({"id": "f1", "name": "F1", "format": "plain"})),
+    );
+    for bid in ["b1", "keep"] {
+        ok(
+            &mut c,
+            EntityKind::Bundle,
+            Op::Create(json!({"id": bid, "name": bid, "purpose": "block", "feeds": [{"feed": "f1"}]})),
+        );
+    }
+    for (bid, owner) in [
+        ("tb-unused", "kids"),
+        ("tb-shared", "kids"),
+        ("tb-other", "other"),
+    ] {
+        run(
+            &mut c,
+            EntityKind::Bundle,
+            Op::Create(json!({
+                "id": bid,
+                "name": bid,
+                "purpose": "block",
+                "feeds": [{"feed": "f1"}],
+                "trial_profile": owner,
+            })),
+            set_trial,
+        )
+        .unwrap();
+    }
+    ok(
+        &mut c,
+        EntityKind::Profile,
+        Op::Create(json!({
+            "id": "other",
+            "name": "Other",
+            "block": ["tb-shared"],
+            "trial_bundles": ["tb-other"],
+        })),
+    );
+    ok(
+        &mut c,
+        EntityKind::Profile,
+        Op::Create(json!({
+            "id": "kids",
+            "name": "Kids",
+            "trial_bundles": ["tb-unused", "tb-shared"],
+        })),
+    );
+
+    let seed_rows = |c: &Connection, bid: &str| {
+        c.execute(
+            "INSERT INTO bundle_psl_hits(bundle_id, feed_id, rule_hash, suffix, icann, identity_json, alerted)
+             VALUES (?1, 'f1', 'h1', 'co.uk', 1, '{}', 1),
+                    (?1, 'f1', 'h2', 'duckdns.org', 0, '{}', 1)",
+            [bid],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO bundle_cancellers(bundle_id, feed_id, rule_hash, identity_json, cancelled, proven, exhaustive, sample_json, alerted)
+             VALUES (?1, 'f1', 'c1', '{}', 1, 1, 1, '[]', 1)",
+            [bid],
+        )
+        .unwrap();
+    };
+    let row_counts = |c: &Connection, bid: &str| -> (i64, i64) {
+        (
+            c.query_row(
+                "SELECT count(*) FROM bundle_psl_hits WHERE bundle_id = ?1",
+                [bid],
+                |r| r.get(0),
+            )
+            .unwrap(),
+            c.query_row(
+                "SELECT count(*) FROM bundle_cancellers WHERE bundle_id = ?1",
+                [bid],
+                |r| r.get(0),
+            )
+            .unwrap(),
+        )
+    };
+
+    for bid in ["b1", "keep", "tb-unused", "tb-shared", "tb-other", "ghost"] {
+        seed_rows(&c, bid);
+    }
+
+    // Updating an existing bundle keeps its guardrail rows.
+    ok(
+        &mut c,
+        EntityKind::Bundle,
+        Op::Update(
+            "b1".into(),
+            json!({"id": "b1", "name": "b1 renamed", "purpose": "block", "feeds": [{"feed": "f1"}]}),
+        ),
+    );
+    assert_eq!(row_counts(&c, "b1"), (2, 1));
+
+    // Deleting a bundle clears both tables for it without affecting other bundles.
+    ok(&mut c, EntityKind::Bundle, Op::Delete("b1".into()));
+    assert_eq!(row_counts(&c, "b1"), (0, 0));
+    assert_eq!(row_counts(&c, "keep"), (2, 1));
+
+    // Creating a bundle with leftover rows under its id starts clean.
+    ok(
+        &mut c,
+        EntityKind::Bundle,
+        Op::Create(json!({"id": "ghost", "name": "Ghost", "purpose": "block", "feeds": [{"feed": "f1"}]})),
+    );
+    assert_eq!(row_counts(&c, "ghost"), (0, 0));
+    assert_eq!(row_counts(&c, "keep"), (2, 1));
+
+    // A failed profile update leaves generated trial bundles and their guardrail rows intact.
+    let err = run(
+        &mut c,
+        EntityKind::Profile,
+        Op::Update(
+            "kids".into(),
+            json!({"id": "kids", "name": "Kids", "block": ["missing"], "trial_bundles": []}),
+        ),
+        SaveOpts::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, CoreError::Validation(_)), "{err}");
+    assert_eq!(row_counts(&c, "tb-unused"), (2, 1));
+    assert_eq!(row_counts(&c, "tb-shared"), (2, 1));
+
+    // Dropping generated trial bundles on profile update clears rows for retired ones only.
+    ok(
+        &mut c,
+        EntityKind::Profile,
+        Op::Update(
+            "kids".into(),
+            json!({"id": "kids", "name": "Kids", "trial_bundles": []}),
+        ),
+    );
+    assert_eq!(row_counts(&c, "tb-unused"), (0, 0));
+    assert_eq!(row_counts(&c, "tb-shared"), (2, 1));
+    assert_eq!(row_counts(&c, "tb-other"), (2, 1));
+
+    // Deleting the owning profile clears rows for its unused trial bundle and keeps shared ones.
+    ok(&mut c, EntityKind::Profile, Op::Delete("other".into()));
+    assert_eq!(row_counts(&c, "tb-other"), (0, 0));
+    assert_eq!(row_counts(&c, "tb-shared"), (2, 1));
+    assert_eq!(row_counts(&c, "keep"), (2, 1));
+}

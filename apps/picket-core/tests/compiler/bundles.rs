@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 
 use common::bundles::*;
 use common::{Core, start_core};
-use picket_core::compiler::guard::cancel_key;
-use reqwest::Method;
+use picket_core::compiler::guard::{cancel_key, psl_private_key};
+use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
 async fn core() -> Core {
@@ -2921,6 +2921,338 @@ async fn public_suffix_splits_icann_warnings_from_private_info() {
 
     let (st, _) = get(&c, "/bundles/ps1/public-suffixes?section=invalid").await;
     assert_eq!(st, 400);
+}
+
+/// Calls `POST /alerts/{id}/reopen` and returns its status code.
+async fn reopen_alert(c: &Core, id: i64) -> StatusCode {
+    ui(c, Method::POST, &format!("/alerts/{id}/reopen"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .status()
+}
+
+/// #1358: hand-resolved ICANN and private public-suffix alerts stay reopenable while their
+/// causes remain unchanged, clear `resolved_by_hand` (refusing reopen) once their last cause
+/// disappears (each section independently with no other section's rows present), and also clear
+/// on bundle deletion/retirement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hand_resolved_public_suffix_alerts_clear_when_their_last_cause_goes() {
+    let c = core().await;
+    manual_feed(&c, "ps", json!({})).await;
+    put_entity(
+        &c,
+        "bundles",
+        "ps2",
+        json!({"id": "ps2", "name": "ps2", "feeds": [{"feed": "ps"}]}),
+    )
+    .await;
+
+    let icann_key = psl_key("ps2", "ps");
+    let private_key = psl_private_key("ps2", "ps");
+
+    // 1. ICANN-only: unchanged cause stays hand-resolved and reopenable; removing the last ICANN
+    // suffix (leaving zero `bundle_psl_hits` rows for the feed) clears `resolved_by_hand`.
+    save(&c, "ps", "||co.uk^\n||fine.example^\n").await;
+    build(&c, "ps2").await.unwrap();
+    assert!(is_open(&alert_of(&c, &icann_key).await));
+    resolve_by_hand(&c, &icann_key).await;
+
+    save(&c, "ps", "||co.uk^\n||fine.example^\n||other.example^\n").await;
+    build(&c, "ps2").await.unwrap();
+    let icann = alert_of(&c, &icann_key).await;
+    assert!(!is_open(&icann) && icann.resolved_by_hand, "{icann:?}");
+    assert_eq!(reopen_alert(&c, icann.id).await, StatusCode::OK);
+    assert!(is_open(&alert_of(&c, &icann_key).await));
+
+    resolve_by_hand(&c, &icann_key).await;
+    save(&c, "ps", "||fine.example^\n").await;
+    build(&c, "ps2").await.unwrap();
+    let icann = alert_of(&c, &icann_key).await;
+    assert!(!is_open(&icann) && !icann.resolved_by_hand, "{icann:?}");
+    assert_eq!(reopen_alert(&c, icann.id).await, StatusCode::CONFLICT);
+    assert_eq!(get(&c, "/bundles/ps2/public-suffixes").await.1["total"], 0);
+
+    // 2. Private-only: unchanged cause stays hand-resolved and reopenable; removing the last
+    // private suffix (leaving zero `bundle_psl_hits` rows for the feed) clears `resolved_by_hand`.
+    save(&c, "ps", "||duckdns.org^\n||fine.example^\n").await;
+    build(&c, "ps2").await.unwrap();
+    assert!(is_open(&alert_of(&c, &private_key).await));
+    resolve_by_hand(&c, &private_key).await;
+
+    save(&c, "ps", "||duckdns.org^\n||fine.example^\n||other.example^\n").await;
+    build(&c, "ps2").await.unwrap();
+    let priv_alert = alert_of(&c, &private_key).await;
+    assert!(
+        !is_open(&priv_alert) && priv_alert.resolved_by_hand,
+        "{priv_alert:?}"
+    );
+    assert_eq!(reopen_alert(&c, priv_alert.id).await, StatusCode::OK);
+    assert!(is_open(&alert_of(&c, &private_key).await));
+
+    resolve_by_hand(&c, &private_key).await;
+    save(&c, "ps", "||fine.example^\n").await;
+    build(&c, "ps2").await.unwrap();
+    let priv_alert = alert_of(&c, &private_key).await;
+    assert!(
+        !is_open(&priv_alert) && !priv_alert.resolved_by_hand,
+        "{priv_alert:?}"
+    );
+    assert_eq!(reopen_alert(&c, priv_alert.id).await, StatusCode::CONFLICT);
+    assert_eq!(get(&c, "/bundles/ps2/public-suffixes").await.1["total"], 0);
+
+    // 3. Both sections present: removing only ICANN clears ICANN while leaving the unchanged
+    // private alert hand-resolved; retiring a deleted bundle clears both hand-resolved alerts.
+    save(&c, "ps", "||co.uk^\n||duckdns.org^\n").await;
+    build(&c, "ps2").await.unwrap();
+    assert!(is_open(&alert_of(&c, &icann_key).await));
+    assert!(is_open(&alert_of(&c, &private_key).await));
+    resolve_by_hand(&c, &icann_key).await;
+    resolve_by_hand(&c, &private_key).await;
+
+    save(&c, "ps", "||duckdns.org^\n").await;
+    build(&c, "ps2").await.unwrap();
+    let icann = alert_of(&c, &icann_key).await;
+    let priv_alert = alert_of(&c, &private_key).await;
+    assert!(!is_open(&icann) && !icann.resolved_by_hand, "{icann:?}");
+    assert_eq!(reopen_alert(&c, icann.id).await, StatusCode::CONFLICT);
+    assert!(
+        !is_open(&priv_alert) && priv_alert.resolved_by_hand,
+        "{priv_alert:?}"
+    );
+
+    save(&c, "ps", "||co.uk^\n||duckdns.org^\n").await;
+    build(&c, "ps2").await.unwrap();
+    assert!(is_open(&alert_of(&c, &icann_key).await));
+    assert!(!is_open(&alert_of(&c, &private_key).await));
+    resolve_by_hand(&c, &icann_key).await;
+
+    let r = ui(&c, Method::DELETE, "/bundles/ps2")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    wait(
+        "hand-resolved public-suffix alerts to clear on retirement",
+        || async {
+            let icann = alert_of(&c, &icann_key).await;
+            let priv_alert = alert_of(&c, &private_key).await;
+            !is_open(&icann)
+                && !icann.resolved_by_hand
+                && !is_open(&priv_alert)
+                && !priv_alert.resolved_by_hand
+        },
+    )
+    .await;
+    assert_eq!(
+        reopen_alert(&c, alert_of(&c, &icann_key).await.id).await,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        reopen_alert(&c, alert_of(&c, &private_key).await.id).await,
+        StatusCode::CONFLICT
+    );
+}
+
+/// #1358: reusing a bundle id before `retire` runs starts clean without inheriting the old
+/// incarnation's `bundle_psl_hits` (ICANN and private) or `bundle_cancellers` rows, and a late
+/// `retire` for the old incarnation leaves the new incarnation's rows and alerts intact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reused_bundle_id_clears_guardrail_rows_and_survives_late_retirement() {
+    use picket_core::compiler::{BuildCx, BuildEvent, store as cstore};
+    use picket_core::config::model::EntityKind;
+    use picket_core::config::store::{self as cfg_store, Actor, Op, SaveOpts};
+
+    let c = core().await;
+    for f in ["pa", "ca", "cb", "clean"] {
+        manual_feed(&c, f, json!({})).await;
+    }
+    save(&c, "pa", "||co.uk^\n||duckdns.org^\n").await;
+    save(&c, "ca", "||ads.example^\n").await;
+    save(&c, "cb", "@@||ads.example^\n").await;
+    save(&c, "clean", "||safe.example^\n").await;
+
+    let full_body = json!({
+        "id": "re1",
+        "name": "re1",
+        "feeds": [{"feed": "pa"}, {"feed": "ca"}, {"feed": "cb"}],
+    });
+    put_entity(&c, "bundles", "re1", full_body.clone()).await;
+    build(&c, "re1").await.unwrap();
+
+    let icann_key = psl_key("re1", "pa");
+    let private_key = psl_private_key("re1", "pa");
+    let cancel = cancel_key("re1", "cb");
+    assert_eq!(get(&c, "/bundles/re1/public-suffixes").await.1["total"], 2);
+    assert_eq!(get(&c, "/bundles/re1/cancellations").await.1["total"], 1);
+    for k in [&icann_key, &private_key, &cancel] {
+        assert!(is_open(&alert_of(&c, k).await), "{k}");
+        resolve_by_hand(&c, k).await;
+        let a = alert_of(&c, k).await;
+        assert!(!is_open(&a) && a.resolved_by_hand, "{a:?}");
+    }
+
+    let incarnation_of = |c: &Core| {
+        let db = c.state.db.clone();
+        async move {
+            db.read(|db| Ok::<_, anyhow::Error>(cstore::incarnation(db, "re1")?.unwrap()))
+                .await
+                .unwrap()
+        }
+    };
+    let wait_incarnation_built = |c: &Core, inc: i64, generation: u64| {
+        let state = c.state.clone();
+        async move {
+            let mut signals = common::wait::Signals::of(&state);
+            signals
+                .until("recreated bundle incarnation to build", || async {
+                    if state.compiler.config_seen() < generation || state.compiler.busy("re1") {
+                        return false;
+                    }
+                    state
+                        .db
+                        .read(|db| Ok::<_, anyhow::Error>(cstore::build_row(db, "re1")?))
+                        .await
+                        .unwrap()
+                        .is_some_and(|r| r.incarnation == inc && r.status == "ok")
+                })
+                .await;
+        }
+    };
+    let delete_and_recreate = |c: &Core, expected_old_inc: i64, body: Value| {
+        let modules = c.state.config.modules.clone();
+        let clock = c.state.clock.clone();
+        let cfg = c.state.config.clone();
+        async move {
+            let (psl_after_del, cancel_after_del, old_build_inc, new_inc) = cfg
+                .change(move |tx| {
+                    let now = clock.now();
+                    let actor = Actor::cli();
+                    cfg_store::apply_selected(
+                        tx,
+                        now,
+                        EntityKind::Bundle,
+                        Op::Delete("re1".into()),
+                        &actor,
+                        SaveOpts::default(),
+                        &modules,
+                    )?;
+                    let psl_after_del: i64 = tx.query_row(
+                        "SELECT count(*) FROM bundle_psl_hits WHERE bundle_id = 're1'",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    let cancel_after_del: i64 = tx.query_row(
+                        "SELECT count(*) FROM bundle_cancellers WHERE bundle_id = 're1'",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    let old_build_inc = cstore::build_row(tx, "re1")?.map(|r| r.incarnation);
+                    cfg_store::apply_selected(
+                        tx,
+                        now,
+                        EntityKind::Bundle,
+                        Op::Create(body),
+                        &actor,
+                        SaveOpts::default(),
+                        &modules,
+                    )?;
+                    let new_inc = cstore::incarnation(tx, "re1")?.unwrap();
+                    Ok((psl_after_del, cancel_after_del, old_build_inc, new_inc))
+                })
+                .await
+                .unwrap();
+            assert_eq!((psl_after_del, cancel_after_del), (0, 0));
+            // Old incarnation's build row is still present: retire hasn't run yet.
+            assert_eq!(old_build_inc, Some(expected_old_inc));
+            assert_ne!(new_inc, expected_old_inc);
+            new_inc
+        }
+    };
+
+    let inc1 = incarnation_of(&c).await;
+
+    // Delete and immediately recreate `re1` with the same feeds before `retire` runs.
+    // The new incarnation must not inherit `inc1`'s `alerted = 1` rows, so all three alerts raise.
+    let inc2 = delete_and_recreate(&c, inc1, full_body).await;
+    let generation = *c.state.config.subscribe().borrow();
+    wait_incarnation_built(&c, inc2, generation).await;
+    for k in [&icann_key, &private_key, &cancel] {
+        let a = alert_of(&c, k).await;
+        assert!(
+            is_open(&a) && !a.resolved_by_hand,
+            "new incarnation raises {k}: {a:?}"
+        );
+    }
+    assert_eq!(get(&c, "/bundles/re1/public-suffixes").await.1["total"], 2);
+    assert_eq!(get(&c, "/bundles/re1/cancellations").await.1["total"], 1);
+
+    // Late `retire` for `inc1`: incarnation protection leaves `inc2`'s build, rows and alerts intact.
+    let mut events = c.state.compiler.events();
+    let cx = BuildCx::of(&c.state);
+    picket_core::compiler::retire(&cx, "re1", Some(inc1))
+        .await
+        .unwrap();
+    while let Ok(ev) = events.try_recv() {
+        assert!(
+            !matches!(ev, BuildEvent::Retired { ref bundle } if bundle == "re1"),
+            "late retire for inc1 must not retire inc2: {ev:?}"
+        );
+    }
+    let row = c
+        .state
+        .db
+        .read(|db| Ok::<_, anyhow::Error>(cstore::build_row(db, "re1")?))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((row.incarnation, row.status.as_str()), (inc2, "ok"));
+    assert_eq!(get(&c, "/bundles/re1/public-suffixes").await.1["total"], 2);
+    assert_eq!(get(&c, "/bundles/re1/cancellations").await.1["total"], 1);
+    for k in [&icann_key, &private_key, &cancel] {
+        assert!(is_open(&alert_of(&c, k).await), "late retire kept {k} open");
+    }
+
+    // Resolve all three by hand, then delete and recreate `re1` with a clean feed before `retire`.
+    // The new incarnation clears every hand-resolved alert and keeps no stale guardrail rows.
+    for k in [&icann_key, &private_key, &cancel] {
+        resolve_by_hand(&c, k).await;
+    }
+    let inc3 = delete_and_recreate(
+        &c,
+        inc2,
+        json!({"id": "re1", "name": "re1", "feeds": [{"feed": "clean"}]}),
+    )
+    .await;
+    let generation = *c.state.config.subscribe().borrow();
+    wait_incarnation_built(&c, inc3, generation).await;
+    assert_eq!(get(&c, "/bundles/re1/public-suffixes").await.1["total"], 0);
+    assert_eq!(get(&c, "/bundles/re1/cancellations").await.1["total"], 0);
+    for k in [&icann_key, &private_key, &cancel] {
+        let a = alert_of(&c, k).await;
+        assert!(!is_open(&a) && !a.resolved_by_hand, "{k}: {a:?}");
+        assert_eq!(reopen_alert(&c, a.id).await, StatusCode::CONFLICT);
+    }
+    let mut events = c.state.compiler.events();
+    picket_core::compiler::retire(&cx, "re1", Some(inc2))
+        .await
+        .unwrap();
+    while let Ok(ev) = events.try_recv() {
+        assert!(
+            !matches!(ev, BuildEvent::Retired { ref bundle } if bundle == "re1"),
+            "late retire for inc2 must not retire inc3: {ev:?}"
+        );
+    }
+    let row = c
+        .state
+        .db
+        .read(|db| Ok::<_, anyhow::Error>(cstore::build_row(db, "re1")?))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((row.incarnation, row.status.as_str()), (inc3, "ok"));
 }
 
 /// Stops `c` and starts a core on a copy of its data directory.
