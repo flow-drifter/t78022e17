@@ -1373,3 +1373,84 @@ async fn sustained_fw_ack_late_raises_dedupes_recovers_and_tracks_edges_independ
     heartbeats_done(&mut events, 1).await;
     assert!(!alert_open(&c, &key_a).await, "gap jump must not raise");
 }
+
+/// #1410: an edge that reconnects after a gateway reboot reports `unifi_assignment`
+/// (`unverifiable`) and `unifi_controller` before its clock synchronises, its wall clock far
+/// behind core's. Core counts each delay from how long the edge says the condition has held, not
+/// from the edge's clock, so neither alert fires before its minute. One that lasts is raised.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_skewed_edge_clock_never_skips_a_condition_delay() {
+    let start = Timestamp::now();
+    let time = picket_core::clock::ManualTime::starting_at(start);
+    let c = common::start_core_at(plain(), &time).await;
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let behind = jiff::SignedDuration::from_mins(10);
+    let held = jiff::SignedDuration::from_secs(5);
+    let conds = |edge_now: Timestamp, held: jiff::SignedDuration| {
+        json!([
+            {"kind": "unifi_assignment", "key": "unverifiable", "since": ts(edge_now - held)},
+            {"kind": "unifi_controller", "key": "unreachable", "since": ts(edge_now - held),
+             "detail": {"detail": "connection refused"}},
+        ])
+    };
+    // The hello, by an edge clock ten minutes behind: each has held five seconds.
+    let mut h = hello("b1");
+    h["ts"] = json!(ts(start - behind));
+    h["conditions"] = conds(start - behind, held);
+    let (mut ws, _) = a.session(h).await;
+    assert!(eventually(|| async { c.state.edges.hub.live(&a.id).conditions.len() == 2 }).await);
+    let assignment = format!("edge_unifi_assignment:{}:unverifiable", a.id);
+    let controller = format!("edge_unifi_controller:{}:unreachable", a.id);
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    assert!(!alert_open(&c, &assignment).await, "held 5 s of its 60");
+    assert!(!alert_open(&c, &controller).await, "held 5 s of its 60");
+    // The edge's clock has synchronised: its `since` is dated from how long each has held
+    // (25 s), on the corrected clock.
+    time.advance(Duration::from_secs(20));
+    let edge_now = time.now();
+    let mut hb = heartbeat("b1", edge_now, 25_000, 0);
+    hb["conditions"] = conds(edge_now, jiff::SignedDuration::from_secs(25));
+    send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    assert!(
+        eventually(|| async {
+            c.state
+                .edges
+                .hub
+                .live(&a.id)
+                .heartbeat
+                .as_ref()
+                .is_some_and(|h| h.up_ms == 25_000)
+        })
+        .await
+    );
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    assert!(!alert_open(&c, &assignment).await, "held 25 s of its 60");
+    assert!(!alert_open(&c, &controller).await, "held 25 s of its 60");
+    // Past its minute, a refusal that lasts is raised, as critical.
+    time.advance(Duration::from_secs(40));
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    assert!(alert_open(&c, &assignment).await, "held 65 s");
+    assert!(alert_open(&c, &controller).await, "held 65 s");
+    let al = c.state.alerts.get_by_key(&assignment).await.unwrap().unwrap();
+    assert_eq!(al.severity, picket_core::alerts::Severity::Critical);
+}
+
+/// #1410: `edge_unifi_assignment` waits a minute by default, and a delay set in
+/// `alerts.delays` replaces it: 0 raises a refusal at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_unifi_assignment_delay_set_to_zero_raises_at_once() {
+    let c = common::start_core(plain()).await;
+    let r = common::feeds::ui(&c, reqwest::Method::PUT, "/settings")
+        .json(&json!({"alerts": {"delays": {"edge_unifi_assignment": "0s"}}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), reqwest::StatusCode::OK);
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let mut h = hello("b1");
+    h["conditions"] = json!([{"kind": "unifi_assignment", "key": "missing", "since": ts(Timestamp::now())}]);
+    let (_ws, _) = a.session(h).await;
+    let key = format!("edge_unifi_assignment:{}:missing", a.id);
+    assert!(eventually(|| alert_open(&c, &key)).await);
+}

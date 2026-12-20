@@ -35,7 +35,7 @@ use crate::edge_api::api::{BODY_DEADLINE, BodyError, error, read_capped, refused
 use crate::error::CoreError;
 use crate::state::SharedState;
 
-/// The alert a failed or incomplete read raises, per edge; a complete read resolves it.
+/// The alert a read core refuses to store raises, per edge; a complete read resolves it.
 pub const READ_FAILED: &str = "unifi_read_failed";
 
 pub(super) const NO_CONTROLLER: &str = "no_controller";
@@ -784,19 +784,25 @@ fn record_read_alert(
     ch: &mut crate::alerts::Changes,
 ) -> Result<(), CoreError> {
     let key = format!("{READ_FAILED}:{}", ctx.edge);
-    let error = match (&inv.error, inv.complete, reject) {
-        (None, true, RejectReason::None) => None,
-        (None, true, RejectReason::CapabilityLost) => Some((
+    // A read carrying the controller's error leaves the alert as it is: the edge holds that
+    // error as its `unifi_controller` condition, whose delay lets a controller still starting
+    // up retry without an alert. That covers the lasting errors too (`multi_site_unsupported`,
+    // `truncated`): one alert per cause, raised after that delay. Nor does such a read resolve
+    // an open alert: only a complete read shows the reads work again. (An incomplete read
+    // always names its error: `Inventory::check` refuses one that doesn't.)
+    if inv.error.is_some() || !inv.complete {
+        return Ok(());
+    }
+    let error = match reject {
+        RejectReason::None => None,
+        RejectReason::CapabilityLost => Some((
             CAPABILITY_LOST,
-            "the read lacks client groups, device tags or adoption state that the last snapshot had; that snapshot stays in force".to_owned(),
+            "the read lacks client groups, device tags or adoption state that the last snapshot had; that snapshot stays in force",
         )),
-        (None, true, RejectReason::EmptyNetworks) => Some((
+        RejectReason::EmptyNetworks => Some((
             "empty_networks",
-            "the read returned no UniFi networks while the previous snapshot had networks; that snapshot stays in force".to_owned(),
+            "the read returned no UniFi networks while the previous snapshot had networks; that snapshot stays in force",
         )),
-        (e, _, _) => Some(e.as_ref().map_or(("incomplete", String::new()), |e| {
-            (e.code.as_str(), e.detail.clone())
-        })),
     };
     match error {
         None => {

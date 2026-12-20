@@ -70,6 +70,7 @@ pub(crate) fn hello_stamped(edge: &Edge) -> (Hello, ReportStamp) {
     let active = edge.active();
     let (interfaces, stamp) = edge.dns.interfaces.report_stamped();
     let hello = Hello {
+        ts: Timestamp::now(),
         edge_version: picket_api::release_version().to_owned(),
         arch: sysinfo::arch().to_owned(),
         os: sysinfo::os(),

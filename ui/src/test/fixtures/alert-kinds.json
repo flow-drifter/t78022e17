@@ -1048,8 +1048,8 @@
   "type": "operational",
   "delay": {
    "applicable": true,
-   "default_s": 0,
-   "effective_s": 0,
+   "default_s": 60,
+   "effective_s": 60,
    "overridden": false,
    "min_s": 0,
    "max_s": 604800,
@@ -1143,7 +1143,7 @@
  {
   "kind": "unifi_read_failed",
   "title": "UniFi controller read failed",
-  "description": "An edge sent a read of its controller that failed or was incomplete (a list over its bound, a permission or endpoint error, a controller with more than one site). Core keeps the edge's last complete snapshot; the detail names the error.",
+  "description": "An edge sent a complete read of its controller that core didn't store: it lacks client groups, device tags or adoption state the last snapshot had (`capability_lost`), or lists no networks where the last snapshot had some (`empty_networks`). A read that failed with a controller error (unreachable, refused, a list over its bound, more than one site) raises `edge_unifi_controller` instead, after its delay, and leaves this alert as it is. Core keeps the edge's last complete snapshot; the detail names the reason.",
   "area": "health",
   "type": "operational",
   "delay": {
@@ -1154,7 +1154,7 @@
    "min_s": null,
    "max_s": null,
    "measures": null,
-   "reason": "Raised, per edge, by each failed or incomplete read an edge sends."
+   "reason": "Raised, per edge, by each complete read core refuses to store for one of these reasons."
   },
   "boundary": null,
   "resolves": {

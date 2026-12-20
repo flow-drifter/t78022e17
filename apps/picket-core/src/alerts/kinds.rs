@@ -110,9 +110,11 @@ delayed_kinds! {
     // A proxy a route names can't be reached from the edge (#66): a connection the proxy drops
     // once raises nothing, a wrong `reachable_from` holds it.
     EDGE_PROXY_UNREACHABLE = "edge_proxy_unreachable", 60, EDGE_CONDITION;
-    // UniFi (#729): an edge refusing DNS is raised at once; a controller request
-    // that fails once and works on the retry ten seconds later raises nothing.
-    EDGE_UNIFI_ASSIGNMENT = "edge_unifi_assignment", 0, EDGE_CONDITION;
+    // UniFi (#729): a controller request that fails once and works on the retry ten seconds
+    // later raises nothing. An edge refusing DNS for want of a usable assignment waits a minute
+    // too: after a gateway reboot the edge holds `unverifiable` until its clock synchronises,
+    // which usually takes seconds; a refusal that lasts is still raised, as critical (#1410).
+    EDGE_UNIFI_ASSIGNMENT = "edge_unifi_assignment", 60, EDGE_CONDITION;
     EDGE_UNIFI_CONTROLLER = "edge_unifi_controller", 60, EDGE_CONDITION;
     EDGE_UNIFI_ASSIGNMENT_CONFLICT = "edge_unifi_assignment_conflict", 0, EDGE_CONDITION;
     // #729 §5: a NAT pass that fails once and works on the retry raises nothing.
@@ -780,8 +782,8 @@ pub const KINDS: &[KindDef] = &[
         O,
         H,
         "UniFi controller read failed",
-        "An edge sent a read of its controller that failed or was incomplete (a list over its bound, a permission or endpoint error, a controller with more than one site). Core keeps the edge's last complete snapshot; the detail names the error.",
-        Now("Raised, per edge, by each failed or incomplete read an edge sends."),
+        "An edge sent a complete read of its controller that core didn't store: it lacks client groups, device tags or adoption state the last snapshot had (`capability_lost`), or lists no networks where the last snapshot had some (`empty_networks`). A read that failed with a controller error (unreachable, refused, a list over its bound, more than one site) raises `edge_unifi_controller` instead, after its delay, and leaves this alert as it is. Core keeps the edge's last complete snapshot; the detail names the reason.",
+        Now("Raised, per edge, by each complete read core refuses to store for one of these reasons."),
         Event("Resolved by the next complete read."),
         NotRaised,
     ),
@@ -1618,12 +1620,13 @@ mod tests {
         // `lanca_listener_other_root` (10 min), #122's `edge_secrets_unavailable` and #56's
         // `edge_oom_killed` (at once), #248's `edge_diag_off_ssd` and `edge_spool_off_ssd`
         // (10 min), #66's `edge_proxy_unreachable` (1 min), #729's `edge_unifi_controller` and
-        // `edge_unifi_nat` (1 min), `edge_unifi_assignment` and `edge_unifi_assignment_conflict`
-        // (at once), #735's `edge_external_health_failed` and `edge_external_health_repaired`
-        // (at once), and #991's `edge_ap_guard_deploy_failed` (at once).
+        // `edge_unifi_nat` (1 min), #1410's `edge_unifi_assignment` (1 min), #729's
+        // `edge_unifi_assignment_conflict` (at once), #735's `edge_external_health_failed` and
+        // `edge_external_health_repaired` (at once), and #991's `edge_ap_guard_deploy_failed`
+        // (at once).
         let (stated, immediate): (Vec<&Delayed>, Vec<&Delayed>) =
             delayed::ALL.iter().partition(|w| w.default_s() > 0);
-        assert_eq!((stated.len(), immediate.len()), (20, 17));
+        assert_eq!((stated.len(), immediate.len()), (21, 16));
     }
 
     /// A kind resolves by its condition exactly when an edge's condition or core's watch raises

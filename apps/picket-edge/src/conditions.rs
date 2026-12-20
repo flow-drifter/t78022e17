@@ -2,12 +2,17 @@
 //! heartbeat carry. Each change (appeared, cleared) goes to the journal and to core as a
 //! `condition` record through the normal spool, so changes between snapshots reach core.
 //!
+//! A condition's `since` is counted on the monotonic clock and dated only when a report is made
+//! (now, less how long it has held), so a wall clock stepped meanwhile, as when it synchronises
+//! after a boot, never makes a condition look older or newer than it is (#1410).
+//!
 //! A source that reports its whole set at once ([`Conditions::sync_kinds`]) owns its findings: a
 //! condition two sources report (`unifi_conflict` for one feature, found by the helper in
 //! iptables and by the edge in files, edge-unifi.md §7) holds while either reports it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use arc_swap::ArcSwap;
 
@@ -36,9 +41,16 @@ pub enum Source {
 /// Each synced condition's reporters, with their details.
 type Claims = BTreeMap<Key, BTreeMap<Source, Option<serde_json::Value>>>;
 
+/// A condition holding, with when it began on the monotonic clock (its `since` is dated from it).
+#[derive(Clone)]
+struct Held {
+    condition: Condition,
+    began: Instant,
+}
+
 /// The conditions holding now.
 pub struct Conditions {
-    map: ArcSwap<BTreeMap<Key, Condition>>,
+    map: ArcSwap<BTreeMap<Key, Held>>,
     write: Mutex<()>,
     /// Taken before `write`, never while holding it.
     claims: Mutex<Claims>,
@@ -55,26 +67,29 @@ impl Conditions {
         })
     }
 
-    /// Sets a condition. A new one gets `since` = now and an `appeared` record; one that holds
-    /// already keeps its `since`, and a changed detail is reported as a new `appeared` record.
+    /// Sets a condition. A new one begins now, with an `appeared` record; one that holds
+    /// already keeps when it began, and a changed detail is reported as a new `appeared` record.
     pub fn set(&self, kind: &str, key: Option<&str>, detail: Option<serde_json::Value>) {
         let _g = self.write.lock().unwrap_or_else(PoisonError::into_inner);
         let k: Key = (kind.to_owned(), key.map(str::to_owned));
         let cur = self.map.load();
-        let now = Timestamp::now();
-        let (since, changed) = match cur.get(&k) {
-            Some(c) if c.detail == detail => return,
-            Some(c) => (c.since, true),
-            None => (now, false),
+        let (began, changed) = match cur.get(&k) {
+            Some(h) if h.condition.detail == detail => return,
+            Some(h) => (h.began, true),
+            None => (Instant::now(), false),
         };
         let mut next = BTreeMap::clone(&cur);
         next.insert(
             k,
-            Condition {
-                kind: kind.to_owned(),
-                key: key.map(str::to_owned),
-                since,
-                detail: detail.clone(),
+            Held {
+                condition: Condition {
+                    kind: kind.to_owned(),
+                    key: key.map(str::to_owned),
+                    // Dated by `snapshot`.
+                    since: Timestamp::UNIX_EPOCH,
+                    detail: detail.clone(),
+                },
+                began,
             },
         );
         self.map.store(Arc::new(next));
@@ -173,9 +188,18 @@ impl Conditions {
         }
     }
 
-    /// Every condition holding now (for `hello` and heartbeats).
+    /// Every condition holding now (for `hello` and heartbeats), each `since` dated now less how
+    /// long it has held.
     pub fn snapshot(&self) -> Vec<Condition> {
-        self.map.load().values().cloned().collect()
+        let (now, at) = (Timestamp::now(), Instant::now());
+        self.map
+            .load()
+            .values()
+            .map(|h| Condition {
+                since: dated(now, at.saturating_duration_since(h.began)),
+                ..h.condition.clone()
+            })
+            .collect()
     }
 
     fn record(
@@ -196,6 +220,14 @@ impl Conditions {
     }
 }
 
+/// `now` less `held` (the epoch for a span no timestamp before `now` holds).
+fn dated(now: Timestamp, held: std::time::Duration) -> Timestamp {
+    jiff::SignedDuration::try_from(held)
+        .ok()
+        .and_then(|d| now.checked_sub(d).ok())
+        .unwrap_or(Timestamp::UNIX_EPOCH)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,10 +238,14 @@ mod tests {
         let (p, mut rx) = LogProducer::new("b".into(), Arc::default());
         let c = Conditions::new(p);
         c.set(SSD_UNAVAILABLE, None, Some("unmounted".into()));
-        let since = c.snapshot()[0].since;
+        let began = c.map.load()[&(SSD_UNAVAILABLE.to_owned(), None)].began;
         c.set(SSD_UNAVAILABLE, None, Some("unmounted".into())); // no change, no record
         c.set(SSD_UNAVAILABLE, None, Some("low_space".into())); // detail change
-        assert_eq!(c.snapshot()[0].since, since, "since stays while it holds");
+        let held = &c.map.load()[&(SSD_UNAVAILABLE.to_owned(), None)];
+        assert_eq!(held.began, began, "it keeps when it began while it holds");
+        let snap = c.snapshot();
+        assert!(snap[0].since <= Timestamp::now());
+        assert_eq!(snap[0].detail, Some("low_space".into()));
         c.clear(SSD_UNAVAILABLE, None);
         c.clear(SSD_UNAVAILABLE, None); // nothing to clear
         assert!(c.snapshot().is_empty());
@@ -223,6 +259,28 @@ mod tests {
         assert_eq!(changes[0].0, "appeared");
         assert_eq!(changes[1].1, "low_space");
         assert_eq!(changes[2].0, "cleared");
+    }
+
+    /// `since` is the report's time less how long the condition has held on the monotonic clock,
+    /// so a wall clock stepped since it began (synchronised after a boot) doesn't age it.
+    #[test]
+    fn since_is_dated_from_how_long_it_has_held() {
+        let now: Timestamp = "2026-06-01T12:00:00Z".parse().unwrap();
+        let held = std::time::Duration::from_secs(45);
+        assert_eq!(dated(now, held), "2026-06-01T11:59:15Z".parse().unwrap());
+        assert_eq!(dated(now, std::time::Duration::ZERO), now);
+        assert_eq!(dated(now, std::time::Duration::MAX), Timestamp::UNIX_EPOCH);
+        let (p, _rx) = LogProducer::new("b".into(), Arc::default());
+        let c = Conditions::new(p);
+        c.set(UNIFI_ASSIGNMENT, Some("unverifiable"), None);
+        let before = Timestamp::now();
+        let since = c.snapshot()[0].since;
+        // Just begun: dated within the moment of the snapshot, whatever the wall clock said
+        // when it was set.
+        assert!(
+            before.duration_since(since) < jiff::SignedDuration::from_secs(5),
+            "{since} {before}"
+        );
     }
 
     #[test]

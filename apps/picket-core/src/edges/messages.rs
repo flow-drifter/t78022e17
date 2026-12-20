@@ -634,6 +634,7 @@ fn check_boot(boot: &str) -> Result<(), MessageError> {
 /// Bounds a `hello`; refuses one whose boot is malformed.
 pub fn sanitize_hello(h: &mut Hello) -> Result<(), MessageError> {
     let Hello {
+        ts: _,
         edge_version,
         arch,
         os,
