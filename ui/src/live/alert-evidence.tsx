@@ -1807,6 +1807,63 @@ function describeExportError(error: unknown): string {
   return errorMessage(error);
 }
 
+function useAlertEvidenceExport(alertId: number) {
+  const [exporting, setExporting] = useState(false);
+  const [exportProgress, setExportProgress] = useState<{ received: number; total: number | null } | null>(null);
+  const [exportStatus, setExportStatus] = useState("");
+  const [exportError, setExportError] = useState("");
+  const exportAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      exportAbortRef.current?.abort();
+      exportAbortRef.current = null;
+    };
+  }, []);
+
+  async function startExport() {
+    if (exportAbortRef.current) return;
+    const controller = new AbortController();
+    exportAbortRef.current = controller;
+    setExportError("");
+    setExportStatus("");
+    setExportProgress({ received: 0, total: null });
+    setExporting(true);
+    const isCurrent = () => exportAbortRef.current === controller;
+    try {
+      // Always export the server's atomic point-in-time snapshot; never synthesize partial loaded pages.
+      await download(`/alerts/${alertId}/evidence/export`, undefined, `picket-alert-${alertId}-evidence.json`, {
+        signal: controller.signal,
+        onProgress: (received, total) => {
+          if (isCurrent()) setExportProgress({ received, total });
+        },
+      });
+      if (isCurrent() && !controller.signal.aborted) {
+        setExportStatus("Evidence snapshot downloaded.");
+      }
+    } catch (e) {
+      if (!isCurrent()) return;
+      if (isDownloadCancelled(e, controller.signal)) {
+        setExportStatus("Evidence export cancelled. No partial file was saved.");
+      } else {
+        setExportError(describeExportError(e));
+      }
+    } finally {
+      if (isCurrent()) {
+        exportAbortRef.current = null;
+        setExporting(false);
+        setExportProgress(null);
+      }
+    }
+  }
+
+  function cancelExport() {
+    exportAbortRef.current?.abort();
+  }
+
+  return { exporting, exportProgress, exportStatus, exportError, startExport, cancelExport };
+}
+
 export function LiveAlertEvidence({
   alert,
   keepsEvidence,
@@ -1824,20 +1881,16 @@ export function LiveAlertEvidence({
 }>) {
   const qc = useQueryClient();
   const [deleted, setDeleted] = useState(false);
-  const [exporting, setExporting] = useState(false);
-  const [exportProgress, setExportProgress] = useState<{ received: number; total: number | null } | null>(null);
-  const [exportStatus, setExportStatus] = useState("");
-  const [exportError, setExportError] = useState("");
   const [dismissedDefault, setDismissedDefault] = useState(false);
   const [defaultRecordId, setDefaultRecordId] = useState<string | null>(null);
-  const exportAbortRef = useRef<AbortController | null>(null);
-
-  useEffect(() => {
-    return () => {
-      exportAbortRef.current?.abort();
-      exportAbortRef.current = null;
-    };
-  }, []);
+  const {
+    exporting,
+    exportProgress,
+    exportStatus,
+    exportError,
+    startExport: handleExportSnapshot,
+    cancelExport: handleCancelExport,
+  } = useAlertEvidenceExport(alert.id);
 
   const fetchPage = useCallback(
     (cursor: string | undefined, signal: AbortSignal) =>
@@ -1925,47 +1978,6 @@ export function LiveAlertEvidence({
     if (activeCopyIndex < 0) return;
     const next = items[activeCopyIndex + delta];
     if (next) chooseCopy(next.id);
-  }
-
-  async function handleExportSnapshot() {
-    if (exportAbortRef.current) return;
-    const controller = new AbortController();
-    exportAbortRef.current = controller;
-    setExportError("");
-    setExportStatus("");
-    setExportProgress({ received: 0, total: null });
-    setExporting(true);
-    try {
-      // Always export the server's atomic point-in-time snapshot; never synthesize partial loaded pages.
-      await download(`/alerts/${alert.id}/evidence/export`, undefined, `picket-alert-${alert.id}-evidence.json`, {
-        signal: controller.signal,
-        onProgress: (received, total) => {
-          if (exportAbortRef.current === controller) {
-            setExportProgress({ received, total });
-          }
-        },
-      });
-      if (exportAbortRef.current === controller && !controller.signal.aborted) {
-        setExportStatus("Evidence snapshot downloaded.");
-      }
-    } catch (e) {
-      if (exportAbortRef.current !== controller) return;
-      if (isDownloadCancelled(e, controller.signal)) {
-        setExportStatus("Evidence export cancelled. No partial file was saved.");
-      } else {
-        setExportError(describeExportError(e));
-      }
-    } finally {
-      if (exportAbortRef.current === controller) {
-        exportAbortRef.current = null;
-        setExporting(false);
-        setExportProgress(null);
-      }
-    }
-  }
-
-  function handleCancelExport() {
-    exportAbortRef.current?.abort();
   }
 
   if (deleted) {
