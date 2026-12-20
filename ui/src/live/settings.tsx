@@ -641,7 +641,7 @@ function FeedLimitsSection({ ctx }: Readonly<{ ctx: SettingsFormCtx }>) {
             inline
             label="Feeds per provider"
             help="Maximum number of feeds created under a single provider (1 to 1000)."
-            baseline="50"
+            baseline="100"
             reset={ctx.resetAction("feeds.max_per_provider")}
           >
             <SettingInput
