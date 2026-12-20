@@ -801,17 +801,20 @@ pub fn prune_reads(tx: &Transaction, edge: &str) -> rusqlite::Result<()> {
 }
 
 /// Whether `edge` has a complete read without a controller error, other than `read_id`, observed
-/// at or after `observed_at` (both formatted by `util::ts`, so they compare as text).
+/// at or after `observed_at` and before `future` (all formatted by `util::ts`, so they compare as
+/// text). A read dated from `future` on was made while Core's clock ran ahead, and says nothing
+/// of order once it stepped back.
 pub fn later_complete_read(
     tx: &Transaction<'_>,
     edge: &str,
     read_id: &str,
     observed_at: &str,
+    future: &str,
 ) -> rusqlite::Result<bool> {
     tx.query_row(
         "SELECT EXISTS (SELECT 1 FROM unifi_reads WHERE edge_id = ?1 AND complete = 1
-           AND error_code IS NULL AND read_id <> ?2 AND observed_at >= ?3)",
-        params![edge, read_id, observed_at],
+           AND error_code IS NULL AND read_id <> ?2 AND observed_at >= ?3 AND observed_at < ?4)",
+        params![edge, read_id, observed_at, future],
         |r| r.get(0),
     )
 }
