@@ -1160,7 +1160,7 @@
   "resolves": {
    "how": "event",
    "condition": null,
-   "when": "Resolved by the next complete read."
+   "when": "Resolved by a complete read core stores that is newer than every other complete read it holds, the refused one included."
   },
   "from_query_records": false,
   "keeps_evidence": false

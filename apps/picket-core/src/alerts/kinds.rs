@@ -784,7 +784,9 @@ pub const KINDS: &[KindDef] = &[
         "UniFi controller read failed",
         "An edge sent a complete read of its controller that core didn't store: it lacks client groups, device tags or adoption state the last snapshot had (`capability_lost`), or lists no networks where the last snapshot had some (`empty_networks`). A read that failed with a controller error (unreachable, refused, a list over its bound, more than one site) raises `edge_unifi_controller` instead, after its delay, and leaves this alert as it is. Core keeps the edge's last complete snapshot; the detail names the reason.",
         Now("Raised, per edge, by each complete read core refuses to store for one of these reasons."),
-        Event("Resolved by the next complete read."),
+        Event(
+            "Resolved by a complete read core stores that is newer than every other complete read it holds, the refused one included.",
+        ),
         NotRaised,
     ),
     k(
