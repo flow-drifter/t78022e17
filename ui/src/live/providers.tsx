@@ -975,8 +975,32 @@ function fileFormatBadge(file: ProviderFile): string {
   return "Not probed";
 }
 
+function describeFileTemplate(
+  entry: NonNullable<FeedProviderDef["files"]>[number],
+): string | null {
+  const parts: string[] = [];
+  const raw = entry.feed;
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    if (typeof obj.format === "string") parts.push(`format: ${feedFormatLabel(obj.format)}`);
+    if (typeof obj.name === "string" && obj.name.trim()) parts.push(`name: ${escapeControl(obj.name)}`);
+    if (typeof obj.category === "string" && obj.category.trim()) {
+      parts.push(`category: ${escapeControl(obj.category)}`);
+    }
+    if (obj.modes && typeof obj.modes === "object") parts.push("custom modes");
+    if (obj.update_gates && typeof obj.update_gates === "object") parts.push("custom update gates");
+    if (obj.rule_policy && typeof obj.rule_policy === "object") parts.push("custom rule policy");
+    if (parts.length === 0 && Object.keys(obj).length > 0) parts.push("custom feed settings");
+  }
+  if (typeof entry.default_category === "string" && entry.default_category.trim()) {
+    parts.push(`default category: ${escapeControl(entry.default_category)}`);
+  }
+  return parts.length > 0 ? parts.join(", ") : null;
+}
+
 function fileStateLabel(file: ProviderFile): { label: string; tone: string } {
   if (file.feed) return { label: "Feed", tone: "green" };
+  if (file.excluded) return { label: "Excluded", tone: "gray" };
   if (file.no_feed === "provider_cap") return { label: "Provider cap", tone: "amber" };
   if (file.no_feed === "install_limit") return { label: "Install limit", tone: "amber" };
   if (file.no_feed === "pending") return { label: "Pending", tone: "blue" };
@@ -986,6 +1010,14 @@ function fileStateLabel(file: ProviderFile): { label: string; tone: string } {
 
 type FileBatchAction = "add" | "ignore" | "unignore" | "remove";
 
+function resolveBatchAction(chosen: readonly ProviderFile[], action: FileBatchAction): FileBatchAction {
+  const hasActiveFeeds = chosen.some((f) => Boolean(f.feed));
+  const canRemove = chosen.length > 0 && chosen.every((f) => Boolean(f.feed));
+  if (action === "remove" && !canRemove) return "add";
+  if ((action === "ignore" || action === "unignore") && hasActiveFeeds) return "add";
+  return action;
+}
+
 function ProviderFilesBatchPanel({
   chosen,
   feeds,
@@ -993,6 +1025,8 @@ function ProviderFilesBatchPanel({
   formatOptions,
   action,
   onActionChange,
+  removeConfirmed,
+  onRemoveConfirmedChange,
   manualFormats,
   onManualFormatChange,
   targetBundle,
@@ -1008,6 +1042,8 @@ function ProviderFilesBatchPanel({
   formatOptions: readonly { value: string; label: string }[];
   action: FileBatchAction;
   onActionChange: (next: FileBatchAction) => void;
+  removeConfirmed: boolean;
+  onRemoveConfirmedChange: (next: boolean) => void;
   manualFormats: ReadonlyMap<string, FeedFormat>;
   onManualFormatChange: (file: string, fmt: FeedFormat) => void;
   targetBundle: string;
@@ -1018,10 +1054,18 @@ function ProviderFilesBatchPanel({
   onApply: () => void;
 }>) {
   const removable = chosen.filter((f) => Boolean(f.feed));
+  const hasActiveFeeds = removable.length > 0;
   const canRemove = removable.length === chosen.length && removable.length > 0;
-  const effectiveAction: FileBatchAction = action === "remove" && !canRemove ? "add" : action;
+  const canIgnore = !hasActiveFeeds;
+  const effectiveAction = resolveBatchAction(chosen, action);
   const needsManualFormat = chosen.filter((f) => !f.feed && !fileAutoFormat(f));
   const unresolved = effectiveAction === "add" && needsManualFormat.some((f) => !manualFormats.has(f.file));
+
+  const globExclusionsOnChosen = Array.from(
+    new Set(
+      chosen.flatMap((f) => (f.excluded_by ?? []).filter((pat) => hasUnescapedStar(pat))),
+    ),
+  );
 
   const resolvedFormatFor = (f: ProviderFile): FeedFormat | null => {
     if (f.feed) {
@@ -1041,10 +1085,12 @@ function ProviderFilesBatchPanel({
 
   const actionOptions = [
     { value: "add", label: "Add feeds (and optionally attach to bundle)" },
-    { value: "ignore", label: "Ignore files" },
-    { value: "unignore", label: "Unignore files" },
+    ...(canIgnore ? [{ value: "ignore", label: "Ignore files" }] : []),
+    ...(!hasActiveFeeds ? [{ value: "unignore", label: "Unignore files" }] : []),
     ...(canRemove ? [{ value: "remove", label: "Remove existing feeds" }] : []),
   ];
+
+  const removeNeedsConfirm = effectiveAction === "remove" && !removeConfirmed;
 
   return (
     <div className="file-selection">
@@ -1060,6 +1106,12 @@ function ProviderFilesBatchPanel({
         options={actionOptions}
         onChange={(v) => onActionChange(v as FileBatchAction)}
       />
+      {hasActiveFeeds && !canRemove && (
+        <p className="under">
+          Active feeds stay active when ignoring files. Select only existing feeds to remove them, or unselect active
+          feeds to ignore available files.
+        </p>
+      )}
       {effectiveAction === "add" &&
         needsManualFormat.map((f) => (
           <div key={f.file} className="field">
@@ -1086,22 +1138,56 @@ function ProviderFilesBatchPanel({
           ]}
         />
       )}
+      {effectiveAction === "unignore" && globExclusionsOnChosen.length > 0 && (
+        <Note>
+          <p>
+            Matched by exclusion {globExclusionsOnChosen.length === 1 ? "pattern" : "patterns"}{" "}
+            {globExclusionsOnChosen.map((p) => escapeControl(p)).join(", ")}. Unignoring individual files only removes
+            literal path exclusions; remove a pattern in Effective exclusions to unexclude every matching file.
+          </p>
+        </Note>
+      )}
       {effectiveAction === "remove" && (
-        <p>
-          Remove {fmt(removable.length)} {removable.length === 1 ? "feed" : "feeds"} and exclude their files.
-          {affectedBundles.length > 0
-            ? ` Affected bundles: ${affectedBundles.map((b) => escapeControl(b.name || b.id || "")).join(", ")}.`
-            : ""}
-        </p>
+        <>
+          <Note severity="warning" title="Confirm active feed removal">
+            <p>
+              Remove {fmt(removable.length)} {removable.length === 1 ? "feed" : "feeds"} (
+              {removable
+                .map((f) => {
+                  const found = feeds.find((item) => item.id === f.feed);
+                  return escapeControl(found?.name || f.feed || f.file);
+                })
+                .join(", ")}
+              ) and exclude {removable.length === 1 ? "its file" : "their files"} from future discovery.
+              {affectedBundles.length > 0
+                ? ` Affected bundles: ${affectedBundles.map((b) => escapeControl(b.name || b.id || "")).join(", ")}.`
+                : ""}
+            </p>
+          </Note>
+          <label className="field checkbox-row">
+            <input
+              type="checkbox"
+              checked={removeConfirmed}
+              onChange={(e) => onRemoveConfirmedChange(e.target.checked)}
+            />
+            <span>
+              Confirm removing {fmt(removable.length)} {removable.length === 1 ? "active feed" : "active feeds"}
+            </span>
+          </label>
+        </>
       )}
       {error && <Note severity="warning">{error}</Note>}
       <button
         type="button"
         className={effectiveAction === "remove" ? "action secondary danger" : "action primary"}
-        disabled={busy || unresolved}
+        disabled={busy || unresolved || removeNeedsConfirm}
         onClick={onApply}
       >
-        {busy ? "Applying…" : "Apply selection"}
+        {busy
+          ? "Applying…"
+          : effectiveAction === "remove"
+            ? `Remove ${fmt(removable.length)} ${removable.length === 1 ? "feed" : "feeds"}`
+            : "Apply selection"}
       </button>
     </div>
   );
@@ -1115,8 +1201,7 @@ function buildApplyFilesBody(
   bundles: readonly BundleDef[],
   feeds: readonly FeedDef[],
 ): ApplyFilesRequest {
-  const canRemove = chosen.every((f) => Boolean(f.feed));
-  const effectiveAction: FileBatchAction = action === "remove" && !canRemove ? "add" : action;
+  const effectiveAction = resolveBatchAction(chosen, action);
   if (effectiveAction === "ignore") return { ignore: chosen.map((f) => f.file) };
   if (effectiveAction === "unignore") return { unignore: chosen.map((f) => f.file) };
   if (effectiveAction === "remove") {
@@ -1130,7 +1215,7 @@ function buildApplyFilesBody(
   const bundleCompatible =
     Boolean(bundleObj) && chosen.every((f) => bundleAcceptsFormat(bundleObj?.purpose, resolvedFmt(f)));
   const adds: ApplyFileAdd[] = chosen.map((f) => {
-    const fmtVal = fileAutoFormat(f) ?? manualFormats.get(f.file) ?? null;
+    const fmtVal = resolvedFmt(f);
     return {
       file: f.file,
       ...(fmtVal ? { format: fmtVal } : {}),
@@ -1242,11 +1327,22 @@ function ProviderFilesTab({
   const [selectedMap, setSelectedMap] = useState<Map<string, ProviderFile>>(() => new Map());
   const [batchOpen, setBatchOpen] = useState(false);
   const [action, setAction] = useState<FileBatchAction>("add");
+  const [removeConfirmed, setRemoveConfirmed] = useState(false);
   const [manualFormats, setManualFormats] = useState<Map<string, FeedFormat>>(() => new Map());
   const [targetBundle, setTargetBundle] = useState("");
   const [batchError, setBatchError] = useState("");
+  const [probeNotice, setProbeNotice] = useState("");
+  const [removingExclusion, setRemovingExclusion] = useState<string | null>(null);
 
-  const currentGlob = provider.files?.find((f) => hasUnescapedStar(f.match))?.match ?? "";
+  const globEntries = useMemo(
+    () => (provider.files ?? []).filter((f) => hasUnescapedStar(f.match)),
+    [provider.files],
+  );
+  const hasMultipleGlobs = globEntries.length > 1;
+  const singleGlob = globEntries.length === 1 ? globEntries[0] : undefined;
+  const currentGlob = singleGlob?.match ?? "";
+  const singleGlobTemplate = singleGlob ? describeFileTemplate(singleGlob) : null;
+  const effectiveExclusions = provider.exclude ?? [];
   const [patternDraft, setPatternDraft] = useState<string | null>(null);
   const effectivePattern = patternDraft ?? currentGlob;
 
@@ -1268,8 +1364,21 @@ function ProviderFilesTab({
     [selectedMap, liveByPath],
   );
 
+  const unprobedChosen = useMemo(
+    () => chosen.filter((f) => !f.detect_outcome || f.detect_outcome === "error"),
+    [chosen],
+  );
+  const probePoolCount =
+    chosen.length > 0
+      ? unprobedChosen.length > 0
+        ? unprobedChosen.length
+        : chosen.length
+      : items.filter((i) => !i.detect_outcome || i.detect_outcome === "error").length;
+
   function toggleFile(file: ProviderFile) {
     setBatchError("");
+    setProbeNotice("");
+    setRemoveConfirmed(false);
     setSelectedMap((prev) => {
       const next = new Map(prev);
       if (next.has(file.file)) next.delete(file.file);
@@ -1279,13 +1388,16 @@ function ProviderFilesTab({
   }
 
   async function handleProbeSelected() {
+    const probingUnprobed = chosen.length === 0 || unprobedChosen.length > 0;
     const rawTargets =
       chosen.length > 0
-        ? chosen.map((f) => f.file)
+        ? (unprobedChosen.length > 0 ? unprobedChosen : chosen).map((f) => f.file)
         : items.filter((i) => !i.detect_outcome || i.detect_outcome === "error").map((i) => i.file);
     const targets = rawTargets.slice(0, MAX_PROBE_BATCH);
+    const remaining = rawTargets.length - targets.length;
     if (targets.length === 0) return;
     setBatchError("");
+    setProbeNotice("");
     try {
       const probes = await probeFiles.mutateAsync({ id: provider.id, files: targets });
       const byFile = new Map(probes.map((p) => [p.file, p]));
@@ -1305,6 +1417,13 @@ function ProviderFilesTab({
         }
         return changed ? next : prev;
       });
+      if (remaining > 0) {
+        setProbeNotice(
+          probingUnprobed
+            ? `Probed ${fmt(targets.length)} of ${fmt(rawTargets.length)} files (maximum ${MAX_PROBE_BATCH} per request). ${fmt(remaining)} remaining — click Probe formats again to continue.`
+            : `Probed the first ${fmt(targets.length)} of ${fmt(rawTargets.length)} selected files (maximum ${MAX_PROBE_BATCH} per request). Select up to ${MAX_PROBE_BATCH} files at a time to re-probe the rest.`,
+        );
+      }
       const failed = probes.filter((p) => p.outcome === "error");
       if (failed.length > 0) {
         const preview = failed
@@ -1318,6 +1437,22 @@ function ProviderFilesTab({
       }
     } catch (e) {
       setBatchError(mapWriteError(e).message);
+    }
+  }
+
+  async function handleRemoveExclusion(pattern: string) {
+    setBatchError("");
+    setRemovingExclusion(pattern);
+    try {
+      await applyFiles.mutateAsync({
+        id: provider.id,
+        body: { unignore: [pattern] },
+      });
+      notify(`Removed exclusion ${pattern}`);
+    } catch (e) {
+      setBatchError(mapWriteError(e).message);
+    } finally {
+      setRemovingExclusion(null);
     }
   }
 
@@ -1344,8 +1479,10 @@ function ProviderFilesTab({
       notify(`Updated ${fmt(chosen.length)} ${chosen.length === 1 ? "file" : "files"}`);
       setSelectedMap(new Map());
       setBatchOpen(false);
+      setRemoveConfirmed(false);
       setTargetBundle("");
       setManualFormats(new Map());
+      setProbeNotice("");
     } catch (e) {
       setBatchError(mapWriteError(e).message);
     }
@@ -1358,7 +1495,7 @@ function ProviderFilesTab({
       {hasSkipped && status?.skipped && (
         <ProviderSkippedFilesSection providerId={provider.id} statusSkipped={status.skipped} />
       )}
-      {(listsFiles || currentGlob !== "") && (
+      {(listsFiles || globEntries.length > 0) && (
         <Section title="Prospective inclusion pattern">
           {!listsFiles && (
             <Note severity="warning">
@@ -1368,25 +1505,90 @@ function ProviderFilesTab({
               </p>
             </Note>
           )}
-          <p>
-            Optional single glob pattern for future discoveries. Existing feeds and bundle memberships stay unchanged
-            until you remove them explicitly below.
-          </p>
-          <InlineEdit
-            dirty={patternDraft !== null && patternDraft.trim() !== currentGlob}
-            cancel={() => setPatternDraft(null)}
-            apply={handleSavePattern}
-          >
-            <label className="field">
-              <span>Inclusion pattern</span>
-              <input
-                aria-label="Inclusion pattern"
-                value={effectivePattern}
-                placeholder="e.g. domains/*.txt (empty for manual selection only)"
-                onChange={(e) => setPatternDraft(e.target.value)}
-              />
-            </label>
-          </InlineEdit>
+          {hasMultipleGlobs ? (
+            <Note severity="warning" title="Multiple inclusion patterns configured">
+              <p>
+                This provider uses {fmt(globEntries.length)} inclusion patterns. Single-pattern editing is disabled to
+                avoid dropping unrelated patterns or their feed templates.
+              </p>
+              <ul>
+                {globEntries.map((entry) => {
+                  const tpl = describeFileTemplate(entry);
+                  return (
+                    <li key={entry.match}>
+                      <code>{escapeControl(entry.match)}</code>
+                      {tpl ? ` — ${tpl}` : ""}
+                    </li>
+                  );
+                })}
+              </ul>
+            </Note>
+          ) : (
+            <>
+              <p>
+                Optional single glob pattern for future discoveries. Existing feeds and bundle memberships stay
+                unchanged until you remove them explicitly below.
+              </p>
+              {singleGlobTemplate && effectivePattern.trim() !== "" && (
+                <p className="under">Saved template preserved on rename: {singleGlobTemplate}.</p>
+              )}
+              {singleGlobTemplate && patternDraft !== null && effectivePattern.trim() === "" && (
+                <Note severity="warning" title="Clearing removes saved template">
+                  <p>
+                    Clearing this pattern removes its saved feed template ({singleGlobTemplate}) for future
+                    discoveries. Existing feeds and bundle memberships stay unchanged.
+                  </p>
+                </Note>
+              )}
+              <InlineEdit
+                dirty={patternDraft !== null && patternDraft.trim() !== currentGlob}
+                cancel={() => setPatternDraft(null)}
+                apply={handleSavePattern}
+              >
+                <label className="field">
+                  <span>Inclusion pattern</span>
+                  <input
+                    aria-label="Inclusion pattern"
+                    value={effectivePattern}
+                    placeholder="e.g. domains/*.txt (empty for manual selection only)"
+                    onChange={(e) => setPatternDraft(e.target.value)}
+                  />
+                </label>
+              </InlineEdit>
+            </>
+          )}
+        </Section>
+      )}
+
+      {effectiveExclusions.length > 0 && (
+        <Section title="Effective exclusions">
+          <p className="under">Paths and patterns excluded from selection on this provider.</p>
+          <div className="check-history">
+            <ol>
+              {effectiveExclusions.map((pattern) => {
+                const isGlob = hasUnescapedStar(pattern);
+                return (
+                  <li key={pattern}>
+                    <div className="row">
+                      <span>
+                        <code>{escapeControl(pattern)}</code>{" "}
+                        <State tone="gray">{isGlob ? "Pattern" : "Path"}</State>
+                      </span>
+                      <button
+                        type="button"
+                        className="text-link"
+                        aria-label={`Remove exclusion ${pattern}`}
+                        disabled={applyFiles.isPending}
+                        onClick={() => void handleRemoveExclusion(pattern)}
+                      >
+                        {removingExclusion === pattern ? "Removing…" : "Remove"}
+                      </button>
+                    </div>
+                  </li>
+                );
+              })}
+            </ol>
+          </div>
         </Section>
       )}
 
@@ -1405,7 +1607,12 @@ function ProviderFilesTab({
           disabled={probeFiles.isPending || (items.length === 0 && chosen.length === 0)}
           onClick={() => void handleProbeSelected()}
         >
-          <ScanSearch size={15} /> {probeFiles.isPending ? "Probing…" : "Probe formats"}
+          <ScanSearch size={15} />{" "}
+          {probeFiles.isPending
+            ? "Probing…"
+            : probePoolCount > MAX_PROBE_BATCH
+              ? `Probe formats (${MAX_PROBE_BATCH} of ${fmt(probePoolCount)})`
+              : "Probe formats"}
         </button>
         {chosen.length > 0 && (
           <button
@@ -1426,8 +1633,11 @@ function ProviderFilesTab({
             action={action}
             onActionChange={(next) => {
               setAction(next);
+              setRemoveConfirmed(false);
               setBatchError("");
             }}
+            removeConfirmed={removeConfirmed}
+            onRemoveConfirmedChange={setRemoveConfirmed}
             manualFormats={manualFormats}
             onManualFormatChange={(file, val) => {
               const next = new Map(manualFormats);
@@ -1442,13 +1652,20 @@ function ProviderFilesTab({
             onClear={() => {
               setSelectedMap(new Map());
               setBatchOpen(false);
+              setRemoveConfirmed(false);
               setBatchError("");
+              setProbeNotice("");
             }}
             onApply={() => void handleApplyBatch()}
           />
         )}
       </div>
 
+      {probeNotice && (
+        <Note title="Probe batch limit">
+          <p>{probeNotice}</p>
+        </Note>
+      )}
       {listingQuery.error && (
         <Note severity="warning" title="Could not load provider files">
           <p>{errorMessage(listingQuery.error)}</p>
@@ -1470,6 +1687,7 @@ function ProviderFilesTab({
             {items.map((f) => {
               const st = fileStateLabel(f);
               const checked = selectedMap.has(f.file);
+              const excludedBy = f.excluded_by ?? [];
               return (
                 <tr key={f.file} aria-selected={checked || undefined}>
                   <td>
@@ -1493,6 +1711,12 @@ function ProviderFilesTab({
                   <td>{fileFormatBadge(f)}</td>
                   <td>
                     <State tone={st.tone}>{st.label}</State>
+                    {f.excluded && excludedBy.length > 0 && (
+                      <div className="under">
+                        {f.feed ? "Excluded from future selection by" : "Excluded by"}{" "}
+                        {excludedBy.map(escapeControl).join(", ")}
+                      </div>
+                    )}
                   </td>
                 </tr>
               );

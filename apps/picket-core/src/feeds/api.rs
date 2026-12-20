@@ -2215,6 +2215,12 @@ pub struct ProviderFile {
     pub file: String,
     /// `files` selects it (minus `exclude`).
     pub selected: bool,
+    /// Whether an `exclude` entry on the provider matches this path.
+    #[serde(default)]
+    pub excluded: bool,
+    /// Every `exclude` pattern on the provider that matches this path.
+    #[serde(default)]
+    pub excluded_by: Vec<String>,
     /// The feed that reads it; none: **Add as feed** adds it to `files`.
     pub feed: Option<String>,
     /// A selected file without a feed (A-41): `provider_cap` (past `feeds.max_per_provider`),
@@ -2295,10 +2301,14 @@ fn file_row(
     path: &str,
 ) -> FileRow {
     let (selected, feed) = view.row(path);
+    let excluded_by = view.excluded_by(path);
+    let excluded = !excluded_by.is_empty();
     let fmt = formats.get(path);
     FileRow::File(ProviderFile {
         file: path.to_string(),
         selected,
+        excluded,
+        excluded_by,
         no_feed: skips.no_feed(selected, feed.as_deref(), path).map(str::to_string),
         feed,
         detected_format: fmt.and_then(|f| f.detected_format.clone()),
@@ -2606,6 +2616,9 @@ struct ResolvedApplyAdd {
     file: String,
     format: crate::config::model::FeedFormat,
     template: Value,
+    existing_feed: Option<crate::config::model::FeedFormat>,
+    explicit_format: Option<crate::config::model::FeedFormat>,
+    explicit_feed: Option<serde_json::Map<String, Value>>,
     bundles: Vec<String>,
 }
 
@@ -2614,14 +2627,22 @@ async fn probe_missing_apply_formats(
     id: &str,
     pdef: &crate::config::model::FeedProviderDef,
     source_gen: Option<i64>,
-    adds: &[ApplyFileAdd],
+    body: &ApplyFilesRequest,
 ) -> ApiResult<()> {
+    let remove_set: std::collections::BTreeSet<&str> = body.remove.iter().map(String::as_str).collect();
+    let model = s.config.model_of(crate::config::EntityKind::Feed).await?;
+    let existing_files: std::collections::BTreeSet<String> = model
+        .feeds
+        .values()
+        .filter(|f| f.provider.as_deref() == Some(id) && !remove_set.contains(f.id.as_str()))
+        .filter_map(|f| f.file.clone())
+        .collect();
     let pid_pre = id.to_owned();
     let cached_formats =
         s.db.read(move |c| Ok::<_, anyhow::Error>(store::load_provider_file_formats(c, &pid_pre)?))
             .await?;
     let mut to_probe: Vec<String> = Vec::new();
-    for item in adds {
+    for item in &body.add {
         let explicit = item.format.is_some()
             || item
                 .feed
@@ -2629,10 +2650,11 @@ async fn probe_missing_apply_formats(
                 .and_then(|v| v.get("format"))
                 .and_then(Value::as_str)
                 .is_some();
+        let has_existing_feed = existing_files.contains(&item.file);
         let needs_probe = cached_formats
             .get(&item.file)
             .is_none_or(|prev| prev.outcome == "error");
-        if !explicit && needs_probe && !to_probe.contains(&item.file) {
+        if !explicit && !has_existing_feed && needs_probe && !to_probe.contains(&item.file) {
             to_probe.push(item.file.clone());
         }
     }
@@ -2693,9 +2715,13 @@ fn resolve_apply_item_format(
     pid: &str,
     field: &str,
     item: &ApplyFileAdd,
+    existing_feed: Option<crate::config::model::FeedFormat>,
     file_formats: &std::collections::HashMap<String, store::ProviderFileFormat>,
     issues: &mut Vec<crate::config::validate::Issue>,
-) -> Option<crate::config::model::FeedFormat> {
+) -> Option<(
+    crate::config::model::FeedFormat,
+    Option<crate::config::model::FeedFormat>,
+)> {
     // Reject an explicit invalid `feed.format` value instead of silently ignoring it.
     let from_feed_val = match item.feed.as_ref().and_then(|v| v.get("format")) {
         None | Some(Value::Null) => None,
@@ -2722,12 +2748,15 @@ fn resolve_apply_item_format(
         }
     };
     if let Some(f) = item.format.or(from_feed_val) {
-        return Some(f);
+        return Some((f, Some(f)));
+    }
+    if let Some(f) = existing_feed {
+        return Some((f, None));
     }
     if let Some(f) =
         super::select::resolved_file_format(file_formats, &item.file).and_then(parse_feed_format_str)
     {
-        return Some(f);
+        return Some((f, None));
     }
     if let Some(ff) = file_formats.get(&item.file) {
         let (code, msg) = if ff.outcome == "ambiguous" {
@@ -2763,12 +2792,47 @@ fn resolve_apply_item_format(
     None
 }
 
-fn resolve_apply_adds(
-    pid: &str,
-    body: &ApplyFilesRequest,
+struct ApplyResolveInput<'a> {
+    pid: &'a str,
     lists: bool,
-    listing: Option<&crate::modules::download::Listing>,
-    file_formats: &std::collections::HashMap<String, store::ProviderFileFormat>,
+    listing: Option<&'a crate::modules::download::Listing>,
+    file_formats: &'a std::collections::HashMap<String, store::ProviderFileFormat>,
+    active_by_file: &'a std::collections::BTreeMap<&'a str, &'a crate::config::model::FeedDef>,
+}
+
+fn validate_apply_ignores(
+    pid: &str,
+    ignore: &[String],
+    active_by_file: &std::collections::BTreeMap<&str, &crate::config::model::FeedDef>,
+    issues: &mut Vec<crate::config::validate::Issue>,
+) {
+    for (idx, ig) in ignore.iter().enumerate() {
+        let field = format!("ignore[{idx}]");
+        if ig.trim().is_empty() {
+            issues.push(provider_apply_issue(
+                pid,
+                &field,
+                "empty_file",
+                "file path cannot be empty".into(),
+            ));
+            continue;
+        }
+        if active_by_file.contains_key(ig.as_str()) {
+            issues.push(provider_apply_issue(
+                pid,
+                &field,
+                "active_feed",
+                format!(
+                    "file {ig:?} already has an active feed; remove the feed explicitly instead of ignoring it"
+                ),
+            ));
+        }
+    }
+}
+
+fn resolve_apply_adds(
+    input: &ApplyResolveInput<'_>,
+    body: &ApplyFilesRequest,
     issues: &mut Vec<crate::config::validate::Issue>,
 ) -> Vec<ResolvedApplyAdd> {
     let ignore_set: std::collections::BTreeSet<&str> = body.ignore.iter().map(String::as_str).collect();
@@ -2778,7 +2842,7 @@ fn resolve_apply_adds(
         let field = format!("add[{idx}]");
         if item.file.trim().is_empty() {
             issues.push(provider_apply_issue(
-                pid,
+                input.pid,
                 &field,
                 "empty_file",
                 "file path cannot be empty".into(),
@@ -2787,7 +2851,7 @@ fn resolve_apply_adds(
         }
         if !seen_add.insert(item.file.clone()) {
             issues.push(provider_apply_issue(
-                pid,
+                input.pid,
                 &field,
                 "duplicate",
                 format!("file {:?} listed more than once", item.file),
@@ -2796,44 +2860,59 @@ fn resolve_apply_adds(
         }
         if ignore_set.contains(item.file.as_str()) {
             issues.push(provider_apply_issue(
-                pid,
+                input.pid,
                 &field,
                 "conflicting_file",
                 format!("file {:?} cannot be both added and ignored", item.file),
             ));
             continue;
         }
-        if lists && listing.is_some_and(|l| l.whole && !l.files.iter().any(|f| f == &item.file)) {
+        let existing_feed = input
+            .active_by_file
+            .get(item.file.as_str())
+            .map(|feed| feed.format);
+        if input.lists
+            && existing_feed.is_none()
+            && input
+                .listing
+                .is_some_and(|l| l.whole && !l.files.iter().any(|f| f == &item.file))
+        {
             issues.push(provider_apply_issue(
-                pid,
+                input.pid,
                 &field,
                 "unknown_file",
                 format!("file {:?} is not in the provider's listing", item.file),
             ));
             continue;
         }
-        let Some(fmt) = resolve_apply_item_format(pid, &field, item, file_formats, issues) else {
+        let Some((fmt, explicit_format)) =
+            resolve_apply_item_format(input.pid, &field, item, existing_feed, input.file_formats, issues)
+        else {
             continue;
         };
-        let mut tpl = match item.feed.clone() {
-            Some(Value::Object(obj)) => obj,
+        let explicit_feed = match item.feed.clone() {
+            Some(Value::Object(obj)) => Some(obj),
             Some(_) => {
                 issues.push(provider_apply_issue(
-                    pid,
+                    input.pid,
                     &format!("{field}.feed"),
                     "bad_feed",
                     "feed settings must be an object".into(),
                 ));
                 continue;
             }
-            None => serde_json::Map::new(),
+            None => None,
         };
+        let mut tpl = explicit_feed.clone().unwrap_or_default();
         tpl.insert("format".into(), Value::String(fmt.as_str().into()));
         resolved.push(ResolvedApplyAdd {
             idx,
             file: item.file.clone(),
             format: fmt,
             template: Value::Object(tpl),
+            existing_feed,
+            explicit_format,
+            explicit_feed,
             bundles: item.bundles.clone(),
         });
     }
@@ -2847,23 +2926,29 @@ struct ProspectiveApply {
     remaining_provider_files: std::collections::BTreeSet<String>,
 }
 
-fn build_prospective_apply(
-    before: &crate::config::Model,
-    p_before: crate::config::model::FeedProviderDef,
-    body: &ApplyFilesRequest,
-    remove_ids: &[String],
-    resolved_adds: &[ResolvedApplyAdd],
+struct ProspectiveApplyInput<'a> {
+    before: &'a crate::config::Model,
+    body: &'a ApplyFilesRequest,
+    remove_ids: &'a [String],
+    resolved_adds: &'a [ResolvedApplyAdd],
+    md: Option<&'a dyn crate::modules::download::DownloadModule>,
     lists: bool,
+}
+
+fn build_prospective_apply(
+    input: &ProspectiveApplyInput<'_>,
+    p_before: crate::config::model::FeedProviderDef,
+    issues: &mut Vec<crate::config::validate::Issue>,
 ) -> (ProspectiveApply, crate::config::Model) {
     use crate::config::model::FileSelect;
-    let mut model_after_remove = before.clone();
+    let mut model_after_remove = input.before.clone();
     let mut p_next = p_before;
-    for fid in remove_ids {
+    for fid in input.remove_ids {
         if let Some(removed) = model_after_remove.feeds.remove(fid)
             && let Some(file) = removed.file.as_deref()
         {
             let esc = crate::modules::download::glob::escape(file);
-            let lit = if lists { esc.as_str() } else { file };
+            let lit = if input.lists { esc.as_str() } else { file };
             p_next.files.retain(|f| f.pattern != file && f.pattern != lit);
             if !p_next
                 .exclude
@@ -2875,7 +2960,7 @@ fn build_prospective_apply(
         }
     }
     let mut unignored = Vec::new();
-    for u in &body.unignore {
+    for u in &input.body.unignore {
         let esc = crate::modules::download::glob::escape(u);
         let prev_len = p_next.exclude.len();
         p_next.exclude.retain(|x| x != u && x != &esc);
@@ -2884,8 +2969,8 @@ fn build_prospective_apply(
         }
     }
     let mut ignored = Vec::new();
-    for ig in &body.ignore {
-        let pat = if lists {
+    for ig in &input.body.ignore {
+        let pat = if input.lists {
             crate::modules::download::glob::escape(ig)
         } else {
             ig.clone()
@@ -2895,22 +2980,67 @@ fn build_prospective_apply(
             ignored.push(ig.clone());
         }
     }
-    if let Some(pat) = &body.inclusion_pattern {
+    if let Some(pat) = &input.body.inclusion_pattern {
         let pat = pat.trim();
-        p_next
+        let glob_indices: Vec<usize> = p_next
             .files
-            .retain(|f| !crate::modules::download::glob::is_glob(&f.pattern));
-        if !pat.is_empty() {
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| crate::modules::download::glob::is_glob(&f.pattern))
+            .map(|(i, _)| i)
+            .collect();
+        if glob_indices.len() > 1 {
+            issues.push(provider_apply_issue(
+                &p_next.id,
+                "inclusion_pattern",
+                "multiple_globs",
+                "provider has multiple inclusion patterns; edit files directly so unrelated patterns and templates are not lost"
+                    .into(),
+            ));
+        } else if let Some(&idx) = glob_indices.first() {
+            if pat.is_empty() {
+                p_next.files.remove(idx);
+            } else {
+                p_next.files[idx].pattern = pat.to_string();
+            }
+        } else if !pat.is_empty() {
             p_next.files.push(FileSelect::new(pat.to_string(), None));
         }
     }
-    for item in resolved_adds {
-        select_file(
-            &model_after_remove,
-            &mut p_next,
-            &item.file,
-            Some(item.template.clone()),
-        );
+    for item in input.resolved_adds {
+        if let Some(existing_fmt) = item.existing_feed {
+            let changes_format = item.explicit_format.is_some_and(|f| f != existing_fmt);
+            let has_custom_fields = item
+                .explicit_feed
+                .as_ref()
+                .is_some_and(|obj| obj.iter().any(|(k, _)| k != "format"));
+            let glob_escaped = crate::modules::download::glob::escape(&item.file);
+            p_next.exclude.retain(|x| x != &item.file && *x != glob_escaped);
+            if changes_format || has_custom_fields {
+                let mut merged = input
+                    .md
+                    .and_then(|m| super::select::selects(&p_next, m, &item.file).flatten())
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default();
+                if let Some(extra) = &item.explicit_feed {
+                    merged.extend(extra.clone());
+                }
+                merged.insert("format".into(), Value::String(item.format.as_str().into()));
+                select_file(
+                    &model_after_remove,
+                    &mut p_next,
+                    &item.file,
+                    Some(Value::Object(merged)),
+                );
+            }
+        } else {
+            select_file(
+                &model_after_remove,
+                &mut p_next,
+                &item.file,
+                Some(item.template.clone()),
+            );
+        }
     }
     let pid = p_next.id.as_str();
     let remaining_provider_files = model_after_remove
@@ -3115,10 +3245,37 @@ fn apply_provider_files_tx(
 
     let mut issues = Vec::new();
     let remove_ids = validate_apply_removals(ctx.pid, &before, &body.remove, &mut issues);
-    let resolved_adds =
-        resolve_apply_adds(ctx.pid, body, lists, listing.as_ref(), &file_formats, &mut issues);
-    let (prospective, model_after_remove) =
-        build_prospective_apply(&before, p_before, body, &remove_ids, &resolved_adds, lists);
+    let remove_set: std::collections::BTreeSet<&str> = remove_ids.iter().map(String::as_str).collect();
+    let active_by_file: std::collections::BTreeMap<&str, &crate::config::model::FeedDef> = before
+        .feeds
+        .values()
+        .filter(|f| f.provider.as_deref() == Some(ctx.pid) && !remove_set.contains(f.id.as_str()))
+        .filter_map(|f| f.file.as_deref().map(|file| (file, f)))
+        .collect();
+    validate_apply_ignores(ctx.pid, &body.ignore, &active_by_file, &mut issues);
+    let resolved_adds = resolve_apply_adds(
+        &ApplyResolveInput {
+            pid: ctx.pid,
+            lists,
+            listing: listing.as_ref(),
+            file_formats: &file_formats,
+            active_by_file: &active_by_file,
+        },
+        body,
+        &mut issues,
+    );
+    let (prospective, model_after_remove) = build_prospective_apply(
+        &ProspectiveApplyInput {
+            before: &before,
+            body,
+            remove_ids: &remove_ids,
+            resolved_adds: &resolved_adds,
+            md: md.as_deref(),
+            lists,
+        },
+        p_before,
+        &mut issues,
+    );
     validate_prospective_capacity(
         &CapacityCheck {
             before: &before,
@@ -3220,7 +3377,7 @@ async fn apply_provider_files(
         .flatten()
         .ok_or_else(|| ApiError::not_found(format!("no feed provider {id:?}")))?;
     let actor = actor(peer);
-    probe_missing_apply_formats(&s, &id, &pdef, source_gen, &body.add).await?;
+    probe_missing_apply_formats(&s, &id, &pdef, source_gen, &body).await?;
 
     let modules = s.config.modules.clone();
     let clock = s.clock.clone();

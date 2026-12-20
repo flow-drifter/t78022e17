@@ -4491,3 +4491,238 @@ async fn edited_provider_checks_the_saved_source_and_keeps_selected_files() {
             .any(|item| item["feed"] == "lists-list")
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn apply_preserves_existing_feed_template_and_skips_probe_when_source_unavailable() {
+    use picket_provider_sdk::testkit::tar;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let offline = Arc::new(AtomicBool::new(false));
+    let offline_srv = Arc::clone(&offline);
+    let server = TestServer::start(&["lists.example"], move |_req| {
+        if offline_srv.load(Ordering::SeqCst) {
+            return Reply::status(503);
+        }
+        Reply::ok(tar(&[
+            (b"lists/custom.txt", 0, b"||one.example^\n||two.example^\n"),
+            (
+                b"lists/new.txt",
+                0,
+                b"0.0.0.0 bad1.example\n0.0.0.0 bad2.example\n",
+            ),
+        ]))
+    })
+    .await;
+    let c = core_with(Some(&server), None).await;
+    let template = json!({
+        "format": "adblock",
+        "name": "Custom Malware",
+        "category": "security",
+        "modes": {"dns": {"mode": "aggregate", "expire_after": "1w"}, "ip": {"mode": "drop"}},
+        "update_gates": {"max_change_ratio": 0.25}
+    });
+    let (st, v) = post(
+        &c,
+        "/feed-providers",
+        json!({
+            "id": "tpl",
+            "name": "Templated Archive",
+            "module": "http",
+            "config": {"url": "https://lists.example/archive.tar", "archive": "tar"},
+            "files": [{"match": "lists/custom.txt", "feed": template}]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    wait_until("initial custom feed created", || async {
+        runs(&c, "tpl-lists-custom").await > 0
+    })
+    .await;
+    settle(&c, "tpl").await;
+
+    // Take source offline; attach existing unprobed feed to block-common without passing format.
+    offline.store(true, Ordering::SeqCst);
+    server.clear();
+    let (st, v) = post(
+        &c,
+        "/feed-providers/tpl/files/apply",
+        json!({
+            "add": [{"file": "lists/custom.txt", "bundles": ["block-common"]}]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(
+        server.seen().is_empty(),
+        "attaching an existing feed must not download/probe the source: {:?}",
+        server.seen()
+    );
+    assert_eq!(
+        get_json(&c, "/feed-providers/tpl").await["files"],
+        json!([{"match": "lists/custom.txt", "feed": template}])
+    );
+    assert!(
+        get_json(&c, "/bundles/block-common").await["feeds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["feed"] == "tpl-lists-custom")
+    );
+
+    // Bring source back online; mixed batch with existing feed + brand-new unprobed file preserves
+    // the existing template while probing and creating the new feed.
+    offline.store(false, Ordering::SeqCst);
+    let (st, v) = post(
+        &c,
+        "/feed-providers/tpl/files/apply",
+        json!({
+            "add": [
+                {"file": "lists/custom.txt", "format": "adblock", "bundles": ["block-common"]},
+                {"file": "lists/new.txt", "bundles": ["block-common"]}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let p_after = get_json(&c, "/feed-providers/tpl").await;
+    let custom_entry = p_after["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["match"] == "lists/custom.txt")
+        .cloned()
+        .expect("custom file entry preserved");
+    assert_eq!(custom_entry["feed"], template);
+    assert!(c.state.feeds.def("tpl-lists-new").is_some());
+    let bundle_feeds = get_json(&c, "/bundles/block-common").await["feeds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["feed"].as_str().map(str::to_string))
+        .collect::<Vec<_>>();
+    assert!(bundle_feeds.contains(&"tpl-lists-custom".to_string()));
+    assert!(bundle_feeds.contains(&"tpl-lists-new".to_string()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn listing_exclusions_and_prospective_pattern_preserve_templates_and_refuse_active_ignore() {
+    use picket_provider_sdk::testkit::tar;
+
+    let server = TestServer::start(&["lists.example"], |_req| {
+        Reply::ok(tar(&[
+            (b"lists/a.txt", 0, b"||a.example^\n"),
+            (b"lists/skip.bak", 0, b"||skip.example^\n"),
+            (b"lists/literal.txt", 0, b"||lit.example^\n"),
+            (b"rules/keep.txt", 0, b"||keep.example^\n"),
+        ]))
+    })
+    .await;
+    let c = core_with(Some(&server), None).await;
+    let glob_template = json!({"format": "adblock", "category": "security"});
+    let (st, v) = post(
+        &c,
+        "/feed-providers",
+        json!({
+            "id": "ex",
+            "name": "Exclusion Archive",
+            "module": "http",
+            "config": {"url": "https://lists.example/ex.tar", "archive": "tar"},
+            "files": [{"match": "lists/*.txt", "feed": glob_template}],
+            "exclude": ["lists/*.bak", "lists/literal.txt"]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    wait_until("initial feed ex-lists-a created", || async {
+        runs(&c, "ex-lists-a").await > 0
+    })
+    .await;
+    settle(&c, "ex").await;
+
+    // 1. Listing reports Core exclusion matching accurately for glob and literal exclusions.
+    let listing = get_json(&c, "/feed-providers/ex/listing").await;
+    let row = |path: &str| {
+        listing["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["file"] == path)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing {path} in {listing}"))
+    };
+    assert_eq!(row("lists/skip.bak")["excluded"], true);
+    assert_eq!(row("lists/skip.bak")["excluded_by"], json!(["lists/*.bak"]));
+    assert_eq!(row("lists/literal.txt")["excluded"], true);
+    assert_eq!(
+        row("lists/literal.txt")["excluded_by"],
+        json!(["lists/literal.txt"])
+    );
+    assert_eq!(row("lists/a.txt")["excluded"], false);
+    assert_eq!(row("lists/a.txt")["excluded_by"], json!([]));
+    assert_eq!(row("lists/a.txt")["feed"], "ex-lists-a");
+
+    // 2. Ignoring an active feed is refused; feed stays active and exclusions stay unchanged.
+    let (st, v) = post(
+        &c,
+        "/feed-providers/ex/files/apply",
+        json!({"ignore": ["lists/a.txt"]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert!(
+        v["error"]["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["code"] == "active_feed"),
+        "{v}"
+    );
+    assert!(c.state.feeds.def("ex-lists-a").is_some());
+
+    // 3. Prospective inclusion pattern rename preserves the glob's feed template in place and
+    //    leaves existing feeds untouched.
+    let (st, v) = post(
+        &c,
+        "/feed-providers/ex/files/apply",
+        json!({"inclusion_pattern": "rules/*.txt"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(
+        get_json(&c, "/feed-providers/ex").await["files"],
+        json!([{"match": "rules/*.txt", "feed": glob_template}])
+    );
+    assert!(c.state.feeds.def("ex-lists-a").is_some());
+
+    // 4. Unignore removes both glob and literal exclusions cleanly.
+    let (st, v) = post(
+        &c,
+        "/feed-providers/ex/files/apply",
+        json!({"unignore": ["lists/*.bak", "lists/literal.txt"]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let listing_after = get_json(&c, "/feed-providers/ex/listing").await;
+    for path in ["lists/skip.bak", "lists/literal.txt"] {
+        let r = listing_after["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["file"] == path)
+            .unwrap();
+        assert_eq!(r["excluded"], false, "{path}: {r}");
+        assert_eq!(r["excluded_by"], json!([]), "{path}: {r}");
+    }
+
+    // 5. Clearing the single glob leaves existing feeds untouched.
+    let (st, v) = post(
+        &c,
+        "/feed-providers/ex/files/apply",
+        json!({"inclusion_pattern": ""}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(get_json(&c, "/feed-providers/ex").await["files"], json!([]));
+    assert!(c.state.feeds.def("ex-lists-a").is_some());
+}

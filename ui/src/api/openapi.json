@@ -17040,6 +17040,19 @@
               "null"
             ]
           },
+          "excluded": {
+            "default": false,
+            "description": "Whether an `exclude` entry on the provider matches this path.",
+            "type": "boolean"
+          },
+          "excluded_by": {
+            "default": [],
+            "description": "Every `exclude` pattern on the provider that matches this path.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "feed": {
             "description": "The feed that reads it; none: **Add as feed** adds it to `files`.",
             "type": [

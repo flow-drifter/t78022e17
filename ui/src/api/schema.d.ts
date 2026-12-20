@@ -7738,6 +7738,14 @@ export type ProviderFile = {
      */
     detected_format?: string | null;
     /**
+     * Whether an `exclude` entry on the provider matches this path.
+     */
+    excluded?: boolean;
+    /**
+     * Every `exclude` pattern on the provider that matches this path.
+     */
+    excluded_by?: Array<string>;
+    /**
      * The feed that reads it; none: **Add as feed** adds it to `files`.
      */
     feed?: string | null;
