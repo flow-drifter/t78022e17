@@ -7,9 +7,13 @@ export const MAX_UNIFI_NAME_BYTES = 128;
 /** Matches `apps/picket-core/src/unifi/api.rs::MAX_WRITES_LISTED`. */
 export const MAX_WRITES_LISTED = 200;
 
+/** Matches `apps/picket-core/src/unifi/mod.rs::WRITE_TTL_S` (15 minutes). */
+export const WRITE_POLL_MAX_AGE_MS = 15 * 60_000;
+
 export type WriteLifecycleKind =
   | "queued"
   | "accepted"
+  | "readback"
   | "awaiting_activation"
   | "active"
   | "not_active"
@@ -26,7 +30,7 @@ export interface ClassifiedUnifiWrite {
   detail: string;
   /** True while Core or the UniFi controller has not finished processing the write yet. */
   inFlight: boolean;
-  /** True when the operation has reached controller confirmation (even if later superseded/inactive). */
+  /** True when a complete controller inventory read has confirmed this write (even if later superseded/inactive). */
   confirmedOnController: boolean;
 }
 
@@ -129,8 +133,111 @@ export function writeOpsEqual(a: WriteOp, b: WriteOp): boolean {
   return false;
 }
 
+/** True once Core has confirmed the write in a complete inventory read. */
+export function isWriteConfirmedByCompleteRead(write: WriteView): boolean {
+  return write.state === "verified" && Boolean(write.verified_read);
+}
+
+/** True after targeted controller readback while still waiting for Core's next complete inventory read. */
+export function isWritePendingCompleteRead(write: WriteView): boolean {
+  return write.state === "verified" && !write.verified_read;
+}
+
 export function isWriteActiveOnEdge(write: WriteView): boolean {
-  return write.state === "verified" && write.activation.length > 0 && write.activation.every((a) => a.active);
+  return (
+    isWriteConfirmedByCompleteRead(write) &&
+    write.activation.length > 0 &&
+    write.activation.every((a) => a.active)
+  );
+}
+
+export function isUnifiWritePending(
+  write: WriteView,
+  allWrites: readonly WriteView[] = [],
+  opts?: { edgeUnifi?: UnifiEdgeStatus; agedOut?: boolean; edgeOnline?: boolean },
+): boolean {
+  return classifyUnifiWrite(write, allWrites, opts).inFlight;
+}
+
+function parseOptionalTimeMs(value: string | null | undefined): number {
+  if (!value) return Number.NaN;
+  return Date.parse(value);
+}
+
+function latestEdgeServerTimeMs(
+  edge: string,
+  edgeUnifi: UnifiEdgeStatus | undefined,
+  writes: readonly WriteView[],
+): number {
+  let latest = Number.NaN;
+  const consider = (value: string | null | undefined) => {
+    const ms = parseOptionalTimeMs(value);
+    if (Number.isFinite(ms) && (!Number.isFinite(latest) || ms > latest)) {
+      latest = ms;
+    }
+  };
+  consider(edgeUnifi?.last_complete_read?.received_at);
+  consider(edgeUnifi?.last_complete_read?.observed_at);
+  consider(edgeUnifi?.last_read?.received_at);
+  consider(edgeUnifi?.last_read?.observed_at);
+  for (const w of writes) {
+    if (w.edge === edge) {
+      consider(w.requested_at);
+      consider(w.reported_at);
+    }
+  }
+  return latest;
+}
+
+function writePollBoundMs(edgeUnifi: UnifiEdgeStatus | undefined): number {
+  return Math.max(WRITE_POLL_MAX_AGE_MS, (edgeUnifi?.controller.refresh_s ?? 0) * 2_000);
+}
+
+function isUnconfirmedWritePastPollBound(
+  write: WriteView,
+  edgeUnifi: UnifiEdgeStatus | undefined,
+  writes: readonly WriteView[],
+  opts?: Readonly<{ observedSince?: ReadonlyMap<string, number>; nowMs?: number }>,
+): boolean {
+  const boundMs = writePollBoundMs(edgeUnifi);
+  const firstObservedMs = opts?.observedSince?.get(write.id);
+  if (firstObservedMs !== undefined && opts?.nowMs !== undefined && opts.nowMs - firstObservedMs >= boundMs) {
+    return true;
+  }
+  const writeAtMs = parseOptionalTimeMs(write.reported_at ?? write.requested_at);
+  if (!Number.isFinite(writeAtMs)) return false;
+  const latestServerMs = latestEdgeServerTimeMs(write.edge, edgeUnifi, writes);
+  if (!Number.isFinite(latestServerMs)) return false;
+  return latestServerMs - writeAtMs >= boundMs;
+}
+
+/**
+ * True while any controller write still needs fast 3 s polling: requested, accepted, or
+ * read back on the controller without a confirming complete read yet, excluding offline gateways,
+ * superseded writes, older controller generations, and long-unconfirmed writes past the poll bound.
+ */
+export function hasPendingUnifiWrites(
+  writes: readonly WriteView[] | undefined,
+  edges?: readonly UnifiEdgeStatus[],
+  opts?: Readonly<{
+    offlineEdges?: ReadonlySet<string>;
+    observedSince?: ReadonlyMap<string, number>;
+    nowMs?: number;
+  }>,
+): boolean {
+  if (!writes || writes.length === 0) return false;
+  const edgeMap = new Map<string, UnifiEdgeStatus>();
+  for (const e of edges ?? []) {
+    edgeMap.set(e.edge, e);
+  }
+  for (const write of writes) {
+    if (opts?.offlineEdges?.has(write.edge)) continue;
+    const edgeUnifi = edgeMap.get(write.edge);
+    if (!isUnifiWritePending(write, writes, { edgeUnifi })) continue;
+    if (write.state === "requested") return true;
+    if (!isUnconfirmedWritePastPollBound(write, edgeUnifi, writes, opts)) return true;
+  }
+  return false;
 }
 
 function isWriteNewer(
@@ -161,7 +268,7 @@ export function findSupersedingWrite(
   return allWrites.find(
     (other) =>
       other.edge === write.edge &&
-      other.state === "verified" &&
+      isWriteConfirmedByCompleteRead(other) &&
       writeTargetKey(other.edge, other.op) === target &&
       isWriteNewer(other, write, allWrites, agedOut) &&
       (!active || !writeOpsEqual(write.op, other.op)),
@@ -177,6 +284,17 @@ function classifyVerifiedWrite(
   write: WriteView,
   opts?: { edgeUnifi?: UnifiEdgeStatus; edgeOnline?: boolean },
 ): ClassifiedUnifiWrite {
+  if (isWritePendingCompleteRead(write)) {
+    return {
+      kind: "readback",
+      label: "Read back on controller",
+      tone: "amber",
+      detail:
+        "Read back on the UniFi controller; waiting for the next complete inventory read to confirm and apply it.",
+      inFlight: true,
+      confirmedOnController: false,
+    };
+  }
   if (isWriteActiveOnEdge(write)) {
     return {
       kind: "active",
@@ -246,6 +364,7 @@ export function classifyUnifiWrite(
       confirmedOnController: false,
     };
   }
+  const confirmed = isWriteConfirmedByCompleteRead(write);
   const currentGen = opts?.edgeUnifi?.controller.generation;
   if (currentGen && write.generation !== currentGen) {
     return {
@@ -254,7 +373,7 @@ export function classifyUnifiWrite(
       tone: "gray",
       detail: "Superseded by a newer controller generation.",
       inFlight: false,
-      confirmedOnController: write.state === "verified",
+      confirmedOnController: confirmed,
     };
   }
   if (findSupersedingWrite(write, allWrites, opts?.agedOut)) {
@@ -264,7 +383,7 @@ export function classifyUnifiWrite(
       tone: "gray",
       detail: "Superseded by a newer confirmed change on this controller.",
       inFlight: false,
-      confirmedOnController: write.state === "verified",
+      confirmedOnController: confirmed,
     };
   }
   if (opts?.agedOut) {
@@ -272,12 +391,11 @@ export function classifyUnifiWrite(
       kind: "archived",
       label: "Outside recent history",
       tone: "gray",
-      detail:
-        write.state === "verified"
-          ? `Confirmed on the controller earlier; no longer in the latest ${MAX_WRITES_LISTED} writes, so current gateway activation cannot be confirmed from write history.`
-          : `No longer in the latest ${MAX_WRITES_LISTED} controller writes. Check current inventory before submitting again.`,
+      detail: confirmed
+        ? `Confirmed on the controller earlier; no longer in the latest ${MAX_WRITES_LISTED} writes, so current gateway activation cannot be confirmed from write history.`
+        : `No longer in the latest ${MAX_WRITES_LISTED} controller writes. Check current inventory before submitting again.`,
       inFlight: false,
-      confirmedOnController: write.state === "verified",
+      confirmedOnController: confirmed,
     };
   }
   if (write.state === "requested") {

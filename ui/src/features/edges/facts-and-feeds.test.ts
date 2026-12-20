@@ -5,26 +5,39 @@ import {
   conditionWords,
   conditionsOf,
   connectionWords,
+  deleteEdgePath,
   detailText,
   diagLogWords,
   eventWords,
+  isControllerGenerationChange,
+  isNatCleanupDismissible,
   KEY_RE,
+  normalizeEdgeKey,
+  normalizeSha256Pin,
   offeredRelease,
   pendingRequest,
+  readEdgePath,
   releaseNextWords,
   releaseOf,
+  resolveControllerPin,
+  setEdgePath,
+  summarizeEdgePoliciesForDelete,
+  unavailableCapabilities,
+  validateEdgeIntField,
   verdictTotal,
 } from "./facts";
 import { bundlesOf, declaredDomainsAs, feedState, FEED_STATE, importMismatch, sum } from "@/features/feeds/state";
 import { MAX_TTL_S, scopeRefusal } from "@/features/lookup-providers/policy";
 import { withValueAt } from "@/features/lists/value";
-import type { BundleDef, EdgeStatusView, FeedStatus, LookupProviderDef, ProfileDef } from "@/api/types";
+import type { BundleDef, EdgeStatusView, FeedStatus, LookupProviderDef, PolicyRow, ProfileDef } from "@/api/types";
 
 describe("edge facts and release wording", () => {
   it("validates edge key fingerprints and formats arbitrary detail payloads", () => {
     expect(KEY_RE.test("SHA256:" + "A".repeat(43))).toBe(true);
     expect(KEY_RE.test("SHA256:" + "A".repeat(43) + "=")).toBe(true);
     expect(KEY_RE.test("SHA256:short")).toBe(false);
+    expect(normalizeEdgeKey(` SHA256:${"A".repeat(43)}= `)).toBe(`SHA256:${"A".repeat(43)}`);
+    expect(normalizeEdgeKey(`SHA256:${"A".repeat(43)}`)).toBe(`SHA256:${"A".repeat(43)}`);
 
     expect(detailText(null)).toBeNull();
     expect(detailText("")).toBeNull();
@@ -105,6 +118,123 @@ describe("edge facts and release wording", () => {
     ];
     expect(verdictTotal(undefined, providers)).toBeNull();
     expect(verdictTotal(profiles, providers)).toBe(4);
+  });
+
+  it("classifies dismissible NAT cleanup markers and summarises policy deletion risks by family", () => {
+    const ownedPending = {
+      state: "cleanup_pending" as const,
+      family: "ipv4" as const,
+      generation: "gen-1",
+      marker: "m-owned",
+      error: { code: "remove_pending", detail: "edge removes it" },
+    };
+    const unproven = {
+      state: "cleanup_pending" as const,
+      family: "ipv6" as const,
+      generation: "gen-1",
+      marker: "m-unproven",
+      error: { code: "unproven", detail: "not found on current controller" },
+    };
+    const oldGen = {
+      state: "cleanup_pending" as const,
+      family: "ipv4" as const,
+      generation: "gen-old",
+      marker: "m-old",
+      error: { code: "remove_pending", detail: "older controller" },
+    };
+    expect(isNatCleanupDismissible({ generation: "gen-1" }, ownedPending)).toBe(false);
+    expect(isNatCleanupDismissible({ generation: "gen-1" }, unproven)).toBe(true);
+    expect(isNatCleanupDismissible({ generation: "gen-1" }, oldGen)).toBe(true);
+    expect(isNatCleanupDismissible({ generation: null }, ownedPending)).toBe(true);
+
+    const policies: PolicyRow[] = [
+      {
+        edge: "e1",
+        network: "lan",
+        name: "Home LAN",
+        generation: "gen-1",
+        policy: { network: "lan", ipv6: "redirect", destination: "enforce" },
+        redirect: true,
+        suspended: null,
+        status: {
+          network: "lan",
+          families: [
+            { family: "ipv4", dns: "redirect" },
+            { family: "ipv6", dns: "missing" },
+          ],
+        },
+        nat: [
+          { state: "verified", family: "ipv4", generation: "gen-1" },
+          { state: "conflict", family: "ipv6", generation: "gen-1", error: { code: "conflict", detail: "admin rule" } },
+          ownedPending,
+          unproven,
+        ],
+        editable: true,
+        off_only: false,
+      },
+    ];
+    const summary = summarizeEdgePoliciesForDelete(policies);
+    expect(summary.redirected).toEqual([
+      {
+        network: "lan",
+        label: "Home LAN",
+        suspended: null,
+        familySummary: "IPV4 verified, IPV6 conflict",
+      },
+    ]);
+    expect(summary.incompleteNat).toHaveLength(1);
+    expect(summary.incompleteNat[0]).toMatchObject({ family: "IPV6", state: "conflict" });
+    expect(summary.cleanupEntries).toHaveLength(2);
+    expect(summary.cleanupEntries.find((c) => c.marker === "m-owned")?.dismissible).toBe(false);
+    expect(summary.cleanupEntries.find((c) => c.marker === "m-unproven")?.dismissible).toBe(true);
+  });
+
+  it("validates integer edge settings, nested path pruning, PEM/SHA-256 pins, generation changes, and missing capabilities (#1217, #1218, #1224)", async () => {
+    expect(validateEdgeIntField("", { label: "Wait", min: 0, max: 2000 })).toMatchObject({ ok: false });
+    expect(validateEdgeIntField("   ", { label: "Wait", min: 0, max: 2000 })).toMatchObject({ ok: false });
+    expect(validateEdgeIntField("12.5", { label: "Wait", min: 0, max: 2000 })).toMatchObject({ ok: false });
+    expect(validateEdgeIntField("-1", { label: "Wait", min: 0, max: 2000 })).toMatchObject({ ok: false });
+    expect(validateEdgeIntField("2001", { label: "Wait", min: 0, max: 2000 })).toMatchObject({ ok: false });
+    expect(validateEdgeIntField("0", { label: "Wait", min: 0, max: 2000 })).toEqual({ ok: true, value: 0 });
+    expect(validateEdgeIntField("2000", { label: "Wait", min: 0, max: 2000 })).toEqual({ ok: true, value: 2000 });
+    expect(validateEdgeIntField("", { label: "SSD", min: 1, max: 1024, allowEmptyNull: true })).toEqual({
+      ok: true,
+      value: null,
+    });
+
+    const obj: Record<string, unknown> = { firewall: { ack_wait_ms: 20 }, unifi: { networks: [] } };
+    expect(readEdgePath(obj, "firewall.ack_wait_ms")).toEqual({ present: true, value: 20 });
+    setEdgePath(obj, "logging.ssd_spool_max_mib", null);
+    expect(readEdgePath(obj, "logging.ssd_spool_max_mib")).toEqual({ present: true, value: null });
+    deleteEdgePath(obj, "firewall.ack_wait_ms");
+    expect(obj.firewall).toBeUndefined();
+    expect(obj.unifi).toEqual({ networks: [] });
+
+    const hex = "a".repeat(64);
+    expect(normalizeSha256Pin(`SHA256:${hex.toUpperCase()}`)).toBe(hex);
+    expect(await resolveControllerPin("")).toEqual({ ok: true, pin: null, derivedFromPem: false });
+    expect(await resolveControllerPin(hex)).toEqual({ ok: true, pin: hex, derivedFromPem: false });
+    const der = new Uint8Array([0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02]);
+    const pem = `-----BEGIN CERTIFICATE-----\n${btoa(String.fromCharCode(...der))}\n-----END CERTIFICATE-----\n`;
+    const derived = await resolveControllerPin(pem);
+    expect(derived.ok).toBe(true);
+    if (derived.ok) {
+      expect(derived.derivedFromPem).toBe(true);
+      expect(derived.pin).toMatch(/^[0-9a-f]{64}$/);
+    }
+    expect(await resolveControllerPin(`${pem}\n${pem}`)).toMatchObject({ ok: false });
+
+    const current = { url: "https://198.51.100.1", api_key_secret: "k1", trust_store: null, pin_sha256: null };
+    expect(isControllerGenerationChange({ ...current }, current)).toBe(false);
+    expect(isControllerGenerationChange({ ...current, url: "https://198.51.100.2" }, current)).toBe(true);
+    expect(isControllerGenerationChange({ ...current, api_key_secret: "k2" }, current)).toBe(true);
+    expect(isControllerGenerationChange({ ...current, trust_store: "ca-1" }, current)).toBe(true);
+    expect(isControllerGenerationChange({ ...current, pin_sha256: hex }, current)).toBe(true);
+
+    expect(unavailableCapabilities({ adoption: true, groups: true, tags: false, nat: false, port_history: true })).toEqual([
+      "device tags",
+      "NAT rules",
+    ]);
   });
 });
 

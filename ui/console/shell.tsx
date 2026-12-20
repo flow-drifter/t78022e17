@@ -65,6 +65,7 @@ export interface ConsoleShellProps {
   page: Page;
   go: Go;
   activeAlerts: number;
+  pendingKeys?: number;
   version: string;
   userLabel: string;
   theme: Theme;
@@ -276,11 +277,13 @@ function NavGroups({
   entries,
   page,
   activeAlerts,
+  pendingKeys = 0,
   go,
 }: Readonly<{
   entries: [string, Page[]][];
   page: Page;
   activeAlerts: number;
+  pendingKeys?: number;
   go: Go;
 }>) {
   return (
@@ -290,7 +293,15 @@ function NavGroups({
           <h3>{name}</h3>
           {items.map((p) => {
             const Icon = icons[p];
-            const label = p === "alerts" ? `Alerts, ${activeAlerts} open` : pages[p];
+            let label: string = pages[p];
+            if (p === "alerts") {
+              label = `Alerts, ${activeAlerts} open`;
+            } else if (p === "unifi" && pendingKeys > 0) {
+              label = `${pages[p]}, ${pendingKeys} pending ${pendingKeys === 1 ? "key" : "keys"}`;
+            }
+            let count = 0;
+            if (p === "alerts") count = activeAlerts;
+            else if (p === "unifi") count = pendingKeys;
             return (
               <a
                 className={phoneLinks.includes(p) ? "navlink" : "navlink overflow-link"}
@@ -302,7 +313,7 @@ function NavGroups({
               >
                 <Icon />
                 <span>{pages[p]}</span>
-                {p === "alerts" && activeAlerts > 0 && <b>{activeAlerts}</b>}
+                {count > 0 && <b>{count}</b>}
               </a>
             );
           })}
@@ -407,6 +418,7 @@ export function ConsoleShell({
   page,
   go,
   activeAlerts,
+  pendingKeys = 0,
   version,
   userLabel,
   theme,
@@ -484,7 +496,7 @@ export function ConsoleShell({
         </div>
       </header>
       <nav className="sidebar" aria-label="Main navigation">
-        <NavGroups entries={groups} page={page} activeAlerts={activeAlerts} go={go} />
+        <NavGroups entries={groups} page={page} activeAlerts={activeAlerts} pendingKeys={pendingKeys} go={go} />
         <button
           className="navlink manage-link overflow-link"
           title="Manage"

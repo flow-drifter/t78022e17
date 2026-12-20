@@ -741,7 +741,8 @@ describe("profile member links and unknown-vs-empty access states (#1063)", () =
     expect(await screen.findByText("Could not load UniFi device")).toBeInTheDocument();
     expect(screen.queryByText("UniFi device not found")).not.toBeInTheDocument();
     deviceFail = false;
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    const devNote = screen.getByText("Could not load UniFi device").closest<HTMLElement>(".note")!;
+    fireEvent.click(within(devNote).getByRole("button", { name: "Retry" }));
     expect(await screen.findByRole("heading", { name: "Office AP" })).toBeInTheDocument();
     devView.unmount();
 

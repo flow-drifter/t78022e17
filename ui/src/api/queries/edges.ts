@@ -35,10 +35,21 @@ export function useEdgeResolved(id: string | undefined) {
   });
 }
 
+/** Core's live defaults for a new gateway draft (`POST /edge-drafts/resolve`), avoiding hardcoded defaults in the UI. */
+export function useEdgeDefaults(enabled = true) {
+  return useQuery({
+    queryKey: ["edges", "defaults"] as const,
+    queryFn: ({ signal }) => unwrap(client.POST("/api/ui/v1/edge-drafts/resolve", { body: {}, signal })),
+    enabled,
+    staleTime: 60_000,
+  });
+}
+
 /** Edge keys waiting for approval. Core sends no event when one arrives: `refetchInterval` reads them again while a view shows them on every page (the top bar). */
-export function usePendingEdges(refetchInterval?: number) {
+export function usePendingEdges(refetchInterval?: number, enabled = true) {
   return useQuery({
     refetchInterval,
+    enabled,
     queryKey: qk.pending,
     queryFn: ({ signal }) =>
       fetchAllPages<PendingEdge>((cursor) =>
@@ -92,8 +103,20 @@ export function useDeleteEdge() {
       serialised(`edges/${id}`, () => unwrap(client.DELETE("/api/ui/v1/edges/{id}", { params: { path: { id } } }))),
     onSettled: () => {
       void qc.cancelQueries({ queryKey: ["unifi"] }, { silent: true });
+      void qc.cancelQueries({ queryKey: ["references"] }, { silent: true });
+      void qc.cancelQueries({ queryKey: qk.secrets }, { silent: true });
+      void qc.cancelQueries({ queryKey: qk.diagSources }, { silent: true });
+      void qc.cancelQueries({ queryKey: ["allow-grants"] }, { silent: true });
+      void qc.cancelQueries({ queryKey: qk.tempAllows }, { silent: true });
       void qc.invalidateQueries({ queryKey: qk.edges });
       void qc.invalidateQueries({ queryKey: ["unifi"] });
+      void qc.invalidateQueries({ queryKey: ["references"] });
+      void qc.invalidateQueries({ queryKey: qk.secrets });
+      void qc.invalidateQueries({ queryKey: qk.diagSources });
+      void qc.invalidateQueries({ queryKey: ["allow-grants"] });
+      void qc.invalidateQueries({ queryKey: qk.tempAllows });
+      void qc.invalidateQueries({ queryKey: ["alerts"] });
+      void qc.invalidateQueries({ queryKey: ["devices"] });
       void qc.invalidateQueries({ queryKey: qk.issues });
     },
   });
@@ -138,6 +161,7 @@ export function useEdgeMutation<V>(fn: (v: V) => Promise<unknown>, opts: { remov
       // Cancel any in-flight UniFi read (including an initial read with no cached data) before
       // invalidating so pre-save UniFi status never masks the saved edge until the next 30 s poll.
       void qc.cancelQueries({ queryKey: ["unifi"] }, { silent: true });
+      void qc.invalidateQueries({ queryKey: qk.pending });
       void qc.invalidateQueries({ queryKey: ["unifi"] });
       void qc.invalidateQueries({ queryKey: qk.issues });
       if (!opts.removes) await edges;

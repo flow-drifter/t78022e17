@@ -1,0 +1,1024 @@
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
+import type { ControllerView, PendingEdge, PolicyRow, UnifiEdgeStatus } from "@/api/types";
+import { makeQueryClient } from "@/lib/query-client";
+import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
+import { LiveApp } from "./app";
+
+const T0 = "2026-12-19T10:00:00Z";
+const T1 = "2026-12-19T10:05:00Z";
+
+// Synthetic SHA-256 display fingerprints and distinct 43-char base64url key_path values.
+const FP_A = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+const FP_A_NO_PAD = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const FP_B = "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
+const FP_PEND_1_DISPLAY = "SHA256:abc+def/0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ=";
+const FP_PEND_1_PATH = "abc-def_0123456789ABCDEFGHIJKLMNOPQRSTUVWXY";
+const FP_PEND_2_DISPLAY = "SHA256:zyx+wvu/9876543210ABCDEFGHIJKLMNOPQRSTUVWXYZ=";
+const FP_PEND_2_PATH = "zyx-wvu_9876543210ABCDEFGHIJKLMNOPQRSTUVWXY";
+
+function renderLive(path: string) {
+  window.history.replaceState(null, "", path);
+  const qc = makeQueryClient({ retry: false });
+  return { qc, ...render(<LiveApp queryClient={qc} />) };
+}
+
+function baseIdentity(overrides: Record<string, unknown> = {}) {
+  return {
+    version: "0.9.0",
+    dataset: "ds-test",
+    fingerprint: "SHA256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    plain_http: false,
+    services: {
+      edge_api: "https://198.51.100.1:7443",
+      doh: "https://dns.example.test:8443/dns-query",
+      downloads: "https://198.51.100.1:8080",
+    },
+    ...overrides,
+  };
+}
+
+function baseSettings() {
+  return {
+    version: "s-1",
+    stored: [],
+    release_keys: [],
+    settings: { edge_api: { port: 7443 } },
+    lanca: { zones: [], fingerprint: "", clock_synced: true, listeners: [] },
+  };
+}
+
+function makeController(overrides: Partial<ControllerView> = {}): ControllerView {
+  return {
+    edge: "e1",
+    url: "https://198.51.100.2",
+    api_key_secret: "unifi-key",
+    api_key_set: true,
+    generation: "gen-1",
+    trust_store: "ca-1",
+    pin_sha256: null,
+    refresh_s: 300,
+    max_age_s: 86400,
+    updated_at: T0,
+    ...overrides,
+  };
+}
+
+function makeUnifiEdgeStatus(overrides: Partial<UnifiEdgeStatus> = {}): UnifiEdgeStatus {
+  return {
+    edge: "e1",
+    name: "Home gateway",
+    controller: makeController(),
+    ready: true,
+    site: { id: "s1", name: "Default", freshness: "fresh", observed_at: T0 },
+    state: "active",
+    lease_expires_at: "2026-12-20T10:00:00Z",
+    ...overrides,
+  };
+}
+
+function makePolicyRow(overrides: Partial<PolicyRow> = {}): PolicyRow {
+  return {
+    edge: "e1",
+    network: "net-1",
+    name: "Home LAN",
+    generation: "gen-1",
+    policy: { network: "net-1", ipv6: "redirect", destination: "enforce" },
+    redirect: true,
+    suspended: null,
+    status: {
+      network: "net-1",
+      families: [
+        { family: "ipv4", dns: "redirect" },
+        { family: "ipv6", dns: "missing" },
+      ],
+    },
+    nat: [
+      { state: "verified", family: "ipv4", generation: "gen-1" },
+      { state: "conflict", family: "ipv6", generation: "gen-1", error: { code: "conflict", detail: "admin rule" } },
+    ],
+    editable: true,
+    off_only: false,
+    ...overrides,
+  };
+}
+
+describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable reads, safe deletion, key confirmation, and conflict retries", () => {
+  it("uses key_path for pending approve/dismiss, handles expiry and retryable failure, updates nav badge, and hides enrolment after first report (#1216, #1223)", async () => {
+    let pendingItems: PendingEdge[] = [
+      {
+        key: FP_PEND_1_DISPLAY,
+        key_path: FP_PEND_1_PATH,
+        addr: "198.51.100.21:41234",
+        claimed_name: "Lab gateway",
+        first_seen: T0,
+        last_seen: T1,
+      },
+      {
+        key: FP_PEND_2_DISPLAY,
+        key_path: FP_PEND_2_PATH,
+        addr: "198.51.100.22:41235",
+        claimed_name: "Garage gateway",
+        first_seen: T0,
+        last_seen: T1,
+      },
+    ];
+    let failFirstApprove = true;
+    let dismissExpired = false;
+    let edgeReportedState: "never" | "online" | "offline" = "never";
+    let edges: Record<string, unknown>[] = [];
+    let identityData = baseIdentity();
+
+    const api = mockApi([
+      { method: "GET", path: "/identity", pure: true, body: () => identityData },
+      { method: "GET", path: "/settings", pure: true, body: () => baseSettings() },
+      { method: "GET", path: "/edges", pure: true, body: () => ({ items: edges, next_cursor: null }) },
+      { method: "GET", path: "/edges/pending", pure: true, body: () => ({ items: pendingItems, next_cursor: null }) },
+      { method: "GET", path: "/unifi/devices", pure: true, body: [] },
+      { method: "GET", path: "/unifi/controllers", pure: true, body: [] },
+      { method: "GET", path: "/unifi/status", pure: true, body: { edges: [] } },
+      { method: "GET", path: "/unifi/network-policies", pure: true, body: [] },
+      { method: "GET", path: "/unifi/writes", pure: true, body: [] },
+      { method: "GET", path: "/alerts", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/allow-grants", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/references", pure: true, body: { used_by: [], uses: [] } },
+      {
+        method: "POST",
+        path: new RegExp(`^/edges/pending/${FP_PEND_1_PATH}/approve$`),
+        refuses: true,
+        body: (c: Call) => {
+          if (failFirstApprove) {
+            failFirstApprove = false;
+            return reply(500, { error: { code: "internal", message: "Temporary write failure" } });
+          }
+          const body = c.body as { name: string };
+          pendingItems = pendingItems.filter((p) => p.key_path !== FP_PEND_1_PATH);
+          edges = [
+            {
+              id: "e-lab",
+              name: body.name,
+              key: FP_PEND_1_DISPLAY,
+              status: { edge: "e-lab", online: false, last_seen: null, conditions: [] },
+            },
+          ];
+          return reply(201, { id: "e-lab", warnings: [] });
+        },
+      },
+      {
+        method: "DELETE",
+        path: new RegExp(`^/edges/pending/${FP_PEND_2_PATH}$`),
+        refuses: true,
+        body: () => {
+          pendingItems = pendingItems.filter((p) => p.key_path !== FP_PEND_2_PATH);
+          if (dismissExpired) {
+            return reply(404, { error: { code: "not_found", message: "no pending edge with that key" } });
+          }
+          return reply(204, null);
+        },
+      },
+      {
+        method: "GET",
+        path: "/edges/e-lab/status",
+        pure: true,
+        body: () => ({
+          edge: "e-lab",
+          name: "Lab Primary",
+          online: edgeReportedState === "online",
+          last_seen: edgeReportedState === "never" ? null : T1,
+          hello: edgeReportedState === "never" ? null : { edge_version: "0.9.0", arch: "aarch64" },
+          conditions: [],
+          release_state: { running: edgeReportedState === "never" ? null : "0.9.0", offered: "0.9.0", next: "none" },
+          requests: [],
+          events: [],
+        }),
+      },
+      {
+        method: "GET",
+        path: "/edges/e-lab/resolved",
+        pure: true,
+        body: {
+          stored: { id: "e-lab", name: "Lab Primary", key: FP_PEND_1_DISPLAY },
+          effective: { id: "e-lab", name: "Lab Primary", key: FP_PEND_1_DISPLAY, auto_update: true, firewall: { ack_wait_ms: 20 } },
+          inherited: { auto_update: true, firewall: { ack_wait_ms: 20 } },
+          revision: "rev-1",
+        },
+      },
+    ]);
+
+    const { qc } = renderLive("/new/unifi");
+
+    // Sidebar nav badge shows pending count without creating an alert.
+    const unifiNav = await screen.findByRole("link", { name: "UniFi Devices, 2 pending keys" });
+    expect(unifiNav).toHaveTextContent("2");
+    expect(screen.getByRole("link", { name: "Alerts, 0 open" })).toBeInTheDocument();
+
+    const inspector = await screen.findByRole("complementary", { name: "Details" });
+    // Core enrolment address stays distinct from DoH.
+    expect(within(inspector).getByText("https://198.51.100.1:7443")).toBeInTheDocument();
+    expect(within(inspector).queryByText("https://dns.example.test:8443/dns-query")).not.toBeInTheDocument();
+    // Display fingerprint remains visible for comparison.
+    expect(within(inspector).getByText(FP_PEND_1_DISPLAY)).toBeInTheDocument();
+    expect(within(inspector).getByText(FP_PEND_2_DISPLAY)).toBeInTheDocument();
+
+    // Dismissing an expired pending key sends DELETE with key_path and surfaces the expiry banner after refresh.
+    dismissExpired = true;
+    const secondCard = within(inspector).getByText(FP_PEND_2_DISPLAY).closest(".live-card") as HTMLElement;
+    fireEvent.click(within(secondCard).getByRole("button", { name: "Dismiss" }));
+    expect(await within(inspector).findByText("Pending key no longer available")).toBeInTheDocument();
+    expect(api.calls.some((c) => c.method === "DELETE" && c.path === `/edges/pending/${FP_PEND_2_PATH}`)).toBe(true);
+    await waitFor(() => expect(screen.getByRole("link", { name: "UniFi Devices, 1 pending key" })).toBeInTheDocument());
+
+    // Retryable failure on approve keeps custom name and allows retry, using key_path (never display fingerprint).
+    const firstCard = within(inspector).getByText(FP_PEND_1_DISPLAY).closest(".live-card") as HTMLElement;
+    const nameInput = within(firstCard).getByLabelText(`Name for ${FP_PEND_1_DISPLAY}`);
+    fireEvent.change(nameInput, { target: { value: "Lab Primary" } });
+    fireEvent.click(within(firstCard).getByRole("button", { name: "Approve gateway" }));
+    expect(await within(firstCard).findByText(/Temporary write failure/i)).toBeInTheDocument();
+    expect(nameInput).toHaveValue("Lab Primary");
+
+    fireEvent.click(within(firstCard).getByRole("button", { name: "Approve gateway" }));
+    expect(await screen.findByText("Gateway approved")).toBeInTheDocument();
+    const approveCalls = api.calls.filter(
+      (c) => c.method === "POST" && c.path === `/edges/pending/${FP_PEND_1_PATH}/approve`,
+    );
+    expect(approveCalls).toHaveLength(2);
+    expect(approveCalls[1]?.body).toEqual({ name: "Lab Primary" });
+    await waitFor(() => expect(window.location.pathname).toBe("/unifi/e-lab"));
+    await waitFor(() => expect(screen.getByRole("link", { name: "UniFi Devices" })).toBeInTheDocument());
+
+    // Never-connected gateway shows Connect to Core with first-report guidance.
+    const labInspector = await screen.findByRole("complementary", { name: "Details" });
+    expect(await within(labInspector).findByText("Never connected")).toBeInTheDocument();
+    expect(within(labInspector).getByText(/has not reported to Core yet/i)).toBeInTheDocument();
+    expect(within(labInspector).getByText("https://198.51.100.1:7443")).toBeInTheDocument();
+
+    // Missing edge_api address preserves literal-IP fallback guidance.
+    identityData = baseIdentity({ services: { doh: "https://dns.example.test:8443/dns-query" } });
+    await qc.invalidateQueries({ queryKey: ["identity"] });
+    expect(await screen.findByText(/Edges require Core's literal IP address on port/i)).toBeInTheDocument();
+
+    // Once the gateway reports (online), enrolment setup hides.
+    edgeReportedState = "online";
+    await qc.invalidateQueries({ queryKey: ["edges", "e-lab", "status"] });
+    expect(await within(screen.getByRole("complementary", { name: "Details" })).findByText("Online")).toBeInTheDocument();
+    expect(screen.queryByText("Connect to Core")).not.toBeInTheDocument();
+
+    // When a previously connected gateway goes offline, enrolment setup remains hidden.
+    edgeReportedState = "offline";
+    await qc.invalidateQueries({ queryKey: ["edges", "e-lab", "status"] });
+    expect(await within(screen.getByRole("complementary", { name: "Details" })).findByText("Offline")).toBeInTheDocument();
+    expect(screen.queryByText("Connect to Core")).not.toBeInTheDocument();
+  });
+
+  it("confirms gateway key replacement on normal save and conflict overwrite while keeping ordinary edits inline (#1219)", async () => {
+    let stored: Record<string, unknown> = { id: "e1", name: "Home gateway", key: FP_A, cache: { size_mib: 16 } };
+    let revision = "rev-1";
+    let failConflictOnce = false;
+    const putCalls: Array<{ body: Record<string, unknown>; baseRevision: string | null }> = [];
+
+    mockApi([
+      {
+        method: "GET",
+        path: "/edges",
+        pure: true,
+        body: () => ({
+          items: [
+            {
+              id: "e1",
+              name: stored.name,
+              key: stored.key,
+              auto_update: true,
+              firewall: { ack_wait_ms: 20 },
+              status: { edge: "e1", online: true, last_seen: T0, conditions: [] },
+            },
+          ],
+          next_cursor: null,
+        }),
+      },
+      { method: "GET", path: "/edges/pending", pure: true, body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/edges/e1/status",
+        pure: true,
+        body: () => ({ edge: "e1", name: stored.name, online: true, last_seen: T0, conditions: [], requests: [], events: [] }),
+      },
+      {
+        method: "GET",
+        path: "/edges/e1/resolved",
+        pure: true,
+        body: () => ({
+          stored,
+          effective: { ...stored, auto_update: true, firewall: { ack_wait_ms: 20 } },
+          inherited: { auto_update: true, firewall: { ack_wait_ms: 20 } },
+          revision,
+        }),
+      },
+      {
+        method: "PUT",
+        path: "/edges/e1",
+        refuses: true,
+        body: (c: Call) => {
+          if (failConflictOnce) {
+            failConflictOnce = false;
+            revision = "rev-2";
+            stored = { ...stored, name: "Edited elsewhere" };
+            return reply(409, { error: { code: "intent_changed", message: "Gateway changed elsewhere." } });
+          }
+          const body = c.body as Record<string, unknown>;
+          putCalls.push({ body, baseRevision: c.query.get("base_revision") });
+          stored = body;
+          revision = `rev-${putCalls.length + 2}`;
+          return { ok: true };
+        },
+      },
+      { method: "GET", path: "/unifi/controllers", pure: true, body: [] },
+      { method: "GET", path: "/unifi/status", pure: true, body: { edges: [] } },
+      { method: "GET", path: "/unifi/network-policies", pure: true, body: [] },
+      { method: "GET", path: "/unifi/devices", pure: true, body: [] },
+      { method: "GET", path: "/unifi/writes", pure: true, body: [] },
+    ]);
+
+    renderLive("/unifi/e1/settings");
+    const nameInput = await screen.findByLabelText("Gateway name");
+    const keyInput = screen.getByLabelText("Key fingerprint");
+
+    // Unchanged key (even with padding omitted) saves inline without confirmation dialog.
+    fireEvent.change(nameInput, { target: { value: "Primary gateway" } });
+    fireEvent.change(keyInput, { target: { value: FP_A_NO_PAD } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText("Gateway settings saved")).toBeInTheDocument();
+    expect(screen.queryByText("Replace gateway key fingerprint?")).not.toBeInTheDocument();
+    expect(putCalls).toHaveLength(1);
+
+    // Invalid key shows inline error and does not open confirmation dialog.
+    fireEvent.change(keyInput, { target: { value: "not-a-fingerprint" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText("Enter a valid SHA256 fingerprint.")).toBeInTheDocument();
+    expect(screen.queryByText("Replace gateway key fingerprint?")).not.toBeInTheDocument();
+    expect(putCalls).toHaveLength(1);
+
+    // Valid new key opens confirmation dialog with gateway, old/new fingerprints, and impact.
+    fireEvent.change(keyInput, { target: { value: FP_B } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("Replace gateway key fingerprint?")).toBeInTheDocument();
+    expect(within(dialog).getByText(/stop accepting reports from the previous key/i)).toBeInTheDocument();
+    expect(within(dialog).getByText(FP_A_NO_PAD)).toBeInTheDocument();
+    expect(within(dialog).getByText(FP_B)).toBeInTheDocument();
+    expect(putCalls).toHaveLength(1);
+
+    // Cancelling preserves draft and sends no write.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(keyInput).toHaveValue(FP_B);
+    expect(putCalls).toHaveLength(1);
+
+    // Confirming when a 409 conflict occurs surfaces the conflict, and "Save mine over it" confirms key replacement again.
+    failConflictOnce = true;
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Replace key" }));
+    expect(await screen.findByText("Gateway changed elsewhere")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Save mine over it" }));
+    const overwriteDialog = await screen.findByRole("dialog");
+    expect(within(overwriteDialog).getByText("Replace gateway key fingerprint?")).toBeInTheDocument();
+    fireEvent.click(within(overwriteDialog).getByRole("button", { name: "Replace key" }));
+    expect(await screen.findByText("Gateway settings saved")).toBeInTheDocument();
+    expect(putCalls).toHaveLength(2);
+    expect(putCalls[1]?.body.key).toBe(FP_B);
+    expect(putCalls[1]?.body.cache).toEqual({ size_mib: 16 });
+  });
+
+  it("handles gateway and controller conflict retries, validation errors, failed reloads, and prevents unhandled rejections or duplicate writes (#1220)", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (e: PromiseRejectionEvent) => {
+      e.preventDefault();
+      unhandled.push(e.reason);
+    };
+    window.addEventListener("unhandledrejection", onUnhandled);
+
+    try {
+      let edgeStored: Record<string, unknown> = {
+        id: "e1",
+        name: "Home gateway",
+        key: FP_A,
+        cache: { size_mib: 32 },
+      };
+      let edgeRev = "e-rev-1";
+      let failResolvedRead = false;
+      let edgePutMode: "ok" | "500" | "409" | "hold" = "ok";
+      const edgePutGate: { release: (() => void) | null } = { release: null };
+      let edgePutCount = 0;
+
+      let controller: ControllerView = makeController({ url: "https://198.51.100.2", generation: "gen-1", updated_at: T0 });
+      let failControllerRead = false;
+      let controllerPutMode: "ok" | "500" | "409" = "409";
+      let controllerPutCount = 0;
+
+      mockApi([
+        {
+          method: "GET",
+          path: "/edges",
+          pure: true,
+          body: () => ({
+            items: [{ id: "e1", name: edgeStored.name, key: FP_A, auto_update: true, firewall: { ack_wait_ms: 20 } }],
+            next_cursor: null,
+          }),
+        },
+        { method: "GET", path: "/edges/pending", pure: true, body: { items: [], next_cursor: null } },
+        { method: "GET", path: "/edges/e1/status", pure: true, body: { edge: "e1", name: "Home gateway", online: true, last_seen: T0, conditions: [], requests: [], events: [] } },
+        {
+          method: "GET",
+          path: "/edges/e1/resolved",
+          refuses: true,
+          body: () => {
+            if (failResolvedRead) {
+              return reply(500, { error: { code: "internal", message: "Resolved read failed" } });
+            }
+            return {
+              stored: edgeStored,
+              effective: { ...edgeStored, auto_update: true, firewall: { ack_wait_ms: 20 } },
+              inherited: { auto_update: true, firewall: { ack_wait_ms: 20 } },
+              revision: edgeRev,
+            };
+          },
+        },
+        {
+          method: "PUT",
+          path: "/edges/e1",
+          refuses: true,
+          body: async (c: Call) => {
+            edgePutCount += 1;
+            if (edgePutMode === "hold") {
+              await new Promise<void>((resolve) => {
+                edgePutGate.release = resolve;
+              });
+            }
+            if (edgePutMode === "500") {
+              return reply(500, { error: { code: "internal", message: "Core offline during overwrite" } });
+            }
+            if (edgePutMode === "409") {
+              edgeRev = "e-rev-3";
+              return reply(409, { error: { code: "intent_changed", message: "Another edit landed first." } });
+            }
+            edgeStored = c.body as Record<string, unknown>;
+            edgeRev = `e-rev-saved-${edgePutCount}`;
+            return { ok: true };
+          },
+        },
+        {
+          method: "GET",
+          path: "/unifi/controllers",
+          refuses: true,
+          body: () => {
+            if (failControllerRead) {
+              return reply(500, { error: { code: "internal", message: "Controller read failed" } });
+            }
+            return [controller];
+          },
+        },
+        {
+          method: "PUT",
+          path: "/unifi/controllers/e1",
+          refuses: true,
+          body: (c: Call) => {
+            controllerPutCount += 1;
+            if (controllerPutMode === "409") {
+              controller = makeController({ url: "https://198.51.100.9", generation: "gen-2", updated_at: T1 });
+              return reply(409, { error: { code: "controller_changed", message: "The controller settings changed." } });
+            }
+            if (controllerPutMode === "500") {
+              return reply(500, { error: { code: "internal", message: "Controller write failed" } });
+            }
+            const body = c.body as Record<string, unknown>;
+            controller = makeController({
+              url: String(body.url),
+              api_key_secret: String(body.api_key_secret),
+              trust_store: (body.trust_store as string | null) ?? null,
+              pin_sha256: (body.pin_sha256 as string | null) ?? null,
+              refresh_s: Number(body.refresh_s),
+              max_age_s: Number(body.max_age_s),
+              generation: "gen-3",
+              updated_at: "2026-12-19T10:10:00Z",
+            });
+            return controller;
+          },
+        },
+        { method: "GET", path: "/unifi/status", pure: true, body: { edges: [] } },
+        { method: "GET", path: "/unifi/network-policies", pure: true, body: [] },
+        { method: "GET", path: "/unifi/devices", pure: true, body: [] },
+        { method: "GET", path: "/unifi/writes", pure: true, body: [] },
+        { method: "GET", path: "/secrets", pure: true, body: { items: [{ name: "unifi-key" }] } },
+        { method: "GET", path: "/trust-stores", pure: true, body: { items: [{ id: "ca-1", name: "Private CA" }], next_cursor: null } },
+      ]);
+
+      renderLive("/unifi/e1/settings");
+      const gwSection = (await screen.findByRole("heading", { name: "Gateway settings" })).closest("section") as HTMLElement;
+      const gwName = within(gwSection).getByLabelText("Gateway name");
+
+      // Trigger initial conflict via changed revision before Apply Changes.
+      edgeRev = "e-rev-2";
+      edgeStored = { ...edgeStored, name: "Remote gateway" };
+      fireEvent.change(gwName, { target: { value: "My gateway" } });
+      fireEvent.click(within(gwSection).getByRole("button", { name: "Apply Changes" }));
+      expect(await within(gwSection).findByText("Gateway changed elsewhere")).toBeInTheDocument();
+
+      // Invalid field on overwrite shows regular save feedback and sends no PUT.
+      fireEvent.change(gwName, { target: { value: "   " } });
+      fireEvent.click(within(gwSection).getByRole("button", { name: "Save mine over it" }));
+      expect(await within(gwSection).findByText("Gateway name is required.")).toBeInTheDocument();
+      expect(within(gwSection).getByText("Fix the highlighted fields before saving.")).toBeInTheDocument();
+      expect(edgePutCount).toBe(0);
+
+      // Failed overwrite (500) surfaces error visibly and preserves draft.
+      fireEvent.change(gwName, { target: { value: "My gateway" } });
+      edgePutMode = "500";
+      fireEvent.click(within(gwSection).getByRole("button", { name: "Save mine over it" }));
+      expect(await within(gwSection).findByText(/Core offline during overwrite/i)).toBeInTheDocument();
+      expect(gwName).toHaveValue("My gateway");
+
+      // Second conflict keeps conflict banner & draft.
+      edgePutMode = "409";
+      fireEvent.click(within(gwSection).getByRole("button", { name: "Save mine over it" }));
+      expect((await within(gwSection).findAllByText(/Another edit landed first/i)).length).toBeGreaterThanOrEqual(1);
+      expect(gwName).toHaveValue("My gateway");
+
+      // Prevent duplicate writes while overwrite is in flight.
+      edgePutMode = "hold";
+      const beforeHold = edgePutCount;
+      fireEvent.click(within(gwSection).getByRole("button", { name: "Save mine over it" }));
+      await waitFor(() => expect(edgePutCount).toBe(beforeHold + 1));
+      fireEvent.click(within(gwSection).getByRole("button", { name: "Save mine over it" }));
+      expect(edgePutCount).toBe(beforeHold + 1);
+      edgePutMode = "ok";
+      edgePutGate.release?.();
+      expect(await screen.findByText("Gateway settings saved")).toBeInTheDocument();
+      expect(edgeStored.cache).toEqual({ size_mib: 32 });
+
+      // Failed Reload keeps draft instead of presenting a stale draft as current; successful Reload fetches latest.
+      edgeRev = "e-rev-remote";
+      edgeStored = { ...edgeStored, name: "Latest on Core" };
+      fireEvent.change(gwName, { target: { value: "Unsaved edit" } });
+      fireEvent.click(within(gwSection).getByRole("button", { name: "Apply Changes" }));
+      expect(await within(gwSection).findByText("Gateway changed elsewhere")).toBeInTheDocument();
+
+      failResolvedRead = true;
+      fireEvent.click(within(gwSection).getByRole("button", { name: "Reload" }));
+      expect(await within(gwSection).findByText(/Could not reload latest gateway settings/i)).toBeInTheDocument();
+      expect(gwName).toHaveValue("Unsaved edit");
+
+      failResolvedRead = false;
+      fireEvent.click(within(gwSection).getByRole("button", { name: "Reload" }));
+      await waitFor(() => expect(gwName).toHaveValue("Latest on Core"));
+
+      // Controller settings: initial 409, invalid field on overwrite, 500, second 409, failed reload, reload, and retry.
+      const ctlSection = screen.getByRole("heading", { name: "UniFi controller" }).closest("section") as HTMLElement;
+      const urlInput = within(ctlSection).getByLabelText("Console URL");
+      fireEvent.change(urlInput, { target: { value: "https://198.51.100.3" } });
+      fireEvent.click(within(ctlSection).getByRole("button", { name: "Save controller" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Replace controller" }));
+      expect(await within(ctlSection).findByText("Controller changed elsewhere")).toBeInTheDocument();
+
+      fireEvent.change(urlInput, { target: { value: "   " } });
+      const putsBeforeInvalid = controllerPutCount;
+      fireEvent.click(within(ctlSection).getByRole("button", { name: "Save mine over it" }));
+      expect(await within(ctlSection).findByText("Enter the UniFi console HTTPS URL.")).toBeInTheDocument();
+      expect(controllerPutCount).toBe(putsBeforeInvalid);
+
+      fireEvent.change(urlInput, { target: { value: "https://198.51.100.3" } });
+      controllerPutMode = "500";
+      fireEvent.click(within(ctlSection).getByRole("button", { name: "Save mine over it" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Replace controller" }));
+      // Overwrite fetches latest controller (gen-2) and prompts replacement confirmation against latest.
+      fireEvent.click(await screen.findByRole("button", { name: "Replace controller" }));
+      expect(await within(ctlSection).findByText(/Controller write failed/i)).toBeInTheDocument();
+      expect(urlInput).toHaveValue("https://198.51.100.3");
+
+      // Second conflict on overwrite.
+      controllerPutMode = "409";
+      fireEvent.click(within(ctlSection).getByRole("button", { name: "Save mine over it" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Replace controller" }));
+      expect(await within(ctlSection).findByText("Controller changed elsewhere")).toBeInTheDocument();
+
+      // Failed Reload keeps draft; successful Reload loads latest controller from Core.
+      failControllerRead = true;
+      fireEvent.click(within(ctlSection).getByRole("button", { name: "Reload" }));
+      expect(await within(ctlSection).findByText(/Could not reload latest controller settings/i)).toBeInTheDocument();
+      expect(urlInput).toHaveValue("https://198.51.100.3");
+
+      failControllerRead = false;
+      fireEvent.click(within(ctlSection).getByRole("button", { name: "Reload" }));
+      await waitFor(() => expect(urlInput).toHaveValue("https://198.51.100.9"));
+
+      // Successful save after reload.
+      controllerPutMode = "ok";
+      fireEvent.change(urlInput, { target: { value: "https://198.51.100.4" } });
+      fireEvent.click(within(ctlSection).getByRole("button", { name: "Save controller" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Replace controller" }));
+      expect(await screen.findByText("UniFi controller saved")).toBeInTheDocument();
+
+      expect(unhandled).toEqual([]);
+    } finally {
+      window.removeEventListener("unhandledrejection", onUnhandled);
+    }
+  });
+
+  it("blocks deletion with dirty gateway or controller edits, reports unknown/failed/active redirect and cleanup states accurately, hides Dismiss for still_owned markers, and invalidates dependent caches on delete (#1221)", async () => {
+    let failReads = true;
+    let failDelete = true;
+    let policies: PolicyRow[] = [];
+    let unifiEdges: UnifiEdgeStatus[] = [];
+    let edgeExists = true;
+    const deletedEdges: string[] = [];
+    const dismissedMarkers: string[] = [];
+
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/edges",
+        pure: true,
+        body: () => ({
+          items: edgeExists
+            ? [
+                {
+                  id: "e1",
+                  name: "Offline gateway",
+                  key: FP_A,
+                  auto_update: true,
+                  firewall: { ack_wait_ms: 20 },
+                  status: { edge: "e1", online: false, last_seen: T0, conditions: [] },
+                },
+              ]
+            : [],
+          next_cursor: null,
+        }),
+      },
+      { method: "GET", path: "/edges/pending", pure: true, body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/edges/e1/status",
+        refuses: true,
+        body: () =>
+          edgeExists
+            ? { edge: "e1", name: "Offline gateway", online: false, last_seen: T0, conditions: [], requests: [], events: [] }
+            : reply(404, { error: { code: "not_found", message: "no edge" } }),
+      },
+      {
+        method: "GET",
+        path: "/edges/e1/resolved",
+        refuses: true,
+        body: () =>
+          edgeExists
+            ? {
+                stored: { id: "e1", name: "Offline gateway", key: FP_A },
+                effective: { id: "e1", name: "Offline gateway", key: FP_A, auto_update: true, firewall: { ack_wait_ms: 20 } },
+                inherited: { auto_update: true, firewall: { ack_wait_ms: 20 } },
+                revision: "rev-1",
+              }
+            : reply(404, { error: { code: "not_found", message: "no edge" } }),
+      },
+      {
+        method: "GET",
+        path: "/unifi/network-policies",
+        refuses: true,
+        body: () =>
+          failReads
+            ? reply(500, { error: { code: "internal", message: "Policies unavailable" } })
+            : policies,
+      },
+      {
+        method: "GET",
+        path: "/unifi/status",
+        refuses: true,
+        body: () =>
+          failReads
+            ? reply(500, { error: { code: "internal", message: "Status unavailable" } })
+            : { edges: unifiEdges },
+      },
+      { method: "GET", path: "/unifi/controllers", pure: true, body: () => [makeController()] },
+      { method: "GET", path: "/unifi/devices", pure: true, body: [] },
+      { method: "GET", path: "/unifi/writes", pure: true, body: [] },
+      { method: "GET", path: "/secrets", pure: true, body: { items: [{ name: "unifi-key" }] } },
+      { method: "GET", path: "/trust-stores", pure: true, body: { items: [{ id: "ca-1", name: "CA 1" }], next_cursor: null } },
+      {
+        method: "DELETE",
+        path: /^\/unifi\/network-policies\/cleanup\/([^/]+)$/,
+        body: (c: Call) => {
+          dismissedMarkers.push(c.path.split("/").pop() ?? "");
+          return {};
+        },
+      },
+      {
+        method: "DELETE",
+        path: "/edges/e1",
+        refuses: true,
+        body: () => {
+          if (failDelete) {
+            failDelete = false;
+            return reply(500, { error: { code: "internal", message: "Delete failed temporarily" } });
+          }
+          deletedEdges.push("e1");
+          edgeExists = false;
+          return { ok: true };
+        },
+      },
+    ]);
+
+    const { qc } = renderLive("/unifi/e1/settings");
+    const gwName = await screen.findByLabelText("Gateway name");
+
+    // 1. Dirty gateway settings blocks deletion before any DELETE is sent.
+    fireEvent.change(gwName, { target: { value: "Dirty name" } });
+    fireEvent.click(screen.getByRole("button", { name: "Delete gateway" }));
+    let dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("Unsaved changes")).toBeInTheDocument();
+    expect(within(dialog).queryByRole("button", { name: "Delete gateway" })).not.toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close dialog" }));
+    fireEvent.click(within(gwName.closest("section") as HTMLElement).getByRole("button", { name: "Cancel" }));
+
+    // 2. Dirty controller settings also blocks deletion.
+    const urlInput = await screen.findByLabelText("Console URL");
+    fireEvent.change(urlInput, { target: { value: "https://198.51.100.77" } });
+    fireEvent.click(screen.getByRole("button", { name: "Delete gateway" }));
+    dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("Unsaved changes")).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close dialog" }));
+    fireEvent.click(within(urlInput.closest("section") as HTMLElement).getByRole("button", { name: "Cancel" }));
+    expect(deletedEdges).toEqual([]);
+
+    // 3. Failed policy and status reads show Unknown + warning (never "None" / "No active lease").
+    fireEvent.click(screen.getByRole("button", { name: "Delete gateway" }));
+    dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText(/Unknown \(could not load network policies\)/i)).toBeInTheDocument();
+    expect(within(dialog).getByText(/Unknown \(could not load UniFi status\)/i)).toBeInTheDocument();
+    expect(within(dialog).getByText(/Redirect, cleanup, or lease status could not be verified/i)).toBeInTheDocument();
+    expect(within(dialog).getByText(/currently offline/i)).toBeInTheDocument();
+
+    // 4. Retry succeeds with active redirects, conflict, owned cleanup, and dismissible unproven cleanup.
+    failReads = false;
+    policies = [
+      makePolicyRow({
+        nat: [
+          { state: "verified", family: "ipv4", generation: "gen-1" },
+          { state: "conflict", family: "ipv6", generation: "gen-1", error: { code: "conflict", detail: "admin rule" } },
+          {
+            state: "cleanup_pending",
+            family: "ipv4",
+            generation: "gen-1",
+            marker: "m-still-owned",
+            error: { code: "remove_pending", detail: "Picket removes it" },
+          },
+          {
+            state: "cleanup_pending",
+            family: "ipv6",
+            generation: "gen-1",
+            marker: "m-unproven",
+            error: { code: "unproven", detail: "not found on controller" },
+          },
+        ],
+      }),
+    ];
+    unifiEdges = [makeUnifiEdgeStatus({ lease_expires_at: "2026-12-20T10:00:00Z" })];
+    fireEvent.click(within(dialog).getByRole("button", { name: "Retry status reads" }));
+    expect(await within(dialog).findByText(/Home LAN \(IPV4 verified, IPV6 conflict\)/i)).toBeInTheDocument();
+    expect(within(dialog).getByText(/IPV4 cleanup pending · remove_pending/i)).toBeInTheDocument();
+    expect(within(dialog).getByText(/IPV6 cleanup pending · unproven/i)).toBeInTheDocument();
+
+    // Close dialog and check Pending NAT cleanup section: only unproven marker has Dismiss button.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    const cleanupSection = screen.getByRole("heading", { name: "Pending NAT cleanup" }).closest("section") as HTMLElement;
+    expect(within(cleanupSection).getByText("Removing automatically")).toBeInTheDocument();
+    const dismissButtons = within(cleanupSection).getAllByRole("button", { name: "Dismiss cleanup record" });
+    expect(dismissButtons).toHaveLength(1);
+    fireEvent.click(dismissButtons[0]!);
+    const dismissDialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dismissDialog).getByRole("button", { name: "Dismiss record" }));
+    await waitFor(() => expect(dismissedMarkers).toEqual(["m-unproven"]));
+
+    // Seed dependent caches so we verify useDeleteEdge invalidates them while keeping historical logs.
+    qc.setQueryData(["references", "secret", "unifi-key"], { used_by: [{ kind: "edge", id: "e1" }], uses: [] });
+    qc.setQueryData(["diagnostics", "sources"], { sources: [{ kind: "edge", id: "e1" }] });
+    qc.setQueryData(["allow-grants", { edge: "e1" }], { items: [] });
+    qc.setQueryData(["temp-allows", "active", "e1", undefined], []);
+    qc.setQueryData(["logs", "list", { edge: "e1" }], { pages: [{ items: [] }], pageParams: [undefined] });
+    const invalidateSpy = vi.spyOn(qc, "invalidateQueries");
+
+    // Failed delete keeps user on /unifi/e1/settings; retrying succeeds and navigates to /unifi.
+    fireEvent.click(screen.getByRole("button", { name: "Delete gateway" }));
+    dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete gateway" }));
+    expect(await within(dialog).findByText(/Delete failed temporarily/i)).toBeInTheDocument();
+    expect(window.location.pathname).toBe("/unifi/e1/settings");
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Delete gateway" }));
+    expect(await screen.findByText("Gateway deleted")).toBeInTheDocument();
+    await waitFor(() => expect(window.location.pathname).toBe("/unifi"));
+    expect(deletedEdges).toEqual(["e1"]);
+
+    const invalidatedKeys = invalidateSpy.mock.calls.map((args) => JSON.stringify(args[0]?.queryKey));
+    expect(invalidatedKeys).toContain(JSON.stringify(["edges"]));
+    expect(invalidatedKeys).toContain(JSON.stringify(["unifi"]));
+    expect(invalidatedKeys).toContain(JSON.stringify(["references"]));
+    expect(invalidatedKeys).toContain(JSON.stringify(["config", "secrets"]));
+    expect(invalidatedKeys).toContain(JSON.stringify(["diagnostics", "sources"]));
+    expect(invalidatedKeys).toContain(JSON.stringify(["allow-grants"]));
+    expect(invalidatedKeys).toContain(JSON.stringify(["temp-allows"]));
+    expect(invalidatedKeys).not.toContain(JSON.stringify(["logs"]));
+    expect(api.calls.some((c) => c.method === "DELETE" && c.path === "/edges/e1")).toBe(true);
+  });
+
+  it("distinguishes missing gateways and unavailable controller, secret, trust store, pending key, and device reads from empty config (#1222)", async () => {
+    let edges: Record<string, unknown>[] = [
+      { id: "e1", name: "Home gateway", key: FP_A, status: { edge: "e1", online: true, last_seen: T0, conditions: [] } },
+    ];
+    let controllersFail = true;
+    let secretsFail = true;
+    let storesFail = true;
+    let pendingFail = true;
+    let devicesFail = true;
+    let controllers: ControllerView[] = [];
+
+    const routes: Route[] = [
+      { method: "GET", path: "/edges", pure: true, body: () => ({ items: edges, next_cursor: null }) },
+      {
+        method: "GET",
+        path: "/edges/pending",
+        refuses: true,
+        body: () =>
+          pendingFail
+            ? reply(500, { error: { code: "internal", message: "Pending keys unavailable" } })
+            : { items: [], next_cursor: null },
+      },
+      {
+        method: "GET",
+        path: "/unifi/devices",
+        refuses: true,
+        body: () =>
+          devicesFail ? reply(500, { error: { code: "internal", message: "Devices unavailable" } }) : [],
+      },
+      {
+        method: "GET",
+        path: /^\/edges\/([^/]+)\/status$/,
+        refuses: true,
+        body: (c: Call) => {
+          const id = c.path.slice("/edges/".length, -"/status".length);
+          const found = edges.find((e) => e.id === id);
+          if (!found) return reply(404, { error: { code: "not_found", message: "no such edge" } });
+          return { edge: id, name: found.name, online: true, last_seen: T0, conditions: [], requests: [], events: [] };
+        },
+      },
+      {
+        method: "GET",
+        path: /^\/edges\/([^/]+)\/resolved$/,
+        refuses: true,
+        body: (c: Call) => {
+          const id = c.path.slice("/edges/".length, -"/resolved".length);
+          const found = edges.find((e) => e.id === id);
+          if (!found) return reply(404, { error: { code: "not_found", message: "no such edge" } });
+          return {
+            stored: { id, name: found.name, key: FP_A },
+            effective: { id, name: found.name, key: FP_A, auto_update: true, firewall: { ack_wait_ms: 20 } },
+            inherited: { auto_update: true, firewall: { ack_wait_ms: 20 } },
+            revision: "rev-1",
+          };
+        },
+      },
+      {
+        method: "GET",
+        path: "/unifi/controllers",
+        refuses: true,
+        body: () =>
+          controllersFail
+            ? reply(500, { error: { code: "internal", message: "Controllers unavailable" } })
+            : controllers,
+      },
+      { method: "GET", path: "/unifi/status", pure: true, body: { edges: [] } },
+      { method: "GET", path: "/unifi/network-policies", pure: true, body: [] },
+      { method: "GET", path: "/unifi/writes", pure: true, body: [] },
+      {
+        method: "GET",
+        path: "/secrets",
+        refuses: true,
+        body: () =>
+          secretsFail
+            ? reply(500, { error: { code: "internal", message: "Secrets unavailable" } })
+            : { items: [{ name: "unifi-key" }] },
+      },
+      {
+        method: "GET",
+        path: "/trust-stores",
+        refuses: true,
+        body: () =>
+          storesFail
+            ? reply(500, { error: { code: "internal", message: "Trust stores unavailable" } })
+            : { items: [{ id: "ca-1", name: "Private CA" }], next_cursor: null },
+      },
+    ];
+
+    // 1. Direct link to unknown gateway shows Gateway not found and suppresses settings/controller/delete.
+    mockApi(routes);
+    const missingView = renderLive("/unifi/ghost-edge/settings");
+    const missingInspector = await screen.findByRole("complementary", { name: "Details" });
+    expect(await within(missingInspector).findByText(/is not registered on Core/i)).toBeInTheDocument();
+    expect(within(missingInspector).queryByLabelText("Gateway name")).not.toBeInTheDocument();
+    expect(within(missingInspector).queryByLabelText("Console URL")).not.toBeInTheDocument();
+    expect(within(missingInspector).queryByRole("button", { name: "Delete gateway" })).not.toBeInTheDocument();
+    // List still shows recoverable read errors for failed pending/devices without hiding Home gateway.
+    expect(screen.getByText("Home gateway")).toBeInTheDocument();
+    expect(screen.getByText("Could not load pending gateway keys")).toBeInTheDocument();
+    expect(screen.getByText("Could not load UniFi devices")).toBeInTheDocument();
+    missingView.unmount();
+
+    // 2. Existing gateway with unavailable controllers shows error (not blank create form) while gateway settings work.
+    mockApi(routes);
+    const e1View = renderLive("/unifi/e1/settings");
+    const { qc } = e1View;
+    const gwName = await screen.findByLabelText("Gateway name");
+    expect(gwName).toHaveValue("Home gateway");
+    expect(await screen.findByText("Could not load UniFi controller")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Console URL")).not.toBeInTheDocument();
+
+    // Keep unrelated unsaved gateway name draft intact while retrying controller read.
+    fireEvent.change(gwName, { target: { value: "Draft kept" } });
+    controllersFail = false;
+    controllers = [];
+    const inspector = screen.getByRole("complementary", { name: "Details" });
+    const initialCtlSection = within(inspector)
+      .getByRole("heading", { name: "UniFi controller" })
+      .closest("section") as HTMLElement;
+    fireEvent.click(within(initialCtlSection).getByRole("button", { name: "Retry" }));
+    // Only after confirming absence does the blank controller form appear; secret/store failures stay recoverable beside pickers.
+    expect(await within(inspector).findByLabelText("Console URL")).toHaveValue("");
+    const ctlSection = within(inspector)
+      .getByRole("heading", { name: "UniFi controller" })
+      .closest("section") as HTMLElement;
+    expect(await within(ctlSection).findByText("Could not load secrets")).toBeInTheDocument();
+    expect(await within(ctlSection).findByText("Could not load trust stores")).toBeInTheDocument();
+    expect(gwName).toHaveValue("Draft kept");
+
+    // Retrying secrets and trust stores recovers pickers without losing unrelated drafts.
+    secretsFail = false;
+    storesFail = false;
+    pendingFail = false;
+    devicesFail = false;
+    fireEvent.click(within(ctlSection).getAllByRole("button", { name: "Retry" })[0]!);
+    fireEvent.click(within(ctlSection).getAllByRole("button", { name: "Retry" })[1]!);
+    await waitFor(() => expect(within(ctlSection).queryByText("Could not load secrets")).not.toBeInTheDocument());
+    await waitFor(() => expect(within(ctlSection).queryByText("Could not load trust stores")).not.toBeInTheDocument());
+    expect(gwName).toHaveValue("Draft kept");
+
+    // 3. Deleting the gateway in another session transitions the open inspector to Gateway not found.
+    edges = [];
+    await qc.invalidateQueries({ queryKey: ["edges"] });
+    expect(await within(inspector).findByText(/is not registered on Core/i)).toBeInTheDocument();
+    expect(within(inspector).queryByRole("button", { name: "Delete gateway" })).not.toBeInTheDocument();
+    e1View.unmount();
+
+    // 4. Opening a newly registered gateway whose /edges list is momentarily stale refetches instead of falsely showing Gateway not found.
+    let staleEdgeReads = 0;
+    const newEdgeRecord = {
+      id: "e-fresh",
+      name: "Newly added gateway",
+      key: FP_A,
+      status: { edge: "e-fresh", online: true, last_seen: T0, conditions: [] },
+    };
+    mockApi([
+      {
+        method: "GET",
+        path: "/edges",
+        body: () => {
+          staleEdgeReads += 1;
+          return { items: staleEdgeReads === 1 ? [] : [newEdgeRecord], next_cursor: null };
+        },
+      },
+      { method: "GET", path: "/edges/pending", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/unifi/devices", pure: true, body: [] },
+      {
+        method: "GET",
+        path: "/edges/e-fresh/status",
+        pure: true,
+        body: { edge: "e-fresh", name: "Newly added gateway", online: true, last_seen: T0, conditions: [], requests: [], events: [] },
+      },
+      {
+        method: "GET",
+        path: "/edges/e-fresh/resolved",
+        pure: true,
+        body: {
+          stored: { id: "e-fresh", name: "Newly added gateway", key: FP_A },
+          effective: { id: "e-fresh", name: "Newly added gateway", key: FP_A, auto_update: true, firewall: { ack_wait_ms: 20 } },
+          inherited: { auto_update: true, firewall: { ack_wait_ms: 20 } },
+          revision: "rev-fresh",
+        },
+      },
+      { method: "GET", path: "/unifi/controllers", pure: true, body: [] },
+      { method: "GET", path: "/unifi/status", pure: true, body: { edges: [] } },
+      { method: "GET", path: "/unifi/network-policies", pure: true, body: [] },
+      { method: "GET", path: "/unifi/writes", pure: true, body: [] },
+    ]);
+    const freshView = renderLive("/unifi/e-fresh/settings");
+    const freshGwName = await screen.findByLabelText("Gateway name");
+    expect(freshGwName).toHaveValue("Newly added gateway");
+    expect(staleEdgeReads).toBeGreaterThanOrEqual(2);
+    freshView.unmount();
+  });
+});

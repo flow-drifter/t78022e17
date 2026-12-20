@@ -4,6 +4,11 @@ import {
   classifyUnifiWrite,
   describeWriteOp,
   filterEdgeDeviceWrites,
+  findSupersedingWrite,
+  hasPendingUnifiWrites,
+  isUnifiWritePending,
+  isWriteConfirmedByCompleteRead,
+  isWritePendingCompleteRead,
   MAX_UNIFI_NAME_BYTES,
   validateUnifiName,
 } from "./writes";
@@ -68,10 +73,31 @@ describe("UniFi write classification and validation", () => {
       inFlight: true,
     });
 
+    const readback = makeWrite({
+      id: "w1",
+      op,
+      state: "verified",
+      reported_at: T1,
+      verified_read: null,
+      verified_at: null,
+      activation: [{ edge: "e1", active: false }],
+    });
+    expect(classifyUnifiWrite(readback, [readback], { edgeUnifi: activeEdge })).toMatchObject({
+      kind: "readback",
+      label: "Read back on controller",
+      tone: "amber",
+      inFlight: true,
+      confirmedOnController: false,
+    });
+    expect(isWritePendingCompleteRead(readback)).toBe(true);
+    expect(isWriteConfirmedByCompleteRead(readback)).toBe(false);
+    expect(isUnifiWritePending(readback, [readback], { edgeUnifi: activeEdge })).toBe(true);
+
     const confirmedPending = makeWrite({
       id: "w1",
       op,
       state: "verified",
+      verified_read: "r2",
       verified_at: T1,
       activation: [{ edge: "e1", active: false }],
     });
@@ -85,6 +111,7 @@ describe("UniFi write classification and validation", () => {
       id: "w1",
       op,
       state: "verified",
+      verified_read: "r2",
       verified_at: T1,
       activation: [{ edge: "e1", active: true }],
     });
@@ -111,17 +138,20 @@ describe("UniFi write classification and validation", () => {
     expect(rejectedInfo.detail).toContain("Read-only UniFi key.");
     expect(rejectedInfo.detail).toContain("Replace the API key");
 
-    // Later reversal supersedes the earlier verified write.
+    // Later reversal confirmed by a complete read supersedes the earlier verified write.
     const reversal = makeWrite({
       id: "w4",
       op: { set_profiles: { kind: "client_group", mac, profile: null, allowed: [] } },
       requested_at: T2,
       state: "verified",
+      verified_read: "r3",
       verified_at: T2,
       activation: [{ edge: "e1", active: true }],
     });
     expect(classifyUnifiWrite(confirmedPending, [reversal, confirmedPending], { edgeUnifi: activeEdge })).toMatchObject({
       kind: "superseded",
+      inFlight: false,
+      confirmedOnController: true,
     });
 
     // Controller generation change supersedes writes from earlier generations.
@@ -133,6 +163,125 @@ describe("UniFi write classification and validation", () => {
     });
   });
 
+  it("keeps readback pending without falsely superseding active writes, and bounds fast polling", () => {
+    const mac = "02:00:00:00:00:11";
+    const firstOp = { set_profiles: { kind: "client_group" as const, mac, profile: "home", allowed: [] } };
+    const secondOp = { set_profiles: { kind: "client_group" as const, mac, profile: "kids", allowed: [] } };
+    const activeEdge = makeEdgeStatus({
+      state: "active",
+      last_complete_read: {
+        edge: "e1",
+        read_id: "r1",
+        complete: true,
+        started_at: T0,
+        observed_at: T0,
+        received_at: T0,
+        capabilities: { groups: true, tags: true, port_history: true, nat: true },
+      },
+    });
+
+    const activeWrite = makeWrite({
+      id: "w1",
+      op: firstOp,
+      requested_at: T0,
+      state: "verified",
+      verified_read: "r1",
+      verified_at: T0,
+      activation: [{ edge: "e1", active: true }],
+    });
+    const newerReadback = makeWrite({
+      id: "w2",
+      op: secondOp,
+      requested_at: T1,
+      reported_at: T1,
+      state: "verified",
+      verified_read: null,
+      verified_at: null,
+      activation: [{ edge: "e1", active: false }],
+    });
+
+    // An intermediate readback write must not prematurely mark the active write superseded.
+    expect(findSupersedingWrite(activeWrite, [newerReadback, activeWrite])).toBeUndefined();
+    expect(classifyUnifiWrite(activeWrite, [newerReadback, activeWrite], { edgeUnifi: activeEdge })).toMatchObject({
+      kind: "active",
+      inFlight: false,
+      confirmedOnController: true,
+    });
+    expect(classifyUnifiWrite(newerReadback, [newerReadback, activeWrite], { edgeUnifi: activeEdge })).toMatchObject({
+      kind: "readback",
+      inFlight: true,
+      confirmedOnController: false,
+    });
+    expect(hasPendingUnifiWrites([newerReadback, activeWrite], [activeEdge])).toBe(true);
+
+    // A newer complete-read-confirmed write supersedes the older readback write and stops fast polling.
+    const newerConfirmed = makeWrite({
+      id: "w3",
+      op: firstOp,
+      requested_at: T2,
+      state: "verified",
+      verified_read: "r3",
+      verified_at: T2,
+      activation: [{ edge: "e1", active: true }],
+    });
+    expect(classifyUnifiWrite(newerReadback, [newerConfirmed, newerReadback], { edgeUnifi: activeEdge })).toMatchObject({
+      kind: "superseded",
+      inFlight: false,
+      confirmedOnController: false,
+    });
+    expect(hasPendingUnifiWrites([newerConfirmed, newerReadback], [activeEdge])).toBe(false);
+
+    // A controller generation change supersedes an intermediate readback write and stops fast polling.
+    const nextGenEdge = makeEdgeStatus({
+      controller: { ...activeEdge.controller, generation: "g2" },
+    });
+    expect(classifyUnifiWrite(newerReadback, [newerReadback], { edgeUnifi: nextGenEdge })).toMatchObject({
+      kind: "superseded",
+      inFlight: false,
+      confirmedOnController: false,
+    });
+    expect(hasPendingUnifiWrites([newerReadback], [nextGenEdge])).toBe(false);
+
+    // An aged-out intermediate readback write is archived without claiming complete-read confirmation.
+    const agedReadback = classifyUnifiWrite(newerReadback, [], { edgeUnifi: activeEdge, agedOut: true });
+    expect(agedReadback).toMatchObject({
+      kind: "archived",
+      inFlight: false,
+      confirmedOnController: false,
+    });
+    expect(agedReadback.detail).not.toMatch(/Confirmed on the controller earlier/i);
+
+    // A long-unconfirmed readback write older than the server-clock poll bound stops fast polling.
+    const muchLaterEdge = makeEdgeStatus({
+      last_complete_read: {
+        edge: "e1",
+        read_id: "r9",
+        complete: true,
+        started_at: "2026-12-19T11:00:00Z",
+        observed_at: "2026-12-19T11:00:00Z",
+        received_at: "2026-12-19T11:00:00Z",
+        capabilities: { groups: true, tags: true, port_history: true, nat: true },
+      },
+    });
+    expect(hasPendingUnifiWrites([newerReadback], [muchLaterEdge])).toBe(false);
+
+    // Offline gateways stop 3 s fast polling immediately, and stalled reads stop once the client observation cap elapses even if no newer server timestamp arrives.
+    expect(hasPendingUnifiWrites([newerReadback], [activeEdge], { offlineEdges: new Set(["e1"]) })).toBe(false);
+    const seenAt = Date.parse(T1);
+    expect(
+      hasPendingUnifiWrites([newerReadback], [activeEdge], {
+        observedSince: new Map([["w2", seenAt]]),
+        nowMs: seenAt + 14 * 60_000,
+      }),
+    ).toBe(true);
+    expect(
+      hasPendingUnifiWrites([newerReadback], [activeEdge], {
+        observedSince: new Map([["w2", seenAt]]),
+        nowMs: seenAt + 15 * 60_000,
+      }),
+    ).toBe(false);
+  });
+
   it("derives not-active state from current Core status without in-memory history (#738 112) and handles aged-out 200+ writes (#738 110)", () => {
     const mac = "aa:bb:cc:dd:ee:02";
     const op = { set_profiles: { kind: "client_group" as const, mac, profile: "kids", allowed: [] } };
@@ -140,6 +289,7 @@ describe("UniFi write classification and validation", () => {
       id: "w1",
       op,
       state: "verified",
+      verified_read: "r1",
       verified_at: T1,
       activation: [{ edge: "e1", active: false }],
     });
@@ -165,6 +315,7 @@ describe("UniFi write classification and validation", () => {
       id: "w1",
       op,
       state: "verified",
+      verified_read: "r1",
       verified_at: T1,
       activation: [{ edge: "e1", active: true }],
     });
@@ -182,6 +333,7 @@ describe("UniFi write classification and validation", () => {
       edge: "e1",
       op: { set_profiles: { kind: "client_group", mac, profile: "kids", allowed: [] } },
       state: "verified",
+      verified_read: "r1",
       verified_at: T1,
       activation: [{ edge: "e1", active: false }],
     });
@@ -191,6 +343,7 @@ describe("UniFi write classification and validation", () => {
       op: { rename_client: { mac, name: "Desk laptop" } },
       requested_at: T2,
       state: "verified",
+      verified_read: "r2",
       verified_at: T2,
       activation: [{ edge: "e1", active: true }],
     });
@@ -200,6 +353,7 @@ describe("UniFi write classification and validation", () => {
       op: { set_profiles: { kind: "client_group", mac, profile: "home", allowed: [] } },
       requested_at: T2,
       state: "verified",
+      verified_read: "r2",
       verified_at: T2,
       activation: [{ edge: "e2", active: true }],
     });
