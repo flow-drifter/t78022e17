@@ -344,7 +344,7 @@ pub async fn store(
                 Vec::new()
             };
             super::store::prune_reads(&tx, &edge)?;
-            record_read_alert(&tx, &ctx, &inv, reject, &mut ch)?;
+            record_read_alert(&tx, &ctx, &inv, stored, reject, &mut ch)?;
             tx.commit()?;
             alerts.committed(&ch);
             alerts.evidence_changed(c, &enriched);
@@ -780,6 +780,7 @@ fn record_read_alert(
     tx: &rusqlite::Transaction<'_>,
     ctx: &IngestCtx<'_>,
     inv: &Inventory,
+    stored: bool,
     reject: RejectReason,
     ch: &mut crate::alerts::Changes,
 ) -> Result<(), CoreError> {
@@ -788,7 +789,7 @@ fn record_read_alert(
     // error as its `unifi_controller` condition, whose delay lets a controller still starting
     // up retry without an alert. That covers the lasting errors too (`multi_site_unsupported`,
     // `truncated`): one alert per cause, raised after that delay. Nor does such a read resolve
-    // an open alert: only a complete read shows the reads work again. (An incomplete read
+    // an open alert: only a complete read Core stores shows the reads work again. (An incomplete read
     // always names its error: `Inventory::check` refuses one that doesn't.)
     if inv.error.is_some() || !inv.complete {
         return Ok(());
@@ -806,6 +807,12 @@ fn record_read_alert(
     };
     match error {
         None => {
+            // Only a read that takes the snapshot shows the reads work again, and only when no
+            // complete read observed at or after it is held: a late read older than the
+            // rejection that raised the alert says nothing of the controller now.
+            if !stored || super::store::later_complete_read(tx, ctx.edge, &inv.read_id, ctx.observed_s)? {
+                return Ok(());
+            }
             ctx.alerts.resolve_in(
                 tx,
                 &key,
