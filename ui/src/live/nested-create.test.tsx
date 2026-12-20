@@ -1584,4 +1584,171 @@ describe("nested dependency creation isolates child forms from parent forms", ()
       );
     });
   });
+
+  it("supports PEM import, preserves parent draft on invalid PEM or cancel, and shows Core warnings on nested trust store creation", async () => {
+    const VALID_PEM_1 = "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----\n";
+    const VALID_PEM_2 = "-----BEGIN CERTIFICATE-----\nMIIBCgKCAQEA0Z3VS5JJcds3xfn/ygWy\n-----END CERTIFICATE-----\n";
+    const INVALID_KEY_PEM = "-----BEGIN PRIVATE KEY-----\nnot-a-certificate\n-----END PRIVATE KEY-----\n";
+
+    const trustStores: Record<string, unknown>[] = [
+      { id: "existing-ca", name: "Existing CA", mozilla_roots: true, pem: VALID_PEM_1, certificates: [] },
+    ];
+    const createdUpstreams: Record<string, unknown>[] = [];
+
+    const api = mockApi([
+      listRoute("/upstreams", createdUpstreams),
+      { method: "GET", path: "/upstreams/presets", body: [] },
+      listRoute("/trust-stores", trustStores),
+      { method: "GET", path: "/upstream-groups", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
+      {
+        method: "POST",
+        path: "/trust-stores",
+        body: (c: Call) => {
+          const body = c.body as Record<string, unknown>;
+          trustStores.push(body);
+          return reply(201, {
+            id: body.id,
+            entity: body,
+            warnings: [
+              {
+                severity: "warning",
+                entity: "trust_store",
+                id: body.id,
+                field: "pem",
+                code: "certificate_expiring",
+                message: "certificate 1 (CN=Expiring Imported CA) expires on 2026-12-28T00:00:00Z: add its replacement before then",
+              },
+            ],
+          });
+        },
+      },
+      createEntityRoute("/upstreams", createdUpstreams),
+    ]);
+
+    renderLive("/upstreams");
+    fireEvent.click(await screen.findByRole("button", { name: /New upstream/i }));
+    const parentDialog = await screen.findByRole("dialog", { name: "New upstream" });
+
+    // Fill parent draft and pick an existing trust store first.
+    fireEvent.change(within(parentDialog).getByLabelText("Name"), { target: { value: "Branch DoT" } });
+    fireEvent.change(within(parentDialog).getByLabelText("IP address"), { target: { value: "198.51.100.22" } });
+    fireEvent.change(within(parentDialog).getByLabelText("DNS provider"), { target: { value: "branch" } });
+    fireEvent.change(within(parentDialog).getByLabelText("TLS hostname"), { target: { value: "dot.branch.example" } });
+    await chooseOption("Trust store", "Existing CA", parentDialog);
+    expect(within(parentDialog).getByRole("combobox", { name: "Trust store" })).toHaveTextContent("Existing CA");
+
+    // 1. Import an invalid PEM file (private key) -> validation error stays local; cancel preserves parent draft & selection.
+    await chooseOption("Trust store", "+ Create trust store", parentDialog);
+    const invalidChild = await screen.findByRole("dialog", { name: "Create trust store" });
+    fireEvent.change(within(invalidChild).getByLabelText("Name"), { target: { value: "Bad Key CA" } });
+    const badFile = new File([INVALID_KEY_PEM], "private.key", { type: "application/x-pem-file" });
+    fireEvent.change(within(invalidChild).getByLabelText(/Import PEM/i), { target: { files: [badFile] } });
+    await waitFor(() =>
+      expect(within(invalidChild).getByLabelText<HTMLTextAreaElement>("Additional CA certificates (PEM)").value).toContain(
+        "BEGIN PRIVATE KEY",
+      ),
+    );
+    fireEvent.click(within(invalidChild).getByRole("button", { name: "Create trust store" }));
+    expect(await within(invalidChild).findByText("Could not create trust store")).toBeInTheDocument();
+    expect(within(invalidChild).getByText(/never paste a key here/i)).toBeInTheDocument();
+    expect(api.calls.filter((c) => c.method === "POST" && c.path === "/trust-stores")).toHaveLength(0);
+
+    fireEvent.click(within(invalidChild).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create trust store" })).not.toBeInTheDocument());
+    expect(within(parentDialog).getByRole("combobox", { name: "Trust store" })).toHaveTextContent("Existing CA");
+    expect(within(parentDialog).getByLabelText<HTMLInputElement>("Name").value).toBe("Branch DoT");
+    expect(within(parentDialog).getByLabelText<HTMLInputElement>("IP address").value).toBe("198.51.100.22");
+
+    // 2. Import valid PEM files -> Core succeeds with a certificate warning; store is selected and warning is clearly shown.
+    await chooseOption("Trust store", "+ Create trust store", parentDialog);
+    const warnChild = await screen.findByRole("dialog", { name: "Create trust store" });
+    fireEvent.change(within(warnChild).getByLabelText("Name"), { target: { value: "Expiring Imported CA" } });
+    const file1 = new File([VALID_PEM_1], "root1.pem", { type: "application/x-pem-file" });
+    const file2 = new File([VALID_PEM_2], "root2.crt", { type: "application/x-pem-file" });
+    fireEvent.change(within(warnChild).getByLabelText(/Import PEM/i), { target: { files: [file1] } });
+    await waitFor(() =>
+      expect(within(warnChild).getByLabelText<HTMLTextAreaElement>("Additional CA certificates (PEM)").value).toContain(
+        VALID_PEM_1.trim(),
+      ),
+    );
+    fireEvent.change(within(warnChild).getByLabelText(/Import PEM/i), { target: { files: [file2] } });
+    await waitFor(() =>
+      expect(within(warnChild).getByLabelText<HTMLTextAreaElement>("Additional CA certificates (PEM)").value).toContain(
+        VALID_PEM_2.trim(),
+      ),
+    );
+    fireEvent.click(within(warnChild).getByRole("button", { name: "Create trust store" }));
+
+    // Warning confirmation stays visible (distinct from error alerts), new store is already selected, and parent was not written.
+    const statusBanner = await within(warnChild).findByRole("status");
+    expect(within(statusBanner).getByText("Trust store created with certificate warnings")).toBeInTheDocument();
+    expect(within(statusBanner).getByText(/CN=Expiring Imported CA/)).toBeInTheDocument();
+    expect(within(warnChild).queryByText("Could not create trust store")).not.toBeInTheDocument();
+    expect(within(warnChild).queryByRole("button", { name: "Create trust store" })).not.toBeInTheDocument();
+    expect(api.calls.filter((c) => c.method === "POST" && c.path === "/trust-stores")).toHaveLength(1);
+    expect(api.calls.filter((c) => c.method === "POST" && c.path === "/upstreams")).toHaveLength(0);
+
+    fireEvent.click(within(warnChild).getByRole("button", { name: "Done" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create trust store" })).not.toBeInTheDocument());
+
+    expect(within(parentDialog).getByRole("combobox", { name: "Trust store" })).toHaveTextContent("Expiring Imported CA");
+    expect(within(parentDialog).getByLabelText<HTMLInputElement>("Name").value).toBe("Branch DoT");
+    expect(within(parentDialog).getByLabelText<HTMLInputElement>("IP address").value).toBe("198.51.100.22");
+    expect(within(parentDialog).getByLabelText<HTMLInputElement>("TLS hostname").value).toBe("dot.branch.example");
+
+    fireEvent.click(within(parentDialog).getByRole("button", { name: "Create upstream" }));
+    await waitFor(() => expect(createdUpstreams).toHaveLength(1));
+    expect(createdUpstreams[0]).toMatchObject({
+      id: "branch-dot",
+      name: "Branch DoT",
+      trust_store: "expiring-imported-ca",
+    });
+  });
+
+  it("preserves an unavailable saved trust store on cancel and unrelated edits in upstream Settings", async () => {
+    const upstreamWithMissingStore = { ...CORP_DOT_UPSTREAM, trust_store: "missing-ca" };
+    const savedUpstreams: Record<string, unknown>[] = [];
+
+    mockApi([
+      { method: "GET", path: "/upstreams", body: { items: [upstreamWithMissingStore], next_cursor: null } },
+      { method: "GET", path: "/upstreams/presets", body: [] },
+      {
+        method: "GET",
+        path: "/trust-stores",
+        refuses: true,
+        body: () => reply(500, { error: { code: "internal", message: "trust store list unavailable" } }),
+      },
+      { method: "GET", path: "/upstream-groups", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/upstreams/u-dot/health",
+        body: { upstream_id: "u-dot", sender: "core", sender_name: "Core", online: true, paths: [] },
+      },
+      resolvedUpstreamRoute(upstreamWithMissingStore),
+      updateEntityRoute("/upstreams/u-dot", "u-dot", savedUpstreams),
+    ]);
+
+    renderLive("/upstreams/u-dot/settings");
+    const nameInput = await screen.findByLabelText("Name");
+    expect(screen.getByRole("combobox", { name: "Trust store" })).toHaveTextContent("missing-ca");
+
+    // Open nested creation and cancel: unavailable saved reference remains intact.
+    await chooseOption("Trust store", "+ Create trust store");
+    const childDialog = await screen.findByRole("dialog", { name: "Create trust store" });
+    fireEvent.click(within(childDialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create trust store" })).not.toBeInTheDocument());
+    expect(screen.getByRole("combobox", { name: "Trust store" })).toHaveTextContent("missing-ca");
+
+    // Unrelated edit preserves trust_store in PUT /upstreams/u-dot.
+    fireEvent.change(nameInput, { target: { value: "Corp DoT Renamed" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(savedUpstreams).toHaveLength(1));
+    expect(savedUpstreams[0]).toMatchObject({
+      id: "u-dot",
+      name: "Corp DoT Renamed",
+      trust_store: "missing-ca",
+    });
+  });
 });

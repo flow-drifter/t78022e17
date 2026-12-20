@@ -903,6 +903,32 @@ function collectSecretFinderResults(secrets: readonly SecretView[] | undefined, 
   return capFinderGroup("secrets", matches, term);
 }
 
+function collectTrustStoreFinderResults(
+  stores: readonly TrustStoreDef[] | undefined,
+  needle: string,
+  term: string,
+): FinderResult[] {
+  const matches: FinderResult[] = [];
+  for (const s of stores ?? []) {
+    const id = s.id;
+    if (!id) continue;
+    const name = s.name || id;
+    const nameOrIdMatch = name.toLowerCase().includes(needle) || id.toLowerCase().includes(needle);
+    const matchedSubject = (s.certificates ?? []).find(
+      (c) => typeof c.subject === "string" && c.subject.toLowerCase().includes(needle),
+    )?.subject;
+    if (nameOrIdMatch || matchedSubject) {
+      matches.push({
+        page: "stores",
+        id,
+        name: escapeControl(name),
+        detail: !nameOrIdMatch && matchedSubject ? `Trust store · ${escapeControl(matchedSubject)}` : "Trust store",
+      });
+    }
+  }
+  return capFinderGroup("stores", matches, term);
+}
+
 function collectProxyFinderResults(proxies: readonly ProxyDef[] | undefined, needle: string, term: string): FinderResult[] {
   const matches: FinderResult[] = [];
   for (const p of proxies ?? []) {
@@ -964,7 +990,7 @@ export function buildFinderResults(term: string, data: FinderData): FinderResult
     collectLookupFinderResults(data.lookups, needle, trimmed),
     collectAlertFinderResults(data.alerts, needle, trimmed),
     collectSecretFinderResults(data.secrets, needle, trimmed),
-    collectNamedFinderResults(data.stores, "stores", "Trust store", needle, trimmed),
+    collectTrustStoreFinderResults(data.stores, needle, trimmed),
     collectProxyFinderResults(data.proxies, needle, trimmed),
     collectNamedFinderResults(data.queues, "queues", "SQS queue", needle, trimmed),
   ];
