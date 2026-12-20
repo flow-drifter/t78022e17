@@ -532,7 +532,7 @@ export type AlertsSettings = {
      * (`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).
      * Kinds not listed use these defaults: `edge_offline` 5 min; `edge_upstream_down`,
      * `edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;
-     * `edge_helper_unreachable`, `edge_proxy_unreachable`, `edge_unifi_controller` and `edge_unifi_nat` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,
+     * `edge_helper_unreachable`, `edge_proxy_unreachable`, `edge_unifi_assignment`, `edge_unifi_controller` and `edge_unifi_nat` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,
      * `edge_spool_off_ssd` and `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,
      * `feed_provider_down`, `sqs_queue_down` and `dnssec_unavailable` 60 min;
      * `lookup_provider_down` 15 min; any other kind at once.
@@ -1297,8 +1297,12 @@ export type BundleDetail = {
     suricata_rules_stats?: SuricataStats | null;
 };
 
+/**
+ * One feed a bundle takes. `feed` is required and an unknown field is refused, so a misspelt
+ * `rule_types` or `tier` can't silently select every rule type or the default tier.
+ */
 export type BundleFeed = {
-    feed?: string;
+    feed: string;
     /**
      * The feed's rule types the bundle takes; null = every type the feed stores.
      */
@@ -9776,7 +9780,7 @@ export type SettingsPatch = {
          * (`delay.applicable` in GET alert-kinds); a delay for any other kind is refused (422).
          * Kinds not listed use these defaults: `edge_offline` 5 min; `edge_upstream_down`,
          * `edge_redirect_missing`, `edge_fw_layout_unknown` and `edge_fw_catch_all` 2 min;
-         * `edge_helper_unreachable`, `edge_proxy_unreachable`, `edge_unifi_controller` and `edge_unifi_nat` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,
+         * `edge_helper_unreachable`, `edge_proxy_unreachable`, `edge_unifi_assignment`, `edge_unifi_controller` and `edge_unifi_nat` 1 min; `edge_ssd_unavailable`, `edge_diag_off_ssd`,
          * `edge_spool_off_ssd` and `lanca_listener_other_root` 10 min; `edge_cold_unchecked` and `upstream_invalid_spike` 5 min; `feed_down`,
          * `feed_provider_down`, `sqs_queue_down` and `dnssec_unavailable` 60 min;
          * `lookup_provider_down` 15 min; any other kind at once.
@@ -11132,8 +11136,10 @@ export type UpstreamDef = {
     ip?: string;
     name?: string;
     /**
-     * Who runs the service (`cloudflare`, `quad9`, …); required for DoT and DoH. Keeps the
-     * cross-check resolver independent; edges log it with the answers it gives.
+     * Who runs the service (`cloudflare`, `quad9`, `lan`, …); required for every upstream,
+     * whatever its protocol (`udp` and `tcp` too). One built from a preset inherits its preset's
+     * unless it sets its own, so only a custom upstream must name it. Keeps the cross-check
+     * resolver independent; edges log it with the answers it gives.
      */
     operator?: string | null;
     /**
