@@ -338,9 +338,6 @@ function MobileNavDialog({
   go: Go;
 }>) {
   const active = useShellOverlay();
-  useEffect(() => {
-    if (!active && open) onOpenChange(false);
-  }, [active, open, onOpenChange]);
   return (
     <Dialog.Root open={active && open} onOpenChange={(next) => onOpenChange(active && next)}>
       <Dialog.Trigger className={"nav-more" + (!phoneLinks.includes(page) ? " current" : "")}>

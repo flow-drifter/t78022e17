@@ -857,18 +857,26 @@ export function Action({
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const sessionEpoch = useRef(0);
+  const wasOpenRef = useRef(false);
   const triggerClass = danger ? "action secondary danger" : "action secondary";
 
+  if (!active && (open || busy || error)) {
+    if (open) setOpen(false);
+    if (busy) setBusy(false);
+    if (error) setError("");
+  }
+
   useEffect(() => {
-    if (active) return;
+    if (active) {
+      wasOpenRef.current = open;
+      return;
+    }
     sessionEpoch.current += 1;
-    setBusy(false);
-    setError("");
-    setOpen((wasOpen) => {
-      if (wasOpen) onOpenChange?.(false);
-      return false;
-    });
-  }, [active, onOpenChange]);
+    if (wasOpenRef.current) {
+      wasOpenRef.current = false;
+      onOpenChange?.(false);
+    }
+  }, [active, open, onOpenChange]);
 
   const handleSubmit = () => {
     const epoch = sessionEpoch.current;
@@ -1091,16 +1099,24 @@ export function PanelAction({
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const sessionEpoch = useRef(0);
+  const wasOpenRef = useRef(false);
+
+  if (!active && (open || busy)) {
+    if (open) setOpen(false);
+    if (busy) setBusy(false);
+  }
 
   useEffect(() => {
-    if (active) return;
+    if (active) {
+      wasOpenRef.current = open;
+      return;
+    }
     sessionEpoch.current += 1;
-    setBusy(false);
-    setOpen((wasOpen) => {
-      if (wasOpen) onOpenChange?.(false);
-      return false;
-    });
-  }, [active, onOpenChange]);
+    if (wasOpenRef.current) {
+      wasOpenRef.current = false;
+      onOpenChange?.(false);
+    }
+  }, [active, open, onOpenChange]);
 
   function setPanelOpen(next: boolean) {
     if (next === open) return;

@@ -1225,7 +1225,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
     let sessionId = "sess-v1";
     let sessionProbeStatus: 200 | 401 | 503 = 401;
     let signInMode: "network" | "504" | "401" = "network";
-    let pwMode: "504" | "409" = "504";
+    let pwMode: "504" | "network" | "409" = "504";
     let initialPassword = true;
 
     const api = mockApi([
@@ -1286,6 +1286,9 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
           if (pwMode === "504") {
             return reply(504, { error: { code: "http_504", message: "gateway timeout" } });
           }
+          if (pwMode === "network") {
+            throw new TypeError("Failed to fetch");
+          }
           // Concurrent change in another browser ended this session.
           signedIn = false;
           sessionProbeStatus = 401;
@@ -1333,6 +1336,18 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
     fireEvent.click(screen.getByRole("button", { name: "Change password" }));
     expect(await screen.findByText("Password change unconfirmed")).toBeInTheDocument();
     expect(api.calls.filter((c) => c.method === "POST" && c.path === "/account/password").length).toBe(pwCallsBefore + 1);
+
+    // Dropped response on password change also rechecks GET /session?activity=false without claiming definite failure.
+    pwMode = "network";
+    const probesBeforeDrop = api.calls.filter(
+      (c) => c.method === "GET" && c.path === "/session" && c.query.get("activity") === "false",
+    ).length;
+    fireEvent.click(screen.getByRole("button", { name: "Change password" }));
+    expect(await screen.findByText(/The password may or may not have changed/i)).toBeInTheDocument();
+    expect(
+      api.calls.filter((c) => c.method === "GET" && c.path === "/session" && c.query.get("activity") === "false")
+        .length,
+    ).toBe(probesBeforeDrop + 1);
 
     // 409 conflict on password change rechecks GET /session?activity=false even without a WebSocket -> Session expired.
     pwMode = "409";
@@ -1643,21 +1658,53 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
     }
   });
 
-  it("falls back to light theme without throwing when window.matchMedia is missing (#1242)", async () => {
+  it("falls back to light theme without throwing when window.matchMedia is missing across signed-out and signed-in shells (#1242)", async () => {
     const origMatchMedia = window.matchMedia;
     // @ts-expect-error simulating environments without matchMedia
     delete window.matchMedia;
+    let signedIn = false;
     try {
       mockApi([
         {
           method: "GET",
           path: "/session",
           refuses: true,
-          body: () => reply(401, { error: { code: "unauthenticated", message: "sign in first" } }),
+          body: () =>
+            signedIn
+              ? {
+                  user: "admin",
+                  provider: "local",
+                  created_at: "2026-11-24T01:00:00Z",
+                  expires_at: "2026-11-24T13:00:00Z",
+                  idle_timeout_s: 3600,
+                  id: "sess-no-mm",
+                }
+              : reply(401, { error: { code: "unauthenticated", message: "sign in first" } }),
+        },
+        {
+          method: "POST",
+          path: "/session",
+          body: () => {
+            signedIn = true;
+            return {
+              user: "admin",
+              provider: "local",
+              created_at: "2026-11-24T01:00:00Z",
+              expires_at: "2026-11-24T13:00:00Z",
+              idle_timeout_s: 3600,
+              id: "sess-no-mm",
+            };
+          },
         },
       ]);
       renderLive("/");
       expect(await screen.findByRole("heading", { name: "Sign in to Picket" })).toBeInTheDocument();
+      expect(document.documentElement.dataset.theme).toBe("light");
+
+      // Also mount the signed-in shell (exercising useShellRail as well as useBrowserDark).
+      fireEvent.change(screen.getByLabelText("Password"), { target: { value: "pw" } });
+      fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+      expect(await screen.findByRole("heading", { name: "Overview" })).toBeInTheDocument();
       expect(document.documentElement.dataset.theme).toBe("light");
     } finally {
       Object.defineProperty(window, "matchMedia", {

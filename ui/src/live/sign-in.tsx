@@ -446,6 +446,8 @@ export function FirstRunSetup({ onSkip }: Readonly<{ onSkip: () => void }>) {
   const qc = useQueryClient();
   const { account, accountQuery, sessionView, sessionQuery, notify, signOut, signOutPending } = useLiveSession();
   const currentRef = useRef<HTMLInputElement>(null);
+  const retryRef = useRef<HTMLButtonElement>(null);
+  const notifiedChangedRef = useRef(false);
   const [current, setCurrent] = useState("");
   const [nextPassword, setNextPassword] = useState("");
   const [confirm, setConfirm] = useState("");
@@ -455,8 +457,16 @@ export function FirstRunSetup({ onSkip }: Readonly<{ onSkip: () => void }>) {
   const [passwordChanged, setPasswordChanged] = useState(false);
 
   useEffect(() => {
-    if (!passwordChanged) currentRef.current?.focus();
+    if (passwordChanged) retryRef.current?.focus();
+    else currentRef.current?.focus();
   }, [passwordChanged]);
+
+  useEffect(() => {
+    if (passwordChanged && account && !account.initial_password && !notifiedChangedRef.current) {
+      notifiedChangedRef.current = true;
+      notify("Password changed");
+    }
+  }, [passwordChanged, account, notify]);
 
   async function retryPostChangeRefresh() {
     const tasks: Promise<unknown>[] = [];
@@ -467,10 +477,6 @@ export function FirstRunSetup({ onSkip }: Readonly<{ onSkip: () => void }>) {
       tasks.push(sessionQuery.refetch());
     }
     await Promise.all(tasks);
-    const updated = qc.getQueryData<AccountView>(qk.account);
-    if (updated && !updated.initial_password) {
-      notify("Password changed");
-    }
   }
 
   async function onSubmit(e: React.SyntheticEvent<HTMLFormElement>) {
@@ -492,7 +498,8 @@ export function FirstRunSetup({ onSkip }: Readonly<{ onSkip: () => void }>) {
       setPasswordChanged(true);
       await refreshAfterPasswordChange(qc);
       const updated = qc.getQueryData<AccountView>(qk.account);
-      if (updated && !updated.initial_password) {
+      if (updated && !updated.initial_password && !notifiedChangedRef.current) {
+        notifiedChangedRef.current = true;
         notify("Password changed");
       }
     } catch (err) {
@@ -527,6 +534,7 @@ export function FirstRunSetup({ onSkip }: Readonly<{ onSkip: () => void }>) {
         )}
         <div className="signed-out-actions">
           <button
+            ref={retryRef}
             type="button"
             className="primary full"
             disabled={refreshing}

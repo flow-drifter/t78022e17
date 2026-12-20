@@ -279,9 +279,6 @@ function LiveFinder({
   else if (chosen) emptyMessage = "No matching records.";
 
   const active = useShellOverlay();
-  useEffect(() => {
-    if (!active) close();
-  }, [active, close]);
 
   return (
     <Dialog.Root open={active} onOpenChange={(open) => !open && close()}>
@@ -1132,7 +1129,14 @@ function useLiveRouter(
 
   useEffect(() => {
     const onPop = (event: PopStateEvent) => {
-      if (!active) return;
+      if (!active) {
+        const previousIndex = navigationIndex(event.state);
+        const nextIndex = previousIndex ?? liveHistoryIndex + 1;
+        if (nextIndex !== liveHistoryIndex) {
+          history.go(liveHistoryIndex - nextIndex);
+        }
+        return;
+      }
       handleLivePopState(event, route, (next) => {
         onClearDiscard();
         setQueriesFollow(false);

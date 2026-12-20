@@ -294,6 +294,7 @@ async function handleUnconfirmedSignOut(
   });
 }
 
+// Matches Core's MAX_PRESENTED cookie-overflow 400 messages in apps/picket-core/src/web/session.rs.
 function isCookieOverflowError(err: ApiError): boolean {
   return err.status === 400 && err.code === "bad_request" && /too many session cookies/i.test(err.message);
 }
@@ -411,6 +412,14 @@ function useSignOut(sessionState: SessionState, notify: (message: string) => voi
   );
   const signOutFailure = isSignOutFailureCurrent(rawSignOutFailure, sessionState) ? rawSignOutFailure : null;
 
+  // If the operator requested explicit logout, got an unconfirmed error, and a subsequent 401
+  // confirms the session ended, finish explicit sign-out so drafts and protected cache are cleared.
+  useEffect(() => {
+    if (rawSignOutFailure && sessionState === "expired") {
+      finishLocalSignOut(qc, setRawSignOutFailure);
+    }
+  }, [rawSignOutFailure, sessionState, qc]);
+
   const runSignOut = useCallback(
     async (retry?: SignOutRetryTarget) => {
       if (signOutPending) return;
@@ -511,9 +520,10 @@ function LiveSessionInner({ children }: Readonly<{ children: ReactNode }>) {
     prevSessionIdRef.current = currentSessionId;
     const replacedSession = prevId !== null && prevId !== currentSessionId;
     if (needsProtectedRefreshRef.current || replacedSession) {
+      const recoveringFromOut = needsProtectedRefreshRef.current && prevId !== null;
       needsProtectedRefreshRef.current = false;
       const nonSession = { predicate: (q: { queryKey: readonly unknown[] }) => q.queryKey[0] !== qk.session[0] };
-      if (prevId !== null) {
+      if (recoveringFromOut) {
         void qc.cancelQueries(nonSession, { silent: true }).then(() => qc.invalidateQueries(nonSession));
       } else {
         void qc.invalidateQueries(nonSession);

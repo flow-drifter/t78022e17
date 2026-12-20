@@ -1295,38 +1295,44 @@ async function rotatePasswordFromOtherBrowser(otherContext, adminUrl, currentPas
   );
 }
 
-async function assertSessionExpiredAccessible(page, forbiddenText) {
+async function assertSessionExpiredAccessible(page, forbiddenCheck) {
   const heading = page.getByRole("heading", { name: "Session expired" });
   await heading.waitFor();
   await page.getByLabel("Password", { exact: true }).waitFor();
   await page.waitForFunction(() => document.activeElement?.matches('input[name="password"]') === true);
+  // Wait for closing Base UI dialogs/alertdialogs to finish detaching before scanning overlays.
+  await page.waitForFunction(() => !document.querySelector('[role="dialog"], [role="alertdialog"]'));
 
   assert.equal(await page.getByRole("dialog").count(), 0, "Authenticated dialogs must close on session expiry");
   assert.equal(await page.getByRole("alertdialog").count(), 0, "Confirmation alertdialogs must close on session expiry");
 
-  const state = await page.evaluate((textToCheck) => {
+  const state = await page.evaluate(({ text, selector }) => {
     const expiredHeading = [...document.querySelectorAll("h1, h2")].find((el) =>
       el.textContent?.includes("Session expired"),
     );
     const pw = document.querySelector('input[name="password"]');
-    const visibleOverlays = [...document.querySelectorAll('[role="dialog"], [role="alertdialog"], .scrim, .popup, .finder')].some(
-      (el) => {
-        if (el.closest("[hidden], [inert]")) return false;
-        const style = getComputedStyle(el);
-        const rect = el.getBoundingClientRect();
-        return style.display !== "none" && style.visibility !== "hidden" && rect.width > 0 && rect.height > 0;
-      },
-    );
+    const isVisible = (el) => {
+      if (el.closest("[hidden], [inert]")) return false;
+      const style = getComputedStyle(el);
+      const rect = el.getBoundingClientRect();
+      return style.display !== "none" && style.visibility !== "hidden" && rect.width > 0 && rect.height > 0;
+    };
+    const visibleOverlays = [
+      ...document.querySelectorAll('[role="dialog"], [role="alertdialog"], .scrim, .popup, .finder'),
+    ].some(isVisible);
     const hiddenShell = document.querySelector("[hidden][inert]");
-    const visibleForbidden = textToCheck
+    const visibleForbiddenText = text
       ? [...document.querySelectorAll("*")].some(
           (el) =>
             !el.closest("[hidden], [inert]") &&
             el.children.length === 0 &&
-            (el.textContent ?? "").includes(textToCheck) &&
+            (el.textContent ?? "").includes(text) &&
             getComputedStyle(el).display !== "none" &&
             getComputedStyle(el).visibility !== "hidden",
         )
+      : false;
+    const visibleForbiddenSelector = selector
+      ? [...document.querySelectorAll(selector)].some(isVisible)
       : false;
     return {
       headingFound: Boolean(expiredHeading),
@@ -1336,9 +1342,9 @@ async function assertSessionExpiredAccessible(page, forbiddenText) {
       pwFocused: document.activeElement === pw,
       visibleOverlays,
       hasInertHiddenShell: Boolean(hiddenShell),
-      visibleForbidden,
+      visibleForbidden: visibleForbiddenText || visibleForbiddenSelector,
     };
-  }, forbiddenText);
+  }, forbiddenCheck);
 
   assert.deepEqual(state, {
     headingFound: true,
@@ -1434,7 +1440,7 @@ test("session expiry dismisses open dialogs and preserves drafts, multi-tab repl
   await tab1.getByText("Discard unsaved changes?").waitFor();
 
   await rotatePasswordFromOtherBrowser(contextB, core.adminUrl, pw1, pw2);
-  await assertSessionExpiredAccessible(tab1, "Discard unsaved changes?");
+  await assertSessionExpiredAccessible(tab1, { text: "Discard unsaved changes?" });
 
   // Keyboard typing (relying on automatic focus) and real pointer hit-testing on Sign in must work.
   await tab1.keyboard.type(pw2);
@@ -1454,7 +1460,7 @@ test("session expiry dismisses open dialogs and preserves drafts, multi-tab repl
   await tab1.getByLabel("Search everywhere").waitFor();
 
   await rotatePasswordFromOtherBrowser(contextB, core.adminUrl, pw2, pw3);
-  await assertSessionExpiredAccessible(tab1, "Search everywhere");
+  await assertSessionExpiredAccessible(tab1, { selector: '[aria-label="Search everywhere"], .finder' });
 
   await tab1.keyboard.type(pw3);
   await tab1.getByRole("button", { name: "Sign in" }).click();
@@ -1470,21 +1476,28 @@ test("session expiry dismisses open dialogs and preserves drafts, multi-tab repl
   // stays signed in, refreshes /profiles, and completes subsequent protected reads.
   const profilesTab = await contextA.newPage();
   profilesTab.setDefaultTimeout(15_000);
-  let holdFirstClose = true;
+  let wsCount = 0;
   let forwardServerClose = null;
+  let releaseSecondSocket = null;
   let resolveServerClosed;
   const serverClosed4401 = new Promise((resolve) => {
     resolveServerClosed = resolve;
   });
   await profilesTab.routeWebSocket(/\/api\/ui\/v1\/events$/, (ws) => {
-    const server = ws.connectToServer();
-    if (holdFirstClose) {
-      holdFirstClose = false;
+    wsCount += 1;
+    if (wsCount === 1) {
+      const server = ws.connectToServer();
       server.onClose((code, reason) => {
         forwardServerClose = () => ws.close({ code, reason });
         resolveServerClosed(code);
       });
+      return;
     }
+    // Hold the reconnect socket until after GET /profiles completes so we prove the session
+    // replacement effect itself refreshes protected data rather than relying on socket resync.
+    releaseSecondSocket = () => {
+      ws.connectToServer();
+    };
   });
   await profilesTab.goto(`${core.adminUrl}/profiles`);
   await profilesTab.getByRole("heading", { name: "Profiles" }).waitFor();
@@ -1515,6 +1528,7 @@ test("session expiry dismisses open dialogs and preserves drafts, multi-tab repl
   await forwardServerClose();
   await confirmOk;
   await profilesRefetched;
+  releaseSecondSocket?.();
   assert.equal(await profilesTab.getByRole("heading", { name: "Session expired" }).count(), 0);
   await profilesTab.waitForFunction(() => !document.querySelector(".live-status"));
 
@@ -1597,8 +1611,9 @@ test("light first paint avoids dark flash when startup JS is delayed, saved dark
   page.setDefaultTimeout(15_000);
 
   // (e) Signed-out first paint in a light-mode browser while startup JS is delayed: must render light immediately.
+  // Use waitUntil: "commit" because <script type="module"> defers DOMContentLoaded until the JS bundle arrives.
   const firstLoadHold = await holdStartupScripts(page);
-  await page.goto(`${core.adminUrl}/`, { waitUntil: "domcontentloaded" });
+  await page.goto(`${core.adminUrl}/`, { waitUntil: "commit" });
   await firstLoadHold.firstHeld;
   await page.waitForFunction(() => getComputedStyle(document.documentElement).getPropertyValue("--canvas").trim() !== "");
 
@@ -1640,7 +1655,7 @@ test("light first paint avoids dark flash when startup JS is delayed, saved dark
   await page.locator('html[data-theme="dark"]').waitFor();
 
   const reloadHold = await holdStartupScripts(page);
-  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.reload({ waitUntil: "commit" });
   await reloadHold.firstHeld;
   await page.waitForFunction(() => getComputedStyle(document.documentElement).getPropertyValue("--canvas").trim() !== "");
   assert.equal(await page.evaluate(() => document.documentElement.getAttribute("data-theme")), null);
@@ -1667,9 +1682,9 @@ test("light first paint avoids dark flash when startup JS is delayed, saved dark
 
   await core.restart();
 
-  // Same browser context still holds the pre-restart cookie; Core must treat the old session as ended.
+  // Same browser context still holds the pre-restart cookie; Core returns 401 session_expired.
   await page.goto(`${core.adminUrl}/`);
-  await page.getByRole("heading", { name: "Sign in to Picket" }).waitFor();
+  await page.getByRole("heading", { name: "Session expired" }).waitFor();
   await page.locator('html[data-theme="light"]').waitFor();
 
   // Old initial password is refused.
