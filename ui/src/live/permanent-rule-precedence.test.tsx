@@ -7,9 +7,14 @@ import {
   LivePermanentRule,
   resolveLivePermanentRuleDestinations,
 } from "./permanent-rule";
-import { LiveProvider } from "./provider";
+import { LiveProvider, useLiveSession } from "./provider";
 import { LiveQueryInspector } from "./query-inspector";
 import type { Go, SelectTab } from "../../console/routes";
+
+function ToastProbe() {
+  const { toast } = useLiveSession();
+  return toast ? <output>{toast}</output> : null;
+}
 
 const noopGo: Go = Object.assign(() => {}, {
   link: () => ({ href: "#", onClick: () => {} }),
@@ -323,7 +328,7 @@ describe("live query inspector and permanent-rule Block rewrite precedence (#110
       {
         method: "POST",
         path: "/feeds/manual-block/file/lines",
-        body: { version: "v2", saved_at: "2026-12-19T15:05:00Z", size: 24 },
+        body: { version: "v2", saved_at: "2026-12-19T15:05:00Z", changed: true },
       },
     ]);
 
@@ -541,7 +546,7 @@ describe("live query inspector and permanent-rule Block rewrite precedence (#110
       {
         method: "POST",
         path: "/feeds/manual-block/file/lines",
-        body: { version: "v2", saved_at: "2026-12-19T15:05:00Z", size: 24 },
+        body: { version: "v2", saved_at: "2026-12-19T15:05:00Z", changed: true },
       },
     ]);
 
@@ -692,26 +697,68 @@ describe("live query inspector and permanent-rule Block rewrite precedence (#110
     );
   });
 
-  it("does not call Explain for allowed queries and keeps Block immediately interactive", async () => {
+  it("checks current rewrite and host-mapping precedence for recorded allow queries while preserving the historical decision (#1300)", async () => {
     const { feeds, bundles, profiles } = makeFixtureEntities();
+    const detail = {
+      ...makeRewriteLogDetail("2026121915_e-home_boot1_101"),
+      qname: "allowed.example.com",
+      decision: "allow",
+      reason: { step: 2, kind: "allow", bundle: null, stage: "query" },
+      cname: [],
+    };
+    const manualLines = ["||existing.example.com^"];
+    let commonOutcome: unknown = "none";
+    let kidsOutcome: unknown = { rewrite: { cname: "safe.example.com" } };
+    let kidsMatches: Explanation["matches"] = [
+      { feed: "kids-video", line: 4, role: "decisive", rule: "||allowed.example.com^$dnsrewrite=safe.example.com" },
+    ];
+    let failExplain = false;
+
     const api = mockApi([
+      { method: "GET", path: `/logs/${detail.id}`, body: detail },
       { method: "GET", path: "/feeds", body: { items: feeds, next_cursor: null } },
       { method: "GET", path: "/bundles", body: { items: bundles, next_cursor: null } },
       { method: "GET", path: "/profiles", body: { items: profiles, next_cursor: null } },
       {
+        method: "GET",
+        path: "/bundles/block-common/explain",
+        refuses: true,
+        body: () =>
+          failExplain
+            ? reply(500, { error: { code: "internal", message: "explain unavailable" } })
+            : makeExplanation("block-common", "allowed.example.com", commonOutcome),
+      },
+      {
+        method: "GET",
+        path: "/bundles/block-kids/explain",
+        body: () => makeExplanation("block-kids", "allowed.example.com", kidsOutcome, kidsMatches),
+      },
+      {
         method: "POST",
         path: "/feeds/manual-block/file/lines",
-        body: { version: "v2", saved_at: "2026-12-19T15:05:00Z", size: 24 },
+        body: (c: Call) => {
+          const incoming = ((c.body as { lines?: string[] }).lines ?? []).map((l) => l.trim());
+          let changed = false;
+          for (const line of incoming) {
+            if (!manualLines.includes(line)) {
+              manualLines.push(line);
+              changed = true;
+            }
+          }
+          return { version: changed ? "v2" : "v1", saved_at: "2026-12-19T15:05:00Z", changed };
+        },
       },
     ]);
 
     const qc = makeQueryClient({ retry: false });
-    render(
+    const { unmount } = render(
       <LiveProvider queryClient={qc}>
-        <LivePermanentRule
-          action="block"
-          name="allowed.example.com"
-          log={{ profile: "kids", decision: "allow", qtype: "A" }}
+        <LiveQueryInspector
+          recordId={detail.id}
+          tab="Overview"
+          setTab={noopTab}
+          go={noopGo}
+          dismiss={() => {}}
         />
       </LiveProvider>,
     );
@@ -722,14 +769,145 @@ describe("live query inspector and permanent-rule Block rewrite precedence (#110
       expect(btn).toHaveAttribute("aria-haspopup", "dialog");
       trigger = btn;
     });
-    expect(api.calls.some((c) => c.path.endsWith("/explain"))).toBe(false);
+    // Historical recorded decision remains Allowed while Block checks current precedence.
+    expect(screen.getAllByText("Allowed").length).toBeGreaterThan(0);
+    expect(api.calls.some((c) => c.path === "/bundles/block-common/explain")).toBe(true);
+    expect(api.calls.some((c) => c.path === "/bundles/block-kids/explain")).toBe(true);
 
+    // Only earlier-bundle feeds are offered; same/later feeds overridden by the new rewrite are excluded.
     fireEvent.click(trigger!);
+    expect(await screen.findByText(/Only feeds checked before Kids: video and social can override/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Change" }));
+    fireEvent.click(screen.getByRole("combobox", { name: "Manual feed" }));
+    expect(screen.getByRole("option", { name: "Manual block" })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: "Video sites" })).toBeNull();
+    expect(screen.queryByRole("option", { name: "Late manual" })).toBeNull();
+    fireEvent.click(screen.getByRole("option", { name: "Manual block" }));
+
+    // A failed Explain check during submit recheck refuses the write without calling POST.
+    failExplain = true;
+    fireEvent.click(screen.getByRole("button", { name: "Add block rule" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /Could not check active rewrite rules for Common blocks: explain unavailable/,
+    );
+    expect(api.calls.some((c) => c.method === "POST")).toBe(false);
+
+    // A rewrite added to the same bundle while the dialog is open overrides Manual block before submit.
+    failExplain = false;
+    commonOutcome = { rewrite: { cname: "override.example.com" } };
+    fireEvent.click(screen.getByRole("button", { name: "Add block rule" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /The rewrite rule in Common blocks now takes precedence over Manual block/,
+    );
+    expect(api.calls.some((c) => c.method === "POST")).toBe(false);
+
+    // Recovering to no blocking override allows saving once, and a repeat submit does not duplicate the rule.
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    commonOutcome = "none";
+    await qc.invalidateQueries({ queryKey: ["bundles", "rewrite-precedence"] });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Block" })).toHaveAttribute("aria-haspopup", "dialog"));
+    fireEvent.click(screen.getByRole("button", { name: "Block" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Add block rule" }));
+    await waitFor(() => expect(manualLines).toEqual(["||existing.example.com^", "||allowed.example.com^"]));
+
+    // Re-opening and submitting again when the rule already exists keeps one line in the file.
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Add block rule" })).toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "Block" }));
     fireEvent.click(await screen.findByRole("button", { name: "Add block rule" }));
     await waitFor(() =>
-      expect(api.calls.some((c) => c.method === "POST" && c.path === "/feeds/manual-block/file/lines")).toBe(true),
+      expect(api.calls.filter((c) => c.method === "POST" && c.path === "/feeds/manual-block/file/lines")).toHaveLength(2),
     );
-    expect(api.calls.some((c) => c.path.endsWith("/explain"))).toBe(false);
+    expect(manualLines).toEqual(["||existing.example.com^", "||allowed.example.com^"]);
+    unmount();
+
+    // Also verify host_mapping precedence applies to recorded allow queries (late-only destination is disabled).
+    const lateOnlyFeeds = feeds.map((f) => (f.id === "late-manual" ? f : { ...f, enabled: false }));
+    kidsOutcome = { host_mapping: ["192.0.2.9"] };
+    kidsMatches = [{ feed: "kids-video", line: 1, role: "decisive", rule: "192.0.2.9 allowed.example.com" }];
+    const apiHost = mockApi([
+      { method: "GET", path: "/feeds", body: { items: lateOnlyFeeds, next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: bundles, next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: profiles, next_cursor: null } },
+      {
+        method: "GET",
+        path: "/bundles/block-common/explain",
+        body: makeExplanation("block-common", "allowed.example.com", "none"),
+      },
+      {
+        method: "GET",
+        path: "/bundles/block-kids/explain",
+        body: makeExplanation("block-kids", "allowed.example.com", kidsOutcome, kidsMatches),
+      },
+    ]);
+
+    const qcHost = makeQueryClient({ retry: false });
+    render(
+      <LiveProvider queryClient={qcHost}>
+        <LivePermanentRule
+          action="block"
+          name="allowed.example.com"
+          log={{ profile: "kids", decision: "allow", qtype: "A" }}
+        />
+      </LiveProvider>,
+    );
+    await waitFor(() => expect(apiHost.calls.some((c) => c.path === "/bundles/block-kids/explain")).toBe(true));
+    const hostBtn = screen.getByRole("button", { name: "Block" });
+    expect(hostBtn).toHaveAttribute("aria-disabled", "true");
+    act(() => hostBtn.focus());
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(
+      /The host mapping in Video sites \(Kids: video and social\) takes precedence over block rules in later bundles/,
+    );
+  });
+
+  it("reports when a permanent rule is already present in the destination feed (#1300)", async () => {
+    const { feeds, bundles, profiles } = makeFixtureEntities();
+    mockApi([
+      { method: "GET", path: "/feeds", body: { items: feeds, next_cursor: null } },
+      { method: "GET", path: "/bundles", body: { items: bundles, next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: profiles, next_cursor: null } },
+      {
+        method: "GET",
+        path: "/bundles/block-common/explain",
+        body: makeExplanation("block-common", "already.example.com", "none"),
+      },
+      {
+        method: "GET",
+        path: "/bundles/block-kids/explain",
+        body: makeExplanation("block-kids", "already.example.com", "none"),
+      },
+      {
+        method: "GET",
+        path: "/bundles/block-late/explain",
+        body: makeExplanation("block-late", "already.example.com", "none"),
+      },
+      {
+        method: "POST",
+        path: "/feeds/manual-block/file/lines",
+        body: { version: "v1", saved_at: "2026-12-19T15:00:00Z", changed: false },
+      },
+    ]);
+
+    const qc = makeQueryClient({ retry: false });
+    render(
+      <LiveProvider queryClient={qc}>
+        <LivePermanentRule
+          action="block"
+          name="already.example.com"
+          log={{ profile: "kids", decision: "allow", qtype: "A" }}
+        />
+        <ToastProbe />
+      </LiveProvider>,
+    );
+
+    let trigger: HTMLElement | null = null;
+    await waitFor(() => {
+      const btn = screen.getByRole("button", { name: "Block" });
+      expect(btn).toHaveAttribute("aria-haspopup", "dialog");
+      trigger = btn;
+    });
+    fireEvent.click(trigger!);
+    fireEvent.click(await screen.findByRole("button", { name: "Add block rule" }));
+    expect(await screen.findByText("Rule already present in Manual block")).toBeInTheDocument();
   });
 
   it("renders host-mapping wording in the dialog and unavailable tooltip", async () => {

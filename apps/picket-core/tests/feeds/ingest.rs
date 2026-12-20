@@ -1699,6 +1699,95 @@ async fn appends_to_hosts_and_adblock_manual_feeds() {
     wait_until("canaries' run", || async { open_keys(&c, "canaries").len() == 3 }).await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn append_lines_avoids_duplicating_existing_permanent_rules() {
+    let c = core_with(None, None).await;
+    wait_until("startup manual-block idle", || async {
+        !c.state.feeds.is_busy("manual-block")
+    })
+    .await;
+    let initial = ui(&c, Method::GET, "/feeds/manual-block/file")
+        .send()
+        .await
+        .unwrap();
+    let base_version = if initial.status() == StatusCode::OK {
+        let body: Value = initial.json().await.unwrap();
+        body["version"].as_str().map(str::to_string)
+    } else {
+        None
+    };
+    let runs_before_seed = runs(&c, "manual-block").await;
+    // Seed manual-block without a trailing newline and with a CRLF line.
+    assert_eq!(
+        put_file(
+            &c,
+            "manual-block",
+            "||first.example^\r\n||second.example^",
+            base_version.as_deref()
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    wait_until("initial manual-block run", || async {
+        runs(&c, "manual-block").await > runs_before_seed && !c.state.feeds.is_busy("manual-block")
+    })
+    .await;
+    let runs_after_seed = runs(&c, "manual-block").await;
+    let initial_file = get_json(&c, "/feeds/manual-block/file").await;
+    let v1 = initial_file["version"].as_str().unwrap().to_string();
+
+    // Appending a rule already present (CRLF or EOF without newline or case variant) is a no-op
+    // and starts no extra run while still validating preconditions.
+    let dup = ui(
+        &c,
+        Method::POST,
+        "/feeds/manual-block/file/lines?expect_action=block&expect_rule_type=dns",
+    )
+    .json(&json!({"lines": ["||first.example^", "  ||SECOND.EXAMPLE^  "]}))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(dup.status(), StatusCode::OK);
+    let dup_body: Value = dup.json().await.unwrap();
+    assert_eq!(dup_body["changed"], false);
+    assert_eq!(dup_body["version"], v1);
+    assert_eq!(runs(&c, "manual-block").await, runs_after_seed);
+    let after_dup = get_json(&c, "/feeds/manual-block/file").await;
+    assert_eq!(after_dup["content"], "||first.example^\r\n||second.example^");
+
+    // Stale precondition is still rejected even if the line already exists.
+    let stale = ui(
+        &c,
+        Method::POST,
+        "/feeds/manual-block/file/lines?expect_action=block&expect_rule_type=dns&expect_bundles=nonexistent",
+    )
+    .json(&json!({"lines": ["||first.example^"]}))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+
+    // Mixed batch skips existing lines and deduplicates repeated new lines within the same request.
+    let mixed = ui(
+        &c,
+        Method::POST,
+        "/feeds/manual-block/file/lines?expect_action=block&expect_rule_type=dns",
+    )
+    .json(&json!({"lines": ["||first.example^", "||third.example^", "||THIRD.EXAMPLE^"]}))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(mixed.status(), StatusCode::OK);
+    let mixed_body: Value = mixed.json().await.unwrap();
+    assert_eq!(mixed_body["changed"], true);
+    let after_mixed = get_json(&c, "/feeds/manual-block/file").await;
+    assert_eq!(
+        after_mixed["content"],
+        "||first.example^\r\n||second.example^\n||third.example^\n"
+    );
+}
+
 async fn put_file(c: &Core, feed: &str, content: &str, base: Option<&str>) -> reqwest::Response {
     ui(c, Method::PUT, &format!("/feeds/{feed}/file"))
         .base_version(base)

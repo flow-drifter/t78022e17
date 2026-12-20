@@ -818,6 +818,141 @@ fn validate_appended_rule_line(
     Ok(())
 }
 
+/// Maximum number of distinct candidate lines tracked for deduplication per append request.
+const MAX_DEDUP_CANDIDATES: usize = 65_536;
+/// Maximum normalized byte length of a line considered for deduplication.
+const MAX_DEDUP_LINE_BYTES: usize = 64 * 1024;
+
+/// Returns a deduplication digest and trimmed byte length for a non-empty, non-comment rule line.
+/// Blank lines, comments/directives (`!`, `#`), and oversized lines return `None` and are preserved.
+fn line_dedup_key(line: &[u8]) -> Option<(blake3::Hash, usize)> {
+    let trimmed = line.trim_ascii();
+    if trimmed.is_empty()
+        || trimmed.starts_with(b"!")
+        || trimmed.starts_with(b"#")
+        || trimmed.len() > MAX_DEDUP_LINE_BYTES
+    {
+        return None;
+    }
+    let case_insensitive =
+        !trimmed.contains(&b'$') && !trimmed.starts_with(b"/") && !trimmed.starts_with(b"@@/");
+    let hash = if case_insensitive {
+        let mut hasher = blake3::Hasher::new();
+        for &b in trimmed {
+            hasher.update(&[b.to_ascii_lowercase()]);
+        }
+        hasher.finalize()
+    } else {
+        blake3::hash(trimmed)
+    };
+    Some((hash, trimmed.len()))
+}
+
+fn copy_and_scan_existing(
+    r: &mut dyn Read,
+    out: &mut crate::modules::download::ctx::SyncStageWriter,
+    max: u64,
+    candidates: &std::collections::HashSet<blake3::Hash>,
+    max_candidate_len: usize,
+) -> Result<(Option<u8>, std::collections::HashSet<blake3::Hash>), SaveError> {
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut last = None;
+    let mut hits = std::collections::HashSet::new();
+    let scan = !candidates.is_empty() && max_candidate_len > 0;
+    let mut line_buf: Vec<u8> = Vec::new();
+    let mut pending_ws: Vec<u8> = Vec::new();
+    let mut leading_ws = true;
+    let mut pending_ws_overflowed = false;
+    let mut overflowed = false;
+
+    let flush_line = |line_buf: &mut Vec<u8>,
+                      pending_ws: &mut Vec<u8>,
+                      leading_ws: &mut bool,
+                      pending_ws_overflowed: &mut bool,
+                      overflowed: &mut bool,
+                      hits: &mut std::collections::HashSet<blake3::Hash>| {
+        if !*overflowed
+            && !line_buf.is_empty()
+            && let Some((key, _)) = line_dedup_key(line_buf)
+            && candidates.contains(&key)
+        {
+            hits.insert(key);
+        }
+        line_buf.clear();
+        pending_ws.clear();
+        *leading_ws = true;
+        *pending_ws_overflowed = false;
+        *overflowed = false;
+    };
+
+    loop {
+        let k = r.read(&mut buf).map_err(anyhow::Error::from)?;
+        if k == 0 {
+            break;
+        }
+        last = buf.get(k - 1).copied();
+        out.write(&buf[..k])
+            .map_err(|e| body_err(BodyError::from(e), max))?;
+        if !scan {
+            continue;
+        }
+        for &b in &buf[..k] {
+            if b == b'\n' {
+                flush_line(
+                    &mut line_buf,
+                    &mut pending_ws,
+                    &mut leading_ws,
+                    &mut pending_ws_overflowed,
+                    &mut overflowed,
+                    &mut hits,
+                );
+                continue;
+            }
+            if overflowed {
+                continue;
+            }
+            if b.is_ascii_whitespace() {
+                if leading_ws || pending_ws_overflowed {
+                    continue;
+                }
+                if line_buf.len().saturating_add(pending_ws.len()).saturating_add(1) <= max_candidate_len {
+                    pending_ws.push(b);
+                } else {
+                    pending_ws_overflowed = true;
+                }
+                continue;
+            }
+            if leading_ws {
+                leading_ws = false;
+            }
+            if pending_ws_overflowed
+                || line_buf.len().saturating_add(pending_ws.len()).saturating_add(1) > max_candidate_len
+            {
+                overflowed = true;
+                line_buf.clear();
+                pending_ws.clear();
+                continue;
+            }
+            if !pending_ws.is_empty() {
+                line_buf.extend_from_slice(&pending_ws);
+                pending_ws.clear();
+            }
+            line_buf.push(b);
+        }
+    }
+    if scan {
+        flush_line(
+            &mut line_buf,
+            &mut pending_ws,
+            &mut leading_ws,
+            &mut pending_ws_overflowed,
+            &mut overflowed,
+            &mut hits,
+        );
+    }
+    Ok((last, hits))
+}
+
 pub async fn append(
     state: &SharedState,
     feed: &str,
@@ -860,11 +995,16 @@ pub async fn append(
     let shutdown = state.shutdown.clone();
     let pre_check = precondition.clone();
     let out = tokio::task::spawn_blocking(move || -> Result<Option<StagedFile>, SaveError> {
-        // The lines first (validated whole before anything changes), then the new file.
+        use std::io::BufRead;
+
+        // The lines first (validated whole before anything changes), deduplicated within the batch,
+        // then merged with the existing file while skipping lines already present there.
         let reader =
             spool_reader(spool.path(), gzip, body_max, dropped, shutdown).map_err(anyhow::Error::from)?;
         let mut lines = stage_sync_in(&staging, &f, max).map_err(anyhow::Error::from)?;
         let mut rule_err: Option<SaveError> = None;
+        let mut candidate_hashes = std::collections::HashSet::new();
+        let mut max_candidate_len = 0usize;
         let n = body::parse_lines(reader, max.min(64 * 1024 * 1024) as usize, &mut |l| {
             if let Some(pre) = &pre_check
                 && rule_err.is_none()
@@ -872,6 +1012,15 @@ pub async fn append(
                 let text = std::str::from_utf8(l).unwrap_or("");
                 if let Err(e) = validate_appended_rule_line(text, pre.action.as_deref(), pre.rule_type) {
                     rule_err = Some(e);
+                }
+            }
+            if let Some((key, len)) = line_dedup_key(l) {
+                if candidate_hashes.contains(&key) {
+                    return Ok(());
+                }
+                if candidate_hashes.len() < MAX_DEDUP_CANDIDATES {
+                    candidate_hashes.insert(key);
+                    max_candidate_len = max_candidate_len.max(len);
                 }
             }
             lines.write(l).map_err(BodyError::from)?;
@@ -886,31 +1035,53 @@ pub async fn append(
         }
         let lines = lines.finish().map_err(anyhow::Error::from)?;
         let mut out = stage_sync_in(&staging, &f, max).map_err(anyhow::Error::from)?;
-        let copy = |r: &mut dyn Read,
-                    out: &mut crate::modules::download::ctx::SyncStageWriter|
-         -> Result<Option<u8>, SaveError> {
+        let (cur_last, existing_hits) = if let Some(c) = &cur {
+            let mut text = crate::blobs::open_text(&data_dir, &c.blake3).map_err(anyhow::Error::from)?;
+            copy_and_scan_existing(&mut text, &mut out, max, &candidate_hashes, max_candidate_len)?
+        } else {
+            (None, std::collections::HashSet::new())
+        };
+        let mut added = std::fs::File::open(lines.path()).map_err(anyhow::Error::from)?;
+        if existing_hits.is_empty() {
+            if cur_last.is_some_and(|b| b != b'\n') {
+                out.write(b"\n").map_err(|e| body_err(BodyError::from(e), max))?;
+            }
             let mut buf = vec![0u8; 64 * 1024];
-            let mut last = None;
             loop {
-                let k = r.read(&mut buf).map_err(anyhow::Error::from)?;
+                let k = added.read(&mut buf).map_err(anyhow::Error::from)?;
                 if k == 0 {
                     break;
                 }
-                last = buf.get(k - 1).copied();
                 out.write(&buf[..k])
                     .map_err(|e| body_err(BodyError::from(e), max))?;
             }
-            Ok(last)
-        };
-        if let Some(c) = &cur {
-            let mut text = crate::blobs::open_text(&data_dir, &c.blake3).map_err(anyhow::Error::from)?;
-            let last = copy(&mut text, &mut out)?;
-            if last.is_some_and(|b| b != b'\n') {
+            return Ok(Some(out.finish().map_err(anyhow::Error::from)?));
+        }
+        let mut added_reader = std::io::BufReader::with_capacity(64 * 1024, added);
+        let mut line_buf = Vec::new();
+        let mut wrote_added = 0u64;
+        loop {
+            line_buf.clear();
+            let k = added_reader
+                .read_until(b'\n', &mut line_buf)
+                .map_err(anyhow::Error::from)?;
+            if k == 0 {
+                break;
+            }
+            let raw = line_buf.strip_suffix(b"\n").unwrap_or(&line_buf);
+            if line_dedup_key(raw).is_some_and(|(key, _)| existing_hits.contains(&key)) {
+                continue;
+            }
+            if wrote_added == 0 && cur_last.is_some_and(|b| b != b'\n') {
                 out.write(b"\n").map_err(|e| body_err(BodyError::from(e), max))?;
             }
+            out.write(&line_buf)
+                .map_err(|e| body_err(BodyError::from(e), max))?;
+            wrote_added += 1;
         }
-        let mut added = std::fs::File::open(lines.path()).map_err(anyhow::Error::from)?;
-        copy(&mut added, &mut out)?;
+        if wrote_added == 0 {
+            return Ok(None);
+        }
         Ok(Some(out.finish().map_err(anyhow::Error::from)?))
     })
     .await
@@ -1339,5 +1510,46 @@ mod saved_at_tests {
             t + jiff::SignedDuration::from_micros(1)
         );
         assert_eq!(super::after(None, t), t);
+    }
+
+    #[test]
+    fn dedup_keys_normalize_plain_rules_and_preserve_comments_and_modifiers() {
+        use super::{copy_and_scan_existing, line_dedup_key, stage_sync_in};
+
+        assert!(line_dedup_key(b"").is_none());
+        assert!(line_dedup_key(b"   \t  ").is_none());
+        assert!(line_dedup_key(b"! picket-first-seen: 2026-01-01").is_none());
+        assert!(line_dedup_key(b"# comment").is_none());
+
+        let (k_lower, len_lower) = line_dedup_key(b"||ads.example^").unwrap();
+        let (k_upper, len_upper) = line_dedup_key(b"  ||ADS.EXAMPLE^ \r").unwrap();
+        assert_eq!(k_lower, k_upper);
+        assert_eq!(len_lower, len_upper);
+
+        // Modifiers and regex rules stay case-sensitive and distinct from plain domain rules.
+        let (k_mod_a, _) = line_dedup_key(b"||ads.example^$ctag=Kids").unwrap();
+        let (k_mod_b, _) = line_dedup_key(b"||ads.example^$ctag=kids").unwrap();
+        assert_ne!(k_lower, k_mod_a);
+        assert_ne!(k_mod_a, k_mod_b);
+
+        // Streaming scan matches CRLF, leading/trailing spaces, and final lines without newline,
+        // without failing on oversized unrelated lines.
+        let dir = tempfile::tempdir().unwrap();
+        let mut out = stage_sync_in(dir.path(), "feed", 1024 * 1024).unwrap();
+        let (k_second, len_second) = line_dedup_key(b"0.0.0.0\tsecond.example").unwrap();
+        let mut candidates = std::collections::HashSet::new();
+        candidates.insert(k_lower);
+        candidates.insert(k_second);
+        let max_len = len_lower.max(len_second);
+        let long_line = "x".repeat(max_len + 128);
+        let existing = format!("! header\n{long_line}\n  ||ADS.EXAMPLE^  \r\n0.0.0.0\tsecond.example");
+        let mut cursor = std::io::Cursor::new(existing.as_bytes());
+        let (last, hits) =
+            copy_and_scan_existing(&mut cursor, &mut out, 1024 * 1024, &candidates, max_len).unwrap();
+        assert_eq!(last, Some(b'e'));
+        assert!(hits.contains(&k_lower));
+        assert!(hits.contains(&k_second));
+        let staged = out.finish().unwrap();
+        assert_eq!(std::fs::read_to_string(staged.path()).unwrap(), existing);
     }
 }

@@ -467,6 +467,112 @@ describe("live temporary allows from blocked queries (#1059)", () => {
     expect(revoked).toEqual(["g-client-pend"]);
     await waitFor(() => expect(screen.queryByRole("button", { name: "Revoke" })).not.toBeInTheDocument());
   });
+
+  it("treats failed grant reads as unknown, provides retry, and recovers to either available or active state (#1331)", async () => {
+    const detail = makeBlockedDetail();
+    let failGrants = true;
+    let grants: Record<string, unknown>[] = [];
+
+    const api = mockApi([
+      { method: "GET", path: `/logs/${detail.id}`, body: detail },
+      { method: "GET", path: "/edges", body: { items: [makeEdge("e-home", "Home gateway", true)], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [makeProfile("home", "Home")], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/allow-grants",
+        refuses: true,
+        body: () =>
+          failGrants
+            ? reply(503, { error: { code: "unavailable", message: "grant store busy" } })
+            : { items: grants, next_cursor: null },
+      },
+    ]);
+
+    const { qc } = renderLive(`/queries/${detail.id}`);
+    expect(await screen.findByText("Could not load temporary allow requests")).toBeInTheDocument();
+    expect(screen.getByText(/Existing temporary allow status is unknown: grant store busy/i)).toBeInTheDocument();
+
+    const allowBtn = screen.getByRole("button", { name: "Allow temporarily" });
+    expect(allowBtn).toHaveAttribute("aria-disabled", "true");
+    act(() => allowBtn.focus());
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(
+      /Existing temporary allow status is unknown \(grant store busy\)/i,
+    );
+    fireEvent.click(allowBtn);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    // Retry recovers when Core returns no active grants.
+    failGrants = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Allow temporarily" })).not.toHaveAttribute("aria-disabled", "true"),
+    );
+
+    // Opening the dialog and hitting a background refresh failure disables submit and offers in-dialog Retry.
+    fireEvent.click(screen.getByRole("button", { name: "Allow temporarily" }));
+    const dialog = await screen.findByRole("dialog");
+    failGrants = true;
+    await qc.invalidateQueries({ queryKey: ["allow-grants"] });
+    expect(await within(dialog).findByText("Could not verify existing temporary allows")).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "Allow temporarily" })).toBeDisabled();
+
+    // Retry inside the dialog discovers a newly active grant and transitions the action cleanly.
+    failGrants = false;
+    grants = [makeGrant("g-existing-active", { state: "made", allow_state: "active" })];
+    fireEvent.click(within(dialog).getByRole("button", { name: "Retry" }));
+    expect(await screen.findByRole("button", { name: "Temporarily allowed" })).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByText("g-existing-active")).toBeInTheDocument();
+    expect(api.calls.some((c) => c.method === "POST")).toBe(false);
+  });
+
+  it("explains when Core returns an existing grant instead of applying the selected duration and subdomain choice (#1331)", async () => {
+    const detail = makeBlockedDetail();
+    const existingGrant = makeGrant("g-already-live", {
+      state: "made",
+      allow_state: "active",
+      subdomains: false,
+      expires_at: "2099-01-01T00:15:00Z",
+      allow_expires_at: "2099-01-01T00:15:00Z",
+    });
+    let grants: Record<string, unknown>[] = [];
+
+    mockApi([
+      { method: "GET", path: `/logs/${detail.id}`, body: detail },
+      { method: "GET", path: "/edges", body: { items: [makeEdge("e-home", "Home gateway", true)], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [makeProfile("home", "Home")], next_cursor: null } },
+      { method: "GET", path: "/allow-grants", body: () => ({ items: grants, next_cursor: null }) },
+      {
+        method: "POST",
+        path: "/edges/e-home/allows",
+        body: () => {
+          grants = [existingGrant];
+          return { grant: existingGrant, created: false };
+        },
+      },
+    ]);
+
+    renderLive(`/queries/${detail.id}`);
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Allow temporarily" })).not.toHaveAttribute("aria-disabled", "true"),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Allow temporarily" }));
+
+    const dialog = await screen.findByRole("dialog");
+    await selectChoiceOption("Duration", "1 hour");
+    fireEvent.click(within(dialog).getByRole("checkbox", { name: /Also allow subdomains/i }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Allow temporarily" }));
+
+    expect(
+      await screen.findByText(/Existing temporary allow kept; selected duration and subdomain choice were not applied/i),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Existing temporary allow kept")).toBeInTheDocument();
+    expect(
+      screen.getByText(/Your selected 1 hour duration and domain and subdomains choice were not applied/i),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Existing grant covers exact domain only and expires/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Temporary allow requested; awaiting gateway confirmation/i)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Temporarily allowed" })).toHaveAttribute("aria-disabled", "true");
+  });
 });
 
 describe("single-switch profile temporary allows reconciliation (#1059)", () => {

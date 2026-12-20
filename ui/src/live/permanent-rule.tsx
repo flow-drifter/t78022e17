@@ -681,8 +681,7 @@ async function recheckBlockRewriteBeforeSubmit(opts: {
   if (
     opts.action !== "block" ||
     opts.ruleType !== "dns" ||
-    opts.log?.decision !== "rewrite" ||
-    !opts.log.profile
+    !opts.log?.profile
   ) {
     return;
   }
@@ -760,7 +759,7 @@ async function submitPermanentRule(opts: {
     activeChoice: opts.activeChoice,
   });
   try {
-    await opts.appendLines.mutateAsync({
+    const saved = await opts.appendLines.mutateAsync({
       id: opts.activeChoice.feed.id,
       lines: [opts.line],
       query: {
@@ -770,7 +769,8 @@ async function submitPermanentRule(opts: {
         expect_profiles: opts.reviewed.profileIds.join(","),
       },
     });
-    opts.notify(`Rule added to ${opts.activeChoice.feed.name || opts.activeChoice.feed.id}`);
+    const feedName = opts.activeChoice.feed.name || opts.activeChoice.feed.id;
+    opts.notify(saved.changed ? `Rule added to ${feedName}` : `Rule already present in ${feedName}`);
   } catch (e) {
     throw new Error(mapWriteError(e).message, { cause: e });
   }
@@ -917,8 +917,7 @@ export function LivePermanentRule({
     safe &&
     block &&
     ruleType === "dns" &&
-    log?.decision === "rewrite" &&
-    Boolean(log.profile) &&
+    Boolean(log?.profile) &&
     rawChoices.length > 0 &&
     Boolean(explainKey.bundles);
   const { checkingRewrite, explainError, explanations } = useRewritePrecedence(explainKey, bundles, needsRewriteCheck);
