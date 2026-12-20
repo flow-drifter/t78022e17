@@ -1,3 +1,4 @@
+import { isComposingKey } from "./keyboard";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Pencil } from "lucide-react";
 import { isArea, newKind } from "./catalog";
@@ -106,7 +107,7 @@ export function RecordTitle({
         }}
         onBlur={() => save(false)}
         onKeyDown={(e) => {
-          if (e.nativeEvent.isComposing) return;
+          if (isComposingKey(e.nativeEvent)) return;
           if (e.key === "Escape" || e.key === "Enter") {
             e.preventDefault();
             if (e.key === "Escape") finish(true);

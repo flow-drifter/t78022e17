@@ -186,7 +186,10 @@ function SortableHeader({
 }>) {
   const active = sort.column === column;
   return (
-    <th aria-sort={sortAriaValue(active, sort.desc)}>
+    <th
+      aria-sort={sortAriaValue(active, sort.desc)}
+      className={column === "network" || column === "gateway" ? undefined : "col-secondary"}
+    >
       <button type="button" onClick={() => onSort(column)}>
         {label}
         <SortIcon active={active} desc={sort.desc} />
@@ -274,7 +277,7 @@ function NetworksTableRow({
           </>
         )}
       </td>
-      <td>
+      <td className="col-secondary">
         {tableProfileText(profiles, row.primary, bindingsPending, bindingsError, bindingsHasData)}
         {bindingsError && bindingsHasData ? " (stale)" : ""}
         {statusBadge && (
@@ -284,9 +287,9 @@ function NetworksTableRow({
           </>
         )}
       </td>
-      <td>{escapeControl(ipv6Text)}</td>
-      <td>{escapeControl(firewallText)}</td>
-      <td>
+      <td className="col-secondary">{escapeControl(ipv6Text)}</td>
+      <td className="col-secondary">{escapeControl(firewallText)}</td>
+      <td className="col-secondary">
         <State tone={protection.tone}>{protection.label}</State>
       </td>
     </tr>

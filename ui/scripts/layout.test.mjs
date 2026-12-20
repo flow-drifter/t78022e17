@@ -1404,7 +1404,10 @@ async function installLiveCoreStub(
       if (!provider) return json(404, { error: { code: "not_found", message: "provider not found" } });
       return json(200, { stored: provider, effective: provider, inherited: {}, revision: `rev-provider-${id}` });
     }
-    if (apiPath === "/sqs-queues" || apiPath === "/sqs-queue-status" || apiPath === "/secrets") {
+    if (apiPath === "/secrets" && req.method() === "GET") {
+      return json(200, { items: data.secrets ?? [], next_cursor: null });
+    }
+    if (apiPath === "/sqs-queues" || apiPath === "/sqs-queue-status") {
       return json(200, { items: [], next_cursor: null });
     }
     if (apiPath === "/feed-presets" || apiPath === "/feed-formats" || apiPath === "/download-modules" || apiPath === "/browser-lists" || apiPath === "/safety-findings") {
@@ -1489,12 +1492,7 @@ async function installLiveCoreStub(
     if (apiPath === "/queues" && req.method() === "GET") {
       return json(200, []);
     }
-    if (
-      (apiPath === "/secrets" ||
-        apiPath === "/trust-stores" ||
-        apiPath === "/sqs-queues") &&
-      req.method() === "GET"
-    ) {
+    if (apiPath === "/trust-stores" && req.method() === "GET") {
       return json(200, { items: [], next_cursor: null });
     }
     if (apiPath === "/forward-zones" && req.method() === "GET") {
@@ -1996,6 +1994,96 @@ async function verifyPopulatedLivePhoneViewport(page, width, live) {
   await page.getByRole("textbox", { name: "Idle timeout" }).waitFor({ state: "visible" });
   assert.deepEqual(await layoutBoundsViolations(page), [], `live /admin at ${width}px`);
 }
+
+test("live long profiles and populated network and secret names fit in both themes", async (t) => {
+  const fixtures = buildDefaultLiveFixtures(true);
+  const profiles = [
+    ...fixtures.profiles,
+    { ...fixtures.profiles[1], id: "research", name: "Work & Research Protection Profile" },
+    { ...fixtures.profiles[2], id: "restricted", name: "Kids Restricted Hours" },
+  ];
+  const unifiNetworks = [
+    ...fixtures.unifiNetworks,
+    { ...fixtures.unifiNetworks[0], id: "net-west", name: "West Workshop Office Network", vlan: 20, bindings: [] },
+  ];
+  const secrets = ["East", "West"].map((site) => ({
+    name: site.toLowerCase() + "-key",
+    display_name: site + " Workshop Credential",
+    source: "local",
+    writable: true,
+    has_value: true,
+    edges: [],
+    updated_at: relativeIso(-90),
+  }));
+  const failures = [];
+  for (const width of [320, 390, 1280]) {
+    const phone = width < 600;
+    const page = await browser.newPage({ isMobile: phone, hasTouch: phone, viewport: { width, height: 844 } });
+    t.after(() => page.close());
+    page.setDefaultTimeout(5_000);
+    const live = await installLiveCoreStub(page, { startSignedIn: true, fixtures: { profiles, unifiNetworks, secrets } });
+    for (const theme of ["light", "dark"]) {
+      live.savedTheme = theme;
+      for (const [route, name, other, id] of [
+        ["profiles", "Work & Research Protection Profile", "Kids Restricted Hours", "research"],
+        ["networks", "West Workshop Office Network", "Main Workshop Office Network", "gw-1%3Anet-west"],
+        ["secrets", "West Workshop Credential", "East Workshop Credential", "west-key"],
+      ]) {
+        await page.goto(liveURL + "/" + route);
+        await page.locator(`html[data-theme="${theme}"]`).waitFor();
+        const rows = page.locator("main.workspace tbody a.row-link");
+        const link = rows.filter({ hasText: name });
+        await link.waitFor();
+        await rows.filter({ hasText: other }).waitFor();
+        const issues = await layoutBoundsViolations(page, { checkTableHorizontalFit: true });
+        failures.push(...issues.map((issue) => `${route} ${width}px ${theme}: ${issue}`));
+        if (phone) {
+          await link.tap();
+          await page.waitForURL(liveURL + "/" + route + "/" + id);
+          await page.locator("aside.inspector").getByText(name, { exact: false }).first().waitFor();
+        }
+      }
+    }
+  }
+  assert.deepEqual(failures, []);
+});
+
+test("Import PEM is in the keyboard path for standalone and nested trust stores", async (t) => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  page.setDefaultTimeout(5_000);
+  const live = await installLiveCoreStub(page, { startSignedIn: true });
+  for (const nested of [false, true]) {
+    await page.goto(liveURL + (nested ? "/upstreams" : "/stores"));
+    await page.getByRole("button", { name: nested ? "New upstream" : "New trust store" }).click();
+    const parent = page.getByRole("dialog", { name: "New upstream" });
+    if (nested) {
+      await parent.getByLabel("Name", { exact: true }).fill("Unsaved upstream");
+      await parent.getByRole("combobox", { name: "Trust store" }).click();
+      await page.getByRole("option", { name: /Create trust store/ }).click();
+    }
+    const pem = page.getByRole("textbox", { name: "Additional CA certificates (PEM)" });
+    await pem.focus();
+    await page.keyboard.press("Shift+Tab");
+    const upload = page.getByLabel("Import PEM");
+    assert.ok(await upload.evaluate((el) => el === document.activeElement), "Shift+Tab must reach Import PEM");
+    for (const text of ["", "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----"]) {
+      const chooser = page.waitForEvent("filechooser");
+      await page.keyboard.press("Enter");
+      await (await chooser).setFiles(text ? [{ name: "fixture.pem", mimeType: "text/plain", buffer: Buffer.from(text) }] : []);
+      if (text) await page.waitForFunction(() => document.querySelector("textarea[aria-label^='Additional CA']")?.value.includes("AQID"));
+      assert.equal((await pem.inputValue()).trim(), text);
+      assert.ok(await upload.evaluate((el) => el === document.activeElement));
+    }
+    await page.keyboard.press("Tab");
+    assert.ok(await pem.evaluate((el) => el === document.activeElement));
+    if (nested) {
+      await page.getByRole("dialog", { name: "Create trust store" }).getByRole("button", { name: "Cancel" }).click();
+      assert.equal(await parent.getByLabel("Name", { exact: true }).inputValue(), "Unsaved upstream");
+    }
+  }
+  assert.deepEqual(live.requests.filter((req) => /^(POST|PUT) \/(upstreams|trust-stores)/.test(req)), []);
+});
 
 test("live ui/dist populated phone layouts and touch controls fit 320px and 390px viewports", async (t) => {
   for (const width of [320, 390]) {
@@ -3139,3 +3227,161 @@ test("live ui/dist renders both amber and blue chart threshold lines in both the
 
   assert.deepEqual(errors, []);
 });
+
+test("live keyboard entry and close follow visible profile rows in both themes", async (t) => {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  t.after(() => page.close());
+  page.setDefaultTimeout(5_000);
+  const live = await installLiveCoreStub(page, { startSignedIn: true });
+  const search = page.getByLabel("Search profiles");
+  const rows = page.locator("main.workspace a.row-link");
+  const close = page.getByRole("button", { name: "Close details" });
+  for (const theme of ["light", "dark"]) {
+    live.savedTheme = theme;
+    await page.goto(liveURL + "/profiles");
+    await page.locator(`html[data-theme="${theme}"]`).waitFor();
+    await rows.nth(2).waitFor();
+    await rows.first().focus();
+    await page.keyboard.press("Enter");
+    await close.and(page.locator(":focus-visible")).waitFor();
+    await page.keyboard.press("ArrowDown");
+    await page.waitForURL(liveURL + "/profiles/work");
+    await close.and(page.locator(":focus-visible")).waitFor();
+    // Change the visible list while the inspector is open, then remove the selected row.
+    await search.fill("work");
+    await close.focus();
+    await page.keyboard.press("ArrowUp");
+    assert.equal(page.url(), liveURL + "/profiles/work?q=work");
+    await search.fill("kids");
+    await close.focus();
+    await page.keyboard.press("ArrowDown");
+    assert.equal(page.url(), liveURL + "/profiles/work?q=kids");
+    await page.keyboard.press("Escape");
+    await search.and(page.locator(":focus-visible")).waitFor();
+    await rows.first().focus();
+    await page.keyboard.press("Enter");
+    await close.and(page.locator(":focus-visible")).waitFor();
+    await page.keyboard.press("Escape");
+    await page.waitForURL(liveURL + "/profiles?q=kids");
+    await rows.and(page.locator(":focus-visible")).waitFor();
+  }
+});
+
+test("Finder opens the matching gateway for duplicate clients beyond the first page", async (t) => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  page.setDefaultTimeout(5_000);
+  const data = buildDefaultLiveFixtures(true);
+  const edges = [...data.edges, { ...data.edges[0], id: "gw-2", name: "Branch Gateway" }];
+  const devices = Array.from({ length: 1002 }, (_, i) => ({
+    id: "client-" + i, key: "client-" + i, edge: i === 1001 ? "gw-2" : "gw-1",
+    dhcp_name: i >= 1000 ? "Shared printer" : "Desk " + i,
+    addresses: [], macs: [], profiles: ["default"], queries: 1, blocked: 0, last_seen: relativeIso(-2),
+  }));
+  await installLiveCoreStub(page, {
+    startSignedIn: true, fixtures: { edges, unifiClients: [], knownDevices: [], seenDevices: [] },
+  });
+  const scoped = [];
+  await page.route("**/api/ui/v1/devices?*", (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    const q = params.get("q")?.toLowerCase() ?? "";
+    const edge = params.get("edge");
+    if (edge) scoped.push([edge, q]);
+    const matches = devices.filter((d) => (!edge || d.edge === edge) && (d.key + " " + d.dhcp_name).toLowerCase().includes(q));
+    const limit = Number(params.get("limit"));
+    return route.fulfill({ json: {
+      items: matches.slice(0, limit), total: matches.length, complete: true,
+      next_cursor: matches.length > limit ? "more" : null,
+    } });
+  });
+  await page.goto(liveURL + "/clients");
+  await page.getByRole("button", { name: "Load more devices" }).waitFor();
+  assert.equal(await page.locator('tbody a[href*="client-1001"]').count(), 0);
+  await page.keyboard.press("Control+k");
+  await page.getByLabel("Search everywhere").fill("Shared printer");
+  const matches = page.locator('.finder a[href^="/clients/"]', { hasText: "Shared printer" });
+  await matches.filter({ hasText: "Workshop Gateway" }).first().waitFor();
+  const branch = matches.filter({ hasText: "Branch Gateway" }).first();
+  await branch.click();
+  await page.waitForURL(liveURL + "/clients/gw-2%7Cclient-1001");
+  await page.locator("aside.inspector").getByText("Shared printer", { exact: true }).first().waitFor();
+  assert.deepEqual(scoped, [["gw-2", "client-1001"]]);
+  await page.goBack();
+  await page.waitForURL(liveURL + "/clients");
+});
+
+test("provider Files keeps selections across pages and tabs after a failed save", async (t) => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  page.setDefaultTimeout(5_000);
+  await installLiveCoreStub(page, { startSignedIn: true });
+  const files = Array.from({ length: 251 }, (_, i) => ({
+    file: "region/eu/list-" + String(i).padStart(3, "0") + ".txt",
+    selected: false, excluded: false, excluded_by: [], feed: null, no_feed: null,
+    detected_format: "hosts", detect_outcome: "detected", detect_candidates: [], confirmed_format: null,
+  }));
+  await page.route("**/feed-providers/gh-lists/listing*", (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    const start = Number(params.get("cursor") ?? 0);
+    const end = start + Number(params.get("limit") ?? 100);
+    return route.fulfill({ json: {
+      items: files.slice(start, end), prefixes: [], next_cursor: end < files.length ? String(end) : null,
+      listing: { files: files.length, whole: true },
+    } });
+  });
+  const attempts = [];
+  await page.route("**/feed-providers/gh-lists/files/apply*", (route) => {
+    attempts.push(route.request().postDataJSON());
+    return route.fulfill({ status: 503, json: { error: { code: "unavailable", message: "Test save refused" } } });
+  });
+  await page.goto(liveURL + "/providers/gh-lists/files");
+  const box = (file) => page.getByRole("checkbox", { name: "Select " + file, exact: true });
+  await box(files[0].file).press("Space");
+  const next = page.getByRole("button", { name: "Next files page" });
+  for (let start = 50; start < files.length; start += 50) {
+    await next.click();
+    await box(files[start].file).waitFor();
+  }
+  const last = box(files.at(-1).file);
+  await last.press("Space");
+  await page.getByRole("tab", { name: "Settings" }).click();
+  await page.getByRole("tab", { name: "Files" }).click();
+  assert.ok(await last.isChecked());
+  const selected = page.getByRole("button", { name: /2 selected/ });
+  await selected.click();
+  await page.getByRole("button", { name: "Apply selection" }).click();
+  await page.getByText(/Test save refused/).first().waitFor();
+  assert.equal(attempts.length, 1);
+  assert.deepEqual(attempts[0].add.map((item) => item.file), [files[0].file, files.at(-1).file]);
+  assert.ok(await last.isChecked());
+});
+
+for (const app of ["live", "demo"]) {
+  test(`${app} Finder keeps candidate keys in the search input`, async (t) => {
+    const page = await browser.newPage();
+    t.after(() => page.close());
+    page.setDefaultTimeout(5_000);
+    if (app === "live") await installLiveCoreStub(page, { startSignedIn: true });
+    await page.goto(app === "live" ? liveURL + "/overview" : demoURL + "#overview");
+    await page.getByRole("button", { name: "Search Picket" }).click();
+    const input = page.getByLabel("Search everywhere");
+    await input.fill("Profiles");
+    const first = page.locator(".matches a, .matches button").first();
+    await first.waitFor();
+    const before = page.url();
+    for (const key of ["Enter", "ArrowDown"]) {
+      for (const ime of [{ isComposing: true }, { isComposing: false, keyCode: 229 }]) {
+        const allowed = await input.evaluate((el, init) =>
+          el.dispatchEvent(new KeyboardEvent("keydown", { ...init, bubbles: true, cancelable: true })), { key, ...ime });
+        assert.ok(allowed);
+        assert.ok(await input.evaluate((el) => el === document.activeElement));
+        assert.equal(page.url(), before);
+      }
+    }
+    await page.keyboard.press("ArrowDown");
+    assert.ok(await first.evaluate((el) => el === document.activeElement));
+    await page.keyboard.press("ArrowUp");
+    await page.keyboard.press("Enter");
+    await page.waitForURL(app === "live" ? liveURL + "/profiles" : demoURL + "#profiles");
+  });
+}

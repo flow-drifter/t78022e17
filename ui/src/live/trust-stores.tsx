@@ -339,7 +339,7 @@ export function PemFileImportButton({
   return (
     <label className="text-link upload-label">
       <Upload size={14} /> Import PEM
-      <input type="file" accept=".pem,.crt,.cer,text/plain" hidden onChange={(e) => void handleChange(e)} />
+      <input type="file" accept=".pem,.crt,.cer,text/plain" className="sr" onChange={(e) => void handleChange(e)} />
     </label>
   );
 }

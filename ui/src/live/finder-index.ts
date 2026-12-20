@@ -21,6 +21,7 @@ import type {
 } from "@/api/types";
 import { displayText, flaggedDomainsOf, unfangDomain } from "@/lib/defang";
 import { escapeControl } from "@/lib/text";
+import { pageMatchesFinder } from "../../console/finder-input";
 import { deviceKind } from "../../console/art";
 import { pages, type LiveFilters, type Page } from "../../console/routes";
 import { fieldPath } from "../../console/setting-focus";
@@ -637,13 +638,6 @@ function buildResourceSettingHits(data: FinderData): LiveSettingHit[] {
   return [...map.values()];
 }
 
-function pageMatchesFinder(page: Page, label: string, needle: string): boolean {
-  if (!needle || label.toLowerCase().includes(needle)) return true;
-  if (page === "admin" && "password session instance identity".includes(needle)) return true;
-  if (page === "health" && "status resources cpu memory disk storage queues jobs delivery".includes(needle)) return true;
-  return page === "diagnostics" && "logs".includes(needle);
-}
-
 function capFinderGroup(page: Page, matches: FinderResult[], term: string, hasMore = false): FinderResult[] {
   if (matches.length <= 5 && !hasMore) return matches;
   return [...matches.slice(0, 5), { page, name: "Show matches in " + pages[page], search: term, detail: "Filter" }];
@@ -884,10 +878,13 @@ function collectLookupFinderResults(
   );
 }
 
-function collectAlertFinderResults(alerts: Alert[] | undefined, needle: string, term: string): FinderResult[] {
+function collectAlertFinderResults(
+  alerts: Alert[] | undefined,
+  rawNeedle: string,
+  term: string,
+  flagged: ReadonlySet<string>,
+): FinderResult[] {
   const matches: FinderResult[] = [];
-  const flagged = flaggedDomainsOf(alerts);
-  const rawNeedle = unfangDomain(needle);
   for (const a of alerts ?? []) {
     const fields = [String(a.id), a.title, a.kind, a.area, a.severity];
     if (!fields.some((v) => v.toLowerCase().includes(rawNeedle))) continue;
@@ -905,35 +902,37 @@ function collectAlertFinderResults(alerts: Alert[] | undefined, needle: string, 
   return capFinderGroup("alerts", ordered, term);
 }
 
-function collectNamedFinderResults(
-  items: { id?: string; name?: string }[] | undefined,
+function collectNamedFinderResults<T extends { id?: string; name?: string }>(
+  items: T[] | undefined,
   page: Page,
   detail: string,
   needle: string,
   term: string,
+  alias?: (item: T) => string | undefined,
 ): FinderResult[] {
   const matches: FinderResult[] = [];
   for (const item of items ?? []) {
     const id = item.id ?? "";
     const name = item.name || id;
-    if (id && (name.toLowerCase().includes(needle) || id.toLowerCase().includes(needle))) {
+    if (id && [name, id, alias?.(item)].some((v) => v?.toLowerCase().includes(needle))) {
       matches.push({ page, id, name: escapeControl(name), detail });
     }
   }
   return capFinderGroup(page, matches, term);
 }
 
-function collectNetworkFinderResults(networks: NetworkView[] | undefined, needle: string, term: string): FinderResult[] {
+function collectNetworkFinderResults(data: FinderData, needle: string, term: string): FinderResult[] {
   const matches: FinderResult[] = [];
-  for (const n of networks ?? []) {
+  const gateways = new Map(data.edges?.map((edge) => [edge.id, edge.name]));
+  for (const n of data.networks ?? []) {
     const id = n.id ?? "";
     const name = n.name || id;
-    if (id && (name.toLowerCase().includes(needle) || id.toLowerCase().includes(needle))) {
+    if (id && [name, id, ...(n.subnets ?? [])].some((v) => v.toLowerCase().includes(needle))) {
       matches.push({
         page: "networks",
         id: encodeNetworkKey(n.edge, id),
         name: escapeControl(name),
-        detail: "Network",
+        detail: "Network · " + escapeControl(gateways.get(n.edge) || n.edge),
       });
     }
   }
@@ -1058,19 +1057,19 @@ function collectProxyFinderResults(proxies: readonly ProxyDef[] | undefined, nee
 }
 
 function collectForwardZoneFinderResults(
-  zones: readonly ForwardZoneDef[] | undefined,
+  data: FinderData,
   needle: string,
   term: string,
+  flagged: ReadonlySet<string>,
 ): FinderResult[] {
   const matches: FinderResult[] = [];
-  for (const z of zones ?? []) {
+  const groupNames = new Map(data.groups?.map((g) => [g.id, g.name]));
+  for (const z of data.zones ?? []) {
     const id = z.id ?? "";
     const label = z.zone || id;
-    if (
-      id &&
-      [label, id, z.group].some((v) => typeof v === "string" && v.toLowerCase().includes(needle))
-    ) {
-      matches.push({ page: "zones", id, name: escapeControl(label), detail: "Forward zone" });
+    const fields = [label, id, z.group, z.group && groupNames.get(z.group)];
+    if (id && fields.some((v) => v?.toLowerCase().includes(needle))) {
+      matches.push({ page: "zones", id, name: displayText(label, flagged), detail: "Forward zone" });
     }
   }
   return capFinderGroup("zones", matches, term);
@@ -1087,28 +1086,30 @@ export function buildFinderResults(term: string, data: FinderData): FinderResult
     }
   }
   if (!needle) return pageHits.slice(0, 40);
+  const unfanged = unfangDomain(trimmed);
+  const rawNeedle = unfanged.toLowerCase();
+  const flagged = flaggedDomainsOf(data.alerts);
   const groups = [
     pageHits.slice(0, 8),
     collectSettingFinderResults(data, needle),
     collectClientFinderResults(data, needle, trimmed),
     collectUnifiFinderResults(data, needle, trimmed),
-    collectNamedFinderResults(data.profiles, "profiles", "Profile", needle, trimmed),
-    collectNetworkFinderResults(data.networks, needle, trimmed),
+    collectNamedFinderResults(data.profiles, "profiles", "Profile", needle, trimmed, (profile) => profile.dns_name),
+    collectNetworkFinderResults(data, rawNeedle, unfanged),
     collectBundleFinderResults(data.bundles, needle, trimmed),
     collectNamedFinderResults(data.feeds, "feeds", "Feeds", needle, trimmed),
     collectNamedFinderResults(data.providers, "providers", "Feed providers", needle, trimmed),
     collectNamedFinderResults(data.upstreams, "upstreams", "Upstream", needle, trimmed),
     collectNamedFinderResults(data.groups, "groups", "Upstream group", needle, trimmed),
-    collectForwardZoneFinderResults(data.zones, needle, trimmed),
+    collectForwardZoneFinderResults(data, rawNeedle, unfanged, flagged),
     collectLookupFinderResults(data.lookups, needle, trimmed),
-    collectAlertFinderResults(data.alerts, needle, trimmed),
+    collectAlertFinderResults(data.alerts, rawNeedle, trimmed, flagged),
     collectSecretFinderResults(data.secrets, needle, trimmed),
     collectTrustStoreFinderResults(data.stores, needle, trimmed),
     collectProxyFinderResults(data.proxies, needle, trimmed),
     collectNamedFinderResults(data.queues, "queues", "SQS queue", needle, trimmed),
   ];
-  const unfanged = unfangDomain(trimmed);
-  const shown = displayText(unfanged, flaggedDomainsOf(data.alerts));
+  const shown = displayText(unfanged, flagged);
   return [
     ...groups.flat(),
     {

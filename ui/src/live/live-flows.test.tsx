@@ -772,7 +772,7 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
 
     // Closing the inspector preserves active search and filters in the URL.
     fireEvent.click(screen.getByRole("button", { name: "Close details" }));
-    expect(window.location.pathname + window.location.search).toBe("/alerts?q=101&state=resolved");
+    await waitFor(() => expect(window.location.pathname + window.location.search).toBe("/alerts?q=101&state=resolved"));
   });
 
   it("shows details.last_error in operational alert summaries", async () => {
