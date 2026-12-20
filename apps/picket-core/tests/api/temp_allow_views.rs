@@ -509,6 +509,34 @@ async fn pre_delivery_grant_cancel_stays_out_of_active_allows_and_late_end_prese
     assert_eq!(ranged["items"].as_array().unwrap().len(), 1, "{ranged}");
     assert_eq!(ranged["items"][0]["allow_id"], g_late);
 
+    // Paginating past an end-only row (where `created_at` is null and the sort key uses
+    // `ended_at`) must preserve that `ended_at` cursor key so older dated rows are not skipped.
+    let older_created = time.now() - jiff::SignedDuration::from_secs(30);
+    let older_exp = time.now() - jiff::SignedDuration::from_secs(10);
+    s.post(vec![json!({
+        "t": "allow", "ts": ts(older_created), "boot": "b1", "seq": 12,
+        "action": "created", "allow_id": "a-older-created",
+        "source_addr": "192.0.2.20", "device": common::unifi::CLIENT,
+        "kind": "dns", "target": "older.example", "profile": "p1",
+        "expires_at": ts(older_exp), "via": "extension"
+    })])
+    .await;
+    let (st, page1) = get(c, &format!("/temp-allows?state=all&edge={edge}&limit=1")).await;
+    assert_eq!(st, StatusCode::OK, "{page1}");
+    assert_eq!(page1["items"].as_array().unwrap().len(), 1, "{page1}");
+    assert_eq!(page1["items"][0]["allow_id"], g_late, "{page1}");
+    let cursor = page1["next_cursor"]
+        .as_str()
+        .expect("next_cursor after end-only row");
+    let (st, page2) = get(
+        c,
+        &format!("/temp-allows?state=all&edge={edge}&limit=1&cursor={cursor}"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{page2}");
+    assert_eq!(page2["items"].as_array().unwrap().len(), 1, "{page2}");
+    assert_eq!(page2["items"][0]["allow_id"], "a-older-created", "{page2}");
+
     // 3. Separately: a known active allow awaiting revocation stays in `active` (`revoke_pending:
     //    true`) until acknowledged, then transitions to `recent` (`revoked`).
     time.advance(Duration::from_secs(5));
@@ -734,15 +762,29 @@ async fn events_notify_offline_grant_expiry_extended_expiry_policy_refusal_and_a
     .await;
 
     // Advance past stale 5m grant expiry to minute 6, then create a 60s probe grant and advance 61s
-    // (minute 7+1s): the resulting expiry event must count ONLY the probe (`expired == 1`), proving
-    // `g_ext` did not fire early at minute 5.
+    // (minute 7+1s): reject any early `expired > 0` event before the probe grant event arrives,
+    // and assert the minute-7 expiry event counts ONLY the probe (`expired == 1`).
     time.advance(Duration::from_secs(360));
     let g_probe = post_grant(&id_of("probe.example"), 60).await;
-    let ev_probe_grant = wait_granted(&mut events).await;
+    let ev_probe_grant = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let ev = next_event(&mut events, "temp_allow").await;
+            assert_eq!(
+                ev["expired"].as_u64().unwrap_or(0),
+                0,
+                "extended 15m grant must not expire early at minute 6: {ev}"
+            );
+            if ev["grants"].as_u64().unwrap_or(0) >= 1 {
+                return ev;
+            }
+        }
+    })
+    .await
+    .expect("expected temp_allow grants event for probe");
     assert_eq!(
-        ev_probe_grant["expired"].as_u64().unwrap_or(0),
-        0,
-        "extended 15m grant must not expire at minute 6: {ev_probe_grant}"
+        ev_probe_grant["grants"].as_u64().unwrap_or(0),
+        1,
+        "{ev_probe_grant}"
     );
     time.advance(Duration::from_secs(61));
     let ev_probe = wait_expired(&mut events).await;

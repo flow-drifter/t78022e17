@@ -2174,7 +2174,10 @@ async fn trial_only_records_stay_out_of_ordinary_pipeline_and_profile_trials_is_
 /// logging is off.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ended_trial_windows_recover_delayed_gateway_matches_and_isolate_trial_only() {
-    let time = picket_core::clock::ManualTime::new();
+    // Anchor safely inside the current UTC hour so records at `start` and `start + 500ms` stay in
+    // one hourly partition regardless of when the test runs.
+    let hour = picket_core::logs::partition::hour_start(&Timestamp::now());
+    let time = picket_core::clock::ManualTime::starting_at(hour + jiff::SignedDuration::from_mins(10));
     let s = Setup::new_at(None, &time).await;
     let d1s = std::time::Duration::from_secs(1);
     let d2s = std::time::Duration::from_secs(2);

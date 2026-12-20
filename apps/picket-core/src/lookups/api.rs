@@ -1013,7 +1013,7 @@ async fn temp_allows(
     let edge = q.edge.clone();
     let device = crate::logs::api::device_filter(&s, edge.as_deref(), q.device.clone()).await?;
     let now = s.clock.now_ts();
-    let rows: Vec<TempAllowView> =
+    let mut rows: Vec<(String, TempAllowView)> =
         s.db.read(move |c| {
             // Newest first, keyed by (created_at/ended_at, edge, allow id) for the cursor. The
             // state filter is in the query, so every page is full while matching rows remain:
@@ -1078,32 +1078,20 @@ async fn temp_allows(
             }
             Ok::<_, anyhow::Error>(out)
         })
-        .await?
-        .into_iter()
-        .map(|(_, v)| v)
-        .collect();
+        .await?;
     let more = rows.len() > limit;
-    let mut items = rows;
-    items.truncate(limit);
+    rows.truncate(limit);
+    let next_cursor = more.then(|| rows.last().map(|(k, _)| encode_cursor(k))).flatten();
+    let mut items: Vec<TempAllowView> = rows.into_iter().map(|(_, v)| v).collect();
     let known = crate::unifi::known_devices(&s).await?;
     for a in &mut items {
         a.device_id = known.id(Some(&a.edge), a.device.as_deref());
     }
-    let next_cursor = more.then(|| {
-        items.last().map(|v| {
-            encode_cursor(&format!(
-                "{}\u{1f}{}\u{1f}{}",
-                v.created_at.clone().unwrap_or_default(),
-                v.edge,
-                v.allow_id
-            ))
-        })
-    });
     // Temporary allows are kept a while after they end (retention): the source's span isn't
     // stated, so retained_from is null.
     Ok(Json(crate::web::api::RangedPage {
         items,
-        next_cursor: next_cursor.flatten(),
+        next_cursor,
         range: range.map(|r| crate::web::range::RangeUsed::new(r, None, false)),
     }))
 }
