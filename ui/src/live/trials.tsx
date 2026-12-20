@@ -23,7 +23,7 @@ import { rangeLabel, type TimeSpan } from "../../console/time-span";
 import { bundleAcceptsFormat } from "./download-url";
 import { useLiveSession } from "./provider";
 import { ClippedRangeNote, RangeErrorNote } from "./time-range";
-import { mapWriteError } from "./write-feedback";
+import { isResourceConflict, mapWriteError } from "./write-feedback";
 
 export const TRIAL_BUNDLE_LIMIT = 64;
 
@@ -117,7 +117,7 @@ export function LiveStartTrial({
       notify(`Trial started on ${selected.name || selected.id}`);
       go("bundles", outcome.bundle);
     } catch (e) {
-      if (e instanceof ApiError && e.status === 409) {
+      if (isResourceConflict(e)) {
         setPinnedProfile("");
         setPinnedRevision(undefined);
         void resolvedQuery.refetch();
@@ -251,7 +251,7 @@ function TrialActionControls({
       );
       onDone?.(outcome);
     } catch (e) {
-      if (e instanceof ApiError && e.status === 409) onReloadRevision();
+      if (isResourceConflict(e)) onReloadRevision();
       throw trialWriteError(e);
     }
   }
@@ -271,7 +271,7 @@ function TrialActionControls({
       notify(`Stopped trial of ${bundle.name || bundle.id}`);
       onDone?.(outcome);
     } catch (e) {
-      if (e instanceof ApiError && e.status === 409) onReloadRevision();
+      if (isResourceConflict(e)) onReloadRevision();
       throw trialWriteError(e);
     }
   }

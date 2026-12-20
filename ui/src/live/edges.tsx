@@ -154,7 +154,7 @@ import {
   UnifiRenameSection,
   UnifiWriteHistorySection,
 } from "./unifi-writes";
-import { mapWriteError } from "./write-feedback";
+import { isResourceConflict, mapWriteError } from "./write-feedback";
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === "object" && !Array.isArray(v);
@@ -1865,7 +1865,7 @@ function EdgeSettingsForm({
       return;
     }
     setKeyConfirm(null);
-    if (e instanceof StaleEntity || (e instanceof ApiError && e.status === 409)) {
+    if (e instanceof StaleEntity || isResourceConflict(e)) {
       const msg = errorMessage(e);
       if (e instanceof StaleEntity) {
         const latestKey = resolvedKeyOf(e.current);
@@ -1876,6 +1876,7 @@ function EdgeSettingsForm({
       return;
     }
     const fb = mapWriteError(e);
+    if (fb.datasetReplaced) setConflict(null);
     if (Object.keys(fb.fields).length > 0) setFieldErrors(fb.fields);
     setSaveError(fb.message);
   }
@@ -2543,13 +2544,14 @@ function ControllerSettingsForm({
       return;
     }
     setReplaceConfirm(null);
-    if (e instanceof ApiError && e.status === 409) {
+    if (isResourceConflict(e)) {
       const msg = errorMessage(e);
       setConflict(msg);
       setSaveError(msg);
       return;
     }
     const fb = mapWriteError(e);
+    if (fb.datasetReplaced) setConflict(null);
     if (Object.keys(fb.fields).length > 0) setFieldErrors(fb.fields);
     setSaveError(fb.message);
   }
