@@ -55,6 +55,7 @@ async function initCore(dataDir, extraArgs = []) {
     });
   } catch (err) {
     const status = err && typeof err === "object" && "status" in err ? err.status : "unknown";
+    // eslint-disable-next-line preserve-caught-error -- the cause names local paths; keep them out of CI logs.
     throw new Error(`picket-core init failed (status ${status})`);
   }
   const initPasswordPath = path.join(dataDir, "initial-password");
@@ -71,6 +72,7 @@ function runOfflineRecover(dataDir, archivePath) {
     });
   } catch (err) {
     const status = err && typeof err === "object" && "status" in err ? err.status : "unknown";
+    // eslint-disable-next-line preserve-caught-error -- the cause names local paths; keep them out of CI logs.
     throw new Error(`picket-core recover failed (status ${status})`);
   }
 }
@@ -1871,6 +1873,7 @@ test("light first paint avoids dark flash when startup JS is delayed, saved dark
     });
   } catch (err) {
     const status = err && typeof err === "object" && "status" in err ? err.status : "unknown";
+    // eslint-disable-next-line preserve-caught-error -- the cause names local paths; keep them out of CI logs.
     throw new Error(`picket-core passwd failed (status ${status})`);
   }
   await assert.rejects(() => access(core.initPasswordPath), "picket-core passwd must remove initial-password");
@@ -3872,7 +3875,7 @@ function edgeHttpsRequest(opts, body) {
         res.on("data", (c) => chunks.push(c));
         res.on("end", () => {
           const buf = Buffer.concat(chunks);
-          let json = null;
+          let json;
           try {
             json = JSON.parse(buf.toString("utf8"));
           } catch {
