@@ -256,13 +256,14 @@ function draftFromProxy(p?: ProxyDef, defaults: ProxyDraftDefaults = {}): ProxyD
       passwordSecret = secretNameOf(auth.password_secret) ?? "";
     }
   }
+  const defaultEdgeMode: EdgeReachMode = defaults.edgesRequired ? "all" : "none";
   return {
     name: p?.name ?? "",
     id: p?.id ?? "",
     protocol: p?.protocol ?? "https",
     address: p?.address ?? "",
     core: defaults.coreRequired ? true : p?.reachable_from?.core !== false,
-    edgeMode: p ? edgeReachModeOf(p.reachable_from) : defaults.edgesRequired ? "all" : "none",
+    edgeMode: p ? edgeReachModeOf(p.reachable_from) : defaultEdgeMode,
     selectedEdges: Array.isArray(p?.reachable_from?.edges) ? [...p.reachable_from.edges] : [],
     userMode,
     username,
@@ -275,27 +276,27 @@ function draftFromProxy(p?: ProxyDef, defaults: ProxyDraftDefaults = {}): ProxyD
   };
 }
 
-function validateProxyAuth(d: ProxyDraftState, errors: Record<string, string>): ProxyAuth | null {
-  if (d.protocol === "mtls_tunnel") {
-    if (!d.clientCert.trim()) {
-      errors["authentication.client_certificate"] =
-        "Paste the PEM client certificate chain (-----BEGIN CERTIFICATE----- to -----END CERTIFICATE-----).";
-    } else {
-      const certProblem = pemProblem(d.clientCert, false);
-      if (certProblem) errors["authentication.client_certificate"] = certProblem;
-    }
-    if (!d.clientKeySecret) {
-      errors["authentication.client_key_secret"] = "Select a secret holding the mTLS client private key.";
-    }
-    if (errors["authentication.client_certificate"] || errors["authentication.client_key_secret"]) {
-      return null;
-    }
-    return {
-      client_certificate: d.clientCert,
-      client_key_secret: secretReference(d.clientKeySecret),
-    };
+function validateMtlsAuth(d: ProxyDraftState, errors: Record<string, string>): ProxyAuth | null {
+  if (!d.clientCert.trim()) {
+    errors["authentication.client_certificate"] =
+      "Paste the PEM client certificate chain (-----BEGIN CERTIFICATE----- to -----END CERTIFICATE-----).";
+  } else {
+    const certProblem = pemProblem(d.clientCert, false);
+    if (certProblem) errors["authentication.client_certificate"] = certProblem;
   }
-  if (d.userMode === "none") return null;
+  if (!d.clientKeySecret) {
+    errors["authentication.client_key_secret"] = "Select a secret holding the mTLS client private key.";
+  }
+  if (errors["authentication.client_certificate"] || errors["authentication.client_key_secret"]) {
+    return null;
+  }
+  return {
+    client_certificate: d.clientCert,
+    client_key_secret: secretReference(d.clientKeySecret),
+  };
+}
+
+function validatePlainOrSecretAuth(d: ProxyDraftState, errors: Record<string, string>): ProxyAuth | null {
   if (!d.passwordSecret) {
     errors["authentication.password_secret"] = "Select a secret holding the proxy password.";
   }
@@ -303,9 +304,7 @@ function validateProxyAuth(d: ProxyDraftState, errors: Record<string, string>): 
     if (!d.usernameSecret) {
       errors["authentication.username_secret"] = "Select a secret holding the proxy username.";
     }
-    if (errors["authentication.username_secret"] || errors["authentication.password_secret"]) {
-      return null;
-    }
+    if (errors["authentication.username_secret"] || errors["authentication.password_secret"]) return null;
     return {
       username_secret: secretReference(d.usernameSecret),
       password_secret: secretReference(d.passwordSecret),
@@ -317,13 +316,35 @@ function validateProxyAuth(d: ProxyDraftState, errors: Record<string, string>): 
     errors["authentication.username"] =
       "Basic proxy authentication forbids colons and control characters in the username.";
   }
-  if (errors["authentication.username"] || errors["authentication.password_secret"]) {
-    return null;
-  }
+  if (errors["authentication.username"] || errors["authentication.password_secret"]) return null;
   return {
     username: d.username,
     password_secret: secretReference(d.passwordSecret),
   };
+}
+
+function validateProxyAuth(d: ProxyDraftState, errors: Record<string, string>): ProxyAuth | null {
+  if (d.protocol === "mtls_tunnel") return validateMtlsAuth(d, errors);
+  if (d.userMode === "none") return null;
+  return validatePlainOrSecretAuth(d, errors);
+}
+
+function validateProxyReachability(
+  d: ProxyDraftState,
+  coreRequired: boolean | undefined,
+  errors: Record<string, string>,
+): ReachableFrom {
+  const core = coreRequired ? true : d.core;
+  if (!core && d.edgeMode === "none") {
+    errors.reachable_from = "Allow Core or at least one gateway to reach this proxy.";
+  }
+  if (d.edgeMode === "all") return { core, edges: "all" };
+  if (d.edgeMode !== "selected") return { core, edges: [] };
+  if (d.selectedEdges.length === 0) {
+    errors["reachable_from.edges"] = "Select at least one gateway or change gateway access.";
+    return { core, edges: [] };
+  }
+  return { core, edges: d.selectedEdges };
 }
 
 function validateProxyDraft(
@@ -340,19 +361,7 @@ function validateProxyDraft(
   const addrErr = validateProxyEndpoint(d.address);
   if (addrErr) errors.address = addrErr;
 
-  const core = opts.coreRequired ? true : d.core;
-  if (!core && d.edgeMode === "none") {
-    errors.reachable_from = "Allow Core or at least one gateway to reach this proxy.";
-  }
-  let edges: ReachableFrom["edges"] = d.edgeMode === "all" ? "all" : [];
-  if (d.edgeMode === "selected") {
-    if (d.selectedEdges.length === 0) {
-      errors["reachable_from.edges"] = "Select at least one gateway or change gateway access.";
-    } else {
-      edges = d.selectedEdges;
-    }
-  }
-
+  const reachableFrom = validateProxyReachability(d, opts.coreRequired, errors);
   const auth = validateProxyAuth(d, errors);
   if (Object.keys(errors).length > 0) {
     return { errors };
@@ -368,7 +377,7 @@ function validateProxyDraft(
       name,
       protocol: d.protocol,
       address: d.address.trim(),
-      reachable_from: { core, edges },
+      reachable_from: reachableFrom,
       ...(auth ? { authentication: auth } : {}),
       ...(tlsServerName ? { tls_server_name: tlsServerName } : {}),
       ...(trustStore ? { trust_store: trustStore } : {}),
@@ -450,6 +459,21 @@ function mapProxyIssueField(issue: Issue): string | null {
   return issue.field ?? null;
 }
 
+function collectMappedEntries(
+  entries: readonly [string | null, string][],
+  visibleFields: ReadonlySet<string>,
+  fields: Record<string, string>,
+  unmapped: string[],
+) {
+  for (const [target, message] of entries) {
+    if (target && visibleFields.has(target)) {
+      pushFieldError(fields, target, message);
+    } else {
+      unmapped.push(message);
+    }
+  }
+}
+
 function extractProxyWriteErrors(
   mapped: WriteFeedback,
   visibleFields: ReadonlySet<string>,
@@ -457,25 +481,11 @@ function extractProxyWriteErrors(
   const fields: Record<string, string> = {};
   const unmapped: string[] = [];
   const errorIssues = (mapped.issues ?? []).filter((i) => i.severity === "error");
-
-  if (errorIssues.length > 0) {
-    for (const issue of errorIssues) {
-      const target = mapProxyIssueField(issue);
-      if (target && visibleFields.has(target)) {
-        pushFieldError(fields, target, issue.message);
-      } else {
-        unmapped.push(issue.message);
-      }
-    }
-  } else {
-    for (const [key, msg] of Object.entries(mapped.fields)) {
-      if (visibleFields.has(key)) {
-        pushFieldError(fields, key, msg);
-      } else {
-        unmapped.push(msg);
-      }
-    }
-  }
+  const entries: [string | null, string][] =
+    errorIssues.length > 0
+      ? errorIssues.map((issue) => [mapProxyIssueField(issue), issue.message])
+      : Object.entries(mapped.fields);
+  collectMappedEntries(entries, visibleFields, fields, unmapped);
 
   if (unmapped.length > 0) {
     return { fields, bannerMessage: unmapped.join("; ") };
@@ -484,6 +494,15 @@ function extractProxyWriteErrors(
     return { fields, bannerMessage: "Fix the highlighted fields before saving." };
   }
   return { fields, bannerMessage: mapped.message };
+}
+
+function formatProxySaveNotice(warnings: readonly Issue[], isNew: boolean, isNested: boolean): string {
+  if (warnings.length === 0) return isNew ? "Proxy created" : "Proxy saved";
+  if (isNested) {
+    const summary = warnings.map((w) => escapeControl(w.message)).join(" ");
+    return `Proxy created with warning${warnings.length === 1 ? "" : "s"}: ${summary}`;
+  }
+  return isNew ? "Proxy created with warnings" : "Proxy saved with warnings";
 }
 
 function FieldError({ message }: Readonly<{ message?: string }>) {
@@ -813,6 +832,17 @@ export function ProxyForm({
     }));
   }
 
+  function handleSaveError(e: unknown) {
+    const mapped = mapWriteError(e);
+    if (mapped.staleEntity) {
+      setStaleEntity(mapped.staleEntity as StaleEntity<ProxyDef>);
+      return;
+    }
+    const { fields, bannerMessage } = extractProxyWriteErrors(mapped, visibleProxyErrorFields(draft, isNew));
+    setFieldErrors(fields);
+    setSaveError(bannerMessage);
+  }
+
   async function applySave(overwrite: boolean) {
     if (submittingRef.current || saveProxy.isPending) return;
     setSaveError("");
@@ -839,25 +869,10 @@ export function ProxyForm({
       setFieldErrors({});
       setSaveError("");
       setStaleEntity(null);
-      if (warnings.length > 0 && formClassName) {
-        const summary = warnings.map((w) => escapeControl(w.message)).join(" ");
-        notify(`Proxy created with warning${warnings.length === 1 ? "" : "s"}: ${summary}`);
-      } else if (warnings.length > 0) {
-        notify(isNew ? "Proxy created with warnings" : "Proxy saved with warnings");
-      } else {
-        notify(isNew ? "Proxy created" : "Proxy saved");
-      }
+      notify(formatProxySaveNotice(warnings, isNew, Boolean(formClassName)));
       onSaved(validated.body.id, warnings);
     } catch (e) {
-      if (!stillActive()) return;
-      const mapped = mapWriteError(e);
-      if (mapped.staleEntity) {
-        setStaleEntity(mapped.staleEntity as StaleEntity<ProxyDef>);
-        return;
-      }
-      const { fields, bannerMessage } = extractProxyWriteErrors(mapped, visibleProxyErrorFields(draft, isNew));
-      setFieldErrors(fields);
-      setSaveError(bannerMessage);
+      if (stillActive()) handleSaveError(e);
     } finally {
       submittingRef.current = false;
     }

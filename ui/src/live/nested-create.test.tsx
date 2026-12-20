@@ -817,7 +817,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     fireEvent.change(zoneInput, { target: { value: "corp.internal" } });
 
     await chooseOption("Upstream group", "+ Create upstream group");
-    const groupDialog = await screen.findByRole("dialog", { name: "New upstream group" });
+    const groupDialog = await screen.findByRole("dialog", { name: "Create upstream group" });
     fireEvent.change(within(groupDialog).getByLabelText("Name"), { target: { value: "Zone Group" } });
 
     fireEvent.keyDown(groupDialog, { key: "Escape" });
@@ -826,10 +826,10 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
     expect(within(groupDialog).getByLabelText<HTMLInputElement>("Name").value).toBe("Zone Group");
 
-    fireEvent.click(within(groupDialog).getByRole("button", { name: "Close dialog" }));
+    fireEvent.click(within(groupDialog).getByRole("button", { name: "Close" }));
     const prompt2 = await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" });
     fireEvent.click(within(prompt2).getByRole("button", { name: "Discard changes" }));
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "New upstream group" })).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create upstream group" })).not.toBeInTheDocument());
     expect(screen.getByLabelText<HTMLInputElement>("DNS zone").value).toBe("corp.internal");
   });
 

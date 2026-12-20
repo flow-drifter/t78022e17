@@ -492,7 +492,7 @@ export function buildLookupPayload(id: string, draft: LookupIntentDraft): Lookup
 
 function csvFromUnknown(v: unknown): string {
   if (!Array.isArray(v)) return "";
-  return v.map((x) => String(x)).join(", ");
+  return v.map(String).join(", ");
 }
 
 function parseCsv(raw: string): string[] {
@@ -589,7 +589,7 @@ function validatePresetParams(
 ) {
   if (!presets || presets.length === 0) return;
   const info = presets.find((p) => p.id === preset.id);
-  if (!info || !info.params_schema) return;
+  if (!info?.params_schema) return;
   const schema = extractLookupPresetSchema(info.params_schema);
   const unknownKeys = Object.keys(preset.params).filter((k) => !schema.knownKeys.has(k));
   if (schema.deniesUnknown && unknownKeys.length > 0) {
@@ -666,6 +666,57 @@ function validateHttpHeaderRows(
   }
 }
 
+function validateDnsServersGroup(
+  draft: LookupIntentDraft,
+  effective: Record<string, unknown>,
+  options: ValidateLookupOptions,
+  fields: Record<string, string>,
+  summaries: string[],
+) {
+  const serversRaw = readEffectiveValue(draft.stored, effective, ["config", "servers"]);
+  const hasExplicitList = Array.isArray(serversRaw) && serversRaw.length > 0;
+  const groupId = hasExplicitList
+    ? ""
+    : asString(asRecord(serversRaw).group) || asString(readEffectiveValue(draft.stored, effective, ["config", "group"]));
+  if (!groupId && !hasExplicitList) {
+    const msg = "Choose an upstream group for this DNS lookup provider.";
+    addFieldError(fields, "config.servers.group", msg);
+    summaries.push(msg);
+    return;
+  }
+  if (!groupId || options.groupsError || options.groups === undefined) return;
+  const group = options.groups.find((g) => g.id === groupId);
+  if (!group) {
+    const msg = `Upstream group “${escapeControl(groupId)}” does not exist.`;
+    addFieldError(fields, "config.servers.group", msg);
+    summaries.push(msg);
+    return;
+  }
+  if (options.proxiesError || options.upstreams === undefined || options.proxies === undefined) return;
+  const reachReq = { core: true, edges: options.requireEdges ? (options.edges ?? []) : [] };
+  const problem = lookupGroupUnavailableReason(group, options.upstreams, options.proxies, reachReq);
+  if (problem) {
+    const msg = `${problem}. Choose a valid upstream group for this lookup provider.`;
+    addFieldError(fields, "config.servers.group", msg);
+    summaries.push(msg);
+  }
+}
+
+function validateDnsRulesDraft(
+  rulesDraft: readonly DnsRuleDraft[] | undefined,
+  fields: Record<string, string>,
+  summaries: string[],
+) {
+  if (rulesDraft === undefined) return;
+  rulesDraft.forEach((rule, index) => {
+    const parsed = parseEdeInput(rule.ede);
+    if (parsed.kind === "invalid") {
+      fields[`config.rules.${index}.ede`] = parsed.message;
+      summaries.push(`Rule ${index + 1}: ${parsed.message}`);
+    }
+  });
+}
+
 function validateDnsDraft(
   draft: LookupIntentDraft,
   effective: Record<string, unknown>,
@@ -676,39 +727,52 @@ function validateDnsDraft(
   if (draft.preset) {
     validatePresetParams(draft.preset, options.presets, fields, summaries);
   }
-  const serversRaw = readEffectiveValue(draft.stored, effective, ["config", "servers"]);
-  const hasExplicitList = Array.isArray(serversRaw) && serversRaw.length > 0;
-  const groupId = hasExplicitList
-    ? ""
-    : asString(asRecord(serversRaw).group) || asString(readEffectiveValue(draft.stored, effective, ["config", "group"]));
-  if (!groupId && !hasExplicitList) {
-    const msg = "Choose an upstream group for this DNS lookup provider.";
-    addFieldError(fields, "config.servers.group", msg);
-    summaries.push(msg);
-  } else if (groupId && !options.groupsError && options.groups !== undefined) {
-    const group = options.groups.find((g) => g.id === groupId);
-    if (!group) {
-      const msg = `Upstream group “${escapeControl(groupId)}” does not exist.`;
-      addFieldError(fields, "config.servers.group", msg);
+  validateDnsServersGroup(draft, effective, options, fields, summaries);
+  validateDnsRulesDraft(draft.rulesDraft, fields, summaries);
+}
+
+function validateHttpRoute(
+  draft: LookupIntentDraft,
+  effective: Record<string, unknown>,
+  options: ValidateLookupOptions,
+  fields: Record<string, string>,
+  summaries: string[],
+) {
+  const reachReq = { core: true, edges: options.requireEdges ? (options.edges ?? []) : [] };
+  const proxy = asString(readEffectiveValue(draft.stored, effective, ["proxy"]));
+  if (proxy) {
+    if (options.proxiesError || options.proxies === undefined) return;
+    const proxyErr = proxyReachabilityProblem(proxy, options.proxies, reachReq);
+    if (proxyErr) {
+      const msg = `${proxyErr}. Choose or configure a proxy reachable from the required senders.`;
+      addFieldError(fields, "proxy", msg);
       summaries.push(msg);
-    } else if (!options.proxiesError && options.upstreams !== undefined && options.proxies !== undefined) {
-      const reachReq = { core: true, edges: options.requireEdges ? (options.edges ?? []) : [] };
-      const problem = lookupGroupUnavailableReason(group, options.upstreams, options.proxies, reachReq);
-      if (problem) {
-        const msg = `${problem}. Choose a valid upstream group for this lookup provider.`;
-        addFieldError(fields, "config.servers.group", msg);
-        summaries.push(msg);
-      }
     }
+    return;
   }
-  if (draft.rulesDraft !== undefined) {
-    draft.rulesDraft.forEach((rule, index) => {
-      const parsed = parseEdeInput(rule.ede);
-      if (parsed.kind === "invalid") {
-        fields[`config.rules.${index}.ede`] = parsed.message;
-        summaries.push(`Rule ${index + 1}: ${parsed.message}`);
-      }
-    });
+  const dnsGroup = asString(readEffectiveValue(draft.stored, effective, ["dns_group"]));
+  if (
+    !dnsGroup ||
+    options.groupsError ||
+    options.proxiesError ||
+    options.groups === undefined ||
+    options.upstreams === undefined ||
+    options.proxies === undefined
+  ) {
+    return;
+  }
+  const group = options.groups.find((g) => g.id === dnsGroup);
+  if (!group) {
+    const msg = `Direct DNS group “${escapeControl(dnsGroup)}” does not exist.`;
+    addFieldError(fields, "dns_group", msg);
+    summaries.push(msg);
+    return;
+  }
+  const problem = encryptedGroupUnavailableReason(group, options.upstreams, options.proxies, reachReq);
+  if (problem) {
+    const msg = `${problem}. Choose an encrypted upstream group reachable from the required senders.`;
+    addFieldError(fields, "dns_group", msg);
+    summaries.push(msg);
   }
 }
 
@@ -742,40 +806,44 @@ function validateHttpDraft(
     addFieldError(fields, "config.verdict", msg);
     summaries.push(msg);
   }
+  validateHttpRoute(draft, effective, options, fields, summaries);
+}
 
-  const reachReq = { core: true, edges: options.requireEdges ? (options.edges ?? []) : [] };
-  const proxy = asString(readEffectiveValue(draft.stored, effective, ["proxy"]));
-  const dnsGroup = asString(readEffectiveValue(draft.stored, effective, ["dns_group"]));
-  if (proxy) {
-    if (!options.proxiesError && options.proxies !== undefined) {
-      const proxyErr = proxyReachabilityProblem(proxy, options.proxies, reachReq);
-      if (proxyErr) {
-        const msg = `${proxyErr}. Choose or configure a proxy reachable from the required senders.`;
-        addFieldError(fields, "proxy", msg);
-        summaries.push(msg);
-      }
-    }
-  } else if (
-    dnsGroup &&
-    !options.groupsError &&
-    !options.proxiesError &&
-    options.groups !== undefined &&
-    options.upstreams !== undefined &&
-    options.proxies !== undefined
-  ) {
-    const group = options.groups.find((g) => g.id === dnsGroup);
-    if (!group) {
-      const msg = `Direct DNS group “${escapeControl(dnsGroup)}” does not exist.`;
-      addFieldError(fields, "dns_group", msg);
-      summaries.push(msg);
-    } else {
-      const problem = encryptedGroupUnavailableReason(group, options.upstreams, options.proxies, reachReq);
-      if (problem) {
-        const msg = `${problem}. Choose an encrypted upstream group reachable from the required senders.`;
-        addFieldError(fields, "dns_group", msg);
-        summaries.push(msg);
-      }
-    }
+function validateSelfTestDraft(
+  draft: LookupIntentDraft,
+  effective: Record<string, unknown>,
+  fields: Record<string, string>,
+  summaries: string[],
+) {
+  const selfTest = resolveSelfTestDraft(draft, effective);
+  if (!selfTest.enabled) return;
+  if (!selfTest.name.trim()) {
+    const msg = "Enter a test domain for the self-test.";
+    addFieldError(fields, "config.self_test.name", msg);
+    summaries.push(msg);
+  }
+  if (selfTest.expect !== "block" && selfTest.expect !== "clean") {
+    const msg = "Self-test expected verdict must be Block or Clean.";
+    addFieldError(fields, "config.self_test.expect", msg);
+    summaries.push(msg);
+  }
+}
+
+function validateStoredIntegerBound(
+  stored: Record<string, unknown>,
+  path: readonly string[],
+  min: number,
+  max: number,
+  label: string,
+  fieldKey: string,
+  fields: Record<string, string>,
+  summaries: string[],
+) {
+  if (!hasNested(stored, path)) return;
+  const err = validateIntegerBound(getNested(stored, path), min, max, label);
+  if (err) {
+    addFieldError(fields, fieldKey, err);
+    summaries.push(err);
   }
 }
 
@@ -785,57 +853,38 @@ function validatePolicyDraft(
   fields: Record<string, string>,
   summaries: string[],
 ) {
-  const selfTest = resolveSelfTestDraft(draft, effective);
-  if (selfTest.enabled) {
-    if (!selfTest.name.trim()) {
-      const msg = "Enter a test domain for the self-test.";
-      addFieldError(fields, "config.self_test.name", msg);
-      summaries.push(msg);
-    }
-    if (selfTest.expect !== "block" && selfTest.expect !== "clean") {
-      const msg = "Self-test expected verdict must be Block or Clean.";
-      addFieldError(fields, "config.self_test.expect", msg);
-      summaries.push(msg);
-    }
-  }
-
-  if (hasNested(draft.stored, ["before_answer_timeout_ms"])) {
-    const err = validateIntegerBound(
-      getNested(draft.stored, ["before_answer_timeout_ms"]),
-      BEFORE_TIMEOUT_MIN,
-      BEFORE_TIMEOUT_MAX,
-      "Before-answer timeout (ms)",
-    );
-    if (err) {
-      addFieldError(fields, "before_answer_timeout_ms", err);
-      summaries.push(err);
-    }
-  }
-  if (hasNested(draft.stored, ["after_answer_timeout_ms"])) {
-    const err = validateIntegerBound(
-      getNested(draft.stored, ["after_answer_timeout_ms"]),
-      AFTER_TIMEOUT_MIN,
-      AFTER_TIMEOUT_MAX,
-      "Background timeout (ms)",
-    );
-    if (err) {
-      addFieldError(fields, "after_answer_timeout_ms", err);
-      summaries.push(err);
-    }
-  }
+  validateSelfTestDraft(draft, effective, fields, summaries);
+  validateStoredIntegerBound(
+    draft.stored,
+    ["before_answer_timeout_ms"],
+    BEFORE_TIMEOUT_MIN,
+    BEFORE_TIMEOUT_MAX,
+    "Before-answer timeout (ms)",
+    "before_answer_timeout_ms",
+    fields,
+    summaries,
+  );
+  validateStoredIntegerBound(
+    draft.stored,
+    ["after_answer_timeout_ms"],
+    AFTER_TIMEOUT_MIN,
+    AFTER_TIMEOUT_MAX,
+    "Background timeout (ms)",
+    "after_answer_timeout_ms",
+    fields,
+    summaries,
+  );
   for (const spec of CACHE_TTL_FIELDS) {
-    if (hasNested(draft.stored, ["cache", spec.key])) {
-      const err = validateIntegerBound(
-        getNested(draft.stored, ["cache", spec.key]),
-        CACHE_TTL_MIN,
-        CACHE_TTL_MAX,
-        spec.label,
-      );
-      if (err) {
-        addFieldError(fields, `cache.${spec.key}`, err);
-        summaries.push(err);
-      }
-    }
+    validateStoredIntegerBound(
+      draft.stored,
+      ["cache", spec.key],
+      CACHE_TTL_MIN,
+      CACHE_TTL_MAX,
+      spec.label,
+      `cache.${spec.key}`,
+      fields,
+      summaries,
+    );
   }
   if (draft.qtypesDraft !== undefined) {
     const badQtype = parseCsv(draft.qtypesDraft)
@@ -1803,9 +1852,7 @@ function ScopeBundlePicker({
           })}
         </div>
       ) : (
-        <p className="hint">
-          {overridden ? emptyOverrideText : disabled ? "Loading inherited bundles…" : "None (inherited)"}
-        </p>
+        <p className="hint">{emptyBundleListHint(overridden, emptyOverrideText, disabled)}</p>
       )}
       {available.length > 0 && (
         <Choice
@@ -1854,7 +1901,7 @@ function LookupPresetParamsFields({
     [presetInfo],
   );
   const unknownKeys = useMemo(() => {
-    if (!schema || !schema.deniesUnknown) return [];
+    if (!schema?.deniesUnknown) return [];
     return Object.keys(preset.params).filter((k) => !schema.knownKeys.has(k));
   }, [schema, preset.params]);
 
@@ -2250,6 +2297,17 @@ function SelfTestEditorSection({
   );
 }
 
+function emptyBundleListHint(overridden: boolean, emptyOverrideText: string, disabled: boolean): string {
+  if (overridden) return emptyOverrideText;
+  return disabled ? "Loading inherited bundles…" : "None (inherited)";
+}
+
+function resolveQtypesDisplayText(qtypesDraft: string | undefined, qtypesRaw: unknown, defaultsReady: boolean): string {
+  if (qtypesDraft !== undefined) return qtypesDraft;
+  if (Array.isArray(qtypesRaw)) return stringList(qtypesRaw).join(", ");
+  return defaultsReady ? "A, AAAA, HTTPS, CNAME" : "";
+}
+
 function LookupPolicySections({
   draft,
   effective,
@@ -2287,16 +2345,7 @@ function LookupPolicySections({
 
   const qtypesRaw = readEffectiveValue(draft.stored, effective, ["scope", "qtypes"]);
   const qtypesOverridden = draft.qtypesDraft !== undefined || hasNested(draft.stored, ["scope", "qtypes"]);
-  let qtypesText: string;
-  if (draft.qtypesDraft !== undefined) {
-    qtypesText = draft.qtypesDraft;
-  } else if (Array.isArray(qtypesRaw)) {
-    qtypesText = stringList(qtypesRaw).join(", ");
-  } else if (defaultsReady) {
-    qtypesText = "A, AAAA, HTTPS, CNAME";
-  } else {
-    qtypesText = "";
-  }
+  const qtypesText = resolveQtypesDisplayText(draft.qtypesDraft, qtypesRaw, defaultsReady);
 
   const beforeError = fieldErrors["settings.before_answer_timeout_ms"] ?? fieldErrors.before_answer_timeout_ms;
   const afterError = fieldErrors.after_answer_timeout_ms;

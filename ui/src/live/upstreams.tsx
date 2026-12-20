@@ -427,7 +427,9 @@ function extractSchemaOptions(
       return values.map((v) => ({ value: v, label: formatEnumOption(key, v) }));
     }
   }
-  const branches = Array.isArray(prop.oneOf) ? prop.oneOf : Array.isArray(prop.anyOf) ? prop.anyOf : null;
+  let branches: unknown[] | null = null;
+  if (Array.isArray(prop.oneOf)) branches = prop.oneOf;
+  else if (Array.isArray(prop.anyOf)) branches = prop.anyOf;
   if (!branches) return undefined;
   const out: SchemaParamOption[] = [];
   for (const rawBranch of branches) {
@@ -751,6 +753,45 @@ function OperatorFieldControl({
   );
 }
 
+function patchDohPathForProtocolChange(
+  patch: Record<string, unknown>,
+  nextProto: string,
+  dohPath: string,
+  draft: UpstreamDraftState,
+) {
+  const hasPreset = draft.preset !== null;
+  if (nextProto !== "doh") {
+    patch.path = hasPreset ? null : undefined;
+    return;
+  }
+  if (!hasPreset) {
+    if (!dohPath) patch.path = "/dns-query";
+    return;
+  }
+  const presetTransport = asString(draft.preset?.params.transport) || "dot";
+  if (draft.overrides.path === null) {
+    patch.path = presetTransport === "doh" ? undefined : "/dns-query";
+  } else if (!dohPath && presetTransport !== "doh") {
+    patch.path = "/dns-query";
+  }
+}
+
+function patchTlsForProtocolChange(
+  patch: Record<string, unknown>,
+  nextProto: string,
+  draft: UpstreamDraftState,
+) {
+  const hasPreset = draft.preset !== null;
+  if (nextProto === "udp" || nextProto === "tcp") {
+    patch.tls_host = hasPreset ? null : undefined;
+    patch.trust_store = hasPreset ? null : undefined;
+    return;
+  }
+  if (!hasPreset) return;
+  if (draft.overrides.tls_host === null) patch.tls_host = undefined;
+  if (draft.overrides.trust_store === null) patch.trust_store = undefined;
+}
+
 function buildProtocolChangePatch(params: {
   nextProto: string;
   prevProto: string;
@@ -760,32 +801,14 @@ function buildProtocolChangePatch(params: {
   draft: UpstreamDraftState;
 }): Record<string, unknown> {
   const { nextProto, prevProto, port, rawPort, dohPath, draft } = params;
-  const hasPreset = draft.preset !== null;
   const patch: Record<string, unknown> = { protocol: nextProto };
   const parsedPort = typeof rawPort === "number" ? rawPort : Number(rawPort);
   const isEmptyPort = port.trim() === "" || !Number.isFinite(parsedPort);
   if (isEmptyPort || parsedPort === defaultPortForProtocol(prevProto)) {
     patch.port = defaultPortForProtocol(nextProto);
   }
-  if (nextProto !== "doh") {
-    patch.path = hasPreset ? null : undefined;
-  } else if (hasPreset) {
-    const presetTransport = asString(draft.preset?.params.transport) || "dot";
-    if (draft.overrides.path === null) {
-      patch.path = presetTransport === "doh" ? undefined : "/dns-query";
-    } else if (!dohPath && presetTransport !== "doh") {
-      patch.path = "/dns-query";
-    }
-  } else if (!dohPath) {
-    patch.path = "/dns-query";
-  }
-  if (nextProto === "udp" || nextProto === "tcp") {
-    patch.tls_host = hasPreset ? null : undefined;
-    patch.trust_store = hasPreset ? null : undefined;
-  } else if (hasPreset) {
-    if (draft.overrides.tls_host === null) patch.tls_host = undefined;
-    if (draft.overrides.trust_store === null) patch.trust_store = undefined;
-  }
+  patchDohPathForProtocolChange(patch, nextProto, dohPath, draft);
+  patchTlsForProtocolChange(patch, nextProto, draft);
   return patch;
 }
 
@@ -914,6 +937,18 @@ function UpstreamFields({
   );
 }
 
+function useSaveNotices() {
+  const [saveError, setSaveError] = useState("");
+  const [savedWarnings, setSavedWarnings] = useState<string[]>([]);
+  const [staleEntity, setStaleEntity] = useState<StaleEntity | null>(null);
+  function clearSaveNotices() {
+    setSaveError("");
+    setSavedWarnings([]);
+    setStaleEntity(null);
+  }
+  return { saveError, setSaveError, savedWarnings, setSavedWarnings, staleEntity, setStaleEntity, clearSaveNotices };
+}
+
 function UpstreamSettingsForm({
   upstream,
   resolved,
@@ -947,9 +982,8 @@ function UpstreamSettingsForm({
   const [presetProblemOverride, setPresetProblemOverride] = useState<string | null | undefined>(undefined);
   const [previewError, setPreviewError] = useState("");
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
-  const [saveError, setSaveError] = useState("");
-  const [savedWarnings, setSavedWarnings] = useState<string[]>([]);
-  const [staleEntity, setStaleEntity] = useState<StaleEntity | null>(null);
+  const { saveError, setSaveError, savedWarnings, setSavedWarnings, staleEntity, setStaleEntity, clearSaveNotices } =
+    useSaveNotices();
   const operators = useMemo(() => knownOperators(upstreams), [upstreams]);
   const draft = draftOverride ?? initialDraft;
   const preview = previewOverride ?? asRecord(resolved.effective);
@@ -960,12 +994,6 @@ function UpstreamSettingsForm({
     if (editBaseStored === null) {
       setEditBaseStored(comparableUpstreamStored(resolved.stored));
     }
-  }
-
-  function clearSaveNotices() {
-    setSaveError("");
-    setSavedWarnings([]);
-    setStaleEntity(null);
   }
 
   function refreshPreview(next: UpstreamDraftState) {
@@ -1914,6 +1942,30 @@ function focusButtonIfEnabled(el: HTMLElement | null | undefined): boolean {
   return true;
 }
 
+function restoreMembershipFocus(
+  target: MembershipFocusTarget,
+  refs: {
+    moveUp: Map<string, HTMLButtonElement>;
+    moveDown: Map<string, HTMLButtonElement>;
+    remove: Map<string, HTMLButtonElement>;
+    addWrapper: HTMLDivElement | null;
+    container: HTMLDivElement | null;
+  },
+) {
+  const candidates: (HTMLElement | null | undefined)[] = [];
+  if (target.kind === "moveUp") {
+    candidates.push(refs.moveUp.get(target.id), refs.moveDown.get(target.id), refs.remove.get(target.id));
+  } else if (target.kind === "moveDown") {
+    candidates.push(refs.moveDown.get(target.id), refs.moveUp.get(target.id), refs.remove.get(target.id));
+  } else if (target.kind === "remove") {
+    candidates.push(refs.remove.get(target.id));
+  }
+  candidates.push(refs.addWrapper?.querySelector<HTMLElement>('[role="combobox"], button'), refs.container);
+  for (const candidate of candidates) {
+    if (focusButtonIfEnabled(candidate)) return;
+  }
+}
+
 function GroupMembershipControls({
   upstreams,
   activePresetCount,
@@ -1940,20 +1992,13 @@ function GroupMembershipControls({
     const target = pendingFocusRef.current;
     if (!target) return;
     pendingFocusRef.current = null;
-    if (target.kind === "moveUp") {
-      if (focusButtonIfEnabled(moveUpBtnRefs.current.get(target.id))) return;
-      if (focusButtonIfEnabled(moveDownBtnRefs.current.get(target.id))) return;
-      if (focusButtonIfEnabled(removeBtnRefs.current.get(target.id))) return;
-    } else if (target.kind === "moveDown") {
-      if (focusButtonIfEnabled(moveDownBtnRefs.current.get(target.id))) return;
-      if (focusButtonIfEnabled(moveUpBtnRefs.current.get(target.id))) return;
-      if (focusButtonIfEnabled(removeBtnRefs.current.get(target.id))) return;
-    } else if (target.kind === "remove") {
-      if (focusButtonIfEnabled(removeBtnRefs.current.get(target.id))) return;
-    }
-    const addTrigger = addWrapperRef.current?.querySelector<HTMLElement>('[role="combobox"], button');
-    if (focusButtonIfEnabled(addTrigger)) return;
-    membershipRef.current?.focus();
+    restoreMembershipFocus(target, {
+      moveUp: moveUpBtnRefs.current,
+      moveDown: moveDownBtnRefs.current,
+      remove: removeBtnRefs.current,
+      addWrapper: addWrapperRef.current,
+      container: membershipRef.current,
+    });
   }, [upstreams]);
 
   function handleMove(id: string, from: number, to: number, direction: "up" | "down") {
@@ -2318,6 +2363,38 @@ function GroupEditorFields({
   );
 }
 
+function validateGroupMembersError(
+  memberCount: number,
+  transport: ReturnType<typeof groupTransport>,
+  encryptedRequired: boolean,
+  maxMembers?: number,
+): string | undefined {
+  if (memberCount === 0) return "Add at least one upstream to this group.";
+  if (transport === "unknown") return "One or more listed upstreams no longer exist.";
+  if (transport === "mixed") return "Mixes plain DNS and encrypted upstreams; a group must use one or the other.";
+  if (encryptedRequired && transport === "plain") return "Requires DoH or DoT.";
+  if (maxMembers && memberCount > maxMembers) return `Maximum ${maxMembers} upstreams.`;
+  return undefined;
+}
+
+function validateGroupProxyError(
+  effProxy: string,
+  ignoreMissingProxy: boolean,
+  transport: ReturnType<typeof groupTransport>,
+  proxies: readonly ProxyDef[],
+  reachReq: ProxyReachRequirement,
+): string | undefined {
+  if (!effProxy || ignoreMissingProxy) return undefined;
+  if (!proxies.some((p) => p.id === effProxy)) {
+    return `Selected proxy “${escapeControl(effProxy)}” does not exist.`;
+  }
+  if (transport === "plain") {
+    return "Proxied groups require DoT or DoH upstreams; plain DNS cannot be routed through a proxy.";
+  }
+  const reachErr = proxyReachabilityProblem(effProxy, proxies, reachReq);
+  return reachErr ? `${reachErr}.` : undefined;
+}
+
 function validateGroupEditSave(params: {
   draft: GroupDraftState;
   effective: Record<string, unknown>;
@@ -2356,29 +2433,10 @@ function validateGroupEditSave(params: {
   };
 
   const fields: Record<string, string> = {};
-  if (combinedMembers.length === 0) {
-    fields.upstreams = "Add at least one upstream to this group.";
-  } else if (transport === "unknown") {
-    fields.upstreams = "One or more listed upstreams no longer exist.";
-  } else if (transport === "mixed") {
-    fields.upstreams = "Mixes plain DNS and encrypted upstreams; a group must use one or the other.";
-  } else if (encryptedRequired && transport === "plain") {
-    fields.upstreams = "Requires DoH or DoT.";
-  } else if (maxMembers && combinedMembers.length > maxMembers) {
-    fields.upstreams = `Maximum ${maxMembers} upstreams.`;
-  }
-
-  if (effProxy && !ignoreMissingProxy) {
-    if (!proxies.some((p) => p.id === effProxy)) {
-      fields.proxy = `Selected proxy “${escapeControl(effProxy)}” does not exist.`;
-    } else if (transport === "plain") {
-      fields.proxy = "Proxied groups require DoT or DoH upstreams; plain DNS cannot be routed through a proxy.";
-    } else {
-      const reachErr = proxyReachabilityProblem(effProxy, proxies, reachReq);
-      if (reachErr) fields.proxy = `${reachErr}.`;
-    }
-  }
-
+  const memberErr = validateGroupMembersError(combinedMembers.length, transport, encryptedRequired, maxMembers);
+  if (memberErr) fields.upstreams = memberErr;
+  const proxyErr = validateGroupProxyError(effProxy, ignoreMissingProxy, transport, proxies, reachReq);
+  if (proxyErr) fields.proxy = proxyErr;
   return fields;
 }
 
@@ -2450,9 +2508,8 @@ function GroupSettingsForm({
   const [presetProblemOverride, setPresetProblemOverride] = useState<string | null | undefined>(undefined);
   const [previewError, setPreviewError] = useState("");
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
-  const [saveError, setSaveError] = useState("");
-  const [savedWarnings, setSavedWarnings] = useState<string[]>([]);
-  const [staleEntity, setStaleEntity] = useState<StaleEntity | null>(null);
+  const { saveError, setSaveError, savedWarnings, setSavedWarnings, staleEntity, setStaleEntity, clearSaveNotices } =
+    useSaveNotices();
   const standaloneUpstreams = useMemo(() => upstreams.filter((u) => !u.owner), [upstreams]);
   const draft = draftOverride ?? initialDraft;
   const effective = effectiveOverride ?? asRecord(resolved.effective);
@@ -2464,12 +2521,6 @@ function GroupSettingsForm({
     if (editBaseStored === null) {
       setEditBaseStored(comparableGroupStored(resolved.stored));
     }
-  }
-
-  function clearSaveNotices() {
-    setSaveError("");
-    setSavedWarnings([]);
-    setStaleEntity(null);
   }
 
   function refreshPreview(next: GroupDraftState) {

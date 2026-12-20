@@ -77,6 +77,24 @@ function proxyReachesEdge(proxy: ProxyDef, edgeId: string): boolean {
   return false;
 }
 
+const CORE_ONLY_REACH: ProxyReachRequirement = { core: true };
+const NO_PROXY_REACH: ProxyReachRequirement = {};
+
+function missingEdgeNames(proxy: ProxyDef, requiredEdges: readonly EdgeView[]): string[] {
+  const missing: string[] = [];
+  for (const edge of requiredEdges) {
+    const edgeId = edge.id ?? "";
+    if (edgeId && !proxyReachesEdge(proxy, edgeId)) {
+      missing.push(escapeControl(edge.name || edgeId));
+    }
+  }
+  return missing;
+}
+
+function gatewayPlural(count: number): string {
+  return count === 1 ? "gateway" : "gateways";
+}
+
 /**
  * Checks whether `proxyId` satisfies Core and/or registered gateway reachability requirements,
  * matching `apps/picket-core/src/config/validate.rs` (`core_reach_rules` and `edge_reach_rules`).
@@ -92,25 +110,14 @@ export function proxyReachabilityProblem(
 
   const missingCore = Boolean(req.core) && proxy.reachable_from?.core === false;
   const requiredEdges = req.edges ?? [];
-  const missingEdges: string[] = [];
-  for (const edge of requiredEdges) {
-    const edgeId = edge.id ?? "";
-    if (!edgeId) continue;
-    if (!proxyReachesEdge(proxy, edgeId)) {
-      missingEdges.push(escapeControl(edge.name || edgeId));
-    }
-  }
+  const missingEdges = missingEdgeNames(proxy, requiredEdges);
+  const edgeSuffix = `${gatewayPlural(missingEdges.length)} (${missingEdges.join(", ")})`;
 
   if (missingCore && missingEdges.length > 0) {
-    return `Proxy unavailable to Core and gateway${missingEdges.length === 1 ? "" : "s"} (${missingEdges.join(", ")})`;
+    return `Proxy unavailable to Core and ${edgeSuffix}`;
   }
   if (missingCore) return "Proxy unavailable to Core";
-  if (missingEdges.length > 0) {
-    if (missingEdges.length === requiredEdges.length && missingEdges.length > 1) {
-      return `Proxy unavailable to gateways (${missingEdges.join(", ")})`;
-    }
-    return `Proxy unavailable to gateway${missingEdges.length === 1 ? "" : "s"} (${missingEdges.join(", ")})`;
-  }
+  if (missingEdges.length > 0) return `Proxy unavailable to ${edgeSuffix}`;
   return null;
 }
 
@@ -166,6 +173,49 @@ export function isPlainDnsGroup(
   return groupTransport(ids, [...upstreams]) === "plain";
 }
 
+function encryptedProxyAdvisory(
+  proxy: ProxyDef,
+  ids: readonly string[],
+  upstreams: readonly UpstreamDef[],
+): string | null {
+  const proxyLabel = escapeControl(proxy.name || proxy.id);
+  if (proxy.protocol === "mtls_tunnel") {
+    return `Routes through mTLS tunnel “${proxyLabel}”: the relay chooses the final destination, so member IP addresses and ports are ignored and the relay’s origin must present each upstream’s TLS name.`;
+  }
+  if (proxy.protocol !== "http" && proxy.protocol !== "https") return null;
+  const hasDot = ids.some((id) => upstreams.find((u) => u.id === id)?.protocol === "dot");
+  if (!hasDot) return null;
+  return `DoT members connect through HTTP(S) proxy “${proxyLabel}” (typically port 853). Many HTTP proxies allow CONNECT only to port 443, so DoT may be refused there while DoH works.`;
+}
+
+function collectProxyRoutingGuidance(
+  proxyId: string,
+  ids: readonly string[],
+  transport: ReturnType<typeof groupTransport>,
+  upstreams: readonly UpstreamDef[],
+  proxies: readonly ProxyDef[],
+  req: ProxyReachRequirement | undefined,
+  errors: string[],
+  warnings: string[],
+) {
+  const proxy = proxies.find((p) => p.id === proxyId);
+  if (!proxy) {
+    errors.push(`Selected proxy “${escapeControl(proxyId)}” does not exist.`);
+    return;
+  }
+  if (transport === "plain") {
+    errors.push("Proxied groups require DoT or DoH upstreams; plain DNS cannot be routed through a proxy.");
+  }
+  if (req) {
+    const reachErr = proxyReachabilityProblem(proxyId, proxies, req);
+    if (reachErr) errors.push(`${reachErr}.`);
+  }
+  if (transport === "encrypted") {
+    const advisory = encryptedProxyAdvisory(proxy, ids, upstreams);
+    if (advisory) warnings.push(advisory);
+  }
+}
+
 /**
  * Computes invalid route errors (Core 422) separately from permitted route advisory warnings
  * (Core `Outcome.warnings`: `proxy_dot_port` and `proxy_fixed_origin`).
@@ -179,8 +229,7 @@ export function groupRoutingGuidance(
   const errors: string[] = [];
   const warnings: string[] = [];
   const ids = group.upstreams ?? [];
-  const allUpstreams = [...upstreams];
-  const transport = groupTransport(ids, allUpstreams);
+  const transport = groupTransport(ids, [...upstreams]);
 
   if (ids.length === 0) {
     errors.push("Add at least one upstream to this group.");
@@ -191,35 +240,7 @@ export function groupRoutingGuidance(
   }
 
   if (group.proxy) {
-    const proxy = proxies.find((p) => p.id === group.proxy);
-    if (!proxy) {
-      errors.push(`Selected proxy “${escapeControl(group.proxy)}” does not exist.`);
-    } else {
-      if (transport === "plain") {
-        errors.push("Proxied groups require DoT or DoH upstreams; plain DNS cannot be routed through a proxy.");
-      }
-      if (req) {
-        const reachErr = proxyReachabilityProblem(group.proxy, proxies, req);
-        if (reachErr) errors.push(`${reachErr}.`);
-      }
-      if (transport === "encrypted") {
-        const proxyLabel = escapeControl(proxy.name || proxy.id);
-        if (proxy.protocol === "mtls_tunnel") {
-          warnings.push(
-            `Routes through mTLS tunnel “${proxyLabel}”: the relay chooses the final destination, so member IP addresses and ports are ignored and the relay’s origin must present each upstream’s TLS name.`,
-          );
-        } else if (proxy.protocol === "http" || proxy.protocol === "https") {
-          const members = ids
-            .map((id) => upstreams.find((u) => u.id === id))
-            .filter((u): u is UpstreamDef => Boolean(u));
-          if (members.some((u) => u.protocol === "dot")) {
-            warnings.push(
-              `DoT members connect through HTTP(S) proxy “${proxyLabel}” (typically port 853). Many HTTP proxies allow CONNECT only to port 443, so DoT may be refused there while DoH works.`,
-            );
-          }
-        }
-      }
-    }
+    collectProxyRoutingGuidance(group.proxy, ids, transport, upstreams, proxies, req, errors, warnings);
   }
 
   return { errors, warnings };
@@ -285,9 +306,9 @@ export function encryptedGroupUnavailableReason(
   group: Pick<UpstreamGroupDef, "upstreams" | "proxy">,
   upstreams: readonly UpstreamDef[],
   proxies: readonly ProxyDef[],
-  req: ProxyReachRequirement = { core: true },
+  req?: ProxyReachRequirement,
 ): string | null {
-  const proxyErr = proxyReachabilityProblem(group.proxy, proxies, req);
+  const proxyErr = proxyReachabilityProblem(group.proxy, proxies, req ?? CORE_ONLY_REACH);
   if (proxyErr) return proxyErr;
   const ids = group.upstreams ?? [];
   const allUpstreams = [...upstreams];
@@ -304,9 +325,9 @@ export function lookupGroupUnavailableReason(
   group: Pick<UpstreamGroupDef, "upstreams" | "proxy">,
   upstreams: readonly UpstreamDef[],
   proxies: readonly ProxyDef[],
-  req: ProxyReachRequirement = { core: true },
+  req?: ProxyReachRequirement,
 ): string | null {
-  const proxyErr = proxyReachabilityProblem(group.proxy, proxies, req);
+  const proxyErr = proxyReachabilityProblem(group.proxy, proxies, req ?? CORE_ONLY_REACH);
   if (proxyErr) return proxyErr;
   const ids = group.upstreams ?? [];
   const allUpstreams = [...upstreams];
@@ -328,9 +349,9 @@ export function forwardingGroupUnavailableReason(
   group: Pick<UpstreamGroupDef, "upstreams" | "proxy">,
   upstreams: readonly UpstreamDef[],
   proxies: readonly ProxyDef[],
-  req: ProxyReachRequirement = {},
+  req?: ProxyReachRequirement,
 ): string | null {
-  const proxyErr = proxyReachabilityProblem(group.proxy, proxies, req);
+  const proxyErr = proxyReachabilityProblem(group.proxy, proxies, req ?? NO_PROXY_REACH);
   if (proxyErr) return proxyErr;
   const ids = group.upstreams ?? [];
   const allUpstreams = [...upstreams];
@@ -460,6 +481,31 @@ export function classifyLiveDnsGroups({
     return null;
   }
 
+  function formatReachScopeHint(core: boolean, requireEdges: boolean): string {
+    const needsEdges = requireEdges && edges.length > 0;
+    if (core && needsEdges) return "Core and all gateways";
+    if (needsEdges) return "all gateways";
+    return "Core";
+  }
+
+  function validateEncryptedProposed(
+    proposed: Pick<UpstreamGroupDef, "upstreams" | "proxy">,
+    ids: readonly string[],
+    mergedUpstreams: UpstreamDef[],
+    reqs: ProposedGroupRequirements,
+    req: ProxyReachRequirement,
+    scopeHint: string,
+  ): string | null {
+    const reason = encryptedGroupUnavailableReason(proposed, mergedUpstreams, proxies, req);
+    if (reason) {
+      return `${reason}. Choose an encrypted upstream group reachable from ${scopeHint}.`;
+    }
+    if (reqs.independent && crosscheckConflicts([...ids], mergedUpstreams, forwarding).length > 0) {
+      return "Shares a provider with device DNS. Choose an independent encrypted upstream group reachable from Core.";
+    }
+    return null;
+  }
+
   function validateProposedGroup(
     proposed: Pick<UpstreamGroupDef, "upstreams" | "proxy">,
     proposedUpstreams: readonly UpstreamDef[],
@@ -467,44 +513,25 @@ export function classifyLiveDnsGroups({
   ): string | null {
     const ids = proposed.upstreams ?? [];
     const mergedUpstreams = [...proposedUpstreams];
+    const core = Boolean(reqs.encrypted || reqs.lookup || reqs.requireCore);
     const req: ProxyReachRequirement = {
-      core: Boolean(reqs.encrypted || reqs.lookup || reqs.requireCore),
+      core,
       edges: reqs.requireEdges ? edges : [],
     };
-    const scopeHint = req.core && reqs.requireEdges && edges.length > 0
-      ? "Core and all gateways"
-      : reqs.requireEdges && edges.length > 0
-        ? "all gateways"
-        : "Core";
+    const scopeHint = formatReachScopeHint(core, Boolean(reqs.requireEdges));
 
     if (proposed.proxy && groupTransport(ids, mergedUpstreams) === "plain") {
       return "Proxied groups require DoT or DoH upstreams.";
     }
     if (reqs.encrypted) {
-      const reason = encryptedGroupUnavailableReason(proposed, mergedUpstreams, proxies, req);
-      if (reason) {
-        return `${reason}. Choose an encrypted upstream group reachable from ${scopeHint}.`;
-      }
-      if (reqs.independent) {
-        const issues = crosscheckConflicts(ids, mergedUpstreams, forwarding);
-        if (issues.length > 0) {
-          return "Shares a provider with device DNS. Choose an independent encrypted upstream group reachable from Core.";
-        }
-      }
-      return null;
+      return validateEncryptedProposed(proposed, ids, mergedUpstreams, reqs, req, scopeHint);
     }
     if (reqs.lookup) {
       const reason = lookupGroupUnavailableReason(proposed, mergedUpstreams, proxies, req);
-      if (reason) {
-        return `${reason}. Choose a group reachable from ${scopeHint} with up to ${MAX_ASKED_MEMBERS} upstreams.`;
-      }
-      return null;
+      return reason ? `${reason}. Choose a group reachable from ${scopeHint} with up to ${MAX_ASKED_MEMBERS} upstreams.` : null;
     }
     const fwdReason = forwardingGroupUnavailableReason(proposed, mergedUpstreams, proxies, req);
-    if (fwdReason) {
-      return `${fwdReason}.`;
-    }
-    return null;
+    return fwdReason ? `${fwdReason}.` : null;
   }
 
   return {

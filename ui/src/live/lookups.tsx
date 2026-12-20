@@ -1510,38 +1510,43 @@ export function LiveLookupInspector({
       </>
     );
 
-    const settings = resolvedQuery.data ? (
-      <LookupSettingsForm
-        provider={provider}
-        resolved={resolvedQuery.data}
-        onReloadResolved={() => {
-          void resolvedQuery.refetch();
-          void providersQuery.refetch();
-        }}
-        savedWarnings={savedWarnings}
-        onSavedWarnings={setSavedWarnings}
-        modules={modulesQuery.data ?? []}
-        modulesState={toChoiceState(modulesQuery)}
-        groups={groupsQuery.data ?? []}
-        groupsState={toChoiceState(groupsQuery)}
-        upstreams={upstreamsQuery.data ?? []}
-        proxies={proxiesQuery.data ?? []}
-        proxiesState={toChoiceState(proxiesQuery)}
-        edges={edges}
-        requireEdges={requireEdges}
-        bundles={bundlesQuery.data ?? []}
-        secrets={secretsQuery.data ?? []}
-        trustStores={trustStoresQuery.data ?? []}
-      />
-    ) : resolvedQuery.error ? (
-      <InspectorErrorState
-        title="Could not load provider settings"
-        error={resolvedQuery.error}
-        onRetry={() => void resolvedQuery.refetch()}
-      />
-    ) : (
-      <p data-settings-loading="true">Loading provider settings…</p>
-    );
+    let settings: ReactNode;
+    if (resolvedQuery.data) {
+      settings = (
+        <LookupSettingsForm
+          provider={provider}
+          resolved={resolvedQuery.data}
+          onReloadResolved={() => {
+            void resolvedQuery.refetch();
+            void providersQuery.refetch();
+          }}
+          savedWarnings={savedWarnings}
+          onSavedWarnings={setSavedWarnings}
+          modules={modulesQuery.data ?? []}
+          modulesState={toChoiceState(modulesQuery)}
+          groups={groupsQuery.data ?? []}
+          groupsState={toChoiceState(groupsQuery)}
+          upstreams={upstreamsQuery.data ?? []}
+          proxies={proxiesQuery.data ?? []}
+          proxiesState={toChoiceState(proxiesQuery)}
+          edges={edges}
+          requireEdges={requireEdges}
+          bundles={bundlesQuery.data ?? []}
+          secrets={secretsQuery.data ?? []}
+          trustStores={trustStoresQuery.data ?? []}
+        />
+      );
+    } else if (resolvedQuery.error) {
+      settings = (
+        <InspectorErrorState
+          title="Could not load provider settings"
+          error={resolvedQuery.error}
+          onRetry={() => void resolvedQuery.refetch()}
+        />
+      );
+    } else {
+      settings = <p data-settings-loading="true">Loading provider settings…</p>;
+    }
 
     return (
       <Panels
