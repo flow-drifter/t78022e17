@@ -3606,3 +3606,74 @@ for (const app of ["live", "demo"]) {
     await page.waitForURL(app === "live" ? liveURL + "/profiles" : demoURL + "#profiles");
   });
 }
+
+for (const app of ["live", "demo"]) {
+  test(`${app} query filter ignores IME Enter even after compositionend`, async (t) => {
+    const page = await browser.newPage();
+    t.after(() => page.close());
+    page.setDefaultTimeout(5_000);
+    if (app === "live") {
+      const fixtures = buildDefaultLiveFixtures(true);
+      const profiles = Array.from({ length: 8 }, (_, i) => ({
+        ...fixtures.profiles[1], id: `test-${i}`, name: `Profile ${i}`,
+      }));
+      await installLiveCoreStub(page, { startSignedIn: true, fixtures: { profiles } });
+    }
+    await page.goto(app === "live" ? liveURL + "/queries" : demoURL + "#queries");
+    await page.getByRole("button", { name: "Filter", exact: true }).click();
+    const facet = app === "live" ? "Profiles" : "Devices";
+    await page.getByRole("group", { name: "Filter type" }).getByRole("button", { name: facet }).click();
+    const input = page.locator(".filter-list input");
+    await input.fill(app === "live" ? "Profile 7" : "Family laptop");
+    const match = page.locator(".filter-results button");
+    await match.waitFor();
+    const before = page.url();
+    const allowed = await input.evaluate((el) => {
+      el.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+      el.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+      return el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", keyCode: 229, bubbles: true, cancelable: true }));
+    });
+    assert.ok(allowed);
+    assert.equal(page.url(), before);
+    assert.equal(await match.getAttribute("aria-pressed"), "false");
+    await input.press("Enter");
+    await page.waitForURL((url) => url.href !== before);
+    assert.equal(await match.getAttribute("aria-pressed"), "true");
+  });
+}
+
+test("touch sign-in restores the provider draft without restoring the nested secret", async (t) => {
+  for (const width of [320, 390]) {
+    const page = await browser.newPage({ isMobile: true, hasTouch: true, viewport: { width, height: 844 } });
+    t.after(() => page.close());
+    page.setDefaultTimeout(5_000);
+    const live = await installLiveCoreStub(page, { startSignedIn: true });
+    for (const theme of ["light", "dark"]) {
+      live.savedTheme = theme;
+      await page.goto(liveURL + "/providers");
+      await page.locator(`html[data-theme="${theme}"]`).waitFor();
+      await page.getByRole("button", { name: "New provider" }).tap();
+      const parent = page.getByRole("dialog", { name: "New feed provider" });
+      const name = parent.getByLabel("Name", { exact: true });
+      await name.fill("Keep this source");
+      const startChild = async () => {
+        await parent.getByRole("combobox", { name: "Credential secret" }).tap();
+        await page.getByRole("option", { name: "+ Create secret" }).tap();
+      };
+      await startChild();
+      const secret = page.getByLabel("Secret value", { exact: true });
+      await secret.fill("discard-this-value");
+      await expireProviderSession(page, live);
+      await page.getByLabel("Password", { exact: true }).fill("test-password");
+      await page.getByRole("button", { name: "Sign in" }).tap();
+      await parent.getByText(/re-enter.*secret/i).waitFor();
+      assert.equal(await name.inputValue(), "Keep this source");
+      await startChild();
+      assert.equal(await secret.inputValue(), "");
+      await page.getByRole("dialog", { name: "Create secret" }).getByRole("button", { name: "Cancel" }).tap();
+      await parent.getByRole("button", { name: "Cancel" }).tap();
+      await parent.waitFor({ state: "detached" });
+    }
+    assert.deepEqual(live.requests.filter((r) => /^(POST|PUT|DELETE) \/(feed-providers|secrets)/.test(r)), []);
+  }
+});
