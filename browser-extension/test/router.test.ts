@@ -499,6 +499,44 @@ describe('message passing from a page', () => {
     expect(fetch.mock.calls.map((c) => c[1].method)).toEqual(['GET', 'PATCH', 'GET']);
   });
 
+  it('retains a confirmed PATCH entry without retry_after_s even if a follow-up GET omits it', async () => {
+    const existing = { allow_id: 'a-old', kind: 'dns' as const, target: 'old.example', expires_at: 2_000_000_000 };
+    const createdIp = { allow_id: 'a-ip', kind: 'ip' as const, target: '198.51.100.7', expires_at: 2_000_000_900 };
+    const { fetch } = setup((url, init) => {
+      if (init.method === 'PATCH') {
+        return new Response(JSON.stringify([createdIp]), {
+          status: 200,
+          headers: {
+            'content-type': 'application/json',
+            date: new Date(1_700_000_000_000).toUTCString(),
+            'x-picket-truncated': 'true',
+          },
+        });
+      }
+      if (url.includes('limit=1')) {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'content-type': 'application/json', date: new Date(1_700_000_000_000).toUTCString() },
+        });
+      }
+      // Simulate a follow-up GET missing the freshly confirmed allow (e.g., list cap or race).
+      return Response.json([existing]);
+    });
+    await configure();
+    fake.sender = { url: `${BASE}popup.html`, tabId: undefined };
+    const res = await send({
+      type: 'createAllows',
+      durationS: 900,
+      entries: [{ kind: 'ip', ip: '198.51.100.7' }],
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.value.created).toEqual([createdIp]);
+      expect(res.value.allows).toEqual([existing, createdIp]);
+    }
+    expect(fetch.mock.calls.map((c) => c[1].method)).toEqual(['GET', 'PATCH', 'GET']);
+  });
+
   it('skips full-list GET for block.html when a truncated PATCH already confirms all entries, and reports outcomeUnknown if a missing entry follow-up fails', async () => {
     const fresh = { allow_id: 'a-fresh', kind: 'dns' as const, target: 'ads.example', expires_at: 2_000_000_900, retry_after_s: 15 };
     const { fetch } = setup((url, init) => {

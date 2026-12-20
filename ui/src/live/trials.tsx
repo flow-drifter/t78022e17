@@ -381,6 +381,7 @@ export function trialRangeForSpan(span: TimeSpan): TrialResultsRange {
   if (span.hours === 6) return "6h";
   if (span.hours === 24) return "24h";
   if (span.hours === 72) return "72h";
+  if (span.hours && span.hours > 0) return { hours: span.hours };
   return { from: new Date(span.from).toISOString(), to: new Date(span.to).toISOString() };
 }
 
@@ -419,41 +420,32 @@ function presetHoursOf(rangeInput: TrialWindow | TimeSpan): number | undefined {
   return rangeInput.hours;
 }
 
+function matchesTrialPreset(
+  presetHours: number | undefined,
+  res: TrialResults,
+  eff: EffectiveTrialWindow,
+): boolean {
+  if (!presetHours || res.range?.clipped || eff.straddlesStart || eff.beforeStart) return false;
+  return Date.parse(eff.to) - Date.parse(eff.from) === presetHours * 3_600_000;
+}
+
 export function trialMatchFilters(
   profileId: string,
   bundleId: string,
   rangeInput: TrialWindow | TimeSpan,
   res: TrialResults | undefined,
 ): LiveFilters {
-  const base: LiveFilters = {
-    profile: profileId,
-    would_block: bundleId,
-  };
+  const base: LiveFilters = { profile: profileId, would_block: bundleId };
   const presetHours = presetHoursOf(rangeInput);
   const windowParam = presetHours ? `${presetHours}h` : undefined;
   const eff = effectiveTrialWindow(res);
   if (!eff || !res?.range) {
-    if (typeof rangeInput === "string") return { ...base, window: rangeInput };
-    return windowParam
-      ? { ...base, window: windowParam }
-      : { ...base, from: new Date(rangeInput.from).toISOString(), to: new Date(rangeInput.to).toISOString() };
+    if (windowParam) return { ...base, window: windowParam };
+    const span = rangeInput as TimeSpan;
+    return { ...base, from: new Date(span.from).toISOString(), to: new Date(span.to).toISOString() };
   }
-  const fromMs = Date.parse(eff.from);
-  const toMs = Date.parse(eff.to);
-  const expectedMs = presetHours ? presetHours * 3_600_000 : undefined;
-  const matchesPreset =
-    Boolean(windowParam) &&
-    !res.range.clipped &&
-    !eff.straddlesStart &&
-    !eff.beforeStart &&
-    expectedMs !== undefined &&
-    toMs - fromMs === expectedMs;
-  return {
-    ...base,
-    ...(matchesPreset && windowParam ? { window: windowParam } : {}),
-    from: eff.from,
-    to: eff.to,
-  };
+  const keepWindow = matchesTrialPreset(presetHours, res, eff) && windowParam ? { window: windowParam } : {};
+  return { ...base, ...keepWindow, from: eff.from, to: eff.to };
 }
 
 function TrialObservationNote({

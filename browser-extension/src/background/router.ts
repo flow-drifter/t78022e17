@@ -72,10 +72,14 @@ export function allowForEntry(allows: readonly AllowView[], e: NewAllow): AllowV
 
 /**
  * Merges a full paginated `GET` allow list with a partial `PATCH` reply: attaches `retry_after_s`
- * from changed `PATCH` entries onto matching items and keeps any confirmed changed entry even if
- * the follow-up list missed it.
+ * from changed `PATCH` entries onto matching items and keeps any entry carrying `retry_after_s`
+ * or listed in `keepIds` even if the follow-up list missed it.
  */
-function mergePartialAllows(patchAllows: readonly AllowView[], fullAllows: readonly AllowView[]): AllowView[] {
+function mergePartialAllows(
+  patchAllows: readonly AllowView[],
+  fullAllows: readonly AllowView[],
+  keepIds?: ReadonlySet<string>,
+): AllowView[] {
   const byId = new Map<string, AllowView>();
   for (const a of patchAllows) {
     byId.set(a.allow_id, a);
@@ -92,7 +96,7 @@ function mergePartialAllows(patchAllows: readonly AllowView[], fullAllows: reado
     }
   }
   for (const a of patchAllows) {
-    if (a.retry_after_s !== undefined && !seen.has(a.allow_id)) {
+    if (!seen.has(a.allow_id) && (a.retry_after_s !== undefined || keepIds?.has(a.allow_id))) {
       seen.add(a.allow_id);
       merged.push(a);
     }
@@ -104,7 +108,11 @@ function mergePartialAllows(patchAllows: readonly AllowView[], fullAllows: reado
  * Fetches remaining active allows after a truncated `PATCH` reply while preserving every changed
  * entry and its `retry_after_s`.
  */
-async function completePartialAllows(client: EdgeClient, page: AllowPage): Promise<Result<AllowView[]>> {
+async function completePartialAllows(
+  client: EdgeClient,
+  page: AllowPage,
+  keepIds?: ReadonlySet<string>,
+): Promise<Result<AllowView[]>> {
   if (page.nextCursor !== null) {
     const rest = await client.listAllows(page.nextCursor);
     if (!rest.ok) {
@@ -121,7 +129,7 @@ async function completePartialAllows(client: EdgeClient, page: AllowPage): Promi
     return ok(merged);
   }
   const full = await client.listAllows();
-  return full.ok ? ok(mergePartialAllows(page.allows, full.value)) : full;
+  return full.ok ? ok(mergePartialAllows(page.allows, full.value, keepIds)) : full;
 }
 
 export class Router {
@@ -192,7 +200,10 @@ export class Router {
         const missingInPatch = found.some((a) => a === undefined);
         let truncated = r.value.truncated;
         if (r.value.truncated && (missingInPatch || !this.isBlockPage(sender))) {
-          const completed = await completePartialAllows(client, r.value);
+          const confirmedIds = new Set(
+            found.filter((a): a is AllowView => a !== undefined).map((a) => a.allow_id),
+          );
+          const completed = await completePartialAllows(client, r.value, confirmedIds);
           if (completed.ok) {
             allows = completed.value;
             found = req.entries.map((e) => allowForEntry(allows, e));

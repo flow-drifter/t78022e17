@@ -279,7 +279,7 @@ export function useUnifiProfileUsage(
           signal,
         }),
       ),
-    refetchInterval: opts.refetchInterval ?? 30_000,
+    refetchInterval: opts.refetchInterval ?? false,
   });
 }
 

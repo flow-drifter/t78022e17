@@ -16,8 +16,8 @@ export interface ProfileEncryptedDnsContext {
   onRetrySettings: () => void;
   usage: ProfileUsage | undefined;
   usagePending: boolean;
-  usageFetching?: boolean;
-  usageHasData?: boolean;
+  usageFetching: boolean;
+  usageHasData: boolean;
   usageError: unknown;
   onRetryUsage: () => void;
 }
@@ -64,14 +64,13 @@ function ProfileNamedAccessSummary({
   profileId: string;
   usage: ProfileUsage | undefined;
   usagePending: boolean;
-  usageFetching?: boolean;
-  usageHasData?: boolean;
+  usageFetching: boolean;
+  usageHasData: boolean;
   usageError: unknown;
   onRetryUsage: () => void;
 }>) {
   const safeId = escapeControl(profileId);
-  const hasCachedUsage = usageHasData ?? usage !== undefined;
-  if (usagePending && !hasCachedUsage) {
+  if (usagePending && !usageHasData) {
     return (
       <p>
         Gateways check each device’s UniFi assignment and refuse named requests unless this profile is permitted as its
@@ -80,7 +79,7 @@ function ProfileNamedAccessSummary({
       </p>
     );
   }
-  if (usageError && !hasCachedUsage) {
+  if (usageError && !usageHasData) {
     return (
       <Note
         severity="warning"

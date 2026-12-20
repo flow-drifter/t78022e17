@@ -6,13 +6,14 @@ import { useSettings } from "@/api/queries/core";
 import { useEdges } from "@/api/queries/edges";
 import { useDeleteEntity, useEntities, useProfileResolved, useSaveEntity } from "@/api/queries/entities";
 import { useLogTotals, useProfileReach } from "@/api/queries/telemetry";
-import { useKnownDevices, useUnifiProfileUsage } from "@/api/queries/unifi";
+import { useControllerStatus, useKnownDevices, useUnifiProfileUsage } from "@/api/queries/unifi";
 import type {
   BundleDef,
   FeedDef,
   ForwardZoneDef,
   Issue,
   LookupProviderDef,
+  Outcome,
   ProfileDef,
   ProfileUsage,
   ResolvedView,
@@ -105,7 +106,13 @@ import {
 } from "./temporary-allow";
 import { ClippedRangeNote, RangeErrorNote } from "./time-range";
 import { LiveBundleTrialCard, type TrialRevisionSync } from "./trials";
-import { profileMemberTarget, resolveUniqueKnownDeviceByMac } from "./unifi-identity";
+import {
+  indexKnownDevicesByMac,
+  profileMemberTarget,
+  resolveUniqueKnownDeviceByMac,
+  type KnownDevicesByMac,
+  type UniqueDeviceResolution,
+} from "./unifi-identity";
 import { mapWriteError } from "./write-feedback";
 
 const MAX_ALLOW_S = 72 * 3600;
@@ -419,6 +426,7 @@ export function LiveProfilesPage({
   const rangeParams = useMemo(() => metricsRangeParams(range), [range]);
   const profilesQuery = useEntities("profiles");
   const groupsQuery = useEntities("upstream-groups");
+  useControllerStatus();
   const usageQuery = useUnifiProfileUsage();
   const totalsQuery = useLogTotals({ ...rangeParams, most: true }, { keepPrevious: Boolean(range.hours) });
   const profiles = useMemo(() => profilesQuery.data ?? [], [profilesQuery.data]);
@@ -613,6 +621,7 @@ function ProfileControllerObjectsSection({
           const roleName = o.role === "allow" ? `Picket:Allow:${safeId}` : `Picket:Default:${safeId}`;
           const st = controllerObjectStateMeta(o.state);
           return {
+            key: `${o.edge}:${o.kind}:${o.role}`,
             label: `${escapeControl(o.edge)} · ${kindLabel}`,
             value: (
               <span className="row">
@@ -841,26 +850,17 @@ export interface ProfileSaveNotice {
   warnings: Issue[];
 }
 
-function extractSaveWarnings(outcome: unknown): Issue[] {
-  if (!isPlainObject(outcome) || !Array.isArray(outcome.warnings)) return [];
+function extractSaveWarnings(outcome: Partial<Outcome>): Issue[] {
   const seen = new Set<string>();
   const out: Issue[] = [];
-  for (const item of outcome.warnings) {
-    if (!isPlainObject(item)) continue;
-    if (item.severity !== "warning" || typeof item.message !== "string") continue;
+  for (const item of outcome.warnings ?? []) {
+    if (item.severity !== "warning") continue;
     const message = item.message.trim();
     if (!message) continue;
     const key = message.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push({
-      severity: "warning",
-      entity: typeof item.entity === "string" ? item.entity : "profile",
-      id: typeof item.id === "string" ? item.id : "",
-      code: typeof item.code === "string" ? item.code : "warning",
-      field: typeof item.field === "string" ? item.field : null,
-      message,
-    });
+    out.push({ ...item, message });
   }
   return out;
 }
@@ -909,9 +909,6 @@ function ProfileForwardZonesField({
   zones,
   groups,
   zonesStatus,
-  zonesPending,
-  zonesError,
-  onRetryZones,
   fieldError,
   onChange,
   go,
@@ -919,22 +916,12 @@ function ProfileForwardZonesField({
   forwardZones: readonly string[];
   zones: readonly ForwardZoneDef[];
   groups: readonly UpstreamGroupDef[];
-  zonesStatus?: ResourceReadState;
-  zonesPending: boolean;
-  zonesError: unknown;
-  onRetryZones: () => void;
+  zonesStatus: ResourceReadState;
   fieldError?: string;
   onChange: (next: string[]) => void;
   go: Go;
 }>) {
-  const effectiveStatus: ResourceReadState = zonesStatus ?? {
-    pending: zonesPending,
-    fetching: false,
-    hasData: zones.length > 0 || (!zonesPending && !zonesError),
-    error: zonesError,
-    onRetry: onRetryZones,
-  };
-  const confirmed = isResourceConfirmed(effectiveStatus);
+  const confirmed = isResourceConfirmed(zonesStatus);
   const groupNames = useMemo(
     () => new Map(groups.map((g) => [g.id ?? "", g.name || g.id || ""])),
     [groups],
@@ -961,7 +948,7 @@ function ProfileForwardZonesField({
           help="Route matching domains and subdomains to their own upstream groups. Forwarded queries bypass block and allow bundles, lookup providers, and response checks."
         />
       </legend>
-      <ResourceReadNote label="forward zones" status={effectiveStatus} />
+      <ResourceReadNote label="forward zones" status={zonesStatus} />
       {confirmed && zones.length === 0 && (
         <p>
           No forward zones configured.{" "}
@@ -1058,6 +1045,103 @@ function describeBindingState(state: string): string | null {
   }
 }
 
+function ProfileDeleteBindingsNote({
+  safeName,
+  bindings,
+}: Readonly<{
+  safeName: string;
+  bindings: ProfileUsage["bindings"];
+}>) {
+  return (
+    <Note severity="warning" title="Assigned to networks">
+      <p>
+        <strong>{safeName}</strong> cannot be deleted while{" "}
+        {bindings.length === 1 ? "this network binding" : `these ${fmt(bindings.length)} network bindings`}{" "}
+        still reference it. Change or remove them in Networks first:
+      </p>
+      <ul className="plain-list">
+        {bindings.map((b) => {
+          const label = escapeControl(b.name || b.name_at_bind || b.object);
+          const role = b.additional ? "Additional" : "Default";
+          const inactive = b.state === "active" ? null : describeBindingState(b.state);
+          return (
+            <li key={`${b.edge}:${b.object}:${b.additional ? "add" : "def"}`}>
+              <strong>{label}</strong> ({escapeControl(b.edge)} · {role}
+              {inactive ? ` · ${inactive}` : ""})
+            </li>
+          );
+        })}
+      </ul>
+    </Note>
+  );
+}
+
+function ProfileDeleteDialogBody({
+  profileId,
+  safeName,
+  encryptedDnsCtx,
+}: Readonly<{
+  profileId: string;
+  safeName: string;
+  encryptedDnsCtx?: ProfileEncryptedDnsContext;
+}>) {
+  const usage = encryptedDnsCtx?.usage;
+  const usageHasData = encryptedDnsCtx?.usageHasData ?? false;
+  const loadingUsage = (encryptedDnsCtx?.usagePending ?? false) && !usageHasData;
+  if (loadingUsage) {
+    return (
+      <p>
+        Checking network bindings for <strong>{safeName}</strong> before deletion…
+      </p>
+    );
+  }
+  const usageFailed = Boolean(encryptedDnsCtx?.usageError);
+  const bindings = usage?.bindings ?? [];
+  const blockedByBindings = usageHasData && bindings.length > 0;
+  if (usageFailed || blockedByBindings) {
+    return (
+      <>
+        {usageFailed && (
+          <ReadErrorNote
+            title={usageHasData ? "Could not refresh network bindings" : "Could not check network bindings"}
+            prefix={
+              usageHasData
+                ? "Showing last loaded bindings; retry before deleting this profile. "
+                : "Delete is disabled until network dependencies can be checked. "
+            }
+            error={encryptedDnsCtx?.usageError}
+            retrying={encryptedDnsCtx?.usageFetching ?? false}
+            onRetry={() => encryptedDnsCtx?.onRetryUsage()}
+          />
+        )}
+        {blockedByBindings && <ProfileDeleteBindingsNote safeName={safeName} bindings={bindings} />}
+      </>
+    );
+  }
+  const safeId = escapeControl(profileId);
+  const objectsCount = usage?.objects.length ?? 0;
+  const membersCount = usage?.members.length ?? 0;
+  const objectsSuffix =
+    objectsCount > 0 ? ` (${fmt(objectsCount)} controller ${objectsCount === 1 ? "object" : "objects"})` : "";
+  const membersSuffix =
+    membersCount > 0
+      ? `, removing this profile assignment from ${fmt(membersCount)} ${membersCount === 1 ? "client/device" : "clients/devices"}`
+      : "";
+  return (
+    <>
+      <p>
+        Delete <strong>{safeName}</strong> permanently? This cannot be undone.
+      </p>
+      <p>
+        Core will queue removal of managed UniFi client groups and device tags (
+        <code>Picket:Default:{safeId}</code> and <code>Picket:Allow:{safeId}</code>) on connected controllers
+        {objectsSuffix}
+        {membersSuffix}.
+      </p>
+    </>
+  );
+}
+
 function ProfileDeleteAction({
   profileId,
   profileName,
@@ -1071,22 +1155,12 @@ function ProfileDeleteAction({
   deleteProfile: ReturnType<typeof useDeleteEntity>;
   onDeleted: () => void;
 }>) {
-  const usage = encryptedDnsCtx?.usage;
-  const usagePending = encryptedDnsCtx?.usagePending ?? false;
-  const usageFetching = encryptedDnsCtx?.usageFetching ?? false;
-  const usageHasData = encryptedDnsCtx?.usageHasData ?? Boolean(usage);
-  const usageError = encryptedDnsCtx?.usageError;
-  const onRetryUsage = encryptedDnsCtx?.onRetryUsage;
-  const bindings = usage?.bindings ?? [];
-  const membersCount = usage?.members.length ?? 0;
-  const objectsCount = usage?.objects.length ?? 0;
-  const safeId = escapeControl(profileId);
-  const safeName = escapeControl(profileName || profileId);
-
-  const loadingUsage = usagePending && !usageHasData;
-  const usageFailed = Boolean(usageError);
-  const blockedByBindings = usageHasData && bindings.length > 0;
+  const usageHasData = encryptedDnsCtx?.usageHasData ?? false;
+  const loadingUsage = (encryptedDnsCtx?.usagePending ?? false) && !usageHasData;
+  const usageFailed = Boolean(encryptedDnsCtx?.usageError);
+  const blockedByBindings = usageHasData && (encryptedDnsCtx?.usage?.bindings.length ?? 0) > 0;
   const submitDisabled = loadingUsage || usageFailed || blockedByBindings;
+  const safeName = escapeControl(profileName || profileId);
 
   return (
     <div className="delete-row">
@@ -1102,70 +1176,16 @@ function ProfileDeleteAction({
             await deleteProfile.mutateAsync(profileId);
             onDeleted();
           } catch (e) {
-            onRetryUsage?.();
+            encryptedDnsCtx?.onRetryUsage();
             throw new Error(mapWriteError(e).message, { cause: e });
           }
         }}
       >
-        {loadingUsage && (
-          <p>Checking network bindings for <strong>{safeName}</strong> before deletion…</p>
-        )}
-        {usageFailed && !usageHasData && (
-          <ReadErrorNote
-            title="Could not check network bindings"
-            prefix="Delete is disabled until network dependencies can be checked. "
-            error={usageError}
-            retrying={usageFetching}
-            onRetry={() => onRetryUsage?.()}
-          />
-        )}
-        {usageFailed && usageHasData && (
-          <ReadErrorNote
-            title="Could not refresh network bindings"
-            prefix="Showing last loaded bindings; retry before deleting this profile. "
-            error={usageError}
-            retrying={usageFetching}
-            onRetry={() => onRetryUsage?.()}
-          />
-        )}
-        {blockedByBindings && (
-          <Note severity="warning" title="Assigned to networks">
-            <p>
-              <strong>{safeName}</strong> cannot be deleted while{" "}
-              {bindings.length === 1 ? "this network binding" : `these ${fmt(bindings.length)} network bindings`}{" "}
-              still reference it. Change or remove them in Networks first:
-            </p>
-            <ul className="plain-list">
-              {bindings.map((b) => {
-                const label = escapeControl(b.name || b.name_at_bind || b.object);
-                const role = b.additional ? "Additional" : "Default";
-                const inactive = b.state === "active" ? null : describeBindingState(b.state);
-                return (
-                  <li key={`${b.edge}:${b.object}:${b.additional ? "add" : "def"}`}>
-                    <strong>{label}</strong> ({escapeControl(b.edge)} · {role}
-                    {inactive ? ` · ${inactive}` : ""})
-                  </li>
-                );
-              })}
-            </ul>
-          </Note>
-        )}
-        {!loadingUsage && !usageFailed && !blockedByBindings && (
-          <>
-            <p>
-              Delete <strong>{safeName}</strong> permanently? This cannot be undone.
-            </p>
-            <p>
-              Core will queue removal of managed UniFi client groups and device tags (
-              <code>Picket:Default:{safeId}</code> and <code>Picket:Allow:{safeId}</code>) on connected controllers
-              {objectsCount > 0 ? ` (${fmt(objectsCount)} controller ${objectsCount === 1 ? "object" : "objects"})` : ""}
-              {membersCount > 0
-                ? `, removing this profile assignment from ${fmt(membersCount)} ${membersCount === 1 ? "client/device" : "clients/devices"}`
-                : ""}
-              .
-            </p>
-          </>
-        )}
+        <ProfileDeleteDialogBody
+          profileId={profileId}
+          safeName={safeName}
+          encryptedDnsCtx={encryptedDnsCtx}
+        />
       </Action>
     </div>
   );
@@ -1235,14 +1255,8 @@ function ProfileEditorForm({
   bundlesStatus,
   zones,
   zonesStatus,
-  zonesPending,
-  zonesError,
-  onRetryZones,
   providers,
   providersStatus,
-  providersPending,
-  providersError,
-  onRetryProviders,
   encryptedDnsCtx,
   onDuplicate,
   onSaveNotice,
@@ -1256,19 +1270,13 @@ function ProfileEditorForm({
   duplicateFrom?: DuplicateSeed;
   existingProfiles: readonly ProfileDef[];
   groups: readonly UpstreamGroupDef[];
-  groupsStatus?: ResourceReadState;
+  groupsStatus: ResourceReadState;
   bundles: readonly BundleDef[];
-  bundlesStatus?: ResourceReadState;
+  bundlesStatus: ResourceReadState;
   zones: readonly ForwardZoneDef[];
-  zonesStatus?: ResourceReadState;
-  zonesPending: boolean;
-  zonesError: unknown;
-  onRetryZones: () => void;
+  zonesStatus: ResourceReadState;
   providers: readonly LookupProviderDef[];
-  providersStatus?: ResourceReadState;
-  providersPending: boolean;
-  providersError: unknown;
-  onRetryProviders: () => void;
+  providersStatus: ResourceReadState;
   encryptedDnsCtx?: ProfileEncryptedDnsContext;
   onDuplicate?: () => void;
   onSaveNotice?: (profileId: string, notice: ProfileSaveNotice | null) => void;
@@ -1690,9 +1698,6 @@ function ProfileEditorForm({
             zones={zones}
             groups={groups}
             zonesStatus={zonesStatus}
-            zonesPending={zonesPending}
-            zonesError={zonesError}
-            onRetryZones={onRetryZones}
             fieldError={fieldErrors.forward_zones}
             onChange={(next) =>
               updateValues((cur) => ({ ...cur, forward_zones: next }), ["forward_zones"])
@@ -1704,9 +1709,6 @@ function ProfileEditorForm({
             defaults={defaults}
             providers={providers}
             providersStatus={providersStatus}
-            providersPending={providersPending}
-            providersError={providersError}
-            onRetryProviders={onRetryProviders}
             groups={groups}
             upstreams={routeUpstreamsQuery.data}
             proxies={routeProxiesQuery.data}
@@ -1839,6 +1841,99 @@ function formatReachTotal(
   return isPending ? "…" : "—";
 }
 
+const REASON_DISAMBIGUATION: Record<string, string> = {
+  group_profile: "client group",
+  device_tag: "device tag",
+  group_conflict: "client groups",
+  tag_conflict: "device tags",
+};
+
+function observedReasonRows(
+  byReason: Readonly<Record<string, number>>,
+  suffix: string,
+): { key: string; label: string; value: string }[] {
+  const entries = Object.entries(byReason).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const labelCounts = new Map<string, number>();
+  for (const [reason] of entries) {
+    const base = assignmentReason(reason);
+    labelCounts.set(base, (labelCounts.get(base) ?? 0) + 1);
+  }
+  return entries.map(([reason, count]) => {
+    const base = assignmentReason(reason);
+    const duplicate = (labelCounts.get(base) ?? 0) > 1;
+    const qualifier = REASON_DISAMBIGUATION[reason] ?? reason;
+    return {
+      key: reason,
+      label: duplicate ? `${base} (${qualifier})` : base,
+      value: `${fmt(count)}${suffix} ${count === 1 ? "device" : "devices"}`,
+    };
+  });
+}
+
+function formatAmbiguousDeviceNote(
+  resolution: Extract<UniqueDeviceResolution, { status: "ambiguous" }>,
+): string {
+  if (resolution.gatewayCount > 1) {
+    return ` · Matches ${fmt(resolution.gatewayCount)} gateways (unlinked)`;
+  }
+  return ` · Matches ${fmt(resolution.count)} known devices (unlinked)`;
+}
+
+type ProfileReachRow = NonNullable<ReturnType<typeof useProfileReach>["data"]>["devices"][number];
+
+function ObservedDeviceRow({
+  row,
+  devicesByMac,
+  edges,
+  go,
+}: Readonly<{
+  row: ProfileReachRow;
+  devicesByMac: KnownDevicesByMac;
+  edges: ReturnType<typeof useEdges>["data"];
+  go: Go;
+}>) {
+  const reasonLabel = assignmentReason(row.selected ?? "not_recorded");
+  const countText = `${fmt(row.queries)} ${row.queries === 1 ? "query" : "queries"}`;
+  const seenText = timestamp(row.last_seen);
+  const resolution = resolveUniqueKnownDeviceByMac(row.device, devicesByMac, edges);
+  if (resolution.status === "matched") {
+    const showKey = resolution.target.label.toLowerCase() !== row.device.toLowerCase();
+    const prefixText = [
+      ...(showKey ? [escapeControl(row.device)] : []),
+      reasonLabel,
+      countText,
+    ].join(" · ");
+    return (
+      <LinkRow
+        go={go}
+        page={resolution.target.page}
+        id={resolution.target.id}
+        label={escapeControl(resolution.target.label)}
+        meta={
+          <>
+            {prefixText} · {seenText}
+          </>
+        }
+        icon={<MonitorSmartphone size={16} />}
+      />
+    );
+  }
+  const extraNote = resolution.status === "ambiguous" ? formatAmbiguousDeviceNote(resolution) : "";
+  return (
+    <div className="row">
+      <MonitorSmartphone size={16} />
+      <span>
+        <strong>{escapeControl(row.device)}</strong>
+        <small>
+          {" "}
+          · {reasonLabel} · {countText} · {seenText}
+          {extraNote}
+        </small>
+      </span>
+    </div>
+  );
+}
+
 function ProfileObservedDevicesSection({
   reach,
   range,
@@ -1852,8 +1947,9 @@ function ProfileObservedDevicesSection({
   edges: ReturnType<typeof useEdges>["data"];
   go: Go;
 }>) {
-  const reasons = Object.entries(reach.by_reason).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
   const suffix = reach.complete ? "" : "+";
+  const reasonRows = useMemo(() => observedReasonRows(reach.by_reason, suffix), [reach.by_reason, suffix]);
+  const devicesByMac = useMemo(() => indexKnownDevicesByMac(knownDevices), [knownDevices]);
 
   return (
     <Section title="Observed devices" action={<small>{rangeLabel(range)}</small>}>
@@ -1861,65 +1957,20 @@ function ProfileObservedDevicesSection({
         Devices whose DNS queries used this profile in {rangeLabel(range).toLowerCase()}, shown separately from current
         UniFi assignments (including devices later reassigned).
       </p>
-      {reasons.length > 0 && (
-        <FactList
-          rows={reasons.map(([reason, count]) => ({
-            label: assignmentReason(reason),
-            value: `${fmt(count)}${suffix} ${count === 1 ? "device" : "devices"}`,
-          }))}
-        />
-      )}
+      {reasonRows.length > 0 && <FactList rows={reasonRows} />}
       {reach.devices.length === 0 ? (
         <p>No devices were observed using this profile in this range.</p>
       ) : (
         <div className="field">
-          {reach.devices.map((r) => {
-            const key = `${r.device}:${r.selected ?? "not_recorded"}`;
-            const reasonLabel = assignmentReason(r.selected ?? "not_recorded");
-            const countText = `${fmt(r.queries)} ${r.queries === 1 ? "query" : "queries"}`;
-            const seenText = timestamp(r.last_seen);
-            const resolution = resolveUniqueKnownDeviceByMac(r.device, knownDevices, edges);
-            if (resolution.status === "matched") {
-              const showKey = resolution.target.label.toLowerCase() !== r.device.toLowerCase();
-              const prefixText = [
-                ...(showKey ? [escapeControl(r.device)] : []),
-                reasonLabel,
-                countText,
-              ].join(" · ");
-              return (
-                <LinkRow
-                  key={key}
-                  go={go}
-                  page={resolution.target.page}
-                  id={resolution.target.id}
-                  label={escapeControl(resolution.target.label)}
-                  meta={
-                    <>
-                      {prefixText} · {seenText}
-                    </>
-                  }
-                  icon={<MonitorSmartphone size={16} />}
-                />
-              );
-            }
-            const extraNote =
-              resolution.status === "ambiguous"
-                ? ` · Matches ${fmt(resolution.count)} gateways (unlinked)`
-                : "";
-            return (
-              <div key={key} className="row">
-                <MonitorSmartphone size={16} />
-                <span>
-                  <strong>{escapeControl(r.device)}</strong>
-                  <small>
-                    {" "}
-                    · {reasonLabel} · {countText} · {seenText}
-                    {extraNote}
-                  </small>
-                </span>
-              </div>
-            );
-          })}
+          {reach.devices.map((r) => (
+            <ObservedDeviceRow
+              key={`${r.device}:${r.selected ?? "not_recorded"}`}
+              row={r}
+              devicesByMac={devicesByMac}
+              edges={edges}
+              go={go}
+            />
+          ))}
         </div>
       )}
     </Section>
@@ -2059,14 +2110,8 @@ function ProfileSettingsTabContent({
   bundlesStatus,
   zones,
   zonesStatus,
-  zonesPending,
-  zonesError,
-  onRetryZones,
   providers,
   providersStatus,
-  providersPending,
-  providersError,
-  onRetryProviders,
   encryptedDnsCtx,
   onDuplicate,
   onSaveNotice,
@@ -2083,14 +2128,8 @@ function ProfileSettingsTabContent({
   bundlesStatus: ResourceReadState;
   zones: ForwardZoneDef[];
   zonesStatus: ResourceReadState;
-  zonesPending: boolean;
-  zonesError: unknown;
-  onRetryZones: () => void;
   providers: LookupProviderDef[];
   providersStatus: ResourceReadState;
-  providersPending: boolean;
-  providersError: unknown;
-  onRetryProviders: () => void;
   encryptedDnsCtx: ProfileEncryptedDnsContext;
   onDuplicate: () => void;
   onSaveNotice?: (profileId: string, notice: ProfileSaveNotice | null) => void;
@@ -2134,14 +2173,8 @@ function ProfileSettingsTabContent({
         bundlesStatus={bundlesStatus}
         zones={zones}
         zonesStatus={zonesStatus}
-        zonesPending={zonesPending}
-        zonesError={zonesError}
-        onRetryZones={onRetryZones}
         providers={providers}
         providersStatus={providersStatus}
-        providersPending={providersPending}
-        providersError={providersError}
-        onRetryProviders={onRetryProviders}
         encryptedDnsCtx={encryptedDnsCtx}
         onDuplicate={onDuplicate}
         onSaveNotice={onSaveNotice}
@@ -2543,14 +2576,8 @@ function ProfileDraftPanel({
   bundlesStatus,
   zones,
   zonesStatus,
-  zonesPending,
-  zonesError,
-  onRetryZones,
   providers,
   providersStatus,
-  providersPending,
-  providersError,
-  onRetryProviders,
   onSaveNotice,
   go,
   dismiss,
@@ -2563,14 +2590,8 @@ function ProfileDraftPanel({
   bundlesStatus: ResourceReadState;
   zones: readonly ForwardZoneDef[];
   zonesStatus: ResourceReadState;
-  zonesPending: boolean;
-  zonesError: unknown;
-  onRetryZones: () => void;
   providers: readonly LookupProviderDef[];
   providersStatus: ResourceReadState;
-  providersPending: boolean;
-  providersError: unknown;
-  onRetryProviders: () => void;
   onSaveNotice?: (profileId: string, notice: ProfileSaveNotice | null) => void;
   go: Go;
   dismiss: () => void;
@@ -2600,14 +2621,8 @@ function ProfileDraftPanel({
             bundlesStatus={bundlesStatus}
             zones={zones}
             zonesStatus={zonesStatus}
-            zonesPending={zonesPending}
-            zonesError={zonesError}
-            onRetryZones={onRetryZones}
             providers={providers}
             providersStatus={providersStatus}
-            providersPending={providersPending}
-            providersError={providersError}
-            onRetryProviders={onRetryProviders}
             onSaveNotice={onSaveNotice}
             go={go}
             dismiss={dismiss}
@@ -2650,6 +2665,7 @@ export function LiveProfileInspector({
   const feedsQuery = useEntities("feeds");
   const zonesQuery = useEntities("forward-zones");
   const providersQuery = useEntities("lookup-providers");
+  useControllerStatus();
   const usageQuery = useUnifiProfileUsage(isNew ? undefined : profileId);
   const settingsQuery = useSettings({ enabled: !isNew });
 
@@ -2722,14 +2738,8 @@ export function LiveProfileInspector({
         bundlesStatus={bundlesStatus}
         zones={zones}
         zonesStatus={zonesStatus}
-        zonesPending={zonesQuery.isPending}
-        zonesError={zonesQuery.error}
-        onRetryZones={retryZones}
         providers={providers}
         providersStatus={providersStatus}
-        providersPending={providersQuery.isPending}
-        providersError={providersQuery.error}
-        onRetryProviders={retryProviders}
         onSaveNotice={onSaveNotice}
         go={go}
         dismiss={closeDraft}
@@ -2835,14 +2845,8 @@ export function LiveProfileInspector({
       bundlesStatus={bundlesStatus}
       zones={zones}
       zonesStatus={zonesStatus}
-      zonesPending={zonesQuery.isPending}
-      zonesError={zonesQuery.error}
-      onRetryZones={retryZones}
       providers={providers}
       providersStatus={providersStatus}
-      providersPending={providersQuery.isPending}
-      providersError={providersQuery.error}
-      onRetryProviders={retryProviders}
       encryptedDnsCtx={encryptedDnsCtx}
       onDuplicate={() => {
         const effective = isPlainObject(resolvedQuery.data?.effective)

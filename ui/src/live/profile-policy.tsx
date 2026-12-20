@@ -600,9 +600,6 @@ export function ProfileLookupProvidersField({
   defaults,
   providers,
   providersStatus,
-  providersPending,
-  providersError,
-  onRetryProviders,
   groups,
   upstreams,
   proxies,
@@ -618,30 +615,20 @@ export function ProfileLookupProvidersField({
   values: ProfileValues;
   defaults: ProfileValues;
   providers: readonly LookupProviderDef[];
-  providersStatus?: ResourceReadState;
-  providersPending: boolean;
-  providersError: unknown;
-  onRetryProviders: () => void;
+  providersStatus: ResourceReadState;
   groups?: readonly UpstreamGroupDef[];
   upstreams?: readonly UpstreamDef[];
   proxies?: readonly ProxyDef[];
   edges?: readonly EdgeView[];
   bundles: readonly BundleDef[];
-  bundlesStatus?: ResourceReadState;
+  bundlesStatus: ResourceReadState;
   fieldErrors: Record<string, string>;
   onChangeAttachments: (next: Attachment[]) => void;
   onEditBudget: (next: number | null) => void;
   onResetBudget: () => void;
   go: Go;
 }>) {
-  const effectiveProvidersStatus: ResourceReadState = providersStatus ?? {
-    pending: providersPending,
-    fetching: false,
-    hasData: providers.length > 0 || (!providersPending && !providersError),
-    error: providersError,
-    onRetry: onRetryProviders,
-  };
-  const providersConfirmed = isResourceConfirmed(effectiveProvidersStatus);
+  const providersConfirmed = isResourceConfirmed(providersStatus);
   const byId = useMemo(() => new Map(providers.map((p) => [p.id ?? "", p])), [providers]);
   const attachedIds = useMemo(
     () => new Set(values.lookup_providers.map((a) => a.provider)),
@@ -682,7 +669,7 @@ export function ProfileLookupProvidersField({
             help="Consulted in this order. Providers asked before answering run on the edge within the lookup time budget and can block; providers asked after answering run on Core and only raise alerts."
           />
         </legend>
-        <ResourceReadNote label="lookup providers" status={effectiveProvidersStatus} />
+        <ResourceReadNote label="lookup providers" status={providersStatus} />
         {providersConfirmed && providers.length === 0 && values.lookup_providers.length === 0 && (
           <p>
             No lookup providers configured.{" "}

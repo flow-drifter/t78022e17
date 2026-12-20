@@ -4,7 +4,9 @@ import { applyEvent } from "@/api/events";
 import type { ProfileUsage } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply, type Call } from "@/test/mock-api";
+import { presetRange } from "../../console/time-span";
 import { LiveApp } from "./app";
+import { trialRangeForSpan } from "./trials";
 
 function renderLive(path: string) {
   window.history.replaceState(null, "", path);
@@ -673,6 +675,158 @@ describe("explicit bundle trial enrollment, overview trial range & counts, and o
       await vi.advanceTimersByTimeAsync(25_000);
       expect(trialHits).toBe(1);
     } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps 48h preset trial cards polling with sliding bounds, disambiguates duplicate reason/object keys, and refreshes profile usage on controller status changes", async () => {
+    expect(trialRangeForSpan(presetRange(48))).toEqual({ hours: 48 });
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const consoleErrorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      let trialHits = 0;
+      let statusReadId = "read-1";
+      let usageBindings: ProfileUsage["bindings"] = [];
+      let usageReads = 0;
+
+      mockApi([
+        { method: "GET", path: "/profiles", body: { items: [makeProfile("home", "Home", { trial_bundles: ["b1"] })], next_cursor: null } },
+        { method: "GET", path: "/profiles/home/resolved", body: makeResolved(makeProfile("home", "Home", { trial_bundles: ["b1"] }), "r1") },
+        { method: "GET", path: "/upstream-groups", body: { items: [{ id: "cf", name: "Cloudflare" }], next_cursor: null } },
+        { method: "GET", path: "/bundles", body: { items: [{ id: "b1", name: "Block One", purpose: "block" }], next_cursor: null } },
+        { method: "GET", path: "/feeds", body: { items: [], next_cursor: null } },
+        { method: "GET", path: "/forward-zones", body: { items: [], next_cursor: null } },
+        { method: "GET", path: "/lookup-providers", body: { items: [], next_cursor: null } },
+        {
+          method: "GET",
+          path: "/unifi/status",
+          body: () => ({
+            edges: [
+              {
+                edge: "e-home",
+                controller: { generation: "gen-1", enabled: true, configured: true },
+                last_complete_read: { read_id: statusReadId, at: "2026-12-20T00:00:00Z" },
+                assignment: "a1",
+                applied: "a1",
+              },
+            ],
+          }),
+        },
+        {
+          method: "GET",
+          path: "/unifi/profile-usage",
+          body: () => {
+            usageReads += 1;
+            return [
+              {
+                profile: "home",
+                edges: ["e-home"],
+                bindings: usageBindings,
+                members: [],
+                objects: [
+                  { edge: "e-home", kind: "client_group", role: "default", state: "missing" },
+                  { edge: "e-home", kind: "client_group", role: "allow", state: "missing" },
+                ],
+              },
+            ];
+          },
+        },
+        {
+          method: "GET",
+          path: "/unifi/known-devices",
+          body: [
+            { edge: "e-home", id: "cli-1", mac: "aa:bb:cc:dd:ee:33", name: "Laptop 1", unifi_device: false },
+            { edge: "e-home", id: "cli-2", mac: "aa:bb:cc:dd:ee:33", name: "Laptop 2", unifi_device: false },
+          ],
+        },
+        { method: "GET", path: "/edges", body: { items: [{ id: "e-home", name: "Home GW" }], next_cursor: null } },
+        {
+          method: "GET",
+          path: "/profiles/home/reach",
+          body: {
+            profile: "home",
+            devices_total: 2,
+            complete: true,
+            by_reason: { group_profile: 1, device_tag: 1 },
+            devices: [
+              { device: "aa:bb:cc:dd:ee:33", selected: "group_profile", queries: 5, last_seen: "2026-12-20T00:00:00Z" },
+            ],
+          },
+        },
+        { method: "GET", path: "/logs/totals", body: { total: 5, by_decision: {}, complete: true, over_time: [], most: { names: [], blocked_names: [], devices: [], profiles: [] } } },
+        {
+          method: "GET",
+          path: "/trial-results",
+          body: () => {
+            trialHits += 1;
+            return {
+              complete: true,
+              partial: [],
+              total: trialHits,
+              unattributed: 0,
+              names_total: 1,
+              devices_total: 1,
+              names: [{ name: "ads.example", count: trialHits }],
+              devices: [],
+              coverage: { state: "complete", records_pending: 0, query_log: "all" },
+              limits: [],
+              observing_since: "2026-12-18T00:00:00Z",
+              range: { from: "2026-12-18T00:00:00Z", to: "2026-12-20T00:00:00Z", clipped: false, complete: true },
+            };
+          },
+        },
+      ]);
+
+      const { qc } = renderLive("/profiles/home?window=48h");
+      const inspector = await screen.findByRole("complementary", { name: "Details" });
+
+      // Duplicate-label reasons are disambiguated and same-gateway ambiguous MAC reports known devices (not gateways).
+      expect(await within(inspector).findByText("Its own profile (client group)")).toBeInTheDocument();
+      expect(within(inspector).getByText("Its own profile (device tag)")).toBeInTheDocument();
+      expect(within(inspector).getByText(/Matches 2 known devices \(unlinked\)/i)).toBeInTheDocument();
+
+      // Assignments renders both Default and Allow missing client groups on the same gateway without duplicate React keys.
+      fireEvent.click(within(inspector).getByRole("tab", { name: "Assignments" }));
+      const objectsSection = (await within(inspector).findByRole("heading", { name: "Controller objects" })).closest("section")!;
+      expect(within(objectsSection).getByText("Picket:Default:home")).toBeInTheDocument();
+      expect(within(objectsSection).getByText("Picket:Allow:home")).toBeInTheDocument();
+
+      // Advance >70s on the 48h preset window: trial results keep polling instead of freezing after 60s.
+      fireEvent.click(within(inspector).getByRole("tab", { name: "Overview" }));
+      await waitFor(() => expect(trialHits).toBeGreaterThanOrEqual(1));
+      const beforeAdvance = trialHits;
+      await vi.advanceTimersByTimeAsync(75_000);
+      await waitFor(() => expect(trialHits).toBeGreaterThan(beforeAdvance + 2));
+
+      // Controller status read_id change triggers reconcileControllerStatus -> refreshes profile-usage.
+      const readsBeforeStatus = usageReads;
+      statusReadId = "read-2";
+      usageBindings = [
+        {
+          id: "b-new",
+          edge: "e-home",
+          object: "net-main",
+          name: "Main LAN",
+          name_at_bind: "Main LAN",
+          additional: false,
+          state: "active",
+          profile: "home",
+          renamed: false,
+          created_at: "2026-12-20T00:00:00Z",
+          updated_at: "2026-12-20T00:00:00Z",
+        },
+      ];
+      await qc.refetchQueries({ queryKey: ["unifi", "status"] });
+      await waitFor(() => expect(usageReads).toBeGreaterThan(readsBeforeStatus));
+
+      // No duplicate React key warnings were logged.
+      const duplicateKeyLogs = consoleErrorSpy.mock.calls.filter((args) =>
+        args.some((a) => typeof a === "string" && a.includes("same key")),
+      );
+      expect(duplicateKeyLogs).toEqual([]);
+    } finally {
+      consoleErrorSpy.mockRestore();
       vi.useRealTimers();
     }
   });

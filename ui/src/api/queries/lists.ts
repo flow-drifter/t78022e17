@@ -330,9 +330,29 @@ export function useSafetyFindingsByReference(enabled = true) {
   });
 }
 
-export type TrialResultsRange = "1h" | "6h" | "24h" | "72h" | { from: string; to: string };
+export type TrialResultsRange =
+  | "1h"
+  | "6h"
+  | "24h"
+  | "72h"
+  | { hours: number }
+  | { from: string; to: string };
 
 const HISTORICAL_RANGE_GRACE_MS = 60_000;
+
+function trialRangeQueryParams(
+  range: TrialResultsRange,
+): { window?: "1h" | "6h" | "24h" | "72h"; from?: string; to?: string } {
+  if (typeof range === "string") return { window: range };
+  if ("hours" in range) {
+    const now = Date.now();
+    return {
+      from: new Date(now - range.hours * 3_600_000).toISOString(),
+      to: new Date(now).toISOString(),
+    };
+  }
+  return { from: range.from, to: range.to };
+}
 
 function trialRangePollMs(
   range: TrialResultsRange,
@@ -341,7 +361,7 @@ function trialRangePollMs(
 ): number | false {
   if (!enabled) return false;
   if (error instanceof ApiError && error.status >= 400 && error.status < 500) return false;
-  if (typeof range === "object") {
+  if (typeof range === "object" && "to" in range) {
     const toMs = Date.parse(range.to);
     if (Number.isFinite(toMs) && toMs < Date.now() - HISTORICAL_RANGE_GRACE_MS) return false;
   }
@@ -356,16 +376,15 @@ export function useTrialResults(
 ) {
   return useQuery({
     queryKey: [...qk.trialResults, profile ?? "", bundle ?? "", range] as const,
-    queryFn: ({ signal }): Promise<TrialResults> => {
-      const rangeParams =
-        typeof range === "string" ? { window: range } : { from: range.from, to: range.to };
-      return unwrap(
+    queryFn: ({ signal }): Promise<TrialResults> =>
+      unwrap(
         client.GET("/api/ui/v1/trial-results", {
-          params: { query: { profile: profile ?? "", bundle: bundle ?? "", ...rangeParams } },
+          params: {
+            query: { profile: profile ?? "", bundle: bundle ?? "", ...trialRangeQueryParams(range) },
+          },
           signal,
         }),
-      );
-    },
+      ),
     enabled: Boolean(profile && bundle && enabled),
     refetchInterval: (query) => trialRangePollMs(range, enabled, query.state.error),
   });
