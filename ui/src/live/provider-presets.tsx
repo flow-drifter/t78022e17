@@ -243,30 +243,35 @@ interface DetachDependencyContext {
   queuesConfirmed: boolean;
 }
 
+function missingSecretIssues(provider: FeedProviderDef, deps: DetachDependencyContext): string[] {
+  if (!deps.secretsConfirmed) return [];
+  const knownSecrets = new Set(deps.secrets.map((s) => s.name));
+  return [...secretRefs(provider.config)]
+    .filter((ref) => !knownSecrets.has(ref))
+    .map((ref) => `Secret "${escapeControl(ref)}" is missing or was moved.`);
+}
+
+function unresolvedProxyIssue(proxyId: string | null | undefined, deps: DetachDependencyContext): string | null {
+  if (!proxyId) return null;
+  const found = deps.proxies.find((p) => p.id === proxyId);
+  if (found?.reachable_from?.core === false) {
+    return `Proxy "${escapeControl(found.name || found.id)}" is gateway-only (Core must be able to reach it).`;
+  }
+  if (!found && deps.proxiesConfirmed) {
+    return `Proxy "${escapeControl(proxyId)}" no longer exists.`;
+  }
+  return null;
+}
+
 function collectUnresolvedDependencies(
   provider: FeedProviderDef,
   deps: DetachDependencyContext,
 ): string[] {
   const issues: string[] = [];
-  if (deps.presetProblem) {
-    issues.push(`Preset issue: ${escapeControl(deps.presetProblem)}`);
-  }
-  if (deps.secretsConfirmed) {
-    const knownSecrets = new Set(deps.secrets.map((s) => s.name));
-    for (const ref of secretRefs(provider.config)) {
-      if (!knownSecrets.has(ref)) {
-        issues.push(`Secret "${escapeControl(ref)}" is missing or was moved.`);
-      }
-    }
-  }
-  if (provider.proxy) {
-    const found = deps.proxies.find((p) => p.id === provider.proxy);
-    if (found?.reachable_from?.core === false) {
-      issues.push(`Proxy "${escapeControl(found.name || found.id)}" is gateway-only (Core must be able to reach it).`);
-    } else if (!found && deps.proxiesConfirmed) {
-      issues.push(`Proxy "${escapeControl(provider.proxy)}" no longer exists.`);
-    }
-  }
+  if (deps.presetProblem) issues.push(`Preset issue: ${escapeControl(deps.presetProblem)}`);
+  issues.push(...missingSecretIssues(provider, deps));
+  const proxyMsg = unresolvedProxyIssue(provider.proxy, deps);
+  if (proxyMsg) issues.push(proxyMsg);
   if (provider.trust_store && deps.storesConfirmed && !deps.stores.some((t) => t.id === provider.trust_store)) {
     issues.push(`Trust store "${escapeControl(provider.trust_store)}" no longer exists.`);
   }

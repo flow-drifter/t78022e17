@@ -177,12 +177,12 @@ export function useProviderStatus(
 
 export function fetchProviderChecksPage(
   id: string,
-  query: QueryParams<"listFeedProviderChecks"> = { limit: 50 },
+  query?: QueryParams<"listFeedProviderChecks">,
   signal?: AbortSignal,
 ) {
   return unwrap(
     client.GET("/api/ui/v1/feed-providers/{id}/checks", {
-      params: { path: { id }, query },
+      params: { path: { id }, query: query ?? { limit: 50 } },
       signal,
     }),
   );

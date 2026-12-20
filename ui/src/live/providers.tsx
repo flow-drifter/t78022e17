@@ -367,6 +367,47 @@ function observedCheckKey(providerId: string, status: ProviderStatus | undefined
   return status?.checking ? `${providerId}:${status.last_check ?? ""}` : null;
 }
 
+function nextAskedPollInterval(
+  tracker: PollTracker,
+  ask: ProviderCheckAsk,
+  providerEnabled: boolean | undefined,
+  data: ProviderStatus | undefined,
+  dataUpdatedAt: number,
+): number | false {
+  let allowEarlyPoll = true;
+  if (ask.earlyAllowed && !ask.sawRunning && ask.phase === "scheduled") {
+    if (dataUpdatedAt > tracker.lastEarlyAt) {
+      if (tracker.lastEarlyAt > 0) tracker.earlyPolls += 1;
+      tracker.lastEarlyAt = dataUpdatedAt;
+    }
+    allowEarlyPoll = tracker.earlyPolls < MAX_EARLY_CHECK_POLLS;
+  }
+  return providerCheckPollMs(ask, providerEnabled, data, allowEarlyPoll);
+}
+
+function nextObservedPollInterval(
+  tracker: PollTracker,
+  providerId: string,
+  providerEnabled: boolean | undefined,
+  data: ProviderStatus | undefined,
+  dataUpdatedAt: number,
+  onObservedStopped: (key: string) => void,
+): number | false {
+  if (providerEnabled === false || data?.enabled === false || !data?.checking) {
+    return false;
+  }
+  if (dataUpdatedAt > tracker.lastObservedAt) {
+    if (tracker.lastObservedAt > 0) tracker.observedPolls += 1;
+    tracker.lastObservedAt = dataUpdatedAt;
+  }
+  if (tracker.observedPolls >= MAX_OBSERVED_CHECK_POLLS) {
+    const key = observedCheckKey(providerId, data);
+    if (key) onObservedStopped(key);
+    return false;
+  }
+  return CHECK_POLL_MS;
+}
+
 function nextCheckPollInterval(opts: {
   tracker: PollTracker;
   providerId: string;
@@ -383,34 +424,12 @@ function nextCheckPollInterval(opts: {
     tracker.errorCountAtSuccess = errorUpdateCount;
   }
   if (errorUpdateCount - tracker.errorCountAtSuccess >= MAX_CHECK_POLL_ERRORS) {
-    const key = !ask ? observedCheckKey(providerId, data) : null;
+    const key = ask ? null : observedCheckKey(providerId, data);
     if (key) onObservedStopped(key);
     return false;
   }
-  if (ask) {
-    let allowEarlyPoll = true;
-    if (ask.earlyAllowed && !ask.sawRunning && ask.phase === "scheduled") {
-      if (dataUpdatedAt > tracker.lastEarlyAt) {
-        if (tracker.lastEarlyAt > 0) tracker.earlyPolls += 1;
-        tracker.lastEarlyAt = dataUpdatedAt;
-      }
-      allowEarlyPoll = tracker.earlyPolls < MAX_EARLY_CHECK_POLLS;
-    }
-    return providerCheckPollMs(ask, providerEnabled, data, allowEarlyPoll);
-  }
-  if (providerEnabled === false || data?.enabled === false || !data?.checking) {
-    return false;
-  }
-  if (dataUpdatedAt > tracker.lastObservedAt) {
-    if (tracker.lastObservedAt > 0) tracker.observedPolls += 1;
-    tracker.lastObservedAt = dataUpdatedAt;
-  }
-  if (tracker.observedPolls >= MAX_OBSERVED_CHECK_POLLS) {
-    const key = observedCheckKey(providerId, data);
-    if (key) onObservedStopped(key);
-    return false;
-  }
-  return CHECK_POLL_MS;
+  if (ask) return nextAskedPollInterval(tracker, ask, providerEnabled, data, dataUpdatedAt);
+  return nextObservedPollInterval(tracker, providerId, providerEnabled, data, dataUpdatedAt, onObservedStopped);
 }
 
 function invalidateProviderAfterCheck(qc: ReturnType<typeof useQueryClient>, providerId: string) {
@@ -2521,8 +2540,43 @@ function writeDotted(target: Record<string, unknown>, segments: readonly string[
     }
     cur = cur[seg] as Record<string, unknown>;
   }
-  const leaf = segments[segments.length - 1];
+  const leaf = segments.at(-1);
   if (leaf !== undefined) cur[leaf] = structuredClone(value);
+}
+
+function materializePresetLeaves(
+  nextConfig: Record<string, unknown>,
+  inheritedConfig: Record<string, unknown>,
+  effectiveConfig: Record<string, unknown>,
+  provenance: ResolvedView["provenance"] | undefined,
+  resetSet: ReadonlySet<string>,
+) {
+  for (const [path, prov] of Object.entries(provenance ?? {})) {
+    if (!path.startsWith("config.")) continue;
+    const segments = path.slice("config.".length).split(".");
+    const topKey = segments[0];
+    if (!topKey) continue;
+    const needsPresetLeaf = prov.source === "preset" || (resetSet.has(topKey) && prov.inherited_from === "preset");
+    if (!needsPresetLeaf) continue;
+    const val = readDotted(inheritedConfig, segments) ?? readDotted(effectiveConfig, segments);
+    if (val !== undefined) writeDotted(nextConfig, segments, val);
+  }
+}
+
+function applyDetachedTrigger(
+  next: FeedProviderDef,
+  inherited: FeedProviderDef,
+  effective: FeedProviderDef,
+  provenance: ResolvedView["provenance"] | undefined,
+  resetTrigger: boolean,
+) {
+  const triggerProv = provenance?.trigger;
+  if (triggerProv?.source === "preset" || (resetTrigger && triggerProv?.inherited_from === "preset")) {
+    const presetTrigger = inherited.trigger ?? effective.trigger;
+    if (presetTrigger !== undefined) next.trigger = structuredClone(presetTrigger);
+  } else if (resetTrigger) {
+    delete next.trigger;
+  }
 }
 
 function buildDetachedProviderBase(opts: {
@@ -2539,48 +2593,51 @@ function buildDetachedProviderBase(opts: {
     (p) => p.source === "preset" || p.inherited_from === "preset",
   );
   if (presetProblem && !hasPresetProvenance) {
-    const next: FeedProviderDef = {
-      ...stored,
-      preset: null,
-      config: structuredClone(asRecord(effective.config)),
-    };
+    const next: FeedProviderDef = { ...stored, preset: null, config: structuredClone(asRecord(effective.config)) };
     if (effective.trigger !== undefined) next.trigger = structuredClone(effective.trigger);
     return next;
   }
 
   const resetSet = new Set(resetConfig ?? []);
   const nextConfig = structuredClone(asRecord(stored.config));
-  for (const key of resetSet) {
-    Reflect.deleteProperty(nextConfig, key);
-  }
+  for (const key of resetSet) Reflect.deleteProperty(nextConfig, key);
+  materializePresetLeaves(nextConfig, asRecord(inherited.config), asRecord(effective.config), provenance, resetSet);
 
-  const inheritedConfig = asRecord(inherited.config);
-  const effectiveConfig = asRecord(effective.config);
-  for (const [path, prov] of Object.entries(provenance ?? {})) {
-    if (!path.startsWith("config.")) continue;
-    const segments = path.slice("config.".length).split(".");
-    const topKey = segments[0];
-    if (!topKey) continue;
-    const needsPresetLeaf =
-      prov.source === "preset" || (resetSet.has(topKey) && prov.inherited_from === "preset");
-    if (!needsPresetLeaf) continue;
-    const val = readDotted(inheritedConfig, segments) ?? readDotted(effectiveConfig, segments);
-    if (val !== undefined) writeDotted(nextConfig, segments, val);
-  }
-
-  const next: FeedProviderDef = {
-    ...stored,
-    preset: null,
-    config: nextConfig,
-  };
-  const triggerProv = provenance?.trigger;
-  if (triggerProv?.source === "preset" || (resetTrigger && triggerProv?.inherited_from === "preset")) {
-    const presetTrigger = inherited.trigger ?? effective.trigger;
-    if (presetTrigger !== undefined) next.trigger = structuredClone(presetTrigger);
-  } else if (resetTrigger) {
-    delete next.trigger;
-  }
+  const next: FeedProviderDef = { ...stored, preset: null, config: nextConfig };
+  applyDetachedTrigger(next, inherited, effective, provenance, resetTrigger);
   return next;
+}
+
+function buildProviderSaveBody(opts: {
+  baseStored: FeedProviderDef;
+  liveInherited: FeedProviderDef;
+  activeProvider: FeedProviderDef;
+  resolved: ResolvedView;
+  draft: ProviderSettingsDraft;
+  triggerDirty: boolean;
+}): FeedProviderDef {
+  const { baseStored, liveInherited, activeProvider, resolved, draft, triggerDirty } = opts;
+  const saveTarget = draft.detached
+    ? buildDetachedProviderBase({
+        stored: baseStored,
+        inherited: liveInherited,
+        effective: activeProvider,
+        provenance: resolved.provenance,
+        presetProblem: resolved.preset_problem,
+        resetConfig: draft.source?.resetConfig,
+        resetTrigger: Boolean(draft.trigger?.resetToDefault),
+      })
+    : baseStored;
+  const sourceForApply = draft.detached && draft.source ? { ...draft.source, resetConfig: undefined } : (draft.source ?? {});
+  const mine = applySource(saveTarget, sourceForApply);
+  if (draft.name !== undefined) mine.name = draft.name.trim();
+  if (draft.enabled !== undefined) mine.enabled = draft.enabled;
+  if (draft.trigger?.resetToDefault && !draft.detached) {
+    delete mine.trigger;
+  } else if (triggerDirty && !(draft.detached && draft.trigger?.resetToDefault)) {
+    mine.trigger = buildProviderTrigger(activeProvider.trigger, draft.trigger);
+  }
+  return mine;
 }
 
 function ProviderSettingsForm({
@@ -2676,6 +2733,41 @@ function ProviderSettingsForm({
     void qc.invalidateQueries({ queryKey: qk.config("feed-providers") });
   }
 
+  async function handleSaveFailure(e: unknown, base: IntentBaseline<FeedProviderDef>, mine: FeedProviderDef) {
+    if (e instanceof IntentConflictError) {
+      onSettingsStateChange((prev) => ({
+        ...prev,
+        conflict: nextIntentConflict(prev.conflict, {
+          current: e.current,
+          currentStored: e.currentStored as FeedProviderDef,
+          currentRevision: e.currentRevision,
+          fields: e.fields,
+        }),
+      }));
+      return;
+    }
+    if (isIntentChangedError(e)) {
+      const latest = await fetchProviderResolved(provider.id).catch(() => null);
+      onSettingsStateChange((prev) => ({
+        ...prev,
+        conflict: resolveIntentChangedConflict({
+          kind: "provider",
+          base,
+          mine,
+          latest,
+          fallbackView: resolved,
+          prev: prev.conflict,
+        }),
+      }));
+      return;
+    }
+    const feedback = mapWriteError(e);
+    patchSettings({
+      serverErrors: Object.keys(feedback.fields).length > 0 ? feedback.fields : {},
+      saveError: feedback.message,
+    });
+  }
+
   async function handleSave(reviewed: IntentConflict<FeedProviderDef> | null) {
     patchSettings({ saveError: "", serverErrors: {} });
     const validationErrors: Record<string, string> = {
@@ -2696,29 +2788,9 @@ function ProviderSettingsForm({
     const base = editSnapshot?.base ?? { stored: liveStored, revision: resolved.revision ?? null };
     let mine: FeedProviderDef;
     try {
-      const saveTarget = draft.detached
-        ? buildDetachedProviderBase({
-            stored: base.stored,
-            inherited: liveInherited,
-            effective: activeProvider,
-            provenance: resolved.provenance,
-            presetProblem: resolved.preset_problem,
-            resetConfig: draft.source?.resetConfig,
-            resetTrigger: Boolean(draft.trigger?.resetToDefault),
-          })
-        : base.stored;
-      const sourceForApply = draft.detached && draft.source ? { ...draft.source, resetConfig: undefined } : (draft.source ?? {});
-      mine = applySource(saveTarget, sourceForApply);
-      if (draft.name !== undefined) mine.name = draft.name.trim();
-      if (draft.enabled !== undefined) mine.enabled = draft.enabled;
-      if (draft.trigger?.resetToDefault && !draft.detached) {
-        delete mine.trigger;
-      } else if (triggerDirty && !(draft.detached && draft.trigger?.resetToDefault)) {
-        mine.trigger = buildProviderTrigger(activeProvider.trigger, draft.trigger);
-      }
+      mine = buildProviderSaveBody({ baseStored: base.stored, liveInherited, activeProvider, resolved, draft, triggerDirty });
     } catch (e) {
-      const feedback = mapWriteError(e);
-      patchSettings({ saveError: feedback.message });
+      patchSettings({ saveError: mapWriteError(e).message });
       return;
     }
     try {
@@ -2731,44 +2803,11 @@ function ProviderSettingsForm({
         body: mine,
         compose: () => composeProviderSettingsSave(provider.id, base, mine, reviewed),
       });
-      if (sourceEdited) {
-        onSourceEdited();
-      }
+      if (sourceEdited) onSourceEdited();
       resetForm();
       notify("Provider saved");
     } catch (e) {
-      if (e instanceof IntentConflictError) {
-        onSettingsStateChange((prev) => ({
-          ...prev,
-          conflict: nextIntentConflict(prev.conflict, {
-            current: e.current,
-            currentStored: e.currentStored as FeedProviderDef,
-            currentRevision: e.currentRevision,
-            fields: e.fields,
-          }),
-        }));
-        return;
-      }
-      if (isIntentChangedError(e)) {
-        const latest = await fetchProviderResolved(provider.id).catch(() => null);
-        onSettingsStateChange((prev) => ({
-          ...prev,
-          conflict: resolveIntentChangedConflict({
-            kind: "provider",
-            base,
-            mine,
-            latest,
-            fallbackView: resolved,
-            prev: prev.conflict,
-          }),
-        }));
-        return;
-      }
-      const feedback = mapWriteError(e);
-      patchSettings({
-        serverErrors: Object.keys(feedback.fields).length > 0 ? feedback.fields : {},
-        saveError: feedback.message,
-      });
+      await handleSaveFailure(e, base, mine);
     }
   }
 

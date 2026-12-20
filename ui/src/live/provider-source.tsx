@@ -147,6 +147,15 @@ function effectiveFieldValue(saved: Record<string, unknown>, draft: SourceDraft,
   return typeof raw === "string" || typeof raw === "number" ? String(raw).trim() : "";
 }
 
+const REQUIRED_SOURCE_FIELDS: Record<string, readonly { key: Field; message: string }[]> = {
+  http: [{ key: "url", message: "Enter a download URL." }],
+  misp: [{ key: "url", message: "Enter a MISP base URL." }],
+  github: [
+    { key: "owner", message: "Enter a repository owner." },
+    { key: "repo", message: "Enter a repository name." },
+  ],
+};
+
 export function validateProviderSourceDraft(
   moduleId: string | undefined,
   provider: FeedProviderDef,
@@ -161,33 +170,38 @@ export function validateProviderSourceDraft(
   const errors: Record<string, string> = {};
   const saved = asRecord(provider.config);
 
-  const checkRequired = (key: Field) => requireFields || draft.config?.[key] !== undefined;
-
-  if (moduleId === "http" && checkRequired("url") && !effectiveFieldValue(saved, draft, "url")) {
-    errors["config.url"] = "Enter a download URL.";
-  }
-  if (moduleId === "misp") {
-    if (checkRequired("url") && !effectiveFieldValue(saved, draft, "url")) {
-      errors["config.url"] = "Enter a MISP base URL.";
-    }
-    const types = draft.misp?.types ?? savedMispTypes(saved);
-    if (types.length === 0) {
-      errors["config.types"] = "Select at least one MISP attribute type.";
+  for (const rule of REQUIRED_SOURCE_FIELDS[moduleId ?? ""] ?? []) {
+    const shouldCheck = requireFields || draft.config?.[rule.key] !== undefined;
+    if (shouldCheck && !effectiveFieldValue(saved, draft, rule.key)) {
+      errors[`config.${rule.key}`] = rule.message;
     }
   }
-  if (moduleId === "github") {
-    if (checkRequired("owner") && !effectiveFieldValue(saved, draft, "owner")) {
-      errors["config.owner"] = "Enter a repository owner.";
-    }
-    if (checkRequired("repo") && !effectiveFieldValue(saved, draft, "repo")) {
-      errors["config.repo"] = "Enter a repository name.";
-    }
+  if (moduleId === "misp" && (draft.misp?.types ?? savedMispTypes(saved)).length === 0) {
+    errors["config.types"] = "Select at least one MISP attribute type.";
   }
 
-  const selectedProxy = draft.proxy ?? provider.proxy ?? "";
-  const proxyError = coreProxyProblem(selectedProxy, proxies ?? [], proxiesConfirmed);
+  const proxyError = coreProxyProblem(draft.proxy ?? provider.proxy ?? "", proxies ?? [], proxiesConfirmed);
   if (proxyError) errors.proxy = proxyError;
   return errors;
+}
+
+function hasSourceConfigEdits(draft: SourceDraft): boolean {
+  return (
+    Boolean(draft.config && Object.keys(draft.config).length > 0) ||
+    Boolean(draft.resetConfig && draft.resetConfig.length > 0) ||
+    Boolean(draft.misp && Object.keys(draft.misp).length > 0) ||
+    draft.headers !== undefined
+  );
+}
+
+function applyMispEdits(changes: Record<string, unknown>, misp: MispDraft | undefined) {
+  if (!misp) return;
+  if (misp.types !== undefined) {
+    if (misp.types.length === 0) throw new Error("Select at least one MISP attribute type.");
+    changes.types = [...misp.types];
+  }
+  if (misp.to_ids_only !== undefined) changes.to_ids_only = misp.to_ids_only;
+  if (misp.published_only !== undefined) changes.published_only = misp.published_only;
 }
 
 // Apply only edits to Core's latest stored intent. A preset's effective URL, branch
@@ -197,33 +211,14 @@ export function applySource(stored: FeedProviderDef, draft: SourceDraft): FeedPr
   const next = { ...stored };
   if (route.proxy !== undefined) next.proxy = route.proxy || null;
   if (route.trust_store !== undefined) next.trust_store = route.trust_store || null;
-  const hasConfigEdits =
-    Boolean(config && Object.keys(config).length > 0) ||
-    Boolean(resetConfig && resetConfig.length > 0) ||
-    Boolean(misp && Object.keys(misp).length > 0) ||
-    headers !== undefined;
+  if (!hasSourceConfigEdits(draft)) return next;
 
-  if (hasConfigEdits) {
-    const changes = { ...asRecord(stored.config) };
-    for (const key of resetConfig ?? []) {
-      Reflect.deleteProperty(changes, key);
-    }
-    for (const [key, raw] of Object.entries(config ?? {})) {
-      changes[key] = configValue(key, raw);
-    }
-    if (misp?.types !== undefined) {
-      if (misp.types.length === 0) {
-        throw new Error("Select at least one MISP attribute type.");
-      }
-      changes.types = [...misp.types];
-    }
-    if (misp?.to_ids_only !== undefined) changes.to_ids_only = misp.to_ids_only;
-    if (misp?.published_only !== undefined) changes.published_only = misp.published_only;
-    if (headers) {
-      changes.headers = merge3(headers.base, headerMap(headers.rows), asRecord(changes.headers));
-    }
-    next.config = changes;
-  }
+  const changes = { ...asRecord(stored.config) };
+  for (const key of resetConfig ?? []) Reflect.deleteProperty(changes, key);
+  for (const [key, raw] of Object.entries(config ?? {})) changes[key] = configValue(key, raw);
+  applyMispEdits(changes, misp);
+  if (headers) changes.headers = merge3(headers.base, headerMap(headers.rows), asRecord(changes.headers));
+  next.config = changes;
   return next;
 }
 
@@ -347,7 +342,7 @@ function CredentialSelect({
       onChangeValue("", activeScheme);
       return;
     }
-    if (savedRef && value === savedRef.name && activeScheme === savedRef.scheme) {
+    if (value === savedRef?.name && activeScheme === savedRef.scheme) {
       onChangeValue(asString(original), activeScheme);
       return;
     }
