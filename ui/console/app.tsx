@@ -1030,8 +1030,14 @@ function App() {
       window.removeEventListener("beforeunload", beforeUnload);
     };
   });
+  const initialLoad = useRef(true);
   useEffect(() => {
     document.title = (signedOut ? "Signed out" : pages[page]) + " · Picket";
+    // Leave the first Tab for Skip to content on a direct link. Focus the panel on navigation.
+    if (initialLoad.current) {
+      initialLoad.current = false;
+      return;
+    }
     if (panel.current) {
       panel.current.scrollTop = 0;
       if (create) panel.current.querySelector("input")?.focus();
