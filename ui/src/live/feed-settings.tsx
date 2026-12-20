@@ -293,7 +293,7 @@ export interface FeedPolicyLayers {
 
 export interface FeedSettingsValidationOptions {
   format: FeedFormat | undefined;
-  savedFormat?: FeedFormat | undefined;
+  savedFormat?: FeedFormat;
   isManual: boolean;
   applicable?: FeedStatus["applicable"];
   formatInfo?: FormatInfo;
@@ -376,6 +376,29 @@ export interface PolicyApplicability {
   reason?: string;
 }
 
+function resolvePolicyApplicability(
+  spec: RulePolicySpec,
+  format: FeedFormat | undefined,
+  savedApp: FeedStatus["applicable"] | undefined,
+  modeChanged: boolean,
+  formatInfo: FormatInfo | undefined,
+  governingMode: Mode,
+): PolicyApplicability | null {
+  const path = `rule_policy.${spec.key}`;
+  if (!formatSupportsPolicy(format, spec.key, formatInfo)) {
+    return savedApp && !modeChanged && savedApp[path]?.applies ? { spec, applies: true } : null;
+  }
+  if (savedApp && !modeChanged && Object.hasOwn(savedApp, path)) {
+    const entry = savedApp[path];
+    return { spec, applies: Boolean(entry?.applies), reason: entry?.reason ?? undefined };
+  }
+  if (governingMode === "drop") {
+    const ruleName = spec.governs === "browser" ? "browser" : "DNS";
+    return { spec, applies: false, reason: `The feed drops its ${ruleName} rules` };
+  }
+  return { spec, applies: true };
+}
+
 export function policyApplicabilityForFeed(
   format: FeedFormat | undefined,
   layers: FeedPolicyLayers,
@@ -390,30 +413,15 @@ export function policyApplicabilityForFeed(
   };
   const out: PolicyApplicability[] = [];
   for (const spec of RULE_POLICY_SPECS) {
-    const modeChanged = draft.modes?.[spec.governs] !== undefined;
-    const path = `rule_policy.${spec.key}`;
-    if (!formatSupportsPolicy(format, spec.key, options.formatInfo)) {
-      if (savedApp && !modeChanged && savedApp[path]?.applies) {
-        out.push({ spec, applies: true });
-      }
-      continue;
-    }
-    if (savedApp && !modeChanged && Object.hasOwn(savedApp, path)) {
-      const entry = savedApp[path];
-      out.push({
-        spec,
-        applies: Boolean(entry?.applies),
-        reason: entry?.reason ?? undefined,
-      });
-      continue;
-    }
-    const governingMode = modeOf(spec.governs);
-    if (governingMode === "drop") {
-      const ruleName = spec.governs === "browser" ? "browser" : "DNS";
-      out.push({ spec, applies: false, reason: `The feed drops its ${ruleName} rules` });
-    } else {
-      out.push({ spec, applies: true });
-    }
+    const entry = resolvePolicyApplicability(
+      spec,
+      format,
+      savedApp,
+      draft.modes?.[spec.governs] !== undefined,
+      options.formatInfo,
+      modeOf(spec.governs),
+    );
+    if (entry) out.push(entry);
   }
   return out;
 }
@@ -675,6 +683,16 @@ function applyModesDraft(
   return touched ? pruneEmpty(next) : stored;
 }
 
+function updateOptionalSection<K extends "format_options" | "rule_policy" | "update_gates" | "modes">(
+  target: FeedDef,
+  key: K,
+  prevValue: FeedDef[K],
+  nextValue: FeedDef[K],
+): FeedDef {
+  if (nextValue === prevValue) return target;
+  return nextValue === undefined ? omitKey(target, key) : { ...target, [key]: nextValue };
+}
+
 /**
  * Applies only the fields edited or reset in `draft` onto `stored`, preserving all untouched
  * stored overrides (including `rule_policy`, explicit `null` overrides, and untouched gates/modes)
@@ -695,31 +713,17 @@ export function applyFeedSettingsDraft(
   const effectiveFormat = draft.format ?? options.format;
   const allowDomainsAs = domainsAsApplies(effectiveFormat, options.applicable, options.formatInfo, options.savedFormat);
   const nextFormatOptions = applyFormatOptionsDraft(stored.format_options, draft, allowDomainsAs, formatChanged);
-  if (nextFormatOptions !== stored.format_options) {
-    next =
-      nextFormatOptions === undefined
-        ? omitKey(next, "format_options")
-        : { ...next, format_options: nextFormatOptions };
-  }
+  next = updateOptionalSection(next, "format_options", stored.format_options, nextFormatOptions);
 
   const nextRulePolicy = applyRulePolicyDraft(stored.rule_policy, draft.rulePolicy);
-  if (nextRulePolicy !== stored.rule_policy) {
-    next =
-      nextRulePolicy === undefined
-        ? omitKey(next, "rule_policy")
-        : { ...next, rule_policy: nextRulePolicy };
-  }
+  next = updateOptionalSection(next, "rule_policy", stored.rule_policy, nextRulePolicy);
 
   const nextGates = applyUpdateGatesDraft(stored.update_gates, draft.gates, options.isManual);
-  if (nextGates !== stored.update_gates) {
-    next = nextGates === undefined ? omitKey(next, "update_gates") : { ...next, update_gates: nextGates };
-  }
+  next = updateOptionalSection(next, "update_gates", stored.update_gates, nextGates);
 
   const modeKeys = applicableModesForFeed(effectiveFormat, options.applicable, options.formatInfo, options.savedFormat);
   const nextModes = applyModesDraft(stored.modes, draft.modes, modeKeys);
-  if (nextModes !== stored.modes) {
-    next = nextModes === undefined ? omitKey(next, "modes") : { ...next, modes: nextModes };
-  }
+  next = updateOptionalSection(next, "modes", stored.modes, nextModes);
 
   return next;
 }
@@ -1634,6 +1638,9 @@ function FeedDeleteSection({
   }
 
   const bundleNames = affectedBundles.map((b) => escapeControl(b.name || b.id)).join(", ");
+  const bundleNoun = affectedBundles.length === 1 ? "bundle" : "bundles";
+  const profileNoun = affectedProfiles.length === 1 ? "profile" : "profiles";
+  const profileSuffix = profilesQuery.data ? ` Affects ${fmt(affectedProfiles.length)} ${profileNoun}.` : "";
 
   return (
     <QuickActions>
@@ -1656,11 +1663,7 @@ function FeedDeleteSection({
         )}
         {affectedBundles.length > 0 ? (
           <p>
-            It will be removed from {fmt(affectedBundles.length)}{" "}
-            {affectedBundles.length === 1 ? "bundle" : "bundles"}: {bundleNames}.
-            {profilesQuery.data
-              ? ` Affects ${fmt(affectedProfiles.length)} ${affectedProfiles.length === 1 ? "profile" : "profiles"}.`
-              : ""}
+            It will be removed from {fmt(affectedBundles.length)} {bundleNoun}: {bundleNames}.{profileSuffix}
           </p>
         ) : (
           <p>Not used by any bundle.</p>

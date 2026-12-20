@@ -209,25 +209,48 @@ function CreateManualFeedPanel({ go }: Readonly<{ go: Go }>) {
   );
 }
 
+function defaultPolicyOptionsForFormat(format: FeedFormat): readonly string[] {
+  if (format === "adblock") return ["redirects", "client_rules", "browser_changes"];
+  if (format === "hosts") return ["redirects"];
+  return [];
+}
+
+interface ImportQueryOptions {
+  generatedId: string;
+  name: string;
+  format: FeedFormat;
+  domainsAs?: "exact" | "subdomains";
+  strictHostnames?: boolean;
+  redirects?: PolicyOption;
+  clientRules?: PolicyOption;
+  browserChanges?: PolicyOption;
+  policyOptions?: readonly string[];
+  category: Category;
+  categoryTouched?: boolean;
+  replace: boolean;
+  baseVersion?: string;
+}
+
+function applyBareListQueryFields(
+  query: Record<string, string | boolean | undefined>,
+  opts: ImportQueryOptions,
+) {
+  query.format = opts.format;
+  if (opts.format === "plain" && opts.domainsAs) query.domains_as = opts.domainsAs;
+  if (opts.strictHostnames) query.strict_hostnames = true;
+  const supportedPolicies = opts.policyOptions ?? defaultPolicyOptionsForFormat(opts.format);
+  if (supportedPolicies.includes("redirects") && opts.redirects === "drop") query.redirects = "drop";
+  if (supportedPolicies.includes("client_rules") && opts.clientRules === "drop") query.client_rules = "drop";
+  if (supportedPolicies.includes("browser_changes") && opts.browserChanges === "drop") {
+    query.browser_changes = "drop";
+  }
+}
+
 export function buildImportQuery(
   feed: (FeedDef & { id: string }) | undefined,
   kind: ReturnType<typeof inspectImport>["kind"],
   declared: ReturnType<typeof inspectImport>["declared"] | undefined,
-  opts: {
-    generatedId: string;
-    name: string;
-    format: FeedFormat;
-    domainsAs?: "exact" | "subdomains";
-    strictHostnames?: boolean;
-    redirects?: PolicyOption;
-    clientRules?: PolicyOption;
-    browserChanges?: PolicyOption;
-    policyOptions?: readonly string[];
-    category: Category;
-    categoryTouched?: boolean;
-    replace: boolean;
-    baseVersion?: string;
-  },
+  opts: ImportQueryOptions,
 ): ImportFeedQuery {
   if (feed) {
     return {
@@ -242,30 +265,12 @@ export function buildImportQuery(
   const hasExplicitId = isExport || Boolean(declared?.id?.trim());
   const sendFormat = isBareList && !declared?.format;
   const sendCategory = !declared?.category && (!declares || Boolean(opts.categoryTouched));
-  const supportedPolicies = opts.policyOptions ?? (
-    opts.format === "adblock"
-      ? ["redirects", "client_rules", "browser_changes"]
-      : opts.format === "hosts"
-        ? ["redirects"]
-        : []
-  );
-  return {
-    ...(trimmedName ? { name: trimmedName } : {}),
-    ...(!hasExplicitId ? { id: opts.generatedId } : {}),
-    ...(sendFormat ? { format: opts.format } : {}),
-    ...(sendFormat && opts.format === "plain" && opts.domainsAs ? { domains_as: opts.domainsAs } : {}),
-    ...(sendFormat && opts.strictHostnames ? { strict_hostnames: true } : {}),
-    ...(sendFormat && supportedPolicies.includes("redirects") && opts.redirects === "drop"
-      ? { redirects: "drop" }
-      : {}),
-    ...(sendFormat && supportedPolicies.includes("client_rules") && opts.clientRules === "drop"
-      ? { client_rules: "drop" }
-      : {}),
-    ...(sendFormat && supportedPolicies.includes("browser_changes") && opts.browserChanges === "drop"
-      ? { browser_changes: "drop" }
-      : {}),
-    ...(sendCategory ? { category: opts.category } : {}),
-  };
+  const query: Record<string, string | boolean | undefined> = {};
+  if (trimmedName) query.name = trimmedName;
+  if (!hasExplicitId) query.id = opts.generatedId;
+  if (sendFormat) applyBareListQueryFields(query, opts);
+  if (sendCategory) query.category = opts.category;
+  return query;
 }
 
 function importStatusText(reading: boolean, source: ImportSourceValue): string | null {
@@ -275,6 +280,130 @@ function importStatusText(reading: boolean, source: ImportSourceValue): string |
   const suffix = source.info.partial ? " (full metadata will be checked on import)" : "";
   if (source.file) return `Detected input: ${label} (${escapeControl(source.file.name)})${suffix}`;
   return `Detected input: ${label}${suffix}`;
+}
+
+const IMPORT_POLICY_CHOICES = [
+  { value: "keep", label: "Keep" },
+  { value: "drop", label: "Drop" },
+];
+
+function BareListImportOptions({
+  format,
+  onFormatChange,
+  domainsAs,
+  onDomainsAsChange,
+  strictHostnames,
+  onStrictHostnamesChange,
+  supportedPolicyOptions,
+  redirects,
+  onRedirectsChange,
+  clientRules,
+  onClientRulesChange,
+  browserChanges,
+  onBrowserChangesChange,
+}: Readonly<{
+  format: FeedFormat;
+  onFormatChange: (next: FeedFormat) => void;
+  domainsAs: "exact" | "subdomains";
+  onDomainsAsChange: (next: "exact" | "subdomains") => void;
+  strictHostnames: boolean;
+  onStrictHostnamesChange: (next: boolean) => void;
+  supportedPolicyOptions: readonly string[];
+  redirects: PolicyOption;
+  onRedirectsChange: (next: PolicyOption) => void;
+  clientRules: PolicyOption;
+  onClientRulesChange: (next: PolicyOption) => void;
+  browserChanges: PolicyOption;
+  onBrowserChangesChange: (next: PolicyOption) => void;
+}>) {
+  return (
+    <>
+      <div className="field">
+        <span>Format (for plain list files)</span>
+        <Choice
+          label="Import format"
+          value={format}
+          options={FORMAT_OPTIONS}
+          onChange={(v) => onFormatChange(v as FeedFormat)}
+        />
+      </div>
+      {format === "plain" && (
+        <div className="field">
+          <span>Domain matching</span>
+          <Choice
+            label="Import domain matching"
+            value={domainsAs}
+            options={[
+              { value: "exact", label: DOMAINS_AS.exact?.label ?? "The name itself" },
+              { value: "subdomains", label: DOMAINS_AS.subdomains?.label ?? "The name and its subdomains" },
+            ]}
+            onChange={(v) => onDomainsAsChange(v as "exact" | "subdomains")}
+          />
+        </div>
+      )}
+      <Toggle
+        label="Strict hostnames"
+        help="Require valid IDNA2008 hostname literals when parsing entries."
+        value={strictHostnames}
+        onChange={onStrictHostnamesChange}
+      />
+      {supportedPolicyOptions.includes("redirects") && (
+        <div className="field">
+          <span>Redirects</span>
+          <Choice
+            label="Import redirects policy"
+            value={redirects}
+            options={IMPORT_POLICY_CHOICES}
+            onChange={(v) => onRedirectsChange(v as PolicyOption)}
+          />
+        </div>
+      )}
+      {supportedPolicyOptions.includes("client_rules") && (
+        <div className="field">
+          <span>Client-specific rules</span>
+          <Choice
+            label="Import client-specific rules policy"
+            value={clientRules}
+            options={IMPORT_POLICY_CHOICES}
+            onChange={(v) => onClientRulesChange(v as PolicyOption)}
+          />
+        </div>
+      )}
+      {supportedPolicyOptions.includes("browser_changes") && (
+        <div className="field">
+          <span>Browser scriptlets and changes</span>
+          <Choice
+            label="Import browser changes policy"
+            value={browserChanges}
+            options={IMPORT_POLICY_CHOICES}
+            onChange={(v) => onBrowserChangesChange(v as PolicyOption)}
+          />
+        </div>
+      )}
+    </>
+  );
+}
+
+function resolveCurrentMispType(
+  feed: FeedDef | undefined,
+  runMispType: string | null | undefined,
+  currentFileContent: string | undefined,
+): string | undefined {
+  if (feed?.format !== "misp-warninglist") return undefined;
+  if (runMispType) return runMispType;
+  if (!currentFileContent) return undefined;
+  return inspectImport(currentFileContent.slice(0, HEAD_BYTES), currentFileContent.length <= HEAD_BYTES).declared?.misp_type;
+}
+
+function importPanelVisibility(feed: FeedDef | undefined, info: ImportSourceValue["info"]) {
+  if (feed) return { showBareListOptions: false, showCategoryChoice: false };
+  if (!info) return { showBareListOptions: true, showCategoryChoice: true };
+  const declares = declaresSettings(info.kind);
+  const isMisp = info.kind === "misp-export" || info.kind === "misp-list";
+  return {
+    showBareListOptions: !declares && !isMisp,
+    showCategoryChoice: !declares && !info.declared?.category,
+  };
 }
 
 function ImportFeedPanel({
@@ -321,31 +450,18 @@ function ImportFeedPanel({
 
   const runMispType = mispStatusQuery.data?.latest_run?.parse?.misp_type;
   const currentFileContent = fileQuery.data?.content;
-  const currentMispType = useMemo(() => {
-    if (feed?.format !== "misp-warninglist") return undefined;
-    if (runMispType) return runMispType;
-    if (currentFileContent) {
-      return inspectImport(currentFileContent.slice(0, HEAD_BYTES), currentFileContent.length <= HEAD_BYTES).declared?.misp_type;
-    }
-    return undefined;
-  }, [feed?.format, runMispType, currentFileContent]);
+  const currentMispType = useMemo(
+    () => resolveCurrentMispType(feed, runMispType, currentFileContent),
+    [feed, runMispType, currentFileContent],
+  );
 
   const previewMismatch = useMemo(
     () => (source.info ? importMismatch(source.info.declared, feed, currentMispType) : null),
     [source.info, feed, currentMispType],
   );
-  const previewDeclares = Boolean(source.info && declaresSettings(source.info.kind));
-  const previewIsMisp = source.info?.kind === "misp-export" || source.info?.kind === "misp-list";
-  const showBareListOptions = !feed && (!source.info || (!previewDeclares && !previewIsMisp));
-  const showCategoryChoice = !feed && (!source.info || (!previewDeclares && !source.info.declared?.category));
+  const { showBareListOptions, showCategoryChoice } = importPanelVisibility(feed, source.info);
   const selectedFormatInfo = formatsQuery.data?.find((f) => f.format === format);
-  const supportedPolicyOptions = selectedFormatInfo?.policy_options ?? (
-    format === "adblock"
-      ? ["redirects", "client_rules", "browser_changes"]
-      : format === "hosts"
-        ? ["redirects"]
-        : []
-  );
+  const supportedPolicyOptions = selectedFormatInfo?.policy_options ?? defaultPolicyOptionsForFormat(format);
 
   function invalidateSource() {
     choiceRef.current += 1;
@@ -524,79 +640,21 @@ function ImportFeedPanel({
             <input value={name} maxLength={100} onChange={(e) => setName(e.target.value)} placeholder="Imported list" />
           </label>
           {showBareListOptions && (
-            <>
-              <div className="field">
-                <span>Format (for plain list files)</span>
-                <Choice
-                  label="Import format"
-                  value={format}
-                  options={FORMAT_OPTIONS}
-                  onChange={(v) => setFormat(v as FeedFormat)}
-                />
-              </div>
-              {format === "plain" && (
-                <div className="field">
-                  <span>Domain matching</span>
-                  <Choice
-                    label="Import domain matching"
-                    value={domainsAs}
-                    options={[
-                      { value: "exact", label: DOMAINS_AS.exact?.label ?? "The name itself" },
-                      { value: "subdomains", label: DOMAINS_AS.subdomains?.label ?? "The name and its subdomains" },
-                    ]}
-                    onChange={(v) => setDomainsAs(v as "exact" | "subdomains")}
-                  />
-                </div>
-              )}
-              <Toggle
-                label="Strict hostnames"
-                help="Require valid IDNA2008 hostname literals when parsing entries."
-                value={strictHostnames}
-                onChange={setStrictHostnames}
-              />
-              {supportedPolicyOptions.includes("redirects") && (
-                <div className="field">
-                  <span>Redirects</span>
-                  <Choice
-                    label="Import redirects policy"
-                    value={redirects}
-                    options={[
-                      { value: "keep", label: "Keep" },
-                      { value: "drop", label: "Drop" },
-                    ]}
-                    onChange={(v) => setRedirects(v as PolicyOption)}
-                  />
-                </div>
-              )}
-              {supportedPolicyOptions.includes("client_rules") && (
-                <div className="field">
-                  <span>Client-specific rules</span>
-                  <Choice
-                    label="Import client-specific rules policy"
-                    value={clientRules}
-                    options={[
-                      { value: "keep", label: "Keep" },
-                      { value: "drop", label: "Drop" },
-                    ]}
-                    onChange={(v) => setClientRules(v as PolicyOption)}
-                  />
-                </div>
-              )}
-              {supportedPolicyOptions.includes("browser_changes") && (
-                <div className="field">
-                  <span>Browser scriptlets and changes</span>
-                  <Choice
-                    label="Import browser changes policy"
-                    value={browserChanges}
-                    options={[
-                      { value: "keep", label: "Keep" },
-                      { value: "drop", label: "Drop" },
-                    ]}
-                    onChange={(v) => setBrowserChanges(v as PolicyOption)}
-                  />
-                </div>
-              )}
-            </>
+            <BareListImportOptions
+              format={format}
+              onFormatChange={setFormat}
+              domainsAs={domainsAs}
+              onDomainsAsChange={setDomainsAs}
+              strictHostnames={strictHostnames}
+              onStrictHostnamesChange={setStrictHostnames}
+              supportedPolicyOptions={supportedPolicyOptions}
+              redirects={redirects}
+              onRedirectsChange={setRedirects}
+              clientRules={clientRules}
+              onClientRulesChange={setClientRules}
+              browserChanges={browserChanges}
+              onBrowserChangesChange={setBrowserChanges}
+            />
           )}
           {showCategoryChoice && (
             <div className="field">
@@ -1062,6 +1120,39 @@ function acceptInFlightReason(accept: string | null | undefined): string | null 
   return null;
 }
 
+function checkProviderDisabledReason(feed: FeedDef, status: FeedStatus | undefined): string | undefined {
+  if (feed.enabled === false) {
+    return "Enable this feed in Settings before checking its provider.";
+  }
+  if (status?.paused_until) {
+    return `Provider checks are paused until ${escapeControl(status.paused_until)}.`;
+  }
+  return undefined;
+}
+
+function PendingCheckProviderControl({
+  disabledReason,
+  pending,
+  onCheck,
+}: Readonly<{
+  disabledReason: string | undefined;
+  pending: boolean;
+  onCheck: () => void;
+}>) {
+  if (disabledReason) {
+    return (
+      <UnavailableAction reason={disabledReason}>
+        <RefreshCw size={14} /> Check provider now
+      </UnavailableAction>
+    );
+  }
+  return (
+    <button type="button" className="action secondary" disabled={pending} onClick={onCheck}>
+      <RefreshCw size={14} /> {pending ? "Checking…" : "Check provider now"}
+    </button>
+  );
+}
+
 function FeedPendingActions({
   feed,
   status,
@@ -1134,12 +1225,7 @@ function FeedPendingActions({
     }
   }
 
-  const checkDisabledReason =
-    feed.enabled === false
-      ? "Enable this feed in Settings before checking its provider."
-      : status?.paused_until
-        ? `Provider checks are paused until ${escapeControl(status.paused_until)}.`
-        : undefined;
+  const checkDisabledReason = checkProviderDisabledReason(feed, status);
 
   return (
     <>
@@ -1199,23 +1285,64 @@ function FeedPendingActions({
             )}
           </Action>
         ))}
-      {canCheckNow &&
-        (checkDisabledReason ? (
-          <UnavailableAction reason={checkDisabledReason}>
-            <RefreshCw size={14} /> Check provider now
-          </UnavailableAction>
-        ) : (
-          <button
-            type="button"
-            className="action secondary"
-            disabled={checkProvider.isPending}
-            onClick={() => void handleCheckProvider()}
-          >
-            <RefreshCw size={14} /> {checkProvider.isPending ? "Checking…" : "Check provider now"}
-          </button>
-        ))}
+      {canCheckNow && (
+        <PendingCheckProviderControl
+          disabledReason={checkDisabledReason}
+          pending={checkProvider.isPending}
+          onCheck={() => void handleCheckProvider()}
+        />
+      )}
     </>
   );
+}
+
+function FeedUsedBundlesSection({
+  bundles,
+  usedBundles,
+  bundlesPending,
+  bundlesError,
+  onRetryBundles,
+  go,
+}: Readonly<{
+  bundles: readonly BundleDef[] | undefined;
+  usedBundles: readonly BundleDef[];
+  bundlesPending: boolean;
+  bundlesError: unknown;
+  onRetryBundles: () => void;
+  go: Go;
+}>) {
+  let body;
+  if (bundlesPending && bundles === undefined) {
+    body = <p className="muted">Loading bundle membership…</p>;
+  } else if (bundlesError != null && bundles === undefined) {
+    body = (
+      <Note
+        severity="warning"
+        title="Could not load bundle membership"
+        action={
+          <button type="button" className="text-link" onClick={onRetryBundles}>
+            Retry
+          </button>
+        }
+      >
+        <p>{errorMessage(bundlesError)}</p>
+      </Note>
+    );
+  } else if (usedBundles.length === 0) {
+    body = <p className="muted">No bundle uses this feed.</p>;
+  } else {
+    body = usedBundles.map((b) => (
+      <LinkRow
+        key={b.id}
+        go={go}
+        page="bundles"
+        id={b.id ?? ""}
+        label={escapeControl(b.name || b.id || "")}
+        meta={b.trial_profile ? "Trial" : (b.purpose ?? "block")}
+      />
+    ));
+  }
+  return <Section title="Bundles using this feed">{body}</Section>;
 }
 
 function FeedOverviewTab({
@@ -1324,36 +1451,14 @@ function FeedOverviewTab({
         <ActiveMatchKindsSection counts={status.active_by_kind} originalSignatures={status.original_signatures} />
       )}
 
-      <Section title="Bundles using this feed">
-        {bundlesPending && bundles === undefined ? (
-          <p className="muted">Loading bundle membership…</p>
-        ) : bundlesError != null && bundles === undefined ? (
-          <Note
-            severity="warning"
-            title="Could not load bundle membership"
-            action={
-              <button type="button" className="text-link" onClick={onRetryBundles}>
-                Retry
-              </button>
-            }
-          >
-            <p>{errorMessage(bundlesError)}</p>
-          </Note>
-        ) : usedBundles.length === 0 ? (
-          <p className="muted">No bundle uses this feed.</p>
-        ) : (
-          usedBundles.map((b) => (
-            <LinkRow
-              key={b.id}
-              go={go}
-              page="bundles"
-              id={b.id ?? ""}
-              label={escapeControl(b.name || b.id || "")}
-              meta={b.trial_profile ? "Trial" : (b.purpose ?? "block")}
-            />
-          ))
-        )}
-      </Section>
+      <FeedUsedBundlesSection
+        bundles={bundles}
+        usedBundles={usedBundles}
+        bundlesPending={bundlesPending}
+        bundlesError={bundlesError}
+        onRetryBundles={onRetryBundles}
+        go={go}
+      />
 
       <DailySummariesSection feedId={feed.id} />
     </>
@@ -1372,6 +1477,21 @@ function blockingReachForRuleType(
       bundleTakesFeedRuleType(b, feed, feed.id, ruleType),
   );
   return ruleReach("block", feed.id, effectiveBundles, [...profiles]);
+}
+
+function FeedEntryRetention({ entry }: Readonly<{ entry: EntryView }>) {
+  if (entry.dropped_at) {
+    return (
+      <div className="under">
+        Left source {timestamp(entry.dropped_at)} ·{" "}
+        {entry.expires_at ? <>expires {timestamp(entry.expires_at)}</> : "kept indefinitely"}
+      </div>
+    );
+  }
+  if (entry.expires_at) {
+    return <div className="under">Expires {timestamp(entry.expires_at)}</div>;
+  }
+  return null;
 }
 
 function FeedEntryRow({
@@ -1408,14 +1528,7 @@ function FeedEntryRow({
           First seen {relativeTime(entry.first_seen_at)}
           {showLastSeen && <> · last seen {relativeTime(entry.last_seen_at)}</>}
         </div>
-        {entry.dropped_at ? (
-          <div className="under">
-            Left source {timestamp(entry.dropped_at)} ·{" "}
-            {entry.expires_at ? <>expires {timestamp(entry.expires_at)}</> : "kept indefinitely"}
-          </div>
-        ) : entry.expires_at ? (
-          <div className="under">Expires {timestamp(entry.expires_at)}</div>
-        ) : null}
+        <FeedEntryRetention entry={entry} />
       </td>
     </tr>
   );
@@ -1494,13 +1607,75 @@ function useFeedExport(feedId: string) {
   return { activeKind, progress, statusMessage, errorState, start, cancel };
 }
 
+type FeedRecordRuleType = "" | "dns" | "ip" | "browser" | "suricata";
+
+function exportProgressMessage(progress: { received: number; total: number | null } | null): string {
+  if (!progress) return "Preparing export…";
+  if (progress.total !== null) {
+    return `Downloaded ${formatBytes(progress.received)} of ${formatBytes(progress.total)}.`;
+  }
+  return `Downloaded ${formatBytes(progress.received)}.`;
+}
+
+function FeedExportStatusBanners({
+  sizeWarning,
+  exporter,
+}: Readonly<{
+  sizeWarning: string | null;
+  exporter: ReturnType<typeof useFeedExport>;
+}>) {
+  const exportBusy = exporter.activeKind !== null;
+  return (
+    <>
+      {sizeWarning && (
+        <Note severity="warning" title="Export exceeds reimport limits">
+          <p>{sizeWarning}</p>
+        </Note>
+      )}
+      {exportBusy && (
+        <Note
+          title={`Exporting ${exporter.activeKind === "json" ? "JSON" : "list"}…`}
+          action={
+            <button type="button" className="text-link" onClick={exporter.cancel}>
+              Cancel export
+            </button>
+          }
+        >
+          <p>{exportProgressMessage(exporter.progress)}</p>
+        </Note>
+      )}
+      {!exportBusy && exporter.statusMessage && <Note>{exporter.statusMessage}</Note>}
+      {exporter.errorState && (
+        <Note
+          severity="warning"
+          title="Export failed"
+          action={
+            <button
+              type="button"
+              className="text-link"
+              onClick={() => {
+                const failedKind = exporter.errorState?.kind;
+                if (failedKind) void exporter.start(failedKind);
+              }}
+            >
+              Retry export
+            </button>
+          }
+        >
+          <p>{exporter.errorState.message}</p>
+        </Note>
+      )}
+    </>
+  );
+}
+
 function SuricataRecordsNotice({
   effectiveRuleType,
   extractedCount,
   originalCount,
   onSelectType,
 }: Readonly<{
-  effectiveRuleType: "" | "dns" | "ip" | "browser" | "suricata";
+  effectiveRuleType: FeedRecordRuleType;
   extractedCount: number;
   originalCount: number;
   onSelectType: (next: "" | "suricata") => void;
@@ -1542,6 +1717,25 @@ function SuricataRecordsNotice({
   );
 }
 
+function feedRecordTypeOptions(isSuricata: boolean) {
+  return [
+    { value: "", label: isSuricata ? "All extracted rules" : "All types" },
+    { value: "dns", label: RULE_TYPE.dns?.label ?? "DNS" },
+    { value: "ip", label: RULE_TYPE.ip?.label ?? "IP" },
+    { value: "browser", label: RULE_TYPE.browser?.label ?? "Browser" },
+    ...(isSuricata ? [{ value: "suricata", label: "Original Suricata signatures" }] : []),
+  ];
+}
+
+function defaultFeedRecordRuleType(
+  isSuricata: boolean,
+  status: FeedStatus | undefined,
+  extractedCount: number,
+  originalCount: number,
+): "" | "suricata" {
+  return isSuricata && status && extractedCount === 0 && originalCount > 0 ? "suricata" : "";
+}
+
 function FeedRecordsTab({
   active,
   feed,
@@ -1566,7 +1760,7 @@ function FeedRecordsTab({
   go: Go;
 }>) {
   const [search, setSearch] = useState("");
-  const [pickedRuleType, setPickedRuleType] = useState<"" | "dns" | "ip" | "browser" | "suricata" | null>(null);
+  const [pickedRuleType, setPickedRuleType] = useState<FeedRecordRuleType | null>(null);
   const [cursorState, setCursorState] = useState<{ key: string; stack: string[] }>({ key: "", stack: [] });
   const [viewMode, setViewMode] = useState<"records" | "lines">("records");
   const [linesDirty, setLinesDirty] = useState(false);
@@ -1574,9 +1768,7 @@ function FeedRecordsTab({
   const isSuricata = feed.format === "suricata";
   const extractedCount = sum(status?.totals);
   const originalCount = status?.original_signatures ?? 0;
-  const autoRuleType: "" | "suricata" =
-    isSuricata && status && extractedCount === 0 && originalCount > 0 ? "suricata" : "";
-  const ruleType = pickedRuleType ?? autoRuleType;
+  const ruleType = pickedRuleType ?? defaultFeedRecordRuleType(isSuricata, status, extractedCount, originalCount);
 
   const isLineEditableManual = !feed.provider && feed.format !== "misp-warninglist";
   const effectiveViewMode = isLineEditableManual ? viewMode : "records";
@@ -1605,9 +1797,19 @@ function FeedRecordsTab({
   const sizeWarning = exportSizeWarning(exportSizeQuery.data);
   const exportBusy = exporter.activeKind !== null;
 
-  function selectRuleType(next: "" | "dns" | "ip" | "browser" | "suricata") {
+  function selectRuleType(next: FeedRecordRuleType) {
     setPickedRuleType(next);
     setCursorState({ key: `${feed.id}\0${next}\0${trimmed}`, stack: [] });
+  }
+
+  function handleToggleViewMode() {
+    if (effectiveViewMode === "lines") {
+      if (linesDirty && !window.confirm("Discard unsaved inline line edits?")) return;
+      setLinesDirty(false);
+      setViewMode("records");
+    } else {
+      setViewMode("lines");
+    }
   }
 
   return (
@@ -1626,30 +1828,12 @@ function FeedRecordsTab({
             small
             label="Record type"
             value={ruleType}
-            onChange={(v) => selectRuleType(v as "" | "dns" | "ip" | "browser" | "suricata")}
-            options={[
-              { value: "", label: isSuricata ? "All extracted rules" : "All types" },
-              { value: "dns", label: RULE_TYPE.dns?.label ?? "DNS" },
-              { value: "ip", label: RULE_TYPE.ip?.label ?? "IP" },
-              { value: "browser", label: RULE_TYPE.browser?.label ?? "Browser" },
-              ...(isSuricata ? [{ value: "suricata", label: "Original Suricata signatures" }] : []),
-            ]}
+            onChange={(v) => selectRuleType(v as FeedRecordRuleType)}
+            options={feedRecordTypeOptions(isSuricata)}
           />
         )}
         {isLineEditableManual && (
-          <button
-            type="button"
-            className="action secondary"
-            onClick={() => {
-              if (effectiveViewMode === "lines") {
-                if (linesDirty && !window.confirm("Discard unsaved inline line edits?")) return;
-                setLinesDirty(false);
-                setViewMode("records");
-              } else {
-                setViewMode("lines");
-              }
-            }}
-          >
+          <button type="button" className="action secondary" onClick={handleToggleViewMode}>
             <Pencil size={14} /> {effectiveViewMode === "lines" ? "Accepted records" : "Edit rules & comments"}
           </button>
         )}
@@ -1687,50 +1871,7 @@ function FeedRecordsTab({
           <p>MISP warning lists are stored as JSON. Use <strong>Edit file</strong> to edit the JSON source.</p>
         </Note>
       )}
-      {sizeWarning && (
-        <Note severity="warning" title="Export exceeds reimport limits">
-          <p>{sizeWarning}</p>
-        </Note>
-      )}
-      {exportBusy && (
-        <Note
-          title={`Exporting ${exporter.activeKind === "json" ? "JSON" : "list"}…`}
-          action={
-            <button type="button" className="text-link" onClick={exporter.cancel}>
-              Cancel export
-            </button>
-          }
-        >
-          <p>
-            {exporter.progress
-              ? exporter.progress.total !== null
-                ? `Downloaded ${formatBytes(exporter.progress.received)} of ${formatBytes(exporter.progress.total)}.`
-                : `Downloaded ${formatBytes(exporter.progress.received)}.`
-              : "Preparing export…"}
-          </p>
-        </Note>
-      )}
-      {!exportBusy && exporter.statusMessage && <Note>{exporter.statusMessage}</Note>}
-      {exporter.errorState && (
-        <Note
-          severity="warning"
-          title="Export failed"
-          action={
-            <button
-              type="button"
-              className="text-link"
-              onClick={() => {
-                const failedKind = exporter.errorState?.kind;
-                if (failedKind) void exporter.start(failedKind);
-              }}
-            >
-              Retry export
-            </button>
-          }
-        >
-          <p>{exporter.errorState.message}</p>
-        </Note>
-      )}
+      <FeedExportStatusBanners sizeWarning={sizeWarning} exporter={exporter} />
 
       {effectiveViewMode === "lines" ? (
         <ManualLinesEditor

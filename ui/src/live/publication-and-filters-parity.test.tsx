@@ -60,7 +60,7 @@ describe("Suricata coverage recovery and Core reason label parity (#1274)", () =
     const coreEntries: [string, string][] = [
       ...(blockMatch?.[1] ?? "").matchAll(/\("([^"]+)",\s*"([^"]+)"\)/g),
     ].map((m) => [m[1]!, m[2]!]);
-    expect(coreEntries.length).toBe(10);
+    expect(coreEntries).toHaveLength(10);
     const uiEntries: [string, string][] = Object.entries(COVERAGE_REASON_LABELS).map(([k, v]) => [
       k,
       v.label.toLowerCase(),

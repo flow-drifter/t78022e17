@@ -544,7 +544,7 @@ function OriginalSignaturesSection({
       </div>
     );
   }
-  if (detail?.rules_file && !rulesUrl) {
+  if (detail?.rules_file) {
     return (
       <div className="suricata-download">
         <strong>Original Suricata signatures (.rules)</strong>
@@ -597,7 +597,7 @@ export function LiveIdsPage({ selectedId, go }: Readonly<{ selectedId?: string; 
       return false;
     }
     const updatedAt = query.state.dataUpdatedAt;
-    if (!pollTrackerRef.current || pollTrackerRef.current.bundleId !== selected.id) {
+    if (pollTrackerRef.current?.bundleId !== selected.id) {
       pollTrackerRef.current = { bundleId: selected.id, count: 0, lastUpdatedAt: updatedAt };
     } else if (updatedAt !== pollTrackerRef.current.lastUpdatedAt) {
       pollTrackerRef.current = {

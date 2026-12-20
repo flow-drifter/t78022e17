@@ -207,6 +207,73 @@ function entityDisplayLabel(
   return escapeControl(id);
 }
 
+function suffixErrorTitle(notFound: boolean, hasItems: boolean): string {
+  if (notFound) return "Bundle no longer available in Core";
+  if (hasItems) return "Could not refresh or load more public suffixes";
+  return "Could not load current public suffixes";
+}
+
+function buildRecordedFacts(
+  bundleLabel: string,
+  feedLabel: string,
+  section: PslSection,
+  recordedSuffixes: number | undefined,
+  recordedRules: number | undefined,
+  addedCount: number | undefined,
+): FactRow[] {
+  const sectionLabel = section === "private" ? "Private public suffixes (PSL private)" : "ICANN public suffixes";
+  const rows: FactRow[] = [
+    { label: "Bundle", value: bundleLabel },
+    { label: "Feed", value: feedLabel },
+    {
+      label: "Suffix group",
+      value: <State tone={section === "private" ? "blue" : "amber"}>{sectionLabel}</State>,
+    },
+  ];
+  if (recordedSuffixes !== undefined) rows.push({ label: "Recorded suffixes", value: fmt(recordedSuffixes) });
+  if (recordedRules !== undefined) rows.push({ label: "Recorded rules", value: fmt(recordedRules) });
+  if (addedCount !== undefined && addedCount > 0) rows.push({ label: "New in alert", value: fmt(addedCount) });
+  return rows;
+}
+
+function RecordedSnapshotSection({
+  section,
+  recordedFacts,
+  preview,
+  more,
+  flagged,
+}: Readonly<{
+  section: PslSection;
+  recordedFacts: readonly FactRow[];
+  preview: readonly string[];
+  more: number;
+  flagged: ReadonlySet<string>;
+}>) {
+  return (
+    <Section title="Recorded alert snapshot">
+      <p>
+        {section === "private"
+          ? "Feed rules matched shared hosting or registry suffixes from the Public Suffix List private section."
+          : "Feed rules matched ICANN public suffixes, which can block entire top-level or second-level domains."}
+      </p>
+      <FactList rows={recordedFacts} />
+      {preview.length > 0 && (
+        <div>
+          <span className="sample-meta">
+            Preview from alert ({fmt(preview.length)}
+            {more > 0 ? ` shown · ${fmt(more)} more` : ""})
+          </span>
+          <div className="chips">
+            {preview.map((suffix) => (
+              <code key={suffix}>{displayText(suffix, flagged)}</code>
+            ))}
+          </div>
+        </div>
+      )}
+    </Section>
+  );
+}
+
 export function PublicSuffixGuardrail({
   alert,
   flagged,
@@ -259,19 +326,7 @@ export function PublicSuffixGuardrail({
   const items = suffixesQuery.data?.pages.flatMap((p) => p.items) ?? [];
   const liveTotal = suffixesQuery.data?.pages[0]?.total;
   const notFound = suffixesQuery.error instanceof ApiError && suffixesQuery.error.status === 404;
-  const sectionLabel = section === "private" ? "Private public suffixes (PSL private)" : "ICANN public suffixes";
-
-  const recordedFacts: FactRow[] = [
-    { label: "Bundle", value: bundleLabel },
-    { label: "Feed", value: feedLabel },
-    {
-      label: "Suffix group",
-      value: <State tone={section === "private" ? "blue" : "amber"}>{sectionLabel}</State>,
-    },
-    ...(recordedSuffixes !== undefined ? [{ label: "Recorded suffixes", value: fmt(recordedSuffixes) }] : []),
-    ...(recordedRules !== undefined ? [{ label: "Recorded rules", value: fmt(recordedRules) }] : []),
-    ...(addedCount !== undefined && addedCount > 0 ? [{ label: "New in alert", value: fmt(addedCount) }] : []),
-  ];
+  const recordedFacts = buildRecordedFacts(bundleLabel, feedLabel, section, recordedSuffixes, recordedRules, addedCount);
 
   let liveBody: ReactNode = null;
   if (items.length > 0) {
@@ -295,27 +350,13 @@ export function PublicSuffixGuardrail({
 
   return (
     <>
-      <Section title="Recorded alert snapshot">
-        <p>
-          {section === "private"
-            ? "Feed rules matched shared hosting or registry suffixes from the Public Suffix List private section."
-            : "Feed rules matched ICANN public suffixes, which can block entire top-level or second-level domains."}
-        </p>
-        <FactList rows={recordedFacts} />
-        {preview.length > 0 && (
-          <div>
-            <span className="sample-meta">
-              Preview from alert ({fmt(preview.length)}
-              {more > 0 ? ` shown · ${fmt(more)} more` : ""})
-            </span>
-            <div className="chips">
-              {preview.map((suffix) => (
-                <code key={suffix}>{displayText(suffix, flagged)}</code>
-              ))}
-            </div>
-          </div>
-        )}
-      </Section>
+      <RecordedSnapshotSection
+        section={section}
+        recordedFacts={recordedFacts}
+        preview={preview}
+        more={more}
+        flagged={flagged}
+      />
 
       <Section
         title={
@@ -333,13 +374,7 @@ export function PublicSuffixGuardrail({
           <div role="alert">
             <Note
               severity="warning"
-              title={
-                notFound
-                  ? "Bundle no longer available in Core"
-                  : items.length > 0
-                    ? "Could not refresh or load more public suffixes"
-                    : "Could not load current public suffixes"
-              }
+              title={suffixErrorTitle(notFound, items.length > 0)}
               action={
                 <button
                   type="button"

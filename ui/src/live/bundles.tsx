@@ -164,7 +164,7 @@ function useBundleBuild(bundleId: string) {
     const suricataStatus = query.state.data?.suricata_rules_state?.status;
     if (suricataStatus === "building" || suricataStatus === "pending") {
       const updatedAt = query.state.dataUpdatedAt;
-      if (!suricataPollTrackerRef.current || suricataPollTrackerRef.current.bundleId !== bundleId) {
+      if (suricataPollTrackerRef.current?.bundleId !== bundleId) {
         suricataPollTrackerRef.current = { bundleId, count: 0, lastUpdatedAt: updatedAt };
       } else if (updatedAt !== suricataPollTrackerRef.current.lastUpdatedAt) {
         suricataPollTrackerRef.current = {
@@ -291,6 +291,20 @@ function memberRuleTypesSummary(
   return parts.join(" · ");
 }
 
+function warningCountSuffix(count: number): string {
+  if (count <= 0) return "";
+  const noun = count === 1 ? "warning" : "warnings";
+  return ` (${fmt(count)} ${noun})`;
+}
+
+function emptyVersionsText(purpose: BundlePurpose | undefined, hasEdgeVersions: boolean): string {
+  if (hasEdgeVersions) return "No published builds recorded yet.";
+  if (purpose === "reference") {
+    return "Reference bundles are used for safety checks and do not publish edge versions.";
+  }
+  return "IDS bundles publish Suricata rules files rather than edge versions.";
+}
+
 function CreateBundlePanel({ go }: Readonly<{ go: Go }>) {
   const { notify } = useLiveSession();
   const saveBundle = useSaveEntity("bundles");
@@ -316,11 +330,7 @@ function CreateBundlePanel({ go }: Readonly<{ go: Go }>) {
       });
       const warnings = outcome.warnings.filter((w) => w.severity === "warning");
       storeCreatedBundleWarnings(generatedId, warnings);
-      notify(
-        warnings.length > 0
-          ? `Bundle ${trimmedName} created (${fmt(warnings.length)} ${warnings.length === 1 ? "warning" : "warnings"})`
-          : `Bundle ${trimmedName} created`,
-      );
+      notify(`Bundle ${trimmedName} created${warningCountSuffix(warnings.length)}`);
       go("bundles", generatedId);
     } catch (e) {
       throw new Error(mapWriteError(e).message, { cause: e });
@@ -727,13 +737,7 @@ function BundleVersionsPanel({
         </Note>
       )}
       {!versionsQuery.isPending && !versionsQuery.error && versions.length === 0 && (
-        <p className="muted">
-          {hasEdgeVersions
-            ? "No published builds recorded yet."
-            : purpose === "reference"
-              ? "Reference bundles are used for safety checks and do not publish edge versions."
-              : "IDS bundles publish Suricata rules files rather than edge versions."}
-        </p>
+        <p className="muted">{emptyVersionsText(purpose, hasEdgeVersions)}</p>
       )}
       {versions.length > 0 && (
         <Section title="Published builds">
@@ -776,9 +780,10 @@ function BundleVersionsPanel({
                   type="button"
                   className="text-link"
                   disabled={versionsQuery.isFetching}
-                  onClick={() =>
-                    void (versionsQuery.isFetchNextPageError ? versionsQuery.fetchNextPage() : versionsQuery.refetch())
-                  }
+                  onClick={() => {
+                    if (versionsQuery.isFetchNextPageError) void versionsQuery.fetchNextPage();
+                    else void versionsQuery.refetch();
+                  }}
                 >
                   Retry
                 </button>
@@ -1073,11 +1078,7 @@ function BundleSettingsPanel({
       resetDraft();
       const warnIssues = outcome.warnings.filter((w) => w.severity === "warning");
       onWarnings(warnIssues);
-      notify(
-        warnIssues.length > 0
-          ? `Bundle saved (${fmt(warnIssues.length)} ${warnIssues.length === 1 ? "warning" : "warnings"})`
-          : "Bundle saved",
-      );
+      notify(`Bundle saved${warningCountSuffix(warnIssues.length)}`);
     } catch (e) {
       if (e instanceof StaleEntity || isIntentChangedError(e)) {
         const latestRaw =
@@ -1117,6 +1118,42 @@ function BundleSettingsPanel({
           count: 1,
         }
       : null);
+
+  let memberFeedsContent: ReactNode;
+  if (feedsError != null) {
+    memberFeedsContent = (
+      <Note
+        severity="warning"
+        title="Could not load feeds"
+        action={
+          <button type="button" className="text-link" onClick={onRetryFeeds}>
+            Retry
+          </button>
+        }
+      >
+        <p>{errorMessage(feedsError)}. Retry loading feeds before changing bundle membership.</p>
+      </Note>
+    );
+  } else if (compatibleFeeds.length === 0) {
+    memberFeedsContent = <p className="muted">No compatible feeds available.</p>;
+  } else {
+    memberFeedsContent = compatibleFeeds.map((f) => {
+      const member = currentFeeds.find((m) => m.feed === f.id);
+      return (
+        <BundleMemberRow
+          key={f.id}
+          feed={f}
+          member={member}
+          purpose={bundle.purpose}
+          formats={formats}
+          supportsMemoryCap={supportsMemoryCap}
+          onToggleMember={() => toggleMember(f.id)}
+          onToggleRuleType={(rt) => toggleMemberRuleType(f, rt)}
+          onTierChange={(tier) => setMemberTier(f.id, tier)}
+        />
+      );
+    });
+  }
 
   return (
     <>
@@ -1173,40 +1210,7 @@ function BundleSettingsPanel({
             onChange={(v) => patchDraft((d) => ({ ...d, suricataRules: v }))}
           />
         )}
-        <Section title="Member feeds">
-          {feedsError != null ? (
-            <Note
-              severity="warning"
-              title="Could not load feeds"
-              action={
-                <button type="button" className="text-link" onClick={onRetryFeeds}>
-                  Retry
-                </button>
-              }
-            >
-              <p>{errorMessage(feedsError)}. Retry loading feeds before changing bundle membership.</p>
-            </Note>
-          ) : compatibleFeeds.length === 0 ? (
-            <p className="muted">No compatible feeds available.</p>
-          ) : (
-            compatibleFeeds.map((f) => {
-              const member = currentFeeds.find((m) => m.feed === f.id);
-              return (
-                <BundleMemberRow
-                  key={f.id}
-                  feed={f}
-                  member={member}
-                  purpose={bundle.purpose}
-                  formats={formats}
-                  supportsMemoryCap={supportsMemoryCap}
-                  onToggleMember={() => toggleMember(f.id)}
-                  onToggleRuleType={(rt) => toggleMemberRuleType(f, rt)}
-                  onTierChange={(tier) => setMemberTier(f.id, tier)}
-                />
-              );
-            })
-          )}
-        </Section>
+        <Section title="Member feeds">{memberFeedsContent}</Section>
       </InlineEdit>
 
       <LiveDeleteSection
@@ -1292,6 +1296,54 @@ function BundleBuildStatusNote({
   );
 }
 
+function buildBundleDetailRows(
+  bundle: BundleDef & { id: string },
+  effectiveStatus: BundleStatus | undefined,
+  storage: ReturnType<typeof computeBundleStorage>,
+  isBlock: boolean,
+): FactRow[] {
+  const rows: FactRow[] = [
+    { label: "ID", value: escapeControl(bundle.id) },
+    { label: "Feeds", value: fmt(bundle.feeds?.length ?? 0) },
+    { label: "Version", value: formatBundleVersionLabel(bundle.purpose, effectiveStatus?.head) },
+    { label: "Last built", value: effectiveStatus?.built_at ? relativeTime(effectiveStatus.built_at) : "—" },
+  ];
+  if (effectiveStatus?.failed_at) {
+    rows.push({ label: "Last failed", value: timestamp(effectiveStatus.failed_at) });
+  }
+  if (storage?.hasShards) {
+    rows.push({ label: "Memory per gateway", value: formatBytes(storage.totalMemBytes) });
+  }
+  if (isBlock && storage) {
+    rows.push({ label: "Storage breakdown", value: formatStorageLine(storage) });
+  }
+  if (isBlock) {
+    rows.push({
+      label: "Memory cap",
+      value: bundle.hot_max_mib != null ? `${fmt(bundle.hot_max_mib)} MiB` : "No cap",
+    });
+  }
+  if (bundle.revision) {
+    rows.push({ label: "Revision", value: escapeControl(bundle.revision.slice(0, 16)) });
+  }
+  return rows;
+}
+
+function shouldShowSuricataLink(
+  bundle: BundleDef,
+  detail: BundleDetail | undefined,
+  isBlock: boolean,
+): boolean {
+  return Boolean(
+    bundle.suricata_rules ||
+      detail?.suricata_rules_file ||
+      detail?.rules_file ||
+      bundle.purpose === "ids" ||
+      isBlock ||
+      bundle.purpose === "allow",
+  );
+}
+
 function BundleOverviewTab({
   bundle,
   detail,
@@ -1325,7 +1377,6 @@ function BundleOverviewTab({
 
   const effectiveStatus = detail ?? status;
   const badge = bundleBuildBadge(effectiveStatus, build.progress);
-  const headVersion = formatBundleVersionLabel(bundle.purpose, effectiveStatus?.head);
   const storage = computeBundleStorage(detail);
   const dryRunInfo = detail?.dry_run ? formatDryRunSummary(detail.dry_run) : null;
   const behindFeeds = effectiveStatus?.behind_feeds ?? [];
@@ -1340,28 +1391,8 @@ function BundleOverviewTab({
   );
   const refSummary = isReference ? (refFindingsQuery.data ?? []).find((r) => r.bundle === bundle.id) : undefined;
   const showLastBuildError = Boolean(effectiveStatus?.error) && build.progress?.state !== "failed";
-
-  const showSuricataLink =
-    bundle.suricata_rules ||
-    Boolean(detail?.suricata_rules_file) ||
-    Boolean(detail?.rules_file) ||
-    bundle.purpose === "ids" ||
-    isBlock ||
-    bundle.purpose === "allow";
-
-  const detailRows: FactRow[] = [
-    { label: "ID", value: escapeControl(bundle.id) },
-    { label: "Feeds", value: fmt(bundle.feeds?.length ?? 0) },
-    { label: "Version", value: headVersion },
-    { label: "Last built", value: effectiveStatus?.built_at ? relativeTime(effectiveStatus.built_at) : "—" },
-    ...(effectiveStatus?.failed_at ? [{ label: "Last failed", value: timestamp(effectiveStatus.failed_at) }] : []),
-    ...(storage?.hasShards ? [{ label: "Memory per gateway", value: formatBytes(storage.totalMemBytes) }] : []),
-    ...(isBlock && storage ? [{ label: "Storage breakdown", value: formatStorageLine(storage) }] : []),
-    ...(isBlock
-      ? [{ label: "Memory cap", value: bundle.hot_max_mib != null ? `${fmt(bundle.hot_max_mib)} MiB` : "No cap" }]
-      : []),
-    ...(bundle.revision ? [{ label: "Revision", value: escapeControl(bundle.revision.slice(0, 16)) }] : []),
-  ];
+  const showSuricataLink = shouldShowSuricataLink(bundle, detail, isBlock);
+  const detailRows = buildBundleDetailRows(bundle, effectiveStatus, storage, isBlock);
 
   return (
     <>

@@ -1532,9 +1532,10 @@ function RemoveActiveFeedsConfirm({
       return escapeControl(found?.name || f.feed || f.file);
     })
     .join(", ");
+  const profileNoun = affectedProfiles.length === 1 ? "profile" : "profiles";
   const profileSuffix =
     affectedBundles.length > 0 && profilesQuery.data
-      ? ` Affects ${fmt(affectedProfiles.length)} ${affectedProfiles.length === 1 ? "profile" : "profiles"}.`
+      ? ` Affects ${fmt(affectedProfiles.length)} ${profileNoun}.`
       : "";
   const bundleSuffix =
     affectedBundles.length > 0

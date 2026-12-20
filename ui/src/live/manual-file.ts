@@ -35,7 +35,9 @@ function timeOrder(a: string, b: string): number {
   if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) {
     return ta - tb;
   }
-  return a < b ? -1 : a > b ? 1 : 0;
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
 }
 
 function statusHasFileMeta(status: FeedStatus | undefined): boolean {
@@ -237,7 +239,7 @@ export function useManualFileSession(
       // Keep the manual-file query cache in sync with our own save so cachedChanged does not
       // briefly flag our own save as an external change before the invalidation refetch lands.
       qc.setQueryData(qk.manualFile(feedId), (prev: Record<string, unknown> | undefined) => ({
-        ...(prev ?? {}),
+        ...prev,
         content,
         version: result.version,
         saved_at: result.saved_at,
@@ -303,6 +305,44 @@ function matchesTrackedEventItem(item: FeedRunItem, feedId: string, tracked: Tra
   return item.feed === feedId && item.version === tracked.version && item.saved_at === tracked.savedAt;
 }
 
+function isSupersededByStatus(
+  tracked: TrackedManualSave,
+  status: FeedStatus | undefined,
+  runsLoaded: boolean,
+): boolean {
+  if (!runsLoaded || !statusHasFileMeta(status) || !status?.saved_at || status.busy || status.manual_retry_at) {
+    return false;
+  }
+  const newerTime = timeOrder(status.saved_at, tracked.savedAt) > 0;
+  const changed = status.version !== tracked.version || status.saved_at !== tracked.savedAt;
+  return newerTime && changed;
+}
+
+function resolveSaveOutcome(params: {
+  tracked: TrackedManualSave | null;
+  status: FeedStatus | undefined;
+  matchedRun: RunRow | undefined;
+  activeEventMatch: FeedRunItem | null;
+  detail: RunDetail | undefined;
+  runsLoaded: boolean;
+}): ManualSaveOutcome | null {
+  const { tracked, status, matchedRun, activeEventMatch, detail, runsLoaded } = params;
+  if (!tracked) return null;
+  if (!tracked.feedEnabled) return { phase: "disabled" };
+  const terminalStatus = matchedRun?.status ?? activeEventMatch?.status;
+  if (terminalStatus === "accepted") {
+    return { phase: "accepted", run: matchedRun, eventRun: activeEventMatch ?? undefined };
+  }
+  if (terminalStatus === "rejected" || terminalStatus === "held") {
+    return { phase: "rejected", run: matchedRun, eventRun: activeEventMatch ?? undefined, detail };
+  }
+  if (isSupersededByStatus(tracked, status, runsLoaded)) return { phase: "superseded" };
+  if (status?.manual_retry_at && !status.busy) {
+    return { phase: "retry_scheduled", retryAt: status.manual_retry_at };
+  }
+  return { phase: "processing" };
+}
+
 /**
  * Follows a persisted manual-file save `(version, savedAt)` through Core's ingest run without
  * attributing another writer's run to this save (`#1299`).
@@ -330,11 +370,8 @@ export function useManualSaveOutcome(
         if (ev.type !== "feed_run") return;
         const { runs, truncated } = feedRunsOf(ev.data);
         const found = runs.find((r) => matchesTrackedEventItem(r, feedId, tracked));
-        if (found) {
-          setEventMatch({ key: `${tracked.version}:${tracked.savedAt}`, item: found });
-          void qc.invalidateQueries({ queryKey: qk.feed(feedId, "runs") });
-          void qc.invalidateQueries({ queryKey: qk.feed(feedId, "status") });
-        } else if (truncated) {
+        if (found) setEventMatch({ key: `${tracked.version}:${tracked.savedAt}`, item: found });
+        if (found || truncated) {
           void qc.invalidateQueries({ queryKey: qk.feed(feedId, "runs") });
           void qc.invalidateQueries({ queryKey: qk.feed(feedId, "status") });
         }
@@ -345,7 +382,7 @@ export function useManualSaveOutcome(
 
   // Determine whether we already have a terminal run from status.latest_run or WS event.
   const latestRunMatch = tracked && matchesTrackedRunRow(status?.latest_run, tracked) ? (status?.latest_run ?? undefined) : undefined;
-  const needsRunPoll = Boolean(tracked && tracked.feedEnabled && !latestRunMatch && !activeEventMatch);
+  const needsRunPoll = Boolean(tracked?.feedEnabled && !latestRunMatch && !activeEventMatch);
   const pollMs = needsRunPoll && connection !== "open" ? 2000 : false;
 
   // Poll status when disconnected while a tracked save is still processing.
@@ -354,7 +391,7 @@ export function useManualSaveOutcome(
   const runsQuery = useFeedRuns(
     feedId,
     { limit: 10 },
-    { enabled: Boolean(tracked && tracked.feedEnabled), refetchInterval: pollMs },
+    { enabled: Boolean(tracked?.feedEnabled), refetchInterval: pollMs },
   );
 
   const matchedRun = useMemo(() => {
@@ -368,33 +405,12 @@ export function useManualSaveOutcome(
   const isRejected = terminalStatus === "rejected" || terminalStatus === "held";
   const detailQuery = useFeedRun(feedId, isRejected ? terminalRunId : undefined);
 
-  if (!tracked) return null;
-  if (!tracked.feedEnabled) {
-    return { phase: "disabled" };
-  }
-  if (terminalStatus === "accepted") {
-    return { phase: "accepted", run: matchedRun, eventRun: activeEventMatch ?? undefined };
-  }
-  if (isRejected) {
-    return {
-      phase: "rejected",
-      run: matchedRun,
-      eventRun: activeEventMatch ?? undefined,
-      detail: detailQuery.data,
-    };
-  }
-  const newerFileInStatus = Boolean(
-    statusHasFileMeta(status) &&
-      status &&
-      status.saved_at &&
-      timeOrder(status.saved_at, tracked.savedAt) > 0 &&
-      (status.version !== tracked.version || status.saved_at !== tracked.savedAt),
-  );
-  if (newerFileInStatus && status && !status.busy && !status.manual_retry_at && runsQuery.isSuccess) {
-    return { phase: "superseded" };
-  }
-  if (status?.manual_retry_at && !status.busy) {
-    return { phase: "retry_scheduled", retryAt: status.manual_retry_at };
-  }
-  return { phase: "processing" };
+  return resolveSaveOutcome({
+    tracked,
+    status,
+    matchedRun,
+    activeEventMatch,
+    detail: detailQuery.data,
+    runsLoaded: runsQuery.isSuccess,
+  });
 }

@@ -55,6 +55,8 @@ export function ruleTypeForTarget(target: string): PermanentRuleType {
   return octets.every((n) => n >= 0 && n <= 255) ? "ip" : "dns";
 }
 
+export type FeedMemberRuleType = "dns" | "ip" | "browser";
+
 /**
  * Rule types a feed can actually supply to a bundle of `purpose`, combining Core's format
  * `produces` metadata (with a fallback only while formats load), the feed's effective storage
@@ -65,7 +67,7 @@ export function availableFeedRuleTypes(
   feed: FeedDef | undefined,
   purpose?: BundlePurpose,
   formats?: readonly { format: string; produces?: readonly string[] }[],
-): ("dns" | "ip" | "browser")[] {
+): FeedMemberRuleType[] {
   if (purpose === "ids") return [];
   const format = feed?.format ?? "adblock";
   const formatInfo = formats?.find((f) => f.format === format);
@@ -74,7 +76,7 @@ export function availableFeedRuleTypes(
   const formatProducesIp = produces ? produces.includes("ip") : format !== "hosts";
   const formatProducesBrowser = produces ? produces.includes("browser") : format === "adblock";
 
-  const out: ("dns" | "ip" | "browser")[] = [];
+  const out: FeedMemberRuleType[] = [];
   if (formatProducesDns && feed?.modes?.dns?.mode !== "drop") {
     out.push("dns");
   }
@@ -98,7 +100,7 @@ export function effectiveMemberRuleTypes(
   member?: Pick<BundleFeed, "rule_types">,
   purpose?: BundlePurpose,
   formats?: readonly { format: string; produces?: readonly string[] }[],
-): ("dns" | "ip" | "browser")[] {
+): FeedMemberRuleType[] {
   const available = availableFeedRuleTypes(feed, purpose, formats);
   const allowed = member?.rule_types;
   if (!allowed || allowed.length === 0) return available;

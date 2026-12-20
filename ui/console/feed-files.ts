@@ -3,17 +3,11 @@ import { importMismatch } from "../src/features/feeds/state";
 import type { FeedFormat } from "../src/api/schema";
 import { slugFromName } from "../src/lib/ids";
 import { inspectImport, textWithoutBom } from "../src/lib/import-file";
-import {
-  exampleRule,
-  isFeedComment as isComment,
-  sourceRows,
-  writeSource,
-  type SourceRow,
-} from "../src/lib/feed-source-lines";
+import { isFeedComment as isComment } from "../src/lib/feed-source-lines";
 import type { Rule } from "../demo/investigate";
 import type { Feed } from "./model";
 
-export { exampleRule, sourceRows, writeSource, type SourceRow };
+export { exampleRule, sourceRows, writeSource, type SourceRow } from "../src/lib/feed-source-lines";
 
 export const formatNames: Record<FeedFormat, string> = {
   adblock: "Adblock", hosts: "Hosts", plain: "Plain", suricata: "Suricata IDS", "misp-warninglist": "MISP warning list",

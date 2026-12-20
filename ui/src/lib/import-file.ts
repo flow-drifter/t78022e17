@@ -518,43 +518,37 @@ export function readHeader(s: string): DeclaredSettings | null {
   return r.result();
 }
 
+function inspectJsonImport(
+  json: NonNullable<ReturnType<typeof topLevelKeys>>,
+  whole: boolean,
+): ImportInfo {
+  const kind = kindOfKeys(json.keys);
+  const topType = parseString(json.values.get("type"));
+  if (kind === "json-export") {
+    const feedObj = parseObject(json.values.get("feed"));
+    const partial = !whole && !json.closed && !json.values.has("feed") ? true : undefined;
+    return { kind, declared: settingsFrom(feedObj), partial };
+  }
+  const partial = !whole && !json.closed ? true : undefined;
+  if (kind === "misp-export") {
+    const s = settingsFrom(parseObject(json.values.get("picket_feed")));
+    const declared: DeclaredSettings = { ...s, format: "misp-warninglist" };
+    if (topType && !s?.misp_type) declared.misp_type = topType;
+    return { kind, declared, partial };
+  }
+  if (kind === "misp-list") {
+    const declared: DeclaredSettings = { format: "misp-warninglist" };
+    if (topType) declared.misp_type = topType;
+    return { kind, declared, partial };
+  }
+  return { kind, declared: null, partial };
+}
+
 /** What an import's head says it is (an export of either form, a MISP warninglist, or a plain list file). */
 export function inspectImport(text: string, whole = true): ImportInfo {
   const head = textWithoutBom(text);
   const json = topLevelKeys(head);
-  if (json) {
-    const kind = kindOfKeys(json.keys);
-    const topType = parseString(json.values.get("type"));
-    if (kind === "json-export") {
-      const feedObj = parseObject(json.values.get("feed"));
-      const partial = !whole && !json.closed && !json.values.has("feed") ? true : undefined;
-      return { kind, declared: settingsFrom(feedObj), partial };
-    }
-    const partial = !whole && !json.closed ? true : undefined;
-    if (kind === "misp-export") {
-      const s = settingsFrom(parseObject(json.values.get("picket_feed")));
-      return {
-        kind,
-        declared: {
-          ...s,
-          format: "misp-warninglist",
-          ...(topType && !s?.misp_type ? { misp_type: topType } : {}),
-        },
-        partial,
-      };
-    }
-    if (kind === "misp-list") {
-      return {
-        kind,
-        declared: {
-          format: "misp-warninglist",
-          ...(topType ? { misp_type: topType } : {}),
-        },
-        partial,
-      };
-    }
-    return { kind, declared: null, partial };
-  }
+  if (json) return inspectJsonImport(json, whole);
   // A line-format file: its header as far as the head goes; past it, the body build reads on.
   const r = new HeaderReader();
   r.push(head);
@@ -643,6 +637,24 @@ export function hasSource(s: ImportSourceValue): boolean {
   return s.file !== null ? s.info !== null : s.text.length > 0;
 }
 
+async function resolvePartialMeta(
+  info: ImportInfo,
+  feedChunks: (push: (chunk: string) => void) => Promise<void> | void,
+): Promise<{ kind: ImportKind; declared: DeclaredSettings | null }> {
+  if (!info.partial) return { kind: info.kind, declared: info.declared };
+  const lineFormat = info.kind === "list" || info.kind === "file-export";
+  if (lineFormat) {
+    const header = new HeaderReader();
+    await feedChunks((t) => header.push(t));
+    header.end();
+    const h = header.result();
+    return h ? { kind: "file-export", declared: h } : { kind: "list", declared: null };
+  }
+  const keys = new TopLevelKeys();
+  await feedChunks((t) => keys.push(t));
+  return { kind: keys.kind(), declared: keys.declared() ?? info.declared };
+}
+
 /**
  * The import body, which core tells apart by its media type alone: a JSON export as it is
  * (`application/json`, first key `picket_feed_export`, no BOM), anything else as the file itself
@@ -655,29 +667,18 @@ export async function importBody(
   src: ImportSourceValue,
 ): Promise<{ body: Blob; kind: ImportKind; declared: DeclaredSettings | null }> {
   const info = src.info ?? inspectImport(src.text.slice(0, HEAD_BYTES), src.text.length <= HEAD_BYTES);
-  const lineFormat = info.kind === "list" || info.kind === "file-export";
-  const keys = info.partial && !lineFormat ? new TopLevelKeys() : null;
-  const header = info.partial && lineFormat ? new HeaderReader() : null;
-  const sink = keys ?? header;
-  const onText = sink ? (t: string) => sink.push(t) : undefined;
-  const resolved = (): { kind: ImportKind; declared: DeclaredSettings | null } => {
-    if (keys) {
-      return { kind: keys.kind(), declared: keys.declared() ?? info.declared };
-    }
-    if (!header) return { kind: info.kind, declared: info.declared };
-    header.end();
-    const h = header.result();
-    return h ? { kind: "file-export", declared: h } : { kind: "list", declared: null };
-  };
   if (src.file) {
-    if (onText) for await (const chunk of decoded(src.file)) onText(chunk);
-    const { kind, declared } = onText ? resolved() : { kind: info.kind, declared: info.declared };
-    if (kind === "json-export") return { body: await withoutBom(src.file), kind, declared };
-    return { body: src.file.slice(0, src.file.size, "application/octet-stream"), kind, declared };
+    const file = src.file;
+    const { kind, declared } = await resolvePartialMeta(info, async (push) => {
+      for await (const chunk of decoded(file)) push(chunk);
+    });
+    if (kind === "json-export") return { body: await withoutBom(file), kind, declared };
+    return { body: file.slice(0, file.size, "application/octet-stream"), kind, declared };
   }
   const text = textWithoutBom(src.text);
-  if (onText) for (const chunk of slices(text)) onText(chunk);
-  const { kind, declared } = onText ? resolved() : { kind: info.kind, declared: info.declared };
+  const { kind, declared } = await resolvePartialMeta(info, (push) => {
+    for (const chunk of slices(text)) push(chunk);
+  });
   return {
     body: new Blob([text], { type: kind === "json-export" ? "application/json" : "text/plain;charset=utf-8" }),
     kind,
