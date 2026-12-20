@@ -4,7 +4,7 @@ import type { Alert } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
 import { alertFrame } from "@/test/events";
 import { mockApi, reply, type Call } from "@/test/mock-api";
-import { openSocket, reconnect, socket } from "@/test/sockets";
+import { openSocket, reconnect, socket, sockets } from "@/test/sockets";
 import { LiveApp } from "./app";
 
 afterEach(cleanup);
@@ -294,7 +294,9 @@ describe("Exact open-alert totals in navigation, Overview, and Alerts (#1210)", 
       },
     ]);
 
+    const socketCount = sockets().length;
     renderLive("/overview");
+    await waitFor(() => expect(sockets().length).toBeGreaterThan(socketCount));
     openSocket();
 
     // Both nav badge and Overview show the exact 25,000 total without unbounded /alerts paging.
