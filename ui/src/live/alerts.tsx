@@ -738,6 +738,124 @@ function NetworkCleanupFailedSection({ alert }: Readonly<{ alert: Alert }>) {
   );
 }
 
+function VerifiedQueryLink({
+  recordId,
+  label,
+  meta,
+  checkingText,
+  expiredTitle,
+  expiredNote,
+  errorTitle,
+  keepsEvidence,
+  selectCopy,
+  go,
+}: Readonly<{
+  recordId: string | undefined;
+  label: string;
+  meta: string;
+  checkingText: string;
+  expiredTitle: string;
+  expiredNote: string;
+  errorTitle: string;
+  keepsEvidence?: boolean;
+  selectCopy?: SelectCopy;
+  go: Go;
+}>) {
+  const liveRecordQuery = useQuery({
+    queryKey: qk.logRecord(recordId ?? ""),
+    queryFn: ({ signal }) =>
+      unwrap(client.GET("/api/ui/v1/logs/{id}", { params: { path: { id: recordId ?? "" } }, signal })),
+    enabled: Boolean(recordId),
+    retry: false,
+  });
+  if (!recordId) return null;
+  if (liveRecordQuery.data) {
+    return <LinkRow go={go} page="queries" id={recordId} label={label} meta={meta} icon={<Globe size={16} />} />;
+  }
+  const recordExpired = liveRecordQuery.error instanceof ApiError && liveRecordQuery.error.status === 404;
+  const recordError = liveRecordQuery.error && !recordExpired ? liveRecordQuery.error : null;
+  const preservedLink =
+    keepsEvidence && selectCopy ? (
+      <>
+        {" "}
+        <a className="text-link" {...selectCopy.link(recordId)}>
+          Open preserved copy in Recorded evidence
+        </a>
+      </>
+    ) : null;
+  if (liveRecordQuery.isPending) return <p>{checkingText}</p>;
+  if (recordExpired) {
+    return (
+      <Note title={expiredTitle}>
+        <p>
+          {expiredNote}
+          {preservedLink}
+        </p>
+      </Note>
+    );
+  }
+  if (recordError) {
+    return (
+      <Note
+        severity="warning"
+        title={errorTitle}
+        action={
+          <button type="button" className="text-link" onClick={() => void liveRecordQuery.refetch()}>
+            Retry
+          </button>
+        }
+      >
+        <p>
+          {errorMessage(recordError)}
+          {preservedLink}
+        </p>
+      </Note>
+    );
+  }
+  return null;
+}
+
+function matchRefusedGrant(
+  items: readonly AllowGrant[] | undefined,
+  edgeId: string | undefined,
+  grantId: string | undefined,
+  deviceMac: string | undefined,
+  sourceAddr: string | undefined,
+): AllowGrant | undefined {
+  if (!items || !edgeId || !grantId) return undefined;
+  return items.find((g) => {
+    if (g.edge !== edgeId || g.id !== grantId) return false;
+    if (deviceMac) return g.device === deviceMac;
+    return !g.device && (!sourceAddr || g.source_addr === sourceAddr);
+  });
+}
+
+function buildRefusedAllowFacts(params: {
+  edgeId: string | undefined;
+  edges: EdgeView[] | undefined;
+  grantId: string | undefined;
+  refusal: string | undefined;
+  targetName: string | undefined;
+  deviceMac: string | undefined;
+  verifiedDeviceId: string | null;
+  sourceAddr: string | undefined;
+  reportedAt: string | undefined;
+  matchedGrant: AllowGrant | undefined;
+  flagged: ReadonlySet<string>;
+}): FactRow[] {
+  const rows: FactRow[] = [];
+  if (params.edgeId) rows.push({ label: "Gateway", value: edgeName(params.edges, params.edgeId) });
+  if (params.grantId) rows.push({ label: "Request ID", value: escapeControl(params.grantId) });
+  if (params.refusal) rows.push({ label: "Refusal code", value: escapeControl(params.refusal) });
+  if (params.targetName) rows.push({ label: "Requested domain", value: displayText(params.targetName, params.flagged) });
+  if (params.deviceMac) rows.push({ label: "Device MAC", value: escapeControl(params.deviceMac) });
+  if (params.verifiedDeviceId) rows.push({ label: "Controller device ID", value: escapeControl(params.verifiedDeviceId) });
+  if (params.sourceAddr) rows.push({ label: "Source address", value: escapeControl(params.sourceAddr) });
+  if (params.reportedAt) rows.push({ label: "Reported", value: timestamp(params.reportedAt) });
+  if (params.matchedGrant) rows.push({ label: "Grant status", value: escapeControl(params.matchedGrant.state) });
+  return rows;
+}
+
 function RefusedAllowSection({
   detail,
   edges,
@@ -786,28 +904,9 @@ function RefusedAllowSection({
   });
 
   // Correlate strictly by (gateway, device, request) with no cross-gateway fallback.
-  const matchedGrant: AllowGrant | undefined =
-    edgeId && grantId
-      ? grantsQuery.data?.items.find(
-          (g) =>
-            g.edge === edgeId &&
-            g.id === grantId &&
-            (deviceMac ? g.device === deviceMac : !g.device && (!sourceAddr || g.source_addr === sourceAddr)),
-        )
-      : undefined;
-
+  const matchedGrant = matchRefusedGrant(grantsQuery.data?.items, edgeId, grantId, deviceMac, sourceAddr);
   const verifiedDeviceId = detail.device_id ?? matchedGrant?.device_id ?? null;
   const verifiedRecordId = matchedGrant?.record ?? recordId;
-  const liveRecordQuery = useQuery({
-    queryKey: qk.logRecord(verifiedRecordId ?? ""),
-    queryFn: ({ signal }) =>
-      unwrap(client.GET("/api/ui/v1/logs/{id}", { params: { path: { id: verifiedRecordId ?? "" } }, signal })),
-    enabled: Boolean(verifiedRecordId),
-    retry: false,
-  });
-  const recordExpired = liveRecordQuery.error instanceof ApiError && liveRecordQuery.error.status === 404;
-  const recordError = liveRecordQuery.error && !recordExpired ? liveRecordQuery.error : null;
-
   const verifiedDevice = resolveVerifiedDeviceTarget({
     edgeId,
     deviceId: verifiedDeviceId,
@@ -818,18 +917,19 @@ function RefusedAllowSection({
 
   const reportedAt = alertReportedAt ?? matchedGrant?.reported_at ?? undefined;
   const recordMeta = matchedGrant ? "Verified grant query record" : "Verified query record";
-
-  const rows: FactRow[] = [
-    ...(edgeId ? [{ label: "Gateway", value: edgeName(edges, edgeId) }] : []),
-    ...(grantId ? [{ label: "Request ID", value: escapeControl(grantId) }] : []),
-    ...(refusal ? [{ label: "Refusal code", value: escapeControl(refusal) }] : []),
-    ...(targetName ? [{ label: "Requested domain", value: displayText(targetName, flagged) }] : []),
-    ...(deviceMac ? [{ label: "Device MAC", value: escapeControl(deviceMac) }] : []),
-    ...(verifiedDeviceId ? [{ label: "Controller device ID", value: escapeControl(verifiedDeviceId) }] : []),
-    ...(sourceAddr ? [{ label: "Source address", value: escapeControl(sourceAddr) }] : []),
-    ...(reportedAt ? [{ label: "Reported", value: timestamp(reportedAt) }] : []),
-    ...(matchedGrant ? [{ label: "Grant status", value: escapeControl(matchedGrant.state) }] : []),
-  ];
+  const rows = buildRefusedAllowFacts({
+    edgeId,
+    edges,
+    grantId,
+    refusal,
+    targetName,
+    deviceMac,
+    verifiedDeviceId,
+    sourceAddr,
+    reportedAt,
+    matchedGrant,
+    flagged,
+  });
 
   return (
     <>
@@ -878,44 +978,20 @@ function RefusedAllowSection({
             icon={verifiedDevice.page === "clients" ? <Monitor size={16} /> : <Router size={16} />}
           />
         )}
-        {verifiedRecordId && liveRecordQuery.data && (
-          <LinkRow
-            go={go}
-            page="queries"
-            id={verifiedRecordId}
-            label={
-              targetName
-                ? `Blocked query · ${displayText(targetName, flagged)}`
-                : `Query ${escapeControl(verifiedRecordId)}`
-            }
-            meta={recordMeta}
-            icon={<Globe size={16} />}
-          />
-        )}
-        {verifiedRecordId && !liveRecordQuery.data && liveRecordQuery.isPending && (
-          <p>Checking whether blocked query {escapeControl(verifiedRecordId)} is still retained…</p>
-        )}
-        {verifiedRecordId && recordExpired && (
-          <Note title="Blocked query expired from query log">
-            <p>
-              Query {escapeControl(verifiedRecordId)} has aged out of the query log. A matching refused grant does not
-              keep the original log row past retention.
-            </p>
-          </Note>
-        )}
-        {verifiedRecordId && recordError && (
-          <Note
-            severity="warning"
-            title="Could not verify blocked query record"
-            action={
-              <button type="button" className="text-link" onClick={() => void liveRecordQuery.refetch()}>
-                Retry
-              </button>
-            }
-          >
-            <p>{errorMessage(recordError)}</p>
-          </Note>
-        )}
+        <VerifiedQueryLink
+          recordId={verifiedRecordId}
+          label={
+            targetName
+              ? `Blocked query · ${displayText(targetName, flagged)}`
+              : `Query ${escapeControl(verifiedRecordId ?? "")}`
+          }
+          meta={recordMeta}
+          checkingText={`Checking whether blocked query ${escapeControl(verifiedRecordId ?? "")} is still retained…`}
+          expiredTitle="Blocked query expired from query log"
+          expiredNote={`Query ${escapeControl(verifiedRecordId ?? "")} has aged out of the query log. A matching refused grant does not keep the original log row past retention.`}
+          errorTitle="Could not verify blocked query record"
+          go={go}
+        />
       </Section>
     </>
   );
@@ -1255,16 +1331,6 @@ function SecurityAlertSection({
     edges,
   });
 
-  const liveRecordQuery = useQuery({
-    queryKey: qk.logRecord(recordId ?? ""),
-    queryFn: ({ signal }) =>
-      unwrap(client.GET("/api/ui/v1/logs/{id}", { params: { path: { id: recordId ?? "" } }, signal })),
-    enabled: Boolean(recordId),
-    retry: false,
-  });
-  const recordExpired = liveRecordQuery.error instanceof ApiError && liveRecordQuery.error.status === 404;
-  const recordError = liveRecordQuery.error && !recordExpired ? liveRecordQuery.error : null;
-
   const replayWindow = buildReplayWindow(alert.first_seen, alert.last_seen, d, coverageState);
   const replayMeta = replayMetaLabel(replayWindow.status);
   const showReplayLinks = replayWindow.status !== "pending";
@@ -1330,57 +1396,18 @@ function SecurityAlertSection({
             </p>
           </Note>
         )}
-        {recordId && liveRecordQuery.data && (
-          <LinkRow
-            go={go}
-            page="queries"
-            id={recordId}
-            label={queryName ? `Recorded query · ${displayText(queryName, flagged)}` : `Query ${escapeControl(recordId)}`}
-            meta="Verified query record"
-            icon={<Globe size={16} />}
-          />
-        )}
-        {recordId && !liveRecordQuery.data && liveRecordQuery.isPending && (
-          <p>Checking whether recorded query {escapeControl(recordId)} is still retained…</p>
-        )}
-        {recordId && recordExpired && (
-          <Note title="Recorded query expired from query log">
-            <p>
-              Query {escapeControl(recordId)} has aged out of the query log.
-              {keepsEvidence && (
-                <>
-                  {" "}
-                  <a className="text-link" {...selectCopy.link(recordId)}>
-                    Open preserved copy in Recorded evidence
-                  </a>
-                </>
-              )}
-            </p>
-          </Note>
-        )}
-        {recordId && recordError && (
-          <Note
-            severity="warning"
-            title="Could not verify recorded query"
-            action={
-              <button type="button" className="text-link" onClick={() => void liveRecordQuery.refetch()}>
-                Retry
-              </button>
-            }
-          >
-            <p>
-              {errorMessage(recordError)}
-              {keepsEvidence && (
-                <>
-                  {" "}
-                  <a className="text-link" {...selectCopy.link(recordId)}>
-                    Open preserved copy in Recorded evidence
-                  </a>
-                </>
-              )}
-            </p>
-          </Note>
-        )}
+        <VerifiedQueryLink
+          recordId={recordId}
+          label={queryName ? `Recorded query · ${displayText(queryName, flagged)}` : `Query ${escapeControl(recordId ?? "")}`}
+          meta="Verified query record"
+          checkingText={`Checking whether recorded query ${escapeControl(recordId ?? "")} is still retained…`}
+          expiredTitle="Recorded query expired from query log"
+          expiredNote={`Query ${escapeControl(recordId ?? "")} has aged out of the query log.`}
+          errorTitle="Could not verify recorded query"
+          keepsEvidence={keepsEvidence}
+          selectCopy={selectCopy}
+          go={go}
+        />
         {showReplayLinks && queryName && nameReplayFilters && (
           <LinkRow
             go={go}

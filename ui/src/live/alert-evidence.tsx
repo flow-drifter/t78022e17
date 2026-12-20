@@ -1421,12 +1421,33 @@ function buildRecordedWireRows(record: unknown, flagged: ReadonlySet<string>): F
   return rows.length > 0 ? rows : [{ label: "Gateway recorded", value: "No comparable fields recorded" }];
 }
 
+function appendDecodedInnerRows(
+  rows: FactRow[],
+  inner: Record<string, unknown>,
+  show: (value: string) => string,
+) {
+  const addrs = formatStringList(inner.addrs, escapeControl);
+  const hints = formatStringList(inner.hints, escapeControl);
+  const chain = formatStringList(inner.chain, show);
+  const targets = formatStringList(inner.targets, show);
+  if (addrs !== null) rows.push({ label: "Core decoded addresses", value: addrs });
+  if (hints !== null && hints !== "None") rows.push({ label: "Core decoded address hints", value: hints });
+  if (chain !== null) rows.push({ label: "Core decoded CNAME chain", value: chain });
+  if (targets !== null) rows.push({ label: "Core decoded targets", value: targets });
+  if (Array.isArray(inner.records) && inner.records.length === 3 && inner.records.every((n) => typeof n === "number")) {
+    const [ans, auth, add] = inner.records as [number, number, number];
+    rows.push({
+      label: "Core decoded sections",
+      value: `${fmt(ans)} answer · ${fmt(auth)} authority · ${fmt(add)} additional`,
+    });
+  }
+}
+
 function buildDecodedWireRows(decodedRaw: unknown, flagged: ReadonlySet<string>): { rows: FactRow[]; fallback?: string } {
   if (decodedRaw == null) {
     return { rows: [{ label: "Core decoded wire", value: "Not captured" }] };
   }
   const obj = detailsObject(decodedRaw);
-  const show = (value: string) => displayText(value, flagged);
   const rows: FactRow[] = [];
   if (Object.hasOwn(obj, "error") && obj.error != null) {
     rows.push({
@@ -1436,21 +1457,7 @@ function buildDecodedWireRows(decodedRaw: unknown, flagged: ReadonlySet<string>)
   }
   const inner = detailsObject(obj.decoded);
   if (Object.keys(inner).length > 0) {
-    const addrs = formatStringList(inner.addrs, escapeControl);
-    const hints = formatStringList(inner.hints, escapeControl);
-    const chain = formatStringList(inner.chain, show);
-    const targets = formatStringList(inner.targets, show);
-    if (addrs !== null) rows.push({ label: "Core decoded addresses", value: addrs });
-    if (hints !== null && hints !== "None") rows.push({ label: "Core decoded address hints", value: hints });
-    if (chain !== null) rows.push({ label: "Core decoded CNAME chain", value: chain });
-    if (targets !== null) rows.push({ label: "Core decoded targets", value: targets });
-    if (Array.isArray(inner.records) && inner.records.length === 3 && inner.records.every((n) => typeof n === "number")) {
-      const [ans, auth, add] = inner.records as [number, number, number];
-      rows.push({
-        label: "Core decoded sections",
-        value: `${fmt(ans)} answer · ${fmt(auth)} authority · ${fmt(add)} additional`,
-      });
-    }
+    appendDecodedInnerRows(rows, inner, (value) => displayText(value, flagged));
   }
   if (rows.length > 0) return { rows };
   return { rows: [], fallback: displayValue(decodedRaw) };
@@ -1762,6 +1769,36 @@ function useEvidenceCheckCatalog(activeProfileId: string | null, hasCopyLookups:
   );
 }
 
+function dedupeEvidenceAnswers(pages: readonly EvidenceView[]): EvidenceAnswer[] {
+  const seen = new Set<string>();
+  const out: EvidenceAnswer[] = [];
+  for (const p of pages) {
+    for (const a of p.answers) {
+      const key = `${a.source}:${a.answer_id}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(a);
+      }
+    }
+  }
+  return out;
+}
+
+function describeExportError(error: unknown): string {
+  if (error instanceof ApiError) {
+    if (error.status === 503 || error.code === "busy") {
+      return `Too many evidence exports are running on Core (${errorMessage(error)}). Wait a moment and try again.`;
+    }
+    if (error.code === "interrupted") {
+      return "The evidence export stream was interrupted before finishing. No partial file was saved; try again.";
+    }
+    if (error.status === 0 && error.code === "network") {
+      return "Could not reach picket-core. No partial file was saved; try again.";
+    }
+  }
+  return errorMessage(error);
+}
+
 export function LiveAlertEvidence({
   alert,
   keepsEvidence,
@@ -1817,20 +1854,7 @@ export function LiveAlertEvidence({
   const pages = useMemo(() => evidenceQuery.data?.pages ?? [], [evidenceQuery.data?.pages]);
   const firstPage = pages[0];
   const items: EvidenceRecord[] = useMemo(() => pages.flatMap((p) => p.items), [pages]);
-  const answers: EvidenceAnswer[] = useMemo(() => {
-    const seen = new Set<string>();
-    const out: EvidenceAnswer[] = [];
-    for (const p of pages) {
-      for (const a of p.answers) {
-        const key = `${a.source}:${a.answer_id}`;
-        if (!seen.has(key)) {
-          seen.add(key);
-          out.push(a);
-        }
-      }
-    }
-    return out;
-  }, [pages]);
+  const answers: EvidenceAnswer[] = useMemo(() => dedupeEvidenceAnswers(pages), [pages]);
   const retainedTotal = firstPage?.total ?? 0;
   const examples = firstPage?.examples ?? [];
   const rule = firstPage?.rule ?? null;
@@ -1893,21 +1917,6 @@ export function LiveAlertEvidence({
     if (activeCopyIndex < 0) return;
     const next = items[activeCopyIndex + delta];
     if (next) chooseCopy(next.id);
-  }
-
-  function describeExportError(error: unknown): string {
-    if (error instanceof ApiError) {
-      if (error.status === 503 || error.code === "busy") {
-        return `Too many evidence exports are running on Core (${errorMessage(error)}). Wait a moment and try again.`;
-      }
-      if (error.code === "interrupted") {
-        return "The evidence export stream was interrupted before finishing. No partial file was saved; try again.";
-      }
-      if (error.status === 0 && error.code === "network") {
-        return "Could not reach picket-core. No partial file was saved; try again.";
-      }
-    }
-    return errorMessage(error);
   }
 
   async function handleExportSnapshot() {

@@ -221,6 +221,45 @@ const PROGRESS_BYTES = 1024 * 1024;
 
 const cancelled = () => new DOMException("The download was cancelled.", "AbortError");
 
+function responseContentLength(r: Response): number | null {
+  if (!r.headers.has("content-length")) return null;
+  const length = Number(r.headers.get("content-length") ?? "");
+  return Number.isSafeInteger(length) && length >= 0 ? length : null;
+}
+
+async function readStreamParts(
+  reader: ReadableStreamDefaultReader<Uint8Array<ArrayBuffer>>,
+  total: number | null,
+  { signal, onProgress }: DownloadOptions,
+): Promise<{ parts: Blob[]; received: number }> {
+  const parts: Blob[] = [];
+  let pending: Uint8Array<ArrayBuffer>[] = [];
+  let pendingBytes = 0;
+  let received = 0;
+  let reported = 0;
+  onProgress?.(0, total);
+  for (;;) {
+    const { done, value } = await reader.read();
+    // A cancelled body ends as if done: what arrived is incomplete.
+    if (signal?.aborted) throw cancelled();
+    if (done) break;
+    pending.push(value);
+    pendingBytes += value.byteLength;
+    received += value.byteLength;
+    if (pendingBytes >= GATHER_BYTES) {
+      parts.push(new Blob(pending));
+      pending = [];
+      pendingBytes = 0;
+    }
+    if (received - reported >= PROGRESS_BYTES) {
+      reported = received;
+      onProgress?.(received, total);
+    }
+  }
+  if (pending.length) parts.push(new Blob(pending));
+  return { parts, received };
+}
+
 /**
  * A response body as one Blob, read as it arrives so the page can show progress and stop it: a
  * cancel (`signal`) cancels the body, which closes the connection, so core ends its side (a
@@ -235,46 +274,22 @@ async function readBlob(r: Response, { signal, onProgress }: DownloadOptions): P
     onProgress?.(blob.size, blob.size);
     return blob;
   }
-  const length = Number(r.headers.get("content-length") ?? "");
-  const total = r.headers.has("content-length") && Number.isSafeInteger(length) && length >= 0 ? length : null;
+  const total = responseContentLength(r);
   const reader = r.body.getReader();
   const stop = () => void reader.cancel().catch(() => undefined);
   if (signal?.aborted) stop();
   signal?.addEventListener("abort", stop);
-  const parts: Blob[] = [];
-  let pending: Uint8Array<ArrayBuffer>[] = [];
-  let pendingBytes = 0;
-  let received = 0;
-  let reported = 0;
-  onProgress?.(0, total);
+  let result: { parts: Blob[]; received: number };
   try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      // A cancelled body ends as if done: what arrived is incomplete.
-      if (signal?.aborted) throw cancelled();
-      if (done) break;
-      pending.push(value);
-      pendingBytes += value.byteLength;
-      received += value.byteLength;
-      if (pendingBytes >= GATHER_BYTES) {
-        parts.push(new Blob(pending));
-        pending = [];
-        pendingBytes = 0;
-      }
-      if (received - reported >= PROGRESS_BYTES) {
-        reported = received;
-        onProgress?.(received, total);
-      }
-    }
+    result = await readStreamParts(reader, total, { signal, onProgress });
   } finally {
     signal?.removeEventListener("abort", stop);
   }
-  if (!r.headers.get("content-encoding") && total !== null && received < total) {
+  if (!r.headers.get("content-encoding") && total !== null && result.received < total) {
     throw new Error("The download ended before all bytes arrived.");
   }
-  if (pending.length) parts.push(new Blob(pending));
-  onProgress?.(received, total);
-  return new Blob(parts, { type });
+  onProgress?.(result.received, total);
+  return new Blob(result.parts, { type });
 }
 
 export function saveBlob(blob: Blob, name: string) {

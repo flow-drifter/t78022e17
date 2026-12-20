@@ -331,24 +331,7 @@ export interface ProfileCheckScope {
   feedIds: ReadonlySet<string>;
 }
 
-export function profileCheckScope(
-  profile: ProfileDef,
-  zones: readonly ForwardZoneDef[],
-  bundles: readonly BundleDef[],
-  providers: readonly LookupProviderDef[],
-): ProfileCheckScope {
-  const zoneIds = new Set((profile.forward_zones ?? []).filter(Boolean));
-  const groupIds = new Set<string>();
-  for (const z of zones) {
-    if (z.id && zoneIds.has(z.id) && z.group) groupIds.add(z.group);
-  }
-  const providerIds = new Set<string>();
-  for (const a of profile.lookup_providers ?? []) {
-    if ((a.timing ?? "before_answer") === "before_answer" && a.provider) providerIds.add(a.provider);
-  }
-  const lookups = buildLookupScopes(profile, providers);
-  const scopeBundleIds = lookups.flatMap((l) => [...l.skips, ...l.onlyIn.flat()]);
-  const bundleIds = new Set(bundlesToExplain(profile, scopeBundleIds));
+function collectScopedFeedIds(bundles: readonly BundleDef[], bundleIds: ReadonlySet<string>): Set<string> {
   const feedIds = new Set<string>();
   for (const b of bundles) {
     if (!b.id || !bundleIds.has(b.id)) continue;
@@ -356,6 +339,30 @@ export function profileCheckScope(
       if (member.feed) feedIds.add(member.feed);
     }
   }
+  return feedIds;
+}
+
+export function profileCheckScope(
+  profile: ProfileDef,
+  zones: readonly ForwardZoneDef[],
+  bundles: readonly BundleDef[],
+  providers: readonly LookupProviderDef[],
+): ProfileCheckScope {
+  const zoneIds = new Set((profile.forward_zones ?? []).filter(Boolean));
+  const groupIds = new Set(
+    zones
+      .filter((z) => Boolean(z.id && zoneIds.has(z.id) && z.group))
+      .map((z) => z.group ?? ""),
+  );
+  const providerIds = new Set(
+    (profile.lookup_providers ?? [])
+      .filter((a) => (a.timing ?? "before_answer") === "before_answer" && Boolean(a.provider))
+      .map((a) => a.provider ?? ""),
+  );
+  const lookups = buildLookupScopes(profile, providers);
+  const scopeBundleIds = lookups.flatMap((l) => [...l.skips, ...l.onlyIn.flat()]);
+  const bundleIds = new Set(bundlesToExplain(profile, scopeBundleIds));
+  const feedIds = collectScopedFeedIds(bundles, bundleIds);
   return { zoneIds, groupIds, providerIds, bundleIds, feedIds };
 }
 
