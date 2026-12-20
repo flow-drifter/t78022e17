@@ -87,13 +87,14 @@ it("keeps earlier clients when a page expires and resets to a fresh range", asyn
   expect(screen.queryByText("Outside retained history")).not.toBeInTheDocument();
 });
 
-it("counts active clients from Core's client-only total while pages remain, and as a lower bound when its scan is capped", async () => {
+it("counts active clients from Core's client-only total while pages remain, as a lower bound when its scan is capped, and as approximate with unread inventory", async () => {
   let capped = false;
+  let unread = false;
   const api = mockApi(
     makeClientRoutes({
       seen: ({ query }) => {
-        if (query.has("cursor")) return { items: [second], next_cursor: null, total: 3, complete: !capped, inventory_complete: true };
-        return { items: [first], next_cursor: "devices-2", total: 3, complete: !capped, inventory_complete: true };
+        if (query.has("cursor")) return { items: [second], next_cursor: null, total: 3, complete: !capped, inventory_complete: !unread };
+        return { items: [first], next_cursor: "devices-2", total: 3, complete: !capped, inventory_complete: !unread };
       },
     }),
   );
@@ -105,4 +106,8 @@ it("counts active clients from Core's client-only total while pages remain, and 
   capped = true;
   await qc.invalidateQueries({ queryKey: ["devices"] });
   expect(await screen.findByText(/\(3\+ active in/)).toBeInTheDocument();
+
+  unread = true;
+  await qc.invalidateQueries({ queryKey: ["devices"] });
+  expect(await screen.findByText(/\(about 3\+ active in/)).toBeInTheDocument();
 });

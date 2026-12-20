@@ -174,6 +174,8 @@ async fn a_dns_allows_scope_is_the_one_its_gateway_reported() {
             // States no scope: keeps the one reported.
             rec(7, 3, "a-wide", "changed", None),
             rec(8, 0, "a-ended", "revoked", Some(true)),
+            rec(11, 0, "a-narrowed", "created", Some(true)),
+            rec(12, 2, "a-narrowed", "changed", Some(false)),
             rec(9, 0, "a-unstated", "created", None),
             ip,
         ],
@@ -194,6 +196,7 @@ async fn a_dns_allows_scope_is_the_one_its_gateway_reported() {
             ("a-ended", &json!(true)),
             ("a-exact", &json!(false)),
             ("a-ip", &Value::Null),
+            ("a-narrowed", &json!(false)),
             ("a-unstated", &Value::Null),
             ("a-wide", &json!(true)),
             ("a-widened", &json!(true)),

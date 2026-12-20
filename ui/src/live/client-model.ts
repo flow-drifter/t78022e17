@@ -788,11 +788,14 @@ export function compareClientRows(a: ClientRowContext, b: ClientRowContext, sort
 }
 
 /**
- * How exact an active count is: `exact`; `atLeast` when Core's scan stopped at its bound or rows
- * remain unloaded; `approximate` when a gateway's UniFi inventory is unread, so Core could not
- * leave out its equipment and the count may include it.
+ * How exact an active count is. `atLeast`: Core's scan stopped at its bound or rows remain
+ * unloaded. `approximate`: a gateway's UniFi inventory is unread, so Core could not leave out its
+ * equipment and the count may include it.
  */
-export type CountBound = "exact" | "atLeast" | "approximate";
+export interface CountBound {
+  atLeast: boolean;
+  approximate: boolean;
+}
 
 /**
  * Active clients from `GET devices?clients_only=true`: Core leaves out UniFi equipment before it
@@ -803,7 +806,7 @@ export function computeClientActiveSummary(opts: {
   visibleRows: readonly CombinedClientRow[];
   isFiltered: boolean;
   firstPageTotal: number | undefined;
-  firstPageComplete: boolean;
+  scanComplete: boolean;
   hasNextPage: boolean;
   inventoryComplete: boolean;
 }): { activeCount: number; activeBound: CountBound } {
@@ -812,21 +815,17 @@ export function computeClientActiveSummary(opts: {
   let lowerBound: boolean;
   if (opts.isFiltered) {
     activeCount = opts.visibleRows.filter(isActive).length;
-    lowerBound = opts.hasNextPage || !opts.firstPageComplete;
+    lowerBound = opts.hasNextPage || !opts.scanComplete;
   } else {
     const loadedActive = opts.allRows.filter(isActive).length;
     activeCount = Math.max(loadedActive, opts.firstPageTotal ?? 0);
-    lowerBound = !opts.firstPageComplete || (opts.hasNextPage && opts.firstPageTotal === undefined);
+    lowerBound = !opts.scanComplete || (opts.hasNextPage && opts.firstPageTotal === undefined);
   }
-  let activeBound: CountBound = "exact";
-  if (!opts.inventoryComplete) activeBound = "approximate";
-  else if (lowerBound) activeBound = "atLeast";
-  return { activeCount, activeBound };
+  return { activeCount, activeBound: { atLeast: lowerBound, approximate: !opts.inventoryComplete } };
 }
 
 function formatCount(n: number, bound: CountBound): string {
-  if (bound === "approximate") return `about ${fmt(n)}`;
-  return `${fmt(n)}${bound === "atLeast" ? "+" : ""}`;
+  return `${bound.approximate ? "about " : ""}${fmt(n)}${bound.atLeast ? "+" : ""}`;
 }
 
 export function formatClientsFooter(
