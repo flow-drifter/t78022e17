@@ -221,38 +221,58 @@ function computeZoneHostImpact(
   };
 }
 
-function resolveRunningWebTls(savedTls: string | undefined, plainHttp: boolean | undefined): "managed" | "file" | "off" {
+type WebTlsMode = "managed" | "file" | "off";
+
+type LostAnswerPending = {
+  from: string;
+  snap: ReviewSnapshot;
+  updateCount: number;
+};
+
+function resolveRunningWebTls(
+  runningTls: string | undefined,
+  savedTls: string | undefined,
+  plainHttp: boolean | undefined,
+): WebTlsMode {
+  if (runningTls === "managed" || runningTls === "file" || runningTls === "off") return runningTls;
   if (plainHttp === true) return "off";
-  if (plainHttp === false && savedTls === "off") return "managed";
-  if (savedTls === "file") return "file";
-  if (savedTls === "off") return "off";
+  if (savedTls === "off") return plainHttp === false ? "managed" : "off";
   return "managed";
 }
 
-function listenerRotationCopy(webTls: "managed" | "file" | "off", savedTls: string | undefined) {
+function pendingTlsRestartNote(webTls: WebTlsMode, savedTls: string | undefined): string {
+  if (!savedTls || savedTls === webTls) return "";
+  if (webTls === "managed") {
+    const label = savedTls === "file" ? "an external certificate file" : "plain HTTP";
+    return ` (${label} was saved but does not take effect until Core restarts)`;
+  }
+  if (webTls === "file") {
+    const label = savedTls === "off" ? "plain HTTP" : "managed HTTPS";
+    return ` (a saved ${label} change takes effect after restart)`;
+  }
+  return " (a saved HTTPS change takes effect after restart)";
+}
+
+function listenerRotationCopy(webTls: WebTlsMode, savedTls: string | undefined) {
+  const pending = pendingTlsRestartNote(webTls, savedTls);
   if (webTls === "file") {
     return {
-      intro:
-        "Core's console uses an externally supplied TLS certificate; trust this LAN CA root on devices that use Picket's gateway DoH, DoT or browser extension HTTPS endpoints.",
-      reviewDetail:
-        "Core's console and downloads ports continue using your configured external certificate file and will not be reissued by this rotation (if you switched to an external certificate file without restarting Core yet, Core is still serving its managed LAN CA certificate until restart). Gateways will reissue their managed DoH and DoT certificates from the new root, so devices using encrypted DNS, the browser extension against gateway HTTPS APIs, and any trust store holding the old root will need the new root.",
-      postRotationDetail:
-        "Core's console and downloads ports continue using your externally supplied certificate file (if you switched to file TLS without restarting Core yet, Core still serves its managed LAN CA certificate until restart). Gateways are switching DoH and DoT to the new root — save the replacement root below, verify its fingerprint, and confirm once you have saved the file before updating devices and trust stores.",
+      intro: `Core's console currently uses an externally supplied TLS certificate${pending}; trust this LAN CA root on devices that use Picket's gateway DoH, DoT or browser extension HTTPS endpoints.`,
+      reviewDetail: `Core's console and downloads ports continue using your configured external certificate file${pending} and will not be reissued by this rotation. Gateways will reissue their managed DoH and DoT certificates from the new root, so devices using encrypted DNS, the browser extension against gateway HTTPS APIs, and any trust store holding the old root will need the new root.`,
+      postRotationDetail: `Core's console and downloads ports continue using your externally supplied certificate file${pending}. Gateways are switching DoH and DoT to the new root — save the replacement root below, verify its fingerprint, and confirm once you have saved the file before updating devices and trust stores.`,
     };
   }
   if (webTls === "off") {
-    const pendingRestart = savedTls && savedTls !== "off" ? " (a saved HTTPS change takes effect after restart)" : "";
     return {
-      intro: `Core's console currently uses plain HTTP${pendingRestart}; trust this LAN CA root on devices that use Picket's gateway DoH, DoT or browser extension HTTPS endpoints.`,
-      reviewDetail: `Core's console and downloads ports currently use plain HTTP${pendingRestart} and do not use a LAN CA certificate. Gateways will reissue their managed DoH and DoT certificates from the new root, so devices using encrypted DNS, the browser extension against gateway HTTPS APIs, and any trust store holding the old root will need the new root.`,
-      postRotationDetail: `Core's console currently runs over plain HTTP${pendingRestart}, so browser access to the console does not depend on this root. Gateways are switching DoH and DoT to the new root — save the replacement root below, verify it against <data-dir>/lanca/ca.crt on Core's host, and confirm once you have saved the file.`,
+      intro: `Core's console currently uses plain HTTP${pending}; trust this LAN CA root on devices that use Picket's gateway DoH, DoT or browser extension HTTPS endpoints.`,
+      reviewDetail: `Core's console and downloads ports currently use plain HTTP${pending} and do not use a LAN CA certificate. Gateways will reissue their managed DoH and DoT certificates from the new root, so devices using encrypted DNS, the browser extension against gateway HTTPS APIs, and any trust store holding the old root will need the new root.`,
+      postRotationDetail: `Core's console currently runs over plain HTTP${pending}, so browser access to the console does not depend on this root. Gateways are switching DoH and DoT to the new root — save the replacement root below, verify it against <data-dir>/lanca/ca.crt on Core's host, and confirm once you have saved the file.`,
     };
   }
-  const pendingOff = savedTls === "off" ? " (plain HTTP was saved but does not take effect until Core restarts)" : "";
   return {
-    intro: `Trust this root on devices that use Picket's managed HTTPS console, downloads, DoH or DoT services${pendingOff}.`,
-    reviewDetail: `Core will immediately reissue its managed HTTPS certificate for the console and downloads ports${pendingOff}, and gateways will renew their DoH and DoT certificates. New HTTPS requests from this browser may fail until you trust the replacement root, and devices trusting the LAN CA will need the new root.`,
-    postRotationDetail: `Core has already switched its managed HTTPS certificate to the new root${pendingOff}, so new HTTPS requests from this browser may fail until you trust it. Save the replacement root using Download PEM or Download CRT below, verify its fingerprint, and confirm once you have saved the file before leaving or removing the old root.`,
+    intro: `Trust this root on devices that use Picket's managed HTTPS console, downloads, DoH or DoT services${pending}.`,
+    reviewDetail: `Core will immediately reissue its managed HTTPS certificate for the console and downloads ports${pending}, and gateways will renew their DoH and DoT certificates. New HTTPS requests from this browser may fail until you trust the replacement root, and devices trusting the LAN CA will need the new root.`,
+    postRotationDetail: `Core has already switched its managed HTTPS certificate to the new root${pending}, so new HTTPS requests from this browser may fail until you trust it. Save the replacement root using Download PEM or Download CRT below, verify its fingerprint, and confirm once you have saved the file before leaving or removing the old root.`,
   };
 }
 
@@ -590,7 +610,7 @@ function LanCaRootSection({
   onConfirmDownloaded,
 }: Readonly<{
   view: SettingsView;
-  webTls: "managed" | "file" | "off";
+  webTls: WebTlsMode;
   currentFp: string;
   clockSynced: boolean;
   needsDownload: boolean;
@@ -817,6 +837,303 @@ function useCheckedRoot(availablePem: string, currentFp: string) {
   };
 }
 
+function useLostRotationRecovery(
+  pending: LostAnswerPending | null,
+  onResolved: (pending: LostAnswerPending, fresh: SettingsView) => void,
+) {
+  const qc = useQueryClient();
+  const onResolvedRef = useRef(onResolved);
+  useEffect(() => {
+    onResolvedRef.current = onResolved;
+  }, [onResolved]);
+
+  useEffect(() => {
+    if (!pending) return;
+    let handled = false;
+    const tryResolve = (state: ReturnType<typeof qc.getQueryState<SettingsView>>) => {
+      if (handled || state?.status !== "success" || state.dataUpdateCount <= pending.updateCount || !state.data) {
+        return;
+      }
+      handled = true;
+      onResolvedRef.current(pending, state.data);
+    };
+    const unsub = qc.getQueryCache().subscribe((event) => {
+      if (event.type !== "updated") return;
+      if (event.query !== qc.getQueryCache().find({ queryKey: qk.settings })) return;
+      tryResolve(qc.getQueryState<SettingsView>(qk.settings));
+    });
+    const current = qc.getQueryState<SettingsView>(qk.settings);
+    if (current?.status === "success" && current.dataUpdateCount > pending.updateCount) {
+      queueMicrotask(() => tryResolve(qc.getQueryState<SettingsView>(qk.settings)));
+    }
+    return () => {
+      handled = true;
+      unsub();
+    };
+  }, [pending, qc]);
+}
+
+function resolveRootDownloadUrls(identity: { services: { root?: string | null; downloads?: string | null; downloads_http?: string | null } } | undefined) {
+  const rootBase = stripTrailingSlashes(
+    identity?.services.root ?? identity?.services.downloads ?? identity?.services.downloads_http ?? "",
+  );
+  return {
+    crtHref: rootBase ? `${rootBase}/lanca/ca.crt` : null,
+    pemHref: rootBase ? `${rootBase}/lanca/ca.pem` : null,
+    httpFallback: identity?.services.downloads_http
+      ? `${stripTrailingSlashes(identity.services.downloads_http)}/lanca/ca.crt`
+      : null,
+  };
+}
+
+function resolveExternalRotationState(
+  externalRotation: ExternalRotationState | null,
+  needsDownload: boolean,
+  rotatedRoot: { fingerprint: string; pem: string } | null,
+  viewFingerprint: string,
+): { effective: ExternalRotationState | null; pending: boolean } {
+  const supersededByView =
+    needsDownload && rotatedRoot !== null && Boolean(viewFingerprint) && rotatedRoot.fingerprint !== viewFingerprint;
+  const effective: ExternalRotationState | null =
+    externalRotation ??
+    (supersededByView
+      ? {
+          previous: rotatedRoot.fingerprint,
+          current: viewFingerprint,
+          supersededOwn: rotatedRoot.fingerprint,
+        }
+      : null);
+  return {
+    effective,
+    pending: effective !== null && viewFingerprint !== effective.current,
+  };
+}
+
+function RotationErrorBanner({
+  error,
+  lostAnswerPending,
+  refreshing,
+  onRetryRefresh,
+}: Readonly<{
+  error: string;
+  lostAnswerPending: boolean;
+  refreshing: boolean;
+  onRetryRefresh: () => void;
+}>) {
+  return (
+    <div role="alert">
+      <Note severity="critical" title="Rotation failed">
+        <p>{error}</p>
+        {lostAnswerPending && (
+          <div className="live-conflict-actions">
+            <button type="button" className="action secondary" disabled={refreshing} onClick={onRetryRefresh}>
+              {refreshing ? "Retrying…" : "Retry refresh"}
+            </button>
+          </div>
+        )}
+      </Note>
+    </div>
+  );
+}
+
+function StaleRootBanner({
+  staleRoot,
+  missingCurrent,
+  refreshing,
+  refreshError,
+  onRetryRefresh,
+  onReload,
+}: Readonly<{
+  staleRoot: StaleRoot;
+  missingCurrent: boolean;
+  refreshing: boolean;
+  refreshError: unknown;
+  onRetryRefresh: () => void;
+  onReload: () => void;
+}>) {
+  return (
+    <div role="alert">
+      <Note severity="warning" title="LAN CA root changed elsewhere">
+        <p>{staleRoot.message}</p>
+        {missingCurrent && (
+          <p>
+            Current LAN CA details could not be refreshed from Core, so your edits are kept until current state loads.
+            {refreshError != null ? ` (${errorMessage(refreshError)})` : ""}
+          </p>
+        )}
+        <div className="live-conflict-actions">
+          {missingCurrent ? (
+            <button type="button" className="action secondary" disabled={refreshing} onClick={onRetryRefresh}>
+              {refreshing ? "Retrying…" : "Retry refresh"}
+            </button>
+          ) : (
+            <button type="button" className="action secondary" onClick={onReload}>
+              Reload root state
+            </button>
+          )}
+        </div>
+      </Note>
+    </div>
+  );
+}
+
+function LanCaRotationSection({
+  webTls,
+  displayedZones,
+  zonesEdited,
+  zonesSetChanged,
+  zoneIssue,
+  error,
+  lostAnswerPending,
+  refreshing,
+  staleRoot,
+  staleRootMissingCurrent,
+  staleSettings,
+  conflictRefreshError,
+  reviewSnapshot,
+  rootDrifted,
+  hostImpact,
+  reviewDetail,
+  pending,
+  rotationDisabled,
+  onZonesChange,
+  onRetryRefresh,
+  onResetDraft,
+  onOverwrite,
+  onPrimaryAction,
+}: Readonly<{
+  webTls: WebTlsMode;
+  displayedZones: string;
+  zonesEdited: boolean;
+  zonesSetChanged: boolean;
+  zoneIssue: string | null;
+  error: string;
+  lostAnswerPending: boolean;
+  refreshing: boolean;
+  staleRoot: StaleRoot | null;
+  staleRootMissingCurrent: boolean;
+  staleSettings: StaleSettings | null;
+  conflictRefreshError: unknown;
+  reviewSnapshot: ReviewSnapshot | null;
+  rootDrifted: boolean;
+  hostImpact: ZoneHostImpact;
+  reviewDetail: string;
+  pending: boolean;
+  rotationDisabled: boolean;
+  onZonesChange: (next: string) => void;
+  onRetryRefresh: () => void;
+  onResetDraft: () => void;
+  onOverwrite: () => void;
+  onPrimaryAction: () => void;
+}>) {
+  const reviewing = reviewSnapshot !== null;
+  return (
+    <section>
+      <h2>
+        <Globe size={16} />
+        Permitted zones and rotation
+      </h2>
+      <p>
+        Changing permitted zones or rotating the root replaces the LAN CA certificate.{" "}
+        {webTls === "managed"
+          ? "Core reissues its managed HTTPS certificate and gateways renew their DoH and DoT certificates."
+          : "Gateways renew their managed DoH and DoT certificates."}
+      </p>
+      <label className="field">
+        <span>Permitted zones</span>
+        <input
+          data-unsaved={zonesEdited || undefined}
+          aria-label="Permitted zones"
+          spellCheck={false}
+          value={displayedZones}
+          onChange={(e) => onZonesChange(e.target.value)}
+        />
+      </label>
+      {zoneIssue && (
+        <div role="alert">
+          <Note severity="warning" title="Check permitted zones">
+            <p>{zoneIssue}</p>
+          </Note>
+        </div>
+      )}
+      {error && (
+        <RotationErrorBanner
+          error={error}
+          lostAnswerPending={lostAnswerPending}
+          refreshing={refreshing}
+          onRetryRefresh={onRetryRefresh}
+        />
+      )}
+      {staleRoot && (
+        <StaleRootBanner
+          staleRoot={staleRoot}
+          missingCurrent={staleRootMissingCurrent}
+          refreshing={refreshing}
+          refreshError={conflictRefreshError}
+          onRetryRefresh={onRetryRefresh}
+          onReload={onResetDraft}
+        />
+      )}
+      {staleSettings && (
+        <SettingsConflictBanner
+          conflict={staleSettings}
+          saving={pending}
+          retrying={refreshing}
+          refreshError={conflictRefreshError}
+          onRetryRefresh={onRetryRefresh}
+          warnings={
+            <>
+              <Note severity="warning" title="Root rotation impact">
+                <p>{reviewDetail}</p>
+              </Note>
+              <ZoneHostnameWarning impact={hostImpact} webTls={webTls} overwrite />
+            </>
+          }
+          onReload={onResetDraft}
+          onOverwrite={onOverwrite}
+        />
+      )}
+      {rootDrifted && (
+        <div role="alert">
+          <Note severity="warning" title="LAN CA root changed while confirming">
+            <p>
+              Another change replaced the LAN CA root while this confirmation was open. Review the current fingerprint
+              above before rotating again.
+            </p>
+          </Note>
+        </div>
+      )}
+      {reviewSnapshot && !rootDrifted && !staleSettings && (
+        <>
+          <Note severity="warning" title="Confirm root certificate replacement">
+            <p>
+              {reviewConfirmationLead(reviewSnapshot)}
+              <code>{reviewSnapshot.from.slice(0, 22)}…</code>). {reviewDetail} Offline gateways renew when they
+              reconnect.
+            </p>
+          </Note>
+          <ZoneHostnameWarning impact={hostImpact} webTls={webTls} />
+        </>
+      )}
+      <div className="row">
+        {(reviewing || zonesEdited) && (
+          <button type="button" className="action secondary" disabled={pending} onClick={onResetDraft}>
+            Cancel
+          </button>
+        )}
+        <button
+          type="button"
+          className={"action " + (reviewing && !rootDrifted ? "primary" : "secondary")}
+          disabled={rotationDisabled}
+          onClick={onPrimaryAction}
+        >
+          {rotationButtonLabel(pending, reviewing, rootDrifted, zonesSetChanged, zonesEdited)}
+        </button>
+      </div>
+    </section>
+  );
+}
+
 function LanCaEditor({
   view,
   refreshError,
@@ -839,7 +1156,7 @@ function LanCaEditor({
   const currentZones = useMemo(() => normalizeZonesArray(view.lanca.zones), [view.lanca.zones]);
   const currentFp = view.lanca.fingerprint || identity?.lanca_fingerprint || "";
   const clockSynced = view.lanca.clock_synced;
-  const webTls = resolveRunningWebTls(view.settings.web?.tls, identity?.plain_http);
+  const webTls = resolveRunningWebTls(view.lanca.web_tls, view.settings.web?.tls, identity?.plain_http);
 
   const [zonesText, setZonesText] = useState<string | null>(null);
   const [editBaseVersion, setEditBaseVersion] = useState<string | null>(null);
@@ -855,11 +1172,7 @@ function LanCaEditor({
     null,
   );
   const [conflictRefreshError, setConflictRefreshError] = useState<unknown>(null);
-  const [lostAnswerPending, setLostAnswerPending] = useState<{
-    from: string;
-    snap: ReviewSnapshot;
-    updateCount: number;
-  } | null>(null);
+  const [lostAnswerPending, setLostAnswerPending] = useState<LostAnswerPending | null>(null);
   const [openedLoc] = useState(() => ({
     protocol: window.location.protocol,
     hostname: window.location.hostname,
@@ -902,75 +1215,24 @@ function LanCaEditor({
     setRotatedRoot((prev) => (prev?.fingerprint === rotated.current ? prev : null));
   });
 
-  // Resolve a dropped rotation automatically once any subsequent settings read lands (background or manual retry).
-  useEffect(() => {
-    if (!lostAnswerPending) return;
-    const { from, snap, updateCount } = lostAnswerPending;
-    let handled = false;
-    const applyFresh = (fresh: SettingsView) => {
-      setLostAnswerPending(null);
-      setConflictRefreshError(null);
-      if (fresh.lanca.fingerprint && fresh.lanca.fingerprint !== from) {
-        ownRotationRef.current = { from, to: fresh.lanca.fingerprint, inFlight: false };
-        const nextZones = normalizeZonesArray(fresh.lanca.zones);
-        const impactAfter = computeZoneHostImpact(fresh, snap.previousZones, nextZones, openedLoc);
-        setRotatedFrom(from);
-        setExternalRotation(null);
-        if (fresh.lanca.pem) {
-          setRotatedRoot({ fingerprint: fresh.lanca.fingerprint, pem: fresh.lanca.pem });
-        }
-        setPostRotationImpact(impactAfter.willChange ? impactAfter : null);
-        setNeedsDownload(true);
-        setZonesText(null);
-        setEditBaseVersion(null);
-        setReviewSnapshot(null);
-        setError("");
-        setStaleRootState(null);
-        setStaleSettingsState(null);
-        notify("LAN CA root rotated after connection drop — download the new root");
-      } else {
-        setError("Current LAN CA state loaded and the root is unchanged. Review your settings before retrying rotation.");
-      }
-    };
-    const tryResolve = (state: ReturnType<typeof qc.getQueryState<SettingsView>>) => {
-      if (handled || !state || state.status !== "success" || state.dataUpdateCount <= updateCount || !state.data) {
-        return;
-      }
-      handled = true;
-      applyFresh(state.data);
-    };
-    const unsub = qc.getQueryCache().subscribe((event) => {
-      if (event.type !== "updated") return;
-      if (event.query !== qc.getQueryCache().find({ queryKey: qk.settings })) return;
-      tryResolve(qc.getQueryState<SettingsView>(qk.settings));
-    });
-    const current = qc.getQueryState<SettingsView>(qk.settings);
-    if (current && current.status === "success" && current.dataUpdateCount > updateCount) {
-      queueMicrotask(() => tryResolve(qc.getQueryState<SettingsView>(qk.settings)));
+  useLostRotationRecovery(lostAnswerPending, (pendingLost, fresh) => {
+    setLostAnswerPending(null);
+    setConflictRefreshError(null);
+    if (fresh.lanca.fingerprint && fresh.lanca.fingerprint !== pendingLost.from) {
+      ownRotationRef.current = { from: pendingLost.from, to: fresh.lanca.fingerprint, inFlight: false };
+      recordRotationSuccess(pendingLost.snap, fresh);
+      notify("LAN CA root rotated after connection drop — download the new root");
+      return;
     }
-    return () => {
-      handled = true;
-      unsub();
-    };
-  }, [lostAnswerPending, notify, openedLoc, qc]);
+    setError("Current LAN CA state loaded and the root is unchanged. Review your settings before retrying rotation.");
+  });
 
-  // Detect a root replaced while disconnected/resynced when this tab still holds an earlier unconfirmed root.
-  const supersededByView =
-    needsDownload &&
-    rotatedRoot !== null &&
-    Boolean(view.lanca.fingerprint) &&
-    rotatedRoot.fingerprint !== view.lanca.fingerprint;
-  const effectiveExternalRotation: ExternalRotationState | null =
-    externalRotation ??
-    (supersededByView
-      ? {
-          previous: rotatedRoot.fingerprint,
-          current: view.lanca.fingerprint,
-          supersededOwn: rotatedRoot.fingerprint,
-        }
-      : null);
-  const externalRotationPending =
-    effectiveExternalRotation !== null && view.lanca.fingerprint !== effectiveExternalRotation.current;
+  const { effective: effectiveExternalRotation, pending: externalRotationPending } = resolveExternalRotationState(
+    externalRotation,
+    needsDownload,
+    rotatedRoot,
+    view.lanca.fingerprint,
+  );
 
   const staleRoot = useMemo(() => {
     if (!staleRootState) return null;
@@ -1001,14 +1263,7 @@ function LanCaEditor({
   const hostImpact = computeZoneHostImpact(view, currentZones, reviewSnapshot?.proposed ?? proposed, openedLoc);
   const copy = listenerRotationCopy(webTls, view.settings.web?.tls);
 
-  const rootBase = stripTrailingSlashes(
-    identity?.services.root ?? identity?.services.downloads ?? identity?.services.downloads_http ?? "",
-  );
-  const crtHref = rootBase ? `${rootBase}/lanca/ca.crt` : null;
-  const pemHref = rootBase ? `${rootBase}/lanca/ca.pem` : null;
-  const httpFallback = identity?.services.downloads_http
-    ? `${stripTrailingSlashes(identity.services.downloads_http)}/lanca/ca.crt`
-    : null;
+  const { crtHref, pemHref, httpFallback } = resolveRootDownloadUrls(identity);
 
   const edgeDnsName = view.settings.edge_dns?.name?.trim() ?? "";
   const groupedListeners = groupListenersByEdge(view.lanca.listeners);
@@ -1168,165 +1423,56 @@ function LanCaEditor({
 
       <LanCaGatewaySection edgeDnsName={edgeDnsName} groupedListeners={groupedListeners} go={go} />
 
-      <section>
-        <h2>
-          <Globe size={16} />
-          Permitted zones and rotation
-        </h2>
-        <p>
-          Changing permitted zones or rotating the root replaces the LAN CA certificate.{" "}
-          {webTls === "managed"
-            ? "Core reissues its managed HTTPS certificate and gateways renew their DoH and DoT certificates."
-            : "Gateways renew their managed DoH and DoT certificates."}
-        </p>
-        <label className="field">
-          <span>Permitted zones</span>
-          <input
-            data-unsaved={zonesEdited || undefined}
-            aria-label="Permitted zones"
-            spellCheck={false}
-            value={displayedZones}
-            onChange={(e) => {
-              setZonesText(e.target.value);
-              if (editBaseVersion === null) setEditBaseVersion(view.version);
-              setReviewSnapshot(null);
-              setError("");
-              if (!staleRootMissingCurrent) setStaleRootState(null);
-              if (!staleSettingsMissingCurrent) setStaleSettingsState(null);
-              setConflictRefreshError(null);
-            }}
-          />
-        </label>
-        {zoneIssue && (
-          <div role="alert">
-            <Note severity="warning" title="Check permitted zones">
-              <p>{zoneIssue}</p>
-            </Note>
-          </div>
-        )}
-        {error && (
-          <div role="alert">
-            <Note severity="critical" title="Rotation failed">
-              <p>{error}</p>
-              {lostAnswerPending && (
-                <div className="live-conflict-actions">
-                  <button
-                    type="button"
-                    className="action secondary"
-                    disabled={refreshing}
-                    onClick={() => void retrySettingsRefresh()}
-                  >
-                    {refreshing ? "Retrying…" : "Retry refresh"}
-                  </button>
-                </div>
-              )}
-            </Note>
-          </div>
-        )}
-        {staleRoot && (
-          <div role="alert">
-            <Note severity="warning" title="LAN CA root changed elsewhere">
-              <p>{staleRoot.message}</p>
-              {staleRootMissingCurrent && (
-                <p>
-                  Current LAN CA details could not be refreshed from Core, so your edits are kept until current state
-                  loads.
-                  {conflictRefreshError != null ? ` (${errorMessage(conflictRefreshError)})` : ""}
-                </p>
-              )}
-              <div className="live-conflict-actions">
-                {staleRootMissingCurrent ? (
-                  <button
-                    type="button"
-                    className="action secondary"
-                    disabled={refreshing}
-                    onClick={() => void retrySettingsRefresh()}
-                  >
-                    {refreshing ? "Retrying…" : "Retry refresh"}
-                  </button>
-                ) : (
-                  <button type="button" className="action secondary" onClick={resetDraft}>
-                    Reload root state
-                  </button>
-                )}
-              </div>
-            </Note>
-          </div>
-        )}
-        {staleSettings && (
-          <SettingsConflictBanner
-            conflict={staleSettings}
-            saving={rotateLanca.isPending}
-            retrying={refreshing}
-            refreshError={conflictRefreshError}
-            onRetryRefresh={() => void retrySettingsRefresh()}
-            warnings={
-              <>
-                <Note severity="warning" title="Root rotation impact">
-                  <p>{copy.reviewDetail}</p>
-                </Note>
-                <ZoneHostnameWarning impact={hostImpact} webTls={webTls} overwrite />
-              </>
-            }
-            onReload={resetDraft}
-            onOverwrite={() => void runRotation(true)}
-          />
-        )}
-        {rootDrifted && (
-          <div role="alert">
-            <Note severity="warning" title="LAN CA root changed while confirming">
-              <p>
-                Another change replaced the LAN CA root while this confirmation was open. Review the current
-                fingerprint above before rotating again.
-              </p>
-            </Note>
-          </div>
-        )}
-        {reviewing && !rootDrifted && !staleSettings && (
-          <>
-            <Note severity="warning" title="Confirm root certificate replacement">
-              <p>
-                {reviewConfirmationLead(reviewSnapshot)}
-                <code>{reviewSnapshot.from.slice(0, 22)}…</code>). {copy.reviewDetail} Offline gateways renew when they
-                reconnect.
-              </p>
-            </Note>
-            <ZoneHostnameWarning impact={hostImpact} webTls={webTls} />
-          </>
-        )}
-        <div className="row">
-          {(reviewing || zonesEdited) && (
-            <button type="button" className="action secondary" disabled={rotateLanca.isPending} onClick={resetDraft}>
-              Cancel
-            </button>
-          )}
-          <button
-            type="button"
-            className={"action " + (reviewing && !rootDrifted ? "primary" : "secondary")}
-            disabled={rotationDisabled}
-            onClick={() => {
-              if (!reviewing || rootDrifted) {
-                setError("");
-                setStaleRootState(null);
-                setStaleSettingsState(null);
-                setConflictRefreshError(null);
-                setReviewSnapshot({
-                  from: currentFp,
-                  baseVersion: editBaseVersion ?? view.version,
-                  proposed,
-                  zonesSetChanged,
-                  zonesEdited,
-                  previousZones: currentZones,
-                });
-                return;
-              }
-              void runRotation(false);
-            }}
-          >
-            {rotationButtonLabel(rotateLanca.isPending, reviewing, rootDrifted, zonesSetChanged, zonesEdited)}
-          </button>
-        </div>
-      </section>
+      <LanCaRotationSection
+        webTls={webTls}
+        displayedZones={displayedZones}
+        zonesEdited={zonesEdited}
+        zonesSetChanged={zonesSetChanged}
+        zoneIssue={zoneIssue}
+        error={error}
+        lostAnswerPending={lostAnswerPending !== null}
+        refreshing={refreshing}
+        staleRoot={staleRoot}
+        staleRootMissingCurrent={staleRootMissingCurrent}
+        staleSettings={staleSettings}
+        conflictRefreshError={conflictRefreshError}
+        reviewSnapshot={reviewSnapshot}
+        rootDrifted={rootDrifted}
+        hostImpact={hostImpact}
+        reviewDetail={copy.reviewDetail}
+        pending={rotateLanca.isPending}
+        rotationDisabled={rotationDisabled}
+        onZonesChange={(next) => {
+          setZonesText(next);
+          if (editBaseVersion === null) setEditBaseVersion(view.version);
+          setReviewSnapshot(null);
+          setError("");
+          if (!staleRootMissingCurrent) setStaleRootState(null);
+          if (!staleSettingsMissingCurrent) setStaleSettingsState(null);
+          setConflictRefreshError(null);
+        }}
+        onRetryRefresh={() => void retrySettingsRefresh()}
+        onResetDraft={resetDraft}
+        onOverwrite={() => void runRotation(true)}
+        onPrimaryAction={() => {
+          if (!reviewing || rootDrifted) {
+            setError("");
+            setStaleRootState(null);
+            setStaleSettingsState(null);
+            setConflictRefreshError(null);
+            setReviewSnapshot({
+              from: currentFp,
+              baseVersion: editBaseVersion ?? view.version,
+              proposed,
+              zonesSetChanged,
+              zonesEdited,
+              previousZones: currentZones,
+            });
+            return;
+          }
+          void runRotation(false);
+        }}
+      />
     </div>
   );
 }

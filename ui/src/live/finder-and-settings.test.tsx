@@ -37,6 +37,7 @@ function makeSettings(overrides: {
       download: "/lanca/ca.crt",
       pem: "",
       clock_synced: true,
+      web_tls: overrides.tls ?? "managed",
       listeners: [],
     },
     settings: {

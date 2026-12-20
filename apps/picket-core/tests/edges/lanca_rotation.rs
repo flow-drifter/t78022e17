@@ -31,11 +31,11 @@ use tokio_util::sync::CancellationToken;
 /// A UI API request, over HTTPS when the web port serves the managed certificate (the test
 /// client accepts it without trusting it).
 fn ui(c: &common::Core, method: Method, path: &str) -> reqwest::RequestBuilder {
-    let scheme = if c.state.settings().web.tls == picket_core::settings::WebTls::Off {
-        "http"
-    } else {
-        "https"
-    };
+    let tls = c.state.services.get().map_or(
+        c.state.settings().web.tls != picket_core::settings::WebTls::Off,
+        |s| s.tls,
+    );
+    let scheme = if tls { "https" } else { "http" };
     common::client()
         .request(method, format!("{}/api/ui/v1{path}", c.base(scheme)))
         .header("cookie", c.cookie())
@@ -1764,6 +1764,7 @@ async fn reordered_rotation_keeps_settings_root_and_derived_names_consistent() {
     let body: Value = r.json().await.unwrap();
     let fp3 = body["lanca"]["fingerprint"].as_str().unwrap().to_string();
     assert_ne!(fp3, fp2);
+    assert_eq!(body["lanca"]["web_tls"], json!("managed"));
     assert_eq!(body["lanca"]["zones"], json!(["corp.lan", "home.arpa"]));
     assert_eq!(
         body["settings"]["lanca"]["zones"],
@@ -1798,6 +1799,16 @@ async fn reordered_rotation_keeps_settings_root_and_derived_names_consistent() {
         })
         .collect();
     assert_eq!(sans, vec!["picket.corp.lan"]);
+
+    // Saving web.tls = off without restarting still reports the running managed TLS mode.
+    let (st, off_body) = put_settings(&c, json!({"web": {"tls": "off"}})).await;
+    assert_eq!(st, StatusCode::OK, "{off_body}");
+    assert_eq!(off_body["settings"]["web"]["tls"], json!("off"));
+    assert_eq!(off_body["lanca"]["web_tls"], json!("managed"));
+    // Restore managed before restart so the restart below exercises the same listener mode.
+    let (st, managed_body) = put_settings(&c, json!({"web": {"tls": "managed"}})).await;
+    assert_eq!(st, StatusCode::OK, "{managed_body}");
+    assert_eq!(managed_body["lanca"]["web_tls"], json!("managed"));
 
     // Across restart, both the loaded root constraints and saved settings agree on the new order.
     let (_dir, state, stop) = restart(c).await;
@@ -1848,6 +1859,7 @@ async fn file_tls_rotation_preserves_external_cert_and_supports_single_label_and
     assert_eq!(r.status(), StatusCode::OK);
     let body: Value = r.json().await.unwrap();
     assert_ne!(body["lanca"]["fingerprint"], fp1);
+    assert_eq!(body["lanca"]["web_tls"], json!("file"));
     assert_eq!(body["settings"]["lanca"]["zones"], json!(["lan"]));
     assert_eq!(
         body["settings"]["edge_dns"]["name"], "",
@@ -1864,6 +1876,12 @@ async fn file_tls_rotation_preserves_external_cert_and_supports_single_label_and
     assert_eq!(st, StatusCode::OK, "{body}");
     assert_eq!(c.state.settings().web_names(), vec!["lan"]);
     assert_eq!(c.state.settings().edge_dns.name, "doh.lan");
+
+    // Saving web.tls = managed without restarting still reports the running file TLS mode.
+    let (st, pending_managed) = put_settings(&c, json!({"web": {"tls": "managed"}})).await;
+    assert_eq!(st, StatusCode::OK, "{pending_managed}");
+    assert_eq!(pending_managed["settings"]["web"]["tls"], json!("managed"));
+    assert_eq!(pending_managed["lanca"]["web_tls"], json!("file"));
 
     // External certificate files remain untouched.
     assert_eq!(std::fs::read_to_string(&cert_path).unwrap(), cert.pem());

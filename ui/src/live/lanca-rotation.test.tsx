@@ -95,6 +95,7 @@ function baseSettingsView(overrides: Record<string, unknown> = {}) {
       download: "/lanca/ca.crt",
       pem: ROOT_1.pem,
       clock_synced: true,
+      web_tls: "managed" as "managed" | "file" | "off",
       listeners: [
         { edge_id: "e-1", edge_name: "Home gateway", listener: "doh", state: "current", root: ROOT_1.fp },
       ],
@@ -323,6 +324,7 @@ describe("live LAN CA root rotation guards, zone order consistency, and conflict
           pure: true,
           body: () => {
             const v = baseSettingsView();
+            v.lanca.web_tls = tls;
             v.settings.web.tls = tls;
             v.lanca.fingerprint = activeRoot.fp;
             v.lanca.pem = activeRoot.pem;
@@ -335,6 +337,7 @@ describe("live LAN CA root rotation guards, zone order consistency, and conflict
           body: () => {
             activeRoot = ROOT_2;
             const v = baseSettingsView({ version: "v2" });
+            v.lanca.web_tls = tls;
             v.settings.web.tls = tls;
             v.lanca.fingerprint = activeRoot.fp;
             v.lanca.pem = activeRoot.pem;
@@ -356,7 +359,6 @@ describe("live LAN CA root rotation guards, zone order consistency, and conflict
   it("explains concurrent root replacement from another tab, hides stale downloads while refreshing, and flags a superseded local rotation", async () => {
     const ws = installMockWebSocket();
     let activeRoot: { fp: string; pem: string } = ROOT_1;
-    let holdRefresh: (() => void) | null = null;
 
     mockApi([
       { method: "GET", path: "/identity", pure: true, body: () => baseIdentity({ lanca_fingerprint: activeRoot.fp }) },
@@ -364,15 +366,7 @@ describe("live LAN CA root rotation guards, zone order consistency, and conflict
         method: "GET",
         path: "/settings",
         pure: true,
-        body: async () => {
-          if (holdRefresh) {
-            await new Promise<void>((resolve) => {
-              const fn = holdRefresh;
-              holdRefresh = null;
-              fn?.();
-              resolve();
-            });
-          }
+        body: () => {
           const v = baseSettingsView();
           v.lanca.fingerprint = activeRoot.fp;
           v.lanca.pem = activeRoot.pem;
@@ -679,33 +673,63 @@ describe("live LAN CA root rotation guards, zone order consistency, and conflict
     ws.restore();
   });
 
-  it("follows the running listener scheme rather than restart-pending saved web.tls", async () => {
-    mockApi([
-      {
-        method: "GET",
-        path: "/identity",
-        pure: true,
-        // Running Core is still serving HTTPS even though settings.web.tls was saved as "off" awaiting restart.
-        body: () => baseIdentity({ plain_http: false }),
-      },
-      {
-        method: "GET",
-        path: "/settings",
-        pure: true,
-        body: () => {
-          const v = baseSettingsView({ stored: ["web.tls"] });
-          v.settings.web.tls = "off";
-          return v;
+  it("follows Core's running listener TLS mode rather than restart-pending saved web.tls", async () => {
+    for (const [runningTls, savedTls, plainHttp, expectedReview, expectedPending] of [
+      [
+        "managed",
+        "file",
+        false,
+        /immediately reissue its managed HTTPS certificate/i,
+        /an external certificate file was saved but does not take effect until Core restarts/i,
+      ],
+      [
+        "managed",
+        "off",
+        false,
+        /immediately reissue its managed HTTPS certificate/i,
+        /plain HTTP was saved but does not take effect until Core restarts/i,
+      ],
+      [
+        "file",
+        "managed",
+        false,
+        /continue using your configured external certificate file/i,
+        /a saved managed HTTPS change takes effect after restart/i,
+      ],
+      [
+        "off",
+        "managed",
+        true,
+        /currently use plain HTTP/i,
+        /a saved HTTPS change takes effect after restart/i,
+      ],
+    ] as const) {
+      mockApi([
+        {
+          method: "GET",
+          path: "/identity",
+          pure: true,
+          body: () => baseIdentity({ plain_http: plainHttp }),
         },
-      },
-    ]);
+        {
+          method: "GET",
+          path: "/settings",
+          pure: true,
+          body: () => {
+            const v = baseSettingsView({ stored: ["web.tls"] });
+            v.lanca.web_tls = runningTls;
+            v.settings.web.tls = savedTls;
+            return v;
+          },
+        },
+      ]);
 
-    renderLive("/ca");
-    await screen.findByText(ROOT_1.fp);
-    fireEvent.click(screen.getByRole("button", { name: "Rotate root" }));
-    expect(await screen.findByText(/immediately reissue its managed HTTPS certificate/i)).toBeInTheDocument();
-    expect(
-      screen.getAllByText(/plain HTTP was saved but does not take effect until Core restarts/i).length,
-    ).toBeGreaterThanOrEqual(1);
+      const { unmount } = renderLive("/ca");
+      await screen.findByText(ROOT_1.fp);
+      fireEvent.click(screen.getByRole("button", { name: "Rotate root" }));
+      expect(await screen.findByText(expectedReview)).toBeInTheDocument();
+      expect(screen.getAllByText(expectedPending).length).toBeGreaterThanOrEqual(1);
+      unmount();
+    }
   });
 });

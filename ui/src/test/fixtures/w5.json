@@ -28538,7 +28538,8 @@
      "root": "SHA256:3b3b1a3e1f771f043cfe99467394162c389e38f26405cf4ab0f0a90a296aad52"
     }
    ],
-   "clock_synced": true
+   "clock_synced": true,
+   "web_tls": "managed"
   },
   "stored": [
    "downloads.port",
@@ -28737,7 +28738,8 @@
       "root": "SHA256:3b3b1a3e1f771f043cfe99467394162c389e38f26405cf4ab0f0a90a296aad52"
      }
     ],
-    "clock_synced": true
+    "clock_synced": true,
+    "web_tls": "managed"
    },
    "stored": [
     "downloads.port",
@@ -28866,7 +28868,8 @@
      "root": "SHA256:3b3b1a3e1f771f043cfe99467394162c389e38f26405cf4ab0f0a90a296aad52"
     }
    ],
-   "clock_synced": true
+   "clock_synced": true,
+   "web_tls": "managed"
   },
   "stored": [
    "downloads.port",
@@ -29004,7 +29007,8 @@
      "root": null
     }
    ],
-   "clock_synced": true
+   "clock_synced": true,
+   "web_tls": "managed"
   },
   "stored": [
    "downloads.port",
@@ -29125,7 +29129,8 @@
      "root": "SHA256:2406c96fa54b9d80087ebbbf8acf56754dbb0b745336da27e1ecce0c51ee6400"
     }
    ],
-   "clock_synced": true
+   "clock_synced": true,
+   "web_tls": "managed"
   },
   "stored": [
    "downloads.port",
@@ -29267,7 +29272,8 @@
      "root": null
     }
    ],
-   "clock_synced": true
+   "clock_synced": true,
+   "web_tls": "managed"
   },
   "stored": [
    "downloads.port",
@@ -30896,7 +30902,8 @@
    "download": "/lanca/ca.crt",
    "pem": "-----BEGIN CERTIFICATE-----\nMIICCjCCAbCgAwIBAgIQe+GHGmveXGhsgs+CQpxlPzAKBggqhkjOPQQDAjA6MQ8w\nDQYDVQQKDAZQaWNrZXQxJzAlBgNVBAMMHlBpY2tldCBMQU4gQ0EgMmUzZDY2YzU1\nMTNlNmNiOTAgFw0yNjAxMDEwMDAwMDBaGA85OTk5MTIzMTIzNTk1OVowOjEPMA0G\nA1UECgwGUGlja2V0MScwJQYDVQQDDB5QaWNrZXQgTEFOIENBIDJlM2Q2NmM1NTEz\nZTZjYjkwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAS8EcJ0R992FSeGq0s6I4Ra\ncuRfJVJdSDujQY2TewdMLZI5a88GMFPtrpVpJigP50LY6/vOMj65tdSry+TjnvbJ\no4GVMIGSMA4GA1UdDwEB/wQEAwIBhjBNBgNVHR4BAf8EQzBBoA0wC4IJaG9tZS5h\ncnBhoTAwCocIAAAAAAAAAAAwIocgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\nAAAAAAAwHQYDVR0OBBYEFB8dZSAi1dNOlgd7o+2qMhC/sbyBMBIGA1UdEwEB/wQI\nMAYBAf8CAQAwCgYIKoZIzj0EAwIDSAAwRQIgWPhtvdCYnxxn4elozRN2atlCU7ko\n1MZMuBrDO8FaO9cCIQDO9gSlT5jgV/UCYD3mSxsrgsqcZ5TY8hAI7fsJ4t499w==\n-----END CERTIFICATE-----\n",
    "listeners": [],
-   "clock_synced": false
+   "clock_synced": false,
+   "web_tls": "managed"
   },
   "stored": [
    "downloads.port",
