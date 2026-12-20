@@ -70,7 +70,7 @@ env:
   PICKET_PACKAGES_OUT: ${{ github.workspace }}/target/packages
   # Runs by hand and the weekly run optimise picket-edge with a profile (#476), which takes each
   # build job about ten minutes more; a push to main doesn't wait for it.
-  PICKET_PACKAGES_PGO: ${{ github.event_name == 'schedule' && '1' || '0' }}
+  PICKET_PACKAGES_PGO: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && '1' || '0' }}
 jobs:
   assemble:
     name: Assemble and check contents
