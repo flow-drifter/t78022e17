@@ -5241,7 +5241,9 @@ test("populated Client Devices exercises inventory, Activity, related links, wri
   await dialog.getByRole("button", { name: "Cancel" }).click();
   await dialog.waitFor({ state: "hidden" });
   const stillActive = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/temp-allows?state=active`);
-  assert.equal(stillActive.items.find((a) => a.allow_id === "a-e2e-1")?.revoke_pending ?? false, false);
+  const activeAfterCancel = stillActive.items.find((a) => a.allow_id === "a-e2e-1");
+  assert.ok(activeAfterCancel, "temp allow must still be active after Cancel");
+  assert.equal(activeAfterCancel.revoke_pending ?? false, false, "Cancel must not queue a revoke");
 
   await inspector.getByRole("button", { name: "Revoke" }).first().click();
   await dialog.waitFor({ state: "visible" });

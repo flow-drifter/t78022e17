@@ -513,8 +513,8 @@ function buildDefaultLiveFixtures(populated) {
     ],
     profiles: [
       { id: "default", name: "Default", upstream_group: "g-cf", forward_zones: ["home-lan"] },
-      { id: "work", name: "Work & Research Protection Profile", upstream_group: "g-cf", forward_zones: ["home-lan"] },
-      { id: "kids", name: "Kids Restricted Hours", upstream_group: "g-cf", forward_zones: [] },
+      { id: "work", name: "Work", upstream_group: "g-cf", forward_zones: ["home-lan"] },
+      { id: "kids", name: "Kids", upstream_group: "g-cf", forward_zones: [] },
     ],
     upstreams: [
       {
@@ -1992,7 +1992,17 @@ test("live ui/dist populated Client Devices phone layouts block writes on failed
     t.after(() => page.close());
     page.setDefaultTimeout(10_000);
     const errors = attachPageErrorListeners(page);
-    const live = await installLiveCoreStub(page, { startSignedIn: true, populated: true });
+    const live = await installLiveCoreStub(page, {
+      startSignedIn: true,
+      populated: true,
+      fixtures: {
+        profiles: [
+          { id: "default", name: "Default", upstream_group: "g-cf", forward_zones: ["home-lan"] },
+          { id: "work", name: "Work & Research Protection Profile", upstream_group: "g-cf", forward_zones: ["home-lan"] },
+          { id: "kids", name: "Kids Restricted Hours", upstream_group: "g-cf", forward_zones: [] },
+        ],
+      },
+    });
     live.failUnifiWrites = true;
 
     await page.goto(liveURL + "/clients");
