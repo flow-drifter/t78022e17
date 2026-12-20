@@ -430,11 +430,12 @@ describe("live Queries Follow mode, chart zoom, multi-decision, lookup filtering
     expect(followSwitch).toHaveAttribute("aria-checked", "false");
     expect(new URLSearchParams(window.location.search).get("window")).toBe("6h");
 
-    // Clicking the sidebar Queries link while already on Queries refreshes the window to current time.
+    // Clicking the sidebar Queries link while already on Queries refreshes the chosen 6h window to current time.
     vi.setSystemTime(Date.parse("2026-11-24T04:00:00Z"));
     fireEvent.click(screen.getByRole("link", { name: "Queries" }));
     await waitFor(() => expect(new URLSearchParams(window.location.search).get("to")).toBe("2026-11-24T04:00:00Z"));
-    expect(new URLSearchParams(window.location.search).get("from")).toBe("2026-11-23T04:00:00Z");
+    expect(new URLSearchParams(window.location.search).get("from")).toBe("2026-11-23T22:00:00Z");
+    expect(new URLSearchParams(window.location.search).get("window")).toBe("6h");
   });
 
   it("zooms via chart keyboard selection, restores via Reset zoom and Browser Back/Forward", async () => {

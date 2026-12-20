@@ -52,8 +52,6 @@ export function parsePresetHours(raw: string | null): number | undefined {
 /** Reads an explicit `TimeSpan` from URL query params, or `undefined` when none is set or valid. */
 export function parseRangeSearchOptional(params: URLSearchParams, now = Date.now()): TimeSpan | undefined {
   const win = parsePresetHours(params.get("window"));
-  if (win !== undefined) return presetRange(win, now);
-
   const rawFrom = params.get("from");
   const rawTo = params.get("to");
   if (rawFrom && rawTo) {
@@ -67,9 +65,12 @@ export function parseRangeSearchOptional(params: URLSearchParams, now = Date.now
       span <= MAX_RANGE_SPAN_MS &&
       to <= now + 60_000
     ) {
-      return { from, to };
+      const matchesRecentPreset =
+        win !== undefined && span === win * 3_600_000 && now - to <= SHORTEST_RANGE_MS;
+      return matchesRecentPreset ? { from, to, hours: win } : { from, to };
     }
   }
+  if (win !== undefined) return presetRange(win, now);
   return undefined;
 }
 
