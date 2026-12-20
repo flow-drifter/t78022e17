@@ -1552,12 +1552,13 @@ timesync_request() (
 	unit=picket-edge-timesync.service
 	request=/run/picket/timesync-restart
 	state() { systemctl is-active "$unit" || true; }
-	busy() { case $(state) in activating | deactivating) return 0 ;; esac; return 1; }
+	busy() { s=$(state); [ "$s" = activating ] || [ "$s" = deactivating ]; }
 	# /run/picket is picket's 0770: only root sees inside.
 	present() { as_root test -e "$request"; }
 	settle() { # seconds
+		limit=$1
 		i=0
-		while busy && [ "$i" -lt "$1" ]; do i=$((i + 1)); sleep 1; done
+		while busy && [ "$i" -lt "$limit" ]; do i=$((i + 1)); sleep 1; done
 		! busy
 	}
 	# The edge may have asked at its start (an unsynchronised runner): let that run end.
