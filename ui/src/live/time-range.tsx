@@ -4,6 +4,7 @@ import { Check, ChevronDown, Clock3 } from "lucide-react";
 import { errorMessage, isRangeNotRetained, retainedFromOf } from "@/api/errors";
 import { useCoverage } from "@/api/queries/metrics";
 import { formatSeconds } from "@/lib/format";
+import { useShellOverlay } from "../../console/overlay-context";
 import { Note } from "../../console/primitives";
 import { fullTime, timestamp } from "../../console/time";
 import { RangeTimeField } from "../../console/time-field";
@@ -137,7 +138,12 @@ export function LiveTimePicker({
   onChange: (next: TimeSpan) => void;
 }>) {
   const [open, setOpen] = useState(false);
+  const active = useShellOverlay();
   const [editing, setEditing] = useState(false);
+  if (!active && (open || editing)) {
+    if (open) setOpen(false);
+    if (editing) setEditing(false);
+  }
   const coverage = useCoverage();
   const retainedFromIso = coverage.data?.metrics.retained_from ?? null;
   const retainedFromMs = retainedFromIso ? Date.parse(retainedFromIso) : null;
@@ -154,10 +160,11 @@ export function LiveTimePicker({
   return (
     <Popover.Root
       modal={false}
-      open={open}
+      open={active && open}
       onOpenChange={(v) => {
-        setOpen(v);
-        if (v) setEditing(false);
+        const next = active && v;
+        setOpen(next);
+        if (next) setEditing(false);
       }}
     >
       <Popover.Trigger

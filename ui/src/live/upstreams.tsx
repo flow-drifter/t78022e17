@@ -58,6 +58,7 @@ import {
   type FactRow,
 } from "../../console/primitives";
 import { useDiscardPrompt } from "../../console/drafts";
+import { useShellOverlay } from "../../console/overlay-context";
 import { fmt, lowerLabel, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import {
   classifyLiveDnsGroups,
@@ -467,6 +468,9 @@ function OperatorFieldControl({
   onChange: (value: string) => void;
 }>) {
   const fieldId = useId();
+  const active = useShellOverlay();
+  const [menuOpen, setMenuOpen] = useState(false);
+  if (!active && menuOpen) setMenuOpen(false);
   const existing = useMemo(() => new Set(operators), [operators]);
   const typed = normalizeOperator(value);
   const newName = OPERATOR_PATTERN.test(typed) && !existing.has(typed) ? typed : undefined;
@@ -480,6 +484,8 @@ function OperatorFieldControl({
       <SettingLabel label="DNS provider" help={help} htmlFor={fieldId} />
       <Autocomplete.Root
         modal={false}
+        open={active && menuOpen}
+        onOpenChange={(next) => setMenuOpen(active && next)}
         items={options}
         value={value}
         onValueChange={(name) => onChange(name.toLowerCase())}
@@ -887,17 +893,19 @@ function NewUpstreamDialog({
     }
   }
 
+  const active = useShellOverlay();
   return (
     <Dialog.Root
-      open={open}
+      open={open && active}
       onOpenChange={(next) => {
+        if (!active) return;
         if (!next) resetForm();
         onOpenChange(next);
       }}
     >
-      <Dialog.Portal>
+      <Dialog.Portal keepMounted={open}>
         <Dialog.Backdrop className="scrim" />
-        <Dialog.Popup className="popup editor">
+        <Dialog.Popup className="popup editor" inert={!active || undefined} finalFocus={active ? undefined : false}>
           <div className="editor-head">
             <Dialog.Title>New upstream</Dialog.Title>
             <Dialog.Close className="icon" aria-label="Close dialog">
@@ -2075,6 +2083,7 @@ export function NewUpstreamGroupDialog({
   onOpenChange: (open: boolean) => void;
   onCreated: (id: string) => void;
 }>) {
+  const active = useShellOverlay();
   const popupRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const lastFocusedRef = useRef<HTMLElement | null>(null);
@@ -2103,8 +2112,9 @@ export function NewUpstreamGroupDialog({
 
   return (
     <Dialog.Root
-      open={open}
+      open={open && active}
       onOpenChange={(next, details) => {
+        if (!active) return;
         if (next) {
           discardingRef.current = false;
           onOpenChange(true);
@@ -2115,11 +2125,13 @@ export function NewUpstreamGroupDialog({
         }
       }}
     >
-      <Dialog.Portal>
+      <Dialog.Portal keepMounted={open}>
         <Dialog.Backdrop forceRender className="scrim" />
         <Dialog.Popup
           ref={popupRef}
           className="popup editor"
+          inert={!active || undefined}
+          finalFocus={active ? undefined : false}
           onFocusCapture={(e) => {
             if (e.target instanceof HTMLElement && popupRef.current?.contains(e.target)) {
               lastFocusedRef.current = e.target;

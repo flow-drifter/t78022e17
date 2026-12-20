@@ -11,6 +11,7 @@ import { pemProblem } from "@/lib/pem";
 import { SECRET_NAME } from "@/lib/secret-refs";
 import { Choice, Note, SettingLabel, Toggle, type Dependency } from "../../console/primitives";
 import { useDiscardPrompt } from "../../console/drafts";
+import { useShellOverlay } from "../../console/overlay-context";
 import { useLiveSession } from "./provider";
 import { UpstreamGroupCreateForm } from "./upstreams";
 import { mapWriteError } from "./write-feedback";
@@ -418,6 +419,7 @@ function NestedCreateDialogContent({
   onClose: () => void;
 }>) {
   const activeRequestRef = useRef<Dependency | null>(request);
+  const active = useShellOverlay();
   const popupRef = useRef<HTMLDivElement>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const lastFocusedRef = useRef<HTMLElement | null>(null);
@@ -462,20 +464,22 @@ function NestedCreateDialogContent({
 
   return (
     <Dialog.Root
-      open
+      open={active}
       onOpenChange={(open, details) => {
+        if (!active) return;
         if (!open && !guard(() => finish())) {
           details.cancel();
         }
       }}
     >
-      <Dialog.Portal>
+      <Dialog.Portal keepMounted>
         <Dialog.Backdrop forceRender className="scrim nested-create-scrim" />
         <Dialog.Popup
           ref={popupRef}
           className="popup nested-create-dialog"
           aria-label={DIALOG_TITLES[request.page]}
-          finalFocus={request.trigger}
+          inert={!active || undefined}
+          finalFocus={active ? request.trigger : false}
           onFocusCapture={(e) => {
             if (e.target instanceof HTMLElement && popupRef.current?.contains(e.target)) {
               lastFocusedRef.current = e.target;

@@ -43,6 +43,7 @@ import {
 } from "lucide-react";
 import { ActionHint } from "./hint";
 import { hasDraft } from "./drafts";
+import { useShellOverlay } from "./overlay-context";
 import { alertTone, navigationIndex, newKind, type Go, type LiveFilters, type Page, type SelectTab } from "./routes";
 
 export { ActionHint, alertTone };
@@ -72,13 +73,18 @@ export function SettingInput(props: ComponentProps<"input"> & { "aria-label": st
 }
 
 export function SettingLabel({ label, help, htmlFor }: Readonly<{ label: string; help?: string; htmlFor?: string }>) {
+  const active = useShellOverlay();
+  const [helpOpen, setHelpOpen] = useState(false);
+  useEffect(() => {
+    if (!active) setHelpOpen(false);
+  }, [active]);
   const { text } = settingCaption(label);
   const caption = htmlFor ? <label htmlFor={htmlFor}>{text}</label> : text;
   if (!help) return caption;
   return (
     <span className="setting-label">
       {caption}
-      <Popover.Root modal={false}>
+      <Popover.Root modal={false} open={active && helpOpen} onOpenChange={(next) => setHelpOpen(active && next)}>
         <Popover.Trigger type="button" className="setting-help" aria-label={"Help for " + label} openOnHover closeDelay={100}>
           <CircleQuestionMark size={14} aria-hidden />
         </Popover.Trigger>
@@ -207,6 +213,11 @@ export function Choice({
 }>) {
   const trigger = useRef<HTMLButtonElement>(null);
   const clearError = useContext(ClearErrorContext);
+  const shellActive = useShellOverlay();
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (!shellActive) setOpen(false);
+  }, [shellActive]);
   const selected = options.find((opt) => opt.value === value)?.label;
   const items: ChoiceOption[] = create
     ? [...options, { value: "$create", label: <span className="blue">+ Create {newKind(create.page)}</span> }]
@@ -215,6 +226,8 @@ export function Choice({
     <Select.Root
       modal={false}
       disabled={disabled}
+      open={shellActive && open}
+      onOpenChange={(next) => setOpen(shellActive && next)}
       value={inherited !== undefined && selected === undefined ? null : value}
       onValueChange={(v) => {
         clearError?.();
@@ -269,8 +282,13 @@ export function Pop({
   active?: boolean;
   buttonClass?: string;
 }>) {
+  const shellActive = useShellOverlay();
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (!shellActive) setOpen(false);
+  }, [shellActive]);
   return (
-    <Popover.Root modal={false}>
+    <Popover.Root modal={false} open={shellActive && open} onOpenChange={(next) => setOpen(shellActive && next)}>
       <Popover.Trigger className={buttonClass + (active ? " selected" : "")} aria-label={triggerLabel ?? label} title={label}>
         {trigger}
       </Popover.Trigger>
@@ -833,23 +851,40 @@ export function Action({
   icon,
   onOpenChange,
 }: ActionProps & { danger?: boolean; deletesRecord?: boolean }) {
+  const active = useShellOverlay();
   const [open, setOpen] = useState(false);
   const [blocked, setBlocked] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const sessionEpoch = useRef(0);
   const triggerClass = danger ? "action secondary danger" : "action secondary";
 
+  useEffect(() => {
+    if (active) return;
+    sessionEpoch.current += 1;
+    setBusy(false);
+    setError("");
+    setOpen((wasOpen) => {
+      if (wasOpen) onOpenChange?.(false);
+      return false;
+    });
+  }, [active, onOpenChange]);
+
   const handleSubmit = () => {
+    const epoch = sessionEpoch.current;
     runActionSubmit(apply, {
       onStartAsync: () => {
+        if (sessionEpoch.current !== epoch) return;
         setBusy(true);
         setError("");
       },
       onDone: () => {
+        if (sessionEpoch.current !== epoch) return;
         setBusy(false);
         setOpen(false);
       },
       onError: (msg) => {
+        if (sessionEpoch.current !== epoch) return;
         setBusy(false);
         setError(msg);
       },
@@ -858,8 +893,9 @@ export function Action({
 
   return (
     <Dialog.Root
-      open={open}
+      open={active && open}
       onOpenChange={(next) => {
+        if (!active) return;
         if (busy && !next) return;
         if (next) setBlocked(deletesRecord && hasDraft());
         setOpen(next);
@@ -875,7 +911,7 @@ export function Action({
       </ActionHint>
       <Dialog.Portal>
         <Dialog.Backdrop className="scrim" />
-        <Dialog.Popup className="popup editor">
+        <Dialog.Popup className="popup editor" finalFocus={active ? undefined : false}>
           <div className="editor-head">
             <Dialog.Title>{blocked ? "Unsaved changes" : title}</Dialog.Title>
             <Dialog.Close className="icon" aria-label="Close dialog" disabled={busy}>
@@ -937,12 +973,14 @@ function finishInlineEdit(
 function InlineEditFooter({
   footerNote,
   shownError,
+  errorTitle = "Changes not saved",
   busy,
   submitDisabled,
   submit,
 }: Readonly<{
   footerNote?: ReactNode;
   shownError: string;
+  errorTitle?: string;
   busy: boolean;
   submitDisabled: boolean;
   submit: string;
@@ -952,7 +990,7 @@ function InlineEditFooter({
       {footerNote}
       {shownError && (
         <div role="alert">
-          <Note severity="warning" title="Changes not saved">
+          <Note severity="warning" title={errorTitle}>
             {shownError}
           </Note>
         </div>
@@ -975,6 +1013,7 @@ export function InlineEdit({
   cancel,
   apply,
   error: externalError,
+  errorTitle,
   footerNote,
   children,
 }: Readonly<{
@@ -985,6 +1024,7 @@ export function InlineEdit({
   cancel: () => void;
   apply: () => void | Promise<void>;
   error?: string;
+  errorTitle?: string;
   footerNote?: ReactNode;
   children: ReactNode;
 }>) {
@@ -1020,6 +1060,7 @@ export function InlineEdit({
         <InlineEditFooter
           footerNote={footerNote}
           shownError={shownError}
+          errorTitle={errorTitle}
           busy={busy}
           submitDisabled={submitDisabled}
           submit={submit}
@@ -1046,8 +1087,20 @@ export function PanelAction({
   onOpen,
   onOpenChange,
 }: ActionProps & { compact?: boolean; submitDisabled?: boolean; onOpen?: () => void }) {
+  const active = useShellOverlay();
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const sessionEpoch = useRef(0);
+
+  useEffect(() => {
+    if (active) return;
+    sessionEpoch.current += 1;
+    setBusy(false);
+    setOpen((wasOpen) => {
+      if (wasOpen) onOpenChange?.(false);
+      return false;
+    });
+  }, [active, onOpenChange]);
 
   function setPanelOpen(next: boolean) {
     if (next === open) return;
@@ -1056,11 +1109,14 @@ export function PanelAction({
     onOpenChange?.(next);
   }
 
+  const visible = active && open;
+
   return (
     <Dialog.Root
-      open={open}
+      open={visible}
       disablePointerDismissal
       onOpenChange={(next) => {
+        if (!active) return;
         if (busy && !next) return;
         setPanelOpen(next);
       }}
@@ -1071,40 +1127,39 @@ export function PanelAction({
           {label}
         </Dialog.Trigger>
       </ActionHint>
-      {open && (
-        <Dialog.Portal container={document.querySelector<HTMLElement>(".console") ?? undefined}>
-          <Dialog.Popup className="inspector dependency action-panel">
-            <div className="panel-head">
-              <Dialog.Title render={<strong />}>{title}</Dialog.Title>
-              <Dialog.Close className="icon" aria-label="Close details" disabled={busy}>
-                <X />
-              </Dialog.Close>
-            </div>
-            <div className="tab-body">
-              <InlineEdit
-                dirty
-                unsaved={false}
-                submit={submit}
-                submitDisabled={submitDisabled}
-                cancel={() => {
-                  if (!busy) setPanelOpen(false);
-                }}
-                apply={async () => {
-                  setBusy(true);
-                  try {
-                    await apply();
-                    setPanelOpen(false);
-                  } finally {
-                    setBusy(false);
-                  }
-                }}
-              >
-                <div className="section">{children}</div>
-              </InlineEdit>
-            </div>
-          </Dialog.Popup>
-        </Dialog.Portal>
-      )}
+      <Dialog.Portal container={document.querySelector<HTMLElement>(".console") ?? undefined}>
+        <Dialog.Popup className="inspector dependency action-panel" finalFocus={active ? undefined : false}>
+          <div className="panel-head">
+            <Dialog.Title render={<strong />}>{title}</Dialog.Title>
+            <Dialog.Close className="icon" aria-label="Close details" disabled={busy}>
+              <X />
+            </Dialog.Close>
+          </div>
+          <div className="tab-body">
+            <InlineEdit
+              dirty
+              unsaved={false}
+              submit={submit}
+              submitDisabled={submitDisabled}
+              cancel={() => {
+                if (!busy) setPanelOpen(false);
+              }}
+              apply={async () => {
+                const epoch = sessionEpoch.current;
+                setBusy(true);
+                try {
+                  await apply();
+                  if (sessionEpoch.current === epoch) setPanelOpen(false);
+                } finally {
+                  if (sessionEpoch.current === epoch) setBusy(false);
+                }
+              }}
+            >
+              <div className="section">{children}</div>
+            </InlineEdit>
+          </div>
+        </Dialog.Popup>
+      </Dialog.Portal>
     </Dialog.Root>
   );
 }

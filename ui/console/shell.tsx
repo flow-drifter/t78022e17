@@ -19,14 +19,21 @@ import {
 } from "lucide-react";
 import { Brand } from "./art";
 import { icons } from "./icons";
+import { useShellOverlay } from "./overlay-context";
 import { groups, isManagement, moreLinks, pages, phoneLinks, sections, type Go, type Page } from "./routes";
 
 export type Theme = "dark" | "light";
 
+function safeMatchMedia(query: string): MediaQueryList | null {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") return null;
+  return window.matchMedia(query);
+}
+
 export function useBrowserDark(): boolean {
-  const [media] = useState(() => matchMedia("(prefers-color-scheme: dark)"));
-  const [dark, setDark] = useState(media.matches);
+  const [media] = useState(() => safeMatchMedia("(prefers-color-scheme: dark)"));
+  const [dark, setDark] = useState(() => media?.matches ?? false);
   useEffect(() => {
+    if (!media) return;
     const update = () => setDark(media.matches);
     media.addEventListener("change", update);
     return () => media.removeEventListener("change", update);
@@ -143,8 +150,13 @@ function ThemeMenu({
   themeChoice: Theme | null;
   onThemeChange: (next: Theme | null) => void;
 }>) {
+  const active = useShellOverlay();
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (!active) setOpen(false);
+  }, [active]);
   return (
-    <Menu.Root modal={false}>
+    <Menu.Root modal={false} open={active && open} onOpenChange={(next) => setOpen(active && next)}>
       <Menu.Trigger className="icon" aria-label="Switch theme" title={themeTitle(themeChoice, theme)}>
         <ThemeIcon choice={themeChoice} />
       </Menu.Trigger>
@@ -198,8 +210,13 @@ function AccountMenu({
   onLogOut: () => void;
 }>) {
   const initial = (userLabel.trim()[0] ?? "A").toUpperCase();
+  const active = useShellOverlay();
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    if (!active) setOpen(false);
+  }, [active]);
   return (
-    <Menu.Root modal={false}>
+    <Menu.Root modal={false} open={active && open} onOpenChange={(next) => setOpen(active && next)}>
       <Menu.Trigger className="avatar" aria-label="Account menu" title={userLabel}>
         {initial}
       </Menu.Trigger>
@@ -298,9 +315,10 @@ function NavGroups({
 function useShellRail() {
   const [desktopRail, setDesktopRail] = useState(true);
   const [tabletRail, setTabletRail] = useState(true);
-  const [narrow, setNarrow] = useState(() => matchMedia("(max-width: 1160px)").matches);
+  const [narrow, setNarrow] = useState(() => safeMatchMedia("(max-width: 1160px)")?.matches ?? false);
   useEffect(() => {
-    const media = matchMedia("(max-width: 1160px)");
+    const media = safeMatchMedia("(max-width: 1160px)");
+    if (!media) return;
     const resize = () => setNarrow(media.matches);
     media.addEventListener("change", resize);
     return () => media.removeEventListener("change", resize);
@@ -319,13 +337,17 @@ function MobileNavDialog({
   page: Page;
   go: Go;
 }>) {
+  const active = useShellOverlay();
+  useEffect(() => {
+    if (!active && open) onOpenChange(false);
+  }, [active, open, onOpenChange]);
   return (
-    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+    <Dialog.Root open={active && open} onOpenChange={(next) => onOpenChange(active && next)}>
       <Dialog.Trigger className={"nav-more" + (!phoneLinks.includes(page) ? " current" : "")}>
         More <ChevronDown size={14} />
       </Dialog.Trigger>
       <Dialog.Portal>
-        <Dialog.Popup className="mobile-nav">
+        <Dialog.Popup className="mobile-nav" finalFocus={active ? undefined : false}>
           <div className="mobile-nav-heading">
             <Dialog.Title>Navigation</Dialog.Title>
             <Dialog.Close className="icon" aria-label="Close navigation">
