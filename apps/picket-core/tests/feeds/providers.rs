@@ -5124,3 +5124,165 @@ async fn same_source_vanished_file_refused_while_surviving_file_applies() {
     assert_eq!(ghost_feeds_after[0]["file"], "dir/keep.txt");
     assert_eq!(ghost_feeds_after[0]["format"], "adblock");
 }
+
+/// A provider's listing page reads its rows and its `source_version` from one snapshot: while
+/// another session switches the provider between two archives that share a path, no page pairs
+/// one archive's files with the other's `source_version`, so a stale page's token is refused
+/// (`409 source_changed`) after the switch and leaves the new source untouched, while a fresh
+/// token still applies.
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_listing_pairs_rows_with_their_own_source_version_during_switches() {
+    use picket_provider_sdk::testkit::tar;
+    use std::collections::{BTreeSet, HashMap};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const HOST: &str = "snap.example";
+    const SWITCHES: usize = 12;
+    // Enough files that reading and parsing the stored listing takes a while.
+    let archive = |side: &str| {
+        let common = format!("||common-{side}.example^\n");
+        let pad = "s".repeat(64);
+        let names: Vec<String> = (0..900).map(|i| format!("{side}-{i:05}-{pad}.txt")).collect();
+        let mut entries: Vec<(&[u8], u8, &[u8])> = vec![(b"0common.txt", 0, common.as_bytes())];
+        entries.extend(
+            names
+                .iter()
+                .map(|n| (n.as_bytes(), 0, b"||x.example^\n".as_slice())),
+        );
+        tar(&entries)
+    };
+    let (a, b) = (archive("a"), archive("b"));
+    let srv = TestServer::start(&[HOST], move |s: &Seen| match s.path.as_str() {
+        "/a.tar" => Reply::ok(a.clone()),
+        "/b.tar" => Reply::ok(b.clone()),
+        _ => Reply::status(404),
+    })
+    .await;
+    let c = core_with(Some(&srv), None).await;
+
+    // The side ("a" or "b") a page's rows come from, by its first file after `0common.txt`.
+    let side_of = |page: &Value| -> Option<String> {
+        page["items"]
+            .as_array()?
+            .iter()
+            .filter_map(|i| i["file"].as_str())
+            .find(|f| *f != "0common.txt")
+            .map(|f| f[..1].to_string())
+    };
+    let settled_on = |side: &'static str| {
+        let c = &c;
+        async move {
+            wait_until("the listing of the new source", || async {
+                side_of(&get_json(c, "/feed-providers/snap/listing?limit=2").await).as_deref() == Some(side)
+            })
+            .await;
+            settle(c, "snap").await;
+            get_json(c, "/feed-providers/snap/listing?limit=2").await["source_version"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        }
+    };
+
+    let (st, v) = post(
+        &c,
+        "/feed-providers",
+        json!({
+            "id": "snap",
+            "name": "Snapshot",
+            "module": "http",
+            "config": {"url": format!("https://{HOST}/a.tar"), "archive": "tar"},
+            "files": []
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    // Each source version and the side it was settled on.
+    let mut side_of_version = HashMap::from([(settled_on("a").await, "a")]);
+
+    let mut pages = Vec::new();
+    let mut side = "a";
+    let mut latest = String::new();
+    for _ in 0..SWITCHES {
+        side = if side == "a" { "b" } else { "a" };
+        let mut stored = get_json(&c, "/feed-providers/snap/resolved").await["stored"].clone();
+        stored["config"]["url"] = json!(format!("https://{HOST}/{side}.tar"));
+        let done = AtomicBool::new(false);
+        // Other sessions read the first page back to back while this one switches.
+        let (c, done) = (&c, &done);
+        let read = || async move {
+            let mut seen = Vec::new();
+            while !done.load(Ordering::Relaxed) {
+                seen.push(get_json(c, "/feed-providers/snap/listing?limit=2").await);
+            }
+            seen
+        };
+        let switch = async {
+            let (st, v) = put(c, "/feed-providers/snap", stored).await;
+            assert_eq!(st, StatusCode::OK, "{v}");
+            let version = settled_on(side).await;
+            done.store(true, Ordering::Relaxed);
+            version
+        };
+        let (r1, r2, r3, version) = tokio::join!(read(), read(), read(), switch);
+        assert!(
+            side_of_version.insert(version.clone(), side).is_none(),
+            "a switch takes a new source_version"
+        );
+        latest = version;
+        pages.extend(r1.into_iter().chain(r2).chain(r3));
+    }
+
+    let mut stale = BTreeSet::new();
+    for page in &pages {
+        let version = page["source_version"].as_str().unwrap();
+        if let Some(rows) = side_of(page) {
+            assert_eq!(
+                side_of_version.get(version).copied(),
+                Some(rows.as_str()),
+                "a page's rows and source_version come from one source: {page}"
+            );
+        }
+        if version != latest {
+            stale.insert(version.to_string());
+        }
+    }
+    assert!(!stale.is_empty(), "the readers saw earlier sources");
+
+    // Every token served with the other source's rows is refused now, for apply and probe, and
+    // changes nothing.
+    for version in &stale {
+        let (st, resp) = post(
+            &c,
+            "/feed-providers/snap/files/apply",
+            json!({"source_version": version, "ignore": ["0common.txt"]}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{resp}");
+        assert_eq!(resp["error"]["code"], "source_changed", "{resp}");
+        let (st, resp) = post(
+            &c,
+            "/feed-providers/snap/files/probe",
+            json!({"source_version": version, "files": ["0common.txt"]}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{resp}");
+        assert_eq!(resp["error"]["code"], "source_changed", "{resp}");
+    }
+    assert_eq!(get_json(&c, "/feed-providers/snap").await["exclude"], json!([]));
+
+    // A token read now still applies.
+    let fresh = get_json(&c, "/feed-providers/snap/listing?limit=2").await;
+    assert_eq!(side_of(&fresh).as_deref(), Some(side), "{fresh}");
+    let (st, resp) = post(
+        &c,
+        "/feed-providers/snap/files/apply",
+        json!({"source_version": fresh["source_version"], "ignore": ["0common.txt"]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    assert_eq!(
+        get_json(&c, "/feed-providers/snap").await["exclude"],
+        json!(["0common.txt"])
+    );
+}

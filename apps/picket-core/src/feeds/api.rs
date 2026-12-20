@@ -2417,22 +2417,27 @@ async fn provider_listing(
         cursor: q.cursor,
         limit: q.limit,
     })?;
-    let model = s.config.model_of(crate::config::EntityKind::Feed).await?;
+    // The configuration, listing, skip state, formats and source generation come from one read
+    // transaction: a source change commits all of them together, so a page never pairs the old
+    // source's files with the new source's `source_version`.
+    let i = id.clone();
+    let modules = s.config.modules.clone();
+    let (model, listing, skips, file_formats, source_gen) =
+        s.db.read(move |c| {
+            let tx = c.unchecked_transaction()?;
+            Ok::<_, anyhow::Error>((
+                crate::config::store::load_selected(&tx, Some(crate::config::EntityKind::Feed), &modules)?,
+                super::select::stored_listing(&tx, &i)?,
+                super::discovery::skip_state(&tx, &i)?,
+                store::load_provider_file_formats(&tx, &i)?,
+                store::provider_source_gen(&tx, &i)?,
+            ))
+        })
+        .await?;
     let p = model
         .feed_providers
         .get(&id)
         .ok_or_else(|| ApiError::not_found(format!("no feed provider {id:?}")))?;
-    let i = id.clone();
-    let (listing, skips, file_formats, source_gen) =
-        s.db.read(move |c| {
-            Ok::<_, anyhow::Error>((
-                super::select::stored_listing(c, &i)?,
-                super::discovery::skip_state(c, &i)?,
-                store::load_provider_file_formats(c, &i)?,
-                store::provider_source_gen(c, &i)?,
-            ))
-        })
-        .await?;
     let listing_summary = listing.as_ref().map(|l| ListingSummary {
         files: l.files.len(),
         whole: l.whole,
@@ -2620,30 +2625,45 @@ pub struct ProbeFilesRequest {
     pub source_version: Option<String>,
 }
 
-async fn authoritative_provider_source(
-    s: &SharedState,
-    id: &str,
-) -> ApiResult<(crate::config::model::FeedProviderDef, Option<i64>)> {
+/// What a probe or an apply starts from, read in one transaction so it all belongs to one
+/// source: a source change replaces the configuration, the source generation and the cached
+/// formats together.
+struct ProviderSource {
+    /// The feeds and their providers.
+    model: crate::config::Model,
+    pdef: crate::config::model::FeedProviderDef,
+    source_gen: Option<i64>,
+    formats: std::collections::HashMap<String, store::ProviderFileFormat>,
+}
+
+async fn authoritative_provider_source(s: &SharedState, id: &str) -> ApiResult<ProviderSource> {
     let pid = id.to_owned();
     let modules = s.config.modules.clone();
-    let (pdef, source_gen) =
+    let (model, source_gen, formats) =
         s.db.read(move |c| {
-            let model = crate::config::store::load_selected(
-                c,
-                Some(crate::config::model::EntityKind::FeedProvider),
-                &modules,
-            )?;
-            let pdef = model.feed_providers.get(&pid).cloned();
-            let source_gen = if pdef.is_some() {
-                store::provider_source_gen(c, &pid)?
-            } else {
-                None
-            };
-            Ok::<_, anyhow::Error>((pdef, source_gen))
+            let tx = c.unchecked_transaction()?;
+            Ok::<_, anyhow::Error>((
+                crate::config::store::load_selected(
+                    &tx,
+                    Some(crate::config::model::EntityKind::Feed),
+                    &modules,
+                )?,
+                store::provider_source_gen(&tx, &pid)?,
+                store::load_provider_file_formats(&tx, &pid)?,
+            ))
         })
         .await?;
-    let pdef = pdef.ok_or_else(|| ApiError::not_found(format!("no feed provider {id:?}")))?;
-    Ok((pdef, source_gen))
+    let pdef = model
+        .feed_providers
+        .get(id)
+        .cloned()
+        .ok_or_else(|| ApiError::not_found(format!("no feed provider {id:?}")))?;
+    Ok(ProviderSource {
+        model,
+        pdef,
+        source_gen,
+        formats,
+    })
 }
 
 async fn probe_provider_files(
@@ -2651,7 +2671,7 @@ async fn probe_provider_files(
     ApiPath(id): ApiPath<String>,
     ApiJson(body): ApiJson<ProbeFilesRequest>,
 ) -> ApiResult<Json<Vec<super::check::FileFormatProbe>>> {
-    let (pdef, source_gen) = authoritative_provider_source(&s, &id).await?;
+    let ProviderSource { pdef, source_gen, .. } = authoritative_provider_source(&s, &id).await?;
     check_source_version(body.source_version.as_deref(), source_gen)?;
     if body.files.len() > 50 {
         return Err(ApiError::bad_request("at most 50 files per probe request"));
@@ -2762,22 +2782,18 @@ struct ResolvedApplyAdd {
 async fn probe_missing_apply_formats(
     s: &SharedState,
     id: &str,
-    pdef: &crate::config::model::FeedProviderDef,
-    source_gen: Option<i64>,
+    src: &ProviderSource,
     body: &ApplyFilesRequest,
 ) -> ApiResult<()> {
     let remove_set: std::collections::BTreeSet<&str> = body.remove.iter().map(String::as_str).collect();
-    let model = s.config.model_of(crate::config::EntityKind::Feed).await?;
-    let existing_files: std::collections::BTreeSet<String> = model
+    let existing_files: std::collections::BTreeSet<String> = src
+        .model
         .feeds
         .values()
         .filter(|f| f.provider.as_deref() == Some(id) && !remove_set.contains(f.id.as_str()))
         .filter_map(|f| f.file.clone())
         .collect();
-    let pid_pre = id.to_owned();
-    let cached_formats =
-        s.db.read(move |c| Ok::<_, anyhow::Error>(store::load_provider_file_formats(c, &pid_pre)?))
-            .await?;
+    let cached_formats = &src.formats;
     let mut to_probe: Vec<String> = Vec::new();
     for item in &body.add {
         let explicit = item.format.is_some()
@@ -2801,7 +2817,7 @@ async fn probe_missing_apply_formats(
         ));
     }
     if !to_probe.is_empty()
-        && let Err(e) = super::check::probe_files(s, pdef, &to_probe, source_gen).await
+        && let Err(e) = super::check::probe_files(s, &src.pdef, &to_probe, src.source_gen).await
     {
         tracing::warn!(provider = %id, error = %e, "auto-probe during provider files apply failed");
     }
@@ -3543,10 +3559,11 @@ async fn apply_provider_files(
     ApiPath(id): ApiPath<String>,
     ApiJson(body): ApiJson<ApplyFilesRequest>,
 ) -> ApiResult<Json<ApplyFilesResult>> {
-    let (pdef, initial_source_gen) = authoritative_provider_source(&s, &id).await?;
+    let src = authoritative_provider_source(&s, &id).await?;
+    let initial_source_gen = src.source_gen;
     check_source_version(body.source_version.as_deref(), initial_source_gen)?;
     let actor = actor(peer);
-    probe_missing_apply_formats(&s, &id, &pdef, initial_source_gen, &body).await?;
+    probe_missing_apply_formats(&s, &id, &src, &body).await?;
 
     let modules = s.config.modules.clone();
     let clock = s.clock.clone();
