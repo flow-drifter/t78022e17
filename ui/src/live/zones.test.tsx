@@ -551,7 +551,7 @@ describe("live Forward zones and profile routing (#1057)", () => {
     fireEvent.keyDown(document.body, { key: "k", ctrlKey: true });
     const finderInput = await screen.findByLabelText("Search everywhere");
     fireEvent.change(finderInput, { target: { value: "office.internal" } });
-    const match = await screen.findByRole("link", { name: /office\.internal/i });
+    const match = await screen.findByRole("link", { name: /^office\.internal/i });
     expect(match).toHaveAttribute("href", "/zones/office-lan");
     fireEvent.click(match);
     await waitFor(() => expect(window.location.pathname).toBe("/zones/office-lan"));

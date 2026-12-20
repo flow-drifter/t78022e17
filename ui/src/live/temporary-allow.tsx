@@ -1,7 +1,9 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Timer } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import { useEntities } from "@/api/queries/entities";
+import { qk } from "@/api/queries/keys";
 import { useAllowGrants, useGrantTempAllow, useRevokeTempAllow } from "@/api/queries/unifi";
 import type { AllowGrant, EdgeView, LogDetail } from "@/api/types";
 import { displayText } from "@/lib/defang";
@@ -269,80 +271,73 @@ export function describeGrantState(
   };
 }
 
-export function LiveTemporaryAllow({
-  detail,
-  edges,
-  flagged,
-}: Readonly<{
-  detail: LogDetail;
-  edges: readonly EdgeView[] | undefined;
-  flagged: ReadonlySet<string>;
-}>) {
-  const { notify } = useLiveSession();
-  const isBlock = detail.decision === "block";
-  const grantsQuery = useAllowGrants({ edge: detail.edge, record: detail.id }, { enabled: isBlock });
-  const grantMutation = useGrantTempAllow();
+export interface ExistingGrantFeedback {
+  recordId: string;
+  grant: AllowGrant;
+  requestedDurationS: number;
+  requestedSubdomains: boolean;
+}
 
-  const [durationS, setDurationS] = useState(String(DEFAULT_GRANT_DURATION_S));
-  const [subdomains, setSubdomains] = useState(false);
+function upsertAllowGrant(current: readonly AllowGrant[] | undefined, grant: AllowGrant): AllowGrant[] {
+  const existing = current ?? [];
+  const filtered = existing.filter((g) => g.id !== grant.id);
+  return [grant, ...filtered];
+}
 
-  const matchingGrants = useMemo(
-    () => (grantsQuery.data ?? []).filter((g) => g.edge === detail.edge && g.record === detail.id),
-    [grantsQuery.data, detail.edge, detail.id],
-  );
-
-  if (!isBlock) return null;
-
-  const edge = edges?.find((e) => e.id === detail.edge);
-  const edgeOffline = edge?.status ? !edge.status.online : false;
-  const asOfMs = grantsQuery.dataUpdatedAt;
-
-  for (const g of matchingGrants) {
-    const state = describeGrantState(g, edgeOffline, asOfMs);
+function unavailableTempAllowInfo(params: {
+  matchingGrants: readonly AllowGrant[];
+  edgeOffline: boolean;
+  asOfMs: number;
+  eligibility: LogDetail["temporary_allow"];
+  dialogOpen: boolean;
+  grantsError: unknown;
+  grantsPending: boolean;
+}): { label: string; reason: string } | null {
+  for (const g of params.matchingGrants) {
+    const state = describeGrantState(g, params.edgeOffline, params.asOfMs);
     if (state.kind === "pending") {
-      return (
-        <UnavailableAction reason="A temporary allow request for this block is already pending on the gateway. Manage or revoke it above.">
-          <Timer />
-          Temporary allow pending
-        </UnavailableAction>
-      );
+      return {
+        label: "Temporary allow pending",
+        reason:
+          "A temporary allow request for this block is already pending on the gateway. Manage or revoke it above.",
+      };
     }
     if (state.kind === "acknowledged") {
-      return (
-        <UnavailableAction reason="An active temporary allow is already in force for this block. Revoke it above or on the client.">
-          <Timer />
-          Temporarily allowed
-        </UnavailableAction>
-      );
+      return {
+        label: "Temporarily allowed",
+        reason: "An active temporary allow is already in force for this block. Revoke it above or on the client.",
+      };
     }
   }
-
-  const eligibility = detail.temporary_allow;
-  if (!eligibility?.eligible) {
-    return (
-      <UnavailableAction reason={eligibility?.reason ?? "Temporary allows are unavailable for this query."}>
-        <Timer />
-        Allow temporarily
-      </UnavailableAction>
-    );
+  if (!params.eligibility?.eligible) {
+    return {
+      label: "Allow temporarily",
+      reason: params.eligibility?.reason ?? "Temporary allows are unavailable for this query.",
+    };
   }
-
-  const maxDurationS = eligibility.max_duration_s ?? MAX_ALLOW_S;
-  const durationOptions = durationOptionsForMax(maxDurationS);
-  if (durationOptions.length === 0) {
-    return (
-      <UnavailableAction reason="Temporary allows are unavailable for this query.">
-        <Timer />
-        Allow temporarily
-      </UnavailableAction>
-    );
+  if (!params.dialogOpen && params.grantsError) {
+    return {
+      label: "Allow temporarily",
+      reason: `Existing temporary allow status is unknown (${errorMessage(params.grantsError)}). Retry loading temporary allow requests above before creating a new one.`,
+    };
   }
+  if (!params.dialogOpen && params.grantsPending) {
+    return {
+      label: "Allow temporarily",
+      reason: "Checking existing temporary allow requests…",
+    };
+  }
+  return null;
+}
 
+function formatTempAllowContext(
+  detail: LogDetail,
+  edge: EdgeView | undefined,
+  eligibility: NonNullable<LogDetail["temporary_allow"]>,
+  flagged: ReadonlySet<string>,
+) {
   const cleanName = detail.qname.replace(/\.$/, "");
   const displayName = displayText(cleanName, flagged);
-  const effectiveDuration = durationOptions.some((o) => o.value === durationS)
-    ? durationS
-    : defaultDurationForMax(maxDurationS);
   const gatewayName = escapeControl(edge?.name || detail.edge);
   const identityLabel =
     detail.device_context?.name || detail.mac || detail.device || detail.source_addr;
@@ -358,49 +353,131 @@ export function LiveTemporaryAllow({
     )
     .join(", ");
   const limitingName = eligibility.limiting_profile_name || eligibility.limiting_profile;
+  return { displayName, gatewayName, deviceFact, governingText, limitingName };
+}
 
-  async function submitGrant() {
-    const seconds = Number(effectiveDuration);
-    if (!Number.isInteger(seconds) || seconds < MIN_ALLOW_S || seconds > maxDurationS) {
-      throw new Error(
-        `Duration must be between 1 minute and ${formatAllowDurationLabel(maxDurationS)}.`,
-      );
-    }
-    try {
-      const answer = await grantMutation.mutateAsync({
-        edge: detail.edge,
-        body: {
-          record: detail.id,
-          duration_s: seconds,
-          subdomains,
-        },
-      });
-      if (!answer.created) {
-        notify("Temporary allow request already exists");
-      } else if (edgeOffline) {
-        notify("Temporary allow queued (gateway offline)");
-      } else {
-        notify("Temporary allow requested; awaiting gateway confirmation");
-      }
-    } catch (e) {
-      throw new Error(mapWriteError(e).message, { cause: e });
-    }
+async function submitTempAllowGrant(params: {
+  detail: LogDetail;
+  grantsError: unknown;
+  effectiveDuration: string;
+  maxDurationS: number;
+  subdomains: boolean;
+  edgeOffline: boolean;
+  mutateAsync: ReturnType<typeof useGrantTempAllow>["mutateAsync"];
+  qc: ReturnType<typeof useQueryClient>;
+  notify: (message: string) => void;
+  onExistingGrant?: (feedback: ExistingGrantFeedback | null) => void;
+}) {
+  const {
+    detail,
+    grantsError,
+    effectiveDuration,
+    maxDurationS,
+    subdomains,
+    edgeOffline,
+    mutateAsync,
+    qc,
+    notify,
+    onExistingGrant,
+  } = params;
+  if (grantsError) {
+    throw new Error(
+      `Existing temporary allow status is unknown: ${errorMessage(grantsError)}. Retry before creating a new request.`,
+    );
   }
+  const seconds = Number(effectiveDuration);
+  if (!Number.isInteger(seconds) || seconds < MIN_ALLOW_S || seconds > maxDurationS) {
+    throw new Error(`Duration must be between 1 minute and ${formatAllowDurationLabel(maxDurationS)}.`);
+  }
+  try {
+    const answer = await mutateAsync({
+      edge: detail.edge,
+      body: {
+        record: detail.id,
+        duration_s: seconds,
+        subdomains,
+      },
+    });
+    qc.setQueryData<AllowGrant[]>(
+      qk.allowGrants({ edge: detail.edge, record: detail.id, state: "all" }),
+      (prev) => upsertAllowGrant(prev, answer.grant),
+    );
+    if (!answer.created) {
+      onExistingGrant?.({
+        recordId: detail.id,
+        grant: answer.grant,
+        requestedDurationS: seconds,
+        requestedSubdomains: subdomains,
+      });
+      notify("Existing temporary allow kept; selected duration and subdomain choice were not applied.");
+      return;
+    }
+    onExistingGrant?.(null);
+    notify(
+      edgeOffline
+        ? "Temporary allow queued (gateway offline)"
+        : "Temporary allow requested; awaiting gateway confirmation",
+    );
+  } catch (e) {
+    throw new Error(mapWriteError(e).message, { cause: e });
+  }
+}
 
+function TempAllowDialogBody({
+  detailId,
+  grantsError,
+  grantsFetching,
+  onRetryGrants,
+  edgeOffline,
+  gatewayName,
+  displayName,
+  deviceFact,
+  governingCount,
+  governingText,
+  effectiveDuration,
+  durationOptions,
+  onDurationChange,
+  limitingName,
+  maxDurationS,
+  subdomains,
+  onSubdomainsChange,
+}: Readonly<{
+  detailId: string;
+  grantsError: unknown;
+  grantsFetching: boolean;
+  onRetryGrants: () => void;
+  edgeOffline: boolean;
+  gatewayName: string;
+  displayName: ReactNode;
+  deviceFact: string;
+  governingCount: number;
+  governingText: string;
+  effectiveDuration: string;
+  durationOptions: readonly { value: string; label: string }[];
+  onDurationChange: (next: string) => void;
+  limitingName: string | null | undefined;
+  maxDurationS: number;
+  subdomains: boolean;
+  onSubdomainsChange: (next: boolean) => void;
+}>) {
   return (
-    <PanelAction
-      label="Allow temporarily"
-      icon={<Timer />}
-      title="Temporary allow"
-      hint="Request a bounded temporary exception for this device and blocked query on its gateway."
-      submit="Allow temporarily"
-      submitDisabled={grantMutation.isPending}
-      onOpen={() => {
-        setDurationS(defaultDurationForMax(maxDurationS));
-        setSubdomains(false);
-      }}
-      apply={submitGrant}
-    >
+    <>
+      {grantsError ? (
+        <Note
+          severity="warning"
+          title="Could not verify existing temporary allows"
+          action={
+            <button type="button" className="text-link" disabled={grantsFetching} onClick={onRetryGrants}>
+              {grantsFetching ? "Retrying…" : "Retry"}
+            </button>
+          }
+        >
+          <p>
+            Existing temporary allow status is unknown: {errorMessage(grantsError)}. Retry before creating a new
+            request.
+          </p>
+        </Note>
+      ) : null}
       {edgeOffline && (
         <Note severity="warning" title="Gateway offline">
           <p>
@@ -426,9 +503,9 @@ export function LiveTemporaryAllow({
             ),
           },
           { label: "Device", value: deviceFact },
-          { label: "Recorded block", value: <code>{escapeControl(detail.id)}</code> },
+          { label: "Recorded block", value: <code>{escapeControl(detailId)}</code> },
           {
-            label: eligibility.governing_profiles.length > 1 ? "Governing profiles" : "Governing profile",
+            label: governingCount > 1 ? "Governing profiles" : "Governing profile",
             value: governingText,
           },
         ]}
@@ -439,7 +516,7 @@ export function LiveTemporaryAllow({
           label="Duration"
           value={effectiveDuration}
           options={durationOptions}
-          onChange={setDurationS}
+          onChange={onDurationChange}
         />
         {limitingName && maxDurationS < MAX_ALLOW_S && (
           <small>
@@ -451,11 +528,171 @@ export function LiveTemporaryAllow({
         <input
           type="checkbox"
           checked={subdomains}
-          onChange={(e) => setSubdomains(e.target.checked)}
+          onChange={(e) => onSubdomainsChange(e.target.checked)}
         />
         <span>Also allow subdomains of {displayName}</span>
       </label>
+    </>
+  );
+}
+
+export function LiveTemporaryAllow({
+  detail,
+  edges,
+  flagged,
+  onExistingGrant,
+}: Readonly<{
+  detail: LogDetail;
+  edges: readonly EdgeView[] | undefined;
+  flagged: ReadonlySet<string>;
+  onExistingGrant?: (feedback: ExistingGrantFeedback | null) => void;
+}>) {
+  const { notify } = useLiveSession();
+  const qc = useQueryClient();
+  const isBlock = detail.decision === "block";
+  const grantsQuery = useAllowGrants({ edge: detail.edge, record: detail.id }, { enabled: isBlock });
+  const grantMutation = useGrantTempAllow();
+
+  const [dialogOpen, setDialogOpen] = useState(false);
+  const [durationS, setDurationS] = useState(String(DEFAULT_GRANT_DURATION_S));
+  const [subdomains, setSubdomains] = useState(false);
+
+  const matchingGrants = useMemo(
+    () => (grantsQuery.data ?? []).filter((g) => g.edge === detail.edge && g.record === detail.id),
+    [grantsQuery.data, detail.edge, detail.id],
+  );
+
+  if (!isBlock) return null;
+
+  const edge = edges?.find((e) => e.id === detail.edge);
+  const edgeOffline = edge?.status ? !edge.status.online : false;
+  const eligibility = detail.temporary_allow;
+  const unavailable = unavailableTempAllowInfo({
+    matchingGrants,
+    edgeOffline,
+    asOfMs: grantsQuery.dataUpdatedAt,
+    eligibility,
+    dialogOpen,
+    grantsError: grantsQuery.error,
+    grantsPending: grantsQuery.isPending,
+  });
+  if (unavailable || !eligibility) {
+    return (
+      <UnavailableAction reason={unavailable?.reason ?? "Temporary allows are unavailable for this query."}>
+        <Timer />
+        {unavailable?.label ?? "Allow temporarily"}
+      </UnavailableAction>
+    );
+  }
+
+  const maxDurationS = eligibility.max_duration_s ?? MAX_ALLOW_S;
+  const durationOptions = durationOptionsForMax(maxDurationS);
+  if (durationOptions.length === 0) {
+    return (
+      <UnavailableAction reason="Temporary allows are unavailable for this query.">
+        <Timer />
+        Allow temporarily
+      </UnavailableAction>
+    );
+  }
+
+  const effectiveDuration = durationOptions.some((o) => o.value === durationS)
+    ? durationS
+    : defaultDurationForMax(maxDurationS);
+  const { displayName, gatewayName, deviceFact, governingText, limitingName } = formatTempAllowContext(
+    detail,
+    edge,
+    eligibility,
+    flagged,
+  );
+
+  return (
+    <PanelAction
+      label="Allow temporarily"
+      icon={<Timer />}
+      title="Temporary allow"
+      hint="Request a bounded temporary exception for this device and blocked query on its gateway."
+      submit="Allow temporarily"
+      submitDisabled={grantMutation.isPending || Boolean(grantsQuery.error)}
+      onOpen={() => {
+        setDurationS(defaultDurationForMax(maxDurationS));
+        setSubdomains(false);
+      }}
+      onOpenChange={setDialogOpen}
+      apply={() =>
+        submitTempAllowGrant({
+          detail,
+          grantsError: grantsQuery.error,
+          effectiveDuration,
+          maxDurationS,
+          subdomains,
+          edgeOffline,
+          mutateAsync: grantMutation.mutateAsync,
+          qc,
+          notify,
+          onExistingGrant,
+        })
+      }
+    >
+      <TempAllowDialogBody
+        detailId={detail.id}
+        grantsError={grantsQuery.error}
+        grantsFetching={grantsQuery.isFetching}
+        onRetryGrants={() => void grantsQuery.refetch()}
+        edgeOffline={edgeOffline}
+        gatewayName={gatewayName}
+        displayName={displayName}
+        deviceFact={deviceFact}
+        governingCount={eligibility.governing_profiles.length}
+        governingText={governingText}
+        effectiveDuration={effectiveDuration}
+        durationOptions={durationOptions}
+        onDurationChange={setDurationS}
+        limitingName={limitingName}
+        maxDurationS={maxDurationS}
+        subdomains={subdomains}
+        onSubdomainsChange={setSubdomains}
+      />
     </PanelAction>
+  );
+}
+
+function ExistingGrantNotice({
+  feedback,
+  edgeOffline,
+  asOfMs,
+  onDismiss,
+}: Readonly<{
+  feedback: ExistingGrantFeedback;
+  edgeOffline: boolean;
+  asOfMs: number;
+  onDismiss?: () => void;
+}>) {
+  const status = describeGrantState(feedback.grant, edgeOffline, asOfMs);
+  const stateWord = status.kind === "acknowledged" ? "active" : status.label.toLowerCase();
+  const actualScope = feedback.grant.subdomains ? "domain and subdomains" : "exact domain only";
+  const selectedScope = feedback.requestedSubdomains ? "domain and subdomains" : "exact domain only";
+  return (
+    <Note
+      severity="warning"
+      title="Existing temporary allow kept"
+      action={
+        onDismiss ? (
+          <button type="button" className="text-link" onClick={onDismiss}>
+            Dismiss
+          </button>
+        ) : undefined
+      }
+    >
+      <p>
+        Core returned existing {stateWord} temporary allow <code>{escapeControl(feedback.grant.id)}</code> instead of
+        creating a new one. Your selected {formatAllowDurationLabel(feedback.requestedDurationS)} duration and{" "}
+        {selectedScope} choice were not applied.
+      </p>
+      <p>
+        Existing grant covers {actualScope} and expires {timestamp(status.effectiveExpiresAt)}.
+      </p>
+    </Note>
   );
 }
 
@@ -464,11 +701,15 @@ export function QueryGrantsSection({
   edges,
   flagged,
   go,
+  existingFeedback,
+  onDismissExistingFeedback,
 }: Readonly<{
   detail: LogDetail;
   edges: readonly EdgeView[] | undefined;
   flagged: ReadonlySet<string>;
   go: Go;
+  existingFeedback?: ExistingGrantFeedback | null;
+  onDismissExistingFeedback?: () => void;
 }>) {
   const { notify } = useLiveSession();
   const isBlock = detail.decision === "block";
@@ -488,23 +729,54 @@ export function QueryGrantsSection({
   );
 
   if (!isBlock) return null;
-  if (grantsQuery.error) {
-    return (
-      <Section title="Temporary allow requests">
-        <Note severity="warning" title="Could not load temporary allow requests">
-          <p>{errorMessage(grantsQuery.error)}</p>
-        </Note>
-      </Section>
-    );
-  }
-  if (matching.length === 0) return null;
 
   const edge = edges?.find((e) => e.id === detail.edge);
   const edgeOffline = edge?.status ? !edge.status.online : false;
   const asOfMs = grantsQuery.dataUpdatedAt;
+  const activeFeedback = existingFeedback?.recordId === detail.id ? existingFeedback : null;
+
+  if (grantsQuery.error) {
+    return (
+      <Section title="Temporary allow requests">
+        {activeFeedback && (
+          <ExistingGrantNotice
+            feedback={activeFeedback}
+            edgeOffline={edgeOffline}
+            asOfMs={asOfMs}
+            onDismiss={onDismissExistingFeedback}
+          />
+        )}
+        <Note
+          severity="warning"
+          title="Could not load temporary allow requests"
+          action={
+            <button
+              type="button"
+              className="text-link"
+              disabled={grantsQuery.isFetching}
+              onClick={() => void grantsQuery.refetch()}
+            >
+              {grantsQuery.isFetching ? "Retrying…" : "Retry"}
+            </button>
+          }
+        >
+          <p>Existing temporary allow status is unknown: {errorMessage(grantsQuery.error)}</p>
+        </Note>
+      </Section>
+    );
+  }
+  if (matching.length === 0 && !activeFeedback) return null;
 
   return (
     <Section title="Temporary allow requests">
+      {activeFeedback && (
+        <ExistingGrantNotice
+          feedback={activeFeedback}
+          edgeOffline={edgeOffline}
+          asOfMs={asOfMs}
+          onDismiss={onDismissExistingFeedback}
+        />
+      )}
       {revokeError && (
         <Note severity="warning" title="Revoke failed">
           <p>{revokeError}</p>

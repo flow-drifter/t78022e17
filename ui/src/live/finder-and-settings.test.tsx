@@ -275,7 +275,9 @@ describe("live device inventory search (#1061)", () => {
     // Searching an AP's MAC matches only the UniFi device and never duplicates it as an observed client.
     fireEvent.change(input, { target: { value: "aa:bb:cc:dd:ee:01" } });
     await waitFor(() => {
-      const links = within(popup).getAllByRole("link");
+      const links = within(popup)
+        .getAllByRole("link")
+        .filter((a) => !a.getAttribute("href")?.startsWith("/queries"));
       expect(links.map((a) => a.getAttribute("href"))).toEqual(["/unifi/dev%3Ae1%3Aap-shared"]);
     });
 
@@ -283,13 +285,17 @@ describe("live device inventory search (#1061)", () => {
     // while a secondary is_gateway device stays addressable under dev:<edge>:<id>.
     fireEvent.change(input, { target: { value: "gw-home" } });
     await waitFor(() => {
-      const links = within(popup).getAllByRole("link");
+      const links = within(popup)
+        .getAllByRole("link")
+        .filter((a) => !a.getAttribute("href")?.startsWith("/queries"));
       expect(links.map((a) => a.getAttribute("href"))).toEqual(["/unifi/e1"]);
     });
 
     fireEvent.change(input, { target: { value: "Standby UDM" } });
     await waitFor(() => {
-      const links = within(popup).getAllByRole("link");
+      const links = within(popup)
+        .getAllByRole("link")
+        .filter((a) => !a.getAttribute("href")?.startsWith("/queries"));
       expect(links.map((a) => a.getAttribute("href"))).toEqual(["/unifi/dev%3Ae1%3Agw-standby"]);
     });
 
@@ -381,7 +387,7 @@ describe("live device inventory search (#1061)", () => {
     // Finder searches server-side /devices?q=... to locate an off-page observed client and opens its inspector.
     await openFinder("10.99.0.42");
     const popup = screen.getByRole("dialog");
-    const offPageLink = await within(popup).findByRole("link", { name: /10\.99\.0\.42/i });
+    const offPageLink = await within(popup).findByRole("link", { name: /^10\.99\.0\.42/i });
     expect(offPageLink).toHaveAttribute("href", "/clients/e2%7C10.99.0.42");
     fireEvent.click(offPageLink);
 
@@ -399,7 +405,7 @@ describe("live device inventory search (#1061)", () => {
     // A retention-window-only client found in Finder also opens its inspector instead of showing Client not found.
     await openFinder("10.88.0.7");
     const popup2 = screen.getByRole("dialog");
-    const retentionLink = await within(popup2).findByRole("link", { name: /10\.88\.0\.7/i });
+    const retentionLink = await within(popup2).findByRole("link", { name: /^10\.88\.0\.7/i });
     expect(retentionLink).toHaveAttribute("href", "/clients/e1%7C10.88.0.7");
     fireEvent.click(retentionLink);
     await waitFor(() => {
@@ -513,7 +519,7 @@ describe("live setting navigation, focus, collapsed sections, drafts, deep links
 
     // Navigating to a different field on /settings pushes history, keeps the draft, and focuses the new field.
     await openFinder("Checks per minute");
-    fireEvent.click(await screen.findByRole("link", { name: /Checks per minute/i }));
+    fireEvent.click(await screen.findByRole("link", { name: /^Checks per minute/i }));
     expect(screen.queryByText("Discard unsaved changes?")).not.toBeInTheDocument();
     expect(window.location.pathname).toBe("/settings/dnssec/checks-per-minute");
     await waitFor(() => {
@@ -535,7 +541,7 @@ describe("live setting navigation, focus, collapsed sections, drafts, deep links
     // Independent upstream group keeps its stable slug and focuses the enable switch while disabled,
     // then focuses the group selector once enabled, without showing an unavailable toast.
     await openFinder("independent upstream group");
-    const ccLink = await screen.findByRole("link", { name: /Independent upstream group/i });
+    const ccLink = await screen.findByRole("link", { name: /^Independent upstream group/i });
     expect(ccLink).toHaveAttribute("href", "/settings/crosscheck/independent-upstream-group");
     fireEvent.click(ccLink);
     await waitFor(() => {
@@ -545,7 +551,7 @@ describe("live setting navigation, focus, collapsed sections, drafts, deep links
 
     fireEvent.click(screen.getByRole("switch", { name: "Cross-check unsigned answers" }));
     await openFinder("independent upstream group");
-    fireEvent.click(await screen.findByRole("link", { name: /Independent upstream group/i }));
+    fireEvent.click(await screen.findByRole("link", { name: /^Independent upstream group/i }));
     await waitFor(() => {
       expect(screen.getByRole("combobox", { name: "Independent upstream group" })).toHaveFocus();
     });
@@ -604,7 +610,7 @@ describe("live setting navigation, focus, collapsed sections, drafts, deep links
     expect(details?.open).toBe(false);
 
     await openFinder("Release verification keys");
-    const keysLink = await screen.findByRole("link", { name: /Release verification keys/i });
+    const keysLink = await screen.findByRole("link", { name: /^Release verification keys/i });
     expect(keysLink).toHaveAttribute("href", "/admin/release-verification-keys");
     fireEvent.click(keysLink);
     await waitFor(() => {
@@ -616,7 +622,7 @@ describe("live setting navigation, focus, collapsed sections, drafts, deep links
     // Re-collapse and repeatedly select Release verification keys -> re-opens and re-focuses.
     if (details) details.open = false;
     await openFinder("Release verification keys");
-    fireEvent.click(await screen.findByRole("link", { name: /Release verification keys/i }));
+    fireEvent.click(await screen.findByRole("link", { name: /^Release verification keys/i }));
     await waitFor(() => {
       expect(details?.open).toBe(true);
       expect(screen.getByRole("button", { name: "Copy public key" })).toHaveFocus();

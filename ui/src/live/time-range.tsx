@@ -40,34 +40,70 @@ function validateCustomRange(from: number, to: number, checkedAt: number): strin
   return null;
 }
 
-function formatRetentionHint(
-  metricsRetentionS: number | null,
-  metricsRetainedFromMs: number | null,
-  logsRetentionS: number | null,
-): string | null {
-  const parts: string[] = [];
-  if (metricsRetentionS !== null && metricsRetainedFromMs !== null) {
-    parts.push(`Metrics retained ${formatSeconds(metricsRetentionS)} (from ${fullTime(metricsRetainedFromMs).split("\n")[0]})`);
-  } else if (metricsRetentionS !== null) {
-    parts.push(`Metrics retained ${formatSeconds(metricsRetentionS)}`);
+export type TimePickerSource = "metrics" | "query_logs";
+
+function parseFiniteIso(iso: string | null | undefined): number | null {
+  if (!iso) return null;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+export function availablePresetHours(retentionS: number | null | undefined): readonly number[] {
+  if (typeof retentionS !== "number" || !Number.isFinite(retentionS) || retentionS <= 0) {
+    return PRESET_HOURS;
   }
-  if (logsRetentionS !== null && logsRetentionS !== metricsRetentionS) {
-    parts.push(`query logs ${formatSeconds(logsRetentionS)}`);
+  return PRESET_HOURS.filter((h) => h * 3600 <= retentionS);
+}
+
+function formatRetentionEntry(
+  label: string,
+  retentionS: number | null,
+  retainedFromMs: number | null,
+): string | null {
+  const floor = retainedFromMs !== null ? fullTime(retainedFromMs).split("\n")[0] : null;
+  if (retentionS !== null && floor !== null) {
+    return `${label} retained ${formatSeconds(retentionS)} (from ${floor})`;
+  }
+  if (retentionS !== null) {
+    return `${label} retained ${formatSeconds(retentionS)}`;
+  }
+  if (floor !== null) {
+    return `${label} retained from ${floor}`;
+  }
+  return null;
+}
+
+export function formatRetentionHint(opts: {
+  source: TimePickerSource;
+  metricsRetentionS: number | null;
+  metricsRetainedFromMs: number | null;
+  logsRetentionS: number | null;
+  logsRetainedFromMs: number | null;
+}): string | null {
+  if (opts.source === "query_logs") {
+    const line = formatRetentionEntry("Query logs", opts.logsRetentionS, opts.logsRetainedFromMs);
+    return line ? `${line}.` : null;
+  }
+  const parts: string[] = [];
+  const metricsPart = formatRetentionEntry("Metrics", opts.metricsRetentionS, opts.metricsRetainedFromMs);
+  if (metricsPart) parts.push(metricsPart);
+  const showLogs =
+    opts.logsRetainedFromMs !== null ||
+    (opts.logsRetentionS !== null && opts.logsRetentionS !== opts.metricsRetentionS);
+  if (showLogs) {
+    const logsPart = formatRetentionEntry("Query logs", opts.logsRetentionS, opts.logsRetainedFromMs);
+    if (logsPart) parts.push(logsPart);
   }
   return parts.length > 0 ? parts.join(" · ") + "." : null;
 }
 
 function CustomRangeForm({
   range,
-  retainedFromMs,
-  retentionS,
-  logsRetentionS,
+  retentionHint,
   apply,
 }: Readonly<{
   range: TimeSpan;
-  retainedFromMs: number | null;
-  retentionS: number | null;
-  logsRetentionS: number | null;
+  retentionHint: string | null;
   apply: (range: TimeSpan) => void;
 }>) {
   const [start, setStart] = useState(() => createEndpointDraft(range.from));
@@ -79,7 +115,6 @@ function CustomRangeForm({
   const to = resolvedEnd.ms;
   const validationError = validateCustomRange(from, to, checkedAt);
   const valid = validationError === null;
-  const retentionHint = formatRetentionHint(retentionS, retainedFromMs, logsRetentionS);
 
   return (
     <form
@@ -133,9 +168,11 @@ function CustomRangeForm({
 export function LiveTimePicker({
   range,
   onChange,
+  source = "metrics",
 }: Readonly<{
   range: TimeSpan;
   onChange: (next: TimeSpan) => void;
+  source?: TimePickerSource;
 }>) {
   const [open, setOpen] = useState(false);
   const active = useShellOverlay();
@@ -145,10 +182,19 @@ export function LiveTimePicker({
     if (editing) setEditing(false);
   }
   const coverage = useCoverage();
-  const retainedFromIso = coverage.data?.metrics.retained_from ?? null;
-  const retainedFromMs = retainedFromIso ? Date.parse(retainedFromIso) : null;
-  const retentionS = coverage.data?.metrics.retention_s ?? null;
+  const metricsRetainedFromMs = parseFiniteIso(coverage.data?.metrics.retained_from);
+  const metricsRetentionS = coverage.data?.metrics.retention_s ?? null;
+  const logsRetainedFromMs = parseFiniteIso(coverage.data?.query_logs.retained_from);
   const logsRetentionS = coverage.data?.query_logs.retention_s ?? null;
+  const activeRetentionS = source === "query_logs" ? logsRetentionS : metricsRetentionS;
+  const offeredPresets = availablePresetHours(activeRetentionS);
+  const retentionHint = formatRetentionHint({
+    source,
+    metricsRetentionS,
+    metricsRetainedFromMs,
+    logsRetentionS,
+    logsRetainedFromMs,
+  });
   const time = tickTime(range);
   const interval = time(range.from) + " – " + time(range.to);
 
@@ -182,17 +228,11 @@ export function LiveTimePicker({
         <Popover.Positioner className="floating" sideOffset={6} align="end" collisionPadding={8}>
           <Popover.Popup className="popup choices time-picker">
             {editing ? (
-              <CustomRangeForm
-                range={range}
-                retainedFromMs={retainedFromMs !== null && Number.isFinite(retainedFromMs) ? retainedFromMs : null}
-                retentionS={retentionS}
-                logsRetentionS={logsRetentionS}
-                apply={choose}
-              />
+              <CustomRangeForm range={range} retentionHint={retentionHint} apply={choose} />
             ) : (
               <>
                 <Popover.Title className="sr">Time range</Popover.Title>
-                {PRESET_HOURS.map((h) => (
+                {offeredPresets.map((h) => (
                   <button
                     type="button"
                     className="option"
@@ -212,6 +252,7 @@ export function LiveTimePicker({
                 >
                   Custom <Check className="single-check" aria-hidden size={14} />
                 </button>
+                {retentionHint && <small className="filter-mode-hint">{retentionHint}</small>}
               </>
             )}
           </Popover.Popup>

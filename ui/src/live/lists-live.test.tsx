@@ -142,7 +142,7 @@ describe("live download URL validation and permanent-rule eligibility (#1002, #1
       {
         method: "POST",
         path: "/feeds/manual-allow/file/lines",
-        body: { version: "v2", saved_at: "2026-12-19T05:00:00Z", size: 22 },
+        body: { version: "v2", saved_at: "2026-12-19T05:00:00Z", changed: true },
       },
     ]);
 

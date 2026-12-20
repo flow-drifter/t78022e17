@@ -1,5 +1,5 @@
 import { Children, useState, type ReactNode } from "react";
-import { ArrowLeft, ArrowRight } from "lucide-react";
+import { ArrowLeft, ArrowRight, Check } from "lucide-react";
 import { ListSearch, MultiCheck } from "./primitives";
 import { fmt } from "./routes";
 
@@ -8,7 +8,7 @@ export const filterKinds = [
 ] as const;
 export type FilterKind = (typeof filterKinds)[number];
 type FilterOption = { id: string; text: string; label: ReactNode; chip?: ReactNode };
-export type FilterGroup = { kind: FilterKind; options: FilterOption[] };
+export type FilterGroup = { kind: FilterKind; options: FilterOption[]; mode?: "multi" | "single" };
 export type Selections = Partial<Record<FilterKind, string[]>>;
 export const capitalise = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 const PLURALS: Partial<Record<FilterKind, string>> = {
@@ -56,12 +56,14 @@ export function SelectPage<T extends string | number>({
 function FilterChoices({
   kind,
   options,
+  mode = "multi",
   searchable,
   value,
   onChange,
 }: Readonly<{
   kind: FilterKind;
   options: FilterOption[];
+  mode?: "multi" | "single";
   searchable: boolean;
   value: string[];
   onChange: (id: string) => void;
@@ -71,16 +73,18 @@ function FilterChoices({
   const results = term ? options.filter((o) => o.text.toLowerCase().includes(term)) : options;
 
   const plural = pluralOf(kind);
+  const single = mode === "single";
+  const marker = single ? <Check className="single-check" aria-hidden size={14} /> : <MultiCheck />;
   const choices = (
     <>
       {!term && (
-        <button aria-pressed={!value.length} onClick={() => onChange("")}>
-          <MultiCheck /> All {plural}
+        <button type="button" aria-pressed={!value.length} onClick={() => onChange("")}>
+          {marker} All {plural}
         </button>
       )}
       {results.map(({ id, label }) => (
-        <button key={id} aria-pressed={value.includes(id)} onClick={() => onChange(id)}>
-          <MultiCheck /> {label}
+        <button type="button" key={id} aria-pressed={value.includes(id)} onClick={() => onChange(id)}>
+          {marker} {label}
         </button>
       ))}
       {!results.length && <output className="status-text">No matching {plural}</output>}
@@ -88,6 +92,7 @@ function FilterChoices({
   );
   return (
     <fieldset className="filter-list" aria-label={"Filter by " + kind}>
+      {single && <small className="filter-mode-hint">Choose one</small>}
       {searchable && <ListSearch
         label={"Filter " + plural}
         placeholder={kind === "device" ? "Filter by name, IP or MAC" : "Filter " + plural}

@@ -1,145 +1,8 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as http from "@/api/http";
-import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply, type Call } from "@/test/mock-api";
-import { LiveApp } from "./app";
-
-function renderLive(path: string) {
-  window.history.replaceState(null, "", path);
-  const qc = makeQueryClient({ retry: false });
-  return { qc, ...render(<LiveApp queryClient={qc} />) };
-}
-
-function makeLog(overrides: Partial<Record<string, unknown>> & { id: string; qname: string; decision: string }) {
-  return {
-    ts: "2026-11-24T01:30:00Z",
-    edge: "e-home",
-    boot: "boot1",
-    seq: 1,
-    listener: "lan",
-    proto: "udp",
-    source_addr: "192.0.2.15",
-    device: "aa:bb:cc:dd:ee:01",
-    device_key: "mac:aa:bb:cc:dd:ee:01",
-    mac: "aa:bb:cc:dd:ee:01",
-    network: "net-lan",
-    profile: "family",
-    selected: "network_profile",
-    assignment: null,
-    refusal: null,
-    qtype: "A",
-    rcode: "NOERROR",
-    reason: null,
-    answers: [],
-    cname: [],
-    targets: [],
-    tc: false,
-    do: false,
-    truncated: false,
-    answer_missing: false,
-    incomplete: false,
-    answer_id: null,
-    cold_unchecked: [],
-    ...overrides,
-  };
-}
-
-function makeTotals(fromIso: string, toIso: string, counts: Partial<Record<string, number>> = {}) {
-  const fromSec = Math.floor(Date.parse(fromIso) / 1000);
-  const toSec = Math.floor(Date.parse(toIso) / 1000);
-  const stepS = Math.max(60, Math.floor((toSec - fromSec) / 4));
-  const byDecision = {
-    allow: counts.allow ?? 4,
-    block: counts.block ?? 3,
-    refused: counts.refused ?? 1,
-    servfail: counts.servfail ?? 2,
-    rewrite: counts.rewrite ?? 0,
-  };
-  const total = Object.values(byDecision).reduce((sum, n) => sum + n, 0);
-  const buckets = [fromSec, fromSec + stepS, fromSec + stepS * 2, fromSec + stepS * 3, toSec];
-  return {
-    total,
-    by_decision: byDecision,
-    complete: true,
-    from: fromIso,
-    to: toIso,
-    step_s: stepS,
-    most: null,
-    over_time: Object.entries(byDecision).map(([decision, count]) => ({
-      name: "decisions",
-      labels: { decision },
-      edge: null,
-      points: buckets.map((t, idx) => [t, idx === 1 ? count : 0]),
-    })),
-  };
-}
-
-function baseQueryRoutes(extra: Parameters<typeof mockApi>[0] = []) {
-  return [
-    {
-      method: "GET",
-      path: "/coverage",
-      body: {
-        query_logs: { retained_from: "2026-11-23T00:00:00Z", retention_s: 259200, sample_s: null },
-        dnssec_results: { retained_from: "2026-11-23T00:00:00Z", retention_s: 259200, sample_s: null },
-        metrics: { retained_from: "2026-11-20T00:00:00Z", retention_s: 2592000, sample_s: 300 },
-        alerts: { retained_from: null, retention_s: null, sample_s: null },
-      },
-    },
-    {
-      method: "GET",
-      path: "/edges",
-      body: {
-        items: [
-          {
-            id: "e-home",
-            name: "Home gateway",
-            status: { edge: "e-home", online: true, last_seen: "2026-11-24T02:00:00Z", conditions: [] },
-          },
-        ],
-        next_cursor: null,
-      },
-    },
-    {
-      method: "GET",
-      path: "/profiles",
-      body: {
-        items: [{ id: "family", name: "Family", dns_name: "family" }],
-        next_cursor: null,
-      },
-    },
-    {
-      method: "GET",
-      path: "/lookup-providers",
-      body: {
-        items: [{ id: "q9", name: "Quad9 Threat", module: "dns", category: "security" }],
-        next_cursor: null,
-      },
-    },
-    {
-      method: "GET",
-      path: "/bundles",
-      body: {
-        items: [
-          { id: "block-common", name: "Block common", purpose: "block", feeds: [] },
-          { id: "trial-strict", name: "Trial strict", purpose: "block", feeds: [] },
-        ],
-        next_cursor: null,
-      },
-    },
-    {
-      method: "GET",
-      path: "/unifi/known-devices",
-      body: [
-        { id: "dev-tablet", edge: "e-home", mac: "aa:bb:cc:dd:ee:01", name: "Family tablet", unifi_device: false },
-        { id: "dev-gw", edge: "e-home", mac: "aa:bb:cc:dd:ee:ff", name: "Gateway self", unifi_device: true },
-      ],
-    },
-    { method: "GET", path: "/alerts", body: { items: [], next_cursor: null } },
-    ...extra,
-  ];
-}
+import { baseQueryRoutes, makeLog, makeTotals, renderLive } from "./queries-test-helpers";
 
 afterEach(() => {
   vi.useRealTimers();
@@ -430,11 +293,12 @@ describe("live Queries Follow mode, chart zoom, multi-decision, lookup filtering
     expect(followSwitch).toHaveAttribute("aria-checked", "false");
     expect(new URLSearchParams(window.location.search).get("window")).toBe("6h");
 
-    // Clicking the sidebar Queries link while already on Queries refreshes the window to current time.
+    // Clicking the sidebar Queries link while already on Queries refreshes the chosen 6h window to current time.
     vi.setSystemTime(Date.parse("2026-11-24T04:00:00Z"));
     fireEvent.click(screen.getByRole("link", { name: "Queries" }));
     await waitFor(() => expect(new URLSearchParams(window.location.search).get("to")).toBe("2026-11-24T04:00:00Z"));
-    expect(new URLSearchParams(window.location.search).get("from")).toBe("2026-11-23T04:00:00Z");
+    expect(new URLSearchParams(window.location.search).get("from")).toBe("2026-11-23T22:00:00Z");
+    expect(new URLSearchParams(window.location.search).get("window")).toBe("6h");
   });
 
   it("zooms via chart keyboard selection, restores via Reset zoom and Browser Back/Forward", async () => {

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { FlaskConical } from "lucide-react";
+import { ArrowUpRight, FlaskConical } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
 import { useEntities } from "@/api/queries/entities";
@@ -12,11 +12,11 @@ import {
   useStopProfileTrial,
   useTrialResults,
 } from "@/api/queries/lists";
-import type { BundleDef, FeedDef, ProfileDef, TrialOutcome } from "@/api/types";
+import type { BundleDef, FeedDef, ProfileDef, TrialOutcome, TrialResults } from "@/api/types";
 import { QUERY_LOG } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { Action, Choice, FactList, Note, PanelAction, Section, State } from "../../console/primitives";
-import { fmt, type Go } from "../../console/routes";
+import { fmt, type Go, type LiveFilters } from "../../console/routes";
 import { timestamp } from "../../console/time";
 import { bundleAcceptsFormat } from "./download-url";
 import { useLiveSession } from "./provider";
@@ -185,6 +185,8 @@ function TrialActionControls({
   baseRevision,
   bundleRevision,
   revisionLoading,
+  matchFilters,
+  go,
   onReloadRevision,
   onDone,
 }: Readonly<{
@@ -195,6 +197,8 @@ function TrialActionControls({
   baseRevision: string | undefined;
   bundleRevision: string | undefined;
   revisionLoading: boolean;
+  matchFilters: LiveFilters;
+  go: Go;
   onReloadRevision: () => void;
   onDone?: (outcome: TrialOutcome) => void;
 }>) {
@@ -274,6 +278,9 @@ function TrialActionControls({
 
   return (
     <div className="trial-actions">
+      <a className="text-link" {...go.link("queries", undefined, undefined, undefined, undefined, matchFilters)}>
+        View matches <ArrowUpRight size={14} />
+      </a>
       {bundle.trial_profile === profile.id && targets.length > 0 ? (
         <PanelAction
           label="Enforce"
@@ -348,20 +355,62 @@ function coverageBadge(state: string, pending: number): { label: string; tone: s
   return null;
 }
 
+type TrialWindow = "1h" | "6h" | "24h" | "72h";
+
+export function trialMatchFilters(
+  profileId: string,
+  bundleId: string,
+  window: TrialWindow,
+  res: TrialResults | undefined,
+): LiveFilters {
+  const base: LiveFilters = {
+    profile: profileId,
+    would_block: bundleId,
+  };
+  const range = res?.range;
+  if (!res || !range?.from || !range.to) {
+    return { ...base, window };
+  }
+  const rangeFromMs = Date.parse(range.from);
+  const rangeToMs = Date.parse(range.to);
+  if (!Number.isFinite(rangeFromMs) || !Number.isFinite(rangeToMs) || rangeFromMs >= rangeToMs) {
+    return { ...base, window };
+  }
+  let from = range.from;
+  let fromMs = rangeFromMs;
+  if (res.observing_since) {
+    const obsMs = Date.parse(res.observing_since);
+    if (Number.isFinite(obsMs) && obsMs > rangeFromMs && obsMs < rangeToMs) {
+      from = res.observing_since;
+      fromMs = obsMs;
+    }
+  }
+  const expectedMs = Number(window.replace("h", "")) * 3_600_000;
+  const matchesPreset = !range.clipped && rangeToMs - fromMs === expectedMs;
+  return {
+    ...base,
+    ...(matchesPreset ? { window } : {}),
+    from,
+    to: range.to,
+  };
+}
+
 export function LiveBundleTrialCard({
   profile,
   bundle,
   bundles,
   profiles,
+  go,
   onDone,
 }: Readonly<{
   profile: ProfileDef & { id: string };
   bundle: BundleDef & { id: string };
   bundles: readonly BundleDef[];
   profiles: readonly ProfileDef[];
+  go: Go;
   onDone?: (outcome: TrialOutcome) => void;
 }>) {
-  const [window, setWindow] = useState<"1h" | "6h" | "24h" | "72h">("24h");
+  const [window, setWindow] = useState<TrialWindow>("24h");
   const resultsQuery = useTrialResults(profile.id, bundle.id, window);
   const resolvedQuery = useProfileResolvedRevision(profile.id, true);
   const bundlesQuery = useEntities("bundles");
@@ -394,6 +443,7 @@ export function LiveBundleTrialCard({
   const res = resultsQuery.data;
   const covBadge = res ? coverageBadge(res.coverage.state, res.coverage.records_pending) : null;
   const revisionReady = capturedProfileId === profile.id && Boolean(pinnedProfileRev) && !resolvedQuery.isError;
+  const matchFilters = trialMatchFilters(profile.id, bundle.id, window, res);
 
   return (
     <Section
@@ -403,7 +453,7 @@ export function LiveBundleTrialCard({
           small
           label="Trial window"
           value={window}
-          onChange={(v) => setWindow(v as "1h" | "6h" | "24h" | "72h")}
+          onChange={(v) => setWindow(v as TrialWindow)}
           options={[
             { value: "1h", label: "1 hour" },
             { value: "6h", label: "6 hours" },
@@ -473,6 +523,8 @@ export function LiveBundleTrialCard({
         baseRevision={revisionReady ? pinnedProfileRev : undefined}
         bundleRevision={pinnedBundleRev}
         revisionLoading={!revisionReady && resolvedQuery.isFetching}
+        matchFilters={matchFilters}
+        go={go}
         onReloadRevision={reloadRevisions}
         onDone={onDone}
       />
