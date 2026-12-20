@@ -1,7 +1,7 @@
 // The New header actions on the seven live list pages with a creation route are links (#1338):
 // the browser keeps new tabs, new windows and copying the address, and a plain click still goes
 // through the console's router and its discard guard.
-import { createEvent, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { makeQueryClient } from "@/lib/query-client";
 import { mockApi } from "@/test/mock-api";
@@ -25,11 +25,20 @@ const CREATE_LINKS = [
 
 const details = () => screen.queryByRole("complementary", { name: "Details" });
 
-// A click the browser handles itself: a new tab, a new window, or a middle click.
+// A click the browser handles itself: a new tab, a new window, or a middle click. Returns whether
+// the console took it over.
 function browserClick(link: HTMLElement, init: MouseEventInit) {
-  const event = createEvent.click(link, init);
-  fireEvent(link, event);
-  return event.defaultPrevented;
+  let handled = false;
+  document.addEventListener(
+    "click",
+    (event) => {
+      handled = event.defaultPrevented;
+      event.preventDefault(); // Suppress jsdom's own attempt to follow the link.
+    },
+    { once: true },
+  );
+  fireEvent.click(link, init);
+  return handled;
 }
 
 describe("live New header links", () => {
@@ -57,6 +66,14 @@ describe("live New header links", () => {
     await waitFor(() => expect(details()).toBeNull());
   });
 
+  it.each(CREATE_LINKS)("%s loads its creation route directly %#", async (_listPath, name, createPath) => {
+    mockApi();
+    renderLive(createPath);
+    const inspector = await screen.findByRole("complementary", { name: "Details" });
+    expect(within(inspector).getAllByText(name).length).toBeGreaterThan(0);
+    expect(window.location.pathname).toBe(createPath);
+  });
+
   it("keeps a draft when New is opened in a new tab, and asks before a plain click discards it", async () => {
     mockApi();
     renderLive("/profiles/default/settings");
@@ -64,8 +81,9 @@ describe("live New header links", () => {
     fireEvent.change(nameInput, { target: { value: "Default draft" } });
     const link = screen.getByRole("link", { name: "New profile" });
 
-    expect(browserClick(link, { ctrlKey: true })).toBe(false);
-    expect(browserClick(link, { button: 1 })).toBe(false);
+    for (const init of [{ ctrlKey: true }, { metaKey: true }, { button: 1 }]) {
+      expect(browserClick(link, init)).toBe(false);
+    }
     expect(window.location.pathname).toBe("/profiles/default/settings");
     expect(screen.queryByRole("alertdialog")).toBeNull();
     expect(nameInput.value).toBe("Default draft");

@@ -2248,21 +2248,22 @@ test("live cached thumbnails fit primary gateway rows and inspector headers and 
   page.on("request", (req) => {
     if (!req.url().startsWith(liveURL) && !req.url().startsWith("data:")) foreign.push(req.url());
   });
-  const loaded = (img) => img.evaluate((el) => el.complete && el.naturalWidth > 0);
+  const loaded = async (img) => {
+    await img.waitFor();
+    await page.waitForFunction((el) => el.complete && el.naturalWidth > 0, await img.elementHandle());
+  };
 
   for (const width of [1280, 390]) {
     await page.setViewportSize({ width, height: 844 });
     await page.goto(liveURL + "/unifi");
     const row = page.locator("main.workspace").getByRole("link", { name: "Workshop Gateway", exact: true });
     const rowArt = row.locator("img.device-art");
-    await rowArt.waitFor();
-    await page.waitForFunction((el) => el.complete && el.naturalWidth > 0, await rowArt.elementHandle());
+    await loaded(rowArt);
     assert.deepEqual(await layoutBoundsViolations(page), [], `live /unifi at ${width}px`);
 
     await row.click();
     const gatewayArt = page.locator("aside.inspector .identity img.device-art");
-    await gatewayArt.waitFor();
-    assert.ok(await loaded(gatewayArt));
+    await loaded(gatewayArt);
     assert.equal(await gatewayArt.getAttribute("alt"), "");
     assert.deepEqual(await layoutBoundsViolations(page), [], `live /unifi/gw-1 at ${width}px`);
 
@@ -2272,8 +2273,7 @@ test("live cached thumbnails fit primary gateway rows and inspector headers and 
       .getByRole("link", { name: "Engineering Architecture Workstation Primary Display", exact: true })
       .click();
     const clientArt = page.locator("aside.inspector .identity img.device-art");
-    await clientArt.waitFor();
-    await page.waitForFunction((el) => el.complete && el.naturalWidth > 0, await clientArt.elementHandle());
+    await loaded(clientArt);
     assert.deepEqual(await layoutBoundsViolations(page), [], `live client inspector at ${width}px`);
   }
   assert.deepEqual(
