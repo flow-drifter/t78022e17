@@ -37,10 +37,11 @@
       '<path fill="var(--pg-brand)" d="M2 6 16 1l14 5v10c0 8-7 14-14 17C9 30 2 24 2 16z"/>' +
       '<path fill="#fff" d="M8 12l2.2-2.4 2.1 2.4v10l-2.1-1-2.2-2zm6-3 2.1-2.5 2.1 2.5v16l-2.1 1.5L14 25zm6 3 2.1-2.4 2.1 2.4v7l-2.1 2-2.1 1z"/>' +
       "</svg>";
-    const WARN_TRI_SVG =
-      '<svg class="ic-tri" viewBox="0 0 16 16" fill="none" aria-hidden="true">' +
-      '<path d="M7.14 2.45a1 1 0 0 1 1.72 0l5.6 9.5A1 1 0 0 1 13.6 13.5H2.4a1 1 0 0 1-.86-1.55l5.6-9.5Z" fill="var(--pg-warn)"/>' +
-      '<path d="M8 5.8v3.4M8 11.2h.01" stroke="var(--pg-tri-mark)" stroke-width="1.5" stroke-linecap="round"/>' +
+    const WARN_SHIELD_SVG =
+      '<svg class="ic-warn" viewBox="0 0 32 34" aria-hidden="true">' +
+      '<path fill="var(--pg-warn-icon)" stroke="var(--pg-warn-edge)" stroke-width="1.2" d="M2 6 16 1l14 5v10c0 8-7 14-14 17C9 30 2 24 2 16z"/>' +
+      '<path d="M16 9v8" stroke="#1e2126" stroke-width="3.8" stroke-linecap="round"/>' +
+      '<circle cx="16" cy="25.5" r="2.4" fill="#1e2126"/>' +
       "</svg>";
 
     let latestData = null;
@@ -130,24 +131,16 @@
         outline: 2px solid var(--pg-focus);
         outline-offset: 2px;
       }
-      .ic-fence {
+      .ic-fence,
+      .ic-warn {
         width: 19px;
         height: 20px;
         flex: 0 0 auto;
         display: block;
       }
-      .ic-tri {
-        width: 15px;
-        height: 15px;
-        flex: 0 0 auto;
-        display: block;
-      }
-      .login-healthy .ic-fence {
+      .login-healthy .ic-fence,
+      .login-trigger .ic-warn {
         width: 13px;
-        height: 14px;
-      }
-      .login-trigger .ic-tri {
-        width: 14px;
         height: 14px;
       }
 
@@ -433,7 +426,8 @@
             "--pg-ok-fg": "#38cc65",
             "--pg-warn": "var(--color-orange-06, #e79913)",
             "--pg-warn-fg": "#f5b841",
-            "--pg-tri-mark": "#1e2126",
+            "--pg-warn-icon": "#f5c33b",
+            "--pg-warn-edge": "#f5c33b",
             "--pg-link": "#4797ff",
             "--pg-focus": "#4797ff",
           }
@@ -453,7 +447,8 @@
             "--pg-ok-fg": "#117a3f",
             "--pg-warn": "var(--color-orange-06, #f5a524)",
             "--pg-warn-fg": "#b45309",
-            "--pg-tri-mark": "#ffffff",
+            "--pg-warn-icon": "#f0b000",
+            "--pg-warn-edge": "#b98500",
             "--pg-link": "#006eff",
             "--pg-focus": "#006eff",
           };
@@ -830,7 +825,7 @@
             hdrBtn.title = `${st.name}: Healthy`;
           } else {
             hdrBtn.className = "hdr-btn attention";
-            hdrBtn.innerHTML = WARN_TRI_SVG;
+            hdrBtn.innerHTML = WARN_SHIELD_SVG;
             if (textLabel) {
               const span = document.createElement("span");
               span.textContent = textLabel;
@@ -878,7 +873,7 @@
             const btn = document.createElement("button");
             btn.type = "button";
             btn.className = "login-trigger";
-            btn.innerHTML = WARN_TRI_SVG;
+            btn.innerHTML = WARN_SHIELD_SVG;
             const txt = document.createElement("span");
             txt.textContent = `${st.name} needs attention`;
             btn.appendChild(txt);
