@@ -203,9 +203,10 @@ function pendingMatchesAlert(
   alertRun: number | undefined,
   recordedPending: PendingUpdate | undefined,
 ): livePending is PendingUpdate {
-  if (!livePending || alertRun === undefined) return false;
+  if (!livePending || alertRun === undefined || !recordedPending) return false;
   if (livePending.run !== alertRun) return false;
-  if (recordedPending?.blob && livePending.blob !== recordedPending.blob) return false;
+  if ((livePending.blob ?? null) !== (recordedPending.blob ?? null)) return false;
+  if (livePending.actions.includes("accept") && !recordedPending.blob) return false;
   return true;
 }
 
@@ -289,8 +290,18 @@ function FeedHeldStatusNotice({
   if (matchesLive) return null;
   const livePending = statusQuery.data.pending_update;
   if (livePending) {
+    if (!recordedPending) {
+      return (
+        <Note title="Review on feed page">
+          <p>
+            This alert did not record a pending update snapshot, so inline actions are disabled. Review the live pending
+            update on the feed page.
+          </p>
+        </Note>
+      );
+    }
     const runDesc = runId !== undefined ? `Run #${fmt(runId)}` : "This recorded update";
-    const sameRunDifferentBlob = runId !== undefined && livePending.run === runId && Boolean(recordedPending?.blob);
+    const sameRunDifferentBlob = runId !== undefined && livePending.run === runId;
     const currentDesc = sameRunDifferentBlob
       ? "a different content revision is now pending"
       : `run #${fmt(livePending.run)} is currently ${escapeControl(livePending.status)}`;

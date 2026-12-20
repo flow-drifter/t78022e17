@@ -386,4 +386,39 @@ describe("Held feed alert review (#1204)", () => {
     expect(screen.queryByRole("button", { name: "Discard update" })).not.toBeInTheDocument();
     expect(screen.getByRole("link", { name: /Adblock list.*Feed/i })).toHaveAttribute("href", "/feeds/adblock");
   });
+
+  it("keeps feed_held read-only when alert details lack pending_update or carry a different blob", async () => {
+    const withoutSnapshot = makeFeedHeldDetail(87, {
+      run: 53,
+      status: "held",
+      gate: "change_ratio",
+      reason: HELD_PENDING_53.reason,
+    });
+    const differentBlob = makeFeedHeldDetail(88, {
+      run: 53,
+      status: "held",
+      gate: "change_ratio",
+      reason: HELD_PENDING_53.reason,
+      pending_update: { ...HELD_PENDING_53, blob: "blob-old" },
+    });
+
+    mockApi([
+      { method: "GET", path: "/alerts", body: { items: [withoutSnapshot.alert, differentBlob.alert], next_cursor: null } },
+      { method: "GET", path: "/alerts/87", body: withoutSnapshot },
+      { method: "GET", path: "/alerts/88", body: differentBlob },
+      { method: "GET", path: "/feeds/adblock/status", body: makeFeedStatus(HELD_PENDING_53) },
+    ]);
+
+    const first = renderLive("/alerts/87");
+    expect(await screen.findByText("Review on feed page")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Accept update" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Discard update" })).not.toBeInTheDocument();
+
+    first.unmount();
+    renderLive("/alerts/88");
+    expect(await screen.findByText("Update superseded")).toBeInTheDocument();
+    expect(screen.getByText(/a different content revision is now pending/i)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Accept update" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Discard update" })).not.toBeInTheDocument();
+  });
 });
