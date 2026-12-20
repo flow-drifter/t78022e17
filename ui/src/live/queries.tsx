@@ -1678,6 +1678,7 @@ export function LiveQueriesPage({
               <button
                 type="button"
                 className="action secondary"
+                disabled={logsQuery.isFetching}
                 onClick={() => {
                   if (logsQuery.isFetchNextPageError) {
                     if (following) onPauseFollow();

@@ -146,6 +146,7 @@ function LiveFinderRow({
   const linkProps = go.link(result.page, result.id, result.search, result.tab, result.field, result.filters);
   return (
     <a
+      className={result.page === "queries" && result.filters?.qname ? "query-action" : undefined}
       href={linkProps.href}
       onClick={(e) => {
         if (!e.defaultPrevented && e.button === 0 && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) {

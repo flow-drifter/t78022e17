@@ -651,7 +651,7 @@ test("embedded live UI completes first login, short password setup, theme save, 
 
   await page.keyboard.press("Control+k");
   await page.getByLabel("Search everywhere").fill("E2E block");
-  const finderBundle = page.locator(".matches a", { hasText: "E2E block" }).first();
+  const finderBundle = page.locator('.matches a[href="/bundles/e2e-block"]', { hasText: "E2E block" }).first();
   const [finderTab] = await Promise.all([
     context.waitForEvent("page"),
     finderBundle.click({ button: "middle" }),
