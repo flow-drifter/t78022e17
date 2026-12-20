@@ -97,7 +97,7 @@ pub const MAX_DESCRIPTION: usize = 500;
 /// model, and an edge's config carries every profile and what they reference, so
 /// each kind has a cap; a create past it is refused. The spec leaves the numbers open; these
 /// are far above what one household's Picket needs.
-pub fn max_entities(kind: EntityKind) -> usize {
+pub const fn max_entities(kind: EntityKind) -> usize {
     match kind {
         EntityKind::Edge => MAX_ENTITIES,
         EntityKind::Proxy | EntityKind::Profile | EntityKind::UpstreamGroup => 256,

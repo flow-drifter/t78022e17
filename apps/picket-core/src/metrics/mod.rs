@@ -468,8 +468,14 @@ pub struct Dropped {
     pub histograms: u64,
 }
 
-/// Most distinct core series held in memory (README §2, Bounded).
-const MAX_CORE_SERIES: usize = 20_000;
+/// Counter series one feed can have: `feed_checks` (ok, failed), `feed_records_added` and
+/// `feed_records_deleted` (one per rule type each), `feed_parse_errors`, `feed_held_runs`,
+/// `feed_hits` (decisive, also_matched) and `retro_hits`.
+const PER_FEED_SERIES: usize = 2 + 2 * picket_rules::RuleType::ALL.len() + 1 + 1 + 2 + 1;
+/// Most distinct core series held in memory, in each of the counter and gauge maps: every
+/// feed's series at the feed limit, and 20,000 for edges', providers' and core's own.
+const MAX_CORE_SERIES: usize =
+    20_000 + PER_FEED_SERIES * crate::config::validate::max_entities(crate::config::EntityKind::Feed);
 /// Most distinct core histograms held in memory (README §2, Bounded): one per lookup provider
 /// (`lookup_call_ms`); 47 buckets each.
 const MAX_CORE_HISTOGRAMS: usize = 1_024;
@@ -1072,6 +1078,36 @@ mod tests {
         assert!(refused(Box::new(|| {
             CoreCounters::default().add("not_a_series", labels("", &[]), 1.0)
         })));
+    }
+
+    #[test]
+    fn every_feed_series_fits_at_the_feed_limit() {
+        let c = CoreCounters::default();
+        let feeds = crate::config::validate::max_entities(crate::config::EntityKind::Feed);
+        for i in 0..feeds {
+            let f = format!("f{i}");
+            let l = |extra: &[(&str, &str)]| {
+                let mut v = vec![("feed", f.as_str())];
+                v.extend_from_slice(extra);
+                labels("", &v)
+            };
+            for r in ["ok", "failed"] {
+                c.add("feed_checks", l(&[("result", r)]), 1.0);
+            }
+            for t in picket_rules::RuleType::ALL {
+                c.add("feed_records_added", l(&[("type", t.as_str())]), 1.0);
+                c.add("feed_records_deleted", l(&[("type", t.as_str())]), 1.0);
+            }
+            c.add("feed_parse_errors", l(&[]), 1.0);
+            c.add("feed_held_runs", l(&[]), 1.0);
+            for role in ["decisive", "also_matched"] {
+                c.add("feed_hits", l(&[("role", role)]), 1.0);
+            }
+            c.add("retro_hits", l(&[]), 1.0);
+        }
+        assert_eq!(c.dropped(), Dropped::default());
+        let held = c.totals.lock().map(|t| t.len()).unwrap_or(0);
+        assert_eq!(held, PER_FEED_SERIES * feeds);
     }
 
     #[test]

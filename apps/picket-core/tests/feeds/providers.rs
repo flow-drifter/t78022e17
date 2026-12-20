@@ -2201,6 +2201,42 @@ async fn feed_count(c: &Core) -> i64 {
     q_i64(c, "SELECT count(*) FROM feeds WHERE ?1 = ?1", "").await
 }
 
+/// #1440: more than a thousand new feeds waiting at once are all announced in one pass and all
+/// listed for review.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_waiting_new_feed_is_announced_and_listed_for_review() {
+    const NEW: usize = 1_100;
+    let c = core_with(None, None).await;
+    fill_feeds(&c, NEW as i64).await;
+    c.state
+        .db
+        .write(|db| {
+            db.execute(
+                "UPDATE feed_state SET added_pending = 1 WHERE feed_id LIKE 'filler-%'",
+                [],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    picket_core::feeds::select::announce(&c.state).await;
+    let review = get_json(&c, "/feed-providers-review").await;
+    let listed = review
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["feed"].as_str().is_some_and(|f| f.starts_with("filler-")))
+        .count();
+    assert_eq!(listed, NEW);
+    let waiting = q_i64(
+        &c,
+        "SELECT count(*) FROM feed_state WHERE added_pending = 1 AND ?1 = ?1",
+        "",
+    )
+    .await;
+    assert_eq!(waiting, 0);
+}
+
 /// #72: feeds core creates for selected files never take the configuration past its feed limit
 /// (the one a restore enforces): not a fixed-file `http` provider's save, not a listing of many
 /// files, with manual feeds and other providers taking the slots. The files skipped for lack of

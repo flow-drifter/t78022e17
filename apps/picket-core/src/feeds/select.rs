@@ -718,9 +718,11 @@ pub async fn announce(state: &SharedState) {
             let pending: Vec<(String, String, Option<String>, Option<String>)> = {
                 let mut st = tx.prepare(
                     "SELECT s.feed_id, f.name, f.provider_id, f.file FROM feed_state s JOIN feeds f ON f.id = s.feed_id
-                     WHERE s.added_pending = 1 LIMIT 1000",
+                     WHERE s.added_pending = 1 LIMIT ?1",
                 )?;
-                st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                // Every marked feed at once: one row per feed, so the feed limit holds them all.
+                let max = validate::max_entities(EntityKind::Feed);
+                st.query_map([max], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
                     .collect::<rusqlite::Result<_>>()?
             };
             let mut ch = AlertChanges::default();
