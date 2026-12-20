@@ -1388,12 +1388,15 @@ function ProfileActivitySection({
       <Section
         title="DNS activity"
         action={
-          <a
-            className="text-link"
-            {...go.link("queries", undefined, undefined, undefined, undefined, queriesFilters)}
-          >
-            View in Queries <ArrowUpRight size={14} />
-          </a>
+          <span className="row">
+            <small>{rangeLabel(range)}</small>
+            <a
+              className="text-link"
+              {...go.link("queries", undefined, undefined, undefined, undefined, queriesFilters)}
+            >
+              View in Queries <ArrowUpRight size={14} />
+            </a>
+          </span>
         }
       >
         {activityContent}

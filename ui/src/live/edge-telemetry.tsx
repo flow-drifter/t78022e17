@@ -16,7 +16,7 @@ import { ChartFilters, ChartTotal, decisionColours } from "../../console/chart-f
 import { ChartBars, type ChartPart, type ChartPoint } from "../../console/charts";
 import { FactList, LinkRow, Note, Section, State } from "../../console/primitives";
 import { EdgePerformanceView } from "../../console/resource-charts";
-import { fmt, names, type Go, type LiveFilters } from "../../console/routes";
+import { cleanLiveFilters, fmt, names, type Go, type LiveFilters } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import { rangeLabel, tickTime, type TimeSpan } from "../../console/time-span";
 import { buildQueryWindowFilters } from "./queries";
@@ -132,13 +132,14 @@ export function scopedQueriesFilters(
   scope?: LiveFilters,
 ): LiveFilters | undefined {
   const decision = decisionQueryParam(selectedDecisionLabels);
-  return buildQueryWindowFilters(
-    {
-      ...scope,
-      ...(decision ? { decision } : {}),
-    },
-    range,
-  );
+  const base: LiveFilters = {
+    ...scope,
+    ...(decision ? { decision } : {}),
+  };
+  if (range.hours !== undefined) {
+    return cleanLiveFilters({ ...base, window: `${range.hours}h` });
+  }
+  return buildQueryWindowFilters(base, range);
 }
 
 export function LiveDecisionSummary({

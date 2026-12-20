@@ -1786,6 +1786,33 @@ async fn append_lines_avoids_duplicating_existing_permanent_rules() {
         after_mixed["content"],
         "||first.example^\r\n||second.example^\n||third.example^\n"
     );
+
+    // Case-sensitive cosmetic rules and rules gated by `!#if` are not falsely deduplicated.
+    let v_mixed = after_mixed["version"].as_str().unwrap().to_string();
+    assert_eq!(
+        put_file(
+            &c,
+            "manual-block",
+            "!#if env_mobile\nexample.org##.ad\n!#endif\nexample.org##.banner\n",
+            Some(&v_mixed),
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let cosmetic = ui(&c, Method::POST, "/feeds/manual-block/file/lines")
+        .json(&json!({"lines": ["example.org##.ad", "example.org##.Banner", "example.org##.banner"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cosmetic.status(), StatusCode::OK);
+    let cosmetic_body: Value = cosmetic.json().await.unwrap();
+    assert_eq!(cosmetic_body["changed"], true);
+    let after_cosmetic = get_json(&c, "/feeds/manual-block/file").await;
+    assert_eq!(
+        after_cosmetic["content"],
+        "!#if env_mobile\nexample.org##.ad\n!#endif\nexample.org##.banner\nexample.org##.ad\nexample.org##.Banner\n"
+    );
 }
 
 async fn put_file(c: &Core, feed: &str, content: &str, base: Option<&str>) -> reqwest::Response {

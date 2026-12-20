@@ -91,7 +91,7 @@ function FilterChoices({
     </>
   );
   return (
-    <fieldset className="filter-list" aria-label={"Filter by " + kind} data-selection-mode={mode}>
+    <fieldset className="filter-list" aria-label={"Filter by " + kind}>
       {single && <small className="filter-mode-hint">Choose one</small>}
       {searchable && <ListSearch
         label={"Filter " + plural}

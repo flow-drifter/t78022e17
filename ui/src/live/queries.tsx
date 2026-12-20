@@ -82,6 +82,7 @@ interface FollowSnapshot {
 
 interface PartialExportNotice {
   exportedCount: number;
+  nextCursor: string;
 }
 
 interface LiveQueryFilters {
@@ -1017,8 +1018,9 @@ function QueriesNotices({
             <p>
               Exported {fmt(exportNotice.exportedCount)}{" "}
               {exportNotice.exportedCount === 1 ? "query" : "queries"}. More matching queries remain past the{" "}
-              {MAX_EXPORT_PAGES}-page export limit (remaining cursor). Narrow the time range or filters to download the
-              rest.
+              {MAX_EXPORT_PAGES}-page export limit (next cursor:{" "}
+              <code>{escapeControl(exportNotice.nextCursor)}</code>). Narrow the time range or filters to download
+              the rest.
             </p>
           </Note>
         </div>
@@ -1058,6 +1060,13 @@ export function LiveQueriesPage({
   const [exportError, setExportError] = useState("");
   const [exportNotice, setExportNotice] = useState<PartialExportNotice | null>(null);
   const [followSnapshot, setFollowSnapshot] = useState<FollowSnapshot | null>(null);
+  const [prevSessionKey, setPrevSessionKey] = useState(sessionKey);
+  if (sessionKey !== prevSessionKey) {
+    setPrevSessionKey(sessionKey);
+    if (exporting) setExporting(false);
+    if (exportError) setExportError("");
+    if (exportNotice) setExportNotice(null);
+  }
   const scrollFrame = useRef<HTMLDivElement>(null);
   const mountedRef = useRef(true);
   const exportAbortRef = useRef<AbortController | null>(null);
@@ -1075,8 +1084,9 @@ export function LiveQueriesPage({
   }, []);
 
   useEffect(() => {
+    const changed = sessionKeyRef.current !== sessionKey;
     sessionKeyRef.current = sessionKey;
-    if (!sessionKey) {
+    if (!sessionKey || changed) {
       exportSeqRef.current += 1;
       exportAbortRef.current?.abort();
       exportAbortRef.current = null;
@@ -1548,13 +1558,14 @@ export function LiveQueriesPage({
         filter: exportFilter,
         totals: exportTotals,
         truncated,
+        ...(cursor ? { next_cursor: cursor } : {}),
         items: collected,
       };
       const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
       if (!isActive()) return;
       saveBlob(blob, "picket-queries.json");
-      if (truncated) {
-        setExportNotice({ exportedCount: collected.length });
+      if (cursor) {
+        setExportNotice({ exportedCount: collected.length, nextCursor: cursor });
       } else {
         setExportNotice(null);
         notify(`Exported ${fmt(collected.length)} ${collected.length === 1 ? "query" : "queries"}`);

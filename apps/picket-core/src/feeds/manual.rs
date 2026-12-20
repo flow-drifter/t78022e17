@@ -834,12 +834,18 @@ fn line_dedup_key(line: &[u8]) -> Option<(blake3::Hash, usize)> {
     {
         return None;
     }
-    let case_insensitive =
-        !trimmed.contains(&b'$') && !trimmed.starts_with(b"/") && !trimmed.starts_with(b"@@/");
+    let case_insensitive = !trimmed.contains(&b'$')
+        && !trimmed.contains(&b'#')
+        && !trimmed.starts_with(b"/")
+        && !trimmed.starts_with(b"@@/");
     let hash = if case_insensitive {
         let mut hasher = blake3::Hasher::new();
-        for &b in trimmed {
-            hasher.update(&[b.to_ascii_lowercase()]);
+        let mut chunk = [0u8; 256];
+        for part in trimmed.chunks(chunk.len()) {
+            for (dst, &src) in chunk.iter_mut().zip(part) {
+                *dst = src.to_ascii_lowercase();
+            }
+            hasher.update(&chunk[..part.len()]);
         }
         hasher.finalize()
     } else {
@@ -854,6 +860,7 @@ fn copy_and_scan_existing(
     max: u64,
     candidates: &std::collections::HashSet<blake3::Hash>,
     max_candidate_len: usize,
+    track_conditionals: bool,
 ) -> Result<(Option<u8>, std::collections::HashSet<blake3::Hash>), SaveError> {
     let mut buf = vec![0u8; 64 * 1024];
     let mut last = None;
@@ -864,14 +871,30 @@ fn copy_and_scan_existing(
     let mut leading_ws = true;
     let mut pending_ws_overflowed = false;
     let mut overflowed = false;
+    let mut if_depth = 0usize;
+    let mut bang_line = false;
+    let mut directive_head = [0u8; 6];
+    let mut directive_len = 0usize;
 
     let flush_line = |line_buf: &mut Vec<u8>,
                       pending_ws: &mut Vec<u8>,
                       leading_ws: &mut bool,
                       pending_ws_overflowed: &mut bool,
                       overflowed: &mut bool,
+                      if_depth: &mut usize,
+                      bang_line: &mut bool,
+                      directive_head: &mut [u8; 6],
+                      directive_len: &mut usize,
                       hits: &mut std::collections::HashSet<blake3::Hash>| {
-        if !*overflowed
+        if track_conditionals && *bang_line {
+            let head = &directive_head[..*directive_len];
+            if head.starts_with(b"#if") {
+                *if_depth = if_depth.saturating_add(1);
+            } else if head.starts_with(b"#endif") {
+                *if_depth = if_depth.saturating_sub(1);
+            }
+        } else if *if_depth == 0
+            && !*overflowed
             && !line_buf.is_empty()
             && let Some((key, _)) = line_dedup_key(line_buf)
             && candidates.contains(&key)
@@ -883,6 +906,8 @@ fn copy_and_scan_existing(
         *leading_ws = true;
         *pending_ws_overflowed = false;
         *overflowed = false;
+        *bang_line = false;
+        *directive_len = 0;
     };
 
     loop {
@@ -904,15 +929,39 @@ fn copy_and_scan_existing(
                     &mut leading_ws,
                     &mut pending_ws_overflowed,
                     &mut overflowed,
+                    &mut if_depth,
+                    &mut bang_line,
+                    &mut directive_head,
+                    &mut directive_len,
                     &mut hits,
                 );
                 continue;
+            }
+            if bang_line {
+                if directive_len == 0 && b.is_ascii_whitespace() {
+                    continue;
+                }
+                if directive_len < directive_head.len() {
+                    directive_head[directive_len] = b;
+                    directive_len += 1;
+                }
+                continue;
+            }
+            if leading_ws {
+                if b.is_ascii_whitespace() {
+                    continue;
+                }
+                leading_ws = false;
+                if track_conditionals && b == b'!' {
+                    bang_line = true;
+                    continue;
+                }
             }
             if overflowed {
                 continue;
             }
             if b.is_ascii_whitespace() {
-                if leading_ws || pending_ws_overflowed {
+                if pending_ws_overflowed {
                     continue;
                 }
                 if line_buf.len().saturating_add(pending_ws.len()).saturating_add(1) <= max_candidate_len {
@@ -921,9 +970,6 @@ fn copy_and_scan_existing(
                     pending_ws_overflowed = true;
                 }
                 continue;
-            }
-            if leading_ws {
-                leading_ws = false;
             }
             if pending_ws_overflowed
                 || line_buf.len().saturating_add(pending_ws.len()).saturating_add(1) > max_candidate_len
@@ -947,6 +993,10 @@ fn copy_and_scan_existing(
             &mut leading_ws,
             &mut pending_ws_overflowed,
             &mut overflowed,
+            &mut if_depth,
+            &mut bang_line,
+            &mut directive_head,
+            &mut directive_len,
             &mut hits,
         );
     }
@@ -994,6 +1044,7 @@ pub async fn append(
     let _cancel = CancelOnDrop(dropped.clone());
     let shutdown = state.shutdown.clone();
     let pre_check = precondition.clone();
+    let track_conditionals = accepted.def.format == crate::config::model::FeedFormat::Adblock;
     let out = tokio::task::spawn_blocking(move || -> Result<Option<StagedFile>, SaveError> {
         use std::io::BufRead;
 
@@ -1037,7 +1088,14 @@ pub async fn append(
         let mut out = stage_sync_in(&staging, &f, max).map_err(anyhow::Error::from)?;
         let (cur_last, existing_hits) = if let Some(c) = &cur {
             let mut text = crate::blobs::open_text(&data_dir, &c.blake3).map_err(anyhow::Error::from)?;
-            copy_and_scan_existing(&mut text, &mut out, max, &candidate_hashes, max_candidate_len)?
+            copy_and_scan_existing(
+                &mut text,
+                &mut out,
+                max,
+                &candidate_hashes,
+                max_candidate_len,
+                track_conditionals,
+            )?
         } else {
             (None, std::collections::HashSet::new())
         };
@@ -1526,29 +1584,40 @@ mod saved_at_tests {
         assert_eq!(k_lower, k_upper);
         assert_eq!(len_lower, len_upper);
 
-        // Modifiers and regex rules stay case-sensitive and distinct from plain domain rules.
+        // Modifiers, cosmetic/browser rules (`#`), and regex rules stay case-sensitive and distinct from plain domain rules.
         let (k_mod_a, _) = line_dedup_key(b"||ads.example^$ctag=Kids").unwrap();
         let (k_mod_b, _) = line_dedup_key(b"||ads.example^$ctag=kids").unwrap();
         assert_ne!(k_lower, k_mod_a);
         assert_ne!(k_mod_a, k_mod_b);
 
+        let (k_cos_a, len_cos) = line_dedup_key(b"example.org##.ad").unwrap();
+        let (k_cos_b, _) = line_dedup_key(b"example.org##.Ad").unwrap();
+        assert_ne!(k_cos_a, k_cos_b);
+
         // Streaming scan matches CRLF, leading/trailing spaces, and final lines without newline,
-        // without failing on oversized unrelated lines.
+        // ignores rules inside `!#if` conditionals for Adblock feeds, and handles oversized unrelated lines.
         let dir = tempfile::tempdir().unwrap();
         let mut out = stage_sync_in(dir.path(), "feed", 1024 * 1024).unwrap();
         let (k_second, len_second) = line_dedup_key(b"0.0.0.0\tsecond.example").unwrap();
         let mut candidates = std::collections::HashSet::new();
         candidates.insert(k_lower);
         candidates.insert(k_second);
-        let max_len = len_lower.max(len_second);
+        candidates.insert(k_cos_a);
+        let max_len = len_lower.max(len_second).max(len_cos);
         let long_line = "x".repeat(max_len + 128);
-        let existing = format!("! header\n{long_line}\n  ||ADS.EXAMPLE^  \r\n0.0.0.0\tsecond.example");
+        let existing = format!(
+            "! header\n!#if env_mobile_and_tablet_long_condition\nexample.org##.ad\n!#endif\n{long_line}\n  ||ADS.EXAMPLE^  \r\n0.0.0.0\tsecond.example"
+        );
         let mut cursor = std::io::Cursor::new(existing.as_bytes());
         let (last, hits) =
-            copy_and_scan_existing(&mut cursor, &mut out, 1024 * 1024, &candidates, max_len).unwrap();
+            copy_and_scan_existing(&mut cursor, &mut out, 1024 * 1024, &candidates, max_len, true).unwrap();
         assert_eq!(last, Some(b'e'));
         assert!(hits.contains(&k_lower));
         assert!(hits.contains(&k_second));
+        assert!(
+            !hits.contains(&k_cos_a),
+            "rules inside !#if conditionals must not suppress top-level appends"
+        );
         let staged = out.finish().unwrap();
         assert_eq!(std::fs::read_to_string(staged.path()).unwrap(), existing);
     }

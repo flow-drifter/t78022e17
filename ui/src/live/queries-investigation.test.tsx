@@ -472,13 +472,21 @@ describe("Queries export cancellation, partial reporting, and click-time stabili
     });
     expect(saveSpy).not.toHaveBeenCalled();
     expect(screen.queryByText(/late failure after expiry/i)).not.toBeInTheDocument();
+
+    // Re-signing in as the same account recovers with Export enabled and no stale error or notice.
+    act(() => {
+      session.set("ok");
+    });
+    const exportBtn = await screen.findByRole("button", { name: /Export matching queries/i });
+    expect(exportBtn).toBeEnabled();
+    expect(screen.queryByText(/Could not export queries/i)).not.toBeInTheDocument();
   });
 
   it("distinguishes an exact 10th page from over-cap truncation, keeps click-time bounds across Follow ticks, and handles concurrent errors + retry", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     vi.setSystemTime(Date.parse("2026-11-24T02:00:00Z"));
 
-    const savedPayloads: { truncated: boolean; items: unknown[] }[] = [];
+    const savedPayloads: { truncated: boolean; next_cursor?: string; items: unknown[] }[] = [];
     vi.spyOn(http, "saveBlob").mockImplementation((blob) => {
       void blob.text().then((txt) => {
         const parsed: unknown = JSON.parse(txt);
@@ -490,7 +498,9 @@ describe("Queries export cancellation, partial reporting, and click-time stabili
           "items" in parsed &&
           Array.isArray(parsed.items)
         ) {
-          savedPayloads.push({ truncated: parsed.truncated, items: parsed.items });
+          const nextCursor =
+            "next_cursor" in parsed && typeof parsed.next_cursor === "string" ? parsed.next_cursor : undefined;
+          savedPayloads.push({ truncated: parsed.truncated, next_cursor: nextCursor, items: parsed.items });
         }
       });
     });
@@ -547,21 +557,24 @@ describe("Queries export cancellation, partial reporting, and click-time stabili
     renderLive("/queries?window=1h&from=2026-11-24T01:00:00Z&to=2026-11-24T02:00:00Z");
     expect(await screen.findByText("visible.example")).toBeInTheDocument();
 
-    // 1. Exact 10 pages ending with next_cursor === null -> truncated: false and NO partial notice.
+    // 1. Exact 10 pages ending with next_cursor === null -> truncated: false, no next_cursor, and NO partial notice.
     fireEvent.click(screen.getByRole("button", { name: /Export matching queries/i }));
     await waitFor(() => expect(savedPayloads).toHaveLength(1));
     expect(savedPayloads[0]?.truncated).toBe(false);
+    expect(savedPayloads[0]?.next_cursor).toBeUndefined();
     expect(savedPayloads[0]?.items).toHaveLength(20);
     expect(screen.queryByText("Partial query export")).not.toBeInTheDocument();
 
-    // 2. Over 10 pages (page 10 still has next_cursor "p11") -> truncated: true + UI partial notice with exact count.
+    // 2. Over 10 pages (page 10 still has next_cursor "p11") -> truncated: true + next_cursor + UI partial notice with exact count and cursor.
     exportMode = "over10";
     fireEvent.click(screen.getByRole("button", { name: /Export matching queries/i }));
     await waitFor(() => expect(savedPayloads).toHaveLength(2));
     expect(savedPayloads[1]?.truncated).toBe(true);
+    expect(savedPayloads[1]?.next_cursor).toBe("p11");
     expect(savedPayloads[1]?.items).toHaveLength(20);
     expect(await screen.findByText("Partial query export")).toBeInTheDocument();
     expect(screen.getByText(/Exported 20 queries\. More matching queries remain/i)).toBeInTheDocument();
+    expect(screen.getByText("p11")).toBeInTheDocument();
 
     // 3. Concurrent totals + first-page failure surfaces error, then retry succeeds and clears it.
     exportMode = "concurrent-fail";
@@ -633,8 +646,8 @@ describe("Queries gateway-disambiguated devices, single-choice fields, and trial
 
     fireEvent.click(screen.getByRole("button", { name: /^Filter/i }));
     const deviceGroup = await screen.findByLabelText("Filter by device");
-    expect(deviceGroup).toHaveAttribute("data-selection-mode", "single");
     expect(within(deviceGroup).getByText("Choose one")).toBeInTheDocument();
+    expect(deviceGroup.querySelector(".single-check")).not.toBeNull();
     expect(deviceGroup.querySelector(".multi-check")).toBeNull();
 
     // Same-device duplicate on e-home is deduplicated, while colliding dev-shared on both gateways stays distinct.
@@ -645,7 +658,8 @@ describe("Queries gateway-disambiguated devices, single-choice fields, and trial
     // Trials filter shows only active trial bundles, not regular block bundles or ended trials.
     fireEvent.click(screen.getByRole("button", { name: /^Trials/i }));
     const trialGroup = await screen.findByLabelText("Filter by trial");
-    expect(trialGroup).toHaveAttribute("data-selection-mode", "single");
+    expect(within(trialGroup).getByText("Choose one")).toBeInTheDocument();
+    expect(trialGroup.querySelector(".multi-check")).toBeNull();
     expect(within(trialGroup).getByRole("button", { name: "Trial strict" })).toBeInTheDocument();
     expect(within(trialGroup).queryByRole("button", { name: "Block common" })).not.toBeInTheDocument();
     expect(within(trialGroup).queryByRole("button", { name: "Ended strict" })).not.toBeInTheDocument();

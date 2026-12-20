@@ -780,12 +780,15 @@ function ClientDnsActivitySection({
         title="DNS activity"
         action={
           logFilter ? (
-            <a
-              className="text-link"
-              {...go.link("queries", undefined, undefined, undefined, undefined, queriesFilters)}
-            >
-              View in Queries <ArrowUpRight size={14} />
-            </a>
+            <span className="row">
+              <small>{rangeLabel(range)}</small>
+              <a
+                className="text-link"
+                {...go.link("queries", undefined, undefined, undefined, undefined, queriesFilters)}
+              >
+                View in Queries <ArrowUpRight size={14} />
+              </a>
+            </span>
           ) : (
             <small>{rangeLabel(range)}</small>
           )
