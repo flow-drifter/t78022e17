@@ -34931,7 +34931,7 @@
             }
           },
           {
-            "description": "End of the range, exclusive (RFC 3339); default now.",
+            "description": "End of the range, exclusive (RFC 3339); default now. After `from` (else 400); 422\n`range_not_retained` when at or before the retention window's start.",
             "in": "query",
             "name": "to",
             "required": false,
@@ -35112,7 +35112,7 @@
             }
           },
           {
-            "description": "End of the range, exclusive (RFC 3339); default now.",
+            "description": "End of the range, exclusive (RFC 3339); default now. After `from` (else 400); 422\n`range_not_retained` when at or before the retention window's start.",
             "in": "query",
             "name": "to",
             "required": false,

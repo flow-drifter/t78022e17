@@ -29,8 +29,11 @@ use crate::web::openapi::{Op, Routes};
 use crate::web::range::{RangeQuery, RangeUsed};
 
 fn map_err(e: anyhow::Error) -> ApiError {
-    match e.downcast_ref::<BadQuery>() {
-        Some(b) => ApiError::bad_request(b.0.clone()),
+    if let Some(b) = e.downcast_ref::<BadQuery>() {
+        return ApiError::bad_request(b.0.clone());
+    }
+    match e.downcast_ref::<query::RangeNotRetained>() {
+        Some(r) => crate::web::range::not_retained(r.0),
         None => ApiError::from(e),
     }
 }

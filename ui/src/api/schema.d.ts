@@ -17223,7 +17223,8 @@ export type SearchLogsData = {
          */
         source_addr?: string;
         /**
-         * End of the range, exclusive (RFC 3339); default now.
+         * End of the range, exclusive (RFC 3339); default now. After `from` (else 400); 422
+         * `range_not_retained` when at or before the retention window's start.
          */
         to?: string;
         /**
@@ -17315,7 +17316,8 @@ export type GetLogTotalsData = {
          */
         source_addr?: string;
         /**
-         * End of the range, exclusive (RFC 3339); default now.
+         * End of the range, exclusive (RFC 3339); default now. After `from` (else 400); 422
+         * `range_not_retained` when at or before the retention window's start.
          */
         to?: string;
         /**
