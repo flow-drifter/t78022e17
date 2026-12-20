@@ -73,6 +73,11 @@ impl<'de> Deserialize<'de> for SessionMessage {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Hello {
+    /// The edge's wall clock when it sent the hello. Core reads each condition's `since` against
+    /// it (as a heartbeat's against its `ts`), so an edge clock that is off, as before it
+    /// synchronises, doesn't age a condition on core's.
+    #[serde(with = "crate::time::micros")]
+    pub ts: Timestamp,
     pub edge_version: String,
     /// `aarch64` or `x86_64`.
     pub arch: String,

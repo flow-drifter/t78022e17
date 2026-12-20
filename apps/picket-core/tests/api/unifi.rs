@@ -724,8 +724,9 @@ async fn complete_reads_lease_each_edge_its_own_assignment() {
     assert_ne!(l1b["id"], l1["id"]);
     assert_eq!(e2.manifest(None).await.2["assignment"]["id"], l2["id"]);
 
-    // An incomplete read keeps the snapshot and raises an alert; the next complete read
-    // resolves it. A read core has, or one older than the snapshot, renews nothing.
+    // An incomplete read keeps the snapshot. One failed with a controller error raises nothing
+    // here: the edge holds that error as `unifi_controller`, whose delay lets a controller
+    // still starting up retry (#1410).
     let (st, v) = post_read(&c, &e1, &read("r2", Timestamp::now(), false, "Changed")).await;
     assert_eq!((st, v["stored"].clone()), (StatusCode::OK, json!(false)), "{v}");
     let status = edge_status(&c, &e1).await;
@@ -734,7 +735,26 @@ async fn complete_reads_lease_each_edge_its_own_assignment() {
     assert_eq!(status["site"]["read_id"], "r1");
     assert_eq!(edge_status(&c, &e2).await["last_read"]["read_id"], "r1b");
     let (_, alerts) = get(&c, "/alerts?kind=unifi_read_failed&state=open").await;
+    assert_eq!(alerts["items"], json!([]), "a controller error alone: {alerts}");
+    // A complete read core refuses (no networks, where the snapshot has some) raises it at
+    // once; a later read failing with a controller error leaves it open, and the next complete
+    // read resolves it. A read core has, or one older than the snapshot, renews nothing.
+    let mut empty = read("r2b", Timestamp::now(), true, "Changed");
+    empty["site"]["networks"] = json!([]);
+    let (st, v) = post_read(&c, &e1, &empty).await;
+    assert_eq!((st, v["stored"].clone()), (StatusCode::OK, json!(false)), "{v}");
+    let (st, _) = post_read(&c, &e1, &read("r2c", Timestamp::now(), false, "Changed")).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, alerts) = get(&c, "/alerts?kind=unifi_read_failed&state=open").await;
     assert_eq!(alerts["items"].as_array().map(Vec::len), Some(1), "{alerts}");
+    assert_eq!(
+        alerts["items"][0]["details"]["code"], "empty_networks",
+        "{alerts}"
+    );
+    assert_eq!(
+        alerts["items"][0]["count"], 1,
+        "the error read counted nothing: {alerts}"
+    );
     assert_eq!(
         alerts["items"][0]["dedupe_key"],
         format!("unifi_read_failed:{}", e1.id)
@@ -1356,6 +1376,19 @@ async fn profiles_are_set_through_pickets_groups() {
         alerts["items"][0]["details"]["code"], "capability_lost",
         "{alerts}"
     );
+    // A read that then fails on the controller (still starting after a reboot) neither raises
+    // nor resolves it (#1410): the refusal stays until a complete read is stored.
+    let mut refused = read("r3", Timestamp::now(), false, "Emma");
+    refused["error"] = json!({"code": "unreachable", "detail": "connection refused"});
+    let (st, _) = post_read(&c, &e1, &refused).await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, alerts) = get(&c, "/alerts?kind=unifi_read_failed&state=open").await;
+    assert_eq!(alerts["items"].as_array().map(Vec::len), Some(1), "{alerts}");
+    assert_eq!(
+        alerts["items"][0]["details"]["code"], "capability_lost",
+        "{alerts}"
+    );
+    assert_eq!(alerts["items"][0]["count"], 1, "{alerts}");
     assert_error(
         write(set(MAC2, "kids")).await,
         StatusCode::CONFLICT,
@@ -1975,11 +2008,10 @@ async fn inconsistent_reads_are_refused() {
         status["last_read"]["error"]["code"], "multi_site_unsupported",
         "{status}"
     );
+    // It raises `edge_unifi_controller` on the edge's condition, not `unifi_read_failed`
+    // too (#1410): one alert per cause.
     let (_, alerts) = get(&c, "/alerts?kind=unifi_read_failed&state=open").await;
-    assert_eq!(
-        alerts["items"][0]["details"]["code"], "multi_site_unsupported",
-        "{alerts}"
-    );
+    assert_eq!(alerts["items"], json!([]), "{alerts}");
 }
 
 /// After a read reports more than one site, nothing new is written until a supported read

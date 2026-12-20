@@ -30,7 +30,8 @@
 //!   one (not its commit); one arriving sooner only updates the live copy, unless it names a new
 //!   redirect target.
 //! - **Conditions → alerts** (core.md §9): a condition raises its alert once it has held for the
-//!   kind's threshold; every hello and stored heartbeat resolves each of the edge's open
+//!   kind's threshold, counted on core's clock from how long the edge says it has held
+//!   ([`rebase_conditions`]); every hello and stored heartbeat resolves each of the edge's open
 //!   condition alerts its list doesn't carry (whatever the previous report said); while the edge
 //!   is offline its conditions stay as last stored (and keep counting towards their thresholds);
 //!   a lost session clears nothing.
@@ -1194,9 +1195,15 @@ fn replace_external_health(
     Ok(())
 }
 
-fn clamp_conditions(list: &mut [Condition], now: Timestamp) {
+/// Puts each condition's `since` on core's clock: `now` less how long it has held, as the edge
+/// measures it against the report's own time (`sent`). The edge's wall clock may be far off
+/// before it synchronises (#1410); only the span between its two readings counts, so an edge
+/// clock behind core's can't make a condition look old enough to skip its delay. A `since`
+/// after `sent` reads as now.
+fn rebase_conditions(list: &mut [Condition], sent: Timestamp, now: Timestamp) {
     for c in list.iter_mut() {
-        c.since = picket_api::time::clamp_to_now(c.since, now);
+        let held = sent.duration_since(c.since).max(jiff::SignedDuration::ZERO);
+        c.since = now.checked_sub(held).unwrap_or(Timestamp::UNIX_EPOCH);
     }
 }
 
@@ -1226,7 +1233,7 @@ pub async fn on_hello(
 ) -> CoreResult<bool> {
     let now = state.clock.now();
     let now_s = crate::util::ts(&now);
-    clamp_conditions(&mut hello.conditions, now);
+    rebase_conditions(&mut hello.conditions, hello.ts, now);
     hello
         .external_health
         .truncate(picket_api::session::MAX_EXTERNAL_HEALTH);
@@ -1564,8 +1571,8 @@ pub async fn on_heartbeat(
     }
     let now = state.clock.now();
     let now_s = crate::util::ts(&now);
+    rebase_conditions(&mut hb.conditions, hb.ts, now);
     hb.ts = picket_api::time::clamp_to_now(hb.ts, now);
-    clamp_conditions(&mut hb.conditions, now);
     hb.external_health
         .truncate(picket_api::session::MAX_EXTERNAL_HEALTH);
     let has_conflict = hb
