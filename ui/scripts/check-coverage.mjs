@@ -14,4 +14,7 @@ const sources = ["console", "src"].flatMap((root) => {
   return files;
 });
 const missing = sources.map((path) => "ui/" + path.replaceAll("\\", "/")).filter((path) => !reported.has(path));
-if (missing.length) throw new Error("Missing UI files in Cobertura report:\n" + missing.sort().join("\n"));
+if (missing.length) {
+  missing.sort((a, b) => a.localeCompare(b));
+  throw new Error("Missing UI files in Cobertura report:\n" + missing.join("\n"));
+}

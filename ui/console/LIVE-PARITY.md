@@ -52,11 +52,11 @@ assertions separately from these feature mappings.
 
 ## Findings and outstanding checks
 
-- **Incorrect guidance, medium priority.** #738 item 101 survives in narrower form
+- **Incorrect guidance, medium priority.** #738 item 101 persisted in narrower form
   after #1205. Core can copy some answers even when `evidence_retained` is false
-  (decision 0042 and `lookups/answered.rs`). At the audited revision
-  this remains unresolved. PR #1389 addresses partial logging, answers with no
-  record and a confirmed empty evidence list.
+  (decision 0042 and `lookups/answered.rs`). After the audit, #1389
+  merged at `0a257ac9` with separate guidance for partial logging, answers
+  with no record and a confirmed empty evidence list.
 - **Missing visual feature, low priority.** The old inventory and saved context
   used authenticated thumbnail hashes. Client Devices passes a name to
   `DeviceArt`. UniFi Devices also passes the model and gateway flag. Core still
@@ -85,7 +85,7 @@ assertions separately from these feature mappings.
 | --- | --- |
 | 19, 110, 112, 117 | `unifi-writes.test.tsx` checks the gateway's own traffic, more than 200 newer writes, reversals, remounts and status refresh after save. Readback and activation are separate. |
 | 101, 132, 133 | See #1389 above. `queries-alerts-scope.test.tsx` checks retained, clipped and expired replay windows, gateway, device and name or domain on the relevant links. |
-| 102, 119 | Only the Administration field was retired (item 119). Core validates `downloads.public_url` via the settings API and advertises it in identity (decision 0280). The advice in `download-url.ts` omits the reverse proxy Host requirement. An unrecognized Host gets HTTP 403 (item 102, tracked in #1401). |
+| 102, 119 | Only the Administration field was retired (item 119). Core validates `downloads.public_url` via the settings API and advertises it in identity (decision 0280). At `2beab71f` the advice in `download-url.ts` omitted the proxy Host requirement. An unrecognized Host gets HTTP 403. See #1401 and PR #1402 for the guidance and browser and IDS tests (item 102). |
 | 107, 114, 118, 131 | `settings-and-resources.test.tsx` checks live metrics port conflicts when enabled and disabled. Disabled port zero is covered by `demo/system.test.ts` and `console/core-edge-alignment.test.tsx`. `administration.test.tsx` checks listener validation and derives the 13 restart fields from OpenAPI. `lib/ip-and-duration.test.ts` covers address forms. |
 | 103, 115, 121, 123–127, 129 | `demo/unifi.test.ts` covers removal of disconnect, controller replacement, assignments, listener ports, network preview, undo and offline redirects. Multi-gateway preview was explicitly dropped in favor of one network on one gateway. |
 
