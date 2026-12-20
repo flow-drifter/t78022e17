@@ -56,20 +56,26 @@ export function useFeedStatusesRead() {
   });
 }
 
-export function useFeedStatus(id: string | undefined) {
+export function useFeedStatus(id: string | undefined, opts?: { enabled?: boolean; refetchInterval?: number | false }) {
   return useQuery({
     queryKey: qk.feed(id ?? "", "status"),
     queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/feeds/{id}/status", { params: { path: { id: id ?? "" } }, signal })),
-    enabled: Boolean(id),
+    enabled: Boolean(id) && (opts?.enabled ?? true),
+    refetchInterval: opts?.refetchInterval ?? false,
   });
 }
 
-export function useFeedRuns(id: string | undefined, query?: QueryParams<"listFeedRuns">) {
+export function useFeedRuns(
+  id: string | undefined,
+  query?: QueryParams<"listFeedRuns">,
+  opts?: { enabled?: boolean; refetchInterval?: number | false },
+) {
   return useQuery({
     queryKey: [...qk.feed(id ?? "", "runs"), query] as const,
     queryFn: ({ signal }) =>
       unwrap(client.GET("/api/ui/v1/feeds/{id}/runs", { params: { path: { id: id ?? "" }, query }, signal })),
-    enabled: Boolean(id),
+    enabled: Boolean(id) && (opts?.enabled ?? true),
+    refetchInterval: opts?.refetchInterval ?? false,
   });
 }
 

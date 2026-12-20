@@ -3,8 +3,8 @@ import {
   ArrowLeft,
   ArrowRight,
   Download,
-  FileCode2,
   List,
+  Pencil,
   Plus,
   Upload,
   X,
@@ -20,7 +20,6 @@ import {
   useFeedStatus,
   useFeedStatuses,
   useImportFeed,
-  useSaveFeedFile,
   type ImportFeedQuery,
 } from "@/api/queries/lists";
 import type { Category, FeedFormat } from "@/api/schema";
@@ -77,6 +76,8 @@ import {
   FeedPendingUpdateBanner,
 } from "./feed-history";
 import { FeedSettingsTab } from "./feed-settings";
+import type { TrackedManualSave } from "./manual-file";
+import { ManualFileEditorPanel, ManualLinesEditor, ManualSaveOutcomeBanner } from "./manual-lines";
 import { bundleTakesFeedRuleType, LivePermanentRule, type PermanentRuleType } from "./permanent-rule";
 import { useLiveSession } from "./provider";
 import {
@@ -888,171 +889,6 @@ function FeedOverviewTab({
   );
 }
 
-interface EditorSnapshot {
-  content: string;
-  version: string | undefined;
-}
-
-function isMissingManualFileError(error: unknown): boolean {
-  return (
-    error instanceof ApiError &&
-    error.status === 404 &&
-    error.code === "not_found" &&
-    error.message === "the feed has no file yet"
-  );
-}
-
-function ManualFileEditorPanel({ feed }: Readonly<{ feed: FeedDef & { id: string } }>) {
-  const { notify } = useLiveSession();
-  const [opened, setOpened] = useState(false);
-  const [loadingOpen, setLoadingOpen] = useState(false);
-  const fileQuery = useFeedFile(feed.id, opened && !feed.provider);
-  const saveFile = useSaveFeedFile();
-  const settingsQuery = useSettings();
-  const [snapshot, setSnapshot] = useState<EditorSnapshot | null>(null);
-  const [draft, setDraft] = useState<string | null>(null);
-  const openRef = useRef(0);
-
-  const isNewFile = isMissingManualFileError(fileQuery.error);
-  const loadError = fileQuery.error && !isNewFile ? fileQuery.error : null;
-
-  function loadFile() {
-    const token = ++openRef.current;
-    setLoadingOpen(true);
-    void fileQuery.refetch().finally(() => {
-      if (openRef.current === token) setLoadingOpen(false);
-    });
-  }
-
-  // Capture the loaded content and version once per open session after the open refetch settles
-  // so background refreshes cannot swap `baseVersion` underneath an operator's draft, while
-  // treating Core's expected 404 on a new manual feed as an empty initial file and recovering if
-  // an automatic refetch succeeds after an initial load error.
-  if (opened && !snapshot && !loadingOpen && !fileQuery.isFetching && !loadError) {
-    if (isNewFile) {
-      setSnapshot({ content: "", version: undefined });
-    } else if (fileQuery.isSuccess) {
-      setSnapshot({
-        content: fileQuery.data.content,
-        version: fileQuery.data.version,
-      });
-    }
-  }
-
-  const maxMib = settingsQuery.data?.settings.feeds?.max_download_mib ?? DEFAULT_DOWNLOAD_MIB;
-  const loaded = snapshot !== null;
-  const effectiveText = draft ?? snapshot?.content ?? "";
-  const externallyChanged = Boolean(
-    snapshot &&
-      !loadingOpen &&
-      ((fileQuery.isSuccess && fileQuery.data.version !== snapshot.version) ||
-        (isNewFile && snapshot.version !== undefined)),
-  );
-
-  async function handleSave() {
-    if (!snapshot) throw new Error("Wait for the file to finish loading before saving.");
-    const byteLen = new TextEncoder().encode(effectiveText).byteLength;
-    if (byteLen > maxMib * MIB) {
-      throw new Error(`File exceeds Core's ${maxMib} MiB limit.`);
-    }
-    try {
-      await saveFile.mutateAsync({
-        id: feed.id,
-        content: effectiveText,
-        baseVersion: snapshot.version,
-      });
-      setSnapshot(null);
-      setDraft(null);
-      notify("Feed file saved");
-    } catch (e) {
-      throw new Error(mapWriteError(e).message, { cause: e });
-    }
-  }
-
-  return (
-    <PanelAction
-      label="Edit file"
-      icon={<FileCode2 size={15} />}
-      title={`Edit ${escapeControl(feed.name || feed.id)}`}
-      submit="Save file"
-      submitDisabled={!loaded || loadingOpen || Boolean(loadError) || saveFile.isPending}
-      onOpenChange={(nextOpen) => {
-        setOpened(nextOpen);
-        setSnapshot(null);
-        setDraft(null);
-        if (nextOpen) {
-          loadFile();
-        } else {
-          openRef.current += 1;
-          setLoadingOpen(false);
-        }
-      }}
-      apply={handleSave}
-    >
-      {(loadingOpen || fileQuery.isFetching) && !loaded && <p>Loading file…</p>}
-      {!loadingOpen && loadError && (
-        <Note
-          severity="warning"
-          title="Could not load file"
-          action={
-            <button
-              type="button"
-              className="text-link"
-              onClick={() => {
-                if (snapshot) void fileQuery.refetch();
-                else loadFile();
-              }}
-            >
-              Retry
-            </button>
-          }
-        >
-          <p>{errorMessage(loadError)}</p>
-        </Note>
-      )}
-      {externallyChanged && (
-        <Note
-          severity="warning"
-          title="File changed elsewhere"
-          action={
-            <button
-              type="button"
-              className="text-link"
-              onClick={() => {
-                if (fileQuery.isSuccess) {
-                  setSnapshot({
-                    content: fileQuery.data.content,
-                    version: fileQuery.data.version,
-                  });
-                  setDraft(null);
-                } else if (isNewFile) {
-                  setSnapshot({ content: "", version: undefined });
-                  setDraft(null);
-                }
-              }}
-            >
-              Load latest
-            </button>
-          }
-        >
-          <p>Another edit saved a newer version of this file. Saving now will be refused to protect it.</p>
-        </Note>
-      )}
-      <p>Maximum size: {fmt(maxMib)} MiB. Saves check the file version to avoid overwriting concurrent edits.</p>
-      <label className="field">
-        <span>Rules</span>
-        <textarea
-          rows={14}
-          aria-label="Manual feed rules"
-          disabled={!loaded || loadingOpen || Boolean(loadError)}
-          value={effectiveText}
-          onChange={(e) => setDraft(e.target.value)}
-        />
-      </label>
-    </PanelAction>
-  );
-}
-
 function blockingReachForRuleType(
   feed: FeedDef & { id: string },
   bundles: readonly BundleDef[],
@@ -1107,28 +943,46 @@ function FeedEntryRow({
 
 function FeedRecordsTab({
   feed,
+  status,
   bundles,
   profiles,
+  trackedSave,
+  onSaved,
+  onClearSaved,
+  onInspectRun,
   go,
 }: Readonly<{
   feed: FeedDef & { id: string };
+  status: FeedStatus | undefined;
   bundles: readonly BundleDef[];
   profiles: readonly ProfileDef[];
+  trackedSave: TrackedManualSave | null;
+  onSaved: (saved: TrackedManualSave) => void;
+  onClearSaved: () => void;
+  onInspectRun: (runId: number) => void;
   go: Go;
 }>) {
   const [search, setSearch] = useState("");
   const [ruleType, setRuleType] = useState<"" | "dns" | "ip" | "browser" | "suricata">("");
   const [cursorStack, setCursorStack] = useState<string[]>([]);
   const [exportError, setExportError] = useState("");
+  const [viewMode, setViewMode] = useState<"records" | "lines">("records");
+
+  const isLineEditableManual = !feed.provider && feed.format !== "misp-warninglist";
+  const effectiveViewMode = isLineEditableManual ? viewMode : "records";
 
   const cursor = cursorStack.at(-1);
   const trimmed = search.trim();
-  const entriesQuery = useFeedEntries(feed.id, {
-    ...(trimmed ? { q: trimmed } : {}),
-    ...(ruleType ? { rule_type: ruleType } : {}),
-    ...(cursor ? { cursor } : {}),
-    limit: ENTRIES_PAGE_LIMIT,
-  });
+  const entriesQuery = useFeedEntries(
+    feed.id,
+    {
+      ...(trimmed ? { q: trimmed } : {}),
+      ...(ruleType ? { rule_type: ruleType } : {}),
+      ...(cursor ? { cursor } : {}),
+      limit: ENTRIES_PAGE_LIMIT,
+    },
+    effectiveViewMode === "records",
+  );
 
   const dnsReach = useMemo(() => blockingReachForRuleType(feed, bundles, profiles, "dns"), [feed, bundles, profiles]);
   const ipReach = useMemo(() => blockingReachForRuleType(feed, bundles, profiles, "ip"), [feed, bundles, profiles]);
@@ -1158,23 +1012,34 @@ function FeedRecordsTab({
             setCursorStack([]);
           }}
         />
-        <Choice
-          small
-          label="Record type"
-          value={ruleType}
-          onChange={(v) => {
-            setRuleType(v as "" | "dns" | "ip" | "browser" | "suricata");
-            setCursorStack([]);
-          }}
-          options={[
-            { value: "", label: "All types" },
-            { value: "dns", label: RULE_TYPE.dns?.label ?? "DNS" },
-            { value: "ip", label: RULE_TYPE.ip?.label ?? "IP" },
-            { value: "browser", label: RULE_TYPE.browser?.label ?? "Browser" },
-            ...(feed.format === "suricata" ? [{ value: "suricata", label: "Suricata signatures" }] : []),
-          ]}
-        />
-        {!feed.provider && <ManualFileEditorPanel feed={feed} />}
+        {effectiveViewMode === "records" && (
+          <Choice
+            small
+            label="Record type"
+            value={ruleType}
+            onChange={(v) => {
+              setRuleType(v as "" | "dns" | "ip" | "browser" | "suricata");
+              setCursorStack([]);
+            }}
+            options={[
+              { value: "", label: "All types" },
+              { value: "dns", label: RULE_TYPE.dns?.label ?? "DNS" },
+              { value: "ip", label: RULE_TYPE.ip?.label ?? "IP" },
+              { value: "browser", label: RULE_TYPE.browser?.label ?? "Browser" },
+              ...(feed.format === "suricata" ? [{ value: "suricata", label: "Suricata signatures" }] : []),
+            ]}
+          />
+        )}
+        {isLineEditableManual && (
+          <button
+            type="button"
+            className="action secondary"
+            onClick={() => setViewMode((m) => (m === "lines" ? "records" : "lines"))}
+          >
+            <Pencil size={14} /> {effectiveViewMode === "lines" ? "Accepted records" : "Edit rules & comments"}
+          </button>
+        )}
+        {!feed.provider && <ManualFileEditorPanel feed={feed} status={status} onSaved={onSaved} />}
         <ImportFeedPanel feed={feed} go={go} />
         <button type="button" className="action secondary" onClick={() => void handleExport("file")}>
           <Download size={14} /> Export list
@@ -1184,61 +1049,84 @@ function FeedRecordsTab({
         </button>
       </div>
 
-      {exportError && <Note severity="warning">{exportError}</Note>}
-      {entriesQuery.error && (
-        <Note severity="warning" title="Could not load records">
-          <p>{errorMessage(entriesQuery.error)}</p>
+      {!feed.provider && (
+        <ManualSaveOutcomeBanner
+          feedId={feed.id}
+          tracked={trackedSave}
+          status={status}
+          onClear={onClearSaved}
+          onInspectRun={onInspectRun}
+        />
+      )}
+      {!feed.provider && feed.format === "misp-warninglist" && (
+        <Note>
+          <p>MISP warning lists are stored as JSON. Use <strong>Edit file</strong> to edit the JSON source.</p>
         </Note>
       )}
+      {exportError && <Note severity="warning">{exportError}</Note>}
 
-      <div className="grid-scroll">
-        <table aria-label="Feed records" className="grid records">
-          <thead>
-            <tr>
-              <th>Rule</th>
-              <th>Type · Effect</th>
-              <th>Source · First seen</th>
-            </tr>
-          </thead>
-          <tbody>
-            {items.map((entry) => (
-              <FeedEntryRow
-                key={`${entry.rule_type}:${entry.id}:${entry.key}`}
-                entry={entry}
-                dnsReach={dnsReach}
-                ipReach={ipReach}
-              />
-            ))}
-          </tbody>
-        </table>
-        {entriesQuery.isPending && <p className="log-empty">Loading records…</p>}
-        {!entriesQuery.isPending && items.length === 0 && <p className="log-empty">No matching records.</p>}
-      </div>
+      {effectiveViewMode === "lines" ? (
+        <ManualLinesEditor key={feed.id} feed={feed} status={status} search={search} onSaved={onSaved} />
+      ) : (
+        <>
+          {entriesQuery.error && (
+            <Note severity="warning" title="Could not load records">
+              <p>{errorMessage(entriesQuery.error)}</p>
+            </Note>
+          )}
 
-      {(cursorStack.length > 0 || entriesQuery.data?.next_cursor) && (
-        <div className="pager">
-          <button
-            type="button"
-            className="icon"
-            aria-label="Previous records page"
-            disabled={cursorStack.length === 0}
-            onClick={() => setCursorStack((prev) => prev.slice(0, -1))}
-          >
-            <ArrowLeft size={15} />
-          </button>
-          <button
-            type="button"
-            className="icon"
-            aria-label="Next records page"
-            disabled={!entriesQuery.data?.next_cursor}
-            onClick={() => {
-              const nextCursor = entriesQuery.data?.next_cursor;
-              if (nextCursor) setCursorStack((prev) => [...prev, nextCursor]);
-            }}
-          >
-            <ArrowRight size={15} />
-          </button>
-        </div>
+          <div className="grid-scroll">
+            <table aria-label="Feed records" className="grid records">
+              <thead>
+                <tr>
+                  <th>Rule</th>
+                  <th>Type · Effect</th>
+                  <th>Source · First seen</th>
+                </tr>
+              </thead>
+              <tbody>
+                {items.map((entry) => (
+                  <FeedEntryRow
+                    key={`${entry.rule_type}:${entry.id}:${entry.key}`}
+                    entry={entry}
+                    dnsReach={dnsReach}
+                    ipReach={ipReach}
+                  />
+                ))}
+              </tbody>
+            </table>
+            {entriesQuery.isPending && <p className="log-empty">Loading records…</p>}
+            {!entriesQuery.isPending && !entriesQuery.error && items.length === 0 && (
+              <p className="log-empty">No matching records.</p>
+            )}
+          </div>
+
+          {(cursorStack.length > 0 || entriesQuery.data?.next_cursor) && (
+            <div className="pager">
+              <button
+                type="button"
+                className="icon"
+                aria-label="Previous records page"
+                disabled={cursorStack.length === 0}
+                onClick={() => setCursorStack((prev) => prev.slice(0, -1))}
+              >
+                <ArrowLeft size={15} />
+              </button>
+              <button
+                type="button"
+                className="icon"
+                aria-label="Next records page"
+                disabled={!entriesQuery.data?.next_cursor}
+                onClick={() => {
+                  const nextCursor = entriesQuery.data?.next_cursor;
+                  if (nextCursor) setCursorStack((prev) => [...prev, nextCursor]);
+                }}
+              >
+                <ArrowRight size={15} />
+              </button>
+            </div>
+          )}
+        </>
       )}
     </div>
   );
@@ -1262,9 +1150,11 @@ export function LiveFeedInspector({
   const profilesQuery = useEntities("profiles");
   const statusQuery = useFeedStatus(feedId);
   const [selectedRun, setSelectedRun] = useState<{ feedId: string; runId: number } | null>(null);
+  const [trackedSave, setTrackedSave] = useState<{ feedId: string; save: TrackedManualSave } | null>(null);
 
   const feed = feedsQuery.data?.find((f): f is FeedDef & { id: string } => f.id === feedId);
   const selectedRunId = selectedRun?.feedId === feedId ? selectedRun.runId : null;
+  const activeTrackedSave = trackedSave?.feedId === feedId ? trackedSave.save : null;
 
   function renderContent() {
     if (feedsQuery.isPending) return <div className="tab-body"><p data-settings-loading="true">Loading feed…</p></div>;
@@ -1308,8 +1198,16 @@ export function LiveFeedInspector({
         content: (
           <FeedRecordsTab
             feed={feed}
+            status={statusQuery.data}
             bundles={bundlesQuery.data ?? []}
             profiles={profilesQuery.data ?? []}
+            trackedSave={activeTrackedSave}
+            onSaved={(save) => setTrackedSave({ feedId: feed.id, save })}
+            onClearSaved={() => setTrackedSave(null)}
+            onInspectRun={(runId) => {
+              setSelectedRun({ feedId: feed.id, runId });
+              setTab("History");
+            }}
             go={go}
           />
         ),
