@@ -1864,6 +1864,78 @@ function useAlertEvidenceExport(alertId: number) {
   return { exporting, exportProgress, exportStatus, exportError, startExport, cancelExport };
 }
 
+function useAlertEvidenceLiveEvents(
+  alertId: number,
+  activeRecordId: string | null,
+  onDeleted: () => void,
+) {
+  const qc = useQueryClient();
+  useUiEvent((ev) => {
+    if (ev.type === "resync") {
+      invalidateFresh(qc, { queryKey: qk.alertEvidence(alertId), exact: true });
+      if (activeRecordId) {
+        invalidateFresh(qc, { queryKey: qk.alertEvidenceCopy(alertId, activeRecordId), exact: true });
+      }
+      return;
+    }
+    if (ev.type !== "alert") return;
+    const { alerts, truncated } = alertsOf(ev.data);
+    const mine = alerts.find((item) => item.id === alertId);
+    if (mine?.deleted) {
+      onDeleted();
+      invalidateFresh(qc, { queryKey: qk.alert(alertId), exact: true });
+      return;
+    }
+    if (truncated || mine) {
+      refreshPagedLists(qc, { queryKey: qk.alertEvidence(alertId), exact: true });
+      if (activeRecordId) {
+        invalidateFresh(qc, { queryKey: qk.alertEvidenceCopy(alertId, activeRecordId), exact: true });
+      }
+    }
+  });
+}
+
+function EvidenceRefreshError({
+  error,
+  fetching,
+  isFetchNextPageError,
+  onFetchNextPage,
+  onRefetch,
+}: Readonly<{
+  error: unknown;
+  fetching: boolean;
+  isFetchNextPageError: boolean;
+  onFetchNextPage: () => void;
+  onRefetch: () => void;
+}>) {
+  return (
+    <div role="alert">
+      <Note
+        severity="warning"
+        title="Could not refresh or load more evidence"
+        action={
+          <button
+            type="button"
+            className="text-link"
+            disabled={fetching}
+            onClick={() => {
+              if (isFetchNextPageError) {
+                onFetchNextPage();
+              } else {
+                onRefetch();
+              }
+            }}
+          >
+            Retry
+          </button>
+        }
+      >
+        <p>{errorMessage(error)}</p>
+      </Note>
+    </div>
+  );
+}
+
 export function LiveAlertEvidence({
   alert,
   keepsEvidence,
@@ -1879,7 +1951,6 @@ export function LiveAlertEvidence({
   selectCopy: SelectCopy;
   go: Go;
 }>) {
-  const qc = useQueryClient();
   const [deleted, setDeleted] = useState(false);
   const [dismissedDefault, setDismissedDefault] = useState(false);
   const [defaultRecordId, setDefaultRecordId] = useState<string | null>(null);
@@ -1940,29 +2011,7 @@ export function LiveAlertEvidence({
     return { item: activeLoadedItem, answers: refAnswers };
   }, [activeLoadedItem, answers]);
 
-  useUiEvent((ev) => {
-    if (ev.type === "resync") {
-      invalidateFresh(qc, { queryKey: qk.alertEvidence(alert.id), exact: true });
-      if (activeRecordId) {
-        invalidateFresh(qc, { queryKey: qk.alertEvidenceCopy(alert.id, activeRecordId), exact: true });
-      }
-      return;
-    }
-    if (ev.type !== "alert") return;
-    const { alerts, truncated } = alertsOf(ev.data);
-    const mine = alerts.find((item) => item.id === alert.id);
-    if (mine?.deleted) {
-      setDeleted(true);
-      invalidateFresh(qc, { queryKey: qk.alert(alert.id), exact: true });
-      return;
-    }
-    if (truncated || mine) {
-      refreshPagedLists(qc, { queryKey: qk.alertEvidence(alert.id), exact: true });
-      if (activeRecordId) {
-        invalidateFresh(qc, { queryKey: qk.alertEvidenceCopy(alert.id, activeRecordId), exact: true });
-      }
-    }
-  });
+  useAlertEvidenceLiveEvents(alert.id, activeRecordId, () => setDeleted(true));
 
   function chooseCopy(recordId: string) {
     selectCopy(recordId);
@@ -2012,30 +2061,13 @@ export function LiveAlertEvidence({
   return (
     <>
       {evidenceQuery.error && firstPage && (
-        <div role="alert">
-          <Note
-            severity="warning"
-            title="Could not refresh or load more evidence"
-            action={
-              <button
-                type="button"
-                className="text-link"
-                disabled={evidenceQuery.isFetching}
-                onClick={() => {
-                  if (evidenceQuery.isFetchNextPageError) {
-                    void evidenceQuery.fetchNextPage();
-                  } else {
-                    void evidenceQuery.refetch();
-                  }
-                }}
-              >
-                Retry
-              </button>
-            }
-          >
-            <p>{errorMessage(evidenceQuery.error)}</p>
-          </Note>
-        </div>
+        <EvidenceRefreshError
+          error={evidenceQuery.error}
+          fetching={evidenceQuery.isFetching}
+          isFetchNextPageError={evidenceQuery.isFetchNextPageError}
+          onFetchNextPage={() => void evidenceQuery.fetchNextPage()}
+          onRefetch={() => void evidenceQuery.refetch()}
+        />
       )}
 
       <Section title="Evidence summary">
