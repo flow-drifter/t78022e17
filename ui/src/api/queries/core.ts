@@ -380,13 +380,13 @@ export function useSaveSecret() {
         }
       }),
     onSettled: () => {
-      void qc.invalidateQueries({ queryKey: qk.secrets });
       void qc.invalidateQueries({ queryKey: ["references"] });
       void qc.invalidateQueries({ queryKey: ["unifi"] });
       void qc.invalidateQueries({ queryKey: qk.issues });
       void qc.invalidateQueries({ queryKey: qk.attention });
       void qc.invalidateQueries({ queryKey: qk.config("proxies") });
       void qc.invalidateQueries({ queryKey: qk.config("sqs-queues") });
+      return qc.invalidateQueries({ queryKey: qk.secrets });
     },
   });
 }
@@ -406,6 +406,19 @@ export function useDeleteSecret() {
       void qc.invalidateQueries({ queryKey: qk.issues });
       void qc.invalidateQueries({ queryKey: qk.attention });
     },
+  });
+}
+
+/** Live poll status for every configured SQS queue (`GET sqs-queue-status`). */
+export function useSqsQueueStatuses(enabled = true) {
+  return useQuery({
+    queryKey: qk.sqsQueueStatuses,
+    queryFn: ({ signal }) =>
+      fetchAllPages<QueueStatus>((cursor) =>
+        request<Page<QueueStatus>>("GET", "/sqs-queue-status", { query: { cursor }, signal }),
+      ),
+    enabled,
+    refetchInterval: 30_000,
   });
 }
 

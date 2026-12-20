@@ -13,6 +13,7 @@ import { useScopedDiscardDialog } from "../../console/drafts";
 import { useShellOverlay } from "../../console/overlay-context";
 import { useLiveSession } from "./provider";
 import { ProxyForm } from "./proxies";
+import { QueueForm } from "./queues";
 import { PemFileImportButton, TrustStoreSaveWarningsNote, appendPemText, trustStoreSaveWarnings } from "./trust-stores";
 import { UpstreamGroupCreateForm } from "./upstreams";
 import { mapWriteError } from "./write-feedback";
@@ -420,14 +421,14 @@ function NestedCreateDialogContent({
                 onCancel={() => finish()}
               />
             )}
-            {request.page !== "secrets" &&
-              request.page !== "stores" &&
-              request.page !== "proxies" &&
-              request.page !== "groups" && (
-                <Note severity="warning" title="Create from its main page">
-                  <p>Inline creation is not available for this resource type here.</p>
-                </Note>
-              )}
+            {request.page === "queues" && (
+              <QueueForm
+                formClassName="nested-create-form"
+                isActive={isActive}
+                onSaved={(id) => finish(id)}
+                onCancel={() => finish()}
+              />
+            )}
           </div>
         </Dialog.Popup>
       </Dialog.Portal>

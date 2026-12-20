@@ -8231,6 +8231,17 @@ export type QueueStatus2 = {
 };
 
 /**
+ * A page of QueueStatus items (cursor pagination).
+ */
+export type QueueStatusPage = {
+    items: Array<QueueStatus>;
+    /**
+     * Pass as `cursor` for the next page; null on the last page.
+     */
+    next_cursor: string | null;
+};
+
+/**
  * The range core read for an answer.
  */
 export type RangeUsed = {
@@ -19201,6 +19212,44 @@ export type PutSettingsResponses = {
 
 export type PutSettingsResponse = PutSettingsResponses[keyof PutSettingsResponses];
 
+export type ListSqsQueueStatusData = {
+    body?: never;
+    path?: never;
+    query?: {
+        /**
+         * The `next_cursor` of the previous page.
+         */
+        cursor?: string;
+        /**
+         * Items per page (default 100, 1 to 500; else 400).
+         */
+        limit?: number;
+    };
+    url: '/api/ui/v1/sqs-queue-status';
+};
+
+export type ListSqsQueueStatusErrors = {
+    /**
+     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
+     */
+    401: Error;
+    /**
+     * Error
+     */
+    default: Error;
+};
+
+export type ListSqsQueueStatusError = ListSqsQueueStatusErrors[keyof ListSqsQueueStatusErrors];
+
+export type ListSqsQueueStatusResponses = {
+    /**
+     * Success
+     */
+    200: QueueStatusPage;
+};
+
+export type ListSqsQueueStatusResponse = ListSqsQueueStatusResponses[keyof ListSqsQueueStatusResponses];
+
 export type ListSqsQueuesData = {
     body?: never;
     path?: never;
@@ -21612,6 +21661,7 @@ export interface components {
     QueueState: QueueState;
     QueueStatus: QueueStatus;
     QueueStatus2: QueueStatus2;
+    QueueStatusPage: QueueStatusPage;
     RangeUsed: RangeUsed;
     RangedPage: RangedPage;
     RangedPage2: RangedPage2;
@@ -21959,6 +22009,7 @@ export interface operations {
   signIn: { method: "POST"; data: SignInData; response: SignInResponse };
   getSettings: { method: "GET"; data: GetSettingsData; response: GetSettingsResponse };
   putSettings: { method: "PUT"; data: PutSettingsData; response: PutSettingsResponse };
+  listSqsQueueStatus: { method: "GET"; data: ListSqsQueueStatusData; response: ListSqsQueueStatusResponse };
   listSqsQueues: { method: "GET"; data: ListSqsQueuesData; response: ListSqsQueuesResponse };
   createSqsQueues: { method: "POST"; data: CreateSqsQueuesData; response: CreateSqsQueuesResponse };
   deleteSqsQueues: { method: "DELETE"; data: DeleteSqsQueuesData; response: DeleteSqsQueuesResponse };

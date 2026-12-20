@@ -301,6 +301,47 @@ export function mockApi(routes: Route[] = []) {
       if (route && (route.status ?? 200) >= 400) return respond(route.status ?? 200, got ?? {});
       if (got && typeof got === "object") return respond(200, feedViewOf[1] === "feeds" ? feedView(got as Record<string, unknown>) : providerView(got as Record<string, unknown>));
     }
+    if (req.method === "GET" && path === "/sqs-queue-status") {
+      const queues = (lookup("/sqs-queues") as { items?: { id?: string; name?: string }[] } | undefined)?.items ?? [];
+      const items: unknown[] = [];
+      for (const q of queues) {
+        const id = q.id;
+        if (!id) continue;
+        const at = `/sqs-queues/${encodeURIComponent(id)}/status`;
+        const route = routes.find((r) => (r.method ?? "GET") === "GET" && (typeof r.path === "string" ? r.path === at : r.path.test(at)));
+        let st: unknown = fx[at];
+        if (route && typeof route.body !== "function") st = route.body;
+        if (isReply(st)) {
+          if (st.status < 400 && st.body && typeof st.body === "object") items.push(st.body);
+          continue;
+        }
+        if (route && (route.status ?? 200) >= 400) continue;
+        if (st && typeof st === "object") {
+          items.push(st);
+        } else {
+          items.push({
+            queue: id,
+            name: q.name ?? id,
+            polled: false,
+            subscribers: [],
+            received: 0,
+            matched: 0,
+            unmatched: 0,
+            unreadable: 0,
+            last_unreadable: null,
+            last_receive_at: null,
+            last_message_at: null,
+            last_error: null,
+            last_error_at: null,
+            receive_failing_since: null,
+            delete_failing_since: null,
+            alert: false,
+            skipped_reason: null,
+          });
+        }
+      }
+      return respond(200, { items, next_cursor: null });
+    }
     const discoveriesOf = req.method === "GET" ? /^\/feed-providers\/([^/]+)\/discoveries$/.exec(path) : null;
     if (discoveriesOf) {
       const pid = decodeURIComponent(discoveriesOf[1]!);

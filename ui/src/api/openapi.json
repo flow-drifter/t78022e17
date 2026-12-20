@@ -18075,6 +18075,29 @@
         ],
         "type": "object"
       },
+      "QueueStatusPage": {
+        "description": "A page of QueueStatus items (cursor pagination).",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/QueueStatus"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "description": "Pass as `cursor` for the next page; null on the last page.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "type": "object"
+      },
       "RangeUsed": {
         "description": "The range core read for an answer.",
         "properties": {
@@ -38040,6 +38063,63 @@
         "summary": "Change settings: a partial nested object; null resets a key. Other lanca.zones rotate the LAN CA root with the rest of the patch, only together with lanca.rotate_from naming the current root's fingerprint (422 without it or with null; 409 lanca_root_changed when it is no longer the current root; 503 while core's clock isn't synchronised; 422 for names in use the new zones wouldn't cover, or any other problem; nothing changes on a refusal). The current zones, sent again, change nothing",
         "tags": [
           "settings"
+        ]
+      }
+    },
+    "/api/ui/v1/sqs-queue-status": {
+      "get": {
+        "operationId": "listSqsQueueStatus",
+        "parameters": [
+          {
+            "description": "The `next_cursor` of the previous page.",
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Items per page (default 100, 1 to 500; else 400).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "maximum": 500,
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueStatusPage"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "description": "Error"
+          }
+        },
+        "summary": "Every SQS queue's polling status",
+        "tags": [
+          "feeds"
         ]
       }
     },

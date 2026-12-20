@@ -1,5 +1,5 @@
 import { fireEvent, screen } from "@testing-library/react";
-import type { ProviderFile, ProviderStatus } from "@/api/types";
+import type { ProviderFile, ProviderStatus, ProxyDef, SecretView } from "@/api/types";
 
 export async function chooseComboboxOption(label: string, optionLabel: string) {
   fireEvent.click(await screen.findByRole("combobox", { name: label }));
@@ -49,6 +49,32 @@ export function makeProviderStatus(
     k_choice: null,
     sqs: null,
     nudged_at: null,
+    ...overrides,
+  };
+}
+
+export function makeProxy(
+  overrides: Partial<ProxyDef> & { id: string; name: string },
+): ProxyDef {
+  return {
+    address: "192.0.2.10:3128",
+    protocol: "http",
+    reachable_from: { core: true, edges: "all" },
+    ...overrides,
+  };
+}
+
+export function makeSecret(
+  overrides: Partial<SecretView> & { name: string },
+): SecretView {
+  return {
+    display_name: overrides.name,
+    edges: [],
+    has_value: true,
+    reference: `\${secret:${overrides.name}}`,
+    source: "local",
+    writable: true,
+    updated_at: "2026-12-19T10:00:00Z",
     ...overrides,
   };
 }

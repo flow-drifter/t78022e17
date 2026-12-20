@@ -23,6 +23,7 @@ export const qk = {
   changes: ["config", "changes"] as const,
   references: (kind: string, id: string) => ["references", kind, id] as const,
   secrets: ["config", "secrets"] as const,
+  sqsQueueStatuses: ["sqs-queues", "status"] as const,
   sqsQueueStatus: (id: string) => ["sqs-queues", id, "status"] as const,
   edges: ["edges"] as const,
   edgeStatus: (id: string) => ["edges", id, "status"] as const,

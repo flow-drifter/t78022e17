@@ -1446,6 +1446,12 @@ pub fn routes() -> Routes {
             all_provider_status,
         )
         .route(
+            Op::get("/sqs-queue-status", "listSqsQueueStatus", "Every SQS queue's polling status", "feeds")
+                .query::<PageQuery>()
+                .ok_with(openapi::page::<QueueStatus>),
+            all_queue_status,
+        )
+        .route(
             Op::get(
                 "/sqs-queues/{id}/status",
                 "getSqsQueueStatus",
@@ -2148,6 +2154,37 @@ async fn queue_status(
         .await?
         .map(Json)
         .ok_or_else(|| ApiError::not_found(format!("no SQS queue {id:?}")))
+}
+
+async fn all_queue_status(
+    State(s): State<SharedState>,
+    ApiQuery(q): ApiQuery<PageQuery>,
+) -> ApiResult<Json<Page<QueueStatus>>> {
+    let page = KeyPage::of(&q)?;
+    let model = s.config.model_of(crate::config::EntityKind::SqsQueue).await?;
+    let mut items = Vec::new();
+    let mut last: Option<&str> = None;
+    for (id, _) in model
+        .sqs_queues
+        .iter()
+        .filter(|(k, _)| page.after.as_deref().is_none_or(|a| k.as_str() > a))
+    {
+        let Some(status) = queue_status_of(&s, id).await? else {
+            continue;
+        };
+        if items.len() == page.limit {
+            return Ok(Json(Page {
+                items,
+                next_cursor: last.map(|k| encode_cursor(&format!("{KEY_CURSOR}{k}"))),
+            }));
+        }
+        items.push(status);
+        last = Some(id.as_str());
+    }
+    Ok(Json(Page {
+        items,
+        next_cursor: None,
+    }))
 }
 
 async fn provider_status(

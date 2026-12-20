@@ -318,3 +318,48 @@ async fn a_subscription_names_an_existing_queue_and_valid_conditions() {
     )
     .await;
 }
+
+/// `GET /sqs-queue-status` paginates all configured queues in key order and matches single-queue
+/// status (`GET /sqs-queues/{id}/status`), including polled vs idle state and subscribers.
+#[tokio::test(flavor = "multi_thread")]
+async fn all_queue_status_paginates_and_matches_single_queue_status() {
+    let (srv, q, _) = servers().await;
+    let c = start(&srv, &q, json!({})).await;
+    save_config(&c, Method::POST, "/sqs-queues", &queue("idle", OTHER)).await;
+    reloaded(&c).await;
+
+    let page1: Value = client()
+        .get(common::feeds::url(&c, "/sqs-queue-status?limit=1"))
+        .header("cookie", c.cookie())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let items1 = page1["items"].as_array().unwrap();
+    assert_eq!(items1.len(), 1, "{page1}");
+    assert_eq!(items1[0]["queue"], "idle");
+    assert_eq!(items1[0]["polled"], false);
+    assert_eq!(items1[0]["subscribers"], json!([]));
+    let cursor = page1["next_cursor"].as_str().expect("next_cursor");
+
+    let page2: Value = client()
+        .get(common::feeds::url(
+            &c,
+            &format!("/sqs-queue-status?limit=1&cursor={cursor}"),
+        ))
+        .header("cookie", c.cookie())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let items2 = page2["items"].as_array().unwrap();
+    assert_eq!(items2.len(), 1, "{page2}");
+    assert_eq!(items2[0]["queue"], "q");
+    assert_eq!(items2[0]["polled"], true);
+    assert_eq!(items2[0]["subscribers"], json!(["q"]));
+    assert!(page2["next_cursor"].is_null(), "{page2}");
+}

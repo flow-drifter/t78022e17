@@ -4,7 +4,6 @@ import {
   ArrowLeft,
   ArrowRight,
   ChevronDown,
-  Download,
   FolderGit2,
   Plus,
   RefreshCw,
@@ -13,15 +12,14 @@ import {
   X,
 } from "lucide-react";
 import { errorMessage } from "@/api/errors";
-import { readOrder } from "@/api/order";
+import { nextOrder, readOrder } from "@/api/order";
+import { useSecrets } from "@/api/queries/core";
 import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
 import {
   useApplyProviderFiles,
   useCheckProviderNow,
   useDownloadModules,
-  useFeedPresets,
-  useInstallFeedPreset,
   useProbeProviderFiles,
   useProviderChecks,
   useProviderDiscoveries,
@@ -31,7 +29,7 @@ import {
   useProviderStatus,
   useProviderStatuses,
 } from "@/api/queries/lists";
-import type { FeedFormat } from "@/api/schema";
+import type { FeedFormat, SqsSubscription } from "@/api/schema";
 import type {
   ApplyFileAdd,
   ApplyFilesRequest,
@@ -47,6 +45,7 @@ import type {
   ProviderStatus,
   ResolvedView,
   SkippedCounts,
+  SqsQueueDef,
 } from "@/api/types";
 import { FEED_FORMATS, moduleFormats } from "@/lib/feed-formats";
 import { parseTime, timeOrder } from "@/lib/format";
@@ -70,6 +69,7 @@ import {
   State,
   Toggle,
   UnavailableAction,
+  type Dependency,
   type PanelItem,
 } from "../../console/primitives";
 import { fmt, queryTime, type Go, type LinkProps, type SelectTab } from "../../console/routes";
@@ -87,12 +87,28 @@ import {
   type IntentConflict,
 } from "./intent-conflict";
 import { useLiveSession } from "./provider";
+import { NestedCreateDialog } from "./nested-create";
+import { archiveRefusalLabel, ProviderCheckHistorySection } from "./provider-checks";
 import {
   initialDiscoveryReviewState,
   ProviderDiscoveryReviewSection,
   type DiscoveryReviewState,
 } from "./provider-discoveries";
-import { applySource, ProviderSource, type SourceDraft } from "./provider-source";
+import {
+  InstallPresetPanel,
+  PresetInstallOutcomeBanner,
+  presetIdOf,
+  presetInstallToastMessage,
+  ProviderPresetSection,
+  type PresetInstallOutcome,
+} from "./provider-presets";
+import {
+  applySource,
+  isSourceDraftDirty,
+  ProviderSource,
+  validateProviderSourceDraft,
+  type SourceDraft,
+} from "./provider-source";
 import {
   buildProviderTrigger,
   isTriggerDraftDirty,
@@ -100,7 +116,9 @@ import {
   validateTriggerDraft,
   type TriggerDraft,
 } from "./provider-trigger";
-import { EntityConflictBanner } from "./references";
+import { asRecord } from "./helpers";
+import { describeQueueActivity } from "./queue-activity";
+import { EntityConflictBanner, RetryNote } from "./references";
 import { shouldSelectLiveRow } from "./resources";
 import { mapWriteError } from "./write-feedback";
 
@@ -109,6 +127,12 @@ const SKIPPED_PAGE_LIMIT = 50;
 const MAX_PROBE_BATCH = 50;
 const CHECK_POLL_MS = 3000;
 const MAX_TIMEOUT_MS = 2_147_483_647;
+const MAX_OBSERVED_CHECK_POLLS = 60;
+const MAX_EARLY_CHECK_POLLS = 10;
+const MAX_CHECK_POLL_ERRORS = 5;
+
+type StatusReadState = "loading" | "error" | "ready";
+type ListsFilesCapability = "loading" | "error" | "lists" | "single";
 
 function skippedTotal(skipped: SkippedCounts | undefined): number {
   if (!skipped) return 0;
@@ -152,6 +176,7 @@ interface ProviderCheckAsk {
   baselineCheckId: number | null;
   anchoredLastCheck: string | null | undefined;
   sawRunning: boolean;
+  earlyAllowed?: boolean;
   ended?: {
     failed: boolean;
     settledLastCheck: string | null;
@@ -199,11 +224,21 @@ function deferProviderCheck(ask: ProviderCheckAsk, status: ProviderStatus): Prov
     at: status.next_check ?? null,
     anchoredLastCheck: status.last_check ?? null,
     sawRunning: false,
+    earlyAllowed: false,
   };
 }
 
 function hasLastCheckAdvanced(lastCheck: string | null, baseline: string | null): boolean {
   return lastCheck !== null && timeOrder(lastCheck, baseline) > 0;
+}
+
+function maxIsoTime(...values: (string | null | undefined)[]): string | null {
+  let best: string | null = null;
+  for (const v of values) {
+    if (!v) continue;
+    if (best === null || timeOrder(v, best) > 0) best = v;
+  }
+  return best;
 }
 
 function settleOrDefer(ask: ProviderCheckAsk, status: ProviderStatus): ProviderCheckAsk {
@@ -236,32 +271,46 @@ function validIso(value: string | null): string | null {
   return value && parseTime(value) ? value : null;
 }
 
-function hasScheduledCheckFinished(ask: ProviderCheckAsk, lastCheck: string | null): boolean {
+function hasScheduledCheckFinished(ask: ProviderCheckAsk, status: ProviderStatus): boolean {
+  const lastCheck = status.last_check ?? null;
   const anchored = ask.anchoredLastCheck;
   const scheduledAt = validIso(ask.at);
   if (!scheduledAt) {
     return anchored !== undefined && hasLastCheckAdvanced(lastCheck, anchored);
   }
-  const reached = lastCheck !== null && timeOrder(lastCheck, scheduledAt) >= 0;
   const pastAnchor = anchored === undefined || hasLastCheckAdvanced(lastCheck, anchored);
-  return reached && pastAnchor;
+  if (!pastAnchor) return false;
+  if (lastCheck !== null && timeOrder(lastCheck, scheduledAt) >= 0) {
+    return true;
+  }
+  if (!ask.earlyAllowed && !ask.sawRunning) return false;
+  if (anchored === undefined || !hasLastCheckAdvanced(lastCheck, anchored)) return false;
+  const nextCheck = validIso(status.next_check ?? null);
+  return !nextCheck || timeOrder(nextCheck, scheduledAt) !== 0;
 }
 
 function advanceScheduledCheck(ask: ProviderCheckAsk, status: ProviderStatus): ProviderCheckAsk {
   const lastCheck = status.last_check ?? null;
-  const anchored = ask.anchoredLastCheck === undefined ? lastCheck : ask.anchoredLastCheck;
   if (status.checking) {
-    return ask.sawRunning && ask.anchoredLastCheck !== undefined
-      ? ask
-      : { ...ask, sawRunning: true, anchoredLastCheck: anchored };
+    let nextAnchor: string | null | undefined;
+    if (ask.sawRunning) {
+      nextAnchor = ask.anchoredLastCheck === undefined ? lastCheck : ask.anchoredLastCheck;
+    } else {
+      nextAnchor = maxIsoTime(ask.anchoredLastCheck, lastCheck);
+    }
+    if (ask.sawRunning && nextAnchor === ask.anchoredLastCheck) return ask;
+    return { ...ask, sawRunning: true, anchoredLastCheck: nextAnchor };
   }
-  if (hasScheduledCheckFinished(ask, lastCheck)) {
+  if (hasScheduledCheckFinished(ask, status)) {
     return settleProviderCheck(ask, status);
   }
   if (ask.sawRunning) {
     return status.next_check ? deferProviderCheck(ask, status) : settleProviderCheck(ask, status);
   }
-  return ask.anchoredLastCheck === undefined ? { ...ask, anchoredLastCheck: lastCheck } : ask;
+  const nextAnchor = maxIsoTime(ask.anchoredLastCheck, lastCheck);
+  return ask.anchoredLastCheck === undefined || nextAnchor !== ask.anchoredLastCheck
+    ? { ...ask, anchoredLastCheck: nextAnchor }
+    : ask;
 }
 
 function advanceProviderCheck(ask: ProviderCheckAsk, status: ProviderStatus | undefined): ProviderCheckAsk {
@@ -286,14 +335,112 @@ function providerCheckPollMs(
   ask: ProviderCheckAsk | null,
   providerEnabled: boolean | undefined,
   status: ProviderStatus | undefined,
+  allowEarlyPoll = true,
 ): number | false {
   if (!ask || providerEnabled === false || status?.enabled === false) return false;
   const next = advanceProviderCheck(ask, status);
   if (next.ended) return false;
   if (next.sawRunning || next.phase === "queued") return CHECK_POLL_MS;
+  if (next.earlyAllowed && allowEarlyPoll) return CHECK_POLL_MS;
   const atMs = parseTime(next.at)?.getTime() ?? null;
   if (atMs === null) return CHECK_POLL_MS;
   return Math.max(CHECK_POLL_MS, Math.min(atMs - Date.now(), MAX_TIMEOUT_MS));
+}
+
+interface PollTracker {
+  lastSuccessAt: number;
+  errorCountAtSuccess: number;
+  observedPolls: number;
+  lastObservedAt: number;
+  wasObservedChecking: boolean;
+  earlyPolls: number;
+  lastEarlyAt: number;
+}
+
+function resetObservedTracker(tracker: PollTracker) {
+  tracker.wasObservedChecking = false;
+  tracker.observedPolls = 0;
+  tracker.lastObservedAt = 0;
+}
+
+function observedCheckKey(providerId: string, status: ProviderStatus | undefined): string | null {
+  return status?.checking ? `${providerId}:${status.last_check ?? ""}` : null;
+}
+
+function nextAskedPollInterval(
+  tracker: PollTracker,
+  ask: ProviderCheckAsk,
+  providerEnabled: boolean | undefined,
+  data: ProviderStatus | undefined,
+  dataUpdatedAt: number,
+): number | false {
+  let allowEarlyPoll = true;
+  if (ask.earlyAllowed && !ask.sawRunning && ask.phase === "scheduled") {
+    if (dataUpdatedAt > tracker.lastEarlyAt) {
+      if (tracker.lastEarlyAt > 0) tracker.earlyPolls += 1;
+      tracker.lastEarlyAt = dataUpdatedAt;
+    }
+    allowEarlyPoll = tracker.earlyPolls < MAX_EARLY_CHECK_POLLS;
+  }
+  return providerCheckPollMs(ask, providerEnabled, data, allowEarlyPoll);
+}
+
+function nextObservedPollInterval(
+  tracker: PollTracker,
+  providerId: string,
+  providerEnabled: boolean | undefined,
+  data: ProviderStatus | undefined,
+  dataUpdatedAt: number,
+  onObservedStopped: (key: string) => void,
+): number | false {
+  if (providerEnabled === false || data?.enabled === false || !data?.checking) {
+    return false;
+  }
+  if (dataUpdatedAt > tracker.lastObservedAt) {
+    if (tracker.lastObservedAt > 0) tracker.observedPolls += 1;
+    tracker.lastObservedAt = dataUpdatedAt;
+  }
+  if (tracker.observedPolls >= MAX_OBSERVED_CHECK_POLLS) {
+    const key = observedCheckKey(providerId, data);
+    if (key) onObservedStopped(key);
+    return false;
+  }
+  return CHECK_POLL_MS;
+}
+
+function nextCheckPollInterval(opts: {
+  tracker: PollTracker;
+  providerId: string;
+  providerEnabled: boolean | undefined;
+  ask: ProviderCheckAsk | null;
+  data: ProviderStatus | undefined;
+  dataUpdatedAt: number;
+  errorUpdateCount: number;
+  onObservedStopped: (key: string) => void;
+}): number | false {
+  const { tracker, providerId, providerEnabled, ask, data, dataUpdatedAt, errorUpdateCount, onObservedStopped } = opts;
+  if (dataUpdatedAt > tracker.lastSuccessAt) {
+    tracker.lastSuccessAt = dataUpdatedAt;
+    tracker.errorCountAtSuccess = errorUpdateCount;
+  }
+  if (errorUpdateCount - tracker.errorCountAtSuccess >= MAX_CHECK_POLL_ERRORS) {
+    const key = ask ? null : observedCheckKey(providerId, data);
+    if (key) onObservedStopped(key);
+    return false;
+  }
+  if (ask) return nextAskedPollInterval(tracker, ask, providerEnabled, data, dataUpdatedAt);
+  return nextObservedPollInterval(tracker, providerId, providerEnabled, data, dataUpdatedAt, onObservedStopped);
+}
+
+function invalidateProviderAfterCheck(qc: ReturnType<typeof useQueryClient>, providerId: string) {
+  void qc.invalidateQueries({ queryKey: qk.providerStatus });
+  void qc.invalidateQueries({ queryKey: qk.provider(providerId, "checks") });
+  void qc.invalidateQueries({ queryKey: qk.provider(providerId, "listing") });
+  void qc.invalidateQueries({ queryKey: qk.provider(providerId, "skipped") });
+  void qc.invalidateQueries({ queryKey: qk.provider(providerId, "discoveries") });
+  void qc.invalidateQueries({ queryKey: ["feeds"] });
+  void qc.invalidateQueries({ queryKey: qk.config("feeds") });
+  void qc.invalidateQueries({ queryKey: qk.review });
 }
 
 function matchedProviderCheck(
@@ -321,11 +468,31 @@ function useProviderCheck(providerId: string, providerEnabled: boolean | undefin
   const checkNow = useCheckProviderNow();
   const [ask, setAsk] = useState<ProviderCheckAsk | null>(null);
   const [error, setError] = useState("");
+  const [stoppedObservedKey, setStoppedObservedKey] = useState<string | null>(null);
   const reqIdRef = useRef(0);
+  const pollTrackerRef = useRef<PollTracker>({
+    lastSuccessAt: 0,
+    errorCountAtSuccess: 0,
+    observedPolls: 0,
+    lastObservedAt: 0,
+    wasObservedChecking: false,
+    earlyPolls: 0,
+    lastEarlyAt: 0,
+  });
 
   const statusQuery = useProviderStatus(providerId, (query) =>
-    providerCheckPollMs(ask, providerEnabled, query.state.data),
+    nextCheckPollInterval({
+      tracker: pollTrackerRef.current,
+      providerId,
+      providerEnabled,
+      ask,
+      data: query.state.data,
+      dataUpdatedAt: query.state.dataUpdatedAt,
+      errorUpdateCount: query.state.errorUpdateCount,
+      onObservedStopped: setStoppedObservedKey,
+    }),
   );
+
   const status = statusQuery.data;
   const nextAsk = ask ? advanceProviderCheck(ask, status) : null;
   if (nextAsk && nextAsk !== ask) {
@@ -333,24 +500,41 @@ function useProviderCheck(providerId: string, providerEnabled: boolean | undefin
   }
   const activeAsk = nextAsk;
   const progress = activeAsk ? progressOfProviderCheck(activeAsk) : null;
+  const currentObservedKey = !activeAsk ? observedCheckKey(providerId, status) : null;
+  const isObservedPollStopped = currentObservedKey !== null && stoppedObservedKey === currentObservedKey;
 
   const settledAnswered = activeAsk?.ended ? activeAsk.answered : null;
   useEffect(() => {
     if (settledAnswered === null) return;
-    void qc.invalidateQueries({ queryKey: qk.providerStatus });
-    void qc.invalidateQueries({ queryKey: qk.provider(providerId, "checks") });
-    void qc.invalidateQueries({ queryKey: qk.provider(providerId, "listing") });
-    void qc.invalidateQueries({ queryKey: qk.provider(providerId, "skipped") });
-    void qc.invalidateQueries({ queryKey: ["feeds"] });
-    void qc.invalidateQueries({ queryKey: qk.config("feeds") });
-    void qc.invalidateQueries({ queryKey: qk.review });
+    invalidateProviderAfterCheck(qc, providerId);
   }, [providerId, qc, settledAnswered]);
+
+  useEffect(() => {
+    const state = pollTrackerRef.current;
+    if (activeAsk || providerEnabled === false || status?.enabled === false) {
+      resetObservedTracker(state);
+      return;
+    }
+    if (status?.checking) {
+      state.wasObservedChecking = true;
+      return;
+    }
+    if (status && !status.checking && state.wasObservedChecking) {
+      resetObservedTracker(state);
+      invalidateProviderAfterCheck(qc, providerId);
+    }
+  }, [activeAsk, providerEnabled, providerId, qc, status]);
 
   async function requestCheck() {
     const reqId = ++reqIdRef.current;
     const preClickLastCheck = status?.last_check ?? null;
     const cachedChecks = qc.getQueryData<Page<ProviderCheckView>>(qk.provider(providerId, "checks"));
     const baselineCheckId = cachedChecks?.items[0]?.id ?? null;
+    pollTrackerRef.current.errorCountAtSuccess = statusQuery.errorUpdateCount;
+    pollTrackerRef.current.earlyPolls = 0;
+    pollTrackerRef.current.lastEarlyAt = 0;
+    resetObservedTracker(pollTrackerRef.current);
+    setStoppedObservedKey(null);
     setError("");
     try {
       const res = await checkNow.mutateAsync(providerId);
@@ -374,6 +558,31 @@ function useProviderCheck(providerId: string, providerEnabled: boolean | undefin
     }
   }
 
+  function notifySourceEdited() {
+    pollTrackerRef.current.errorCountAtSuccess = statusQuery.errorUpdateCount;
+    pollTrackerRef.current.earlyPolls = 0;
+    pollTrackerRef.current.lastEarlyAt = 0;
+    setAsk((prev) => {
+      if (!prev || prev.ended || prev.phase !== "scheduled") return prev;
+      return {
+        ...prev,
+        earlyAllowed: true,
+        answered: nextOrder(),
+        anchoredLastCheck: maxIsoTime(prev.anchoredLastCheck, status?.last_check, prev.preClickLastCheck),
+        sawRunning: false,
+      };
+    });
+    void qc.invalidateQueries({ queryKey: qk.provider(providerId, "status") });
+  }
+
+  function retryStatus() {
+    pollTrackerRef.current.errorCountAtSuccess = statusQuery.errorUpdateCount;
+    pollTrackerRef.current.observedPolls = 0;
+    pollTrackerRef.current.lastObservedAt = 0;
+    setStoppedObservedKey(null);
+    void statusQuery.refetch();
+  }
+
   function dismiss() {
     reqIdRef.current += 1;
     setAsk(null);
@@ -386,20 +595,35 @@ function useProviderCheck(providerId: string, providerEnabled: boolean | undefin
     progress,
     error,
     pending: checkNow.isPending,
+    observedPollStopped: isObservedPollStopped,
     requestCheck,
+    notifySourceEdited,
+    retryStatus,
     dismiss,
   };
+}
+
+function statusReadState(isPending: boolean, isError: boolean): StatusReadState {
+  if (isPending) return "loading";
+  if (isError) return "error";
+  return "ready";
 }
 
 function providerStatusBadge(
   provider: FeedProviderDef,
   status: ProviderStatus | undefined,
+  readState: StatusReadState,
   progress?: ProviderCheckProgress | null,
 ): { label: string; tone: string } {
   if (provider.enabled === false) return { label: "Disabled", tone: "gray" };
   if (status?.checking || progress?.state === "checking") return { label: "Checking", tone: "blue" };
   if (status?.failing_since) return { label: "Failing", tone: "red" };
   if (status?.paused_until) return { label: "Paused", tone: "amber" };
+  if (!status) {
+    return readState === "loading"
+      ? { label: "Loading…", tone: "gray" }
+      : { label: "Status unavailable", tone: "amber" };
+  }
   return { label: "Enabled", tone: "green" };
 }
 
@@ -427,60 +651,11 @@ function hasUnescapedStar(match: string): boolean {
   return false;
 }
 
-function InstallPresetPanel() {
-  const { notify } = useLiveSession();
-  const presetsQuery = useFeedPresets();
-  const installPreset = useInstallFeedPreset();
-  const [selectedId, setSelectedId] = useState("");
-
-  const presets = presetsQuery.data ?? [];
-  const chosen = presets.find((p) => p.id === selectedId);
-
-  async function handleInstall() {
-    if (!chosen) throw new Error("Choose a preset.");
-    try {
-      await installPreset.mutateAsync(chosen.id);
-      notify(`Installed preset ${chosen.title}`);
-    } catch (e) {
-      throw new Error(mapWriteError(e).message, { cause: e });
-    }
-  }
-
-  return (
-    <PanelAction
-      label="Install preset"
-      icon={<Download size={15} />}
-      title="Install feed preset"
-      submit="Install preset"
-      submitDisabled={!chosen || installPreset.isPending}
-      onOpen={() => setSelectedId("")}
-      apply={handleInstall}
-    >
-      {presetsQuery.isPending && <p>Loading presets…</p>}
-      {presetsQuery.error && <Note severity="warning">{errorMessage(presetsQuery.error)}</Note>}
-      <div className="field">
-        <span>Preset</span>
-        <Choice
-          label="Preset"
-          value={selectedId}
-          inherited="Choose a preset…"
-          options={presets.map((p) => ({
-            value: p.id,
-            label: `${escapeControl(p.title)}${p.installed ? " (installed)" : ""}`,
-          }))}
-          unavailable={(id) => (presets.find((p) => p.id === id)?.installed ? "Installed" : undefined)}
-          onChange={setSelectedId}
-        />
-      </div>
-      {chosen && <p>{escapeControl(chosen.description)}</p>}
-    </PanelAction>
-  );
-}
-
 function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
   const { notify } = useLiveSession();
   const modulesQuery = useDownloadModules();
   const queuesQuery = useEntities("sqs-queues");
+  const proxiesQuery = useEntities("proxies");
   const saveProvider = useSaveEntity("feed-providers");
 
   const [generatedId, setGeneratedId] = useState(generateEntityId);
@@ -488,18 +663,36 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
   const [moduleId, setModuleId] = useState("http");
   const [source, setSource] = useState<SourceDraft>({});
   const [triggerDraft, setTriggerDraft] = useState<TriggerDraft>({});
-  const [triggerErrors, setTriggerErrors] = useState<Record<string, string>>({});
+  const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
+  const [nestedReq, setNestedReq] = useState<Dependency | null>(null);
 
   const modules = modulesQuery.data ?? [];
   const queues = queuesQuery.data ?? [];
+  const proxiesConfirmed = proxiesQuery.isSuccess;
+
+  function clearFieldErrors(predicate: (key: string) => boolean) {
+    setFieldErrors((prev) => {
+      const remaining = Object.entries(prev).filter(([key]) => !predicate(key));
+      return remaining.length === Object.keys(prev).length ? prev : Object.fromEntries(remaining);
+    });
+  }
 
   async function handleCreate() {
     const trimmedName = name.trim();
-    if (!trimmedName) throw new Error("Enter a provider name.");
-    const errs = validateTriggerDraft(undefined, triggerDraft);
+    const errs: Record<string, string> = {
+      ...validateProviderSourceDraft(moduleId, { module: moduleId }, source, {
+        requireFields: true,
+        proxies: proxiesQuery.data,
+        proxiesConfirmed,
+      }),
+      ...validateTriggerDraft(undefined, triggerDraft, { requireQueue: true }),
+    };
+    if (!trimmedName) {
+      errs.name = "Enter a provider name.";
+    }
     if (Object.keys(errs).length > 0) {
-      setTriggerErrors(errs);
-      throw new Error(Object.values(errs)[0] ?? "Fix the highlighted schedule settings.");
+      setFieldErrors(errs);
+      throw new Error(Object.values(errs)[0] ?? "Fix the highlighted settings.");
     }
     const trigger = buildProviderTrigger(undefined, triggerDraft);
 
@@ -512,7 +705,7 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
     } catch (e) {
       const feedback = mapWriteError(e);
       if (Object.keys(feedback.fields).length > 0) {
-        setTriggerErrors(feedback.fields);
+        setFieldErrors(feedback.fields);
       }
       throw new Error(feedback.message, { cause: e });
     }
@@ -531,13 +724,30 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
         setModuleId("http");
         setSource({});
         setTriggerDraft({});
-        setTriggerErrors({});
+        setFieldErrors({});
+        setNestedReq(null);
+      }}
+      onOpenChange={(open) => {
+        if (!open) setNestedReq(null);
       }}
       apply={handleCreate}
     >
       <label className="field">
         <span>Name</span>
-        <input value={name} maxLength={100} onChange={(e) => setName(e.target.value)} placeholder="My feed source" />
+        <input
+          value={name}
+          maxLength={100}
+          onChange={(e) => {
+            setName(e.target.value);
+            clearFieldErrors((k) => k === "name");
+          }}
+          placeholder="My feed source"
+        />
+        {fieldErrors.name && (
+          <span className="field-error" role="alert">
+            {fieldErrors.name}
+          </span>
+        )}
       </label>
       <div className="field">
         <span>Module</span>
@@ -558,21 +768,42 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
           onChange={(next) => {
             setModuleId(next);
             setSource(next === "emerging_threats" ? { config: { suricata_version: "8.0.7" } } : {});
+            setFieldErrors({});
           }}
         />
       </div>
-      <ProviderSource provider={{ module: moduleId }} draft={source} onChange={setSource} />
+      <ProviderSource
+        provider={{ module: moduleId }}
+        draft={source}
+        fieldErrors={fieldErrors}
+        onOpenNested={setNestedReq}
+        onChange={(next) => {
+          const changedKeys = new Set<string>();
+          for (const key of new Set([...Object.keys(source.config ?? {}), ...Object.keys(next.config ?? {})])) {
+            if (source.config?.[key as keyof typeof source.config] !== next.config?.[key as keyof typeof next.config]) {
+              changedKeys.add(`config.${key}`);
+            }
+          }
+          if (source.misp?.types !== next.misp?.types) changedKeys.add("config.types");
+          if (source.proxy !== next.proxy) changedKeys.add("proxy");
+          if (source.trust_store !== next.trust_store) changedKeys.add("trust_store");
+          setSource(next);
+          if (changedKeys.size > 0) clearFieldErrors((k) => changedKeys.has(k));
+        }}
+      />
       <ProviderTriggerEditor
         saved={undefined}
         draft={triggerDraft}
         queues={queues}
+        onOpenNested={setNestedReq}
         onChange={(next) => {
           setTriggerDraft(next);
-          setTriggerErrors({});
+          clearFieldErrors((k) => k === "trigger" || k.startsWith("trigger."));
         }}
-        fieldErrors={triggerErrors}
+        fieldErrors={fieldErrors}
         showKindSwitchNotice={false}
       />
+      <NestedCreateDialog request={nestedReq} onClose={() => setNestedReq(null)} />
     </PanelAction>
   );
 }
@@ -594,9 +825,12 @@ export function LiveProvidersPage({
 }>) {
   const providersQuery = useEntities("feed-providers");
   const statusesQuery = useProviderStatuses();
+  const { notify } = useLiveSession();
   const [stateFilter, setStateFilter] = useState<"all" | "enabled" | "disabled" | "review">("all");
+  const [presetOutcome, setPresetOutcome] = useState<PresetInstallOutcome | null>(null);
 
   const providers = providersQuery.data ?? [];
+  const listStatusState = statusReadState(statusesQuery.isPending, statusesQuery.isError);
   const statuses = useMemo(
     () => new Map((statusesQuery.data ?? []).map((s) => [s.provider, s])),
     [statusesQuery.data],
@@ -633,6 +867,15 @@ export function LiveProvidersPage({
           </Note>
         </div>
       )}
+      {statusesQuery.isError && !providersQuery.error && (
+        <div className="log-gap" role="alert">
+          <RetryNote
+            title={statusesQuery.data ? "Could not refresh provider status" : "Could not load provider status"}
+            error={statusesQuery.error}
+            onRetry={() => void statusesQuery.refetch()}
+          />
+        </div>
+      )}
       <div className="record-tools">
         <ListSearch label="Search providers" value={search} onChange={(e) => onSearchChange(e.target.value)} />
         <Choice
@@ -650,9 +893,21 @@ export function LiveProvidersPage({
             },
           ]}
         />
-        <InstallPresetPanel />
+        <InstallPresetPanel
+          onInstalled={(outcome) => {
+            setPresetOutcome(outcome);
+            notify(presetInstallToastMessage(outcome));
+          }}
+        />
         <CreateProviderPanel go={go} />
       </div>
+      {presetOutcome && (
+        <PresetInstallOutcomeBanner
+          outcome={presetOutcome}
+          go={go}
+          onDismiss={() => setPresetOutcome(null)}
+        />
+      )}
       <div className="grid-scroll">
         <table aria-label="Feed providers" className="grid providers">
           <thead>
@@ -669,7 +924,7 @@ export function LiveProvidersPage({
             {visible.map((p) => {
               const id = p.id ?? "";
               const st = statuses.get(id);
-              const badge = providerStatusBadge(p, st);
+              const badge = providerStatusBadge(p, st, listStatusState);
               const pendingCount = st?.pending_review ?? 0;
               const skippedCount = skippedTotal(st?.skipped);
               return (
@@ -774,10 +1029,18 @@ function renderProviderCheckNote(
   const matched = matchedProviderCheck(ask, checks, progress.settledLastCheck);
   const failed = matched ? !matched.ok : progress.state === "failed";
   if (failed) {
+    const refusal = archiveRefusalLabel(matched?.archive_refusal);
     const detail = matched?.error ? escapeControl(matched.error) : "The provider check failed.";
     return (
       <Note severity="critical" title="Check failed" action={dismissButton}>
-        <p>{detail}</p>
+        <p>
+          {refusal && (
+            <>
+              <State tone="red">{refusal}</State>{" "}
+            </>
+          )}
+          {detail}
+        </p>
       </Note>
     );
   }
@@ -812,11 +1075,102 @@ function ProviderCheckStatusNote({
   );
 }
 
+function formatStatusTimestamp(
+  status: ProviderStatus | undefined,
+  value: string | null | undefined,
+  readState: StatusReadState,
+): ReactNode {
+  if (!status) return statusPlaceholder(readState);
+  return value ? timestamp(value) : "—";
+}
+
+function formatStatusRelative(
+  status: ProviderStatus | undefined,
+  value: string | null | undefined,
+  readState: StatusReadState,
+): ReactNode {
+  if (!status) return statusPlaceholder(readState);
+  return value ? relativeTime(value) : "—";
+}
+
+function PartialListingNotice({ status }: Readonly<{ status: ProviderStatus | undefined }>) {
+  if (!status || (!status.listing_incomplete && status.listing?.whole !== false)) {
+    return null;
+  }
+  const message = status.listing_incomplete
+    ? "The last file listing was truncated or incomplete. Some remote files may not appear until a complete check succeeds."
+    : `Showing ${fmt(status.listing?.files ?? 0)} matching files; this provider limited the listing to selected patterns.`;
+  return (
+    <Note severity="warning" title="Partial file listing">
+      <p>{message}</p>
+    </Note>
+  );
+}
+
+function ProviderSqsSection({
+  sqs,
+  queues,
+  go,
+}: Readonly<{
+  sqs: SqsSubscription;
+  queues: readonly SqsQueueDef[];
+  go: Go;
+}>) {
+  const queueDef = queues.find((q) => q.id === sqs.queue);
+  const queueLabel = escapeControl(queueDef?.name || sqs.queue);
+  const qStatus = sqs.queue_status ?? undefined;
+  const activity = qStatus ? describeQueueActivity(qStatus, false) : null;
+
+  return (
+    <Section title="SQS notifications">
+      <LinkRow
+        go={go}
+        page="queues"
+        id={sqs.queue}
+        label={queueLabel}
+        meta={activity ? activity.badgeLabel : "Missing queue"}
+      />
+      {!qStatus && (
+        <Note severity="warning" title="Subscribed SQS queue not found">
+          <p>Core has no SQS queue with id {escapeControl(sqs.queue)}. Select a valid queue in Settings.</p>
+        </Note>
+      )}
+      {activity?.skippedReason && (
+        <Note severity="warning" title="SQS polling skipped">
+          <p>{escapeControl(activity.skippedReason)}</p>
+        </Note>
+      )}
+      {activity && !activity.skippedReason && activity.activeFailure && (
+        <Note severity={qStatus?.alert ? "critical" : "warning"} title={activity.activeFailure.label}>
+          <p>{activity.activeFailure.description}</p>
+          {activity.lastError && <p className="under">{escapeControl(activity.lastError)}</p>}
+        </Note>
+      )}
+      <FactList
+        rows={[
+          ...(activity
+            ? [{ label: "Queue polling", value: <State tone={activity.badgeTone}>{activity.activityLabel}</State> }]
+            : []),
+          { label: "Last nudge", value: sqs.last_nudge_at ? relativeTime(sqs.last_nudge_at) : "None yet" },
+          ...(sqs.last_nudge_message
+            ? [{ label: "Last nudge message", value: <code>{escapeControl(sqs.last_nudge_message)}</code> }]
+            : []),
+        ]}
+      />
+    </Section>
+  );
+}
+
+function statusPlaceholder(readState: StatusReadState): string {
+  return readState === "loading" ? "Loading…" : "Unavailable";
+}
+
 function ProviderOverviewTab({
   provider,
   status,
   pendingReview,
   check,
+  queues,
   go,
   onOpenFiles,
   onOpenReview,
@@ -825,6 +1179,7 @@ function ProviderOverviewTab({
   status: ProviderStatus | undefined;
   pendingReview: readonly PendingFeed[];
   check: ReturnType<typeof useProviderCheck>;
+  queues: readonly SqsQueueDef[];
   go: Go;
   onOpenFiles: () => void;
   onOpenReview: () => void;
@@ -832,13 +1187,16 @@ function ProviderOverviewTab({
   const checksQuery = useProviderChecks(provider.id);
   const feedsQuery = useEntities("feeds");
 
-  const badge = providerStatusBadge(provider, status, check.progress);
+  const { statusQuery } = check;
+  const readState = statusReadState(statusQuery.isPending, statusQuery.isError);
+  const badge = providerStatusBadge(provider, status, readState, check.progress);
   const ownedFeeds = (feedsQuery.data ?? []).filter((f) => f.provider === provider.id);
   const checks = checksQuery.data?.items ?? [];
   const skipped = status?.skipped;
   const skippedCount = skippedTotal(skipped);
   const hitLimitCount = skippedLimitTotal(skipped);
   const reopenedCount = pendingReview.filter((p) => p.reopened).length;
+  const missingStatusText = statusPlaceholder(readState);
 
   return (
     <>
@@ -846,6 +1204,22 @@ function ProviderOverviewTab({
         <State tone={badge.tone}>{badge.label}</State>
         <span> · {escapeControl(provider.module ?? "—")}</span>
       </Identity>
+
+      {statusQuery.isError && (
+        <div role="alert">
+          <Note
+            severity="warning"
+            title={status ? "Could not refresh provider status" : "Could not load provider status"}
+            action={
+              <button type="button" className="text-link" onClick={check.retryStatus}>
+                Retry
+              </button>
+            }
+          >
+            <p>{errorMessage(statusQuery.error)}</p>
+          </Note>
+        </div>
+      )}
 
       {check.error && (
         <div role="alert">
@@ -871,6 +1245,27 @@ function ProviderOverviewTab({
           onDismiss={check.dismiss}
         />
       )}
+
+      {!check.ask && status?.checking && (
+        <Note
+          title="Check in progress"
+          action={
+            check.observedPollStopped ? (
+              <button type="button" className="text-link" onClick={check.retryStatus}>
+                Refresh
+              </button>
+            ) : undefined
+          }
+        >
+          <p>
+            {check.observedPollStopped
+              ? "A check is still running. Refresh to check again."
+              : "Checking this provider for new files and updates now."}
+          </p>
+        </Note>
+      )}
+
+      <PartialListingNotice status={status} />
 
       {status?.paused_until && (
         <Note severity="warning" title="Provider paused">
@@ -918,15 +1313,17 @@ function ProviderOverviewTab({
         <FactList
           rows={[
             { label: "Schedule", value: triggerSummary(provider) },
-            { label: "Next check", value: status?.next_check ? timestamp(status.next_check) : "—" },
-            { label: "Last check", value: status?.last_check ? relativeTime(status.last_check) : "—" },
+            { label: "Next check", value: formatStatusTimestamp(status, status?.next_check, readState) },
+            { label: "Last check", value: formatStatusRelative(status, status?.last_check, readState) },
             { label: "Feeds", value: fmt(ownedFeeds.length) },
             ...(pendingReview.length > 0 ? [{ label: "Pending review", value: fmt(pendingReview.length) }] : []),
             ...(skippedCount > 0 ? [{ label: "Skipped files", value: fmt(skippedCount) }] : []),
-            { label: "24h failures", value: fmt(status?.failures_24h ?? 0) },
+            { label: "24h failures", value: status ? fmt(status.failures_24h) : missingStatusText },
           ]}
         />
       </Section>
+
+      {status?.sqs && <ProviderSqsSection sqs={status.sqs} queues={queues} go={go} />}
 
       <QuickActions>
         {provider.enabled === false ? (
@@ -970,32 +1367,7 @@ function ProviderOverviewTab({
         )}
       </Section>
 
-      <Section title="Recent checks">
-        {checksQuery.error && (
-          <Note severity="warning" title="Could not load check history">
-            <p>{errorMessage(checksQuery.error)}</p>
-          </Note>
-        )}
-        {checksQuery.isPending && <p>Loading checks…</p>}
-        {checks.length === 0 && !checksQuery.isPending && !checksQuery.error && (
-          <p className="muted">No checks recorded yet.</p>
-        )}
-        {checks.length > 0 && (
-          <div className="check-history">
-            <ol>
-              {checks.slice(0, 10).map((c) => (
-                <li key={c.id}>
-                  <div className="row">
-                    <span>{relativeTime(c.t)}</span>
-                    <span className={c.ok ? "green" : "red"}>{c.ok ? "Successful" : "Failed"}</span>
-                  </div>
-                  {!c.ok && c.error && <div className="under">{escapeControl(c.error)}</div>}
-                </li>
-              ))}
-            </ol>
-          </div>
-        )}
-      </Section>
+      <ProviderCheckHistorySection providerId={provider.id} />
     </>
   );
 }
@@ -1515,13 +1887,15 @@ function probeButtonLabel(pending: boolean, poolCount: number): string {
 function ProviderFilesTab({
   provider,
   status,
+  statusError,
+  onRetryStatus,
   discoveries,
   discoveriesPending,
   discoveriesError,
   onRetryDiscoveries,
   feeds,
   bundles,
-  listsFiles,
+  listsFilesCapability,
   formatOptions,
   filesState,
   onFilesStateChange,
@@ -1531,13 +1905,15 @@ function ProviderFilesTab({
 }: Readonly<{
   provider: FeedProviderDef & { id: string };
   status: ProviderStatus | undefined;
+  statusError: unknown;
+  onRetryStatus: () => void;
   discoveries: Discoveries | undefined;
   discoveriesPending: boolean;
   discoveriesError: unknown;
   onRetryDiscoveries: () => void;
   feeds: readonly FeedDef[];
   bundles: readonly BundleDef[];
-  listsFiles: boolean;
+  listsFilesCapability: ListsFilesCapability;
   formatOptions: readonly { value: string; label: string }[];
   filesState: ProviderFilesState;
   onFilesStateChange: Dispatch<SetStateAction<ProviderFilesState>>;
@@ -1778,9 +2154,29 @@ function ProviderFilesTab({
       {hasSkipped && skippedInfo && (
         <ProviderSkippedFilesSection providerId={provider.id} statusSkipped={skippedInfo} />
       )}
-      {(listsFiles || globEntries.length > 0) && (
+      {listsFilesCapability === "loading" && (
+        <p className="muted">Loading provider status and file-listing capability…</p>
+      )}
+      {listsFilesCapability === "error" && (
+        <RetryNote
+          title="Could not load provider status"
+          error={statusError}
+          detail="File-listing capability and inclusion pattern availability could not be verified."
+          onRetry={onRetryStatus}
+        />
+      )}
+      <PartialListingNotice status={status} />
+      {listsFilesCapability === "single" && globEntries.length === 0 && (
+        <Note title="Single-file provider">
+          <p>
+            This provider serves a single fixed file rather than a browsable file listing. Prospective inclusion
+            patterns are not available.
+          </p>
+        </Note>
+      )}
+      {(listsFilesCapability === "lists" || globEntries.length > 0) && (
         <Section title="Prospective inclusion pattern">
-          {!listsFiles && (
+          {listsFilesCapability === "single" && (
             <Note severity="warning">
               <p>
                 This provider currently serves a single file and cannot list members. Clear the pattern below to
@@ -2079,6 +2475,7 @@ interface ProviderSettingsDraft {
   name?: string;
   enabled?: boolean;
   trigger?: TriggerDraft;
+  detached?: boolean;
 }
 
 interface ProviderSettingsState {
@@ -2115,11 +2512,132 @@ function isProviderDraftDirty(
   triggerInherited = false,
 ): boolean {
   return (
+    Boolean(draft.detached) ||
     (draft.name !== undefined && draft.name.trim() !== (provider.name ?? "").trim()) ||
     (draft.enabled !== undefined && draft.enabled !== (provider.enabled !== false)) ||
     isTriggerDraftDirty(provider.trigger, draft.trigger, triggerInherited) ||
-    Object.keys(draft.source ?? {}).length > 0
+    isSourceDraftDirty(draft.source)
   );
+}
+
+function readDotted(obj: Record<string, unknown>, segments: readonly string[]): unknown {
+  let cur: unknown = obj;
+  for (const seg of segments) {
+    if (!cur || typeof cur !== "object" || Array.isArray(cur) || !Object.hasOwn(cur, seg)) return undefined;
+    cur = (cur as Record<string, unknown>)[seg];
+  }
+  return cur;
+}
+
+function writeDotted(target: Record<string, unknown>, segments: readonly string[], value: unknown) {
+  let cur = target;
+  for (let i = 0; i < segments.length - 1; i++) {
+    const seg = segments[i];
+    if (!seg) return;
+    const next = cur[seg];
+    if (!next || typeof next !== "object" || Array.isArray(next)) {
+      cur[seg] = {};
+    }
+    cur = cur[seg] as Record<string, unknown>;
+  }
+  const leaf = segments.at(-1);
+  if (leaf !== undefined) cur[leaf] = structuredClone(value);
+}
+
+function materializePresetLeaves(
+  nextConfig: Record<string, unknown>,
+  inheritedConfig: Record<string, unknown>,
+  effectiveConfig: Record<string, unknown>,
+  provenance: ResolvedView["provenance"] | undefined,
+  resetSet: ReadonlySet<string>,
+) {
+  for (const [path, prov] of Object.entries(provenance ?? {})) {
+    if (!path.startsWith("config.")) continue;
+    const segments = path.slice("config.".length).split(".");
+    const topKey = segments[0];
+    if (!topKey) continue;
+    const needsPresetLeaf = prov.source === "preset" || (resetSet.has(topKey) && prov.inherited_from === "preset");
+    if (!needsPresetLeaf) continue;
+    const val = readDotted(inheritedConfig, segments) ?? readDotted(effectiveConfig, segments);
+    if (val !== undefined) writeDotted(nextConfig, segments, val);
+  }
+}
+
+function applyDetachedTrigger(
+  next: FeedProviderDef,
+  inherited: FeedProviderDef,
+  effective: FeedProviderDef,
+  provenance: ResolvedView["provenance"] | undefined,
+  resetTrigger: boolean,
+) {
+  const triggerProv = provenance?.trigger;
+  if (triggerProv?.source === "preset" || (resetTrigger && triggerProv?.inherited_from === "preset")) {
+    const presetTrigger = inherited.trigger ?? effective.trigger;
+    if (presetTrigger !== undefined) next.trigger = structuredClone(presetTrigger);
+  } else if (resetTrigger) {
+    delete next.trigger;
+  }
+}
+
+function buildDetachedProviderBase(opts: {
+  stored: FeedProviderDef;
+  inherited: FeedProviderDef;
+  effective: FeedProviderDef;
+  provenance: ResolvedView["provenance"] | undefined;
+  presetProblem: string | null | undefined;
+  resetConfig: readonly string[] | undefined;
+  resetTrigger: boolean;
+}): FeedProviderDef {
+  const { stored, inherited, effective, provenance, presetProblem, resetConfig, resetTrigger } = opts;
+  const hasPresetProvenance = Object.values(provenance ?? {}).some(
+    (p) => p.source === "preset" || p.inherited_from === "preset",
+  );
+  if (presetProblem && !hasPresetProvenance) {
+    const next: FeedProviderDef = { ...stored, preset: null, config: structuredClone(asRecord(effective.config)) };
+    if (effective.trigger !== undefined) next.trigger = structuredClone(effective.trigger);
+    return next;
+  }
+
+  const resetSet = new Set(resetConfig ?? []);
+  const nextConfig = structuredClone(asRecord(stored.config));
+  for (const key of resetSet) Reflect.deleteProperty(nextConfig, key);
+  materializePresetLeaves(nextConfig, asRecord(inherited.config), asRecord(effective.config), provenance, resetSet);
+
+  const next: FeedProviderDef = { ...stored, preset: null, config: nextConfig };
+  applyDetachedTrigger(next, inherited, effective, provenance, resetTrigger);
+  return next;
+}
+
+function buildProviderSaveBody(opts: {
+  baseStored: FeedProviderDef;
+  liveInherited: FeedProviderDef;
+  activeProvider: FeedProviderDef;
+  resolved: ResolvedView;
+  draft: ProviderSettingsDraft;
+  triggerDirty: boolean;
+}): FeedProviderDef {
+  const { baseStored, liveInherited, activeProvider, resolved, draft, triggerDirty } = opts;
+  const saveTarget = draft.detached
+    ? buildDetachedProviderBase({
+        stored: baseStored,
+        inherited: liveInherited,
+        effective: activeProvider,
+        provenance: resolved.provenance,
+        presetProblem: resolved.preset_problem,
+        resetConfig: draft.source?.resetConfig,
+        resetTrigger: Boolean(draft.trigger?.resetToDefault),
+      })
+    : baseStored;
+  const sourceForApply = draft.detached && draft.source ? { ...draft.source, resetConfig: undefined } : (draft.source ?? {});
+  const mine = applySource(saveTarget, sourceForApply);
+  if (draft.name !== undefined) mine.name = draft.name.trim();
+  if (draft.enabled !== undefined) mine.enabled = draft.enabled;
+  if (draft.trigger?.resetToDefault && !draft.detached) {
+    delete mine.trigger;
+  } else if (triggerDirty && !(draft.detached && draft.trigger?.resetToDefault)) {
+    mine.trigger = buildProviderTrigger(activeProvider.trigger, draft.trigger);
+  }
+  return mine;
 }
 
 function ProviderSettingsForm({
@@ -2128,30 +2646,42 @@ function ProviderSettingsForm({
   settingsState,
   onSettingsStateChange,
   onReload,
+  onSourceEdited,
 }: Readonly<{
   provider: FeedProviderDef & { id: string };
   resolved: ResolvedView;
   settingsState: ProviderSettingsState;
   onSettingsStateChange: Dispatch<SetStateAction<ProviderSettingsState>>;
   onReload: () => Promise<unknown>;
+  onSourceEdited: () => void;
 }>) {
   const qc = useQueryClient();
   const { notify } = useLiveSession();
   const saveProvider = useSaveEntity("feed-providers");
   const queuesQuery = useEntities("sqs-queues");
+  const proxiesQuery = useEntities("proxies");
+  const storesQuery = useEntities("trust-stores");
+  const secretsQuery = useSecrets();
+  const [nestedReq, setNestedReq] = useState<Dependency | null>(null);
 
   const liveEffective = useMemo(
     () => ({ ...provider, ...asProviderDef(resolved.effective, provider) }),
     [provider, resolved.effective],
   );
   const liveStored = useMemo(() => asProviderDef(resolved.stored, provider), [provider, resolved.stored]);
+  const liveInherited = useMemo(() => asProviderDef(resolved.inherited, {}), [resolved.inherited]);
 
   const { editSnapshot, draft, saveError, serverErrors, conflict } = settingsState;
 
   const activeProvider = editSnapshot?.effective ?? liveEffective;
   const activeStored = editSnapshot?.base.stored ?? liveStored;
-  const triggerInherited = Boolean(activeProvider.preset && activeStored.trigger === undefined);
-  const canResetTriggerToPreset = Boolean(activeProvider.preset && !triggerInherited);
+  const detached = Boolean(draft.detached);
+  const triggerInherited = Boolean(activeProvider.preset && !detached && activeStored.trigger === undefined);
+  const canResetTriggerToPreset = Boolean(activeProvider.preset && !detached && !triggerInherited);
+  const proxiesConfirmed = proxiesQuery.isSuccess;
+  const secretsConfirmed = secretsQuery.isSuccess;
+  const storesConfirmed = storesQuery.isSuccess;
+  const queuesConfirmed = queuesQuery.isSuccess;
 
   const name = draft.name ?? activeProvider.name ?? "";
   const enabled = draft.enabled ?? activeProvider.enabled !== false;
@@ -2203,117 +2733,153 @@ function ProviderSettingsForm({
     void qc.invalidateQueries({ queryKey: qk.config("feed-providers") });
   }
 
+  async function handleSaveFailure(e: unknown, base: IntentBaseline<FeedProviderDef>, mine: FeedProviderDef) {
+    if (e instanceof IntentConflictError) {
+      onSettingsStateChange((prev) => ({
+        ...prev,
+        conflict: nextIntentConflict(prev.conflict, {
+          current: e.current,
+          currentStored: e.currentStored as FeedProviderDef,
+          currentRevision: e.currentRevision,
+          fields: e.fields,
+        }),
+      }));
+      return;
+    }
+    if (isIntentChangedError(e)) {
+      const latest = await fetchProviderResolved(provider.id).catch(() => null);
+      onSettingsStateChange((prev) => ({
+        ...prev,
+        conflict: resolveIntentChangedConflict({
+          kind: "provider",
+          base,
+          mine,
+          latest,
+          fallbackView: resolved,
+          prev: prev.conflict,
+        }),
+      }));
+      return;
+    }
+    const feedback = mapWriteError(e);
+    patchSettings({
+      serverErrors: Object.keys(feedback.fields).length > 0 ? feedback.fields : {},
+      saveError: feedback.message,
+    });
+  }
+
   async function handleSave(reviewed: IntentConflict<FeedProviderDef> | null) {
     patchSettings({ saveError: "", serverErrors: {} });
-    if (triggerDirty) {
-      const errs = validateTriggerDraft(activeProvider.trigger, draft.trigger);
-      if (Object.keys(errs).length > 0) {
-        patchSettings({
-          serverErrors: errs,
-          saveError: Object.values(errs)[0] ?? "Fix the highlighted schedule settings.",
-        });
-        return;
-      }
+    const validationErrors: Record<string, string> = {
+      ...validateProviderSourceDraft(activeProvider.module, activeProvider, draft.source ?? {}, {
+        requireFields: false,
+        proxies: proxiesQuery.data,
+        proxiesConfirmed,
+      }),
+      ...(triggerDirty ? validateTriggerDraft(activeProvider.trigger, draft.trigger) : {}),
+    };
+    if (Object.keys(validationErrors).length > 0) {
+      patchSettings({
+        serverErrors: validationErrors,
+        saveError: Object.values(validationErrors)[0] ?? "Fix the highlighted settings.",
+      });
+      return;
     }
     const base = editSnapshot?.base ?? { stored: liveStored, revision: resolved.revision ?? null };
     let mine: FeedProviderDef;
     try {
-      mine = applySource(base.stored, draft.source ?? {});
-      if (draft.name !== undefined) mine.name = draft.name.trim();
-      if (draft.enabled !== undefined) mine.enabled = draft.enabled;
-      if (draft.trigger?.resetToDefault) {
-        delete mine.trigger;
-      } else if (triggerDirty) {
-        mine.trigger = buildProviderTrigger(activeProvider.trigger, draft.trigger);
-      }
+      mine = buildProviderSaveBody({ baseStored: base.stored, liveInherited, activeProvider, resolved, draft, triggerDirty });
     } catch (e) {
-      const feedback = mapWriteError(e);
-      patchSettings({ saveError: feedback.message });
+      patchSettings({ saveError: mapWriteError(e).message });
       return;
     }
     try {
+      const sourceEdited =
+        isSourceDraftDirty(draft.source) ||
+        Boolean(draft.detached) ||
+        (draft.enabled === true && activeProvider.enabled === false);
       await saveProvider.mutateAsync({
         id: provider.id,
         body: mine,
         compose: () => composeProviderSettingsSave(provider.id, base, mine, reviewed),
       });
+      if (sourceEdited) onSourceEdited();
       resetForm();
       notify("Provider saved");
     } catch (e) {
-      if (e instanceof IntentConflictError) {
-        onSettingsStateChange((prev) => ({
-          ...prev,
-          conflict: nextIntentConflict(prev.conflict, {
-            current: e.current,
-            currentStored: e.currentStored as FeedProviderDef,
-            currentRevision: e.currentRevision,
-            fields: e.fields,
-          }),
-        }));
-        return;
-      }
-      if (isIntentChangedError(e)) {
-        const latest = await fetchProviderResolved(provider.id).catch(() => null);
-        onSettingsStateChange((prev) => ({
-          ...prev,
-          conflict: resolveIntentChangedConflict({
-            kind: "provider",
-            base,
-            mine,
-            latest,
-            fallbackView: resolved,
-            prev: prev.conflict,
-          }),
-        }));
-        return;
-      }
-      const feedback = mapWriteError(e);
-      patchSettings({
-        serverErrors: Object.keys(feedback.fields).length > 0 ? feedback.fields : {},
-        saveError: feedback.message,
-      });
+      await handleSaveFailure(e, base, mine);
     }
   }
 
   return (
-    <InlineEdit
-      dirty={dirty}
-      error={saveError}
-      cancel={resetForm}
-      apply={() => handleSave(null)}
-      footerNote={
-        conflict && (
-          <EntityConflictBanner
-            title={conflict.count > 1 ? "Feed provider changed again elsewhere" : "Feed provider changed elsewhere"}
-            message={formatConflictMessage("provider", conflict.fields, conflict.count)}
-            busy={saveProvider.isPending}
-            onReload={handleReload}
-            onOverwrite={() =>
-              void handleSave(conflict).catch((err: unknown) => patchSettings({ saveError: errorMessage(err) }))
-            }
-          />
-        )
-      }
-    >
-      <label className="field">
-        <span>Name</span>
-        <input value={name} maxLength={100} onChange={(e) => updateDraft((d) => ({ ...d, name: e.target.value }))} />
-      </label>
-      <Toggle label="Enabled" value={enabled} onChange={(v) => updateDraft((d) => ({ ...d, enabled: v }))} />
-      <ProviderSource
-        provider={activeProvider}
-        draft={draft.source ?? {}}
-        onChange={(source) => updateDraft((d) => ({ ...d, source }))}
-      />
-      <ProviderTriggerEditor
-        saved={activeProvider.trigger}
-        draft={draft.trigger ?? {}}
-        queues={queuesQuery.data ?? []}
-        onChange={(trigger) => updateDraft((d) => ({ ...d, trigger }))}
-        fieldErrors={triggerFieldErrors}
-        canResetToPreset={canResetTriggerToPreset}
-      />
-    </InlineEdit>
+    <>
+      <InlineEdit
+        dirty={dirty}
+        error={saveError}
+        cancel={resetForm}
+        apply={() => handleSave(null)}
+        footerNote={
+          conflict && (
+            <EntityConflictBanner
+              title={conflict.count > 1 ? "Feed provider changed again elsewhere" : "Feed provider changed elsewhere"}
+              message={formatConflictMessage("provider", conflict.fields, conflict.count)}
+              busy={saveProvider.isPending}
+              onReload={handleReload}
+              onOverwrite={() =>
+                void handleSave(conflict).catch((err: unknown) => patchSettings({ saveError: errorMessage(err) }))
+              }
+            />
+          )
+        }
+      >
+        <ProviderPresetSection
+          provider={activeProvider}
+          detached={detached}
+          deps={{
+            presetProblem: resolved.preset_problem,
+            secrets: secretsQuery.data ?? [],
+            secretsConfirmed,
+            proxies: proxiesQuery.data ?? [],
+            proxiesConfirmed,
+            stores: storesQuery.data ?? [],
+            storesConfirmed,
+            queues: queuesQuery.data ?? [],
+            queuesConfirmed,
+          }}
+          onDetach={() => updateDraft((d) => ({ ...d, detached: true }))}
+          onKeepPreset={() => updateDraft((d) => ({ ...d, detached: false }))}
+        />
+        <label className="field">
+          <span>Name</span>
+          <input value={name} maxLength={100} onChange={(e) => updateDraft((d) => ({ ...d, name: e.target.value }))} />
+        </label>
+        <Toggle label="Enabled" value={enabled} onChange={(v) => updateDraft((d) => ({ ...d, enabled: v }))} />
+        <ProviderSource
+          provider={activeProvider}
+          draft={draft.source ?? {}}
+          fieldErrors={serverErrors}
+          onOpenNested={setNestedReq}
+          inheritance={{
+            presetId: presetIdOf(activeProvider.preset),
+            storedConfig: asRecord(activeStored.config),
+            inheritedConfig: asRecord(liveInherited.config),
+            provenance: resolved.provenance,
+            detached,
+          }}
+          onChange={(source) => updateDraft((d) => ({ ...d, source }))}
+        />
+        <ProviderTriggerEditor
+          saved={activeProvider.trigger}
+          draft={draft.trigger ?? {}}
+          queues={queuesQuery.data ?? []}
+          onOpenNested={setNestedReq}
+          onChange={(trigger) => updateDraft((d) => ({ ...d, trigger }))}
+          fieldErrors={triggerFieldErrors}
+          canResetToPreset={canResetTriggerToPreset}
+        />
+      </InlineEdit>
+      <NestedCreateDialog request={nestedReq} onClose={() => setNestedReq(null)} />
+    </>
   );
 }
 
@@ -2322,12 +2888,14 @@ function ProviderSettingsTab({
   settingsState,
   onSettingsStateChange,
   onClearDrafts,
+  onSourceEdited,
   go,
 }: Readonly<{
   provider: FeedProviderDef & { id: string };
   settingsState: ProviderSettingsState;
   onSettingsStateChange: Dispatch<SetStateAction<ProviderSettingsState>>;
   onClearDrafts: () => void;
+  onSourceEdited: () => void;
   go: Go;
 }>) {
   const { notify } = useLiveSession();
@@ -2368,6 +2936,7 @@ function ProviderSettingsTab({
           settingsState={settingsState}
           onSettingsStateChange={onSettingsStateChange}
           onReload={() => resolvedQuery.refetch()}
+          onSourceEdited={onSourceEdited}
         />
       )}
 
@@ -2390,6 +2959,14 @@ function ProviderSettingsTab({
   );
 }
 
+function listsFilesCapabilityOf(
+  status: ProviderStatus | undefined,
+  isError: boolean,
+): ListsFilesCapability {
+  if (status !== undefined) return status.lists_files ? "lists" : "single";
+  return isError ? "error" : "loading";
+}
+
 export function LiveProviderInspector({
   providerId,
   tab,
@@ -2406,6 +2983,7 @@ export function LiveProviderInspector({
   const providersQuery = useEntities("feed-providers");
   const feedsQuery = useEntities("feeds");
   const bundlesQuery = useEntities("bundles");
+  const queuesQuery = useEntities("sqs-queues");
   const modulesQuery = useDownloadModules();
 
   const [filesState, setFilesState] = useState<ProviderFilesState>(initialProviderFilesState);
@@ -2418,7 +2996,7 @@ export function LiveProviderInspector({
   const statusQuery = check.statusQuery;
   const discoveriesQuery = useProviderDiscoveries(providerId, Boolean(provider));
   const mod = modulesQuery.data?.find((m) => m.id === provider?.module);
-  const listsFiles = statusQuery.data?.lists_files ?? false;
+  const listsFilesCapability = listsFilesCapabilityOf(statusQuery.data, statusQuery.isError);
   const allowedFormats = useMemo(
     () => moduleFormats(mod).map((value) => ({ value, label: feedFormatLabel(value) })),
     [mod],
@@ -2468,6 +3046,7 @@ export function LiveProviderInspector({
             status={statusQuery.data}
             pendingReview={pendingReview}
             check={check}
+            queues={queuesQuery.data ?? []}
             go={go}
             onOpenFiles={() => setTab("Files")}
             onOpenReview={() => {
@@ -2484,13 +3063,15 @@ export function LiveProviderInspector({
             key={provider.id}
             provider={provider}
             status={statusQuery.data}
+            statusError={statusQuery.error}
+            onRetryStatus={check.retryStatus}
             discoveries={discoveriesQuery.data}
             discoveriesPending={discoveriesQuery.isPending}
             discoveriesError={discoveriesQuery.error}
             onRetryDiscoveries={() => void discoveriesQuery.refetch()}
             feeds={feedsQuery.data ?? []}
             bundles={bundlesQuery.data ?? []}
-            listsFiles={listsFiles}
+            listsFilesCapability={listsFilesCapability}
             formatOptions={allowedFormats}
             filesState={filesState}
             onFilesStateChange={setFilesState}
@@ -2512,6 +3093,7 @@ export function LiveProviderInspector({
               setSettingsState(initialProviderSettingsState());
               setFilesState(initialProviderFilesState());
             }}
+            onSourceEdited={check.notifySourceEdited}
             go={go}
           />
         ),

@@ -1047,7 +1047,7 @@ async function installLiveCoreStub(
       if (!provider) return json(404, { error: { code: "not_found", message: "provider not found" } });
       return json(200, { stored: provider, effective: provider, inherited: {}, revision: `rev-provider-${id}` });
     }
-    if (apiPath === "/sqs-queues" || apiPath === "/secrets") {
+    if (apiPath === "/sqs-queues" || apiPath === "/sqs-queue-status" || apiPath === "/secrets") {
       return json(200, { items: [], next_cursor: null });
     }
     if (apiPath === "/feed-presets" || apiPath === "/feed-formats" || apiPath === "/download-modules" || apiPath === "/browser-lists" || apiPath === "/safety-findings") {

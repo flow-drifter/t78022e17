@@ -253,6 +253,7 @@ describe("live provider check and bundle build status reporting (#1092)", () => 
 
   it("queues a provider check while one is running, keeps queued distinct from in progress, and shows completion automatically", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.setSystemTime(new Date("2026-12-19T15:05:00Z"));
     let status = makeProviderStatus({
       checking: true,
       last_check: "2026-12-19T15:00:00Z",

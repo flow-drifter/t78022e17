@@ -77,6 +77,12 @@ import { DailySummariesSection, FeedHistoryTab, FeedPendingUpdateBanner } from "
 import { FeedSettingsTab } from "./feed-settings";
 import { bundleTakesFeedRuleType, LivePermanentRule, type PermanentRuleType } from "./permanent-rule";
 import { useLiveSession } from "./provider";
+import {
+  InstallPresetPanel,
+  PresetInstallOutcomeBanner,
+  presetInstallToastMessage,
+  type PresetInstallOutcome,
+} from "./provider-presets";
 import { shouldSelectLiveRow } from "./resources";
 import { LiveStartTrial } from "./trials";
 import { mapWriteError } from "./write-feedback";
@@ -442,7 +448,9 @@ export function LiveFeedsPage({
 }>) {
   const feedsQuery = useEntities("feeds");
   const statusesQuery = useFeedStatuses();
+  const { notify } = useLiveSession();
   const [filter, setFilter] = useState<"all" | "provider" | "manual" | "held">("all");
+  const [presetOutcome, setPresetOutcome] = useState<PresetInstallOutcome | null>(null);
 
   const feeds = feedsQuery.data ?? [];
   const statuses = useMemo(
@@ -494,9 +502,22 @@ export function LiveFeedsPage({
             { value: "held", label: "Held / rejected" },
           ]}
         />
+        <InstallPresetPanel
+          onInstalled={(outcome) => {
+            setPresetOutcome(outcome);
+            notify(presetInstallToastMessage(outcome));
+          }}
+        />
         <CreateManualFeedPanel go={go} />
         <ImportFeedPanel go={go} />
       </div>
+      {presetOutcome && (
+        <PresetInstallOutcomeBanner
+          outcome={presetOutcome}
+          go={go}
+          onDismiss={() => setPresetOutcome(null)}
+        />
+      )}
       <div className="grid-scroll">
         <table aria-label="Feeds" className="grid feeds">
           <thead>

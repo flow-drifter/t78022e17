@@ -252,7 +252,7 @@ export function Choice({
           <Select.Popup className="popup choices">
             <Select.List>
               {items.map((opt) => {
-                const reason = unavailable?.(opt.value);
+                const reason = opt.value === "$create" ? undefined : unavailable?.(opt.value);
                 return (
                   <Select.Item className="option" key={opt.value} value={opt.value} disabled={!!reason}>
                     <Select.ItemText>{opt.label}</Select.ItemText>

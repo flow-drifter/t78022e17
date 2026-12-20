@@ -4,7 +4,7 @@ import type { FeedProviderDef, SqsQueueDef } from "@/api/types";
 import { nextRuns } from "@/lib/cron";
 import { CHECK_TRIGGER } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { Choice, Note } from "../../console/primitives";
+import { Choice, Note, type Dependency } from "../../console/primitives";
 import { timestamp } from "../../console/time";
 import { parseCoreDuration } from "./feed-settings";
 
@@ -319,6 +319,7 @@ export function ProviderTriggerEditor({
   showKindSwitchNotice = true,
   canResetToPreset = false,
   queueAction,
+  onOpenNested,
 }: Readonly<{
   saved: FeedProviderDef["trigger"] | undefined;
   draft: TriggerDraft;
@@ -328,6 +329,7 @@ export function ProviderTriggerEditor({
   showKindSwitchNotice?: boolean;
   canResetToPreset?: boolean;
   queueAction?: ReactNode;
+  onOpenNested?: (request: Dependency) => void;
 }>) {
   const eff = resolveTriggerDraft(saved, draft);
   const switchNotice =
@@ -465,6 +467,7 @@ export function ProviderTriggerEditor({
               value={eff.queue}
               inherited="Select a queue"
               options={queueOptions}
+              create={onOpenNested ? { page: "queues", open: onOpenNested } : undefined}
               onChange={(v) => patch({ queue: v })}
             />
             {queueErr && (
