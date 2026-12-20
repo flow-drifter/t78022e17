@@ -250,7 +250,7 @@ function readSettingValue(view: SettingsView, path: string): string | boolean {
     case "feeds.max_download_mib":
       return String(s.feeds?.max_download_mib ?? 256);
     case "feeds.max_per_provider":
-      return String(s.feeds?.max_per_provider ?? 50);
+      return String(s.feeds?.max_per_provider ?? 100);
     case "firewall.grace_s":
       return String(s.firewall?.grace_s ?? 120);
     case "dnssec.audit.enabled":
@@ -641,7 +641,7 @@ function FeedLimitsSection({ ctx }: Readonly<{ ctx: SettingsFormCtx }>) {
             inline
             label="Feeds per provider"
             help="Maximum number of feeds created under a single provider (1 to 1000)."
-            baseline="50"
+            baseline="100"
             reset={ctx.resetAction("feeds.max_per_provider")}
           >
             <SettingInput

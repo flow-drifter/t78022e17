@@ -8511,7 +8511,7 @@
             "type": "integer"
           },
           "max_per_provider": {
-            "default": 50,
+            "default": 100,
             "description": "The most feeds one feed provider may have.",
             "format": "uint32",
             "minimum": 0,
@@ -21110,7 +21110,7 @@
             "$ref": "#/components/schemas/FeedsSettings",
             "default": {
               "max_download_mib": 256,
-              "max_per_provider": 50
+              "max_per_provider": 100
             }
           },
           "firewall": {
@@ -21617,7 +21617,7 @@
               "max_per_provider": {
                 "anyOf": [
                   {
-                    "default": 50,
+                    "default": 100,
                     "description": "The most feeds one feed provider may have.",
                     "format": "uint32",
                     "minimum": 0,

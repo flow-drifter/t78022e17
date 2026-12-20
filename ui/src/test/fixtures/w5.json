@@ -28484,7 +28484,7 @@
    "resolver": "system",
    "feeds": {
     "max_download_mib": 256,
-    "max_per_provider": 50
+    "max_per_provider": 100
    },
    "lookups": {
     "verdict_delta_s": 300
@@ -28683,7 +28683,7 @@
     "resolver": "system",
     "feeds": {
      "max_download_mib": 256,
-     "max_per_provider": 50
+     "max_per_provider": 100
     },
     "lookups": {
      "verdict_delta_s": 300
@@ -28813,7 +28813,7 @@
    "resolver": "system",
    "feeds": {
     "max_download_mib": 256,
-    "max_per_provider": 50
+    "max_per_provider": 100
    },
    "lookups": {
     "verdict_delta_s": 300
@@ -28952,7 +28952,7 @@
    "resolver": "system",
    "feeds": {
     "max_download_mib": 256,
-    "max_per_provider": 50
+    "max_per_provider": 100
    },
    "lookups": {
     "verdict_delta_s": 300
@@ -29074,7 +29074,7 @@
    "resolver": "system",
    "feeds": {
     "max_download_mib": 256,
-    "max_per_provider": 50
+    "max_per_provider": 100
    },
    "lookups": {
     "verdict_delta_s": 300
@@ -29218,7 +29218,7 @@
    "resolver": "system",
    "feeds": {
     "max_download_mib": 256,
-    "max_per_provider": 50
+    "max_per_provider": 100
    },
    "lookups": {
     "verdict_delta_s": 300
@@ -30864,7 +30864,7 @@
    "resolver": "system",
    "feeds": {
     "max_download_mib": 256,
-    "max_per_provider": 50
+    "max_per_provider": 100
    },
    "lookups": {
     "verdict_delta_s": 300

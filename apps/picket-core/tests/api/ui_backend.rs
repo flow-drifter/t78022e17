@@ -682,7 +682,7 @@ async fn stored_settings_restart_marks_and_staleness() {
         &c,
         Method::PUT,
         "/settings",
-        json!({"feeds": {"max_per_provider": 50}}),
+        json!({"feeds": {"max_per_provider": 100}}),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{v}");

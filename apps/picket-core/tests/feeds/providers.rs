@@ -2210,7 +2210,7 @@ async fn feed_count(c: &Core) -> i64 {
 /// restores.
 #[tokio::test(flavor = "multi_thread")]
 async fn auto_created_feeds_stay_within_the_feed_limit() {
-    const LIMIT: i64 = 1024;
+    const LIMIT: i64 = 2048;
     let c = core_with(None, Some(json!({"feeds": {"max_per_provider": 50}}))).await;
     let have = feed_count(&c).await;
     // Two slots left.
