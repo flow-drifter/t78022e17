@@ -1,7 +1,8 @@
 // The tests' stand-in for core's profiles and edges with live defaults (test/local-core.ts) holds
 // the defaults core's document states.
 import { describe, expect, it } from "vitest";
-import { schemaDefault } from "@/lib/provenance";
+import { openapiRoot } from "@/lib/openapi";
+import { defaultAt, schemaDefault } from "@/lib/provenance";
 import { edgeIntentView, edgeRetentionH, edgeView, profileIntentView, profileView } from "./local-core";
 
 const without = (v: unknown, keys: string[]) => Object.fromEntries(Object.entries(v as Record<string, unknown>).filter(([k]) => !keys.includes(k)));
@@ -12,7 +13,7 @@ describe("core's profiles and edges for the tests (#71)", () => {
     // Core leaves out a blocked reply's addresses where there are none; the document states them null.
     profile.block_response = without(profile.block_response, ["ipv4", "ipv6"]);
     expect(profileIntentView({ id: "p" }).inherited).toEqual(profile);
-    const edge = schemaDefault("EdgeDef") as Record<string, Record<string, unknown>>;
+    const edge = defaultAt({ $ref: "#/components/schemas/EdgeDef" }, openapiRoot) as Record<string, Record<string, unknown>>;
     const inherited = edgeIntentView({ id: "e" }).inherited as Record<string, Record<string, unknown>>;
     for (const k of ["auto_update", "bundle_budget_mib", "overlay_budget_mib", "verdict_budget_mib", "cache", "limits"]) expect(inherited[k], k).toEqual(edge[k]);
     expect(inherited.firewall).toEqual({ ack_wait_ms: edge.firewall!.ack_wait_ms });

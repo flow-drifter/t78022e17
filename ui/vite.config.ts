@@ -2,6 +2,7 @@
 import path from "node:path";
 import { defineConfig, normalizePath, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
+import { schemaDefaults } from "./build/schema-defaults.ts";
 import { consoleFixtures, consoleTestFixtures } from "./demo/console.ts";
 import { coreProxy, coreTarget } from "./dev/core-proxy.ts";
 
@@ -27,6 +28,7 @@ const liveIsolation: Plugin = {
       if (
         file.startsWith(root + "/src/test/") ||
         file.startsWith(root + "/dev/") ||
+        file === root + "/src/api/openapi.json" ||
         /\/demo\/|\/console\/(model|catalog)\.ts$|\/console\/app\.tsx$|\/test\/fixtures\/|virtual:review-data/.test(
           file,
         )
@@ -43,6 +45,7 @@ export default defineConfig(({ command, mode, isPreview }) => {
   const isLive = !isDemo && !isTest;
   const plugins = [
     react(),
+    schemaDefaults,
     ...(isDemo ? [consoleFixtures, demoHtmlEntry] : []),
     ...(isTest ? [consoleTestFixtures] : []),
     ...(isLive ? [liveIsolation] : []),

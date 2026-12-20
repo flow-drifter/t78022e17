@@ -5,9 +5,9 @@
 // from it": honest about the value in effect, and all the document can tell. The managed and
 // preset sources are an object's own rules and stay with its feature, as does leaving out a field
 // whose default is a reference to another object rather than a setting.
+import defaultsRoot from "virtual:schema-defaults";
 import { deepEqual } from "./merge";
-import { openapiRoot } from "./openapi";
-import { classify, clone, type JSONSchema, type SchemaRoot } from "./schema";
+import { classify, clone, resolveRef, type JSONSchema, type SchemaRoot } from "./schema";
 
 /** A field inside a schema: `"log"`, `"block_response.ttl"`, or its keys as a list. */
 export type FieldPath = string | readonly string[];
@@ -88,7 +88,12 @@ const cache = new Map<string, unknown>();
  */
 export function schemaDefault(component: string, path: FieldPath = []): unknown {
   const id = `${component}\n${keys(path).join("\n")}`;
-  if (!cache.has(id)) cache.set(id, defaultAt({ $ref: `#/components/schemas/${component}` }, openapiRoot, path));
+  if (!cache.has(id)) {
+    const ref = `#/components/schemas/${component}`;
+    // The build includes only the components named in ui/build/schema-defaults.ts.
+    if (resolveRef(ref, defaultsRoot) === undefined) throw new Error(`the build includes no defaults for ${component}`);
+    cache.set(id, defaultAt({ $ref: ref }, defaultsRoot, path));
+  }
   return clone(cache.get(id));
 }
 
