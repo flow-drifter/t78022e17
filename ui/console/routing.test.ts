@@ -68,6 +68,17 @@ describe("console routes, links, and icon registry", () => {
     }
   });
 
+  it("distinguishes implicit, closed and selected evidence copies and prefers the path", () => {
+    const pathname = "/alerts/42/evidence";
+    const search = "?copy=none";
+    expect(readLiveRoute({ pathname, search: "" })).not.toHaveProperty("copy");
+    const closed = readLiveRoute({ pathname, search });
+    expect(closed.copy).toBeNull();
+    expect(livePathOf(closed)).toBe(pathname + search);
+    expect(readLiveRoute({ pathname: pathname + "/record-1", search }).copy).toBe("record-1");
+    expect(readLiveRoute({ pathname: "/alerts/42", search })).not.toHaveProperty("copy");
+  });
+
   it("round-trips live routes across all pages, tabs, encoded IDs, and search, and rejects unknown or Object.prototype keys", () => {
     expect(readLiveRoute({ pathname: "/", search: "" })).toEqual({ page: "overview", search: "" });
     expect(readLiveRoute({ pathname: "/alerts///", search: "?q=edge+offline" })).toEqual({
