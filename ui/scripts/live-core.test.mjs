@@ -1360,6 +1360,7 @@ async function assertSessionExpiredAccessible(page, forbiddenCheck) {
 
 async function holdStartupScripts(page) {
   let heldCount = 0;
+  let released = false;
   let resolveFirstHeld;
   const firstHeld = new Promise((resolve) => {
     resolveFirstHeld = resolve;
@@ -1368,18 +1369,27 @@ async function holdStartupScripts(page) {
   const gate = new Promise((resolve) => {
     releaseGate = resolve;
   });
-  const handler = async (route) => {
+  const pending = [];
+  const handler = (route) => {
+    if (released) {
+      const done = route.continue();
+      pending.push(done);
+      return done;
+    }
     heldCount += 1;
     resolveFirstHeld();
-    await gate;
-    await route.continue();
+    const done = gate.then(() => route.continue());
+    pending.push(done);
+    return done;
   };
   await page.route("**/assets/*.js", handler);
   return {
     firstHeld,
     count: () => heldCount,
     release: async () => {
+      released = true;
       releaseGate();
+      await Promise.all(pending);
       await page.unroute("**/assets/*.js", handler);
     },
   };
@@ -1533,14 +1543,14 @@ test("session expiry dismisses open dialogs and preserves drafts, multi-tab repl
   await profilesTab.waitForFunction(() => !document.querySelector(".live-status"));
 
   // Subsequent protected read on profilesTab succeeds under the replacement session.
-  const clientsRead = profilesTab.waitForResponse(
+  const devicesRead = profilesTab.waitForResponse(
     (res) =>
       res.request().method() === "GET" &&
-      new URL(res.url()).pathname === "/api/ui/v1/clients" &&
+      new URL(res.url()).pathname === "/api/ui/v1/devices" &&
       res.status() === 200,
   );
-  await profilesTab.getByRole("link", { name: /^Clients/ }).first().click();
-  await clientsRead;
+  await profilesTab.getByRole("link", { name: /^Client Devices/ }).first().click();
+  await devicesRead;
   await profilesTab.getByRole("heading", { name: "Client Devices" }).waitFor();
   await profilesTab.close();
 
