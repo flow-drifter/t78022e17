@@ -3697,3 +3697,465 @@ test("touch sign-in restores the provider draft without restoring the nested sec
     assert.deepEqual(live.requests.filter((r) => /^(POST|PUT|DELETE) \/(feed-providers|secrets)/.test(r)), []);
   }
 });
+
+/**
+ * Verifies a `.grid.records` table keeps row 1 unobstructed and hit-testable before scrolling
+ * past the header, and keeps the column header visible, uncovered, and properly aligned while
+ * scrolling through rows.
+ */
+async function assertRecordTableRow1Unobstructed(table, { expectTools, label }) {
+  const before = await table.evaluate((tbl, hasTools) => {
+    const scrollers = [tbl.closest(".grid-scroll"), tbl.closest(".tab-body"), tbl.closest(".panel-body")].filter(Boolean);
+    const scroller = scrollers.find((el) => el.scrollHeight > el.clientHeight + 2) ?? scrollers[0] ?? null;
+    if (scroller) {
+      // Bring a lower-page table (such as Safety findings) into view without scrolling past its header.
+      const scR = scroller.getBoundingClientRect();
+      const tblR = tbl.getBoundingClientRect();
+      if (tblR.top + 80 > scR.bottom) {
+        const offsetInScroller = tblR.top - scR.top + scroller.scrollTop;
+        scroller.scrollTop = Math.max(0, offsetInScroller - 60);
+      }
+    }
+    const th = tbl.querySelector("thead th");
+    const firstRow = tbl.querySelector("tbody tr");
+    const firstTd = firstRow.querySelector("td");
+    const target = firstRow.querySelector("input, button, a") ?? firstTd;
+    const thR = th.getBoundingClientRect();
+    const tdR = firstTd.getBoundingClientRect();
+    const tR = target.getBoundingClientRect();
+    const hitCell = document.elementFromPoint(tdR.left + Math.min(18, tdR.width / 2), tdR.top + tdR.height / 2);
+    const hitTarget = document.elementFromPoint(tR.left + tR.width / 2, tR.top + tR.height / 2);
+    const tools = hasTools ? tbl.closest(".feed-records")?.querySelector(":scope > .record-tools") : null;
+    const toolsR = tools?.getBoundingClientRect() ?? null;
+    return {
+      thTopCss: getComputedStyle(th).top,
+      overlapPx: thR.bottom - tdR.top,
+      thBelowTools: toolsR ? thR.top - toolsR.bottom : null,
+      hitCellInRow: Boolean(hitCell && firstRow.contains(hitCell)),
+      hitCellInTh: Boolean(hitCell?.closest("th")),
+      hitTargetInTarget: Boolean(hitTarget && (hitTarget === target || target.contains(hitTarget))),
+      hitTargetInTh: Boolean(hitTarget?.closest("th")),
+      canScroll: Boolean(scroller && scroller.scrollHeight > scroller.clientHeight + 2),
+    };
+  }, expectTools);
+
+  assert.ok(before.overlapPx <= 0.5, `${label}: header overlaps row 1 by ${before.overlapPx.toFixed(1)}px (top=${before.thTopCss})`);
+  assert.ok(!before.hitCellInTh && before.hitCellInRow, `${label}: row 1 cell hit test missed row (${JSON.stringify(before)})`);
+  assert.ok(!before.hitTargetInTh && before.hitTargetInTarget, `${label}: row 1 control hit test intercepted (${JSON.stringify(before)})`);
+  if (before.thBelowTools !== null) {
+    assert.ok(before.thBelowTools >= -1, `${label}: header starts above .record-tools (${before.thBelowTools.toFixed(1)}px)`);
+  }
+  return before.canScroll;
+}
+
+async function assertRecordTableStickyOnScroll(table, { expectTools, label }) {
+  const after = await table.evaluate((tbl, hasTools) => {
+    const scrollers = [tbl.closest(".grid-scroll"), tbl.closest(".tab-body"), tbl.closest(".panel-body")].filter(Boolean);
+    const scroller = scrollers.find((el) => el.scrollHeight > el.clientHeight + 2);
+    const scR = scroller.getBoundingClientRect();
+    const tblTopInScroller = tbl.getBoundingClientRect().top - scR.top + scroller.scrollTop;
+    scroller.scrollTop = Math.min(scroller.scrollHeight - scroller.clientHeight, Math.max(240, tblTopInScroller + 240));
+
+    const th = tbl.querySelector("thead th");
+    const thR = th.getBoundingClientRect();
+    const hitTh = document.elementFromPoint(thR.left + Math.min(24, thR.width / 2), thR.top + thR.height / 2);
+    const tools = hasTools ? tbl.closest(".feed-records")?.querySelector(":scope > .record-tools") : null;
+    const toolsR = tools?.getBoundingClientRect() ?? null;
+    const visibleRow = [...tbl.querySelectorAll("tbody tr")].find((tr) => {
+      const r = tr.getBoundingClientRect();
+      return r.top >= thR.bottom + 2 && r.bottom <= scR.bottom - 2;
+    });
+    const visibleRowR = visibleRow?.getBoundingClientRect() ?? null;
+    const hitVisibleRow = visibleRowR
+      ? document.elementFromPoint(visibleRowR.left + Math.min(24, visibleRowR.width / 2), visibleRowR.top + visibleRowR.height / 2)
+      : null;
+
+    scroller.scrollTop = 0;
+    return {
+      scrollerCls: scroller.className,
+      thTop: thR.top,
+      thBottom: thR.bottom,
+      scTop: scR.top,
+      scBottom: scR.bottom,
+      thHitInTh: Boolean(hitTh?.closest("th")),
+      thHitTag: hitTh?.tagName ?? null,
+      toolsTop: toolsR?.top ?? null,
+      toolsBottom: toolsR?.bottom ?? null,
+      visibleRowHitInRow: Boolean(visibleRow && hitVisibleRow && visibleRow.contains(hitVisibleRow)),
+      visibleRowHitInTh: Boolean(hitVisibleRow?.closest("th")),
+    };
+  }, expectTools);
+
+  assert.ok(
+    after.thTop >= after.scTop - 1.5 && after.thBottom <= after.scBottom + 1.5,
+    `${label}: sticky header scrolled out of ${after.scrollerCls} (th ${after.thTop.toFixed(1)}..${after.thBottom.toFixed(1)} vs ${after.scTop.toFixed(1)}..${after.scBottom.toFixed(1)})`,
+  );
+  assert.ok(after.thHitInTh, `${label}: sticky header covered while scrolling (hit=${after.thHitTag})`);
+  if (expectTools) {
+    assert.ok(after.toolsBottom !== null, `${label}: expected sticky .record-tools`);
+    assert.ok(
+      Math.abs(after.toolsTop - after.scTop) <= 1.5,
+      `${label}: .record-tools did not stick to scroller top (${after.toolsTop} vs ${after.scTop})`,
+    );
+    assert.ok(
+      after.thTop >= after.toolsBottom - 1.5 && after.thTop <= after.toolsBottom + 2,
+      `${label}: header not aligned below .record-tools (thTop=${after.thTop}, toolsBottom=${after.toolsBottom})`,
+    );
+  } else {
+    assert.ok(
+      Math.abs(after.thTop - after.scTop) <= 1.5,
+      `${label}: header without .record-tools should stick at scroller top (thTop=${after.thTop}, scTop=${after.scTop})`,
+    );
+  }
+  assert.ok(after.visibleRowHitInRow && !after.visibleRowHitInTh, `${label}: row below sticky header was not hit-testable`);
+}
+
+async function assertRecordTableHeaderAndScroll(page, { tableName, expectTools, expectScroll = true, label }) {
+  const table = page.getByRole("table", { name: tableName });
+  await table.locator("tbody tr").first().waitFor();
+  const canScroll = await assertRecordTableRow1Unobstructed(table, { expectTools, label });
+  if (!expectScroll) return;
+  assert.ok(canScroll, `${label}: expected scrollable ancestor with populated rows`);
+  await assertRecordTableStickyOnScroll(table, { expectTools, label });
+}
+
+async function installRecordTableFixtures(page) {
+  const base = buildDefaultLiveFixtures(true);
+  const now = relativeIso(-5);
+  const manualFeed = {
+    id: "manual-block",
+    name: "Manual Block",
+    format: "adblock",
+    category: "security",
+    enabled: true,
+  };
+  const manualStatus = {
+    ...base.feedStatuses[0],
+    feed: "manual-block",
+    name: "Manual Block",
+    manual: true,
+    provider: null,
+    file: null,
+    totals: { dns: 40, ip: 0, browser: 0 },
+    version: "v1",
+  };
+  const blockBundle = {
+    ...base.bundles[0],
+    suricata_rules: true,
+    feeds: [{ feed: "hagezi-pro" }, { feed: "manual-block" }],
+  };
+  const refBundle = {
+    id: "ref-safe",
+    name: "Safe Reference",
+    purpose: "reference",
+    suricata_rules: false,
+    feeds: [],
+  };
+  const live = await installLiveCoreStub(page, {
+    startSignedIn: true,
+    fixtures: {
+      feeds: [...base.feeds, manualFeed],
+      feedStatuses: [...base.feedStatuses, manualStatus],
+      bundles: [blockBundle, refBundle],
+      profiles: [{ ...base.profiles[0], block: ["core-block"], allow: [], trial_bundles: [] }, ...base.profiles.slice(1)],
+    },
+  });
+  await page.route("**/api/ui/v1/feed-providers/gh-lists/listing*", (route) => {
+    const items = Array.from({ length: 40 }, (_, i) => ({
+      file: `dir/list-${String(i + 1).padStart(2, "0")}.txt`,
+      selected: false,
+      excluded: false,
+      excluded_by: [],
+      feed: i === 0 ? "hagezi-pro" : null,
+      no_feed: null,
+      detected_format: "hosts",
+      detect_outcome: "detected",
+      detect_candidates: [],
+      confirmed_format: null,
+    }));
+    return route.fulfill({ json: { items, prefixes: [], next_cursor: null, listing: { files: items.length, whole: true } } });
+  });
+  await page.route("**/api/ui/v1/feeds/manual-block/entries*", (route) => {
+    const items = Array.from({ length: 40 }, (_, i) => ({
+      id: i + 1,
+      key: `ad-${i + 1}.example`,
+      raw: `||ad-${i + 1}.example^`,
+      rule_type: "dns",
+      effect: "block",
+      kind: "dns_subdomains",
+      source: "manual",
+      first_seen_at: now,
+      last_seen_at: now,
+      dropped_at: null,
+      expires_at: null,
+      permanent_allow_eligible: true,
+      permanent_allow_name: `ad-${i + 1}.example`,
+    }));
+    return route.fulfill({ json: { items, next_cursor: null } });
+  });
+  await page.route("**/api/ui/v1/feeds/manual-block/file*", (route) => {
+    const content = Array.from({ length: 40 }, (_, i) => `||line-${i + 1}.example^`).join("\n") + "\n";
+    return route.fulfill({ json: { content, version: "v1" } });
+  });
+  await page.route("**/api/ui/v1/feeds/manual-block/export-size*", (route) =>
+    route.fulfill({ json: { entries: 40, file_bytes: 1000, json_bytes: 2000, body_cap: 1048576 } }),
+  );
+  await page.route("**/api/ui/v1/bundles/core-block/status*", (route) =>
+    route.fulfill({
+      json: {
+        ...base.bundleStatuses[0],
+        feed_runs: {},
+        shards: [],
+        ip_shards: [],
+        edges: {},
+        safety_checks: [{ reference: "ref-safe", state: "checked", checked_at: now }],
+        suricata_rules_file: "core-block.tar.gz",
+        suricata_rules_state: { status: "ready", revision: "rev-1", written_at: now },
+      },
+    }),
+  );
+  await page.route("**/api/ui/v1/bundles/core-block/safety-findings*", (route) => {
+    const items = Array.from({ length: 30 }, (_, i) => ({
+      id: i + 1,
+      kind: "warn",
+      value: `safe-${i + 1}.example`,
+      raw: `||safe-${i + 1}.example^`,
+      feed: "manual-block",
+      bundle: "core-block",
+      by_bundle: "ref-safe",
+      by_feed: null,
+    }));
+    return route.fulfill({ json: { counts: { warn: 30, allow: 0, complete: true }, alerts: [], findings: { items, next_cursor: null } } });
+  });
+  await page.route("**/api/ui/v1/bundles/core-block/suricata-coverage*", (route) => {
+    const items = Array.from({ length: 30 }, (_, i) => ({
+      id: i + 1,
+      kind: "omitted",
+      reason: "wildcard_unsupported",
+      feed_id: "manual-block",
+      feed_name: "Manual Block",
+      rule: `*.wild-${i + 1}.example`,
+    }));
+    return route.fulfill({
+      json: {
+        bundle_id: "core-block",
+        purpose: "block",
+        revision: "rev-1",
+        head_id: "abcdef0123456789",
+        written_at: now,
+        next_cursor: null,
+        totals: {
+          total: 30,
+          omitted: 30,
+          narrowed: 0,
+          stored_details: 30,
+          detail_limit: 50000,
+          truncated: false,
+          filtered_total: 30,
+          by_reason: {},
+        },
+        items,
+      },
+    });
+  });
+  return live;
+}
+
+test("live record tables keep row 1 interactive and headers sticky across themes, widths, and scrolling", async (t) => {
+  const configs = [
+    { name: "desktop-1280", viewport: { width: 1280, height: 800 }, touch: false },
+    { name: "phone-320", viewport: { width: 320, height: 844 }, touch: true },
+    { name: "phone-390", viewport: { width: 390, height: 844 }, touch: true },
+  ];
+
+  for (const cfg of configs) {
+    const page = await browser.newPage({
+      isMobile: cfg.touch,
+      hasTouch: cfg.touch,
+      viewport: cfg.viewport,
+    });
+    t.after(() => page.close());
+    page.setDefaultTimeout(5_000);
+    const errors = attachPageErrorListeners(page);
+    const live = await installRecordTableFixtures(page);
+    const press = (locator) => (cfg.touch ? locator.tap() : locator.click());
+
+    for (const theme of ["light", "dark"]) {
+      live.savedTheme = theme;
+      const tag = `${cfg.name}/${theme}`;
+
+      // 1. Provider files: real pointer click/tap on row-1 checkbox.
+      await page.goto(liveURL + "/providers/gh-lists/files");
+      await page.locator(`html[data-theme="${theme}"]`).waitFor();
+      await assertRecordTableHeaderAndScroll(page, { tableName: "Provider files", expectTools: true, label: `${tag} Provider files` });
+      const firstFileBox = page.getByRole("checkbox", { name: "Select dir/list-01.txt", exact: true });
+      await press(firstFileBox);
+      assert.equal(await firstFileBox.isChecked(), true, `${tag}: row-1 provider checkbox toggled by pointer`);
+
+      // 2. Feed records: row 1 unobstructed and interactive button clickable.
+      await page.goto(liveURL + "/feeds/manual-block/records");
+      await assertRecordTableHeaderAndScroll(page, { tableName: "Feed records", expectTools: true, label: `${tag} Feed records` });
+      const firstAllowBtn = page.getByRole("table", { name: "Feed records" }).locator("tbody tr").first().getByRole("button").first();
+      await press(firstAllowBtn);
+      const allowDialog = page.locator(".action-panel");
+      await allowDialog.waitFor();
+      await press(allowDialog.getByRole("button", { name: "Close details" }));
+      await allowDialog.waitFor({ state: "detached" });
+
+      // 3. Manual source lines: row 1 Edit button clickable and header stays clear of nested tools when scrolling.
+      await press(page.getByRole("button", { name: "Edit rules & comments" }));
+      await assertRecordTableHeaderAndScroll(page, { tableName: "Manual source lines", expectTools: true, label: `${tag} Manual source lines` });
+      await press(page.getByRole("button", { name: "Edit line 1", exact: true }));
+      await page.getByRole("textbox", { name: "Line 1 text" }).waitFor();
+      await press(page.getByRole("button", { name: "Cancel edit" }));
+
+      // 4. Safety findings: no .record-tools, sticks at scroller top, row-1 link clickable.
+      await page.goto(liveURL + "/bundles/core-block");
+      await assertRecordTableHeaderAndScroll(page, { tableName: "Safety findings", expectTools: false, label: `${tag} Safety findings` });
+      const firstFindingLink = page.getByRole("table", { name: "Safety findings" }).locator("tbody tr").first().getByRole("link").first();
+      await press(firstFindingLink);
+      await page.waitForURL(liveURL + "/feeds/manual-block/records");
+
+      // 5a. Suricata coverage via Bundle Coverage tab.
+      await page.goto(liveURL + "/bundles/core-block/coverage");
+      await assertRecordTableHeaderAndScroll(page, { tableName: "Suricata coverage", expectTools: true, label: `${tag} Bundle coverage` });
+      const firstBundleCovInfo = page.getByRole("table", { name: "Suricata coverage" }).locator("tbody tr").first().locator(".record-info-trigger");
+      await press(firstBundleCovInfo);
+      await page.locator(".popup.pop").first().waitFor();
+      await page.keyboard.press("Escape");
+
+      // 5b. Suricata coverage via IDS coverage drawer (/ids/<id>/coverage).
+      await page.goto(liveURL + "/ids/core-block/coverage");
+      await assertRecordTableHeaderAndScroll(page, { tableName: "Suricata coverage", expectTools: true, label: `${tag} IDS coverage` });
+      const firstIdsCovInfo = page.getByRole("table", { name: "Suricata coverage" }).locator("tbody tr").first().locator(".record-info-trigger");
+      await press(firstIdsCovInfo);
+      await page.locator(".popup.pop").first().waitFor();
+      await page.keyboard.press("Escape");
+    }
+
+    assert.deepEqual(errors, [], `${cfg.name} errors`);
+  }
+});
+
+test("demo record tables and independent scroll containers keep sticky headers aligned", async (t) => {
+  for (const cfg of [
+    { name: "desktop-1280", viewport: { width: 1280, height: 800 }, touch: false },
+    { name: "phone-320", viewport: { width: 320, height: 844 }, touch: true },
+  ]) {
+    const page = await browser.newPage({
+      isMobile: cfg.touch,
+      hasTouch: cfg.touch,
+      viewport: cfg.viewport,
+    });
+    t.after(() => page.close());
+    page.setDefaultTimeout(5_000);
+    const errors = attachDemoErrorListeners(page);
+    const press = (locator) => (cfg.touch ? locator.tap() : locator.click());
+
+    for (const theme of ["light", "dark"]) {
+      await page.emulateMedia({ colorScheme: theme });
+      const tag = `demo/${cfg.name}/${theme}`;
+
+      await page.goto(demoURL + "#feeds/hagezi-light/records");
+      await page.locator(`html[data-theme="${theme}"]`).waitFor();
+      await assertRecordTableHeaderAndScroll(page, { tableName: "Feed records", expectTools: true, label: `${tag} Feed records` });
+
+      await page.goto(demoURL + "#feeds/manual-block/records");
+      await assertRecordTableHeaderAndScroll(page, {
+        tableName: "Feed records",
+        expectTools: true,
+        expectScroll: false,
+        label: `${tag} Manual records`,
+      });
+      const firstManualBox = page.getByRole("table", { name: "Feed records" }).locator('tbody input[type="checkbox"]').first();
+      await press(firstManualBox);
+      assert.equal(await firstManualBox.isChecked(), true, `${tag}: demo manual row-1 checkbox toggled`);
+      await press(firstManualBox);
+
+      await page.goto(demoURL + "#providers/hagezi/files");
+      await assertRecordTableHeaderAndScroll(page, { tableName: "Provider files", expectTools: true, label: `${tag} Provider files` });
+      const firstProviderBox = page.getByRole("table", { name: "Provider files" }).locator('tbody input[type="checkbox"]').first();
+      await press(firstProviderBox);
+      assert.equal(await firstProviderBox.isChecked(), true, `${tag}: demo provider row-1 checkbox toggled`);
+      await press(firstProviderBox);
+
+      await page.goto(demoURL + "#ids/block-common/coverage");
+      await assertRecordTableHeaderAndScroll(page, { tableName: "Suricata coverage", expectTools: true, label: `${tag} Suricata coverage` });
+      const firstCovInfo = page.getByRole("table", { name: "Suricata coverage" }).locator("tbody tr").first().locator(".record-info-trigger");
+      await press(firstCovInfo);
+      await page.locator(".popup.pop").first().waitFor();
+      await page.keyboard.press("Escape");
+    }
+
+    assert.deepEqual(errors, [], `demo ${cfg.name} errors`);
+  }
+
+  // Verify standard workspace .grid-scroll tables and standalone .grid-scroll > .grid.records
+  // outside .tab-body preserve top: 0 sticky headers with no row-1 overlap.
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  t.after(() => page.close());
+  page.setDefaultTimeout(5_000);
+  const base = buildDefaultLiveFixtures(true);
+  const manyFeeds = Array.from({ length: 40 }, (_, i) => ({
+    ...base.feeds[0],
+    id: `feed-${i + 1}`,
+    name: `Feed ${i + 1}`,
+  }));
+  await installLiveCoreStub(page, { startSignedIn: true, fixtures: { feeds: manyFeeds } });
+  await page.goto(liveURL + "/feeds");
+  const wsTable = page.getByRole("table", { name: "Feeds" });
+  await wsTable.locator("tbody tr").first().waitFor();
+  const wsCheck = await wsTable.evaluate((tbl) => {
+    const scroller = tbl.closest(".grid-scroll");
+    const th = tbl.querySelector("thead th");
+    const td = tbl.querySelector("tbody td");
+    const overlap = th.getBoundingClientRect().bottom - td.getBoundingClientRect().top;
+    scroller.scrollTop = 240;
+    const thAfter = th.getBoundingClientRect();
+    const scAfter = scroller.getBoundingClientRect();
+    return {
+      thTopCss: getComputedStyle(th).top,
+      overlap,
+      stickyDelta: Math.abs(thAfter.top - scAfter.top),
+    };
+  });
+  assert.equal(wsCheck.thTopCss, "0px", "workspace .grid-scroll header keeps top: 0");
+  assert.ok(wsCheck.overlap <= 0.5, `workspace row 1 overlapped by ${wsCheck.overlap}px`);
+  assert.ok(wsCheck.stickyDelta <= 1.5, `workspace sticky header delta ${wsCheck.stickyDelta}px`);
+
+  // Standalone .grid-scroll > .grid.records outside .tab-body (different scroll container).
+  const standalone = await page.evaluate(() => {
+    const host = document.createElement("div");
+    host.className = "grid-scroll";
+    host.style.cssText = "position:fixed;left:20px;top:20px;width:360px;height:200px;z-index:99;background:var(--surface)";
+    const tbl = document.createElement("table");
+    tbl.className = "grid records";
+    const thead = document.createElement("thead");
+    const hr = document.createElement("tr");
+    const th = document.createElement("th");
+    th.textContent = "Rule";
+    hr.appendChild(th);
+    thead.appendChild(hr);
+    const tbody = document.createElement("tbody");
+    for (let i = 0; i < 20; i += 1) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.textContent = `row-${i + 1}.example`;
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+    }
+    tbl.append(thead, tbody);
+    host.appendChild(tbl);
+    document.body.appendChild(host);
+    const td0 = tbody.querySelector("td");
+    const overlap = th.getBoundingClientRect().bottom - td0.getBoundingClientRect().top;
+    const thTopCss = getComputedStyle(th).top;
+    host.scrollTop = 160;
+    const stickyDelta = Math.abs(th.getBoundingClientRect().top - host.getBoundingClientRect().top);
+    host.remove();
+    return { thTopCss, overlap, stickyDelta };
+  });
+  assert.equal(standalone.thTopCss, "0px", "standalone .grid-scroll > .grid.records keeps top: 0");
+  assert.ok(standalone.overlap <= 0.5, `standalone row 1 overlapped by ${standalone.overlap}px`);
+  assert.ok(standalone.stickyDelta <= 1.5, `standalone sticky header delta ${standalone.stickyDelta}px`);
+});
