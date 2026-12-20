@@ -67,8 +67,8 @@ case "$tool:$platform" in
         url="https://github.com/rhysd/actionlint/releases/download/$tag/actionlint_${tag#v}_linux_amd64.tar.gz"
         ;;
     osv-scanner:Linux-x86_64)
-        tag=v2.7.1
-        checksum=fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
+        tag=v2.8.0
+        checksum=8ef2f8645e489d8801cfa658c6e7baca2a51e8972170a09e80bedd4ccb768494
         url="https://github.com/google/osv-scanner/releases/download/$tag/osv-scanner_linux_amd64"
         ;;
     cargo-auditable:Linux-x86_64)
@@ -87,8 +87,8 @@ case "$tool:$platform" in
         url="https://github.com/hadolint/hadolint/releases/download/$tag/hadolint-linux-x86_64"
         ;;
     uv:Linux-x86_64)
-        tag=0.13.15
-        checksum=0bfe1e1319fcf977189b2cae1e39de6525f9412714a580b5c6d209d03e7dceab
+        tag=0.13.17
+        checksum=aed32e5d7f83da8d91dc5cd266791282eb2c4d0393ae825d26786d1cf72ac55c
         url="https://github.com/astral-sh/uv/releases/download/$tag/uv-x86_64-unknown-linux-gnu.tar.gz"
         ;;
     cargo-machete:* | cargo-deny:* | cargo-zigbuild:* | cargo-nextest:* | cargo-llvm-cov:* | cargo-auditable:* | typos:* | zizmor:* | shellcheck:* | actionlint:* | hadolint:* | osv-scanner:* | uv:*)
