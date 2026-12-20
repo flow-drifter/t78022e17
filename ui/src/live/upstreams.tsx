@@ -1,4 +1,4 @@
-import { useId, useMemo, useRef, useState, type ReactNode, type SyntheticEvent } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode, type SyntheticEvent } from "react";
 import { Autocomplete } from "@base-ui/react/autocomplete";
 import { Dialog } from "@base-ui/react/dialog";
 import { ArrowDown, ArrowUp, ChevronDown, Globe, Layers, Plus, Server, X } from "lucide-react";
@@ -57,6 +57,8 @@ import {
   type Dependency,
   type FactRow,
 } from "../../console/primitives";
+import { useScopedDiscardDialog } from "../../console/drafts";
+import { useShellOverlay } from "../../console/overlay-context";
 import { fmt, lowerLabel, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import {
   classifyLiveDnsGroups,
@@ -466,6 +468,9 @@ function OperatorFieldControl({
   onChange: (value: string) => void;
 }>) {
   const fieldId = useId();
+  const active = useShellOverlay();
+  const [menuOpen, setMenuOpen] = useState(false);
+  if (!active && menuOpen) setMenuOpen(false);
   const existing = useMemo(() => new Set(operators), [operators]);
   const typed = normalizeOperator(value);
   const newName = OPERATOR_PATTERN.test(typed) && !existing.has(typed) ? typed : undefined;
@@ -479,6 +484,8 @@ function OperatorFieldControl({
       <SettingLabel label="DNS provider" help={help} htmlFor={fieldId} />
       <Autocomplete.Root
         modal={false}
+        open={active && menuOpen}
+        onOpenChange={(next) => setMenuOpen(active && next)}
         items={options}
         value={value}
         onValueChange={(name) => onChange(name.toLowerCase())}
@@ -886,17 +893,19 @@ function NewUpstreamDialog({
     }
   }
 
+  const active = useShellOverlay();
   return (
     <Dialog.Root
-      open={open}
+      open={open && active}
       onOpenChange={(next) => {
+        if (!active) return;
         if (!next) resetForm();
         onOpenChange(next);
       }}
     >
-      <Dialog.Portal>
+      <Dialog.Portal keepMounted={open}>
         <Dialog.Backdrop className="scrim" />
-        <Dialog.Popup className="popup editor">
+        <Dialog.Popup className="popup editor" inert={!active || undefined} finalFocus={active ? undefined : false}>
           <div className="editor-head">
             <Dialog.Title>New upstream</Dialog.Title>
             <Dialog.Close className="icon" aria-label="Close dialog">
@@ -1975,8 +1984,18 @@ export function UpstreamGroupCreateForm({
     }
   }
 
+  const dirty =
+    idOverride !== "" ||
+    draft.name !== "" ||
+    draft.preset !== null ||
+    draft.exclude.length > 0 ||
+    draft.upstreams.length > 0 ||
+    draft.strategy !== undefined ||
+    draft.optimistic !== undefined ||
+    draft.proxy !== undefined;
+
   return (
-    <form className={formClassName} noValidate onSubmit={(e) => void handleSubmit(e)}>
+    <form className={formClassName} data-unsaved={dirty || undefined} noValidate onSubmit={(e) => void handleSubmit(e)}>
       <div className="field">
         <label htmlFor={`${fieldPrefix}-name`}>Name</label>
         <input
@@ -2064,30 +2083,72 @@ export function NewUpstreamGroupDialog({
   onOpenChange: (open: boolean) => void;
   onCreated: (id: string) => void;
 }>) {
+  const active = useShellOverlay();
+  const {
+    popupRef,
+    bodyRef,
+    guard,
+    reset: resetDiscard,
+    beginClose,
+    dialog: discardDialog,
+    onFocusCapture,
+  } = useScopedDiscardDialog();
+
+  useEffect(() => {
+    if (!open) resetDiscard();
+  }, [open, resetDiscard]);
+
+  function closeNow() {
+    beginClose();
+    onOpenChange(false);
+  }
+
   return (
-    <Dialog.Root open={open} onOpenChange={onOpenChange}>
-      <Dialog.Portal>
-        <Dialog.Backdrop className="scrim" />
-        <Dialog.Popup className="popup editor">
+    <Dialog.Root
+      open={open && active}
+      onOpenChange={(next, details) => {
+        if (!active) return;
+        if (next) {
+          resetDiscard();
+          onOpenChange(true);
+          return;
+        }
+        if (!guard(closeNow)) {
+          details.cancel();
+        }
+      }}
+    >
+      <Dialog.Portal keepMounted={open}>
+        <Dialog.Backdrop forceRender className="scrim" />
+        <Dialog.Popup
+          ref={popupRef}
+          className="popup editor"
+          inert={!active || undefined}
+          finalFocus={active ? undefined : false}
+          onFocusCapture={onFocusCapture}
+        >
           <div className="editor-head">
             <Dialog.Title>New upstream group</Dialog.Title>
             <Dialog.Close className="icon" aria-label="Close dialog">
               <X />
             </Dialog.Close>
           </div>
-          {open && (
-            <UpstreamGroupCreateForm
-              submitLabel="Create group"
-              footerClassName="editor-footer"
-              onCreated={(id) => {
-                onOpenChange(false);
-                onCreated(id);
-              }}
-              onCancel={() => onOpenChange(false)}
-            />
-          )}
+          <div ref={bodyRef}>
+            {open && (
+              <UpstreamGroupCreateForm
+                submitLabel="Create group"
+                footerClassName="editor-footer"
+                onCreated={(id) => {
+                  closeNow();
+                  onCreated(id);
+                }}
+                onCancel={closeNow}
+              />
+            )}
+          </div>
         </Dialog.Popup>
       </Dialog.Portal>
+      {discardDialog}
     </Dialog.Root>
   );
 }

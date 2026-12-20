@@ -3,7 +3,6 @@ import { useQueryClient } from "@tanstack/react-query";
 import { Clock, FingerprintPattern, KeyRound, Server, ShieldCheck } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import { StaleSettings, useSaveSettings, useSettings } from "@/api/queries/core";
-import { qk } from "@/api/queries/keys";
 import type { SettingsView } from "@/api/types";
 import { formatSeconds, parseDuration } from "@/lib/format";
 import { isDnsLabel } from "@/lib/ids";
@@ -24,7 +23,12 @@ import {
 } from "../../console/primitives";
 import { timestamp } from "../../console/time";
 import { useLiveSession } from "./provider";
-import { submitPasswordChange } from "./sign-in";
+import {
+  OfflineRecoveryGuidance,
+  reconcilePasswordOutcome,
+  refreshAfterPasswordChange,
+  submitPasswordChange,
+} from "./sign-in";
 import { mapWriteError } from "./write-feedback";
 
 const BLANK_PASSWORD = { current: "", password: "", repeat: "" };
@@ -82,8 +86,10 @@ function PasswordSection() {
   const { account, notify } = useLiveSession();
   const [fields, setFields] = useState(BLANK_PASSWORD);
   const [pasteError, setPasteError] = useState("");
+  const [errorTitle, setErrorTitle] = useState("Changes not saved");
 
   async function applyPasswordChange() {
+    setErrorTitle("Changes not saved");
     if (!fields.current) throw new Error("Enter the current password.");
     const problem = validateNewPassword(fields.password);
     if (problem) throw new Error(problem);
@@ -93,13 +99,12 @@ function PasswordSection() {
       if (!ran) return;
       setFields(BLANK_PASSWORD);
       setPasteError("");
-      await Promise.all([
-        qc.refetchQueries({ queryKey: qk.session, exact: true }),
-        qc.refetchQueries({ queryKey: qk.account, exact: true }),
-      ]);
+      await refreshAfterPasswordChange(qc);
       notify("Password changed");
     } catch (e) {
-      throw new Error(mapWriteError(e).message, { cause: e });
+      const outcome = await reconcilePasswordOutcome(qc, e);
+      setErrorTitle(outcome.title);
+      throw new Error(outcome.message, { cause: e });
     }
   }
 
@@ -110,6 +115,7 @@ function PasswordSection() {
         Admin password
       </h2>
       <p>Changing the administrator password ends every other active session and renews this browser's session.</p>
+      <OfflineRecoveryGuidance />
       {account?.initial_password && (
         <Note severity="warning" title="Initial password still active">
           <p>Replace the generated setup password so Core removes the initial-password file.</p>
@@ -123,8 +129,10 @@ function PasswordSection() {
         cancel={() => {
           setFields(BLANK_PASSWORD);
           setPasteError("");
+          setErrorTitle("Changes not saved");
         }}
         submitDisabled={Boolean(pasteError)}
+        errorTitle={errorTitle}
         apply={applyPasswordChange}
         submit="Change password"
       >
@@ -163,26 +171,46 @@ function PasswordSection() {
 }
 
 function SessionSection() {
-  const { sessionView } = useLiveSession();
+  const { sessionView, sessionQuery } = useLiveSession();
+  let body: ReactNode;
+  if (sessionView) {
+    body = (
+      <FactList
+        rows={[
+          { label: "Account", value: escapeControl(sessionView.user) },
+          { label: "Provider", value: escapeControl(sessionView.provider) },
+          { label: "Signed in", value: timestamp(sessionView.created_at) },
+          { label: "Maximum end", value: timestamp(sessionView.expires_at) },
+          { label: "Idle timeout", value: formatSeconds(sessionView.idle_timeout_s) },
+        ]}
+      />
+    );
+  } else if (sessionQuery.isError && !sessionQuery.isFetching) {
+    body = (
+      <div role="alert">
+        <Note
+          severity="warning"
+          title="Could not load session details"
+          action={
+            <button type="button" className="text-link" onClick={() => void sessionQuery.refetch()}>
+              Retry
+            </button>
+          }
+        >
+          <p>{errorMessage(sessionQuery.error)}</p>
+        </Note>
+      </div>
+    );
+  } else {
+    body = <p>Refreshing session details…</p>;
+  }
   return (
     <section>
       <h2>
         <ShieldCheck size={16} />
         Current session
       </h2>
-      {sessionView ? (
-        <FactList
-          rows={[
-            { label: "Account", value: escapeControl(sessionView.user) },
-            { label: "Provider", value: escapeControl(sessionView.provider) },
-            { label: "Signed in", value: timestamp(sessionView.created_at) },
-            { label: "Maximum end", value: timestamp(sessionView.expires_at) },
-            { label: "Idle timeout", value: formatSeconds(sessionView.idle_timeout_s) },
-          ]}
-        />
-      ) : (
-        <p>Refreshing session details…</p>
-      )}
+      {body}
     </section>
   );
 }

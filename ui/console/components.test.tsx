@@ -1,15 +1,17 @@
 // Component tests for redesigned console views: Browser integration, Backup, LAN CA,
 // System status, TimePicker, draft discard prompts, and revealSetting focus handling.
-import { useState } from "react";
+import { useRef, useState } from "react";
 import "@testing-library/jest-dom/vitest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import type { Chart } from "../src/api/types";
+import { PASSWORD_CONTROL_HINT } from "../src/lib/password";
 import { buildEdgePerformance, chartIntervals } from "../src/features/status/metrics";
 import { Administration, Diagnostics } from "./administration";
 import { BrowserIntegration } from "./browser";
 import { ChartBars, interval as formatInterval, type ChartPoint } from "./charts";
 import { hasDraft, useDiscardPrompt } from "./drafts";
+import { overlayBlocksShortcut } from "./shell";
 import type { DetailProps } from "./inventory";
 import { coreHosts, preset, session, type Data, type Go, type Session, type TimeSpan } from "./model";
 import { EdgePerformance } from "./performance";
@@ -334,6 +336,48 @@ describe("draft guards, TimePicker, and revealSetting accessibility", () => {
     expect(hasDraft()).toBe(false);
     fireEvent.click(screen.getByRole("button", { name: "Leave" }));
     expect(onProceed).toHaveBeenCalledTimes(3);
+  });
+
+  it("scopes hasDraft and useDiscardPrompt to a container so an outer dirty form does not block a clean child", () => {
+    const onProceed = vi.fn();
+    function ScopedHarness() {
+      const childRef = useRef<HTMLDivElement>(null);
+      const [childDirty, setChildDirty] = useState(false);
+      const { guard, dialog } = useDiscardPrompt(childRef);
+      return (
+        <div>
+          <form data-unsaved="">
+            <input aria-label="Parent field" />
+          </form>
+          <div ref={childRef}>
+            <form data-unsaved={childDirty || undefined}>
+              <button type="button" onClick={() => setChildDirty(true)}>
+                Dirty child
+              </button>
+              <button type="button" onClick={() => guard(onProceed)}>
+                Dismiss child
+              </button>
+            </form>
+          </div>
+          {dialog}
+        </div>
+      );
+    }
+
+    render(<ScopedHarness />);
+    expect(hasDraft()).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss child" }));
+    expect(screen.queryByRole("alertdialog", { name: "Discard unsaved changes?" })).not.toBeInTheDocument();
+    expect(onProceed).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole("button", { name: "Dirty child" }));
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss child" }));
+    const prompt = screen.getByRole("alertdialog", { name: "Discard unsaved changes?" });
+    expect(overlayBlocksShortcut(document.body)).toBe(true);
+    expect(onProceed).toHaveBeenCalledTimes(1);
+    fireEvent.click(within(prompt).getByRole("button", { name: "Discard changes" }));
+    expect(onProceed).toHaveBeenCalledTimes(2);
+    expect(overlayBlocksShortcut(document.body)).toBe(false);
   });
 
   it("lets TimePicker select presets and validates Custom range 1-minute and 72-hour bounds", () => {
@@ -1074,5 +1118,166 @@ describe("chart ranges, status windows, and queue labels", () => {
     for (const header of headers) {
       expect(header).toHaveAttribute("scope", "col");
     }
+  });
+});
+
+describe("Administration demo password form", () => {
+  function renderDemoAdmin() {
+    const demo = session();
+    const data = demo.read();
+    const changed = vi.fn();
+    render(<Administration ctx={{ demo, data, changed, go: noopGo }} />);
+    return {
+      demo,
+      changed,
+      current: () => screen.getByLabelText<HTMLInputElement>("Current password"),
+      next: () => screen.getByLabelText<HTMLInputElement>("New password"),
+      repeat: () => screen.getByLabelText<HTMLInputElement>("Confirm new password"),
+      submit: () => screen.getByRole("button", { name: "Change password" }),
+    };
+  }
+
+  function fillPasswords(
+    form: ReturnType<typeof renderDemoAdmin>,
+    current: string,
+    next: string,
+    repeat: string,
+  ) {
+    fireEvent.change(form.current(), { target: { value: current } });
+    fireEvent.change(form.next(), { target: { value: next } });
+    fireEvent.change(form.repeat(), { target: { value: repeat } });
+  }
+
+  it("distinguishes current and new password fields, links the simulation note, omits hidden username, and avoids native required", () => {
+    const form = renderDemoAdmin();
+    const note = screen.getByText("Use made-up passwords. This preview discards them and keeps you signed in.");
+    expect(note.id).toBeTruthy();
+
+    expect(form.current()).toHaveAttribute("autocomplete", "current-password");
+    expect(form.current()).toHaveAttribute("name", "demo-current-password");
+    expect(form.current()).toHaveAttribute("aria-describedby", note.id);
+    expect(form.current()).not.toBeRequired();
+
+    expect(form.next()).toHaveAttribute("autocomplete", "new-password");
+    expect(form.next()).toHaveAttribute("name", "demo-new-password");
+    expect(form.next()).toHaveAttribute("aria-describedby", note.id);
+    expect(form.next()).not.toBeRequired();
+
+    expect(form.repeat()).toHaveAttribute("autocomplete", "new-password");
+    expect(form.repeat()).toHaveAttribute("name", "demo-confirm-password");
+    expect(form.repeat()).toHaveAttribute("aria-describedby", note.id);
+    expect(form.repeat()).not.toBeRequired();
+
+    expect(document.querySelector('input[name="username"], input[autocomplete="username"]')).toBeNull();
+  });
+
+  it("allows equal current and new passwords, short inputs, and exact 1,024-byte UTF-8 values without persisting them", () => {
+    localStorage.clear();
+    sessionStorage.clear();
+    const form = renderDemoAdmin();
+
+    // Equal current and new passwords are valid (matching Core and live Administration).
+    fillPasswords(form, "same-demo-pw", "same-demo-pw", "same-demo-pw");
+    fireEvent.click(form.submit());
+
+    expect(form.changed).toHaveBeenCalledWith("Password change simulated");
+    expect(form.current().value).toBe("");
+    expect(form.next().value).toBe("");
+    expect(form.repeat().value).toBe("");
+    expect(form.demo.access.changedAt).toBeGreaterThan(0);
+    expect(JSON.stringify(form.demo.access)).not.toContain("same-demo-pw");
+    expect(localStorage).toHaveLength(0);
+    expect(sessionStorage).toHaveLength(0);
+
+    // Short Unicode passwords (no minimum length floor) succeed.
+    fillPasswords(form, "old", "é 🔑!", "é 🔑!");
+    fireEvent.click(form.submit());
+    expect(form.changed).toHaveBeenCalledTimes(2);
+
+    // Exact 1,024-byte UTF-8 boundary (512 × 2-byte "é" = 1,024 bytes) succeeds.
+    const exact1024 = "é".repeat(512);
+    fillPasswords(form, "old", exact1024, exact1024);
+    fireEvent.click(form.submit());
+    expect(form.changed).toHaveBeenCalledTimes(3);
+    expect(JSON.stringify(form.demo.access)).not.toContain(exact1024);
+  });
+
+  it("validates current password, new password policy (empty, control chars, >1,024 UTF-8 bytes), then confirmation match", () => {
+    const form = renderDemoAdmin();
+
+    // 1. Empty current password is reported first even when new/confirm mismatch.
+    fillPasswords(form, "", "new-pass", "different");
+    fireEvent.click(form.submit());
+    expect(screen.getByRole("alert")).toHaveTextContent("Enter the current password.");
+
+    // 2. Empty new password is reported before mismatch.
+    fillPasswords(form, "current-pass", "", "confirm-only");
+    fireEvent.click(form.submit());
+    expect(screen.getByRole("alert")).toHaveTextContent("Enter a new password.");
+
+    // 3. Control characters (ASCII and C1) are checked before confirmation mismatch.
+    for (const invalid of ["a\tb", "a\u0085b", "a\u0000b"]) {
+      fillPasswords(form, "current-pass", invalid, "other");
+      fireEvent.click(form.submit());
+      expect(screen.getByRole("alert")).toHaveTextContent(PASSWORD_CONTROL_HINT);
+    }
+
+    // 4. Over 1,024 UTF-8 bytes (both multi-byte and ASCII) is rejected before mismatch.
+    for (const tooLong of ["é".repeat(513), "x".repeat(1025)]) {
+      fillPasswords(form, "current-pass", tooLong, "other");
+      fireEvent.click(form.submit());
+      expect(screen.getByRole("alert")).toHaveTextContent("Use at most 1,024 bytes.");
+    }
+
+    // 5. Mismatched confirmation fails and preserves typed inputs.
+    fillPasswords(form, "current-pass", "valid-new", "mismatch");
+    fireEvent.click(form.submit());
+    expect(screen.getByRole("alert")).toHaveTextContent("The new passwords don't match.");
+    expect(form.current().value).toBe("current-pass");
+    expect(form.next().value).toBe("valid-new");
+    expect(form.repeat().value).toBe("mismatch");
+
+    expect(form.changed).not.toHaveBeenCalled();
+    expect(form.demo.access.changedAt).toBe(0);
+  });
+
+  it("blocks pasted control characters in new and confirmation fields until edited, while allowing paste into current", () => {
+    const form = renderDemoAdmin();
+
+    // Current password is never restricted on paste so existing passwords can be entered.
+    const currentPaste = fireEvent.paste(form.current(), {
+      clipboardData: { getData: () => "existing\nvalue" },
+    });
+    expect(currentPaste).toBe(true);
+    expect(screen.queryByText("Password not pasted")).toBeNull();
+
+    // Pasting control characters into New password prevents the paste and disables submission.
+    fireEvent.change(form.current(), { target: { value: "current-pass" } });
+    const newPaste = fireEvent.paste(form.next(), {
+      clipboardData: { getData: () => "two\nlines" },
+    });
+    expect(newPaste).toBe(false);
+    expect(screen.getByText("Password not pasted")).toBeInTheDocument();
+    expect(screen.getByText(PASSWORD_CONTROL_HINT)).toBeInTheDocument();
+    expect(form.submit()).toBeDisabled();
+
+    // Editing New password clears the paste warning and re-enables submission.
+    fireEvent.change(form.next(), { target: { value: "clean-pass" } });
+    expect(screen.queryByText("Password not pasted")).toBeNull();
+    expect(form.submit()).toBeEnabled();
+
+    // Pasting C1 control characters into Confirm new password also blocks paste until cancelled.
+    const repeatPaste = fireEvent.paste(form.repeat(), {
+      clipboardData: { getData: () => "a\u0085b" },
+    });
+    expect(repeatPaste).toBe(false);
+    expect(screen.getByText("Password not pasted")).toBeInTheDocument();
+    expect(form.submit()).toBeDisabled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByText("Password not pasted")).toBeNull();
+    expect(form.current().value).toBe("");
+    expect(form.next().value).toBe("");
+    expect(form.repeat().value).toBe("");
   });
 });

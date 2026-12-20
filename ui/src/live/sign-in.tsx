@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
-import { ApiError } from "@/api/errors";
+import { ApiError, errorMessage } from "@/api/errors";
 import { request } from "@/api/http";
 import { qk } from "@/api/queries/keys";
 import {
@@ -10,8 +10,10 @@ import {
   noteSessionView,
   session,
   withDeadline,
+  type Confirmed,
   type SessionView,
 } from "@/api/session";
+import type { AccountView } from "@/api/types";
 import {
   PASSWORD_CONTROL_HINT,
   hasControlCharacter,
@@ -24,6 +26,9 @@ import { mapWriteError } from "./write-feedback";
 
 const SIGN_IN_TIMEOUT_MS = 15_000;
 const PASSWORD_CHANGE_TIMEOUT_MS = 15_000;
+const SESSION_PROBE_TIMEOUT_MS = 10_000;
+const SIGN_IN_UNKNOWN = "Sign-in did not get a clear answer. Checking whether you are signed in.";
+const PASSWORD_UNKNOWN = "The password may or may not have changed. Checking your session status.";
 
 function isRemotePlainHttp(): boolean {
   if (typeof window === "undefined" || window.location.protocol !== "http:") return false;
@@ -31,25 +36,104 @@ function isRemotePlainHttp(): boolean {
   return host !== "localhost" && host !== "127.0.0.1" && host !== "::1" && host !== "[::1]";
 }
 
+function isLostAnswer(err: unknown): boolean {
+  return err instanceof ApiError && (err.status === 0 || err.status === 504);
+}
+
+function RemotePlainHttpWarning() {
+  if (!isRemotePlainHttp()) return null;
+  return (
+    <Note severity="warning" title="Unencrypted connection">
+      <p>This console is served over plain HTTP. Use HTTPS before entering credentials on a shared network.</p>
+    </Note>
+  );
+}
+
+export function OfflineRecoveryGuidance() {
+  return (
+    <p className="hint">
+      Forgot the password? Stop Picket Core, run <code>picket-core passwd --data-dir &lt;data-dir&gt;</code> on the
+      Core host, then restart Core.
+    </p>
+  );
+}
+
 export async function submitPasswordChange(current: string, nextPassword: string): Promise<boolean> {
   const result = await session.changeCookie(async () => {
     const abort = new AbortController();
-    const call = request<Response>("POST", "/account/password", {
-      body: { current, new: nextPassword },
-      raw: true,
-      signal: abort.signal,
-    });
-    const res = await withDeadline(
+    const call = (async () => {
+      try {
+        const res = await request<Response>("POST", "/account/password", {
+          body: { current, new: nextPassword },
+          raw: true,
+          signal: abort.signal,
+        });
+        if (res.status !== 204) {
+          await res.text().catch(() => undefined);
+          throw new OutcomeUnknown("Password change returned an unexpected response. Checking your session status.");
+        }
+      } catch (err) {
+        if (isLostAnswer(err)) {
+          throw new OutcomeUnknown(PASSWORD_UNKNOWN);
+        }
+        throw err;
+      }
+    })();
+    await withDeadline(
       call,
       PASSWORD_CHANGE_TIMEOUT_MS,
       () => new OutcomeUnknown("Password change did not answer in time. Checking your session status."),
       () => abort.abort(),
     );
-    if (res.status !== 204) {
-      throw new OutcomeUnknown("Password change returned an unexpected response. Checking your session status.");
-    }
   });
   return result !== SKIPPED;
+}
+
+export async function refreshAfterPasswordChange(qc: QueryClient): Promise<void> {
+  await Promise.all([
+    qc.cancelQueries({ queryKey: qk.session, exact: true }),
+    qc.cancelQueries({ queryKey: qk.account, exact: true }),
+  ]);
+  await Promise.all([
+    qc.refetchQueries({ queryKey: qk.session, exact: true }),
+    qc.refetchQueries({ queryKey: qk.account, exact: true }),
+  ]);
+}
+
+export interface PasswordErrorOutcome {
+  readonly title: string;
+  readonly message: string;
+}
+
+export async function reconcilePasswordOutcome(qc: QueryClient, err: unknown): Promise<PasswordErrorOutcome> {
+  if (err instanceof OutcomeUnknown) {
+    const confirmed = await session.confirmPending();
+    if (confirmed === "ok") {
+      void qc.refetchQueries({ queryKey: qk.account, exact: true });
+      return {
+        title: "Password change unconfirmed",
+        message: `${err.message} Your session is still active; check account details before retrying.`,
+      };
+    }
+    if (confirmed === "unknown") {
+      return {
+        title: "Password change unconfirmed",
+        message: `${err.message} Core could not be reached to confirm; refresh or check your session before retrying.`,
+      };
+    }
+    return { title: "Password change unconfirmed", message: err.message };
+  }
+  if (err instanceof ApiError && err.status === 409 && err.code === "conflict") {
+    const confirmed = await session.confirm();
+    if (confirmed === "ok") {
+      void qc.refetchQueries({ queryKey: qk.account, exact: true });
+    }
+    return {
+      title: "Password not changed",
+      message: "The password was changed somewhere else at the same moment. Yours was not applied.",
+    };
+  }
+  return { title: "Password not changed", message: mapWriteError(err).message };
 }
 
 export function IncompleteSignOutBanner() {
@@ -110,13 +194,22 @@ export function SignOutFailureBanner() {
 async function sendSignInRequest(password: string): Promise<SessionView> {
   const abort = new AbortController();
   const run = (async () => {
-    const res = await request<Response>("POST", "/session", {
-      body: { user: "admin", password },
-      notesSession: false,
-      raw: true,
-      signal: abort.signal,
-    });
+    let res: Response;
+    try {
+      res = await request<Response>("POST", "/session", {
+        body: { user: "admin", password },
+        notesSession: false,
+        raw: true,
+        signal: abort.signal,
+      });
+    } catch (err) {
+      if (isLostAnswer(err)) {
+        throw new OutcomeUnknown(SIGN_IN_UNKNOWN);
+      }
+      throw err;
+    }
     if (res.status !== 200) {
+      await res.text().catch(() => undefined);
       throw new OutcomeUnknown("Sign-in returned an unexpected response. Checking whether you are signed in.");
     }
     const parsed: unknown = await res.json().catch(() => null);
@@ -136,23 +229,34 @@ async function sendSignInRequest(password: string): Promise<SessionView> {
 function adoptConfirmedSignIn(qc: QueryClient, view: SessionView) {
   session.set("ok");
   qc.setQueryData(qk.session, view);
-  void qc.invalidateQueries({ predicate: (q) => q.queryKey[0] !== qk.session[0] });
 }
 
-async function probeSessionAfterUnknownSignIn(qc: QueryClient): Promise<boolean> {
+async function probeSessionAfterUnknownSignIn(qc: QueryClient): Promise<Confirmed> {
+  if (session.canConfirm()) {
+    return session.confirmPending();
+  }
+  const abort = new AbortController();
+  const mark = session.mark();
   try {
-    const res = await request<Response>("GET", "/session", {
-      query: { activity: false },
-      notesSession: false,
-      raw: true,
-    });
-    if (res.status !== 200) return false;
+    const res = await withDeadline(
+      request<Response>("GET", "/session", {
+        query: { activity: false },
+        notesSession: false,
+        raw: true,
+        signal: abort.signal,
+      }),
+      SESSION_PROBE_TIMEOUT_MS,
+      () => new OutcomeUnknown("Session check timed out."),
+      () => abort.abort(),
+    );
+    if (res.status !== 200) return "unknown";
     const view: unknown = await res.json().catch(() => null);
-    if (!isSessionView(view) || !noteSessionView(view)) return false;
+    if (!isSessionView(view) || !noteSessionView(view, mark)) return "unknown";
     adoptConfirmedSignIn(qc, view);
-    return true;
-  } catch {
-    return false;
+    return "ok";
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 401) return "ended";
+    return "unknown";
   }
 }
 
@@ -181,25 +285,32 @@ export function SignInScreen() {
   const { sessionState } = useLiveSession();
   const passwordRef = useRef<HTMLInputElement>(null);
   const [password, setPassword] = useState("");
-  const [error, setError] = useState("");
+  const [errorState, setErrorState] = useState<{ title: string; message: string } | null>(null);
   const [pending, setPending] = useState(false);
 
   useEffect(() => {
-    passwordRef.current?.focus();
-  }, []);
+    const focusPassword = () => {
+      passwordRef.current?.focus();
+    };
+    focusPassword();
+    queueMicrotask(() => {
+      if (passwordRef.current?.isConnected && document.activeElement !== passwordRef.current) {
+        focusPassword();
+      }
+    });
+  }, [sessionState]);
 
   const expired = sessionState === "expired";
-  const plainHttp = isRemotePlainHttp();
 
   async function onSubmit(e: React.SyntheticEvent<HTMLFormElement>) {
     e.preventDefault();
     if (pending) return;
     if (password.length === 0) {
-      setError("Enter the administrator password.");
+      setErrorState({ title: "Sign-in failed", message: "Enter the administrator password." });
       return;
     }
     setPending(true);
-    setError("");
+    setErrorState(null);
     try {
       const view = await session.changeCookie(
         () => sendSignInRequest(password),
@@ -213,11 +324,26 @@ export function SignInScreen() {
       );
       if (view !== SKIPPED) setPassword("");
     } catch (err) {
-      if (err instanceof OutcomeUnknown && (await probeSessionAfterUnknownSignIn(qc))) {
-        setPassword("");
+      if (err instanceof OutcomeUnknown) {
+        const confirmed = await probeSessionAfterUnknownSignIn(qc);
+        if (confirmed === "ok") {
+          setPassword("");
+          return;
+        }
+        if (confirmed === "ended") {
+          setErrorState({
+            title: "Sign-in failed",
+            message: `${err.message} No active session was found; try again.`,
+          });
+          return;
+        }
+        setErrorState({
+          title: "Sign-in not confirmed",
+          message: `${err.message} Core could not be reached to confirm whether sign-in succeeded. Refresh or try again.`,
+        });
         return;
       }
-      setError(signInErrorMessage(err));
+      setErrorState({ title: "Sign-in failed", message: signInErrorMessage(err) });
     } finally {
       setPending(false);
     }
@@ -230,11 +356,7 @@ export function SignInScreen() {
           ? "Your session ended. Sign in with the administrator password to continue."
           : "Enter the administrator password to continue."}
       </p>
-      {plainHttp && (
-        <Note severity="warning" title="Unencrypted connection">
-          <p>This console is served over plain HTTP. Use HTTPS before entering credentials on a shared network.</p>
-        </Note>
-      )}
+      <RemotePlainHttpWarning />
       <IncompleteSignOutBanner />
       <form onSubmit={(e) => void onSubmit(e)} noValidate>
         <HiddenUsernameField />
@@ -249,20 +371,21 @@ export function SignInScreen() {
             disabled={pending}
             onChange={(e) => {
               setPassword(e.target.value);
-              if (error) setError("");
+              if (errorState) setErrorState(null);
             }}
           />
         </label>
-        {error && (
+        {errorState && (
           <div role="alert">
-            <Note severity="warning" title="Sign-in failed">
-              <p>{error}</p>
+            <Note severity="warning" title={errorState.title}>
+              <p>{errorState.message}</p>
             </Note>
           </div>
         )}
         <button type="submit" className="primary full" disabled={pending}>
           {pending ? "Signing in…" : "Sign in"}
         </button>
+        <OfflineRecoveryGuidance />
       </form>
     </SignedOutFrame>
   );
@@ -319,47 +442,152 @@ function FirstRunPasswordField({
   );
 }
 
+function postChangeRefreshError(
+  accountQuery: { isError: boolean; error: unknown },
+  sessionQuery: { isError: boolean; error: unknown },
+): { title: string; error: unknown } | null {
+  if (accountQuery.isError && sessionQuery.isError) {
+    return { title: "Could not refresh account and session details", error: accountQuery.error };
+  }
+  if (accountQuery.isError) {
+    return { title: "Could not refresh account details", error: accountQuery.error };
+  }
+  if (sessionQuery.isError) {
+    return { title: "Could not refresh session details", error: sessionQuery.error };
+  }
+  return null;
+}
+
+function FirstRunRefreshFrame({
+  refreshing,
+  readError,
+  signOutPending,
+  onRetry,
+  onSignOut,
+}: Readonly<{
+  refreshing: boolean;
+  readError: { title: string; error: unknown } | null;
+  signOutPending: boolean;
+  onRetry: () => void;
+  onSignOut: () => void;
+}>) {
+  const retryRef = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    retryRef.current?.focus();
+  }, []);
+
+  return (
+    <SignedOutFrame title="Password changed">
+      <p>Your administrator password was changed and this session was renewed.</p>
+      <IncompleteSignOutBanner />
+      <SignOutFailureBanner />
+      {readError && !refreshing ? (
+        <div role="alert">
+          <Note severity="warning" title={readError.title}>
+            <p>{errorMessage(readError.error)}</p>
+          </Note>
+        </div>
+      ) : (
+        <p>Refreshing account details…</p>
+      )}
+      <div className="signed-out-actions">
+        <button
+          ref={retryRef}
+          type="button"
+          className="primary full"
+          disabled={refreshing}
+          onClick={onRetry}
+        >
+          {refreshing ? "Refreshing…" : "Retry"}
+        </button>
+        <button
+          type="button"
+          className="text-link"
+          disabled={refreshing || signOutPending}
+          onClick={onSignOut}
+        >
+          Log out
+        </button>
+      </div>
+    </SignedOutFrame>
+  );
+}
+
 export function FirstRunSetup({ onSkip }: Readonly<{ onSkip: () => void }>) {
   const qc = useQueryClient();
-  const { notify, signOut, signOutPending } = useLiveSession();
+  const { account, accountQuery, sessionView, sessionQuery, notify, signOut, signOutPending } = useLiveSession();
   const currentRef = useRef<HTMLInputElement>(null);
+  const notifiedChangedRef = useRef(false);
   const [current, setCurrent] = useState("");
   const [nextPassword, setNextPassword] = useState("");
   const [confirm, setConfirm] = useState("");
   const [pasteError, setPasteError] = useState("");
-  const [error, setError] = useState("");
+  const [errorState, setErrorState] = useState<PasswordErrorOutcome | null>(null);
   const [pending, setPending] = useState(false);
+  const [passwordChanged, setPasswordChanged] = useState(false);
 
   useEffect(() => {
-    currentRef.current?.focus();
-  }, []);
+    if (!passwordChanged) currentRef.current?.focus();
+  }, [passwordChanged]);
+
+  useEffect(() => {
+    if (passwordChanged && account && !account.initial_password && !notifiedChangedRef.current) {
+      notifiedChangedRef.current = true;
+      notify("Password changed");
+    }
+  }, [passwordChanged, account, notify]);
+
+  async function retryPostChangeRefresh() {
+    const tasks: Promise<unknown>[] = [];
+    if (accountQuery.isError || account?.initial_password) {
+      tasks.push(accountQuery.refetch());
+    }
+    if (sessionQuery.isError || !sessionView) {
+      tasks.push(sessionQuery.refetch());
+    }
+    await Promise.all(tasks);
+  }
 
   async function onSubmit(e: React.SyntheticEvent<HTMLFormElement>) {
     e.preventDefault();
     if (pending || pasteError) return;
     const problem = validateFirstRunPasswords(current, nextPassword, confirm);
     if (problem) {
-      setError(problem);
+      setErrorState({ title: "Password not changed", message: problem });
       return;
     }
     setPending(true);
-    setError("");
+    setErrorState(null);
     try {
       const ran = await submitPasswordChange(current, nextPassword);
       if (!ran) return;
       setCurrent("");
       setNextPassword("");
       setConfirm("");
-      await Promise.all([
-        qc.refetchQueries({ queryKey: qk.session, exact: true }),
-        qc.refetchQueries({ queryKey: qk.account, exact: true }),
-      ]);
-      notify("Password changed");
+      setPasswordChanged(true);
+      await refreshAfterPasswordChange(qc);
+      const updated = qc.getQueryData<AccountView>(qk.account);
+      if (updated && !updated.initial_password && !notifiedChangedRef.current) {
+        notifiedChangedRef.current = true;
+        notify("Password changed");
+      }
     } catch (err) {
-      setError(mapWriteError(err).message);
+      setErrorState(await reconcilePasswordOutcome(qc, err));
     } finally {
       setPending(false);
     }
+  }
+
+  if (passwordChanged) {
+    return (
+      <FirstRunRefreshFrame
+        refreshing={accountQuery.isFetching || sessionQuery.isFetching}
+        readError={postChangeRefreshError(accountQuery, sessionQuery)}
+        signOutPending={signOutPending}
+        onRetry={() => void retryPostChangeRefresh()}
+        onSignOut={() => void signOut()}
+      />
+    );
   }
 
   return (
@@ -368,6 +596,7 @@ export function FirstRunSetup({ onSkip }: Readonly<{ onSkip: () => void }>) {
         This instance still uses the initial password from setup. Set a new password now; Core will remove the
         initial-password file and renew this session.
       </p>
+      <RemotePlainHttpWarning />
       <IncompleteSignOutBanner />
       <SignOutFailureBanner />
       <form onSubmit={(e) => void onSubmit(e)} noValidate>
@@ -380,7 +609,7 @@ export function FirstRunSetup({ onSkip }: Readonly<{ onSkip: () => void }>) {
           disabled={pending}
           onChange={(v) => {
             setCurrent(v);
-            if (error) setError("");
+            if (errorState) setErrorState(null);
           }}
         />
         <FirstRunPasswordField
@@ -393,7 +622,7 @@ export function FirstRunSetup({ onSkip }: Readonly<{ onSkip: () => void }>) {
           onChange={(v) => {
             if (pasteError === "new") setPasteError("");
             setNextPassword(v);
-            if (error) setError("");
+            if (errorState) setErrorState(null);
           }}
         />
         <FirstRunPasswordField
@@ -406,7 +635,7 @@ export function FirstRunSetup({ onSkip }: Readonly<{ onSkip: () => void }>) {
           onChange={(v) => {
             if (pasteError === "confirm") setPasteError("");
             setConfirm(v);
-            if (error) setError("");
+            if (errorState) setErrorState(null);
           }}
         />
         {pasteError && (
@@ -416,10 +645,10 @@ export function FirstRunSetup({ onSkip }: Readonly<{ onSkip: () => void }>) {
             </Note>
           </div>
         )}
-        {error && (
+        {errorState && (
           <div role="alert">
-            <Note severity="warning" title="Password not changed">
-              <p>{error}</p>
+            <Note severity="warning" title={errorState.title}>
+              <p>{errorState.message}</p>
             </Note>
           </div>
         )}

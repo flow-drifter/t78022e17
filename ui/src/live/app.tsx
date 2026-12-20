@@ -12,7 +12,7 @@ import {
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Dialog } from "@base-ui/react/dialog";
 import { ArrowLeft, Search, X } from "lucide-react";
-import { errorMessage } from "@/api/errors";
+import { ApiError, errorMessage } from "@/api/errors";
 import type { ConnectionState } from "@/api/events";
 import { useAllAlerts, useOpenAlerts } from "@/api/queries/alerts";
 import { useSecrets, useSettings } from "@/api/queries/core";
@@ -31,6 +31,7 @@ import { escapeControl } from "@/lib/text";
 import { hasDraft, useDiscardPrompt } from "../../console/drafts";
 import { handleFinderInputKey } from "../../console/finder-input";
 import { icons } from "../../console/icons";
+import { ShellOverlayContext, useShellOverlay } from "../../console/overlay-context";
 import { AlertIcon, Note, Toggle } from "../../console/primitives";
 import {
   cleanLiveFilters,
@@ -286,11 +287,17 @@ function LiveFinder({
   if (searching) emptyMessage = "Searching…";
   else if (chosen) emptyMessage = "No matching records.";
 
+  const active = useShellOverlay();
+
   return (
-    <Dialog.Root open onOpenChange={(open) => !open && close()}>
+    <Dialog.Root open={active} onOpenChange={(open) => !open && close()}>
       <Dialog.Portal>
         <Dialog.Backdrop className="scrim" />
-        <Dialog.Popup className="finder popup" initialFocus={input} finalFocus={() => !navigating.current}>
+        <Dialog.Popup
+          className="finder popup"
+          initialFocus={input}
+          finalFocus={() => active && !navigating.current}
+        >
           <Dialog.Title className="sr">Search Picket</Dialog.Title>
           <div className="find-input">
             {chosen ? (
@@ -1132,7 +1139,16 @@ function useLiveRouter(
   };
 
   useEffect(() => {
-    const onPop = (event: PopStateEvent) =>
+    const onPop = (event: PopStateEvent) => {
+      if (!active) {
+        const previousIndex = navigationIndex(event.state);
+        // An unstamped entry sits behind the console's stamped entries; revert forward so Back cannot ping-pong.
+        const nextIndex = previousIndex ?? liveHistoryIndex - 1;
+        if (nextIndex !== liveHistoryIndex) {
+          history.go(liveHistoryIndex - nextIndex);
+        }
+        return;
+      }
       handleLivePopState(event, route, (next) => {
         onClearDiscard();
         setQueriesFollow(false);
@@ -1149,6 +1165,7 @@ function useLiveRouter(
         setRoute(next);
         if (next.field) setRevealSeq((n) => n + 1);
       });
+    };
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
       if (hasDraft()) e.preventDefault();
     };
@@ -1158,7 +1175,7 @@ function useLiveRouter(
       window.removeEventListener("popstate", onPop);
       window.removeEventListener("beforeunload", onBeforeUnload);
     };
-  }, [page, route, onClearDiscard, onClearManageMode]);
+  }, [active, page, route, onClearDiscard, onClearManageMode]);
 
   return {
     route,
@@ -1304,6 +1321,11 @@ function LiveAuthenticatedShell({
 
   const [finder, setFinder] = useState(false);
   const [mobileNav, setMobileNav] = useState(false);
+  const closeFinder = useCallback(() => setFinder(false), []);
+  if (!active && (finder || mobileNav)) {
+    if (finder) setFinder(false);
+    if (mobileNav) setMobileNav(false);
+  }
   const [compact, setCompact] = useState(false);
   const [manageMode, setManageMode] = useState<"labels" | "icons" | "hidden">();
   const [dismissedHttpWarning, setDismissedHttpWarning] = useState(false);
@@ -1434,7 +1456,7 @@ function LiveAuthenticatedShell({
       overlays={
         <>
           {dialog}
-          {finder && <LiveFinder go={go} close={() => setFinder(false)} openAlerts={openAlertsQuery.data} />}
+          {finder && <LiveFinder go={go} close={closeFinder} openAlerts={openAlertsQuery.data} />}
         </>
       }
     >
@@ -1497,61 +1519,71 @@ function BootstrapErrorFrame({
   );
 }
 
+function renderBootstrapStep(
+  hasError: boolean,
+  error: unknown,
+  errorTitle: string,
+  loadingText: string,
+  onRetry: () => void,
+  onSignOut?: () => void,
+  signOutPending?: boolean,
+) {
+  if (hasError) {
+    return (
+      <BootstrapErrorFrame
+        title={errorTitle}
+        error={error}
+        onRetry={onRetry}
+        onSignOut={onSignOut}
+        signOutPending={signOutPending}
+      />
+    );
+  }
+  return (
+    <SignedOutFrame title="Connecting to Picket">
+      <p>{loadingText}</p>
+    </SignedOutFrame>
+  );
+}
+
 function renderBootstrapFrame(ctx: ReturnType<typeof useLiveSession>) {
   const { signedIn, sessionQuery, account, accountQuery, identity, identityQuery, signOut, signOutPending } = ctx;
+  const doSignOut = () => void signOut();
   if (!signedIn) {
-    if (sessionQuery.error) {
-      return (
-        <BootstrapErrorFrame
-          title="Unable to reach Picket Core"
-          error={sessionQuery.error}
-          onRetry={() => void sessionQuery.refetch()}
-        />
-      );
-    }
-    return (
-      <SignedOutFrame title="Connecting to Picket">
-        <p>Checking your session with Picket Core…</p>
-      </SignedOutFrame>
+    const forbidden = sessionQuery.error instanceof ApiError && sessionQuery.error.status === 403;
+    return renderBootstrapStep(
+      Boolean(sessionQuery.error),
+      sessionQuery.error,
+      forbidden ? "Access refused" : "Unable to reach Picket Core",
+      "Checking your session with Picket Core…",
+      () => void sessionQuery.refetch(),
+      forbidden ? doSignOut : undefined,
+      forbidden ? signOutPending : undefined,
     );
   }
   if (!account) {
-    if (accountQuery.isError) {
-      return (
-        <BootstrapErrorFrame
-          title="Unable to load account"
-          error={accountQuery.error}
-          onRetry={() => void accountQuery.refetch()}
-          onSignOut={() => void signOut()}
-          signOutPending={signOutPending}
-        />
-      );
-    }
-    return (
-      <SignedOutFrame title="Connecting to Picket">
-        <p>Loading your account…</p>
-      </SignedOutFrame>
+    return renderBootstrapStep(
+      accountQuery.isError,
+      accountQuery.error,
+      "Unable to load account",
+      "Loading your account…",
+      () => void accountQuery.refetch(),
+      doSignOut,
+      signOutPending,
     );
   }
   if (!identity) {
-    if (identityQuery.isError) {
-      return (
-        <BootstrapErrorFrame
-          title="Unable to load Core identity"
-          error={identityQuery.error}
-          onRetry={() => {
-            void identityQuery.refetch();
-            void accountQuery.refetch();
-          }}
-          onSignOut={() => void signOut()}
-          signOutPending={signOutPending}
-        />
-      );
-    }
-    return (
-      <SignedOutFrame title="Connecting to Picket">
-        <p>Loading Core identity…</p>
-      </SignedOutFrame>
+    return renderBootstrapStep(
+      identityQuery.isError,
+      identityQuery.error,
+      "Unable to load Core identity",
+      "Loading Core identity…",
+      () => {
+        void identityQuery.refetch();
+        void accountQuery.refetch();
+      },
+      doSignOut,
+      signOutPending,
     );
   }
   return null;
@@ -1582,6 +1614,17 @@ function resolveMountedOverlay(
   return null;
 }
 
+function nextMountedAccountKey(
+  mountedAccountKey: string | null,
+  currentAccountKey: string | null,
+  needsFirstRun: boolean,
+  sessionState: string,
+): string | null {
+  if (currentAccountKey && !needsFirstRun) return currentAccountKey;
+  if (sessionState === "signed_out") return null;
+  return mountedAccountKey;
+}
+
 function LiveWorkspace() {
   const qc = useQueryClient();
   const ctx = useLiveSession();
@@ -1596,14 +1639,14 @@ function LiveWorkspace() {
 
   // Keep the shell mounted (hidden + inert) across session expiry so unsaved drafts survive re-sign-in,
   // while unmounting completely on explicit sign-out.
-  if (currentAccountKey && !needsFirstRun && mountedAccountKey !== currentAccountKey) {
-    setMountedAccountKey(currentAccountKey);
-  } else if (sessionState === "signed_out" && mountedAccountKey !== null) {
-    setMountedAccountKey(null);
+  const desiredMountedKey = nextMountedAccountKey(mountedAccountKey, currentAccountKey, needsFirstRun, sessionState);
+  if (desiredMountedKey !== mountedAccountKey) {
+    setMountedAccountKey(desiredMountedKey);
   }
 
   useEffect(() => {
     if (sessionState === "expired") {
+      void qc.cancelQueries({ type: "inactive" });
       qc.removeQueries({ type: "inactive" });
     }
   }, [sessionState, qc]);
@@ -1613,49 +1656,46 @@ function LiveWorkspace() {
     if (title) document.title = title;
   }, [title]);
 
+  const bootstrapFrame = sessionState === "ok" ? renderBootstrapFrame(ctx) : null;
+  const overlay = resolveMountedOverlay(sessionState, bootstrapFrame, needsFirstRun, () =>
+    setSkippedSessionId(currentSessionId),
+  );
+
   if (sessionState === "signed_out") {
     return <SignInScreen />;
   }
 
-  const bootstrapFrame = sessionState === "ok" ? renderBootstrapFrame(ctx) : null;
   if (mountedAccountKey !== null) {
-    const overlay = resolveMountedOverlay(sessionState, bootstrapFrame, needsFirstRun, () =>
-      setSkippedSessionId(currentSessionId),
-    );
     const hidden = overlay !== null;
     return (
       <>
         <div hidden={hidden} inert={hidden || undefined}>
-          <LiveAuthenticatedShell
-            key={mountedAccountKey}
-            active={!hidden}
-            skippedInitialPassword={skippedInitialPassword}
-          />
+          <ShellOverlayContext.Provider value={!hidden}>
+            <LiveAuthenticatedShell
+              key={mountedAccountKey}
+              active={!hidden}
+              skippedInitialPassword={skippedInitialPassword}
+            />
+          </ShellOverlayContext.Provider>
         </div>
         {overlay}
       </>
     );
   }
 
-  if (sessionState === "expired") {
-    return <SignInScreen />;
-  }
-
-  if (bootstrapFrame) {
-    return bootstrapFrame;
-  }
-
-  if (needsFirstRun) {
-    return <FirstRunSetup onSkip={() => setSkippedSessionId(currentSessionId)} />;
+  if (overlay) {
+    return overlay;
   }
 
   return (
     <div hidden={false}>
-      <LiveAuthenticatedShell
-        key={currentAccountKey ?? "live"}
-        active
-        skippedInitialPassword={skippedInitialPassword}
-      />
+      <ShellOverlayContext.Provider value>
+        <LiveAuthenticatedShell
+          key={currentAccountKey ?? "live"}
+          active
+          skippedInitialPassword={skippedInitialPassword}
+        />
+      </ShellOverlayContext.Provider>
     </div>
   );
 }

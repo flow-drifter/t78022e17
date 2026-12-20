@@ -10,6 +10,8 @@ import { isIpAddress } from "@/lib/ip";
 import { pemProblem } from "@/lib/pem";
 import { SECRET_NAME } from "@/lib/secret-refs";
 import { Choice, Note, SettingLabel, Toggle, type Dependency } from "../../console/primitives";
+import { useScopedDiscardDialog } from "../../console/drafts";
+import { useShellOverlay } from "../../console/overlay-context";
 import { useLiveSession } from "./provider";
 import { UpstreamGroupCreateForm } from "./upstreams";
 import { mapWriteError } from "./write-feedback";
@@ -42,6 +44,7 @@ function NestedSecretForm({
   const [nameEdited, setNameEdited] = useState(false);
   const [value, setValue] = useState("");
   const [error, setError] = useState("");
+  const dirty = displayName !== "" || name !== "" || value !== "";
 
   async function onSubmit(e: SyntheticEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -82,7 +85,7 @@ function NestedSecretForm({
   }
 
   return (
-    <form className="nested-create-form" noValidate onSubmit={(e) => void onSubmit(e)}>
+    <form className="nested-create-form" data-unsaved={dirty || undefined} noValidate onSubmit={(e) => void onSubmit(e)}>
       {error && (
         <div role="alert">
           <Note severity="critical" title="Could not create secret">
@@ -158,6 +161,7 @@ function NestedTrustStoreForm({
   const [mozillaRoots, setMozillaRoots] = useState(true);
   const [pem, setPem] = useState("");
   const [error, setError] = useState("");
+  const dirty = name !== "" || id !== "" || !mozillaRoots || pem !== "";
 
   async function onSubmit(e: SyntheticEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -200,7 +204,7 @@ function NestedTrustStoreForm({
   }
 
   return (
-    <form className="nested-create-form" noValidate onSubmit={(e) => void onSubmit(e)}>
+    <form className="nested-create-form" data-unsaved={dirty || undefined} noValidate onSubmit={(e) => void onSubmit(e)}>
       {error && (
         <div role="alert">
           <Note severity="critical" title="Could not create trust store">
@@ -281,6 +285,7 @@ function NestedProxyForm({
   const [address, setAddress] = useState("");
   const [core, setCore] = useState(true);
   const [error, setError] = useState("");
+  const dirty = name !== "" || id !== "" || protocol !== "https" || address !== "" || (!coreRequired && !core);
 
   async function onSubmit(e: SyntheticEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -324,7 +329,7 @@ function NestedProxyForm({
   }
 
   return (
-    <form className="nested-create-form" noValidate onSubmit={(e) => void onSubmit(e)}>
+    <form className="nested-create-form" data-unsaved={dirty || undefined} noValidate onSubmit={(e) => void onSubmit(e)}>
       {error && (
         <div role="alert">
           <Note severity="critical" title="Could not create proxy">
@@ -414,15 +419,26 @@ function NestedCreateDialogContent({
   onClose: () => void;
 }>) {
   const activeRequestRef = useRef<Dependency | null>(request);
+  const active = useShellOverlay();
+  const {
+    popupRef,
+    bodyRef,
+    guard,
+    reset: resetDiscard,
+    beginClose,
+    dialog: discardDialog,
+    onFocusCapture,
+  } = useScopedDiscardDialog();
 
   useEffect(() => {
     activeRequestRef.current = request;
+    resetDiscard();
     return () => {
       if (activeRequestRef.current === request) {
         activeRequestRef.current = null;
       }
     };
-  }, [request]);
+  }, [request, resetDiscard]);
 
   function isActive() {
     return activeRequestRef.current === request;
@@ -431,6 +447,7 @@ function NestedCreateDialogContent({
   function finish(createdId?: string) {
     if (!isActive()) return;
     activeRequestRef.current = null;
+    beginClose();
     const trigger = request.trigger.current;
     if (createdId) request.select(createdId);
     onClose();
@@ -440,17 +457,32 @@ function NestedCreateDialogContent({
   }
 
   return (
-    <Dialog.Root open onOpenChange={(open) => !open && finish()}>
-      <Dialog.Portal>
-        <Dialog.Backdrop className="scrim" />
-        <Dialog.Popup className="popup nested-create-dialog" aria-label={DIALOG_TITLES[request.page]}>
+    <Dialog.Root
+      open={active}
+      onOpenChange={(open, details) => {
+        if (!active) return;
+        if (!open && !guard(() => finish())) {
+          details.cancel();
+        }
+      }}
+    >
+      <Dialog.Portal keepMounted>
+        <Dialog.Backdrop forceRender className="scrim nested-create-scrim" />
+        <Dialog.Popup
+          ref={popupRef}
+          className="popup nested-create-dialog"
+          aria-label={DIALOG_TITLES[request.page]}
+          inert={!active || undefined}
+          finalFocus={active ? request.trigger : false}
+          onFocusCapture={onFocusCapture}
+        >
           <div className="panel-head">
             <Dialog.Title>{DIALOG_TITLES[request.page]}</Dialog.Title>
             <Dialog.Close className="icon" aria-label="Close">
               <X />
             </Dialog.Close>
           </div>
-          <div className="nested-create-body" onChange={(e) => e.stopPropagation()}>
+          <div ref={bodyRef} className="nested-create-body" onChange={(e) => e.stopPropagation()}>
             {request.page === "secrets" && (
               <NestedSecretForm isActive={isActive} onCreated={(id) => finish(id)} onCancel={() => finish()} />
             )}
@@ -489,6 +521,7 @@ function NestedCreateDialogContent({
           </div>
         </Dialog.Popup>
       </Dialog.Portal>
+      {discardDialog}
     </Dialog.Root>
   );
 }

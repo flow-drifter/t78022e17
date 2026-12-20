@@ -1,6 +1,7 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { resetPageDataset } from "@/api/dataset";
+import { session } from "@/api/session";
 import { makeQueryClient } from "@/lib/query-client";
 import { MAX_PASSWORD_BYTES, passwordByteLength, validateNewPassword } from "@/lib/password";
 import { qk } from "@/api/queries/keys";
@@ -265,7 +266,11 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
             return reply(409, { error: { code: "session_unconfirmed", message: "no cookie for named session" } });
           }
           return reply(400, {
-            error: { code: "bad_request", message: "too many session cookies; clear browser cookies to finish sign-out" },
+            error: {
+              code: "bad_request",
+              message:
+                "too many session cookies (more than 32 matching cookies were presented); any sessions within the first 32 were ended, but complete sign-out could not be confirmed",
+            },
           });
         },
       },
@@ -296,7 +301,8 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
     fireEvent.click(await screen.findByRole("menuitem", { name: "Log out" }));
     await screen.findByRole("heading", { name: "Sign in to Picket" });
     expect(screen.getByText("Incomplete sign-out")).toBeInTheDocument();
-    expect(screen.getByText(/clear browser cookies/i)).toBeInTheDocument();
+    expect(screen.getByText(/clear this site's cookies in your browser/i)).toBeInTheDocument();
+    expect(screen.getByText(/change the admin password, or restart Core/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
     expect(screen.queryByText("Incomplete sign-out")).not.toBeInTheDocument();
   });
@@ -794,14 +800,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
       {
         method: "GET",
         path: "/session",
-        body: () => ({
-          user: "admin",
-          provider: "local",
-          created_at: "2026-11-24T01:00:00Z",
-          expires_at: "2026-11-24T13:00:00Z",
-          idle_timeout_s: 3600,
-          id: sessionId,
-        }),
+        body: () => testSession(sessionId),
       },
       {
         method: "DELETE",
@@ -963,5 +962,690 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
     fireEvent.change(screen.getByLabelText("Password"), { target: { value: "pw" } });
     fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
     expect(await screen.findByRole("heading", { name: "Overview" })).toBeInTheDocument();
+  });
+
+  function testSession(id: string, createdAt = "2026-11-24T01:00:00Z") {
+    return {
+      user: "admin",
+      provider: "local",
+      created_at: createdAt,
+      expires_at: "2026-11-24T13:00:00Z",
+      idle_timeout_s: 3600,
+      id,
+    };
+  }
+
+  it("hides Finder, menus, confirmation and nested dialogs on session expiry, restores sign-in focus, and preserves drafts without resuming destructive actions (#1234)", async () => {
+    let expired = false;
+    let deleteCalls = 0;
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/session",
+        refuses: true,
+        body: () =>
+          expired
+            ? reply(401, { error: { code: "session_expired", message: "session expired" } })
+            : testSession("sess-active"),
+      },
+      {
+        method: "POST",
+        path: "/session",
+        body: () => {
+          expired = false;
+          return testSession("sess-reauth");
+        },
+      },
+      {
+        method: "GET",
+        path: "/upstreams",
+        body: {
+          items: [
+            {
+              id: "u-1",
+              name: "Quad9 DoT",
+              protocol: "dot",
+              ip: "9.9.9.9",
+              port: 853,
+              tls_host: "dns.quad9.net",
+              operator: "quad9",
+              block_page_ips: [],
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/upstreams/presets", body: [] },
+      { method: "GET", path: "/trust-stores", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/upstream-groups", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/upstreams/u-1/health",
+        body: { upstream_id: "u-1", sender: "core", sender_name: "Core", online: true, paths: [] },
+      },
+      {
+        method: "GET",
+        path: "/upstreams/u-1/resolved",
+        body: {
+          stored: { id: "u-1", name: "Quad9 DoT", protocol: "dot", ip: "9.9.9.9", port: 853 },
+          inherited: {},
+          effective: { id: "u-1", name: "Quad9 DoT", protocol: "dot", ip: "9.9.9.9", port: 853 },
+          provenance: {},
+          layers: [],
+        },
+      },
+      {
+        method: "DELETE",
+        path: "/upstreams/u-1",
+        body: () => {
+          deleteCalls += 1;
+          return reply(204, undefined);
+        },
+      },
+      { method: "DELETE", path: "/session", status: 204, body: undefined },
+    ]);
+
+    renderLive("/upstreams");
+    await screen.findByRole("heading", { name: "Upstreams" });
+    openSocket();
+
+    // 1. Open Finder, expire via event-stream 4401: Finder disappears, sign-in heading is accessible, password focused.
+    fireEvent.click(screen.getByRole("button", { name: "Search Picket" }));
+    expect(await screen.findByRole("dialog", { name: "Search Picket" })).toBeInTheDocument();
+
+    expired = true;
+    act(() => {
+      socket().onclose?.({ code: 4401 });
+    });
+
+    const expiredHeading = await screen.findByRole("heading", { name: "Session expired" });
+    expect(expiredHeading).toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "Search Picket" })).not.toBeInTheDocument();
+    expect(document.querySelector(".finder")).toBeNull();
+    const pwInput = screen.getByLabelText("Password");
+    await waitFor(() => expect(document.activeElement).toBe(pwInput));
+
+    // Re-authenticate: Finder stays closed.
+    fireEvent.change(pwInput, { target: { value: "pw" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    await waitFor(() => expect(screen.queryByRole("heading", { name: "Session expired" })).not.toBeInTheDocument());
+    expect(screen.queryByRole("dialog", { name: "Search Picket" })).not.toBeInTheDocument();
+
+    // 2. Open New upstream + nested Create trust store with drafts, expire via HTTP 401 -> both hidden, preserved on reauth.
+    fireEvent.click(await screen.findByRole("button", { name: /New upstream/i }));
+    const parentDialog = await screen.findByRole("dialog", { name: "New upstream" });
+    fireEvent.change(within(parentDialog).getByLabelText("Name"), { target: { value: "Kept Upstream" } });
+    fireEvent.click(within(parentDialog).getByRole("combobox", { name: "Trust store" }));
+    const createOpt = await screen.findByRole("option", { name: "+ Create trust store" });
+    fireEvent.pointerDown(createOpt);
+    fireEvent.mouseUp(createOpt);
+    fireEvent.click(createOpt);
+    const childDialog = await screen.findByRole("dialog", { name: "Create trust store" });
+    fireEvent.change(within(childDialog).getByLabelText("Name"), { target: { value: "Kept CA" } });
+
+    expired = true;
+    await act(async () => {
+      await session.confirm();
+    });
+
+    expect(await screen.findByRole("heading", { name: "Session expired" })).toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "Create trust store" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "New upstream" })).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "pw" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    await waitFor(() => expect(screen.queryByRole("heading", { name: "Session expired" })).not.toBeInTheDocument());
+    const restoredChild = await screen.findByRole("dialog", { name: "Create trust store" });
+    expect(within(restoredChild).getByLabelText<HTMLInputElement>("Name").value).toBe("Kept CA");
+    fireEvent.click(within(restoredChild).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create trust store" })).not.toBeInTheDocument());
+    const restoredParent = await screen.findByRole("dialog", { name: "New upstream" });
+    expect(within(restoredParent).getByLabelText<HTMLInputElement>("Name").value).toBe("Kept Upstream");
+    fireEvent.click(within(restoredParent).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "New upstream" })).not.toBeInTheDocument());
+
+    // 3. Open Account menu and destructive Delete dialog; expire -> both close, delete never auto-resumes on reauth.
+    fireEvent.click(screen.getByRole("link", { name: /Quad9 DoT/i }));
+    const deleteBtn = await screen.findByRole("button", { name: /Delete upstream/i });
+    fireEvent.click(deleteBtn);
+    expect(await screen.findByRole("dialog", { name: /Delete this upstream/i })).toBeInTheDocument();
+
+    expired = true;
+    await act(async () => {
+      await session.confirm();
+    });
+    expect(await screen.findByRole("heading", { name: "Session expired" })).toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: /Delete this upstream/i })).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "pw" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    await waitFor(() => expect(screen.queryByRole("heading", { name: "Session expired" })).not.toBeInTheDocument());
+    expect(screen.queryByRole("dialog", { name: /Delete this upstream/i })).not.toBeInTheDocument();
+    expect(deleteCalls).toBe(0);
+
+    // 4. Open Account menu and expire -> menu closes.
+    fireEvent.click(await screen.findByRole("button", { name: "Account menu" }));
+    expect(await screen.findByRole("menuitem", { name: "Log out" })).toBeInTheDocument();
+    expired = true;
+    await act(async () => {
+      await session.confirm();
+    });
+    expect(await screen.findByRole("heading", { name: "Session expired" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Log out" })).not.toBeInTheDocument();
+    expect(api.calls.some((c) => c.method === "POST" && c.path === "/session")).toBe(true);
+  });
+
+  it("keeps unexpected 401 and lost DELETE /session responses unconfirmed, distinguishes named overflow, and clears query/hash on confirmed 204 (#1235)", async () => {
+    let mode: "401" | "network" | "named-400" | "204" = "401";
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/session",
+        body: () => ({
+          user: "admin",
+          provider: "local",
+          created_at: "2026-11-24T01:00:00Z",
+          expires_at: "2026-11-24T13:00:00Z",
+          idle_timeout_s: 3600,
+          id: "sess-logout-check",
+        }),
+      },
+      {
+        method: "DELETE",
+        path: "/session",
+        refuses: true,
+        body: () => {
+          if (mode === "401") {
+            return reply(401, { error: { code: "session_expired", message: "proxy auth failed" } });
+          }
+          if (mode === "network") {
+            throw new TypeError("Failed to fetch");
+          }
+          if (mode === "named-400") {
+            return reply(400, {
+              error: {
+                code: "bad_request",
+                message: "too many session cookies (more than 32 matching cookies were presented); nothing was signed out",
+              },
+            });
+          }
+          return reply(204, undefined);
+        },
+      },
+    ]);
+
+    renderLive("/?window=6h&q=example#details");
+    await screen.findByRole("heading", { name: "Overview" });
+
+    // Unexpected 401 on DELETE /session must NOT transition to sign-in.
+    fireEvent.click(screen.getByRole("button", { name: "Account menu" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Log out" }));
+    expect(await screen.findByText("Sign-out not confirmed")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Overview" })).toBeInTheDocument();
+
+    // Named retry hits dropped network response -> keeps failure banner and named session id.
+    mode = "network";
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText(/Core can't be reached/i)).toBeInTheDocument();
+    expect(screen.getByText("Sign-out not confirmed")).toBeInTheDocument();
+    expect(api.calls.filter((c) => c.method === "DELETE" && c.path === "/session").at(-1)?.query.get("session")).toBe(
+      "sess-logout-check",
+    );
+
+    // Named 400 overflow keeps user signed in with full cookie + Core revocation guidance.
+    mode = "named-400";
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText(/nothing was signed out/i)).toBeInTheDocument();
+    expect(screen.getByText(/clear this site's cookies in your browser/i)).toBeInTheDocument();
+    expect(screen.getByText(/change the admin password, or restart Core/i)).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Overview" })).toBeInTheDocument();
+
+    // Confirmed 204 clears query string and hash even when pathname is already "/".
+    mode = "204";
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await screen.findByRole("heading", { name: "Sign in to Picket" });
+    expect(window.location.pathname).toBe("/");
+    expect(window.location.search).toBe("");
+    expect(window.location.hash).toBe("");
+  });
+
+  it("rechecks session via activity=false after dropped sign-in, 504, and concurrent password 409 conflict without repeating writes (#1236)", async () => {
+    let signedIn = false;
+    let sessionId = "sess-v1";
+    let sessionProbeStatus: 200 | 401 | 503 = 401;
+    let signInMode: "network" | "504" | "401" = "network";
+    let pwMode: "504" | "network" | "409" = "504";
+    let initialPassword = true;
+
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/session",
+        refuses: true,
+        body: () => {
+          if (sessionProbeStatus === 503) {
+            return reply(503, { error: { code: "unavailable", message: "confirm offline" } });
+          }
+          if (signedIn || sessionProbeStatus === 200) {
+            return testSession(sessionId);
+          }
+          return reply(401, { error: { code: "session_expired", message: "session ended" } });
+        },
+      },
+      {
+        method: "POST",
+        path: "/session",
+        refuses: true,
+        body: () => {
+          if (signInMode === "401") {
+            return reply(401, { error: { code: "invalid_credentials", message: "wrong password" } });
+          }
+          if (signInMode === "network") {
+            throw new TypeError("Failed to fetch");
+          }
+          // 504 gateway timeout where Core actually created the session
+          signedIn = true;
+          sessionProbeStatus = 200;
+          return reply(504, { error: { code: "http_504", message: "gateway timeout" } });
+        },
+      },
+      {
+        method: "GET",
+        path: "/account",
+        body: () => ({
+          user: "admin",
+          provider: "local",
+          initial_password: initialPassword,
+          password_changed_at: "2026-11-24T01:00:00Z",
+          theme: null,
+        }),
+      },
+      {
+        method: "POST",
+        path: "/account/password",
+        refuses: true,
+        body: () => {
+          if (pwMode === "504") {
+            return reply(504, { error: { code: "http_504", message: "gateway timeout" } });
+          }
+          if (pwMode === "network") {
+            throw new TypeError("Failed to fetch");
+          }
+          // Concurrent change in another browser ended this session.
+          signedIn = false;
+          sessionProbeStatus = 401;
+          return reply(409, {
+            error: { code: "conflict", message: "the password was changed since the current password was checked" },
+          });
+        },
+      },
+    ]);
+
+    renderLive("/");
+    await screen.findByRole("heading", { name: "Session expired" });
+
+    // Definite 401 does NOT send a follow-up GET /session?activity=false.
+    const activityFalseProbes = () =>
+      api.calls.filter((c) => c.method === "GET" && c.path === "/session" && c.query.get("activity") === "false");
+    signInMode = "401";
+    const probesBefore401 = activityFalseProbes().length;
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "wrong" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    expect(await screen.findByText("The password is wrong.")).toBeInTheDocument();
+    expect(activityFalseProbes()).toHaveLength(probesBefore401);
+
+    // Dropped sign-in response with unavailable confirmation endpoint shows "Sign-in not confirmed" (not wrong credentials).
+    signInMode = "network";
+    sessionProbeStatus = 503;
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    expect(await screen.findByText("Sign-in not confirmed")).toBeInTheDocument();
+    expect(activityFalseProbes()).toHaveLength(probesBefore401 + 1);
+
+    // 504 on sign-in where Core created the session confirms via GET /session?activity=false and enters FirstRunSetup.
+    signInMode = "504";
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    expect(await screen.findByRole("heading", { name: "Set administrator password" })).toBeInTheDocument();
+
+    // 504 on first-run password change checks session (without repeating POST) and shows unconfirmed title.
+    pwMode = "504";
+    sessionProbeStatus = 503;
+    const pwCallsBefore = api.calls.filter((c) => c.method === "POST" && c.path === "/account/password").length;
+    fireEvent.change(screen.getByLabelText("Current password"), { target: { value: "init" } });
+    fireEvent.change(screen.getByLabelText("New password"), { target: { value: "newpw" } });
+    fireEvent.change(screen.getByLabelText("Confirm new password"), { target: { value: "newpw" } });
+    fireEvent.click(screen.getByRole("button", { name: "Change password" }));
+    expect(await screen.findByText("Password change unconfirmed")).toBeInTheDocument();
+    expect(api.calls.filter((c) => c.method === "POST" && c.path === "/account/password")).toHaveLength(pwCallsBefore + 1);
+
+    // Dropped response on password change also rechecks GET /session?activity=false without claiming definite failure.
+    pwMode = "network";
+    const probesBeforeDrop = activityFalseProbes().length;
+    fireEvent.click(screen.getByRole("button", { name: "Change password" }));
+    expect(await screen.findByText(/The password may or may not have changed/i)).toBeInTheDocument();
+    expect(activityFalseProbes()).toHaveLength(probesBeforeDrop + 1);
+
+    // 409 conflict on password change rechecks GET /session?activity=false even without a WebSocket -> Session expired.
+    pwMode = "409";
+    sessionId = "sess-other";
+    initialPassword = true;
+    fireEvent.click(screen.getByRole("button", { name: "Change password" }));
+    expect(await screen.findByRole("heading", { name: "Session expired" })).toBeInTheDocument();
+  });
+
+  it("keeps a replacement session confirmed during a concurrent 409 password change in Administration (#1236)", async () => {
+    let sessionId = "sess-a";
+    mockApi([
+      {
+        method: "GET",
+        path: "/session",
+        body: () => testSession(sessionId),
+      },
+      {
+        method: "POST",
+        path: "/account/password",
+        refuses: true,
+        body: () => {
+          sessionId = "sess-b-from-other-tab";
+          return reply(409, { error: { code: "conflict", message: "password changed concurrently" } });
+        },
+      },
+    ]);
+
+    renderLive("/admin");
+    await screen.findByRole("heading", { name: "Administration" });
+    fireEvent.change(screen.getByLabelText("Current password"), { target: { value: "old" } });
+    fireEvent.change(screen.getByLabelText("New password"), { target: { value: "new1" } });
+    fireEvent.change(screen.getByLabelText("Confirm new password"), { target: { value: "new1" } });
+    fireEvent.click(screen.getByRole("button", { name: "Change password" }));
+
+    expect(await screen.findByText(/changed somewhere else at the same moment/i)).toBeInTheDocument();
+    // Stayed signed in with the replacement session from the other tab.
+    expect(screen.getByRole("heading", { name: "Administration" })).toBeInTheDocument();
+    expect(session.view()?.id).toBe("sess-b-from-other-tab");
+  });
+
+  it("refreshes active protected reads after cross-tab session confirmation and clears protected cache on confirmed sign-out (#1237)", async () => {
+    let authState: "ok" | "expired" | "signed_out" = "ok";
+    let sessionId = "sess-tab-1";
+    let profileCalls = 0;
+    let failProfiles = true;
+
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/session",
+        refuses: true,
+        body: () => {
+          if (authState === "expired") {
+            return reply(401, { error: { code: "session_expired", message: "expired" } });
+          }
+          if (authState === "signed_out") {
+            return reply(401, { error: { code: "unauthenticated", message: "sign in first" } });
+          }
+          return testSession(sessionId);
+        },
+      },
+      {
+        method: "GET",
+        path: "/profiles",
+        refuses: true,
+        body: () => {
+          profileCalls += 1;
+          if (failProfiles) {
+            return reply(503, { error: { code: "unavailable", message: "profiles temp error" } });
+          }
+          return {
+            items: [{ id: "work", name: "Work Profile", upstream_group: "g-1", forward_zones: [] }],
+            next_cursor: null,
+          };
+        },
+      },
+    ]);
+
+    const { qc } = renderLive("/profiles");
+    await screen.findByRole("heading", { name: "Profiles" });
+    await waitFor(() => expect(profileCalls).toBe(1));
+    openSocket();
+
+    // Unchanged session confirmation must NOT cause a redundant /profiles refresh.
+    await act(async () => {
+      await session.confirm();
+    });
+    expect(profileCalls).toBe(1);
+
+    // Expire session, then confirm a replacement session from another tab -> active errored /profiles refetches!
+    authState = "expired";
+    act(() => {
+      socket().onclose?.({ code: 4401 });
+    });
+    expect(await screen.findByRole("heading", { name: "Session expired" })).toBeInTheDocument();
+
+    authState = "ok";
+    sessionId = "sess-tab-2";
+    failProfiles = false;
+    await act(async () => {
+      await session.confirm();
+    });
+    expect(await screen.findByText("Work Profile")).toBeInTheDocument();
+    expect(profileCalls).toBeGreaterThanOrEqual(2);
+    expect(qc.getQueryData(qk.identity)).toBeDefined();
+
+    // Confirmed unauthenticated sign-out clears protected cache entries (session, account, identity, profiles).
+    authState = "signed_out";
+    await act(async () => {
+      await session.confirm();
+    });
+    expect(await screen.findByRole("heading", { name: "Sign in to Picket" })).toBeInTheDocument();
+    expect(qc.getQueryData(qk.session)).toBeUndefined();
+    expect(qc.getQueryData(qk.account)).toBeUndefined();
+    expect(qc.getQueryData(qk.identity)).toBeUndefined();
+    expect(qc.getQueryData(["config", "profiles"])).toBeUndefined();
+    expect(api.calls.some((c) => c.path === "/profiles")).toBe(true);
+  });
+
+  it("recovers from failed account and session refreshes after a confirmed 204 password change in FirstRunSetup and Administration (#1238)", async () => {
+    let initialPassword = true;
+    let failAccount = false;
+    let failSession = false;
+    let sessionId = "sess-initial";
+    let createdAt = "2026-11-24T01:00:00Z";
+
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/session",
+        refuses: true,
+        body: () =>
+          failSession
+            ? reply(500, { error: { code: "internal", message: "session read failed" } })
+            : testSession(sessionId, createdAt),
+      },
+      {
+        method: "GET",
+        path: "/account",
+        refuses: true,
+        body: () =>
+          failAccount
+            ? reply(500, { error: { code: "internal", message: "account read failed" } })
+            : {
+                user: "admin",
+                provider: "local",
+                initial_password: initialPassword,
+                password_changed_at: "2026-11-24T02:00:00Z",
+                theme: null,
+              },
+      },
+      {
+        method: "POST",
+        path: "/account/password",
+        body: () => {
+          initialPassword = false;
+          sessionId = "sess-after-pw";
+          createdAt = "2026-11-24T05:00:00Z";
+          failAccount = true;
+          failSession = true;
+          return reply(204, undefined);
+        },
+      },
+    ]);
+
+    renderLive("/admin");
+    await screen.findByRole("heading", { name: "Set administrator password" });
+
+    fireEvent.change(screen.getByLabelText("Current password"), { target: { value: "init" } });
+    fireEvent.change(screen.getByLabelText("New password"), { target: { value: "next-pw" } });
+    fireEvent.change(screen.getByLabelText("Confirm new password"), { target: { value: "next-pw" } });
+    fireEvent.click(screen.getByRole("button", { name: "Change password" }));
+
+    // Password changed frame is shown (not the setup form) with read error and Retry.
+    expect(await screen.findByRole("heading", { name: "Password changed" })).toBeInTheDocument();
+    expect(screen.getByText(/Could not refresh account and session details/i)).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Set administrator password" })).not.toBeInTheDocument();
+
+    // Retry performs reads only (still 1 POST /account/password); recover account first while session still fails.
+    failAccount = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await screen.findByRole("heading", { name: "Administration" });
+    expect(api.calls.filter((c) => c.method === "POST" && c.path === "/account/password")).toHaveLength(1);
+
+    // Administration SessionSection keeps old dates out of view and offers Retry on failed session read.
+    expect(await screen.findByText("Could not load session details")).toBeInTheDocument();
+    expect(screen.getByText(/session read failed/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Refreshing session details/i)).not.toBeInTheDocument();
+
+    failSession = false;
+    fireEvent.click(within(screen.getByText("Could not load session details").closest("section")!).getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("admin")).toBeInTheDocument();
+    expect(screen.queryByText("Could not load session details")).not.toBeInTheDocument();
+    expect(api.calls.filter((c) => c.method === "POST" && c.path === "/account/password")).toHaveLength(1);
+  });
+
+  it("shows first-run HTTP warning, offline password recovery guidance, and distinguishes bootstrap 403 refusal (#1240)", async () => {
+    let sessionMode: "403" | "401" | "ok" = "403";
+    mockApi([
+      {
+        method: "GET",
+        path: "/session",
+        refuses: true,
+        body: () => {
+          if (sessionMode === "403") {
+            return reply(403, { error: { code: "forbidden", message: "this account may not use the UI API" } });
+          }
+          if (sessionMode === "401") {
+            return reply(401, { error: { code: "unauthenticated", message: "sign in first" } });
+          }
+          return testSession("sess-http");
+        },
+      },
+      {
+        method: "DELETE",
+        path: "/session",
+        refuses: true,
+        body: () => reply(403, { error: { code: "forbidden", message: "unknown Host" } }),
+      },
+      {
+        method: "GET",
+        path: "/account",
+        body: {
+          user: "admin",
+          provider: "local",
+          initial_password: true,
+          password_changed_at: null,
+          theme: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/identity",
+        body: {
+          instance_id: "inst-http",
+          fingerprint: "SHA256:http",
+          dataset: "d-http",
+          version: "0.2.0",
+          plain_http: true,
+          lanca_zones: ["home.arpa"],
+          services: { downloads: "", root: "", downloads_http: null, metrics: null },
+        },
+      },
+    ]);
+
+    const origLocation = window.location;
+    Object.defineProperty(window, "location", {
+      configurable: true,
+      value: new URL("http://198.51.100.20:8443/admin"),
+    });
+    try {
+      renderLive("/admin");
+      // Bootstrap 403 shows "Access refused" (not "Unable to reach Picket Core"), and failed Log out stays unconfirmed.
+      expect(await screen.findByRole("heading", { name: "Access refused" })).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Log out" }));
+      expect(await screen.findByText("Sign-out not confirmed")).toBeInTheDocument();
+
+      // Switch to 401 -> SignInScreen shows remote plain HTTP warning AND offline recovery guidance.
+      sessionMode = "401";
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+      expect(await screen.findByRole("heading", { name: "Sign in to Picket" })).toBeInTheDocument();
+      expect(screen.getByText("Unencrypted connection")).toBeInTheDocument();
+      expect(screen.getByText(/picket-core passwd/i)).toBeInTheDocument();
+
+      // Switch to signed-in first-run -> FirstRunSetup ALSO shows remote plain HTTP warning.
+      sessionMode = "ok";
+      await act(async () => {
+        await session.confirm();
+      });
+      expect(await screen.findByRole("heading", { name: "Set administrator password" })).toBeInTheDocument();
+      expect(screen.getByText("Unencrypted connection")).toBeInTheDocument();
+
+      // Skip first-run -> Administration shows offline recovery guidance and plain HTTP banner stays visible.
+      fireEvent.click(screen.getByRole("button", { name: "Continue for now" }));
+      expect(await screen.findByRole("heading", { name: "Administration" })).toBeInTheDocument();
+      expect(screen.getByText(/picket-core passwd/i)).toBeInTheDocument();
+    } finally {
+      Object.defineProperty(window, "location", { configurable: true, value: origLocation });
+    }
+  });
+
+  it("falls back to light theme without throwing when window.matchMedia is missing across signed-out and signed-in shells (#1242)", async () => {
+    const origMatchMedia = window.matchMedia;
+    // @ts-expect-error simulating environments without matchMedia
+    delete window.matchMedia;
+    let signedIn = false;
+    try {
+      mockApi([
+        {
+          method: "GET",
+          path: "/session",
+          refuses: true,
+          body: () =>
+            signedIn
+              ? testSession("sess-no-mm")
+              : reply(401, { error: { code: "unauthenticated", message: "sign in first" } }),
+        },
+        {
+          method: "POST",
+          path: "/session",
+          body: () => {
+            signedIn = true;
+            return testSession("sess-no-mm");
+          },
+        },
+      ]);
+      renderLive("/");
+      expect(await screen.findByRole("heading", { name: "Sign in to Picket" })).toBeInTheDocument();
+      expect(document.documentElement.dataset.theme).toBe("light");
+
+      // Also mount the signed-in shell (exercising useShellRail as well as useBrowserDark).
+      fireEvent.change(screen.getByLabelText("Password"), { target: { value: "pw" } });
+      fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+      expect(await screen.findByRole("heading", { name: "Overview" })).toBeInTheDocument();
+      expect(document.documentElement.dataset.theme).toBe("light");
+    } finally {
+      Object.defineProperty(window, "matchMedia", {
+        configurable: true,
+        writable: true,
+        value: origMatchMedia,
+      });
+    }
   });
 });

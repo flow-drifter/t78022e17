@@ -37,6 +37,7 @@ import type {
 import { asReason, reasonWords } from "@/features/queries/reason";
 import { displayText, flaggedDomainsOf } from "@/lib/defang";
 import { escapeControl } from "@/lib/text";
+import { useShellOverlay } from "../../console/overlay-context";
 import {
   Action,
   FactList,
@@ -844,17 +845,19 @@ function NewLookupProviderDialog({
     }
   }
 
+  const active = useShellOverlay();
   return (
     <Dialog.Root
-      open={open}
+      open={open && active}
       onOpenChange={(next) => {
+        if (!active) return;
         if (!next) resetForm();
         onOpenChange(next);
       }}
     >
-      <Dialog.Portal>
+      <Dialog.Portal keepMounted={open}>
         <Dialog.Backdrop className="scrim" />
-        <Dialog.Popup className="popup editor">
+        <Dialog.Popup className="popup editor" inert={!active || undefined} finalFocus={active ? undefined : false}>
           <div className="editor-head">
             <Dialog.Title>New lookup provider</Dialog.Title>
             <Dialog.Close className="icon" aria-label="Close dialog">
