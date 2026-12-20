@@ -4785,3 +4785,146 @@ async fn profile_usage_members_include_controller_ids_across_gateways_with_overl
         json!("ap-shared")
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn network_policy_firewall_scopes_and_modes_round_trip() {
+    let (c, e1, _) = setup(json!({})).await;
+    let r = read("r1", Timestamp::now(), true, "Home");
+    post_read(&c, &e1, &r).await;
+    let g = generation(&c, &e1).await;
+
+    // Invalid wire value `whole_network` is rejected.
+    let (st, _) = send_policy_put(
+        &c,
+        &e1.id,
+        &g,
+        json!({
+            "network": "lan",
+            "ipv6": "reject",
+            "destination": "enforce",
+            "add_entries": true,
+            "granularity": "whole_network",
+            "on_full": "reply_anyway",
+            "confirm_before_answer": false
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Gateway-wide `global` scope round-trips under both enforce and monitor.
+    for (dest, gran, add_entries, confirm, on_full) in [
+        ("enforce", "global", true, false, "servfail"),
+        ("enforce", "global", true, true, "reply_anyway"),
+        ("monitor", "global", true, false, "reply_anyway"),
+        ("enforce", "per_device", true, false, "reply_anyway"),
+        ("enforce", "per_device", false, false, "reply_anyway"),
+    ] {
+        let saved = put_policy(
+            &c,
+            &e1.id,
+            &g,
+            json!({
+                "network": "lan",
+                "ipv6": "reject",
+                "destination": dest,
+                "add_entries": add_entries,
+                "granularity": gran,
+                "on_full": on_full,
+                "confirm_before_answer": confirm,
+            }),
+        )
+        .await;
+        assert_eq!(saved["policy"]["destination"], dest);
+        assert_eq!(saved["policy"]["granularity"], gran);
+        assert_eq!(saved["policy"]["add_entries"], add_entries);
+        assert_eq!(saved["policy"]["confirm_before_answer"], confirm);
+        assert_eq!(saved["policy"]["on_full"], on_full);
+
+        let rows = policies(&c, &format!("?edge={}", e1.id)).await;
+        let lan = row(&rows, &e1.id, "lan");
+        assert_eq!(lan["policy"]["destination"], dest);
+        assert_eq!(lan["policy"]["granularity"], gran);
+        assert_eq!(lan["policy"]["add_entries"], add_entries);
+        assert_eq!(lan["policy"]["confirm_before_answer"], confirm);
+        assert_eq!(lan["policy"]["on_full"], on_full);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inactive_primary_and_additional_bindings_remove_before_read_and_unblock_profile_delete() {
+    let (c, e1, _) = setup(json!({})).await;
+    post_read(&c, &e1, &read("r1", Timestamp::now(), true, "Home")).await;
+    put_entity(
+        &c,
+        "profiles",
+        "temp-extra",
+        json!({"id": "temp-extra", "name": "Temporary Extra"}),
+    )
+    .await;
+
+    let primary = bind(&c, &e1, json!({"object": "lan", "profile": "home"})).await;
+    let g1 = generation(&c, &e1).await;
+    let (st, extra_saved) = save_bindings(
+        &c,
+        &e1.id,
+        json!({
+            "upsert": [{
+                "generation": g1,
+                "edge": e1.id,
+                "object": "lan",
+                "profile": "temp-extra",
+                "additional": true
+            }]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{extra_saved}");
+    let extra_id = extra_saved[0]["id"].as_str().unwrap().to_owned();
+    let primary_id = primary["id"].as_str().unwrap().to_owned();
+
+    let remove_body = json!({"delete": [extra_id, primary_id]});
+    let (st, old_preview) = send_ui(&c, Method::POST, "/unifi/preview", Some(remove_body.clone())).await;
+    assert_eq!(st, StatusCode::OK, "{old_preview}");
+    let stale_token = old_preview["edges"][0]["token"].as_str().unwrap().to_owned();
+
+    // Replace controller without a complete inventory read yet: no network, policy, or NAT row.
+    connect(&c, &e1, json!({"url": "https://192.168.9.1"})).await;
+    assert_eq!(get(&c, "/unifi/networks").await.1, json!([]));
+    assert_eq!(get(&c, "/unifi/network-policies").await.1, json!([]));
+    let (_, bindings) = get(&c, "/unifi/bindings").await;
+    assert_eq!(bindings.as_array().unwrap().len(), 2, "{bindings}");
+    assert!(
+        bindings
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|b| b["state"] == "controller_changed" && b["name"].is_null()),
+        "{bindings}"
+    );
+
+    // Inactive bindings still block deleting their profiles.
+    assert_eq!(
+        send_ui(&c, Method::DELETE, "/profiles/temp-extra", None).await.0,
+        StatusCode::CONFLICT
+    );
+
+    // Stale preview token from prior controller is refused with snapshot_changed.
+    assert_error(
+        save_with(&c, &stale_token, remove_body.clone()).await,
+        StatusCode::CONFLICT,
+        "snapshot_changed",
+    );
+
+    // Core previews and removes inactive primary + additional bindings before any complete read.
+    let (st, fresh_preview) = send_ui(&c, Method::POST, "/unifi/preview", Some(remove_body.clone())).await;
+    assert_eq!(st, StatusCode::OK, "{fresh_preview}");
+    assert_eq!(fresh_preview["edges"][0]["read_id"], "");
+    let fresh_token = fresh_preview["edges"][0]["token"].as_str().unwrap().to_owned();
+    let (st, v) = save_with(&c, &fresh_token, remove_body).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(get(&c, "/unifi/bindings").await.1, json!([]));
+
+    // Subsequent profile deletion succeeds.
+    let (st, v) = send_ui(&c, Method::DELETE, "/profiles/temp-extra", None).await;
+    assert!(st.is_success(), "delete temp-extra after cleanup: {st} {v}");
+}

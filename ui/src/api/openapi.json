@@ -14436,7 +14436,7 @@
           "granularity": {
             "$ref": "#/components/schemas/FwGranularity",
             "default": "per_device",
-            "description": "Requesting-device (`per_device`) or shared (`whole_network`) destination firewall scope."
+            "description": "Requesting-device (`per_device`) or gateway-wide (`global`) destination firewall scope."
           },
           "ipv6": {
             "$ref": "#/components/schemas/Ipv6Dns",
