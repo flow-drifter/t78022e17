@@ -134,10 +134,11 @@ function describeReleaseNextSteps(
 ): { unsupportedRelease: boolean; guidanceTitle: string | null; guidanceDetail: string | null } {
   if (held?.reason === "unsupported_release") {
     const heldMsg = held.message.trim();
+    const prefix = heldMsg ? `${heldMsg} ` : "";
     return {
       unsupportedRelease: true,
       guidanceTitle: "Gateway release unsupported",
-      guidanceDetail: `${heldMsg ? `${heldMsg} ` : ""}Core withdraws release offers and refuses install requests for releases below the upgrade floor. Install a supported release directly on the device.`,
+      guidanceDetail: `${prefix}Core withdraws release offers and refuses install requests for releases below the upgrade floor. Install a supported release directly on the device.`,
     };
   }
   if (rel.next === "downgrade") {
@@ -464,9 +465,10 @@ function formatConfigHeld(held: EdgeStatusView["config_held"] | undefined): Edge
 }
 
 function extractActivationSteps(activation: EdgeStatusView["activation"] | undefined): { done: number; total: number } | null {
-  const steps = activation?.steps;
-  if (!steps || steps.done === undefined || steps.total === undefined) return null;
-  return { done: steps.done, total: steps.total };
+  const done = activation?.steps?.done;
+  const total = activation?.steps?.total;
+  if (done === undefined || total === undefined) return null;
+  return { done, total };
 }
 
 function resolveActiveConfigId(status: EdgeStatusLike): string | null {

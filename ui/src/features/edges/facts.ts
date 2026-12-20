@@ -382,19 +382,22 @@ export function eventWords(kind: string, detail: unknown): { title: string; text
     }
     case "activation_reverted": {
       const target = short(d.target ?? d.head ?? d.config);
+      const subject = target ? `version ${target}` : versionSubject(d);
       const reason = detailText(d.reason);
+      const reasonSuffix = reason ? `: ${reason}` : "";
       return {
         title,
-        text: `Reverted ${target ? `version ${target}` : versionSubject(d)}${reason ? `: ${reason}` : ""}.`,
+        text: `Reverted ${subject}${reasonSuffix}.`,
       };
     }
     case "recovery_unavailable": {
       const target = short(d.target ?? d.claimed_target);
+      const targetSuffix = target ? ` (target ${target})` : "";
       const reason = detailText(d.reason) ?? "rollback did not complete";
       const tries = formatTriesSuffix(d.tries);
       return {
         title,
-        text: `Could not restore previous rules${target ? ` (target ${target})` : ""}${tries}: ${reason}.`,
+        text: `Could not restore previous rules${targetSuffix}${tries}: ${reason}.`,
       };
     }
     case "update_ok":

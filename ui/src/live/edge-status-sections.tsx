@@ -539,10 +539,13 @@ function buildCacheRows(cache: NonNullable<HeartbeatOperationalStats["cache"]>):
 }
 
 function buildFirewallRows(fw: NonNullable<HeartbeatOperationalStats["firewall"]>): FactRow[] {
-  const rows: FactRow[] = fw.sets.map((s) => ({
-    label: `Firewall set · ${escapeControl(s.name)}`,
-    value: `${fmt(s.entries)} / ${fmt(s.max)}${s.fillPercent === null ? "" : ` (${s.fillPercent}%)`}`,
-  }));
+  const rows: FactRow[] = fw.sets.map((s) => {
+    const fillSuffix = s.fillPercent === null ? "" : ` (${s.fillPercent}%)`;
+    return {
+      label: `Firewall set · ${escapeControl(s.name)}`,
+      value: `${fmt(s.entries)} / ${fmt(s.max)}${fillSuffix}`,
+    };
+  });
   if (fw.rejects > 0 || fw.monRejects > 0 || fw.sets.length > 0) {
     rows.push({
       label: "Firewall rejections",
