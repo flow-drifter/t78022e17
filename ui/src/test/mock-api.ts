@@ -243,6 +243,9 @@ export function mockApi(routes: Route[] = []) {
     if (req.method === "GET" && path === "/allow-grants") {
       return respond(200, { items: [], next_cursor: null });
     }
+    if (req.method === "GET" && path === "/lookup-provider-status") {
+      return respond(200, { items: [], next_cursor: null });
+    }
     if (req.method === "GET" && path === "/coverage") {
       return respond(200, {
         query_logs: { retained_from: null, retention_s: 604800, sample_s: null },

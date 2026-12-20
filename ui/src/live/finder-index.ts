@@ -323,6 +323,44 @@ const DEVICE_ASSIGNMENT_SETTINGS: readonly ResourceSettingSpec[] = [
   { page: "unifi", field: "UniFi device name", aliases: "device rename unifi" },
 ];
 
+const LOOKUP_COMMON_SETTINGS: readonly ResourceSettingSpec[] = [
+  { page: "lookups", field: "Name", aliases: "lookup provider name" },
+  { page: "lookups", field: "Category", aliases: "lookup provider category security privacy mixed" },
+  { page: "lookups", field: "Enable self-test", aliases: "lookup provider self test health check" },
+  { page: "lookups", field: "Before-answer timeout (ms)", aliases: "lookup timeout inline sync before answer" },
+  { page: "lookups", field: "Background timeout (ms)", aliases: "lookup timeout async after answer background" },
+  { page: "lookups", field: "Failure mode", aliases: "lookup fail mode open closed before answer timeout error" },
+  { page: "lookups", field: "Retry failed background checks", aliases: "lookup retries async background" },
+  { page: "lookups", field: "Block verdict lifetime (seconds)", aliases: "lookup cache ttl block" },
+  { page: "lookups", field: "Clean verdict lifetime (seconds)", aliases: "lookup cache ttl clean" },
+  { page: "lookups", field: "Unknown verdict lifetime (seconds)", aliases: "lookup cache ttl unknown" },
+  { page: "lookups", field: "Error cache lifetime (seconds)", aliases: "lookup cache ttl error" },
+  { page: "lookups", field: "Scope query types", aliases: "lookup scope qtypes query types" },
+];
+
+const LOOKUP_SELFTEST_SETTINGS: readonly ResourceSettingSpec[] = [
+  { page: "lookups", field: "Test domain", aliases: "lookup self test domain name" },
+  { page: "lookups", field: "Expected verdict", aliases: "lookup self test expect block clean" },
+  { page: "lookups", field: "Self-test schedule", aliases: "lookup self test cron schedule" },
+];
+
+const LOOKUP_DNS_SETTINGS: readonly ResourceSettingSpec[] = [
+  { page: "lookups", field: "Lookup preset", aliases: "dns lookup preset" },
+  { page: "lookups", field: "Upstream group", aliases: "dns lookup upstream group servers" },
+  { page: "lookups", field: "Query type", aliases: "dns lookup query type qtype" },
+];
+
+const LOOKUP_HTTP_SETTINGS: readonly ResourceSettingSpec[] = [
+  { page: "lookups", field: "HTTP method", aliases: "http lookup method get post" },
+  { page: "lookups", field: "URL template", aliases: "http lookup url endpoint" },
+  { page: "lookups", field: "Verdict JSONPath", aliases: "http lookup verdict path jsonpath" },
+  { page: "lookups", field: "Block condition", aliases: "http lookup verdict block if" },
+  { page: "lookups", field: "Clean condition", aliases: "http lookup verdict clean if" },
+  { page: "lookups", field: "Outbound proxy", aliases: "http lookup proxy egress" },
+  { page: "lookups", field: "DNS group", aliases: "http lookup direct dns group" },
+  { page: "lookups", field: "Trust store", aliases: "http lookup tls trust store ca" },
+];
+
 const ALL_SYSTEM_DESCRIPTORS: readonly SettingDescriptor[] = [
   ...LIVE_SETTINGS_FIELDS.map(
     (f): SettingDescriptor => ({
@@ -351,6 +389,10 @@ const ALL_RESOURCE_SPECS: readonly ResourceSettingSpec[] = [
   ...NETWORK_SETTINGS,
   ...EDGE_SETTINGS,
   ...DEVICE_ASSIGNMENT_SETTINGS,
+  ...LOOKUP_COMMON_SETTINGS,
+  ...LOOKUP_SELFTEST_SETTINGS,
+  ...LOOKUP_DNS_SETTINGS,
+  ...LOOKUP_HTTP_SETTINGS,
 ];
 
 export const LIVE_INDEXED_SETTINGS = {
@@ -534,6 +576,51 @@ function addUnifiDeviceSettingHits(
   }
 }
 
+/** Extracts saved and effective preset DNS rule IDs from a lookup provider without reading secrets. */
+export function lookupDnsRuleIds(provider: LookupProviderDef): string[] {
+  if (provider.module !== "dns") return [];
+  const cfg = provider.config;
+  if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) return [];
+  const rules = (cfg as { rules?: unknown }).rules;
+  if (!Array.isArray(rules)) return [];
+  const ids: string[] = [];
+  for (const rule of rules) {
+    if (!rule || typeof rule !== "object" || Array.isArray(rule)) continue;
+    const rid = (rule as { id?: unknown }).id;
+    if (typeof rid === "string" && rid.trim().length > 0) ids.push(rid.trim());
+  }
+  return ids;
+}
+
+function hasLookupSelfTest(provider: LookupProviderDef): boolean {
+  const cfg = provider.config;
+  if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) return false;
+  const st = (cfg as { self_test?: unknown }).self_test;
+  if (!st || typeof st !== "object" || Array.isArray(st)) return false;
+  const name = (st as { name?: unknown }).name;
+  return typeof name === "string" && name.trim().length > 0;
+}
+
+function specsForLookupProvider(provider: LookupProviderDef): ResourceSettingSpec[] {
+  const specs: ResourceSettingSpec[] = [...LOOKUP_COMMON_SETTINGS];
+  if (hasLookupSelfTest(provider)) specs.push(...LOOKUP_SELFTEST_SETTINGS);
+  if (provider.module === "dns") specs.push(...LOOKUP_DNS_SETTINGS);
+  else if (provider.module === "http_json") specs.push(...LOOKUP_HTTP_SETTINGS);
+  return specs;
+}
+
+function addLookupSettingHits(map: Map<string, LiveSettingHit>, lookups: readonly LookupProviderDef[]): void {
+  for (const provider of lookups) {
+    const id = provider.id ?? "";
+    if (!id) continue;
+    addResourceSpecs(map, specsForLookupProvider(provider), {
+      id,
+      name: escapeControl(provider.name || id),
+      detail: provider.module ? escapeControl(provider.module) : undefined,
+    });
+  }
+}
+
 function buildResourceSettingHits(data: FinderData): LiveSettingHit[] {
   const map = new Map<string, LiveSettingHit>();
   const edges = data.edges ?? [];
@@ -545,6 +632,7 @@ function buildResourceSettingHits(data: FinderData): LiveSettingHit[] {
   addEdgeSettingHits(map, edges);
   addClientSettingHits(map, data.unifiClients ?? [], edgeNames);
   addUnifiDeviceSettingHits(map, data.unifiDevices ?? [], edges, edgeNames);
+  addLookupSettingHits(map, data.lookups ?? []);
 
   return [...map.values()];
 }
@@ -770,15 +858,30 @@ function collectLookupFinderResults(
   needle: string,
   term: string,
 ): FinderResult[] {
-  const matches: FinderResult[] = [];
+  const ranked: { result: FinderResult; rank: number }[] = [];
   for (const p of lookups ?? []) {
     const id = p.id ?? "";
+    if (!id) continue;
     const name = p.name || id;
-    if (id && [name, id, p.module, p.category].some((v) => typeof v === "string" && v.toLowerCase().includes(needle))) {
-      matches.push({ page: "lookups", id, name: escapeControl(name), detail: "Lookup providers" });
-    }
+    const baseFields = [name, id, p.module, p.category].filter(
+      (v): v is string => typeof v === "string" && v.length > 0,
+    );
+    const ruleIds = lookupDnsRuleIds(p);
+    const rank = matchRank([id, ...ruleIds], [name], [...baseFields, ...ruleIds], needle);
+    if (rank === 0) continue;
+    const matchedBase = baseFields.some((v) => v.toLowerCase().includes(needle));
+    const detail = matchedBase ? "Lookup providers" : "Lookup providers · DNS rule";
+    ranked.push({
+      rank,
+      result: { page: "lookups", id, name: escapeControl(name), detail },
+    });
   }
-  return capFinderGroup("lookups", matches, term);
+  ranked.sort((a, b) => b.rank - a.rank);
+  return capFinderGroup(
+    "lookups",
+    ranked.map((r) => r.result),
+    term,
+  );
 }
 
 function collectAlertFinderResults(alerts: Alert[] | undefined, needle: string, term: string): FinderResult[] {

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
@@ -786,10 +786,12 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     fireEvent.click(screen.getByRole("button", { name: /Test now/i }));
     expect(await screen.findByText("Self-test finished: pass")).toBeInTheDocument();
 
-    // Live cache flush separates pending from confirmed
+    // Live cache flush requires confirmation and separates requested/pending from confirmed
     fireEvent.click(screen.getByRole("button", { name: /Clear cache/i }));
-    expect(await screen.findByText("Cache flush requested (pending confirmation)")).toBeInTheDocument();
-    expect(screen.getByText(/waiting on gateways: e-home/i)).toBeInTheDocument();
+    const confirmFlush = await screen.findByRole("dialog", { name: /Clear all cached verdicts for Reputation API/i });
+    fireEvent.click(within(confirmFlush).getByRole("button", { name: "Clear all caches" }));
+    expect(await screen.findByText(/Cache flush (requested|pending confirmation)/i)).toBeInTheDocument();
+    expect(screen.getByText(/waiting on Home gateway/i)).toBeInTheDocument();
 
     // Pre-save scope error surfaced inline in Settings tab
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
@@ -1064,8 +1066,11 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
 
     fireEvent.click(screen.getByRole("button", { name: "Create provider" }));
     await waitFor(() => expect(createdBody).toBeDefined());
+    expect(String(createdBody?.id)).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+    );
     expect(createdBody).toEqual({
-      id: "quad9-live",
+      id: createdBody?.id,
       name: "Quad9 Live",
       module: "dns",
       preset: { id: "quad9", params: {} },
@@ -1222,7 +1227,9 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     // 1. Flush receipt stays pending when only one scope in flush_history is confirmed.
     renderLive("/lookups/dns-custom");
     fireEvent.click(await screen.findByRole("button", { name: /Clear cache/i }));
-    expect(await screen.findByText("Cache flush requested (pending confirmation)")).toBeInTheDocument();
+    const confirmDnsFlush = await screen.findByRole("dialog", { name: /Clear all cached verdicts for Custom DNS/i });
+    fireEvent.click(within(confirmDnsFlush).getByRole("button", { name: "Clear all caches" }));
+    expect(await screen.findByText(/Cache flush (requested|pending confirmation)/i)).toBeInTheDocument();
     expect(screen.queryByText("Cache flush confirmed")).not.toBeInTheDocument();
 
     // 2. Typing spaces, commas, clearing qtypes, and clearing self-test domain preserve interactive editing.
@@ -1974,8 +1981,10 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     fireEvent.click(within(dialog).getByRole("button", { name: "Create provider" }));
 
     await waitFor(() => expect(postBodies).toHaveLength(1));
+    expect(String(postBodies[0]?.id)).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+    );
     expect(postBodies[0]).toMatchObject({
-      id: "custom-filter",
       name: "Custom Filter",
       module: "dns",
       config: {
@@ -2266,8 +2275,11 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
 
     fireEvent.click(within(dialog).getByRole("button", { name: "Create provider" }));
     await waitFor(() => expect(postBodies).toHaveLength(1));
+    expect(String(postBodies[0]?.id)).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+    );
     expect(postBodies[0]).toEqual({
-      id: "my-nextdns",
+      id: postBodies[0]?.id,
       name: "My NextDNS",
       module: "dns",
       preset: { id: "nextdns", params: { self_test: "deny.example" } },
@@ -2398,8 +2410,10 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     fireEvent.click(within(dialog).getByRole("button", { name: "Create provider" }));
 
     await waitFor(() => expect(postBodies).toHaveLength(1));
+    expect(String(postBodies[0]?.id)).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
+    );
     expect(postBodies[0]).toMatchObject({
-      id: "reputation-api",
       module: "http_json",
       scope: { exclude_bundles: ["lookup-exclude", "allow-common", "corp-internal"] },
     });
@@ -3060,5 +3074,483 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     // Confirm refsMode unused can be toggled without lint warning.
     refsMode = "unused";
     expect(refsMode).toBe("unused");
+  });
+
+  it("renders batched lookup health overview without per-row status fan-out and handles gateway cache flush lifecycle (#1191)", async () => {
+    let statusBatchFails = true;
+    let gwFlushConfirmed = false;
+    let gw2Attempts = 0;
+    let gw1RequestId = "";
+
+    const edges = [
+      { id: "e-home", name: "Home gateway", status: { edge: "e-home", online: true, last_seen: "2026-11-24T01:05:00Z", conditions: [] } },
+      { id: "e-branch", name: "Branch gateway", status: { edge: "e-branch", online: true, last_seen: "2026-11-24T01:05:00Z", conditions: [] } },
+      { id: "e-off", name: "Cabin gateway", status: { edge: "e-off", online: false, last_seen: "2026-11-24T00:10:00Z", conditions: [] } },
+    ];
+
+    const providers = [
+      { id: "p-active", name: "Active DNS", module: "dns", category: "security", config: { servers: { group: "g-1" }, rules: [] }, cache_generation: "gen-a1" },
+      { id: "p-rl", name: "Rate Limited API", module: "http_json", category: "security", config: { method: "GET", url: "https://rl.example/{domain}" }, cache_generation: "gen-rl1" },
+      { id: "p-auth", name: "Broken Auth API", module: "http_json", category: "security", config: { method: "GET", url: "https://auth.example/{domain}" }, cache_generation: "gen-au1" },
+      { id: "p-off", name: "Offline Edge DNS", module: "dns", category: "security", config: { servers: { group: "g-1" }, rules: [] }, cache_generation: "gen-of1" },
+    ];
+
+    const batchSummaries = [
+      {
+        provider: "p-active",
+        module: "dns",
+        state: "active",
+        retry_at: null,
+        breaker: "closed",
+        paused_until: null,
+        calls: 20,
+        errors: 0,
+        error_rate: 0,
+        latency_ms: { p50: 12.4, p99: 28.9 },
+        edge_calls: 50,
+        edge_errors: 1,
+        queue: 2,
+        verdicts: 15,
+        blocks: 3,
+        last_self_test: { at: "2026-11-24T01:04:00Z", result: "pass" },
+        open_alert_id: null,
+        open_alert_count: 0,
+        flush_state: "confirmed",
+        core_active: true,
+        online_edges: 2,
+        offline_edges: 1,
+        sync_attached: true,
+      },
+      {
+        provider: "p-rl",
+        module: "http_json",
+        state: "rate_limited",
+        retry_at: "2026-11-24T02:00:00Z",
+        breaker: "open",
+        paused_until: "2026-11-24T01:30:00Z",
+        calls: 100,
+        errors: 12,
+        error_rate: 0.12,
+        latency_ms: { p50: 84.0, p99: 190.2 },
+        edge_calls: 0,
+        edge_errors: 0,
+        queue: 4,
+        verdicts: 8,
+        blocks: 1,
+        last_self_test: { at: "2026-11-24T01:02:00Z", result: "fail" },
+        open_alert_id: 77,
+        open_alert_count: 2,
+        flush_state: "pending",
+        core_active: true,
+        online_edges: 0,
+        offline_edges: 0,
+        sync_attached: false,
+      },
+      {
+        provider: "p-auth",
+        module: "http_json",
+        state: "invalid_credentials",
+        retry_at: null,
+        breaker: "closed",
+        paused_until: null,
+        calls: 3,
+        errors: 3,
+        error_rate: 1.0,
+        latency_ms: null,
+        edge_calls: 0,
+        edge_errors: 0,
+        queue: 0,
+        verdicts: 0,
+        blocks: 0,
+        last_self_test: null,
+        open_alert_id: 78,
+        open_alert_count: 1,
+        flush_state: "confirmed",
+        core_active: true,
+        online_edges: 0,
+        offline_edges: 0,
+        sync_attached: false,
+      },
+      {
+        provider: "p-off",
+        module: "dns",
+        state: "active",
+        retry_at: null,
+        breaker: "closed",
+        paused_until: null,
+        calls: 0,
+        errors: 0,
+        error_rate: 0,
+        latency_ms: null,
+        edge_calls: 0,
+        edge_errors: 0,
+        queue: 0,
+        verdicts: 0,
+        blocks: 0,
+        last_self_test: null,
+        open_alert_id: null,
+        open_alert_count: 0,
+        flush_state: "confirmed",
+        core_active: false,
+        online_edges: 0,
+        offline_edges: 2,
+        sync_attached: true,
+      },
+    ];
+
+    const api = mockApi([
+      { method: "GET", path: "/lookup-providers", pure: true, body: { items: providers, next_cursor: null } },
+      { method: "GET", path: "/edges", pure: true, body: { items: edges, next_cursor: null } },
+      {
+        method: "GET",
+        path: "/lookup-provider-status",
+        refuses: true,
+        body: () =>
+          statusBatchFails
+            ? reply(503, { error: { code: "unavailable", message: "status store busy" } })
+            : { items: batchSummaries, next_cursor: null },
+      },
+      {
+        method: "GET",
+        path: "/lookup-providers/p-active/status",
+        pure: true,
+        body: () => ({
+          provider: "p-active",
+          module: "dns",
+          cache_generation: "gen-a1",
+          state: "active",
+          retry_at: null,
+          breaker: "closed",
+          paused_until: null,
+          calls: 20,
+          errors: 0,
+          timeouts: 0,
+          rejected: 0,
+          refused: 0,
+          auth_errors: 0,
+          cache_hits: 15,
+          cache_misses: 5,
+          error_rate: 0,
+          latency_ms: { p50: 12.4, p99: 28.9 },
+          queue: 2,
+          queue_by_reason: { after_answer: 2 },
+          verdicts: 15,
+          tombstones: 0,
+          blocks: 3,
+          verdict_set: null,
+          last_self_test: { at: "2026-11-24T01:04:00Z", result: "pass" },
+          self_test: { name: "bad.example", expect: "block", cron: "0 */6 * * *" },
+          open_alert_id: null,
+          open_alerts: [],
+          flush_state: gwFlushConfirmed ? "confirmed" : "pending",
+          flush_history: [
+            ...(gw1RequestId
+              ? [
+                  {
+                    id: 901,
+                    scope: "edge",
+                    edge: "e-home",
+                    cache_generation: "gen-a1",
+                    request_id: gw1RequestId,
+                    requested_at: "2026-11-24T01:06:00Z",
+                    confirmed: gwFlushConfirmed,
+                    confirmed_at: gwFlushConfirmed ? "2026-11-24T01:06:05Z" : null,
+                  },
+                ]
+              : []),
+            {
+              id: 900,
+              scope: "edge",
+              edge: "e-gone",
+              cache_generation: "gen-a1",
+              request_id: "req-older-900",
+              requested_at: "2026-11-24T00:30:00Z",
+              confirmed: true,
+              confirmed_at: "2026-11-24T00:30:04Z",
+            },
+          ],
+          limits: { max_inflight: 64, rps: 50, burst: 300 },
+          instances: [
+            {
+              where: "e-home",
+              online: true,
+              state: "active",
+              breaker_open: false,
+              flush_state: gwFlushConfirmed ? "confirmed" : "pending",
+              calls: 35,
+              errors: 0,
+              timeouts: 0,
+              rejected: 0,
+              refused: 0,
+              auth_errors: 0,
+              paused: 0,
+              cache_hits: 30,
+              cache_misses: 5,
+              set_hits: 0,
+              in_flight: 1,
+              cache_generation: "gen-a1",
+              reported_at: "2026-11-24T01:05:00Z",
+              retry_at: null,
+            },
+            {
+              where: "e-branch",
+              online: true,
+              state: "active",
+              breaker_open: false,
+              flush_state: "confirmed",
+              calls: 15,
+              errors: 1,
+              timeouts: 0,
+              rejected: 0,
+              refused: 0,
+              auth_errors: 0,
+              paused: 0,
+              cache_hits: 10,
+              cache_misses: 5,
+              set_hits: 0,
+              in_flight: 0,
+              cache_generation: "gen-a1",
+              reported_at: "2026-11-24T01:05:00Z",
+              retry_at: null,
+            },
+            {
+              where: "e-off",
+              online: false,
+              state: "active",
+              breaker_open: false,
+              flush_state: "confirmed",
+              calls: 0,
+              errors: 0,
+              timeouts: 0,
+              rejected: 0,
+              refused: 0,
+              auth_errors: 0,
+              paused: 0,
+              cache_hits: 0,
+              cache_misses: 0,
+              set_hits: 0,
+              in_flight: null,
+              cache_generation: "gen-a1",
+              reported_at: "2026-11-24T00:10:00Z",
+              retry_at: null,
+            },
+          ],
+        }),
+      },
+      { method: "GET", path: "/logs", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/references", pure: true, body: { used_by: [], uses: [] } },
+      {
+        method: "POST",
+        path: "/edges/e-home/flush",
+        body: () => {
+          gw1RequestId = "req-home-1234";
+          return { request_id: gw1RequestId };
+        },
+      },
+      {
+        method: "POST",
+        path: "/edges/e-branch/flush",
+        refuses: true,
+        body: () => {
+          gw2Attempts += 1;
+          if (gw2Attempts === 1) {
+            return reply(503, { error: { code: "edge_unreachable", message: "gateway connection reset" } });
+          }
+          return { request_id: "req-branch-5678" };
+        },
+      },
+    ]);
+
+    const { qc } = renderLive("/lookups");
+    // 1. Failed batch status read shows explicit Unknown states and warning with Retry, with zero per-row /status fan-out.
+    expect(await screen.findByText("Could not load lookup provider status")).toBeInTheDocument();
+    expect(screen.getAllByText("Unknown").length).toBeGreaterThanOrEqual(4);
+    expect(api.calls.filter((c) => /^\/lookup-providers\/[^/]+\/status$/.test(c.path))).toHaveLength(0);
+
+    // 2. Retrying loads batched health across all providers (no per-row fan-out).
+    statusBatchFails = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("Rate limited")).toBeInTheDocument();
+    expect(screen.getByText("Invalid credentials")).toBeInTheDocument();
+    expect(screen.getByText("Gateways offline")).toBeInTheDocument();
+    expect(screen.getByText(/2 alerts/i)).toBeInTheDocument();
+    expect(screen.getByText(/70 calls/i)).toBeInTheDocument();
+    expect(screen.getByText(/12\.4 ms/i)).toBeInTheDocument();
+    expect(api.calls.filter((c) => /^\/lookup-providers\/[^/]+\/status$/.test(c.path))).toHaveLength(0);
+
+    // 3. Open Active DNS inspector: check latency, queue breakdown, gateway display names, unavailable missing gateway in history.
+    fireEvent.click(screen.getByRole("link", { name: "Active DNS" }));
+    const inspector = await screen.findByRole("complementary", { name: "Details" });
+    expect(await within(inspector).findByText("p50 12.4 ms · p99 28.9 ms")).toBeInTheDocument();
+    expect(within(inspector).getByText(/after answer: 2/i)).toBeInTheDocument();
+    expect(within(inspector).getByText(/Unavailable gateway \(e-gone\)/i)).toBeInTheDocument();
+
+    // Offline gateway displays unavailable cache action instead of sending flush.
+    const cabinCard = within(inspector).getByText("Cabin gateway").closest(".live-subcard") as HTMLElement;
+    expect(within(cabinCard).getByRole("button", { name: /Clear gateway cache/i })).toHaveAttribute("aria-disabled", "true");
+
+    // 4. Per-gateway flush on Home gateway: confirmation names gateway & scope, tracks request_id through Pending -> Confirmed.
+    const homeCard = within(inspector).getByText("Home gateway").closest(".live-subcard") as HTMLElement;
+    fireEvent.click(within(homeCard).getByRole("button", { name: /Clear gateway cache/i }));
+    const gwDialog = await screen.findByRole("dialog", { name: /Clear gateway cache on Home gateway/i });
+    expect(within(gwDialog).getByText(/Active DNS/i)).toBeInTheDocument();
+    fireEvent.click(within(gwDialog).getByRole("button", { name: "Clear gateway cache" }));
+    expect(await within(homeCard).findByText(/(Requested|Pending confirmation) \(req-home\)/i)).toBeInTheDocument();
+
+    // Delayed confirmation flips Home gateway receipt to Confirmed without losing history entries.
+    gwFlushConfirmed = true;
+    await act(async () => {
+      await qc.invalidateQueries({ queryKey: ["lookup-providers", "p-active", "status"] });
+    });
+    expect(await within(homeCard).findByText(/^Confirmed\b/i)).toBeInTheDocument();
+    expect(within(inspector).getByText(/Home gateway \(req req-home\)/i)).toBeInTheDocument();
+
+    // 5. Per-gateway flush failure on Branch gateway renders inline error + Retry isolated to Branch gateway.
+    const branchCard = within(inspector).getByText("Branch gateway").closest(".live-subcard") as HTMLElement;
+    fireEvent.click(within(branchCard).getByRole("button", { name: /Clear gateway cache/i }));
+    const branchDialog = await screen.findByRole("dialog", { name: /Clear gateway cache on Branch gateway/i });
+    fireEvent.click(within(branchDialog).getByRole("button", { name: "Clear gateway cache" }));
+    expect(await within(branchCard).findByText("Could not clear cache on Branch gateway")).toBeInTheDocument();
+    expect(within(branchCard).getByText(/gateway connection reset/i)).toBeInTheDocument();
+    // Home gateway's confirmed state is untouched.
+    expect(within(homeCard).getByText(/^Confirmed\b/i)).toBeInTheDocument();
+
+    // Retrying Branch gateway succeeds independently.
+    fireEvent.click(within(branchCard).getByRole("button", { name: "Retry" }));
+    expect(await within(branchCard).findByText(/Requested \(req-bran\)/i)).toBeInTheDocument();
+  });
+
+  it("hides provider ID on create, preserves generated UUID across failed retries, and filters list by DNS rule IDs (#1192)", async () => {
+    const postBodies: Record<string, unknown>[] = [];
+    let createAttempt = 0;
+
+    mockApi([
+      {
+        method: "GET",
+        path: "/lookup-providers",
+        pure: true,
+        body: {
+          items: [
+            {
+              id: "legacy-dns",
+              name: "Quad9 Primary",
+              module: "dns",
+              category: "security",
+              preset: { id: "quad9", params: {} },
+              config: {
+                servers: { group: "g-dns" },
+                rules: [
+                  { id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", verdict: "block", reason: "Preset malware", when: { rcode: ["NXDOMAIN"] } },
+                  { id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", verdict: "block", reason: "Custom sinkhole", when: { ede: [15] } },
+                ],
+              },
+            },
+            {
+              id: "legacy-dns-2",
+              name: "Quad9 Secondary",
+              module: "dns",
+              category: "security",
+              preset: { id: "quad9", params: {} },
+              config: {
+                servers: { group: "g-dns" },
+                rules: [
+                  { id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", verdict: "block", reason: "Preset malware", when: { rcode: ["NXDOMAIN"] } },
+                ],
+              },
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/lookup-modules", pure: true, body: REAL_LOOKUP_MODULES },
+      {
+        method: "GET",
+        path: "/upstream-groups",
+        pure: true,
+        body: {
+          items: [{ id: "g-dns", name: "DNS Group", upstreams: ["u-1"], strategy: "fastest", optimistic: true, exclude: [], members: [] }],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/upstreams",
+        pure: true,
+        body: {
+          items: [{ id: "u-1", name: "DoT 1", protocol: "dot", ip: "9.9.9.9", port: 853, tls_host: "dns.quad9.net", operator: "quad9", block_page_ips: [] }],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/proxies", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/bundles", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/secrets", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/trust-stores", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/edges", pure: true, body: { items: [], next_cursor: null } },
+      {
+        method: "POST",
+        path: "/lookup-modules/http_json/resolve",
+        pure: true,
+        body: (c: Call) => defaultResolvedLookupView("http_json", (c.body as Record<string, unknown> | undefined) ?? {}),
+      },
+      {
+        method: "POST",
+        path: "/lookup-modules/dns/resolve",
+        pure: true,
+        body: (c: Call) => defaultResolvedLookupView("dns", (c.body as Record<string, unknown> | undefined) ?? {}),
+      },
+      {
+        method: "POST",
+        path: "/lookup-providers",
+        refuses: true,
+        body: (c: Call) => {
+          createAttempt += 1;
+          const body = c.body as Record<string, unknown>;
+          postBodies.push(body);
+          if (createAttempt === 1) {
+            return reply(422, { error: { code: "invalid", message: "temporary validation failure" } });
+          }
+          return reply(201, { id: String(body.id), entity: body, warnings: [] });
+        },
+      },
+    ]);
+
+    renderLive("/lookups");
+    expect(await screen.findByRole("link", { name: "Quad9 Primary" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Quad9 Secondary" })).toBeInTheDocument();
+
+    // 1. Lookup list search matches custom rule ID (1 provider) and shared preset rule ID (both providers).
+    const searchInput = screen.getByLabelText("Search lookup providers");
+    fireEvent.change(searchInput, { target: { value: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" } });
+    expect(screen.getByRole("link", { name: "Quad9 Primary" })).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Quad9 Secondary" })).not.toBeInTheDocument();
+
+    fireEvent.change(searchInput, { target: { value: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } });
+    expect(screen.getByRole("link", { name: "Quad9 Primary" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Quad9 Secondary" })).toBeInTheDocument();
+    fireEvent.change(searchInput, { target: { value: "" } });
+
+    // 2. New lookup provider dialog has no editable ID field and reuses the same generated UUID across failed retries.
+    fireEvent.click(screen.getByRole("button", { name: /New lookup provider/i }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).queryByLabelText(/^ID$/i)).not.toBeInTheDocument();
+
+    await selectChoiceOption("Module", "HTTP JSON API (http_json)");
+    expect(await within(dialog).findByDisplayValue("A, AAAA, HTTPS, CNAME")).toBeInTheDocument();
+    fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Quad9 Primary" } });
+    fireEvent.change(within(dialog).getByLabelText("URL template"), { target: { value: "https://api.example/v1/{domain}" } });
+    fireEvent.change(within(dialog).getByLabelText("Verdict JSONPath"), { target: { value: "$.score" } });
+    fireEvent.change(within(dialog).getByLabelText("Block condition"), { target: { value: ">= 7" } });
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create provider" }));
+    expect(await within(dialog).findByText(/temporary validation failure/i)).toBeInTheDocument();
+    expect(postBodies).toHaveLength(1);
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Create provider" }));
+    await waitFor(() => expect(postBodies).toHaveLength(2));
+    const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+    expect(String(postBodies[0]?.id)).toMatch(uuidRe);
+    expect(postBodies[1]?.id).toBe(postBodies[0]?.id);
+    // Same display name did not collide with legacy-dns ID.
+    expect(postBodies[1]?.id).not.toBe("legacy-dns");
   });
 });

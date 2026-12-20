@@ -15,17 +15,20 @@ import {
   useLookupProviderLogs,
   useLookupProviderResolved,
   useLookupProviderStatus,
+  useLookupProvidersStatus,
   useTestLookupProvider,
 } from "@/api/queries/lookups";
 import type {
   BundleDef,
   EdgeView,
   LogRecord,
+  LookupFlushRecord,
   LookupFlushed,
   LookupInstance,
   LookupModuleInfo,
   LookupProviderDef,
   LookupProviderStatus,
+  LookupProviderStatusSummary,
   LookupView,
   ProxyDef,
   ResolvedView,
@@ -37,10 +40,12 @@ import type {
 } from "@/api/types";
 import { asReason, reasonWords } from "@/features/queries/reason";
 import { displayText, flaggedDomainsOf } from "@/lib/defang";
+import { generateEntityId } from "@/lib/ids";
 import { deepEqual } from "@/lib/merge";
 import { escapeControl } from "@/lib/text";
 import { useShellOverlay } from "../../console/overlay-context";
 import {
+  Action,
   FactList,
   Identity,
   InlineEdit,
@@ -51,11 +56,13 @@ import {
   QuickActions,
   Section,
   State,
+  UnavailableAction,
   type FactRow,
 } from "../../console/primitives";
 import { fmt, lowerLabel, names, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import { isLookupProviderSync } from "./dns-groups";
+import { lookupDnsRuleIds } from "./finder-index";
 import {
   asRecord,
   asString,
@@ -64,7 +71,6 @@ import {
   lookupStateTone,
   omitKey,
   shouldSelectLiveRow,
-  slugify,
   useLatestAsync,
 } from "./helpers";
 import {
@@ -166,78 +172,188 @@ function LookupAlertBanner({ status, go }: Readonly<{ status: LookupProviderStat
   );
 }
 
-function instanceName(inst: LookupInstance, edges: EdgeView[]): string {
+interface EdgeFlushOp {
+  status: "requested" | "error";
+  requestId?: string;
+  requestedAt?: string;
+  error?: string;
+}
+
+function edgeDisplayName(edgeId: string, edges: readonly EdgeView[], edgesLoaded: boolean): string {
+  const found = edges.find((e) => e.id === edgeId);
+  if (found) return escapeControl(found.name || edgeId);
+  return edgesLoaded ? `Unavailable gateway (${escapeControl(edgeId)})` : escapeControl(edgeId);
+}
+
+function instanceName(inst: LookupInstance, edges: readonly EdgeView[], edgesLoaded: boolean): string {
   if (inst.where === "core") return "Picket Core";
-  const found = edges.find((e) => e.id === inst.where);
-  return escapeControl(found?.name || inst.where);
+  return edgeDisplayName(inst.where, edges, edgesLoaded);
+}
+
+function renderEdgeFlushStatus(
+  edgeId: string,
+  inst: LookupInstance,
+  op: EdgeFlushOp | undefined,
+  flushHistory: readonly LookupFlushRecord[],
+): ReactNode {
+  if (op?.requestId) {
+    const matched = flushHistory.find(
+      (rec) => rec.scope === "edge" && rec.edge === edgeId && rec.request_id === op.requestId,
+    );
+    if (matched) {
+      if (matched.confirmed) {
+        return (
+          <State tone="green">
+            Confirmed {matched.confirmed_at ? relativeTime(matched.confirmed_at) : ""}
+          </State>
+        );
+      }
+      return (
+        <State tone="amber">
+          Pending confirmation ({escapeControl(op.requestId.slice(0, 8))})
+        </State>
+      );
+    }
+    if (op.status === "requested") {
+      return <State tone="blue">Requested ({escapeControl(op.requestId.slice(0, 8))})</State>;
+    }
+  }
+  if (inst.flush_state === "confirmed") {
+    return <State tone="green">Confirmed</State>;
+  }
+  return <State tone="amber">Pending confirmation</State>;
+}
+
+function LookupInstanceCard({
+  providerName,
+  inst,
+  edges,
+  edgesLoaded,
+  flushHistory,
+  op,
+  submitting,
+  onEdgeFlush,
+}: Readonly<{
+  providerName: string;
+  inst: LookupInstance;
+  edges: readonly EdgeView[];
+  edgesLoaded: boolean;
+  flushHistory: readonly LookupFlushRecord[];
+  op: EdgeFlushOp | undefined;
+  submitting: boolean;
+  onEdgeFlush: (edgeId: string) => Promise<void>;
+}>) {
+  const isEdge = inst.where !== "core";
+  const displayName = instanceName(inst, edges, edgesLoaded);
+  const totalCache = inst.cache_hits + inst.set_hits + inst.cache_misses;
+  const hitRate = totalCache > 0 ? `${(((inst.cache_hits + inst.set_hits) * 100) / totalCache).toFixed(1)}%` : "—";
+  const rows: FactRow[] = [
+    {
+      label: "State",
+      value: (
+        <span>
+          <State tone={lookupStateTone(inst.state)}>{lookupStateLabel(inst.state)}</State>
+          {!inst.online ? " · Offline" : ""}
+        </span>
+      ),
+    },
+    { label: "Calls", value: fmt(inst.calls) },
+    { label: "Cache hit rate", value: `${hitRate} (${fmt(inst.cache_hits + inst.set_hits)} hits / ${fmt(inst.cache_misses)} misses)` },
+    { label: "Errors / Timeouts", value: `${fmt(inst.errors)} / ${fmt(inst.timeouts)}` },
+    { label: "Rate limited / Refused / Auth", value: `${fmt(inst.rejected)} / ${fmt(inst.refused)} / ${fmt(inst.auth_errors)}` },
+    {
+      label: "Cache flush",
+      value: renderEdgeFlushStatus(inst.where, inst, op, flushHistory),
+    },
+  ];
+  if (inst.retry_at) rows.push({ label: "Next retry", value: timestamp(inst.retry_at) });
+
+  return (
+    <div className="live-subcard">
+      <div className="provider-order">
+        <strong>{displayName}</strong>
+        {isEdge && inst.online && (
+          <Action
+            label={submitting ? "Clearing…" : "Clear gateway cache"}
+            title={`Clear gateway cache on ${displayName}?`}
+            submit="Clear gateway cache"
+            apply={() => onEdgeFlush(inst.where)}
+          >
+            <p>
+              Clear only <strong>{displayName}</strong>’s local verdict cache for{" "}
+              <strong>{escapeControl(providerName)}</strong>? Picket Core’s verdict store and other gateways are not
+              cleared.
+            </p>
+          </Action>
+        )}
+        {isEdge && !inst.online && (
+          <UnavailableAction reason="Gateway is offline. Reconnect this gateway to clear its local cache, or use Clear cache above to advance the cache generation across all targets.">
+            Clear gateway cache
+          </UnavailableAction>
+        )}
+      </div>
+      <FactList rows={rows} />
+      {op?.status === "error" && op.error && (
+        <Note
+          severity="warning"
+          title={`Could not clear cache on ${displayName}`}
+          action={
+            <button
+              type="button"
+              className="text-link"
+              disabled={submitting}
+              onClick={() => void onEdgeFlush(inst.where)}
+            >
+              Retry
+            </button>
+          }
+        >
+          <p>{op.error}</p>
+        </Note>
+      )}
+    </div>
+  );
 }
 
 function LookupInstancesSection({
   providerId,
+  providerName,
   instances,
   edges,
+  edgesLoaded,
+  flushHistory,
+  edgeFlushOps,
+  flushingEdges,
   onEdgeFlush,
-  edgeFlushPending,
 }: Readonly<{
   providerId: string;
+  providerName: string;
   instances: LookupInstance[];
-  edges: EdgeView[];
-  onEdgeFlush: (edgeId: string) => void;
-  edgeFlushPending: boolean;
+  edges: readonly EdgeView[];
+  edgesLoaded: boolean;
+  flushHistory: readonly LookupFlushRecord[];
+  edgeFlushOps: Readonly<Record<string, EdgeFlushOp>>;
+  flushingEdges: ReadonlySet<string>;
+  onEdgeFlush: (edgeId: string) => Promise<void>;
 }>) {
   return (
     <Section title="Sender activity">
       {instances.length === 0 ? (
         <p>No active instances reported yet.</p>
       ) : (
-        instances.map((inst) => {
-          const isEdge = inst.where !== "core";
-          const totalCache = inst.cache_hits + inst.set_hits + inst.cache_misses;
-          const hitRate = totalCache > 0 ? `${(((inst.cache_hits + inst.set_hits) * 100) / totalCache).toFixed(1)}%` : "—";
-          const rows: FactRow[] = [
-            {
-              label: "State",
-              value: (
-                <span>
-                  <State tone={lookupStateTone(inst.state)}>{lookupStateLabel(inst.state)}</State>
-                  {!inst.online ? " · Offline" : ""}
-                </span>
-              ),
-            },
-            { label: "Calls", value: fmt(inst.calls) },
-            { label: "Cache hit rate", value: `${hitRate} (${fmt(inst.cache_hits + inst.set_hits)} hits / ${fmt(inst.cache_misses)} misses)` },
-            { label: "Errors / Timeouts", value: `${fmt(inst.errors)} / ${fmt(inst.timeouts)}` },
-            { label: "Rate limited / Refused / Auth", value: `${fmt(inst.rejected)} / ${fmt(inst.refused)} / ${fmt(inst.auth_errors)}` },
-            {
-              label: "Cache flush",
-              value:
-                inst.flush_state === "confirmed" ? (
-                  <State tone="green">Confirmed</State>
-                ) : (
-                  <State tone="amber">Pending confirmation</State>
-                ),
-            },
-          ];
-          if (inst.retry_at) rows.push({ label: "Next retry", value: timestamp(inst.retry_at) });
-          return (
-            <div key={`${providerId}:${inst.where}`} className="live-subcard">
-              <div className="provider-order">
-                <strong>{instanceName(inst, edges)}</strong>
-                {isEdge && inst.online && (
-                  <button
-                    type="button"
-                    className="text-link"
-                    disabled={edgeFlushPending}
-                    onClick={() => onEdgeFlush(inst.where)}
-                  >
-                    Clear gateway cache
-                  </button>
-                )}
-              </div>
-              <FactList rows={rows} />
-            </div>
-          );
-        })
+        instances.map((inst) => (
+          <LookupInstanceCard
+            key={`${providerId}:${inst.where}`}
+            providerName={providerName}
+            inst={inst}
+            edges={edges}
+            edgesLoaded={edgesLoaded}
+            flushHistory={flushHistory}
+            op={edgeFlushOps[inst.where]}
+            submitting={flushingEdges.has(inst.where)}
+            onEdgeFlush={onEdgeFlush}
+          />
+        ))
       )}
     </Section>
   );
@@ -339,83 +455,164 @@ function SelfTestSection({
   );
 }
 
+function formatLatencyFact(latency: LookupProviderStatus["latency_ms"]): string | null {
+  if (!latency) return null;
+  const parts: string[] = [];
+  if (typeof latency.p50 === "number" && Number.isFinite(latency.p50)) parts.push(`p50 ${latency.p50.toFixed(1)} ms`);
+  if (typeof latency.p99 === "number" && Number.isFinite(latency.p99)) parts.push(`p99 ${latency.p99.toFixed(1)} ms`);
+  return parts.length > 0 ? parts.join(" · ") : null;
+}
+
+function formatQueueBreakdown(byReason: LookupProviderStatus["queue_by_reason"]): string | null {
+  const entries = Object.entries(byReason).filter(([, count]) => count > 0);
+  if (entries.length === 0) return null;
+  return entries.map(([reason, count]) => `${escapeControl(reason.replaceAll("_", " "))}: ${fmt(count)}`).join(" · ");
+}
+
+function formatFlushHistoryLabel(
+  rec: LookupFlushRecord,
+  edges: readonly EdgeView[],
+  edgesLoaded: boolean,
+): string {
+  if (rec.scope === "edge" && rec.edge) {
+    const gw = edgeDisplayName(rec.edge, edges, edgesLoaded);
+    const ref = rec.request_id ? `req ${escapeControl(rec.request_id.slice(0, 8))}` : escapeControl(rec.cache_generation.slice(0, 8));
+    return `${gw} (${ref})`;
+  }
+  return `Core & all gateways (${escapeControl(rec.cache_generation.slice(0, 8))})`;
+}
+
+function allTargetReceiptBanner(
+  flushReceipt: LookupFlushed,
+  status: LookupProviderStatus,
+  edges: readonly EdgeView[],
+  edgesLoaded: boolean,
+): { severity?: "warning"; title: string; body: string } {
+  const gen = escapeControl(flushReceipt.cache_generation.slice(0, 16));
+  const matchedAll = status.flush_history.find(
+    (rec) => rec.scope === "all" && rec.cache_generation === flushReceipt.cache_generation,
+  );
+  const confirmedNow =
+    flushReceipt.confirmed ||
+    Boolean(matchedAll?.confirmed) ||
+    (status.cache_generation === flushReceipt.cache_generation && status.flush_state === "confirmed");
+  if (confirmedNow) {
+    return {
+      title: "Cache flush confirmed",
+      body: `Generation ${gen} confirmed across Core and all gateways.`,
+    };
+  }
+  const pendingNames = flushReceipt.pending_edges.map((eid) => edgeDisplayName(eid, edges, edgesLoaded));
+  const waitingText = pendingNames.length > 0 ? `; waiting on ${pendingNames.join(", ")}` : "";
+  if (matchedAll) {
+    return {
+      severity: "warning",
+      title: "Cache flush pending confirmation",
+      body: `Generation ${gen} is pending confirmation${waitingText}.`,
+    };
+  }
+  return {
+    severity: "warning",
+    title: "Cache flush requested",
+    body: `Generation ${gen} requested${waitingText}.`,
+  };
+}
+
 function CacheFlushSection({
+  providerName,
   status,
+  edges,
+  edgesLoaded,
   flushReceipt,
   flushError,
   flushing,
   onFlush,
 }: Readonly<{
+  providerName: string;
   status: LookupProviderStatus;
+  edges: readonly EdgeView[];
+  edgesLoaded: boolean;
   flushReceipt: LookupFlushed | null;
   flushError: string;
   flushing: boolean;
-  onFlush: () => void;
+  onFlush: () => Promise<void>;
 }>) {
   const flushTone = status.flush_state === "confirmed" ? "green" : "amber";
   const flushLabel = status.flush_state === "confirmed" ? "Confirmed" : "Pending confirmation";
   const receiptIndex = flushReceipt
-    ? status.flush_history.findIndex((rec) => rec.cache_generation === flushReceipt.cache_generation)
+    ? status.flush_history.findIndex(
+        (rec) => rec.scope === "all" && rec.cache_generation === flushReceipt.cache_generation,
+      )
     : -1;
-  const receiptConfirmedNow =
-    flushReceipt !== null &&
-    (flushReceipt.confirmed ||
-      (status.cache_generation === flushReceipt.cache_generation && status.flush_state === "confirmed"));
   const showReceipt = flushReceipt !== null && receiptIndex <= 0;
+  const receiptBanner = showReceipt ? allTargetReceiptBanner(flushReceipt, status, edges, edgesLoaded) : null;
+  const latencyText = formatLatencyFact(status.latency_ms);
+  const queueBreakdown = formatQueueBreakdown(status.queue_by_reason);
+
+  const facts: FactRow[] = [
+    { label: "Cached verdicts", value: fmt(status.verdicts) },
+    { label: "Blocks retained", value: fmt(status.blocks) },
+    {
+      label: "Queued lookups",
+      value: queueBreakdown ? `${fmt(status.queue)} (${queueBreakdown})` : fmt(status.queue),
+    },
+    ...(latencyText ? [{ label: "Core call latency", value: latencyText }] : []),
+    { label: "Cache generation", value: escapeControl(status.cache_generation.slice(0, 16)) },
+    { label: "Flush state", value: <State tone={flushTone}>{flushLabel}</State> },
+  ];
 
   return (
     <Section title="Verdict cache & clearing">
-      <FactList
-        rows={[
-          { label: "Cached verdicts", value: fmt(status.verdicts) },
-          { label: "Blocks retained", value: fmt(status.blocks) },
-          { label: "Queued lookups", value: fmt(status.queue) },
-          { label: "Cache generation", value: escapeControl(status.cache_generation.slice(0, 16)) },
-          { label: "Flush state", value: <State tone={flushTone}>{flushLabel}</State> },
-        ]}
-      />
+      <FactList rows={facts} />
       <QuickActions>
-        <button type="button" className="action secondary" disabled={flushing} onClick={onFlush}>
-          <Eraser size={14} /> {flushing ? "Clearing…" : "Clear cache"}
-        </button>
+        <Action
+          label={flushing ? "Clearing…" : "Clear cache"}
+          title={`Clear all cached verdicts for ${escapeControl(providerName)}?`}
+          submit="Clear all caches"
+          icon={<Eraser size={14} />}
+          apply={onFlush}
+        >
+          <p>
+            Clear cached verdicts for <strong>{escapeControl(providerName)}</strong> on <strong>Picket Core</strong>{" "}
+            and advance the cache generation across all gateways running this provider.
+          </p>
+        </Action>
       </QuickActions>
       {flushError && (
-        <Note severity="warning" title="Could not clear cache">
+        <Note
+          severity="warning"
+          title="Could not clear cache"
+          action={
+            <button type="button" className="text-link" disabled={flushing} onClick={() => void onFlush()}>
+              Retry
+            </button>
+          }
+        >
           <p>{flushError}</p>
         </Note>
       )}
-      {showReceipt && (
-        <Note
-          severity={receiptConfirmedNow ? undefined : "warning"}
-          title={receiptConfirmedNow ? "Cache flush confirmed" : "Cache flush requested (pending confirmation)"}
-        >
-          <p>
-            {receiptConfirmedNow
-              ? `Generation ${escapeControl(flushReceipt.cache_generation.slice(0, 16))} confirmed across all targets.`
-              : `Generation ${escapeControl(flushReceipt.cache_generation.slice(0, 16))} requested; waiting on gateways: ${flushReceipt.pending_edges.map(escapeControl).join(", ")}.`}
-          </p>
+      {receiptBanner && (
+        <Note severity={receiptBanner.severity} title={receiptBanner.title}>
+          <p>{receiptBanner.body}</p>
         </Note>
       )}
       {status.flush_history.length > 0 && (
         <div className="live-subcard">
           <strong>Recent cache flushes</strong>
           <FactList
-            rows={status.flush_history.slice(0, 5).map((rec) => {
-              const scopeLabel =
-                rec.scope === "edge" && rec.edge ? `Gateway ${escapeControl(rec.edge)}` : "Core & gateways";
-              return {
-                label: `${scopeLabel} (${escapeControl(rec.cache_generation.slice(0, 8))})`,
-                value: (
-                  <span>
-                    {rec.confirmed ? (
-                      <State tone="green">Confirmed {rec.confirmed_at ? relativeTime(rec.confirmed_at) : ""}</State>
-                    ) : (
-                      <State tone="amber">Requested {relativeTime(rec.requested_at)} (pending)</State>
-                    )}
-                  </span>
-                ),
-              };
-            })}
+            rows={status.flush_history.slice(0, 10).map((rec) => ({
+              key: String(rec.id),
+              label: formatFlushHistoryLabel(rec, edges, edgesLoaded),
+              value: (
+                <span>
+                  {rec.confirmed ? (
+                    <State tone="green">Confirmed {rec.confirmed_at ? relativeTime(rec.confirmed_at) : ""}</State>
+                  ) : (
+                    <State tone="amber">Pending · requested {relativeTime(rec.requested_at)}</State>
+                  )}
+                </span>
+              ),
+            }))}
           />
         </div>
       )}
@@ -979,11 +1176,10 @@ function NewLookupProviderDialog({
   const { notify } = useLiveSession();
   const saveProvider = useSaveEntity("lookup-providers");
   const preview = useDebouncedLookupPreview();
-  const [idOverride, setIdOverride] = useState("");
+  const [generatedId, setGeneratedId] = useState<string>(() => generateEntityId());
   const [draft, setDraft] = useState<LookupIntentDraft>(() => emptyLookupIntent("dns"));
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [error, setError] = useState("");
-  const computedId = idOverride.trim() || slugify(draft.name);
   const effective = asRecord(preview.view?.effective);
   const presetProblem = preview.view?.preset_problem ?? undefined;
   const defaultsReady = preview.status === "ready";
@@ -993,14 +1189,14 @@ function NewLookupProviderDialog({
   useEffect(() => {
     if (open && !wasOpenRef.current) {
       const starter = emptyLookupIntent("dns");
-      preview.schedule(starter.module, buildLookupPayload("new-lookup", { ...starter, name: "New lookup" }));
+      preview.schedule(starter.module, buildLookupPayload(generatedId, { ...starter, name: "New lookup" }));
     }
     wasOpenRef.current = open;
-  }, [open, preview]);
+  }, [open, preview, generatedId]);
 
   function resetForm() {
     preview.cancel(true);
-    setIdOverride("");
+    setGeneratedId(generateEntityId());
     setDraft(emptyLookupIntent("dns"));
     setFieldErrors({});
     setError("");
@@ -1014,7 +1210,7 @@ function NewLookupProviderDialog({
   function scheduleForDraft(next: LookupIntentDraft, debounce = false) {
     preview.schedule(
       next.module,
-      buildLookupPayload(computedId || "new-lookup", { ...next, name: next.name || "New lookup" }),
+      buildLookupPayload(generatedId, { ...next, name: next.name || "New lookup" }),
       debounce ? 150 : 0,
     );
   }
@@ -1053,16 +1249,17 @@ function NewLookupProviderDialog({
       setError(validation.message);
       return;
     }
+    const createdId = generatedId;
     try {
-      const outcome = await saveProvider.mutateAsync({ body: buildLookupPayload(computedId, draft) });
+      const outcome = await saveProvider.mutateAsync({ body: buildLookupPayload(createdId, draft) });
       const warnings = outcomeWarningMessages(outcome);
       if (warnings.length > 0) {
-        pendingCreateWarnings.set(computedId, warnings);
+        pendingCreateWarnings.set(createdId, warnings);
       }
       notify(warnings.length > 0 ? "Lookup provider created with warnings" : "Lookup provider created");
       resetForm();
       onOpenChange(false);
-      onCreated(computedId);
+      onCreated(createdId);
     } catch (err) {
       const mapped = mapWriteError(err);
       const nextFields = mapLookupWriteErrors(mapped, draft.module, activeHeadersForErrorMap(draft, effective));
@@ -1109,26 +1306,6 @@ function NewLookupProviderDialog({
               {fieldErrors.name && (
                 <span id="new-lookup-name-error" className="field-error" role="alert">
                   {fieldErrors.name}
-                </span>
-              )}
-            </div>
-            <div className="field">
-              <label htmlFor="new-lookup-id">ID</label>
-              <input
-                id="new-lookup-id"
-                aria-label="ID"
-                aria-invalid={fieldErrors.id ? true : undefined}
-                aria-describedby={fieldErrors.id ? "new-lookup-id-error" : undefined}
-                placeholder={computedId}
-                value={idOverride}
-                onChange={(e) => {
-                  clearErrors();
-                  setIdOverride(e.target.value);
-                }}
-              />
-              {fieldErrors.id && (
-                <span id="new-lookup-id-error" className="field-error" role="alert">
-                  {fieldErrors.id}
                 </span>
               )}
             </div>
@@ -1200,6 +1377,109 @@ function NewLookupProviderDialog({
   );
 }
 
+function joinMetaNodes(items: readonly { key: string; node: ReactNode }[]): ReactNode {
+  if (items.length === 0) return null;
+  return (
+    <small>
+      {" · "}
+      {items.map((item, idx) => (
+        <span key={item.key}>
+          {idx > 0 ? " · " : ""}
+          {item.node}
+        </span>
+      ))}
+    </small>
+  );
+}
+
+function renderProviderHealthCell(
+  summary: LookupProviderStatusSummary | undefined,
+  statusPending: boolean,
+): ReactNode {
+  if (!summary) {
+    return statusPending ? "Checking…" : <State tone="gray">Unknown</State>;
+  }
+  const metaParts: { key: string; node: ReactNode }[] = [];
+  if (summary.paused_until) {
+    metaParts.push({ key: "paused", node: "Paused" });
+  } else if (summary.retry_at && summary.state !== "active") {
+    metaParts.push({ key: "retry", node: <>Retry {relativeTime(summary.retry_at)}</> });
+  }
+  if (summary.open_alert_count > 0) {
+    metaParts.push({
+      key: "alerts",
+      node: `${fmt(summary.open_alert_count)} ${summary.open_alert_count === 1 ? "alert" : "alerts"}`,
+    });
+  }
+  if (summary.flush_state === "pending") {
+    metaParts.push({ key: "flush", node: "Flush pending" });
+  }
+
+  if (summary.state !== "active") {
+    return (
+      <span>
+        <State tone={lookupStateTone(summary.state)}>{lookupStateLabel(summary.state)}</State>
+        {joinMetaNodes(metaParts)}
+      </span>
+    );
+  }
+  const gatewaysOffline =
+    summary.offline_edges > 0 && summary.online_edges === 0 && (summary.sync_attached || !summary.core_active);
+  if (gatewaysOffline) {
+    return (
+      <span>
+        <State tone="amber">Gateways offline</State>
+        {joinMetaNodes(metaParts)}
+      </span>
+    );
+  }
+  if (!summary.core_active && summary.online_edges === 0 && summary.offline_edges === 0) {
+    return <State tone="gray">Reloading</State>;
+  }
+  if (summary.offline_edges > 0) {
+    metaParts.unshift({ key: "offline", node: `${fmt(summary.offline_edges)} offline` });
+  }
+  return (
+    <span>
+      <State tone="green">Active</State>
+      {joinMetaNodes(metaParts)}
+    </span>
+  );
+}
+
+function renderProviderSelfTestCell(
+  summary: LookupProviderStatusSummary | undefined,
+  statusPending: boolean,
+): ReactNode {
+  if (!summary) {
+    return statusPending ? "…" : <State tone="gray">Unknown</State>;
+  }
+  const result = asString(asRecord(summary.last_self_test).result);
+  if (!result) return "Not run";
+  return <State tone={selfTestResultTone(result)}>{escapeControl(result)}</State>;
+}
+
+function renderProviderActivityCell(
+  summary: LookupProviderStatusSummary | undefined,
+  statusPending: boolean,
+): string {
+  if (!summary) return statusPending ? "…" : "—";
+  const parts: string[] = [];
+  const totalCalls = summary.calls + summary.edge_calls;
+  if (totalCalls > 0) parts.push(`${fmt(totalCalls)} calls`);
+  if (summary.queue > 0) parts.push(`${fmt(summary.queue)} queued`);
+  if (typeof summary.latency_ms?.p50 === "number" && Number.isFinite(summary.latency_ms.p50)) {
+    parts.push(`${summary.latency_ms.p50.toFixed(1)} ms`);
+  }
+  return parts.length > 0 ? parts.join(" · ") : "Idle";
+}
+
+function matchesLookupProviderSearch(p: LookupProviderDef, needle: string): boolean {
+  if (!needle) return true;
+  const fields = [p.name, p.id, p.module, p.category, ...lookupDnsRuleIds(p)];
+  return fields.filter((v): v is string => typeof v === "string").some((v) => v.toLowerCase().includes(needle));
+}
+
 export function LiveLookupsPage({
   selectedId,
   rowLink,
@@ -1216,6 +1496,7 @@ export function LiveLookupsPage({
   go: Go;
 }>) {
   const providersQuery = useEntities("lookup-providers");
+  const statusesQuery = useLookupProvidersStatus();
   const modulesQuery = useLookupModules();
   const groupsQuery = useEntities("upstream-groups");
   const upstreamsQuery = useEntities("upstreams");
@@ -1226,13 +1507,12 @@ export function LiveLookupsPage({
   const [creating, setCreating] = useState(false);
 
   const providers = providersQuery.data ?? [];
+  const statusByProvider = useMemo(
+    () => new Map((statusesQuery.data ?? []).map((s) => [s.provider, s])),
+    [statusesQuery.data],
+  );
   const needle = search.trim().toLowerCase();
-  const visible = providers.filter((p) => {
-    if (!needle) return true;
-    return [p.name, p.id, p.module, p.category]
-      .filter((v): v is string => typeof v === "string")
-      .some((v) => v.toLowerCase().includes(needle));
-  });
+  const visible = providers.filter((p) => matchesLookupProviderSearch(p, needle));
 
   return (
     <>
@@ -1258,12 +1538,30 @@ export function LiveLookupsPage({
           </Note>
         </div>
       )}
+      {statusesQuery.error && !providersQuery.error && (
+        <div className="log-gap">
+          <Note
+            severity="warning"
+            title="Could not load lookup provider status"
+            action={
+              <button type="button" className="text-link" onClick={() => void statusesQuery.refetch()}>
+                Retry
+              </button>
+            }
+          >
+            <p>{errorMessage(statusesQuery.error)}</p>
+          </Note>
+        </div>
+      )}
       <div className="grid-scroll">
         <table aria-label="Lookup providers" className="grid lookups">
           <thead>
             <tr>
               <th>Provider</th>
-              <th>Module</th>
+              <th>Health</th>
+              <th className="col-secondary">Self-test</th>
+              <th className="col-secondary">Activity</th>
+              <th className="col-secondary">Module</th>
               <th className="col-secondary">Category</th>
               <th className="col-secondary">Preset</th>
             </tr>
@@ -1272,6 +1570,7 @@ export function LiveLookupsPage({
             {visible.map((p) => {
               const id = p.id ?? "";
               const presetId = asString(asRecord(p.preset).id);
+              const summary = statusByProvider.get(id);
               return (
                 <tr
                   key={id}
@@ -1286,7 +1585,10 @@ export function LiveLookupsPage({
                       <span>{escapeControl(p.name || id)}</span>
                     </a>
                   </td>
-                  <td>{escapeControl(p.module ?? "—")}</td>
+                  <td>{renderProviderHealthCell(summary, statusesQuery.isPending)}</td>
+                  <td className="col-secondary">{renderProviderSelfTestCell(summary, statusesQuery.isPending)}</td>
+                  <td className="col-secondary">{renderProviderActivityCell(summary, statusesQuery.isPending)}</td>
+                  <td className="col-secondary">{escapeControl(p.module ?? "—")}</td>
                   <td className="col-secondary">{escapeControl(p.category ?? "—")}</td>
                   <td className="col-secondary">{presetId ? escapeControl(presetId) : "Custom"}</td>
                 </tr>
@@ -1360,6 +1662,8 @@ export function LiveLookupInspector({
   const [testReloading, setTestReloading] = useState(false);
   const [flushReceipt, setFlushReceipt] = useState<LookupFlushed | null>(null);
   const [flushError, setFlushError] = useState("");
+  const [edgeFlushOps, setEdgeFlushOps] = useState<Record<string, EdgeFlushOp>>({});
+  const [flushingEdges, setFlushingEdges] = useState<Set<string>>(() => new Set());
   const [savedWarnings, setSavedWarnings] = useState<string[]>(() => {
     const initial = pendingCreateWarnings.get(providerId) ?? [];
     pendingCreateWarnings.delete(providerId);
@@ -1373,6 +1677,7 @@ export function LiveLookupInspector({
   );
   const status = statusQuery.data;
   const edges = edgesQuery.data ?? [];
+  const edgesLoaded = edgesQuery.isSuccess;
   const requireEdges = isLookupProviderSync(providerId, profilesQuery.data ?? []) && edges.length > 0;
 
   async function handleTestNow() {
@@ -1400,17 +1705,45 @@ export function LiveLookupInspector({
   }
 
   async function handleEdgeFlush(edgeId: string) {
-    setFlushError("");
+    setFlushingEdges((prev) => new Set(prev).add(edgeId));
+    setEdgeFlushOps((prev) =>
+      prev[edgeId]?.status === "error"
+        ? Object.fromEntries(Object.entries(prev).filter(([k]) => k !== edgeId))
+        : prev,
+    );
     try {
-      await edgeFlushMutation.mutateAsync({ edgeId, providerId });
-      notify("Gateway cache flush requested");
+      const res = await edgeFlushMutation.mutateAsync({ edgeId, providerId });
+      setEdgeFlushOps((prev) => ({
+        ...prev,
+        [edgeId]: {
+          status: "requested",
+          requestId: res.request_id,
+          requestedAt: new Date().toISOString(),
+        },
+      }));
+      notify(`Cache flush requested on ${edgeDisplayName(edgeId, edges, edgesLoaded)}`);
     } catch (e) {
-      setFlushError(errorMessage(e));
+      setEdgeFlushOps((prev) => ({
+        ...prev,
+        [edgeId]: { status: "error", error: errorMessage(e) },
+      }));
+    } finally {
+      setFlushingEdges((prev) => {
+        const next = new Set(prev);
+        next.delete(edgeId);
+        return next;
+      });
     }
   }
 
   function renderBody() {
-    if (providersQuery.isPending) return <div className="tab-body"><p>Loading lookup provider…</p></div>;
+    if (providersQuery.isPending) {
+      return (
+        <div className="tab-body">
+          <p data-settings-loading="true">Loading lookup provider…</p>
+        </div>
+      );
+    }
     if (providersQuery.isError && !provider) {
       return (
         <div className="tab-body">
@@ -1470,18 +1803,25 @@ export function LiveLookupInspector({
               onTest={() => void handleTestNow()}
             />
             <CacheFlushSection
+              providerName={provider.name || providerId}
               status={status}
+              edges={edges}
+              edgesLoaded={edgesLoaded}
               flushReceipt={flushReceipt}
               flushError={flushError}
               flushing={flushMutation.isPending}
-              onFlush={() => void handleFlushAll()}
+              onFlush={handleFlushAll}
             />
             <LookupInstancesSection
               providerId={providerId}
+              providerName={provider.name || providerId}
               instances={status.instances}
               edges={edges}
-              onEdgeFlush={(edgeId) => void handleEdgeFlush(edgeId)}
-              edgeFlushPending={edgeFlushMutation.isPending}
+              edgesLoaded={edgesLoaded}
+              flushHistory={status.flush_history}
+              edgeFlushOps={edgeFlushOps}
+              flushingEdges={flushingEdges}
+              onEdgeFlush={handleEdgeFlush}
             />
           </>
         )}
