@@ -202,8 +202,13 @@ impl Edge {
     }
 
     /// Publishes `state` as the active snapshot and adopts its config-local UniFi assignment slot
-    /// so subsequent lookups stay consistent with the published configuration.
+    /// so subsequent lookups stay consistent with the published configuration. A change of UniFi
+    /// controller wakes the AP guard worker, which defers deploys until a controller is active.
     pub fn publish_active(&self, state: Arc<ActiveState>) {
+        fn controller(s: &ActiveState) -> Option<&picket_api::unifi::ControllerConfig> {
+            s.config.as_ref().and_then(|d| d.unifi.controller.as_ref())
+        }
+        let controller_changed = controller(&self.active.load()) != controller(&state);
         let prev_lease = self.assignment.held().map(|h| h.lease.clone());
         let slot = state.assignment.clone();
         let next_lease = slot
@@ -216,6 +221,9 @@ impl Edge {
         }
         if next_lease != prev_lease {
             self.heartbeat_now.notify_one();
+        }
+        if controller_changed {
+            self.ap_guard.wake();
         }
     }
 

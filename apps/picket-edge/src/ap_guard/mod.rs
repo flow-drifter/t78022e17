@@ -85,6 +85,28 @@ const RESTART_FILES_UNIT: &str = "u=picket-unifi-guard-files.service; \
       if [ -n \"$inv\" ]; then journalctl -n 3 --no-pager -o cat _SYSTEMD_INVOCATION_ID=\"$inv\" >&2 || true; fi; \
       exit 1; \
     fi";
+/// Starts the AP's check timer, failing the deploy with systemctl's reason when it can't.
+const START_CHECK_TIMER: &str = "t=picket-unifi-guard-check.timer; \
+    if ! err=$(systemctl start \"$t\" 2>&1); then \
+      echo \"$t failed to start: $(printf '%s\\n' \"$err\" | head -n 1)\" >&2; \
+      exit 1; \
+    fi";
+
+/// Activates the guard on an AP once its binary, token and config are in place: install the units
+/// (enabled, not started), write the Bluetooth block files through their unit, run the first
+/// check (which pushes its report), and only then start the check timer. Started any earlier, the
+/// timer's overdue `OnBootSec=` run on an AP up for minutes would race the files unit, find the
+/// files missing and report a repair. The first check failing is reported by the check itself
+/// and doesn't stop the timer; a failed files restart or timer start fails the deploy.
+fn ap_activation_cmd(bin: &str, cfg: &str) -> String {
+    format!(
+        "{bin} --config {cfg} install --role ap; \
+         {RESTART_FILES_UNIT}; \
+         {bin} --config {cfg} check --repair || true; \
+         {START_CHECK_TIMER}"
+    )
+}
+
 /// Minimum cooldown between health-driven repair redeploys so a blocked report push or stamped
 /// version difference never loops every 60 seconds.
 const HEALTH_REDEPLOY_COOLDOWN_SECS: i64 = 15 * 60;
@@ -1433,13 +1455,15 @@ async fn deploy_ap_over_ssh(
     .await
     .context("uploading AP report token")?;
 
-    // Step 3: Upload AP config via mktemp, install AP units (which enables & starts check.timer),
-    // apply Bluetooth files through their unit, and trigger a best-effort initial check push.
-    // Restarting the unit rather than running `apply-files` directly clears a failure left from an
-    // earlier boot (the binary missing, say), so the unit's state matches the result; a failed
-    // restart fails the deploy. Failing checks report via external_health rather than marking the
-    // deployment itself failed.
+    // Step 3: Upload AP config via mktemp, then activate the guard ([`ap_activation_cmd`]).
+    // Restarting the files unit rather than running `apply-files` directly clears a failure left
+    // from an earlier boot (the binary missing, say), so the unit's state matches the result.
+    // Failing checks report via external_health rather than marking the deployment itself failed.
     let cfg_len = ap_config_json.len();
+    let activate = ap_activation_cmd(
+        "/data/picket-unifi-guard/picket-unifi-guard",
+        "/data/picket-unifi-guard/egress.json",
+    );
     let install_cmd = format!(
         "set -e; umask 027; \
          tmp=$(mktemp /data/picket-unifi-guard/.egress.json.XXXXXX); \
@@ -1449,9 +1473,7 @@ async fn deploy_ap_over_ssh(
          chmod 0640 \"$tmp\"; \
          mv -f \"$tmp\" /data/picket-unifi-guard/egress.json; \
          trap - EXIT; \
-         /data/picket-unifi-guard/picket-unifi-guard --config /data/picket-unifi-guard/egress.json install --role ap; \
-         {RESTART_FILES_UNIT}; \
-         /data/picket-unifi-guard/picket-unifi-guard --config /data/picket-unifi-guard/egress.json check --repair || true"
+         {activate}"
     );
     run_ssh_command(target.ip, alias, auth, known_hosts, &install_cmd, ap_config_json)
         .await
@@ -1868,13 +1890,15 @@ async fn prune_unadopted_aps(ctx: &mut ReconcileCtx<'_>, eligible: &[&ApGuardTar
 async fn handle_steady_ap(
     ctx: &mut ReconcileCtx<'_>,
     target: &ApGuardTarget,
-    target_version: &str,
+    offer: &GuardReleaseOffer,
     prev: Option<ApDeployRecord>,
     health: Option<&ExternalHealthEntry>,
     now_unix: i64,
     failed_conditions: &mut Vec<FailedCondition>,
 ) {
     ctx.backoff.remove(&target.mac);
+    let target_version = offer.version.as_str();
+    let failures_before = failed_conditions.len();
     if let Some(ref rec) = prev
         && health.is_none()
         && now_unix.saturating_sub(rec.deployed_at_unix) >= MISSING_REPORT_GRACE_SECS
@@ -1909,9 +1933,32 @@ async fn handle_steady_ap(
             })),
         ));
     }
-    if !ctx.edge.state.get().applied.ap_guard.contains_key(&target.mac)
-        && let Some(rec) = prev
+    // The deploy `prev` records stands, so it is what `applied` reports: also over a `Failed` left
+    // by a later attempt that failed before changing the AP (no active controller yet, say).
+    // Not while this AP has a failure of its own, or for a record of another release.
+    let Some(rec) = prev else {
+        return;
+    };
+    if failed_conditions.len() != failures_before
+        || rec.version != target_version
+        || rec.blake3 != offer.binary_blake3
     {
+        return;
+    }
+    let reported = ctx
+        .edge
+        .state
+        .get()
+        .applied
+        .ap_guard
+        .get(&target.mac)
+        .is_some_and(|r| {
+            r.state == ApGuardDeployState::Deployed
+                && r.version == rec.version
+                && r.blake3 == rec.blake3
+                && r.error.is_none()
+        });
+    if !reported {
         let mac = target.mac.clone();
         let restored = ApGuardResult {
             state: ApGuardDeployState::Deployed,
@@ -2119,6 +2166,15 @@ fn target_still_authorized(edge: &Edge, target: &ApGuardTarget, offer: &GuardRel
         })
 }
 
+/// Whether the active config names the UniFi controller every deploy checks its authority and
+/// the AP against ([`verify_live_authority_and_device`]).
+fn controller_configured(edge: &Edge) -> bool {
+    edge.active()
+        .config
+        .as_ref()
+        .is_some_and(|d| d.unifi.controller.is_some())
+}
+
 async fn reconcile_once(ctx: &mut ReconcileCtx<'_>, desired: &ApGuardDesired, eligible: &[&ApGuardTarget]) {
     // When Core has not supplied an authoritative AP target list (controller refused, snapshot
     // expired, or release-only withdrawal), pause SSH deploys WITHOUT pruning existing host-key
@@ -2136,6 +2192,7 @@ async fn reconcile_once(ctx: &mut ReconcileCtx<'_>, desired: &ApGuardDesired, el
         return;
     };
 
+    let controller_ready = controller_configured(ctx.edge);
     let mut failed_conditions = Vec::new();
     let mut binary_bytes_cache: Option<Result<Vec<u8>, String>> = None;
     let mut ssh_auth_cache: Option<Result<SshAuth, String>> = None;
@@ -2169,13 +2226,21 @@ async fn reconcile_once(ctx: &mut ReconcileCtx<'_>, desired: &ApGuardDesired, el
             handle_steady_ap(
                 ctx,
                 target,
-                &offer.version,
+                offer,
                 prev,
                 health.as_ref(),
                 now_unix,
                 &mut failed_conditions,
             )
             .await;
+            continue;
+        }
+
+        // Core can name targets before the edge activates the config that names their controller
+        // (stored config activation deferred at startup, a fresh edge). A deploy now could only
+        // fail, so wait for that config without raising a failure, backing off or recording one:
+        // activating it wakes this worker ([`Edge::publish_active`]).
+        if !controller_ready {
             continue;
         }
 
@@ -2705,5 +2770,335 @@ mod tests {
         assert_eq!(bad_reply.status, StatusCode::UNAUTHORIZED);
 
         server.abort();
+    }
+
+    /// Runs [`ap_activation_cmd`] under `sh -e` with stand-ins for the guard binary and
+    /// `systemctl` that log each call, the check exiting with `check_status` and the timer start
+    /// failing unless `timer_ok`.
+    fn run_activation(dir: &Path, check_status: u8, timer_ok: bool) -> (std::process::Output, String) {
+        let log = dir.join("calls");
+        std::fs::write(&log, "").unwrap();
+        let guard = format!(
+            "#!/bin/sh\n\
+             echo \"guard $3 $4 $5\" >> {log}\n\
+             [ \"$3\" = check ] && exit {check_status}\n\
+             exit 0\n",
+            log = log.display()
+        );
+        let systemctl = format!(
+            "#!/bin/sh\n\
+             echo \"systemctl $*\" >> {log}\n\
+             if [ \"$1\" = start ] && [ \"$TIMER_OK\" != 1 ]; then\n\
+               echo 'Failed to start picket-unifi-guard-check.timer: Unit not found.' >&2; exit 5\n\
+             fi\n\
+             exit 0\n",
+            log = log.display()
+        );
+        for (name, body) in [("guard", guard.as_str()), ("systemctl", systemctl.as_str())] {
+            let path = dir.join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        }
+        let cmd = ap_activation_cmd(&dir.join("guard").display().to_string(), "/cfg/egress.json");
+        let out = std::process::Command::new("sh")
+            .args(["-ec", &format!("{cmd}; echo deploy done")])
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+            .env("TIMER_OK", if timer_ok { "1" } else { "0" })
+            .output()
+            .unwrap();
+        (out, std::fs::read_to_string(&log).unwrap())
+    }
+
+    #[test]
+    fn activation_starts_the_check_timer_only_after_the_files_and_the_first_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let order = "guard install --role ap\n\
+                     systemctl restart picket-unifi-guard-files.service\n\
+                     guard check --repair \n\
+                     systemctl start picket-unifi-guard-check.timer\n";
+
+        let (out, calls) = run_activation(dir.path(), 0, true);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(calls, order);
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "deploy done\n");
+
+        // A failing first check reports itself; the timer still starts so later checks run.
+        let (out, calls) = run_activation(dir.path(), 1, true);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(calls, order);
+
+        // A timer that can't start fails the deploy with systemctl's reason.
+        let (out, calls) = run_activation(dir.path(), 0, false);
+        assert!(!out.status.success());
+        assert_eq!(calls, order);
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            "picket-unifi-guard-check.timer failed to start: \
+             Failed to start picket-unifi-guard-check.timer: Unit not found.\n"
+        );
+    }
+
+    struct Harness {
+        _dir: tempfile::TempDir,
+        running: crate::service::Running,
+        base_dir: PathBuf,
+        rep_dir: PathBuf,
+        state_path: PathBuf,
+        known_hosts: PathBuf,
+        tokens: Arc<Mutex<TokenStore>>,
+        deploy_state: ApDeployStateFile,
+        backoff: BTreeMap<String, BackoffEntry>,
+        cfg: ApGuardConfig,
+    }
+
+    impl Harness {
+        /// An edge without a core or an active config, its own AP guard worker off so the test
+        /// drives [`reconcile_once`].
+        async fn start() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let cfg_path = dir.path().join("edge.json");
+            let data_dir = dir.path().join("data");
+            let run_dir = dir.path().join("run");
+            std::fs::create_dir_all(&data_dir).unwrap();
+            std::fs::create_dir_all(&run_dir).unwrap();
+            std::fs::write(&cfg_path, br#"{"ap_guard": {"enabled": false}}"#).unwrap();
+            let running = crate::service::start(
+                crate::service::Options {
+                    config: Some(cfg_path),
+                    data_dir: Some(data_dir),
+                    runtime_dir: run_dir,
+                },
+                crate::service::Tuning {
+                    interfaces: Some(crate::dns::interfaces::Interfaces::simulated(Default::default())),
+                    ..Default::default()
+                },
+                |_| {},
+            )
+            .await
+            .unwrap();
+            let base_dir = dir.path().join("ap-guard");
+            std::fs::create_dir_all(&base_dir).unwrap();
+            let tokens = Arc::new(Mutex::new(
+                TokenStore::load(base_dir.join("tokens.json")).unwrap(),
+            ));
+            Self {
+                rep_dir: base_dir.join("reports"),
+                state_path: base_dir.join("state.json"),
+                known_hosts: base_dir.join("known_hosts"),
+                base_dir,
+                tokens,
+                deploy_state: ApDeployStateFile::default(),
+                backoff: BTreeMap::new(),
+                cfg: ApGuardConfig::default(),
+                running,
+                _dir: dir,
+            }
+        }
+
+        fn edge(&self) -> &Edge {
+            &self.running.edge
+        }
+
+        async fn reconcile(&mut self, desired: &ApGuardDesired) {
+            let eligible: Vec<&ApGuardTarget> = desired.targets.as_deref().unwrap_or(&[]).iter().collect();
+            let mut ctx = ReconcileCtx {
+                edge: &self.running.edge,
+                cfg: &self.cfg,
+                base_dir: &self.base_dir,
+                rep_dir: &self.rep_dir,
+                state_path: &self.state_path,
+                known_hosts: &self.known_hosts,
+                report_url: "https://192.0.2.1:8449/ap-guard/report",
+                pin_sha256: "pin",
+                tokens: &self.tokens,
+                deploy_state: &mut self.deploy_state,
+                backoff: &mut self.backoff,
+            };
+            reconcile_once(&mut ctx, desired, &eligible).await;
+        }
+
+        fn deploy_failures(&self) -> Vec<Option<String>> {
+            self.edge()
+                .conditions
+                .snapshot()
+                .into_iter()
+                .filter(|c| c.kind == AP_GUARD_DEPLOY_FAILED)
+                .map(|c| c.key)
+                .collect()
+        }
+
+        fn applied(&self, mac: &str) -> Option<ApGuardResult> {
+            self.edge().state.get().applied.ap_guard.get(mac).cloned()
+        }
+
+        async fn set_applied(&self, mac: &str, res: ApGuardResult) {
+            let mac = mac.to_owned();
+            self.edge()
+                .state
+                .update_async(move |s| {
+                    s.applied.ap_guard.insert(mac, res);
+                })
+                .await
+                .unwrap();
+        }
+
+        /// Takes the AP guard worker's pending wakeup, if there is one.
+        async fn woken(&self) -> bool {
+            tokio::time::timeout(Duration::ZERO, self.edge().ap_guard.wake.notified())
+                .await
+                .is_ok()
+        }
+
+        /// Publishes an active config naming a UniFi controller (or none).
+        fn activate(&self, controller: bool) {
+            let mut policy = picket_api::edge_config::EdgeConfig::default();
+            if controller {
+                policy.unifi.controller = Some(picket_api::unifi::ControllerConfig {
+                    generation: "gen-1".into(),
+                    url: "https://192.0.2.10".into(),
+                    api_key: "${secret:unifi}".into(),
+                    ..Default::default()
+                });
+            }
+            let prev = self.edge().active();
+            self.edge().publish_active(Arc::new(crate::edge::ActiveState {
+                config: Some(Arc::new(crate::desired::Desired::from_policy(policy))),
+                ..(*prev).clone()
+            }));
+        }
+    }
+
+    fn ap_target() -> ApGuardTarget {
+        ApGuardTarget {
+            mac: "02:00:00:00:00:01".into(),
+            device_id: Some("dev-1".into()),
+            name: "AP".into(),
+            model: "UX".into(),
+            ip: Ipv4Addr::new(192, 0, 2, 20),
+            connected: true,
+        }
+    }
+
+    /// An offer whose download fails at once: an attempted deploy shows as a `release` failure.
+    fn undeliverable_offer() -> GuardReleaseOffer {
+        GuardReleaseOffer {
+            version: "0.1.1".into(),
+            arch: "none".into(),
+            manifest_blake3: "m".into(),
+            binary_blake3: "b".into(),
+            size: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn deploys_wait_for_an_active_controller_and_never_outlive_withdrawn_authority() {
+        let mut h = Harness::start().await;
+        let target = ap_target();
+        let desired = ApGuardDesired {
+            guard_release: Some(undeliverable_offer()),
+            targets: Some(vec![target.clone()]),
+        };
+        h.edge().ap_guard.set_desired(desired.clone());
+        assert!(h.woken().await);
+
+        // Targets before the config naming their controller is active: nothing fails, backs off
+        // or is recorded, and no deploy starts.
+        h.reconcile(&desired).await;
+        assert_eq!(h.deploy_failures(), Vec::<Option<String>>::new());
+        assert!(h.backoff.is_empty());
+        assert!(h.applied(&target.mac).is_none());
+        assert!(h.deploy_state.by_mac.is_empty());
+
+        // A config without a controller doesn't wake the worker; one with a controller does.
+        h.activate(false);
+        assert!(!h.woken().await);
+        h.activate(true);
+        assert!(h.woken().await);
+        h.activate(true);
+        assert!(!h.woken().await, "republishing the same controller is no change");
+
+        // Authority withdrawn as the controller activates: the worker woken with the targets it
+        // read before deploys to none of them.
+        h.edge().ap_guard.withdraw();
+        h.reconcile(&desired).await;
+        assert_eq!(h.deploy_failures(), Vec::<Option<String>>::new());
+        assert!(h.backoff.is_empty());
+        assert!(h.applied(&target.mac).is_none());
+
+        // Authority back with the controller active: the deploy is attempted (and here fails at
+        // the download).
+        h.edge().ap_guard.set_desired(desired.clone());
+        h.reconcile(&desired).await;
+        assert_eq!(h.deploy_failures(), vec![Some("release".to_owned())]);
+
+        h.running.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_steady_ap_reports_its_standing_deploy_only_without_a_failure_of_its_own() {
+        let mut h = Harness::start().await;
+        let target = ap_target();
+        let offer = undeliverable_offer();
+        let desired = ApGuardDesired {
+            guard_release: Some(offer.clone()),
+            targets: Some(vec![target.clone()]),
+        };
+        h.edge().ap_guard.set_desired(desired.clone());
+        let report_name = ap_guard_report_name(&target.mac);
+        h.tokens
+            .lock()
+            .unwrap()
+            .ensure_token(&target.mac, target.device_id.as_deref(), &report_name)
+            .unwrap();
+        let now = Timestamp::now().as_second();
+        let record = |deployed_at_unix| ApDeployRecord {
+            device_id: target.device_id.clone(),
+            version: offer.version.clone(),
+            blake3: offer.binary_blake3.clone(),
+            report_url: "https://192.0.2.1:8449/ap-guard/report".into(),
+            pin_sha256: "pin".into(),
+            deployed_at_unix,
+        };
+        let failed = ApGuardResult {
+            state: ApGuardDeployState::Failed,
+            version: offer.version.clone(),
+            blake3: offer.binary_blake3.clone(),
+            at: Timestamp::now(),
+            error: Some("edge has no configured UniFi controller".into()),
+        };
+
+        // Deployed long enough ago that its missing report is a failure: `Failed` stands.
+        h.deploy_state
+            .by_mac
+            .insert(target.mac.clone(), record(now - MISSING_REPORT_GRACE_SECS - 1));
+        h.set_applied(&target.mac, failed.clone()).await;
+        h.reconcile(&desired).await;
+        assert_eq!(h.deploy_failures(), vec![Some(target.mac.clone())]);
+        assert_eq!(h.applied(&target.mac).unwrap().state, ApGuardDeployState::Failed);
+
+        // A standing deploy with nothing wrong: the stale `Failed` gives way to it.
+        h.deploy_state.by_mac.insert(target.mac.clone(), record(now));
+        h.reconcile(&desired).await;
+        assert_eq!(h.deploy_failures(), Vec::<Option<String>>::new());
+        let restored = h.applied(&target.mac).unwrap();
+        assert_eq!(restored.state, ApGuardDeployState::Deployed);
+        assert_eq!(
+            (restored.version.as_str(), restored.blake3.as_str()),
+            ("0.1.1", "b")
+        );
+        assert_eq!(restored.error, None);
+        assert_eq!(restored.at.as_second(), now);
+
+        // Already reported: left alone.
+        let reported = ApGuardResult {
+            at: Timestamp::from_second(now - 5).unwrap(),
+            ..restored
+        };
+        h.set_applied(&target.mac, reported.clone()).await;
+        h.reconcile(&desired).await;
+        assert_eq!(h.applied(&target.mac), Some(reported));
+
+        h.running.shutdown().await;
     }
 }

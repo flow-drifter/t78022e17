@@ -136,13 +136,23 @@ pub fn render_unit_files_service_for_role(
     let bin = validate_systemd_path(&install_dir.join(BIN_NAME), "binary path")?;
     let cfg = validate_systemd_path(config_path, "config path")?;
     let mounts = mounts_for(install_dir, config_path)?;
-    let after = match role {
-        Role::Gateway => format!("{GUARD_UNIT} sysinit.target"),
-        Role::Ap => "sysinit.target".to_string(),
+    // `mesh-mode.target` exists only on AP-mode UniFi OS; naming it on a gateway makes
+    // `systemctl enable` warn about a missing unit.
+    let (description, after, wanted_by) = match role {
+        Role::Gateway => (
+            "UniFi OS host integration files for Picket egress guard",
+            format!("{GUARD_UNIT} sysinit.target"),
+            "multi-user.target",
+        ),
+        Role::Ap => (
+            "UniFi OS host integration files for Picket AP guard",
+            "sysinit.target".to_string(),
+            "multi-user.target mesh-mode.target",
+        ),
     };
     Ok(format!(
         "[Unit]\n\
-         Description=UniFi OS host integration files for Picket egress guard\n\
+         Description={description}\n\
          After={after}\n\
          RequiresMountsFor={mounts}\n\
          Before=bt.service bt_hci.service ble-http-transport.service bluetooth.service syslog-ng.service linkcheck.service mcagent.service unifi-core.service unifi.service\n\
@@ -159,7 +169,7 @@ pub fn render_unit_files_service_for_role(
          TasksMax=64\n\
          \n\
          [Install]\n\
-         WantedBy=multi-user.target mesh-mode.target\n"
+         WantedBy={wanted_by}\n"
     ))
 }
 
@@ -176,13 +186,19 @@ pub fn render_unit_check_service_for_role(
     let bin = validate_systemd_path(&install_dir.join(BIN_NAME), "binary path")?;
     let cfg = validate_systemd_path(config_path, "config path")?;
     let mounts = mounts_for(install_dir, config_path)?;
-    let after = match role {
-        Role::Gateway => format!("{GUARD_UNIT} {FILES_UNIT} network-online.target"),
-        Role::Ap => format!("{FILES_UNIT} network-online.target"),
+    let (description, after) = match role {
+        Role::Gateway => (
+            "UniFi gateway egress guard leak self-test and repair",
+            format!("{GUARD_UNIT} {FILES_UNIT} network-online.target"),
+        ),
+        Role::Ap => (
+            "UniFi AP guard host file self-test and repair",
+            format!("{FILES_UNIT} network-online.target"),
+        ),
     };
     Ok(format!(
         "[Unit]\n\
-         Description=UniFi gateway egress guard leak self-test and repair\n\
+         Description={description}\n\
          After={after}\n\
          RequiresMountsFor={mounts}\n\
          \n\
@@ -198,18 +214,29 @@ pub fn render_unit_check_service_for_role(
     ))
 }
 
-pub fn render_unit_check_timer() -> &'static str {
-    "[Unit]\n\
-     Description=Periodic UniFi gateway egress leak self-test and repair\n\
-     \n\
-     [Timer]\n\
-     OnBootSec=2min\n\
-     OnUnitActiveSec=10min\n\
-     RandomizedDelaySec=30s\n\
-     Persistent=false\n\
-     \n\
-     [Install]\n\
-     WantedBy=timers.target\n"
+#[cfg(test)]
+pub fn render_unit_check_timer() -> String {
+    render_unit_check_timer_for_role(Role::Gateway)
+}
+
+pub fn render_unit_check_timer_for_role(role: Role) -> String {
+    let description = match role {
+        Role::Gateway => "Periodic UniFi gateway egress leak self-test and repair",
+        Role::Ap => "Periodic UniFi AP guard host file self-test and repair",
+    };
+    format!(
+        "[Unit]\n\
+         Description={description}\n\
+         \n\
+         [Timer]\n\
+         OnBootSec=2min\n\
+         OnUnitActiveSec=10min\n\
+         RandomizedDelaySec=30s\n\
+         Persistent=false\n\
+         \n\
+         [Install]\n\
+         WantedBy=timers.target\n"
+    )
 }
 
 pub fn render_unit_watch_service(install_dir: &Path, config_path: &Path) -> Result<String> {
@@ -269,10 +296,14 @@ fn enable_and_refresh_units_with(
             })?;
         }
         Role::Ap => {
+            // Enable only: starting the timer here lets an overdue `OnBootSec=` run of the check
+            // race the first `apply-files`, report the missing files as drift and repair them.
+            // The caller starts the timer once the files are in place and the first check ran.
             run_systemctl(&["enable", FILES_UNIT, CHECK_TIMER]).context("failed enabling systemd units")?;
-            run_systemctl(&["start", CHECK_TIMER])
-                .with_context(|| format!("installed binary and units, but failed starting {CHECK_TIMER}"))?;
-            println!("Enabled {FILES_UNIT} and enabled+started {CHECK_TIMER} (role=ap).");
+            println!(
+                "Enabled {FILES_UNIT} and {CHECK_TIMER} (role=ap) without starting them: restart \
+                 {FILES_UNIT}, run `check --repair`, then start {CHECK_TIMER} (or reboot)."
+            );
         }
     }
     Ok(())
@@ -394,7 +425,7 @@ pub fn run_install_with_system_info(
     }
 
     fs::create_dir_all(&abs_systemd).with_context(|| format!("cannot create {}", abs_systemd.display()))?;
-    let check_timer = render_unit_check_timer();
+    let check_timer = render_unit_check_timer_for_role(role);
     let dropin_dir = abs_systemd.join(UNIFI_CORE_DROPIN_DIR);
     let managed_units: Vec<(&str, PathBuf, &str)> = match role {
         Role::Gateway => {
@@ -419,7 +450,7 @@ pub fn run_install_with_system_info(
                 (
                     "systemd_unit:check_timer",
                     abs_systemd.join(CHECK_TIMER),
-                    check_timer,
+                    check_timer.as_str(),
                 ),
                 (
                     "systemd_unit:watch",
@@ -447,7 +478,7 @@ pub fn run_install_with_system_info(
             (
                 "systemd_unit:check_timer",
                 abs_systemd.join(CHECK_TIMER),
-                check_timer,
+                check_timer.as_str(),
             ),
         ],
     };
@@ -832,6 +863,9 @@ mod tests {
 
         let files_unit = fs::read_to_string(sysd_dir.join(FILES_UNIT)).unwrap();
         assert!(files_unit.contains(&format!("After={GUARD_UNIT} sysinit.target")));
+        // Gateways have no mesh-mode.target: naming it makes `systemctl enable` warn.
+        assert!(files_unit.contains("\nWantedBy=multi-user.target\n"));
+        assert!(!files_unit.contains("mesh-mode.target"));
         assert!(!files_unit.contains("Requires="));
         assert!(files_unit.contains(
             "Before=bt.service bt_hci.service ble-http-transport.service bluetooth.service syslog-ng.service linkcheck.service mcagent.service unifi-core.service unifi.service"
@@ -933,6 +967,15 @@ mod tests {
 
         let check_unit = fs::read_to_string(sysd_dir.join(CHECK_UNIT)).unwrap();
         assert!(check_unit.contains("After=picket-unifi-guard-files.service network-online.target\n"));
+
+        // AP units describe the AP guard, never the gateway's egress guard.
+        let check_timer = fs::read_to_string(sysd_dir.join(CHECK_TIMER)).unwrap();
+        for unit in [&files_unit, &check_unit, &check_timer] {
+            let description = unit.lines().find(|l| l.starts_with("Description=")).unwrap();
+            assert!(description.contains("AP guard"), "{description}");
+            assert!(!description.contains("egress"), "{description}");
+            assert!(!description.contains("gateway"), "{description}");
+        }
 
         let created_cfg = fs::read_to_string(&cfg_path).unwrap();
         assert!(created_cfg.contains(r#""role": "ap""#));
@@ -1049,11 +1092,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             ap_calls,
-            vec![
-                vec!["daemon-reload"],
-                vec!["enable", FILES_UNIT, CHECK_TIMER],
-                vec!["start", CHECK_TIMER],
-            ]
+            vec![vec!["daemon-reload"], vec!["enable", FILES_UNIT, CHECK_TIMER],]
         );
 
         let err = enable_and_refresh_units_with(Role::Gateway, &mut |args| {
