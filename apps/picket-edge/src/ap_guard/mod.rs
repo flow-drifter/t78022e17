@@ -97,12 +97,15 @@ const START_CHECK_TIMER: &str = "t=picket-unifi-guard-check.timer; \
 /// check (which pushes its report), and only then start the check timer. Started any earlier, the
 /// timer's overdue `OnBootSec=` run on an AP up for minutes would race the files unit, find the
 /// files missing and report a repair. The first check failing is reported by the check itself
-/// and doesn't stop the timer; a failed files restart or timer start fails the deploy.
+/// and doesn't stop the timer; a failed install, files restart or timer start fails the deploy.
+/// Only a failing step writes to stderr, so its reason leads the deploy's (truncated) error.
 fn ap_activation_cmd(bin: &str, cfg: &str) -> String {
     format!(
-        "{bin} --config {cfg} install --role ap; \
+        "if ! out=$({bin} --config {cfg} install --role ap 2>&1); then \
+           printf '%s\\n' \"$out\" >&2; exit 1; \
+         fi; \
          {RESTART_FILES_UNIT}; \
-         {bin} --config {cfg} check --repair || true; \
+         {bin} --config {cfg} check --repair >/dev/null 2>&1 || true; \
          {START_CHECK_TIMER}"
     )
 }
@@ -1976,6 +1979,8 @@ async fn handle_steady_ap(
             .await
         {
             tracing::warn!(error = %crate::diag::cap_chain(&e), "restoring applied.ap_guard failed");
+        } else {
+            ctx.edge.heartbeat_now.notify_one();
         }
     }
 }
@@ -2192,7 +2197,6 @@ async fn reconcile_once(ctx: &mut ReconcileCtx<'_>, desired: &ApGuardDesired, el
         return;
     };
 
-    let controller_ready = controller_configured(ctx.edge);
     let mut failed_conditions = Vec::new();
     let mut binary_bytes_cache: Option<Result<Vec<u8>, String>> = None;
     let mut ssh_auth_cache: Option<Result<SshAuth, String>> = None;
@@ -2240,7 +2244,7 @@ async fn reconcile_once(ctx: &mut ReconcileCtx<'_>, desired: &ApGuardDesired, el
         // (stored config activation deferred at startup, a fresh edge). A deploy now could only
         // fail, so wait for that config without raising a failure, backing off or recording one:
         // activating it wakes this worker ([`Edge::publish_active`]).
-        if !controller_ready {
+        if !controller_configured(ctx.edge) {
             continue;
         }
 
@@ -2775,12 +2779,20 @@ mod tests {
     /// Runs [`ap_activation_cmd`] under `sh -e` with stand-ins for the guard binary and
     /// `systemctl` that log each call, the check exiting with `check_status` and the timer start
     /// failing unless `timer_ok`.
-    fn run_activation(dir: &Path, check_status: u8, timer_ok: bool) -> (std::process::Output, String) {
+    fn run_activation(
+        dir: &Path,
+        install_ok: bool,
+        check_status: u8,
+        timer_ok: bool,
+    ) -> (std::process::Output, String) {
         let log = dir.join("calls");
         std::fs::write(&log, "").unwrap();
         let guard = format!(
             "#!/bin/sh\n\
              echo \"guard $3 $4 $5\" >> {log}\n\
+             echo \"$3: noise on stdout\"\n\
+             echo \"$3: noise on stderr\" >&2\n\
+             [ \"$3\" = install ] && [ \"$INSTALL_OK\" != 1 ] && exit 1\n\
              [ \"$3\" = check ] && exit {check_status}\n\
              exit 0\n",
             log = log.display()
@@ -2803,6 +2815,7 @@ mod tests {
         let out = std::process::Command::new("sh")
             .args(["-ec", &format!("{cmd}; echo deploy done")])
             .env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+            .env("INSTALL_OK", if install_ok { "1" } else { "0" })
             .env("TIMER_OK", if timer_ok { "1" } else { "0" })
             .output()
             .unwrap();
@@ -2817,18 +2830,20 @@ mod tests {
                      guard check --repair \n\
                      systemctl start picket-unifi-guard-check.timer\n";
 
-        let (out, calls) = run_activation(dir.path(), 0, true);
+        let (out, calls) = run_activation(dir.path(), true, 0, true);
         assert!(out.status.success(), "{out:?}");
         assert_eq!(calls, order);
         assert_eq!(String::from_utf8_lossy(&out.stdout), "deploy done\n");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "");
 
         // A failing first check reports itself; the timer still starts so later checks run.
-        let (out, calls) = run_activation(dir.path(), 1, true);
+        let (out, calls) = run_activation(dir.path(), true, 1, true);
         assert!(out.status.success(), "{out:?}");
         assert_eq!(calls, order);
 
-        // A timer that can't start fails the deploy with systemctl's reason.
-        let (out, calls) = run_activation(dir.path(), 0, false);
+        // A timer that can't start fails the deploy with systemctl's reason alone, unburied by
+        // what the steps before it printed.
+        let (out, calls) = run_activation(dir.path(), true, 0, false);
         assert!(!out.status.success());
         assert_eq!(calls, order);
         assert_eq!(String::from_utf8_lossy(&out.stdout), "");
@@ -2836,6 +2851,15 @@ mod tests {
             String::from_utf8_lossy(&out.stderr),
             "picket-unifi-guard-check.timer failed to start: \
              Failed to start picket-unifi-guard-check.timer: Unit not found.\n"
+        );
+
+        // A failed install stops the deploy with what it printed.
+        let (out, calls) = run_activation(dir.path(), false, 0, true);
+        assert!(!out.status.success());
+        assert_eq!(calls, "guard install --role ap\n");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr),
+            "install: noise on stdout\ninstall: noise on stderr\n"
         );
     }
 
