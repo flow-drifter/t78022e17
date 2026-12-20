@@ -71,6 +71,37 @@ function makeOperation(overrides: Partial<RecoveryOperation> = {}): RecoveryOper
   };
 }
 
+function requestUrl(input: RequestInfo | URL): string {
+  if (typeof input === "string") return input;
+  if (input instanceof URL) return input.toString();
+  return input.url;
+}
+
+function stubBackupFetch(handler: (signal: AbortSignal | undefined) => Promise<Response>) {
+  const baseFetch = globalThis.fetch;
+  vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+    if (requestUrl(input).includes("/instance/backup")) {
+      const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+      return handler(signal);
+    }
+    return baseFetch(input, init);
+  });
+}
+
+function stubHangingBackupFetch() {
+  const state = { aborted: false };
+  stubBackupFetch(
+    (signal) =>
+      new Promise<Response>((_resolve, reject) => {
+        signal?.addEventListener("abort", () => {
+          state.aborted = true;
+          reject(new DOMException("Aborted", "AbortError"));
+        });
+      }),
+  );
+  return state;
+}
+
 afterEach(() => {
   resetBackupTransfer();
   vi.restoreAllMocks();
@@ -403,31 +434,25 @@ describe("LiveBackupPage persistent transfers, failure recovery, and lifecycle s
       { method: "GET", path: "/feeds", pure: true, body: () => ({ items: [], next_cursor: null }) },
     ]);
 
-    const baseFetch = globalThis.fetch;
-    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (url.includes("/instance/backup")) {
-        const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
-        signal?.addEventListener("abort", () => {
-          aborted = true;
-        });
-        const stream = new ReadableStream<Uint8Array<ArrayBuffer>>({
-          start(controller) {
-            streamController = controller;
+    stubBackupFetch((signal) => {
+      signal?.addEventListener("abort", () => {
+        aborted = true;
+      });
+      const stream = new ReadableStream<Uint8Array<ArrayBuffer>>({
+        start(controller) {
+          streamController = controller;
+        },
+      });
+      return Promise.resolve(
+        new Response(stream, {
+          status: 200,
+          headers: {
+            "content-type": "application/zstd",
+            "content-disposition": 'attachment; filename="picket-backup-inst-lab-01.tar.zst"',
+            "content-length": String(3 * 1024 * 1024),
           },
-        });
-        return Promise.resolve(
-          new Response(stream, {
-            status: 200,
-            headers: {
-              "content-type": "application/zstd",
-              "content-disposition": 'attachment; filename="picket-backup-inst-lab-01.tar.zst"',
-              "content-length": String(3 * 1024 * 1024),
-            },
-          }),
-        );
-      }
-      return baseFetch(input, init);
+        }),
+      );
     });
 
     renderLive("/backup");
@@ -492,7 +517,6 @@ describe("LiveBackupPage persistent transfers, failure recovery, and lifecycle s
 
   it("allows cancelling an active backup from the shell banner while away from /backup", async () => {
     const saved = captureDownloads();
-    let aborted = false;
 
     mockApi([
       { method: "GET", path: "/identity", pure: true, body: () => baseIdentity() },
@@ -500,20 +524,7 @@ describe("LiveBackupPage persistent transfers, failure recovery, and lifecycle s
       { method: "GET", path: "/alerts", pure: true, body: () => ({ items: [], next_cursor: null }) },
     ]);
 
-    const baseFetch = globalThis.fetch;
-    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (url.includes("/instance/backup")) {
-        const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
-        return new Promise<Response>((_resolve, reject) => {
-          signal?.addEventListener("abort", () => {
-            aborted = true;
-            reject(new DOMException("Aborted", "AbortError"));
-          });
-        });
-      }
-      return baseFetch(input, init);
-    });
+    const backup = stubHangingBackupFetch();
 
     renderLive("/backup");
     await screen.findByRole("heading", { name: "Backup and recovery" });
@@ -525,7 +536,7 @@ describe("LiveBackupPage persistent transfers, failure recovery, and lifecycle s
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
 
     await waitFor(() => {
-      expect(aborted).toBe(true);
+      expect(backup.aborted).toBe(true);
       expect(screen.queryByText("Instance backup downloading")).not.toBeInTheDocument();
     });
     expect(saved).toHaveLength(0);
@@ -545,23 +556,18 @@ describe("LiveBackupPage persistent transfers, failure recovery, and lifecycle s
       { method: "GET", path: "/alerts", pure: true, body: () => ({ items: [], next_cursor: null }) },
     ]);
 
-    const baseFetch = globalThis.fetch;
-    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (url.includes("/instance/backup")) {
-        const stream = new ReadableStream<Uint8Array<ArrayBuffer>>({
-          start(controller) {
-            streamController = controller;
-          },
-        });
-        return Promise.resolve(
-          new Response(stream, {
-            status: 200,
-            headers: { "content-type": "application/zstd" },
-          }),
-        );
-      }
-      return baseFetch(input, init);
+    stubBackupFetch(() => {
+      const stream = new ReadableStream<Uint8Array<ArrayBuffer>>({
+        start(controller) {
+          streamController = controller;
+        },
+      });
+      return Promise.resolve(
+        new Response(stream, {
+          status: 200,
+          headers: { "content-type": "application/zstd" },
+        }),
+      );
     });
 
     renderLive("/backup");
@@ -595,59 +601,54 @@ describe("LiveBackupPage persistent transfers, failure recovery, and lifecycle s
       { method: "GET", path: "/instance/recovery", pure: true, body: () => emptyRecovery() },
     ]);
 
-    const baseFetch = globalThis.fetch;
-    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (url.includes("/instance/backup")) {
-        if (attempt === "busy") {
-          return Promise.resolve(
-            new Response(
-              JSON.stringify({
-                error: { code: "busy", message: "another backup is being downloaded; wait for it to finish" },
-              }),
-              { status: 409, headers: { "content-type": "application/json" } },
-            ),
-          );
-        }
-        if (attempt === "disk") {
-          return Promise.resolve(
-            new Response(
-              JSON.stringify({
-                error: {
-                  code: "no_room",
-                  message:
-                    "the data disk has too little free space for the backup's snapshot (at least 256 MiB must stay free besides it)",
-                },
-              }),
-              { status: 507, headers: { "content-type": "application/json" } },
-            ),
-          );
-        }
-        if (attempt === "interrupted") {
-          const broken = new ReadableStream<Uint8Array<ArrayBuffer>>({
-            start(controller) {
-              controller.enqueue(new Uint8Array(1024));
-              controller.error(new TypeError("stream reset"));
-            },
-          });
-          return Promise.resolve(
-            new Response(broken, {
-              status: 200,
-              headers: { "content-type": "application/zstd" },
-            }),
-          );
-        }
+    stubBackupFetch(() => {
+      if (attempt === "busy") {
         return Promise.resolve(
-          new Response(new Uint8Array([0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x01]), {
+          new Response(
+            JSON.stringify({
+              error: { code: "busy", message: "another backup is being downloaded; wait for it to finish" },
+            }),
+            { status: 409, headers: { "content-type": "application/json" } },
+          ),
+        );
+      }
+      if (attempt === "disk") {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              error: {
+                code: "no_room",
+                message:
+                  "the data disk has too little free space for the backup's snapshot (at least 256 MiB must stay free besides it)",
+              },
+            }),
+            { status: 507, headers: { "content-type": "application/json" } },
+          ),
+        );
+      }
+      if (attempt === "interrupted") {
+        const broken = new ReadableStream<Uint8Array<ArrayBuffer>>({
+          start(controller) {
+            controller.enqueue(new Uint8Array(1024));
+            controller.error(new TypeError("stream reset"));
+          },
+        });
+        return Promise.resolve(
+          new Response(broken, {
             status: 200,
-            headers: {
-              "content-type": "application/zstd",
-              "content-disposition": 'attachment; filename="picket-backup-retry.tar.zst"',
-            },
+            headers: { "content-type": "application/zstd" },
           }),
         );
       }
-      return baseFetch(input, init);
+      return Promise.resolve(
+        new Response(new Uint8Array([0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x01]), {
+          status: 200,
+          headers: {
+            "content-type": "application/zstd",
+            "content-disposition": 'attachment; filename="picket-backup-retry.tar.zst"',
+          },
+        }),
+      );
     });
 
     renderLive("/backup");
@@ -682,7 +683,6 @@ describe("LiveBackupPage persistent transfers, failure recovery, and lifecycle s
 
   it("aborts an active backup safely without saving on explicit sign-out", async () => {
     const saved = captureDownloads();
-    let aborted = false;
 
     mockApi([
       { method: "GET", path: "/identity", pure: true, body: () => baseIdentity() },
@@ -690,20 +690,7 @@ describe("LiveBackupPage persistent transfers, failure recovery, and lifecycle s
       { method: "DELETE", path: "/session", status: 204, body: undefined },
     ]);
 
-    const baseFetch = globalThis.fetch;
-    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (url.includes("/instance/backup")) {
-        const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
-        return new Promise<Response>((_resolve, reject) => {
-          signal?.addEventListener("abort", () => {
-            aborted = true;
-            reject(new DOMException("Aborted", "AbortError"));
-          });
-        });
-      }
-      return baseFetch(input, init);
-    });
+    const backup = stubHangingBackupFetch();
 
     renderLive("/backup");
     await screen.findByRole("heading", { name: "Backup and recovery" });
@@ -716,7 +703,7 @@ describe("LiveBackupPage persistent transfers, failure recovery, and lifecycle s
     fireEvent.click(await screen.findByRole("menuitem", { name: "Log out" }));
 
     expect(await screen.findByRole("heading", { name: "Sign in to Picket" })).toBeInTheDocument();
-    expect(aborted).toBe(true);
+    expect(backup.aborted).toBe(true);
     expect(saved).toHaveLength(0);
 
     const unload = new Event("beforeunload", { cancelable: true });
@@ -726,7 +713,6 @@ describe("LiveBackupPage persistent transfers, failure recovery, and lifecycle s
 
   it("aborts an active backup safely without saving on session expiry", async () => {
     const saved = captureDownloads();
-    let aborted = false;
     let expired = false;
 
     mockApi([
@@ -750,20 +736,7 @@ describe("LiveBackupPage persistent transfers, failure recovery, and lifecycle s
       { method: "GET", path: "/instance/recovery", pure: true, body: () => emptyRecovery() },
     ]);
 
-    const baseFetch = globalThis.fetch;
-    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (url.includes("/instance/backup")) {
-        const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
-        return new Promise<Response>((_resolve, reject) => {
-          signal?.addEventListener("abort", () => {
-            aborted = true;
-            reject(new DOMException("Aborted", "AbortError"));
-          });
-        });
-      }
-      return baseFetch(input, init);
-    });
+    const backup = stubHangingBackupFetch();
 
     renderLive("/backup");
     await screen.findByRole("heading", { name: "Backup and recovery" });
@@ -777,13 +750,12 @@ describe("LiveBackupPage persistent transfers, failure recovery, and lifecycle s
     ws?.onclose?.({ code: 4401 });
 
     expect(await screen.findByRole("heading", { name: "Session expired" })).toBeInTheDocument();
-    expect(aborted).toBe(true);
+    expect(backup.aborted).toBe(true);
     expect(saved).toHaveLength(0);
   });
 
   it("aborts an active backup safely without saving when Core dataset is replaced", async () => {
     const saved = captureDownloads();
-    let aborted = false;
     let dataset = "ds-live-1";
 
     mockApi([
@@ -791,20 +763,7 @@ describe("LiveBackupPage persistent transfers, failure recovery, and lifecycle s
       { method: "GET", path: "/instance/recovery", pure: true, body: () => emptyRecovery({ dataset }) },
     ]);
 
-    const baseFetch = globalThis.fetch;
-    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (url.includes("/instance/backup")) {
-        const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
-        return new Promise<Response>((_resolve, reject) => {
-          signal?.addEventListener("abort", () => {
-            aborted = true;
-            reject(new DOMException("Aborted", "AbortError"));
-          });
-        });
-      }
-      return baseFetch(input, init);
-    });
+    const backup = stubHangingBackupFetch();
 
     const { qc } = renderLive("/backup");
     await screen.findByRole("heading", { name: "Backup and recovery" });
@@ -816,7 +775,7 @@ describe("LiveBackupPage persistent transfers, failure recovery, and lifecycle s
     await qc.refetchQueries({ queryKey: qk.identity });
 
     expect(await screen.findByText("Core data replaced")).toBeInTheDocument();
-    await waitFor(() => expect(aborted).toBe(true));
+    await waitFor(() => expect(backup.aborted).toBe(true));
     expect(saved).toHaveLength(0);
     expect(screen.getByRole("button", { name: "Download backup" })).toBeDisabled();
   });
@@ -840,6 +799,7 @@ describe("LiveBackupPage persistent transfers, failure recovery, and lifecycle s
             download: "/lanca/ca.crt",
             pem: "",
             clock_synced: true,
+            web_tls: "managed",
             listeners: [],
           },
           settings: {
