@@ -2156,30 +2156,35 @@ async fn queue_status(
         .ok_or_else(|| ApiError::not_found(format!("no SQS queue {id:?}")))
 }
 
-async fn queue_status_for_def(
-    s: &SharedState,
-    def: &crate::config::model::SqsQueueDef,
-) -> ApiResult<QueueStatus> {
-    Ok(queue_status_of(s, &def.id).await?.unwrap_or(QueueStatus {
-        queue: def.id.clone(),
-        name: def.name.clone(),
-        polled: false,
-        subscribers: Vec::new(),
-        state: Default::default(),
-        alert: false,
-        skipped_reason: None,
-    }))
-}
-
 async fn all_queue_status(
     State(s): State<SharedState>,
     ApiQuery(q): ApiQuery<PageQuery>,
 ) -> ApiResult<Json<Page<QueueStatus>>> {
     let page = KeyPage::of(&q)?;
     let model = s.config.model_of(crate::config::EntityKind::SqsQueue).await?;
-    Ok(Json(
-        key_page(&model.sqs_queues, &page, |q| queue_status_for_def(&s, q)).await?,
-    ))
+    let mut items = Vec::new();
+    let mut last: Option<&str> = None;
+    for (id, _) in model
+        .sqs_queues
+        .iter()
+        .filter(|(k, _)| page.after.as_deref().is_none_or(|a| k.as_str() > a))
+    {
+        let Some(status) = queue_status_of(&s, id).await? else {
+            continue;
+        };
+        if items.len() == page.limit {
+            return Ok(Json(Page {
+                items,
+                next_cursor: last.map(|k| encode_cursor(&format!("{KEY_CURSOR}{k}"))),
+            }));
+        }
+        items.push(status);
+        last = Some(id.as_str());
+    }
+    Ok(Json(Page {
+        items,
+        next_cursor: None,
+    }))
 }
 
 async fn provider_status(

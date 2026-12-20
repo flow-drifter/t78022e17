@@ -9,6 +9,7 @@ import { escapeControl } from "@/lib/text";
 import { Note, Section, SettingsGroup, State } from "../../console/primitives";
 import { fmt } from "../../console/routes";
 import { relativeTime } from "../../console/time";
+import { RetryNote } from "./references";
 
 const HISTORY_WINDOW_MS = 24 * 60 * 60 * 1000;
 const CHECKS_PER_PAGE = 5;
@@ -58,6 +59,33 @@ function CheckRowContent({ check }: Readonly<{ check: ProviderCheckView }>) {
   );
 }
 
+async function fetchRecentCheckPages(opts: {
+  providerId: string;
+  firstItems: readonly ProviderCheckView[];
+  existingExtra: readonly ProviderCheckView[];
+  startCursor: string;
+  targetCount: number;
+  nowMs: number;
+}): Promise<{ appended: ProviderCheckView[]; cursor: string | null; recentCount: number }> {
+  let cursor: string | null = opts.startCursor;
+  const appended: ProviderCheckView[] = [];
+  let recentCount = 0;
+  let hitCutoff = false;
+  while (recentCount < opts.targetCount && !hitCutoff && cursor) {
+    const page = await fetchProviderChecksPage(opts.providerId, {
+      cursor,
+      limit: CHECKS_PER_PAGE,
+    });
+    appended.push(...page.items);
+    cursor = page.next_cursor ?? null;
+    const mergedOlder = mergeChecksUnique(opts.firstItems, [...opts.existingExtra, ...appended]).slice(1);
+    recentCount = mergedOlder.filter((c) => isWithinLast24h(c.t, opts.nowMs)).length;
+    hitCutoff = mergedOlder.some((c) => !isWithinLast24h(c.t, opts.nowMs));
+    if (page.items.length === 0) break;
+  }
+  return { appended, cursor, recentCount };
+}
+
 function PreviousChecksHistory({
   providerId,
   firstItems,
@@ -84,9 +112,8 @@ function PreviousChecksHistory({
   const start = pageIndex * CHECKS_PER_PAGE;
   const end = start + CHECKS_PER_PAGE;
   const pageItems = recent24h.slice(start, end);
-  const hasBufferedNext = recent24h.length > end;
   const canFetchNext = !reachedCutoff && nextCursor !== null;
-  const canAdvance = hasBufferedNext || canFetchNext;
+  const canAdvance = recent24h.length > end || canFetchNext;
 
   if (recent24h.length === 0 && !canFetchNext) {
     return null;
@@ -95,35 +122,23 @@ function PreviousChecksHistory({
   async function handleNextPage() {
     setMoreError("");
     const targetCount = end + CHECKS_PER_PAGE;
-    if (recent24h.length >= targetCount || reachedCutoff || !nextCursor) {
-      if (recent24h.length > end) {
-        setPageIndex((p) => p + 1);
-      }
+    if (recent24h.length >= targetCount || !canFetchNext) {
+      if (recent24h.length > end) setPageIndex((p) => p + 1);
       return;
     }
     setLoadingMore(true);
     try {
-      let cursor: string | null = nextCursor;
-      const appended: ProviderCheckView[] = [];
-      let mergedRecent = recent24h;
-      let hitCutoff = false;
-      while (mergedRecent.length < targetCount && !hitCutoff && cursor) {
-        const page = await fetchProviderChecksPage(providerId, {
-          cursor,
-          limit: CHECKS_PER_PAGE,
-        });
-        appended.push(...page.items);
-        cursor = page.next_cursor ?? null;
-        const mergedOlder = mergeChecksUnique(firstItems, [...extraChecks, ...appended]).slice(1);
-        mergedRecent = mergedOlder.filter((c) => isWithinLast24h(c.t, nowMs));
-        hitCutoff = mergedOlder.some((c) => !isWithinLast24h(c.t, nowMs));
-        if (page.items.length === 0) break;
-      }
-      setExtraChecks((prev) => mergeChecksUnique(prev, appended));
-      setExtraCursor(cursor);
-      if (mergedRecent.length > end) {
-        setPageIndex((p) => p + 1);
-      }
+      const result = await fetchRecentCheckPages({
+        providerId,
+        firstItems,
+        existingExtra: extraChecks,
+        startCursor: nextCursor,
+        targetCount,
+        nowMs,
+      });
+      setExtraChecks((prev) => mergeChecksUnique(prev, result.appended));
+      setExtraCursor(result.cursor);
+      if (result.recentCount > end) setPageIndex((p) => p + 1);
     } catch (e) {
       setMoreError(errorMessage(e));
     } finally {
@@ -201,17 +216,11 @@ export function ProviderCheckHistorySection({
   return (
     <Section title="Recent checks">
       {checksQuery.error && (
-        <Note
-          severity="warning"
+        <RetryNote
           title="Could not load check history"
-          action={
-            <button type="button" className="text-link" onClick={() => void checksQuery.refetch()}>
-              Retry
-            </button>
-          }
-        >
-          <p>{errorMessage(checksQuery.error)}</p>
-        </Note>
+          error={checksQuery.error}
+          onRetry={() => void checksQuery.refetch()}
+        />
       )}
       {checksQuery.isPending && <p>Loading checks…</p>}
       {!checksQuery.isPending && !checksQuery.error && firstItems.length === 0 && (

@@ -77,7 +77,12 @@ import { DailySummariesSection, FeedHistoryTab, FeedPendingUpdateBanner } from "
 import { FeedSettingsTab } from "./feed-settings";
 import { bundleTakesFeedRuleType, LivePermanentRule, type PermanentRuleType } from "./permanent-rule";
 import { useLiveSession } from "./provider";
-import { InstallPresetPanel, PresetInstallOutcomeBanner, type PresetInstallOutcome } from "./provider-presets";
+import {
+  InstallPresetPanel,
+  PresetInstallOutcomeBanner,
+  presetInstallToastMessage,
+  type PresetInstallOutcome,
+} from "./provider-presets";
 import { shouldSelectLiveRow } from "./resources";
 import { LiveStartTrial } from "./trials";
 import { mapWriteError } from "./write-feedback";
@@ -500,11 +505,7 @@ export function LiveFeedsPage({
         <InstallPresetPanel
           onInstalled={(outcome) => {
             setPresetOutcome(outcome);
-            notify(
-              outcome.installed.created
-                ? `Installed preset ${outcome.preset.title}`
-                : `Updated preset ${outcome.preset.title}`,
-            );
+            notify(presetInstallToastMessage(outcome));
           }}
         />
         <CreateManualFeedPanel go={go} />

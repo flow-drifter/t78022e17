@@ -98,6 +98,7 @@ import {
   InstallPresetPanel,
   PresetInstallOutcomeBanner,
   presetIdOf,
+  presetInstallToastMessage,
   ProviderPresetSection,
   type PresetInstallOutcome,
 } from "./provider-presets";
@@ -117,7 +118,7 @@ import {
 } from "./provider-trigger";
 import { asRecord } from "./helpers";
 import { describeQueueActivity } from "./queue-activity";
-import { EntityConflictBanner } from "./references";
+import { EntityConflictBanner, RetryNote } from "./references";
 import { shouldSelectLiveRow } from "./resources";
 import { mapWriteError } from "./write-feedback";
 
@@ -127,6 +128,7 @@ const MAX_PROBE_BATCH = 50;
 const CHECK_POLL_MS = 3000;
 const MAX_TIMEOUT_MS = 2_147_483_647;
 const MAX_OBSERVED_CHECK_POLLS = 60;
+const MAX_EARLY_CHECK_POLLS = 10;
 const MAX_CHECK_POLL_ERRORS = 5;
 
 type StatusReadState = "loading" | "error" | "ready";
@@ -290,9 +292,12 @@ function hasScheduledCheckFinished(ask: ProviderCheckAsk, status: ProviderStatus
 function advanceScheduledCheck(ask: ProviderCheckAsk, status: ProviderStatus): ProviderCheckAsk {
   const lastCheck = status.last_check ?? null;
   if (status.checking) {
-    const nextAnchor = ask.sawRunning
-      ? (ask.anchoredLastCheck === undefined ? lastCheck : ask.anchoredLastCheck)
-      : maxIsoTime(ask.anchoredLastCheck, lastCheck);
+    let nextAnchor: string | null | undefined;
+    if (ask.sawRunning) {
+      nextAnchor = ask.anchoredLastCheck === undefined ? lastCheck : ask.anchoredLastCheck;
+    } else {
+      nextAnchor = maxIsoTime(ask.anchoredLastCheck, lastCheck);
+    }
     if (ask.sawRunning && nextAnchor === ask.anchoredLastCheck) return ask;
     return { ...ask, sawRunning: true, anchoredLastCheck: nextAnchor };
   }
@@ -330,14 +335,82 @@ function providerCheckPollMs(
   ask: ProviderCheckAsk | null,
   providerEnabled: boolean | undefined,
   status: ProviderStatus | undefined,
+  allowEarlyPoll = true,
 ): number | false {
   if (!ask || providerEnabled === false || status?.enabled === false) return false;
   const next = advanceProviderCheck(ask, status);
   if (next.ended) return false;
-  if (next.sawRunning || next.phase === "queued" || next.earlyAllowed) return CHECK_POLL_MS;
+  if (next.sawRunning || next.phase === "queued") return CHECK_POLL_MS;
+  if (next.earlyAllowed && allowEarlyPoll) return CHECK_POLL_MS;
   const atMs = parseTime(next.at)?.getTime() ?? null;
   if (atMs === null) return CHECK_POLL_MS;
   return Math.max(CHECK_POLL_MS, Math.min(atMs - Date.now(), MAX_TIMEOUT_MS));
+}
+
+interface PollTracker {
+  lastSuccessAt: number;
+  errorCountAtSuccess: number;
+  observedPolls: number;
+  lastObservedAt: number;
+  wasObservedChecking: boolean;
+  earlyPolls: number;
+  lastEarlyAt: number;
+}
+
+function resetObservedTracker(tracker: PollTracker) {
+  tracker.wasObservedChecking = false;
+  tracker.observedPolls = 0;
+  tracker.lastObservedAt = 0;
+}
+
+function observedCheckKey(providerId: string, status: ProviderStatus | undefined): string | null {
+  return status?.checking ? `${providerId}:${status.last_check ?? ""}` : null;
+}
+
+function nextCheckPollInterval(opts: {
+  tracker: PollTracker;
+  providerId: string;
+  providerEnabled: boolean | undefined;
+  ask: ProviderCheckAsk | null;
+  data: ProviderStatus | undefined;
+  dataUpdatedAt: number;
+  errorUpdateCount: number;
+  onObservedStopped: (key: string) => void;
+}): number | false {
+  const { tracker, providerId, providerEnabled, ask, data, dataUpdatedAt, errorUpdateCount, onObservedStopped } = opts;
+  if (dataUpdatedAt > tracker.lastSuccessAt) {
+    tracker.lastSuccessAt = dataUpdatedAt;
+    tracker.errorCountAtSuccess = errorUpdateCount;
+  }
+  if (errorUpdateCount - tracker.errorCountAtSuccess >= MAX_CHECK_POLL_ERRORS) {
+    const key = !ask ? observedCheckKey(providerId, data) : null;
+    if (key) onObservedStopped(key);
+    return false;
+  }
+  if (ask) {
+    let allowEarlyPoll = true;
+    if (ask.earlyAllowed && !ask.sawRunning && ask.phase === "scheduled") {
+      if (dataUpdatedAt > tracker.lastEarlyAt) {
+        if (tracker.lastEarlyAt > 0) tracker.earlyPolls += 1;
+        tracker.lastEarlyAt = dataUpdatedAt;
+      }
+      allowEarlyPoll = tracker.earlyPolls < MAX_EARLY_CHECK_POLLS;
+    }
+    return providerCheckPollMs(ask, providerEnabled, data, allowEarlyPoll);
+  }
+  if (providerEnabled === false || data?.enabled === false || !data?.checking) {
+    return false;
+  }
+  if (dataUpdatedAt > tracker.lastObservedAt) {
+    if (tracker.lastObservedAt > 0) tracker.observedPolls += 1;
+    tracker.lastObservedAt = dataUpdatedAt;
+  }
+  if (tracker.observedPolls >= MAX_OBSERVED_CHECK_POLLS) {
+    const key = observedCheckKey(providerId, data);
+    if (key) onObservedStopped(key);
+    return false;
+  }
+  return CHECK_POLL_MS;
 }
 
 function invalidateProviderAfterCheck(qc: ReturnType<typeof useQueryClient>, providerId: string) {
@@ -376,47 +449,30 @@ function useProviderCheck(providerId: string, providerEnabled: boolean | undefin
   const checkNow = useCheckProviderNow();
   const [ask, setAsk] = useState<ProviderCheckAsk | null>(null);
   const [error, setError] = useState("");
-  const [observedPollStopped, setObservedPollStopped] = useState(false);
+  const [stoppedObservedKey, setStoppedObservedKey] = useState<string | null>(null);
   const reqIdRef = useRef(0);
-  const pollTrackerRef = useRef({
+  const pollTrackerRef = useRef<PollTracker>({
     lastSuccessAt: 0,
     errorCountAtSuccess: 0,
     observedPolls: 0,
     lastObservedAt: 0,
     wasObservedChecking: false,
+    earlyPolls: 0,
+    lastEarlyAt: 0,
   });
 
-  const statusQuery = useProviderStatus(providerId, (query) => {
-    const tracker = pollTrackerRef.current;
-    if (query.state.dataUpdatedAt > tracker.lastSuccessAt) {
-      tracker.lastSuccessAt = query.state.dataUpdatedAt;
-      tracker.errorCountAtSuccess = query.state.errorUpdateCount;
-    }
-    const consecutiveErrors = query.state.errorUpdateCount - tracker.errorCountAtSuccess;
-    if (consecutiveErrors >= MAX_CHECK_POLL_ERRORS) {
-      if (!ask && query.state.data?.checking) setObservedPollStopped(true);
-      return false;
-    }
-
-    const data = query.state.data;
-    if (ask) {
-      return providerCheckPollMs(ask, providerEnabled, data);
-    }
-    if (providerEnabled === false || data?.enabled === false || !data?.checking) {
-      return false;
-    }
-    if (query.state.dataUpdatedAt > tracker.lastObservedAt) {
-      if (tracker.lastObservedAt > 0) {
-        tracker.observedPolls += 1;
-      }
-      tracker.lastObservedAt = query.state.dataUpdatedAt;
-    }
-    if (tracker.observedPolls >= MAX_OBSERVED_CHECK_POLLS) {
-      setObservedPollStopped(true);
-      return false;
-    }
-    return CHECK_POLL_MS;
-  });
+  const statusQuery = useProviderStatus(providerId, (query) =>
+    nextCheckPollInterval({
+      tracker: pollTrackerRef.current,
+      providerId,
+      providerEnabled,
+      ask,
+      data: query.state.data,
+      dataUpdatedAt: query.state.dataUpdatedAt,
+      errorUpdateCount: query.state.errorUpdateCount,
+      onObservedStopped: setStoppedObservedKey,
+    }),
+  );
 
   const status = statusQuery.data;
   const nextAsk = ask ? advanceProviderCheck(ask, status) : null;
@@ -425,7 +481,8 @@ function useProviderCheck(providerId: string, providerEnabled: boolean | undefin
   }
   const activeAsk = nextAsk;
   const progress = activeAsk ? progressOfProviderCheck(activeAsk) : null;
-  const isObservedPollStopped = observedPollStopped && !activeAsk && Boolean(status?.checking);
+  const currentObservedKey = !activeAsk ? observedCheckKey(providerId, status) : null;
+  const isObservedPollStopped = currentObservedKey !== null && stoppedObservedKey === currentObservedKey;
 
   const settledAnswered = activeAsk?.ended ? activeAsk.answered : null;
   useEffect(() => {
@@ -436,9 +493,7 @@ function useProviderCheck(providerId: string, providerEnabled: boolean | undefin
   useEffect(() => {
     const state = pollTrackerRef.current;
     if (activeAsk || providerEnabled === false || status?.enabled === false) {
-      state.wasObservedChecking = false;
-      state.observedPolls = 0;
-      state.lastObservedAt = 0;
+      resetObservedTracker(state);
       return;
     }
     if (status?.checking) {
@@ -446,9 +501,7 @@ function useProviderCheck(providerId: string, providerEnabled: boolean | undefin
       return;
     }
     if (status && !status.checking && state.wasObservedChecking) {
-      state.wasObservedChecking = false;
-      state.observedPolls = 0;
-      state.lastObservedAt = 0;
+      resetObservedTracker(state);
       invalidateProviderAfterCheck(qc, providerId);
     }
   }, [activeAsk, providerEnabled, providerId, qc, status]);
@@ -459,10 +512,10 @@ function useProviderCheck(providerId: string, providerEnabled: boolean | undefin
     const cachedChecks = qc.getQueryData<Page<ProviderCheckView>>(qk.provider(providerId, "checks"));
     const baselineCheckId = cachedChecks?.items[0]?.id ?? null;
     pollTrackerRef.current.errorCountAtSuccess = statusQuery.errorUpdateCount;
-    pollTrackerRef.current.wasObservedChecking = false;
-    pollTrackerRef.current.observedPolls = 0;
-    pollTrackerRef.current.lastObservedAt = 0;
-    setObservedPollStopped(false);
+    pollTrackerRef.current.earlyPolls = 0;
+    pollTrackerRef.current.lastEarlyAt = 0;
+    resetObservedTracker(pollTrackerRef.current);
+    setStoppedObservedKey(null);
     setError("");
     try {
       const res = await checkNow.mutateAsync(providerId);
@@ -488,6 +541,8 @@ function useProviderCheck(providerId: string, providerEnabled: boolean | undefin
 
   function notifySourceEdited() {
     pollTrackerRef.current.errorCountAtSuccess = statusQuery.errorUpdateCount;
+    pollTrackerRef.current.earlyPolls = 0;
+    pollTrackerRef.current.lastEarlyAt = 0;
     setAsk((prev) => {
       if (!prev || prev.ended || prev.phase !== "scheduled") return prev;
       return {
@@ -505,7 +560,7 @@ function useProviderCheck(providerId: string, providerEnabled: boolean | undefin
     pollTrackerRef.current.errorCountAtSuccess = statusQuery.errorUpdateCount;
     pollTrackerRef.current.observedPolls = 0;
     pollTrackerRef.current.lastObservedAt = 0;
-    setObservedPollStopped(false);
+    setStoppedObservedKey(null);
     void statusQuery.refetch();
   }
 
@@ -594,7 +649,14 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
 
   const modules = modulesQuery.data ?? [];
   const queues = queuesQuery.data ?? [];
-  const proxiesConfirmed = proxiesQuery.isSuccess && !proxiesQuery.isFetching;
+  const proxiesConfirmed = proxiesQuery.isSuccess;
+
+  function clearFieldErrors(predicate: (key: string) => boolean) {
+    setFieldErrors((prev) => {
+      const remaining = Object.entries(prev).filter(([key]) => !predicate(key));
+      return remaining.length === Object.keys(prev).length ? prev : Object.fromEntries(remaining);
+    });
+  }
 
   async function handleCreate() {
     const trimmedName = name.trim();
@@ -658,7 +720,7 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
           maxLength={100}
           onChange={(e) => {
             setName(e.target.value);
-            setFieldErrors({});
+            clearFieldErrors((k) => k === "name");
           }}
           placeholder="My feed source"
         />
@@ -697,8 +759,17 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
         fieldErrors={fieldErrors}
         onOpenNested={setNestedReq}
         onChange={(next) => {
+          const changedKeys = new Set<string>();
+          for (const key of new Set([...Object.keys(source.config ?? {}), ...Object.keys(next.config ?? {})])) {
+            if (source.config?.[key as keyof typeof source.config] !== next.config?.[key as keyof typeof next.config]) {
+              changedKeys.add(`config.${key}`);
+            }
+          }
+          if (source.misp?.types !== next.misp?.types) changedKeys.add("config.types");
+          if (source.proxy !== next.proxy) changedKeys.add("proxy");
+          if (source.trust_store !== next.trust_store) changedKeys.add("trust_store");
           setSource(next);
-          setFieldErrors({});
+          if (changedKeys.size > 0) clearFieldErrors((k) => changedKeys.has(k));
         }}
       />
       <ProviderTriggerEditor
@@ -708,7 +779,7 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
         onOpenNested={setNestedReq}
         onChange={(next) => {
           setTriggerDraft(next);
-          setFieldErrors({});
+          clearFieldErrors((k) => k === "trigger" || k.startsWith("trigger."));
         }}
         fieldErrors={fieldErrors}
         showKindSwitchNotice={false}
@@ -779,17 +850,11 @@ export function LiveProvidersPage({
       )}
       {statusesQuery.isError && !providersQuery.error && (
         <div className="log-gap" role="alert">
-          <Note
-            severity="warning"
+          <RetryNote
             title={statusesQuery.data ? "Could not refresh provider status" : "Could not load provider status"}
-            action={
-              <button type="button" className="text-link" onClick={() => void statusesQuery.refetch()}>
-                Retry
-              </button>
-            }
-          >
-            <p>{errorMessage(statusesQuery.error)}</p>
-          </Note>
+            error={statusesQuery.error}
+            onRetry={() => void statusesQuery.refetch()}
+          />
         </div>
       )}
       <div className="record-tools">
@@ -812,11 +877,7 @@ export function LiveProvidersPage({
         <InstallPresetPanel
           onInstalled={(outcome) => {
             setPresetOutcome(outcome);
-            notify(
-              outcome.installed.created
-                ? `Installed preset ${outcome.preset.title}`
-                : `Updated preset ${outcome.preset.title}`,
-            );
+            notify(presetInstallToastMessage(outcome));
           }}
         />
         <CreateProviderPanel go={go} />
@@ -2078,20 +2139,12 @@ function ProviderFilesTab({
         <p className="muted">Loading provider status and file-listing capability…</p>
       )}
       {listsFilesCapability === "error" && (
-        <Note
-          severity="warning"
+        <RetryNote
           title="Could not load provider status"
-          action={
-            <button type="button" className="text-link" onClick={onRetryStatus}>
-              Retry
-            </button>
-          }
-        >
-          <p>
-            {errorMessage(statusError)} File-listing capability and inclusion pattern availability could not be
-            verified.
-          </p>
-        </Note>
+          error={statusError}
+          detail="File-listing capability and inclusion pattern availability could not be verified."
+          onRetry={onRetryStatus}
+        />
       )}
       <PartialListingNotice status={status} />
       {listsFilesCapability === "single" && globEntries.length === 0 && (
@@ -2448,15 +2501,84 @@ function isProviderDraftDirty(
   );
 }
 
-function buildDetachedProviderBase(stored: FeedProviderDef, effective: FeedProviderDef): FeedProviderDef {
-  const effectiveConfig = structuredClone(asRecord(effective.config));
+function readDotted(obj: Record<string, unknown>, segments: readonly string[]): unknown {
+  let cur: unknown = obj;
+  for (const seg of segments) {
+    if (!cur || typeof cur !== "object" || Array.isArray(cur) || !Object.hasOwn(cur, seg)) return undefined;
+    cur = (cur as Record<string, unknown>)[seg];
+  }
+  return cur;
+}
+
+function writeDotted(target: Record<string, unknown>, segments: readonly string[], value: unknown) {
+  let cur = target;
+  for (let i = 0; i < segments.length - 1; i++) {
+    const seg = segments[i];
+    if (!seg) return;
+    const next = cur[seg];
+    if (!next || typeof next !== "object" || Array.isArray(next)) {
+      cur[seg] = {};
+    }
+    cur = cur[seg] as Record<string, unknown>;
+  }
+  const leaf = segments[segments.length - 1];
+  if (leaf !== undefined) cur[leaf] = structuredClone(value);
+}
+
+function buildDetachedProviderBase(opts: {
+  stored: FeedProviderDef;
+  inherited: FeedProviderDef;
+  effective: FeedProviderDef;
+  provenance: ResolvedView["provenance"] | undefined;
+  presetProblem: string | null | undefined;
+  resetConfig: readonly string[] | undefined;
+  resetTrigger: boolean;
+}): FeedProviderDef {
+  const { stored, inherited, effective, provenance, presetProblem, resetConfig, resetTrigger } = opts;
+  const hasPresetProvenance = Object.values(provenance ?? {}).some(
+    (p) => p.source === "preset" || p.inherited_from === "preset",
+  );
+  if (presetProblem && !hasPresetProvenance) {
+    const next: FeedProviderDef = {
+      ...stored,
+      preset: null,
+      config: structuredClone(asRecord(effective.config)),
+    };
+    if (effective.trigger !== undefined) next.trigger = structuredClone(effective.trigger);
+    return next;
+  }
+
+  const resetSet = new Set(resetConfig ?? []);
+  const nextConfig = structuredClone(asRecord(stored.config));
+  for (const key of resetSet) {
+    Reflect.deleteProperty(nextConfig, key);
+  }
+
+  const inheritedConfig = asRecord(inherited.config);
+  const effectiveConfig = asRecord(effective.config);
+  for (const [path, prov] of Object.entries(provenance ?? {})) {
+    if (!path.startsWith("config.")) continue;
+    const segments = path.slice("config.".length).split(".");
+    const topKey = segments[0];
+    if (!topKey) continue;
+    const needsPresetLeaf =
+      prov.source === "preset" || (resetSet.has(topKey) && prov.inherited_from === "preset");
+    if (!needsPresetLeaf) continue;
+    const val = readDotted(inheritedConfig, segments) ?? readDotted(effectiveConfig, segments);
+    if (val !== undefined) writeDotted(nextConfig, segments, val);
+  }
+
   const next: FeedProviderDef = {
     ...stored,
     preset: null,
-    config: effectiveConfig,
+    config: nextConfig,
   };
-  if (effective.trigger !== undefined) {
-    next.trigger = structuredClone(effective.trigger);
+  const triggerProv = provenance?.trigger;
+  if (triggerProv?.source === "preset" || (resetTrigger && triggerProv?.inherited_from === "preset")) {
+    const presetTrigger = inherited.trigger ?? effective.trigger;
+    if (presetTrigger !== undefined) next.trigger = structuredClone(presetTrigger);
+  } else if (resetTrigger) {
+    delete next.trigger;
   }
   return next;
 }
@@ -2499,10 +2621,10 @@ function ProviderSettingsForm({
   const detached = Boolean(draft.detached);
   const triggerInherited = Boolean(activeProvider.preset && !detached && activeStored.trigger === undefined);
   const canResetTriggerToPreset = Boolean(activeProvider.preset && !detached && !triggerInherited);
-  const proxiesConfirmed = proxiesQuery.isSuccess && !proxiesQuery.isFetching;
-  const secretsConfirmed = secretsQuery.isSuccess && !secretsQuery.isFetching;
-  const storesConfirmed = storesQuery.isSuccess && !storesQuery.isFetching;
-  const queuesConfirmed = queuesQuery.isSuccess && !queuesQuery.isFetching;
+  const proxiesConfirmed = proxiesQuery.isSuccess;
+  const secretsConfirmed = secretsQuery.isSuccess;
+  const storesConfirmed = storesQuery.isSuccess;
+  const queuesConfirmed = queuesQuery.isSuccess;
 
   const name = draft.name ?? activeProvider.name ?? "";
   const enabled = draft.enabled ?? activeProvider.enabled !== false;
@@ -2574,13 +2696,24 @@ function ProviderSettingsForm({
     const base = editSnapshot?.base ?? { stored: liveStored, revision: resolved.revision ?? null };
     let mine: FeedProviderDef;
     try {
-      const saveTarget = draft.detached ? buildDetachedProviderBase(base.stored, activeProvider) : base.stored;
-      mine = applySource(saveTarget, draft.source ?? {});
+      const saveTarget = draft.detached
+        ? buildDetachedProviderBase({
+            stored: base.stored,
+            inherited: liveInherited,
+            effective: activeProvider,
+            provenance: resolved.provenance,
+            presetProblem: resolved.preset_problem,
+            resetConfig: draft.source?.resetConfig,
+            resetTrigger: Boolean(draft.trigger?.resetToDefault),
+          })
+        : base.stored;
+      const sourceForApply = draft.detached && draft.source ? { ...draft.source, resetConfig: undefined } : (draft.source ?? {});
+      mine = applySource(saveTarget, sourceForApply);
       if (draft.name !== undefined) mine.name = draft.name.trim();
       if (draft.enabled !== undefined) mine.enabled = draft.enabled;
       if (draft.trigger?.resetToDefault && !draft.detached) {
         delete mine.trigger;
-      } else if (triggerDirty) {
+      } else if (triggerDirty && !(draft.detached && draft.trigger?.resetToDefault)) {
         mine.trigger = buildProviderTrigger(activeProvider.trigger, draft.trigger);
       }
     } catch (e) {

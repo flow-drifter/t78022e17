@@ -467,7 +467,8 @@ describe("preset restoration, pending attachment reporting, Feeds discovery, ove
                 ? { source: "override", inherited: "dns-blocklists", inherited_from: "preset" }
                 : { source: "preset" },
               "config.branch": { source: "preset" },
-              "config.token": { source: "override" },
+              "config.token": { source: "override", inherited: "${secret:preset-gh}", inherited_from: "preset" },
+              trigger: { source: "preset" },
             }
           : {},
         chain: [],
@@ -502,9 +503,10 @@ describe("preset restoration, pending attachment reporting, Feeds discovery, ove
     // 1) preset_problem + inherited vs overridden labels shown from Core's resolved view.
     expect(await screen.findByText("Preset problem")).toBeInTheDocument();
     expect(screen.getByText(/credential secret moved-token not found/)).toBeInTheDocument();
-    expect(screen.getByRole("group", { name: "Repository owner · From preset" })).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: "Repository owner · Preset" })).toBeInTheDocument();
     const repoFieldset = screen.getByRole("group", { name: "Repository name · Overridden" });
     expect(within(repoFieldset).getByLabelText<HTMLInputElement>("Repository name").value).toBe("custom-fork");
+    expect(document.body.innerHTML).not.toContain("${secret:");
 
     // 2) Reset Repository name -> previews preset baseline, saves without pinning owner/branch.
     fireEvent.click(within(repoFieldset).getByRole("button", { name: /Reset/i }));
@@ -547,5 +549,83 @@ describe("preset restoration, pending attachment reporting, Feeds discovery, ove
     expect(await screen.findByLabelText<HTMLInputElement>("Repository owner")).toHaveValue("hagezi");
     expect(screen.getByLabelText<HTMLInputElement>("Repository name")).toHaveValue("dns-blocklists");
     expect(screen.queryByText(/Using preset/)).toBeNull();
+  });
+
+  it("labels Core defaults distinctly from preset fields, masks secret tooltips, and detaches without pinning defaults", async () => {
+    let stored: FeedProviderDef = {
+      id: "misp-preset",
+      name: "MISP Preset",
+      module: "misp",
+      enabled: true,
+      preset: { id: "misp-starter", version: 1 },
+      config: { url: "https://custom.misp.example" },
+    };
+    const inheritedConfig = {
+      url: "https://preset.misp.example",
+      to_ids_only: true,
+      published_only: false,
+    };
+    const resolvedView = (): ResolvedView => {
+      const hasPreset = Boolean(stored.preset);
+      const storedCfg = (stored.config ?? {}) as Record<string, unknown>;
+      return {
+        stored,
+        effective: {
+          ...stored,
+          config: hasPreset ? { ...inheritedConfig, ...storedCfg } : { ...storedCfg },
+          trigger: stored.trigger ?? { kind: "dynamic", min_interval: "15m" },
+        },
+        inherited: hasPreset ? { config: inheritedConfig, trigger: { kind: "dynamic", min_interval: "15m" } } : {},
+        provenance: hasPreset
+          ? {
+              "config.url": { source: "override", inherited: "https://preset.misp.example", inherited_from: "preset" },
+              "config.to_ids_only": { source: "default" },
+              "config.published_only": { source: "default" },
+              trigger: { source: "default" },
+            }
+          : {},
+        chain: [],
+        preset_problem: null,
+        revision: "rev-m1",
+      };
+    };
+
+    mockApi([
+      { path: "/feed-providers", method: "GET", body: () => ({ items: [resolvedView().effective] }) },
+      { path: "/feed-provider-status", body: () => ({ items: [makeProviderStatus({ provider: "misp-preset", name: "MISP Preset", module: "misp" })] }) },
+      { path: "/feed-providers/misp-preset/status", body: () => makeProviderStatus({ provider: "misp-preset", name: "MISP Preset", module: "misp" }) },
+      { path: "/feed-providers/misp-preset/resolved", body: () => resolvedView() },
+      {
+        method: "PUT",
+        path: "/feed-providers/misp-preset",
+        body: (c: Call) => {
+          stored = c.body as FeedProviderDef;
+          return stored;
+        },
+      },
+      { path: "/secrets", body: { items: [] } },
+      { path: "/proxies", body: { items: [] } },
+      { path: "/trust-stores", body: { items: [] } },
+      { path: "/sqs-queues", body: { items: [] } },
+      { path: "/feeds", body: { items: [] } },
+      { path: "/bundles", body: { items: [] } },
+    ]);
+
+    renderLive("/providers/misp-preset/settings");
+
+    // Core defaults are labelled "Picket default", NOT "Preset".
+    expect(await screen.findByRole("group", { name: "IDS-flagged attributes only · Picket default" })).toBeInTheDocument();
+    expect(screen.getByRole("group", { name: "Published events only · Picket default" })).toBeInTheDocument();
+
+    // Reset overridden preset URL and detach in the same draft: preset URL is materialized, Core defaults are NOT pinned.
+    const urlFieldset = screen.getByRole("group", { name: "MISP base URL · Overridden" });
+    fireEvent.click(within(urlFieldset).getByRole("button", { name: "Reset MISP base URL to preset" }));
+    fireEvent.click(screen.getByRole("button", { name: "Detach from preset" }));
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText("Provider saved")).toBeInTheDocument();
+
+    expect(stored.preset).toBeNull();
+    expect(stored.config).toEqual({ url: "https://preset.misp.example" });
+    expect(stored.trigger).toBeUndefined();
   });
 });

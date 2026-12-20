@@ -59,30 +59,54 @@ function presetOptionLabel(preset: PresetView): string {
   return `${title} (installed)`;
 }
 
-function PendingAttachmentNote({ pending }: Readonly<{ pending: Pending }>) {
+function PendingAttachmentDetails({ pending }: Readonly<{ pending: Pending }>) {
   const info = pendingSummary(pending);
   return (
-    <Note severity={info.severity} title={info.title}>
+    <>
       <p>{info.body}</p>
       {pending.detail && <p>{escapeControl(pending.detail)}</p>}
       {pending.files.length > 0 && (
         <p className="under">Pending files: {pending.files.map(escapeControl).join(", ")}</p>
       )}
+    </>
+  );
+}
+
+function PendingAttachmentNote({ pending }: Readonly<{ pending: Pending }>) {
+  const info = pendingSummary(pending);
+  return (
+    <Note severity={info.severity} title={info.title}>
+      <PendingAttachmentDetails pending={pending} />
     </Note>
   );
 }
 
+function presetWasRestored(installed: Installed): boolean {
+  return !installed.created && (installed.file_restored || installed.bundle_added);
+}
+
+export function presetInstallToastMessage(outcome: PresetInstallOutcome): string {
+  const title = outcome.preset.title;
+  if (outcome.installed.created) return `Installed preset ${title}`;
+  if (presetWasRestored(outcome.installed)) return `Restored preset ${title}`;
+  return `Preset ${title} is already up to date`;
+}
+
 function outcomeTitle(preset: PresetView, installed: Installed): { severity: "warning" | undefined; title: string } {
+  const title = escapeControl(preset.title);
   if (installed.pending) {
     if (installed.pending.state === "waiting") {
-      return { severity: undefined, title: `${escapeControl(preset.title)} installed — waiting for files` };
+      return { severity: undefined, title: `${title} installed — waiting for files` };
     }
-    return { severity: "warning", title: `${escapeControl(preset.title)} installed with pending attachment issue` };
+    return { severity: "warning", title: `${title} installed with pending attachment issue` };
   }
-  if (!installed.created && (installed.file_restored || installed.bundle_added || installed.feeds.length > 0)) {
-    return { severity: undefined, title: `Restored preset ${escapeControl(preset.title)}` };
+  if (presetWasRestored(installed)) {
+    return { severity: undefined, title: `Restored preset ${title}` };
   }
-  return { severity: undefined, title: `Installed preset ${escapeControl(preset.title)}` };
+  if (!installed.created) {
+    return { severity: undefined, title: `Preset ${title} is up to date` };
+  }
+  return { severity: undefined, title: `Installed preset ${title}` };
 }
 
 export function PresetInstallOutcomeBanner({
@@ -96,7 +120,6 @@ export function PresetInstallOutcomeBanner({
 }>) {
   const { preset, installed } = outcome;
   const header = outcomeTitle(preset, installed);
-  const pendingInfo = installed.pending ? pendingSummary(installed.pending) : null;
   const isManual = !installed.provider;
 
   return (
@@ -110,16 +133,8 @@ export function PresetInstallOutcomeBanner({
           </button>
         }
       >
-        {pendingInfo ? (
-          <>
-            <p>{pendingInfo.body}</p>
-            {installed.pending?.detail && <p>{escapeControl(installed.pending.detail)}</p>}
-            {installed.pending && installed.pending.files.length > 0 && (
-              <p className="under">
-                Pending files: {installed.pending.files.map(escapeControl).join(", ")}
-              </p>
-            )}
-          </>
+        {installed.pending ? (
+          <PendingAttachmentDetails pending={installed.pending} />
         ) : (
           <p>
             {isManual

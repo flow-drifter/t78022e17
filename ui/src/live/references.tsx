@@ -2,7 +2,7 @@ import { useState, type ReactNode } from "react";
 import { AlertTriangle, Trash2 } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import { useReferences } from "@/api/queries/core";
-import type { Alert, Outcome, RefEntityKind, RefItem, References, SecretView, TrustStoreDef } from "@/api/types";
+import type { Alert, Outcome, ProxyDef, RefEntityKind, RefItem, References, SecretView, TrustStoreDef } from "@/api/types";
 import { escapeControl } from "@/lib/text";
 import { icons } from "../../console/icons";
 import { AlertIcon, LinkRow, Note, Section, State, UnavailableAction } from "../../console/primitives";
@@ -474,5 +474,85 @@ export function LiveDeleteSection({
       )}
       {control}
     </Section>
+  );
+}
+
+export const CORE_PROXY_REQUIRED_MSG = "Core must be able to reach this proxy.";
+
+export function buildCoreProxyOptions(
+  proxies: readonly ProxyDef[],
+  selectedProxy: string,
+  proxiesConfirmed: boolean,
+  directLabel = "Direct HTTPS",
+): { value: string; label: string }[] {
+  const options = [
+    { value: "", label: directLabel },
+    ...proxies.map((p) => ({ value: p.id, label: escapeControl(p.name || p.id) })),
+  ];
+  if (selectedProxy && !proxies.some((p) => p.id === selectedProxy)) {
+    const suffix = proxiesConfirmed ? " (deleted proxy)" : " (saved proxy)";
+    options.push({ value: selectedProxy, label: `${escapeControl(selectedProxy)}${suffix}` });
+  }
+  return options;
+}
+
+export function coreProxyUnavailableReason(
+  id: string,
+  proxies: readonly ProxyDef[],
+  proxiesConfirmed: boolean,
+): string | undefined {
+  if (!id) return undefined;
+  const found = proxies.find((p) => p.id === id);
+  if (found) {
+    return found.reachable_from?.core === false ? `${CORE_PROXY_REQUIRED_MSG} Gateway-only proxy.` : undefined;
+  }
+  return proxiesConfirmed ? "Proxy no longer exists" : undefined;
+}
+
+export function coreProxyProblem(
+  selectedProxy: string,
+  proxies: readonly ProxyDef[],
+  proxiesConfirmed: boolean,
+  directLabel = "Direct HTTPS",
+): string | null {
+  if (!selectedProxy) return null;
+  const known = proxies.find((p) => p.id === selectedProxy);
+  if (known?.reachable_from?.core === false) {
+    return `${CORE_PROXY_REQUIRED_MSG} Choose a Core-reachable proxy or ${directLabel}.`;
+  }
+  if (!known && proxiesConfirmed) {
+    return `Saved proxy no longer exists. Choose a Core-reachable proxy or ${directLabel}.`;
+  }
+  return null;
+}
+
+export function RetryNote({
+  title,
+  error,
+  detail,
+  severity = "warning",
+  onRetry,
+}: Readonly<{
+  title: string;
+  error: unknown;
+  detail?: string;
+  severity?: "warning" | "critical";
+  onRetry: () => void;
+}>) {
+  return (
+    <Note
+      severity={severity}
+      title={title}
+      action={
+        <button type="button" className="text-link" onClick={onRetry}>
+          Retry
+        </button>
+      }
+    >
+      <p>
+        {errorMessage(error)}
+        {detail ? ` ${detail}` : ""}
+      </p>
+    </Note>
   );
 }

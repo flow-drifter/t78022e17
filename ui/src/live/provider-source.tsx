@@ -1,5 +1,4 @@
 import { type ReactNode, useState } from "react";
-import { errorMessage } from "@/api/errors";
 import { useSecrets } from "@/api/queries/core";
 import { useEntities } from "@/api/queries/entities";
 import type { FeedProviderDef, ProxyDef, ResolvedView, SecretView } from "@/api/types";
@@ -9,7 +8,14 @@ import { ARCHIVE_FORMATS } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { Choice, InheritedField, Note, Toggle, type Dependency } from "../../console/primitives";
 import { asRecord, asString, generateRuleUuidHex, omitKey } from "./helpers";
-import { buildSecretOptions, buildStoreOptions } from "./references";
+import {
+  RetryNote,
+  buildCoreProxyOptions,
+  buildSecretOptions,
+  buildStoreOptions,
+  coreProxyProblem,
+  coreProxyUnavailableReason,
+} from "./references";
 
 // Saved rows keep their original name as the ID through edits. A colon cannot occur
 // in an HTTP header name, so new rows have a separate set of keys.
@@ -43,7 +49,8 @@ const AUTH_SCHEME_OPTIONS = [
   { value: "Token", label: "Token" },
 ] as const;
 
-const CORE_PROXY_MSG = "Core must be able to reach this proxy.";
+const CREDENTIAL_CONFIG_KEYS = new Set(["token", "headers"]);
+const SECRET_REF_FRAGMENT = /\$\{secret:[^}]*\}/;
 
 export interface MispDraft {
   types?: string[];
@@ -178,14 +185,8 @@ export function validateProviderSourceDraft(
   }
 
   const selectedProxy = draft.proxy ?? provider.proxy ?? "";
-  if (selectedProxy) {
-    const known = proxies?.find((p) => p.id === selectedProxy);
-    if (known?.reachable_from?.core === false) {
-      errors.proxy = `${CORE_PROXY_MSG} Choose a Core-reachable proxy or Direct HTTPS.`;
-    } else if (!known && proxiesConfirmed) {
-      errors.proxy = "Saved proxy no longer exists. Choose a Core-reachable proxy or Direct HTTPS.";
-    }
-  }
+  const proxyError = coreProxyProblem(selectedProxy, proxies ?? [], proxiesConfirmed);
+  if (proxyError) errors.proxy = proxyError;
   return errors;
 }
 
@@ -226,15 +227,41 @@ export function applySource(stored: FeedProviderDef, draft: SourceDraft): FeedPr
   return next;
 }
 
+interface FieldInheritanceInfo {
+  wrap: boolean;
+  fromPreset: boolean;
+  source: string;
+  overridden: boolean;
+  resetInDraft: boolean;
+  baselineValue: unknown;
+}
+
+function provenanceEntriesFor(provenance: ResolvedView["provenance"] | undefined, key: string) {
+  if (!provenance) return [];
+  const exact = provenance[`config.${key}`];
+  if (exact) return [exact];
+  const prefix = `config.${key}.`;
+  return Object.entries(provenance)
+    .filter(([path]) => path.startsWith(prefix))
+    .map(([, entry]) => entry);
+}
+
 function fieldInheritanceInfo(
   key: string,
   inheritance: SourceInheritance | undefined,
   draft: SourceDraft,
-): { wrap: boolean; source: string; overridden: boolean; resetInDraft: boolean; baselineValue: unknown } {
+): FieldInheritanceInfo {
   if (!inheritance?.presetId || inheritance.detached) {
-    return { wrap: false, source: "Picket default", overridden: false, resetInDraft: false, baselineValue: undefined };
+    return {
+      wrap: false,
+      fromPreset: false,
+      source: "Picket default",
+      overridden: false,
+      resetInDraft: false,
+      baselineValue: undefined,
+    };
   }
-  const prov = inheritance.provenance?.[`config.${key}`];
+  const provs = provenanceEntriesFor(inheritance.provenance, key);
   const hasInheritedKey = Object.hasOwn(inheritance.inheritedConfig, key);
   const hasStoredKey = Object.hasOwn(inheritance.storedConfig, key);
   const resetInDraft = Boolean(draft.resetConfig?.includes(key));
@@ -242,23 +269,30 @@ function fieldInheritanceInfo(
     Boolean(draft.config && Object.hasOwn(draft.config, key)) ||
     Boolean(draft.misp && Object.hasOwn(draft.misp, key)) ||
     (key === "headers" && draft.headers !== undefined);
-  const wrap = hasInheritedKey || Boolean(prov);
-  const fromPreset = prov?.source === "preset" || prov?.inherited_from === "preset" || hasInheritedKey;
-  const overridden = !resetInDraft && (editedInDraft || hasStoredKey || prov?.source === "override");
-  const baselineValue = hasInheritedKey ? inheritance.inheritedConfig[key] : prov?.inherited;
+  const wrap = hasInheritedKey || provs.length > 0;
+  const fromPreset = provs.some((p) => p.source === "preset" || p.inherited_from === "preset");
+  const overridden = !resetInDraft && (editedInDraft || hasStoredKey || provs.some((p) => p.source === "override"));
+  const baselineValue = hasInheritedKey ? inheritance.inheritedConfig[key] : provs[0]?.inherited;
   return {
     wrap,
-    source: fromPreset ? "From preset" : "Picket default",
+    fromPreset,
+    source: fromPreset ? "Preset" : "Picket default",
     overridden,
     resetInDraft,
     baselineValue,
   };
 }
 
-function formatBaselineHint(value: unknown): string | undefined {
-  if (typeof value === "string") return value;
+function formatBaselineHint(key: string, value: unknown): string | undefined {
+  if (CREDENTIAL_CONFIG_KEYS.has(key)) return undefined;
+  if (typeof value === "string") {
+    return SECRET_REF_FRAGMENT.test(value) ? undefined : escapeControl(value);
+  }
   if (typeof value === "number" || typeof value === "boolean") return String(value);
-  if (Array.isArray(value)) return value.join(", ");
+  if (Array.isArray(value)) {
+    const parts = value.map(String);
+    return parts.some((p) => SECRET_REF_FRAGMENT.test(p)) ? undefined : parts.map(escapeControl).join(", ");
+  }
   return undefined;
 }
 
@@ -344,6 +378,17 @@ function CredentialSelect({
   );
 }
 
+function resolvedMispBool(
+  info: FieldInheritanceInfo,
+  draftVal: boolean | undefined,
+  savedVal: unknown,
+  fallback: boolean,
+): { initial: boolean; current: boolean } {
+  const initial = typeof savedVal === "boolean" ? savedVal : fallback;
+  const baseline = typeof info.baselineValue === "boolean" ? info.baselineValue : fallback;
+  return { initial, current: info.resetInDraft ? baseline : (draftVal ?? initial) };
+}
+
 function MispFiltersSection({
   saved,
   draft,
@@ -360,30 +405,30 @@ function MispFiltersSection({
   onResetKey: (key: string) => void;
 }>) {
   const typesInfo = fieldInheritanceInfo("types", inheritance, draft);
-  const idsInfo = fieldInheritanceInfo("to_ids_only", inheritance, draft);
-  const pubInfo = fieldInheritanceInfo("published_only", inheritance, draft);
-
   const initialTypes = savedMispTypes(saved);
   const baselineTypes = Array.isArray(typesInfo.baselineValue)
     ? typesInfo.baselineValue.filter((t): t is string => typeof t === "string")
     : [...MISP_ATTRIBUTE_TYPES];
   const selectedTypes = typesInfo.resetInDraft ? baselineTypes : (draft.misp?.types ?? initialTypes);
 
-  const initialToIds = typeof saved.to_ids_only === "boolean" ? saved.to_ids_only : true;
-  const baselineToIds = typeof idsInfo.baselineValue === "boolean" ? idsInfo.baselineValue : true;
-  const toIdsOnly = idsInfo.resetInDraft ? baselineToIds : (draft.misp?.to_ids_only ?? initialToIds);
-
-  const initialPublished = typeof saved.published_only === "boolean" ? saved.published_only : false;
-  const baselinePublished = typeof pubInfo.baselineValue === "boolean" ? pubInfo.baselineValue : false;
-  const publishedOnly = pubInfo.resetInDraft ? baselinePublished : (draft.misp?.published_only ?? initialPublished);
+  const toIds = resolvedMispBool(
+    fieldInheritanceInfo("to_ids_only", inheritance, draft),
+    draft.misp?.to_ids_only,
+    saved.to_ids_only,
+    true,
+  );
+  const published = resolvedMispBool(
+    fieldInheritanceInfo("published_only", inheritance, draft),
+    draft.misp?.published_only,
+    saved.published_only,
+    false,
+  );
 
   function patchMisp(nextMisp: MispDraft, clearResetKey: string) {
     const cleaned: MispDraft = { ...nextMisp };
-    if (cleaned.types !== undefined && sameTypeSet(cleaned.types, initialTypes)) {
-      delete cleaned.types;
-    }
-    if (cleaned.to_ids_only === initialToIds) delete cleaned.to_ids_only;
-    if (cleaned.published_only === initialPublished) delete cleaned.published_only;
+    if (cleaned.types !== undefined && sameTypeSet(cleaned.types, initialTypes)) delete cleaned.types;
+    if (cleaned.to_ids_only === toIds.initial) delete cleaned.to_ids_only;
+    if (cleaned.published_only === published.initial) delete cleaned.published_only;
     const nextReset = (draft.resetConfig ?? []).filter((k) => k !== clearResetKey);
     const nextDraft: SourceDraft = { ...draft };
     if (Object.keys(cleaned).length > 0) nextDraft.misp = cleaned;
@@ -394,8 +439,7 @@ function MispFiltersSection({
   }
 
   function toggleType(typeName: string) {
-    const exists = selectedTypes.includes(typeName);
-    const nextTypes = exists
+    const nextTypes = selectedTypes.includes(typeName)
       ? selectedTypes.filter((t) => t !== typeName)
       : MISP_ATTRIBUTE_TYPES.filter((t) => selectedTypes.includes(t) || t === typeName);
     patchMisp({ ...draft.misp, types: nextTypes }, "types");
@@ -405,11 +449,7 @@ function MispFiltersSection({
     <div>
       {MISP_ATTRIBUTE_TYPES.map((t) => (
         <label key={t} className="check-row">
-          <input
-            type="checkbox"
-            checked={selectedTypes.includes(t)}
-            onChange={() => toggleType(t)}
-          />
+          <input type="checkbox" checked={selectedTypes.includes(t)} onChange={() => toggleType(t)} />
           <span>{t}</span>
         </label>
       ))}
@@ -424,7 +464,7 @@ function MispFiltersSection({
   const toIdsControl = (
     <Toggle
       label="IDS-flagged attributes only"
-      value={toIdsOnly}
+      value={toIds.current}
       onChange={(v) => patchMisp({ ...draft.misp, to_ids_only: v }, "to_ids_only")}
     />
   );
@@ -432,56 +472,76 @@ function MispFiltersSection({
   const publishedControl = (
     <Toggle
       label="Published events only"
-      value={publishedOnly}
+      value={published.current}
       onChange={(v) => patchMisp({ ...draft.misp, published_only: v }, "published_only")}
     />
   );
 
   return (
     <>
-      {typesInfo.wrap ? (
-        <InheritedField
-          inline
-          label="MISP attribute types"
-          source={typesInfo.source}
-          baseline={formatBaselineHint(typesInfo.baselineValue)}
-          reset={typesInfo.overridden ? () => onResetKey("types") : undefined}
-        >
-          {typesControls}
-        </InheritedField>
-      ) : (
-        <fieldset className="field">
-          <legend>MISP attribute types</legend>
-          {typesControls}
-        </fieldset>
-      )}
-      {idsInfo.wrap ? (
-        <InheritedField
-          inline
-          label="IDS-flagged attributes only"
-          source={idsInfo.source}
-          baseline={formatBaselineHint(idsInfo.baselineValue)}
-          reset={idsInfo.overridden ? () => onResetKey("to_ids_only") : undefined}
-        >
-          {toIdsControl}
-        </InheritedField>
-      ) : (
-        toIdsControl
-      )}
-      {pubInfo.wrap ? (
-        <InheritedField
-          inline
-          label="Published events only"
-          source={pubInfo.source}
-          baseline={formatBaselineHint(pubInfo.baselineValue)}
-          reset={pubInfo.overridden ? () => onResetKey("published_only") : undefined}
-        >
-          {publishedControl}
-        </InheritedField>
-      ) : (
-        publishedControl
-      )}
+      {wrapMaybeInherited("types", "MISP attribute types", inheritance, draft, onResetKey, typesControls, "fieldset")}
+      {wrapMaybeInherited("to_ids_only", "IDS-flagged attributes only", inheritance, draft, onResetKey, toIdsControl, "bare")}
+      {wrapMaybeInherited("published_only", "Published events only", inheritance, draft, onResetKey, publishedControl, "bare")}
     </>
+  );
+}
+
+function CustomHeaderRow({
+  row,
+  index,
+  original,
+  secrets,
+  secretsConfirmed,
+  onChangeRow,
+  onRemove,
+  onOpenNested,
+}: Readonly<{
+  row: Header;
+  index: number;
+  original: unknown;
+  secrets: readonly SecretView[] | undefined;
+  secretsConfirmed: boolean;
+  onChangeRow: (patch: Partial<Header>) => void;
+  onRemove: () => void;
+  onOpenNested?: (request: Dependency) => void;
+}>) {
+  return (
+    <div className="field">
+      <span>Custom header</span>
+      <input
+        aria-label={`Header ${index + 1} name`}
+        value={row.name}
+        placeholder="Header name"
+        onChange={(e) => {
+          const name = e.target.value;
+          onChangeRow({ name, value: literal(name) === literal(row.name) ? row.value : "" });
+        }}
+      />
+      {literal(row.name) ? (
+        <input
+          aria-label={`Header ${index + 1} value`}
+          value={row.value}
+          onChange={(e) => onChangeRow({ value: e.target.value })}
+        />
+      ) : (
+        <CredentialSelect
+          label={`Header ${index + 1} secret`}
+          schemeLabel={`Header ${index + 1} scheme`}
+          raw={row.value}
+          rememberedScheme={row.scheme ?? ""}
+          optional={false}
+          original={original}
+          secrets={secrets}
+          secretsConfirmed={secretsConfirmed}
+          onChangeValue={(value, scheme) => onChangeRow({ value, scheme })}
+          onChangeScheme={(scheme, value) => onChangeRow({ value, scheme })}
+          onOpenNested={onOpenNested}
+        />
+      )}
+      <button type="button" className="text-link" onClick={onRemove}>
+        Remove header
+      </button>
+    </div>
   );
 }
 
@@ -550,27 +610,6 @@ function ProviderHeadersSection({
     changeHeaders(headers.map((h) => (h === auth ? { ...h, value: nextValue, scheme: nextScheme } : h)));
   }
 
-  const authRowContent = (
-    <CredentialSelect
-      label="Credential secret"
-      schemeLabel="Authorization scheme"
-      raw={auth?.value ?? ""}
-      rememberedScheme={auth?.scheme ?? pendingAuthScheme}
-      optional
-      original={auth && effectiveBaseHeaders[auth.id]}
-      secrets={secrets}
-      secretsConfirmed={secretsConfirmed}
-      onChangeValue={updateAuthRow}
-      onChangeScheme={(nextScheme, nextValue) => {
-        setPendingAuthScheme(nextScheme);
-        if (auth) {
-          changeHeaders(headers.map((h) => (h === auth ? { ...h, value: nextValue, scheme: nextScheme } : h)));
-        }
-      }}
-      onOpenNested={onOpenNested}
-    />
-  );
-
   return (
     <>
       {draft.config?.url !== undefined && headers.some((h) => h.value && !literal(h.name)) && (
@@ -580,57 +619,46 @@ function ProviderHeadersSection({
         <div className="field-source">
           <span>Headers · Overridden</span>
           <button type="button" className="text-link" onClick={onResetHeaders}>
-            Reset headers to preset
+            {headersInfo.fromPreset ? "Reset headers to preset" : "Reset headers to default"}
           </button>
         </div>
       )}
       <div className="field">
         <span>Authorization header secret (optional)</span>
-        {authRowContent}
+        <CredentialSelect
+          label="Credential secret"
+          schemeLabel="Authorization scheme"
+          raw={auth?.value ?? ""}
+          rememberedScheme={auth?.scheme ?? pendingAuthScheme}
+          optional
+          original={auth && effectiveBaseHeaders[auth.id]}
+          secrets={secrets}
+          secretsConfirmed={secretsConfirmed}
+          onChangeValue={updateAuthRow}
+          onChangeScheme={(nextScheme, nextValue) => {
+            setPendingAuthScheme(nextScheme);
+            if (auth) {
+              changeHeaders(headers.map((h) => (h === auth ? { ...h, value: nextValue, scheme: nextScheme } : h)));
+            }
+          }}
+          onOpenNested={onOpenNested}
+        />
       </div>
-      {headers.map((row, i) => {
-        if (row === auth) return null;
-        const change = (patch: Partial<Header>) =>
-          changeHeaders(headers.map((h) => (h === row ? { ...h, ...patch } : h)));
-        return (
-          <div className="field" key={row.id}>
-            <span>Custom header</span>
-            <input
-              aria-label={`Header ${i + 1} name`}
-              value={row.name}
-              placeholder="Header name"
-              onChange={(e) => {
-                const name = e.target.value;
-                change({ name, value: literal(name) === literal(row.name) ? row.value : "" });
-              }}
-            />
-            {literal(row.name) ? (
-              <input
-                aria-label={`Header ${i + 1} value`}
-                value={row.value}
-                onChange={(e) => change({ value: e.target.value })}
-              />
-            ) : (
-              <CredentialSelect
-                label={`Header ${i + 1} secret`}
-                schemeLabel={`Header ${i + 1} scheme`}
-                raw={row.value}
-                rememberedScheme={row.scheme ?? ""}
-                optional={false}
-                original={effectiveBaseHeaders[row.id]}
-                secrets={secrets}
-                secretsConfirmed={secretsConfirmed}
-                onChangeValue={(value, scheme) => change({ value, scheme })}
-                onChangeScheme={(scheme, value) => change({ value, scheme })}
-                onOpenNested={onOpenNested}
-              />
-            )}
-            <button type="button" className="text-link" onClick={() => changeHeaders(headers.filter((h) => h !== row))}>
-              Remove header
-            </button>
-          </div>
-        );
-      })}
+      {headers.map((row, i) =>
+        row === auth ? null : (
+          <CustomHeaderRow
+            key={row.id}
+            row={row}
+            index={i}
+            original={effectiveBaseHeaders[row.id]}
+            secrets={secrets}
+            secretsConfirmed={secretsConfirmed}
+            onChangeRow={(patch) => changeHeaders(headers.map((h) => (h === row ? { ...h, ...patch } : h)))}
+            onRemove={() => changeHeaders(headers.filter((h) => h !== row))}
+            onOpenNested={onOpenNested}
+          />
+        ),
+      )}
       <button
         type="button"
         className="action secondary"
@@ -640,22 +668,6 @@ function ProviderHeadersSection({
       </button>
     </>
   );
-}
-
-function buildProviderProxyOptions(
-  proxies: readonly ProxyDef[],
-  selectedProxy: string,
-  proxiesConfirmed: boolean,
-): { value: string; label: string }[] {
-  const options = [
-    { value: "", label: "Direct HTTPS" },
-    ...proxies.map((p) => ({ value: p.id, label: escapeControl(p.name || p.id) })),
-  ];
-  if (selectedProxy && !proxies.some((p) => p.id === selectedProxy)) {
-    const suffix = proxiesConfirmed ? " (deleted proxy)" : " (saved proxy)";
-    options.push({ value: selectedProxy, label: `${escapeControl(selectedProxy)}${suffix}` });
-  }
-  return options;
 }
 
 function ProviderRouteSection({
@@ -676,40 +688,19 @@ function ProviderRouteSection({
   onOpenNested?: (request: Dependency) => void;
 }>) {
   const proxies = proxiesQuery.data ?? [];
-  const proxiesConfirmed = proxiesQuery.isSuccess && !proxiesQuery.isFetching;
-  const selectedProxyDef = proxy ? proxies.find((p) => p.id === proxy) : undefined;
-  const proxyOptions = buildProviderProxyOptions(proxies, proxy, proxiesConfirmed);
-
-  let proxyProblem: string | null = null;
-  if (selectedProxyDef?.reachable_from?.core === false) {
-    proxyProblem = `${CORE_PROXY_MSG} Choose a Core-reachable proxy or Direct HTTPS.`;
-  } else if (proxy && !selectedProxyDef && proxiesConfirmed) {
-    proxyProblem = "Saved proxy no longer exists. Choose a Core-reachable proxy or Direct HTTPS.";
-  }
-
-  function proxyUnavailableReason(id: string): string | undefined {
-    if (!id) return undefined;
-    const found = proxies.find((p) => p.id === id);
-    if (found) {
-      return found.reachable_from?.core === false ? `${CORE_PROXY_MSG} Gateway-only proxy.` : undefined;
-    }
-    return proxiesConfirmed ? "Proxy no longer exists" : undefined;
-  }
+  const proxiesConfirmed = proxiesQuery.isSuccess;
+  const proxyOptions = buildCoreProxyOptions(proxies, proxy, proxiesConfirmed);
+  const proxyProblem = coreProxyProblem(proxy, proxies, proxiesConfirmed);
 
   return (
     <>
       {proxiesQuery.isError && (
-        <Note
-          severity="warning"
+        <RetryNote
           title="Could not load proxies"
-          action={
-            <button type="button" className="text-link" onClick={() => void proxiesQuery.refetch()}>
-              Retry
-            </button>
-          }
-        >
-          <p>{errorMessage(proxiesQuery.error)} Existing proxy references are preserved.</p>
-        </Note>
+          error={proxiesQuery.error}
+          detail="Existing proxy references are preserved."
+          onRetry={() => void proxiesQuery.refetch()}
+        />
       )}
       <div className="field">
         <span>Proxy</span>
@@ -717,7 +708,7 @@ function ProviderRouteSection({
           label="Proxy"
           value={proxy}
           options={proxyOptions}
-          unavailable={proxyUnavailableReason}
+          unavailable={(id) => coreProxyUnavailableReason(id, proxies, proxiesConfirmed)}
           create={onOpenNested ? { page: "proxies", coreRequired: true, open: onOpenNested } : undefined}
           onChange={(v) => onChangeRoute("proxy", v)}
         />
@@ -748,7 +739,7 @@ function wrapMaybeInherited(
   draft: SourceDraft,
   onResetKey: (key: string) => void,
   content: ReactNode,
-  asLabelWrapper = true,
+  wrapper: "label" | "div" | "fieldset" | "bare" = "label",
 ) {
   const info = fieldInheritanceInfo(key, inheritance, draft);
   if (info.wrap) {
@@ -757,14 +748,24 @@ function wrapMaybeInherited(
         inline
         label={label}
         source={info.source}
-        baseline={formatBaselineHint(info.baselineValue)}
+        resetLabel={info.fromPreset ? `Reset ${label} to preset` : undefined}
+        baseline={formatBaselineHint(key, info.baselineValue)}
         reset={info.overridden ? () => onResetKey(key) : undefined}
       >
         {content}
       </InheritedField>
     );
   }
-  if (asLabelWrapper) {
+  if (wrapper === "bare") return content;
+  if (wrapper === "fieldset") {
+    return (
+      <fieldset className="field">
+        <legend>{label}</legend>
+        {content}
+      </fieldset>
+    );
+  }
+  if (wrapper === "label") {
     return (
       <label className="field">
         <span>{label}</span>
@@ -800,7 +801,7 @@ export function ProviderSource({
   const secrets = useSecrets();
   const proxies = useEntities("proxies");
   const stores = useEntities("trust-stores");
-  const secretsConfirmed = secrets.isSuccess && !secrets.isFetching;
+  const secretsConfirmed = secrets.isSuccess;
   const proxy = draft.proxy ?? provider.proxy ?? "";
   const trust = draft.trust_store ?? provider.trust_store ?? "";
 
@@ -859,7 +860,7 @@ export function ProviderSource({
         )}
       </>
     );
-    return wrapMaybeInherited(key, label, inheritance, draft, resetConfigKey, inputEl, true);
+    return wrapMaybeInherited(key, label, inheritance, draft, resetConfigKey, inputEl, "label");
   }
 
   function route(key: "proxy" | "trust_store", value: string) {
@@ -894,7 +895,7 @@ export function ProviderSource({
               onChangeValue={(value) => token.onChange(value)}
               onOpenNested={onOpenNested}
             />,
-            false,
+            "div",
           )}
         </>
       )}
@@ -925,7 +926,7 @@ export function ProviderSource({
               draft,
               resetConfigKey,
               <Choice label="Archive format" options={ARCHIVE_FORMATS} {...archive} />,
-              false,
+              "div",
             )}
           {module === "misp" && (
             <MispFiltersSection
