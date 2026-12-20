@@ -1,62 +1,15 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import type { ProfileUsage } from "@/api/types";
 import { qk } from "@/api/queries/keys";
-import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply, type Call } from "@/test/mock-api";
-import { LiveApp } from "./app";
-
-function renderLive(path: string) {
-  window.history.replaceState(null, "", path);
-  const qc = makeQueryClient({ retry: false });
-  return { qc, ...render(<LiveApp queryClient={qc} />) };
-}
-
-function makeProfile(id: string, name: string, overrides: Record<string, unknown> = {}) {
-  return {
-    id,
-    name,
-    dns_name: id,
-    colour: "teal",
-    upstream_group: "cf",
-    block: [],
-    allow: [],
-    trial_bundles: [],
-    forward_zones: [],
-    lookup_providers: [],
-    block_response: { type: "null_ip", ttl: 60 },
-    temporary_allows: { self_service: false, ips: false, max_duration: "1d" },
-    ...overrides,
-  };
-}
-
-function makeResolved(profile: Record<string, unknown>, revision: string, storedOverride?: Record<string, unknown>) {
-  return {
-    stored: storedOverride ?? {
-      id: profile.id,
-      name: profile.name,
-      dns_name: profile.dns_name,
-      colour: profile.colour,
-      upstream_group: profile.upstream_group,
-      block: profile.block,
-      allow: profile.allow,
-      trial_bundles: profile.trial_bundles,
-      forward_zones: profile.forward_zones,
-      lookup_providers: profile.lookup_providers,
-    },
-    effective: profile,
-    inherited: {},
-    revision,
-  };
-}
-
-function deferred() {
-  let resolve!: () => void;
-  const promise = new Promise<void>((r) => {
-    resolve = r;
-  });
-  return { promise, resolve };
-}
+import {
+  emptyProfileSupportRoutes,
+  makeDeferred as deferred,
+  makeTestProfile as makeProfile,
+  makeTestResolved as makeResolved,
+  renderProfileLive as renderLive,
+} from "./profile-test-helpers";
 
 describe("profile draft protection, conflicts, delete guard, and hosts check (#1306-#1309)", () => {
   it("keeps edits and original revision across a failed resolved refresh and guards closing an edited duplicate (#1306)", async () => {
@@ -419,10 +372,7 @@ describe("profile draft protection, conflicts, delete guard, and hosts check (#1
           next_cursor: null,
         },
       },
-      { method: "GET", path: "/feeds", body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/forward-zones", body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/lookup-providers", body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/unifi/profile-usage", body: [] },
+      ...emptyProfileSupportRoutes(),
       {
         method: "GET",
         path: "/bundles/b-hosts/explain",

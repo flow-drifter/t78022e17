@@ -575,8 +575,7 @@ export function LiveBundleTrialCard({
   // starting from our pinned profile revision, advance our pinned revision to match that known
   // outcome while leaving unrelated concurrent edits protected by 409 conflict checks.
   if (
-    latestTransition &&
-    latestTransition.profileId === profile.id &&
+    latestTransition?.profileId === profile.id &&
     pinnedProfileRev &&
     pinnedProfileRev === latestTransition.fromProfileRev &&
     latestTransition.toProfileRev !== pinnedProfileRev

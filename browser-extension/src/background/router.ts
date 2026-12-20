@@ -197,7 +197,7 @@ export class Router {
         // while preserving changed entries and their `retry_after_s`.
         let allows = r.value.allows;
         let found = req.entries.map((e) => allowForEntry(allows, e));
-        const missingInPatch = found.some((a) => a === undefined);
+        const missingInPatch = found.includes(undefined);
         let truncated = r.value.truncated;
         if (r.value.truncated && (missingInPatch || !this.isBlockPage(sender))) {
           const confirmedIds = new Set(

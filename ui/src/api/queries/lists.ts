@@ -1,5 +1,5 @@
 // Feeds, feed providers, bundles, browser lists, trials and reference bundles. (Lists area.)
-import { useMutation, useQuery, useQueryClient, type Query } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient, type Query, type QueryClient } from "@tanstack/react-query";
 import { ApiError } from "../errors";
 import { client, request, unwrap } from "../http";
 import { ordered, stampOrder } from "../order";
@@ -609,6 +609,21 @@ export function useStartProfileTrial() {
   });
 }
 
+function trialRevisionQuery(baseRevision?: string, bundleRevision?: string) {
+  return {
+    ...(baseRevision ? { base_revision: baseRevision } : {}),
+    ...(bundleRevision ? { bundle_revision: bundleRevision } : {}),
+  };
+}
+
+function settleTrialMutation(qc: QueryClient) {
+  return Promise.all([
+    refreshConfig(qc, "profiles"),
+    refreshConfig(qc, "bundles"),
+    qc.invalidateQueries({ queryKey: qk.trialResults }),
+  ]);
+}
+
 export function usePromoteProfileTrial() {
   const qc = useQueryClient();
   return useMutation({
@@ -630,22 +645,13 @@ export function usePromoteProfileTrial() {
           client.POST("/api/ui/v1/profiles/{id}/trials/{bundle}/promote", {
             params: {
               path: { id: profileId, bundle: bundleId },
-              query: {
-                ...(baseRevision ? { base_revision: baseRevision } : {}),
-                ...(bundleRevision ? { bundle_revision: bundleRevision } : {}),
-              },
+              query: trialRevisionQuery(baseRevision, bundleRevision),
             },
             body: { into },
           }),
         ),
       ),
-    onSettled: async () => {
-      await Promise.all([
-        refreshConfig(qc, "profiles"),
-        refreshConfig(qc, "bundles"),
-        qc.invalidateQueries({ queryKey: qk.trialResults }),
-      ]);
-    },
+    onSettled: () => settleTrialMutation(qc),
   });
 }
 
@@ -668,21 +674,12 @@ export function useKeepProfileTrial() {
           client.POST("/api/ui/v1/profiles/{id}/trials/{bundle}/keep", {
             params: {
               path: { id: profileId, bundle: bundleId },
-              query: {
-                ...(baseRevision ? { base_revision: baseRevision } : {}),
-                ...(bundleRevision ? { bundle_revision: bundleRevision } : {}),
-              },
+              query: trialRevisionQuery(baseRevision, bundleRevision),
             },
           }),
         ),
       ),
-    onSettled: async () => {
-      await Promise.all([
-        refreshConfig(qc, "profiles"),
-        refreshConfig(qc, "bundles"),
-        qc.invalidateQueries({ queryKey: qk.trialResults }),
-      ]);
-    },
+    onSettled: () => settleTrialMutation(qc),
   });
 }
 
@@ -705,20 +702,11 @@ export function useStopProfileTrial() {
           client.DELETE("/api/ui/v1/profiles/{id}/trials/{bundle}", {
             params: {
               path: { id: profileId, bundle: bundleId },
-              query: {
-                ...(baseRevision ? { base_revision: baseRevision } : {}),
-                ...(bundleRevision ? { bundle_revision: bundleRevision } : {}),
-              },
+              query: trialRevisionQuery(baseRevision, bundleRevision),
             },
           }),
         ),
       ),
-    onSettled: async () => {
-      await Promise.all([
-        refreshConfig(qc, "profiles"),
-        refreshConfig(qc, "bundles"),
-        qc.invalidateQueries({ queryKey: qk.trialResults }),
-      ]);
-    },
+    onSettled: () => settleTrialMutation(qc),
   });
 }

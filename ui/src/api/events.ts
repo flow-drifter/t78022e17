@@ -405,9 +405,11 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       // acknowledged, a reported expiry passed): the lists that show them read again, and the
       // device, profile, and open blocked-query views refresh their grants and eligibility.
       const d = (ev.data ?? {}) as Partial<TempAllowEvent>;
-      stale.push({ queryKey: qk.tempAllows, predicate: (q) => tempAllowsChanged(q.queryKey, d) });
-      stale.push({ queryKey: ["allow-grants"], predicate: (q) => allowGrantsChanged(q.queryKey, d) });
-      stale.push({ queryKey: ["logs", "item"], predicate: (q) => logRecordTempAllowChanged(q.state.data, d) });
+      stale.push(
+        { queryKey: qk.tempAllows, predicate: (q) => tempAllowsChanged(q.queryKey, d) },
+        { queryKey: ["allow-grants"], predicate: (q) => allowGrantsChanged(q.queryKey, d) },
+        { queryKey: ["logs", "item"], predicate: (q) => logRecordTempAllowChanged(q.state.data, d) },
+      );
       inv(qk.querySummary);
       break;
     }

@@ -402,28 +402,34 @@ export function defaultOf(path: string, inherited: ProfileValues = INHERITED_DEF
   return v === undefined ? schemaDefault(PROFILE_SCHEMA, path) : structuredClone(v);
 }
 
+function formatListWords(items: readonly string[], empty = "none"): string {
+  return items.length ? items.map(escapeControl).join(", ") : empty;
+}
+
+const BUNDLE_LIST_PATHS = new Set(["block", "allow", "trial_bundles"]);
+
+function formatSpecialPathWords(path: string, value: unknown): string | null {
+  if (path === "traffic_alerts.lookup_providers") {
+    return value === null ? "every security lookup provider" : formatListWords(value as string[]);
+  }
+  if (path === "forward_zones") return formatListWords(value as string[], "no forward zone");
+  if (BUNDLE_LIST_PATHS.has(path)) return formatListWords(value as string[]);
+  if (path === "lookup_providers") {
+    return formatListWords((value as ProfileValues["lookup_providers"]).map((a) => a.provider));
+  }
+  return null;
+}
+
 /** A setting's value in words, for a collapsed section's "Changed from default" list. */
 export function valueWords(path: string, v: ProfileValues): string {
   if (Object.hasOwn(LEAF, path)) {
     return LEAF[path as keyof typeof LEAF].say(v);
   }
   const value = valueAt(v, path);
-  const say = SAY[path];
-  if (path === "traffic_alerts.lookup_providers") {
-    if (value === null) return "every security lookup provider";
-    const providers = value as string[];
-    return providers.length ? providers.map(escapeControl).join(", ") : "none";
-  }
-  if (path === "forward_zones") return (value as string[]).length ? (value as string[]).map(escapeControl).join(", ") : "no forward zone";
-  if (path === "block" || path === "allow" || path === "trial_bundles") {
-    const ids = value as string[];
-    return ids.length ? ids.map(escapeControl).join(", ") : "none";
-  }
-  if (path === "lookup_providers") {
-    const list = value as ProfileValues["lookup_providers"];
-    return list.length ? list.map((a) => escapeControl(a.provider)).join(", ") : "none";
-  }
+  const special = formatSpecialPathWords(path, value);
+  if (special !== null) return special;
   if (value === null || value === undefined) return "—";
+  const say = SAY[path];
   if (say) return say(value as never);
   return typeof value === "string" || typeof value === "number" || typeof value === "boolean" ? String(value) : JSON.stringify(value);
 }

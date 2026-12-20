@@ -190,6 +190,26 @@ function formatConflictOverlaps(
   return paths.map((path) => replacedLine(path, mineValues, theirsValues));
 }
 
+function collectLookupIssueFields(
+  issues: readonly Issue[] | undefined,
+  baseFields: Record<string, string>,
+): Record<string, string> {
+  const fields: Record<string, string> = { ...baseFields };
+  for (const issue of issues ?? []) {
+    if (issue.severity !== "error") continue;
+    const isLookupIssue =
+      issue.entity === "lookup_provider" && (issue.field === "proxy" || issue.field === "config.servers");
+    if (isLookupIssue) {
+      fields.lookup_providers = fields.lookup_providers
+        ? `${fields.lookup_providers} ${issue.message}`
+        : issue.message;
+    } else if (issue.entity === "upstream_group" && issue.field === "proxy" && !fields.upstream_group && !fields.lookup_providers) {
+      fields.lookup_providers = issue.message;
+    }
+  }
+  return fields;
+}
+
 function mapProfileSaveFailure(
   e: unknown,
   ctx: {
@@ -204,14 +224,9 @@ function mapProfileSaveFailure(
   message: string;
 } {
   const fb = mapWriteError(e);
-  if (fb.datasetReplaced) {
-    return { message: fb.message };
-  }
+  if (fb.datasetReplaced) return { message: fb.message };
   if (ctx.isNew && e instanceof ApiError && e.status === 409) {
-    return {
-      fields: { id: fb.message },
-      message: fb.message,
-    };
+    return { fields: { id: fb.message }, message: fb.message };
   }
   if (e instanceof StaleEntity) {
     const current = e.current as ResolvedView | undefined;
@@ -225,23 +240,9 @@ function mapProfileSaveFailure(
     };
   }
   if (!ctx.isNew && e instanceof ApiError && e.status === 409 && e.code === "intent_changed") {
-    const message = fb.message;
-    return {
-      conflict: { message, overlapLines: [], hasCurrent: false },
-      message,
-    };
+    return { conflict: { message: fb.message, overlapLines: [], hasCurrent: false }, message: fb.message };
   }
-  const fields: Record<string, string> = { ...fb.fields };
-  for (const issue of fb.issues ?? []) {
-    if (issue.severity !== "error") continue;
-    if (issue.entity === "lookup_provider" && (issue.field === "proxy" || issue.field === "config.servers")) {
-      fields.lookup_providers = fields.lookup_providers
-        ? `${fields.lookup_providers} ${issue.message}`
-        : issue.message;
-    } else if (issue.entity === "upstream_group" && issue.field === "proxy" && !fields.upstream_group && !fields.lookup_providers) {
-      fields.lookup_providers = issue.message;
-    }
-  }
+  const fields = collectLookupIssueFields(fb.issues, fb.fields);
   return {
     fields: Object.keys(fields).length > 0 ? fields : undefined,
     message: fb.message,
@@ -1121,12 +1122,11 @@ function ProfileDeleteDialogBody({
   const safeId = escapeControl(profileId);
   const objectsCount = usage?.objects.length ?? 0;
   const membersCount = usage?.members.length ?? 0;
-  const objectsSuffix =
-    objectsCount > 0 ? ` (${fmt(objectsCount)} controller ${objectsCount === 1 ? "object" : "objects"})` : "";
+  const objectNoun = objectsCount === 1 ? "object" : "objects";
+  const objectsSuffix = objectsCount > 0 ? ` (${fmt(objectsCount)} controller ${objectNoun})` : "";
+  const memberNoun = membersCount === 1 ? "client/device" : "clients/devices";
   const membersSuffix =
-    membersCount > 0
-      ? `, removing this profile assignment from ${fmt(membersCount)} ${membersCount === 1 ? "client/device" : "clients/devices"}`
-      : "";
+    membersCount > 0 ? `, removing this profile assignment from ${fmt(membersCount)} ${memberNoun}` : "";
   return (
     <>
       <p>
@@ -1134,7 +1134,9 @@ function ProfileDeleteDialogBody({
       </p>
       <p>
         Core will queue removal of managed UniFi client groups and device tags (
-        <code>Picket:Default:{safeId}</code> and <code>Picket:Allow:{safeId}</code>) on connected controllers
+        <code>Picket:Default:{safeId}</code>
+        {" and "}
+        <code>Picket:Allow:{safeId}</code>) on connected controllers
         {objectsSuffix}
         {membersSuffix}.
       </p>
@@ -1409,18 +1411,45 @@ function ProfileEditorForm({
     }, errorKeysForPolicy("temporary_allows"));
   }
 
+  function finishSave(finalId: string, action: ProfileSaveNotice["action"], outcome: Outcome, message: string) {
+    const warnings = extractSaveWarnings(outcome);
+    onSaveNotice?.(finalId, warnings.length > 0 ? { action, warnings } : null);
+    setDraft(null);
+    setConflict(null);
+    notify(message);
+    if (action !== "saved") go("profiles", finalId);
+  }
+
+  async function savePreparedProfile(
+    finalId: string,
+    mineBody: ProfileDef,
+    baseRevision: string | null,
+    baseStored: unknown,
+    forceOverwrite: boolean,
+  ) {
+    if (isNew) {
+      const outcome = await saveProfile.mutateAsync({ body: mineBody });
+      const action: ProfileSaveNotice["action"] = duplicateFrom ? "duplicated" : "created";
+      finishSave(finalId, action, outcome, duplicateFrom ? "Profile duplicated" : "Profile created");
+      return;
+    }
+    if (!forceOverwrite && !baseRevision) {
+      throw new Error("Profile revision is unavailable; reload before saving.");
+    }
+    const outcome = await saveProfile.mutateAsync({
+      id: finalId,
+      body: mineBody,
+      compose: () => composeProfileUpdate(finalId, mineBody, baseRevision, baseStored, forceOverwrite),
+    });
+    finishSave(finalId, "saved", outcome, "Profile saved");
+  }
+
   async function submit(forceOverwrite = false) {
     setFieldErrors({});
     setSaveError("");
     if (!forceOverwrite) setConflict(null);
     const normalized = normalizeProfileForSubmit(activeValues, initialValues, isNew);
-    const finalId = normalized.id;
-
-    const errs = validateProfileSubmission(normalized, {
-      isNew,
-      existingProfiles,
-      providers,
-    });
+    const errs = validateProfileSubmission(normalized, { isNew, existingProfiles, providers });
     if (Object.keys(errs).length > 0) {
       setFieldErrors(errs);
       throw new Error("Fix the highlighted fields before saving.");
@@ -1428,37 +1457,10 @@ function ProfileEditorForm({
 
     const baseRevision = draft?.baseRevision ?? loadedRevision;
     const baseStored = draft ? draft.baseStored : loadedStored;
-    const mineBody = buildProfilePayload(
-      normalized,
-      isNew ? undefined : effectiveSource,
-    );
-    const createdMessage = duplicateFrom ? "Profile duplicated" : "Profile created";
+    const mineBody = buildProfilePayload(normalized, isNew ? undefined : effectiveSource);
 
     try {
-      if (isNew) {
-        const outcome = await saveProfile.mutateAsync({ body: mineBody });
-        const warnings = extractSaveWarnings(outcome);
-        const action: ProfileSaveNotice["action"] = duplicateFrom ? "duplicated" : "created";
-        onSaveNotice?.(finalId, warnings.length > 0 ? { action, warnings } : null);
-        setDraft(null);
-        setConflict(null);
-        notify(createdMessage);
-        go("profiles", finalId);
-        return;
-      }
-      if (!forceOverwrite && !baseRevision) {
-        throw new Error("Profile revision is unavailable; reload before saving.");
-      }
-      const outcome = await saveProfile.mutateAsync({
-        id: finalId,
-        body: mineBody,
-        compose: () => composeProfileUpdate(finalId, mineBody, baseRevision, baseStored, forceOverwrite),
-      });
-      const warnings = extractSaveWarnings(outcome);
-      onSaveNotice?.(finalId, warnings.length > 0 ? { action: "saved", warnings } : null);
-      setDraft(null);
-      setConflict(null);
-      notify("Profile saved");
+      await savePreparedProfile(normalized.id, mineBody, baseRevision, baseStored, forceOverwrite);
     } catch (e) {
       const failure = mapProfileSaveFailure(e, {
         isNew,

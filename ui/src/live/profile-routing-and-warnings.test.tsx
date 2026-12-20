@@ -1,75 +1,13 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
-import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply, type Call } from "@/test/mock-api";
-import { LiveApp } from "./app";
-
-function renderLive(path: string) {
-  window.history.replaceState(null, "", path);
-  const qc = makeQueryClient({ retry: false });
-  return { qc, ...render(<LiveApp queryClient={qc} />) };
-}
-
-function makeProfile(id: string, name: string, overrides: Record<string, unknown> = {}) {
-  return {
-    id,
-    name,
-    dns_name: id,
-    colour: "teal",
-    upstream_group: "cf",
-    block: [],
-    allow: [],
-    trial_bundles: [],
-    forward_zones: [],
-    lookup_providers: [],
-    block_response: { type: "null_ip", ttl: 60 },
-    temporary_allows: { self_service: false, ips: false, max_duration: "1d" },
-    ...overrides,
-  };
-}
-
-function makeResolved(profile: Record<string, unknown>, revision = "rev-1") {
-  return {
-    stored: {
-      id: profile.id,
-      name: profile.name,
-      dns_name: profile.dns_name,
-      colour: profile.colour,
-      upstream_group: profile.upstream_group,
-      block: profile.block,
-      allow: profile.allow,
-      trial_bundles: profile.trial_bundles,
-      forward_zones: profile.forward_zones,
-      lookup_providers: profile.lookup_providers,
-      block_response: profile.block_response,
-    },
-    effective: profile,
-    inherited: {},
-    revision,
-  };
-}
-
-function deferred() {
-  let resolve!: () => void;
-  const promise = new Promise<void>((r) => {
-    resolve = r;
-  });
-  return { promise, resolve };
-}
-
-async function chooseOption(comboboxName: RegExp | string, optionName: RegExp | string, container?: HTMLElement) {
-  const scope = container ? within(container) : screen;
-  const trigger = scope.getByRole("combobox", { name: comboboxName });
-  fireEvent.click(trigger);
-  const opt = await screen.findByRole("option", { name: optionName });
-  fireEvent.pointerMove(opt);
-  fireEvent.mouseEnter(opt);
-  fireEvent.pointerDown(opt);
-  fireEvent.mouseDown(opt);
-  fireEvent.pointerUp(opt);
-  fireEvent.mouseUp(opt);
-  fireEvent.click(opt);
-}
+import {
+  chooseComboboxOption as chooseOption,
+  makeDeferred as deferred,
+  makeTestProfile as makeProfile,
+  makeTestResolved as makeResolved,
+  renderProfileLive as renderLive,
+} from "./profile-test-helpers";
 
 describe("profile routing dependencies, nested upstream group create, and warnings (#1310, #1311, #1334)", () => {
   it("applies default upstream group when groups arrive late, and preserves saved IDs across failed dependency reads (#1310)", async () => {

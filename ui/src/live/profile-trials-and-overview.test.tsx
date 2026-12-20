@@ -1,58 +1,19 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { applyEvent } from "@/api/events";
 import type { ProfileUsage } from "@/api/types";
-import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply, type Call } from "@/test/mock-api";
 import { presetRange } from "../../console/time-span";
-import { LiveApp } from "./app";
+import {
+  emptyProfileSupportRoutes,
+  makeTestProfile,
+  makeTestResolved as makeResolved,
+  renderProfileLive as renderLive,
+} from "./profile-test-helpers";
 import { trialRangeForSpan } from "./trials";
 
-function renderLive(path: string) {
-  window.history.replaceState(null, "", path);
-  const qc = makeQueryClient({ retry: false });
-  return { qc, ...render(<LiveApp queryClient={qc} />) };
-}
-
-function makeProfile(id: string, name: string, overrides: Record<string, unknown> = {}) {
-  return {
-    id,
-    name,
-    dns_name: id,
-    colour: "indigo",
-    upstream_group: "cf",
-    block: [],
-    allow: [],
-    trial_bundles: [],
-    forward_zones: [],
-    lookup_providers: [],
-    query_log: "all",
-    block_response: { type: "null_ip", ttl: 60 },
-    temporary_allows: { self_service: false, ips: false, max_duration: "1d" },
-    ...overrides,
-  };
-}
-
-function makeResolved(profile: Record<string, unknown>, revision = "rev-1") {
-  return {
-    stored: {
-      id: profile.id,
-      name: profile.name,
-      dns_name: profile.dns_name,
-      colour: profile.colour,
-      upstream_group: profile.upstream_group,
-      block: profile.block,
-      allow: profile.allow,
-      trial_bundles: profile.trial_bundles,
-      forward_zones: profile.forward_zones,
-      lookup_providers: profile.lookup_providers,
-      query_log: profile.query_log,
-    },
-    effective: profile,
-    inherited: {},
-    revision,
-  };
-}
+const makeProfile = (id: string, name: string, overrides: Record<string, unknown> = {}) =>
+  makeTestProfile(id, name, { colour: "indigo", query_log: "all", ...overrides });
 
 describe("explicit bundle trial enrollment, overview trial range & counts, and observed reach/policy (#1287, #1288, #1312, #1334)", () => {
   it("enrolls existing multi-feed block bundles explicitly, guards generated/block/scope/cap conflicts, and opts in explicitly on duplicate (#1287, #1334)", async () => {
@@ -264,14 +225,7 @@ describe("explicit bundle trial enrollment, overview trial range & counts, and o
       { method: "GET", path: "/profiles/family/resolved", body: () => makeResolved(family, rev) },
       { method: "GET", path: "/upstream-groups", body: { items: [{ id: "cf", name: "Cloudflare" }], next_cursor: null } },
       { method: "GET", path: "/bundles", body: { items: bundles, next_cursor: null } },
-      { method: "GET", path: "/feeds", body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/forward-zones", body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/lookup-providers", body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/unifi/profile-usage", body: [] },
-      { method: "GET", path: "/unifi/known-devices", body: [] },
-      { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/profiles/family/reach", body: { profile: "family", devices: [], by_reason: {}, devices_total: 0, complete: true } },
-      { method: "GET", path: "/logs/totals", body: { total: 0, by_decision: {}, complete: true, over_time: [], most: { names: [], blocked_names: [], devices: [], profiles: [] } } },
+      ...emptyProfileSupportRoutes("family"),
       {
         method: "GET",
         path: "/trial-results",
@@ -395,7 +349,7 @@ describe("explicit bundle trial enrollment, overview trial range & counts, and o
     await waitFor(() =>
       expect(within(betaSection).queryByText(/trial reader busy/i)).not.toBeInTheDocument(),
     );
-    expect(trialRequests.filter((r) => r.bundle === "b-beta").length).toBe(betaRequestsBefore + 1);
+    expect(trialRequests.filter((r) => r.bundle === "b-beta")).toHaveLength(betaRequestsBefore + 1);
 
     // Stopping Alpha advances sibling Beta's pinned revision from rev-1 -> rev-2 so sequential Stop succeeds.
     fireEvent.click(within(alphaSection).getByRole("button", { name: "Stop trial" }));
@@ -649,14 +603,7 @@ describe("explicit bundle trial enrollment, overview trial range & counts, and o
         { method: "GET", path: "/profiles/home/resolved", body: makeResolved(makeProfile("home", "Home", { trial_bundles: ["b1"] }), "r1") },
         { method: "GET", path: "/upstream-groups", body: { items: [{ id: "cf", name: "Cloudflare" }], next_cursor: null } },
         { method: "GET", path: "/bundles", body: { items: [{ id: "b1", name: "Block One", purpose: "block" }], next_cursor: null } },
-        { method: "GET", path: "/feeds", body: { items: [], next_cursor: null } },
-        { method: "GET", path: "/forward-zones", body: { items: [], next_cursor: null } },
-        { method: "GET", path: "/lookup-providers", body: { items: [], next_cursor: null } },
-        { method: "GET", path: "/unifi/profile-usage", body: [] },
-        { method: "GET", path: "/unifi/known-devices", body: [] },
-        { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
-        { method: "GET", path: "/profiles/home/reach", body: { profile: "home", devices: [], by_reason: {}, devices_total: 0, complete: true } },
-        { method: "GET", path: "/logs/totals", body: { total: 0, by_decision: {}, complete: true, over_time: [], most: { names: [], blocked_names: [], devices: [], profiles: [] } } },
+        ...emptyProfileSupportRoutes("home"),
         {
           method: "GET",
           path: "/trial-results",
