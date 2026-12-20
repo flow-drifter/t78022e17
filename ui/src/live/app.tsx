@@ -217,7 +217,7 @@ function LiveFinder({
   const secretsQuery = useSecrets();
   const storesQuery = useEntities("trust-stores");
   const queuesQuery = useEntities("sqs-queues");
-  const alerts = alertsQuery.data;
+  const alerts = alertsQuery.data?.items;
   const results = useMemo(
     () =>
       chosen
