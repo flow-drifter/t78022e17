@@ -254,8 +254,8 @@ describe("live identity bootstrap, dataset headers, and same-version reconnect",
     expect(await screen.findByRole("heading", { name: "Administration", level: 1 })).toBeInTheDocument();
 
     // Live write carries the X-Picket-Dataset recorded at bootstrap.
-    const idleInput = await screen.findByRole("spinbutton", { name: "Idle timeout (minutes)" });
-    fireEvent.change(idleInput, { target: { value: "90" } });
+    const idleInput = await screen.findByRole("textbox", { name: "Idle timeout" });
+    fireEvent.change(idleInput, { target: { value: "90m" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Changes saved")).toBeInTheDocument();
     expect(putDatasetHeaders).toEqual(["d-dataset-42"]);

@@ -260,15 +260,36 @@ function patched(st: SystemState, path: string, current: Rec | undefined, fresh:
   return now;
 }
 
+function isPortInRange(v: unknown, min: number): boolean {
+  return typeof v === "number" && Number.isInteger(v) && v >= min && v <= 65_535;
+}
+
 /** What core refuses of a settings patch, as far as the demo checks: invalid ports or retention durations. */
-function settingsIssues(patch: Rec) {
+function settingsIssues(patch: Rec, current: Rec) {
   const issues: unknown[] = [];
-  for (const key of ["web.port", "downloads.port", "downloads.http_port", "metrics.port", "edge_api.port"]) {
+  for (const key of ["web.port", "downloads.port", "downloads.http_port", "edge_api.port"]) {
     const [section, field] = key.split(".");
     if (!section || !field) continue;
     const v = (patch[section] as Rec | null | undefined)?.[field];
     if (v === undefined || v === null) continue;
-    if (typeof v !== "number" || !Number.isInteger(v) || v < 1 || v > 65_535) issues.push({ severity: "error", entity: "settings", id: key, field: null, code: "bad_setting", message: `${key} must be a port from 1 to 65535` });
+    if (!isPortInRange(v, 1)) issues.push({ severity: "error", entity: "settings", id: key, field: null, code: "bad_setting", message: `${key} must be a port from 1 to 65535` });
+  }
+  const metricsPatch = patch.metrics as Rec | null | undefined;
+  const metricsCurrent = current.metrics as Rec | undefined;
+  let metricsEnabled: boolean;
+  if (metricsPatch?.enabled === undefined) metricsEnabled = Boolean(metricsCurrent?.enabled);
+  else if (metricsPatch.enabled === null) metricsEnabled = Boolean(defaultFor("metrics.enabled", undefined));
+  else metricsEnabled = metricsPatch.enabled === true;
+  let metricsPort: unknown;
+  if (metricsPatch?.port === undefined) metricsPort = metricsCurrent?.port;
+  else if (metricsPatch.port === null) metricsPort = defaultFor("metrics.port", undefined);
+  else metricsPort = metricsPatch.port;
+  const portPatched = metricsPatch?.port !== undefined && metricsPatch.port !== null;
+  if (portPatched && !isPortInRange(metricsPort, metricsEnabled ? 1 : 0)) {
+    const min = metricsEnabled ? 1 : 0;
+    issues.push({ severity: "error", entity: "settings", id: "metrics.port", field: null, code: "bad_setting", message: `metrics.port must be a port from ${min} to 65535` });
+  } else if (!portPatched && metricsEnabled && !isPortInRange(metricsPort, 1)) {
+    issues.push({ severity: "error", entity: "settings", id: "metrics.port", field: null, code: "bad_setting", message: "metrics.port must be a port from 1 to 65535" });
   }
   for (const field of ["short_term", "long_term"] as const) {
     const v = (patch.retention as Rec | null | undefined)?.[field];
@@ -653,7 +674,7 @@ export function withSystem(inner: Inner): Inner {
       if (nulled.length > 0) return refuse(422, "invalid", `${nulled.map(([k]) => k).join(", ")}: a section can't be reset whole; reset its settings one by one`);
       // The LAN CA's zones are changed on their own page (demo/network.ts).
       if ("lanca" in patch) return inner(s, method, rawPath, q, body, now);
-      const issues = settingsIssues(patch);
+      const issues = settingsIssues(patch, st.settings);
       if (issues.length > 0) return refuse(422, "invalid", "the settings were refused", issues);
       applyPatch(st, patch);
       capListeners.get(s)?.(getEvidencePerAlert(s));

@@ -764,8 +764,10 @@ function validateCorePortCollisions(
 ) {
   if (!patch.metrics && !patch.web && !patch.downloads && !patch.edge_api) return;
   const listening = new Set<number>();
+  const metricsEnabled =
+    patch.metrics?.enabled === undefined ? Boolean(current.metrics?.enabled) : patch.metrics.enabled === true;
   for (const key of ["web", "downloads", "edge_api", "metrics"] as const) {
-    if (key === "metrics" && !(patch.metrics?.enabled ?? current.metrics?.enabled)) continue;
+    if (key === "metrics" && !metricsEnabled) continue;
     const changed = patch[key]?.port;
     const port = changed === undefined ? current[key]?.port : changed ?? corePortDefaults[key];
     if (typeof port !== "number") continue;

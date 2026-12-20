@@ -660,7 +660,7 @@ function LivePageContent({
     case "health":
       return <LiveSystemStatus range={range} onRangeChange={onRangeChange} go={go} />;
     case "admin":
-      return <LiveAdministration />;
+      return <LiveAdministration go={go} />;
     case "settings":
       return <LiveSettingsPage section={id} field={field} revealSeq={revealSeq} go={go} />;
     case "ca":

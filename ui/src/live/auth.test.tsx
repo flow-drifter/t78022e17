@@ -888,8 +888,8 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
     ]);
 
     renderLive("/admin");
-    const idleInput = await screen.findByLabelText<HTMLInputElement>("Idle timeout (minutes)");
-    fireEvent.change(idleInput, { target: { value: "95" } });
+    const idleInput = await screen.findByLabelText<HTMLInputElement>("Idle timeout");
+    fireEvent.change(idleInput, { target: { value: "95m" } });
 
     // Submitting a password change after expiry triggers 401 session_expired -> Session expired screen.
     fireEvent.change(screen.getByLabelText("Current password"), { target: { value: "old" } });
@@ -902,7 +902,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
     fireEvent.change(screen.getByLabelText("Password"), { target: { value: "old" } });
     fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
     await waitFor(() => expect(screen.queryByRole("heading", { name: "Session expired" })).not.toBeInTheDocument());
-    expect(screen.getByLabelText<HTMLInputElement>("Idle timeout (minutes)").value).toBe("95");
+    expect(screen.getByLabelText<HTMLInputElement>("Idle timeout").value).toBe("95m");
   });
 
   it("recovers after explicit sign-out when POST /session answers unexpectedly but Core created the session, and preserves history state", async () => {

@@ -536,4 +536,54 @@ describe("settings numeric day serialization, bounds, reload, and reset", () => 
     expect(shortInput().value).toBe("3");
     expect(longInput().value).toBe("7");
   });
+
+  it("preserves a disabled metrics.port of 0 across unrelated Settings saves and rejects 0 when metrics are enabled", () => {
+    const demo = session();
+    demo.saveSettings({ metrics: { enabled: false, port: 0 } }, demo.read().safety);
+
+    function SettingsHarness() {
+      const [, setTick] = useState(0);
+      const ctx = {
+        data: demo.read(),
+        demo,
+        changed: () => setTick((n) => n + 1),
+        overridesOnly: false,
+        toggleOverrides: () => {},
+        go: Object.assign(() => {}, {
+          link: () => ({ href: "#", onClick: () => {} }),
+        }),
+        createDependency: () => {},
+      } as unknown as Omit<DetailProps, "nameDraft">;
+      return <SystemSettings ctx={ctx} />;
+    }
+
+    render(<SettingsHarness />);
+    const metricsSection = document.getElementById("settings-metrics")!;
+    const portInput = within(metricsSection).getByLabelText<HTMLInputElement>("Port");
+    expect(portInput.value).toBe("0");
+    expect(portInput.min).toBe("0");
+    expect(portInput.checkValidity()).toBe(true);
+
+    // Unrelated edit saves cleanly without HTML constraint validation blocking on metrics.port === 0.
+    const shortInput = screen.getByLabelText<HTMLInputElement>("Short-term storage (days)");
+    fireEvent.change(shortInput, { target: { value: "5" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(demo.read().settings.settings.retention?.short_term).toBe("5d");
+    expect(demo.read().settings.settings.metrics).toMatchObject({ enabled: false, port: 0 });
+
+    // Enabling metrics switches the port minimum to 1 and rejects saving port 0.
+    const metricsToggle = within(metricsSection).getByRole("switch", { name: "Enable metrics endpoint" });
+    fireEvent.click(metricsToggle);
+    expect(portInput.min).toBe("1");
+    expect(portInput.checkValidity()).toBe(false);
+    const form = portInput.closest("form")!;
+    fireEvent.submit(form);
+    expect(screen.getByRole("alert")).toHaveTextContent(/1 to 65535/i);
+    expect(demo.read().settings.settings.metrics?.enabled).toBe(false);
+
+    // Providing a valid port allows saving.
+    fireEvent.change(portInput, { target: { value: "9464" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(demo.read().settings.settings.metrics).toMatchObject({ enabled: true, port: 9464 });
+  });
 });

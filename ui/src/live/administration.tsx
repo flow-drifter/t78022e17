@@ -1,16 +1,23 @@
-import { Fragment, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Clock, FingerprintPattern, KeyRound, Server, ShieldCheck } from "lucide-react";
 import { errorMessage } from "@/api/errors";
-import { StaleSettings, useSaveSettings, useSettings } from "@/api/queries/core";
+import {
+  StaleSettings,
+  reloadAfterConflict,
+  useOnSettingsVersionAdvance,
+  useSaveSettings,
+  useSettings,
+} from "@/api/queries/core";
 import type { SettingsView } from "@/api/types";
-import { formatSeconds, parseDuration } from "@/lib/format";
+import { formatExactDuration, parseCoreDuration } from "@/lib/duration";
+import { formatSeconds } from "@/lib/format";
 import { isDnsLabel } from "@/lib/ids";
-import { isIpAddress } from "@/lib/ip";
+import { isIpAddress, parseAndValidateWebAddresses, validateBindAddress } from "@/lib/ip";
 import { PASSWORD_CONTROL_HINT, hasControlCharacter, validateNewPassword } from "@/lib/password";
 import { escapeControl } from "@/lib/text";
 import { CopyValue } from "../../console/copy";
-import { corePortDefaults } from "./defaults";
+import { corePortDefaults, sessionLimitDefaults } from "./defaults";
 import {
   Choice,
   FactList,
@@ -21,8 +28,14 @@ import {
   SettingLabel,
   editMark,
 } from "../../console/primitives";
+import type { Go } from "../../console/routes";
 import { timestamp } from "../../console/time";
 import { useLiveSession } from "./provider";
+import {
+  computePendingRestartSummary,
+  recordSavedRestartGuidance,
+  useRecordedRestartGuidance,
+} from "./restart-guidance";
 import {
   OfflineRecoveryGuidance,
   reconcilePasswordOutcome,
@@ -41,10 +54,11 @@ const PASSWORD_FIELDS: readonly [PasswordFieldKey, string, string][] = [
   ["repeat", "Confirm new password", "new-password"],
 ];
 
-function durationMinutesString(value: string | null | undefined): string {
-  const secs = parseDuration(value);
-  if (secs == null || secs <= 0) return "";
-  return String(Math.max(1, Math.round(secs / 60)));
+function exactSessionDurationString(value: string | null | undefined, fallback: string): string {
+  const raw = value?.trim();
+  if (!raw) return fallback;
+  const secs = parseCoreDuration(raw);
+  return secs != null && secs > 0 ? formatExactDuration(secs) : raw;
 }
 
 function PasswordFieldRow({
@@ -222,37 +236,70 @@ function isFieldDirty(draftVal: string | null | undefined, savedStr: string, isS
   return draftVal !== undefined && draftVal !== savedStr;
 }
 
-function parseLimitDraftField(
-  value: string | null | undefined,
-  isDirty: boolean,
-): { skip: true } | { skip: false; patch: string | null } | { skip: false; error: string } {
-  if (!isDirty) return { skip: true };
-  if (value === null) return { skip: false, patch: null };
-  const trimmed = (value ?? "").trim();
-  const parsed = Number(trimmed);
-  if (!trimmed || !Number.isInteger(parsed) || parsed <= 0) {
-    return { skip: false, error: "Enter a whole number of minutes." };
-  }
-  return { skip: false, patch: `${parsed}m` };
+function resolveSessionLimitSecs(
+  draftVal: string | null | undefined,
+  savedRaw: string | null | undefined,
+  defaultSecs: number,
+): number | null {
+  if (draftVal === null) return defaultSecs;
+  if (draftVal !== undefined) return parseCoreDuration(draftVal);
+  if (savedRaw) return parseCoreDuration(savedRaw) ?? defaultSecs;
+  return defaultSecs;
 }
 
 function buildSessionLimitsPatch(
   draft: LimitDraft,
+  view: SettingsView,
   idleDirty: boolean,
   lifetimeDirty: boolean,
 ): { patch: Record<string, string | null>; errors: Record<string, string> } {
   const patch: Record<string, string | null> = {};
   const errors: Record<string, string> = {};
-  const specs = [
-    { key: "idle" as const, field: "session_idle", path: "web.session_idle", dirty: idleDirty },
-    { key: "lifetime" as const, field: "session_lifetime", path: "web.session_lifetime", dirty: lifetimeDirty },
-  ];
-  for (const spec of specs) {
-    const res = parseLimitDraftField(draft[spec.key], spec.dirty);
-    if (res.skip) continue;
-    if ("error" in res) errors[spec.path] = res.error;
-    else patch[spec.field] = res.patch;
+  const idleSecs = resolveSessionLimitSecs(
+    idleDirty ? draft.idle : undefined,
+    view.settings.web?.session_idle,
+    sessionLimitDefaults.idleSecs,
+  );
+  const lifetimeSecs = resolveSessionLimitSecs(
+    lifetimeDirty ? draft.lifetime : undefined,
+    view.settings.web?.session_lifetime,
+    sessionLimitDefaults.lifetimeSecs,
+  );
+
+  if (idleDirty) {
+    if (draft.idle === null) {
+      patch.session_idle = null;
+    } else if (idleSecs === null) {
+      errors["web.session_idle"] = "Enter a Core duration between 5m and 7d (for example 30m, 5m30s, or 1h).";
+    } else if (idleSecs < sessionLimitDefaults.minIdleSecs || idleSecs > sessionLimitDefaults.maxIdleSecs) {
+      errors["web.session_idle"] = "Idle timeout must be between 5m and 7d.";
+    } else {
+      patch.session_idle = draft.idle?.trim() ?? formatExactDuration(idleSecs);
+    }
   }
+
+  if (lifetimeDirty) {
+    if (draft.lifetime === null) {
+      patch.session_lifetime = null;
+    } else if (lifetimeSecs === null) {
+      errors["web.session_lifetime"] = "Enter a Core duration from the idle timeout up to 30d (for example 12h or 7d).";
+    } else if (lifetimeSecs > sessionLimitDefaults.maxLifetimeSecs) {
+      errors["web.session_lifetime"] = "Maximum session must be at least web.session_idle and at most 30d.";
+    } else {
+      patch.session_lifetime = draft.lifetime?.trim() ?? formatExactDuration(lifetimeSecs);
+    }
+  }
+
+  if (
+    !errors["web.session_idle"] &&
+    !errors["web.session_lifetime"] &&
+    idleSecs !== null &&
+    lifetimeSecs !== null &&
+    lifetimeSecs < idleSecs
+  ) {
+    errors["web.session_lifetime"] = "Maximum session must be at least web.session_idle and at most 30d.";
+  }
+
   return { patch, errors };
 }
 
@@ -280,9 +327,38 @@ function removeErrorKey(prev: Record<string, string>, path: string): Record<stri
   return Object.fromEntries(Object.entries(prev).filter(([k]) => k !== path));
 }
 
+export function useSettingsConflictReload(onReloaded: () => void) {
+  const settingsQuery = useSettings();
+  const [reloading, setReloading] = useState(false);
+  const [reloadError, setReloadError] = useState("");
+
+  async function reloadSettings() {
+    setReloading(true);
+    setReloadError("");
+    try {
+      const res = await reloadAfterConflict(() => settingsQuery.refetch());
+      if (res.ok) {
+        onReloaded();
+      } else {
+        setReloadError(errorMessage(res.error));
+      }
+    } finally {
+      setReloading(false);
+    }
+  }
+
+  function clearReloadError() {
+    setReloadError("");
+  }
+
+  return { reloading, reloadError, reloadSettings, clearReloadError };
+}
+
 export function SettingsConflictBanner({
   conflict,
   saving,
+  reloading,
+  reloadError,
   warnings,
   onReload,
   onOverwrite,
@@ -292,6 +368,8 @@ export function SettingsConflictBanner({
 }: Readonly<{
   conflict: StaleSettings;
   saving: boolean;
+  reloading?: boolean;
+  reloadError?: string;
   warnings?: ReactNode;
   onReload: () => void;
   onOverwrite: () => void;
@@ -311,6 +389,14 @@ export function SettingsConflictBanner({
             {refreshError != null ? ` (${errorMessage(refreshError)})` : ""}
           </p>
         )}
+        {conflict.current === null && !onRetryRefresh && (
+          <p>
+            Could not refresh the latest settings automatically
+            {conflict.refreshError ? `: ${errorMessage(conflict.refreshError)}` : "."} Reload before saving to review
+            current values.
+          </p>
+        )}
+        {reloadError && <p className="field-error">Could not reload settings: {reloadError}</p>}
         {!missingCurrent && warnings}
         <div className="live-conflict-actions">
           {missingCurrent ? (
@@ -318,14 +404,14 @@ export function SettingsConflictBanner({
               {retrying ? "Retrying…" : "Retry refresh"}
             </button>
           ) : (
-            <button type="button" className="action secondary" onClick={onReload}>
-              Reload settings
+            <button type="button" className="action secondary" disabled={reloading} onClick={onReload}>
+              {reloading ? "Reloading…" : "Reload settings"}
             </button>
           )}
           <button
             type="button"
             className="action primary"
-            disabled={saving || missingCurrent}
+            disabled={saving || reloading || missingCurrent}
             onClick={onOverwrite}
           >
             Save mine over it
@@ -341,6 +427,7 @@ interface LimitFieldSpec {
   path: string;
   label: string;
   help: string;
+  baseline: string;
   value: string;
   isReset: boolean;
   isDirty: boolean;
@@ -361,13 +448,18 @@ function SessionLimitFieldRow({
   const canReset = !spec.isReset && (spec.isStored || spec.isDirty);
   return (
     <div>
-      <InheritedField inline label={spec.label} help={spec.help} reset={canReset ? onReset : undefined}>
+      <InheritedField
+        inline
+        label={spec.label}
+        help={spec.help}
+        baseline={spec.baseline}
+        reset={canReset ? onReset : undefined}
+      >
         <SettingInput
           aria-label={spec.label}
           required={!spec.isReset}
-          type="number"
-          step={1}
-          placeholder={spec.isReset ? "Picket default" : undefined}
+          spellCheck={false}
+          placeholder={spec.isReset ? `Picket default (${spec.baseline})` : spec.baseline}
           value={spec.value}
           {...editMark(spec.isDirty)}
           onChange={(e) => onChange(e.target.value)}
@@ -385,17 +477,23 @@ function SessionLimitFieldRow({
 function sessionWouldExpireNow(
   createdAt: string | undefined,
   checkedAt: number,
-  draftLifetime: string | null | undefined,
-  lifetimeInputVal: string,
-): { warn: boolean; minutes: number } {
-  if (!createdAt || draftLifetime === null) return { warn: false, minutes: Number.NaN };
-  const createdMs = Date.parse(createdAt);
-  const proposed = Number(lifetimeInputVal);
-  if (!Number.isFinite(createdMs) || !Number.isFinite(proposed) || proposed <= 0) {
-    return { warn: false, minutes: Number.NaN };
+  lifetimeDirty: boolean,
+  effectiveLifetimeSecs: number | null,
+): { warn: boolean; label: string; remainingMs: number | null } {
+  if (!lifetimeDirty || !createdAt || effectiveLifetimeSecs === null || effectiveLifetimeSecs <= 0) {
+    return { warn: false, label: "", remainingMs: null };
   }
-  const elapsedMin = Math.max(0, (checkedAt - createdMs) / 60_000);
-  return { warn: elapsedMin > proposed, minutes: proposed };
+  const createdMs = Date.parse(createdAt);
+  if (!Number.isFinite(createdMs)) {
+    return { warn: false, label: "", remainingMs: null };
+  }
+  const elapsedMs = Math.max(0, checkedAt - createdMs);
+  const thresholdMs = effectiveLifetimeSecs * 1000;
+  return {
+    warn: elapsedMs > thresholdMs,
+    label: formatExactDuration(effectiveLifetimeSecs),
+    remainingMs: elapsedMs > thresholdMs ? 0 : thresholdMs - elapsedMs,
+  };
 }
 
 function useDraftEditorState<T extends object>() {
@@ -405,12 +503,23 @@ function useDraftEditorState<T extends object>() {
   const [saveError, setSaveError] = useState("");
   const [conflict, setConflict] = useState<StaleSettings | null>(null);
 
+  useOnSettingsVersionAdvance((prev, next) => {
+    setEditBaseVersion((cur) => (cur === prev ? next : cur));
+  });
+
   function clearDraft() {
     setDraft({} as T);
     setEditBaseVersion(null);
     setFieldErrors({});
     setSaveError("");
     setConflict(null);
+  }
+
+  const conflictReload = useSettingsConflictReload(clearDraft);
+
+  function updateConflict(next: StaleSettings | null) {
+    conflictReload.clearReloadError();
+    setConflict(next);
   }
 
   return {
@@ -423,8 +532,14 @@ function useDraftEditorState<T extends object>() {
     saveError,
     setSaveError,
     conflict,
-    setConflict,
-    clearDraft,
+    setConflict: updateConflict,
+    reloading: conflictReload.reloading,
+    reloadError: conflictReload.reloadError,
+    reloadConflict: () => void conflictReload.reloadSettings(),
+    clearDraft: () => {
+      conflictReload.clearReloadError();
+      clearDraft();
+    },
   };
 }
 
@@ -439,7 +554,7 @@ function SessionLimitsEditor({
 }>) {
   const { notify, sessionView } = useLiveSession();
   const saveSettings = useSaveSettings();
-  // `null` stages a reset to Core's default; a string stages a minute override.
+  // `null` stages a reset to Core's default; a string stages an exact duration override.
   const {
     draft,
     setDraft,
@@ -451,22 +566,54 @@ function SessionLimitsEditor({
     setSaveError,
     conflict,
     setConflict,
+    reloading,
+    reloadError,
+    reloadConflict,
     clearDraft,
   } = useDraftEditorState<LimitDraft>();
   const [checkedAt, setCheckedAt] = useState(() => Date.now());
 
   const stored = new Set(view.stored);
-  const savedIdleStr = durationMinutesString(view.settings.web?.session_idle);
-  const savedLifetimeStr = durationMinutesString(view.settings.web?.session_lifetime);
+  const savedIdleStr = exactSessionDurationString(view.settings.web?.session_idle, sessionLimitDefaults.idle);
+  const savedLifetimeStr = exactSessionDurationString(
+    view.settings.web?.session_lifetime,
+    sessionLimitDefaults.lifetime,
+  );
   const idleStored = stored.has("web.session_idle");
   const lifetimeStored = stored.has("web.session_lifetime");
   const idleDirty = isFieldDirty(draft.idle, savedIdleStr, idleStored);
   const lifetimeDirty = isFieldDirty(draft.lifetime, savedLifetimeStr, lifetimeStored);
   const dirty = idleDirty || lifetimeDirty;
 
-  function stageDraftChange(key: "idle" | "lifetime", path: string, nextValue: string | null | undefined) {
+  const effectiveLifetimeSecs = resolveSessionLimitSecs(
+    lifetimeDirty ? draft.lifetime : undefined,
+    view.settings.web?.session_lifetime,
+    sessionLimitDefaults.lifetimeSecs,
+  );
+  const expiryCheck = sessionWouldExpireNow(
+    sessionView?.created_at,
+    checkedAt,
+    lifetimeDirty,
+    effectiveLifetimeSecs,
+  );
+
+  // Schedule a single re-check if the current session will cross the proposed maximum duration while open.
+  useEffect(() => {
+    if (expiryCheck.warn || expiryCheck.remainingMs === null) return;
+    const delay = Math.min(expiryCheck.remainingMs + 50, 2_147_483_647);
+    const timer = window.setTimeout(() => setCheckedAt(Date.now()), delay);
+    return () => window.clearTimeout(timer);
+  }, [expiryCheck.warn, expiryCheck.remainingMs]);
+
+  function stageDraftChange(
+    key: "idle" | "lifetime",
+    path: string,
+    nextValue: string | null | undefined,
+    nowMs: number,
+  ) {
     setConflict(null);
     setSaveError("");
+    setCheckedAt(nowMs);
     setFieldErrors((prev) => removeErrorKey(prev, path));
     const savedStr = key === "idle" ? savedIdleStr : savedLifetimeStr;
     const nextDraft = updateLimitDraft(draft, key, nextValue, savedStr);
@@ -478,7 +625,7 @@ function SessionLimitsEditor({
 
   async function saveLimits(overwrite: boolean) {
     setSaveError("");
-    const { patch, errors } = buildSessionLimitsPatch(draft, idleDirty, lifetimeDirty);
+    const { patch, errors } = buildSessionLimitsPatch(draft, view, idleDirty, lifetimeDirty);
     if (Object.keys(errors).length > 0) {
       setFieldErrors(errors);
       throw new Error(Object.values(errors)[0] ?? "Check the highlighted settings.");
@@ -505,14 +652,14 @@ function SessionLimitsEditor({
 
   const idleInputVal = draft.idle === null ? "" : (draft.idle ?? savedIdleStr);
   const lifetimeInputVal = draft.lifetime === null ? "" : (draft.lifetime ?? savedLifetimeStr);
-  const expiryCheck = sessionWouldExpireNow(sessionView?.created_at, checkedAt, draft.lifetime, lifetimeInputVal);
 
   const limitFields: LimitFieldSpec[] = [
     {
       key: "idle",
       path: "web.session_idle",
-      label: "Idle timeout (minutes)",
-      help: "Sign out after this many minutes without activity.",
+      label: "Idle timeout",
+      help: "Sign out after this long without activity. Default: 1h. Range: 5m to 7d (for example 30m, 5m30s, or 1h).",
+      baseline: sessionLimitDefaults.idle,
       value: idleInputVal,
       isReset: draft.idle === null,
       isDirty: idleDirty,
@@ -521,8 +668,9 @@ function SessionLimitsEditor({
     {
       key: "lifetime",
       path: "web.session_lifetime",
-      label: "Maximum session (minutes)",
-      help: "Require a new sign-in after this many minutes, even during active use.",
+      label: "Maximum session",
+      help: "Require a new sign-in after this long, even during active use. Default: 12h. Range: idle timeout to 30d.",
+      baseline: sessionLimitDefaults.lifetime,
       value: lifetimeInputVal,
       isReset: draft.lifetime === null,
       isDirty: lifetimeDirty,
@@ -542,7 +690,10 @@ function SessionLimitsEditor({
         <Clock size={16} />
         Session limits
       </h2>
-      <p>Sign out at the first limit reached. Changes apply immediately to open sessions.</p>
+      <p>
+        Sign out at the first limit reached. Defaults: {sessionLimitDefaults.idle} idle (5m–7d) and{" "}
+        {sessionLimitDefaults.lifetime} maximum (idle–30d). Changes apply immediately to open sessions.
+      </p>
       {refreshError != null && (
         <Note
           severity="warning"
@@ -566,7 +717,9 @@ function SessionLimitsEditor({
             <SettingsConflictBanner
               conflict={conflict}
               saving={saveSettings.isPending}
-              onReload={clearDraft}
+              reloading={reloading}
+              reloadError={reloadError}
+              onReload={reloadConflict}
               onOverwrite={handleOverwrite}
             />
           )
@@ -577,18 +730,15 @@ function SessionLimitsEditor({
             key={spec.key}
             spec={spec}
             fieldError={fieldErrors[spec.path]}
-            onReset={() => stageDraftChange(spec.key, spec.path, spec.isStored ? null : undefined)}
-            onChange={(value) => {
-              setCheckedAt(Date.now());
-              stageDraftChange(spec.key, spec.path, value);
-            }}
+            onReset={() => stageDraftChange(spec.key, spec.path, spec.isStored ? null : undefined, Date.now())}
+            onChange={(value) => stageDraftChange(spec.key, spec.path, value, Date.now())}
           />
         ))}
         {expiryCheck.warn && (
           <Note severity="warning" title="This session will end immediately">
             <p>
-              This browser has been signed in longer than {expiryCheck.minutes} minutes. Saving will sign you out on
-              the next request.
+              This browser has been signed in longer than {expiryCheck.label}. Saving will sign you out on the next
+              request.
             </p>
           </Note>
         )}
@@ -637,7 +787,12 @@ function SessionLimitsSection() {
   );
 }
 
-export const ADMIN_ACCESS_FIELDS = ["HTTPS certificate", "Core hostnames", "Encrypted DNS hostname"] as const;
+export const ADMIN_ACCESS_FIELDS = [
+  "HTTPS certificate",
+  "Core hostnames",
+  "Advertised addresses",
+  "Encrypted DNS hostname",
+] as const;
 
 export const ADMIN_CORE_PORTS = [
   [
@@ -660,13 +815,21 @@ export const ADMIN_CORE_PORTS = [
   ],
 ] as const;
 
+export const ADMIN_CORE_BIND_FIELDS = [
+  "Administration bind address",
+  "Downloads bind address",
+  "Plain-HTTP downloads port",
+  "Gateway bind address",
+] as const;
+
 type CorePortKey = (typeof ADMIN_CORE_PORTS)[number][0];
 
 interface AccessDraft {
-  tls?: "managed" | "file" | "off";
+  tls?: "managed" | "file" | "off" | null;
   cert?: string;
   key?: string;
   names?: string | null;
+  addresses?: string | null;
   dns?: string | null;
 }
 
@@ -751,19 +914,23 @@ function RecoveryGuidanceNote({
 function buildAccessWarnings({
   tlsChanged,
   namesChanged,
+  addressesChanged,
   currentHostExcluded,
-  nextHostUrl,
+  immediateHostUrl,
+  postRestartUrl,
   dnsTurningOff,
   usingFiles,
 }: {
   tlsChanged: boolean;
   namesChanged: boolean;
+  addressesChanged: boolean;
   currentHostExcluded: boolean;
-  nextHostUrl: string | null;
+  immediateHostUrl: string | null;
+  postRestartUrl: string | null;
   dnsTurningOff: boolean;
   usingFiles: boolean;
 }): ReactNode {
-  if (!tlsChanged && !namesChanged && !dnsTurningOff) return null;
+  if (!tlsChanged && !namesChanged && !addressesChanged && !dnsTurningOff) return null;
   return (
     <>
       {namesChanged && (
@@ -773,10 +940,10 @@ function buildAccessWarnings({
               ? "The hostname this browser is currently using is not in the new list. Core's Host allowlist updates immediately on save, so this tab will be locked out on the next request."
               : "Core updates its Host allowlist immediately on save without a restart. Verify DNS resolution and certificate coverage before applying."}
           </p>
-          {nextHostUrl && (
+          {immediateHostUrl && (
             <div className="subscription">
-              <small>Replacement console address</small>
-              <CopyValue key={nextHostUrl} label="Copy replacement console URL" value={nextHostUrl} />
+              <small>Immediate replacement console address</small>
+              <CopyValue key={immediateHostUrl} label="Copy replacement console URL" value={immediateHostUrl} />
             </div>
           )}
           <p>
@@ -786,12 +953,26 @@ function buildAccessWarnings({
           </p>
         </Note>
       )}
+      {addressesChanged && (
+        <Note title="Advertised address changes take effect immediately">
+          <p>
+            Core updates its Host allowlist and gateway DNS answers immediately on save without restarting. Listener
+            binds are configured separately below.
+          </p>
+        </Note>
+      )}
       {tlsChanged && (
         <RecoveryGuidanceNote title="Restart and lockout warning">
           <p>
             Certificate mode and file changes take effect after Core restarts. Verify certificate files exist and are
             readable by the Core service user before restarting.
           </p>
+          {postRestartUrl && (
+            <div className="subscription">
+              <small>Console address after restart</small>
+              <CopyValue key={postRestartUrl} label="Copy post-restart console URL" value={postRestartUrl} />
+            </div>
+          )}
           {usingFiles && <p>Never paste a private key here — enter only the file path on Core.</p>}
         </RecoveryGuidanceNote>
       )}
@@ -810,6 +991,8 @@ interface SavedAccessValues {
   key: string;
   namesStr: string;
   names: readonly string[];
+  addressesStr: string;
+  addresses: readonly string[];
   dns: string;
   port: number;
 }
@@ -819,6 +1002,7 @@ interface AccessDirtyFlags {
   certDirty: boolean;
   keyDirty: boolean;
   namesDirty: boolean;
+  addressesDirty: boolean;
   dnsDirty: boolean;
   dirty: boolean;
 }
@@ -831,61 +1015,91 @@ function readSavedAccess(view: SettingsView): SavedAccessValues {
     key: web?.key_file ?? "",
     namesStr: (web?.names ?? []).join(", "),
     names: web?.names ?? [],
+    addressesStr: (web?.addresses ?? []).join(", "),
+    addresses: web?.addresses ?? [],
     dns: view.settings.edge_dns?.name ?? "",
     port: web?.port ?? corePortDefaults.web,
   };
 }
 
 function computeAccessDirty(draft: AccessDraft, saved: SavedAccessValues, stored: ReadonlySet<string>): AccessDirtyFlags {
-  const currentTls = draft.tls ?? saved.tls;
-  const tlsDirty = draft.tls !== undefined && draft.tls !== saved.tls;
+  const currentTls = draft.tls === null ? "managed" : (draft.tls ?? saved.tls);
+  const tlsDirty =
+    draft.tls === null ? stored.has("web.tls") : draft.tls !== undefined && draft.tls !== saved.tls;
   const certDirty = currentTls === "file" && draft.cert !== undefined && draft.cert !== saved.cert;
   const keyDirty = currentTls === "file" && draft.key !== undefined && draft.key !== saved.key;
-  const namesDirty = draft.names === null ? stored.has("web.names") : draft.names !== undefined && draft.names !== saved.namesStr;
+  const namesDirty =
+    draft.names === null ? stored.has("web.names") : draft.names !== undefined && draft.names !== saved.namesStr;
+  const addressesDirty =
+    draft.addresses === null
+      ? stored.has("web.addresses")
+      : draft.addresses !== undefined && draft.addresses !== saved.addressesStr;
   const dnsDirty = draft.dns === null ? stored.has("edge_dns.name") : draft.dns !== undefined && draft.dns !== saved.dns;
-  return { tlsDirty, certDirty, keyDirty, namesDirty, dnsDirty, dirty: tlsDirty || certDirty || keyDirty || namesDirty || dnsDirty };
+  return {
+    tlsDirty,
+    certDirty,
+    keyDirty,
+    namesDirty,
+    addressesDirty,
+    dnsDirty,
+    dirty: tlsDirty || certDirty || keyDirty || namesDirty || addressesDirty || dnsDirty,
+  };
 }
 
 function computeAccessHostPreview(
   draft: AccessDraft,
+  saved: SavedAccessValues,
   currentNamesVal: string,
   currentTls: string,
   namesDirty: boolean,
+  tlsDirty: boolean,
   zones: readonly string[],
-  port: number,
   openedLoc: Pick<Location, "protocol" | "hostname" | "port" | "origin">,
-): { currentHostExcluded: boolean; nextHostUrl: string | null } {
-  if (!namesDirty) return { currentHostExcluded: false, nextHostUrl: null };
-  const parsed =
-    draft.names === null
+): { currentHostExcluded: boolean; immediateHostUrl: string | null; postRestartUrl: string | null } {
+  if (!namesDirty && !tlsDirty) {
+    return { currentHostExcluded: false, immediateHostUrl: null, postRestartUrl: null };
+  }
+  const parsed = namesDirty
+    ? draft.names === null
       ? []
       : currentNamesVal
           .split(/[\s,]+/)
           .map((n) => n.trim().toLowerCase().replace(/\.$/, ""))
-          .filter(Boolean);
+          .filter(Boolean)
+    : [...saved.names];
   const effectiveNextNames = parsed.length > 0 ? parsed : [`picket.${zones[0] ?? "home.arpa"}`];
   const browserHost = normalizeBrowserHost(openedLoc.hostname);
   const currentHostExcluded =
+    namesDirty &&
     Boolean(browserHost) &&
     !isIpAddress(browserHost) &&
     browserHost !== "localhost" &&
     !effectiveNextNames.includes(browserHost);
-  const candidate = computeNextConsoleOrigin(currentTls, effectiveNextNames, port, openedLoc);
+  const runningPort = openedLoc.port ? Number(openedLoc.port) : openedLoc.protocol === "http:" ? 80 : 443;
+  const runningTls = openedLoc.protocol === "http:" ? "off" : "managed";
+  const immediateCandidate = namesDirty
+    ? computeNextConsoleOrigin(runningTls, effectiveNextNames, runningPort, openedLoc)
+    : null;
+  const postRestartCandidate = tlsDirty
+    ? computeNextConsoleOrigin(currentTls, effectiveNextNames, saved.port, openedLoc)
+    : null;
   return {
     currentHostExcluded,
-    nextHostUrl: candidate && candidate !== openedLoc.origin ? candidate : null,
+    immediateHostUrl: immediateCandidate && immediateCandidate !== openedLoc.origin ? immediateCandidate : null,
+    postRestartUrl: postRestartCandidate && postRestartCandidate !== openedLoc.origin ? postRestartCandidate : null,
   };
 }
 
 function buildTlsWebPatch(
   webPatch: Record<string, unknown>,
+  draftTls: AccessDraft["tls"],
   currentTls: string,
   currentCert: string,
   currentKey: string,
   savedTls: string,
   flags: AccessDirtyFlags,
 ) {
-  if (flags.tlsDirty) webPatch.tls = currentTls;
+  if (flags.tlsDirty) webPatch.tls = draftTls === null ? null : currentTls;
   if (currentTls === "file" && (flags.tlsDirty || flags.certDirty || flags.keyDirty)) {
     const certPath = currentCert.trim();
     const keyPath = currentKey.trim();
@@ -906,31 +1120,47 @@ function buildAccessSettingsPatch(
   flags: AccessDirtyFlags,
   zones: readonly string[],
   currentNamesVal: string,
+  currentAddressesVal: string,
   currentDnsVal: string,
-): Record<string, unknown> {
+): { patch: Record<string, unknown>; fieldErrors: Record<string, string> } {
   const webPatch: Record<string, unknown> = {};
   const patch: Record<string, unknown> = {};
-  const currentTls = draft.tls ?? saved.tls;
+  const fieldErrors: Record<string, string> = {};
+  const currentTls = draft.tls === null ? "managed" : (draft.tls ?? saved.tls);
   const currentCert = draft.cert ?? saved.cert;
   const currentKey = draft.key ?? saved.key;
   let parsedNames: readonly string[] = saved.names;
   if (draft.names === null) parsedNames = [];
   else if (flags.namesDirty) parsedNames = parseWebNames(currentNamesVal, zones);
 
-  buildTlsWebPatch(webPatch, currentTls, currentCert, currentKey, saved.tls, flags);
+  buildTlsWebPatch(webPatch, draft.tls, currentTls, currentCert, currentKey, saved.tls, flags);
   if (flags.namesDirty) webPatch.names = draft.names === null ? null : parsedNames;
+  if (flags.addressesDirty) {
+    if (draft.addresses === null) {
+      webPatch.addresses = null;
+    } else {
+      const addrRes = parseAndValidateWebAddresses(currentAddressesVal);
+      if (!addrRes.ok) {
+        fieldErrors["web.addresses"] = addrRes.error;
+      } else {
+        webPatch.addresses = addrRes.addresses;
+      }
+    }
+  }
   if (Object.keys(webPatch).length > 0) patch.web = webPatch;
   if (flags.dnsDirty) {
     patch.edge_dns = {
       name: draft.dns === null ? null : parseEncryptedDnsName(currentDnsVal, zones, parsedNames),
     };
   }
-  return patch;
+  return { patch, fieldErrors };
 }
 
 function AccessEditor({ view }: Readonly<{ view: SettingsView }>) {
-  const { notify } = useLiveSession();
+  const qc = useQueryClient();
+  const { identity, notify } = useLiveSession();
   const saveSettings = useSaveSettings();
+  const recorded = useRecordedRestartGuidance(identity?.started_at);
   const {
     draft,
     setDraft,
@@ -942,9 +1172,11 @@ function AccessEditor({ view }: Readonly<{ view: SettingsView }>) {
     setSaveError,
     conflict,
     setConflict,
+    reloading,
+    reloadError,
+    reloadConflict,
     clearDraft,
   } = useDraftEditorState<AccessDraft>();
-  const [savedRestartNotice, setSavedRestartNotice] = useState(false);
   const [openedLoc] = useState(() => ({
     protocol: window.location.protocol,
     hostname: window.location.hostname,
@@ -955,18 +1187,26 @@ function AccessEditor({ view }: Readonly<{ view: SettingsView }>) {
   const stored = new Set(view.stored);
   const saved = readSavedAccess(view);
   const zones = view.lanca.zones.length > 0 ? view.lanca.zones : (view.settings.lanca?.zones ?? ["home.arpa"]);
-  const currentTls = draft.tls ?? saved.tls;
+  const currentTls = draft.tls === null ? "managed" : (draft.tls ?? saved.tls);
   const currentCert = draft.cert ?? saved.cert;
   const currentKey = draft.key ?? saved.key;
   const currentNamesVal = draft.names === null ? "" : (draft.names ?? saved.namesStr);
+  const currentAddressesVal = draft.addresses === null ? "" : (draft.addresses ?? saved.addressesStr);
   const currentDnsVal = draft.dns === null ? "" : (draft.dns ?? saved.dns);
   const flags = computeAccessDirty(draft, saved, stored);
-  const { tlsDirty, certDirty, keyDirty, namesDirty, dnsDirty, dirty } = flags;
+  const { tlsDirty, certDirty, keyDirty, namesDirty, addressesDirty, dnsDirty, dirty } = flags;
+
+  const fallbackReconnect = computeNextConsoleOrigin(saved.tls, saved.names, saved.port, openedLoc);
+  const pendingRestart = computePendingRestartSummary(
+    view,
+    identity,
+    recorded,
+    fallbackReconnect && fallbackReconnect !== openedLoc.origin ? fallbackReconnect : null,
+  );
 
   function updateDraft(patch: Partial<AccessDraft>, errorKeys: readonly string[]) {
     setConflict(null);
     setSaveError("");
-    setSavedRestartNotice(false);
     setFieldErrors((prev) => errorKeys.reduce((acc, k) => removeErrorKey(acc, k), prev));
     const nextDraft = { ...draft, ...patch };
     const nextDirty = computeAccessDirty(nextDraft, saved, stored).dirty;
@@ -977,27 +1217,42 @@ function AccessEditor({ view }: Readonly<{ view: SettingsView }>) {
 
   const tlsChanged = tlsDirty || certDirty || keyDirty;
   const dnsTurningOff = Boolean(saved.dns) && draft.dns !== null && currentDnsVal.trim() === "";
-  const { currentHostExcluded, nextHostUrl } = computeAccessHostPreview(
+  const { currentHostExcluded, immediateHostUrl, postRestartUrl } = computeAccessHostPreview(
     draft,
+    saved,
     currentNamesVal,
     currentTls,
     namesDirty,
+    tlsDirty,
     zones,
-    saved.port,
     openedLoc,
   );
   const warnings = buildAccessWarnings({
     tlsChanged,
     namesChanged: namesDirty,
+    addressesChanged: addressesDirty,
     currentHostExcluded,
-    nextHostUrl,
+    immediateHostUrl,
+    postRestartUrl,
     dnsTurningOff,
     usingFiles: currentTls === "file",
   });
 
   async function saveAccess(overwrite: boolean) {
     setSaveError("");
-    const patch = buildAccessSettingsPatch(draft, saved, flags, zones, currentNamesVal, currentDnsVal);
+    const { patch, fieldErrors: localErrors } = buildAccessSettingsPatch(
+      draft,
+      saved,
+      flags,
+      zones,
+      currentNamesVal,
+      currentAddressesVal,
+      currentDnsVal,
+    );
+    if (Object.keys(localErrors).length > 0) {
+      setFieldErrors(localErrors);
+      throw new Error(Object.values(localErrors)[0] ?? "Check the highlighted settings.");
+    }
     setFieldErrors({});
     setConflict(null);
     try {
@@ -1005,9 +1260,17 @@ function AccessEditor({ view }: Readonly<{ view: SettingsView }>) {
         patch,
         baseVersion: overwrite ? undefined : (editBaseVersion ?? view.version),
       });
-      const needsRestart = tlsChanged;
+      const restartPaths: string[] = [];
+      if (tlsDirty) restartPaths.push("web.tls");
+      if (certDirty) restartPaths.push("web.cert_file");
+      if (keyDirty) restartPaths.push("web.key_file");
+      const needsRestart = restartPaths.length > 0;
+      recordSavedRestartGuidance(qc, identity?.started_at, {
+        ...(namesDirty ? { immediateHostUrl } : {}),
+        ...(postRestartUrl ? { reconnectUrl: postRestartUrl } : {}),
+        restartPaths,
+      });
       clearDraft();
-      setSavedRestartNotice(needsRestart);
       notify(needsRestart ? "Changes saved · restart Core to apply certificate changes" : "Changes saved");
     } catch (e) {
       const mapped = mapWriteError(e);
@@ -1039,12 +1302,41 @@ function AccessEditor({ view }: Readonly<{ view: SettingsView }>) {
         HTTPS and DNS
       </h2>
       <p>
-        Configure Core's HTTPS certificate, console hostnames and shared encrypted DNS hostname. Edge listener ports
-        remain at their defaults.
+        Configure Core's HTTPS certificate, console hostnames, advertised IP addresses and shared encrypted DNS
+        hostname. Edge listener ports remain at their defaults.
       </p>
-      {savedRestartNotice && (
+      {pendingRestart.immediateHostUrl && !namesDirty && (
+        <Note severity="warning" title="Updated console hostname active now">
+          <p>
+            Core updated its Host allowlist immediately. Open the console at the replacement address below if this tab
+            loses access:
+          </p>
+          <div className="subscription">
+            <small>Immediate replacement console address</small>
+            <CopyValue
+              key={pendingRestart.immediateHostUrl}
+              label="Copy replacement console URL"
+              value={pendingRestart.immediateHostUrl}
+            />
+          </div>
+        </Note>
+      )}
+      {pendingRestart.webTlsPending && (
         <RecoveryGuidanceNote title="Restart Core to apply certificate changes">
-          <p>Core will serve the updated TLS certificate configuration after restarting.</p>
+          <p>
+            Core is still serving its previous TLS configuration until it restarts. After restarting, reconnect using
+            the address below.
+          </p>
+          {pendingRestart.reconnectUrl && (
+            <div className="subscription">
+              <small>Console address after restart</small>
+              <CopyValue
+                key={pendingRestart.reconnectUrl}
+                label="Copy post-restart console URL"
+                value={pendingRestart.reconnectUrl}
+              />
+            </div>
+          )}
         </RecoveryGuidanceNote>
       )}
       <InlineEdit
@@ -1057,29 +1349,44 @@ function AccessEditor({ view }: Readonly<{ view: SettingsView }>) {
             <SettingsConflictBanner
               conflict={conflict}
               saving={saveSettings.isPending}
+              reloading={reloading}
+              reloadError={reloadError}
               warnings={warnings}
-              onReload={clearDraft}
+              onReload={reloadConflict}
               onOverwrite={handleOverwrite}
             />
           )
         }
       >
-        <div className="field">
-          <SettingLabel
+        <div>
+          <InheritedField
+            inline
             label={ADMIN_ACCESS_FIELDS[0]}
             help="Core uses this certificate for administration, downloads and HTTPS metrics. Certificate changes take effect after restart."
-          />
-          <Choice
-            label={ADMIN_ACCESS_FIELDS[0]}
-            value={currentTls}
-            edited={tlsDirty}
-            options={tlsOptions}
-            onChange={(next) => {
-              if (next === "managed" || next === "file" || next === "off") {
-                updateDraft({ tls: next }, ["web.tls", "web.cert_file", "web.key_file"]);
-              }
-            }}
-          />
+            baseline="Managed by LAN CA"
+            reset={
+              draft.tls !== null && (stored.has("web.tls") || tlsDirty)
+                ? () =>
+                    updateDraft({ tls: stored.has("web.tls") ? null : undefined }, [
+                      "web.tls",
+                      "web.cert_file",
+                      "web.key_file",
+                    ])
+                : undefined
+            }
+          >
+            <Choice
+              label={ADMIN_ACCESS_FIELDS[0]}
+              value={currentTls}
+              edited={tlsDirty}
+              options={tlsOptions}
+              onChange={(next) => {
+                if (next === "managed" || next === "file" || next === "off") {
+                  updateDraft({ tls: next }, ["web.tls", "web.cert_file", "web.key_file"]);
+                }
+              }}
+            />
+          </InheritedField>
           {fieldErrors["web.tls"] && (
             <span className="field-error" role="alert">
               {fieldErrors["web.tls"]}
@@ -1161,6 +1468,33 @@ function AccessEditor({ view }: Readonly<{ view: SettingsView }>) {
           <InheritedField
             inline
             label={ADMIN_ACCESS_FIELDS[2]}
+            help="Optional comma-separated IPv4 or IPv6 literals for forwarded hosts (e.g. container or WSL host IPs). Core accepts them in Host checks and edges answer Core's names with them; listener binds stay separate below."
+            baseline="Core interface addresses"
+            reset={
+              draft.addresses !== null && (stored.has("web.addresses") || addressesDirty)
+                ? () => updateDraft({ addresses: stored.has("web.addresses") ? null : undefined }, ["web.addresses"])
+                : undefined
+            }
+          >
+            <input
+              aria-label={ADMIN_ACCESS_FIELDS[2]}
+              spellCheck={false}
+              placeholder={draft.addresses === null ? "Core interface addresses" : "e.g. 192.0.2.50, fd00::50"}
+              value={currentAddressesVal}
+              {...editMark(addressesDirty)}
+              onChange={(e) => updateDraft({ addresses: e.target.value }, ["web.addresses"])}
+            />
+          </InheritedField>
+          {fieldErrors["web.addresses"] && (
+            <span className="field-error" role="alert">
+              {fieldErrors["web.addresses"]}
+            </span>
+          )}
+        </div>
+        <div>
+          <InheritedField
+            inline
+            label={ADMIN_ACCESS_FIELDS[3]}
             help="All gateways share this name under a permitted LAN CA zone. Leave blank to turn off DoH and DoT."
             baseline={`dns.${zones[0] ?? "home.arpa"}`}
             reset={
@@ -1170,7 +1504,7 @@ function AccessEditor({ view }: Readonly<{ view: SettingsView }>) {
             }
           >
             <input
-              aria-label={ADMIN_ACCESS_FIELDS[2]}
+              aria-label={ADMIN_ACCESS_FIELDS[3]}
               spellCheck={false}
               placeholder={draft.dns === null ? "Picket default" : "Off"}
               value={currentDnsVal}
@@ -1190,33 +1524,71 @@ function AccessEditor({ view }: Readonly<{ view: SettingsView }>) {
   );
 }
 
-type PortDraft = Partial<Record<CorePortKey, string | null>>;
+interface PortDraft {
+  web?: string | null;
+  downloads?: string | null;
+  downloadsHttp?: string | null;
+  edge_api?: string | null;
+  webBind?: string | null;
+  downloadsBind?: string | null;
+  edgeBind?: string | null;
+}
+
+type BindDraftKey = "webBind" | "downloadsBind" | "edgeBind";
+
+const CORE_BIND_SPECS: ReadonlyArray<{
+  draftKey: BindDraftKey;
+  service: CorePortKey;
+  path: string;
+  label: string;
+  help: string;
+}> = [
+  {
+    draftKey: "webBind",
+    service: "web",
+    path: "web.bind",
+    label: ADMIN_CORE_BIND_FIELDS[0],
+    help: "Optional unicast IPv4 or IPv6 address for the administration listener. Leave blank to bind all addresses.",
+  },
+  {
+    draftKey: "downloadsBind",
+    service: "downloads",
+    path: "downloads.bind",
+    label: ADMIN_CORE_BIND_FIELDS[1],
+    help: "Optional unicast IPv4 or IPv6 address for the downloads listener. Leave blank to bind all addresses.",
+  },
+  {
+    draftKey: "edgeBind",
+    service: "edge_api",
+    path: "edge_api.bind",
+    label: ADMIN_CORE_BIND_FIELDS[3],
+    help: "Optional unicast IPv4 or IPv6 address for the gateway API listener. Leave blank to bind all addresses.",
+  },
+];
 
 function parseCorePort(raw: string): number | null {
   const trimmed = raw.trim();
-  if (!trimmed) return null;
+  if (!trimmed || !/^\d+$/.test(trimmed)) return null;
   const n = Number(trimmed);
   return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : null;
 }
 
-function markReservedPortCollisions(
-  errors: Record<string, string>,
-  effective: Record<CorePortKey, number | null>,
-  reserved: number | null | undefined,
-  description: string,
-) {
-  if (reserved == null) return;
-  for (const [key, label] of ADMIN_CORE_PORTS) {
-    if (effective[key] === reserved && !errors[`${key}.port`]) {
-      errors[`${key}.port`] = `${label} must differ from the ${description} (${reserved}).`;
-    }
+function parseOptionalCorePort(raw: string): { ok: true; value: number | null } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true, value: null };
+  const parsed = parseCorePort(trimmed);
+  if (parsed === null) {
+    return { ok: false, error: "Plain-HTTP downloads port must be between 1 and 65535, or blank to turn off." };
   }
+  return { ok: true, value: parsed };
 }
 
-function validateCorePorts(
+function validateCorePortsAndBinds(
   effective: Record<CorePortKey, number | null>,
+  httpPortRes: { ok: true; value: number | null } | { ok: false; error: string },
+  bindValues: Record<BindDraftKey, string>,
   settings: SettingsView["settings"],
-): Record<string, string> {
+): { errors: Record<string, string>; normalizedBinds: Record<BindDraftKey, string | null> } {
   const errors: Record<string, string> = {};
   const seen = new Map<number, string>();
   for (const [key, label] of ADMIN_CORE_PORTS) {
@@ -1229,21 +1601,50 @@ function validateCorePorts(
     if (existingLabel) errors[`${key}.port`] = `${label} must differ from ${existingLabel.toLowerCase()}.`;
     else seen.set(port, label);
   }
-  markReservedPortCollisions(errors, effective, settings.downloads?.http_port, "plain-HTTP downloads port");
-  if (settings.metrics?.enabled) {
-    markReservedPortCollisions(errors, effective, settings.metrics.port, "metrics port");
+  if (!httpPortRes.ok) {
+    errors["downloads.http_port"] = httpPortRes.error;
+  } else if (httpPortRes.value !== null) {
+    const existingLabel = seen.get(httpPortRes.value);
+    if (existingLabel) {
+      errors["downloads.http_port"] = `Plain-HTTP downloads port must differ from ${existingLabel.toLowerCase()}.`;
+    } else {
+      seen.set(httpPortRes.value, "Plain-HTTP downloads port");
+    }
   }
-  return errors;
+  if (settings.metrics?.enabled && settings.metrics.port != null) {
+    const reserved = settings.metrics.port;
+    for (const [key, label] of ADMIN_CORE_PORTS) {
+      if (effective[key] === reserved && !errors[`${key}.port`]) {
+        errors[`${key}.port`] = `${label} must differ from the metrics port (${reserved}).`;
+      }
+    }
+    if (httpPortRes.ok && httpPortRes.value === reserved && !errors["downloads.http_port"]) {
+      errors["downloads.http_port"] = `Plain-HTTP downloads port must differ from the metrics port (${reserved}).`;
+    }
+  }
+  const normalizedBinds: Record<BindDraftKey, string | null> = {
+    webBind: null,
+    downloadsBind: null,
+    edgeBind: null,
+  };
+  for (const spec of CORE_BIND_SPECS) {
+    const res = validateBindAddress(bindValues[spec.draftKey]);
+    if (!res.ok) errors[spec.path] = res.error;
+    else normalizedBinds[spec.draftKey] = res.value;
+  }
+  return { errors, normalizedBinds };
 }
 
 function buildPortWarnings({
   webChanged,
   downloadsChanged,
+  downloadsHttpEnabled,
   edgeChanged,
   reconnectUrl,
 }: {
   webChanged: boolean;
   downloadsChanged: boolean;
+  downloadsHttpEnabled: boolean;
   edgeChanged: boolean;
   reconnectUrl: string | null;
 }): ReactNode {
@@ -1253,8 +1654,8 @@ function buildPortWarnings({
       {webChanged && (
         <RecoveryGuidanceNote title="Reconnect after restart">
           <p>
-            Port changes take effect after Core restarts. Use the new console address below to sign in once Core
-            comes back up.
+            Administration port and bind changes take effect after Core restarts. Use the new console address below to
+            sign in once Core comes back up.
           </p>
           {reconnectUrl && (
             <div className="subscription">
@@ -1266,9 +1667,15 @@ function buildPortWarnings({
       {downloadsChanged && (
         <Note severity="warning" title="Update subscriptions after restart">
           <p>
-            Browser lists, Suricata archives and LAN CA download links use the downloads port. Update existing
+            Browser lists, Suricata archives and LAN CA download links use the downloads listeners. Update existing
             subscriptions after Core restarts.
           </p>
+          {downloadsHttpEnabled && (
+            <p>
+              The plain-HTTP downloads port is unencrypted; verify the LAN CA root fingerprint over a trusted channel
+              before installing a certificate downloaded over HTTP.
+            </p>
+          )}
         </Note>
       )}
       {edgeChanged && (
@@ -1276,7 +1683,7 @@ function buildPortWarnings({
           <p>
             Existing Picket edges connect to the previous gateway port until reconfigured. Update gateways to use the
             new port when Core restarts. Note that <code>picket-core reset-listeners</code> keeps{" "}
-            <code>edge_api.port</code> unchanged so enrolled gateways are not broken.
+            <code>edge_api.port</code> unchanged (while clearing listener binds) so enrolled gateways are not broken.
           </p>
         </Note>
       )}
@@ -1285,8 +1692,10 @@ function buildPortWarnings({
 }
 
 function CorePortsEditor({ view }: Readonly<{ view: SettingsView }>) {
-  const { notify } = useLiveSession();
+  const qc = useQueryClient();
+  const { identity, notify } = useLiveSession();
   const saveSettings = useSaveSettings();
+  const recorded = useRecordedRestartGuidance(identity?.started_at);
   const {
     draft,
     setDraft,
@@ -1298,9 +1707,11 @@ function CorePortsEditor({ view }: Readonly<{ view: SettingsView }>) {
     setSaveError,
     conflict,
     setConflict,
+    reloading,
+    reloadError,
+    reloadConflict,
     clearDraft,
   } = useDraftEditorState<PortDraft>();
-  const [savedReconnect, setSavedReconnect] = useState<string | null>(null);
   const [openedLoc] = useState(() => ({
     protocol: window.location.protocol,
     hostname: window.location.hostname,
@@ -1311,40 +1722,79 @@ function CorePortsEditor({ view }: Readonly<{ view: SettingsView }>) {
   const stored = new Set(view.stored);
   const s = view.settings;
   const savedPort = (key: CorePortKey) => String(s[key]?.port ?? ADMIN_CORE_PORTS.find(([k]) => k === key)?.[2] ?? "");
+  const savedHttpPort = s.downloads?.http_port != null ? String(s.downloads.http_port) : "";
+  const savedBind = (service: CorePortKey) => s[service]?.bind ?? "";
+
   const isPortDirty = (key: CorePortKey) => {
     const val = draft[key];
     if (val === null) return stored.has(`${key}.port`);
     return val !== undefined && val !== savedPort(key);
   };
-  const dirty = ADMIN_CORE_PORTS.some(([key]) => isPortDirty(key));
+  const httpPortDirty =
+    draft.downloadsHttp === null
+      ? stored.has("downloads.http_port")
+      : draft.downloadsHttp !== undefined && draft.downloadsHttp !== savedHttpPort;
+  const isBindDirty = (spec: (typeof CORE_BIND_SPECS)[number]) => {
+    const val = draft[spec.draftKey];
+    if (val === null) return stored.has(spec.path);
+    return val !== undefined && val !== savedBind(spec.service);
+  };
+  const dirty =
+    ADMIN_CORE_PORTS.some(([key]) => isPortDirty(key)) ||
+    httpPortDirty ||
+    CORE_BIND_SPECS.some((spec) => isBindDirty(spec));
 
   const effectivePorts: Record<CorePortKey, number | null> = {
     web: draft.web === null ? corePortDefaults.web : parseCorePort(draft.web ?? savedPort("web")),
     downloads: draft.downloads === null ? corePortDefaults.downloads : parseCorePort(draft.downloads ?? savedPort("downloads")),
     edge_api: draft.edge_api === null ? corePortDefaults.edge_api : parseCorePort(draft.edge_api ?? savedPort("edge_api")),
   };
+  const httpPortInputVal = draft.downloadsHttp === null ? "" : (draft.downloadsHttp ?? savedHttpPort);
+  const httpPortRes =
+    draft.downloadsHttp === null ? ({ ok: true, value: null } as const) : parseOptionalCorePort(httpPortInputVal);
+  const bindValues: Record<BindDraftKey, string> = {
+    webBind: draft.webBind === null ? "" : (draft.webBind ?? savedBind("web")),
+    downloadsBind: draft.downloadsBind === null ? "" : (draft.downloadsBind ?? savedBind("downloads")),
+    edgeBind: draft.edgeBind === null ? "" : (draft.edgeBind ?? savedBind("edge_api")),
+  };
 
   const nextConsoleUrl =
     effectivePorts.web != null
       ? computeNextConsoleOrigin(s.web?.tls ?? "managed", s.web?.names ?? [], effectivePorts.web, openedLoc)
       : null;
-  const webChanged = isPortDirty("web");
-  const downloadsChanged = isPortDirty("downloads");
-  const edgeChanged = isPortDirty("edge_api");
+  const savedConsoleUrl = computeNextConsoleOrigin(
+    s.web?.tls ?? "managed",
+    s.web?.names ?? [],
+    s.web?.port ?? corePortDefaults.web,
+    openedLoc,
+  );
+  const pendingRestart = computePendingRestartSummary(
+    view,
+    identity,
+    recorded,
+    savedConsoleUrl && savedConsoleUrl !== openedLoc.origin ? savedConsoleUrl : null,
+  );
+
+  const isServiceBindDirty = (service: CorePortKey) =>
+    CORE_BIND_SPECS.some((spec) => spec.service === service && isBindDirty(spec));
+  const webChanged = isPortDirty("web") || isServiceBindDirty("web");
+  const downloadsChanged = isPortDirty("downloads") || httpPortDirty || isServiceBindDirty("downloads");
+  const edgeChanged = isPortDirty("edge_api") || isServiceBindDirty("edge_api");
   const warnings = buildPortWarnings({
     webChanged,
     downloadsChanged,
+    downloadsHttpEnabled: httpPortRes.ok && httpPortRes.value !== null,
     edgeChanged,
     reconnectUrl: nextConsoleUrl && nextConsoleUrl !== openedLoc.origin ? nextConsoleUrl : null,
   });
 
-  function updatePort(key: CorePortKey, nextVal: string | null | undefined) {
+  function updateField(draftKey: keyof PortDraft, errorPath: string, nextVal: string | null | undefined, savedVal: string) {
     setConflict(null);
     setSaveError("");
-    setFieldErrors((prev) => removeErrorKey(prev, `${key}.port`));
+    setFieldErrors((prev) => removeErrorKey(prev, errorPath));
     const next: PortDraft = { ...draft };
-    if (nextVal === undefined || nextVal === savedPort(key)) Reflect.deleteProperty(next, key);
-    else next[key] = nextVal;
+    if (nextVal === undefined || nextVal === savedVal) Reflect.deleteProperty(next, draftKey);
+    else next[draftKey] = nextVal;
     setDraft(next);
     if (Object.keys(next).length === 0) setEditBaseVersion(null);
     else if (editBaseVersion === null) setEditBaseVersion(view.version);
@@ -1352,15 +1802,32 @@ function CorePortsEditor({ view }: Readonly<{ view: SettingsView }>) {
 
   async function savePorts(overwrite: boolean) {
     setSaveError("");
-    const errors = validateCorePorts(effectivePorts, s);
+    const { errors, normalizedBinds } = validateCorePortsAndBinds(effectivePorts, httpPortRes, bindValues, s);
     if (Object.keys(errors).length > 0) {
       setFieldErrors(errors);
-      throw new Error(Object.values(errors)[0] ?? "Check the highlighted ports.");
+      throw new Error(Object.values(errors)[0] ?? "Check the highlighted ports and bind addresses.");
     }
-    const patch: Record<string, { port: number | null }> = {};
+    const patch: Record<string, Record<string, number | string | null>> = {};
+    const restartPaths: string[] = [];
     for (const [key] of ADMIN_CORE_PORTS) {
       if (!isPortDirty(key)) continue;
-      patch[key] = { port: draft[key] === null ? null : effectivePorts[key] };
+      patch[key] = { ...patch[key], port: draft[key] === null ? null : effectivePorts[key] };
+      restartPaths.push(`${key}.port`);
+    }
+    if (httpPortDirty && httpPortRes.ok) {
+      patch.downloads = {
+        ...patch.downloads,
+        http_port: draft.downloadsHttp === null ? null : httpPortRes.value,
+      };
+      restartPaths.push("downloads.http_port");
+    }
+    for (const spec of CORE_BIND_SPECS) {
+      if (!isBindDirty(spec)) continue;
+      patch[spec.service] = {
+        ...patch[spec.service],
+        bind: draft[spec.draftKey] === null ? null : normalizedBinds[spec.draftKey],
+      };
+      restartPaths.push(spec.path);
     }
     setFieldErrors({});
     setConflict(null);
@@ -1369,10 +1836,18 @@ function CorePortsEditor({ view }: Readonly<{ view: SettingsView }>) {
         patch,
         baseVersion: overwrite ? undefined : (editBaseVersion ?? view.version),
       });
-      const reconnect = webChanged && nextConsoleUrl && nextConsoleUrl !== openedLoc.origin ? nextConsoleUrl : null;
+      const reconnect = isPortDirty("web") && nextConsoleUrl && nextConsoleUrl !== openedLoc.origin ? nextConsoleUrl : undefined;
+      recordSavedRestartGuidance(qc, identity?.started_at, {
+        ...(reconnect !== undefined ? { reconnectUrl: reconnect } : {}),
+        restartPaths,
+      });
       clearDraft();
-      setSavedReconnect(reconnect);
-      notify("Changes saved · restart Core to apply port changes");
+      const anyPortChanged = ADMIN_CORE_PORTS.some(([k]) => isPortDirty(k)) || httpPortDirty;
+      notify(
+        anyPortChanged
+          ? "Changes saved · restart Core to apply port changes"
+          : "Changes saved · restart Core to apply bind address changes",
+      );
     } catch (e) {
       const mapped = mapWriteError(e);
       if (Object.keys(mapped.fields).length > 0) setFieldErrors(mapped.fields);
@@ -1394,16 +1869,41 @@ function CorePortsEditor({ view }: Readonly<{ view: SettingsView }>) {
     <section>
       <h2>
         <Server size={16} />
-        Core ports
+        Core ports and binds
       </h2>
-      <p>Each Core service needs its own port. Port changes take effect after Core restarts.</p>
-      {savedReconnect && (
-        <RecoveryGuidanceNote title="New console address after restart">
-          <p>After Core restarts, open the console at this address:</p>
-          <div className="subscription">
-            <CopyValue key={savedReconnect} label="Copy new console URL" value={savedReconnect} />
-          </div>
+      <p>
+        Each active Core service needs its own port. Listener port and bind changes are saved now and take effect after
+        Core restarts (advertised addresses above are separate).
+      </p>
+      {(pendingRestart.webPortPending || pendingRestart.webBindPending) && (
+        <RecoveryGuidanceNote title="Restart Core to apply administration listener changes">
+          <p>
+            Saved administration listener changes are not active until Core restarts.
+            {pendingRestart.reconnectUrl ? " After Core restarts, open the console at this address:" : ""}
+          </p>
+          {pendingRestart.reconnectUrl && (
+            <div className="subscription">
+              <small>New console address after restart</small>
+              <CopyValue key={pendingRestart.reconnectUrl} label="Copy new console URL" value={pendingRestart.reconnectUrl} />
+            </div>
+          )}
         </RecoveryGuidanceNote>
+      )}
+      {pendingRestart.downloadsPending && (
+        <Note severity="warning" title="Restart Core to apply downloads listener changes">
+          <p>
+            Saved downloads port or bind changes are not in use yet. Restart Core and then update any list, browser
+            extension or LAN CA root download URLs.
+          </p>
+        </Note>
+      )}
+      {pendingRestart.edgeApiPending && (
+        <Note severity="warning" title="Restart Core to apply gateway listener changes">
+          <p>
+            Saved gateway port or bind changes are not in use yet. Restart Core and point enrolled gateways to the new
+            address. Note that <code>picket-core reset-listeners</code> keeps <code>edge_api.port</code> unchanged.
+          </p>
+        </Note>
       )}
       <InlineEdit
         dirty={dirty}
@@ -1415,8 +1915,10 @@ function CorePortsEditor({ view }: Readonly<{ view: SettingsView }>) {
             <SettingsConflictBanner
               conflict={conflict}
               saving={saveSettings.isPending}
+              reloading={reloading}
+              reloadError={reloadError}
               warnings={warnings}
-              onReload={clearDraft}
+              onReload={reloadConflict}
               onOverwrite={handleOverwrite}
             />
           )
@@ -1429,6 +1931,11 @@ function CorePortsEditor({ view }: Readonly<{ view: SettingsView }>) {
           const isStored = stored.has(path);
           const inputVal = isReset ? "" : (draft[key] ?? savedPort(key));
           const canReset = !isReset && (isStored || isDirty);
+          const bindSpec = CORE_BIND_SPECS.find((b) => b.service === key);
+          const bindReset = bindSpec ? draft[bindSpec.draftKey] === null : false;
+          const bindDirty = bindSpec ? isBindDirty(bindSpec) : false;
+          const bindStored = bindSpec ? stored.has(bindSpec.path) : false;
+          const canResetBind = Boolean(bindSpec && !bindReset && (bindStored || bindDirty));
           return (
             <Fragment key={key}>
               <div>
@@ -1437,7 +1944,7 @@ function CorePortsEditor({ view }: Readonly<{ view: SettingsView }>) {
                   label={label}
                   help={help}
                   baseline={String(base)}
-                  reset={canReset ? () => updatePort(key, isStored ? null : undefined) : undefined}
+                  reset={canReset ? () => updateField(key, path, isStored ? null : undefined, savedPort(key)) : undefined}
                 >
                   <SettingInput
                     aria-label={label}
@@ -1448,7 +1955,7 @@ function CorePortsEditor({ view }: Readonly<{ view: SettingsView }>) {
                     placeholder={isReset ? "Picket default" : undefined}
                     value={inputVal}
                     {...editMark(isDirty)}
-                    onChange={(e) => updatePort(key, e.target.value)}
+                    onChange={(e) => updateField(key, path, e.target.value, savedPort(key))}
                   />
                 </InheritedField>
                 {fieldErrors[path] && (
@@ -1457,6 +1964,80 @@ function CorePortsEditor({ view }: Readonly<{ view: SettingsView }>) {
                   </span>
                 )}
               </div>
+              {bindSpec && (
+                <div>
+                  <InheritedField
+                    inline
+                    label={bindSpec.label}
+                    help={bindSpec.help}
+                    baseline="All addresses"
+                    reset={
+                      canResetBind
+                        ? () =>
+                            updateField(
+                              bindSpec.draftKey,
+                              bindSpec.path,
+                              bindStored ? null : undefined,
+                              savedBind(bindSpec.service),
+                            )
+                        : undefined
+                    }
+                  >
+                    <SettingInput
+                      aria-label={bindSpec.label}
+                      spellCheck={false}
+                      placeholder={bindReset ? "All addresses" : "All addresses"}
+                      value={bindValues[bindSpec.draftKey]}
+                      {...editMark(bindDirty)}
+                      onChange={(e) =>
+                        updateField(bindSpec.draftKey, bindSpec.path, e.target.value, savedBind(bindSpec.service))
+                      }
+                    />
+                  </InheritedField>
+                  {fieldErrors[bindSpec.path] && (
+                    <span className="field-error" role="alert">
+                      {fieldErrors[bindSpec.path]}
+                    </span>
+                  )}
+                </div>
+              )}
+              {key === "downloads" && (
+                <div>
+                  <InheritedField
+                    inline
+                    label={ADMIN_CORE_BIND_FIELDS[2]}
+                    help="Optional unencrypted HTTP listener for list subscriptions and LAN CA root bootstrap. Leave blank to keep disabled."
+                    baseline="Off"
+                    reset={
+                      draft.downloadsHttp !== null && (stored.has("downloads.http_port") || httpPortDirty)
+                        ? () =>
+                            updateField(
+                              "downloadsHttp",
+                              "downloads.http_port",
+                              stored.has("downloads.http_port") ? null : undefined,
+                              savedHttpPort,
+                            )
+                        : undefined
+                    }
+                  >
+                    <SettingInput
+                      aria-label={ADMIN_CORE_BIND_FIELDS[2]}
+                      type="number"
+                      min={1}
+                      max={65535}
+                      placeholder="Off"
+                      value={httpPortInputVal}
+                      {...editMark(httpPortDirty)}
+                      onChange={(e) => updateField("downloadsHttp", "downloads.http_port", e.target.value, savedHttpPort)}
+                    />
+                  </InheritedField>
+                  {fieldErrors["downloads.http_port"] && (
+                    <span className="field-error" role="alert">
+                      {fieldErrors["downloads.http_port"]}
+                    </span>
+                  )}
+                </div>
+              )}
             </Fragment>
           );
         })}
@@ -1506,7 +2087,7 @@ function CoreAccessAndPortsSection() {
   );
 }
 
-function IdentitySection() {
+function IdentitySection({ go }: Readonly<{ go?: Go }>) {
   const { identity, identityQuery } = useLiveSession();
   const settingsQuery = useSettings();
 
@@ -1567,13 +2148,13 @@ function IdentitySection() {
           ["Instance ID", identity.instance_id],
           ["Core fingerprint", identity.fingerprint],
           ...(identity.services.edge_api
-            ? ([["Gateway enrolment address", identity.services.edge_api]] as const)
+            ? ([["Running gateway enrolment address", identity.services.edge_api]] as const)
             : []),
           ...(identity.services.downloads
-            ? ([["Downloads address", identity.services.downloads]] as const)
+            ? ([["Running downloads address", identity.services.downloads]] as const)
             : []),
           ...(identity.services.downloads_http
-            ? ([["Plain-HTTP downloads", identity.services.downloads_http]] as const)
+            ? ([["Running plain-HTTP downloads", identity.services.downloads_http]] as const)
             : []),
         ] as const
       ).map(([name, value]) => (
@@ -1589,7 +2170,16 @@ function IdentitySection() {
             <code>{settingsQuery.data?.settings.edge_api?.port ?? corePortDefaults.edge_api}</code> (for example{" "}
             <code>
               https://&lt;core-ip&gt;:{settingsQuery.data?.settings.edge_api?.port ?? corePortDefaults.edge_api}
-            </code>). Configure <code>web.addresses</code> or open the console by IP address to show a copyable enrolment URL.
+            </code>
+            ). Configure{" "}
+            {go ? (
+              <a className="text-link" {...go.link("admin", undefined, undefined, undefined, "Advertised addresses")}>
+                Advertised addresses
+              </a>
+            ) : (
+              <strong>Advertised addresses</strong>
+            )}{" "}
+            (<code>web.addresses</code>) above or open the console by IP address to show a copyable enrolment URL.
           </p>
         </Note>
       )}
@@ -1607,7 +2197,7 @@ function IdentitySection() {
   );
 }
 
-export function LiveAdministration() {
+export function LiveAdministration({ go }: Readonly<{ go?: Go }>) {
   return (
     <div className="live-scroll admin-scroll">
       <div className="browser-integration admin-page administration">
@@ -1615,7 +2205,7 @@ export function LiveAdministration() {
         <SessionSection />
         <SessionLimitsSection />
         <CoreAccessAndPortsSection />
-        <IdentitySection />
+        <IdentitySection go={go} />
       </div>
     </div>
   );

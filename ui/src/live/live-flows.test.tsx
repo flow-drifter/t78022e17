@@ -45,7 +45,7 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
         refuses: true,
         body: (c: Call) => {
           const web = (c.body as { web?: { session_idle?: string | null; session_lifetime?: string | null } }).web;
-          if (web?.session_idle === "800m") {
+          if (web?.session_idle === "2h") {
             return reply(422, {
               error: {
                 code: "invalid",
@@ -110,11 +110,11 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
 
     renderLive("/admin");
     await screen.findByRole("heading", { name: "Administration" });
-    const idleInput = await screen.findByLabelText("Idle timeout (minutes)");
-    expect((idleInput as HTMLInputElement).value).toBe("60");
+    const idleInput = await screen.findByLabelText("Idle timeout");
+    expect((idleInput as HTMLInputElement).value).toBe("1h");
 
-    // Validation is delegated to Core's 422 response and mapped to the inline .field-error.
-    fireEvent.change(idleInput, { target: { value: "800" } });
+    // Validation from Core's 422 response is mapped to the inline .field-error.
+    fireEvent.change(idleInput, { target: { value: "2h" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     await waitFor(() => {
       const inlineError = document.querySelector(".field-error");
@@ -123,7 +123,7 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
 
     // Simulate another admin changing settings on Core -> 409 settings_changed conflict.
     settingsVersion = "v2";
-    fireEvent.change(idleInput, { target: { value: "90" } });
+    fireEvent.change(idleInput, { target: { value: "90m" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Settings changed elsewhere")).toBeInTheDocument();
 
@@ -142,7 +142,7 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
     expect(idle).toBe("90m");
 
     // Resetting a stored override sends null explicitly (driven by view.stored, not a hardcoded default).
-    fireEvent.click(await screen.findByRole("button", { name: "Reset Idle timeout (minutes) to default" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Reset Idle timeout to default" }));
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Changes saved")).toBeInTheDocument();
     expect(idle).toBe("1h");
@@ -589,8 +589,8 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
     ]);
 
     const { qc } = renderLive("/admin");
-    const idleInput = await screen.findByLabelText("Idle timeout (minutes)");
-    fireEvent.change(idleInput, { target: { value: "90" } });
+    const idleInput = await screen.findByLabelText("Idle timeout");
+    fireEvent.change(idleInput, { target: { value: "90m" } });
 
     // Background refresh brings v2 while user is editing v1.
     settingsVersion = "v2";
@@ -599,7 +599,7 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
       await qc.refetchQueries({ queryKey: qk.settings, exact: true });
     });
     await waitFor(() =>
-      expect(screen.getByLabelText<HTMLInputElement>("Maximum session (minutes)").value).toBe("360"),
+      expect(screen.getByLabelText<HTMLInputElement>("Maximum session").value).toBe("6h"),
     );
 
     // Apply must still send base_version=v1 so Core refuses instead of silently overwriting v2.

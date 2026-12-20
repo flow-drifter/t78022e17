@@ -61,7 +61,7 @@ docker run --rm -v <dir>:/var/lib/picket-core picket-core:<version> \
     init --data-dir /var/lib/picket-core --web-addresses 192.168.1.50
 ```
 
-On an existing instance, set it under Settings → Access. Forward the host port to core's
+On an existing instance, set it under Administration → HTTPS and DNS. Forward the host port to core's
 `web.port` (8443 by default); the external port may differ. Entries are exact IPv4 or IPv6
 literals: no names, brackets, ports or CIDR prefixes, and no unspecified, multicast or broadcast
 addresses. `::ffff:192.168.1.50` and `192.168.1.50` are the same entry. Unknown DNS names stay
@@ -100,7 +100,7 @@ rules, including for IPv6. Check every published port if using a container.
 | Monitoring collectors (9464, disabled by default) | Metrics only |
 | Picket edges (7443) | Mutually authenticated edge API |
 
-These are the default ports. Set bind addresses and ports in Settings → Access,
+These are the default ports. Set bind addresses and ports in Administration → Core ports and binds (and metrics under Settings → Metrics endpoint),
 then restart Core. Give each service a distinct port and update client URLs
 when changing a port. With a certificate from files, check that it covers the
 host in the generated download or metrics URL.

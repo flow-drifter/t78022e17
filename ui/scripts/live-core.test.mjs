@@ -550,19 +550,19 @@ test("embedded live UI completes first login, short password setup, theme save, 
   //    and verify an independent Core settings update pushes to the mounted screen over WebSocket without reload.
   await page.goto(core.adminUrl + "/admin");
   await page.getByRole("heading", { name: "Administration" }).waitFor();
-  const idleInput = page.getByRole("spinbutton", { name: "Idle timeout (minutes)" });
+  const idleInput = page.getByRole("textbox", { name: "Idle timeout" });
   await idleInput.waitFor();
-  await idleInput.fill("900");
+  await idleInput.fill("15h");
   await page.getByRole("button", { name: "Apply Changes" }).click();
   await page.locator(".field-error", { hasText: /must be at least web\.session_idle/i }).waitFor();
 
-  await idleInput.fill("90");
+  await idleInput.fill("90m");
   await page.getByRole("button", { name: "Apply Changes" }).click();
   await page.getByText("Changes saved").waitFor();
 
   await page.reload();
   await page.getByRole("heading", { name: "Administration" }).waitFor();
-  assert.equal(await page.getByRole("spinbutton", { name: "Idle timeout (minutes)" }).inputValue(), "90");
+  assert.equal(await page.getByRole("textbox", { name: "Idle timeout" }).inputValue(), "1h30m");
 
   // 4b. Verify real bundle_version WebSocket invalidation updates a mounted live screen without reload:
   //     seed a known initial published head for e2e-block, open /bundles/e2e-block?q=e2e, apply a
@@ -1627,9 +1627,9 @@ test("session expiry dismisses open dialogs and preserves drafts, multi-tab repl
   // (a.1) Session expiry with a destructive confirmation alertdialog open ("Discard unsaved changes?").
   await tab1.goto(`${core.adminUrl}/admin`);
   await tab1.getByRole("heading", { name: "Administration" }).waitFor();
-  const idleInput = tab1.getByRole("spinbutton", { name: "Idle timeout (minutes)" });
+  const idleInput = tab1.getByRole("textbox", { name: "Idle timeout" });
   await idleInput.waitFor();
-  await idleInput.fill("95");
+  await idleInput.fill("95m");
   await tab1.getByRole("link", { name: /^Overview/ }).first().click();
   await tab1.getByRole("alertdialog").waitFor();
   await tab1.getByText("Discard unsaved changes?").waitFor();
@@ -1644,7 +1644,7 @@ test("session expiry dismisses open dialogs and preserves drafts, multi-tab repl
 
   // Draft survives reauthentication and the pending destructive discard/navigation does NOT auto-resume.
   assert.equal(new URL(tab1.url()).pathname, "/admin");
-  assert.equal(await idleInput.inputValue(), "95");
+  assert.equal(await idleInput.inputValue(), "95m");
   assert.equal(await tab1.getByRole("alertdialog").count(), 0);
   assert.equal(await tab1.getByText("Discard unsaved changes?").count(), 0);
 
