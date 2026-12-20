@@ -24,7 +24,7 @@ use crate::files::{
 use crate::install::WATCH_UNIT;
 use crate::iptables::{
     TableDump, active_backstop_snat_sources, active_backstop_snat_sources_from_dump, apply_rules,
-    detect_local_gateway_ipv4s, verify_applied_rules_with_nat,
+    detect_local_gateway_ipv4s, has_active_backstop_snat, verify_applied_rules_with_nat,
 };
 use crate::state::{acquire_controller_lock, load_ledger, try_acquire_controller_lock};
 use crate::unifi::{
@@ -948,7 +948,7 @@ fn write_status_files_full(
             guard_ok: verdict.guard_ok,
             guard_state: Some(verdict.guard_state.to_string()),
             reason: verdict.reason.map(str::to_string),
-            guard_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            guard_version: Some(crate::version::release_version().to_owned()),
             edge: edge.clone(),
             picket_ui_url,
             startup,
@@ -1110,7 +1110,7 @@ fn build_health_status_report(input: HealthStatusInput<'_>) -> (HealthStatusRepo
         guard_ok: verdict.guard_ok,
         guard_state: Some(verdict.guard_state.to_string()),
         reason: verdict.reason.map(str::to_string),
-        guard_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        guard_version: Some(crate::version::release_version().to_owned()),
         edge: edge.clone(),
         picket_ui_url,
         startup: false,
@@ -1380,6 +1380,34 @@ where
         }
     }
     still_missing
+}
+
+/// Polls local kernel iptables until no Layer 2 SNAT backstop rule targets `blackhole_v4`, for at
+/// most [`BACKSTOP_SNAT_WAIT_ATTEMPTS`] seconds. UniFi's udapi-server removes them from the kernel a
+/// few seconds after the controller deletes them, and `remove`/`uninstall` refuse while they are
+/// there. `Ok(false)`: still there at the limit.
+pub fn wait_backstop_snat_gone(blackhole_v4: Ipv4Addr) -> Result<bool> {
+    wait_backstop_snat_gone_with(
+        BACKSTOP_SNAT_WAIT_ATTEMPTS,
+        || has_active_backstop_snat(blackhole_v4),
+        || std::thread::sleep(Duration::from_secs(1)),
+    )
+}
+
+fn wait_backstop_snat_gone_with<F, S>(attempts: usize, mut active: F, mut sleep: S) -> Result<bool>
+where
+    F: FnMut() -> Result<bool>,
+    S: FnMut(),
+{
+    let mut last = active();
+    for _ in 0..attempts {
+        if matches!(last, Ok(false)) {
+            break;
+        }
+        sleep();
+        last = active();
+    }
+    last.map(|present| !present)
 }
 
 fn refresh_backstop_snat(
@@ -2287,7 +2315,10 @@ default via fe80::1 dev eth4 table 201 proto ra metric 1024
         let full: HealthStatusReport = serde_json::from_str(&full_text).unwrap();
         assert_eq!(full.status, "failed");
         assert_eq!(full.edge, Some(edge));
-        assert_eq!(full.guard_version.as_deref(), Some(env!("CARGO_PKG_VERSION")));
+        assert_eq!(
+            full.guard_version.as_deref(),
+            Some(crate::version::release_version())
+        );
         assert_eq!(full.picket_ui_url.as_deref(), Some("https://picket.example.test"));
 
         let pub_text = fs::read_to_string(&public_path).unwrap();
@@ -2892,6 +2923,41 @@ default via fe80::1 dev eth4 table 201 proto ra metric 1024
             wait_backstop_snat_with(&desired, 3, || Ok([ip1].into_iter().collect()), || sleeps += 1);
         assert_eq!(missing, vec![ip2]);
         assert_eq!(sleeps, 3);
+    }
+
+    #[test]
+    fn wait_backstop_snat_gone_with_polls_until_removed_or_times_out() {
+        // Already gone: no sleep.
+        let mut sleeps = 0usize;
+        assert!(wait_backstop_snat_gone_with(5, || Ok(false), || sleeps += 1).unwrap());
+        assert_eq!(sleeps, 0);
+
+        // A read error, then still there, then gone: two sleeps.
+        let mut polls = 0usize;
+        let mut sleeps = 0usize;
+        let gone = wait_backstop_snat_gone_with(
+            5,
+            || {
+                polls += 1;
+                match polls {
+                    1 => Err(anyhow::anyhow!("transient iptables error")),
+                    2 => Ok(true),
+                    _ => Ok(false),
+                }
+            },
+            || sleeps += 1,
+        );
+        assert!(gone.unwrap());
+        assert_eq!((polls, sleeps), (3, 2));
+
+        // Still there at the limit.
+        let mut sleeps = 0usize;
+        assert!(!wait_backstop_snat_gone_with(3, || Ok(true), || sleeps += 1).unwrap());
+        assert_eq!(sleeps, 3);
+
+        // Unreadable at the limit: the error, not a guess.
+        let err = wait_backstop_snat_gone_with(2, || Err(anyhow::anyhow!("no iptables")), || {}).unwrap_err();
+        assert!(err.to_string().contains("no iptables"));
     }
 
     #[test]

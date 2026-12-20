@@ -499,8 +499,9 @@ jobs:
         if: needs.changes.outputs.full == 'true'
         run: >-
           cargo clippy --profile ci -p picket-helper-api -p picket-api -p picket-edge-helper -p picket-edge-update
-          --all-targets --locked
-          --features picket-helper-api/package-ci,picket-api/package-ci,picket-edge-update/package-ci -- -D warnings
+          -p picket-unifi-guard --all-targets --locked
+          --features picket-helper-api/package-ci,picket-api/package-ci,picket-edge-update/package-ci,picket-unifi-guard/package-ci
+          -- -D warnings
 
       - name: cargo doc (broken links fail)
         if: needs.changes.outputs.full == 'true'

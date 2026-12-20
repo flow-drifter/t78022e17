@@ -275,7 +275,8 @@ assemble() {
 		check "edge release $v signed with the run's key" sign_release "$v" "$out/edge"
 		check "edge release $vn signed with the run's key" sign_release "$vn" "$out/next/edge"
 		check "guard release $v (aarch64) signed with the run's key" sign_guard_release "$v" "$out/edge"
-		check "guard release $vn (aarch64) signed with the run's key" sign_guard_release "$vn" "$out/next/edge"
+		check "guard release $vn (aarch64) stamped, signed with the run's key and not $v's binary" \
+			sign_next_guard_release "$v" "$vn"
 		check "build and sign the other architecture for both versions" cross_releases "$v" "$vn"
 		check "bundle both signed releases in core $v" bundle_releases "$v" "$(deb_file)" "$out/edge"
 		check "bundle both signed releases in core $vn" bundle_releases "$vn" "$(next_deb)" "$out/next/edge"
@@ -460,10 +461,13 @@ build_unifi_guard() {
 		say "building picket-unifi-guard (aarch64, glibc 2.31) needs zig"
 		return 1
 	}
+	# The CI pair's guard reads the version stamped into its next copy (sign_next_guard_release).
+	set --
+	[ "${pair:-}" != 1 ] || set -- --features package-ci
 	# Zig's lld omits .note.gnu.build-id unless explicitly requested; both debug-symbol checks
 	# match stripped binaries to their .debug files by GNU build ID.
 	RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-Wl,--build-id=sha1" \
-		cargo zigbuild --release --locked --target aarch64-unknown-linux-gnu.2.31 -p picket-unifi-guard
+		cargo zigbuild --release --locked --target aarch64-unknown-linux-gnu.2.31 -p picket-unifi-guard "$@"
 }
 
 unifi_guard_target_dir() {
@@ -709,6 +713,39 @@ sign_guard_release() (
 	minisign -S -s "$keydir/release.key" -m "$manifest" -x "$manifest.minisig" \
 		-t "picket-unifi-guard-manifest $release_version aarch64" > /dev/null || return 1
 	cargo run --locked --quiet -p picket-release -- verify-guard "$release_version" aarch64 "$release_dir" "$PICKET_RELEASE_PUB"
+)
+
+# The next guard release of the CI pair: a copy of the guard stamped with the next version, as
+# stamp_next does for the edge, so an AP updated to it reports that version. The guard is aarch64:
+# a runner of another architecture checks the stamped section instead of running it.
+sign_next_guard_release() ( # version, next version
+	release_version=$1
+	next=$2
+	staging=$(mktemp -d) || return 1
+	trap 'rm -rf "$staging"' EXIT
+	if [ "$host_arch" = aarch64 ]; then gobjcopy=objcopy; else gobjcopy=aarch64-linux-gnu-objcopy; fi
+	printf '%s' "$next" > "$staging/version" || return 1
+	"$gobjcopy" --add-section ".picket_version=$staging/version" \
+		--set-section-flags .picket_version=readonly,contents \
+		"$(unifi_guard_target_dir)/picket-unifi-guard" "$staging/picket-unifi-guard" || return 1
+	GUARD_TARGET_DIR=$staging sign_guard_release "$next" "$out/next/edge" || return 1
+	current="$out/edge/picket-unifi-guard-$release_version-aarch64/picket-unifi-guard"
+	packaged="$out/next/edge/picket-unifi-guard-$next-aarch64/picket-unifi-guard"
+	if cmp -s "$current" "$packaged"; then
+		say "the guard releases $release_version and $next are the same binary"
+		return 1
+	fi
+	"$gobjcopy" --dump-section ".picket_version=$staging/stamped" "$packaged" "$staging/scratch" || return 1
+	if ! cmp -s "$staging/stamped" "$staging/version"; then
+		say "the guard release $next isn't stamped with $next: '$(cat "$staging/stamped")'"
+		return 1
+	fi
+	[ "$host_arch" = aarch64 ] || return 0
+	got=$("$packaged" --version) || return 1
+	[ "$got" = "picket-unifi-guard $next" ] || {
+		say "picket-unifi-guard --version printed '$got', expected 'picket-unifi-guard $next'"
+		return 1
+	}
 )
 
 # Both architectures in a test package must trust its single ephemeral signing key.

@@ -414,18 +414,27 @@ async fn pinned(state: &SharedState, peer: &EdgePeer, csr: bool) -> Pin {
     }
 }
 
+/// What [`admit`] made of a client key.
+enum Admission {
+    /// A registered key: served by the router.
+    Edge(EdgePeer),
+    /// No edge holds the key: every request gets a bare 403, so the edge shows that it waits for
+    /// approval rather than a network fault.
+    NotApproved,
+    /// The key couldn't be checked: the connection closes without an answer.
+    Refused,
+}
+
 /// Handles a client key after the handshake: a registered key gets the router; an unknown key
-/// is listed as pending (and checked for a name mismatch) and the connection closes. Unknown
+/// is listed as pending (and checked for a name mismatch) and answered with a bare 403. Unknown
 /// keys are admitted to the database at a capped rate per IP, the pending list keeps a capped
 /// share per address ([`crate::edges::MAX_PENDING_PER_ADDR`]), and `edge_key_mismatch` has one
-/// alert per edge whose details name the latest key (core.md §4; README §2, Bounded).
-async fn admit(
-    state: &SharedState,
-    unknown: &UnknownKeys,
-    cert: &[u8],
-    addr: SocketAddr,
-) -> Option<EdgePeer> {
-    let fp = crate::identity::cert_fingerprint(cert).ok()?;
+/// alert per edge whose details name the latest key. A failed lookup is no answer about the key:
+/// that connection closes.
+async fn admit(state: &SharedState, unknown: &UnknownKeys, cert: &[u8], addr: SocketAddr) -> Admission {
+    let Ok(fp) = crate::identity::cert_fingerprint(cert) else {
+        return Admission::Refused;
+    };
     // Read before the database: a refresh after it means the read may be older than the
     // registry, and the note is skipped (api.md §1 Key change).
     let generation = state.edges.hub.registry_generation();
@@ -439,7 +448,7 @@ async fn admit(
                 },
                 &generation,
             );
-            Some(EdgePeer {
+            Admission::Edge(EdgePeer {
                 edge_id: id,
                 edge_name: name,
                 fingerprint: fp,
@@ -449,7 +458,7 @@ async fn admit(
         Ok(None) => {
             if !unknown.admit(addr.ip()) {
                 tracing::debug!(addr = %addr, "unknown edge key over this address's rate; not recorded");
-                return None;
+                return Admission::NotApproved;
             }
             let cn = crate::identity::cert_common_name(cert);
             if let Err(e) = crate::edges::record_pending(
@@ -481,12 +490,33 @@ async fn admit(
                 let _ = state.alerts.raise(spec).await;
             }
             tracing::info!(key = %fp, addr = %addr, "unknown edge key; listed as pending");
-            None
+            Admission::NotApproved
         }
         Err(e) => {
             tracing::warn!(error = %e, "edge key lookup failed");
-            None
+            Admission::Refused
         }
+    }
+}
+
+/// Answers every request on an unapproved key's connection with a bare 403 and no body, for at
+/// most [`HANDSHAKE_TIMEOUT`]; HTTP/1.1 closes after the first answer.
+async fn refuse_unapproved<S>(io: S, shutdown: &tokio_util::sync::CancellationToken)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
+    let svc = hyper::service::service_fn(|_req: hyper::Request<hyper::body::Incoming>| async {
+        Ok::<_, std::convert::Infallible>(StatusCode::FORBIDDEN.into_response())
+    });
+    let mut builder = crate::web::conn_builder(&crate::web::ServeLimits {
+        h2_streams: 1,
+        ..crate::web::ServeLimits::default()
+    });
+    builder.http1().keep_alive(false);
+    let conn = builder.serve_connection(TokioIo::new(io), svc);
+    tokio::select! {
+        _ = tokio::time::timeout(HANDSHAKE_TIMEOUT, conn) => {}
+        _ = shutdown.cancelled() => {}
     }
 }
 
@@ -541,8 +571,13 @@ impl BoundEdgeApi {
                         .and_then(|c| c.first())
                         .map(|c| c.to_vec());
                     let Some(cert) = cert else { return };
-                    let Some(edge) = admit(&state, &unknown, &cert, peer).await else {
-                        return;
+                    let edge = match admit(&state, &unknown, &cert, peer).await {
+                        Admission::Edge(edge) => edge,
+                        Admission::NotApproved => {
+                            refuse_unapproved(WriteDeadline::new(tls, WRITE_STALL), &state.shutdown).await;
+                            return;
+                        }
+                        Admission::Refused => return,
                     };
                     let router = app;
                     let svc =

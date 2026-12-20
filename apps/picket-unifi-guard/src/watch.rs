@@ -75,6 +75,64 @@ pub fn is_relevant_address_event(line: &str) -> bool {
         .any(|w| w[0] == "scope" && matches!(w[1], "host" | "link"))
 }
 
+/// Returns true iff an `ip -4 monitor address route` line reports an IPv4 default route added
+/// (not deleted) in the main table.
+pub fn is_default_route_added(line: &str) -> bool {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    tokens.first() == Some(&"default") && !tokens.windows(2).any(|w| w[0] == "table" && w[1] != "main")
+}
+
+/// systemd-timesyncd's flag, present once it has synchronised the clock since boot.
+const TIMESYNCD_FLAG: &str = "/run/systemd/timesync/synchronized";
+
+/// Restarts systemd-timesyncd when the clock isn't synchronised yet. After a failed request (sent
+/// at boot before the WAN's default route existed, say) timesyncd sleeps its poll interval, about
+/// a minute, and a new route doesn't wake it; restarting it with the route up synchronises within
+/// a second. Picket's edge serves DNS from its saved UniFi assignment only once the clock is
+/// synchronised, so this shortens how long it refuses clients after a reboot.
+fn kick_timesync_with(synchronised: impl FnOnce() -> bool, restart: impl FnOnce() -> Result<()>) {
+    if synchronised() {
+        return;
+    }
+    match restart() {
+        Ok(()) => println!("Default route up with the clock unsynchronised: restarted systemd-timesyncd."),
+        Err(err) => eprintln!("WARNING: watch failed restarting systemd-timesyncd: {err:#}"),
+    }
+}
+
+fn kick_timesync() {
+    kick_timesync_with(
+        || matches!(Path::new(TIMESYNCD_FLAG).try_exists(), Ok(true)),
+        || {
+            let status = Command::new("systemctl")
+                .args(["try-restart", "systemd-timesyncd.service"])
+                .stdin(Stdio::null())
+                .status()
+                .context("failed spawning systemctl")?;
+            anyhow::ensure!(
+                status.success(),
+                "systemctl try-restart systemd-timesyncd.service: {status}"
+            );
+            Ok(())
+        },
+    );
+}
+
+/// Whether the main table has an IPv4 default route now.
+fn has_default_route() -> bool {
+    Command::new("ip")
+        .args(["-4", "route", "show", "default"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|out| {
+            out.status.success()
+                && String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .any(is_default_route_added)
+        })
+}
+
 /// Returns true iff an `ip -4 monitor address` stderr line reports a netlink buffer overrun
 /// (`ENOBUFS`), where `iproute2` logs the loss and keeps listening instead of exiting.
 pub fn is_overrun_diagnostic(line: &str) -> bool {
@@ -408,24 +466,24 @@ fn spawn_stderr_monitor(stderr: std::process::ChildStderr, tx: mpsc::SyncSender<
 
 fn spawn_ip_monitor() -> Result<(ChildGuard, mpsc::Receiver<WatchEvent>)> {
     let child = Command::new("ip")
-        .args(["-4", "monitor", "address"])
+        .args(["-4", "monitor", "address", "route"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context("failed spawning `ip -4 monitor address`")?;
+        .context("failed spawning `ip -4 monitor address route`")?;
     // Wrap immediately so any later setup failure kills and reaps the child process.
     let mut guard = ChildGuard(child);
     let stdout = guard
         .0
         .stdout
         .take()
-        .context("`ip -4 monitor address` stdout pipe missing")?;
+        .context("`ip -4 monitor address route` stdout pipe missing")?;
     let stderr = guard
         .0
         .stderr
         .take()
-        .context("`ip -4 monitor address` stderr pipe missing")?;
+        .context("`ip -4 monitor address route` stderr pipe missing")?;
 
     let (tx, rx) = mpsc::sync_channel(16);
     spawn_stderr_monitor(stderr, tx.clone())?;
@@ -441,6 +499,7 @@ fn spawn_ip_monitor() -> Result<(ChildGuard, mpsc::Receiver<WatchEvent>)> {
                             Err(mpsc::TrySendError::Disconnected(_)) => break,
                         }
                     }
+                    Ok(text) if is_default_route_added(&text) => kick_timesync(),
                     Ok(_) => {}
                     Err(_) => break,
                 }
@@ -464,7 +523,7 @@ pub fn run_watch(config_path: &Path, state_path: &Path, debounce: Duration) -> R
     let mut last_synced_local: Option<BTreeSet<Ipv4Addr>> = None;
 
     println!(
-        "Watching IPv4 address changes (debounce={}s) for config {}.",
+        "Watching IPv4 address and default route changes (debounce={}s) for config {}.",
         debounce.as_secs(),
         config_path.display()
     );
@@ -472,10 +531,14 @@ pub fn run_watch(config_path: &Path, state_path: &Path, debounce: Duration) -> R
     loop {
         match spawn_ip_monitor() {
             Ok((child_guard, rx)) => {
+                // A default route that came up before the monitor started.
+                if has_default_route() {
+                    kick_timesync();
+                }
                 run_watch_stream(&rx, &mut backend, &mut last_synced_local, timing);
                 drop(child_guard);
                 eprintln!(
-                    "WARNING: `ip -4 monitor address` stream ended; restarting in {RECONNECT_BACKOFF_SECS}s."
+                    "WARNING: `ip -4 monitor address route` stream ended; restarting in {RECONNECT_BACKOFF_SECS}s."
                 );
             }
             Err(err) => {
@@ -489,6 +552,48 @@ pub fn run_watch(config_path: &Path, state_path: &Path, debounce: Duration) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_route_additions_are_recognised() {
+        assert!(is_default_route_added(
+            "default via 203.0.113.1 dev eth4 proto dhcp src 203.0.113.10 metric 1"
+        ));
+        assert!(is_default_route_added(
+            "default via 203.0.113.1 dev eth4 table main proto dhcp"
+        ));
+        // Deletions, other tables, other routes, address lines.
+        assert!(!is_default_route_added(
+            "Deleted default via 203.0.113.1 dev eth4 proto dhcp"
+        ));
+        assert!(!is_default_route_added(
+            "default via 203.0.113.1 dev eth4 table 201 proto static"
+        ));
+        assert!(!is_default_route_added(
+            "203.0.113.0/24 dev eth4 proto kernel scope link src 203.0.113.10"
+        ));
+        assert!(!is_default_route_added(
+            "2: eth4    inet 203.0.113.10/24 brd 203.0.113.255 scope global dynamic eth4"
+        ));
+        assert!(!is_relevant_address_event(
+            "default via 203.0.113.1 dev eth4 proto dhcp src 203.0.113.10 metric 1"
+        ));
+    }
+
+    #[test]
+    fn timesyncd_restarts_only_while_the_clock_is_unsynchronised() {
+        let mut restarts = 0;
+        kick_timesync_with(|| true, || panic!("synchronised: no restart"));
+        kick_timesync_with(
+            || false,
+            || {
+                restarts += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(restarts, 1);
+        // A failed restart is reported, not fatal.
+        kick_timesync_with(|| false, || Err(anyhow::anyhow!("no systemd")));
+    }
 
     #[test]
     fn filters_relevant_ip_monitor_lines() {

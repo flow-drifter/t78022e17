@@ -766,7 +766,7 @@ pub async fn setup(
     println!("Pinned core key {pin} in {}", config_path.display());
     println!("This edge's key: {}", id.fingerprint);
     println!(
-        "Add it in the core UI (UniFi Devices → Add edge), or approve it under Waiting for approval there once the \
+        "Register it in the core UI (UniFi Devices → New gateway), or approve it under Pending keys there once the \
          fingerprint listed there matches this one (its claimed name proves nothing)."
     );
     if admin::edge_answers(&common.socket()) {
