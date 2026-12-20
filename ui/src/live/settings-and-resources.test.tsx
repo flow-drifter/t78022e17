@@ -600,6 +600,7 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
     const urlInput = await screen.findByDisplayValue("https://192.168.1.1");
     fireEvent.change(urlInput, { target: { value: "https://192.168.1.2" } });
     fireEvent.click(screen.getByRole("button", { name: "Save controller" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Replace controller" }));
     expect(await screen.findByText("UniFi controller saved")).toBeInTheDocument();
     expect(savedCalls).toHaveLength(1);
     expect(savedCalls[0]?.revision).toBe("gen-1@2026-12-18T12:00:00Z");

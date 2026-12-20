@@ -624,6 +624,7 @@ describe("live console #997 and #998 flows", () => {
     const urlInput = screen.getByLabelText("Console URL");
     fireEvent.change(urlInput, { target: { value: "https://192.168.1.2" } });
     fireEvent.click(screen.getByRole("button", { name: "Save controller" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Replace controller" }));
     expect(await screen.findByText("UniFi controller saved")).toBeInTheDocument();
     expect(putControllerCalls).toEqual([{ revision: "gen-7@2026-12-19T05:00:00Z" }]);
   });

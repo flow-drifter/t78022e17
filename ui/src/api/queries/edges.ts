@@ -35,6 +35,16 @@ export function useEdgeResolved(id: string | undefined) {
   });
 }
 
+/** Core's live defaults for a new gateway draft (`POST /edge-drafts/resolve`), avoiding hardcoded defaults in the UI. */
+export function useEdgeDefaults(enabled = true) {
+  return useQuery({
+    queryKey: ["edges", "defaults"] as const,
+    queryFn: ({ signal }) => unwrap(client.POST("/api/ui/v1/edge-drafts/resolve", { body: {}, signal })),
+    enabled,
+    staleTime: 60_000,
+  });
+}
+
 /** Edge keys waiting for approval. Core sends no event when one arrives: `refetchInterval` reads them again while a view shows them on every page (the top bar). */
 export function usePendingEdges(refetchInterval?: number, enabled = true) {
   return useQuery({

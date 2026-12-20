@@ -1,9 +1,10 @@
-import { useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery, type UseQueryResult } from "@tanstack/react-query";
 import { Dialog } from "@base-ui/react/dialog";
 import {
   AlertTriangle,
   ArrowUpRight,
+  ChevronDown,
   Download,
   Globe,
   Layers,
@@ -24,6 +25,7 @@ import {
   useApprovePendingEdge,
   useDeleteEdge,
   useDismissPendingEdge,
+  useEdgeDefaults,
   useEdgeMutation,
   useEdgeResolved,
   useEdges,
@@ -67,13 +69,23 @@ import {
   conditionsOf,
   conditionWords,
   connectionWords,
+  deleteEdgePath,
+  isControllerGenerationChange,
   isNatCleanupDismissible,
   normalizeEdgeKey,
+  profileDisplayName,
+  readEdgePath,
   releaseNextWords,
   releaseOf,
+  resolveControllerPin,
+  setEdgePath,
+  summarizeDeviceProtection,
   summarizeEdgePoliciesForDelete,
+  unavailableCapabilities,
+  validateEdgeIntField,
+  verdictTotal,
 } from "@/features/edges/facts";
-import { assignmentReason } from "@/features/unifi/reasons";
+import { NEW_KEY, keyRefused } from "@/features/unifi/reasons";
 import { filterEdgeDeviceWrites } from "@/features/unifi/writes";
 import { deepEqual } from "@/lib/merge";
 import { displayText, flaggedDomainsOf } from "@/lib/defang";
@@ -86,6 +98,7 @@ import {
   Choice,
   FactList,
   Identity,
+  InheritedField,
   InlineEdit,
   LinkRow,
   ListSearch,
@@ -320,11 +333,15 @@ export function LiveUnifiPage({
       nonGatewayDevices.filter((d) => {
         if (!needle) return true;
         const label = d.name || d.model || d.mac || d.id || "";
+        const adoptionWord =
+          d.adoption === "pending" ? "pending adoption" : d.adoption === "unknown" ? "adoption unverified" : "adopted";
         return [
           d.name,
           d.id,
           d.model,
           d.type,
+          d.adoption,
+          adoptionWord,
           deviceKind({ name: label, model: d.model, is_gateway: Boolean(d.is_gateway) }),
           d.mac,
           d.edge,
@@ -481,6 +498,18 @@ export function LiveUnifiPage({
                     <State tone={d.connected ? "green" : "gray"}>
                       {d.connected ? "Online" : "Offline"}
                     </State>
+                    {d.adoption === "pending" && (
+                      <>
+                        {" "}
+                        <State tone="amber">Pending adoption</State>
+                      </>
+                    )}
+                    {d.adoption === "unknown" && (
+                      <>
+                        {" "}
+                        <State tone="amber">Adoption unverified</State>
+                      </>
+                    )}
                   </td>
                   <td className="col-secondary">—</td>
                   <td>{relativeTime(d.last_seen, undefined, { inline: true })}</td>
@@ -622,12 +651,17 @@ function PendingKeyRow({
 function NewEdgeInspector({ go, dismiss }: Readonly<{ go: Go; dismiss: () => void }>) {
   const { notify } = useLiveSession();
   const pendingQuery = usePendingEdges(15_000);
+  const defaultsQuery = useEdgeDefaults();
   const register = useRegisterEdge();
   const [name, setName] = useState("");
   const [key, setKey] = useState("");
-  const [ackWaitMs, setAckWaitMs] = useState("20");
+  const [ackWaitOverride, setAckWaitOverride] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [expiredNotice, setExpiredNotice] = useState<string | null>(null);
+
+  const inheritedAckWaitRaw = readEdgePath(defaultsQuery.data?.inherited, "firewall.ack_wait_ms").value;
+  const inheritedAckWaitText = typeof inheritedAckWaitRaw === "number" ? String(inheritedAckWaitRaw) : "";
+  const ackWaitDisplayValue = ackWaitOverride ?? inheritedAckWaitText;
 
   async function handleCreate() {
     setFieldErrors({});
@@ -638,9 +672,19 @@ function NewEdgeInspector({ go, dismiss }: Readonly<{ go: Go; dismiss: () => voi
     if (!KEY_RE.test(trimmedKey)) {
       errs.key = "Enter a SHA256 key fingerprint as printed by picket-edge key.";
     }
-    const parsedAck = Number(ackWaitMs.trim());
-    if (!Number.isInteger(parsedAck) || parsedAck < 0) {
-      errs["firewall.ack_wait_ms"] = "Enter a whole number of milliseconds.";
+    let validatedAckWait: number | undefined;
+    if (ackWaitOverride !== null) {
+      const parsed = validateEdgeIntField(ackWaitOverride, {
+        label: "Firewall acknowledgement wait (ms)",
+        min: 0,
+        max: 2000,
+        resetHint: true,
+      });
+      if (!parsed.ok) {
+        errs["firewall.ack_wait_ms"] = parsed.error;
+      } else if (parsed.value !== null) {
+        validatedAckWait = parsed.value;
+      }
     }
     if (Object.keys(errs).length > 0) {
       setFieldErrors(errs);
@@ -650,7 +694,7 @@ function NewEdgeInspector({ go, dismiss }: Readonly<{ go: Go; dismiss: () => voi
       const body: EdgeDef = {
         name: trimmedName,
         key: trimmedKey,
-        firewall: { ack_wait_ms: parsedAck },
+        ...(validatedAckWait !== undefined ? { firewall: { ack_wait_ms: validatedAckWait } } : {}),
       };
       const created = await register.mutateAsync(body);
       notify("Gateway registered");
@@ -743,13 +787,16 @@ function NewEdgeInspector({ go, dismiss }: Readonly<{ go: Go; dismiss: () => voi
           )}
 
           <Section title="Register by fingerprint">
-            <p>Check the fingerprint against <code>picket-edge key</code> on the gateway.</p>
+            <p>
+              Check the fingerprint against <code>picket-edge key</code> on the gateway. Untouched settings inherit
+              Picket defaults.
+            </p>
             <InlineEdit
-              dirty={Boolean(name || key || ackWaitMs !== "20")}
+              dirty={Boolean(name || key || ackWaitOverride !== null)}
               cancel={() => {
                 setName("");
                 setKey("");
-                setAckWaitMs("20");
+                setAckWaitOverride(null);
                 setFieldErrors({});
                 dismiss();
               }}
@@ -776,19 +823,42 @@ function NewEdgeInspector({ go, dismiss }: Readonly<{ go: Go; dismiss: () => voi
                 />
                 {fieldErrors.key && <span className="field-error">{fieldErrors.key}</span>}
               </label>
-              <label className="field">
-                Firewall acknowledgement wait (ms)
+              <InheritedField
+                inline
+                label="Firewall acknowledgement wait (ms)"
+                help="How long the gateway waits for the firewall to confirm access when a network requires confirmation before answering."
+                source="Picket default"
+                baseline={inheritedAckWaitText || "Core default"}
+                reset={
+                  ackWaitOverride !== null
+                    ? () => {
+                        setAckWaitOverride(null);
+                        setFieldErrors((prev) => {
+                          const { "firewall.ack_wait_ms": _removed, ...rest } = prev;
+                          return rest;
+                        });
+                      }
+                    : undefined
+                }
+              >
                 <SettingInput
                   aria-label="Firewall acknowledgement wait (ms)"
-                  type="number"
-                  min={0}
-                  value={ackWaitMs}
-                  onChange={(e) => setAckWaitMs(e.target.value)}
+                  type="text"
+                  inputMode="numeric"
+                  placeholder={inheritedAckWaitText || "Inherited default"}
+                  value={ackWaitDisplayValue}
+                  onChange={(e) => {
+                    setAckWaitOverride(e.target.value);
+                    setFieldErrors((prev) => {
+                      const { "firewall.ack_wait_ms": _removed, ...rest } = prev;
+                      return rest;
+                    });
+                  }}
                 />
                 {fieldErrors["firewall.ack_wait_ms"] && (
                   <span className="field-error">{fieldErrors["firewall.ack_wait_ms"]}</span>
                 )}
-              </label>
+              </InheritedField>
             </InlineEdit>
           </Section>
         </div>
@@ -903,16 +973,84 @@ function DnsEndpointsSection({ endpoints }: Readonly<{ endpoints: DnsEndpoint[] 
   );
 }
 
+function ControllerReadFeedbackNotes({
+  unifiStatus,
+  controller,
+  go,
+}: Readonly<{
+  unifiStatus: UnifiEdgeStatus | undefined;
+  controller: ControllerView | undefined;
+  go: Go;
+}>) {
+  if (!unifiStatus) return null;
+  const lastRead = unifiStatus.last_read;
+  const lastComplete = unifiStatus.last_complete_read;
+  const missingCaps = unavailableCapabilities(lastComplete?.capabilities);
+  const secretName = controller?.api_key_secret ?? unifiStatus.controller.api_key_secret;
+
+  return (
+    <>
+      {lastRead?.error && (
+        <Note severity="warning" title="Latest controller read failed">
+          <p>
+            {escapeControl(lastRead.error.code ?? "error")}: {escapeControl(lastRead.error.detail ?? "")}
+          </p>
+          {keyRefused(lastRead.error) && (
+            <p>
+              {NEW_KEY}{" "}
+              {secretName && (
+                <>
+                  Update secret <code>{escapeControl(secretName)}</code>{" "}
+                  <a className="text-link" {...go.link("secrets", secretName, "", "Settings")}>
+                    in Secrets <ArrowUpRight size={14} />
+                  </a>
+                  .
+                </>
+              )}
+            </p>
+          )}
+          {lastComplete?.observed_at && (
+            <p>
+              Continuing from the last complete read ({relativeTime(lastComplete.observed_at)}) until a fresh read
+              succeeds.
+            </p>
+          )}
+        </Note>
+      )}
+      {lastRead && !lastRead.error && !lastRead.complete && (
+        <Note severity="warning" title="Latest controller read incomplete">
+          <p>
+            The latest read did not finish completely; Picket keeps the last complete inventory until a complete read
+            succeeds.
+          </p>
+        </Note>
+      )}
+      {missingCaps.length > 0 && (
+        <Note severity="warning" title="Unavailable controller capabilities">
+          <p>
+            The last complete read did not report: {missingCaps.join(", ")}. Features that depend on unavailable
+            capabilities stay off until the controller reports them.
+          </p>
+        </Note>
+      )}
+    </>
+  );
+}
+
 function EdgeControllerSummarySection({
   unifiStatus,
   controller,
   controllersQuery,
   unifiStatusQuery,
+  profiles,
+  go,
 }: Readonly<{
   unifiStatus: UnifiEdgeStatus | undefined;
   controller: ControllerView | undefined;
   controllersQuery: UseQueryResult<ControllerView[]>;
   unifiStatusQuery: UseQueryResult<{ edges: UnifiEdgeStatus[] }>;
+  profiles: readonly ProfileDef[];
+  go: Go;
 }>) {
   const ctlLoading = controllersQuery.isPending;
   const statusLoading = unifiStatusQuery.isPending;
@@ -955,22 +1093,89 @@ function EdgeControllerSummarySection({
     );
   }
   const rows: FactRow[] = [];
-  if (controller?.url) rows.push({ label: "Console URL", value: <code>{escapeControl(controller.url)}</code> });
-  if (unifiStatus?.site.name) rows.push({ label: "Site", value: escapeControl(unifiStatus.site.name) });
-  if (unifiStatus?.state) rows.push({ label: "State", value: escapeControl(unifiStatus.state) });
-  if (unifiStatus?.last_complete_read?.observed_at) {
-    rows.push({ label: "Last complete read", value: relativeTime(unifiStatus.last_complete_read.observed_at) });
+  const consoleUrl = controller?.url ?? unifiStatus?.controller.url;
+  if (consoleUrl) rows.push({ label: "Console URL", value: <code>{escapeControl(consoleUrl)}</code> });
+  if (unifiStatus?.site.name) {
+    const desc = unifiStatus.site.desc && unifiStatus.site.desc !== unifiStatus.site.name ? ` (${escapeControl(unifiStatus.site.desc)})` : "";
+    rows.push({ label: "Site", value: `${escapeControl(unifiStatus.site.name)}${desc}` });
   }
-  if (unifiStatus?.lease_expires_at) {
+  if (unifiStatus) {
+    const freshness = unifiStatus.site.freshness;
+    let freshnessTone = "green";
+    if (freshness === "expired") freshnessTone = "red";
+    else if (freshness === "stale" || freshness === "missing") freshnessTone = "amber";
     rows.push({
-      label: "Assignment lease",
+      label: "Site data freshness",
       value: (
         <>
-          {timestamp(unifiStatus.lease_expires_at)} ({relativeTime(unifiStatus.lease_expires_at)})
+          <State tone={freshnessTone}>{escapeControl(freshness)}</State>
+          {unifiStatus.site.observed_at && <> · observed {relativeTime(unifiStatus.site.observed_at)}</>}
         </>
       ),
     });
+    rows.push({
+      label: "Last complete read",
+      value: unifiStatus.last_complete_read?.observed_at ? (
+        <>
+          {timestamp(unifiStatus.last_complete_read.observed_at)} (
+          {relativeTime(unifiStatus.last_complete_read.observed_at)})
+          {unifiStatus.last_complete_read.version && <> · UniFi {escapeControl(unifiStatus.last_complete_read.version)}</>}
+        </>
+      ) : (
+        "None yet"
+      ),
+    });
+    if (unifiStatus.last_read && !unifiStatus.last_read.error && unifiStatus.last_read.complete) {
+      rows.push({
+        label: "Latest read",
+        value: (
+          <>
+            <State tone="green">Complete</State> · {relativeTime(unifiStatus.last_read.observed_at)}
+          </>
+        ),
+      });
+    }
+    rows.push({ label: "Assignment state", value: escapeControl(unifiStatus.state) });
+    rows.push({
+      label: "Issued assignment",
+      value: unifiStatus.assignment ? <code>{escapeControl(unifiStatus.assignment)}</code> : "None",
+    });
+    const appliedMatches = Boolean(unifiStatus.assignment && unifiStatus.applied === unifiStatus.assignment);
+    rows.push({
+      label: "Applied assignment",
+      value: unifiStatus.applied ? (
+        <>
+          <code>{escapeControl(unifiStatus.applied)}</code>
+          {unifiStatus.assignment && !appliedMatches && <> (awaiting activation)</>}
+        </>
+      ) : (
+        "None"
+      ),
+    });
+    if (unifiStatus.applied_at) {
+      rows.push({
+        label: "Applied at",
+        value: (
+          <>
+            {timestamp(unifiStatus.applied_at)} ({relativeTime(unifiStatus.applied_at)})
+          </>
+        ),
+      });
+    }
+    if (unifiStatus.lease_expires_at) {
+      rows.push({
+        label: "Assignment lease",
+        value: (
+          <>
+            {timestamp(unifiStatus.lease_expires_at)} ({relativeTime(unifiStatus.lease_expires_at)})
+          </>
+        ),
+      });
+    } else if (unifiStatus.state === "expired") {
+      rows.push({ label: "Assignment lease", value: "Expired (gateway refuses DNS)" });
+    }
   }
+  const waiting = unifiStatus?.waiting ?? null;
   return (
     <Section title="UniFi controller">
       {ctlError && (
@@ -996,36 +1201,289 @@ function EdgeControllerSummarySection({
         />
       )}
       <FactList rows={rows} />
-      {unifiStatus?.last_read?.error && (
-        <Note severity="warning" title="Latest controller read error">
+      {waiting && (
+        <Note severity="warning" title="Assignment held back">
+          <p>{escapeControl(waiting.reason)}</p>
+          {waiting.profiles.length > 0 && (
+            <p>
+              Affected profiles:{" "}
+              {waiting.profiles.map((id) => escapeControl(profileDisplayName(id, profiles))).join(", ")}.
+            </p>
+          )}
           <p>
-            {escapeControl(unifiStatus.last_read.error.code ?? "error")}:{" "}
-            {escapeControl(unifiStatus.last_read.error.detail ?? "")}
+            {waiting.previous_until ? (
+              <>
+                Previous assignment remains valid until {timestamp(waiting.previous_until)} (
+                {relativeTime(waiting.previous_until)}).
+              </>
+            ) : (
+              "Core is now serving the current assignment; DNS for the held profiles is refused until the gateway activates the new configuration."
+            )}
           </p>
         </Note>
       )}
+      <ControllerReadFeedbackNotes unifiStatus={unifiStatus} controller={controller} go={go} />
     </Section>
   );
 }
 
-function buildEdgeStoredBody(
-  baseStored: Record<string, unknown>,
-  edgeId: string,
-  fields: { name: string; key: string; autoUpdate: boolean; ackWaitMs: number },
-  initial: { autoUpdate: boolean; ackWaitMs: number },
-): EdgeDef {
-  const out: Record<string, unknown> = {
-    ...baseStored,
-    id: edgeId,
-    name: fields.name,
-    key: fields.key,
-  };
-  if (fields.autoUpdate !== initial.autoUpdate || Object.hasOwn(baseStored, "auto_update")) {
-    out.auto_update = fields.autoUpdate;
+interface EdgeSettingDef {
+  path: string;
+  label: string;
+  help: string;
+  kind: "bool" | "int";
+  min?: number;
+  max?: number;
+  allowEmptyNull?: boolean;
+  placeholder?: string;
+}
+
+interface EdgeSettingGroupDef {
+  title: string;
+  description: string;
+  defaultOpen?: boolean;
+  settings: readonly EdgeSettingDef[];
+}
+
+const EDGE_SETTING_GROUPS: readonly EdgeSettingGroupDef[] = [
+  {
+    title: "General",
+    description: "Only Picket releases offered by Core are eligible for automatic installation.",
+    defaultOpen: true,
+    settings: [
+      {
+        path: "auto_update",
+        label: "Install Picket edge updates automatically",
+        help: "The gateway installs eligible Picket releases from Core. This setting does not update UniFi firmware.",
+        kind: "bool",
+      },
+    ],
+  },
+  {
+    title: "Limits per device",
+    description: "Limit the DNS traffic a single device can send to this gateway.",
+    settings: [
+      {
+        path: "limits.client_qps",
+        label: "Queries per second",
+        help: "The sustained request rate for one device. Short bursts, such as opening a web page, can exceed it.",
+        kind: "int",
+        min: 1,
+        max: 100_000,
+      },
+      {
+        path: "limits.client_inflight",
+        label: "Simultaneous queries",
+        help: "How many queries from one device can be waiting for an answer at once.",
+        kind: "int",
+        min: 1,
+        max: 4_096,
+      },
+      {
+        path: "limits.max_rrset_records",
+        label: "Records per answer set",
+        help: "Limits records with the same name and type in one upstream answer. The gateway rejects larger sets. Use 0 to disable this limit.",
+        kind: "int",
+        min: 0,
+        max: 1_024,
+      },
+    ],
+  },
+  {
+    title: "Answer cache",
+    description: "Control how long saved answers stay available and when to refresh them.",
+    settings: [
+      {
+        path: "cache.size_mib",
+        label: "Cache size (MiB)",
+        help: "Memory reserved for DNS answers. A larger cache can reduce requests to upstream servers.",
+        kind: "int",
+        min: 1,
+        max: 1_024,
+      },
+      {
+        path: "cache.stale_max_s",
+        label: "Keep expired answers (seconds)",
+        help: "How long an expired answer remains available if upstreams fail or optimistic caching is on.",
+        kind: "int",
+        min: 0,
+        max: 604_800,
+      },
+      {
+        path: "cache.stale_ttl_s",
+        label: "Expired answer TTL (seconds)",
+        help: "How long the client may cache an already expired answer before asking again.",
+        kind: "int",
+        min: 1,
+        max: 3_600,
+      },
+      {
+        path: "cache.prefetch_min_hits",
+        label: "Uses before prefetch",
+        help: "When an answer gets this many requests near expiry, the gateway refreshes it in the background.",
+        kind: "int",
+        min: 1,
+        max: 1_000_000,
+      },
+    ],
+  },
+  {
+    title: "Destination firewall",
+    description: "Set how long DNS waits for the firewall before returning an answer.",
+    defaultOpen: true,
+    settings: [
+      {
+        path: "firewall.ack_wait_ms",
+        label: "Firewall acknowledgement wait (ms)",
+        help: "How long the gateway waits for the firewall to confirm access when a network requires confirmation before answering.",
+        kind: "int",
+        min: 0,
+        max: 2_000,
+      },
+    ],
+  },
+  {
+    title: "Query log delivery",
+    description: "Choose how this gateway batches records and buffers them when Core is unavailable.",
+    settings: [
+      {
+        path: "logging.batch_max",
+        label: "Records per batch",
+        help: "The most query records the gateway sends to Core in one request.",
+        kind: "int",
+        min: 1,
+        max: 1_000,
+      },
+      {
+        path: "logging.spool_after_s",
+        label: "Write to disk after (seconds)",
+        help: "If Core stops accepting records for this long, the gateway writes pending records to disk.",
+        kind: "int",
+        min: 1,
+        max: 3_600,
+      },
+      {
+        path: "logging.spool_max_mib",
+        label: "Spool limit (MiB)",
+        help: "Disk space for undelivered records. When it fills, the oldest records are dropped, leaving a gap in the query log.",
+        kind: "int",
+        min: 1,
+        max: 1_048_576,
+      },
+      {
+        path: "logging.ssd_spool_max_mib",
+        label: "SSD limit (MiB)",
+        help: "Limits pending records on gateways with an SSD. Leave blank to set no separate cap, or use Reset to inherit the default.",
+        kind: "int",
+        min: 1,
+        max: 1_048_576,
+        allowEmptyNull: true,
+        placeholder: "No cap",
+      },
+      {
+        path: "logging.query_waterfall",
+        label: "Keep query timing details",
+        help: "Save the time spent on each step of a logged query for its Timeline. This increases log size.",
+        kind: "bool",
+      },
+    ],
+  },
+  {
+    title: "Memory",
+    description: "Set the memory budget for filtering data on this gateway.",
+    settings: [
+      {
+        path: "bundle_budget_mib",
+        label: "Bundles (MiB)",
+        help: "Total memory available for bundles on this gateway. If a new build would exceed it, the gateway keeps its previous version.",
+        kind: "int",
+        min: 16,
+        max: 65_536,
+      },
+      {
+        path: "overlay_budget_mib",
+        label: "Changes since build (MiB)",
+        help: "Memory for changes to bundles and lookup verdicts since their last full build.",
+        kind: "int",
+        min: 1,
+        max: 4_096,
+      },
+      {
+        path: "verdict_budget_mib",
+        label: "Lookup verdicts (MiB)",
+        help: "Memory budget for cached verdicts from providers that check names before the gateway answers.",
+        kind: "int",
+        min: 1,
+        max: 4_096,
+      },
+    ],
+  },
+];
+
+const ALL_EDGE_SETTINGS: readonly EdgeSettingDef[] = EDGE_SETTING_GROUPS.flatMap((g) => g.settings);
+
+type EdgeOverrideDraftValue = string | boolean;
+type EdgeOverrideMap = Record<string, EdgeOverrideDraftValue | undefined>;
+type EdgeValidatedValues = Record<string, number | boolean | null>;
+
+function extractStoredOverrides(stored: Record<string, unknown>): EdgeOverrideMap {
+  const out: EdgeOverrideMap = {};
+  for (const def of ALL_EDGE_SETTINGS) {
+    const found = readEdgePath(stored, def.path);
+    if (!found.present) continue;
+    if (def.kind === "bool") {
+      out[def.path] = Boolean(found.value);
+    } else if (def.allowEmptyNull && found.value === null) {
+      out[def.path] = "";
+    } else if (typeof found.value === "number" || typeof found.value === "string") {
+      out[def.path] = String(found.value);
+    }
   }
-  const existingFw = isPlainObject(baseStored.firewall) ? { ...baseStored.firewall } : {};
-  if (fields.ackWaitMs !== initial.ackWaitMs || Object.hasOwn(existingFw, "ack_wait_ms")) {
-    out.firewall = { ...existingFw, ack_wait_ms: fields.ackWaitMs };
+  return out;
+}
+
+function overridesDiffer(a: EdgeOverrideMap, b: EdgeOverrideMap): boolean {
+  for (const def of ALL_EDGE_SETTINGS) {
+    if (a[def.path] !== b[def.path]) return true;
+  }
+  return false;
+}
+
+function formatEdgeSettingBaseline(def: EdgeSettingDef, value: unknown): string {
+  if (def.kind === "bool") {
+    if (typeof value === "boolean") return value ? "On" : "Off";
+    return "Core default";
+  }
+  if (value === null) return "No cap";
+  if (typeof value === "number" || typeof value === "string") return String(value);
+  return def.allowEmptyNull ? "No cap" : "Core default";
+}
+
+function buildEdgeStoredBody(
+  currentStored: Record<string, unknown>,
+  edgeId: string,
+  name: string,
+  key: string,
+  baseOverrides: EdgeOverrideMap,
+  draftOverrides: EdgeOverrideMap,
+  validatedValues: EdgeValidatedValues,
+): EdgeDef {
+  const out: Record<string, unknown> = structuredClone(currentStored);
+  out.id = edgeId;
+  out.name = name;
+  out.key = key;
+  // Core always manages logging.retention_h from retention.short_term.
+  deleteEdgePath(out, "logging.retention_h");
+
+  for (const def of ALL_EDGE_SETTINGS) {
+    const before = baseOverrides[def.path];
+    const after = draftOverrides[def.path];
+    if (before === after) continue;
+    if (after === undefined) {
+      deleteEdgePath(out, def.path);
+    } else {
+      setEdgePath(out, def.path, validatedValues[def.path]);
+    }
   }
   return out;
 }
@@ -1033,12 +1491,10 @@ function buildEdgeStoredBody(
 interface EdgeDraft {
   baseRevision: string | null;
   baseStored: Record<string, unknown>;
-  baseAutoUpdate: boolean;
-  baseAckWaitMs: number;
+  baseOverrides: EdgeOverrideMap;
   name: string;
   key: string;
-  autoUpdate: boolean;
-  ackWaitMs: string;
+  overrides: EdgeOverrideMap;
 }
 
 interface KeyReplaceConfirmState {
@@ -1063,8 +1519,14 @@ function EdgeSettingsForm({
   onReloadResolved: () => Promise<void>;
   onSaved: () => void;
 }>) {
+  const profilesQuery = useEntities("profiles");
+  const lookupProvidersQuery = useEntities("lookup-providers");
   const edgeId = edge.id ?? "";
   const loadedStored = useMemo(() => (isPlainObject(resolved.stored) ? resolved.stored : {}), [resolved.stored]);
+  const loadedInherited = useMemo(
+    () => (isPlainObject(resolved.inherited) ? resolved.inherited : {}),
+    [resolved.inherited],
+  );
   const loadedRevision = resolved.revision ?? null;
   const effective = useMemo<EdgeView>(
     () => (isPlainObject(resolved.effective) ? resolved.effective : edge),
@@ -1072,8 +1534,7 @@ function EdgeSettingsForm({
   );
   const initName = effective.name || "";
   const initKey = effective.key || "";
-  const initAutoUpdate = effective.auto_update ?? true;
-  const initAckWaitMs = effective.firewall?.ack_wait_ms ?? 20;
+  const initOverrides = useMemo(() => extractStoredOverrides(loadedStored), [loadedStored]);
 
   const [draft, setDraft] = useState<EdgeDraft | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
@@ -1085,43 +1546,67 @@ function EdgeSettingsForm({
   const [keyConfirm, setKeyConfirm] = useState<KeyReplaceConfirmState | null>(null);
   const savingRef = useRef(false);
 
-  function patchDraft(patch: Partial<Omit<EdgeDraft, "baseRevision" | "baseStored" | "baseAutoUpdate" | "baseAckWaitMs">>) {
-    setSaveError("");
-    setDraft((prev) => {
-      const base: EdgeDraft = prev ?? {
+  function ensureDraft(prev: EdgeDraft | null): EdgeDraft {
+    return (
+      prev ?? {
         baseRevision: loadedRevision,
         baseStored: loadedStored,
-        baseAutoUpdate: initAutoUpdate,
-        baseAckWaitMs: initAckWaitMs,
+        baseOverrides: { ...initOverrides },
         name: initName,
         key: initKey,
-        autoUpdate: initAutoUpdate,
-        ackWaitMs: String(initAckWaitMs),
-      };
-      return { ...base, ...patch };
+        overrides: { ...initOverrides },
+      }
+    );
+  }
+
+  function patchIdentity(patch: Partial<Pick<EdgeDraft, "name" | "key">>) {
+    setSaveError("");
+    setDraft((prev) => ({ ...ensureDraft(prev), ...patch }));
+  }
+
+  function setSettingOverride(path: string, value: EdgeOverrideDraftValue | undefined) {
+    setSaveError("");
+    setFieldErrors((prev) => {
+      if (!Object.hasOwn(prev, path)) return prev;
+      const next = { ...prev };
+      Reflect.deleteProperty(next, path);
+      return next;
+    });
+    setDraft((prev) => {
+      const base = ensureDraft(prev);
+      const nextOverrides: EdgeOverrideMap = { ...base.overrides };
+      if (value === undefined) {
+        Reflect.deleteProperty(nextOverrides, path);
+      } else {
+        nextOverrides[path] = value;
+      }
+      return { ...base, overrides: nextOverrides };
     });
   }
 
   const name = draft?.name ?? initName;
   const key = draft?.key ?? initKey;
-  const autoUpdate = draft?.autoUpdate ?? initAutoUpdate;
-  const ackWaitMs = draft?.ackWaitMs ?? String(initAckWaitMs);
+  const currentOverrides = draft?.overrides ?? initOverrides;
 
   const saveMutation = useEdgeMutation(
     ({
-      fields,
+      trimmedName,
+      trimmedKey,
+      validatedValues,
       baseRevision,
       baseStored,
-      baseAutoUpdate,
-      baseAckWaitMs,
+      baseOverrides,
+      draftOverrides,
       forceOverwrite,
       confirmedFromKey,
     }: {
-      fields: { name: string; key: string; autoUpdate: boolean; ackWaitMs: number };
+      trimmedName: string;
+      trimmedKey: string;
+      validatedValues: EdgeValidatedValues;
       baseRevision: string | null;
       baseStored: Record<string, unknown>;
-      baseAutoUpdate: boolean;
-      baseAckWaitMs: number;
+      baseOverrides: EdgeOverrideMap;
+      draftOverrides: EdgeOverrideMap;
       forceOverwrite: boolean;
       confirmedFromKey: string | null;
     }) =>
@@ -1139,16 +1624,21 @@ function EdgeSettingsForm({
           const currentKey = resolvedKeyOf(current);
           if (
             currentKey &&
-            normalizeEdgeKey(fields.key) !== normalizeEdgeKey(currentKey) &&
+            normalizeEdgeKey(trimmedKey) !== normalizeEdgeKey(currentKey) &&
             (!confirmedFromKey || normalizeEdgeKey(confirmedFromKey) !== normalizeEdgeKey(currentKey))
           ) {
             throw new KeyReplacementRequired(currentKey);
           }
         }
-        const body = buildEdgeStoredBody(current.stored, edgeId, fields, {
-          autoUpdate: baseAutoUpdate,
-          ackWaitMs: baseAckWaitMs,
-        });
+        const body = buildEdgeStoredBody(
+          current.stored,
+          edgeId,
+          trimmedName,
+          trimmedKey,
+          baseOverrides,
+          draftOverrides,
+          validatedValues,
+        );
         return {
           body,
           revision: forceOverwrite ? (currentRevision ?? undefined) : (baseRevision ?? undefined),
@@ -1158,10 +1648,7 @@ function EdgeSettingsForm({
 
   const dirty =
     draft !== null &&
-    (name !== initName ||
-      key !== initKey ||
-      autoUpdate !== initAutoUpdate ||
-      ackWaitMs !== String(initAckWaitMs));
+    (name !== initName || key !== initKey || overridesDiffer(initOverrides, currentOverrides));
 
   function resetDraft() {
     setDraft(null);
@@ -1173,21 +1660,42 @@ function EdgeSettingsForm({
   }
 
   function validateEdgeFields():
-    | { ok: true; fields: { name: string; key: string; autoUpdate: boolean; ackWaitMs: number } }
+    | { ok: true; name: string; key: string; values: EdgeValidatedValues }
     | { ok: false; errs: Record<string, string> } {
     const trimmedName = name.trim();
     const trimmedKey = key.trim();
-    const parsedAck = Number(ackWaitMs.trim());
     const errs: Record<string, string> = {};
+    const values: EdgeValidatedValues = {};
     if (!trimmedName) errs.name = "Gateway name is required.";
     if (!KEY_RE.test(trimmedKey)) errs.key = "Enter a valid SHA256 fingerprint.";
-    if (!Number.isInteger(parsedAck) || parsedAck < 0) {
-      errs["firewall.ack_wait_ms"] = "Enter a whole number of milliseconds.";
+
+    for (const def of ALL_EDGE_SETTINGS) {
+      const ov = currentOverrides[def.path];
+      if (ov === undefined) continue;
+      if (def.kind === "bool") {
+        values[def.path] = Boolean(ov);
+        continue;
+      }
+      const parsed = validateEdgeIntField(String(ov), {
+        label: def.label,
+        min: def.min ?? 0,
+        max: def.max ?? Number.MAX_SAFE_INTEGER,
+        allowEmptyNull: def.allowEmptyNull,
+        resetHint: !def.allowEmptyNull,
+      });
+      if (!parsed.ok) {
+        errs[def.path] = parsed.error;
+      } else {
+        values[def.path] = parsed.value;
+      }
     }
+
     if (Object.keys(errs).length > 0) return { ok: false, errs };
     return {
       ok: true,
-      fields: { name: trimmedName, key: trimmedKey, autoUpdate, ackWaitMs: parsedAck },
+      name: trimmedName,
+      key: trimmedKey,
+      values,
     };
   }
 
@@ -1205,8 +1713,8 @@ function EdgeSettingsForm({
     }
     const baseRevision = draft?.baseRevision ?? loadedRevision;
     const baseStored = draft?.baseStored ?? loadedStored;
-    const baseAutoUpdate = draft?.baseAutoUpdate ?? initAutoUpdate;
-    const baseAckWaitMs = draft?.baseAckWaitMs ?? initAckWaitMs;
+    const baseOverrides = draft?.baseOverrides ?? initOverrides;
+    const draftOverrides = draft?.overrides ?? initOverrides;
     if (!forceOverwrite && !baseRevision) {
       setSaveError("Gateway revision is unavailable; reload before saving.");
       setKeyConfirm(null);
@@ -1216,11 +1724,13 @@ function EdgeSettingsForm({
     setSaving(true);
     try {
       await saveMutation.mutateAsync({
-        fields: validated.fields,
+        trimmedName: validated.name,
+        trimmedKey: validated.key,
+        validatedValues: validated.values,
         baseRevision,
         baseStored,
-        baseAutoUpdate,
-        baseAckWaitMs,
+        baseOverrides,
+        draftOverrides,
         forceOverwrite,
         confirmedFromKey,
       });
@@ -1236,7 +1746,7 @@ function EdgeSettingsForm({
         setKeyConfirm({
           forceOverwrite,
           oldKey: e.currentKey,
-          newKey: validated.fields.key,
+          newKey: validated.key,
           gatewayLabel: escapeControl(initName || edgeId),
         });
         return;
@@ -1272,11 +1782,11 @@ function EdgeSettingsForm({
       return;
     }
     const baselineKey = forceOverwrite ? (conflictLatestKey ?? initKey) : initKey;
-    if (baselineKey && normalizeEdgeKey(validated.fields.key) !== normalizeEdgeKey(baselineKey)) {
+    if (baselineKey && normalizeEdgeKey(validated.key) !== normalizeEdgeKey(baselineKey)) {
       setKeyConfirm({
         forceOverwrite,
         oldKey: baselineKey,
-        newKey: validated.fields.key,
+        newKey: validated.key,
         gatewayLabel: escapeControl(initName || edgeId),
       });
       return;
@@ -1296,6 +1806,71 @@ function EdgeSettingsForm({
     } finally {
       setReloading(false);
     }
+  }
+
+  const syncVerdictMib = useMemo(
+    () => verdictTotal(profilesQuery.data, lookupProvidersQuery.data),
+    [profilesQuery.data, lookupProvidersQuery.data],
+  );
+  const verdictBudgetOverride = currentOverrides.verdict_budget_mib;
+  const effectiveVerdictBudget = (() => {
+    if (typeof verdictBudgetOverride === "string") {
+      const parsed = validateEdgeIntField(verdictBudgetOverride, {
+        label: "Lookup verdicts (MiB)",
+        min: 1,
+        max: 4_096,
+      });
+      if (parsed.ok && parsed.value !== null) return parsed.value;
+    }
+    const effVal = readEdgePath(effective, "verdict_budget_mib").value;
+    return typeof effVal === "number" ? effVal : null;
+  })();
+
+  function renderEdgeSetting(def: EdgeSettingDef) {
+    const inheritedEntry = readEdgePath(loadedInherited, def.path);
+    const effectiveEntry = readEdgePath(effective, def.path);
+    const baselineRaw = inheritedEntry.present ? inheritedEntry.value : effectiveEntry.value;
+    const override = currentOverrides[def.path];
+    const isOverridden = override !== undefined;
+    const err = fieldErrors[def.path];
+
+    let displayInput = "";
+    if (isOverridden) {
+      displayInput = String(override);
+    } else if (typeof baselineRaw === "number" || typeof baselineRaw === "string") {
+      displayInput = String(baselineRaw);
+    }
+
+    return (
+      <InheritedField
+        key={def.path}
+        inline
+        label={def.label}
+        help={def.help}
+        source="Picket default"
+        baseline={formatEdgeSettingBaseline(def, baselineRaw)}
+        reset={isOverridden ? () => setSettingOverride(def.path, undefined) : undefined}
+      >
+        {def.kind === "bool" ? (
+          <Toggle
+            inline
+            label={def.label}
+            value={isOverridden ? Boolean(override) : Boolean(baselineRaw)}
+            onChange={(v) => setSettingOverride(def.path, v)}
+          />
+        ) : (
+          <SettingInput
+            aria-label={def.label}
+            type="text"
+            inputMode="numeric"
+            placeholder={def.placeholder}
+            value={displayInput}
+            onChange={(e) => setSettingOverride(def.path, e.target.value)}
+          />
+        )}
+        {err && <span className="field-error">{err}</span>}
+      </InheritedField>
+    );
   }
 
   const busy = saving || reloading;
@@ -1344,32 +1919,61 @@ function EdgeSettingsForm({
       >
         <label className="field">
           Name
-          <SettingInput aria-label="Gateway name" value={name} onChange={(e) => patchDraft({ name: e.target.value })} />
+          <SettingInput aria-label="Gateway name" value={name} onChange={(e) => patchIdentity({ name: e.target.value })} />
           {fieldErrors.name && <span className="field-error">{fieldErrors.name}</span>}
         </label>
         <label className="field">
           Key fingerprint
-          <SettingInput aria-label="Key fingerprint" value={key} onChange={(e) => patchDraft({ key: e.target.value })} />
+          <SettingInput aria-label="Key fingerprint" value={key} onChange={(e) => patchIdentity({ key: e.target.value })} />
           {fieldErrors.key && <span className="field-error">{fieldErrors.key}</span>}
         </label>
-        <Toggle
-          label="Install Picket edge updates automatically"
-          value={autoUpdate}
-          onChange={(v) => patchDraft({ autoUpdate: v })}
-        />
-        <label className="field">
-          Firewall acknowledgement wait (ms)
-          <SettingInput
-            aria-label="Firewall acknowledgement wait (ms)"
-            type="number"
-            min={0}
-            value={ackWaitMs}
-            onChange={(e) => patchDraft({ ackWaitMs: e.target.value })}
-          />
-          {fieldErrors["firewall.ack_wait_ms"] && (
-            <span className="field-error">{fieldErrors["firewall.ack_wait_ms"]}</span>
-          )}
-        </label>
+        {EDGE_SETTING_GROUPS.map((group) => {
+          const groupHasOverrideOrError = group.settings.some(
+            (s) => currentOverrides[s.path] !== undefined || Boolean(fieldErrors[s.path]),
+          );
+          return (
+            <details
+              key={group.title}
+              className="section edge-group"
+              open={Boolean(group.defaultOpen) || groupHasOverrideOrError}
+            >
+              <summary>
+                {group.title}
+                <ChevronDown size={15} aria-hidden />
+              </summary>
+              <p>{group.description}</p>
+              <div className="edge-fields">
+                {group.settings.map(renderEdgeSetting)}
+                {group.title === "Query log delivery" && (
+                  <div className="meta-row">
+                    <span>Retention set by Core</span>
+                    <span>
+                      {effective.logging?.retention_h != null
+                        ? `${fmt(effective.logging.retention_h)} hours`
+                        : "Managed by Core"}
+                    </span>
+                  </div>
+                )}
+                {group.title === "Memory" && syncVerdictMib !== null && (
+                  <>
+                    <div className="meta-row">
+                      <span>Sync lookup providers RAM tier</span>
+                      <span>{fmt(syncVerdictMib)} MiB</span>
+                    </div>
+                    {effectiveVerdictBudget !== null && syncVerdictMib > effectiveVerdictBudget && (
+                      <Note severity="warning" title="Lookup verdict memory budget exceeded">
+                        <p>
+                          Profiles check sync lookup providers taking {fmt(syncVerdictMib)} MiB of RAM tier, above this
+                          gateway’s Lookup verdicts budget of {fmt(effectiveVerdictBudget)} MiB.
+                        </p>
+                      </Note>
+                    )}
+                  </>
+                )}
+              </div>
+            </details>
+          );
+        })}
       </InlineEdit>
       <Dialog.Root
         open={keyConfirm !== null}
@@ -1430,53 +2034,55 @@ interface ControllerDraft {
   url: string;
   secretName: string;
   trustStore: string;
-  pinSha256: string;
-  refreshS: string;
-  maxAgeS: string;
+  pinInput: string;
 }
 
-const SHA256_HEX_RE = /^[0-9a-fA-F]{64}$/;
+interface ControllerReplaceConfirmState {
+  forceOverwrite: boolean;
+  baseline: ControllerView;
+  body: ControllerBody;
+}
 
-function validateControllerFields(
-  url: string,
-  secretName: string,
-  trustStore: string,
-  pinSha256: string,
-  refresh: number,
-  maxAge: number,
-): Record<string, string> {
-  const errs: Record<string, string> = {};
-  if (!url.trim()) errs.url = "Enter the UniFi console HTTPS URL.";
-  if (!secretName.trim()) errs.api_key_secret = "Select or create the stored API key secret.";
-  const pin = pinSha256.trim();
-  if (pin && !SHA256_HEX_RE.test(pin)) {
-    errs.pin_sha256 = "Enter a 64-character hexadecimal SHA-256 certificate fingerprint.";
-  } else if (pin && trustStore.trim()) {
-    errs.pin_sha256 = "Choose either a trust store or a pinned SHA-256 certificate, not both.";
+class ControllerReplacementRequired extends Error {
+  readonly currentController: ControllerView;
+  constructor(currentController: ControllerView) {
+    super("Confirm replacing the UniFi controller before saving.");
+    this.currentController = currentController;
   }
-  if (!Number.isInteger(refresh) || refresh < 60 || refresh > 3600) {
-    errs.refresh_s = "Refresh interval must be between 60 and 3600 seconds.";
+}
+
+function parseControllerOrigin(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:") return null;
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) return null;
+    if (parsed.pathname !== "" && parsed.pathname !== "/") return null;
+    return parsed.origin;
+  } catch {
+    return null;
   }
-  if (!Number.isInteger(maxAge) || maxAge < 900 || maxAge > 604800 || maxAge < refresh * 2) {
-    errs.max_age_s = "Assignment max age must be 900–604800 seconds and at least 2× refresh.";
-  }
-  return errs;
 }
 
 function ControllerSettingsForm({
   edgeId,
   controller,
+  unifiStatus,
   staleError,
   retryingControllers,
   onReloadControllers,
   onSaved,
+  go,
 }: Readonly<{
   edgeId: string;
   controller: ControllerView | undefined;
+  unifiStatus: UnifiEdgeStatus | undefined;
   staleError?: unknown;
   retryingControllers?: boolean;
   onReloadControllers: () => Promise<void>;
   onSaved: () => void;
+  go: Go;
 }>) {
   const secretsQuery = useSecrets();
   const storesQuery = useEntities("trust-stores");
@@ -1486,30 +2092,41 @@ function ControllerSettingsForm({
   const savedSecretName = controller?.api_key_secret ?? "";
   const savedTrustStore = controller?.trust_store ?? "";
   const savedPinSha256 = controller?.pin_sha256 ?? "";
-  const savedRefreshS = String(controller?.refresh_s ?? 300);
-  const savedMaxAgeS = String(controller?.max_age_s ?? 86400);
   const currentRevision = controller ? `${controller.generation}@${controller.updated_at}` : "new";
 
   const [draft, setDraft] = useState<ControllerDraft | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [conflict, setConflict] = useState<string | null>(null);
+  const [conflictLatest, setConflictLatest] = useState<ControllerView | null>(null);
   const [saveError, setSaveError] = useState("");
   const [saving, setSaving] = useState(false);
   const [reloading, setReloading] = useState(false);
   const [nestedReq, setNestedReq] = useState<Dependency | null>(null);
+  const [replaceConfirm, setReplaceConfirm] = useState<ControllerReplaceConfirmState | null>(null);
+  const [pemPreview, setPemPreview] = useState<
+    { raw: string; pin: string | null; error: string | null } | null
+  >(null);
   const savingRef = useRef(false);
 
   function patchDraft(patch: Partial<Omit<ControllerDraft, "baseRevision">>) {
     setSaveError("");
+    setFieldErrors((prev) => {
+      const next = { ...prev };
+      if (patch.url !== undefined) Reflect.deleteProperty(next, "url");
+      if (patch.secretName !== undefined) Reflect.deleteProperty(next, "api_key_secret");
+      if (patch.trustStore !== undefined || patch.pinInput !== undefined) {
+        Reflect.deleteProperty(next, "pin_sha256");
+        Reflect.deleteProperty(next, "trust_store");
+      }
+      return next;
+    });
     setDraft((prev) => {
       const base: ControllerDraft = prev ?? {
         baseRevision: currentRevision,
         url: savedUrl,
         secretName: savedSecretName,
         trustStore: savedTrustStore,
-        pinSha256: savedPinSha256,
-        refreshS: savedRefreshS,
-        maxAgeS: savedMaxAgeS,
+        pinInput: savedPinSha256,
       };
       return { ...base, ...patch };
     });
@@ -1518,62 +2135,166 @@ function ControllerSettingsForm({
   const url = draft?.url ?? savedUrl;
   const secretName = draft?.secretName ?? savedSecretName;
   const trustStore = draft?.trustStore ?? savedTrustStore;
-  const pinSha256 = draft?.pinSha256 ?? savedPinSha256;
-  const refreshS = draft?.refreshS ?? savedRefreshS;
-  const maxAgeS = draft?.maxAgeS ?? savedMaxAgeS;
+  const pinInput = draft?.pinInput ?? savedPinSha256;
+
+  useEffect(() => {
+    const trimmed = pinInput.trim();
+    if (!trimmed.includes("-----BEGIN")) return;
+    let cancelled = false;
+    void resolveControllerPin(trimmed).then((result) => {
+      if (cancelled) return;
+      if (result.ok) {
+        setPemPreview({ raw: pinInput, pin: result.pin, error: null });
+      } else {
+        setPemPreview({ raw: pinInput, pin: null, error: result.error });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [pinInput]);
+
+  const activePemPreview = pemPreview?.raw === pinInput ? pemPreview : null;
+  const normalizedPreviewPin = activePemPreview?.pin ?? (pinInput.trim().includes("-----BEGIN") ? null : pinInput.trim().toLowerCase() || null);
 
   const dirty =
     draft !== null &&
     (url !== savedUrl ||
       secretName !== savedSecretName ||
       trustStore !== savedTrustStore ||
-      pinSha256 !== savedPinSha256 ||
-      refreshS !== savedRefreshS ||
-      maxAgeS !== savedMaxAgeS);
+      pinInput !== savedPinSha256);
+
+  const isGenerationEdit = Boolean(
+    controller &&
+      isControllerGenerationChange(
+        {
+          url: parseControllerOrigin(url) ?? url.trim(),
+          api_key_secret: secretName.trim(),
+          trust_store: trustStore.trim() || null,
+          pin_sha256: normalizedPreviewPin,
+        },
+        controller,
+      ),
+  );
 
   function resetDraft() {
     setDraft(null);
     setFieldErrors({});
     setConflict(null);
+    setConflictLatest(null);
     setSaveError("");
+    setReplaceConfirm(null);
   }
 
-  async function handleSave(forceOverwrite = false) {
+  async function validateControllerDraft(): Promise<
+    | { ok: true; body: ControllerBody }
+    | { ok: false; errs: Record<string, string> }
+  > {
+    const errs: Record<string, string> = {};
+    const parsedUrl = parseControllerOrigin(url);
+    if (!url.trim()) {
+      errs.url = "Enter the UniFi console HTTPS URL.";
+    } else if (!parsedUrl) {
+      errs.url = "Console URL must be https://host[:port] with no path, query, or credentials.";
+    }
+    if (!secretName.trim()) errs.api_key_secret = "Select or create the stored API key secret.";
+    const pinResult = await resolveControllerPin(pinInput);
+    let resolvedPin: string | null = null;
+    if (!pinResult.ok) {
+      errs.pin_sha256 = pinResult.error;
+    } else {
+      resolvedPin = pinResult.pin;
+      if (resolvedPin && trustStore.trim()) {
+        errs.pin_sha256 = "Choose either a trust store or a pinned SHA-256 certificate, not both.";
+      }
+    }
+    if (Object.keys(errs).length > 0 || !parsedUrl) return { ok: false, errs };
+    const body: ControllerBody = {
+      url: parsedUrl,
+      api_key_secret: secretName.trim(),
+      trust_store: trustStore.trim() || null,
+      pin_sha256: resolvedPin,
+      // Follow Core's system timing defaults for new controllers while preserving saved timings on edits.
+      ...(controller
+        ? {
+            refresh_s: controller.refresh_s,
+            max_age_s: controller.max_age_s,
+          }
+        : {}),
+    };
+    return { ok: true, body };
+  }
+
+  async function executeSave(
+    forceOverwrite: boolean,
+    confirmedBaseline: ControllerView | null,
+    prevalidatedBody?: ControllerBody,
+  ) {
     if (savingRef.current || reloading) return;
     setFieldErrors({});
     setSaveError("");
     if (!forceOverwrite) setConflict(null);
-    const refresh = Number(refreshS.trim());
-    const maxAge = Number(maxAgeS.trim());
-    const errs = validateControllerFields(url, secretName, trustStore, pinSha256, refresh, maxAge);
-    if (Object.keys(errs).length > 0) {
-      setFieldErrors(errs);
-      setSaveError("Fix the highlighted controller fields.");
-      return;
+    let body = prevalidatedBody;
+    if (!body) {
+      const validated = await validateControllerDraft();
+      if (!validated.ok) {
+        setFieldErrors(validated.errs);
+        setSaveError("Fix the highlighted controller fields.");
+        setReplaceConfirm(null);
+        return;
+      }
+      body = validated.body;
     }
-    const body: ControllerBody = {
-      url: url.trim(),
-      api_key_secret: secretName.trim(),
-      trust_store: trustStore.trim() || null,
-      pin_sha256: pinSha256.trim().toLowerCase() || null,
-      refresh_s: refresh,
-      max_age_s: maxAge,
-    };
     const baseRevision = draft?.baseRevision ?? currentRevision;
     savingRef.current = true;
     setSaving(true);
     try {
       let revision: string | undefined = baseRevision;
+      let submitBody: ControllerBody = body;
       if (forceOverwrite) {
         const latestList = await unwrap(client.GET("/api/ui/v1/unifi/controllers"));
         const latest = latestList.find((c) => c.edge === edgeId);
+        if (
+          latest &&
+          isControllerGenerationChange(
+            {
+              url: body.url,
+              api_key_secret: body.api_key_secret,
+              trust_store: body.trust_store ?? null,
+              pin_sha256: body.pin_sha256 ?? null,
+            },
+            latest,
+          ) &&
+          (!confirmedBaseline ||
+            confirmedBaseline.generation !== latest.generation ||
+            confirmedBaseline.updated_at !== latest.updated_at)
+        ) {
+          throw new ControllerReplacementRequired(latest);
+        }
+        if (latest) {
+          submitBody = {
+            ...body,
+            refresh_s: latest.refresh_s,
+            max_age_s: latest.max_age_s,
+          };
+        }
         const latestRevision = latest ? `${latest.generation}@${latest.updated_at}` : "new";
         revision = latestRevision !== baseRevision ? latestRevision : undefined;
       }
-      await saveController.mutateAsync({ edge: edgeId, body, revision });
+      await saveController.mutateAsync({ edge: edgeId, body: submitBody, revision });
       resetDraft();
       onSaved();
     } catch (e) {
+      if (e instanceof ControllerReplacementRequired) {
+        setConflictLatest(e.currentController);
+        setReplaceConfirm({
+          forceOverwrite,
+          baseline: e.currentController,
+          body,
+        });
+        return;
+      }
+      setReplaceConfirm(null);
       if (e instanceof ApiError && e.status === 409) {
         const msg = errorMessage(e);
         setConflict(msg);
@@ -1587,6 +2308,39 @@ function ControllerSettingsForm({
       savingRef.current = false;
       setSaving(false);
     }
+  }
+
+  async function requestSave(forceOverwrite: boolean) {
+    if (savingRef.current || reloading) return;
+    setFieldErrors({});
+    setSaveError("");
+    const validated = await validateControllerDraft();
+    if (!validated.ok) {
+      setFieldErrors(validated.errs);
+      setSaveError("Fix the highlighted controller fields.");
+      return;
+    }
+    const baseline = forceOverwrite ? (conflictLatest ?? controller) : controller;
+    if (
+      baseline &&
+      isControllerGenerationChange(
+        {
+          url: validated.body.url,
+          api_key_secret: validated.body.api_key_secret,
+          trust_store: validated.body.trust_store ?? null,
+          pin_sha256: validated.body.pin_sha256 ?? null,
+        },
+        baseline,
+      )
+    ) {
+      setReplaceConfirm({
+        forceOverwrite,
+        baseline,
+        body: validated.body,
+      });
+      return;
+    }
+    await executeSave(forceOverwrite, null, validated.body);
   }
 
   async function handleReload() {
@@ -1615,14 +2369,25 @@ function ControllerSettingsForm({
     value: s.id,
     label: escapeControl(s.name || s.id),
   }));
+  const savedStoreMissing = Boolean(
+    storesQuery.isSuccess && trustStore && !loadedStoreOptions.some((o) => o.value === trustStore),
+  );
   const storeOptions = [
     { value: "", label: "Public roots / leaf pin" },
     ...(trustStore && !loadedStoreOptions.some((o) => o.value === trustStore)
-      ? [{ value: trustStore, label: escapeControl(trustStore) }]
+      ? [
+          {
+            value: trustStore,
+            label: savedStoreMissing
+              ? `${escapeControl(trustStore)} (unavailable)`
+              : escapeControl(trustStore),
+          },
+        ]
       : []),
     ...loadedStoreOptions,
   ];
   const busy = saving || reloading;
+  const hasCustomTimings = Boolean(controller && (controller.refresh_s !== 300 || controller.max_age_s !== 86400));
 
   return (
     <Section title="UniFi controller">
@@ -1638,6 +2403,15 @@ function ControllerSettingsForm({
           retrying={Boolean(retryingControllers)}
           onRetry={() => void onReloadControllers().catch(() => {})}
         />
+      )}
+      {!isGenerationEdit && <ControllerReadFeedbackNotes unifiStatus={unifiStatus} controller={controller} go={go} />}
+      {dirty && isGenerationEdit && (
+        <Note severity="warning" title="Controller replacement starts a new generation">
+          <p>
+            Changing the console URL, API key secret, or certificate trust clears prior controller reads and suspends
+            network assignments and policies until you confirm them again in Networks.
+          </p>
+        </Note>
       )}
       {conflict && (
         <Note severity="warning" title="Controller changed elsewhere">
@@ -1655,7 +2429,7 @@ function ControllerSettingsForm({
               type="button"
               className="action primary"
               disabled={busy}
-              onClick={() => void handleSave(true)}
+              onClick={() => void requestSave(true)}
             >
               Save mine over it
             </button>
@@ -1667,7 +2441,7 @@ function ControllerSettingsForm({
         submitDisabled={busy}
         error={saveError}
         cancel={resetDraft}
-        apply={() => handleSave(false)}
+        apply={() => requestSave(false)}
         submit="Save controller"
       >
         <label className="field">
@@ -1716,42 +2490,95 @@ function ControllerSettingsForm({
               onRetry={() => void storesQuery.refetch()}
             />
           )}
+          {savedStoreMissing && (
+            <Note severity="warning" title="Saved trust store unavailable">
+              <p>
+                Trust store <code>{escapeControl(trustStore)}</code> is not available in the current trust store list.
+                It stays referenced on unrelated edits until you select another trust store or switch to a leaf pin.
+              </p>
+            </Note>
+          )}
         </div>
         <label className="field">
           Certificate SHA-256 pin
-          <SettingInput
+          <textarea
             aria-label="Certificate SHA-256 pin"
-            value={pinSha256}
-            placeholder="64 lowercase hex digits (optional)"
-            onChange={(e) => patchDraft({ pinSha256: e.target.value })}
+            rows={3}
+            value={pinInput}
+            placeholder="64 hex SHA-256 digits or a single PEM certificate (optional)"
+            onChange={(e) => patchDraft({ pinInput: e.target.value })}
           />
+          {activePemPreview?.pin && (
+            <small>
+              Computed SHA-256 pin: <code>{activePemPreview.pin}</code>
+            </small>
+          )}
+          {activePemPreview?.error && !fieldErrors.pin_sha256 && (
+            <span className="field-error">{activePemPreview.error}</span>
+          )}
           {fieldErrors.pin_sha256 && <span className="field-error">{fieldErrors.pin_sha256}</span>}
         </label>
-        <label className="field">
-          Refresh interval (seconds, 60–3600)
-          <SettingInput
-            aria-label="Refresh interval (seconds)"
-            type="number"
-            min={60}
-            max={3600}
-            value={refreshS}
-            onChange={(e) => patchDraft({ refreshS: e.target.value })}
-          />
-          {fieldErrors.refresh_s && <span className="field-error">{fieldErrors.refresh_s}</span>}
-        </label>
-        <label className="field">
-          Assignment max age (seconds, 900–604800)
-          <SettingInput
-            aria-label="Assignment max age (seconds)"
-            type="number"
-            min={900}
-            max={604800}
-            value={maxAgeS}
-            onChange={(e) => patchDraft({ maxAgeS: e.target.value })}
-          />
-          {fieldErrors.max_age_s && <span className="field-error">{fieldErrors.max_age_s}</span>}
-        </label>
+        <p className="muted">
+          {hasCustomTimings && controller
+            ? `Saved timings: refresh every ${fmt(controller.refresh_s)} s · assignment max age ${fmt(controller.max_age_s)} s (preserved on save).`
+            : "Refresh interval and assignment expiry use Core system defaults."}
+        </p>
       </InlineEdit>
+      <Dialog.Root
+        open={replaceConfirm !== null}
+        onOpenChange={(open) => {
+          if (!open && !saving) setReplaceConfirm(null);
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Backdrop className="scrim" />
+          <Dialog.Popup className="popup editor">
+            <div className="editor-head">
+              <Dialog.Title>Replace UniFi controller?</Dialog.Title>
+              <Dialog.Close className="icon" aria-label="Close dialog" disabled={saving}>
+                <X />
+              </Dialog.Close>
+            </div>
+            {replaceConfirm && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  void executeSave(replaceConfirm.forceOverwrite, replaceConfirm.baseline, replaceConfirm.body);
+                }}
+              >
+                <p>
+                  Changing the console URL, API key secret, or certificate trust starts a new controller generation.
+                  Core clears prior controller reads and suspends existing network assignments and policies until you
+                  confirm them again in Networks after the first complete read.
+                </p>
+                <FactList
+                  rows={[
+                    { label: "Current console URL", value: <code>{escapeControl(replaceConfirm.baseline.url)}</code> },
+                    { label: "Proposed console URL", value: <code>{escapeControl(replaceConfirm.body.url)}</code> },
+                    {
+                      label: "API key secret",
+                      value: `${escapeControl(replaceConfirm.baseline.api_key_secret)} → ${escapeControl(replaceConfirm.body.api_key_secret)}`,
+                    },
+                    {
+                      label: "Certificate trust",
+                      value: `${escapeControl(replaceConfirm.baseline.trust_store || (replaceConfirm.baseline.pin_sha256 ? "SHA-256 pin" : "Public roots"))} → ${escapeControl(replaceConfirm.body.trust_store || (replaceConfirm.body.pin_sha256 ? "SHA-256 pin" : "Public roots"))}`,
+                    },
+                  ]}
+                />
+                <div className="editor-footer">
+                  <Dialog.Close className="secondary action" disabled={saving}>
+                    Cancel
+                  </Dialog.Close>
+                  <button type="submit" className="primary action destructive" disabled={saving}>
+                    Replace controller
+                  </button>
+                </div>
+              </form>
+            )}
+          </Dialog.Popup>
+        </Dialog.Portal>
+      </Dialog.Root>
       <NestedCreateDialog request={nestedReq} onClose={() => setNestedReq(null)} />
     </Section>
   );
@@ -2287,32 +3114,74 @@ function EdgeRefusedAllowsSection({ edgeId, go }: Readonly<{ edgeId: string; go:
 function DeviceProtectionSection({
   device,
   profiles,
+  edgeUnifi,
+  edgeOnline,
+  statusLoading,
+  statusError,
+  statusRetrying,
+  onRetryStatus,
   isGateway = false,
 }: Readonly<{
   device: UnifiDeviceView;
   profiles: readonly ProfileDef[];
+  edgeUnifi?: UnifiEdgeStatus;
+  edgeOnline?: boolean;
+  statusLoading?: boolean;
+  statusError?: unknown;
+  statusRetrying?: boolean;
+  onRetryStatus?: () => void;
   isGateway?: boolean;
 }>) {
-  const eff = device.effective.find((e) => e.edge === device.edge) ?? device.effective[0];
-  let ordinaryLabel = "Unassigned";
-  if (eff?.ordinary.profile) {
-    const profile = profiles.find((p) => p.id === eff.ordinary.profile);
-    ordinaryLabel = escapeControl(profile?.name || eff.ordinary.profile);
-  } else if (eff?.ordinary.refusal) {
-    ordinaryLabel = assignmentReason(eff.ordinary.refusal);
-  }
-  const namedProfiles = eff?.named.profiles ?? [];
+  const summary = summarizeDeviceProtection({
+    device,
+    edgeUnifi,
+    edgeOnline,
+    statusLoading,
+    statusError,
+    profiles,
+  });
+  const ordinaryValue = summary.ordinarySource
+    ? `${escapeControl(summary.ordinaryLabel)} (${escapeControl(summary.ordinarySource)})`
+    : escapeControl(summary.ordinaryLabel);
   const rows: FactRow[] = [
-    { label: "Default profile", value: ordinaryLabel },
     {
-      label: "Named DoH / DoT profiles",
-      value: namedProfiles.length > 0 ? namedProfiles.map(escapeControl).join(", ") : "None",
+      label: "Adoption",
+      value: <State tone={summary.adoptionTone}>{summary.adoptionLabel}</State>,
     },
+    {
+      label: summary.isActiveOnGateway ? "Default profile" : "Issued default profile",
+      value: ordinaryValue,
+    },
+    {
+      label: summary.isActiveOnGateway ? "Named DoH / DoT profiles" : "Issued named DoH / DoT profiles",
+      value: summary.namedLabels.length > 0 ? summary.namedLabels.map(escapeControl).join(", ") : "None",
+    },
+    ...(summary.namedRefusal
+      ? [{ label: "Named access refusal", value: escapeControl(summary.namedRefusal) }]
+      : []),
     ...(isGateway ? [{ label: "Scope", value: GATEWAY_OWN_TRAFFIC_SCOPE }] : []),
   ];
 
   return (
-    <Section title="Effective protection">
+    <Section title="Protection" action={<State tone={summary.statusTone}>{summary.statusLabel}</State>}>
+      {Boolean(statusError) && onRetryStatus && (
+        <ReadErrorNote
+          title={
+            edgeUnifi
+              ? "Showing last loaded gateway assignment status"
+              : "Could not load gateway assignment status"
+          }
+          prefix={edgeUnifi ? "Could not refresh gateway assignment status: " : ""}
+          error={statusError}
+          retrying={Boolean(statusRetrying)}
+          onRetry={onRetryStatus}
+        />
+      )}
+      {summary.warnings.map((w) => (
+        <Note key={`${w.title}:${w.detail}`} severity="warning" title={w.title}>
+          <p>{escapeControl(w.detail)}</p>
+        </Note>
+      ))}
       <FactList rows={rows} />
       {isGateway && <p>{GATEWAY_OWN_TRAFFIC_NOTE}</p>}
     </Section>
@@ -2407,8 +3276,22 @@ function EdgeOverviewBody({
         controller={controller}
         controllersQuery={controllersQuery}
         unifiStatusQuery={unifiStatusQuery}
+        profiles={profiles}
+        go={go}
       />
-      {gatewayDevice && <DeviceProtectionSection device={gatewayDevice} profiles={profiles} isGateway />}
+      {gatewayDevice && (
+        <DeviceProtectionSection
+          device={gatewayDevice}
+          profiles={profiles}
+          edgeUnifi={unifiStatus}
+          edgeOnline={edgeOnline}
+          statusLoading={unifiStatusQuery.isPending}
+          statusError={unifiStatusQuery.error}
+          statusRetrying={unifiStatusQuery.isFetching}
+          onRetryStatus={() => void unifiStatusQuery.refetch()}
+          isGateway
+        />
+      )}
       <UnifiWriteHistorySection
         writes={gatewayWrites}
         allWrites={allEdgeWrites}
@@ -2716,10 +3599,12 @@ function LiveEdgeInspector({
           key={`controller:${edgeId}`}
           edgeId={edgeId}
           controller={controller}
+          unifiStatus={unifiStatus}
           staleError={controllersQuery.error}
           retryingControllers={controllersQuery.isFetching}
           onReloadControllers={reloadControllers}
           onSaved={() => notify("UniFi controller saved")}
+          go={go}
         />
       );
     }
@@ -2948,13 +3833,22 @@ function LiveUnifiDeviceInspector({
   }
 
   const isGateway = Boolean(edgeRecord?.gateway_id && device.id === edgeRecord.gateway_id);
+  const gatewayLabel = escapeControl(edgeRecord?.name || edgeUnifi?.name || device.edge);
+  const adoptionTone = device.adoption === "adopted" ? "green" : "amber";
+  const adoptionLabel =
+    device.adoption === "adopted"
+      ? "Adopted"
+      : device.adoption === "pending"
+        ? "Pending adoption"
+        : "Adoption unverified";
   const overview = (
     <>
       <Identity
         icon={<DeviceArt device={{ name: title, model: device.model, is_gateway: Boolean(device.is_gateway) }} size={36} />}
         title={title}
       >
-        <State tone={device.connected ? "green" : "gray"}>{device.connected ? "Online" : "Offline"}</State>
+        <State tone={device.connected ? "green" : "gray"}>{device.connected ? "Online" : "Offline"}</State>{" "}
+        <State tone={adoptionTone}>{adoptionLabel}</State>
         {device.model && <> · {escapeControl(device.model)}</>}
       </Identity>
       {Boolean(devicesQuery.error) && (
@@ -2971,12 +3865,23 @@ function LiveUnifiDeviceInspector({
           rows={[
             { label: "MAC", value: <code>{escapeControl(device.mac ?? "—")}</code> },
             { label: "Addresses", value: (device.ips ?? []).length > 0 ? (device.ips ?? []).join(", ") : "—" },
-            { label: "Adoption", value: escapeControl(device.adoption ?? "unknown") },
+            { label: "Connection", value: device.connected ? "Online" : "Offline" },
+            { label: "Adoption", value: <State tone={adoptionTone}>{adoptionLabel}</State> },
             { label: "Last seen", value: relativeTime(device.last_seen) },
           ]}
         />
       </Section>
-      <DeviceProtectionSection device={device} profiles={profiles} isGateway={isGateway} />
+      <DeviceProtectionSection
+        device={device}
+        profiles={profiles}
+        edgeUnifi={edgeUnifi}
+        edgeOnline={edgeOnline}
+        statusLoading={unifiStatusQuery.isPending}
+        statusError={unifiStatusQuery.error}
+        statusRetrying={unifiStatusQuery.isFetching}
+        onRetryStatus={() => void unifiStatusQuery.refetch()}
+        isGateway={isGateway}
+      />
       <UnifiWriteHistorySection
         writes={deviceWrites}
         allWrites={allEdgeWrites}
@@ -2989,7 +3894,7 @@ function LiveUnifiDeviceInspector({
           go={go}
           page="unifi"
           id={device.edge}
-          label={escapeControl(device.edge)}
+          label={gatewayLabel}
           meta="Gateway"
           icon={<Router size={16} />}
         />
@@ -3001,6 +3906,31 @@ function LiveUnifiDeviceInspector({
   const deviceSettingsLoading = edgesQuery.isPending || unifiStatusQuery.isPending || writesQuery.isPending;
   const settings = (
     <div data-settings-loading={deviceSettingsLoading ? "true" : undefined}>
+      {Boolean(unifiStatusQuery.error) && (
+        <ReadErrorNote
+          title={
+            unifiStatusQuery.data !== undefined
+              ? "Showing last loaded gateway controller status"
+              : "Could not load gateway controller status"
+          }
+          prefix={unifiStatusQuery.data !== undefined ? "Could not refresh controller status: " : ""}
+          error={unifiStatusQuery.error}
+          retrying={unifiStatusQuery.isFetching}
+          onRetry={() => void unifiStatusQuery.refetch()}
+        />
+      )}
+      {device.adoption !== "adopted" && (
+        <Note
+          severity="warning"
+          title={device.adoption === "pending" ? "Pending adoption" : "Adoption unverified"}
+        >
+          <p>
+            {device.adoption === "pending"
+              ? "This equipment is pending adoption in UniFi. Picket refuses DNS for it until adoption completes."
+              : "UniFi did not confirm this equipment’s adoption state. Picket refuses DNS until adoption is verified."}
+          </p>
+        </Note>
+      )}
       <UnifiProfileAssignmentSection
         key={`dev-profiles:${deviceScopeKey}`}
         kind="device"

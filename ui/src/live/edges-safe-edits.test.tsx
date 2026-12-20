@@ -407,7 +407,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
       let edgeRev = "e-rev-1";
       let failResolvedRead = false;
       let edgePutMode: "ok" | "500" | "409" | "hold" = "ok";
-      let releaseEdgePut: (() => void) | null = null;
+      const edgePutGate: { release: (() => void) | null } = { release: null };
       let edgePutCount = 0;
 
       let controller: ControllerView = makeController({ url: "https://198.51.100.2", generation: "gen-1", updated_at: T0 });
@@ -451,7 +451,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
             edgePutCount += 1;
             if (edgePutMode === "hold") {
               await new Promise<void>((resolve) => {
-                releaseEdgePut = resolve;
+                edgePutGate.release = resolve;
               });
             }
             if (edgePutMode === "500") {
@@ -551,7 +551,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
       fireEvent.click(within(gwSection).getByRole("button", { name: "Save mine over it" }));
       expect(edgePutCount).toBe(beforeHold + 1);
       edgePutMode = "ok";
-      releaseEdgePut?.();
+      edgePutGate.release?.();
       expect(await screen.findByText("Gateway settings saved")).toBeInTheDocument();
       expect(edgeStored.cache).toEqual({ size_mib: 32 });
 
@@ -576,6 +576,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
       const urlInput = within(ctlSection).getByLabelText("Console URL");
       fireEvent.change(urlInput, { target: { value: "https://198.51.100.3" } });
       fireEvent.click(within(ctlSection).getByRole("button", { name: "Save controller" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Replace controller" }));
       expect(await within(ctlSection).findByText("Controller changed elsewhere")).toBeInTheDocument();
 
       fireEvent.change(urlInput, { target: { value: "   " } });
@@ -587,12 +588,16 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
       fireEvent.change(urlInput, { target: { value: "https://198.51.100.3" } });
       controllerPutMode = "500";
       fireEvent.click(within(ctlSection).getByRole("button", { name: "Save mine over it" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Replace controller" }));
+      // Overwrite fetches latest controller (gen-2) and prompts replacement confirmation against latest.
+      fireEvent.click(await screen.findByRole("button", { name: "Replace controller" }));
       expect(await within(ctlSection).findByText(/Controller write failed/i)).toBeInTheDocument();
       expect(urlInput).toHaveValue("https://198.51.100.3");
 
       // Second conflict on overwrite.
       controllerPutMode = "409";
       fireEvent.click(within(ctlSection).getByRole("button", { name: "Save mine over it" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Replace controller" }));
       expect(await within(ctlSection).findByText("Controller changed elsewhere")).toBeInTheDocument();
 
       // Failed Reload keeps draft; successful Reload loads latest controller from Core.
@@ -609,6 +614,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
       controllerPutMode = "ok";
       fireEvent.change(urlInput, { target: { value: "https://198.51.100.4" } });
       fireEvent.click(within(ctlSection).getByRole("button", { name: "Save controller" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Replace controller" }));
       expect(await screen.findByText("UniFi controller saved")).toBeInTheDocument();
 
       expect(unhandled).toEqual([]);
