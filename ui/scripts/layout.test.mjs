@@ -3731,6 +3731,16 @@ test("provider Files keeps selections across pages and tabs after a failed save"
   assert.ok(await last.isChecked());
 });
 
+test("demo direct creation links focus the first form input", async (t) => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  page.setDefaultTimeout(5_000);
+  await page.goto(demoURL + "#new/profiles");
+  await page.waitForFunction(() => document.querySelector("aside.inspector input")?.matches(":focus"));
+  await page.keyboard.type("Work");
+  assert.equal(await page.locator("aside.inspector input").first().inputValue(), "Work");
+});
+
 for (const app of ["live", "demo"]) {
   test(`${app} keyboard users can skip navigation without changing the route`, async (t) => {
     for (const width of [1280, 320]) {

@@ -1033,16 +1033,15 @@ function App() {
   const initialLoad = useRef(true);
   useEffect(() => {
     document.title = (signedOut ? "Signed out" : pages[page]) + " · Picket";
-    // Leave the first Tab for Skip to content on a direct link. Focus the panel on navigation.
-    if (initialLoad.current) {
-      initialLoad.current = false;
-      return;
-    }
     if (panel.current) {
       panel.current.scrollTop = 0;
       if (create) panel.current.querySelector("input")?.focus();
-      else panel.current.querySelector<HTMLButtonElement>('[aria-label="Close details"]')?.focus({ preventScroll: true });
+      // Leave the first Tab for Skip to content on direct detail links.
+      else if (!initialLoad.current) {
+        panel.current.querySelector<HTMLButtonElement>('[aria-label="Close details"]')?.focus({ preventScroll: true });
+      }
     }
+    initialLoad.current = false;
   }, [id, page, signedOut, create, coverage]);
   useEffect(() => {
     if (panel.current) {
