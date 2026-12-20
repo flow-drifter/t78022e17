@@ -312,6 +312,7 @@ export function useRotateLanca() {
       void qc.invalidateQueries({ queryKey: qk.settings });
       void qc.invalidateQueries({ queryKey: qk.issues });
       void qc.invalidateQueries({ queryKey: qk.identity });
+      void qc.invalidateQueries({ queryKey: qk.attention });
     },
   });
 }
@@ -383,6 +384,7 @@ export function useSaveSecret() {
       void qc.invalidateQueries({ queryKey: ["references"] });
       void qc.invalidateQueries({ queryKey: ["unifi"] });
       void qc.invalidateQueries({ queryKey: qk.issues });
+      void qc.invalidateQueries({ queryKey: qk.attention });
       void qc.invalidateQueries({ queryKey: qk.config("proxies") });
       void qc.invalidateQueries({ queryKey: qk.config("sqs-queues") });
     },
@@ -402,6 +404,7 @@ export function useDeleteSecret() {
       void qc.invalidateQueries({ queryKey: ["references"] });
       void qc.invalidateQueries({ queryKey: ["unifi"] });
       void qc.invalidateQueries({ queryKey: qk.issues });
+      void qc.invalidateQueries({ queryKey: qk.attention });
     },
   });
 }

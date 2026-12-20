@@ -240,4 +240,203 @@ describe("summarizeBackgroundQueues", () => {
     expect(idle.heavyWaiting).toBe(0);
     expect(idle.heavyRunning).toBe(false);
   });
+
+  it("flags invalid_credentials as immediate critical intervention and includes the row in attentionRows", () => {
+    const queues: QueueRow[] = [
+      row({
+        id: "lookup",
+        name: "Async lookups",
+        lane: "light",
+        delayed: 2,
+        status: { state: "waiting", waiting_reason: "invalid_credentials" },
+      }),
+    ];
+
+    const summary = summarizeBackgroundQueues(queues, null, []);
+    const lookupRow = summary.rows.find((r) => r.id === "lookup")!;
+
+    expect(lookupRow.waitingReason).toBe("invalid_credentials");
+    expect(lookupRow.statusLabel).toBe("Invalid credentials");
+    expect(lookupRow.tone).toBe("critical");
+    expect(lookupRow.needsIntervention).toBe(true);
+    expect(lookupRow.interventionReasons).toEqual(["Invalid credentials"]);
+    expect(summary.tone).toBe("critical");
+    expect(summary.attentionRows.map((r) => r.id)).toEqual(["lookup"]);
+  });
+
+  it("attaches open lookup_provider_auth_failed alerts to the lookup row and marks intervention", () => {
+    const queues: QueueRow[] = [
+      row({
+        id: "lookup",
+        name: "Async lookups",
+        lane: "light",
+        status: { state: "idle", waiting_reason: null },
+      }),
+      row({
+        id: "dnssec",
+        name: "DNSSEC validation",
+        lane: "light",
+        status: { state: "idle", waiting_reason: null },
+      }),
+    ];
+    const authAlert = {
+      id: 91,
+      kind: "lookup_provider_auth_failed",
+      state: "open" as const,
+      severity: "warning" as const,
+      title: "Lookup provider rejected credentials",
+    };
+
+    const summary = summarizeBackgroundQueues(queues, null, [authAlert]);
+    const lookupRow = summary.rows.find((r) => r.id === "lookup")!;
+
+    expect(lookupRow.alerts).toEqual([authAlert]);
+    expect(lookupRow.needsIntervention).toBe(true);
+    expect(lookupRow.tone).toBe("warning");
+    expect(summary.relatedAlerts).toEqual([authAlert]);
+    expect(summary.attentionRows.map((r) => r.id)).toEqual(["lookup"]);
+    expect(summary.tone).toBe("warning");
+    expect(summary.rows.find((r) => r.id === "dnssec")?.alerts).toEqual([]);
+  });
+
+  it("attaches open crosscheck_paused alerts to the crosscheck row and marks intervention", () => {
+    const queues: QueueRow[] = [
+      row({
+        id: "crosscheck",
+        name: "Cross-check",
+        lane: "light",
+        status: { state: "waiting", waiting_reason: "disabled" },
+      }),
+    ];
+    const pausedAlert = {
+      id: 92,
+      kind: "crosscheck_paused",
+      state: "open" as const,
+      severity: "warning" as const,
+      title: "Independent DNS checks paused",
+    };
+
+    const summary = summarizeBackgroundQueues(queues, null, [pausedAlert]);
+    const crosscheckRow = summary.rows.find((r) => r.id === "crosscheck")!;
+
+    expect(crosscheckRow.alerts).toEqual([pausedAlert]);
+    expect(crosscheckRow.needsIntervention).toBe(true);
+    expect(crosscheckRow.tone).toBe("warning");
+    expect(summary.relatedAlerts).toEqual([pausedAlert]);
+    expect(summary.attentionRows.map((r) => r.id)).toEqual(["crosscheck"]);
+    expect(summary.tone).toBe("warning");
+  });
+
+  it("returns to ok with no attentionRows once waiting_reason clears and related alerts resolve", () => {
+    const unhealthy = summarizeBackgroundQueues(
+      [
+        row({
+          id: "lookup",
+          name: "Async lookups",
+          lane: "light",
+          delayed: 2,
+          status: { state: "waiting", waiting_reason: "invalid_credentials" },
+        }),
+        row({
+          id: "crosscheck",
+          name: "Cross-check",
+          lane: "light",
+          status: { state: "idle", waiting_reason: null },
+        }),
+      ],
+      null,
+      [
+        { id: 91, kind: "lookup_provider_auth_failed", state: "open", severity: "warning", title: "Auth failed" },
+        { id: 92, kind: "crosscheck_paused", state: "open", severity: "warning", title: "Paused" },
+      ],
+    );
+    expect(unhealthy.tone).toBe("critical");
+    expect(unhealthy.attentionRows.map((r) => r.id)).toEqual(["lookup", "crosscheck"]);
+
+    const recovered = summarizeBackgroundQueues(
+      [
+        row({
+          id: "lookup",
+          name: "Async lookups",
+          lane: "light",
+          status: { state: "idle", waiting_reason: null },
+        }),
+        row({
+          id: "crosscheck",
+          name: "Cross-check",
+          lane: "light",
+          status: { state: "idle", waiting_reason: null },
+        }),
+      ],
+      null,
+      [
+        { id: 91, kind: "lookup_provider_auth_failed", state: "resolved", severity: "warning", title: "Auth failed" },
+        { id: 92, kind: "crosscheck_paused", state: "resolved", severity: "warning", title: "Paused" },
+      ],
+    );
+
+    expect(recovered.tone).toBe("ok");
+    expect(recovered.attentionRows).toEqual([]);
+    expect(recovered.relatedAlerts).toEqual([]);
+    for (const r of recovered.rows) {
+      expect(r.tone).toBe("ok");
+      expect(r.needsIntervention).toBe(false);
+      expect(r.interventionReasons).toEqual([]);
+      expect(r.alerts).toEqual([]);
+    }
+  });
+
+  it("keeps benign waits and throttling ok without intervention, and delayed-alert gates warning without premature intervention", () => {
+    const benignReasons = [
+      "rate_limited",
+      "provider_busy",
+      "retry_backoff",
+      "lane_full",
+      "scheduled",
+      "disabled",
+      "not_configured",
+    ] as const;
+
+    const benignSummary = summarizeBackgroundQueues(
+      benignReasons.map((reason, idx) =>
+        row({
+          id: `q-${idx}`,
+          name: `Queue ${idx}`,
+          lane: "light",
+          delayed: 1,
+          status: { state: "waiting", waiting_reason: reason },
+        }),
+      ),
+      null,
+      [],
+    );
+
+    expect(benignSummary.tone).toBe("ok");
+    expect(benignSummary.attentionRows).toEqual([]);
+    for (const r of benignSummary.rows) {
+      expect(r.tone, r.waitingReason ?? "").toBe("ok");
+      expect(r.needsIntervention, r.waitingReason ?? "").toBe(false);
+    }
+
+    const gateSummary = summarizeBackgroundQueues(
+      (["circuit_open", "upstream_unreachable"] as const).map((reason, idx) =>
+        row({
+          id: `gate-${idx}`,
+          name: `Gate ${idx}`,
+          lane: "light",
+          delayed: 1,
+          status: { state: "waiting", waiting_reason: reason },
+        }),
+      ),
+      null,
+      [],
+    );
+
+    expect(gateSummary.tone).toBe("warning");
+    expect(gateSummary.attentionRows).toEqual([]);
+    for (const r of gateSummary.rows) {
+      expect(r.tone, r.waitingReason ?? "").toBe("warning");
+      expect(r.needsIntervention, r.waitingReason ?? "").toBe(false);
+    }
+  });
 });

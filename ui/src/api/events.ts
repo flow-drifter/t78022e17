@@ -246,6 +246,7 @@ function field(data: unknown, key: string): string | undefined {
 const EVENT_KEPT: readonly (readonly unknown[])[] = [
   ["logs", "item"],
   ["alerts"],
+  qk.attention,
   ["feeds"],
   ["feed-providers"],
   qk.config("feeds"),
@@ -323,9 +324,12 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       inv(["lookup-providers"]);
       inv(["allow-grants"]);
       inv(qk.settings);
+      inv(qk.attention);
+      inv(["queues"]);
       break;
     case "edge_status": {
       inv(qk.edges);
+      inv(qk.attention);
       inv(["unifi", "status"]);
       inv(["lookup-providers"]);
       inv(["upstreams"]);
@@ -451,6 +455,8 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       inv(qk.review);
       inv(qk.config("feeds"));
       inv(qk.config("feed-providers"));
+      inv(qk.attention);
+      inv(["queues"]);
       break;
     }
     case "bundle_version":

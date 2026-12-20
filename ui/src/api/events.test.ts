@@ -21,14 +21,14 @@ describe("UI WebSocket events (api.md §7)", () => {
     const spy = vi.spyOn(qc, "invalidateQueries");
     const keys = () => spy.mock.calls.map((c) => JSON.stringify((c[0] as { queryKey?: unknown } | undefined)?.queryKey ?? null));
     applyEvent(qc, { type: "edge_status", data: { edge: "e1", event: "heartbeat" } });
-    expect(keys()).toEqual(expect.arrayContaining(['["edges"]', '["edges","e1","status"]']));
+    expect(keys()).toEqual(expect.arrayContaining(['["edges"]', '["edges","e1","status"]', '["attention"]']));
     spy.mockClear();
     applyEvent(qc, feedRunFrame([{ feed: "f", run: 1 }]));
-    expect(keys()).toEqual(expect.arrayContaining(['["feeds"]', '["feed-providers"]']));
+    expect(keys()).toEqual(expect.arrayContaining(['["feeds"]', '["feed-providers"]', '["attention"]', '["queues"]']));
     spy.mockClear();
     applyEvent(qc, { type: "alert", data: { alerts: [], alerts_truncated: false, changes: 1 } });
     // An open public-suffix list follows its grouped warning (#49).
-    expect(keys()).toEqual(expect.arrayContaining(['["alerts"]', '["bundlePublicSuffixes"]']));
+    expect(keys()).toEqual(expect.arrayContaining(['["alerts"]', '["bundlePublicSuffixes"]', '["attention"]', '["queues"]']));
     spy.mockClear();
     applyEvent(qc, { type: "bundle_version", data: { bundle: "b" } });
     expect(keys()).toEqual(expect.arrayContaining(['["bundles"]', '["bundlePublicSuffixes"]', '["browser-lists"]']));
@@ -36,6 +36,8 @@ describe("UI WebSocket events (api.md §7)", () => {
     expect(keptByEvents(["bundlePublicSuffixes", "b", "f"])).toBe(true);
     // A suffix's further rules (issue 115) sit under the same key, so they follow too.
     expect(keptByEvents(["bundlePublicSuffixes", "b", "f", "rules", "co.uk", "c1"])).toBe(true);
+    expect(keptByEvents(["attention"])).toBe(true);
+    expect(keptByEvents(["queues", "2026-12-19T00:00:00Z", "2026-12-19T01:00:00Z"])).toBe(true);
     spy.mockClear();
     applyEvent(qc, { type: "lagged", data: { missed: 3 } });
     // Everything, and (round 3, W7) closed editors' manual files marked stale.

@@ -14,7 +14,7 @@ import { Dialog } from "@base-ui/react/dialog";
 import { ArrowLeft, Search, X } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
 import type { ConnectionState } from "@/api/events";
-import { useAllAlerts, useOpenAlerts } from "@/api/queries/alerts";
+import { useAllAlerts, useAttention, useOpenAlerts } from "@/api/queries/alerts";
 import { useSecrets, useSettings } from "@/api/queries/core";
 import { useEdges, usePendingEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
@@ -1365,6 +1365,19 @@ function LiveAuthenticatedShell({
   const activeAlerts = openAlertsQuery.data?.length ?? 0;
   const pendingEdgesQuery = usePendingEdges(30_000, signedIn);
   const pendingKeys = pendingEdgesQuery.data?.length ?? 0;
+  const attentionQuery = useAttention({ enabled: signedIn, refetchInterval: 30_000 });
+  const navCounts = useMemo<Partial<Record<Page, number>>>(() => {
+    const attention = attentionQuery.data;
+    if (!attention) return {};
+    const configIssues = attention.waiting.config_errors + attention.waiting.config_warnings;
+    const filesForReview = attention.counts.by_kind["feed_added"] ?? 0;
+    return {
+      ...(filesForReview > 0 ? { providers: filesForReview } : {}),
+      ...(attention.waiting.edges_pending > 0 ? { unifi: attention.waiting.edges_pending } : {}),
+      ...(attention.waiting.secrets_empty > 0 ? { secrets: attention.waiting.secrets_empty } : {}),
+      ...(configIssues > 0 ? { settings: configIssues } : {}),
+    };
+  }, [attentionQuery.data]);
 
   const { page, id, notFound } = route;
   const tab = route.tab ?? "Overview";
@@ -1426,6 +1439,7 @@ function LiveAuthenticatedShell({
       go={go}
       activeAlerts={activeAlerts}
       pendingKeys={pendingKeys}
+      navCounts={navCounts}
       version={identity?.version ?? ""}
       userLabel={userLabel}
       theme={theme}

@@ -11,6 +11,18 @@ import { pagesLoaded } from "./paged";
 export function invalidateAlerts(qc: QueryClient) {
   void qc.invalidateQueries({ queryKey: ["alerts"], predicate: (q) => pagesLoaded(q) <= 1 });
   void qc.invalidateQueries({ queryKey: ["alerts"], predicate: (q) => pagesLoaded(q) > 1, refetchType: "none" });
+  void qc.invalidateQueries({ queryKey: qk.attention });
+}
+
+/** What needs attention now (`GET /api/ui/v1/attention`): grouped open alerts, waiting counts, watched conditions, and exact counts. */
+export function useAttention(opts: { enabled?: boolean; refetchInterval?: number | false } = {}) {
+  return useQuery({
+    queryKey: qk.attention,
+    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/attention", { signal })),
+    enabled: opts.enabled ?? true,
+    refetchInterval: opts.refetchInterval,
+    refetchIntervalInBackground: false,
+  });
 }
 
 /** `GET alerts` filters, typed by core's OpenAPI document. */
@@ -124,6 +136,7 @@ export function useAlertMutation<V>(fn: (v: V) => Promise<unknown>) {
     mutationFn: fn,
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["alerts"] });
+      void qc.invalidateQueries({ queryKey: qk.attention });
       void qc.invalidateQueries({ queryKey: qk.review });
     },
   });

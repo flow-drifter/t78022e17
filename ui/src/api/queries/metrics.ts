@@ -123,6 +123,7 @@ export function useQueues(
       ),
     enabled: opts.enabled ?? true,
     refetchInterval: opts.refetchInterval,
+    refetchIntervalInBackground: false,
     placeholderData: opts.keepPrevious ? keepPreviousData : undefined,
   });
 }
