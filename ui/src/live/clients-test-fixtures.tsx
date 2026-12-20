@@ -163,7 +163,7 @@ export function makeClientRoutes(opts: {
   allows?: (c: Call) => unknown;
   grants?: (c: Call) => unknown;
   edges?: Array<{ id: string; name: string; gateway_id?: string | null; online?: boolean }>;
-  refuses?: { clients?: boolean; seen?: boolean; status?: boolean; writes?: boolean; profiles?: boolean };
+  refuses?: { clients?: boolean; devices?: boolean; seen?: boolean; status?: boolean; writes?: boolean; profiles?: boolean };
   extra?: Route[];
 }): Route[] {
   const edges = (opts.edges ?? [{ id: "e1", name: "Office gateway", gateway_id: "gw-1", online: true }]).map((e) => ({
@@ -179,7 +179,7 @@ export function makeClientRoutes(opts: {
   ];
   return [
     { method: "GET", path: "/unifi/clients", refuses: opts.refuses?.clients, body: opts.clients ?? (() => []) },
-    { method: "GET", path: "/unifi/devices", body: opts.unifiDevices ?? (() => []) },
+    { method: "GET", path: "/unifi/devices", refuses: opts.refuses?.devices, body: opts.unifiDevices ?? (() => []) },
     {
       method: "GET",
       path: "/devices",

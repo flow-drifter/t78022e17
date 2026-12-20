@@ -106,7 +106,8 @@ function inventoryRefreshFilter(edge: string) {
 function findErroredActiveInventoryQuery(qc: QueryClient, edge: string): unknown {
   const activeQueries = qc.getQueryCache().findAll({ ...inventoryRefreshFilter(edge), type: "active" });
   const failed = activeQueries.find((q) => q.state.status === "error");
-  return failed ? (failed.state.error ?? new Error("Failed to refresh controller inventory.")) : null;
+  if (!failed) return null;
+  return failed.state.error ?? new Error("Failed to refresh controller inventory.");
 }
 
 async function settleActivePromises(queries: readonly Query[]): Promise<void> {
@@ -127,7 +128,8 @@ async function refreshConfirmedInventory(qc: QueryClient, edge: string): Promise
   await qc.refetchQueries({ ...filter, type: "active" });
   await settleActivePromises(activeQueries);
   const failed = activeQueries.find((q) => q.state.status === "error");
-  return failed ? (failed.state.error ?? new Error("Failed to refresh controller inventory.")) : null;
+  if (!failed) return null;
+  return failed.state.error ?? new Error("Failed to refresh controller inventory.");
 }
 
 function shouldAdoptObservedWrite(
@@ -467,11 +469,6 @@ export interface ClientNetworkInheritanceContext {
   onRetry?: () => void;
 }
 
-export interface ProfileOverrideDraft {
-  profile: string;
-  allowed: string[];
-}
-
 interface ProfileDraft {
   profile: string;
   allowed: string[];
@@ -675,7 +672,10 @@ function useInventoryChangeSync(opts: {
   if (opts.hasDraft && (generationChanged || !opts.inFlight)) {
     opts.onDraftReset(opts.changedNotice);
   }
-  if (opts.acceptedGeneration && (opts.acceptedGeneration !== opts.generation || !opts.inFlight)) {
+  if (
+    opts.acceptedGeneration &&
+    (opts.acceptedGeneration !== opts.generation || !opts.inFlight)
+  ) {
     opts.onClearAccepted();
   }
 }
@@ -881,7 +881,17 @@ function ClientNetworkInheritanceNote({
     context.additionalProfiles.length > 0
       ? context.additionalProfiles.map((id) => formatProfileDisplayName(profiles, id)).join(", ")
       : "None";
-  const directOverride = Boolean(selectedProfile && selectedProfile !== CONFLICT_PROFILE);
+  const isConflict = selectedProfile === CONFLICT_PROFILE;
+  const directOverride = Boolean(selectedProfile && !isConflict);
+  let inheritanceDetail =
+    "While inheriting Network default, any checked Picket:Allow:* profiles below are added on top of the network’s permitted named profiles. Choosing a direct profile or None replaces both the network default and network additional profiles.";
+  if (isConflict) {
+    inheritanceDetail =
+      "Conflicting direct default groups currently prevent inheriting the network’s default and additional named profiles. Choose one default profile, None, or Network default to resolve.";
+  } else if (directOverride) {
+    inheritanceDetail =
+      "This direct client override replaces the network’s default profile and the network’s additional named profiles. Only the direct default and explicit client Picket:Allow:* permissions below apply.";
+  }
   return (
     <Note title={`Inherited from ${escapeControl(context.networkName)}`}>
       <FactList
@@ -890,11 +900,7 @@ function ClientNetworkInheritanceNote({
           { label: "Network additional named profiles", value: additionalLabel },
         ]}
       />
-      <p>
-        {directOverride
-          ? "This direct client override replaces the network’s default profile and the network’s additional named profiles. Only the direct default and explicit client Picket:Allow:* permissions below apply."
-          : "While inheriting Network default, any checked Picket:Allow:* profiles below are added on top of the network’s permitted named profiles. Choosing a direct profile or None replaces both the network default and network additional profiles."}
-      </p>
+      <p>{inheritanceDetail}</p>
     </Note>
   );
 }
@@ -1075,7 +1081,7 @@ export function UnifiProfileAssignmentSection({
   edgeOnline,
   networkContext,
   overridesOnly = false,
-  onDraftOverrideChange,
+  onOverrideCountChange,
   onShowAllSettings,
 }: Readonly<{
   kind: "client" | "device";
@@ -1105,7 +1111,7 @@ export function UnifiProfileAssignmentSection({
   edgeOnline?: boolean;
   networkContext?: ClientNetworkInheritanceContext;
   overridesOnly?: boolean;
-  onDraftOverrideChange?: (draft: ProfileOverrideDraft | null) => void;
+  onOverrideCountChange?: (count: number) => void;
   onShowAllSettings?: () => void;
 }>) {
   const qc = useQueryClient();
@@ -1133,9 +1139,6 @@ export function UnifiProfileAssignmentSection({
   const activeReceipt = pickActiveReceipt(tracked.resolved, existingInFlight, writes, edgeUnifi, edgeOnline);
   const inFlight = Boolean(activeReceipt?.classified.inFlight);
 
-  useEffect(() => {
-    onDraftOverrideChange?.(draft);
-  }, [draft, onDraftOverrideChange]);
   useInventoryChangeSync({
     sourceKey,
     matchesAccepted: isProfileAcceptedMatch(accepted, generation, savedDefault, savedAllowedNorm),
@@ -1192,9 +1195,16 @@ export function UnifiProfileAssignmentSection({
   const dirty = isProfileDraftDirty(draft, selectedProfile, selectedAllowed, baseline);
   const profileOptions = buildProfileOptions(kind, selectedProfile, profiles);
 
-  const showDefaultField = !overridesOnly || selectedProfile !== "" || baseline.profile !== "" || hasDefaultConflict;
-  const showAllowedField = !overridesOnly || selectedAllowed.length > 0 || baseline.allowed.length > 0;
+  const hasDefaultOverride = selectedProfile !== "" || baseline.profile !== "" || hasDefaultConflict;
+  const hasAllowedOverride = selectedAllowed.length > 0 || baseline.allowed.length > 0;
+  const overrideCount = (selectedProfile !== "" ? 1 : 0) + (selectedAllowed.length > 0 ? 1 : 0);
+  const showDefaultField = !overridesOnly || hasDefaultOverride;
+  const showAllowedField = !overridesOnly || hasAllowedOverride;
   const hideAllOverrideRows = overridesOnly && !showDefaultField && !showAllowedField && !dirty;
+
+  useEffect(() => {
+    onOverrideCountChange?.(overrideCount);
+  }, [overrideCount, onOverrideCountChange]);
 
   function handleRefreshSync() {
     if (onRetryProfiles) onRetryProfiles();

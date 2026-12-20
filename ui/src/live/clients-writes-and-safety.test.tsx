@@ -84,6 +84,9 @@ describe("Client writes reconciliation, safety guards, and effective inheritance
     expect(aliasInput).toBeDisabled();
     expect(api.calls.filter((c) => c.method === "GET" && c.path === "/unifi/clients").length).toBe(clientReadsBefore);
 
+    // Seed a cached inventory entry for e2 in the same QueryClient to prove e1's refresh leaves e2 untouched.
+    first.qc.setQueryData(["unifi", "clients", "e2"], [c2]);
+
     // Complete-read confirmation arrives on writes query ONLY; simulated readback failure blocks editing with Retry.
     failClientRefresh = true;
     c1 = makeClient({ id: "c1", edge: "e1", mac: mac1, name: "Studio Laptop" });
@@ -103,6 +106,7 @@ describe("Client writes reconciliation, safety guards, and effective inheritance
     expect(await within(settings).findByText("Could not refresh controller inventory")).toBeInTheDocument();
     expect(within(settings).getByText("Awaiting gateway activation")).toBeInTheDocument();
     expect(aliasInput).toBeDisabled();
+    expect(first.qc.getQueryState(["unifi", "clients", "e2"])?.isInvalidated).toBe(false);
 
     // Retrying inventory refresh reconciles list, Overview, and Settings while preserving the unrelated profile draft.
     failClientRefresh = false;

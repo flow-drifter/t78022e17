@@ -125,10 +125,45 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     clientsFail = true;
     clientsGate.resolve();
     expect(await screen.findByText("Could not load UniFi client inventory")).toBeInTheDocument();
+    expect(screen.queryByText("No client devices seen yet.")).not.toBeInTheDocument();
     clientsFail = false;
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByRole("link", { name: "Studio Mac" })).toBeInTheDocument();
     orderView.unmount();
+
+    // 1b. Unavailable /unifi/devices warns that equipment may appear as observed clients and recovers via Retry (#1255).
+    let devicesFail = true;
+    mockApi(
+      makeClientRoutes({
+        unifiDevices: () =>
+          devicesFail
+            ? reply(503, { error: { code: "unavailable", message: "Equipment list unavailable" } })
+            : [makeDevice({ id: "ap-9", mac: "02:00:00:00:00:99", name: "Hallway AP", type: "uap" })],
+        seen: () => ({
+          items: [
+            makeSeen({
+              edge: "e1",
+              key: "02:00:00:00:00:99",
+              mac: "02:00:00:00:00:99",
+              id: "ap-9",
+              addresses: ["192.0.2.99"],
+              queries: 5,
+            }),
+          ],
+          next_cursor: null,
+          total: 1,
+          complete: true,
+        }),
+        refuses: { devices: true },
+      }),
+    );
+    const equipView = renderLive("/clients");
+    expect(await screen.findByText("UniFi equipment list unavailable")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "02:00:00:00:00:99" })).toBeInTheDocument();
+    devicesFail = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.queryByRole("link", { name: "02:00:00:00:00:99" })).not.toBeInTheDocument());
+    equipView.unmount();
 
     // 2. Expired observed-client deep link (422 range_not_retained) falls back to retained lookup and resolves!
     const retainedClient = makeSeen({
@@ -156,7 +191,7 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     expect(await within(expiredOv).findByRole("heading", { name: "Legacy Printer" })).toBeInTheDocument();
     expiredView.unmount();
 
-    // 3. Offline gateway + stale controller snapshot + pending assignment show distinct notices while keeping record usable.
+    // 3. Offline gateway + stale controller snapshot + pending assignment, plus active status with stale data.
     mockApi(
       makeClientRoutes({
         edges: [{ id: "e1", name: "Office gateway", gateway_id: "gw-1", online: false }],
@@ -179,6 +214,28 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     expect(within(ov).getByText("Assignment pending gateway activation")).toBeInTheDocument();
     expect(within(ov).getByRole("heading", { name: "Studio Mac" })).toBeInTheDocument();
     statusView.unmount();
+
+    mockApi(
+      makeClientRoutes({
+        edges: [{ id: "e1", name: "Office gateway", gateway_id: "gw-1", online: true }],
+        clients: () => [makeClient({ id: "c1", name: "Studio Mac" })],
+        status: () => ({
+          edges: [
+            makeEdgeStatus({
+              ready: false,
+              state: "active",
+              site: { id: "site-1", name: "Default", freshness: "stale", observed_at: T0 },
+            }),
+          ],
+        }),
+      }),
+    );
+    const activeStaleView = renderLive("/clients/e1%7Cc1");
+    const activeStaleOv = await findPanel("Overview");
+    expect(await within(activeStaleOv).findByText("Stale controller snapshot")).toBeInTheDocument();
+    expect(within(activeStaleOv).queryByText("Gateway offline")).not.toBeInTheDocument();
+    expect(within(activeStaleOv).getByRole("heading", { name: "Studio Mac" })).toBeInTheDocument();
+    activeStaleView.unmount();
   });
 
   it("renders directly addressable Activity tab with Profiles used, Observed protection history, and address-scoped fallback (#1256, #1259)", async () => {
@@ -318,11 +375,70 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
       state: "requested",
     };
 
+    const madeSubdomainsGrant: AllowGrant = {
+      edge: "e1",
+      id: "a-dns-1",
+      record: "rec-dns-1",
+      device: "02:00:00:00:01:01",
+      device_id: "c1",
+      source_addr: "192.0.2.20",
+      target: "docs.example.org",
+      subdomains: true,
+      profile: "kids",
+      requested_at: T0,
+      expires_at: T_FUT,
+      state: "made",
+      allow_state: "active",
+    };
+    const extAllow: TempAllowView = {
+      edge: "e1",
+      allow_id: "a-ext-1",
+      device: "02:00:00:00:01:01",
+      device_id: "c1",
+      source_addr: "192.0.2.20",
+      kind: "dns",
+      target: "cdn.example.org",
+      profile: "kids",
+      created_at: T0,
+      expires_at: T_FUT,
+      state: "active",
+      revoke_pending: false,
+    };
+    const historicalIpOnlyAllow: TempAllowView = {
+      edge: "e1",
+      allow_id: "a-ip-shared",
+      device: null,
+      device_id: null,
+      source_addr: "192.0.2.55",
+      kind: "dns",
+      target: "other-host.example",
+      profile: "home",
+      created_at: T0,
+      expires_at: T_FUT,
+      state: "active",
+      revoke_pending: false,
+    };
+
     let activeList: TempAllowView[] = [];
+    let grantsList: AllowGrant[] = [pendingGrant];
     let truncateAllows = false;
     mockApi(
       makeClientRoutes({
         clients: () => [makeClient({ id: "c1", name: "Workstation" })],
+        seen: () => ({
+          items: [
+            makeSeen({
+              edge: "e1",
+              key: "02:00:00:00:09:55",
+              mac: "02:00:00:00:09:55",
+              addresses: ["192.0.2.55"],
+              queries: 3,
+            }),
+          ],
+          next_cursor: null,
+          total: 1,
+          complete: true,
+        }),
         allows: (c: Call) => {
           if (truncateAllows) {
             const raw = c.query.get("cursor");
@@ -332,7 +448,7 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
           }
           return { items: activeList, next_cursor: null };
         },
-        grants: () => ({ items: [pendingGrant], next_cursor: null }),
+        grants: () => ({ items: grantsList, next_cursor: null }),
         extra: [
           {
             method: "POST",
@@ -353,32 +469,41 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     expect(within(row).getByText("1 pending")).toBeInTheDocument();
     zeroActiveView.unmount();
 
-    // 2. With active DNS + IP allows + pagination truncation: confirmation required, DNS links to Queries, IP does not.
-    activeList = [dnsAllow, ipAllow];
+    // 2. With active DNS (matching subdomains grant) + extension DNS (unreported scope) + IP allow + truncation:
+    activeList = [dnsAllow, extAllow, ipAllow, historicalIpOnlyAllow];
+    grantsList = [pendingGrant, madeSubdomainsGrant];
     truncateAllows = true;
     const view = renderLive("/clients/e1%7Cc1");
     const ov = await findPanel("Overview");
     expect(await within(ov).findByText("Temporary access results truncated")).toBeInTheDocument();
     expect(within(ov).getByText("docs.example.org")).toBeInTheDocument();
+    expect(within(ov).getByText("cdn.example.org")).toBeInTheDocument();
     expect(within(ov).getByText("198.51.100.10")).toBeInTheDocument();
     expect(within(ov).getAllByText("Kids").length).toBeGreaterThanOrEqual(1);
 
-    // Open in Queries link carries exact client + qname filters for DNS target; IP card has no Open in Queries link.
+    // Matching grant with subdomains: true carries match=suffix and "Target and subdomains" in Revoke dialog.
     const dnsCard = within(ov).getByText("docs.example.org").closest<HTMLElement>(".live-card")!;
+    const extCard = within(ov).getByText("cdn.example.org").closest<HTMLElement>(".live-card")!;
     const ipCard = within(ov).getByText("198.51.100.10").closest<HTMLElement>(".live-card")!;
     const queryLink = within(dnsCard).getByRole("link", { name: /Open in Queries/i });
     expect(queryLink.getAttribute("href")).toContain("edge=e1");
     expect(queryLink.getAttribute("href")).toContain("device=c1");
     expect(queryLink.getAttribute("href")).toContain("qname=docs.example.org");
-    expect(queryLink.getAttribute("href")).toContain("match=exact");
+    expect(queryLink.getAttribute("href")).toContain("match=suffix");
     expect(within(ipCard).queryByRole("link", { name: /Open in Queries/i })).not.toBeInTheDocument();
+
+    // Extension allow with no matching grant shows "Scope not reported" instead of falsely claiming exact.
+    fireEvent.click(within(extCard).getByRole("button", { name: "Revoke" }));
+    const extDlg = await screen.findByRole("dialog");
+    expect(extDlg).toHaveTextContent("Scope not reported");
+    fireEvent.click(within(extDlg).getByRole("button", { name: "Cancel" }));
 
     // Cancel sends nothing; Confirm sends exactly once.
     fireEvent.click(within(dnsCard).getByRole("button", { name: "Revoke" }));
     const dlg = await screen.findByRole("dialog");
     expect(dlg).toHaveTextContent("Revoke temporary allow?");
     expect(dlg).toHaveTextContent("docs.example.org");
-    expect(dlg).toHaveTextContent("Exact target only");
+    expect(dlg).toHaveTextContent("Target and subdomains");
     fireEvent.click(within(dlg).getByRole("button", { name: "Cancel" }));
     expect(revoked).toEqual([]);
 
@@ -388,6 +513,14 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     expect(await screen.findByText("Temporary allow revoke requested")).toBeInTheDocument();
     expect(revoked).toEqual(["a-dns-1"]);
     view.unmount();
+
+    // 3. MAC-keyed observed-only client must NEVER claim or offer Revoke on an address-only allow sharing a historical IP (#1256).
+    truncateAllows = false;
+    const macObservedView = renderLive("/clients/e1%7C02%3A00%3A00%3A00%3A09%3A55");
+    const macOv = await findPanel("Overview");
+    expect(await within(macOv).findByText("No active temporary allows or recent grants.")).toBeInTheDocument();
+    expect(within(macOv).queryByText("other-host.example")).not.toBeInTheDocument();
+    macObservedView.unmount();
   });
 
   it("shows connection/hostname/uplinks, Connected clients on equipment, refused-allow device link, and safe /devices/<id> resolver (#1261)", async () => {

@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient, type Query, type QueryClient } from "@tanstack/react-query";
-import { fetchAllPages, fetchAllPagesWithMeta } from "@/api/entities";
+import { fetchAllPagesWithMeta } from "@/api/entities";
 import { client, unwrap } from "@/api/http";
 import type {
   AllowGrant,
@@ -127,10 +127,14 @@ function collectChangedEdges(
     return changed;
   }
   for (const [edgeId, fingerprint] of nextMap) {
-    if (prevMap.get(edgeId) !== fingerprint) changed.add(edgeId);
+    if (prevMap.get(edgeId) !== fingerprint) {
+      changed.add(edgeId);
+    }
   }
   for (const edgeId of prevMap.keys()) {
-    if (!nextMap.has(edgeId)) changed.add(edgeId);
+    if (!nextMap.has(edgeId)) {
+      changed.add(edgeId);
+    }
   }
   return changed;
 }
@@ -141,7 +145,10 @@ function collectChangedEdges(
  * and cancels + invalidates only the affected edge's and `"all"` inventory queries.
  */
 export function reconcileControllerStatus(qc: QueryClient, status: UnifiStatusView): void {
-  const nextMap = new Map(status.edges.map((edge) => [edge.edge, edgeStatusFingerprint(edge)]));
+  const nextMap = new Map<string, string>();
+  for (const edge of status.edges) {
+    nextMap.set(edge.edge, edgeStatusFingerprint(edge));
+  }
   const prevMap = observedControllerStatus.get(qc);
   const changedEdges = collectChangedEdges(qc, status.edges, prevMap, nextMap);
   observedControllerStatus.set(qc, nextMap);
@@ -291,29 +298,13 @@ function tempAllowsPageQuery(
   };
 }
 
-export function useTempAllows(params: { state?: "active" | "all" | "recent"; edge?: string; device?: string } = {}) {
-  const { state, edge, device } = params;
-  return useQuery({
-    queryKey: [...qk.tempAllows, state ?? "all", edge, device] as const,
-    queryFn: ({ signal }) =>
-      fetchAllPages<TempAllowView>((cursor) =>
-        unwrap(
-          client.GET("/api/ui/v1/temp-allows", {
-            params: { query: tempAllowsPageQuery(state, edge, device, cursor) },
-            signal,
-          }),
-        ),
-      ),
-  });
-}
-
 export function useTempAllowsResult(
   params: { state?: "active" | "all" | "recent"; edge?: string; device?: string } = {},
   opts: { enabled?: boolean } = {},
 ) {
   const { state, edge, device } = params;
   return useQuery({
-    queryKey: [...qk.tempAllows, state ?? "all", edge, device, "meta"] as const,
+    queryKey: [...qk.tempAllows, state ?? "all", edge, device] as const,
     queryFn: ({ signal }) =>
       fetchAllPagesWithMeta<TempAllowView>((cursor) =>
         unwrap(
@@ -323,6 +314,27 @@ export function useTempAllowsResult(
           }),
         ),
       ),
+    enabled: opts.enabled ?? true,
+  });
+}
+
+export function useTempAllows(
+  params: { state?: "active" | "all" | "recent"; edge?: string; device?: string } = {},
+  opts: { enabled?: boolean } = {},
+) {
+  const { state, edge, device } = params;
+  return useQuery({
+    queryKey: [...qk.tempAllows, state ?? "all", edge, device] as const,
+    queryFn: ({ signal }) =>
+      fetchAllPagesWithMeta<TempAllowView>((cursor) =>
+        unwrap(
+          client.GET("/api/ui/v1/temp-allows", {
+            params: { query: tempAllowsPageQuery(state, edge, device, cursor) },
+            signal,
+          }),
+        ),
+      ),
+    select: (result) => result.items,
     enabled: opts.enabled ?? true,
   });
 }
@@ -342,33 +354,16 @@ function allowGrantsPageQuery(
   };
 }
 
-export function useAllowGrants(
-  params: {
-    edge?: string;
-    record?: string;
-    state?: "requested" | "made" | "refused" | "expired" | "revoked";
-  } = {},
-  opts: { enabled?: boolean } = {},
+function allowGrantsQueryKey(
+  edge: string | undefined,
+  record: string | undefined,
+  state: "requested" | "made" | "refused" | "expired" | "revoked" | undefined,
 ) {
-  const { edge, record, state } = params;
-  const queryKey = qk.allowGrants(
+  return qk.allowGrants(
     record
       ? { edge: edge ?? "", record, state: state ?? "all" }
       : { edge: edge ?? "", state: state ?? "all" },
   );
-  return useQuery({
-    queryKey,
-    queryFn: ({ signal }) =>
-      fetchAllPages<AllowGrant>((cursor) =>
-        unwrap(
-          client.GET("/api/ui/v1/allow-grants", {
-            params: { query: allowGrantsPageQuery(edge, record, state, cursor) },
-            signal,
-          }),
-        ),
-      ),
-    enabled: opts.enabled ?? true,
-  });
 }
 
 export function useAllowGrantsResult(
@@ -380,11 +375,8 @@ export function useAllowGrantsResult(
   opts: { enabled?: boolean } = {},
 ) {
   const { edge, record, state } = params;
-  const queryKey = record
-    ? qk.allowGrants({ edge: edge ?? "", record, state: state ?? "all", meta: true })
-    : ([...qk.tempAllows, "grants", edge, state ?? "all", "meta"] as const);
   return useQuery({
-    queryKey,
+    queryKey: allowGrantsQueryKey(edge, record, state),
     queryFn: ({ signal }) =>
       fetchAllPagesWithMeta<AllowGrant>((cursor) =>
         unwrap(
@@ -394,6 +386,31 @@ export function useAllowGrantsResult(
           }),
         ),
       ),
+    enabled: opts.enabled ?? true,
+  });
+}
+
+export function useAllowGrants(
+  params: {
+    edge?: string;
+    record?: string;
+    state?: "requested" | "made" | "refused" | "expired" | "revoked";
+  } = {},
+  opts: { enabled?: boolean } = {},
+) {
+  const { edge, record, state } = params;
+  return useQuery({
+    queryKey: allowGrantsQueryKey(edge, record, state),
+    queryFn: ({ signal }) =>
+      fetchAllPagesWithMeta<AllowGrant>((cursor) =>
+        unwrap(
+          client.GET("/api/ui/v1/allow-grants", {
+            params: { query: allowGrantsPageQuery(edge, record, state, cursor) },
+            signal,
+          }),
+        ),
+      ),
+    select: (result) => result.items,
     enabled: opts.enabled ?? true,
   });
 }

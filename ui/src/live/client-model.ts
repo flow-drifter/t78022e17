@@ -17,10 +17,13 @@ import { encodeNetworkKey } from "./network-model";
 import { describeGrantState } from "./temporary-allow";
 import {
   encodeClientKey,
+  formatVerifiedDeviceTarget,
+  normalizedMac,
   unifiClientKey,
   unifiClientRowId,
   unifiDeviceKey,
   unifiDeviceRowId,
+  type VerifiedDeviceTarget,
 } from "./unifi-identity";
 
 export const NONE_PROFILE = "none";
@@ -242,13 +245,11 @@ function buildMissingClientEffective(client: UnifiClientView | undefined): Clien
 
 function resolveTableText(
   profileLabels: readonly string[],
-  defaultProfileId: string | null,
   ordinaryRefusal: string | null,
   namedOnly: boolean,
 ): string {
   if (namedOnly) return `${profileLabels.join(", ")} (named only)`;
   if (profileLabels.length > 0) return profileLabels.join(", ");
-  if (defaultProfileId === NONE_PROFILE) return "None";
   if (ordinaryRefusal) return assignmentReason(ordinaryRefusal);
   return "Unassigned";
 }
@@ -284,10 +285,7 @@ export function describeClientEffective(
     exists: !profilesLoaded || knownIds.has(id),
   }));
 
-  const profileIds = dedupeStrings(
-    defaultProfileId && defaultProfileId !== NONE_PROFILE ? [defaultProfileId] : [],
-    namedIds,
-  );
+  const profileIds = dedupeStrings(defaultProfileId ? [defaultProfileId] : [], namedIds);
   const profileLabels = profileIds.map((id) => profileLabel(profiles, id));
   const namedOnly = !defaultProfileId && namedProfiles.length > 0;
   const hasGroupConflict =
@@ -300,8 +298,8 @@ export function describeClientEffective(
     hasEffective: true,
     profileIds,
     profileLabels,
-    tableText: resolveTableText(profileLabels, defaultProfileId, ordinaryRefusal, namedOnly),
-    defaultProfileId: defaultProfileId && defaultProfileId !== NONE_PROFILE ? defaultProfileId : null,
+    tableText: resolveTableText(profileLabels, ordinaryRefusal, namedOnly),
+    defaultProfileId,
     defaultLabel: resolveDefaultLabel(defaultProfileId, ordinaryRefusal, profiles),
     defaultSource,
     ordinaryRefusal,
@@ -313,23 +311,14 @@ export function describeClientEffective(
   };
 }
 
-export function effectiveSummary(client: UnifiClientView | undefined, profiles: readonly ProfileDef[]): string {
-  return describeClientEffective(client, profiles).tableText;
-}
-
-export function namedProfilesLabel(
-  client: UnifiClientView | undefined,
-  profiles: readonly ProfileDef[] = [],
-): string {
-  const summary = describeClientEffective(client, profiles);
-  if (!summary.hasEffective) return summary.defaultLabel;
-  if (summary.namedProfiles.length > 0) {
-    return summary.namedProfiles.map((p) => p.label).join(", ");
-  }
-  if (summary.namedRefusal) {
-    return `Refused (${assignmentReason(summary.namedRefusal)})`;
-  }
-  return "None";
+/**
+ * Addresses that can authoritatively match an address-only temporary allow/grant for `row`:
+ * controller clients use only their current controller IPs; MAC-keyed log-only devices never
+ * match address-only records from historical observed IPs; address-keyed log rows match their own address.
+ */
+function authoritativeRowIps(row: CombinedClientRow): readonly string[] {
+  if (row.client) return row.currentIps;
+  return row.mac ? [] : row.observedIps;
 }
 
 export function matchesDeviceAllows(row: CombinedClientRow, allow: TempAllowView): boolean {
@@ -339,7 +328,7 @@ export function matchesDeviceAllows(row: CombinedClientRow, allow: TempAllowView
     const rowControllerId = row.client?.id ?? row.seen?.id ?? null;
     return Boolean(rowControllerId && allow.device_id && allow.device_id === rowControllerId);
   }
-  const matchableIps = row.client ? row.currentIps : row.observedIps;
+  const matchableIps = authoritativeRowIps(row);
   return Boolean(allow.source_addr && matchableIps.includes(allow.source_addr));
 }
 
@@ -350,7 +339,7 @@ export function matchesDeviceGrant(row: CombinedClientRow, grant: AllowGrant): b
     const rowControllerId = row.client?.id ?? row.seen?.id ?? null;
     return Boolean(rowControllerId && grant.device_id && grant.device_id === rowControllerId);
   }
-  const matchableIps = row.client ? row.currentIps : row.observedIps;
+  const matchableIps = authoritativeRowIps(row);
   return matchableIps.includes(grant.source_addr);
 }
 
@@ -419,6 +408,13 @@ function formatWiredDetail(uplink: UnifiClientView["uplink"] | undefined): strin
   return portName || portNum;
 }
 
+function formatUplinkLabel(uplinkDevice: UnifiDeviceView | undefined, uplinkMac: string | null): string | null {
+  if (uplinkDevice) {
+    return escapeControl(uplinkDevice.name || uplinkDevice.model || uplinkDevice.mac || uplinkMac || "");
+  }
+  return uplinkMac ? escapeControl(uplinkMac) : null;
+}
+
 export function describeClientConnection(
   row: CombinedClientRow,
   unifiDevices: readonly UnifiDeviceView[] | undefined,
@@ -440,9 +436,10 @@ export function describeClientConnection(
   const presence: ClientPresence = client.active ? "online" : "offline";
   const wired = Boolean(client.wired);
   const connectionKind = wired ? "wired" : "wireless";
-  const connectionDetail = wired
-    ? formatWiredDetail(client.uplink)
-    : (client.uplink?.essid?.trim() ? escapeControl(client.uplink.essid.trim()) : null);
+  const trimmedEssid = client.uplink?.essid?.trim() ?? "";
+  let connectionDetail: string | null = null;
+  if (wired) connectionDetail = formatWiredDetail(client.uplink);
+  else if (trimmedEssid) connectionDetail = escapeControl(trimmedEssid);
   const rawUplinkMac = wired
     ? (client.uplink?.switch_mac ?? client.uplink?.ap_mac ?? null)
     : (client.uplink?.ap_mac ?? client.uplink?.switch_mac ?? null);
@@ -450,9 +447,7 @@ export function describeClientConnection(
   const uplinkDevice = uplinkMac
     ? unifiDevices?.find((d) => d.edge === client.edge && d.mac?.trim().toLowerCase() === uplinkMac)
     : undefined;
-  const uplinkLabel = uplinkDevice
-    ? escapeControl(uplinkDevice.name || uplinkDevice.model || uplinkDevice.mac || uplinkMac || "")
-    : (uplinkMac ? escapeControl(uplinkMac) : null);
+  const uplinkLabel = formatUplinkLabel(uplinkDevice, uplinkMac);
 
   return {
     presence,
@@ -796,28 +791,36 @@ export function computeClientActiveSummary(opts: {
   allRows: readonly CombinedClientRow[];
   visibleRows: readonly CombinedClientRow[];
   excludedActiveCount: number;
+  totalEquipmentCount?: number;
   isFiltered: boolean;
   firstPageTotal: number | undefined;
   firstPageComplete: boolean;
   hasNextPage: boolean;
+  unifiDevicesLoaded?: boolean;
 }): { activeCount: number; activeComplete: boolean } {
+  const equipmentReady = opts.unifiDevicesLoaded ?? true;
   const visibleActive = opts.visibleRows.filter((r) => (r.seen?.queries ?? 0) > 0).length;
   if (opts.isFiltered) {
     return {
       activeCount: visibleActive,
-      activeComplete: opts.firstPageComplete && !opts.hasNextPage,
+      activeComplete: equipmentReady && opts.firstPageComplete && !opts.hasNextPage,
     };
   }
   const loadedActive = opts.allRows.filter((r) => (r.seen?.queries ?? 0) > 0).length;
   if (!opts.hasNextPage && opts.firstPageComplete) {
-    return { activeCount: loadedActive, activeComplete: true };
+    return { activeCount: loadedActive, activeComplete: equipmentReady };
   }
-  const adjustedTotal =
-    opts.firstPageTotal !== undefined
-      ? Math.max(loadedActive, opts.firstPageTotal - opts.excludedActiveCount)
+  // When additional observed pages remain unloaded, subtract all known per-edge UniFi
+  // equipment so the reported lower bound ("+") can never exceed the true client count.
+  const maxEquipment = opts.hasNextPage
+    ? (opts.totalEquipmentCount ?? opts.excludedActiveCount)
+    : opts.excludedActiveCount;
+  const activeCount =
+    equipmentReady && opts.firstPageTotal !== undefined
+      ? Math.max(loadedActive, opts.firstPageTotal - maxEquipment)
       : loadedActive;
   return {
-    activeCount: adjustedTotal,
+    activeCount,
     activeComplete: false,
   };
 }
@@ -828,9 +831,11 @@ export function formatClientsFooter(
   activeCount: number,
   activeComplete: boolean,
   range: TimeSpan,
+  totalComplete = true,
 ): string {
-  const countPart = shown === total ? fmt(shown) : `${fmt(shown)} of ${fmt(total)}`;
-  const noun = total === 1 ? "client" : "clients";
+  const totalLabel = `${fmt(total)}${totalComplete ? "" : "+"}`;
+  const countPart = shown === total && totalComplete ? fmt(shown) : `${fmt(shown)} of ${totalLabel}`;
+  const noun = total === 1 && totalComplete ? "client" : "clients";
   const activePart = `${fmt(activeCount)}${activeComplete ? "" : "+"}`;
   return `Showing ${countPart} ${noun} (${activePart} active in ${rangeLabel(range)})`;
 }
@@ -856,12 +861,7 @@ export function connectedClientsForDevice(
     });
 }
 
-export interface VerifiedDeviceLink {
-  page: "clients" | "unifi";
-  id: string;
-  label: string;
-  meta: string;
-}
+export type VerifiedDeviceLink = VerifiedDeviceTarget;
 
 export interface CrossInventoryCandidate {
   known: KnownDevice;
@@ -886,35 +886,19 @@ export function resolveCrossInventoryDevice(
 ): CrossInventoryResolution {
   const trimmed = rawId.trim();
   if (!trimmed) return { kind: "not_found" };
-  const lower = trimmed.toLowerCase();
+  const queryMac = normalizedMac(trimmed);
   const edgeNames = new Map((edges ?? []).map((e) => [e.id ?? "", escapeControl(e.name || e.id || "")]));
   const matches = knownDevices.filter((d) => {
     if (edgeFilter && d.edge !== edgeFilter) return false;
-    return d.id === trimmed || d.mac.trim().toLowerCase() === lower;
+    if (d.id === trimmed) return true;
+    return Boolean(queryMac && normalizedMac(d.mac) === queryMac);
   });
   if (matches.length === 0) return { kind: "not_found" };
   const candidates: CrossInventoryCandidate[] = matches.map((known) => {
-    const edge = edges?.find((e) => e.id === known.edge);
-    const isPrimaryGateway = Boolean(known.unifi_device && edge?.gateway_id && edge.gateway_id === known.id);
-    let destination: VerifiedDeviceLink;
-    if (known.unifi_device) {
-      destination = {
-        page: "unifi",
-        id: isPrimaryGateway ? known.edge : unifiDeviceRowId(known),
-        label: escapeControl(known.name || known.mac || known.id),
-        meta: isPrimaryGateway ? "Gateway" : "UniFi device",
-      };
-    } else {
-      destination = {
-        page: "clients",
-        id: unifiClientRowId(known),
-        label: escapeControl(known.name || known.mac || known.id),
-        meta: "Client device",
-      };
-    }
+    const target = formatVerifiedDeviceTarget(known, known.edge, edges);
     return {
       known,
-      destination,
+      destination: { ...target, label: escapeControl(target.label) },
       edgeLabel: edgeNames.get(known.edge) || escapeControl(known.edge),
     };
   });

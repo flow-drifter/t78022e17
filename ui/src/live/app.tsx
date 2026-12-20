@@ -196,7 +196,7 @@ function LiveFinder({
   const unifiDevicesQuery = useUnifiDevices();
   const unifiClientsQuery = useUnifiClients();
   const seenQuery = useSeenDevices(
-    { q: debouncedTrimmed, limit: 100 },
+    { q: debouncedTrimmed, per_edge: true, limit: 100 },
     { enabled: !chosen && debouncedTrimmed.length > 0, keepPrevious: true },
   );
   const settingsQuery = useSettings();

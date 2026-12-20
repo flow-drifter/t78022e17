@@ -356,11 +356,27 @@ async fn devices_per_edge_splits_roaming_mac_counts_by_gateway() {
         (Some(2), Some(1))
     );
     assert_eq!(e1_roam["id"], "c-e1-roam");
+    let mut e1_addrs: Vec<&str> = e1_roam["addresses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    e1_addrs.sort_unstable();
+    assert_eq!(e1_addrs, vec!["192.0.2.10", "192.0.2.11"]);
     assert_eq!(
         (e2_roam["queries"].as_i64(), e2_roam["blocked"].as_i64()),
         (Some(3), Some(0))
     );
     assert_eq!(e2_roam["id"], "c-e2-roam");
+    let mut e2_addrs: Vec<&str> = e2_roam["addresses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    e2_addrs.sort_unstable();
+    assert_eq!(e2_addrs, vec!["198.51.100.20", "198.51.100.21"]);
 
     // Overlapping private IP rows remain distinct per gateway as well.
     let ip_rows: Vec<&Value> = items.iter().filter(|d| d["key"] == "192.0.2.50").collect();

@@ -89,7 +89,7 @@ export interface VerifiedDeviceTarget {
 
 const MAC_PATTERN = /^[0-9a-f]{2}(?:[:-][0-9a-f]{2}){5}$/i;
 
-function normalizedMac(value: string | null | undefined): string | null {
+export function normalizedMac(value: string | null | undefined): string | null {
   const trimmed = value?.trim();
   if (!trimmed || !MAC_PATTERN.test(trimmed)) return null;
   return trimmed.toLowerCase().replaceAll("-", ":");
@@ -114,7 +114,7 @@ function matchKnownDeviceOnEdge(
   return byMac.length === 1 ? (byMac[0] ?? null) : null;
 }
 
-function formatVerifiedDeviceTarget(
+export function formatVerifiedDeviceTarget(
   matched: KnownDevice,
   edgeId: string,
   edges?: readonly EdgeView[],

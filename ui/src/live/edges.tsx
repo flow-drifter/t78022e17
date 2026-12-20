@@ -53,6 +53,7 @@ import type {
   PolicyRow,
   ProfileDef,
   ResolvedView,
+  UnifiClientView,
   UnifiDeviceView,
   UnifiEdgeStatus,
   WriteView,
@@ -3188,6 +3189,11 @@ function ApGuardRolloutSection({ status }: Readonly<{ status: EdgeStatusView }>)
   );
 }
 
+function formatConnectedClientDetail(client: UnifiClientView): string {
+  if (!client.wired) return client.uplink?.essid || "Wireless";
+  if (client.uplink?.port_name) return client.uplink.port_name;
+  return client.uplink?.port == null ? "Wired" : `Port ${client.uplink.port}`;
+}
 function ConnectedClientsSection({
   device,
   go,
@@ -3225,9 +3231,7 @@ function ConnectedClientsSection({
     <Section title={`Connected clients (${fmt(connected.length)})`}>
       {connected.map((client) => {
         const label = escapeControl(client.name || client.hostname || client.ips?.[0] || client.mac || client.id || "Client");
-        const connDetail = client.wired
-          ? (client.uplink?.port_name || (client.uplink?.port != null ? `Port ${client.uplink.port}` : "Wired"))
-          : (client.uplink?.essid || "Wireless");
+        const connDetail = formatConnectedClientDetail(client);
         const meta = `${client.active ? "Online" : "Offline"} · ${escapeControl(connDetail)}`;
         return (
           <LinkRow

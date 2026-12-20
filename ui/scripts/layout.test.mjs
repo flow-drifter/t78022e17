@@ -895,7 +895,6 @@ function buildDefaultLiveFixtures(populated) {
         profile: "work",
         kind: "dns",
         target: "cdn.analytics.example",
-        subdomains: true,
         state: "active",
         via: "ui",
         created_at: nowMinus12,
