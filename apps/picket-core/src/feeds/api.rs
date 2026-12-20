@@ -1987,6 +1987,9 @@ pub struct ProviderStatus {
     /// Its selected files without a feed, by reason (A-41), from the provider's own state, not
     /// from alerts: `GET feed-providers/{id}/skipped` lists them.
     pub skipped: super::discovery::SkippedCounts,
+    /// Its feeds currently awaiting discovery review (including reopened feeds without an open
+    /// `feed_added` alert), matching `GET feed-providers/{id}/discoveries`.
+    pub pending_review: u64,
 }
 
 async fn provider_status_of(s: &SharedState, p: &FeedProviderDef) -> ApiResult<ProviderStatus> {
@@ -1995,7 +1998,7 @@ async fn provider_status_of(s: &SharedState, p: &FeedProviderDef) -> ApiResult<P
     // Only a `dynamic` provider chooses `k`; a choice kept from before a move to `cron` or `sqs`
     // no longer says anything.
     let dynamic = matches!(p.trigger, crate::config::model::Trigger::Dynamic { .. });
-    let (st, counts, incomplete, k_choice) = {
+    let (st, counts, incomplete, k_choice, pending_review) = {
         let id = id.clone();
         s.db.read(move |c| {
             let st = store::load_provider_state(c, &id)?;
@@ -2011,7 +2014,8 @@ async fn provider_status_of(s: &SharedState, p: &FeedProviderDef) -> ApiResult<P
                 [format!("feed_provider_listing_incomplete:{id}")],
                 |r| r.get(0),
             )?;
-            Ok::<_, anyhow::Error>((st, counts, incomplete, k_choice))
+            let pending_review = super::discovery::pending_count(c, &id)?;
+            Ok::<_, anyhow::Error>((st, counts, incomplete, k_choice, pending_review))
         })
         .await?
     };
@@ -2061,6 +2065,7 @@ async fn provider_status_of(s: &SharedState, p: &FeedProviderDef) -> ApiResult<P
         },
         nudged_at: st.nudged_at.map(|t| crate::util::ts(&t)),
         skipped: super::discovery::skipped_counts(s, &id).await?,
+        pending_review,
     })
 }
 
@@ -2216,10 +2221,8 @@ pub struct ProviderFile {
     /// `files` selects it (minus `exclude`).
     pub selected: bool,
     /// Whether an `exclude` entry on the provider matches this path.
-    #[serde(default)]
     pub excluded: bool,
     /// Every `exclude` pattern on the provider that matches this path.
-    #[serde(default)]
     pub excluded_by: Vec<String>,
     /// The feed that reads it; none: **Add as feed** adds it to `files`.
     pub feed: Option<String>,

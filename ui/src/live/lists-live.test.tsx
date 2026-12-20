@@ -215,6 +215,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
               feeds: [],
               lists_files: true,
               listing_incomplete: false,
+              pending_review: 0,
               skipped: { provider_cap: 0, install_limit: 0, pending: 0 },
               trigger: "dynamic",
             },
@@ -236,6 +237,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
           feeds: [],
           lists_files: true,
           listing_incomplete: false,
+          pending_review: 0,
           skipped: { provider_cap: 0, install_limit: 0, pending: 0 },
           trigger: "dynamic",
         },
@@ -248,6 +250,8 @@ describe("live #1001, #1002, and #1003 console flows", () => {
             {
               file: "lists/ambig.txt",
               selected: false,
+              excluded: false,
+              excluded_by: [],
               feed: null,
               no_feed: null,
               confirmed_format: null,
@@ -1167,6 +1171,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
           feeds: [],
           lists_files: true,
           listing_incomplete: false,
+          pending_review: 0,
           skipped: { provider_cap: 0, install_limit: 0, pending: 0 },
           trigger: "dynamic",
         },
@@ -1181,6 +1186,8 @@ describe("live #1001, #1002, and #1003 console flows", () => {
                   {
                     file: "lists/page2.txt",
                     selected: false,
+                    excluded: false,
+                    excluded_by: [],
                     feed: null,
                     no_feed: null,
                     confirmed_format: null,
@@ -1198,6 +1205,8 @@ describe("live #1001, #1002, and #1003 console flows", () => {
                   {
                     file: "lists/page1.txt",
                     selected: false,
+                    excluded: false,
+                    excluded_by: [],
                     feed: null,
                     no_feed: null,
                     confirmed_format: null,
@@ -1343,6 +1352,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
           feeds: [],
           lists_files: true,
           listing_incomplete: false,
+          pending_review: 0,
           skipped: { provider_cap: 0, install_limit: 0, pending: 0 },
           trigger: "dynamic",
         },
@@ -1355,6 +1365,8 @@ describe("live #1001, #1002, and #1003 console flows", () => {
             {
               file: "rules/compromised-ips.txt",
               selected: false,
+              excluded: false,
+              excluded_by: [],
               feed: null,
               no_feed: null,
               confirmed_format: null,
@@ -1427,6 +1439,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
       feeds: [],
       lists_files: module !== "http",
       listing_incomplete: false,
+      pending_review: 0,
       skipped: { provider_cap: 0, install_limit: 0, pending: 0 },
       trigger: "dynamic",
     });
@@ -1436,6 +1449,8 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     ) => ({
       file,
       selected: false,
+      excluded: false,
+      excluded_by: [],
       feed: null,
       no_feed: null,
       confirmed_format: null,
@@ -1673,6 +1688,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
       lists_files: listsFiles,
       listing,
       listing_incomplete: false,
+      pending_review: 0,
       skipped: { provider_cap: 0, install_limit: 0, pending: 0 },
       trigger: "dynamic",
     });
@@ -1680,6 +1696,8 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     const row = (file: string, overrides: Record<string, unknown> = {}) => ({
       file,
       selected: false,
+      excluded: false,
+      excluded_by: [],
       feed: null,
       no_feed: null,
       confirmed_format: null,

@@ -38,6 +38,8 @@ import {
   formatConflictMessage,
   IntentConflictError,
   isIntentChangedError,
+  nextIntentConflict,
+  resolveIntentChangedConflict,
   type IntentBaseline,
   type IntentConflict,
 } from "./intent-conflict";
@@ -1033,27 +1035,28 @@ function FeedSettingsForm({
       notify("Feed saved");
     } catch (e) {
       if (e instanceof IntentConflictError) {
-        setConflict((prev) => ({
-          current: e.current,
-          currentStored: e.currentStored as FeedDef,
-          currentRevision: e.currentRevision,
-          fields: e.fields,
-          count: (prev?.count ?? 0) + 1,
-        }));
+        setConflict((prev) =>
+          nextIntentConflict(prev, {
+            current: e.current,
+            currentStored: e.currentStored as FeedDef,
+            currentRevision: e.currentRevision,
+            fields: e.fields,
+          }),
+        );
         return;
       }
       if (isIntentChangedError(e)) {
         const latest = await fetchFeedResolved(feed.id).catch(() => null);
-        setConflict((prev) => ({
-          current: latest ?? prev?.current ?? resolved,
-          currentStored:
-            latest && isObjectRecord(latest.stored)
-              ? latest.stored
-              : (prev?.currentStored ?? base.stored),
-          currentRevision: latest?.revision ?? prev?.currentRevision ?? null,
-          fields: prev?.fields ?? [],
-          count: (prev?.count ?? 0) + 1,
-        }));
+        setConflict((prev) =>
+          resolveIntentChangedConflict({
+            kind: "feed",
+            base,
+            mine,
+            latest,
+            fallbackView: resolved,
+            prev,
+          }),
+        );
         return;
       }
       const feedback = mapWriteError(e);

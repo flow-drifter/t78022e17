@@ -232,7 +232,7 @@ export function refreshConfig(qc: ReturnType<typeof useQueryClient>, kind?: Enti
   void qc.invalidateQueries({ queryKey: qk.changes });
   void qc.invalidateQueries({ queryKey: ["references"] });
   // Statuses derive from definitions.
-  if (!kind || kind === "feeds" || kind === "feed-providers" || kind === "proxies" || kind === "sqs-queues") {
+  if (!kind || kind === "feeds" || kind === "bundles" || kind === "feed-providers" || kind === "proxies" || kind === "sqs-queues") {
     void qc.invalidateQueries({ queryKey: ["feeds"] });
     void qc.invalidateQueries({ queryKey: ["sqs-queues"] });
     invalidateProviders(qc);

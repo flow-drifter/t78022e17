@@ -37,6 +37,7 @@ function makeProviderStatus(overrides: Partial<ProviderStatus> = {}): ProviderSt
     sqs: null,
     nudged_at: null,
     skipped: { provider_cap: 0, install_limit: 0, pending: 0, cap: 50, limit: 200 },
+    pending_review: 0,
     ...overrides,
   };
 }

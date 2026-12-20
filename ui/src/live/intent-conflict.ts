@@ -124,7 +124,7 @@ function changedProviderCredentials(base: Record<string, unknown>, side: Record<
   return out;
 }
 
-function providerConflicts(baseRaw: unknown, mineRaw: unknown, theirsRaw: unknown): string[] {
+export function findProviderConflicts(baseRaw: unknown, mineRaw: unknown, theirsRaw: unknown): string[] {
   const base = normalizeProviderForMerge(baseRaw);
   const mine = normalizeProviderForMerge(mineRaw);
   const theirs = normalizeProviderForMerge(theirsRaw);
@@ -228,7 +228,7 @@ function mergeProviderIntents(
   return merged;
 }
 
-function feedConflicts(baseRaw: unknown, mineRaw: unknown, theirsRaw: unknown): string[] {
+export function findFeedConflicts(baseRaw: unknown, mineRaw: unknown, theirsRaw: unknown): string[] {
   return overlapsOf(
     storedIntent(baseRaw, FEED_LAYERS),
     storedIntent(mineRaw, FEED_LAYERS),
@@ -322,7 +322,7 @@ export function composeFeedSettingsSave(
     mine,
     reviewed,
     layers: FEED_LAYERS,
-    findConflicts: feedConflicts,
+    findConflicts: findFeedConflicts,
     merge: mergeFeedIntents,
   });
 }
@@ -340,8 +340,58 @@ export function composeProviderSettingsSave(
     mine,
     reviewed,
     layers: FEED_PROVIDER_LAYERS,
-    findConflicts: providerConflicts,
+    findConflicts: findProviderConflicts,
     merge: mergeProviderIntents,
+  });
+}
+
+/**
+ * Advances a form's conflict state without claiming a repeated change when the server revision
+ * did not move since the operator last saw the conflict banner.
+ */
+export function nextIntentConflict<T>(
+  prev: IntentConflict<T> | null,
+  next: {
+    current: ResolvedView;
+    currentStored: T;
+    currentRevision: string | null;
+    fields: string[];
+  },
+): IntentConflict<T> {
+  const sameRevision =
+    prev !== null && next.currentRevision !== null && prev.currentRevision === next.currentRevision;
+  return {
+    current: next.current,
+    currentStored: next.currentStored,
+    currentRevision: next.currentRevision,
+    fields: next.fields,
+    count: sameRevision ? prev.count : (prev?.count ?? 0) + 1,
+  };
+}
+
+/**
+ * Builds conflict state after Core still returns `409 intent_changed` beyond the compose retries,
+ * computing overlapping fields against the freshly fetched stored intent.
+ */
+export function resolveIntentChangedConflict<T extends Record<string, unknown>>(opts: {
+  kind: "feed" | "provider";
+  base: IntentBaseline<T>;
+  mine: T;
+  latest: ResolvedView | null;
+  fallbackView: ResolvedView;
+  prev: IntentConflict<T> | null;
+}): IntentConflict<T> {
+  const latestStored = opts.latest && isPlain(opts.latest.stored) ? (opts.latest.stored as T) : null;
+  const currentStored = latestStored ?? opts.prev?.currentStored ?? opts.base.stored;
+  const currentRevision = opts.latest?.revision ?? opts.prev?.currentRevision ?? null;
+  const find = opts.kind === "feed" ? findFeedConflicts : findProviderConflicts;
+  const computed = latestStored ? find(opts.base.stored, opts.mine, latestStored) : [];
+  const fields = computed.length > 0 ? computed : (opts.prev?.fields ?? []);
+  return nextIntentConflict(opts.prev, {
+    current: opts.latest ?? opts.prev?.current ?? opts.fallbackView,
+    currentStored,
+    currentRevision,
+    fields,
   });
 }
 

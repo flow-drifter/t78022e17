@@ -30,7 +30,6 @@ import {
   useProviderSkipped,
   useProviderStatus,
   useProviderStatuses,
-  useReviewQueue,
 } from "@/api/queries/lists";
 import type { FeedFormat } from "@/api/schema";
 import type {
@@ -82,6 +81,8 @@ import {
   formatConflictMessage,
   IntentConflictError,
   isIntentChangedError,
+  nextIntentConflict,
+  resolveIntentChangedConflict,
   type IntentBaseline,
   type IntentConflict,
 } from "./intent-conflict";
@@ -593,7 +594,6 @@ export function LiveProvidersPage({
 }>) {
   const providersQuery = useEntities("feed-providers");
   const statusesQuery = useProviderStatuses();
-  const reviewQuery = useReviewQueue();
   const [stateFilter, setStateFilter] = useState<"all" | "enabled" | "disabled" | "review">("all");
 
   const providers = providersQuery.data ?? [];
@@ -601,21 +601,16 @@ export function LiveProvidersPage({
     () => new Map((statusesQuery.data ?? []).map((s) => [s.provider, s])),
     [statusesQuery.data],
   );
-  const pendingReviewByProvider = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const item of reviewQuery.data ?? []) {
-      if (!item.provider) continue;
-      counts.set(item.provider, (counts.get(item.provider) ?? 0) + 1);
-    }
-    return counts;
-  }, [reviewQuery.data]);
-  const totalPendingReview = reviewQuery.data?.length ?? 0;
+  const totalPendingReview = providers.reduce(
+    (sum, p) => sum + (statuses.get(p.id ?? "")?.pending_review ?? 0),
+    0,
+  );
 
   const needle = search.trim().toLowerCase();
   const visible = providers.filter((p) => {
     if (stateFilter === "enabled" && p.enabled === false) return false;
     if (stateFilter === "disabled" && p.enabled !== false) return false;
-    if (stateFilter === "review" && (pendingReviewByProvider.get(p.id ?? "") ?? 0) === 0) return false;
+    if (stateFilter === "review" && (statuses.get(p.id ?? "")?.pending_review ?? 0) === 0) return false;
     if (!needle) return true;
     return (
       (p.name ?? "").toLowerCase().includes(needle) ||
@@ -675,7 +670,7 @@ export function LiveProvidersPage({
               const id = p.id ?? "";
               const st = statuses.get(id);
               const badge = providerStatusBadge(p, st);
-              const pendingCount = pendingReviewByProvider.get(id) ?? 0;
+              const pendingCount = st?.pending_review ?? 0;
               const skippedCount = skippedTotal(st?.skipped);
               return (
                 <tr
@@ -1069,12 +1064,22 @@ function fileStateLabel(file: ProviderFile): { label: string; tone: string } {
 
 type FileBatchAction = "add" | "ignore" | "unignore" | "remove";
 
-function resolveBatchAction(chosen: readonly ProviderFile[], action: FileBatchAction): FileBatchAction {
+function batchActionUnavailableReason(
+  chosen: readonly ProviderFile[],
+  action: FileBatchAction,
+): string | null {
   const hasActiveFeeds = chosen.some((f) => Boolean(f.feed));
   const canRemove = chosen.length > 0 && chosen.every((f) => Boolean(f.feed));
-  if (action === "remove" && !canRemove) return "add";
-  if ((action === "ignore" || action === "unignore") && hasActiveFeeds) return "add";
-  return action;
+  if (action === "ignore" && hasActiveFeeds) {
+    return "Active feeds cannot be ignored. Unselect active feeds, or choose Remove existing feeds.";
+  }
+  if (action === "unignore" && hasActiveFeeds) {
+    return "Active feeds cannot be unignored. Unselect active feeds to unignore excluded files.";
+  }
+  if (action === "remove" && !canRemove) {
+    return "Select only active feeds to remove them, or choose another action.";
+  }
+  return null;
 }
 
 function ProviderFilesBatchPanel({
@@ -1118,21 +1123,18 @@ function ProviderFilesBatchPanel({
   const hasActiveFeeds = removable.length > 0;
   const canRemove = removable.length === chosen.length && removable.length > 0;
   const canIgnore = !hasActiveFeeds;
-  const effectiveAction = resolveBatchAction(chosen, action);
+  const actionUnavailableReason = batchActionUnavailableReason(chosen, action);
   const needsManualFormat = chosen.filter((f) => !f.feed && !fileAutoFormat(f));
-  const unresolved = effectiveAction === "add" && needsManualFormat.some((f) => !manualFormats.has(f.file));
+  const unresolved = action === "add" && needsManualFormat.some((f) => !manualFormats.has(f.file));
 
   const globExclusionsOnChosen = Array.from(
     new Set(
-      chosen.flatMap((f) => (f.excluded_by ?? []).filter((pat) => hasUnescapedStar(pat))),
+      chosen.flatMap((f) => f.excluded_by.filter((pat) => hasUnescapedStar(pat))),
     ),
   );
 
   const resolvedFormatFor = (f: ProviderFile): FeedFormat | null => {
-    if (f.feed) {
-      const existing = feeds.find((item) => item.id === f.feed);
-      return existing?.format ?? fileAutoFormat(f);
-    }
+    if (f.feed) return feeds.find((item) => item.id === f.feed)?.format ?? null;
     return fileAutoFormat(f) ?? manualFormats.get(f.file) ?? null;
   };
   const compatibleBundles = bundles.filter(
@@ -1146,12 +1148,12 @@ function ProviderFilesBatchPanel({
 
   const actionOptions = [
     { value: "add", label: "Add feeds (and optionally attach to bundle)" },
-    ...(canIgnore ? [{ value: "ignore", label: "Ignore files" }] : []),
-    ...(!hasActiveFeeds ? [{ value: "unignore", label: "Unignore files" }] : []),
-    ...(canRemove ? [{ value: "remove", label: "Remove existing feeds" }] : []),
+    ...(canIgnore || action === "ignore" ? [{ value: "ignore", label: "Ignore files" }] : []),
+    ...(!hasActiveFeeds || action === "unignore" ? [{ value: "unignore", label: "Unignore files" }] : []),
+    ...(canRemove || action === "remove" ? [{ value: "remove", label: "Remove existing feeds" }] : []),
   ];
 
-  const removeNeedsConfirm = effectiveAction === "remove" && !removeConfirmed;
+  const removeNeedsConfirm = action === "remove" && !removeConfirmed;
 
   return (
     <div className="file-selection">
@@ -1163,17 +1165,22 @@ function ProviderFilesBatchPanel({
       </div>
       <Choice
         label="File action"
-        value={effectiveAction}
+        value={action}
         options={actionOptions}
         onChange={(v) => onActionChange(v as FileBatchAction)}
       />
-      {hasActiveFeeds && !canRemove && (
+      {actionUnavailableReason && (
+        <Note severity="warning">
+          <p>{actionUnavailableReason}</p>
+        </Note>
+      )}
+      {!actionUnavailableReason && hasActiveFeeds && !canRemove && (
         <p className="under">
           Active feeds stay active when ignoring files. Select only existing feeds to remove them, or unselect active
           feeds to ignore available files.
         </p>
       )}
-      {effectiveAction === "add" &&
+      {action === "add" &&
         needsManualFormat.map((f) => (
           <div key={f.file} className="field">
             <span>
@@ -1188,7 +1195,7 @@ function ProviderFilesBatchPanel({
             />
           </div>
         ))}
-      {effectiveAction === "add" && !unresolved && (
+      {action === "add" && !unresolved && (
         <Choice
           label="Target bundle"
           value={validBundle}
@@ -1199,7 +1206,7 @@ function ProviderFilesBatchPanel({
           ]}
         />
       )}
-      {effectiveAction === "unignore" && globExclusionsOnChosen.length > 0 && (
+      {action === "unignore" && !actionUnavailableReason && globExclusionsOnChosen.length > 0 && (
         <Note>
           <p>
             Matched by exclusion {globExclusionsOnChosen.length === 1 ? "pattern" : "patterns"}{" "}
@@ -1208,7 +1215,7 @@ function ProviderFilesBatchPanel({
           </p>
         </Note>
       )}
-      {effectiveAction === "remove" && (
+      {action === "remove" && !actionUnavailableReason && (
         <>
           <Note severity="warning" title="Confirm active feed removal">
             <p>
@@ -1240,13 +1247,13 @@ function ProviderFilesBatchPanel({
       {error && <Note severity="warning">{error}</Note>}
       <button
         type="button"
-        className={effectiveAction === "remove" ? "action secondary danger" : "action primary"}
-        disabled={writesBlocked || busy || unresolved || removeNeedsConfirm}
+        className={action === "remove" ? "action secondary danger" : "action primary"}
+        disabled={writesBlocked || busy || unresolved || removeNeedsConfirm || Boolean(actionUnavailableReason)}
         onClick={onApply}
       >
         {busy
           ? "Applying…"
-          : effectiveAction === "remove"
+          : action === "remove"
             ? `Remove ${fmt(removable.length)} ${removable.length === 1 ? "feed" : "feeds"}`
             : "Apply selection"}
       </button>
@@ -1262,21 +1269,21 @@ function buildApplyFilesBody(
   bundles: readonly BundleDef[],
   feeds: readonly FeedDef[],
 ): ApplyFilesRequest {
-  const effectiveAction = resolveBatchAction(chosen, action);
-  if (effectiveAction === "ignore") return { ignore: chosen.map((f) => f.file) };
-  if (effectiveAction === "unignore") return { unignore: chosen.map((f) => f.file) };
-  if (effectiveAction === "remove") {
+  if (action === "ignore") return { ignore: chosen.map((f) => f.file) };
+  if (action === "unignore") return { unignore: chosen.map((f) => f.file) };
+  if (action === "remove") {
     return { remove: chosen.map((f) => f.feed).filter((fid): fid is string => Boolean(fid)) };
   }
   const resolvedFmt = (f: ProviderFile): FeedFormat | null => {
-    if (f.feed) return feeds.find((item) => item.id === f.feed)?.format ?? fileAutoFormat(f);
+    if (f.feed) return feeds.find((item) => item.id === f.feed)?.format ?? null;
     return fileAutoFormat(f) ?? manualFormats.get(f.file) ?? null;
   };
   const bundleObj = bundles.find((b) => b.id === targetBundle);
   const bundleCompatible =
     Boolean(bundleObj) && chosen.every((f) => bundleAcceptsFormat(bundleObj?.purpose, resolvedFmt(f)));
   const adds: ApplyFileAdd[] = chosen.map((f) => {
-    const fmtVal = resolvedFmt(f);
+    // Omit `format` for files that already have a feed so Core keeps the feed's saved format and template.
+    const fmtVal = f.feed ? null : resolvedFmt(f);
     return {
       file: f.file,
       ...(fmtVal ? { format: fmtVal } : {}),
@@ -1409,7 +1416,7 @@ function matchesFileStatusFilter(
   if (filter === "all") return true;
   if (filter === "feed") return Boolean(file.feed);
   if (filter === "available") return !file.feed && !file.excluded && !file.no_feed;
-  if (filter === "excluded") return Boolean(file.excluded);
+  if (filter === "excluded") return file.excluded;
   if (filter === "pending_review") return Boolean(file.feed && pendingByFeedId.has(file.feed));
   return Boolean(file.no_feed);
 }
@@ -1628,7 +1635,7 @@ function ProviderFilesTab({
   }
 
   async function handleApplyBatch() {
-    if (settingsDirty || chosen.length === 0) return;
+    if (settingsDirty || chosen.length === 0 || batchActionUnavailableReason(chosen, action)) return;
     patchFiles({ batchError: "" });
     const body = buildApplyFilesBody(chosen, action, manualFormats, targetBundle, bundles, feeds);
     try {
@@ -1636,6 +1643,7 @@ function ProviderFilesTab({
       notify(`Updated ${fmt(chosen.length)} ${chosen.length === 1 ? "file" : "files"}`);
       patchFiles({
         selectedMap: new Map(),
+        action: "add",
         batchOpen: false,
         removeConfirmed: false,
         targetBundle: "",
@@ -1865,6 +1873,7 @@ function ProviderFilesTab({
             onClear={() =>
               patchFiles({
                 selectedMap: new Map(),
+                action: "add",
                 batchOpen: false,
                 removeConfirmed: false,
                 batchError: "",
@@ -1902,7 +1911,6 @@ function ProviderFilesTab({
             {visibleItems.map((f) => {
               const st = fileStateLabel(f);
               const checked = selectedMap.has(f.file);
-              const excludedBy = f.excluded_by ?? [];
               const pendingItem = f.feed ? pendingByFeedId.get(f.feed) : undefined;
               return (
                 <tr key={f.file} aria-selected={checked || undefined}>
@@ -1935,10 +1943,10 @@ function ProviderFilesTab({
                         </State>
                       </>
                     )}
-                    {f.excluded && excludedBy.length > 0 && (
+                    {f.excluded && f.excluded_by.length > 0 && (
                       <div className="under">
                         {f.feed ? "Excluded from future selection by" : "Excluded by"}{" "}
-                        {excludedBy.map(escapeControl).join(", ")}
+                        {f.excluded_by.map(escapeControl).join(", ")}
                       </div>
                     )}
                   </td>
@@ -2161,13 +2169,12 @@ function ProviderSettingsForm({
       if (e instanceof IntentConflictError) {
         onSettingsStateChange((prev) => ({
           ...prev,
-          conflict: {
+          conflict: nextIntentConflict(prev.conflict, {
             current: e.current,
             currentStored: e.currentStored as FeedProviderDef,
             currentRevision: e.currentRevision,
             fields: e.fields,
-            count: (prev.conflict?.count ?? 0) + 1,
-          },
+          }),
         }));
         return;
       }
@@ -2175,13 +2182,14 @@ function ProviderSettingsForm({
         const latest = await fetchProviderResolved(provider.id).catch(() => null);
         onSettingsStateChange((prev) => ({
           ...prev,
-          conflict: {
-            current: latest ?? prev.conflict?.current ?? resolved,
-            currentStored: asProviderDef(latest?.stored, prev.conflict?.currentStored ?? base.stored),
-            currentRevision: latest?.revision ?? prev.conflict?.currentRevision ?? null,
-            fields: prev.conflict?.fields ?? [],
-            count: (prev.conflict?.count ?? 0) + 1,
-          },
+          conflict: resolveIntentChangedConflict({
+            kind: "provider",
+            base,
+            mine,
+            latest,
+            fallbackView: resolved,
+            prev: prev.conflict,
+          }),
         }));
         return;
       }
@@ -2346,11 +2354,15 @@ export function LiveProviderInspector({
   const savedSingleGlob = savedGlobs.length === 1 ? (savedGlobs[0]?.match ?? "") : "";
   const patternDirty =
     filesState.patternDraft !== null && filesState.patternDraft.trim() !== savedSingleGlob;
+  const pendingReview = discoveriesQuery.data?.pending ?? [];
+  const pendingReviewIds = new Set(pendingReview.map((p) => p.feed));
+  const activeReviewSelectedCount = Array.from(filesState.review.selected).filter((id) =>
+    pendingReviewIds.has(id),
+  ).length;
   const filesDirty =
     patternDirty ||
     filesState.selectedMap.size > 0 ||
-    filesState.review.selected.size > 0;
-  const pendingReview = discoveriesQuery.data?.pending ?? [];
+    activeReviewSelectedCount > 0;
 
   function renderContent() {
     if (providersQuery.isPending) return <div className="tab-body"><p>Loading provider…</p></div>;

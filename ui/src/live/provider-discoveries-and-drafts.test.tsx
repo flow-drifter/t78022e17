@@ -84,7 +84,7 @@ describe("Discovery review workflow and pending counts (#1281)", () => {
       { path: "/feed-providers", body: { items: [p1, p2] } },
       {
         path: "/feed-provider-status",
-        body: {
+        body: () => ({
           items: [
             {
               provider: "gh",
@@ -97,6 +97,7 @@ describe("Discovery review workflow and pending counts (#1281)", () => {
               feeds: ["gh-new", "gh-reopened"],
               lists_files: true,
               listing_incomplete: false,
+              pending_review: discoveries.pending.length,
               skipped: { provider_cap: 1, install_limit: 0, pending: 0, cap: 50, limit: 100 },
               trigger: "dynamic",
             },
@@ -111,27 +112,16 @@ describe("Discovery review workflow and pending counts (#1281)", () => {
               feeds: [],
               lists_files: false,
               listing_incomplete: false,
+              pending_review: 0,
               skipped: { provider_cap: 0, install_limit: 0, pending: 0, cap: 50, limit: 100 },
               trigger: "dynamic",
             },
           ],
-        },
-      },
-      {
-        path: "/feed-providers-review",
-        body: () =>
-          discoveries.pending.map((item) => ({
-            provider: "gh",
-            feed: item.feed,
-            name: item.name,
-            file: item.file,
-            alert: item.alert ?? 0,
-            raised_at: item.discovered_at ?? "2026-12-19T05:00:00Z",
-          })),
+        }),
       },
       {
         path: "/feed-providers/gh/status",
-        body: {
+        body: () => ({
           provider: "gh",
           name: "GitHub Feeds",
           module: "github",
@@ -142,9 +132,10 @@ describe("Discovery review workflow and pending counts (#1281)", () => {
           feeds: ["gh-new", "gh-reopened"],
           lists_files: true,
           listing_incomplete: false,
+          pending_review: discoveries.pending.length,
           skipped: { provider_cap: 1, install_limit: 0, pending: 0, cap: 50, limit: 100 },
           trigger: "dynamic",
-        },
+        }),
       },
       { path: "/feed-providers/gh/discoveries", body: () => discoveries },
       {
@@ -284,6 +275,10 @@ describe("Discovery review workflow and pending counts (#1281)", () => {
       expect(reviewCalls).toHaveLength(2);
       expect(reviewCalls[1]?.body).toEqual({ feeds: ["gh-new"], action: "keep" });
     });
+    // Once all pending feeds are reviewed, no stale review selection keeps data-unsaved stuck.
+    await waitFor(() => {
+      expect(document.querySelector("[data-unsaved]")).toBeNull();
+    });
     provView.unmount();
   });
 });
@@ -327,6 +322,7 @@ describe("Provider Files & Settings draft preservation and write guard (Checklis
           feeds: [],
           lists_files: true,
           listing_incomplete: false,
+          pending_review: 0,
           skipped: { provider_cap: 0, install_limit: 0, pending: 0, cap: 50, limit: 100 },
           trigger: "dynamic",
         },
@@ -344,6 +340,7 @@ describe("Provider Files & Settings draft preservation and write guard (Checklis
           feeds: [],
           lists_files: true,
           listing_incomplete: false,
+          pending_review: 0,
           skipped: { provider_cap: 0, install_limit: 0, pending: 0, cap: 50, limit: 100 },
           trigger: "dynamic",
         },

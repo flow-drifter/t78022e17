@@ -17041,12 +17041,10 @@
             ]
           },
           "excluded": {
-            "default": false,
             "description": "Whether an `exclude` entry on the provider matches this path.",
             "type": "boolean"
           },
           "excluded_by": {
-            "default": [],
             "description": "Every `exclude` pattern on the provider that matches this path.",
             "items": {
               "type": "string"
@@ -17079,6 +17077,8 @@
         "required": [
           "file",
           "selected",
+          "excluded",
+          "excluded_by",
           "detect_candidates"
         ],
         "type": "object"
@@ -17192,6 +17192,12 @@
               "null"
             ]
           },
+          "pending_review": {
+            "description": "Its feeds currently awaiting discovery review (including reopened feeds without an open\n`feed_added` alert), matching `GET feed-providers/{id}/discoveries`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "provider": {
             "type": "string"
           },
@@ -17227,7 +17233,8 @@
           "feeds",
           "lists_files",
           "listing_incomplete",
-          "skipped"
+          "skipped",
+          "pending_review"
         ],
         "type": "object"
       },

@@ -4725,4 +4725,56 @@ async fn listing_exclusions_and_prospective_pattern_preserve_templates_and_refus
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(get_json(&c, "/feed-providers/ex").await["files"], json!([]));
     assert!(c.state.feeds.def("ex-lists-a").is_some());
+
+    // 6. ProviderStatus.pending_review matches discoveries.pending, including reopened feeds
+    //    that no longer have an open feed_added alert.
+    let disc_before = get_json(&c, "/feed-providers/ex/discoveries").await;
+    let pending_ids: Vec<String> = disc_before["pending"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["feed"].as_str().map(str::to_string))
+        .collect();
+    assert!(pending_ids.contains(&"ex-lists-a".to_string()), "{disc_before}");
+    assert_eq!(
+        get_json(&c, "/feed-providers/ex/status").await["pending_review"],
+        pending_ids.len()
+    );
+    let (st, v) = post(
+        &c,
+        "/feed-providers/ex/discoveries/review",
+        json!({"feeds": pending_ids, "action": {"add_to_bundle": "block-common"}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(
+        get_json(&c, "/feed-providers/ex/status").await["pending_review"],
+        0
+    );
+
+    // Removing ex-lists-a from its bundle reopens it for review without reopening feed_added alert.
+    let mut bundle = get_json(&c, "/bundles/block-common").await;
+    bundle["feeds"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|item| item["feed"] != "ex-lists-a");
+    let (st, v) = put(&c, "/bundles/block-common", bundle).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let disc = get_json(&c, "/feed-providers/ex/discoveries").await;
+    assert_eq!(disc["pending"].as_array().unwrap().len(), 1, "{disc}");
+    assert_eq!(disc["pending"][0]["feed"], "ex-lists-a", "{disc}");
+    assert_eq!(disc["pending"][0]["reopened"], true, "{disc}");
+    assert!(disc["pending"][0]["alert"].is_null(), "{disc}");
+    assert_eq!(
+        get_json(&c, "/feed-providers/ex/status").await["pending_review"],
+        1
+    );
+    let list_row = get_json(&c, "/feed-provider-status").await["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["provider"] == "ex")
+        .cloned()
+        .expect("ex in provider status list");
+    assert_eq!(list_row["pending_review"], 1, "{list_row}");
 }

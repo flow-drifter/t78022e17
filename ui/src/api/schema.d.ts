@@ -7740,11 +7740,11 @@ export type ProviderFile = {
     /**
      * Whether an `exclude` entry on the provider matches this path.
      */
-    excluded?: boolean;
+    excluded: boolean;
     /**
      * Every `exclude` pattern on the provider that matches this path.
      */
-    excluded_by?: Array<string>;
+    excluded_by: Array<string>;
     /**
      * The feed that reads it; none: **Add as feed** adds it to `files`.
      */
@@ -7822,6 +7822,11 @@ export type ProviderStatus = {
      * or an `http` origin's `Retry-After`): no check, "Check now" included, starts before it.
      */
     paused_until?: string | null;
+    /**
+     * Its feeds currently awaiting discovery review (including reopened feeds without an open
+     * `feed_added` alert), matching `GET feed-providers/{id}/discoveries`.
+     */
+    pending_review: number;
     provider: string;
     /**
      * Its selected files without a feed, by reason (A-41), from the provider's own state, not

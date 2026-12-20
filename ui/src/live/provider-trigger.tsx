@@ -173,12 +173,13 @@ export function validateTriggerDraft(
   opts?: { requireQueue?: boolean },
 ): Record<string, string> {
   if (draft?.resetToDefault) return {};
-  const base = savedTriggerFields(saved);
   const eff = resolveTriggerDraft(saved, draft);
   const errors: Record<string, string> = {};
 
-  const savedMinSecs = parseCoreDuration(base.min_interval);
-  const allowZeroSqsMin = eff.kind === "sqs" && savedMinSecs !== null && savedMinSecs < MIN_INTERVAL_SECS;
+  // Core allows 0s–7d for SQS triggers on modules that opt into `receives_sqs_messages()` and
+  // 1m–7d for all other triggers; avoid duplicating module-capability rules client-side and let
+  // Core return its field error when a non-SQS-message module rejects values under 1m.
+  const allowZeroSqsMin = eff.kind === "sqs";
   const minSecs = parseCoreDuration(eff.min_interval);
   const minLower = allowZeroSqsMin ? 0 : MIN_INTERVAL_SECS;
   if (minSecs === null || minSecs < minLower || minSecs > MAX_INTERVAL_SECS) {

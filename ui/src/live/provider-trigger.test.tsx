@@ -69,6 +69,10 @@ describe("provider trigger helpers (#1278)", () => {
     expect(sqsErr["trigger.queue"]).toMatch(/Select an SQS queue/);
     expect(sqsErr["trigger.backstop"]).toMatch(/1m–7d/);
     expect(sqsErr["trigger.match[0]"]).toMatch(/JSONPath/);
+    // New SQS triggers allow 0s client-side so Core enforces module receives_sqs_messages capability.
+    expect(
+      validateTriggerDraft({ kind: "dynamic", min_interval: "2m" }, { kind: "sqs", queue: "q1", min_interval: "0s" }),
+    ).toEqual({});
     expect(isTriggerDraftDirty({ kind: "dynamic", min_interval: "2m" }, { min_interval: "2m" })).toBe(false);
     expect(isTriggerDraftDirty({ kind: "dynamic", min_interval: "2m" }, { min_interval: "15m" })).toBe(true);
   });

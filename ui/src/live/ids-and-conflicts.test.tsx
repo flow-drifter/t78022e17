@@ -8,6 +8,7 @@ import { feedIntentView, providerIntentView } from "@/test/feed-core";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { LiveApp } from "./app";
 import { buildFinderResults } from "./finder-index";
+import { nextIntentConflict, resolveIntentChangedConflict } from "./intent-conflict";
 
 const UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
@@ -353,6 +354,7 @@ function createProviderServer(initialStored: Record<string, unknown>) {
         feeds: [],
         lists_files: false,
         listing_incomplete: false,
+        pending_review: 0,
         skipped: { provider_cap: 0, install_limit: 0, pending: 0 },
         trigger: "dynamic",
       }),
@@ -568,6 +570,11 @@ describe("concurrent feed and feed provider settings conflict protection (#1303)
       headers: { Authorization: "Bearer ${secret:tok-c}" },
     });
 
+    // Clicking Apply Changes again when the server revision has not changed does NOT claim "changed again".
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText("Feed provider changed elsewhere")).toBeVisible();
+    expect(screen.queryByText("Feed provider changed again elsewhere")).not.toBeInTheDocument();
+
     // A competing URL change lands while Writer A is reviewing -> repeated conflict blocks silent send to new URL!
     server.injectRaceBeforeNextPut((cur) => ({
       ...cur,
@@ -596,5 +603,42 @@ describe("concurrent feed and feed provider settings conflict protection (#1303)
 
     const puts = api.calls.filter((c) => c.method === "PUT" && c.path === "/feed-providers/lists");
     expect(puts.every((p) => p.query.get("base_revision") !== null)).toBe(true);
+  });
+
+  it("computes overlapping fields on fallback 409 intent_changed and avoids incrementing count on unchanged revision", () => {
+    const base = { stored: { id: "f1", name: "Base", category: "security" }, revision: "rev-1" };
+    const mine = { id: "f1", name: "Mine", category: "security" };
+    const theirs = { id: "f1", name: "Theirs", category: "security" };
+    const latestView = { ...feedIntentView(theirs), revision: "rev-2" };
+
+    const first = resolveIntentChangedConflict({
+      kind: "feed",
+      base,
+      mine,
+      latest: latestView,
+      fallbackView: latestView,
+      prev: null,
+    });
+    expect(first.fields).toEqual(["name"]);
+    expect(first.count).toBe(1);
+
+    // Repeating against the same revision keeps count at 1 instead of claiming "changed again".
+    const repeatedSameRev = nextIntentConflict(first, {
+      current: latestView,
+      currentStored: theirs,
+      currentRevision: "rev-2",
+      fields: ["name"],
+    });
+    expect(repeatedSameRev.count).toBe(1);
+
+    // Moving to a new revision increments count to 2.
+    const third = { id: "f1", name: "Third", category: "security" };
+    const movedRev = nextIntentConflict(first, {
+      current: { ...feedIntentView(third), revision: "rev-3" },
+      currentStored: third,
+      currentRevision: "rev-3",
+      fields: ["name"],
+    });
+    expect(movedRev.count).toBe(2);
   });
 });

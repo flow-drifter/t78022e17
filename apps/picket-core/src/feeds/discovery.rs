@@ -250,15 +250,31 @@ pub struct Discoveries {
     pub reviewed: u64,
 }
 
+/// SQL predicate matching feeds awaiting discovery review: enabled, not in any bundle,
+/// and not explicitly marked `keep`. Shared by `GET …/discoveries` and `ProviderStatus.pending_review`.
+const PENDING_PREDICATE: &str = "f.enabled = 1 \
+    AND NOT EXISTS (SELECT 1 FROM bundle_feeds b WHERE b.feed_id = f.id) \
+    AND coalesce(s.review_action, '') != 'keep'";
+
+/// Count of a provider's feeds currently awaiting discovery review (including reopened feeds).
+pub fn pending_count(c: &rusqlite::Connection, provider: &str) -> rusqlite::Result<u64> {
+    let sql = format!(
+        "SELECT count(*) FROM feeds f LEFT JOIN feed_state s ON s.feed_id = f.id \
+         WHERE f.provider_id = ?1 AND {PENDING_PREDICATE}"
+    );
+    let n: i64 = c.query_row(&sql, [provider], |r| r.get(0))?;
+    Ok(crate::util::nonneg(n))
+}
+
 fn pending_rows(c: &rusqlite::Connection, provider: &str) -> rusqlite::Result<(Vec<PendingFeed>, u64)> {
-    let mut st = c.prepare(
+    let sql = format!(
         "SELECT f.id, f.file, f.name, s.discovered_at, s.review_action,
                 (SELECT a.id FROM alerts a WHERE a.dedupe_key = 'feed_added:' || f.id AND a.state = 'open'),
-                f.enabled = 1 AND NOT EXISTS (SELECT 1 FROM bundle_feeds b WHERE b.feed_id = f.id)
-                  AND coalesce(s.review_action, '') != 'keep'
+                {PENDING_PREDICATE}
          FROM feeds f LEFT JOIN feed_state s ON s.feed_id = f.id
-         WHERE f.provider_id = ?1 ORDER BY f.id",
-    )?;
+         WHERE f.provider_id = ?1 ORDER BY f.id"
+    );
+    let mut st = c.prepare(&sql)?;
     let mut pending = Vec::new();
     let mut reviewed = 0u64;
     let rows = st.query_map([provider], |r| {

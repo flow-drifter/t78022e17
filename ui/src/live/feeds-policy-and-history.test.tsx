@@ -1127,6 +1127,7 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
           feeds: ["existing-feed"],
           lists_files: true,
           listing_incomplete: false,
+          pending_review: 0,
           skipped: { provider_cap: 2, install_limit: 1, pending: 1, cap: 50, limit: 500 },
           trigger: "dynamic",
         },
@@ -1144,6 +1145,8 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
             {
               file: "domains/active.txt",
               selected: true,
+              excluded: false,
+              excluded_by: [],
               feed: "existing-feed",
               no_feed: null,
               confirmed_format: "plain",
@@ -1154,6 +1157,8 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
             {
               file: "domains/queued.txt",
               selected: true,
+              excluded: false,
+              excluded_by: [],
               feed: null,
               no_feed: "pending",
               confirmed_format: null,

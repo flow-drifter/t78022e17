@@ -83,6 +83,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
           feeds: ["gh-custom"],
           lists_files: true,
           listing_incomplete: false,
+          pending_review: 0,
           skipped: { provider_cap: 0, install_limit: 0, pending: 0, cap: 50, limit: 100 },
           trigger: "dynamic",
         },
@@ -127,7 +128,8 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     window.history.replaceState(null, "", "/providers/gh/files");
     render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
 
-    // 1. Existing unprobed feed + new probed file: sends existing feed's saved format ("adblock") without demanding a manual format picker.
+    // 1. Existing unprobed feed + new probed file: omits format on the existing feed so Core
+    //    always preserves its saved format and template without demanding a manual format picker.
     const customBox = await screen.findByRole("checkbox", { name: "Select lists/custom.txt" });
     fireEvent.click(customBox);
     fireEvent.click(screen.getByRole("checkbox", { name: "Select lists/new.txt" }));
@@ -140,7 +142,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
       const apply = api.calls.find((c) => c.method === "POST" && c.path === "/feed-providers/gh/files/apply");
       expect(apply?.body).toEqual({
         add: [
-          { file: "lists/custom.txt", format: "adblock", bundles: ["block-main"] },
+          { file: "lists/custom.txt", bundles: ["block-main"] },
           { file: "lists/new.txt", format: "hosts", bundles: ["block-main"] },
         ],
       });
@@ -203,6 +205,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
           feeds: ["ex-active"],
           lists_files: true,
           listing_incomplete: false,
+          pending_review: 0,
           skipped: { provider_cap: 0, install_limit: 0, pending: 0, cap: 50, limit: 100 },
           trigger: "dynamic",
         },
@@ -280,7 +283,18 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
       expect(call).toBeDefined();
     });
 
-    // 3. Active feed selection does not offer Ignore and requires explicit confirmation to remove.
+    // 3a. Choosing Ignore on an available file and then adding an active feed keeps Ignore
+    //     selected with a warning and disables Apply instead of silently switching to Add.
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select lists/open.txt" }));
+    fireEvent.click(screen.getByRole("button", { name: /1 selected/ }));
+    await choose("File action", "Ignore files");
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select lists/active.txt" }));
+    expect(screen.getByRole("combobox", { name: "File action" })).toHaveTextContent("Ignore files");
+    expect(screen.getByText(/Active feeds cannot be ignored/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Apply selection" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Clear selection" }));
+
+    // 3b. Active feed selection does not offer Ignore and requires explicit confirmation to remove.
     fireEvent.click(screen.getByRole("checkbox", { name: "Select lists/active.txt" }));
     fireEvent.click(screen.getByRole("button", { name: /1 selected/ }));
     fireEvent.click(screen.getByRole("combobox", { name: "File action" }));
