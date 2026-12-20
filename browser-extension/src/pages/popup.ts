@@ -114,7 +114,12 @@ export async function startPopup(env: PopupEnv = defaultEnv()): Promise<void> {
   const edgeNowMs = (): number => env.nowMs() + skewMs;
   const renderAllows = (list: AllowList): void => {
     allowsList.replaceChildren();
-    showStatus(allowsStatus, '');
+    showStatus(
+      allowsStatus,
+      list.truncated === true
+        ? 'Showing a partial list of active temporary allows. Click Refresh to load the rest.'
+        : '',
+    );
     skewMs = list.skewMs;
     const live = [...list.allows].sort((a, b) => a.expires_at - b.expires_at);
     if (live.length === 0) {

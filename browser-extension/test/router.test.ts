@@ -395,6 +395,199 @@ describe('message passing from a page', () => {
     expect(fetch.mock.calls.map((c) => c[1].method)).toEqual(['PATCH', 'GET', 'GET']);
   });
 
+  it('fetches remaining allows after a truncated createAllows PATCH while preserving changed entries and retry_after_s', async () => {
+    const existing = Array.from({ length: 620 }, (_, i) => ({
+      allow_id: `a-${String(i).padStart(4, '0')}`,
+      kind: 'dns' as const,
+      target: `busy${String(i)}.example`,
+      expires_at: 2_000_000_000,
+    }));
+    const fresh = {
+      allow_id: 'a-fresh',
+      kind: 'dns' as const,
+      target: 'ads.example',
+      expires_at: 2_000_000_900,
+      retry_after_s: 45,
+    };
+    const fullFromGet = [...existing, { ...fresh, retry_after_s: undefined }];
+    const { fetch } = setup((url, init) => {
+      if (init.method === 'PATCH') {
+        return new Response(JSON.stringify([fresh, ...existing.slice(0, 499)]), {
+          status: 200,
+          headers: {
+            'content-type': 'application/json',
+            date: new Date(1_700_000_000_000).toUTCString(),
+            'x-picket-truncated': 'true',
+          },
+        });
+      }
+      if (url.includes('limit=1')) {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'content-type': 'application/json', date: new Date(1_700_000_000_000).toUTCString() },
+        });
+      }
+      if (url.includes('cursor=a-0499')) {
+        return Response.json(fullFromGet.slice(500));
+      }
+      return new Response(JSON.stringify(fullFromGet.slice(0, 500)), {
+        status: 200,
+        headers: {
+          'content-type': 'application/json',
+          'x-picket-next-cursor': 'a-0499',
+          'x-picket-truncated': 'true',
+        },
+      });
+    });
+    await configure();
+    fake.sender = { url: `${BASE}popup.html`, tabId: undefined };
+    const res = await send({
+      type: 'createAllows',
+      durationS: 900,
+      entries: [{ kind: 'dns', blockId: 'abcdefgh', name: 'ads.example', subdomains: false }],
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.value.allows).toHaveLength(621);
+      expect(res.value.truncated).toBeUndefined();
+      expect(res.value.created[0]).toMatchObject({ allow_id: 'a-fresh', retry_after_s: 45 });
+      expect(res.value.allows.find((a) => a.allow_id === 'a-fresh')?.retry_after_s).toBe(45);
+    }
+    expect(fetch.mock.calls.map((c) => c[1].method)).toEqual(['GET', 'PATCH', 'GET', 'GET']);
+  });
+
+  it('continues from x-picket-next-cursor on a partial PATCH reply without re-fetching page 1', async () => {
+    const first = { allow_id: 'a-1', kind: 'dns' as const, target: 'ads.example', expires_at: 2_000_000_900, retry_after_s: 20 };
+    const second = { allow_id: 'a-2', kind: 'dns' as const, target: 'other.example', expires_at: 2_000_000_900 };
+    const { fetch } = setup((url, init) => {
+      if (init.method === 'PATCH') {
+        return new Response(JSON.stringify([first]), {
+          status: 200,
+          headers: {
+            'content-type': 'application/json',
+            date: new Date(1_700_000_000_000).toUTCString(),
+            'x-picket-next-cursor': 'a-1',
+            'x-picket-truncated': 'true',
+          },
+        });
+      }
+      if (url.includes('limit=1')) {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'content-type': 'application/json', date: new Date(1_700_000_000_000).toUTCString() },
+        });
+      }
+      expect(url).toContain('cursor=a-1');
+      return Response.json([second]);
+    });
+    await configure();
+    fake.sender = { url: `${BASE}popup.html`, tabId: undefined };
+    const res = await send({
+      type: 'createAllows',
+      durationS: 900,
+      entries: [
+        { kind: 'dns', blockId: 'abcdefgh', name: 'ads.example', subdomains: false },
+        { kind: 'dns', blockId: 'ijklmnop', name: 'other.example', subdomains: false },
+      ],
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.value.allows).toEqual([first, second]);
+      expect(res.value.created.map((a) => a.allow_id)).toEqual(['a-1', 'a-2']);
+      expect(res.value.created[0]?.retry_after_s).toBe(20);
+    }
+    expect(fetch.mock.calls.map((c) => c[1].method)).toEqual(['GET', 'PATCH', 'GET']);
+  });
+
+  it('skips full-list GET for block.html when a truncated PATCH already confirms all entries, and reports outcomeUnknown if a missing entry follow-up fails', async () => {
+    const fresh = { allow_id: 'a-fresh', kind: 'dns' as const, target: 'ads.example', expires_at: 2_000_000_900, retry_after_s: 15 };
+    const { fetch } = setup((url, init) => {
+      if (init.method === 'PATCH') {
+        return new Response(JSON.stringify([fresh]), {
+          status: 200,
+          headers: {
+            'content-type': 'application/json',
+            date: new Date(1_700_000_000_000).toUTCString(),
+            'x-picket-truncated': 'true',
+          },
+        });
+      }
+      if (url.includes('limit=1')) {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'content-type': 'application/json', date: new Date(1_700_000_000_000).toUTCString() },
+        });
+      }
+      throw new TypeError('follow-up failed');
+    });
+    await configure();
+    fake.sender = { url: `${BASE}block.html?kind=dns`, tabId: 3 };
+    const confirmed = await send({
+      type: 'createAllows',
+      durationS: 900,
+      entries: [{ kind: 'dns', blockId: 'abcdefgh', name: 'ads.example', subdomains: false }],
+    });
+    expect(confirmed.ok).toBe(true);
+    if (confirmed.ok) {
+      expect(confirmed.value.created[0]).toMatchObject({ allow_id: 'a-fresh', retry_after_s: 15 });
+      expect(confirmed.value.truncated).toBe(true);
+    }
+    expect(fetch.mock.calls.map((c) => c[1].method)).toEqual(['GET', 'PATCH']);
+
+    // When a requested entry is omitted from the truncated PATCH and follow-up GET fails, outcome is unknown.
+    const missingFollowup = await send({
+      type: 'createAllows',
+      durationS: 900,
+      entries: [{ kind: 'dns', blockId: 'ijklmnop', name: 'missing.example', subdomains: false }],
+    });
+    expect(missingFollowup).toMatchObject({ ok: false, error: { kind: 'network', outcomeUnknown: true } });
+  });
+
+  it('keeps confirmed popup createAllows and endAllow results when a follow-up GET fails after truncated PATCH', async () => {
+    const fresh = { allow_id: 'a-fresh', kind: 'dns' as const, target: 'ads.example', expires_at: 2_000_000_900, retry_after_s: 30 };
+    setup((url, init) => {
+      if (init.method === 'PATCH') {
+        const body = JSON.parse(init.body as string) as { allow_id?: string }[];
+        const payload = body[0]?.allow_id === 'a-old' ? [] : [fresh];
+        return new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: {
+            'content-type': 'application/json',
+            date: new Date(1_700_000_000_000).toUTCString(),
+            'x-picket-truncated': 'true',
+          },
+        });
+      }
+      if (url.includes('limit=1')) {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'content-type': 'application/json', date: new Date(1_700_000_000_000).toUTCString() },
+        });
+      }
+      throw new TypeError('offline');
+    });
+    await configure();
+    fake.sender = { url: `${BASE}popup.html`, tabId: undefined };
+
+    const created = await send({
+      type: 'createAllows',
+      durationS: 900,
+      entries: [{ kind: 'dns', blockId: 'abcdefgh', name: 'ads.example', subdomains: false }],
+    });
+    expect(created.ok).toBe(true);
+    if (created.ok) {
+      expect(created.value.truncated).toBe(true);
+      expect(created.value.created[0]).toMatchObject({ allow_id: 'a-fresh', retry_after_s: 30 });
+    }
+
+    const ended = await send({ type: 'endAllow', allowId: 'a-old' });
+    expect(ended.ok).toBe(true);
+    if (ended.ok) {
+      expect(ended.value.truncated).toBe(true);
+      expect(ended.value.allows).toEqual([]);
+    }
+  });
+
   it("lists a tab's blocked hosts", async () => {
     const { deps } = setup();
     expect(await send({ type: 'tabBlocks', tabId: 4 })).toEqual({

@@ -15,7 +15,7 @@ import {
   type TabBlock,
 } from '../shared/messages';
 import { originPattern, parseCoreUrl, parseEdgeUrl, type Settings } from '../shared/settings';
-import type { EdgeClient } from './edge-client';
+import type { AllowPage, EdgeClient } from './edge-client';
 
 export interface Sender {
   id?: string;
@@ -70,12 +70,71 @@ export function allowForEntry(allows: readonly AllowView[], e: NewAllow): AllowV
   return allows.find((a) => same(a) && a.retry_after_s !== undefined) ?? allows.find(same);
 }
 
+/**
+ * Merges a full paginated `GET` allow list with a partial `PATCH` reply: attaches `retry_after_s`
+ * from changed `PATCH` entries onto matching items and keeps any confirmed changed entry even if
+ * the follow-up list missed it.
+ */
+function mergePartialAllows(patchAllows: readonly AllowView[], fullAllows: readonly AllowView[]): AllowView[] {
+  const byId = new Map<string, AllowView>();
+  for (const a of patchAllows) {
+    byId.set(a.allow_id, a);
+  }
+  const seen = new Set<string>();
+  const merged: AllowView[] = [];
+  for (const a of fullAllows) {
+    const changed = byId.get(a.allow_id);
+    seen.add(a.allow_id);
+    if (changed?.retry_after_s !== undefined && a.retry_after_s === undefined) {
+      merged.push({ ...a, retry_after_s: changed.retry_after_s });
+    } else {
+      merged.push(a);
+    }
+  }
+  for (const a of patchAllows) {
+    if (a.retry_after_s !== undefined && !seen.has(a.allow_id)) {
+      seen.add(a.allow_id);
+      merged.push(a);
+    }
+  }
+  return merged;
+}
+
+/**
+ * Fetches remaining active allows after a truncated `PATCH` reply while preserving every changed
+ * entry and its `retry_after_s`.
+ */
+async function completePartialAllows(client: EdgeClient, page: AllowPage): Promise<Result<AllowView[]>> {
+  if (page.nextCursor !== null) {
+    const rest = await client.listAllows(page.nextCursor);
+    if (!rest.ok) {
+      return rest;
+    }
+    const merged: AllowView[] = [...page.allows];
+    const seen = new Set(page.allows.map((a) => a.allow_id));
+    for (const a of rest.value) {
+      if (!seen.has(a.allow_id)) {
+        seen.add(a.allow_id);
+        merged.push(a);
+      }
+    }
+    return ok(merged);
+  }
+  const full = await client.listAllows();
+  return full.ok ? ok(mergePartialAllows(page.allows, full.value)) : full;
+}
+
 export class Router {
   constructor(private readonly deps: RouterDeps) {}
 
   /** True for a message from one of this extension's pages. */
   isOwnPage(sender: Sender): boolean {
     return sender.id === this.deps.extensionId && typeof sender.url === 'string' && sender.url.startsWith(this.deps.extensionBase);
+  }
+
+  /** True when the message came from the extension's block page (which only needs created entries). */
+  private isBlockPage(sender: Sender): boolean {
+    return typeof sender.url === 'string' && sender.url.startsWith(`${this.deps.extensionBase}block.html`);
   }
 
   async handle(message: unknown, sender: Sender): Promise<Result<unknown>> {
@@ -112,21 +171,36 @@ export class Router {
         if (!c.ok) {
           return c;
         }
-        // `expires_at` = the edge's now + the duration (§3 step 4): learnt first if not known.
-        const now = await c.value.edgeNowS();
+        // `expires_at` = the edge's now + the duration: learnt first if not known.
+        const client = c.value;
+        const now = await client.edgeNowS();
         if (!now.ok) {
           return now;
         }
         const until = now.value + req.durationS;
         sent.change = true;
-        const r = await c.value.patch(req.entries.map((e) => entryOf(e, until)));
+        const r = await client.patchPage(req.entries.map((e) => entryOf(e, until)));
         if (!r.ok) {
           return this.changeFailed(r.error);
         }
         this.deps.allowsChanged();
-        // A 200 lists the device's active allows; one missing for an entry means nothing was
-        // allowed for it (a past `expires_at` only revokes), whatever the status says.
-        const found = req.entries.map((e) => allowForEntry(r.value, e));
+        // A 200 lists the device's active allows; when the reply is truncated, fetch remaining
+        // entries if any requested entry was omitted or the caller renders the full allow list,
+        // while preserving changed entries and their `retry_after_s`.
+        let allows = r.value.allows;
+        let found = req.entries.map((e) => allowForEntry(allows, e));
+        const missingInPatch = found.some((a) => a === undefined);
+        let truncated = r.value.truncated;
+        if (r.value.truncated && (missingInPatch || !this.isBlockPage(sender))) {
+          const completed = await completePartialAllows(client, r.value);
+          if (completed.ok) {
+            allows = completed.value;
+            found = req.entries.map((e) => allowForEntry(allows, e));
+            truncated = false;
+          } else if (missingInPatch) {
+            return this.changeFailed(completed.error, true);
+          }
+        }
         const index = found.indexOf(undefined);
         const e = req.entries[index];
         if (e !== undefined) {
@@ -139,7 +213,13 @@ export class Router {
           return fail({ kind: 'not_applied', index, message: `The edge lists no allow for ${target}, so it is still blocked.${rest}` });
         }
         const created = found.filter((a): a is AllowView => a !== undefined);
-        return ok({ allows: r.value, created, requestedUntil: until, skewMs: c.value.clock.skewMs });
+        return ok({
+          allows,
+          created,
+          requestedUntil: until,
+          skewMs: client.clock.skewMs,
+          ...(truncated ? { truncated: true } : {}),
+        });
       }
       case 'endAllow': {
         const c = await this.edge();
@@ -155,7 +235,11 @@ export class Router {
         }
         this.deps.allowsChanged();
         if (r.value.truncated) {
-          return listOf(client, await client.listAllows());
+          const completed = await completePartialAllows(client, r.value);
+          if (completed.ok) {
+            return ok({ allows: completed.value, skewMs: client.clock.skewMs });
+          }
+          return ok({ allows: r.value.allows, skewMs: client.clock.skewMs, truncated: true });
         }
         return ok({ allows: r.value.allows, skewMs: client.clock.skewMs });
       }

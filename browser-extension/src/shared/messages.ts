@@ -42,6 +42,8 @@ export type NewAllow =
 export interface AllowList {
   allows: AllowView[];
   skewMs: number;
+  /** True when the response carries only a partial active allow slice because follow-up reads were skipped or failed. */
+  truncated?: boolean;
 }
 
 export interface CreateResult extends AllowList {

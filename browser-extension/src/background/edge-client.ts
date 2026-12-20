@@ -337,6 +337,12 @@ function appendUniqueAllows(out: AllowView[], seen: Set<string>, page: readonly 
   }
 }
 
+export interface AllowPage {
+  allows: AllowView[];
+  nextCursor: string | null;
+  truncated: boolean;
+}
+
 export class EdgeClient {
   readonly origin: string;
   readonly clock: EdgeClock;
@@ -355,10 +361,10 @@ export class EdgeClient {
   }
 
   /** `GET /v1/temporary-allows`: this device's active allows across all cursor pages. */
-  async listAllows(): Promise<Result<AllowView[]>> {
+  async listAllows(startCursor: string | null = null): Promise<Result<AllowView[]>> {
     const out: AllowView[] = [];
     const seen = new Set<string>();
-    let cursor: string | null = null;
+    let cursor: string | null = startCursor;
     for (let page = 0; page < MAX_PAGES && out.length < MAX_ALLOWS; page++) {
       const query = cursor === null ? '' : `?limit=${String(PAGE_LIMIT)}&cursor=${encodeURIComponent(cursor)}`;
       const r = await this.apiPage('GET', null, query);
@@ -400,8 +406,8 @@ export class EdgeClient {
     return r.ok ? ok(r.value.allows) : r;
   }
 
-  /** `PATCH /v1/temporary-allows`, also reporting whether the edge truncated the active allow list. */
-  patchPage(entries: readonly AllowEntry[]): Promise<Result<{ allows: AllowView[]; truncated: boolean }>> {
+  /** `PATCH /v1/temporary-allows`, also reporting pagination and truncation headers. */
+  patchPage(entries: readonly AllowEntry[]): Promise<Result<AllowPage>> {
     const bad = checkEntries(entries);
     return bad === null ? this.apiPage('PATCH', entries, '') : Promise.resolve(fail(bad));
   }
@@ -446,7 +452,7 @@ export class EdgeClient {
     method: 'GET' | 'PATCH',
     entries: readonly AllowEntry[] | null,
     query: string,
-  ): Promise<Result<{ allows: AllowView[]; nextCursor: string | null; truncated: boolean }>> {
+  ): Promise<Result<AllowPage>> {
     const headers: Record<string, string> = { Accept: 'application/json' };
     const init: RequestInit = { method, headers };
     if (entries !== null) {
