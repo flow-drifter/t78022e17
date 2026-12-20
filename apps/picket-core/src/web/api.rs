@@ -2270,7 +2270,14 @@ pub fn routes() -> Routes {
                 "409",
                 "`not_a_block`: the record is not a block with a block id; `profile_gone`: its profile no longer exists; `too_long`: over the profile's temporary_allows.max_duration; `too_many_grants`: as many grants as an edge's object carries already wait. Nothing was asked for.",
             )
-            .err("403", "The record's profile doesn't permit temporary allows (temporary_allows.self_service is false)"),
+            .err(
+                "403",
+                "The blocked query has no verified device MAC address, the device is no longer authorised for the profile, or a governing profile doesn't permit temporary allows (temporary_allows.self_service is false or max_duration is below 60 seconds).",
+            )
+            .err(
+                "503",
+                "The gateway has no configured UniFi controller, or its UniFi assignment is unavailable or expired.",
+            ),
             edge_grant_allow,
         )
         .route(

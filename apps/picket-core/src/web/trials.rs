@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 use crate::config::change::bundle_revision;
 use crate::config::model::{BundlePurpose, EntityKind, Model, ProfileDef};
 use crate::config::store::{self, Actor, Committed, Effects, Op, SaveOpts};
-use crate::config::{layers, profile_live, refs};
+use crate::config::{layers, profile_live};
 use crate::error::CoreError;
 use crate::state::SharedState;
 use crate::web::api::{IntentSaveQuery, actor, parse_revision};
@@ -263,32 +263,10 @@ async fn run(
                 }
                 _ => None,
             };
-            // The end of the trial a bundle was created for: it goes, or stays as an ordinary one.
-            let owned = !matches!(action, Action::Start { .. })
-                && before
-                    .bundles
-                    .get(&bundle)
-                    .is_some_and(|b| b.trial_profile.as_deref() == Some(profile.as_str()));
-            let deleted = owned
-                && !matches!(action, Action::Keep { .. })
-                && refs::of(&load()?, EntityKind::Bundle, &bundle).used_by.is_empty();
-            if deleted {
-                apply(
-                    EntityKind::Bundle,
-                    Op::Delete(bundle.clone()),
-                    SaveOpts::default(),
-                )?;
-            } else if owned {
-                let mut cleared = before
-                    .bundles
-                    .get(&bundle)
-                    .cloned()
-                    .ok_or_else(|| CoreError::Other(anyhow::anyhow!("trial bundle {bundle:?} missing")))?;
-                cleared.trial_profile = None;
-                let body = serde_json::to_value(&cleared).map_err(|e| CoreError::Other(e.into()))?;
-                apply(EntityKind::Bundle, Op::Update(bundle.clone(), body), set_trial)?;
-            }
             let after = load()?;
+            let deleted = !matches!(action, Action::Start { .. })
+                && before.bundles.contains_key(&bundle)
+                && !after.bundles.contains_key(&bundle);
             let revision = after
                 .profiles
                 .get(&profile)

@@ -257,50 +257,33 @@ pub fn waiting_for_build_in_window(
     Ok(n)
 }
 
+/// Returns `(had_before, has_after)` for `bundle` in a `config_changes` profile diff, or `None`
+/// when the diff does not change `trial_bundles`.
+fn trial_bundles_transition(diff: &serde_json::Value, bundle: &str) -> Option<(bool, bool)> {
+    let has = |v: Option<&serde_json::Value>| {
+        v.and_then(serde_json::Value::as_array)
+            .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(bundle)))
+    };
+    match diff.get("op").and_then(serde_json::Value::as_str) {
+        Some("update") => {
+            let change = diff.get("changes")?.get("trial_bundles")?;
+            Some((has(change.get("before")), has(change.get("after"))))
+        }
+        Some("create") => Some((false, has(diff.get("after")?.get("trial_bundles")))),
+        Some("delete") => Some((has(diff.get("before")?.get("trial_bundles")), false)),
+        _ => None,
+    }
+}
+
 /// True when a journal diff of a profile removes `bundle` from its trial list (or deletes a
 /// profile that carried it).
 fn left_trial(diff: &serde_json::Value, bundle: &str) -> bool {
-    let has = |v: Option<&serde_json::Value>| {
-        v.and_then(serde_json::Value::as_array)
-            .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(bundle)))
-    };
-    [
-        diff.get("trial_bundles"),
-        diff.get("edge").and_then(|e| e.get("trial_bundles")),
-    ]
-    .into_iter()
-    .flatten()
-    .any(|d| has(d.get("before")) && !has(d.get("after")))
-        || diff
-            .get("before")
-            .and_then(|b| {
-                b.get("trial_bundles")
-                    .or_else(|| b.get("edge")?.get("trial_bundles"))
-            })
-            .is_some_and(|t| has(Some(t)) && diff.get("after").is_none_or(serde_json::Value::is_null))
+    matches!(trial_bundles_transition(diff, bundle), Some((true, false)))
 }
 
-/// True when a journal diff of a profile puts `bundle` on its trial list: `trial_bundles` (at
-/// the top or under `edge`, as the profile's JSON nests it) without it before and with it after.
+/// True when a journal diff of a profile puts `bundle` on its trial list.
 fn joined_trial(diff: &serde_json::Value, bundle: &str) -> bool {
-    let has = |v: Option<&serde_json::Value>| {
-        v.and_then(serde_json::Value::as_array)
-            .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(bundle)))
-    };
-    [
-        diff.get("trial_bundles"),
-        diff.get("edge").and_then(|e| e.get("trial_bundles")),
-    ]
-    .into_iter()
-    .flatten()
-    .any(|d| !has(d.get("before")) && has(d.get("after")))
-        || diff
-            .get("after")
-            .and_then(|a| {
-                a.get("trial_bundles")
-                    .or_else(|| a.get("edge")?.get("trial_bundles"))
-            })
-            .is_some_and(|t| has(Some(t)) && diff.get("before").is_none_or(serde_json::Value::is_null))
+    matches!(trial_bundles_transition(diff, bundle), Some((false, true)))
 }
 
 /// Records of `profile` in `[from, to)` that the analysis hasn't reached yet, per the hours'
@@ -1086,5 +1069,121 @@ mod tests {
         assert!(eligible(&r), "a clean lookup at step 4");
         r.decision = "block".into();
         assert!(!eligible(&r));
+    }
+
+    #[test]
+    fn journal_diff_detects_trial_bundle_transitions() {
+        use crate::config::journal;
+        use serde_json::json;
+
+        let empty = json!({"id": "p1", "name": "P1", "trial_bundles": []});
+        let with_a = json!({"id": "p1", "name": "P1", "trial_bundles": ["tb-a"]});
+        let with_ab = json!({"id": "p1", "name": "P1", "trial_bundles": ["tb-a", "tb-b"]});
+        let renamed_with_a = json!({"id": "p1", "name": "P1 renamed", "trial_bundles": ["tb-a"]});
+
+        // Create with/without trial bundle.
+        let created_empty = journal::diff(None, Some(&empty));
+        assert!(!joined_trial(&created_empty, "tb-a"));
+        assert!(!left_trial(&created_empty, "tb-a"));
+
+        let created_with_a = journal::diff(None, Some(&with_a));
+        assert!(joined_trial(&created_with_a, "tb-a"));
+        assert!(!left_trial(&created_with_a, "tb-a"));
+        assert!(!joined_trial(&created_with_a, "tb-b"));
+
+        // Update adding and removing trial bundles writes under `changes.trial_bundles`.
+        let added_a = journal::diff(Some(&empty), Some(&with_a));
+        assert!(joined_trial(&added_a, "tb-a"));
+        assert!(!left_trial(&added_a, "tb-a"));
+
+        let added_b = journal::diff(Some(&with_a), Some(&with_ab));
+        assert!(!joined_trial(&added_b, "tb-a"));
+        assert!(!left_trial(&added_b, "tb-a"));
+        assert!(joined_trial(&added_b, "tb-b"));
+        assert!(!left_trial(&added_b, "tb-b"));
+
+        let removed_a = journal::diff(Some(&with_a), Some(&empty));
+        assert!(!joined_trial(&removed_a, "tb-a"));
+        assert!(left_trial(&removed_a, "tb-a"));
+
+        // Unrelated update does not touch `trial_bundles`.
+        let unrelated = journal::diff(Some(&with_a), Some(&renamed_with_a));
+        assert!(!joined_trial(&unrelated, "tb-a"));
+        assert!(!left_trial(&unrelated, "tb-a"));
+
+        // Delete with/without trial bundle.
+        let deleted_with_a = journal::diff(Some(&with_a), None);
+        assert!(!joined_trial(&deleted_with_a, "tb-a"));
+        assert!(left_trial(&deleted_with_a, "tb-a"));
+
+        let deleted_empty = journal::diff(Some(&empty), None);
+        assert!(!joined_trial(&deleted_empty, "tb-a"));
+        assert!(!left_trial(&deleted_empty, "tb-a"));
+
+        // Empty/none diff.
+        let none = journal::diff(None, None);
+        assert!(!joined_trial(&none, "tb-a"));
+        assert!(!left_trial(&none, "tb-a"));
+    }
+
+    #[test]
+    fn ended_trial_window_recovers_latest_window_and_tiebreaks_by_id() {
+        use crate::config::journal;
+        use crate::config::model::EntityKind;
+        use serde_json::json;
+
+        let mut c = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::schema::create(&mut c, &crate::db::schema::CORE).unwrap();
+
+        let ts = |secs: i64| jiff::Timestamp::from_second(1_700_000_000 + secs).unwrap();
+        let record_diff =
+            |c: &mut rusqlite::Connection, at: jiff::Timestamp, id: &str, diff: &serde_json::Value| {
+                let tx = c.transaction().unwrap();
+                journal::record(&tx, at, None, "ui", EntityKind::Profile, id, diff).unwrap();
+                tx.commit().unwrap();
+            };
+
+        let empty = json!({"id": "p1", "name": "P1", "trial_bundles": []});
+        let with_tb = json!({"id": "p1", "name": "P1", "trial_bundles": ["tb"]});
+        let renamed = json!({"id": "p1", "name": "P1b", "trial_bundles": []});
+
+        // Never trialled -> (None, None).
+        record_diff(&mut c, ts(0), "p1", &journal::diff(None, Some(&empty)));
+        assert_eq!(ended_trial_window(&c, "p1", "tb").unwrap(), (None, None));
+
+        // Window 1: update add at t=10, update remove at t=20, unrelated edit at t=25.
+        record_diff(&mut c, ts(10), "p1", &journal::diff(Some(&empty), Some(&with_tb)));
+        record_diff(&mut c, ts(20), "p1", &journal::diff(Some(&with_tb), Some(&empty)));
+        record_diff(&mut c, ts(25), "p1", &journal::diff(Some(&empty), Some(&renamed)));
+        assert_eq!(
+            ended_trial_window(&c, "p1", "tb").unwrap(),
+            (Some(crate::util::ts(&ts(10))), Some(crate::util::ts(&ts(20))))
+        );
+
+        // Window 2 restarted at the exact same timestamp as a stop (t=20 -> t=30): `ORDER BY id DESC`
+        // resolves the latest window deterministically.
+        record_diff(&mut c, ts(20), "p1", &journal::diff(Some(&empty), Some(&with_tb)));
+        record_diff(&mut c, ts(30), "p1", &journal::diff(Some(&with_tb), Some(&empty)));
+        assert_eq!(
+            ended_trial_window(&c, "p1", "tb").unwrap(),
+            (Some(crate::util::ts(&ts(20))), Some(crate::util::ts(&ts(30))))
+        );
+
+        // Same-timestamp start+stop resolves to [t=40, t=40) (empty half-open interval).
+        record_diff(&mut c, ts(40), "p1", &journal::diff(Some(&empty), Some(&with_tb)));
+        record_diff(&mut c, ts(40), "p1", &journal::diff(Some(&with_tb), Some(&empty)));
+        assert_eq!(
+            ended_trial_window(&c, "p1", "tb").unwrap(),
+            (Some(crate::util::ts(&ts(40))), Some(crate::util::ts(&ts(40))))
+        );
+
+        // Create with trial -> delete profile preserves creation and deletion semantics.
+        let p2_tb = json!({"id": "p2", "name": "P2", "trial_bundles": ["tb"]});
+        record_diff(&mut c, ts(50), "p2", &journal::diff(None, Some(&p2_tb)));
+        record_diff(&mut c, ts(60), "p2", &journal::diff(Some(&p2_tb), None));
+        assert_eq!(
+            ended_trial_window(&c, "p2", "tb").unwrap(),
+            (Some(crate::util::ts(&ts(50))), Some(crate::util::ts(&ts(60))))
+        );
     }
 }

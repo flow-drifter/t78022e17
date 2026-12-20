@@ -713,3 +713,278 @@ async fn trial_ownership_changes_are_journaled() {
         "{changes:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn profile_delete_and_direct_edit_clean_up_generated_trial_bundles() {
+    let c = setup().await;
+    // Ordinary bundle and another profile's trial bundle must survive both direct removal and
+    // profile deletion of `kids`.
+    put_entity(
+        &c,
+        "bundles",
+        "ordinary",
+        json!({"id": "ordinary", "name": "Ordinary", "purpose": "block", "feeds": [{"feed": "ads"}]}),
+    )
+    .await;
+    put_entity(
+        &c,
+        "profiles",
+        "teens",
+        json!({"id": "teens", "name": "Teens", "block": ["base"]}),
+    )
+    .await;
+    let (st, teens_trial_out) = send(
+        &c,
+        Method::POST,
+        "/profiles/teens/trials",
+        Some(json!({"feed": "malware"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{teens_trial_out}");
+    let teens_trial = teens_trial_out["bundle"].as_str().unwrap().to_owned();
+
+    // 1. Direct PUT removing generated trial bundles:
+    //    - unused generated bundle -> deleted & journaled
+    //    - generated bundle referenced elsewhere -> kept with trial_profile cleared & promotable
+    //    - generated bundle moved into same profile's block list -> kept with trial_profile cleared
+    //    - ordinary bundle & teens' generated trial bundle -> preserved untouched
+    let direct_unused = start(&c, "ads").await["bundle"].as_str().unwrap().to_owned();
+    let direct_shared = start(&c, "ads").await["bundle"].as_str().unwrap().to_owned();
+    let direct_moved = start(&c, "malware").await["bundle"].as_str().unwrap().to_owned();
+    put_entity(
+        &c,
+        "profiles",
+        "teens",
+        json!({"id": "teens", "name": "Teens", "block": ["base", direct_shared], "trial_bundles": [teens_trial]}),
+    )
+    .await;
+    put_entity(
+        &c,
+        "profiles",
+        "kids",
+        json!({
+            "id": "kids",
+            "name": "Kids",
+            "block": ["base"],
+            "trial_bundles": [direct_unused, direct_shared, direct_moved, "ordinary", teens_trial],
+        }),
+    )
+    .await;
+
+    // Failed writes (stale base_revision and validation failure) must leave generated bundles untouched.
+    let (st, v) = send(
+        &c,
+        Method::PUT,
+        &format!("/profiles/kids?base_revision={STALE}"),
+        Some(json!({"id": "kids", "name": "Kids", "block": ["base"], "trial_bundles": []})),
+    )
+    .await;
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("intent_changed")),
+        "{v}"
+    );
+    let (st, v) = send(
+        &c,
+        Method::PUT,
+        "/profiles/kids",
+        Some(json!({"id": "kids", "name": "Kids", "block": ["no-such-bundle"], "trial_bundles": []})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    for bid in [&direct_unused, &direct_shared, &direct_moved] {
+        assert_eq!(bundle(&c, bid).await["trial_profile"], "kids", "{bid}");
+    }
+
+    // Valid direct PUT removes all trial bundles and moves `direct_moved` to `block`.
+    let (st, v) = send(
+        &c,
+        Method::PUT,
+        "/profiles/kids",
+        Some(json!({"id": "kids", "name": "Kids", "block": ["base", direct_moved], "trial_bundles": []})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(bundle(&c, &direct_unused).await.is_null());
+    let del_changes = bundle_changes(&c, &direct_unused).await;
+    assert_eq!(del_changes[0]["diff"]["op"], "delete", "{del_changes:?}");
+    assert_eq!(del_changes[0]["diff"]["before"]["trial_profile"], "kids");
+
+    for bid in [&direct_shared, &direct_moved] {
+        assert!(bundle(&c, bid).await["trial_profile"].is_null(), "{bid}");
+        let ch = bundle_changes(&c, bid).await;
+        assert_eq!(ch[0]["diff"]["op"], "update", "{bid}: {ch:?}");
+        assert_eq!(
+            ch[0]["diff"]["changes"],
+            json!({"trial_profile": {"before": "kids", "after": null}}),
+            "{bid}: {ch:?}"
+        );
+    }
+    assert!(!bundle(&c, "ordinary").await.is_null());
+    assert!(bundle(&c, "ordinary").await["trial_profile"].is_null());
+    assert_eq!(bundle(&c, &teens_trial).await["trial_profile"], "teens");
+
+    // A former trial bundle whose marker was cleared is accepted as a promotion target.
+    let promo_source = start(&c, "malware").await["bundle"].as_str().unwrap().to_owned();
+    let (st, out) = send(
+        &c,
+        Method::POST,
+        &format!("/profiles/kids/trials/{promo_source}/promote"),
+        Some(json!({"into": direct_shared})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{out}");
+    assert_eq!(out["deleted"], true);
+    assert!(bundle(&c, &promo_source).await.is_null());
+    assert_eq!(feeds(&bundle(&c, &direct_shared).await), ["ads", "malware"]);
+
+    // 2. Failed profile delete (profile bound to a UniFi network -> 409) leaves its generated
+    //    trial bundle intact.
+    let (st, def_trial_out) = send(
+        &c,
+        Method::POST,
+        "/profiles/default/trials",
+        Some(json!({"feed": "ads"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{def_trial_out}");
+    let def_trial = def_trial_out["bundle"].as_str().unwrap().to_owned();
+    c.state
+        .db
+        .write(|db| {
+            db.execute(
+                "INSERT INTO unifi_bindings(id, generation, edge_id, object_id, profile_id, additional, name_at_bind, created_at, updated_at)
+                 VALUES ('b-lock', 'g1', 'e1', 'net-1', 'default', 0, 'LAN', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    let (st, v) = send(&c, Method::DELETE, "/profiles/default", None).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    assert_eq!(bundle(&c, &def_trial).await["trial_profile"], "default");
+
+    // 3. Deleting a profile cleans up its generated trial bundles atomically, preserves ordinary
+    //    and other-profile bundles, and allows reusing the deleted profile's ID cleanly.
+    put_entity(
+        &c,
+        "profiles",
+        "temp",
+        json!({"id": "temp", "name": "Temp", "block": ["base"]}),
+    )
+    .await;
+    let (st, t1) = send(
+        &c,
+        Method::POST,
+        "/profiles/temp/trials",
+        Some(json!({"feed": "ads"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{t1}");
+    let temp_unused = t1["bundle"].as_str().unwrap().to_owned();
+    let (st, t2) = send(
+        &c,
+        Method::POST,
+        "/profiles/temp/trials",
+        Some(json!({"feed": "ads"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{t2}");
+    let temp_shared = t2["bundle"].as_str().unwrap().to_owned();
+    // Reference `temp_shared` from `teens`, and also attach `ordinary` + `teens_trial` to `temp`.
+    put_entity(
+        &c,
+        "profiles",
+        "teens",
+        json!({
+            "id": "teens",
+            "name": "Teens",
+            "block": ["base", direct_shared, temp_shared],
+            "trial_bundles": [teens_trial],
+        }),
+    )
+    .await;
+    put_entity(
+        &c,
+        "profiles",
+        "temp",
+        json!({
+            "id": "temp",
+            "name": "Temp",
+            "block": ["base"],
+            "trial_bundles": [temp_unused, temp_shared, "ordinary", teens_trial],
+        }),
+    )
+    .await;
+
+    let (st, v) = send(&c, Method::DELETE, "/profiles/temp", None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(bundle(&c, &temp_unused).await.is_null());
+    let del_ch = bundle_changes(&c, &temp_unused).await;
+    assert_eq!(del_ch[0]["diff"]["op"], "delete", "{del_ch:?}");
+    assert_eq!(del_ch[0]["diff"]["before"]["trial_profile"], "temp");
+
+    assert!(bundle(&c, &temp_shared).await["trial_profile"].is_null());
+    let clr_ch = bundle_changes(&c, &temp_shared).await;
+    assert_eq!(clr_ch[0]["diff"]["op"], "update", "{clr_ch:?}");
+    assert_eq!(
+        clr_ch[0]["diff"]["changes"],
+        json!({"trial_profile": {"before": "temp", "after": null}}),
+        "{clr_ch:?}"
+    );
+    assert!(!bundle(&c, "ordinary").await.is_null());
+    assert_eq!(bundle(&c, &teens_trial).await["trial_profile"], "teens");
+
+    // Reusing the deleted profile ID `temp`: `temp_shared` is now an ordinary bundle, can be
+    // promoted into, and trialling + stopping it on the recreated profile never retires it.
+    let (st, v) = send(
+        &c,
+        Method::POST,
+        "/profiles",
+        Some(json!({"id": "temp", "name": "Temp 2", "block": ["base"], "trial_bundles": [temp_shared]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    assert!(bundle(&c, &temp_unused).await.is_null());
+    assert!(bundle(&c, &temp_shared).await["trial_profile"].is_null());
+    // Remove `temp_shared` from `teens` first, then stop the trial on the recreated `temp`:
+    // because `temp_shared` is an ordinary bundle now, stopping it must NOT delete it.
+    put_entity(
+        &c,
+        "profiles",
+        "teens",
+        json!({"id": "teens", "name": "Teens", "block": ["base", direct_shared], "trial_bundles": [teens_trial]}),
+    )
+    .await;
+    let (st, out) = send(
+        &c,
+        Method::DELETE,
+        &format!("/profiles/temp/trials/{temp_shared}"),
+        None,
+    )
+    .await;
+    assert_eq!((st, &out["deleted"]), (StatusCode::OK, &json!(false)), "{out}");
+    assert!(!bundle(&c, &temp_shared).await.is_null());
+    assert!(bundle(&c, &temp_shared).await["trial_profile"].is_null());
+
+    let (st, reused_trial) = send(
+        &c,
+        Method::POST,
+        "/profiles/temp/trials",
+        Some(json!({"feed": "malware"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{reused_trial}");
+    let reused_bid = reused_trial["bundle"].as_str().unwrap().to_owned();
+    let (st, promo) = send(
+        &c,
+        Method::POST,
+        &format!("/profiles/temp/trials/{reused_bid}/promote"),
+        Some(json!({"into": temp_shared})),
+    )
+    .await;
+    assert_eq!((st, &promo["deleted"]), (StatusCode::OK, &json!(true)), "{promo}");
+    assert!(bundle(&c, &reused_bid).await.is_null());
+    assert_eq!(feeds(&bundle(&c, &temp_shared).await), ["ads", "malware"]);
+}

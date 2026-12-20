@@ -760,3 +760,127 @@ fn profile_dns_name_defaults_updates_and_rejects_bad_or_duplicate() {
         "{dup}"
     );
 }
+
+#[test]
+fn profile_edit_and_delete_clean_up_generated_trial_bundles_atomically() {
+    let (_dir, mut c) = db();
+    let set_trial = SaveOpts {
+        set_trial_profile: true,
+        ..SaveOpts::default()
+    };
+    ok(
+        &mut c,
+        EntityKind::Feed,
+        Op::Create(json!({"id": "f1", "name": "F1", "format": "plain"})),
+    );
+    ok(
+        &mut c,
+        EntityKind::Bundle,
+        Op::Create(json!({"id": "ord", "name": "Ordinary", "purpose": "block", "feeds": [{"feed": "f1"}]})),
+    );
+    // Two profiles: `kids` owns `tb-unused`, `tb-shared`, `tb-kept`; `other` owns `tb-other`.
+    for (bid, owner) in [
+        ("tb-unused", "kids"),
+        ("tb-shared", "kids"),
+        ("tb-kept", "kids"),
+        ("tb-other", "other"),
+    ] {
+        run(
+            &mut c,
+            EntityKind::Bundle,
+            Op::Create(json!({
+                "id": bid,
+                "name": bid,
+                "purpose": "block",
+                "feeds": [{"feed": "f1"}],
+                "trial_profile": owner,
+            })),
+            set_trial,
+        )
+        .unwrap();
+    }
+    ok(
+        &mut c,
+        EntityKind::Profile,
+        Op::Create(json!({
+            "id": "other",
+            "name": "Other",
+            "block": ["tb-shared"],
+            "trial_bundles": ["tb-other"],
+        })),
+    );
+    ok(
+        &mut c,
+        EntityKind::Profile,
+        Op::Create(json!({
+            "id": "kids",
+            "name": "Kids",
+            "trial_bundles": ["tb-unused", "tb-shared", "tb-kept", "ord", "tb-other"],
+        })),
+    );
+
+    // Failed profile update (unknown block bundle) leaves every generated trial bundle intact.
+    let err = run(
+        &mut c,
+        EntityKind::Profile,
+        Op::Update(
+            "kids".into(),
+            json!({"id": "kids", "name": "Kids", "block": ["missing"], "trial_bundles": []}),
+        ),
+        SaveOpts::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, CoreError::Validation(_)), "{err}");
+    let m = crate::config::store::load_model(&c).unwrap();
+    assert_eq!(m.bundles["tb-unused"].trial_profile.as_deref(), Some("kids"));
+    assert_eq!(m.bundles["tb-shared"].trial_profile.as_deref(), Some("kids"));
+
+    // Direct profile update drops `tb-unused` (retires), drops `tb-shared` (used by `other`: clears
+    // marker), moves `tb-kept` into `block` (clears marker), drops `ord` and `tb-other` (untouched).
+    ok(
+        &mut c,
+        EntityKind::Profile,
+        Op::Update(
+            "kids".into(),
+            json!({"id": "kids", "name": "Kids", "block": ["tb-kept"], "trial_bundles": []}),
+        ),
+    );
+    let m = crate::config::store::load_model(&c).unwrap();
+    assert!(!m.bundles.contains_key("tb-unused"));
+    assert_eq!(m.bundles["tb-shared"].trial_profile, None);
+    assert_eq!(m.bundles["tb-kept"].trial_profile, None);
+    assert_eq!(m.bundles["ord"].trial_profile, None);
+    assert_eq!(m.bundles["tb-other"].trial_profile.as_deref(), Some("other"));
+
+    // Verify deletion and ownership clearing were journaled alongside the profile update.
+    let diff_of = |c: &Connection, bid: &str| -> Value {
+        let raw: String = c
+            .query_row(
+                "SELECT diff_json FROM config_changes WHERE entity = 'bundle' AND entity_id = ?1 ORDER BY id DESC LIMIT 1",
+                [bid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        serde_json::from_str(&raw).unwrap()
+    };
+    assert_eq!(diff_of(&c, "tb-unused")["op"], "delete");
+    assert_eq!(diff_of(&c, "tb-unused")["before"]["trial_profile"], "kids");
+    assert_eq!(diff_of(&c, "tb-shared")["op"], "update");
+    assert_eq!(
+        diff_of(&c, "tb-shared")["changes"],
+        json!({"trial_profile": {"before": "kids", "after": null}})
+    );
+    assert_eq!(diff_of(&c, "tb-kept")["op"], "update");
+    assert_eq!(
+        diff_of(&c, "tb-kept")["changes"],
+        json!({"trial_profile": {"before": "kids", "after": null}})
+    );
+
+    // Deleting `other` retires `tb-other` (unused) and leaves ordinary `tb-shared` intact.
+    ok(&mut c, EntityKind::Profile, Op::Delete("other".into()));
+    let m = crate::config::store::load_model(&c).unwrap();
+    assert!(!m.bundles.contains_key("tb-other"));
+    assert!(m.bundles.contains_key("tb-shared"));
+    assert_eq!(diff_of(&c, "tb-other")["op"], "delete");
+    assert_eq!(diff_of(&c, "tb-other")["before"]["trial_profile"], "other");
+}

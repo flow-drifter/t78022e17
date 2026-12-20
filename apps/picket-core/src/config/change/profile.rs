@@ -5,7 +5,9 @@
 //! - **Validation.** The intent resolves against the code defaults; an unknown field is refused.
 //!   `system` is the system's to set. Saves and deletes are checked against the lookup modules
 //!   the edges report ([`Handler::EDGE_MODULES`]).
-//! - **Storage.** The `profiles` row: the effective definition and the intent.
+//! - **Storage.** The `profiles` row: the effective definition and the intent. Removing a trial
+//!   bundle from its owning profile (or deleting that profile) retires any unused generated trial
+//!   bundle and clears `trial_profile` on one still referenced elsewhere.
 //! - **Sets off.** The configuration objects of the edges that run it
 //!   ([`crate::edges::effects`]). Adding a provider's first `before_answer` attachment makes
 //!   the publisher build its verdict set. Removing its last such attachment retires the set.
@@ -18,9 +20,9 @@ use serde_json::Value;
 
 use super::{Cascade, Decode, Handler, SetOff, object, unresolved};
 use crate::config::model::{EntityKind, Model, ProfileDef};
-use crate::config::profile_live;
 use crate::config::store::write_profile;
 use crate::config::system;
+use crate::config::{profile_live, refs};
 use crate::error::CoreResult;
 
 pub(crate) struct Profile;
@@ -69,6 +71,35 @@ impl Handler for Profile {
 
     fn remove(m: &mut Model, id: &str, _cascade: &mut Cascade) {
         m.profiles.remove(id);
+    }
+
+    fn cascade(_before: &Model, after: &mut Model, id: &str, cascade: &mut Cascade) {
+        let active: BTreeSet<String> = after
+            .profiles
+            .get(id)
+            .map(|p| p.trial_bundles.iter().cloned().collect())
+            .unwrap_or_default();
+        // `after.bundles` is a `BTreeMap`, so candidate bundles are processed in deterministic id order.
+        let owned: Vec<String> = after
+            .bundles
+            .iter()
+            .filter(|(bid, b)| {
+                b.trial_profile.as_deref() == Some(id)
+                    && !active.contains(bid.as_str())
+                    && !b.system
+                    && !system::is_system(EntityKind::Bundle, bid)
+            })
+            .map(|(bid, _)| bid.clone())
+            .collect();
+        for bid in owned {
+            if refs::of(after, EntityKind::Bundle, &bid).used_by.is_empty() {
+                after.bundles.remove(&bid);
+                cascade.deleted.push((EntityKind::Bundle, bid));
+            } else if let Some(b) = after.bundles.get_mut(&bid) {
+                b.trial_profile = None;
+                cascade.rewritten.push((EntityKind::Bundle, bid));
+            }
+        }
     }
 
     fn write(tx: &Transaction<'_>, m: &Model, id: &str) -> Result<()> {
