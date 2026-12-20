@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import { ArrowUpRight, Download, FileText, SearchCheck } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
@@ -8,6 +8,7 @@ import { useEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
 import { useBundleStatuses, useFeedStatuses } from "@/api/queries/lists";
+import { useProfileLookupScopes } from "@/api/queries/lookups";
 import { refreshPagedLists, usePagedList } from "@/api/queries/paged";
 import { useKnownDevices } from "@/api/queries/unifi";
 import type {
@@ -26,6 +27,7 @@ import type {
   KnownDevice,
   LookupProviderDef,
   ProfileDef,
+  ProfileLookupScopes,
   UpstreamGroupDef,
   WireExample,
 } from "@/api/types";
@@ -145,8 +147,12 @@ interface LiveCheckCatalog {
   groups: readonly UpstreamGroupDef[];
   groupsError: unknown;
   providers: readonly LookupProviderDef[];
+  providersLoaded: boolean;
   providersPending: boolean;
   providersError: unknown;
+  lookupScopes: ProfileLookupScopes | undefined;
+  lookupScopesPending: boolean;
+  lookupScopesError: unknown;
   retryPrereqs: () => void;
   retryMetadata: () => void;
 }
@@ -374,6 +380,8 @@ function getCheckAvailability(spec: CopyCheckSpec, catalog: LiveCheckCatalog): C
     zonesError: catalog.zonesError,
     providersPending: catalog.providersPending,
     providersError: catalog.providersError,
+    lookupScopesPending: catalog.lookupScopesPending,
+    lookupScopesError: catalog.lookupScopesError,
   });
   if (prereq) {
     return {
@@ -422,6 +430,7 @@ async function runEvidenceCopyCheck(params: {
     bundles: catalog.bundles,
     feeds: catalog.feeds,
     providers: catalog.providers,
+    lookupScopes: catalog.lookupScopes,
     signal,
     isCurrent,
     ctx: { ...sharedCtx, qtype: spec.qtype },
@@ -543,8 +552,8 @@ function AvailableCurrentFeedCheck({
   const runner = useAsyncCheckRunner<EvidenceCheckOutcome>();
 
   const scope = useMemo(
-    () => profileCheckScope(profile, catalog.zones, catalog.bundles, catalog.providers),
-    [profile, catalog.zones, catalog.bundles, catalog.providers],
+    () => profileCheckScope(profile, catalog.zones, catalog.bundles, catalog.providers, catalog.lookupScopes),
+    [profile, catalog.zones, catalog.bundles, catalog.providers, catalog.lookupScopes],
   );
 
   useUiEvent((ev) => {
@@ -563,9 +572,11 @@ function AvailableCurrentFeedCheck({
         sourceAddr: spec.sourceAddr,
         tags: spec.tags,
         answer: spec.answerTarget,
-        profile: profileCheckSnapshot(profile, catalog.zones, catalog.groups, catalog.providers),
+        profile: profileCheckSnapshot(profile, catalog.zones, catalog.groups, catalog.providers, {
+          lookupScopes: catalog.lookupScopes,
+        }),
       }),
-    [spec, qname, profile, catalog.zones, catalog.groups, catalog.providers],
+    [spec, qname, profile, catalog.zones, catalog.groups, catalog.providers, catalog.lookupScopes],
   );
 
   // Track each optional metadata source once loaded, so initial load/recovery does not
@@ -767,11 +778,45 @@ function CaptureRuleSection({ rule }: Readonly<{ rule: EvidenceRule }>) {
   );
 }
 
+function renderVerifiedEvidenceProvider(
+  providerId: string,
+  catalog: LiveCheckCatalog,
+  go: Go,
+): ReactNode {
+  const known = catalog.providers.find((p) => p.id === providerId);
+  if (known) {
+    return (
+      <a className="text-link" {...go.link("lookups", providerId)}>
+        {escapeControl(known.name || providerId)}
+      </a>
+    );
+  }
+  if (catalog.providersLoaded && !catalog.providersError) {
+    return (
+      <span>
+        {escapeControl(providerId)} <small>(deleted provider)</small>
+      </span>
+    );
+  }
+  return escapeControl(providerId);
+}
+
+function formatEvidenceLookupDetail(raw: unknown): string | null {
+  if (!raw || typeof raw !== "object") return null;
+  try {
+    const json = JSON.stringify(raw);
+    return json && json !== "{}" ? escapeControl(json) : null;
+  } catch {
+    return null;
+  }
+}
+
 function buildReasonFactRows(
   item: EvidenceRecord,
   parsedReason: Reason | null,
   catalog: LiveCheckCatalog,
   flagged: ReadonlySet<string>,
+  go: Go,
 ): FactRow[] {
   if (!parsedReason) return [];
   const rows: FactRow[] = [];
@@ -793,9 +838,10 @@ function buildReasonFactRows(
     rows.push({ label: "Matched stage", value: `${escapeControl(stageText(parsedReason.stage))}${stageVal}` });
   }
   if (parsedReason.provider) {
-    const providerName =
-      catalog.providers.find((p) => p.id === parsedReason.provider)?.name || parsedReason.provider;
-    rows.push({ label: "Deciding lookup provider", value: escapeControl(providerName) });
+    rows.push({
+      label: "Deciding lookup provider",
+      value: renderVerifiedEvidenceProvider(parsedReason.provider, catalog, go),
+    });
   }
   return rows;
 }
@@ -978,7 +1024,7 @@ function buildCopyFactRows(params: {
     { label: "Profile", value: formatProfileLabel(item.profile, catalog.profiles, profilesLoaded) },
     { label: "Assignment", value: formatRetainedAssignment(item.selected, item.refusal) },
     ...(item.assignment ? [{ label: "Assignment ID", value: escapeControl(item.assignment) }] : []),
-    ...buildReasonFactRows(item, parsedReason, catalog, flagged),
+    ...buildReasonFactRows(item, parsedReason, catalog, flagged, go),
     ...buildTriggerFeedRows(item, triggerCtx, catalog.feeds, flagged),
     ...(item.cname.length > 0
       ? [{ label: "CNAME chain", value: item.cname.map((c) => displayText(c, flagged)).join(" → ") }]
@@ -1251,11 +1297,21 @@ function EvidenceCopyDetails({
         <details>
           <summary>Lookup verdicts ({fmt(item.lookups.length)})</summary>
           {item.lookups.map((l, i) => {
-            const providerLabel = catalog.providers.find((p) => p.id === l.provider)?.name || l.provider;
+            const flags: string[] = [];
+            if (l.cached) flags.push("cached");
+            if (l.timed_out) flags.push("timed out");
+            if (l.retry) flags.push("retry");
+            if (l.rejected) flags.push("rejected");
+            const detailText = formatEvidenceLookupDetail(l.detail);
             return (
               <p key={`${l.provider}:${i}`}>
-                <strong>{escapeControl(providerLabel)}</strong> · {escapeControl(l.verdict)} ({fmt(l.ms)} ms)
+                <strong>{renderVerifiedEvidenceProvider(l.provider, catalog, go)}</strong> · {escapeControl(l.verdict)}{" "}
+                ({fmt(l.ms)} ms)
+                {typeof l.score === "number" ? ` · score ${l.score}` : ""}
+                {flags.length > 0 ? ` · ${flags.join(", ")}` : ""}
                 {l.reason ? ` · ${escapeControl(l.reason)}` : ""}
+                {detailText ? ` · ${detailText}` : ""}
+                {l.obtained_at ? <> · obtained {timestamp(l.obtained_at)}</> : null}
               </p>
             );
           })}
@@ -1562,12 +1618,14 @@ function useEvidenceCheckCatalog(activeProfileId: string | null, hasCopyLookups:
     ? profilesQuery.data?.find((p) => p.id === activeProfileId)
     : undefined;
   const needsZones = Boolean(activeProfile?.forward_zones?.length);
-  const needsProviders = Boolean(activeProfile?.lookup_providers?.length || hasCopyLookups);
+  const needsLookupScopes = Boolean(activeProfile?.lookup_providers?.length);
+  const needsProviders = needsLookupScopes || hasCopyLookups;
   const hasProfile = Boolean(activeProfile);
 
   const zonesQuery = useEntities("forward-zones", { enabled: needsZones });
   const groupsQuery = useEntities("upstream-groups", { enabled: needsZones });
   const providersQuery = useEntities("lookup-providers", { enabled: needsProviders });
+  const lookupScopesQuery = useProfileLookupScopes(activeProfileId ?? undefined, needsLookupScopes);
   const bundleStatusesQuery = useBundleStatuses({ enabled: hasProfile });
   const feedStatusesQuery = useFeedStatuses(undefined, { enabled: hasProfile });
 
@@ -1577,6 +1635,7 @@ function useEvidenceCheckCatalog(activeProfileId: string | null, hasCopyLookups:
   const refetchZones = zonesQuery.refetch;
   const refetchGroups = groupsQuery.refetch;
   const refetchProviders = providersQuery.refetch;
+  const refetchLookupScopes = lookupScopesQuery.refetch;
   const refetchBundleStatuses = bundleStatusesQuery.refetch;
   const refetchFeedStatuses = feedStatusesQuery.refetch;
 
@@ -1610,12 +1669,17 @@ function useEvidenceCheckCatalog(activeProfileId: string | null, hasCopyLookups:
       groups: groupsQuery.data ?? [],
       groupsError: needsZones ? groupsQuery.error : null,
       providers: providersQuery.data ?? [],
+      providersLoaded: needsProviders && providersQuery.data !== undefined,
       providersPending: needsProviders && providersQuery.isPending,
       providersError: needsProviders ? providersQuery.error : null,
+      lookupScopes: needsLookupScopes ? lookupScopesQuery.data : undefined,
+      lookupScopesPending: needsLookupScopes && lookupScopesQuery.isPending,
+      lookupScopesError: needsLookupScopes ? lookupScopesQuery.error : null,
       retryPrereqs: () => {
         if (zonesQuery.error) void refetchZones();
         if (groupsQuery.error) void refetchGroups();
         if (providersQuery.error) void refetchProviders();
+        if (lookupScopesQuery.error) void refetchLookupScopes();
       },
       retryMetadata: () => {
         if (bundlesQuery.error) void refetchBundles();
@@ -1662,6 +1726,11 @@ function useEvidenceCheckCatalog(activeProfileId: string | null, hasCopyLookups:
       providersQuery.error,
       needsProviders,
       refetchProviders,
+      lookupScopesQuery.data,
+      lookupScopesQuery.isPending,
+      lookupScopesQuery.error,
+      needsLookupScopes,
+      refetchLookupScopes,
     ],
   );
 }

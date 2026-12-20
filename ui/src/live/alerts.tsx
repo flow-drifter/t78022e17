@@ -31,6 +31,7 @@ import {
 import { useEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
+import { useFlushLookupProvider } from "@/api/queries/lookups";
 import { useKnownDevices, useUnifiNetworks } from "@/api/queries/unifi";
 import type {
   Alert,
@@ -41,6 +42,9 @@ import type {
   Coverage,
   EdgeView,
   KnownDevice,
+  LookupFlushed,
+  LookupProviderDef,
+  LookupProviderStatus,
 } from "@/api/types";
 import { parseActivationDetails } from "@/lib/activation-details";
 import { displayText, flaggedDomainsOf, unfangDomain } from "@/lib/defang";
@@ -1248,6 +1252,207 @@ function lookupInstanceStateLabel(state: string): string {
   }
 }
 
+function formatSafeLookupDetail(raw: unknown): string | undefined {
+  if (raw === null || raw === undefined) return undefined;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    return trimmed ? escapeControl(trimmed) : undefined;
+  }
+  if (typeof raw === "number" || typeof raw === "boolean") return String(raw);
+  try {
+    const json = JSON.stringify(raw);
+    return json ? escapeControl(json) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function useVerifiedLookupProvider(providerId: string | undefined) {
+  const providersQuery = useEntities("lookup-providers", { enabled: Boolean(providerId) });
+  const knownProvider = providerId ? providersQuery.data?.find((p) => p.id === providerId) : undefined;
+  const loaded = providersQuery.data !== undefined;
+  const deleted = Boolean(providerId && loaded && !providersQuery.error && !knownProvider);
+  return { providersQuery, knownProvider, loaded, deleted };
+}
+
+function useLiveLookupStatus(providerId: string | undefined, enabled: boolean) {
+  return useQuery({
+    queryKey: qk.lookupProviderStatus(providerId ?? ""),
+    queryFn: ({ signal }): Promise<LookupProviderStatus> =>
+      unwrap(
+        client.GET("/api/ui/v1/lookup-providers/{id}/status", {
+          params: { path: { id: providerId ?? "" } },
+          signal,
+        }),
+      ),
+    enabled: Boolean(providerId && enabled),
+    retry: false,
+  });
+}
+
+function VerifiedLookupProviderSection({
+  providerId,
+  recordedName,
+  knownProvider,
+  providersPending,
+  providersError,
+  onRetryProviders,
+  go,
+}: Readonly<{
+  providerId: string | undefined;
+  recordedName?: string;
+  knownProvider: LookupProviderDef | undefined;
+  providersPending: boolean;
+  providersError: unknown;
+  onRetryProviders: () => void;
+  go: Go;
+}>) {
+  if (!providerId) return null;
+  if (knownProvider) {
+    return (
+      <Section title="Related lookup provider">
+        <LinkRow
+          go={go}
+          page="lookups"
+          id={providerId}
+          label={escapeControl(knownProvider.name || providerId)}
+          meta="Lookup provider"
+          icon={<Radar size={16} />}
+        />
+      </Section>
+    );
+  }
+  if (providersError) {
+    return (
+      <Section title="Related lookup provider">
+        <Note
+          severity="warning"
+          title="Could not verify lookup provider"
+          action={
+            <button type="button" className="text-link" onClick={onRetryProviders}>
+              Retry
+            </button>
+          }
+        >
+          <p>{errorMessage(providersError)}</p>
+        </Note>
+      </Section>
+    );
+  }
+  if (providersPending) {
+    return (
+      <Section title="Related lookup provider">
+        <p>Checking whether lookup provider {escapeControl(recordedName || providerId)} still exists…</p>
+      </Section>
+    );
+  }
+  return (
+    <Section title="Related lookup provider">
+      <Note title="Lookup provider deleted">
+        <p>
+          Lookup provider <strong>{escapeControl(recordedName || providerId)}</strong> (<code>{escapeControl(providerId)}</code>)
+          is no longer configured in Core.
+        </p>
+      </Note>
+    </Section>
+  );
+}
+
+function LiveLookupSenderStatusSection({
+  status,
+  statusError,
+  onRetry,
+  edges,
+  showAuthErrors,
+}: Readonly<{
+  status: LookupProviderStatus | undefined;
+  statusError: unknown;
+  onRetry: () => void;
+  edges: EdgeView[] | undefined;
+  showAuthErrors?: boolean;
+}>) {
+  if (statusError) {
+    return (
+      <Note
+        severity="warning"
+        title="Could not load current live sender status"
+        action={
+          <button type="button" className="text-link" onClick={onRetry}>
+            Retry
+          </button>
+        }
+      >
+        <p>{errorMessage(statusError)}</p>
+      </Note>
+    );
+  }
+  if (!status || status.instances.length === 0) return null;
+  return (
+    <Section title="Current live sender status">
+      {status.instances.map((inst) => {
+        const whereLabel = inst.where === "core" ? "Picket Core" : edgeName(edges, inst.where);
+        const parts = [
+          inst.online ? "Online" : "Offline",
+          inst.breaker_open ? "Breaker open" : "Breaker closed",
+          lookupInstanceStateLabel(inst.state),
+        ];
+        if (showAuthErrors && inst.auth_errors > 0) {
+          parts.push(`${fmt(inst.auth_errors)} auth ${inst.auth_errors === 1 ? "error" : "errors"}`);
+        }
+        return (
+          <p key={inst.where}>
+            <strong>{whereLabel}</strong> · {parts.join(" · ")}
+            {inst.retry_at && <> · Retry after {timestamp(inst.retry_at)}</>}
+          </p>
+        );
+      })}
+    </Section>
+  );
+}
+
+function buildLookupOutageRows(
+  d: Record<string, unknown>,
+  providerId: string | undefined,
+  knownProvider: LookupProviderDef | undefined,
+  edges: EdgeView[] | undefined,
+): FactRow[] {
+  const state = strField(d, "state");
+  const retryAt = strField(d, "retry_at");
+  const pausedUntil = strField(d, "paused_until");
+  const breakerEdges = strArrayField(d, "breaker_open_on_edges");
+  const pausedEdges = strArrayField(d, "paused_on_edges");
+  const refusedEdges = strArrayField(d, "refused_on_edges");
+  const corePaused = d.paused_on_core === true;
+  const coreBreaker = d.breaker_open_on_core === true;
+  const coreRefused = d.refused_on_core === true;
+
+  const rows: FactRow[] = [];
+  if (providerId) {
+    rows.push({ label: "Lookup provider", value: escapeControl(knownProvider?.name || providerId) });
+  }
+  if (state) rows.push({ label: "Recorded state", value: lookupInstanceStateLabel(state) });
+  rows.push(
+    { label: "Core breaker", value: coreBreaker ? "Open" : "Closed" },
+    { label: "Core paused", value: corePaused ? "Paused" : "Active" },
+  );
+  if (coreRefused) rows.push({ label: "Core requests", value: "Refusing requests" });
+  if (pausedUntil) rows.push({ label: "Paused until", value: timestamp(pausedUntil) });
+  if (retryAt && retryAt !== pausedUntil) rows.push({ label: "Retry after", value: timestamp(retryAt) });
+  if (breakerEdges.length > 0) {
+    rows.push({ label: "Gateways with open breaker", value: breakerEdges.map((e) => edgeName(edges, e)).join(", ") });
+  }
+  if (pausedEdges.length > 0) {
+    rows.push({ label: "Paused gateways", value: pausedEdges.map((e) => edgeName(edges, e)).join(", ") });
+  }
+  if (refusedEdges.length > 0) {
+    rows.push({
+      label: "Gateways refusing requests",
+      value: refusedEdges.map((e) => edgeName(edges, e)).join(", "),
+    });
+  }
+  return rows;
+}
+
 function LookupProviderDownSection({
   alert,
   edges,
@@ -1261,59 +1466,327 @@ function LookupProviderDownSection({
 }>) {
   const d = detailsObject(alert.details);
   const providerId = strField(d, "provider") ?? strField(d, "lookup");
-  const retryAt = strField(d, "retry_at") ?? strField(d, "paused_until");
-  const breakerEdges = strArrayField(d, "breaker_open_on_edges");
-  const pausedEdges = strArrayField(d, "paused_on_edges");
-  const corePaused = d.paused_on_core === true;
-  const coreBreaker = d.breaker_open_on_core === true;
-
-  const providersQuery = useEntities("lookup-providers");
-  const knownProvider = providersQuery.data?.find((p) => p.id === providerId);
-  const statusQuery = useQuery({
-    queryKey: qk.lookupProviderStatus(providerId ?? ""),
-    queryFn: ({ signal }) =>
-      unwrap(
-        client.GET("/api/ui/v1/lookup-providers/{id}/status", {
-          params: { path: { id: providerId ?? "" } },
-          signal,
-        }),
-      ),
-    enabled: Boolean(providerId),
-    retry: false,
-  });
-
-  const status = statusQuery.data;
-  const rows: FactRow[] = [
-    ...(providerId ? [{ label: "Lookup provider", value: escapeControl(knownProvider?.name || providerId) }] : []),
-    { label: "Core breaker", value: coreBreaker ? "Open" : "Closed" },
-    { label: "Core paused", value: corePaused ? "Paused" : "Active" },
-    ...(retryAt ? [{ label: "Retry after", value: timestamp(retryAt) }] : []),
-    ...(breakerEdges.length > 0
-      ? [{ label: "Gateways with open breaker", value: breakerEdges.map((e) => edgeName(edges, e)).join(", ") }]
-      : []),
-    ...(pausedEdges.length > 0
-      ? [{ label: "Paused gateways", value: pausedEdges.map((e) => edgeName(edges, e)).join(", ") }]
-      : []),
-  ];
+  const { providersQuery, knownProvider } = useVerifiedLookupProvider(providerId);
+  const statusQuery = useLiveLookupStatus(providerId, Boolean(knownProvider));
+  const rows = buildLookupOutageRows(d, providerId, knownProvider, edges);
 
   return (
     <>
       <Section
-        title="Lookup provider outage"
+        title="Lookup provider outage (recorded when alert fired)"
         action={
           <a className="text-link" {...go.link("diagnostics", "core", providerId ?? "")}>
             View logs <ArrowUpRight size={14} />
           </a>
         }
       >
-        <FactList rows={rows} />
+        {rows.length > 0 ? (
+          <FactList rows={rows} />
+        ) : (
+          <p>No structured outage details were recorded with this alert.</p>
+        )}
         <ResolutionNote kindInfo={kindInfo} />
+      </Section>
+
+      <LiveLookupSenderStatusSection
+        status={statusQuery.data}
+        statusError={statusQuery.error}
+        onRetry={() => void statusQuery.refetch()}
+        edges={edges}
+      />
+
+      <VerifiedLookupProviderSection
+        providerId={providerId}
+        knownProvider={knownProvider}
+        providersPending={providersQuery.isPending}
+        providersError={providersQuery.error}
+        onRetryProviders={() => void providersQuery.refetch()}
+        go={go}
+      />
+    </>
+  );
+}
+
+function LookupProviderAuthFailedSection({
+  alert,
+  edges,
+  kindInfo,
+  go,
+}: Readonly<{
+  alert: Alert;
+  edges: EdgeView[] | undefined;
+  kindInfo: AlertKindView | undefined;
+  go: Go;
+}>) {
+  const d = detailsObject(alert.details);
+  const providerId = strField(d, "provider") ?? strField(d, "lookup");
+  const retryAt = strField(d, "retry_at");
+  const failedOnEdges = strArrayField(d, "failed_on_edges");
+  const hasCoreFlag = typeof d.failed_on_core === "boolean";
+  const { providersQuery, knownProvider } = useVerifiedLookupProvider(providerId);
+  const statusQuery = useLiveLookupStatus(providerId, Boolean(knownProvider));
+
+  const rows: FactRow[] = [];
+  if (providerId) {
+    rows.push({ label: "Lookup provider", value: escapeControl(knownProvider?.name || providerId) });
+  }
+  if (hasCoreFlag) {
+    rows.push({ label: "Failed on Picket Core", value: d.failed_on_core ? "Yes" : "No" });
+  }
+  if (failedOnEdges.length > 0) {
+    rows.push({
+      label: "Failed on gateways",
+      value: failedOnEdges.map((eid) => edgeName(edges, eid)).join(", "),
+    });
+  }
+  if (retryAt) rows.push({ label: "Retry after", value: timestamp(retryAt) });
+
+  return (
+    <>
+      <Section
+        title="Authentication failure (recorded when alert fired)"
+        action={
+          <a className="text-link" {...go.link("diagnostics", "core", providerId ?? "")}>
+            View logs <ArrowUpRight size={14} />
+          </a>
+        }
+      >
+        {rows.length > 0 ? (
+          <FactList rows={rows} />
+        ) : (
+          <p>No structured authentication details were recorded with this alert.</p>
+        )}
+        <ResolutionNote kindInfo={kindInfo} />
+      </Section>
+
+      <LiveLookupSenderStatusSection
+        status={statusQuery.data}
+        statusError={statusQuery.error}
+        onRetry={() => void statusQuery.refetch()}
+        edges={edges}
+        showAuthErrors
+      />
+
+      <VerifiedLookupProviderSection
+        providerId={providerId}
+        knownProvider={knownProvider}
+        providersPending={providersQuery.isPending}
+        providersError={providersQuery.error}
+        onRetryProviders={() => void providersQuery.refetch()}
+        go={go}
+      />
+    </>
+  );
+}
+
+function buildSelfTestAlertRows(
+  d: Record<string, unknown>,
+  providerId: string | undefined,
+  providerLabel: string | undefined,
+  flagged: ReadonlySet<string>,
+): FactRow[] {
+  const testName = strField(d, "name");
+  const expectVerdict = strField(d, "expect");
+  const result = strField(d, "result");
+  const verdict = strField(d, "verdict");
+  const reason = strField(d, "reason");
+  const why = strField(d, "why");
+  const detail = formatSafeLookupDetail(d.detail);
+
+  const rows: FactRow[] = [];
+  if (providerLabel || providerId) {
+    rows.push({ label: "Lookup provider", value: escapeControl(providerLabel || providerId || "") });
+  }
+  if (testName) rows.push({ label: "Test domain", value: displayText(testName, flagged) });
+  if (expectVerdict) rows.push({ label: "Expected verdict", value: escapeControl(expectVerdict) });
+  if (result) rows.push({ label: "Recorded result", value: escapeControl(result) });
+  if (verdict) rows.push({ label: "Observed verdict", value: escapeControl(verdict) });
+  if (reason) rows.push({ label: "Reason", value: escapeControl(reason) });
+  if (why) rows.push({ label: "Why", value: escapeControl(why) });
+  if (detail) rows.push({ label: "Detail", value: detail });
+  return rows;
+}
+
+function renderSelfTestFlushControl(params: {
+  alertState: Alert["state"];
+  hasFlushOffer: boolean;
+  flushLabel: string;
+  providerId: string | undefined;
+  providerLabel: string;
+  knownProvider: LookupProviderDef | undefined;
+  providersPending: boolean;
+  providersError: unknown;
+  flushing: boolean;
+  onFlush: () => Promise<void>;
+}) {
+  const {
+    alertState,
+    hasFlushOffer,
+    flushLabel,
+    providerId,
+    providerLabel,
+    knownProvider,
+    providersPending,
+    providersError,
+    flushing,
+    onFlush,
+  } = params;
+  if (!hasFlushOffer) {
+    return (
+      <p>
+        Core did not offer a cached-verdict flush for this failure (for example, a call error or timeout rather than a
+        wrong verdict).
+      </p>
+    );
+  }
+  if (alertState === "resolved") {
+    return (
+      <UnavailableAction reason="This alert is already resolved. Flush cached verdicts from the lookup provider page if still needed.">
+        {flushLabel}
+      </UnavailableAction>
+    );
+  }
+  if (providersPending) {
+    return <UnavailableAction reason="Checking whether this lookup provider still exists…">{flushLabel}</UnavailableAction>;
+  }
+  if (providersError) {
+    return (
+      <UnavailableAction reason="Could not verify whether this lookup provider still exists. Retry loading providers first.">
+        {flushLabel}
+      </UnavailableAction>
+    );
+  }
+  if (!providerId || !knownProvider) {
+    return (
+      <UnavailableAction reason="This lookup provider no longer exists in Core, so its cache cannot be flushed.">
+        {flushLabel}
+      </UnavailableAction>
+    );
+  }
+  return (
+    <Action
+      label={flushing ? "Flushing…" : flushLabel}
+      title={`Flush cached verdicts for ${escapeControl(providerLabel)}?`}
+      submit="Flush cached verdicts"
+      apply={onFlush}
+    >
+      <p>
+        Flush cached verdicts for <strong>{escapeControl(providerLabel)}</strong> on Picket Core and advance the cache
+        generation across gateways.
+      </p>
+    </Action>
+  );
+}
+
+function LookupSelfTestFailedSection({
+  alert,
+  edges,
+  kindInfo,
+  flagged,
+  go,
+}: Readonly<{
+  alert: Alert;
+  edges: EdgeView[] | undefined;
+  kindInfo: AlertKindView | undefined;
+  flagged: ReadonlySet<string>;
+  go: Go;
+}>) {
+  const d = detailsObject(alert.details);
+  const providerId = strField(d, "provider") ?? strField(d, "lookup");
+  const recordedName = strField(d, "provider_name");
+  const flushObj = detailsObject(d.flush);
+  const hasFlushOffer = Boolean(strField(flushObj, "action"));
+  const flushLabel = strField(flushObj, "label") ?? "Flush cached verdicts";
+
+  const { providersQuery, knownProvider } = useVerifiedLookupProvider(providerId);
+  const statusQuery = useLiveLookupStatus(providerId, Boolean(knownProvider));
+  const flushMutation = useFlushLookupProvider();
+  const [flushReceipt, setFlushReceipt] = useState<LookupFlushed | null>(null);
+  const [flushError, setFlushError] = useState("");
+
+  const providerLabel = knownProvider?.name || recordedName || providerId || "lookup provider";
+  const rows = buildSelfTestAlertRows(d, providerId, knownProvider?.name || recordedName, flagged);
+  const liveSelfTest = detailsObject(statusQuery.data?.last_self_test);
+  const liveResult = strField(liveSelfTest, "result");
+  const liveAt = strField(liveSelfTest, "at");
+  const liveWhy = strField(liveSelfTest, "why");
+
+  async function runFlush() {
+    if (!providerId) return;
+    setFlushError("");
+    try {
+      const res = await flushMutation.mutateAsync(providerId);
+      setFlushReceipt(res);
+    } catch (e) {
+      setFlushError(errorMessage(e));
+    }
+  }
+
+  return (
+    <>
+      <Section
+        title="Self-test failure (recorded when alert fired)"
+        action={
+          <a className="text-link" {...go.link("diagnostics", "core", providerId ?? "")}>
+            View logs <ArrowUpRight size={14} />
+          </a>
+        }
+      >
+        {rows.length > 0 ? (
+          <FactList rows={rows} />
+        ) : (
+          <p>No structured self-test details were recorded with this alert.</p>
+        )}
+        <ResolutionNote kindInfo={kindInfo} />
+      </Section>
+
+      <Section title="Recovery action">
+        <QuickActions>
+          {renderSelfTestFlushControl({
+            alertState: alert.state,
+            hasFlushOffer,
+            flushLabel,
+            providerId,
+            providerLabel,
+            knownProvider,
+            providersPending: providersQuery.isPending,
+            providersError: providersQuery.error,
+            flushing: flushMutation.isPending,
+            onFlush: runFlush,
+          })}
+        </QuickActions>
+        {flushError && (
+          <Note
+            severity="warning"
+            title="Could not flush cached verdicts"
+            action={
+              <button type="button" className="text-link" disabled={flushMutation.isPending} onClick={() => void runFlush()}>
+                Retry
+              </button>
+            }
+          >
+            <p>{flushError}</p>
+          </Note>
+        )}
+        {flushReceipt && (
+          <Note
+            severity={flushReceipt.confirmed ? undefined : "warning"}
+            title={flushReceipt.confirmed ? "Cache flush confirmed" : "Cache flush requested"}
+          >
+            <p>
+              Generation {escapeControl(flushReceipt.cache_generation.slice(0, 16))}
+              {flushReceipt.pending_edges.length > 0
+                ? `; waiting on ${flushReceipt.pending_edges.map((eid) => edgeName(edges, eid)).join(", ")}.`
+                : " confirmed."}
+            </p>
+          </Note>
+        )}
       </Section>
 
       {statusQuery.error && (
         <Note
           severity="warning"
-          title="Could not load live sender status"
+          title="Could not load current live self-test status"
           action={
             <button type="button" className="text-link" onClick={() => void statusQuery.refetch()}>
               Retry
@@ -1324,37 +1797,32 @@ function LookupProviderDownSection({
         </Note>
       )}
 
-      {status && status.instances.length > 0 && (
-        <Section title="Sender status">
-          {status.instances.map((inst) => {
-            const whereLabel = inst.where === "core" ? "Picket Core" : edgeName(edges, inst.where);
-            const parts = [
-              inst.online ? "Online" : "Offline",
-              inst.breaker_open ? "Breaker open" : "Breaker closed",
-              lookupInstanceStateLabel(inst.state),
-            ];
-            return (
-              <p key={inst.where}>
-                <strong>{whereLabel}</strong> · {parts.join(" · ")}
-                {inst.retry_at && <> · Retry after {timestamp(inst.retry_at)}</>}
-              </p>
-            );
-          })}
-        </Section>
-      )}
-
-      {providerId && knownProvider && (
-        <Section title="Related lookup provider">
-          <LinkRow
-            go={go}
-            page="lookups"
-            id={providerId}
-            label={escapeControl(knownProvider.name || providerId)}
-            meta="Lookup provider"
-            icon={<Radar size={16} />}
+      {statusQuery.data && (
+        <Section title="Current live self-test status">
+          <FactList
+            rows={[
+              { label: "Current provider state", value: lookupInstanceStateLabel(statusQuery.data.state) },
+              { label: "Latest self-test result", value: liveResult ? escapeControl(liveResult) : "Not run" },
+              ...(liveAt ? [{ label: "Latest self-test time", value: timestamp(liveAt) }] : []),
+              ...(liveWhy ? [{ label: "Latest self-test note", value: escapeControl(liveWhy) }] : []),
+              {
+                label: "Cache flush state",
+                value: statusQuery.data.flush_state === "confirmed" ? "Confirmed" : "Pending confirmation",
+              },
+            ]}
           />
         </Section>
       )}
+
+      <VerifiedLookupProviderSection
+        providerId={providerId}
+        recordedName={recordedName}
+        knownProvider={knownProvider}
+        providersPending={providersQuery.isPending}
+        providersError={providersQuery.error}
+        onRetryProviders={() => void providersQuery.refetch()}
+        go={go}
+      />
     </>
   );
 }
@@ -1560,6 +2028,144 @@ function SecurityEvidenceRetentionNotes({
   );
 }
 
+interface ProviderAttributionEntry {
+  provider: string;
+  providerName?: string;
+  category?: string;
+  score?: number;
+  reason?: string;
+  detail?: string;
+  cached?: boolean;
+  obtainedAt?: string;
+  blockSource?: string;
+  answers?: string[];
+  evidenceRetained?: boolean;
+}
+
+function parseProviderAttribution(kind: string, d: Record<string, unknown>): ProviderAttributionEntry[] {
+  if (kind === "category_blocked" && Array.isArray(d.providers)) {
+    const out: ProviderAttributionEntry[] = [];
+    for (const raw of d.providers) {
+      const rec = detailsObject(raw);
+      const provider = strField(rec, "provider");
+      if (!provider) continue;
+      out.push({
+        provider,
+        category: strField(rec, "category"),
+        score: numField(rec, "score"),
+        reason: strField(rec, "reason"),
+        detail: formatSafeLookupDetail(rec.detail),
+        cached: typeof rec.cached === "boolean" ? rec.cached : undefined,
+      });
+    }
+    return out;
+  }
+  if (kind === "category_answered" && strField(d, "by") === "provider") {
+    const provider = strField(d, "provider");
+    if (!provider) return [];
+    const answers = strArrayField(d, "answers");
+    return [
+      {
+        provider,
+        providerName: strField(d, "provider_name"),
+        score: numField(d, "score"),
+        reason: strField(d, "reason"),
+        detail: formatSafeLookupDetail(d.detail),
+        obtainedAt: strField(d, "obtained_at"),
+        blockSource: strField(d, "block_source"),
+        answers: answers.length > 0 ? answers : undefined,
+        evidenceRetained: typeof d.evidence_retained === "boolean" ? d.evidence_retained : undefined,
+      },
+    ];
+  }
+  return [];
+}
+
+function renderProviderAttributionHeader(
+  entry: ProviderAttributionEntry,
+  providers: readonly LookupProviderDef[] | undefined,
+  providersError: unknown,
+  go: Go,
+) {
+  const known = providers?.find((p) => p.id === entry.provider);
+  const label = escapeControl(known?.name || entry.providerName || entry.provider);
+  if (known) {
+    return (
+      <LinkRow
+        go={go}
+        page="lookups"
+        id={entry.provider}
+        label={label}
+        meta="Lookup provider"
+        icon={<Radar size={16} />}
+      />
+    );
+  }
+  const deleted = providers !== undefined && !providersError;
+  return (
+    <p>
+      <strong>{label}</strong>
+      {deleted && <small> · Deleted lookup provider ({escapeControl(entry.provider)})</small>}
+    </p>
+  );
+}
+
+function SecurityProviderAttributionSection({
+  kind,
+  entries,
+  go,
+}: Readonly<{
+  kind: string;
+  entries: readonly ProviderAttributionEntry[];
+  go: Go;
+}>) {
+  const providersQuery = useEntities("lookup-providers", { enabled: entries.length > 0 });
+  if (entries.length === 0) return null;
+  const title = kind === "category_blocked" ? "Lookup provider verdicts" : "Lookup provider attribution";
+
+  return (
+    <Section title={title}>
+      {providersQuery.error && (
+        <Note
+          severity="warning"
+          title="Could not verify lookup providers"
+          action={
+            <button type="button" className="text-link" onClick={() => void providersQuery.refetch()}>
+              Retry
+            </button>
+          }
+        >
+          <p>{errorMessage(providersQuery.error)}</p>
+        </Note>
+      )}
+      {entries.map((entry, idx) => {
+        const rows: FactRow[] = [];
+        if (entry.category) rows.push({ label: "Category", value: escapeControl(entry.category) });
+        if (entry.score !== undefined) rows.push({ label: "Score", value: String(entry.score) });
+        if (entry.reason) rows.push({ label: "Reason", value: escapeControl(entry.reason) });
+        if (entry.detail) rows.push({ label: "Detail", value: entry.detail });
+        if (entry.cached !== undefined) {
+          rows.push({ label: "Verdict source", value: entry.cached ? "Cached verdict" : "Live lookup" });
+        }
+        if (entry.obtainedAt) rows.push({ label: "Verdict obtained", value: timestamp(entry.obtainedAt) });
+        if (entry.blockSource) rows.push({ label: "Block source", value: escapeControl(entry.blockSource) });
+        if (entry.answers && entry.answers.length > 0) {
+          rows.push({ label: "Answers", value: entry.answers.map(escapeControl).join(", ") });
+        }
+        if (entry.evidenceRetained !== undefined) {
+          rows.push({ label: "Evidence retained", value: entry.evidenceRetained ? "Yes" : "No" });
+        }
+        return (
+          <div key={`${entry.provider}:${idx}`} className="live-subcard">
+            {renderProviderAttributionHeader(entry, providersQuery.data, providersQuery.error, go)}
+            {rows.length > 0 && <FactList rows={rows} />}
+          </div>
+        );
+      })}
+    </Section>
+  );
+}
+
 function SecurityAlertSection({
   detail,
   edges,
@@ -1583,6 +2189,7 @@ function SecurityAlertSection({
 }>) {
   const { alert } = detail;
   const d = detailsObject(alert.details);
+  const providerAttribution = parseProviderAttribution(alert.kind, d);
   const edgeId = alert.edge ?? strField(d, "edge");
   const rawQueryName = normalizeDomainOrRoot(strField(d, "name") ?? strField(d, "qname"));
   const rawDomain = normalizeDomainOrRoot(strField(d, "domain") ?? strField(d, "zone"));
@@ -1648,6 +2255,7 @@ function SecurityAlertSection({
 
       {alert.kind === "dnssec_bogus" && <DnssecBogusDetailsBlock alert={alert} flagged={flagged} go={go} />}
       {alert.kind === "upstream_disagrees" && <UpstreamDisagreesDetailsBlock alert={alert} flagged={flagged} go={go} />}
+      <SecurityProviderAttributionSection kind={alert.kind} entries={providerAttribution} go={go} />
 
       <Section title="Investigation links">
         {coverageState.status === "pending" && <p>Checking query log retention…</p>}
@@ -2063,6 +2671,10 @@ function AlertKindBody({
       );
     case "lookup_provider_down":
       return <LookupProviderDownSection alert={a} edges={edges} kindInfo={kindInfo} go={go} />;
+    case "lookup_provider_auth_failed":
+      return <LookupProviderAuthFailedSection alert={a} edges={edges} kindInfo={kindInfo} go={go} />;
+    case "lookup_self_test_failed":
+      return <LookupSelfTestFailedSection alert={a} edges={edges} kindInfo={kindInfo} flagged={flagged} go={go} />;
     case "edge_fw_ack_late":
       return <FwAckLateSection alert={a} edges={edges} go={go} />;
     case "unifi_member_without_client":
