@@ -901,11 +901,8 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
     name: "Profile block feed",
     format: "plain",
   });
-  const blockRuleRes = await page.request.put(core.adminUrl + "/api/ui/v1/feeds/prof-block-feed/file", {
-    headers: { "X-Picket-UI": "1", "Content-Type": "text/plain" },
-    data: "blocked.example\n",
-  });
-  assert.equal(blockRuleRes.status(), 200);
+  // Uploads queue ingestion. Let each bundle's first build see the accepted rules.
+  await saveManualFeed(page, core.adminUrl, "prof-block-feed", "blocked.example\n");
   await apiJson(page, "POST", core.adminUrl + "/api/ui/v1/bundles", {
     id: "prof-block",
     name: "Prof block",
@@ -918,11 +915,7 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
     name: "Profile allow feed",
     format: "plain",
   });
-  const allowRuleRes = await page.request.put(core.adminUrl + "/api/ui/v1/feeds/prof-allow-feed/file", {
-    headers: { "X-Picket-UI": "1", "Content-Type": "text/plain" },
-    data: "allowed.example\n",
-  });
-  assert.equal(allowRuleRes.status(), 200);
+  await saveManualFeed(page, core.adminUrl, "prof-allow-feed", "allowed.example\n");
   await apiJson(page, "POST", core.adminUrl + "/api/ui/v1/bundles", {
     id: "prof-allow",
     name: "Prof allow",
