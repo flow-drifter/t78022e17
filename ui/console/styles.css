@@ -1850,6 +1850,7 @@ a:hover .profile {
   background: #1a6edb;
   color: white;
 }
+a.primary:hover,
 .primary:enabled:hover {
   background: #1662c9;
 }

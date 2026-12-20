@@ -2272,7 +2272,17 @@ function ClientInspectorOverview({
 
   return (
     <>
-      <Identity icon={<MonitorSmartphone size={22} />} title={title}>
+      <Identity
+        icon={
+          <DeviceArt
+            device={{ name: row.name }}
+            thumbnail={client?.icon}
+            size={36}
+            fallback={<MonitorSmartphone size={22} />}
+          />
+        }
+        title={title}
+      >
         <ClientStateBadge client={client} />
         {aliasedSubtitle && <> · {aliasedSubtitle}</>}
       </Identity>

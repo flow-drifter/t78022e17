@@ -393,9 +393,9 @@ export function LiveUnifiPage({
           value={search}
           onChange={(e) => onSearchChange(e.target.value)}
         />
-        <button type="button" className="action primary" onClick={() => go("unifi", CREATE_ID)}>
+        <a className="action primary" {...go.link("unifi", CREATE_ID)}>
           <Plus size={15} /> New gateway
-        </button>
+        </a>
       </div>
 
       {pendingQuery.error && (
@@ -471,7 +471,12 @@ export function LiveUnifiPage({
                 >
                   <td>
                     <a className="row-link" {...rowLink(id)}>
-                      <Router size={16} />
+                      <DeviceArt
+                        device={{ name: e.name || id, is_gateway: true }}
+                        thumbnail={findGatewayDevice(allDevices, id, e.gateway_id)?.icon}
+                        size={20}
+                        fallback={<Router size={16} />}
+                      />
                       <span>{escapeControl(e.name || id)}</span>
                     </a>
                   </td>
@@ -3668,7 +3673,17 @@ function EdgeInspectorOverviewTab({
   const hasDevices = devicesQuery.data !== undefined;
   return (
     <>
-      <Identity icon={<Router size={22} />} title={displayName}>
+      <Identity
+        icon={
+          <DeviceArt
+            device={{ name: displayName, is_gateway: true }}
+            thumbnail={gatewayDevice?.icon}
+            size={36}
+            fallback={<Router size={22} />}
+          />
+        }
+        title={displayName}
+      >
         <State tone={connectionBadgeTone(conn.tone)}>{conn.word}</State>
         {status?.last_seen && <> · {relativeTime(status.last_seen)}</>}
       </Identity>

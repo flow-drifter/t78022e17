@@ -2406,7 +2406,7 @@ async function exercisePendingGatewayKeys(page, adminUrl, edgePort, dismissId, a
 
 async function exerciseManualGatewayRegistration(page, adminUrl, manualId, approvedEdgeId) {
   await page.getByLabel("Close details").click();
-  await page.getByRole("button", { name: "New gateway" }).click();
+  await page.getByRole("link", { name: "New gateway" }).click();
   await page.getByRole("textbox", { name: "Gateway name", exact: true }).fill("Manual Gateway");
   await page.getByRole("textbox", { name: "Key fingerprint", exact: true }).fill(manualId.fingerprint);
   await page.getByRole("textbox", { name: "Firewall acknowledgement wait (ms)", exact: true }).fill("5000");
