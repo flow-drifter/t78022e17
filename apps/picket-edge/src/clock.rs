@@ -124,8 +124,13 @@ async fn wait_for_flag(path: &std::path::Path, interval: Duration, ticks: u32) -
     false
 }
 
+/// Whether systemd-timesyncd's flag says it has synchronised the clock since boot.
+pub fn timesyncd_flag_present() -> bool {
+    matches!(std::path::Path::new(TIMESYNCD_FLAG).try_exists(), Ok(true))
+}
+
 fn probe() -> bool {
-    if matches!(std::path::Path::new(TIMESYNCD_FLAG).try_exists(), Ok(true)) {
+    if timesyncd_flag_present() {
         return true;
     }
     timedatectl()
