@@ -1,7 +1,8 @@
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import type { Alert, BindingView, NetworkView, ProfileDef, WriteView } from "@/api/types";
 import { mockApi, reply, type Call } from "@/test/mock-api";
+import { openSocket, socket } from "@/test/sockets";
 import {
   findPanel,
   makeClient,
@@ -16,6 +17,31 @@ import {
 } from "./clients-test-fixtures";
 
 describe("Client writes reconciliation, safety guards, and effective inheritance (#1253, #1254, #1257)", () => {
+  it("refreshes the list without an inspector only when a heartbeat reveals a changed inventory", async () => {
+    const status = makeEdgeStatus();
+    const clients = [makeClient()];
+    const api = mockApi(makeClientRoutes({ clients: () => clients, status: () => ({ edges: [status] }) }));
+    const { qc } = renderLive("/clients");
+    await screen.findByRole("link", { name: "Desk Laptop" });
+    openSocket();
+    await waitFor(() => expect(qc.isFetching()).toBe(0));
+
+    const reads = (path: string) => api.calls.filter((c) => c.path === path).length;
+    const before = reads("/unifi/clients");
+    const heartbeat = () => act(() => socket().emit({ type: "edge_status", data: { edge: "e1", event: "heartbeat" } }));
+    const previousStatusReads = reads("/unifi/status");
+    heartbeat();
+    await waitFor(() => expect(reads("/unifi/status")).toBeGreaterThan(previousStatusReads));
+    await waitFor(() => expect(qc.isFetching()).toBe(0));
+    expect(reads("/unifi/clients")).toBe(before);
+
+    clients.push(makeClient({ id: "c2", name: "New tablet", mac: "02:00:00:00:02:02" }));
+    status.last_complete_read!.read_id = "r2";
+    heartbeat();
+    expect(await screen.findByRole("link", { name: "New tablet" })).toHaveAttribute("href", "/clients/e1%7Cc2");
+    expect(reads("/unifi/clients")).toBe(before + 1);
+  });
+
   it("reconciles client inventory when a rename or profile write from another session verifies via writes refresh alone (#1253)", async () => {
     const mac1 = "02:00:00:00:01:01";
     const mac2 = "02:00:00:00:02:02";

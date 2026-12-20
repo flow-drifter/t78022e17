@@ -5495,6 +5495,22 @@ test("populated Client Devices exercises inventory, Activity, related links, wri
   });
   await inspector.getByText("Active on gateway").first().waitFor({ state: "visible" });
 
+  // A subsequent controller read can change the inventory with no open inspector or pending write.
+  await inspector.getByRole("button", { name: "Close details" }).click();
+  await inspector.waitFor({ state: "detached" });
+  await edge.postInventory(
+    buildClientsE2eInventory({
+      readId: "r-e2e-4",
+      generation,
+      observedAt: edge.isoMicros(Date.now()),
+      laptopName: "Office Laptop",
+      laptopGroups: ["g-def-work", "g-allow-kids"],
+    }),
+  );
+  // Report a dropped lease so Core publishes the heartbeat without the periodic storage delay.
+  edge.sendHeartbeat({ have: {} });
+  await page.getByRole("link", { name: "Office Laptop", exact: true }).waitFor({ timeout: 45_000 });
+
   const unexpectedErrors = errors.filter((e) => !/status of 401 \(/.test(e));
   assert.deepEqual(unexpectedErrors, [], `Unexpected console/page errors: ${JSON.stringify(unexpectedErrors)}`);
 });

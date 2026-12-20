@@ -10,6 +10,7 @@ import { mockApi, reply, type Call } from "@/test/mock-api";
 import { openSocket, socket } from "@/test/sockets";
 import { evidenceNeedsFullReconcile, joinEvidencePage } from "./alert-evidence";
 import { LiveApp } from "./app";
+import { makeEdgeStatus } from "./clients-test-fixtures";
 import { resolveVerifiedDeviceTarget } from "./unifi-identity";
 
 function renderLive(path: string) {
@@ -1494,8 +1495,13 @@ describe("verified device destination for retained evidence and alerts (#1332 ch
       qname: "deleted.devlink.example",
     });
 
+    const status = makeEdgeStatus({ edge: "e-home" });
+    status.controller.edge = status.edge;
+    status.last_complete_read!.edge = status.edge;
+    let inventory = knownDevices;
     mockApi([
-      { method: "GET", path: "/unifi/known-devices", body: knownDevices },
+      { method: "GET", path: "/unifi/status", body: () => ({ edges: [status] }) },
+      { method: "GET", path: "/unifi/known-devices", body: () => inventory },
       { method: "GET", path: "/alerts", body: { items: [alert], next_cursor: null } },
       { method: "GET", path: "/alerts/1201", body: { alert, device_id: "dev-1", device_context: null, history: [], history_dropped: 0 } },
       { method: "GET", path: "/alerts/1201/evidence", body: makeEvidencePage({ items: [verifiedCopy, deletedCopy], total: 2 }) },
@@ -1505,16 +1511,25 @@ describe("verified device destination for retained evidence and alerts (#1332 ch
       { method: "GET", path: "/edges", body: { items: edges, next_cursor: null } },
     ]);
 
-    renderLive("/alerts/1201");
+    const { qc } = renderLive("/alerts/1201");
     // Overview links strictly to e-home|dev-1 (not e-office|dev-1).
     const overviewDeviceLink = await screen.findByRole("link", { name: /Family tablet/i });
     expect(overviewDeviceLink).toHaveAttribute("href", "/clients/e-home%7Cdev-1");
+    openSocket();
 
     // Evidence copy 1 links to verified client and retains recorded MAC label.
     fireEvent.click(screen.getByRole("tab", { name: "Recorded evidence" }));
     const evLink = await screen.findByRole("link", { name: "Family tablet" });
     expect(evLink).toHaveAttribute("href", "/clients/e-home%7Cdev-1");
     expect(screen.getByText(/\(02:11:22:33:44:55\)/)).toBeInTheDocument();
+
+    // The recorded identity survives inventory removal, but its live destination does not.
+    await waitFor(() => expect(qc.isFetching()).toBe(0));
+    inventory = knownDevices.filter((d) => d.edge !== "e-home" || d.id !== "dev-1");
+    status.last_complete_read!.read_id = "r2";
+    act(() => socket().emit({ type: "edge_status", data: { edge: "e-home", event: "heartbeat" } }));
+    await waitFor(() => expect(screen.queryByRole("link", { name: "Family tablet" })).not.toBeInTheDocument());
+    expect(screen.getByText(verifiedCopy.device!)).toBeInTheDocument();
 
     // Evidence copy 2 (deleted device) renders recorded MAC as plain text with no broken client link.
     fireEvent.click(screen.getByRole("link", { name: /deleted\[\.\]devlink\[\.\]example/i }));

@@ -599,6 +599,8 @@ export function LiveClientsPage({
   const trimmed = search.trim();
   const needle = trimmed.toLowerCase();
 
+  // Reconcile external inventory reads even when no client inspector is open.
+  useControllerStatus();
   const clientsQuery = useUnifiClients();
   const unifiDevicesQuery = useUnifiDevices();
   const seenQuery = useSeenDevicesPages(
@@ -680,7 +682,8 @@ export function LiveClientsPage({
     return matched.sort((a, b) => compareClientRows(a, b, sort));
   }, [contexts, filters, needle, edgeNames, netNames, profiles, sort]);
 
-  const seenError = seenQuery.error ?? (searchOffPage ? seenSearchQuery.error : null);
+  const failedReads = (searchOffPage ? [seenQuery, seenSearchQuery] : [seenQuery]).filter((query) => query.error);
+  const seenError = failedReads[0]?.error;
   const anyInventoryPending = clientsQuery.isPending || seenQuery.isPending;
   const searchingOffPage = searchOffPage && seenSearchQuery.isPending;
   const isFiltered = Boolean(trimmed) || hasActiveClientFilters(filters);
@@ -743,8 +746,10 @@ export function LiveClientsPage({
         seenError={seenError}
         seenPendingWithClients={seenQuery.isPending && (clientsQuery.data?.length ?? 0) > 0}
         onRetrySeen={() => {
-          void seenQuery.refetch();
-          if (searchOffPage) void seenSearchQuery.refetch();
+          for (const query of failedReads) {
+            if (query.isFetchNextPageError) void query.fetchNextPage();
+            else void query.refetch();
+          }
         }}
         onRangeChange={onRangeChange}
         allowsError={allowsQuery.error}
