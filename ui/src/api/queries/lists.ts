@@ -136,6 +136,16 @@ export function useFeedFormats() {
   });
 }
 
+export function useProviderResolved(id: string | undefined, enabled = true) {
+  return useQuery({
+    queryKey: qk.providerResolved(id ?? ""),
+    queryFn: ({ signal }): Promise<ResolvedView> =>
+      unwrap(client.GET("/api/ui/v1/feed-providers/{id}/resolved", { params: { path: { id: id ?? "" } }, signal })),
+    enabled: Boolean(id) && enabled,
+    retry: false,
+  });
+}
+
 export function useProviderStatuses() {
   return useQuery({
     queryKey: qk.providerStatus,

@@ -1288,8 +1288,10 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     fireEvent.click(screen.getByRole("button", { name: "Create provider" }));
     await waitFor(() => {
       const post = api.calls.find((c) => c.method === "POST" && c.path === "/feed-providers");
+      const body = post?.body as { id?: string } | undefined;
+      expect(body?.id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
       expect(post?.body).toMatchObject({
-        id: "my-gh",
+        name: "My GH",
         module: "github",
         config: { owner: "picket-org", repo: "feeds", branch: "release", token: "${secret:gh-pat}" },
       });
@@ -1392,8 +1394,10 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     fireEvent.click(screen.getByRole("button", { name: "Create provider" }));
     await waitFor(() => {
       const post = api.calls.find((c) => c.method === "POST" && c.path === "/feed-providers");
+      const body = post?.body as { id?: string } | undefined;
+      expect(body?.id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
       expect(post?.body).toMatchObject({
-        id: "et-mirror",
+        name: "ET Mirror",
         module: "emerging_threats",
         config: { suricata_version: "8.0.7", base_url: "https://mirror.example/et" },
       });

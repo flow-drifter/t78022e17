@@ -28,6 +28,10 @@ impl Handler for Feed {
     const KIND: EntityKind = EntityKind::Feed;
     type Def = FeedDef;
 
+    fn revision(m: &Model, id: &str) -> Option<[u8; 16]> {
+        m.feeds.get(id).map(feed_live::feed_revision)
+    }
+
     fn decode(m: &Model, body: Value, cx: &mut Decode) -> CoreResult<FeedDef> {
         object(Self::KIND, &body)?;
         let (mut managed, stored) = feed_live::split_feed(&body);

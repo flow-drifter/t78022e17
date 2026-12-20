@@ -27,7 +27,7 @@ import type {
 } from "@/api/types";
 import { validateBundleCheckInput } from "@/features/check/preview";
 import { formatSeconds } from "@/lib/format";
-import { slugFromName } from "@/lib/ids";
+import { generateEntityId } from "@/lib/ids";
 import { BUNDLE_PURPOSE, BUILD_STATE, failedBuildEffect } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import {
@@ -227,29 +227,30 @@ function memberRuleTypesSummary(feed: FeedDef | undefined, member?: Pick<BundleF
 function CreateBundlePanel({ go }: Readonly<{ go: Go }>) {
   const { notify } = useLiveSession();
   const saveBundle = useSaveEntity("bundles");
+  const [generatedId, setGeneratedId] = useState(generateEntityId);
   const [name, setName] = useState("");
   const [purpose, setPurpose] = useState<BundlePurpose>("block");
   const [description, setDescription] = useState("");
   const [suricataRules, setSuricataRules] = useState(false);
 
-  const id = slugFromName(name);
   const supportsSuricata = purpose === "block" || purpose === "allow";
 
   async function handleCreate() {
-    if (!name.trim() || !id) throw new Error("Enter a bundle name.");
+    const trimmedName = name.trim();
+    if (!trimmedName) throw new Error("Enter a bundle name.");
     try {
       await saveBundle.mutateAsync({
         body: {
-          id,
-          name: name.trim(),
+          id: generatedId,
+          name: trimmedName,
           purpose,
           ...(description.trim() ? { description: description.trim() } : {}),
           ...(supportsSuricata ? { suricata_rules: suricataRules } : {}),
           feeds: [],
         },
       });
-      notify(`Bundle ${name.trim()} created`);
-      go("bundles", id);
+      notify(`Bundle ${trimmedName} created`);
+      go("bundles", generatedId);
     } catch (e) {
       throw new Error(mapWriteError(e).message, { cause: e });
     }
@@ -261,8 +262,9 @@ function CreateBundlePanel({ go }: Readonly<{ go: Go }>) {
       icon={<Plus size={15} />}
       title="New bundle"
       submit="Create bundle"
-      submitDisabled={!name.trim() || !id}
+      submitDisabled={!name.trim()}
       onOpen={() => {
+        setGeneratedId(generateEntityId());
         setName("");
         setPurpose("block");
         setDescription("");

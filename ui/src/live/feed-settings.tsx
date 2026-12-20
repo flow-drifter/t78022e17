@@ -1,7 +1,9 @@
 import { useId, useMemo, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { ListFilter, ShieldCheck, Trash2 } from "lucide-react";
 import { errorMessage } from "@/api/errors";
-import { useDeleteEntity, useModifyEntity } from "@/api/queries/entities";
+import { useDeleteEntity, useSaveEntity } from "@/api/queries/entities";
+import { qk } from "@/api/queries/keys";
 import { useFeedResolved } from "@/api/queries/lists";
 import type { Category, DomainsAs, FeedFormat, Mode } from "@/api/schema";
 import type {
@@ -30,7 +32,17 @@ import {
   editMark,
 } from "../../console/primitives";
 import { type Go } from "../../console/routes";
+import {
+  composeFeedSettingsSave,
+  fetchFeedResolved,
+  formatConflictMessage,
+  IntentConflictError,
+  isIntentChangedError,
+  type IntentBaseline,
+  type IntentConflict,
+} from "./intent-conflict";
 import { useLiveSession } from "./provider";
+import { EntityConflictBanner } from "./references";
 import { mapWriteError } from "./write-feedback";
 
 export const RESET_FIELD = Symbol("reset-feed-field");
@@ -861,22 +873,35 @@ function FeedModesGroup({
 function FeedSettingsForm({
   feed,
   status,
-  layers,
+  resolved,
+  onReload,
 }: Readonly<{
   feed: FeedDef & { id: string };
   status: FeedStatus | undefined;
-  layers: FeedPolicyLayers;
+  resolved: ResolvedView;
+  onReload: () => Promise<unknown>;
 }>) {
   const idPrefix = useId();
+  const qc = useQueryClient();
   const { notify } = useLiveSession();
-  const modifyFeed = useModifyEntity("feeds");
+  const saveFeed = useSaveEntity("feeds");
+  const liveLayers = useMemo(() => resolveFeedLayers(resolved), [resolved]);
+  const [editSnapshot, setEditSnapshot] = useState<{
+    base: IntentBaseline<FeedDef>;
+    layers: FeedPolicyLayers;
+    feed: FeedDef & { id: string };
+  } | null>(null);
   const [draft, setDraft] = useState<FeedSettingsDraft>({});
   const [serverErrors, setServerErrors] = useState<Record<string, string>>({});
+  const [saveError, setSaveError] = useState("");
+  const [conflict, setConflict] = useState<IntentConflict<FeedDef> | null>(null);
 
-  const isManual = !feed.provider;
+  const layers = editSnapshot?.layers ?? liveLayers;
+  const activeFeed = editSnapshot?.feed ?? feed;
+  const isManual = !activeFeed.provider;
   const validationOptions = useMemo<FeedSettingsValidationOptions>(
-    () => ({ format: feed.format, isManual, applicable: status?.applicable }),
-    [feed.format, isManual, status?.applicable],
+    () => ({ format: activeFeed.format, isManual, applicable: status?.applicable }),
+    [activeFeed.format, isManual, status?.applicable],
   );
 
   const clientErrors = useMemo(
@@ -886,20 +911,20 @@ function FeedSettingsForm({
   const fieldErrors = useMemo(() => ({ ...serverErrors, ...clientErrors }), [serverErrors, clientErrors]);
   const hasClientErrors = Object.keys(clientErrors).length > 0;
   const dirty = useMemo(
-    () => isFeedSettingsDirty(feed, layers, draft, validationOptions),
-    [feed, layers, draft, validationOptions],
+    () => isFeedSettingsDirty(activeFeed, layers, draft, validationOptions),
+    [activeFeed, layers, draft, validationOptions],
   );
 
-  const showDomainsAs = domainsAsApplies(feed.format, status?.applicable);
+  const showDomainsAs = domainsAsApplies(activeFeed.format, status?.applicable);
   const applicableModes = useMemo(
-    () => applicableModesForFeed(feed.format, status?.applicable),
-    [feed.format, status?.applicable],
+    () => applicableModesForFeed(activeFeed.format, status?.applicable),
+    [activeFeed.format, status?.applicable],
   );
   const gates = isManual ? MANUAL_GATE_SPECS : GATE_SPECS;
 
-  const name = draft.name ?? feed.name ?? "";
-  const enabled = draft.enabled ?? feed.enabled !== false;
-  const category = draft.category ?? feed.category ?? "mixed";
+  const name = draft.name ?? activeFeed.name ?? "";
+  const enabled = draft.enabled ?? activeFeed.enabled !== false;
+  const category = draft.category ?? activeFeed.category ?? "mixed";
 
   const inheritedDomainsAs = layers.inherited.format_options?.domains_as ?? "exact";
   const effDomainsAs = layers.effective.format_options?.domains_as ?? inheritedDomainsAs;
@@ -915,6 +940,26 @@ function FeedSettingsForm({
   const strictEdited = isFieldEdited(draft.strictHostnames, strictStored, (v) => v === effStrict);
   const strictOverridden = fieldIsOverridden(draft.strictHostnames, strictStored, strictEdited);
 
+  function updateDraft(updater: (prev: FeedSettingsDraft) => FeedSettingsDraft) {
+    setSaveError("");
+    const next = updater(draft);
+    const stillDirty = isFeedSettingsDirty(activeFeed, layers, next, validationOptions);
+    if (!stillDirty) {
+      setDraft({});
+      setEditSnapshot(null);
+      setConflict(null);
+      return;
+    }
+    if (!editSnapshot) {
+      setEditSnapshot({
+        base: { stored: liveLayers.stored, revision: resolved.revision ?? null },
+        layers: liveLayers,
+        feed,
+      });
+    }
+    setDraft(next);
+  }
+
   function clearServerField(path: string) {
     setServerErrors((prev) => {
       if (!Object.hasOwn(prev, path) && !Object.hasOwn(prev, "update_gates")) return prev;
@@ -928,7 +973,7 @@ function FeedSettingsForm({
     clearServerField(`update_gates.${spec.key}`);
     const eff = formatGateValue(spec.kind, layers.effective.update_gates?.[spec.key]);
     const storedOverride = isStoredOverride(layers.stored, "update_gates", spec.key);
-    setDraft((d) => {
+    updateDraft((d) => {
       const nextGates =
         !storedOverride && isGateValueEqual(spec.kind, nextVal, eff)
           ? omitKey({ ...d.gates }, spec.key)
@@ -940,7 +985,7 @@ function FeedSettingsForm({
   function resetGateField(spec: GateSpec) {
     clearServerField(`update_gates.${spec.key}`);
     const storedOverride = isStoredOverride(layers.stored, "update_gates", spec.key);
-    setDraft((d) => ({
+    updateDraft((d) => ({
       ...d,
       gates: storedOverride ? { ...d.gates, [spec.key]: RESET_FIELD } : omitKey({ ...d.gates }, spec.key),
     }));
@@ -956,20 +1001,61 @@ function FeedSettingsForm({
     ? `Max unreadable ${parseErrSummary}%`
     : `Hold over ${changeRatioSummary}% · Confirm ${confirmSummary}`;
 
-  async function handleSave() {
+  function resetForm() {
+    setDraft({});
+    setEditSnapshot(null);
+    setConflict(null);
+    setServerErrors({});
+    setSaveError("");
+  }
+
+  function handleReload() {
+    resetForm();
+    void onReload();
+    void qc.invalidateQueries({ queryKey: qk.config("feeds") });
+  }
+
+  async function handleSave(reviewed: IntentConflict<FeedDef> | null) {
     if (hasClientErrors) {
       throw new Error("Fix the highlighted fields before applying changes.");
     }
     setServerErrors({});
+    setSaveError("");
+    const base = editSnapshot?.base ?? { stored: liveLayers.stored, revision: resolved.revision ?? null };
+    const mine = applyFeedSettingsDraft(base.stored, draft, validationOptions);
     try {
-      await modifyFeed.mutateAsync({
+      await saveFeed.mutateAsync({
         id: feed.id,
-        change: (stored) => applyFeedSettingsDraft(stored, draft, validationOptions),
+        body: mine,
+        compose: () => composeFeedSettingsSave(feed.id, base, mine, reviewed),
       });
-      setDraft({});
-      setServerErrors({});
+      resetForm();
       notify("Feed saved");
     } catch (e) {
+      if (e instanceof IntentConflictError) {
+        setConflict((prev) => ({
+          current: e.current,
+          currentStored: e.currentStored as FeedDef,
+          currentRevision: e.currentRevision,
+          fields: e.fields,
+          count: (prev?.count ?? 0) + 1,
+        }));
+        return;
+      }
+      if (isIntentChangedError(e)) {
+        const latest = await fetchFeedResolved(feed.id).catch(() => null);
+        setConflict((prev) => ({
+          current: latest ?? prev?.current ?? resolved,
+          currentStored:
+            latest && isObjectRecord(latest.stored)
+              ? latest.stored
+              : (prev?.currentStored ?? base.stored),
+          currentRevision: latest?.revision ?? prev?.currentRevision ?? null,
+          fields: prev?.fields ?? [],
+          count: (prev?.count ?? 0) + 1,
+        }));
+        return;
+      }
       const feedback = mapWriteError(e);
       if (Object.keys(feedback.fields).length > 0) {
         setServerErrors(feedback.fields);
@@ -981,12 +1067,21 @@ function FeedSettingsForm({
   return (
     <InlineEdit
       dirty={dirty}
+      error={saveError}
       submitDisabled={hasClientErrors}
-      cancel={() => {
-        setDraft({});
-        setServerErrors({});
-      }}
-      apply={handleSave}
+      cancel={resetForm}
+      apply={() => handleSave(null)}
+      footerNote={
+        conflict && (
+          <EntityConflictBanner
+            title={conflict.count > 1 ? "Feed changed again elsewhere" : "Feed changed elsewhere"}
+            message={formatConflictMessage("feed", conflict.fields, conflict.count)}
+            busy={saveFeed.isPending}
+            onReload={handleReload}
+            onOverwrite={() => void handleSave(conflict).catch((err: unknown) => setSaveError(errorMessage(err)))}
+          />
+        )
+      }
     >
       <Section title="General">
         <label className="field">
@@ -994,24 +1089,24 @@ function FeedSettingsForm({
           <input
             value={name}
             maxLength={100}
-            {...editMark(draft.name !== undefined && draft.name.trim() !== (feed.name ?? "").trim())}
-            onChange={(e) => setDraft((d) => ({ ...d, name: e.target.value }))}
+            {...editMark(draft.name !== undefined && draft.name.trim() !== (activeFeed.name ?? "").trim())}
+            onChange={(e) => updateDraft((d) => ({ ...d, name: e.target.value }))}
           />
         </label>
         <Toggle
           label="Enabled"
           value={enabled}
-          edited={draft.enabled !== undefined && draft.enabled !== (feed.enabled !== false)}
-          onChange={(v) => setDraft((d) => ({ ...d, enabled: v }))}
+          edited={draft.enabled !== undefined && draft.enabled !== (activeFeed.enabled !== false)}
+          onChange={(v) => updateDraft((d) => ({ ...d, enabled: v }))}
         />
         <div className="field">
           <span>Category</span>
           <Choice
             label="Category"
             value={category}
-            edited={draft.category !== undefined && draft.category !== (feed.category ?? "mixed")}
+            edited={draft.category !== undefined && draft.category !== (activeFeed.category ?? "mixed")}
             options={CATEGORY_OPTIONS}
-            onChange={(v) => setDraft((d) => ({ ...d, category: v as Category }))}
+            onChange={(v) => updateDraft((d) => ({ ...d, category: v as Category }))}
           />
         </div>
       </Section>
@@ -1026,7 +1121,7 @@ function FeedSettingsForm({
               domainsAsOverridden
                 ? () => {
                     clearServerField("format_options.domains_as");
-                    setDraft((d) =>
+                    updateDraft((d) =>
                       domainsAsStored ? { ...d, domainsAs: RESET_FIELD } : omitKey(d, "domainsAs"),
                     );
                   }
@@ -1042,7 +1137,7 @@ function FeedSettingsForm({
                 onChange={(v) => {
                   clearServerField("format_options.domains_as");
                   const nextVal = v as DomainsAs;
-                  setDraft((d) =>
+                  updateDraft((d) =>
                     !domainsAsStored && nextVal === effDomainsAs
                       ? omitKey(d, "domainsAs")
                       : { ...d, domainsAs: nextVal },
@@ -1061,7 +1156,7 @@ function FeedSettingsForm({
             strictOverridden
               ? () => {
                   clearServerField("format_options.strict_hostnames");
-                  setDraft((d) =>
+                  updateDraft((d) =>
                     strictStored ? { ...d, strictHostnames: RESET_FIELD } : omitKey(d, "strictHostnames"),
                   );
                 }
@@ -1075,7 +1170,7 @@ function FeedSettingsForm({
             edited={strictEdited}
             onChange={(v) => {
               clearServerField("format_options.strict_hostnames");
-              setDraft((d) =>
+              updateDraft((d) =>
                 !strictStored && v === effStrict ? omitKey(d, "strictHostnames") : { ...d, strictHostnames: v },
               );
             }}
@@ -1124,7 +1219,7 @@ function FeedSettingsForm({
         fieldErrors={fieldErrors}
         open={modeErrorPresent ? true : undefined}
         onClearField={clearServerField}
-        onUpdateModes={(updater) => setDraft((d) => ({ ...d, modes: updater(d.modes) }))}
+        onUpdateModes={(updater) => updateDraft((d) => ({ ...d, modes: updater(d.modes) }))}
       />
     </InlineEdit>
   );
@@ -1144,11 +1239,6 @@ export function FeedSettingsTab({
   const { notify } = useLiveSession();
   const resolvedQuery = useFeedResolved(feed.id, active);
   const deleteFeed = useDeleteEntity("feeds");
-
-  const layers = useMemo(
-    () => (resolvedQuery.data ? resolveFeedLayers(resolvedQuery.data) : null),
-    [resolvedQuery.data],
-  );
 
   async function handleDelete() {
     try {
@@ -1176,7 +1266,14 @@ export function FeedSettingsTab({
           <p>{errorMessage(resolvedQuery.error)}</p>
         </Note>
       )}
-      {layers && <FeedSettingsForm feed={feed} status={status} layers={layers} />}
+      {resolvedQuery.data && (
+        <FeedSettingsForm
+          feed={feed}
+          status={status}
+          resolved={resolvedQuery.data}
+          onReload={() => resolvedQuery.refetch()}
+        />
+      )}
 
       {!feed.system && (
         <QuickActions>

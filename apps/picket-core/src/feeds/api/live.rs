@@ -12,8 +12,8 @@ use axum::extract::State;
 use serde_json::Value;
 
 use crate::config::EntityKind;
-use crate::config::feed_live;
 use crate::config::live::View;
+use crate::config::{feed_live, layers};
 use crate::state::SharedState;
 use crate::web::error::{ApiError, ApiJson, ApiPath, ApiResult};
 use crate::web::openapi::{Components, Op, Routes};
@@ -49,6 +49,7 @@ async fn provider_resolved(
             v.preset_problem = Some(why);
         }
     }
+    v.revision = Some(layers::revision_hex(feed_live::provider_revision(p)));
     Ok(Json(v))
 }
 
@@ -87,6 +88,7 @@ async fn feed_resolved(State(s): State<SharedState>, ApiPath(id): ApiPath<String
     if feed_live::running_feed_definition(f).is_err() {
         v.effective = serde_json::to_value(f).unwrap_or_default();
     }
+    v.revision = Some(layers::revision_hex(feed_live::feed_revision(f)));
     Ok(Json(v))
 }
 

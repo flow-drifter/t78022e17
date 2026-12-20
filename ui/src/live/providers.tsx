@@ -14,7 +14,7 @@ import {
 } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import { readOrder } from "@/api/order";
-import { useDeleteEntity, useEntities, useModifyEntity, useSaveEntity } from "@/api/queries/entities";
+import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
 import {
   useApplyProviderFiles,
@@ -25,6 +25,7 @@ import {
   useProbeProviderFiles,
   useProviderChecks,
   useProviderListing,
+  useProviderResolved,
   useProviderSkipped,
   useProviderStatus,
   useProviderStatuses,
@@ -41,11 +42,12 @@ import type {
   ProviderCheckView,
   ProviderFile,
   ProviderStatus,
+  ResolvedView,
   SkippedCounts,
 } from "@/api/types";
 import { FEED_FORMATS, moduleFormats } from "@/lib/feed-formats";
 import { parseTime, timeOrder } from "@/lib/format";
-import { slugFromName } from "@/lib/ids";
+import { generateEntityId } from "@/lib/ids";
 import { CHECK_TRIGGER } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import {
@@ -70,8 +72,18 @@ import {
 import { fmt, queryTime, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import { bundleAcceptsFormat, feedFormatLabel } from "./download-url";
+import {
+  composeProviderSettingsSave,
+  fetchProviderResolved,
+  formatConflictMessage,
+  IntentConflictError,
+  isIntentChangedError,
+  type IntentBaseline,
+  type IntentConflict,
+} from "./intent-conflict";
 import { useLiveSession } from "./provider";
 import { applySource, ProviderSource, type SourceDraft } from "./provider-source";
+import { EntityConflictBanner } from "./references";
 import { shouldSelectLiveRow } from "./resources";
 import { mapWriteError } from "./write-feedback";
 
@@ -466,6 +478,7 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
   const queuesQuery = useEntities("sqs-queues");
   const saveProvider = useSaveEntity("feed-providers");
 
+  const [generatedId, setGeneratedId] = useState(generateEntityId);
   const [name, setName] = useState("");
   const [moduleId, setModuleId] = useState("http");
   const [source, setSource] = useState<SourceDraft>({});
@@ -475,18 +488,18 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
 
   const modules = modulesQuery.data ?? [];
   const queues = queuesQuery.data ?? [];
-  const id = slugFromName(name);
 
   async function handleCreate() {
-    if (!name.trim() || !id) throw new Error("Enter a provider name.");
+    const trimmedName = name.trim();
+    if (!trimmedName) throw new Error("Enter a provider name.");
     const trigger = buildProviderTrigger(triggerKind, cronExpr, sqsQueue);
 
     try {
       await saveProvider.mutateAsync({
-        body: applySource({ id, name: name.trim(), module: moduleId, enabled: true, trigger }, source),
+        body: applySource({ id: generatedId, name: trimmedName, module: moduleId, enabled: true, trigger }, source),
       });
-      notify(`Created provider ${name.trim()}`);
-      go("providers", id);
+      notify(`Created provider ${trimmedName}`);
+      go("providers", generatedId);
     } catch (e) {
       throw new Error(mapWriteError(e).message, { cause: e });
     }
@@ -498,8 +511,9 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
       icon={<Plus size={15} />}
       title="New feed provider"
       submit="Create provider"
-      submitDisabled={!name.trim() || !id}
+      submitDisabled={!name.trim()}
       onOpen={() => {
+        setGeneratedId(generateEntityId());
         setName("");
         setModuleId("http");
         setSource({});
@@ -1547,19 +1561,67 @@ interface ProviderSettingsDraft {
   sqsQueue?: string;
 }
 
-function ProviderSettingsTab({ provider, go }: Readonly<{ provider: FeedProviderDef & { id: string }; go: Go }>) {
-  const { notify } = useLiveSession();
-  const modifyProvider = useModifyEntity("feed-providers");
-  const deleteProvider = useDeleteEntity("feed-providers");
-  const queuesQuery = useEntities("sqs-queues");
+function asProviderDef(value: unknown, fallback: FeedProviderDef): FeedProviderDef {
+  if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+    return value;
+  }
+  return fallback;
+}
 
+function isProviderDraftDirty(provider: FeedProviderDef, draft: ProviderSettingsDraft): boolean {
   const savedKind = provider.trigger?.kind ?? "dynamic";
   const savedCron = provider.trigger?.kind === "cron" ? provider.trigger.cron : "0 * * * *";
   const savedQueue = provider.trigger?.kind === "sqs" ? provider.trigger.queue : "";
+  const triggerKind = draft.triggerKind ?? savedKind;
+  const cronExpr = draft.cronExpr ?? savedCron;
+  const sqsQueue = draft.sqsQueue ?? savedQueue;
+  const triggerDirty =
+    triggerKind !== savedKind ||
+    (triggerKind === "cron" && cronExpr.trim() !== savedCron.trim()) ||
+    (triggerKind === "sqs" && sqsQueue !== savedQueue);
+  return (
+    (draft.name !== undefined && draft.name.trim() !== (provider.name ?? "").trim()) ||
+    (draft.enabled !== undefined && draft.enabled !== (provider.enabled !== false)) ||
+    triggerDirty ||
+    Object.keys(draft.source ?? {}).length > 0
+  );
+}
 
+function ProviderSettingsForm({
+  provider,
+  resolved,
+  onReload,
+}: {
+  provider: FeedProviderDef & { id: string };
+  resolved: ResolvedView;
+  onReload: () => Promise<unknown>;
+}) {
+  const qc = useQueryClient();
+  const { notify } = useLiveSession();
+  const saveProvider = useSaveEntity("feed-providers");
+  const queuesQuery = useEntities("sqs-queues");
+
+  const liveEffective = useMemo(
+    () => ({ ...provider, ...asProviderDef(resolved.effective, provider) }),
+    [provider, resolved.effective],
+  );
+  const liveStored = useMemo(() => asProviderDef(resolved.stored, provider), [provider, resolved.stored]);
+
+  const [editSnapshot, setEditSnapshot] = useState<{
+    base: IntentBaseline<FeedProviderDef>;
+    effective: FeedProviderDef;
+  } | null>(null);
   const [draft, setDraft] = useState<ProviderSettingsDraft>({});
-  const name = draft.name ?? provider.name ?? "";
-  const enabled = draft.enabled ?? provider.enabled !== false;
+  const [saveError, setSaveError] = useState("");
+  const [conflict, setConflict] = useState<IntentConflict<FeedProviderDef> | null>(null);
+
+  const activeProvider = editSnapshot?.effective ?? liveEffective;
+  const savedKind = activeProvider.trigger?.kind ?? "dynamic";
+  const savedCron = activeProvider.trigger?.kind === "cron" ? activeProvider.trigger.cron : "0 * * * *";
+  const savedQueue = activeProvider.trigger?.kind === "sqs" ? activeProvider.trigger.queue : "";
+
+  const name = draft.name ?? activeProvider.name ?? "";
+  const enabled = draft.enabled ?? activeProvider.enabled !== false;
   const triggerKind = draft.triggerKind ?? savedKind;
   const cronExpr = draft.cronExpr ?? savedCron;
   const sqsQueue = draft.sqsQueue ?? savedQueue;
@@ -1568,31 +1630,157 @@ function ProviderSettingsTab({ provider, go }: Readonly<{ provider: FeedProvider
     triggerKind !== savedKind ||
     (triggerKind === "cron" && cronExpr.trim() !== savedCron.trim()) ||
     (triggerKind === "sqs" && sqsQueue !== savedQueue);
-  const dirty =
-    (draft.name !== undefined && draft.name.trim() !== (provider.name ?? "").trim()) ||
-    (draft.enabled !== undefined && draft.enabled !== (provider.enabled !== false)) ||
-    triggerDirty || Object.keys(draft.source ?? {}).length > 0;
+  const dirty = isProviderDraftDirty(activeProvider, draft);
 
-  async function handleSave() {
-    try {
-      await modifyProvider.mutateAsync({
-        id: provider.id,
-        change: (stored) => {
-          const next = applySource(stored, draft.source ?? {});
-          if (draft.name !== undefined) next.name = draft.name.trim();
-          if (draft.enabled !== undefined) next.enabled = draft.enabled;
-          if (triggerDirty) {
-            next.trigger = buildProviderTrigger(triggerKind, cronExpr, sqsQueue);
-          }
-          return next;
-        },
-      });
+  function updateDraft(updater: (prev: ProviderSettingsDraft) => ProviderSettingsDraft) {
+    setSaveError("");
+    const next = updater(draft);
+    if (!isProviderDraftDirty(activeProvider, next)) {
       setDraft({});
-      notify("Provider saved");
+      setEditSnapshot(null);
+      setConflict(null);
+      return;
+    }
+    if (!editSnapshot) {
+      setEditSnapshot({
+        base: { stored: liveStored, revision: resolved.revision ?? null },
+        effective: liveEffective,
+      });
+    }
+    setDraft(next);
+  }
+
+  function resetForm() {
+    setDraft({});
+    setEditSnapshot(null);
+    setConflict(null);
+    setSaveError("");
+  }
+
+  function handleReload() {
+    resetForm();
+    void onReload();
+    void qc.invalidateQueries({ queryKey: qk.config("feed-providers") });
+  }
+
+  async function handleSave(reviewed: IntentConflict<FeedProviderDef> | null) {
+    setSaveError("");
+    const base = editSnapshot?.base ?? { stored: liveStored, revision: resolved.revision ?? null };
+    let mine: FeedProviderDef;
+    try {
+      mine = applySource(base.stored, draft.source ?? {});
+      if (draft.name !== undefined) mine.name = draft.name.trim();
+      if (draft.enabled !== undefined) mine.enabled = draft.enabled;
+      if (triggerDirty) {
+        mine.trigger = buildProviderTrigger(triggerKind, cronExpr, sqsQueue);
+      }
     } catch (e) {
       throw new Error(mapWriteError(e).message, { cause: e });
     }
+    try {
+      await saveProvider.mutateAsync({
+        id: provider.id,
+        body: mine,
+        compose: () => composeProviderSettingsSave(provider.id, base, mine, reviewed),
+      });
+      resetForm();
+      notify("Provider saved");
+    } catch (e) {
+      if (e instanceof IntentConflictError) {
+        setConflict((prev) => ({
+          current: e.current,
+          currentStored: e.currentStored as FeedProviderDef,
+          currentRevision: e.currentRevision,
+          fields: e.fields,
+          count: (prev?.count ?? 0) + 1,
+        }));
+        return;
+      }
+      if (isIntentChangedError(e)) {
+        const latest = await fetchProviderResolved(provider.id).catch(() => null);
+        setConflict((prev) => ({
+          current: latest ?? prev?.current ?? resolved,
+          currentStored: asProviderDef(latest?.stored, prev?.currentStored ?? base.stored),
+          currentRevision: latest?.revision ?? prev?.currentRevision ?? null,
+          fields: prev?.fields ?? [],
+          count: (prev?.count ?? 0) + 1,
+        }));
+        return;
+      }
+      throw new Error(mapWriteError(e).message, { cause: e });
+    }
   }
+
+  return (
+    <InlineEdit
+      dirty={dirty}
+      error={saveError}
+      cancel={resetForm}
+      apply={() => handleSave(null)}
+      footerNote={
+        conflict && (
+          <EntityConflictBanner
+            title={conflict.count > 1 ? "Feed provider changed again elsewhere" : "Feed provider changed elsewhere"}
+            message={formatConflictMessage("provider", conflict.fields, conflict.count)}
+            busy={saveProvider.isPending}
+            onReload={handleReload}
+            onOverwrite={() => void handleSave(conflict).catch((err: unknown) => setSaveError(errorMessage(err)))}
+          />
+        )
+      }
+    >
+      <label className="field">
+        <span>Name</span>
+        <input value={name} maxLength={100} onChange={(e) => updateDraft((d) => ({ ...d, name: e.target.value }))} />
+      </label>
+      <Toggle label="Enabled" value={enabled} onChange={(v) => updateDraft((d) => ({ ...d, enabled: v }))} />
+      <ProviderSource
+        provider={activeProvider}
+        draft={draft.source ?? {}}
+        onChange={(source) => updateDraft((d) => ({ ...d, source }))}
+      />
+      <div className="field">
+        <span>Check schedule</span>
+        <Choice
+          label="Check schedule"
+          value={triggerKind}
+          options={[
+            { value: "dynamic", label: CHECK_TRIGGER.dynamic?.label ?? "Learned" },
+            { value: "cron", label: CHECK_TRIGGER.cron?.label ?? "On a schedule" },
+            { value: "sqs", label: CHECK_TRIGGER.sqs?.label ?? "SQS queue" },
+          ]}
+          onChange={(v) => updateDraft((d) => ({ ...d, triggerKind: v as "dynamic" | "cron" | "sqs" }))}
+        />
+      </div>
+      {triggerKind === "cron" && (
+        <label className="field">
+          <span>Cron expression</span>
+          <input value={cronExpr} onChange={(e) => updateDraft((d) => ({ ...d, cronExpr: e.target.value }))} />
+        </label>
+      )}
+      {triggerKind === "sqs" && (
+        <div className="field">
+          <span>SQS queue</span>
+          <Choice
+            label="SQS queue"
+            value={sqsQueue}
+            inherited="Select a queue"
+            options={(queuesQuery.data ?? []).map((q) => ({
+              value: q.id,
+              label: escapeControl(q.name || q.id),
+            }))}
+            onChange={(v) => updateDraft((d) => ({ ...d, sqsQueue: v }))}
+          />
+        </div>
+      )}
+    </InlineEdit>
+  );
+}
+
+function ProviderSettingsTab({ provider, go }: { provider: FeedProviderDef & { id: string }; go: Go }) {
+  const { notify } = useLiveSession();
+  const resolvedQuery = useProviderResolved(provider.id);
+  const deleteProvider = useDeleteEntity("feed-providers");
 
   async function handleDelete() {
     try {
@@ -1606,49 +1794,27 @@ function ProviderSettingsTab({ provider, go }: Readonly<{ provider: FeedProvider
 
   return (
     <>
-      <InlineEdit dirty={dirty} cancel={() => setDraft({})} apply={handleSave}>
-        <label className="field">
-          <span>Name</span>
-          <input value={name} maxLength={100} onChange={(e) => setDraft((d) => ({ ...d, name: e.target.value }))} />
-        </label>
-        <Toggle label="Enabled" value={enabled} onChange={(v) => setDraft((d) => ({ ...d, enabled: v }))} />
-        <ProviderSource provider={provider} draft={draft.source ?? {}}
-          onChange={(source) => setDraft((d) => ({ ...d, source }))} />
-        <div className="field">
-          <span>Check schedule</span>
-          <Choice
-            label="Check schedule"
-            value={triggerKind}
-            options={[
-              { value: "dynamic", label: CHECK_TRIGGER.dynamic?.label ?? "Learned" },
-              { value: "cron", label: CHECK_TRIGGER.cron?.label ?? "On a schedule" },
-              { value: "sqs", label: CHECK_TRIGGER.sqs?.label ?? "SQS queue" },
-            ]}
-            onChange={(v) => setDraft((d) => ({ ...d, triggerKind: v as ProviderTriggerKind }))}
-          />
-        </div>
-        {triggerKind === "cron" && (
-          <label className="field">
-            <span>Cron expression</span>
-            <input value={cronExpr} onChange={(e) => setDraft((d) => ({ ...d, cronExpr: e.target.value }))} />
-          </label>
-        )}
-        {triggerKind === "sqs" && (
-          <div className="field">
-            <span>SQS queue</span>
-            <Choice
-              label="SQS queue"
-              value={sqsQueue}
-              inherited="Select a queue"
-              options={(queuesQuery.data ?? []).map((q) => ({
-                value: q.id,
-                label: escapeControl(q.name || q.id),
-              }))}
-              onChange={(v) => setDraft((d) => ({ ...d, sqsQueue: v }))}
-            />
-          </div>
-        )}
-      </InlineEdit>
+      {resolvedQuery.isPending && <p data-settings-loading="true">Loading provider settings…</p>}
+      {resolvedQuery.error && (
+        <Note
+          severity="warning"
+          title="Could not load provider settings"
+          action={
+            <button type="button" className="text-link" onClick={() => void resolvedQuery.refetch()}>
+              Retry
+            </button>
+          }
+        >
+          <p>{errorMessage(resolvedQuery.error)}</p>
+        </Note>
+      )}
+      {resolvedQuery.data && (
+        <ProviderSettingsForm
+          provider={provider}
+          resolved={resolvedQuery.data}
+          onReload={() => resolvedQuery.refetch()}
+        />
+      )}
 
       {!provider.system && (
         <QuickActions>

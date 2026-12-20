@@ -238,7 +238,7 @@ pub(crate) fn parse_revision(param: &str, value: Option<&str>) -> ApiResult<Opti
     }
 }
 
-/// `PUT profiles/{id}`'s and `PUT edges/{id}`'s (#71) query string.
+/// Conditional save query string for resolved-view entities (profiles, edges, feeds, feed providers).
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 pub struct IntentSaveQuery {
     /// The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from. The
@@ -451,20 +451,25 @@ fn entity_routes(r: EntityRoute) -> Routes {
                 update_entity(s, kind, actor(peer), id, opts, body)
             },
         ),
-        EntityKind::Profile => routes.route(
-            put.query::<IntentSaveQuery>().err(
-                "409",
-                "`intent_changed`: base_revision no longer matches the profile; read its resolved view again. Nothing changed.",
-            ),
-            move |State(s): State<SharedState>,
-                  peer: Option<axum::Extension<PeerAddr>>,
-                  ApiPath(id): ApiPath<String>,
-                  ApiQuery(q): ApiQuery<IntentSaveQuery>,
-                  ApiJson(body): ApiJson<Value>| async move {
-                let opts = q.opts()?;
-                update_entity(s, kind, actor(peer), id, opts, body).await
-            },
-        ),
+        EntityKind::Profile | EntityKind::Feed | EntityKind::FeedProvider => {
+            let conflict_desc = match kind {
+                EntityKind::Profile => "`intent_changed`: base_revision no longer matches the profile; read its resolved view again. Nothing changed.",
+                EntityKind::Feed => "`intent_changed`: base_revision no longer matches the feed; read its resolved view again. Nothing changed.",
+                EntityKind::FeedProvider => "`intent_changed`: base_revision no longer matches the feed provider; read its resolved view again. Nothing changed.",
+                _ => unreachable!(),
+            };
+            routes.route(
+                put.query::<IntentSaveQuery>().err("409", conflict_desc),
+                move |State(s): State<SharedState>,
+                      peer: Option<axum::Extension<PeerAddr>>,
+                      ApiPath(id): ApiPath<String>,
+                      ApiQuery(q): ApiQuery<IntentSaveQuery>,
+                      ApiJson(body): ApiJson<Value>| async move {
+                    let opts = q.opts()?;
+                    update_entity(s, kind, actor(peer), id, opts, body).await
+                },
+            )
+        }
         EntityKind::Bundle => routes.route(
             put.query::<BundleSaveQuery>().err(
                 "409",

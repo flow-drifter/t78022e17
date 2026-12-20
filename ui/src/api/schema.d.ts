@@ -14681,7 +14681,14 @@ export type PutFeedProvidersData = {
     path: {
         id: string;
     };
-    query?: never;
+    query?: {
+        /**
+         * The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from. The
+         * save is refused with `409 intent_changed` unless the entity still has it, so nothing
+         * written since that read is lost. Left out, the save is unconditional.
+         */
+        base_revision?: string;
+    };
     url: '/api/ui/v1/feed-providers/{id}';
 };
 
@@ -14691,7 +14698,7 @@ export type PutFeedProvidersErrors = {
      */
     401: Error;
     /**
-     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `intent_changed`: base_revision no longer matches the feed provider; read its resolved view again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
@@ -15606,7 +15613,14 @@ export type PutFeedsData = {
     path: {
         id: string;
     };
-    query?: never;
+    query?: {
+        /**
+         * The `revision` of the resolved view (`GET …/{id}/resolved`) the body was composed from. The
+         * save is refused with `409 intent_changed` unless the entity still has it, so nothing
+         * written since that read is lost. Left out, the save is unconditional.
+         */
+        base_revision?: string;
+    };
     url: '/api/ui/v1/feeds/{id}';
 };
 
@@ -15616,7 +15630,7 @@ export type PutFeedsErrors = {
      */
     401: Error;
     /**
-     * `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `intent_changed`: base_revision no longer matches the feed; read its resolved view again. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
