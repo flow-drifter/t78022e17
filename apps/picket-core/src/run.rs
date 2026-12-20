@@ -273,11 +273,10 @@ async fn open_after_recovery(
         .write(move |c| crate::recovery::dataset(c, &dated_by.now_ts()))
         .await
         .map_err(|e| failed(format!("cannot read the dataset id: {e:#}")))?;
-    if lanca.zones()
-        != crate::lanca::normalize_zones(&settings.lanca.zones)
-            .unwrap_or_default()
-            .as_slice()
-    {
+    if !crate::lanca::same_zones(
+        lanca.zones(),
+        &crate::lanca::normalize_zones(&settings.lanca.zones).unwrap_or_default(),
+    ) {
         tracing::warn!(ca = ?lanca.zones(), setting = ?settings.lanca.zones, "lanca.zones differs from the LAN CA's constraints; the CA's apply");
     }
 

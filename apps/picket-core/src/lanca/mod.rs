@@ -80,6 +80,18 @@ pub fn same_zones(a: &[String], b: &[String]) -> bool {
     norm(a) == norm(b)
 }
 
+/// The effective ordered zones for the current root: `settings.lanca.zones` (normalized) when its
+/// permitted set matches the CA root's name constraints, so the first zone matches what Core uses
+/// to derive default console and encrypted DNS hostnames; otherwise the CA root's constraints.
+pub fn effective_zones(ca: &LanCa, settings: &crate::settings::Settings) -> Vec<String> {
+    let settings_zones = normalize_zones(&settings.lanca.zones).unwrap_or_default();
+    if same_zones(ca.zones(), &settings_zones) {
+        settings_zones
+    } else {
+        ca.zones().to_vec()
+    }
+}
+
 /// A certificate the CA issued.
 #[derive(Clone, Debug)]
 pub struct IssuedCert {

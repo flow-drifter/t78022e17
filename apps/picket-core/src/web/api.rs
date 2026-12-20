@@ -1265,7 +1265,7 @@ async fn rotate_lanca(
         Some(z) => {
             crate::lanca::normalize_zones(&z).map_err(|e| ApiError::unprocessable(format!("{e:#}")))?
         }
-        None => s.lanca.load().zones().to_vec(),
+        None => crate::lanca::effective_zones(&s.lanca.load(), &s.settings()),
     };
     let new =
         crate::lanca::rotation::rotate_explicit_from_base(&s, zones, body.rotate_from, actor(peer), base)
@@ -1324,12 +1324,14 @@ async fn identity(
     // The connection's own scheme: a saved `web.tls` changes the port only at the next start.
     let tls = session::conn_tls(&s, conn.as_ref().map(|c| &c.0));
     let authority = super::protect::request_authority(&uri, &headers);
+    let lanca = s.lanca.load();
+    let lanca_zones = crate::lanca::effective_zones(&lanca, &s.settings());
     Json(IdentityInfo {
         fingerprint: s.identity.fingerprint.clone(),
         instance_id: s.marker.instance_id.clone(),
         version: picket_api::release_version().into(),
-        lanca_zones: s.lanca.load().zones().to_vec(),
-        lanca_fingerprint: s.lanca.load().fingerprint(),
+        lanca_zones,
+        lanca_fingerprint: lanca.fingerprint(),
         started_at: crate::util::ts(&s.edges.core_started_at(&s.clock)),
         lanca_download: "/lanca/ca.crt".into(),
         services: super::service_urls(&s, authority.as_deref(), tls),

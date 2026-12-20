@@ -653,7 +653,8 @@ async fn rotate_owned(
         return Err(CoreError::Invalid("settings are a JSON object".into()));
     };
     obj.remove("lanca.zones");
-    if zones_changed || !same_zones(&state.settings().lanca.zones, &zones) {
+    let current_settings_zones = super::normalize_zones(&state.settings().lanca.zones).unwrap_or_default();
+    if zones_changed || current_settings_zones != zones {
         match obj.get_mut("lanca").and_then(Value::as_object_mut) {
             Some(l) => {
                 l.insert("zones".into(), serde_json::json!(zones));
@@ -924,7 +925,7 @@ pub async fn view(state: &SharedState) -> CoreResult<LancaView> {
         .await?;
     let model = state.config.model().await?;
     Ok(LancaView {
-        zones: ca.zones().to_vec(),
+        zones: super::effective_zones(&ca, &model.settings),
         fingerprint: fp,
         created_at,
         download: "/lanca/ca.crt".into(),

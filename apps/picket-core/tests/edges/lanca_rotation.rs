@@ -1703,3 +1703,169 @@ async fn same_zone_rotation_replaces_root_and_renews_web_and_edge_certs() {
 
     edge.shutdown().await;
 }
+
+/// Explicit reordered `POST /lanca/rotate` keeps saved `settings.lanca.zones` and the root
+/// certificate's zone order consistent across rotation and restart, updates derived `web_names()`
+/// (including when `web.names` is stored as an empty list) and inherited `edge_dns.name`, while
+/// `PUT /settings` still treats zone constraint order as the same permitted set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reordered_rotation_keeps_settings_root_and_derived_names_consistent() {
+    let c = common::start_core(None).await; // managed web TLS
+    c.state.clock.pin(true);
+
+    // Save an explicit empty web.names list (stored = ["web.names"]) and leave edge_dns.name
+    // inherited (not stored). Core's web_names() must still derive picket.<first-zone>.
+    let (st, body) = put_settings(&c, json!({"web": {"names": []}})).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert!(
+        body["stored"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "web.names")
+    );
+    assert_eq!(c.state.settings().web_names(), vec!["picket.home.arpa"]);
+    assert_eq!(body["settings"]["edge_dns"]["name"], "dns.home.arpa");
+
+    // Widen to two zones: ["home.arpa", "corp.lan"].
+    let fp1 = c.state.lanca.load().fingerprint();
+    let r = ui(&c, Method::POST, "/lanca/rotate")
+        .json(&json!({"rotate_from": fp1, "zones": ["home.arpa", "corp.lan"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let body: Value = r.json().await.unwrap();
+    let fp2 = body["lanca"]["fingerprint"].as_str().unwrap().to_string();
+    assert_ne!(fp2, fp1);
+    assert_eq!(body["lanca"]["zones"], json!(["home.arpa", "corp.lan"]));
+    assert_eq!(
+        body["settings"]["lanca"]["zones"],
+        json!(["home.arpa", "corp.lan"])
+    );
+
+    // PUT /settings with the same permitted set in another order does not rotate or mutate zones.
+    let (st, body) = put_settings(&c, json!({"lanca": {"zones": ["corp.lan", "home.arpa"]}})).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["lanca"]["fingerprint"], fp2);
+    assert_eq!(
+        body["settings"]["lanca"]["zones"],
+        json!(["home.arpa", "corp.lan"])
+    );
+
+    // Explicit POST /lanca/rotate with reordered zones persists the new order to settings and root,
+    // immediately switching derived console hostname and inherited edge_dns.name to corp.lan.
+    let r = ui(&c, Method::POST, "/lanca/rotate")
+        .json(&json!({"rotate_from": fp2, "zones": ["corp.lan", "home.arpa"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let body: Value = r.json().await.unwrap();
+    let fp3 = body["lanca"]["fingerprint"].as_str().unwrap().to_string();
+    assert_ne!(fp3, fp2);
+    assert_eq!(body["lanca"]["zones"], json!(["corp.lan", "home.arpa"]));
+    assert_eq!(
+        body["settings"]["lanca"]["zones"],
+        json!(["corp.lan", "home.arpa"])
+    );
+    assert_eq!(body["settings"]["edge_dns"]["name"], "dns.corp.lan");
+    assert_eq!(c.state.settings().web_names(), vec!["picket.corp.lan"]);
+
+    let (_, ident) = get(&c, "/identity").await;
+    assert_eq!(ident["lanca_zones"], json!(["corp.lan", "home.arpa"]));
+
+    // Managed web certificate was re-issued for picket.corp.lan under the new root.
+    let served = c
+        .state
+        .web_cert
+        .get()
+        .expect("managed web certificate")
+        .0
+        .load_full();
+    assert!(c.state.lanca.load().signed(served.cert[0].as_ref()));
+    let (_, leaf) = x509_parser::parse_x509_certificate(served.cert[0].as_ref()).unwrap();
+    let sans: Vec<String> = leaf
+        .subject_alternative_name()
+        .unwrap()
+        .unwrap()
+        .value
+        .general_names
+        .iter()
+        .filter_map(|gn| match gn {
+            x509_parser::extensions::GeneralName::DNSName(n) => Some((*n).to_string()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sans, vec!["picket.corp.lan"]);
+
+    // Across restart, both the loaded root constraints and saved settings agree on the new order.
+    let (_dir, state, stop) = restart(c).await;
+    assert_eq!(state.lanca.load().zones(), ["corp.lan", "home.arpa"]);
+    assert_eq!(state.settings().lanca.zones, ["corp.lan", "home.arpa"]);
+    assert_eq!(state.settings().web_names(), vec!["picket.corp.lan"]);
+    assert_eq!(state.settings().edge_dns.name, "dns.corp.lan");
+    stop.cancel();
+}
+
+/// Externally supplied console TLS (`web.tls = file`) keeps the operator's certificate files
+/// untouched across a LAN CA rotation while single-label zones, zone apex `web.names`, and
+/// custom or disabled `edge_dns.name` still validate and persist cleanly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_tls_rotation_preserves_external_cert_and_supports_single_label_and_apex() {
+    let ext_dir = tempfile::tempdir().unwrap();
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let params = rcgen::CertificateParams::new(vec!["lan".into(), "picket.home.arpa".into()]).unwrap();
+    let cert = params.self_signed(&key).unwrap();
+    let cert_path = ext_dir.path().join("external.crt");
+    let key_path = ext_dir.path().join("external.key");
+    std::fs::write(&cert_path, cert.pem()).unwrap();
+    std::fs::write(&key_path, key.serialize_pem()).unwrap();
+
+    let c = common::start_core(Some(json!({
+        "web": {
+            "tls": "file",
+            "cert_file": cert_path.to_string_lossy(),
+            "key_file": key_path.to_string_lossy(),
+        }
+    })))
+    .await;
+    c.state.clock.pin(true);
+    assert!(
+        c.state.web_cert.get().is_none(),
+        "file TLS does not use the managed web cert swap"
+    );
+
+    // Disable encrypted DNS explicitly (stored empty string) and rotate to single-label zone "lan".
+    let (st, body) = put_settings(&c, json!({"edge_dns": {"name": ""}})).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let fp1 = c.state.lanca.load().fingerprint();
+    let r = ui(&c, Method::POST, "/lanca/rotate")
+        .json(&json!({"rotate_from": fp1, "zones": ["lan"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let body: Value = r.json().await.unwrap();
+    assert_ne!(body["lanca"]["fingerprint"], fp1);
+    assert_eq!(body["settings"]["lanca"]["zones"], json!(["lan"]));
+    assert_eq!(
+        body["settings"]["edge_dns"]["name"], "",
+        "explicitly disabled encrypted DNS stays disabled after zone change"
+    );
+    assert_eq!(c.state.settings().web_names(), vec!["picket.lan"]);
+
+    // Zone apex hostname in web.names + custom edge_dns.name under the single-label zone.
+    let (st, body) = put_settings(
+        &c,
+        json!({"web": {"names": ["lan"]}, "edge_dns": {"name": "doh.lan"}}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(c.state.settings().web_names(), vec!["lan"]);
+    assert_eq!(c.state.settings().edge_dns.name, "doh.lan");
+
+    // External certificate files remain untouched.
+    assert_eq!(std::fs::read_to_string(&cert_path).unwrap(), cert.pem());
+    assert!(c.state.web_cert.get().is_none());
+}
