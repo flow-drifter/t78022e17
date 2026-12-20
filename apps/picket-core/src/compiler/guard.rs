@@ -21,9 +21,10 @@
 //!   bundle), and the alert shows the distinct suffix count, the rule count and the first
 //!   [`PSL_PREVIEW`] suffixes; `GET bundles/{id}/public-suffixes` lists them all. It is raised
 //!   with the first affected suffix, its summary follows the set while open, and it resolves when
-//!   the set empties (the feed leaving the bundle, or the bundle's deletion, included). Once
-//!   resolved by hand it stays resolved while the set is unchanged or shrinks, and reopens when a
-//!   suffix the alert hasn't shown enters (one that left and came back included), recording which.
+//!   the set empties (the feed leaving the bundle, or the bundle's deletion, included), clearing
+//!   any hand resolution so it can no longer be reopened. Once resolved by hand it stays resolved
+//!   while the set is unchanged or shrinks, and reopens when a suffix the alert hasn't shown enters
+//!   (one that left and came back included), recording which.
 //! - **`bundle_guardrail`** for cross-feed cancellations (#1345): one per (bundle, feed) whose
 //!   `@@` / `$badfilter` rules cancel rules of other feeds of the bundle, keyed
 //!   `bundle_guardrail:{bundle}:cross_feed_cancellation:{feed}`. Each such rule is kept in
@@ -1532,21 +1533,21 @@ fn entry_present(src: &impl EntrySource, runs: &Runs, ident: &Identity) -> Resul
         .is_some())
 }
 
-/// `bundle_id`'s open alerts whose dedupe key starts with `prefix`: (dedupe key, feed). With
-/// `by_hand`, also those resolved by hand, whose resolution [`crate::alerts::Alerts::resolve_in`]
-/// clears once their cause is gone, so they can't be reopened.
-fn open_with_prefix(
+/// `bundle_id`'s open or hand-resolved `bundle_guardrail` alerts whose dedupe key starts with
+/// `prefix`: (dedupe key, feed). Including those resolved by hand lets
+/// [`crate::alerts::Alerts::resolve_in`] clear `resolved_by_hand` once their cause is gone, so
+/// they can't be reopened.
+fn open_or_by_hand_with_prefix(
     tx: &rusqlite::Transaction<'_>,
     bundle: &str,
     prefix: &str,
-    by_hand: bool,
 ) -> rusqlite::Result<Vec<(String, Option<String>)>> {
     let n = i64::try_from(prefix.chars().count()).unwrap_or(i64::MAX);
     let mut st = tx.prepare(
         "SELECT dedupe_key, feed_id FROM alerts WHERE bundle_id = ?1 AND kind = 'bundle_guardrail'
-           AND (state = 'open' OR (?4 AND resolved_by_hand = 1)) AND substr(dedupe_key, 1, ?3) = ?2",
+           AND (state = 'open' OR resolved_by_hand = 1) AND substr(dedupe_key, 1, ?3) = ?2",
     )?;
-    st.query_map(rusqlite::params![bundle, prefix, n, by_hand], |r| {
+    st.query_map(rusqlite::params![bundle, prefix, n], |r| {
         Ok((r.get(0)?, r.get(1)?))
     })?
     .collect()
@@ -1621,7 +1622,7 @@ fn apply_public_suffix(
         }
     }
     for prefix in [psl_key(bundle, ""), psl_private_key(bundle, "")] {
-        for (_, feed) in open_with_prefix(tx, bundle, &prefix, false)? {
+        for (_, feed) in open_or_by_hand_with_prefix(tx, bundle, &prefix)? {
             if let Some(f) = feed {
                 feeds.insert(f);
             }
@@ -1744,7 +1745,7 @@ pub fn retire_public_suffix(
 ) -> rusqlite::Result<()> {
     tx.execute("DELETE FROM bundle_psl_hits WHERE bundle_id = ?1", [bundle])?;
     for prefix in [psl_key(bundle, ""), psl_private_key(bundle, "")] {
-        for (key, _) in open_with_prefix(tx, bundle, &prefix, false)? {
+        for (key, _) in open_or_by_hand_with_prefix(tx, bundle, &prefix)? {
             alerts.resolve_in(tx, &key, Some(&json!({"bundle_deleted": true})), ch)?;
         }
     }
@@ -1861,7 +1862,7 @@ fn apply_cancellations(
         }
         feeds.insert(feed);
     }
-    for (_, feed) in open_with_prefix(tx, bundle, &cancel_key(bundle, ""), true)? {
+    for (_, feed) in open_or_by_hand_with_prefix(tx, bundle, &cancel_key(bundle, ""))? {
         feeds.extend(feed);
     }
     for feed in feeds {
@@ -2009,7 +2010,7 @@ pub fn retire_cancellations(
     ch: &mut Changes,
 ) -> rusqlite::Result<()> {
     tx.execute("DELETE FROM bundle_cancellers WHERE bundle_id = ?1", [bundle])?;
-    for (key, _) in open_with_prefix(tx, bundle, &cancel_key(bundle, ""), true)? {
+    for (key, _) in open_or_by_hand_with_prefix(tx, bundle, &cancel_key(bundle, ""))? {
         alerts.resolve_in(tx, &key, Some(&json!({"bundle_deleted": true})), ch)?;
     }
     Ok(())
