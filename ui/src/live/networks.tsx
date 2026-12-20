@@ -602,6 +602,7 @@ function diffAdditionalBindings(
     generation: string;
     existingAdditional: readonly BindingView[];
     desiredSet: ReadonlySet<string>;
+    reconfirm: boolean;
   },
   upsert: NonNullable<BindingChanges["upsert"]>,
   del: string[],
@@ -610,7 +611,7 @@ function diffAdditionalBindings(
   for (const b of existingAdditional) {
     if (!desiredSet.has(b.profile)) {
       del.push(b.id);
-    } else if (b.state === "controller_changed") {
+    } else if (params.reconfirm && b.state === "controller_changed") {
       upsert.push({ id: b.id, generation, edge, object: networkId, profile: b.profile, additional: true });
     }
   }
@@ -626,6 +627,7 @@ function buildBindingChanges({
   edge,
   networkId,
   generation,
+  reconfirm,
   primary,
   existingAdditional,
   draftPrimary,
@@ -634,6 +636,7 @@ function buildBindingChanges({
   edge: string;
   networkId: string;
   generation: string;
+  reconfirm: boolean;
   primary: BindingView | undefined;
   existingAdditional: BindingView[];
   draftPrimary: string;
@@ -653,7 +656,7 @@ function buildBindingChanges({
     return { upsert, delete: del };
   }
 
-  if (primary?.profile !== draftPrimary || primary.state === "controller_changed") {
+  if (primary?.profile !== draftPrimary || (reconfirm && primary.state === "controller_changed")) {
     upsert.push({
       id: primary?.id ?? null,
       generation,
@@ -665,7 +668,7 @@ function buildBindingChanges({
   }
 
   const desiredSet = new Set(draftAdditional.filter((p) => p !== draftPrimary && p !== NONE_PROFILE));
-  diffAdditionalBindings({ edge, networkId, generation, existingAdditional, desiredSet }, upsert, del);
+  diffAdditionalBindings({ edge, networkId, generation, existingAdditional, desiredSet, reconfirm }, upsert, del);
   return { upsert, delete: del };
 }
 
@@ -1303,12 +1306,13 @@ function NetworkAssignmentEditor({
         edge: network.edge,
         networkId: network.id ?? "",
         generation: network.generation,
+        reconfirm: needsReconfirm,
         primary,
         existingAdditional,
         draftPrimary,
         draftAdditional,
       }),
-    [network.edge, network.id, network.generation, primary, existingAdditional, draftPrimary, draftAdditional],
+    [network.edge, network.id, network.generation, needsReconfirm, primary, existingAdditional, draftPrimary, draftAdditional],
   );
   // A successful retry must not revive a preview reviewed or requested before a read failed.
   const changesKey = useMemo(

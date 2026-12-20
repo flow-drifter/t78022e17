@@ -230,11 +230,21 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     await waitFor(() => expect(panel.getAllByText(/no longer present in Core/)).toHaveLength(2));
   });
 
-  it("allows removing a saved additional profile without changing the default during a profile outage", async () => {
+  it.each(["active", "controller_changed"])("removes only the selected binding during a profile outage with %s assignments", async (state) => {
     const routes = baseNetworkRoutes({
+      profiles: () => ({
+        items: [
+          { id: "home", name: "Home Safe" },
+          { id: "kids", name: "Kids Strict" },
+          { id: "office", name: "Office" },
+          { id: "work", name: "Work DNS" },
+        ],
+        next_cursor: null,
+      }),
       bindings: () => [
-        makeBinding({ id: "b1", profile: "home" }),
-        makeBinding({ id: "b2", profile: "kids", additional: true }),
+        makeBinding({ id: "b1", profile: "home", state }),
+        makeBinding({ id: "b2", profile: "kids", additional: true, state }),
+        makeBinding({ id: "b3", profile: "office", additional: true, state }),
       ],
       extra: [{
         method: "POST",
@@ -249,11 +259,28 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     await qc.invalidateQueries({ queryKey: ["config", "profiles"] });
     await screen.findByText("Showing last loaded profiles");
     expect(screen.queryByRole("checkbox", { name: "Work DNS" })).not.toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "Office" })).toBeChecked();
     fireEvent.click(screen.getByRole("checkbox", { name: "Kids Strict" }));
     expect(screen.getByRole("combobox", { name: "Default profile" })).toHaveTextContent("Home Safe");
+    expect(screen.getByRole("button", { name: "Preview changes" })).toBeEnabled();
     fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
     await screen.findByText(/Preview ready/);
     expect(api.calls.find((c) => c.path === "/unifi/preview")?.body).toEqual({ upsert: [], delete: ["b2"] });
+    expect(screen.getByRole("button", { name: "Apply assignment" })).toBeEnabled();
+    if (state === "controller_changed") {
+      // Recovery would also reconfirm retained assignments. The removal token cannot cover those.
+      routes.shift();
+      await qc.invalidateQueries({ queryKey: ["config", "profiles"] });
+      await waitFor(() => expect(screen.queryByText("Showing last loaded profiles")).not.toBeInTheDocument());
+      expect(screen.queryByText(/Preview ready/)).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Apply assignment" })).toBeDisabled();
+      fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
+      await screen.findByText(/Preview ready/);
+      expect(api.calls.filter((c) => c.path === "/unifi/preview").at(-1)?.body).toEqual({
+        upsert: [expect.objectContaining({ id: "b1" }), expect.objectContaining({ id: "b3" })],
+        delete: ["b2"],
+      });
+    }
   });
 
   it("can remove just a missing additional profile and reconfirm the default after a refresh failure", async () => {
