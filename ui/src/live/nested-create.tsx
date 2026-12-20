@@ -1,8 +1,10 @@
-import { useEffect, useRef, useState, type SyntheticEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type SyntheticEvent } from "react";
 import { Dialog } from "@base-ui/react/dialog";
+import { useQueryClient } from "@tanstack/react-query";
 import { X } from "lucide-react";
 import { useSaveSecret, useSecrets } from "@/api/queries/core";
 import { useSaveEntity } from "@/api/queries/entities";
+import { qk } from "@/api/queries/keys";
 import type { Issue, TrustStoreDef } from "@/api/types";
 import { isSlug, slugFromName } from "@/lib/ids";
 import { pemProblem } from "@/lib/pem";
@@ -315,8 +317,15 @@ function NestedCreateDialogContent({
   request: Dependency;
   onClose: () => void;
 }>) {
+  const qc = useQueryClient();
+  const { sessionState, datasetReplaced, identityQuery } = useLiveSession();
   const activeRequestRef = useRef<Dependency | null>(request);
+  const onCloseRef = useRef(onClose);
   const active = useShellOverlay();
+  const isSecret = request.page === "secrets";
+  const identityUpdateCount = qc.getQueryState(qk.identity)?.dataUpdateCount ?? 0;
+  const identityRead = identityQuery.dataUpdatedAt;
+  const [expiredIdentity, setExpiredIdentity] = useState<{ count: number; at: number } | null>(null);
   const {
     popupRef,
     bodyRef,
@@ -327,7 +336,39 @@ function NestedCreateDialogContent({
     onFocusCapture,
   } = useScopedDiscardDialog();
 
+  const discardForBoundary = datasetReplaced || (isSecret && (!active || sessionState !== "ok"));
+
+  if (
+    !isSecret &&
+    sessionState === "expired" &&
+    (expiredIdentity?.count !== identityUpdateCount || expiredIdentity.at !== identityRead)
+  ) {
+    setExpiredIdentity({ count: identityUpdateCount, at: identityRead });
+  }
+  const waitingForIdentity =
+    !isSecret &&
+    expiredIdentity !== null &&
+    (!active ||
+      !identityQuery.isSuccess ||
+      identityQuery.isFetching ||
+      (identityUpdateCount === expiredIdentity.count && identityRead === expiredIdentity.at));
+  if (!waitingForIdentity && expiredIdentity !== null) {
+    setExpiredIdentity(null);
+  }
+
+  useLayoutEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
+  useLayoutEffect(() => {
+    if (!discardForBoundary) return;
+    activeRequestRef.current = null;
+    beginClose();
+    onCloseRef.current();
+  }, [discardForBoundary, beginClose]);
+
   useEffect(() => {
+    if (discardForBoundary) return;
     activeRequestRef.current = request;
     resetDiscard();
     return () => {
@@ -335,7 +376,7 @@ function NestedCreateDialogContent({
         activeRequestRef.current = null;
       }
     };
-  }, [request, resetDiscard]);
+  }, [request, resetDiscard, discardForBoundary]);
 
   function isActive() {
     return activeRequestRef.current === request;
@@ -358,24 +399,28 @@ function NestedCreateDialogContent({
     });
   }
 
+  if (discardForBoundary) return null;
+
+  const dialogOpen = active && !waitingForIdentity;
+
   return (
     <Dialog.Root
-      open={active}
+      open={dialogOpen}
       onOpenChange={(open, details) => {
-        if (!active) return;
+        if (!dialogOpen) return;
         if (!open && !guard(() => finish())) {
           details.cancel();
         }
       }}
     >
-      <Dialog.Portal keepMounted>
+      <Dialog.Portal keepMounted={!isSecret}>
         <Dialog.Backdrop forceRender className="scrim nested-create-scrim" />
         <Dialog.Popup
           ref={popupRef}
           className="popup nested-create-dialog"
           aria-label={DIALOG_TITLES[request.page]}
-          inert={!active || undefined}
-          finalFocus={active ? request.trigger : false}
+          inert={!dialogOpen || undefined}
+          finalFocus={dialogOpen ? request.trigger : false}
           onFocusCapture={onFocusCapture}
         >
           <div className="panel-head">

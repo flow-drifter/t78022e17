@@ -1656,4 +1656,406 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
       });
     }
   });
+
+  it("resets path, query, and hash on remote logout and lost-logout 401 unauthenticated while preserving cold deep links, expiry, and replacement sessions (#1420)", async () => {
+    let authMode: "ok" | "signed_out" | "expired" = "ok";
+    let sessionId = "sess-remote-1";
+    let dropDelete = false;
+
+    mockApi([
+      {
+        method: "GET",
+        path: "/session",
+        refuses: true,
+        body: () => {
+          if (authMode === "signed_out") {
+            return reply(401, { error: { code: "unauthenticated", message: "sign in first" } });
+          }
+          if (authMode === "expired") {
+            return reply(401, { error: { code: "session_expired", message: "session expired" } });
+          }
+          return testSession(sessionId);
+        },
+      },
+      {
+        method: "POST",
+        path: "/session",
+        body: () => {
+          authMode = "ok";
+          sessionId = `${sessionId}-next`;
+          return testSession(sessionId);
+        },
+      },
+      {
+        method: "DELETE",
+        path: "/session",
+        refuses: true,
+        body: () => {
+          if (dropDelete) throw new TypeError("Failed to fetch");
+          return reply(503, { error: { code: "unavailable", message: "logout unavailable" } });
+        },
+      },
+      {
+        method: "GET",
+        path: "/logs",
+        pure: true,
+        body: { items: [], next_cursor: null },
+      },
+      {
+        method: "GET",
+        path: "/logs/summary",
+        pure: true,
+        body: { total: 0, blocked: 0, allowed: 0, error: 0, buckets: [] },
+      },
+    ]);
+
+    // 1. Cross-tab remote logout: signed-in tab on filtered Queries resets URL on confirmed 401 unauthenticated.
+    const first = renderLive("/queries?qname=confidential.example#anchor");
+    await screen.findByRole("heading", { name: "Queries" });
+    openSocket();
+    const stateBeforeRemote = window.history.state as { picketIndex?: number } | null;
+
+    authMode = "signed_out";
+    act(() => {
+      socket().onclose?.({ code: 4401 });
+    });
+
+    await screen.findByRole("heading", { name: "Sign in to Picket" });
+    expect(window.location.pathname).toBe("/");
+    expect(window.location.search).toBe("");
+    expect(window.location.hash).toBe("");
+    expect((window.history.state as { picketIndex?: number } | null)?.picketIndex).toBe(
+      stateBeforeRemote?.picketIndex,
+    );
+    expect(first.qc.getQueryData(qk.session)).toBeUndefined();
+    expect(first.qc.getQueryData(qk.account)).toBeUndefined();
+
+    // Signing in after remote logout opens Overview at "/", not the prior filtered query URL.
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "pw" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    expect(await screen.findByRole("heading", { name: "Overview" })).toBeInTheDocument();
+    expect(window.location.pathname).toBe("/");
+    first.unmount();
+
+    // 2. Lost logout: network error stays retryable without resetting URL until 401 unauthenticated confirms sign-out.
+    dropDelete = true;
+    const second = renderLive("/queries?qname=lost-logout.example");
+    await screen.findByRole("heading", { name: "Queries" });
+    window.history.replaceState(window.history.state, "", `${window.location.pathname}${window.location.search}#frag`);
+    openSocket();
+
+    fireEvent.click(screen.getByRole("button", { name: "Account menu" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Log out" }));
+    expect(await screen.findByText("Sign-out not confirmed")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeInTheDocument();
+    expect(window.location.pathname).toBe("/queries");
+    expect(window.location.search).toContain("qname=lost-logout.example");
+    expect(window.location.hash).toBe("#frag");
+
+    authMode = "signed_out";
+    act(() => {
+      socket().onclose?.({ code: 4401 });
+    });
+    await screen.findByRole("heading", { name: "Sign in to Picket" });
+    expect(window.location.pathname).toBe("/");
+    expect(window.location.search).toBe("");
+    expect(window.location.hash).toBe("");
+    expect(second.qc.getQueryData(qk.session)).toBeUndefined();
+
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "pw" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    expect(await screen.findByRole("heading", { name: "Overview" })).toBeInTheDocument();
+    second.unmount();
+
+    // 3. Cold unauthenticated deep link is preserved across sign-in, and recoverable expiry + replacement session preserve URL.
+    authMode = "signed_out";
+    dropDelete = false;
+    const third = renderLive("/queries?qname=cold-link.example#part");
+    await screen.findByRole("heading", { name: "Sign in to Picket" });
+    expect(window.location.pathname).toBe("/queries");
+    expect(window.location.search).toBe("?qname=cold-link.example");
+    expect(window.location.hash).toBe("#part");
+
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "pw" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    await screen.findByRole("heading", { name: "Queries" });
+    expect(window.location.pathname).toBe("/queries");
+    expect(window.location.search).toContain("qname=cold-link.example");
+    window.history.replaceState(window.history.state, "", `${window.location.pathname}${window.location.search}#part`);
+    openSocket();
+
+    // Ambiguous logout failure replaced by another tab's session clears failure and does not force sign-out on later expiry.
+    fireEvent.click(screen.getByRole("button", { name: "Account menu" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Log out" }));
+    expect(await screen.findByText("Sign-out not confirmed")).toBeInTheDocument();
+
+    sessionId = "sess-replacement-tab";
+    await act(async () => {
+      await third.qc.refetchQueries({ queryKey: qk.session, exact: true });
+    });
+    await waitFor(() => expect(screen.queryByText("Sign-out not confirmed")).not.toBeInTheDocument());
+    expect(window.location.pathname).toBe("/queries");
+    expect(window.location.search).toContain("qname=cold-link.example");
+
+    authMode = "expired";
+    act(() => {
+      socket().onclose?.({ code: 4401 });
+    });
+    expect(await screen.findByRole("heading", { name: "Session expired" })).toBeInTheDocument();
+    expect(window.location.pathname).toBe("/queries");
+    expect(window.location.search).toContain("qname=cold-link.example");
+    expect(window.location.hash).toBe("#part");
+
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "pw" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    await waitFor(() => expect(screen.queryByRole("heading", { name: "Session expired" })).not.toBeInTheDocument());
+    expect(screen.getByRole("heading", { name: "Queries" })).toBeInTheDocument();
+    expect(window.location.pathname).toBe("/queries");
+    expect(window.location.search).toContain("qname=cold-link.example");
+    third.unmount();
+  });
+
+  it("discards nested secret values immediately on session expiry across shared forms while preserving non-secret parent drafts and blocking cross-account or cross-dataset restore (#1420)", async () => {
+    let expired = false;
+    let currentUser = "admin";
+    let currentProvider = "local";
+    let dataset = "d-secret-1";
+    let sessionSeq = 1;
+
+    const existingProvider = {
+      id: "prov-1",
+      name: "Partner Feed",
+      module: "http",
+      enabled: true,
+      config: { url: "https://lists.example/original.txt" },
+      trigger: { kind: "dynamic", min_interval: "15m" },
+    };
+    const existingProxy = {
+      id: "px-1",
+      name: "Corp Egress",
+      protocol: "https",
+      address: "192.0.2.10:443",
+      reachable_from: { core: true, edges: "all" },
+      authentication: { username: "svc", password_secret: "${secret:existing-pass}" },
+    };
+
+    const api = mockApi([
+      {
+        method: "GET",
+        path: "/session",
+        refuses: true,
+        body: () =>
+          expired
+            ? reply(401, { error: { code: "session_expired", message: "password rotated" } })
+            : {
+                ...testSession(`sess-sec-${sessionSeq}`),
+                user: currentUser,
+                provider: currentProvider,
+              },
+      },
+      {
+        method: "POST",
+        path: "/session",
+        body: () => {
+          expired = false;
+          sessionSeq += 1;
+          return {
+            ...testSession(`sess-sec-${sessionSeq}`),
+            user: currentUser,
+            provider: currentProvider,
+          };
+        },
+      },
+      {
+        method: "GET",
+        path: "/account",
+        body: () => ({
+          user: currentUser,
+          provider: currentProvider,
+          initial_password: false,
+          password_changed_at: "2026-11-24T01:00:00Z",
+          theme: null,
+        }),
+      },
+      {
+        method: "GET",
+        path: "/identity",
+        body: () => ({
+          instance_id: "inst-sec",
+          fingerprint: "SHA256:sec",
+          dataset,
+          version: "0.2.0",
+          lanca_zones: ["home.arpa"],
+          services: { downloads: "", root: "", downloads_http: null, metrics: null },
+        }),
+      },
+      { method: "GET", path: "/feed-providers", pure: true, body: { items: [existingProvider], next_cursor: null } },
+      { method: "GET", path: "/feed-provider-status", pure: true, body: { items: [] } },
+      {
+        method: "GET",
+        path: "/feed-providers/prov-1/status",
+        pure: true,
+        body: { provider: "prov-1", name: "Partner Feed", module: "http", enabled: true, checking: false, feeds: 0 },
+      },
+      {
+        method: "GET",
+        path: "/feed-providers/prov-1/resolved",
+        pure: true,
+        body: {
+          stored: existingProvider,
+          effective: existingProvider,
+          inherited: {},
+          provenance: {},
+          chain: [],
+          revision: "r1",
+        },
+      },
+      { method: "GET", path: "/proxies", pure: true, body: { items: [existingProxy], next_cursor: null } },
+      { method: "GET", path: "/upstreams", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/upstreams/presets", pure: true, body: [] },
+      { method: "GET", path: "/upstream-groups", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/trust-stores", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/sqs-queues", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/sqs-queue-status", pure: true, body: { items: [] } },
+      { method: "GET", path: "/secrets", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/feeds", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/bundles", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/edges", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/references", pure: true, body: { used_by: [], uses: [], complete: true } },
+    ]);
+
+    async function pickCombobox(label: string, option: string, container?: HTMLElement) {
+      const scope = container ? within(container) : screen;
+      fireEvent.click(await scope.findByRole("combobox", { name: label }));
+      const opt = await screen.findByRole("option", { name: option });
+      fireEvent.pointerDown(opt);
+      fireEvent.mouseUp(opt);
+      fireEvent.click(opt);
+    }
+
+    async function expireAndAssertSecretCleared(secretValue: string) {
+      expired = true;
+      await act(async () => {
+        await session.confirm();
+      });
+      expect(await screen.findByRole("heading", { name: "Session expired" })).toBeInTheDocument();
+      expect(screen.queryByRole("dialog", { name: "Create secret" })).not.toBeInTheDocument();
+      expect(document.querySelector('input[aria-label="Secret value"]')).toBeNull();
+      expect(document.body.innerHTML).not.toContain(secretValue);
+    }
+
+    async function signInAgain(password = "new-pw") {
+      fireEvent.change(screen.getByLabelText("Password"), { target: { value: password } });
+      fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+      await waitFor(() => {
+        expect(screen.queryByRole("heading", { name: "Session expired" })).not.toBeInTheDocument();
+        expect(screen.queryByRole("heading", { name: "Connecting to Picket" })).not.toBeInTheDocument();
+      });
+    }
+
+    // 1. Existing feed provider Settings + nested Create secret: secret value is discarded immediately on expiry.
+    const provView = renderLive("/providers/prov-1/settings");
+    const urlInput = await screen.findByLabelText<HTMLInputElement>("Download URL");
+    fireEvent.change(urlInput, { target: { value: "https://lists.example/draft.txt" } });
+    await pickCombobox("Authorization scheme", "Bearer");
+    await pickCombobox("Credential secret", "+ Create secret");
+    const secretDialog = await screen.findByRole("dialog", { name: "Create secret" });
+    fireEvent.change(within(secretDialog).getByLabelText("Secret key"), { target: { value: "ephemeral-key" } });
+    fireEvent.change(within(secretDialog).getByLabelText("Secret value"), {
+      target: { value: "SYNTHETIC-NESTED-SECRET-1" },
+    });
+
+    await expireAndAssertSecretCleared("SYNTHETIC-NESTED-SECRET-1");
+
+    // Same-account re-sign-in restores parent draft without reopening Create secret or replaying writes.
+    await signInAgain();
+    expect(screen.queryByRole("dialog", { name: "Create secret" })).not.toBeInTheDocument();
+    expect(screen.getByLabelText<HTMLInputElement>("Download URL").value).toBe("https://lists.example/draft.txt");
+
+    // Reopening Create secret starts completely blank.
+    await pickCombobox("Credential secret", "+ Create secret");
+    const reopenedSecret = await screen.findByRole("dialog", { name: "Create secret" });
+    expect(within(reopenedSecret).getByLabelText<HTMLInputElement>("Secret key").value).toBe("");
+    expect(within(reopenedSecret).getByLabelText<HTMLInputElement>("Secret value").value).toBe("");
+
+    // Cross-account re-sign-in wipes both secret and parent draft.
+    fireEvent.change(within(reopenedSecret).getByLabelText("Secret value"), {
+      target: { value: "SYNTHETIC-NESTED-SECRET-2" },
+    });
+    await expireAndAssertSecretCleared("SYNTHETIC-NESTED-SECRET-2");
+
+    currentUser = "operator-b";
+    currentProvider = "oidc";
+    await signInAgain("op-pw");
+    await waitFor(() =>
+      expect(screen.getByLabelText<HTMLInputElement>("Download URL")).toHaveValue("https://lists.example/original.txt"),
+    );
+    expect(screen.queryByRole("dialog", { name: "Create secret" })).not.toBeInTheDocument();
+    provView.unmount();
+
+    // 2. Shared nested secret dialog from Proxy Settings (and 2-level nested Create proxy -> Create secret) clears immediately on expiry.
+    currentUser = "admin";
+    currentProvider = "local";
+    const proxyView = renderLive("/proxies/px-1/settings");
+    const proxyName = await screen.findByLabelText<HTMLInputElement>("Name");
+    fireEvent.change(proxyName, { target: { value: "Corp Egress Draft" } });
+    await pickCombobox("Password secret", "+ Create secret");
+    const proxySecretDialog = await screen.findByRole("dialog", { name: "Create secret" });
+    fireEvent.change(within(proxySecretDialog).getByLabelText("Secret value"), {
+      target: { value: "SYNTHETIC-PROXY-SECRET" },
+    });
+
+    await expireAndAssertSecretCleared("SYNTHETIC-PROXY-SECRET");
+    await signInAgain();
+    expect(screen.queryByRole("dialog", { name: "Create secret" })).not.toBeInTheDocument();
+    expect(screen.getByLabelText<HTMLInputElement>("Name").value).toBe("Corp Egress Draft");
+    proxyView.unmount();
+
+    // Two-level nested: Provider Settings -> Create proxy -> Create secret discards inner secret while keeping outer non-secret proxy draft.
+    const twoLevelView = renderLive("/providers/prov-1/settings");
+    await screen.findByLabelText<HTMLInputElement>("Download URL");
+    await pickCombobox("Proxy", "+ Create proxy");
+    const nestedProxyDialog = await screen.findByRole("dialog", { name: "Create proxy" });
+    fireEvent.change(within(nestedProxyDialog).getByLabelText("Name"), { target: { value: "Two Level Proxy" } });
+    await pickCombobox("Authentication", "Username and secret password", nestedProxyDialog);
+    await pickCombobox("Password secret", "+ Create secret", nestedProxyDialog);
+    const innerSecretDialog = await screen.findByRole("dialog", { name: "Create secret" });
+    fireEvent.change(within(innerSecretDialog).getByLabelText("Secret value"), {
+      target: { value: "SYNTHETIC-TWO-LEVEL-SECRET" },
+    });
+
+    await expireAndAssertSecretCleared("SYNTHETIC-TWO-LEVEL-SECRET");
+    await signInAgain();
+    const restoredProxyDialog = await screen.findByRole("dialog", { name: "Create proxy" });
+    expect(within(restoredProxyDialog).getByLabelText<HTMLInputElement>("Name").value).toBe("Two Level Proxy");
+    expect(screen.queryByRole("dialog", { name: "Create secret" })).not.toBeInTheDocument();
+    twoLevelView.unmount();
+
+    // 3. Non-secret nested Create trust store does NOT restore across a dataset replacement.
+    resetPageDataset();
+    dataset = "d-trust-1";
+    const upstreamView = renderLive("/upstreams");
+    fireEvent.click(await screen.findByRole("button", { name: /New upstream/i }));
+    const parentDialog = await screen.findByRole("dialog", { name: "New upstream" });
+    await pickCombobox("Trust store", "+ Create trust store", parentDialog);
+    const trustDialog = await screen.findByRole("dialog", { name: "Create trust store" });
+    fireEvent.change(within(trustDialog).getByLabelText("Name"), { target: { value: "Dataset CA Draft" } });
+
+    expired = true;
+    await act(async () => {
+      await session.confirm();
+    });
+    expect(await screen.findByRole("heading", { name: "Session expired" })).toBeInTheDocument();
+
+    dataset = "d-trust-2";
+    fireEvent.change(screen.getByLabelText("Password"), { target: { value: "new-pw" } });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+    expect(await screen.findByText("Core data replaced")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "Create trust store" })).not.toBeInTheDocument();
+    expect(document.body.innerHTML).not.toContain("Dataset CA Draft");
+    expect(api.calls.filter((c) => c.method === "PUT" || c.method === "POST").every((c) => c.path === "/session")).toBe(
+      true,
+    );
+    upstreamView.unmount();
+  });
 });

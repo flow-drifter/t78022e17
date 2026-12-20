@@ -1,4 +1,4 @@
-import { type ReactNode, type SyntheticEvent, useMemo, useRef, useState } from "react";
+import { type ReactNode, type SyntheticEvent, useEffect, useMemo, useRef, useState } from "react";
 import { Inbox, Plus, X } from "lucide-react";
 import { StaleEntity, errorMessage } from "@/api/errors";
 import { useOpenAlerts } from "@/api/queries/alerts";
@@ -490,7 +490,14 @@ export function QueueForm({
     ? edits !== null && JSON.stringify(draft) !== JSON.stringify(savedDraft)
     : edits !== null && JSON.stringify(draft) !== JSON.stringify(initial);
 
-  const stillActive = () => (isActive ? isActive() : true);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const stillActive = () => mountedRef.current && (!isActive || isActive());
 
   const proxiesState = dependencyReadState(proxiesQuery);
   const secretsState = dependencyReadState(secretsQuery);
