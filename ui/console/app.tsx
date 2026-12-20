@@ -34,7 +34,19 @@ import { Collection, type ListFilters } from "./collections";
 import { filterKinds, limit } from "./table";
 import { Overview } from "./overview";
 import { pages, lowerLabel, session, recent, preset, type TimeSpan, type Data, type Page, type List, type Go, type SelectTab } from "./model";
-import { hasTable, link, navigationIndex, routeModes, shouldResetManageMode, tabPaths, titles, type LinkProps } from "./routes";
+import {
+  DIAG_EDGE_PREFIX,
+  decodeSegment,
+  diagEdgeRouteId,
+  hasTable,
+  link,
+  navigationIndex,
+  routeModes,
+  shouldResetManageMode,
+  tabPaths,
+  titles,
+  type LinkProps,
+} from "./routes";
 import { ConsoleShell, overlayBlocksShortcut, SignedOutFrame, useApplyTheme, useBrowserDark, type Theme } from "./shell";
 import { readQueryWindow, TimePicker, writeQueryWindow } from "./period";
 import { DeviceLabel, ProfileLabel, FeedIcon, AlertIcon, Toggle } from "./shared";
@@ -87,6 +99,11 @@ function readRoute(): Route {
   const create = !!newKind(page) && (first === "new" || third === "duplicate");
   const standalone = page === "admin" || page === "ca";
   const field = routeField(page, standalone, second, third, fourth);
+  const diagEdgeId = page === "diagnostics" && second === "edges" && third ? decodeSegment(third) : undefined;
+  let routeId: string | undefined;
+  if (!create && !standalone) {
+    routeId = diagEdgeId ? diagEdgeRouteId(diagEdgeId) : second;
+  }
   const params = new URLSearchParams(query);
   const search = params.get("q") || "";
   const filters = readRouteFilters(params);
@@ -94,8 +111,8 @@ function readRoute(): Route {
   const listPage = Number.isInteger(pageParam) && pageParam > 1 ? pageParam : undefined;
   return {
     page: Object.hasOwn(pages, page) ? (page as Page) : "clients",
-    id: create || standalone ? undefined : second,
-    tab: modes.get(third ?? ""),
+    id: routeId,
+    tab: diagEdgeId ? undefined : modes.get(third ?? ""),
     field,
     overrides: params.has("overrides"),
     listPage,
@@ -106,8 +123,11 @@ function readRoute(): Route {
   };
 }
 function routePathSegments(route: Route, mode?: string) {
-  if (!route.create) return [route.page, route.id, mode, route.field];
-  return route.from ? [route.page, route.from, "duplicate"] : ["new", route.page];
+  if (route.create) return route.from ? [route.page, route.from, "duplicate"] : ["new", route.page];
+  if (route.page === "diagnostics" && route.id?.startsWith(DIAG_EDGE_PREFIX)) {
+    return [route.page, "edges", encodeURIComponent(route.id.slice(DIAG_EDGE_PREFIX.length))];
+  }
+  return [route.page, route.id, mode, route.field];
 }
 function pathOf(route: Route, period: TimeSpan, zoom?: TimeSpan) {
   const { filters, page, search, listPage, tab, overrides, create } = route;

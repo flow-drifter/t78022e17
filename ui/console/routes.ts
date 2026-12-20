@@ -220,6 +220,28 @@ export const TIME_SCOPED_PAGES = new Set<Page>(["overview", "health", "unifi", "
 /** Reserved route sentinel for `/new/<page>` creation routes (cannot collide with valid Core slugs). */
 export const CREATE_ID = "$new";
 
+export type DiagSourceRef = { kind: "core"; id: "core" } | { kind: "edge"; id: string };
+
+/** Route/picker prefix that distinguishes a gateway diagnostic source (even id `"core"`) from Core. */
+export const DIAG_EDGE_PREFIX = "edge:";
+
+export function diagEdgeRouteId(edgeId: string): string {
+  return `${DIAG_EDGE_PREFIX}${edgeId}`;
+}
+
+export function diagSourceRouteId(ref: DiagSourceRef): string {
+  return ref.kind === "core" ? "core" : diagEdgeRouteId(ref.id);
+}
+
+export function parseDiagSourceId(raw: string | undefined): DiagSourceRef {
+  if (!raw || raw === "core") return { kind: "core", id: "core" };
+  if (raw.startsWith(DIAG_EDGE_PREFIX)) {
+    const id = raw.slice(DIAG_EDGE_PREFIX.length);
+    return id ? { kind: "edge", id } : { kind: "core", id: "core" };
+  }
+  return { kind: "edge", id: raw };
+}
+
 export interface LiveRoute {
   page: Page;
   id?: string;
@@ -256,7 +278,7 @@ function readLiveFilters(params: URLSearchParams, skipRangeKeys: boolean): LiveF
   return Object.keys(filters).length > 0 ? filters : undefined;
 }
 
-function decodeSegment(segment: string | undefined): string | undefined {
+export function decodeSegment(segment: string | undefined): string | undefined {
   if (!segment) return undefined;
   try {
     return decodeURIComponent(segment);
@@ -305,6 +327,9 @@ function liveRouteField(
   }
   if (page === "settings") {
     return { id: second, tab: undefined, field: third };
+  }
+  if (page === "diagnostics" && second === "edges" && third) {
+    return { id: diagEdgeRouteId(third), tab: undefined, field: undefined };
   }
   return {
     id: second,
@@ -386,6 +411,9 @@ function livePathSegments(
 ): (string | undefined)[] {
   if (LIVE_STANDALONE_FIELD_PAGES.has(page)) return [page, field];
   if (page === "settings") return [page, id, field];
+  if (page === "diagnostics" && id?.startsWith(DIAG_EDGE_PREFIX)) {
+    return [page, "edges", id.slice(DIAG_EDGE_PREFIX.length)];
+  }
   const mode = tab ? tabPaths.get(tab) : undefined;
   return [page, id, mode, liveFourthSegment(page, mode, field, copy)];
 }

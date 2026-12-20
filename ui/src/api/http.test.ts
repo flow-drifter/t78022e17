@@ -1,7 +1,7 @@
 import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import { captureDownloads } from "@/test/downloads";
 import { mockApi } from "@/test/mock-api";
-import { client, download, request, unwrap } from "./http";
+import { client, download, isDownloadCancelled, request, unwrap } from "./http";
 import type { HistoryEntry, IdentityInfo } from "./schema";
 import { ApiError, errorMessage, isNotAvailable } from "./errors";
 import { registerNotBuilt } from "@/test/registry";
@@ -154,6 +154,80 @@ describe("error mapping", () => {
     expect(isNotAvailable(series)).toBe(true);
     expect(isNotAvailable(missing)).toBe(false);
     expect(isNotAvailable(served)).toBe(false);
+  });
+
+  it("suppresses late saves when download is aborted on both streaming and non-streaming responses (#1179)", async () => {
+    const { fetchMock } = mockApi();
+    const createUrlSpy = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:test");
+    const revokeSpy = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
+    try {
+      // 1. Streaming response aborted mid-body never calls saveBlob.
+      const ctrl1 = new AbortController();
+      let enqueue!: (chunk: Uint8Array) => void;
+      const stream = new ReadableStream<Uint8Array>({
+        start(c) {
+          enqueue = (chunk) => c.enqueue(chunk);
+        },
+      });
+      fetchMock.mockResolvedValueOnce(
+        new Response(stream, {
+          status: 200,
+          headers: {
+            "content-type": "text/plain",
+            "content-disposition": 'attachment; filename="core.txt"',
+          },
+        }),
+      );
+      const p1 = download("/diagnostics/core/export", {}, "fallback.txt", { signal: ctrl1.signal });
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+      enqueue(new TextEncoder().encode("part 1\n"));
+      ctrl1.abort();
+      const err1 = await p1.catch((e: unknown) => e);
+      expect(isDownloadCancelled(err1, ctrl1.signal)).toBe(true);
+      expect(err1).toMatchObject({ code: "aborted" });
+      expect(createUrlSpy).not.toHaveBeenCalled();
+
+      // 2. Non-streaming (!r.body) response aborted while reading blob never calls saveBlob.
+      const ctrl2 = new AbortController();
+      let resolveBlob!: (b: Blob) => void;
+      const fakeResponse = {
+        ok: true,
+        status: 200,
+        headers: new Headers({
+          "content-type": "text/plain",
+          "content-disposition": 'attachment; filename="core2.txt"',
+        }),
+        body: null,
+        blob: () => new Promise<Blob>((resolve) => { resolveBlob = resolve; }),
+      } as unknown as Response;
+      fetchMock.mockResolvedValueOnce(fakeResponse);
+      const p2 = download("/diagnostics/core/export", {}, "fallback.txt", { signal: ctrl2.signal });
+      await vi.waitFor(() => expect(resolveBlob).toBeTypeOf("function"));
+      ctrl2.abort();
+      resolveBlob(new Blob(["late data"], { type: "text/plain" }));
+      const err2 = await p2.catch((e: unknown) => e);
+      expect(isDownloadCancelled(err2, ctrl2.signal)).toBe(true);
+      expect(err2).toMatchObject({ code: "aborted" });
+      expect(createUrlSpy).not.toHaveBeenCalled();
+
+      // 3. Unaborted download invokes onSaved with filename and byte count.
+      const onSaved = vi.fn();
+      fetchMock.mockResolvedValueOnce(
+        new Response("hello\n", {
+          status: 200,
+          headers: {
+            "content-type": "text/plain",
+            "content-disposition": 'attachment; filename="core-ok.txt"',
+          },
+        }),
+      );
+      await download("/diagnostics/core/export", {}, "fallback.txt", { onSaved });
+      expect(onSaved).toHaveBeenCalledWith({ name: "core-ok.txt", bytes: 6 });
+      expect(createUrlSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      createUrlSpy.mockRestore();
+      revokeSpy.mockRestore();
+    }
   });
 });
 

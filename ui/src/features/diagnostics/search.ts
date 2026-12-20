@@ -4,14 +4,21 @@ export type Severity = components["schemas"]["DiagSeverity"];
 export type EdgeProcess = components["schemas"]["EdgeProcess"];
 export const PROCESSES: EdgeProcess[] = ["edge", "helper", "updater"];
 export const SEVERITIES: Severity[] = ["error", "warn", "info", "debug", "trace"];
-export const WINDOWS = ["15m", "1h", "6h", "24h"] as const;
+export const WINDOWS = ["15m", "1h", "6h", "24h", "72h", "all"] as const;
 export type DiagWindow = (typeof WINDOWS)[number];
-export const WINDOW_SECONDS: Record<DiagWindow, number> = {
+export type BoundedDiagWindow = Exclude<DiagWindow, "all">;
+export const WINDOW_SECONDS: Record<BoundedDiagWindow, number> = {
   "15m": 900,
   "1h": 3600,
   "6h": 21600,
   "24h": 86400,
+  "72h": 259200,
 };
+export const MAX_DIAG_QUERY_CHARS = 256;
+
+export function diagWindowLabel(win: DiagWindow): string {
+  return win === "all" ? "All kept" : `Last ${win}`;
+}
 
 /** The Diagnostics page's URL state: core's lines, or with `edge` that edge's (its `process`'s, picket-edge by default). Follow is on unless `follow` is false. */
 export interface DiagnosticsSearch {

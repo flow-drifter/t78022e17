@@ -58,7 +58,15 @@ import {
   type FactRow,
   type PanelItem,
 } from "../../console/primitives";
-import { fmt, type Go, type LinkProps, type LiveFilters, type SelectCopy, type SelectTab } from "../../console/routes";
+import {
+  diagEdgeRouteId,
+  fmt,
+  type Go,
+  type LinkProps,
+  type LiveFilters,
+  type SelectCopy,
+  type SelectTab,
+} from "../../console/routes";
 import { capitalise, useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { CrossFeedCancellations } from "./alert-cancellations";
@@ -129,7 +137,7 @@ function strArrayField(obj: Record<string, unknown>, key: string): string[] {
 function logsLinkArgs(edge: EdgeView | undefined, alert: Alert, fallbackEdgeId?: string): Parameters<Go> {
   const edgeId = alert.edge ?? fallbackEdgeId ?? undefined;
   if (edgeId) {
-    if (edge?.status?.online) return ["diagnostics", edgeId];
+    if (edge?.status?.online) return ["diagnostics", diagEdgeRouteId(edgeId)];
     return ["diagnostics", "core", edgeId];
   }
   return ["diagnostics", "core", alert.feed_provider || alert.feed || alert.bundle || ""];
@@ -550,7 +558,7 @@ function ActivationFailureSection({
         <LinkRow
           go={go}
           page="diagnostics"
-          id={edgeOnline ? edgeId : "core"}
+          id={edgeOnline && edgeId ? diagEdgeRouteId(edgeId) : "core"}
           search={edgeOnline ? "" : (edgeId ?? "")}
           label={edgeOnline ? `Gateway logs · ${edgeName(edges, edgeId)}` : "Search Core logs"}
           meta="Diagnostics"
@@ -1177,7 +1185,7 @@ function FwAckLateSection({
             className="text-link"
             {...go.link(
               "diagnostics",
-              edgeOnline ? edgeId : "core",
+              edgeOnline && edgeId ? diagEdgeRouteId(edgeId) : "core",
               edgeOnline ? "" : (edgeId ?? ""),
               undefined,
               undefined,
@@ -1213,7 +1221,7 @@ function FwAckLateSection({
         <LinkRow
           go={go}
           page="diagnostics"
-          id={edgeOnline ? edgeId : "core"}
+          id={edgeOnline && edgeId ? diagEdgeRouteId(edgeId) : "core"}
           search={edgeOnline ? "" : (edgeId ?? "")}
           filters={edgeOnline ? { process: "helper" } : undefined}
           label={edgeOnline ? `Gateway helper logs · ${edgeName(edges, edgeId)}` : "Search Core logs"}

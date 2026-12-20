@@ -394,6 +394,42 @@ describe("failed or overtaken refreshes (usePagedList)", () => {
     await release();
     await waitFor(() => expect(rows(list.result.current.data)).toEqual(down(7, 1).map(String)), T);
   });
+
+  it.each([
+    ["one-page list (failed page 2)", 1, ["6", "5"], ["6", "5", "4", "3"]],
+    ["multi-page list (failed page 3)", 2, ["6", "5", "4", "3"], ["6", "5", "4", "3", "2", "1"]],
+  ])("preserves a failed Load more across focus, interval polls, and event refreshes on a %s without rescheduling (#1178)", async (_, initialPages, beforeRows, afterRows) => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const core = coreList(down(6, 1));
+      const list = await core.mountPages(initialPages, { interval: 5_000 });
+      core.s.failing = true;
+      await act(() => list.result.current.fetchNextPage());
+      await waitFor(() => expect(list.result.current.isFetchNextPageError).toBe(true), T);
+      expect(rows(list.result.current.data)).toEqual(beforeRows);
+
+      // Focus while stale, 5s polling ticks, and event refreshes must not clobber the failed page or spin timers.
+      core.s.failing = false;
+      core.s.reads = [];
+      core.stale();
+      refocus();
+      act(() => refreshPagedLists(core.qc, { queryKey: core.queryKey }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_000);
+      });
+      expect(core.s.reads).toEqual([]);
+      expect(list.result.current.isFetchNextPageError).toBe(true);
+      expect(rows(list.result.current.data)).toEqual(beforeRows);
+
+      // Explicit Retry via fetchNextPage loads the failed page and resumes normal polling/focus refreshes.
+      await act(() => list.result.current.fetchNextPage());
+      await waitFor(() => expect(rows(list.result.current.data)).toEqual(afterRows), T);
+      expect(list.result.current.isFetchNextPageError).toBe(false);
+      expect(list.result.current.error).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe("dataset replacement on recovery (resync with replaced=true)", () => {

@@ -496,4 +496,102 @@ async fn an_edges_export_pages_through_it_oldest_first_one_at_a_time() {
             "2026-12-10T10:00:02.000000Z INFO  picket-edge: lock 2",
         ]
     );
+
+    // Continuing past an unreadable newest/intermediate rotation forwards both the unreadable gap
+    // marker and the readable older pages into the exported text.
+    let export3 = {
+        let ui = common::bundles::ui(
+            &c,
+            reqwest::Method::GET,
+            &format!("/diagnostics/edges/{}/export", a.id),
+        );
+        tokio::spawn(async move {
+            let r = ui.send().await.unwrap();
+            (r.status(), r.text().await.unwrap())
+        })
+    };
+    let req = recv_type(&mut ws, "diag_request").await.unwrap();
+    send(
+        &mut ws,
+        json!({"type": "diag_reply", "data": {"id": req["id"],
+               "page": {"items": [line(2, "warn")], "next_cursor": "c2", "gaps": ["unreadable"]}}}),
+    )
+    .await;
+    let req = recv_type(&mut ws, "diag_request").await.unwrap();
+    assert_eq!(req["query"]["cursor"], json!("c2"));
+    send(
+        &mut ws,
+        json!({"type": "diag_reply", "data": {"id": req["id"],
+               "page": {"items": [line(1, "info")], "next_cursor": null, "gaps": []}}}),
+    )
+    .await;
+    let (st, body) = export3.await.unwrap();
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let lines: Vec<&str> = body.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "2026-12-10T10:00:01.000000Z INFO  picket-edge: lock 1",
+            "[gap: lines are missing here: the edge could not read a diagnostic file]",
+            "2026-12-10T10:00:02.000000Z WARN  picket-edge: lock 2",
+        ]
+    );
+
+    // Dropping a stalled export request releases the server's per-edge export slot so a
+    // subsequent export succeeds rather than staying permanently busy.
+    let stalled = {
+        let ui = common::bundles::ui(
+            &c,
+            reqwest::Method::GET,
+            &format!("/diagnostics/edges/{}/export", a.id),
+        );
+        tokio::spawn(async move {
+            drop(ui.send().await);
+        })
+    };
+    let stalled_req = recv_type(&mut ws, "diag_request").await.unwrap();
+    stalled.abort();
+    assert!(stalled.await.unwrap_err().is_cancelled());
+    // Retry until the server observes the dropped TCP stream and releases both the export slot
+    // and the pending diagnostic request slot.
+    let mut retry = common::wait::Retry::new(
+        std::time::Duration::from_secs(5),
+        std::time::Duration::from_millis(25),
+        std::time::Duration::from_millis(100),
+    );
+    let next_export = loop {
+        let ui = common::bundles::ui(
+            &c,
+            reqwest::Method::GET,
+            &format!("/diagnostics/edges/{}/export", a.id),
+        );
+        let mut probe = tokio::spawn(async move {
+            let r = ui.send().await.unwrap();
+            (r.status(), r.text().await.unwrap())
+        });
+        tokio::select! {
+            req = recv_type(&mut ws, "diag_request") => {
+                let req = req.expect("edge session must stay open");
+                assert_ne!(req["id"], stalled_req["id"]);
+                send(
+                    &mut ws,
+                    json!({"type": "diag_reply", "data": {"id": req["id"],
+                           "page": {"items": [line(4, "info")], "next_cursor": null, "gaps": []}}}),
+                )
+                .await;
+                break probe.await.unwrap();
+            }
+            res = &mut probe => {
+                let (st, body) = res.unwrap();
+                assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+                assert!(
+                    retry.again().await,
+                    "stalled export slot must release after client cancel"
+                );
+            }
+        }
+    };
+    let (st, body) = next_export;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert!(body.contains("lock 4"), "{body}");
 }
