@@ -67,6 +67,7 @@ export type List = Exclude<
 
 export const LIVE_FILTER_KEYS = [
   "state",
+  "type",
   "severity",
   "area",
   "window",

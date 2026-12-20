@@ -26123,7 +26123,7 @@
             "description": "Error"
           }
         },
-        "summary": "Alerts, newest seen first; with from and to, those whose first_seen..last_seen overlaps the range",
+        "summary": "Alerts, open first then by severity (critical, warning, info) and newest seen; with from and to, those whose first_seen..last_seen overlaps the range",
         "tags": [
           "alerts"
         ]

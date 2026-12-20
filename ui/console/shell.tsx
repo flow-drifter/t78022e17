@@ -20,7 +20,7 @@ import {
 import { Brand } from "./art";
 import { icons } from "./icons";
 import { useShellOverlay } from "./overlay-context";
-import { groups, isManagement, moreLinks, pages, phoneLinks, sections, type Go, type Page } from "./routes";
+import { fmt, groups, isManagement, moreLinks, pages, phoneLinks, sections, type Go, type Page } from "./routes";
 
 export type Theme = "dark" | "light";
 
@@ -64,7 +64,7 @@ type ManageMode = "labels" | "icons" | "hidden" | undefined;
 export interface ConsoleShellProps {
   page: Page;
   go: Go;
-  activeAlerts: number;
+  activeAlerts: number | null | undefined;
   pendingKeys?: number;
   navCounts?: Partial<Record<Page, number>>;
   version: string;
@@ -274,24 +274,36 @@ function PhoneSections({ entries, page, go }: Readonly<{ entries: [string, Page[
   );
 }
 
+function alertsNavSummary(activeAlerts: number | null | undefined): {
+  badge: string | null;
+  label: string;
+  unavailable?: boolean;
+} {
+  if (typeof activeAlerts === "number") {
+    return { badge: activeAlerts > 0 ? fmt(activeAlerts) : null, label: `Alerts, ${fmt(activeAlerts)} open` };
+  }
+  if (activeAlerts === null) {
+    return { badge: "?", label: "Alerts, open count unavailable", unavailable: true };
+  }
+  return { badge: null, label: "Alerts" };
+}
+
 function navItemSummary(
   p: Page,
-  activeAlerts: number,
+  activeAlerts: number | null | undefined,
   pendingKeys: number,
   navCounts: Partial<Record<Page, number>>,
-): { count: number; label: string } {
-  if (p === "alerts") {
-    return { count: activeAlerts, label: `Alerts, ${activeAlerts} open` };
-  }
+): { badge: string | null; label: string; unavailable?: boolean } {
+  if (p === "alerts") return alertsNavSummary(activeAlerts);
   if (p === "unifi") {
     const count = pendingKeys > 0 ? pendingKeys : (navCounts.unifi ?? 0);
-    if (count === 0) return { count: 0, label: pages[p] };
+    if (count === 0) return { badge: null, label: pages[p] };
     const unit = count === 1 ? "key" : "keys";
-    return { count, label: `${pages[p]}, ${count} pending ${unit}` };
+    return { badge: fmt(count), label: `${pages[p]}, ${count} pending ${unit}` };
   }
   const count = navCounts[p] ?? 0;
   const label = count > 0 ? `${pages[p]}, ${count} needing attention` : pages[p];
-  return { count, label };
+  return { badge: count > 0 ? fmt(count) : null, label };
 }
 
 function NavGroups({
@@ -304,7 +316,7 @@ function NavGroups({
 }: Readonly<{
   entries: [string, Page[]][];
   page: Page;
-  activeAlerts: number;
+  activeAlerts: number | null | undefined;
   pendingKeys?: number;
   navCounts?: Partial<Record<Page, number>>;
   go: Go;
@@ -316,7 +328,7 @@ function NavGroups({
           <h3>{name}</h3>
           {items.map((p) => {
             const Icon = icons[p];
-            const { count, label } = navItemSummary(p, activeAlerts, pendingKeys, navCounts);
+            const { badge, label, unavailable } = navItemSummary(p, activeAlerts, pendingKeys, navCounts);
             return (
               <a
                 className={phoneLinks.includes(p) ? "navlink" : "navlink overflow-link"}
@@ -328,7 +340,7 @@ function NavGroups({
               >
                 <Icon />
                 <span>{pages[p]}</span>
-                {count > 0 && <b>{count}</b>}
+                {badge && <b aria-hidden={unavailable || undefined}>{badge}</b>}
               </a>
             );
           })}
@@ -399,7 +411,7 @@ function ManageSidebar({
   manageMode: ManageMode;
   onManageModeChange: (mode: ManageMode) => void;
   page: Page;
-  activeAlerts: number;
+  activeAlerts: number | null | undefined;
   navCounts?: Partial<Record<Page, number>>;
   go: Go;
 }>) {

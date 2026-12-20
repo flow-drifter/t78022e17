@@ -2,7 +2,6 @@ import { useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowRight,
-  Check,
   Download,
   FileCode2,
   List,
@@ -16,8 +15,6 @@ import { useOpenAlerts } from "@/api/queries/alerts";
 import { useSettings } from "@/api/queries/core";
 import { useEntities, useSaveEntity } from "@/api/queries/entities";
 import {
-  useAcceptFeedRun,
-  useDiscardFeedRun,
   useFeedEntries,
   useFeedFile,
   useFeedStatus,
@@ -54,7 +51,6 @@ import {
 import { CATEGORY, DOMAINS_AS, RULE_TYPE } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import {
-  Action,
   Choice,
   FactList,
   Identity,
@@ -73,7 +69,12 @@ import {
 import { fmt, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import { feedFormatLabel } from "./download-url";
-import { DailySummariesSection, FeedHistoryTab, FeedPendingUpdateBanner } from "./feed-history";
+import {
+  DailySummariesSection,
+  FeedHistoryTab,
+  FeedPendingReviewActions,
+  FeedPendingUpdateBanner,
+} from "./feed-history";
 import { FeedSettingsTab } from "./feed-settings";
 import { bundleTakesFeedRuleType, LivePermanentRule, type PermanentRuleType } from "./permanent-rule";
 import { useLiveSession } from "./provider";
@@ -611,19 +612,6 @@ function ActiveMatchKindsSection({
   );
 }
 
-function acceptOutcomeMessage(outcome: { state?: string; reason?: string | null; gate?: string | null }): {
-  error?: string;
-  notice?: string;
-} {
-  if (outcome.state === "accepted") return { notice: "Held update accepted" };
-  if (outcome.state === "queued") return { notice: "Held update queued for re-evaluation" };
-  if (outcome.state === "running") return { notice: "Held update is currently applying" };
-  if (outcome.state === "rejected") {
-    return { error: outcome.reason ? `Held update was rejected: ${outcome.reason}` : "Held update was rejected by another gate." };
-  }
-  return { notice: "Held update submitted" };
-}
-
 function manualSavedFileValue(status: FeedStatus | undefined) {
   if (!status?.saved_at) return "Not saved yet";
   const shortVersion = status.version ? status.version.slice(0, 8) : null;
@@ -684,10 +672,7 @@ function FeedOverviewTab({
   go: Go;
   onInspectRun: (runId: number) => void;
 }>) {
-  const { notify } = useLiveSession();
   const openAlertsQuery = useOpenAlerts();
-  const acceptRun = useAcceptFeedRun();
-  const discardRun = useDiscardFeedRun();
   const [actionError, setActionError] = useState("");
 
   const state = feedState(feed, status);
@@ -695,38 +680,6 @@ function FeedOverviewTab({
   const usedBundles = bundlesOf(feed.id, [...bundles]);
   const relatedAlert = (openAlertsQuery.data ?? []).find((a) => a.feed === feed.id);
   const isManual = !feed.provider;
-
-  async function handleAccept() {
-    if (!pending?.blob) return;
-    setActionError("");
-    try {
-      const outcome = await acceptRun.mutateAsync({ id: feed.id, run: pending.run, blob: pending.blob });
-      const msg = acceptOutcomeMessage(outcome);
-      if (msg.error) {
-        setActionError(msg.error);
-        throw new Error(msg.error);
-      }
-      if (msg.notice) notify(msg.notice);
-    } catch (e) {
-      const message = mapWriteError(e).message;
-      setActionError(message);
-      throw new Error(message, { cause: e });
-    }
-  }
-
-  async function handleDiscard() {
-    if (!pending) return;
-    setActionError("");
-    try {
-      await discardRun.mutateAsync({ id: feed.id, run: pending.run });
-      notify("Pending update discarded");
-    } catch (e) {
-      const message = mapWriteError(e).message;
-      setActionError(message);
-      throw new Error(message, { cause: e });
-    }
-  }
-
   const detailRows = buildFeedDetailRows(feed, status);
 
   return (
@@ -754,21 +707,13 @@ function FeedOverviewTab({
       )}
 
       <QuickActions>
-        {pending && pending.actions.includes("accept") && pending.blob && (
-          <Action
-            label="Accept update"
-            title="Accept held update?"
-            submit="Accept update"
-            icon={<Check size={15} />}
-            apply={handleAccept}
-          >
-            <p>Apply run #{pending.run} as the active version of {escapeControl(feed.name || feed.id)}.</p>
-          </Action>
-        )}
         {pending && (
-          <Action label="Discard update" title="Discard pending update?" submit="Discard" apply={handleDiscard}>
-            <p>Discard run #{pending.run}. The current active entries remain unchanged.</p>
-          </Action>
+          <FeedPendingReviewActions
+            feedId={feed.id}
+            feedLabel={feed.name || feed.id}
+            pending={pending}
+            onError={setActionError}
+          />
         )}
         <LiveStartTrial feed={feed} go={go} />
       </QuickActions>

@@ -479,7 +479,7 @@ describe("live #1067 cross-check selection preservation and pause recovery", () 
 
     navigateLive("/settings");
     expect(await screen.findByText("Independent checks paused")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /Open alert/i })).toHaveAttribute("href", "/alerts/42");
+    expect(await screen.findByRole("link", { name: /Open alert/i })).toHaveAttribute("href", "/alerts/42");
     expect(screen.getByRole("combobox", { name: "Independent upstream group" })).toHaveTextContent("Quad9");
 
     // Unrelated edit saves cleanly while paused.

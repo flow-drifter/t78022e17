@@ -74,6 +74,7 @@ describe("live shell, connection state, title, open-alert count, and finder", ()
       {
         method: "GET",
         path: "/alerts",
+        pure: true,
         body: () => ({ items: openAlerts, next_cursor: null }),
       },
       {
@@ -505,7 +506,7 @@ describe("live in-flight Load more guard and API error isolation", () => {
     mockApi([
       { method: "GET", path: "/settings", body: makeSettings() },
       { method: "GET", path: "/alerts", body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/alert-kinds", body: { kinds: [] } },
+      { method: "GET", path: "/alert-kinds", body: [] },
       { method: "GET", path: "/edges", body: [] },
     ]);
     renderLive("/admin");

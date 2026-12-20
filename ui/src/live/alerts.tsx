@@ -20,7 +20,14 @@ import {
 } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
 import { client, request, unwrap } from "@/api/http";
-import { useAlertKinds, useAlertMutation, useAlerts, useOpenAlerts, type AlertFilter } from "@/api/queries/alerts";
+import {
+  useAlertCounts,
+  useAlertKinds,
+  useAlertMutation,
+  useAlerts,
+  useOpenAlertsPreview,
+  type AlertFilter,
+} from "@/api/queries/alerts";
 import { useEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
@@ -69,8 +76,34 @@ import {
 } from "../../console/routes";
 import { capitalise, useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
-import { CrossFeedCancellations } from "./alert-cancellations";
 import { LiveAlertEvidence } from "./alert-evidence";
+import {
+  CrosscheckPausedSection,
+  DnssecBogusDetailsBlock,
+  DnssecUnavailableSection,
+  LanCaListenerAlertSection,
+  ProxyUnreachableSection,
+  TrustStoreExpirySection,
+  UpstreamDisagreesDetailsBlock,
+} from "./alert-dns-trust";
+import {
+  BroadRuleSection,
+  BundleBuildFailedSection,
+  BundleGuardrailSection,
+  EdgeKeyMismatchSection,
+  FeedAddedSection,
+  FeedHeldAlertSection,
+  FeedRedirectAddedSection,
+  FeedRulesDroppedSection,
+  formatZoneDisplay,
+  SafetyCheckIncompleteSection,
+  SafetyFindingSection,
+  TrafficAlertPolicyActions,
+  TrafficAlertRelatedPolicyLinks,
+  TransitionFindingSection,
+  UiAuthFailuresSection,
+  UpstreamInvalidSpikeSection,
+} from "./alert-findings";
 import { shouldSelectLiveRow } from "./helpers";
 import { alertNetworkId, encodeNetworkKey } from "./network-model";
 import { useLiveSession } from "./provider";
@@ -107,7 +140,7 @@ function asSeverity(severity: string): AlertSeverity {
   return "info";
 }
 
-function edgeName(edges: EdgeView[] | undefined, edgeId: string | null | undefined): string {
+function edgeName(edges: readonly EdgeView[] | undefined, edgeId: string | null | undefined): string {
   if (!edgeId) return "—";
   const found = edges?.find((e) => e.id === edgeId);
   return escapeControl(found?.name || edgeId);
@@ -143,14 +176,80 @@ function logsLinkArgs(edge: EdgeView | undefined, alert: Alert, fallbackEdgeId?:
   return ["diagnostics", "core", alert.feed_provider || alert.feed || alert.bundle || ""];
 }
 
+function detailRecord(detail: unknown): Record<string, unknown> | undefined {
+  return detail && typeof detail === "object" && !Array.isArray(detail)
+    ? (detail as Record<string, unknown>)
+    : undefined;
+}
+
 function isResolvedByHand(detail: unknown): boolean {
-  return Boolean(detail && typeof detail === "object" && "by" in detail && detail.by === "hand");
+  return detailRecord(detail)?.by === "hand";
+}
+
+function isResolvedByEdgeDeleted(detail: unknown): boolean {
+  return detailRecord(detail)?.edge_deleted === true;
+}
+
+function latestResolvedByEdgeDeleted(history: readonly AlertDetail["history"][number][]): boolean {
+  for (let i = history.length - 1; i >= 0; i--) {
+    const entry = history[i];
+    if (entry?.change === "resolved") {
+      return isResolvedByEdgeDeleted(entry.detail);
+    }
+  }
+  return false;
 }
 
 function historyRecordId(detail: unknown): string | undefined {
-  if (!detail || typeof detail !== "object" || !("record" in detail)) return undefined;
-  const r = (detail as { record?: unknown }).record;
+  const r = detailRecord(detail)?.record;
   return typeof r === "string" && r.length > 0 ? r : undefined;
+}
+
+function formatSeverityName(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const clean = escapeControl(raw.trim());
+  return clean.length > 0 ? capitalise(clean) : undefined;
+}
+
+function reclassifiedHistoryLabel(detail: unknown): string {
+  const rec = detailRecord(detail);
+  const from = formatSeverityName(rec?.from);
+  const to = formatSeverityName(rec?.to);
+  if (from && to) return `Severity changed from ${from} to ${to}`;
+  if (to) return `Severity changed to ${to}`;
+  if (from) return `Severity changed from ${from}`;
+  return "Severity changed";
+}
+
+function historyObservedTime(detail: unknown): string | undefined {
+  const raw = detailRecord(detail)?.time;
+  return typeof raw === "string" && raw.trim().length > 0 ? raw.trim() : undefined;
+}
+
+const RESOLVED_FLAG_NOTES: ReadonlyArray<readonly [string, string]> = [
+  ["edge_deleted", "Deleting the gateway cleared this alert automatically."],
+  ["bundle_deleted", "Deleting the bundle cleared this alert automatically."],
+  ["rule_left_bundle", "The rule was removed from this bundle."],
+  ["gone", "The referenced target was removed."],
+  ["unused", "The referenced item is no longer in use."],
+  ["fits", "The compiled output now fits within limits."],
+];
+
+function resolvedHistoryNote(detail: unknown): string | undefined {
+  const rec = detailRecord(detail);
+  if (!rec || rec.by === "hand") return undefined;
+  for (const [flag, message] of RESOLVED_FLAG_NOTES) {
+    if (rec[flag] === true) return message;
+  }
+  if (typeof rec.discarded === "number") return `Pending run #${fmt(rec.discarded)} was discarded.`;
+  if (rec.open_findings === 0) return "No open findings remain.";
+  if (rec.suffixes === 0) return "No affected suffixes remain.";
+  if (typeof rec.by === "string" && rec.by.trim().length > 0) {
+    return rec.by === "complete_read"
+      ? "Cleared after a complete UniFi inventory refresh."
+      : `Cleared by ${escapeControl(rec.by.trim())}.`;
+  }
+  return undefined;
 }
 
 function historyEntryLabel(entry: AlertDetail["history"][number]): string {
@@ -165,9 +264,29 @@ function historyEntryLabel(entry: AlertDetail["history"][number]): string {
       return "Alert opened";
     case "repeated":
       return "Detected again";
+    case "reclassified":
+      return reclassifiedHistoryLabel(entry.detail);
+    case "condition_appeared":
+      return "Condition appeared on gateway";
+    case "condition_cleared":
+      return "Condition cleared on gateway";
     default:
       return escapeControl(entry.change);
   }
+}
+
+function historyEntryNote(entry: AlertDetail["history"][number]): string | undefined {
+  if (entry.change === "resolved") return resolvedHistoryNote(entry.detail);
+  if (entry.change === "condition_cleared") {
+    return "Gateway reported the condition cleared; alert resolution follows snapshots.";
+  }
+  if (entry.change === "reclassified") {
+    const rec = detailRecord(entry.detail);
+    if (!formatSeverityName(rec?.from) && !formatSeverityName(rec?.to)) {
+      return "Prior and new severity were not recorded.";
+    }
+  }
+  return undefined;
 }
 
 function activationResourceLabel(
@@ -181,13 +300,13 @@ function activationResourceLabel(
   return undefined;
 }
 
-function activationSummaryText(open: boolean, resolvedByHand: boolean): string {
+function activationSummaryText(open: boolean, resolvedByHand: boolean, clearedByEdgeDeleted: boolean): string {
   if (open) {
     return "Check the gateway diagnostics for the failed activation. This alert resolves automatically once the gateway confirms activation.";
   }
-  return resolvedByHand
-    ? "Resolved manually."
-    : "The gateway confirmed activation and Core resolved this alert automatically.";
+  if (resolvedByHand) return "Resolved manually.";
+  if (clearedByEdgeDeleted) return "Deleting the gateway cleared this alert automatically.";
+  return "The gateway confirmed activation and Core resolved this alert automatically.";
 }
 
 function alertStateLabel(open: boolean, resolvedByHand: boolean, short = false): string {
@@ -375,6 +494,105 @@ function ResolutionNote({ kindInfo }: Readonly<{ kindInfo: AlertKindView | undef
   return null;
 }
 
+function HistoryRecordLinks({
+  recordId,
+  check,
+  keepsEvidence,
+  selectCopy,
+  go,
+}: Readonly<{
+  recordId: string;
+  check: { isSuccess?: boolean; error?: unknown; refetch: () => Promise<unknown> } | undefined;
+  keepsEvidence: boolean;
+  selectCopy: SelectCopy;
+  go: Go;
+}>) {
+  const logExpired = check?.error instanceof ApiError && check.error.status === 404;
+  const logError = check?.error && !logExpired ? check.error : null;
+  return (
+    <span>
+      {" "}
+      ·{" "}
+      {check?.isSuccess && (
+        <a className="text-link" {...go.link("queries", recordId)}>
+          View query
+        </a>
+      )}
+      {logExpired && <small>Query expired from log</small>}
+      {logError && (
+        <>
+          <small>Query check failed</small>{" "}
+          <button type="button" className="text-link" onClick={() => void check?.refetch()}>
+            Retry
+          </button>
+        </>
+      )}
+      {!check?.isSuccess && !logExpired && !logError && <small>Checking query log…</small>}
+      {keepsEvidence && (
+        <>
+          {" "}
+          ·{" "}
+          <a className="text-link" {...selectCopy.link(recordId)}>
+            View evidence copy
+          </a>
+        </>
+      )}
+    </span>
+  );
+}
+
+function HistoryConditionObserved({ observedAt }: Readonly<{ observedAt: string | undefined }>) {
+  if (!observedAt) return <>Observed time not recorded</>;
+  const valid = Number.isFinite(new Date(observedAt).getTime());
+  return <>Observed {valid ? timestamp(observedAt) : escapeControl(observedAt)}</>;
+}
+
+function HistoryRow({
+  entry,
+  check,
+  keepsEvidence,
+  selectCopy,
+  go,
+}: Readonly<{
+  entry: AlertDetail["history"][number];
+  check: { isSuccess?: boolean; error?: unknown; refetch: () => Promise<unknown> } | undefined;
+  keepsEvidence: boolean;
+  selectCopy: SelectCopy;
+  go: Go;
+}>) {
+  const recordId = historyRecordId(entry.detail);
+  const isCondition = entry.change === "condition_appeared" || entry.change === "condition_cleared";
+  const observedAt = isCondition ? historyObservedTime(entry.detail) : undefined;
+  const note = historyEntryNote(entry);
+
+  return (
+    <li className="row">
+      <div>
+        <span>{historyEntryLabel(entry)}</span>
+        {recordId && (
+          <HistoryRecordLinks
+            recordId={recordId}
+            check={check}
+            keepsEvidence={keepsEvidence}
+            selectCopy={selectCopy}
+            go={go}
+          />
+        )}
+        {(isCondition || note) && (
+          <div>
+            <small>
+              {isCondition && <HistoryConditionObserved observedAt={observedAt} />}
+              {isCondition && note ? " · " : null}
+              {note}
+            </small>
+          </div>
+        )}
+      </div>
+      {isCondition ? <span>Ingested {relativeTime(entry.at)}</span> : relativeTime(entry.at)}
+    </li>
+  );
+}
+
 function AlertHistoryPanel({
   detail,
   edges,
@@ -439,46 +657,15 @@ function AlertHistoryPanel({
         <ol>
           {items.map(({ entry, key }) => {
             const recordId = historyRecordId(entry.detail);
-            const check = recordId ? logStateById.get(recordId) : undefined;
-            const logExpired = check?.error instanceof ApiError && check.error.status === 404;
-            const logError = check?.error && !logExpired ? check.error : null;
             return (
-              <li key={key} className="row">
-                <div>
-                  <span>{historyEntryLabel(entry)}</span>
-                  {recordId && (
-                    <span>
-                      {" "}
-                      ·{" "}
-                      {check?.isSuccess && (
-                        <a className="text-link" {...go.link("queries", recordId)}>
-                          View query
-                        </a>
-                      )}
-                      {logExpired && <small>Query expired from log</small>}
-                      {logError && (
-                        <>
-                          <small>Query check failed</small>{" "}
-                          <button type="button" className="text-link" onClick={() => void check?.refetch()}>
-                            Retry
-                          </button>
-                        </>
-                      )}
-                      {!check?.isSuccess && !logExpired && !logError && <small>Checking query log…</small>}
-                      {keepsEvidence && (
-                        <>
-                          {" "}
-                          ·{" "}
-                          <a className="text-link" {...selectCopy.link(recordId)}>
-                            View evidence copy
-                          </a>
-                        </>
-                      )}
-                    </span>
-                  )}
-                </div>
-                {relativeTime(entry.at)}
-              </li>
+              <HistoryRow
+                key={key}
+                entry={entry}
+                check={recordId ? logStateById.get(recordId) : undefined}
+                keepsEvidence={keepsEvidence}
+                selectCopy={selectCopy}
+                go={go}
+              />
             );
           })}
         </ol>
@@ -488,12 +675,50 @@ function AlertHistoryPanel({
   );
 }
 
+function gatewayRowMeta(showOnline: boolean, online: boolean | undefined): string {
+  if (!showOnline) return "Gateway";
+  return online ? "Gateway · Online" : "Gateway · Offline";
+}
+
+function GatewayRelatedRow({
+  edgeId,
+  edges,
+  showOnline = false,
+  go,
+}: Readonly<{
+  edgeId: string;
+  edges: EdgeView[] | undefined;
+  showOnline?: boolean;
+  go: Go;
+}>) {
+  const edge = edges?.find((e) => e.id === edgeId);
+  if (edges !== undefined && !edge) {
+    return (
+      <Note title={`Gateway · ${escapeControl(edgeId)}`}>
+        <p>This gateway has been removed from Picket.</p>
+      </Note>
+    );
+  }
+  return (
+    <LinkRow
+      go={go}
+      page="unifi"
+      id={edgeId}
+      label={edgeName(edges, edgeId)}
+      meta={gatewayRowMeta(showOnline, edge?.status?.online)}
+      icon={<Router size={16} />}
+    />
+  );
+}
+
 function ActivationFailureSection({
   alert,
+  history,
   edges,
   go,
 }: Readonly<{
   alert: Alert;
+  history: readonly AlertDetail["history"][number][];
   edges: EdgeView[] | undefined;
   go: Go;
 }>) {
@@ -509,6 +734,7 @@ function ActivationFailureSection({
   const resourceLabel = activationResourceLabel(bundleId, lookupId, configId);
   const facts = buildActivationFacts(d.stage, d.part, resourceLabel, version, edgeId, edges);
   const edgeOnline = Boolean(edge?.status?.online && edgeId);
+  const clearedByEdgeDeleted = !open && !alert.resolved_by_hand && latestResolvedByEdgeDeleted(history);
 
   return (
     <>
@@ -522,19 +748,10 @@ function ActivationFailureSection({
       >
         {d.reason && <p>{escapeControl(d.reason)}</p>}
         <FactList rows={facts} />
-        <p>{activationSummaryText(open, alert.resolved_by_hand)}</p>
+        <p>{activationSummaryText(open, alert.resolved_by_hand, clearedByEdgeDeleted)}</p>
       </Section>
       <Section title="Affected resources">
-        {edgeId && (
-          <LinkRow
-            go={go}
-            page="unifi"
-            id={edgeId}
-            label={edgeName(edges, edgeId)}
-            meta={edge?.status?.online ? "Gateway · Online" : "Gateway · Offline"}
-            icon={<Router size={16} />}
-          />
-        )}
+        {edgeId && <GatewayRelatedRow edgeId={edgeId} edges={edges} showOnline go={go} />}
         {bundleId && (
           <LinkRow
             go={go}
@@ -1262,11 +1479,11 @@ function buildSecurityAlertFacts(
   const rows: FactRow[] = [];
   if (queryName && groupedDomain) {
     rows.push(
-      { label: "Query name", value: displayText(queryName, flagged) },
-      { label: "Domain", value: displayText(groupedDomain, flagged) },
+      { label: "Query name", value: formatZoneDisplay(queryName, flagged) },
+      { label: "Domain", value: formatZoneDisplay(groupedDomain, flagged) },
     );
   } else if (queryName) {
-    rows.push({ label: "Domain", value: displayText(queryName, flagged) });
+    rows.push({ label: "Domain", value: formatZoneDisplay(queryName, flagged) });
   }
   rows.push(
     { label: "Occurrences", value: fmt(alert.count) },
@@ -1304,6 +1521,45 @@ function buildReplayFilters(
   return filters;
 }
 
+function normalizeDomainOrRoot(raw: string | undefined): string | undefined {
+  if (raw === ".") return ".";
+  return stripTrailingDots(raw);
+}
+
+function SecurityEvidenceRetentionNotes({
+  alertKind,
+  evidenceRetained,
+  unrecordedAnswers,
+  keepsEvidence,
+}: Readonly<{
+  alertKind: string;
+  evidenceRetained: boolean | undefined;
+  unrecordedAnswers: number | undefined;
+  keepsEvidence: boolean;
+}>) {
+  return (
+    <>
+      {alertKind === "category_answered" && evidenceRetained === false && (
+        <Note title="Query logging did not retain evidence">
+          <p>
+            Core reported that no query evidence is retained for this alert because the alerting profile's Query log
+            setting does not record real answers (separate from query log expiration).
+            {keepsEvidence ? " Any copies already preserved for this alert remain accessible in Recorded evidence." : ""}
+          </p>
+        </Note>
+      )}
+      {unrecordedAnswers != null && unrecordedAnswers > 0 && (
+        <Note title="Answers without retained query records">
+          <p>
+            {fmt(unrecordedAnswers)} matching {unrecordedAnswers === 1 ? "answer had" : "answers had"} no retained
+            query record at match time, so no specific client query record is linked for those occurrences.
+          </p>
+        </Note>
+      )}
+    </>
+  );
+}
+
 function SecurityAlertSection({
   detail,
   edges,
@@ -1328,9 +1584,8 @@ function SecurityAlertSection({
   const { alert } = detail;
   const d = detailsObject(alert.details);
   const edgeId = alert.edge ?? strField(d, "edge");
-  const edge = edges?.find((e) => e.id === edgeId);
-  const rawQueryName = stripTrailingDots(strField(d, "name") ?? strField(d, "qname"));
-  const rawDomain = stripTrailingDots(strField(d, "domain") ?? strField(d, "zone"));
+  const rawQueryName = normalizeDomainOrRoot(strField(d, "name") ?? strField(d, "qname"));
+  const rawDomain = normalizeDomainOrRoot(strField(d, "domain") ?? strField(d, "zone"));
   const queryName = rawQueryName ?? rawDomain;
   const groupedDomain =
     rawDomain && rawQueryName && rawDomain.toLowerCase() !== rawQueryName.toLowerCase() ? rawDomain : undefined;
@@ -1340,6 +1595,7 @@ function SecurityAlertSection({
   const deviceId = detail.device_id ?? undefined;
   const deviceLabel = escapeControl(detail.device_context?.name || deviceMac || deviceId || "");
   const unrecordedAnswers = numField(d, "unrecorded_answers");
+  const evidenceRetained = typeof d.evidence_retained === "boolean" ? d.evidence_retained : undefined;
   const verifiedDevice = resolveVerifiedDeviceTarget({
     edgeId,
     deviceId,
@@ -1351,12 +1607,12 @@ function SecurityAlertSection({
   const replayWindow = buildReplayWindow(alert.first_seen, alert.last_seen, d, coverageState);
   const replayMeta = replayMetaLabel(replayWindow.status);
   const showReplayLinks = replayWindow.status !== "pending";
-  const nameReplayFilters = queryName
-    ? buildReplayFilters(replayWindow, edgeId, { deviceId, sourceAddr, qname: queryName })
+  const replayableQueryName = queryName && queryName !== "." ? queryName : undefined;
+  const nameReplayFilters = replayableQueryName
+    ? buildReplayFilters(replayWindow, edgeId, { deviceId, sourceAddr, qname: replayableQueryName })
     : undefined;
-  const domainReplayFilters = groupedDomain
-    ? buildReplayFilters(replayWindow, edgeId, { qname: groupedDomain })
-    : undefined;
+  const domainReplayFilters =
+    groupedDomain && groupedDomain !== "." ? buildReplayFilters(replayWindow, edgeId, { qname: groupedDomain }) : undefined;
   const clientReplayFilters =
     deviceId || sourceAddr ? buildReplayFilters(replayWindow, edgeId, { deviceId, sourceAddr }) : undefined;
   const rows = buildSecurityAlertFacts(detail, edges, d, edgeId, queryName, groupedDomain, flagged);
@@ -1374,16 +1630,24 @@ function SecurityAlertSection({
         }
       >
         <FactList rows={rows} />
-        {unrecordedAnswers != null && unrecordedAnswers > 0 && (
-          <Note title="Answers without retained query records">
-            <p>
-              {fmt(unrecordedAnswers)} matching {unrecordedAnswers === 1 ? "answer had" : "answers had"} no retained
-              query record at match time, so no specific client query record is linked for those occurrences.
-            </p>
-          </Note>
-        )}
+        <SecurityEvidenceRetentionNotes
+          alertKind={alert.kind}
+          evidenceRetained={evidenceRetained}
+          unrecordedAnswers={unrecordedAnswers}
+          keepsEvidence={keepsEvidence}
+        />
         <ResolutionNote kindInfo={kindInfo} />
       </Section>
+
+      <TrafficAlertPolicyActions
+        alert={alert}
+        exactName={rawQueryName}
+        groupedDomain={rawDomain}
+        flagged={flagged}
+      />
+
+      {alert.kind === "dnssec_bogus" && <DnssecBogusDetailsBlock alert={alert} flagged={flagged} go={go} />}
+      {alert.kind === "upstream_disagrees" && <UpstreamDisagreesDetailsBlock alert={alert} flagged={flagged} go={go} />}
 
       <Section title="Investigation links">
         {coverageState.status === "pending" && <p>Checking query log retention…</p>}
@@ -1465,16 +1729,8 @@ function SecurityAlertSection({
             icon={verifiedDevice.page === "clients" ? <Monitor size={16} /> : <Router size={16} />}
           />
         )}
-        {edgeId && (
-          <LinkRow
-            go={go}
-            page="unifi"
-            id={edgeId}
-            label={edgeName(edges, edgeId)}
-            meta={edge?.status?.online ? "Gateway · Online" : "Gateway · Offline"}
-            icon={<Router size={16} />}
-          />
-        )}
+        {edgeId && <GatewayRelatedRow edgeId={edgeId} edges={edges} showOnline go={go} />}
+        <TrafficAlertRelatedPolicyLinks alert={alert} go={go} />
         {alert.bundle && (
           <LinkRow
             go={go}
@@ -1518,16 +1774,7 @@ function AlertRelatedItems({
   if (!hasRelated) return null;
   return (
     <Section title="Related items">
-      {alert.edge && (
-        <LinkRow
-          go={go}
-          page="unifi"
-          id={alert.edge}
-          label={edgeName(edges, alert.edge)}
-          meta="Gateway"
-          icon={<Router size={16} />}
-        />
-      )}
+      {alert.edge && <GatewayRelatedRow edgeId={alert.edge} edges={edges} go={go} />}
       {alert.edge && networkId && <AlertNetworkLinkRow edgeId={alert.edge} networkId={networkId} go={go} />}
       {alert.bundle && (
         <LinkRow
@@ -1553,6 +1800,7 @@ function AlertRelatedItems({
         <LinkRow
           go={go}
           page="settings"
+          id="crosscheck"
           label="Independent DNS check settings"
           meta="Settings"
           icon={<ScrollText size={16} />}
@@ -1593,7 +1841,8 @@ function AlertRelatedItems({
         <LinkRow
           go={go}
           page="settings"
-          label="Safety settings"
+          id="safety"
+          label="Safety checks settings"
           meta="Settings"
           icon={<Settings size={16} />}
         />
@@ -1733,7 +1982,57 @@ function AlertKindBody({
   const a = detail.alert;
   switch (a.kind) {
     case "edge_activation_failed":
-      return <ActivationFailureSection alert={a} edges={edges} go={go} />;
+      return <ActivationFailureSection alert={a} history={detail.history} edges={edges} go={go} />;
+    case "feed_held":
+      return <FeedHeldAlertSection alert={a} kindInfo={kindInfo} go={go} />;
+    case "feed_rules_dropped":
+      return <FeedRulesDroppedSection alert={a} kindInfo={kindInfo} flagged={flagged} go={go} />;
+    case "feed_redirect_added":
+      return <FeedRedirectAddedSection alert={a} kindInfo={kindInfo} flagged={flagged} go={go} />;
+    case "broad_allow":
+    case "broad_block":
+      return <BroadRuleSection alert={a} kindInfo={kindInfo} flagged={flagged} go={go} />;
+    case "ui_auth_failures":
+      return <UiAuthFailuresSection alert={a} kindInfo={kindInfo} go={go} />;
+    case "edge_key_mismatch":
+      return <EdgeKeyMismatchSection alert={a} edges={edges} kindInfo={kindInfo} go={go} />;
+    case "upstream_invalid_spike":
+      return <UpstreamInvalidSpikeSection alert={a} edges={edges} kindInfo={kindInfo} go={go} />;
+    case "transition_false_allow":
+    case "transition_false_block":
+      return (
+        <TransitionFindingSection
+          alert={a}
+          edges={edges}
+          kindInfo={kindInfo}
+          keepsEvidence={keepsEvidence}
+          go={go}
+        />
+      );
+    case "feed_added":
+    case "feed_limit_reached":
+      return <FeedAddedSection alert={a} kindInfo={kindInfo} go={go} />;
+    case "bundle_build_failed":
+      return <BundleBuildFailedSection alert={a} kindInfo={kindInfo} go={go} />;
+    case "safety_finding":
+    case "allow_override":
+      return <SafetyFindingSection alert={a} kindInfo={kindInfo} flagged={flagged} go={go} />;
+    case "safety_check_incomplete":
+      return <SafetyCheckIncompleteSection alert={a} kindInfo={kindInfo} go={go} />;
+    case "bundle_guardrail":
+      return <BundleGuardrailSection alert={a} kindInfo={kindInfo} flagged={flagged} go={go} />;
+    case "dnssec_unavailable":
+      return <DnssecUnavailableSection alert={a} kindInfo={kindInfo} go={go} />;
+    case "crosscheck_paused":
+      return <CrosscheckPausedSection alert={a} kindInfo={kindInfo} flagged={flagged} go={go} />;
+    case "proxy_unreachable":
+    case "edge_proxy_unreachable":
+      return <ProxyUnreachableSection alert={a} edges={edges} kindInfo={kindInfo} go={go} />;
+    case "lanca_listener_other_root":
+      return <LanCaListenerAlertSection alert={a} edges={edges} kindInfo={kindInfo} go={go} />;
+    case "trust_store_certificate_expiring":
+    case "trust_store_certificate_expired":
+      return <TrustStoreExpirySection alert={a} kindInfo={kindInfo} go={go} />;
     case "dns_redirect_repaired":
     case "dns_redirect_exposure":
       return (
@@ -1773,18 +2072,8 @@ function AlertKindBody({
           <GenericAlertSummary alert={a} edges={edges} kindInfo={kindInfo} go={go} omitSteps />
         </>
       );
-    case "bundle_guardrail":
-      if (detailsObject(a.details).warning !== "cross_feed_cancellation") {
-        return <GenericAlertSummary alert={a} edges={edges} kindInfo={kindInfo} go={go} />;
-      }
-      return (
-        <>
-          <CrossFeedCancellations key={a.id} alert={a} />
-          <GenericAlertSummary alert={a} edges={edges} kindInfo={kindInfo} go={go} />
-        </>
-      );
     default:
-      if (SECURITY_TRAFFIC_KINDS.has(a.kind) || a.type === "security") {
+      if (SECURITY_TRAFFIC_KINDS.has(a.kind)) {
         return (
           <SecurityAlertSection
             detail={detail}
@@ -2006,7 +2295,7 @@ export function LiveAlertInspector({
   const edgesQuery = useEdges();
   const knownDevicesQuery = useKnownDevices();
   const kindsQuery = useAlertKinds();
-  const openAlertsQuery = useOpenAlerts();
+  const openAlertsQuery = useOpenAlertsPreview(100);
   const coverageQuery = useQuery({
     queryKey: qk.coverage,
     queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/coverage", { signal })),
@@ -2038,10 +2327,10 @@ export function LiveAlertInspector({
   const detailAlert = detailQuery.data?.alert;
   const kindInfo = detailAlert ? kindsQuery.data?.find((k) => k.kind === detailAlert.kind) : undefined;
   const flagged = useMemo(() => {
-    const list: Alert[] = [...(openAlertsQuery.data ?? [])];
+    const list: Alert[] = [...(openAlertsQuery.data?.items ?? [])];
     if (detailAlert) list.push(detailAlert);
     return flaggedDomainsOf(list);
-  }, [openAlertsQuery.data, detailAlert]);
+  }, [openAlertsQuery.data?.items, detailAlert]);
 
   let coverageState: ReplayCoverageState;
   if (coverageQuery.data) {
@@ -2067,7 +2356,7 @@ export function LiveAlertInspector({
         notify("Alert reopened");
       } else {
         await deleteMutation.mutateAsync(id);
-        go("alerts");
+        dismiss();
         notify("Alert deleted");
       }
     } catch (e) {
@@ -2112,29 +2401,43 @@ export function LiveAlertInspector({
   );
 }
 
-function matchesAlertSearch(alert: Alert, needle: string): boolean {
+function matchesAlertSearch(
+  alert: Alert,
+  needle: string,
+  kindTitle: string | undefined,
+  gatewayName: string | undefined,
+): boolean {
   if (!needle) return true;
   const rawNeedle = unfangDomain(needle);
   return [
     String(alert.id),
     alert.title,
     alert.kind,
+    kindTitle,
     alert.edge,
+    gatewayName,
     alert.bundle,
     alert.feed,
     alert.feed_provider,
     alert.area,
     alert.severity,
+    alert.type,
   ]
     .filter((v): v is string => typeof v === "string")
     .some((v) => v.toLowerCase().includes(rawNeedle));
 }
 
 type AlertStateFilter = "all" | "open" | "resolved";
+type AlertTypeFilter = "all" | "security" | "operational";
 type AlertAreaFilter = "all" | "health" | "lists" | "traffic";
 
 function asAlertState(value: string | undefined): AlertStateFilter {
   if (value === "open" || value === "resolved") return value;
+  return "all";
+}
+
+function asAlertTypeFilter(value: string | undefined): AlertTypeFilter {
+  if (value === "security" || value === "operational") return value;
   return "all";
 }
 
@@ -2150,19 +2453,23 @@ function asAlertAreaFilter(value: string | undefined): AlertAreaFilter {
 
 function AlertsFilterBar({
   stateFilter,
+  typeFilter,
   severityFilter,
   areaFilter,
   search,
   onStateChange,
+  onTypeChange,
   onSeverityChange,
   onAreaChange,
   onSearchChange,
 }: Readonly<{
   stateFilter: AlertStateFilter;
+  typeFilter: AlertTypeFilter;
   severityFilter: "all" | AlertSeverity;
   areaFilter: AlertAreaFilter;
   search: string;
   onStateChange: (v: AlertStateFilter) => void;
+  onTypeChange: (v: AlertTypeFilter) => void;
   onSeverityChange: (v: "all" | AlertSeverity) => void;
   onAreaChange: (v: AlertAreaFilter) => void;
   onSearchChange: (v: string) => void;
@@ -2178,6 +2485,16 @@ function AlertsFilterBar({
           { value: "resolved", label: "Resolved" },
         ]}
         onChange={(v) => onStateChange(v as AlertStateFilter)}
+      />
+      <Choice
+        label="Alert type"
+        value={typeFilter}
+        options={[
+          { value: "all", label: "All types" },
+          { value: "security", label: "Security" },
+          { value: "operational", label: "Operational" },
+        ]}
+        onChange={(v) => onTypeChange(v as AlertTypeFilter)}
       />
       <Choice
         label="Alert severity"
@@ -2208,12 +2525,35 @@ function AlertsFilterBar({
 
 function AlertCountsBar({
   counts,
+  isError,
+  error,
+  onRetry,
   stateFilter,
 }: Readonly<{
   counts: AlertCounts | undefined;
+  isError: boolean;
+  error: unknown;
+  onRetry: () => void;
   stateFilter: AlertStateFilter;
 }>) {
-  if (!counts) return null;
+  if (!counts) {
+    if (!isError) return null;
+    return (
+      <div className="log-gap">
+        <Note
+          severity="warning"
+          title="Exact alert counts unavailable"
+          action={
+            <button type="button" className="text-link" onClick={onRetry}>
+              Retry
+            </button>
+          }
+        >
+          <p>{errorMessage(error)}</p>
+        </Note>
+      </div>
+    );
+  }
   const crit = counts.by_severity.critical ?? 0;
   const warn = counts.by_severity.warning ?? 0;
   const info = counts.by_severity.info ?? 0;
@@ -2227,6 +2567,110 @@ function AlertCountsBar({
         {fmt(info)} info)
       </output>
     </div>
+  );
+}
+
+function alertListEmptyMessage(loadedCount: number, hasSearch: boolean, hasNextPage: boolean): string {
+  if (loadedCount === 0) return "No alerts.";
+  if (!hasSearch) return "No alerts.";
+  if (hasNextPage) {
+    return `No matching alerts in the ${fmt(loadedCount)} loaded alerts — load more to search older alerts.`;
+  }
+  return `No matching alerts in the ${fmt(loadedCount)} loaded alerts.`;
+}
+
+function alertListPagerSummary(
+  visibleCount: number,
+  loadedCount: number,
+  hasSearch: boolean,
+  hasNextPage: boolean,
+): string {
+  if (hasSearch) {
+    const suffix = hasNextPage ? " (load more to search further alerts)" : "";
+    return `Showing ${fmt(visibleCount)} of ${fmt(loadedCount)} loaded alerts${suffix}`;
+  }
+  const noun = visibleCount === 1 ? "alert" : "alerts";
+  const suffix = hasNextPage ? " (more available)" : "";
+  return `Showing ${fmt(visibleCount)} ${noun}${suffix}`;
+}
+
+function buildAlertFilter(
+  stateFilter: AlertStateFilter,
+  typeFilter: AlertTypeFilter,
+  severityFilter: "all" | AlertSeverity,
+  areaFilter: AlertAreaFilter,
+): AlertFilter {
+  const out: AlertFilter = {};
+  if (stateFilter !== "all") out.state = stateFilter;
+  if (typeFilter !== "all") out.type = typeFilter;
+  if (severityFilter !== "all") out.severity = severityFilter;
+  if (areaFilter !== "all") out.area = areaFilter;
+  return out;
+}
+
+function nextAlertFilters(
+  filters: LiveFilters | undefined,
+  key: "state" | "type" | "severity" | "area",
+  value: string,
+): LiveFilters | undefined {
+  const next: LiveFilters = { ...filters };
+  if (value === "all") Reflect.deleteProperty(next, key);
+  else next[key] = value;
+  return Object.keys(next).length > 0 ? next : undefined;
+}
+
+function indexKindTitles(kinds: readonly AlertKindView[] | undefined): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const k of kinds ?? []) map.set(k.kind, k.title);
+  return map;
+}
+
+function indexEdgeNames(edges: readonly EdgeView[] | undefined): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const e of edges ?? []) {
+    if (e.id && e.name) map.set(e.id, e.name);
+  }
+  return map;
+}
+
+function AlertListRow({
+  alert,
+  selected,
+  flagged,
+  edges,
+  rowLink,
+  selectRow,
+}: Readonly<{
+  alert: Alert;
+  selected: boolean;
+  flagged: ReadonlySet<string>;
+  edges: readonly EdgeView[] | undefined;
+  rowLink: (id: string) => LinkProps;
+  selectRow: (id: string) => void;
+}>) {
+  const sev = asSeverity(alert.severity);
+  const id = String(alert.id);
+  const open = alert.state === "open";
+  return (
+    <tr
+      aria-selected={selected || undefined}
+      onClick={(event) => {
+        if (shouldSelectLiveRow(event)) selectRow(id);
+      }}
+    >
+      <td>
+        <a className="row-link" {...rowLink(id)}>
+          <AlertIcon severity={sev} state={alert.state} size={16} />
+          <span>{displayText(alert.title, flagged)}</span>
+        </a>
+      </td>
+      <td>
+        <State tone={open ? "amber" : "green"}>{alertStateLabel(open, alert.resolved_by_hand, true)}</State>
+      </td>
+      <td className="col-secondary">{fmt(alert.count)}</td>
+      <td className="col-secondary">{edgeName(edges, alert.edge)}</td>
+      <td>{relativeTime(alert.last_seen, undefined, { inline: true })}</td>
+    </tr>
   );
 }
 
@@ -2246,68 +2690,70 @@ export function LiveAlertsPage({
   onRouteChange: (patch: { search?: string; filters?: LiveFilters }) => void;
 }>) {
   const stateFilter = asAlertState(filters?.state);
+  const typeFilter = asAlertTypeFilter(filters?.type);
   const severityFilter = asAlertSeverityFilter(filters?.severity);
   const areaFilter = asAlertAreaFilter(filters?.area);
 
-  function setFilterKey(key: "state" | "severity" | "area", value: string) {
-    const next: LiveFilters = { ...filters };
-    if (value === "all") Reflect.deleteProperty(next, key);
-    else next[key] = value;
-    onRouteChange({ filters: Object.keys(next).length > 0 ? next : undefined });
+  function setFilterKey(key: "state" | "type" | "severity" | "area", value: string) {
+    onRouteChange({ filters: nextAlertFilters(filters, key, value) });
   }
 
   const filter = useMemo<AlertFilter>(
-    () => ({
-      ...(stateFilter !== "all" ? { state: stateFilter } : {}),
-      ...(severityFilter !== "all" ? { severity: severityFilter } : {}),
-      ...(areaFilter !== "all" ? { area: areaFilter } : {}),
-    }),
-    [stateFilter, severityFilter, areaFilter],
+    () => buildAlertFilter(stateFilter, typeFilter, severityFilter, areaFilter),
+    [stateFilter, typeFilter, severityFilter, areaFilter],
   );
 
   const alertsQuery = useAlerts(filter);
-  const openAlertsQuery = useOpenAlerts();
+  const openAlertsQuery = useOpenAlertsPreview(100);
   const edgesQuery = useEdges();
+  const kindsQuery = useAlertKinds();
   const countsState = stateFilter === "all" ? undefined : stateFilter;
-  const countsQuery = useQuery({
-    queryKey: [...qk.alertCounts, countsState ?? "all"],
-    queryFn: ({ signal }) =>
-      unwrap(
-        client.GET("/api/ui/v1/alerts/counts", {
-          params: { query: countsState ? { state: countsState } : {} },
-          signal,
-        }),
-      ),
-    retry: false,
-  });
+  const countsQuery = useAlertCounts(countsState);
 
   const allItems = useMemo(() => alertsQuery.data?.pages.flatMap((p) => p.items) ?? [], [alertsQuery.data]);
+  const kindTitleByKind = useMemo(() => indexKindTitles(kindsQuery.data), [kindsQuery.data]);
+  const edgeNameById = useMemo(() => indexEdgeNames(edgesQuery.data), [edgesQuery.data]);
   // Keep flagged domains from open alerts even when the list is filtered to another area/state.
   const flagged = useMemo(
-    () => flaggedDomainsOf([...(openAlertsQuery.data ?? []), ...allItems]),
-    [openAlertsQuery.data, allItems],
+    () => flaggedDomainsOf([...(openAlertsQuery.data?.items ?? []), ...allItems]),
+    [openAlertsQuery.data?.items, allItems],
   );
   const needle = search.trim().toLowerCase();
-  const visible = useMemo(() => allItems.filter((a) => matchesAlertSearch(a, needle)), [allItems, needle]);
+  const visible = useMemo(
+    () =>
+      allItems.filter((a) =>
+        matchesAlertSearch(a, needle, kindTitleByKind.get(a.kind), a.edge ? edgeNameById.get(a.edge) : undefined),
+      ),
+    [allItems, needle, kindTitleByKind, edgeNameById],
+  );
 
-  const emptyMessage = allItems.length > 0 ? "No matching alerts in loaded pages." : "No alerts.";
-  const pagerSuffix = alertsQuery.hasNextPage ? " (more available)" : "";
-  const alertNoun = visible.length === 1 ? "alert" : "alerts";
+  const hasSearch = needle.length > 0;
+  const emptyMessage = alertListEmptyMessage(allItems.length, hasSearch, alertsQuery.hasNextPage);
+  const pagerSummary = alertListPagerSummary(visible.length, allItems.length, hasSearch, alertsQuery.hasNextPage);
+  const showEmpty = !alertsQuery.isPending && !alertsQuery.error && visible.length === 0;
 
   return (
     <>
       <AlertsFilterBar
         stateFilter={stateFilter}
+        typeFilter={typeFilter}
         severityFilter={severityFilter}
         areaFilter={areaFilter}
         search={search}
         onStateChange={(v) => setFilterKey("state", v)}
+        onTypeChange={(v) => setFilterKey("type", v)}
         onSeverityChange={(v) => setFilterKey("severity", v)}
         onAreaChange={(v) => setFilterKey("area", v)}
         onSearchChange={(next) => onRouteChange({ search: next })}
       />
 
-      <AlertCountsBar counts={countsQuery.data} stateFilter={stateFilter} />
+      <AlertCountsBar
+        counts={countsQuery.data}
+        isError={countsQuery.isError}
+        error={countsQuery.error}
+        onRetry={() => void countsQuery.refetch()}
+        stateFilter={stateFilter}
+      />
 
       {alertsQuery.error && (
         <div className="log-gap" role="alert">
@@ -2334,47 +2780,25 @@ export function LiveAlertsPage({
             </tr>
           </thead>
           <tbody>
-            {visible.map((a) => {
-              const sev = asSeverity(a.severity);
-              const id = String(a.id);
-              return (
-                <tr
-                  key={a.id}
-                  aria-selected={selectedId === id || undefined}
-                  onClick={(event) => {
-                    if (shouldSelectLiveRow(event)) selectRow(id);
-                  }}
-                >
-                  <td>
-                    <a className="row-link" {...rowLink(id)}>
-                      <AlertIcon severity={sev} state={a.state} size={16} />
-                      <span>{displayText(a.title, flagged)}</span>
-                    </a>
-                  </td>
-                  <td>
-                    <State tone={a.state === "open" ? "amber" : "green"}>
-                      {alertStateLabel(a.state === "open", a.resolved_by_hand, true)}
-                    </State>
-                  </td>
-                  <td className="col-secondary">{fmt(a.count)}</td>
-                  <td className="col-secondary">{edgeName(edgesQuery.data, a.edge)}</td>
-                  <td>{relativeTime(a.last_seen, undefined, { inline: true })}</td>
-                </tr>
-              );
-            })}
+            {visible.map((a) => (
+              <AlertListRow
+                key={a.id}
+                alert={a}
+                selected={selectedId === String(a.id)}
+                flagged={flagged}
+                edges={edgesQuery.data}
+                rowLink={rowLink}
+                selectRow={selectRow}
+              />
+            ))}
           </tbody>
         </table>
-        {!alertsQuery.isPending && !alertsQuery.error && visible.length === 0 && (
-          <p className="log-empty">{emptyMessage}</p>
-        )}
+        {showEmpty && <p className="log-empty">{emptyMessage}</p>}
         {alertsQuery.isPending && <p className="log-empty">Loading alerts…</p>}
       </div>
 
       <footer className="live-pager">
-        <output>
-          Showing {fmt(visible.length)} {alertNoun}
-          {pagerSuffix}
-        </output>
+        <output>{pagerSummary}</output>
         <div className="live-banner-actions">
           {alertsQuery.hasNextPage && (
             <button

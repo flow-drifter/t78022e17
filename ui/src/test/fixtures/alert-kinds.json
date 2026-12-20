@@ -452,9 +452,9 @@
    "series": "mem_available",
    "measures": "the edge's MemAvailable",
    "direction": "below",
-   "value": 536870912.0,
+   "value": 536870912,
    "unit": "bytes",
-   "recovers_at": 570425344.0,
+   "recovers_at": 570425344,
    "source": "fixed"
   },
   "resolves": {
@@ -1043,7 +1043,7 @@
  {
   "kind": "edge_unifi_assignment",
   "title": "Edge refuses UniFi-assigned access",
-  "description": "An edge has no UniFi assignment it can apply: none yet, its lease expired (no complete read of its controller within the maximum age), or its clock isn't synchronised so the lease can't be checked. It refuses integrated access until one applies; it never falls back to broader permissions.",
+  "description": "An edge has no UniFi assignment it can apply: none yet, its lease expired (no complete read of its controller within the maximum age), or its clock isn't synchronised so the lease can't be checked. It refuses DNS until one applies; it never falls back to broader permissions.",
   "area": "health",
   "type": "operational",
   "delay": {
@@ -1067,8 +1067,8 @@
  },
  {
   "kind": "edge_unifi_nat",
-  "title": "UniFi DNS redirect needs attention",
-  "description": "An edge's port-53 NAT work on its controller for a network's DNS redirection didn't reach its goal: an administrator's rule handles the same traffic (Picket writes nothing), a rule Picket owns couldn't be removed yet, or a write failed or wasn't confirmed by a read-back. The key says which; the detail names the intents. A redirect counts as protection only once the network's edge proves it.",
+  "title": "UniFi DNS redirect or firewall policy needs attention",
+  "description": "An edge's UniFi DNS redirection or managed DNS/DoT/DoH block firewall policy work didn't reach its goal: an administrator's NAT rule handles the same traffic (Picket writes nothing), a rule couldn't be removed yet, a write or ordering check failed, UniFi DPI is disabled, zone-based firewall policies are unavailable, or untracked PicketEdge: resources were found. The key says which; the detail names the intents or error.",
   "area": "health",
   "type": "operational",
   "delay": {
@@ -1093,7 +1093,7 @@
  {
   "kind": "edge_unifi_controller",
   "title": "UniFi controller request failed",
-  "description": "An edge's request to its UniFi controller failed: unreachable, an untrusted certificate, a key without permission, an endpoint this release can't read, or a controller with more than one site (`multi_site_unsupported`: only single-site controllers are supported). The detail names the error. The last complete snapshot stays in force until it expires.",
+  "description": "An edge's request to its UniFi controller failed: unreachable, an untrusted certificate, an API key that was refused or can only read (`unauthorized`, `forbidden`: set a new key of an admin), an endpoint this release can't read, or a controller with more than one site (`multi_site_unsupported`: only single-site controllers are supported). The detail names the error. The last complete snapshot stays in force until it expires.",
   "area": "health",
   "type": "operational",
   "delay": {
@@ -1193,7 +1193,7 @@
  {
   "kind": "unifi_snapshot_expired",
   "title": "UniFi snapshot expired",
-  "description": "An edge's last complete read of its controller is older than the maximum age (or there is none): its assignment has expired and it refuses integrated access.",
+  "description": "An edge's last complete read of its controller is older than the maximum age (or there is none): its assignment has expired and it refuses DNS.",
   "area": "health",
   "type": "operational",
   "delay": {
@@ -1218,7 +1218,7 @@
  {
   "kind": "unifi_profile_object",
   "title": "UniFi group or tag needs attention",
-  "description": "A client group or device tag on an edge's controller has one of Picket's name prefixes (Picket:Default: or Picket:Allow:) but not exactly a profile's ID after it, so Picket leaves it alone; or Picket couldn't create, merge or delete one of its own. The detail says which.",
+  "description": "A client group or device tag on an edge's controller has one of Picket's name prefixes (Picket:Default: or Picket:Allow:) but not exactly a profile's ID (or Picket:Default:none) after it, so Picket leaves it alone; or Picket couldn't create, merge or delete one of its own. The detail says which.",
   "area": "health",
   "type": "operational",
   "delay": {
@@ -1361,6 +1361,106 @@
    "how": "condition",
    "condition": "ap_guard_deploy_failed",
    "when": "Resolved when the edge's hello or heartbeat no longer reports the condition."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "guard_missing",
+  "title": "Picket Guard not installed",
+  "description": "An edge confirmed locally that Picket Guard is not installed on the gateway.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised when the edge's independent local check confirms Picket Guard is absent."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": null,
+   "when": "Resolved when Picket Guard installation is verified on the gateway or the gateway is removed."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "network_cleanup_failed",
+  "title": "Obsolete UniFi redirect cleanup failed",
+  "description": "An edge could not remove an obsolete Picket-owned UniFi DNS redirect rule after a network was deleted or unassigned.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised when a controller cleanup write or verification fails."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": null,
+   "when": "Resolved when the obsolete rule is verified removed, dismissed, or the edge is removed."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "dns_redirect_repaired",
+  "title": "DNS redirect restored with uninterrupted protection",
+  "description": "An unexpected DNS redirect gap was repaired and verified while UniFi gateway firewall policies blocked direct DNS throughout the repair.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Recorded when full repair and uninterrupted gateway firewall protection are verified."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": null,
+   "when": "Cleared automatically once uninterrupted protection is verified."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "dns_redirect_exposure",
+  "title": "Possible DNS exposure during redirect gap",
+  "description": "A managed DNS redirect was missing or unverified without confirmed uninterrupted gateway firewall protection. Review UniFi logs for the affected interval before resolving.",
+  "area": "health",
+  "type": "security",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised when an unexpected redirect gap had confirmed or possible DNS exposure."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "by_hand",
+   "condition": null,
+   "when": null
   },
   "from_query_records": false,
   "keeps_evidence": false
@@ -1685,7 +1785,7 @@
    "series": null,
    "measures": "the bundle's hot part against its memory budget (hot_max_mib, or the edge's budget)",
    "direction": "above",
-   "value": 1.0,
+   "value": 1,
    "unit": "ratio",
    "recovers_at": null,
    "source": "fixed"
@@ -1827,6 +1927,31 @@
    "how": "event",
    "condition": null,
    "when": "Resolved by a later build of the bundle that no longer finds it, or when what it found leaves the bundle or the bundle is deleted."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
+  "kind": "safety_check_incomplete",
+  "title": "Safety check could not run",
+  "description": "A reference or allow bundle passed the safety checker's in-memory limit, so checks against it were skipped.",
+  "area": "lists",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised when a safety check skips a bundle that exceeds the matcher limit."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "event",
+   "condition": null,
+   "when": "Resolved when a later check loads the bundle, or when the bundle is no longer used by safety checks."
   },
   "from_query_records": false,
   "keeps_evidence": false
@@ -2176,7 +2301,7 @@
    "series": "core_disk_free",
    "measures": "free space on the data directory's filesystem",
    "direction": "below",
-   "value": 84436257177.0,
+   "value": 84436257177,
    "unit": "bytes",
    "recovers_at": null,
    "source": "disk_size"
@@ -2209,7 +2334,7 @@
    "series": "evidence_bytes",
    "measures": "the bytes alert evidence uses",
    "direction": "above",
-   "value": 134217728.0,
+   "value": 134217728,
    "unit": "bytes",
    "recovers_at": null,
    "source": "settings.alerts.evidence_total_mib"

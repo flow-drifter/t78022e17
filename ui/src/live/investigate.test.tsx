@@ -698,7 +698,7 @@ describe("live alert evidence, snapshot export, defanging, replay, and correlati
     openSocket();
 
     // Title is defanged for display.
-    expect(await screen.findByText(/Family tablet blocked malware\[\.\]example/)).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: /Family tablet blocked malware\[\.\]example/ })).toBeInTheDocument();
 
     // Replay link carries exact verified edge, device_id, raw qname, and usable non-empty [from, to) around equal first_seen/last_seen.
     const replayLink = screen.getByRole("link", { name: /Open in Queries · malware\[\.\]example/i });

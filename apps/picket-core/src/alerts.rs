@@ -539,6 +539,73 @@ fn edge_sets(spec: &RaiseSpec, param: &str) -> (String, bool) {
     }
 }
 
+const STATE_RANK_SQL: &str = "CASE state WHEN 'open' THEN 0 ELSE 1 END";
+const SEVERITY_RANK_SQL: &str = "CASE severity WHEN 'critical' THEN 0 WHEN 'warning' THEN 1 ELSE 2 END";
+
+fn state_rank(state: AlertState) -> i64 {
+    match state {
+        AlertState::Open => 0,
+        AlertState::Resolved => 1,
+    }
+}
+
+fn severity_rank(severity: Severity) -> i64 {
+    match severity {
+        Severity::Critical => 0,
+        Severity::Warning => 1,
+        Severity::Info => 2,
+    }
+}
+
+/// Keyset cursor matching [`Alerts::list`] ordering: open before resolved, then severity
+/// (`critical`, `warning`, `info`), then newest `last_seen`, then highest `id`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AlertCursor {
+    pub state_rank: i64,
+    pub severity_rank: i64,
+    pub last_seen: String,
+    pub id: i64,
+}
+
+impl AlertCursor {
+    pub fn of(alert: &Alert) -> Self {
+        Self {
+            state_rank: state_rank(alert.state),
+            severity_rank: severity_rank(alert.severity),
+            last_seen: alert.last_seen.clone(),
+            id: alert.id,
+        }
+    }
+
+    pub fn encode(&self) -> String {
+        format!(
+            "{}|{}|{}|{}",
+            self.state_rank, self.severity_rank, self.last_seen, self.id
+        )
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        let mut parts = raw.split('|');
+        let state_rank = parts.next()?.parse::<i64>().ok()?;
+        let severity_rank = parts.next()?.parse::<i64>().ok()?;
+        let last_seen = parts.next()?;
+        let id = parts.next()?.parse::<i64>().ok()?;
+        if parts.next().is_some()
+            || !(0..=1).contains(&state_rank)
+            || !(0..=2).contains(&severity_rank)
+            || last_seen.is_empty()
+        {
+            return None;
+        }
+        Some(Self {
+            state_rank,
+            severity_rank,
+            last_seen: last_seen.to_string(),
+            id,
+        })
+    }
+}
+
 impl Alerts {
     /// Now, by the alerts' clock.
     pub fn now_ts(&self) -> String {
@@ -1501,11 +1568,12 @@ impl Alerts {
             .await
     }
 
-    /// Lists alerts newest first (`last_seen`, then id), after the cursor.
+    /// Lists alerts open first, then by severity (`critical`, `warning`, `info`), then newest
+    /// `last_seen` and highest `id`, after the cursor.
     pub async fn list(
         &self,
         f: AlertFilter,
-        after: Option<(String, i64)>,
+        after: Option<AlertCursor>,
         limit: usize,
     ) -> CoreResult<Vec<Alert>> {
         self.db
@@ -1550,18 +1618,22 @@ impl Alerts {
                         args.len()
                     ));
                 }
-                if let Some((ls, id)) = after {
-                    args.push(Box::new(ls));
-                    let a = args.len();
-                    args.push(Box::new(id));
-                    let b = args.len();
+                if let Some(cur) = after {
+                    args.push(Box::new(cur.state_rank));
+                    let sr = args.len();
+                    args.push(Box::new(cur.severity_rank));
+                    let vr = args.len();
+                    args.push(Box::new(cur.last_seen));
+                    let ls = args.len();
+                    args.push(Box::new(cur.id));
+                    let id = args.len();
                     sql.push_str(&format!(
-                        " AND (last_seen < ?{a} OR (last_seen = ?{a} AND id < ?{b}))"
+                        " AND (({STATE_RANK_SQL}) > ?{sr} OR (({STATE_RANK_SQL}) = ?{sr} AND (({SEVERITY_RANK_SQL}) > ?{vr} OR (({SEVERITY_RANK_SQL}) = ?{vr} AND (last_seen < ?{ls} OR (last_seen = ?{ls} AND id < ?{id}))))))"
                     ));
                 }
                 args.push(Box::new(limit));
                 sql.push_str(&format!(
-                    " ORDER BY last_seen DESC, id DESC LIMIT ?{}",
+                    " ORDER BY {STATE_RANK_SQL} ASC, {SEVERITY_RANK_SQL} ASC, last_seen DESC, id DESC LIMIT ?{}",
                     args.len()
                 ));
                 let mut st = c.prepare(&sql)?;
@@ -2076,13 +2148,83 @@ mod tests {
                     alert_type: Some(AlertType::Security),
                     ..Default::default()
                 },
-                Some((last.last_seen.clone(), last.id)),
+                Some(AlertCursor::of(last)),
                 10,
             )
             .await
             .unwrap();
         assert_eq!(rest.len(), 2);
         assert!(rest.iter().all(|x| !sec.iter().any(|y| y.id == x.id)));
+    }
+
+    #[tokio::test]
+    async fn list_orders_open_first_then_severity_across_pages() {
+        let (_d, a, _rx) = engine();
+        // Raise resolved critical AFTER open info so timestamp order disagrees with priority order.
+        a.raise(RaiseSpec::new(
+            "feed_added",
+            Severity::Info,
+            "open-info",
+            "open info",
+            Value::Null,
+        ))
+        .await
+        .unwrap();
+        a.raise(RaiseSpec::new(
+            "feed_held",
+            Severity::Warning,
+            "open-warn",
+            "open warn",
+            Value::Null,
+        ))
+        .await
+        .unwrap();
+        a.raise(RaiseSpec::new(
+            "edge_key_mismatch",
+            Severity::Critical,
+            "open-crit",
+            "open crit",
+            Value::Null,
+        ))
+        .await
+        .unwrap();
+        let res_info = a
+            .raise(RaiseSpec::new(
+                "feed_added",
+                Severity::Info,
+                "res-info",
+                "res info",
+                Value::Null,
+            ))
+            .await
+            .unwrap();
+        a.resolve_id(res_info.id).await.unwrap();
+        let res_crit = a
+            .raise(RaiseSpec::new(
+                "edge_key_mismatch",
+                Severity::Critical,
+                "res-crit",
+                "res crit",
+                Value::Null,
+            ))
+            .await
+            .unwrap();
+        a.resolve_id(res_crit.id).await.unwrap();
+
+        let mut cursor = None;
+        let mut collected = Vec::new();
+        loop {
+            let page = a.list(AlertFilter::default(), cursor, 2).await.unwrap();
+            if page.is_empty() {
+                break;
+            }
+            cursor = page.last().map(AlertCursor::of);
+            collected.extend(page.into_iter().map(|al| al.dedupe_key));
+        }
+        assert_eq!(
+            collected,
+            vec!["open-crit", "open-warn", "open-info", "res-crit", "res-info"]
+        );
     }
 
     #[tokio::test]

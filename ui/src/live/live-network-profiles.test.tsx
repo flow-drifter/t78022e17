@@ -145,7 +145,7 @@ describe("live console #997 and #998 flows", () => {
     fireEvent.click(screen.getByRole("link", { name: /Home gateway/i }));
     expect(await screen.findByText("Picket Guard · Not installed")).toBeInTheDocument();
     expect(screen.getByText("192.168.1.1:5353")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /Open alert/i })).toHaveAttribute("href", "/alerts/42");
+    expect(await screen.findByRole("link", { name: /Open alert/i })).toHaveAttribute("href", "/alerts/42");
     expect(api.calls.some((c) => c.path === "/edges/e1/status")).toBe(true);
   });
 

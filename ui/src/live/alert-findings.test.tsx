@@ -1,0 +1,704 @@
+import { cleanup, render, screen, within } from "@testing-library/react";
+import { afterEach, describe, expect, it } from "vitest";
+import openapi from "@/api/openapi.json";
+import type { AlertDetail } from "@/api/types";
+import alertKindsFixture from "@/test/fixtures/alert-kinds.json";
+import { makeQueryClient } from "@/lib/query-client";
+import { mockApi } from "@/test/mock-api";
+import { LiveApp } from "./app";
+
+afterEach(cleanup);
+
+function renderLive(path: string) {
+  window.history.replaceState(null, "", path);
+  const qc = makeQueryClient({ retry: false });
+  return { qc, ...render(<LiveApp queryClient={qc} />) };
+}
+
+function makeDetail(overrides: Partial<AlertDetail["alert"]>): AlertDetail {
+  const alert: AlertDetail["alert"] = {
+    id: 100,
+    dedupe_key: `${overrides.kind ?? "ui_auth_failures"}:test`,
+    kind: "ui_auth_failures",
+    title: "Test alert",
+    severity: "warning",
+    type: "security",
+    area: "health",
+    edge: null,
+    bundle: null,
+    feed: null,
+    feed_provider: null,
+    first_seen: "2026-12-19T09:00:00Z",
+    last_seen: "2026-12-19T10:00:00Z",
+    count: 3,
+    state: "open",
+    resolved_by_hand: false,
+    details: {},
+    ...overrides,
+  };
+  return {
+    alert,
+    history: [{ at: "2026-12-19T09:00:00Z", change: "raised", detail: null }],
+    history_dropped: 0,
+  };
+}
+
+describe("Alert catalogue fixture sync (#1332 check 2)", () => {
+  it("matches the OpenAPI alert kind enum with all 92 kinds", () => {
+    const params = openapi.paths["/api/ui/v1/alerts"].get.parameters;
+    const kindParam = params.find((p) => "name" in p && p.name === "kind");
+    const enumKinds =
+      kindParam && "schema" in kindParam && "enum" in kindParam.schema
+        ? [...(kindParam.schema.enum as string[])].sort((a, b) => a.localeCompare(b))
+        : [];
+    const fixtureKinds = alertKindsFixture.map((k) => k.kind).sort((a, b) => a.localeCompare(b));
+    expect(fixtureKinds).toEqual(enumKinds);
+    expect(fixtureKinds).toHaveLength(92);
+    for (const expected of [
+      "guard_missing",
+      "network_cleanup_failed",
+      "dns_redirect_repaired",
+      "dns_redirect_exposure",
+      "safety_check_incomplete",
+    ]) {
+      expect(fixtureKinds).toContain(expected);
+    }
+  });
+});
+
+describe("Non-traffic security findings (#1203)", () => {
+  it("renders feed_rules_dropped with option counts, escaped samples, and feed policy link without query replay", async () => {
+    const detail = makeDetail({
+      id: 101,
+      kind: "feed_rules_dropped",
+      type: "security",
+      area: "lists",
+      feed: "f-community",
+      feed_provider: "p-main",
+      title: "Feed Community: rules its rule_policy drops",
+      details: {
+        run: 19,
+        new_by_option: { redirects: 4, client_rules: 2 },
+        samples: [{ line_no: 14, option: "redirects", text: "0.0.0.0 evil.example\u0007" }],
+      },
+    });
+
+    mockApi([
+      { method: "GET", path: "/alerts", body: { items: [detail.alert], next_cursor: null } },
+      { method: "GET", path: "/alerts/101", body: detail },
+      { method: "GET", path: "/feeds", body: { items: [{ id: "f-community", name: "Community Blocklist" }], next_cursor: null } },
+      { method: "GET", path: "/feed-providers", body: { items: [{ id: "p-main", name: "Main Provider" }], next_cursor: null } },
+    ]);
+
+    renderLive("/alerts/101");
+
+    expect(await screen.findByText("Rules dropped by feed policy")).toBeInTheDocument();
+    expect(screen.getByText("#19")).toBeInTheDocument();
+    expect(screen.getByText("4 dropped")).toBeInTheDocument();
+    expect(screen.getByText("2 dropped")).toBeInTheDocument();
+    expect(screen.getByText(/Line 14 · Redirects · 0\.0\.0\.0 evil\.example\\x07/)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Community Blocklist.*Feed policy/i })).toHaveAttribute(
+      "href",
+      "/feeds/f-community/settings",
+    );
+    expect(screen.getByRole("link", { name: /Main Provider.*Feed provider/i })).toHaveAttribute(
+      "href",
+      "/providers/p-main",
+    );
+    expect(screen.queryByText("Investigation links")).not.toBeInTheDocument();
+  });
+
+  it("renders ui_auth_failures, feed_redirect_added, edge_key_mismatch, broad_allow, upstream_invalid_spike, and transition_false_allow", async () => {
+    const authDetail = makeDetail({
+      id: 102,
+      kind: "ui_auth_failures",
+      type: "security",
+      area: "health",
+      title: "Repeated failed UI sign-ins from 198.51.100.4",
+      details: { ip: "198.51.100.4", failures: 10, window: "10m" },
+    });
+    const keyDetail = makeDetail({
+      id: 103,
+      kind: "edge_key_mismatch",
+      type: "security",
+      area: "health",
+      severity: "critical",
+      edge: "e-home",
+      title: "A key that isn't edge Home gateway's claims its name",
+      details: { edge: "e-home", claimed_name: "Home gateway", key: "SHA256:abcd", addr: "192.0.2.88" },
+    });
+    const transitionDetail = makeDetail({
+      id: 104,
+      kind: "transition_false_allow",
+      type: "security",
+      area: "health",
+      edge: "e-home",
+      title: "Edge Home gateway: 2 false allow(s) during activation transition",
+      details: {
+        edge: "e-home",
+        window_kind: "activation",
+        close_reason: "confirmed",
+        checked: 50,
+        determined: 48,
+        indeterminate: 2,
+        false_allows: 2,
+      },
+    });
+
+    mockApi([
+      { method: "GET", path: "/alerts", body: { items: [authDetail.alert, keyDetail.alert, transitionDetail.alert], next_cursor: null } },
+      { method: "GET", path: "/alerts/102", body: authDetail },
+      { method: "GET", path: "/alerts/103", body: keyDetail },
+      { method: "GET", path: "/alerts/104", body: transitionDetail },
+      {
+        method: "GET",
+        path: "/edges",
+        body: {
+          items: [
+            {
+              id: "e-home",
+              name: "Home gateway",
+              status: { edge: "e-home", online: true, last_seen: "2026-12-19T10:00:00Z", conditions: [] },
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+    ]);
+
+    renderLive("/alerts/102");
+    expect(await screen.findByText("Repeated UI sign-in failures")).toBeInTheDocument();
+    expect(screen.getByText("198.51.100.4")).toBeInTheDocument();
+    expect(screen.getByText("10m")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Administration · Password & sessions/i })).toHaveAttribute("href", "/admin");
+    expect(screen.queryByText("Investigation links")).not.toBeInTheDocument();
+
+    cleanup();
+    renderLive("/alerts/103");
+    expect(await screen.findByText("Gateway key mismatch")).toBeInTheDocument();
+    expect(screen.getByText("SHA256:abcd")).toBeInTheDocument();
+    expect(screen.getByText("192.0.2.88")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Home gateway.*Gateway · Online/i })).toHaveAttribute("href", "/unifi/e-home");
+
+    cleanup();
+    renderLive("/alerts/104");
+    expect(await screen.findByText("False allows during activation transition")).toBeInTheDocument();
+    expect(screen.getByText("50")).toBeInTheDocument();
+    expect(screen.getByText(/available in the Recorded evidence tab/i)).toBeInTheDocument();
+  });
+});
+
+describe("LAN CA and trust store findings (#1203)", () => {
+  it("renders lanca_listener_other_root with listeners, root, unsynchronised clock, guidance, and LAN CA link", async () => {
+    const detail = makeDetail({
+      id: 110,
+      kind: "lanca_listener_other_root",
+      type: "operational",
+      area: "health",
+      edge: "e-home",
+      title: "Edge Home gateway serves listener certificates from another LAN CA root",
+      details: {
+        edge: "e-home",
+        current_root: "SHA256:root-now",
+        clock_synced: false,
+        listeners: [
+          { listener: "dot-lan", state: "other_root", root: "SHA256:root-old" },
+          { listener: "doh-lan", state: "none", root: null },
+        ],
+        hint: "Check that core's clock is synchronised.",
+      },
+    });
+
+    mockApi([
+      { method: "GET", path: "/alerts", body: { items: [detail.alert], next_cursor: null } },
+      { method: "GET", path: "/alerts/110", body: detail },
+      {
+        method: "GET",
+        path: "/edges",
+        body: {
+          items: [
+            {
+              id: "e-home",
+              name: "Home gateway",
+              status: { edge: "e-home", online: true, last_seen: "2026-12-19T10:00:00Z", conditions: [] },
+            },
+          ],
+          next_cursor: null,
+        },
+      },
+    ]);
+
+    renderLive("/alerts/110");
+
+    expect(await screen.findByText("LAN CA listener certificates")).toBeInTheDocument();
+    expect(screen.getByText("SHA256:root-now")).toBeInTheDocument();
+    expect(screen.getByText(/Not synchronised/i)).toBeInTheDocument();
+    expect(screen.getByText("dot-lan")).toBeInTheDocument();
+    expect(screen.getByText("SHA256:root-old")).toBeInTheDocument();
+    expect(screen.getByText("doh-lan")).toBeInTheDocument();
+    expect(screen.getByText(/No LAN CA certificate/i)).toBeInTheDocument();
+    expect(screen.getByText("Check that core's clock is synchronised.")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /LAN CA.*Certificate authority/i })).toHaveAttribute("href", "/ca");
+  });
+
+  it("renders trust store expiry with linked, deleted, and missing store fallbacks", async () => {
+    const activeStore = makeDetail({
+      id: 111,
+      kind: "trust_store_certificate_expired",
+      type: "operational",
+      area: "health",
+      severity: "critical",
+      title: "Trust store Corp CA: certificate CN=Corp Root expired",
+      details: {
+        trust_store: "corp-ca",
+        trust_store_name: "Corp CA",
+        subject: "CN=Corp Root",
+        issuer: "CN=Corp Root",
+        not_after: "2026-12-01T00:00:00Z",
+        fingerprint: "SHA256:beef",
+        used_by: [
+          { kind: "upstream", id: "corp-dot", name: "Corp DoT" },
+          { kind: "unifi_controller", id: "e-home", name: "Home gateway" },
+        ],
+      },
+    });
+    const deletedStore = makeDetail({
+      id: 112,
+      kind: "trust_store_certificate_expiring",
+      type: "operational",
+      area: "health",
+      title: "Trust store Old CA: certificate expires soon",
+      details: {
+        trust_store: "old-ca",
+        trust_store_name: "Old CA",
+        subject: "CN=Old Root",
+        not_after: "2027-01-05T00:00:00Z",
+        used_by: [{ kind: "upstream", id: "old", name: null }],
+      },
+    });
+    const missingStore = makeDetail({
+      id: 113,
+      kind: "trust_store_certificate_expiring",
+      type: "operational",
+      area: "health",
+      title: "Trust store certificate expires soon",
+      details: { subject: "CN=Unknown" },
+    });
+
+    mockApi([
+      { method: "GET", path: "/alerts", body: { items: [activeStore.alert, deletedStore.alert, missingStore.alert], next_cursor: null } },
+      { method: "GET", path: "/alerts/111", body: activeStore },
+      { method: "GET", path: "/alerts/112", body: deletedStore },
+      { method: "GET", path: "/alerts/113", body: missingStore },
+      { method: "GET", path: "/trust-stores", body: { items: [{ id: "corp-ca", name: "Corp CA" }], next_cursor: null } },
+    ]);
+
+    renderLive("/alerts/111");
+    expect(await screen.findByText("Trust store certificate expired")).toBeInTheDocument();
+    expect(screen.getAllByText("CN=Corp Root").length).toBeGreaterThan(0);
+    expect(screen.getByText("Corp DoT (upstream)")).toBeInTheDocument();
+    expect(screen.getByText("Home gateway (unifi controller)")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Corp CA.*Trust store/i })).toHaveAttribute("href", "/stores/corp-ca");
+
+    cleanup();
+    const deletedStoreView = renderLive("/alerts/112");
+    expect(await screen.findByText(/This trust store is no longer present in Picket/i)).toBeInTheDocument();
+    expect(deletedStoreView.container.querySelector('.inspector a[href^="/stores/"]')).toBeNull();
+
+    cleanup();
+    renderLive("/alerts/113");
+    expect(await screen.findByText("Trust store not recorded")).toBeInTheDocument();
+  });
+});
+
+describe("DNS validation, crosscheck, root zone, and proxy findings (#1332 checks 1 & 3)", () => {
+  it("preserves root zone '.' in dnssec_bogus and crosscheck_paused and renders disagreement and stalled validator details", async () => {
+    const bogusRoot = makeDetail({
+      id: 120,
+      kind: "dnssec_bogus",
+      type: "security",
+      area: "traffic",
+      severity: "critical",
+      title: "DNSSEC validation failed for . (EDE 6 dnssec-bogus)",
+      details: {
+        zone: ".",
+        ede: 6,
+        ede_text: "dnssec-bogus",
+        proof: "root DNSKEY signature invalid",
+        validator_group: "g-dnssec",
+        validator_answered_by: [{ upstream: "u-quad9", ip: "198.51.100.9", port: 853, tls_host: "dns.quad9.net", route: "direct" }],
+        names: [{ qname: ".", qtype: "DNSKEY" }],
+      },
+    });
+    const disagrees = makeDetail({
+      id: 121,
+      kind: "upstream_disagrees",
+      type: "security",
+      area: "traffic",
+      title: "Upstream group g-isp answered bad.example A NXDOMAIN where the cross-check resolver returned 198.51.100.5",
+      details: {
+        check: "negative",
+        name: "bad.example",
+        domain: "bad.example",
+        qtype: "A",
+        upstream_group: "g-isp",
+        upstream: { rcode: "NXDOMAIN", addresses: [] },
+        resolver: {
+          rcode: "NOERROR",
+          addresses: ["198.51.100.5"],
+          ede: [9, 23],
+          server: { group: "g-indep", upstream: "u-indep", ip: "203.0.113.10", port: 853, route: "direct" },
+        },
+      },
+    });
+    const paused = makeDetail({
+      id: 122,
+      kind: "crosscheck_paused",
+      type: "operational",
+      area: "health",
+      title: "Independent DNS checks paused",
+      details: {
+        group: "g-indep",
+        status: "paused",
+        reason: "Upstream overlaps forwarding group for root zone.",
+        conflicts: [
+          {
+            code: "crosscheck_forwards",
+            upstream: "u-shared",
+            forwarding_upstream: "u-shared",
+            forwarding_groups: ["g-default"],
+            zone: ".",
+            detail: ".",
+            message: "Shared upstream forwards root zone .",
+          },
+        ],
+      },
+    });
+    const unavailable = makeDetail({
+      id: 123,
+      kind: "dnssec_unavailable",
+      type: "operational",
+      area: "health",
+      title: "DNSSEC validation is stalled",
+      details: {
+        waiting: 14,
+        group: "g-dnssec",
+        hint: "Check DoT reachability.",
+        members: [{ upstream: "u-quad9", ip: "198.51.100.9", port: 853, tls_host: "dns.quad9.net", route: "direct" }],
+      },
+    });
+
+    mockApi([
+      { method: "GET", path: "/alerts", body: { items: [bogusRoot.alert, disagrees.alert, paused.alert, unavailable.alert], next_cursor: null } },
+      { method: "GET", path: "/alerts/120", body: bogusRoot },
+      { method: "GET", path: "/alerts/121", body: disagrees },
+      { method: "GET", path: "/alerts/122", body: paused },
+      { method: "GET", path: "/alerts/123", body: unavailable },
+      {
+        method: "GET",
+        path: "/upstream-groups",
+        body: {
+          items: [
+            { id: "g-dnssec", name: "DNSSEC Group" },
+            { id: "g-isp", name: "ISP Group" },
+            { id: "g-indep", name: "Independent Group" },
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/upstreams", body: { items: [{ id: "u-quad9", name: "Quad9 DoT" }], next_cursor: null } },
+    ]);
+
+    renderLive("/alerts/120");
+    expect(await screen.findByText("DNSSEC validation details")).toBeInTheDocument();
+    expect(screen.getAllByText(". (root zone)").length).toBeGreaterThan(0);
+    expect(screen.getByText(/EDE 6 \(dnssec-bogus\)/)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /DNSSEC Group.*Validator group/i })).toHaveAttribute("href", "/groups/g-dnssec");
+    expect(screen.getByRole("link", { name: /DNSSEC audit settings/i })).toHaveAttribute("href", "/settings/dnssec");
+
+    cleanup();
+    renderLive("/alerts/121");
+    expect(await screen.findByText("Cross-check disagreement")).toBeInTheDocument();
+    expect(screen.getByText("NXDOMAIN")).toBeInTheDocument();
+    expect(screen.getByText(/NOERROR · 198\.51\.100\.5 · EDE 9, 23/)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /ISP Group.*Upstream group/i })).toHaveAttribute("href", "/groups/g-isp");
+    expect(screen.getByRole("link", { name: /Independent DNS check settings/i })).toHaveAttribute("href", "/settings/crosscheck");
+
+    cleanup();
+    renderLive("/alerts/122");
+    expect(await screen.findByText("Conflicting routes (1)")).toBeInTheDocument();
+    expect(screen.getByText(/zone \. \(root zone\)/)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Independent DNS check settings/i })).toHaveAttribute("href", "/settings/crosscheck");
+
+    cleanup();
+    renderLive("/alerts/123");
+    expect(await screen.findByText("DNSSEC validation stalled")).toBeInTheDocument();
+    expect(screen.getByText("14")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Quad9 DoT.*Validator upstream/i })).toHaveAttribute("href", "/upstreams/u-quad9");
+    expect(screen.getByRole("link", { name: /DNSSEC audit settings/i })).toHaveAttribute("href", "/settings/dnssec");
+  });
+
+  it("links proxy_unreachable by recorded proxy ID and falls back cleanly for deleted proxies", async () => {
+    const liveProxy = makeDetail({
+      id: 124,
+      kind: "proxy_unreachable",
+      type: "operational",
+      area: "health",
+      title: "Core can't reach proxy socks-egress",
+      details: { proxy: "socks-egress", error: "connection refused" },
+    });
+    const deletedProxy = makeDetail({
+      id: 125,
+      kind: "edge_proxy_unreachable",
+      type: "operational",
+      area: "health",
+      edge: "e-home",
+      title: "Edge can't reach proxy gone-proxy",
+      details: { edge: "e-home", condition: "proxy_unreachable", key: "gone-proxy", detail: { error: "timed out" } },
+    });
+
+    mockApi([
+      { method: "GET", path: "/alerts", body: { items: [liveProxy.alert, deletedProxy.alert], next_cursor: null } },
+      { method: "GET", path: "/alerts/124", body: liveProxy },
+      { method: "GET", path: "/alerts/125", body: deletedProxy },
+      { method: "GET", path: "/proxies", body: { items: [{ id: "socks-egress", name: "Egress SOCKS" }], next_cursor: null } },
+      { method: "GET", path: "/edges", body: { items: [{ id: "e-home", name: "Home gateway" }], next_cursor: null } },
+    ]);
+
+    renderLive("/alerts/124");
+    expect(await screen.findByText("connection refused")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Egress SOCKS.*Proxy/i })).toHaveAttribute("href", "/proxies/socks-egress");
+
+    cleanup();
+    const deletedProxyView = renderLive("/alerts/125");
+    expect(await screen.findByText("timed out")).toBeInTheDocument();
+    expect(screen.getByText(/This proxy is no longer present in Picket/i)).toBeInTheDocument();
+    expect(deletedProxyView.container.querySelector('.inspector a[href^="/proxies/"]')).toBeNull();
+  });
+});
+
+describe("Feed discovery, build failure, safety, and guardrail findings (#1332 checks 4 & 5)", () => {
+  it("distinguishes skipped sample size from total on feed_added and links to provider Files tab", async () => {
+    const detail = makeDetail({
+      id: 130,
+      kind: "feed_added",
+      type: "operational",
+      area: "lists",
+      severity: "info",
+      feed_provider: "p-oisd",
+      title: "Feed provider p-oisd: files not added past its feed cap",
+      details: { count: 140, skipped: ["lists/one.txt", "lists/two.txt"] },
+    });
+
+    mockApi([
+      { method: "GET", path: "/alerts", body: { items: [detail.alert], next_cursor: null } },
+      { method: "GET", path: "/alerts/130", body: detail },
+      { method: "GET", path: "/feed-providers", body: { items: [{ id: "p-oisd", name: "OISD Provider" }], next_cursor: null } },
+    ]);
+
+    renderLive("/alerts/130");
+
+    expect(await screen.findByText("Provider files skipped at limit")).toBeInTheDocument();
+    expect(screen.getByText("140")).toBeInTheDocument();
+    expect(screen.getByText("2 of 140")).toBeInTheDocument();
+    expect(screen.getByText(/Showing 2 of 140/)).toBeInTheDocument();
+    expect(screen.getByText("lists/one.txt")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Review skipped files · OISD Provider.*Provider · Files/i })).toHaveAttribute(
+      "href",
+      "/providers/p-oisd/files",
+    );
+  });
+
+  it("renders bundle_build_failed error and previous retention, safety_finding, safety_check_incomplete, and bundle_guardrail variants", async () => {
+    const buildFailed = makeDetail({
+      id: 131,
+      kind: "bundle_build_failed",
+      type: "operational",
+      area: "health",
+      bundle: "b-main",
+      title: "Bundle b-main failed to build; the previous build is retained",
+      details: { bundle: "b-main", error: "rule count exceeded shard budget", previous: "version" },
+    });
+    const safetyFinding = makeDetail({
+      id: 132,
+      kind: "safety_finding",
+      type: "operational",
+      area: "lists",
+      severity: "info",
+      feed: "f-block",
+      title: "Feed f-block lists names warn bundle b-ref warns about",
+      details: { by_bundle: "b-ref", pair: "f-block", new: 2, open_findings: 7, sample: ["bank.example"] },
+    });
+    const safetyIncomplete = makeDetail({
+      id: 133,
+      kind: "safety_check_incomplete",
+      type: "operational",
+      area: "lists",
+      bundle: "b-ref",
+      title: "Safety check against b-ref could not run",
+      details: { reference: "b-ref", reason: "reference_too_large", over: "domain_matchers", count: 55000, limit: 50000 },
+    });
+    const guardrailPsl = makeDetail({
+      id: 134,
+      kind: "bundle_guardrail",
+      type: "operational",
+      area: "lists",
+      bundle: "b-main",
+      feed: "f-block",
+      title: "Public suffixes blocked in b-main",
+      details: {
+        warning: "public_suffix",
+        section: "ICANN",
+        bundle: "b-main",
+        feed: "f-block",
+        suffixes: 12,
+        rules: 15,
+        preview: ["co.uk", "org.uk"],
+        more: 10,
+        added: ["co.uk"],
+        added_count: 1,
+      },
+    });
+    const guardrailCancel = makeDetail({
+      id: 135,
+      kind: "bundle_guardrail",
+      type: "operational",
+      area: "lists",
+      bundle: "b-main",
+      feed: "f-allow",
+      title: "2 rules in feed f-allow cancel at least 8 rules in bundle b-main",
+      details: {
+        warning: "cross_feed_cancellation",
+        bundle: "b-main",
+        feed: "f-allow",
+        cancellers: 2,
+        cancellations: 8,
+        exhaustive: false,
+        unproven: 1,
+        preview: [{ rule: "@@||example.org^", line: 42, cancelled: 8, proven: true, exhaustive: false }],
+        more: 0,
+      },
+    });
+    const guardrailPatterns = makeDetail({
+      id: 136,
+      kind: "bundle_guardrail",
+      type: "operational",
+      area: "lists",
+      bundle: "b-main",
+      title: "Bundle b-main: 3 pattern(s) past the memory budget are dropped",
+      details: {
+        warning: "patterns_over_budget",
+        bundle: "b-main",
+        count: 3,
+        sample: ["/bad-regex-[0-9]+/"],
+      },
+    });
+
+    mockApi([
+      {
+        method: "GET",
+        path: "/alerts",
+        body: {
+          items: [
+            buildFailed.alert,
+            safetyFinding.alert,
+            safetyIncomplete.alert,
+            guardrailPsl.alert,
+            guardrailCancel.alert,
+            guardrailPatterns.alert,
+          ],
+          next_cursor: null,
+        },
+      },
+      { method: "GET", path: "/alerts/131", body: buildFailed },
+      { method: "GET", path: "/alerts/132", body: safetyFinding },
+      { method: "GET", path: "/alerts/133", body: safetyIncomplete },
+      { method: "GET", path: "/alerts/134", body: guardrailPsl },
+      { method: "GET", path: "/alerts/135", body: guardrailCancel },
+      { method: "GET", path: "/alerts/136", body: guardrailPatterns },
+      {
+        method: "GET",
+        path: "/bundles/b-main/cancellations",
+        body: {
+          items: [
+            {
+              id: "c-1",
+              rule: "@@||example.org^",
+              line: 42,
+              cancelled: 8,
+              proven: true,
+              exhaustive: false,
+              sample: ["sub.example.org"],
+            },
+          ],
+          total: 2,
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/bundles",
+        body: {
+          items: [
+            { id: "b-main", name: "Main Block" },
+            { id: "b-ref", name: "Security Reference" },
+          ],
+          next_cursor: null,
+        },
+      },
+      {
+        method: "GET",
+        path: "/feeds",
+        body: {
+          items: [
+            { id: "f-block", name: "Block Feed" },
+            { id: "f-allow", name: "Allow Feed" },
+          ],
+          next_cursor: null,
+        },
+      },
+    ]);
+
+    renderLive("/alerts/131");
+    expect(await screen.findByText("rule count exceeded shard budget")).toBeInTheDocument();
+    expect(screen.getByText("Previous published bundle version retained")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Main Block.*Bundle/i })).toHaveAttribute("href", "/bundles/b-main");
+
+    cleanup();
+    renderLive("/alerts/132");
+    expect(await screen.findByText("Safety check finding")).toBeInTheDocument();
+    expect(screen.getByText("bank.example")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Safety checks settings/i })).toHaveAttribute("href", "/settings/safety");
+    expect(screen.getByRole("link", { name: /Block Feed.*Feed/i })).toHaveAttribute("href", "/feeds/f-block");
+    expect(screen.getByRole("link", { name: /Security Reference.*Reference bundle/i })).toHaveAttribute("href", "/bundles/b-ref");
+
+    cleanup();
+    renderLive("/alerts/133");
+    expect(await screen.findByText("Safety check skipped")).toBeInTheDocument();
+    expect(screen.getByText("Reference bundle exceeded the matcher limit")).toBeInTheDocument();
+    expect(screen.getByText("55,000")).toBeInTheDocument();
+    expect(screen.getByText("50,000")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Safety checks settings/i })).toHaveAttribute("href", "/settings/safety");
+
+    cleanup();
+    renderLive("/alerts/134");
+    expect(await screen.findByText("Public suffix rules blocked")).toBeInTheDocument();
+    expect(screen.getByText(/10 additional public suffixes are not shown/i)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Main Block.*Bundle/i })).toHaveAttribute("href", "/bundles/b-main");
+
+    cleanup();
+    renderLive("/alerts/135");
+    expect(await screen.findByText("Cross-feed rule cancellation")).toBeInTheDocument();
+    expect(screen.getByText("At least 8")).toBeInTheDocument();
+    expect(screen.getByText("Lower bound (hit scan limit)")).toBeInTheDocument();
+    expect(await screen.findByText("@@||example.org^")).toBeInTheDocument();
+    const related = screen.getByRole("heading", { name: "Related items" }).closest("section");
+    expect(related).not.toBeNull();
+    expect(within(related!).getByRole("link", { name: /Allow Feed.*Feed/i })).toHaveAttribute("href", "/feeds/f-allow");
+
+    cleanup();
+    renderLive("/alerts/136");
+    expect(await screen.findByText(/Dropped pattern samples \(Showing 1 of 3\)/)).toBeInTheDocument();
+    expect(screen.getByText("/bad-regex-[0-9]+/")).toBeInTheDocument();
+  });
+});

@@ -77,6 +77,37 @@ export function useAlertKinds() {
   });
 }
 
+/** Exact alert counts (`GET /api/ui/v1/alerts/counts`), shared across navigation, Overview, and Alerts. */
+export function useAlertCounts(state?: "open" | "resolved", opts: { enabled?: boolean } = {}) {
+  return useQuery({
+    queryKey: [...qk.alertCounts, state ?? "all"] as const,
+    queryFn: ({ signal }) =>
+      unwrap(
+        client.GET("/api/ui/v1/alerts/counts", {
+          params: { query: state ? { state } : {} },
+          signal,
+        }),
+      ),
+    enabled: opts.enabled,
+    retry: false,
+  });
+}
+
+/** Single bounded page of highest-priority open alerts (open + severity-first from Core). */
+export function useOpenAlertsPreview(limit = 20, enabled = true) {
+  return useQuery({
+    enabled,
+    queryKey: qk.alerts({ state: "open", preview: limit }),
+    queryFn: ({ signal }) =>
+      unwrap(
+        client.GET("/api/ui/v1/alerts", {
+          params: { query: { state: "open", limit } },
+          signal,
+        }),
+      ) as Promise<Page<Alert>>,
+  });
+}
+
 /** Open alerts (all pages, bounded), for counts and dashboard lists. */
 export function useOpenAlerts(refetchInterval?: number, enabled = true) {
   return useQuery({
