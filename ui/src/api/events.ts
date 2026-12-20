@@ -343,7 +343,24 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
   switch (ev.type) {
     case "lookup_trace": {
       const data = ev.data as Extract<UiEventFrame, { type: "lookup_trace" }>["data"] | null;
+      if (!Array.isArray(data?.records)) break;
       invalidateLogRecordBatch(stale, data);
+      const hasLookupFilter = (arg: unknown): boolean => {
+        if (!arg || typeof arg !== "object") return false;
+        const f = arg as { lookup_provider?: unknown; lookup_timing?: unknown };
+        return Boolean(f.lookup_provider || f.lookup_timing);
+      };
+      stale.push({
+        queryKey: ["logs", "list"],
+        predicate: (q) => hasLookupFilter(q.queryKey[2]) && pagesLoaded(q) <= 1,
+      });
+      void qc.invalidateQueries({
+        queryKey: ["logs", "list"],
+        predicate: (q) => hasLookupFilter(q.queryKey[2]) && pagesLoaded(q) > 1,
+        refetchType: "none",
+      });
+      stale.push({ queryKey: ["logs", "totals"], predicate: (q) => hasLookupFilter(q.queryKey[2]) });
+      stale.push({ queryKey: ["lookup-providers"], predicate: (q) => q.queryKey[2] === "logs" });
       break;
     }
     case "log_delivery": {

@@ -178,6 +178,31 @@ function TimingRow({
   );
 }
 
+function renderInspectorProviderLink(
+  providerId: string,
+  providerNames: ReadonlyMap<string, string>,
+  knownProviders: ReadonlySet<string>,
+  providersLoaded: boolean,
+  go: Go,
+) {
+  const label = escapeControl(providerNames.get(providerId) ?? providerId);
+  if (knownProviders.has(providerId)) {
+    return (
+      <a className="text-link" {...go.link("lookups", providerId)}>
+        {label}
+      </a>
+    );
+  }
+  if (providersLoaded) {
+    return (
+      <span>
+        {label} <small>(deleted provider)</small>
+      </span>
+    );
+  }
+  return <span>{label}</span>;
+}
+
 function formatAsyncQueueNote(queuedUs: number | null | undefined, startUs: number): string {
   if (queuedUs == null) return "";
   if (queuedUs < startUs) return `Queued ${formatUs(startUs - queuedUs)} · `;
@@ -199,11 +224,13 @@ function formatPartialAsyncOffsets(span: AsyncSpan): string {
 function AsyncLookupRow({
   span,
   label,
+  providerLink,
   origin,
   scale,
 }: Readonly<{
   span: AsyncSpan;
   label: string;
+  providerLink: ReactNode;
   origin: number;
   scale: number;
 }>) {
@@ -220,7 +247,7 @@ function AsyncLookupRow({
     return (
       <div className="timing-group">
         <p>
-          <strong>{label}</strong> · {meta}
+          <strong>{providerLink}</strong> · {meta}
         </p>
         {offsets && <small>{offsets}</small>}
       </div>
@@ -242,7 +269,7 @@ function AsyncLookupRow({
         tone="async"
       />
       <small>
-        {queueNote}Finished {formatOffsetUs(span.end_us)}
+        {providerLink} · {queueNote}Finished {formatOffsetUs(span.end_us)}
       </small>
     </div>
   );
@@ -267,12 +294,18 @@ function RequestWaterfallSection({
   total,
   races,
   providerNames,
+  knownProviders,
+  providersLoaded,
+  go,
 }: Readonly<{
   detail: LogDetail;
   trace: LogDetail["trace"] | null;
   total: number;
   races: ReturnType<typeof resolverRaces>;
   providerNames: ReadonlyMap<string, string>;
+  knownProviders: ReadonlySet<string>;
+  providersLoaded: boolean;
+  go: Go;
 }>) {
   const knownOps = new Set<string>(WATERFALL_GROUPS.flatMap(([, ops]) => [...ops]));
   const otherSpans = trace ? trace.spans.filter((s) => !knownOps.has(s.operation)) : [];
@@ -287,7 +320,10 @@ function RequestWaterfallSection({
         <strong>{formatUs(total)}</strong>
       </fieldset>
       {!trace ? (
-        <p>No request waterfall trace was captured for this query.</p>
+        <p>
+          No edge request trace was captured for this query. Background lookup timings cannot be linked when edge
+          request tracing is disabled or has expired.
+        </p>
       ) : (
         <>
           <div className="timing-axis">
@@ -307,15 +343,22 @@ function RequestWaterfallSection({
               <div key={heading} className="timing-group">
                 <h4>{heading}</h4>
                 {rows.map((s) => (
-                  <TimingRow
-                    key={s.id}
-                    title={spanTitle(s, providerNames)}
-                    outcome={spanOutcomeText(s, races.get(s.id))}
-                    start={s.start_us}
-                    end={s.start_us + s.duration_us}
-                    scale={total}
-                    tone={spanTone(s)}
-                  />
+                  <div key={s.id}>
+                    <TimingRow
+                      title={spanTitle(s, providerNames)}
+                      outcome={spanOutcomeText(s, races.get(s.id))}
+                      start={s.start_us}
+                      end={s.start_us + s.duration_us}
+                      scale={total}
+                      tone={spanTone(s)}
+                    />
+                    {s.operation === "provider" && s.source && (
+                      <small>
+                        Provider:{" "}
+                        {renderInspectorProviderLink(s.source, providerNames, knownProviders, providersLoaded, go)}
+                      </small>
+                    )}
+                  </div>
                 ))}
                 {send && delivery && (
                   <TimingRow
@@ -358,11 +401,19 @@ function RequestWaterfallSection({
 }
 
 function BackgroundLookupsSection({
+  hasTrace,
   asyncWf,
   providerNames,
+  knownProviders,
+  providersLoaded,
+  go,
 }: Readonly<{
+  hasTrace: boolean;
   asyncWf: LogDetail["async_waterfall"] | null;
   providerNames: ReadonlyMap<string, string>;
+  knownProviders: ReadonlySet<string>;
+  providersLoaded: boolean;
+  go: Go;
 }>) {
   const asyncSpans = asyncWf?.spans ?? [];
   const asyncOffsets = asyncSpans.flatMap((s) =>
@@ -374,7 +425,11 @@ function BackgroundLookupsSection({
   return (
     <Section title="Background lookups" action={<small>Core · Async</small>}>
       {asyncSpans.length === 0 && !asyncWf?.truncated ? (
-        <p>No asynchronous lookup timings were recorded for this query.</p>
+        <p>
+          {hasTrace
+            ? "Request trace retained; no background lookups were recorded for this query (or background trace links have expired)."
+            : "Background lookup timings are unavailable because no edge request trace was captured for this query."}
+        </p>
       ) : (
         <>
           {asyncWf?.truncated && (
@@ -387,6 +442,13 @@ function BackgroundLookupsSection({
               key={`${s.provider}:${idx}`}
               span={s}
               label={escapeControl(providerNames.get(s.provider) ?? s.provider)}
+              providerLink={renderInspectorProviderLink(
+                s.provider,
+                providerNames,
+                knownProviders,
+                providersLoaded,
+                go,
+              )}
               origin={asyncOrigin}
               scale={asyncScale}
             />
@@ -400,9 +462,15 @@ function BackgroundLookupsSection({
 function LiveQueryTimeline({
   detail,
   providerNames,
+  knownProviders,
+  providersLoaded,
+  go,
 }: Readonly<{
   detail: LogDetail;
   providerNames: ReadonlyMap<string, string>;
+  knownProviders: ReadonlySet<string>;
+  providersLoaded: boolean;
+  go: Go;
 }>) {
   const trace = detail.trace ?? null;
   const asyncWf = detail.async_waterfall ?? null;
@@ -440,8 +508,18 @@ function LiveQueryTimeline({
         total={total}
         races={races}
         providerNames={providerNames}
+        knownProviders={knownProviders}
+        providersLoaded={providersLoaded}
+        go={go}
       />
-      <BackgroundLookupsSection asyncWf={asyncWf} providerNames={providerNames} />
+      <BackgroundLookupsSection
+        hasTrace={Boolean(trace)}
+        asyncWf={asyncWf}
+        providerNames={providerNames}
+        knownProviders={knownProviders}
+        providersLoaded={providersLoaded}
+        go={go}
+      />
 
       <QuickActions>
         <ActionHint hint="Download this query's exact edge trace and asynchronous lookup waterfall as JSON.">
@@ -878,6 +956,7 @@ function QueryChecksSection({
   feeds,
   providerNames,
   knownProviders,
+  providersLoaded,
   flagged,
   go,
 }: Readonly<{
@@ -886,6 +965,7 @@ function QueryChecksSection({
   feeds: readonly { id?: string; name?: string }[] | undefined;
   providerNames: ReadonlyMap<string, string>;
   knownProviders: ReadonlySet<string>;
+  providersLoaded: boolean;
   flagged: ReadonlySet<string>;
   go: Go;
 }>) {
@@ -916,7 +996,7 @@ function QueryChecksSection({
         go={go}
       />
       {detail.lookups.length > 0 && (
-        <Section title="Lookup providers">
+        <Section title="Inline lookup providers">
           {detail.lookups.map((l, i) => {
             const label = escapeControl(providerNames.get(l.provider) ?? l.provider);
             const parts = [
@@ -941,10 +1021,47 @@ function QueryChecksSection({
                   />
                 ) : (
                   <p>
-                    <strong>{label}</strong> · {parts.join(" · ")}
+                    <strong>{label}</strong>
+                    {providersLoaded && <small> (deleted provider)</small>} · {parts.join(" · ")}
                   </p>
                 )}
                 {l.detail && <code className="rule">{displayText(displayValue(l.detail), flagged)}</code>}
+              </div>
+            );
+          })}
+        </Section>
+      )}
+      {(detail.async_waterfall?.spans.length ?? 0) > 0 && (
+        <Section title="Background lookups (after answer)">
+          {(detail.async_waterfall?.spans ?? []).map((s, i) => {
+            const label = escapeControl(providerNames.get(s.provider) ?? s.provider);
+            const dur =
+              typeof s.start_us === "number" && typeof s.end_us === "number" && s.end_us >= s.start_us
+                ? formatUs(s.end_us - s.start_us)
+                : null;
+            const parts = [
+              words(s.outcome),
+              s.shared ? "shared" : null,
+              s.prior_failures > 0 ? `${fmt(s.prior_failures)} prior failures` : null,
+              dur,
+            ].filter(Boolean);
+            return (
+              <div key={`${s.provider}:${i}`}>
+                {knownProviders.has(s.provider) ? (
+                  <LinkRow
+                    go={go}
+                    page="lookups"
+                    id={s.provider}
+                    label={label}
+                    meta={parts.join(" · ")}
+                    icon={<Radar size={16} />}
+                  />
+                ) : (
+                  <p>
+                    <strong>{label}</strong>
+                    {providersLoaded && <small> (deleted provider)</small>} · {parts.join(" · ")}
+                  </p>
+                )}
               </div>
             );
           })}
@@ -1093,6 +1210,7 @@ function QueryOverviewContent({
   checkCatalog,
   providerNames,
   knownProviders,
+  providersLoaded,
   flagged,
   go,
 }: Readonly<{
@@ -1113,6 +1231,7 @@ function QueryOverviewContent({
   checkCatalog: QueryCheckCatalog;
   providerNames: ReadonlyMap<string, string>;
   knownProviders: ReadonlySet<string>;
+  providersLoaded: boolean;
   flagged: ReadonlySet<string>;
   go: Go;
 }>) {
@@ -1221,6 +1340,7 @@ function QueryOverviewContent({
         feeds={feeds}
         providerNames={providerNames}
         knownProviders={knownProviders}
+        providersLoaded={providersLoaded}
         flagged={flagged}
         go={go}
       />
@@ -1398,6 +1518,7 @@ export function LiveQueryInspector({
     }
 
     const detail = detailQuery.data;
+    const providersLoaded = lookupsQuery.data !== undefined && !lookupsQuery.error;
     const overview = (
       <QueryOverviewContent
         detail={detail}
@@ -1417,11 +1538,20 @@ export function LiveQueryInspector({
         checkCatalog={checkCatalog}
         providerNames={providerNames}
         knownProviders={knownProviders}
+        providersLoaded={providersLoaded}
         flagged={flagged}
         go={go}
       />
     );
-    const timeline = <LiveQueryTimeline detail={detail} providerNames={providerNames} />;
+    const timeline = (
+      <LiveQueryTimeline
+        detail={detail}
+        providerNames={providerNames}
+        knownProviders={knownProviders}
+        providersLoaded={providersLoaded}
+        go={go}
+      />
+    );
 
     return (
       <Panels

@@ -991,7 +991,7 @@ describe("live setting navigation, focus, collapsed sections, drafts, deep links
       id: "dns-st",
       name: "Quad9 Strict",
       module: "dns",
-      category: "security",
+      category: "security" as const,
       preset: { id: "quad9", params: {} },
       config: {
         servers: { group: "g-1" },
@@ -1007,7 +1007,7 @@ describe("live setting navigation, focus, collapsed sections, drafts, deep links
       id: "dns-bare",
       name: "Quad9 Backup",
       module: "dns",
-      category: "security",
+      category: "security" as const,
       preset: { id: "quad9", params: {} },
       config: {
         servers: { group: "g-1" },
@@ -1021,7 +1021,7 @@ describe("live setting navigation, focus, collapsed sections, drafts, deep links
       id: "http-intel",
       name: "Intel HTTP",
       module: "http_json",
-      category: "security",
+      category: "security" as const,
       config: {
         method: "GET",
         url: "https://intel.example/v1/{domain}",

@@ -889,3 +889,339 @@ describe("Queries and Overview time bounds, retention presets, history, and scop
     expect(new URLSearchParams(window.location.search).get("to")).toBe("2026-11-24T01:30:00Z");
   });
 });
+
+describe("inline and background lookup history and query investigation (#1190)", () => {
+  it("filters Queries by lookup_timing and lookup_provider with honest trace coverage, links providers in Overview and Timeline, and shows background verdicts on lookup provider pages", async () => {
+    const providers = [
+      { id: "prov-inline", name: "Inline DNS", module: "dns", category: "security", config: {} },
+      { id: "prov-bg", name: "Async Intel", module: "http_json", category: "security", config: {} },
+    ];
+    const baseRec = {
+      edge: "e1",
+      boot: "b1",
+      listener: "lan",
+      proto: "udp",
+      source_addr: "192.0.2.5",
+      device: null,
+      profile: "home",
+      qtype: "A",
+      rcode: "NOERROR",
+      do: false,
+      tc: false,
+      truncated: false,
+      incomplete: false,
+      answer_missing: false,
+      answers: ["198.51.100.20"],
+      cname: [],
+      cold_unchecked: [],
+      targets: [],
+      reason: null,
+    };
+    const bgOnlyRec = {
+      ...baseRec,
+      id: "q-bg-only",
+      seq: 1,
+      ts: "2026-11-24T01:25:00Z",
+      qname: "bg-only.example",
+      decision: "allow",
+      has_trace: true,
+      has_inline_lookups: false,
+      has_background_lookups: true,
+      provider_lookups: [],
+      provider_async_lookups: [
+        {
+          provider: "prov-bg",
+          outcome: "block",
+          shared: true,
+          prior_failures: 1,
+          queued_us: 1000,
+          start_us: 2000,
+          end_us: 17000,
+        },
+      ],
+    };
+    const mixedRec = {
+      ...baseRec,
+      id: "q-mixed",
+      seq: 2,
+      ts: "2026-11-24T01:24:00Z",
+      qname: "mixed.example",
+      decision: "allow",
+      has_trace: true,
+      has_inline_lookups: true,
+      has_background_lookups: true,
+      provider_lookups: [
+        {
+          provider: "prov-inline",
+          verdict: "clean",
+          score: null,
+          reason: null,
+          detail: null,
+          source: "provider",
+          ms: 5,
+          timed_out: false,
+          retry: false,
+        },
+      ],
+      provider_async_lookups: [
+        {
+          provider: "prov-bg",
+          outcome: "clean",
+          shared: false,
+          prior_failures: 0,
+          queued_us: 500,
+          start_us: 1000,
+          end_us: 9000,
+        },
+        {
+          provider: "prov-gone",
+          outcome: "timeout",
+          shared: false,
+          prior_failures: 0,
+          queued_us: 500,
+          start_us: 1000,
+          end_us: 50000,
+        },
+      ],
+    };
+    const untracedRec = {
+      ...baseRec,
+      id: "q-untraced",
+      seq: 3,
+      ts: "2026-11-24T01:23:00Z",
+      qname: "untraced.example",
+      decision: "allow",
+      has_trace: false,
+      has_inline_lookups: false,
+      has_background_lookups: false,
+      provider_lookups: [],
+      provider_async_lookups: [],
+    };
+    const tracedEmptyRec = {
+      ...baseRec,
+      id: "q-traced-empty",
+      seq: 4,
+      ts: "2026-11-24T01:22:00Z",
+      qname: "traced-empty.example",
+      decision: "allow",
+      has_trace: true,
+      has_inline_lookups: false,
+      has_background_lookups: false,
+      provider_lookups: [],
+      provider_async_lookups: [],
+    };
+
+    const makeDetail = (
+      rec: Record<string, unknown> & { provider_lookups: unknown[] },
+      trace: unknown,
+      asyncWaterfall: unknown,
+    ) => ({
+      ...rec,
+      response: { decoded: null, records: [], incomplete: false, approximate: false },
+      answer: null,
+      answer_id: null,
+      lookups: rec.provider_lookups,
+      would_blocks: [],
+      trace,
+      async_waterfall: asyncWaterfall,
+      us: { total: 4000 },
+      context: {
+        profile_selection: { listener: "lan", reason: "network_profile" },
+        policy: { bundles: {}, edge_config: "cfg1", edge_config_recorded: "cfg1" },
+        since: { profile_changed: false, bundle_changed: [], complete: true },
+      },
+      attribution: null,
+    });
+
+    const api = mockApi([
+      { method: "GET", path: "/edges", pure: true, body: { items: [{ id: "e1", name: "Home gateway" }], next_cursor: null } },
+      { method: "GET", path: "/lookup-providers", pure: true, body: { items: providers, next_cursor: null } },
+      { method: "GET", path: "/profiles", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/bundles", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/feeds", pure: true, body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/unifi/known-devices", pure: true, body: [] },
+      { method: "GET", path: "/alerts", pure: true, body: { items: [], next_cursor: null } },
+      {
+        method: "GET",
+        path: "/logs",
+        pure: true,
+        body: (c: Call) => {
+          const timing = c.query.get("lookup_timing");
+          const prov = c.query.get("lookup_provider");
+          if (prov === "prov-bg" && !timing) {
+            return { items: [bgOnlyRec, mixedRec], next_cursor: null };
+          }
+          if (timing === "background") {
+            return { items: [bgOnlyRec, mixedRec], next_cursor: null };
+          }
+          if (timing === "none") {
+            return { items: [untracedRec, tracedEmptyRec], next_cursor: null };
+          }
+          return { items: [bgOnlyRec, mixedRec, untracedRec, tracedEmptyRec], next_cursor: null };
+        },
+      },
+      {
+        method: "GET",
+        path: "/logs/totals",
+        pure: true,
+        body: (c: Call) => {
+          const timing = c.query.get("lookup_timing");
+          const baseTotals = {
+            by_decision: { allow: 2, block: 0, refused: 0, rewrite: 0, servfail: 0 },
+            complete: true,
+            from: "2026-11-23T01:30:00Z",
+            to: "2026-11-24T01:30:00Z",
+            over_time: [],
+            step_s: 3600,
+            most: null,
+          };
+          if (timing === "none") {
+            return { ...baseTotals, total: 5, traced: 2, by_decision: { ...baseTotals.by_decision, allow: 5 } };
+          }
+          return { ...baseTotals, total: 2, traced: 2 };
+        },
+      },
+      {
+        method: "GET",
+        path: "/logs/q-mixed",
+        pure: true,
+        body: makeDetail(
+          mixedRec,
+          {
+            truncated: false,
+            spans: [
+              { id: 1, operation: "provider", source: "prov-inline", outcome: "clean", start_us: 100, duration_us: 3000 },
+            ],
+          },
+          { truncated: false, spans: mixedRec.provider_async_lookups },
+        ),
+      },
+      {
+        method: "GET",
+        path: "/logs/q-untraced",
+        pure: true,
+        body: makeDetail(untracedRec, null, null),
+      },
+      {
+        method: "GET",
+        path: "/logs/q-traced-empty",
+        pure: true,
+        body: makeDetail(
+          tracedEmptyRec,
+          { truncated: false, spans: [{ id: 1, operation: "admission", outcome: "ok", start_us: 0, duration_us: 50 }] },
+          null,
+        ),
+      },
+      {
+        method: "GET",
+        path: "/lookup-providers/prov-bg/status",
+        pure: true,
+        body: {
+          provider: "prov-bg",
+          module: "http_json",
+          cache_generation: "gen-bg1",
+          state: "active",
+          retry_at: null,
+          breaker: "closed",
+          paused_until: null,
+          calls: 2,
+          errors: 0,
+          timeouts: 0,
+          rejected: 0,
+          refused: 0,
+          auth_errors: 0,
+          cache_hits: 0,
+          cache_misses: 2,
+          error_rate: 0,
+          latency_ms: null,
+          queue: 0,
+          queue_by_reason: {},
+          verdicts: 1,
+          tombstones: 0,
+          blocks: 1,
+          verdict_set: null,
+          last_self_test: null,
+          self_test: null,
+          open_alert_id: null,
+          open_alerts: [],
+          flush_state: "confirmed",
+          flush_history: [],
+          limits: { max_inflight: 64, rps: 50, burst: 300 },
+          instances: [],
+        },
+      },
+      { method: "GET", path: "/references", pure: true, body: { used_by: [], uses: [] } },
+    ]);
+
+    // 1. Queries with lookup_timing=background shows background rows, coverage notice, and passes lookup_timing to /logs & /logs/totals.
+    const view1 = renderLive("/queries?lookup_timing=background&from=2026-11-23T01%3A30%3A00Z&to=2026-11-24T01%3A30%3A00Z");
+    expect(await screen.findByText("bg-only.example")).toBeInTheDocument();
+    expect(screen.getByText(/Background lookup history depends on edge request tracing/i)).toBeInTheDocument();
+    expect(screen.getByText(/· Background lookup/i)).toBeInTheDocument();
+    expect(screen.getByText(/· Inline \+ background lookup/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Clear lookup timing filter Background \(after answer\)/i })).toBeInTheDocument();
+    expect(api.calls.some((c) => c.path === "/logs" && c.query.get("lookup_timing") === "background")).toBe(true);
+    expect(api.calls.some((c) => c.path === "/logs/totals" && c.query.get("lookup_timing") === "background")).toBe(true);
+
+    // 2. Open mixed query: Overview & Timeline link verified inline & background providers and mark deleted provider safely.
+    fireEvent.click(screen.getByRole("link", { name: /mixed\.example/i }));
+    const inspector = await screen.findByRole("complementary", { name: "Details" });
+    expect(await within(inspector).findByRole("heading", { name: "Inline lookup providers" })).toBeInTheDocument();
+    expect(within(inspector).getByRole("heading", { name: "Background lookups (after answer)" })).toBeInTheDocument();
+    expect(within(inspector).getByRole("link", { name: /Inline DNS/i })).toHaveAttribute("href", "/lookups/prov-inline");
+    expect(within(inspector).getByRole("link", { name: /Async Intel/i })).toHaveAttribute("href", "/lookups/prov-bg");
+    expect(within(inspector).getByText(/prov-gone/i)).toBeInTheDocument();
+    expect(within(inspector).getByText(/\(deleted provider\)/i)).toBeInTheDocument();
+    expect(within(inspector).queryByRole("link", { name: /prov-gone/i })).not.toBeInTheDocument();
+
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Timeline" }));
+    const timelinePanel = await within(inspector).findByRole("tabpanel", { name: "Timeline" });
+    expect(await within(timelinePanel).findByRole("link", { name: "Inline DNS" })).toHaveAttribute("href", "/lookups/prov-inline");
+    expect(within(timelinePanel).getByRole("link", { name: "Async Intel" })).toHaveAttribute("href", "/lookups/prov-bg");
+    expect(within(timelinePanel).getByText(/\(deleted provider\)/i)).toBeInTheDocument();
+    expect(within(timelinePanel).queryByRole("link", { name: /prov-gone/i })).not.toBeInTheDocument();
+    view1.unmount();
+
+    // 3. lookup_timing=none with totals.traced < totals.total explains untraced vs traced rows and distinguishes untraced vs traced-empty in Timeline.
+    const view2 = renderLive("/queries?lookup_timing=none&from=2026-11-23T01%3A30%3A00Z&to=2026-11-24T01%3A30%3A00Z");
+    expect(await screen.findByText("Includes untraced queries")).toBeInTheDocument();
+    expect(screen.getByText(/3 of 5 matching queries have no retained edge request trace/i)).toBeInTheDocument();
+    expect(screen.getByText(/· Untraced/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("link", { name: /untraced\.example/i }));
+    const inspUntraced = await screen.findByRole("complementary", { name: "Details" });
+    fireEvent.click(await within(inspUntraced).findByRole("tab", { name: "Timeline" }));
+    expect(
+      await within(inspUntraced).findByText(/Background lookup timings are unavailable because no edge request trace was captured/i),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("link", { name: /traced-empty\.example/i }));
+    const inspTraced = await screen.findByRole("complementary", { name: "Details" });
+    fireEvent.click(await within(inspTraced).findByRole("tab", { name: "Timeline" }));
+    expect(
+      await within(inspTraced).findByText(/Request trace retained; no background lookups were recorded for this query/i),
+    ).toBeInTheDocument();
+    view2.unmount();
+
+    // 4. Lookup provider inspector shows background-only verdicts distinctly from Query outcome plus Inline/Background links.
+    const view3 = renderLive("/lookups/prov-bg");
+    const lookupInspector = await screen.findByRole("complementary", { name: "Details" });
+    expect(await within(lookupInspector).findByText(/Shows recorded inline verdicts and background lookup traces/i)).toBeInTheDocument();
+    const bgLink = await within(lookupInspector).findByRole("link", { name: /bg-only\.example/i });
+    const bgCard = bgLink.closest(".live-subcard") as HTMLElement;
+    expect(within(bgCard).getByText("Background lookup")).toBeInTheDocument();
+    expect(within(bgCard).getByText("Block")).toBeInTheDocument();
+    expect(within(bgCard).getByText(/shared · 1 prior failure · 15 ms/i)).toBeInTheDocument();
+    expect(within(bgCard).getByText("Query outcome")).toBeInTheDocument();
+    expect(within(bgCard).getByText("Allowed")).toBeInTheDocument();
+    expect(within(lookupInspector).getByRole("link", { name: "Background" })).toHaveAttribute(
+      "href",
+      "/queries?lookup_provider=prov-bg&lookup_timing=background",
+    );
+    expect(within(lookupInspector).getByRole("link", { name: "Inline" })).toHaveAttribute(
+      "href",
+      "/queries?lookup_provider=prov-bg&lookup_timing=inline",
+    );
+    view3.unmount();
+  });
+});

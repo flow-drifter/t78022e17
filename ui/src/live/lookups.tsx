@@ -19,6 +19,7 @@ import {
   useTestLookupProvider,
 } from "@/api/queries/lookups";
 import type {
+  AsyncLookup,
   BundleDef,
   EdgeView,
   LogRecord,
@@ -463,7 +464,8 @@ function formatLatencyFact(latency: LookupProviderStatus["latency_ms"]): string 
   return parts.length > 0 ? parts.join(" · ") : null;
 }
 
-function formatQueueBreakdown(byReason: LookupProviderStatus["queue_by_reason"]): string | null {
+function formatQueueBreakdown(byReason: LookupProviderStatus["queue_by_reason"] | undefined): string | null {
+  if (!byReason) return null;
   const entries = Object.entries(byReason).filter(([, count]) => count > 0);
   if (entries.length === 0) return null;
   return entries.map(([reason, count]) => `${escapeControl(reason.replaceAll("_", " "))}: ${fmt(count)}`).join(" · ");
@@ -678,52 +680,104 @@ function formatLookupMeta(lookup: LookupView): string[] {
   return meta;
 }
 
+function asyncOutcomePresentation(outcome: string): { label: string; tone: string } {
+  switch (outcome) {
+    case "block":
+      return { label: "Block", tone: "red" };
+    case "clean":
+      return { label: "Clean", tone: "green" };
+    case "pending":
+      return { label: "Pending", tone: "blue" };
+    case "unknown":
+      return { label: "Unknown", tone: "gray" };
+    case "timeout":
+      return { label: "Timed out", tone: "amber" };
+    case "error":
+      return { label: "Error", tone: "amber" };
+    case "rejected":
+      return { label: "Rejected", tone: "amber" };
+    case "skipped":
+      return { label: "Skipped", tone: "gray" };
+    default:
+      return { label: escapeControl(outcome), tone: "gray" };
+  }
+}
+
+function formatAsyncLookupMeta(entry: AsyncLookup): string[] {
+  const meta: string[] = [];
+  if (entry.shared) meta.push("shared");
+  if (entry.prior_failures > 0) {
+    meta.push(`${fmt(entry.prior_failures)} prior ${entry.prior_failures === 1 ? "failure" : "failures"}`);
+  }
+  if (typeof entry.start_us === "number" && typeof entry.end_us === "number" && entry.end_us >= entry.start_us) {
+    meta.push(`${Math.round((entry.end_us - entry.start_us) / 1000)} ms`);
+  }
+  return meta;
+}
+
 function buildRecentVerdictRows(
   log: LogRecord,
   providerId: string,
   providerNames: ReadonlyMap<string, string>,
   flagged: ReadonlySet<string>,
 ): FactRow[] {
-  const entries = (log.provider_lookups ?? []).filter((l) => l.provider === providerId);
+  const inlineEntries = (log.provider_lookups ?? []).filter((l) => l.provider === providerId);
+  const bgEntries = (log.provider_async_lookups ?? []).filter((l) => l.provider === providerId);
   const rows: FactRow[] = [];
 
-  if (entries.length === 0) {
+  if (inlineEntries.length === 0 && bgEntries.length === 0) {
     rows.push({
       key: "verdict-missing",
       label: "Provider verdict",
       value: <State tone="gray">No verdict available</State>,
     });
-  } else {
-    entries.forEach((lookup, idx) => {
-      const suffix = entries.length > 1 ? ` #${idx + 1}` : "";
-      const verdict = lookupVerdictPresentation(lookup);
-      const meta = formatLookupMeta(lookup);
-      rows.push({
-        key: `verdict-${idx}`,
-        label: `Provider verdict${suffix}`,
-        value: (
-          <span>
-            <State tone={verdict.tone}>{verdict.label}</State>
-            {meta.length > 0 ? ` · ${meta.join(" · ")}` : ""}
-          </span>
-        ),
-      });
-      if (typeof lookup.score === "number" && Number.isFinite(lookup.score)) {
-        rows.push({
-          key: `score-${idx}`,
-          label: `Score${suffix}`,
-          value: String(lookup.score),
-        });
-      }
-      if (typeof lookup.reason === "string" && lookup.reason.trim()) {
-        rows.push({
-          key: `reason-${idx}`,
-          label: `Reason${suffix}`,
-          value: displayText(lookup.reason, flagged),
-        });
-      }
-    });
   }
+
+  inlineEntries.forEach((lookup, idx) => {
+    const suffix = inlineEntries.length > 1 ? ` #${idx + 1}` : "";
+    const verdict = lookupVerdictPresentation(lookup);
+    const meta = formatLookupMeta(lookup);
+    rows.push({
+      key: `verdict-${idx}`,
+      label: `Provider verdict${suffix}`,
+      value: (
+        <span>
+          <State tone={verdict.tone}>{verdict.label}</State>
+          {meta.length > 0 ? ` · ${meta.join(" · ")}` : ""}
+        </span>
+      ),
+    });
+    if (typeof lookup.score === "number" && Number.isFinite(lookup.score)) {
+      rows.push({
+        key: `score-${idx}`,
+        label: `Score${suffix}`,
+        value: String(lookup.score),
+      });
+    }
+    if (typeof lookup.reason === "string" && lookup.reason.trim()) {
+      rows.push({
+        key: `reason-${idx}`,
+        label: `Reason${suffix}`,
+        value: displayText(lookup.reason, flagged),
+      });
+    }
+  });
+
+  bgEntries.forEach((entry, idx) => {
+    const suffix = bgEntries.length > 1 ? ` #${idx + 1}` : "";
+    const pres = asyncOutcomePresentation(entry.outcome);
+    const meta = formatAsyncLookupMeta(entry);
+    rows.push({
+      key: `bg-${idx}`,
+      label: `Background lookup${suffix}`,
+      value: (
+        <span>
+          <State tone={pres.tone}>{pres.label}</State>
+          {meta.length > 0 ? ` · ${meta.join(" · ")}` : ""}
+        </span>
+      ),
+    });
+  });
 
   const outcomeLabel = names[log.decision] ?? escapeControl(log.decision);
   const outcomeDetail = queryOutcomeDetail(log, providerId, providerNames);
@@ -763,16 +817,42 @@ function RecentVerdictsSection({
 
   return (
     <Section
-      title="Recent provider verdicts"
+      title="Recent provider activity"
       action={
-        <a
-          className="text-link"
-          {...go.link("queries", undefined, undefined, undefined, undefined, { lookup_provider: providerId })}
-        >
-          View queries <ArrowUpRight size={14} />
-        </a>
+        <span className="row">
+          <a
+            className="text-link"
+            {...go.link("queries", undefined, undefined, undefined, undefined, {
+              lookup_provider: providerId,
+              lookup_timing: "inline",
+            })}
+          >
+            Inline
+          </a>
+          <a
+            className="text-link"
+            {...go.link("queries", undefined, undefined, undefined, undefined, {
+              lookup_provider: providerId,
+              lookup_timing: "background",
+            })}
+          >
+            Background
+          </a>
+          <a
+            className="text-link"
+            {...go.link("queries", undefined, undefined, undefined, undefined, { lookup_provider: providerId })}
+          >
+            View queries <ArrowUpRight size={14} />
+          </a>
+        </span>
       }
     >
+      <p>
+        <small>
+          Shows recorded inline verdicts and background lookup traces. Queries without edge request tracing or past trace
+          retention are not included in background results.
+        </small>
+      </p>
       {logsQuery.isPending && <p>Loading recent provider activity…</p>}
       {logsQuery.error && (
         <Note severity="warning" title="Could not load recent queries">
