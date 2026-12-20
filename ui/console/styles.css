@@ -1350,6 +1350,16 @@ a:hover .profile {
   overflow: hidden;
   flex: 1;
 }
+/* Single-pane record views (such as IDS coverage) wrap .tab-body in .panel-body; let
+   .tab-body own scrolling and sticky positioning, matching .panel-body:has(.detail-tabs)
+   and the demo without altering padding on unrelated inspectors. */
+.panel-body:has(> .tab-body > .feed-records) {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  overflow: hidden;
+  flex: 1;
+}
 .detail-tabs {
   height: 100%;
   display: flex;
@@ -4352,7 +4362,24 @@ input[type="number"]::-webkit-outer-spin-button {
   font-size: 12px;
   margin: 6px 0 10px;
 }
-.grid.records th {
+/* Record tables in inspector tabs scroll with .tab-body alongside .record-tools
+   (matching the demo), so keep .grid-scroll from creating an inner scroll container
+   that traps sticky headers and shifts them over row 1. Only offset headers below
+   .record-tools inside .tab-body .feed-records; standalone scrollable tables and
+   tables without .record-tools (such as Safety findings) keep .grid th's top: 0. */
+.tab-body .grid-scroll:has(> .grid.records) {
+  overflow: visible;
+}
+.tab-body:has(.grid.records) {
+  scroll-padding-top: 40px;
+}
+.tab-body:has(.feed-records .grid.records) {
+  scroll-padding-top: 80px;
+}
+.manual-lines-editor > .record-tools {
+  position: static;
+}
+.tab-body .feed-records .grid.records th {
   top: 41px;
   z-index: 1;
 }
