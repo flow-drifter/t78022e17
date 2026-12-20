@@ -370,17 +370,12 @@ describe("trial match links and matched trial rules (#1247)", () => {
     expect(await screen.findByRole("heading", { name: "Bundles", level: 1 })).toBeInTheDocument();
     refreshed.unmount();
 
-    // On Profile overview, switching to a clipped 6h trial range omits misleading window=6h and keeps clipped bounds.
-    const profileView = renderLive("/profiles/guest");
+    // On Profile overview, the trial card follows the selected profile range (6h clipped) and names the bundle (#1288).
+    const profileView = renderLive("/profiles/guest?window=6h");
     const profInspector = await screen.findByRole("complementary", { name: "Details" });
-    await within(profInspector).findByText("guest-only.example");
-    fireEvent.click(within(profInspector).getByRole("combobox", { name: "Trial window" }));
-    const sixHour = await screen.findByRole("option", { name: "6 hours" });
-    fireEvent.pointerDown(sixHour);
-    fireEvent.mouseUp(sixHour);
-    fireEvent.click(sixHour);
     await within(profInspector).findByText("guest-clipped.example");
-    const profTrialSection = within(profInspector).getByRole("heading", { name: "Trial · Guest" }).closest("section");
+    const profTrialSection = within(profInspector).getByRole("heading", { name: "Trial · Social trial" }).closest("section");
+    expect(profTrialSection).not.toBeNull();
     const clippedHref = within(profTrialSection!).getByRole("link", { name: /View matches/i }).getAttribute("href") ?? "";
     const clippedParams = new URL(clippedHref, window.location.origin).searchParams;
     expect(clippedParams.get("profile")).toBe("guest");

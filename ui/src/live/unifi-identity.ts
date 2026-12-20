@@ -168,3 +168,28 @@ export function resolveVerifiedDeviceTarget(params: {
   const matched = onEdge.length > 0 ? matchKnownDeviceOnEdge(onEdge, deviceId, mac) : null;
   return matched ? formatVerifiedDeviceTarget(matched, edgeId, params.edges) : null;
 }
+
+export type UniqueDeviceResolution =
+  | { status: "matched"; target: VerifiedDeviceTarget }
+  | { status: "ambiguous"; count: number }
+  | { status: "unmatched" };
+
+/**
+ * Resolves a device key from cross-edge views (such as profile reach rows, which carry a MAC or
+ * source address without a gateway ID) only when it is a MAC that uniquely matches one known
+ * UniFi client or device across all gateways. Ambiguous or non-MAC keys never link.
+ */
+export function resolveUniqueKnownDeviceByMac(
+  rawDevice: string | null | undefined,
+  knownDevices: readonly KnownDevice[] | undefined,
+  edges?: readonly EdgeView[],
+): UniqueDeviceResolution {
+  const mac = normalizedMac(rawDevice);
+  if (!mac || !knownDevices || knownDevices.length === 0) return { status: "unmatched" };
+  const matches = knownDevices.filter((d) => normalizedMac(d.mac) === mac);
+  if (matches.length === 0) return { status: "unmatched" };
+  if (matches.length > 1) return { status: "ambiguous", count: matches.length };
+  const matched = matches[0];
+  if (!matched) return { status: "unmatched" };
+  return { status: "matched", target: formatVerifiedDeviceTarget(matched, matched.edge, edges) };
+}

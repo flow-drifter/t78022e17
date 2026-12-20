@@ -193,6 +193,7 @@ describe("first-open refresh and kept-fresh event map", () => {
       ["unifi", "networks", "e1"],
       ["unifi", "bindings", "e1"],
       ["unifi", "network-policies", "e1"],
+      ["unifi", "profile-usage", "all"],
       qk.pending,
       qk.alerts({ state: "open", all: true }),
       qk.alerts({ state: "open" }),

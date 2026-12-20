@@ -266,7 +266,10 @@ export function useUnifiWrites(
   });
 }
 
-export function useUnifiProfileUsage(profile?: string) {
+export function useUnifiProfileUsage(
+  profile?: string,
+  opts: { refetchInterval?: number | false } = {},
+) {
   return useQuery({
     queryKey: ["unifi", "profile-usage", profile ?? "all"] as const,
     queryFn: ({ signal }) =>
@@ -276,6 +279,7 @@ export function useUnifiProfileUsage(profile?: string) {
           signal,
         }),
       ),
+    refetchInterval: opts.refetchInterval ?? 30_000,
   });
 }
 

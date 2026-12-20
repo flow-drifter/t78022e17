@@ -53,8 +53,24 @@ describe("a profile's values", () => {
     expect(valuesOf({ traffic_alerts: { lookup_providers: [] } })).toMatchObject({ traffic_alerts: { lookup_providers: [] } });
   });
 
-  it("copies a profile as a new one: everything but what identifies it, with an id from its new name", () => {
-    expect(copyOf({ id: "kids", dns_name: "children", name: "Kids", system: true, block: ["block-common"], query_log: "blocked_and_problems" })).toEqual({ id: "kids-copy", dns_name: "kids-copy", name: "Kids copy", block: ["block-common"], query_log: "blocked_and_problems" });
+  it("copies a profile as a new one: everything but what identifies it or active trials, with an id from its new name", () => {
+    expect(
+      copyOf({
+        id: "kids",
+        dns_name: "children",
+        name: "Kids",
+        system: true,
+        block: ["block-common"],
+        trial_bundles: ["trial-extra"],
+        query_log: "blocked_and_problems",
+      }),
+    ).toEqual({
+      id: "kids-copy",
+      dns_name: "kids-copy",
+      name: "Kids copy",
+      block: ["block-common"],
+      query_log: "blocked_and_problems",
+    });
   });
 
   it("finds the field a problem path belongs to", () => {
@@ -243,8 +259,16 @@ describe("trial and block list", () => {
     expect(moved(l, 2, 1)).toBe(l);
   });
 
-  it("offers a trial only of block bundles the profile does not block with, outside its before-answering lookup scopes", () => {
-    const bundles: BundleDef[] = [{ id: "blocked", purpose: "block" }, { id: "free", purpose: "block" }, { id: "scoped", purpose: "block" }, { id: "by-provider", purpose: "block" }, { id: "allow", purpose: "allow" }, { id: "on-trial", purpose: "block" }];
+  it("offers a trial only of regular block bundles the profile does not block with, outside its before-answering lookup scopes", () => {
+    const bundles: BundleDef[] = [
+      { id: "blocked", purpose: "block" },
+      { id: "free", purpose: "block" },
+      { id: "scoped", purpose: "block" },
+      { id: "by-provider", purpose: "block" },
+      { id: "allow", purpose: "allow" },
+      { id: "on-trial", purpose: "block" },
+      { id: "generated-trial", purpose: "block", trial_profile: "other" },
+    ];
     const providers = [{ id: "q9", scope: { include_bundles: ["by-provider"], exclude_bundles: [] } }] as unknown as LookupProviderDef[];
     const v = base({ block: ["blocked"], trial_bundles: ["on-trial"], lookup_providers: [{ provider: "q9", timing: "before_answer", exclude_bundles: ["scoped"] }] });
     expect(trialChoices(v, bundles, providers).map((c) => [c.bundle.id, c.blocked])).toEqual([
@@ -253,6 +277,9 @@ describe("trial and block list", () => {
       ["scoped", "in the scope of the before-answering lookup q9"],
       ["by-provider", "in the scope of the before-answering lookup q9"],
     ]);
+    // Enforces Core's 64-bundle trial cap in validateProfile.
+    const tooMany = base({ trial_bundles: Array.from({ length: 65 }, (_, i) => `t-${i}`) });
+    expect(validateProfile(tooMany, ctx).trial_bundles).toMatch(/at most 64/i);
     // Asked after answering, the lookup runs on core: its scope does not need the bundle on an edge.
     const later = base({ lookup_providers: [{ provider: "q9", timing: "after_answer", exclude_bundles: ["scoped"] }] });
     expect(trialChoices(later, bundles, providers).find((c) => c.bundle.id === "scoped")?.blocked).toBeNull();
@@ -364,10 +391,10 @@ describe("how far a trial's figures can be trusted", () => {
     expect(unread.note).toMatch(/^With 200,000 matches or more.*How many devices are affected is not known\./);
   });
 
-  it("says what a trial sees by the profile's query log now", () => {
+  it("says what a trial records by the profile's query log now", () => {
     expect(trialCoverage("all")).toMatchObject({ tone: "ok" });
-    expect(trialCoverage("blocked_and_problems").text).toMatch(/sees almost nothing/);
-    expect(trialCoverage("none").text).toMatch(/gets no new records/);
+    expect(trialCoverage("blocked_and_problems").text).toMatch(/still collect matching queries/i);
+    expect(trialCoverage("none").text).toMatch(/still collect matching queries/i);
     expect(trialCoverage("all").text).toMatch(/now logs all queries/);
   });
 

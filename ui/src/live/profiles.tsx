@@ -1,12 +1,12 @@
 import { useMemo, useRef, useState, type ReactNode } from "react";
-import { ArrowUpRight, Copy, MonitorSmartphone, Network, Plus, Route, ShieldCheck, Radar, X } from "lucide-react";
+import { ArrowUpRight, Copy, FlaskConical, Layers, MonitorSmartphone, Network, Plus, Route, ShieldCheck, Radar, X } from "lucide-react";
 import { ApiError, StaleEntity, errorMessage } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
 import { useSettings } from "@/api/queries/core";
 import { useEdges } from "@/api/queries/edges";
 import { useDeleteEntity, useEntities, useProfileResolved, useSaveEntity } from "@/api/queries/entities";
 import { useLogTotals, useProfileReach } from "@/api/queries/telemetry";
-import { useUnifiProfileUsage } from "@/api/queries/unifi";
+import { useKnownDevices, useUnifiProfileUsage } from "@/api/queries/unifi";
 import type {
   BundleDef,
   FeedDef,
@@ -32,6 +32,7 @@ import {
   overridesOf,
   profileWarnings,
   replacedLine,
+  syncScopesNaming,
   validateProfile,
   valuesOf,
   withOverride,
@@ -41,6 +42,7 @@ import {
   type ProfileValues,
 } from "@/features/profiles/model";
 import { metricsRangeParams } from "@/features/status/metrics";
+import { assignmentReason } from "@/features/unifi/reasons";
 import { parseDuration } from "@/lib/format";
 import { isProfileId, profileIdFromName } from "@/lib/ids";
 import { deepEqual } from "@/lib/merge";
@@ -88,6 +90,7 @@ import {
   OrderedBundleField,
   ProfileDnsPolicySections,
   ProfileLookupProvidersField,
+  ProfileTrialBundlesField,
   ResourceReadNote,
   isResourceConfirmed,
   type ResourceReadState,
@@ -101,8 +104,8 @@ import {
   parseProfileTemporaryAllowPolicy,
 } from "./temporary-allow";
 import { ClippedRangeNote, RangeErrorNote } from "./time-range";
-import { LiveBundleTrialCard } from "./trials";
-import { profileMemberTarget } from "./unifi-identity";
+import { LiveBundleTrialCard, type TrialRevisionSync } from "./trials";
+import { profileMemberTarget, resolveUniqueKnownDeviceByMac } from "./unifi-identity";
 import { mapWriteError } from "./write-feedback";
 
 const MAX_ALLOW_S = 72 * 3600;
@@ -312,10 +315,16 @@ function formatProfileRowAssignments(
   return hasError ? `${label} (stale)` : label;
 }
 
+function resolveProfileColour(raw: string | null | undefined): { colour: ProfileColour; label: string } {
+  const candidate = raw && Object.hasOwn(PROFILE_COLOUR, raw) ? (raw as ProfileColour) : "teal";
+  return { colour: candidate, label: PROFILE_COLOUR[candidate].label };
+}
+
 function ProfilesTableRow({
   profile,
   selected,
   queryCount,
+  groupLabel,
   assignmentLabel,
   rowLink,
   selectRow,
@@ -323,11 +332,13 @@ function ProfilesTableRow({
   profile: ProfileDef;
   selected: boolean;
   queryCount: string;
+  groupLabel: string;
   assignmentLabel: string;
   rowLink: (id: string) => LinkProps;
   selectRow: (id: string) => void;
 }>) {
   const id = profile.id ?? "";
+  const { colour, label: colourLabel } = resolveProfileColour(profile.colour);
   const allowPolicy = parseProfileTemporaryAllowPolicy(profile.temporary_allows);
   const allowDuration = formatAllowDurationCompact(allowPolicy.maxDurationS);
   let allowLabel = "Off";
@@ -344,16 +355,19 @@ function ProfilesTableRow({
       }}
     >
       <td>
-        <a className="row-link" {...rowLink(id)}>
-          <ShieldCheck size={16} />
-          <span>{escapeControl(profile.name || id)}</span>
-        </a>
+        <span className="row">
+          <a className="row-link" {...rowLink(id)}>
+            <ShieldCheck size={16} />
+            <span className={`profile ${colour}`}>{escapeControl(profile.name || id)}</span>
+          </a>
+          <small className="muted">{colourLabel}</small>
+        </span>
       </td>
       <td className="col-secondary">
         <code>{escapeControl(id)}</code>
       </td>
       <td>{queryCount}</td>
-      <td className="col-secondary">{escapeControl(profile.upstream_group || "—")}</td>
+      <td className="col-secondary">{escapeControl(groupLabel)}</td>
       <td className="col-secondary">
         <State tone={allowPolicy.enabled ? "green" : "gray"}>{allowLabel}</State>
       </td>
@@ -375,9 +389,10 @@ function formatProfilesFooter(
   return `Showing ${countPart} ${noun} (${activePart} active in ${rangeLabel(range)})`;
 }
 
-function matchesProfileSearch(p: ProfileDef, needle: string): boolean {
+function matchesProfileSearch(p: ProfileDef, needle: string, groupName: string): boolean {
   if (!needle) return true;
-  return [p.id, p.name, p.dns_name, p.upstream_group]
+  const { label: colourLabel } = resolveProfileColour(p.colour);
+  return [p.id, p.name, p.dns_name, p.upstream_group, groupName, colourLabel]
     .filter((v): v is string => typeof v === "string")
     .some((v) => v.toLowerCase().includes(needle));
 }
@@ -403,9 +418,14 @@ export function LiveProfilesPage({
 }>) {
   const rangeParams = useMemo(() => metricsRangeParams(range), [range]);
   const profilesQuery = useEntities("profiles");
+  const groupsQuery = useEntities("upstream-groups");
   const usageQuery = useUnifiProfileUsage();
   const totalsQuery = useLogTotals({ ...rangeParams, most: true }, { keepPrevious: Boolean(range.hours) });
   const profiles = useMemo(() => profilesQuery.data ?? [], [profilesQuery.data]);
+  const groupNames = useMemo(
+    () => new Map((groupsQuery.data ?? []).map((g) => [g.id ?? "", g.name || g.id || ""])),
+    [groupsQuery.data],
+  );
   const usageByProfile = useMemo(
     () => new Map((usageQuery.data ?? []).map((u) => [u.profile, u])),
     [usageQuery.data],
@@ -420,7 +440,14 @@ export function LiveProfilesPage({
   }, [topProfiles]);
 
   const needle = search.trim().toLowerCase();
-  const visible = useMemo(() => profiles.filter((p) => matchesProfileSearch(p, needle)), [profiles, needle]);
+  const visible = useMemo(
+    () =>
+      profiles.filter((p) => {
+        const gName = p.upstream_group ? (groupNames.get(p.upstream_group) ?? "") : "";
+        return matchesProfileSearch(p, needle, gName);
+      }),
+    [profiles, needle, groupNames],
+  );
   const activeCount = profiles.filter((p) => (countsByProfile.get(p.id ?? "") ?? 0) > 0).length;
   const emptyText = profiles.length === 0 ? "No profiles configured." : "No matching profiles.";
 
@@ -505,6 +532,9 @@ export function LiveProfilesPage({
           <tbody>
             {visible.map((p) => {
               const id = p.id ?? "";
+              const groupLabel = p.upstream_group
+                ? (groupNames.get(p.upstream_group) ?? p.upstream_group)
+                : "—";
               return (
                 <ProfilesTableRow
                   key={id}
@@ -517,6 +547,7 @@ export function LiveProfilesPage({
                     truncatedTopProfiles,
                     countsByProfile.get(id),
                   )}
+                  groupLabel={groupLabel}
                   assignmentLabel={formatProfileRowAssignments(
                     usageQuery.isPending,
                     Boolean(usageQuery.error),
@@ -550,7 +581,54 @@ export function LiveProfilesPage({
   );
 }
 
+type ProfileControllerObject = ProfileUsage["objects"][number];
+
+function controllerObjectStateMeta(state: ProfileControllerObject["state"]): { label: string; tone: string } {
+  if (state === "duplicated") return { label: "Duplicated", tone: "red" };
+  if (state === "unsupported") return { label: "Unsupported", tone: "amber" };
+  if (state === "missing") return { label: "Missing", tone: "amber" };
+  return { label: "Ready", tone: "green" };
+}
+
+function ProfileControllerObjectsSection({
+  profileId,
+  objects,
+}: Readonly<{
+  profileId: string;
+  objects: readonly ProfileControllerObject[];
+}>) {
+  if (objects.length === 0) return null;
+  const safeId = escapeControl(profileId);
+  return (
+    <Section title="Controller objects">
+      <Note severity="warning" title="Controller object issues detected">
+        <p>
+          Some UniFi client groups or device tags for this profile are missing, duplicated, or unsupported on a
+          connected controller.
+        </p>
+      </Note>
+      <FactList
+        rows={objects.map((o) => {
+          const kindLabel = o.kind === "device_tag" ? "Device tag" : "Client group";
+          const roleName = o.role === "allow" ? `Picket:Allow:${safeId}` : `Picket:Default:${safeId}`;
+          const st = controllerObjectStateMeta(o.state);
+          return {
+            label: `${escapeControl(o.edge)} · ${kindLabel}`,
+            value: (
+              <span className="row">
+                <code>{roleName}</code>
+                <State tone={st.tone}>{st.label}</State>
+              </span>
+            ),
+          };
+        })}
+      />
+    </Section>
+  );
+}
+
 function ProfileAssignmentsPanel({
+  profileId,
   usage,
   isPending,
   isFetching,
@@ -559,6 +637,7 @@ function ProfileAssignmentsPanel({
   onRetry,
   go,
 }: Readonly<{
+  profileId: string;
   usage: ProfileUsage | undefined;
   isPending: boolean;
   isFetching: boolean;
@@ -596,7 +675,10 @@ function ProfileAssignmentsPanel({
       onRetry={onRetry}
     />
   ) : null;
-  if (!usage || (usage.bindings.length === 0 && usage.members.length === 0)) {
+  const nonReadyObjects = (usage?.objects ?? []).filter((o) => o.state !== "ready");
+  const hasBindingsOrMembers = Boolean(usage && (usage.bindings.length > 0 || usage.members.length > 0));
+
+  if (!usage || (!hasBindingsOrMembers && nonReadyObjects.length === 0)) {
     return (
       <Section title="Assignments">
         {staleNote}
@@ -611,6 +693,16 @@ function ProfileAssignmentsPanel({
   return (
     <>
       {staleNote}
+      <ProfileControllerObjectsSection profileId={profileId} objects={nonReadyObjects} />
+      {!hasBindingsOrMembers && (
+        <Section title="Assignments">
+          <p>
+            {stale
+              ? "No UniFi networks, clients or devices were listed in the last loaded assignments."
+              : "No UniFi networks, clients or devices currently reference this profile."}
+          </p>
+        </Section>
+      )}
       {usage.bindings.length > 0 && (
         <Section title="Networks">
           {usage.bindings.map((b) => (
@@ -667,6 +759,7 @@ function validateProfileSubmission(
   options: {
     isNew: boolean;
     existingProfiles: readonly ProfileDef[];
+    providers: readonly LookupProviderDef[];
   },
 ): Record<string, string> {
   const otherProfiles = options.existingProfiles.filter((p) => p.id !== values.id);
@@ -680,6 +773,15 @@ function validateProfileSubmission(
   }
   if (options.isNew && errs.id && values.dns_name === values.id && errs.dns_name) {
     Reflect.deleteProperty(errs, "dns_name");
+  }
+  if (!errs.trial_bundles) {
+    for (const bid of values.trial_bundles) {
+      const scopes = syncScopesNaming(bid, values, options.providers);
+      if (scopes.length > 0) {
+        errs.trial_bundles = `${escapeControl(bid)} is in the scope of before-answering lookup ${scopes.map(escapeControl).join(", ")} and cannot be on trial.`;
+        break;
+      }
+    }
   }
   const durErr = validateMaxDuration(values.temporary_allows.max_duration);
   if (durErr) errs["temporary_allows.max_duration"] = durErr;
@@ -1309,6 +1411,7 @@ function ProfileEditorForm({
     const errs = validateProfileSubmission(normalized, {
       isNew,
       existingProfiles,
+      providers,
     });
     if (Object.keys(errs).length > 0) {
       setFieldErrors(errs);
@@ -1396,7 +1499,16 @@ function ProfileEditorForm({
     [bundles],
   );
   const colourOptions = useMemo(
-    () => COLOURS.map((c) => ({ value: c, label: PROFILE_COLOUR[c].label })),
+    () =>
+      COLOURS.map((c) => ({
+        value: c,
+        label: (
+          <span className={`colour-option ${c}`}>
+            <i aria-hidden />
+            {PROFILE_COLOUR[c].label}
+          </span>
+        ),
+      })),
     [],
   );
 
@@ -1638,6 +1750,26 @@ function ProfileEditorForm({
             fieldError={fieldErrors.allow}
             onChange={(next) => updateValues((cur) => ({ ...cur, allow: next }), ["allow"])}
           />
+          <ProfileTrialBundlesField
+            profileId={isNew ? undefined : initialValues.id}
+            values={activeValues}
+            bundles={bundles}
+            bundlesStatus={bundlesStatus}
+            providers={providers}
+            duplicateSource={
+              duplicateFrom
+                ? {
+                    id: duplicateFrom.source.id ?? "",
+                    name: duplicateFrom.source.name ?? "",
+                    trialBundles: duplicateFrom.source.trial_bundles ?? [],
+                  }
+                : undefined
+            }
+            fieldError={fieldErrors.trial_bundles}
+            onChange={(next) =>
+              updateValues((cur) => ({ ...cur, trial_bundles: next }), ["trial_bundles"])
+            }
+          />
         </Section>
 
         <ProfileDnsPolicySections
@@ -1699,6 +1831,101 @@ function ProfileEditorForm({
   );
 }
 
+function formatReachTotal(
+  reach: { devices_total: number; complete: boolean } | undefined,
+  isPending: boolean,
+): string {
+  if (reach) return `${fmt(reach.devices_total)}${reach.complete ? "" : "+"}`;
+  return isPending ? "…" : "—";
+}
+
+function ProfileObservedDevicesSection({
+  reach,
+  range,
+  knownDevices,
+  edges,
+  go,
+}: Readonly<{
+  reach: NonNullable<ReturnType<typeof useProfileReach>["data"]>;
+  range: TimeSpan;
+  knownDevices: ReturnType<typeof useKnownDevices>["data"];
+  edges: ReturnType<typeof useEdges>["data"];
+  go: Go;
+}>) {
+  const reasons = Object.entries(reach.by_reason).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const suffix = reach.complete ? "" : "+";
+
+  return (
+    <Section title="Observed devices" action={<small>{rangeLabel(range)}</small>}>
+      <p>
+        Devices whose DNS queries used this profile in {rangeLabel(range).toLowerCase()}, shown separately from current
+        UniFi assignments (including devices later reassigned).
+      </p>
+      {reasons.length > 0 && (
+        <FactList
+          rows={reasons.map(([reason, count]) => ({
+            label: assignmentReason(reason),
+            value: `${fmt(count)}${suffix} ${count === 1 ? "device" : "devices"}`,
+          }))}
+        />
+      )}
+      {reach.devices.length === 0 ? (
+        <p>No devices were observed using this profile in this range.</p>
+      ) : (
+        <div className="field">
+          {reach.devices.map((r) => {
+            const key = `${r.device}:${r.selected ?? "not_recorded"}`;
+            const reasonLabel = assignmentReason(r.selected ?? "not_recorded");
+            const countText = `${fmt(r.queries)} ${r.queries === 1 ? "query" : "queries"}`;
+            const seenText = timestamp(r.last_seen);
+            const resolution = resolveUniqueKnownDeviceByMac(r.device, knownDevices, edges);
+            if (resolution.status === "matched") {
+              const showKey = resolution.target.label.toLowerCase() !== r.device.toLowerCase();
+              const prefixText = [
+                ...(showKey ? [escapeControl(r.device)] : []),
+                reasonLabel,
+                countText,
+              ].join(" · ");
+              return (
+                <LinkRow
+                  key={key}
+                  go={go}
+                  page={resolution.target.page}
+                  id={resolution.target.id}
+                  label={escapeControl(resolution.target.label)}
+                  meta={
+                    <>
+                      {prefixText} · {seenText}
+                    </>
+                  }
+                  icon={<MonitorSmartphone size={16} />}
+                />
+              );
+            }
+            const extraNote =
+              resolution.status === "ambiguous"
+                ? ` · Matches ${fmt(resolution.count)} gateways (unlinked)`
+                : "";
+            return (
+              <div key={key} className="row">
+                <MonitorSmartphone size={16} />
+                <span>
+                  <strong>{escapeControl(r.device)}</strong>
+                  <small>
+                    {" "}
+                    · {reasonLabel} · {countText} · {seenText}
+                    {extraNote}
+                  </small>
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </Section>
+  );
+}
+
 function ProfileActivitySection({
   profileId,
   range,
@@ -1719,11 +1946,13 @@ function ProfileActivitySection({
   const keepPrevious = Boolean(range.hours);
   const reachQuery = useProfileReach(profileId, rangeParams, undefined, { keepPrevious });
   const totalsQuery = useLogTotals({ ...rangeParams, profile: profileId, most: true }, { keepPrevious });
+  const knownDevicesQuery = useKnownDevices();
+  const edgesQuery = useEdges();
   const reach = reachQuery.data;
   const totals = totalsQuery.data;
 
   let activityContent: ReactNode;
-  if (totalsQuery.error) {
+  if (totalsQuery.error && !totals) {
     activityContent = (
       <RangeErrorNote
         error={totalsQuery.error}
@@ -1732,17 +1961,27 @@ function ProfileActivitySection({
         onResetRange={onRangeChange}
       />
     );
-  } else if (totalsQuery.isPending || !totals) {
+  } else if (totalsQuery.isPending && !totals) {
     activityContent = <p>Loading profile DNS activity…</p>;
-  } else {
+  } else if (totals) {
     activityContent = (
-      <LiveDecisionSummary
-        totals={totals}
-        range={range}
-        summaryLabel="Profile DNS activity"
-        selectedDecisions={selectedDecisions}
-        onSelectedChange={setSelectedDecisions}
-      />
+      <>
+        {totalsQuery.error && (
+          <RangeErrorNote
+            error={totalsQuery.error}
+            title="Could not refresh profile activity"
+            onRetry={() => void totalsQuery.refetch()}
+            onResetRange={onRangeChange}
+          />
+        )}
+        <LiveDecisionSummary
+          totals={totals}
+          range={range}
+          summaryLabel="Profile DNS activity"
+          selectedDecisions={selectedDecisions}
+          onSelectedChange={setSelectedDecisions}
+        />
+      </>
     );
   }
 
@@ -1752,7 +1991,7 @@ function ProfileActivitySection({
         {reachQuery.error && (
           <RangeErrorNote
             error={reachQuery.error}
-            title="Could not load profile reach"
+            title={reach ? "Could not refresh profile reach" : "Could not load profile reach"}
             onRetry={() => void reachQuery.refetch()}
             onResetRange={onRangeChange}
           />
@@ -1760,7 +1999,7 @@ function ProfileActivitySection({
         <ClippedRangeNote range={reach?.range} hideIncomplete />
         <FactList
           rows={[
-            { label: "Active devices reached", value: formatOptionalMetric(reach?.devices_total, reachQuery.isPending) },
+            { label: "Active devices reached", value: formatReachTotal(reach, reachQuery.isPending) },
             { label: "Queries in range", value: formatOptionalMetric(totals?.total, totalsQuery.isPending) },
             {
               label: "Blocked in range",
@@ -1777,6 +2016,15 @@ function ProfileActivitySection({
           </Note>
         )}
       </Section>
+      {reach && (
+        <ProfileObservedDevicesSection
+          reach={reach}
+          range={range}
+          knownDevices={knownDevicesQuery.data}
+          edges={edgesQuery.data}
+          go={go}
+        />
+      )}
       <Section
         title="DNS activity"
         action={
@@ -1981,38 +2229,160 @@ function ProfileLookupProvidersSection({
   );
 }
 
+function ProfileFilteringBundlesSection({
+  profileId,
+  allowIds,
+  blockIds,
+  trialIds,
+  bundles,
+  bundlesStatus,
+  go,
+}: Readonly<{
+  profileId: string;
+  allowIds: readonly string[];
+  blockIds: readonly string[];
+  trialIds: readonly string[];
+  bundles: readonly BundleDef[];
+  bundlesStatus: ResourceReadState;
+  go: Go;
+}>) {
+  const byId = useMemo(() => new Map(bundles.map((b) => [b.id ?? "", b])), [bundles]);
+  const confirmed = isResourceConfirmed(bundlesStatus);
+  const totalCount = allowIds.length + blockIds.length + trialIds.length;
+
+  const renderBundleEntry = (bid: string, role: "allow" | "block" | "trial", idx: number) => {
+    const bundle = byId.get(bid);
+    let roleMeta: string;
+    if (role === "allow") {
+      roleMeta = `${idx + 1} · Allow`;
+    } else if (role === "block") {
+      roleMeta = `${idx + 1} · Block`;
+    } else {
+      roleMeta =
+        bundle?.trial_profile === profileId ? "Trial · Generated single-feed trial" : "Trial";
+    }
+    const icon = role === "trial" ? <FlaskConical size={16} /> : <Layers size={16} />;
+    if (bundle) {
+      return (
+        <LinkRow
+          key={`${role}:${bid}:${idx}`}
+          go={go}
+          page="bundles"
+          id={bid}
+          label={escapeControl(bundle.name || bid)}
+          meta={roleMeta}
+          icon={icon}
+        />
+      );
+    }
+    let stateSuffix = "";
+    if (bundlesStatus.pending && !bundlesStatus.hasData) stateSuffix = " · Loading…";
+    else if (confirmed) stateSuffix = " · Unavailable";
+    return (
+      <div key={`${role}:${bid}:${idx}`} className="row">
+        {icon}
+        <span>
+          <strong>{escapeControl(bid)}</strong>
+          <small>
+            {" "}
+            · {roleMeta}
+            {stateSuffix}
+          </small>
+        </span>
+      </div>
+    );
+  };
+
+  return (
+    <Section title="Filtering bundles">
+      <ResourceReadNote label="bundles" status={bundlesStatus} />
+      {totalCount === 0 ? (
+        <p>No allow, block, or trial bundles assigned.</p>
+      ) : (
+        <>
+          {allowIds.map((bid, idx) => renderBundleEntry(bid, "allow", idx))}
+          {blockIds.map((bid, idx) => renderBundleEntry(bid, "block", idx))}
+          {trialIds.map((bid, idx) => renderBundleEntry(bid, "trial", idx))}
+        </>
+      )}
+    </Section>
+  );
+}
+
 function ProfileActiveTrials({
   profile,
   bundles,
+  bundlesStatus,
   profiles,
+  range,
+  onRangeChange,
   go,
 }: Readonly<{
   profile: ProfileDef;
   bundles: readonly BundleDef[];
+  bundlesStatus: ResourceReadState;
   profiles: readonly ProfileDef[];
+  range: TimeSpan;
+  onRangeChange: (next: TimeSpan) => void;
   go: Go;
 }>) {
+  const [latestTransition, setLatestTransition] = useState<TrialRevisionSync | null>(null);
   const trialIds = profile.trial_bundles ?? [];
   if (!profile.id || trialIds.length === 0) return null;
-  const activeBundles = bundles.filter(
-    (b): b is BundleDef & { id: string } => typeof b.id === "string" && trialIds.includes(b.id),
-  );
-  if (activeBundles.length === 0) return null;
+  const byId = new Map(bundles.filter((b): b is BundleDef & { id: string } => typeof b.id === "string").map((b) => [b.id, b]));
   const ownedProfile = profile as ProfileDef & { id: string };
+  const confirmed = isResourceConfirmed(bundlesStatus);
+
   return (
     <>
-      {activeBundles.map((bundle) => (
-        <LiveBundleTrialCard
-          key={`${bundle.id}:${ownedProfile.id}`}
-          profile={ownedProfile}
-          bundle={bundle}
-          bundles={bundles}
-          profiles={profiles}
-          go={go}
-        />
-      ))}
+      {trialIds.map((bid) => {
+        const bundle = byId.get(bid);
+        if (!bundle) {
+          return (
+            <Section key={`missing-trial:${bid}:${ownedProfile.id}`} title={`Trial · ${escapeControl(bid)}`}>
+              <ResourceReadNote label="trial bundles" status={bundlesStatus} />
+              {confirmed && <p>Trial bundle <code>{escapeControl(bid)}</code> is unavailable.</p>}
+            </Section>
+          );
+        }
+        return (
+          <LiveBundleTrialCard
+            key={`${bundle.id}:${ownedProfile.id}`}
+            profile={ownedProfile}
+            bundle={bundle}
+            bundles={bundles}
+            profiles={profiles}
+            subject="bundle"
+            range={range}
+            onRangeChange={onRangeChange}
+            latestTransition={latestTransition}
+            onTrialTransition={setLatestTransition}
+            go={go}
+          />
+        );
+      })}
     </>
   );
+}
+
+function renderUpstreamGroupFact(
+  groupId: string,
+  groups: readonly UpstreamGroupDef[],
+  groupsStatus: ResourceReadState,
+  go: Go,
+): ReactNode {
+  if (!groupId) return "—";
+  const found = groups.find((g) => g.id === groupId);
+  if (found) {
+    return (
+      <a className="text-link" {...go.link("groups", groupId)}>
+        {escapeControl(found.name || groupId)}
+      </a>
+    );
+  }
+  if (groupsStatus.pending && !groupsStatus.hasData) return `${escapeControl(groupId)} (loading…)`;
+  if (isResourceConfirmed(groupsStatus)) return `${escapeControl(groupId)} (unavailable)`;
+  return escapeControl(groupId);
 }
 
 function ProfileOverviewPanel({
@@ -2024,7 +2394,9 @@ function ProfileOverviewPanel({
   zonesPending,
   zonesError,
   groups,
+  groupsStatus,
   bundles,
+  bundlesStatus,
   feeds,
   providers,
   providersPending,
@@ -2042,7 +2414,9 @@ function ProfileOverviewPanel({
   zonesPending: boolean;
   zonesError: unknown;
   groups: readonly UpstreamGroupDef[];
+  groupsStatus: ResourceReadState;
   bundles: readonly BundleDef[];
+  bundlesStatus: ResourceReadState;
   feeds: readonly FeedDef[];
   providers: readonly LookupProviderDef[];
   providersPending: boolean;
@@ -2053,6 +2427,7 @@ function ProfileOverviewPanel({
   go: Go;
 }>) {
   const effectiveVals = valuesOf(profile);
+  const { colour, label: colourLabel } = resolveProfileColour(effectiveVals.colour);
   const savedDnsName = profile.dns_name || profileId;
   const allowPolicy = parseProfileTemporaryAllowPolicy(effectiveVals.temporary_allows);
   let selfServiceText = "Disabled";
@@ -2066,16 +2441,33 @@ function ProfileOverviewPanel({
   return (
     <>
       <Identity icon={<ShieldCheck size={22} />} title={title}>
-        <code>{escapeControl(profileId)}</code>
+        <span className={`colour-option ${colour}`}>
+          <i aria-hidden />
+          {colourLabel}
+        </span>{" "}
+        · <code>{escapeControl(profileId)}</code>
         {profile.system && <> · System profile</>}
       </Identity>
       <Section title="Profile details">
+        <ResourceReadNote label="upstream groups" status={groupsStatus} />
         <FactList
           rows={[
+            {
+              label: "Colour",
+              value: (
+                <span className={`colour-option ${colour}`}>
+                  <i aria-hidden />
+                  {colourLabel}
+                </span>
+              ),
+            },
             { label: "UniFi default group/tag", value: <code>Picket:Default:{escapeControl(profileId)}</code> },
             { label: "UniFi allow group/tag", value: <code>Picket:Allow:{escapeControl(profileId)}</code> },
             { label: "DNS name", value: escapeControl(savedDnsName) },
-            { label: "Upstream group", value: escapeControl(effectiveVals.upstream_group || "—") },
+            {
+              label: "Upstream group",
+              value: renderUpstreamGroupFact(effectiveVals.upstream_group, groups, groupsStatus, go),
+            },
             { label: "Query log", value: termLabel(QUERY_LOG, effectiveVals.query_log) },
             { label: "Block response", value: formatBlockResponseSummary(effectiveVals.block_response) },
             { label: "Answer TTL", value: `${effectiveVals.ttl.min ?? 0}–${effectiveVals.ttl.max ?? 0} s` },
@@ -2083,12 +2475,19 @@ function ProfileOverviewPanel({
             { label: "Private reverse lookups", value: termLabel(PRIVATE_REVERSE, effectiveVals.private_reverse) },
             { label: "Forward zones", value: fmt(effectiveVals.forward_zones.length) },
             { label: "Lookup providers", value: fmt(effectiveVals.lookup_providers.length) },
-            { label: "Block bundles", value: fmt(effectiveVals.block.length) },
-            { label: "Allow bundles", value: fmt(effectiveVals.allow.length) },
             { label: "Self-service temporary allows", value: selfServiceText },
           ]}
         />
       </Section>
+      <ProfileFilteringBundlesSection
+        profileId={profileId}
+        allowIds={effectiveVals.allow}
+        blockIds={effectiveVals.block}
+        trialIds={effectiveVals.trial_bundles}
+        bundles={bundles}
+        bundlesStatus={bundlesStatus}
+        go={go}
+      />
       <ProfileEncryptedDnsSection
         profileId={profileId}
         savedDnsName={savedDnsName}
@@ -2121,7 +2520,16 @@ function ProfileOverviewPanel({
         go={go}
       />
       <ProfileActivitySection key={`activity:${profileId}`} profileId={profileId} range={range} onRangeChange={onRangeChange} go={go} />
-      <ProfileActiveTrials profile={profile} bundles={bundles} profiles={profiles} go={go} />
+      <ProfileActiveTrials
+        key={`trials:${profileId}`}
+        profile={profile}
+        bundles={bundles}
+        bundlesStatus={bundlesStatus}
+        profiles={profiles}
+        range={range}
+        onRangeChange={onRangeChange}
+        go={go}
+      />
     </>
   );
 }
@@ -2401,7 +2809,9 @@ export function LiveProfileInspector({
       zonesPending={zonesQuery.isPending}
       zonesError={zonesQuery.error}
       groups={groups}
+      groupsStatus={groupsStatus}
       bundles={bundles}
+      bundlesStatus={bundlesStatus}
       feeds={feeds}
       providers={providers}
       providersPending={providersQuery.isPending}
@@ -2474,6 +2884,7 @@ export function LiveProfileInspector({
               label: "Assignments",
               content: (
                 <ProfileAssignmentsPanel
+                  profileId={profileId}
                   usage={usage}
                   isPending={usageQuery.isPending}
                   isFetching={usageQuery.isFetching}

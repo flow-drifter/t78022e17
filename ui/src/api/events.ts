@@ -285,6 +285,7 @@ const EVENT_KEPT: readonly (readonly unknown[])[] = [
   ["unifi", "networks"],
   ["unifi", "bindings"],
   ["unifi", "network-policies"],
+  ["unifi", "profile-usage"],
   qk.diagSources,
   ["allow-grants"],
   ["lookup-providers"],
@@ -365,10 +366,12 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       inv(qk.attention);
       inv(["queues"]);
       inv(["sqs-queues"]);
+      inv(["unifi", "profile-usage"]);
       break;
     case "edge_status": {
       inv(qk.edges);
       inv(["unifi", "status"]);
+      inv(["unifi", "profile-usage"]);
       inv(["lookup-providers"]);
       inv(["upstreams"]);
       inv(["upstream-groups"]);

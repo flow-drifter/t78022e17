@@ -1,5 +1,6 @@
 // Feeds, feed providers, bundles, browser lists, trials and reference bundles. (Lists area.)
 import { useMutation, useQuery, useQueryClient, type Query } from "@tanstack/react-query";
+import { ApiError } from "../errors";
 import { client, request, unwrap } from "../http";
 import { ordered, stampOrder } from "../order";
 import { fetchAllPages } from "../entities";
@@ -329,23 +330,44 @@ export function useSafetyFindingsByReference(enabled = true) {
   });
 }
 
+export type TrialResultsRange = "1h" | "6h" | "24h" | "72h" | { from: string; to: string };
+
+const HISTORICAL_RANGE_GRACE_MS = 60_000;
+
+function trialRangePollMs(
+  range: TrialResultsRange,
+  enabled: boolean,
+  error: unknown,
+): number | false {
+  if (!enabled) return false;
+  if (error instanceof ApiError && error.status >= 400 && error.status < 500) return false;
+  if (typeof range === "object") {
+    const toMs = Date.parse(range.to);
+    if (Number.isFinite(toMs) && toMs < Date.now() - HISTORICAL_RANGE_GRACE_MS) return false;
+  }
+  return 10_000;
+}
+
 export function useTrialResults(
   profile: string | undefined,
   bundle: string | undefined,
-  window: "1h" | "6h" | "24h" | "72h" = "24h",
+  range: TrialResultsRange = "24h",
   enabled = true,
 ) {
   return useQuery({
-    queryKey: [...qk.trialResults, profile ?? "", bundle ?? "", window] as const,
-    queryFn: ({ signal }): Promise<TrialResults> =>
-      unwrap(
+    queryKey: [...qk.trialResults, profile ?? "", bundle ?? "", range] as const,
+    queryFn: ({ signal }): Promise<TrialResults> => {
+      const rangeParams =
+        typeof range === "string" ? { window: range } : { from: range.from, to: range.to };
+      return unwrap(
         client.GET("/api/ui/v1/trial-results", {
-          params: { query: { profile: profile ?? "", bundle: bundle ?? "", window } },
+          params: { query: { profile: profile ?? "", bundle: bundle ?? "", ...rangeParams } },
           signal,
         }),
-      ),
+      );
+    },
     enabled: Boolean(profile && bundle && enabled),
-    refetchInterval: enabled ? 10_000 : false,
+    refetchInterval: (query) => trialRangePollMs(range, enabled, query.state.error),
   });
 }
 
@@ -559,9 +581,11 @@ export function useStartProfileTrial() {
         ),
       ),
     onSettled: async () => {
-      invalidateConfig(qc, "profiles");
-      invalidateConfig(qc, "bundles");
-      await qc.invalidateQueries({ queryKey: qk.trialResults });
+      await Promise.all([
+        refreshConfig(qc, "profiles"),
+        refreshConfig(qc, "bundles"),
+        qc.invalidateQueries({ queryKey: qk.trialResults }),
+      ]);
     },
   });
 }
@@ -597,9 +621,11 @@ export function usePromoteProfileTrial() {
         ),
       ),
     onSettled: async () => {
-      invalidateConfig(qc, "profiles");
-      invalidateConfig(qc, "bundles");
-      await qc.invalidateQueries({ queryKey: qk.trialResults });
+      await Promise.all([
+        refreshConfig(qc, "profiles"),
+        refreshConfig(qc, "bundles"),
+        qc.invalidateQueries({ queryKey: qk.trialResults }),
+      ]);
     },
   });
 }
@@ -632,9 +658,11 @@ export function useKeepProfileTrial() {
         ),
       ),
     onSettled: async () => {
-      invalidateConfig(qc, "profiles");
-      invalidateConfig(qc, "bundles");
-      await qc.invalidateQueries({ queryKey: qk.trialResults });
+      await Promise.all([
+        refreshConfig(qc, "profiles"),
+        refreshConfig(qc, "bundles"),
+        qc.invalidateQueries({ queryKey: qk.trialResults }),
+      ]);
     },
   });
 }
@@ -667,9 +695,11 @@ export function useStopProfileTrial() {
         ),
       ),
     onSettled: async () => {
-      invalidateConfig(qc, "profiles");
-      invalidateConfig(qc, "bundles");
-      await qc.invalidateQueries({ queryKey: qk.trialResults });
+      await Promise.all([
+        refreshConfig(qc, "profiles"),
+        refreshConfig(qc, "bundles"),
+        qc.invalidateQueries({ queryKey: qk.trialResults }),
+      ]);
     },
   });
 }

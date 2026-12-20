@@ -249,8 +249,10 @@ describe("profile draft protection, conflicts, delete guard, and hosts check (#1
     const boundUsage: ProfileUsage[] = [
       {
         profile: "guest",
+        edges: ["e-home", "e-old"],
         bindings: [
           {
+            id: "b-guest-1",
             edge: "e-home",
             object: "net-guest",
             name: "Guest Wi-Fi",
@@ -258,9 +260,12 @@ describe("profile draft protection, conflicts, delete guard, and hosts check (#1
             additional: false,
             state: "active",
             profile: "guest",
-            policy: "enforce",
-          } as ProfileUsage["bindings"][number],
+            renamed: false,
+            created_at: "2026-12-19T00:00:00Z",
+            updated_at: "2026-12-19T00:00:00Z",
+          },
           {
+            id: "b-guest-2",
             edge: "e-old",
             object: "net-legacy",
             name: null,
@@ -268,8 +273,10 @@ describe("profile draft protection, conflicts, delete guard, and hosts check (#1
             additional: true,
             state: "controller_changed",
             profile: "guest",
-            policy: "enforce",
-          } as ProfileUsage["bindings"][number],
+            renamed: false,
+            created_at: "2026-12-19T00:00:00Z",
+            updated_at: "2026-12-19T00:00:00Z",
+          },
         ],
         members: [],
         objects: [],
@@ -278,16 +285,17 @@ describe("profile draft protection, conflicts, delete guard, and hosts check (#1
     const freeUsage: ProfileUsage[] = [
       {
         profile: "guest",
+        edges: ["e-home"],
         bindings: [],
         members: [
           {
             edge: "e-home",
-            kind: "client",
+            kind: "client_group",
             id: "c1",
             mac: "aa:bb:cc:dd:ee:01",
             name: "Phone",
             role: "allow",
-          } as ProfileUsage["members"][number],
+          },
         ],
         objects: [
           { edge: "e-home", kind: "client_group", role: "profile", state: "ready" },

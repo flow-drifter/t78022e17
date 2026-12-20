@@ -234,7 +234,14 @@ export function nextColour(profiles: readonly ProfileDef[]): ProfileColour {
 
 /** A copy to start a new profile from: everything but what identifies the original. Its intent comes with it (`overridesOf` the original's `stored`): what the original inherits, the copy inherits. */
 export function copyOf(p: ProfileDef): Partial<ProfileDef> {
-  const { id: _id, dns_name: _dnsName, system: _system, colour: _colour, ...rest } = p;
+  const {
+    id: _id,
+    dns_name: _dnsName,
+    system: _system,
+    colour: _colour,
+    trial_bundles: _trialBundles,
+    ...rest
+  } = p;
   const name = p.name ? `${p.name} copy` : "";
   const id = profileIdFromName(name);
   return { ...rest, name, id, dns_name: id };
@@ -518,6 +525,9 @@ export function soundValues(v: ProfileValues, saved?: Partial<ProfileDef>): Prof
   return out;
 }
 
+/** Maximum number of bundles a single profile may trial simultaneously (enforced by Core). */
+export const MAX_TRIAL_BUNDLES = 64;
+
 /** The form's own checks, by field path: the ones core makes that need no other object. */
 export function validateProfile(v: ProfileValues, ctx: CheckContext): Record<string, string> {
   const out: Record<string, string> = {};
@@ -540,6 +550,9 @@ export function validateProfile(v: ProfileValues, ctx: CheckContext): Record<str
   }
   const both = v.trial_bundles.find((b) => v.block.includes(b));
   if (both && !out.trial_bundles) out.trial_bundles = `${escapeControl(both)} is also in the block list: enforce it or keep it on trial, not both.`;
+  else if (v.trial_bundles.length > MAX_TRIAL_BUNDLES && !out.trial_bundles) {
+    out.trial_bundles = `A profile can trial at most ${MAX_TRIAL_BUNDLES} bundles at a time.`;
+  }
   const dup = v.lookup_providers.map((a) => a.provider).find((p, i, all) => all.indexOf(p) !== i);
   if (dup) out.lookup_providers = `${escapeControl(dup)} is attached twice.`;
   else if (v.lookup_providers.some((a) => a.provider === "")) out.lookup_providers = "Choose a lookup provider for each attachment, or remove it.";
@@ -621,7 +634,7 @@ export interface BundleChoice {
 }
 
 /** The lookup providers whose scope, or whose attachment's scope, names a bundle while they run before answering. */
-function syncScopesNaming(bundle: string, v: Pick<ProfileValues, "lookup_providers">, providers: LookupProviderDef[]): string[] {
+export function syncScopesNaming(bundle: string, v: Pick<ProfileValues, "lookup_providers">, providers: readonly LookupProviderDef[]): string[] {
   return v.lookup_providers
     .filter((a) => a.timing === "before_answer")
     .filter((a) => {
@@ -632,14 +645,14 @@ function syncScopesNaming(bundle: string, v: Pick<ProfileValues, "lookup_provide
 }
 
 /**
- * The bundles a trial can start with: block bundles that the profile does not already block with
- * or trial, and that no before-answering lookup of the profile has in its scope (core refuses
- * those: the edge would need the bundle for the scope, and a trial bundle is never sent to an
- * edge). The others are listed with the reason.
+ * The bundles a trial can start with: regular block bundles (excluding generated single-feed trial
+ * bundles) that the profile does not already block with or trial, and that no before-answering
+ * lookup of the profile has in its scope (core refuses those: the edge would need the bundle for
+ * the scope, and a trial bundle is never sent to an edge). The others are listed with the reason.
  */
-export function trialChoices(v: Lists & Pick<ProfileValues, "lookup_providers">, bundles: BundleDef[], providers: LookupProviderDef[]): BundleChoice[] {
+export function trialChoices(v: Lists & Pick<ProfileValues, "lookup_providers">, bundles: readonly BundleDef[], providers: readonly LookupProviderDef[]): BundleChoice[] {
   return bundles
-    .filter((b) => (b.purpose ?? "block") === "block" && !v.trial_bundles.includes(b.id ?? ""))
+    .filter((b) => (b.purpose ?? "block") === "block" && !b.trial_profile && !v.trial_bundles.includes(b.id ?? ""))
     .map((bundle) => {
       const id = bundle.id ?? "";
       const scopes = syncScopesNaming(id, v, providers);
@@ -797,15 +810,18 @@ export function trialDevices(total: number, rows: number, nameRows: number): Tri
   return { complete: true, note: `${count(rows, "device")} would have been affected in this time range. ${TRIAL_DEVICE_ROWS}` };
 }
 
-/** What a trial can see of a profile's queries now, by its query log setting (#128). */
+/** What a trial records for a profile's queries under its current query log setting. */
 export function trialCoverage(query_log: string): { tone: "ok" | "attention" | "critical"; text: string } {
   if (query_log === "all") return { tone: "ok", text: "This profile now logs all queries, so every query it answers from now on is checked." };
   if (query_log === "blocked_and_problems")
     return {
       tone: "attention",
-      text: "This profile now logs only blocked and problem queries. Ordinary allowed queries, the ones a trial is about, are not logged, so the trial sees almost nothing. Set Query log to All queries to get a usable result.",
+      text: "This profile logs only blocked and problem queries. Active trials still collect matching queries from gateways while running; extra collection stops as soon as the trial ends.",
     };
-  return { tone: "critical", text: "This profile now logs no queries, so the trial gets no new records and its figures stay empty. Set Query log to All queries to run a trial." };
+  return {
+    tone: "attention",
+    text: "This profile logs no ordinary queries. Active trials still collect matching queries from gateways while running; extra collection stops as soon as the trial ends.",
+  };
 }
 
 /** What a trial checks and what it leaves out, in the UI's words (logs/trial.rs). */

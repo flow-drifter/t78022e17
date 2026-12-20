@@ -198,8 +198,8 @@ describe("profile routing dependencies, nested upstream group create, and warnin
     await waitFor(() =>
       expect(screen.getByRole("combobox", { name: "Upstream group" })).toHaveTextContent("Cloudflare"),
     );
-    expect(await screen.findByText("Ads Block")).toBeInTheDocument();
-    expect(screen.getByText(/Unavailable/i)).toBeInTheDocument();
+    expect((await screen.findAllByText("Ads Block")).length).toBeGreaterThan(0);
+    expect((await screen.findAllByText(/Unavailable/i)).length).toBeGreaterThan(0);
   });
 
   it("allows nested upstream group creation from a profile even when upstream groups are empty (#1334)", async () => {

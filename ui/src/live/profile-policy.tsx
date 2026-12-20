@@ -11,10 +11,13 @@ import type {
 import { lookupProviderRouteProblem } from "./dns-groups";
 import { scopeRefusal } from "@/features/lookup-providers/policy";
 import {
+  MAX_TRIAL_BUNDLES,
   isSet,
   moved,
   profileBlockedWarnings,
   profileWarnings,
+  syncScopesNaming,
+  trialCoverage,
   type Attachment,
   type LookupTiming,
   type ProfileValues,
@@ -124,6 +127,14 @@ export function OrderedBundleField({
   onChange: (next: string[]) => void;
 }>) {
   const byId = useMemo(() => new Map(bundles.map((b) => [b.id ?? "", b])), [bundles]);
+  const visibleBundles = useMemo(
+    () =>
+      bundles.filter((b) => {
+        const bid = b.id ?? "";
+        return Boolean(bid) && (!b.trial_profile || selected.includes(bid));
+      }),
+    [bundles, selected],
+  );
   const missingSelected = useMemo(
     () => Array.from(new Set(selected.filter((id) => !byId.has(id)))),
     [selected, byId],
@@ -137,12 +148,11 @@ export function OrderedBundleField({
         <SettingLabel label={legend} help={help} />
       </legend>
       <ResourceReadNote label={legend.toLowerCase()} status={bundlesStatus} />
-      {confirmed && bundles.length === 0 && missingSelected.length === 0 && (
+      {confirmed && visibleBundles.length === 0 && missingSelected.length === 0 && (
         <p>No {legend.toLowerCase()} configured.</p>
       )}
-      {bundles.map((b) => {
+      {visibleBundles.map((b) => {
         const bid = b.id ?? "";
-        if (!bid) return null;
         const checked = selected.includes(bid);
         const blocked = !checked && blockedSet.has(bid);
         return (
@@ -155,6 +165,7 @@ export function OrderedBundleField({
             />
             <span>
               {escapeControl(b.name || bid)}
+              {b.trial_profile && <small> · Generated trial</small>}
               {blocked && blockedNote && <small> · {blockedNote}</small>}
             </span>
           </label>
@@ -211,6 +222,193 @@ export function OrderedBundleField({
   );
 }
 
+export interface DuplicateTrialsSource {
+  id: string;
+  name: string;
+  trialBundles: readonly string[];
+}
+
+function DuplicateTrialsNotice({
+  source,
+  byId,
+}: Readonly<{
+  source: DuplicateTrialsSource;
+  byId: ReadonlyMap<string, BundleDef>;
+}>) {
+  if (source.trialBundles.length === 0) return null;
+  const regular: string[] = [];
+  const generated: string[] = [];
+  for (const bid of source.trialBundles) {
+    const b = byId.get(bid);
+    const label = escapeControl(b?.name || bid);
+    if (b?.trial_profile) generated.push(label);
+    else regular.push(label);
+  }
+  return (
+    <Note title="Active trials are not copied automatically">
+      <p>
+        {escapeControl(source.name || source.id)} currently trials{" "}
+        {source.trialBundles.length === 1 ? "1 bundle" : `${source.trialBundles.length} bundles`}. Trials collect
+        matching queries from gateways even when ordinary query logging is restricted or off, so this duplicate starts
+        with no trials selected.
+      </p>
+      {regular.length > 0 && (
+        <p>
+          Existing block {regular.length === 1 ? "bundle" : "bundles"} from source: {regular.join(", ")}. Select{" "}
+          {regular.length === 1 ? "it" : "them"} below to opt in explicitly.
+        </p>
+      )}
+      {generated.length > 0 && (
+        <p>
+          Generated single-feed {generated.length === 1 ? "trial" : "trials"} owned by source: {generated.join(", ")}.
+          These stay tied to the source profile and cannot be copied; start a new single-feed trial from Feeds if
+          needed.
+        </p>
+      )}
+    </Note>
+  );
+}
+
+function trialDisableReason(
+  bid: string,
+  checked: boolean,
+  values: ProfileValues,
+  providers: readonly LookupProviderDef[],
+): string | null {
+  if (checked) return null;
+  if (values.block.includes(bid)) return "Blocks for this profile";
+  const scopes = syncScopesNaming(bid, values, providers);
+  if (scopes.length > 0) {
+    return `In scope of before-answering lookup ${scopes.map(escapeControl).join(", ")}`;
+  }
+  if (values.trial_bundles.length >= MAX_TRIAL_BUNDLES) {
+    return `Trial limit reached (${MAX_TRIAL_BUNDLES})`;
+  }
+  return null;
+}
+
+export function ProfileTrialBundlesField({
+  profileId,
+  values,
+  bundles,
+  bundlesStatus,
+  providers,
+  duplicateSource,
+  fieldError,
+  onChange,
+}: Readonly<{
+  profileId?: string;
+  values: ProfileValues;
+  bundles: readonly BundleDef[];
+  bundlesStatus?: ResourceReadState;
+  providers: readonly LookupProviderDef[];
+  duplicateSource?: DuplicateTrialsSource;
+  fieldError?: string;
+  onChange: (next: string[]) => void;
+}>) {
+  const byId = useMemo(() => new Map(bundles.map((b) => [b.id ?? "", b])), [bundles]);
+  const selected = values.trial_bundles;
+  const regularBlockBundles = useMemo(
+    () => bundles.filter((b) => Boolean(b.id) && (b.purpose ?? "block") === "block" && !b.trial_profile),
+    [bundles],
+  );
+  const activeGeneratedTrials = useMemo(
+    () => bundles.filter((b) => Boolean(b.id) && Boolean(b.trial_profile) && selected.includes(b.id ?? "")),
+    [bundles, selected],
+  );
+  const missingSelected = useMemo(
+    () => Array.from(new Set(selected.filter((id) => !byId.has(id)))),
+    [selected, byId],
+  );
+  const confirmed = isResourceConfirmed(bundlesStatus);
+
+  return (
+    <fieldset className="field">
+      <legend>
+        <SettingLabel
+          label="Trial bundles"
+          help="Observe what existing block bundles would block without changing DNS replies. Active trials collect matching queries from gateways even when ordinary query logging is restricted or off."
+        />
+      </legend>
+      {duplicateSource && <DuplicateTrialsNotice source={duplicateSource} byId={byId} />}
+      <ResourceReadNote label="trial bundles" status={bundlesStatus} />
+      {confirmed &&
+        regularBlockBundles.length === 0 &&
+        activeGeneratedTrials.length === 0 &&
+        missingSelected.length === 0 && <p>No block bundles available to trial.</p>}
+      {regularBlockBundles.map((b) => {
+        const bid = b.id ?? "";
+        const label = b.name || bid;
+        const checked = selected.includes(bid);
+        const disableReason = trialDisableReason(bid, checked, values, providers);
+        return (
+          <label key={bid} className="row">
+            <input
+              type="checkbox"
+              aria-label={`Trial bundle: ${label}`}
+              checked={checked}
+              disabled={disableReason !== null}
+              onChange={(e) => onChange(toggleStringId(selected, bid, e.target.checked))}
+            />
+            <span>
+              {escapeControl(label)}
+              {disableReason && <small> · {disableReason}</small>}
+            </span>
+          </label>
+        );
+      })}
+      {activeGeneratedTrials.map((b) => {
+        const bid = b.id ?? "";
+        const label = b.name || bid;
+        const ownedHere = Boolean(profileId && b.trial_profile === profileId);
+        return (
+          <label key={`gen-${bid}`} className="row">
+            <input
+              type="checkbox"
+              aria-label={`Trial bundle: ${label}`}
+              checked
+              disabled={ownedHere}
+              onChange={() => onChange(selected.filter((x) => x !== bid))}
+            />
+            <span>
+              {escapeControl(label)}
+              <small>
+                {" "}
+                ·{" "}
+                {ownedHere
+                  ? "Generated single-feed trial (use Enforce or Stop on Overview)"
+                  : "Generated trial"}
+              </small>
+            </span>
+          </label>
+        );
+      })}
+      {missingSelected.map((bid) => (
+        <label key={`missing-trial-${bid}`} className="row">
+          <input
+            type="checkbox"
+            aria-label={`Trial bundle: ${bid}`}
+            checked
+            onChange={() => onChange(selected.filter((x) => x !== bid))}
+          />
+          <span>
+            {escapeControl(bid)}
+            {confirmed && <small> · Unavailable</small>}
+          </span>
+        </label>
+      ))}
+      {selected.length > 0 && values.query_log !== "all" && (
+        <small>{trialCoverage(values.query_log).text}</small>
+      )}
+      {fieldError && (
+        <span className="field-error" role="alert">
+          {fieldError}
+        </span>
+      )}
+    </fieldset>
+  );
+}
+
 function LookupAttachmentScopeDetails({
   attachment,
   displayName,
@@ -227,7 +425,7 @@ function LookupAttachmentScopeDetails({
   onChange: (next: Attachment) => void;
 }>) {
   const eligibleBundles = useMemo(
-    () => bundles.filter((b) => Boolean(b.id) && scopeRefusal(b) === null),
+    () => bundles.filter((b) => Boolean(b.id) && !b.trial_profile && scopeRefusal(b) === null),
     [bundles],
   );
   const byId = useMemo(() => new Map(bundles.map((b) => [b.id ?? "", b])), [bundles]);
@@ -473,8 +671,7 @@ export function ProfileLookupProvidersField({
   const lookupError =
     fieldErrors.lookup_providers ||
     fieldErrors["lookup_providers.include_bundles"] ||
-    fieldErrors["lookup_providers.exclude_bundles"] ||
-    fieldErrors.trial_bundles;
+    fieldErrors["lookup_providers.exclude_bundles"];
 
   return (
     <>

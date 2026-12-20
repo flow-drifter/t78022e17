@@ -11,6 +11,7 @@ import {
   useStartProfileTrial,
   useStopProfileTrial,
   useTrialResults,
+  type TrialResultsRange,
 } from "@/api/queries/lists";
 import type { BundleDef, FeedDef, ProfileDef, TrialOutcome, TrialResults } from "@/api/types";
 import { QUERY_LOG } from "@/lib/terms";
@@ -18,8 +19,10 @@ import { escapeControl } from "@/lib/text";
 import { Action, Choice, FactList, Note, PanelAction, Section, State } from "../../console/primitives";
 import { fmt, type Go, type LiveFilters } from "../../console/routes";
 import { timestamp } from "../../console/time";
+import { rangeLabel, type TimeSpan } from "../../console/time-span";
 import { bundleAcceptsFormat } from "./download-url";
 import { useLiveSession } from "./provider";
+import { ClippedRangeNote, RangeErrorNote } from "./time-range";
 import { mapWriteError } from "./write-feedback";
 
 export const TRIAL_BUNDLE_LIMIT = 64;
@@ -357,42 +360,183 @@ function coverageBadge(state: string, pending: number): { label: string; tone: s
 
 type TrialWindow = "1h" | "6h" | "24h" | "72h";
 
+export interface TrialRevisionSync {
+  profileId: string;
+  fromProfileRev: string;
+  toProfileRev: string;
+  bundleId: string;
+  fromBundleRev?: string;
+  toBundleRev?: string | null;
+}
+
+export interface EffectiveTrialWindow {
+  from: string;
+  to: string;
+  straddlesStart: boolean;
+  beforeStart: boolean;
+}
+
+export function trialRangeForSpan(span: TimeSpan): TrialResultsRange {
+  if (span.hours === 1) return "1h";
+  if (span.hours === 6) return "6h";
+  if (span.hours === 24) return "24h";
+  if (span.hours === 72) return "72h";
+  return { from: new Date(span.from).toISOString(), to: new Date(span.to).toISOString() };
+}
+
+export function effectiveTrialWindow(
+  res: TrialResults | undefined,
+): EffectiveTrialWindow | null {
+  const range = res?.range;
+  if (!res || !range?.from || !range.to) return null;
+  const rangeFromMs = Date.parse(range.from);
+  const rangeToMs = Date.parse(range.to);
+  if (!Number.isFinite(rangeFromMs) || !Number.isFinite(rangeToMs) || rangeFromMs >= rangeToMs) {
+    return null;
+  }
+  const obsMs = res.observing_since ? Date.parse(res.observing_since) : Number.NaN;
+  const beforeStart = Number.isFinite(obsMs) && obsMs >= rangeToMs;
+  const straddlesStart = Number.isFinite(obsMs) && obsMs > rangeFromMs && obsMs < rangeToMs;
+  return {
+    from: straddlesStart && res.observing_since ? res.observing_since : range.from,
+    to: range.to,
+    straddlesStart,
+    beforeStart,
+  };
+}
+
+export function formatTrialDistinctCount(
+  total: number | null | undefined,
+  rowCount: number,
+): string {
+  if (total != null) return fmt(total);
+  if (rowCount > 0) return `${fmt(rowCount)}+`;
+  return "Unknown";
+}
+
+function presetHoursOf(rangeInput: TrialWindow | TimeSpan): number | undefined {
+  if (typeof rangeInput === "string") return Number(rangeInput.replace("h", ""));
+  return rangeInput.hours;
+}
+
 export function trialMatchFilters(
   profileId: string,
   bundleId: string,
-  window: TrialWindow,
+  rangeInput: TrialWindow | TimeSpan,
   res: TrialResults | undefined,
 ): LiveFilters {
   const base: LiveFilters = {
     profile: profileId,
     would_block: bundleId,
   };
-  const range = res?.range;
-  if (!res || !range?.from || !range.to) {
-    return { ...base, window };
+  const presetHours = presetHoursOf(rangeInput);
+  const windowParam = presetHours ? `${presetHours}h` : undefined;
+  const eff = effectiveTrialWindow(res);
+  if (!eff || !res?.range) {
+    if (typeof rangeInput === "string") return { ...base, window: rangeInput };
+    return windowParam
+      ? { ...base, window: windowParam }
+      : { ...base, from: new Date(rangeInput.from).toISOString(), to: new Date(rangeInput.to).toISOString() };
   }
-  const rangeFromMs = Date.parse(range.from);
-  const rangeToMs = Date.parse(range.to);
-  if (!Number.isFinite(rangeFromMs) || !Number.isFinite(rangeToMs) || rangeFromMs >= rangeToMs) {
-    return { ...base, window };
-  }
-  let from = range.from;
-  let fromMs = rangeFromMs;
-  if (res.observing_since) {
-    const obsMs = Date.parse(res.observing_since);
-    if (Number.isFinite(obsMs) && obsMs > rangeFromMs && obsMs < rangeToMs) {
-      from = res.observing_since;
-      fromMs = obsMs;
-    }
-  }
-  const expectedMs = Number(window.replace("h", "")) * 3_600_000;
-  const matchesPreset = !range.clipped && rangeToMs - fromMs === expectedMs;
+  const fromMs = Date.parse(eff.from);
+  const toMs = Date.parse(eff.to);
+  const expectedMs = presetHours ? presetHours * 3_600_000 : undefined;
+  const matchesPreset =
+    Boolean(windowParam) &&
+    !res.range.clipped &&
+    !eff.straddlesStart &&
+    !eff.beforeStart &&
+    expectedMs !== undefined &&
+    toMs - fromMs === expectedMs;
   return {
     ...base,
-    ...(matchesPreset ? { window } : {}),
-    from,
-    to: range.to,
+    ...(matchesPreset && windowParam ? { window: windowParam } : {}),
+    from: eff.from,
+    to: eff.to,
   };
+}
+
+function TrialObservationNote({
+  res,
+  eff,
+}: Readonly<{
+  res: TrialResults;
+  eff: EffectiveTrialWindow | null;
+}>) {
+  if (!res.observing_since) return null;
+  if (eff?.beforeStart) {
+    return (
+      <p>
+        Trial started after this range ({timestamp(res.observing_since)}). Earlier queries are not matched
+        retroactively.
+      </p>
+    );
+  }
+  if (eff?.straddlesStart) {
+    return (
+      <p>
+        Observing since {timestamp(res.observing_since)} · earlier queries in this range are excluded.
+      </p>
+    );
+  }
+  return <p>Observing since {timestamp(res.observing_since)}</p>;
+}
+
+function TrialResultsBody({
+  res,
+  eff,
+}: Readonly<{
+  res: TrialResults;
+  eff: EffectiveTrialWindow | null;
+}>) {
+  const covBadge = coverageBadge(res.coverage.state, res.coverage.records_pending);
+  const devicesLabel = formatTrialDistinctCount(res.devices_total, res.devices.length);
+  const domainsLabel = formatTrialDistinctCount(res.names_total, res.names.length);
+  const partialCountNote =
+    res.devices_total == null || res.names_total == null
+      ? "Marked counts with + are lower bounds from returned rows; Unknown means Core hit a read cap before reporting a total."
+      : null;
+
+  return (
+    <>
+      <ClippedRangeNote range={res.range} />
+      {covBadge && <State tone={covBadge.tone}>{covBadge.label}</State>}
+      <TrialObservationNote res={res} eff={eff} />
+      <div className="trial-stats">
+        <span>
+          Would block<b>{fmt(res.total)}</b>
+        </span>
+        <span>
+          Devices<b>{devicesLabel}</b>
+        </span>
+        <span>
+          Domains<b>{domainsLabel}</b>
+        </span>
+      </div>
+      {partialCountNote && <p>{partialCountNote}</p>}
+      {res.unattributed > 0 && (
+        <p>
+          {fmt(res.unattributed)} {res.unattributed === 1 ? "match had" : "matches had"} no device attribution.
+        </p>
+      )}
+      {!res.complete && (
+        <State tone="amber">
+          Partial results ({res.partial.map((p) => `${p.what}: ${p.reason}`).join(", ")})
+        </State>
+      )}
+      {res.limits.map((lim) => (
+        <p key={lim}>{escapeControl(lim)}</p>
+      ))}
+      {res.names.length > 0 && (
+        <FactList
+          rows={res.names.slice(0, 5).map((n) => ({
+            label: escapeControl(n.name),
+            value: `${fmt(n.count)} ${n.count === 1 ? "match" : "matches"}`,
+          }))}
+        />
+      )}
+    </>
+  );
 }
 
 export function LiveBundleTrialCard({
@@ -400,18 +544,29 @@ export function LiveBundleTrialCard({
   bundle,
   bundles,
   profiles,
+  subject = "profile",
+  range,
+  onRangeChange,
   go,
+  latestTransition,
+  onTrialTransition,
   onDone,
 }: Readonly<{
   profile: ProfileDef & { id: string };
   bundle: BundleDef & { id: string };
   bundles: readonly BundleDef[];
   profiles: readonly ProfileDef[];
+  subject?: "profile" | "bundle";
+  range?: TimeSpan;
+  onRangeChange?: (next: TimeSpan) => void;
   go: Go;
+  latestTransition?: TrialRevisionSync | null;
+  onTrialTransition?: (sync: TrialRevisionSync) => void;
   onDone?: (outcome: TrialOutcome) => void;
 }>) {
   const [window, setWindow] = useState<TrialWindow>("24h");
-  const resultsQuery = useTrialResults(profile.id, bundle.id, window);
+  const queryRange: TrialResultsRange = range ? trialRangeForSpan(range) : window;
+  const resultsQuery = useTrialResults(profile.id, bundle.id, queryRange);
   const resolvedQuery = useProfileResolvedRevision(profile.id, true);
   const bundlesQuery = useEntities("bundles");
   // Capture the profile and bundle revisions seen when the trial card loaded so concurrent edits
@@ -423,6 +578,18 @@ export function LiveBundleTrialCard({
   if (!resolvedQuery.isFetching && resolvedQuery.data && capturedProfileId !== profile.id) {
     setCapturedProfileId(profile.id);
     setPinnedProfileRev(resolvedQuery.data.revision ?? undefined);
+  }
+  // When another trial card on this same profile completes a sequential Stop/Enforce transition
+  // starting from our pinned profile revision, advance our pinned revision to match that known
+  // outcome while leaving unrelated concurrent edits protected by 409 conflict checks.
+  if (
+    latestTransition &&
+    latestTransition.profileId === profile.id &&
+    pinnedProfileRev &&
+    pinnedProfileRev === latestTransition.fromProfileRev &&
+    latestTransition.toProfileRev !== pinnedProfileRev
+  ) {
+    setPinnedProfileRev(latestTransition.toProfileRev);
   }
 
   function reloadRevisions() {
@@ -440,29 +607,59 @@ export function LiveBundleTrialCard({
     });
   }
 
+  function handleActionDone(outcome: TrialOutcome) {
+    if (pinnedProfileRev && outcome.revision) {
+      onTrialTransition?.({
+        profileId: profile.id,
+        fromProfileRev: pinnedProfileRev,
+        toProfileRev: outcome.revision,
+        bundleId: bundle.id,
+        fromBundleRev: pinnedBundleRev,
+        toBundleRev: outcome.bundle_revision,
+      });
+    }
+    onDone?.(outcome);
+  }
+
   const res = resultsQuery.data;
-  const covBadge = res ? coverageBadge(res.coverage.state, res.coverage.records_pending) : null;
+  const eff = effectiveTrialWindow(res);
   const revisionReady = capturedProfileId === profile.id && Boolean(pinnedProfileRev) && !resolvedQuery.isError;
-  const matchFilters = trialMatchFilters(profile.id, bundle.id, window, res);
+  const matchFilters = trialMatchFilters(profile.id, bundle.id, range ?? window, res);
+  const titleName = subject === "bundle" ? bundle.name || bundle.id : profile.name || profile.id;
+  const isGeneratedForProfile = bundle.trial_profile === profile.id;
+
+  const sectionAction = range ? (
+    <span className="row">
+      <small>{rangeLabel(range)}</small>
+      {subject === "bundle" && (
+        <a className="text-link" {...go.link("bundles", bundle.id)}>
+          View bundle
+        </a>
+      )}
+    </span>
+  ) : (
+    <Choice
+      small
+      label="Trial window"
+      value={window}
+      onChange={(v) => setWindow(v as TrialWindow)}
+      options={[
+        { value: "1h", label: "1 hour" },
+        { value: "6h", label: "6 hours" },
+        { value: "24h", label: "24 hours" },
+        { value: "72h", label: "72 hours" },
+      ]}
+    />
+  );
 
   return (
-    <Section
-      title={`Trial · ${escapeControl(profile.name || profile.id)}`}
-      action={
-        <Choice
-          small
-          label="Trial window"
-          value={window}
-          onChange={(v) => setWindow(v as TrialWindow)}
-          options={[
-            { value: "1h", label: "1 hour" },
-            { value: "6h", label: "6 hours" },
-            { value: "24h", label: "24 hours" },
-            { value: "72h", label: "72 hours" },
-          ]}
-        />
-      }
-    >
+    <Section title={`Trial · ${escapeControl(titleName)}`} action={sectionAction}>
+      {subject === "bundle" && (
+        <p>
+          <code>{escapeControl(bundle.id)}</code>
+          {isGeneratedForProfile ? " · Generated single-feed trial" : " · Existing block bundle"}
+        </p>
+      )}
       {resolvedQuery.error && (
         <Note
           severity="warning"
@@ -477,44 +674,15 @@ export function LiveBundleTrialCard({
         </Note>
       )}
       {resultsQuery.error && (
-        <Note severity="warning" title="Could not load trial results">
-          <p>{errorMessage(resultsQuery.error)}</p>
-        </Note>
+        <RangeErrorNote
+          error={resultsQuery.error}
+          title="Could not load trial results"
+          onRetry={() => void resultsQuery.refetch()}
+          onResetRange={onRangeChange}
+        />
       )}
       {resultsQuery.isPending && !res && <p>Loading trial results…</p>}
-      {res && (
-        <>
-          {covBadge && <State tone={covBadge.tone}>{covBadge.label}</State>}
-          {res.observing_since && <p>Observing since {timestamp(res.observing_since)}</p>}
-          <div className="trial-stats">
-            <span>
-              Would block<b>{fmt(res.total)}</b>
-            </span>
-            <span>
-              Devices<b>{res.devices_total == null ? fmt(res.devices.length) : fmt(res.devices_total)}</b>
-            </span>
-            <span>
-              Domains<b>{res.names_total == null ? fmt(res.names.length) : fmt(res.names_total)}</b>
-            </span>
-          </div>
-          {!res.complete && (
-            <State tone="amber">
-              Partial results ({res.partial.map((p) => `${p.what}: ${p.reason}`).join(", ")})
-            </State>
-          )}
-          {res.limits.map((lim) => (
-            <p key={lim}>{escapeControl(lim)}</p>
-          ))}
-          {res.names.length > 0 && (
-            <FactList
-              rows={res.names.slice(0, 5).map((n) => ({
-                label: escapeControl(n.name),
-                value: `${fmt(n.count)} ${n.count === 1 ? "match" : "matches"}`,
-              }))}
-            />
-          )}
-        </>
-      )}
+      {res && <TrialResultsBody res={res} eff={eff} />}
       <TrialActionControls
         profile={profile}
         bundle={bundle}
@@ -526,7 +694,7 @@ export function LiveBundleTrialCard({
         matchFilters={matchFilters}
         go={go}
         onReloadRevision={reloadRevisions}
-        onDone={onDone}
+        onDone={handleActionDone}
       />
     </Section>
   );
