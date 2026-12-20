@@ -1277,7 +1277,7 @@ function useLiveRouter(
   }
 
   // Advance [from, to) via replaceState every 3s while Follow is active on live Queries,
-  // skipping ticks while the previous refresh or manual Retry is still in flight.
+  // skipping ticks while the previous refresh or manual Retry is in flight or paused offline.
   useEffect(() => {
     if (!queriesFollowing) return;
     const timer = window.setInterval(() => {

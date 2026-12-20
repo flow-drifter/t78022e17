@@ -4159,3 +4159,93 @@ test("demo record tables and independent scroll containers keep sticky headers a
   assert.ok(standalone.overlap <= 0.5, `standalone row 1 overlapped by ${standalone.overlap}px`);
   assert.ok(standalone.stickyDelta <= 1.5, `standalone sticky header delta ${standalone.stickyDelta}px`);
 });
+
+test("live Queries Follow keeps the last verified window marked while the browser is offline and resumes without overlap", async (t) => {
+  const context = await browser.newContext();
+  t.after(() => context.close());
+  const page = await context.newPage();
+  page.setDefaultTimeout(10_000);
+  const live = await installLiveCoreStub(page, { startSignedIn: true });
+  // Hold each list and totals response briefly to observe overlapping refreshes per endpoint.
+  const inFlight = { "/logs": 0, "/logs/totals": 0 };
+  const sent = { "/logs": [], "/logs/totals": [] };
+  let overlaps = 0;
+  const track = (endpoint) => async (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    sent[endpoint].push({ from: params.get("from"), to: params.get("to"), decision: params.get("decision") });
+    inFlight[endpoint] += 1;
+    if (inFlight[endpoint] > 1) overlaps += 1;
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await route.fallback();
+    inFlight[endpoint] -= 1;
+  };
+  await page.route("**/api/ui/v1/logs?*", track("/logs"));
+  await page.route("**/api/ui/v1/logs/totals?*", track("/logs/totals"));
+  const until = async (predicate, message) => {
+    const deadline = Date.now() + 10_000;
+    while (!predicate()) {
+      assert.ok(Date.now() < deadline, message);
+      await page.waitForTimeout(50);
+    }
+  };
+  const idle = () => inFlight["/logs"] === 0 && inFlight["/logs/totals"] === 0;
+  const urlWindow = () => {
+    const params = new URL(page.url()).searchParams;
+    return { from: params.get("from"), to: params.get("to") };
+  };
+  const sentFor = (endpoint, win) => sent[endpoint].filter((r) => r.from === win.from && r.to === win.to).length;
+
+  await page.goto(liveURL + "/queries?window=1h");
+  await page.getByText("tracker.analytics.example").first().waitFor();
+  const chartTotal = page.locator(".chart-total");
+  await chartTotal.filter({ hasText: "42" }).waitFor();
+  await page.getByRole("switch", { name: "Follow" }).click();
+  // Let a Follow tick settle so the verified window is one Follow produced.
+  const beforeFollow = sent["/logs"].length;
+  await until(() => sent["/logs"].length > beforeFollow, "expected a Follow refresh before going offline");
+  await until(idle, "Follow refresh did not settle");
+  const verified = urlWindow();
+  assert.equal(sentFor("/logs", verified), 1);
+  assert.equal(sentFor("/logs/totals", verified), 1);
+  const staleNotice = page.locator('[role="alert"]', { hasText: /offline/i });
+
+  // Offline for three ticks: Follow stops at the last verified window and marks it.
+  const beforeOffline = { logs: sent["/logs"].length, totals: sent["/logs/totals"].length };
+  await context.setOffline(true);
+  await staleNotice.waitFor();
+  const offline = urlWindow();
+  await page.waitForTimeout(9_500);
+  assert.equal(sent["/logs"].length, beforeOffline.logs, "no list request while offline");
+  assert.equal(sent["/logs/totals"].length, beforeOffline.totals, "no totals request while offline");
+  assert.deepEqual(urlWindow(), offline, "Follow does not keep advancing the window while requests are paused");
+  assert.ok(await staleNotice.isVisible(), "offline notice stays visible");
+  const bounds = await staleNotice.locator("time").evaluateAll((els) => els.map((el) => el.getAttribute("datetime")));
+  assert.deepEqual(bounds, [new Date(verified.from).toISOString(), new Date(verified.to).toISOString()]);
+  await page.getByText("tracker.analytics.example").first().waitFor();
+  await chartTotal.filter({ hasText: "42" }).waitFor();
+
+  // Reconnect: the paused window is read once per endpoint, without overlap, and the notice clears.
+  await context.setOffline(false);
+  await staleNotice.waitFor({ state: "detached" });
+  assert.equal(sentFor("/logs", offline), 1, "one list request resumes on reconnect");
+  assert.equal(sentFor("/logs/totals", offline), 1, "one totals request resumes on reconnect");
+  await chartTotal.filter({ hasText: "42" }).waitFor();
+  const afterReconnect = sent["/logs"].length;
+  await until(() => sent["/logs"].length > afterReconnect, "Follow ticks resume after reconnect");
+  await until(idle, "Follow refresh did not settle after reconnect");
+
+  // A scope change while offline drops the snapshot instead of reusing it for the new scope.
+  await context.setOffline(true);
+  await staleNotice.waitFor();
+  await page.getByRole("button", { name: /\d+ blocked/i }).first().click();
+  await staleNotice.waitFor({ state: "detached" });
+  assert.equal(await page.locator(".log-gap", { hasText: "Showing last successful results" }).count(), 0);
+  assert.equal(await page.getByText("tracker.analytics.example").count(), 0, "old rows are not reused for the new scope");
+  await context.setOffline(false);
+  await until(
+    () => sent["/logs"].some((r) => r.decision === "block") && idle(),
+    "blocked scope loads after reconnect",
+  );
+  assert.equal(overlaps, 0, "no overlapping list or totals requests");
+  assert.ok(live.requests.includes("GET /logs"));
+});
