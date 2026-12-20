@@ -854,6 +854,132 @@ fn line_dedup_key(line: &[u8]) -> Option<(blake3::Hash, usize)> {
     Some((hash, trimmed.len()))
 }
 
+struct ExistingLineScanner<'a> {
+    candidates: &'a std::collections::HashSet<blake3::Hash>,
+    max_candidate_len: usize,
+    track_conditionals: bool,
+    hits: std::collections::HashSet<blake3::Hash>,
+    line_buf: Vec<u8>,
+    pending_ws: Vec<u8>,
+    leading_ws: bool,
+    pending_ws_overflowed: bool,
+    overflowed: bool,
+    if_depth: usize,
+    bang_line: bool,
+    directive_head: [u8; 6],
+    directive_len: usize,
+}
+
+impl<'a> ExistingLineScanner<'a> {
+    fn new(
+        candidates: &'a std::collections::HashSet<blake3::Hash>,
+        max_candidate_len: usize,
+        track_conditionals: bool,
+    ) -> Self {
+        Self {
+            candidates,
+            max_candidate_len,
+            track_conditionals,
+            hits: std::collections::HashSet::new(),
+            line_buf: Vec::new(),
+            pending_ws: Vec::new(),
+            leading_ws: true,
+            pending_ws_overflowed: false,
+            overflowed: false,
+            if_depth: 0,
+            bang_line: false,
+            directive_head: [0u8; 6],
+            directive_len: 0,
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.track_conditionals && self.bang_line {
+            let head = &self.directive_head[..self.directive_len];
+            if head.starts_with(b"#if") {
+                self.if_depth = self.if_depth.saturating_add(1);
+            } else if head.starts_with(b"#endif") {
+                self.if_depth = self.if_depth.saturating_sub(1);
+            }
+        } else if self.if_depth == 0
+            && !self.overflowed
+            && !self.line_buf.is_empty()
+            && let Some((key, _)) = line_dedup_key(&self.line_buf)
+            && self.candidates.contains(&key)
+        {
+            self.hits.insert(key);
+        }
+        self.line_buf.clear();
+        self.pending_ws.clear();
+        self.leading_ws = true;
+        self.pending_ws_overflowed = false;
+        self.overflowed = false;
+        self.bang_line = false;
+        self.directive_len = 0;
+    }
+
+    fn push_directive_byte(&mut self, b: u8) {
+        if self.directive_len == 0 && b.is_ascii_whitespace() {
+            return;
+        }
+        if self.directive_len < self.directive_head.len() {
+            self.directive_head[self.directive_len] = b;
+            self.directive_len += 1;
+        }
+    }
+
+    fn push_rule_byte(&mut self, b: u8) {
+        if self.overflowed {
+            return;
+        }
+        let next_len = self
+            .line_buf
+            .len()
+            .saturating_add(self.pending_ws.len())
+            .saturating_add(1);
+        if b.is_ascii_whitespace() {
+            if !self.pending_ws_overflowed {
+                if next_len <= self.max_candidate_len {
+                    self.pending_ws.push(b);
+                } else {
+                    self.pending_ws_overflowed = true;
+                }
+            }
+            return;
+        }
+        if self.pending_ws_overflowed || next_len > self.max_candidate_len {
+            self.overflowed = true;
+            self.line_buf.clear();
+            self.pending_ws.clear();
+            return;
+        }
+        if !self.pending_ws.is_empty() {
+            self.line_buf.extend_from_slice(&self.pending_ws);
+            self.pending_ws.clear();
+        }
+        self.line_buf.push(b);
+    }
+
+    fn push(&mut self, b: u8) {
+        if b == b'\n' {
+            self.flush();
+        } else if self.bang_line {
+            self.push_directive_byte(b);
+        } else if self.leading_ws {
+            if !b.is_ascii_whitespace() {
+                self.leading_ws = false;
+                if self.track_conditionals && b == b'!' {
+                    self.bang_line = true;
+                } else {
+                    self.push_rule_byte(b);
+                }
+            }
+        } else {
+            self.push_rule_byte(b);
+        }
+    }
+}
+
 fn copy_and_scan_existing(
     r: &mut dyn Read,
     out: &mut crate::modules::download::ctx::SyncStageWriter,
@@ -864,51 +990,8 @@ fn copy_and_scan_existing(
 ) -> Result<(Option<u8>, std::collections::HashSet<blake3::Hash>), SaveError> {
     let mut buf = vec![0u8; 64 * 1024];
     let mut last = None;
-    let mut hits = std::collections::HashSet::new();
     let scan = !candidates.is_empty() && max_candidate_len > 0;
-    let mut line_buf: Vec<u8> = Vec::new();
-    let mut pending_ws: Vec<u8> = Vec::new();
-    let mut leading_ws = true;
-    let mut pending_ws_overflowed = false;
-    let mut overflowed = false;
-    let mut if_depth = 0usize;
-    let mut bang_line = false;
-    let mut directive_head = [0u8; 6];
-    let mut directive_len = 0usize;
-
-    let flush_line = |line_buf: &mut Vec<u8>,
-                      pending_ws: &mut Vec<u8>,
-                      leading_ws: &mut bool,
-                      pending_ws_overflowed: &mut bool,
-                      overflowed: &mut bool,
-                      if_depth: &mut usize,
-                      bang_line: &mut bool,
-                      directive_head: &mut [u8; 6],
-                      directive_len: &mut usize,
-                      hits: &mut std::collections::HashSet<blake3::Hash>| {
-        if track_conditionals && *bang_line {
-            let head = &directive_head[..*directive_len];
-            if head.starts_with(b"#if") {
-                *if_depth = if_depth.saturating_add(1);
-            } else if head.starts_with(b"#endif") {
-                *if_depth = if_depth.saturating_sub(1);
-            }
-        } else if *if_depth == 0
-            && !*overflowed
-            && !line_buf.is_empty()
-            && let Some((key, _)) = line_dedup_key(line_buf)
-            && candidates.contains(&key)
-        {
-            hits.insert(key);
-        }
-        line_buf.clear();
-        pending_ws.clear();
-        *leading_ws = true;
-        *pending_ws_overflowed = false;
-        *overflowed = false;
-        *bang_line = false;
-        *directive_len = 0;
-    };
+    let mut scanner = ExistingLineScanner::new(candidates, max_candidate_len, track_conditionals);
 
     loop {
         let k = r.read(&mut buf).map_err(anyhow::Error::from)?;
@@ -918,89 +1001,16 @@ fn copy_and_scan_existing(
         last = buf.get(k - 1).copied();
         out.write(&buf[..k])
             .map_err(|e| body_err(BodyError::from(e), max))?;
-        if !scan {
-            continue;
-        }
-        for &b in &buf[..k] {
-            if b == b'\n' {
-                flush_line(
-                    &mut line_buf,
-                    &mut pending_ws,
-                    &mut leading_ws,
-                    &mut pending_ws_overflowed,
-                    &mut overflowed,
-                    &mut if_depth,
-                    &mut bang_line,
-                    &mut directive_head,
-                    &mut directive_len,
-                    &mut hits,
-                );
-                continue;
+        if scan {
+            for &b in &buf[..k] {
+                scanner.push(b);
             }
-            if bang_line {
-                if directive_len == 0 && b.is_ascii_whitespace() {
-                    continue;
-                }
-                if directive_len < directive_head.len() {
-                    directive_head[directive_len] = b;
-                    directive_len += 1;
-                }
-                continue;
-            }
-            if leading_ws {
-                if b.is_ascii_whitespace() {
-                    continue;
-                }
-                leading_ws = false;
-                if track_conditionals && b == b'!' {
-                    bang_line = true;
-                    continue;
-                }
-            }
-            if overflowed {
-                continue;
-            }
-            if b.is_ascii_whitespace() {
-                if pending_ws_overflowed {
-                    continue;
-                }
-                if line_buf.len().saturating_add(pending_ws.len()).saturating_add(1) <= max_candidate_len {
-                    pending_ws.push(b);
-                } else {
-                    pending_ws_overflowed = true;
-                }
-                continue;
-            }
-            if pending_ws_overflowed
-                || line_buf.len().saturating_add(pending_ws.len()).saturating_add(1) > max_candidate_len
-            {
-                overflowed = true;
-                line_buf.clear();
-                pending_ws.clear();
-                continue;
-            }
-            if !pending_ws.is_empty() {
-                line_buf.extend_from_slice(&pending_ws);
-                pending_ws.clear();
-            }
-            line_buf.push(b);
         }
     }
     if scan {
-        flush_line(
-            &mut line_buf,
-            &mut pending_ws,
-            &mut leading_ws,
-            &mut pending_ws_overflowed,
-            &mut overflowed,
-            &mut if_depth,
-            &mut bang_line,
-            &mut directive_head,
-            &mut directive_len,
-            &mut hits,
-        );
+        scanner.flush();
     }
-    Ok((last, hits))
+    Ok((last, scanner.hits))
 }
 
 pub async fn append(

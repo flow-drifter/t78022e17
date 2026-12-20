@@ -466,6 +466,32 @@ interface DeviceInventoryIndex {
   unambiguousLabelById: ReadonlyMap<string, string>;
 }
 
+function addToSetMap(map: Map<string, Set<string>>, key: string, value: string) {
+  let set = map.get(key);
+  if (!set) {
+    set = new Set();
+    map.set(key, set);
+  }
+  set.add(value);
+}
+
+function classifyDeviceAmbiguity(edgesPerId: ReadonlyMap<string, ReadonlySet<string>>): {
+  ambiguousIds: Set<string>;
+  edgeByUnambiguousId: Map<string, string>;
+} {
+  const ambiguousIds = new Set<string>();
+  const edgeByUnambiguousId = new Map<string, string>();
+  for (const [id, edges] of edgesPerId) {
+    if (edges.size > 1) {
+      ambiguousIds.add(id);
+    } else {
+      const [only] = edges;
+      if (only) edgeByUnambiguousId.set(id, only);
+    }
+  }
+  return { ambiguousIds, edgeByUnambiguousId };
+}
+
 function indexKnownDevices(
   devices: readonly KnownDevice[] | undefined,
   edgeMap: ReadonlyMap<string, string>,
@@ -478,34 +504,15 @@ function indexKnownDevices(
     if (!existing || (!existing.name && d.name)) {
       byEdgeId.set(key, d);
     }
-    let set = edgesPerId.get(d.id);
-    if (!set) {
-      set = new Set();
-      edgesPerId.set(d.id, set);
-    }
-    set.add(d.edge);
+    addToSetMap(edgesPerId, d.id, d.edge);
   }
 
   const deduped = [...byEdgeId.values()];
-  const ambiguousIds = new Set<string>();
-  const edgeByUnambiguousId = new Map<string, string>();
-  for (const [id, edges] of edgesPerId) {
-    if (edges.size > 1) ambiguousIds.add(id);
-    else {
-      const [only] = edges;
-      if (only) edgeByUnambiguousId.set(id, only);
-    }
-  }
+  const { ambiguousIds, edgeByUnambiguousId } = classifyDeviceAmbiguity(edgesPerId);
 
   const nameEdges = new Map<string, Set<string>>();
   for (const d of deduped) {
-    const base = escapeControl(d.name || d.mac);
-    let set = nameEdges.get(base);
-    if (!set) {
-      set = new Set();
-      nameEdges.set(base, set);
-    }
-    set.add(d.edge);
+    addToSetMap(nameEdges, escapeControl(d.name || d.mac), d.edge);
   }
 
   const labelByEdgeId = new Map<string, string>();
@@ -1005,7 +1012,7 @@ function QueriesNotices({
       )}
 
       {exportNotice && (
-        <div className="log-gap" role="status">
+        <output className="log-gap">
           <Note
             severity="warning"
             title="Partial query export"
@@ -1023,7 +1030,7 @@ function QueriesNotices({
               the rest.
             </p>
           </Note>
-        </div>
+        </output>
       )}
     </>
   );
@@ -1296,8 +1303,7 @@ export function LiveQueriesPage({
   const compatibleFollowSnapshot =
     following &&
     sessionKey &&
-    followSnapshot &&
-    followSnapshot.sessionKey === sessionKey &&
+    followSnapshot?.sessionKey === sessionKey &&
     followSnapshot.listScopeKey === listScopeKey &&
     followSnapshot.totalsScopeKey === totalsScopeKey &&
     (followSnapshot.from !== from || followSnapshot.to !== to)

@@ -355,10 +355,12 @@ function coverageBadge(state: string, pending: number): { label: string; tone: s
   return null;
 }
 
+type TrialWindow = "1h" | "6h" | "24h" | "72h";
+
 export function trialMatchFilters(
   profileId: string,
   bundleId: string,
-  window: "1h" | "6h" | "24h" | "72h",
+  window: TrialWindow,
   res: TrialResults | undefined,
 ): LiveFilters {
   const base: LiveFilters = {
@@ -408,7 +410,7 @@ export function LiveBundleTrialCard({
   go: Go;
   onDone?: (outcome: TrialOutcome) => void;
 }>) {
-  const [window, setWindow] = useState<"1h" | "6h" | "24h" | "72h">("24h");
+  const [window, setWindow] = useState<TrialWindow>("24h");
   const resultsQuery = useTrialResults(profile.id, bundle.id, window);
   const resolvedQuery = useProfileResolvedRevision(profile.id, true);
   const bundlesQuery = useEntities("bundles");
@@ -451,7 +453,7 @@ export function LiveBundleTrialCard({
           small
           label="Trial window"
           value={window}
-          onChange={(v) => setWindow(v as "1h" | "6h" | "24h" | "72h")}
+          onChange={(v) => setWindow(v as TrialWindow)}
           options={[
             { value: "1h", label: "1 hour" },
             { value: "6h", label: "6 hours" },
