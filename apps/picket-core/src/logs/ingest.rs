@@ -1731,13 +1731,14 @@ fn store_one(
                         *allows += 1;
                     }
                     tx.execute(
-                        "INSERT INTO temp_allows(edge_id, allow_id, client, device, kind, target, profile, created_at, expires_at, updated_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?9, ?7, ?8, ?7)
+                        "INSERT INTO temp_allows(edge_id, allow_id, client, device, kind, target, profile, created_at, expires_at, updated_at, subdomains)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?9, ?7, ?8, ?7, ?10)
                          ON CONFLICT(edge_id, allow_id) DO UPDATE SET client = excluded.client, device = excluded.device,
                             kind = excluded.kind, target = excluded.target, profile = excluded.profile, expires_at = excluded.expires_at,
+                            subdomains = coalesce(excluded.subdomains, temp_allows.subdomains),
                             created_at = coalesce(temp_allows.created_at, excluded.created_at),
                             updated_at = excluded.updated_at",
-                        params![edge, a.allow_id, a.source_addr, a.device, kind, a.target, ts, expires, a.profile],
+                        params![edge, a.allow_id, a.source_addr, a.device, kind, a.target, ts, expires, a.profile, a.subdomains],
                     )?;
                     // Any activation record (`created` or `changed`) proves the edge made the
                     // grant, so a `requested` grant leaves the manifest, a pre-delivery cancel
@@ -1766,18 +1767,19 @@ fn store_one(
                     let was_active = matches!(existing, Some((_, None)));
                     let newly_ended = existing.is_none() || was_active;
                     tx.execute(
-                        "INSERT INTO temp_allows(edge_id, allow_id, client, device, kind, target, profile, expires_at, ended_at, updated_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?9, ?7, ?8, ?8)
+                        "INSERT INTO temp_allows(edge_id, allow_id, client, device, kind, target, profile, expires_at, ended_at, updated_at, subdomains)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?9, ?7, ?8, ?8, ?10)
                          ON CONFLICT(edge_id, allow_id) DO UPDATE SET
                             client = coalesce(temp_allows.client, excluded.client),
                             device = coalesce(temp_allows.device, excluded.device),
                             kind = coalesce(temp_allows.kind, excluded.kind),
                             target = coalesce(temp_allows.target, excluded.target),
                             profile = coalesce(temp_allows.profile, excluded.profile),
+                            subdomains = coalesce(excluded.subdomains, temp_allows.subdomains),
                             expires_at = coalesce(excluded.expires_at, temp_allows.expires_at),
                             ended_at = coalesce(temp_allows.ended_at, excluded.ended_at),
                             updated_at = excluded.updated_at",
-                        params![edge, a.allow_id, a.source_addr, a.device, kind, a.target, expires, ts, a.profile],
+                        params![edge, a.allow_id, a.source_addr, a.device, kind, a.target, expires, ts, a.profile, a.subdomains],
                     )?;
                     if was_active {
                         *allows = (*allows - 1).max(0);

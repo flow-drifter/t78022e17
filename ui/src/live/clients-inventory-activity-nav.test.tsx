@@ -17,15 +17,13 @@ import {
 } from "./clients-test-fixtures";
 
 describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, and navigation (#1255-#1261)", () => {
-  it("excludes known UniFi infrastructure from Client Devices & active counts while preserving reused-IP and cross-gateway clients (#1255, #1256)", async () => {
+  it("lists Core's client devices without UniFi infrastructure, preserving reused-IP and cross-gateway clients (#1255, #1256, #1367)", async () => {
     const gw = makeDevice({ id: "gw-1", mac: "02:00:00:00:00:01", name: "Core UDM", is_gateway: true, type: "udm" });
     const ap = makeDevice({ id: "ap-1", mac: "02:00:00:00:00:02", name: "Hallway AP", ips: ["192.0.2.2"] });
     const sw = makeDevice({ id: "sw-1", mac: "02:00:00:00:00:03", name: "Core Switch", type: "usw" });
 
+    // Core leaves e1's equipment out of `clients_only` results; the UI no longer filters it.
     const seenRows: SeenDevice[] = [
-      makeSeen({ edge: "e1", key: gw.mac!, mac: gw.mac, id: gw.id, queries: 10 }),
-      makeSeen({ edge: "e1", key: ap.mac!, mac: ap.mac, id: ap.id, addresses: ["192.0.2.2"], queries: 20 }),
-      makeSeen({ edge: "e1", key: sw.mac!, mac: sw.mac, id: sw.id, queries: 8 }),
       // Same controller ID on ANOTHER gateway (e2) is a genuine client, NOT e1's AP.
       makeSeen({ edge: "e2", key: "02:00:00:00:99:02", mac: "02:00:00:00:99:02", id: "ap-1", dhcp_name: "Cabin Laptop", queries: 4 }),
       // Reused IP address-only observed client (shares 192.0.2.2 with e1 AP): must NOT be excluded by IP!
@@ -59,7 +57,13 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
         ],
         clients: () => [offlineRoamE1, roamE2],
         unifiDevices: () => [gw, ap, sw],
-        seen: () => ({ items: seenRows, next_cursor: null, total: seenRows.length, complete: true }),
+        seen: () => ({
+          items: seenRows,
+          next_cursor: null,
+          total: seenRows.length,
+          complete: true,
+          inventory_complete: true,
+        }),
       }),
     );
 
@@ -68,14 +72,15 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     expect(screen.getByRole("link", { name: "Cabin Laptop" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "192.0.2.2" })).toBeInTheDocument();
 
-    // Known UniFi equipment on e1 is excluded from rows and from active count (4 genuine active clients, not 7!).
     expect(screen.queryByText(gw.mac!)).not.toBeInTheDocument();
-    expect(screen.queryByText(ap.mac!)).not.toBeInTheDocument();
-    expect(screen.queryByText(sw.mac!)).not.toBeInTheDocument();
     expect(screen.getByText(/Showing 4 clients \(4 active/)).toBeInTheDocument();
 
-    // Requested per_edge=true on /devices for gateway-faithful counts.
-    expect(api.calls.some((c) => c.path === "/devices" && c.query.get("per_edge") === "true")).toBe(true);
+    // Requested per_edge=true and clients_only=true on /devices for gateway-faithful client counts.
+    expect(
+      api.calls.some(
+        (c) => c.path === "/devices" && c.query.get("per_edge") === "true" && c.query.get("clients_only") === "true",
+      ),
+    ).toBe(true);
     const e1Row = screen.getByRole("link", { name: "Roaming Tablet" }).closest("tr")!;
     const e2Row = screen.getByRole("link", { name: "Roaming Tablet Cabin" }).closest("tr")!;
     expect(within(e1Row).getByText("2 (1 blocked)")).toBeInTheDocument();
@@ -131,38 +136,34 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     expect(await screen.findByRole("link", { name: "Studio Mac" })).toBeInTheDocument();
     orderView.unmount();
 
-    // 1b. Unavailable /unifi/devices warns that equipment may appear as observed clients and recovers via Retry (#1255).
-    let devicesFail = true;
-    mockApi(
+    // 1b. When Core has not read a gateway's UniFi inventory, its equipment may be listed and the
+    // active count is approximate; once read, Core leaves the equipment out (#1255, #1367).
+    let inventoryRead = false;
+    const unreadAp = makeSeen({
+      edge: "e1",
+      key: "02:00:00:00:00:99",
+      mac: "02:00:00:00:00:99",
+      addresses: ["192.0.2.99"],
+      queries: 5,
+    });
+    const equipApi = mockApi(
       makeClientRoutes({
-        unifiDevices: () =>
-          devicesFail
-            ? reply(503, { error: { code: "unavailable", message: "Equipment list unavailable" } })
-            : [makeDevice({ id: "ap-9", mac: "02:00:00:00:00:99", name: "Hallway AP", type: "uap" })],
-        seen: () => ({
-          items: [
-            makeSeen({
-              edge: "e1",
-              key: "02:00:00:00:00:99",
-              mac: "02:00:00:00:00:99",
-              id: "ap-9",
-              addresses: ["192.0.2.99"],
-              queries: 5,
-            }),
-          ],
-          next_cursor: null,
-          total: 1,
-          complete: true,
-        }),
-        refuses: { devices: true },
+        seen: () =>
+          inventoryRead
+            ? { items: [], next_cursor: null, total: 0, complete: true, inventory_complete: true }
+            : { items: [unreadAp], next_cursor: null, total: 1, complete: true, inventory_complete: false },
       }),
     );
     const equipView = renderLive("/clients");
-    expect(await screen.findByText("UniFi equipment list unavailable")).toBeInTheDocument();
+    expect(await screen.findByText("UniFi inventory not read for every gateway")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "02:00:00:00:00:99" })).toBeInTheDocument();
-    devicesFail = false;
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(screen.getByText(/\(about 1 active/)).toBeInTheDocument();
+    // The equipment list feeds uplink names only; the rows come from Core's client list.
+    expect(equipApi.calls.some((c) => c.path === "/unifi/devices")).toBe(true);
+    inventoryRead = true;
+    await equipView.qc.invalidateQueries({ queryKey: ["devices"] });
     await waitFor(() => expect(screen.queryByRole("link", { name: "02:00:00:00:00:99" })).not.toBeInTheDocument());
+    expect(screen.queryByText("UniFi inventory not read for every gateway")).not.toBeInTheDocument();
     equipView.unmount();
 
     // 2. Expired observed-client deep link (422 range_not_retained) falls back to retained lookup and resolves!
@@ -340,6 +341,7 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
       source_addr: "192.0.2.20",
       kind: "dns",
       target: "docs.example.org",
+      subdomains: true,
       profile: "kids",
       state: "active",
       revoke_pending: false,
@@ -375,21 +377,6 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
       state: "requested",
     };
 
-    const madeSubdomainsGrant: AllowGrant = {
-      edge: "e1",
-      id: "a-dns-1",
-      record: "rec-dns-1",
-      device: "02:00:00:00:01:01",
-      device_id: "c1",
-      source_addr: "192.0.2.20",
-      target: "docs.example.org",
-      subdomains: true,
-      profile: "kids",
-      requested_at: T0,
-      expires_at: T_FUT,
-      state: "made",
-      allow_state: "active",
-    };
     const extAllow: TempAllowView = {
       edge: "e1",
       allow_id: "a-ext-1",
@@ -398,6 +385,22 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
       source_addr: "192.0.2.20",
       kind: "dns",
       target: "cdn.example.org",
+      subdomains: false,
+      profile: "kids",
+      created_at: T0,
+      expires_at: T_FUT,
+      state: "active",
+      revoke_pending: false,
+    };
+    const unstatedAllow: TempAllowView = {
+      edge: "e1",
+      allow_id: "a-unstated-1",
+      device: "02:00:00:00:01:01",
+      device_id: "c1",
+      source_addr: "192.0.2.20",
+      kind: "dns",
+      target: "old.example.org",
+      subdomains: null,
       profile: "kids",
       created_at: T0,
       expires_at: T_FUT,
@@ -469,9 +472,10 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     expect(within(row).getByText("1 pending")).toBeInTheDocument();
     zeroActiveView.unmount();
 
-    // 2. With active DNS (matching subdomains grant) + extension DNS (unreported scope) + IP allow + truncation:
-    activeList = [dnsAllow, extAllow, ipAllow, historicalIpOnlyAllow];
-    grantsList = [pendingGrant, madeSubdomainsGrant];
+    // 2. Active DNS allows whose scope Core reports (one whose grant is off the loaded page, one the
+    // extension made with no grant), one whose scope was never reported, an IP allow, and truncation:
+    activeList = [dnsAllow, extAllow, unstatedAllow, ipAllow, historicalIpOnlyAllow];
+    grantsList = [pendingGrant];
     truncateAllows = true;
     const view = renderLive("/clients/e1%7Cc1");
     const ov = await findPanel("Overview");
@@ -481,9 +485,10 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     expect(within(ov).getByText("198.51.100.10")).toBeInTheDocument();
     expect(within(ov).getAllByText("Kids").length).toBeGreaterThanOrEqual(1);
 
-    // Matching grant with subdomains: true carries match=suffix and "Target and subdomains" in Revoke dialog.
+    // Core's scope, not a grant, sets match=suffix and "Target and subdomains" in the Revoke dialog.
     const dnsCard = within(ov).getByText("docs.example.org").closest<HTMLElement>(".live-card")!;
     const extCard = within(ov).getByText("cdn.example.org").closest<HTMLElement>(".live-card")!;
+    const unstatedCard = within(ov).getByText("old.example.org").closest<HTMLElement>(".live-card")!;
     const ipCard = within(ov).getByText("198.51.100.10").closest<HTMLElement>(".live-card")!;
     const queryLink = within(dnsCard).getByRole("link", { name: /Open in Queries/i });
     expect(queryLink.getAttribute("href")).toContain("edge=e1");
@@ -491,12 +496,21 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     expect(queryLink.getAttribute("href")).toContain("qname=docs.example.org");
     expect(queryLink.getAttribute("href")).toContain("match=suffix");
     expect(within(ipCard).queryByRole("link", { name: /Open in Queries/i })).not.toBeInTheDocument();
+    expect(ipCard).toHaveTextContent("This IP address only");
 
-    // Extension allow with no matching grant shows "Scope not reported" instead of falsely claiming exact.
+    // An extension-made allow with no grant has its exact scope from Core.
+    expect(extCard).toHaveTextContent("Exact target only");
+    expect(within(extCard).getByRole("link", { name: /Open in Queries/i }).getAttribute("href")).toContain("match=exact");
     fireEvent.click(within(extCard).getByRole("button", { name: "Revoke" }));
     const extDlg = await screen.findByRole("dialog");
-    expect(extDlg).toHaveTextContent("Scope not reported");
+    expect(extDlg).toHaveTextContent("Exact target only");
     fireEvent.click(within(extDlg).getByRole("button", { name: "Cancel" }));
+
+    // A scope never reported is said to be unknown, and Queries isn't narrowed to either match.
+    expect(unstatedCard).toHaveTextContent("Scope not reported by the gateway");
+    expect(within(unstatedCard).getByRole("link", { name: /Open in Queries/i }).getAttribute("href")).not.toContain(
+      "match=",
+    );
 
     // Cancel sends nothing; Confirm sends exactly once.
     fireEvent.click(within(dnsCard).getByRole("button", { name: "Revoke" }));

@@ -725,6 +725,9 @@ pub struct KnownDevices {
     /// (MAC, edge) → ID. A UniFi device's own ID, where the controller also keeps a client record
     /// of its MAC: either finds it.
     ids: BTreeMap<(String, String), String>,
+    /// (edge, lowercase MAC) of every UniFi device (gateway, switch or access point), with an ID
+    /// or without.
+    equipment: BTreeSet<(String, String)>,
 }
 
 impl KnownDevices {
@@ -738,6 +741,11 @@ impl KnownDevices {
                 .clients
                 .iter()
                 .map(|c| (&c.id, &c.mac, c.name.as_ref().or(c.hostname.as_ref()), false));
+            known.equipment.extend(
+                inv.devices
+                    .iter()
+                    .map(|d| (edge.clone(), d.mac.to_ascii_lowercase())),
+            );
             let devices = inv.devices.iter().map(|d| (&d.id, &d.mac, Some(&d.name), true));
             for (id, mac, name, unifi_device) in clients.chain(devices) {
                 let Some(id) = id else { continue };
@@ -760,6 +768,16 @@ impl KnownDevices {
 
     pub fn list(&self) -> &[KnownDevice] {
         &self.list
+    }
+
+    /// The (edge, lowercase MAC) of every UniFi device the snapshots list.
+    pub fn equipment(&self) -> impl Iterator<Item = &(String, String)> {
+        self.equipment.iter()
+    }
+
+    /// Whether core holds a read of `edge`'s controller inventory.
+    pub fn has_inventory(&self, edge: &str) -> bool {
+        self.reads.contains_key(edge)
     }
 
     /// The MAC of the device with this ID.

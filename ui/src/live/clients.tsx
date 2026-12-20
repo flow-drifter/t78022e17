@@ -83,7 +83,6 @@ import {
   findKnownUnifiDeviceForClientKey,
   formatClientsFooter,
   hasActiveClientFilters,
-  isKnownUnifiInfrastructureSeen,
   matchesClientFilters,
   matchesClientSearch,
   matchesDeviceAllows,
@@ -450,7 +449,7 @@ function ClientsPageAlerts({
   unifiDevicesError,
   unifiDevicesHasData,
   unifiDevicesFetching,
-  unifiDevicesPendingWithSeen,
+  inventoryIncomplete,
   onRetryUnifiDevices,
   seenError,
   seenPendingWithClients,
@@ -475,7 +474,7 @@ function ClientsPageAlerts({
   unifiDevicesError: unknown;
   unifiDevicesHasData: boolean;
   unifiDevicesFetching: boolean;
-  unifiDevicesPendingWithSeen: boolean;
+  inventoryIncomplete: boolean;
   onRetryUnifiDevices: () => void;
   seenError: unknown;
   seenPendingWithClients: boolean;
@@ -510,14 +509,17 @@ function ClientsPageAlerts({
         fetching={unifiDevicesFetching}
         titleFresh="UniFi equipment list unavailable"
         titleStale="Showing last loaded UniFi equipment list"
-        prefixFresh="UniFi equipment could not be loaded; access points, switches, or gateways may appear as observed clients: "
-        prefixStale="Could not refresh UniFi equipment; newly added equipment may appear as observed clients: "
+        prefixFresh="UniFi equipment could not be loaded; uplink names may be missing: "
+        prefixStale="Could not refresh UniFi equipment; uplink names may be out of date: "
         onRetry={onRetryUnifiDevices}
       />
-      {unifiDevicesPendingWithSeen && !unifiDevicesError && (
+      {inventoryIncomplete && (
         <div className="log-gap">
-          <Note title="Loading UniFi equipment list">
-            <p>Observed log rows may briefly include UniFi equipment until equipment inventory finishes loading.</p>
+          <Note title="UniFi inventory not read for every gateway">
+            <p>
+              Core has not read the UniFi inventory of a gateway with observed devices yet, so its access points,
+              switches, or gateways may appear as observed clients and the active count may include them.
+            </p>
           </Note>
         </div>
       )}
@@ -603,13 +605,14 @@ export function LiveClientsPage({
   useControllerStatus();
   const clientsQuery = useUnifiClients();
   const unifiDevicesQuery = useUnifiDevices();
+  // Core leaves out known UniFi equipment before it counts and pages (`clients_only`).
   const seenQuery = useSeenDevicesPages(
-    { ...rangeParams, per_edge: true },
+    { ...rangeParams, per_edge: true, clients_only: true },
     { limit: 1000, keepPrevious: Boolean(range.hours) },
   );
   const searchOffPage = Boolean(trimmed) && seenQuery.hasNextPage;
   const seenSearchQuery = useSeenDevicesPages(
-    { ...rangeParams, per_edge: true, q: trimmed },
+    { ...rangeParams, per_edge: true, clients_only: true, q: trimmed },
     { limit: 1000, enabled: searchOffPage, keepPrevious: Boolean(range.hours) },
   );
   const edgesQuery = useEdges();
@@ -645,15 +648,7 @@ export function LiveClientsPage({
     [networksQuery.data],
   );
 
-  const excludedActiveCount = useMemo(
-    () =>
-      seenItems.filter((d) => d.queries > 0 && isKnownUnifiInfrastructureSeen(d, unifiDevicesQuery.data)).length,
-    [seenItems, unifiDevicesQuery.data],
-  );
-  const rows = useMemo(
-    () => combineClients(clientsQuery.data ?? [], seenItems, unifiDevicesQuery.data),
-    [clientsQuery.data, seenItems, unifiDevicesQuery.data],
-  );
+  const rows = useMemo(() => combineClients(clientsQuery.data ?? [], seenItems), [clientsQuery.data, seenItems]);
 
   const asOfMs = Math.max(allowsQuery.dataUpdatedAt, grantsQuery.dataUpdatedAt);
   const contexts = useMemo<ClientRowContext[]>(
@@ -689,17 +684,18 @@ export function LiveClientsPage({
   const isFiltered = Boolean(trimmed) || hasActiveClientFilters(filters);
   const hasNextObservedPage = searchOffPage ? seenSearchQuery.hasNextPage : seenQuery.hasNextPage;
   const unifiDevicesLoaded = unifiDevicesQuery.data !== undefined;
+  const searchFirstPage = searchOffPage ? seenSearchQuery.data?.pages[0] : undefined;
+  // False when a gateway's UniFi inventory is unread: Core could not leave out its equipment.
+  const inventoryComplete = [firstPage, searchFirstPage].every((p) => p?.inventory_complete !== false);
 
-  const { activeCount, activeComplete } = computeClientActiveSummary({
+  const { activeCount, activeBound } = computeClientActiveSummary({
     allRows: rows,
     visibleRows: visibleContexts.map((c) => c.row),
-    excludedActiveCount,
-    totalEquipmentCount: unifiDevicesQuery.data?.length ?? 0,
     isFiltered,
     firstPageTotal: firstPage?.total,
     firstPageComplete: firstPage?.complete ?? true,
     hasNextPage: hasNextObservedPage,
-    unifiDevicesLoaded,
+    inventoryComplete,
   });
 
   const emptyText = resolveClientsEmptyMessage({
@@ -709,12 +705,7 @@ export function LiveClientsPage({
     seenError,
     seenHasData: firstPage !== undefined,
   });
-  const totalComplete =
-    !hasNextObservedPage &&
-    (firstPage?.complete ?? true) &&
-    !seenError &&
-    !clientsQuery.error &&
-    unifiDevicesLoaded;
+  const totalComplete = !hasNextObservedPage && (firstPage?.complete ?? true) && !seenError && !clientsQuery.error;
 
   function toggleSort(column: ClientSortColumn) {
     setSort((prev) =>
@@ -741,7 +732,7 @@ export function LiveClientsPage({
         unifiDevicesError={unifiDevicesQuery.error}
         unifiDevicesHasData={unifiDevicesLoaded}
         unifiDevicesFetching={unifiDevicesQuery.isFetching}
-        unifiDevicesPendingWithSeen={unifiDevicesQuery.isPending && seenItems.length > 0}
+        inventoryIncomplete={!inventoryComplete}
         onRetryUnifiDevices={() => void unifiDevicesQuery.refetch()}
         seenError={seenError}
         seenPendingWithClients={seenQuery.isPending && (clientsQuery.data?.length ?? 0) > 0}
@@ -810,7 +801,7 @@ export function LiveClientsPage({
         />
       </div>
       <ClientsListFooter
-        summary={formatClientsFooter(visibleContexts.length, rows.length, activeCount, activeComplete, range, totalComplete)}
+        summary={formatClientsFooter(visibleContexts.length, rows.length, activeCount, activeBound, range, totalComplete)}
         activePager={
           searchOffPage && seenSearchQuery.hasNextPage
             ? {
@@ -845,10 +836,12 @@ function formatTempAllowState(allow: TempAllowView): { label: string; tone: stri
   return { label: "Ended", tone: "gray" };
 }
 
-function formatAllowScopeLabel(subdomains: boolean | undefined): string {
+/** Scope as Core reports it: a DNS allow's exact target or its subdomains too, an IP allow's address, or unknown. */
+function formatAllowScopeLabel(isDns: boolean, subdomains: boolean | null | undefined): string {
+  if (!isDns) return "This IP address only";
   if (subdomains === true) return "Target and subdomains";
   if (subdomains === false) return "Exact target only";
-  return "Scope not reported";
+  return "Scope not reported by the gateway";
 }
 
 function buildDnsTargetQueryFilters(opts: {
@@ -856,7 +849,7 @@ function buildDnsTargetQueryFilters(opts: {
   controllerId: string | null;
   sourceAddr: string | null | undefined;
   target: string;
-  subdomains?: boolean;
+  subdomains?: boolean | null;
 }): LiveFilters {
   const cleanTarget = opts.target.replace(/\.$/, "");
   const out: LiveFilters = {
@@ -872,7 +865,6 @@ function buildDnsTargetQueryFilters(opts: {
 
 function ActiveTempAllowCard({
   allow,
-  subdomains,
   clientLabel,
   edgeLabel,
   controllerId,
@@ -882,7 +874,6 @@ function ActiveTempAllowCard({
   go,
 }: Readonly<{
   allow: TempAllowView;
-  subdomains: boolean | undefined;
   clientLabel: string;
   edgeLabel: string;
   controllerId: string | null;
@@ -894,7 +885,7 @@ function ActiveTempAllowCard({
   const isDns = !allow.kind || allow.kind === "dns";
   const stateInfo = formatTempAllowState(allow);
   const displayTarget = displayText(allow.target || allow.allow_id, flagged);
-  const scopeLabel = formatAllowScopeLabel(subdomains);
+  const scopeLabel = formatAllowScopeLabel(isDns, allow.subdomains);
   const queryFilters =
     isDns && allow.target
       ? buildDnsTargetQueryFilters({
@@ -902,7 +893,7 @@ function ActiveTempAllowCard({
           controllerId,
           sourceAddr: allow.source_addr,
           target: allow.target,
-          subdomains,
+          subdomains: allow.subdomains,
         })
       : null;
 
@@ -912,6 +903,7 @@ function ActiveTempAllowCard({
         rows={[
           { label: "Target", value: <code>{displayTarget}</code> },
           { label: "Kind", value: formatTempAllowKind(allow.kind) },
+          { label: "Scope", value: scopeLabel },
           ...(allow.profile ? [{ label: "Profile", value: profileLabel(profiles, allow.profile) }] : []),
           {
             label: "Status",
@@ -989,7 +981,7 @@ function GrantCard({
   const refused = status.kind === "refused";
   const pending = status.kind === "pending";
   const displayTarget = displayText(grant.target, flagged);
-  const scopeText = grant.subdomains ? "Target and subdomains" : "Exact target only";
+  const scopeText = formatAllowScopeLabel(true, grant.subdomains);
   const queryFilters = buildDnsTargetQueryFilters({
     edge: grant.edge,
     controllerId,
@@ -1123,10 +1115,6 @@ function ClientAllowsSection({
   const openAlerts = useOpenAlerts().data;
   const flagged = useMemo(() => flaggedDomainsOf(openAlerts), [openAlerts]);
   const revokeMutation = useRevokeTempAllow();
-  const grantsById = useMemo(
-    () => new Map(grants.map((g) => [`${g.edge}|${g.id}`, g])),
-    [grants],
-  );
   const activeAllowIds = useMemo(() => new Set(allows.map((a) => a.allow_id)), [allows]);
   const controllerId = row.client?.id?.trim() || row.seen?.id?.trim() || null;
   const clientLabel = row.mac ? `${escapeControl(row.name)} (${escapeControl(row.mac)})` : escapeControl(row.name);
@@ -1189,7 +1177,6 @@ function ClientAllowsSection({
         <ActiveTempAllowCard
           key={a.allow_id}
           allow={a}
-          subdomains={grantsById.get(`${a.edge}|${a.allow_id}`)?.subdomains}
           clientLabel={clientLabel}
           edgeLabel={edgeLabel}
           controllerId={controllerId}

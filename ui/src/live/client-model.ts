@@ -787,57 +787,60 @@ export function compareClientRows(a: ClientRowContext, b: ClientRowContext, sort
   return sort.desc ? -cmp : cmp;
 }
 
+/**
+ * How exact an active count is: `exact`; `atLeast` when Core's scan stopped at its bound or rows
+ * remain unloaded; `approximate` when a gateway's UniFi inventory is unread, so Core could not
+ * leave out its equipment and the count may include it.
+ */
+export type CountBound = "exact" | "atLeast" | "approximate";
+
+/**
+ * Active clients from `GET devices?clients_only=true`: Core leaves out UniFi equipment before it
+ * counts, so its `total` counts client devices on pages not loaded yet too.
+ */
 export function computeClientActiveSummary(opts: {
   allRows: readonly CombinedClientRow[];
   visibleRows: readonly CombinedClientRow[];
-  excludedActiveCount: number;
-  totalEquipmentCount?: number;
   isFiltered: boolean;
   firstPageTotal: number | undefined;
   firstPageComplete: boolean;
   hasNextPage: boolean;
-  unifiDevicesLoaded?: boolean;
-}): { activeCount: number; activeComplete: boolean } {
-  const equipmentReady = opts.unifiDevicesLoaded ?? true;
-  const visibleActive = opts.visibleRows.filter((r) => (r.seen?.queries ?? 0) > 0).length;
+  inventoryComplete: boolean;
+}): { activeCount: number; activeBound: CountBound } {
+  const isActive = (r: CombinedClientRow) => (r.seen?.queries ?? 0) > 0;
+  let activeCount: number;
+  let lowerBound: boolean;
   if (opts.isFiltered) {
-    return {
-      activeCount: visibleActive,
-      activeComplete: equipmentReady && opts.firstPageComplete && !opts.hasNextPage,
-    };
+    activeCount = opts.visibleRows.filter(isActive).length;
+    lowerBound = opts.hasNextPage || !opts.firstPageComplete;
+  } else {
+    const loadedActive = opts.allRows.filter(isActive).length;
+    activeCount = Math.max(loadedActive, opts.firstPageTotal ?? 0);
+    lowerBound = !opts.firstPageComplete || (opts.hasNextPage && opts.firstPageTotal === undefined);
   }
-  const loadedActive = opts.allRows.filter((r) => (r.seen?.queries ?? 0) > 0).length;
-  if (!opts.hasNextPage && opts.firstPageComplete) {
-    return { activeCount: loadedActive, activeComplete: equipmentReady };
-  }
-  // When additional observed pages remain unloaded, subtract all known per-edge UniFi
-  // equipment so the reported lower bound ("+") can never exceed the true client count.
-  const maxEquipment = opts.hasNextPage
-    ? (opts.totalEquipmentCount ?? opts.excludedActiveCount)
-    : opts.excludedActiveCount;
-  const activeCount =
-    equipmentReady && opts.firstPageTotal !== undefined
-      ? Math.max(loadedActive, opts.firstPageTotal - maxEquipment)
-      : loadedActive;
-  return {
-    activeCount,
-    activeComplete: false,
-  };
+  let activeBound: CountBound = "exact";
+  if (!opts.inventoryComplete) activeBound = "approximate";
+  else if (lowerBound) activeBound = "atLeast";
+  return { activeCount, activeBound };
+}
+
+function formatCount(n: number, bound: CountBound): string {
+  if (bound === "approximate") return `about ${fmt(n)}`;
+  return `${fmt(n)}${bound === "atLeast" ? "+" : ""}`;
 }
 
 export function formatClientsFooter(
   shown: number,
   total: number,
   activeCount: number,
-  activeComplete: boolean,
+  activeBound: CountBound,
   range: TimeSpan,
   totalComplete = true,
 ): string {
   const totalLabel = `${fmt(total)}${totalComplete ? "" : "+"}`;
   const countPart = shown === total && totalComplete ? fmt(shown) : `${fmt(shown)} of ${totalLabel}`;
   const noun = total === 1 && totalComplete ? "client" : "clients";
-  const activePart = `${fmt(activeCount)}${activeComplete ? "" : "+"}`;
-  return `Showing ${countPart} ${noun} (${activePart} active in ${rangeLabel(range)})`;
+  return `Showing ${countPart} ${noun} (${formatCount(activeCount, activeBound)} active in ${rangeLabel(range)})`;
 }
 
 export function connectedClientsForDevice(

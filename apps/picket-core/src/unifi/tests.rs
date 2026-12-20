@@ -1114,6 +1114,7 @@ fn known_devices_mac_for_scopes_by_edge_and_rejects_ambiguous_unscoped_id() {
     let known = KnownDevices {
         reads: BTreeMap::new(),
         ids,
+        equipment: Default::default(),
         list: vec![
             KnownDevice {
                 id: "dev-1".into(),

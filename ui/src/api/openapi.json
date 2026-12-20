@@ -4622,6 +4622,13 @@
             "description": "False when the scan stopped at its bound (5,000 devices): `total` is then at least.",
             "type": "boolean"
           },
+          "inventory_complete": {
+            "description": "With `clients_only`: false when an edge with a UniFi controller whose inventory core hasn't\nread yet has records of a listed device by MAC, so that device may be equipment and `total`\nmay count it. Null without `clients_only`.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "items": {
             "items": {
               "$ref": "#/components/schemas/Device"
@@ -23316,6 +23323,13 @@
             "$ref": "#/components/schemas/AllowState",
             "description": "`active`, `revoked` (the edge acknowledged the revoke; its log hasn't reported the end\nyet), `ended` (the edge logged its end), or `expired` (past its reported expiry, no revoke\npending)."
           },
+          "subdomains": {
+            "description": "A `dns` allow's scope as its gateway reported it: true for the target and its subdomains,\nfalse for the target only. Null for an `ip` allow, which has no scope, and for a `dns`\nallow whose records never stated one.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "target": {
             "type": [
               "string",
@@ -28435,6 +28449,15 @@
       "get": {
         "operationId": "listDevices",
         "parameters": [
+          {
+            "description": "Client devices only: leave out the records of the gateways, switches and access points\nthe edges' UniFi controllers list, each on the edge whose controller lists it, before\ncounting, paging and combining across gateways. A device known only by its address is\nalways kept. `inventory_complete` says whether every inventory needed was read.",
+            "in": "query",
+            "name": "clients_only",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
           {
             "in": "query",
             "name": "cursor",

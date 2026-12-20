@@ -1246,6 +1246,10 @@ pub struct TempAllowView {
     /// `dns` or `ip`.
     pub kind: Option<String>,
     pub target: Option<String>,
+    /// A `dns` allow's scope as its gateway reported it: true for the target and its subdomains,
+    /// false for the target only. Null for an `ip` allow, which has no scope, and for a `dns`
+    /// allow whose records never stated one.
+    pub subdomains: Option<bool>,
     /// The profile whose block a `dns` allow lifts: it holds under that profile only. Null for an
     /// `ip` allow, which isn't tied to a profile.
     pub profile: Option<String>,
@@ -1382,7 +1386,7 @@ async fn temp_allows(
             // and no logged end stay out of all states.
             let mut st = c.prepare(&format!(
                 "SELECT edge_id, allow_id, client, device, kind, target, created_at, expires_at, ended_at,
-                        revoke_requested_at, revoke_acked_at, profile,
+                        revoke_requested_at, revoke_acked_at, profile, subdomains,
                         coalesce(created_at, ended_at, '') || char(31) || edge_id || char(31) || allow_id AS k
                  FROM temp_allows
                  WHERE (?1 IS NULL OR k < ?1) AND (?2 IS NULL OR edge_id = ?2)
@@ -1414,7 +1418,7 @@ async fn temp_allows(
                     continue;
                 }
                 out.push((
-                    r.get::<_, String>(12)?,
+                    r.get::<_, String>(13)?,
                     TempAllowView {
                         edge: r.get(0)?,
                         allow_id: r.get(1)?,
@@ -1423,6 +1427,7 @@ async fn temp_allows(
                         device_id: None,
                         kind: r.get(4)?,
                         target: r.get(5)?,
+                        subdomains: r.get(12)?,
                         profile: r.get(11)?,
                         created_at: r.get(6)?,
                         expires_at: expires,

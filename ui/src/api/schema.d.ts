@@ -2344,6 +2344,12 @@ export type DeviceList = {
      * False when the scan stopped at its bound (5,000 devices): `total` is then at least.
      */
     complete: boolean;
+    /**
+     * With `clients_only`: false when an edge with a UniFi controller whose inventory core hasn't
+     * read yet has records of a listed device by MAC, so that device may be equipment and `total`
+     * may count it. Null without `clients_only`.
+     */
+    inventory_complete?: boolean | null;
     items: Array<Device>;
     next_cursor?: string | null;
     /**
@@ -10656,6 +10662,12 @@ export type TempAllowView = {
      * pending).
      */
     state: AllowState;
+    /**
+     * A `dns` allow's scope as its gateway reported it: true for the target and its subdomains,
+     * false for the target only. Null for an `ip` allow, which has no scope, and for a `dns`
+     * allow whose records never stated one.
+     */
+    subdomains?: boolean | null;
     target?: string | null;
 };
 
@@ -13312,6 +13324,13 @@ export type ListDevicesData = {
     body?: never;
     path?: never;
     query?: {
+        /**
+         * Client devices only: leave out the records of the gateways, switches and access points
+         * the edges' UniFi controllers list, each on the edge whose controller lists it, before
+         * counting, paging and combining across gateways. A device known only by its address is
+         * always kept. `inventory_complete` says whether every inventory needed was read.
+         */
+        clients_only?: boolean;
         cursor?: string;
         /**
          * Records of this edge only.
