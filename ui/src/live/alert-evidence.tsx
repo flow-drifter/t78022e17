@@ -601,16 +601,25 @@ function AvailableCurrentFeedCheck({
     return JSON.stringify(projectScopedFeedRevisions(catalog.feedStatuses, scope.feedIds));
   }, [catalog.feedStatusesLoaded, catalog.feedStatuses, scope.feedIds]);
 
+  // A refresh already in flight may reflect the edit that prompted a rerun.
+  // Take its first settled value as the baseline, then keep it for later reads.
+  const settled = {
+    bundlesSnapshot: catalog.bundlesFetching ? null : currentBundlesSnapshot,
+    feedsSnapshot: catalog.feedsFetching || !catalog.bundlesLoaded ? null : currentFeedsSnapshot,
+    bundleStatusesSnapshot: catalog.bundleStatusesFetching ? null : currentBundleStatusesSnapshot,
+    feedStatusesSnapshot: catalog.feedStatusesFetching || !catalog.bundlesLoaded ? null : currentFeedStatusesSnapshot,
+  };
+  const outcome = runner.data;
+  if (outcome) {
+    const missing = Object.entries(settled).filter(
+      ([key, value]) => value !== null && outcome[key as keyof typeof settled] === null,
+    );
+    if (missing.length) runner.setData({ ...outcome, ...Object.fromEntries(missing) });
+  }
+
   function executeCheck() {
     setOpen(true);
-    const snapshots = {
-      profileSnapshot: currentProfileSnapshot,
-      bundlesSnapshot: catalog.bundlesFetching ? null : currentBundlesSnapshot,
-      feedsSnapshot: catalog.feedsFetching ? null : currentFeedsSnapshot,
-      bundleStatusesSnapshot: catalog.bundleStatusesFetching ? null : currentBundleStatusesSnapshot,
-      feedStatusesSnapshot: catalog.feedStatusesFetching ? null : currentFeedStatusesSnapshot,
-      liveChangeSeq,
-    };
+    const snapshots = { profileSnapshot: currentProfileSnapshot, ...settled, liveChangeSeq };
     void runner.run((signal, isCurrent) =>
       runEvidenceCopyCheck({ spec, qname, profile, catalog, snapshots, signal, isCurrent }),
     );
@@ -622,7 +631,6 @@ function AvailableCurrentFeedCheck({
   }
 
   const profileName = profile.name || profile.id || spec.profileId || "";
-  const outcome = runner.data;
   const profileChanged = Boolean(outcome && outcome.profileSnapshot !== currentProfileSnapshot);
   const diffLoaded = (before: string | null, after: string | null) =>
     before !== null && after !== null && before !== after;
