@@ -337,7 +337,8 @@ impl LogLookupTiming {
 pub struct LogQuery {
     /// Oldest event time (RFC 3339); default the retention window's start.
     pub from: Option<String>,
-    /// End of the range, exclusive (RFC 3339); default now.
+    /// End of the range, exclusive (RFC 3339); default now. After `from` (else 400); 422
+    /// `range_not_retained` when at or before the retention window's start.
     pub to: Option<String>,
     /// An edge id (all or absent: every edge).
     pub edge: Option<String>,
@@ -520,9 +521,19 @@ impl Filters {
                     .ok_or_else(|| bad("lookup_timing: inline, background or none"))?,
             ),
         };
+        // Half-open `[from, to)`: an explicit range must not be empty or reversed, and one that
+        // ends at or before the oldest record kept has nothing to read (decision 0070, A-1).
+        let from = time("from", &q.from)?;
+        let to = time("to", &q.to)?.unwrap_or(now);
+        if from.is_some_and(|from| to <= from) {
+            return Err(bad("from must be before to"));
+        }
+        if to <= oldest {
+            return Err(anyhow::Error::new(RangeNotRetained(oldest)));
+        }
         Ok(Self {
-            from: time("from", &q.from)?.unwrap_or(oldest).max(oldest),
-            to: time("to", &q.to)?.unwrap_or(now),
+            from: from.unwrap_or(oldest).max(oldest),
+            to,
             edge: short("edge", &q.edge, 256)?.filter(|e| e != "all"),
             source_addr: short("source_addr", &q.source_addr, 64)?,
             device,
@@ -732,7 +743,8 @@ pub struct LogTotals {
 pub struct LogTotalsQuery {
     /// Oldest event time (RFC 3339); default the retention window's start.
     pub from: Option<String>,
-    /// End of the range, exclusive (RFC 3339); default now.
+    /// End of the range, exclusive (RFC 3339); default now. After `from` (else 400); 422
+    /// `range_not_retained` when at or before the retention window's start.
     pub to: Option<String>,
     /// An edge id (all or absent: every edge).
     pub edge: Option<String>,
@@ -936,6 +948,12 @@ struct Cursor {
     b: String,
     s: i64,
 }
+
+/// A range that ends at or before the oldest record the log keeps (`422 range_not_retained`,
+/// with that instant).
+#[derive(Debug, thiserror::Error)]
+#[error("the range ends before the oldest record the query log keeps")]
+pub struct RangeNotRetained(pub Timestamp);
 
 fn bad(m: impl Into<String>) -> anyhow::Error {
     anyhow::Error::new(BadQuery(m.into()))
@@ -3763,6 +3781,110 @@ mod totals_tests {
         )
         .unwrap();
         assert_eq!(t.total, 1);
+    }
+
+    /// A range wholly before the retention window is refused as not retained (with the window's
+    /// start), by the list and the totals alike, an exclusive end at that start included; a
+    /// reversed or empty range is refused; a range that overlaps the window is read from its
+    /// start; and no totals answer counts an inverted interval.
+    #[test]
+    fn ranges_outside_retention_are_refused_not_inverted() {
+        let d = tempfile::tempdir().unwrap();
+        let store = LogStore::new(d.path());
+        let end = hour_start(&Timestamp::now()) + SignedDuration::from_mins(30);
+        let retention = std::time::Duration::from_secs(3600);
+        let oldest = end - SignedDuration::from_hours(1);
+        // One record before the window, one in it.
+        for (seq, at) in [
+            (1, oldest - SignedDuration::from_mins(10)),
+            (2, oldest + SignedDuration::from_mins(10)),
+        ] {
+            let p = store.open(&hour_start(&at), true).unwrap().unwrap();
+            p.conn
+                .execute(
+                    "INSERT INTO events(edge_id, boot, seq, ts, qname, decision) VALUES ('e', 'b', ?1, ?2, 'a.example', 'block')",
+                    params![seq, crate::util::ts(&at)],
+                )
+                .unwrap();
+        }
+        let q = |from: Option<Timestamp>, to: Option<Timestamp>| LogQuery {
+            from: from.map(|t| crate::util::ts(&t)),
+            to: to.map(|t| crate::util::ts(&t)),
+            ..LogQuery::default()
+        };
+        let mins = |m: i64| SignedDuration::from_mins(m);
+        let not_retained = |q: &LogQuery| {
+            let e = search(&store, q, retention, end).unwrap_err();
+            let r = e
+                .downcast_ref::<RangeNotRetained>()
+                .expect("search: not retained");
+            assert_eq!(r.0, oldest);
+            let e = totals(&store, q, true, retention, end).unwrap_err();
+            let r = e
+                .downcast_ref::<RangeNotRetained>()
+                .expect("totals: not retained");
+            assert_eq!(r.0, oldest);
+        };
+        // Wholly before the window, ending at its start (exclusive), or `to` alone before it.
+        not_retained(&q(Some(oldest - mins(30)), Some(oldest - mins(5))));
+        not_retained(&q(Some(oldest - mins(30)), Some(oldest)));
+        not_retained(&q(None, Some(oldest)));
+        // Reversed or empty: refused, whether before the window or in it.
+        for (from, to) in [
+            (Some(oldest - mins(5)), Some(oldest - mins(30))),
+            (Some(end - mins(5)), Some(end - mins(30))),
+            (Some(end - mins(5)), Some(end - mins(5))),
+            (Some(end + mins(5)), None),
+        ] {
+            for e in [
+                search(&store, &q(from, to), retention, end).unwrap_err(),
+                totals(&store, &q(from, to), false, retention, end).unwrap_err(),
+            ] {
+                assert!(e.downcast_ref::<BadQuery>().is_some(), "{from:?}..{to:?}: {e}");
+            }
+        }
+        // Ending just past the window's start: read from it, nothing before it counted.
+        let just = q(
+            Some(oldest - mins(30)),
+            Some(oldest + SignedDuration::from_micros(1)),
+        );
+        let t = totals(&store, &just, false, retention, end).unwrap();
+        assert_eq!((t.total, t.from.as_str()), (0, crate::util::ts(&oldest).as_str()));
+        assert!(search(&store, &just, retention, end).unwrap().items.is_empty());
+        // Partly before the window: from its start, the retained record only.
+        let partial = q(Some(oldest - mins(30)), Some(end));
+        let t = totals(&store, &partial, false, retention, end).unwrap();
+        assert_eq!(
+            (t.total, t.from.clone(), t.to.clone()),
+            (1, crate::util::ts(&oldest), crate::util::ts(&end))
+        );
+        let seqs: Vec<i64> = search(&store, &partial, retention, end)
+            .unwrap()
+            .items
+            .iter()
+            .map(|r| r.seq)
+            .collect();
+        assert_eq!(seqs, vec![2]);
+        // In the window with nothing in it: an empty answer, not a refusal.
+        let empty = q(Some(end - mins(5)), Some(end));
+        let t = totals(&store, &empty, false, retention, end).unwrap();
+        assert_eq!(t.total, 0);
+        assert!(search(&store, &empty, retention, end).unwrap().items.is_empty());
+        // The default range: the window, to now.
+        let t = totals(&store, &q(None, None), false, retention, end).unwrap();
+        assert_eq!(
+            (t.total, t.from.clone(), t.to.clone()),
+            (1, crate::util::ts(&oldest), crate::util::ts(&end))
+        );
+        // No successful totals answer reports from after to.
+        for t in [
+            totals(&store, &just, false, retention, end).unwrap(),
+            totals(&store, &partial, false, retention, end).unwrap(),
+            totals(&store, &empty, false, retention, end).unwrap(),
+        ] {
+            let at = |s: &str| picket_api::time::parse(s).unwrap();
+            assert!(at(&t.from) < at(&t.to), "{} .. {}", t.from, t.to);
+        }
     }
 
     #[test]

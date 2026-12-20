@@ -1054,6 +1054,89 @@ async fn the_log_lists_what_a_trial_counted_and_totals_its_filters() {
     assert_eq!(st, StatusCode::BAD_REQUEST);
 }
 
+/// A-1 on the query log: with an hour of history kept, a range wholly before it (an exclusive
+/// end at its start included) is `422 range_not_retained` with that instant, from the list and
+/// the totals alike; a reversed or empty range is `400`; a range partly before it is read from its
+/// start; a range in it with nothing logged is an empty answer; and totals never report `from`
+/// after `to`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn log_ranges_wholly_before_retention_are_not_retained() {
+    // Whole microseconds, as instants are written.
+    let time = picket_core::clock::ManualTime::starting_at(
+        jiff::Timestamp::from_microsecond(jiff::Timestamp::now().as_microsecond()).unwrap(),
+    );
+    let s = common::logs::Setup::new_at(Some(json!({"retention": {"short_term": "1h"}})), &time).await;
+    let mins = |m: i64| jiff::SignedDuration::from_mins(m);
+    let now = time.now();
+    let start = now - mins(80);
+    let oldest = now - mins(60);
+    s.post(vec![
+        s.q("b-r", 1, start, "old.example", "allow", Value::Null),
+        s.q("b-r", 2, now - mins(1), "new.example", "allow", Value::Null),
+    ])
+    .await;
+    s.drain().await;
+    let at = |v: &Value| picket_core::util::parse_ts(v.as_str().unwrap()).unwrap();
+    let range =
+        |from: jiff::Timestamp, to: jiff::Timestamp| format!("from={}&to={}", enc(&ts(from)), enc(&ts(to)));
+    for r in [
+        range(start - mins(10), start + mins(20)),
+        range(start - mins(10), oldest),
+        format!("to={}", enc(&ts(oldest))),
+    ] {
+        for path in ["/logs", "/logs/totals"] {
+            let (st, e) = get(&s.c, &format!("{path}?{r}")).await;
+            assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{path}?{r}: {e}");
+            assert_eq!(e["error"]["code"], "range_not_retained", "{e}");
+            assert_eq!(at(&e["error"]["details"]["retained_from"]), oldest, "{e}");
+        }
+    }
+    for r in [
+        range(now - mins(5), now - mins(30)),
+        range(start + mins(20), start - mins(10)),
+        range(now - mins(5), now - mins(5)),
+    ] {
+        for path in ["/logs", "/logs/totals"] {
+            let (st, e) = get(&s.c, &format!("{path}?{r}")).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{path}?{r}: {e}");
+        }
+    }
+    let names = |v: &Value| -> Vec<String> {
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["qname"].as_str().unwrap().to_string())
+            .collect()
+    };
+    // Partly before what is kept: from its start, the kept record only.
+    let r = range(start - mins(10), now);
+    let (st, v) = get(&s.c, &format!("/logs?{r}")).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert_eq!(names(&v), ["new.example"], "{v}");
+    let (st, t) = get(&s.c, &format!("/logs/totals?{r}")).await;
+    assert_eq!(st, StatusCode::OK, "{t}");
+    assert_eq!(t["total"], 1, "{t}");
+    assert_eq!((at(&t["from"]), at(&t["to"])), (oldest, now), "{t}");
+    // In what is kept, with nothing logged: empty, not refused.
+    let r = range(oldest + mins(5), oldest + mins(10));
+    let (st, v) = get(&s.c, &format!("/logs?{r}")).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    assert!(names(&v).is_empty(), "{v}");
+    let (st, t) = get(&s.c, &format!("/logs/totals?{r}")).await;
+    assert_eq!(st, StatusCode::OK, "{t}");
+    assert_eq!(t["total"], 0, "{t}");
+    assert!(at(&t["from"]) < at(&t["to"]), "{t}");
+    // The default range: what is kept, to now.
+    let (st, t) = get(&s.c, "/logs/totals").await;
+    assert_eq!(st, StatusCode::OK, "{t}");
+    assert_eq!(
+        (t["total"].as_u64(), at(&t["from"]), at(&t["to"])),
+        (Some(1), oldest, now),
+        "{t}"
+    );
+}
+
 /// A-26: a temporary allow asked for from core lifts a logged block. Core refuses what the edge
 /// would refuse or revoke (not a block, bypass off, too long), answers a record's live grant
 /// again rather than making a second, lists a grant in the edge's object until the edge reports
