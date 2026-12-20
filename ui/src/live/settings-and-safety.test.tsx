@@ -16,6 +16,7 @@ function baseIdentity(overrides: Record<string, unknown> = {}) {
     instance_id: "inst-settings-1",
     version: "0.2.0",
     dataset: "ds-settings-1",
+    boot_id: "boot-a",
     started_at: "2026-12-20T00:00:00Z",
     fingerprint: "SHA256:corefp1",
     lanca_fingerprint: "SHA256:rootfp1",
@@ -475,7 +476,7 @@ describe("Core duration validation (#1318), independent DNS checks (#1326 checkl
   });
 
   it("manages all 6 independent DNS check options, distinguishes Off/Ready/Paused, preserves stored choices when disabled, and preserves explicit System DNS", async () => {
-    let startedAt = "2026-12-20T00:00:00Z";
+    let bootId = "boot-a";
     let metricsService: string | null = null;
     let state = makeSettings();
     let queuePaused = false;
@@ -488,7 +489,7 @@ describe("Core duration validation (#1318), independent DNS checks (#1326 checkl
         pure: true,
         body: () =>
           baseIdentity({
-            started_at: startedAt,
+            boot_id: bootId,
             services: { downloads: "", root: "", downloads_http: null, metrics: metricsService, edge_api: null },
           }),
       },
@@ -660,7 +661,7 @@ describe("Core duration validation (#1318), independent DNS checks (#1326 checkl
     expect(await screen.findByText("Restart Core to apply metrics changes")).toBeInTheDocument();
     expect(puts.at(-1)).toEqual({ metrics: { enabled: true, bind: "192.0.2.20" } });
 
-    startedAt = "2026-12-20T01:00:00Z";
+    bootId = "boot-b";
     metricsService = "http://192.0.2.20:9464/metrics";
     await act(async () => {
       await qc.invalidateQueries();

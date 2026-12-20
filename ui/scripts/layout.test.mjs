@@ -1046,6 +1046,7 @@ async function installLiveCoreStub(
     if (apiPath === "/identity") {
       return json(200, {
         instance_id: "layout-inst-1",
+        boot_id: "layout-boot-1",
         fingerprint: "SHA256:layouttest",
         dataset: state.dataset,
         version: "0.2.0",

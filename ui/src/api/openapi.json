@@ -9405,6 +9405,10 @@
       "IdentityInfo": {
         "description": "Core's identity and LAN CA (Settings → Identity).",
         "properties": {
+          "boot_id": {
+            "description": "Stable for one Core process, even when a clock correction changes the start time estimate.",
+            "type": "string"
+          },
           "dataset": {
             "description": "The dataset core serves: a new id after each instance recovery (decision record 0240).\nA page that read another one discards what it read; its changes, sent with\n`X-Picket-Dataset`, are refused (`409 dataset_replaced`).",
             "type": "string"
@@ -9461,6 +9465,7 @@
           "services",
           "ui_embedded",
           "plain_http",
+          "boot_id",
           "started_at",
           "dataset"
         ],

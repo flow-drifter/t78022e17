@@ -1281,7 +1281,7 @@ function SettingsEditor({
   const qc = useQueryClient();
   const { identity, notify } = useLiveSession();
   const saveSettings = useSaveSettings();
-  const recordedRestart = useRecordedRestartGuidance(identity?.started_at);
+  const recordedRestart = useRecordedRestartGuidance(identity?.boot_id);
   const groupsQuery = useEntities("upstream-groups");
   const upstreamsQuery = useEntities("upstreams");
   const proxiesQuery = useEntities("proxies");
@@ -1455,7 +1455,7 @@ function SettingsEditor({
       });
       if (restartPaths.length > 0) {
         const nextMetrics = updated?.settings.metrics;
-        recordSavedRestartGuidance(qc, identity?.started_at, {
+        recordSavedRestartGuidance(qc, identity?.boot_id, {
           changes: restartPaths.map((path) => {
             const key = path.slice("metrics.".length) as "enabled" | "port" | "bind";
             return {

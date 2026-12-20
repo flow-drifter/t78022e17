@@ -2840,6 +2840,8 @@ test("downloads a live backup archive, recovers offline with preserved admin pas
   await completeFirstRunLogin(openTab, core, pwBefore);
 
   const identityBefore = await apiJson(openTab, "GET", adminUrl + "/api/ui/v1/identity");
+  assert.ok(identityBefore.boot_id);
+  assert.equal((await apiJson(openTab, "GET", adminUrl + "/api/ui/v1/identity")).boot_id, identityBefore.boot_id);
   const datasetBefore = identityBefore.dataset;
   assert.ok(typeof datasetBefore === "string" && datasetBefore.length > 0, "expected initial dataset id");
 
@@ -2979,6 +2981,8 @@ test("downloads a live backup archive, recovers offline with preserved admin pas
 
   // 6. Verify restored state, uncorrupted settings, recovery history, and working writes on the new dataset.
   const identityAfter = await apiJson(openTab, "GET", adminUrl + "/api/ui/v1/identity");
+  assert.ok(identityAfter.boot_id);
+  assert.notEqual(identityAfter.boot_id, identityBefore.boot_id, "Core restarted during recovery");
   const datasetAfter = identityAfter.dataset;
   assert.ok(typeof datasetAfter === "string" && datasetAfter.length > 0, "expected recovered dataset id");
   assert.notEqual(datasetAfter, datasetBefore, "recovery must issue a new dataset id");

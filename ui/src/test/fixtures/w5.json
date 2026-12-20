@@ -7,6 +7,7 @@
    "home.arpa"
   ],
   "lanca_fingerprint": "SHA256:3b3b1a3e1f771f043cfe99467394162c389e38f26405cf4ab0f0a90a296aad52",
+  "boot_id": "000000000001",
   "lanca_download": "/lanca/ca.crt",
   "services": {
    "downloads": "https://picket.home.arpa:18965",
@@ -29153,6 +29154,7 @@
    "lan.example"
   ],
   "lanca_fingerprint": "SHA256:2406c96fa54b9d80087ebbbf8acf56754dbb0b745336da27e1ecce0c51ee6400",
+  "boot_id": "000000000001",
   "lanca_download": "/lanca/ca.crt",
   "services": {
    "downloads": "https://picket.home.arpa:18965",

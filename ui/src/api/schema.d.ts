@@ -4738,6 +4738,10 @@ export type Identity = 'unknown' | 'inferred' | 'observed';
  */
 export type IdentityInfo = {
     /**
+     * Stable for one Core process, even when a clock correction changes the start time estimate.
+     */
+    boot_id: string;
+    /**
      * The dataset core serves: a new id after each instance recovery (decision record 0240).
      * A page that read another one discards what it read; its changes, sent with
      * `X-Picket-Dataset`, are refused (`409 dataset_replaced`).
