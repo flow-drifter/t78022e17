@@ -1,13 +1,27 @@
-import { ArrowUpRight, Layers, Radar } from "lucide-react";
+import { useState } from "react";
+import { AlertTriangle, ArrowUpRight, Layers, Radar } from "lucide-react";
 import type { ActivationFailure, Alert, EdgeStatusView } from "@/api/types";
 import {
+  conditionsOf,
+  conditionTone,
+  conditionWords,
+  diagLogWords,
+  eventWords,
+} from "@/features/edges/facts";
+import {
+  collectUnlinkedEdgeAlerts,
+  extractHeartbeatOperationalStats,
+  findMatchingConditionAlert,
+  formatBytesCompact,
   summarizeEdgeRollout,
   summarizeReleaseGuidance,
   type ActiveBundleSummary,
   type EdgeRolloutSummary,
+  type HeartbeatOperationalStats,
   type ReleaseGuidance,
   type RolloutExceptionItem,
 } from "@/features/edges/rollout";
+import { alertKindLabel } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { FactList, LinkRow, Note, Section, State, type FactRow } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
@@ -431,5 +445,273 @@ export function EdgeStatusAndRolloutSections({
         )}
       </Section>
     </>
+  );
+}
+
+const EVENTS_PAGE_SIZE = 10;
+
+function diagLogBadgeTone(tone: "ok" | "neutral" | "attention"): string {
+  if (tone === "ok") return "green";
+  if (tone === "attention") return "amber";
+  return "gray";
+}
+
+function alertSeverityMeta(severity: string): string {
+  if (severity === "critical") return "Critical alert";
+  if (severity === "info") return "Info alert";
+  return "Warning alert";
+}
+
+function formatAlertDelay(seconds: number): string {
+  if (seconds % 60 === 0 && seconds >= 60) {
+    const mins = seconds / 60;
+    return `${fmt(mins)} ${mins === 1 ? "minute" : "minutes"} (${fmt(seconds)} s)`;
+  }
+  return `${fmt(seconds)} s`;
+}
+
+function buildCacheRows(cache: NonNullable<HeartbeatOperationalStats["cache"]>): FactRow[] {
+  const rate = cache.hitRatePercent === null ? "" : ` (${cache.hitRatePercent}% hit rate)`;
+  const rows: FactRow[] = [
+    { label: "DNS cache hits / misses", value: `${fmt(cache.hits)} / ${fmt(cache.misses)}${rate}` },
+  ];
+  if (cache.staleServed > 0) {
+    rows.push({ label: "Expired answers served", value: fmt(cache.staleServed) });
+  }
+  return rows;
+}
+
+function buildFirewallRows(fw: NonNullable<HeartbeatOperationalStats["firewall"]>): FactRow[] {
+  const rows: FactRow[] = fw.sets.map((s) => ({
+    label: `Firewall set · ${escapeControl(s.name)}`,
+    value: `${fmt(s.entries)} / ${fmt(s.max)}${s.fillPercent === null ? "" : ` (${s.fillPercent}%)`}`,
+  }));
+  if (fw.rejects > 0 || fw.monRejects > 0 || fw.sets.length > 0) {
+    rows.push({
+      label: "Firewall rejections",
+      value: `${fmt(fw.rejects)} enforced · ${fmt(fw.monRejects)} monitored`,
+    });
+  }
+  if (fw.ackLate > 0) {
+    rows.push({ label: "Late firewall confirmations", value: fmt(fw.ackLate) });
+  }
+  for (const sf of fw.servfails) {
+    rows.push({
+      label: `Firewall SERVFAIL · ${escapeControl(sf.label)}`,
+      value: fmt(sf.count),
+    });
+  }
+  return rows;
+}
+
+function buildSpoolRows(spool: NonNullable<HeartbeatOperationalStats["spool"]>): FactRow[] {
+  const rows: FactRow[] = [
+    { label: "Log spool backlog", value: formatBytesCompact(spool.bytes) },
+  ];
+  if (spool.oldestTs) {
+    rows.push({
+      label: "Oldest spooled record",
+      value: (
+        <>
+          {timestamp(spool.oldestTs)} ({relativeTime(spool.oldestTs)})
+        </>
+      ),
+    });
+  }
+  if (spool.dropped.length > 0) {
+    rows.push({
+      label: "Dropped log records",
+      value: spool.dropped.map((d) => `${escapeControl(d.reason)}: ${fmt(d.count)}`).join(" · "),
+    });
+  }
+  return rows;
+}
+
+/**
+ * Displays live gateway open conditions with Core's critical/warning severity classification
+ * separately from recorded Core open alerts (#1227, #1328 check #2).
+ */
+export function EdgeConditionsAndAlertsSection({
+  edgeId,
+  status,
+  openAlerts,
+  go,
+}: Readonly<{
+  edgeId: string;
+  status: EdgeStatusView;
+  openAlerts: readonly Alert[] | undefined;
+  go: Go;
+}>) {
+  const conditions = conditionsOf(status.conditions);
+  const unlinkedAlerts = collectUnlinkedEdgeAlerts(edgeId, conditions, openAlerts);
+  if (conditions.length === 0 && unlinkedAlerts.length === 0) return null;
+
+  return (
+    <>
+      {conditions.length > 0 && (
+        <Section title="Open conditions">
+          {conditions.map((c) => {
+            const words = conditionWords(c);
+            const isCritical = conditionTone(c.kind) === "critical";
+            const matchedAlert = findMatchingConditionAlert(edgeId, c, openAlerts);
+            return (
+              <Note
+                key={`${c.kind}:${c.key ?? ""}`}
+                severity={isCritical ? "critical" : "warning"}
+                title={
+                  <>
+                    <State tone={isCritical ? "red" : "amber"}>{isCritical ? "Critical" : "Warning"}</State>{" "}
+                    {escapeControl(words.title)}
+                  </>
+                }
+                action={
+                  matchedAlert ? (
+                    <a className="text-link" {...go.link("alerts", String(matchedAlert.id))}>
+                      Open alert #{matchedAlert.id} <ArrowUpRight size={14} />
+                    </a>
+                  ) : undefined
+                }
+              >
+                <p>{escapeControl(words.effect)}</p>
+                {c.since && (
+                  <p>
+                    <small>
+                      Reported open since {timestamp(c.since)} ({relativeTime(c.since)}).
+                    </small>
+                  </p>
+                )}
+              </Note>
+            );
+          })}
+        </Section>
+      )}
+
+      {unlinkedAlerts.length > 0 && (
+        <Section title={`Recorded open alerts (${fmt(unlinkedAlerts.length)})`}>
+          <p>Recorded by Core as alert evidence, separate from the gateway’s current heartbeat conditions.</p>
+          {unlinkedAlerts.map((alert) => (
+            <LinkRow
+              key={alert.id}
+              go={go}
+              page="alerts"
+              id={String(alert.id)}
+              label={escapeControl(alert.title || alertKindLabel(alert.kind))}
+              meta={alertSeverityMeta(alert.severity)}
+              icon={<AlertTriangle size={16} />}
+            />
+          ))}
+        </Section>
+      )}
+    </>
+  );
+}
+
+/**
+ * Shows offline/alert timing, diagnostic log storage status, heartbeat operational stats
+ * (cache, firewall capacity/rejections, log spool backlog), and paginated recent events (#1227).
+ */
+export function EdgeOperationalDetailsSection({
+  online,
+  hasReported,
+  status,
+}: Readonly<{
+  online: boolean;
+  hasReported: boolean;
+  status: EdgeStatusView;
+}>) {
+  const [visibleEventCount, setVisibleEventCount] = useState(EVENTS_PAGE_SIZE);
+  const diagLog = diagLogWords(status.diag_log);
+  const stats = extractHeartbeatOperationalStats(status.heartbeat);
+  const events = Array.isArray(status.events) ? status.events : [];
+  const alertAfterS = typeof status.alert_after_s === "number" && status.alert_after_s > 0 ? status.alert_after_s : null;
+
+  const timingRows: FactRow[] = [];
+  if (!online && (status.offline_since || status.last_seen)) {
+    const offlineAt = status.offline_since || status.last_seen;
+    if (offlineAt) {
+      timingRows.push({
+        label: "Offline since",
+        value: (
+          <>
+            {timestamp(offlineAt)} ({relativeTime(offlineAt)})
+          </>
+        ),
+      });
+    }
+  }
+  if (alertAfterS !== null) {
+    timingRows.push({ label: "Offline alert threshold", value: formatAlertDelay(alertAfterS) });
+  }
+  if (diagLog) {
+    timingRows.push({
+      label: "Diagnostic log storage",
+      value: <State tone={diagLogBadgeTone(diagLog.tone)}>{diagLog.text}</State>,
+    });
+  }
+
+  const operationalRows: FactRow[] = [
+    ...timingRows,
+    ...(stats?.cache ? buildCacheRows(stats.cache) : []),
+    ...(stats?.firewall ? buildFirewallRows(stats.firewall) : []),
+    ...(stats?.spool ? buildSpoolRows(stats.spool) : []),
+  ];
+
+  const hasDetails = operationalRows.length > 0 || events.length > 0;
+  if (!hasDetails && !hasReported) return null;
+
+  const autoOpenDetails = Boolean(!online || diagLog?.tone === "attention" || stats?.hasAttention);
+  const shownEvents = events.slice(0, visibleEventCount);
+  const remainingEvents = events.length - shownEvents.length;
+
+  return (
+    <Section title="Operational details">
+      {diagLog?.tone === "attention" && (
+        <Note severity="warning" title="Diagnostic log storage fallback">
+          <p>{diagLog.text}</p>
+        </Note>
+      )}
+      {operationalRows.length > 0 ? (
+        <details open={autoOpenDetails}>
+          <summary>Timing, diagnostic storage, cache, firewall &amp; spool</summary>
+          <FactList rows={operationalRows} />
+        </details>
+      ) : (
+        <p>No operational counters reported in the latest heartbeat.</p>
+      )}
+      {events.length > 0 && (
+        <details>
+          <summary>Recent gateway events ({fmt(events.length)})</summary>
+          <div className="status-queues">
+            {shownEvents.map((ev, idx) => {
+              const words = eventWords(ev.kind, ev.detail);
+              return (
+                <div className="status-queue-row" key={`${ev.at}:${ev.kind}:${idx}`}>
+                  <div>
+                    <strong>{escapeControl(words.title)}</strong>
+                    {words.text && (
+                      <div>
+                        <small>{escapeControl(words.text)}</small>
+                      </div>
+                    )}
+                  </div>
+                  <small>{relativeTime(ev.at)}</small>
+                </div>
+              );
+            })}
+          </div>
+          {remainingEvents > 0 && (
+            <div className="live-banner-actions">
+              <button
+                type="button"
+                className="action secondary"
+                onClick={() => setVisibleEventCount((n) => n + EVENTS_PAGE_SIZE)}
+              >
+                Show more events ({fmt(remainingEvents)} remaining)
+              </button>
+            </div>
+          )}
+        </details>
+      )}
+    </Section>
   );
 }

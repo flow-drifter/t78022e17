@@ -450,6 +450,12 @@ export const EDGE_CONDITION: Terms = {
   external_health_failed: { label: "An external health check failed", help: "A local external health check drop-in reported a failure, stopped reporting, or could not be read." },
   external_health_repaired: { label: "An external health check repaired drift", help: "A local external health check drop-in detected drift and repaired it automatically." },
   ap_guard_deploy_failed: { label: "AP guard deployment failed", help: "The edge could not deploy or update picket-unifi-guard on a supported UniFi AP." },
+  cold_unchecked: { label: "Cold lookups are unchecked", help: "Names stored only on the SSD cannot be checked right now, so queries for them pass without cold-set checking." },
+  proxy_unreachable: { label: "A proxy cannot be reached", help: "Traffic routed through this proxy cannot connect until the proxy answers again." },
+  unifi_assignment: { label: "Gateway refuses UniFi-assigned DNS", help: "This gateway has no current UniFi assignment lease or cannot verify its clock, so it refuses DNS queries until a valid assignment is active." },
+  unifi_controller: { label: "UniFi controller request failed", help: "The gateway could not complete a controller read or write; existing assignments keep running until their lease ends." },
+  unifi_assignment_conflict: { label: "UniFi profile assignment conflict", help: "A device matches multiple conflicting UniFi groups or tags; resolve the conflict in UniFi so Picket can assign one profile." },
+  unifi_nat: { label: "UniFi port-53 NAT redirect needs attention", help: "A controller port-53 NAT rule conflicts with another rule, failed to apply, could not be verified, or still has cleanup pending." },
 };
 
 /** Why an edge cannot use its secrets (`secrets_unavailable`'s `reason`). */
@@ -490,6 +496,12 @@ export const EDGE_EVENT: Terms = {
   tls_version_refused: { label: "A device's TLS handshake was refused", help: "A device tried an encrypted listener with a TLS handshake the edge does not accept: no TLS 1.3, or no signature algorithms." },
   tls_refusals_unlogged: { label: "TLS refusals not tied to a device", help: "When it stopped, the edge reported encrypted-listener refusals it had counted while it had no room to note which devices made them." },
   condition: { label: "Condition changed", help: "A condition the edge reports opened or cleared." },
+  activation_started: { label: "Started applying a version", help: "The edge began staging or switching to a newly published configuration." },
+  activation_completed: { label: "Finished applying a version", help: "The edge confirmed the published configuration is active." },
+  activation_reverted: { label: "Reverted a failed version", help: "A configuration change failed mid-activation and the edge restored its previous rules." },
+  activation_unstaged: { label: "Cleared a staged version", help: "The edge discarded a staged configuration that was superseded or could not proceed." },
+  recovery_unavailable: { label: "Could not restore previous rules", help: "Activation failed and the edge could not complete rollback to its previous rules." },
+  unifi_redirect_stop: { label: "Stopped a UniFi redirect", help: "The edge stopped or tore down a managed UniFi port-53 redirect." },
 };
 
 /** Something core asked an edge to do (`RequestView.kind`). */

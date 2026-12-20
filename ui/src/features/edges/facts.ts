@@ -200,16 +200,51 @@ export function conditionsOf(raw: unknown): Condition[] {
     .filter((c): c is Condition => c !== null);
 }
 
+const UNIFI_ASSIGNMENT_KEYS: Record<string, string> = {
+  missing: "no assignment issued yet",
+  expired: "assignment lease expired",
+  unverifiable: "clock unsynchronised; lease cannot be verified",
+};
+
+const UNIFI_NAT_KEYS: Record<string, string> = {
+  conflict: "conflicts with an existing rule",
+  cleanup_pending: "cleanup pending",
+  failed: "controller update failed",
+  unverified: "read-back did not match",
+  missing: "redirect rule missing",
+  unsupported: "unsupported by controller",
+};
+
+function conditionKeyLabel(kind: string, key: string | null): string | null {
+  if (!key) return null;
+  if (kind === "unifi_assignment" && Object.hasOwn(UNIFI_ASSIGNMENT_KEYS, key)) {
+    return UNIFI_ASSIGNMENT_KEYS[key] ?? key;
+  }
+  if (kind === "unifi_nat" && Object.hasOwn(UNIFI_NAT_KEYS, key)) {
+    return UNIFI_NAT_KEYS[key] ?? key;
+  }
+  return key;
+}
+
 /** A condition as a title and its effect: what it is, on what, and what it means for devices. */
 export function conditionWords(c: Condition): { title: string; effect: string } {
   const t = term(EDGE_CONDITION, c.kind);
-  const title = c.key ? `${t.label}: ${c.key}` : t.label;
+  const keyText = conditionKeyLabel(c.kind, c.key);
+  const title = keyText ? `${t.label}: ${keyText}` : t.label;
   const effect = [t.help, c.detail ? `The edge says: ${c.detail}` : null].filter(Boolean).join(" ");
   return { title, effect: effect || "The edge reports this condition without saying more." };
 }
 
 /** Conditions that stop part of the edge's work rather than degrade it. */
-const CRITICAL = new Set(["upstream_down", "listener_failed", "redirect_missing", "helper_disabled", "fw_catch_all", "fw_layout_unknown"]);
+const CRITICAL = new Set([
+  "upstream_down",
+  "listener_failed",
+  "redirect_missing",
+  "helper_disabled",
+  "fw_catch_all",
+  "fw_layout_unknown",
+  "unifi_assignment",
+]);
 export const conditionTone = (kind: string): "critical" | "attention" => (CRITICAL.has(kind) ? "critical" : "attention");
 
 /**
@@ -338,6 +373,23 @@ export function eventWords(kind: string, detail: unknown): { title: string; text
     case "activation_failed": {
       const step = d.stage ? `, at the step "${detailText(d.stage)}"` : "";
       return { title, text: `Could not apply ${versionSubject(d)}, version ${short(d.head)}${step}: ${detailText(d.reason) ?? "the edge gave no reason"}. Its rollout status shows what it serves now.` };
+    }
+    case "activation_reverted": {
+      const target = short(d.target ?? d.head ?? d.config);
+      const reason = detailText(d.reason);
+      return {
+        title,
+        text: `Reverted ${target ? `version ${target}` : versionSubject(d)}${reason ? `: ${reason}` : ""}.`,
+      };
+    }
+    case "recovery_unavailable": {
+      const target = short(d.target ?? d.claimed_target);
+      const reason = detailText(d.reason) ?? "rollback did not complete";
+      const tries = typeof d.tries === "number" && Number.isFinite(d.tries) ? ` after ${d.tries} ${d.tries === 1 ? "try" : "tries"}` : "";
+      return {
+        title,
+        text: `Could not restore previous rules${target ? ` (target ${target})` : ""}${tries}: ${reason}.`,
+      };
     }
     case "update_ok":
       return { title, text: d.version ? `Now running ${detailText(d.version)}.` : null };

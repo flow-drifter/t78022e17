@@ -302,7 +302,7 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
     // Navigating to the linked gateway shows live activation failure, guard health, and AP rollout details.
     fireEvent.click(screen.getByRole("link", { name: /Home gateway.*Gateway · Online/i }));
     expect(await screen.findByRole("heading", { name: "UniFi Devices" })).toBeInTheDocument();
-    expect(await screen.findByText("retrying")).toBeInTheDocument();
+    expect(await screen.findByText(/retrying/i)).toBeInTheDocument();
     expect(screen.getByText("picket-unifi-guard")).toBeInTheDocument();
     expect(screen.getByText(/guard check passed/i)).toBeInTheDocument();
     expect(screen.getByText("02:00:00:00:00:53")).toBeInTheDocument();

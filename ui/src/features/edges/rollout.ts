@@ -1,6 +1,6 @@
 import type { Alert, EdgeStatusView } from "@/api/types";
-import { REQUEST_RETIRED, ROLLOUT_REASON, SECRET_DELIVERY, label, term } from "@/lib/terms";
-import { releaseNextWords, releaseOf, type Release } from "./facts";
+import { FW_SERVFAIL, REQUEST_RETIRED, ROLLOUT_REASON, SECRET_DELIVERY, label, term } from "@/lib/terms";
+import { releaseNextWords, releaseOf, type Condition, type Release } from "./facts";
 
 type EdgeRequest = EdgeStatusView["requests"][number];
 type RolloutItem = NonNullable<EdgeStatusView["rollout"]["config"]>;
@@ -116,7 +116,7 @@ function nonEmptyString(v: unknown): string | null {
   return typeof v === "string" && v.trim() !== "" ? v : null;
 }
 
-function latestRequestOfKind(requests: readonly EdgeRequest[] | undefined, kind: string): EdgeRequest | null {
+export function latestRequestOfKind(requests: readonly EdgeRequest[] | undefined, kind: string): EdgeRequest | null {
   if (!requests || requests.length === 0) return null;
   const matches = requests.filter((r) => r.kind === kind);
   if (matches.length === 0) return null;
@@ -527,4 +527,191 @@ export function summarizeEdgeRollout(
     recoveryUnavailable,
     isHealthy,
   };
+}
+
+export interface HeartbeatFirewallSetStat {
+  name: string;
+  entries: number;
+  max: number;
+  fillPercent: number | null;
+}
+
+export interface HeartbeatOperationalStats {
+  cache: { hits: number; misses: number; staleServed: number; hitRatePercent: number | null } | null;
+  firewall: {
+    sets: HeartbeatFirewallSetStat[];
+    rejects: number;
+    monRejects: number;
+    ackLate: number;
+    servfails: Array<{ cause: string; label: string; count: number }>;
+  } | null;
+  spool: {
+    bytes: number;
+    oldestTs: string | null;
+    dropped: Array<{ reason: string; count: number }>;
+  } | null;
+  hasAttention: boolean;
+}
+
+function nonNegNumber(v: unknown): number | null {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null;
+}
+
+function parseCacheStats(metrics: Record<string, unknown> | null): HeartbeatOperationalStats["cache"] {
+  if (!metrics) return null;
+  const hits = nonNegNumber(metrics.cache_hits);
+  const misses = nonNegNumber(metrics.cache_misses);
+  const staleServed = nonNegNumber(metrics.stale_served);
+  if (hits === null && misses === null && staleServed === null) return null;
+  const h = hits ?? 0;
+  const m = misses ?? 0;
+  const total = h + m;
+  return {
+    hits: h,
+    misses: m,
+    staleServed: staleServed ?? 0,
+    hitRatePercent: total > 0 ? Math.round((h * 1000) / total) / 10 : null,
+  };
+}
+
+function parseFirewallSets(rawSets: Record<string, unknown> | null): HeartbeatFirewallSetStat[] {
+  if (!rawSets) return [];
+  const sets: HeartbeatFirewallSetStat[] = [];
+  for (const [name, raw] of Object.entries(rawSets).toSorted(([a], [b]) => a.localeCompare(b))) {
+    const obj = asRecord(raw);
+    const entries = nonNegNumber(obj?.entries);
+    const max = nonNegNumber(obj?.max);
+    if (entries === null || max === null) continue;
+    sets.push({
+      name,
+      entries,
+      max,
+      fillPercent: max > 0 ? Math.round((entries * 1000) / max) / 10 : null,
+    });
+  }
+  return sets;
+}
+
+function parseServfails(rawServfail: Record<string, unknown> | null): Array<{ cause: string; label: string; count: number }> {
+  if (!rawServfail) return [];
+  const out: Array<{ cause: string; label: string; count: number }> = [];
+  for (const [cause, raw] of Object.entries(rawServfail).toSorted(([a], [b]) => a.localeCompare(b))) {
+    const count = nonNegNumber(raw);
+    if (count !== null && count > 0) {
+      out.push({ cause, label: label(FW_SERVFAIL, cause), count });
+    }
+  }
+  return out;
+}
+
+function parseFirewallStats(
+  fw: Record<string, unknown> | null,
+  metrics: Record<string, unknown> | null,
+): HeartbeatOperationalStats["firewall"] {
+  const sets = parseFirewallSets(asRecord(fw?.sets));
+  const rejects = nonNegNumber(fw?.rejects);
+  const monRejects = nonNegNumber(fw?.mon_rejects);
+  const ackLate = nonNegNumber(metrics?.fw_ack_late);
+  const servfails = parseServfails(asRecord(metrics?.fw_servfail));
+  if (sets.length === 0 && rejects === null && monRejects === null && (ackLate === null || ackLate === 0) && servfails.length === 0) {
+    return null;
+  }
+  return {
+    sets,
+    rejects: rejects ?? 0,
+    monRejects: monRejects ?? 0,
+    ackLate: ackLate ?? 0,
+    servfails,
+  };
+}
+
+function parseSpoolStats(
+  spool: Record<string, unknown> | null,
+  logs: Record<string, unknown> | null,
+): HeartbeatOperationalStats["spool"] {
+  const bytes = nonNegNumber(spool?.bytes);
+  const oldestTs = nonEmptyString(spool?.oldest_ts);
+  const droppedObj = asRecord(logs?.dropped);
+  const dropped: Array<{ reason: string; count: number }> = [];
+  if (droppedObj) {
+    for (const [reason, raw] of Object.entries(droppedObj).toSorted(([a], [b]) => a.localeCompare(b))) {
+      const count = nonNegNumber(raw);
+      if (count !== null && count > 0) dropped.push({ reason, count });
+    }
+  }
+  if (bytes === null && oldestTs === null && dropped.length === 0) return null;
+  return { bytes: bytes ?? 0, oldestTs, dropped };
+}
+
+/** Extracts DNS cache, firewall set capacity/rejections, and log spool backlog defensively from `status.heartbeat` (#1227). */
+export function extractHeartbeatOperationalStats(heartbeat: unknown): HeartbeatOperationalStats | null {
+  const hb = asRecord(heartbeat);
+  if (!hb) return null;
+  const metrics = asRecord(hb.metrics);
+  const cache = parseCacheStats(metrics);
+  const firewall = parseFirewallStats(asRecord(hb.fw), metrics);
+  const spool = parseSpoolStats(asRecord(hb.spool), asRecord(hb.logs));
+  if (!cache && !firewall && !spool) return null;
+
+  const setHigh = firewall?.sets.some((s) => s.fillPercent !== null && s.fillPercent >= 80) ?? false;
+  const hasAttention =
+    setHigh ||
+    (firewall?.ackLate ?? 0) > 0 ||
+    (firewall?.servfails.length ?? 0) > 0 ||
+    (spool?.bytes ?? 0) > 0 ||
+    (spool?.dropped.length ?? 0) > 0;
+  return { cache, firewall, spool, hasAttention };
+}
+
+export function formatBytesCompact(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return "—";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+}
+
+function alertMatchesConditionKey(alert: Alert, key: string): boolean {
+  const details = asRecord(alert.details);
+  if (details) {
+    for (const field of ["key", "group", "listener", "proxy", "bundle", "kind", "mac", "code"]) {
+      if (details[field] === key) return true;
+    }
+  }
+  return alert.title.includes(key);
+}
+
+/** Finds an open recorded Core alert corresponding to a live gateway condition, without conflating the two sources. */
+export function findMatchingConditionAlert(
+  edgeId: string,
+  condition: Condition,
+  openAlerts: readonly Alert[] | undefined,
+): Alert | null {
+  if (!openAlerts || openAlerts.length === 0) return null;
+  const targetKind = `edge_${condition.kind}`;
+  const candidates = openAlerts.filter(
+    (a) => a.edge === edgeId && a.state === "open" && a.kind === targetKind,
+  );
+  if (candidates.length === 0) return null;
+  const condKey = condition.key;
+  if (condKey) {
+    const exact = candidates.find((a) => alertMatchesConditionKey(a, condKey));
+    if (exact) return exact;
+  }
+  return candidates.length === 1 ? (candidates[0] ?? null) : null;
+}
+
+/** Collects open alerts for this gateway that are not already linked directly to an open condition. */
+export function collectUnlinkedEdgeAlerts(
+  edgeId: string,
+  conditions: readonly Condition[],
+  openAlerts: readonly Alert[] | undefined,
+): Alert[] {
+  if (!openAlerts || openAlerts.length === 0) return [];
+  const linkedIds = new Set<number>();
+  for (const c of conditions) {
+    const match = findMatchingConditionAlert(edgeId, c, openAlerts);
+    if (match) linkedIds.add(match.id);
+  }
+  return openAlerts.filter((a) => a.edge === edgeId && a.state === "open" && !linkedIds.has(a.id));
 }

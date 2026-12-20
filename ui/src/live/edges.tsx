@@ -1,11 +1,9 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { useQuery, type UseQueryResult } from "@tanstack/react-query";
+import type { UseQueryResult } from "@tanstack/react-query";
 import { Dialog } from "@base-ui/react/dialog";
 import {
-  AlertTriangle,
   ArrowUpRight,
   ChevronDown,
-  Globe,
   Plus,
   RefreshCw,
   Router,
@@ -32,7 +30,6 @@ import {
   useRegisterEdge,
 } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
-import { qk } from "@/api/queries/keys";
 import {
   useControllers,
   useControllerStatus,
@@ -43,7 +40,6 @@ import {
   useUnifiWrites,
 } from "@/api/queries/unifi";
 import type {
-  AllowGrant,
   ControllerBody,
   ControllerView,
   DnsEndpoint,
@@ -61,8 +57,6 @@ import type {
 } from "@/api/types";
 import {
   KEY_RE,
-  conditionsOf,
-  conditionWords,
   connectionWords,
   deleteEdgePath,
   isControllerGenerationChange,
@@ -81,10 +75,10 @@ import {
   validateEdgeIntField,
   verdictTotal,
 } from "@/features/edges/facts";
+import { useReadAgainWhenSilent } from "@/features/network/freshness";
 import { NEW_KEY, keyRefused } from "@/features/unifi/reasons";
 import { filterEdgeDeviceWrites } from "@/features/unifi/writes";
 import { deepEqual } from "@/lib/merge";
-import { displayText, flaggedDomainsOf } from "@/lib/defang";
 import { escapeControl } from "@/lib/text";
 import { DeviceArt, deviceKind } from "../../console/art";
 import { CopyValue } from "../../console/copy";
@@ -112,8 +106,13 @@ import { CREATE_ID, fmt, lowerLabel, pages, type Go, type LinkProps, type Select
 import { relativeTime, timestamp } from "../../console/time";
 import type { TimeSpan } from "../../console/time-span";
 import { corePortDefaults } from "./defaults";
-import { EdgeStatusAndRolloutSections } from "./edge-status-sections";
+import {
+  EdgeConditionsAndAlertsSection,
+  EdgeOperationalDetailsSection,
+  EdgeStatusAndRolloutSections,
+} from "./edge-status-sections";
 import { LiveEdgeActivity, LiveEdgePerformance } from "./edge-telemetry";
+import { EquipmentTemporaryAccessSection } from "./equipment-temp-access";
 import { NestedCreateDialog } from "./nested-create";
 import { cleanupOwnershipKind, encodeNetworkKey } from "./network-model";
 import { useLiveSession } from "./provider";
@@ -285,6 +284,16 @@ export function LiveUnifiPage({
   const devicesQuery = useUnifiDevices();
 
   const edges = useMemo(() => edgesQuery.data ?? [], [edgesQuery.data]);
+  const onlineEdgeFreshness = useMemo(
+    () =>
+      edges.flatMap((e) =>
+        e.id && e.status?.online && e.status.last_seen
+          ? [{ edge: e.id, online: true, last_seen: e.status.last_seen }]
+          : [],
+      ),
+    [edges],
+  );
+  useReadAgainWhenSilent(onlineEdgeFreshness, { refreshList: true });
   const pending = pendingQuery.data ?? [];
   const allDevices = useMemo(() => devicesQuery.data ?? [], [devicesQuery.data]);
   const nonGatewayDevices = useMemo(
@@ -3080,110 +3089,6 @@ function ApGuardRolloutSection({ status }: Readonly<{ status: EdgeStatusView }>)
   );
 }
 
-function EdgeRefusedAllowsSection({ edgeId, go }: Readonly<{ edgeId: string; go: Go }>) {
-  const openAlertsQuery = useOpenAlerts();
-  const flagged = useMemo(() => flaggedDomainsOf(openAlertsQuery.data), [openAlertsQuery.data]);
-  const grantsQuery = useQuery({
-    queryKey: qk.allowGrants({ edge: edgeId, state: "refused" }),
-    queryFn: ({ signal }) =>
-      unwrap(
-        client.GET("/api/ui/v1/allow-grants", {
-          params: { query: { edge: edgeId, state: "refused", limit: 50 } },
-          signal,
-        }),
-      ),
-    retry: false,
-  });
-
-  const hasData = grantsQuery.data !== undefined;
-  const stale = Boolean(grantsQuery.error && hasData);
-  const refused: AllowGrant[] = (grantsQuery.data?.items ?? []).filter(
-    (g) => g.edge === edgeId && g.state === "refused",
-  );
-  const partial = Boolean(grantsQuery.data?.next_cursor);
-
-  if (grantsQuery.error && !hasData) {
-    return (
-      <Section title="Refused temporary allows">
-        <ReadErrorNote
-          title="Could not load refused temporary allows"
-          error={grantsQuery.error}
-          retrying={grantsQuery.isFetching}
-          onRetry={() => void grantsQuery.refetch()}
-        />
-      </Section>
-    );
-  }
-
-  if (grantsQuery.isPending && !hasData) {
-    return (
-      <Section title="Refused temporary allows">
-        <p>Loading refused temporary allows…</p>
-      </Section>
-    );
-  }
-
-  if (!stale && refused.length === 0) return null;
-
-  const countSuffix = partial ? "+" : "";
-  const sectionTitle =
-    refused.length > 0
-      ? `Refused temporary allows (${fmt(refused.length)}${countSuffix})`
-      : "Refused temporary allows";
-
-  return (
-    <Section title={sectionTitle}>
-      {stale && (
-        <ReadErrorNote
-          title="Showing last loaded refused temporary allows"
-          prefix="Could not refresh refused temporary allows: "
-          error={grantsQuery.error}
-          retrying={grantsQuery.isFetching}
-          onRetry={() => void grantsQuery.refetch()}
-        />
-      )}
-      {stale && refused.length === 0 && (
-        <p>No refused temporary allows were listed in the last loaded results.</p>
-      )}
-      {refused.map((g) => {
-        const displayTarget = displayText(g.target, flagged);
-        return (
-          <div key={g.id}>
-            <FactList
-              rows={[
-                { label: "Request", value: escapeControl(g.id) },
-                { label: "Target", value: displayTarget },
-                { label: "Device", value: escapeControl(g.device || g.source_addr) },
-                ...(g.device_id ? [{ label: "Controller device ID", value: escapeControl(g.device_id) }] : []),
-                ...(g.refusal ? [{ label: "Refusal", value: escapeControl(g.refusal) }] : []),
-                { label: "Reported", value: g.reported_at ? timestamp(g.reported_at) : timestamp(g.requested_at) },
-              ]}
-            />
-            {g.alert_id != null && (
-              <LinkRow
-                go={go}
-                page="alerts"
-                id={String(g.alert_id)}
-                label={`Refusal alert #${g.alert_id}`}
-                meta="Alert"
-                icon={<AlertTriangle size={16} />}
-              />
-            )}
-            <LinkRow
-              go={go}
-              page="queries"
-              id={g.record}
-              label={`Blocked query · ${displayTarget}`}
-              meta="Query record"
-              icon={<Globe size={16} />}
-            />
-          </div>
-        );
-      })}
-    </Section>
-  );
-}
-
 function DeviceProtectionSection({
   device,
   profiles,
@@ -3263,6 +3168,7 @@ function DeviceProtectionSection({
 
 function EdgeOverviewBody({
   edgeId,
+  displayName,
   online,
   edgeOnline,
   hasReported,
@@ -3278,6 +3184,7 @@ function EdgeOverviewBody({
   go,
 }: Readonly<{
   edgeId: string;
+  displayName: string;
   online: boolean;
   edgeOnline: boolean | undefined;
   hasReported: boolean;
@@ -3296,7 +3203,6 @@ function EdgeOverviewBody({
   const openAlerts = useOpenAlerts().data;
   const flushCache = useFlushEdgeCache();
   const [actionError, setActionError] = useState("");
-  const conditions = conditionsOf(status.conditions);
 
   return (
     <>
@@ -3350,20 +3256,22 @@ function EdgeOverviewBody({
       />
       <LiveReferences kind="edge" id={edgeId} go={go} />
 
-      {conditions.length > 0 && (
-        <Section title="Open conditions">
-          {conditions.map((c) => {
-            const words = conditionWords(c);
-            return (
-              <Note key={`${c.kind}:${c.key ?? ""}`} severity="warning" title={escapeControl(words.title)}>
-                <p>{escapeControl(words.effect)}</p>
-              </Note>
-            );
-          })}
-        </Section>
-      )}
+      <EdgeConditionsAndAlertsSection
+        edgeId={edgeId}
+        status={status}
+        openAlerts={openAlerts}
+        go={go}
+      />
 
-      <EdgeRefusedAllowsSection edgeId={edgeId} go={go} />
+      <EdgeOperationalDetailsSection online={online} hasReported={hasReported} status={status} />
+
+      <EquipmentTemporaryAccessSection
+        edgeId={edgeId}
+        gatewayLabel={displayName}
+        edgeOnline={edgeOnline}
+        hideWhenEmpty
+        go={go}
+      />
 
       <Section title="Diagnostics">
         <LinkRow
@@ -3646,6 +3554,7 @@ function EdgeInspectorOverviewTab({
       {status && (
         <EdgeOverviewBody
           edgeId={edgeId}
+          displayName={displayName}
           online={online}
           edgeOnline={edgeOnline}
           hasReported={hasReported}
@@ -3843,6 +3752,14 @@ function LiveEdgeInspector({
   const edgeOnline = status?.online ?? edge?.status?.online;
   const online = edgeOnline ?? false;
   const lastSeen = status?.last_seen ?? edge?.status?.last_seen ?? null;
+  const freshnessTarget = useMemo(
+    () =>
+      online && lastSeen
+        ? [{ edge: edgeId, online: true, last_seen: lastSeen }]
+        : [],
+    [edgeId, online, lastSeen],
+  );
+  useReadAgainWhenSilent(freshnessTarget, { refreshList: true });
   const conn = connectionWords(edgeOnline, lastSeen);
   const hasReported = Boolean(lastSeen || online || status?.hello);
   const displayName = escapeControl(edge?.name || status?.name || edgeId);
@@ -4186,6 +4103,13 @@ function LiveUnifiDeviceInspector({
         edgeUnifi={edgeUnifi}
         edgeOnline={edgeOnline}
         profiles={profiles}
+      />
+      <EquipmentTemporaryAccessSection
+        edgeId={device.edge}
+        gatewayLabel={gatewayLabel}
+        edgeOnline={edgeOnline}
+        device={device}
+        go={go}
       />
       <Section title="Gateway">
         <LinkRow

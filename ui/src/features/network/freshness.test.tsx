@@ -77,4 +77,30 @@ describe("reading an edge's status again when core stops counting it current", (
     });
     expect(statusReads()).toHaveLength(1);
   });
+
+  it("also refreshes the gateway list when requested and re-arms after recovery on a fresh report (#1328 check #4)", () => {
+    vi.useFakeTimers();
+    const now = Date.now();
+    const { wrapper, statusReads } = client();
+    const heard1 = new Date(now - 85_000).toISOString();
+    const view = renderHook(({ s }) => useReadAgainWhenSilent([s], { refreshList: true }), {
+      wrapper,
+      initialProps: { s: edgeStatus({ online: true, last_seen: heard1 }, { edge: "e-a" }) },
+    });
+
+    act(() => {
+      vi.advanceTimersByTime(6_100);
+    });
+    expect(statusReads()).toEqual([qk.edgeStatus("e-a"), qk.edges]);
+
+    // Gateway goes offline after Core answers false, then later reconnects with a fresh heartbeat.
+    view.rerender({ s: edgeStatus({ online: false, last_seen: heard1 }, { edge: "e-a" }) });
+    const heard2 = new Date(Date.now() - 80_000).toISOString();
+    view.rerender({ s: edgeStatus({ online: true, last_seen: heard2 }, { edge: "e-a" }) });
+
+    act(() => {
+      vi.advanceTimersByTime(11_100);
+    });
+    expect(statusReads()).toEqual([qk.edgeStatus("e-a"), qk.edges, qk.edgeStatus("e-a"), qk.edges]);
+  });
 });
