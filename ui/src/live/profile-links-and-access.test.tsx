@@ -580,17 +580,18 @@ describe("profile member links and unknown-vs-empty access states (#1063)", () =
     }
     expect(await screen.findByText("allowed.example")).toBeInTheDocument();
     expect(await screen.findByText("refused.example")).toBeInTheDocument();
-    expect(within(clientRow).getByText("1 active")).toBeInTheDocument();
+    expect(within(clientRow).getByText("1 active · 1 refused")).toBeInTheDocument();
 
     // 4. Failed refresh on active allows keeps stale allow visible + marks both table and inspector stale.
     allowsMode = "fail";
     await qc.invalidateQueries({ queryKey: ["temp-allows"] });
     expect(await screen.findByText("Could not refresh temporary allows")).toBeInTheDocument();
     expect(await screen.findByText("Showing last loaded active temporary allows")).toBeInTheDocument();
-    expect(within(clientRow).getByText("1 active (stale)")).toBeInTheDocument();
+    expect(within(clientRow).getByText("1 active · 1 refused (stale)")).toBeInTheDocument();
     expect(screen.getByText("allowed.example")).toBeInTheDocument();
 
-    // 5. Retry alone recovers the failed active-allows refresh without needing manual invalidation.
+    // 5. Retry alone recovers the failed active-allows refresh without needing manual invalidation,
+    // and the refused grant stays visible in the client table even at 0 active allows.
     allowsMode = "empty";
     for (const btn of screen.getAllByRole("button", { name: "Retry" })) {
       fireEvent.click(btn);
@@ -601,6 +602,7 @@ describe("profile member links and unknown-vs-empty access states (#1063)", () =
     expect(screen.queryByText("Could not refresh temporary allows")).not.toBeInTheDocument();
     expect(screen.queryByText("allowed.example")).not.toBeInTheDocument();
     expect(screen.getByText("refused.example")).toBeInTheDocument();
+    expect(within(clientRow).getByText("1 refused")).toBeInTheDocument();
 
     // Clear grants to confirmed empty, then fail both refreshes to verify stale-empty vs confirmed-empty.
     grantsMode = "empty";

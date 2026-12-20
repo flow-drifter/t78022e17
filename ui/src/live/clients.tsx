@@ -1,9 +1,23 @@
 import { useMemo, useState, type ReactNode } from "react";
-import { ArrowUpRight, MonitorSmartphone, Network, Router, ShieldCheck, X } from "lucide-react";
+import {
+  Activity,
+  ArrowDown,
+  ArrowUp,
+  ArrowUpRight,
+  Filter,
+  Globe,
+  MonitorSmartphone,
+  Network,
+  Router,
+  ShieldCheck,
+  X,
+} from "lucide-react";
+import { isRangeNotRetained } from "@/api/errors";
 import { useOpenAlerts } from "@/api/queries/alerts";
 import { useEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
 import {
+  useDeviceProtection,
   useLogsPage,
   useLogTotals,
   useSeenDevices,
@@ -12,28 +26,38 @@ import {
   type LogTotalsFilter,
 } from "@/api/queries/telemetry";
 import {
-  useAllowGrants,
+  useAllowGrantsResult,
   useControllerStatus,
   useRevokeTempAllow,
-  useTempAllows,
+  useTempAllowsResult,
+  useUnifiBindings,
   useUnifiClients,
+  useUnifiDevices,
   useUnifiNetworks,
   useUnifiWrites,
 } from "@/api/queries/unifi";
 import type {
   AllowGrant,
+  BindingView,
+  DeviceProtection,
+  EdgeView,
+  NetworkView,
   ProfileDef,
-  SeenDevice,
   TempAllowView,
   UnifiClientView,
+  UnifiDeviceView,
+  UnifiEdgeStatus,
+  WriteView,
 } from "@/api/types";
 import { metricsRangeParams } from "@/features/status/metrics";
 import { assignmentReason } from "@/features/unifi/reasons";
-import { filterEdgeDeviceWrites } from "@/features/unifi/writes";
+import { filterEdgeDeviceWrites, normalizeAllowedProfiles } from "@/features/unifi/writes";
 import { displayText, flaggedDomainsOf } from "@/lib/defang";
 import { escapeControl } from "@/lib/text";
 import { DeviceArt } from "../../console/art";
 import {
+  Action,
+  Choice,
   FactList,
   Identity,
   LinkRow,
@@ -44,188 +68,148 @@ import {
   State,
   type FactRow,
 } from "../../console/primitives";
-import { fmt, lowerLabel, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
+import { fmt, lowerLabel, pages, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import { rangeLabel, type TimeSpan } from "../../console/time-span";
+import {
+  buildClientInspectorNotices,
+  combineClients,
+  compareClientRows,
+  computeClientActiveSummary,
+  countClientTemporaryAccess,
+  DEFAULT_CLIENT_FILTERS,
+  describeClientConnection,
+  describeClientEffective,
+  findKnownUnifiDeviceForClientKey,
+  formatClientsFooter,
+  hasActiveClientFilters,
+  isKnownUnifiInfrastructureSeen,
+  matchesClientFilters,
+  matchesClientSearch,
+  matchesDeviceAllows,
+  matchesDeviceGrant,
+  mergeSeenDevices,
+  profileLabel,
+  resolveClientLogFilter,
+  unifiDeviceDestination,
+  type ClientAllowCounts,
+  type ClientEffectiveSummary,
+  type ClientFilterState,
+  type ClientRowContext,
+  type ClientSortColumn,
+  type ClientSortState,
+  type CombinedClientRow,
+} from "./client-model";
 import {
   LiveDecisionSummary,
   LiveRecentQueriesSection,
   LiveTopDomainsSection,
   scopedQueriesFilters,
 } from "./edge-telemetry";
-import { encodeNetworkKey } from "./networks";
+import { shouldSelectLiveRow } from "./helpers";
+import { encodeNetworkKey } from "./network-model";
 import { LivePermanentRule } from "./permanent-rule";
 import { useLiveSession } from "./provider";
-import { shouldSelectLiveRow } from "./helpers";
 import { ReadErrorNote } from "./read-note";
-import { describeGrantState, useGrantExpiryNow } from "./temporary-allow";
+import { describeGrantState, refusalReasonText, useGrantExpiryNow } from "./temporary-allow";
 import { ClippedRangeNote, RangeErrorNote } from "./time-range";
-import {
-  decodeClientKey,
-  encodeClientKey,
-  unifiClientKey,
-  unifiClientRowId,
-} from "./unifi-identity";
+import { decodeClientKey } from "./unifi-identity";
 import {
   UnifiProfileAssignmentSection,
   UnifiRenameSection,
   UnifiWriteHistorySection,
+  type ClientNetworkInheritanceContext,
+  type ProfileOverrideDraft,
 } from "./unifi-writes";
 import { mapWriteError } from "./write-feedback";
 
-const NONE_PROFILE = "none";
+export { clientSearchFields, combineClients, mergeSeenDevices, type CombinedClientRow } from "./client-model";
 
-export interface CombinedClientRow {
-  rowId: string;
-  edge: string;
-  key: string;
-  name: string;
-  mac: string | null;
-  ips: string[];
-  networkId: string | null;
-  client?: UnifiClientView;
-  seen?: SeenDevice;
+function sortAriaValue(active: boolean, desc: boolean): "ascending" | "descending" | "none" {
+  if (!active) return "none";
+  return desc ? "descending" : "ascending";
 }
 
-export function mergeSeenDevices(...groups: ReadonlyArray<readonly SeenDevice[]>): SeenDevice[] {
-  const seenKeys = new Set<string>();
-  const out: SeenDevice[] = [];
-  for (const group of groups) {
-    for (const d of group) {
-      const id = `${d.edge || "unknown"}|${d.key}`;
-      if (seenKeys.has(id)) continue;
-      seenKeys.add(id);
-      out.push(d);
-    }
-  }
-  return out;
+function SortIcon({ active, desc }: Readonly<{ active: boolean; desc: boolean }>) {
+  if (!active) return null;
+  return desc ? <ArrowDown size={13} aria-hidden /> : <ArrowUp size={13} aria-hidden />;
 }
 
-export function combineClients(clients: readonly UnifiClientView[], seen: readonly SeenDevice[]): CombinedClientRow[] {
-  const byEdgeMac = new Map<string, CombinedClientRow>();
-  const byEdgeId = new Map<string, CombinedClientRow>();
-  const rows: CombinedClientRow[] = [];
-
-  for (const c of clients) {
-    const mac = (c.mac ?? "").trim().toLowerCase();
-    const ips = c.ips ?? [];
-    const clientKey = unifiClientKey(c);
-    const row: CombinedClientRow = {
-      rowId: unifiClientRowId(c),
-      edge: c.edge,
-      key: clientKey,
-      name: c.name || c.hostname || ips[0] || mac || clientKey,
-      mac: mac || null,
-      ips,
-      networkId: c.network_id ?? null,
-      client: c,
-    };
-    if (mac) byEdgeMac.set(`${c.edge}|${mac}`, row);
-    const cid = c.id?.trim();
-    if (cid) byEdgeId.set(`${c.edge}|${cid}`, row);
-    rows.push(row);
-  }
-
-  for (const d of mergeSeenDevices(seen)) {
-    const edge = d.edge || "unknown";
-    const mac = d.mac?.trim().toLowerCase() || null;
-    const seenId = d.id?.trim();
-    const existing =
-      (mac ? byEdgeMac.get(`${edge}|${mac}`) : undefined) ??
-      (seenId ? byEdgeId.get(`${edge}|${seenId}`) : undefined);
-    if (existing) {
-      existing.seen = d;
-      continue;
-    }
-    rows.push({
-      rowId: encodeClientKey(edge, d.key),
-      edge,
-      key: d.key,
-      name: d.dhcp_name || d.ptr || d.key,
-      mac,
-      ips: d.addresses,
-      networkId: null,
-      seen: d,
-    });
-  }
-  return rows;
+function SortableClientHeader({
+  column,
+  label,
+  className,
+  sort,
+  onSort,
+}: Readonly<{
+  column: ClientSortColumn;
+  label: string;
+  className?: string;
+  sort: ClientSortState;
+  onSort: (col: ClientSortColumn) => void;
+}>) {
+  const active = sort.column === column;
+  return (
+    <th className={className} aria-sort={sortAriaValue(active, sort.desc)}>
+      <button type="button" onClick={() => onSort(column)}>
+        {label}
+        <SortIcon active={active} desc={sort.desc} />
+      </button>
+    </th>
+  );
 }
 
-function effectiveForEdge(client: UnifiClientView | undefined) {
-  if (!client) return undefined;
-  return client.effective.find((e) => e.edge === client.edge) ?? client.effective[0];
+function formatAllowsSummaryBadge(counts: ClientAllowCounts, truncated: boolean, stale: boolean): ReactNode {
+  const suffix = truncated ? "+" : "";
+  const staleSuffix = stale ? " (stale)" : "";
+  if (counts.refused > 0 && counts.active === 0 && counts.pending === 0 && counts.revokePending === 0) {
+    return <State tone="red">{fmt(counts.refused)}{suffix} refused{staleSuffix}</State>;
+  }
+  const parts: string[] = [];
+  if (counts.active > 0) parts.push(`${fmt(counts.active)}${suffix} active`);
+  if (counts.revokePending > 0) parts.push(`${fmt(counts.revokePending)} revoking`);
+  if (counts.pending > 0) parts.push(`${fmt(counts.pending)}${suffix} pending`);
+  if (counts.refused > 0) parts.push(`${fmt(counts.refused)}${suffix} refused`);
+  if (parts.length === 0) return stale ? "None (stale)" : "—";
+  const tone = counts.refused > 0 ? "red" : "amber";
+  return <State tone={tone}>{parts.join(" · ")}{staleSuffix}</State>;
 }
 
-function effectiveSummary(client: UnifiClientView | undefined, profiles: ProfileDef[]): string {
-  const eff = effectiveForEdge(client);
-  if (!eff) return "No effective assignment";
-  if (eff.ordinary.profile) {
-    const p = profiles.find((x) => x.id === eff.ordinary.profile);
-    const label = escapeControl(p?.name || eff.ordinary.profile);
-    const extra = eff.named.profiles.filter((x) => x !== eff.ordinary.profile).length;
-    return extra > 0 ? `${label} (+${extra} named)` : label;
-  }
-  if (eff.ordinary.refusal) {
-    return assignmentReason(eff.ordinary.refusal);
-  }
-  return "Unassigned";
+function formatClientRowAllows(opts: {
+  isPending: boolean;
+  hasError: boolean;
+  hasData: boolean;
+  counts: ClientAllowCounts;
+  truncated: boolean;
+}): ReactNode {
+  if (opts.isPending && !opts.hasData) return "…";
+  if (opts.hasError && !opts.hasData) return "Unknown";
+  return formatAllowsSummaryBadge(opts.counts, opts.truncated, opts.hasError && opts.hasData);
 }
 
-function matchesDeviceAllows(row: CombinedClientRow, allow: TempAllowView): boolean {
-  if (allow.edge !== row.edge) return false;
-  if (allow.device || allow.device_id) {
-    if (row.mac && allow.device?.toLowerCase() === row.mac) return true;
-    return Boolean(row.client && allow.device_id && allow.device_id === row.client.id);
-  }
-  return Boolean(allow.source_addr && row.ips.includes(allow.source_addr));
-}
-
-function matchesDeviceGrant(row: CombinedClientRow, grant: AllowGrant): boolean {
-  if (grant.edge !== row.edge) return false;
-  if (grant.device || grant.device_id) {
-    if (row.mac && grant.device?.toLowerCase() === row.mac) return true;
-    return Boolean(row.client && grant.device_id && grant.device_id === row.client.id);
-  }
-  return row.ips.includes(grant.source_addr);
-}
-
-function formatClientRowAllows(
-  isPending: boolean,
-  hasError: boolean,
-  hasData: boolean,
-  activeAllows: number,
-): ReactNode {
-  if (isPending && !hasData) return "…";
-  if (hasError && !hasData) return "Unknown";
-  if (hasError && hasData) {
-    return activeAllows > 0 ? (
-      <State tone="amber">{fmt(activeAllows)} active (stale)</State>
-    ) : (
-      "None (stale)"
-    );
-  }
-  return activeAllows > 0 ? <State tone="amber">{fmt(activeAllows)} active</State> : "—";
+function compactStateLabel(presence: "online" | "offline" | "observed"): string {
+  if (presence === "online") return "Online";
+  if (presence === "offline") return "Offline";
+  return "Observed";
 }
 
 function ClientsTableRow({
-  row,
+  ctx,
   selected,
-  edgeName,
-  netName,
-  profiles,
   allowsCell,
   rowLink,
   selectRow,
 }: Readonly<{
-  row: CombinedClientRow;
+  ctx: ClientRowContext;
   selected: boolean;
-  edgeName: string;
-  netName: string;
-  profiles: ProfileDef[];
   allowsCell: ReactNode;
   rowLink: (id: string) => LinkProps;
   selectRow: (id: string) => void;
 }>) {
+  const { row, edgeName, netName, effective, connection } = ctx;
+  const connText = connection.connectionDetail
+    ? `${connection.connectionLabel} · ${connection.connectionDetail}`
+    : connection.connectionLabel;
   return (
     <tr
       aria-selected={selected || undefined}
@@ -239,62 +223,228 @@ function ClientsTableRow({
           <span>{escapeControl(row.name)}</span>
         </a>
       </td>
-      <td>{escapeControl(edgeName)}</td>
-      <td>{escapeControl(netName)}</td>
-      <td>{effectiveSummary(row.client, profiles)}</td>
-      <td>{row.seen ? `${fmt(row.seen.queries)} (${fmt(row.seen.blocked)} blocked)` : "—"}</td>
-      <td>{allowsCell}</td>
+      <td className="col-status">
+        <State tone={connection.presenceTone}>{compactStateLabel(connection.presence)}</State>
+      </td>
+      <td className="col-secondary">{connText}</td>
+      <td className="col-secondary">{escapeControl(edgeName)}</td>
+      <td className="col-secondary">{escapeControl(netName)}</td>
+      <td className="col-secondary">
+        {effective.hasGroupConflict ? (
+          <State tone="amber">{effective.tableText}</State>
+        ) : (
+          effective.tableText
+        )}
+      </td>
+      <td className="col-secondary">
+        {row.seen ? `${fmt(row.seen.queries)} (${fmt(row.seen.blocked)} blocked)` : "—"}
+      </td>
+      <td className="col-secondary">{allowsCell}</td>
     </tr>
   );
 }
 
-function formatClientsFooter(
-  shown: number,
-  total: number,
-  activeCount: number,
-  activeComplete: boolean,
-  range: TimeSpan,
-): string {
-  const countPart = shown === total ? fmt(shown) : `${fmt(shown)} of ${fmt(total)}`;
-  const noun = total === 1 ? "client" : "clients";
-  const activePart = `${fmt(activeCount)}${activeComplete ? "" : "+"}`;
-  return `Showing ${countPart} ${noun} (${activePart} active in ${rangeLabel(range)})`;
+function ClientFilterToolbar({
+  search,
+  onSearchChange,
+  filters,
+  onFiltersChange,
+  profiles,
+  edges,
+}: Readonly<{
+  search: string;
+  onSearchChange: (next: string) => void;
+  filters: ClientFilterState;
+  onFiltersChange: (next: ClientFilterState) => void;
+  profiles: readonly ProfileDef[];
+  edges: readonly EdgeView[];
+}>) {
+  const profileOptions = [
+    { value: "all", label: "All profiles" },
+    { value: "__unassigned__", label: "Unassigned / refused" },
+    ...profiles
+      .filter((p): p is ProfileDef & { id: string } => Boolean(p.id))
+      .map((p) => ({ value: p.id, label: escapeControl(p.name || p.id) })),
+  ];
+  const edgeOptions = [
+    { value: "all", label: "All gateways" },
+    ...edges
+      .filter((e): e is EdgeView & { id: string } => Boolean(e.id))
+      .map((e) => ({ value: e.id, label: escapeControl(e.name || e.id) })),
+  ];
+  const activeFilters = hasActiveClientFilters(filters);
+
+  return (
+    <div className="log-tools">
+      <ListSearch
+        label={"Search " + lowerLabel(pages.clients)}
+        value={search}
+        onChange={(e) => onSearchChange(e.target.value)}
+      />
+      <Choice
+        label="State filter"
+        value={filters.state}
+        options={[
+          { value: "all", label: "All states" },
+          { value: "online", label: "Online" },
+          { value: "offline", label: "Offline" },
+          { value: "observed", label: "Observed only" },
+        ]}
+        onChange={(v) => onFiltersChange({ ...filters, state: v as ClientFilterState["state"] })}
+      />
+      <Choice
+        label="Connection filter"
+        value={filters.connection}
+        options={[
+          { value: "all", label: "All connections" },
+          { value: "wired", label: "Wired" },
+          { value: "wireless", label: "Wireless" },
+        ]}
+        onChange={(v) => onFiltersChange({ ...filters, connection: v as ClientFilterState["connection"] })}
+      />
+      <Choice
+        label="Temporary access filter"
+        value={filters.tempAccess}
+        options={[
+          { value: "all", label: "All temporary access" },
+          { value: "any", label: "Any temporary access" },
+          { value: "active", label: "Active allows" },
+          { value: "pending", label: "Pending requests" },
+          { value: "refused", label: "Refused requests" },
+        ]}
+        onChange={(v) => onFiltersChange({ ...filters, tempAccess: v as ClientFilterState["tempAccess"] })}
+      />
+      {profiles.length > 0 && (
+        <Choice
+          label="Profile filter"
+          value={filters.profile}
+          options={profileOptions}
+          onChange={(v) => onFiltersChange({ ...filters, profile: v })}
+        />
+      )}
+      {edges.length > 1 && (
+        <Choice
+          label="Gateway filter"
+          value={filters.edge}
+          options={edgeOptions}
+          onChange={(v) => onFiltersChange({ ...filters, edge: v })}
+        />
+      )}
+      {activeFilters && (
+        <button type="button" className="text-link" onClick={() => onFiltersChange(DEFAULT_CLIENT_FILTERS)}>
+          Clear filters
+        </button>
+      )}
+    </div>
+  );
 }
 
-export function clientSearchFields(
-  row: CombinedClientRow,
-  edgeNames: ReadonlyMap<string, string>,
-  netNames: ReadonlyMap<string, string>,
-): string[] {
-  const netLabel = row.networkId ? netNames.get(encodeNetworkKey(row.edge, row.networkId)) : "";
-  return [
-    row.name,
-    row.client?.hostname,
-    row.client?.id,
-    row.client?.oui,
-    row.mac,
-    row.key,
-    row.edge !== "unknown" ? row.edge : "",
-    edgeNames.get(row.edge),
-    netLabel,
-    ...row.ips,
-    row.seen?.id,
-    row.seen?.key,
-    row.seen?.dhcp_name,
-    row.seen?.ptr,
-    ...(row.seen?.addresses ?? []),
-    ...(row.seen?.macs ?? []),
-  ].filter((v): v is string => typeof v === "string" && v.length > 0);
-}
-
-function matchesClientSearch(
-  row: CombinedClientRow,
-  needle: string,
-  edgeNames: ReadonlyMap<string, string>,
-  netNames: ReadonlyMap<string, string>,
-): boolean {
-  if (!needle) return true;
-  return clientSearchFields(row, edgeNames, netNames).some((v) => v.toLowerCase().includes(needle));
+function ClientsPageAlerts({
+  clientsError,
+  clientsHasData,
+  clientsFetching,
+  onRetryClients,
+  seenError,
+  onRetrySeen,
+  onRangeChange,
+  allowsError,
+  allowsHasData,
+  allowsFetching,
+  onRetryAllows,
+  grantsError,
+  grantsHasData,
+  grantsFetching,
+  onRetryGrants,
+  tempAccessTruncated,
+  firstPageRange,
+  firstPageIncomplete,
+}: Readonly<{
+  clientsError: unknown;
+  clientsHasData: boolean;
+  clientsFetching: boolean;
+  onRetryClients: () => void;
+  seenError: unknown;
+  onRetrySeen: () => void;
+  onRangeChange: (next: TimeSpan) => void;
+  allowsError: unknown;
+  allowsHasData: boolean;
+  allowsFetching: boolean;
+  onRetryAllows: () => void;
+  grantsError: unknown;
+  grantsHasData: boolean;
+  grantsFetching: boolean;
+  onRetryGrants: () => void;
+  tempAccessTruncated: boolean;
+  firstPageRange: { clipped?: boolean; retained_from?: string | null } | undefined;
+  firstPageIncomplete: boolean;
+}>) {
+  return (
+    <>
+      {Boolean(clientsError) && (
+        <div className="log-gap" role="alert">
+          <ReadErrorNote
+            title={clientsHasData ? "Showing last loaded UniFi clients" : "Could not load UniFi client inventory"}
+            prefix={clientsHasData ? "Could not refresh UniFi clients: " : undefined}
+            error={clientsError}
+            retrying={clientsFetching}
+            onRetry={onRetryClients}
+          />
+        </div>
+      )}
+      {Boolean(seenError) && (
+        <div className="log-gap" role="alert">
+          <RangeErrorNote
+            error={seenError}
+            title="Could not load observed DNS clients"
+            onRetry={onRetrySeen}
+            onResetRange={onRangeChange}
+          />
+        </div>
+      )}
+      {Boolean(allowsError) && (
+        <div className="log-gap" role="alert">
+          <ReadErrorNote
+            title={allowsHasData ? "Could not refresh temporary allows" : "Could not load temporary allows"}
+            prefix={allowsHasData ? "Showing last loaded temporary allows. " : undefined}
+            error={allowsError}
+            retrying={allowsFetching}
+            onRetry={onRetryAllows}
+          />
+        </div>
+      )}
+      {Boolean(grantsError) && (
+        <div className="log-gap" role="alert">
+          <ReadErrorNote
+            title={
+              grantsHasData ? "Could not refresh temporary allow requests" : "Could not load temporary allow requests"
+            }
+            prefix={grantsHasData ? "Showing last loaded temporary allow requests. " : undefined}
+            error={grantsError}
+            retrying={grantsFetching}
+            onRetry={onRetryGrants}
+          />
+        </div>
+      )}
+      {tempAccessTruncated && (
+        <div className="log-gap">
+          <Note title="Temporary access list truncated">
+            <p>
+              Core reached the temporary access pagination limit; active, pending, and refused counts represent a lower
+              bound.
+            </p>
+          </Note>
+        </div>
+      )}
+      <ClippedRangeNote range={firstPageRange} hideIncomplete />
+      {firstPageIncomplete && (
+        <div className="log-gap">
+          <Note title="Observed device list truncated">
+            <p>Core reached its device scan limit for this time range; active counts represent a lower bound.</p>
+          </Note>
+        </div>
+      )}
+    </>
+  );
 }
 
 export function LiveClientsPage({
@@ -314,33 +464,47 @@ export function LiveClientsPage({
   range: TimeSpan;
   onRangeChange: (next: TimeSpan) => void;
 }>) {
+  const [sort, setSort] = useState<ClientSortState>({ column: "name", desc: false });
+  const [filters, setFilters] = useState<ClientFilterState>(DEFAULT_CLIENT_FILTERS);
   const rangeParams = useMemo(() => metricsRangeParams(range), [range]);
   const trimmed = search.trim();
   const needle = trimmed.toLowerCase();
+
   const clientsQuery = useUnifiClients();
-  const seenQuery = useSeenDevicesPages(rangeParams, { limit: 1000, keepPrevious: Boolean(range.hours) });
+  const unifiDevicesQuery = useUnifiDevices();
+  const seenQuery = useSeenDevicesPages(
+    { ...rangeParams, per_edge: true },
+    { limit: 1000, keepPrevious: Boolean(range.hours) },
+  );
   const searchOffPage = Boolean(trimmed) && seenQuery.hasNextPage;
   const seenSearchQuery = useSeenDevicesPages(
-    { ...rangeParams, q: trimmed },
+    { ...rangeParams, per_edge: true, q: trimmed },
     { limit: 1000, enabled: searchOffPage, keepPrevious: Boolean(range.hours) },
   );
   const edgesQuery = useEdges();
   const networksQuery = useUnifiNetworks();
   const profilesQuery = useEntities("profiles");
-  const allowsQuery = useTempAllows({ state: "active" });
+  const allowsQuery = useTempAllowsResult({ state: "active" });
+  const grantsQuery = useAllowGrantsResult();
 
-  const profiles = profilesQuery.data ?? [];
-  const allows = allowsQuery.data ?? [];
+  const profiles = useMemo(() => profilesQuery.data ?? [], [profilesQuery.data]);
+  const edges = useMemo(() => edgesQuery.data ?? [], [edgesQuery.data]);
+  const allows = useMemo(() => allowsQuery.data?.items ?? [], [allowsQuery.data]);
+  const grants = useMemo(() => grantsQuery.data?.items ?? [], [grantsQuery.data]);
+  const tempAccessTruncated = Boolean(allowsQuery.data?.truncated || grantsQuery.data?.truncated);
+
   const seenItems = useMemo(() => {
     const base = (seenQuery.data?.pages ?? []).flatMap((p) => p.items);
     if (!searchOffPage) return base;
     const searched = (seenSearchQuery.data?.pages ?? []).flatMap((p) => p.items);
     return mergeSeenDevices(base, searched);
   }, [seenQuery.data, seenSearchQuery.data, searchOffPage]);
+
   const firstPage = seenQuery.data?.pages[0];
-  const edgeNames = useMemo(
-    () => new Map((edgesQuery.data ?? []).map((e) => [e.id ?? "", e.name || e.id || ""])),
-    [edgesQuery.data],
+  const edgeNames = useMemo(() => new Map(edges.map((e) => [e.id ?? "", e.name || e.id || ""])), [edges]);
+  const edgeOfflineMap = useMemo(
+    () => new Map(edges.map((e) => [e.id ?? "", e.status?.online === false])),
+    [edges],
   );
   const netNames = useMemo(
     () =>
@@ -349,116 +513,151 @@ export function LiveClientsPage({
       ),
     [networksQuery.data],
   );
+
+  const excludedActiveCount = useMemo(
+    () =>
+      seenItems.filter((d) => d.queries > 0 && isKnownUnifiInfrastructureSeen(d, unifiDevicesQuery.data)).length,
+    [seenItems, unifiDevicesQuery.data],
+  );
   const rows = useMemo(
-    () => combineClients(clientsQuery.data ?? [], seenItems),
-    [clientsQuery.data, seenItems],
+    () => combineClients(clientsQuery.data ?? [], seenItems, unifiDevicesQuery.data),
+    [clientsQuery.data, seenItems, unifiDevicesQuery.data],
   );
 
-  const visible = useMemo(
-    () => rows.filter((r) => matchesClientSearch(r, needle, edgeNames, netNames)),
-    [rows, edgeNames, netNames, needle],
+  const asOfMs = Math.max(allowsQuery.dataUpdatedAt, grantsQuery.dataUpdatedAt);
+  const contexts = useMemo<ClientRowContext[]>(
+    () =>
+      rows.map((row) => ({
+        row,
+        edgeName: edgeNames.get(row.edge) || row.edge,
+        netName: row.networkId ? netNames.get(encodeNetworkKey(row.edge, row.networkId)) || row.networkId : "—",
+        effective: describeClientEffective(row.client, profiles, profilesQuery.data !== undefined),
+        connection: describeClientConnection(row, unifiDevicesQuery.data, edges),
+        allows: countClientTemporaryAccess(row, allows, grants, edgeOfflineMap.get(row.edge) ?? false, asOfMs),
+      })),
+    [rows, edgeNames, netNames, profiles, profilesQuery.data, unifiDevicesQuery.data, edges, allows, grants, edgeOfflineMap, asOfMs],
   );
 
-  const loadError = seenQuery.error ?? (searchOffPage ? seenSearchQuery.error : null) ?? clientsQuery.error;
-  const loading = clientsQuery.isPending && seenQuery.isPending;
+  const visibleContexts = useMemo(() => {
+    const matched = contexts.filter(
+      (ctx) =>
+        matchesClientFilters(ctx, filters) &&
+        matchesClientSearch(ctx.row, needle, edgeNames, netNames, {
+          profiles,
+          connection: ctx.connection,
+          allows: ctx.allows,
+        }),
+    );
+    return matched.sort((a, b) => compareClientRows(a, b, sort));
+  }, [contexts, filters, needle, edgeNames, netNames, profiles, sort]);
+
+  const seenError = seenQuery.error ?? (searchOffPage ? seenSearchQuery.error : null);
+  const anyInventoryPending = clientsQuery.isPending || seenQuery.isPending;
   const searchingOffPage = searchOffPage && seenSearchQuery.isPending;
-  const activeCount = firstPage?.total ?? rows.filter((r) => (r.seen?.queries ?? 0) > 0).length;
-  const activeComplete = firstPage?.complete ?? true;
+  const bothFailed = Boolean(clientsQuery.error && seenError);
+  const isFiltered = Boolean(trimmed) || hasActiveClientFilters(filters);
+
+  const { activeCount, activeComplete } = computeClientActiveSummary({
+    allRows: rows,
+    visibleRows: visibleContexts.map((c) => c.row),
+    excludedActiveCount,
+    isFiltered,
+    firstPageTotal: firstPage?.total,
+    firstPageComplete: firstPage?.complete ?? true,
+    hasNextPage: searchOffPage ? seenSearchQuery.hasNextPage : seenQuery.hasNextPage,
+  });
+
   const emptyText = rows.length === 0 ? "No client devices seen yet." : "No matching client devices.";
+  const allowsAccessPending = allowsQuery.isPending && grantsQuery.isPending;
+  const allowsAccessError = Boolean(allowsQuery.error || grantsQuery.error);
+  const allowsAccessHasData = allowsQuery.data !== undefined || grantsQuery.data !== undefined;
+
+  function toggleSort(column: ClientSortColumn) {
+    setSort((prev) =>
+      prev.column === column ? { column, desc: !prev.desc } : { column, desc: column === "queries" || column === "allows" },
+    );
+  }
 
   return (
     <>
-      <div className="log-tools">
-        <ListSearch
-          label={"Search " + lowerLabel(pages.clients)}
-          value={search}
-          onChange={(e) => onSearchChange(e.target.value)}
-        />
-      </div>
+      <ClientFilterToolbar
+        search={search}
+        onSearchChange={onSearchChange}
+        filters={filters}
+        onFiltersChange={setFilters}
+        profiles={profiles}
+        edges={edges}
+      />
 
-      {Boolean(loadError) && (
-        <div className="log-gap" role="alert">
-          <RangeErrorNote
-            error={loadError}
-            title="Could not load client devices"
-            onRetry={() => {
-              void clientsQuery.refetch();
-              void seenQuery.refetch();
-              if (searchOffPage) void seenSearchQuery.refetch();
-            }}
-            onResetRange={onRangeChange}
-          />
-        </div>
-      )}
-      {Boolean(allowsQuery.error) && (
-        <div className="log-gap" role="alert">
-          <ReadErrorNote
-            title={
-              allowsQuery.data !== undefined
-                ? "Could not refresh temporary allows"
-                : "Could not load temporary allows"
-            }
-            prefix={allowsQuery.data !== undefined ? "Showing last loaded temporary allows. " : undefined}
-            error={allowsQuery.error}
-            retrying={allowsQuery.isFetching}
-            onRetry={() => void allowsQuery.refetch()}
-          />
-        </div>
-      )}
-      <ClippedRangeNote range={firstPage?.range} hideIncomplete />
-      {firstPage && !firstPage.complete && (
-        <div className="log-gap">
-          <Note title="Observed device list truncated">
-            <p>Core reached its device scan limit for this time range; active counts represent a lower bound.</p>
-          </Note>
-        </div>
-      )}
+      <ClientsPageAlerts
+        clientsError={clientsQuery.error}
+        clientsHasData={clientsQuery.data !== undefined}
+        clientsFetching={clientsQuery.isFetching}
+        onRetryClients={() => void clientsQuery.refetch()}
+        seenError={seenError}
+        onRetrySeen={() => {
+          void seenQuery.refetch();
+          if (searchOffPage) void seenSearchQuery.refetch();
+        }}
+        onRangeChange={onRangeChange}
+        allowsError={allowsQuery.error}
+        allowsHasData={allowsQuery.data !== undefined}
+        allowsFetching={allowsQuery.isFetching}
+        onRetryAllows={() => void allowsQuery.refetch()}
+        grantsError={grantsQuery.error}
+        grantsHasData={grantsQuery.data !== undefined}
+        grantsFetching={grantsQuery.isFetching}
+        onRetryGrants={() => void grantsQuery.refetch()}
+        tempAccessTruncated={tempAccessTruncated}
+        firstPageRange={firstPage?.range}
+        firstPageIncomplete={Boolean(firstPage && !firstPage.complete)}
+      />
 
       <div className="grid-scroll">
         <table aria-label="Client Devices" className="grid clients">
           <thead>
             <tr>
-              <th>Client</th>
-              <th>Gateway</th>
-              <th>Network</th>
-              <th>Effective protection</th>
-              <th>Queries</th>
-              <th>Temporary allows</th>
+              <SortableClientHeader column="name" label="Client" sort={sort} onSort={toggleSort} />
+              <SortableClientHeader column="state" label="State" className="col-status" sort={sort} onSort={toggleSort} />
+              <SortableClientHeader column="connection" label="Connection" className="col-secondary" sort={sort} onSort={toggleSort} />
+              <SortableClientHeader column="edge" label="Gateway" className="col-secondary" sort={sort} onSort={toggleSort} />
+              <SortableClientHeader column="network" label="Network" className="col-secondary" sort={sort} onSort={toggleSort} />
+              <SortableClientHeader column="protection" label="Effective protection" className="col-secondary" sort={sort} onSort={toggleSort} />
+              <SortableClientHeader column="queries" label="Queries" className="col-secondary" sort={sort} onSort={toggleSort} />
+              <SortableClientHeader column="allows" label="Temporary access" className="col-secondary" sort={sort} onSort={toggleSort} />
             </tr>
           </thead>
           <tbody>
-            {visible.map((r) => {
-              const activeAllows = allows.filter((a) => matchesDeviceAllows(r, a)).length;
-              const netName = r.networkId
-                ? netNames.get(encodeNetworkKey(r.edge, r.networkId)) || r.networkId
-                : "—";
-              return (
-                <ClientsTableRow
-                  key={r.rowId}
-                  row={r}
-                  selected={selectedId === r.rowId}
-                  edgeName={edgeNames.get(r.edge) || r.edge}
-                  netName={netName}
-                  profiles={profiles}
-                  allowsCell={formatClientRowAllows(
-                    allowsQuery.isPending,
-                    Boolean(allowsQuery.error),
-                    allowsQuery.data !== undefined,
-                    activeAllows,
-                  )}
-                  rowLink={rowLink}
-                  selectRow={selectRow}
-                />
-              );
-            })}
+            {visibleContexts.map((ctx) => (
+              <ClientsTableRow
+                key={ctx.row.rowId}
+                ctx={ctx}
+                selected={selectedId === ctx.row.rowId}
+                allowsCell={formatClientRowAllows({
+                  isPending: allowsAccessPending,
+                  hasError: allowsAccessError,
+                  hasData: allowsAccessHasData,
+                  counts: ctx.allows,
+                  truncated: tempAccessTruncated,
+                })}
+                rowLink={rowLink}
+                selectRow={selectRow}
+              />
+            ))}
           </tbody>
         </table>
-        {loading && <p className="log-empty">Loading client devices…</p>}
-        {!loading && searchingOffPage && visible.length === 0 && <p className="log-empty">Searching client devices…</p>}
-        {!loading && !searchingOffPage && !loadError && visible.length === 0 && <p className="log-empty">{emptyText}</p>}
+        {anyInventoryPending && visibleContexts.length === 0 && (
+          <p className="log-empty">Loading client devices…</p>
+        )}
+        {!anyInventoryPending && searchingOffPage && visibleContexts.length === 0 && (
+          <p className="log-empty">Searching client devices…</p>
+        )}
+        {!anyInventoryPending && !searchingOffPage && !bothFailed && visibleContexts.length === 0 && (
+          <p className="log-empty">{emptyText}</p>
+        )}
       </div>
       <footer className="live-pager">
-        <output>{formatClientsFooter(visible.length, rows.length, activeCount, activeComplete, range)}</output>
+        <output>{formatClientsFooter(visibleContexts.length, rows.length, activeCount, activeComplete, range)}</output>
         {searchOffPage && seenSearchQuery.hasNextPage ? (
           <button
             type="button"
@@ -485,30 +684,233 @@ export function LiveClientsPage({
   );
 }
 
-function ActiveTempAllowActions({
+function formatTempAllowKind(kind: string | null | undefined): string {
+  if (!kind || kind === "dns") return "DNS";
+  if (kind === "ip") return "IP";
+  return escapeControl(kind);
+}
+
+function formatTempAllowState(allow: TempAllowView): { label: string; tone: string } {
+  if (allow.revoke_pending) return { label: "Revoke pending", tone: "amber" };
+  if (allow.state === "active") return { label: "Active", tone: "green" };
+  if (allow.state === "revoked") return { label: "Revoked", tone: "gray" };
+  if (allow.state === "expired") return { label: "Expired", tone: "gray" };
+  return { label: "Ended", tone: "gray" };
+}
+
+function buildDnsTargetQueryFilters(opts: {
+  edge: string;
+  controllerId: string | null;
+  sourceAddr: string | null | undefined;
+  target: string;
+  subdomains?: boolean;
+}): LiveFilters {
+  const cleanTarget = opts.target.replace(/\.$/, "");
+  return {
+    edge: opts.edge,
+    ...(opts.controllerId ? { device: opts.controllerId } : opts.sourceAddr ? { source_addr: opts.sourceAddr } : {}),
+    qname: cleanTarget,
+    match: opts.subdomains ? "suffix" : "exact",
+  };
+}
+
+function ActiveTempAllowCard({
   allow,
+  clientLabel,
+  edgeLabel,
+  controllerId,
+  profiles,
+  flagged,
   revokePending,
   onRevoke,
+  go,
 }: Readonly<{
   allow: TempAllowView;
+  clientLabel: string;
+  edgeLabel: string;
+  controllerId: string | null;
+  profiles: readonly ProfileDef[];
+  flagged: ReadonlySet<string>;
   revokePending: boolean;
-  onRevoke: () => void;
+  onRevoke: () => Promise<void>;
+  go: Go;
 }>) {
-  if (allow.revoke_pending || allow.state !== "active") return null;
+  const isDns = !allow.kind || allow.kind === "dns";
+  const stateInfo = formatTempAllowState(allow);
+  const displayTarget = displayText(allow.target || allow.allow_id, flagged);
+  const queryFilters =
+    isDns && allow.target
+      ? buildDnsTargetQueryFilters({
+          edge: allow.edge,
+          controllerId,
+          sourceAddr: allow.source_addr,
+          target: allow.target,
+        })
+      : null;
+
   return (
-    <div className="live-banner-actions">
-      {allow.target && allow.profile && (
-        <LivePermanentRule
-          action="allow"
-          name={allow.target}
-          log={{ profile: allow.profile }}
-          expiresAt={allow.expires_at}
-        />
-      )}
-      <button type="button" className="action secondary" disabled={revokePending} onClick={onRevoke}>
-        Revoke
-      </button>
+    <div className="live-card">
+      <FactList
+        rows={[
+          { label: "Target", value: <code>{displayTarget}</code> },
+          { label: "Kind", value: formatTempAllowKind(allow.kind) },
+          ...(allow.profile ? [{ label: "Profile", value: profileLabel(profiles, allow.profile) }] : []),
+          {
+            label: "Status",
+            value: <State tone={stateInfo.tone}>{stateInfo.label}</State>,
+          },
+          ...(allow.created_at ? [{ label: "Granted", value: timestamp(allow.created_at) }] : []),
+          ...(allow.expires_at ? [{ label: "Expires", value: timestamp(allow.expires_at) }] : []),
+        ]}
+      />
+      <div className="live-banner-actions">
+        {queryFilters && (
+          <a className="text-link" {...go.link("queries", undefined, "", undefined, undefined, queryFilters)}>
+            Open in Queries <ArrowUpRight size={14} />
+          </a>
+        )}
+        {!allow.revoke_pending && allow.state === "active" && (
+          <>
+            {isDns && allow.target && allow.profile && (
+              <LivePermanentRule
+                action="allow"
+                name={allow.target}
+                log={{ profile: allow.profile }}
+                expiresAt={allow.expires_at}
+              />
+            )}
+            <Action
+              label="Revoke"
+              title="Revoke temporary allow?"
+              submit="Revoke allow"
+              danger
+              submitDisabled={revokePending}
+              apply={onRevoke}
+            >
+              <p>
+                Request revocation of this active {formatTempAllowKind(allow.kind)} temporary allow for{" "}
+                <strong>{clientLabel}</strong>. The change awaits acknowledgement from gateway{" "}
+                <strong>{edgeLabel}</strong> before access ends.
+              </p>
+              <FactList
+                rows={[
+                  { label: "Client", value: clientLabel },
+                  { label: "Target", value: <code>{displayTarget}</code> },
+                  { label: "Scope", value: "Exact target only" },
+                  ...(allow.profile ? [{ label: "Profile", value: profileLabel(profiles, allow.profile) }] : []),
+                ]}
+              />
+            </Action>
+          </>
+        )}
+      </div>
     </div>
+  );
+}
+
+function GrantCard({
+  grant,
+  status,
+  clientLabel,
+  edgeLabel,
+  controllerId,
+  profiles,
+  flagged,
+  revokePending,
+  onRevoke,
+  go,
+}: Readonly<{
+  grant: AllowGrant;
+  status: ReturnType<typeof describeGrantState>;
+  clientLabel: string;
+  edgeLabel: string;
+  controllerId: string | null;
+  profiles: readonly ProfileDef[];
+  flagged: ReadonlySet<string>;
+  revokePending: boolean;
+  onRevoke: () => Promise<void>;
+  go: Go;
+}>) {
+  const refused = status.kind === "refused";
+  const pending = status.kind === "pending";
+  const displayTarget = displayText(grant.target, flagged);
+  const scopeText = grant.subdomains ? "Target and subdomains" : "Exact target only";
+  const queryFilters = buildDnsTargetQueryFilters({
+    edge: grant.edge,
+    controllerId,
+    sourceAddr: grant.source_addr,
+    target: grant.target,
+    subdomains: grant.subdomains,
+  });
+
+  let title = "Temporary allow pending";
+  if (refused) title = "Temporary allow refused";
+  else if (status.kind === "revoke_pending") title = "Temporary allow revoke pending";
+  else if (status.kind === "acknowledged") title = "Temporary allow acknowledged";
+
+  return (
+    <Note severity={refused ? "warning" : undefined} title={title}>
+      <FactList
+        rows={[
+          {
+            label: "Target",
+            value: (
+              <>
+                <code>{displayTarget}</code>
+                {grant.subdomains ? " (and subdomains)" : ""}
+              </>
+            ),
+          },
+          { label: "Kind", value: "DNS" },
+          { label: "Status", value: <State tone={status.tone}>{status.label}</State> },
+          ...(grant.profile ? [{ label: "Profile", value: profileLabel(profiles, grant.profile) }] : []),
+          { label: "Requested", value: timestamp(grant.requested_at) },
+          { label: "Expires", value: timestamp(status.effectiveExpiresAt) },
+          ...(grant.reported_at ? [{ label: "Reported", value: timestamp(grant.reported_at) }] : []),
+          ...(grant.refusal
+            ? [{ label: "Refusal reason", value: refusalReasonText(grant.refusal) ?? escapeControl(grant.refusal) }]
+            : []),
+        ]}
+      />
+      <p>{status.detail}</p>
+      <div className="live-banner-actions">
+        {grant.alert_id != null && (
+          <a className="text-link" {...go.link("alerts", String(grant.alert_id))}>
+            Open alert <ArrowUpRight size={14} />
+          </a>
+        )}
+        <a className="text-link" {...go.link("queries", grant.record)}>
+          View query <ArrowUpRight size={14} />
+        </a>
+        <a className="text-link" {...go.link("queries", undefined, "", undefined, undefined, queryFilters)}>
+          Open in Queries <ArrowUpRight size={14} />
+        </a>
+        {status.canRevoke && (
+          <Action
+            label={pending ? "Cancel request" : "Revoke"}
+            title={pending ? "Cancel pending temporary allow request?" : "Revoke temporary allow?"}
+            submit={pending ? "Cancel request" : "Revoke allow"}
+            danger
+            submitDisabled={revokePending}
+            apply={onRevoke}
+          >
+            <p>
+              {pending
+                ? `Cancel this pending temporary allow request for ${clientLabel} before gateway ${edgeLabel} activates it.`
+                : `Request revocation of this acknowledged temporary allow for ${clientLabel}. Revocation awaits gateway ${edgeLabel} acknowledgement.`}
+            </p>
+            <FactList
+              rows={[
+                { label: "Client", value: clientLabel },
+                { label: "Target", value: <code>{displayTarget}</code> },
+                { label: "Scope", value: scopeText },
+                ...(grant.profile ? [{ label: "Profile", value: profileLabel(profiles, grant.profile) }] : []),
+              ]}
+            />
+          </Action>
+        )}
+      </div>
+    </Note>
   );
 }
 
@@ -516,11 +918,15 @@ interface AccessReadState {
   isPending: boolean;
   isFetching: boolean;
   hasData: boolean;
+  truncated: boolean;
   error: unknown;
   onRetry: () => void;
 }
 
 function ClientAllowsSection({
+  row,
+  edgeLabel,
+  profiles,
   allows,
   grants,
   asOfMs,
@@ -529,6 +935,9 @@ function ClientAllowsSection({
   grantsState,
   go,
 }: Readonly<{
+  row: CombinedClientRow;
+  edgeLabel: string;
+  profiles: readonly ProfileDef[];
   allows: TempAllowView[];
   grants: AllowGrant[];
   asOfMs: number;
@@ -541,8 +950,9 @@ function ClientAllowsSection({
   const openAlerts = useOpenAlerts().data;
   const flagged = useMemo(() => flaggedDomainsOf(openAlerts), [openAlerts]);
   const revokeMutation = useRevokeTempAllow();
-  const [revokeError, setRevokeError] = useState("");
   const activeAllowIds = useMemo(() => new Set(allows.map((a) => a.allow_id)), [allows]);
+  const controllerId = row.client?.id?.trim() || row.seen?.id?.trim() || null;
+  const clientLabel = row.mac ? `${escapeControl(row.name)} (${escapeControl(row.mac)})` : escapeControl(row.name);
 
   const visibleGrants = useMemo(
     () =>
@@ -557,12 +967,13 @@ function ClientAllowsSection({
     [grants, activeAllowIds, edgeOffline, asOfMs],
   );
 
-  function requestRevoke(edge: string, allowId: string, pendingGrant = false) {
-    setRevokeError("");
-    void revokeMutation
-      .mutateAsync({ edge, allowId })
-      .then(() => notify(pendingGrant ? "Pending temporary allow revoked" : "Temporary allow revoke requested"))
-      .catch((e: unknown) => setRevokeError(mapWriteError(e).message));
+  async function requestRevoke(edge: string, allowId: string, pendingGrant = false) {
+    try {
+      await revokeMutation.mutateAsync({ edge, allowId });
+      notify(pendingGrant ? "Pending temporary allow request cancelled" : "Temporary allow revoke requested");
+    } catch (e) {
+      throw new Error(mapWriteError(e).message, { cause: e });
+    }
   }
 
   const allowsLoading = allowsState.isPending && !allowsState.hasData;
@@ -581,11 +992,6 @@ function ClientAllowsSection({
 
   return (
     <Section title="Temporary access">
-      {revokeError && (
-        <Note severity="warning" title="Revoke failed">
-          <p>{revokeError}</p>
-        </Note>
-      )}
       {Boolean(allowsState.error) && (
         <ReadErrorNote
           title={
@@ -612,6 +1018,14 @@ function ClientAllowsSection({
           onRetry={grantsState.onRetry}
         />
       )}
+      {(allowsState.truncated || grantsState.truncated) && (
+        <Note title="Temporary access results truncated">
+          <p>
+            Core reached its pagination limit while loading temporary access for this gateway; additional records may
+            not appear here.
+          </p>
+        </Note>
+      )}
       {loadingText && <p>{loadingText}</p>}
       {!hasItems && allLoaded && !anyError && <p>No active temporary allows or recent grants.</p>}
       {!hasItems && allLoaded && anyStale && (
@@ -619,135 +1033,327 @@ function ClientAllowsSection({
       )}
 
       {allows.map((a) => (
-        <div key={a.allow_id} className="live-card">
-          <FactList
-            rows={[
-              { label: "Target", value: <code>{displayText(a.target || a.allow_id, flagged)}</code> },
-              { label: "Kind", value: escapeControl(a.kind || "dns") },
-              ...(a.profile ? [{ label: "Profile", value: escapeControl(a.profile) }] : []),
-              {
-                label: "Status",
-                value: a.revoke_pending ? (
-                  <State tone="amber">Revoke pending</State>
-                ) : (
-                  <State tone="green">{escapeControl(a.state)}</State>
-                ),
-              },
-              ...(a.expires_at ? [{ label: "Expires", value: timestamp(a.expires_at) }] : []),
-            ]}
-          />
-          <ActiveTempAllowActions
-            allow={a}
-            revokePending={revokeMutation.isPending}
-            onRevoke={() => requestRevoke(a.edge, a.allow_id)}
-          />
-        </div>
+        <ActiveTempAllowCard
+          key={a.allow_id}
+          allow={a}
+          clientLabel={clientLabel}
+          edgeLabel={edgeLabel}
+          controllerId={controllerId}
+          profiles={profiles}
+          flagged={flagged}
+          revokePending={revokeMutation.isPending}
+          onRevoke={() => requestRevoke(a.edge, a.allow_id, false)}
+          go={go}
+        />
       ))}
 
-      {visibleGrants.map(({ grant: g, status }) => {
-        const refused = status.kind === "refused";
-        let title = "Temporary allow pending";
-        if (refused) title = "Temporary allow refused";
-        else if (status.kind === "revoke_pending") title = "Temporary allow revoke pending";
-        else if (status.kind === "acknowledged") title = "Temporary allow acknowledged";
-        return (
-          <Note
-            key={g.id}
-            severity={refused ? "warning" : undefined}
-            title={title}
-            action={
-              g.alert_id != null ? (
-                <a className="text-link" {...go.link("alerts", String(g.alert_id))}>
-                  Open alert <ArrowUpRight size={14} />
-                </a>
-              ) : (
-                <a className="text-link" {...go.link("queries", g.record)}>
-                  View query <ArrowUpRight size={14} />
-                </a>
-              )
-            }
-          >
-            <p>
-              <code>{displayText(g.target, flagged)}</code>
-              {g.subdomains ? " (and subdomains)" : ""} · {status.detail}
-            </p>
-            {status.canRevoke && (
-              <div className="live-banner-actions">
-                <button
-                  type="button"
-                  className="action secondary"
-                  disabled={revokeMutation.isPending}
-                  onClick={() => requestRevoke(g.edge, g.id, status.kind === "pending")}
-                >
-                  Revoke
-                </button>
-              </div>
-            )}
-          </Note>
-        );
-      })}
+      {visibleGrants.map(({ grant: g, status }) => (
+        <GrantCard
+          key={g.id}
+          grant={g}
+          status={status}
+          clientLabel={clientLabel}
+          edgeLabel={edgeLabel}
+          controllerId={controllerId}
+          profiles={profiles}
+          flagged={flagged}
+          revokePending={revokeMutation.isPending}
+          onRevoke={() => requestRevoke(g.edge, g.id, status.kind === "pending")}
+          go={go}
+        />
+      ))}
     </Section>
   );
 }
 
-function buildClientFacts(row: CombinedClientRow): FactRow[] {
+function buildClientFacts(
+  row: CombinedClientRow,
+  connection: ReturnType<typeof describeClientConnection>,
+  range: TimeSpan,
+): FactRow[] {
   const client = row.client;
   const facts: FactRow[] = [];
-  if (row.mac) facts.push({ label: "MAC", value: <code>{escapeControl(row.mac)}</code> });
-  facts.push({ label: "Addresses", value: row.ips.length > 0 ? row.ips.join(", ") : "—" });
-  if (client?.oui) facts.push({ label: "Vendor", value: escapeControl(client.oui) });
-  if (row.seen) {
-    facts.push(
-      { label: "Recorded queries", value: fmt(row.seen.queries) },
-      { label: "Blocked queries", value: fmt(row.seen.blocked) },
-    );
+  if (client?.hostname) {
+    facts.push({ label: "Hostname", value: escapeControl(client.hostname) });
   }
-  facts.push({ label: "Last seen", value: relativeTime(client?.last_seen ?? row.seen?.last_seen) });
+  if (row.mac) facts.push({ label: "MAC", value: <code>{escapeControl(row.mac)}</code> });
+  if (client) {
+    const connText = connection.connectionDetail
+      ? `${connection.connectionLabel} · ${connection.connectionDetail}`
+      : connection.connectionLabel;
+    facts.push({ label: "Connection", value: connText });
+    if (connection.uplinkLabel && !connection.uplinkTarget) {
+      facts.push({ label: "Uplink", value: connection.uplinkLabel });
+    }
+    facts.push({
+      label: "Current addresses",
+      value: row.currentIps.length > 0 ? row.currentIps.join(", ") : "None reported",
+    });
+  }
+  const hasDistinctObserved =
+    row.observedIps.length > 0 &&
+    (!client || row.observedIps.some((ip) => !row.currentIps.includes(ip)));
+  if (hasDistinctObserved) {
+    facts.push({
+      label: client ? "Observed addresses (logs)" : "Observed addresses",
+      value: row.observedIps.join(", "),
+    });
+  } else if (!client) {
+    facts.push({ label: "Addresses", value: "—" });
+  }
+  if (client?.oui) facts.push({ label: "Vendor", value: escapeControl(client.oui) });
+  if (client) {
+    facts.push({
+      label: "Controller presence",
+      value: (
+        <>
+          {connection.presenceLabel}
+          {client.last_seen ? <> · {relativeTime(client.last_seen)}</> : null}
+        </>
+      ),
+    });
+  }
+  if (row.seen) {
+    facts.push({
+      label: `DNS activity (${rangeLabel(range)})`,
+      value: (
+        <>
+          {fmt(row.seen.queries)} queries ({fmt(row.seen.blocked)} blocked)
+          {row.seen.last_seen ? <> · last query {relativeTime(row.seen.last_seen)}</> : null}
+        </>
+      ),
+    });
+  }
   return facts;
 }
 
-function namedProfilesLabel(client: UnifiClientView | undefined): string {
-  const list = effectiveForEdge(client)?.named.profiles ?? [];
-  return list.length > 0 ? list.map(escapeControl).join(", ") : "None";
+function EffectiveProtectionSection({
+  summary,
+  clientEdge,
+  go,
+}: Readonly<{
+  summary: ClientEffectiveSummary;
+  clientEdge: string | undefined;
+  go: Go;
+}>) {
+  const defaultValue = summary.defaultSource
+    ? `${summary.defaultLabel} (${summary.defaultSource})`
+    : summary.defaultLabel;
+  let namedValue: string;
+  if (!summary.hasEffective) {
+    namedValue = summary.defaultLabel;
+  } else if (summary.namedProfiles.length > 0) {
+    namedValue = summary.namedProfiles.map((p) => p.label).join(", ");
+  } else if (summary.namedRefusal) {
+    namedValue = `Refused — ${assignmentReason(summary.namedRefusal)}`;
+  } else {
+    namedValue = "None";
+  }
+
+  return (
+    <Section title="Effective protection">
+      {clientEdge && !summary.hasEffective && (
+        <Note
+          severity="warning"
+          title="No assignment"
+          action={
+            <a className="text-link" {...go.link("diagnostics", "core", clientEdge)}>
+              View logs <ArrowUpRight size={14} />
+            </a>
+          }
+        >
+          <p>
+            Core has not issued a DNS assignment for the gateway. Picket cannot confirm which profiles apply to this
+            device.
+          </p>
+        </Note>
+      )}
+      {summary.hasGroupConflict && (
+        <Note severity="warning" title="Conflicting default profiles">
+          <p>
+            This client belongs to multiple default profile groups
+            {summary.conflictProfileLabels.length > 0 ? ` (${summary.conflictProfileLabels.join(", ")})` : ""}. Resolve
+            the conflict in Settings to restore DNS access.
+          </p>
+        </Note>
+      )}
+      {summary.namedOnly && (
+        <Note title="Named DoH / DoT access only">
+          <p>
+            Ordinary DNS is refused ({summary.defaultLabel}), while named encrypted DNS remains permitted for{" "}
+            {summary.namedProfiles.map((p) => p.label).join(", ")}.
+          </p>
+        </Note>
+      )}
+      <FactList
+        rows={[
+          { label: "Default profile", value: defaultValue },
+          { label: "Named DoH / DoT profiles", value: namedValue },
+        ]}
+      />
+    </Section>
+  );
 }
 
-function resolveClientLogFilter(
-  row: CombinedClientRow,
-): { device: string; edge?: string } | { source_addr: string; edge?: string } | null {
-  const edge = row.edge !== "unknown" ? row.edge : undefined;
-  const controllerId = row.client?.id?.trim() || row.seen?.id?.trim() || null;
-  if (controllerId) return edge ? { device: controllerId, edge } : { device: controllerId };
-  const addr = row.ips.find((ip) => ip.trim().length > 0)?.trim() ?? null;
-  if (addr) return edge ? { source_addr: addr, edge } : { source_addr: addr };
-  return null;
+function ObservedProtectionHistorySection({
+  controllerId,
+  protection,
+  isPending,
+  error,
+  profiles,
+  profilesLoaded,
+  edgeNames,
+  onRetry,
+  onResetRange,
+}: Readonly<{
+  controllerId: string | null;
+  protection: DeviceProtection | undefined;
+  isPending: boolean;
+  error: unknown;
+  profiles: readonly ProfileDef[];
+  profilesLoaded: boolean;
+  edgeNames: ReadonlyMap<string, string>;
+  onRetry: () => void;
+  onResetRange: (next: TimeSpan) => void;
+}>) {
+  let body: ReactNode;
+  if (!controllerId) {
+    body = (
+      <Note title="Observed protection history unavailable">
+        <p>
+          Observed per-query assignment history requires a UniFi controller device ID. Recorded DNS activity and
+          profiles used in this range remain available above.
+        </p>
+      </Note>
+    );
+  } else if (error) {
+    body = (
+      <RangeErrorNote
+        error={error}
+        title="Could not load observed protection history"
+        onRetry={onRetry}
+        onResetRange={onResetRange}
+      />
+    );
+  } else if (isPending && !protection) {
+    body = <p>Loading observed protection history…</p>;
+  } else if (!protection || protection.observed.length === 0) {
+    body = <p>No historical protection records found in this time range.</p>;
+  } else {
+    const knownProfileIds = new Set(profiles.map((p) => p.id).filter((id): id is string => Boolean(id)));
+    body = (
+      <>
+        <ClippedRangeNote range={protection.range} />
+        {!protection.complete && (
+          <Note title="Observed protection history truncated">
+            <p>Core reached its 1,000-row limit for observed protection history; older combinations are omitted.</p>
+          </Note>
+        )}
+        <div className="status-queues">
+          {protection.observed.map((obs, idx) => {
+            const profLabel = obs.profile
+              ? profileLabel(profiles, obs.profile)
+              : "No profile (refused)";
+            const missingProf = Boolean(obs.profile && profilesLoaded && !knownProfileIds.has(obs.profile));
+            const reason = obs.selected ? assignmentReason(obs.selected) : "Reason not recorded";
+            const gwLabel = escapeControl(edgeNames.get(obs.edge) || obs.edge);
+            return (
+              <div
+                className="status-queue-row"
+                key={`${idx}:${obs.edge}:${obs.listener}:${obs.profile ?? "none"}:${obs.selected ?? "unknown"}`}
+              >
+                <div>
+                  <strong>
+                    {profLabel}
+                    {missingProf ? " (removed profile)" : ""}
+                  </strong>
+                  <div>
+                    <small>
+                      {reason} · {escapeControl(obs.listener)} · {gwLabel} · {relativeTime(obs.last_seen)}
+                    </small>
+                  </div>
+                </div>
+                <State tone={obs.profile ? "blue" : "amber"}>{fmt(obs.queries)}</State>
+              </div>
+            );
+          })}
+        </div>
+      </>
+    );
+  }
+
+  return (
+    <Section title="Observed protection history" action={<small>Historical records</small>}>
+      <p>Recorded profiles and assignment or refusal reasons from query logs in this range, separate from current Settings.</p>
+      {body}
+    </Section>
+  );
 }
 
-function ClientDnsActivitySection({
+function ClientActivityTab({
   row,
   range,
   onRangeChange,
+  profiles,
+  profilesLoaded,
+  edgeNames,
   go,
 }: Readonly<{
   row: CombinedClientRow;
   range: TimeSpan;
   onRangeChange: (next: TimeSpan) => void;
+  profiles: readonly ProfileDef[];
+  profilesLoaded: boolean;
+  edgeNames: ReadonlyMap<string, string>;
   go: Go;
 }>) {
+  const [selectedAddress, setSelectedAddress] = useState<string>("");
   const [selectedDecisions, setSelectedDecisions] = useState<string[]>([]);
   const rangeParams = useMemo(() => metricsRangeParams(range), [range]);
   const keepPrevious = Boolean(range.hours);
-  const logFilter = useMemo(() => resolveClientLogFilter(row), [row]);
-  const queriesFilters = useMemo(
-    () => (logFilter ? scopedQueriesFilters(range, selectedDecisions, logFilter) : undefined),
-    [logFilter, range, selectedDecisions],
-  );
-  const totalsFilter: LogTotalsFilter | null = logFilter ? { ...rangeParams, ...logFilter, most: true } : null;
-  const logsFilter: LogsPageFilter | null = logFilter ? { ...rangeParams, ...logFilter } : null;
+  const logFilter = useMemo(() => resolveClientLogFilter(row, selectedAddress), [row, selectedAddress]);
+  const controllerId = row.client?.id?.trim() || row.seen?.id?.trim() || null;
+  const resolvedEdge = row.edge !== "unknown" ? row.edge : undefined;
+  const queriesFilters = useMemo(() => {
+    if (!logFilter) return undefined;
+    const scope = logFilter.device
+      ? { device: logFilter.device, ...(logFilter.edge ? { edge: logFilter.edge } : {}) }
+      : { source_addr: logFilter.source_addr ?? "", ...(logFilter.edge ? { edge: logFilter.edge } : {}) };
+    return scopedQueriesFilters(range, selectedDecisions, scope);
+  }, [logFilter, range, selectedDecisions]);
+
+  const totalsFilter: LogTotalsFilter | null = logFilter
+    ? {
+        ...rangeParams,
+        ...(logFilter.edge ? { edge: logFilter.edge } : {}),
+        ...(logFilter.device ? { device: logFilter.device } : {}),
+        ...(logFilter.source_addr ? { source_addr: logFilter.source_addr } : {}),
+        most: true,
+      }
+    : null;
+  const logsFilter: LogsPageFilter | null = logFilter
+    ? {
+        ...rangeParams,
+        ...(logFilter.edge ? { edge: logFilter.edge } : {}),
+        ...(logFilter.device ? { device: logFilter.device } : {}),
+        ...(logFilter.source_addr ? { source_addr: logFilter.source_addr } : {}),
+      }
+    : null;
   const totalsQuery = useLogTotals(totalsFilter, { keepPrevious });
   const logsQuery = useLogsPage(logsFilter, { limit: 25 });
+  const protectionQuery = useDeviceProtection(controllerId ?? undefined, rangeParams, resolvedEdge, {
+    enabled: Boolean(controllerId),
+    keepPrevious,
+  });
+
   const records = useMemo(
     () => (logsQuery.data?.pages ?? []).flatMap((p) => p.items),
     [logsQuery.data],
+  );
+  const profilesUsed = totalsQuery.data?.most?.profiles ?? [];
+  const knownProfileIds = useMemo(
+    () => new Set(profiles.map((p) => p.id).filter((id): id is string => Boolean(id))),
+    [profiles],
   );
 
   let summaryBody = <p>Loading device DNS activity…</p>;
@@ -776,6 +1382,23 @@ function ClientDnsActivitySection({
 
   return (
     <>
+      {logFilter?.fallbackReason && (
+        <Note title="Address-scoped activity">
+          <p>{logFilter.fallbackReason}</p>
+          {logFilter.availableAddresses.length > 1 && (
+            <div className="field">
+              Observed address
+              <Choice
+                label="Observed address"
+                value={logFilter.source_addr ?? logFilter.availableAddresses[0] ?? ""}
+                options={logFilter.availableAddresses.map((addr) => ({ value: addr, label: addr }))}
+                onChange={setSelectedAddress}
+              />
+            </div>
+          )}
+        </Note>
+      )}
+
       <Section
         title="DNS activity"
         action={
@@ -796,6 +1419,53 @@ function ClientDnsActivitySection({
       >
         {summaryBody}
       </Section>
+
+      {profilesUsed.length > 0 && (
+        <Section
+          title="Profiles used"
+          action={<small>{profilesUsed.length >= 100 ? "Top 100 profiles" : rangeLabel(range)}</small>}
+        >
+          <p>Profiles recorded on queries in this range (historical activity, separate from current Settings).</p>
+          {profilesUsed.map((item) => {
+            const label = profileLabel(profiles, item.key);
+            const exists = !profilesLoaded || knownProfileIds.has(item.key);
+            if (!exists) {
+              return (
+                <div className="status-queue-row" key={item.key}>
+                  <span>
+                    <strong>{label}</strong> <small>(Removed profile)</small>
+                  </span>
+                  <State tone="gray">{fmt(item.count)}</State>
+                </div>
+              );
+            }
+            return (
+              <LinkRow
+                key={item.key}
+                go={go}
+                page="profiles"
+                id={item.key}
+                label={label}
+                meta={`${fmt(item.count)} queries`}
+                icon={<ShieldCheck size={16} />}
+              />
+            );
+          })}
+        </Section>
+      )}
+
+      <ObservedProtectionHistorySection
+        controllerId={controllerId}
+        protection={protectionQuery.data}
+        isPending={protectionQuery.isPending}
+        error={protectionQuery.error}
+        profiles={profiles}
+        profilesLoaded={profilesLoaded}
+        edgeNames={edgeNames}
+        onRetry={() => void protectionQuery.refetch()}
+        onResetRange={onRangeChange}
+      />
+
       {logFilter && (
         <LiveRecentQueriesSection
           records={records}
@@ -811,6 +1481,7 @@ function ClientDnsActivitySection({
           onResetRange={onRangeChange}
         />
       )}
+
       {logFilter && totalsQuery.data?.most && (
         <LiveTopDomainsSection
           requested={totalsQuery.data.most.names}
@@ -854,45 +1525,112 @@ function findCombinedClient(
 
 function ClientRelatedSection({
   row,
-  client,
+  edgeLabel,
+  network,
+  networksLoaded,
+  connection,
+  effective,
+  profilesLoaded,
+  knownProfileIds,
+  setTab,
   go,
 }: Readonly<{
   row: CombinedClientRow;
-  client: UnifiClientView | undefined;
+  edgeLabel: string;
+  network: NetworkView | undefined;
+  networksLoaded: boolean;
+  connection: ReturnType<typeof describeClientConnection>;
+  effective: ClientEffectiveSummary;
+  profilesLoaded: boolean;
+  knownProfileIds: ReadonlySet<string>;
+  setTab: SelectTab;
   go: Go;
 }>) {
-  const effectiveProfile = effectiveForEdge(client)?.ordinary.profile;
+  const defaultProfileExists =
+    Boolean(effective.defaultProfileId) && (!profilesLoaded || knownProfileIds.has(effective.defaultProfileId ?? ""));
+  const additionalNamed = effective.namedProfiles.filter((p) => p.id !== effective.defaultProfileId);
+
   return (
     <Section title="Related">
+      <a className="linkrow" {...setTab.link("Activity")}>
+        <Activity size={16} />
+        <span>DNS activity and protection history</span>
+        <small>Activity</small>
+      </a>
       {row.edge !== "unknown" && (
         <LinkRow
           go={go}
           page="unifi"
           id={row.edge}
-          label={escapeControl(row.edge)}
+          label={edgeLabel}
           meta="Gateway"
           icon={<Router size={16} />}
         />
       )}
       {row.networkId && row.edge !== "unknown" && (
+        network || !networksLoaded ? (
+          <LinkRow
+            go={go}
+            page="networks"
+            id={encodeNetworkKey(row.edge, row.networkId)}
+            label={escapeControl(network?.name || row.networkId)}
+            meta="Network"
+            icon={<Network size={16} />}
+          />
+        ) : (
+          <div className="status-queue-row">
+            <span>
+              <strong>{escapeControl(row.networkId)}</strong> <small>(Removed network)</small>
+            </span>
+          </div>
+        )
+      )}
+      {connection.uplinkTarget && connection.uplinkLabel && (
         <LinkRow
           go={go}
-          page="networks"
-          id={encodeNetworkKey(row.edge, row.networkId)}
-          label={escapeControl(row.networkId)}
-          meta="Network"
-          icon={<Network size={16} />}
+          page={connection.uplinkTarget.page}
+          id={connection.uplinkTarget.id}
+          label={connection.uplinkLabel}
+          meta={connection.connectionKind === "wired" ? "Uplink switch" : "Uplink access point"}
+          icon={<Globe size={16} />}
         />
       )}
-      {effectiveProfile && effectiveProfile !== NONE_PROFILE && (
-        <LinkRow
-          go={go}
-          page="profiles"
-          id={effectiveProfile}
-          label={escapeControl(effectiveProfile)}
-          meta="Effective profile"
-          icon={<ShieldCheck size={16} />}
-        />
+      {effective.defaultProfileId && (
+        defaultProfileExists ? (
+          <LinkRow
+            go={go}
+            page="profiles"
+            id={effective.defaultProfileId}
+            label={effective.defaultLabel}
+            meta="Default profile"
+            icon={<ShieldCheck size={16} />}
+          />
+        ) : (
+          <div className="status-queue-row">
+            <span>
+              <strong>{effective.defaultLabel}</strong> <small>(Removed default profile)</small>
+            </span>
+          </div>
+        )
+      )}
+      {additionalNamed.map((p) =>
+        p.exists ? (
+          <LinkRow
+            key={p.id}
+            go={go}
+            page="profiles"
+            id={p.id}
+            label={p.label}
+            meta={effective.namedOnly ? "Named-only DoH / DoT profile" : "Additional named DoH / DoT profile"}
+            icon={<ShieldCheck size={16} />}
+          />
+        ) : (
+          <div className="status-queue-row" key={p.id}>
+            <span>
+              <strong>{p.label}</strong> <small>(Removed named profile)</small>
+            </span>
+          </div>
+        ),
       )}
     </Section>
   );
@@ -907,12 +1645,20 @@ function ClientNotFoundPanel({
   error,
   retrying,
   onRetry,
+  onResetRange,
+  unifiDeviceMatch,
+  edges,
+  go,
   dismiss,
 }: Readonly<{
   loading: boolean;
   error: unknown;
   retrying: boolean;
   onRetry: () => void;
+  onResetRange: (next: TimeSpan) => void;
+  unifiDeviceMatch: UnifiDeviceView | undefined;
+  edges: readonly EdgeView[] | undefined;
+  go: Go;
   dismiss: () => void;
 }>) {
   let heading = "Client not found";
@@ -924,9 +1670,40 @@ function ClientNotFoundPanel({
   if (loading) {
     heading = "Client details";
     body = <p data-settings-loading="true">Loading client…</p>;
+  } else if (unifiDeviceMatch) {
+    const dest = unifiDeviceDestination(unifiDeviceMatch, edges);
+    const label = escapeControl(unifiDeviceMatch.name || unifiDeviceMatch.model || unifiDeviceMatch.mac || dest.id);
+    heading = "UniFi device";
+    body = (
+      <Section title="UniFi infrastructure device">
+        <Note title="Listed under UniFi Devices">
+          <p>
+            <strong>{label}</strong> is managed UniFi infrastructure rather than a client device. Open its UniFi device
+            inspector instead.
+          </p>
+        </Note>
+        <LinkRow
+          go={go}
+          page={dest.page}
+          id={dest.id}
+          label={label}
+          meta="Open in UniFi Devices"
+          icon={<Router size={16} />}
+        />
+      </Section>
+    );
   } else if (error) {
     heading = "Client unavailable";
-    body = <ReadErrorNote title="Could not load client" error={error} retrying={retrying} onRetry={onRetry} />;
+    body = isRangeNotRetained(error) ? (
+      <RangeErrorNote
+        error={error}
+        title="Could not load client"
+        onRetry={onRetry}
+        onResetRange={onResetRange}
+      />
+    ) : (
+      <ReadErrorNote title="Could not load client" error={error} retrying={retrying} onRetry={onRetry} />
+    );
   }
   return (
     <>
@@ -945,7 +1722,7 @@ function ClientNotFoundPanel({
 
 function ClientStateBadge({ client }: Readonly<{ client: UnifiClientView | undefined }>) {
   if (!client) return <State tone="gray">Observed in logs</State>;
-  return <State tone={client.active ? "green" : "gray"}>{client.active ? "Active" : "Inactive"}</State>;
+  return <State tone={client.active ? "green" : "gray"}>{client.active ? "Online" : "Offline"}</State>;
 }
 
 function useResolvedClient(
@@ -956,50 +1733,63 @@ function useResolvedClient(
   keepPrevious: boolean,
 ) {
   const lookupKey = parsed?.key ?? clientKey;
+  const edgeParam = edgeScope ? { edge: edgeScope } : {};
   const clientsQuery = useUnifiClients(edgeScope);
-  const seenQuery = useSeenDevicesPages(rangeParams, { limit: 1000, keepPrevious });
+  const unifiDevicesQuery = useUnifiDevices(edgeScope);
+  const seenQuery = useSeenDevicesPages(
+    { ...rangeParams, per_edge: true, ...edgeParam },
+    { limit: 1000, keepPrevious },
+  );
+
   const baseSeenItems = useMemo(
     () => (seenQuery.data?.pages ?? []).flatMap((p) => p.items),
     [seenQuery.data],
   );
   const baseRows = useMemo(
-    () => combineClients(clientsQuery.data ?? [], baseSeenItems),
-    [clientsQuery.data, baseSeenItems],
+    () => combineClients(clientsQuery.data ?? [], baseSeenItems, unifiDevicesQuery.data),
+    [clientsQuery.data, baseSeenItems, unifiDevicesQuery.data],
   );
   const baseRow = findCombinedClient(baseRows, clientKey, parsed);
-  const readyForLookup = !clientsQuery.isPending && !seenQuery.isPending && !seenQuery.error && Boolean(lookupKey);
+  const seenRangeExpired = isRangeNotRetained(seenQuery.error);
+  const baseReady = !clientsQuery.isPending && !seenQuery.isPending && Boolean(lookupKey);
 
-  const needRangeLookup = !baseRow && readyForLookup && seenQuery.hasNextPage;
-  const edgeParam = edgeScope ? { edge: edgeScope } : {};
+  const needRangeLookup = !baseRow && baseReady && !seenQuery.error && seenQuery.hasNextPage;
   const seenRangeLookup = useSeenDevices(
-    { ...rangeParams, q: lookupKey, ...edgeParam, limit: 1000 },
+    { ...rangeParams, per_edge: true, q: lookupKey, ...edgeParam, limit: 1000 },
     { enabled: needRangeLookup },
   );
   const rangeItems = needRangeLookup ? seenRangeLookup.data?.items : undefined;
   const rangeRows = useMemo(
     () =>
       rangeItems
-        ? combineClients(clientsQuery.data ?? [], mergeSeenDevices(baseSeenItems, rangeItems))
+        ? combineClients(clientsQuery.data ?? [], mergeSeenDevices(baseSeenItems, rangeItems), unifiDevicesQuery.data)
         : baseRows,
-    [rangeItems, clientsQuery.data, baseSeenItems, baseRows],
+    [rangeItems, clientsQuery.data, baseSeenItems, unifiDevicesQuery.data, baseRows],
   );
   const rangeRow = findCombinedClient(rangeRows, clientKey, parsed);
 
   const rangeSettled = !needRangeLookup || !seenRangeLookup.isPending;
-  const needRetentionLookup = !rangeRow && readyForLookup && rangeSettled;
+  const needRetentionLookup =
+    !rangeRow && baseReady && (!seenQuery.error || seenRangeExpired) && rangeSettled;
   const seenRetentionLookup = useSeenDevices(
-    { q: lookupKey, ...edgeParam, limit: 1000 },
+    { per_edge: true, q: lookupKey, ...edgeParam, limit: 1000 },
     { enabled: needRetentionLookup },
   );
   const retentionItems = needRetentionLookup ? seenRetentionLookup.data?.items : undefined;
   const rows = useMemo(
     () =>
       retentionItems
-        ? combineClients(clientsQuery.data ?? [], mergeSeenDevices(baseSeenItems, rangeItems ?? [], retentionItems))
+        ? combineClients(
+            clientsQuery.data ?? [],
+            mergeSeenDevices(baseSeenItems, rangeItems ?? [], retentionItems),
+            unifiDevicesQuery.data,
+          )
         : rangeRows,
-    [retentionItems, clientsQuery.data, baseSeenItems, rangeItems, rangeRows],
+    [retentionItems, clientsQuery.data, baseSeenItems, rangeItems, unifiDevicesQuery.data, rangeRows],
   );
 
+  const row = findCombinedClient(rows, clientKey, parsed);
+  const unifiDeviceMatch = row ? undefined : findKnownUnifiDeviceForClientKey(clientKey, parsed, unifiDevicesQuery.data);
   const queries = [
     clientsQuery,
     seenQuery,
@@ -1008,21 +1798,197 @@ function useResolvedClient(
   ];
 
   return {
-    row: findCombinedClient(rows, clientKey, parsed),
+    row,
+    unifiDeviceMatch,
     firstPage: seenQuery.data?.pages[0],
     clientsQuery,
-    loading: queries.some((q) => q.isPending),
+    unifiDevicesQuery,
+    loading: queries.some((q) => q.isPending) || (!row && unifiDevicesQuery.isPending),
     loadError: queries.find((q) => Boolean(q.error))?.error ?? null,
     retrying: queries.some((q) => q.isFetching),
     retry: () => {
       for (const q of queries) void q.refetch();
+      void unifiDevicesQuery.refetch();
     },
   };
+}
+
+function buildNetworkInheritanceContext(opts: {
+  client: UnifiClientView;
+  network: NetworkView | undefined;
+  bindings: readonly BindingView[] | undefined;
+  bindingsPending: boolean;
+  bindingsError: unknown;
+  bindingsFetching: boolean;
+  onRetryBindings: () => void;
+}): ClientNetworkInheritanceContext | undefined {
+  if (!opts.client.network_id) return undefined;
+  const netBindings = (opts.bindings ?? []).filter(
+    (b) => b.edge === opts.client.edge && b.object === opts.client.network_id,
+  );
+  const primary = netBindings.find((b) => b.primary);
+  const additional = netBindings.filter((b) => !b.primary).map((b) => b.profile);
+  return {
+    networkName: opts.network?.name || opts.client.network_id,
+    defaultProfile: primary?.profile ?? null,
+    additionalProfiles: additional,
+    loading: opts.bindingsPending && opts.bindings === undefined,
+    error: opts.bindingsError,
+    retrying: opts.bindingsFetching,
+    onRetry: opts.onRetryBindings,
+  };
+}
+
+function computeClientOverrideCount(
+  client: UnifiClientView,
+  draft: ProfileOverrideDraft | null,
+): number {
+  const defaultVal = draft ? draft.profile : (client.profiles[0] ?? (client.profiles.length > 1 ? "__conflict__" : ""));
+  const allowedVal = draft
+    ? normalizeAllowedProfiles(defaultVal || null, draft.allowed)
+    : normalizeAllowedProfiles(defaultVal || null, client.allowed);
+  let count = 0;
+  if (defaultVal !== "" || (!draft && client.profiles.length > 0)) count += 1;
+  if (allowedVal.length > 0) count += 1;
+  return count;
+}
+
+function ClientSettingsTab({
+  client,
+  profiles,
+  profilesLoaded,
+  profilesLoading,
+  profilesError,
+  profilesRetrying,
+  onRetryProfiles,
+  edgeWrites,
+  writesLoading,
+  writesError,
+  writesRetrying,
+  onRetryWrites,
+  edgeUnifi,
+  statusError,
+  statusRetrying,
+  onRetryStatus,
+  onRefreshInventory,
+  inventoryRefreshing,
+  edgeOnline,
+  networkContext,
+  settingsLoading,
+  overridesOnly,
+  onToggleOverridesOnly,
+  onShowAllSettings,
+}: Readonly<{
+  client: UnifiClientView | undefined;
+  profiles: readonly ProfileDef[];
+  profilesLoaded: boolean;
+  profilesLoading: boolean;
+  profilesError: unknown;
+  profilesRetrying: boolean;
+  onRetryProfiles: () => void;
+  edgeWrites: readonly WriteView[];
+  writesLoading: boolean;
+  writesError: unknown;
+  writesRetrying: boolean;
+  onRetryWrites: () => void;
+  edgeUnifi: UnifiEdgeStatus | undefined;
+  statusError: unknown;
+  statusRetrying: boolean;
+  onRetryStatus: () => void;
+  onRefreshInventory: () => void;
+  inventoryRefreshing: boolean;
+  edgeOnline: boolean | undefined;
+  networkContext: ClientNetworkInheritanceContext | undefined;
+  settingsLoading: boolean;
+  overridesOnly: boolean;
+  onToggleOverridesOnly: () => void;
+  onShowAllSettings: () => void;
+}>) {
+  const [profileDraft, setProfileDraft] = useState<ProfileOverrideDraft | null>(null);
+
+  if (!client) {
+    return (
+      <Note title="UniFi controller record required">
+        <p>Profile overrides and UniFi renames require a UniFi inventory record for this client.</p>
+      </Note>
+    );
+  }
+
+  const clientScopeKey = `${client.edge}:${client.mac ?? client.id ?? ""}`;
+  const overrideCount = computeClientOverrideCount(client, profileDraft);
+
+  return (
+    <div data-settings-loading={settingsLoading ? "true" : undefined}>
+      <div className="row settings-toolbar">
+        <button
+          type="button"
+          className="action secondary"
+          aria-pressed={overridesOnly}
+          onClick={onToggleOverridesOnly}
+        >
+          <Filter size={14} />
+          {overridesOnly ? `Showing overrides (${overrideCount})` : `Overrides only (${overrideCount})`}
+        </button>
+      </div>
+      <UnifiProfileAssignmentSection
+        key={`profiles:${clientScopeKey}`}
+        kind="client"
+        edge={client.edge}
+        generation={client.generation}
+        mac={client.mac}
+        savedProfiles={client.profiles}
+        savedAllowed={client.allowed}
+        profiles={profiles}
+        profilesLoaded={profilesLoaded}
+        profilesLoading={profilesLoading}
+        profilesError={profilesError}
+        profilesRetrying={profilesRetrying}
+        onRetryProfiles={onRetryProfiles}
+        writes={edgeWrites}
+        writesLoading={writesLoading}
+        writesError={writesError}
+        writesRetrying={writesRetrying}
+        onRetryWrites={onRetryWrites}
+        edgeUnifi={edgeUnifi}
+        statusError={statusError}
+        statusRetrying={statusRetrying}
+        onRetryStatus={onRetryStatus}
+        onRefreshInventory={onRefreshInventory}
+        inventoryRefreshing={inventoryRefreshing}
+        edgeOnline={edgeOnline}
+        networkContext={networkContext}
+        overridesOnly={overridesOnly}
+        onDraftOverrideChange={setProfileDraft}
+        onShowAllSettings={onShowAllSettings}
+      />
+      <UnifiRenameSection
+        key={`rename:${clientScopeKey}`}
+        kind="client"
+        edge={client.edge}
+        generation={client.generation}
+        mac={client.mac}
+        savedName={client.name ?? ""}
+        writes={edgeWrites}
+        writesLoading={writesLoading}
+        writesError={writesError}
+        writesRetrying={writesRetrying}
+        onRetryWrites={onRetryWrites}
+        edgeUnifi={edgeUnifi}
+        statusError={statusError}
+        statusRetrying={statusRetrying}
+        onRetryStatus={onRetryStatus}
+        edgeOnline={edgeOnline}
+        hiddenWhenUnedited={overridesOnly}
+      />
+    </div>
+  );
 }
 
 export function LiveClientInspector({
   clientKey,
   tab,
+  field,
+  revealSeq = 0,
   setTab,
   range,
   onRangeChange,
@@ -1031,44 +1997,66 @@ export function LiveClientInspector({
 }: Readonly<{
   clientKey: string;
   tab: string;
+  field?: string;
+  revealSeq?: number;
   setTab: SelectTab;
   range: TimeSpan;
   onRangeChange: (next: TimeSpan) => void;
   go: Go;
   dismiss: () => void;
 }>) {
+  const [overridesOnly, setOverridesOnly] = useState(false);
+  const [lastRevealSeq, setLastRevealSeq] = useState(revealSeq);
+  if (revealSeq !== lastRevealSeq) {
+    setLastRevealSeq(revealSeq);
+    if (field && overridesOnly) setOverridesOnly(false);
+  }
+
   const rangeParams = useMemo(() => metricsRangeParams(range), [range]);
   const keepPrevious = Boolean(range.hours);
   const parsed = decodeClientKey(clientKey);
   const edgeScope = resolveKnownEdge(parsed?.edge);
-  const { row, firstPage, clientsQuery, loading, loadError, retrying, retry } = useResolvedClient(
-    clientKey,
-    parsed,
-    edgeScope,
-    rangeParams,
-    keepPrevious,
-  );
+  const {
+    row,
+    unifiDeviceMatch,
+    firstPage,
+    clientsQuery,
+    unifiDevicesQuery,
+    loading,
+    loadError,
+    retrying,
+    retry,
+  } = useResolvedClient(clientKey, parsed, edgeScope, rangeParams, keepPrevious);
+
+  const resolvedEdge = edgeScope ?? resolveKnownEdge(row?.edge);
   const edgesQuery = useEdges();
   const statusQuery = useControllerStatus();
   const profilesQuery = useEntities("profiles");
-  const allowsQuery = useTempAllows({ state: "active", edge: edgeScope });
-  const grantsQuery = useAllowGrants({ edge: edgeScope });
-
-  const resolvedEdge = edgeScope ?? resolveKnownEdge(row?.edge);
+  const networksQuery = useUnifiNetworks(resolvedEdge);
+  const bindingsQuery = useUnifiBindings(resolvedEdge);
+  const allowsQuery = useTempAllowsResult({ state: "active", edge: resolvedEdge });
+  const grantsQuery = useAllowGrantsResult({ edge: resolvedEdge });
   const writesQuery = useUnifiWrites(resolvedEdge, { enabled: Boolean(resolvedEdge) });
-  const profiles = profilesQuery.data ?? [];
+
+  const profiles = useMemo(() => profilesQuery.data ?? [], [profilesQuery.data]);
+  const edges = useMemo(() => edgesQuery.data ?? [], [edgesQuery.data]);
+  const edgeNames = useMemo(() => new Map(edges.map((e) => [e.id ?? "", e.name || e.id || ""])), [edges]);
+  const knownProfileIds = useMemo(
+    () => new Set(profiles.map((p) => p.id).filter((id): id is string => Boolean(id))),
+    [profiles],
+  );
   const edgeUnifi = resolvedEdge ? statusQuery.data?.edges.find((e) => e.edge === resolvedEdge) : undefined;
-  const edgeOnline = resolvedEdge
-    ? edgesQuery.data?.find((e) => e.id === resolvedEdge)?.status?.online
-    : undefined;
+  const edgeRecord = resolvedEdge ? edges.find((e) => e.id === resolvedEdge) : undefined;
+  const edgeOnline = edgeRecord?.status?.online;
   const edgeOffline = edgeOnline === false;
+  const edgeLabel = resolvedEdge ? escapeControl(edgeRecord?.name || edgeUnifi?.name || resolvedEdge) : "Unknown gateway";
 
   const deviceAllows = useMemo(
-    () => (row ? (allowsQuery.data ?? []).filter((a) => matchesDeviceAllows(row, a)) : []),
+    () => (row ? (allowsQuery.data?.items ?? []).filter((a) => matchesDeviceAllows(row, a)) : []),
     [allowsQuery.data, row],
   );
   const deviceGrants = useMemo(
-    () => (row ? (grantsQuery.data ?? []).filter((g) => matchesDeviceGrant(row, g)) : []),
+    () => (row ? (grantsQuery.data?.items ?? []).filter((g) => matchesDeviceGrant(row, g)) : []),
     [grantsQuery.data, row],
   );
   const allowAsOfMs = useGrantExpiryNow(
@@ -1096,6 +2084,10 @@ export function LiveClientInspector({
         error={loadError}
         retrying={retrying}
         onRetry={retry}
+        onResetRange={onRangeChange}
+        unifiDeviceMatch={unifiDeviceMatch}
+        edges={edges}
+        go={go}
         dismiss={dismiss}
       />
     );
@@ -1103,12 +2095,32 @@ export function LiveClientInspector({
 
   const title = escapeControl(row.name);
   const client = row.client;
-  const facts = buildClientFacts(row);
+  const connection = describeClientConnection(row, unifiDevicesQuery.data, edges);
+  const effective = describeClientEffective(client, profiles, profilesQuery.data !== undefined);
+  const facts = buildClientFacts(row, connection, range);
+  const statusNotices = buildClientInspectorNotices(edgeUnifi, edgeOnline);
+  const network = row.networkId
+    ? (networksQuery.data ?? []).find((n) => n.edge === row.edge && n.id === row.networkId)
+    : undefined;
+  const networkContext = client
+    ? buildNetworkInheritanceContext({
+        client,
+        network,
+        bindings: bindingsQuery.data,
+        bindingsPending: bindingsQuery.isPending,
+        bindingsError: bindingsQuery.error,
+        bindingsFetching: bindingsQuery.isFetching,
+        onRetryBindings: () => void bindingsQuery.refetch(),
+      })
+    : undefined;
+  const aliasedSubtitle =
+    client?.name && client.hostname && client.name !== client.hostname ? escapeControl(client.hostname) : null;
 
   const overview = (
     <>
       <Identity icon={<MonitorSmartphone size={22} />} title={title}>
         <ClientStateBadge client={client} />
+        {aliasedSubtitle && <> · {aliasedSubtitle}</>}
       </Identity>
 
       <ClippedRangeNote range={firstPage?.range} hideIncomplete />
@@ -1127,40 +2139,35 @@ export function LiveClientInspector({
         />
       )}
 
-      {edgeUnifi && !edgeUnifi.ready && (
-        <Note severity="warning" title="Stale or unavailable UniFi inventory">
-          <p>Gateway controller state is {escapeControl(edgeUnifi.state)}.</p>
-        </Note>
+      {Boolean(statusQuery.error) && (
+        <ReadErrorNote
+          title="Could not verify controller status"
+          error={statusQuery.error}
+          retrying={statusQuery.isFetching}
+          onRetry={() => void statusQuery.refetch()}
+        />
       )}
+
+      {statusNotices.map((notice) => (
+        <Note key={notice.key} severity={notice.severity} title={notice.title}>
+          <p>{notice.body}</p>
+        </Note>
+      ))}
 
       <Section title="Device details">
         <FactList rows={facts} />
       </Section>
 
-      <Section title="Effective protection">
-        {client && !effectiveForEdge(client) && (
-          <Note
-            severity="warning"
-            title="No assignment"
-            action={
-              <a className="text-link" {...go.link("diagnostics", "core", client.edge)}>
-                View logs <ArrowUpRight size={14} />
-              </a>
-            }
-          >
-            <p>
-              Core has not issued a DNS assignment for the gateway. Picket cannot confirm which profiles apply to this
-              device.
-            </p>
-          </Note>
-        )}
-        <FactList
-          rows={[
-            { label: "Default profile", value: effectiveSummary(client, profiles) },
-            { label: "Named DoH / DoT profiles", value: namedProfilesLabel(client) },
-          ]}
+      <EffectiveProtectionSection summary={effective} clientEdge={client?.edge} go={go} />
+
+      {Boolean(writesQuery.error) && (
+        <ReadErrorNote
+          title="Could not load recent UniFi writes"
+          error={writesQuery.error}
+          retrying={writesQuery.isFetching}
+          onRetry={() => void writesQuery.refetch()}
         />
-      </Section>
+      )}
 
       <UnifiWriteHistorySection
         title="Pending and recent changes"
@@ -1170,7 +2177,11 @@ export function LiveClientInspector({
         edgeOnline={edgeOnline}
         profiles={profiles}
       />
+
       <ClientAllowsSection
+        row={row}
+        edgeLabel={edgeLabel}
+        profiles={profiles}
         allows={deviceAllows}
         grants={deviceGrants}
         asOfMs={allowAsOfMs}
@@ -1179,6 +2190,7 @@ export function LiveClientInspector({
           isPending: allowsQuery.isPending,
           isFetching: allowsQuery.isFetching,
           hasData: allowsQuery.data !== undefined,
+          truncated: Boolean(allowsQuery.data?.truncated),
           error: allowsQuery.error,
           onRetry: () => void allowsQuery.refetch(),
         }}
@@ -1186,52 +2198,29 @@ export function LiveClientInspector({
           isPending: grantsQuery.isPending,
           isFetching: grantsQuery.isFetching,
           hasData: grantsQuery.data !== undefined,
+          truncated: Boolean(grantsQuery.data?.truncated),
           error: grantsQuery.error,
           onRetry: () => void grantsQuery.refetch(),
         }}
         go={go}
       />
-      <ClientDnsActivitySection key={clientKey} row={row} range={range} onRangeChange={onRangeChange} go={go} />
-      <ClientRelatedSection row={row} client={client} go={go} />
+      <ClientRelatedSection
+        row={row}
+        edgeLabel={edgeLabel}
+        network={network}
+        networksLoaded={networksQuery.data !== undefined}
+        connection={connection}
+        effective={effective}
+        profilesLoaded={profilesQuery.data !== undefined}
+        knownProfileIds={knownProfileIds}
+        setTab={setTab}
+        go={go}
+      />
     </>
   );
 
-  const clientScopeKey = client ? `${client.edge}:${client.mac ?? client.id ?? ""}` : "";
-  const clientSettingsLoading = edgesQuery.isPending || statusQuery.isPending || writesQuery.isPending;
-  const settings = client ? (
-    <div data-settings-loading={clientSettingsLoading ? "true" : undefined}>
-      <UnifiProfileAssignmentSection
-        key={`profiles:${clientScopeKey}`}
-        kind="client"
-        edge={client.edge}
-        generation={client.generation}
-        mac={client.mac}
-        savedProfiles={client.profiles}
-        savedAllowed={client.allowed}
-        profiles={profiles}
-        writes={edgeWrites}
-        edgeUnifi={edgeUnifi}
-        statusError={statusQuery.error}
-        edgeOnline={edgeOnline}
-      />
-      <UnifiRenameSection
-        key={`rename:${clientScopeKey}`}
-        kind="client"
-        edge={client.edge}
-        generation={client.generation}
-        mac={client.mac}
-        savedName={client.name ?? ""}
-        writes={edgeWrites}
-        edgeUnifi={edgeUnifi}
-        statusError={statusQuery.error}
-        edgeOnline={edgeOnline}
-      />
-    </div>
-  ) : (
-    <Note title="UniFi controller record required">
-      <p>Profile overrides and UniFi renames require a UniFi inventory record for this client.</p>
-    </Note>
-  );
+  const clientSettingsLoading =
+    edgesQuery.isPending || statusQuery.isPending || writesQuery.isPending || profilesQuery.isPending;
 
   return (
     <>
@@ -1247,7 +2236,54 @@ export function LiveClientInspector({
           setTab={setTab}
           items={[
             { label: "Overview", content: overview },
-            { label: "Settings", content: settings },
+            {
+              label: "Activity",
+              content: (
+                <ClientActivityTab
+                  row={row}
+                  range={range}
+                  onRangeChange={onRangeChange}
+                  profiles={profiles}
+                  profilesLoaded={profilesQuery.data !== undefined}
+                  edgeNames={edgeNames}
+                  go={go}
+                />
+              ),
+            },
+            {
+              label: "Settings",
+              content: (
+                <ClientSettingsTab
+                  client={client}
+                  profiles={profiles}
+                  profilesLoaded={profilesQuery.data !== undefined}
+                  profilesLoading={profilesQuery.isPending}
+                  profilesError={profilesQuery.error}
+                  profilesRetrying={profilesQuery.isFetching}
+                  onRetryProfiles={() => void profilesQuery.refetch()}
+                  edgeWrites={edgeWrites}
+                  writesLoading={writesQuery.isPending}
+                  writesError={writesQuery.error}
+                  writesRetrying={writesQuery.isFetching}
+                  onRetryWrites={() => void writesQuery.refetch()}
+                  edgeUnifi={edgeUnifi}
+                  statusError={statusQuery.error}
+                  statusRetrying={statusQuery.isFetching}
+                  onRetryStatus={() => void statusQuery.refetch()}
+                  onRefreshInventory={() => {
+                    void clientsQuery.refetch();
+                    void statusQuery.refetch();
+                  }}
+                  inventoryRefreshing={clientsQuery.isFetching || statusQuery.isFetching}
+                  edgeOnline={edgeOnline}
+                  networkContext={networkContext}
+                  settingsLoading={clientSettingsLoading}
+                  overridesOnly={overridesOnly}
+                  onToggleOverridesOnly={() => setOverridesOnly((v) => !v)}
+                  onShowAllSettings={() => setOverridesOnly(false)}
+                />
+              ),
+            },
           ]}
         />
       </div>

@@ -466,12 +466,21 @@ describe("live temporary allows from blocked queries (#1059)", () => {
     expect(screen.getByText("Temporary allow revoke pending")).toBeInTheDocument();
     expect(screen.queryByText("already-revoked.example")).not.toBeInTheDocument();
     expect(screen.queryByText("already-ended.example")).not.toBeInTheDocument();
-    expect(screen.getAllByRole("button", { name: "Revoke" })).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "Cancel request" })).toHaveLength(1);
 
-    fireEvent.click(screen.getByRole("button", { name: "Revoke" }));
-    expect(await screen.findByText("Pending temporary allow revoked")).toBeInTheDocument();
+    // Cancelling the confirmation dialog sends nothing; confirming cancels once.
+    fireEvent.click(screen.getByRole("button", { name: "Cancel request" }));
+    const cancelDialog = await screen.findByRole("dialog");
+    expect(cancelDialog).toHaveTextContent("Cancel pending temporary allow request?");
+    fireEvent.click(within(cancelDialog).getByRole("button", { name: "Cancel" }));
+    expect(revoked).toEqual([]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel request" }));
+    const confirmDialog = await screen.findByRole("dialog");
+    fireEvent.click(within(confirmDialog).getByRole("button", { name: "Cancel request" }));
+    expect(await screen.findByText("Pending temporary allow request cancelled")).toBeInTheDocument();
     expect(revoked).toEqual(["g-client-pend"]);
-    await waitFor(() => expect(screen.queryByRole("button", { name: "Revoke" })).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Cancel request" })).not.toBeInTheDocument());
   });
 
   it("treats failed grant reads as unknown, provides retry, and recovers to either available or active state (#1331)", async () => {

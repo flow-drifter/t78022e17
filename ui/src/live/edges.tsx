@@ -4,6 +4,7 @@ import { Dialog } from "@base-ui/react/dialog";
 import {
   ArrowUpRight,
   ChevronDown,
+  MonitorSmartphone,
   Plus,
   Router,
   ScrollText,
@@ -32,7 +33,9 @@ import {
   useControllers,
   useControllerStatus,
   useDismissNatCleanup,
+  useKnownDevices,
   useSaveController,
+  useUnifiClients,
   useUnifiDevices,
   useUnifiNetworkPolicies,
   useUnifiWrites,
@@ -122,6 +125,7 @@ import {
 import { relativeTime, timestamp } from "../../console/time";
 import type { TimeSpan } from "../../console/time-span";
 import { corePortDefaults } from "./defaults";
+import { connectedClientsForDevice } from "./client-model";
 import {
   EdgeConditionsAndAlertsSection,
   EdgeDnsFlushControls,
@@ -139,6 +143,7 @@ import { isSelectableSecret, LiveReferences, secretDisplayName } from "./referen
 import {
   decodeUnifiDeviceId,
   findUnifiDevice,
+  unifiClientRowId,
   unifiDeviceKey,
   unifiDeviceRowId,
 } from "./unifi-identity";
@@ -3183,6 +3188,62 @@ function ApGuardRolloutSection({ status }: Readonly<{ status: EdgeStatusView }>)
   );
 }
 
+function ConnectedClientsSection({
+  device,
+  go,
+}: Readonly<{
+  device: UnifiDeviceView;
+  go: Go;
+}>) {
+  const clientsQuery = useUnifiClients(device.edge);
+  const connected = useMemo(
+    () => connectedClientsForDevice(device, clientsQuery.data),
+    [device, clientsQuery.data],
+  );
+  if (clientsQuery.error && clientsQuery.data === undefined) {
+    return (
+      <Section title="Connected clients">
+        <ReadErrorNote
+          title="Could not load connected clients"
+          error={clientsQuery.error}
+          retrying={clientsQuery.isFetching}
+          onRetry={() => void clientsQuery.refetch()}
+        />
+      </Section>
+    );
+  }
+  if (clientsQuery.isPending) {
+    return (
+      <Section title="Connected clients">
+        <p>Loading connected clients…</p>
+      </Section>
+    );
+  }
+  if (connected.length === 0) return null;
+
+  return (
+    <Section title={`Connected clients (${fmt(connected.length)})`}>
+      {connected.map((client) => {
+        const label = escapeControl(client.name || client.hostname || client.ips?.[0] || client.mac || client.id || "Client");
+        const connDetail = client.wired
+          ? (client.uplink?.port_name || (client.uplink?.port != null ? `Port ${client.uplink.port}` : "Wired"))
+          : (client.uplink?.essid || "Wireless");
+        const meta = `${client.active ? "Online" : "Offline"} · ${escapeControl(connDetail)}`;
+        return (
+          <LinkRow
+            key={unifiClientRowId(client)}
+            go={go}
+            page="clients"
+            id={unifiClientRowId(client)}
+            label={label}
+            meta={meta}
+            icon={<MonitorSmartphone size={16} />}
+          />
+        );
+      })}
+    </Section>
+  );
+}
 function DeviceProtectionSection({
   device,
   profiles,
@@ -3339,6 +3400,7 @@ function EdgeOverviewBody({
           isGateway
         />
       )}
+      {gatewayDevice && <ConnectedClientsSection device={gatewayDevice} go={go} />}
       <UnifiWriteHistorySection
         writes={gatewayWrites}
         allWrites={allEdgeWrites}
@@ -4172,6 +4234,7 @@ function LiveUnifiDeviceInspector({
         onRetryStatus={() => void unifiStatusQuery.refetch()}
         isGateway={isGateway}
       />
+      <ConnectedClientsSection device={device} go={go} />
       <UnifiWriteHistorySection
         writes={deviceWrites}
         allWrites={allEdgeWrites}
