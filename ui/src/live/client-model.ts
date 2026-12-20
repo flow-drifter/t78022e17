@@ -863,44 +863,6 @@ export interface VerifiedDeviceLink {
   meta: string;
 }
 
-/**
- * Resolves a verified destination for a refused temporary allow (matching strictly within one edge
- * by controller ID or case-insensitive MAC; never guessing from IP addresses).
- */
-export function resolveRefusedAllowDeviceTarget(opts: {
-  edgeId: string | undefined;
-  deviceId: string | null | undefined;
-  deviceMac: string | null | undefined;
-  knownDevices: readonly KnownDevice[] | undefined;
-  edges: readonly EdgeView[] | undefined;
-}): VerifiedDeviceLink | null {
-  const { edgeId, deviceId, deviceMac, knownDevices, edges } = opts;
-  if (!edgeId || !knownDevices || (!deviceId && !deviceMac)) return null;
-  const lowerMac = deviceMac?.trim().toLowerCase() ?? "";
-  const match = knownDevices.find(
-    (d) =>
-      d.edge === edgeId &&
-      ((deviceId && d.id === deviceId) || (lowerMac && d.mac.trim().toLowerCase() === lowerMac)),
-  );
-  if (!match) return null;
-  if (match.unifi_device) {
-    const edge = edges?.find((e) => e.id === match.edge);
-    const isPrimaryGateway = Boolean(edge?.gateway_id && edge.gateway_id === match.id);
-    return {
-      page: "unifi",
-      id: isPrimaryGateway ? match.edge : unifiDeviceRowId(match),
-      label: escapeControl(match.name || match.mac || match.id),
-      meta: isPrimaryGateway ? "Gateway" : "UniFi device",
-    };
-  }
-  return {
-    page: "clients",
-    id: unifiClientRowId(match),
-    label: escapeControl(match.name || match.mac || match.id),
-    meta: "Client device",
-  };
-}
-
 export interface CrossInventoryCandidate {
   known: KnownDevice;
   destination: VerifiedDeviceLink;

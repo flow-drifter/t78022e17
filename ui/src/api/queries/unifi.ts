@@ -231,14 +231,6 @@ export function useUnifiNetworkPolicies(edge?: string, opts: { refetchInterval?:
   });
 }
 
-export function useKnownDevices(opts: { enabled?: boolean } = {}) {
-  return useQuery({
-    queryKey: qk.knownDevices,
-    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/unifi/known-devices", { signal })),
-    enabled: opts.enabled ?? true,
-  });
-}
-
 export function useUnifiWrites(
   edge?: string,
   opts: { enabled?: boolean; refetchInterval?: number | false } = {},
